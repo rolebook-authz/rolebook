@@ -26,7 +26,7 @@ The engine decides whether a subject may perform one concrete operation on one t
 
 > **Trust boundary:** Your application authenticates the caller and loads tenant-scoped assignments and resource snapshots; Rolebook validates inputs, fails closed on malformed or missing data, and returns an explainable decision. See [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) and [SECURITY.md](SECURITY.md).
 
-Version 4 is a breaking rewrite. Subjects no longer carry roles. Applications load authoritative scoped assignments separately and provide the resource ancestry already known to their request path.
+Subjects do not carry roles directly. Applications load authoritative scoped assignments separately and pass the resource ancestry already known to their request path.
 
 The full documentation, for core and every first-party package, is at [rolebook.dev/docs](https://rolebook.dev/docs). Its source is in [`docs/site`](docs/site). Runnable recipes for [ACL checks](docs/site/recipes/acl.mdx) and [HTTP authorization](docs/site/recipes/http-authorization.mdx) live in that docs tree; from a checkout, run `bun examples/acl.ts` and `bun examples/http-hono.ts`.
 
