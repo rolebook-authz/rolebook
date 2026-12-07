@@ -45,9 +45,12 @@ first. It does not commit, tag, push, or
 publish. Discard that directory to roll back before publication. A version that has been
 published cannot be overwritten. Ship a corrective release instead.
 
-The default branch is `main`. Once an initial publication has been recorded, `changeset status`
-against the pull request's base SHA becomes a blocking check, and an empty changeset records
-docs-only work. That check is not enabled yet.
+The default branch is `main`. On pull requests, the blocking `Check changesets` job in
+`.github/workflows/ci.yml` (`bun run changeset:check -- --base <base-sha>`) validates every
+changeset through the release planner and requires either a package changeset or an explicit empty
+changeset (`bun run changeset -- --empty --summary "..."`) whenever published `@rolebook/*`
+package files change. Docs-only, test-only, CI, SDK, and Dependabot pull requests that do not touch
+published package files pass without adding an empty changeset.
 
 ## Publication
 

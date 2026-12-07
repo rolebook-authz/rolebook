@@ -204,7 +204,7 @@ describe("Changesets release plan", () => {
 				name: string;
 				directory: string;
 				intendedVersion: string;
-				latestPublished: null;
+				latestPublished: string | null;
 			}>;
 		};
 		const publishable = discovered.packages.filter((pkg) => !pkg.private);
@@ -215,7 +215,7 @@ describe("Changesets release plan", () => {
 			const found = publishable.find((item) => item.name === pkg.name);
 			expect(found?.directory).toBe(pkg.directory);
 			expect(found?.version).toBe(pkg.intendedVersion);
-			expect(pkg.latestPublished).toBeNull();
+			expect(pkg.latestPublished).toBe(pkg.intendedVersion);
 		}
 	});
 

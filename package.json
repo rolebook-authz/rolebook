@@ -65,6 +65,7 @@
 		"verify:packages": "bun .github/scripts/package-consumers-cli.ts",
 		"lint:workflows": "bun .github/scripts/workflow-lint-cli.ts",
 		"changeset": "bun .github/scripts/release-plan-cli.ts add",
+		"changeset:check": "bun .github/scripts/changeset-check-cli.ts",
 		"release:status": "bun .github/scripts/release-plan-cli.ts status",
 		"release:prepare": "bun .github/scripts/release-plan-cli.ts prepare"
 	},
