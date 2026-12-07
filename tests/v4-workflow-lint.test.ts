@@ -141,10 +141,14 @@ describe("pinned actionlint", () => {
 		const root = join(import.meta.dir, "..");
 		expect(existsSync(join(root, ".github/actionlint.yaml"))).toBe(false);
 		const expected = "$" + "{{ fromJSON(vars.CI_RUNNER || '\"ubuntu-24.04\"') }}";
+		// npm OIDC trusted publishing and provenance require GitHub-hosted runners and must never
+		// accept a self-hosted runner override via vars.CI_RUNNER.
+		const hostedOnly = new Set([".github/workflows/npm-publish.yml"]);
 		for (const file of await workflowFiles(root)) {
 			const text = readFileSync(join(root, file), "utf8");
+			const requiredRunner = hostedOnly.has(file) ? "ubuntu-24.04" : expected;
 			for (const match of text.matchAll(/runs-on:\s*(.+)/g)) {
-				expect(`${file}: ${match[1]?.trim()}`).toBe(`${file}: ${expected}`);
+				expect(`${file}: ${match[1]?.trim()}`).toBe(`${file}: ${requiredRunner}`);
 			}
 		}
 	});
