@@ -4,7 +4,7 @@
 
 ## Express 5
 
-The application needs `@rolebook/core` and Express 5; TypeScript applications also need `@types/express`. Rolebook is not on npm yet, and the npm package named `rolebook` is an unrelated project, so do not install it. Express is an optional peer: importing `@rolebook/core` alone does not import or require Express. The Express adapter imports only Express types and has no Hono runtime dependency.
+The application needs `@rolebook/core` and Express 5; TypeScript applications also need `@types/express`. The npm package named `rolebook` is an unrelated project, so install the scoped `@rolebook/*` packages instead. Express is an optional peer: importing `@rolebook/core` alone does not import or require Express. The Express adapter imports only Express types and has no Hono runtime dependency.
 
 ```ts
 import express from "express";
@@ -39,7 +39,7 @@ Evaluator faults remain closed denials (403); pass `onEvaluationFault` for diagn
 
 ## Fastify 5
 
-The application needs `@rolebook/core` (not on npm yet; see above) and Fastify 5. Fastify includes its TypeScript declarations. It is an optional peer and is imported only as types by the adapter, so Core consumers gain no framework runtime dependency.
+The application needs `@rolebook/core` and Fastify 5. Fastify includes its TypeScript declarations. It is an optional peer and is imported only as types by the adapter, so Core consumers gain no framework runtime dependency.
 
 ```ts
 import Fastify from "fastify";
