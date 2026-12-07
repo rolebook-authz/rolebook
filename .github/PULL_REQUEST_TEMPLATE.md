@@ -1,5 +1,3 @@
-> **Base branch:** Open pull requests against **`qa`** (the integration branch), not `main`.
-
 ## Summary
 
 <!-- Explain what changed and why. Link any related issue. -->

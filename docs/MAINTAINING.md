@@ -312,12 +312,12 @@ Third-party actions are pinned to full commit SHAs, with the release tag in a tr
 `github-actions` pin under the repository root together. It does not update npm, Docker, or the
 PostgreSQL image digest, and it does not change `bun-version` inputs.
 
-Dependabot reads this file from the default branch, which is `main`. Merging it into `qa` does
-not start an update. After it is on `main`, a maintainer can run **Insights → Dependency graph →
-Dependabot → Check for updates**. Version updates for GitHub Actions may need to be switched on
-in the repository's code-security settings. That switch does not enable secret scanning or any
-other security product. The job log is the Dependabot run on that page. The result is either one
-grouped pull request, opened against `main`, or an up-to-date check when no newer release exists.
+Dependabot reads this file from the default branch (`main`). A maintainer can also run **Insights →
+Dependency graph → Dependabot → Check for updates**. Version updates for GitHub Actions may need to
+be switched on in the repository's code-security settings. That switch does not enable secret
+scanning or any other security product. The job log is the Dependabot run on that page. The result
+is either one grouped pull request, opened against `main`, or an up-to-date check when no newer
+release exists.
 Merge that pull request by hand after reading the release notes and the workflow diff. Do not
 enable auto-merge for it.
 
