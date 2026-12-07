@@ -1,0 +1,9 @@
+env = false
+
+[test]
+# The wire codecs, operation table, and OpenAPI document are pure functions over plain values.
+# scripts/ only writes openapi.json, and @rolebook/sharing is a types-only peer, so both are
+# excluded along with dist and tests. The gate keeps src fully covered.
+coverageThreshold = { lines = 1.0, functions = 1.0 }
+coverageSkipTestFiles = true
+coveragePathIgnorePatterns = ["../../dist/**", "../sharing/**", "tests/**", "scripts/**"]

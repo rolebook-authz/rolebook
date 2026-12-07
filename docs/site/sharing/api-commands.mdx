@@ -1,0 +1,1192 @@
+---
+title: "Commands, reads, and inspection API"
+description: "@rolebook/sharing exports for sharing commands and decisions, permission reads, inspection, hierarchy commands, and decision metadata."
+---
+
+`import { ... } from "@rolebook/sharing"`. What a `TenantSharing` executes and reads, and the
+decision metadata it records. Signatures are checked against the package's built declarations. The
+[API index](/docs/sharing/api) lists every page of the reference.
+
+## Commands and decisions
+
+### `SharingCommand`
+
+```ts api="@rolebook/sharing"
+type SharingCommand<
+  TResources extends SharingResourceConfigurations,
+  TType extends ResourceType<TResources> = ResourceType<TResources>,
+> = SharingCommandPrecondition &
+  (
+  | {
+      readonly kind: "grantRole";
+      readonly resource: ResourceKey<TType>;
+      readonly subject: ResourceRef;
+      readonly role: RoleFor<TResources, TType> | CustomRoleLabel;
+      readonly expiresAt?: Date;
+      readonly idempotencyKey: string;
+    }
+  | {
+      readonly kind: "changeRole";
+      readonly resource: ResourceKey<TType>;
+      readonly subject: ResourceRef;
+      readonly role: RoleFor<TResources, TType> | CustomRoleLabel;
+      readonly expiresAt?: Date | null;
+      readonly idempotencyKey: string;
+    }
+  | {
+      readonly kind: "revokeMember";
+      readonly resource: ResourceKey<TType>;
+      readonly subject: ResourceRef;
+      readonly idempotencyKey: string;
+    }
+  | {
+      readonly kind: "transferOwnership";
+      readonly resource: ResourceKey<TType>;
+      readonly to: OwnerRef;
+      readonly formerOwnerRole?: RoleFor<TResources, TType> | CustomRoleLabel;
+      readonly idempotencyKey: string;
+    }
+  | {
+      readonly kind: "issueInvitation";
+      readonly resource: ResourceKey<TType>;
+      readonly recipient: InvitationRecipient;
+      readonly role: RoleFor<TResources, TType> | CustomRoleLabel;
+      readonly expiresAt: Date;
+      readonly membershipExpiresAt?: Date;
+      readonly idempotencyKey: string;
+    }
+  | {
+      readonly kind: "acceptInvitation";
+      readonly resource: ResourceKey<TType>;
+      readonly token: string;
+      readonly idempotencyKey: string;
+    }
+  | {
+      readonly kind: "revokeInvitation";
+      readonly resource: ResourceKey<TType>;
+      readonly invitationId: string;
+      readonly idempotencyKey: string;
+    }
+  );
+```
+
+The seven commands `execute()` accepts. Role fields take a configured label or a custom role
+label. Any command may carry a [`SharingCommandPrecondition`](#sharingcommandprecondition). See
+[commands](/docs/sharing/commands).
+
+### `SharingCommandPrecondition`
+
+```ts api="@rolebook/sharing"
+interface SharingCommandPrecondition {
+  readonly expectedSharingRevision?: string;
+}
+```
+
+With `expectedSharingRevision`, a command applies only while the resource's sharing revision is
+still that value. The revision is checked against the state the command was authorized on, and the
+write commits under that same revision, so a change that lands at any moment before the commit
+answers `SHARING_REVISION_CHANGED` and nothing changes. Authorization is decided first, so a caller
+who may not make the change gets the same refusal as without a precondition. A retry whose
+idempotency key already committed still answers `ALREADY_APPLIED`, since its own write moved the
+revision; the precondition is not part of the command's idempotency identity. A value that is not
+a 1 to 128 character string, a present `undefined` included, is refused as `NOT_FOUND_OR_DENIED`,
+never ignored: omit the key for an unconditional command. Over HTTP the
+precondition travels as its own operation; see
+[Conditional commands](/docs/http-api/http#conditional-commands).
+
+### `SharingMutationResult`
+
+```ts api="@rolebook/sharing"
+type SharingMutationResult = {
+  readonly ok: true;
+  readonly code: "APPLIED" | "ALREADY_APPLIED";
+  readonly sharingRevision: string;
+  readonly invitation?: {
+    readonly id: string;
+    readonly token: string;
+  };
+  readonly policyVersion?: string;
+} | {
+  readonly ok: false;
+  readonly code: "NOT_FOUND_OR_DENIED" | "FORBIDDEN" | "NOT_TENANT_MEMBER" | "ROLE_NOT_ALLOWED" | "SELF_PROMOTION" | "OWNER_TRANSFER_REQUIRED" | "GROUP_CANNOT_OWN" | "MEMBER_ALREADY_EXISTS" | "INVITATION_EXPIRED" | "INVITATION_RECIPIENT_INVALID" | "INVITATION_UNAVAILABLE" | "INVITATION_RECIPIENT_MISMATCH" | "MEMBERSHIP_EXPIRY_INVALID" | "CONFLICT" | "SHARING_REVISION_CHANGED" | "POLICY_GENERATION_CHANGED" | "TENANT_ROLES_CHANGED" | "POLICY_UNAVAILABLE" | "HIERARCHY_UNAVAILABLE" | "DELEGATION_UNAVAILABLE" | "INHERITED_SCOPE_UNSUPPORTED" | "GOVERNANCE_REQUIRED";
+};
+```
+
+`execute()`'s answer: `APPLIED` or `ALREADY_APPLIED` with the sharing revision (plus the
+invitation token on an applied `issueInvitation`, and `policyVersion` on a versioned instance), or a stable
+failure code; see [result codes](/docs/sharing/commands#result-codes).
+
+### `SharingExecutionLookupResult`
+
+```ts api="@rolebook/sharing"
+type SharingExecutionLookupResult =
+  | {
+      readonly status: "committed";
+      readonly result: {
+        readonly ok: true;
+        readonly code: "ALREADY_APPLIED";
+        readonly sharingRevision: string;
+        readonly policyVersion?: string;
+      };
+    }
+  | { readonly status: "not_found" }
+  | { readonly status: "different_command" }
+  | {
+      readonly status: "refused";
+      readonly code: Extract<SharingMutationResult, { ok: false }>["code"];
+    };
+```
+
+The answer of [`lookupExecution`](/docs/sharing/api-setup#tenantsharing). Only `committed` is proof of an outcome.
+
+- `committed`: this command, by this actor in this tenant, committed under this key. `result` is
+  exactly what `execute` answers when it replays the record: `ALREADY_APPLIED`, the revision the
+  commit produced and, on a versioned instance, the policy version stored with it. It never carries
+  an invitation token. The fingerprint binds the record to the actor, so no other actor gets this
+  answer.
+- `not_found`: no record of this key is readable for this resource in this tenant now. It is never
+  proof that the command did not run. The record may have been pruned by
+  [`pruneSettledRecords`](/docs/sharing/retention) (no sooner than `MIN_IDEMPOTENCY_RETENTION_MS`,
+  one day, after the commit); it is removed with the resource by a delete, and at the source by a
+  move of the resource to another tenant; and a command still running can commit after the lookup.
+  It is also the answer for a record of another command when the actor has no access to the
+  resource (`permissions` answers `NOT_FOUND_OR_DENIED`), so the lookup does not disclose that the
+  resource exists.
+- `different_command`: the key is recorded for this resource under another fingerprint: another
+  command, or this command by another actor. It is answered only to an actor `permissions` answers
+  for the resource; when that check cannot run, the answer is `not_found`. It proves only that the key does not hold this command now: a record pruned and
+  then reused by another command answers it too.
+- `refused`: no record was read. A command that does not capture answers the refusal `execute`
+  gives it; an unknown resource type answers `NOT_FOUND_OR_DENIED`; an actor that is not a tenant
+  member, or a malformed tenant or actor, `NOT_TENANT_MEMBER`; a versioned instance that cannot load
+  the tenant's policy, `POLICY_UNAVAILABLE`; a tenant whose hierarchy enrollment has started,
+  `HIERARCHY_UNAVAILABLE`. A `DelegationUnavailableError` or `InheritedScopeUnsupportedError` thrown
+  while it reads answers `DELEGATION_UNAVAILABLE` or `INHERITED_SCOPE_UNSUPPORTED`, and any other
+  `HierarchyUnavailableError` is thrown on, as from `execute`.
+
+### `SharingDecision`
+
+```ts api="@rolebook/sharing"
+type SharingDecision =
+  | {
+      readonly allowed: true;
+      readonly code: "ALLOWED";
+      readonly decision: AuthorizationDecision;
+    }
+  | {
+      readonly allowed: false;
+      readonly code: "NOT_FOUND_OR_DENIED" | "FORBIDDEN";
+      readonly decision?: AuthorizationDecision;
+    };
+```
+
+`authorize()`'s answer: `ALLOWED` with the Rolebook decision, `FORBIDDEN` (usually with the
+decision), or `NOT_FOUND_OR_DENIED` (never with one).
+
+### `InvitationRecipient`
+
+```ts api="@rolebook/sharing"
+type InvitationRecipient = InvitationRecipientSubject | InvitationRecipientEmail;
+```
+
+Who an invitation is for: an exact subject, or a verified email address.
+
+### `InvitationRecipientSubject`
+
+```ts api="@rolebook/sharing"
+interface InvitationRecipientSubject {
+  readonly type: "subject";
+  readonly subject: ResourceRef;
+}
+```
+
+An invitation bound to one immutable subject reference.
+
+### `InvitationRecipientEmail`
+
+```ts api="@rolebook/sharing"
+interface InvitationRecipientEmail {
+  readonly type: "email";
+  readonly email: string;
+}
+```
+
+An invitation bound to an email address, at most `MAX_INVITATION_EMAIL_LENGTH` characters.
+Accepting it requires the identity adapter's verified-email match and the storage adapter's recipient
+fence.
+
+## Reads
+
+### `AccessiblePage`
+
+```ts api="@rolebook/sharing"
+interface AccessiblePage<TType extends string = string> {
+  readonly resources: readonly AccessibleResource<TType>[];
+  readonly nextCursor?: string;
+  readonly exhausted: boolean;
+  readonly policyVersion?: string;
+}
+```
+
+One page of `listAccessible()`, read at [one coherent point](/docs/sharing/listing#what-one-page-guarantees).
+`nextCursor` is sealed and present until `exhausted`; a page may be empty and not exhausted.
+`policyVersion` is present on a versioned instance: the policy version the page was decided under.
+
+### `AccessibleResource`
+
+```ts api="@rolebook/sharing"
+interface AccessibleResource<TType extends string = string> {
+  readonly resource: ResourceKey<TType>;
+  readonly snapshot: TrustedResource;
+}
+```
+
+A listed resource key with the trusted snapshot Rolebook decided on.
+
+### `AccessDescriptionResult`
+
+```ts api="@rolebook/sharing"
+type AccessDescriptionResult<TRole extends string = string, TType extends string = string> =
+  | {
+      readonly ok: true;
+      readonly code: "DESCRIBED";
+      readonly access: AccessDescription<TRole, TType>;
+    }
+  | {
+      readonly ok: false;
+      readonly code: "NOT_FOUND_OR_DENIED";
+    };
+```
+
+`describeAccess()`'s answer: `DESCRIBED` with the description, or `NOT_FOUND_OR_DENIED`.
+
+### `AccessDescription`
+
+```ts api="@rolebook/sharing"
+interface AccessDescription<TRole extends string = string, TType extends string = string> {
+  readonly resource: ResourceKey<TType>;
+  readonly sharingRevision: string;
+  readonly owner: SharingOwnership;
+  readonly members: readonly AccessMember<TRole>[];
+  readonly invitations?: readonly PendingInvitation<TRole>[];
+  readonly inherited?: readonly InheritedAccessMember[];
+  readonly policyVersion?: string;
+}
+```
+
+Who has access: the owner, live members, and (when the actor may manage invitations) pending
+invitations, with the sharing revision of the snapshot. `inherited` is present only when the
+resource was read from an enrolled, activated hierarchy: the live memberships stored on its
+ancestors that apply to it, nearest first.
+
+### `InheritedAccessMember`
+
+```ts api="@rolebook/sharing"
+interface InheritedAccessMember {
+  readonly from: ResourceRef;
+  readonly depth: number;
+  readonly subject: ResourceRef;
+  readonly role: string;
+  readonly roleUnavailable?: true;
+  readonly expiresAt?: Date;
+}
+```
+
+One live membership stored on an ancestor: the ancestor it comes from, how many levels up it is
+(1 is the parent), the subject (individual or group) and the ancestor type's role label, with
+`roleUnavailable` for a retired custom role (it grants nothing). Show it as "editor, inherited from
+folder X".
+
+### `AccessMember`
+
+```ts api="@rolebook/sharing"
+interface AccessMember<TRole extends string = string> {
+  readonly subject: ResourceRef;
+  readonly role: TRole | CustomRoleLabel;
+  readonly roleUnavailable?: true;
+  readonly createdAt: Date;
+  readonly createdBy: ResourceRef;
+  readonly expiresAt?: Date;
+}
+```
+
+One live membership: subject (individual or group), role label, `roleUnavailable` for an
+unavailable custom role, creation, and optional expiry.
+
+### `PendingInvitation`
+
+```ts api="@rolebook/sharing"
+interface PendingInvitation<TRole extends string = string> {
+  readonly id: string;
+  readonly recipient: InvitationRecipient;
+  readonly role: TRole | CustomRoleLabel;
+  readonly roleUnavailable?: true;
+  readonly expiresAt: Date;
+  readonly membershipExpiresAt?: Date;
+  readonly createdAt: Date;
+  readonly createdBy: ResourceRef;
+}
+```
+
+One pending invitation, without its token digest.
+
+### `ResourcePermissionsResult`
+
+```ts api="@rolebook/sharing"
+type ResourcePermissionsResult<TAction extends string = string, TType extends string = string> =
+  | {
+      readonly ok: true;
+      readonly code: "EVALUATED";
+      readonly permissions: ResourcePermissions<TAction, TType>;
+    }
+  | {
+      readonly ok: false;
+      readonly code: "NOT_FOUND_OR_DENIED";
+    };
+```
+
+`permissions()`'s answer: `EVALUATED` with every action decided, or `NOT_FOUND_OR_DENIED`.
+
+### `ResourcePermissions`
+
+```ts api="@rolebook/sharing"
+interface ResourcePermissions<TAction extends string = string, TType extends string = string> {
+  readonly resource: ResourceKey<TType>;
+  readonly sharingRevision: string;
+  readonly allowed: Readonly<Record<TAction, boolean>>;
+  readonly decisions: Readonly<Record<TAction, AuthorizationDecision>>;
+  readonly policyVersion?: string;
+}
+```
+
+Every configured action decided at one sharing revision: `allowed` (serializable booleans) and
+`decisions` (the Rolebook decisions).
+
+### `AccessPage`
+
+```ts api="@rolebook/sharing"
+interface AccessPage<TAction extends string = string, TType extends string = string> {
+  readonly resources: readonly ResourcePermissions<TAction, TType>[];
+  readonly nextCursor?: string;
+  readonly exhausted: boolean;
+}
+```
+
+One page of `listAccess()`: the resources with at least one allowed action, in `listAccessible()`'s
+order, each the `ResourcePermissions` that `permissions()` builds from the same evaluator inputs. A page is
+read at [one coherent point](/docs/sharing/listing#what-one-page-guarantees) and sealed before it is
+returned. `nextCursor` is sealed under its own label and present until `exhausted`; a page may be empty and
+not exhausted.
+
+### `AuditHistoryResult`
+
+```ts api="@rolebook/sharing"
+type AuditHistoryResult<TType extends string = string> =
+  | {
+      readonly ok: true;
+      readonly code: "LISTED";
+      readonly page: AuditHistoryPage<TType>;
+    }
+  | {
+      readonly ok: false;
+      readonly code: "NOT_FOUND_OR_DENIED";
+    };
+```
+
+`auditHistory()`'s answer: `LISTED` with one page, or `NOT_FOUND_OR_DENIED`.
+
+### `AuditHistoryPage`
+
+```ts api="@rolebook/sharing"
+interface AuditHistoryPage<TType extends string = string> {
+  readonly resource: ResourceKey<TType>;
+  readonly events: readonly AuditHistoryEvent[];
+  readonly nextCursor?: string;
+  readonly exhausted: boolean;
+}
+```
+
+One page of audit events, newest first, with a sealed `nextCursor` until `exhausted`.
+
+### `AuditHistoryEvent`
+
+```ts api="@rolebook/sharing"
+type AuditHistoryEvent = Omit<SharingAuditEvent, "idempotencyKey">;
+```
+
+A `SharingAuditEvent` without the caller-chosen `idempotencyKey`.
+
+## Inspection
+
+The types of [current-state inspection](/docs/sharing/inspection), `TenantSharing.explain()`.
+
+### `InspectionResult`
+
+```ts api="@rolebook/sharing"
+type InspectionResult =
+  | {
+      readonly ok: true;
+      readonly code: "EXPLAINED";
+      readonly explanation: InspectionEnvelope;
+    }
+  | {
+      readonly ok: false;
+      readonly code: InspectionError;
+    };
+```
+
+`explain()`'s answer, deeply frozen: `EXPLAINED` with a redacted explanation, or a fixed failure code
+with no message, cause, or partial trace. It is never a permission: do not authorize with it or cache it
+as a decision.
+
+### `InspectionError`
+
+```ts api="@rolebook/sharing"
+type InspectionError =
+  | "INVALID_REQUEST"
+  | "INSPECTION_DISABLED"
+  | "NOT_FOUND_OR_DENIED"
+  | "TARGET_UNAVAILABLE"
+  | "RATE_LIMITED"
+  | "INSPECTION_UNAVAILABLE";
+```
+
+Why `explain()` produced no explanation. `INVALID_REQUEST`: the input is not the exact bounded shape.
+`INSPECTION_DISABLED`: no `inspection` configuration. `NOT_FOUND_OR_DENIED`: the resource is missing or
+in another tenant, or the inspector is ineligible or not allowed the inspection permission.
+`TARGET_UNAVAILABLE`: the inspector was authorized but the target is absent or ineligible.
+`RATE_LIMITED`: the host limiter refused, or the instance already runs 32 inspections.
+`INSPECTION_UNAVAILABLE`: any operational fault, the deadline, or a failed audit append. See
+[errors](/docs/sharing/inspection#errors).
+
+### `InspectionEnvelope`
+
+```ts api="@rolebook/sharing"
+interface InspectionEnvelope {
+  readonly schema: "rolebook-inspection";
+  readonly version: 1;
+  readonly inspectionId: string;
+  readonly mode: "current-state";
+  readonly evaluatedAt: number;
+  readonly resource: ResourceKey;
+  readonly target: ResourceRef;
+  readonly action: string;
+  readonly field?: string;
+  readonly sharingRevision: string;
+  readonly policyVersion?: string;
+  readonly policyDigest: string;
+  readonly redactionVersion: 1;
+  readonly capture: {
+    readonly consistency: "captured-inputs";
+  };
+  readonly decision: InspectionDecision;
+}
+```
+
+One redacted current-state explanation. `inspectionId` is 128 random bits as 32 lowercase hex
+characters; `evaluatedAt` is the single sharing-clock reading in Unix milliseconds; `target` is the
+requested subject or the bound actor; `policyVersion` is present on a versioned instance; `policyDigest`
+is the SHA-256 of the effective policy's canonical JSON as 64 lowercase hex characters.
+`captured-inputs` is not a transaction-wide snapshot or a freshness token. See
+[the explanation](/docs/sharing/inspection#the-explanation).
+
+### `InspectionDecision`
+
+```ts api="@rolebook/sharing"
+interface InspectionDecision {
+  readonly allowed: boolean;
+  readonly code: DecisionCode;
+  readonly permission: string;
+  readonly matched?: {
+    readonly effect: "allow" | "deny";
+    readonly role: string;
+    readonly permission: string;
+    readonly via?: ResourceRef;
+  };
+  readonly trace: readonly {
+    readonly outcome: "matched" | "not_matched";
+    readonly effect: "allow" | "deny";
+    readonly role: string;
+    readonly permission: string;
+    readonly via?: ResourceRef;
+    readonly details: DecisionTraceDetails;
+  }[];
+  readonly traceTruncated: boolean;
+  readonly conditionTraceTruncated: boolean;
+}
+```
+
+The target decision, projected from the one Core `explain(request, { detail: "conditions" })` call that
+decided it. Core's free-text `reason` fields are omitted; `details` is Core's `DecisionTraceDetails`
+unchanged. `code` is `ALLOWED`, `EXPLICIT_DENY`, or `NOT_GRANTED`. Rule IDs are local to
+`policyDigest`, not durable grant IDs.
+
+### `InspectionLimiter`
+
+```ts api="@rolebook/sharing"
+interface InspectionLimiter {
+  acquire(input: {
+    readonly tenantId: string;
+    readonly actor: ResourceRef;
+    readonly inspectionId: string;
+    readonly signal: AbortSignal;
+  }): Promise<
+    | {
+        readonly allowed: false;
+      }
+    | {
+        readonly allowed: true;
+        readonly release: () => void | Promise<void>;
+      }
+  >;
+}
+```
+
+The host rate limiter, called before any resource, identity, or target load. Answer exactly
+`{ allowed: false }` or `{ allowed: true, release }`; any other shape is `INSPECTION_UNAVAILABLE`.
+`release` is called exactly once when the call's work settles. `signal` aborts at the deadline. See
+[the limiter contract](/docs/sharing/inspection#the-limiter).
+
+### `InspectionAuditSink`
+
+```ts api="@rolebook/sharing"
+interface InspectionAuditSink {
+  append(
+    event: InspectionAuditEvent,
+    options: {
+      readonly signal: AbortSignal;
+    },
+  ): Promise<void>;
+}
+```
+
+The host audit sink. `append` must record the event durably, idempotently by `inspectionId`, before it
+resolves: no inspection detail is returned until it does. See
+[the audit contract](/docs/sharing/inspection#the-audit-sink).
+
+### `InspectionAuditEvent`
+
+```ts api="@rolebook/sharing"
+interface InspectionAuditEvent {
+  readonly schema: "rolebook-inspection-audit";
+  readonly version: 1;
+  readonly inspectionId: string;
+  readonly tenantId: string;
+  readonly actor: ResourceRef;
+  readonly resource: ResourceKey;
+  readonly target: ResourceRef;
+  readonly action: string;
+  readonly field?: string;
+  readonly evaluatedAt: number;
+  readonly outcome: "explained" | "target_unavailable" | "unavailable";
+  readonly allowed?: boolean;
+  readonly decisionCode?: DecisionCode;
+  readonly policyDigest?: string;
+  readonly redactionVersion: 1;
+}
+```
+
+The minimal record of one authorized inspection attempt. `allowed` and `decisionCode` appear only when
+`outcome` is `explained`. It never carries a trace, a fact, or a literal.
+
+## Hierarchy command configuration
+
+The command map the hierarchy control facades of `@rolebook/sharing-postgres` and
+`@rolebook/sharing-sqlite` run. See [inherited access](/docs/sharing/inheritance).
+
+### `defineHierarchyCommands`
+
+```ts api="@rolebook/sharing"
+function defineHierarchyCommands(policy: RolebookPolicy, graph: HierarchyTypeGraph, input: HierarchyCommandsInput): HierarchyCommands;
+```
+
+Validates a hierarchy command configuration against a policy and its hierarchy type graph and returns it frozen. Configured actions must be concrete, declared and distinct, and the bootstrap type is restricted. Validation alone enables nothing; the control facades validate the same map.
+
+### `MAX_ADOPT_BATCH`
+
+```ts api="@rolebook/sharing"
+const MAX_ADOPT_BATCH = 100;
+```
+
+The maximum number of distinct targets accepted by one hierarchy adoption batch is 100.
+
+### `AdoptionPlacement`
+
+```ts api="@rolebook/sharing"
+interface AdoptionPlacement {
+  readonly resource: HierarchyRef;
+  readonly parent: HierarchyRef | null;
+}
+```
+
+A tenant-local target and its intended direct parent. A null parent requests a root.
+
+### `HierarchyCommandsInput`
+
+```ts api="@rolebook/sharing"
+interface HierarchyCommandsInput {
+  readonly bootstrap: {
+    readonly type: string;
+    readonly actions: Readonly<Record<HierarchyBootstrapAction, string> & { adoption?: string | undefined }>;
+  };
+  readonly types: Readonly<Record<string, HierarchyTypeCommands>>;
+}
+```
+
+The configuration `defineHierarchyCommands` validates: the bootstrap authority type with one action per `HierarchyBootstrapAction`, and the structural actions of each hierarchy type. To enable adoption, add a distinct, declared concrete bootstrap permission as `actions.adoption`. Adding this permission preserves `configurationGeneration` for active tenants. After activation, retrying a committed `adoptBatch` returns `conflict` because the lifecycle generation advanced. When the permission is omitted, adoption commands throw `HierarchyUnavailableError` with reason `policy_incompatible`.
+
+### `HierarchyCommands`
+
+```ts api="@rolebook/sharing"
+interface HierarchyCommands {
+  readonly bootstrap: HierarchyCommandsInput["bootstrap"];
+  readonly types: Readonly<Record<string, HierarchyTypeCommands>>;
+}
+```
+
+The validated, frozen configuration.
+
+### `HierarchyTypeCommands`
+
+```ts api="@rolebook/sharing"
+interface HierarchyTypeCommands {
+  readonly delete: string;
+  readonly move: string;
+  readonly createChild?: string;
+  readonly addChild?: string;
+  readonly removeChild?: string;
+}
+```
+
+The actions that authorize deleting or moving a resource of a type, and creating, adding or removing its children.
+
+### `HierarchyBootstrapAction`
+
+```ts api="@rolebook/sharing"
+type HierarchyBootstrapAction = (typeof HIERARCHY_BOOTSTRAP_ACTIONS)[number];
+```
+
+One bootstrap action name.
+
+### `HIERARCHY_BOOTSTRAP_ACTIONS`
+
+```ts api="@rolebook/sharing"
+const HIERARCHY_BOOTSTRAP_ACTIONS: readonly [
+  "rootCreate",
+  "rootPlacement",
+  "enrollment",
+  "activation",
+  "quarantineRelease",
+  "heightRepair"
+];
+```
+
+Every bootstrap action a configuration must map.
+
+### `HierarchyTypeGraph`
+
+```ts api="@rolebook/sharing"
+interface HierarchyTypeGraph {
+  declared(type: string): boolean;
+  parentOf(type: string): string | undefined;
+  recursive(type: string): boolean;
+}
+```
+
+The immutable hierarchy type graph of a policy: which types it declares, each type's declared parent,
+and whether a type may nest under itself. Build it with `hierarchyTypeGraph`; it exposes no store,
+lock, issuer or control state.
+
+### `hierarchyTypeGraph`
+
+```ts api="@rolebook/sharing"
+function hierarchyTypeGraph(resources: Readonly<Record<string, ResourceDefinition>>): HierarchyTypeGraph;
+```
+
+Builds the graph from a validated policy's resources. Pass the same policy to `defineHierarchyCommands`:
+`defineHierarchyCommands(policy, hierarchyTypeGraph(policy.resources), input)`.
+
+### `HierarchyConfigurationError`
+
+```ts api="@rolebook/sharing"
+class HierarchyConfigurationError extends TypeError {
+  constructor(message: string);
+}
+```
+
+Thrown by `defineHierarchyCommands` for an invalid configuration.
+
+### `hierarchyConfigurationGeneration`
+
+```ts api="@rolebook/sharing"
+function hierarchyConfigurationGeneration(input: {
+  readonly label: string;
+  readonly definition: SharingDefinition;
+  readonly commands: HierarchyCommandsInput;
+}): string;
+```
+
+The configuration generation of one inherited-access deployment: `` `${label}#cmd-${digest}` ``,
+where the digest binds the validated command map and each type's `management.members`. Pass the same
+value to the adapter's `enable…InheritedReads` and to its hierarchy control facade. The command
+types must cover the types with `inheritance: "ancestors"` and their managed ancestors. `label` is 1 to 48 characters of
+letters, digits, `.`, `_` and `-`; change it to force re-activation.
+
+### `InheritanceConfigurationError`
+
+```ts api="@rolebook/sharing"
+class InheritanceConfigurationError extends TypeError {
+  constructor(message: string);
+}
+```
+
+Thrown when the hierarchy command map omits a managed scope or includes an unrelated type, or no type opted in.
+
+## Decision metadata foundations
+
+These supporting exports are used by the PostgreSQL
+[protected application update API](/docs/sharing-postgres/protected-updates). Metadata and fixtures
+alone do not authorize an application write. The supported wrapper is resource/action scoped;
+field-mediated post-state enforcement and application operational integration are separate contracts.
+
+### `AuthorityRevision`
+
+```ts api="@rolebook/sharing"
+interface AuthorityRevision {
+    readonly domain: "policy" | "tenantRoles" | "sharing" | "identityProjection" | "groupMembership";
+    /** Identifies the revision's scope (a resource for sharing, not a global counter). */
+    readonly scope: string;
+    /** Decimal or source-owned revision; compare only within the same domain/scope/epoch. */
+    readonly revision: string;
+}
+```
+
+A revision in one authority domain and scope. Compare it only within that same domain, scope and authority epoch; a resource sharing revision is not a global checkpoint.
+
+### `AchievedConsistency`
+
+```ts api="@rolebook/sharing"
+type AchievedConsistency = {
+    readonly mode: "consistentLocalSnapshot";
+    /** Opaque database snapshot identity, not an atLeast checkpoint. */
+    readonly snapshotId: string;
+    readonly snapshotObservedAt: string;
+} | {
+    readonly mode: "boundedStale";
+    readonly authorityReadAt: string;
+    readonly maxAgeMs: number;
+};
+```
+
+Describes the consistency actually established by the producer. A local snapshot ID is opaque evidence, not a reusable checkpoint. Bounded-stale evidence records the authority read time and maximum permitted age; it does not attest remote identity freshness.
+
+### `AuthorizationDecisionMetadata`
+
+```ts api="@rolebook/sharing"
+interface AuthorizationDecisionMetadata {
+    readonly schemaVersion: 1;
+    readonly scopeId: string;
+    readonly authorityEpoch: string;
+    readonly policyVersion: string;
+    readonly revisions: readonly AuthorityRevision[];
+    readonly evaluatedAt: string;
+    readonly consistency: AchievedConsistency;
+}
+```
+
+Versioned internal/operator evidence for a decision. This is descriptive metadata, not a bearer capability, and must not be automatically serialized to untrusted clients.
+
+### `ConsistencyUnavailableReason`
+
+```ts api="@rolebook/sharing"
+type ConsistencyUnavailableReason = "unsupported_mode" | "unsupported_isolation" | "dependency_unavailable" | "unmet_floor" | "incompatible_checkpoint" | "projection_expired";
+```
+
+The reason requested consistency could not be established. These variants describe refusal conditions; their presence does not mean every consistency mode has an implementation.
+
+### `ConsistencyUnavailableError`
+
+```ts api="@rolebook/sharing"
+class ConsistencyUnavailableError extends Error {
+    readonly reason: ConsistencyUnavailableReason;
+    readonly code: "CONSISTENCY_UNAVAILABLE";
+    constructor(reason: ConsistencyUnavailableReason);
+}
+```
+
+Reports `CONSISTENCY_UNAVAILABLE` with a structured reason. Callers must treat unavailable consistency as a refusal rather than falling back to a stale allow.
+
+### `captureAuthorizationDecisionMetadata`
+
+```ts api="@rolebook/sharing"
+function captureAuthorizationDecisionMetadata(value: unknown): AuthorizationDecisionMetadata;
+```
+
+Validates the version-one metadata contract, copies JSON-compatible values and freezes the captured evidence. Rejects malformed fields, unsupported domains, invalid timestamps and bounded-staleness evidence outside its permitted age window with a `TypeError`. It validates supplied evidence; it does not establish the authority of the producer.
+
+### `compareBatchResource`
+
+```ts api="@rolebook/sharing"
+function compareBatchResource(left: {
+    readonly id: string;
+}, right: {
+    readonly id: string;
+}): number;
+```
+
+UTF-16 code-unit order of resource ids. Batch capture, target locks, the stored result, version-3 targets and the decoder use this comparison. Locale and database collation do not.
+
+### `compareAuthorityRevisionIdentity`
+
+```ts api="@rolebook/sharing"
+function compareAuthorityRevisionIdentity(left: {
+    readonly domain: string;
+    readonly scope: string;
+}, right: {
+    readonly domain: string;
+    readonly scope: string;
+}): number;
+```
+
+UTF-16 order of `JSON.stringify([domain, scope])`, the order of a version-3 revision union.
+
+### `decisionMetadataUtf8Bytes`
+
+```ts api="@rolebook/sharing"
+function decisionMetadataUtf8Bytes(value: unknown): number;
+```
+
+Canonical UTF-8 size of decision metadata. The version-3 cap is this length, not a column's physical width.
+
+### `HIERARCHY_BATCH_METADATA_MAX_BYTES`
+
+```ts api="@rolebook/sharing"
+const HIERARCHY_BATCH_METADATA_MAX_BYTES = 262144;
+```
+
+256 KiB. 262,144 canonical UTF-8 bytes passes; 262,145 fails on both write and decode.
+
+### `HierarchyBatchAuthorizationDecisionMetadata`
+
+```ts api="@rolebook/sharing"
+interface HierarchyBatchAuthorizationDecisionMetadata extends Omit<AuthorizationDecisionMetadata, "schemaVersion"> {
+    readonly schemaVersion: 3;
+    readonly targets: readonly {
+        readonly resource: {
+            readonly type: string;
+            readonly id: string;
+        };
+        readonly hierarchy: HierarchyDecisionEvidence;
+    }[];
+}
+```
+
+Stored metadata version 3 for an enrolled batch of 2–32 targets. `schemaVersion` is a metadata version, not a journal-table schema. Each `hierarchy` block is evidence for its own target, not a capability. There is no top-level `hierarchy`.
+
+### `captureHierarchyBatchDecisionMetadata`
+
+```ts api="@rolebook/sharing"
+function captureHierarchyBatchDecisionMetadata(value: unknown): HierarchyBatchAuthorizationDecisionMetadata;
+```
+
+Captures metadata version 3. It checks nested version-2 evidence, canonical target and revision order, and the 256 KiB canonical UTF-8 cap. It does not read admission, policy, or the clock. A non-null `validUntil` is compared only with the stored `evaluatedAt`.
+
+### `assertHierarchyBatchReceiptResult`
+
+```ts api="@rolebook/sharing"
+function assertHierarchyBatchReceiptResult(result: unknown, metadata: HierarchyBatchAuthorizationDecisionMetadata): void;
+```
+
+Aligns a stored batch result with stored version-3 targets. It compares only those stored values.
+
+### `assertSameProtectedAdmissionBundle`
+
+```ts api="@rolebook/sharing"
+function assertSameProtectedAdmissionBundle(captured: HierarchyAdmissionRow, current: HierarchyAdmissionRow): void;
+```
+
+The final enrolled-batch admission fence. The batch-receipt floor, epoch, profile, and bootstrap authority must still equal the bundle captured before the first target effect.
+
+
+### `OutboxDeliveryEvent`
+
+```ts api="@rolebook/sharing"
+interface OutboxDeliveryEvent {
+  readonly environmentId: string;
+  readonly eventId: string;
+  readonly kind: string;
+  readonly payload: unknown;
+}
+```
+
+Immutable sink envelope. Deduplicate external effects by environmentId/eventId; the trusted port supplies an immutable payload.
+
+
+### `OutboxDeliveryToken`
+
+```ts api="@rolebook/sharing"
+interface OutboxDeliveryToken {
+  readonly environmentId: string;
+  readonly eventId: string;
+  readonly generation: string;
+}
+```
+
+Exact environment/event/generation storage fence. It is not a sink deduplication key or authentication credential.
+
+
+### `OutboxDeliveryClaim`
+
+```ts api="@rolebook/sharing"
+interface OutboxDeliveryClaim {
+  readonly eventId: string;
+  readonly kind: string;
+  readonly payload: unknown;
+  readonly deliveryToken: OutboxDeliveryToken;
+}
+```
+
+Trusted committed event and current delivery token returned after the claim transaction releases its connection.
+
+
+### `OutboxDeliveryPort`
+
+```ts api="@rolebook/sharing"
+interface OutboxDeliveryPort {
+  claim(input: {
+    readonly limit: number;
+    readonly leaseMs: number;
+  }): Promise<readonly OutboxDeliveryClaim[]>;
+  acknowledge(token: OutboxDeliveryToken): Promise<boolean>;
+  retry(token: OutboxDeliveryToken, input: {
+    readonly delayMs: number;
+  }): Promise<boolean>;
+  quarantine(token: OutboxDeliveryToken, input: {
+    readonly reason: string;
+  }): Promise<OutboxDeliveryToken | undefined>;
+}
+```
+
+Trusted storage interface used by the shared worker. Claim must release its transaction and return immutable payload snapshots; settlement methods must enforce exact current-token eligibility. First-party SQL outboxes implement this port.
+
+
+### `OutboxDeliveryDecision`
+
+```ts api="@rolebook/sharing"
+type OutboxDeliveryDecision = {
+  readonly status: "delivered";
+} | {
+  readonly status: "retry";
+  readonly delayMs: number;
+} | {
+  readonly status: "quarantine";
+  readonly reason: string;
+} | {
+  readonly status: "unresolved";
+};
+```
+
+Explicit caller policy. Only delivered permits ACK; retry delay is an integer0–300000ms; quarantine reason is nonblank, at most1024 characters, and contains no NUL. Exceptions, malformed decisions and unresolved outcomes cause no storage settlement.
+
+
+### `OutboxDeliverySink`
+
+```ts api="@rolebook/sharing"
+type OutboxDeliverySink = (event: OutboxDeliveryEvent, input: {
+  readonly signal: AbortSignal;
+}) => Promise<OutboxDeliveryDecision>;
+```
+
+Caller-supplied sink invoked outside the claim transaction. The signal requests cooperative cancellation; external effects are not undone. Return a plain data decision and deduplicate by environment/event.
+
+
+### `OutboxDeliveryOptions`
+
+```ts api="@rolebook/sharing"
+interface OutboxDeliveryOptions {
+  readonly batchSize: number;
+  readonly leaseMs: number;
+  readonly deliveryTimeoutMs: number;
+  readonly deliver: OutboxDeliverySink;
+  readonly diagnostics?: OutboxDeliveryDiagnosticsOptions | undefined;
+}
+```
+
+Required finite integer bounds: batchSize1–32, leaseMs1–300000, deliveryTimeoutMs1–leaseMs. Callback reference and options are captured at construction. `diagnostics` is optional; the PostgreSQL and SQLite facades forward it.
+
+
+### `OutboxDeliveryOutcome`
+
+```ts api="@rolebook/sharing"
+type OutboxDeliveryOutcome = {
+  readonly environmentId: string;
+  readonly eventId: string;
+  readonly generation: string;
+} & ({
+  readonly status: "acknowledged" | "retried" | "quarantined" | "stale";
+} | {
+  readonly status: "unresolved";
+  readonly reason: "sink-error" | "invalid-result" | "sink-unresolved" | "aborted" | "timeout" | "settlement-error";
+});
+```
+
+Frozen identity and status in claim order. Unresolved reasons describe uncertainty without raw exceptions or payloads. Stale means the original token was no longer eligible. An ambiguous ACK can already have committed.
+
+
+### `OutboxDeliveryBatch`
+
+```ts api="@rolebook/sharing"
+interface OutboxDeliveryBatch {
+  readonly stopped: boolean;
+  readonly outcomes: readonly OutboxDeliveryOutcome[];
+}
+```
+
+Frozen bounded per-pass report. stopped records cancellation/timeout; a previously submitted settlement may still have a known successful outcome.
+
+
+### `OutboxDeliveryWorker`
+
+```ts api="@rolebook/sharing"
+interface OutboxDeliveryWorker {
+  runOnce(input?: {
+    readonly signal?: AbortSignal;
+  }): Promise<OutboxDeliveryBatch>;
+}
+```
+
+One claim call per run, no refill/daemon/lease renewal. Overlapping runs reject before claiming, including while an abandoned sink is still pending. Sink calls are concurrent; settlements are serialized and check cancellation before submission.
+
+
+### `createOutboxDeliveryWorker`
+
+```ts api="@rolebook/sharing"
+function createOutboxDeliveryWorker(options: OutboxDeliveryOptions & {
+  readonly outbox: OutboxDeliveryPort;
+}): OutboxDeliveryWorkerWithDiagnostics;
+```
+
+Creates a bounded run-once worker over a trusted storage port. Claim errors throw a generic reconciliation error; no automatic retries or classifications are made. Database calls use executor time limits. Invalid `diagnostics` options throw a `TypeError` at construction. See [bounded delivery](/docs/sharing/outbox-delivery) for cancellation, late effects, queued settlement, diagnostics and source-compatible SQL facades.
+
+
+### `OutboxDeliveryWorkerWithDiagnostics`
+
+```ts api="@rolebook/sharing"
+interface OutboxDeliveryWorkerWithDiagnostics extends OutboxDeliveryWorker {
+  diagnostics(): OutboxDeliveryDiagnostics;
+}
+```
+
+The value `createOutboxDeliveryWorker` and the PostgreSQL and SQLite delivery facades return; existing `OutboxDeliveryWorker` implementations are unaffected. `diagnostics()` is available with or without an observer and never changes run admission or settlement. `runOnce` resolves and rejects as without diagnostics: a failure rethrows the identical exception, and a floating rejected run is still an unhandled rejection.
+
+
+### `OutboxDeliveryDiagnosticsOptions`
+
+```ts api="@rolebook/sharing"
+interface OutboxDeliveryDiagnosticsOptions {
+  readonly observe: OutboxDeliveryObserver;
+  readonly queueLimit?: number;
+  readonly observerTimeoutMs?: number;
+}
+```
+
+Optional observer configuration, validated and captured at construction. `queueLimit` is an integer 1–1024 and `observerTimeoutMs` an integer 1–60000; omitting either uses its default, while `null` or an unknown key throws. The defaults are configuration choices, not performance claims.
+
+
+### `DEFAULT_OUTBOX_OBSERVER_QUEUE_LIMIT`
+
+```ts api="@rolebook/sharing"
+const DEFAULT_OUTBOX_OBSERVER_QUEUE_LIMIT: number;
+```
+
+64 observations.
+
+### `DEFAULT_OUTBOX_OBSERVER_TIMEOUT_MS`
+
+```ts api="@rolebook/sharing"
+const DEFAULT_OUTBOX_OBSERVER_TIMEOUT_MS: number;
+```
+
+1,000 ms.
+
+### `OutboxDeliveryObserver`
+
+```ts api="@rolebook/sharing"
+type OutboxDeliveryObserver = (observation: OutboxDeliveryObservation) => void | PromiseLike<void>;
+```
+
+Called asynchronously after a run settles, at most one call at a time, as a plain function (`this` is undefined; bind a class method yourself) with the observation as its only argument. Throws, rejections and timeouts are counted, never propagated. A call counts as timed out once when the timer fires first or when its measured duration exceeded `observerTimeoutMs` at settlement, which is how synchronous overruns are counted. The timeout only reports: nothing cancels the call, and it keeps the single slot until it settles. Return or yield promptly; same-process code cannot preempt synchronous CPU work.
+
+
+### `OutboxDeliveryObservation`
+
+```ts api="@rolebook/sharing"
+interface OutboxDeliveryObservation {
+  readonly type: "run";
+  readonly sequence: number;
+  readonly result: OutboxDeliveryRunResult;
+  readonly claimed: number;
+  readonly acknowledged: number;
+  readonly retried: number;
+  readonly quarantined: number;
+  readonly stale: number;
+  readonly unresolved: number;
+  readonly unresolvedReasons: Readonly<Record<OutboxDeliveryUnresolvedReason, number>>;
+}
+```
+
+Frozen per-run counts. No environment, event, tenant or subject identifier, generation, kind, payload, exception text or quarantine reason. `sequence` is a local per-worker ordinal; a gap means observations were dropped. `claimed` counts claims this pass processed; 0 after `claim-failed` does not prove that no lease was taken.
+
+
+### `OutboxDeliveryRunResult`
+
+```ts api="@rolebook/sharing"
+type OutboxDeliveryRunResult = "completed" | "stopped" | "busy" | "invalid-input" | "claim-failed" | "claim-overflow";
+```
+
+How one `runOnce` call ended on this worker. `claim-failed`: the claim call failed or returned a malformed batch, so leases may have committed. `claim-overflow`: the claim returned more than `batchSize` rows. `invalid-input`: the caller's input or signal was rejected before the claim.
+
+
+### `OutboxDeliveryUnresolvedReason`
+
+```ts api="@rolebook/sharing"
+type OutboxDeliveryUnresolvedReason = Extract<OutboxDeliveryOutcome, {
+  status: "unresolved";
+}>["reason"];
+```
+
+The six unresolved reasons of `OutboxDeliveryOutcome`.
+
+
+### `OutboxDeliveryDiagnostics`
+
+```ts api="@rolebook/sharing"
+interface OutboxDeliveryDiagnostics {
+  readonly scope: "worker-local";
+  readonly worker: "idle" | "running" | "draining";
+  readonly detachedSinks: number;
+  readonly delivery: "no-runs" | "clear" | "attention";
+  readonly lastRun: OutboxDeliveryObservation | null;
+  readonly totals: {
+    readonly runs: Readonly<Record<OutboxDeliveryRunResult, number>>;
+    readonly claimed: number;
+    readonly acknowledged: number;
+    readonly retried: number;
+    readonly quarantined: number;
+    readonly stale: number;
+    readonly unresolved: Readonly<Record<OutboxDeliveryUnresolvedReason, number>>;
+  };
+  readonly observation: {
+    readonly status: "disabled" | "healthy" | "degraded" | "stalled";
+    readonly queueLimit: number;
+    readonly queued: number;
+    readonly outstanding: 0 | 1;
+    readonly completed: number;
+    readonly failed: number;
+    readonly timedOut: number;
+    readonly dropped: number;
+  };
+}
+```
+
+Frozen snapshot of this worker instance only: not backlog size, database, sink or global production health. `delivery` reflects the last local run; `observation` reports observer trouble separately. Totals saturate at `Number.MAX_SAFE_INTEGER`. `observation.dropped`, `failed` and `timedOut` are lifetime totals for the worker and never reset, while `observation.status` returns to `healthy` after the next prompt, successful call. See [worker diagnostics](/docs/sharing/outbox-delivery#worker-diagnostics).

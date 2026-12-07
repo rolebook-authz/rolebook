@@ -1,0 +1,57 @@
+{
+	"name": "@rolebook/connector",
+	"version": "0.1.0",
+	"description": "Outbound connector that applies signed Rolebook Console commands through the application's own Sharing instance.",
+	"type": "module",
+	"sideEffects": false,
+	"license": "Apache-2.0",
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js"
+		}
+	},
+	"scripts": {
+		"build": "bun run clean && tsc -p tsconfig.json",
+		"clean": "test ! -e dist || find dist -mindepth 1 -depth -delete",
+		"typecheck": "tsc -p tsconfig.json --noEmit",
+		"typecheck:tests": "tsc -p tsconfig.tests.json",
+		"test": "bun test tests",
+		"test:coverage": "bun ../../.github/scripts/check-bun-version.ts && bun test tests --coverage",
+		"verify": "bun run typecheck && bun run typecheck:tests && bun run build && bun run test:coverage"
+	},
+	"dependencies": {
+		"@rolebook/connector-protocol": "workspace:*",
+		"zod": "^4.6.7"
+	},
+	"peerDependencies": {
+		"@rolebook/sharing": "^0.1.0",
+		"@rolebook/core": "^4.0.0"
+	},
+	"devDependencies": {
+		"@electric-sql/pglite": "^0.5.8",
+		"@libsql/client": "^0.18.0",
+		"@rolebook/guardrails": "workspace:*",
+		"@rolebook/sharing": "workspace:*",
+		"@rolebook/sharing-sqlite": "workspace:*",
+		"@rolebook/sharing-postgres": "workspace:*",
+		"pg": "^8.23.1",
+		"@types/pg": "^8.23.1"
+	},
+	"author": "Amakinto",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/rolebook-authz/rolebook",
+		"directory": "packages/connector"
+	},
+	"files": [
+		"dist",
+		"README.md",
+		"LICENSE",
+		"NOTICE"
+	],
+	"publishConfig": {
+		"access": "public",
+		"provenance": true
+	}
+}

@@ -1,0 +1,453 @@
+import { describe, expect, test } from "bun:test";
+import { SharingKitUnavailableError } from "../src/core/errors.js";
+import {
+	createMemoryIntentStore,
+	createWebStorageIntentStore,
+	type IntentStore,
+} from "../src/core/intent-store.js";
+import {
+	createIntentRegistry,
+	type IntentRecord,
+	retryBlock,
+	serializeIntentRecord,
+} from "../src/core/intents.js";
+import { mapStorage, project, scope, sharedLocks, withoutGlobal } from "./helpers.js";
+
+const invite = {
+	kind: "issueInvitation",
+	resource: project,
+	recipient: { type: "email", email: "secret.person@example.test" },
+	role: "viewer",
+	expiresAt: new Date("2030-05-05T05:05:05.555Z"),
+} as const;
+const grant = {
+	kind: "grantRole",
+	resource: project,
+	subject: { type: "user", id: "editor" },
+	role: "viewer",
+};
+
+async function rejection(promise: Promise<unknown>): Promise<string> {
+	try {
+		await promise;
+	} catch (error) {
+		if (error instanceof SharingKitUnavailableError) return error.code;
+		throw error;
+	}
+	throw new Error("expected a rejection");
+}
+
+/** Two "tabs": separate store objects over one localStorage and one lock manager. */
+function twoTabs() {
+	const storage = mapStorage();
+	const locks = sharedLocks();
+	const tab = () => createWebStorageIntentStore({ storage, locks });
+	return { storage, locks, a: tab(), b: tab() };
+}
+
+describe("atomic admission across independently constructed registries", () => {
+	test("memory store: two registries, concurrent begin, exactly one admission and one key", async () => {
+		const store = createMemoryIntentStore();
+		let n = 0;
+		const a = createIntentRegistry({ store, newKey: () => `key-a-${++n}` });
+		const b = createIntentRegistry({ store, newKey: () => `key-b-${++n}` });
+		const results = await Promise.all([
+			a.begin({ scope, command: grant }),
+			b.begin({ scope, command: grant }),
+		]);
+		expect(results.filter((result) => result.admitted)).toHaveLength(1);
+		expect(new Set(results.map((result) => result.record.idempotencyKey)).size).toBe(1);
+		expect(results[0].record.intentId).toBe(results[1].record.intentId);
+	});
+
+	test("Web Storage + Web Locks: two tabs, ten concurrent begins, one admission", async () => {
+		const { a, b, storage, locks } = twoTabs();
+		let n = 0;
+		const registries = Array.from({ length: 10 }, (_, index) =>
+			createIntentRegistry({ store: index % 2 === 0 ? a : b, newKey: () => `key-${++n}` }),
+		);
+		const results = await Promise.all(
+			registries.map((registry) => registry.begin({ scope, command: grant })),
+		);
+		expect(results.filter((result) => result.admitted)).toHaveLength(1);
+		const keys = new Set(results.map((result) => result.record.idempotencyKey));
+		expect(keys.size).toBe(1);
+		expect(storage.values.size).toBe(1);
+		// Every admission went through the lock.
+		expect(locks.granted.length).toBe(10);
+		// All ten minted a key; nine were discarded without being stored.
+		expect(n).toBe(10);
+	});
+
+	test("negative control: a store without serialization admits both (why atomicity is required)", async () => {
+		const values = new Map<string, string>();
+		const racy: IntentStore = {
+			durability: "durable",
+			async update(id, change) {
+				const current = values.get(id) ?? null;
+				await new Promise((resolve) => setTimeout(resolve, 1));
+				const next = change(current);
+				if (typeof next === "string") values.set(id, next);
+				return values.get(id) ?? null;
+			},
+			async read(id) {
+				return values.get(id) ?? null;
+			},
+			async entries() {
+				return [...values];
+			},
+		};
+		let n = 0;
+		const a = createIntentRegistry({ store: racy, newKey: () => `key-${++n}` });
+		const b = createIntentRegistry({ store: racy, newKey: () => `key-${++n}` });
+		const results = await Promise.all([
+			a.begin({ scope, command: grant }),
+			b.begin({ scope, command: grant }),
+		]);
+		// Both observed "absent": the interleaving the real stores must exclude is reachable.
+		expect(results.filter((result) => result.admitted).length).toBeGreaterThan(0);
+		expect(results[0].record.idempotencyKey).not.toBe(results[1].record.idempotencyKey);
+	});
+
+	test("a store that runs change twice cannot admit twice (compare and verify)", async () => {
+		const values = new Map<string, string>();
+		const twice: IntentStore = {
+			durability: "durable",
+			async update(id, change) {
+				change(values.get(id) ?? null);
+				// Another writer lands between attempts, then the store retries.
+				values.set(id, values.get(id) ?? "");
+				const next = change(values.get(id) ?? null);
+				if (typeof next === "string") values.set(id, next);
+				return values.get(id) ?? null;
+			},
+			async read(id) {
+				return values.get(id) ?? null;
+			},
+			async entries() {
+				return [...values];
+			},
+		};
+		const registry = createIntentRegistry({ store: twice, newKey: () => "k" });
+		expect(await rejection(registry.begin({ scope, command: grant }))).toBe("STORAGE_UNAVAILABLE");
+	});
+});
+
+/**
+ * A store over one map whose `update` runs `change` once, lets `between` act as a concurrent
+ * writer, then runs `change` again and commits only that last answer (an optimistic store retrying
+ * after a conflict). Atomic in the contract's sense: only the committed run's read is current.
+ */
+function retryingStore(between: (values: Map<string, string>) => void) {
+	const values = new Map<string, string>();
+	let first = true;
+	const store: IntentStore = {
+		durability: "durable",
+		async update(id, change) {
+			if (first) {
+				first = false;
+				change(values.get(id) ?? null);
+				between(values);
+			}
+			const next = change(values.get(id) ?? null);
+			if (next === null) values.delete(id);
+			else if (next !== undefined) values.set(id, next);
+			return values.get(id) ?? null;
+		},
+		async read(id) {
+			return values.get(id) ?? null;
+		},
+		async entries() {
+			return [...values];
+		},
+	};
+	return { store, values };
+}
+
+describe("admission is the committed creation, not identical bytes", () => {
+	const fixedClock = () => 1_700_000_000_000;
+
+	test("same key and clock, two registries over one memory store: exactly one admission", async () => {
+		const store = createMemoryIntentStore();
+		const options = { store, newKey: () => "same-key", now: fixedClock };
+		const a = createIntentRegistry(options);
+		const b = createIntentRegistry(options);
+		const results = await Promise.all([
+			a.begin({ scope, command: grant }),
+			b.begin({ scope, command: grant }),
+		]);
+		expect(results.filter((result) => result.admitted)).toHaveLength(1);
+		// Both saw byte-identical records: identity alone could not have told them apart.
+		const [first, second] = results;
+		expect(serializeIntentRecord(first.record)).toBe(serializeIntentRecord(second.record));
+		// What is stored is exactly the admitted record.
+		const admitted = results.find((result) => result.admitted);
+		expect(await store.read(first.record.intentId)).toBe(
+			serializeIntentRecord(admitted?.record as IntentRecord),
+		);
+		// A later identical begin with the same key and clock is not admitted either.
+		expect((await a.begin({ scope, command: grant })).admitted).toBe(false);
+	});
+
+	test("same key and clock, two tabs over Web Storage + Web Locks: exactly one admission", async () => {
+		const { a, b, storage } = twoTabs();
+		const registries = Array.from({ length: 6 }, (_, index) =>
+			createIntentRegistry({
+				store: index % 2 === 0 ? a : b,
+				newKey: () => "same-key",
+				now: fixedClock,
+			}),
+		);
+		const results = await Promise.all(
+			registries.map((registry) => registry.begin({ scope, command: grant })),
+		);
+		expect(results.filter((result) => result.admitted)).toHaveLength(1);
+		expect(storage.values.size).toBe(1);
+		const [stored] = [...storage.values.values()];
+		const admitted = results.find((result) => result.admitted);
+		expect(stored).toBe(serializeIntentRecord(admitted?.record as IntentRecord));
+	});
+
+	test("a retried callback that finds a peer's identical bytes is not an admission", async () => {
+		// The bytes a peer with the same key and clock writes, learned from a throwaway store.
+		const probe = await createIntentRegistry({
+			store: createMemoryIntentStore(),
+			newKey: () => "same-key",
+			now: fixedClock,
+		}).begin({ scope, command: grant });
+		const peer = serializeIntentRecord(probe.record);
+		// The first run saw absence, but its write lost a conflict to that peer; the retry sees it.
+		const { store, values } = retryingStore((map) => map.set(probe.record.intentId, peer));
+		const result = await createIntentRegistry({
+			store,
+			newKey: () => "same-key",
+			now: fixedClock,
+		}).begin({ scope, command: grant });
+		expect(result.admitted).toBe(false);
+		expect(values.get(probe.record.intentId)).toBe(peer);
+		expect(serializeIntentRecord(result.record)).toBe(peer);
+	});
+
+	test("a retried callback that finds absence on its committed run admits", async () => {
+		const other = createIntentRegistry({
+			store: createMemoryIntentStore(),
+			newKey: () => "peer-key",
+			now: fixedClock,
+		});
+		const peer = await other.begin({ scope, command: grant });
+		const { store, values } = retryingStore((map) => map.delete(peer.record.intentId));
+		// The first run sees the peer's record; the peer's record is then settled (deleted).
+		values.set(peer.record.intentId, serializeIntentRecord(peer.record));
+		const result = await createIntentRegistry({
+			store,
+			newKey: () => "own-key",
+			now: fixedClock,
+		}).begin({ scope, command: grant });
+		expect(result.admitted).toBe(true);
+		expect(result.record.idempotencyKey).toBe("own-key");
+		expect(values.get(peer.record.intentId)).toBe(serializeIntentRecord(result.record));
+	});
+
+	test("a store that reports creation but persisted other bytes admits nobody", async () => {
+		const values = new Map<string, string>();
+		let foreign: string | undefined;
+		const lossy: IntentStore = {
+			durability: "durable",
+			async update(id, change) {
+				const next = change(values.get(id) ?? null);
+				// The write is acknowledged, but a non-cooperating writer's record is what persisted.
+				if (typeof next === "string") values.set(id, foreign ?? next);
+				return values.get(id) ?? null;
+			},
+			async read(id) {
+				return values.get(id) ?? null;
+			},
+			async entries() {
+				return [...values];
+			},
+		};
+		const probe = await createIntentRegistry({
+			store: createMemoryIntentStore(),
+			newKey: () => "foreign-key",
+			now: fixedClock,
+		}).begin({ scope, command: grant });
+		foreign = serializeIntentRecord(probe.record);
+		const result = await createIntentRegistry({
+			store: lossy,
+			newKey: () => "own-key",
+			now: fixedClock,
+		}).begin({ scope, command: grant });
+		expect(result.admitted).toBe(false);
+		expect(result.record.idempotencyKey).toBe("foreign-key");
+	});
+
+	test("transition reports `changed` from the committed run only", async () => {
+		const seed = await createIntentRegistry({
+			store: createMemoryIntentStore(),
+			newKey: () => "k",
+			now: fixedClock,
+		}).begin({ scope, command: grant });
+		const id = seed.record.intentId;
+		const bumped = serializeIntentRecord({ ...seed.record, attempts: 2 });
+		const { store, values } = retryingStore((map) => map.set(id, bumped));
+		values.set(id, serializeIntentRecord(seed.record));
+		const registry = createIntentRegistry({ store, now: fixedClock });
+		const result = await registry.transition(id, "k", (current) =>
+			current.attempts === 1 ? null : undefined,
+		);
+		// The first run would have deleted; the committed run saw another attempt and kept it.
+		expect(result.changed).toBe(false);
+		expect(result.record?.attempts).toBe(2);
+		expect(values.get(id)).toBe(bumped);
+	});
+});
+
+describe("unavailable before anything could be sent", () => {
+	test("Web Storage without Web Locks refuses: no non-atomic get/new-key/set", async () => {
+		const registry = createIntentRegistry({
+			store: createWebStorageIntentStore({ storage: mapStorage(), locks: undefined }),
+		});
+		expect(await rejection(registry.begin({ scope, command: grant }))).toBe(
+			"ATOMICITY_UNAVAILABLE",
+		);
+	});
+
+	test("no storage, a failing write, and a write that does not stick are all STORAGE_UNAVAILABLE", async () => {
+		const locks = sharedLocks();
+		const none = createIntentRegistry({
+			store: createWebStorageIntentStore({ storage: undefined, locks }),
+		});
+		expect(await rejection(none.begin({ scope, command: grant }))).toBe("STORAGE_UNAVAILABLE");
+		const quota = mapStorage();
+		quota.setItem = () => {
+			throw new Error("QuotaExceededError");
+		};
+		const full = createIntentRegistry({
+			store: createWebStorageIntentStore({ storage: quota, locks }),
+		});
+		expect(await rejection(full.begin({ scope, command: grant }))).toBe("STORAGE_UNAVAILABLE");
+		const lossy = mapStorage();
+		lossy.setItem = () => undefined;
+		const dropped = createIntentRegistry({
+			store: createWebStorageIntentStore({ storage: lossy, locks }),
+		});
+		expect(await rejection(dropped.begin({ scope, command: grant }))).toBe("STORAGE_UNAVAILABLE");
+	});
+
+	test("the default store outside a browser refuses; there is no memory fallback", async () => {
+		await withoutGlobal("localStorage", async () => {
+			const registry = createIntentRegistry();
+			expect(await rejection(registry.begin({ scope, command: grant }))).toBe(
+				"STORAGE_UNAVAILABLE",
+			);
+		});
+	});
+
+	test("missing Web Crypto is CRYPTO_UNAVAILABLE", async () => {
+		const registry = createIntentRegistry({ store: createMemoryIntentStore() });
+		await withoutGlobal("crypto", async () => {
+			expect(await rejection(registry.begin({ scope, command: grant }))).toBe("CRYPTO_UNAVAILABLE");
+		});
+	});
+
+	test("a 129-character key is refused; 128 is accepted", async () => {
+		const long = createIntentRegistry({
+			store: createMemoryIntentStore(),
+			newKey: () => "k".repeat(129),
+		});
+		expect(await rejection(long.begin({ scope, command: grant }))).toBe("IDEMPOTENCY_KEY_INVALID");
+		const ok = createIntentRegistry({
+			store: createMemoryIntentStore(),
+			newKey: () => "k".repeat(128),
+		});
+		expect((await ok.begin({ scope, command: grant })).admitted).toBe(true);
+	});
+
+	test("an unreadable record fails closed instead of minting a second key", async () => {
+		const store = createMemoryIntentStore();
+		const registry = createIntentRegistry({ store, newKey: () => "k1" });
+		const first = await registry.begin({ scope, command: grant });
+		await store.update(first.record.intentId, () => '{"v":1,"key":"k1"}');
+		expect(await rejection(registry.begin({ scope, command: grant }))).toBe("STORAGE_UNAVAILABLE");
+	});
+});
+
+describe("secret-minimal durable record", () => {
+	test("stores only digests, kind, key, status, times and window", async () => {
+		const { storage, a } = twoTabs();
+		// A fixed clock and fixed keys: a real timestamp or a random key can contain one of the
+		// short needles below ("2030", "p1") by chance.
+		let n = 0;
+		const registry = createIntentRegistry({
+			store: a,
+			retryWindow: { serverRetentionMs: 86_400_000 },
+			now: () => 1_700_000_000_000,
+			newKey: () => `key-${++n}`,
+		});
+		await registry.begin({ scope, command: invite });
+		await registry.begin({ scope, command: grant });
+		const text = [...storage.values.entries()].flat().join("\n");
+		for (const secret of [
+			"secret.person",
+			"example.test",
+			"viewer",
+			"editor",
+			"project_1",
+			"tenant_a",
+			"user:owner",
+			"p1",
+			"2030",
+		]) {
+			expect(text.includes(secret)).toBe(false);
+		}
+		for (const value of storage.values.values()) {
+			expect(Object.keys(JSON.parse(value)).sort()).toEqual([
+				"attempts",
+				"createdAt",
+				"key",
+				"kind",
+				"resource",
+				"retentionMs",
+				"sentAt",
+				"status",
+				"updatedAt",
+				"v",
+			]);
+		}
+	});
+});
+
+describe("retry window", () => {
+	const record: IntentRecord = {
+		intentId: "a".repeat(64),
+		resourceDigest: "b".repeat(64),
+		kind: "grantRole",
+		idempotencyKey: "k",
+		status: "unknown",
+		createdAt: 1_000,
+		sentAt: 1_000,
+		updatedAt: 1_000,
+		retentionMs: 10_000,
+		attempts: 1,
+	};
+	test("open strictly inside the declared retention, closed at the boundary", () => {
+		const window = { serverRetentionMs: 10_000 };
+		expect(retryBlock(record, 10_999, window)).toBeUndefined();
+		expect(retryBlock(record, 11_000, window)).toBe("RETRY_WINDOW_EXPIRED");
+		// The smaller of the recorded and the configured window applies.
+		expect(retryBlock(record, 6_000, { serverRetentionMs: 5_000 })).toBe("RETRY_WINDOW_EXPIRED");
+		expect(retryBlock({ ...record, retentionMs: 2_000 }, 3_500, window)).toBe(
+			"RETRY_WINDOW_EXPIRED",
+		);
+	});
+	test("undeclared window and a clock earlier than the record block", () => {
+		expect(retryBlock(record, 2_000, undefined)).toBe("RETRY_WINDOW_UNDECLARED");
+		expect(retryBlock({ ...record, retentionMs: null }, 2_000, { serverRetentionMs: 10_000 })).toBe(
+			"RETRY_WINDOW_UNDECLARED",
+		);
+		expect(retryBlock(record, 999, { serverRetentionMs: 10_000 })).toBe("CLOCK_ROLLBACK");
+		expect(retryBlock({ ...record, updatedAt: 5_000 }, 4_000, { serverRetentionMs: 10_000 })).toBe(
+			"CLOCK_ROLLBACK",
+		);
+	});
+});

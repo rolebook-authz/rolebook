@@ -1,0 +1,142 @@
+{
+	"registry": "https://registry.npmjs.org",
+	"repository": "https://github.com/rolebook-authz/rolebook",
+	"defaultBranch": "main",
+	"checkedOn": "2026-11-07",
+	"publication": "none",
+	"notes": "No package in this inventory has been published to npm yet (latestPublished is null for every entry). intendedVersion is the initial version selected in each workspace manifest, not an extra bump. The root Core package is scoped as @rolebook/core because the unscoped npm package name rolebook belongs to an unrelated project. This file tracks intended package versions and publication state; it does not publish anything.",
+	"packages": [
+		{
+			"name": "@rolebook/core",
+			"directory": ".",
+			"intendedVersion": "4.0.0",
+			"latestPublished": null
+		},
+		{
+			"name": "@rolebook/sharing",
+			"directory": "packages/sharing",
+			"intendedVersion": "0.1.0",
+			"latestPublished": null
+		},
+		{
+			"name": "@rolebook/sharing-postgres",
+			"directory": "packages/sharing-postgres",
+			"intendedVersion": "0.1.0",
+			"latestPublished": null
+		},
+		{
+			"name": "@rolebook/sharing-sqlite",
+			"directory": "packages/sharing-sqlite",
+			"intendedVersion": "0.1.0",
+			"latestPublished": null
+		},
+		{
+			"name": "@rolebook/sharing-better-auth",
+			"directory": "packages/sharing-better-auth",
+			"intendedVersion": "0.1.0",
+			"latestPublished": null
+		},
+		{
+			"name": "@rolebook/sharing-clerk",
+			"directory": "packages/sharing-clerk",
+			"intendedVersion": "0.1.0",
+			"latestPublished": null
+		},
+		{
+			"name": "@rolebook/sharing-workos",
+			"directory": "packages/sharing-workos",
+			"intendedVersion": "0.1.0",
+			"latestPublished": null
+		},
+		{
+			"name": "@rolebook/sharing-testkit",
+			"directory": "packages/sharing-testkit",
+			"intendedVersion": "0.1.0",
+			"latestPublished": null
+		},
+		{
+			"name": "@rolebook/http",
+			"directory": "packages/http",
+			"intendedVersion": "0.1.0",
+			"latestPublished": null
+		},
+		{
+			"name": "@rolebook/server",
+			"directory": "packages/server",
+			"intendedVersion": "0.1.0",
+			"latestPublished": null
+		},
+		{
+			"name": "@rolebook/client",
+			"directory": "packages/client",
+			"intendedVersion": "0.1.0",
+			"latestPublished": null
+		},
+		{
+			"name": "@rolebook/connector-protocol",
+			"directory": "packages/connector-protocol",
+			"intendedVersion": "0.1.0",
+			"latestPublished": null
+		},
+		{
+			"name": "@rolebook/connector",
+			"directory": "packages/connector",
+			"intendedVersion": "0.1.0",
+			"latestPublished": null
+		},
+		{
+			"name": "@rolebook/cli",
+			"directory": "packages/cli",
+			"intendedVersion": "0.1.0",
+			"latestPublished": null
+		},
+		{
+			"name": "@rolebook/react",
+			"directory": "packages/react",
+			"intendedVersion": "0.1.0",
+			"latestPublished": null
+		},
+		{
+			"name": "@rolebook/better-auth",
+			"directory": "packages/better-auth",
+			"intendedVersion": "0.1.0",
+			"latestPublished": null
+		},
+		{
+			"name": "@rolebook/teams",
+			"directory": "packages/teams",
+			"intendedVersion": "0.1.0",
+			"latestPublished": null
+		},
+		{
+			"name": "@rolebook/migrate",
+			"directory": "packages/migrate",
+			"intendedVersion": "0.1.0",
+			"latestPublished": null
+		},
+		{
+			"name": "@rolebook/scalars-p1",
+			"directory": "packages/scalars-p1",
+			"intendedVersion": "0.1.0",
+			"latestPublished": null
+		},
+		{
+			"name": "@rolebook/decision-service",
+			"directory": "packages/decision-service",
+			"intendedVersion": "0.1.0",
+			"latestPublished": null
+		},
+		{
+			"name": "@rolebook/offline",
+			"directory": "packages/offline",
+			"intendedVersion": "0.1.0",
+			"latestPublished": null
+		},
+		{
+			"name": "@rolebook/guardrails",
+			"directory": "packages/guardrails",
+			"intendedVersion": "0.1.0",
+			"latestPublished": null
+		}
+	]
+}

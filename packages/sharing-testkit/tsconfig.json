@@ -1,0 +1,18 @@
+{
+	"extends": "../../tsconfig.json",
+	"compilerOptions": {
+		"noEmit": false,
+		"rootDir": "src",
+		"outDir": "dist",
+		"declaration": true,
+		"declarationMap": true,
+		"sourceMap": true,
+		"types": ["node"],
+		"paths": {
+			"@rolebook/core": ["../../dist/index"],
+			"@rolebook/core/authoring": ["../../dist/authoring"]
+		}
+	},
+	"include": ["src/**/*.ts"],
+	"exclude": ["dist", "tests"]
+}

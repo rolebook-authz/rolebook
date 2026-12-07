@@ -1,0 +1,8 @@
+env = false
+
+[test]
+# The P1 scanner, number conversion and limits are gated here. Test helpers, the independent
+# oracle and the mutation worker are excluded; mutants run in child processes and are not counted.
+coverageThreshold = { lines = 1.0, functions = 1.0 }
+coverageSkipTestFiles = true
+coveragePathIgnorePatterns = ["tests/**"]

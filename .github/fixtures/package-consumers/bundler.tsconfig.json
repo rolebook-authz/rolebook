@@ -1,0 +1,13 @@
+{
+	"compilerOptions": {
+		"module": "ESNext",
+		"moduleResolution": "bundler",
+		"target": "ES2022",
+		"strict": true,
+		"skipLibCheck": false,
+		"noEmit": true,
+		"verbatimModuleSyntax": true,
+		"types": ["node"]
+	},
+	"files": []
+}

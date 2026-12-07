@@ -1,0 +1,141 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import {
+	BuildFailure,
+	type Manifest,
+	type Mode,
+	PACKAGE_DIRS,
+	type Requirement,
+	type Resolution,
+	type Resolver,
+} from "./manifest.js";
+
+export interface NpmResult {
+	readonly exitCode: number;
+	readonly stdout: string;
+	readonly stderr: string;
+}
+
+/** 404 is unpublished. Any other npm failure is an error the build aborts on. */
+export function classifyNpmView(
+	exitCode: number,
+	stdout: string,
+	stderr: string,
+): string[] | "unpublished" {
+	const combined = `${stdout}\n${stderr}`;
+	if (exitCode !== 0) {
+		if (/E404|404 Not Found/.test(combined)) return "unpublished";
+		throw new BuildFailure(
+			stdout.trim() || stderr.trim() || "npm",
+			`npm view failed with status ${exitCode}`,
+		);
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(stdout);
+	} catch (error) {
+		throw new BuildFailure(
+			"npm",
+			error instanceof Error ? error.message : "npm view did not return JSON",
+		);
+	}
+	if (typeof parsed === "string") return [parsed];
+	if (Array.isArray(parsed) && parsed.every((item) => typeof item === "string")) return parsed;
+	throw new BuildFailure("npm", "npm view versions JSON was not a string or an array of strings");
+}
+
+export async function fetchPublishedVersions(
+	packageName: string,
+	run: (packageName: string) => NpmResult | Promise<NpmResult> = defaultNpmView,
+): Promise<string[] | "unpublished"> {
+	const result = await run(packageName);
+	return classifyNpmView(result.exitCode, result.stdout, result.stderr);
+}
+
+function defaultNpmView(packageName: string): NpmResult {
+	const result = Bun.spawnSync({
+		cmd: ["npm", "view", packageName, "versions", "--json"],
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	return {
+		exitCode: result.exitCode,
+		stdout: result.stdout.toString(),
+		stderr: result.stderr.toString(),
+	};
+}
+
+function satisfying(versions: readonly string[], range: string): Resolution {
+	const matches = versions.filter((version) => {
+		try {
+			return Bun.semver.satisfies(version, range);
+		} catch {
+			return false;
+		}
+	});
+	if (matches.length === 0) return { resolved: false };
+	matches.sort((left, right) => Bun.semver.order(left, right));
+	const lowest = matches[0];
+	const highest = matches[matches.length - 1];
+	if (!lowest || !highest) return { resolved: false };
+	return { resolved: true, lowest, highest };
+}
+
+export function resolveWorkspace(requirement: Requirement, skillsRoot: string): Resolution {
+	const relative = PACKAGE_DIRS[requirement.package];
+	if (!relative) {
+		throw new BuildFailure(requirement.package, "no workspace package directory");
+	}
+	const file = resolve(skillsRoot, relative, "package.json");
+	const parsed = JSON.parse(readFileSync(file, "utf8")) as { version?: unknown };
+	if (typeof parsed.version !== "string") {
+		throw new BuildFailure(file, "workspace package has no version");
+	}
+	if (!Bun.semver.satisfies(parsed.version, requirement.range)) {
+		throw new BuildFailure(
+			file,
+			`workspace version ${parsed.version} does not satisfy ${requirement.range}`,
+		);
+	}
+	return { resolved: true, lowest: parsed.version, highest: parsed.version };
+}
+
+export async function resolveRelease(requirement: Requirement): Promise<Resolution> {
+	const versions = await fetchPublishedVersions(requirement.package);
+	if (versions === "unpublished") return { resolved: false };
+	return satisfying(versions, requirement.range);
+}
+
+export async function resolveAll(
+	manifest: Manifest,
+	mode: Mode,
+	skillsRoot: string,
+	resolver?: Resolver,
+): Promise<Map<string, Resolution>> {
+	const resolutions = new Map<string, Resolution>();
+	for (const requirement of manifest.requirements) {
+		const resolution = resolver
+			? await resolver(requirement)
+			: mode === "workspace"
+				? resolveWorkspace(requirement, skillsRoot)
+				: await resolveRelease(requirement);
+		resolutions.set(requirement.id, resolution);
+	}
+	return resolutions;
+}
+
+export function skipReason(
+	requires: readonly string[],
+	requiresAny: readonly (readonly string[])[],
+	resolutions: ReadonlyMap<string, Resolution>,
+): string | undefined {
+	for (const id of requires) {
+		if (!resolutions.get(id)?.resolved) return `requires ${id} is unresolved`;
+	}
+	for (const group of requiresAny) {
+		if (!group.some((id) => resolutions.get(id)?.resolved)) {
+			return `requiresAny group ${group.join(" ")} has no resolved member`;
+		}
+	}
+	return undefined;
+}

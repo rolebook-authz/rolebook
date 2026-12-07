@@ -1,0 +1,11 @@
+{
+	"resources": [
+		{
+			"resource": {
+				"type": "project",
+				"id": "project_2"
+			}
+		}
+	],
+	"exhausted": true
+}

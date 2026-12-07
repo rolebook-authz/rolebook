@@ -1,0 +1,70 @@
+name: Bug report
+description: A public authorization bug with a minimal reproduction.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Suspected security vulnerabilities go through the private route in
+        [SECURITY.md](https://github.com/rolebook-authz/rolebook/blob/main/SECURITY.md):
+        [open a private report](https://github.com/rolebook-authz/rolebook/security/advisories/new).
+        Do not put vulnerability details, proof-of-concept code, credentials, or customer data here.
+
+        A useful report is a failing case or a minimal policy.
+
+  - type: textarea
+    id: package_versions
+    attributes:
+      label: Package versions
+      description: Package versions, or an unpublished commit SHA if the packages are not released.
+    validations:
+      required: true
+
+  - type: input
+    id: runtime
+    attributes:
+      label: Runtime
+      description: Runtime version and operating system. Example, Node 24.0.0 on Linux.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: Fenced minimal sanitized code, or a link to it. No secrets, production policies, personal data, or wholesale logs.
+      placeholder: |
+        ```ts
+        // minimal policy and the call that fails
+        ```
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected authorization result
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual authorization result
+    validations:
+      required: true
+
+  - type: textarea
+    id: extra_context
+    attributes:
+      label: Extra context
+      description: Optional. Do not attach real tokens, production policies, personal data, or logs wholesale.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: safety_ack
+    attributes:
+      label: Safety
+      options:
+        - label: This report has no secrets or customer data, and it is appropriate as a public issue.
+          required: true

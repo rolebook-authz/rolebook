@@ -1,0 +1,598 @@
+---
+title: Decision service
+description: "@rolebook/decision-service: authenticated single and batch Core checks through a Fetch handler."
+---
+
+`@rolebook/decision-service` answers Rolebook Core checks for other services over HTTP. A caller
+names a subject, a resource and a concrete action; the service authenticates the caller, loads the
+authoritative facts through a provider your deployment registers, evaluates them with the
+[engine](/docs/api), and returns either a completed decision or a typed no-decision.
+
+Use it when a service that does not embed the engine needs the same answers, including services in
+other languages. To serve the Sharing operations to a browser or an SDK, use the
+[Sharing HTTP API](/docs/http-api) instead. [Choose how decisions run](/docs/choosing) compares the
+two, and the [security model](/docs/security-model#the-decision-service) states what the service
+guarantees and what your deployment establishes.
+
+<InstallNote>
+  `@rolebook/core` and `@rolebook/decision-service` are not on npm yet. The npm package named `rolebook` is an unrelated project, so do not install it.
+</InstallNote>
+
+## Create the service
+
+`createDecisionService(config)` returns `{ fetch, replaceRegistry, close }`. The root entry has no
+listener, credential verifier, authority source or default clock: each one is an explicit dependency
+that your deployment supplies. The optional subpath entries provide first-party ones: a hardened
+HTTP/TLS listener and container image, JWKS and mTLS credential verifiers, and read-only Sharing
+authority providers for PostgreSQL and SQLite. See
+[Decision service deployment](/docs/decision-service-deployment).
+
+```ts title="decisions.ts" group=service
+import {
+  createDecisionService,
+  type AuthorityProvider,
+  type Clock,
+  type CredentialVerifier,
+} from "@rolebook/decision-service";
+
+// Supplied and qualified by your deployment, or built with the first-party subpath entries.
+declare const clock: Clock; // wall and monotonic time
+declare const randomBytes: (length: number) => Uint8Array; // a cryptographically secure source
+declare const credentialVerifier: CredentialVerifier; // your issuer, audience, expiry and revocation
+declare const directoryProvider: AuthorityProvider; // loads assignments and resources from your source
+declare const policyBytes: Uint8Array; // the raw JSON bytes of the Rolebook policy, at most 1 MiB
+
+export const service = createDecisionService({
+  clock,
+  randomBytes,
+  credentialVerifier,
+  initialRegistry: {
+    grants: [
+      {
+        credentialId: "cred-billing",
+        actorId: "svc-billing",
+        scopeId: "acme",
+        operations: ["check", "check_batch"],
+        subjectSelector: { kind: "any_in_scope" },
+      },
+    ],
+    scopes: [
+      {
+        scopeId: "acme",
+        generation: "acme-2026-11-12",
+        modelId: "main",
+        policyGeneration: "policy-41",
+        policyP1: policyBytes,
+        authorityProfileId: "acme-directory/v3",
+        provider: directoryProvider,
+        maxFactAgeMs: 5000,
+      },
+    ],
+  },
+});
+
+// Mount `service.fetch` in your trusted HTTP host.
+```
+
+The configuration is copied, validated and frozen; an invalid one throws `TypeError`. `fetch` never
+rejects. `replaceRegistry(next)` validates and compiles the whole next registry and then publishes
+it in one step; a failure throws and keeps the current one. `close()` refuses new calls, aborts active
+work and resolves once every started verifier and provider call has settled.
+
+## Routes and requests
+
+| Route | Body |
+| --- | --- |
+| `POST /v1/scopes/{scopeId}/decisions:check` | `CheckEnvelope`: one `check` |
+| `POST /v1/scopes/{scopeId}/decisions:checkBatch` | `BatchEnvelope`: 1 to 100 `checks`, each with a unique `id` |
+
+The request and response media type is `application/vnd.rolebook.decision-service.v1+json`, and the
+caller sends `Authorization: Bearer <token>` or, under `transportAuth: "mtls"` or
+`"bearer_or_mtls"`, presents a TLS client certificate the host verified. The Go, Python and Rust SDKs
+include decision clients that send these requests and validate the responses for you; see
+[decision clients](/docs/decision-service-deployment#decision-clients). A request identifies the subject, the resource, the
+action and optionally one field. It cannot carry policies, assignments, memberships, context or
+resource facts, and an object with an unknown member is refused.
+
+```ts title="caller.ts" group=caller
+import type { CheckEnvelope, Decision, NoDecision } from "@rolebook/decision-service";
+
+declare const serviceUrl: string; // where your host mounts the service
+declare const token: string; // the calling service's credential
+
+// Written by your application; the TypeScript package exports no client parser. It must throw unless the
+// response has the expected media type, a closed body of the documented shape, an `allowed` that
+// agrees with `code`, and an `error` that belongs to the HTTP status it arrived with.
+declare const decodeCheckResponse: (response: Response) => Promise<Decision | NoDecision>;
+
+const body: CheckEnvelope = {
+  contract: "rolebook/decision-service/v1",
+  semanticProfile: "rolebook/core-v4",
+  scalarProfile: "rolebook/scalars-p1/v1",
+  model: { kind: "current" },
+  freshness: { kind: "captured_inputs" },
+  check: {
+    subject: { type: "user", id: "alice" },
+    resource: { type: "project", id: "p1" },
+    action: "read",
+  },
+};
+
+const response = await fetch(`${serviceUrl}/v1/scopes/acme/decisions:check`, {
+  method: "POST",
+  headers: {
+    authorization: `Bearer ${token}`,
+    "content-type": "application/vnd.rolebook.decision-service.v1+json",
+  },
+  body: JSON.stringify(body),
+});
+
+// Validate before trusting anything in the body. A thrown error here is a failed call, not a denial.
+const result = await decodeCheckResponse(response);
+
+if (result.kind === "decision") {
+  if (!result.allowed) throw new Error(`denied: ${result.code}`);
+} else {
+  // Not an answer about access. Do not proceed, and report it as an availability problem.
+  throw new Error(`no decision: ${result.error}`);
+}
+```
+
+Never cast the response body to a result type and branch on it. Your decoder is the only thing
+between the wire and an access decision, so it validates all of the following and throws on any
+mismatch: the HTTP status, the response media type, a closed body with no unknown members, `allowed`
+being `true` exactly when `code` is `ALLOWED`, and each `error` arriving with its own status from the
+table below. A network failure or a decoder error is a failed call, never a denial and never an allow.
+
+Every response also carries `requestId` in the body and in `X-Request-Id`, with one exception: a 500
+`internal_fault` sent when no request ID could be generated has none, so a decoder must accept that
+body without it.
+
+## Authentication and grants
+
+Authentication identifies the calling actor and runs before the body is read. The verifier returns
+a `CredentialIdentity`, or `null` for a credential that is not valid; there is no anonymous
+fallback. Grants then decide what that actor may ask: each one maps a credential and actor to one
+scope and its operations. A `bound` grant may check only its own subject, and `any_in_scope` may
+check any subject in the scope. An unknown scope, another scope, another actor and an ungranted
+operation all answer the same `forbidden`. Every item of a batch passes preflight before any
+authority provider runs.
+
+`transportAuth` chooses the caller evidence: `"bearer"` (the default) requires one Bearer header;
+`"mtls"` requires a verified TLS client certificate, which the host passes as
+`service.fetch(request, { peerCertificate })`; `"bearer_or_mtls"` accepts either. The certificate is
+server-only evidence and is never read from request headers. A malformed `Authorization` header is
+401 and never falls back to the certificate, and missing both is 401.
+
+## Authority providers
+
+For each check the service calls `provider.load(input)` with the scope, actor, subject, resource,
+permission, optional field and the pinned policy identity. The provider returns one of three
+results:
+
+| Result | Meaning | Outcome |
+| --- | --- | --- |
+| `{ kind: "complete", bytes }` | The raw bytes of one `AuthorityDocument`, at most 1 MiB | Evaluated when the document is valid and fresh |
+| `{ kind: "not_found" }` | The subject or resource is confirmed absent | 403 `subject_or_resource_unavailable` |
+| `{ kind: "unavailable" }`, or a throw | The source could not be read | 503 `authority_unavailable` |
+
+The statuses in this table are for a single check. In a batch that passed preflight, a failed
+provider outcome is a `no_decision` item inside the HTTP 200 response, and valid authority still
+produces a decision for its item; only a failure of the whole request changes the batch's status.
+
+A document must name the requested subject and resource, the scope, the pinned policy generation
+and digest, and an `observedAtMs` no older than the scope's `maxFactAgeMs`; otherwise the result is
+a no-decision. Its `binding` and `resource` go to the engine unchanged. Produce the bytes from your
+source under the [P1 profile](/docs/scalars-p1); `sourceRevision` is opaque evidence and not an
+ordering token or a write fence.
+
+## Decisions and no-decisions
+
+Only `ALLOWED`, `EXPLICIT_DENY` and `NOT_GRANTED` are completed decisions, returned with HTTP 200
+together with the policy generation and digest that were used and the times the facts were observed
+and evaluated. An unavailable provider, an invalid authority document, a timeout or a registry
+replacement during the request is a no-decision. It never becomes a denial or an allow, and nothing
+falls back to cached facts, caller facts or empty authority. A batch answers each item in input
+order and keeps a failed item apart from a failed whole request. Responses carry no reasons,
+policies, facts, assignments or matched roles.
+
+| Status | `error` |
+| --- | --- |
+| 400 | `malformed_input`, `unsupported_profile`, `unsupported_model`, `unsupported_freshness` |
+| 401 | `unauthenticated` |
+| 403 | `forbidden`, `subject_or_resource_unavailable` |
+| 404, 405 | `route_not_found`, `method_not_allowed` |
+| 413, 415 | `request_too_large`, `unsupported_media` |
+| 429 | `scope_busy` |
+| 500 | `internal_fault` |
+| 503 | `service_busy`, `authentication_unavailable`, `authority_unavailable`, `authority_invalid`, `configuration_changed`, `clock_unavailable` |
+| 504 | `deadline_exceeded` |
+
+Core's validation codes map to `authority_invalid`, because the caller's request already passed
+preflight; see [how engine codes map](/docs/authorization-decisions#decisions-from-the-decision-service-and-offline-snapshots).
+A decision is an observation at the decision point, not a transaction fence for a later write.
+
+## Limits
+
+| Budget | Value |
+| --- | --- |
+| Request body, single and batch | 64 KiB and 256 KiB |
+| Policy and authority document | 1 MiB each |
+| Overall deadline, single and batch | 2 seconds and 5 seconds |
+| Authentication, and each provider call | 500 ms and 1 second |
+| Credential verifications in flight per service instance | 64, abandoned ones included until they settle, then `service_busy` |
+| Concurrent authenticated requests per service instance | 32, then `service_busy` |
+| Concurrent requests per scope, within that instance | 8, then `scope_busy` |
+| Concurrent provider calls per scope, within that instance | 8, then `scope_busy` |
+| Provider calls of one batch at once | 4, started in input order |
+| `maxFactAgeMs` | 0 to 60,000 |
+
+These are fixed admission budgets, not performance figures. The concurrency limits belong to one
+service instance: each `createDecisionService()` result has its own 64 / 32 and its own per-scope limits,
+and they carry over when you replace its registry. A request takes one of the 32 only after `verify()`
+authenticated it, so a slow, failing or hanging verification never holds capacity of authenticated work. A timed-out callback keeps the capacity it
+occupies in that instance until it actually settles, so abandoned work cannot grow without bound;
+JavaScript cannot forcibly stop a promise or synchronous code, so verifiers and providers must be
+nonblocking.
+
+## Deployment responsibilities
+
+Before you expose the service, supply and qualify each of the following against its real source.
+Tests that use stand-ins do not establish these properties.
+
+- **A credential verifier**, checked against its real issuer, audience, expiry, revocation and key
+  custody. The first-party JWKS and mTLS verifiers still need your issuer, audience, trust anchors
+  and identity table qualified.
+- **An authority provider for each scope.** The service cannot tell whether a document marked
+  `complete: true` is complete: a provider that omits a deny assignment produces an allow the
+  service cannot detect. Qualify scope isolation, complete assignments including denies and flat
+  memberships, complete ordered ancestry, resource existence, and confirmed absence versus
+  unavailable data.
+- **A trusted HTTP host** that terminates TLS, rejects duplicate headers, normalizes the raw request
+  target before it constructs the `Request`, and owns rate limiting and connection teardown. The
+  first-party listener does all of these; another host must too.
+- **Clocks.** Freshness compares the provider's `observedAtMs` with the service's wall clock, so
+  the accuracy between the two is yours to maintain.
+
+The service answers checks against the current policy of a scope from facts its provider loads.
+Listing, explanations, sharing changes and protected writes belong to the
+[Sharing packages](/docs/sharing).
+
+## API reference
+
+### `createDecisionService`
+
+```ts api="@rolebook/decision-service"
+function createDecisionService(config: DecisionServiceConfig): DecisionService;
+```
+
+### `AuthorityDocument`
+
+```ts api="@rolebook/decision-service"
+interface AuthorityDocument {
+  readonly authorityProfileId: string;
+  readonly scopeId: string;
+  readonly modelId: string;
+  readonly policyGeneration: string;
+  readonly policyDigest: string;
+  readonly observedAtMs: number;
+  readonly sourceRevision: string;
+  readonly complete: true;
+  readonly binding: CoreBindInput;
+  readonly resource: CoreTrustedResource;
+}
+```
+
+### `AuthorityLoadInput`
+
+```ts api="@rolebook/decision-service"
+interface AuthorityLoadInput {
+  readonly scopeId: string;
+  readonly actorId: string;
+  readonly subject: Ref;
+  readonly resource: Ref;
+  readonly permission: string;
+  readonly field?: string;
+  readonly modelId: string;
+  readonly policyGeneration: string;
+  readonly policyDigest: string;
+  readonly requestId: string;
+  readonly itemId?: string;
+  readonly signal: AbortSignal;
+  readonly deadlineMonotonicMs: number;
+}
+```
+
+### `AuthorityLoadResult`
+
+```ts api="@rolebook/decision-service"
+type AuthorityLoadResult = {
+  readonly kind: "complete";
+  readonly bytes: Uint8Array;
+} | {
+  readonly kind: "not_found";
+} | {
+  readonly kind: "unavailable";
+};
+```
+
+### `AuthorityProvider`
+
+```ts api="@rolebook/decision-service"
+interface AuthorityProvider {
+  load(input: AuthorityLoadInput): Promise<AuthorityLoadResult>;
+}
+```
+
+### `BatchEnvelope`
+
+```ts api="@rolebook/decision-service"
+interface BatchEnvelope extends EnvelopeHeader {
+  readonly checks: readonly {
+    readonly id: string;
+    readonly check: CheckItem;
+  }[];
+}
+```
+
+### `BatchResponse`
+
+```ts api="@rolebook/decision-service"
+type BatchResponse = {
+  readonly kind: "batch";
+  readonly requestId: string;
+  readonly results: readonly {
+    readonly id: string;
+    readonly result: Decision | NoDecision;
+  }[];
+} | (NoDecision & {
+  readonly requestId: string;
+});
+```
+
+### `CheckEnvelope`
+
+```ts api="@rolebook/decision-service"
+interface CheckEnvelope extends EnvelopeHeader {
+  readonly check: CheckItem;
+}
+```
+
+### `CheckItem`
+
+```ts api="@rolebook/decision-service"
+interface CheckItem {
+  readonly subject: Ref;
+  readonly resource: Ref;
+  readonly action: string;
+  readonly field?: string;
+}
+```
+
+### `Clock`
+
+```ts api="@rolebook/decision-service"
+interface Clock {
+  wallNowMs(): number;
+  monotonicNowMs(): number;
+}
+```
+
+### `CoreBindInput`
+
+```ts api="@rolebook/decision-service"
+type CoreBindInput = BindInput;
+```
+
+### `CoreTrustedResource`
+
+```ts api="@rolebook/decision-service"
+type CoreTrustedResource = TrustedResource;
+```
+
+### `CredentialGrant`
+
+```ts api="@rolebook/decision-service"
+interface CredentialGrant {
+  readonly credentialId: string;
+  readonly actorId: string;
+  readonly scopeId: string;
+  readonly operations: readonly GrantOperation[];
+  readonly subjectSelector: SubjectSelector;
+}
+```
+
+### `CredentialIdentity`
+
+```ts api="@rolebook/decision-service"
+interface CredentialIdentity {
+  readonly credentialId: string;
+  readonly actorId: string;
+}
+```
+
+### `CredentialVerifier`
+
+```ts api="@rolebook/decision-service"
+interface CredentialVerifier {
+  verify(input: CredentialVerifierInput): Promise<CredentialIdentity | null>;
+}
+```
+
+### `CredentialVerifierInput`
+
+```ts api="@rolebook/decision-service"
+interface CredentialVerifierInput {
+  readonly authorization: string | undefined;
+  readonly signal: AbortSignal;
+  readonly deadlineMonotonicMs: number;
+  readonly transport?: TransportContext;
+}
+```
+
+### `Decision`
+
+```ts api="@rolebook/decision-service"
+interface Decision {
+  readonly kind: "decision";
+  readonly allowed: boolean;
+  readonly code: DecisionCode;
+  readonly policy: {
+    readonly modelId: string;
+    readonly policyGeneration: string;
+    readonly digest: string;
+  };
+  readonly consistency: {
+    readonly kind: "captured_inputs";
+    readonly observedAtMs: number;
+    readonly evaluatedAtMs: number;
+  };
+}
+```
+
+### `DecisionCode`
+
+```ts api="@rolebook/decision-service"
+type DecisionCode = "ALLOWED" | "EXPLICIT_DENY" | "NOT_GRANTED";
+```
+
+### `DecisionService`
+
+```ts api="@rolebook/decision-service"
+interface DecisionService {
+  readonly decisionTelemetryMetrics: {
+    readonly preAdmissionRefusals: number;
+    readonly bufferDropped: number;
+    readonly sinkErrors: number;
+  };
+  fetch(request: Request, transport?: TransportContext | object): Promise<Response>;
+  replaceRegistry(next: Registry): void;
+  close(): Promise<void>;
+}
+```
+
+### `DecisionServiceConfig`
+
+```ts api="@rolebook/decision-service"
+interface DecisionServiceConfig {
+  readonly clock: Clock;
+  readonly randomBytes: (length: number) => Uint8Array;
+  readonly credentialVerifier: CredentialVerifier;
+  readonly transportAuth?: TransportAuth;
+  readonly initialRegistry: Registry;
+  readonly decisionTelemetry?: import("./decision-buffer.js").ServiceDecisionTelemetry;
+  readonly onDiagnostic?: (event: DiagnosticEvent) => void;
+}
+```
+
+### `DiagnosticEvent`
+
+```ts api="@rolebook/decision-service"
+interface DiagnosticEvent {
+  readonly requestId: string;
+  readonly error: ErrorCode;
+  readonly category: string;
+  readonly profileId?: string;
+}
+```
+
+### `ErrorCode`
+
+```ts api="@rolebook/decision-service"
+type ErrorCode = "route_not_found" | "method_not_allowed" | "unauthenticated" | "forbidden" | "subject_or_resource_unavailable" | "request_too_large" | "unsupported_media" | "malformed_input" | "unsupported_profile" | "unsupported_model" | "unsupported_freshness" | "scope_busy" | "service_busy" | "authentication_unavailable" | "authority_unavailable" | "authority_invalid" | "configuration_changed" | "clock_unavailable" | "deadline_exceeded" | "internal_fault";
+```
+
+### `GrantOperation`
+
+```ts api="@rolebook/decision-service"
+type GrantOperation = "check" | "check_batch";
+```
+
+### `NoDecision`
+
+```ts api="@rolebook/decision-service"
+interface NoDecision {
+  readonly kind: "no_decision";
+  readonly error: ErrorCode;
+}
+```
+
+### `Ref`
+
+```ts api="@rolebook/decision-service"
+interface Ref {
+  readonly type: string;
+  readonly id: string;
+}
+```
+
+### `Registry`
+
+```ts api="@rolebook/decision-service"
+interface Registry {
+  readonly grants: readonly CredentialGrant[];
+  readonly scopes: readonly ScopeDeployment[];
+}
+```
+
+### `ScopeDeployment`
+
+```ts api="@rolebook/decision-service"
+interface ScopeDeployment {
+  readonly scopeId: string;
+  readonly generation: string;
+  readonly modelId: string;
+  readonly policyGeneration: string;
+  readonly policyP1: Uint8Array;
+  readonly authorityProfileId: string;
+  readonly provider: AuthorityProvider;
+  readonly maxFactAgeMs: number;
+}
+```
+
+### `SingleResponse`
+
+```ts api="@rolebook/decision-service"
+type SingleResponse = (Decision | NoDecision) & {
+  readonly requestId: string;
+};
+```
+
+### `SubjectSelector`
+
+```ts api="@rolebook/decision-service"
+type SubjectSelector = {
+  readonly kind: "bound";
+  readonly subject: Ref;
+} | {
+  readonly kind: "any_in_scope";
+};
+```
+
+### `TransportAuth`
+
+```ts api="@rolebook/decision-service"
+type TransportAuth = "bearer" | "mtls" | "bearer_or_mtls";
+```
+
+### `TransportContext`
+
+```ts api="@rolebook/decision-service"
+interface TransportContext {
+  readonly peerCertificate?: VerifiedPeerCertificate;
+}
+```
+
+### `VerifiedPeerCertificate`
+
+```ts api="@rolebook/decision-service"
+interface VerifiedPeerCertificate {
+  readonly fingerprint256: string;
+  readonly subject: string;
+  readonly issuer: string;
+  readonly subjectAltNames: readonly string[];
+  readonly serialNumber: string;
+  readonly validFromMs: number;
+  readonly validToMs: number;
+}
+```

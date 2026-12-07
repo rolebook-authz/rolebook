@@ -1,0 +1,669 @@
+import { describe, expect, test } from "bun:test";
+import {
+	type AuthorizationRequest,
+	definePolicy,
+	PolicyError,
+	type RolebookPolicy,
+	trustedResource,
+} from "@rolebook/core";
+import {
+	assessCutover,
+	createShadowComparison,
+	type ShadowBucket,
+	type ShadowComparability,
+	type ShadowNoncomparableReason,
+	type ShadowReport,
+} from "../src/index.js";
+import { createShadowComparisonWith } from "../src/shadow.js";
+
+const policy = definePolicy({
+	resources: {
+		folder: { actions: ["read"] },
+		document: { actions: ["read", "write"], parent: "folder" },
+	},
+	roles: {
+		reader: { scope: "document", rules: [{ effect: "allow", permission: "document:read" }] },
+		blocked: { scope: "document", rules: [{ effect: "deny", permission: "document:read" }] },
+	},
+});
+const otherPolicy = definePolicy({
+	resources: { document: { actions: ["read"] } },
+	roles: {
+		reader: { scope: "document", rules: [{ effect: "allow", permission: "document:read" }] },
+	},
+});
+
+const alice = { type: "user", id: "alice", attributes: { email: "alice@example.test" } };
+const doc = { type: "document", id: "doc-1" };
+const folder = { type: "folder", id: "folder-1" };
+const SAME: ShadowComparability = {
+	kind: "attested",
+	rolebookSnapshot: "snapshot-42",
+	legacySnapshot: "snapshot-42",
+	rolebookTime: "2026-11-11T10:00:00Z",
+	legacyTime: "2026-11-11T10:00:00Z",
+};
+
+function request(overrides: Partial<AuthorizationRequest> = {}): AuthorizationRequest {
+	return {
+		subject: alice,
+		assignments: [
+			{
+				subject: { type: "user", id: "alice" },
+				role: "reader",
+				scope: { resource: doc, appliesTo: "self" },
+			},
+		],
+		permission: "document:read",
+		resource: trustedResource(doc, [folder], { secret: "attribute-value" }),
+		context: { token: "context-value" },
+		...overrides,
+	};
+}
+
+function shadowOf(maxSamples = 10, runId = "run-1", forPolicy: RolebookPolicy = policy) {
+	return createShadowComparison({ policy: forPolicy, maxSamples, runId });
+}
+
+function zero(): Record<ShadowBucket, number> {
+	return {
+		match_allow: 0,
+		match_deny: 0,
+		false_allow: 0,
+		false_deny: 0,
+		rolebook_error_legacy_allow: 0,
+		rolebook_error_legacy_deny: 0,
+		noncomparable: 0,
+	};
+}
+
+function noReasons(): Record<ShadowNoncomparableReason, number> {
+	return {
+		missing_input: 0,
+		stale_snapshot: 0,
+		unsupported_semantics: 0,
+		nonreplayable_facts: 0,
+		unknown_legacy_result: 0,
+		snapshot_mismatch: 0,
+		time_mismatch: 0,
+		invalid_provenance: 0,
+		invalid_legacy_result: 0,
+	};
+}
+
+describe("A9 / S75-5: comparison buckets", () => {
+	test("every comparable bucket, under an attestation of the same facts and time", () => {
+		const shadow = shadowOf();
+		const write = request({ permission: "document:write" });
+		shadow.compare({ request: request(), legacy: "allow", comparability: SAME }); // 1 match_allow
+		shadow.compare({ request: write, legacy: "deny", comparability: SAME }); // 2 match_deny
+		shadow.compare({ request: request(), legacy: "deny", comparability: SAME }); // 3 false_allow
+		shadow.compare({ request: write, legacy: "allow", comparability: SAME }); // 4 false_deny
+		const denied = request({
+			assignments: [
+				{
+					subject: { type: "user", id: "alice" },
+					role: "blocked",
+					scope: { resource: doc, appliesTo: "self" },
+				},
+			],
+		});
+		shadow.compare({ request: denied, legacy: "deny", comparability: SAME }); // 5 explicit deny
+		const report = shadow.report();
+		expect(report.counts).toEqual({
+			...zero(),
+			match_allow: 1,
+			match_deny: 2,
+			false_allow: 1,
+			false_deny: 1,
+		});
+		expect(report.compared).toBe(5);
+		expect(report.runId).toBe("run-1");
+		expect(report.policyDigest).toMatch(/^[0-9a-f]{64}$/);
+		expect(report.samples.map((sample) => [sample.sampleId, sample.bucket])).toEqual([
+			[3, "false_allow"],
+			[4, "false_deny"],
+		]);
+	});
+
+	test("declared reasons, mismatched identities and malformed provenance are never compared", () => {
+		const shadow = shadowOf();
+		const declared = [
+			"missing_input",
+			"stale_snapshot",
+			"unsupported_semantics",
+			"nonreplayable_facts",
+			"unknown_legacy_result",
+		] as const;
+		for (const reason of declared)
+			shadow.compare({
+				request: request(),
+				legacy: "deny",
+				comparability: { kind: "noncomparable", reason },
+			});
+		const malformed: unknown[] = [
+			undefined,
+			null,
+			{},
+			{ kind: "noncomparable", reason: "because" },
+			{ kind: "comparable" },
+			{ ...SAME, rolebookSnapshot: "" },
+			{ ...SAME, legacyTime: "has space" },
+			{ ...SAME, legacySnapshot: "x".repeat(257) },
+			{ ...SAME, rolebookTime: 7 },
+			Object.defineProperty({ ...SAME }, "kind", { get: () => "attested", enumerable: true }),
+		];
+		for (const comparability of malformed)
+			shadow.compare({
+				request: request(),
+				legacy: "deny",
+				comparability: comparability as ShadowComparability,
+			});
+		shadow.compare({
+			request: request(),
+			legacy: "deny",
+			comparability: { ...SAME, legacySnapshot: "snapshot-41" },
+		});
+		shadow.compare({
+			request: request(),
+			legacy: "deny",
+			comparability: { ...SAME, legacyTime: "2026-11-11T09:59:59Z" },
+		});
+		shadow.compare({ request: request(), legacy: "unknown", comparability: SAME });
+		shadow.compare({ request: request(), legacy: "maybe" as never, comparability: SAME });
+		const report = shadow.report();
+		expect(report.noncomparable).toEqual({
+			missing_input: 1,
+			stale_snapshot: 1,
+			unsupported_semantics: 1,
+			nonreplayable_facts: 1,
+			unknown_legacy_result: 2,
+			snapshot_mismatch: 1,
+			time_mismatch: 1,
+			invalid_provenance: 10,
+			invalid_legacy_result: 1,
+		});
+		expect(report.counts).toEqual({ ...zero(), noncomparable: 19 });
+		// None of them reaches the denominator or the samples, and no provenance is retained.
+		expect(report.compared).toBe(0);
+		expect(report.samples).toEqual([]);
+		expect(JSON.stringify(report)).not.toContain("snapshot-42");
+	});
+
+	test("real invalid decision codes from Core are errors, split by the legacy outcome", () => {
+		const shadow = shadowOf();
+		const invalid: AuthorizationRequest[] = [
+			request({ permission: "document:delete" }), // INVALID_REQUEST
+			request({ resource: trustedResource({ type: "folder", id: "f" }) }), // RESOURCE_MISMATCH
+			request({
+				assignments: [
+					{
+						subject: { type: "user", id: "alice" },
+						role: "ghost",
+						scope: { resource: doc, appliesTo: "self" },
+					},
+				],
+			}), // UNKNOWN_ROLE
+			request({ subject: { type: "user", id: "" } }), // INVALID_SUBJECT
+		];
+		for (const item of invalid)
+			shadow.compare({ request: item, legacy: "allow", comparability: SAME });
+		shadow.compare({
+			request: invalid[0] as AuthorizationRequest,
+			legacy: "deny",
+			comparability: SAME,
+		});
+		const report = shadow.report();
+		expect(report.counts).toEqual({
+			...zero(),
+			rolebook_error_legacy_allow: 4,
+			rolebook_error_legacy_deny: 1,
+		});
+		expect(report.compared).toBe(0);
+		expect(report.samples.map((sample) => sample.bucket)).toEqual([
+			"rolebook_error_legacy_allow",
+			"rolebook_error_legacy_allow",
+			"rolebook_error_legacy_allow",
+			"rolebook_error_legacy_allow",
+			"rolebook_error_legacy_deny",
+		]);
+	});
+
+	test("a Core throw is an error and compare never throws", () => {
+		const shadow = createShadowComparisonWith(
+			() => {
+				throw new Error("evaluator fault");
+			},
+			{ runId: "run-1", policyDigest: "0".repeat(64), maxSamples: 5 },
+		);
+		expect(() =>
+			shadow.compare({ request: request(), legacy: "allow", comparability: SAME }),
+		).not.toThrow();
+		const odd = createShadowComparisonWith(
+			() => ({ allowed: true, code: "NOT_GRANTED", reason: "", permission: "" }),
+			{ runId: "run-1", policyDigest: "0".repeat(64), maxSamples: 5 },
+		);
+		odd.compare({ request: request(), legacy: "deny", comparability: SAME });
+		expect(shadow.report().counts.rolebook_error_legacy_allow).toBe(1);
+		expect(odd.report().counts.rolebook_error_legacy_deny).toBe(1);
+		// The sample of a throw takes the permission from the request, validated.
+		expect(shadow.report().samples[0]?.permission).toBe("document:read");
+		// A decision with an empty permission keeps null rather than an empty string.
+		expect(odd.report().samples[0]?.permission).toBeNull();
+	});
+
+	test("hostile input objects never escape compare", () => {
+		const shadow = shadowOf();
+		const trap = new Proxy(
+			{},
+			{
+				getOwnPropertyDescriptor() {
+					throw new Error("trap");
+				},
+				ownKeys() {
+					throw new Error("trap");
+				},
+				getPrototypeOf() {
+					throw new Error("trap");
+				},
+			},
+		);
+		const inputs: unknown[] = [
+			undefined,
+			null,
+			"allow",
+			trap,
+			{ request: trap, legacy: "allow", comparability: SAME },
+			{
+				request: { subject: trap, permission: "x".repeat(600) },
+				legacy: "deny",
+				comparability: SAME,
+			},
+			{ request: request(), legacy: "allow", comparability: trap },
+			Object.defineProperty({ request: request(), comparability: SAME }, "legacy", {
+				get: () => "allow",
+			}),
+		];
+		for (const input of inputs) expect(() => shadow.compare(input as never)).not.toThrow();
+		const report = shadow.report();
+		expect(report.noncomparable.invalid_provenance).toBe(5);
+		expect(report.noncomparable.invalid_legacy_result).toBe(1);
+		expect(report.counts.rolebook_error_legacy_allow).toBe(1);
+		expect(report.counts.rolebook_error_legacy_deny).toBe(1);
+		expect(
+			report.samples.map((sample) => [sample.subject, sample.permission, sample.resource]),
+		).toEqual([
+			[null, null, null],
+			[null, null, null],
+		]);
+	});
+});
+
+describe("A9 / S75-7: redacted samples", () => {
+	test("a sample has exactly five keys and fresh frozen validated copies", () => {
+		const shadow = shadowOf(1);
+		const original = request();
+		shadow.compare({ request: original, legacy: "deny", comparability: SAME });
+		const [sample] = shadow.report().samples;
+		expect(sample).toEqual({
+			sampleId: 1,
+			bucket: "false_allow",
+			subject: { type: "user", id: "alice" },
+			permission: "document:read",
+			resource: { type: "document", id: "doc-1" },
+		});
+		expect(Object.keys(sample ?? {}).sort()).toEqual([
+			"bucket",
+			"permission",
+			"resource",
+			"sampleId",
+			"subject",
+		]);
+		expect(Object.keys(sample?.subject ?? {}).sort()).toEqual(["id", "type"]);
+		expect(Object.keys(sample?.resource ?? {}).sort()).toEqual(["id", "type"]);
+		expect(sample?.subject).not.toBe(original.subject);
+		expect(sample?.resource).not.toBe(original.resource.ref);
+		for (const value of [sample, sample?.subject, sample?.resource])
+			expect(Object.isFrozen(value)).toBe(true);
+		const text = JSON.stringify(shadow.report());
+		for (const secret of [
+			"alice@example.test",
+			"attribute-value",
+			"context-value",
+			"folder-1",
+			"reader",
+			"appliesTo",
+			"snapshot-42",
+		])
+			expect(text).not.toContain(secret);
+	});
+
+	test("unrepresentable references and permissions are null, oversized strings are not kept", () => {
+		const shadow = shadowOf();
+		const cases: unknown[] = [
+			{
+				subject: { type: "user" },
+				permission: "document read",
+				resource: { ref: { type: "document" } },
+			},
+			{ subject: { type: "user", id: "x".repeat(129) }, permission: `document:${"a".repeat(300)}` },
+			{
+				subject: Object.defineProperty({ type: "user" }, "id", {
+					get: () => "alice",
+					enumerable: true,
+				}),
+				permission: 42,
+				resource: { ref: { type: "1bad", id: "d" } },
+			},
+		];
+		for (const item of cases)
+			shadow.compare({
+				request: item as AuthorizationRequest,
+				legacy: "allow",
+				comparability: SAME,
+			});
+		const samples = shadow.report().samples;
+		expect(samples).toHaveLength(3);
+		for (const sample of samples) {
+			expect(sample.subject).toBeNull();
+			expect(sample.resource).toBeNull();
+			expect(sample.permission).toBeNull();
+			expect(JSON.stringify(sample).length).toBeLessThan(200);
+		}
+	});
+
+	test("retention stops at maxSamples; counts keep counting and dropped records the rest", () => {
+		const shadow = shadowOf(2);
+		for (let index = 0; index < 3; index++)
+			shadow.compare({ request: request(), legacy: "deny", comparability: SAME });
+		shadow.compare({
+			request: request({ permission: "document:write" }),
+			legacy: "allow",
+			comparability: SAME,
+		});
+		const report = shadow.report();
+		expect(report.counts.false_allow).toBe(3);
+		expect(report.samples).toHaveLength(2);
+		expect(report.dropped).toEqual({ ...zero(), false_allow: 1, false_deny: 1 });
+	});
+
+	test("reports are frozen copies", () => {
+		const shadow = shadowOf(5);
+		shadow.compare({ request: request(), legacy: "deny", comparability: SAME });
+		const before = shadow.report();
+		shadow.compare({ request: request(), legacy: "deny", comparability: SAME });
+		expect(before.counts.false_allow).toBe(1);
+		expect(before.samples).toHaveLength(1);
+		for (const value of [
+			before,
+			before.counts,
+			before.noncomparable,
+			before.dropped,
+			before.samples,
+		])
+			expect(Object.isFrozen(value)).toBe(true);
+	});
+
+	test("options are validated: runId, maxSamples, and the policy through Core", () => {
+		for (const maxSamples of [0, -1, 1.5, 10_001, Number.NaN, "5"])
+			expect(() => shadowOf(maxSamples as number)).toThrow(TypeError);
+		for (const runId of ["", "has space", "x".repeat(129), 7])
+			expect(() => shadowOf(1, runId as string)).toThrow(TypeError);
+		expect(() => createShadowComparison(null as never)).toThrow(TypeError);
+		expect(() => shadowOf(10_000)).not.toThrow();
+		expect(() => shadowOf(1, "run-1", {} as RolebookPolicy)).toThrow(PolicyError);
+	});
+});
+
+describe("A10 / S75-5, S75-8: cutover assessment", () => {
+	const allDisposed = {
+		false_allow: "legacy bug, ticket 12",
+		false_deny: "accepted",
+		noncomparable: "time-dependent rules",
+		rolebook_error_legacy_allow: "malformed legacy traffic",
+		rolebook_error_legacy_deny: "malformed legacy traffic",
+	};
+
+	/** A real report: `allows` matching allows, then `falseAllows` false allows. */
+	function realReport(
+		runId = "run-1",
+		falseAllows = 1,
+		forPolicy: RolebookPolicy = policy,
+	): ShadowReport {
+		const shadow = shadowOf(10, runId, forPolicy);
+		shadow.compare({ request: request(), legacy: "allow", comparability: SAME });
+		for (let index = 0; index < falseAllows; index++)
+			shadow.compare({ request: request(), legacy: "deny", comparability: SAME });
+		return shadow.report();
+	}
+
+	function ack(report: ShadowReport, sampleId: number) {
+		return { runId: report.runId, policyDigest: report.policyDigest, sampleId };
+	}
+
+	test("the ready case: every false allow acknowledged by run, policy and sample", () => {
+		const report = realReport();
+		expect(
+			assessCutover({
+				report,
+				explainedFalseAllows: [ack(report, 2)],
+				falseDenyBudget: 0,
+				dispositions: allDisposed,
+			}),
+		).toEqual({ ready: true, blockers: [] });
+	});
+
+	test("another run's or another policy's sample 1 cannot count as explained", () => {
+		const report = realReport("run-2");
+		const otherRun = realReport("run-3");
+		const otherPolicy_ = realReport("run-2", 1, otherPolicy);
+		expect(otherPolicy_.policyDigest).not.toBe(report.policyDigest);
+		for (const acknowledgment of [ack(otherRun, 2), ack(otherPolicy_, 2), ack(report, 1)])
+			expect(
+				assessCutover({
+					report,
+					explainedFalseAllows: [acknowledgment],
+					falseDenyBudget: 0,
+					dispositions: allDisposed,
+				}).blockers,
+			).toEqual(["false_allow_unexplained"]);
+	});
+
+	test("errors on a legacy allow count toward the false-deny budget", () => {
+		const shadow = shadowOf();
+		for (let index = 0; index < 3; index++)
+			shadow.compare({ request: request(), legacy: "allow", comparability: SAME });
+		for (let index = 0; index < 20; index++)
+			shadow.compare({
+				request: request({ permission: "document:delete" }),
+				legacy: "allow",
+				comparability: SAME,
+			});
+		const report = shadow.report();
+		expect(report.counts.false_deny).toBe(0);
+		expect(
+			assessCutover({
+				report,
+				explainedFalseAllows: [],
+				falseDenyBudget: 0,
+				dispositions: allDisposed,
+			}).blockers,
+		).toEqual(["false_deny_over_budget"]);
+		expect(
+			assessCutover({
+				report,
+				explainedFalseAllows: [],
+				falseDenyBudget: 20,
+				dispositions: allDisposed,
+			}).ready,
+		).toBe(true);
+	});
+
+	test.each([
+		["nothing_compared", { noncomparable: 1 }, { noncomparable: "replay gap" }],
+		["false_deny_over_budget", { false_deny: 2 }, allDisposed],
+		["false_allow_disposition_missing", { false_allow: 0 }, {}],
+		["false_deny_disposition_missing", { false_deny: 1 }, { false_allow: "x" }],
+		["noncomparable_disposition_missing", { match_deny: 1, noncomparable: 1 }, {}],
+		[
+			"rolebook_error_legacy_allow_disposition_missing",
+			{ match_deny: 1, rolebook_error_legacy_allow: 1 },
+			{},
+		],
+		[
+			"rolebook_error_legacy_deny_disposition_missing",
+			{ match_deny: 1, rolebook_error_legacy_deny: 1 },
+			{ rolebook_error_legacy_deny: " " },
+		],
+	] as const)("blocker %s alone", (blocker, counts, dispositions) => {
+		const report = synthetic(counts as Partial<Record<ShadowBucket, number>>);
+		const expected =
+			blocker === "false_allow_disposition_missing"
+				? ["false_allow_disposition_missing"]
+				: [blocker];
+		const input =
+			blocker === "false_allow_disposition_missing"
+				? { report: realReport(), extra: true }
+				: { report, extra: false };
+		const result = assessCutover({
+			report: input.report,
+			explainedFalseAllows: input.extra ? [ack(input.report, 2)] : [],
+			falseDenyBudget: 1,
+			dispositions: dispositions as never,
+		});
+		expect(result).toEqual({ ready: false, blockers: expected });
+	});
+
+	test("unexplained and dropped false allows block", () => {
+		const shadow = shadowOf(1);
+		shadow.compare({ request: request(), legacy: "allow", comparability: SAME });
+		shadow.compare({ request: request(), legacy: "deny", comparability: SAME });
+		shadow.compare({ request: request(), legacy: "deny", comparability: SAME });
+		const report = shadow.report();
+		expect(
+			assessCutover({
+				report,
+				explainedFalseAllows: [],
+				falseDenyBudget: 0,
+				dispositions: allDisposed,
+			}).blockers,
+		).toEqual(["false_allow_unexplained", "false_allow_dropped"]);
+		expect(
+			assessCutover({
+				report,
+				explainedFalseAllows: [ack(report, 2)],
+				falseDenyBudget: 0,
+				dispositions: allDisposed,
+			}).blockers,
+		).toEqual(["false_allow_dropped"]);
+	});
+
+	test("malformed reports block readiness", () => {
+		const report = realReport();
+		const sample = report.samples[0] as ShadowReport["samples"][number];
+		const malformed: unknown[] = [
+			null,
+			[],
+			{ ...report, extra: 1 },
+			{ ...report, saturated: undefined },
+			{ ...report, runId: "bad id" },
+			{ ...report, policyDigest: "ABC" },
+			{ ...report, compared: 5 },
+			{ ...report, counts: { ...report.counts, match_allow: -1 } },
+			{ ...report, counts: { ...report.counts, match_allow: 1.5 } },
+			{ ...report, counts: { ...report.counts, bonus: 0 } },
+			{ ...report, noncomparable: { ...report.noncomparable, missing_input: 1 } },
+			{ ...report, dropped: { ...report.dropped, match_allow: 1 } },
+			{ ...report, dropped: { ...report.dropped, false_allow: 1 } },
+			{ ...report, samples: "none" },
+			{ ...report, samples: [] },
+			{ ...report, samples: [sample, sample] },
+			{ ...report, samples: [{ ...sample, sampleId: 0 }] },
+			{ ...report, samples: [{ ...sample, sampleId: 99 }] },
+			{ ...report, samples: [{ ...sample, bucket: "match_allow" }] },
+			{ ...report, samples: [{ ...sample, extra: 1 }] },
+			{ ...report, samples: [{ ...sample, permission: 5 }] },
+			{ ...report, samples: [{ ...sample, subject: { type: "user" } }] },
+			{ ...report, samples: [{ ...sample, resource: "doc" }] },
+			Object.defineProperty({ ...report }, "compared", { get: () => 1, enumerable: true }),
+			new Proxy(
+				{},
+				{
+					ownKeys() {
+						throw new Error("trap");
+					},
+				},
+			),
+		];
+		for (const bad of malformed)
+			expect(
+				assessCutover({
+					report: bad as ShadowReport,
+					explainedFalseAllows: [ack(report, 2)],
+					falseDenyBudget: 0,
+					dispositions: allDisposed,
+				}),
+			).toEqual({ ready: false, blockers: ["malformed_report"] });
+	});
+
+	test("malformed acknowledgments block readiness", () => {
+		const report = realReport();
+		for (const acknowledgments of [
+			"2",
+			[2],
+			[{ runId: "run-1", sampleId: 2 }],
+			[{ ...ack(report, 2), sampleId: "2" }],
+			[{ ...ack(report, 2), extra: true }],
+		])
+			expect(
+				assessCutover({
+					report,
+					explainedFalseAllows: acknowledgments as never,
+					falseDenyBudget: 0,
+					dispositions: allDisposed,
+				}).blockers,
+			).toEqual(["malformed_acknowledgment", "false_allow_unexplained"]);
+	});
+
+	test("a malformed budget or dispositions object throws TypeError", () => {
+		const report = realReport();
+		const base = { report, explainedFalseAllows: [], falseDenyBudget: 0, dispositions: {} };
+		for (const input of [
+			null,
+			{ ...base, falseDenyBudget: -1 },
+			{ ...base, falseDenyBudget: 0.5 },
+			{ ...base, dispositions: null },
+		])
+			expect(() => assessCutover(input as never)).toThrow(TypeError);
+	});
+});
+
+/** A consistent report with the given counts and no samples (no false allow, nothing dropped). */
+function synthetic(counts: Partial<Record<ShadowBucket, number>>): ShadowReport {
+	const all = { ...zero(), ...counts };
+	const samples: ShadowReport["samples"][number][] = [];
+	let sampleId = 0;
+	for (const bucket of [
+		"false_deny",
+		"rolebook_error_legacy_allow",
+		"rolebook_error_legacy_deny",
+	] as const)
+		for (let index = 0; index < all[bucket]; index++)
+			samples.push({
+				sampleId: ++sampleId,
+				bucket,
+				subject: null,
+				permission: null,
+				resource: null,
+			});
+	return {
+		runId: "run-9",
+		policyDigest: "a".repeat(64),
+		counts: all,
+		noncomparable: { ...noReasons(), missing_input: all.noncomparable },
+		compared: all.match_allow + all.match_deny + all.false_allow + all.false_deny,
+		dropped: zero(),
+		samples,
+		saturated: false,
+	};
+}

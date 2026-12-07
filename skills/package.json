@@ -1,0 +1,37 @@
+{
+	"name": "@rolebook/skills-bundle",
+	"version": "0.1.0",
+	"private": true,
+	"description": "Rolebook agent skills: source, build and tests for the published skills bundle.",
+	"license": "Apache-2.0",
+	"author": "Amakinto",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/rolebook-authz/rolebook",
+		"directory": "skills"
+	},
+	"type": "module",
+	"scripts": {
+		"build": "bun scripts/build.ts --mode workspace",
+		"typecheck": "tsc -p tsconfig.json",
+		"verify": "bun run typecheck && bun run build && bun scripts/extract-snippets.ts && bun test tests",
+		"release-check": "bun scripts/release-check.ts"
+	},
+	"devDependencies": {
+		"@rolebook/core": "workspace:*",
+		"@rolebook/sharing": "workspace:*",
+		"@rolebook/sharing-postgres": "workspace:*",
+		"@rolebook/sharing-sqlite": "workspace:*",
+		"@rolebook/sharing-better-auth": "workspace:*",
+		"@rolebook/sharing-clerk": "workspace:*",
+		"@rolebook/sharing-workos": "workspace:*",
+		"@rolebook/teams": "workspace:*",
+		"@rolebook/http": "workspace:*",
+		"@rolebook/server": "workspace:*",
+		"@rolebook/client": "workspace:*",
+		"@rolebook/sharing-testkit": "workspace:*",
+		"hono": "^4.13.23",
+		"bun-types": "1.4.3",
+		"typescript": "^7.0.2"
+	}
+}

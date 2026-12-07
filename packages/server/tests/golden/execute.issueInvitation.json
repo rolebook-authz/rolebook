@@ -1,0 +1,9 @@
+{
+	"ok": true,
+	"code": "APPLIED",
+	"sharingRevision": "2",
+	"invitation": {
+		"id": "id_1",
+		"token": "id_1.secret_1"
+	}
+}

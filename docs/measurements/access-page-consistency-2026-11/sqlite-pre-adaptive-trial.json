@@ -1,0 +1,438 @@
+{
+	"environment": {
+		"backend": "sqlite (file WAL, worker query executor)",
+		"bun": "1.4.2",
+		"sqlite": "3.54.0",
+		"platform": "darwin 27.2.0",
+		"cpus": 10,
+		"cpuModel": "Apple M1 Max",
+		"storage": "external APFS volume (temporary WAL file)",
+		"workers": 4,
+		"loadAverageStart": [177.5576171875, 146.1904296875, 101.83837890625],
+		"resources": 2000,
+		"samples": 3,
+		"loadAverageEnd": [177.5576171875, 146.1904296875, 101.83837890625]
+	},
+	"results": [
+		{
+			"world": "all-denied",
+			"method": "listAccessible",
+			"limit": 1,
+			"samples": [
+				{
+					"latencyMs": 123.7,
+					"outcome": {
+						"ok": true,
+						"returned": 0
+					},
+					"attempts": 1,
+					"candidateReads": 100,
+					"hydrationReads": 100,
+					"examined": 2000,
+					"leases": 2,
+					"statements": 504
+				},
+				{
+					"latencyMs": 87.5,
+					"outcome": {
+						"ok": true,
+						"returned": 0
+					},
+					"attempts": 1,
+					"candidateReads": 100,
+					"hydrationReads": 100,
+					"examined": 2000,
+					"leases": 2,
+					"statements": 504
+				},
+				{
+					"latencyMs": 86,
+					"outcome": {
+						"ok": true,
+						"returned": 0
+					},
+					"attempts": 1,
+					"candidateReads": 100,
+					"hydrationReads": 100,
+					"examined": 2000,
+					"leases": 2,
+					"statements": 504
+				}
+			]
+		},
+		{
+			"world": "all-denied",
+			"method": "listAccessible",
+			"limit": 100,
+			"samples": [
+				{
+					"latencyMs": 44.7,
+					"outcome": {
+						"ok": true,
+						"returned": 0
+					},
+					"attempts": 1,
+					"candidateReads": 10,
+					"hydrationReads": 10,
+					"examined": 2000,
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 46.3,
+					"outcome": {
+						"ok": true,
+						"returned": 0
+					},
+					"attempts": 1,
+					"candidateReads": 10,
+					"hydrationReads": 10,
+					"examined": 2000,
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 44.7,
+					"outcome": {
+						"ok": true,
+						"returned": 0
+					},
+					"attempts": 1,
+					"candidateReads": 10,
+					"hydrationReads": 10,
+					"examined": 2000,
+					"leases": 2,
+					"statements": 54
+				}
+			]
+		},
+		{
+			"world": "all-denied",
+			"method": "listAccess",
+			"limit": 1,
+			"samples": [
+				{
+					"latencyMs": 103.7,
+					"outcome": {
+						"ok": true,
+						"returned": 0
+					},
+					"attempts": 1,
+					"candidateReads": 100,
+					"hydrationReads": 100,
+					"examined": 2000,
+					"leases": 2,
+					"statements": 504
+				},
+				{
+					"latencyMs": 101.6,
+					"outcome": {
+						"ok": true,
+						"returned": 0
+					},
+					"attempts": 1,
+					"candidateReads": 100,
+					"hydrationReads": 100,
+					"examined": 2000,
+					"leases": 2,
+					"statements": 504
+				},
+				{
+					"latencyMs": 106.1,
+					"outcome": {
+						"ok": true,
+						"returned": 0
+					},
+					"attempts": 1,
+					"candidateReads": 100,
+					"hydrationReads": 100,
+					"examined": 2000,
+					"leases": 2,
+					"statements": 504
+				}
+			]
+		},
+		{
+			"world": "all-denied",
+			"method": "listAccess",
+			"limit": 100,
+			"samples": [
+				{
+					"latencyMs": 68.4,
+					"outcome": {
+						"ok": true,
+						"returned": 0
+					},
+					"attempts": 1,
+					"candidateReads": 10,
+					"hydrationReads": 10,
+					"examined": 2000,
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 74,
+					"outcome": {
+						"ok": true,
+						"returned": 0
+					},
+					"attempts": 1,
+					"candidateReads": 10,
+					"hydrationReads": 10,
+					"examined": 2000,
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 81.8,
+					"outcome": {
+						"ok": true,
+						"returned": 0
+					},
+					"attempts": 1,
+					"candidateReads": 10,
+					"hydrationReads": 10,
+					"examined": 2000,
+					"leases": 2,
+					"statements": 54
+				}
+			]
+		},
+		{
+			"world": "mostly-denied",
+			"method": "listAccessible",
+			"limit": 1,
+			"samples": [
+				{
+					"latencyMs": 110.9,
+					"outcome": {
+						"ok": true,
+						"returned": 1
+					},
+					"attempts": 1,
+					"candidateReads": 100,
+					"hydrationReads": 100,
+					"examined": 2000,
+					"leases": 2,
+					"statements": 504
+				},
+				{
+					"latencyMs": 98.9,
+					"outcome": {
+						"ok": true,
+						"returned": 1
+					},
+					"attempts": 1,
+					"candidateReads": 100,
+					"hydrationReads": 100,
+					"examined": 2000,
+					"leases": 2,
+					"statements": 504
+				},
+				{
+					"latencyMs": 104.3,
+					"outcome": {
+						"ok": true,
+						"returned": 1
+					},
+					"attempts": 1,
+					"candidateReads": 100,
+					"hydrationReads": 100,
+					"examined": 2000,
+					"leases": 2,
+					"statements": 504
+				}
+			]
+		},
+		{
+			"world": "mostly-denied",
+			"method": "listAccessible",
+			"limit": 100,
+			"samples": [
+				{
+					"latencyMs": 46.4,
+					"outcome": {
+						"ok": true,
+						"returned": 1
+					},
+					"attempts": 1,
+					"candidateReads": 10,
+					"hydrationReads": 10,
+					"examined": 2000,
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 56,
+					"outcome": {
+						"ok": true,
+						"returned": 1
+					},
+					"attempts": 1,
+					"candidateReads": 10,
+					"hydrationReads": 10,
+					"examined": 2000,
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 51.6,
+					"outcome": {
+						"ok": true,
+						"returned": 1
+					},
+					"attempts": 1,
+					"candidateReads": 10,
+					"hydrationReads": 10,
+					"examined": 2000,
+					"leases": 2,
+					"statements": 54
+				}
+			]
+		},
+		{
+			"world": "mostly-denied",
+			"method": "listAccess",
+			"limit": 1,
+			"samples": [
+				{
+					"latencyMs": 121.1,
+					"outcome": {
+						"ok": true,
+						"returned": 1
+					},
+					"attempts": 1,
+					"candidateReads": 100,
+					"hydrationReads": 100,
+					"examined": 2000,
+					"leases": 2,
+					"statements": 504
+				},
+				{
+					"latencyMs": 124.8,
+					"outcome": {
+						"ok": true,
+						"returned": 1
+					},
+					"attempts": 1,
+					"candidateReads": 100,
+					"hydrationReads": 100,
+					"examined": 2000,
+					"leases": 2,
+					"statements": 504
+				},
+				{
+					"latencyMs": 106.6,
+					"outcome": {
+						"ok": true,
+						"returned": 1
+					},
+					"attempts": 1,
+					"candidateReads": 100,
+					"hydrationReads": 100,
+					"examined": 2000,
+					"leases": 2,
+					"statements": 504
+				}
+			]
+		},
+		{
+			"world": "mostly-denied",
+			"method": "listAccess",
+			"limit": 100,
+			"samples": [
+				{
+					"latencyMs": 53.8,
+					"outcome": {
+						"ok": true,
+						"returned": 1
+					},
+					"attempts": 1,
+					"candidateReads": 10,
+					"hydrationReads": 10,
+					"examined": 2000,
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 59.7,
+					"outcome": {
+						"ok": true,
+						"returned": 1
+					},
+					"attempts": 1,
+					"candidateReads": 10,
+					"hydrationReads": 10,
+					"examined": 2000,
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 58.8,
+					"outcome": {
+						"ok": true,
+						"returned": 1
+					},
+					"attempts": 1,
+					"candidateReads": 10,
+					"hydrationReads": 10,
+					"examined": 2000,
+					"leases": 2,
+					"statements": 54
+				}
+			]
+		}
+	],
+	"concurrency": {
+		"pages": 8,
+		"workers": 4,
+		"wallMs": 259,
+		"outcomes": [
+			{
+				"latencyMs": 247,
+				"ok": true,
+				"returned": 0
+			},
+			{
+				"latencyMs": 259,
+				"ok": true,
+				"returned": 0
+			},
+			{
+				"latencyMs": 257,
+				"ok": true,
+				"returned": 0
+			},
+			{
+				"latencyMs": 257,
+				"ok": true,
+				"returned": 0
+			},
+			{
+				"latencyMs": 1,
+				"ok": false,
+				"reason": "snapshot_unavailable"
+			},
+			{
+				"latencyMs": 0,
+				"ok": false,
+				"reason": "snapshot_unavailable"
+			},
+			{
+				"latencyMs": 0,
+				"ok": false,
+				"reason": "snapshot_unavailable"
+			},
+			{
+				"latencyMs": 0,
+				"ok": false,
+				"reason": "snapshot_unavailable"
+			}
+		],
+		"walWriter": {
+			"commits": 47,
+			"p50Ms": 0.12841600000001563,
+			"maxMs": 0.5949170000003505
+		}
+	}
+}

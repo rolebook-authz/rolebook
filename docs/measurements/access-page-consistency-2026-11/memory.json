@@ -1,0 +1,1350 @@
+{
+	"environment": {
+		"backend": "memory",
+		"bun": "1.4.2",
+		"platform": "darwin 27.2.0",
+		"cpus": 10,
+		"cpuModel": "Apple M1 Max",
+		"loadAverage": [13.52197265625, 12.45068359375, 19.6298828125],
+		"resources": 2000,
+		"samples": 10
+	},
+	"results": [
+		{
+			"world": "all-denied",
+			"method": "listAccessible",
+			"limit": 1,
+			"samples": [
+				{
+					"latencyMs": 59.6,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 6.8,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 39,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 2.5,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 33.6,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 1,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 40.4,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 2.6,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 33.7,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 1.1,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 36.2,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 1.2,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 33.4,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 3.1,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 31.9,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 1.4,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 33.6,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 1.1,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 32.1,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 1.2,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				}
+			]
+		},
+		{
+			"world": "all-denied",
+			"method": "listAccessible",
+			"limit": 100,
+			"samples": [
+				{
+					"latencyMs": 37.1,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 1.3,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 32,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 1.2,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 34.8,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 1,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 27.6,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 1.1,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 29.4,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 1,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 31.1,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.8,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 28.5,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.9,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 28.8,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 2,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 29.6,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.9,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 26.4,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.8,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				}
+			]
+		},
+		{
+			"world": "all-denied",
+			"method": "listAccess",
+			"limit": 1,
+			"samples": [
+				{
+					"latencyMs": 35,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 1,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 28.7,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.9,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 30.8,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.9,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 28.4,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.9,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 33,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.8,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 44.6,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.9,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 28.1,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 1.7,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 28.6,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.9,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 37,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.8,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 33.4,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 1.1,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				}
+			]
+		},
+		{
+			"world": "all-denied",
+			"method": "listAccess",
+			"limit": 100,
+			"samples": [
+				{
+					"latencyMs": 26.6,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.8,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 40.4,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.9,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 33.8,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 2.4,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 43.7,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 1.2,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 34,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 2.8,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 27.4,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 1,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 29,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 2,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 25.6,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.8,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 26.5,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.9,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 29.6,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 0,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.8,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				}
+			]
+		},
+		{
+			"world": "mostly-denied",
+			"method": "listAccessible",
+			"limit": 1,
+			"samples": [
+				{
+					"latencyMs": 37.8,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 2.2,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 35.9,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 6.9,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 27.2,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.9,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 30.4,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 1.7,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 25.4,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.8,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 28.4,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.8,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 28.2,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 1.8,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 25,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.7,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 25,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.8,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 24,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.8,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				}
+			]
+		},
+		{
+			"world": "mostly-denied",
+			"method": "listAccessible",
+			"limit": 100,
+			"samples": [
+				{
+					"latencyMs": 25.5,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.8,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 24.1,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.8,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 24.9,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.7,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 26.7,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.9,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 25.7,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.8,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 25.3,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.8,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 32.8,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 1.7,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 25.9,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 1,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 24.8,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 1,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 25.4,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.8,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				}
+			]
+		},
+		{
+			"world": "mostly-denied",
+			"method": "listAccess",
+			"limit": 1,
+			"samples": [
+				{
+					"latencyMs": 27.6,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.9,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 37.2,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.9,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 33.7,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 2.3,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 31.1,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.9,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 28.9,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 1.9,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 30.2,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.8,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 28.7,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 1,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 32.7,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 1.7,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 31.2,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.9,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 27.3,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.8,
+							"candidateReads": 13,
+							"examined": 2000
+						}
+					]
+				}
+			]
+		},
+		{
+			"world": "mostly-denied",
+			"method": "listAccess",
+			"limit": 100,
+			"samples": [
+				{
+					"latencyMs": 25.4,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.9,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 25,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.8,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 35.8,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.8,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 29.5,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.9,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 27.7,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.9,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 25.4,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.7,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 24.5,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.7,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 24.2,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.7,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 26.1,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 1.5,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				},
+				{
+					"latencyMs": 25.7,
+					"invocations": 1,
+					"openedSessions": 1,
+					"returned": 1,
+					"exhausted": true,
+					"nextCursor": false,
+					"perInvocation": [
+						{
+							"opened": true,
+							"openingTurnMs": 0.8,
+							"candidateReads": 10,
+							"examined": 2000
+						}
+					]
+				}
+			]
+		}
+	]
+}

@@ -1,0 +1,140 @@
+# @rolebook/connector-protocol
+
+The wire contract between a Rolebook connector running in an application and Rolebook Console.
+Applications use [`@rolebook/connector`](../connector); this package is for implementing or testing a
+connector or a console.
+
+## Contents
+
+- **Frames** (`Frame`, `parseFrame`): `hello`, `hello.ok`, `command`, `command.ack`,
+  `command.result`, `audit.batch`, `audit.ack`, `audit.nack`, `primary`, `ping`, `pong`, `bye` and
+  `schema`. Every frame is a strict schema at protocol version 1; an unknown frame type, field or
+  version does not parse. A command's parameters schema refuses a member named `__proto__`
+  anywhere in the decoded parameters, before `z.json()` would copy the value and drop it, so
+  `Command` and `Frame` refuse it as `parseFrame` does. JSON keeps the last of a repeated member, so
+  only that one is seen. Elsewhere such a member can be data: a tenant may be named so in a hello.
+  Text frames are limited to `MAX_FRAME_BYTES` (1 MiB), and `parseFrame` bounds the nesting depth
+  (`MAX_FRAME_DEPTH`, 64) and the number of JSON values (`MAX_FRAME_NODES`, 65,536) on the text
+  (`withinJsonBounds`), before it is decoded or any schema runs.
+- **Hello size**: a connector with many enabled tenants may cut `tenantRoles` to keep its hello
+  within `MAX_FRAME_BYTES`, keeping tenants in ascending ID order, and then sends
+  `tenantRolesTruncated: true`. A tenant left out may still hold its set; sending that set again is
+  confirmed without a write.
+- **Commands** (`commandSchemas`, `CommandName`, `CommandParams`, `CommandResult`,
+  `parseCommandResult`): the parameters and result of each command.
+- **Guardrails** (`GuardrailsDocument`, `guardrails.activate`, the `guardrails` capability): see
+  [Guardrails](#guardrails).
+- **Canonical encoding** (`canonicalJson`, `payloadHash`): RFC 8785 JSON over the frame without its
+  `sig` field.
+- **Signing** (`generateSigningKeyPair`, `signEnvelope`, `verifyEnvelope`, `keyIdFor`): Ed25519 over
+  the canonical envelope. A key ID is `sk_` plus the first 16 hex digits of the SHA-256 of the raw
+  public key. `verifyEnvelope` checks, in order, the key ID, the signature, the environment, expiry
+  and clock skew.
+- **Backoff** (`reconnectDelay`): full jitter over `min(60 s, 1 s × 2^attempt)`.
+- **Constants**: timeouts, TTLs, batch and lookup limits, and `CLOSE_CODES`.
+
+## Guardrails
+
+A connector that can run [`@rolebook/guardrails`](../guardrails) policies advertises the
+`guardrails` capability. The console then sends the whole set with `guardrails.activate`. One set
+applies to the whole environment: the command names no tenant.
+
+### The command
+
+- `params` are `{ number, hash, document }`, signed for at most `DESIRED_STATE_TTL_MS`. A
+  connector refuses a longer window with `commandTtlMs()`; `verifyEnvelope` alone does not.
+- `document` is a `GuardrailsDocument`. The set replaces the active one. A set with no policies
+  turns guardrails off and is still a numbered set.
+- `hash` is the SHA-256, in lowercase hex without a prefix, of `canonicalJson(document)` for the
+  document as sent, as for `policy.activate`. A connector checks it against the document it
+  received before it compiles anything, and stores and reports that hash.
+- A success is `{ number, hash }`, and it is the pair that was asked for. `parseCommandResult`
+  refuses any other pair.
+
+How a connector that offers guardrails answers:
+
+| The command | Answer |
+| --- | --- |
+| A `number` below the active one, or the active `number` with another `hash` | `STALE` |
+| The active `number` and `hash` again | The same success: a repeat confirms |
+| A `hash` that is not the hash of `document`, or a set `@rolebook/guardrails` refuses | `GUARDRAILS_INVALID` |
+| A `document` outside `GuardrailsDocument` | None. The frame is malformed, and a connector closes the connection |
+
+A command frame is at most `MAX_FRAME_BYTES` (1 MiB), which one policy at the grammar's limits
+can exceed. A connector closes the connection on a larger frame and cannot answer it, so a console
+checks that the signed frame fits before it publishes a set.
+
+### The document
+
+`GuardrailsDocument` repeats the grammar and limits of `defineGuardrails()`, with lengths counted
+in UTF-16 code units as that function counts them. It does not replace that function: a connector
+validates and compiles the document with `@rolebook/guardrails` before it activates anything. The
+wire is stricter in two ways, so that every document on it can be signed and has one hash:
+
+- A policy without exceptions leaves `except` out. An empty list is refused, because
+  `defineGuardrails()` drops it before it digests.
+- Text must be well-formed Unicode. Half of a surrogate pair is refused, because the canonical
+  encoding refuses it.
+
+With those, `hash` equals `guardrailsDigest()` of the same set without its `sha256:` prefix.
+
+### The handshake
+
+- `hello.activeGuardrails` is the `{ number, hash }` recorded as active, which the connector has
+  checked it can run, or `null` when its store holds no record: no set was ever activated, or the
+  record was lost. Other processes of the application
+  may still run the previous set for a short time. It is present exactly when the hello advertises `guardrails`; a hello that has
+  one without the other does not parse.
+- `hello.ok.desiredGuardrails` is the `{ number, hash }` the console has published, or `null`
+  when it has published none. A console sends it exactly in answer to a hello that advertised
+  `guardrails`. It is not signed and changes nothing by itself: `null` leaves the active set in
+  force, and only a signed `guardrails.activate` replaces or clears it.
+
+### Compatibility
+
+These additions keep protocol version 1, and every frame is still a strict schema.
+
+- A connector that does not offer guardrails sends the same hello as before.
+- A console must understand `guardrails` before any connector advertises it: an older console
+  refuses a capability or a hello field it does not know.
+- A console sends neither `desiredGuardrails` nor `guardrails.activate` to a connector that did
+  not advertise `guardrails`. A connector built before this release knows neither and closes the
+  connection. `@rolebook/connector` offers `guardrails` when the application passes a guardrails
+  instance and an administration check; without them it answers `guardrails.activate` with
+  `UNSUPPORTED_COMMAND`.
+- `Hello` now carries a refinement, so `Hello.pick()`, `Hello.omit()`, `Hello.partial()`,
+  `Hello.exactPartial()`, `Hello.merge()` and an `Hello.extend()` that replaces a field throw.
+  Build a projection from `Hello.shape`, and use `Hello.safeExtend()` for a compatible override.
+- **Version-skew and rollout policy:** Because frames use strict schemas, any new capability,
+  frame, or field requires a Console-first rollout: deploy Console support first, gate new commands
+  on advertised connector capabilities, and verify Console releases against both the oldest
+  supported and latest published `@rolebook/connector` versions using
+  `@rolebook/connector-protocol/testing`.
+
+## Testing (`@rolebook/connector-protocol/testing`)
+
+Bun-only test tooling, built on `bun:test` and `Bun.serve`:
+
+- `FakeCloud`: an in-process console that answers `hello`, signs and sends commands, and records
+  every frame it receives.
+- `FakeConnector`: a minimal connector peer for console-side tests.
+- `runConnectorConformance({ start })`: the conformance suite. `start(cloud, key)` must return a
+  fixture backed by a persistent state store and an injected clock. A connector that advertises
+  `guardrails` also gives the fixture a `guardrails` set with at least one policy. One that does
+  not advertise it must still answer `guardrails.activate` with `UNSUPPORTED_COMMAND`; only the
+  activation tests assert nothing for it.
+
+```ts
+import { runConnectorConformance } from "@rolebook/connector-protocol/testing";
+
+runConnectorConformance({
+	async start(cloud, key) {
+		// Start your connector against cloud.url with [key] as its signing keys, then return the fixture.
+		throw new Error("not implemented");
+	},
+});
+```
+
+## License
+
+Apache-2.0. See [LICENSE](./LICENSE) and [NOTICE](./NOTICE).

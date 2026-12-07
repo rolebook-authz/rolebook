@@ -1,0 +1,7 @@
+env = false
+
+[test]
+# The CLI and the MCP server are gated here. The packages they call have their own gates.
+coverageThreshold = { lines = 0.98, functions = 1.0 }
+coverageSkipTestFiles = true
+coveragePathIgnorePatterns = ["../../dist/**", "../sharing/**", "../sharing-testkit/**", "../sharing-postgres/**", "../sharing-sqlite/**", "../guardrails/**", "../migrate/**", "../http/**", "../server/**", "../client/**", "tests/**", "**/rolebook-cli-test-*/**"]

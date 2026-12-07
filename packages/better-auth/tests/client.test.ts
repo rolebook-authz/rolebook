@@ -1,0 +1,201 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { SharingHttpError } from "@rolebook/client";
+import { createAuthClient } from "better-auth/client";
+import { organizationClient } from "better-auth/client/plugins";
+import { createScopeController, rolebookClient } from "../src/client/index.js";
+import { fetchScope, type BetterAuthFetch } from "../src/client/transport.js";
+import { createBetterAuthSharing } from "../src/index.js";
+import { createBrowser, withoutGlobalFetch } from "./browser.js";
+import {
+	cleanupAll,
+	createAuth,
+	fileDatabase,
+	onCleanup,
+	PROJECT_TABLE_SQLITE,
+	sqliteKitOptions,
+} from "./harness.js";
+
+afterAll(cleanupAll);
+
+const CUSTOM_ORIGIN = "https://auth.example.test";
+const CUSTOM_BASE = `${CUSTOM_ORIGIN}/custom/auth`;
+
+async function customDeployment() {
+	const { database } = fileDatabase();
+	const kit = await createBetterAuthSharing(sqliteKitOptions(database));
+	onCleanup(() => kit.close());
+	const auth = createAuth(kit, database, {
+		baseURL: CUSTOM_BASE,
+		trustedOrigins: [CUSTOM_ORIGIN],
+	});
+	await (await auth.$context).runMigrations();
+	database.exec(PROJECT_TABLE_SQLITE);
+	await kit.migrations.apply();
+	const browser = createBrowser(auth.handler, CUSTOM_ORIGIN);
+	const client = createAuthClient({
+		baseURL: CUSTOM_BASE,
+		fetchOptions: { customFetchImpl: browser.fetch },
+		plugins: [organizationClient(), rolebookClient()],
+	});
+	return { database, kit, auth, browser, client };
+}
+
+async function signedInWithOrganization(d: Awaited<ReturnType<typeof customDeployment>>) {
+	const signed = await d.client.signUp.email({
+		email: "alice@example.test",
+		password: "correct-horse-battery-staple",
+		name: "Alice",
+	});
+	if (signed.error) throw new Error(JSON.stringify(signed.error));
+	const created = await d.client.organization.create({ name: "Acme", slug: "acme" });
+	if (created.error) throw new Error(JSON.stringify(created.error));
+	return { userId: signed.data.user.id, organizationId: created.data.id };
+}
+
+describe("scope transport", () => {
+	test("cancelling or timing out a scope read aborts its transport", async () => {
+		const transport: BetterAuthFetch = (_path, { signal }) =>
+			new Promise((_resolve, reject) => {
+				signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+			});
+		const source = new AbortController();
+		const read = fetchScope(transport, source.signal);
+		source.abort();
+		expect(await read).toEqual({ kind: "unavailable", code: "NETWORK" });
+		expect(await fetchScope(transport, undefined, 1)).toEqual({
+			kind: "unavailable",
+			code: "NETWORK",
+		});
+	});
+
+	test("reads the scope through Better Auth's configured fetch and custom base URL, never globalThis.fetch", async () => {
+		const d = await customDeployment();
+		const ids = await signedInWithOrganization(d);
+		const before = d.browser.requests.length;
+		const { result: read, calls } = await withoutGlobalFetch(() => d.client.rolebook.fetchScope());
+		expect(calls).toBe(0);
+		expect(read).toEqual({
+			kind: "ready",
+			scope: { actor: ids.userId, tenant: ids.organizationId, policy: "static:4.0.0" },
+			sharingBase: `${CUSTOM_BASE}/rolebook`,
+		});
+		const scopeRequest = d.browser.requests[before];
+		expect(scopeRequest?.url).toBe(`${CUSTOM_BASE}/rolebook/scope`);
+		expect(scopeRequest?.method).toBe("GET");
+		expect(scopeRequest?.headers.has("x-rolebook-actor")).toBe(false);
+		expect(scopeRequest?.headers.has("x-rolebook-tenant")).toBe(false);
+		if (read.kind !== "ready") throw new Error("not ready");
+		// The Sharing client posts the existing wire to the same base, with the refusal headers only.
+		const sharing = d.client.rolebook.sharingClientFor(read.scope, read.sharingBase, () => {});
+		const { result: permissions, calls: sharingCalls } = await withoutGlobalFetch(() =>
+			sharing.permissions({ resource: { type: "project", id: "missing" } }),
+		);
+		expect(sharingCalls).toBe(0);
+		expect(permissions).toMatchObject({ ok: false, code: "NOT_FOUND_OR_DENIED" });
+		const posted = d.browser.requests.at(-1);
+		expect(posted?.url).toBe(`${CUSTOM_BASE}/rolebook/v1/sharing.permissions`);
+		expect(posted?.method).toBe("POST");
+		expect(posted?.headers.get("x-rolebook-actor")).toBe(ids.userId);
+		expect(posted?.headers.get("x-rolebook-tenant")).toBe(ids.organizationId);
+		expect(JSON.parse(posted?.body ?? "{}")).toEqual({
+			resource: { type: "project", id: "missing" },
+		});
+	});
+
+	test("classifies signed-out, no active organization, malformed and failing scope answers", async () => {
+		const d = await customDeployment();
+		expect(await d.client.rolebook.fetchScope()).toEqual({ kind: "signed_out" });
+		await d.client.signUp.email({
+			email: "bob@example.test",
+			password: "correct-horse-battery-staple",
+			name: "Bob",
+		});
+		expect(await d.client.rolebook.fetchScope()).toEqual({ kind: "no_active_organization" });
+		const json = (body: unknown, status = 200) =>
+			new Response(JSON.stringify(body), {
+				status,
+				headers: { "content-type": "application/json" },
+			});
+		const malformed = [
+			{ status: "ready", scope: { actor: "a", tenant: "t", policy: "p" }, extra: 1 },
+			{ status: "ready", scope: { actor: "", tenant: "t", policy: "p" } },
+			{ status: "ready", scope: { actor: "a", tenant: "t".repeat(129), policy: "p" } },
+			{ status: "ready", scope: { actor: "a", tenant: "t", policy: "p", context: "x" } },
+			{ status: "ready", scope: { actor: 1, tenant: "t", policy: "p" } },
+			{ status: "no_active_organization", scope: null },
+			[],
+			"ready",
+		];
+		for (const body of malformed) {
+			d.browser.intercept((request) =>
+				request.url.endsWith("/rolebook/scope") ? json(body) : undefined,
+			);
+			expect(await d.client.rolebook.fetchScope()).toEqual({
+				kind: "unavailable",
+				code: "UNEXPECTED_RESPONSE",
+			});
+		}
+		d.browser.intercept(() =>
+			json({ error: { code: "INTERNAL", message: "Internal error" } }, 500),
+		);
+		expect(await d.client.rolebook.fetchScope()).toEqual({ kind: "unavailable", code: "INTERNAL" });
+		d.browser.intercept(() => new Response("bad gateway", { status: 502 }));
+		expect(await d.client.rolebook.fetchScope()).toEqual({ kind: "unavailable", code: "HTTP_502" });
+		d.browser.intercept(() => {
+			throw new TypeError("network down");
+		});
+		expect(await d.client.rolebook.fetchScope()).toEqual({ kind: "unavailable", code: "NETWORK" });
+		d.browser.intercept(undefined);
+	});
+
+	test("a Sharing 401 notifies the scope controller and is rethrown unchanged", async () => {
+		const d = await customDeployment();
+		await signedInWithOrganization(d);
+		const read = await d.client.rolebook.fetchScope();
+		if (read.kind !== "ready") throw new Error("not ready");
+		let notified = 0;
+		const sharing = d.client.rolebook.sharingClientFor(
+			{ ...read.scope, tenant: "some-other-organization" },
+			read.sharingBase,
+			() => {
+				notified += 1;
+			},
+		);
+		let caught: unknown;
+		try {
+			await sharing.authorize({ resource: { type: "project", id: "p" }, action: "read" } as never);
+		} catch (error) {
+			caught = error;
+		}
+		expect(caught).toBeInstanceOf(SharingHttpError);
+		expect((caught as SharingHttpError).status).toBe(401);
+		expect((caught as SharingHttpError).code).toBe("UNAUTHENTICATED");
+		expect(notified).toBe(1);
+	});
+
+	test("organization switches through this auth client re-read every registered controller's scope", async () => {
+		const d = await customDeployment();
+		const ids = await signedInWithOrganization(d);
+		const second = await d.client.organization.create({ name: "Bobco", slug: "bobco" });
+		if (second.error) throw new Error(JSON.stringify(second.error));
+		const seen: string[] = [];
+		const controller = createScopeController({ rolebook: d.client.rolebook, env: {} });
+		controller.subscribe(() => {
+			const state = controller.getSnapshot();
+			seen.push(state.status === "ready" ? `ready:${state.server.tenant}` : state.status);
+		});
+		controller.start();
+		await Bun.sleep(50);
+		expect(seen.at(-1)).toBe(`ready:${second.data.id}`);
+		seen.length = 0;
+		await d.client.organization.setActive({ organizationId: ids.organizationId });
+		await Bun.sleep(50);
+		expect(seen[0]).toBe("verifying");
+		expect(seen.at(-1)).toBe(`ready:${ids.organizationId}`);
+		controller.stop();
+		seen.length = 0;
+		await d.client.organization.setActive({ organizationId: second.data.id });
+		await Bun.sleep(50);
+		expect(seen).toEqual([]);
+	});
+});

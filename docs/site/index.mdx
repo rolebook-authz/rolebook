@@ -1,0 +1,148 @@
+---
+title: Introduction
+description: "Login tells you who someone is. Rolebook decides what they can do. Open-source authorization and resource sharing in your own database."
+---
+
+**Login tells you who someone is. Rolebook decides what they can do.**
+
+Clerk, Better Auth, or WorkOS handles sign-in. Rolebook handles everything after sign-in: workspace roles, Google-Docs-style sharing, team access, expiring invites, hidden fields, approval guardrails, and audit logs, stored in your own PostgreSQL or SQLite database under Apache 2.0.
+
+## Start here
+
+<Cards>
+  <Card title="How Rolebook works" href="/docs/what-is-rolebook">
+    Plain-English overview of what Rolebook does, why login is not enough, and a starter prompt for coding tools.
+  </Card>
+  <Card title="Quick start" href="/docs/getting-started">
+    Install `@rolebook/core`, define a type-safe policy, bind a user, and run your first permission check in four steps.
+  </Card>
+  <Card title="AI agents & LLMs" href="/docs/agents">
+    Read `/llms.txt`, `/llms-full.txt`, or any page as `.md`, install the Rolebook skills bundle, or connect the local MCP server.
+  </Card>
+</Cards>
+
+## How it works under the hood
+
+The engine, `@rolebook/core`, runs in-process: a small TypeScript library inside your own server, with
+no database, network, authentication, framework, or UI dependency. You define your resources and roles
+once, pass in who is asking and what they are trying to touch, and Rolebook returns `allowed` or a coded
+denial, with the matching rule whenever one decided it.
+
+When access needs state, that state lives in your own database. Rolebook Sharing (owners, members,
+invitations, expiry), guardrail approvals, and audit logs are tables in your PostgreSQL or SQLite
+database, next to your application data. No hosted service holds your permissions.
+
+<Callout title="Reading these docs with an agent?">
+  Point your coding agent at [`/llms.txt`](/llms.txt) (sidebar index), [`/llms-full.txt`](/llms-full.txt) (all docs in one Markdown file), or append `.md` to any docs URL (such as [`/docs.md`](/docs.md)). Install the [Rolebook skills bundle](/docs/agents/skills) for guided setup, sharing, and pre-launch security reviews.
+</Callout>
+
+When you need more than role checks, first-party packages build on the same engine:
+
+- **Resource sharing** (`@rolebook/sharing`): per-item owners, members, expiring access,
+  invitations, folder inheritance, filtered lists, and audit logs stored in your own PostgreSQL or
+  SQLite database.
+- **Identity & teams**: read users and organizations from Better Auth (including a drop-in Better
+  Auth plugin and a Sharing-free Core binding), Clerk, or WorkOS (each with PostgreSQL and SQLite
+  local identity projection kits), and share with flat or optionally nested teams.
+- **Access guardrails** (`@rolebook/guardrails`): organization-wide rules layered on top of role
+  decisions to block high-risk actions, require time-bound human approval, or allow and notify.
+  Guardrails only ever tighten an allow. Approvals can be stored in your PostgreSQL or SQLite
+  database.
+- **HTTP, React UI, webhooks & SDKs**: serve sharing and a tenant-admin router from your own server
+  (`@rolebook/server`), call it from browsers (`@rolebook/client`, `@rolebook/react`, and the
+  `@rolebook/react/admin` approval, access and custom-role components) or the
+  [Go, Python, and Rust SDKs](/docs/sdks), and send signed access-change webhooks.
+- **Route middleware, CLI & remote/offline checks**: guard [Hono](/docs/hono),
+  [Express 5](/docs/express), [Fastify 5](/docs/fastify), and [Next.js](/docs/nextjs) routes,
+  test policies, preview the impact of a change, and inspect and manage access with `@rolebook/cli`
+  (and its local MCP server), answer checks for other services with `@rolebook/decision-service` (as
+  a mounted handler or a TLS sidecar, with Go, Python, and Rust decision clients), or verify signed
+  checks offline with `@rolebook/offline`.
+
+[Choose how decisions run](/docs/choosing) compares each option so you can pick only what you need.
+
+## The model in one paragraph
+
+A **policy** lists the things in your app (organizations, workspaces, projects), what actions each
+supports, and the roles that allow or block those actions at a **scope**. A **subject** (such as a
+user) never carries roles on itself. On each request, your app loads that person's scoped
+**assignments** and passes the target item as a **trusted resource** along with its parent chain.
+Rolebook validates every input, checks deny rules before allow rules across all roles and teams, and
+returns a **decision** with a stable code, a reason, the deciding rule, and optionally a trace of
+every rule it checked.
+
+## Where it sits
+
+| Layer | Answers |
+| --- | --- |
+| Identity provider | Who is signed in, and which workspaces do they belong to? |
+| Your application | Which role assignments and which item does this request involve? |
+| The Rolebook engine (`@rolebook/core`) | Is this action allowed, and why? |
+| Access guardrails (optional) | Should an allowed action be blocked, held for human approval, or allowed with a notification? |
+| Rolebook Sharing (optional) | Who has access to this specific item, and who may change it? |
+| Decision service (optional) | The same permission check, asked over HTTP by another service you authenticate. |
+| Offline snapshots (optional) | The same check for one prepared action, verified on a device with no connection. |
+
+## Packages
+
+### Core & guardrails
+
+| Package | What it does |
+| --- | --- |
+| [`@rolebook/core`](/docs/api) | The core engine (`definePolicy`, `check`, `enforce`, `explain`), the `allowedScopes` list pre-filter and `permittedFieldsOf` / `projectAllowedFields` [read projection](/docs/conditions-and-fields#projecting-allowed-fields), optional `@rolebook/core/authoring` [fact-schema checks](/docs/fact-schemas) with resource- and action-scoped facts, and [Hono](/docs/hono), [Express 5](/docs/express), and [Fastify 5](/docs/fastify) middleware. |
+| [`@rolebook/guardrails`](/docs/guardrails) | Organization-wide guardrails that block, require time-bound approval for, or notify on allowed actions, with monitor mode and simulation. SQL approval stores ship in the PostgreSQL and SQLite adapters. |
+
+### Resource sharing & identity
+
+| Package | What it does |
+| --- | --- |
+| [`@rolebook/sharing`](/docs/sharing) | Per-resource ownership, memberships, invitations, expiring access, folder inheritance, audit logs, accessible-resource listing, `defineShareableResource`, tenant-admin reads (`listSubjectAccess`, governance requests), actor-gated dry runs (`previewCommand`), and operator-only custom-role previews and usage (`customRoles.preview()`, `customRoles.usage()`). |
+| [`@rolebook/sharing-postgres`](/docs/sharing-postgres) | PostgreSQL storage adapter, a one-call stack builder, migrations, transactional fences, authorized queries, protected writes, [hierarchy adoption](/docs/sharing/inheritance) for existing rows, and [tenant-only RLS coexistence](/docs/sharing-postgres/tenant-rls). |
+| [`@rolebook/sharing-sqlite`](/docs/sharing-sqlite) | SQLite storage adapter and stack builder for local-first, edge, and desktop apps (Bun, Node, better-sqlite3, local libSQL). |
+| [`@rolebook/teams`](/docs/teams) | Team principals for sharing: flat teams by default, with optional bounded nested team lineage on PostgreSQL and SQLite. |
+| [`@rolebook/better-auth`](/docs/better-auth) | Drop-in Better Auth plugin for Sharing: session-bound endpoints, PostgreSQL/SQLite kits, client plugin, and React bindings, plus a Sharing-free Core binding (`@rolebook/better-auth/core`). |
+| [`@rolebook/sharing-better-auth`](/docs/sharing-better-auth) | Better Auth identity adapter (users and workspace membership). |
+| [`@rolebook/sharing-clerk`](/docs/sharing-clerk) | Clerk identity adapter (users and organization membership), with PostgreSQL and SQLite local identity projection kits. |
+| [`@rolebook/sharing-workos`](/docs/sharing-workos) | WorkOS User Management identity adapter (users, memberships, Directory Sync groups), with PostgreSQL and SQLite local identity projection kits. |
+| [`@rolebook/sharing-testkit`](/docs/sharing-testkit) | Reusable security contract tests that every sharing storage adapter must pass. |
+
+### HTTP, UI, CLI & Console
+
+| Package | What it does |
+| --- | --- |
+| [`@rolebook/http`, `@rolebook/server`, `@rolebook/client`](/docs/http-api) | The Sharing HTTP API (wire contract, OpenAPI, mountable fetch/Hono/Next.js handler, typed client), a separate [tenant-admin router](/docs/http-api/http#tenant-administration), and signed [access-change webhooks](/docs/sharing/webhooks). |
+| [`@rolebook/react`](/docs/react) | Accessible React sharing components (`MembersList`, `InviteMember`, `OwnershipTransfer`, `AuditLog`), headless state (`@rolebook/react/core`), and [administration components](/docs/react-admin) (`ApprovalInbox`, `AccessExplainer`, `PersonAccessView`, `CustomRoleEditor` in `@rolebook/react/admin`). |
+| [`@rolebook/cli`](/docs/cli) | The `rolebook` CLI for setup, checks, explanations, access changes, policy diffs, policy tests and the role matrix, `what-if` change reports, sharing storage SQL, and the local [MCP server](/docs/agents/mcp). |
+| [`@rolebook/connector`, `@rolebook/connector-protocol`](/docs/connect-to-rolebook-console) | Connects your application to Rolebook Console via signed outbound commands applied through your own Sharing instance, with opt-in inspection and preview commands. |
+
+### Remote, offline & migration
+
+| Package | What it does |
+| --- | --- |
+| [`@rolebook/decision-service`](/docs/decision-service) | A `fetch` handler for authenticated single and batch permission checks over HTTP, using an authority provider you supply, plus a [TLS sidecar and container image, JWKS and mTLS verifiers, Sharing authority providers, and Go, Python, and Rust decision clients](/docs/decision-service-deployment). |
+| [`@rolebook/offline`](/docs/offline) | Signed bundles for one exact check, verified under a root-signed trust lease and evaluated offline by the engine. |
+| [`@rolebook/scalars-p1`](/docs/scalars-p1) | The strict, bounded JSON parser shared by the decision service and offline snapshots. |
+| [`@rolebook/migrate`](/docs/migrate) | Role-table import planning, plan diffs, and read-only shadow comparison. |
+
+## Where to go next
+
+<Cards>
+  <Card title="Quick start" href="/docs/getting-started">
+    Run your first check: define a policy, bind a subject, check a permission.
+  </Card>
+  <Card title="Installation" href="/docs/installation">
+    Packages, runtimes, and peer dependencies.
+  </Card>
+  <Card title="Access models" href="/docs/access-models">
+    RBAC, ABAC, ACLs, ReBAC, and field-level permissions in one policy.
+  </Card>
+  <Card title="Choose how decisions run" href="/docs/choosing">
+    Embedded engine, Sharing, guardrails, the HTTP API, the decision service, or offline snapshots.
+  </Card>
+  <Card title="SDKs" href="/docs/sdks">
+    Go, Python, and Rust clients for the Sharing HTTP API and the decision service.
+  </Card>
+  <Card title="Security model" href="/docs/security-model">
+    What Rolebook guarantees, and what your application must establish.
+  </Card>
+</Cards>

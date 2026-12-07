@@ -1,0 +1,12 @@
+{
+	"resources": [
+		{
+			"resource": {
+				"type": "project",
+				"id": "project_1"
+			}
+		}
+	],
+	"nextCursor": "<sealed>",
+	"exhausted": false
+}

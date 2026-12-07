@@ -1,0 +1,21 @@
+# Used by BuildKit for `docker build -f packages/decision-service/Dockerfile .` (root context).
+# Allow-list: workspace manifests for `bun ci`, plus the sources of the three packages built
+# (packages/decision-service/ also carries container/healthcheck.mjs, copied into the image).
+*
+!package.json
+!bun.lock
+!bunfig.toml
+!tsconfig.json
+!tsconfig.build.json
+!LICENSE
+!NOTICE
+!src/
+!packages/*/package.json
+!skills/package.json
+!packages/scalars-p1/
+!packages/decision-service/
+**/node_modules
+**/dist
+**/tests
+**/.DS_Store
+**/*.tsbuildinfo

@@ -1,0 +1,160 @@
+---
+title: Go SDK
+description: Call the Sharing HTTP API and the decision service from Go with a standard-library client.
+---
+
+The Go SDK is package `rolebook` in the module `github.com/rolebook-authz/rolebook/sdks/go`. It has no
+third-party dependencies and needs Go 1.23 or later. It is a client: authorization stays on your
+server, in `@rolebook/core`.
+
+## Install
+
+```sh
+go get github.com/rolebook-authz/rolebook/sdks/go@latest
+```
+
+Keep the SDK version aligned with your Rolebook server version, and upgrade them together.
+
+Import it under the name `rolebook`:
+
+```go
+import rolebook "github.com/rolebook-authz/rolebook/sdks/go"
+```
+
+## Create a Sharing client
+
+Point the client at the base URL where you mounted the [Sharing HTTP API](/docs/http-api/server), and
+pass the caller's credential. Construct it once and reuse it.
+
+```go
+client, err := rolebook.NewClient(rolebook.Options{
+    BaseURL: "https://app.example.com/api/sharing",
+    Headers: http.Header{"Authorization": {"Bearer " + credential}},
+})
+if err != nil {
+    return err // a configuration error: nothing was sent
+}
+```
+
+The SDK sends no actor and no tenant. Your server's `getContext` verifies the credential and derives
+both. `HeaderProvider` resolves fresh headers once per operation instead of static `Headers`. Use the
+final HTTPS URL: redirects are refused.
+
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `Timeout` | 10 seconds | Per attempt. The context bounds the whole call. |
+| `MaxAttempts` | 1 | Set 2 to 5 to retry transport errors and HTTP 500, 502, 503, and 504 with backoff. |
+| `MaxResponseBytes` | 4 MiB | At most 64 MiB. A larger response fails rather than being read partially. |
+| `HTTPClient` | private | Copied; its transport is reused. |
+
+## Make your first check
+
+```go
+decision, err := client.Authorize(ctx, rolebook.Ref{Type: "project", ID: "project_1"}, "read")
+if err != nil {
+    return err // no answer: see "Denial or unavailability" below
+}
+if !decision.Allowed {
+    return errNotFound // decision.Code is NOT_FOUND_OR_DENIED or FORBIDDEN
+}
+// Perform the protected operation.
+```
+
+`Permissions`, `DescribeAccess`, `ListAccessible`, `AuditHistory`, and `Explain` follow the same
+pattern. Mutations go through `Execute` or the typed helpers (`GrantRole`, `ChangeRole`, `RevokeMember`,
+`TransferOwnership`, `IssueInvitation`, `AcceptInvitation`, `RevokeInvitation`), each with an
+idempotency key you save once per user intent:
+
+```go
+result, err := client.GrantRole(ctx, rolebook.GrantRoleInput{
+    MutationInput: rolebook.MutationInput{
+        Resource:       rolebook.Ref{Type: "project", ID: "project_1"},
+        IdempotencyKey: savedKey,
+    },
+    Subject: rolebook.Ref{Type: "user", ID: "alice"},
+    Role:    "viewer",
+})
+if err == nil && !result.OK {
+    log.Printf("refused: %s", result.Code)
+}
+```
+
+## Denial or unavailability
+
+A denial is an answer. Unavailability means there is no answer. Handle them separately, and refuse the
+operation in both cases.
+
+| You get | Meaning | What to do |
+| --- | --- | --- |
+| `err == nil`, `Allowed` or `OK` is false | HTTP 200 domain refusal, such as `NOT_FOUND_OR_DENIED` | Refuse, and show it as "not found" or "no access". |
+| `*HTTPError` | A non-200 response with a status and a closed code | Refuse. Fix the request or credential for a 4xx. |
+| `*HierarchyUnavailableError`, `*AccessListingUnavailableError` | HTTP 503 with an allowlisted `Reason`. Nothing was decided, listed, or applied. | Refuse, and report it as an availability problem. |
+| `*TransportError` | No complete response arrived | Refuse. A mutation may have committed: resend the same input and key. |
+| `*ProtocolError` | The response did not match the contract | Refuse. A mutation may have committed. Upgrade the SDK if the server is newer. |
+| `errors.Is(err, rolebook.ErrInvalidRequest)` | Invalid local input. Nothing was sent. | Fix the input. |
+
+```go
+var (
+    httpErr      *rolebook.HTTPError
+    hierarchyErr *rolebook.HierarchyUnavailableError
+    transportErr *rolebook.TransportError
+    protocolErr  *rolebook.ProtocolError
+)
+switch {
+case errors.As(err, &hierarchyErr):
+    // 503: report as unavailable, not as a denial.
+case errors.As(err, &transportErr), errors.As(err, &protocolErr):
+    // No proof of an outcome. For a mutation, replay the saved input and key.
+case errors.As(err, &httpErr):
+    log.Printf("sharing HTTP %d %s", httpErr.Status, httpErr.Code)
+}
+```
+
+Error strings omit response bodies and server messages. Inspect fields only in a diagnostics channel.
+
+## Call the decision service
+
+`DecisionClient` sends plain Core checks to the [decision service](/docs/decision-service) with a
+service credential. Pass every outcome through `Enforce`, which returns nil only for `Allowed`.
+
+```go
+decisions, err := rolebook.NewDecisionClient(rolebook.DecisionOptions{
+    BaseURL: "https://decisions.example.com",
+    Token:   serviceToken, // or TokenProvider
+})
+if err != nil {
+    return err
+}
+outcome, err := decisions.Check(ctx, "acme", rolebook.CheckRequest{
+    Subject:  rolebook.Ref{Type: "user", ID: "alice"},
+    Resource: rolebook.Ref{Type: "project", ID: "p1"},
+    Action:   "read",
+})
+if err != nil {
+    return err // invalid local input: nothing was sent
+}
+switch o := outcome.(type) {
+case rolebook.Allowed:
+    // permitted
+case rolebook.Denied:
+    log.Printf("denied: %s", o.Code) // EXPLICIT_DENY or NOT_GRANTED
+case rolebook.NoDecision:
+    log.Printf("no decision: %s", o.ErrorCode) // the service could not decide
+case rolebook.Unavailable:
+    log.Printf("unavailable") // transport, timeout, or contract violation
+}
+if err := rolebook.Enforce(outcome); err != nil {
+    return err // matches errors.Is(err, rolebook.ErrDecisionRefused)
+}
+```
+
+`NoDecision` and `Unavailable` are never a deny and never an allow: treat them as a refusal to proceed
+and report them as an availability problem. Each call makes one attempt with a two-second default
+timeout. `CheckBatch` sends 1 to 100 checks and returns a `BatchOutcome` with `EnforceItem(id)` and
+`EnforceAll()`.
+
+## Next
+
+- [Sharing HTTP API](/docs/http-api): every operation, result code, and error.
+- [Decision clients](/docs/decision-service-deployment#decision-clients): the shared decision contract.
+- The runnable example in a checkout: `go -C examples/http/go run . check`.

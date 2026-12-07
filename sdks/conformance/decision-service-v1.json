@@ -1,0 +1,5203 @@
+{
+	"corpus": "rolebook/decision-service-conformance",
+	"version": 1,
+	"contract": "rolebook/decision-service/v1",
+	"semanticProfile": "rolebook/core-v4",
+	"scalarProfile": "rolebook/scalars-p1/v1",
+	"mediaType": "application/vnd.rolebook.decision-service.v1+json",
+	"client": {
+		"token": "conformance-token",
+		"timeoutMs": 250
+	},
+	"notes": [
+		"expectedRequest.body is compared as a JSON value; member order is not part of the contract.",
+		"outcome unavailable means the client could not prove a decision (transport, timeout, protocol violation). enforce refuses every outcome except allowed.",
+		"A remote Allowed is an observation at the decision point. It never fences a later SQL write."
+	],
+	"vectors": [
+		{
+			"name": "check-allowed",
+			"description": "A completed allow.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 200,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"decision\",\"allowed\":true,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004},\"requestId\":\"a5000000000000000000000000000001\"}"
+			},
+			"expected": {
+				"outcome": "allowed",
+				"code": "ALLOWED",
+				"requestId": "a5000000000000000000000000000001",
+				"observedAtMs": 1800000000000,
+				"evaluatedAtMs": 1800000000004
+			},
+			"enforce": "permit"
+		},
+		{
+			"name": "check-explicit-deny",
+			"description": "A completed explicit deny is 200 and Denied.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 200,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"decision\",\"allowed\":false,\"code\":\"EXPLICIT_DENY\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004},\"requestId\":\"a5000000000000000000000000000001\"}"
+			},
+			"expected": {
+				"outcome": "denied",
+				"code": "EXPLICIT_DENY",
+				"requestId": "a5000000000000000000000000000001"
+			},
+			"enforce": "refuse"
+		},
+		{
+			"name": "check-not-granted",
+			"description": "A completed default deny is 200 and Denied.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 200,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"decision\",\"allowed\":false,\"code\":\"NOT_GRANTED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004},\"requestId\":\"a5000000000000000000000000000001\"}"
+			},
+			"expected": {
+				"outcome": "denied",
+				"code": "NOT_GRANTED",
+				"requestId": "a5000000000000000000000000000001"
+			},
+			"enforce": "refuse"
+		},
+		{
+			"name": "check-field",
+			"description": "A field check sends the field; the decision is typed.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "update",
+					"field": "title"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "update",
+						"field": "title"
+					}
+				}
+			},
+			"response": {
+				"status": 200,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"decision\",\"allowed\":true,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004},\"requestId\":\"a5000000000000000000000000000001\"}"
+			},
+			"expected": {
+				"outcome": "allowed",
+				"code": "ALLOWED",
+				"requestId": "a5000000000000000000000000000001"
+			},
+			"enforce": "permit"
+		},
+		{
+			"name": "check-no-decision-subject-or-resource-unavailable",
+			"description": "HTTP 403 subject_or_resource_unavailable is NoDecision, never a deny.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 403,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"no_decision\",\"error\":\"subject_or_resource_unavailable\",\"requestId\":\"a5000000000000000000000000000001\"}"
+			},
+			"expected": {
+				"outcome": "no_decision",
+				"error": "subject_or_resource_unavailable",
+				"status": 403,
+				"requestId": "a5000000000000000000000000000001"
+			},
+			"enforce": "refuse"
+		},
+		{
+			"name": "check-no-decision-forbidden",
+			"description": "HTTP 403 forbidden is NoDecision, never a deny.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 403,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"no_decision\",\"error\":\"forbidden\",\"requestId\":\"a5000000000000000000000000000001\"}"
+			},
+			"expected": {
+				"outcome": "no_decision",
+				"error": "forbidden",
+				"status": 403,
+				"requestId": "a5000000000000000000000000000001"
+			},
+			"enforce": "refuse"
+		},
+		{
+			"name": "check-no-decision-unauthenticated",
+			"description": "HTTP 401 unauthenticated is NoDecision, never a deny.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 401,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001",
+					"www-authenticate": "Bearer"
+				},
+				"body": "{\"kind\":\"no_decision\",\"error\":\"unauthenticated\",\"requestId\":\"a5000000000000000000000000000001\"}"
+			},
+			"expected": {
+				"outcome": "no_decision",
+				"error": "unauthenticated",
+				"status": 401,
+				"requestId": "a5000000000000000000000000000001"
+			},
+			"enforce": "refuse"
+		},
+		{
+			"name": "check-no-decision-malformed-input",
+			"description": "HTTP 400 malformed_input is NoDecision, never a deny.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 400,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"no_decision\",\"error\":\"malformed_input\",\"requestId\":\"a5000000000000000000000000000001\"}"
+			},
+			"expected": {
+				"outcome": "no_decision",
+				"error": "malformed_input",
+				"status": 400,
+				"requestId": "a5000000000000000000000000000001"
+			},
+			"enforce": "refuse"
+		},
+		{
+			"name": "check-no-decision-scope-busy",
+			"description": "HTTP 429 scope_busy is NoDecision, never a deny.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 429,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"no_decision\",\"error\":\"scope_busy\",\"requestId\":\"a5000000000000000000000000000001\"}"
+			},
+			"expected": {
+				"outcome": "no_decision",
+				"error": "scope_busy",
+				"status": 429,
+				"requestId": "a5000000000000000000000000000001"
+			},
+			"enforce": "refuse"
+		},
+		{
+			"name": "check-no-decision-authority-unavailable",
+			"description": "HTTP 503 authority_unavailable is NoDecision, never a deny.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 503,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"no_decision\",\"error\":\"authority_unavailable\",\"requestId\":\"a5000000000000000000000000000001\"}"
+			},
+			"expected": {
+				"outcome": "no_decision",
+				"error": "authority_unavailable",
+				"status": 503,
+				"requestId": "a5000000000000000000000000000001"
+			},
+			"enforce": "refuse"
+		},
+		{
+			"name": "check-no-decision-authority-invalid",
+			"description": "HTTP 503 authority_invalid is NoDecision, never a deny.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 503,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"no_decision\",\"error\":\"authority_invalid\",\"requestId\":\"a5000000000000000000000000000001\"}"
+			},
+			"expected": {
+				"outcome": "no_decision",
+				"error": "authority_invalid",
+				"status": 503,
+				"requestId": "a5000000000000000000000000000001"
+			},
+			"enforce": "refuse"
+		},
+		{
+			"name": "check-no-decision-authentication-unavailable",
+			"description": "HTTP 503 authentication_unavailable is NoDecision, never a deny.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 503,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"no_decision\",\"error\":\"authentication_unavailable\",\"requestId\":\"a5000000000000000000000000000001\"}"
+			},
+			"expected": {
+				"outcome": "no_decision",
+				"error": "authentication_unavailable",
+				"status": 503,
+				"requestId": "a5000000000000000000000000000001"
+			},
+			"enforce": "refuse"
+		},
+		{
+			"name": "check-no-decision-configuration-changed",
+			"description": "HTTP 503 configuration_changed is NoDecision, never a deny.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 503,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"no_decision\",\"error\":\"configuration_changed\",\"requestId\":\"a5000000000000000000000000000001\"}"
+			},
+			"expected": {
+				"outcome": "no_decision",
+				"error": "configuration_changed",
+				"status": 503,
+				"requestId": "a5000000000000000000000000000001"
+			},
+			"enforce": "refuse"
+		},
+		{
+			"name": "check-no-decision-service-busy",
+			"description": "HTTP 503 service_busy is NoDecision, never a deny.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 503,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"no_decision\",\"error\":\"service_busy\",\"requestId\":\"a5000000000000000000000000000001\"}"
+			},
+			"expected": {
+				"outcome": "no_decision",
+				"error": "service_busy",
+				"status": 503,
+				"requestId": "a5000000000000000000000000000001"
+			},
+			"enforce": "refuse"
+		},
+		{
+			"name": "check-no-decision-deadline-exceeded",
+			"description": "HTTP 504 deadline_exceeded is NoDecision, never a deny.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 504,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"no_decision\",\"error\":\"deadline_exceeded\",\"requestId\":\"a5000000000000000000000000000001\"}"
+			},
+			"expected": {
+				"outcome": "no_decision",
+				"error": "deadline_exceeded",
+				"status": 504,
+				"requestId": "a5000000000000000000000000000001"
+			},
+			"enforce": "refuse"
+		},
+		{
+			"name": "check-no-decision-internal-fault",
+			"description": "HTTP 500 internal_fault is NoDecision, never a deny.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 500,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"no_decision\",\"error\":\"internal_fault\",\"requestId\":\"a5000000000000000000000000000001\"}"
+			},
+			"expected": {
+				"outcome": "no_decision",
+				"error": "internal_fault",
+				"status": 500,
+				"requestId": "a5000000000000000000000000000001"
+			},
+			"enforce": "refuse"
+		},
+		{
+			"name": "check-internal-fault-without-request-id",
+			"description": "The single documented exception: 500 internal_fault without a request id.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 500,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store"
+				},
+				"body": "{\"kind\":\"no_decision\",\"error\":\"internal_fault\"}"
+			},
+			"expected": {
+				"outcome": "no_decision",
+				"error": "internal_fault",
+				"status": 500
+			},
+			"enforce": "refuse"
+		},
+		{
+			"name": "check-timeout",
+			"description": "The server answers after the client's deadline: Unavailable.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"delayMs": 1500,
+				"status": 200,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"decision\",\"allowed\":true,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004},\"requestId\":\"a5000000000000000000000000000001\"}"
+			},
+			"expected": {
+				"outcome": "unavailable"
+			},
+			"enforce": "refuse"
+		},
+		{
+			"name": "check-wrong-media-type",
+			"description": "A proxy error page is Unavailable.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 502,
+				"headers": {
+					"content-type": "text/html"
+				},
+				"body": "<html>bad gateway</html>"
+			},
+			"expected": {
+				"outcome": "unavailable"
+			},
+			"enforce": "refuse"
+		},
+		{
+			"name": "check-allowed-contradicts-code",
+			"description": "allowed must equal code == ALLOWED.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 200,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"decision\",\"allowed\":true,\"code\":\"EXPLICIT_DENY\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004},\"requestId\":\"a5000000000000000000000000000001\"}"
+			},
+			"expected": {
+				"outcome": "unavailable"
+			},
+			"enforce": "refuse"
+		},
+		{
+			"name": "check-denied-contradicts-code",
+			"description": "allowed false with ALLOWED is refused.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 200,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"decision\",\"allowed\":false,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004},\"requestId\":\"a5000000000000000000000000000001\"}"
+			},
+			"expected": {
+				"outcome": "unavailable"
+			},
+			"enforce": "refuse"
+		},
+		{
+			"name": "check-status-error-mismatch",
+			"description": "A no_decision must carry its error's status.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 200,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"no_decision\",\"error\":\"authority_unavailable\",\"requestId\":\"a5000000000000000000000000000001\"}"
+			},
+			"expected": {
+				"outcome": "unavailable"
+			},
+			"enforce": "refuse"
+		},
+		{
+			"name": "check-decision-non-200",
+			"description": "A decision must be HTTP 200.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 503,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"decision\",\"allowed\":true,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004},\"requestId\":\"a5000000000000000000000000000001\"}"
+			},
+			"expected": {
+				"outcome": "unavailable"
+			},
+			"enforce": "refuse"
+		},
+		{
+			"name": "check-request-id-header-mismatch",
+			"description": "X-Request-Id must equal the body's requestId.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 200,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000002"
+				},
+				"body": "{\"kind\":\"decision\",\"allowed\":true,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004},\"requestId\":\"a5000000000000000000000000000001\"}"
+			},
+			"expected": {
+				"outcome": "unavailable"
+			},
+			"enforce": "refuse"
+		},
+		{
+			"name": "check-missing-request-id",
+			"description": "A decision without requestId is refused.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 200,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store"
+				},
+				"body": "{\"kind\":\"decision\",\"allowed\":true,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004}}"
+			},
+			"expected": {
+				"outcome": "unavailable"
+			},
+			"enforce": "refuse"
+		},
+		{
+			"name": "check-bad-request-id",
+			"description": "requestId must be 32 lowercase hex.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 200,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "A5000000000000000000000000000000"
+				},
+				"body": "{\"kind\":\"decision\",\"allowed\":true,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004},\"requestId\":\"A5000000000000000000000000000000\"}"
+			},
+			"expected": {
+				"outcome": "unavailable"
+			},
+			"enforce": "refuse"
+		},
+		{
+			"name": "check-unknown-member",
+			"description": "Objects are closed: an extra member is refused.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 200,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"decision\",\"allowed\":true,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004},\"requestId\":\"a5000000000000000000000000000001\",\"reason\":\"owner\"}"
+			},
+			"expected": {
+				"outcome": "unavailable"
+			},
+			"enforce": "refuse"
+		},
+		{
+			"name": "check-cacheable",
+			"description": "A response without Cache-Control: no-store is refused.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 200,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"decision\",\"allowed\":true,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004},\"requestId\":\"a5000000000000000000000000000001\"}"
+			},
+			"expected": {
+				"outcome": "unavailable"
+			},
+			"enforce": "refuse"
+		},
+		{
+			"name": "check-content-encoding-identity",
+			"description": "An explicit identity Content-Encoding is accepted.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 200,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001",
+					"content-encoding": "identity"
+				},
+				"body": "{\"kind\":\"decision\",\"allowed\":true,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004},\"requestId\":\"a5000000000000000000000000000001\"}"
+			},
+			"expected": {
+				"outcome": "allowed",
+				"code": "ALLOWED",
+				"requestId": "a5000000000000000000000000000001",
+				"observedAtMs": 1800000000000,
+				"evaluatedAtMs": 1800000000004
+			},
+			"enforce": "permit"
+		},
+		{
+			"name": "check-content-encoding-gzip",
+			"description": "Any Content-Encoding other than identity is a protocol violation, even over a well-formed allow body.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 200,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001",
+					"content-encoding": "gzip"
+				},
+				"body": "{\"kind\":\"decision\",\"allowed\":true,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004},\"requestId\":\"a5000000000000000000000000000001\"}"
+			},
+			"expected": {
+				"outcome": "unavailable"
+			},
+			"enforce": "refuse"
+		},
+		{
+			"name": "check-not-json",
+			"description": "A body that is not JSON is refused.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 200,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":"
+			},
+			"expected": {
+				"outcome": "unavailable"
+			},
+			"enforce": "refuse"
+		},
+		{
+			"name": "check-unknown-code",
+			"description": "An unknown decision code is refused.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 200,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"decision\",\"allowed\":true,\"code\":\"MAYBE\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004},\"requestId\":\"a5000000000000000000000000000001\"}"
+			},
+			"expected": {
+				"outcome": "unavailable"
+			},
+			"enforce": "refuse"
+		},
+		{
+			"name": "check-unknown-error",
+			"description": "An unknown error code is refused.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 503,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"no_decision\",\"error\":\"upstream_down\",\"requestId\":\"a5000000000000000000000000000001\"}"
+			},
+			"expected": {
+				"outcome": "unavailable"
+			},
+			"enforce": "refuse"
+		},
+		{
+			"name": "check-unknown-kind",
+			"description": "An unknown response kind is refused.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 200,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"maybe\",\"requestId\":\"a5000000000000000000000000000001\"}"
+			},
+			"expected": {
+				"outcome": "unavailable"
+			},
+			"enforce": "refuse"
+		},
+		{
+			"name": "check-observed-after-evaluated",
+			"description": "observedAtMs must not exceed evaluatedAtMs.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 200,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"decision\",\"allowed\":true,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000009,\"evaluatedAtMs\":1800000000004},\"requestId\":\"a5000000000000000000000000000001\"}"
+			},
+			"expected": {
+				"outcome": "unavailable"
+			},
+			"enforce": "refuse"
+		},
+		{
+			"name": "check-unsafe-integer",
+			"description": "Instants are nonnegative safe integers.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 200,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"decision\",\"allowed\":true,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":9007199254740992,\"evaluatedAtMs\":9007199254740993},\"requestId\":\"a5000000000000000000000000000001\"}"
+			},
+			"expected": {
+				"outcome": "unavailable"
+			},
+			"enforce": "refuse"
+		},
+		{
+			"name": "check-bad-digest",
+			"description": "The policy digest is 64 lowercase hex.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 200,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"decision\",\"allowed\":true,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"sha256:9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004},\"requestId\":\"a5000000000000000000000000000001\"}"
+			},
+			"expected": {
+				"outcome": "unavailable"
+			},
+			"enforce": "refuse"
+		},
+		{
+			"name": "check-redirect",
+			"description": "Redirects are never followed.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 302,
+				"headers": {
+					"location": "http://127.0.0.1:1/elsewhere",
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store"
+				},
+				"body": ""
+			},
+			"expected": {
+				"outcome": "unavailable"
+			},
+			"enforce": "refuse"
+		},
+		{
+			"name": "check-batch-shape-on-single",
+			"description": "A batch body on the single route is refused.",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:check",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"check": {
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"resource": {
+							"type": "project",
+							"id": "p1"
+						},
+						"action": "read"
+					}
+				}
+			},
+			"response": {
+				"status": 200,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"batch\",\"requestId\":\"a5000000000000000000000000000001\",\"results\":[{\"id\":\"a\",\"result\":{\"kind\":\"decision\",\"allowed\":true,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004}}}]}"
+			},
+			"expected": {
+				"outcome": "unavailable"
+			},
+			"enforce": "refuse"
+		},
+		{
+			"name": "batch-mixed",
+			"description": "Per-item outcomes in input order; only the allowed item permits.",
+			"operation": "checkBatch",
+			"scopeId": "acme",
+			"input": {
+				"checks": [
+					{
+						"id": "a",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "b",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p2"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "c",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "update",
+							"field": "title"
+						}
+					}
+				]
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:checkBatch",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"checks": [
+						{
+							"id": "a",
+							"check": {
+								"subject": {
+									"type": "user",
+									"id": "alice"
+								},
+								"resource": {
+									"type": "project",
+									"id": "p1"
+								},
+								"action": "read"
+							}
+						},
+						{
+							"id": "b",
+							"check": {
+								"subject": {
+									"type": "user",
+									"id": "alice"
+								},
+								"resource": {
+									"type": "project",
+									"id": "p2"
+								},
+								"action": "read"
+							}
+						},
+						{
+							"id": "c",
+							"check": {
+								"subject": {
+									"type": "user",
+									"id": "alice"
+								},
+								"resource": {
+									"type": "project",
+									"id": "p1"
+								},
+								"action": "update",
+								"field": "title"
+							}
+						}
+					]
+				}
+			},
+			"response": {
+				"status": 200,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"batch\",\"requestId\":\"a5000000000000000000000000000001\",\"results\":[{\"id\":\"a\",\"result\":{\"kind\":\"decision\",\"allowed\":true,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004}}},{\"id\":\"b\",\"result\":{\"kind\":\"decision\",\"allowed\":false,\"code\":\"EXPLICIT_DENY\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004}}},{\"id\":\"c\",\"result\":{\"kind\":\"no_decision\",\"error\":\"authority_unavailable\"}}]}"
+			},
+			"expected": {
+				"outcome": "batch",
+				"requestId": "a5000000000000000000000000000001",
+				"results": [
+					{
+						"id": "a",
+						"outcome": "allowed",
+						"code": "ALLOWED"
+					},
+					{
+						"id": "b",
+						"outcome": "denied",
+						"code": "EXPLICIT_DENY"
+					},
+					{
+						"id": "c",
+						"outcome": "no_decision",
+						"error": "authority_unavailable"
+					}
+				]
+			},
+			"enforce": {
+				"a": "permit",
+				"b": "refuse",
+				"c": "refuse"
+			}
+		},
+		{
+			"name": "batch-all-allowed",
+			"description": "Every item allowed: every item permits.",
+			"operation": "checkBatch",
+			"scopeId": "acme",
+			"input": {
+				"checks": [
+					{
+						"id": "a",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "b",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p2"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "c",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "update",
+							"field": "title"
+						}
+					}
+				]
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:checkBatch",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"checks": [
+						{
+							"id": "a",
+							"check": {
+								"subject": {
+									"type": "user",
+									"id": "alice"
+								},
+								"resource": {
+									"type": "project",
+									"id": "p1"
+								},
+								"action": "read"
+							}
+						},
+						{
+							"id": "b",
+							"check": {
+								"subject": {
+									"type": "user",
+									"id": "alice"
+								},
+								"resource": {
+									"type": "project",
+									"id": "p2"
+								},
+								"action": "read"
+							}
+						},
+						{
+							"id": "c",
+							"check": {
+								"subject": {
+									"type": "user",
+									"id": "alice"
+								},
+								"resource": {
+									"type": "project",
+									"id": "p1"
+								},
+								"action": "update",
+								"field": "title"
+							}
+						}
+					]
+				}
+			},
+			"response": {
+				"status": 200,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"batch\",\"requestId\":\"a5000000000000000000000000000001\",\"results\":[{\"id\":\"a\",\"result\":{\"kind\":\"decision\",\"allowed\":true,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004}}},{\"id\":\"b\",\"result\":{\"kind\":\"decision\",\"allowed\":true,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004}}},{\"id\":\"c\",\"result\":{\"kind\":\"decision\",\"allowed\":true,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004}}}]}"
+			},
+			"expected": {
+				"outcome": "batch",
+				"requestId": "a5000000000000000000000000000001",
+				"results": [
+					{
+						"id": "a",
+						"outcome": "allowed",
+						"code": "ALLOWED"
+					},
+					{
+						"id": "b",
+						"outcome": "allowed",
+						"code": "ALLOWED"
+					},
+					{
+						"id": "c",
+						"outcome": "allowed",
+						"code": "ALLOWED"
+					}
+				]
+			},
+			"enforce": {
+				"a": "permit",
+				"b": "permit",
+				"c": "permit"
+			}
+		},
+		{
+			"name": "batch-whole-no-decision",
+			"description": "A whole-envelope refusal has no item results.",
+			"operation": "checkBatch",
+			"scopeId": "acme",
+			"input": {
+				"checks": [
+					{
+						"id": "a",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "b",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p2"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "c",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "update",
+							"field": "title"
+						}
+					}
+				]
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:checkBatch",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"checks": [
+						{
+							"id": "a",
+							"check": {
+								"subject": {
+									"type": "user",
+									"id": "alice"
+								},
+								"resource": {
+									"type": "project",
+									"id": "p1"
+								},
+								"action": "read"
+							}
+						},
+						{
+							"id": "b",
+							"check": {
+								"subject": {
+									"type": "user",
+									"id": "alice"
+								},
+								"resource": {
+									"type": "project",
+									"id": "p2"
+								},
+								"action": "read"
+							}
+						},
+						{
+							"id": "c",
+							"check": {
+								"subject": {
+									"type": "user",
+									"id": "alice"
+								},
+								"resource": {
+									"type": "project",
+									"id": "p1"
+								},
+								"action": "update",
+								"field": "title"
+							}
+						}
+					]
+				}
+			},
+			"response": {
+				"status": 403,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"no_decision\",\"error\":\"forbidden\",\"requestId\":\"a5000000000000000000000000000001\"}"
+			},
+			"expected": {
+				"outcome": "no_decision",
+				"error": "forbidden",
+				"status": 403,
+				"requestId": "a5000000000000000000000000000001"
+			},
+			"enforce": {
+				"a": "refuse",
+				"b": "refuse",
+				"c": "refuse"
+			}
+		},
+		{
+			"name": "batch-timeout",
+			"description": "A batch past the client's deadline is Unavailable for every item.",
+			"operation": "checkBatch",
+			"scopeId": "acme",
+			"input": {
+				"checks": [
+					{
+						"id": "a",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "b",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p2"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "c",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "update",
+							"field": "title"
+						}
+					}
+				]
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:checkBatch",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"checks": [
+						{
+							"id": "a",
+							"check": {
+								"subject": {
+									"type": "user",
+									"id": "alice"
+								},
+								"resource": {
+									"type": "project",
+									"id": "p1"
+								},
+								"action": "read"
+							}
+						},
+						{
+							"id": "b",
+							"check": {
+								"subject": {
+									"type": "user",
+									"id": "alice"
+								},
+								"resource": {
+									"type": "project",
+									"id": "p2"
+								},
+								"action": "read"
+							}
+						},
+						{
+							"id": "c",
+							"check": {
+								"subject": {
+									"type": "user",
+									"id": "alice"
+								},
+								"resource": {
+									"type": "project",
+									"id": "p1"
+								},
+								"action": "update",
+								"field": "title"
+							}
+						}
+					]
+				}
+			},
+			"response": {
+				"delayMs": 1500,
+				"status": 200,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"batch\",\"requestId\":\"a5000000000000000000000000000001\",\"results\":[{\"id\":\"a\",\"result\":{\"kind\":\"decision\",\"allowed\":true,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004}}},{\"id\":\"b\",\"result\":{\"kind\":\"decision\",\"allowed\":true,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004}}},{\"id\":\"c\",\"result\":{\"kind\":\"decision\",\"allowed\":true,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004}}}]}"
+			},
+			"expected": {
+				"outcome": "unavailable"
+			},
+			"enforce": {
+				"a": "refuse",
+				"b": "refuse",
+				"c": "refuse"
+			}
+		},
+		{
+			"name": "batch-whole-error-as-item",
+			"description": "An item error must be an item error.",
+			"operation": "checkBatch",
+			"scopeId": "acme",
+			"input": {
+				"checks": [
+					{
+						"id": "a",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "b",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p2"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "c",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "update",
+							"field": "title"
+						}
+					}
+				]
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:checkBatch",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"checks": [
+						{
+							"id": "a",
+							"check": {
+								"subject": {
+									"type": "user",
+									"id": "alice"
+								},
+								"resource": {
+									"type": "project",
+									"id": "p1"
+								},
+								"action": "read"
+							}
+						},
+						{
+							"id": "b",
+							"check": {
+								"subject": {
+									"type": "user",
+									"id": "alice"
+								},
+								"resource": {
+									"type": "project",
+									"id": "p2"
+								},
+								"action": "read"
+							}
+						},
+						{
+							"id": "c",
+							"check": {
+								"subject": {
+									"type": "user",
+									"id": "alice"
+								},
+								"resource": {
+									"type": "project",
+									"id": "p1"
+								},
+								"action": "update",
+								"field": "title"
+							}
+						}
+					]
+				}
+			},
+			"response": {
+				"status": 200,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"batch\",\"requestId\":\"a5000000000000000000000000000001\",\"results\":[{\"id\":\"a\",\"result\":{\"kind\":\"no_decision\",\"error\":\"forbidden\"}},{\"id\":\"b\",\"result\":{\"kind\":\"decision\",\"allowed\":true,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004}}},{\"id\":\"c\",\"result\":{\"kind\":\"decision\",\"allowed\":true,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004}}}]}"
+			},
+			"expected": {
+				"outcome": "unavailable"
+			},
+			"enforce": {
+				"a": "refuse",
+				"b": "refuse",
+				"c": "refuse"
+			}
+		},
+		{
+			"name": "batch-duplicate-ids",
+			"description": "Result ids are unique.",
+			"operation": "checkBatch",
+			"scopeId": "acme",
+			"input": {
+				"checks": [
+					{
+						"id": "a",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "b",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p2"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "c",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "update",
+							"field": "title"
+						}
+					}
+				]
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:checkBatch",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"checks": [
+						{
+							"id": "a",
+							"check": {
+								"subject": {
+									"type": "user",
+									"id": "alice"
+								},
+								"resource": {
+									"type": "project",
+									"id": "p1"
+								},
+								"action": "read"
+							}
+						},
+						{
+							"id": "b",
+							"check": {
+								"subject": {
+									"type": "user",
+									"id": "alice"
+								},
+								"resource": {
+									"type": "project",
+									"id": "p2"
+								},
+								"action": "read"
+							}
+						},
+						{
+							"id": "c",
+							"check": {
+								"subject": {
+									"type": "user",
+									"id": "alice"
+								},
+								"resource": {
+									"type": "project",
+									"id": "p1"
+								},
+								"action": "update",
+								"field": "title"
+							}
+						}
+					]
+				}
+			},
+			"response": {
+				"status": 200,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"batch\",\"requestId\":\"a5000000000000000000000000000001\",\"results\":[{\"id\":\"a\",\"result\":{\"kind\":\"decision\",\"allowed\":true,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004}}},{\"id\":\"a\",\"result\":{\"kind\":\"decision\",\"allowed\":true,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004}}},{\"id\":\"c\",\"result\":{\"kind\":\"decision\",\"allowed\":true,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004}}}]}"
+			},
+			"expected": {
+				"outcome": "unavailable"
+			},
+			"enforce": {
+				"a": "refuse",
+				"b": "refuse",
+				"c": "refuse"
+			}
+		},
+		{
+			"name": "batch-reordered",
+			"description": "Results come back in input order with the requested ids.",
+			"operation": "checkBatch",
+			"scopeId": "acme",
+			"input": {
+				"checks": [
+					{
+						"id": "a",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "b",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p2"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "c",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "update",
+							"field": "title"
+						}
+					}
+				]
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:checkBatch",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"checks": [
+						{
+							"id": "a",
+							"check": {
+								"subject": {
+									"type": "user",
+									"id": "alice"
+								},
+								"resource": {
+									"type": "project",
+									"id": "p1"
+								},
+								"action": "read"
+							}
+						},
+						{
+							"id": "b",
+							"check": {
+								"subject": {
+									"type": "user",
+									"id": "alice"
+								},
+								"resource": {
+									"type": "project",
+									"id": "p2"
+								},
+								"action": "read"
+							}
+						},
+						{
+							"id": "c",
+							"check": {
+								"subject": {
+									"type": "user",
+									"id": "alice"
+								},
+								"resource": {
+									"type": "project",
+									"id": "p1"
+								},
+								"action": "update",
+								"field": "title"
+							}
+						}
+					]
+				}
+			},
+			"response": {
+				"status": 200,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"batch\",\"requestId\":\"a5000000000000000000000000000001\",\"results\":[{\"id\":\"b\",\"result\":{\"kind\":\"decision\",\"allowed\":true,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004}}},{\"id\":\"a\",\"result\":{\"kind\":\"decision\",\"allowed\":true,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004}}},{\"id\":\"c\",\"result\":{\"kind\":\"decision\",\"allowed\":true,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004}}}]}"
+			},
+			"expected": {
+				"outcome": "unavailable"
+			},
+			"enforce": {
+				"a": "refuse",
+				"b": "refuse",
+				"c": "refuse"
+			}
+		},
+		{
+			"name": "batch-missing-item",
+			"description": "Every requested item has exactly one result.",
+			"operation": "checkBatch",
+			"scopeId": "acme",
+			"input": {
+				"checks": [
+					{
+						"id": "a",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "b",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p2"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "c",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "update",
+							"field": "title"
+						}
+					}
+				]
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:checkBatch",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"checks": [
+						{
+							"id": "a",
+							"check": {
+								"subject": {
+									"type": "user",
+									"id": "alice"
+								},
+								"resource": {
+									"type": "project",
+									"id": "p1"
+								},
+								"action": "read"
+							}
+						},
+						{
+							"id": "b",
+							"check": {
+								"subject": {
+									"type": "user",
+									"id": "alice"
+								},
+								"resource": {
+									"type": "project",
+									"id": "p2"
+								},
+								"action": "read"
+							}
+						},
+						{
+							"id": "c",
+							"check": {
+								"subject": {
+									"type": "user",
+									"id": "alice"
+								},
+								"resource": {
+									"type": "project",
+									"id": "p1"
+								},
+								"action": "update",
+								"field": "title"
+							}
+						}
+					]
+				}
+			},
+			"response": {
+				"status": 200,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"batch\",\"requestId\":\"a5000000000000000000000000000001\",\"results\":[{\"id\":\"a\",\"result\":{\"kind\":\"decision\",\"allowed\":true,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004}}},{\"id\":\"b\",\"result\":{\"kind\":\"decision\",\"allowed\":true,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004}}}]}"
+			},
+			"expected": {
+				"outcome": "unavailable"
+			},
+			"enforce": {
+				"a": "refuse",
+				"b": "refuse",
+				"c": "refuse"
+			}
+		},
+		{
+			"name": "batch-item-request-id",
+			"description": "Item results carry no requestId.",
+			"operation": "checkBatch",
+			"scopeId": "acme",
+			"input": {
+				"checks": [
+					{
+						"id": "a",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "b",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p2"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "c",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "update",
+							"field": "title"
+						}
+					}
+				]
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:checkBatch",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"checks": [
+						{
+							"id": "a",
+							"check": {
+								"subject": {
+									"type": "user",
+									"id": "alice"
+								},
+								"resource": {
+									"type": "project",
+									"id": "p1"
+								},
+								"action": "read"
+							}
+						},
+						{
+							"id": "b",
+							"check": {
+								"subject": {
+									"type": "user",
+									"id": "alice"
+								},
+								"resource": {
+									"type": "project",
+									"id": "p2"
+								},
+								"action": "read"
+							}
+						},
+						{
+							"id": "c",
+							"check": {
+								"subject": {
+									"type": "user",
+									"id": "alice"
+								},
+								"resource": {
+									"type": "project",
+									"id": "p1"
+								},
+								"action": "update",
+								"field": "title"
+							}
+						}
+					]
+				}
+			},
+			"response": {
+				"status": 200,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"batch\",\"requestId\":\"a5000000000000000000000000000001\",\"results\":[{\"id\":\"a\",\"result\":{\"kind\":\"decision\",\"allowed\":true,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004},\"requestId\":\"a5000000000000000000000000000001\"}},{\"id\":\"b\",\"result\":{\"kind\":\"decision\",\"allowed\":true,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004}}},{\"id\":\"c\",\"result\":{\"kind\":\"decision\",\"allowed\":true,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004}}}]}"
+			},
+			"expected": {
+				"outcome": "unavailable"
+			},
+			"enforce": {
+				"a": "refuse",
+				"b": "refuse",
+				"c": "refuse"
+			}
+		},
+		{
+			"name": "batch-decision-shape",
+			"description": "A single decision body on the batch route is refused.",
+			"operation": "checkBatch",
+			"scopeId": "acme",
+			"input": {
+				"checks": [
+					{
+						"id": "a",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "b",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p2"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "c",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "update",
+							"field": "title"
+						}
+					}
+				]
+			},
+			"expectedRequest": {
+				"method": "POST",
+				"path": "/v1/scopes/acme/decisions:checkBatch",
+				"body": {
+					"contract": "rolebook/decision-service/v1",
+					"semanticProfile": "rolebook/core-v4",
+					"scalarProfile": "rolebook/scalars-p1/v1",
+					"model": {
+						"kind": "current"
+					},
+					"freshness": {
+						"kind": "captured_inputs"
+					},
+					"checks": [
+						{
+							"id": "a",
+							"check": {
+								"subject": {
+									"type": "user",
+									"id": "alice"
+								},
+								"resource": {
+									"type": "project",
+									"id": "p1"
+								},
+								"action": "read"
+							}
+						},
+						{
+							"id": "b",
+							"check": {
+								"subject": {
+									"type": "user",
+									"id": "alice"
+								},
+								"resource": {
+									"type": "project",
+									"id": "p2"
+								},
+								"action": "read"
+							}
+						},
+						{
+							"id": "c",
+							"check": {
+								"subject": {
+									"type": "user",
+									"id": "alice"
+								},
+								"resource": {
+									"type": "project",
+									"id": "p1"
+								},
+								"action": "update",
+								"field": "title"
+							}
+						}
+					]
+				}
+			},
+			"response": {
+				"status": 200,
+				"headers": {
+					"content-type": "application/vnd.rolebook.decision-service.v1+json",
+					"cache-control": "no-store",
+					"x-request-id": "a5000000000000000000000000000001"
+				},
+				"body": "{\"kind\":\"decision\",\"allowed\":true,\"code\":\"ALLOWED\",\"policy\":{\"modelId\":\"model-main\",\"policyGeneration\":\"policy-1\",\"digest\":\"9f2c000000000000000000000000000000000000000000000000000000001a2b\"},\"consistency\":{\"kind\":\"captured_inputs\",\"observedAtMs\":1800000000000,\"evaluatedAtMs\":1800000000004},\"requestId\":\"a5000000000000000000000000000001\"}"
+			},
+			"expected": {
+				"outcome": "unavailable"
+			},
+			"enforce": {
+				"a": "refuse",
+				"b": "refuse",
+				"c": "refuse"
+			}
+		}
+	],
+	"invalidInputs": [
+		{
+			"name": "scope-grammar",
+			"operation": "check",
+			"scopeId": "bad/scope",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			}
+		},
+		{
+			"name": "scope-too-long",
+			"operation": "check",
+			"scopeId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			}
+		},
+		{
+			"name": "batch-empty",
+			"operation": "checkBatch",
+			"scopeId": "acme",
+			"input": {
+				"checks": []
+			}
+		},
+		{
+			"name": "batch-too-many",
+			"operation": "checkBatch",
+			"scopeId": "acme",
+			"input": {
+				"checks": [
+					{
+						"id": "i0",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i1",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i2",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i3",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i4",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i5",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i6",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i7",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i8",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i9",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i10",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i11",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i12",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i13",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i14",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i15",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i16",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i17",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i18",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i19",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i20",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i21",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i22",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i23",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i24",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i25",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i26",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i27",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i28",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i29",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i30",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i31",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i32",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i33",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i34",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i35",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i36",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i37",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i38",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i39",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i40",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i41",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i42",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i43",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i44",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i45",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i46",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i47",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i48",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i49",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i50",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i51",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i52",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i53",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i54",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i55",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i56",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i57",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i58",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i59",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i60",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i61",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i62",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i63",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i64",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i65",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i66",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i67",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i68",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i69",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i70",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i71",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i72",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i73",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i74",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i75",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i76",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i77",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i78",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i79",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i80",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i81",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i82",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i83",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i84",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i85",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i86",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i87",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i88",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i89",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i90",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i91",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i92",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i93",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i94",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i95",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i96",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i97",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i98",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i99",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "i100",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					}
+				]
+			}
+		},
+		{
+			"name": "batch-duplicate-id",
+			"operation": "checkBatch",
+			"scopeId": "acme",
+			"input": {
+				"checks": [
+					{
+						"id": "a",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					},
+					{
+						"id": "a",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					}
+				]
+			}
+		},
+		{
+			"name": "batch-id-grammar",
+			"operation": "checkBatch",
+			"scopeId": "acme",
+			"input": {
+				"checks": [
+					{
+						"id": "a b",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					}
+				]
+			}
+		}
+	]
+}

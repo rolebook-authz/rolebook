@@ -1,0 +1,816 @@
+import { types } from "node:util";
+import { ConsistencyUnavailableError, RolebookConfigurationError } from "@rolebook/sharing";
+import {
+	type MutationDeadline,
+	MutationDeadlineExceededError,
+	remainingMutationBudget,
+} from "@rolebook/sharing/internal/transaction-runtime";
+import { StoppedMutationError } from "./errors.js";
+import type {
+	ParameterizedSqlExecutor,
+	SerializablePostgresTransaction,
+	SqlResult,
+	SqlRow,
+	SqlValue,
+} from "./sql.js";
+import {
+	asSerializablePostgresTransaction,
+	registerIsolationVerifiedExecutor,
+	TRANSACTION_ISOLATION_SQL,
+} from "./sql.js";
+
+/** Structural pg.Pool boundary: consumers retain ownership of pool lifecycle. */
+export interface PgPoolConnection {
+	query(
+		sql: string,
+		values?: unknown[],
+	): Promise<{
+		rows: Record<string, unknown>[];
+		rowCount: number | null;
+		command?: string;
+	}>;
+	release(error?: Error | boolean): void;
+	/** Event-emitting driver wrappers must forward both methods from the checked-out client. */
+	on?(event: "error", listener: (error: Error) => void): unknown;
+	removeListener?(event: "error", listener: (error: Error) => void): unknown;
+}
+
+export interface PgPoolSource {
+	connect(): Promise<PgPoolConnection>;
+}
+
+export class DetachedPostgresTransactionError extends Error {
+	readonly code = "GUARD_DETACHED" as const;
+	constructor() {
+		super("The transaction callback has ended");
+		this.name = "DetachedPostgresTransactionError";
+	}
+}
+
+export class PostgresTransactionRolledBackError extends Error {
+	readonly code = "TRANSACTION_ROLLED_BACK" as const;
+	constructor() {
+		super("PostgreSQL rolled the transaction back instead of committing");
+		this.name = "PostgresTransactionRolledBackError";
+	}
+}
+
+function captureValues(values: readonly SqlValue[]): unknown[] {
+	return values.map((value) =>
+		value instanceof Date ? new Date(value.getTime()) : Array.isArray(value) ? [...value] : value,
+	);
+}
+
+/** A failed COMMIT acknowledgement cannot be safely interpreted as a rollback. */
+export class PostgresCommitOutcomeUnknownError extends Error {
+	readonly code = "COMMIT_OUTCOME_UNKNOWN" as const;
+	constructor(cause: unknown) {
+		super("Commit outcome is unknown; reconcile a durable receipt before retrying", { cause });
+		this.name = "PostgresCommitOutcomeUnknownError";
+	}
+}
+
+/** Server-reported transaction rejection, as opposed to a lost acknowledgement. */
+function commitWasRejected(error: unknown): boolean {
+	const code = (error as { code?: unknown } | null)?.code;
+	return (
+		typeof code === "string" &&
+		(code === "40001" ||
+			code === "40P01" ||
+			code === "55P03" ||
+			code === "57014" ||
+			/^23[0-9A-Z]{3}$/.test(code))
+	);
+}
+
+/** Observe server/session failures which arrive while no query promise is pending. */
+function observeClientErrors(client: PgPoolConnection, listener: (error: Error) => void) {
+	if (!client.on && !client.removeListener) return undefined;
+	if (typeof client.on !== "function" || typeof client.removeListener !== "function")
+		throw new TypeError("Driver error events require both on and removeListener");
+	const remove = client.removeListener;
+	client.on("error", listener);
+	return () => {
+		remove.call(client, "error", listener);
+	};
+}
+
+/**
+ * Application-owned tenant context for PostgreSQL row-level security on application tables.
+ *
+ * Every transaction the executor opens (including read-page transactions) issues
+ * `SET LOCAL "<namespace>"."<name>" = …` before any caller SQL runs. Rolebook never generates
+ * RLS policies; the application owns them and Core remains the authorization evaluator.
+ */
+export interface PgTenantRlsContext {
+	/**
+	 * Application-owned custom PostgreSQL placeholder setting `<namespace>.<name>` (for example
+	 * `"app.tenant_id"`). Both segments must match `/^[a-z][a-z0-9_]{0,30}$/`; the reserved
+	 * namespaces `"pg"`, `"rolebook"` and `"plpgsql"` are refused. Choose a namespace that does not
+	 * collide with installed PostgreSQL extensions.
+	 */
+	readonly setting: string;
+	/**
+	 * Returns the authoritative tenant ID for the current execution context (for example from
+	 * `AsyncLocalStorage`), or `undefined` when no tenant context is active. It is called without a
+	 * receiver. `undefined` always issues `SET LOCAL … = ''` (the empty-string deny sentinel), so a
+	 * session-level `SET` or `ALTER ROLE … SET` default on a pooled connection never leaks into the
+	 * transaction. Any other value must be a 1..128 character, well-formed string without control
+	 * characters, or the transaction is rolled back with a `TypeError`.
+	 */
+	readonly getTenantId: () => string | undefined;
+}
+
+export interface CreatePgExecutorOptions {
+	/** Issue a transaction-local tenant setting at the start of every executor-opened transaction. */
+	readonly tenantRlsContext?: PgTenantRlsContext;
+}
+
+const TENANT_SETTING = /^([a-z][a-z0-9_]{0,30})\.([a-z][a-z0-9_]{0,30})$/;
+const RESERVED_SETTING_NAMESPACES: ReadonlySet<string> = new Set(["pg", "rolebook", "plpgsql"]);
+// oxlint-disable-next-line no-control-regex -- a tenant value must not hold C0 controls or DEL.
+const TENANT_CONTROL_CHARACTER = /[\x00-\x1f\x7f]/;
+/** In Unicode mode a surrogate class matches only unpaired surrogates. */
+const UNPAIRED_SURROGATE = /[\uD800-\uDFFF]/u;
+const MAX_TENANT_ID_LENGTH = 128;
+
+/** Own enumerable data properties of a plain object, limited to `allowed`; `undefined` otherwise. */
+function captureOwnData(
+	value: unknown,
+	allowed: readonly string[],
+): Record<string, unknown> | undefined {
+	if (value === null || typeof value !== "object" || Array.isArray(value) || types.isProxy(value))
+		return undefined;
+	const prototype = Object.getPrototypeOf(value);
+	if (prototype !== Object.prototype && prototype !== null) return undefined;
+	const captured = Object.create(null) as Record<string, unknown>;
+	for (const key of Reflect.ownKeys(value)) {
+		if (typeof key !== "string" || !allowed.includes(key)) return undefined;
+		const descriptor = Object.getOwnPropertyDescriptor(value, key) as PropertyDescriptor;
+		if (!Object.hasOwn(descriptor, "value") || !descriptor.enumerable) return undefined;
+		captured[key] = descriptor.value;
+	}
+	return captured;
+}
+
+/** Validate options once; returns the per-transaction `SET LOCAL` builder, if any. */
+function tenantSettingStatement(options: unknown): (() => string) | undefined {
+	if (options === undefined) return undefined;
+	const captured = captureOwnData(options, ["tenantRlsContext"]);
+	if (!captured) throw new TypeError("Invalid createPgExecutor options");
+	const context = captured.tenantRlsContext;
+	if (context === undefined) return undefined;
+	const fields = captureOwnData(context, ["setting", "getTenantId"]);
+	if (!fields || !("setting" in fields) || !("getTenantId" in fields))
+		throw new TypeError("Invalid tenant RLS context");
+	const { setting, getTenantId } = fields;
+	const match = typeof setting === "string" ? TENANT_SETTING.exec(setting) : null;
+	if (!match || RESERVED_SETTING_NAMESPACES.has(match[1] as string))
+		throw new TypeError("Invalid tenant RLS context setting");
+	if (typeof getTenantId !== "function")
+		throw new TypeError("Tenant RLS context getTenantId must be a function");
+	// Both segments are lowercase [a-z0-9_] identifiers, so quoting needs no escaping.
+	const target = `SET LOCAL "${match[1]}"."${match[2]}" = `;
+	const read = getTenantId as () => unknown;
+	return () => {
+		const tenantId: unknown = Reflect.apply(read, undefined, []);
+		if (tenantId === undefined) return `${target}''`;
+		if (
+			typeof tenantId !== "string" ||
+			tenantId.length < 1 ||
+			tenantId.length > MAX_TENANT_ID_LENGTH ||
+			TENANT_CONTROL_CHARACTER.test(tenantId) ||
+			UNPAIRED_SURROGATE.test(tenantId)
+		)
+			throw new TypeError("Invalid tenant RLS context value");
+		// E'' escapes are independent of standard_conforming_strings.
+		return `${target}E'${tenantId.replaceAll("\\", "\\\\").replaceAll("'", "''")}'`;
+	};
+}
+
+/** Whether a mutation transaction runs under a server-enforced `transaction_timeout`. */
+export interface PgMutationTransactionInfo {
+	readonly bounded: boolean;
+}
+const BOUNDED: PgMutationTransactionInfo = Object.freeze({ bounded: true });
+const UNBOUNDED: PgMutationTransactionInfo = Object.freeze({ bounded: false });
+
+/** The PostgreSQL releases whose native `transaction_timeout` this package has verified: 17 and 18. */
+export function provenServerVersion(version: unknown): boolean {
+	return (
+		typeof version === "number" &&
+		Number.isInteger(version) &&
+		version >= 170000 &&
+		version < 190000
+	);
+}
+
+/**
+ * The fewest whole milliseconds a bounded transaction starts with: `lock_timeout` stays below
+ * `statement_timeout`, which stays below `transaction_timeout`, and none of them may be `0`.
+ */
+export const MIN_BOUNDED_BUDGET_MS = 3;
+
+/** The session's version and its own waits, read before `BEGIN` on the transaction's client. */
+export const SESSION_BOUNDS_SQL =
+	"SELECT current_setting('server_version_num')::int AS version, current_setting('transaction_timeout', true) AS transaction_timeout, current_setting('statement_timeout') AS statement_timeout, current_setting('lock_timeout') AS lock_timeout";
+/** Session (not transaction-local) `transaction_timeout`: set before `BEGIN`, restored after. */
+export const SESSION_TRANSACTION_TIMEOUT_SQL =
+	"SELECT set_config('transaction_timeout', $1, false)";
+export const LOCAL_BOUNDS_SQL =
+	"SELECT set_config('transaction_timeout', $1, true), set_config('statement_timeout', $2, true), set_config('lock_timeout', $3, true)";
+export const LOCAL_INNER_BOUNDS_SQL =
+	"SELECT set_config('statement_timeout', $1, true), set_config('lock_timeout', $2, true)";
+
+const DURATION = /^(\d+)\s*(us|ms|s|min|h|d)?$/;
+const DURATION_UNIT_MS: Readonly<Record<string, number>> = {
+	us: 0.001,
+	ms: 1,
+	s: 1_000,
+	min: 60_000,
+	h: 3_600_000,
+	d: 86_400_000,
+};
+
+/** Whole milliseconds of a PostgreSQL duration setting as `current_setting` prints it; 0 is off. */
+export function settingMilliseconds(value: unknown): number {
+	const match = typeof value === "string" ? DURATION.exec(value.trim()) : null;
+	if (!match) throw new ConsistencyUnavailableError("unsupported_isolation");
+	const milliseconds = Number(match[1]) * (DURATION_UNIT_MS[match[2] ?? "ms"] as number);
+	// A positive setting below one millisecond is still a bound: it is kept at 1, never 0.
+	return milliseconds > 0 ? Math.max(1, Math.floor(milliseconds)) : 0;
+}
+
+interface SessionBounds {
+	readonly proven: boolean;
+	/** The session's own `transaction_timeout` as printed, restored after the transaction. */
+	readonly transaction: string;
+	readonly transactionMs: number;
+	readonly statementMs: number;
+	readonly lockMs: number;
+}
+
+async function readSessionBounds(client: PgPoolConnection): Promise<SessionBounds> {
+	const row = (await client.query(SESSION_BOUNDS_SQL)).rows[0];
+	const version = typeof row?.version === "string" ? Number(row.version) : row?.version;
+	const proven = provenServerVersion(version) && typeof row?.transaction_timeout === "string";
+	return {
+		proven,
+		transaction: proven ? (row?.transaction_timeout as string) : "0",
+		transactionMs: proven ? settingMilliseconds(row?.transaction_timeout) : 0,
+		statementMs: settingMilliseconds(row?.statement_timeout),
+		lockMs: settingMilliseconds(row?.lock_timeout),
+	};
+}
+
+/** The stricter of an existing setting (0: none) and the budget's bound. */
+function clamp(existing: number, bound: number): number {
+	return existing > 0 ? Math.min(existing, bound) : bound;
+}
+
+/**
+ * A connection within the budget. One that arrives after the budget ran out is discarded, never
+ * used and never returned clean.
+ */
+async function acquireWithin(
+	pool: PgPoolSource,
+	deadline: MutationDeadline,
+): Promise<PgPoolConnection> {
+	const remaining = remainingMutationBudget(deadline, MIN_BOUNDED_BUDGET_MS);
+	const pending = Promise.resolve().then(() => pool.connect());
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let late = false;
+	const timeout = new Promise<never>((_, reject) => {
+		timer = setTimeout(() => {
+			late = true;
+			reject(new MutationDeadlineExceededError());
+		}, remaining);
+	});
+	try {
+		return await Promise.race([pending, timeout]);
+	} catch (error) {
+		if (late)
+			pending.then(
+				(client) => client.release(true),
+				() => {},
+			);
+		throw error;
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/**
+ * One checked-out pg client per transaction, no retries, no nested transactions.
+ * This is an executor, NOT an authorization guard. Arbitrary SQL is trusted
+ * application code and must not issue COMMIT/ROLLBACK or change isolation.
+ *
+ * With `tenantRlsContext`, every executor-opened transaction sets the tenant setting with
+ * `SET LOCAL` after its isolation check and before caller SQL. Standalone `query()` never sets it.
+ */
+export function createPgExecutor(
+	pool: PgPoolSource,
+	options?: CreatePgExecutorOptions,
+): ParameterizedSqlExecutor {
+	if (types.isProxy(pool) || typeof pool?.connect !== "function")
+		throw new RolebookConfigurationError(
+			"INVALID_POOL",
+			"createPgExecutor requires the original pool source",
+		);
+	const tenantSql = tenantSettingStatement(options);
+	const result = <TRow extends SqlRow>(value: {
+		rows: Record<string, unknown>[];
+		rowCount: number | null;
+	}): SqlResult<TRow> => ({ rows: value.rows as TRow[], rowCount: value.rowCount ?? 0 });
+
+	const executor: ParameterizedSqlExecutor = Object.freeze({
+		async query<TRow extends SqlRow = SqlRow>(sql: string, values: readonly SqlValue[] = []) {
+			const parameters = captureValues(values);
+			const client = await pool.connect();
+			let failed: { error: Error } | undefined;
+			let stopObserving: (() => void) | undefined;
+			try {
+				stopObserving = observeClientErrors(client, (error) => {
+					failed ??= { error };
+				});
+				const value = await client.query(sql, parameters);
+				if (failed) throw failed.error;
+				return result<TRow>(value);
+			} finally {
+				try {
+					client.release(failed ? true : undefined);
+				} finally {
+					stopObserving?.();
+				}
+			}
+		},
+		async transaction<T>(
+			options: { readonly isolationLevel: "serializable" },
+			operation: (transaction: SerializablePostgresTransaction) => Promise<T>,
+		): Promise<T> {
+			if (options.isolationLevel !== "serializable") {
+				throw new ConsistencyUnavailableError("unsupported_isolation");
+			}
+			return runTransaction((transaction) => operation(transaction), undefined);
+		},
+	});
+	/**
+	 * One transaction on one checked-out client. With `deadline` it is the bounded mutation path:
+	 * the connection wait is bounded by the budget, and on a verified PostgreSQL 17 or 18 server a
+	 * session `transaction_timeout` no longer than the budget is set before `BEGIN`, then pinned
+	 * with `SET LOCAL` beside a shorter `statement_timeout` and a shorter still `lock_timeout`.
+	 */
+	async function runTransaction<T>(
+		operation: (
+			transaction: SerializablePostgresTransaction,
+			info: PgMutationTransactionInfo,
+		) => Promise<T>,
+		deadline: MutationDeadline | undefined,
+	): Promise<T> {
+		const client = deadline ? await acquireWithin(pool, deadline) : await pool.connect();
+		let active = false;
+		let started = false;
+		let discard = false;
+		let committing = false;
+		let failed: { error: unknown } | undefined;
+		const inFlight = new Set<Promise<unknown>>();
+		const assertHealthy = () => {
+			if (failed) throw failed.error;
+		};
+		let stopObserving: (() => void) | undefined;
+		const tx = asSerializablePostgresTransaction(
+			Object.freeze({
+				query<TRow extends SqlRow = SqlRow>(sql: string, values: readonly SqlValue[] = []) {
+					const run = (async () => {
+						if (!active) throw new DetachedPostgresTransactionError();
+						if (failed) throw failed.error;
+						// Register before invoking the driver, including drivers that throw
+						// synchronously. Shutdown must drain every accepted query.
+						const parameters = captureValues(values);
+						const query = Promise.resolve().then(() => client.query(sql, parameters));
+						inFlight.add(query);
+						try {
+							return result<TRow>(await query);
+						} catch (error) {
+							failed ??= { error };
+							throw error;
+						} finally {
+							inFlight.delete(query);
+						}
+					})();
+					// Observe the caller-visible promise too: callback failure may skip
+					// its intended await. Awaiting run still receives the original error.
+					void run.catch(() => {});
+					return run;
+				},
+				async transaction(): Promise<never> {
+					if (!active) throw new DetachedPostgresTransactionError();
+					const error = new TypeError("Nested transactions are unsupported");
+					failed ??= { error };
+					throw error;
+				},
+			}),
+		);
+		let restoreSession: string | undefined;
+		let info: PgMutationTransactionInfo = UNBOUNDED;
+		let bounds: SessionBounds | undefined;
+		try {
+			stopObserving = observeClientErrors(client, (error) => {
+				failed ??= { error };
+				active = false;
+				discard = true;
+			});
+			if (deadline) {
+				bounds = await readSessionBounds(client);
+				const budget = remainingMutationBudget(deadline, MIN_BOUNDED_BUDGET_MS);
+				if (bounds.proven) {
+					// Before BEGIN: the transaction's own timer is armed from its first statement, so no
+					// statement of it runs unbounded. `0` would disable it and is never sent.
+					restoreSession = bounds.transaction;
+					await client.query(SESSION_TRANSACTION_TIMEOUT_SQL, [
+						`${clamp(bounds.transactionMs, budget)}ms`,
+					]);
+				}
+			}
+			await client.query("BEGIN ISOLATION LEVEL SERIALIZABLE");
+			started = true;
+			if (deadline && bounds) {
+				const budget = remainingMutationBudget(deadline, MIN_BOUNDED_BUDGET_MS);
+				const transactionMs = bounds.proven ? clamp(bounds.transactionMs, budget) : budget;
+				const statementMs = clamp(bounds.statementMs, transactionMs - 1);
+				const lockMs = clamp(bounds.lockMs, statementMs - 1);
+				await client.query(
+					bounds.proven ? LOCAL_BOUNDS_SQL : LOCAL_INNER_BOUNDS_SQL,
+					bounds.proven
+						? [`${transactionMs}ms`, `${statementMs}ms`, `${lockMs}ms`]
+						: [`${statementMs}ms`, `${lockMs}ms`],
+				);
+				info = bounds.proven ? BOUNDED : UNBOUNDED;
+			}
+			const isolation = await client.query(TRANSACTION_ISOLATION_SQL);
+			if (isolation.rows[0]?.transaction_isolation !== "serializable") {
+				throw new ConsistencyUnavailableError("unsupported_isolation");
+			}
+			if (tenantSql) {
+				let setLocalSql: string;
+				try {
+					setLocalSql = tenantSql();
+				} catch (error) {
+					// Never return a connection whose tenant context could not be established.
+					discard = true;
+					throw error;
+				}
+				// Before any snapshot: SET LOCAL leaves SET TRANSACTION available to the callback.
+				await client.query(setLocalSql);
+			}
+			assertHealthy();
+			active = true;
+			checkedTransactions.add(tx);
+			const value = await operation(tx, info);
+			active = false;
+			if (inFlight.size > 0) throw new TypeError("Transaction queries must be awaited");
+			assertHealthy();
+			committing = true;
+			const completion = await client.query("COMMIT");
+			assertHealthy();
+			if (completion.command === "ROLLBACK") {
+				committing = false;
+				throw new PostgresTransactionRolledBackError();
+			}
+			return value;
+		} catch (error) {
+			active = false;
+			// A callback may have thrown or returned while a query was outstanding.
+			// Never race a driver's pending query with ROLLBACK or pool release.
+			const drained = await Promise.allSettled(inFlight);
+			if (drained.some((value) => value.status === "rejected")) discard = true;
+			if (started && (!committing || commitWasRejected(error))) {
+				try {
+					await client.query("ROLLBACK");
+				} catch (rollbackError) {
+					discard = true;
+					if (error instanceof StoppedMutationError) throw rollbackError;
+				}
+			} else {
+				discard = true;
+			}
+			if (committing && !commitWasRejected(error)) {
+				discard = true;
+				throw new PostgresCommitOutcomeUnknownError(error);
+			}
+			throw error;
+		} finally {
+			active = false;
+			// The session's own `transaction_timeout` is restored before a clean release; a client
+			// whose restore failed (or whose session ended) is never returned to the pool.
+			if (restoreSession !== undefined && !discard) {
+				try {
+					await client.query(SESSION_TRANSACTION_TIMEOUT_SQL, [restoreSession]);
+				} catch {
+					discard = true;
+				}
+			}
+			try {
+				client.release(discard);
+			} finally {
+				stopObserving?.();
+			}
+		}
+	}
+	checkedExecutors.add(executor);
+	boundedTransactions.set(executor, runTransaction);
+	// BEGIN ISOLATION LEVEL SERIALIZABLE is followed by its own SHOW check on the same client.
+	registerIsolationVerifiedExecutor(executor);
+	readPageLeases.set(executor, (budget) => openReadPageLease(pool, budget, tenantSql));
+	return executor;
+}
+
+/** The page's remaining time; a lease reads it at every statement boundary. */
+export interface PgReadPageBudget {
+	/** Whole milliseconds left; anything below 1 means the page has expired. */
+	remainingMs(): number;
+}
+
+/**
+ * One named-query page transaction on one connection of the checked executor's pool: a
+ * SERIALIZABLE READ ONLY transaction (no DML or DDL can run in it), statements strictly sequential,
+ * and `statement_timeout` and `lock_timeout` set to the remaining whole milliseconds before every
+ * statement after BEGIN. The lease owns the pending acquisition, the transaction and the in-flight
+ * statement: `abort()` never races a pending statement or acquisition. A connection that arrives
+ * after `abort()` is discarded without BEGIN; after an abort or any failure the lease rolls back
+ * once nothing is outstanding and discards the connection. Only a successful COMMIT releases the
+ * connection clean. There is no retry of any kind. Internal: not exported from the package root.
+ */
+export interface PgReadPageLease {
+	begin(): Promise<SerializablePostgresTransaction>;
+	commit(): Promise<void>;
+	abort(): void;
+	/** Resolves once the connection is released or discarded and nothing is outstanding. */
+	readonly settled: Promise<void>;
+}
+
+/** The statement a lease sends before every statement of the page, bounding its waits. */
+export const READ_PAGE_BOUNDS_SQL =
+	"SELECT set_config('statement_timeout', $1, true), set_config('lock_timeout', $1, true)";
+
+class ReadPageEndedError extends Error {
+	constructor() {
+		super("The read page has ended");
+		this.name = "ReadPageEndedError";
+	}
+}
+
+function openReadPageLease(
+	pool: PgPoolSource,
+	budget: PgReadPageBudget,
+	tenantSql?: () => string,
+): PgReadPageLease {
+	let client: PgPoolConnection | undefined;
+	let stopObserving: (() => void) | undefined;
+	let phase: "new" | "acquiring" | "open" | "done" = "new";
+	let began = false;
+	let aborted = false;
+	let broken = false;
+	let cleaning = false;
+	let failed: { readonly error: unknown } | undefined;
+	let outstanding: Promise<unknown> | undefined;
+	let resolveSettled!: () => void;
+	const settled = new Promise<void>((resolve) => {
+		resolveSettled = resolve;
+	});
+	const finish = (discard: boolean) => {
+		if (phase === "done") return;
+		phase = "done";
+		const connection = client;
+		client = undefined;
+		try {
+			connection?.release(discard ? true : undefined);
+		} catch {
+			// A release that throws still ends this lease's ownership of the connection.
+		} finally {
+			stopObserving?.();
+			resolveSettled();
+		}
+	};
+	/** Roll back (when a transaction began) and discard, once nothing is outstanding. */
+	const cleanup = () => {
+		if (cleaning || outstanding || phase !== "open") return;
+		cleaning = true;
+		const connection = client as PgPoolConnection;
+		void (async () => {
+			if (began && !broken) {
+				try {
+					await connection.query("ROLLBACK");
+				} catch {
+					// The connection is discarded either way.
+				}
+			}
+			finish(true);
+		})();
+	};
+	const run = async (
+		sql: string,
+		values: readonly unknown[],
+		bounded: boolean,
+		opensTransaction = false,
+	): Promise<{ rows: Record<string, unknown>[]; rowCount: number | null; command?: string }> => {
+		if (phase !== "open" || aborted || cleaning) throw new ReadPageEndedError();
+		if (failed) throw failed.error;
+		if (outstanding) throw new TypeError("Read page statements must be sequential");
+		const connection = client as PgPoolConnection;
+		const statement = (async () => {
+			if (bounded) {
+				const remaining = Math.floor(budget.remainingMs());
+				// Zero would disable the timeout; an expired page sends nothing.
+				if (!(remaining >= 1)) throw new ReadPageEndedError();
+				await connection.query(READ_PAGE_BOUNDS_SQL, [`${remaining}ms`]);
+				if (aborted) throw new ReadPageEndedError();
+			}
+			return connection.query(sql, values as unknown[]);
+		})();
+		outstanding = statement;
+		try {
+			const result = await statement;
+			// Record the open transaction before `finally` can clean up: a lease aborted while BEGIN
+			// was outstanding must still roll it back before discarding the connection.
+			if (opensTransaction) began = true;
+			return result;
+		} catch (error) {
+			failed ??= { error };
+			throw error;
+		} finally {
+			outstanding = undefined;
+			if (aborted || failed) cleanup();
+		}
+	};
+	const transaction = asSerializablePostgresTransaction(
+		Object.freeze({
+			async query<TRow extends SqlRow = SqlRow>(sql: string, values: readonly SqlValue[] = []) {
+				const value = await run(sql, captureValues(values), true);
+				return { rows: value.rows as TRow[], rowCount: value.rowCount ?? 0 } as SqlResult<TRow>;
+			},
+			async transaction(): Promise<never> {
+				throw new TypeError("Nested transactions are unsupported");
+			},
+		}),
+	);
+	return Object.freeze({
+		async begin() {
+			if (phase !== "new" || aborted) throw new ReadPageEndedError();
+			phase = "acquiring";
+			let connection: PgPoolConnection;
+			try {
+				if (!(Math.floor(budget.remainingMs()) >= 1)) throw new ReadPageEndedError();
+				connection = await Promise.resolve().then(() => pool.connect());
+			} catch (error) {
+				finish(false);
+				throw error;
+			}
+			client = connection;
+			if (aborted || !(Math.floor(budget.remainingMs()) >= 1)) {
+				// A late connection (aborted or arrived after the monotonic deadline): never BEGIN on it,
+				// never release it as clean.
+				finish(true);
+				throw new ReadPageEndedError();
+			}
+			try {
+				stopObserving = observeClientErrors(connection, (error) => {
+					failed ??= { error };
+					broken = true;
+					// Discard at once unless a statement is outstanding; its completion cleans up.
+					cleanup();
+				});
+			} catch (error) {
+				finish(true);
+				throw error;
+			}
+			phase = "open";
+			await run("BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY", [], false, true);
+			const isolation = await run(TRANSACTION_ISOLATION_SQL, [], true);
+			const readOnly = await run("SHOW transaction_read_only", [], true);
+			if (
+				isolation.rows[0]?.transaction_isolation !== "serializable" ||
+				readOnly.rows[0]?.transaction_read_only !== "on"
+			) {
+				failed ??= { error: new ConsistencyUnavailableError("unsupported_isolation") };
+				cleanup();
+				throw failed.error;
+			}
+			if (tenantSql) {
+				// Aborted while SHOW was outstanding: cleanup already owns the connection.
+				if (aborted) throw new ReadPageEndedError();
+				let setLocalSql: string;
+				try {
+					setLocalSql = tenantSql();
+				} catch (error) {
+					failed ??= { error };
+					cleanup();
+					throw error;
+				}
+				// `getTenantId` may abort the lease re-entrantly; `run` then refuses and cleanup owns it.
+				await run(setLocalSql, [], true);
+			}
+			return transaction;
+		},
+		async commit() {
+			const completion = await run("COMMIT", [], true);
+			// Aborted while COMMIT was outstanding: cleanup already owns the connection.
+			if (cleaning) throw new ReadPageEndedError();
+			if (completion.command === "ROLLBACK") {
+				failed ??= { error: new PostgresTransactionRolledBackError() };
+				cleanup();
+				throw failed.error;
+			}
+			finish(false);
+		},
+		abort() {
+			if (aborted) return;
+			aborted = true;
+			if (phase === "new") finish(false);
+			else cleanup();
+		},
+		settled,
+	});
+}
+
+const readPageLeases = new WeakMap<
+	ParameterizedSqlExecutor,
+	(budget: PgReadPageBudget) => PgReadPageLease
+>();
+
+/** Internal: open a read-page lease on an original `createPgExecutor` executor, or `undefined`. */
+export function openPgReadPageLease(
+	executor: ParameterizedSqlExecutor,
+	budget: PgReadPageBudget,
+): PgReadPageLease | undefined {
+	return readPageLeases.get(executor)?.(budget);
+}
+
+const checkedTransactions = new WeakSet<ParameterizedSqlExecutor>();
+const boundedTransactions = new WeakMap<
+	ParameterizedSqlExecutor,
+	<T>(
+		operation: (
+			transaction: SerializablePostgresTransaction,
+			info: PgMutationTransactionInfo,
+		) => Promise<T>,
+		deadline: MutationDeadline,
+	) => Promise<T>
+>();
+
+/**
+ * Internal: one bounded SERIALIZABLE mutation transaction on an original `createPgExecutor`
+ * executor, or `undefined` for any other executor. `info.bounded` is true only on a verified
+ * PostgreSQL 17 or 18 server, where a native `transaction_timeout` no longer than the budget ends
+ * the transaction server-side; older servers get statement and lock bounds only.
+ */
+export function openPgBoundedMutationTransaction<T>(
+	executor: ParameterizedSqlExecutor,
+	deadline: MutationDeadline,
+	operation: (
+		transaction: SerializablePostgresTransaction,
+		info: PgMutationTransactionInfo,
+	) => Promise<T>,
+): Promise<T> | undefined {
+	return boundedTransactions.get(executor)?.(operation, deadline);
+}
+
+/**
+ * Internal: one short READ COMMITTED transaction on an original `createPgExecutor` executor (the
+ * isolation is changed before the first snapshot, as the outbox claim does), every statement and
+ * lock wait bounded by `timeoutMs`. `undefined` for any other executor.
+ */
+export function openPgReadCommittedTransaction<T>(
+	executor: ParameterizedSqlExecutor,
+	timeoutMs: number,
+	operation: (transaction: ParameterizedSqlExecutor) => Promise<T>,
+): Promise<T> | undefined {
+	if (!checkedExecutors.has(executor)) return undefined;
+	if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1)
+		throw new RangeError("A guard transaction needs a positive whole timeout");
+	return executor.transaction({ isolationLevel: "serializable" }, async (transaction) => {
+		await transaction.query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+		await transaction.query(LOCAL_INNER_BOUNDS_SQL, [`${timeoutMs}ms`, `${timeoutMs}ms`]);
+		return operation(transaction);
+	});
+}
+const checkedExecutors = new WeakSet<ParameterizedSqlExecutor>();
+/** Internal provenance check for the first protected-write implementation. */
+export function isCheckedPgExecutor(executor: ParameterizedSqlExecutor): boolean {
+	return checkedExecutors.has(executor);
+}
+
+/** A worker owns its fresh transaction. A caller already holding a pg transaction keeps its isolation. */
+export function runOutboxClaimTransaction<T>(
+	executor: ParameterizedSqlExecutor,
+	claim: (transaction: ParameterizedSqlExecutor) => Promise<T>,
+): Promise<T> {
+	if (checkedTransactions.has(executor)) return claim(executor);
+	return executor.transaction({ isolationLevel: "serializable" }, async (transaction) => {
+		// The pg executor starts with BEGIN and SHOW, so this precedes its first snapshot.
+		// Row locks fence claims without serializable predicate dependencies on concurrent producers.
+		if (checkedTransactions.has(transaction))
+			await transaction.query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+		return claim(transaction);
+	});
+}

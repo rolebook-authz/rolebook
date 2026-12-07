@@ -1,0 +1,84 @@
+import { readFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+
+export interface Manifest {
+	readonly name?: string;
+	readonly version?: string;
+	readonly dependencies?: Readonly<Record<string, string>>;
+	readonly devDependencies?: Readonly<Record<string, string>>;
+	readonly peerDependencies?: Readonly<Record<string, string>>;
+	readonly peerDependenciesMeta?: Readonly<Record<string, { readonly optional?: boolean }>>;
+}
+
+export async function readManifest(path: string): Promise<Manifest | undefined> {
+	try {
+		const value: unknown = JSON.parse(await readFile(path, "utf8"));
+		return value !== null && typeof value === "object" && !Array.isArray(value)
+			? (value as Manifest)
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** The Core package every Rolebook package peers on. */
+export const CORE_PACKAGE = "@rolebook/core";
+
+/** The unscoped npm name, held by an unrelated project: never a Rolebook package. */
+export const UNRELATED_PACKAGE = "rolebook";
+
+/** The npm name "rolebook" is held by an unrelated project, so nothing here says to install it from npm. */
+export const NOT_PUBLISHED =
+	'Rolebook is not on npm yet. Do not install the npm package named "rolebook": it is unrelated.';
+
+/** The installed manifest of `name`, looked up the way Node does: node_modules up the tree. */
+export async function installedManifest(
+	from: string,
+	name: string,
+): Promise<{ readonly path: string; readonly manifest: Manifest } | undefined> {
+	let directory = from;
+	for (;;) {
+		const path = join(directory, "node_modules", ...name.split("/"), "package.json");
+		const manifest = await readManifest(path);
+		if (manifest !== undefined) return { path, manifest };
+		const parent = dirname(directory);
+		if (parent === directory) return undefined;
+		directory = parent;
+	}
+}
+
+export function declaredDependencies(manifest: Manifest): Record<string, string> {
+	return { ...manifest.devDependencies, ...manifest.dependencies };
+}
+
+export type Framework = "next" | "hono" | "express" | "fastify" | "node";
+
+/** The first framework the project depends on, in this order. */
+export function detectFramework(manifest: Manifest): Framework {
+	const deps = declaredDependencies(manifest);
+	for (const framework of ["next", "hono", "express", "fastify"] as const) {
+		if (Object.hasOwn(deps, framework)) return framework;
+	}
+	return "node";
+}
+
+/** Whether `version` satisfies a caret range ("^4.0.0", "^0.1.0"). undefined: not a caret range. */
+export function satisfiesCaret(version: string, range: string): boolean | undefined {
+	const parse = (text: string) => {
+		// Build metadata (+sha.1) does not take part in precedence.
+		const match = /^(\d+)\.(\d+)\.(\d+)(?:\+[0-9A-Za-z.-]+)?$/.exec(text);
+		return match ? ([Number(match[1]), Number(match[2]), Number(match[3])] as const) : undefined;
+	};
+	if (!range.startsWith("^")) return undefined;
+	const floor = parse(range.slice(1));
+	const actual = parse(version);
+	if (floor === undefined) return undefined;
+	// A prerelease (4.1.0-beta.1) never satisfies a plain caret range, as in npm.
+	if (actual === undefined) return false;
+	const [fMajor, fMinor, fPatch] = floor;
+	const [major, minor, patch] = actual;
+	if (fMajor > 0)
+		return major === fMajor && (minor > fMinor || (minor === fMinor && patch >= fPatch));
+	if (fMinor > 0) return major === 0 && minor === fMinor && patch >= fPatch;
+	return major === 0 && minor === 0 && patch === fPatch;
+}

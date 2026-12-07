@@ -1,0 +1,43 @@
+{
+	// Reproduces the Biome 2.5.14 formatter output this repository used: tabs, width 100, double
+	// quotes, and imports ordered the way Biome's organizeImports ordered them.
+	"$schema": "./node_modules/oxfmt/configuration_schema.json",
+	"useTabs": true,
+	"tabWidth": 2,
+	"printWidth": 100,
+	// Biome kept package.json key order and left template literals (the og.ts card markup) alone.
+	"sortPackageJson": false,
+	"embeddedLanguageFormatting": "off",
+	// Biome never formatted these file types; formatting them would rewrite dozens of files.
+	"ignorePatterns": [
+		"**/*.md",
+		"**/*.mdx",
+		"**/*.yml",
+		"**/*.yaml",
+		"**/*.toml",
+		"packages/http/openapi.json",
+		"packages/server/tests/golden",
+		"packages/server/tests/core-equivalence.baseline.json",
+		"packages/offline/tests/fixtures/offline-v1/**",
+		"scripts/docs/.snippets",
+		"skills/.snippets",
+		"skills/.release"
+	],
+	"sortImports": {
+		"newlinesBetween": false,
+		"partitionByNewline": true,
+		"customGroups": [
+			{
+				"groupName": "protocol",
+				"elementNamePattern": ["*:*", "*:*/*", "*:*/*/*"]
+			}
+		],
+		"groups": [
+			"protocol",
+			["builtin", "external"],
+			["internal", "subpath"],
+			["parent", "sibling", "index"],
+			"unknown"
+		]
+	}
+}

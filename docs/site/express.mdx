@@ -1,0 +1,133 @@
+---
+title: Express middleware
+description: Guard Express 5 routes with a binding and a trusted resource per request.
+---
+
+The optional adapter at `@rolebook/core/middleware/express` loads a binding for each request, checks a
+concrete permission for each route, and maps denials to HTTP responses. It contains no policy logic:
+every decision is an ordinary Rolebook check. It needs `express` `>=5.1.0 <6`, and TypeScript
+applications also install `@types/express`.
+
+<InstallNote>
+  The Rolebook packages are not on npm yet. Run the [Hono reference app](/docs/hono#a-runnable-reference-app) from a checkout to see the same middleware contract end to end.
+</InstallNote>
+
+```sh
+npm install @rolebook/core express
+npm install --save-dev @types/express
+```
+
+`npx @rolebook/cli init --framework express` writes the same wiring for you: `policy.ts` and a
+`middleware.ts` whose `getBinding` denies every check until you fill it in. See
+[the rolebook command](/docs/cli#set-up-a-project).
+
+## Guard a route
+
+```ts prelude=express
+import express from "express";
+import { createRolebookMiddleware } from "@rolebook/core/middleware/express";
+
+const app = express();
+
+const rolebook = createRolebookMiddleware({
+  policy,
+  // Read the signed-in user from your own session and load their assignments.
+  getBinding: (request) => loadAuthorizationContext(request),
+});
+
+app.get(
+  "/projects/:id",
+  rolebook.requirePermission(async (request) => {
+    const { id } = request.params;
+    return {
+      permission: "project:read",
+      resource: await loadTrustedProject(typeof id === "string" ? id : undefined),
+    };
+  }),
+  (_request, response) => {
+    response.json({ ok: true });
+  },
+);
+
+// After the routes: Express recognizes an error handler by its four parameters.
+app.use(rolebook.onError);
+```
+
+- **`getBinding(request)`** returns the request's [binding](/docs/subjects-and-assignments): the
+  authenticated subject and its assignments. Returning `undefined` answers 401. Authenticate in an
+  earlier middleware; the adapter never reads a binding from headers, `request.user`, or
+  `response.locals`.
+- **`requirePermission(check)`** resolves the check (a function of the request may be async), answers
+  403 on a denial, and calls `next()` on an allow. Errors it throws reach Express's error pipeline.
+- **`onError`** turns an `AuthorizationError` thrown by `enforce()` in a handler into the forbidden
+  response, and passes every other error to `next(error)`. Mount your own error handler after it.
+
+## Check again inside a handler
+
+After an allow, `response.locals.authorization` holds the bound authorizer. Type the response with
+`RolebookLocals` to keep the policy's permission union:
+
+```ts prelude=express
+import express, { type Request, type Response } from "express";
+import { createRolebookMiddleware, type RolebookLocals } from "@rolebook/core/middleware/express";
+
+const app = express();
+const rolebook = createRolebookMiddleware({ policy, getBinding: loadAuthorizationContext });
+
+app.delete(
+  "/projects/:id",
+  rolebook.requirePermission(async (request) => ({
+    permission: "project:update",
+    resource: await loadTrustedProject(typeof request.params.id === "string" ? request.params.id : undefined),
+  })),
+  async (request: Request, response: Response<unknown, RolebookLocals<typeof policy>>) => {
+    const { id } = request.params;
+    const project = await loadTrustedProject(typeof id === "string" ? id : undefined);
+    // Throws AuthorizationError on denial; onError turns it into the forbidden response.
+    response.locals.authorization.enforce({ permission: "project:delete", resource: project });
+    response.status(204).end();
+  },
+);
+
+app.use(rolebook.onError);
+```
+
+## Hide whether a record exists
+
+The default denial is 403 with `{ "error": "Forbidden" }`. When a caller without access should not learn
+that a record exists, answer the same 404 you send for a missing record:
+
+```ts prelude=express
+import { createRolebookMiddleware } from "@rolebook/core/middleware/express";
+
+const rolebook = createRolebookMiddleware({
+  policy,
+  getBinding: loadAuthorizationContext,
+  onForbidden: (_request, response) => {
+    response.status(404).json({ error: "Not found" });
+  },
+});
+```
+
+`reuseBindingPerRequest: true` binds once per request for stacked checks from the same middleware
+instance. Enable it only when the binding cannot change during a request. Every option is listed in the
+[API reference](/docs/api/express).
+
+## Add resource sharing
+
+To serve [Rolebook Sharing](/docs/sharing) from the same Express app, mount the web-standard handler from
+[`@rolebook/server`](/docs/http-api/server) behind a Node adapter with a bounded body.
+`rolebook init --mode sharing --framework express` writes that adapter, the storage adapter, and the
+identity wiring for your sign-in provider.
+
+<Cards>
+  <Card title="API reference" href="/docs/api/express">
+    Every export, option, and type of the Express entry point.
+  </Card>
+  <Card title="Multi-tenant setup" href="/docs/multi-tenant">
+    Load assignments and resources per tenant, safely.
+  </Card>
+  <Card title="Fastify" href="/docs/fastify">
+    The same contract as a Fastify `preHandler`.
+  </Card>
+</Cards>

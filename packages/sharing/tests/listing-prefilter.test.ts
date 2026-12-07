@@ -1,0 +1,956 @@
+import { describe, expect, test } from "bun:test";
+import {
+	definePolicy,
+	type RoleAssignment,
+	type RolebookPolicy,
+	type Subject,
+	trustedResource,
+} from "@rolebook/core";
+import { createCursorSealers } from "../src/cursors.js";
+import {
+	createHmacInvitationTokens,
+	createMemorySharingAdapter,
+	createSharing,
+	defineSharing,
+	generateInvitationTokenKey,
+	generateListingCursorKey,
+	MAX_CANDIDATE_HINT_SIZE,
+	type MemorySharingAdapter,
+	type SharingAdapter,
+	type SharingResourceConfiguration,
+	type TenantPrincipal,
+} from "../src/index.js";
+import {
+	listingCandidatePlan,
+	roleGrantsUnconditionally,
+	roleMayDeny,
+	roleMayGrantResourceWide,
+} from "../src/prefilter.js";
+import { listingCursorV1 } from "./fixtures/listing-cursor-v1.js";
+import { staticPageIdentity, withPageReads } from "./page-hooks.js";
+
+const tenantId = "workspace_a";
+const start = new Date("2025-01-01T00:00:00.000Z");
+const HOUR = 3_600_000;
+const alice = Object.freeze({ type: "user", id: "alice" });
+const owner = Object.freeze({ type: "user", id: "owner" });
+const design = Object.freeze({ type: "team", id: "design" });
+const draft = { fact: "resource.status", operator: "equals", value: "draft" } as const;
+const locked = { fact: "resource.status", operator: "equals", value: "locked" } as const;
+const policy = definePolicy({
+	resources: {
+		workspace: { actions: ["read"] },
+		folder: { parent: "workspace", actions: ["read"] },
+		project: { parent: "folder", actions: ["read", "update"] },
+	},
+	roles: {
+		project_owner: { scope: "project", rules: [{ effect: "allow", permission: "project:*" }] },
+		project_viewer: { scope: "project", rules: [{ effect: "allow", permission: "project:read" }] },
+		project_editor: {
+			scope: "project",
+			rules: [
+				{ effect: "allow", permission: "project:read" },
+				{ effect: "allow", permission: "project:update" },
+			],
+		},
+		project_drafter: {
+			scope: "project",
+			rules: [{ effect: "allow", permission: "project:update", where: draft }],
+		},
+		project_titles: {
+			scope: "project",
+			rules: [{ effect: "allow", permission: "project:update", fields: ["title"] }],
+		},
+		project_blocked: {
+			scope: "project",
+			rules: [{ effect: "deny", permission: "project:update" }],
+		},
+		project_reviewer: { scope: "project", inherits: ["project_viewer"], rules: [] },
+		workspace_reader: {
+			scope: "workspace",
+			rules: [{ effect: "allow", permission: "project:read" }],
+		},
+		workspace_drafts: {
+			scope: "workspace",
+			rules: [{ effect: "allow", permission: "project:update", where: draft }],
+		},
+		workspace_lock: {
+			scope: "workspace",
+			rules: [{ effect: "deny", permission: "project:update", where: locked }],
+		},
+		folder_reader: { scope: "folder", rules: [{ effect: "allow", permission: "project:read" }] },
+	},
+});
+const memberRoles = {
+	viewer: "project_viewer",
+	editor: "project_editor",
+	drafter: "project_drafter",
+	titles: "project_titles",
+	blocked: "project_blocked",
+	reviewer: "project_reviewer",
+} as const;
+
+const directRoles = ["viewer", "editor", "drafter", "titles", "blocked", "reviewer"] as const;
+const malformedMemberRoles = `memberRoles must contain at most ${MAX_CANDIDATE_HINT_SIZE} valid member-role labels`;
+
+function resourceId(index: number): string {
+	return `r${String(index).padStart(2, "0")}`;
+}
+
+function statusFor(index: number): "draft" | "published" | "locked" {
+	if (index % 3 === 1) return "published";
+	if (index % 3 === 2) return "locked";
+	return "draft";
+}
+
+function assignment(
+	role: string,
+	type: string,
+	id: string,
+	appliesTo: "self" | "descendants",
+): RoleAssignment {
+	return Object.freeze({
+		subject: alice,
+		role,
+		scope: Object.freeze({
+			resource: Object.freeze({ type, id }),
+			appliesTo,
+		}),
+	});
+}
+
+const scenarios = {
+	S1: [],
+	S2: [assignment("workspace_reader", "workspace", tenantId, "descendants")],
+	S3: [assignment("workspace_drafts", "workspace", tenantId, "descendants")],
+	S4: [
+		assignment("workspace_reader", "workspace", tenantId, "descendants"),
+		assignment("workspace_lock", "workspace", tenantId, "descendants"),
+	],
+	S5: [assignment("project_editor", "project", "r09", "self")],
+	S6: [assignment("folder_reader", "folder", "folder_a", "descendants")],
+	S7: [
+		{
+			subject: alice,
+			role: "nonexistent_role",
+			scope: {
+				resource: { type: "project", id: "r01" },
+				appliesTo: "self" as const,
+			},
+		},
+	],
+} as const satisfies Record<string, readonly RoleAssignment[]>;
+
+function principalFor(assignments: readonly RoleAssignment[]): TenantPrincipal {
+	return Object.freeze({
+		eligible: true,
+		subject: alice as Subject,
+		tenantScope: Object.freeze({ type: "workspace", id: tenantId }),
+		assignments: Object.freeze(assignments),
+		groups: Object.freeze([design]),
+	});
+}
+
+function projectConfiguration(adapter: SharingAdapter) {
+	return {
+		memberRoles,
+		ownershipRole: "project_owner" as const,
+		actions: { read: "project:read" as const, update: "project:update" as const },
+		management: {
+			members: "project:update" as const,
+			invitations: "project:update" as const,
+			ownership: "project:update" as const,
+		},
+		adapter,
+	};
+}
+
+interface RecordedCandidates {
+	readonly includeAllTenantResources: boolean;
+	readonly resourceIds: readonly string[];
+	readonly memberRoles: readonly string[] | undefined;
+	readonly limit: number;
+}
+
+function seedThirty(memory: MemorySharingAdapter): void {
+	for (let index = 0; index < 30; index += 1) {
+		const id = resourceId(index);
+		const ownedByAlice = index === 5 || index === 12;
+		const memberships: {
+			subject: { type: string; id: string };
+			role: string;
+			expiresAt?: Date;
+		}[] = [];
+		const directIndex = index % 7;
+		if (!ownedByAlice && directIndex !== 6) {
+			const role = directRoles[directIndex];
+			if (role !== undefined) {
+				memberships.push({
+					subject: alice,
+					role,
+					...(index % 6 === 2 ? { expiresAt: new Date(start.getTime() + HOUR) } : {}),
+				});
+			}
+		}
+		const designRole = index % 5 === 0 ? "blocked" : index % 4 === 1 ? "editor" : undefined;
+		if (designRole !== undefined) memberships.push({ subject: design, role: designRole });
+		memory.seed({
+			tenantId,
+			resourceId: id,
+			resource: trustedResource(
+				{ type: "project", id },
+				[
+					{ type: "folder", id: index < 15 ? "folder_a" : "folder_b" },
+					{ type: "workspace", id: tenantId },
+				],
+				{ status: statusFor(index) },
+			),
+			owner: ownedByAlice ? alice : owner,
+			memberships,
+		});
+	}
+}
+
+async function createHarness(listingCursorKey = generateListingCursorKey()) {
+	const clock = {
+		value: start,
+		now() {
+			return this.value;
+		},
+	};
+	const assignmentsFor: { current: readonly RoleAssignment[] } = { current: [] };
+	const memory = createMemorySharingAdapter({ clock });
+	const recorded: RecordedCandidates[] = [];
+	const batchSizes: number[] = [];
+	const adapter: SharingAdapter = withPageReads(
+		{
+			...memory,
+		},
+		{
+			async listCandidates(input, read) {
+				recorded.push({
+					includeAllTenantResources: input.includeAllTenantResources,
+					resourceIds: [...input.resourceIds],
+					memberRoles: input.memberRoles === undefined ? undefined : [...input.memberRoles],
+					limit: input.limit,
+				});
+				return read(input);
+			},
+			async readAccessBatch(input, read) {
+				batchSizes.push(input.resourceIds.length);
+				return read(input);
+			},
+		},
+	);
+	const configuration = projectConfiguration(adapter);
+	const sharing = createSharing({
+		definition: defineSharing({ policy, resources: { project: configuration } }),
+		identity: staticPageIdentity({
+			async resolvePrincipal(input) {
+				const subject = [alice, owner].find(
+					(candidate) => candidate.type === input.subject.type && candidate.id === input.subject.id,
+				);
+				return Object.freeze({
+					eligible: input.tenantId === tenantId && subject !== undefined,
+					subject: (subject ?? input.subject) as Subject,
+					tenantScope: Object.freeze({ type: "workspace", id: input.tenantId }),
+					assignments: Object.freeze(subject === alice ? assignmentsFor.current : []),
+					...(subject === alice ? { groups: Object.freeze([design]) } : {}),
+				});
+			},
+			async matchesInvitationRecipient() {
+				return false;
+			},
+		}),
+		clock,
+		listingCursorKey,
+		invitationTokens: createHmacInvitationTokens(generateInvitationTokenKey()),
+	});
+	seedThirty(memory);
+	for (const id of ["r07", "r20"]) {
+		const issued = await sharing.forTenant({ tenantId, actor: owner }).execute({
+			kind: "issueInvitation",
+			resource: { type: "project", id },
+			recipient: { type: "subject", subject: alice },
+			role: "editor",
+			expiresAt: new Date(start.getTime() + 24 * HOUR),
+			idempotencyKey: `listing-invite-${id}`,
+		});
+		expect(issued.ok).toBe(true);
+	}
+	return { clock, memory, configuration, sharing, recorded, batchSizes, assignmentsFor };
+}
+
+async function listAll(
+	sharing: Awaited<ReturnType<typeof createHarness>>["sharing"],
+	actor: { readonly type: string; readonly id: string },
+	action: "read" | "update",
+	limit: number,
+): Promise<readonly string[]> {
+	const found: string[] = [];
+	let cursor: string | undefined;
+	for (let calls = 0; calls < 500; calls += 1) {
+		const page = await sharing.forTenant({ tenantId, actor }).listAccessible({
+			type: "project",
+			action,
+			limit,
+			...(cursor === undefined ? {} : { cursor }),
+		});
+		found.push(...page.resources.map((entry) => entry.resource.id));
+		if (page.exhausted) return found;
+		if (page.nextCursor === undefined) throw new Error("a non-exhausted page must continue");
+		cursor = page.nextCursor;
+	}
+	throw new Error("listing did not exhaust");
+}
+
+async function allowedIds(
+	sharing: Awaited<ReturnType<typeof createHarness>>["sharing"],
+	actor: { readonly type: string; readonly id: string },
+	action: "read" | "update",
+): Promise<readonly string[]> {
+	const found: string[] = [];
+	for (let index = 0; index < 30; index += 1) {
+		const id = resourceId(index);
+		if (
+			(
+				await sharing.forTenant({ tenantId, actor }).authorize({
+					resource: { type: "project", id },
+					action,
+				})
+			).allowed
+		)
+			found.push(id);
+	}
+	return found;
+}
+
+describe("listing pre-filter", () => {
+	test("P1 differential: pages equal authorize for every scenario, action, limit, and clock", async () => {
+		const harness = await createHarness();
+		const clocks = [start, new Date(start.getTime() + 2 * HOUR)];
+		for (const [name, assignments] of Object.entries(scenarios)) {
+			harness.assignmentsFor.current = assignments;
+			for (const action of ["read", "update"] as const) {
+				for (const limit of [1, 3, 100]) {
+					for (const at of clocks) {
+						harness.clock.value = at;
+						if (name === "S7") {
+							// An assignment naming a role the policy lacks is malformed authority, not a
+							// denial: authorize() denies uniformly, a strict page is unavailable (ROLEBOOK-33).
+							expect(await allowedIds(harness.sharing, alice, action)).toEqual([]);
+							await expect(listAll(harness.sharing, alice, action, limit)).rejects.toMatchObject({
+								code: "ACCESS_LISTING_UNAVAILABLE",
+								reason: "identity_evidence_missing",
+							});
+							continue;
+						}
+						const listed = await listAll(harness.sharing, alice, action, limit);
+						const expected = await allowedIds(harness.sharing, alice, action);
+						expect(listed, `${name} ${action} limit ${limit} at ${at.toISOString()}`).toEqual(
+							expected,
+						);
+					}
+				}
+			}
+		}
+	}, 60_000);
+
+	test("P2 plan values", () => {
+		const configuration = projectConfiguration(createMemorySharingAdapter());
+		defineSharing({ policy, resources: { project: configuration } });
+		const plan = (
+			assignments: readonly RoleAssignment[],
+			permission: "project:read" | "project:update",
+		) =>
+			listingCandidatePlan(
+				policy,
+				configuration as SharingResourceConfiguration,
+				principalFor(assignments),
+				"project",
+				permission,
+			);
+		expect(plan(scenarios.S1, "project:read")).toEqual({
+			includeAllTenantResources: false,
+			resourceIds: [],
+			memberRoles: ["viewer", "editor", "reviewer"],
+			dense: false,
+		});
+		expect(plan(scenarios.S1, "project:update")).toEqual({
+			includeAllTenantResources: false,
+			resourceIds: [],
+			memberRoles: ["editor", "drafter"],
+			dense: false,
+		});
+		expect(plan(scenarios.S2, "project:read")).toEqual({
+			includeAllTenantResources: true,
+			resourceIds: [],
+			memberRoles: undefined,
+			dense: true,
+		});
+		expect(plan(scenarios.S2, "project:update")).toEqual({
+			includeAllTenantResources: false,
+			resourceIds: [],
+			memberRoles: ["editor", "drafter"],
+			dense: false,
+		});
+		expect(plan(scenarios.S3, "project:update")).toEqual({
+			includeAllTenantResources: true,
+			resourceIds: [],
+			memberRoles: undefined,
+			dense: false,
+		});
+		expect(plan(scenarios.S4, "project:read")).toEqual({
+			includeAllTenantResources: true,
+			resourceIds: [],
+			memberRoles: undefined,
+			dense: true,
+		});
+		expect(plan(scenarios.S4, "project:update")).toEqual({
+			includeAllTenantResources: false,
+			resourceIds: [],
+			memberRoles: ["editor", "drafter"],
+			dense: false,
+		});
+		expect(plan(scenarios.S5, "project:update")).toEqual({
+			includeAllTenantResources: false,
+			resourceIds: ["r09"],
+			memberRoles: ["editor", "drafter"],
+			dense: false,
+		});
+		expect(plan(scenarios.S6, "project:read")).toEqual({
+			includeAllTenantResources: true,
+			resourceIds: [],
+			memberRoles: undefined,
+			dense: false,
+		});
+		expect(plan(scenarios.S7, "project:read")).toEqual({
+			includeAllTenantResources: false,
+			resourceIds: [],
+			memberRoles: ["viewer", "editor", "reviewer"],
+			dense: false,
+		});
+	});
+
+	test("P3 role helpers", () => {
+		expect(roleMayGrantResourceWide(policy, "project_drafter", "project:update")).toBe(true);
+		expect(roleMayGrantResourceWide(policy, "project_reviewer", "project:read")).toBe(true);
+		expect(roleMayGrantResourceWide(policy, "project_titles", "project:update")).toBe(false);
+		expect(roleMayGrantResourceWide(policy, "project_blocked", "project:update")).toBe(false);
+		expect(roleMayGrantResourceWide(policy, "toString", "project:read")).toBe(false);
+		expect(roleGrantsUnconditionally(policy, "project_drafter", "project:update")).toBe(false);
+		expect(roleGrantsUnconditionally(policy, "project_owner", "project:update")).toBe(true);
+		expect(roleMayDeny(policy, "project_blocked", "project:update")).toBe(true);
+		expect(roleMayDeny(policy, "workspace_lock", "project:update")).toBe(true);
+		expect(roleMayDeny(policy, "project_viewer", "project:read")).toBe(false);
+		const cyclic = {
+			resources: {},
+			roles: {
+				a: { scope: "project", inherits: ["b"], rules: [] },
+				b: { scope: "project", inherits: ["a"], rules: [] },
+			},
+		} as RolebookPolicy;
+		expect(roleMayGrantResourceWide(cyclic, "a", "project:read")).toBe(false);
+	});
+
+	test("P4 adapter input", async () => {
+		const harness = await createHarness();
+		harness.assignmentsFor.current = scenarios.S1;
+		await listAll(harness.sharing, alice, "update", 100);
+		expect(harness.recorded.length).toBeGreaterThan(0);
+		for (const input of harness.recorded) expect(input.memberRoles).toEqual(["editor", "drafter"]);
+
+		harness.recorded.length = 0;
+		harness.assignmentsFor.current = scenarios.S2;
+		await listAll(harness.sharing, alice, "read", 100);
+		expect(harness.recorded.length).toBeGreaterThan(0);
+		for (const input of harness.recorded) {
+			expect(input.memberRoles).toBeUndefined();
+			expect(input.includeAllTenantResources).toBe(true);
+		}
+	});
+
+	test("P5 memory exact narrowing", async () => {
+		const harness = await createHarness();
+		const base = {
+			tenantId,
+			principals: [alice, design],
+			includeAllTenantResources: false as const,
+			resourceIds: [] as const,
+			limit: 100,
+		};
+		const ids = (await harness.memory.listCandidates({ ...base, memberRoles: [] })).candidates.map(
+			(candidate) => candidate.resourceId,
+		);
+		expect(ids).toEqual(["r05", "r12"]);
+
+		const blocked: string[] = [];
+		for (let index = 0; index < 30; index += 1) {
+			if (index % 7 === 4 || index % 5 === 0 || index === 5 || index === 12)
+				blocked.push(resourceId(index));
+		}
+		blocked.sort();
+		expect(
+			(await harness.memory.listCandidates({ ...base, memberRoles: ["blocked"] })).candidates.map(
+				(candidate) => candidate.resourceId,
+			),
+		).toEqual(blocked);
+
+		harness.clock.value = new Date(start.getTime() + 2 * HOUR);
+		const unfiltered: string[] = [];
+		for (let index = 0; index < 30; index += 1) {
+			const owned = index === 5 || index === 12;
+			const aliceDirect = index % 7 !== 6;
+			const designRole = index % 5 === 0 || index % 4 === 1;
+			if (owned || aliceDirect || designRole) unfiltered.push(resourceId(index));
+		}
+		unfiltered.sort();
+		expect(
+			(await harness.memory.listCandidates(base)).candidates.map(
+				(candidate) => candidate.resourceId,
+			),
+		).toEqual(unfiltered);
+
+		for (const memberRolesValue of ["editor", [""], [42], Array<string>(257).fill("x")]) {
+			await expect(
+				harness.memory.listCandidates({
+					...base,
+					memberRoles: memberRolesValue as never,
+				}),
+			).rejects.toThrow(RangeError);
+			await expect(
+				harness.memory.listCandidates({
+					...base,
+					memberRoles: memberRolesValue as never,
+				}),
+			).rejects.toThrow(malformedMemberRoles);
+		}
+	});
+
+	test("P6 dense fill", async () => {
+		const { sharing, batchSizes } = await denseHarness(false);
+		const pages = await pagesOf(sharing, 100);
+		expect(pages.map((page) => page.resources.length)).toEqual([100, 100, 50]);
+		expect(pages.map((page) => page.exhausted)).toEqual([false, false, true]);
+		expect(batchSizes.reduce((sum, size) => sum + size, 0)).toBe(250);
+	});
+
+	test("P8 dense plan with a denied candidate", async () => {
+		const { sharing, configuration, batchSizes, limits } = await denseHarness(true);
+		expect(
+			listingCandidatePlan(
+				policy,
+				configuration as SharingResourceConfiguration,
+				principalFor(scenarios.S2),
+				"project",
+				"project:read",
+			).dense,
+		).toBe(true);
+		for (const id of ["d000", "d009"]) {
+			expect(
+				(
+					await sharing.forTenant({ tenantId, actor: alice }).authorize({
+						resource: { type: "project", id },
+						action: "read",
+					})
+				).allowed,
+			).toBe(false);
+		}
+		const tenant = sharing.forTenant({ tenantId, actor: alice });
+		const first = await tenant.listAccessible({ type: "project", action: "read", limit: 100 });
+		expect(limits).toEqual([100, 10]);
+		const pages = [first];
+		let cursor = first.nextCursor;
+		for (let calls = 0; calls < 10 && !pages.at(-1)?.exhausted; calls += 1) {
+			if (cursor === undefined) throw new Error("a non-exhausted page must continue");
+			const page = await tenant.listAccessible({
+				type: "project",
+				action: "read",
+				limit: 100,
+				cursor,
+			});
+			pages.push(page);
+			cursor = page.nextCursor;
+		}
+		expect(pages.map((page) => page.resources.length)).toEqual([100, 100, 40]);
+		expect(pages.map((page) => page.exhausted)).toEqual([false, false, true]);
+		const listed = pages.flatMap((page) => page.resources.map((entry) => entry.resource.id));
+		const expected: string[] = [];
+		for (let index = 10; index < 250; index += 1)
+			expected.push(`d${String(index).padStart(3, "0")}`);
+		expect(listed).toEqual(expected);
+		expect(new Set(listed).size).toBe(listed.length);
+		expect(limits.every((limit) => limit <= 100)).toBe(true);
+		expect(batchSizes.reduce((sum, size) => sum + size, 0)).toBe(250);
+	});
+
+	test("P7 cursor compatibility", async () => {
+		expect(
+			createCursorSealers(listingCursorV1.listingCursorKey).listing.unseal(
+				listingCursorV1.cursor,
+				listingCursorV1.scope,
+			),
+		).toBe("a1999");
+
+		const calls = { identity: 0, candidates: 0 };
+		const memory = createMemorySharingAdapter();
+		const adapter: SharingAdapter = withPageReads(
+			{
+				...memory,
+			},
+			{
+				async listCandidates(input, read) {
+					calls.candidates += 1;
+					return read(input);
+				},
+			},
+		);
+		const cursorPolicy = definePolicy({
+			resources: {
+				workspace: { actions: ["read"] },
+				project: { parent: "workspace", actions: ["read", "update"] },
+			},
+			roles: {
+				project_owner: { scope: "project", rules: [{ effect: "allow", permission: "project:*" }] },
+				project_viewer: {
+					scope: "project",
+					rules: [{ effect: "allow", permission: "project:read" }],
+				},
+				project_editor: {
+					scope: "project",
+					rules: [
+						{ effect: "allow", permission: "project:read" },
+						{ effect: "allow", permission: "project:update" },
+					],
+				},
+			},
+		});
+		const sharing = createSharing({
+			definition: defineSharing({
+				policy: cursorPolicy,
+				resources: {
+					project: {
+						memberRoles: { viewer: "project_viewer", editor: "project_editor" },
+						ownershipRole: "project_owner",
+						actions: { read: "project:read", update: "project:update" },
+						management: {
+							members: "project:update",
+							invitations: "project:update",
+							ownership: "project:update",
+						},
+						adapter,
+					},
+				},
+			}),
+			identity: staticPageIdentity({
+				async resolvePrincipal(input) {
+					calls.identity += 1;
+					return Object.freeze({
+						eligible: input.tenantId === "workspace_a",
+						subject: Object.freeze({ type: input.subject.type, id: input.subject.id }) as Subject,
+						tenantScope: Object.freeze({ type: "workspace", id: input.tenantId }),
+						assignments: Object.freeze([]),
+					});
+				},
+				async matchesInvitationRecipient() {
+					return false;
+				},
+			}),
+			listingCursorKey: listingCursorV1.listingCursorKey,
+			invitationTokens: createHmacInvitationTokens(generateInvitationTokenKey()),
+		});
+		const createdAt = new Date("2025-01-01T00:00:00.000Z");
+		for (let index = 0; index < 3_000; index += 1) {
+			const id = `a${String(index).padStart(4, "0")}`;
+			memory.seed({
+				tenantId: "workspace_a",
+				resourceId: id,
+				resource: trustedResource(
+					{ type: "project", id },
+					[{ type: "workspace", id: "workspace_a" }],
+					{},
+				),
+				owner,
+				createdAt,
+				memberships: [
+					{ subject: alice, role: index === 2_500 || index === 2_700 ? "editor" : "viewer" },
+				],
+			});
+		}
+		const aliceTenant = sharing.forTenant({ tenantId: "workspace_a", actor: alice });
+		const first = await aliceTenant.listAccessible({
+			type: "project",
+			action: "update",
+			limit: 1,
+			cursor: listingCursorV1.cursor,
+		});
+		expect(first.resources.map((entry) => entry.resource.id)).toEqual(["a2500"]);
+		const continued = first.resources.map((entry) => entry.resource.id);
+		let cursor = first.nextCursor;
+		let exhausted = first.exhausted;
+		for (let callsMade = 0; callsMade < 10 && !exhausted; callsMade += 1) {
+			if (cursor === undefined) throw new Error("a non-exhausted page must continue");
+			const page = await aliceTenant.listAccessible({
+				type: "project",
+				action: "update",
+				limit: 1,
+				cursor,
+			});
+			continued.push(...page.resources.map((entry) => entry.resource.id));
+			cursor = page.nextCursor;
+			exhausted = page.exhausted;
+		}
+		expect(continued).toEqual([...listingCursorV1.expectedContinuation]);
+		expect(new Set(continued).size).toBe(continued.length);
+
+		const fromStart = await listUpdate(aliceTenant);
+		expect(fromStart).toEqual([...listingCursorV1.expectedContinuation]);
+		const oracle: string[] = [];
+		for (let index = 0; index < 3_000; index += 1) {
+			const id = `a${String(index).padStart(4, "0")}`;
+			if (
+				(
+					await aliceTenant.authorize({
+						resource: { type: "project", id },
+						action: "update",
+					})
+				).allowed
+			)
+				oracle.push(id);
+		}
+		expect(fromStart).toEqual(oracle);
+
+		const tampered = `${listingCursorV1.cursor.slice(0, -1)}${listingCursorV1.cursor.endsWith("A") ? "B" : "A"}`;
+		const beforeTamper = { ...calls };
+		await expect(
+			aliceTenant.listAccessible({
+				type: "project",
+				action: "update",
+				limit: 1,
+				cursor: tampered,
+			}),
+		).rejects.toMatchObject({ code: "INVALID_CURSOR" });
+		expect(calls).toEqual(beforeTamper);
+
+		const beforeForeign = { ...calls };
+		await expect(
+			sharing.forTenant({ tenantId: "workspace_a", actor: owner }).listAccessible({
+				type: "project",
+				action: "update",
+				limit: 1,
+				cursor: listingCursorV1.cursor,
+			}),
+		).rejects.toMatchObject({ code: "INVALID_CURSOR" });
+		expect(calls).toEqual(beforeForeign);
+		await expect(
+			aliceTenant.listAccessible({
+				type: "project",
+				action: "read",
+				limit: 1,
+				cursor: listingCursorV1.cursor,
+			}),
+		).rejects.toMatchObject({ code: "INVALID_CURSOR" });
+		expect(calls).toEqual(beforeForeign);
+	}, 60_000);
+
+	test("P7 live old and new cursor interleaving", async () => {
+		const key = generateListingCursorKey();
+		const harness = await createHarness(key);
+		harness.assignmentsFor.current = scenarios.S1;
+		harness.clock.value = start;
+		const wide = createSharing({
+			definition: defineSharing({
+				policy,
+				resources: {
+					project: {
+						...harness.configuration,
+						adapter: {
+							...harness.memory,
+							async listCandidates(input) {
+								return harness.memory.listCandidates({
+									tenantId: input.tenantId,
+									principals: input.principals,
+									includeAllTenantResources: input.includeAllTenantResources,
+									resourceIds: input.resourceIds,
+									limit: input.limit,
+									...(input.cursor === undefined ? {} : { cursor: input.cursor }),
+								});
+							},
+						},
+					},
+				},
+			}),
+			identity: staticPageIdentity({
+				async resolvePrincipal(input) {
+					const subject = [alice, owner].find(
+						(candidate) =>
+							candidate.type === input.subject.type && candidate.id === input.subject.id,
+					);
+					return Object.freeze({
+						eligible: input.tenantId === tenantId && subject !== undefined,
+						subject: (subject ?? input.subject) as Subject,
+						tenantScope: Object.freeze({ type: "workspace", id: input.tenantId }),
+						assignments: Object.freeze(subject === alice ? harness.assignmentsFor.current : []),
+						...(subject === alice ? { groups: Object.freeze([design]) } : {}),
+					});
+				},
+				async matchesInvitationRecipient() {
+					return false;
+				},
+			}),
+			clock: harness.clock,
+			listingCursorKey: key,
+			invitationTokens: createHmacInvitationTokens(generateInvitationTokenKey()),
+		});
+		const expected = await allowedIds(harness.sharing, alice, "update");
+		expect(await interleaved(wide, harness.sharing)).toEqual(expected);
+		expect(await interleaved(harness.sharing, wide)).toEqual(expected);
+	});
+});
+
+async function interleaved(
+	firstSharing: Awaited<ReturnType<typeof createHarness>>["sharing"],
+	restSharing: Awaited<ReturnType<typeof createHarness>>["sharing"],
+): Promise<readonly string[]> {
+	const first = await firstSharing.forTenant({ tenantId, actor: alice }).listAccessible({
+		type: "project",
+		action: "update",
+		limit: 2,
+	});
+	const found = first.resources.map((entry) => entry.resource.id);
+	let cursor = first.nextCursor;
+	let exhausted = first.exhausted;
+	for (let calls = 0; calls < 500 && !exhausted; calls += 1) {
+		if (cursor === undefined) throw new Error("a non-exhausted page must continue");
+		const page = await restSharing.forTenant({ tenantId, actor: alice }).listAccessible({
+			type: "project",
+			action: "update",
+			limit: 2,
+			cursor,
+		});
+		found.push(...page.resources.map((entry) => entry.resource.id));
+		cursor = page.nextCursor;
+		exhausted = page.exhausted;
+	}
+	if (!exhausted) throw new Error("listing did not exhaust");
+	return found;
+}
+
+async function listUpdate(tenant: {
+	listAccessible(input: {
+		readonly type: "project";
+		readonly action: "update";
+		readonly limit: number;
+		readonly cursor?: string;
+	}): Promise<{
+		readonly resources: readonly { readonly resource: { readonly id: string } }[];
+		readonly nextCursor?: string;
+		readonly exhausted: boolean;
+	}>;
+}): Promise<readonly string[]> {
+	const found: string[] = [];
+	let cursor: string | undefined;
+	for (let calls = 0; calls < 20; calls += 1) {
+		const page = await tenant.listAccessible({
+			type: "project",
+			action: "update",
+			limit: 100,
+			...(cursor === undefined ? {} : { cursor }),
+		});
+		found.push(...page.resources.map((entry) => entry.resource.id));
+		if (page.exhausted) return found;
+		if (page.nextCursor === undefined) throw new Error("a non-exhausted page must continue");
+		cursor = page.nextCursor;
+	}
+	throw new Error("listing did not exhaust");
+}
+
+async function denseHarness(ghost: boolean) {
+	const clock = {
+		value: start,
+		now() {
+			return this.value;
+		},
+	};
+	const memory = createMemorySharingAdapter({ clock });
+	const limits: number[] = [];
+	const batchSizes: number[] = [];
+	const adapter: SharingAdapter = withPageReads(
+		{
+			...memory,
+		},
+		{
+			async listCandidates(input, read) {
+				limits.push(input.limit);
+				return read(input);
+			},
+			async readAccessBatch(input, read) {
+				batchSizes.push(input.resourceIds.length);
+				return read(input);
+			},
+		},
+	);
+	const configuration = projectConfiguration(adapter);
+	const sharing = createSharing({
+		definition: defineSharing({ policy, resources: { project: configuration } }),
+		identity: staticPageIdentity({
+			async resolvePrincipal(input) {
+				const subject = [alice, owner].find(
+					(candidate) => candidate.type === input.subject.type && candidate.id === input.subject.id,
+				);
+				return Object.freeze({
+					eligible: input.tenantId === tenantId && subject !== undefined,
+					subject: (subject ?? input.subject) as Subject,
+					tenantScope: Object.freeze({ type: "workspace", id: input.tenantId }),
+					assignments: Object.freeze(subject === alice ? scenarios.S2 : []),
+					...(subject === alice ? { groups: Object.freeze([design]) } : {}),
+				});
+			},
+			async matchesInvitationRecipient() {
+				return false;
+			},
+		}),
+		clock,
+		listingCursorKey: generateListingCursorKey(),
+		invitationTokens: createHmacInvitationTokens(generateInvitationTokenKey()),
+	});
+	for (let index = 0; index < 250; index += 1) {
+		const id = `d${String(index).padStart(3, "0")}`;
+		memory.seed({
+			tenantId,
+			resourceId: id,
+			resource: trustedResource(
+				{ type: "project", id },
+				[
+					{ type: "folder", id: "folder_a" },
+					{ type: "workspace", id: tenantId },
+				],
+				{},
+			),
+			owner,
+			...(ghost && index < 10 ? { memberships: [{ subject: alice, role: "ghost" }] } : {}),
+		});
+	}
+	return { sharing, configuration, batchSizes, limits };
+}
+
+async function pagesOf(
+	sharing: Awaited<ReturnType<typeof denseHarness>>["sharing"],
+	limit: number,
+) {
+	const pages = [];
+	let cursor: string | undefined;
+	for (let calls = 0; calls < 10; calls += 1) {
+		const page = await sharing.forTenant({ tenantId, actor: alice }).listAccessible({
+			type: "project",
+			action: "read",
+			limit,
+			...(cursor === undefined ? {} : { cursor }),
+		});
+		pages.push(page);
+		if (page.exhausted) return pages;
+		if (page.nextCursor === undefined) throw new Error("a non-exhausted page must continue");
+		cursor = page.nextCursor;
+	}
+	throw new Error("listing did not exhaust");
+}

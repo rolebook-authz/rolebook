@@ -1,0 +1,329 @@
+# Maintaining Rolebook
+
+Development entry point for the repository. Public product docs stay on
+[rolebook.dev/docs](https://rolebook.dev/docs). Security reports stay private:
+[SECURITY.md](../SECURITY.md).
+
+## Package boundaries
+
+| Package | Purpose | May depend on | Runtime |
+| --- | --- | --- | --- |
+| `@rolebook/core` | Core evaluator, list pre-filter and field projection (`.`), fact-schema checks and introspection (`./authoring`), and optional `./middleware/hono`, `./middleware/express` and `./middleware/fastify` | nothing in the workspace. `hono`, `express` and `fastify` are optional peers, each for its own middleware | any JS runtime that can load the built ESM |
+| `@rolebook/sharing` | Sharing state and policy | `@rolebook/core` | Node or Bun. The built package imports `node:crypto` |
+| `@rolebook/sharing-postgres`, `@rolebook/sharing-sqlite` | SQL adapters, stack builders, migrations, and the guardrails SQL approval store. SQLite adds `./bun`, `./bun-query` and `./libsql` executors | sharing and core. `@rolebook/guardrails` is an optional peer for the approval store; SQLite's `@libsql/client` is an optional peer for `./libsql` | Node or Bun, plus the database driver |
+| `@rolebook/sharing-better-auth` | Identity adapter | sharing and core, plus `better-auth` | the provider's server SDK |
+| `@rolebook/sharing-clerk`, `@rolebook/sharing-workos` | Identity adapters (`.`) and local identity projection kits (`./postgres`, `./sqlite`) | sharing and core, plus that provider's SDK. `@rolebook/sharing-postgres` and `@rolebook/sharing-sqlite` are optional peers, each for its kit | the provider's server SDK |
+| `@rolebook/http` | Wire types, the tenant-admin operation table, `./webhooks` signing and verification, and `./openapi.json` | sharing types | browser or server |
+| `@rolebook/server` | Request enforcement, the tenant-admin handler, `./webhooks` delivery, and `./hono` and `./next` adapters. `./core` is the handler's response core for hosts that own admission (session, routing, CORS, CSRF) themselves | http, sharing, and optional `hono` for `./hono` | server |
+| `@rolebook/client` | Typed fetch client | http. `@rolebook/sharing` is a required peer because the declarations import it | browser |
+| `@rolebook/cli` | The `rolebook` bin: setup, checks (`doctor`, with `--db` storage inspection), access reads and previewed changes over the Sharing HTTP API, `test` and `test matrix`, `what-if`, `schema`, `migrate plan`, `sharing add`, and a stdio MCP server. `.` exports `runCli`, `EXIT` and `VERSION` | `@rolebook/client`, `@rolebook/http` and `pg`. `@rolebook/core` and `@rolebook/sharing` are peers; `@rolebook/sharing-postgres`, `@rolebook/sharing-sqlite`, `@rolebook/guardrails` and `@rolebook/migrate` are optional peers, each for the commands that use it | Node 24 or later, or Bun. Contacts only the configured server, and the database only for `doctor --db` |
+| `@rolebook/react` | Headless sharing state (`./core`), React components over `@rolebook/client` (`.`), and administration components over injected transports (`./admin`) | nothing at runtime. `react`, `@rolebook/client` and `@rolebook/sharing` are peers; the declarations import the last two | browser; `./core` also server and worker |
+| `@rolebook/better-auth` | Better Auth plugin: session-bound Sharing operations and scope endpoint (`.`), a Sharing-free Core binding (`./core`), dialect-bound kit factories with each backend's adapter type (`./postgres`, `./sqlite`), client plugin and scope controller (`./client`), React bindings (`./react`) | `@rolebook/server` (`./core`), `@rolebook/http` and `@rolebook/sharing-better-auth`. `better-auth` and `@rolebook/core` are peers; `@rolebook/sharing`, the SQL adapters, teams, `@rolebook/client`, `@rolebook/react`, `nanostores` and `react` are optional peers. `./core` loads no `@rolebook/*` module at runtime | `.`, `./core`, `./postgres` and `./sqlite` server; `./client` and `./react` browser |
+| `@rolebook/sharing-testkit` | Contract fixtures | sharing and `@rolebook/core` | tests |
+| `@rolebook/guardrails` | Guardrails that block, hold for approval, or notify on an allowed check, with monitor mode, simulation and the `ApprovalStore` contract | `@rolebook/core` | Node or Bun |
+| `@rolebook/connector` | Outbound Rolebook Console connector that applies signed commands through the application's own Sharing instance, with opt-in inspection and preview commands | `@rolebook/connector-protocol` and `zod`. `@rolebook/core` and `@rolebook/sharing` are peers | server |
+| `@rolebook/connector-protocol` | Connector wire protocol: frames, commands, canonical signing (`.`) and a conformance suite (`./testing`) | `zod`. `@rolebook/core` and `@rolebook/http` are peers | server and tests |
+| `@rolebook/teams` | Team principals. Flat `withTeams` stays the default. `./sqlite` is the optional nested-lineage directory and does not load from the package root | sharing, `@rolebook/core`, `@rolebook/sharing-postgres` for `./sql` and `./better-auth`, and optional `@rolebook/sharing-sqlite` for `./sqlite` | server |
+| `@rolebook/migrate` | Role-table import planning, plan diffs, shadow comparison. Pure, no I/O | `@rolebook/core` | Node or Bun. The built package imports `node:crypto` |
+| `@rolebook/scalars-p1` | `rolebook/scalars-p1/v1` byte parser and shared exact-byte fixtures (ROLEBOOK-88). Publishable, not yet published | nothing | modern JavaScript with `Object.hasOwn`, `BigInt`, and 64-bit `DataView` operations; tested on the pinned Node/Bun matrix |
+| `@rolebook/decision-service` | Authenticated authority-loader single/batch checks (`.`), the HTTP/TLS sidecar and container entry point (`./server`), JWKS and mTLS credential verifiers (`./jwks`, `./mtls`), and Sharing authority providers (`./sharing-postgres`, `./sharing-sqlite`) | scalars-p1 and core | Node or Bun with Fetch; deployment adapters require qualification |
+| `@rolebook/offline` | Signed exact-check snapshot issuer/verifier | scalars-p1 and core | Node or Bun; enforcement requires a separately qualified host |
+| `skills` | Agent skills bundle | the packages above, as devDependencies | private workspace package |
+| `examples/sharing-hono-sqlite` | Runnable Hono, Better Auth and SQLite reference app, with a smoke test and a demo | core, sharing, sharing-sqlite, server and better-auth, through their built exports | private workspace package; Bun only |
+| `docs/site/` | Public documentation MDX served at `rolebook.dev/docs` | checked by `scripts/docs/` against built package declarations | not an npm workspace |
+
+The `skills` workspace package and `examples/sharing-hono-sqlite` are `private: true` and are not
+npm releases; the example is not in `.github/ci/release-inventory.json`. Its `verify` script
+type-checks it, runs its smoke test and runs its demo with a one-off random secret.
+`skills/scripts/publish.ts` copies the built bundle into a clone of `rolebook-authz/rolebook-skills`.
+
+The application supplies the subject, the assignments, and the resource. Rolebook does not
+check that those facts are true. A membership or role fact used inside a write has to be read
+again in the same database transaction as the write, or a concurrent removal can be missed.
+The full boundary is [SECURITY_MODEL.md](./SECURITY_MODEL.md) and
+[RESOURCE_SHARING_ARCHITECTURE.md](./RESOURCE_SHARING_ARCHITECTURE.md).
+
+## Commands
+
+Use Bun 1.4.3 across the repository root and workspaces.
+`bun run verify` is the short local check: the Bun version check, `verify:core`, and
+`verify:workspaces`.
+
+### Clone to green
+
+The manual full CI run (`.github/workflows/full-ci.yml`, which calls `ci.yml` with `full: true`)
+gates the library on these commands, in the order its verify job runs them:
+
+```bash
+bun ci
+bun .github/scripts/check-manifest-lock.ts
+bun run check
+bun run typecheck
+bun run build
+bun run typecheck:examples
+bun run typecheck:tests
+bun .github/scripts/runtime-check-cli.ts install floor
+bun test tests/v4-*.test.ts
+bun run test:coverage
+bun run verify:workspaces
+bun run pack:check
+bun run verify:packages -- --all
+bun run lint:workflows
+bun run verify:runtimes -- --node-bin "$(bun .github/scripts/runtime-check-cli.ts install floor)" --channel floor
+```
+
+- `bun run check` runs oxlint with `--deny-warnings`, then `oxfmt --check`. Every lint finding
+  fails it, including rules set to `"warn"` in `.oxlintrc.json` and unused disable directives.
+  `bun run check:fix` formats and applies oxlint's automatic fixes.
+- `bun run build` has to come before the type checks and `bun test tests/v4-*.test.ts`. Without
+  `dist/`, `typecheck:examples` and `typecheck:tests` cannot resolve `@rolebook/core`, and the recipe
+  tests fail with "Cannot find package '@rolebook/core'" because they import the examples, which import
+  the built package.
+- `bun .github/scripts/runtime-check-cli.ts install floor` downloads the hash-checked Node 24.0.0
+  into `~/.cache/rolebook-node/24.0.0` once and prints its path. Without that cache, two tests in
+  `tests/v4-runtimes.test.ts` skip (unless `ROLEBOOK_FETCH_NODE=1`), and `bun run test:coverage`
+  then fails its 100% per-file gate on `.github/scripts/runtime-check.ts`.
+- `bun run test:coverage` refuses any Bun other than 1.4.3, because another Bun counts lines
+  differently.
+- PostgreSQL contract tests skip unless `ROLEBOOK_POSTGRES_TEST_URL` is set. CI sets it, and sets
+  `ROLEBOOK_REQUIRE_POSTGRES=1` so a skip fails there. CI uses PostgreSQL 18 and connects as the
+  restricted `rolebook_contract` role that `ci.yml` provisions; do the same locally. Without the
+  URL, `verify:workspaces` fails anyway: the skipped suites leave
+  `@rolebook/sharing-postgres` below its coverage gate. The ROLEBOOK-66 conformance workloads in
+  that package refuse any server other than PostgreSQL 18.
+- `verify:packages` refuses an npm other than the pinned 10.9.9 in
+  `.github/ci/package-consumers.json`. CI installs that npm first.
+- The full run also runs `verify:runtimes` on the current Node patch
+  (`install current`, `--channel current`).
+
+The public docs are verified from the repository root after `bun ci`, `bun run build`, and
+`bun run build:packages`:
+
+```bash
+bun run check:docs
+bun test scripts/docs/entry-points.test.ts
+```
+
+`bun run check:docs` generates `docs/site/agents/skills/`, validates MDX frontmatter, allowed
+components, and `meta.json` navigation trees, type-checks every docs code block against the built
+packages (using the pinned TypeScript 6 compiler alias `typescript-v6`), and fails when a public
+package export has no API page. `bun run verify:docs` runs the root and package builds followed by
+both checks.
+
+Pull requests run a subset that `.github/ci/affected.mjs` selects from the changed paths with
+`.github/ci/affected.json`. A change under `.github/` runs everything. The selection and the task
+graph have their own tests: `node --test .github/ci/affected.test.mjs .github/ci/workspace-graph.test.mjs`.
+
+### Workspace runner
+
+`bun run workspaces -- plan|build|verify` takes exactly one of `--all`, `--package <name>`
+(repeatable), `--preset publishable|workspaces`, or `--selection-file <json array of directories>`.
+`--build-only` plans only builds, and `--json` prints a machine-readable result. The order comes
+from the package manifests through `.github/ci/workspace-graph.mjs`, not from a list: a build
+waits for the builds of its production dependencies, a verify also waits for its development
+dependencies, and `.github/ci/workspace-tasks.json` names packages whose build needs development
+dependencies. When the root is rebuilt, the runner refreshes the copy of `@rolebook/core` that Bun
+installed for the workspaces.
+
+Open the GitHub Actions run summary and look for **Workspace timings** to see the elapsed
+time for each build, freshness check, and verification task. Rows appear in execution order
+and include the first failed task. Root verification delegated to another step is marked skipped.
+
+- `bun run verify:workspaces` is `workspaces verify --preset workspaces`: every workspace except
+  the root.
+- `bun run build:packages` is `workspaces build --preset publishable`.
+- `bun run verify:skills` is `workspaces verify --package @rolebook/skills-bundle`.
+
+The root task inside the runner is `verify:core`, never `verify`, so the runner cannot call itself.
+
+### Package and runtime checks
+
+- `bun run verify:packages -- --all`, `--package <name>`, or `--selection-file <path>`, with
+  optional `--keep` and `--result <file>`, packs the packages and type-checks consumers of every
+  export in `.github/ci/package-consumers.json`.
+- `bun run verify:runtimes -- --node-bin <absolute-node> --channel floor|current`, optionally with
+  `--selection-file`, installs the packed tarballs and runs the runtime fixtures. See
+  [RUNTIME_SUPPORT.md](./RUNTIME_SUPPORT.md).
+- `bun run lint:workflows` runs the pinned, hash-checked actionlint over `.github/workflows`.
+
+### Releases
+
+`bun run changeset`, `bun run release:status`, and `bun run release:prepare` are described in
+[RELEASING.md](./RELEASING.md). Nothing in the repository publishes to npm.
+
+The state and concurrency documentation of the versioned policy session (ROLEBOOK-44) is
+[Policy session state](./RESOURCE_SHARING_ARCHITECTURE.md#policy-session-state). The executable
+reference (ROLEBOOK-47) is described in
+[Executable sharing reference](#executable-sharing-reference).
+
+## Executable sharing reference
+
+The `rolebook-add-sharing` skill shows an application how to share one resource type. Its module
+and routes are executed in `skills/tests/rolebook-add-sharing.runtime.test.ts`, against the
+in-memory sharing adapter. This is executable integration evidence: the documented policy, module,
+and routes compile and pass the cases listed under the skill's "Test it". It is not an onboarding
+usability study. No new-developer study was performed and setup time was not measured.
+
+### What runs and what is only type-checked
+
+The skills build writes the bundle to `skills/dist`. `skills/scripts/extract-snippets.ts` then
+writes every `ts` fence of each skill's `SKILL.md` and `references/*.md` to
+`skills/.snippets/<skill>/`, at its `file=` path or as `__block<n>.ts`. Fences marked `no-check`
+(the "Do not:" examples) are left out.
+
+- `skills/tests/snippets.test.ts` runs `tsc` over every `.snippets/<skill>/tsconfig.json`, against
+  the built declarations and the stand-ins in `skills/tests/snippet-globals.d.ts` (`getSession`,
+  `loadProjectRow`, `executor`, the directory readers, and others).
+- `skills/tests/rolebook-add-sharing.runtime.test.ts` executes, from
+  `.snippets/rolebook-add-sharing/authz/`, `sharing.ts` (`createProjectSharing`, with the
+  `policy.ts` it imports) and `routes.ts`. `mock.module` replaces `sharing-module.ts` with the
+  instance that `createProjectSharing()` returns for a `createMemorySharingAdapter()` and an
+  identity adapter written in the test. Its five tests call nine of the ten exported route
+  handlers. `revokeProjectInvitation` is only type-checked; the revoke command itself runs inside
+  `inviteToProject` when delivery fails.
+- Only type-checked, never executed and never connected to a database: `storage-postgres.ts`,
+  `create-project.ts`, `migrate.ts`, `prune-postgres.ts`, `storage-sqlite.ts`,
+  `create-project-sqlite.ts`, `prune-sqlite.ts`, `teams-postgres.ts`, `teams-sql.ts`, and the
+  Better Auth, Clerk, and WorkOS identity blocks. `tsc` does not check SQL text inside query
+  strings.
+
+The same run also executes the snippets of `rolebook-setup`, `rolebook-mount-api`, and
+`rolebook-write-adapter` (their `skills/tests/*.runtime.test.ts`), and `snippets.test.ts` runs the
+snippet tests `rolebook-write-roles/authz/policy.test.ts` and
+`rolebook-custom-roles/authz/custom-roles.test.ts`.
+
+### What the application owns
+
+The test plays the application. Each of these is the application's job, not Rolebook's:
+
+- **Identity.** `routes.ts` takes the actor and tenant from `getSession()` only, in `tenantFor`;
+  the test reads them from `x-user` and `x-tenant` headers, and checks that a body naming another
+  actor changes nothing. Its identity adapter treats a user as eligible when a fixed member map
+  lists them, and emits no assignments. An application uses the Better Auth, Clerk, or WorkOS
+  adapter over its real directory, and its eligibility fence names the real member table
+  (`fenceEligibleSubjects` on the memory adapter, `createPostgresMembershipEligibilityFence()` in
+  `storage-postgres.ts`). Workspace membership is eligibility, not access to a private resource.
+- **Resource mapping.** The application loads its own row tenant-scoped (`loadProjectRow({
+  tenantId, id })`) and turns it into a `trustedResource()` whose ancestry is the tenant. The test
+  seeds project `p1` under workspace `w1` with the memory adapter's `seed()`; `storage-postgres.ts`
+  does the mapping in `resourceFromRow`. The table needs tenant, id, and version columns (the
+  skill's "Prepare the table").
+- **Transactions.** In the test, `seed()` sets the owner. An application creates a row and its
+  owner in one transaction with `initializeResourceInTransaction()` (`create-project.ts`,
+  `create-project-sqlite.ts`) and routes deletes and moves through `withLifecycleTransaction()`.
+  A membership or role fact used inside a write is read again in that write's transaction. The
+  memory adapter is one in-process store, so this test is no evidence of PostgreSQL or SQLite
+  transaction behaviour. That evidence is the adapter packages' own tests; the real-PostgreSQL
+  ones skip unless `ROLEBOOK_POSTGRES_TEST_URL` is set.
+- **Keys and delivery.** The test generates `SHARING_INVITATION_KEY` and
+  `SHARING_LISTING_CURSOR_KEY` when it loads; an application reads them from its secret store
+  (`references/keys.md`). `deliverInvitation` is the application's delivery; the test records
+  tokens and can make delivery fail.
+
+### Run it from a clean checkout
+
+You need git, Bun 1.4.3 on `PATH` (`verify:skills` stops on any other version), and access to
+the npm registry for `bun ci`. No database, Docker, `.env` file, or environment variable is
+needed.
+
+```bash
+git clone https://github.com/rolebook-authz/rolebook.git
+cd rolebook
+bun --version
+bun ci
+bun run verify:skills
+```
+
+`verify:skills` builds `@rolebook/core` and every package the skills bundle depends on, then runs the
+`skills` verify script: `tsc -p tsconfig.json`, the bundle build, snippet extraction, and
+`bun test tests`. It passes when the last summary reports `0 fail`. Expected output on a pass
+includes two `Invitation delivery failed` logs from `routes.ts` (the tests make delivery fail on
+purpose), a `TS2339` line about `resourceMovedInTransaction` from `tests/release-mode.test.ts`,
+`skipped ...` lines that `skills/scripts/build.ts` prints when a test builds with packages left
+unresolved, and `--mode: expected workspace or release` from a test of a bad argument.
+
+After editing a skill under `skills/src`, rerun only the reference:
+
+```bash
+cd skills
+bun run build
+bun scripts/extract-snippets.ts
+bun test tests/rolebook-add-sharing.runtime.test.ts
+```
+
+This needs the package builds from an earlier `bun run verify:skills` (or `bun run build` and
+`bun run build:packages` at the root); without them the skills build stops with
+`dist/index.d.ts: types entry does not exist`. It only executes the reference: add
+`bun test tests/snippets.test.ts` to type-check the snippets as well.
+
+## Decision-contract conformance corpus
+
+ROLEBOOK-72's internal, unpublished `rolebook/decision-contract/v1` reference is described in
+[decision-contract/CONTRACT_V1.md](./decision-contract/CONTRACT_V1.md). Its exact-byte vectors live
+in `packages/sharing-testkit/fixtures/decision-contract-v1`, and its test-only decoder, generator
+and mutation harness in `packages/sharing-testkit/prototypes/decision-contract` (never built or
+published). The testkit's `bun test tests` runs the decoder, real-Core conformance and mutation
+tests, so `verify:workspaces` covers them.
+
+The manifest pins the digests of Core's evaluator sources and of the legacy fixture suite and
+runner. A change to any of them fails the conformance test on purpose: review the expectations in
+`prototypes/decision-contract/vectors.ts` against the change, then run
+`bun packages/sharing-testkit/prototypes/decision-contract/cli/generate-fixtures.ts --refresh-pins`.
+Never regenerate expectations from Core output.
+
+## Scalar profile P1
+
+ROLEBOOK-88's `rolebook/scalars-p1/v1` parser lives in the publishable, not yet
+published `packages/scalars-p1`. Its README states the number-conversion proof and the error precedence.
+The language-neutral vectors are in `packages/scalars-p1/fixtures/p1-v1.json`, which other
+implementations read directly. Edit an expectation only from the specification, never from parser
+output; the package's tests re-verify admitted numeric values and bounded rejection vectors with
+an independent exact-rational oracle. Extreme exponent cases use specified boundary expectations.
+P1 is separate from the ROLEBOOK-72 Option A corpus above. Neither changes the other.
+`bun run --cwd packages/scalars-p1 verify` runs its gate, which includes source-mutation tests in
+child processes.
+
+## Adding a package or export
+
+Update the package manifest. The workspace runner reads the manifests, so there is no build list
+to edit. Then add the new export to the export fixture matrix in
+`.github/ci/package-consumers.json` (an export with no fixture mapping fails `verify:packages`),
+to the runtime claim in [RUNTIME_SUPPORT.md](./RUNTIME_SUPPORT.md), and to `ENTRY_POINTS` in
+`scripts/docs/check-snippets.ts` with an API page (the docs check fails otherwise). A new
+package also needs its component, group, and workspace entries in `.github/ci/affected.json`, and
+a public one needs its entry in `.github/ci/release-inventory.json`.
+
+## Adding an adapter
+
+Implement the contract in `@rolebook/sharing-testkit` and run that package's database tests.
+PostgreSQL runs in CI as the restricted `rolebook_contract` role. Do not infer a SQL schema
+from a policy document.
+
+## When a check fails
+
+Build from a clean `dist` before debugging a stale declaration. Do not point Node at `src/` with
+a custom resolver. Coverage thresholds use the pinned Bun; another Bun version counts lines
+differently.
+
+## Grouped GitHub Action SHA updates
+
+Third-party actions are pinned to full commit SHAs, with the release tag in a trailing comment.
+`.github/dependabot.yml` asks Dependabot for one monthly pull request that updates every
+`github-actions` pin under the repository root together. It does not update npm, Docker, or the
+PostgreSQL image digest, and it does not change `bun-version` inputs.
+
+Dependabot reads this file from the default branch, which is `main`. Merging it into `qa` does
+not start an update. After it is on `main`, a maintainer can run **Insights → Dependency graph →
+Dependabot → Check for updates**. Version updates for GitHub Actions may need to be switched on
+in the repository's code-security settings. That switch does not enable secret scanning or any
+other security product. The job log is the Dependabot run on that page. The result is either one
+grouped pull request, opened against `main`, or an up-to-date check when no newer release exists.
+Merge that pull request by hand after reading the release notes and the workflow diff. Do not
+enable auto-merge for it.
+
+## Postmortems
+
+Write one only for a significant authorization, tenant-isolation, concurrency, or runtime
+incident. Ordinary bug fixes do not get one. Use [the template](./postmortems/TEMPLATE.md).
+Private vulnerability reports stay private until coordinated disclosure. The index of written
+postmortems is [postmortems/README.md](./postmortems/README.md). There are none yet.

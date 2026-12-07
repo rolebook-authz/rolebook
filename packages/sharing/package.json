@@ -1,0 +1,64 @@
+{
+	"name": "@rolebook/sharing",
+	"version": "0.1.0",
+	"description": "Tenant-scoped resource sharing built on Rolebook v4.",
+	"type": "module",
+	"sideEffects": false,
+	"license": "Apache-2.0",
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js"
+		},
+		"./checkpoints": {
+			"types": "./dist/checkpoints.d.ts",
+			"import": "./dist/checkpoints.js"
+		},
+		"./internal/transaction-runtime": {
+			"types": "./dist/internal/transaction-runtime.d.ts",
+			"import": "./dist/internal/transaction-runtime.js"
+		},
+		"./internal/delegation": {
+			"types": "./dist/internal/delegation.d.ts",
+			"import": "./dist/internal/delegation.js"
+		},
+		"./internal/identity-sync": {
+			"types": "./dist/internal/identity-sync.d.ts",
+			"import": "./dist/internal/identity-sync.js"
+		}
+	},
+	"scripts": {
+		"build": "bun run clean && tsc -p tsconfig.json",
+		"clean": "test ! -e dist || find dist -mindepth 1 -depth -delete",
+		"typecheck": "tsc -p tsconfig.json --noEmit",
+		"test": "bun test tests",
+		"test:coverage": "bun ../../.github/scripts/check-bun-version.ts && bun test tests --coverage",
+		"typecheck:tests": "tsc -p tsconfig.tests.json",
+		"verify": "bun run typecheck && bun run build && bun run typecheck:tests && bun run test:coverage",
+		"bench:strict-page": "bun bench/strict-page-scan.bench.ts"
+	},
+	"peerDependencies": {
+		"@rolebook/core": "^4.0.0"
+	},
+	"author": "Amakinto",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/rolebook-authz/rolebook",
+		"directory": "packages/sharing"
+	},
+	"files": [
+		"dist",
+		"README.md",
+		"LICENSE",
+		"NOTICE"
+	],
+	"publishConfig": {
+		"access": "public",
+		"provenance": true
+	},
+	"dependencies": {
+		"jose": "6.3.0",
+		"canonicalize": "5.1.0",
+		"jsonc-parser": "3.3.1"
+	}
+}

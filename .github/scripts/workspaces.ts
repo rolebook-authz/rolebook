@@ -1,0 +1,350 @@
+/**
+ * Runs workspace build and verify tasks in dependency order. Root verify is verify:core, not the
+ * top-level verify script, so this runner cannot call itself.
+ */
+import { createHash } from "node:crypto";
+import {
+	appendFileSync,
+	existsSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	statSync,
+} from "node:fs";
+import { join, relative } from "node:path";
+import {
+	compareTrees,
+	parseShardSpec,
+	planTasks,
+	shardPackages,
+	workspaceTestWeight,
+} from "../ci/workspace-graph.mjs";
+import { defaultAffectedPolicyPath, nonWorkspaceDirectories } from "./selection";
+
+type Manifest = {
+	name?: string;
+	private?: boolean;
+	scripts?: Record<string, string>;
+	dependencies?: Record<string, string>;
+	devDependencies?: Record<string, string>;
+	optionalDependencies?: Record<string, string>;
+	peerDependencies?: Record<string, string>;
+	workspaces?: string[];
+};
+
+type PackageRecord = {
+	name: string;
+	directory: string;
+	private?: boolean;
+	scripts?: Record<string, string>;
+	dependencies?: Record<string, string>;
+	devDependencies?: Record<string, string>;
+	optionalDependencies?: Record<string, string>;
+	peerDependencies?: Record<string, string>;
+};
+
+function discover(root: string): PackageRecord[] {
+	const rootManifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as Manifest;
+	const directories = ["."];
+	for (const pattern of rootManifest.workspaces ?? []) {
+		for (const match of new Bun.Glob(`${pattern}/package.json`).scanSync({ cwd: root })) {
+			const directory = match.replace(/\/package\.json$/, "");
+			directories.push(directory);
+		}
+	}
+	return directories.map((directory) => {
+		const manifest = JSON.parse(
+			readFileSync(join(root, directory, "package.json"), "utf8"),
+		) as Manifest;
+		return {
+			name: manifest.name ?? directory,
+			directory,
+			private: manifest.private,
+			scripts: manifest.scripts,
+			dependencies: manifest.dependencies,
+			devDependencies: manifest.devDependencies,
+			optionalDependencies: manifest.optionalDependencies,
+			peerDependencies: manifest.peerDependencies,
+		};
+	});
+}
+
+function digestTree(directory: string): Map<string, string> {
+	const hashes = new Map<string, string>();
+	const walk = (current: string) => {
+		for (const entry of readdirSync(current, { withFileTypes: true })) {
+			const path = join(current, entry.name);
+			if (entry.isDirectory()) walk(path);
+			else if (entry.isFile()) {
+				hashes.set(
+					relative(directory, path),
+					createHash("sha256").update(readFileSync(path)).digest("hex"),
+				);
+			}
+		}
+	};
+	try {
+		if (statSync(directory).isDirectory()) walk(directory);
+	} catch {
+		return hashes;
+	}
+	return hashes;
+}
+
+let machineJson = false;
+
+function note(message: string): void {
+	if (machineJson) console.error(message);
+	else console.log(message);
+}
+
+function run(command: string, args: readonly string[], cwd: string): void {
+	const result = Bun.spawnSync([command, ...args], {
+		cwd,
+		stdout: machineJson ? "pipe" : "inherit",
+		stderr: "inherit",
+	});
+	if (machineJson && result.stdout.byteLength > 0) console.error(result.stdout.toString());
+	if (result.exitCode !== 0) {
+		throw new Error(`${command} ${args.join(" ")} failed with exit code ${result.exitCode}`);
+	}
+}
+
+/** Copies Bun keeps for workspace consumers. The root package is not linked as node_modules/@rolebook/core. */
+export function installedRolebookDistDirectories(root: string): string[] {
+	const source = realpathSync(join(root, "dist"));
+	const found = new Set<string>();
+	const consider = (directory: string) => {
+		try {
+			if (!statSync(directory).isDirectory()) return;
+			const resolved = realpathSync(directory);
+			if (resolved !== source) found.add(resolved);
+		} catch {
+			// A missing copy is reported by the caller when the set stays empty.
+		}
+	};
+	consider(join(root, "node_modules/.bun/@rolebook+core@root/node_modules/@rolebook/core/dist"));
+	consider(join(root, "node_modules/@rolebook/core/dist"));
+	consider(join(root, "skills/node_modules/@rolebook/core/dist"));
+	for (const base of [join(root, "packages")]) {
+		let entries: string[] = [];
+		try {
+			entries = readdirSync(base);
+		} catch {
+			continue;
+		}
+		for (const entry of entries) {
+			consider(join(base, entry, "node_modules/@rolebook/core/dist"));
+		}
+	}
+	return [...found].sort();
+}
+
+function refreshRoot(root: string): { refreshed: boolean; durationMs: number } {
+	const built = digestTree(join(root, "dist"));
+	const copies = installedRolebookDistDirectories(root);
+	const staleCopies = copies.filter(
+		(directory) => compareTrees(built, digestTree(directory)).length > 0,
+	);
+	if (copies.length > 0 && staleCopies.length === 0) {
+		note("root freshness: installed dist matches the clean build");
+		return { refreshed: false, durationMs: 0 };
+	}
+	const lockPath = join(root, "bun.lock");
+	const before = readFileSync(lockPath);
+	const started = Date.now();
+	run(process.execPath, ["install", "--force", "--frozen-lockfile", "--ignore-scripts"], root);
+	const durationMs = Date.now() - started;
+	const after = readFileSync(lockPath);
+	if (!before.equals(after)) throw new Error("bun install --force changed bun.lock.");
+	const refreshedCopies = installedRolebookDistDirectories(root);
+	if (refreshedCopies.length === 0) {
+		throw new Error(
+			"Root dist was rebuilt but Bun has no installed @rolebook/core copy to refresh.",
+		);
+	}
+	for (const directory of refreshedCopies) {
+		const still = compareTrees(built, digestTree(directory));
+		if (still.length > 0) {
+			throw new Error(`Root dist is still stale at ${directory}: ${still.join(", ")}`);
+		}
+	}
+	note(
+		`root freshness: reinstalled ${refreshedCopies.length} cop${refreshedCopies.length === 1 ? "y" : "ies"} in ${durationMs}ms`,
+	);
+	return { refreshed: true, durationMs };
+}
+
+function execute(
+	root: string,
+	task: { task: string; directory: string; package: string },
+): "passed" | "skipped" {
+	note(`workspace ${task.task} ${task.package}`);
+	if (task.task === "fresh") {
+		refreshRoot(root);
+		return "passed";
+	}
+	if (task.task === "build") {
+		run(process.execPath, ["run", "build"], join(root, task.directory));
+		return "passed";
+	}
+	if (task.directory === ".") {
+		// Affected CI already ran the root lint, typecheck, build, and tests. Running them again
+		// here would duplicate that work. A direct `workspaces verify` still runs verify:core.
+		if (process.env.ROLEBOOK_SKIP_ROOT_VERIFY === "1") {
+			note("root verify: left to the workflow steps that already ran");
+			return "skipped";
+		}
+		run(process.execPath, ["run", "verify:core"], root);
+		return "passed";
+	}
+	run(process.execPath, ["run", "verify"], join(root, task.directory));
+	return "passed";
+}
+function postgresWorkspaceDirectories(policyPath = defaultAffectedPolicyPath): Set<string> {
+	const policy = JSON.parse(readFileSync(policyPath, "utf8")) as {
+		groups?: { postgres?: { components?: readonly string[] } };
+	};
+	return new Set(policy.groups?.postgres?.components ?? []);
+}
+
+function selectedNames(root: string, packages: PackageRecord[], argv: readonly string[]): string[] {
+	const names: string[] = [];
+	let all = false;
+	let preset: string | undefined;
+	let selection: string | undefined;
+	let shardSpec: string | undefined;
+	for (let index = 0; index < argv.length; index += 1) {
+		const arg = argv[index];
+		if (arg === "--all") all = true;
+		else if (arg === "--preset") {
+			preset = argv[++index];
+		} else if (arg === "--package") {
+			const name = argv[++index];
+			if (!name) throw new Error("--package requires a package name");
+			names.push(name);
+		} else if (arg === "--selection-file") {
+			selection = argv[++index];
+		} else if (arg === "--shard") {
+			shardSpec = argv[++index];
+			if (!shardSpec) throw new Error("--shard requires <index>/<total>");
+		} else if (arg === "--json" || arg === "--build-only") {
+			// Read by the caller. --json is accepted on every command, and plan already prints JSON.
+		} else throw new Error(`Unknown argument ${arg}`);
+	}
+	const modes = [all, preset !== undefined, names.length > 0, selection !== undefined].filter(
+		Boolean,
+	);
+	if (modes.length !== 1) throw new Error("Choose exactly one selection mode.");
+	let chosen: string[];
+	if (all) {
+		chosen = packages.map((pkg) => pkg.name);
+	} else if (preset === "publishable") {
+		chosen = packages.filter((pkg) => !pkg.private).map((pkg) => pkg.name);
+	} else if (preset === "workspaces") {
+		chosen = packages.filter((pkg) => pkg.directory !== ".").map((pkg) => pkg.name);
+	} else if (preset === "workspaces-postgres") {
+		const postgres = postgresWorkspaceDirectories();
+		chosen = packages
+			.filter((pkg) => pkg.directory !== "." && postgres.has(pkg.directory))
+			.map((pkg) => pkg.name);
+	} else if (preset === "workspaces-non-postgres") {
+		const postgres = postgresWorkspaceDirectories();
+		chosen = packages
+			.filter((pkg) => pkg.directory !== "." && !postgres.has(pkg.directory))
+			.map((pkg) => pkg.name);
+	} else if (preset) {
+		throw new Error(`Unknown preset ${preset}.`);
+	} else if (names.length > 0) {
+		chosen = names;
+	} else {
+		const directories = JSON.parse(readFileSync(selection ?? "", "utf8")) as unknown;
+		if (!Array.isArray(directories) || directories.some((item) => typeof item !== "string")) {
+			throw new Error("--selection-file must be a JSON array of directories");
+		}
+		const byDirectory = new Map(packages.map((pkg) => [pkg.directory, pkg.name]));
+		// Separate apps and native SDKs, as affected.json declares them.
+		const ignored = nonWorkspaceDirectories();
+		const unknown = directories.filter(
+			(directory) => !byDirectory.has(directory) && !ignored.has(directory),
+		);
+		if (unknown.length > 0) {
+			throw new Error(`Unknown workspace directories: ${unknown.join(", ")}`);
+		}
+		chosen = directories.flatMap((directory) => {
+			const name = byDirectory.get(directory);
+			return name === undefined ? [] : [name];
+		});
+	}
+	if (!shardSpec) return chosen;
+	const { index, total } = parseShardSpec(shardSpec);
+	const byName = new Map(packages.map((pkg) => [pkg.name, pkg]));
+	const items = [...new Set(chosen)].map((name) => {
+		const pkg = byName.get(name);
+		return { name, weight: pkg ? workspaceTestWeight(root, pkg.directory) : 1 };
+	});
+	return shardPackages(items, index, total);
+}
+
+const command = process.argv[2];
+if (import.meta.main && command !== "plan" && command !== "build" && command !== "verify") {
+	throw new Error(
+		"Usage: workspaces.ts plan|build|verify --all|--package <name>|--preset publishable|workspaces|workspaces-postgres|workspaces-non-postgres|--selection-file <path> [--shard <index>/<total>] [--build-only] [--json]",
+	);
+}
+if (import.meta.main) {
+	const root = process.cwd();
+	const packages = discover(root);
+	const policyPath = join(root, ".github/ci/workspace-tasks.json");
+	const policy = (existsSync(policyPath) ? JSON.parse(readFileSync(policyPath, "utf8")) : {}) as {
+		devBuild?: string[];
+	};
+	const selected = selectedNames(root, packages, process.argv.slice(3));
+	// --build-only plans the selected builds and what they build against, with no verify tasks.
+	const plan = planTasks(packages, selected, policy, {
+		buildOnly: process.argv.includes("--build-only"),
+	});
+	const json = process.argv.includes("--json");
+	machineJson = json;
+	if (command === "plan") {
+		console.log(JSON.stringify(plan, null, 2));
+	} else {
+		const tasks = plan.tasks.filter((task: { task: string }) =>
+			command === "build" ? task.task !== "verify" : true,
+		);
+		const results: { id: string; status: string; durationMs: number }[] = [];
+		const summary = command === "verify" ? process.env.GITHUB_STEP_SUMMARY : undefined;
+		if (summary && tasks.length > 0) {
+			appendFileSync(
+				summary,
+				"### Workspace timings\n\n| Workspace task | Result | Duration |\n| --- | --- | ---: |\n",
+			);
+		}
+		for (const task of tasks) {
+			const started = performance.now();
+			let outcome: "passed" | "failed" | "skipped" = "passed";
+			let message: string | undefined;
+			try {
+				outcome = execute(root, task);
+			} catch (error) {
+				outcome = "failed";
+				message = error instanceof Error ? error.message : String(error);
+			}
+			const durationMs = Math.round(performance.now() - started);
+			results.push({ id: task.id, status: outcome === "failed" ? "failed" : "ok", durationMs });
+			if (summary) {
+				const duration = outcome === "skipped" ? "—" : `${(durationMs / 1000).toFixed(3)} s`;
+				const label = task.id.replace(/[^a-zA-Z0-9@/:._~-]/g, "_");
+				appendFileSync(summary, `| \`${label}\` | ${outcome} | ${duration} |\n`);
+			}
+			if (message !== undefined) {
+				if (json) {
+					console.log(JSON.stringify({ schemaVersion: 1, plan, results, error: message }));
+				}
+				console.error(`workspace task failed: ${task.id}\n${message}`);
+				process.exit(1);
+			}
+		}
+		if (json) console.log(JSON.stringify({ schemaVersion: 1, plan, results }));
+	}
+}

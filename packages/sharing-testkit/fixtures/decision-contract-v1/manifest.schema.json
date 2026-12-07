@@ -1,0 +1,335 @@
+{
+	"$schema": "https://json-schema.org/draft/2020-12/schema",
+	"$id": "https://rolebook.dev/internal/decision-contract-v1/manifest.schema.json",
+	"title": "rolebook/decision-contract/v1 corpus manifest (internal, unpublished)",
+	"description": "ROLEBOOK-72 test corpus manifest. Enforced by validateManifestShape and validateManifestReferences in packages/sharing-testkit/prototypes/decision-contract/manifest.ts; this schema documents the same closed shape.",
+	"type": "object",
+	"additionalProperties": false,
+	"required": [
+		"format",
+		"corpusVersion",
+		"contract",
+		"profile",
+		"core",
+		"legacy",
+		"features",
+		"vectors",
+		"probes"
+	],
+	"properties": {
+		"format": {
+			"const": "rolebook-decision-contract-corpus"
+		},
+		"corpusVersion": {
+			"const": 1
+		},
+		"contract": {
+			"const": "rolebook/decision-contract/v1"
+		},
+		"profile": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["maxBytes", "maxDepth", "classOrder"],
+			"properties": {
+				"maxBytes": {
+					"const": 1048576
+				},
+				"maxDepth": {
+					"const": 128
+				},
+				"classOrder": {
+					"const": ["too_large", "encoding", "syntax", "too_deep", "duplicate_key", "envelope"]
+				}
+			}
+		},
+		"core": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["package", "version", "implementationBase", "sourceDigest", "sourceFiles"],
+			"properties": {
+				"package": {
+					"const": "@rolebook/core"
+				},
+				"version": {
+					"type": "string",
+					"minLength": 1
+				},
+				"implementationBase": {
+					"type": "string",
+					"pattern": "^[a-f0-9]{40}$"
+				},
+				"sourceDigest": {
+					"$ref": "#/$defs/sha256"
+				},
+				"sourceFiles": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/pinnedFile"
+					}
+				}
+			}
+		},
+		"legacy": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["suite", "runner"],
+			"properties": {
+				"suite": {
+					"type": "object",
+					"additionalProperties": false,
+					"required": ["path", "sha256", "cases"],
+					"properties": {
+						"path": {
+							"type": "string",
+							"minLength": 1
+						},
+						"sha256": {
+							"$ref": "#/$defs/sha256"
+						},
+						"cases": {
+							"type": "integer",
+							"minimum": 1
+						}
+					}
+				},
+				"runner": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/pinnedFile"
+					}
+				}
+			}
+		},
+		"features": {
+			"type": "array",
+			"uniqueItems": true,
+			"items": {
+				"$ref": "#/$defs/feature"
+			}
+		},
+		"vectors": {
+			"type": "array",
+			"items": {
+				"$ref": "#/$defs/vector"
+			}
+		},
+		"probes": {
+			"type": "array",
+			"items": {
+				"$ref": "#/$defs/probe"
+			}
+		}
+	},
+	"$defs": {
+		"sha256": {
+			"type": "string",
+			"pattern": "^[a-f0-9]{64}$"
+		},
+		"id": {
+			"type": "string",
+			"maxLength": 96,
+			"pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+		},
+		"feature": {
+			"enum": ["decision", "matched", "canonical"]
+		},
+		"pinnedFile": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["path", "sha256"],
+			"properties": {
+				"path": {
+					"type": "string",
+					"minLength": 1
+				},
+				"sha256": {
+					"$ref": "#/$defs/sha256"
+				}
+			}
+		},
+		"vector": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["id", "sha256", "statements", "claim", "requiredFeatures", "tags", "expect"],
+			"properties": {
+				"id": {
+					"$ref": "#/$defs/id"
+				},
+				"sha256": {
+					"$ref": "#/$defs/sha256"
+				},
+				"statements": {
+					"type": "array",
+					"minItems": 1,
+					"uniqueItems": true,
+					"items": {
+						"type": "string",
+						"pattern": "^[CHW][1-9][0-9]{0,2}$"
+					}
+				},
+				"claim": {
+					"type": "string",
+					"minLength": 1
+				},
+				"requiredFeatures": {
+					"type": "array",
+					"uniqueItems": true,
+					"items": {
+						"$ref": "#/$defs/feature"
+					}
+				},
+				"tags": {
+					"type": "array",
+					"uniqueItems": true,
+					"items": {
+						"type": "string",
+						"pattern": "^[a-z]+:[a-z][A-Za-z0-9_.-]*$"
+					}
+				},
+				"expect": {
+					"oneOf": [
+						{
+							"$ref": "#/$defs/wireRejected"
+						},
+						{
+							"$ref": "#/$defs/policyRejected"
+						},
+						{
+							"$ref": "#/$defs/decision"
+						},
+						{
+							"$ref": "#/$defs/canonical"
+						}
+					]
+				}
+			}
+		},
+		"wireRejected": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["outcome", "class"],
+			"properties": {
+				"outcome": {
+					"const": "wire_rejected"
+				},
+				"class": {
+					"enum": ["too_large", "encoding", "syntax", "too_deep", "duplicate_key", "envelope"]
+				}
+			}
+		},
+		"policyRejected": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["outcome"],
+			"properties": {
+				"outcome": {
+					"const": "policy_rejected"
+				}
+			}
+		},
+		"decision": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["outcome", "allowed", "code"],
+			"properties": {
+				"outcome": {
+					"const": "decision"
+				},
+				"allowed": {
+					"type": "boolean"
+				},
+				"code": {
+					"enum": [
+						"ALLOWED",
+						"INVALID_REQUEST",
+						"INVALID_SUBJECT",
+						"INVALID_ASSIGNMENT",
+						"UNKNOWN_ROLE",
+						"RESOURCE_MISMATCH",
+						"EXPLICIT_DENY",
+						"NOT_GRANTED"
+					]
+				},
+				"matched": {
+					"oneOf": [
+						{
+							"type": "null"
+						},
+						{
+							"$ref": "#/$defs/matched"
+						}
+					]
+				}
+			}
+		},
+		"matched": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["effect", "role", "permission"],
+			"properties": {
+				"effect": {
+					"enum": ["allow", "deny"]
+				},
+				"role": {
+					"type": "string",
+					"minLength": 1
+				},
+				"permission": {
+					"type": "string",
+					"minLength": 1
+				},
+				"via": {
+					"type": "object",
+					"additionalProperties": false,
+					"required": ["type", "id"],
+					"properties": {
+						"type": {
+							"type": "string",
+							"minLength": 1
+						},
+						"id": {
+							"type": "string",
+							"minLength": 1
+						}
+					}
+				}
+			}
+		},
+		"canonical": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["outcome", "json", "sha256"],
+			"properties": {
+				"outcome": {
+					"const": "canonical"
+				},
+				"json": {
+					"type": "string",
+					"minLength": 1
+				},
+				"sha256": {
+					"$ref": "#/$defs/sha256"
+				}
+			}
+		},
+		"probe": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["id", "truth", "guardedAllow", "guardedDeny"],
+			"properties": {
+				"id": {
+					"$ref": "#/$defs/id"
+				},
+				"truth": {
+					"enum": ["true", "false", "unknown"]
+				},
+				"guardedAllow": {
+					"$ref": "#/$defs/id"
+				},
+				"guardedDeny": {
+					"$ref": "#/$defs/id"
+				}
+			}
+		}
+	}
+}

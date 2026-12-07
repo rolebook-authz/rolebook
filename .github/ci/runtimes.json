@@ -1,0 +1,82 @@
+{
+	"bun": "1.4.3",
+	"floor": {
+		"version": "24.0.0",
+		"archives": {
+			"linux-x64": {
+				"file": "node-v24.0.0-linux-x64.tar.xz",
+				"sha256": "59b8af617dccd7f9f68cc8451b2aee1e86d6bd5cb92cd51dd6216a31b707efd7"
+			},
+			"linux-arm64": {
+				"file": "node-v24.0.0-linux-arm64.tar.xz",
+				"sha256": "d40ec7ffe0b82b02dce94208c84351424099bd70fa3a42b65c46d95322305040"
+			},
+			"darwin-x64": {
+				"file": "node-v24.0.0-darwin-x64.tar.xz",
+				"sha256": "c88f0dbac5a2e693296e5651f0df515d5e672fdfc689e8fc54d93ed88928cc52"
+			},
+			"darwin-arm64": {
+				"file": "node-v24.0.0-darwin-arm64.tar.xz",
+				"sha256": "2094ffe8d719e19a50105666828867730a43161dcd18f64a31e442fdce9f7b1d"
+			}
+		}
+	},
+	"current": {
+		"version": "24.22.2",
+		"archives": {
+			"linux-x64": {
+				"file": "node-v24.22.2-linux-x64.tar.xz",
+				"sha256": "48cc0e21e048790e54c0cf5749c2725005313d652651c40b7a21feb9697aaf75"
+			},
+			"linux-arm64": {
+				"file": "node-v24.22.2-linux-arm64.tar.xz",
+				"sha256": "eb187837a2230d4047161ac0be008584e16b46f726e9c9490ee35dc6b17d9ba8"
+			},
+			"darwin-x64": {
+				"file": "node-v24.22.2-darwin-x64.tar.xz",
+				"sha256": "6965578fd823e72c1b5387f5ab84cb25368f886e02eb8779e6f0fce6b91c27b7"
+			},
+			"darwin-arm64": {
+				"file": "node-v24.22.2-darwin-arm64.tar.xz",
+				"sha256": "1f5ac075be50bed4780ea3be19a007fda95ea4d527d28d76d0b91de47d915115"
+			}
+		}
+	},
+	"packages": [
+		"@rolebook/core",
+		"@rolebook/sharing",
+		"@rolebook/http",
+		"@rolebook/server",
+		"@rolebook/client",
+		"@rolebook/connector-protocol",
+		"@rolebook/connector",
+		"@rolebook/cli",
+		"@rolebook/sharing-sqlite",
+		"@rolebook/sharing-postgres",
+		"@rolebook/sharing-better-auth",
+		"@rolebook/sharing-clerk",
+		"@rolebook/sharing-workos",
+		"@rolebook/sharing-testkit",
+		"@rolebook/teams",
+		"@rolebook/migrate",
+		"@rolebook/guardrails",
+		"@rolebook/scalars-p1",
+		"@rolebook/decision-service",
+		"@rolebook/offline",
+		"@rolebook/react",
+		"@rolebook/better-auth"
+	],
+	"externalDependencies": {
+		"@rolebook/sharing-postgres": { "pg": "8.23.1" },
+		"@rolebook/sharing-better-auth": { "better-auth": "1.7.29" },
+		"@rolebook/sharing-workos": { "@workos-inc/node": "12.4.2" },
+		"@rolebook/sharing-clerk": { "@clerk/backend": "3.36.0" },
+		"@rolebook/react": { "react": "19.3.1", "react-dom": "19.3.1" },
+		"@rolebook/better-auth": {
+			"better-auth": "1.7.29",
+			"nanostores": "1.5.5",
+			"react": "19.3.1",
+			"react-dom": "19.3.1"
+		}
+	}
+}

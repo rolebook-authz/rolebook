@@ -1,0 +1,11 @@
+name: Full CI
+'on':
+  workflow_dispatch: null
+permissions:
+  contents: read
+  pull-requests: read
+jobs:
+  suite_0:
+    uses: ./.github/workflows/ci.yml
+    with:
+      full: true

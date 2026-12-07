@@ -1,0 +1,760 @@
+import { randomBytes } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { link, lstat, mkdir, open, realpath, rm } from "node:fs/promises";
+import { basename, dirname, join, posix, relative, resolve } from "node:path";
+import { booleanFlag, noPositionals, parseArgs, stringFlag, usage } from "../args.js";
+import { CliError, type CliIo, EXIT } from "../io.js";
+import { emit } from "../output.js";
+import {
+	CORE_PACKAGE,
+	declaredDependencies,
+	type Framework,
+	installedManifest,
+	type Manifest,
+	NOT_PUBLISHED,
+	readManifest,
+} from "../project.js";
+import {
+	type Mode,
+	PACKAGE_RANGES,
+	type RecipeChoices,
+	recipeFiles,
+	recipePackages,
+} from "../recipes.js";
+import { safeText } from "../safe.js";
+import {
+	AUTH_PROVIDERS,
+	type AuthProvider,
+	DATABASES,
+	type Database,
+	detectStack,
+	displayCommand,
+	FRAMEWORKS,
+	type InstallCommand,
+	installCommands,
+	PACKAGE_MANAGERS,
+	type PackageManager,
+	type Source,
+	type StackDetection,
+} from "../stack.js";
+
+export const INIT_HELP = `Usage: rolebook init [options]
+       npx @rolebook/cli init [options]   (before @rolebook/cli is installed; never npx rolebook)
+
+Plans a Rolebook setup for an existing project, shows the plan, then writes the starter files.
+It never overwrites a file: a file that already exists is left as it is and reported. It changes
+package.json only through your package manager, and only with --install or when you say yes at
+the prompt. Running it again is safe: it skips what is already there.
+
+First choice, --mode:
+  core      @rolebook/core alone: a policy and its route middleware or authorizer
+  sharing   Resource sharing over your database and sign-in provider
+
+Writes, under src/authz/ (or lib/authz/ when there is no src/ directory):
+  core      policy.ts, and middleware.ts (Hono, Express, Fastify) or authorizer.ts (Next.js, Node)
+  sharing   policy.ts, resources.ts, the server-only storage, identity and Sharing wiring,
+            migrate.ts, and for Next.js the route handlers under app/api/
+
+Options:
+  --dir <path>              The project directory. Default: the current directory
+  --mode <mode>             core or sharing. Default: sharing when a sharing option is given,
+                            a question at a terminal, otherwise core
+  --framework <name>        next, hono, express, fastify or node. Default: detected
+  --db <name>               postgres or sqlite (sharing). Default: detected from the driver
+  --auth <name>             better-auth, clerk, workos or custom (sharing). Default: detected
+  --react, --no-react       Add the React provider and client packages (sharing). Default: detected
+  --adapter-tests           Add @rolebook/sharing-testkit for storage adapter contract tests
+  --package-manager <name>  bun, pnpm, npm or yarn. Default: detected from packageManager and lockfiles
+  --install, --no-install   Run the install commands, or only show them. Default: ask at a terminal,
+                            otherwise only show them
+  --yes                     Ask nothing: take the plan as shown. A choice that cannot be detected
+                            is then an error naming the option to pass
+  --dry-run                 Show the plan, and write and install nothing
+  --json                    Print the plan and the result as JSON; asks nothing`;
+
+/** Every flag that only means something for resource sharing. */
+const SHARING_FLAGS = ["db", "auth", "react", "no-react", "adapter-tests"] as const;
+
+export type FileStatus = "created" | "exists" | "would-create";
+
+function refuse(message: string): CliError {
+	return new CliError("UNSAFE_PATH", message);
+}
+
+/**
+ * The authz directory inside the real project root, created one level at a time. Every level must
+ * be a real directory: a symbolic link, or a file where a directory belongs, is refused, so nothing
+ * is written outside the project while a project-relative path is reported. The entry names are
+ * the ones asked for, so a case-insensitive file system that holds `Src/` serves `src/` as usual.
+ *
+ * These checks, and the later create, work by path: Node has no openat(). A directory that another
+ * process swaps for a symbolic link between the check and the create would be followed. init runs
+ * in your own project; it does not defend against a concurrent attacker on the same file system.
+ */
+export async function containedDirectory(
+	root: string,
+	parts: readonly string[],
+	create: boolean,
+): Promise<string | undefined> {
+	let current = root;
+	for (const part of parts) {
+		current = join(current, part);
+		let info;
+		try {
+			info = await lstat(current);
+		} catch {
+			if (!create) return undefined;
+			try {
+				await mkdir(current);
+			} catch {
+				throw new CliError("WRITE_FAILED", `Could not create ${relative(root, current)}`);
+			}
+			info = await lstat(current);
+		}
+		if (info.isSymbolicLink()) {
+			throw refuse(
+				`${relative(root, current)} is a symbolic link; init writes only into real directories of the project`,
+			);
+		}
+		if (!info.isDirectory()) {
+			throw refuse(`${relative(root, current)} exists and is not a directory`);
+		}
+	}
+	return current;
+}
+
+/** The file-system calls createExclusive makes that a test may replace. */
+export interface WriteOps {
+	readonly link: (from: string, to: string) => Promise<void>;
+	readonly temporaryName: () => string;
+}
+
+const DEFAULT_OPS: WriteOps = { link, temporaryName: () => randomBytes(6).toString("hex") };
+
+/** File systems without hard links (exFAT, FAT, some network mounts) answer link() with these. */
+const NO_LINKS = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP"]);
+
+/** Creates `path` exclusively, records it as ours the moment it exists, then writes and flushes it. */
+async function writeExclusive(path: string, contents: string, owned: string[]): Promise<void> {
+	const handle = await open(path, "wx");
+	owned.push(path);
+	try {
+		await handle.writeFile(contents, "utf8");
+		await handle.sync();
+	} finally {
+		await handle.close();
+	}
+}
+
+/**
+ * Creates the file only when nothing is at that path, never following or replacing anything: the
+ * contents go to a new temporary file in the same directory, are flushed to disk, and are then
+ * hard-linked to the final name, which fails when any entry, even a dangling link, is there. Where
+ * the file system has no hard links, the final name is created exclusively instead. Only files this
+ * call created are ever removed: the temporary file always, and on failure anything it wrote.
+ */
+export async function createExclusive(
+	path: string,
+	contents: string,
+	ops: WriteOps = DEFAULT_OPS,
+): Promise<"created" | "exists"> {
+	const temporary = join(dirname(path), `.${basename(path)}.${ops.temporaryName()}.tmp`);
+	const owned: string[] = [];
+	let result: "created" | "exists" | undefined;
+	try {
+		await writeExclusive(temporary, contents, owned);
+		try {
+			await ops.link(temporary, path);
+			result = "created";
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code ?? "";
+			if (code === "EEXIST") result = "exists";
+			else if (!NO_LINKS.has(code)) throw error;
+		}
+		if (result === undefined) {
+			// No hard links on this file system: create the final name exclusively.
+			try {
+				await writeExclusive(path, contents, owned);
+				result = "created";
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+				result = "exists";
+			}
+		}
+	} catch {
+		// Clean-up is best effort: a failure here must not hide the write failure.
+		await Promise.allSettled(owned.map((file) => rm(file, { force: true })));
+		throw new CliError("WRITE_FAILED", `Could not create ${basename(path)}`);
+	}
+	await Promise.allSettled([rm(temporary, { force: true })]);
+	return result;
+}
+
+type Ask = (question: string) => Promise<string | undefined>;
+
+/** A decided value and where it came from. */
+export interface Choice<T> {
+	readonly value: T;
+	readonly source: Source;
+	readonly evidence?: readonly string[];
+}
+
+const list = (values: readonly string[]) =>
+	values.length === 1
+		? (values[0] as string)
+		: `${values.slice(0, -1).join(", ")} or ${values.at(-1)}`;
+
+function oneOf<T extends string>(
+	args: ReturnType<typeof parseArgs>,
+	name: string,
+	allowed: readonly T[],
+): T | undefined {
+	const value = stringFlag(args, name);
+	if (value === undefined) return undefined;
+	if (!allowed.includes(value as T)) throw usage(`--${name} must be ${list(allowed)}`);
+	return value as T;
+}
+
+/** Asks until the answer is one of the choices; Enter takes the default. */
+async function choose<T extends string>(
+	ask: Ask,
+	question: string,
+	choices: readonly T[],
+	fallback?: T,
+): Promise<T> {
+	const hint = `(${choices.join(", ")})${fallback === undefined ? "" : ` [${fallback}]`}`;
+	for (let attempt = 0; attempt < 3; attempt += 1) {
+		const answer = await ask(`${question} ${hint}: `);
+		if (answer === undefined) break;
+		const value = answer.trim().toLowerCase();
+		if (value === "" && fallback !== undefined) return fallback;
+		const match = choices.find((choice) => choice === value);
+		if (match !== undefined) return match;
+	}
+	throw usage(`No answer for: ${question}`);
+}
+
+/** Yes or no; Enter takes the default and the end of input is no. */
+async function confirm(ask: Ask, question: string, fallback: boolean): Promise<boolean> {
+	const answer = await ask(`${question} ${fallback ? "[Y/n]" : "[y/N]"} `);
+	if (answer === undefined) return false;
+	const value = answer.trim().toLowerCase();
+	return value === "" ? fallback : value === "y" || value === "yes";
+}
+
+function manifestAt(directory: string): Manifest | undefined {
+	try {
+		const value: unknown = JSON.parse(readFileSync(join(directory, "package.json"), "utf8"));
+		return value !== null && typeof value === "object" && !Array.isArray(value)
+			? (value as Manifest)
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+export interface InitChoices {
+	readonly mode: Choice<Mode>;
+	readonly framework: Choice<Framework>;
+	readonly packageManager: Choice<PackageManager>;
+	readonly db?: Choice<Database>;
+	readonly auth?: Choice<AuthProvider>;
+	readonly react?: Choice<boolean>;
+	readonly adapterTests: boolean;
+	readonly notes: readonly string[];
+}
+
+function databaseMissing(detection: StackDetection): string {
+	const { candidates, evidence, orms } = detection.database;
+	if (candidates.length > 1)
+		return `Found drivers for PostgreSQL and SQLite (${evidence.join(", ")}): choose --db postgres or --db sqlite`;
+	if (orms.length > 0)
+		return `Found ${orms.join(", ")}, which works with PostgreSQL and SQLite, so the database is not guessed: choose --db postgres or --db sqlite`;
+	return "No database driver found: choose --db postgres or --db sqlite";
+}
+
+function authMissing(detection: StackDetection): string {
+	const { candidates, evidence } = detection.auth;
+	const options = `choose --auth ${list(AUTH_PROVIDERS)}`;
+	return candidates.length > 1
+		? `Found more than one sign-in provider (${evidence.join(", ")}): ${options}`
+		: `No sign-in provider found: ${options}`;
+}
+
+/**
+ * Every choice the plan rests on: a flag, else what the project shows, else a question when a person
+ * is at a terminal, else the default. A choice with no safe default (the database, the sign-in
+ * provider) is never guessed: without a flag, a detection or an answer it is an error.
+ */
+async function decide(
+	args: ReturnType<typeof parseArgs>,
+	detection: StackDetection,
+	ask: Ask | undefined,
+	install: boolean,
+): Promise<InitChoices> {
+	const notes: string[] = [];
+	// Every value is checked first, so a misspelt flag is reported before anything else.
+	const modeFlag = oneOf(args, "mode", ["core", "sharing"] as const);
+	const frameworkFlag = oneOf(args, "framework", FRAMEWORKS);
+	const managerFlag = oneOf(args, "package-manager", PACKAGE_MANAGERS);
+	const dbFlag = oneOf(args, "db", DATABASES);
+	const authFlag = oneOf(args, "auth", AUTH_PROVIDERS);
+	const sharingFlags = SHARING_FLAGS.filter((flag) => Object.hasOwn(args.flags, flag));
+	if (modeFlag === "core" && sharingFlags.length > 0)
+		throw usage(`--${sharingFlags[0]} is a resource sharing option: use --mode sharing`);
+	let mode: Choice<Mode>;
+	if (modeFlag !== undefined) mode = { value: modeFlag, source: "flag" };
+	else if (sharingFlags.length > 0) mode = { value: "sharing", source: "flag" };
+	else if (ask !== undefined)
+		mode = {
+			value: await choose(
+				ask,
+				"Set up Core only, or Core with resource sharing?",
+				["core", "sharing"] as const,
+				"core",
+			),
+			source: "prompt",
+		};
+	else mode = { value: "core", source: "default" };
+
+	const framework: Choice<Framework> =
+		frameworkFlag === undefined
+			? { value: detection.framework, source: "detected" }
+			: { value: frameworkFlag, source: "flag" };
+
+	const found = detection.packageManager;
+	let packageManager: Choice<PackageManager>;
+	if (managerFlag !== undefined) packageManager = { value: managerFlag, source: "flag" };
+	else if (found.name !== undefined)
+		packageManager = { value: found.name, source: "detected", evidence: found.evidence };
+	else if (found.ambiguous) {
+		const conflict = `Found ${found.evidence.join(" and ")}`;
+		if (ask !== undefined)
+			packageManager = {
+				value: await choose(ask, `${conflict}. Which package manager?`, found.candidates),
+				source: "prompt",
+			};
+		else if (install)
+			throw usage(`${conflict}: choose --package-manager ${list(found.candidates)}`);
+		else {
+			packageManager = { value: found.candidates[0] as PackageManager, source: "default" };
+			notes.push(
+				`${conflict}; the commands use ${packageManager.value}. Pass --package-manager to choose.`,
+			);
+		}
+	} else packageManager = { value: "npm", source: "default" };
+
+	if (mode.value === "core") return { mode, framework, packageManager, adapterTests: false, notes };
+
+	let db: Choice<Database>;
+	if (dbFlag !== undefined) db = { value: dbFlag, source: "flag" };
+	else if (detection.database.value !== undefined)
+		db = {
+			value: detection.database.value,
+			source: "detected",
+			evidence: detection.database.evidence,
+		};
+	else if (ask !== undefined) {
+		const why = databaseMissing(detection).split(":")[0] as string;
+		db = { value: await choose(ask, `${why}. Which database?`, DATABASES), source: "prompt" };
+	} else throw usage(databaseMissing(detection));
+
+	let auth: Choice<AuthProvider>;
+	if (authFlag !== undefined) auth = { value: authFlag, source: "flag" };
+	else if (detection.auth.value !== undefined)
+		auth = { value: detection.auth.value, source: "detected", evidence: detection.auth.evidence };
+	else if (ask !== undefined) {
+		const why = authMissing(detection).split(":")[0] as string;
+		auth = { value: await choose(ask, `${why}. Which sign-in?`, AUTH_PROVIDERS), source: "prompt" };
+	} else throw usage(authMissing(detection));
+
+	let react: Choice<boolean>;
+	if (booleanFlag(args, "react")) react = { value: true, source: "flag" };
+	else if (booleanFlag(args, "no-react")) react = { value: false, source: "flag" };
+	else react = { value: detection.react, source: detection.react ? "detected" : "default" };
+
+	if (auth.value === "better-auth") {
+		notes.push(
+			"Better Auth: Rolebook needs its organization plugin, server-side sessions and Better Auth's own database connection (a pg Pool on PostgreSQL, a bun:sqlite Database on SQLite). ORM adapters such as Prisma and Drizzle are refused at startup.",
+		);
+		if (detection.database.orms.length > 0)
+			notes.push(
+				`Found ${detection.database.orms.join(", ")}: give Better Auth the database connection itself, not an ORM adapter, or Rolebook refuses to start.`,
+			);
+		if (db.value === "sqlite" && packageManager.value !== "bun")
+			notes.push("Better Auth on SQLite runs on Bun: Rolebook shares its bun:sqlite Database.");
+	}
+	if (auth.value === "clerk" || auth.value === "workos") {
+		const name = auth.value === "clerk" ? "Clerk" : "WorkOS";
+		notes.push(
+			`${name}: Sharing reads users and memberships from a local projection that verified webhooks keep current, so revocation lags by the webhook delivery time. Roles map explicitly in identity.ts; membership alone grants nothing.`,
+		);
+	}
+	if (auth.value === "custom")
+		notes.push(
+			"custom: getContext and the identity source start closed. Every Sharing request is refused until you fill them in.",
+		);
+	if (react.value && framework.value === "next")
+		notes.push(
+			'React: rolebook-provider.tsx is a "use client" component. It imports no database driver, server SDK or secret; keep it that way.',
+		);
+	return {
+		mode,
+		framework,
+		packageManager,
+		db,
+		auth,
+		react,
+		adapterTests: booleanFlag(args, "adapter-tests"),
+		notes,
+	};
+}
+
+export type PackageStatus = "add" | "declared" | "not-installed";
+
+export interface PlannedPackage {
+	readonly name: string;
+	readonly range: string;
+	readonly status: PackageStatus;
+}
+
+export type InstallStatus = "not-needed" | "skipped" | "would-run" | "declined" | "ran" | "failed";
+
+async function planPackages(
+	root: string,
+	manifest: Manifest,
+	names: readonly string[],
+): Promise<PlannedPackage[]> {
+	const declared = declaredDependencies(manifest);
+	return Promise.all(
+		names.map(async (name) => {
+			const range = PACKAGE_RANGES[name] as string;
+			if (!Object.hasOwn(declared, name)) return { name, range, status: "add" as const };
+			const installed = (await installedManifest(root, name)) !== undefined;
+			return {
+				name,
+				range: declared[name] as string,
+				status: installed ? ("declared" as const) : ("not-installed" as const),
+			};
+		}),
+	);
+}
+
+const SOURCE_LABEL: Readonly<Record<Source, string>> = {
+	flag: "",
+	detected: " (detected)",
+	prompt: " (chosen)",
+	default: " (default)",
+};
+
+function describe<T>(label: string, choice: Choice<T> | undefined, show: (value: T) => string) {
+	if (choice === undefined) return [];
+	const evidence =
+		choice.evidence !== undefined && choice.evidence.length > 0
+			? ` (detected from ${choice.evidence.join(", ")})`
+			: SOURCE_LABEL[choice.source];
+	return [`${label}: ${show(choice.value)}${evidence}`];
+}
+
+const FILE_LABEL: Readonly<Record<FileStatus, string>> = {
+	created: "created",
+	exists: "exists, left unchanged",
+	"would-create": "would create",
+};
+
+/** The command that runs a scaffolded TypeScript file once, for the migration step. */
+function runScript(manager: PackageManager, path: string): string {
+	return manager === "bun" ? `bun ${path}` : `npx tsx ${path}`;
+}
+
+function sharingSteps(
+	choices: InitChoices,
+	authz: string,
+	files: readonly { readonly path: string; readonly contents: string }[],
+): string[] {
+	const steps: string[] = [];
+	const at = (name: string) => posix.join(authz, name);
+	const secrets = [
+		...new Set(
+			files.flatMap((file) =>
+				[...file.contents.matchAll(/requiredEnv\("(\w+)"\)/g)].map((m) => m[1]),
+			),
+		),
+	];
+	steps.push(`Set these server secrets: ${secrets.join(", ")}`);
+	const auth = choices.auth?.value;
+	const next = choices.framework.value === "next";
+	if (auth === "clerk" || auth === "workos") {
+		const name = auth === "clerk" ? "Clerk" : "WorkOS";
+		steps.push(
+			next
+				? `Point the ${name} webhook for user and organization membership events at /api/webhooks/${auth}`
+				: `Serve handleIdentityWebhook from ${at("identity.ts")} on a webhook route for ${name} user and organization membership events`,
+		);
+	}
+	if (auth === "custom")
+		steps.push(
+			`Fill in getContext in ${at("context.ts")} and identitySource in ${at("sharing-options.ts")} from your sign-in system`,
+		);
+	if (auth === "better-auth" && !next)
+		steps.push(
+			'Mount Better Auth at /api/auth/*: with Hono, app.on(["GET", "POST"], "/api/auth/*", (c) => auth.handler(c.req.raw)); with Express or Fastify, toNodeHandler(auth) from better-auth/node',
+		);
+	if (auth !== "better-auth" && !next)
+		steps.push(
+			choices.framework.value === "hono"
+				? `Mount sharingRoute from ${at("sharing-route.ts")}: app.all("/api/sharing/*", sharingRoute)`
+				: `Mount serveSharing from ${at("sharing-route.ts")} at /api/sharing, as its comment shows`,
+		);
+	if (choices.react?.value === true)
+		steps.push(
+			auth === "better-auth"
+				? `Wrap the pages that share in RolebookProvider from ${at("rolebook-provider.tsx")}`
+				: `Wrap the pages that share in RolebookProvider from ${at("rolebook-provider.tsx")}, passing the scope from the same verified session`,
+		);
+	steps.push(
+		`Create your resource tables, then apply the Rolebook migrations as their own deploy step: ${runScript(choices.packageManager.value, at("migrate.ts"))} (add --print to review the SQL first)`,
+	);
+	if (choices.adapterTests)
+		steps.push(
+			"Scaffold a storage adapter contract test: npx --no rolebook sharing add <resource>",
+		);
+	return steps;
+}
+
+export async function runInit(argv: readonly string[], io: CliIo): Promise<number> {
+	const args = parseArgs(argv, {
+		dir: "string",
+		mode: "string",
+		framework: "string",
+		db: "string",
+		auth: "string",
+		react: "boolean",
+		"no-react": "boolean",
+		"adapter-tests": "boolean",
+		"package-manager": "string",
+		install: "boolean",
+		"no-install": "boolean",
+		yes: "boolean",
+		"dry-run": "boolean",
+		json: "boolean",
+	});
+	noPositionals(args);
+	for (const [flag, opposite] of [
+		["react", "no-react"],
+		["install", "no-install"],
+	] as const)
+		if (booleanFlag(args, flag) && booleanFlag(args, opposite))
+			throw usage(`--${flag} and --${opposite} cannot be used together`);
+	const dir = resolve(io.cwd, stringFlag(args, "dir") ?? ".");
+	const manifest = await readManifest(join(dir, "package.json"));
+	if (manifest === undefined) {
+		throw new CliError(
+			"NO_PROJECT",
+			`No package.json in ${dir}. Run npx @rolebook/cli init inside your project`,
+		);
+	}
+	const json = booleanFlag(args, "json");
+	const dryRun = booleanFlag(args, "dry-run");
+	// --json and --yes ask nothing: the plan is decided by the flags and the project alone.
+	const ask = json || booleanFlag(args, "yes") ? undefined : io.ask;
+	const root = await realpath(dir);
+	const detection = detectStack(root, manifest, manifestAt);
+	const choices = await decide(args, detection, ask, booleanFlag(args, "install"));
+	const recipe: RecipeChoices = {
+		mode: choices.mode.value,
+		framework: choices.framework.value,
+		packageManager: choices.packageManager.value,
+		...(choices.db === undefined ? {} : { db: choices.db.value }),
+		...(choices.auth === undefined ? {} : { auth: choices.auth.value }),
+		...(choices.react === undefined ? {} : { react: choices.react.value }),
+		adapterTests: choices.adapterTests,
+	};
+
+	const authzParts = existsSync(join(root, "src")) ? ["src", "authz"] : ["lib", "authz"];
+	const authz = authzParts.join("/");
+	const app = existsSync(join(root, "src", "app"))
+		? "src/app"
+		: existsSync(join(root, "app")) || authzParts[0] === "lib"
+			? "app"
+			: "src/app";
+	const scaffold = recipeFiles(recipe, { authz, app });
+
+	// Every directory on the way must be a real directory of the project, even in a dry run.
+	const files: { path: string; status: FileStatus }[] = [];
+	for (const file of scaffold) {
+		const parts = file.path.split("/");
+		const parent = await containedDirectory(root, parts.slice(0, -1), false);
+		const present =
+			parent !== undefined &&
+			(await lstat(join(parent, parts.at(-1) as string)).then(
+				() => true,
+				() => false,
+			));
+		files.push({ path: file.path, status: present ? "exists" : "would-create" });
+	}
+	const conflicts = files.filter((file) => file.status === "exists").map((file) => file.path);
+
+	const packages = recipePackages(recipe);
+	const dependencies = await planPackages(root, manifest, packages.dependencies);
+	const devDependencies = await planPackages(root, manifest, packages.devDependencies);
+	const spec = (pkg: PlannedPackage) => `${pkg.name}@${pkg.range}`;
+	const commands: InstallCommand[] = installCommands(
+		choices.packageManager.value,
+		dependencies.filter((pkg) => pkg.status === "add").map(spec),
+		devDependencies.filter((pkg) => pkg.status === "add").map(spec),
+		[...dependencies, ...devDependencies].some((pkg) => pkg.status === "not-installed"),
+	);
+
+	const print = (lines: readonly string[]) => {
+		if (!json) io.stdout(`${lines.map(safeText).join("\n")}\n`);
+	};
+	const showPackage = (dev: boolean) => (pkg: PlannedPackage) =>
+		`  ${spec(pkg)}${dev ? " (dev)" : ""}  ${{ add: "add", declared: "declared", "not-installed": "declared, not installed" }[pkg.status]}`;
+	print([
+		...describe("Mode", choices.mode, (value) => value),
+		...describe("Framework", choices.framework, (value) => value),
+		...describe("Package manager", choices.packageManager, (value) => value),
+		...describe("Database", choices.db, (value) => value),
+		...describe("Sign-in", choices.auth, (value) => value),
+		...describe("React", choices.react, (value) => (value ? "yes" : "no")),
+		"Packages:",
+		...dependencies.map(showPackage(false)),
+		...devDependencies.map(showPackage(true)),
+		...(commands.length === 0
+			? []
+			: [
+					`Install commands (in ${root}):`,
+					...commands.map((command) => `  ${displayCommand(command)}`),
+				]),
+		...(choices.notes.length === 0 ? [] : ["Notes:", ...choices.notes.map((note) => `  ${note}`)]),
+	]);
+
+	let write = !dryRun;
+	if (write && ask !== undefined && files.some((file) => file.status === "would-create")) {
+		print(["Files:", ...files.map((file) => `  ${file.path}  ${FILE_LABEL[file.status]}`)]);
+		write = await confirm(ask, "Write these files?", true);
+		if (!write) {
+			print(["Nothing was written."]);
+			return EXIT.negative;
+		}
+	}
+	if (write) {
+		for (const [index, file] of scaffold.entries()) {
+			const entry = files[index] as { path: string; status: FileStatus };
+			if (entry.status === "exists") continue;
+			const parts = file.path.split("/");
+			const parent = (await containedDirectory(root, parts.slice(0, -1), true)) as string;
+			entry.status = await createExclusive(join(parent, parts.at(-1) as string), file.contents);
+		}
+	}
+
+	let install: InstallStatus;
+	let failed: string | undefined;
+	if (commands.length === 0) install = "not-needed";
+	else if (booleanFlag(args, "no-install")) install = "skipped";
+	else if (dryRun) install = booleanFlag(args, "install") ? "would-run" : "skipped";
+	else if (booleanFlag(args, "install")) install = "ran";
+	else if (ask !== undefined)
+		install = (await confirm(ask, "Run the install commands now?", false)) ? "ran" : "declined";
+	else install = "skipped";
+	if (install === "ran") {
+		if (io.exec === undefined)
+			throw new CliError("INSTALL_UNAVAILABLE", "This environment cannot run a package manager");
+		for (const command of commands) {
+			const status = await io.exec(command.command, command.args, {
+				cwd: root,
+				stdoutToStderr: json,
+			});
+			if (status !== 0) {
+				install = "failed";
+				failed = `${displayCommand(command)} exited with ${status}`;
+				break;
+			}
+		}
+	}
+
+	const policyPath = posix.join(authz, "policy.ts");
+	const nextSteps: string[] = [];
+	// A declared but missing dependency still needs the warning: installing it would fetch from npm.
+	if (
+		!Object.hasOwn(declaredDependencies(manifest), CORE_PACKAGE) ||
+		(await installedManifest(root, CORE_PACKAGE)) === undefined
+	)
+		nextSteps.push(NOT_PUBLISHED);
+	if (choices.mode.value === "core") {
+		nextSteps.push(`Rename the resources and roles in ${policyPath} to your model`);
+		const wiring = files.find((file) => file.path !== policyPath);
+		if (wiring !== undefined)
+			nextSteps.push(`Fill in getBinding in ${wiring.path} from your session`);
+	} else
+		nextSteps.push(
+			`Rename the resources and roles in ${policyPath} and ${posix.join(authz, "resources.ts")} to your model`,
+		);
+	if (install !== "ran" && install !== "not-needed")
+		nextSteps.push(
+			`Install the packages: ${commands.map(displayCommand).join(" && ")} (or run init again with --install)`,
+		);
+	if (choices.mode.value === "sharing") nextSteps.push(...sharingSteps(choices, authz, scaffold));
+	nextSteps.push(`Check the setup: npx --no rolebook doctor --policy ${policyPath}`);
+
+	const choice = <T>(value: Choice<T> | undefined) =>
+		value === undefined
+			? undefined
+			: {
+					value: value.value,
+					source: value.source,
+					...(value.evidence === undefined ? {} : { evidence: value.evidence }),
+				};
+	emit(
+		io,
+		json,
+		{
+			mode: choices.mode.value,
+			framework: choices.framework.value,
+			dryRun,
+			projectDir: root,
+			workspaceRoot: detection.packageManager.root,
+			choices: {
+				mode: choice(choices.mode),
+				framework: choice(choices.framework),
+				packageManager: choice(choices.packageManager),
+				...(choices.db === undefined ? {} : { db: choice(choices.db) }),
+				...(choices.auth === undefined ? {} : { auth: choice(choices.auth) }),
+				...(choices.react === undefined ? {} : { react: choice(choices.react) }),
+				adapterTests: choices.adapterTests,
+			},
+			dependencies,
+			devDependencies,
+			install: {
+				status: install,
+				commands: commands.map((command) => ({
+					command: command.command,
+					args: command.args,
+					display: displayCommand(command),
+				})),
+				...(failed === undefined ? {} : { error: failed }),
+			},
+			files,
+			conflicts,
+			notes: choices.notes,
+			nextSteps,
+		},
+		() => [
+			"Files:",
+			...files.map((file) => `  ${file.path}  ${FILE_LABEL[file.status]}`),
+			...(dryRun ? ["Dry run: nothing was written."] : []),
+			...{
+				"not-needed": [],
+				skipped: [],
+				"would-run": ["Dry run: the install commands were not run."],
+				declined: [],
+				ran: ["Installed the packages."],
+				failed: [`Install failed: ${failed}. Run init again to retry; it skips what is done.`],
+			}[install],
+			"Next:",
+			...nextSteps.map((step) => `  ${step}`),
+		],
+	);
+	return install === "failed" ? EXIT.error : EXIT.ok;
+}

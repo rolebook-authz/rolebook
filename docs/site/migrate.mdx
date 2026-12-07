@@ -1,0 +1,532 @@
+---
+title: Migrating from role tables
+description: "@rolebook/migrate: a strict role-table import planner, plan diffs, rollback, and a read-only shadow comparison."
+---
+
+`@rolebook/migrate` plans a move to Rolebook without changing what your application enforces. It plans Rolebook
+assignments from an existing application role table against your policy, diffs plans so an import can be applied
+idempotently and rolled back, and compares Rolebook's decisions with your legacy system's in shadow. Every export
+is pure: nothing reads files, opens a connection, writes to a store, or switches enforcement. Unsupported input is
+refused with a precise reason, never approximated. Its only package dependency is the Rolebook peer.
+
+Applying a plan is your application's code, because only it owns the store and its transactions. The
+[tested SQLite recipe](https://github.com/rolebook-authz/rolebook/tree/main/packages/migrate/examples) in the
+package's examples shows one way: it applies a plan atomically and rolls assignments back, and it refuses
+stale revisions, receipt drift, and a policy replacement that would invalidate unrelated assignments.
+
+A typical migration has four steps, and enforcement changes only in the last one:
+
+1. **Check.** Run the planner on your role table against your Rolebook policy. Fix or scope out every issue it
+   reports; nothing is approximated.
+2. **Plan and review.** Read the planned assignments, and diff the plan against the previous one to see exactly
+   what an import would add or remove.
+3. **Shadow.** Keep enforcing with your legacy system, evaluate the same requests with Rolebook, and compare the
+   two decisions. Investigate every disagreement.
+4. **Apply and switch.** Apply the plan in your own transaction, then move enforcement to Rolebook in your
+   application.
+
+```ts
+import { planRoleTableImport } from "@rolebook/migrate";
+import { createAuthorizer, definePolicy, trustedResource } from "@rolebook/core";
+
+const policy = definePolicy({
+  resources: { document: { actions: ["read", "write"] } },
+  roles: {
+    reader: { scope: "document", rules: [{ effect: "allow", permission: "document:read" }] },
+    writer: { scope: "document", rules: [{ effect: "allow", permission: "document:write" }] },
+  },
+});
+
+const result = planRoleTableImport({
+  policy,
+  importId: "roles-2026-11",
+  rows: [
+    {
+      subject: { type: "user", id: "alice" },
+      role: "reader",
+      resource: { type: "document", id: "1" },
+    },
+    {
+      subject: { type: "user", id: "alice" },
+      role: "writer",
+      resource: { type: "document", id: "2" },
+    },
+  ],
+});
+if (!result.ok) throw new Error(result.issues.map((issue) => issue.code).join(", "));
+
+const decision = createAuthorizer(result.plan.policy).check({
+  subject: { type: "user", id: "alice" },
+  assignments: result.plan.assignments.map((record) => record.assignment),
+  permission: "document:read",
+  resource: trustedResource({ type: "document", id: "1" }),
+});
+```
+
+## Role tables
+
+`planRoleTableImport` turns your existing `{ subject, role, resource }` rows into direct memberships on exactly
+those resources (`appliesTo: "self"`), under a policy you already have. Each row is validated with the engine's
+own assignment validation and against the policy. A role whose rules, inherited ones included, reach another
+resource type is refused (`ROW_NOT_SELF_ONLY`) rather than imported in part. Any rejected row refuses the whole
+import with its 1-based row number (`ROW_REJECTED`). Issues never carry source text.
+
+Capacity is checked before anything is finalized: at most 256 distinct assignments per subject
+(`ASSIGNMENT_LIMIT`), and at most `MAX_PLANNED_ASSIGNMENTS` (100,000) rows in a plan (`TOO_LARGE`). The 100,000
+limit is a protective starting limit, not a performance guarantee; raising it requires memory and timing
+measurements. The plan is all or nothing and deterministic, with a `sourceDigest`, a content-derived
+`policyDigest`, and a `recordId` per assignment.
+
+## Applying, rolling back, and cutting over
+
+The package writes nothing. Apply the plan's policy and assignments together, in one transaction of your own
+store. `diffImportPlans(applied, next)` returns the records to create and remove and whether the policy
+changed, with both policy digests, so a widened role with unchanged assignments is never reported as unchanged.
+`rollbackOfImportPlan(applied)` lists every record the import owns; it does not restore an earlier policy.
+
+`createShadowComparison` takes a run id and evaluates each request with the real engine. Each comparison carries
+an envelope: either your attestation that both systems decided over the same facts at the same logical time,
+named by opaque snapshot identities, or a reason the request is not comparable. Requests without a valid
+attestation, or with mismatched identities, are counted by reason and excluded from the comparison. Only
+`ALLOWED`, `NOT_GRANTED` and `EXPLICIT_DENY` are compared; any other engine code is an error, split by the
+legacy outcome. Only redacted references and permissions of mismatches are kept. `assessCutover` checks that
+every false allow is acknowledged by run, policy digest and sample, that false denies (with errors where the
+legacy system allowed) are within your budget, and that every mismatch bucket has a disposition. Every counter
+and every sum of counters must be an exact safe integer, or the evidence is malformed; a comparison stops
+counting at `Number.MAX_SAFE_INTEGER` calls and its report is then marked `saturated` and never ready. It is a
+report: cutover stays your decision.
+
+The package hashes with `node:crypto`, so it runs on Node 24 or later and Bun.
+
+## API
+
+### `ImportIssue`
+
+```ts api="@rolebook/migrate"
+interface ImportIssue {
+  readonly code: ImportIssueCode;
+  readonly line?: number;
+}
+```
+
+### `ImportIssueCode`
+
+```ts api="@rolebook/migrate"
+type ImportIssueCode = "TOO_LARGE" | "POLICY_REJECTED" | "ASSIGNMENT_LIMIT" | "NAME_COLLISION" | "ROW_REJECTED" | "ROW_NOT_SELF_ONLY";
+```
+
+### `diffImportPlans`
+
+```ts api="@rolebook/migrate"
+function diffImportPlans(applied: ImportPlan | undefined, next: ImportPlan): {
+  readonly create: readonly PlannedAssignment[];
+  readonly remove: readonly PlannedAssignment[];
+  readonly unchanged: number;
+  readonly policyChanged: boolean;
+  readonly fromPolicyDigest?: string;
+  readonly toPolicyDigest: string;
+};
+```
+
+### `ImportPlan`
+
+```ts api="@rolebook/migrate"
+interface ImportPlan {
+  readonly version: 1;
+  readonly importId: string;
+  readonly sourceDigest: string;
+  readonly policyDigest: string;
+  readonly policy: RolebookPolicy;
+  readonly assignments: readonly PlannedAssignment[];
+}
+```
+
+### `ImportPlanResult`
+
+```ts api="@rolebook/migrate"
+type ImportPlanResult = {
+  readonly ok: true;
+  readonly plan: ImportPlan;
+} | {
+  readonly ok: false;
+  readonly issues: readonly ImportIssue[];
+  readonly truncated: boolean;
+};
+```
+
+### `MAX_PLANNED_ASSIGNMENTS`
+
+```ts api="@rolebook/migrate"
+const MAX_PLANNED_ASSIGNMENTS = 100000;
+```
+
+### `PlannedAssignment`
+
+```ts api="@rolebook/migrate"
+interface PlannedAssignment {
+  readonly recordId: string;
+  readonly assignment: RoleAssignment;
+}
+```
+
+### `planRoleTableImport`
+
+```ts api="@rolebook/migrate"
+function planRoleTableImport(input: {
+  readonly policy: RolebookPolicy;
+  readonly importId: string;
+  readonly rows: readonly {
+    readonly subject: ResourceRef;
+    readonly role: string;
+    readonly resource: ResourceRef;
+  }[];
+}): ImportPlanResult;
+```
+
+### `rollbackOfImportPlan`
+
+```ts api="@rolebook/migrate"
+function rollbackOfImportPlan(applied: ImportPlan): {
+  readonly remove: readonly PlannedAssignment[];
+};
+```
+
+### `assessCutover`
+
+```ts api="@rolebook/migrate"
+function assessCutover(input: {
+  readonly report: ShadowReport;
+  readonly explainedFalseAllows: readonly FalseAllowAcknowledgment[];
+  readonly falseDenyBudget: number;
+  readonly dispositions: Partial<Record<"false_allow" | "false_deny" | "noncomparable" | "rolebook_error_legacy_allow" | "rolebook_error_legacy_deny", string>>;
+}): {
+  readonly ready: boolean;
+  readonly blockers: readonly string[];
+};
+```
+
+### `createShadowComparison`
+
+```ts api="@rolebook/migrate"
+function createShadowComparison(options: {
+  readonly policy: RolebookPolicy;
+  readonly maxSamples: number;
+  readonly runId: string;
+}): ShadowComparison;
+```
+
+### `FalseAllowAcknowledgment`
+
+```ts api="@rolebook/migrate"
+interface FalseAllowAcknowledgment {
+  readonly runId: string;
+  readonly policyDigest: string;
+  readonly sampleId: number;
+}
+```
+
+### `ShadowBucket`
+
+```ts api="@rolebook/migrate"
+type ShadowBucket = "match_allow" | "match_deny" | "false_allow" | "false_deny" | "rolebook_error_legacy_allow" | "rolebook_error_legacy_deny" | "noncomparable";
+```
+
+### `ShadowComparability`
+
+```ts api="@rolebook/migrate"
+type ShadowComparability = {
+  readonly kind: "attested";
+  readonly rolebookSnapshot: string;
+  readonly legacySnapshot: string;
+  readonly rolebookTime: string;
+  readonly legacyTime: string;
+} | {
+  readonly kind: "noncomparable";
+  readonly reason: ShadowDeclaredReason;
+};
+```
+
+### `ShadowComparison`
+
+```ts api="@rolebook/migrate"
+interface ShadowComparison {
+  compare(input: {
+    readonly request: AuthorizationRequest;
+    readonly legacy: "allow" | "deny" | "unknown";
+    readonly comparability: ShadowComparability;
+  }): void;
+  report(): ShadowReport;
+}
+```
+
+### `ShadowDeclaredReason`
+
+```ts api="@rolebook/migrate"
+type ShadowDeclaredReason = "missing_input" | "stale_snapshot" | "unsupported_semantics" | "nonreplayable_facts" | "unknown_legacy_result";
+```
+
+### `ShadowNoncomparableReason`
+
+```ts api="@rolebook/migrate"
+type ShadowNoncomparableReason = ShadowDeclaredReason | "snapshot_mismatch" | "time_mismatch" | "invalid_provenance" | "invalid_legacy_result";
+```
+
+### `ShadowReport`
+
+```ts api="@rolebook/migrate"
+interface ShadowReport {
+  readonly runId: string;
+  readonly policyDigest: string;
+  readonly counts: Readonly<Record<ShadowBucket, number>>;
+  readonly noncomparable: Readonly<Record<ShadowNoncomparableReason, number>>;
+  readonly compared: number;
+  readonly dropped: Readonly<Record<ShadowBucket, number>>;
+  readonly samples: readonly ShadowSample[];
+  readonly saturated: boolean;
+}
+```
+
+### `ShadowSample`
+
+```ts api="@rolebook/migrate"
+interface ShadowSample {
+  readonly sampleId: number;
+  readonly bucket: ShadowBucket;
+  readonly subject: ResourceRef | null;
+  readonly permission: string | null;
+  readonly resource: ResourceRef | null;
+}
+```
+
+## Importing into the Sharing schema
+
+Run imports inside the configured Sharing process so its storage claims are active and the writer
+refuses inheriting and governed resource types. Pass `plan.manifest.importId` for every chunk.
+The writer binds each chunk index to its reviewed plan and content under that operator and tenant.
+
+Use `planSharingImport(source)` for a single tenant and flat resource type. Supply the complete
+effective Core policy and its `policyDigestOf(policy)`, the live configuration generation and digest,
+custom-role revisions, restore epoch, current incarnations, prior memberships and every unrelated
+assignment using an affected policy. Expand assignment rules and applicability for the resource
+before review. Inheriting resources use the hierarchy adoption workflow. Governed types require
+a separate migration.
+
+Supply an explicit eligible owner for each resource, including resources with no members.
+Each legacy role maps to a member label and a complete reviewed set of allow and deny rules.
+The planner checks inherited rules, conditions, fields and expiry. It refuses overlapping owner
+and member rows. Equivalent labels collapse to the lexicographically first label. A group that
+carries a deny requires `acknowledgeGroupDenies: true`. Supply canonical UTC timestamps with
+millisecond precision. A missing or null expiry requires `missingExpiry: "permanent"`.
+
+A successful result carries one resource per chunk. Store its plan digest in trusted approval
+storage. Compare the planned assignments with the legacy system using `createShadowComparison`
+and an independently reviewed allow and deny matrix. Use `assessCutover` and sample-specific
+`FalseAllowAcknowledgment` records to approve differences. The application controls the switch
+to enforcement. A refused plan returns a redacted issue code.
+
+Apply each chunk with the PostgreSQL or SQLite writer and save its commit receipt. For rollback,
+read the live resource revision, incarnation, restore epoch, time and expanded unrelated assignments
+in one snapshot. Pass these and the original plan, chunk index and receipt to
+`planSharingImportRollback(review)`. Review its list of permissions that could become allowed.
+The preview conservatively treats group populations, conditions and fields as potentially overlapping.
+Record the rollback digest separately and acknowledge that exact digest when the preview lists a risk.
+
+### `policyDigestOf`
+
+```ts api="@rolebook/migrate"
+function policyDigestOf(policy: RolebookPolicy): string;
+```
+
+### `planSharingImport`
+
+```ts api="@rolebook/migrate"
+function planSharingImport(raw: SharingImportSource): Review<SharingImportPlan>;
+```
+
+### `planSharingImportRollback`
+
+```ts api="@rolebook/migrate"
+function planSharingImportRollback(raw: SharingRollbackReview): Review<SharingImportRollbackPlan>;
+```
+
+### `Review`
+
+```ts api="@rolebook/migrate"
+type Review<T> = {
+    readonly ok: true;
+    readonly plan: T;
+} | {
+    readonly ok: false;
+    readonly issues: readonly {
+        readonly code: Code;
+    }[];
+    readonly truncated: false;
+};
+```
+
+### `Code`
+
+```ts api="@rolebook/migrate"
+type Code = "INVALID_INPUT" | "ASSIGNMENT_LIMIT" | "OWNER_REJECTED" | "ROLE_REDESIGN_REQUIRED" | "EXPIRY_REJECTED" | "USE_HIERARCHY_ADOPTION" | "GOVERNED_TYPE" | "CONFLICT";
+```
+
+### `SharingImportAssignment`
+
+```ts api="@rolebook/migrate"
+interface SharingImportAssignment {
+  readonly resourceId: string;
+  readonly subject: ResourceRef;
+  readonly rules: readonly PolicyRule[];
+  readonly expiresAt: string | null;
+}
+```
+
+### `SharingImportTarget`
+
+```ts api="@rolebook/migrate"
+interface SharingImportTarget {
+  readonly tenantId: string;
+  readonly resourceType: string;
+  readonly policy: RolebookPolicy;
+  readonly policyVersion: string;
+  readonly expectedPolicy?: {
+    readonly generation: string;
+    readonly tenantRolesRevision: string;
+  };
+  readonly policyDigest: string;
+  readonly configurationGeneration: string;
+  readonly configurationDigest: string;
+  readonly customRoleRevisions: Readonly<Record<string, string>>;
+  readonly restoreEpoch: string;
+  readonly memberRoles: Readonly<Record<string, string>>;
+  readonly ownershipRole: string;
+  readonly groupSubjectTypes: readonly string[];
+  readonly inheritingTypes: readonly string[];
+  readonly governedTypes: readonly string[];
+  readonly incarnations: Readonly<Record<string, string>>;
+  readonly priorMemberships: readonly SharingImportAssignment[];
+  readonly unrelatedAssignments: readonly SharingImportAssignment[];
+}
+```
+
+### `SharingImportSource`
+
+```ts api="@rolebook/migrate"
+interface SharingImportSource {
+  readonly importId: string;
+  readonly target: SharingImportTarget;
+  readonly owners: readonly {
+    readonly tenantId: string;
+    readonly resourceId: string;
+    readonly owner: ResourceRef;
+    readonly eligible: boolean;
+  }[];
+  readonly rows: readonly {
+    readonly tenantId: string;
+    readonly resourceId: string;
+    readonly subject: ResourceRef;
+    readonly role: string;
+    readonly expiresAt?: string | null;
+  }[];
+  readonly roleMap: Readonly<Record<string, {
+    readonly label: string;
+    readonly rules: readonly PolicyRule[];
+  }>>;
+  readonly missingExpiry?: "permanent";
+  readonly acknowledgeGroupDenies?: boolean;
+}
+```
+
+### `SharingImportMember`
+
+```ts api="@rolebook/migrate"
+interface SharingImportMember {
+  readonly subject: ResourceRef;
+  readonly label: string;
+  readonly expiresAt: string | null;
+  readonly denies: readonly string[];
+}
+```
+
+### `SharingImportResource`
+
+```ts api="@rolebook/migrate"
+interface SharingImportResource {
+  readonly resourceId: string;
+  readonly owner: ResourceRef;
+  readonly ownerDenies: readonly string[];
+  readonly members: readonly SharingImportMember[];
+}
+```
+
+### `SharingImportPlan`
+
+```ts api="@rolebook/migrate"
+interface SharingImportPlan {
+  readonly manifest: {
+    readonly version: 1;
+    readonly tenantId: string;
+    readonly resourceType: string;
+    readonly importId: string;
+    readonly restoreEpoch: string;
+    readonly sourceDigest: string;
+    readonly targetDigest: string;
+    readonly configurationDigest: string;
+    readonly assignmentsDigest: string;
+    readonly ownershipRole: string;
+    readonly acknowledgeGroupDenies: boolean;
+    readonly groupSubjectTypes: readonly string[];
+    readonly chunks: readonly string[];
+  };
+  readonly planDigest: string;
+  readonly chunks: readonly {
+    readonly chunkDigest: string;
+    readonly body: SharingImportResource;
+  }[];
+}
+```
+
+### `SharingImportCommit`
+
+```ts api="@rolebook/migrate"
+interface SharingImportCommit {
+  readonly planDigest: string;
+  readonly chunkDigest: string;
+  readonly incarnation: string;
+  readonly revision: string;
+  readonly appliedAt: string;
+}
+```
+
+### `SharingRollbackReview`
+
+```ts api="@rolebook/migrate"
+interface SharingRollbackReview {
+  readonly plan: SharingImportPlan;
+  readonly chunkIndex: number;
+  readonly commit: SharingImportCommit;
+  readonly incarnation: string | null;
+  readonly revision: string;
+  readonly restoreEpoch: string;
+  readonly unrelatedAssignments: readonly SharingImportAssignment[];
+  readonly reviewedAt: string;
+}
+```
+
+### `SharingImportRollbackPlan`
+
+```ts api="@rolebook/migrate"
+interface SharingImportRollbackPlan {
+  readonly body: {
+    readonly commit: SharingImportCommit;
+    readonly resourceId: string;
+    readonly owner: ResourceRef;
+    readonly members: readonly SharingImportMember[];
+    readonly reviewedAt: string;
+    readonly restoreEpoch: string;
+    readonly assignmentsDigest: string;
+    readonly denyLifting: readonly string[];
+  };
+  readonly rollbackDigest: string;
+}
+```

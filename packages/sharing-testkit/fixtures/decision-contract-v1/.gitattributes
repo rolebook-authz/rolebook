@@ -1,0 +1,2 @@
+# Exact input bytes (ROLEBOOK-72): never convert line endings or diff as text.
+*.wire binary

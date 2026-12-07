@@ -1,0 +1,201 @@
+import { createSharingClient, type SharingClient, SharingHttpError } from "@rolebook/client";
+import type { SharingResourceConfigurations } from "@rolebook/sharing";
+
+/** The actor, organization and policy label the server derived from the authoritative session. */
+export interface ServerScope {
+	readonly actor: string;
+	readonly tenant: string;
+	readonly policy: string;
+}
+
+/** One `GET /rolebook/scope` answer, strictly classified. */
+export type ScopeRead =
+	| { readonly kind: "ready"; readonly scope: ServerScope; readonly sharingBase: string }
+	| { readonly kind: "no_active_organization" }
+	| { readonly kind: "signed_out" }
+	| { readonly kind: "unavailable"; readonly code: string };
+
+/** The Sharing client the kit uses: the existing POST client, bound to one server scope. */
+export type RolebookSharingClient = SharingClient<SharingResourceConfigurations>;
+
+export interface RolebookActions {
+	/** Read the session scope through Better Auth's configured `$fetch` (never ambient `fetch`). */
+	fetchScope(signal?: AbortSignal): Promise<ScopeRead>;
+	/**
+	 * The existing `@rolebook/client` POST client for one server scope. It sends cookies and only
+	 * the `x-rolebook-actor` / `x-rolebook-tenant` refusal headers. A 401 calls
+	 * `onUnauthenticated()` and is rethrown unchanged.
+	 */
+	sharingClientFor(
+		server: ServerScope,
+		sharingBase: string,
+		onUnauthenticated: () => void,
+	): RolebookSharingClient;
+	/** Receive this client's local session/organization changes; returns an unregister function. */
+	register(controller: { localChange(): void }): () => void;
+}
+
+/** The `$fetch` Better Auth passes to `getActions`, as far as this module uses it. */
+export type BetterAuthFetch = (
+	path: string,
+	options: {
+		readonly method: "GET";
+		readonly signal: AbortSignal;
+		readonly throw: false;
+		readonly headers: Record<string, string>;
+		readonly onRequest: (context: { readonly url: URL | string }) => void;
+	},
+) => Promise<{ readonly data: unknown; readonly error: unknown }>;
+
+export const SCOPE_TIMEOUT_MS = 10_000;
+const CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
+const SCOPE_PATH = "/rolebook/scope";
+
+function exactKeys(value: unknown, keys: readonly string[]): value is Record<string, unknown> {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+	if (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null)
+		return false;
+	const own = Object.keys(value);
+	return own.length === keys.length && keys.every((key) => Object.hasOwn(value, key));
+}
+
+function label(value: unknown, max: number): value is string {
+	return typeof value === "string" && value.length >= 1 && value.length <= max;
+}
+
+/** Strictly decode a scope body; anything else is `undefined`. */
+export function decodeScope(
+	body: unknown,
+):
+	| { readonly kind: "ready"; readonly scope: ServerScope }
+	| { readonly kind: "no_active_organization" }
+	| undefined {
+	if (exactKeys(body, ["status"]) && body.status === "no_active_organization")
+		return { kind: "no_active_organization" };
+	if (!exactKeys(body, ["status", "scope"]) || body.status !== "ready") return undefined;
+	const scope = body.scope;
+	if (!exactKeys(scope, ["actor", "tenant", "policy"])) return undefined;
+	if (!label(scope.actor, 128) || !label(scope.tenant, 128) || !label(scope.policy, 512))
+		return undefined;
+	return {
+		kind: "ready",
+		scope: Object.freeze({ actor: scope.actor, tenant: scope.tenant, policy: scope.policy }),
+	};
+}
+
+function errorDetails(error: unknown): {
+	readonly status: number | undefined;
+	readonly code: string | undefined;
+} {
+	if (typeof error !== "object" || error === null) return { status: undefined, code: undefined };
+	const record = error as {
+		readonly status?: unknown;
+		readonly error?: unknown;
+		readonly code?: unknown;
+	};
+	const status = typeof record.status === "number" ? record.status : undefined;
+	const nested =
+		typeof record.error === "object" && record.error !== null
+			? (record.error as { readonly code?: unknown }).code
+			: undefined;
+	const code =
+		typeof nested === "string" ? nested : typeof record.code === "string" ? record.code : undefined;
+	return { status, code };
+}
+
+/** The Sharing base URL from the resolved scope URL: the same origin and path prefix. */
+function sharingBaseFrom(resolved: string | undefined): string | undefined {
+	if (resolved === undefined) return undefined;
+	let url: URL;
+	try {
+		url = new URL(resolved);
+	} catch {
+		return undefined;
+	}
+	if (!url.pathname.endsWith(SCOPE_PATH)) return undefined;
+	return `${url.origin}${url.pathname.slice(0, -"/scope".length)}`;
+}
+
+export async function fetchScope(
+	$fetch: BetterAuthFetch,
+	signal?: AbortSignal,
+	timeoutMs = SCOPE_TIMEOUT_MS,
+): Promise<ScopeRead> {
+	const controller = new AbortController();
+	const onAbort = () => controller.abort(signal?.reason);
+	if (signal?.aborted) controller.abort(signal.reason);
+	else signal?.addEventListener("abort", onAbort, { once: true });
+	const timer = setTimeout(() => controller.abort(new Error("scope read timed out")), timeoutMs);
+	let resolved: string | undefined;
+	try {
+		const result = await $fetch(SCOPE_PATH, {
+			method: "GET",
+			signal: controller.signal,
+			throw: false,
+			headers: { accept: "application/json" },
+			onRequest: (context) => {
+				resolved = String(context.url);
+			},
+		});
+		if (result.error !== null && result.error !== undefined) {
+			const { status, code } = errorDetails(result.error);
+			if (status === 401 && code === "UNAUTHENTICATED") return { kind: "signed_out" };
+			if (code !== undefined && CODE.test(code)) return { kind: "unavailable", code };
+			return { kind: "unavailable", code: status === undefined ? "NETWORK" : `HTTP_${status}` };
+		}
+		const decoded = decodeScope(result.data);
+		if (decoded === undefined) return { kind: "unavailable", code: "UNEXPECTED_RESPONSE" };
+		if (decoded.kind === "no_active_organization") return decoded;
+		const sharingBase = sharingBaseFrom(resolved);
+		if (sharingBase === undefined) return { kind: "unavailable", code: "UNEXPECTED_RESPONSE" };
+		return { kind: "ready", scope: decoded.scope, sharingBase };
+	} catch {
+		return { kind: "unavailable", code: "NETWORK" };
+	} finally {
+		clearTimeout(timer);
+		signal?.removeEventListener("abort", onAbort);
+	}
+}
+
+const METHODS = [
+	"authorize",
+	"permissions",
+	"describeAccess",
+	"listAccessible",
+	"auditHistory",
+	"execute",
+	"explain",
+] as const;
+
+export function sharingClientFor(
+	server: ServerScope,
+	sharingBase: string,
+	onUnauthenticated: () => void,
+	customFetch?: (input: string, init: RequestInit) => Promise<Response>,
+): RolebookSharingClient {
+	const inner = createSharingClient<SharingResourceConfigurations>({
+		baseUrl: sharingBase,
+		credentials: "include",
+		...(customFetch === undefined ? {} : { fetch: customFetch }),
+		headers: { "x-rolebook-actor": server.actor, "x-rolebook-tenant": server.tenant },
+	});
+	const wrapped: Record<string, unknown> = {};
+	for (const method of METHODS) {
+		const call = inner[method] as (input: unknown) => Promise<unknown>;
+		wrapped[method] = async (input: unknown) => {
+			try {
+				return await call(input);
+			} catch (error) {
+				if (error instanceof SharingHttpError && error.status === 401) {
+					try {
+						onUnauthenticated();
+					} catch {
+						// A listener's failure never replaces the original error.
+					}
+				}
+				throw error;
+			}
+		};
+	}
+	return Object.freeze(wrapped) as unknown as RolebookSharingClient;
+}

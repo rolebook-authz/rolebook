@@ -1,0 +1,143 @@
+# @rolebook/migrate
+
+Strict, read-only migration planning for Rolebook: an import planner for application role tables,
+plan diffs for idempotent apply and rollback, and a shadow comparison that reports cutover
+readiness. Every export is a pure function or an in-memory object. Nothing here reads files, opens
+connections, writes to a store, or changes what any application enforces.
+
+```ts
+import { planRoleTableImport } from "@rolebook/migrate";
+import { definePolicy } from "@rolebook/core";
+
+const policy = definePolicy({
+  resources: { document: { actions: ["read", "write"] } },
+  roles: {
+    editor: { scope: "document", rules: [{ effect: "allow", permission: "document:write" }] },
+    viewer: { scope: "document", rules: [{ effect: "allow", permission: "document:read" }] },
+  },
+});
+
+const result = planRoleTableImport({
+  policy,
+  importId: "roles-2026-11",
+  rows: [
+    {
+      subject: { type: "user", id: "alice" },
+      role: "editor",
+      resource: { type: "document", id: "d-1" },
+    },
+  ],
+});
+if (!result.ok) console.log(result.issues); // [{ code: "ROW_REJECTED", line: 1 }, ...]
+```
+
+## Planning a role-table import
+
+`planRoleTableImport` turns application rows `{ subject, role, resource }` into assignments under an
+existing policy. A supported row means a direct role membership on exactly its resource
+(`appliesTo: "self"`). Each row goes through Core's `prepareAssignments` for its shape and is
+checked against the validated policy: an unknown role, a role whose scope type differs from the
+row's resource type, a malformed reference or any extra key is `ROW_REJECTED`, and a role whose
+effective rules (inherited rules included) target another resource type is `ROW_NOT_SELF_ONLY`.
+Either refuses the whole import with the 1-based row index; the self-applicable part of a role is
+never imported alone. Identical rows collapse.
+
+Bounds: at most `MAX_PLANNED_ASSIGNMENTS` (100,000) rows (`TOO_LARGE` beyond), and at most 256
+distinct assignments per subject (`ASSIGNMENT_LIMIT`). `MAX_PLANNED_ASSIGNMENTS` (100,000) was
+accepted by the owner as a protective starting limit, not a performance guarantee; raising it later
+requires memory and timing measurements. At most 128 issues are returned, with `truncated: true`
+when there were more. Issues carry a code and an optional 1-based row index, and never any source
+text.
+
+The plan is all or nothing and deterministic. It carries the given policy object itself, unchanged.
+`sourceDigest` is the SHA-256 of the canonical JSON covering the policy digest and the canonical
+rows, so row order and duplicate rows do not change it. `policyDigest` is the SHA-256 of the
+canonical JSON `{ version, policy }`, where `version` is the policy's label or `null` and `policy`
+is Core's `canonicalPolicyJson`. Each assignment's `recordId` is the SHA-256 of the canonical JSON
+`{ importId, assignment }`, and assignments are sorted by it. Because `recordId` does not include a
+tenant identifier, callers in multi-tenant stores must key stored records by
+`(tenant, importId, recordId)`.
+
+## Applying and rolling back
+
+This package performs no writes. The caller applies the plan's policy and assignments together, in
+one transaction of its own store. `diffImportPlans(applied, next)` returns the records to `create`
+and `remove`, compared by `recordId`, and `policyChanged` with `fromPolicyDigest` and
+`toPolicyDigest`: identical assignments under widened role rules report `policyChanged: true`. With
+no applied plan, `fromPolicyDigest` is absent, `policyChanged` is true and every record is created.
+A plan diffed against itself is empty. Both plans must carry the same `importId`, and a plan whose
+`policyDigest` or `recordId`s do not match its content throws `TypeError`.
+
+`rollbackOfImportPlan(applied)` lists every assignment record the import owns and nothing else.
+Records of different imports never share an id. Rollback does not restore whatever policy the
+caller ran before the import.
+
+The [application-owned SQLite recipe](https://github.com/rolebook-authz/rolebook/tree/main/packages/migrate/examples) demonstrates atomic apply, revision
+checks, ownership-safe rollback and unrelated-policy protection using only public package APIs.
+It is tested separately and is not included in the published library.
+
+## Shadow comparison and cutover
+
+`createShadowComparison({ policy, maxSamples, runId })` compares Rolebook's decisions (the real Core
+`check`) with a legacy system's for the same requests. It never enforces, and `compare` never
+throws. `runId` is 1 to 128 characters of `[A-Za-z0-9._-]`; never reusing one is the caller's duty.
+
+Each `compare` takes a comparability envelope:
+
+- `{ kind: "attested", rolebookSnapshot, legacySnapshot, rolebookTime, legacyTime }`: the caller
+  states that both systems decided over the same trusted facts at the same logical time, named by
+  opaque identities (1 to 256 printable ASCII characters, no spaces). Different snapshots are
+  `snapshot_mismatch`, different times `time_mismatch`. The library does not verify the statement.
+- `{ kind: "noncomparable", reason }` with `missing_input`, `stale_snapshot`,
+  `unsupported_semantics`, `nonreplayable_facts` or `unknown_legacy_result`.
+
+A missing or malformed envelope is `invalid_provenance`, a legacy `"unknown"` under an attestation
+is `unknown_legacy_result`, and any other legacy value is `invalid_legacy_result`. These are counted
+by reason in `noncomparable`, excluded from `compared`, and never retained. Only `ALLOWED`,
+`NOT_GRANTED` and `EXPLICIT_DENY` are comparable decisions. Every other Core code (such as
+`INVALID_REQUEST` for an undeclared action, which a boolean equivalence test simply counts as a
+denial) and any evaluator exception is a Rolebook error, counted as
+`rolebook_error_legacy_allow` or `rolebook_error_legacy_deny` by the legacy outcome.
+
+Mismatches and errors are retained as samples, at most `maxSamples` (1 to 10,000), with stable
+per-run `sampleId`s (the 1-based sequence number of the `compare` call). A sample holds only fresh
+frozen `{ type, id }` copies of the subject and resource references, the permission (Core's decision
+permission when there is one), the bucket and the id; a reference or permission that is not valid
+under Core's grammar is `null`. Counts keep counting when retention is full, and `dropped` records
+the rest. A report carries the `runId` and the policy's `policyDigest`.
+
+Every counter is exact. A comparison counts at most `Number.MAX_SAFE_INTEGER` calls; a call past
+that is ignored (it never throws) and the report's `saturated` flag becomes true, so its counts are
+never silently rounded and the report is never ready.
+
+`assessCutover` is a report, never a switch. A false-allow acknowledgment names the run id, the
+policy digest and the sample id; another run's or another policy's sample does not count. The
+report is validated whole (shape, safe non-negative counters with no negative zero, sample
+identities, and every sum it relies on: the total of all calls, the comparable denominator, the
+noncomparable reasons, each bucket's samples plus drops, and the effective false-deny total, each of
+which must itself be a safe integer); malformed evidence blocks readiness. Its `blockers` come from this fixed set, in this order:
+
+| Blocker | Condition |
+| --- | --- |
+| `malformed_report` | the report is malformed (reported alone) |
+| `malformed_acknowledgment` | an acknowledgment is malformed |
+| `counter_saturated` | the comparison reached its counting limit and ignored later calls |
+| `nothing_compared` | `compared` is 0 |
+| `false_allow_unexplained` | a `false_allow` sample has no matching acknowledgment |
+| `false_allow_dropped` | a `false_allow` was not retained |
+| `false_deny_over_budget` | `false_deny` plus `rolebook_error_legacy_allow` exceeds `falseDenyBudget` |
+| `<bucket>_disposition_missing` | `false_allow`, `false_deny`, `noncomparable`, `rolebook_error_legacy_allow` or `rolebook_error_legacy_deny` has a non-zero count and no non-empty disposition |
+
+`ready` is true only when `blockers` is empty.
+
+## Runtime
+
+Hashing uses the synchronous `createHash` from `node:crypto`, as the other hashing packages in this
+repository do, so this package runs on Node 24 or later and Bun. It is not claimed for browsers,
+Deno or Workers. Its only dependency is the `@rolebook/core` peer.
+
+## Publication status
+
+The package name is `@rolebook/migrate`; public npm publication is deferred while the source
+repository remains private. Provenance remains required. Checkout/build examples do not imply
+registry availability. See [RELEASING.md](https://github.com/rolebook-authz/rolebook/blob/main/docs/RELEASING.md).

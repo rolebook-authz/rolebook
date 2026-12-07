@@ -1,0 +1,128 @@
+{
+	"peerDependencies": {
+		"hono": ">=4.12.34 <5",
+		"express": ">=5.1.0 <6",
+		"fastify": ">=5.0.0 <6"
+	},
+	"packageManager": "bun@1.4.3",
+	"engines": {
+		"node": ">=24"
+	},
+	"license": "Apache-2.0",
+	"files": [
+		"dist",
+		"README.md",
+		"SECURITY.md",
+		"docs/SECURITY_MODEL.md",
+		"docs/RESOURCE_SHARING_ARCHITECTURE.md",
+		"docs/RESOURCE_SHARING_MIGRATION.md",
+		"LICENSE",
+		"NOTICE"
+	],
+	"type": "module",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/rolebook-authz/rolebook"
+	},
+	"description": "An authorization library for TypeScript that supports RBAC, ABAC, field-level permissions, and resource sharing.",
+	"workspaces": [
+		"packages/*",
+		"skills",
+		"examples/sharing-hono-sqlite"
+	],
+	"peerDependenciesMeta": {
+		"hono": {
+			"optional": true
+		},
+		"express": {
+			"optional": true
+		},
+		"fastify": {
+			"optional": true
+		}
+	},
+	"scripts": {
+		"clean:dist": "test ! -e dist || find dist -mindepth 1 -depth -delete",
+		"build": "bun run clean:dist && tsc -p tsconfig.build.json && test ! -e dist/cache.js && test ! -e dist/cache.d.ts && test ! -e dist/conditions.js && test ! -e dist/conditions.d.ts && test ! -e dist/override.js && test ! -e dist/override.d.ts",
+		"test": "bun test",
+		"test:coverage": "bun .github/scripts/check-bun-version.ts && bun test tests/v4-*.test.ts --coverage",
+		"typecheck": "tsc --noEmit",
+		"typecheck:examples": "tsc -p tsconfig.examples.json",
+		"typecheck:tests": "tsc -p tsconfig.tests.json",
+		"check": "oxlint --deny-warnings --report-unused-disable-directives && oxfmt --check",
+		"check:fix": "oxfmt && oxlint --fix --deny-warnings --report-unused-disable-directives",
+		"verify:core": "bun run check && bun run typecheck && bun run build && bun run typecheck:examples && bun run typecheck:tests && bun test tests/v4-*.test.ts",
+		"workspaces": "bun .github/scripts/workspaces.ts",
+		"verify:workspaces": "bun .github/scripts/workspaces.ts verify --preset workspaces",
+		"verify:skills": "bun .github/scripts/check-bun-version.ts && bun .github/scripts/workspaces.ts verify --package @rolebook/skills-bundle",
+		"build:packages": "bun .github/scripts/workspaces.ts build --preset publishable",
+		"docs:generate": "bun scripts/docs/generate-skill-pages.ts",
+		"check:docs": "bun run docs:generate && bun scripts/docs/check-mdx.ts && bun scripts/docs/check-snippets.ts",
+		"verify:docs": "bun run build && bun run build:packages && bun run check:docs && bun test scripts/docs/entry-points.test.ts",
+		"verify": "bun .github/scripts/check-bun-version.ts && bun run verify:core && bun run verify:workspaces",
+		"pack:check": "bun .github/scripts/pack-check.ts",
+		"verify:runtimes": "bun .github/scripts/runtime-check-cli.ts",
+		"verify:packages": "bun .github/scripts/package-consumers-cli.ts",
+		"lint:workflows": "bun .github/scripts/workflow-lint-cli.ts",
+		"changeset": "bun .github/scripts/release-plan-cli.ts add",
+		"release:status": "bun .github/scripts/release-plan-cli.ts status",
+		"release:prepare": "bun .github/scripts/release-plan-cli.ts prepare"
+	},
+	"name": "@rolebook/core",
+	"sideEffects": false,
+	"version": "4.0.0",
+	"devDependencies": {
+		"@arethetypeswrong/cli": "0.18.5",
+		"@changesets/apply-release-plan": "8.2.0",
+		"@changesets/assemble-release-plan": "7.1.0",
+		"@changesets/cli": "3.1.0",
+		"@changesets/config": "4.1.0",
+		"@changesets/read": "1.1.0",
+		"@changesets/types": "7.1.0",
+		"@manypkg/get-packages": "3.1.0",
+		"@types/bun": "^1.4.3",
+		"@types/node": "^26.6.11",
+		"@types/semver": "7.8.0",
+		"bun-types": "1.4.3",
+		"hono": "^4.13.23",
+		"oxfmt": "0.81.0",
+		"oxlint": "1.96.0",
+		"publint": "0.3.25",
+		"semver": "7.8.6",
+		"typescript": "^7.0.2",
+		"typescript-v6": "npm:typescript@~6.0.3",
+		"express": "^5.1.0",
+		"@types/express": "^5.0.0",
+		"fastify": "^5.0.0"
+	},
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js"
+		},
+		"./middleware/hono": {
+			"types": "./dist/middleware/hono.d.ts",
+			"import": "./dist/middleware/hono.js"
+		},
+		"./middleware/express": {
+			"types": "./dist/middleware/express.d.ts",
+			"import": "./dist/middleware/express.js"
+		},
+		"./middleware/fastify": {
+			"types": "./dist/middleware/fastify.d.ts",
+			"import": "./dist/middleware/fastify.js"
+		},
+		"./authoring": {
+			"types": "./dist/authoring.d.ts",
+			"import": "./dist/authoring.js"
+		}
+	},
+	"overrides": {
+		"@rolebook/core": "file:."
+	},
+	"author": "Amakinto",
+	"publishConfig": {
+		"access": "public",
+		"provenance": true
+	}
+}

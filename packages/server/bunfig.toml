@@ -1,0 +1,8 @@
+env = false
+
+[test]
+# The fetch handler and the Hono and Next.js adapters are gated here. @rolebook/sharing and
+# @rolebook/http have their own gates, so those packages are excluded, along with dist and tests.
+coverageThreshold = { lines = 0.98, functions = 1.0 }
+coverageSkipTestFiles = true
+coveragePathIgnorePatterns = ["../../dist/**", "../sharing/**", "../http/**", "tests/**"]

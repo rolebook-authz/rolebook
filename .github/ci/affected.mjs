@@ -1,0 +1,184 @@
+/* global console, process */
+import { execFileSync } from "node:child_process";
+import { appendFileSync, readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { workspaceDependencies } from "./workspace-graph.mjs";
+
+export { workspaceDependencies };
+
+export function select(paths, policy, manifests) {
+	// A change to CI itself can change what any check does, so it runs every check.
+	const full = paths === null || paths.some((path) => path.startsWith(".github/"));
+	const selected = new Set(full ? Object.keys(policy.components) : []);
+	let dependencies = full;
+	let root = full;
+	for (const path of full ? [] : paths) {
+		const explicit = Object.entries(policy.inputs ?? {}).filter(
+			([prefix]) => path === prefix || path.startsWith(`${prefix}/`),
+		);
+		// Native dependency manifests belong to their own toolchain, not JavaScript dependency checks.
+		const native =
+			Object.entries(policy.components).some(
+				([prefix, config]) => config.native && path.startsWith(`${prefix}/`),
+			) ||
+			(explicit.length > 0 &&
+				explicit.every(([, targets]) =>
+					targets.every((target) => policy.components[target]?.native === true),
+				));
+		if (
+			!native &&
+			(/(^|\/)(package\.json|bun\.lockb?|package-lock\.json|Cargo\.(toml|lock)|pnpm-lock\.yaml)$/.test(
+				path,
+			) ||
+				/^(patches|scripts\/dependency-patches)\//.test(path))
+		)
+			dependencies = true;
+		for (const [, targets] of explicit) for (const target of targets) selected.add(target);
+		if (explicit.length) continue;
+		if (
+			path.startsWith(".github/") ||
+			/^(docs\/|internal\/|tasks\/)/.test(path) ||
+			/^(README|AGENTS|CLAUDE|CHANGELOG|LICENSE)(\.|$)/.test(path)
+		)
+			continue;
+		if ((policy.excluded ?? []).some((prefix) => path === prefix || path.startsWith(`${prefix}/`)))
+			continue;
+		const component = Object.keys(policy.components)
+			.sort((a, b) => b.length - a.length)
+			.find((prefix) => prefix !== "." && path.startsWith(`${prefix}/`));
+		if (component) selected.add(component);
+		else {
+			root = true;
+			for (const [folder, config] of Object.entries(policy.components))
+				if (!config.native) selected.add(folder);
+		}
+	}
+	// The manifests are read from this checkout, never a saved copy of its checks.
+	const byName = new Map(Object.entries(manifests).map(([folder, pkg]) => [pkg.name, folder]));
+	let added;
+	do {
+		added = false;
+		for (const [folder, pkg] of Object.entries(manifests)) {
+			const deps = workspaceDependencies(pkg);
+			if (
+				!selected.has(folder) &&
+				Object.keys(deps).some((name) => selected.has(byName.get(name)))
+			) {
+				selected.add(folder);
+				added = true;
+			}
+		}
+		for (const [source, targets] of Object.entries(policy.consumers ?? {}))
+			if (selected.has(source))
+				for (const target of targets)
+					if (!selected.has(target)) {
+						selected.add(target);
+						added = true;
+					}
+	} while (added);
+	const build = new Set(selected);
+	do {
+		added = false;
+		// oxlint-disable-next-line unicorn/no-useless-spread -- iterate over a snapshot: the loop adds to build
+		for (const folder of [...build]) {
+			const pkg = manifests[folder] ?? {};
+			const deps = workspaceDependencies(pkg);
+			for (const name of Object.keys(deps)) {
+				const target = byName.get(name);
+				if (target && !build.has(target)) {
+					build.add(target);
+					added = true;
+				}
+			}
+		}
+	} while (added);
+	// Workspaces a selected package builds against but whose own checks are not selected. Their
+	// checks would have built them, so CI builds them first, dependencies before dependents.
+	const prerequisites = [];
+	const pending = [...build].filter(
+		(folder) => !selected.has(folder) && (!policy.workspaces || policy.workspaces.includes(folder)),
+	);
+	while (pending.length > 0) {
+		const index = pending.findIndex((folder) => {
+			const pkg = manifests[folder] ?? {};
+			const deps = workspaceDependencies(pkg);
+			return !Object.keys(deps).some((name) => pending.includes(byName.get(name)));
+		});
+		if (index === -1) throw new Error(`Workspace dependency cycle among ${pending.join(", ")}`);
+		prerequisites.push(...pending.splice(index, 1));
+	}
+	const result = {
+		full,
+		changes: full || paths.length > 0,
+		code: selected.size > 0 || root,
+		dependencies,
+		root,
+	};
+	for (const [key, group] of Object.entries(policy.groups)) {
+		const chosen = group.build ? build : selected;
+		result[key] =
+			full ||
+			(group.changes && result.changes) ||
+			(group.dependencies && dependencies) ||
+			(group.root && root) ||
+			group.components.some((folder) => chosen.has(folder));
+	}
+	result.paths = [
+		...new Set(
+			[...selected].flatMap((folder) => (folder === "." ? (policy.rootPaths ?? []) : [folder])),
+		),
+	]
+		.filter((folder) => /^[\w./-]+$/.test(folder))
+		.join(" ");
+	result.selected = [...selected].sort();
+	result.prerequisites = prerequisites.filter((folder) => /^[\w./-]+$/.test(folder)).join(" ");
+	return result;
+}
+
+export function changedPaths(eventName, event, cwd = process.cwd(), full = false) {
+	if (full && eventName !== "pull_request") return null;
+	if (eventName === "workflow_dispatch" || eventName === "schedule") return null;
+	const base =
+		eventName === "merge_group" ? event.merge_group?.base_sha : event.pull_request?.base?.sha;
+	if (!/^[a-f0-9]{40}$/.test(base ?? ""))
+		throw new Error(
+			"Cannot select affected checks: missing PR/merge-group base SHA. Full CI requires manual dispatch.",
+		);
+	return execFileSync(
+		"git",
+		["diff", "--no-renames", "--name-only", "-z", `${base}...HEAD`, "--"],
+		{ cwd },
+	)
+		.toString()
+		.split("\0")
+		.filter(Boolean);
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+	const policy = JSON.parse(readFileSync(".github/ci/affected.json", "utf8"));
+	const manifests = {};
+	for (const [folder, config] of Object.entries(policy.components))
+		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
+	const event = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
+	const scope = select(
+		changedPaths(
+			process.env.GITHUB_EVENT_NAME,
+			event,
+			process.cwd(),
+			process.env.CI_FULL === "true",
+		),
+		policy,
+		manifests,
+	);
+	if (policy.browserMatrix) {
+		const { browserMatrix } = await import(new URL(policy.browserMatrix, import.meta.url));
+		Object.assign(scope, browserMatrix(String(scope.website), String(scope.app)));
+	}
+	console.log(JSON.stringify(scope, null, 2));
+	if (process.env.GITHUB_OUTPUT)
+		for (const [key, value] of Object.entries(scope))
+			appendFileSync(
+				process.env.GITHUB_OUTPUT,
+				`${key}=${typeof value === "object" ? JSON.stringify(value) : String(value)}\n`,
+			);
+}

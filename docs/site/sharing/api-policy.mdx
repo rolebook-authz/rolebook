@@ -1,0 +1,995 @@
+---
+title: "Policy versions and custom roles API"
+description: "@rolebook/sharing exports for versioned policies, tenant custom roles, and the policy store."
+---
+
+`import { ... } from "@rolebook/sharing"`. Publishing policy versions, administering tenant custom
+roles, and storing both. Signatures are checked against the package's built declarations. The [API
+index](/docs/sharing/api) lists every page of the reference.
+
+## Policy versions and custom roles
+
+See [policy versions and custom roles](/docs/sharing/versioned).
+
+### `PolicyAdministration`
+
+```ts api="@rolebook/sharing"
+interface PolicyAdministration {
+  saveDraft(input: {
+    readonly policy: RolebookPolicy;
+    readonly label?: string;
+    readonly actor: ResourceRef;
+  }): Promise<
+    | {
+        readonly ok: true;
+        readonly code: "SAVED" | "EXISTS";
+        readonly digest: string;
+      }
+    | {
+        readonly ok: false;
+        readonly code:
+          | "POLICY_TOO_LARGE"
+          | "POLICY_INVALID"
+          | "RESERVED_ROLE_NAME"
+          | "DEFINITION_INCOMPATIBLE"
+          | "INVALID_ACTOR"
+          | "INVALID_LABEL";
+        readonly reason?: string;
+      }
+  >;
+  readVersion(input: { readonly digest: string }): Promise<
+    | {
+        readonly ok: true;
+        readonly code: "FOUND";
+        readonly version: PolicyVersionSummary;
+        readonly policy: Readonly<RolebookPolicy>;
+        readonly active: boolean;
+      }
+    | {
+        readonly ok: false;
+        readonly code: "VERSION_NOT_FOUND" | "VERSION_CORRUPT";
+      }
+  >;
+  listVersions(input: { readonly limit: number; readonly cursor?: string }): Promise<{
+    readonly versions: readonly PolicyVersionSummary[];
+    readonly nextCursor?: string;
+  }>;
+  listActivations(input: { readonly limit: number; readonly cursor?: string }): Promise<{
+    readonly activations: readonly PolicyActivation[];
+    readonly nextCursor?: string;
+  }>;
+  diff(input: { readonly from: string | "active"; readonly to: string | "active" }): Promise<
+    | {
+        readonly ok: true;
+        readonly code: "DIFFED";
+        readonly diff: PolicyDiff;
+      }
+    | {
+        readonly ok: false;
+        readonly code: "VERSION_NOT_FOUND" | "VERSION_CORRUPT";
+      }
+  >;
+  previewImpact(input: ImpactInput): Promise<ImpactResult>;
+  previewCustomRoles(input: CustomRolePreviewInput): Promise<CustomRolePreviewResult>;
+  publish(input: {
+    readonly digest: string;
+    readonly expectedGeneration: string;
+    readonly actor: ResourceRef;
+  }): Promise<
+    | {
+        readonly ok: true;
+        readonly code: "ACTIVATED";
+        readonly generation: string;
+        readonly digest: string;
+      }
+    | {
+        readonly ok: false;
+        readonly code: "GENERATION_CONFLICT";
+        readonly activeGeneration: string;
+      }
+    | {
+        readonly ok: false;
+        readonly code: "ALREADY_ACTIVE";
+        readonly activeGeneration: string;
+      }
+    | {
+        readonly ok: false;
+        readonly code:
+          | "VERSION_NOT_FOUND"
+          | "VERSION_CORRUPT"
+          | "DEFINITION_INCOMPATIBLE"
+          | "INVALID_ACTOR"
+          | "GENERATION_EXHAUSTED";
+      }
+  >;
+}
+```
+
+Version administration: `saveDraft`, `readVersion`, `listVersions`, `listActivations`,
+`diff`, `previewImpact`, `previewCustomRoles`, `publish`. It records the actor but does not authorize it.
+
+### `CustomRoleAdministration`
+
+```ts api="@rolebook/sharing"
+interface CustomRoleAdministration {
+  list(input: {
+    readonly tenantId: string;
+  }): Promise<{
+    readonly ok: true;
+    readonly code: "LISTED";
+    readonly revision: string;
+    readonly generation: string;
+    readonly roles: readonly CustomRoleView[];
+  } | {
+    readonly ok: false;
+    readonly code: "INVALID_TENANT";
+  }>;
+  define(input: {
+    readonly tenantId: string;
+    readonly resourceType: string;
+    readonly name: CustomRoleLabel;
+    readonly template: string;
+    readonly rules: readonly PolicyRule[];
+    readonly expectedRevision: string;
+    readonly actor: ResourceRef;
+  }): Promise<{
+    readonly ok: true;
+    readonly code: "DEFINED";
+    readonly revision: string;
+  } | {
+    readonly ok: false;
+    readonly code: "CEILING_EXCEEDED";
+    readonly permissions: readonly string[];
+  } | {
+    readonly ok: false;
+    readonly code: "CUSTOM_ROLE_INVALID";
+    readonly reason: "name" | "rules" | "limits";
+  } | {
+    readonly ok: false;
+    readonly code: "INVALID_TENANT" | "INVALID_ACTOR" | "UNKNOWN_RESOURCE_TYPE" | "TEMPLATE_UNKNOWN" | "TOO_MANY_CUSTOM_ROLES" | "CUSTOM_ROLE_NAME_RETIRED" | "REVISION_CONFLICT" | "GENERATION_CONFLICT" | "REVISION_EXHAUSTED";
+  }>;
+  remove(input: {
+    readonly tenantId: string;
+    readonly resourceType: string;
+    readonly name: CustomRoleLabel;
+    readonly expectedRevision: string;
+    readonly actor: ResourceRef;
+  }): Promise<{
+    readonly ok: true;
+    readonly code: "REMOVED";
+    readonly revision: string;
+  } | {
+    readonly ok: false;
+    readonly code: "INVALID_TENANT" | "INVALID_ACTOR" | "NOT_FOUND" | "REVISION_CONFLICT" | "REVISION_EXHAUSTED";
+  }>;
+  set?(input: CustomRoleSetInput): Promise<CustomRoleSetResult>;
+  preview?(input: CustomRolePreviewSetInput): Promise<CustomRoleSetPreviewResult>;
+  usage?(input: CustomRoleUsageInput): Promise<CustomRoleUsageResult>;
+}
+```
+
+Tenant custom roles: `list`, `define`, `remove`, and `set`. It records the actor but does not
+authorize it.
+
+`set` makes `roles` the tenant's complete set of live custom roles in one write. Its checks run in
+this order and the first failure answers, with nothing written: the input (`INVALID_TENANT`,
+`INVALID_ACTOR`, `INVALID_ROLES` for a value that is not an array of plain role records,
+`TOO_MANY_CUSTOM_ROLES` for more than `MAX_CUSTOM_ROLES_PER_TENANT` roles); then the stored roles,
+read in one consistent read: a revision other than `expectedRevision` is `REVISION_CONFLICT`, and
+any stored row that does not decode is `CUSTOM_ROLE_UNREADABLE`, naming it; then each role, in the
+order given, with the checks `define` makes before it reads the stored roles (resource type, name,
+a role named twice as `CUSTOM_ROLE_INVALID` with reason `duplicate`, template, rules, and the role
+on its own beside the base policy); then the rest of the stored roles: a role whose name is retired is
+`CUSTOM_ROLE_NAME_RETIRED`, and a result over `MAX_CUSTOM_ROLE_RECORDS_PER_TENANT` rows is
+`TOO_MANY_CUSTOM_ROLES`; then each role's template-derived rules, the whole set beside the base
+policy (`CUSTOM_ROLE_INVALID` with reason `limits` or `rules` and no role), and each role's
+template ceiling (`CEILING_EXCEEDED`). The limits are counted on the result, so a set that removes
+one role and adds another at the live limit applies, where a `define` of the addition alone is
+refused. A refusal about one role names it in `role`.
+
+Every role in the set gets these checks, including one that is already live and unchanged: an
+unchanged role that the active policy no longer admits (its template's ceiling narrowed, say)
+refuses the set. A live role the set does not name is removed: it is tombstoned, as by `remove`,
+so its name is retired. A role that is live with the same template and rules is not rewritten, and
+keeps its `definedAtRevision`, and so does a removed one; every role the set defines or replaces
+gets the new revision. A row that does not decode cannot be judged live or retired, so no set can
+say what keeping, replacing or omitting it would do: every set is refused `CUSTOM_ROLE_UNREADABLE`
+until the row is repaired in the database (`remove` does not help: it tombstones the row, and the
+tombstone still does not decode). Every change, one revision bump and one policy audit event per
+change (`custom_role.defined` or `custom_role.deleted`) are written by one
+[`writeTenantRoleSet`](#policystore) call, fenced on `expectedRevision` and on the generation the
+checks used: a `define`, `remove`, `set` or policy publish that commits between the set's reads and
+its write makes it answer `REVISION_CONFLICT` or `GENERATION_CONFLICT` and write nothing; it never
+interleaves with them.
+A set that changes nothing writes nothing and answers `UNCHANGED` with the revision it read; it
+holds no fence, so a change committed after that read is not reported. `set` is present only when
+the instance's policy store implements `writeTenantRoleSet`, as the memory, SQLite and PostgreSQL
+stores do.
+
+### `CustomRolePreviewSetInput`
+
+```ts api="@rolebook/sharing"
+interface CustomRolePreviewSetInput {
+  readonly tenantId: string;
+  readonly roles: readonly CustomRoleSetEntry[];
+}
+```
+
+The input to `customRoles.preview()`: one tenant and the complete role set `customRoles.set()`
+would store.
+
+### `CustomRolePreviewStatus`
+
+```ts api="@rolebook/sharing"
+type CustomRolePreviewStatus = CustomRoleStatus | "absent";
+```
+
+A role's state on one side of a preview. `"absent"` means the role does not exist on that side.
+
+### `CustomRoleSetPreviewResult`
+
+```ts api="@rolebook/sharing"
+type CustomRoleSetPreviewResult = {
+  readonly ok: true;
+  readonly code: "PREVIEWED";
+  readonly tenantId: string;
+  readonly revision: string;
+  readonly generation: string;
+  readonly changes: readonly {
+    readonly resourceType: string;
+    readonly name: CustomRoleLabel;
+    readonly before: CustomRolePreviewStatus;
+    readonly after: CustomRolePreviewStatus;
+    readonly permissions: {
+      readonly gained: readonly string[];
+      readonly lost: readonly string[];
+    };
+  }[];
+} | Exclude<CustomRoleSetResult, {
+  readonly ok: true;
+} | {
+  readonly code: "INVALID_ACTOR" | "REVISION_CONFLICT" | "GENERATION_CONFLICT" | "REVISION_EXHAUSTED";
+}>;
+```
+
+What `customRoles.preview()` answers. It refuses an invalid set with the same codes as
+`customRoles.set()`, and otherwise lists each role whose status would change, and each role that
+stays available with changed rules. `permissions` is what the role's holders gain and lose: a role
+that becomes unavailable loses everything it granted, one that becomes available gains it, and a
+rule edit lists the permissions it adds and withdraws. It reads only that
+tenant's roles and writes nothing. `preview` and `usage` are optional on the interface, so an
+existing structural implementation stays valid; `createVersionedSharing()` always provides both.
+
+### `CustomRoleUsageInput`
+
+```ts api="@rolebook/sharing"
+interface CustomRoleUsageInput {
+  readonly tenantId: string;
+  readonly roles: readonly {
+    readonly resourceType: string;
+    readonly label: string;
+  }[];
+}
+```
+
+The input to `customRoles.usage()`: one tenant and up to `MAX_CUSTOM_ROLE_USAGE_QUERIES` pairs of
+resource type and role label.
+
+### `CustomRoleUsageResult`
+
+```ts api="@rolebook/sharing"
+type CustomRoleUsageResult = {
+  readonly ok: true;
+  readonly code: "COUNTED";
+  readonly tenantId: string;
+  readonly usage: readonly {
+    readonly resourceType: string;
+    readonly label: string;
+    readonly memberships: number;
+    readonly invitations: number;
+  }[];
+} | {
+  readonly ok: false;
+  readonly code: "INVALID_TENANT" | "INVALID_ROLES" | "UNKNOWN_RESOURCE_TYPE" | "USAGE_UNSUPPORTED";
+};
+```
+
+What `customRoles.usage()` answers: memberships and invitations per requested label, in request
+order, counted by each resource type's adapter. `USAGE_UNSUPPORTED` means an adapter has no
+`countRoleUsage()`.
+
+### `MAX_CUSTOM_ROLE_USAGE_QUERIES`
+
+```ts api="@rolebook/sharing"
+const MAX_CUSTOM_ROLE_USAGE_QUERIES = 100;
+```
+
+The most labels one `customRoles.usage()` call counts.
+
+### `CustomRoleSetInput`
+
+```ts api="@rolebook/sharing"
+interface CustomRoleSetInput {
+  readonly tenantId: string;
+  readonly roles: readonly CustomRoleSetEntry[];
+  readonly expectedRevision: string;
+  readonly expectedGeneration?: string;
+  readonly actor: ResourceRef;
+}
+```
+
+One `set` call: the tenant, the complete desired set of live roles, the revision it was decided
+from, and the actor recorded on every change. With `expectedGeneration` (for example `list()`'s
+`generation`), the set answers `GENERATION_CONFLICT` and writes nothing unless it validates under
+exactly that generation; a present value that is not a string conflicts too. Before any role is
+checked, the named generation is compared with the store's active generation, not with the
+instance's cached view (which is reloaded when the store has moved on), so every refusal is
+computed under exactly the generation the caller named: after a publish through another instance
+the answer is `GENERATION_CONFLICT`, never a refusal computed under either policy. Without it, the set
+validates under whatever generation is active after its refresh.
+
+### `CustomRoleSetEntry`
+
+```ts api="@rolebook/sharing"
+interface CustomRoleSetEntry {
+  readonly resourceType: string;
+  readonly name: CustomRoleLabel;
+  readonly template: string;
+  readonly rules: readonly PolicyRule[];
+}
+```
+
+One role of a set, as `define` takes it.
+
+### `CustomRoleSetResult`
+
+```ts api="@rolebook/sharing"
+type CustomRoleSetResult =
+  | { readonly ok: true; readonly code: "SET" | "UNCHANGED"; readonly revision: string }
+  | {
+      readonly ok: false;
+      readonly code: "CEILING_EXCEEDED";
+      readonly role: CustomRoleSetRoleRef;
+      readonly permissions: readonly string[];
+    }
+  | {
+      readonly ok: false;
+      readonly code: "CUSTOM_ROLE_INVALID";
+      readonly reason: "name" | "rules" | "limits" | "duplicate";
+      readonly role?: CustomRoleSetRoleRef;
+    }
+  | {
+      readonly ok: false;
+      readonly code:
+        | "UNKNOWN_RESOURCE_TYPE"
+        | "TEMPLATE_UNKNOWN"
+        | "CUSTOM_ROLE_NAME_RETIRED"
+        | "CUSTOM_ROLE_UNREADABLE";
+      readonly role: CustomRoleSetRoleRef;
+    }
+  | {
+      readonly ok: false;
+      readonly code:
+        | "INVALID_TENANT"
+        | "INVALID_ACTOR"
+        | "INVALID_ROLES"
+        | "TOO_MANY_CUSTOM_ROLES"
+        | "REVISION_CONFLICT"
+        | "GENERATION_CONFLICT"
+        | "REVISION_EXHAUSTED";
+    };
+```
+
+`SET` with the new revision, `UNCHANGED` with the revision read, or the first refusal. The store's
+`conflict`, and a `retired`, `not_found` or `too_many` that the checks above already ruled out at
+the revision read, answer `REVISION_CONFLICT`; nothing was written.
+
+### `CustomRoleSetRoleRef`
+
+```ts api="@rolebook/sharing"
+interface CustomRoleSetRoleRef {
+  readonly resourceType: string;
+  readonly name: string;
+}
+```
+
+The role a `set` refusal is about.
+
+### `ActivePolicyState`
+
+```ts api="@rolebook/sharing"
+interface ActivePolicyState {
+  readonly generation: string;
+  readonly digest: string;
+  readonly label?: string;
+  readonly confirmedAt: Date;
+  readonly seedMatchesActive: boolean;
+}
+```
+
+The active generation, digest, label, when it was confirmed, and whether the code seed still
+matches.
+
+### `ImpactInput`
+
+```ts api="@rolebook/sharing"
+type ImpactInput = {
+  readonly candidate: string | PolicyCandidateDocument;
+  readonly tenantId: string;
+} & (
+  | {
+      readonly pairs: readonly {
+        readonly subject: ResourceRef;
+        readonly resource: ResourceKey;
+      }[];
+    }
+  | {
+      readonly sample: {
+        readonly subjects: readonly ResourceRef[];
+        readonly resourceType: string;
+        readonly perSubjectLimit: number;
+      };
+    }
+);
+```
+
+Explicit subject and resource pairs, or a sample of subjects and a resource type. The candidate
+is a stored version's digest, or a `PolicyCandidateDocument` compared in memory.
+
+### `PolicyCandidateDocument`
+
+```ts api="@rolebook/sharing"
+interface PolicyCandidateDocument {
+  readonly policy: RolebookPolicy;
+}
+```
+
+A candidate given as a policy document instead of a stored digest. It is validated against the
+instance's definition exactly as `saveDraft` validates one (`POLICY_INVALID`,
+`DEFINITION_INCOMPATIBLE`) and compared in memory: no version is stored and no audit event is
+written.
+
+### `ImpactChange`
+
+```ts api="@rolebook/sharing"
+interface ImpactChange {
+  readonly subject: ResourceRef;
+  readonly resource: ResourceKey;
+  readonly label: string;
+  readonly permission: string;
+  readonly before: {
+    readonly allowed: boolean;
+    readonly code: string;
+  };
+  readonly after: {
+    readonly allowed: boolean;
+    readonly code: string;
+  };
+}
+```
+
+One decision that changes between the active and the candidate policy.
+
+### `ImpactResult`
+
+```ts api="@rolebook/sharing"
+type ImpactResult =
+  | {
+      readonly ok: true;
+      readonly code: "PREVIEWED";
+      readonly active: {
+        readonly generation: string;
+        readonly digest: string;
+      };
+      readonly candidate: {
+        readonly digest: string;
+      };
+      readonly exhaustive: boolean;
+      readonly changes: readonly ImpactChange[];
+      readonly unevaluable: readonly {
+        readonly subject: ResourceRef;
+        readonly resource?: ResourceKey;
+        readonly reason: "SUBJECT_INELIGIBLE" | "RESOURCE_NOT_FOUND";
+      }[];
+      readonly summary: {
+        readonly pairsEvaluated: number;
+        readonly grantsGained: number;
+        readonly grantsLost: number;
+        readonly subjectsGaining: number;
+        readonly subjectsLosing: number;
+      };
+      readonly customRolesLosingAvailability: readonly CustomRoleLabel[];
+    }
+  | {
+      readonly ok: false;
+      readonly code:
+        | "PREVIEW_TOO_LARGE"
+        | "INVALID_PREVIEW_INPUT"
+        | "VERSION_NOT_FOUND"
+        | "VERSION_CORRUPT"
+        | "DEFINITION_INCOMPATIBLE"
+        | "POLICY_INVALID";
+    };
+```
+
+The changes, the pairs that could not be evaluated, a summary, and custom roles losing availability.
+
+### `CustomRolePreviewInput`
+
+```ts api="@rolebook/sharing"
+interface CustomRolePreviewInput {
+  readonly candidate: string | PolicyCandidateDocument;
+  readonly limit: number;
+  readonly cursor?: string;
+}
+```
+
+A candidate (a stored digest or a `PolicyCandidateDocument`) and a page of tenants.
+
+### `CustomRolePreviewResult`
+
+```ts api="@rolebook/sharing"
+type CustomRolePreviewResult =
+  | {
+      readonly ok: true;
+      readonly code: "PREVIEWED";
+      readonly tenants: readonly {
+        readonly tenantId: string;
+        readonly roles: readonly {
+          readonly resourceType: string;
+          readonly name: CustomRoleLabel;
+          readonly activeStatus: CustomRoleStatus;
+          readonly candidateStatus: CustomRoleStatus;
+          readonly permissionsAboveTemplate?: readonly string[];
+          readonly permissions: {
+            readonly gained: readonly string[];
+            readonly lost: readonly string[];
+          };
+        }[];
+      }[];
+      readonly nextCursor?: string;
+    }
+  | {
+      readonly ok: false;
+      readonly code:
+        | "VERSION_NOT_FOUND"
+        | "VERSION_CORRUPT"
+        | "DEFINITION_INCOMPATIBLE"
+        | "POLICY_INVALID";
+    };
+```
+
+Per tenant, each custom role's status under the active and the candidate policy, and what its
+holders gain and lose (`permissions`): a role unavailable on one side contributes nothing there.
+
+### `CustomRoleStatus`
+
+```ts api="@rolebook/sharing"
+type CustomRoleStatus =
+  | "available"
+  | "retired"
+  | "template_missing"
+  | "invalid"
+  | "exceeds_template";
+```
+
+### `CustomRoleView`
+
+```ts api="@rolebook/sharing"
+interface CustomRoleView {
+  readonly resourceType: string;
+  readonly name: CustomRoleLabel;
+  readonly template: string;
+  readonly rules: readonly PolicyRule[];
+  readonly effectiveRules: readonly PolicyRule[];
+  readonly status: CustomRoleStatus;
+  readonly permissionsAboveTemplate?: readonly string[];
+  readonly definedAtRevision: string;
+  readonly createdAt: Date;
+  readonly createdBy: ResourceRef;
+  readonly updatedAt: Date;
+  readonly updatedBy: ResourceRef;
+  readonly deletedAt?: Date;
+}
+```
+
+One custom role as listed, with its status and, for `exceeds_template`, the permissions above it.
+
+### `CustomRoleLabel`
+
+```ts api="@rolebook/sharing"
+type CustomRoleLabel = `custom:${string}`;
+```
+
+A `custom:<name>` label. Valid names match `CUSTOM_ROLE_LABEL`.
+
+### `policyDigest`
+
+```ts api="@rolebook/sharing"
+function policyDigest(policy: RolebookPolicy): string;
+```
+
+`sha256:` plus the hex SHA-256 of the policy's canonical JSON. The version label is excluded.
+
+### `parseCounter`
+
+```ts api="@rolebook/sharing"
+function parseCounter(value: unknown): bigint | undefined;
+```
+
+A decimal generation or revision as a `bigint`, or `undefined` when it is not a canonical counter
+within `MAX_POLICY_COUNTER`.
+
+## Policy store
+
+### `PolicyStore`
+
+```ts api="@rolebook/sharing"
+interface PolicyStore {
+  readActivePointer(): Promise<ActivePolicyPointer>;
+  readVersion(input: { readonly digest: string }): Promise<StoredPolicyVersion | undefined>;
+  listVersions(input: { readonly limit: number; readonly cursor?: string }): Promise<{
+    readonly versions: readonly PolicyVersionSummary[];
+    readonly nextCursor?: string;
+  }>;
+  listActivations(input: { readonly limit: number; readonly cursor?: string }): Promise<{
+    readonly activations: readonly PolicyActivation[];
+    readonly nextCursor?: string;
+  }>;
+  saveVersion(input: {
+    readonly version: StoredPolicyVersion;
+    readonly audit: PolicyAuditEvent;
+  }): Promise<"saved" | "exists">;
+  activate(input: {
+    readonly digest: string;
+    readonly expectedGeneration: string;
+    readonly activatedAt: Date;
+    readonly activatedBy: ResourceRef;
+    readonly audit: PolicyAuditEvent;
+  }): Promise<
+    | {
+        readonly status: "activated";
+        readonly generation: string;
+      }
+    | {
+        readonly status: "conflict";
+        readonly generation: string;
+      }
+    | {
+        readonly status: "already_active";
+        readonly generation: string;
+      }
+    | {
+        readonly status: "not_found";
+      }
+    | {
+        readonly status: "exhausted";
+      }
+  >;
+  readTenantRolesRevision(input: { readonly tenantId: string }): Promise<string>;
+  readTenantRoles(input: { readonly tenantId: string }): Promise<TenantCustomRoles>;
+  writeTenantRole(input: {
+    readonly role: Omit<StoredCustomRole, "definedAtRevision" | "deletedAt">;
+    readonly expectedRevision: string;
+    readonly expectedGeneration: string;
+    readonly audit: PolicyAuditEvent;
+  }): Promise<
+    | {
+        readonly status: "applied";
+        readonly revision: string;
+      }
+    | {
+        readonly status: "conflict";
+      }
+    | {
+        readonly status: "generation_conflict";
+      }
+    | {
+        readonly status: "retired";
+      }
+    | {
+        readonly status: "too_many";
+      }
+    | {
+        readonly status: "exhausted";
+      }
+  >;
+  deleteTenantRole(input: {
+    readonly tenantId: string;
+    readonly resourceType: string;
+    readonly name: CustomRoleLabel;
+    readonly expectedRevision: string;
+    readonly deletedAt: Date;
+    readonly deletedBy: ResourceRef;
+    readonly audit: PolicyAuditEvent;
+  }): Promise<
+    | {
+        readonly status: "applied";
+        readonly revision: string;
+      }
+    | {
+        readonly status: "conflict";
+      }
+    | {
+        readonly status: "not_found";
+      }
+    | {
+        readonly status: "exhausted";
+      }
+  >;
+  writeTenantRoleSet?(input: TenantRoleSetWrite): Promise<
+    | { readonly status: "applied"; readonly revision: string }
+    | { readonly status: "conflict" }
+    | { readonly status: "generation_conflict" }
+    | { readonly status: "retired" }
+    | { readonly status: "not_found" }
+    | { readonly status: "too_many" }
+    | { readonly status: "exhausted" }
+  >;
+  listAudit(input: {
+    readonly limit: number;
+    readonly cursor?: string;
+    readonly tenantId?: string;
+  }): Promise<{
+    readonly events: readonly PolicyAuditEvent[];
+    readonly nextCursor?: string;
+  }>;
+  listTenantsWithCustomRoles(input: { readonly limit: number; readonly cursor?: string }): Promise<{
+    readonly tenantIds: readonly string[];
+    readonly nextCursor?: string;
+  }>;
+}
+```
+
+The policy store contract: the active pointer, versions, activations, tenant custom roles, the
+policy audit, and tenant listing. `activate`, `writeTenantRole`, `deleteTenantRole`, and
+`writeTenantRoleSet` compare-and-swap. The first-party stores are `createPostgresPolicyStore`,
+`createSqlitePolicyStore`, and `createMemoryPolicyStore`; each implements the optional
+`writeTenantRoleSet`.
+
+`writeTenantRoleSet` applies several role changes as one write: every `define` (insert or replace
+a live role) and `remove` (tombstone a live role), one revision bump and every audit event commit in
+one transaction, or nothing does. It compares the active generation and then the tenant's revision
+before anything else, under the same locks `writeTenantRole` takes (on PostgreSQL the pointer
+`FOR SHARE` and the revision row `FOR UPDATE`; on SQLite one `BEGIN IMMEDIATE` transaction), so a
+concurrent role write or publish answers `generation_conflict` or `conflict`. Only then is a
+`define` of a tombstone `retired`, a `remove` of no live role `not_found`, and a result over the
+live or record limit `too_many`. Every defined role's `definedAtRevision` is the new revision; a
+removed role keeps its own, as `deleteTenantRole` leaves it. The SQLite and PostgreSQL stores
+decide every refusal before they create a tenant's first revision row, so any answer other than
+`applied` leaves the store exactly as it was. A
+store without it leaves `customRoles.set` absent; `policyStoreContract` in
+`@rolebook/sharing-testkit` fails for such a store.
+
+### `TenantRoleSetWrite`
+
+```ts api="@rolebook/sharing"
+interface TenantRoleSetWrite {
+  readonly tenantId: string;
+  readonly define: readonly Omit<StoredCustomRole, "definedAtRevision" | "deletedAt">[];
+  readonly remove: readonly { readonly resourceType: string; readonly name: CustomRoleLabel }[];
+  readonly expectedRevision: string;
+  readonly expectedGeneration: string;
+  readonly removedAt: Date;
+  readonly removedBy: ResourceRef;
+  readonly audit: readonly PolicyAuditEvent[];
+}
+```
+
+One `writeTenantRoleSet` call. `removedAt` and `removedBy` are the tombstone time and actor of every
+removed role; `audit` holds one event per change.
+
+### `assertTenantRoleSetWrite`
+
+```ts api="@rolebook/sharing"
+function assertTenantRoleSetWrite(input: TenantRoleSetWrite): void;
+```
+
+The input rules every store applies before it writes: a valid tenant id, at least one change, each
+`(resourceType, name)` at most once across both lists and a valid custom-role name, every defined
+role in the call's tenant, and exactly one audit event per change, each passing
+[`assertPolicyAuditEventFields`](#assertpolicyauditeventfields), naming that tenant,
+that change's resource type and role name as strings, and `custom_role.defined` for a definition or
+`custom_role.deleted` for a removal; every change must be matched by exactly one event.
+Nothing is written when a rule fails. An invalid tenant ID, on the call or on an event, throws
+`PolicyAdministrationError` with code `INVALID_TENANT`; any other invalid audit event field throws
+`PolicyAdministrationError` with code `INVALID_AUDIT_EVENT`; every other failure (no change, a
+role named twice, an invalid role name, a role or event in another tenant, an event that names no
+role change or matches no change, a change with no event) throws `TypeError`.
+
+### `ActivePolicyPointer`
+
+```ts api="@rolebook/sharing"
+interface ActivePolicyPointer {
+  readonly generation: string;
+  readonly digest: string | null;
+}
+```
+
+The active generation and digest; the digest is `null` exactly at generation `"0"`.
+
+### `StoredPolicyVersion`
+
+```ts api="@rolebook/sharing"
+interface StoredPolicyVersion {
+  readonly digest: string;
+  readonly document: string;
+  readonly label?: string;
+  readonly createdAt: Date;
+  readonly createdBy: ResourceRef;
+}
+```
+
+A stored version: digest, canonical document, optional label, creation.
+
+### `PolicyVersionSummary`
+
+```ts api="@rolebook/sharing"
+type PolicyVersionSummary = Omit<StoredPolicyVersion, "document">;
+```
+
+A stored version without its document.
+
+### `PolicyActivation`
+
+```ts api="@rolebook/sharing"
+interface PolicyActivation {
+  readonly generation: string;
+  readonly digest: string;
+  readonly activatedAt: Date;
+  readonly activatedBy: ResourceRef;
+}
+```
+
+One activation: generation, digest, when, and by whom.
+
+### `StoredCustomRole`
+
+```ts api="@rolebook/sharing"
+interface StoredCustomRole {
+  readonly tenantId: string;
+  readonly resourceType: string;
+  readonly name: CustomRoleLabel;
+  readonly template: string;
+  readonly rules: string;
+  readonly definedAtRevision: string;
+  readonly createdAt: Date;
+  readonly createdBy: ResourceRef;
+  readonly updatedAt: Date;
+  readonly updatedBy: ResourceRef;
+  readonly deletedAt?: Date;
+}
+```
+
+A stored custom role row, including tombstones.
+
+### `UndecodableCustomRole`
+
+```ts api="@rolebook/sharing"
+interface UndecodableCustomRole {
+  readonly resourceType: string;
+  readonly name: string;
+  readonly undecodable: true;
+}
+```
+
+An identifiable custom-role row whose other columns do not decode.
+
+### `TenantCustomRoles`
+
+```ts api="@rolebook/sharing"
+interface TenantCustomRoles {
+  readonly revision: string;
+  readonly roles: readonly (StoredCustomRole | UndecodableCustomRole)[];
+}
+```
+
+A tenant's custom-role revision and every row, tombstones included.
+
+### `ExpectedPolicy`
+
+```ts api="@rolebook/sharing"
+interface ExpectedPolicy {
+  readonly generation: string;
+  readonly tenantRolesRevision: string;
+}
+```
+
+The generation and tenant-role revision a versioned mutation started under.
+
+### `PolicyFenceResult`
+
+```ts api="@rolebook/sharing"
+type PolicyFenceResult = true | "policy_generation_changed" | "tenant_roles_changed";
+```
+
+`true`, or why a versioned mutation's policy no longer holds.
+
+### `PolicyAuditEvent`
+
+```ts api="@rolebook/sharing"
+interface PolicyAuditEvent {
+  readonly id: string;
+  readonly tenantId?: string;
+  readonly action:
+    | "policy.version_saved"
+    | "policy.activated"
+    | "custom_role.defined"
+    | "custom_role.deleted";
+  readonly digest?: string;
+  readonly generation?: string;
+  readonly resourceType?: string;
+  readonly roleName?: string;
+  readonly actor: ResourceRef;
+  readonly occurredAt: Date;
+}
+```
+
+One policy-administration audit event.
+
+### `createMemoryPolicyStore`
+
+```ts api="@rolebook/sharing"
+function createMemoryPolicyStore(): MemoryPolicyStore;
+```
+
+An in-memory `PolicyStore` for tests, with a synchronous `fence` for the memory adapter.
+
+### `MemoryPolicyStore`
+
+```ts api="@rolebook/sharing"
+interface MemoryPolicyStore extends PolicyStore {
+  fence(input: {
+    readonly tenantId: string;
+    readonly expectedPolicy: ExpectedPolicy;
+  }): PolicyFenceResult;
+  failWith(error: Error | undefined): void;
+  readAudit(): readonly PolicyAuditEvent[];
+  setCounters(input: {
+    readonly generation?: string;
+    readonly tenantRevisions?: Readonly<Record<string, string>>;
+  }): void;
+  failNextAudit(): void;
+}
+```
+
+The memory store, with `fence`, `failWith`, `readAudit`, `setCounters`, and `failNextAudit`.
+
+### `assertPolicyTenantId`
+
+```ts api="@rolebook/sharing"
+function assertPolicyTenantId(tenantId: unknown): asserts tenantId is string;
+```
+
+Throws `PolicyAdministrationError` (`INVALID_TENANT`) unless the value is a valid opaque ID.
+
+### `assertPolicyAuditEvent`
+
+```ts api="@rolebook/sharing"
+function assertPolicyAuditEvent(event: Pick<PolicyAuditEvent, "id" | "tenantId">): void;
+```
+
+Throws `PolicyAdministrationError` for an audit ID or tenant ID a policy cursor cannot carry.
+
+### `assertPolicyAuditEventFields`
+
+```ts api="@rolebook/sharing"
+function assertPolicyAuditEventFields(event: PolicyAuditEvent): void;
+```
+
+Every field of a policy audit event: `assertPolicyAuditEvent`'s ID and tenant ID, a known `action`,
+an `actor` whose `type` and `id` are opaque IDs, an `occurredAt` that is a valid `Date`, and, when
+present, a `POLICY_DIGEST` `digest`, a `POLICY_GENERATION` `generation` of at most
+`MAX_POLICY_COUNTER`, and string `resourceType` and `roleName`. An invalid tenant ID throws
+`PolicyAdministrationError` with code `INVALID_TENANT`; any other invalid field, the ID included,
+throws `PolicyAdministrationError` with code `INVALID_AUDIT_EVENT`.
+`writeTenantRole`, `deleteTenantRole` and `assertTenantRoleSetWrite` apply it to every event, in
+the memory, SQLite and PostgreSQL stores, before anything is written.
+
+### `assertPolicyDigest`
+
+```ts api="@rolebook/sharing"
+function assertPolicyDigest(digest: unknown): asserts digest is string;
+```
+
+Throws `PolicyAdministrationError` (`INVALID_DIGEST`) unless the value matches `POLICY_DIGEST`.

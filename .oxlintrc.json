@@ -1,0 +1,111 @@
+{
+	// The equivalent of Biome's recommended rules (2.5.14): oxlint's correctness category plus the
+	// rules below. Biome errors and warnings map to "error"; Biome infos map to "warn". Every oxlint
+	// run (`bun run check`, `check:fix` and the CI lint steps) passes `--deny-warnings`, so a "warn"
+	// finding or an unused disable directive fails the check just as an "error" does.
+	"$schema": "./node_modules/oxlint/configuration_schema.json",
+	"plugins": ["eslint", "typescript", "unicorn", "oxc", "jsx-a11y"],
+	"categories": {
+		"correctness": "error"
+	},
+	"ignorePatterns": ["**/dist", "scripts/docs/.snippets", "skills/.snippets", "skills/.release"],
+	"rules": {
+		"eslint/array-callback-return": "error",
+		"eslint/default-case-last": "error",
+		"eslint/eqeqeq": ["error", "always", { "null": "ignore" }],
+		"eslint/no-array-constructor": "warn",
+		"eslint/no-case-declarations": "error",
+		"eslint/no-constructor-return": "error",
+		"eslint/no-extra-label": "warn",
+		"eslint/no-fallthrough": "error",
+		"eslint/no-inner-declarations": "error",
+		"eslint/no-label-var": "error",
+		"eslint/no-labels": ["error", { "allowLoop": true }],
+		"eslint/no-lone-blocks": "warn",
+		"eslint/no-multi-assign": "error",
+		"eslint/no-proto": "error",
+		"eslint/no-prototype-builtins": "error",
+		"eslint/no-redeclare": "error",
+		"eslint/no-regex-spaces": "error",
+		"eslint/no-return-assign": ["error", "always"],
+		"eslint/no-script-url": "error",
+		"eslint/no-self-compare": "error",
+		"eslint/no-sequences": "error",
+		"eslint/no-template-curly-in-string": "error",
+		"eslint/no-unneeded-ternary": "warn",
+		"eslint/no-unused-vars": [
+			"error",
+			{
+				"args": "all",
+				"argsIgnorePattern": "^_",
+				"varsIgnorePattern": "^_",
+				"caughtErrors": "all",
+				"caughtErrorsIgnorePattern": "^_",
+				"ignoreRestSiblings": true
+			}
+		],
+		"eslint/no-useless-constructor": "warn",
+		"eslint/prefer-arrow-callback": "error",
+		"eslint/prefer-const": ["error", { "ignoreReadBeforeAssign": true }],
+		"eslint/prefer-exponentiation-operator": "warn",
+		"eslint/prefer-numeric-literals": "error",
+		"eslint/prefer-object-has-own": "error",
+		"eslint/prefer-regex-literals": "error",
+		"eslint/prefer-rest-params": "error",
+		"eslint/prefer-template": "warn",
+		"eslint/radix": "warn",
+		"jsx-a11y/anchor-ambiguous-text": "error",
+		// Off in eslint-plugin-jsx-a11y's recommended set, no Biome equivalent; flags empty corner cells.
+		"jsx-a11y/control-has-associated-label": "off",
+		"oxc/approx-constant": "error",
+		"oxc/misrefactored-assign-op": "error",
+		"oxc/no-accumulating-spread": "error",
+		"oxc/no-const-enum": "error",
+		"typescript/adjacent-overload-signatures": "error",
+		"typescript/consistent-type-imports": ["error", { "disallowTypeAnnotations": false }],
+		"typescript/no-empty-interface": "error",
+		"typescript/no-empty-object-type": "error",
+		"typescript/no-explicit-any": "error",
+		"typescript/no-extraneous-class": "error",
+		"typescript/no-invalid-void-type": "error",
+		"typescript/no-non-null-assertion": "error",
+		"typescript/no-unnecessary-type-constraint": "warn",
+		"typescript/no-unsafe-function-type": "error",
+		"typescript/prefer-function-type": "warn",
+		"typescript/prefer-literal-enum-member": "error",
+		"typescript/prefer-ts-expect-error": "error",
+		"unicorn/no-document-cookie": "error",
+		"unicorn/no-instanceof-array": "error",
+		// No Biome equivalent; `new Array(length)` preallocates on purpose and builds holes in tests.
+		"unicorn/no-new-array": "off",
+		"unicorn/no-useless-switch-case": "warn",
+		"unicorn/prefer-array-flat-map": "warn",
+		"unicorn/prefer-array-index-of": "warn",
+		"unicorn/prefer-date-now": "error",
+		"unicorn/prefer-node-protocol": "warn",
+		"unicorn/prefer-number-properties": "error"
+	},
+	"overrides": [
+		{
+			// Each wire schema and the type inferred from it share one name; TypeScript keeps the
+			// value and type namespaces apart.
+			"files": ["packages/connector-protocol/src/**"],
+			"rules": {
+				"eslint/no-redeclare": "off"
+			}
+		},
+		{
+			"files": ["**/tests/**"],
+			"rules": {
+				"typescript/no-explicit-any": "off"
+			}
+		},
+		{
+			// The docs code check's helper declarations exist for samples to use, so most are unused here.
+			"files": ["scripts/docs/snippets/**"],
+			"rules": {
+				"eslint/no-unused-vars": "off"
+			}
+		}
+	]
+}

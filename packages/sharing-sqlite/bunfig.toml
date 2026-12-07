@@ -1,0 +1,15 @@
+env = false
+
+[test]
+# Every function and line is reached except the unreachable exit after the busy-retry loop in
+# sql.ts, the defensive throw after migrate.ts creates the resource key, and a line the coverage
+# tool attributes to a thrown-error expression in schema.ts, so lines stay at 0.98 and functions at
+# 1.0. Rolebook Core, sibling packages (including
+# @rolebook/http and @rolebook/server, which only the webhook end-to-end suite loads and which have
+# their own gates), and the tests/ helpers are excluded. Run it after building core and @rolebook/sharing.
+# `dist/**` is this package's own generated build, the same exclusion Sharing uses. Installed-root
+# tests still import that public entry; counting it beside `src` only duplicates compiled modules.
+# No `src` path is ignored.
+coverageThreshold = { lines = 0.98, functions = 1.0 }
+coverageSkipTestFiles = true
+coveragePathIgnorePatterns = ["../../dist/**", "dist/**", "../sharing/**", "../sharing-testkit/**", "../guardrails/**", "../teams/**", "../http/**", "../server/**", "../client/**", "tests/**"]

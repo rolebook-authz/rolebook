@@ -1,0 +1,67 @@
+{
+	"name": "@rolebook/react",
+	"version": "0.1.0",
+	"description": "Headless sharing state and accessible React components for the Rolebook Sharing HTTP API.",
+	"type": "module",
+	"sideEffects": false,
+	"license": "Apache-2.0",
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js"
+		},
+		"./core": {
+			"types": "./dist/core.d.ts",
+			"import": "./dist/core.js"
+		},
+		"./admin": {
+			"types": "./dist/admin.d.ts",
+			"import": "./dist/admin.js"
+		}
+	},
+	"scripts": {
+		"build": "bun run clean && tsc -p tsconfig.json",
+		"clean": "test ! -e dist || find dist -mindepth 1 -depth -delete",
+		"typecheck": "tsc -p tsconfig.json --noEmit",
+		"typecheck:tests": "tsc -p tsconfig.tests.json",
+		"test": "bun test tests",
+		"test:e2e": "playwright test -c e2e/playwright.config.ts",
+		"test:a11y": "playwright test -c e2e/playwright.config.ts axe.spec.ts",
+		"demo": "bun example/server.ts",
+		"test:coverage": "bun ../../.github/scripts/check-bun-version.ts && bun test tests --coverage",
+		"verify": "bun run typecheck && bun run typecheck:tests && bun run build && bun run test:coverage"
+	},
+	"peerDependencies": {
+		"@rolebook/client": "^0.1.0",
+		"@rolebook/sharing": "^0.1.0",
+		"react": ">=18.3.0 <20"
+	},
+	"devDependencies": {
+		"@axe-core/playwright": "4.14.0",
+		"@happy-dom/global-registrator": "21.0.4",
+		"@playwright/test": "1.63.0",
+		"@rolebook/client": "workspace:*",
+		"@rolebook/server": "workspace:*",
+		"@rolebook/sharing": "workspace:*",
+		"@types/react": "19.3.0",
+		"@types/react-dom": "19.3.0",
+		"react": "19.3.1",
+		"react-dom": "19.3.1"
+	},
+	"author": "Amakinto",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/rolebook-authz/rolebook",
+		"directory": "packages/react"
+	},
+	"files": [
+		"dist",
+		"README.md",
+		"LICENSE",
+		"NOTICE"
+	],
+	"publishConfig": {
+		"access": "public",
+		"provenance": true
+	}
+}

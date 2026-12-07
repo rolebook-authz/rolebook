@@ -1,0 +1,443 @@
+# @rolebook/better-auth
+
+A [Better Auth](https://www.better-auth.com) 1.7.14 plugin for Rolebook Sharing. It serves the seven
+Sharing operations, and `sharing.executeIfUnchanged`, the conditional form of `sharing.execute`,
+from the Better Auth session, adds a session-scope endpoint, and ships a
+Better Auth client plugin and React bindings for `@rolebook/react`.
+
+The actor and the tenant always come from Better Auth's authoritative session: the signed-in user
+and the session's active organization. Nothing in a request body, a client-side scope or a
+`customSession` projection selects them. Sharing decisions, fences and error mapping are the
+existing ones of `@rolebook/sharing`, its SQL adapters and `@rolebook/server/core`; this package
+owns admission only.
+
+| Entry | Exports | Runtime |
+| --- | --- | --- |
+| `@rolebook/better-auth` | `createBetterAuthSharing`, `rolebook`, `getRolebook`, `getRolebookMigrations`, and everything in `/core` | server |
+| `@rolebook/better-auth/core` | `createBetterAuthCoreBinding`, `buildBetterAuthBindInput`, `parseBetterAuthMemberRoles` | server |
+| `@rolebook/better-auth/postgres` | `createPostgresBetterAuthSharing` | server |
+| `@rolebook/better-auth/sqlite` | `createSqliteBetterAuthSharing` | server |
+| `@rolebook/better-auth/client` | `rolebookClient`, `createScopeController` | browser |
+| `@rolebook/better-auth/react` | `RolebookSharingProvider`, `useRolebookScope`, `useCan` | browser |
+
+Rolebook is not on npm yet, and the npm package named `rolebook` is an unrelated project, so do
+not install it. The application provides the peers: `better-auth >=1.7.14 <1.8`, `rolebook ^4` and
+`@rolebook/sharing` (required by every entry except `/core`: the plugin, the SQL adapters and
+`@rolebook/server/core` must share one Sharing module instance, so it is a peer, marked optional only
+for the Sharing-free `/core` entry); for the server, the SQL adapter you use (`@rolebook/sharing-postgres` or
+`@rolebook/sharing-sqlite`) and optionally `@rolebook/teams`; for the browser entries,
+`@rolebook/client`, `nanostores`, and for React, `@rolebook/react` and `react >=18.3 <20`.
+`@rolebook/server`, `@rolebook/http` and `@rolebook/sharing-better-auth` are dependencies. The root
+entry's types name neither SQL adapter package, so an application that installs only one of them
+type-checks with `skipLibCheck: false`.
+
+## Supported configuration
+
+| Area | Support |
+| --- | --- |
+| Better Auth | 1.7.14 (`>=1.7.14 <1.8`), with the organization plugin and server-side sessions |
+| Database | PostgreSQL through Better Auth's built-in Kysely database (a `pg` `Pool`), the same pool for Rolebook; or SQLite (below) |
+| Teams | Better Auth organization teams, PostgreSQL only |
+| Refused at startup | ORM/adapter-backed databases (Prisma, Drizzle, MongoDB, memory) and any Better Auth without its built-in Kysely database (`ADAPTER_UNSUPPORTED`), stateless sessions (no database), a different database object, a missing organization plugin, a Better Auth model named like a Rolebook table |
+| `better-auth/minimal` | Refused. Given a database object it fails in Better Auth itself ("Direct database connection requires Kysely") before any plugin initializes; given an adapter or only secondary storage, `@rolebook/core` refuses it with `ADAPTER_UNSUPPORTED` |
+| SQLite | One existing database file. Better Auth keeps its raw `bun:sqlite` connection; the kit opens and owns separate Rolebook worker connections to the same file (see [SQLite](#sqlite)). Teams are not available on SQLite |
+| Browser | Cookie sessions; `BroadcastChannel` is used when present |
+
+## Server
+
+Build the kit before `betterAuth()`. Nothing in the kit needs the `auth` object.
+
+On PostgreSQL, `storage.executor` must be the very object `createPgExecutor(pool)` returns. Strict listing
+(`sharing.listAccessible`) opens its read-only page only on that checked executor. With a proxy or
+wrapper in its place, every page answers `503 ACCESS_LISTING_UNAVAILABLE` (`capability_missing`).
+
+```ts
+import { createHmacInvitationTokens, generateListingCursorKey } from "@rolebook/sharing";
+import { createPgExecutor } from "@rolebook/sharing-postgres";
+import { betterAuth } from "better-auth";
+import { organization } from "better-auth/plugins";
+import { createBetterAuthSharing, rolebook } from "@rolebook/better-auth";
+import pg from "pg";
+
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+
+export const kit = await createBetterAuthSharing({
+	storage: { dialect: "postgres", pool, executor: createPgExecutor(pool) },
+	definition: { policy, resources: { project: projectSharing } }, // resources without `adapter`
+	descriptors: { project: projectDescriptor }, // a PostgresResourceDescriptor per resource type
+	invitationTokens: createHmacInvitationTokens(process.env.INVITATION_KEY!),
+	listingCursorKey: process.env.LISTING_CURSOR_KEY!, // from generateListingCursorKey()
+});
+
+export const auth = betterAuth({
+	database: pool, // the very same pool object
+	emailAndPassword: { enabled: true },
+	plugins: [organization(), rolebook(kit)],
+});
+```
+
+`createBetterAuthSharing()` builds, in order:
+
+- the kit's identity over Better Auth's own rows. It reads `member` and `user` (every lookup names
+  both the organization and the user) and, with `teams: { enabled: true }`, `team` and `teamMember`,
+  through the Rolebook executor, using the `@rolebook/sharing-better-auth` principal and Better Auth
+  teams. Operations resolve through it, and strict listing pages resolve through the same function
+  inside the page's own read-only transaction;
+- the PostgreSQL membership, invitation-recipient and (when mapped) workspace-role fences;
+- one `createPostgresSharingAdapter` per descriptor, each given that page identity;
+- Sharing and `createSharingCore`. With `storage.policyStore` set, these are built later, by
+  `apply()` (see [Versioned policy](#versioned-policy-postgresql)).
+
+The kit is frozen. `rolebook(kit)` accepts only a kit built by `createBetterAuthSharing()`, and its
+`init` runs no SQL.
+
+### SQLite
+
+Open the database file by its absolute canonical path and configure Better Auth's connection
+before building the kit; the kit only checks these settings and never changes them:
+
+```ts
+import { Database } from "bun:sqlite";
+
+const database = new Database("/srv/app/data/app.db"); // absolute, canonical, existing file
+database.exec("PRAGMA journal_mode = WAL");
+database.exec("PRAGMA foreign_keys = ON");
+database.exec("PRAGMA synchronous = FULL");
+database.exec("PRAGMA busy_timeout = 0");
+
+const kit = await createBetterAuthSharing({
+	storage: { dialect: "sqlite", database }, // optional maxConnections, 1..32 (default 4)
+	definition,
+	descriptors: { project: projectDescriptor }, // a SqliteResourceDescriptor per resource type
+	invitationTokens,
+	listingCursorKey,
+});
+const auth = betterAuth({ database, plugins: [organization(), rolebook(kit)] });
+```
+
+- **Identity.** `database.filename` must be an absolute path equal to its `realpath`, and the
+  connection's `main` database must be that file. In-memory, temporary and `file:` URI databases,
+  relative paths, `.`/`..` segments, repeated separators and symlink aliases are refused
+  (`SQLITE_FILE_IDENTITY`). Better Auth must receive the very same `Database` object
+  (`DATABASE_MISMATCH` otherwise).
+- **Connection policy.** WAL, `foreign_keys = ON`, `synchronous = FULL` and `busy_timeout = 0` on
+  Better Auth's connection are checked when the kit is built and again by
+  `getRolebookMigrations(auth).apply()` (`SQLITE_CONNECTION_POLICY`). `busy_timeout` must be 0: a
+  synchronous busy wait on Better Auth's connection would block the event loop the Rolebook
+  workers need.
+- **Two connections.** Rolebook's reads, writes, fences and migrations run on the kit's own
+  worker connections (`@rolebook/sharing-sqlite/bun-query`); no Better Auth statement can join a
+  Rolebook transaction or the reverse. Readiness also checks that those connections open the
+  verified file.
+- **Contention.** With `busy_timeout = 0`, a write that meets the other connection's open write
+  transaction fails instead of waiting on the lock. Better Auth reports its own write error (for
+  example `422 FAILED_TO_CREATE_USER` on sign-up). A conflicting Rolebook core-storage operation fails
+  closed as `503` after the SQLite adapter's bounded retries, with no partial Rolebook state. The
+  public plugin endpoint first obtains an authoritative Better Auth session, and that admission may
+  wait while a Better Auth transaction is open. There is no promise of an immediate HTTP `503`,
+  cancellation or latency bound for endpoint requests. Nothing retries a failed request for the
+  caller.
+- **Lifetime.** The kit owns its worker connections; `await kit.close()` closes them (idempotent).
+  After that, every Rolebook operation request is refused at admission with
+  `503 SHARING_SCHEMA_UNAVAILABLE`, before the core runs, including on a server that has already
+  answered requests. It never closes Better Auth's database: on shutdown, close the kit first, then
+  dispose of Better Auth and its `Database`.
+
+`kit.adapters.<type>` is the storage adapter of each resource type. From the root entry it is a
+`RolebookResourceAdapter`, the part both backends share: the Sharing storage adapter and
+`initializeResource`, which the application calls after inserting a resource row.
+
+Transaction-bound lifecycle work uses each backend's own transaction type. This covers
+`withLifecycleTransaction`, `initializeResourceInTransaction`, deletion and moves. For it, build the
+kit through the entry for your database:
+
+```ts
+import { createPostgresBetterAuthSharing } from "@rolebook/better-auth/postgres";
+// or: import { createSqliteBetterAuthSharing } from "@rolebook/better-auth/sqlite";
+
+const kit = await createPostgresBetterAuthSharing({ storage: { dialect: "postgres", pool, executor }, ... });
+await kit.adapters.project.withLifecycleTransaction((transaction) =>
+	kit.adapters.project.initializeResourceInTransaction(transaction, input),
+);
+```
+
+Each of these entries accepts only its own `storage.dialect`, which is checked by type and at run
+time. It returns the same kit `createBetterAuthSharing()` builds, typed with
+`PostgresSharingAdapter` or `SqliteSharingAdapter`. Both entries are server only.
+
+### Endpoints
+
+| Method and path | Purpose |
+| --- | --- |
+| `POST /rolebook/v1/sharing.authorize`, `.permissions`, `.describeAccess`, `.listAccessible`, `.auditHistory`, `.execute`, `.explain` | The existing Sharing wire, unchanged: `@rolebook/client` and the Python, Go and Rust SDKs work with `baseUrl` `<Better Auth base URL>/rolebook` |
+| `GET /rolebook/scope` | `{ status: "ready", scope: { actor, tenant, policy } }`, `{ status: "no_active_organization" }`, or `401 UNAUTHENTICATED` |
+
+They are not Better Auth actions: they add nothing to `auth.api` or to path-inferred client
+methods. Every response is `cache-control: no-store`, `x-content-type-options: nosniff`, JSON.
+
+For each operation, in order:
+
+1. no HTTP request → `400 INVALID_REQUEST`;
+2. Rolebook CSRF: same-origin, or an `Origin` listed exactly in Better Auth's `trustedOrigins`
+   (wildcards are not honoured), whatever Better Auth's own origin settings are → else `403 CSRF`;
+3. `Content-Type: application/json` → else `415 UNSUPPORTED_MEDIA_TYPE`;
+4. Better Auth's authoritative session (cookie cache bypassed whenever sessions are stored
+   server-side) with an active organization → else `401 UNAUTHENTICATED`;
+5. if the request carries `x-rolebook-actor` or `x-rolebook-tenant` and either differs from the
+   session → `401 UNAUTHENTICATED` "Session scope changed". This follows Better Auth's own
+   session read and precedes any Rolebook core or storage call;
+6. the kit is open (checked on every request) and the Rolebook tables exist → else
+   `503 SHARING_SCHEMA_UNAVAILABLE` (reported);
+7. `@rolebook/server/core` decodes, dispatches and maps errors exactly as `createSharingHandler`.
+
+`GET /rolebook/scope` applies the CSRF check and the session read, and ignores the expected-scope
+headers. What it depends on differs by kit:
+
+| Kit | Scope for a session with an active organization |
+| --- | --- |
+| Static (no `policyStore`) | Does not depend on the Rolebook tables: `{ status: "ready", scope }` with the `static:<version>` label. |
+| Versioned (`policyStore`) | Checks readiness first. Before `apply()`, after `kit.close()`, or when the readiness probe fails or rejects (tables missing or unreachable), it answers `503 SHARING_SCHEMA_UNAVAILABLE`. Otherwise it answers `{ status: "ready", scope }` with the `<generation>:<digest>` label. |
+
+A missing session is `401` and no active organization is `{ status: "no_active_organization" }` for
+both kinds of kit. An operation, or a versioned scope request, whose readiness probe is still in flight
+when the kit closes also answers `503 SHARING_SCHEMA_UNAVAILABLE`, not a server error.
+
+Rate-limit rules cover `/rolebook/v1/*` (120 per minute) and `sharing.explain` (10 per minute)
+when Better Auth rate limiting is enabled; `sharing.explain` also always uses the Sharing
+`inspection.limiter`.
+
+Server-side code uses the session too:
+
+```ts
+import { getRolebook } from "@rolebook/better-auth";
+
+const rolebookFor = getRolebook(auth);
+const scope = await rolebookFor.forRequest(request.headers); // throws RolebookUnauthenticatedError
+if (await scope.can({ type: "project", id }, "update")) {
+	// ...
+}
+```
+
+With `auth` from `betterAuth({ plugins: [organization(), rolebook(kit)] })`, `can()` and
+`forTenant()` are typed by the kit's own resources: a resource type or action the kit does not
+declare is a type error. A loosely typed instance (for example `RolebookAuthLike`) gets string
+resource types and actions.
+
+### Member removal
+
+Every operation rechecks current organization membership, so a removed user loses access at once.
+Their resource membership rows would otherwise stay and apply again if the same user were added back.
+By default the plugin revokes them after Better Auth's `/organization/remove-member` and
+`/organization/leave` (HTTP or `auth.api`), with `removeMemberAccess(kit, { organizationId, userId })`:
+one ordinary `revokeMember` per resource, run as the resource's owner, guarded by
+`expectedSharingRevision` and a non-membership recheck so delayed cleanup never revokes a rejoined
+member's access, and audited as `member.revoked`. Resources the user owns are counted and left
+alone; transfer them. The removal has already committed, so refused revocations and per-type
+failures (including hierarchy-enrolled tenants where direct flat adapter enumeration throws
+`HierarchyUnavailableError`) go to `onInternalError` without aborting remaining resource types or
+changing Better Auth's answer. A member row deleted any other way runs no hook: call
+`removeMemberAccess()` yourself. `rolebook(kit, { memberRemoval: "retain" })` keeps the rows.
+
+## Migrations
+
+Better Auth 1.7.14 runs no plugin migrations, and its schema model cannot express Rolebook's
+composite keys, `ON UPDATE RESTRICT` foreign keys, checks, triggers or reviewed rollbacks. The
+plugin registers every Rolebook table with Better Auth as a `disableMigration` model, so
+`getSchema` lists it and Better Auth's migration and schema check leave it alone. The tables come
+from the existing `@rolebook/sharing-postgres` generators through an explicit plan:
+
+```ts
+import { getRolebookMigrations } from "@rolebook/better-auth";
+
+await (await auth.$context).runMigrations(); // or `npx auth migrate`
+await createApplicationTables(); // the resource tables the descriptors name
+await getRolebookMigrations(auth).apply();
+```
+
+The plan has `steps` and `compile()` for review, `apply()`, and `rollback({ dropAudit })`, which
+keeps audit tables unless asked and reports `dataLoss`. Every step is idempotent. No DDL runs at
+startup or during requests; until `apply()` has run, the operations answer
+`503 SHARING_SCHEMA_UNAVAILABLE`.
+
+### Versioned policy (PostgreSQL)
+
+With `storage.policyStore`, `createBetterAuthSharing()` returns a registered kit that is not yet
+initialized. Its migration plan includes the policy-store tables. Building the kit reads, seeds and
+migrates nothing; neither does `rolebook(kit)` nor any request. The order stays the same: Better
+Auth's migration, the application's tables, then `await getRolebookMigrations(auth).apply()`.
+
+`apply()` is the only way the kit becomes ready:
+
+1. It runs the idempotent policy-store and sharing steps.
+2. It builds the versioned Sharing instance, which seeds and activates the policy on an empty store.
+3. It builds the core and the `"<generation>:<digest>"` policy label.
+4. It publishes them together.
+
+Concurrent calls share one attempt. A failed `apply()` leaves the kit uninitialized and can be called
+again. A later `apply()` re-runs only the idempotent steps and never seeds again.
+
+Until `apply()` has initialized the kit, and after `kit.close()`:
+
+- Every `POST /rolebook/v1/*` request with a valid session answers `503 SHARING_SCHEMA_UNAVAILABLE`,
+  and so does `GET /rolebook/scope` once the session has an active organization. A missing session is
+  still `401`, and no active organization is still `{ status: "no_active_organization" }`. No
+  provisional policy label is ever returned.
+- `kit.sharing`, `kit.core` and `kit.policyLabel()` throw `RolebookConfigurationError` with the code
+  `MIGRATIONS_PENDING`, or `KIT_CLOSED` after close.
+- `getRolebook(auth).forRequest()` throws the same error after reading the session, before any
+  Rolebook call.
+
+`kit.close()` is terminal. An `apply()` in flight when the kit closes publishes nothing and rejects
+with `KIT_CLOSED`. A kit without `policyStore` is ready as soon as it is built, as before.
+
+## Core binding without Sharing
+
+`@rolebook/better-auth/core` binds Better Auth to Rolebook Core alone, with no kit and no Sharing
+tables. Its runtime import graph imports zero `@rolebook/*` modules (its only Rolebook import is
+type-only), so importing it never loads Sharing. This is a property of the `/core` entry's runtime
+imports, not of the package's install: `@rolebook/sharing` remains a peer of the package's other
+dependencies. A Hono `Context` can be passed directly as the binding source; with Express or
+Fastify, the `getBinding` callback converts `request.headers` to Web `Headers` first.
+
+```ts
+import { createBetterAuthCoreBinding } from "@rolebook/better-auth/core";
+import { createRolebookMiddleware } from "@rolebook/core/middleware/hono";
+
+const authorization = createRolebookMiddleware({
+  policy,
+  getBinding: createBetterAuthCoreBinding({
+    auth, // betterAuth({ database, plugins: [organization()] })
+    roleMap: { owner: "workspace_admin", admin: "workspace_admin", member: "workspace_member" },
+  }),
+});
+```
+
+Per request it reads Better Auth's authoritative session (cookie cache bypassed) and the organization
+plugin's `getActiveMember`, requires both to name the same user and organization, and maps each role
+token through `roleMap` to a Rolebook role assigned at `{ type: "workspace", id: organizationId }`
+(`subjectType`, `workspaceResourceType` and `appliesTo` change the defaults). Role tokens are split on
+commas without trimming, exactly as Better Auth splits them; a token with surrounding whitespace
+refuses the binding. Unmapped tokens are ignored, or refuse the binding with `unknownRole: "reject"`.
+`loadExtras` adds application assignments, flat group principals, subject attributes or context after
+the member is verified. Anything missing or inconsistent binds nothing (a `401` in the middleware).
+
+The default reads are used only when nothing else in the configuration can answer them. Construction
+throws `BetterAuthCoreConfigurationError`: `STATELESS_SESSIONS_UNSUPPORTED` without a database or
+secondary storage, `ORGANIZATION_PLUGIN_REQUIRED` without the organization plugin's
+`getActiveMember`, and `CUSTOM_SESSION_UNSUPPORTED` for `customSession`, another plugin's
+`getSession` or `getActiveMember`, a second organization plugin, or any request hook (including the
+`rolebook()` plugin's member-removal hook). The same check runs again, once it passes, on the
+effective options of `await auth.$context` before the first request, because a plugin's `init()` can
+add hooks and plugins. For such configurations pass your own authoritative `resolveSession` and
+`getMember`. `getActiveMember` answers for "no member" (`401`, `403`, `404`, and `400` with
+`NO_ACTIVE_ORGANIZATION` or `MEMBER_NOT_FOUND`) bind nothing; server errors propagate.
+`buildBetterAuthBindInput` builds the same `BindInput` from a session and member row the application
+has already loaded.
+
+## Client
+
+```ts
+import { createAuthClient } from "better-auth/client";
+import { organizationClient } from "better-auth/client/plugins";
+import { rolebookClient } from "@rolebook/better-auth/client";
+
+export const authClient = createAuthClient({
+	plugins: [organizationClient(), rolebookClient()],
+});
+```
+
+`authClient.rolebook.fetchScope()` reads `GET /rolebook/scope` through Better Auth's configured
+`$fetch` (its base URL, `customFetchImpl` and plugins), never `globalThis.fetch`, with a 10 s
+timeout, and validates the answer strictly. `sharingClientFor(scope, sharingBase, onUnauthenticated)`
+builds the existing `@rolebook/client` POST client against the same base URL, with cookies and the
+`x-rolebook-actor` / `x-rolebook-tenant` refusal headers only; any 401 calls `onUnauthenticated` and
+is rethrown unchanged.
+
+`createScopeController({ rolebook: authClient.rolebook })` is the framework-neutral scope state:
+`inert`, `verifying`, `ready`, `signed_out`, `no_active_organization`, `unavailable`. Its
+constructor touches nothing. `start()` listens for window focus, the page becoming visible, an
+optional same-origin `BroadcastChannel` message, and session or organization changes made through
+this auth client (sign-in, sign-out, set-active, leave and the others), then reads the scope. Each
+trigger publishes `verifying` before it reads; an older read's answer is discarded; a failure never
+restores the previous scope; terminal states do not retry on their own. A tab posts a
+`scope-changed` message only when it saw its own scope change. `stop()` removes everything.
+
+## React
+
+```tsx
+import { RolebookSharingProvider, useCan } from "@rolebook/better-auth/react";
+import { MembersList } from "@rolebook/react";
+
+<RolebookSharingProvider
+	authClient={authClient}
+	scopeContext={mfaLevel} // optional, view identity only
+	actions={{ members: "manage_members", invitations: "manage_invitations" }}
+	fallback={<Spinner />}
+	signedOut={<SignIn />}
+	noActiveOrganization={<ChooseOrganization />}
+	unavailable={(code, retry) => <Retry code={code} onRetry={retry} />}
+	onInvitationIssued={handOverInvitation}
+>
+	<MembersList resource={project} />
+</RolebookSharingProvider>;
+```
+
+The provider renders `@rolebook/react`'s `SharingProvider` with the server's actor, organization
+and policy plus `scopeContext`, normalized by the kit's own `normalizeScope`. `scopeContext` never
+leaves the browser and never authorizes anything. Any change of actor, organization, policy or
+context remounts the kit view, so drafts, caches and outcomes of one view never appear in another;
+durable unresolved commands still block, as the kit requires.
+
+While a scope is re-read the previous view stays mounted but `hidden` and `aria-busy`, and a
+capture-phase fence on its wrapper cancels every click, submit and activation key (Enter, Space)
+inside it before its own handlers run, so none of its controls can start an operation; an operation
+already in flight is not cancelled. Terminal states unmount it. Each mounted view has its own gate: open from render, closed by its own layout
+cleanup, reopened only by its own layout setup (Strict Mode replay, Offscreen show). Once a view is
+closed, its reads reject before any request (`SharingHttpError` `UNEXPECTED_RESPONSE`
+"view closed") and an invitation it issued is not handed to `onInvitationIssued` (the kit records a
+failed delivery; revoke and reissue it). `execute` itself is never blocked.
+
+`useCan(resource, action)` returns `{ hint, status, code, reload }`: `no_hint` until the server
+answers, keyed by the full view identity, re-read after a mutation and when its freshness window
+ends. It is a hint for showing a control, never a grant.
+
+On the server the provider renders `fallback` and reads nothing.
+
+## Verified behaviour
+
+The package tests run against a real Better Auth 1.7.14 server. The PostgreSQL 18 suites run with
+`ROLEBOOK_POSTGRES_TEST_URL`.
+
+- `tests/server-postgres.test.ts` covers:
+  - migrations, readiness, no DDL on requests, restricted key updates and rollback plans;
+  - session revocation with the cookie cache on;
+  - member-removal and team-member-removal races against grants;
+  - a team join committed between a grant's authorization and its mutation transaction;
+  - stale expected-scope headers, refused with zero Rolebook executor calls (Better Auth's
+    authoritative session read comes first).
+- `tests/listing-postgres.test.ts` covers strict `sharing.listAccessible` pages on
+  `createPgExecutor(pool)` itself:
+  - pages and cursor continuation, a forged cursor, and tenant isolation;
+  - identity read only through the page transaction;
+  - a removed member refused with `503 ACCESS_LISTING_UNAVAILABLE` (`identity_evidence_missing`), and a
+    malformed Better Auth directory failing closed;
+  - team-granted pages before and after a team change, and a team move committed during an open page
+    (one whole snapshot).
+- `tests/versioned-postgres.test.ts` covers the versioned kit through the documented order only:
+  - the exact 503 before `apply()` with no Rolebook SQL, one seed, the real `<generation>:<digest>` label,
+    an idempotent reapply, and a published next generation that changes the label and the decisions;
+  - a failed `apply()` that recovers, and a close during `apply()`;
+  - a rejected readiness probe and a close while an operation or the scope awaits readiness (exact
+    503, no core call, no effect);
+  - strict listing on the production executor that follows the published policy generation.
+- `journey/signup-share.test.ts` is the executable version of the sign-up → organization → invite →
+  share → revoke flow.
+- `tests/sqlite-construction.test.ts` covers:
+  - the SQLite file identity and connection-policy refusals;
+  - contention in both directions: Better Auth sign-up against a held Rolebook writer, and a Rolebook
+    core-storage operation through `kit.core.run` against a held Better Auth sign-up transaction;
+  - the journey on the same file after contention;
+  - `kit.close()` before and after the plugin has served requests, and a close while a request awaits
+    readiness.
+- `tests/listing-sqlite.test.ts` covers strict pages on the real-file worker executor.
+- The React matrix runs on React 19.3 and 18.3.

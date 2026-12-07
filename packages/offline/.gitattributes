@@ -1,0 +1,2 @@
+# Exact signed fixtures and their expected bytes must not undergo line-ending conversion.
+tests/fixtures/offline-v1/** -text

@@ -1,0 +1,85 @@
+---
+title: Access models
+description: How Rolebook models RBAC, ABAC, ACLs, ReBAC, and field-level permissions with one policy and one evaluator.
+---
+
+Rolebook does not make you pick one access model. RBAC, ABAC, ACLs, relationship patterns, and
+field-level permissions are all expressed with the same three things: a **policy** of scoped roles and
+rules, **assignments** that give a subject a role at a scope, and a **trusted resource** with its
+ancestry and attributes. One evaluator, `@rolebook/core`, decides them all, with deny before allow.
+
+## The map
+
+| Model | The question it answers | How Rolebook models it | Read |
+| --- | --- | --- | --- |
+| **RBAC** | Which role does this person hold here? | Roles declared at a `scope` resource type, granted by assignments to a concrete scope resource, covering `self` or `descendants` | [Roles and scopes](/docs/roles-and-scopes), [Subjects and assignments](/docs/subjects-and-assignments) |
+| **ABAC** | Do the attributes of the person, the item, or the request allow it? | A rule's `where` condition over `subject.*`, `resource.*`, and `context.*` facts | [Conditions, facts, and fields](/docs/conditions-and-fields#conditions), [Fact schemas](/docs/fact-schemas) |
+| **ACL** | Who is on this item's list, and with which role? | A role scoped to the item's own type, assigned per item. With Sharing, owners, members, invitations, and expiry are stored for you. | [ACL recipe](/docs/recipes/acl), [Resource sharing](/docs/sharing) |
+| **ReBAC** | Does a relationship (folder, team, owner) reach this item? | A bounded parent chain, folder-scoped roles, inherited sharing, team principals, and owner conditions | [ReBAC patterns and boundaries](/docs/relationship-patterns), [Teams](/docs/teams) |
+| **Field-level** | Which fields of this item may this person read or change? | A rule's `fields` patterns, checked per request `field`, and a read projection of the allowed fields | [Fields](/docs/conditions-and-fields#fields), [Projecting allowed fields](/docs/conditions-and-fields#projecting-allowed-fields) |
+
+## One policy, every model
+
+Each model is a property of a rule, not a separate engine. This policy uses four of them at once:
+
+```ts
+import { definePolicy } from "@rolebook/core";
+
+export const policy = definePolicy({
+  version: "1.0.0",
+  resources: {
+    workspace: { actions: ["read"] },
+    document: { parent: "workspace", actions: ["read", "update"] },
+  },
+  roles: {
+    // RBAC: a workspace role that reaches every document below the workspace.
+    workspace_member: {
+      scope: "workspace",
+      rules: [
+        { effect: "allow", permission: "workspace:read" },
+        // ABAC: members read only published documents.
+        {
+          effect: "allow",
+          permission: "document:read",
+          where: { fact: "resource.status", operator: "equals", value: "published" },
+        },
+      ],
+    },
+    // ACL: a role scoped to one document, assigned per document.
+    document_editor: {
+      scope: "document",
+      rules: [
+        { effect: "allow", permission: "document:read" },
+        // Field-level: editors change the title and body, never the owner.
+        { effect: "allow", permission: "document:update", fields: ["title", "body"] },
+      ],
+    },
+  },
+});
+```
+
+The fifth, ReBAC, comes from the inputs: an assignment at `workspace` with `appliesTo: "descendants"`
+reaches the document through its ancestry, and [teams](/docs/teams) expand a group into the principals
+of a check.
+
+## What stays the same across models
+
+- **Deny wins.** A matching explicit deny overrides every matching allow, whichever model each rule uses.
+- **Unknown never grants.** A missing fact, an unknown role, or malformed input denies with a stable code.
+- **Your application owns the facts.** Rolebook evaluates the subject, assignments, and resource you pass;
+  it does not fetch them. Sharing and the identity adapters load them for you when you use them.
+- **Relationships are bounded.** One parent per resource, at most 16 ancestors, and team lineage of at
+  most four hops. For arbitrary relation graphs with intersection or exclusion, see
+  [when a tuple graph changes the answer](/docs/relationship-patterns#when-a-tuple-graph-changes-the-answer).
+
+<Cards>
+  <Card title="Run your first check" href="/docs/getting-started">
+    Define a policy, bind a subject, and check a permission in four steps.
+  </Card>
+  <Card title="ACL recipe" href="/docs/recipes/acl">
+    Scoped roles, explicit deny, revocation, and membership commands.
+  </Card>
+  <Card title="Resource sharing" href="/docs/sharing">
+    Owners, members, invitations, and audit stored in your own database.
+  </Card>
+</Cards>

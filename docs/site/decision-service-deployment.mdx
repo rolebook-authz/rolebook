@@ -1,0 +1,478 @@
+---
+title: Decision service deployment
+description: "The decision service sidecar and container, JWKS and mTLS credential verifiers, Sharing authority providers, and the Go, Python and Rust decision clients."
+---
+
+These optional entries of `@rolebook/decision-service` turn the [decision service](/docs/decision-service)
+into a runnable deployment. Each is a separate import, so a host that mounts `service.fetch` itself
+loads none of them. The engine stays the only evaluator: the listener, verifiers and providers move
+bytes and facts, and the SDK clients only call the service.
+
+| Entry | Provides |
+| --- | --- |
+| `@rolebook/decision-service/server` | A hardened HTTP/TLS listener and the container entry point |
+| `@rolebook/decision-service/jwks` | A JWT access-token verifier backed by a JWKS |
+| `@rolebook/decision-service/mtls` | A TLS client-certificate verifier and a Bearer-or-certificate composite |
+| `@rolebook/decision-service/sharing-postgres` | An authority provider over Sharing's PostgreSQL tables |
+| `@rolebook/decision-service/sharing-sqlite` | An authority provider over Sharing's SQLite tables |
+
+Each still needs qualifying against your real issuer, trust anchors and data. See the
+[deployment responsibilities](/docs/decision-service#deployment-responsibilities).
+
+## Run the sidecar
+
+```ts title="sidecar.ts" group=sidecar
+import { createDecisionService, type DecisionServiceConfig } from "@rolebook/decision-service";
+import { createDecisionServer } from "@rolebook/decision-service/server";
+
+declare const config: DecisionServiceConfig; // clock, random source, verifier and registry
+declare const key: string; // PEM private key of the server certificate
+declare const cert: string; // PEM server certificate
+declare const ca: string; // PEM trust anchors for client certificates
+
+const service = createDecisionService({ ...config, transportAuth: "bearer_or_mtls" });
+const server = createDecisionServer({ service, tls: { key, cert, ca, requestCert: true } });
+await server.listen({ port: 8443, host: "0.0.0.0" });
+process.once("SIGTERM", () => void server.close());
+```
+
+The listener reads the raw request before a `Request` exists. A target with `%`, a query or
+fragment, `//`, a dot segment or a character outside the path grammar is 404. A repeated
+`Authorization` header is 401, a repeated `Content-Type` or `Content-Encoding` is 415, a repeated
+`Content-Length` or `Host` is 400, and `Transfer-Encoding` must be absent or one `chunked`. Every
+refusal has the service's own response shape and request ID.
+
+With `tls.requestCert`, the handshake must verify the client certificate against `ca`; the
+verified certificate reaches the service as `transport.peerCertificate`. Client-certificate and
+forwarding headers (`x-forwarded-*`, `forwarded`, `x-real-ip`, `x-client-cert*`, `ssl-client-*`,
+`x-ssl-client*`, `x-client-verify`) are always removed. Behind a proxy that terminates mTLS, set
+`proxyClientCertificate: { header, trustedProxyAddresses, decode }`: only a connection from one of
+those addresses may supply a certificate, and only through that one header.
+
+| Budget | Default |
+| --- | --- |
+| Request body, counted on the wire (`maxBodyBytes`) | 257 KiB, then 413 |
+| Request headers (`maxHeaderBytes`) | 16 KiB |
+| Header fields | 128, then 431 |
+| Headers deadline (`headersTimeoutMs`) | 10 seconds |
+| Request deadline (`requestDeadlineMs`) | 10 seconds, then 504 |
+| Keep-alive idle (`keepAliveTimeoutMs`) | 5 seconds |
+| Requests in flight (`maxInFlight`) | 64, then 503 `service_busy` |
+| Graceful drain (`drainTimeoutMs`) | 10 seconds |
+| Readiness wait per `/readyz` request (`readinessTimeoutMs`) | 2 seconds, then 503 |
+
+`GET /healthz` answers 200 while the process serves. `GET /readyz` answers 200 only while the
+listener is open, not draining, and an optional `readiness()` hook resolves `true`. Concurrent
+`/readyz` requests share one in-flight `readiness()` call, and each answers 503 once
+`readinessTimeoutMs` passes or shutdown starts. The header field count is checked before the
+duplicate and proxy-field checks; the server never silently truncates the header list. With
+`metrics: { prometheus: true }`, `GET /metrics` exposes request counts by route and status, an
+in-flight gauge, a duration histogram, a listener error counter and the service's telemetry
+counters. A listener socket or accept error after startup is counted, not fatal. `observe(event)`
+receives only `{ route, status, durationMs }`, for an OpenTelemetry or other metrics bridge; no
+hook ever sees credentials, headers, bodies or facts. `close()` stops accepting, turns readiness
+off, drains in-flight work, then closes the service.
+
+### Container image
+
+```bash
+docker build -f packages/decision-service/Dockerfile -t rolebook-decision-service .
+```
+
+The image runs Node.js 24 as an unprivileged user and exposes port 8443. Configuration is code,
+because verifiers and providers are code: mount an ES module at `/app/config/decision-service.mjs`
+whose default export is `{ service, server? }`. The entry point reads `PORT`, `HOST`,
+`ROLEBOOK_DECISION_SERVICE_CONFIG`, `ROLEBOOK_TLS_KEY_FILE`, `ROLEBOOK_TLS_CERT_FILE`,
+`ROLEBOOK_TLS_CA_FILE` and `ROLEBOOK_TLS_CLIENT_CERT=require`, logs only startup and shutdown
+lines, and drains on SIGTERM. `runDecisionServer({ env })` is the same entry point for embedding.
+
+## Verify callers
+
+### Certificates
+
+`createMtlsCredentialVerifier({ identities })` maps a verified client certificate to an identity,
+by exact SHA-256 fingerprint or exact subject alternative name. No certificate, one outside its
+validity window, no match, or names that match two identities is `null` (401).
+`createCompositeCredentialVerifier({ bearer, mtls })` sends a request with an `Authorization`
+header to `bearer` and a request without one to `mtls`. Pair them with `transportAuth: "mtls"` or
+`"bearer_or_mtls"`.
+
+### JWT access tokens
+
+`createJwksCredentialVerifier(options)` verifies compact JWS tokens signed with `RS256`, `ES256` or
+`EdDSA` against a JWKS URL or a static key set. `iss` must equal `issuer`, `aud` must contain one of
+`audience`, and `exp` is required; `nbf` and `iat` are checked when present, within an optional
+`clockToleranceMs` of at most one minute. `none`, HMAC and a `crit` header are refused. The
+identity comes from `sub` and `azp` unless you name other claims.
+
+Every token problem is `null` (401). A key-source problem (network failure, non-200, redirect,
+oversize or malformed key set) throws, which the service answers with 503
+`authentication_unavailable`. Keys are cached in a bounded set for `cacheTtlMs`, and an unknown
+`kid` refetches the set at most once per `minRefreshIntervalMs`.
+
+## Load authority from Sharing
+
+`createPostgresSharingAuthorityProvider` and `createSqliteSharingAuthorityProvider` read the tables
+that [`@rolebook/sharing-postgres`](/docs/sharing-postgres) and
+[`@rolebook/sharing-sqlite`](/docs/sharing-sqlite) maintain, through the same executor you already
+pass to those packages.
+
+```ts title="authority.ts" group=authority
+import { createPostgresSharingAuthorityProvider } from "@rolebook/decision-service/sharing-postgres";
+import type { ParameterizedSqlExecutor } from "@rolebook/sharing-postgres";
+
+declare const executor: ParameterizedSqlExecutor;
+
+export const provider = createPostgresSharingAuthorityProvider({
+  executor,
+  scopeBindings: new Map([["acme", { tenantId: "acme", authorityProfileId: "acme-sharing/v1" }]]),
+  resources: {
+    project: {
+      table: ["app", "project"],
+      tenantColumn: "workspace_id",
+      idColumn: "id",
+      sharingTablePrefix: "project",
+      ownershipRole: "project_owner",
+      memberRoles: { viewer: "project_viewer", editor: "project_editor", blocked: "project_blocked" },
+    },
+  },
+  identityProjection: { table: ["app", "identity_projection"] },
+});
+```
+
+Register each scope with the binding's `authorityProfileId` and the live policy generation as its
+`policyGeneration`. Every load reads one read-only snapshot: the database clock and the active
+policy, the resource row, the subject's local identity projection, the owner row, and the
+memberships of the subject and its projected groups. The document holds the projection's
+assignments, the ownership role, and every live mapped membership, denies included.
+
+This first version supports a static policy only, flat resources and no custom roles.
+
+| Source state | Result |
+| --- | --- |
+| Scope missing from `scopeBindings` | `unavailable` |
+| Live policy generation or digest differs from the scope's | `unavailable` |
+| Resource missing from the bound tenant | `not_found` |
+| No projection row for the subject, or not eligible | `not_found` |
+| Projection expired, custom role, missing owner, malformed or unencodable row | `unavailable` |
+| Membership expired | Left out |
+| Database error, closed connection or aborted request | `unavailable` |
+
+The package's qualification suite runs both providers against tables created by the real Sharing
+migrations, with two tenants that reuse the same user, team and resource ids. It checks complete
+assignments including denies, memberships, attributes, isolation, confirmed absence and every
+`unavailable` row above, and each clause has a faulty provider that the suite catches.
+
+## Decision clients
+
+The Go, Python and Rust SDKs in the repository's `sdks/` directory include decision clients for
+both routes. Each sends
+the exact request envelope and returns a typed `Allowed`, `Denied`, `NoDecision` or `Unavailable`
+outcome. A transport failure, timeout, redirect or any response that breaks the contract is
+`Unavailable`, never a denial. Their `Enforce` helpers permit only `Allowed`.
+
+A remote `Allowed` describes the facts the service saw at the decision point. It does not fence a
+later SQL write, so a protected write still needs its own check inside the write's transaction.
+
+The repository's wire conformance corpus, `sdks/conformance/decision-service-v1.json`, records
+requests, responses and expected outcomes for `rolebook/decision-service/v1`. All three SDKs replay
+it in their tests, and the service's tests check that every recorded request is admitted and every
+recorded response is classified as the corpus states.
+
+## API reference
+
+### `DecisionServerEvent`
+
+```ts api="@rolebook/decision-service/server"
+interface DecisionServerEvent {
+  readonly route: DecisionServerRoute;
+  readonly status: number;
+  readonly durationMs: number;
+}
+```
+
+### `DecisionServerRoute`
+
+```ts api="@rolebook/decision-service/server"
+type DecisionServerRoute = "check" | "checkBatch" | "healthz" | "readyz" | "metrics" | "other";
+```
+
+### `CreateDecisionServerOptions`
+
+```ts api="@rolebook/decision-service/server"
+interface CreateDecisionServerOptions extends DecisionServerOptions {
+  readonly service: DecisionService;
+}
+```
+
+### `DecisionServerOptions`
+
+```ts api="@rolebook/decision-service/server"
+interface DecisionServerOptions {
+  readonly tls?: DecisionServerTlsOptions;
+  readonly proxyClientCertificate?: ProxyClientCertificateOptions;
+  readonly maxBodyBytes?: number;
+  readonly maxHeaderBytes?: number;
+  readonly headersTimeoutMs?: number;
+  readonly requestDeadlineMs?: number;
+  readonly keepAliveTimeoutMs?: number;
+  readonly maxInFlight?: number;
+  readonly drainTimeoutMs?: number;
+  readonly readiness?: () => boolean | Promise<boolean>;
+  readonly readinessTimeoutMs?: number;
+  readonly observe?: (event: DecisionServerEvent) => void;
+  readonly metrics?: {
+    readonly prometheus: boolean;
+  };
+  readonly randomBytes?: (length: number) => Uint8Array;
+}
+```
+
+### `DecisionServerTlsOptions`
+
+```ts api="@rolebook/decision-service/server"
+interface DecisionServerTlsOptions {
+  readonly key: Pem;
+  readonly cert: Pem;
+  readonly ca?: Pem | readonly Pem[];
+  readonly requestCert?: boolean;
+  readonly minVersion?: "TLSv1.2" | "TLSv1.3";
+}
+```
+
+### `ProxyClientCertificateOptions`
+
+```ts api="@rolebook/decision-service/server"
+interface ProxyClientCertificateOptions {
+  readonly header: string;
+  readonly trustedProxyAddresses: readonly string[];
+  readonly decode: (value: string) => VerifiedPeerCertificate | undefined;
+}
+```
+
+### `createDecisionServer`
+
+```ts api="@rolebook/decision-service/server"
+function createDecisionServer(options: CreateDecisionServerOptions): DecisionServer;
+```
+
+### `DecisionServer`
+
+```ts api="@rolebook/decision-service/server"
+interface DecisionServer {
+  listen(options?: {
+    readonly port?: number;
+    readonly host?: string;
+  }): Promise<DecisionServerAddress>;
+  close(): Promise<void>;
+}
+```
+
+### `DecisionServerAddress`
+
+```ts api="@rolebook/decision-service/server"
+interface DecisionServerAddress {
+  readonly address: string;
+  readonly family: string;
+  readonly port: number;
+}
+```
+
+### `runDecisionServer`
+
+```ts api="@rolebook/decision-service/server"
+function runDecisionServer(options: RunDecisionServerOptions): Promise<RunningDecisionServer>;
+```
+
+### `DecisionServerModuleConfig`
+
+```ts api="@rolebook/decision-service/server"
+interface DecisionServerModuleConfig {
+  readonly service: DecisionServiceConfig;
+  readonly server?: DecisionServerOptions;
+}
+```
+
+### `RunDecisionServerOptions`
+
+```ts api="@rolebook/decision-service/server"
+interface RunDecisionServerOptions {
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly importConfig?: (path: string) => Promise<unknown>;
+  readonly readFile?: (path: string) => Promise<Uint8Array>;
+  readonly log?: (line: string) => void;
+  readonly signals?: {
+    once(signal: Signal, handler: () => void): unknown;
+    removeListener(signal: Signal, handler: () => void): unknown;
+  };
+}
+```
+
+### `RunningDecisionServer`
+
+```ts api="@rolebook/decision-service/server"
+interface RunningDecisionServer {
+  readonly server: DecisionServer;
+  readonly address: DecisionServerAddress;
+  stop(): Promise<void>;
+}
+```
+
+### `createJwksCredentialVerifier`
+
+```ts api="@rolebook/decision-service/jwks"
+function createJwksCredentialVerifier(options: JwksCredentialVerifierOptions): CredentialVerifier;
+```
+
+### `JwksAlgorithm`
+
+```ts api="@rolebook/decision-service/jwks"
+type JwksAlgorithm = "RS256" | "ES256" | "EdDSA";
+```
+
+### `JwksCredentialVerifierOptions`
+
+```ts api="@rolebook/decision-service/jwks"
+interface JwksCredentialVerifierOptions {
+  readonly issuer: string;
+  readonly audience: string | readonly string[];
+  readonly jwksUri?: string;
+  readonly keys?: {
+    readonly keys: readonly JsonWebKey[];
+  };
+  readonly algorithms?: readonly JwksAlgorithm[];
+  readonly clockToleranceMs?: number;
+  readonly now?: () => number;
+  readonly maxTokenBytes?: number;
+  readonly maxKeys?: number;
+  readonly cacheTtlMs?: number;
+  readonly minRefreshIntervalMs?: number;
+  readonly maxJwksBytes?: number;
+  readonly fetch?: typeof fetch;
+  readonly actorIdClaim?: string;
+  readonly credentialIdClaim?: string;
+}
+```
+
+### `createMtlsCredentialVerifier`
+
+```ts api="@rolebook/decision-service/mtls"
+function createMtlsCredentialVerifier(options: MtlsCredentialVerifierOptions): CredentialVerifier;
+```
+
+### `createCompositeCredentialVerifier`
+
+```ts api="@rolebook/decision-service/mtls"
+function createCompositeCredentialVerifier(options: CompositeCredentialVerifierOptions): CredentialVerifier;
+```
+
+### `MtlsIdentity`
+
+```ts api="@rolebook/decision-service/mtls"
+interface MtlsIdentity {
+  readonly fingerprint256?: string;
+  readonly subjectAltName?: string;
+  readonly credentialId: string;
+  readonly actorId: string;
+}
+```
+
+### `MtlsCredentialVerifierOptions`
+
+```ts api="@rolebook/decision-service/mtls"
+interface MtlsCredentialVerifierOptions {
+  readonly identities: readonly MtlsIdentity[];
+  readonly clock?: {
+    wallNowMs(): number;
+  };
+}
+```
+
+### `CompositeCredentialVerifierOptions`
+
+```ts api="@rolebook/decision-service/mtls"
+interface CompositeCredentialVerifierOptions {
+  readonly bearer: CredentialVerifier;
+  readonly mtls: CredentialVerifier;
+}
+```
+
+### `createPostgresSharingAuthorityProvider`
+
+```ts api="@rolebook/decision-service/sharing-postgres"
+function createPostgresSharingAuthorityProvider(options: PostgresSharingAuthorityOptions): AuthorityProvider;
+```
+
+### `SharingAuthorityResource`
+
+```ts api="@rolebook/decision-service/sharing-postgres"
+interface SharingAuthorityResource {
+  readonly table: SharingTableName;
+  readonly tenantColumn: string;
+  readonly idColumn: string;
+  readonly sharingTablePrefix: string;
+  readonly ownershipRole: string;
+  readonly memberRoles: Readonly<Record<string, string>>;
+  readonly attributeColumns?: Readonly<Record<string, string>>;
+  readonly hierarchyControl?: { readonly schema?: string; readonly prefix?: string };
+}
+```
+
+### `SharingScopeBinding`
+
+```ts api="@rolebook/decision-service/sharing-postgres"
+interface SharingScopeBinding {
+  readonly tenantId: string;
+  readonly authorityProfileId: string;
+}
+```
+
+### `SharingTableName`
+
+```ts api="@rolebook/decision-service/sharing-postgres"
+type SharingTableName = string | readonly string[];
+```
+
+### `PostgresSharingExecutor`
+
+```ts api="@rolebook/decision-service/sharing-postgres"
+interface PostgresSharingExecutor {
+  query(sql: string, values?: readonly string[]): Promise<{
+    readonly rows: readonly Readonly<Record<string, unknown>>[];
+  }>;
+  transaction<T>(options: {
+    readonly isolationLevel: "serializable";
+  }, operation: (transaction: PostgresSharingExecutor) => Promise<T>): Promise<T>;
+}
+```
+
+### `PostgresSharingAuthorityOptions`
+
+```ts api="@rolebook/decision-service/sharing-postgres"
+type PostgresSharingAuthorityOptions = SharingAuthorityOptions<PostgresSharingExecutor>;
+```
+
+### `createSqliteSharingAuthorityProvider`
+
+```ts api="@rolebook/decision-service/sharing-sqlite"
+function createSqliteSharingAuthorityProvider(options: SqliteSharingAuthorityOptions): AuthorityProvider;
+```
+
+### `SqliteSharingExecutor`
+
+```ts api="@rolebook/decision-service/sharing-sqlite"
+interface SqliteSharingExecutor {
+  query(sql: string, values?: readonly string[]): Promise<{
+    readonly rows: readonly Readonly<Record<string, unknown>>[];
+  }>;
+  transaction<T>(options: {
+    readonly behavior: "deferred";
+  }, operation: (transaction: SqliteSharingExecutor) => Promise<T>): Promise<T>;
+}
+```
+
+### `SqliteSharingAuthorityOptions`
+
+```ts api="@rolebook/decision-service/sharing-sqlite"
+type SqliteSharingAuthorityOptions = SharingAuthorityOptions<SqliteSharingExecutor>;
+```

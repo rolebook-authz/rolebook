@@ -1,0 +1,134 @@
+---
+title: Next.js App Router
+description: Check permissions in Next.js route handlers and server actions, and mount the Sharing HTTP API.
+---
+
+Next.js needs no adapter: `@rolebook/core` is an ordinary library, so a route handler, a server action,
+or a server component calls `check()` directly. Bind the signed-in user once per request, load the
+target as a trusted resource, and answer from the decision.
+
+<InstallNote>
+  The Rolebook packages are not on npm yet. From a checkout, `bun examples/acl.ts` runs the same checks without a framework.
+</InstallNote>
+
+```sh
+npm install @rolebook/core
+```
+
+`npx @rolebook/cli init --framework next` writes `policy.ts` and an `authorizer.ts` with a
+`getBinding` hook that denies every check until you read the user from your session. See
+[the rolebook command](/docs/cli#set-up-a-project).
+
+## Create the authorizer once
+
+Define the policy at module level and create one authorizer for it. Both are reused across requests.
+
+```ts title="lib/authz/authorizer.ts" prelude=next
+import { createAuthorizer } from "@rolebook/core";
+
+export const authorizer = createAuthorizer(policy);
+```
+
+`getBinding()` is your code: read the session (for example with `cookies()` from `next/headers`),
+then load that user's scoped assignments from your own store. Never read roles, a tenant, or an actor
+from the request body.
+
+## Guard a route handler
+
+In `app/api/projects/[id]/route.ts`. `params` is a promise in the App Router:
+
+```ts title="app/api/projects/[id]/route.ts" prelude=next
+import { createAuthorizer } from "@rolebook/core";
+
+const authorizer = createAuthorizer(policy);
+
+export async function GET(_request: Request, { params }: { params: Promise<{ id: string }> }) {
+  const binding = await getBinding();
+  if (binding === undefined) return Response.json({ error: "Unauthorized" }, { status: 401 });
+
+  const { id } = await params;
+  const project = await loadTrustedProject(id);
+  const decision =
+    project === undefined
+      ? undefined
+      : authorizer.bind(binding).check({ permission: "project:read", resource: project });
+
+  // A missing project and a denied one answer the same 404.
+  if (decision === undefined || !decision.allowed)
+    return Response.json({ error: "Not found" }, { status: 404 });
+  return Response.json({ id });
+}
+```
+
+`check()` never throws for malformed input: it returns a denial with a stable code, so the handler
+stays fail-closed.
+
+## Guard a server action
+
+A server action is a public endpoint: check inside it, not only in the page that renders its form.
+`enforce()` throws `AuthorizationError` on a denial.
+
+```ts title="app/projects/actions.ts" prelude=next
+"use server";
+
+import { AuthorizationError, createAuthorizer } from "@rolebook/core";
+
+const authorizer = createAuthorizer(policy);
+
+export async function renameProject(id: string, title: string): Promise<{ ok: boolean }> {
+  const binding = await getBinding();
+  const project = await loadTrustedProject(id);
+  if (binding === undefined || project === undefined) return { ok: false };
+  try {
+    authorizer.bind(binding).enforce({ permission: "project:update", resource: project });
+  } catch (error) {
+    if (error instanceof AuthorizationError) return { ok: false };
+    throw error;
+  }
+  // Write the new title through your tenant-scoped data path.
+  void title;
+  return { ok: true };
+}
+```
+
+In a server component, run the same `check()` before rendering protected data, and call `notFound()`
+from `next/navigation` on a denial. Hiding a button in the UI is a convenience, never the check.
+
+## Mount the Sharing HTTP API
+
+With [Rolebook Sharing](/docs/sharing), serve its HTTP API from a catch-all route with
+[`@rolebook/server/next`](/docs/http-api/server). In `app/api/sharing/[...rolebook]/route.ts`:
+
+```ts title="app/api/sharing/[...rolebook]/route.ts"
+import { createSharingRouteHandlers } from "@rolebook/server/next";
+import type { ResourceSharing, SharingResourceConfigurations, TenantContext } from "@rolebook/sharing";
+
+declare const sharing: ResourceSharing<SharingResourceConfigurations>;
+// Verifies the session and returns its tenant and actor, or undefined for 401.
+declare function getContext(request: Request): Promise<TenantContext | undefined>;
+
+export const { POST, OPTIONS } = createSharingRouteHandlers({ basePath: "/api/sharing", sharing, getContext });
+```
+
+Browser code then calls it with [`@rolebook/client`](/docs/http-api/client) or the components in
+[`@rolebook/react`](/docs/react). Keep the provider a `"use client"` component that imports no database
+driver, server SDK, or secret. `rolebook init --mode sharing --framework next` writes this route, the
+provider's webhook route, and the client provider for you.
+
+## Runtimes
+
+`@rolebook/core` imports no Node.js built-in module, so a check runs in any Next.js runtime. The Sharing
+packages import `node:crypto` and use your database driver, so routes that use Sharing need the Node.js
+runtime, which is the default for route handlers.
+
+<Cards>
+  <Card title="Multi-tenant setup" href="/docs/multi-tenant">
+    Load assignments and resources per tenant, safely.
+  </Card>
+  <Card title="Sharing HTTP API" href="/docs/http-api">
+    Operations, results, and the browser client.
+  </Card>
+  <Card title="React components" href="/docs/react">
+    Members, invitations, ownership transfer, and audit UI.
+  </Card>
+</Cards>

@@ -1,0 +1,2 @@
+# Compatibility observations bind exact fixture bytes, including intentional CRLF models.
+packages/migrate/tests/fixtures/** -text

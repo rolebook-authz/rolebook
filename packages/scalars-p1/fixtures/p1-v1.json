@@ -1,0 +1,1963 @@
+{
+	"profile": "rolebook/scalars-p1/v1",
+	"fixtureFormat": 1,
+	"notes": [
+		"Language-neutral conformance vectors for rolebook/scalars-p1/v1. Every implementation must produce exactly the expected outcome for every case.",
+		"Byte specs: {ascii} is the UTF-8 encoding of a string of printable ASCII (0x20-0x7e) only; {hex} is lowercase hexadecimal; {parts} concatenates byte specs, each optionally repeated `repeat` times. `bytes`, when present, is the exact input length.",
+		"Limits: `limits` names a profile in limitProfiles (default `defaultLimits`); `limitsOverride` replaces named fields of that profile; `limitsRaw` is passed to the parser verbatim instead. Every limitsRaw case id starts with `invalid-limits.`; most expect invalid_limits, but invalid-limits.max-safe-accepted is a valid limits object (budgets at 0 and at 2^53 - 1) whose expectation is an ordinary value.",
+		"Expected values: {null:true}, {boolean:b}, {number:'<16 hex digits of the IEEE-754 binary64 bit pattern>'}, {string:<byte spec of its UTF-8 encoding>}, {array:[values]}, {object:[{key:<byte spec>,value}]}. Object member order is not part of the contract; member count is. {accepted:true} asserts success without comparing the value.",
+		"Expected outcomes were derived by hand from the specification, not produced by this parser. Number bit patterns come from exact decimal and binary expansions. The TypeScript suite re-checks bare number tokens under the default budgets with an independent exact-rational oracle when their exponent is bounded (at most 20000 in magnitude, or a zero mantissa); rejections for larger exponents, and numbers nested in structural or limit cases, are asserted only against these contract-derived expectations.",
+		"Precedence: input type, limits, maxBytes, whole-input UTF-8, then the first failure in document order. At a value start: invalid start byte, then array_limit, value_limit, depth_limit. For a member name: string errors, duplicate_key, member_limit. For a number: grammar (invalid_json), token bytes > 256 or exponent digits > 6 (number_limit), magnitude > 2^53-1 (number_range), rounding to zero (number_underflow)."
+	],
+	"defaultLimits": "body",
+	"limitProfiles": {
+		"body": {
+			"maxBytes": 65536,
+			"maxDepth": 32,
+			"maxValues": 16384,
+			"maxObjectMembers": 4096,
+			"maxArrayEntries": 4096,
+			"maxStringBytes": 16384
+		},
+		"batch-body": {
+			"maxBytes": 262144,
+			"maxDepth": 32,
+			"maxValues": 16384,
+			"maxObjectMembers": 4096,
+			"maxArrayEntries": 4096,
+			"maxStringBytes": 16384
+		},
+		"document": {
+			"maxBytes": 1048576,
+			"maxDepth": 32,
+			"maxValues": 65536,
+			"maxObjectMembers": 4096,
+			"maxArrayEntries": 4096,
+			"maxStringBytes": 16384
+		}
+	},
+	"cases": [
+		{
+			"id": "number.zero",
+			"input": { "ascii": "0" },
+			"expect": { "value": { "number": "0000000000000000" } }
+		},
+		{
+			"id": "number.negative-zero",
+			"input": { "ascii": "-0" },
+			"expect": { "value": { "number": "8000000000000000" } }
+		},
+		{
+			"id": "number.negative-zero-fraction",
+			"input": { "ascii": "-0.0" },
+			"expect": { "value": { "number": "8000000000000000" } }
+		},
+		{
+			"id": "number.zero-fraction",
+			"input": { "ascii": "0.000" },
+			"expect": { "value": { "number": "0000000000000000" } }
+		},
+		{
+			"id": "number.zero-max-exponent",
+			"input": { "ascii": "0e999999" },
+			"expect": { "value": { "number": "0000000000000000" } }
+		},
+		{
+			"id": "number.negative-zero-max-exponent",
+			"input": { "ascii": "-0e999999" },
+			"expect": { "value": { "number": "8000000000000000" } }
+		},
+		{
+			"id": "number.zero-negative-max-exponent-upper",
+			"input": { "ascii": "0E-999999" },
+			"expect": { "value": { "number": "0000000000000000" } }
+		},
+		{
+			"id": "number.zero-padded-exponent",
+			"input": { "ascii": "0e+000000" },
+			"expect": { "value": { "number": "0000000000000000" } }
+		},
+		{
+			"id": "number.zero-exponent-seven-digits",
+			"input": { "ascii": "0e1000000" },
+			"expect": { "error": "number_limit" }
+		},
+		{
+			"id": "number.zero-exponent-seven-zero-digits",
+			"input": { "ascii": "0e-0000000" },
+			"expect": { "error": "number_limit" }
+		},
+		{
+			"id": "number.zero-long-mantissa-256",
+			"input": { "parts": [{ "ascii": "0." }, { "ascii": "0", "repeat": 254 }] },
+			"bytes": 256,
+			"expect": { "value": { "number": "0000000000000000" } }
+		},
+		{
+			"id": "number.negative-zero-long-mantissa-256",
+			"input": { "parts": [{ "ascii": "-0." }, { "ascii": "0", "repeat": 253 }] },
+			"bytes": 256,
+			"expect": { "value": { "number": "8000000000000000" } }
+		},
+		{
+			"id": "number.zero-long-mantissa-257",
+			"input": { "parts": [{ "ascii": "0." }, { "ascii": "0", "repeat": 255 }] },
+			"bytes": 257,
+			"expect": { "error": "number_limit" }
+		},
+		{
+			"id": "number.one",
+			"input": { "ascii": "1" },
+			"expect": { "value": { "number": "3ff0000000000000" } }
+		},
+		{
+			"id": "number.one-upper-exponent",
+			"input": { "ascii": "1E0" },
+			"expect": { "value": { "number": "3ff0000000000000" } }
+		},
+		{
+			"id": "number.one-plus-exponent",
+			"input": { "ascii": "1e+0" },
+			"expect": { "value": { "number": "3ff0000000000000" } }
+		},
+		{
+			"id": "number.one-shifted-down",
+			"input": { "ascii": "10e-1" },
+			"expect": { "value": { "number": "3ff0000000000000" } }
+		},
+		{
+			"id": "number.one-shifted-up",
+			"input": { "ascii": "0.1e1" },
+			"expect": { "value": { "number": "3ff0000000000000" } }
+		},
+		{
+			"id": "number.one-point-zero",
+			"input": { "ascii": "1.0" },
+			"expect": { "value": { "number": "3ff0000000000000" } }
+		},
+		{
+			"id": "number.one-long-trailing-zeros",
+			"input": { "ascii": "100000000000000000000e-20" },
+			"expect": { "value": { "number": "3ff0000000000000" } }
+		},
+		{
+			"id": "number.tenth",
+			"input": { "ascii": "0.1" },
+			"expect": { "value": { "number": "3fb999999999999a" } }
+		},
+		{
+			"id": "number.negative-tenth",
+			"input": { "ascii": "-0.1" },
+			"expect": { "value": { "number": "bfb999999999999a" } }
+		},
+		{
+			"id": "number.tenth-padded-exponent",
+			"input": { "ascii": "1e-000001" },
+			"expect": { "value": { "number": "3fb999999999999a" } }
+		},
+		{
+			"id": "number.one-exponent-seven-digits",
+			"input": { "ascii": "1e0000001" },
+			"expect": { "error": "number_limit" }
+		},
+		{
+			"id": "number.ten-pow-15",
+			"input": { "ascii": "1e15" },
+			"expect": { "value": { "number": "430c6bf526340000" } }
+		},
+		{
+			"id": "number.two-pow-52",
+			"input": { "ascii": "4503599627370496" },
+			"expect": { "value": { "number": "4330000000000000" } }
+		},
+		{
+			"id": "number.round-up-carry-to-two",
+			"input": { "ascii": "1.99999999999999999999" },
+			"expect": { "value": { "number": "4000000000000000" } }
+		},
+		{
+			"id": "number.max-safe",
+			"input": { "ascii": "9007199254740991" },
+			"expect": { "value": { "number": "433fffffffffffff" } }
+		},
+		{
+			"id": "number.negative-max-safe",
+			"input": { "ascii": "-9007199254740991" },
+			"expect": { "value": { "number": "c33fffffffffffff" } }
+		},
+		{
+			"id": "number.max-safe-point-zero",
+			"input": { "ascii": "9007199254740991.0" },
+			"expect": { "value": { "number": "433fffffffffffff" } }
+		},
+		{
+			"id": "number.negative-max-safe-point-zero",
+			"input": { "ascii": "-9007199254740991.0" },
+			"expect": { "value": { "number": "c33fffffffffffff" } }
+		},
+		{
+			"id": "number.max-safe-shifted",
+			"input": { "ascii": "90071992547409910e-1" },
+			"expect": { "value": { "number": "433fffffffffffff" } }
+		},
+		{
+			"id": "number.negative-max-safe-shifted",
+			"input": { "ascii": "-90071992547409910e-1" },
+			"expect": { "value": { "number": "c33fffffffffffff" } }
+		},
+		{
+			"id": "number.max-safe-scientific",
+			"input": { "ascii": "9.007199254740991e15" },
+			"expect": { "value": { "number": "433fffffffffffff" } }
+		},
+		{
+			"id": "number.max-safe-small-mantissa-large-exponent",
+			"input": {
+				"parts": [
+					{ "ascii": "0." },
+					{ "ascii": "0", "repeat": 19 },
+					{ "ascii": "9007199254740991e35" }
+				]
+			},
+			"expect": { "value": { "number": "433fffffffffffff" } }
+		},
+		{
+			"id": "number.max-safe-trailing-zeros-negative-exponent",
+			"input": { "ascii": "900719925474099100000000000000000000e-20" },
+			"expect": { "value": { "number": "433fffffffffffff" } }
+		},
+		{
+			"id": "number.max-safe-long-fraction-256",
+			"input": { "parts": [{ "ascii": "9007199254740991." }, { "ascii": "0", "repeat": 239 }] },
+			"bytes": 256,
+			"expect": { "value": { "number": "433fffffffffffff" } }
+		},
+		{
+			"id": "number.max-safe-long-fraction-257",
+			"input": { "parts": [{ "ascii": "9007199254740991." }, { "ascii": "0", "repeat": 240 }] },
+			"bytes": 257,
+			"expect": { "error": "number_limit" }
+		},
+		{
+			"id": "number.token-256-nonzero-digits",
+			"input": { "parts": [{ "ascii": "0." }, { "ascii": "1", "repeat": 254 }] },
+			"bytes": 256,
+			"expect": { "value": { "number": "3fbc71c71c71c71c" } }
+		},
+		{
+			"id": "number.token-257-nonzero-digits",
+			"input": { "parts": [{ "ascii": "0." }, { "ascii": "1", "repeat": 255 }] },
+			"bytes": 257,
+			"expect": { "error": "number_limit" }
+		},
+		{
+			"id": "number.negative-token-256",
+			"input": { "parts": [{ "ascii": "-1." }, { "ascii": "0", "repeat": 253 }] },
+			"bytes": 256,
+			"expect": { "value": { "number": "bff0000000000000" } }
+		},
+		{
+			"id": "number.negative-token-257",
+			"input": { "parts": [{ "ascii": "-1." }, { "ascii": "0", "repeat": 254 }] },
+			"bytes": 257,
+			"expect": { "error": "number_limit" }
+		},
+		{
+			"id": "number.token-limit-before-range",
+			"input": { "parts": [{ "ascii": "9", "repeat": 257 }] },
+			"bytes": 257,
+			"expect": { "error": "number_limit" }
+		},
+		{
+			"id": "number.exponent-limit-before-range",
+			"input": { "ascii": "1e1000000" },
+			"expect": { "error": "number_limit" }
+		},
+		{
+			"id": "number.min-normal",
+			"input": { "ascii": "2.2250738585072014e-308" },
+			"expect": { "value": { "number": "0010000000000000" } }
+		},
+		{
+			"id": "number.max-subnormal",
+			"input": { "ascii": "2.2250738585072009e-308" },
+			"expect": { "value": { "number": "000fffffffffffff" } }
+		},
+		{
+			"id": "number.min-subnormal",
+			"input": { "ascii": "5e-324" },
+			"expect": { "value": { "number": "0000000000000001" } }
+		},
+		{
+			"id": "number.negative-min-subnormal",
+			"input": { "ascii": "-5e-324" },
+			"expect": { "value": { "number": "8000000000000001" } }
+		},
+		{
+			"id": "number.min-subnormal-long",
+			"input": { "ascii": "4.9406564584124654e-324" },
+			"expect": { "value": { "number": "0000000000000001" } }
+		},
+		{
+			"id": "number.two-ulp-subnormal",
+			"input": { "ascii": "9.8813129168249309e-324" },
+			"expect": { "value": { "number": "0000000000000002" } }
+		},
+		{
+			"id": "number.subnormal-below-midpoint",
+			"input": { "ascii": "7.4109846876186981e-324" },
+			"expect": { "value": { "number": "0000000000000001" } }
+		},
+		{
+			"id": "number.subnormal-above-midpoint",
+			"input": { "ascii": "7.4109846876186982e-324" },
+			"expect": { "value": { "number": "0000000000000002" } }
+		},
+		{
+			"id": "number.underflow-neighbor-reject",
+			"input": { "ascii": "2.4703282292062327e-324" },
+			"expect": { "error": "number_underflow" }
+		},
+		{
+			"id": "number.underflow-neighbor-admit",
+			"input": { "ascii": "2.4703282292062328e-324" },
+			"expect": { "value": { "number": "0000000000000001" } }
+		},
+		{
+			"id": "number.negative-underflow-neighbor-reject",
+			"input": { "ascii": "-2.4703282292062327e-324" },
+			"expect": { "error": "number_underflow" }
+		},
+		{
+			"id": "number.negative-underflow-neighbor-admit",
+			"input": { "ascii": "-2.4703282292062328e-324" },
+			"expect": { "value": { "number": "8000000000000001" } }
+		},
+		{
+			"id": "number.underflow-neighbor-18-digit-reject",
+			"input": { "ascii": "2.47032822920623272e-324" },
+			"expect": { "error": "number_underflow" }
+		},
+		{
+			"id": "number.underflow-neighbor-18-digit-admit",
+			"input": { "ascii": "2.47032822920623273e-324" },
+			"expect": { "value": { "number": "0000000000000001" } }
+		},
+		{
+			"id": "number.underflow-exact-path",
+			"input": { "ascii": "1e-324" },
+			"expect": { "error": "number_underflow" }
+		},
+		{
+			"id": "number.underflow-shortcut",
+			"input": { "ascii": "1e-325" },
+			"expect": { "error": "number_underflow" }
+		},
+		{
+			"id": "number.underflow-1e-9999",
+			"input": { "ascii": "1e-9999" },
+			"expect": { "error": "number_underflow" }
+		},
+		{
+			"id": "number.negative-underflow-1e-9999",
+			"input": { "ascii": "-1e-9999" },
+			"expect": { "error": "number_underflow" }
+		},
+		{
+			"id": "number.underflow-max-exponent",
+			"input": { "ascii": "1e-999999" },
+			"expect": { "error": "number_underflow" }
+		},
+		{
+			"id": "number.tie-one-to-even-down",
+			"input": {
+				"parts": [
+					{ "ascii": "1." },
+					{ "ascii": "0", "repeat": 15 },
+					{ "ascii": "11102230246251565404236316680908203125" }
+				]
+			},
+			"bytes": 55,
+			"expect": { "value": { "number": "3ff0000000000000" } }
+		},
+		{
+			"id": "number.tie-one-to-even-down-above",
+			"input": {
+				"parts": [
+					{ "ascii": "1." },
+					{ "ascii": "0", "repeat": 15 },
+					{ "ascii": "111022302462515654042363166809082031251" }
+				]
+			},
+			"bytes": 56,
+			"expect": { "value": { "number": "3ff0000000000001" } }
+		},
+		{
+			"id": "number.tie-one-to-even-down-below",
+			"input": {
+				"parts": [
+					{ "ascii": "1." },
+					{ "ascii": "0", "repeat": 15 },
+					{ "ascii": "111022302462515654042363166809082031249" }
+				]
+			},
+			"bytes": 56,
+			"expect": { "value": { "number": "3ff0000000000000" } }
+		},
+		{
+			"id": "number.tie-one-to-even-up",
+			"input": {
+				"parts": [
+					{ "ascii": "1." },
+					{ "ascii": "0", "repeat": 15 },
+					{ "ascii": "33306690738754696212708950042724609375" }
+				]
+			},
+			"bytes": 55,
+			"expect": { "value": { "number": "3ff0000000000002" } }
+		},
+		{
+			"id": "number.tie-one-to-even-up-below",
+			"input": {
+				"parts": [
+					{ "ascii": "1." },
+					{ "ascii": "0", "repeat": 15 },
+					{ "ascii": "333066907387546962127089500427246093749" }
+				]
+			},
+			"bytes": 56,
+			"expect": { "value": { "number": "3ff0000000000001" } }
+		},
+		{
+			"id": "number.negative-tie-one-to-even-down",
+			"input": {
+				"parts": [
+					{ "ascii": "-1." },
+					{ "ascii": "0", "repeat": 15 },
+					{ "ascii": "11102230246251565404236316680908203125" }
+				]
+			},
+			"bytes": 56,
+			"expect": { "value": { "number": "bff0000000000000" } }
+		},
+		{
+			"id": "number.negative-tie-one-to-even-up",
+			"input": {
+				"parts": [
+					{ "ascii": "-1." },
+					{ "ascii": "0", "repeat": 15 },
+					{ "ascii": "33306690738754696212708950042724609375" }
+				]
+			},
+			"bytes": 56,
+			"expect": { "value": { "number": "bff0000000000002" } }
+		},
+		{
+			"id": "number.tie-two-pow-52-to-even-down",
+			"input": { "ascii": "4503599627370496.5" },
+			"expect": { "value": { "number": "4330000000000000" } }
+		},
+		{
+			"id": "number.tie-two-pow-52-to-even-up",
+			"input": { "ascii": "4503599627370497.5" },
+			"expect": { "value": { "number": "4330000000000002" } }
+		},
+		{
+			"id": "number.negative-tie-two-pow-52-to-even-down",
+			"input": { "ascii": "-4503599627370496.5" },
+			"expect": { "value": { "number": "c330000000000000" } }
+		},
+		{
+			"id": "number.negative-tie-two-pow-52-to-even-up",
+			"input": { "ascii": "-4503599627370497.5" },
+			"expect": { "value": { "number": "c330000000000002" } }
+		},
+		{
+			"id": "number.above-tie-two-pow-52",
+			"input": { "ascii": "4503599627370496.5000000000000001" },
+			"expect": { "value": { "number": "4330000000000001" } }
+		},
+		{
+			"id": "number.below-tie-two-pow-52",
+			"input": { "ascii": "4503599627370497.4999999999999999" },
+			"expect": { "value": { "number": "4330000000000001" } }
+		},
+		{
+			"id": "number.tie-near-bound-to-even-down",
+			"input": { "ascii": "9007199254740990.5" },
+			"expect": { "value": { "number": "433ffffffffffffe" } }
+		},
+		{
+			"id": "number.tie-near-bound-to-even-up",
+			"input": { "ascii": "9007199254740989.5" },
+			"expect": { "value": { "number": "433ffffffffffffe" } }
+		},
+		{
+			"id": "number.range-two-pow-53",
+			"input": { "ascii": "9007199254740992" },
+			"expect": { "error": "number_range" }
+		},
+		{
+			"id": "number.range-two-pow-53-plus-one",
+			"input": { "ascii": "9007199254740993" },
+			"expect": { "error": "number_range" }
+		},
+		{
+			"id": "number.negative-range-two-pow-53-plus-one",
+			"input": { "ascii": "-9007199254740993" },
+			"expect": { "error": "number_range" }
+		},
+		{
+			"id": "number.range-fraction-over-bound",
+			"input": { "ascii": "9007199254740991.4" },
+			"expect": { "error": "number_range" }
+		},
+		{
+			"id": "number.negative-range-fraction-over-bound",
+			"input": { "ascii": "-9007199254740991.4" },
+			"expect": { "error": "number_range" }
+		},
+		{
+			"id": "number.range-shifted-digit-over-bound",
+			"input": { "ascii": "90071992547409915e-1" },
+			"expect": { "error": "number_range" }
+		},
+		{
+			"id": "number.negative-range-shifted-digit-over-bound",
+			"input": { "ascii": "-90071992547409915e-1" },
+			"expect": { "error": "number_range" }
+		},
+		{
+			"id": "number.range-far-fraction-digit",
+			"input": { "ascii": "9007199254740991.0000000001" },
+			"expect": { "error": "number_range" }
+		},
+		{
+			"id": "number.range-scientific-extra-digit",
+			"input": { "ascii": "9.0071992547409911e15" },
+			"expect": { "error": "number_range" }
+		},
+		{
+			"id": "number.range-trailing-digit-negative-exponent",
+			"input": { "ascii": "900719925474099100000000000000000001e-20" },
+			"expect": { "error": "number_range" }
+		},
+		{
+			"id": "number.range-prefix-greater",
+			"input": { "ascii": "0.9007199254740992e16" },
+			"expect": { "error": "number_range" }
+		},
+		{
+			"id": "number.range-seventeen-digits",
+			"input": { "ascii": "10000000000000000" },
+			"expect": { "error": "number_range" }
+		},
+		{
+			"id": "number.range-1e16",
+			"input": { "ascii": "1e16" },
+			"expect": { "error": "number_range" }
+		},
+		{
+			"id": "number.range-1e300",
+			"input": { "ascii": "1e300" },
+			"expect": { "error": "number_range" }
+		},
+		{
+			"id": "number.negative-range-1e300",
+			"input": { "ascii": "-1e300" },
+			"expect": { "error": "number_range" }
+		},
+		{
+			"id": "number.range-1e999",
+			"input": { "ascii": "1e999" },
+			"expect": { "error": "number_range" }
+		},
+		{
+			"id": "number.negative-range-1e999",
+			"input": { "ascii": "-1e999" },
+			"expect": { "error": "number_range" }
+		},
+		{
+			"id": "number.range-max-exponent",
+			"input": { "ascii": "1e999999" },
+			"expect": { "error": "number_range" }
+		},
+		{
+			"id": "number.in-containers",
+			"input": { "ascii": "[0.1,-0,5e-324,{\"n\":-0.0}]" },
+			"expect": {
+				"value": {
+					"array": [
+						{ "number": "3fb999999999999a" },
+						{ "number": "8000000000000000" },
+						{ "number": "0000000000000001" },
+						{ "object": [{ "key": { "ascii": "n" }, "value": { "number": "8000000000000000" } }] }
+					]
+				}
+			}
+		},
+		{
+			"id": "number.syntax-leading-zero",
+			"input": { "ascii": "01" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "number.syntax-double-zero",
+			"input": { "ascii": "00" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "number.syntax-negative-leading-zero",
+			"input": { "ascii": "-01" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "number.syntax-lone-minus",
+			"input": { "ascii": "-" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "number.syntax-double-minus",
+			"input": { "ascii": "--1" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "number.syntax-plus",
+			"input": { "ascii": "+1" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "number.syntax-trailing-point",
+			"input": { "ascii": "1." },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "number.syntax-leading-point",
+			"input": { "ascii": ".1" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "number.syntax-point-exponent",
+			"input": { "ascii": "1.e1" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "number.syntax-empty-exponent",
+			"input": { "ascii": "1e" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "number.syntax-signed-empty-exponent",
+			"input": { "ascii": "1e+" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "number.syntax-negative-empty-exponent",
+			"input": { "ascii": "1E-" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "number.syntax-fractional-exponent",
+			"input": { "ascii": "1e1.5" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "number.syntax-two-points",
+			"input": { "ascii": "1.5.3" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "number.syntax-hexadecimal",
+			"input": { "ascii": "0x10" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "number.syntax-infinity",
+			"input": { "ascii": "Infinity" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "number.syntax-negative-infinity",
+			"input": { "ascii": "-Infinity" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "number.syntax-nan",
+			"input": { "ascii": "NaN" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "number.syntax-two-numbers",
+			"input": { "ascii": "1 2" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "literal.true",
+			"input": { "ascii": "true" },
+			"expect": { "value": { "boolean": true } }
+		},
+		{
+			"id": "literal.false",
+			"input": { "ascii": "false" },
+			"expect": { "value": { "boolean": false } }
+		},
+		{
+			"id": "literal.null",
+			"input": { "ascii": "null" },
+			"expect": { "value": { "null": true } }
+		},
+		{
+			"id": "literal.all-in-array",
+			"input": { "ascii": "[true,false,null]" },
+			"expect": {
+				"value": { "array": [{ "boolean": true }, { "boolean": false }, { "null": true }] }
+			}
+		},
+		{
+			"id": "literal.truncated-true",
+			"input": { "ascii": "tru" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "literal.truncated-false",
+			"input": { "ascii": "fals" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "literal.truncated-null",
+			"input": { "ascii": "nul" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "literal.trailing-letter",
+			"input": { "ascii": "truex" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "literal.capitalized",
+			"input": { "ascii": "True" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "string.ascii",
+			"input": { "ascii": "\"abc\"" },
+			"expect": { "value": { "string": { "ascii": "abc" } } }
+		},
+		{
+			"id": "string.empty",
+			"input": { "ascii": "\"\"" },
+			"expect": { "value": { "string": { "ascii": "" } } }
+		},
+		{
+			"id": "string.simple-escapes",
+			"input": { "hex": "225c225c5c5c2f5c625c665c6e5c725c7422" },
+			"expect": { "value": { "string": { "hex": "225c2f080c0a0d09" } } }
+		},
+		{
+			"id": "string.unicode-escapes",
+			"input": { "ascii": "\"\\u0041\\u00e9\\u20AC\"" },
+			"expect": { "value": { "string": { "hex": "41c3a9e282ac" } } }
+		},
+		{
+			"id": "string.escaped-nul",
+			"input": { "ascii": "\"\\u0000\"" },
+			"expect": { "value": { "string": { "hex": "00" } } }
+		},
+		{
+			"id": "string.escaped-pair",
+			"input": { "ascii": "\"\\uD83D\\uDE00\"" },
+			"expect": { "value": { "string": { "hex": "f09f9880" } } }
+		},
+		{
+			"id": "string.escaped-pair-lowercase",
+			"input": { "ascii": "\"\\ud83d\\ude00\"" },
+			"expect": { "value": { "string": { "hex": "f09f9880" } } }
+		},
+		{
+			"id": "string.raw-astral",
+			"input": { "hex": "22f09f988022" },
+			"expect": { "value": { "string": { "hex": "f09f9880" } } }
+		},
+		{
+			"id": "string.max-scalar-escaped",
+			"input": { "ascii": "\"\\uDBFF\\uDFFF\"" },
+			"expect": { "value": { "string": { "hex": "f48fbfbf" } } }
+		},
+		{
+			"id": "string.noncharacter-escaped",
+			"input": { "ascii": "\"\\uFFFF\"" },
+			"expect": { "value": { "string": { "hex": "efbfbf" } } }
+		},
+		{
+			"id": "string.noncharacter-raw",
+			"input": { "hex": "22efb79022" },
+			"expect": { "value": { "string": { "hex": "efb790" } } }
+		},
+		{
+			"id": "string.delete-raw",
+			"input": { "hex": "227f22" },
+			"expect": { "value": { "string": { "hex": "7f" } } }
+		},
+		{
+			"id": "string.bom-inside",
+			"input": { "hex": "22efbbbf22" },
+			"expect": { "value": { "string": { "hex": "efbbbf" } } }
+		},
+		{
+			"id": "string.utf8-boundary-scalars",
+			"input": { "hex": "22c280dfbfe0a080e18080ed9fbfee8080f1808080f48fbfbf22" },
+			"expect": {
+				"value": { "string": { "hex": "c280dfbfe0a080e18080ed9fbfee8080f1808080f48fbfbf" } }
+			}
+		},
+		{
+			"id": "string.lone-high-surrogate",
+			"input": { "ascii": "\"\\uD800\"" },
+			"expect": { "error": "invalid_unicode" }
+		},
+		{
+			"id": "string.lone-low-surrogate",
+			"input": { "ascii": "\"\\uDC00\"" },
+			"expect": { "error": "invalid_unicode" }
+		},
+		{
+			"id": "string.high-surrogate-then-bmp",
+			"input": { "ascii": "\"\\uD800\\u0041\"" },
+			"expect": { "error": "invalid_unicode" }
+		},
+		{
+			"id": "string.high-surrogate-then-high",
+			"input": { "ascii": "\"\\uD800\\uD800\"" },
+			"expect": { "error": "invalid_unicode" }
+		},
+		{
+			"id": "string.high-surrogate-then-raw",
+			"input": { "ascii": "\"\\uD800x\"" },
+			"expect": { "error": "invalid_unicode" }
+		},
+		{
+			"id": "string.high-surrogate-then-simple-escape",
+			"input": { "ascii": "\"\\uD800\\n\"" },
+			"expect": { "error": "invalid_unicode" }
+		},
+		{
+			"id": "string.high-surrogate-then-bad-hex",
+			"input": { "ascii": "\"\\uD800\\uZZZZ\"" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "string.reversed-surrogate-pair",
+			"input": { "ascii": "\"\\uDE00\\uD83D\"" },
+			"expect": { "error": "invalid_unicode" }
+		},
+		{
+			"id": "string.high-surrogate-at-end",
+			"input": { "ascii": "\"\\uD800" },
+			"expect": { "error": "invalid_unicode" }
+		},
+		{
+			"id": "string.bad-hex",
+			"input": { "ascii": "\"\\u12G4\"" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "string.short-hex-at-end",
+			"input": { "ascii": "\"\\u12" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "string.uppercase-u-escape",
+			"input": { "ascii": "\"\\U0041\"" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "string.unknown-escape",
+			"input": { "ascii": "\"\\x\"" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "string.single-quote-escape",
+			"input": { "ascii": "\"\\'\"" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "string.backslash-at-end",
+			"input": { "ascii": "\"\\" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "string.raw-control",
+			"input": { "hex": "2261016222" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "string.raw-tab",
+			"input": { "hex": "220922" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "string.raw-newline",
+			"input": { "hex": "220a22" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "string.raw-unit-separator",
+			"input": { "hex": "221f22" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "string.unterminated",
+			"input": { "ascii": "\"abc" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "utf8.lone-continuation",
+			"input": { "hex": "228022" },
+			"expect": { "error": "invalid_utf8" }
+		},
+		{
+			"id": "utf8.overlong-c0",
+			"input": { "hex": "22c0af22" },
+			"expect": { "error": "invalid_utf8" }
+		},
+		{
+			"id": "utf8.overlong-c1",
+			"input": { "hex": "22c1bf22" },
+			"expect": { "error": "invalid_utf8" }
+		},
+		{
+			"id": "utf8.overlong-e0",
+			"input": { "hex": "22e080af22" },
+			"expect": { "error": "invalid_utf8" }
+		},
+		{
+			"id": "utf8.overlong-f0",
+			"input": { "hex": "22f08080af22" },
+			"expect": { "error": "invalid_utf8" }
+		},
+		{
+			"id": "utf8.encoded-surrogate",
+			"input": { "hex": "22eda08022" },
+			"expect": { "error": "invalid_utf8" }
+		},
+		{
+			"id": "utf8.above-max-scalar",
+			"input": { "hex": "22f490808022" },
+			"expect": { "error": "invalid_utf8" }
+		},
+		{
+			"id": "utf8.lead-f5",
+			"input": { "hex": "22f580808022" },
+			"expect": { "error": "invalid_utf8" }
+		},
+		{
+			"id": "utf8.lead-ff",
+			"input": { "hex": "22ff22" },
+			"expect": { "error": "invalid_utf8" }
+		},
+		{
+			"id": "utf8.bad-second-byte",
+			"input": { "hex": "22c322" },
+			"expect": { "error": "invalid_utf8" }
+		},
+		{
+			"id": "utf8.truncated-two-byte-at-end",
+			"input": { "hex": "22c3" },
+			"expect": { "error": "invalid_utf8" }
+		},
+		{
+			"id": "utf8.bad-third-byte",
+			"input": { "hex": "22e28222" },
+			"expect": { "error": "invalid_utf8" }
+		},
+		{
+			"id": "utf8.bad-fourth-byte",
+			"input": { "hex": "22f09f984122" },
+			"expect": { "error": "invalid_utf8" }
+		},
+		{
+			"id": "utf8.truncated-four-byte-at-end",
+			"input": { "hex": "f09f98" },
+			"expect": { "error": "invalid_utf8" }
+		},
+		{
+			"id": "utf8.outside-string",
+			"input": { "hex": "5b805d" },
+			"expect": { "error": "invalid_utf8" }
+		},
+		{
+			"id": "utf8.after-syntax-error",
+			"input": { "hex": "7dff" },
+			"expect": { "error": "invalid_utf8" }
+		},
+		{
+			"id": "utf8.in-key",
+			"input": { "hex": "7b22ff223a307d" },
+			"expect": { "error": "invalid_utf8" }
+		},
+		{
+			"id": "utf8.overlong-e0-upper-edge",
+			"input": { "hex": "22e09fbf22" },
+			"expect": { "error": "invalid_utf8" }
+		},
+		{
+			"id": "utf8.overlong-f0-upper-edge",
+			"input": { "hex": "22f08fbfbf22" },
+			"expect": { "error": "invalid_utf8" }
+		},
+		{
+			"id": "utf8.lead-then-lead",
+			"input": { "hex": "22c3c322" },
+			"expect": { "error": "invalid_utf8" }
+		},
+		{
+			"id": "utf8.four-byte-least",
+			"input": { "hex": "22f090808022" },
+			"expect": { "value": { "string": { "hex": "f0908080" } } }
+		},
+		{
+			"id": "utf8.four-byte-f3-greatest",
+			"input": { "hex": "22f3bfbfbf22" },
+			"expect": { "value": { "string": { "hex": "f3bfbfbf" } } }
+		},
+		{
+			"id": "encoding.bom",
+			"input": { "hex": "efbbbf7b7d" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "encoding.no-break-space-outside-string",
+			"input": { "hex": "5b31c2a05d" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "encoding.nul-outside-string",
+			"input": { "hex": "3100" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "encoding.form-feed-is-not-whitespace",
+			"input": { "hex": "0c31" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "structure.whitespace-everywhere",
+			"input": { "hex": "200d0a095b20312009200d0a2c7b0a22612220203a206e756c6c207d205d0d0a0920" },
+			"expect": {
+				"value": {
+					"array": [
+						{ "number": "3ff0000000000000" },
+						{ "object": [{ "key": { "ascii": "a" }, "value": { "null": true } }] }
+					]
+				}
+			}
+		},
+		{
+			"id": "structure.nested",
+			"input": { "ascii": "{\"a\":[{\"b\":\"c\"},[]],\"d\":{}}" },
+			"expect": {
+				"value": {
+					"object": [
+						{
+							"key": { "ascii": "a" },
+							"value": {
+								"array": [
+									{
+										"object": [{ "key": { "ascii": "b" }, "value": { "string": { "ascii": "c" } } }]
+									},
+									{ "array": [] }
+								]
+							}
+						},
+						{ "key": { "ascii": "d" }, "value": { "object": [] } }
+					]
+				}
+			}
+		},
+		{
+			"id": "structure.empty-input",
+			"input": { "ascii": "" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "structure.whitespace-only",
+			"input": { "ascii": "  " },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "structure.unclosed-array",
+			"input": { "ascii": "[" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "structure.unclosed-object",
+			"input": { "ascii": "{" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "structure.stray-close-bracket",
+			"input": { "ascii": "]" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "structure.stray-close-brace",
+			"input": { "ascii": "}" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "structure.array-trailing-comma",
+			"input": { "ascii": "[1,]" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "structure.array-leading-comma",
+			"input": { "ascii": "[,1]" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "structure.array-missing-comma",
+			"input": { "ascii": "[1 2]" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "structure.array-colon",
+			"input": { "ascii": "[1:2]" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "structure.array-closed-by-brace",
+			"input": { "ascii": "[1}" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "structure.object-only-comma",
+			"input": { "ascii": "{,}" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "structure.object-trailing-comma",
+			"input": { "ascii": "{\"a\":1,}" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "structure.object-missing-colon",
+			"input": { "ascii": "{\"a\" 1}" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "structure.object-comma-for-colon",
+			"input": { "ascii": "{\"a\",1}" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "structure.object-missing-value",
+			"input": { "ascii": "{\"a\":}" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "structure.object-missing-comma",
+			"input": { "ascii": "{\"a\":1 \"b\":2}" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "structure.object-unquoted-key",
+			"input": { "ascii": "{a:1}" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "structure.object-number-key",
+			"input": { "ascii": "{1:2}" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "structure.object-closed-by-bracket",
+			"input": { "ascii": "{\"a\":1]" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "structure.extra-close",
+			"input": { "ascii": "{\"a\":1}}" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "structure.trailing-garbage",
+			"input": { "ascii": "[1]x" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "structure.two-roots",
+			"input": { "ascii": "[] []" },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "structure.top-level-string",
+			"input": { "ascii": "\"x\"" },
+			"expect": { "value": { "string": { "ascii": "x" } } }
+		},
+		{
+			"id": "key.duplicate",
+			"input": { "ascii": "{\"a\":1,\"a\":2}" },
+			"expect": { "error": "duplicate_key" }
+		},
+		{
+			"id": "key.duplicate-after-escape",
+			"input": { "ascii": "{\"a\":1,\"\\u0061\":2}" },
+			"expect": { "error": "duplicate_key" }
+		},
+		{
+			"id": "key.duplicate-escaped-pair-and-raw",
+			"input": { "hex": "7b225c75443833445c7544453030223a312c22f09f9880223a327d" },
+			"expect": { "error": "duplicate_key" }
+		},
+		{
+			"id": "key.duplicate-nested",
+			"input": { "ascii": "{\"x\":{\"b\":1,\"b\":2}}" },
+			"expect": { "error": "duplicate_key" }
+		},
+		{
+			"id": "key.duplicate-after-container-value",
+			"input": { "ascii": "{\"a\":{\"z\":[1]},\"a\":2}" },
+			"expect": { "error": "duplicate_key" }
+		},
+		{
+			"id": "key.duplicate-empty",
+			"input": { "ascii": "{\"\":1,\"\":2}" },
+			"expect": { "error": "duplicate_key" }
+		},
+		{
+			"id": "key.duplicate-proto",
+			"input": { "ascii": "{\"__proto__\":1,\"__proto__\":2}" },
+			"expect": { "error": "duplicate_key" }
+		},
+		{
+			"id": "key.same-name-in-sibling-objects",
+			"input": { "ascii": "[{\"a\":1},{\"a\":2}]" },
+			"expect": {
+				"value": {
+					"array": [
+						{ "object": [{ "key": { "ascii": "a" }, "value": { "number": "3ff0000000000000" } }] },
+						{ "object": [{ "key": { "ascii": "a" }, "value": { "number": "4000000000000000" } }] }
+					]
+				}
+			}
+		},
+		{
+			"id": "key.ordinary-prototype-names",
+			"input": {
+				"ascii": "{\"__proto__\":1,\"constructor\":2,\"toString\":3,\"hasOwnProperty\":4}"
+			},
+			"expect": {
+				"value": {
+					"object": [
+						{ "key": { "ascii": "__proto__" }, "value": { "number": "3ff0000000000000" } },
+						{ "key": { "ascii": "constructor" }, "value": { "number": "4000000000000000" } },
+						{ "key": { "ascii": "toString" }, "value": { "number": "4008000000000000" } },
+						{ "key": { "ascii": "hasOwnProperty" }, "value": { "number": "4010000000000000" } }
+					]
+				}
+			}
+		},
+		{
+			"id": "key.no-normalization",
+			"input": { "hex": "7b22c3a9223a312c2265cc81223a327d" },
+			"expect": {
+				"value": {
+					"object": [
+						{ "key": { "hex": "c3a9" }, "value": { "number": "3ff0000000000000" } },
+						{ "key": { "hex": "65cc81" }, "value": { "number": "4000000000000000" } }
+					]
+				}
+			}
+		},
+		{
+			"id": "key.no-case-folding",
+			"input": { "ascii": "{\"a\":1,\"A\":2}" },
+			"expect": {
+				"value": {
+					"object": [
+						{ "key": { "ascii": "a" }, "value": { "number": "3ff0000000000000" } },
+						{ "key": { "ascii": "A" }, "value": { "number": "4000000000000000" } }
+					]
+				}
+			}
+		},
+		{
+			"id": "key.integer-like-names-distinct",
+			"input": { "ascii": "{\"1\":true,\"01\":false}" },
+			"expect": {
+				"value": {
+					"object": [
+						{ "key": { "ascii": "1" }, "value": { "boolean": true } },
+						{ "key": { "ascii": "01" }, "value": { "boolean": false } }
+					]
+				}
+			}
+		},
+		{
+			"id": "limits.bytes-body-exact",
+			"input": { "parts": [{ "ascii": "0" }, { "ascii": " ", "repeat": 65535 }] },
+			"bytes": 65536,
+			"expect": { "value": { "number": "0000000000000000" } }
+		},
+		{
+			"id": "limits.bytes-body-over",
+			"input": { "parts": [{ "ascii": "0" }, { "ascii": " ", "repeat": 65536 }] },
+			"bytes": 65537,
+			"expect": { "error": "byte_limit" }
+		},
+		{
+			"id": "limits.bytes-exact",
+			"input": { "ascii": "[]" },
+			"limitsOverride": { "maxBytes": 2 },
+			"expect": { "value": { "array": [] } }
+		},
+		{
+			"id": "limits.bytes-over",
+			"input": { "ascii": "[]" },
+			"limitsOverride": { "maxBytes": 1 },
+			"expect": { "error": "byte_limit" }
+		},
+		{
+			"id": "limits.bytes-zero-empty",
+			"input": { "ascii": "" },
+			"limitsOverride": { "maxBytes": 0 },
+			"expect": { "error": "invalid_json" }
+		},
+		{
+			"id": "limits.bytes-zero-one-byte",
+			"input": { "ascii": "0" },
+			"limitsOverride": { "maxBytes": 0 },
+			"expect": { "error": "byte_limit" }
+		},
+		{
+			"id": "limits.bytes-before-utf8",
+			"input": { "hex": "ffff" },
+			"limitsOverride": { "maxBytes": 1 },
+			"expect": { "error": "byte_limit" }
+		},
+		{
+			"id": "limits.depth-body-exact",
+			"input": {
+				"parts": [
+					{ "ascii": "[", "repeat": 32 },
+					{ "ascii": "]", "repeat": 32 }
+				]
+			},
+			"bytes": 64,
+			"expect": { "accepted": true }
+		},
+		{
+			"id": "limits.depth-body-over",
+			"input": {
+				"parts": [
+					{ "ascii": "[", "repeat": 33 },
+					{ "ascii": "]", "repeat": 33 }
+				]
+			},
+			"bytes": 66,
+			"expect": { "error": "depth_limit" }
+		},
+		{
+			"id": "limits.depth-exact",
+			"input": { "ascii": "[[1]]" },
+			"limitsOverride": { "maxDepth": 2 },
+			"expect": { "value": { "array": [{ "array": [{ "number": "3ff0000000000000" }] }] } }
+		},
+		{
+			"id": "limits.depth-over",
+			"input": { "ascii": "[[[1]]]" },
+			"limitsOverride": { "maxDepth": 2 },
+			"expect": { "error": "depth_limit" }
+		},
+		{
+			"id": "limits.depth-object-exact",
+			"input": { "ascii": "{\"a\":{\"b\":1}}" },
+			"limitsOverride": { "maxDepth": 2 },
+			"expect": {
+				"value": {
+					"object": [
+						{
+							"key": { "ascii": "a" },
+							"value": {
+								"object": [{ "key": { "ascii": "b" }, "value": { "number": "3ff0000000000000" } }]
+							}
+						}
+					]
+				}
+			}
+		},
+		{
+			"id": "limits.depth-object-over",
+			"input": { "ascii": "{\"a\":{\"b\":{}}}" },
+			"limitsOverride": { "maxDepth": 2 },
+			"expect": { "error": "depth_limit" }
+		},
+		{
+			"id": "limits.depth-zero-scalar",
+			"input": { "ascii": "\"s\"" },
+			"limitsOverride": { "maxDepth": 0 },
+			"expect": { "value": { "string": { "ascii": "s" } } }
+		},
+		{
+			"id": "limits.depth-zero-container",
+			"input": { "ascii": "[]" },
+			"limitsOverride": { "maxDepth": 0 },
+			"expect": { "error": "depth_limit" }
+		},
+		{
+			"id": "limits.values-exact",
+			"input": { "ascii": "[1,2]" },
+			"limitsOverride": { "maxValues": 3 },
+			"expect": {
+				"value": { "array": [{ "number": "3ff0000000000000" }, { "number": "4000000000000000" }] }
+			}
+		},
+		{
+			"id": "limits.values-over",
+			"input": { "ascii": "[1,2,3]" },
+			"limitsOverride": { "maxValues": 3 },
+			"expect": { "error": "value_limit" }
+		},
+		{
+			"id": "limits.values-keys-not-counted",
+			"input": { "ascii": "{\"a\":1,\"b\":2}" },
+			"limitsOverride": { "maxValues": 3 },
+			"expect": {
+				"value": {
+					"object": [
+						{ "key": { "ascii": "a" }, "value": { "number": "3ff0000000000000" } },
+						{ "key": { "ascii": "b" }, "value": { "number": "4000000000000000" } }
+					]
+				}
+			}
+		},
+		{
+			"id": "limits.values-object-over",
+			"input": { "ascii": "{\"a\":1,\"b\":2,\"c\":3}" },
+			"limitsOverride": { "maxValues": 3 },
+			"expect": { "error": "value_limit" }
+		},
+		{
+			"id": "limits.values-zero",
+			"input": { "ascii": "1" },
+			"limitsOverride": { "maxValues": 0 },
+			"expect": { "error": "value_limit" }
+		},
+		{
+			"id": "limits.values-one-empty-container",
+			"input": { "ascii": "[]" },
+			"limitsOverride": { "maxValues": 1 },
+			"expect": { "value": { "array": [] } }
+		},
+		{
+			"id": "limits.values-one-nonempty-container",
+			"input": { "ascii": "[0]" },
+			"limitsOverride": { "maxValues": 1 },
+			"expect": { "error": "value_limit" }
+		},
+		{
+			"id": "limits.values-before-depth",
+			"input": { "ascii": "[[]]" },
+			"limitsOverride": { "maxValues": 1, "maxDepth": 1 },
+			"expect": { "error": "value_limit" }
+		},
+		{
+			"id": "limits.members-exact",
+			"input": { "ascii": "{\"a\":1,\"b\":2}" },
+			"limitsOverride": { "maxObjectMembers": 2 },
+			"expect": {
+				"value": {
+					"object": [
+						{ "key": { "ascii": "a" }, "value": { "number": "3ff0000000000000" } },
+						{ "key": { "ascii": "b" }, "value": { "number": "4000000000000000" } }
+					]
+				}
+			}
+		},
+		{
+			"id": "limits.members-over",
+			"input": { "ascii": "{\"a\":1,\"b\":2,\"c\":3}" },
+			"limitsOverride": { "maxObjectMembers": 2 },
+			"expect": { "error": "member_limit" }
+		},
+		{
+			"id": "limits.members-per-object",
+			"input": { "ascii": "{\"a\":{\"x\":1,\"y\":2},\"b\":3}" },
+			"limitsOverride": { "maxObjectMembers": 2 },
+			"expect": {
+				"value": {
+					"object": [
+						{
+							"key": { "ascii": "a" },
+							"value": {
+								"object": [
+									{ "key": { "ascii": "x" }, "value": { "number": "3ff0000000000000" } },
+									{ "key": { "ascii": "y" }, "value": { "number": "4000000000000000" } }
+								]
+							}
+						},
+						{ "key": { "ascii": "b" }, "value": { "number": "4008000000000000" } }
+					]
+				}
+			}
+		},
+		{
+			"id": "limits.members-duplicate-before-member-limit",
+			"input": { "ascii": "{\"a\":1,\"b\":2,\"a\":3}" },
+			"limitsOverride": { "maxObjectMembers": 2 },
+			"expect": { "error": "duplicate_key" }
+		},
+		{
+			"id": "limits.members-zero-empty",
+			"input": { "ascii": "{}" },
+			"limitsOverride": { "maxObjectMembers": 0 },
+			"expect": { "value": { "object": [] } }
+		},
+		{
+			"id": "limits.members-zero-one",
+			"input": { "ascii": "{\"a\":1}" },
+			"limitsOverride": { "maxObjectMembers": 0 },
+			"expect": { "error": "member_limit" }
+		},
+		{
+			"id": "limits.array-body-exact",
+			"input": {
+				"parts": [{ "ascii": "[" }, { "ascii": "0,", "repeat": 4095 }, { "ascii": "0]" }]
+			},
+			"bytes": 8193,
+			"expect": { "accepted": true }
+		},
+		{
+			"id": "limits.array-body-over",
+			"input": {
+				"parts": [{ "ascii": "[" }, { "ascii": "0,", "repeat": 4096 }, { "ascii": "0]" }]
+			},
+			"bytes": 8195,
+			"expect": { "error": "array_limit" }
+		},
+		{
+			"id": "limits.array-exact",
+			"input": { "ascii": "[[1,2],[3,4]]" },
+			"limitsOverride": { "maxArrayEntries": 2 },
+			"expect": {
+				"value": {
+					"array": [
+						{ "array": [{ "number": "3ff0000000000000" }, { "number": "4000000000000000" }] },
+						{ "array": [{ "number": "4008000000000000" }, { "number": "4010000000000000" }] }
+					]
+				}
+			}
+		},
+		{
+			"id": "limits.array-over",
+			"input": { "ascii": "[1,2,3]" },
+			"limitsOverride": { "maxArrayEntries": 2 },
+			"expect": { "error": "array_limit" }
+		},
+		{
+			"id": "limits.array-zero-empty",
+			"input": { "ascii": "[]" },
+			"limitsOverride": { "maxArrayEntries": 0 },
+			"expect": { "value": { "array": [] } }
+		},
+		{
+			"id": "limits.array-zero-one",
+			"input": { "ascii": "[1]" },
+			"limitsOverride": { "maxArrayEntries": 0 },
+			"expect": { "error": "array_limit" }
+		},
+		{
+			"id": "limits.array-before-values",
+			"input": { "ascii": "[1,2,3]" },
+			"limitsOverride": { "maxArrayEntries": 2, "maxValues": 3 },
+			"expect": { "error": "array_limit" }
+		},
+		{
+			"id": "limits.string-body-exact",
+			"input": {
+				"parts": [{ "ascii": "\"" }, { "ascii": "a", "repeat": 16384 }, { "ascii": "\"" }]
+			},
+			"bytes": 16386,
+			"expect": { "value": { "string": { "parts": [{ "ascii": "a", "repeat": 16384 }] } } }
+		},
+		{
+			"id": "limits.string-body-over",
+			"input": {
+				"parts": [{ "ascii": "\"" }, { "ascii": "a", "repeat": 16385 }, { "ascii": "\"" }]
+			},
+			"bytes": 16387,
+			"expect": { "error": "string_limit" }
+		},
+		{
+			"id": "limits.string-body-two-byte-raw-exact",
+			"input": {
+				"parts": [{ "ascii": "\"" }, { "hex": "c3a9", "repeat": 8192 }, { "ascii": "\"" }]
+			},
+			"bytes": 16386,
+			"expect": { "value": { "string": { "parts": [{ "hex": "c3a9", "repeat": 8192 }] } } }
+		},
+		{
+			"id": "limits.string-body-escaped-decoded-exact",
+			"input": {
+				"parts": [{ "ascii": "\"" }, { "ascii": "\\u00e9", "repeat": 8192 }, { "ascii": "\"" }]
+			},
+			"bytes": 49154,
+			"expect": { "value": { "string": { "parts": [{ "hex": "c3a9", "repeat": 8192 }] } } }
+		},
+		{
+			"id": "limits.string-body-escaped-decoded-over",
+			"input": {
+				"parts": [
+					{ "ascii": "\"" },
+					{ "ascii": "\\u00e9", "repeat": 8192 },
+					{ "ascii": "a" },
+					{ "ascii": "\"" }
+				]
+			},
+			"bytes": 49155,
+			"expect": { "error": "string_limit" }
+		},
+		{
+			"id": "limits.string-exact",
+			"input": { "ascii": "\"abcd\"" },
+			"limitsOverride": { "maxStringBytes": 4 },
+			"expect": { "value": { "string": { "ascii": "abcd" } } }
+		},
+		{
+			"id": "limits.string-over",
+			"input": { "ascii": "\"abcde\"" },
+			"limitsOverride": { "maxStringBytes": 4 },
+			"expect": { "error": "string_limit" }
+		},
+		{
+			"id": "limits.string-escaped-two-byte-exact",
+			"input": { "ascii": "\"\\u00e9\\u00e9\"" },
+			"limitsOverride": { "maxStringBytes": 4 },
+			"expect": { "value": { "string": { "hex": "c3a9c3a9" } } }
+		},
+		{
+			"id": "limits.string-escaped-two-byte-over",
+			"input": { "ascii": "\"\\u00e9\\u00e9a\"" },
+			"limitsOverride": { "maxStringBytes": 4 },
+			"expect": { "error": "string_limit" }
+		},
+		{
+			"id": "limits.string-three-byte-exact",
+			"input": { "hex": "22e282ac6122" },
+			"limitsOverride": { "maxStringBytes": 4 },
+			"expect": { "value": { "string": { "hex": "e282ac61" } } }
+		},
+		{
+			"id": "limits.string-three-byte-over",
+			"input": { "hex": "22e282ac616222" },
+			"limitsOverride": { "maxStringBytes": 4 },
+			"expect": { "error": "string_limit" }
+		},
+		{
+			"id": "limits.string-escaped-three-byte-over",
+			"input": { "ascii": "\"\\u20acab\"" },
+			"limitsOverride": { "maxStringBytes": 4 },
+			"expect": { "error": "string_limit" }
+		},
+		{
+			"id": "limits.string-four-byte-exact",
+			"input": { "hex": "22f09f988022" },
+			"limitsOverride": { "maxStringBytes": 4 },
+			"expect": { "value": { "string": { "hex": "f09f9880" } } }
+		},
+		{
+			"id": "limits.string-four-byte-over",
+			"input": { "hex": "2261f09f988022" },
+			"limitsOverride": { "maxStringBytes": 4 },
+			"expect": { "error": "string_limit" }
+		},
+		{
+			"id": "limits.string-escaped-pair-exact",
+			"input": { "ascii": "\"\\uD83D\\uDE00\"" },
+			"limitsOverride": { "maxStringBytes": 4 },
+			"expect": { "value": { "string": { "hex": "f09f9880" } } }
+		},
+		{
+			"id": "limits.string-escaped-pair-over",
+			"input": { "ascii": "\"\\uD83D\\uDE00\"" },
+			"limitsOverride": { "maxStringBytes": 3 },
+			"expect": { "error": "string_limit" }
+		},
+		{
+			"id": "limits.string-key-over",
+			"input": { "ascii": "{\"abcde\":1}" },
+			"limitsOverride": { "maxStringBytes": 4 },
+			"expect": { "error": "string_limit" }
+		},
+		{
+			"id": "limits.string-key-escaped-exact",
+			"input": { "ascii": "{\"\\u0061\\u0062\\u0063\\u0064\":1}" },
+			"limitsOverride": { "maxStringBytes": 4 },
+			"expect": {
+				"value": {
+					"object": [{ "key": { "ascii": "abcd" }, "value": { "number": "3ff0000000000000" } }]
+				}
+			}
+		},
+		{
+			"id": "limits.string-zero-empty",
+			"input": { "ascii": "{\"\":\"\"}" },
+			"limitsOverride": { "maxStringBytes": 0 },
+			"expect": {
+				"value": { "object": [{ "key": { "ascii": "" }, "value": { "string": { "ascii": "" } } }] }
+			}
+		},
+		{
+			"id": "limits.string-zero-one",
+			"input": { "ascii": "\"a\"" },
+			"limitsOverride": { "maxStringBytes": 0 },
+			"expect": { "error": "string_limit" }
+		},
+		{
+			"id": "limits.string-before-later-escape-error",
+			"input": { "ascii": "\"abc\\x\"" },
+			"limitsOverride": { "maxStringBytes": 2 },
+			"expect": { "error": "string_limit" }
+		},
+		{
+			"id": "limits.document-profile",
+			"input": { "ascii": "{\"k\":[1,\"v\"]}" },
+			"limits": "document",
+			"expect": {
+				"value": {
+					"object": [
+						{
+							"key": { "ascii": "k" },
+							"value": {
+								"array": [{ "number": "3ff0000000000000" }, { "string": { "ascii": "v" } }]
+							}
+						}
+					]
+				}
+			}
+		},
+		{
+			"id": "limits.batch-body-profile",
+			"input": { "parts": [{ "ascii": "1" }, { "ascii": " ", "repeat": 70000 }] },
+			"bytes": 70001,
+			"limits": "batch-body",
+			"expect": { "value": { "number": "3ff0000000000000" } }
+		},
+		{
+			"id": "limits.bytes-batch-body-exact",
+			"input": { "parts": [{ "ascii": "0" }, { "ascii": " ", "repeat": 262143 }] },
+			"bytes": 262144,
+			"limits": "batch-body",
+			"expect": { "value": { "number": "0000000000000000" } }
+		},
+		{
+			"id": "limits.bytes-batch-body-over",
+			"input": { "parts": [{ "ascii": "0" }, { "ascii": " ", "repeat": 262144 }] },
+			"bytes": 262145,
+			"limits": "batch-body",
+			"expect": { "error": "byte_limit" }
+		},
+		{
+			"id": "limits.bytes-document-exact",
+			"input": { "parts": [{ "ascii": "0" }, { "ascii": " ", "repeat": 1048575 }] },
+			"bytes": 1048576,
+			"limits": "document",
+			"expect": { "value": { "number": "0000000000000000" } }
+		},
+		{
+			"id": "limits.bytes-document-over",
+			"input": { "parts": [{ "ascii": "0" }, { "ascii": " ", "repeat": 1048576 }] },
+			"bytes": 1048577,
+			"limits": "document",
+			"expect": { "error": "byte_limit" }
+		},
+		{
+			"id": "limits.values-body-exact",
+			"input": {
+				"parts": [
+					{ "ascii": "[" },
+					{ "ascii": "[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],", "repeat": 963 },
+					{ "ascii": "[0,0,0,0,0,0,0,0,0,0,0]" },
+					{ "ascii": "]" }
+				]
+			},
+			"bytes": 32767,
+			"expect": { "accepted": true }
+		},
+		{
+			"id": "limits.values-body-over",
+			"input": {
+				"parts": [
+					{ "ascii": "[" },
+					{ "ascii": "[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],", "repeat": 963 },
+					{ "ascii": "[0,0,0,0,0,0,0,0,0,0,0,0]" },
+					{ "ascii": "]" }
+				]
+			},
+			"bytes": 32769,
+			"expect": { "error": "value_limit" }
+		},
+		{
+			"id": "limits.values-document-exact",
+			"input": {
+				"parts": [
+					{ "ascii": "[" },
+					{ "ascii": "[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],", "repeat": 3854 },
+					{ "ascii": "[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]" },
+					{ "ascii": "]" }
+				]
+			},
+			"bytes": 131071,
+			"limits": "document",
+			"expect": { "accepted": true }
+		},
+		{
+			"id": "limits.values-document-over",
+			"input": {
+				"parts": [
+					{ "ascii": "[" },
+					{ "ascii": "[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],", "repeat": 3854 },
+					{ "ascii": "[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]" },
+					{ "ascii": "]" }
+				]
+			},
+			"bytes": 131073,
+			"limits": "document",
+			"expect": { "error": "value_limit" }
+		},
+		{
+			"id": "invalid-limits.missing-field",
+			"input": { "ascii": "0" },
+			"limitsRaw": {
+				"maxBytes": 10,
+				"maxDepth": 1,
+				"maxValues": 1,
+				"maxObjectMembers": 1,
+				"maxArrayEntries": 1
+			},
+			"expect": { "error": "invalid_limits" }
+		},
+		{
+			"id": "invalid-limits.extra-field",
+			"input": { "ascii": "0" },
+			"limitsRaw": {
+				"maxBytes": 10,
+				"maxDepth": 1,
+				"maxValues": 1,
+				"maxObjectMembers": 1,
+				"maxArrayEntries": 1,
+				"maxStringBytes": 1,
+				"maxNumbers": 1
+			},
+			"expect": { "error": "invalid_limits" }
+		},
+		{
+			"id": "invalid-limits.negative",
+			"input": { "ascii": "0" },
+			"limitsRaw": {
+				"maxBytes": 10,
+				"maxDepth": -1,
+				"maxValues": 1,
+				"maxObjectMembers": 1,
+				"maxArrayEntries": 1,
+				"maxStringBytes": 1
+			},
+			"expect": { "error": "invalid_limits" }
+		},
+		{
+			"id": "invalid-limits.fraction",
+			"input": { "ascii": "0" },
+			"limitsRaw": {
+				"maxBytes": 10.5,
+				"maxDepth": 1,
+				"maxValues": 1,
+				"maxObjectMembers": 1,
+				"maxArrayEntries": 1,
+				"maxStringBytes": 1
+			},
+			"expect": { "error": "invalid_limits" }
+		},
+		{
+			"id": "invalid-limits.unsafe-integer",
+			"input": { "ascii": "0" },
+			"limitsRaw": {
+				"maxBytes": 9007199254740992,
+				"maxDepth": 1,
+				"maxValues": 1,
+				"maxObjectMembers": 1,
+				"maxArrayEntries": 1,
+				"maxStringBytes": 1
+			},
+			"expect": { "error": "invalid_limits" }
+		},
+		{
+			"id": "invalid-limits.string-value",
+			"input": { "ascii": "0" },
+			"limitsRaw": {
+				"maxBytes": "10",
+				"maxDepth": 1,
+				"maxValues": 1,
+				"maxObjectMembers": 1,
+				"maxArrayEntries": 1,
+				"maxStringBytes": 1
+			},
+			"expect": { "error": "invalid_limits" }
+		},
+		{
+			"id": "invalid-limits.null-value",
+			"input": { "ascii": "0" },
+			"limitsRaw": {
+				"maxBytes": 10,
+				"maxDepth": 1,
+				"maxValues": 1,
+				"maxObjectMembers": 1,
+				"maxArrayEntries": 1,
+				"maxStringBytes": null
+			},
+			"expect": { "error": "invalid_limits" }
+		},
+		{
+			"id": "invalid-limits.null",
+			"input": { "ascii": "0" },
+			"limitsRaw": null,
+			"expect": { "error": "invalid_limits" }
+		},
+		{
+			"id": "invalid-limits.array",
+			"input": { "ascii": "0" },
+			"limitsRaw": [],
+			"expect": { "error": "invalid_limits" }
+		},
+		{
+			"id": "invalid-limits.number",
+			"input": { "ascii": "0" },
+			"limitsRaw": 65536,
+			"expect": { "error": "invalid_limits" }
+		},
+		{
+			"id": "invalid-limits.before-byte-limit",
+			"input": { "ascii": "[1,2,3]" },
+			"limitsRaw": {
+				"maxBytes": 1,
+				"maxDepth": 1,
+				"maxValues": 1,
+				"maxObjectMembers": 1,
+				"maxArrayEntries": 1
+			},
+			"expect": { "error": "invalid_limits" }
+		},
+		{
+			"id": "invalid-limits.max-safe-accepted",
+			"input": { "ascii": "0" },
+			"limitsRaw": {
+				"maxBytes": 9007199254740991,
+				"maxDepth": 0,
+				"maxValues": 9007199254740991,
+				"maxObjectMembers": 0,
+				"maxArrayEntries": 0,
+				"maxStringBytes": 0
+			},
+			"expect": { "value": { "number": "0000000000000000" } }
+		}
+	]
+}

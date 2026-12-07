@@ -1,0 +1,14 @@
+[package]
+name = "rolebook-axum-example"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+publish = false
+
+[dependencies]
+rolebook = { path = "../../../sdks/rust" }
+axum = "=0.8.9"
+tokio = { version = "=1.54.1", features = ["macros", "rt", "net", "time", "sync", "io-util"] }
+
+[dev-dependencies]
+tower = { version = "=0.5.3", features = ["util"] }

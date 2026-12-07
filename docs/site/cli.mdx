@@ -1,0 +1,644 @@
+---
+title: The rolebook command
+description: "@rolebook/cli: set up Rolebook, check a setup, explain decisions, read and change access on your own server, compare and test policies, preview a policy change, and print sharing storage SQL."
+---
+
+`@rolebook/cli` installs the `rolebook` command. It works on your project and on the Rolebook server
+you run yourself: it never calls anything else, and it sends no telemetry.
+
+<InstallNote>
+  `@rolebook/cli` is not on npm yet. The npm package named `rolebook` is an unrelated project, so do not install it.
+</InstallNote>
+
+The commands on this page use `npx --no`, which runs only a copy already installed in your project and
+never downloads one.
+
+```sh
+npx --no rolebook --help
+```
+
+It needs Node 24 or later, or Bun. `@rolebook/core` and `@rolebook/sharing` are its peers.
+`@rolebook/sharing-postgres` or `@rolebook/sharing-sqlite` is needed only by `schema`,
+`migrate plan` and `doctor --db` for the selected dialect, `@rolebook/guardrails` only by a
+`what-if` guardrail simulation, and `@rolebook/migrate` only by a `what-if` shadow comparison.
+
+| Command | What it does |
+| --- | --- |
+| `rolebook init` | Plans and sets up Rolebook: Core only, or with resource sharing. |
+| `rolebook doctor` | Checks a setup and reports what is wrong. |
+| `rolebook explain` | Asks your server why someone can or cannot do something. |
+| `rolebook access` | Reads access, and changes it after a preview. |
+| `rolebook policy diff` | Compares two policies. |
+| `rolebook test` | Runs authorization test cases, and prints or checks the role matrix. |
+| `rolebook what-if` | Reports what a policy change would do before you ship it. |
+| `rolebook schema` | Prints Drizzle or Prisma coexistence configuration and fresh-schema SQL. |
+| `rolebook migrate plan` | Prints the sharing storage migrations as SQL. |
+| `rolebook sharing add` | Scaffolds a shareable resource and its adapter contract test. |
+| `rolebook mcp` | Runs the [MCP server](/docs/agents/mcp) for your agent. |
+
+Every command takes `--help`, and every command that prints a structured report takes `--json`
+(`schema`, `migrate plan`, and `sharing add` emit raw SQL, configuration, or scaffolded files and
+do not take `--json`). The exit status is `0` when the answer is the good one, `1` when the command
+ran and the answer is a no (a denial from `access check`, a difference, a failed check, a change
+that was not applied), and `2` when the command could not run. `explain` exits `0` whenever it got
+an explanation, whatever the decision.
+
+Text output shows control and direction characters from the server or from arguments as visible
+`\u{…}` escapes, so a crafted id cannot rewrite a line in your terminal. `--json` keeps every value
+exact. Error messages are written by the command from the HTTP status and the error code; text the
+server sent is never repeated.
+
+## Set up a project
+
+```sh
+npx --no rolebook init
+```
+
+The first run in a project, before `@rolebook/cli` is installed there, is `npx @rolebook/cli init`.
+Never `npx rolebook`: the unscoped package `rolebook` on npm is an unrelated
+project with a `rolebook` command of its own. `init` adds `@rolebook/cli` as a dev dependency, so
+afterwards `npx --no rolebook` runs the project's copy.
+
+`init` builds one plan and shows it before it changes anything:
+
+- the project and its workspace root, the package manager, and the exact install commands;
+- every runtime and dev dependency with its version range, and whether it is already declared;
+- the files it would create, and the files that already exist (they are never overwritten);
+- notes on what the recipe needs, and the next steps.
+
+It then writes the files, and runs the install commands only with `--install` or when you say yes at
+the prompt. `--dry-run` writes and installs nothing, and `--json` prints the plan and the result as one
+document and asks nothing. Running it again is safe: existing files and installed packages are
+skipped, and a declared package missing from `node_modules`, after an interrupted install, gets a
+plain `install`. Database migrations are never run by `init`; they stay a separate, explicit step.
+
+### Core only, or resource sharing
+
+The first choice is `--mode`. `core` sets up `@rolebook/core` alone: `policy.ts`, a `definePolicy()`
+starting point, and `middleware.ts` for Hono, Express and Fastify (built on
+`@rolebook/core/middleware/<framework>`) or `authorizer.ts` for Next.js and plain Node. Each wiring
+file has a `getBinding` hook that returns `undefined` until you read the signed-in user from your
+session, so every check is denied until you fill it in. Without a terminal, `core` is the default,
+so existing scripts behave as before.
+
+`sharing` adds [resource sharing](/docs/adding-sharing) over your database and sign-in provider.
+`--db`, `--auth`, `--react`, `--no-react` and `--adapter-tests` imply it. At a terminal, `init` asks.
+
+### What it detects
+
+| Choice | Detected from | Override |
+| --- | --- | --- |
+| Package manager | The `packageManager` field, then the owning lockfile (`bun.lock`, `bun.lockb`, `pnpm-lock.yaml`, `yarn.lock`, `package-lock.json`) in the project or a parent directory | `--package-manager` |
+| Framework | `next`, `hono`, `express` or `fastify`, otherwise plain Node | `--framework` |
+| Database | A driver such as `pg` or `better-sqlite3`. Prisma, Drizzle and other ORMs work with both, so they never decide it | `--db postgres` or `--db sqlite` |
+| Sign-in | `better-auth`, `@clerk/*` or `@workos-inc/*`. `custom` is never detected | `--auth better-auth`, `clerk`, `workos` or `custom` |
+| React | `react` | `--react` or `--no-react` |
+
+A choice it cannot detect, such as a database behind Prisma alone, is asked at a terminal, and is
+otherwise an error that names the flag to pass. `--yes` takes the plan as shown and asks nothing, so
+scripts, CI and agents can run it with every choice on the command line:
+
+```sh
+npx --no rolebook init --mode sharing --framework next --auth clerk --db postgres --react --install --yes
+```
+
+### The recipes
+
+Every recipe uses packages that already exist; `init` adds a package only when `package.json` does
+not declare it, and always adds `@rolebook/cli` as a dev dependency.
+
+| Recipe | Runtime packages |
+| --- | --- |
+| `--mode core` | `@rolebook/core` |
+| `--auth better-auth` | `@rolebook/core`, `@rolebook/sharing`, `@rolebook/better-auth`, `better-auth`, and the SQL adapter. With `--db sqlite` it requires Bun. |
+| `--auth clerk` | `@rolebook/core`, `@rolebook/sharing`, `@rolebook/server`, `@rolebook/sharing-clerk`, `@clerk/backend`, and the SQL adapter |
+| `--auth workos` | `@rolebook/core`, `@rolebook/sharing`, `@rolebook/server`, `@rolebook/sharing-workos`, `@workos-inc/node`, and the SQL adapter |
+| `--auth custom` | `@rolebook/core`, `@rolebook/sharing`, `@rolebook/server`, and the SQL adapter |
+
+The SQL adapter is `@rolebook/sharing-postgres` with `pg`, or `@rolebook/sharing-sqlite` with
+`bun:sqlite` under Bun and a local `@libsql/client` file elsewhere. `--react` adds `@rolebook/client`
+and `@rolebook/react`, and `--adapter-tests` adds `@rolebook/sharing-testkit` as a dev dependency.
+
+<Callout type="warn" title="Better Auth with SQLite requires Bun">
+  Rolebook shares Better Auth's own `bun:sqlite` Database, so `--auth better-auth --db sqlite` runs
+  only on Bun. With another package manager, `init` still writes the files and adds a note to the
+  plan; run the app under Bun, or choose `--db postgres`.
+</Callout>
+
+The sharing files go in `src/authz/` (or `lib/authz/`): `policy.ts`; `resources.ts`, the resource
+catalog that browser code may import as a type; `env.ts`, which stops startup when a required setting
+is missing; `database.ts`; `sharing.ts`; and `migrate.ts`, which applies the migrations as its own
+deploy step, or prints their SQL with `--print`. Then, per recipe:
+
+- **Clerk and WorkOS.** `identity.ts` builds the provider's
+  [local identity projection kit](/docs/sharing-clerk#local-identity-projection-kits), kept current by
+  verified webhooks, with an explicit role map: organization membership alone grants nothing.
+  `context.ts` verifies the provider's server session, takes the tenant from its active organization,
+  refuses a request whose `x-rolebook-tenant` or `x-rolebook-actor` header names another scope, and is
+  the `getContext` of `createSharingHandler`.
+- **Custom.** The same `context.ts`, and an identity source, both closed until you fill them in: every
+  request is refused.
+- **Better Auth.** `auth.ts` calls `betterAuth()` with `organization()` and `rolebook(kit)`. Rolebook
+  needs Better Auth's organization plugin and Better Auth's own database connection (a `pg` Pool, or a
+  `bun:sqlite` Database); ORM adapters such as Prisma and Drizzle are refused at startup. See
+  [Better Auth](/docs/better-auth).
+- **Next.js App Router.** `app/api/sharing/[...rolebook]/route.ts` exports `POST` and `OPTIONS` from
+  `@rolebook/server/next` (for Better Auth, `app/api/auth/[...all]/route.ts`), with the provider's
+  webhook route beside it. Hono gets a route over `@rolebook/server/hono`; Express, Fastify and plain
+  Node get a Node adapter with a bounded body over the web-standard handler.
+- **React.** `rolebook-provider.tsx` is a `"use client"` component that imports only browser
+  packages, so SQL drivers, server SDKs and secrets stay out of client components.
+
+`init` writes only into real directories of the project: a symbolic link on the way, or a file where
+a directory belongs, is refused. Each file is written to a temporary name, flushed, and then linked to
+its final name, so a failed write leaves nothing behind; on a file system without hard links it is
+created exclusively instead. The checks work by path, so they do not defend against another process
+that swaps a directory for a link while `init` runs.
+
+## Check a setup
+
+```sh
+npx --no rolebook doctor
+```
+
+`doctor` checks the Node version, that every `@rolebook/*` dependency, `@rolebook/core` included,
+is installed and that its Rolebook peers are installed at a matching version (a range other than
+`^x.y.z` is reported as unchecked), that the policy passes `definePolicy`, and, when `ROLEBOOK_URL`
+is set, that your server answers and accepts the configured credentials. A dependency on the
+unscoped `rolebook`, an unrelated npm package, fails the check. It changes nothing in the project.
+To inspect persisted sharing storage instead, see [Sharing storage](#sharing-storage).
+
+On its own, `doctor` reads only a data policy: `rolebook.policy.json`, `src/authz/policy.json` or
+`lib/authz/policy.json`. A policy module such as the `src/authz/policy.ts` that `init` writes is code,
+so `doctor` points at it and runs it only when you pass it explicitly:
+
+```sh
+npx --no rolebook doctor --policy src/authz/policy.ts
+```
+
+A module runs in a child process. The command passes that process only `PATH` as its environment,
+so the credentials are not passed on; it starts in a new empty working directory, and under Bun with
+`.env` loading and auto-install turned off. Inside that process, `definePolicy` builds the policy
+from the module's original export, and only that result comes back; the module's own output and
+error text are discarded, and a policy error is reported by its code alone. The policy checked is the
+one the module exports under those conditions: a module that depends on an environment variable or
+on the working directory may select a different policy there than in your application, or fail to
+load, in which case the check fails. To check what a particular
+deployment loads, write that deployment's policy to a JSON file and compare or check that file. The process and its process group are
+ended after 10 seconds, or when the command is interrupted (on Windows, only the process itself).
+This is not a sandbox: the module runs with your own file-system and network access, and on some
+systems a process can read its parent's environment from the process table. Run only your own
+files.
+
+## Connect to your server
+
+`explain`, `access` and `mcp` call the [Sharing HTTP API](/docs/http-api) that you mount with
+`@rolebook/server`. The credentials come from the environment, never from a flag that would land in
+your shell history; only the URL can also be given with `--url`:
+
+| Variable | Meaning |
+| --- | --- |
+| `ROLEBOOK_URL` | The mounted API, for example `https://app.example.com/api/sharing`. `--url` overrides it. |
+| `ROLEBOOK_TOKEN` | Sent as `Authorization: Bearer <token>`. |
+| `ROLEBOOK_COOKIE` | Sent as the `Cookie` header. |
+| `ROLEBOOK_HEADERS` | A JSON object of further headers, for example a team header your `getContext` reads. |
+| `ROLEBOOK_TIMEOUT_MS` | Milliseconds per request, 1 to 120000. Default 10000. |
+
+Your server's `getContext` turns these credentials into the tenant and the actor, exactly as for a
+request from your app. The command sends no tenant and no actor of its own, and no flag can name
+one. It fails closed:
+
+- without `ROLEBOOK_URL`, or without any of the three credential variables, it stops before sending
+  anything;
+- the URL must be `https`, except `http` for `localhost`, `127.0.0.1` and `[::1]`, and may not carry
+  a user name, a password, a query or a fragment;
+- a credential with a line break or another character a header cannot hold is refused, and
+  `ROLEBOOK_HEADERS` may not set `host`, `origin`, `content-type` or the other headers the request
+  owns;
+- an unreachable server, a timeout, a 401 or a response that is not the Sharing API is an error
+  (exit `2`), never an empty answer. No message repeats a credential.
+
+## Ask why
+
+```sh
+npx --no rolebook explain --resource project:q3-report --action delete --subject user:ada
+```
+
+`explain` calls `sharing.explain` and prints the decision, the rule that decided it, and the rules
+that were considered. `--subject` defaults to the configured identity, and `--field` explains one
+field. Your server must enable [inspection](/docs/http-api/server), and the configured identity must be
+allowed to inspect the item; otherwise the answer is `NOT_FOUND_OR_DENIED` and the exit status is `1`.
+
+## Read access
+
+```sh
+npx --no rolebook access check --resource project:q3-report --action delete
+npx --no rolebook access permissions --resource project:q3-report
+npx --no rolebook access describe --resource project:q3-report
+npx --no rolebook access list --type project --action read --limit 20
+npx --no rolebook access history --resource project:q3-report
+```
+
+`check` and `permissions` answer for the configured identity. `describe` lists the owner, the
+members with their roles and expiry, and pending invitations. `list` and `history` page with
+`--cursor`, which they print when there is more.
+
+## Change access
+
+```sh
+npx --no rolebook access grant --resource project:brand-assets --subject team:design --role editor --until 2027-03-31
+npx --no rolebook access change --resource project:brand-assets --subject team:design --role viewer --permanent
+npx --no rolebook access revoke --resource project:brand-assets --subject team:design
+```
+
+A change takes two runs. The first only reads the item's current access and prints what would change,
+and a confirmation; nothing that changes anything is sent. To apply exactly what you read, run the
+same command again with `--confirm` and the confirmation that preview printed, in place of
+`<confirmation>`:
+
+```sh
+npx --no rolebook access revoke --resource project:brand-assets --subject team:design --confirm <confirmation>
+```
+
+The confirmation is a digest of the change (kind, item, subject, role and expiry) followed by the
+item's sharing revision. The second run refuses a confirmation made for any other change, and stops
+without changing anything when the revision is no longer the one you confirmed. The confirmation is
+not tied to the tenant or to `--url`, and it is an integrity check, not proof that a preview was
+shown: anyone who knows the change and the item's revision can compute it. A server revision with anything but letters, digits and
+`. _ ~ : -` is refused rather than printed, so the line you are asked to run can never carry shell
+syntax from the server. Otherwise it sends one `sharing.executeIfUnchanged` command carrying the
+confirmed revision, and the server decides whether the configured identity may make the change. `--until` takes a date (meaning 00:00 UTC on that
+day) or an RFC 3339 time with real calendar values; without it a grant is permanent, and a role change
+keeps the current expiry unless you pass `--until` or `--permanent`.
+
+What the revision check does and does not guarantee:
+
+- It catches any change that moves the item's sharing revision between your preview and the write.
+  The server checks the confirmed revision in the same commit as the change, so a change that lands
+  at any moment before it, however close, is refused as `STALE_PREVIEW` and nothing is applied. A
+  membership reaching its expiry does not move the revision.
+- A server that predates `sharing.executeIfUnchanged`, or a newer one whose sharing runtime does
+  not declare `conditionalExecution`, answers 404, and the command stops with
+  `PRECONDITION_UNSUPPORTED` without changing anything; it never falls back to an unconditional
+  `sharing.execute`.
+- The revision belongs to the item in the tenant your credentials select. If your server picks the
+  tenant from session state that can change (an "active team" cookie, for example), keep it fixed
+  while you change access.
+- A valid `sharing.executeIfUnchanged` result is definitive: applied, already applied, or refused with a reason.
+  A 4xx refusal in the Sharing API's error format is definitive too. Any other exchange (no answer,
+  a 5xx, a 2xx or 3xx carrying an error, or a body that is not the API's) leaves the outcome
+  unknown: the command says so and exits `2`. Read the access with
+  `access describe` before trying again.
+
+Invitations and ownership transfers are not in this version.
+
+## Compare policies
+
+```sh
+npx --no rolebook policy diff policies/staging.json policies/production.json
+```
+
+`policy diff` loads two policies, checks each with `definePolicy`, and lists the differences that
+`diffPolicies` finds: resource types and actions, parents, roles, scopes, inheritance, and direct and
+effective rules. It exits `0` when the two grant the same access and `1` when they differ.
+
+Each side is a `.json` file, or a module (`.js`, `.mjs`, and `.ts` or `.mts` where your runtime strips
+types) whose `policy` or default export is the policy; `--export` names another export. A module runs
+in a child process as for `doctor`: the credentials are not passed to it, but it is not a sandbox, so
+compare only your own files. JSON is read strictly, so a policy that repeats a key is refused rather than read as its
+last value.
+
+A `.json` policy is read as a regular file of at most 4 MiB, opened with `O_NOFOLLOW`: a policy file
+that is a symbolic link is refused, so name the file it points to. A module larger than 4 MiB is
+refused before it runs.
+
+## Test a policy
+
+```sh
+npx --no rolebook test --policy policies/production.json tests/access.json
+```
+
+`rolebook test` runs a suite of cases against your policy with Core, locally: no server, no
+database. It exits `0` when every case passes, `1` when a case fails, and `2` when the suite could
+not run.
+
+A suite is a JSON file whatever its name, and is never run as code. It is read strictly: UTF-8
+without a byte-order mark, at most 4 MiB, 32 levels of nesting and 100,000 values, and no repeated
+key. Its `format` is `rolebook-test-suite` or `rolebook-core-fixtures`.
+
+```json
+{
+  "format": "rolebook-test-suite",
+  "version": 1,
+  "suiteId": "books",
+  "resources": {
+    "b1": { "ref": { "type": "book", "id": "b1" }, "ancestors": [{ "type": "library", "id": "main" }] },
+    "b2": { "ref": { "type": "book", "id": "b2" }, "ancestors": [{ "type": "library", "id": "main" }] }
+  },
+  "bindings": {
+    "alice": {
+      "subject": { "type": "user", "id": "alice" },
+      "assignments": [
+        { "subject": { "type": "user", "id": "alice" }, "role": "editor", "scope": { "resource": { "type": "book", "id": "b1" }, "appliesTo": "self" } }
+      ]
+    }
+  },
+  "cases": [
+    {
+      "id": "editor-reads",
+      "bindingRef": "alice",
+      "resourceRef": "b1",
+      "request": { "permission": "book:read" },
+      "expect": { "allowed": true, "code": "ALLOWED", "matchedRole": "reader" }
+    }
+  ],
+  "listCases": [
+    {
+      "id": "alice-lists",
+      "bindingRef": "alice",
+      "permission": "book:read",
+      "candidates": [{ "id": "b1", "resourceRef": "b1" }, { "id": "b2", "resourceRef": "b2" }],
+      "expect": { "allowedIds": ["b1"], "deniedIds": ["b2"] }
+    }
+  ]
+}
+```
+
+- `--policy <file>` registers a policy as `"default"`; a suite can also list its own `policies`, each
+  `{ "id", "policy" }`. With more than one policy, every case names its `policyId`. `--export`
+  picks a module export and needs `--policy`.
+- A case gives exactly one of `binding` and `bindingRef`, and exactly one of `resource` and
+  `resourceRef`. Named `resources` and `bindings` are reused across cases.
+- `expect.code` and `expect.matchedRole` are optional. `matchedRole` is the role that declares the
+  deciding rule, so an inherited rule names the role it came from. It applies to an allowed case, or
+  to a denial with code `EXPLICIT_DENY`.
+- A list case checks one permission against up to 256 candidates and passes when exactly the
+  candidates in `expect.allowedIds` are allowed.
+- Fixture labels (`suiteId`, and policy, case, list-case and candidate ids) and the names of
+  `resources` and `bindings` entries are 1 to 64 letters, digits, `_` or `-`, and each label is
+  unique where it is used. The suite id, policy, case and list-case ids, and the `resources` and
+  `bindings` names are checked before `--policy` is loaded or any policy is defined; candidate ids
+  are checked with the rest of their list case, after the policies are defined.
+  Core subject, resource and ancestor ids are not fixture labels: they stay opaque strings of 1 to
+  128 characters, as Core accepts them.
+- `policies`, `cases` and `listCases` are optional and may be empty, as long as the suite has at
+  least one case or list case and at least one policy, its own or from `--policy`.
+- When Core refuses a case's input as malformed (`INVALID_REQUEST`, `INVALID_SUBJECT`,
+  `INVALID_ASSIGNMENT`, `UNKNOWN_ROLE` or `RESOURCE_MISMATCH`), the run stops with exit `2`, unless
+  that decision case names the code in `expect.code`. A list case never expects one. An internal
+  error that Core reports always stops the run with exit `2`.
+
+A `rolebook-core-fixtures` suite is the frozen format of the Sharing test kit's Core fixtures. It
+names its own policies, so `--policy` is refused with it.
+
+### Role matrix
+
+```sh
+npx --no rolebook test matrix policies/production.json --json > access-matrix.json
+npx --no rolebook test matrix policies/production.json --snapshot access-matrix.json
+```
+
+`rolebook test matrix` lists every role against every permission (`resource:action`), following
+inheritance. Each cell's `effect` is one of:
+
+| Effect | Meaning |
+| --- | --- |
+| `allow` | No rule denies it, and an unconditional rule allows it on the whole resource. |
+| `conditional` | Some rule allows it, but only under a condition, for some fields, or with a deny that can apply. |
+| `deny` | An unconditional rule denies the whole resource, or every field of it (`*`, `**.secret`). |
+| `none` | No rule allows it. |
+| `out_of_scope` | The resource is not at or below the role's scope. |
+
+Each cell also says whether conditions or field lists apply, and lists the allowed and denied field
+patterns. The matrix is bounded so that it can always be read back: at most 16,384 cells, 100,000
+JSON values and 4 MiB, or the command exits `2` before it prints anything.
+
+`--snapshot <file>` compares the policy's matrix with one saved earlier with `--json`. It exits `0`
+when the roles, permissions and cells match, and `1` when they drift, listing the added and removed
+roles and permissions and each changed cell. A changed policy version is reported, but does not
+fail the comparison.
+
+## Report what a policy change would do
+
+```sh
+npx --no rolebook what-if --baseline policies/production.json --candidate policies/next.json --checks checks.json
+npx --no rolebook what-if --impact preview.json
+```
+
+`what-if` builds one report, the blast radius of a change, from up to four sections. Nothing is sent
+anywhere and nothing is written. Give the sample checks (`--baseline`, `--candidate` and `--checks`,
+which go together), a saved server impact preview (`--impact`), or both.
+
+- **Policy impact** (with the sample checks). Each sample check is decided with `createAuthorizer`
+  under the baseline and under the candidate. The report counts the checks and lists every one
+  decided differently, in file order: `gained` (now allowed), `lost` (no longer allowed) or
+  `code_changed` (still denied, for another reason, such as `NOT_GRANTED` becoming
+  `EXPLICIT_DENY`). A check that either policy refuses as malformed (`INVALID_REQUEST`,
+  `INVALID_SUBJECT`, `INVALID_ASSIGNMENT`, `UNKNOWN_ROLE` or `RESOURCE_MISMATCH`) stops the command
+  with exit `2`, naming the check, the side and the code, so a mistyped checks file can never pass as
+  "no impact". That includes a role the candidate removes: change or drop the checks that use it.
+  Policies load as for `policy diff`, `--export` included, and each side carries its version and a
+  SHA-256 digest.
+- **Server impact preview** (with `--impact`). A result of your server's `policies.previewImpact`,
+  saved as JSON, is validated and reported: the active generation and the candidate digest, whether
+  the server evaluated every named pair, the summary, each changed decision, the pairs it could not
+  evaluate and why, and the custom roles that would lose availability.
+- **Guardrail simulation** (with `--guardrail`, `--decisions`, `--since` and `--until`, which go
+  together). The records in the window, `since` inclusive and `until` exclusive, are replayed with
+  `simulateGuardrail` from `@rolebook/guardrails`, as if the guardrail policy were enforced. Needs
+  `@rolebook/guardrails` in your project.
+- **Shadow comparison** (with `--shadow`, which needs the sample checks' candidate). The samples are compared with the candidate through
+  `createShadowComparison` from `@rolebook/migrate`, and the result goes through `assessCutover`.
+  Needs `@rolebook/migrate` in your project.
+
+A section whose inputs are not given is reported as `{"status": "skipped", "reason": ...}`. Giving
+only some of the four guardrail options is an error, never a skipped section. A missing peer package
+stops the command with `MISSING_PEER` before any file is read.
+
+The input files are JSON, read strictly: a regular `.json` file of at most 4 MiB, valid UTF-8, with no
+repeated key and no key the format does not name. A malformed file stops the whole report (exit `2`)
+rather than leaving a section out.
+
+| File | Format |
+| --- | --- |
+| `--checks` | `{"checks": [{"name"?, "request"}]}`, 1 to 10,000 checks. `request` is an authorization request: `subject`, `principals`?, `assignments`, `context`?, `permission`, `resource` (`ref`, `ancestors`, `attributes`) and `field`?. |
+| `--impact` | A `policies.previewImpact` result: `{"ok": true, "code": "PREVIEWED", "active": {"generation", "digest"}, "candidate": {"digest"}, "exhaustive", "changes": [{"subject", "resource", "label", "permission", "before", "after"}], "unevaluable": [{"subject", "resource"?, "reason"}], "summary": {"pairsEvaluated", "grantsGained", "grantsLost", "subjectsGaining", "subjectsLosing"}, "customRolesLosingAvailability"}`. Digests are `sha256:` digests, every change must change `allowed`, and the gained and lost counts must match the changes. A failed preview (`"ok": false`) is an error. |
+| `--guardrail` | One guardrail policy, as `defineGuardrailPolicy` accepts it. |
+| `--decisions` | `{"tenantId", "records": [...]}`, up to 100,000 decision records as `recordFrom` writes them. Every record must carry the file's `tenantId`. |
+| `--shadow` | `{"runId", "maxSamples"?, "samples": [{"request", "legacy", "comparability"}], "falseDenyBudget"?, "dispositions"?, "explainedFalseAllows"?}`. `legacy` is `"allow"`, `"deny"` or `"unknown"`; `maxSamples` defaults to 100 and `falseDenyBudget` to 0. |
+
+`--json` prints the report:
+
+```json
+{
+  "format": "rolebook.what-if/1",
+  "impact": true,
+  "policy": {
+    "status": "ok",
+    "impact": true,
+    "baseline": { "path": "policies/production.json", "version": "1.0.0", "digest": "…" },
+    "candidate": { "path": "policies/next.json", "version": "2.0.0", "digest": "…" },
+    "checks": 5,
+    "unchanged": 4,
+    "gained": 1,
+    "lost": 0,
+    "codeChanged": 0,
+    "changes": [
+      {
+        "index": 1,
+        "name": "viewer updates",
+        "change": "gained",
+        "subject": { "type": "user", "id": "vic" },
+        "permission": "project:update",
+        "resource": { "type": "project", "id": "p1" },
+        "before": { "allowed": false, "code": "NOT_GRANTED" },
+        "after": { "allowed": true, "code": "ALLOWED" }
+      }
+    ]
+  },
+  "impactPreview": { "status": "skipped", "impact": false, "reason": "…" },
+  "guardrail": { "status": "skipped", "impact": false, "reason": "…" },
+  "shadow": { "status": "skipped", "impact": false, "reason": "…" }
+}
+```
+
+An impact preview section that ran holds `path`, `active`, `candidate`, `exhaustive`, `summary`,
+`changes`, `unevaluableCount` (`total`, `SUBJECT_INELIGIBLE` and `RESOURCE_NOT_FOUND`), `unevaluable`
+and `customRolesLosingAvailability`. A guardrail section that ran holds `policy`, `decisions`, `tenantId`, `since`, `until`,
+`outsideWindow` (records not replayed) and `simulation`, the `simulateGuardrail` result. A shadow
+section holds `path`, `report`, the shadow report, and `cutover`: `ready`, `blockers` and
+`falseDenyBudget`. The report holds no clock reading and nothing random, so the same inputs give the
+same output, byte for byte.
+
+The exit status is `0` when no section found impact and `1` when one did: a check decided
+differently, a changed decision, an unevaluable pair or a custom role losing availability in the
+impact preview, a guardrail match, a shadow mismatch (a false allow, a false deny or a Rolebook error), or
+a cutover assessment that is not ready. It is `2` when the command could not run.
+
+## Not in this version
+
+- `rolebook login` and `rolebook keys` belong to Rolebook Console, which is not available yet.
+- Applying migrations: `rolebook migrate plan` only prints SQL. Apply it with your own migration
+  tool; see [Migrations](/docs/migrations).
+- `doctor --db` does not inspect fences or tenant row-level security policies.
+- A way for the server to report the tenant a preview was read in.
+
+## API reference
+
+The package's entry point runs the same command in-process, for a script or a test.
+
+### `runCli`
+
+```ts api="@rolebook/cli"
+function runCli(argv: readonly string[], io: CliIo, streams?: McpStreams): Promise<number>;
+```
+
+Runs one invocation and resolves to its exit status. It never calls `process.exit`. `streams` is
+needed only for `mcp`.
+
+While a policy module runs (`doctor --policy`, `policy diff`, `what-if`, the MCP policy tools), SIGINT, SIGTERM
+and SIGHUP end that module's process. Inside your own program, `runCli` leaves the signal itself to
+you: it never ends your process, whatever handlers you have, so handle those signals yourself. The
+`rolebook` command, which owns its process, ends after ending the module.
+
+### `CliIo`
+
+```ts api="@rolebook/cli"
+interface CliIo {
+  readonly stdout: (text: string) => void;
+  readonly stderr: (text: string) => void;
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly cwd: string;
+  readonly fetch?: (input: string, init: RequestInit) => Promise<Response>;
+  readonly ask?: (question: string) => Promise<string | undefined>;
+  readonly exec?: (
+    command: string,
+    args: readonly string[],
+    options: { readonly cwd: string; readonly stdoutToStderr: boolean },
+  ) => Promise<number>;
+}
+```
+
+`fetch` defaults to the global `fetch`; it is only ever called with the configured server's URL.
+`ask` is given only when a person is at a terminal: without it, no command asks a question. `exec`
+runs a program without a shell; `init` calls it only for the install commands its plan shows, and
+only when asked to install. Without it, `init --install` stops with an error.
+
+### `McpStreams`
+
+```ts api="@rolebook/cli"
+interface McpStreams {
+  readonly input: AsyncIterable<Uint8Array | string>;
+  readonly write: (line: string) => void;
+}
+```
+
+### `EXIT`
+
+```ts api="@rolebook/cli"
+const EXIT: Readonly<{
+  ok: 0;
+  negative: 1;
+  error: 2;
+}>;
+```
+
+### `VERSION`
+
+```ts api="@rolebook/cli"
+const VERSION: string;
+```
+
+The version in the package's own `package.json`.
+
+## Sharing storage
+
+`schema`, `migrate plan` and `doctor --db` read a storage file, `rolebook.storage.json` by default
+or the file named by `--config`. It names the `dialect` (`"postgres"` or `"sqlite"`), the
+`resources` (one storage descriptor per shareable resource type, at least one), and `filename` for
+SQLite or `expectedSchema` for PostgreSQL. An optional `policyStoreTablePrefix` adds the versioned
+policy store's tables.
+
+### Print ORM schema configuration
+
+`rolebook schema --drizzle` and `rolebook schema --prisma` read the storage file and
+print migration exclusions and fresh-schema SQL. Choose exactly one format. These commands require
+no database connection. See [Drizzle and Prisma coexistence](/docs/recipes/orm-coexistence).
+
+### Print the migrations
+
+```sh
+npx --no rolebook migrate plan --config rolebook.storage.json
+```
+
+`migrate plan` prints every migration step the selected adapter would create, the policy store's
+first when `policyStoreTablePrefix` is set, each as SQL under a `-- <name>` comment. It needs no
+database connection and applies nothing.
+
+### Inspect a database
+
+```sh
+npx --no rolebook doctor --db --config rolebook.storage.json
+```
+
+`doctor --db` inspects persisted storage instead of the server and the project, read-only and
+inside one read-only transaction. On SQLite it opens `filename` read-only and checks the main file,
+WAL journal mode, and that every table, trigger and index the migrations create exists. On
+PostgreSQL it connects to `ROLEBOOK_DATABASE_URL` and checks that the sharing and policy tables
+resolve in `expectedSchema` on the search path, the catalog columns and their types, text tenant
+and resource keys, the sharing foreign keys with `ON UPDATE RESTRICT`, and the hierarchy tables;
+with `--tenant <id>`, PostgreSQL also counts that tenant's resources not yet placed in the
+hierarchy.
+
+### Scaffold a shareable resource
+
+```sh
+npx --no rolebook sharing add document
+```
+
+`sharing add <resource>` creates `sharing/<resource>/resource.ts`, a `defineShareableResource()`
+starting point with read, member-management, invitation and ownership-transfer permissions, and
+`sharing/<resource>/adapter.test.ts`, which runs the
+[adapter security contract](/docs/sharing-testkit) once you supply a factory for your test
+database. The name is lowercase letters, digits and `_`, starting with a letter. `--dir` chooses the
+project directory. It never overwrites: an existing resource directory is refused.

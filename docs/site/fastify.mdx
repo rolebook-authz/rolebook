@@ -1,0 +1,110 @@
+---
+title: Fastify middleware
+description: Guard Fastify 5 routes with a preHandler that binds the request and checks a trusted resource.
+---
+
+The optional adapter at `@rolebook/core/middleware/fastify` loads a binding for each request, checks a
+concrete permission for each route as a `preHandler`, and maps denials to HTTP replies. It contains no
+policy logic: every decision is an ordinary Rolebook check. It needs `fastify` `>=5.0.0 <6`, which ships
+its own TypeScript declarations.
+
+<InstallNote>
+  The Rolebook packages are not on npm yet. Run the [Hono reference app](/docs/hono#a-runnable-reference-app) from a checkout to see the same middleware contract end to end.
+</InstallNote>
+
+```sh
+npm install @rolebook/core fastify
+```
+
+`npx @rolebook/cli init --framework fastify` writes the same wiring for you: `policy.ts` and a
+`middleware.ts` whose `getBinding` denies every check until you fill it in. See
+[the rolebook command](/docs/cli#set-up-a-project).
+
+## Guard a route
+
+Register the middleware and its error handler inside the plugin that holds the protected routes:
+
+```ts prelude=fastify
+import Fastify from "fastify";
+import { createRolebookMiddleware, type RolebookRequest } from "@rolebook/core/middleware/fastify";
+
+const app = Fastify();
+
+app.register(async (routes) => {
+  const rolebook = createRolebookMiddleware({
+    policy,
+    // Read the signed-in user from your own session and load their assignments.
+    getBinding: (request) => loadAuthorizationContext(request),
+  });
+  // setErrorHandler, not the onError hook, in the same plugin scope as the routes.
+  routes.setErrorHandler(rolebook.onError);
+
+  routes.get(
+    "/projects/:id",
+    {
+      preHandler: rolebook.requirePermission(async (request) => ({
+        permission: "project:read",
+        resource: await loadTrustedProject((request.params as { id: string }).id),
+      })),
+    },
+    async (request) => {
+      const project = await loadTrustedProject((request.params as { id: string }).id);
+      // A further check on the same binding. Throws AuthorizationError on denial.
+      (request as RolebookRequest<typeof policy>).authorization?.enforce({
+        permission: "project:update",
+        resource: project,
+      });
+      return { ok: true };
+    },
+  );
+});
+```
+
+- **`getBinding(request)`** returns the request's [binding](/docs/subjects-and-assignments): the
+  authenticated subject and its assignments. Returning `undefined` answers 401. Authenticate in an
+  earlier hook; the adapter never reads a binding from headers or decorated request fields.
+- **`requirePermission(check)`** is an async `preHandler`, not an `onRequest` hook. It answers 403 on a
+  denial and lets the route run on an allow. Errors it throws go to Fastify's error pipeline.
+- **`onError`**, installed with `setErrorHandler`, answers the forbidden reply for an
+  `AuthorizationError` and rethrows anything else to the parent or default error handler.
+- **`RolebookRequest<typeof policy>`** types `request.authorization`, the bound authorizer, with the
+  policy's permission union. It is optional because a request exists before the `preHandler` runs.
+
+## Hide whether a record exists
+
+The default denial is 403 with `{ "error": "Forbidden" }`. When a caller without access should not learn
+that a record exists, answer the same 404 you send for a missing record. A responder must finish the
+reply:
+
+```ts prelude=fastify
+import { createRolebookMiddleware } from "@rolebook/core/middleware/fastify";
+
+const rolebook = createRolebookMiddleware({
+  policy,
+  getBinding: loadAuthorizationContext,
+  onForbidden: (_request, reply) => reply.code(404).send({ error: "Not found" }),
+});
+```
+
+`reuseBindingPerRequest: true` binds once per request for stacked checks from the same middleware
+instance. Enable it only when the binding cannot change during a request. Every option is listed in the
+[API reference](/docs/api/fastify).
+
+## Add resource sharing
+
+To serve [Rolebook Sharing](/docs/sharing) from the same Fastify app, mount the web-standard handler
+from [`@rolebook/server`](/docs/http-api/server) behind a Node adapter with a bounded body.
+`rolebook init --mode sharing --framework fastify` writes that adapter, the storage adapter, and the
+identity wiring for your sign-in provider.
+
+<Cards>
+  <Card title="API reference" href="/docs/api/fastify">
+    Every export, option, and type of the Fastify entry point.
+  </Card>
+  <Card title="Multi-tenant setup" href="/docs/multi-tenant">
+    Load assignments and resources per tenant, safely.
+  </Card>
+  <Card title="Express" href="/docs/express">
+    The same contract as Express 5 middleware.
+  </Card>
+</Cards>

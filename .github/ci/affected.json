@@ -1,0 +1,515 @@
+{
+	"components": {
+		"scripts/docs": {},
+		"packages/sharing-better-auth": {
+			"manifest": "packages/sharing-better-auth/package.json"
+		},
+		"packages/sharing-workos": {
+			"manifest": "packages/sharing-workos/package.json"
+		},
+		"packages/sharing": {
+			"manifest": "packages/sharing/package.json"
+		},
+		"packages/sharing-sqlite": {
+			"manifest": "packages/sharing-sqlite/package.json"
+		},
+		"packages/sharing-postgres": {
+			"manifest": "packages/sharing-postgres/package.json"
+		},
+		"packages/teams": {
+			"manifest": "packages/teams/package.json"
+		},
+		"packages/sharing-testkit": {
+			"manifest": "packages/sharing-testkit/package.json"
+		},
+		"packages/sharing-clerk": {
+			"manifest": "packages/sharing-clerk/package.json"
+		},
+		"packages/http": {
+			"manifest": "packages/http/package.json"
+		},
+		"packages/server": {
+			"manifest": "packages/server/package.json"
+		},
+		"packages/client": {
+			"manifest": "packages/client/package.json"
+		},
+		"packages/connector-protocol": {
+			"manifest": "packages/connector-protocol/package.json"
+		},
+		"packages/connector": {
+			"manifest": "packages/connector/package.json"
+		},
+		"packages/cli": {
+			"manifest": "packages/cli/package.json"
+		},
+		"packages/react": {
+			"manifest": "packages/react/package.json"
+		},
+		"packages/better-auth": {
+			"manifest": "packages/better-auth/package.json"
+		},
+		"packages/migrate": {
+			"manifest": "packages/migrate/package.json"
+		},
+		".": {
+			"manifest": "package.json"
+		},
+		"skills": {
+			"manifest": "skills/package.json"
+		},
+		"sdks/python": {
+			"native": true
+		},
+		"sdks/go": {
+			"native": true
+		},
+		"sdks/rust": {
+			"native": true
+		},
+		"packages/scalars-p1": {
+			"manifest": "packages/scalars-p1/package.json"
+		},
+		"packages/decision-service": {
+			"manifest": "packages/decision-service/package.json"
+		},
+		"packages/offline": {
+			"manifest": "packages/offline/package.json"
+		},
+		"packages/guardrails": {
+			"manifest": "packages/guardrails/package.json"
+		},
+		"examples/sharing-hono-sqlite": {
+			"manifest": "examples/sharing-hono-sqlite/package.json"
+		}
+	},
+	"rootPaths": [
+		".oxfmtrc.json",
+		".oxlintrc.json",
+		"examples",
+		"package.json",
+		"src",
+		"tests",
+		"tsconfig.build.json",
+		"tsconfig.examples.json",
+		"tsconfig.json",
+		"tsconfig.tests.json",
+		"typecheck"
+	],
+	"excluded": [],
+	"consumers": {
+		"packages/sharing": ["scripts/docs", "sdks/python", "sdks/go", "sdks/rust"],
+		"packages/sharing-postgres": ["scripts/docs"],
+		"packages/sharing-sqlite": ["scripts/docs", "packages/sharing-postgres", "packages/migrate"],
+		"packages/teams": ["scripts/docs"],
+		"packages/sharing-better-auth": ["scripts/docs"],
+		"packages/better-auth": ["scripts/docs"],
+		"packages/sharing-clerk": ["scripts/docs"],
+		"packages/sharing-workos": ["scripts/docs"],
+		"packages/sharing-testkit": ["scripts/docs"],
+		"packages/http": ["scripts/docs", "sdks/python", "sdks/go", "sdks/rust"],
+		"packages/server": ["scripts/docs", "sdks/python", "sdks/go", "sdks/rust"],
+		"packages/client": ["scripts/docs"],
+		"packages/connector-protocol": ["scripts/docs"],
+		"packages/connector": ["scripts/docs"],
+		"packages/cli": ["scripts/docs"],
+		"packages/migrate": ["scripts/docs"],
+		"skills": ["scripts/docs"],
+		".": ["scripts/docs", "sdks/python", "sdks/go", "sdks/rust"],
+		"packages/scalars-p1": ["scripts/docs"],
+		"packages/decision-service": ["scripts/docs"],
+		"packages/offline": ["scripts/docs"],
+		"packages/guardrails": ["scripts/docs"]
+	},
+	"inputs": {
+		"package.json": [
+			"scripts/docs",
+			"packages/sharing-better-auth",
+			"packages/sharing-workos",
+			"packages/sharing",
+			"packages/sharing-sqlite",
+			"packages/sharing-postgres",
+			"packages/teams",
+			"packages/sharing-testkit",
+			"packages/sharing-clerk",
+			"packages/http",
+			"packages/server",
+			"packages/client",
+			"packages/connector-protocol",
+			"packages/connector",
+			"packages/cli",
+			"packages/migrate",
+			".",
+			"skills",
+			"packages/scalars-p1",
+			"packages/decision-service",
+			"packages/offline",
+			"packages/guardrails",
+			"packages/react",
+			"packages/better-auth",
+			"examples/sharing-hono-sqlite"
+		],
+		"bun.lock": [
+			"scripts/docs",
+			"packages/sharing-better-auth",
+			"packages/sharing-workos",
+			"packages/sharing",
+			"packages/sharing-sqlite",
+			"packages/sharing-postgres",
+			"packages/teams",
+			"packages/sharing-testkit",
+			"packages/sharing-clerk",
+			"packages/http",
+			"packages/server",
+			"packages/client",
+			"packages/connector-protocol",
+			"packages/connector",
+			"packages/cli",
+			"packages/migrate",
+			".",
+			"skills",
+			"packages/scalars-p1",
+			"packages/decision-service",
+			"packages/offline",
+			"packages/guardrails",
+			"packages/react",
+			"packages/better-auth",
+			"examples/sharing-hono-sqlite"
+		],
+		"bun.lockb": [
+			"scripts/docs",
+			"packages/sharing-better-auth",
+			"packages/sharing-workos",
+			"packages/sharing",
+			"packages/sharing-sqlite",
+			"packages/sharing-postgres",
+			"packages/teams",
+			"packages/sharing-testkit",
+			"packages/sharing-clerk",
+			"packages/http",
+			"packages/server",
+			"packages/client",
+			"packages/connector-protocol",
+			"packages/connector",
+			"packages/cli",
+			"packages/migrate",
+			".",
+			"skills",
+			"packages/scalars-p1",
+			"packages/decision-service",
+			"packages/offline",
+			"packages/guardrails",
+			"packages/react",
+			"packages/better-auth",
+			"examples/sharing-hono-sqlite"
+		],
+		"package-lock.json": [
+			"scripts/docs",
+			"packages/sharing-better-auth",
+			"packages/sharing-workos",
+			"packages/sharing",
+			"packages/sharing-sqlite",
+			"packages/sharing-postgres",
+			"packages/teams",
+			"packages/sharing-testkit",
+			"packages/sharing-clerk",
+			"packages/http",
+			"packages/server",
+			"packages/client",
+			"packages/connector-protocol",
+			"packages/connector",
+			"packages/cli",
+			"packages/migrate",
+			".",
+			"skills",
+			"packages/scalars-p1",
+			"packages/decision-service",
+			"packages/offline",
+			"packages/guardrails",
+			"packages/react",
+			"packages/better-auth",
+			"examples/sharing-hono-sqlite"
+		],
+		"turbo.json": [
+			"scripts/docs",
+			"packages/sharing-better-auth",
+			"packages/sharing-workos",
+			"packages/sharing",
+			"packages/sharing-sqlite",
+			"packages/sharing-postgres",
+			"packages/teams",
+			"packages/sharing-testkit",
+			"packages/sharing-clerk",
+			"packages/http",
+			"packages/server",
+			"packages/client",
+			"packages/connector-protocol",
+			"packages/connector",
+			"packages/cli",
+			"packages/migrate",
+			".",
+			"skills",
+			"packages/scalars-p1",
+			"packages/decision-service",
+			"packages/offline",
+			"packages/guardrails",
+			"packages/react",
+			"packages/better-auth",
+			"examples/sharing-hono-sqlite"
+		],
+		"tsconfig.json": [
+			"scripts/docs",
+			"packages/sharing-better-auth",
+			"packages/sharing-workos",
+			"packages/sharing",
+			"packages/sharing-sqlite",
+			"packages/sharing-postgres",
+			"packages/teams",
+			"packages/sharing-testkit",
+			"packages/sharing-clerk",
+			"packages/http",
+			"packages/server",
+			"packages/client",
+			"packages/connector-protocol",
+			"packages/connector",
+			"packages/cli",
+			"packages/migrate",
+			".",
+			"skills",
+			"packages/scalars-p1",
+			"packages/decision-service",
+			"packages/offline",
+			"packages/guardrails",
+			"packages/react",
+			"packages/better-auth",
+			"examples/sharing-hono-sqlite"
+		],
+		".oxlintrc.json": [
+			"scripts/docs",
+			"packages/sharing-better-auth",
+			"packages/sharing-workos",
+			"packages/sharing",
+			"packages/sharing-sqlite",
+			"packages/sharing-postgres",
+			"packages/teams",
+			"packages/sharing-testkit",
+			"packages/sharing-clerk",
+			"packages/http",
+			"packages/server",
+			"packages/client",
+			"packages/connector-protocol",
+			"packages/connector",
+			"packages/cli",
+			"packages/migrate",
+			".",
+			"skills",
+			"packages/scalars-p1",
+			"packages/decision-service",
+			"packages/offline",
+			"packages/guardrails",
+			"packages/react",
+			"packages/better-auth",
+			"examples/sharing-hono-sqlite"
+		],
+		".oxfmtrc.json": [
+			"scripts/docs",
+			"packages/sharing-better-auth",
+			"packages/sharing-workos",
+			"packages/sharing",
+			"packages/sharing-sqlite",
+			"packages/sharing-postgres",
+			"packages/teams",
+			"packages/sharing-testkit",
+			"packages/sharing-clerk",
+			"packages/http",
+			"packages/server",
+			"packages/client",
+			"packages/connector-protocol",
+			"packages/connector",
+			"packages/cli",
+			"packages/migrate",
+			".",
+			"skills",
+			"packages/scalars-p1",
+			"packages/decision-service",
+			"packages/offline",
+			"packages/guardrails",
+			"packages/react",
+			"packages/better-auth",
+			"examples/sharing-hono-sqlite"
+		],
+		"docs": ["scripts/docs"],
+		"examples/http/python": ["sdks/python"],
+		"examples/http/go": ["sdks/go"],
+		"examples/http/rust": ["sdks/rust"],
+		"sdks/tests": ["sdks/python", "sdks/go", "sdks/rust"],
+		"sdks/conformance": ["sdks/python", "sdks/go", "sdks/rust", "packages/decision-service"]
+	},
+	"groups": {
+		"g0": {
+			"components": [
+				".",
+				"packages/client",
+				"packages/connector-protocol",
+				"packages/connector",
+				"packages/cli",
+				"packages/http",
+				"packages/migrate",
+				"packages/server",
+				"packages/sharing",
+				"packages/sharing-better-auth",
+				"packages/sharing-clerk",
+				"packages/sharing-postgres",
+				"packages/sharing-sqlite",
+				"packages/sharing-testkit",
+				"packages/sharing-workos",
+				"packages/teams",
+				"skills",
+				"packages/scalars-p1",
+				"packages/decision-service",
+				"packages/offline",
+				"packages/guardrails",
+				"packages/react",
+				"packages/better-auth",
+				"examples/sharing-hono-sqlite"
+			],
+			"root": true
+		},
+		"g1": {
+			"components": [],
+			"dependencies": true
+		},
+		"api": {
+			"components": []
+		},
+		"app": {
+			"components": []
+		},
+		"docs": {
+			"components": ["scripts/docs"]
+		},
+		"desktop": {
+			"components": []
+		},
+		"g6": {
+			"components": ["."]
+		},
+		"g7": {
+			"components": ["packages/sharing"]
+		},
+		"g8": {
+			"components": ["packages/sharing-testkit"]
+		},
+		"g9": {
+			"components": ["packages/sharing-postgres"]
+		},
+		"g10": {
+			"components": ["packages/teams"]
+		},
+		"g11": {
+			"components": ["packages/sharing-sqlite"]
+		},
+		"g12": {
+			"components": ["packages/sharing-better-auth"]
+		},
+		"g13": {
+			"components": ["packages/sharing-clerk"]
+		},
+		"g14": {
+			"components": ["packages/sharing-workos"]
+		},
+		"g15": {
+			"components": [
+				".",
+				"packages/client",
+				"packages/connector-protocol",
+				"packages/connector",
+				"packages/cli",
+				"packages/http",
+				"packages/migrate",
+				"packages/server",
+				"packages/sharing",
+				"packages/sharing-better-auth",
+				"packages/sharing-clerk",
+				"packages/sharing-postgres",
+				"packages/sharing-sqlite",
+				"packages/sharing-testkit",
+				"packages/sharing-workos",
+				"packages/teams",
+				"skills",
+				"packages/scalars-p1",
+				"packages/decision-service",
+				"packages/offline",
+				"packages/guardrails",
+				"packages/react",
+				"packages/better-auth",
+				"examples/sharing-hono-sqlite"
+			],
+			"dependencies": true
+		},
+		"g17": {
+			"components": ["packages/http"]
+		},
+		"g18": {
+			"components": ["packages/server"]
+		},
+		"g19": {
+			"components": ["packages/client"]
+		},
+		"g21": {
+			"components": ["packages/migrate"]
+		},
+		"postgres": {
+			"components": [
+				"packages/sharing-clerk",
+				"packages/sharing-workos",
+				"packages/cli",
+				"packages/sharing-postgres",
+				"packages/teams",
+				"packages/better-auth",
+				"packages/connector"
+			]
+		},
+		"g20": {
+			"components": ["skills"]
+		},
+		"sdk_python": {
+			"components": ["sdks/python"]
+		},
+		"sdk_go": {
+			"components": ["sdks/go"]
+		},
+		"sdk_rust": {
+			"components": ["sdks/rust"]
+		},
+		"decision_service": {
+			"components": ["packages/decision-service"]
+		}
+	},
+	"workspaces": [
+		"packages/sharing-better-auth",
+		"packages/sharing-workos",
+		"packages/sharing",
+		"packages/sharing-sqlite",
+		"packages/sharing-postgres",
+		"packages/teams",
+		"packages/sharing-testkit",
+		"packages/sharing-clerk",
+		"packages/http",
+		"packages/server",
+		"packages/client",
+		"packages/connector-protocol",
+		"packages/connector",
+		"packages/cli",
+		"packages/migrate",
+		".",
+		"skills",
+		"packages/scalars-p1",
+		"packages/decision-service",
+		"packages/offline",
+		"packages/guardrails",
+		"packages/react",
+		"packages/better-auth",
+		"examples/sharing-hono-sqlite"
+	]
+}

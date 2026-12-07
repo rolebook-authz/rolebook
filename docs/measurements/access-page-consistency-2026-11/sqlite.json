@@ -1,0 +1,1806 @@
+{
+	"environment": {
+		"backend": "sqlite (file WAL, worker query executor)",
+		"bun": "1.4.2",
+		"sqlite": "3.54.0",
+		"platform": "darwin 27.2.0",
+		"cpus": 10,
+		"cpuModel": "Apple M1 Max",
+		"storage": "external APFS volume (temporary WAL file)",
+		"workers": 4,
+		"loadAverageStart": [14.541015625, 12.72314453125, 19.60107421875],
+		"resources": 2000,
+		"samples": 10,
+		"loadAverageEnd": [14.33740234375, 12.7109375, 19.55615234375]
+	},
+	"results": [
+		{
+			"world": "all-denied",
+			"method": "listAccessible",
+			"limit": 1,
+			"samples": [
+				{
+					"latencyMs": 62.1,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				},
+				{
+					"latencyMs": 46.9,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				},
+				{
+					"latencyMs": 46.4,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				},
+				{
+					"latencyMs": 46,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				},
+				{
+					"latencyMs": 49.2,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				},
+				{
+					"latencyMs": 42.7,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				},
+				{
+					"latencyMs": 45.1,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				},
+				{
+					"latencyMs": 43.5,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				},
+				{
+					"latencyMs": 37.8,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				},
+				{
+					"latencyMs": 40.2,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				}
+			]
+		},
+		{
+			"world": "all-denied",
+			"method": "listAccessible",
+			"limit": 100,
+			"samples": [
+				{
+					"latencyMs": 39.5,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 41.4,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 39.1,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 44.8,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 44.9,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 42.2,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 43.3,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 39.8,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 37.7,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 45.6,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				}
+			]
+		},
+		{
+			"world": "all-denied",
+			"method": "listAccess",
+			"limit": 1,
+			"samples": [
+				{
+					"latencyMs": 61.8,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				},
+				{
+					"latencyMs": 56.7,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				},
+				{
+					"latencyMs": 57.3,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				},
+				{
+					"latencyMs": 60.6,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				},
+				{
+					"latencyMs": 60.6,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				},
+				{
+					"latencyMs": 63,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				},
+				{
+					"latencyMs": 60.8,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				},
+				{
+					"latencyMs": 55.2,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				},
+				{
+					"latencyMs": 54.8,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				},
+				{
+					"latencyMs": 56.2,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				}
+			]
+		},
+		{
+			"world": "all-denied",
+			"method": "listAccess",
+			"limit": 100,
+			"samples": [
+				{
+					"latencyMs": 49.6,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 49.9,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 52.4,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 63.4,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 57,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 87,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 85.8,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 127.4,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 120.4,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 97.4,
+					"outcome": {
+						"ok": true,
+						"returned": 0,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				}
+			]
+		},
+		{
+			"world": "mostly-denied",
+			"method": "listAccessible",
+			"limit": 1,
+			"samples": [
+				{
+					"latencyMs": 54.9,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				},
+				{
+					"latencyMs": 47.3,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				},
+				{
+					"latencyMs": 46.3,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				},
+				{
+					"latencyMs": 52.4,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				},
+				{
+					"latencyMs": 52,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				},
+				{
+					"latencyMs": 49.8,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				},
+				{
+					"latencyMs": 55.6,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				},
+				{
+					"latencyMs": 63.5,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				},
+				{
+					"latencyMs": 73.2,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				},
+				{
+					"latencyMs": 55.2,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				}
+			]
+		},
+		{
+			"world": "mostly-denied",
+			"method": "listAccessible",
+			"limit": 100,
+			"samples": [
+				{
+					"latencyMs": 48.5,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 40.4,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 45.7,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 61.7,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 69,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 65.5,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 58.2,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 42.1,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 42.7,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 53.8,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				}
+			]
+		},
+		{
+			"world": "mostly-denied",
+			"method": "listAccess",
+			"limit": 1,
+			"samples": [
+				{
+					"latencyMs": 59.2,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				},
+				{
+					"latencyMs": 66,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				},
+				{
+					"latencyMs": 69.2,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				},
+				{
+					"latencyMs": 57.2,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				},
+				{
+					"latencyMs": 63.2,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				},
+				{
+					"latencyMs": 63.2,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				},
+				{
+					"latencyMs": 70.4,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				},
+				{
+					"latencyMs": 86.2,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				},
+				{
+					"latencyMs": 77.1,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				},
+				{
+					"latencyMs": 70.3,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 13,
+							"hydrationReads": 13,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 69
+				}
+			]
+		},
+		{
+			"world": "mostly-denied",
+			"method": "listAccess",
+			"limit": 100,
+			"samples": [
+				{
+					"latencyMs": 59.9,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 55.8,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 62.6,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 70.1,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 57.2,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 55.4,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 55.7,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 60.5,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 61.4,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				},
+				{
+					"latencyMs": 74.8,
+					"outcome": {
+						"ok": true,
+						"returned": 1,
+						"exhausted": true,
+						"nextCursor": false
+					},
+					"invocations": 1,
+					"openedSessions": 1,
+					"perInvocation": [
+						{
+							"opened": true,
+							"candidateReads": 10,
+							"hydrationReads": 10,
+							"examined": 2000
+						}
+					],
+					"leases": 2,
+					"statements": 54
+				}
+			]
+		}
+	],
+	"concurrency": {
+		"pages": 8,
+		"workers": 4,
+		"wallMs": 155,
+		"outcomes": [
+			{
+				"latencyMs": 120,
+				"ok": true,
+				"returned": 0
+			},
+			{
+				"latencyMs": 155,
+				"ok": true,
+				"returned": 0
+			},
+			{
+				"latencyMs": 154,
+				"ok": true,
+				"returned": 0
+			},
+			{
+				"latencyMs": 154,
+				"ok": true,
+				"returned": 0
+			},
+			{
+				"latencyMs": 1,
+				"ok": false,
+				"reason": "snapshot_unavailable"
+			},
+			{
+				"latencyMs": 0,
+				"ok": false,
+				"reason": "snapshot_unavailable"
+			},
+			{
+				"latencyMs": 0,
+				"ok": false,
+				"reason": "snapshot_unavailable"
+			},
+			{
+				"latencyMs": 0,
+				"ok": false,
+				"reason": "snapshot_unavailable"
+			}
+		],
+		"walWriter": {
+			"commits": 19,
+			"p50Ms": 0.15745799999967858,
+			"maxMs": 1.0064590000001772
+		}
+	}
+}

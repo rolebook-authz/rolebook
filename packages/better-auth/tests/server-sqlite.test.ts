@@ -1,0 +1,1145 @@
+import type { Database } from "bun:sqlite";
+import { afterAll, describe, expect, test } from "bun:test";
+import { betterAuth } from "better-auth";
+import { memoryAdapter } from "better-auth/adapters/memory";
+import { createAuthMiddleware } from "better-auth/api";
+import { getSchema } from "better-auth/db";
+import { getMigrations } from "better-auth/db/migration";
+import { customSession, organization } from "better-auth/plugins";
+import { observeIdentityReads } from "../src/identity.js";
+import {
+	createBetterAuthSharing,
+	getRolebook,
+	getRolebookMigrations,
+	RolebookConfigurationError,
+	RolebookUnauthenticatedError,
+	removeMemberAccess,
+	rolebook,
+} from "../src/index.js";
+import {
+	Agent,
+	BASE,
+	cleanupAll,
+	createAuth,
+	createOrganization,
+	fileDatabase,
+	inviteAndAccept,
+	migrateSqlite,
+	ORIGIN,
+	onCleanup,
+	PROJECT_TABLE_SQLITE,
+	SECRET,
+	setActive,
+	signUp,
+	sqliteKitOptions,
+	sqliteSetup,
+} from "./harness.js";
+
+function schemaFingerprint(database: Database): string {
+	return JSON.stringify(
+		database.query("SELECT type, name, sql FROM sqlite_master ORDER BY type, name").all(),
+	);
+}
+
+async function rejection(promise: Promise<unknown>): Promise<unknown> {
+	try {
+		await promise;
+	} catch (error) {
+		return error;
+	}
+	throw new Error("expected a rejection");
+}
+
+const PROJECT = { type: "project", id: "p1" } as const;
+
+afterAll(cleanupAll);
+
+/** Alice owns p1 in Acme; Bob is a plain Acme member. */
+async function world() {
+	const setup = await sqliteSetup();
+	await migrateSqlite(setup);
+	const alice = new Agent(setup.auth.handler);
+	const bob = new Agent(setup.auth.handler);
+	const aliceUser = await signUp(alice, "Alice", "alice@example.test");
+	const bobUser = await signUp(bob, "Bob", "bob@example.test");
+	const acme = await createOrganization(alice, "Acme", "acme");
+	await inviteAndAccept(alice, bob, acme.id, "bob@example.test");
+	await setActive(bob, acme.id);
+	setup.database.run("INSERT INTO project (workspace_id, id, version) VALUES (?, ?, '1')", [
+		acme.id,
+		PROJECT.id,
+	]);
+	const owner = { type: "user", id: aliceUser.id };
+	expect(
+		await setup.kit.adapters.project.initializeResource({
+			tenantId: acme.id,
+			resourceId: PROJECT.id,
+			owner,
+			actor: owner,
+			occurredAt: new Date(),
+		}),
+	).toBe("applied");
+	return { ...setup, alice, bob, aliceUser, bobUser, acme };
+}
+
+describe("construction and init refusals", () => {
+	test("rolebook() accepts only a kit createBetterAuthSharing built", () => {
+		const forged = { schema: {}, database: {}, core: {} };
+		expect(() => rolebook(forged as never)).toThrow(RolebookConfigurationError);
+		expect(() => rolebook(Object.freeze({ ...forged }) as never)).toThrow(/FOREIGN_KIT/);
+	});
+
+	test("teams on SQLite are refused at construction", async () => {
+		const { database } = fileDatabase();
+		const error = await rejection(
+			createBetterAuthSharing(sqliteKitOptions(database, { teams: { enabled: true } })),
+		);
+		expect((error as RolebookConfigurationError).code).toBe("TEAMS_REQUIRE_POSTGRES");
+	});
+
+	test("a missing listing cursor key and a descriptor of another type are refused", async () => {
+		const { database } = fileDatabase();
+		expect(
+			(
+				(await rejection(
+					createBetterAuthSharing(sqliteKitOptions(database, { listingCursorKey: "" as never })),
+				)) as RolebookConfigurationError
+			).code,
+		).toBe("INVALID_OPTIONS");
+		const wrong = { ...sqliteKitOptions(database).descriptors.project, resourceType: "folder" };
+		expect(
+			(
+				(await rejection(
+					createBetterAuthSharing(sqliteKitOptions(database, { descriptors: { project: wrong } })),
+				)) as RolebookConfigurationError
+			).code,
+		).toBe("INVALID_OPTIONS");
+	});
+
+	test("the inspection limit applies only to explain and the general limit covers Sharing operations", async () => {
+		const { kit } = await ownKit();
+		const [inspection, operations] = rolebook(kit).rateLimit;
+		expect(inspection?.pathMatcher("/rolebook/v1/sharing.explain")).toBe(true);
+		expect(inspection?.pathMatcher("/rolebook/v1/sharing.authorize")).toBe(false);
+		expect(operations?.pathMatcher("/rolebook/v1/sharing.authorize")).toBe(true);
+		expect(operations?.pathMatcher("/rolebook/scope")).toBe(false);
+	});
+	async function ownKit() {
+		const { database: own } = fileDatabase();
+		const kit = await createBetterAuthSharing(sqliteKitOptions(own));
+		onCleanup(() => kit.close());
+		return { own, kit };
+	}
+
+	async function initError(override: Parameters<typeof createAuth>[2], database?: Database) {
+		const { own, kit } = await ownKit();
+		const auth = createAuth(kit, database ?? own, override);
+		return (await rejection(auth.$context)) as RolebookConfigurationError;
+	}
+
+	test("a different database object is refused", async () => {
+		// Another canonical file, correctly configured: still a different Better Auth database object.
+		expect((await initError({}, fileDatabase().database)).code).toBe("DATABASE_MISMATCH");
+	});
+
+	test("an ORM/adapter-backed database is refused", async () => {
+		expect((await initError({ database: memoryAdapter({}) })).code).toBe("ADAPTER_UNSUPPORTED");
+	});
+
+	test("stateless sessions are refused", async () => {
+		const { kit } = await ownKit();
+		const auth = betterAuth({
+			baseURL: BASE,
+			secret: SECRET,
+			plugins: [organization(), rolebook(kit)],
+		});
+		expect(((await rejection(auth.$context)) as RolebookConfigurationError).code).toBe(
+			"STATELESS_SESSIONS_UNSUPPORTED",
+		);
+	});
+
+	test("a missing organization plugin is refused", async () => {
+		const { own, kit } = await ownKit();
+		expect((await initError({ plugins: [rolebook(kit)] }, own)).code).toBe(
+			"ORGANIZATION_PLUGIN_REQUIRED",
+		);
+	});
+
+	test("better-auth/minimal is refused before any Rolebook I/O, with or without a direct database", async () => {
+		const { betterAuth: minimalAuth } = await import("better-auth/minimal");
+		// With the kit's raw database: Better Auth 1.7.14 minimal refuses the direct connection in
+		// getBaseAdapter, before createAuthContext runs any plugin init (no Rolebook code runs).
+		const { own, kit } = await ownKit();
+		const before = JSON.stringify(own.query("SELECT type, name FROM sqlite_master").all());
+		const direct = minimalAuth({
+			baseURL: BASE,
+			secret: SECRET,
+			database: own as never,
+			plugins: [organization(), rolebook(kit)],
+		});
+		const directError = (await rejection(direct.$context)) as Error;
+		expect(directError).not.toBeInstanceOf(RolebookConfigurationError);
+		expect(directError.message).toContain("Direct database connection requires Kysely");
+		expect(JSON.stringify(own.query("SELECT type, name FROM sqlite_master").all())).toBe(before);
+		// With an adapter, or with only secondary storage, plugin init runs and refuses with a stable
+		// Rolebook code: no Kysely adapter.
+		const withAdapter = minimalAuth({
+			baseURL: BASE,
+			secret: SECRET,
+			database: memoryAdapter({}),
+			plugins: [organization(), rolebook(kit)],
+		});
+		expect(((await rejection(withAdapter.$context)) as RolebookConfigurationError).code).toBe(
+			"ADAPTER_UNSUPPORTED",
+		);
+		const store = new Map<string, string>();
+		const secondaryStorage = {
+			get: (key: string) => store.get(key) ?? null,
+			getAndDelete: (key: string) => {
+				const value = store.get(key) ?? null;
+				store.delete(key);
+				return value;
+			},
+			increment: (key: string) => {
+				const next = Number(store.get(key) ?? 0) + 1;
+				store.set(key, String(next));
+				return next;
+			},
+			set: (key: string, value: string) => {
+				store.set(key, value);
+			},
+			delete: (key: string) => {
+				store.delete(key);
+			},
+		};
+		for (const factory of [minimalAuth, betterAuth]) {
+			const secondaryOnly = factory({
+				baseURL: BASE,
+				secret: SECRET,
+				secondaryStorage,
+				plugins: [organization(), rolebook(kit)],
+			});
+			expect(((await rejection(secondaryOnly.$context)) as RolebookConfigurationError).code).toBe(
+				"ADAPTER_UNSUPPORTED",
+			);
+		}
+		expect(JSON.stringify(own.query("SELECT type, name FROM sqlite_master").all())).toBe(before);
+	});
+
+	test("a Better Auth model named like a Rolebook table is refused", async () => {
+		const { own, kit } = await ownKit();
+		const auth = betterAuth({
+			baseURL: BASE,
+			secret: SECRET,
+			database: own,
+			verification: { modelName: "project_rolebook_member" },
+			plugins: [organization(), rolebook(kit)],
+		});
+		expect(((await rejection(auth.$context)) as RolebookConfigurationError).code).toBe(
+			"MODEL_NAME_COLLISION",
+		);
+	});
+});
+
+describe("schema registration and the explicit migration bridge", () => {
+	test("Rolebook tables are registered but never planned, created or diffed by Better Auth", async () => {
+		const setup = await sqliteSetup();
+		const schema = getSchema(setup.auth.options as never) as Record<
+			string,
+			{ readonly disableMigrations?: boolean }
+		>;
+		for (const model of Object.values(setup.kit.schema)) {
+			expect(schema[model.modelName]?.disableMigrations).toBe(true);
+		}
+		const planned = await getMigrations(setup.auth.options as never);
+		const names = new Set([
+			...planned.toBeCreated.map((table) => table.table),
+			...planned.toBeAdded.map((table) => table.table),
+		]);
+		for (const model of Object.values(setup.kit.schema))
+			expect(names.has(model.modelName)).toBe(false);
+		await (await setup.auth.$context).runMigrations();
+		const tables = setup.database
+			.query("SELECT name FROM sqlite_master WHERE type = 'table'")
+			.all()
+			.map((row) => (row as { name: string }).name);
+		for (const model of Object.values(setup.kit.schema))
+			expect(tables).not.toContain(model.modelName);
+		expect(tables).toContain("member");
+	});
+
+	test("readiness answers 503 before migration, apply is idempotent, and init/requests run no DDL", async () => {
+		const { database, kit, auth } = await sqliteSetup();
+		const initial = schemaFingerprint(database);
+		await auth.$context;
+		expect(schemaFingerprint(database)).toBe(initial);
+		await (await auth.$context).runMigrations();
+		database.exec(PROJECT_TABLE_SQLITE);
+		const alice = new Agent(auth.handler);
+		await signUp(alice, "Alice", "alice@example.test");
+		await createOrganization(alice, "Acme", "acme");
+		const before = schemaFingerprint(database);
+		const refused = await alice.sharing("sharing.authorize", { resource: PROJECT, action: "read" });
+		expect(refused.status).toBe(503);
+		expect(refused.body).toEqual({
+			error: { code: "SHARING_SCHEMA_UNAVAILABLE", message: "Sharing schema unavailable" },
+		});
+		expect(schemaFingerprint(database)).toBe(before);
+		expect(await kit.ready()).toBe(false);
+		// Better Auth migrate → application table → Rolebook apply, twice.
+		await getRolebookMigrations(auth).apply();
+		const migrated = schemaFingerprint(database);
+		await getRolebookMigrations(auth).apply();
+		expect(schemaFingerprint(database)).toBe(migrated);
+		const answered = await alice.sharing("sharing.authorize", {
+			resource: PROJECT,
+			action: "read",
+		});
+		expect(answered.status).toBe(200);
+		expect(schemaFingerprint(database)).toBe(migrated);
+		const plan = getRolebookMigrations(auth);
+		expect(plan.dialect).toBe("sqlite");
+		expect(plan.steps.length).toBeGreaterThan(0);
+		expect(plan.compile()).toContain("project_rolebook_owner");
+	});
+
+	test("the key guard trigger restricts a key update and rollback reports data loss", async () => {
+		const w = await world();
+		expect(() =>
+			w.database.run("UPDATE project SET id = 'p2' WHERE id = ?", [PROJECT.id]),
+		).toThrow();
+		const keepAudit = w.kit.migrations.rollback();
+		expect(
+			keepAudit.some((step) => typeof step.dataLoss === "string" && step.dataLoss.length > 0),
+		).toBe(true);
+		expect(
+			keepAudit.some(
+				(step) => /project_rolebook_audit/.test(step.sql) && /DROP TABLE/i.test(step.sql),
+			),
+		).toBe(false);
+		const dropAudit = w.kit.migrations.rollback({ dropAudit: true });
+		expect(dropAudit.some((step) => /project_rolebook_audit/.test(step.sql))).toBe(true);
+	});
+});
+
+describe("admission", () => {
+	test("the share/authorize/revoke flow answers through the plugin routes", async () => {
+		const w = await world();
+		expect(
+			(await w.bob.sharing("sharing.authorize", { resource: PROJECT, action: "update" })).body,
+		).toMatchObject({ allowed: false, code: "NOT_FOUND_OR_DENIED" });
+		const granted = await w.alice.sharing("sharing.execute", {
+			command: {
+				kind: "grantRole",
+				resource: PROJECT,
+				subject: { type: "user", id: w.bobUser.id },
+				role: "editor",
+				idempotencyKey: "grant-bob-editor",
+			},
+		});
+		expect(granted.status).toBe(200);
+		expect(granted.body).toMatchObject({ ok: true });
+		const replay = await w.alice.sharing("sharing.execute", {
+			command: {
+				kind: "grantRole",
+				resource: PROJECT,
+				subject: { type: "user", id: w.bobUser.id },
+				role: "editor",
+				idempotencyKey: "grant-bob-editor",
+			},
+		});
+		expect(replay.body).toMatchObject({ ok: true, code: "ALREADY_APPLIED" });
+		expect(
+			(await w.bob.sharing("sharing.authorize", { resource: PROJECT, action: "update" })).body,
+		).toMatchObject({ allowed: true });
+		const revoked = await w.alice.sharing("sharing.execute", {
+			command: {
+				kind: "revokeMember",
+				resource: PROJECT,
+				subject: { type: "user", id: w.bobUser.id },
+				idempotencyKey: "revoke-bob",
+			},
+		});
+		expect(revoked.body).toMatchObject({ ok: true });
+		expect(
+			(await w.bob.sharing("sharing.authorize", { resource: PROJECT, action: "update" })).body,
+		).toMatchObject({ allowed: false, code: "NOT_FOUND_OR_DENIED" });
+	});
+
+	test("sharing.executeIfUnchanged applies only at the session's previewed revision", async () => {
+		const w = await world();
+		const described = await w.alice.sharing("sharing.describeAccess", { resource: PROJECT });
+		const read = (described.body as { access: { sharingRevision: string } }).access.sharingRevision;
+		const grant = (key: string, role: string) => ({
+			command: {
+				kind: "grantRole",
+				resource: PROJECT,
+				subject: { type: "user", id: w.bobUser.id },
+				role,
+				idempotencyKey: key,
+			},
+			expectedSharingRevision: read,
+		});
+		const applied = await w.alice.sharing(
+			"sharing.executeIfUnchanged",
+			grant("cond-bob", "editor"),
+		);
+		expect(applied.status).toBe(200);
+		expect(applied.body).toMatchObject({ ok: true, code: "APPLIED" });
+		// Its own commit replays, though the revision moved.
+		const replay = await w.alice.sharing("sharing.executeIfUnchanged", grant("cond-bob", "editor"));
+		expect(replay.body).toMatchObject({ ok: true, code: "ALREADY_APPLIED" });
+		const stale = await w.alice.sharing("sharing.executeIfUnchanged", {
+			command: {
+				kind: "revokeMember",
+				resource: PROJECT,
+				subject: { type: "user", id: w.bobUser.id },
+				idempotencyKey: "cond-revoke",
+			},
+			expectedSharingRevision: read,
+		});
+		expect(stale.body).toEqual({ ok: false, code: "SHARING_REVISION_CHANGED" });
+		expect(
+			(await w.bob.sharing("sharing.authorize", { resource: PROJECT, action: "update" })).body,
+		).toMatchObject({ allowed: true });
+		const misplaced = await w.alice.sharing("sharing.execute", {
+			command: { ...grant("cond-plain", "viewer").command, expectedSharingRevision: read },
+		});
+		expect(misplaced.status).toBe(400);
+	});
+
+	test("Rolebook CSRF refuses cross-site requests even when Better Auth's own check is off", async () => {
+		const { database, kit, auth } = await sqliteSetup(
+			{},
+			{ advanced: { disableCSRFCheck: true, disableOriginCheck: true } },
+		);
+		await (await auth.$context).runMigrations();
+		database.exec(PROJECT_TABLE_SQLITE);
+		await kit.migrations.apply();
+		const alice = new Agent(auth.handler);
+		await signUp(alice, "Alice", "alice@example.test");
+		await createOrganization(alice, "Acme", "acme");
+		const crossSite = await alice.json("/rolebook/v1/sharing.authorize", {
+			method: "POST",
+			body: { resource: PROJECT, action: "read" },
+			origin: "https://evil.test",
+		});
+		expect(crossSite.status).toBe(403);
+		expect(crossSite.body).toEqual({
+			error: { code: "CSRF", message: "Cross-site request refused" },
+		});
+		const fetchSite = await alice.json("/rolebook/v1/sharing.authorize", {
+			method: "POST",
+			body: { resource: PROJECT, action: "read" },
+			origin: null,
+			headers: { "sec-fetch-site": "cross-site" },
+		});
+		expect(fetchSite.status).toBe(403);
+		const scope = await alice.json("/rolebook/scope", { origin: "https://evil.test" });
+		expect(scope.status).toBe(403);
+		const sameOrigin = await alice.sharing("sharing.authorize", {
+			resource: PROJECT,
+			action: "read",
+		});
+		expect(sameOrigin.status).toBe(200);
+	});
+
+	test("content type, method, body limit and unauthenticated requests are refused before any Sharing call", async () => {
+		const w = await world();
+		const wrongType = await w.alice.json("/rolebook/v1/sharing.authorize", {
+			method: "POST",
+			rawBody: JSON.stringify({ resource: PROJECT, action: "read" }),
+			headers: { "content-type": "text/plain" },
+		});
+		expect(wrongType.status).toBe(415);
+		expect(wrongType.body.error.code).toBe("UNSUPPORTED_MEDIA_TYPE");
+		const get = await w.alice.request("/rolebook/v1/sharing.authorize");
+		expect(get.status).toBe(404);
+		const tooLarge = await w.alice.json("/rolebook/v1/sharing.authorize", {
+			method: "POST",
+			rawBody: JSON.stringify({ resource: PROJECT, action: "x".repeat(70_000) }),
+			headers: { "content-type": "application/json" },
+		});
+		expect(tooLarge.status).toBe(413);
+		expect(tooLarge.body.error.code).toBe("PAYLOAD_TOO_LARGE");
+		const anonymous = new Agent(w.auth.handler);
+		const unauthenticated = await anonymous.sharing("sharing.authorize", {
+			resource: PROJECT,
+			action: "read",
+		});
+		expect(unauthenticated.status).toBe(401);
+		expect(unauthenticated.body.error.code).toBe("UNAUTHENTICATED");
+		for (const operation of [
+			"sharing.authorize",
+			"sharing.permissions",
+			"sharing.describeAccess",
+			"sharing.listAccessible",
+			"sharing.auditHistory",
+			"sharing.execute",
+			"sharing.explain",
+			"sharing.executeIfUnchanged",
+		]) {
+			expect((await w.alice.request(`/rolebook/v1/${operation}`)).status).toBe(404);
+			expect(
+				(await w.alice.request(`/rolebook/v1/${operation}`, { method: "PUT", rawBody: "{}" }))
+					.status,
+			).toBe(404);
+		}
+		expect((await w.alice.request("/rolebook/scope", { method: "POST", body: {} })).status).toBe(
+			404,
+		);
+	});
+
+	test("a session without an active organization gets 401 on operations and no_active_organization on scope", async () => {
+		const w = await world();
+		await setActive(w.bob, null);
+		const refused = await w.bob.sharing("sharing.authorize", { resource: PROJECT, action: "read" });
+		expect(refused.status).toBe(401);
+		const scope = await w.bob.json("/rolebook/scope");
+		expect(scope.status).toBe(200);
+		expect(scope.body).toEqual({ status: "no_active_organization" });
+	});
+
+	test("stale expected-scope headers are refused with 401 before any Sharing effect", async () => {
+		// The PostgreSQL suite proves zero executor calls with a spy; here the kit owns its worker
+		// executor, so the proof is the absence of any effect on the shared file.
+		const w = await world();
+		const counts = () =>
+			w.database
+				.query(
+					"SELECT (SELECT count(*) FROM project_rolebook_member) AS members, (SELECT count(*) FROM project_rolebook_audit) AS audit, (SELECT count(*) FROM project_rolebook_idempotency) AS keys",
+				)
+				.get();
+		const before = counts();
+		for (const headers of [
+			{ "x-rolebook-tenant": "another-org" },
+			{ "x-rolebook-actor": "another-user" },
+			{ "x-rolebook-actor": w.aliceUser.id, "x-rolebook-tenant": "" },
+		]) {
+			const refused = await w.alice.sharing(
+				"sharing.execute",
+				{
+					command: {
+						kind: "grantRole",
+						resource: PROJECT,
+						subject: { type: "user", id: w.bobUser.id },
+						role: "editor",
+						idempotencyKey: "stale-header",
+					},
+				},
+				headers,
+			);
+			expect(refused.status).toBe(401);
+			expect(refused.body).toEqual({
+				error: { code: "UNAUTHENTICATED", message: "Session scope changed" },
+			});
+		}
+		expect(counts()).toEqual(before);
+		expect(
+			(await w.bob.sharing("sharing.authorize", { resource: PROJECT, action: "update" })).body,
+		).toEqual({ allowed: false, code: "NOT_FOUND_OR_DENIED" });
+		const matching = await w.alice.sharing(
+			"sharing.authorize",
+			{ resource: PROJECT, action: "read" },
+			{ "x-rolebook-actor": w.aliceUser.id, "x-rolebook-tenant": w.acme.id },
+		);
+		expect(matching.status).toBe(200);
+	});
+
+	test("the body cannot select another tenant or actor", async () => {
+		const w = await world();
+		const other = new Agent(w.auth.handler);
+		await signUp(other, "Eve", "eve@example.test");
+		const evil = await createOrganization(other, "Evil", "evil");
+		// Eve names Acme and Alice in the body; the session decides.
+		const spoof = await other.sharing("sharing.authorize", {
+			resource: PROJECT,
+			action: "read",
+			tenantId: w.acme.id,
+			actor: { type: "user", id: w.aliceUser.id },
+		});
+		// Unknown body keys are not operation inputs: the decoder copies only the declared keys.
+		expect(spoof.status).toBe(200);
+		expect(spoof.body).toEqual({ allowed: false, code: "NOT_FOUND_OR_DENIED" });
+		const plain = await other.sharing("sharing.authorize", { resource: PROJECT, action: "read" });
+		expect(plain.body).toMatchObject({ allowed: false, code: "NOT_FOUND_OR_DENIED" });
+		expect(evil.id).not.toBe(w.acme.id);
+		// A command naming Acme's project from Eve's organization is hidden the same way.
+		const command = await other.sharing("sharing.execute", {
+			command: {
+				kind: "grantRole",
+				resource: PROJECT,
+				subject: { type: "user", id: w.bobUser.id },
+				role: "editor",
+				idempotencyKey: "eve-grant",
+			},
+			tenantId: w.acme.id,
+		});
+		expect(command.body).toMatchObject({ ok: false, code: "NOT_FOUND_OR_DENIED" });
+	});
+
+	test("organization switch, leaving and session revocation take effect on the next request", async () => {
+		const w = await world();
+		await w.alice.sharing("sharing.execute", {
+			command: {
+				kind: "grantRole",
+				resource: PROJECT,
+				subject: { type: "user", id: w.bobUser.id },
+				role: "viewer",
+				idempotencyKey: "grant-viewer",
+			},
+		});
+		expect(
+			(await w.bob.sharing("sharing.authorize", { resource: PROJECT, action: "read" })).body,
+		).toMatchObject({ allowed: true });
+		// Bob switches to his own organization: Acme's project is invisible there.
+		const bobOrg = await createOrganization(w.bob, "Bobco", "bobco");
+		expect((await w.bob.json("/rolebook/scope")).body.scope.tenant).toBe(bobOrg.id);
+		expect(
+			(await w.bob.sharing("sharing.authorize", { resource: PROJECT, action: "read" })).body,
+		).toMatchObject({ allowed: false });
+		await setActive(w.bob, w.acme.id);
+		expect(
+			(await w.bob.sharing("sharing.authorize", { resource: PROJECT, action: "read" })).body,
+		).toMatchObject({ allowed: true });
+		// Bob leaves Acme while its id is still his active organization: no longer eligible.
+		const left = await w.bob.json("/organization/leave", { body: { organizationId: w.acme.id } });
+		expect(left.status).toBe(200);
+		// Better Auth clears the active organization on leave: 401 and no_active_organization.
+		const afterLeave = await w.bob.sharing("sharing.authorize", {
+			resource: PROJECT,
+			action: "read",
+		});
+		expect(afterLeave.status).toBe(401);
+		expect((await w.bob.json("/rolebook/scope")).body).toEqual({
+			status: "no_active_organization",
+		});
+		// Alice's session is revoked: the next request is unauthenticated.
+		const session = (await w.alice.json("/get-session")).body;
+		await w.alice.json("/revoke-session", { body: { token: session.session.token } });
+		const revoked = await w.alice.sharing("sharing.authorize", {
+			resource: PROJECT,
+			action: "read",
+		});
+		expect(revoked.status).toBe(401);
+	});
+
+	test("a member removed while the session still names the organization loses access at once", async () => {
+		const w = await world();
+		await w.alice.sharing("sharing.execute", {
+			command: {
+				kind: "grantRole",
+				resource: PROJECT,
+				subject: { type: "user", id: w.bobUser.id },
+				role: "viewer",
+				idempotencyKey: "grant-before-removal",
+			},
+		});
+		expect(
+			(await w.bob.sharing("sharing.authorize", { resource: PROJECT, action: "read" })).body,
+		).toMatchObject({ allowed: true });
+		// Removal outside the organization plugin leaves Bob's session pointing at Acme.
+		w.database.run("DELETE FROM member WHERE userId = ? AND organizationId = ?", [
+			w.bobUser.id,
+			w.acme.id,
+		]);
+		expect((await w.bob.json("/rolebook/scope")).body.scope.tenant).toBe(w.acme.id);
+		expect(
+			(await w.bob.sharing("sharing.authorize", { resource: PROJECT, action: "read" })).body,
+		).toEqual({ allowed: false, code: "NOT_FOUND_OR_DENIED" });
+	});
+
+	test("ROLEBOOK-102: a member removed and re-added does not get their old resource access back", async () => {
+		const w = await world();
+		const bob = { type: "user", id: w.bobUser.id };
+		await w.alice.sharing("sharing.execute", {
+			command: {
+				kind: "grantRole",
+				resource: PROJECT,
+				subject: bob,
+				role: "viewer",
+				idempotencyKey: "grant-before-remove",
+			},
+		});
+		expect(
+			(await w.bob.sharing("sharing.authorize", { resource: PROJECT, action: "read" })).body,
+		).toMatchObject({ allowed: true });
+		const removed = await w.alice.json("/organization/remove-member", {
+			body: { memberIdOrEmail: "bob@example.test", organizationId: w.acme.id },
+		});
+		expect(removed.status).toBe(200);
+		// The membership row is gone, through Sharing: audited as an ordinary revocation.
+		const described = await w.alice.sharing("sharing.describeAccess", { resource: PROJECT });
+		expect(JSON.stringify(described.body)).not.toContain(w.bobUser.id);
+		const audit = await w.alice.sharing("sharing.auditHistory", { resource: PROJECT, limit: 10 });
+		expect(JSON.stringify(audit.body)).toContain("member.revoked");
+		// Re-added to the organization, Bob is an ordinary member again, not a viewer of p1.
+		await inviteAndAccept(w.alice, w.bob, w.acme.id, "bob@example.test");
+		await setActive(w.bob, w.acme.id);
+		expect(
+			(await w.bob.sharing("sharing.authorize", { resource: PROJECT, action: "read" })).body,
+		).toEqual({ allowed: false, code: "NOT_FOUND_OR_DENIED" });
+		// A later grant and removal revoke again: the cleanup never replays an earlier one.
+		await w.alice.sharing("sharing.execute", {
+			command: {
+				kind: "grantRole",
+				resource: PROJECT,
+				subject: bob,
+				role: "viewer",
+				idempotencyKey: "grant-after-readd",
+			},
+		});
+		expect(
+			(await w.bob.sharing("sharing.authorize", { resource: PROJECT, action: "read" })).body,
+		).toMatchObject({ allowed: true });
+		const left = await w.bob.json("/organization/leave", { body: { organizationId: w.acme.id } });
+		expect(left.status).toBe(200);
+		await inviteAndAccept(w.alice, w.bob, w.acme.id, "bob@example.test");
+		await setActive(w.bob, w.acme.id);
+		expect(
+			(await w.bob.sharing("sharing.authorize", { resource: PROJECT, action: "read" })).body,
+		).toEqual({ allowed: false, code: "NOT_FOUND_OR_DENIED" });
+	});
+
+	test("ROLEBOOK-102: removeMemberAccess counts owned resources, and memberRemoval: retain keeps the rows", async () => {
+		const w = await world();
+		// Alice owns p1: her ownership is counted and never revoked.
+		expect(
+			await removeMemberAccess(w.kit, { organizationId: w.acme.id, userId: w.aliceUser.id }),
+		).toEqual({ revoked: 0, owned: 1, refused: {} });
+		// Malformed events are refused before any read.
+		expect(
+			await rejection(removeMemberAccess(w.kit, { organizationId: "", userId: w.bobUser.id })),
+		).toBeInstanceOf(Error);
+		expect(() => rolebook(w.kit, { memberRemoval: "drop" as never })).toThrow(TypeError);
+
+		expect(rolebook(w.kit, { memberRemoval: "retain" }).hooks.after).toEqual([]);
+		expect(rolebook(w.kit).hooks.after).toHaveLength(1);
+	});
+
+	test("ROLEBOOK-102: removeMemberAccess guards rejoined members and concurrent revisions, continues past failing types, and hook reports refusals", async () => {
+		const reports: unknown[] = [];
+		const { database, filename } = fileDatabase();
+		const kit = await createBetterAuthSharing(
+			sqliteKitOptions(database, { onInternalError: (error) => reports.push(error) }),
+		);
+		onCleanup(() => kit.close());
+		const auth = createAuth(kit, database);
+		await migrateSqlite({ database, filename, kit, auth });
+		const alice = new Agent(auth.handler);
+		const bob = new Agent(auth.handler);
+		const aliceUser = await signUp(alice, "Alice", "alice@example.test");
+		const bobUser = await signUp(bob, "Bob", "bob@example.test");
+		const acme = await createOrganization(alice, "Acme", "acme");
+		await inviteAndAccept(alice, bob, acme.id, "bob@example.test");
+		await setActive(bob, acme.id);
+		database.run("INSERT INTO project (workspace_id, id, version) VALUES (?, ?, ?)", [
+			acme.id,
+			PROJECT.id,
+			"1",
+		]);
+		await kit.adapters.project.initializeResource({
+			tenantId: acme.id,
+			resourceId: PROJECT.id,
+			owner: { type: "user", id: aliceUser.id },
+			actor: { type: "user", id: aliceUser.id },
+			occurredAt: new Date(),
+		});
+		await alice.sharing("sharing.execute", {
+			command: {
+				kind: "grantRole",
+				resource: PROJECT,
+				subject: { type: "user", id: bobUser.id },
+				role: "viewer",
+				idempotencyKey: "grant-bob-rejoin-guard",
+			},
+		});
+		// A copied/unregistered kit must be refused rather than skipping the membership guard.
+		const foreignError = await rejection(
+			removeMemberAccess({ ...kit } as never, { organizationId: acme.id, userId: bobUser.id }),
+		);
+		expect(foreignError).toBeInstanceOf(RolebookConfigurationError);
+		expect((foreignError as RolebookConfigurationError).code).toBe("FOREIGN_KIT");
+
+		// Delayed cleanup while Bob is currently an organization member must NOT revoke Bob's access.
+		expect(await removeMemberAccess(kit, { organizationId: acme.id, userId: bobUser.id })).toEqual({
+			revoked: 0,
+			owned: 0,
+			refused: { MEMBER_ACTIVE: 1 },
+		});
+		expect(
+			(await bob.sharing("sharing.authorize", { resource: PROJECT, action: "read" })).body,
+		).toMatchObject({ allowed: true });
+
+		// Even when Bob's directory lookup fails closed (e.g. duplicate member row making
+		// resolvePrincipal().eligible === false), an existing member row still blocks revocation.
+		database.run(
+			"INSERT INTO member (id, organizationId, userId, role, createdAt) VALUES (?, ?, ?, ?, ?)",
+			["dup-member-row", acme.id, bobUser.id, "member", Date.now()],
+		);
+		expect(await removeMemberAccess(kit, { organizationId: acme.id, userId: bobUser.id })).toEqual({
+			revoked: 0,
+			owned: 0,
+			refused: { MEMBER_ACTIVE: 1 },
+		});
+		database.run("DELETE FROM member WHERE id = ?", ["dup-member-row"]);
+
+		// A rejoin that commits AFTER the initial absence check and BEFORE `applyMutation` commits
+		// must still be caught inside the mutation transaction so Bob's grant survives.
+		database.run("DELETE FROM member WHERE organizationId = ? AND userId = ?", [
+			acme.id,
+			bobUser.id,
+		]);
+		let rejoinedDuringExecute = false;
+		observeIdentityReads(() => {
+			if (!rejoinedDuringExecute) {
+				rejoinedDuringExecute = true;
+				database.run(
+					"INSERT INTO member (id, organizationId, userId, role, createdAt) VALUES (?, ?, ?, ?, ?)",
+					["rejoin-after-precheck", acme.id, bobUser.id, "member", Date.now()],
+				);
+			}
+		});
+		try {
+			expect(
+				await removeMemberAccess(kit, { organizationId: acme.id, userId: bobUser.id }),
+			).toEqual({
+				revoked: 0,
+				owned: 0,
+				refused: { MEMBER_ACTIVE: 1 },
+			});
+		} finally {
+			observeIdentityReads(undefined);
+		}
+		expect(rejoinedDuringExecute).toBe(true);
+		expect(
+			(await bob.sharing("sharing.authorize", { resource: PROJECT, action: "read" })).body,
+		).toMatchObject({ allowed: true });
+
+		// A concurrent sharing-revision change between snapshot read and revokeMember is refused
+		// with SHARING_REVISION_CHANGED (stale expectedSharingRevision).
+		database.run("DELETE FROM member WHERE organizationId = ? AND userId = ?", [
+			acme.id,
+			bobUser.id,
+		]);
+		let bumped = false;
+		observeIdentityReads(() => {
+			if (!bumped) {
+				bumped = true;
+				database.run(
+					"UPDATE project SET rolebook_sharing_revision = rolebook_sharing_revision + 1 WHERE workspace_id = ? AND id = ?",
+					[acme.id, PROJECT.id],
+				);
+			}
+		});
+		try {
+			expect(
+				await removeMemberAccess(kit, { organizationId: acme.id, userId: bobUser.id }),
+			).toEqual({
+				revoked: 0,
+				owned: 0,
+				refused: { SHARING_REVISION_CHANGED: 1 },
+			});
+		} finally {
+			observeIdentityReads(undefined);
+		}
+
+		// Same-type partial readAccessBatch failure on a real bound kit: add a second project `p2`,
+		// grant Bob viewer on `p2`, then corrupt `p1`'s sharing revision so readAccessBatch fails for
+		// `p1` while `p2` is still recovered and revoked via per-resource fallback.
+		const PROJECT_2 = { type: "project", id: "p2" } as const;
+		database.run("INSERT INTO project (workspace_id, id, version) VALUES (?, ?, ?)", [
+			acme.id,
+			PROJECT_2.id,
+			"1",
+		]);
+		await kit.adapters.project.initializeResource({
+			tenantId: acme.id,
+			resourceId: PROJECT_2.id,
+			owner: { type: "user", id: aliceUser.id },
+			actor: { type: "user", id: aliceUser.id },
+			occurredAt: new Date(),
+		});
+		// Re-add Bob briefly to grant viewer on p2, then remove Bob via SQL again.
+		database.run(
+			"INSERT INTO member (id, organizationId, userId, role, createdAt) VALUES (?, ?, ?, ?, ?)",
+			["temp-bob-member", acme.id, bobUser.id, "member", Date.now()],
+		);
+		await alice.sharing("sharing.execute", {
+			command: {
+				kind: "grantRole",
+				resource: PROJECT_2,
+				subject: { type: "user", id: bobUser.id },
+				role: "viewer",
+				idempotencyKey: "grant-bob-p2-partial-batch",
+			},
+		});
+		database.run("DELETE FROM member WHERE organizationId = ? AND userId = ?", [
+			acme.id,
+			bobUser.id,
+		]);
+		// Make selecting `version` fail only for `p1` (leaving `p2` healthy) so `readAccessBatch`
+		// throws on the [p1, p2] page and per-resource fallback still recovers and revokes `p2`.
+		database.run("ALTER TABLE project DROP COLUMN version");
+		database.run(
+			"ALTER TABLE project ADD COLUMN version GENERATED ALWAYS AS (CASE WHEN id = 'p1' THEN json('bad') ELSE '1' END) VIRTUAL",
+		);
+		let thrown: (Error & { readonly result?: unknown; readonly cause?: unknown }) | undefined;
+		try {
+			await removeMemberAccess(kit, {
+				organizationId: acme.id,
+				userId: bobUser.id,
+			});
+		} catch (error) {
+			thrown = error as Error & { readonly result?: unknown; readonly cause?: unknown };
+		} finally {
+			database.run("ALTER TABLE project DROP COLUMN version");
+			database.run("ALTER TABLE project ADD COLUMN version TEXT NOT NULL DEFAULT '1'");
+		}
+		expect(thrown).toBeInstanceOf(Error);
+		expect(thrown?.cause).toBeInstanceOf(Error);
+		expect(thrown?.result).toEqual({ revoked: 1, owned: 0, refused: {} });
+
+		// Re-add Bob, grant Bob viewer on p1, then make Alice leave so p1's owner is no longer eligible:
+		// removing Bob now gets a Sharing refusal, which the hook reports via onInternalError without
+		// altering Better Auth's 200 response.
+		const charlie = new Agent(auth.handler);
+		await signUp(charlie, "Charlie", "charlie@example.test");
+		await inviteAndAccept(alice, charlie, acme.id, "charlie@example.test", "owner");
+		await inviteAndAccept(alice, bob, acme.id, "bob@example.test");
+		await setActive(bob, acme.id);
+		await setActive(charlie, acme.id);
+		await alice.sharing("sharing.execute", {
+			command: {
+				kind: "grantRole",
+				resource: PROJECT,
+				subject: { type: "user", id: bobUser.id },
+				role: "viewer",
+				idempotencyKey: "grant-bob-for-refusal-report",
+			},
+		});
+		// Remove Alice (owner of p1) directly so p1 revocations run as an ineligible owner and are refused.
+		database.run("DELETE FROM member WHERE organizationId = ? AND userId = ?", [
+			acme.id,
+			aliceUser.id,
+		]);
+		reports.length = 0;
+		const removed = await charlie.json("/organization/remove-member", {
+			body: { organizationId: acme.id, memberIdOrEmail: "bob@example.test" },
+		});
+		expect(removed.status).toBe(200);
+		expect(reports).toHaveLength(1);
+		expect(reports[0]).toBeInstanceOf(Error);
+		expect((reports[0] as Error).message).toContain("refused revocations");
+	});
+
+	test("a failing session lookup is reported once and answered 500 INTERNAL, after the cheap refusals", async () => {
+		const reports: unknown[] = [];
+		const { database, filename } = fileDatabase();
+		const kit = await createBetterAuthSharing(
+			sqliteKitOptions(database, {
+				onInternalError: async (error) => {
+					reports.push(error);
+					throw new Error("report unavailable");
+				},
+			}),
+		);
+		onCleanup(() => kit.close());
+		// Better Auth's store errors surface as "no session"; what can still throw is the
+		// authoritative lookup itself. This hook makes exactly that throw on Rolebook routes.
+		const fault = new Error("session lookup failed");
+		let failing = false;
+		const sessionFault = {
+			id: "test-session-fault",
+			hooks: {
+				before: [
+					{
+						matcher: (ctx: { readonly path?: string }) =>
+							failing && typeof ctx.path === "string" && ctx.path.startsWith("/rolebook/"),
+						handler: createAuthMiddleware(async (ctx) => {
+							Object.defineProperty(ctx.context, "session", {
+								configurable: true,
+								get: () => null,
+								set: () => {
+									throw fault;
+								},
+							});
+						}),
+					},
+				],
+			},
+		};
+		const auth = createAuth(kit, database, {
+			plugins: [organization(), rolebook(kit), sessionFault],
+		});
+		await migrateSqlite({ database, filename, kit, auth });
+		const alice = new Agent(auth.handler);
+		await signUp(alice, "Alice", "alice@example.test");
+		await createOrganization(alice, "Acme", "acme");
+		const authorize = () =>
+			alice.sharing("sharing.authorize", { resource: PROJECT, action: "read" });
+		const execute = () =>
+			alice.sharing("sharing.execute", {
+				command: {
+					kind: "grantRole",
+					resource: PROJECT,
+					subject: { type: "user", id: "someone" },
+					role: "viewer",
+					idempotencyKey: "session-down",
+				},
+			});
+		expect((await authorize()).status).toBe(200);
+		failing = true;
+		// CSRF and content type are still refused first, without a session read or a report.
+		const crossSite = await alice.json("/rolebook/v1/sharing.authorize", {
+			method: "POST",
+			body: { resource: PROJECT, action: "read" },
+			origin: "https://evil.test",
+		});
+		expect(crossSite.status).toBe(403);
+		const wrongType = await alice.json("/rolebook/v1/sharing.authorize", {
+			method: "POST",
+			rawBody: JSON.stringify({ resource: PROJECT, action: "read" }),
+			headers: { "content-type": "text/plain" },
+		});
+		expect(wrongType.status).toBe(415);
+		expect(reports).toEqual([]);
+		for (const failed of [await authorize(), await execute()]) {
+			expect(failed.status).toBe(500);
+			expect(failed.body).toEqual({ error: { code: "INTERNAL", message: "Internal error" } });
+			expect(failed.response.headers.get("cache-control")).toBe("no-store");
+			expect(failed.response.headers.get("x-content-type-options")).toBe("nosniff");
+			expect(failed.response.headers.get("content-type")).toBe("application/json; charset=utf-8");
+		}
+		// Each failure reported exactly once, with the lookup's own error, as `/rolebook/scope` does.
+		expect(reports).toEqual([fault, fault]);
+		expect((await alice.json("/rolebook/scope")).status).toBe(500);
+		expect(reports).toEqual([fault, fault, fault]);
+		// After close the session is still read first: a failing lookup stays 500, not the 503.
+		await kit.close();
+		const closed = await authorize();
+		expect(closed.status).toBe(500);
+		expect(closed.body.error.code).toBe("INTERNAL");
+		expect(reports).toEqual([fault, fault, fault, fault]);
+		// With the lookup working again, the closed kit gets its exact admission refusal.
+		failing = false;
+		const refused = await authorize();
+		expect(refused.status).toBe(503);
+		expect(refused.body.error.code).toBe("SHARING_SCHEMA_UNAVAILABLE");
+		expect(reports).toHaveLength(5);
+		expect((reports[4] as Error).message).toBe(
+			"Rolebook kit is closed; Sharing operations are refused",
+		);
+		// No Sharing effect was attempted while the lookup failed.
+		expect(database.query("SELECT count(*) AS n FROM project_rolebook_idempotency").get()).toEqual({
+			n: 0,
+		});
+	});
+
+	test("Better Auth response headers (session refresh cookies) reach the client with Rolebook's headers", async () => {
+		const { database, kit, auth } = await sqliteSetup({}, { session: { updateAge: 0 } });
+		await (await auth.$context).runMigrations();
+		database.exec(PROJECT_TABLE_SQLITE);
+		await kit.migrations.apply();
+		const alice = new Agent(auth.handler);
+		await signUp(alice, "Alice", "alice@example.test");
+		await createOrganization(alice, "Acme", "acme");
+		const response = await alice.request("/rolebook/v1/sharing.authorize", {
+			method: "POST",
+			body: { resource: PROJECT, action: "read" },
+		});
+		expect(response.status).toBe(200);
+		expect(response.headers.get("cache-control")).toBe("no-store");
+		expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+		expect(response.headers.get("content-type")).toBe("application/json; charset=utf-8");
+		expect(response.headers.getSetCookie().some((line) => line.includes("session_token"))).toBe(
+			true,
+		);
+	});
+});
+
+describe("scope endpoint", () => {
+	test("answers ready with the session's actor, organization and policy, no-store", async () => {
+		const w = await world();
+		const scope = await w.alice.json("/rolebook/scope");
+		expect(scope.status).toBe(200);
+		expect(scope.body).toEqual({
+			status: "ready",
+			scope: { actor: w.aliceUser.id, tenant: w.acme.id, policy: "static:4.0.0" },
+		});
+		expect(scope.response.headers.get("cache-control")).toBe("no-store");
+		expect(scope.response.headers.get("x-content-type-options")).toBe("nosniff");
+		expect(scope.response.headers.get("content-type")).toBe("application/json; charset=utf-8");
+		const stale = await w.alice.json("/rolebook/scope", {
+			headers: { "x-rolebook-tenant": "stale", "x-rolebook-actor": "stale" },
+		});
+		expect(stale.status).toBe(200);
+		expect(stale.body.scope.tenant).toBe(w.acme.id);
+		const anonymous = new Agent(w.auth.handler);
+		const unauthenticated = await anonymous.json("/rolebook/scope");
+		expect(unauthenticated.status).toBe(401);
+		expect(unauthenticated.body).toEqual({
+			error: { code: "UNAUTHENTICATED", message: "No authenticated session" },
+		});
+	});
+});
+
+describe("getRolebook(auth).forRequest", () => {
+	test("binds the authoritative session's actor and organization", async () => {
+		const w = await world();
+		const headers = new Headers({ cookie: w.bob.cookieHeader() });
+		const scope = await getRolebook(w.auth).forRequest(headers);
+		expect(scope.actor).toBe(w.bobUser.id);
+		expect(scope.tenant).toBe(w.acme.id);
+		expect(await scope.can(PROJECT, "read")).toBe(false);
+		await w.alice.sharing("sharing.execute", {
+			command: {
+				kind: "grantRole",
+				resource: PROJECT,
+				subject: { type: "user", id: w.bobUser.id },
+				role: "viewer",
+				idempotencyKey: "helper-grant",
+			},
+		});
+		expect(await scope.can(PROJECT, "read")).toBe(true);
+		expect(await rejection(getRolebook(w.auth).forRequest(new Headers()))).toBeInstanceOf(
+			RolebookUnauthenticatedError,
+		);
+		expect(ORIGIN).toBe("http://app.test");
+	});
+
+	test("a customSession projection chooses neither the actor nor the organization", async () => {
+		const { database, filename } = fileDatabase();
+		const kit = await createBetterAuthSharing(sqliteKitOptions(database));
+		onCleanup(() => kit.close());
+		let projected: { readonly user: string; readonly organization: string } | undefined;
+		const auth = createAuth(kit, database, {
+			plugins: [
+				organization(),
+				rolebook(kit),
+				customSession(async ({ user, session }) => ({
+					user: projected ? { ...user, id: projected.user } : user,
+					session: projected
+						? { ...session, activeOrganizationId: projected.organization }
+						: session,
+				})),
+			],
+		});
+		await migrateSqlite({ database, filename, kit, auth });
+		const alice = new Agent(auth.handler);
+		const bob = new Agent(auth.handler);
+		const aliceUser = await signUp(alice, "Alice", "alice@example.test");
+		const bobUser = await signUp(bob, "Bob", "bob@example.test");
+		const acme = await createOrganization(alice, "Acme", "acme");
+		const other = await createOrganization(alice, "Other", "other");
+		await inviteAndAccept(alice, bob, acme.id, "bob@example.test");
+		await setActive(bob, acme.id);
+		// The projection answers Alice in an organization Bob does not belong to.
+		projected = { user: aliceUser.id, organization: other.id };
+		const scope = await getRolebook(auth).forRequest(new Headers({ cookie: bob.cookieHeader() }));
+		expect(scope.actor).toBe(bobUser.id);
+		expect(scope.tenant).toBe(acme.id);
+		// The helper's endpoint is server-only: it is not reachable over HTTP.
+		expect((await bob.json("/rolebook/session")).status).toBe(404);
+	});
+});

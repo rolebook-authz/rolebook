@@ -1,0 +1,132 @@
+# @rolebook/sharing-clerk
+
+Clerk identity and organization-membership adapter for `@rolebook/sharing`, compatible with
+`@clerk/backend` v3.17.0 and later v3 releases.
+
+Every membership lookup receives an explicit `organizationId` and `userId`. The adapter has no
+session or active-organization input, does not own Clerk organization invitations, and emits no
+Rolebook workspace assignment unless the application explicitly supplies a role mapper. Therefore,
+organization membership alone never grants a private-resource permission.
+
+Validation, record snapshots, mapped-assignment checks, and invitation matching are implemented
+once by `createWorkspaceIdentityAdapter()` in `@rolebook/sharing` and shared with
+`@rolebook/sharing-better-auth`, so the two adapters enforce the same rules.
+
+## Directory reader
+
+Implement `ClerkDirectoryReader` from authoritative Clerk backend data. The narrow reader is
+intentional: validate both identifiers on the returned record before projecting it. For example,
+when reading a Clerk organization-membership list, do not trust a list result merely because the
+request named an organization:
+
+```ts
+import { createClerkClient } from "@clerk/backend";
+import { createClerkBackendDirectoryReader } from "@rolebook/sharing-clerk";
+
+const clerkClient = createClerkClient({ secretKey: process.env.CLERK_SECRET_KEY! });
+export const directory = createClerkBackendDirectoryReader(clerkClient);
+```
+
+`createClerkBackendDirectoryReader()` requests
+`getOrganizationMembershipList({ organizationId, userId: [userId], limit: 2 })`. It returns a
+membership only when the response contains exactly one record and that record has both
+`membership.organization.id === organizationId` and
+`membership.publicUserData?.userId === userId`; missing, mismatched, nullable-user, or duplicate
+results fail closed. It also projects only the user's primary-email ID and the email address
+verification source data needed by this adapter. Never derive the organization from a Clerk
+session's active organization.
+
+By default, resolving a principal for authorization, mutations, and accessible-resource listings
+makes one directory call: the exact membership lookup. The resolved principal carries nothing
+derived from the Clerk user, so `getUser` is called only when matching an email-bound invitation.
+Membership and user records are copied before they are validated, reading each field once, so a
+cache-backed record or Proxy cannot answer the membership check, the role mapper, the
+primary-address ID, or its verification status inconsistently.
+
+Set `requireUser: true` when your `ClerkDirectoryReader` is not authoritative for memberships, for
+example a cache or a webhook-fed projection that can briefly keep a deleted user's membership. Each
+resolution then also fetches the Clerk user and is ineligible unless it still exists with the
+requested ID and is neither banned nor locked (`banned === true` or `locked === true` fails closed),
+at the cost of a second directory call. Clerk keeps a banned or locked user's organization
+memberships, so without `requireUser` such a user stays eligible until their membership is removed;
+set it when a ban or lockout must end access. A banned or locked user never matches an email-bound
+invitation, with or without it.
+
+## Role mapping and transactional fencing
+
+`mapWorkspaceAssignments` is opt-in. Its input is a frozen canonical `{ type, id }` subject, an
+explicit tenant ID, and a frozen membership record containing only `id`, `organizationId`, `userId`,
+and `role`. It receives no user email, Clerk metadata, or session properties. If it emits an
+assignment, the adapter also emits
+`CLERK_ORGANIZATION_MEMBER_AUTHORIZATION_FACT`, containing the membership row ID and role. Configure
+your sharing storage's transaction-local authorization-fact fence to lock the local authoritative
+membership row and compare both values; a membership-only fence is insufficient after role mapping.
+Missing fact revalidation must fail the management mutation closed.
+
+The mapper must return an array. Each assignment is copied and then validated: it must target the
+canonical subject, name a non-empty role of at most 128 characters, be scoped to the configured
+workspace resource type with the explicit tenant ID, and use `appliesTo: "self"` or
+`"descendants"`. Anything else throws `Workspace assignment mappings must target the canonical
+subject and explicit tenant`.
+
+For authorization and accessible-resource listings, a mapped organization role is a fresh Clerk
+lookup snapshot. A decision can therefore linearize at that lookup when a Clerk role change or
+membership removal is concurrent. An authorization invoked after the provider change completes
+performs a new lookup. Neither the remote lookup nor a webhook makes the read/list snapshot atomic
+with a concurrently changing Clerk record; applications needing one cross-system transaction must
+use a database-local authority they can lock instead.
+
+The resolved Rolebook subject deliberately contains no Clerk role, email, or other mutable Clerk
+attribute. Those values could otherwise be consumed by policy without a matching transaction-local
+fact. The role is available only to the explicit mapper and its corresponding authorization fact;
+the primary email is available only to invitation-recipient matching.
+
+For database-backed sharing, also configure a transaction-local tenant-membership fence. It must
+lock the current Clerk membership projection so a member removal cannot race an authorized sharing
+mutation. The exported `createClerkMemberRemovedHandler()` is suitable for cleanup after a verified
+`organizationMembership.deleted` webhook has been translated into `{ organizationId, userId }`, but
+the hook itself is not an authorization fence: every sharing operation checks current membership.
+The handler requires bounded, non-empty organization and user IDs and forwards a frozen event; a
+malformed event rejects without invoking cleanup.
+
+## Invitations and email authority
+
+Invitation matching accepts only an eligible principal in this adapter's canonical form (the
+configured subject type, a bounded subject ID, and a tenant scope equal to the explicit tenant) and
+then rechecks current membership. Email-bound invitations match only the current Clerk user's
+**primary** email address, and only when that precise address's verification status is `verified`.
+A verified secondary address never matches. Both addresses must be non-empty and at most
+`MAX_INVITATION_EMAIL_LENGTH` (320) characters.
+
+That remote Clerk check is preflight only. It cannot close a removal, primary-address, or
+verification-change race with a database sharing mutation. Accept an email-bound invitation only
+when the application supplies a database-local recipient fence that, in the sharing transaction,
+locks and rechecks the current membership, `primaryEmailAddressId`, selected email value, and its
+verification state. If Clerk is accessible only through a remote API and no such local fence exists,
+email-bound acceptance must fail closed; issue subject-bound invitations instead. Subject-bound
+invitations compare Clerk's immutable user ID, but still require the transaction-local membership
+fence at commit.
+
+## Local identity projection kits
+
+Use `@rolebook/sharing-clerk/postgres` or `@rolebook/sharing-clerk/sqlite` with the matching storage adapter. Pass the kit as `identity` to the sharing stack and enable `listing` and `protectedWrites` with the normal cursor key, managed descriptor and policy migrations. The kit supplies the ordinary identity source, page resolver and transactional eligibility and revision fences. The fences prove consistency against committed local projection state. Upstream revocation latency equals webhook delivery or reconciler sync lag.
+
+```ts
+import { createClerkPostgresIdentityProjectionKit } from "@rolebook/sharing-clerk/postgres";
+import type { ParameterizedSqlExecutor } from "@rolebook/sharing-postgres";
+
+declare const executor: ParameterizedSqlExecutor;
+const kit = createClerkPostgresIdentityProjectionKit({
+  executor,
+  webhookSecret: process.env.CLERK_WEBHOOK_SECRET!,
+});
+await kit.migrations.apply();
+```
+
+The default table prefix is `clerk`. Give each provider instance a distinct prefix or PostgreSQL schema. Create the schema first. `migrations.compile()` returns the installation SQL and `migrations.rollback()` returns destructive drop statements. Forward raw request bytes and request headers to `handleWebhook({ body, headers })`. A successful delivery returns `accepted` or `duplicate`. Reject failed deliveries so the provider can retry transient errors.
+
+Supply `mapMembership` to return the complete assignments, groups and attributes on each membership upsert. It can fetch authoritative facts asynchronously and must tolerate transaction retries. Its `expiresAtMs` array must include every fact's validity boundary. Membership alone emits no assignments. To run `reconcileTenant(tenantId)`, implement `listPage({ tenantId, cursor, limit })` with an authoritative, tenant-filtered provider listing. Return `members` carrying `tenantId`, user `id`, `eligible`, `sourceVersionMs` and complete facts. For a group row, also set `subjectType` to a configured group type (default `team`). Return `nextCursor: null` only at the end. Use epoch milliseconds covering all projected facts for ordering. A failed or superseded scan cannot finalize absence.
+
+Provide `getUser({ userId })` for `refetchUser(userId)`. Return the exact user ID and eligibility flags, or `undefined` for a confirmed missing user. Propagate provider errors. A confirmed active user can clear a global deletion. To refresh tenant membership too, supply `getMembership({ tenantId, userId })` and call `refetchUser(userId, tenantId)`. Both lookups must tolerate transaction retries.
+
+Clerk uses the Svix signing secret. An authoritative active user response must explicitly set both `locked` and `banned` to false.

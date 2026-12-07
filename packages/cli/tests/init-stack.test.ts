@@ -1,0 +1,533 @@
+import { describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { runCli } from "../src/cli.js";
+import type { CliIo } from "../src/io.js";
+import {
+	detectAuth,
+	detectDatabase,
+	detectPackageManager,
+	displayCommand,
+	installCommands,
+	packageManagerField,
+} from "../src/stack.js";
+import { project } from "./temp.js";
+
+interface Exec {
+	readonly command: string;
+	readonly args: readonly string[];
+	readonly cwd: string;
+	readonly stdoutToStderr: boolean;
+}
+
+/** Runs init in-process with scripted answers and a recording package-manager runner. */
+async function init(
+	argv: readonly string[],
+	options: {
+		readonly cwd: string;
+		readonly answers?: readonly string[];
+		readonly status?: number;
+		readonly exec?: boolean;
+	},
+) {
+	let stdout = "";
+	let stderr = "";
+	const questions: string[] = [];
+	const ran: Exec[] = [];
+	const answers = [...(options.answers ?? [])];
+	const io: CliIo = {
+		stdout: (text) => {
+			stdout += text;
+		},
+		stderr: (text) => {
+			stderr += text;
+		},
+		env: {},
+		cwd: options.cwd,
+		...(options.answers === undefined
+			? {}
+			: {
+					ask: async (question: string) => {
+						questions.push(question);
+						return answers.shift();
+					},
+				}),
+		...(options.exec === false
+			? {}
+			: {
+					exec: async (command, args, { cwd, stdoutToStderr }) => {
+						ran.push({ command, args, cwd, stdoutToStderr });
+						return options.status ?? 0;
+					},
+				}),
+	};
+	const code = await runCli(["init", ...argv], io);
+	return { code, stdout, stderr, questions, ran, json: () => JSON.parse(stdout) };
+}
+
+const readManifestFrom =
+	(manifests: Readonly<Record<string, object>>) =>
+	(dir: string): object | undefined =>
+		manifests[dir];
+
+describe("stack detection", () => {
+	test("the packageManager field names the package manager", () => {
+		expect(packageManagerField({ packageManager: "pnpm@9.1.0" } as object)).toBe("pnpm");
+		expect(packageManagerField({ packageManager: "yarn@4.0.0+sha.1" } as object)).toBe("yarn");
+		expect(packageManagerField({ packageManager: "deno@2" } as object)).toBeUndefined();
+		expect(packageManagerField({ packageManager: 7 } as object)).toBeUndefined();
+		expect(packageManagerField(undefined)).toBeUndefined();
+	});
+
+	test("each lockfile names its package manager, and the field wins at the same level", () => {
+		for (const [file, manager] of [
+			["bun.lock", "bun"],
+			["bun.lockb", "bun"],
+			["pnpm-lock.yaml", "pnpm"],
+			["yarn.lock", "yarn"],
+			["package-lock.json", "npm"],
+		] as const) {
+			const dir = project({ [file]: "" });
+			expect(detectPackageManager(dir, () => undefined)).toEqual({
+				name: manager,
+				root: dir,
+				evidence: [file],
+				ambiguous: false,
+				candidates: [manager],
+			});
+		}
+		const dir = project({ "package-lock.json": "" });
+		const field = readManifestFrom({ [dir]: { packageManager: "bun@1.4.3" } });
+		expect(detectPackageManager(dir, field)).toMatchObject({
+			name: "bun",
+			evidence: ["packageManager field"],
+		});
+	});
+
+	test("a workspace package is owned by the root lockfile, and two lockfiles are ambiguous", () => {
+		const root = project({ "pnpm-lock.yaml": "", "packages/app/package.json": {} });
+		expect(detectPackageManager(join(root, "packages/app"), () => undefined)).toMatchObject({
+			name: "pnpm",
+			root,
+		});
+		const both = project({ "yarn.lock": "", "package-lock.json": "" });
+		expect(detectPackageManager(both, () => undefined)).toEqual({
+			name: undefined,
+			root: both,
+			evidence: ["yarn.lock", "package-lock.json"],
+			ambiguous: true,
+			candidates: ["yarn", "npm"],
+		});
+	});
+
+	test("a driver names the database; Prisma alone never does", () => {
+		expect(detectDatabase({ dependencies: { pg: "*" } })).toEqual({
+			value: "postgres",
+			candidates: ["postgres"],
+			evidence: ["pg"],
+			orms: [],
+		});
+		expect(detectDatabase({ devDependencies: { "better-sqlite3": "*" } }).value).toBe("sqlite");
+		expect(detectDatabase({ dependencies: { "@prisma/client": "*", prisma: "*" } })).toEqual({
+			value: undefined,
+			candidates: [],
+			evidence: [],
+			orms: ["prisma", "@prisma/client"],
+		});
+		expect(
+			detectDatabase({ dependencies: { "@prisma/client": "*", pg: "*", "@libsql/client": "*" } }),
+		).toMatchObject({ value: undefined, candidates: ["postgres", "sqlite"] });
+	});
+
+	test("a sign-in provider is detected from its packages; custom never is", () => {
+		expect(detectAuth({ dependencies: { "better-auth": "*" } }).value).toBe("better-auth");
+		expect(detectAuth({ dependencies: { "@clerk/nextjs": "*" } })).toEqual({
+			value: "clerk",
+			candidates: ["clerk"],
+			evidence: ["@clerk/nextjs"],
+		});
+		expect(detectAuth({ dependencies: { "@workos-inc/authkit-nextjs": "*" } }).value).toBe(
+			"workos",
+		);
+		expect(detectAuth({ dependencies: { "@clerk/backend": "*", "better-auth": "*" } })).toEqual({
+			value: undefined,
+			candidates: ["better-auth", "clerk"],
+			evidence: ["better-auth", "@clerk/backend"],
+		});
+		expect(detectAuth({}).value).toBeUndefined();
+	});
+
+	test("install commands for each package manager, quoted for a shell when shown", () => {
+		const deps = ["@rolebook/core@^4.0.0"];
+		const dev = ["@rolebook/cli@^0.1.0"];
+		expect(installCommands("bun", deps, dev, false).map(displayCommand)).toEqual([
+			"bun add @rolebook/core@^4.0.0",
+			"bun add --dev @rolebook/cli@^0.1.0",
+		]);
+		expect(installCommands("pnpm", deps, dev, false).map(displayCommand)).toEqual([
+			"pnpm add @rolebook/core@^4.0.0",
+			"pnpm add --save-dev @rolebook/cli@^0.1.0",
+		]);
+		expect(installCommands("npm", deps, dev, false).map(displayCommand)).toEqual([
+			"npm install @rolebook/core@^4.0.0",
+			"npm install --save-dev @rolebook/cli@^0.1.0",
+		]);
+		expect(installCommands("yarn", [], dev, false).map(displayCommand)).toEqual([
+			"yarn add --dev @rolebook/cli@^0.1.0",
+		]);
+		expect(installCommands("npm", [], [], true)).toEqual([{ command: "npm", args: ["install"] }]);
+		expect(installCommands("npm", [], [], false)).toEqual([]);
+		expect(displayCommand({ command: "npm", args: ["install", "a@>=1 <2", "it's"] })).toBe(
+			"npm install 'a@>=1 <2' 'it'\\''s'",
+		);
+	});
+});
+
+describe("init plans", () => {
+	test("Core only is the default without a terminal: one runtime package, the CLI as a dev tool", async () => {
+		const dir = project({ "package.json": { dependencies: { hono: "*" } }, "bun.lock": "" });
+		const result = await init(["--json"], { cwd: dir });
+		expect(result.code).toBe(0);
+		const plan = result.json();
+		expect(plan).toMatchObject({
+			mode: "core",
+			framework: "hono",
+			projectDir: dir,
+			workspaceRoot: dir,
+			choices: {
+				mode: { value: "core", source: "default" },
+				framework: { value: "hono", source: "detected" },
+				packageManager: { value: "bun", source: "detected", evidence: ["bun.lock"] },
+			},
+			dependencies: [{ name: "@rolebook/core", range: "^4.0.0", status: "add" }],
+			devDependencies: [{ name: "@rolebook/cli", range: "^0.1.0", status: "add" }],
+			install: {
+				status: "skipped",
+				commands: [
+					{ command: "bun", args: ["add", "@rolebook/core@^4.0.0"] },
+					{ command: "bun", args: ["add", "--dev", "@rolebook/cli@^0.1.0"] },
+				],
+			},
+			files: [
+				{ path: "lib/authz/policy.ts", status: "created" },
+				{ path: "lib/authz/middleware.ts", status: "created" },
+			],
+			conflicts: [],
+		});
+		expect(plan.choices.db).toBeUndefined();
+		expect(plan.nextSteps).toContain(
+			"Install the packages: bun add @rolebook/core@^4.0.0 && bun add --dev @rolebook/cli@^0.1.0 (or run init again with --install)",
+		);
+		expect(result.ran).toEqual([]);
+	});
+
+	test("a sharing option chooses sharing; --mode core with one is a usage error", async () => {
+		const dir = project({ "package.json": { dependencies: { pg: "*", "better-auth": "*" } } });
+		const plan = (await init(["--json", "--dry-run", "--react"], { cwd: dir })).json();
+		expect(plan.choices).toMatchObject({
+			mode: { value: "sharing", source: "flag" },
+			db: { value: "postgres", source: "detected", evidence: ["pg"] },
+			auth: { value: "better-auth", source: "detected", evidence: ["better-auth"] },
+			react: { value: true, source: "flag" },
+			packageManager: { value: "npm", source: "default" },
+		});
+		expect(plan.dependencies.map((pkg: { name: string }) => pkg.name)).toEqual([
+			"@rolebook/core",
+			"@rolebook/sharing",
+			"@rolebook/better-auth",
+			"better-auth",
+			"@rolebook/sharing-postgres",
+			"pg",
+			"@rolebook/client",
+			"@rolebook/react",
+			"nanostores",
+		]);
+		expect(plan.dependencies[3]).toEqual({
+			name: "better-auth",
+			range: "*",
+			status: "not-installed",
+		});
+		expect(plan.notes[0]).toContain("organization plugin");
+		const refused = await init(["--mode", "core", "--db", "sqlite"], { cwd: dir });
+		expect(refused.code).toBe(2);
+		expect(refused.stderr).toContain("--db is a resource sharing option: use --mode sharing");
+	});
+
+	test("Better Auth notes its requirements, and --adapter-tests adds the testkit", async () => {
+		const dir = project({ "package.json": { dependencies: { "better-auth": "*", prisma: "*" } } });
+		const plan = (
+			await init(["--json", "--dry-run", "--db", "sqlite", "--adapter-tests"], { cwd: dir })
+		).json();
+		expect(plan.notes).toEqual([
+			expect.stringContaining("ORM adapters such as Prisma and Drizzle are refused at startup"),
+			"Found prisma: give Better Auth the database connection itself, not an ORM adapter, or Rolebook refuses to start.",
+			"Better Auth on SQLite runs on Bun: Rolebook shares its bun:sqlite Database.",
+		]);
+		expect(plan.devDependencies.at(-1)).toMatchObject({ name: "@rolebook/sharing-testkit" });
+		expect(plan.nextSteps).toContain(
+			"Scaffold a storage adapter contract test: npx --no rolebook sharing add <resource>",
+		);
+		expect(plan.nextSteps).toContain(
+			'Mount Better Auth at /api/auth/*: with Hono, app.on(["GET", "POST"], "/api/auth/*", (c) => auth.handler(c.req.raw)); with Express or Fastify, toNodeHandler(auth) from better-auth/node',
+		);
+	});
+
+	test("the database is never guessed from Prisma, and a missing choice names its flag", async () => {
+		const prisma = project({
+			"package.json": { dependencies: { "@prisma/client": "*", "@clerk/nextjs": "*" } },
+		});
+		const result = await init(["--mode", "sharing"], { cwd: prisma });
+		expect(result.code).toBe(2);
+		expect(result.stderr).toContain(
+			"Found @prisma/client, which works with PostgreSQL and SQLite, so the database is not guessed: choose --db postgres or --db sqlite",
+		);
+		const chosen = (
+			await init(["--mode", "sharing", "--db", "sqlite", "--json", "--dry-run"], {
+				cwd: prisma,
+			})
+		).json();
+		expect(chosen.choices.db).toEqual({ value: "sqlite", source: "flag" });
+		expect(chosen.choices.auth.value).toBe("clerk");
+		const both = project({ "package.json": { dependencies: { pg: "*", sqlite3: "*" } } });
+		expect((await init(["--mode", "sharing"], { cwd: both })).stderr).toContain(
+			"Found drivers for PostgreSQL and SQLite (pg, sqlite3)",
+		);
+		const none = project({ "package.json": {} });
+		expect((await init(["--mode", "sharing"], { cwd: none })).stderr).toContain(
+			"No database driver found",
+		);
+		expect((await init(["--mode", "sharing", "--db", "postgres"], { cwd: none })).stderr).toContain(
+			"No sign-in provider found: choose --auth better-auth, clerk, workos or custom",
+		);
+		const two = project({
+			"package.json": { dependencies: { "better-auth": "*", "@clerk/backend": "*" } },
+		});
+		expect((await init(["--db", "postgres"], { cwd: two })).stderr).toContain(
+			"Found more than one sign-in provider (better-auth, @clerk/backend)",
+		);
+	});
+
+	test("bad and contradictory flags are usage errors", async () => {
+		const dir = project({ "package.json": {} });
+		for (const [argv, message] of [
+			[["--db", "mysql"], "--db must be postgres or sqlite"],
+			[["--auth", "auth0"], "--auth must be better-auth, clerk, workos or custom"],
+			[["--mode", "full"], "--mode must be core or sharing"],
+			[["--package-manager", "deno"], "--package-manager must be bun, pnpm, npm or yarn"],
+			[["--react", "--no-react"], "--react and --no-react cannot be used together"],
+			[["--install", "--no-install"], "--install and --no-install cannot be used together"],
+		] as const) {
+			const result = await init(argv, { cwd: dir });
+			expect({ argv, code: result.code }).toEqual({ argv, code: 2 });
+			expect(result.stderr).toContain(message);
+		}
+	});
+
+	test("an existing file is a reported conflict and is never changed", async () => {
+		const dir = project({
+			"package.json": { dependencies: { "@workos-inc/node": "*", pg: "*" } },
+			"src/authz/context.ts": "// mine\n",
+		});
+		const result = await init(["--json", "--mode", "sharing", "--framework", "hono"], { cwd: dir });
+		expect(result.code).toBe(0);
+		const plan = result.json();
+		expect(plan.conflicts).toEqual(["src/authz/context.ts"]);
+		expect(plan.files).toContainEqual({ path: "src/authz/context.ts", status: "exists" });
+		expect(plan.files).toContainEqual({ path: "src/authz/identity.ts", status: "created" });
+		expect(readFileSync(join(dir, "src/authz/context.ts"), "utf8")).toBe("// mine\n");
+	});
+
+	test("--dry-run writes and installs nothing, and says what --install would run", async () => {
+		const dir = project({ "package.json": { dependencies: { next: "*", "@clerk/nextjs": "*" } } });
+		const result = await init(
+			["--dry-run", "--install", "--json", "--db", "postgres", "--package-manager", "pnpm"],
+			{ cwd: dir },
+		);
+		const plan = result.json();
+		expect(plan.install.status).toBe("would-run");
+		expect(plan.files.every((file: { status: string }) => file.status === "would-create")).toBe(
+			true,
+		);
+		expect(plan.files.map((file: { path: string }) => file.path)).toContain(
+			"app/api/sharing/[...rolebook]/route.ts",
+		);
+		expect(existsSync(join(dir, "lib"))).toBe(false);
+		expect(existsSync(join(dir, "app"))).toBe(false);
+		expect(result.ran).toEqual([]);
+		const text = await init(["--dry-run", "--install", "--db", "postgres"], { cwd: dir });
+		expect(text.stdout).toContain("Dry run: the install commands were not run.");
+		expect(text.stdout).toContain("Sign-in: clerk (detected from @clerk/nextjs)");
+		expect(text.stdout).toContain("Database: postgres\n");
+	});
+
+	test("--install runs exactly the planned commands in the project, then a re-run is a no-op", async () => {
+		const root = project({
+			"pnpm-lock.yaml": "",
+			"apps/web/package.json": { dependencies: { express: "*" } },
+		});
+		const dir = join(root, "apps/web");
+		const first = await init(["--install", "--json"], { cwd: dir });
+		expect(first.code).toBe(0);
+		expect(first.json().workspaceRoot).toBe(root);
+		expect(first.json().install.status).toBe("ran");
+		expect(first.ran).toEqual([
+			{ command: "pnpm", args: ["add", "@rolebook/core@^4.0.0"], cwd: dir, stdoutToStderr: true },
+			{
+				command: "pnpm",
+				args: ["add", "--save-dev", "@rolebook/cli@^0.1.0"],
+				cwd: dir,
+				stdoutToStderr: true,
+			},
+		]);
+		// What the package manager would have done.
+		writeFileSync(
+			join(dir, "package.json"),
+			JSON.stringify({
+				dependencies: { express: "*", "@rolebook/core": "^4.0.0" },
+				devDependencies: { "@rolebook/cli": "^0.1.0" },
+			}),
+		);
+		for (const name of ["@rolebook/core", "@rolebook/cli"]) {
+			mkdirSync(join(root, "node_modules", name), { recursive: true });
+			writeFileSync(join(root, "node_modules", name, "package.json"), JSON.stringify({ name }));
+		}
+		const again = await init(["--install", "--json"], { cwd: dir });
+		const plan = again.json();
+		expect(plan.install).toEqual({ status: "not-needed", commands: [] });
+		expect(plan.files.map((file: { status: string }) => file.status)).toEqual(["exists", "exists"]);
+		expect(plan.nextSteps[0]).toContain("Rename the resources");
+		expect(again.ran).toEqual([]);
+		const text = await init([], { cwd: dir });
+		expect(text.stdout).not.toContain("Install commands");
+		expect(text.stdout).toContain("@rolebook/core@^4.0.0  declared");
+	});
+
+	test("an interrupted install resumes: declared but missing packages are installed again", async () => {
+		const dir = project({
+			"package.json": {
+				dependencies: { "@rolebook/core": "^4.0.0" },
+				devDependencies: { "@rolebook/cli": "^0.1.0" },
+			},
+			"bun.lock": "",
+		});
+		const result = await init(["--install"], { cwd: dir });
+		expect(result.ran.map((exec) => [exec.command, ...exec.args])).toEqual([["bun", "install"]]);
+		expect(result.ran[0]?.stdoutToStderr).toBe(false);
+		expect(result.stdout).toContain("@rolebook/core@^4.0.0  declared, not installed");
+		expect(result.stdout).toContain("Installed the packages.");
+	});
+
+	test("a failed install is reported, exits 2, and keeps the files for a retry", async () => {
+		const dir = project({ "package.json": {} });
+		const result = await init(["--install", "--json"], { cwd: dir, status: 7 });
+		expect(result.code).toBe(2);
+		const plan = result.json();
+		expect(plan.install.status).toBe("failed");
+		expect(plan.install.error).toBe("npm install @rolebook/core@^4.0.0 exited with 7");
+		expect(result.ran).toHaveLength(1);
+		expect(existsSync(join(dir, "lib/authz/policy.ts"))).toBe(true);
+		const text = await init(["--install"], { cwd: dir, status: 1 });
+		expect(text.stdout).toContain(
+			"Install failed: npm install @rolebook/core@^4.0.0 exited with 1.",
+		);
+		const unavailable = await init(["--install"], { cwd: dir, exec: false });
+		expect(unavailable.code).toBe(2);
+		expect(unavailable.stderr).toContain("cannot run a package manager");
+	});
+
+	test("a partial scaffold is completed on the next run", async () => {
+		const dir = project({ "package.json": { dependencies: { "better-auth": "*", pg: "*" } } });
+		expect((await init(["--mode", "sharing"], { cwd: dir })).code).toBe(0);
+		rmSync(join(dir, "lib/authz/auth.ts"));
+		const again = (await init(["--mode", "sharing", "--json"], { cwd: dir })).json();
+		const created = again.files.filter((file: { status: string }) => file.status === "created");
+		expect(created).toEqual([{ path: "lib/authz/auth.ts", status: "created" }]);
+	});
+
+	test("two lockfiles: the plan notes the choice, and --install needs --package-manager", async () => {
+		const dir = project({ "package.json": {}, "yarn.lock": "", "package-lock.json": "" });
+		const plan = (await init(["--json", "--dry-run"], { cwd: dir })).json();
+		expect(plan.choices.packageManager).toEqual({ value: "yarn", source: "default" });
+		expect(plan.notes[0]).toBe(
+			"Found yarn.lock and package-lock.json; the commands use yarn. Pass --package-manager to choose.",
+		);
+		const refused = await init(["--install"], { cwd: dir });
+		expect(refused.code).toBe(2);
+		expect(refused.stderr).toContain("choose --package-manager yarn or npm");
+		const asked = await init(["--dry-run"], { cwd: dir, answers: ["", "npm"] });
+		expect(asked.questions[1]).toBe(
+			"Found yarn.lock and package-lock.json. Which package manager? (yarn, npm): ",
+		);
+		expect(asked.stdout).toContain("Package manager: npm (chosen)");
+	});
+});
+
+describe("init at a terminal", () => {
+	test("asks the mode, then what it cannot detect, then confirms the files and the install", async () => {
+		const dir = project({ "package.json": { dependencies: { "@prisma/client": "*", next: "*" } } });
+		const result = await init([], {
+			cwd: dir,
+			answers: ["sharing", "mysql", "SQLite", "workos", "", "y"],
+		});
+		expect(result.code).toBe(0);
+		expect(result.questions).toEqual([
+			"Set up Core only, or Core with resource sharing? (core, sharing) [core]: ",
+			"Found @prisma/client, which works with PostgreSQL and SQLite, so the database is not guessed. Which database? (postgres, sqlite): ",
+			"Found @prisma/client, which works with PostgreSQL and SQLite, so the database is not guessed. Which database? (postgres, sqlite): ",
+			"No sign-in provider found. Which sign-in? (better-auth, clerk, workos, custom): ",
+			"Write these files? [Y/n] ",
+			"Run the install commands now? [y/N] ",
+		]);
+		expect(result.stdout).toContain("Mode: sharing (chosen)");
+		expect(result.stdout).toContain("Database: sqlite (chosen)");
+		expect(result.stdout).toContain("Sign-in: workos (chosen)");
+		expect(result.stdout).toContain("lib/authz/identity.ts  would create");
+		expect(result.stdout).toContain("lib/authz/identity.ts  created");
+		expect(result.ran.map((exec) => exec.args[0])).toEqual(["install", "install"]);
+		expect(readFileSync(join(dir, "lib/authz/identity.ts"), "utf8")).toContain(
+			"createWorkOSSqliteIdentityProjectionKit",
+		);
+	});
+
+	test("declining writes nothing; declining the install only shows it", async () => {
+		const dir = project({ "package.json": {} });
+		const declined = await init([], { cwd: dir, answers: ["core", "n"] });
+		expect(declined.code).toBe(1);
+		expect(declined.stdout).toContain("Nothing was written.");
+		expect(existsSync(join(dir, "lib"))).toBe(false);
+		const shown = await init([], { cwd: dir, answers: ["", "yes", "no"] });
+		expect(shown.code).toBe(0);
+		expect(shown.ran).toEqual([]);
+		expect(shown.stdout).toContain("(or run init again with --install)");
+		// Everything exists now: no file question, only the install question, and the end of input is no.
+		const ended = await init(["--mode", "core"], { cwd: dir, answers: [] });
+		expect(ended.questions).toEqual(["Run the install commands now? [y/N] "]);
+		expect(ended.ran).toEqual([]);
+	});
+
+	test("the end of input, or three bad answers, stop with a usage error", async () => {
+		const dir = project({ "package.json": {} });
+		const ended = await init([], { cwd: dir, answers: [] });
+		expect(ended.code).toBe(2);
+		expect(ended.stderr).toContain("No answer for: Set up Core only");
+		const bad = await init(["--mode", "sharing", "--db", "postgres"], {
+			cwd: dir,
+			answers: ["okta", "auth0", "?"],
+		});
+		expect(bad.code).toBe(2);
+		expect(bad.questions).toHaveLength(3);
+	});
+
+	test("--yes and --json ask nothing: an undetectable choice is an error", async () => {
+		const dir = project({ "package.json": { dependencies: { "drizzle-orm": "*" } } });
+		for (const flag of ["--yes", "--json"]) {
+			const result = await init(["--mode", "sharing", flag], { cwd: dir, answers: ["postgres"] });
+			expect({ flag, code: result.code }).toEqual({ flag, code: 2 });
+			expect(result.questions).toEqual([]);
+			expect(result.stderr).toContain("Found drizzle-orm, which works with PostgreSQL and SQLite");
+		}
+		const yes = await init(["--yes", "--install"], { cwd: dir, answers: [] });
+		expect(yes.questions).toEqual([]);
+		expect(yes.ran).toHaveLength(2);
+	});
+});

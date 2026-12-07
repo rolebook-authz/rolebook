@@ -1,0 +1,2 @@
+# Never auto-load .env files: the example's secret comes from the process environment only.
+env = false

@@ -1,0 +1,7 @@
+env = false
+
+[test]
+# Measure this adapter's source. The projection contract also loads built SQL adapters.
+coverageThreshold = { lines = 1.0, functions = 1.0 }
+coverageSkipTestFiles = true
+coveragePathIgnorePatterns = ["**/dist/**", "../../.github/fixtures/**", "tests/**"]

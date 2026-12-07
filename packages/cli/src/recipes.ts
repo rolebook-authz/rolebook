@@ -1,0 +1,833 @@
+import { posix } from "node:path";
+import type { Framework } from "./project.js";
+import type { AuthProvider, Database, PackageManager } from "./stack.js";
+import { POLICY_TEMPLATE, templatesFor } from "./templates.js";
+
+/**
+ * Installer recipes over the existing @rolebook/* packages. A recipe is data: the packages to add
+ * and the files to write. Nothing here reads or writes the file system.
+ */
+
+export type Mode = "core" | "sharing";
+
+export interface RecipeChoices {
+	readonly mode: Mode;
+	readonly framework: Framework;
+	readonly packageManager: PackageManager;
+	/** Sharing only. */
+	readonly db?: Database;
+	readonly auth?: AuthProvider;
+	readonly react?: boolean;
+	readonly adapterTests?: boolean;
+}
+
+/** The version range each package is added with, so the plan is the same on every machine. */
+export const PACKAGE_RANGES: Readonly<Record<string, string>> = {
+	"@rolebook/core": "^4.0.0",
+	"@rolebook/cli": "^0.1.0",
+	"@rolebook/sharing": "^0.1.0",
+	"@rolebook/server": "^0.1.0",
+	"@rolebook/client": "^0.1.0",
+	"@rolebook/react": "^0.1.0",
+	"@rolebook/better-auth": "^0.1.0",
+	"@rolebook/sharing-clerk": "^0.1.0",
+	"@rolebook/sharing-workos": "^0.1.0",
+	"@rolebook/sharing-postgres": "^0.1.0",
+	"@rolebook/sharing-sqlite": "^0.1.0",
+	"@rolebook/sharing-testkit": "^0.1.0",
+	"better-auth": "~1.7.14",
+	"@clerk/backend": "^3.17.0",
+	"@workos-inc/node": "^12.4.2",
+	pg: "^8.23.0",
+	"@types/pg": "^8.23.1",
+	"@libsql/client": "^0.17.0",
+	nanostores: "^1.3.0",
+};
+
+export interface RecipePackages {
+	readonly dependencies: readonly string[];
+	readonly devDependencies: readonly string[];
+}
+
+/** SQLite under Bun uses bun:sqlite; everywhere else a local libSQL file. */
+function sqliteDriver(choices: RecipeChoices): "bun" | "libsql" {
+	return choices.packageManager === "bun" || choices.auth === "better-auth" ? "bun" : "libsql";
+}
+
+/** The packages a recipe needs, @rolebook/core first. */
+export function recipePackages(choices: RecipeChoices): RecipePackages {
+	const devDependencies = ["@rolebook/cli"];
+	if (choices.mode === "core") return { dependencies: ["@rolebook/core"], devDependencies };
+	const auth = choices.auth ?? "custom";
+	const dependencies = ["@rolebook/core", "@rolebook/sharing"];
+	if (auth === "better-auth") dependencies.push("@rolebook/better-auth", "better-auth");
+	else {
+		dependencies.push("@rolebook/server");
+		if (auth === "clerk") dependencies.push("@rolebook/sharing-clerk", "@clerk/backend");
+		if (auth === "workos") dependencies.push("@rolebook/sharing-workos", "@workos-inc/node");
+	}
+	if (choices.db === "sqlite") {
+		dependencies.push("@rolebook/sharing-sqlite");
+		if (sqliteDriver(choices) === "libsql") dependencies.push("@libsql/client");
+	} else {
+		dependencies.push("@rolebook/sharing-postgres", "pg");
+		devDependencies.push("@types/pg");
+	}
+	if (choices.react === true) {
+		dependencies.push("@rolebook/client", "@rolebook/react");
+		if (auth === "better-auth") dependencies.push("nanostores");
+	}
+	if (choices.adapterTests === true) devDependencies.push("@rolebook/sharing-testkit");
+	return { dependencies, devDependencies };
+}
+
+export interface ScaffoldFile {
+	/** Relative to the project directory, with forward slashes. */
+	readonly path: string;
+	readonly contents: string;
+}
+
+export interface Layout {
+	/** The authz directory, for example "src/authz". */
+	readonly authz: string;
+	/** The Next.js app directory, for example "src/app". */
+	readonly app: string;
+}
+
+/** Next.js resolves extensionless imports; Node ESM and tsc's nodenext need the .js suffix. */
+function importPath(framework: Framework, from: string, to: string): string {
+	let path = posix.relative(posix.dirname(from), to);
+	if (!path.startsWith(".")) path = `./${path}`;
+	return framework === "next" ? path : `${path}.js`;
+}
+
+const ENV_TEMPLATE = `/**
+ * A required server setting. A missing or empty value stops startup instead of running with a
+ * default: Rolebook fails closed. Keep these values in your secret store, never in client code.
+ */
+export function requiredEnv(name: string): string {
+	const value = process.env[name];
+	if (value === undefined || value === "") throw new Error(\`Set \${name}\`);
+	return value;
+}
+`;
+
+const RESOURCES_TEMPLATE = `/**
+ * The shareable resources, without storage, matching the roles in policy.ts. Rename them with the
+ * policy. sharing.ts adds the adapters on the server; browser code imports only this file's type.
+ */
+export const sharingResources = {
+	project: {
+		memberRoles: { editor: "project_editor", viewer: "project_viewer" },
+		ownershipRole: "project_owner",
+		actions: { read: "project:read", update: "project:update" },
+		management: {
+			members: "project:manage_members",
+			invitations: "project:manage_invitations",
+			ownership: "project:transfer_ownership",
+		},
+	},
+} as const;
+
+export type SharingResources = typeof sharingResources;
+`;
+
+const SERVER_ONLY = `// Server only: this file holds a database connection or a secret. Never import it from a client
+// component or any other code that is sent to the browser.`;
+
+function databaseTemplate(choices: RecipeChoices, imp: (to: string) => string): string {
+	if (choices.db !== "sqlite") {
+		return `${SERVER_ONLY}
+import { trustedResource } from "@rolebook/core";
+import { createPgExecutor, type PostgresResourceDescriptor } from "@rolebook/sharing-postgres";
+import pg from "pg";
+import { requiredEnv } from "${imp("env")}";
+
+export const pool = new pg.Pool({ connectionString: requiredEnv("DATABASE_URL") });
+
+// Strict listing needs this very executor object: pass it as it is, never a wrapper.
+export const executor = createPgExecutor(pool);
+
+// Your application's table for the "project" resource. Its tenant and id columns must be text.
+export const projectTable = {
+	resourceType: "project",
+	table: ["public", "project"],
+	tenantColumn: "workspace_id",
+	idColumn: "id",
+	resourceVersionColumn: "version",
+	sharingTablePrefix: "project",
+	resourceFromRow: (row) =>
+		trustedResource({ type: "project", id: String(row.id) }, [
+			{ type: "workspace", id: String(row.workspace_id) },
+		]),
+} as const satisfies PostgresResourceDescriptor;
+`;
+	}
+	const descriptor = `// Your application's table for the "project" resource.
+export const projectTable = {
+	resourceType: "project",
+	table: "project",
+	tenantColumn: "workspace_id",
+	idColumn: "id",
+	resourceVersionColumn: "version",
+	sharingTablePrefix: "project",
+	resourceFromRow: (row) =>
+		trustedResource({ type: "project", id: String(row.id) }, [
+			{ type: "workspace", id: String(row.workspace_id) },
+		]),
+} as const satisfies SqliteResourceDescriptor;
+`;
+	if (choices.auth === "better-auth") {
+		return `${SERVER_ONLY}
+import { Database } from "bun:sqlite";
+import { trustedResource } from "@rolebook/core";
+import type { SqliteResourceDescriptor } from "@rolebook/sharing-sqlite";
+import { requiredEnv } from "${imp("env")}";
+
+// Better Auth and Rolebook share this one database file. It must be an absolute, canonical path to
+// an existing file; Rolebook opens its own worker connections to the same file and checks these
+// settings, it never changes them.
+export const database = new Database(requiredEnv("SQLITE_PATH"));
+database.exec("PRAGMA journal_mode = WAL");
+database.exec("PRAGMA foreign_keys = ON");
+database.exec("PRAGMA synchronous = FULL");
+database.exec("PRAGMA busy_timeout = 0");
+
+${descriptor}`;
+	}
+	if (sqliteDriver(choices) === "bun") {
+		return `${SERVER_ONLY}
+import { Database } from "bun:sqlite";
+import { trustedResource } from "@rolebook/core";
+import type { SqliteResourceDescriptor } from "@rolebook/sharing-sqlite";
+import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
+import { requiredEnv } from "${imp("env")}";
+
+export const executor = createBunSqliteExecutor(() => new Database(requiredEnv("SQLITE_PATH")));
+await executor.query("PRAGMA journal_mode = WAL");
+
+${descriptor}`;
+	}
+	return `${SERVER_ONLY}
+import { createClient } from "@libsql/client";
+import { trustedResource } from "@rolebook/core";
+import type { SqliteResourceDescriptor } from "@rolebook/sharing-sqlite";
+import { createLibsqlExecutor } from "@rolebook/sharing-sqlite/libsql";
+import { requiredEnv } from "${imp("env")}";
+
+// A local database file only, for example file:/srv/app/data/app.db.
+export const executor = createLibsqlExecutor(createClient({ url: requiredEnv("SQLITE_URL") }));
+await executor.query("PRAGMA journal_mode = WAL");
+
+${descriptor}`;
+}
+
+const PROVIDER_NAMES = { clerk: "Clerk", workos: "WorkOS" } as const;
+
+function identityTemplate(
+	provider: "clerk" | "workos",
+	db: Database,
+	imp: (to: string) => string,
+): string {
+	const name = PROVIDER_NAMES[provider];
+	const factory = `create${name}${db === "sqlite" ? "Sqlite" : "Postgres"}IdentityProjectionKit`;
+	const roles =
+		provider === "clerk"
+			? `{ "org:admin": "workspace_member", "org:member": "workspace_member" }`
+			: `{ admin: "workspace_member", member: "workspace_member" }`;
+	const readRole =
+		provider === "clerk"
+			? `typeof data.role === "string" ? data.role : undefined`
+			: `typeof data.role === "object" && data.role !== null && "slug" in data.role && typeof data.role.slug === "string"
+			? data.role.slug
+			: undefined`;
+	const secret = provider === "clerk" ? "CLERK_WEBHOOK_SECRET" : "WORKOS_WEBHOOK_SECRET";
+	return `${SERVER_ONLY}
+import { ${factory} } from "@rolebook/sharing-${provider}/${db}";
+import { executor } from "${imp("database")}";
+import { requiredEnv } from "${imp("env")}";
+
+/**
+ * Explicit role mapping. A ${name} organization role grants only the Rolebook role listed here, at
+ * the organization's workspace. An unlisted role, and membership alone, grant nothing.
+ */
+const ROLE_MAP: Readonly<Record<string, string>> = ${roles};
+
+/**
+ * A local projection of ${name} users and organization memberships, kept current by verified
+ * webhooks. Sharing reads identity only from this projection, inside its own transactions, so a
+ * removed member cannot race a sharing change. Revocation lags by the webhook delivery time.
+ */
+export const identity = ${factory}({
+	executor,
+	webhookSecret: requiredEnv("${secret}"),
+	mapMembership: ({ tenantId, id, data }) => {
+		const role = ${readRole};
+		const mapped = role !== undefined && Object.hasOwn(ROLE_MAP, role) ? ROLE_MAP[role] : undefined;
+		return {
+			assignments:
+				mapped === undefined
+					? []
+					: [
+							{
+								subject: { type: "user", id },
+								role: mapped,
+								scope: { resource: { type: "workspace", id: tenantId }, appliesTo: "self" },
+							},
+						],
+		};
+	},
+});
+
+/** Serve this on the ${name} webhook endpoint. The signature is checked over the raw bytes. */
+export async function handleIdentityWebhook(request: Request): Promise<Response> {
+	const body = new Uint8Array(await request.arrayBuffer());
+	try {
+		await identity.handleWebhook({ body, headers: request.headers });
+	} catch {
+		// A rejected delivery is retried by ${name}. Nothing about it is echoed back.
+		return new Response(null, { status: 400 });
+	}
+	return new Response(null, { status: 204 });
+}
+`;
+}
+
+const EXPECTED_SCOPE = `/**
+ * A client that names the scope it expects must name this session's: a stale tab never acts as
+ * another user or in another tenant. These headers can only narrow, never choose, the scope.
+ */
+function matchesExpectedScope(request: Request, context: TenantContext): TenantContext | undefined {
+	const tenant = request.headers.get("x-rolebook-tenant");
+	const actor = request.headers.get("x-rolebook-actor");
+	if (tenant !== null && tenant !== context.tenantId) return undefined;
+	if (actor !== null && actor !== context.actor.id) return undefined;
+	return context;
+}
+`;
+
+const CONTEXT_DOC = `/**
+ * The tenant and actor of a Sharing request, from the verified session only: never from the body,
+ * the query string or a header the browser controls. undefined answers 401. This must not read the
+ * request body: the handler reads it afterwards.
+ */`;
+
+function contextTemplate(choices: RecipeChoices, imp: (to: string) => string): string {
+	if (choices.auth === "clerk") {
+		const publishable =
+			choices.framework === "next" ? "NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY" : "CLERK_PUBLISHABLE_KEY";
+		return `${SERVER_ONLY}
+import { createClerkClient } from "@clerk/backend";
+import type { TenantContext } from "@rolebook/sharing";
+import { requiredEnv } from "${imp("env")}";
+
+const clerk = createClerkClient({
+	secretKey: requiredEnv("CLERK_SECRET_KEY"),
+	publishableKey: requiredEnv("${publishable}"),
+});
+
+// The origins your app is served from, comma-separated. Clerk refuses tokens minted for others.
+const authorizedParties = requiredEnv("CLERK_AUTHORIZED_PARTIES").split(",");
+
+${CONTEXT_DOC}
+export async function getContext(request: Request): Promise<TenantContext | undefined> {
+	const state = await clerk.authenticateRequest(request, { authorizedParties });
+	if (!state.isAuthenticated) return undefined;
+	const { userId, orgId } = state.toAuth();
+	// No active organization means no tenant: nothing is shared outside one.
+	if (!userId || !orgId) return undefined;
+	return matchesExpectedScope(request, { tenantId: orgId, actor: { type: "user", id: userId } });
+}
+
+${EXPECTED_SCOPE}`;
+	}
+	if (choices.auth === "workos") {
+		return `${SERVER_ONLY}
+import { WorkOS } from "@workos-inc/node";
+import type { TenantContext } from "@rolebook/sharing";
+import { requiredEnv } from "${imp("env")}";
+
+const workos = new WorkOS(requiredEnv("WORKOS_API_KEY"), {
+	clientId: requiredEnv("WORKOS_CLIENT_ID"),
+});
+const cookiePassword = requiredEnv("WORKOS_COOKIE_PASSWORD");
+
+// The cookie your AuthKit sign-in stores the sealed session in.
+const SESSION_COOKIE = "wos-session";
+
+${CONTEXT_DOC}
+export async function getContext(request: Request): Promise<TenantContext | undefined> {
+	const sessionData = readCookie(request.headers.get("cookie"), SESSION_COOKIE);
+	if (sessionData === undefined) return undefined;
+	const session = workos.userManagement.loadSealedSession({ sessionData, cookiePassword });
+	const result = await session.authenticate();
+	// No active organization means no tenant: nothing is shared outside one.
+	if (!result.authenticated || !result.organizationId) return undefined;
+	return matchesExpectedScope(request, {
+		tenantId: result.organizationId,
+		actor: { type: "user", id: result.user.id },
+	});
+}
+
+function readCookie(header: string | null, name: string): string | undefined {
+	for (const part of (header ?? "").split(";")) {
+		const [key, ...value] = part.trim().split("=");
+		if (key === name && value.length > 0) return decodeURIComponent(value.join("="));
+	}
+	return undefined;
+}
+
+${EXPECTED_SCOPE}`;
+	}
+	return `import type { TenantContext } from "@rolebook/sharing";
+
+${CONTEXT_DOC}
+export async function getContext(request: Request): Promise<TenantContext | undefined> {
+	// Verify the request's session with your sign-in system, then return its user and the tenant
+	// that session acts in, for example:
+	//   return { tenantId: session.organizationId, actor: { type: "user", id: session.userId } };
+	// Until this is filled in, every request answers 401.
+	void request;
+	return undefined;
+}
+`;
+}
+
+function customIdentityBlock(db: Database): string {
+	const fence =
+		db === "sqlite"
+			? `createSqliteMembershipEligibilityFence({
+	table: "workspace_member",
+	tenantColumn: "workspace_id",
+	subjectIdColumn: "user_id",
+})`
+			: `createPostgresMembershipEligibilityFence({
+	table: ["public", "workspace_member"],
+	tenantColumn: "workspace_id",
+	subjectIdColumn: "user_id",
+})`;
+	return `/**
+ * Your identity source: who is a current member of a tenant. Until it is filled in, nobody is
+ * eligible and every sharing call is refused. Membership alone grants nothing: return workspace
+ * assignments only for roles you map explicitly.
+ */
+const identitySource: TenantIdentityAdapter = {
+	async resolvePrincipal({ tenantId, subject }) {
+		return {
+			eligible: false,
+			subject,
+			tenantScope: { type: "workspace", id: tenantId },
+			assignments: [],
+		};
+	},
+	// Accept an invitation only for an eligible member it was issued to. Email-bound invitations
+	// also need a database-local recipient fence; until you add one, nothing matches.
+	async matchesInvitationRecipient() {
+		return false;
+	},
+};
+
+/** Locks the member row inside each sharing transaction, so a removal cannot race a change. */
+const lockEligibleSubjects = ${fence};
+`;
+}
+
+function sharingTemplate(choices: RecipeChoices, imp: (to: string) => string): string {
+	const db = choices.db ?? "postgres";
+	if (choices.auth === "better-auth") {
+		const storage =
+			db === "sqlite"
+				? `{ dialect: "sqlite", database }`
+				: `{ dialect: "postgres", pool, executor }`;
+		const from = db === "sqlite" ? "database, projectTable" : "executor, pool, projectTable";
+		return `${SERVER_ONLY}
+import { createBetterAuthSharing } from "@rolebook/better-auth";
+import { createHmacInvitationTokens } from "@rolebook/sharing";
+import { ${from} } from "${imp("database")}";
+import { requiredEnv } from "${imp("env")}";
+import { policy } from "${imp("policy")}";
+import { sharingResources } from "${imp("resources")}";
+
+/**
+ * The Sharing kit Better Auth serves. Built before betterAuth(); building it runs no SQL. The
+ * actor and tenant always come from Better Auth's session and its active organization.
+ * Generate both keys once (generateInvitationTokenKey(), generateListingCursorKey()) and keep them
+ * as secrets.
+ */
+export const kit = await createBetterAuthSharing({
+	storage: ${storage},
+	definition: { policy, resources: sharingResources },
+	descriptors: { project: projectTable },
+	invitationTokens: createHmacInvitationTokens(requiredEnv("ROLEBOOK_INVITATION_KEY")),
+	listingCursorKey: requiredEnv("ROLEBOOK_LISTING_CURSOR_KEY"),
+});
+`;
+	}
+	const options = db === "sqlite" ? "SqliteSharingStackOptions" : "PostgresSharingStackOptions";
+	const adapter = db === "sqlite" ? "sharing-sqlite" : "sharing-postgres";
+	const custom = choices.auth !== "clerk" && choices.auth !== "workos";
+	const fenceImport =
+		db === "sqlite"
+			? "createSqliteMembershipEligibilityFence"
+			: "createPostgresMembershipEligibilityFence";
+	const imports = custom
+		? `import { createHmacInvitationTokens, type TenantIdentityAdapter } from "@rolebook/sharing";
+import { ${fenceImport}, type ${options} } from "@rolebook/${adapter}";`
+		: `import { createHmacInvitationTokens } from "@rolebook/sharing";
+import type { ${options} } from "@rolebook/${adapter}";`;
+	return `${SERVER_ONLY}
+${imports}
+import { executor, projectTable } from "${imp("database")}";
+import { requiredEnv } from "${imp("env")}";
+${custom ? "" : `import { identity } from "${imp("identity")}";\n`}import { policy } from "${imp("policy")}";
+import { sharingResources } from "${imp("resources")}";
+
+${custom ? `${customIdentityBlock(db)}\n` : ""}/**
+ * One options object for the stack and its migrations (migrate.ts). Generate both keys once
+ * (generateInvitationTokenKey(), generateListingCursorKey()) and keep them as secrets.
+ */
+export const sharingOptions = {
+	storage: { executor },
+	definition: { policy, resources: sharingResources },
+	descriptors: { project: projectTable },
+	identity: ${custom ? "{ source: identitySource, fences: { lockEligibleSubjects } }" : "identity"},
+	invitationTokens: createHmacInvitationTokens(requiredEnv("ROLEBOOK_INVITATION_KEY")),
+	listingCursorKey: requiredEnv("ROLEBOOK_LISTING_CURSOR_KEY"),${
+		custom
+			? ""
+			: `
+	// The ${PROVIDER_NAMES[choices.auth as "clerk" | "workos"]} projection supplies the evidence strict listing needs.
+	features: { listing: true },
+	requireCapabilities: ["listing"],`
+	}
+} satisfies ${options};
+`;
+}
+
+function migrateTemplate(choices: RecipeChoices, imp: (to: string) => string): string {
+	const db = choices.db ?? "postgres";
+	const header = `// Run once per deploy, as its own step, never at startup or on a request. With --print it
+// prints the SQL for review and changes nothing. Create your own resource tables first.`;
+	if (choices.auth === "better-auth") {
+		return `${SERVER_ONLY}
+${header}
+import { getRolebookMigrations } from "@rolebook/better-auth";
+import { auth } from "${imp("auth")}";
+
+const plan = getRolebookMigrations(auth);
+if (process.argv.includes("--print")) console.log(plan.compile());
+else {
+	// Better Auth's own tables first, then the Rolebook tables.
+	await (await auth.$context).runMigrations();
+	await plan.apply();
+}
+`;
+	}
+	const planner =
+		db === "sqlite" ? "planSqliteSharingStackMigrations" : "planPostgresSharingStackMigrations";
+	const adapter = db === "sqlite" ? "sharing-sqlite" : "sharing-postgres";
+	const provider = choices.auth === "clerk" || choices.auth === "workos";
+	return `${SERVER_ONLY}
+${header}
+import { ${planner} } from "@rolebook/${adapter}";
+${provider ? `import { identity } from "${imp("identity")}";\n` : ""}import { sharingOptions } from "${imp("sharing-options")}";
+
+const plan = ${planner}(sharingOptions);
+if (process.argv.includes("--print")) {
+${provider ? "\tconsole.log(identity.migrations.compile());\n" : ""}	console.log(plan.compile());
+} else {
+${provider ? "\tawait identity.migrations.apply();\n" : ""}	await plan.apply();
+}
+`;
+}
+
+function authTemplate(choices: RecipeChoices, imp: (to: string) => string): string {
+	const database = choices.db === "sqlite" ? "database" : "pool";
+	return `${SERVER_ONLY}
+import { rolebook } from "@rolebook/better-auth";
+import { betterAuth } from "better-auth";
+import { organization } from "better-auth/plugins";
+import { ${database} } from "${imp("database")}";
+import { kit } from "${imp("sharing")}";
+
+/**
+ * Rolebook needs Better Auth's organization plugin, server-side sessions, and Better Auth's own
+ * database connection (this very ${database === "pool" ? "pg Pool" : "bun:sqlite Database"}). ORM adapters such as Prisma or Drizzle are
+ * refused at startup. Already call betterAuth() elsewhere? Add organization() and rolebook(kit)
+ * to that call and its database, and delete this file.
+ */
+export const auth = betterAuth({
+	database: ${database},
+	emailAndPassword: { enabled: true },
+	plugins: [organization(), rolebook(kit)],
+});
+`;
+}
+
+const AUTH_CLIENT_TEMPLATE = `import { rolebookClient } from "@rolebook/better-auth/client";
+import { createAuthClient } from "better-auth/client";
+import { organizationClient } from "better-auth/client/plugins";
+
+// Browser-safe: no server SDK, database driver or secret. Already create an auth client? Add
+// organizationClient() and rolebookClient() to its plugins and delete this file.
+export const authClient = createAuthClient({
+	plugins: [organizationClient(), rolebookClient()],
+});
+`;
+
+const CLIENT_BOUNDARY = `// A client component. It imports only browser packages (@rolebook/client, @rolebook/react) and
+// types; database drivers, server SDKs and secrets stay in the server files beside it. The server
+// still authorizes every call: what this renders is a hint, never a permission.`;
+
+const ACTIONS = `{
+	members: "manage_members",
+	invitations: "manage_invitations",
+	ownership: "transfer_ownership",
+}`;
+
+function providerTemplate(choices: RecipeChoices, imp: (to: string) => string): string {
+	if (choices.auth === "better-auth") {
+		return `"use client";
+
+${CLIENT_BOUNDARY}
+import { RolebookSharingProvider } from "@rolebook/better-auth/react";
+import type { ReactNode } from "react";
+import { authClient } from "${imp("auth-client")}";
+
+/** Reads the actor and organization from Better Auth's session, and follows it across tabs. */
+export function RolebookProvider({ children }: { readonly children: ReactNode }) {
+	return (
+		<RolebookSharingProvider authClient={authClient} actions={${ACTIONS.replaceAll("\n", "\n\t\t")}}>
+			{children}
+		</RolebookSharingProvider>
+	);
+}
+`;
+	}
+	return `"use client";
+
+${CLIENT_BOUNDARY}
+import { createSharingClient } from "@rolebook/client";
+import { SharingProvider } from "@rolebook/react";
+import type { ReactNode } from "react";
+
+const client = createSharingClient({ baseUrl: "/api/sharing" });
+
+/**
+ * Labels for the signed-in session, passed down from a server component that read the same
+ * verified session as getContext. Keep them equal to the session the client sends: they key the
+ * caches, they are never sent.
+ */
+export interface RolebookScope {
+	readonly actor: string;
+	readonly tenant: string;
+	/** The deployed policy version, so cached answers never outlive a policy change. */
+	readonly policy: string;
+}
+
+export function RolebookProvider({
+	scope,
+	children,
+}: {
+	readonly scope: RolebookScope;
+	readonly children: ReactNode;
+}) {
+	return (
+		<SharingProvider client={client} scope={scope} actions={${ACTIONS.replaceAll("\n", "\n\t\t")}}>
+			{children}
+		</SharingProvider>
+	);
+}
+`;
+}
+
+function nodeRouteTemplate(choices: RecipeChoices, imp: (to: string) => string): string {
+	const mount = {
+		express: `// Express: mount it before any body parser, so the raw body reaches the handler unread:
+//   app.all("/api/sharing/*splat", (request, response) => void serveSharing(request, response));`,
+		fastify: `// Fastify: register it in its own plugin whose content-type parser leaves the body unread:
+//   app.register(async (scope) => {
+//     scope.removeAllContentTypeParsers();
+//     scope.addContentTypeParser("*", (_request, _payload, done) => done(null));
+//     scope.all("/api/sharing/*", (request, reply) => {
+//       reply.hijack();
+//       return serveSharing(request.raw, reply.raw);
+//     });
+//   });`,
+		node: `// node:http: http.createServer((request, response) => void serveSharing(request, response));`,
+	}[choices.framework as "express" | "fastify" | "node"];
+	return `${SERVER_ONLY}
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { createSharingHandler } from "@rolebook/server";
+import { getContext } from "${imp("context")}";
+import { requiredEnv } from "${imp("env")}";
+import { sharing } from "${imp("sharing")}";
+
+export const sharingHandler = createSharingHandler({ basePath: "/api/sharing", sharing, getContext });
+
+// Your public origin, for example https://app.example.com. Requests are built against it rather
+// than the Host header, so the same-origin CSRF check compares with the origin you serve.
+const PUBLIC_ORIGIN = requiredEnv("PUBLIC_ORIGIN");
+
+${mount}
+export async function serveSharing(request: IncomingMessage, response: ServerResponse): Promise<void> {
+	const headers = new Headers();
+	for (const [name, value] of Object.entries(request.headers)) {
+		for (const item of Array.isArray(value) ? value : value === undefined ? [] : [value])
+			headers.append(name, item);
+	}
+	const method = request.method ?? "GET";
+	const body = method === "GET" || method === "HEAD" ? undefined : await readBody(request);
+	if (body === null) {
+		response.writeHead(413, { "content-type": "application/json" });
+		response.end(TOO_LARGE);
+		return;
+	}
+	const answer = await sharingHandler(
+		new Request(new URL(request.url ?? "/", PUBLIC_ORIGIN), {
+			method,
+			headers,
+			...(body === undefined ? {} : { body }),
+		}),
+	);
+	response.writeHead(answer.status, Object.fromEntries(answer.headers));
+	response.end(Buffer.from(await answer.arrayBuffer()));
+}
+
+// The handler's own default limit. A longer body is refused before it is held in memory.
+const MAX_BODY_BYTES = 65_536;
+const TOO_LARGE = JSON.stringify({
+	error: { code: "PAYLOAD_TOO_LARGE", message: "Payload too large" },
+});
+
+async function readBody(request: IncomingMessage) {
+	const chunks: Buffer[] = [];
+	let size = 0;
+	for await (const chunk of request as AsyncIterable<Buffer>) {
+		size += chunk.length;
+		if (size > MAX_BODY_BYTES) return null;
+		chunks.push(chunk);
+	}
+	const body = new Uint8Array(size);
+	let offset = 0;
+	for (const chunk of chunks) {
+		body.set(chunk, offset);
+		offset += chunk.length;
+	}
+	return body;
+}
+`;
+}
+
+function honoRouteTemplate(imp: (to: string) => string): string {
+	return `${SERVER_ONLY}
+import { createSharingHonoHandler } from "@rolebook/server/hono";
+import { getContext } from "${imp("context")}";
+import { sharing } from "${imp("sharing")}";
+
+// Mount it with app.all("/api/sharing/*", sharingRoute).
+export const sharingRoute = createSharingHonoHandler({
+	basePath: "/api/sharing",
+	sharing,
+	getContext: (context) => getContext(context.req.raw),
+});
+`;
+}
+
+function nextSharingRoute(imp: (to: string) => string): string {
+	return `import { createSharingRouteHandlers } from "@rolebook/server/next";
+import { getContext } from "${imp("context")}";
+import { sharing } from "${imp("sharing")}";
+
+// The Sharing HTTP API at /api/sharing/v1/<operation>. Server only: route handlers never reach the browser.
+export const { POST, OPTIONS } = createSharingRouteHandlers({
+	basePath: "/api/sharing",
+	sharing,
+	getContext,
+});
+`;
+}
+
+function nextWebhookRoute(provider: "clerk" | "workos", imp: (to: string) => string): string {
+	return `import { handleIdentityWebhook } from "${imp("identity")}";
+
+// Point the ${PROVIDER_NAMES[provider]} webhook for users and organization memberships at this route.
+export const POST = handleIdentityWebhook;
+`;
+}
+
+function nextAuthRoute(imp: (to: string) => string): string {
+	return `import { toNextJsHandler } from "better-auth/next-js";
+import { auth } from "${imp("auth")}";
+
+// Better Auth, with the Rolebook endpoints under /api/auth/rolebook/.
+export const { GET, POST } = toNextJsHandler(auth);
+`;
+}
+
+/** The files a recipe writes, relative to the project directory. */
+export function recipeFiles(choices: RecipeChoices, layout: Layout): ScaffoldFile[] {
+	if (choices.mode === "core") {
+		return templatesFor(choices.framework).map((template) => ({
+			path: posix.join(layout.authz, template.name),
+			contents: template.contents,
+		}));
+	}
+	const files: ScaffoldFile[] = [];
+	const add = (path: string, build: (imp: (to: string) => string) => string) => {
+		const imp = (to: string) => importPath(choices.framework, path, posix.join(layout.authz, to));
+		files.push({ path, contents: build(imp) });
+	};
+	const inAuthz = (name: string) => posix.join(layout.authz, name);
+	const auth = choices.auth ?? "custom";
+	const db = choices.db ?? "postgres";
+	add(inAuthz("policy.ts"), () => POLICY_TEMPLATE);
+	add(inAuthz("resources.ts"), () => RESOURCES_TEMPLATE);
+	add(inAuthz("env.ts"), () => ENV_TEMPLATE);
+	add(inAuthz("database.ts"), (imp) => databaseTemplate(choices, imp));
+	if (auth === "clerk" || auth === "workos")
+		add(inAuthz("identity.ts"), (imp) => identityTemplate(auth, db, imp));
+	if (auth === "better-auth") {
+		add(inAuthz("sharing.ts"), (imp) => sharingTemplate(choices, imp));
+		add(inAuthz("auth.ts"), (imp) => authTemplate(choices, imp));
+		add(inAuthz("migrate.ts"), (imp) => migrateTemplate(choices, imp));
+		if (choices.react === true) {
+			add(inAuthz("auth-client.ts"), () => AUTH_CLIENT_TEMPLATE);
+			add(inAuthz("rolebook-provider.tsx"), (imp) => providerTemplate(choices, imp));
+		}
+		if (choices.framework === "next")
+			add(posix.join(layout.app, "api/auth/[...all]/route.ts"), nextAuthRoute);
+		return files;
+	}
+	// The options live apart from the stack, so migrate.ts can plan without building it.
+	add(inAuthz("sharing-options.ts"), (imp) => sharingTemplate(choices, imp));
+	add(inAuthz("sharing.ts"), (imp) => stackTemplate(choices, imp));
+	add(inAuthz("context.ts"), (imp) => contextTemplate(choices, imp));
+	add(inAuthz("migrate.ts"), (imp) => migrateTemplate(choices, imp));
+	if (choices.framework === "hono") add(inAuthz("sharing-route.ts"), honoRouteTemplate);
+	else if (choices.framework !== "next")
+		add(inAuthz("sharing-route.ts"), (imp) => nodeRouteTemplate(choices, imp));
+	if (choices.react === true)
+		add(inAuthz("rolebook-provider.tsx"), (imp) => providerTemplate(choices, imp));
+	if (choices.framework === "next") {
+		add(posix.join(layout.app, "api/sharing/[...rolebook]/route.ts"), nextSharingRoute);
+		if (auth === "clerk" || auth === "workos")
+			add(posix.join(layout.app, `api/webhooks/${auth}/route.ts`), (imp) =>
+				nextWebhookRoute(auth, imp),
+			);
+	}
+	return files;
+}
+
+function stackTemplate(choices: RecipeChoices, imp: (to: string) => string): string {
+	const stack = choices.db === "sqlite" ? "createSqliteSharingStack" : "createPostgresSharingStack";
+	const adapter = choices.db === "sqlite" ? "sharing-sqlite" : "sharing-postgres";
+	return `${SERVER_ONLY}
+import { ${stack} } from "@rolebook/${adapter}";
+import { sharingOptions } from "${imp("sharing-options")}";
+
+// Building the stack checks its bindings and refuses to start when a required one is missing.
+export const stack = await ${stack}(sharingOptions);
+export const sharing = stack.sharing;
+`;
+}

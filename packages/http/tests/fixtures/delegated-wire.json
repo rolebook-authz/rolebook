@@ -1,0 +1,257 @@
+{
+	"check": {
+		"request": {
+			"dispatch": {
+				"grantId": "g",
+				"representedSubject": {
+					"type": "user",
+					"id": "alice"
+				},
+				"audience": "app"
+			},
+			"resource": {
+				"type": "doc",
+				"id": "d"
+			},
+			"permission": "doc:read"
+		},
+		"responses": [
+			{
+				"code": "ALLOWED"
+			},
+			{
+				"code": "REFUSED"
+			},
+			{
+				"code": "UNAVAILABLE"
+			}
+		]
+	},
+	"issueRoot": {
+		"request": {
+			"delegate": {
+				"type": "user",
+				"id": "alice"
+			},
+			"audience": "app",
+			"bounds": {
+				"operations": [
+					{
+						"profile": "check",
+						"permission": "doc:read",
+						"fields": {
+							"resourceWide": true,
+							"exact": []
+						}
+					}
+				],
+				"modes": ["check"],
+				"anchors": [
+					{
+						"resource": {
+							"type": "doc",
+							"id": "d"
+						},
+						"incarnationId": "i",
+						"appliesTo": "self"
+					}
+				],
+				"notBefore": 0,
+				"expiresAt": 9999
+			},
+			"maxOnwardHops": 1,
+			"idempotencyKey": "k"
+		},
+		"responses": [
+			{
+				"ok": true,
+				"code": "APPLIED",
+				"grantId": "g"
+			},
+			{
+				"ok": true,
+				"code": "ALREADY_APPLIED",
+				"grantId": "g"
+			},
+			{
+				"ok": false,
+				"code": "CONFLICT"
+			}
+		]
+	},
+	"issueChild": {
+		"request": {
+			"parentGrantId": "g",
+			"delegate": {
+				"type": "user",
+				"id": "alice"
+			},
+			"bounds": {
+				"operations": [
+					{
+						"profile": "check",
+						"permission": "doc:read",
+						"fields": {
+							"resourceWide": true,
+							"exact": []
+						}
+					}
+				],
+				"modes": ["check"],
+				"anchors": [
+					{
+						"resource": {
+							"type": "doc",
+							"id": "d"
+						},
+						"incarnationId": "i",
+						"appliesTo": "self"
+					}
+				],
+				"notBefore": 0,
+				"expiresAt": 9999
+			},
+			"idempotencyKey": "k"
+		},
+		"responses": [
+			{
+				"ok": true,
+				"code": "APPLIED",
+				"grantId": "g"
+			},
+			{
+				"ok": true,
+				"code": "ALREADY_APPLIED",
+				"grantId": "g"
+			},
+			{
+				"ok": false,
+				"code": "CONFLICT"
+			}
+		]
+	},
+	"narrow": {
+		"request": {
+			"grantId": "g",
+			"bounds": {
+				"operations": [
+					{
+						"profile": "check",
+						"permission": "doc:read",
+						"fields": {
+							"resourceWide": true,
+							"exact": []
+						}
+					}
+				],
+				"modes": ["check"],
+				"anchors": [
+					{
+						"resource": {
+							"type": "doc",
+							"id": "d"
+						},
+						"incarnationId": "i",
+						"appliesTo": "self"
+					}
+				],
+				"notBefore": 0,
+				"expiresAt": 9999
+			},
+			"expectedRevision": 1
+		},
+		"responses": [
+			{
+				"ok": true,
+				"code": "APPLIED",
+				"grantId": "g"
+			},
+			{
+				"ok": false,
+				"code": "CONFLICT"
+			}
+		]
+	},
+	"revoke": {
+		"request": {
+			"grantId": "g"
+		},
+		"responses": [
+			{
+				"ok": true,
+				"code": "APPLIED",
+				"grantId": "g"
+			},
+			{
+				"ok": true,
+				"code": "APPLIED",
+				"grantId": "g"
+			}
+		]
+	},
+	"listGrants": {
+		"request": {
+			"role": "issuer",
+			"limit": 200,
+			"cursor": "page"
+		},
+		"responses": [
+			{
+				"ok": true,
+				"grants": [
+					{
+						"id": "g",
+						"delegate": {
+							"type": "user",
+							"id": "alice"
+						},
+						"issuer": {
+							"type": "user",
+							"id": "alice"
+						},
+						"representedSubject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"status": "active",
+						"expiresAt": 9999,
+						"revision": 1
+					}
+				],
+				"nextCursor": "next"
+			},
+			{
+				"ok": true,
+				"grants": []
+			}
+		]
+	},
+	"resolveOutcome": {
+		"request": {
+			"attemptHandle": "token",
+			"intent": {
+				"doc": "d"
+			}
+		},
+		"responses": [
+			{
+				"status": "receipt",
+				"receipt": {
+					"id": "r"
+				}
+			},
+			{
+				"status": "void"
+			},
+			{
+				"status": "conflict"
+			},
+			{
+				"status": "unknown"
+			},
+			{
+				"status": "unavailable"
+			}
+		]
+	}
+}

@@ -1,0 +1,10 @@
+{
+	"extends": "./tsconfig.json",
+	"compilerOptions": {
+		"noEmit": true,
+		"rootDir": "../..",
+		"types": ["bun-types", "node"]
+	},
+	"include": ["src/**/*.ts", "runner/**/*.ts", "prototypes/**/*.ts", "tests/**/*.ts"],
+	"exclude": ["dist"]
+}

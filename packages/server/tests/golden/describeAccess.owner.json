@@ -1,0 +1,66 @@
+{
+	"ok": true,
+	"code": "DESCRIBED",
+	"access": {
+		"resource": {
+			"type": "project",
+			"id": "project_1"
+		},
+		"sharingRevision": "2",
+		"owner": {
+			"subject": {
+				"type": "user",
+				"id": "owner"
+			},
+			"createdAt": "2025-01-01T00:00:00.000Z",
+			"createdBy": {
+				"type": "user",
+				"id": "owner"
+			}
+		},
+		"members": [
+			{
+				"subject": {
+					"type": "user",
+					"id": "editor"
+				},
+				"role": "editor",
+				"createdAt": "2025-01-01T00:00:00.000Z",
+				"createdBy": {
+					"type": "user",
+					"id": "owner"
+				},
+				"expiresAt": "2025-02-01T00:00:00.000Z"
+			},
+			{
+				"subject": {
+					"type": "user",
+					"id": "viewer"
+				},
+				"role": "viewer",
+				"createdAt": "2025-01-01T00:00:00.000Z",
+				"createdBy": {
+					"type": "user",
+					"id": "owner"
+				}
+			}
+		],
+		"invitations": [
+			{
+				"id": "id_1",
+				"recipient": {
+					"type": "email",
+					"email": "invitee@example.test"
+				},
+				"role": "viewer",
+				"expiresAt": "2025-01-08T00:00:00.000Z",
+				"membershipExpiresAt": "2025-03-01T00:00:00.000Z",
+				"createdAt": "2025-01-01T00:00:00.000Z",
+				"createdBy": {
+					"type": "user",
+					"id": "owner"
+				}
+			}
+		]
+	}
+}

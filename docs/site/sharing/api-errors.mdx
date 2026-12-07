@@ -1,0 +1,317 @@
+---
+title: "Errors API"
+description: "Every error class and error code @rolebook/sharing throws or returns."
+---
+
+`import { ... } from "@rolebook/sharing"`. The error classes and codes the module throws or returns.
+Signatures are checked against the package's built declarations. The [API index](/docs/sharing/api)
+lists every page of the reference.
+
+## Errors
+
+### `AccessibleListingError`
+
+```ts api="@rolebook/sharing"
+class AccessibleListingError extends RangeError {
+  readonly code: AccessibleListingErrorCode;
+  constructor(code: AccessibleListingErrorCode, message: string);
+}
+```
+
+Thrown by `listAccessible()` and `listAccess()` for a request they cannot answer completely. A
+`RangeError` with a stable `code`; `listAccess()` has no action, so never `UNKNOWN_ACTION`.
+
+### `AccessibleListingErrorCode`
+
+```ts api="@rolebook/sharing"
+type AccessibleListingErrorCode =
+  | "INVALID_LIMIT"
+  | "UNKNOWN_RESOURCE_TYPE"
+  | "UNKNOWN_ACTION"
+  | "TOO_MANY_ASSIGNMENTS";
+```
+
+### `InvalidCursorError`
+
+```ts api="@rolebook/sharing"
+class InvalidCursorError extends RangeError {
+  readonly code: "INVALID_CURSOR";
+  constructor(message?: string);
+}
+```
+
+Thrown for a listing or audit cursor that does not open, and by adapters for a malformed raw
+cursor. A `RangeError` with `code: "INVALID_CURSOR"`; adapters may subclass it.
+
+### `AccessListingUnavailableError`
+
+```ts api="@rolebook/sharing"
+class AccessListingUnavailableError extends Error {
+  readonly code: "ACCESS_LISTING_UNAVAILABLE";
+  readonly reason: AccessListingUnavailableReason;
+  constructor(reason?: AccessListingUnavailableReason);
+}
+```
+
+Thrown by `listAccessible()` and `listAccess()` when no consistent page could be read in at most three
+attempts. No page, partial page, or weaker page is returned. `reason` is non-sensitive and can be branched on
+like `code`; the message names only the reason. The constructor's default reason is `changed`. See
+[when no consistent page can be read](/docs/sharing/listing#when-no-consistent-page-can-be-read).
+
+### `AccessListingUnavailableReason`
+
+```ts api="@rolebook/sharing"
+type AccessListingUnavailableReason =
+  | "capability_missing"
+  | "identity_evidence_missing"
+  | "policy_evidence_missing"
+  | "unrepresentable_identity"
+  | "expiry_crossed"
+  | "session_expired"
+  | "snapshot_unavailable"
+  | "changed";
+```
+
+Why a listing was unavailable. It names a cause only, never a tenant, subject, resource ID, attribute,
+revision, or expiry value. `capability_missing`, `identity_evidence_missing`, and `policy_evidence_missing` end
+the call at once; the others are retried within the call's three attempts.
+
+### `InvalidCandidatePageError`
+
+```ts api="@rolebook/sharing"
+class InvalidCandidatePageError extends TypeError {
+  readonly code: "INVALID_CANDIDATE_PAGE";
+  constructor(message: string);
+}
+```
+
+Thrown when an adapter violates its output contract (malformed page, events, or cursor). A
+`TypeError` with `code: "INVALID_CANDIDATE_PAGE"`: fix the adapter, do not retry.
+
+### `AuditHistoryError`
+
+```ts api="@rolebook/sharing"
+class AuditHistoryError extends RangeError {
+  readonly code: AuditHistoryErrorCode;
+  constructor(code: AuditHistoryErrorCode, message: string);
+}
+```
+
+Thrown by `auditHistory()` for an invalid limit or an unknown resource type. A `RangeError`.
+
+### `AuditHistoryErrorCode`
+
+```ts api="@rolebook/sharing"
+type AuditHistoryErrorCode = "INVALID_LIMIT" | "UNKNOWN_RESOURCE_TYPE";
+```
+
+### `RetentionError`
+
+```ts api="@rolebook/sharing"
+class RetentionError extends RangeError {
+  readonly code: RetentionErrorCode;
+  constructor(code: RetentionErrorCode, message: string);
+}
+```
+
+Thrown by `pruneSettledRecords()` for a request it will not run, before any delete. A `RangeError`.
+
+### `RetentionErrorCode`
+
+```ts api="@rolebook/sharing"
+type RetentionErrorCode =
+  | "INVALID_INPUT"
+  | "INVALID_SCOPE"
+  | "INVALID_LIMIT"
+  | "INVALID_RETENTION"
+  | "RETENTION_TOO_SHORT";
+```
+
+### `RetentionSchemaError`
+
+```ts api="@rolebook/sharing"
+class RetentionSchemaError extends Error {
+  readonly code: "SCHEMA_NOT_UPGRADED";
+  constructor(message: string);
+}
+```
+
+Thrown by `pruneSettledRecords()` when the database is not ready to prune (missing
+`created_at`, its index, or on PostgreSQL its default). `code: "SCHEMA_NOT_UPGRADED"`. Run the adapter's
+migrations.
+
+### `PolicyStoreError`
+
+```ts api="@rolebook/sharing"
+class PolicyStoreError extends Error {
+  readonly code: PolicyStoreErrorCode;
+  constructor(code: PolicyStoreErrorCode, message?: string);
+}
+```
+
+Thrown while constructing a versioned sharing instance; no instance is returned.
+
+### `PolicyStoreErrorCode`
+
+```ts api="@rolebook/sharing"
+type PolicyStoreErrorCode =
+  | "INVALID_OPTIONS"
+  | "ADAPTER_NOT_FENCED"
+  | "SEED_INVALID"
+  | "NO_ACTIVE_POLICY"
+  | "ACTIVE_VERSION_INVALID";
+```
+
+### `PolicyUnavailableError`
+
+```ts api="@rolebook/sharing"
+class PolicyUnavailableError extends Error {
+  readonly code: "POLICY_UNAVAILABLE";
+  readonly reason: PolicyUnavailableReason;
+  constructor(
+    reason: PolicyUnavailableReason,
+    message?: PolicyUnavailableReason,
+    options?: {
+      readonly cause?: unknown;
+    },
+  );
+}
+```
+
+The active policy or a tenant's custom roles cannot be used. `execute()` maps it to
+`POLICY_UNAVAILABLE` and `explain()` to `INSPECTION_UNAVAILABLE`; the other tenant reads, `refresh()`,
+`policies.*` and `customRoles.*` reject with it, and the listings reject with it for a sticky
+or per-tenant failure (other policy state they cannot use inside their page snapshot is
+`AccessListingUnavailableError`). Some reasons are sticky until a new instance
+is constructed. The error that caused it, such as a store rejection, is kept as `cause`.
+
+### `PolicyUnavailableReason`
+
+```ts api="@rolebook/sharing"
+type PolicyUnavailableReason =
+  | "STORE_UNREACHABLE"
+  | "STALE"
+  | "INTERNAL_ERROR"
+  | "CLOCK_FAULT"
+  | "POINTER_INVALID"
+  | "POINTER_REGRESSED"
+  | "POINTER_DIGEST_MISMATCH"
+  | "VERSION_INVALID"
+  | "REVISION_REGRESSED"
+  | "TENANT_ROLES_INVALID";
+```
+
+`INTERNAL_ERROR` reports a failure that did not come from a store call, such as a fault while
+building a tenant's runtime. It is never served from the last good state: it fails closed at once,
+and it is not sticky, so the next operation loads again. A store that stays unreachable past
+`maxStalenessMs` reports `STORE_UNREACHABLE`. `STALE` means the instance knows the state it would
+decide under is superseded (a tenant's custom roles invalidated there by a `define` or `remove` that
+applied or an `execute` result `TENANT_ROLES_CHANGED`, or the active generation reported as no longer
+active by a publish `GENERATION_CONFLICT`, a custom-role generation conflict or
+`POLICY_GENERATION_CHANGED`) and every reload the operation ran, at most three, was overtaken by a
+further report there; it is not sticky.
+
+### `PolicyAdministrationError`
+
+```ts api="@rolebook/sharing"
+class PolicyAdministrationError extends RangeError {
+  readonly code: PolicyAdministrationErrorCode;
+  constructor(code: PolicyAdministrationErrorCode, message: string);
+}
+```
+
+A policy-administration request refused before any read or write. A `RangeError`.
+
+### `PolicyAdministrationErrorCode`
+
+```ts api="@rolebook/sharing"
+type PolicyAdministrationErrorCode =
+  | "INVALID_LIMIT"
+  | "INVALID_CURSOR"
+  | "INVALID_DIGEST"
+  | "INVALID_TENANT"
+  | "INVALID_AUDIT_EVENT";
+```
+
+### `isPolicyStoreRowError`
+
+```ts api="@rolebook/sharing"
+function isPolicyStoreRowError(error: unknown): boolean;
+```
+
+Whether an error is a first-party store's `PolicyStoreRowError` (a row that does not decode),
+recognized by its `name` so this package needs no database import.
+
+### `HierarchyUnavailableError`
+
+```ts api="@rolebook/sharing"
+class HierarchyUnavailableError extends Error {
+  readonly reason: HierarchyUnavailableReason;
+  readonly code: "HIERARCHY_UNAVAILABLE";
+  constructor(reason: HierarchyUnavailableReason, options?: {
+    readonly cause?: unknown;
+  });
+}
+```
+
+A closed, tenant-level hierarchy refusal with an exact `reason`. `execute`, `authorize`, `permissions` and strict listing pages rethrow it unchanged: it is never turned into a result, an ordinary denial or a retry. Over HTTP it is a 503 `HIERARCHY_UNAVAILABLE` with an allowlisted `reason`.
+
+### `HierarchyUnavailableReason`
+
+```ts api="@rolebook/sharing"
+type HierarchyUnavailableReason = "not_enrolled" | "enrolled" | "building" | "quarantined" | "epoch_mismatch" | "lifecycle_mismatch" | "protocol_floor" | "corrupt" | "barrier_missing" | "profile_unbound" | "profile_mismatch" | "budget_exhausted" | "policy_incompatible" | "unsupported_isolation" | "serialization_conflict" | "policy_identity_unresolved" | "policy_profile_mismatch" | "identity_unavailable" | "graph_quarantined" | "graph_corrupt" | "principal_cap" | "registry_unavailable" | "lineage_invalid" | "budget";
+```
+
+Why a tenant's hierarchy is unavailable. [Inherited reads](/docs/sharing/inheritance) and the hierarchy control facade raise these, and storage adapters bound to a hierarchy control profile raise them too (for example `profile_unbound` before resource migrations are rerun). `not_enrolled` also answers a flat read of an opted-in type whose application-supplied ancestors include a recursive type.
+
+Nested-team lineage and the group-graph command facades raise the graph reasons. `graph_quarantined` means the group-graph admission is quarantined, which is separate from hierarchy `quarantined`. `graph_corrupt` means stored graph evidence is inconsistent. `principal_cap` means a resolution would pass 64 groups; it refuses the resolution and does not quarantine the graph. `registry_unavailable` means a group endpoint or its incarnation cannot be confirmed. `lineage_invalid` means lineage evidence failed validation. `budget` means a graph allocator or repair batch cannot continue, and is separate from hierarchy `budget_exhausted`.
+
+### `isHierarchyUnavailableError`
+
+```ts api="@rolebook/sharing"
+function isHierarchyUnavailableError(error: unknown): error is HierarchyUnavailableError;
+```
+
+Narrows an unknown thrown value to `HierarchyUnavailableError`.
+
+### `DelegationUnavailableError`
+
+```ts api="@rolebook/sharing"
+class DelegationUnavailableError extends Error {
+  readonly reason: DelegationUnavailableReason;
+  readonly code: "DELEGATION_UNAVAILABLE";
+  constructor(reason: DelegationUnavailableReason);
+}
+```
+
+A closed refusal when delegable-scope evidence cannot be decided from complete, bounded evidence. `execute` answers it as the `DELEGATION_UNAVAILABLE` result.
+
+### `DelegationUnavailableReason`
+
+```ts api="@rolebook/sharing"
+type DelegationUnavailableReason = "evidence_incomplete" | "assignment_cap" | "unknown_role" | "evidence_pending";
+```
+
+Why delegable-scope evidence was unavailable.
+
+### `InheritedScopeUnsupportedError`
+
+```ts api="@rolebook/sharing"
+class InheritedScopeUnsupportedError extends Error {
+  readonly resourceType: string;
+  readonly code: "INHERITED_SCOPE_UNSUPPORTED";
+  constructor(resourceType: string);
+}
+```
+
+Authority at an inherited scope that this path does not support. The protected-content prefix and hierarchy commands such as ownership transfer throw it before any effect. The protected write adapter does not: an inheriting enrolled type is classified and authorized through the locked inherited read. `execute` answers the error as the `INHERITED_SCOPE_UNSUPPORTED` result.
+
+### `AdapterContractError`
+
+```ts api="@rolebook/sharing"
+class AdapterContractError extends Error {
+  constructor();
+}
+```
+
+Thrown when a storage adapter answers a rejection reason outside its closed contract. Such a reason used to become `OWNER_TRANSFER_REQUIRED`.

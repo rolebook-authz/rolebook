@@ -1,0 +1,2 @@
+# Never auto-load .env files into skills scripts or tests; pass variables through the environment.
+env = false

@@ -1,0 +1,1060 @@
+---
+title: "@rolebook/http"
+description: "The wire contract of the sharing HTTP API: operations, codecs, schemas, and OpenAPI."
+---
+
+`@rolebook/http` defines the [HTTP API](/docs/http-api)'s contract once, for the server and the client: the
+operation names, which body keys each copies, the request decoder, the result serializers, the client's encode
+and revive helpers, the JSON schemas, and an OpenAPI 3.1 document. You rarely import it directly; use
+[`@rolebook/server`](/docs/http-api/server) and [`@rolebook/client`](/docs/http-api/client).
+
+The OpenAPI document ships as `@rolebook/http/openapi.json` (title "Rolebook Sharing API", paths
+`/v1/sharing.authorize` through `/v1/sharing.explain`) and is also produced by `openApiDocument()`.
+
+`import { ... } from "@rolebook/http"`. Signatures are checked against the built declarations.
+
+## Operations
+
+### `SHARING_OPERATIONS`
+
+```ts api="@rolebook/http"
+const SHARING_OPERATIONS: readonly [
+  "sharing.authorize",
+  "sharing.permissions",
+  "sharing.describeAccess",
+  "sharing.listAccessible",
+  "sharing.auditHistory",
+  "sharing.execute",
+  "sharing.explain",
+  "sharing.executeIfUnchanged",
+  "sharing.describeInheritedAccess",
+  "sharing.delegated.check",
+  "sharing.delegated.issueRoot",
+  "sharing.delegated.issueChild",
+  "sharing.delegated.narrow",
+  "sharing.delegated.revoke",
+  "sharing.delegated.listGrants",
+  "sharing.delegated.resolveOutcome"
+];
+```
+
+The nine operation names, in order. `sharing.explain` is the privileged inspection; see
+[Inspection](#inspection). `sharing.executeIfUnchanged` was appended later, so every earlier
+operation keeps its position; see [Conditional commands](#conditional-commands).
+
+### `SharingOperation`
+
+```ts api="@rolebook/http"
+type SharingOperation = (typeof SHARING_OPERATIONS)[number];
+```
+
+### `isSharingOperation`
+
+```ts api="@rolebook/http"
+function isSharingOperation(value: string): value is SharingOperation;
+```
+
+Whether a string names an operation.
+
+### `SharingCommandOperation`
+
+```ts api="@rolebook/http"
+type SharingCommandOperation = Extract<
+  SharingOperation,
+  "sharing.execute" | "sharing.executeIfUnchanged"
+>;
+```
+
+### `isCommandOperation`
+
+```ts api="@rolebook/http"
+function isCommandOperation(operation: SharingOperation): operation is SharingCommandOperation;
+```
+
+Whether an operation applies a command: `sharing.execute` or `sharing.executeIfUnchanged`.
+
+### Conditional commands
+
+`sharing.executeIfUnchanged` takes `{ command, expectedSharingRevision }`. The command applies only
+while the resource's sharing revision is still `expectedSharingRevision`, checked in the same commit
+as the write; otherwise the 200 result is `SHARING_REVISION_CHANGED` and nothing changes. A retry
+whose idempotency key already committed answers `ALREADY_APPLIED` even though its own write moved
+the revision. Authorization and tenancy are decided first and answer exactly as for the
+unconditional command, so a refused caller learns nothing about the revision.
+
+It is a separate operation, not a command field, because an older server ignores unknown command
+fields and would apply the command unconditionally. A server without the operation answers 404
+`UNKNOWN_OPERATION` and applies nothing. A newer server refuses the same way when its sharing
+runtime cannot honour the precondition: `@rolebook/server` and the Better Auth plugin run the
+operation only on a tenant that declares
+[`conditionalExecution`](/docs/sharing/api-setup#tenantsharing), and for any other tenant (a hand-built
+or wrapped tenant without the flag, or one from an older `@rolebook/sharing`) answer 404
+`UNKNOWN_OPERATION`, with the same body as an unknown operation, without calling it. That check
+comes after authentication and the body checks below. A client cannot tell the two 404s apart, and
+needs not to: in both, nothing was applied. For the same reason, `sharing.execute`
+refuses `expectedSharingRevision` inside its command or beside it with 400 `INVALID_REQUEST`, and `sharing.executeIfUnchanged`
+refuses a body without one, or with one inside the command.
+
+### `OPERATION_KEYS`
+
+```ts api="@rolebook/http"
+const OPERATION_KEYS: Readonly<Record<SharingOperation, readonly string[]>>;
+```
+
+The body keys copied for each operation; others are dropped. For `sharing.explain` the server
+refuses any other key with the fixed 400 instead of dropping it.
+
+### `DEFAULT_MAX_BODY_BYTES`
+
+```ts api="@rolebook/http"
+const DEFAULT_MAX_BODY_BYTES = 65536;
+```
+
+The default request body limit: 64 KiB.
+
+## Server codecs
+
+### `decodeRequestBody`
+
+```ts api="@rolebook/http"
+function decodeRequestBody(operation: SharingOperation, body: unknown): DecodeResult;
+```
+
+Decodes a parsed JSON body for an operation: refuses a non-object with an issue, copies only the
+operation's keys, and for `sharing.execute` and `sharing.executeIfUnchanged` revives the command's
+dates. Frozen.
+
+### `DecodeResult`
+
+```ts api="@rolebook/http"
+type DecodeResult =
+  | {
+      readonly ok: true;
+      readonly input: Readonly<Record<string, unknown>>;
+    }
+  | {
+      readonly ok: false;
+      readonly issues: readonly WireIssue[];
+    };
+```
+
+### `reviveCommandDates`
+
+```ts api="@rolebook/http"
+function reviveCommandDates(command: unknown): unknown;
+```
+
+Revives `expiresAt` and `membershipExpiresAt` when they are RFC 3339 strings; every other value is kept as it arrived.
+
+### `serializeResult`
+
+```ts api="@rolebook/http"
+function serializeResult(
+  operation: SharingOperation,
+  result: unknown,
+  input: Readonly<Record<string, unknown>>,
+): unknown;
+```
+
+Serializes an in-process result to its wire shape for an operation. For `sharing.explain` it copies
+the result exactly as plain JSON data (strings, finite numbers, booleans, null, dense arrays, and
+plain objects of own enumerable data properties) and throws a `TypeError` for anything else; it
+never drops or renames a key, so the `ExplainResult` schema decides what may be sent.
+
+## Client codecs
+
+### `encodeRequestBody`
+
+```ts api="@rolebook/http"
+function encodeRequestBody(operation: SharingOperation, input: unknown): string;
+```
+
+The JSON text of a request body: `{ command }` for `sharing.execute`; for
+`sharing.executeIfUnchanged` the input is the command with its `expectedSharingRevision`, sent as
+`{ command, expectedSharingRevision }`; the input itself otherwise, with dates as ISO strings.
+
+### `toWireJson`
+
+```ts api="@rolebook/http"
+function toWireJson(value: unknown): unknown;
+```
+
+A deep copy for JSON: `Date` to `toISOString()` (an invalid date to `"Invalid Date"`), arrays and plain objects recursed.
+
+### `reviveResult`
+
+```ts api="@rolebook/http"
+function reviveResult(operation: SharingOperation, json: unknown): unknown;
+```
+
+Revives the timestamps of a wire result into `Date`s for the operations that carry them. Throws `TypeError` for an invalid date.
+
+### `parseRfc3339`
+
+```ts api="@rolebook/http"
+function parseRfc3339(value: string): Date | undefined;
+```
+
+A `Date` when the string is RFC 3339 (`Z` or an offset, up to millisecond precision) and parses, otherwise `undefined`.
+
+## Schemas and OpenAPI
+
+### `openApiDocument`
+
+```ts api="@rolebook/http"
+function openApiDocument(): Record<string, unknown>;
+```
+
+Builds the OpenAPI 3.1 document: one path per operation, with the 200 result and every error response.
+Every path except `sharing.explain` documents the 503 `HIERARCHY_UNAVAILABLE` response, with its
+allowlisted `reason`; the `sharing.listAccessible` path also documents its 503
+`ACCESS_LISTING_UNAVAILABLE` response. The same 503 also covers `POLICY_UNAVAILABLE`, an ordinary error
+with no `reason`. `sharing.explain` keeps its own [inspection](#inspection) responses.
+
+### `SCHEMAS`
+
+```ts api="@rolebook/http" summary
+const SCHEMAS: { readonly [name: string]: object };
+```
+
+The JSON schemas the OpenAPI document references, as one constant object whose literal type is too large to
+print here. Its keys: `Ref`, `DateTime`, `IdempotencyKey`, `InvitationRecipient`, one schema per command
+(`GrantRoleCommand` through `RevokeInvitationCommand`) and `Command`, the request schemas
+(`AuthorizeRequest`, `ResourceRequest`, `ListAccessibleRequest`, `AuditHistoryRequest`, `ExecuteRequest`), and
+the result schemas (`Denied`, `AuthorizeResult`, `PermissionsResult`, `Ownership`, `AccessMember`,
+`PendingInvitation`, `DescribeAccessResult`, `ListAccessibleResult`, `AuditEvent`, `AuditHistoryResult`,
+`ExecuteResult`, `Error`), and the [inspection](#inspection) schemas (`ExplainRequest`, `ExplainResult`,
+`InspectionEnvelope`, `InspectionDecision`, `InspectionTraceEntry`, `InspectionRuleCondition`,
+`InspectionConditionResult`, `InspectionConditionNode`, and the fixed failure bodies
+`ExplainInvalidRequest`, `ExplainNotFoundOrDenied`, `ExplainRateLimited`, `ExplainUnavailable`).
+
+### `SharingSchemaName`
+
+```ts api="@rolebook/http"
+type SharingSchemaName = keyof typeof SCHEMAS;
+```
+
+The name of one schema in [`SCHEMAS`](#schemas).
+
+### `REQUEST_SCHEMA_NAMES`
+
+```ts api="@rolebook/http"
+const REQUEST_SCHEMA_NAMES: Readonly<{
+  readonly "sharing.delegated.check": "DelegatedCheckRequest";
+  readonly "sharing.delegated.issueRoot": "DelegatedIssueRootRequest";
+  readonly "sharing.delegated.issueChild": "DelegatedIssueChildRequest";
+  readonly "sharing.delegated.narrow": "DelegatedNarrowRequest";
+  readonly "sharing.delegated.revoke": "DelegatedRevokeRequest";
+  readonly "sharing.delegated.listGrants": "DelegatedListGrantsRequest";
+  readonly "sharing.delegated.resolveOutcome": "DelegatedResolveOutcomeRequest";
+  readonly "sharing.authorize": "AuthorizeRequest";
+  readonly "sharing.permissions": "ResourceRequest";
+  readonly "sharing.describeInheritedAccess": "ResourceRequest";
+  readonly "sharing.describeAccess": "ResourceRequest";
+  readonly "sharing.listAccessible": "ListAccessibleRequest";
+  readonly "sharing.auditHistory": "AuditHistoryRequest";
+  readonly "sharing.execute": "ExecuteRequest";
+  readonly "sharing.executeIfUnchanged": "ExecuteIfUnchangedRequest";
+  readonly "sharing.explain": "ExplainRequest";
+}>;
+```
+
+The request schema of each operation, as named in the OpenAPI document.
+
+### `RESULT_SCHEMA_NAMES`
+
+```ts api="@rolebook/http"
+const RESULT_SCHEMA_NAMES: Readonly<{
+  readonly "sharing.delegated.check": "DelegatedCheckResult";
+  readonly "sharing.delegated.issueRoot": "GrantWriteResult";
+  readonly "sharing.delegated.issueChild": "GrantWriteResult";
+  readonly "sharing.delegated.narrow": "GrantWriteResult";
+  readonly "sharing.delegated.revoke": "GrantWriteResult";
+  readonly "sharing.delegated.listGrants": "GrantListResult";
+  readonly "sharing.delegated.resolveOutcome": "AttemptResult";
+  readonly "sharing.authorize": "AuthorizeResult";
+  readonly "sharing.permissions": "PermissionsResult";
+  readonly "sharing.describeInheritedAccess": "DescribeInheritedAccessResult";
+  readonly "sharing.describeAccess": "DescribeAccessResult";
+  readonly "sharing.listAccessible": "ListAccessibleResult";
+  readonly "sharing.auditHistory": "AuditHistoryResult";
+  readonly "sharing.execute": "ExecuteResult";
+  readonly "sharing.executeIfUnchanged": "ExecuteResult";
+  readonly "sharing.explain": "ExplainResult";
+}>;
+```
+
+The HTTP 200 result schema of each operation, as named in the OpenAPI document.
+
+### `matchesSchema`
+
+```ts api="@rolebook/http"
+function matchesSchema(name: SharingSchemaName, value: unknown): boolean;
+```
+
+True when `value`, already parsed from JSON, matches the named schema of the wire contract. It is
+strict in the same way as the Python, Go and Rust SDKs: a wrong type, a missing required field, a
+value out of range, an impossible date, an unpaired surrogate, or a key the schema does not declare
+all fail. String lengths are counted in UTF-16 code units, as on the server.
+
+### `isValidResult`
+
+```ts api="@rolebook/http"
+function isValidResult(operation: SharingOperation, value: unknown): boolean;
+```
+
+True when `value` is a valid HTTP 200 result for `operation`. `@rolebook/client` calls this before
+it returns any result.
+
+### `parseStrictJson`
+
+```ts api="@rolebook/http"
+function parseStrictJson(text: string):
+  | { readonly ok: true; readonly value: unknown }
+  | { readonly ok: false };
+```
+
+Parses a response body as JSON with the native SDKs' rules: valid JSON, no duplicate object keys,
+and nesting of at most 64 levels. Returns `{ ok: false }` and does not throw.
+
+## Inspection
+
+`POST {basePath}/v1/sharing.explain` carries [`TenantSharing.explain`](/docs/sharing/inspection), the
+privileged current-state inspection. It is off unless the server's sharing instance has an
+`inspection` configuration. The body is exactly the library input, `{ resource, action, subject?,
+field? }`; tenant and actor come only from the server session. The ordinary checks come first and are
+unchanged (401, 403, 405, 415). The body may be at most 8 KiB: a longer one is the ordinary 413
+`PAYLOAD_TOO_LARGE`, and one that is not UTF-8 or JSON is the ordinary 400. Every other outcome is a
+fixed response:
+
+| Status | Body |
+| --- | --- |
+| 200 | `{ "ok": true, "code": "EXPLAINED", "explanation": { ... } }`, the library's success exactly |
+| 400 | `{ "error": { "code": "INVALID_REQUEST", "message": "Invalid request" } }` |
+| 404 | `{ "error": { "code": "NOT_FOUND_OR_DENIED", "message": "Not found or denied" } }` |
+| 429 | `{ "error": { "code": "RATE_LIMITED", "message": "Rate limited" } }` |
+| 503 | `{ "error": { "code": "INSPECTION_UNAVAILABLE", "message": "Inspection unavailable" } }` |
+
+The 400 covers an unknown body key (such as `tenantId`, `actor`, or `context`), a body that is not an
+object, and the library's `INVALID_REQUEST`. A disabled server, a missing or hidden resource, a denied
+inspector, and an unavailable target are one byte-identical 404, headers included. Every response of
+the operation has `Cache-Control: no-store` and a JSON content type.
+
+### `HttpInspectionResult`
+
+```ts api="@rolebook/http"
+type HttpInspectionResult =
+  | {
+      readonly ok: true;
+      readonly code: "EXPLAINED";
+      readonly explanation: InspectionEnvelope;
+    }
+  | {
+      readonly ok: false;
+      readonly code: "INVALID_REQUEST" | "NOT_FOUND_OR_DENIED" | "RATE_LIMITED" | "INSPECTION_UNAVAILABLE";
+    };
+```
+
+What `sharing.explain` answers over HTTP, narrowed from the library's
+[`InspectionResult`](/docs/sharing/api-commands#inspectionresult): the explanation, or `{ ok: false, code }` for one
+of the four fixed failures. The library's `INSPECTION_DISABLED` and `TARGET_UNAVAILABLE` never cross the
+wire. [`@rolebook/client`](/docs/http-api/client#inspection) and the Python, Go, and Rust SDKs return it.
+
+## Tenant administration
+
+### `TENANT_ADMIN_OPERATIONS`
+
+```ts api="@rolebook/http"
+const TENANT_ADMIN_OPERATIONS: readonly [
+  "governance.listRequests",
+  "governance.approve",
+  "governance.reject",
+  "governance.cancel",
+  "governance.apply",
+  "guardrails.approvals.list",
+  "guardrails.approvals.approve",
+  "guardrails.approvals.reject",
+  "guardrails.approvals.cancel",
+  "access.forPerson",
+  "access.explain"
+];
+```
+
+The closed table of operations the tenant-admin router serves: governance request review,
+guardrails approval review, a person's access, and inspection. Policy, custom-role and
+guardrails-activation operations are never part of it.
+
+### `TenantAdminOperation`
+
+```ts api="@rolebook/http"
+type TenantAdminOperation = (typeof TENANT_ADMIN_OPERATIONS)[number];
+```
+
+One operation of `TENANT_ADMIN_OPERATIONS`.
+
+### `isTenantAdminOperation`
+
+```ts api="@rolebook/http"
+function isTenantAdminOperation(value: string): value is TenantAdminOperation;
+```
+
+True exactly when the value is one of `TENANT_ADMIN_OPERATIONS`.
+
+### `TENANT_ADMIN_OPERATION_KEYS`
+
+```ts api="@rolebook/http"
+const TENANT_ADMIN_OPERATION_KEYS: Readonly<Record<TenantAdminOperation, readonly string[]>>;
+```
+
+The body keys each tenant-admin operation accepts. Any other key is refused.
+
+### `TENANT_ADMIN_REFUSED_PREFIXES`
+
+```ts api="@rolebook/http"
+const TENANT_ADMIN_REFUSED_PREFIXES: readonly [
+  "policies.",
+  "customRoles.",
+  "guardrails.activate"
+];
+```
+
+Operation prefixes the tenant-admin router never serves: `policies.`, `customRoles.` and
+`guardrails.activate`. These stay operator-only.
+
+
+## Wire types
+
+### `WireSharingDecision`
+
+```ts api="@rolebook/http"
+type WireSharingDecision =
+  | {
+      readonly allowed: true;
+      readonly code: "ALLOWED";
+    }
+  | {
+      readonly allowed: false;
+      readonly code: "NOT_FOUND_OR_DENIED" | "FORBIDDEN";
+    };
+```
+
+`sharing.authorize`'s result: `{ allowed, code }`, without the Rolebook decision.
+
+### `WireResourcePermissionsResult`
+
+```ts api="@rolebook/http"
+type WireResourcePermissionsResult<TAction extends string = string, TType extends string = string> =
+  | {
+      readonly ok: true;
+      readonly code: "EVALUATED";
+      readonly permissions: WireResourcePermissions<TAction, TType>;
+    }
+  | {
+      readonly ok: false;
+      readonly code: "NOT_FOUND_OR_DENIED";
+    };
+```
+
+`sharing.permissions`' result.
+
+### `WireResourcePermissions`
+
+```ts api="@rolebook/http"
+interface WireResourcePermissions<TAction extends string = string, TType extends string = string> {
+  readonly resource: ResourceKey<TType>;
+  readonly sharingRevision: string;
+  readonly allowed: Readonly<Record<TAction, boolean>>;
+  readonly decisions: Readonly<Record<TAction, WireDecision>>;
+}
+```
+
+Every action decided: `allowed` booleans and `decisions` reduced to `{ allowed }`.
+
+### `WireDecision`
+
+```ts api="@rolebook/http"
+interface WireDecision {
+  readonly allowed: boolean;
+}
+```
+
+A decision reduced to `{ allowed }`.
+
+### `WireAccessDescriptionResult`
+
+```ts api="@rolebook/http"
+type WireAccessDescriptionResult<TRole extends string = string, TType extends string = string> =
+  | {
+      readonly ok: true;
+      readonly code: "DESCRIBED";
+      readonly access: WireAccessDescription<TRole, TType>;
+    }
+  | {
+      readonly ok: false;
+      readonly code: "NOT_FOUND_OR_DENIED";
+    };
+```
+
+`sharing.describeAccess`' result.
+
+### `WireAccessDescription`
+
+```ts api="@rolebook/http"
+interface WireAccessDescription<TRole extends string = string, TType extends string = string> {
+  readonly resource: ResourceKey<TType>;
+  readonly sharingRevision: string;
+  readonly owner: WireOwnership;
+  readonly members: readonly WireAccessMember<TRole>[];
+  readonly invitations?: readonly WirePendingInvitation<TRole>[];
+}
+```
+
+### `WireAccessMember`
+
+```ts api="@rolebook/http"
+interface WireAccessMember<TRole extends string = string> {
+  readonly subject: WireRef;
+  readonly role: TRole;
+  readonly createdAt: WireDateTime;
+  readonly createdBy: WireRef;
+  readonly expiresAt?: WireDateTime;
+}
+```
+
+### `WireOwnership`
+
+```ts api="@rolebook/http"
+interface WireOwnership {
+  readonly subject: WireRef;
+  readonly createdAt: WireDateTime;
+  readonly createdBy: WireRef;
+}
+```
+
+### `WirePendingInvitation`
+
+```ts api="@rolebook/http"
+interface WirePendingInvitation<TRole extends string = string> {
+  readonly id: string;
+  readonly recipient: InvitationRecipient;
+  readonly role: TRole;
+  readonly expiresAt: WireDateTime;
+  readonly membershipExpiresAt?: WireDateTime;
+  readonly createdAt: WireDateTime;
+  readonly createdBy: WireRef;
+}
+```
+
+### `WireAccessiblePage`
+
+```ts api="@rolebook/http"
+interface WireAccessiblePage<TType extends string = string> {
+  readonly resources: readonly WireAccessibleResource<TType>[];
+  readonly nextCursor?: string;
+  readonly exhausted: boolean;
+}
+```
+
+`sharing.listAccessible`'s result.
+
+### `WireAccessibleResource`
+
+```ts api="@rolebook/http"
+interface WireAccessibleResource<TType extends string = string> {
+  readonly resource: ResourceKey<TType>;
+}
+```
+
+A listed resource: `{ resource }` only, no snapshot.
+
+### `WireAuditHistoryResult`
+
+```ts api="@rolebook/http"
+type WireAuditHistoryResult<TType extends string = string> =
+  | {
+      readonly ok: true;
+      readonly code: "LISTED";
+      readonly page: WireAuditHistoryPage<TType>;
+    }
+  | {
+      readonly ok: false;
+      readonly code: "NOT_FOUND_OR_DENIED";
+    };
+```
+
+`sharing.auditHistory`'s result.
+
+### `WireAuditHistoryPage`
+
+```ts api="@rolebook/http"
+interface WireAuditHistoryPage<TType extends string = string> {
+  readonly resource: ResourceKey<TType>;
+  readonly events: readonly WireAuditEvent[];
+  readonly nextCursor?: string;
+  readonly exhausted: boolean;
+}
+```
+
+### `WireAuditEvent`
+
+```ts api="@rolebook/http"
+interface WireAuditEvent {
+  readonly id: string;
+  readonly tenantId: string;
+  readonly resourceType: string;
+  readonly resourceId: string;
+  readonly actor: WireRef;
+  readonly action: SharingAuditEvent["action"];
+  readonly subject?: WireRef;
+  readonly invitationId?: string;
+  readonly fromTenantId?: string;
+  readonly toTenantId?: string;
+  readonly occurredAt: WireDateTime;
+}
+```
+
+An audit event with its timestamp as an RFC 3339 string.
+
+### `WireMutationResult`
+
+```ts api="@rolebook/http"
+type WireMutationResult =
+  | {
+      readonly ok: true;
+      readonly code: "APPLIED";
+      readonly sharingRevision: string;
+      readonly invitation?: {
+        readonly id: string;
+        readonly token: string;
+      };
+    }
+  | {
+      readonly ok: true;
+      readonly code: "ALREADY_APPLIED";
+      readonly sharingRevision: string;
+    }
+  | {
+      readonly ok: false;
+      readonly code: WireMutationFailureCode;
+    };
+```
+
+The result of `sharing.execute` and `sharing.executeIfUnchanged`. The invitation token appears only
+on `APPLIED`.
+
+### `WireMutationFailureCode`
+
+```ts api="@rolebook/http"
+type WireMutationFailureCode = Extract<
+  SharingMutationResult,
+  {
+    readonly ok: false;
+  }
+>["code"];
+```
+
+The failure codes of `SharingMutationResult`, each an HTTP 200 result. That includes a versioned
+instance's `POLICY_GENERATION_CHANGED`, `TENANT_ROLES_CHANGED` and `POLICY_UNAVAILABLE`, and
+`SHARING_REVISION_CHANGED`, which only `sharing.executeIfUnchanged` answers.
+
+### `WIRE_MUTATION_FAILURE_CODES`
+
+```ts api="@rolebook/http"
+const WIRE_MUTATION_FAILURE_CODES: readonly WireMutationFailureCode[];
+```
+
+Every `WireMutationFailureCode`, in the order of the `ExecuteResult` schema, which is built from
+it. The list is checked against the library's type at compile time in both directions, so a code
+added to `@rolebook/sharing` cannot be missing from the wire contract.
+
+### `WireRef`
+
+```ts api="@rolebook/http"
+interface WireRef {
+  readonly type: string;
+  readonly id: string;
+}
+```
+
+A `{ type, id }` reference.
+
+### `WireDateTime`
+
+```ts api="@rolebook/http"
+type WireDateTime = string;
+```
+
+An RFC 3339 string from `toISOString()`.
+
+### `WireError`
+
+```ts api="@rolebook/http"
+interface WireError {
+  readonly error: {
+    readonly code: Exclude<WireErrorCode, "ACCESS_LISTING_UNAVAILABLE" | "HIERARCHY_UNAVAILABLE">;
+    readonly message: string;
+    readonly issues?: readonly WireIssue[];
+  } | {
+    readonly code: "ACCESS_LISTING_UNAVAILABLE";
+    readonly message: string;
+    readonly reason: WireAccessListingUnavailableReason;
+  } | {
+    readonly code: "HIERARCHY_UNAVAILABLE";
+    readonly message: string;
+    readonly reason: WireHierarchyUnavailableReason;
+  };
+}
+```
+
+The body of every non-200 response, apart from the fixed bodies of [`sharing.explain`](#inspection). It
+has exactly one of three shapes, and the `Error` schema in [`SCHEMAS`](#schemas) and in the OpenAPI document
+is closed on all three:
+
+- An ordinary error: any code except `ACCESS_LISTING_UNAVAILABLE` and `HIERARCHY_UNAVAILABLE`, a
+  `message`, and optional `issues`. It never has a `reason`.
+- A listing refusal: `ACCESS_LISTING_UNAVAILABLE`, a `message`, and a required `reason`. It never has
+  `issues`.
+- A hierarchy refusal: `HIERARCHY_UNAVAILABLE`, a `message`, and a required `reason` from
+  [`WIRE_HIERARCHY_UNAVAILABLE_REASONS`](#wire_hierarchy_unavailable_reasons). It never has `issues`.
+  Every sharing operation except `sharing.explain` may answer it with HTTP 503, when the tenant's
+  hierarchy state cannot be used; nothing was decided, listed or applied.
+
+The server sends the listing refusal only for `sharing.listAccessible`, with HTTP 503, when no
+[consistent page](/docs/sharing/listing#when-no-consistent-page-can-be-read) could be read:
+
+```json
+{
+  "error": {
+    "code": "ACCESS_LISTING_UNAVAILABLE",
+    "message": "Access listing unavailable",
+    "reason": "session_expired"
+  }
+}
+```
+
+It means the server returned no page and no partial page. It is not an empty result: an empty page is an
+HTTP 200 answer, and one that is not `exhausted` continues with `nextCursor`; see
+[listing](/docs/sharing/listing#pages-can-be-empty-and-not-exhausted). The OpenAPI document lists this 503
+response on the `sharing.listAccessible` path only (beside the hierarchy 503 every non-explain path
+documents). `listAccess()` has no HTTP operation.
+
+### `WireAccessListingUnavailableReason`
+
+```ts api="@rolebook/http"
+type WireAccessListingUnavailableReason =
+  | "capability_missing"
+  | "identity_evidence_missing"
+  | "policy_evidence_missing"
+  | "unrepresentable_identity"
+  | "expiry_crossed"
+  | "session_expired"
+  | "snapshot_unavailable"
+  | "changed";
+```
+
+Why a listing was refused: exactly the reasons of `AccessListingUnavailableError` in `@rolebook/sharing`. A
+reason names a cause only, never a tenant, subject, resource, or value. `capability_missing`,
+`identity_evidence_missing`, `policy_evidence_missing`, and `unrepresentable_identity` point at the server's
+configuration or its identity data and need attention there; `expiry_crossed`, `session_expired`,
+`snapshot_unavailable`, and `changed` may succeed on a later request, although `snapshot_unavailable` can also
+mean corrupt stored data that needs repair. See the
+[reason table](/docs/sharing/listing#when-no-consistent-page-can-be-read).
+
+### `WIRE_ACCESS_LISTING_UNAVAILABLE_REASONS`
+
+```ts api="@rolebook/http"
+const WIRE_ACCESS_LISTING_UNAVAILABLE_REASONS: readonly WireAccessListingUnavailableReason[];
+```
+
+Every `WireAccessListingUnavailableReason`. The server sends a reason only when it is in this list.
+
+### `WireHierarchyUnavailableReason`
+
+```ts api="@rolebook/http"
+type WireHierarchyUnavailableReason = HierarchyUnavailableReason;
+```
+
+The `reason` of a `HIERARCHY_UNAVAILABLE` error: the tenant-level cause of `HierarchyUnavailableError` in `@rolebook/sharing`.
+
+### `WIRE_HIERARCHY_UNAVAILABLE_REASONS`
+
+```ts api="@rolebook/http"
+const WIRE_HIERARCHY_UNAVAILABLE_REASONS: readonly WireHierarchyUnavailableReason[];
+```
+
+Every `WireHierarchyUnavailableReason` the server may send. Any sharing operation except `sharing.explain` (including `execute`) that hits a tenant-level `HierarchyUnavailableError` answers HTTP 503 `HIERARCHY_UNAVAILABLE` with a fixed message and a reason from this list; a reason outside it is a reported 500. An ordinary domain rejection, including an adapter-returned `HIERARCHY_UNAVAILABLE` result, stays a 200 result.
+
+### `WireErrorCode`
+
+```ts api="@rolebook/http"
+type WireErrorCode = "INVALID_REQUEST" | "INVALID_CURSOR" | "INVALID_LIMIT" | "UNKNOWN_RESOURCE_TYPE" | "UNKNOWN_ACTION" | "TOO_MANY_ASSIGNMENTS" | "UNAUTHENTICATED" | "CSRF" | "UNKNOWN_OPERATION" | "METHOD_NOT_ALLOWED" | "PAYLOAD_TOO_LARGE" | "UNSUPPORTED_MEDIA_TYPE" | "ACCESS_LISTING_UNAVAILABLE" | "HIERARCHY_UNAVAILABLE" | "POLICY_UNAVAILABLE" | "AUDIT_UNAVAILABLE" | "INTERNAL";
+```
+
+`ACCESS_LISTING_UNAVAILABLE` and `HIERARCHY_UNAVAILABLE` are the only codes that carry a `reason`, and
+each always carries one; see [`WireError`](#wireerror). `POLICY_UNAVAILABLE` is an ordinary error sent
+with HTTP 503 by every operation except `sharing.explain` when the active policy or the tenant's custom
+roles cannot be loaded; it has a fixed message and no `reason`.
+
+### `WireIssue`
+
+```ts api="@rolebook/http"
+interface WireIssue {
+  readonly path: string;
+  readonly message: string;
+}
+```
+
+### `WIRE_ERROR_CODES`
+
+```ts api="@rolebook/http"
+const WIRE_ERROR_CODES: readonly WireErrorCode[];
+```
+
+Every `WireErrorCode`.
+
+### `AttemptOutcome`
+
+```ts api="@rolebook/http"
+interface AttemptOutcome {
+  readonly status: "void" | "conflict" | "unknown" | "unavailable";
+}
+```
+
+### `AttemptReceipt`
+
+```ts api="@rolebook/http"
+interface AttemptReceipt {
+  readonly status: "receipt";
+  readonly receipt: unknown;
+}
+```
+
+### `AttemptResult`
+
+```ts api="@rolebook/http"
+type AttemptResult = AttemptReceipt | AttemptOutcome;
+```
+
+### `DelegatedAllowed`
+
+```ts api="@rolebook/http"
+interface DelegatedAllowed {
+  readonly code: "ALLOWED";
+  readonly witness?: GrantWitness;
+}
+```
+
+### `DelegatedCheckRequest`
+
+```ts api="@rolebook/http"
+interface DelegatedCheckRequest {
+  readonly dispatch: GrantSelector;
+  readonly permission: string;
+  readonly resource: WireRef;
+  readonly field?: string;
+}
+```
+
+### `DelegatedCheckResult`
+
+```ts api="@rolebook/http"
+type DelegatedCheckResult = DelegatedAllowed | DelegatedDenied;
+```
+
+### `DelegatedDenied`
+
+```ts api="@rolebook/http"
+interface DelegatedDenied {
+  readonly code: "REFUSED" | "UNAVAILABLE";
+}
+```
+
+### `DelegatedIssueChildRequest`
+
+```ts api="@rolebook/http"
+interface DelegatedIssueChildRequest {
+  readonly parentGrantId: string;
+  readonly delegate: WireRef;
+  readonly bounds: GrantBounds;
+  readonly idempotencyKey: string;
+}
+```
+
+### `DelegatedIssueRootRequest`
+
+```ts api="@rolebook/http"
+interface DelegatedIssueRootRequest {
+  readonly delegate: WireRef;
+  readonly audience: string;
+  readonly bounds: GrantBounds;
+  readonly maxOnwardHops: number;
+  readonly idempotencyKey: string;
+}
+```
+
+### `DelegatedListGrantsRequest`
+
+```ts api="@rolebook/http"
+interface DelegatedListGrantsRequest {
+  readonly role: "representedSubject" | "issuer";
+  readonly includeRevoked?: boolean;
+  readonly includeExpired?: boolean;
+  readonly limit: number;
+  readonly cursor?: string;
+}
+```
+
+### `DelegatedNarrowRequest`
+
+```ts api="@rolebook/http"
+interface DelegatedNarrowRequest {
+  readonly grantId: string;
+  readonly expectedRevision: number;
+  readonly bounds?: GrantBounds;
+  readonly maxOnwardHops?: number;
+}
+```
+
+### `DelegatedResolveOutcomeRequest`
+
+```ts api="@rolebook/http"
+interface DelegatedResolveOutcomeRequest {
+  readonly attemptHandle: string;
+  readonly intent: unknown;
+}
+```
+
+### `DelegatedRevokeRequest`
+
+```ts api="@rolebook/http"
+interface DelegatedRevokeRequest {
+  readonly grantId: string;
+}
+```
+
+### `GrantAnchor`
+
+```ts api="@rolebook/http"
+interface GrantAnchor {
+  readonly resource: WireRef;
+  readonly incarnationId: string;
+  readonly appliesTo: "self" | "descendants";
+}
+```
+
+### `GrantApplied`
+
+```ts api="@rolebook/http"
+interface GrantApplied {
+  readonly ok: true;
+  readonly code: "APPLIED" | "ALREADY_APPLIED";
+  readonly grantId: string;
+}
+```
+
+### `GrantBounds`
+
+```ts api="@rolebook/http"
+interface GrantBounds {
+  readonly operations: readonly GrantOperation[];
+  readonly modes: readonly ("check" | "write")[];
+  readonly anchors: readonly GrantAnchor[];
+  readonly notBefore: number;
+  readonly expiresAt: number;
+}
+```
+
+### `GrantChainEntry`
+
+```ts api="@rolebook/http"
+interface GrantChainEntry {
+  readonly id: string;
+  readonly incarnation: string;
+  readonly revision: number;
+  readonly expiresAt: number;
+}
+```
+
+### `GrantFields`
+
+```ts api="@rolebook/http"
+interface GrantFields {
+  readonly resourceWide: boolean;
+  readonly exact?: readonly string[];
+}
+```
+
+### `GrantListResult`
+
+```ts api="@rolebook/http"
+type GrantListResult = GrantPage | GrantRejected;
+```
+
+### `GrantOperation`
+
+```ts api="@rolebook/http"
+interface GrantOperation {
+  readonly profile: "check" | "protected.update" | "managed.update" | "managed.updates" | "managed.delete" | "managed.move";
+  readonly permission: string;
+  readonly fields: GrantFields;
+}
+```
+
+### `GrantPage`
+
+```ts api="@rolebook/http"
+interface GrantPage {
+  readonly ok: true;
+  readonly grants: readonly GrantSummary[];
+  readonly nextCursor?: string;
+}
+```
+
+### `GrantRejected`
+
+```ts api="@rolebook/http"
+interface GrantRejected {
+  readonly ok: false;
+  readonly code: "REFUSED" | "UNAVAILABLE" | "INVALID_REQUEST" | "CONFLICT";
+}
+```
+
+### `GrantSelector`
+
+```ts api="@rolebook/http"
+interface GrantSelector {
+  readonly grantId: string;
+  readonly representedSubject: WireRef;
+  readonly audience: string;
+}
+```
+
+### `GrantSummary`
+
+```ts api="@rolebook/http"
+interface GrantSummary {
+  readonly id: string;
+  readonly representedSubject: WireRef;
+  readonly issuer: WireRef;
+  readonly delegate: WireRef;
+  readonly revision: number;
+  readonly expiresAt: number;
+  readonly status: "active" | "scheduled" | "expired" | "revoked";
+}
+```
+
+### `GrantWitness`
+
+```ts api="@rolebook/http"
+interface GrantWitness {
+  readonly schema: "rolebook/delegation-witness/v1";
+  readonly chain: readonly GrantChainEntry[];
+  readonly chainExpiresAt: number;
+}
+```
+
+### `GrantWriteResult`
+
+```ts api="@rolebook/http"
+type GrantWriteResult = GrantApplied | GrantRejected;
+```

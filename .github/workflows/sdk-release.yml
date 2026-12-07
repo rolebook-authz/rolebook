@@ -1,0 +1,147 @@
+name: SDK release verification
+'on':
+  pull_request:
+    paths:
+    - '.github/workflows/sdk-*.yml'
+    - 'sdks/release/**'
+    - 'sdks/python/verify_package.py'
+  workflow_call:
+    inputs:
+      commit:
+        type: string
+        required: true
+      version:
+        type: string
+        required: true
+      publish:
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: sdk-release-${{ github.event.pull_request.number || 'manual' }}
+  cancel-in-progress: false
+jobs:
+  package:
+    name: Build SDK release assets
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    timeout-minutes: 30
+    outputs:
+      commit: ${{ steps.identity.outputs.commit }}
+      version: ${{ steps.identity.outputs.version }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ inputs.commit || github.sha }}
+        fetch-depth: 0
+        persist-credentials: false
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: '3.13.9'
+    # Plain git, before any code from the checked-out tree runs: a commit that is not in qa
+    # history must not get to run its own tests or release script to pass this gate.
+    - name: Require the release commit to be in qa history
+      if: ${{ github.event_name != 'pull_request' }}
+      env:
+        RELEASE_COMMIT: ${{ inputs.commit }}
+      run: |
+        head="$(git rev-parse HEAD)"
+        test "$head" = "$RELEASE_COMMIT"
+        git merge-base --is-ancestor "$head" origin/qa
+    - name: Use release tooling from the workflow commit
+      run: git restore --source="$GITHUB_SHA" -- sdks/release/release.py sdks/release/test_release.py
+    - name: Validate release identity and test publishing logic
+      id: identity
+      env:
+        RELEASE_COMMIT: ${{ inputs.commit }}
+        RELEASE_VERSION: ${{ inputs.version }}
+        IS_PR: ${{ github.event_name == 'pull_request' }}
+      run: |
+        python -m unittest discover -s sdks/release -p 'test_*.py' -v
+        python - <<'PY'
+        import os, subprocess, sys, tomllib
+        sys.path.insert(0, 'sdks/release')
+        from release import validate_identity
+        head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+        version = os.environ['RELEASE_VERSION'] or tomllib.load(open('sdks/python/pyproject.toml', 'rb'))['project']['version']
+        validate_identity(version, head)
+        if os.environ['IS_PR'] != 'true':
+            validate_identity(version, os.environ['RELEASE_COMMIT'])
+            assert head == os.environ['RELEASE_COMMIT'], 'Checkout SHA mismatch'
+            subprocess.run(['git', 'merge-base', '--is-ancestor', head, 'origin/qa'], check=True)
+        with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+            out.write(f'commit={head}\nversion={version}\n')
+        PY
+    - name: Isolate release storage
+      run: |
+        echo "CARGO_HOME=$RUNNER_TEMP/sdk-release-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/cargo" >> "$GITHUB_ENV"
+        echo "CARGO_TARGET_DIR=$RUNNER_TEMP/sdk-release-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/target" >> "$GITHUB_ENV"
+        echo "GOCACHE=$RUNNER_TEMP/sdk-release-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/go-build" >> "$GITHUB_ENV"
+        echo "GOMODCACHE=$RUNNER_TEMP/sdk-release-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/go-mod" >> "$GITHUB_ENV"
+        echo "RELEASE_OUTPUT=$RUNNER_TEMP/sdk-release-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/assets" >> "$GITHUB_ENV"
+    - name: Build and install Python distributions
+      run: |
+        python -m venv "$RUNNER_TEMP/sdk-release-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/venv"
+        . "$RUNNER_TEMP/sdk-release-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/venv/bin/activate"
+        python -m pip install -r sdks/python/requirements-dev.txt
+        python -m ruff check --config sdks/python/pyproject.toml sdks/release sdks/python/verify_package.py
+        python -m ruff format --config sdks/python/pyproject.toml --check sdks/release sdks/python/verify_package.py
+        python -m build --no-isolation sdks/python
+        python sdks/python/verify_package.py
+        python -m pip wheel --no-deps --no-build-isolation sdks/python/dist/*.tar.gz --wheel-dir "$RUNNER_TEMP/sdk-release-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/sdist-wheel"
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version: '1.27.3'
+        cache: false
+    - name: Verify Go module builds
+      env:
+        GOTOOLCHAIN: local
+      run: |
+        go -C sdks/go test ./...
+        go -C sdks/go build ./...
+    - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      with:
+        toolchain: '1.96.0'
+    - name: Build and verify Rust crate archive
+      run: cargo package --locked --manifest-path sdks/rust/Cargo.toml
+    - name: Assemble exact release assets and checksums
+      env:
+        RELEASE_VERSION: ${{ steps.identity.outputs.version }}
+        RELEASE_COMMIT: ${{ steps.identity.outputs.commit }}
+      run: |
+        python sdks/release/release.py prepare --version "$RELEASE_VERSION" --commit "$RELEASE_COMMIT" --output "$RELEASE_OUTPUT"
+        python sdks/release/release.py verify --version "$RELEASE_VERSION" --commit "$RELEASE_COMMIT" --output "$RELEASE_OUTPUT"
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: sdk-release-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ env.RELEASE_OUTPUT }}
+        if-no-files-found: error
+        retention-days: 14
+  publish:
+    name: Publish SDKs to GitHub Releases
+    needs: package
+    if: ${{ inputs.publish && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
+    environment: Release
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ github.sha }}
+        persist-credentials: false
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: '3.13.9'
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: sdk-release-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/sdk-publish-${{ github.run_id }}-${{ github.run_attempt }}
+    - name: Create immutable version tags and release checked assets
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RELEASE_VERSION: ${{ needs.package.outputs.version }}
+        RELEASE_COMMIT: ${{ needs.package.outputs.commit }}
+        RELEASE_OUTPUT: ${{ runner.temp }}/sdk-publish-${{ github.run_id }}-${{ github.run_attempt }}
+      run: python sdks/release/release.py publish --version "$RELEASE_VERSION" --commit "$RELEASE_COMMIT" --output "$RELEASE_OUTPUT"

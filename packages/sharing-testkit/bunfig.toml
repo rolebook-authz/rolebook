@@ -1,0 +1,12 @@
+env = false
+
+[test]
+# Contract cases only execute against an adapter, so the suite runs every case against the built
+# @rolebook/sharing memory adapter, and runs the lifecycle case against memory adapters wrapped to
+# claim atomic cross-tenant moves (one honest, one leaky), which the reference adapter does not
+# support. Thresholds apply per file; the remaining gap is a few assertion-failure throws, hence
+# 0.98 for lines. @rolebook/sharing, Rolebook Core, and tests/ helpers are excluded.
+# The HTTP packages are excluded because they have their own gates.
+coverageThreshold = { lines = 0.98, functions = 1.0 }
+coverageSkipTestFiles = true
+coveragePathIgnorePatterns = ["../../dist/**", "../sharing/**", "../http/**", "../server/**", "../client/**", "tests/**"]

@@ -1,0 +1,625 @@
+---
+title: React admin components
+description: "@rolebook/react/admin: accessible approval inbox, access explainer, person access view, and operator custom-role editor."
+---
+
+`@rolebook/react/admin` adds four headless, accessible administration components to
+[`@rolebook/react`](/docs/react). Each one takes an injected transport: plain async functions that
+your application wires to its own server routes. None of them needs `SharingProvider`, and none
+loads `@rolebook/client` or `@rolebook/sharing` at runtime.
+
+| Component | Reads and actions | Who may reach it |
+| --- | --- | --- |
+| `ApprovalInbox` | `governance.listRequests` / `approve` / `reject` / `cancel` / `apply`, and `guardrails.approvals.list` / `approve` / `reject` / `cancel` | Tenant administrators |
+| `AccessExplainer` | `sharing.explain` (or the tenant-admin `access.explain`) | Tenant administrators |
+| `PersonAccessView` | `access.forPerson` | Tenant administrators |
+| `CustomRoleEditor` | `customRoles.preview`, `customRoles.usage`, `customRoles.set` | **Operators only** |
+
+**These components are UI, not authorization.** Your server authorizes every read and every
+action. Nothing here enforces a permission, and an action a component offers may still be refused;
+the server's answer is announced. A missing transport, a failed read and an answer that does not
+read as the documented shape each render an explicit unavailable or error state. The components
+never show a partial view, an empty "all clear", or an enabled action for data they could not
+read. Server text is never shown.
+
+## Approval inbox
+
+`ApprovalInbox` keeps governance quorum requests and guardrail approval holds in two separate
+tabs, with separate types, status vocabularies and actions, because their lifecycles differ:
+
+- A **quorum request** collects approvals toward a threshold (`approvalCount` of `threshold`) and
+  is applied once. Pending requests offer approve, reject and cancel; approved requests offer apply
+  and cancel. Statuses are the governance public statuses (`PENDING`, `APPROVED`, `APPLIED`, ...).
+- A **guardrail hold** is answered once. Pending holds offer approve, reject (each with an optional
+  comment) and cancel. An approval becomes a grant the subject may **repeat until
+  `grantExpiresAt`**; it is never single-use, and the inbox says so. The request's own `expiresAt`
+  is shown separately.
+
+Either transport may be omitted: its tab then says it is not connected, never that it is empty.
+An action the transport does not provide is not offered. The tabs follow the WAI-ARIA tabs pattern
+(arrow keys, Home and End move between them).
+
+```tsx
+import { ApprovalInbox } from "@rolebook/react/admin";
+
+<ApprovalInbox
+  governance={{
+    listRequests: (query) => post("/admin/v1/governance.listRequests", query),
+    approve: (requestId) => post("/admin/v1/governance.approve", { requestId }),
+    reject: (requestId) => post("/admin/v1/governance.reject", { requestId }),
+    cancel: (requestId) => post("/admin/v1/governance.cancel", { requestId }),
+    apply: (requestId) => post("/admin/v1/governance.apply", { requestId }),
+  }}
+  holds={{
+    list: async () => (await post("/admin/v1/guardrails.approvals.list", {})).items,
+    approve: async (input) => (await post("/admin/v1/guardrails.approvals.approve", input)).request,
+    reject: async (input) => (await post("/admin/v1/guardrails.approvals.reject", input)).request,
+    cancel: async (input) => (await post("/admin/v1/guardrails.approvals.cancel", input)).request,
+  }}
+/>;
+```
+
+## Access explainer
+
+`AccessExplainer` renders one `sharing.explain` answer as a structured trace: the outcome and
+decision code, the deciding rule, every rule considered with its condition tree, truncation notes,
+and the provenance of the answer (resource, subject, the group a rule came through, sharing
+revision, policy version and digest, evaluation time). An answer whose outcome, code and deciding
+rule disagree is refused as unreadable. The transport answers exactly `HttpInspectionResult`, so
+the client's `explain` fits as is:
+
+```ts
+import { createSharingClient } from "@rolebook/client";
+import type { AccessExplainTransport } from "@rolebook/react/admin";
+
+const client = createSharingClient({ baseUrl: "/api/sharing" });
+const explainer: AccessExplainTransport = {
+  explain: (input) => client.explain(input),
+};
+```
+
+## Person access view
+
+`PersonAccessView` lists what one person can do on resources of one type (`access.forPerson`), a
+page at a time with "Load more", in a captioned table: allowed and refused actions per resource,
+and why the person holds access (owner, member with role and end date, other). Tenant membership is
+shown as a member, not a member, or **unknown** when the server leaves `subjectEligible` out: absent
+is never "eligible", and an empty page with unknown membership is not shown as "no access". A page
+for another subject than the one requested is refused.
+
+## Custom role editor (operators only)
+
+`CustomRoleEditor` is an **operator / connector** surface. Its transport prop is named
+`operatorTransport` on purpose: whoever can call `customRoles.*` can change every tenant's access,
+and Rolebook does not authorize that caller (see the [security model](/docs/security-model) and
+`docs/SECURITY_MODEL.md`, "Trust boundaries"). Render it only in an operator console whose server
+authenticates and authorizes the operator before calling `customRoles.*`, and let that server set
+the policy-audit `actor`. **Tenant actors must never reach `customRoles.*`**, directly or through a
+route this transport calls; the tenant-admin router never serves them.
+
+The editor is bounded by the templates you pass: a role is named `custom:<slug>`, derived from one
+template role of its resource type, and its rules are allow rules for permissions that template
+grants. An existing role can be edited or removed, but not renamed. A role with rules the editor
+cannot show (denies, conditions, fields, or permissions outside its template) is not editable here.
+
+Saving replaces the tenant's complete role set, so the editor sends every other role unchanged.
+Before saving it shows the blast radius from `customRoles.preview` and `customRoles.usage`: each
+role whose status or permissions would change, the permissions gained and lost, and the memberships
+and open invitations holding it. **Save is refused** (an `aria-disabled` button with the reasons
+listed and announced) unless all of these hold:
+
+1. A preview of exactly the current draft has completed: the same tenant and the same complete role
+   set. Any edit, or new `roles` or `tenantId` props, invalidates it.
+2. The preview answered `ok: true` / `PREVIEWED` for this tenant and is well formed, and usage
+   answered `ok: true` / `COUNTED` for this tenant with a count for every changed role. A refusal,
+   a transport error or an unreadable answer blocks.
+3. The preview changes something.
+4. Every change ends acceptably: `after` is `available`, or `after` is `retired` for the one role
+   this draft deliberately removes. Any other end state (`absent`, `invalid`, `template_missing`,
+   `exceeds_template`, or `retired` for any other role) blocks.
+
+Save sends the previewed set with the preview's `revision` as `expectedRevision` and its
+`generation` as `expectedGeneration`, so a change made by someone else in between is refused by
+the server (`REVISION_CONFLICT`, `GENERATION_CONFLICT`) rather than overwritten. Whatever the
+answer, the next save needs a new preview.
+
+```tsx
+import { CustomRoleEditor } from "@rolebook/react/admin";
+
+// Operator console only. `operatorPost` reaches your operator server, which authenticates the
+// operator and calls sharing.customRoles.* with its own actor.
+<CustomRoleEditor
+  operatorTransport={{
+    preview: (input) => operatorPost("customRoles.preview", input),
+    usage: (input) => operatorPost("customRoles.usage", input),
+    save: (input) => operatorPost("customRoles.set", input),
+  }}
+  tenantId={tenantId}
+  roles={liveRoles}
+  templates={[
+    { resourceType: "project", role: "editor", label: "Editor", permissions: ["read", "write", "comment"] },
+    { resourceType: "project", role: "viewer", label: "Viewer", permissions: ["read", "comment"] },
+  ]}
+  onSaved={() => reloadRoles()}
+/>;
+```
+
+## Accessibility
+
+Every component is a labelled region with a heading. Loading sets `aria-busy` and shows a status;
+failures are `role="alert"` with a retry; action outcomes go to a polite status region, and
+refusals to a focused alert region. Actions are real buttons, keyboard reachable, and temporarily
+refused actions use `aria-disabled="true"` so focus stays. Lists and tables carry captions or
+labels. Every text comes from `DEFAULT_ADMIN_MESSAGES` and can be overridden with `messages`.
+
+## API
+
+Signatures are checked against the built declarations.
+
+## Exports of `@rolebook/react/admin`
+
+### `AccessExplainer`
+
+```ts api="@rolebook/react/admin"
+function AccessExplainer(props: AccessExplainerProps): ReactNode;
+```
+
+### `AccessExplainerProps`
+
+```ts api="@rolebook/react/admin"
+interface AccessExplainerProps {
+  readonly transport: AccessExplainTransport;
+  readonly request: AccessExplainRequest;
+  readonly messages?: Partial<AdminMessages>;
+}
+```
+
+### `ApprovalInbox`
+
+```ts api="@rolebook/react/admin"
+function ApprovalInbox(props: ApprovalInboxProps): ReactNode;
+```
+
+### `ApprovalInboxProps`
+
+```ts api="@rolebook/react/admin"
+interface ApprovalInboxProps {
+  readonly governance?: GovernanceInboxTransport;
+  readonly holds?: GuardrailHoldTransport;
+  readonly pageSize?: number;
+  readonly initialTab?: "quorum" | "holds";
+  readonly messages?: Partial<AdminMessages>;
+}
+```
+
+### `CustomRoleEditor`
+
+```ts api="@rolebook/react/admin"
+function CustomRoleEditor(props: CustomRoleEditorProps): ReactNode;
+```
+
+### `CustomRoleEditorProps`
+
+```ts api="@rolebook/react/admin"
+interface CustomRoleEditorProps {
+  readonly operatorTransport: CustomRoleOperatorTransport;
+  readonly tenantId: string;
+  readonly roles: readonly CustomRoleSetEntry[];
+  readonly templates: readonly CustomRoleTemplate[];
+  readonly editing?: {
+    readonly resourceType: string;
+    readonly name: CustomRoleLabel;
+  };
+  readonly onSaved?: (result: Extract<CustomRoleSetResult, {
+    readonly ok: true;
+  }>) => void;
+  readonly messages?: Partial<AdminMessages>;
+}
+```
+
+### `AdminMessageKey`
+
+```ts api="@rolebook/react/admin"
+type AdminMessageKey = keyof typeof DEFAULT_ADMIN_MESSAGES;
+```
+
+### `AdminMessages`
+
+```ts api="@rolebook/react/admin"
+type AdminMessages = {
+  readonly [K in AdminMessageKey]: string;
+};
+```
+
+### `DEFAULT_ADMIN_MESSAGES`
+
+Every text the admin components render, in English, keyed by `AdminMessageKey`. Pass a partial
+override as `messages` to localize a component.
+
+```ts api="@rolebook/react/admin" summary
+const DEFAULT_ADMIN_MESSAGES: Readonly<{ "admin.loading": "Loading…" }>;
+```
+
+### `PersonAccessView`
+
+```ts api="@rolebook/react/admin"
+function PersonAccessView(props: PersonAccessViewProps): ReactNode;
+```
+
+### `PersonAccessViewProps`
+
+```ts api="@rolebook/react/admin"
+interface PersonAccessViewProps {
+  readonly transport: PersonAccessTransport;
+  readonly subject: AdminRef;
+  readonly type: string;
+  readonly pageSize?: number;
+  readonly subjectLabel?: string;
+  readonly messages?: Partial<AdminMessages>;
+}
+```
+
+### `AccessExplainRequest`
+
+```ts api="@rolebook/react/admin"
+interface AccessExplainRequest {
+  readonly resource: AdminRef;
+  readonly action: string;
+  readonly subject?: AdminRef;
+  readonly field?: string;
+}
+```
+
+### `AccessExplainTransport`
+
+```ts api="@rolebook/react/admin"
+interface AccessExplainTransport {
+  explain(input: AccessExplainRequest): Promise<HttpInspectionResult>;
+}
+```
+
+### `AdminRef`
+
+```ts api="@rolebook/react/admin"
+interface AdminRef {
+  readonly type: string;
+  readonly id: string;
+}
+```
+
+### `CustomRoleLabel`
+
+```ts api="@rolebook/react/admin"
+type CustomRoleLabel = `custom:${string}`;
+```
+
+### `CustomRoleOperatorTransport`
+
+```ts api="@rolebook/react/admin"
+interface CustomRoleOperatorTransport {
+  preview(input: {
+    readonly tenantId: string;
+    readonly roles: readonly CustomRoleSetEntry[];
+  }): Promise<CustomRoleSetPreviewResult>;
+  usage(input: {
+    readonly tenantId: string;
+    readonly roles: readonly {
+      readonly resourceType: string;
+      readonly label: string;
+    }[];
+  }): Promise<CustomRoleUsageResult>;
+  save(input: CustomRoleSaveInput): Promise<CustomRoleSetResult>;
+}
+```
+
+### `CustomRolePreviewChange`
+
+```ts api="@rolebook/react/admin"
+interface CustomRolePreviewChange {
+  readonly resourceType: string;
+  readonly name: CustomRoleLabel;
+  readonly before: CustomRolePreviewStatus;
+  readonly after: CustomRolePreviewStatus;
+  readonly permissions: {
+    readonly gained: readonly string[];
+    readonly lost: readonly string[];
+  };
+}
+```
+
+### `CustomRolePreviewStatus`
+
+```ts api="@rolebook/react/admin"
+type CustomRolePreviewStatus = "available" | "retired" | "template_missing" | "invalid" | "exceeds_template" | "absent";
+```
+
+### `CustomRoleRule`
+
+```ts api="@rolebook/react/admin"
+interface CustomRoleRule {
+  readonly effect: "allow" | "deny";
+  readonly permission: string;
+  readonly where?: unknown;
+  readonly fields?: readonly string[];
+}
+```
+
+### `CustomRoleSaveInput`
+
+```ts api="@rolebook/react/admin"
+interface CustomRoleSaveInput {
+  readonly tenantId: string;
+  readonly roles: readonly CustomRoleSetEntry[];
+  readonly expectedRevision: string;
+  readonly expectedGeneration: string;
+}
+```
+
+### `CustomRoleSetEntry`
+
+```ts api="@rolebook/react/admin"
+interface CustomRoleSetEntry {
+  readonly resourceType: string;
+  readonly name: CustomRoleLabel;
+  readonly template: string;
+  readonly rules: readonly CustomRoleRule[];
+}
+```
+
+### `CustomRoleSetFailure`
+
+```ts api="@rolebook/react/admin"
+type CustomRoleSetFailure = {
+  readonly ok: false;
+  readonly code: "CEILING_EXCEEDED";
+  readonly role: CustomRoleSetRoleRef;
+  readonly permissions: readonly string[];
+} | {
+  readonly ok: false;
+  readonly code: "CUSTOM_ROLE_INVALID";
+  readonly reason: "name" | "rules" | "limits" | "duplicate";
+  readonly role?: CustomRoleSetRoleRef;
+} | {
+  readonly ok: false;
+  readonly code: "UNKNOWN_RESOURCE_TYPE" | "TEMPLATE_UNKNOWN" | "CUSTOM_ROLE_NAME_RETIRED" | "CUSTOM_ROLE_UNREADABLE";
+  readonly role: CustomRoleSetRoleRef;
+};
+```
+
+### `CustomRoleSetPreviewResult`
+
+```ts api="@rolebook/react/admin"
+type CustomRoleSetPreviewResult = {
+  readonly ok: true;
+  readonly code: "PREVIEWED";
+  readonly tenantId: string;
+  readonly revision: string;
+  readonly generation: string;
+  readonly changes: readonly CustomRolePreviewChange[];
+} | CustomRoleSetFailure | {
+  readonly ok: false;
+  readonly code: "INVALID_TENANT" | "INVALID_ROLES" | "TOO_MANY_CUSTOM_ROLES";
+};
+```
+
+### `CustomRoleSetResult`
+
+```ts api="@rolebook/react/admin"
+type CustomRoleSetResult = {
+  readonly ok: true;
+  readonly code: "SET" | "UNCHANGED";
+  readonly revision: string;
+} | CustomRoleSetFailure | {
+  readonly ok: false;
+  readonly code: "INVALID_TENANT" | "INVALID_ACTOR" | "INVALID_ROLES" | "TOO_MANY_CUSTOM_ROLES" | "REVISION_CONFLICT" | "GENERATION_CONFLICT" | "REVISION_EXHAUSTED";
+};
+```
+
+### `CustomRoleSetRoleRef`
+
+```ts api="@rolebook/react/admin"
+interface CustomRoleSetRoleRef {
+  readonly resourceType: string;
+  readonly name: string;
+}
+```
+
+### `CustomRoleTemplate`
+
+```ts api="@rolebook/react/admin"
+interface CustomRoleTemplate {
+  readonly resourceType: string;
+  readonly role: string;
+  readonly label?: string;
+  readonly permissions: readonly string[];
+}
+```
+
+### `CustomRoleUsageResult`
+
+```ts api="@rolebook/react/admin"
+type CustomRoleUsageResult = {
+  readonly ok: true;
+  readonly code: "COUNTED";
+  readonly tenantId: string;
+  readonly usage: readonly {
+    readonly resourceType: string;
+    readonly label: string;
+    readonly memberships: number;
+    readonly invitations: number;
+  }[];
+} | {
+  readonly ok: false;
+  readonly code: "INVALID_TENANT" | "INVALID_ROLES" | "UNKNOWN_RESOURCE_TYPE" | "USAGE_UNSUPPORTED";
+};
+```
+
+### `GovernanceCommandKind`
+
+```ts api="@rolebook/react/admin"
+type GovernanceCommandKind = "grantRole" | "changeRole" | "revokeMember" | "transferOwnership";
+```
+
+### `GovernanceInboxTransport`
+
+```ts api="@rolebook/react/admin"
+interface GovernanceInboxTransport {
+  listRequests(query: {
+    readonly cursor?: string;
+    readonly limit: number;
+  }): Promise<GovernanceRequestPageResult>;
+  approve?(requestId: string): Promise<GovernancePublicResult>;
+  reject?(requestId: string): Promise<GovernancePublicResult>;
+  cancel?(requestId: string): Promise<GovernancePublicResult>;
+  apply?(requestId: string): Promise<GovernancePublicResult>;
+}
+```
+
+### `GovernancePublicResult`
+
+```ts api="@rolebook/react/admin"
+interface GovernancePublicResult {
+  readonly status: GovernancePublicStatus;
+}
+```
+
+### `GovernancePublicStatus`
+
+```ts api="@rolebook/react/admin"
+type GovernancePublicStatus = "PENDING" | "APPROVED" | "REJECTED" | "APPLIED" | "VOID" | "REFUSED" | "UNAVAILABLE" | "UNKNOWN_REQUEST";
+```
+
+### `GovernanceRequestPageResult`
+
+```ts api="@rolebook/react/admin"
+type GovernanceRequestPageResult = {
+  readonly status: "OK";
+  readonly items: readonly GovernanceRequestSummary[];
+  readonly nextCursor: string | null;
+  readonly exhausted: boolean;
+} | {
+  readonly status: "UNAVAILABLE";
+};
+```
+
+### `GovernanceRequestSummary`
+
+```ts api="@rolebook/react/admin"
+interface GovernanceRequestSummary {
+  readonly requestId: string;
+  readonly commandKind: GovernanceCommandKind;
+  readonly resource: AdminRef;
+  readonly status: GovernancePublicStatus;
+  readonly createdAt: number;
+  readonly expiresAt: number;
+  readonly requester: AdminRef;
+  readonly approvalCount: number;
+  readonly threshold: number;
+}
+```
+
+### `GuardrailHold`
+
+```ts api="@rolebook/react/admin"
+interface GuardrailHold {
+  readonly id: string;
+  readonly tenant: string;
+  readonly key: string;
+  readonly policyId: string;
+  readonly revision?: number;
+  readonly terms: string;
+  readonly status: GuardrailHoldStatus;
+  readonly subject: AdminRef;
+  readonly permission: string;
+  readonly field?: string;
+  readonly resource: AdminRef;
+  readonly ancestors: readonly AdminRef[];
+  readonly approvers: readonly AdminRef[];
+  readonly reason?: string;
+  readonly createdAt: string;
+  readonly expiresAt: string;
+  readonly grantTtlSeconds: number;
+  readonly resolution?: {
+    readonly by: AdminRef;
+    readonly at: string;
+    readonly comment?: string;
+    readonly grantExpiresAt?: string;
+  };
+}
+```
+
+### `GuardrailHoldStatus`
+
+```ts api="@rolebook/react/admin"
+type GuardrailHoldStatus = "pending" | "approved" | "rejected" | "cancelled" | "expired";
+```
+
+### `GuardrailHoldTransport`
+
+```ts api="@rolebook/react/admin"
+interface GuardrailHoldTransport {
+  list(): Promise<readonly GuardrailHold[]>;
+  approve?(input: {
+    readonly requestId: string;
+    readonly comment?: string;
+  }): Promise<GuardrailHold>;
+  reject?(input: {
+    readonly requestId: string;
+    readonly comment?: string;
+  }): Promise<GuardrailHold>;
+  cancel?(input: {
+    readonly requestId: string;
+  }): Promise<GuardrailHold>;
+}
+```
+
+### `PersonAccessTransport`
+
+```ts api="@rolebook/react/admin"
+interface PersonAccessTransport {
+  forPerson(input: {
+    readonly subject: AdminRef;
+    readonly type: string;
+    readonly limit: number;
+    readonly cursor?: string;
+  }): Promise<SubjectAccessPage>;
+}
+```
+
+### `SubjectAccessItem`
+
+```ts api="@rolebook/react/admin"
+interface SubjectAccessItem {
+  readonly resource: AdminRef;
+  readonly sharingRevision: string;
+  readonly allowed: Readonly<Record<string, boolean>>;
+  readonly reasons: readonly SubjectAccessReason[];
+}
+```
+
+### `SubjectAccessPage`
+
+```ts api="@rolebook/react/admin"
+interface SubjectAccessPage {
+  readonly subject: AdminRef;
+  readonly subjectEligible?: boolean;
+  readonly items: readonly SubjectAccessItem[];
+  readonly nextCursor?: string;
+  readonly exhausted: boolean;
+}
+```
+
+### `SubjectAccessReason`
+
+```ts api="@rolebook/react/admin"
+type SubjectAccessReason = {
+  readonly kind: "owner";
+} | {
+  readonly kind: "member";
+  readonly role: string;
+  readonly expiresAt?: Date | string;
+} | {
+  readonly kind: "other";
+};
+```
+

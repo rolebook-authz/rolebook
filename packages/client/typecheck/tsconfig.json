@@ -1,0 +1,18 @@
+{
+	"compilerOptions": {
+		"target": "ES2022",
+		"module": "ESNext",
+		"moduleResolution": "bundler",
+		"strict": true,
+		"noEmit": true,
+		"skipLibCheck": false,
+		"lib": ["ES2022", "DOM"],
+		"types": [],
+		"verbatimModuleSyntax": true,
+		"isolatedModules": true,
+		"paths": {
+			"@rolebook/core": ["../../../dist/index"]
+		}
+	},
+	"include": ["resource-catalog.ts", "server-definition.ts", "consumer.ts"]
+}
