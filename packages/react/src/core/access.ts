@@ -1,0 +1,448 @@
+import type { ClientAccessDescription, WireResourcePermissionsResult } from "@rolebook/client";
+import { errorCode, type SharingKitClient } from "./client.js";
+import {
+	baseScopeKey,
+	keyBelongsTo,
+	normalizeScope,
+	type SharingResource,
+	type SharingScope,
+	scopeKey,
+} from "./scope.js";
+
+/**
+ * Which action label in `permissions().allowed` stands for each management capability: labels
+ * from the resource's `actions` configuration (for example `manage_members`), chosen by the
+ * application. There is no default and no guessing from names. A capability with no label is
+ * `no_hint`.
+ */
+export interface SharingActionMap {
+	readonly members?: string;
+	readonly invitations?: string;
+	readonly ownership?: string;
+	readonly audit?: string;
+}
+
+/**
+ * A UI hint, never a grant.
+ * - `allowed`: one `permissions()` answer, for this exact scope and resource at the same sharing
+ *   revision as the description shown, said the mapped action is allowed resource-wide. The server
+ *   still authorizes every `execute()` again, including the delegation ceiling (which role a
+ *   manager may hand out), which no hint covers, and may refuse.
+ * - `not_allowed`: that answer said `false` (or the actor is allowed no action at all).
+ *   `permissions()` evaluates resource-wide, without a field and under the server's request
+ *   context at the time of that read. A field-restricted allow therefore always shows up here. A
+ *   condition on request context shows whatever it evaluated to then: `allowed` when it held at
+ *   that read, which says nothing about a later request in another context. Nothing is widened.
+ * - `no_hint`: there is no answer to go by: no label mapped, nothing read yet, a re-read in flight,
+ *   the answer is older than `freshForMs`, a mutation happened since, or a read failed. This is
+ *   not a denial; components decide whether to offer the control (see `offerWithoutHint`).
+ */
+export type SharingHint = "allowed" | "not_allowed" | "no_hint";
+
+export interface SharingActionHints {
+	readonly members: SharingHint;
+	readonly invitations: SharingHint;
+	readonly ownership: SharingHint;
+	readonly audit: SharingHint;
+}
+
+export const NO_HINTS: SharingActionHints = Object.freeze({
+	members: "no_hint",
+	invitations: "no_hint",
+	ownership: "no_hint",
+	audit: "no_hint",
+});
+
+/**
+ * The state of one resource's access description in one scope.
+ * - `loading`: nothing usable yet.
+ * - `fresh`: described, with hints from a `permissions()` answer of the same sharing revision,
+ *   read no longer than `freshForMs` ago.
+ * - `stale`: the last description, kept for display only. Every hint is `no_hint`. It is being
+ *   re-read, or will be on the next `load()`.
+ * - `denied`: `NOT_FOUND_OR_DENIED`. Missing and forbidden are indistinguishable by design.
+ * - `unavailable`: the read failed (`code` is the client error code or `NETWORK`), or the two
+ *   answers did not agree. Nothing from an earlier answer is shown.
+ */
+export type SharingAccessState =
+	| { readonly status: "loading" }
+	| {
+			readonly status: "fresh";
+			readonly access: ClientAccessDescription;
+			readonly hints: SharingActionHints;
+			readonly readAt: number;
+	  }
+	| {
+			readonly status: "stale";
+			readonly access: ClientAccessDescription;
+			readonly hints: SharingActionHints;
+			/**
+			 * The hints of the last `fresh` answer, for display continuity only: a component keeps a
+			 * control it was showing mounted but disabled while the answer is re-read, so focus and
+			 * drafts survive. Never a reason to enable or submit anything.
+			 */
+			readonly lastHints: SharingActionHints;
+			readonly readAt: number;
+	  }
+	| { readonly status: "denied" }
+	| { readonly status: "unavailable"; readonly code: string };
+
+export const ACCESS_LOADING: SharingAccessState = Object.freeze({ status: "loading" });
+const LOADING = ACCESS_LOADING;
+const DENIED: SharingAccessState = Object.freeze({ status: "denied" });
+
+/** Read hints from one `permissions()` answer for `resource`. Anything unexpected is `no_hint`. */
+export function hintsFrom(
+	result: WireResourcePermissionsResult,
+	actions: SharingActionMap,
+	resource: SharingResource,
+	sharingRevision: string,
+): SharingActionHints {
+	const labels = [actions.members, actions.invitations, actions.ownership, actions.audit];
+	if (result.ok !== true) {
+		// Allowed nothing at all: every mapped capability is resource-wide not allowed.
+		const hint = (label: string | undefined): SharingHint =>
+			typeof label === "string" ? "not_allowed" : "no_hint";
+		const [members, invitations, ownership, audit] = labels.map(hint) as [
+			SharingHint,
+			SharingHint,
+			SharingHint,
+			SharingHint,
+		];
+		return Object.freeze({ members, invitations, ownership, audit });
+	}
+	const permissions = result.permissions;
+	if (
+		permissions.resource.type !== resource.type ||
+		permissions.resource.id !== resource.id ||
+		permissions.sharingRevision !== sharingRevision
+	) {
+		return NO_HINTS;
+	}
+	const allowed = permissions.allowed as Readonly<Record<string, unknown>>;
+	const decisions = permissions.decisions as Readonly<Record<string, unknown>>;
+	const hint = (label: string | undefined): SharingHint => {
+		if (typeof label !== "string") return "no_hint";
+		if (!Object.hasOwn(allowed, label) || !Object.hasOwn(decisions, label)) return "no_hint";
+		const decision = decisions[label];
+		const decided =
+			typeof decision === "object" && decision !== null
+				? (decision as { readonly allowed?: unknown }).allowed
+				: undefined;
+		if (allowed[label] === true && decided === true) return "allowed";
+		if (allowed[label] === false && decided === false) return "not_allowed";
+		// The two halves disagree, or are not booleans: no hint rather than a guess.
+		return "no_hint";
+	};
+	const [members, invitations, ownership, audit] = labels.map(hint) as [
+		SharingHint,
+		SharingHint,
+		SharingHint,
+		SharingHint,
+	];
+	return Object.freeze({ members, invitations, ownership, audit });
+}
+
+export interface SharingAccessStore {
+	/** The current state for a key from `scopeKey()`. `loading` when never read. */
+	get(key: string): SharingAccessState;
+	subscribe(key: string, listener: () => void): () => void;
+	/** Read the resource unless a fresh answer is cached; `force` always re-reads. */
+	load(
+		scope: SharingScope,
+		resource: SharingResource,
+		options?: { readonly force?: boolean },
+	): Promise<SharingAccessState>;
+	/** Mark the cached answer stale (hints off) and re-read it. Used after every mutation. */
+	invalidate(scope: SharingScope, resource: SharingResource): Promise<SharingAccessState>;
+	/**
+	 * Make `scope` the only scope this store reads: drop every entry outside it, ignore their reads
+	 * still in flight, and answer `loading` without reading for any other scope from now on (an old
+	 * scope's late invalidation must not read under the new credential).
+	 */
+	retain(scope: SharingScope): void;
+	/** Drop every entry and cancel freshness timers. */
+	clear(): void;
+}
+
+interface Entry {
+	state: SharingAccessState;
+	generation: number;
+	inflight?: Promise<SharingAccessState>;
+	timer?: ReturnType<typeof setTimeout>;
+	readonly key: string;
+	readonly scope: SharingScope;
+	readonly resource: SharingResource;
+}
+
+/** Two reads whose revisions disagree are retried this many times before failing closed. */
+const REVISION_ATTEMPTS = 2;
+const DEFAULT_FRESH_FOR_MS = 30_000;
+/**
+ * The shortest interval between an answer and the automatic re-read its expiry starts. Expiry
+ * itself is never delayed (hints go off at `freshForMs`); only the background re-read is, so a
+ * very short `freshForMs` (0 included) cannot turn into a hot refresh loop.
+ */
+const MIN_AUTO_REFRESH_MS = 1_000;
+
+export interface SharingAccessStoreOptions {
+	readonly client: SharingKitClient;
+	readonly actions: SharingActionMap;
+	/**
+	 * How long an answer's hints stay usable, measured with `now`. After that it is `stale`, both
+	 * when it is read (`get`) and when a `load()` would reuse it, whatever a timer did. While the
+	 * answer is watched it is re-read in the background, at most once per second. Default 30 s.
+	 */
+	readonly freshForMs?: number;
+	/** Wall-clock milliseconds. A throw, a non-finite value or a clock earlier than a read is stale. */
+	readonly now?: () => number;
+}
+
+/**
+ * A framework-neutral cache of `describeAccess()` plus `permissions()` per scope and resource.
+ * Keys come from `scopeKey()`, so entries for different actors, tenants, policies, or contexts
+ * never mix. Nothing here is written optimistically: a mutation only ever invalidates. Create one
+ * per provider (or per request on a server); the module holds no state.
+ */
+export function createSharingAccessStore(options: SharingAccessStoreOptions): SharingAccessStore {
+	const { client } = options;
+	const actions: SharingActionMap = Object.freeze({ ...options.actions });
+	const freshForMs = options.freshForMs ?? DEFAULT_FRESH_FOR_MS;
+	if (!Number.isFinite(freshForMs) || freshForMs < 0) {
+		throw new RangeError("freshForMs must be a finite, non-negative number");
+	}
+	const clock = options.now ?? (() => Date.now());
+	/** The application clock, contained: a throw or a non-finite value is `NaN` (expired). */
+	const now = (): number => {
+		try {
+			const value = clock();
+			return Number.isFinite(value) ? value : Number.NaN;
+		} catch {
+			return Number.NaN;
+		}
+	};
+	const entries = new Map<string, Entry>();
+	const listeners = new Map<string, Set<() => void>>();
+	let nextGeneration = 0;
+	/**
+	 * The scope of the latest `retain()`, as a `baseScopeKey`. Once set, no other scope is read:
+	 * the client carries the application's current credential, so a read for an earlier scope
+	 * would store another credential's answer under that scope's key.
+	 */
+	let active: string | undefined;
+
+	function notify(key: string): void {
+		const set = listeners.get(key);
+		if (set !== undefined) for (const listener of Array.from(set)) listener();
+	}
+
+	function entryFor(key: string, scope: SharingScope, resource: SharingResource): Entry {
+		let entry = entries.get(key);
+		if (entry === undefined) {
+			entry = {
+				state: LOADING,
+				generation: nextGeneration++,
+				key,
+				scope,
+				resource,
+			};
+			entries.set(key, entry);
+		}
+		return entry;
+	}
+
+	function set(entry: Entry, state: SharingAccessState): SharingAccessState {
+		entry.state = state;
+		notify(entry.key);
+		return state;
+	}
+
+	function cancelTimer(entry: Entry): void {
+		if (entry.timer !== undefined) clearTimeout(entry.timer);
+		delete entry.timer;
+	}
+
+	function staleFrom(state: SharingAccessState): SharingAccessState | undefined {
+		if (state.status !== "fresh" && state.status !== "stale") return undefined;
+		return Object.freeze({
+			status: "stale",
+			access: state.access,
+			hints: NO_HINTS,
+			lastHints: state.status === "fresh" ? state.hints : state.lastHints,
+			readAt: state.readAt,
+		});
+	}
+
+	/**
+	 * Whether a `fresh` answer is older than `freshForMs` by the clock now. A clock that cannot be
+	 * read, or reads earlier than the answer, cannot show the answer is young enough: expired.
+	 */
+	function aged(state: SharingAccessState): boolean {
+		if (state.status !== "fresh") return false;
+		const at = now();
+		return !(at >= state.readAt) || at - state.readAt > freshForMs;
+	}
+
+	/**
+	 * Turn an aged `fresh` answer into its `stale` form in place, so every later snapshot is the
+	 * same object (`useSyncExternalStore` needs a stable snapshot). True when it changed.
+	 */
+	function expire(entry: Entry): boolean {
+		if (!aged(entry.state)) return false;
+		entry.state = staleFrom(entry.state) as SharingAccessState;
+		return true;
+	}
+
+	function schedule(entry: Entry, delay: number, run: () => void): void {
+		cancelTimer(entry);
+		const timer = setTimeout(() => {
+			if (entry.timer !== timer) return;
+			delete entry.timer;
+			run();
+		}, delay);
+		// Never keep a server-side or test process alive for a cache timer.
+		(timer as { unref?: () => void }).unref?.();
+		entry.timer = timer;
+	}
+
+	/**
+	 * After a fresh answer: expire it at `freshForMs` (the clock may already have done so, and a
+	 * timer may fire late), then, while someone watches the entry, re-read it once in the background
+	 * no sooner than `MIN_AUTO_REFRESH_MS` after the answer. Its `lastHints` keep the controls
+	 * mounted meanwhile. Every load cancels this chain; the next fresh answer arms a new one.
+	 */
+	function armFreshness(key: string, entry: Entry): void {
+		const owns = () => entries.get(key) === entry && entry.inflight === undefined;
+		schedule(entry, freshForMs, () => {
+			if (!owns()) return;
+			if (entry.state.status === "fresh") set(entry, staleFrom(entry.state) as SharingAccessState);
+			if (entry.state.status !== "stale") return;
+			schedule(entry, Math.max(0, MIN_AUTO_REFRESH_MS - freshForMs), () => {
+				if (!owns() || entry.state.status !== "stale") return;
+				if ((listeners.get(key)?.size ?? 0) > 0) {
+					void store.load(entry.scope, entry.resource, { force: true });
+				}
+			});
+		});
+	}
+
+	async function read(resource: SharingResource): Promise<SharingAccessState> {
+		for (let attempt = 1; ; attempt += 1) {
+			let described: Awaited<ReturnType<SharingKitClient["describeAccess"]>>;
+			let permitted: WireResourcePermissionsResult;
+			try {
+				[described, permitted] = await Promise.all([
+					client.describeAccess({ resource }),
+					client.permissions({ resource }),
+				]);
+			} catch (error) {
+				return Object.freeze({ status: "unavailable", code: errorCode(error) });
+			}
+			if (described.ok !== true) return DENIED;
+			const access = described.access;
+			if (access.resource.type !== resource.type || access.resource.id !== resource.id) {
+				return Object.freeze({ status: "unavailable", code: "UNEXPECTED_RESPONSE" });
+			}
+			if (
+				permitted.ok === true &&
+				permitted.permissions.sharingRevision !== access.sharingRevision
+			) {
+				if (attempt < REVISION_ATTEMPTS) continue;
+				return Object.freeze({ status: "unavailable", code: "REVISION_MISMATCH" });
+			}
+			return Object.freeze({
+				status: "fresh",
+				access,
+				hints: hintsFrom(permitted, actions, resource, access.sharingRevision),
+				readAt: now(),
+			});
+		}
+	}
+
+	function start(key: string, entry: Entry, resource: SharingResource) {
+		const generation = entry.generation;
+		const run = read(resource).then((state) => {
+			// A newer read, a retain() of another scope, or a newer entry owns this key now.
+			if (entries.get(key) !== entry || entry.generation !== generation) return entry.state;
+			delete entry.inflight;
+			set(entry, state);
+			if (state.status === "fresh") armFreshness(key, entry);
+			return state;
+		});
+		entry.inflight = run;
+		return run;
+	}
+
+	const store: SharingAccessStore = {
+		get(key) {
+			const entry = entries.get(key);
+			if (entry === undefined) return LOADING;
+			// A snapshot is never fresher than the clock allows, even when the expiry timer is late
+			// or the clock moved on without it. Subscribers hear of it after this call returns
+			// (never during a render); the background re-read stays the timer's job, so reading a
+			// snapshot never starts a request.
+			if (expire(entry)) {
+				queueMicrotask(() => {
+					if (entries.get(key) === entry) notify(key);
+				});
+			}
+			return entry.state;
+		},
+		subscribe(key, listener) {
+			let set = listeners.get(key);
+			if (set === undefined) {
+				set = new Set();
+				listeners.set(key, set);
+			}
+			set.add(listener);
+			return () => {
+				const current = listeners.get(key);
+				current?.delete(listener);
+				if (current?.size === 0) listeners.delete(key);
+			};
+		},
+		load(scopeInput, resourceInput, loadOptions = {}) {
+			const scope = normalizeScope(scopeInput);
+			const resource = { type: resourceInput.type, id: resourceInput.id };
+			const key = scopeKey(scope, resource);
+			if (active !== undefined && !keyBelongsTo(key, active)) return Promise.resolve(LOADING);
+			const entry = entryFor(key, scope, resource);
+			if (entry.inflight !== undefined) {
+				if (!loadOptions.force) return entry.inflight;
+				entry.generation = nextGeneration++;
+			} else if (!loadOptions.force && entry.state.status === "fresh" && !aged(entry.state)) {
+				// Reused only while young enough by the clock, not merely because no timer fired yet.
+				return Promise.resolve(entry.state);
+			}
+			cancelTimer(entry);
+			const stale = staleFrom(entry.state);
+			if (stale !== undefined) set(entry, stale);
+			else if (entry.state.status !== "loading") set(entry, LOADING);
+			return start(key, entry, resource);
+		},
+		invalidate(scope, resource) {
+			return store.load(scope, resource, { force: true });
+		},
+		retain(scope) {
+			const base = baseScopeKey(normalizeScope(scope));
+			active = base;
+			for (const [key, entry] of entries) {
+				if (keyBelongsTo(key, base)) continue;
+				drop(key, entry);
+			}
+		},
+		clear() {
+			for (const [key, entry] of entries) drop(key, entry);
+		},
+	};
+
+	function drop(key: string, entry: Entry): void {
+		entries.delete(key);
+		cancelTimer(entry);
+		entry.generation = nextGeneration++;
+		delete entry.inflight;
+		set(entry, LOADING);
+	}
+
+	return Object.freeze(store);
+}

@@ -1,0 +1,8 @@
+env = false
+
+[test]
+# The connector is gated here. @rolebook/sharing, its adapters and @rolebook/connector-protocol
+# have their own gates, so those packages are excluded, along with dist and tests.
+coverageThreshold = { lines = 0.98, functions = 1.0 }
+coverageSkipTestFiles = true
+coveragePathIgnorePatterns = ["../../dist/**", "../../src/**", "../sharing/**", "../sharing-sqlite/**", "../sharing-postgres/**", "../http/**", "../connector-protocol/**", "../guardrails/**", "tests/**"]

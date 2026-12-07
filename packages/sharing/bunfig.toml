@@ -1,0 +1,8 @@
+env = false
+
+[test]
+# The memory adapter's contract suite is intentionally broad enough to enforce a source-level
+# baseline. Dependencies compiled from sibling packages and Rolebook Core are excluded.
+coverageThreshold = { lines = 0.9, functions = 1.0 }
+coverageSkipTestFiles = true
+coveragePathIgnorePatterns = ["../../dist/**", "dist/**", "../sharing-testkit/**"]

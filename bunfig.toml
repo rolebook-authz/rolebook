@@ -1,0 +1,14 @@
+# Never auto-load .env, .env.local, .env.test, etc. into bun processes run from the repository root
+# (scripts, tests, CI helpers). Local files such as a Vercel-pulled .env.local can hold credentials
+# that no test or build step needs. Pass variables through the process environment, as CI does, or
+# opt in explicitly with --env-file.
+env = false
+
+[test]
+# The core evaluator is fully covered today; this keeps it that way. Thresholds are enforced per
+# file, so a new uncovered branch in any one source file fails `bun run test:coverage` rather than
+# quietly lowering the average. Bun accepts a `statements` key but does not enforce it.
+coverageThreshold = { lines = 1.0, functions = 1.0 }
+coverageSkipTestFiles = true
+# Recipe entrypoints import the built package. The gate stays on the TypeScript sources.
+coveragePathIgnorePatterns = ["examples/**", "dist/**"]

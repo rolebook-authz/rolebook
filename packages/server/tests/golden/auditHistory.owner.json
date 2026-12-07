@@ -1,0 +1,42 @@
+{
+	"ok": true,
+	"code": "LISTED",
+	"page": {
+		"resource": {
+			"type": "project",
+			"id": "project_1"
+		},
+		"events": [
+			{
+				"id": "resource.initialized:1",
+				"tenantId": "tenant_a",
+				"resourceType": "project",
+				"resourceId": "project_1",
+				"actor": {
+					"type": "user",
+					"id": "owner"
+				},
+				"action": "resource.initialized",
+				"subject": {
+					"type": "user",
+					"id": "owner"
+				},
+				"occurredAt": "2025-01-01T00:00:00.000Z"
+			},
+			{
+				"id": "id_2",
+				"tenantId": "tenant_a",
+				"resourceType": "project",
+				"resourceId": "project_1",
+				"actor": {
+					"type": "user",
+					"id": "owner"
+				},
+				"action": "invitation.issued",
+				"invitationId": "id_1",
+				"occurredAt": "2025-01-01T00:00:00.000Z"
+			}
+		],
+		"exhausted": true
+	}
+}

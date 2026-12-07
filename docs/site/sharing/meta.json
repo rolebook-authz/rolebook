@@ -1,0 +1,28 @@
+{
+	"title": "@rolebook/sharing",
+	"pages": [
+		"setup",
+		"commands",
+		"delegation",
+		"delegated-authority",
+		"inheritance",
+		"reads",
+		"inspection",
+		"listing",
+		"authorized-queries",
+		"versioned",
+		"adapters",
+		"outbox-delivery",
+		"webhooks",
+		"retention",
+		"checkpoints",
+		"---API reference---",
+		"api",
+		"api-setup",
+		"api-commands",
+		"api-policy",
+		"api-delegation",
+		"api-adapters",
+		"api-errors"
+	]
+}

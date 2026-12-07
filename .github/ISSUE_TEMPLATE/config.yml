@@ -1,0 +1,12 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/rolebook-authz/rolebook/security/advisories/new
+    about: >-
+      Report suspected vulnerabilities through GitHub's private vulnerability-reporting
+      flow. Do not include vulnerability details, proof-of-concept code, credentials,
+      or affected customer data in public issues, discussions, or pull requests.
+  - name: Questions and usage help
+    url: https://github.com/rolebook-authz/rolebook/discussions
+    about: >-
+      Ask usage questions, discuss policy modeling, or share ideas in GitHub Discussions.

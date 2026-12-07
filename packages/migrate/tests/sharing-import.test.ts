@@ -1,0 +1,180 @@
+import { expect, test } from "bun:test";
+import {
+	planSharingImport,
+	planSharingImportRollback,
+	policyDigestOf,
+	type SharingImportSource,
+} from "../src/index.js";
+const allow = { effect: "allow", permission: "doc:read" } as const;
+const deny = { effect: "deny", permission: "doc:write" } as const;
+const policy = {
+	version: "one",
+	resources: { doc: { actions: ["read", "write"] } },
+	roles: {
+		owner: { scope: "doc", rules: [allow] },
+		base: { scope: "doc", rules: [deny] },
+		reader: { scope: "doc", inherits: ["base"], rules: [allow] },
+	},
+};
+const alice = { type: "user", id: "a" },
+	bob = { type: "user", id: "b" };
+const row = { tenantId: "t", resourceId: "d", subject: bob, role: "legacy" };
+const owner = { tenantId: "t", resourceId: "d", owner: alice, eligible: true };
+const assignment = {
+	resourceId: "d",
+	subject: bob,
+	rules: [allow, { ...allow, permission: "doc:write" }],
+	expiresAt: null,
+};
+const source: SharingImportSource = {
+	importId: "batch",
+	missingExpiry: "permanent",
+	target: {
+		tenantId: "t",
+		resourceType: "doc",
+		policy,
+		policyVersion: "one",
+		policyDigest: policyDigestOf(policy),
+		configurationGeneration: "1",
+		expectedPolicy: { generation: "1", tenantRolesRevision: "0" },
+		configurationDigest: "a".repeat(64),
+		restoreEpoch: "first",
+		customRoleRevisions: { a: "1" },
+		memberRoles: { reader: "reader", viewer: "reader" },
+		ownershipRole: "owner",
+		groupSubjectTypes: ["team"],
+		inheritingTypes: [],
+		governedTypes: [],
+		incarnations: {},
+		priorMemberships: [],
+		unrelatedAssignments: [assignment],
+	},
+	roleMap: {
+		legacy: { label: "reader", rules: [allow, deny] },
+		alias: { label: "viewer", rules: [deny, allow] },
+	},
+	owners: [owner],
+	rows: [row],
+};
+function getPlan(input = source) {
+	const result = planSharingImport(input);
+	if (!result.ok) throw Error(JSON.stringify(result));
+	return result.plan;
+}
+test("equivalent effective rules collapse deterministically with no expiry or deny loss", () => {
+	const rows = [{ ...row, subject: { ...bob, id: "z" } }, { ...row, role: "alias" }, row, row];
+	const plan = getPlan({ ...source, rows });
+	const assignments = [assignment, { ...assignment, subject: alice }];
+	const withAssignments = (unrelatedAssignments: typeof assignments) =>
+		getPlan({ ...source, target: { ...source.target, unrelatedAssignments } });
+	expect(withAssignments(assignments).planDigest).toBe(
+		withAssignments(assignments.toReversed()).planDigest,
+	);
+	expect(
+		getPlan({ ...source, owners: [{ ...owner, resourceId: "z" }, owner] }).chunks.map(
+			(c) => c.body.resourceId,
+		),
+	).toEqual(["d", "z"]);
+	expect(plan.chunks[0]?.body.members).toHaveLength(2);
+	expect(getPlan({ ...source, rows: rows.toReversed() }).planDigest).toBe(plan.planDigest);
+	expect(
+		getPlan({
+			...source,
+			rows: [{ ...row, subject: { ...bob, type: "team" } }],
+			acknowledgeGroupDenies: true,
+		}).planDigest,
+	).not.toBe(plan.planDigest);
+});
+test("invalid inputs and changes of authority refuse without source text", () => {
+	const secret = "secret-to-redact";
+	for (const changes of [
+		{ owners: [] },
+		{ owners: [{ ...owner, unknown: secret }] },
+		{ owners: [owner, owner] },
+		{ owners: [{ ...owner, eligible: false }] },
+		{ owners: [{ ...owner, tenantId: secret }] },
+		{ owners: [{ ...owner, owner: { type: "team", id: secret } }] },
+		{ rows: [{ ...row, role: secret }] },
+		{ rows: [{ ...row, subject: alice }] },
+		{ rows: [{ ...row, subject: { ...bob, type: "team" } }] },
+		{ rows: [row, { ...row, expiresAt: "2030-01-01T00:00:00.000Z" }] },
+		{ rows: [{ ...row, expiresAt: "2026-02-29T00:00:00.000Z" }] },
+		{ roleMap: { legacy: { label: "reader", rules: [allow] } } },
+		{ rows: Array(257).fill(row) },
+		{ rows: Array(100001).fill(row) },
+		{ target: { ...source.target, inheritingTypes: ["doc"] } },
+		{ target: { ...source.target, governedTypes: ["doc"] } },
+		{ target: { ...source.target, incarnations: { d: secret } } },
+		{ target: { ...source.target, priorMemberships: [assignment] } },
+		{
+			rows: [
+				{
+					get subject() {
+						throw Error(secret);
+					},
+				},
+			],
+		},
+		{
+			rows: new Proxy([], {
+				ownKeys() {
+					throw Error(secret);
+				},
+			}),
+		},
+		{ rows: [{ ...row, role: "constructor" }] },
+	]) {
+		const result = planSharingImport({ ...source, ...changes } as SharingImportSource);
+		expect(result.ok).toBe(false);
+		expect(JSON.stringify(result)).not.toContain(secret);
+	}
+	const { missingExpiry: _missing, ...implicit } = source;
+	expect(planSharingImport(implicit).ok).toBe(false);
+});
+test("rollback binds the receipt, active deny overlap, time and restore epoch", () => {
+	const plan = getPlan(),
+		commit = {
+			incarnation: "fresh",
+			chunkDigest: plan.chunks[0]?.chunkDigest ?? "",
+			planDigest: plan.planDigest,
+			revision: "1",
+			appliedAt: "2026-01-01T00:00:00.000Z",
+		};
+	const review = {
+		plan,
+		chunkIndex: 0,
+		commit,
+		revision: "1",
+		incarnation: "fresh",
+		restoreEpoch: "first",
+		reviewedAt: commit.appliedAt,
+		unrelatedAssignments: [assignment],
+	};
+	const result = planSharingImportRollback(review);
+	expect(result.ok && result.plan.body.members.map((member) => member.subject)).toEqual([bob]);
+	expect(result.ok && result.plan.body.denyLifting).toEqual(["doc:write"]);
+	for (const changed of [{ revision: "2" }, { restoreEpoch: "next" }, { incarnation: "recreated" }])
+		expect(planSharingImportRollback({ ...review, ...changed }).ok).toBe(false);
+	const expired = planSharingImportRollback({
+		...review,
+		unrelatedAssignments: [{ ...assignment, expiresAt: commit.appliedAt }],
+	});
+	expect(expired.ok && expired.plan.body.denyLifting).toEqual([]);
+	const wildcard = { ...deny, permission: "doc:*" };
+	const p = { ...policy, roles: { ...policy.roles, base: { scope: "doc", rules: [wildcard] } } };
+	const wider = getPlan({
+		...source,
+		target: { ...source.target, policy: p, policyDigest: policyDigestOf(p) },
+		roleMap: { legacy: { label: "reader", rules: [allow, wildcard] } },
+	});
+	const wildcardReview = planSharingImportRollback({
+		...review,
+		plan: wider,
+		commit: {
+			...commit,
+			chunkDigest: wider.chunks[0]?.chunkDigest ?? "",
+			planDigest: wider.planDigest,
+		},
+	});
+	expect(wildcardReview.ok && wildcardReview.plan.body.denyLifting).toEqual(["doc:*"]);
+});

@@ -1,0 +1,13 @@
+{
+	"devBuild": ["@rolebook/skills-bundle"],
+	"exampleBuilds": {
+		"@rolebook/cli": [
+			"@rolebook/better-auth",
+			"@rolebook/react",
+			"@rolebook/sharing-clerk",
+			"@rolebook/sharing-testkit",
+			"@rolebook/sharing-workos"
+		],
+		"@rolebook/migrate": ["@rolebook/sharing-sqlite"]
+	}
+}

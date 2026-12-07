@@ -1,0 +1,1238 @@
+---
+title: "Governance and delegated authority API"
+description: "@rolebook/sharing exports for governed sharing requests and delegated workload and agent authority."
+---
+
+`import { ... } from "@rolebook/sharing"`. Approval-gated sharing commands, and delegated authority
+for workloads and agents. Signatures are checked against the package's built declarations. The [API
+index](/docs/sharing/api) lists every page of the reference.
+
+## Governed sharing
+
+Governed sharing turns a sensitive membership or ownership command into a closed request lifecycle. Use `request` to record a command, `approve`, `reject`, or `cancel` to move the request, `apply` only after approval, and `resolve` to read its current outcome. A direct governed mutation returns `GOVERNANCE_REQUIRED`; it cannot bypass the approval and effect path.
+
+For a non-owner transfer, the request needs a counted direct-owner sponsor. For an owner transfer, the request writes a payload-bound, non-counting consent and needs an independent eligible quorum; the recipient does not accept the transfer separately.
+
+### `createGovernanceRequestId`
+
+```ts api="@rolebook/sharing"
+function createGovernanceRequestId(context: TenantContext): string;
+```
+
+Generate an opaque request ID from the requester’s authenticated tenant context before submitting a governed command. Keep the ID for retries and follow-up calls.
+
+### `GOVERNANCE_PUBLIC_STATUSES`
+
+```ts api="@rolebook/sharing"
+const GOVERNANCE_PUBLIC_STATUSES: readonly [
+  "PENDING",
+  "APPROVED",
+  "REJECTED",
+  "APPLIED",
+  "VOID",
+  "REFUSED",
+  "UNAVAILABLE",
+  "UNKNOWN_REQUEST"
+];
+```
+
+
+### `GovernancePublicStatus`
+
+```ts api="@rolebook/sharing"
+type GovernancePublicStatus = GovernanceFoundationPublicStatus;
+```
+
+
+### `GovernancePublicResult`
+
+```ts api="@rolebook/sharing"
+interface GovernancePublicResult {
+  readonly status: GovernancePublicStatus;
+}
+```
+
+
+### `GovernanceSubject`
+
+```ts api="@rolebook/sharing"
+interface GovernanceSubject {
+  readonly type: string;
+  readonly id: string;
+}
+```
+
+
+### `GovernanceResource`
+
+```ts api="@rolebook/sharing"
+interface GovernanceResource extends GovernanceSubject {
+  readonly incarnation: string;
+}
+```
+
+
+### `GovernanceMembershipPrior`
+
+```ts api="@rolebook/sharing"
+interface GovernanceMembershipPrior {
+  readonly kind: "membership";
+  readonly membershipId: string;
+  readonly role: string;
+  readonly expiresAt: number | null;
+}
+```
+
+
+### `GovernanceCommand`
+
+```ts api="@rolebook/sharing"
+type GovernanceCommand = {
+  readonly requestId: string;
+  readonly resource: GovernanceResource;
+  readonly target: GovernanceSubject;
+} & ({
+  readonly kind: "grantRole";
+  readonly role: string;
+  readonly expiresAt: number | null;
+  readonly prior: {
+    readonly kind: "absent";
+  };
+} | {
+  readonly kind: "changeRole";
+  readonly role: string;
+  readonly expiresAt: number | null;
+  readonly prior: GovernanceMembershipPrior;
+} | {
+  readonly kind: "revokeMember";
+  readonly prior: GovernanceMembershipPrior;
+} | {
+  readonly kind: "transferOwnership";
+  readonly formerOwner: {
+    readonly mode: "none";
+  } | {
+    readonly mode: "role";
+    readonly role: string;
+  };
+  readonly prior: {
+    readonly kind: "ownership";
+    readonly owner: GovernanceSubject;
+    readonly ownershipRevision: string;
+  };
+});
+```
+
+
+### `GovernedSharing`
+
+```ts api="@rolebook/sharing"
+interface GovernedSharing {
+  listRequests(query?: GovernanceRequestListQuery): Promise<GovernanceRequestPageResult>;
+  request(command: GovernanceCommand): Promise<GovernancePublicResult>;
+  approve(requestId: string): Promise<GovernancePublicResult>;
+  reject(requestId: string): Promise<GovernancePublicResult>;
+  cancel(requestId: string): Promise<GovernancePublicResult>;
+  apply(requestId: string): Promise<GovernancePublicResult>;
+  resolve(requestId: string): Promise<GovernancePublicResult>;
+}
+```
+
+
+### `GovernanceRequestListQuery`
+
+```ts api="@rolebook/sharing"
+interface GovernanceRequestListQuery {
+  readonly cursor?: string;
+  readonly limit?: number;
+  readonly status?: readonly GovernancePublicStatus[];
+  readonly resource?: ResourceRef;
+}
+```
+
+The input to `governance.listRequests()`: an optional status and resource filter, a page size
+from 1 to `MAX_GOVERNANCE_REQUEST_PAGE`, and the cursor from the previous page.
+
+### `GovernanceRequestPageResult`
+
+```ts api="@rolebook/sharing"
+type GovernanceRequestPageResult = {
+  readonly status: "OK";
+  readonly items: readonly GovernanceRequestSummary[];
+  readonly nextCursor: string | null;
+  readonly exhausted: boolean;
+} | {
+  readonly status: "UNAVAILABLE";
+};
+```
+
+One page of `governance.listRequests()`, or `UNAVAILABLE`. The page lists only requests the bound
+actor may see, and each call examines a bounded number of request IDs, so a page can be short
+before `exhausted` is `true`.
+
+### `GovernanceRequestSummary`
+
+```ts api="@rolebook/sharing"
+interface GovernanceRequestSummary {
+  readonly requestId: string;
+  readonly commandKind: GovernanceFoundationCommandKind;
+  readonly resource: ResourceRef;
+  readonly status: GovernancePublicStatus;
+  readonly createdAt: number;
+  readonly expiresAt: number;
+  readonly requester: ResourceRef;
+  readonly approvalCount: number;
+  readonly threshold: number;
+}
+```
+
+One listed request. A closed shape: nothing beyond these fields is disclosed.
+
+### `DEFAULT_GOVERNANCE_REQUEST_PAGE`
+
+```ts api="@rolebook/sharing"
+const DEFAULT_GOVERNANCE_REQUEST_PAGE = 25;
+```
+
+The page size `governance.listRequests()` uses when `limit` is omitted.
+
+### `MAX_GOVERNANCE_REQUEST_PAGE`
+
+```ts api="@rolebook/sharing"
+const MAX_GOVERNANCE_REQUEST_PAGE = 100;
+```
+
+The largest page `governance.listRequests()` accepts.
+
+### `GOVERNANCE_REQUEST_CURSOR_TTL_MS`
+
+```ts api="@rolebook/sharing"
+const GOVERNANCE_REQUEST_CURSOR_TTL_MS: number;
+```
+
+How long a `governance.listRequests()` cursor stays valid after it is issued.
+
+### `GovernanceAttachment`
+
+```ts api="@rolebook/sharing"
+interface GovernanceAttachment {
+  readonly binding: GovernanceBinding;
+  readonly gate: GovernanceDirectGate;
+  readonly requestTtlMs: number;
+  run<T>(context: TenantContext, work: (session: GovernanceSession) => Promise<GovernanceWork<T>>): Promise<T>;
+}
+```
+
+
+### `GovernanceBinding`
+
+```ts api="@rolebook/sharing"
+interface GovernanceBinding {
+  readonly allowInheritedUngovernedInvitations?: boolean | undefined;
+  readonly executor: object;
+  readonly policyFence?: object;
+  readonly identity: object;
+}
+```
+
+
+The binding defaults `allowInheritedUngovernedInvitations` to `false`. Set it to `true` to permit an ancestor role to issue invitations on governed descendants without an approval quorum. See [inherited access](/docs/sharing/inheritance).
+
+### `GovernanceRuleSnapshot`
+
+```ts api="@rolebook/sharing"
+interface GovernanceRuleSnapshot {
+  readonly policyRevision: string;
+  readonly tenantRoleRevision: string;
+  readonly governanceRuleId: string;
+  readonly governanceRuleRevision: string;
+  readonly threshold: number;
+}
+```
+
+## Delegated authority
+
+Configure stored grants for delegated checks and the five in-process protected write profiles. See [delegated authority](/docs/sharing/delegated-authority).
+
+### `DELEGATION_LIMITS`
+
+```ts api="@rolebook/sharing"
+const DELEGATION_LIMITS: Readonly<{
+  maxOnwardHops: 1;
+  maxChainLength: 2;
+  maxOperations: 32;
+  maxAnchors: 16;
+  maxFields: 64;
+  maxTuples: 256;
+  maxManagedUpdates: 32;
+  maxAncestry: 16;
+}>;
+```
+
+### `DelegatedDecision`
+
+```ts api="@rolebook/sharing"
+type DelegatedDecision = {
+  readonly allowed: true;
+  readonly code: "ALLOWED";
+  readonly witness: DelegationWitness;
+} | {
+  readonly allowed: false;
+  readonly code: "REFUSED" | "UNAVAILABLE";
+};
+```
+
+### `DelegatedDispatch`
+
+```ts api="@rolebook/sharing"
+interface DelegatedDispatch {
+  readonly mode: "delegated";
+  readonly representedSubject: ResourceRef;
+  readonly actor: ResourceRef;
+  readonly grantId: string;
+  readonly audience: string;
+}
+```
+
+### `DelegatedProfile`
+
+```ts api="@rolebook/sharing"
+type DelegatedProfile = "check" | "protected.update" | "managed.update" | "managed.updates" | "managed.delete" | "managed.move";
+```
+
+### `DelegatedPublicCode`
+
+```ts api="@rolebook/sharing"
+type DelegatedPublicCode = "ALLOWED" | "REFUSED" | "UNAVAILABLE";
+```
+
+### `DelegationAncestor`
+
+```ts api="@rolebook/sharing"
+interface DelegationAncestor {
+  readonly type: string;
+  readonly id: string;
+  readonly incarnationId: string;
+}
+```
+
+### `DelegationAnchor`
+
+```ts api="@rolebook/sharing"
+interface DelegationAnchor {
+  readonly resource: ResourceRef;
+  readonly incarnationId: string;
+  readonly appliesTo: "self" | "descendants";
+}
+```
+
+### `DelegationChainWitness`
+
+```ts api="@rolebook/sharing"
+interface DelegationChainWitness {
+  readonly id: string;
+  readonly incarnation: string;
+  readonly revision: number;
+  readonly expiresAt: number;
+}
+```
+
+### `DelegationFieldBound`
+
+```ts api="@rolebook/sharing"
+interface DelegationFieldBound {
+  readonly resourceWide: boolean;
+  readonly exact: readonly string[];
+}
+```
+
+### `DelegationGrantBounds`
+
+```ts api="@rolebook/sharing"
+interface DelegationGrantBounds {
+  readonly operations: readonly DelegationOperationBound[];
+  readonly modes: readonly DelegationGrantMode[];
+  readonly anchors: readonly DelegationAnchor[];
+  readonly notBefore: number;
+  readonly expiresAt: number;
+}
+```
+
+### `DelegationGrantMode`
+
+```ts api="@rolebook/sharing"
+type DelegationGrantMode = "check" | "write";
+```
+
+### `DelegationGrantRecord`
+
+```ts api="@rolebook/sharing"
+interface DelegationGrantRecord {
+  readonly tenantId: string;
+  readonly id: string;
+  readonly incarnation: string;
+  readonly rootId: string;
+  readonly parentId: string | null;
+  readonly rootSubject: ResourceRef;
+  readonly issuer: ResourceRef;
+  readonly delegate: ResourceRef;
+  readonly audience: string;
+  readonly bounds: DelegationGrantBounds;
+  readonly maxOnwardHops: 0 | 1 | null;
+  readonly depth: 0 | 1;
+  readonly revision: number;
+  readonly revokedAt: number | null;
+  readonly createdAt: number;
+}
+```
+
+### `DelegationOperationBound`
+
+```ts api="@rolebook/sharing"
+interface DelegationOperationBound {
+  readonly profile: DelegatedProfile;
+  readonly permission: string;
+  readonly fields: DelegationFieldBound;
+}
+```
+
+### `DelegationTuple`
+
+```ts api="@rolebook/sharing"
+interface DelegationTuple {
+  readonly permission: string;
+  readonly resource: ResourceRef;
+  readonly incarnationId: string;
+  readonly ancestry: readonly DelegationAncestor[];
+  readonly field?: string;
+}
+```
+
+### `DelegationWitness`
+
+```ts api="@rolebook/sharing"
+interface DelegationWitness {
+  readonly schema: "rolebook/delegation-witness/v1";
+  readonly chain: readonly DelegationChainWitness[];
+  readonly chainExpiresAt: number;
+}
+```
+
+### `DirectDispatch`
+
+```ts api="@rolebook/sharing"
+interface DirectDispatch {
+  readonly mode: "direct";
+}
+```
+
+### `Dispatch`
+
+```ts api="@rolebook/sharing"
+type Dispatch = DirectDispatch | DelegatedDispatch;
+```
+
+### `createDelegationGrantModel`
+
+```ts api="@rolebook/sharing"
+function createDelegationGrantModel(options: DelegationGrantModelOptions): DelegationGrantModel;
+```
+
+### `DelegableOperation`
+
+```ts api="@rolebook/sharing"
+interface DelegableOperation {
+  readonly profile: DelegatedProfile;
+  readonly permission: string;
+}
+```
+
+### `DelegationGrantModel`
+
+```ts api="@rolebook/sharing"
+interface DelegationGrantModel {
+  readonly delegableOperations: readonly string[];
+  isDelegable(profile: DelegatedProfile, permission: string): boolean;
+  captureBounds(value: unknown, policy: RolebookPolicy): {
+    readonly ok: true;
+    readonly bounds: DelegationGrantBounds;
+  } | GrantFailure;
+  issueRoot(input: {
+    readonly tenantId: string;
+    readonly actor: ResourceRef;
+    readonly request: unknown;
+    readonly policy: RolebookPolicy;
+    readonly now: number;
+  }): {
+    readonly ok: true;
+    readonly grant: DelegationGrantRecord;
+  } | GrantFailure;
+  issueChild(input: {
+    readonly tenantId: string;
+    readonly actor: ResourceRef;
+    readonly root: DelegationGrantRecord;
+    readonly parent: DelegationGrantRecord;
+    readonly request: unknown;
+    readonly policy: RolebookPolicy;
+    readonly now: number;
+  }): {
+    readonly ok: true;
+    readonly grant: DelegationGrantRecord;
+  } | GrantFailure;
+  planNarrowing(input: {
+    readonly actor: ResourceRef;
+    readonly chain: readonly DelegationGrantRecord[];
+    readonly expectedRevision: number;
+    readonly request: unknown;
+    readonly policy: RolebookPolicy;
+    readonly now: number;
+  }): {
+    readonly ok: true;
+    readonly grant: DelegationGrantRecord;
+    readonly revokeDepthAbove: number | undefined;
+  } | GrantFailure | {
+    readonly ok: false;
+    readonly code: "CONFLICT";
+    readonly reason: string;
+  };
+  mayRevoke(actor: ResourceRef, chain: readonly DelegationGrantRecord[]): boolean;
+}
+```
+
+### `DelegationGrantModelOptions`
+
+```ts api="@rolebook/sharing"
+interface DelegationGrantModelOptions {
+  readonly delegableOperations: readonly DelegableOperation[];
+}
+```
+
+### `DelegationGrantRow`
+
+```ts api="@rolebook/sharing"
+interface DelegationGrantRow {
+  readonly tenantId: string;
+  readonly id: string;
+  readonly incarnation: string;
+  readonly rootId: string;
+  readonly parentId: string | null;
+  readonly rootSubjectType: string;
+  readonly rootSubjectId: string;
+  readonly issuerType: string;
+  readonly issuerId: string;
+  readonly delegateType: string;
+  readonly delegateId: string;
+  readonly audience: string;
+  readonly bounds: string;
+  readonly notBefore: number;
+  readonly expiresAt: number;
+  readonly maxOnwardHops: number | null;
+  readonly depth: number;
+  readonly revision: number;
+  readonly revokedAt: number | null;
+  readonly createdAt: number;
+}
+```
+
+### `GrantFailure`
+
+```ts api="@rolebook/sharing"
+type GrantFailure = {
+  readonly ok: false;
+  readonly code: "INVALID_REQUEST" | "REFUSED" | "UNAVAILABLE";
+  readonly reason: string;
+};
+```
+
+### `createDelegationFactRegistry`
+
+```ts api="@rolebook/sharing"
+function createDelegationFactRegistry(options: {
+  readonly version: string;
+  readonly entries: readonly DelegationFactRegistryEntry[];
+}): DelegationFactRegistry;
+```
+
+### `DelegationFactClass`
+
+```ts api="@rolebook/sharing"
+type DelegationFactClass = "identity" | "resource" | "durableContext" | "session" | "requestDerived";
+```
+
+### `DelegationFactClassification`
+
+```ts api="@rolebook/sharing"
+interface DelegationFactClassification {
+  readonly class: DelegationFactClass;
+  readonly loader?: string;
+}
+```
+
+### `DelegationFactRegistry`
+
+```ts api="@rolebook/sharing"
+interface DelegationFactRegistry {
+  readonly version: string;
+  readonly digest: string;
+  classify(path: string): DelegationFactClassification | undefined;
+}
+```
+
+### `DelegationFactRegistryEntry`
+
+```ts api="@rolebook/sharing"
+interface DelegationFactRegistryEntry {
+  readonly prefix: string;
+  readonly class: DelegationFactClass;
+  readonly loader?: string;
+}
+```
+
+### `createDelegationGrantService`
+
+```ts api="@rolebook/sharing"
+function createDelegationGrantService(options: DelegationGrantServiceOptions): DelegationGrantService;
+```
+
+### `DelegationAnchorResolver`
+
+```ts api="@rolebook/sharing"
+type DelegationAnchorResolver = (resource: ResourceRef) => Promise<{
+  readonly incarnationId: string;
+} | undefined>;
+```
+
+### `DelegationAuditEvent`
+
+```ts api="@rolebook/sharing"
+interface DelegationAuditEvent {
+  readonly tenantId: string;
+  readonly eventId: string;
+  readonly kind: "grant.issued" | "grant.narrowed" | "grant.revoked";
+  readonly grantId: string;
+  readonly rootId: string;
+  readonly actorType: string;
+  readonly actorId: string;
+  readonly revision: number;
+  readonly occurredAt: number;
+}
+```
+
+### `DelegationEligibility`
+
+```ts api="@rolebook/sharing"
+type DelegationEligibility = (subjects: readonly ResourceRef[]) => Promise<boolean>;
+```
+
+### `DelegationGrantService`
+
+```ts api="@rolebook/sharing"
+interface DelegationGrantService {
+  checkStrict<Tx>(adapter: import("./strict-delegated-check.js").StrictCheckAdapter<Tx>, load: (tx: Tx) => ServiceCheckInput | Promise<ServiceCheckInput>, options?: {
+    readonly deadlineMs?: number;
+    readonly onInternalError?: (error: unknown) => void;
+  }): Promise<import("./delegated-authority-types.js").DelegatedDecision>;
+  readonly receivingAudience: string;
+  listGrants(input: WriterInput & {
+    readonly request: ListGrantsRequest;
+  }): Promise<ListGrantsResult>;
+  issueRoot(input: KeyedIssueInput): Promise<IdempotentGrantWriteResult>;
+  issueRoot(input: IssueInput): Promise<GrantWriteResult>;
+  issueChild(input: KeyedIssueInput & {
+    readonly parentId: string;
+  }): Promise<IdempotentGrantWriteResult>;
+  issueChild(input: IssueInput & {
+    readonly parentId: string;
+  }): Promise<GrantWriteResult>;
+  narrow(input: WriterInput & {
+    readonly policy: RolebookPolicy;
+    readonly grantId: string;
+    readonly expectedRevision: number;
+    readonly request: unknown;
+  }): Promise<GrantWriteResult>;
+  revoke(input: WriterInput & {
+    readonly grantId: string;
+  }): Promise<GrantWriteResult>;
+}
+```
+
+### `DelegationGrantServiceOptions`
+
+```ts api="@rolebook/sharing"
+interface DelegationGrantServiceOptions {
+  readonly listingCursorKey?: string | Uint8Array | readonly (string | Uint8Array)[];
+  readonly model: DelegationGrantModel;
+  readonly registry: DelegationFactRegistry;
+  readonly receivingAudience: string;
+}
+```
+
+### `DelegationGrantSession`
+
+```ts api="@rolebook/sharing"
+interface DelegationGrantSession {
+  readWrite?(key: GrantWriteKey): Promise<GrantWriteReceipt | undefined>;
+  claimWrite?(key: GrantWriteKey, receipt: GrantWriteReceipt, now: number): Promise<boolean>;
+  readonly decisionEvents?: import("./decision-store.js").DecisionEventSession;
+  sealInstant(): Promise<number>;
+  listGrants?(query: DelegationGrantPageQuery): Promise<readonly unknown[]>;
+  readGrant(tenantId: string, id: string): Promise<unknown>;
+  lockGrants(tenantId: string, ids: readonly string[], mode: "share" | "update"): Promise<readonly unknown[]>;
+  insertGrant(row: DelegationGrantRow): Promise<void>;
+  updateGrant(row: DelegationGrantRow, expectedRevision: number): Promise<boolean>;
+  revokeSubtree(tenantId: string, grantId: string, at: number): Promise<number>;
+  revokeDeeperThan(tenantId: string, rootId: string, depth: number, at: number): Promise<number>;
+  appendAudit(event: DelegationAuditEvent): Promise<void>;
+}
+```
+
+### `DelegationGrantPageQuery`
+
+```ts api="@rolebook/sharing"
+interface DelegationGrantPageQuery {
+  readonly tenantId: string;
+  readonly audience: string;
+  readonly actor: ResourceRef;
+  readonly after: string;
+  readonly now: number;
+  readonly role?: "representedSubject" | "issuer";
+  readonly includeRevoked?: boolean;
+  readonly includeExpired?: boolean;
+  readonly includeInactive: boolean;
+  readonly take: number;
+}
+```
+
+### `DelegationGrantSummary`
+
+```ts api="@rolebook/sharing"
+interface DelegationGrantSummary {
+  readonly id: string;
+  readonly representedSubject: ResourceRef;
+  readonly issuer: ResourceRef;
+  readonly delegate: ResourceRef;
+  readonly revision: number;
+  readonly expiresAt: number;
+  readonly status: "revoked" | "expired" | "scheduled" | "active";
+}
+```
+
+### `ListGrantsRequest`
+
+```ts api="@rolebook/sharing"
+interface ListGrantsRequest {
+  readonly role?: "representedSubject" | "issuer";
+  readonly includeRevoked?: boolean;
+  readonly includeExpired?: boolean;
+  readonly limit: number;
+  readonly cursor?: string;
+  readonly includeInactive?: boolean;
+}
+```
+
+### `ListGrantsResult`
+
+```ts api="@rolebook/sharing"
+type ListGrantsResult = {
+  readonly ok: true;
+  readonly grants: readonly DelegationGrantSummary[];
+  readonly nextCursor?: string;
+} | Exclude<GrantWriteResult, {
+  readonly ok: true;
+}>;
+```
+
+### `GrantWriteResult`
+
+```ts api="@rolebook/sharing"
+type GrantWriteResult = {
+  readonly ok: true;
+  readonly grant: DelegationGrantRecord;
+  readonly revoked?: number;
+} | {
+  readonly ok: false;
+  readonly code: "INVALID_REQUEST" | "REFUSED" | "UNAVAILABLE" | "CONFLICT";
+  readonly reason: string;
+};
+```
+
+### `IssueInput`
+
+```ts api="@rolebook/sharing"
+interface IssueInput extends WriterInput {
+  readonly expiry?: DelegatedExpiryEvidence;
+  readonly policy: RolebookPolicy;
+  readonly eligible: DelegationEligibility;
+  readonly resolveAnchor: DelegationAnchorResolver;
+  readonly request: unknown;
+}
+```
+
+### `WriterInput`
+
+```ts api="@rolebook/sharing"
+interface WriterInput {
+  readonly session: DelegationGrantSession;
+  readonly tenantId: string;
+  readonly trustedActor: ResourceRef;
+  readonly dispatch: Dispatch;
+}
+```
+
+### `checkDelegated`
+
+```ts api="@rolebook/sharing"
+function checkDelegated(input: DelegatedCheckInput): Promise<DelegatedDecision>;
+```
+
+### `DelegatedCheckFacts`
+
+```ts api="@rolebook/sharing"
+interface DelegatedCheckFacts {
+  readonly classes: readonly DelegationFactClass[];
+  readonly loaders: readonly string[];
+  readonly registryDigest: string;
+}
+```
+
+### `DelegatedExpiryEvidence`
+
+The transaction records the earliest expiry across the identities, assignments and resource memberships used for the decision. Supply an exclusive epoch-millisecond deadline, or `null` when every dependency is permanent.
+
+```ts api="@rolebook/sharing"
+interface DelegatedExpiryEvidence {
+  readonly earliest: number | null;
+}
+```
+
+### `DelegatedCheckInput`
+
+```ts api="@rolebook/sharing"
+interface DelegatedCheckInput {
+  readonly expiry?: DelegatedExpiryEvidence;
+  readonly decisionAudit?: {
+    readonly mode: "strict";
+    readonly session: import("./decision-store.js").DecisionEventSession;
+  };
+  readonly service: DelegationGrantService;
+  readonly session: DelegationGrantSession;
+  readonly tenantId: string;
+  readonly trustedActor: ResourceRef;
+  readonly dispatch: unknown;
+  readonly policy: RolebookPolicy;
+  readonly tuple: DelegationTuple;
+  readonly resource: TrustedResource;
+  readonly eligible: DelegationEligibility;
+  readonly resolveAnchor: DelegationAnchorResolver;
+  readonly loadPartyBinding: (party: ResourceRef, facts: DelegatedCheckFacts) => Promise<DelegatedCheckPartyBinding | undefined>;
+  readonly loadDurableContext?: (loaders: readonly string[]) => Promise<Readonly<Record<string, unknown>>>;
+}
+```
+
+### `DelegatedCheckPartyBinding`
+
+```ts api="@rolebook/sharing"
+interface DelegatedCheckPartyBinding {
+  readonly subject: Subject;
+  readonly principals?: readonly ResourceRef[];
+  readonly assignments: readonly RoleAssignment[];
+}
+```
+
+### `AuditUnavailableError`
+
+```ts api="@rolebook/sharing"
+class AuditUnavailableError extends Error {
+  readonly code: "AUDIT_UNAVAILABLE";
+  constructor();
+}
+```
+
+### `DecisionAuditOptions`
+
+```ts api="@rolebook/sharing"
+interface DecisionAuditOptions {
+  readonly mode: "strict" | "best-effort";
+  readonly sink: DecisionEventSink;
+  readonly deadlineMs?: number;
+  readonly allowlistedAttributes?: (context: TenantContext) => DecisionEvent["allowlistedAttributes"];
+}
+```
+
+### `DecisionEventCursor`
+
+```ts api="@rolebook/sharing"
+interface DecisionEventCursor {
+  readonly evaluatedAt: number;
+  readonly decisionId: string;
+}
+```
+
+### `DecisionEventQuery`
+
+```ts api="@rolebook/sharing"
+interface DecisionEventQuery {
+  readonly tenantId: string;
+  readonly since?: number;
+  readonly until?: number;
+  readonly limit: number;
+  readonly cursor?: DecisionEventCursor;
+}
+```
+
+### `DecisionEventSession`
+
+```ts api="@rolebook/sharing"
+interface DecisionEventSession {
+  append(event: DecisionEvent): Promise<void>;
+}
+```
+
+### `DecisionEventStore`
+
+```ts api="@rolebook/sharing"
+interface DecisionEventStore extends DecisionEventSink {
+  read(query: DecisionEventQuery): Promise<readonly DecisionEvent[]>;
+  pruneDecisionEvents(input: {
+    readonly olderThan: number;
+  }): Promise<number>;
+}
+```
+
+### `createRestoreEpochAuthority`
+
+```ts api="@rolebook/sharing"
+function createRestoreEpochAuthority(coordinator: RestoreEpochCoordinator, now: () => number): RestoreEpochAuthority;
+```
+
+### `RestoreEpochUnavailableError`
+
+```ts api="@rolebook/sharing"
+class RestoreEpochUnavailableError extends Error {
+  readonly reason = "epoch_unavailable";
+  constructor();
+}
+```
+
+### `createMemoryRestoreEpochCoordinator`
+
+```ts api="@rolebook/sharing"
+function createMemoryRestoreEpochCoordinator(): Readonly<{
+  publish(raw: RestoreEpochLease): void;
+  read({ authority }: RestoreEpochAdmission): Promise<{
+    lease: RestoreEpochLease;
+    highWater: string;
+    epochAtHighWater: string;
+    firstSequenceForEpoch: string;
+  } | null>;
+}>;
+```
+
+### `MAX_EPOCH_COUNTER`
+
+```ts api="@rolebook/sharing"
+const MAX_EPOCH_COUNTER = "9223372036854775807";
+```
+
+### `toCheckpointTrustedEpochLease`
+
+```ts api="@rolebook/sharing"
+function toCheckpointTrustedEpochLease(options: RestoreEpochBridgeOptions): Promise<CheckpointTrustedState["epochLease"] | null>;
+```
+
+### `toHierarchyEpochProvider`
+
+```ts api="@rolebook/sharing"
+function toHierarchyEpochProvider(options: RestoreEpochBridgeOptions): HierarchyEpochProvider;
+```
+
+### `toRestoreEpochGate`
+
+```ts api="@rolebook/sharing"
+function toRestoreEpochGate({ source, now, authority, signal, }: RestoreEpochBridgeOptions): Promise<AdmittedRestoreEpochGate | null>;
+```
+
+### `RestoreEpochAdmission`
+
+```ts api="@rolebook/sharing"
+interface RestoreEpochAdmission {
+  readonly authority: Omit<CheckpointAuthority, "restoreEpoch">;
+  readonly signal?: AbortSignal;
+}
+```
+
+### `RestoreEpochBridgeOptions`
+
+```ts api="@rolebook/sharing"
+interface RestoreEpochBridgeOptions extends RestoreEpochAdmission {
+  readonly source: RestoreEpochAuthority;
+  readonly now: () => number;
+}
+```
+
+### `AdmittedRestoreEpochGate`
+
+```ts api="@rolebook/sharing"
+interface AdmittedRestoreEpochGate extends RestoreEpochGate {
+  readonly lease: RestoreEpochLease;
+  validAt(time: number): boolean;
+}
+```
+
+### `RestoreEpochAuthority`
+
+```ts api="@rolebook/sharing"
+interface RestoreEpochAuthority {
+  admitLease(input: RestoreEpochAdmission): Promise<RestoreEpochLease | null>;
+}
+```
+
+### `RestoreEpochLease`
+
+```ts api="@rolebook/sharing"
+interface RestoreEpochLease {
+  readonly authority: Omit<CheckpointAuthority, "restoreEpoch">;
+  readonly restoreEpoch: string;
+  readonly epochSequence: string;
+  readonly generation: string;
+  readonly observedAtMs: number;
+  readonly expiresAtMs: number;
+}
+```
+
+### `RestoreEpochCoordinator`
+
+```ts api="@rolebook/sharing"
+interface RestoreEpochCoordinator {
+  read(input: RestoreEpochAdmission): Promise<{
+    readonly lease: RestoreEpochLease;
+    readonly highWater: string;
+    readonly epochAtHighWater: string;
+    readonly firstSequenceForEpoch: string;
+  } | null>;
+}
+```
+
+### `HierarchyEpochProvider`
+
+```ts api="@rolebook/sharing"
+type HierarchyEpochProvider = () => Promise<AdmittedRestoreEpochGate | null>;
+```
+
+### `createDelegatedAttemptSealer`
+
+```ts api="@rolebook/sharing"
+function createDelegatedAttemptSealer(options: {
+  readonly key: unknown;
+  readonly source: RestoreEpochAuthority;
+  readonly authority: RestoreEpochLease["authority"];
+  readonly now: () => number;
+}): Readonly<{
+  issueForExecution: (identity: DelegatedOutcomeIdentity, intent: unknown) => Promise<Readonly<{
+    token: DelegatedAttemptHandle;
+    gate: AdmittedRestoreEpochGate;
+    handle: Readonly<{
+      identity: DelegatedOutcomeIdentity & {
+        readonly lookupKey: string;
+      };
+      intentDigest: string;
+    }>;
+  }> | null>;
+  issue(identity: DelegatedOutcomeIdentity, intent: unknown): Promise<DelegatedAttemptHandle | null>;
+  open: (token: DelegatedAttemptHandle, trusted: {
+    readonly tenantId: string;
+    readonly actor: ResourceRef;
+  }) => Promise<Readonly<{
+    gate: AdmittedRestoreEpochGate;
+    handle: Readonly<{
+      identity: DelegatedOutcomeIdentity & {
+        readonly lookupKey: string;
+      };
+      intentDigest: string;
+    }>;
+  }> | null>;
+  openForExecution(token: DelegatedAttemptHandle, identity: DelegatedOutcomeIdentity, intent: unknown): Promise<{
+    gate: AdmittedRestoreEpochGate;
+    handle: Readonly<{
+      identity: DelegatedOutcomeIdentity & {
+        readonly lookupKey: string;
+      };
+      intentDigest: string;
+    }>;
+    token: DelegatedAttemptHandle;
+  } | null>;
+}>;
+```
+
+### `DelegatedAttemptHandle`
+
+```ts api="@rolebook/sharing"
+type DelegatedAttemptHandle = string & {
+  readonly [sealed]: true;
+};
+```
+
+### `resolveOutcome`
+
+```ts api="@rolebook/sharing"
+function resolveOutcome(writer: {
+  readonly resolveOutcome: (token: DelegatedAttemptHandle) => Promise<ResolvedOutcome>;
+}, token: DelegatedAttemptHandle): Promise<ResolvedOutcome>;
+```
+
+An empty pair records a terminal void on the scoped writer. See [recovery statuses](/docs/sharing/delegated-authority#recovering-a-sealed-attempt).
+
+### `ResolvedOutcome`
+
+```ts api="@rolebook/sharing"
+type ResolvedOutcome = {
+  readonly status: "receipt";
+  readonly receipt: unknown;
+} | {
+  readonly status: "void";
+} | {
+  readonly status: "conflict";
+} | {
+  readonly status: "unknown";
+} | {
+  readonly status: "unavailable";
+};
+```
+
+### `DelegatedWriteOptions`
+
+```ts api="@rolebook/sharing"
+interface DelegatedWriteOptions {
+  readonly dispatch: DelegatedDispatch;
+  readonly attemptHandle?: DelegatedAttemptHandle;
+}
+```
+
+Pass the authenticated actor’s delegated dispatch and, on retry, the handle from the original attempt.
+
+### `DelegatedWriteAuthority`
+
+```ts api="@rolebook/sharing"
+interface DelegatedWriteAuthority<Tx> {
+  readonly service: DelegationGrantService;
+  readonly resolveAnchor: (tx: Tx, tenantId: string, resource: ResourceRef) => Promise<{
+    readonly incarnationId: string;
+  } | undefined>;
+  readonly loadDurableContext?: (tx: Tx, scope: TenantContext, loaders: readonly string[]) => Promise<Readonly<Record<string, unknown>>>;
+}
+```
+
+Bind grant resolution, live resource incarnations and registered durable context loaders to the active write transaction.
+
+### `DelegatedWriteError`
+
+```ts api="@rolebook/sharing"
+class DelegatedWriteError extends Error {
+  readonly code: "REFUSED" | "CONFLICT" | "OUTCOME_VOID" | "UNAVAILABLE";
+  readonly attemptHandle?: DelegatedAttemptHandle | undefined;
+  constructor(code: "REFUSED" | "CONFLICT" | "OUTCOME_VOID" | "UNAVAILABLE", attemptHandle?: DelegatedAttemptHandle | undefined);
+}
+```
+
+Inspect the error code and retain its attempt handle for outcome recovery.
+
+### `createMemoryDelegationGrantStore`
+
+```ts api="@rolebook/sharing"
+function createMemoryDelegationGrantStore(clock?: () => number): {
+  auditEvents: () => {
+    tenantId: string;
+    eventId: string;
+    kind: "grant.issued" | "grant.narrowed" | "grant.revoked";
+    grantId: string;
+    rootId: string;
+    actorType: string;
+    actorId: string;
+    revision: number;
+    occurredAt: number;
+  }[];
+  transaction<T>(work: (session: DelegationGrantSession) => Promise<T>): Promise<T>;
+};
+```
+
+### `GrantWriteKey`
+
+```ts api="@rolebook/sharing"
+interface GrantWriteKey {
+  readonly tenantId: string;
+  readonly actor: ResourceRef;
+  readonly op: "issueRoot" | "issueChild";
+  readonly idempotencyKey: string;
+}
+```
+
+### `GrantWriteReceipt`
+
+```ts api="@rolebook/sharing"
+interface GrantWriteReceipt {
+  readonly intentDigest: string;
+  readonly grantId: string;
+}
+```
+
+### `IdempotentGrantWriteResult`
+
+```ts api="@rolebook/sharing"
+type IdempotentGrantWriteResult = {
+  readonly ok: true;
+  readonly code: "APPLIED" | "ALREADY_APPLIED";
+  readonly grantId: string;
+} | Exclude<GrantWriteResult, {
+  ok: true;
+}>;
+```
+
+### `KeyedIssueInput`
+
+```ts api="@rolebook/sharing"
+type KeyedIssueInput = (IssueInput | (WriterInput & {
+  readonly request: unknown;
+  readonly loadAuthority: () => Promise<IssueFacts>;
+})) & {
+  readonly idempotencyKey: string;
+};
+```
+
+### `StrictCheckAdapter`
+
+```ts api="@rolebook/sharing"
+interface StrictCheckAdapter<Tx> {
+  checkDelegatedStrict(load: StrictCheckLoader<Tx>, options?: {
+    readonly deadlineMs?: number;
+    readonly onInternalError?: (error: unknown) => void;
+  }): Promise<DelegatedDecision>;
+}
+```
+
+### `CheckFacts`
+
+```ts api="@rolebook/sharing"
+type CheckFacts = Pick<DelegatedCheckInput, "expiry" | "eligible" | "resolveAnchor" | "loadPartyBinding" | "loadDurableContext" | "policy" | "resource"> & Pick<DelegatedCheckInput["tuple"], "incarnationId" | "ancestry">;
+```
+
+### `IssueFacts`
+
+```ts api="@rolebook/sharing"
+type IssueFacts = Pick<DelegatedCheckInput, "expiry" | "eligible" | "resolveAnchor" | "policy">;
+```
+
+### `DelegatedDispatchOptions`
+
+```ts api="@rolebook/sharing"
+interface DelegatedDispatchOptions<Tx> {
+  readonly service: DelegationGrantService;
+  readonly adapter: StrictCheckAdapter<Tx>;
+  transaction<T>(work: (tx: Tx) => Promise<T>): Promise<T>;
+  grantSession(tx: Tx): Promise<DelegationGrantSession>;
+  loadCheck(tx: Tx, context: TenantContext, resource: ResourceRef): Promise<CheckFacts | undefined>;
+  loadIssue(tx: Tx, context: TenantContext): Promise<IssueFacts>;
+  loadPolicy(tx: Tx, context: TenantContext): Promise<DelegatedCheckInput["policy"]>;
+  protectedWriter(context: TenantContext): {
+    resolveOutcomeForIntent(token: DelegatedAttemptHandle, intent: unknown): Promise<ResolvedOutcome>;
+  };
+}
+```

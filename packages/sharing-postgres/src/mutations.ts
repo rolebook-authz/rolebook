@@ -1,0 +1,765 @@
+import type {
+	AdapterMutation,
+	ApplyMutationRequest,
+	ApplyMutationResult,
+	SharingMutationResult,
+} from "@rolebook/sharing";
+import { missingFactFenceMessage } from "@rolebook/sharing";
+import {
+	validEpochMs,
+	fenceSharingMutation,
+	governedEffectCommand,
+	governedEnrolledEffect,
+	type HierarchyEnteredMutation,
+	type HierarchyMutationEntry,
+	type HierarchyReadRuntime,
+	HierarchyUnavailableError,
+	isGovernedExecutionKey,
+	mutationHooksOf,
+	policyFenceRefusal,
+	refuseGovernedDirectMutation,
+} from "@rolebook/sharing/internal/transaction-runtime";
+import { StoppedMutationError } from "./errors.js";
+import { governedEffectGrant, type GovernedEffectGrant } from "./governance-effect-grant.js";
+import {
+	admitPostgresGroupGraph,
+	comparePostgresGroupLineage,
+	confirmAfterGraphCorruption,
+	isGraphFact,
+	lockPostgresGraphSubjects,
+} from "./group-graph-fence.js";
+import { runEnrolledPostgresMutation } from "./hierarchy-mutations.js";
+import { postgresHierarchyReadConfiguration } from "./hierarchy-reads.js";
+import { storageInheriting } from "./inherited-flat-refusal.js";
+import { type HookedTransaction, withHookedSerializableRetry } from "./mutation-transaction.js";
+import { asString, first, optionalDateFrom, subjectValues, values } from "./rows.js";
+import {
+	isRetryableSerializationError,
+	type ParameterizedSqlExecutor,
+	type SqlRow,
+	withSerializableRetry,
+} from "./sql.js";
+import {
+	appendAudit,
+	bumpSharingRevision,
+	deleteMember,
+	expiryClock,
+	expiryNowSql,
+	classifyBeforeClosedKey,
+	classifyWriterTenant,
+	flatWriterBarrier,
+	insertMember,
+	lockExpectedResource,
+	lockOwner,
+	ownerRowFor,
+	type PostgresAdapterContext,
+	readIdempotency,
+	recordIdempotency,
+	validPostgresId,
+	validResourceKey,
+} from "./statements.js";
+
+type MutationOf<TKind extends AdapterMutation["kind"]> = Extract<
+	AdapterMutation,
+	{ readonly kind: TKind }
+>;
+
+/*
+ * Each handler writes one mutation kind inside the mutation transaction, after the resource row,
+ * identities, authorization facts, and invitation recipient are locked and checked. It returns a
+ * result to stop the mutation, or `undefined` to let `applyMutation` advance the sharing revision
+ * and record the idempotency key and audit event. A stopped mutation rolls back: see
+ * `StoppedMutationError`.
+ */
+
+async function rejectOwnerSubject(
+	context: PostgresAdapterContext,
+	executor: ParameterizedSqlExecutor,
+	input: ApplyMutationRequest,
+	subject: MutationOf<"grantRole">["subject"],
+): Promise<ApplyMutationResult | undefined> {
+	const owner = await ownerRowFor(context, executor, input.tenantId, input.resourceId, subject);
+	return owner.rowCount > 0 ? { status: "invalid", reason: "last_owner" } : undefined;
+}
+
+async function grantRole(
+	context: PostgresAdapterContext,
+	executor: ParameterizedSqlExecutor,
+	input: ApplyMutationRequest,
+	mutation: MutationOf<"grantRole">,
+): Promise<ApplyMutationResult | undefined> {
+	const ownerConflict = await rejectOwnerSubject(context, executor, input, mutation.subject);
+	if (ownerConflict) return ownerConflict;
+	const inserted = await insertMember(
+		context,
+		executor,
+		{
+			tenantId: input.tenantId,
+			resourceId: input.resourceId,
+			subject: mutation.subject,
+			role: mutation.role,
+			createdAt: input.audit.occurredAt,
+			createdBy: input.actor,
+			expiresAt: mutation.expiresAt ?? null,
+		},
+		"replaceExpired",
+	);
+	// A live row conflicts; an expired one grants nothing and was replaced.
+	return inserted.rowCount === 1 ? undefined : { status: "invalid", reason: "member_exists" };
+}
+
+async function changeRole(
+	context: PostgresAdapterContext,
+	executor: ParameterizedSqlExecutor,
+	input: ApplyMutationRequest,
+	mutation: MutationOf<"changeRole">,
+): Promise<ApplyMutationResult | undefined> {
+	const ownerConflict = await rejectOwnerSubject(context, executor, input, mutation.subject);
+	if (ownerConflict) return ownerConflict;
+	const { memberTable } = context;
+	// An expired row is changed too: that is how an expired member is reinstated. An absent
+	// expiry keeps the stored one, a date replaces it, and `null` makes the membership permanent.
+	const changed = await executor.query(
+		`UPDATE ${memberTable} SET role = $5, expires_at = CASE WHEN $6::boolean THEN $7::timestamptz ELSE expires_at END
+WHERE tenant_id = $1 AND resource_id = $2 AND subject_type = $3 AND subject_id = $4`,
+		values(
+			input.tenantId,
+			input.resourceId,
+			...subjectValues(mutation.subject),
+			mutation.role,
+			mutation.expiresAt !== undefined,
+			mutation.expiresAt ?? null,
+		),
+	);
+	return changed.rowCount === 1 ? undefined : { status: "not_found" };
+}
+
+async function revokeMember(
+	context: PostgresAdapterContext,
+	executor: ParameterizedSqlExecutor,
+	input: ApplyMutationRequest,
+	mutation: MutationOf<"revokeMember">,
+): Promise<ApplyMutationResult | undefined> {
+	const ownerConflict = await rejectOwnerSubject(context, executor, input, mutation.subject);
+	if (ownerConflict) return ownerConflict;
+	// Expired rows are deleted too, so they can be cleaned up.
+	const removed = await deleteMember(
+		context,
+		executor,
+		input.tenantId,
+		input.resourceId,
+		mutation.subject,
+	);
+	return removed.rowCount === 1 ? undefined : { status: "not_found" };
+}
+
+async function transferOwnership(
+	context: PostgresAdapterContext,
+	executor: ParameterizedSqlExecutor,
+	input: ApplyMutationRequest,
+	mutation: MutationOf<"transferOwnership">,
+): Promise<ApplyMutationResult | undefined> {
+	const { ownerTable } = context;
+	const oldOwner = await lockOwner(context, executor, input.tenantId, input.resourceId);
+	if (!oldOwner) return { status: "not_found" };
+	if (oldOwner.type === mutation.to.type && oldOwner.id === mutation.to.id) {
+		await recordIdempotency(context, executor, input, input.expectedSharingRevision);
+		return {
+			status: "already_applied",
+			sharingRevision: input.expectedSharingRevision,
+		};
+	}
+	await deleteMember(context, executor, input.tenantId, input.resourceId, mutation.to);
+	const changed = await executor.query(
+		`UPDATE ${ownerTable} SET subject_type = $3, subject_id = $4, created_at = $5, created_by_type = $6, created_by_id = $7
+WHERE tenant_id = $1 AND resource_id = $2`,
+		values(
+			input.tenantId,
+			input.resourceId,
+			...subjectValues(mutation.to),
+			input.audit.occurredAt,
+			...subjectValues(input.actor),
+		),
+	);
+	if (changed.rowCount !== 1) return { status: "not_found" };
+	if (mutation.formerOwnerRole) {
+		await insertMember(
+			context,
+			executor,
+			{
+				tenantId: input.tenantId,
+				resourceId: input.resourceId,
+				subject: oldOwner,
+				role: mutation.formerOwnerRole,
+				createdAt: input.audit.occurredAt,
+				createdBy: input.actor,
+				expiresAt: null,
+			},
+			"replaceRole",
+		);
+	}
+	return undefined;
+}
+
+async function issueInvitation(
+	context: PostgresAdapterContext,
+	executor: ParameterizedSqlExecutor,
+	input: ApplyMutationRequest,
+	mutation: MutationOf<"issueInvitation">,
+): Promise<ApplyMutationResult | undefined> {
+	const { invitationTable } = context;
+	const invitation = mutation.invitation;
+	const recipient = invitation.recipient;
+	const inserted = await executor.query(
+		`INSERT INTO ${invitationTable} (tenant_id, resource_id, invitation_id, recipient_subject_type, recipient_subject_id, recipient_email, role, token_digest, expires_at, created_at, created_by_type, created_by_id, membership_expires_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT (tenant_id, resource_id, invitation_id) DO NOTHING`,
+		values(
+			input.tenantId,
+			input.resourceId,
+			invitation.id,
+			recipient.type === "subject" ? recipient.subject.type : null,
+			recipient.type === "subject" ? recipient.subject.id : null,
+			recipient.type === "email" ? recipient.email : null,
+			invitation.role,
+			invitation.tokenDigest,
+			invitation.expiresAt,
+			invitation.createdAt,
+			...subjectValues(invitation.createdBy),
+			invitation.membershipExpiresAt ?? null,
+		),
+	);
+	return inserted.rowCount === 1
+		? undefined
+		: { status: "invalid", reason: "invitation_unavailable" };
+}
+
+async function consumeInvitation(
+	context: PostgresAdapterContext,
+	executor: ParameterizedSqlExecutor,
+	input: ApplyMutationRequest,
+	mutation: MutationOf<"consumeInvitation">,
+): Promise<ApplyMutationResult | undefined> {
+	const { invitationTable } = context;
+	const invitation = first(
+		await executor.query<SqlRow>(
+			`UPDATE ${invitationTable} SET consumed_at = $5, consumed_by_type = $6, consumed_by_id = $7
+WHERE tenant_id = $1 AND resource_id = $2 AND invitation_id = $3 AND token_digest = $4
+  AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at > $5
+  AND expires_at > ${expiryNowSql("$11")}
+  AND (($10::text = 'email' AND recipient_email = $8)
+    OR ($10::text = 'subject' AND recipient_subject_type = $8 AND recipient_subject_id = $9))
+RETURNING role, membership_expires_at`,
+			values(
+				input.tenantId,
+				input.resourceId,
+				mutation.invitationId,
+				mutation.tokenDigest,
+				mutation.consumedAt,
+				...subjectValues(mutation.subject),
+				mutation.recipient.type === "email"
+					? mutation.recipient.email
+					: mutation.recipient.subject.type,
+				mutation.recipient.type === "email" ? null : mutation.recipient.subject.id,
+				mutation.recipient.type,
+				expiryClock(context),
+			),
+		),
+	);
+	const role = invitation && asString(invitation.role);
+	const membershipExpiry = invitation && optionalDateFrom(invitation.membership_expires_at);
+	if (!role || !membershipExpiry) return { status: "invalid", reason: "invitation_unavailable" };
+	const owner = await ownerRowFor(
+		context,
+		executor,
+		input.tenantId,
+		input.resourceId,
+		mutation.subject,
+	);
+	if (owner.rowCount === 0) {
+		await insertMember(
+			context,
+			executor,
+			{
+				tenantId: input.tenantId,
+				resourceId: input.resourceId,
+				subject: mutation.subject,
+				role,
+				createdAt: mutation.consumedAt,
+				createdBy: input.actor,
+				expiresAt: membershipExpiry.present ? membershipExpiry.at : null,
+			},
+			// Acceptance never changes a live member's role or expiry, but replaces an expired one.
+			"replaceExpired",
+		);
+	}
+	return undefined;
+}
+
+async function revokeInvitation(
+	context: PostgresAdapterContext,
+	executor: ParameterizedSqlExecutor,
+	input: ApplyMutationRequest,
+	mutation: MutationOf<"revokeInvitation">,
+): Promise<ApplyMutationResult | undefined> {
+	const { invitationTable } = context;
+	const revoked = await executor.query(
+		`UPDATE ${invitationTable} SET revoked_at = $4, revoked_by_type = $5, revoked_by_id = $6
+WHERE tenant_id = $1 AND resource_id = $2 AND invitation_id = $3 AND consumed_at IS NULL AND revoked_at IS NULL`,
+		values(
+			input.tenantId,
+			input.resourceId,
+			mutation.invitationId,
+			mutation.revokedAt,
+			...subjectValues(mutation.revokedBy),
+		),
+	);
+	return revoked.rowCount === 1
+		? undefined
+		: { status: "invalid", reason: "invitation_unavailable" };
+}
+
+async function applySqlMutation(
+	context: PostgresAdapterContext,
+	executor: ParameterizedSqlExecutor,
+	input: ApplyMutationRequest,
+): Promise<ApplyMutationResult | undefined> {
+	const { mutation } = input;
+	switch (mutation.kind) {
+		case "grantRole":
+			return grantRole(context, executor, input, mutation);
+		case "changeRole":
+			return changeRole(context, executor, input, mutation);
+		case "revokeMember":
+			return revokeMember(context, executor, input, mutation);
+		case "transferOwnership":
+			return transferOwnership(context, executor, input, mutation);
+		case "issueInvitation":
+			return issueInvitation(context, executor, input, mutation);
+		case "consumeInvitation":
+			return consumeInvitation(context, executor, input, mutation);
+		case "revokeInvitation":
+			return revokeInvitation(context, executor, input, mutation);
+	}
+}
+
+/**
+ * Lock and compare every identity fact the mutation was authorized with, in this transaction:
+ * the required tenant identities, any mapped workspace authorization facts, and, when an
+ * invitation is consumed, its recipient binding.
+ */
+async function fenceMutation(
+	context: PostgresAdapterContext,
+	transaction: ParameterizedSqlExecutor,
+	input: ApplyMutationRequest,
+	beforeFacts?: () => Promise<void>,
+): Promise<ApplyMutationResult | undefined> {
+	const { options } = context;
+	const { tenantId } = input;
+	const fenced = await fenceSharingMutation(input, {
+		groupSubjectTypes: context.groupSubjectTypes,
+		lockEligibleSubjects: (subjects) =>
+			options.lockEligibleSubjects({ executor: transaction, tenantId, ...subjects }),
+		revalidateAuthorizationFacts: options.revalidateAuthorizationFacts
+			? async (facts) =>
+					options.revalidateAuthorizationFacts?.({ executor: transaction, tenantId, facts })
+			: undefined,
+		lockInvitationRecipient: async (verification) =>
+			options.lockInvitationRecipient?.({ executor: transaction, verification }),
+		isGraphFact,
+		warnMissingFactFence: (facts) =>
+			context.warnOnce(
+				missingFactFenceMessage(
+					"PostgreSQL sharing adapter",
+					facts,
+					"For team facts use createPostgresTeamFences() from @rolebook/teams/sql.",
+				),
+			),
+		...(beforeFacts ? { beforeFacts } : {}),
+	});
+	// Changed facts roll back with nothing written; the sharing module authorizes again.
+	if (fenced === "conflict") throw new StoppedMutationError({ status: "conflict" });
+	return fenced;
+}
+
+/** Advance the sharing revision by compare-and-swap, then record idempotency and audit. */
+async function commitSqlMutation(
+	context: PostgresAdapterContext,
+	transaction: ParameterizedSqlExecutor,
+	input: ApplyMutationRequest,
+): Promise<ApplyMutationResult> {
+	const revision = await bumpSharingRevision(
+		context,
+		transaction,
+		input.tenantId,
+		input.resourceId,
+		input.expectedSharingRevision,
+	);
+	// The handler has already written: a failed compare-and-swap, including one against a
+	// re-created row that has no owner yet, must not commit that write.
+	if (!revision) throw new StoppedMutationError({ status: "conflict" });
+	await recordIdempotency(context, transaction, input, revision);
+	await appendAudit(context, transaction, input.audit, "live owner");
+	return { status: "applied", sharingRevision: revision };
+}
+
+async function invitationCreatorSubject(
+	context: PostgresAdapterContext,
+	transaction: ParameterizedSqlExecutor,
+	input: ApplyMutationRequest,
+): Promise<{ readonly type: string; readonly id: string } | undefined> {
+	const mutation = input.mutation;
+	if (mutation.kind !== "consumeInvitation") return undefined;
+	const row = first(
+		await transaction.query<SqlRow>(
+			`SELECT created_by_type, created_by_id, consumed_at FROM ${context.invitationTable}
+WHERE tenant_id = $1 AND resource_id = $2 AND invitation_id = $3 FOR SHARE`,
+			[input.tenantId, input.resourceId, mutation.invitationId],
+		),
+	);
+	// An already-consumed invitation does not run the effect. Its creator is historical and is
+	// not a subject of this attempt.
+	if (!row || row.consumed_at != null) return undefined;
+	const type = asString(row.created_by_type);
+	const id = asString(row.created_by_id);
+	return type && id ? { type, id } : undefined;
+}
+
+async function applyMutationInTransaction(
+	context: PostgresAdapterContext,
+	transaction: ParameterizedSqlExecutor,
+	input: ApplyMutationRequest,
+	grant?: GovernedEffectGrant,
+	hooked?: HookedTransaction,
+): Promise<ApplyMutationResult> {
+	// R6: the writer barrier and admission probe precede every other snapshot-taking statement.
+	await flatWriterBarrier(context, transaction, [input.tenantId]);
+	// Gg share and graph state before the resource lock. Registry and membership stay at E.
+	const gate = await admitPostgresGroupGraph(context, transaction, input.tenantId);
+	// A hooked caller's admission, before any effect; a throw rolls the transaction back.
+	if (hooked) await hooked.hooks.enter(hooked.tx);
+	// A stored key is answered after the current route and before lineage comparison. The effect
+	// will not run, so it does not need a fresh fact set. A missing key continues.
+	const authorized = governedEffectGrant(grant, input.mutation.kind);
+	const replay = await readIdempotency(context, transaction, input);
+	if (replay.status !== "missing") {
+		if (authorized && replay.status === "already_applied") return { status: "conflict" };
+		return replay;
+	}
+	if (!authorized) {
+		const governed = await refuseGovernedDirectMutation(
+			context.options.governanceGate,
+			transaction,
+			input,
+			isRetryableSerializationError,
+		);
+		if (governed) throw new StoppedMutationError(governed);
+	}
+	const checked = await lockExpectedResource(context, transaction, {
+		tenantId: input.tenantId,
+		resourceId: input.resourceId,
+		expectedResourceVersion: input.expectedResourceVersion,
+		// The revision column is read back as text, so compare the expected revision as text.
+		expectedSharingRevision: String(input.expectedSharingRevision),
+	});
+	if (checked === "not_found") return { status: "not_found" };
+	if (checked === "conflict") return { status: "conflict" };
+	if (
+		gate.kind === "flat" &&
+		(input.requiredAuthorizationFacts ?? []).some((fact) => isGraphFact(fact))
+	)
+		throw new HierarchyUnavailableError("lineage_invalid");
+	const invitationCreator =
+		gate.kind === "nested"
+			? await invitationCreatorSubject(context, transaction, input)
+			: undefined;
+	const lineageSubjects = invitationCreator ? [invitationCreator] : [];
+	const fencePolicy = context.options.fencePolicy;
+	if (fencePolicy) {
+		if (!input.expectedPolicy) return { status: "invalid", reason: "policy_unfenced" };
+		const refused = policyFenceRefusal(
+			await fencePolicy({
+				executor: transaction,
+				tenantId: input.tenantId,
+				expectedPolicy: input.expectedPolicy,
+			}),
+		);
+		if (refused) return refused;
+	}
+	const fenced = await fenceMutation(context, transaction, input, async () => {
+		if (gate.kind !== "nested") return;
+		await lockPostgresGraphSubjects(context, transaction, gate, {
+			tenantId: input.tenantId,
+			actor: input.actor,
+			subjects: lineageSubjects,
+		});
+	});
+	if (fenced) return fenced;
+	if (gate.kind === "nested") {
+		const lineage = await comparePostgresGroupLineage(context, transaction, gate, {
+			tenantId: input.tenantId,
+			actor: input.actor,
+			subjects: lineageSubjects,
+			facts: input.requiredAuthorizationFacts ?? [],
+			directoryLock: "none",
+		});
+		if (lineage === "conflict") throw new StoppedMutationError({ status: "conflict" });
+	}
+	const stopped = await applySqlMutation(context, transaction, input);
+	// A transfer to the current owner deliberately commits only its idempotency record. That record
+	// is a fresh write, so a hooked caller completes with it.
+	if (stopped?.status === "already_applied") {
+		if (hooked) await hooked.hooks.beforeCommit(hooked.tx, String(stopped.sharingRevision));
+		return stopped;
+	}
+	if (stopped) throw new StoppedMutationError(stopped);
+	const committed = await commitSqlMutation(context, transaction, input);
+	// The revision is known; the hooked caller's completion precedes the final seal.
+	if (hooked && committed.status === "applied")
+		await hooked.hooks.beforeCommit(hooked.tx, String(committed.sharingRevision));
+	if (input.reliedAuthorityExpiries?.length) {
+		let deadline = Infinity;
+		for (const at of input.reliedAuthorityExpiries) {
+			if (!validEpochMs(at)) throw new StoppedMutationError({ status: "conflict" });
+			deadline = Math.min(deadline, at);
+		}
+		const row = first(
+			await transaction.query<SqlRow>(`SELECT (${expiryNowSql("$1")} < $2::timestamptz) AS live`, [
+				expiryClock(context),
+				new Date(deadline),
+			]),
+		);
+		if (row?.live !== true) throw new StoppedMutationError({ status: "conflict" });
+	}
+	return committed;
+}
+
+/**
+ * The routing answer carried by a thrown outcome. An executor must roll back and rethrow; one that
+ * wraps the callback's error instead still carries it as a `cause`, so the chain is followed (at
+ * most eight levels, so a cyclic chain ends). Any other error is not a routing answer.
+ *
+ * A wrapper cannot tell this function whether its rollback succeeded. That is safe: this
+ * transaction wrote only the idempotent barrier row, and the flat writer re-takes the barrier and
+ * re-proves the route in its own transaction, so a failed rollback at worst leaves that row, as
+ * before this change. An executor that cannot roll back must not report the callback's error as
+ * its cause.
+ */
+function routeOutcome(error: unknown): HierarchyEnteredMutation | undefined {
+	let current: unknown = error;
+	for (let depth = 0; depth < 8 && current instanceof Error; depth += 1) {
+		if (current instanceof RouteOutcome) return current.route;
+		current = current.cause;
+	}
+	return undefined;
+}
+
+/** A routing answer, thrown to roll the routing-only transaction back. */
+class RouteOutcome extends Error {
+	constructor(readonly route: HierarchyEnteredMutation) {
+		super("Routing transaction rolled back");
+		this.name = "RouteOutcome";
+	}
+}
+
+/** A non-applied enrolled answer, thrown to roll the writer transaction back. */
+class EnrolledOutcome extends Error {
+	constructor(readonly result: SharingMutationResult) {
+		super("Enrolled mutation rolled back");
+		this.name = "EnrolledOutcome";
+	}
+}
+
+/**
+ * The ordinary SQL handlers + commit (revision CAS, idempotency, audit) for an enrolled writer that
+ * already took its own prefix, E/I fences and P locks. A stopped handler is RETURNED (the enrolled
+ * sentinel then rolls the whole transaction back).
+ */
+export async function applyEnrolledSqlMutation(
+	context: PostgresAdapterContext,
+	transaction: ParameterizedSqlExecutor,
+	input: ApplyMutationRequest,
+	/** Effects on already-held rows that must precede J (the A membership revision). */
+	beforeJ: () => Promise<void>,
+): Promise<ApplyMutationResult> {
+	try {
+		const stopped = await applySqlMutation(context, transaction, input);
+		if (stopped) return stopped;
+		await beforeJ();
+		return await commitSqlMutation(context, transaction, input);
+	} catch (error) {
+		if (error instanceof StoppedMutationError) return error.result;
+		throw error;
+	}
+}
+
+const FLAT_MUTATION: HierarchyEnteredMutation = Object.freeze({ kind: "flat" });
+const CLOSED_MUTATION: HierarchyEnteredMutation = Object.freeze({ kind: "closed" });
+
+/**
+ * W3 sentinel (`HierarchyMutationEntry`): the raw-actor preflight Sharing enters before any generic
+ * gate. One SERIALIZABLE transaction runs the profile binding + writer barrier B S + admission probe
+ * and commits nothing: a routing answer (proved flat, or closed after classification) rolls it back,
+ * so a barrier row first inserted here never outlives a refused mutation. Proved flat ⇒ the routing token; an enrolled
+ * tenant runs the owning enrolled writer (`runEnrolledPostgresMutation`) in THIS transaction when
+ * the adapter carries the internal hierarchy read/writer binding, otherwise it (like a sticky mark,
+ * profile fault, …) throws its typed `HierarchyUnavailableError` (`enrolled`). An unaddressable
+ * RESOURCE id still classifies the tenant through B/A; only after the tenant is PROVED flat does the
+ * generic route answer it with its ordinary not-found. A statically impossible TENANT id closes
+ * before SQL (`closed`: uniform refusal, no proof, no generic route).
+ */
+export async function enteredMutation(
+	context: PostgresAdapterContext,
+	input: Parameters<HierarchyMutationEntry["mutate"]>[0],
+): Promise<HierarchyEnteredMutation> {
+	// Only a statically impossible TENANT closes before SQL (no proof, no generic route). A malformed
+	// resource id still classifies the tenant through B/A: enrolled refuses, proved flat keeps the
+	// generic route's ordinary not-found.
+	if (!validPostgresId(input.tenantId, context.tenantSqlType)) return CLOSED_MUTATION;
+	// On a publicly enabled adapter a resource key the column cannot hold is the command's closed
+	// outcome (as the decision reads answer it), decided after the tenant is classified: a flat
+	// tenant of storage claimed as inheriting refuses by type first, as for any well-formed key.
+	const closedKey =
+		!validResourceKey(context, input.tenantId, input.resourceId) &&
+		postgresHierarchyReadConfiguration(context)?.inheritance !== undefined;
+	// Storage that is not claimed as inheriting keeps the earlier shortcut: no classification.
+	if (closedKey && !storageInheriting(context.options)) return CLOSED_MUTATION;
+	const route = async (
+		transaction: ParameterizedSqlExecutor,
+		hooked?: HookedTransaction,
+	): Promise<HierarchyEnteredMutation> => {
+		const route = await classifyWriterTenant(context, transaction, input.tenantId);
+		if (closedKey) throw new RouteOutcome(CLOSED_MUTATION);
+		// Proved flat: the routing answer needs nothing this transaction wrote. Roll it back so
+		// a barrier row first inserted here does not outlive a mutation that is then refused
+		// (an actor who is not a tenant member). The writer takes its own barrier later.
+		if (route.kind === "flat") throw new RouteOutcome(FLAT_MUTATION);
+		// Enrolled: the owning writer, in THIS transaction (B S and A X already held).
+		const result = await runEnrolledPostgresMutation(
+			context,
+			transaction,
+			route,
+			input,
+			undefined,
+			hooked,
+		);
+		// Every non-applied answer rolls the whole transaction back.
+		if (!result.ok) throw new EnrolledOutcome(result);
+		return Object.freeze({ kind: "enrolled", result });
+	};
+	try {
+		return await (input.hooks
+			? withHookedSerializableRetry(
+					context,
+					input.hooks,
+					(transaction, hooked) => route(transaction, hooked),
+					context.options.serializableRetry,
+				)
+			: withSerializableRetry(
+					context.sql,
+					(transaction) => route(transaction),
+					context.options.serializableRetry,
+				));
+	} catch (error) {
+		if (error instanceof EnrolledOutcome)
+			return Object.freeze({ kind: "enrolled", result: error.result });
+		const routed = routeOutcome(error);
+		if (routed !== undefined) return routed;
+		await confirmAfterGraphCorruption(context.options, error);
+		if (isRetryableSerializationError(error))
+			throw new HierarchyUnavailableError("serialization_conflict", { cause: error });
+		throw error;
+	}
+}
+
+async function applyEnrolledPostgresGovernedEffect(
+	context: PostgresAdapterContext,
+	transaction: ParameterizedSqlExecutor,
+	route: Extract<Awaited<ReturnType<typeof classifyWriterTenant>>, { kind: "enrolled" }>,
+	input: ApplyMutationRequest,
+	grant: GovernedEffectGrant,
+	hierarchy: HierarchyReadRuntime | undefined,
+): Promise<ApplyMutationResult> {
+	if (!hierarchy) throw new HierarchyUnavailableError("enrolled");
+	const effect = governedEnrolledEffect(input);
+	await runEnrolledPostgresMutation(
+		context,
+		transaction,
+		route,
+		{
+			tenantId: input.tenantId,
+			actor: input.actor,
+			resourceId: input.resourceId,
+			command: governedEffectCommand(context.descriptor.resourceType, input),
+			hierarchy,
+			run: effect.run,
+		},
+		grant,
+	);
+	return effect.result();
+}
+
+export async function applyPostgresGovernedEffect(
+	context: PostgresAdapterContext,
+	transaction: ParameterizedSqlExecutor,
+	input: ApplyMutationRequest,
+	grant: GovernedEffectGrant,
+	hierarchy?: HierarchyReadRuntime,
+): Promise<ApplyMutationResult> {
+	if (!governedEffectGrant(grant, input.mutation.kind))
+		throw new TypeError("Governed effect grant does not match the command");
+	try {
+		const route = await classifyWriterTenant(context, transaction, input.tenantId);
+		if (route.kind === "enrolled")
+			return await applyEnrolledPostgresGovernedEffect(
+				context,
+				transaction,
+				route,
+				input,
+				grant,
+				hierarchy,
+			);
+		return await applyMutationInTransaction(context, transaction, input, grant);
+	} catch (error) {
+		if (error instanceof StoppedMutationError) return error.result;
+		throw error;
+	}
+}
+
+export async function applyMutation(
+	context: PostgresAdapterContext,
+	input: ApplyMutationRequest,
+): Promise<ApplyMutationResult> {
+	if (isGovernedExecutionKey(input.idempotencyKey) || isGovernedExecutionKey(input.audit.id))
+		return { status: "not_found" };
+	const { options, sql } = context;
+	// No row can have a key its column type rejects; never send PostgreSQL a raw cast error. On
+	// storage claimed as inheriting the tenant is classified first, as for any other key.
+	if (!validResourceKey(context, input.tenantId, input.resourceId)) {
+		await classifyBeforeClosedKey(context, input.tenantId);
+		return { status: "not_found" };
+	}
+	const write = async (transaction: ParameterizedSqlExecutor, hooked?: HookedTransaction) => {
+		if (options.beforeMutationSnapshot) {
+			await options.beforeMutationSnapshot({
+				executor: transaction,
+				tenantId: input.tenantId,
+			});
+		}
+		return applyMutationInTransaction(context, transaction, input, undefined, hooked);
+	};
+	const hooks = mutationHooksOf(input);
+	try {
+		return await (hooks
+			? withHookedSerializableRetry(
+					context,
+					hooks,
+					(transaction, hooked) => write(transaction, hooked),
+					options.serializableRetry,
+				)
+			: withSerializableRetry(sql, (transaction) => write(transaction), options.serializableRetry));
+	} catch (error) {
+		if (error instanceof StoppedMutationError) return error.result;
+		await confirmAfterGraphCorruption(context.options, error);
+		throw error;
+	}
+}

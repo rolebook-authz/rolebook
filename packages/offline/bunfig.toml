@@ -1,0 +1,7 @@
+env = false
+
+[test]
+# Core and the shared P1 scanner have their own gates. All offline source is gated here.
+coverageThreshold = { lines = 1.0, functions = 1.0 }
+coverageSkipTestFiles = true
+coveragePathIgnorePatterns = ["../../dist/**", "../scalars-p1/**", "tests/**"]

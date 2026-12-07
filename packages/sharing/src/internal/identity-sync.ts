@@ -1,0 +1,469 @@
+import { canonicalValueJson, type ResourceRef, type RoleAssignment } from "@rolebook/core";
+import type { TenantIdentityAdapter, TenantPrincipal } from "../types.js";
+import {
+	identifier,
+	milliseconds,
+	userState,
+	webhookVerifier,
+	type GlobalState,
+	type Provider,
+	type SignedWebhook,
+} from "./identity-webhook.js";
+import { synchronizedProjectionSources } from "./projection-sources.js";
+
+export interface ProjectionFacts {
+	readonly assignments?: readonly RoleAssignment[];
+	readonly groups?: readonly ResourceRef[];
+	readonly attributes?: Readonly<Record<string, unknown>>;
+	/** Include the validity boundary of every time-limited fact, in epoch milliseconds. */
+	readonly expiresAtMs?: readonly number[];
+}
+export interface ProjectionMember extends ProjectionFacts {
+	readonly subjectType?: string;
+	readonly tenantId: string;
+	readonly id: string;
+	readonly eligible: boolean;
+	readonly sourceVersionMs: number;
+}
+export interface ProjectionOptions {
+	readonly tablePrefix?: string;
+	readonly groupSubjectTypes?: readonly string[];
+	readonly webhookSecret: string;
+	readonly toleranceMs?: number;
+	readonly now?: () => number;
+	readonly mapMembership?: (input: {
+		tenantId: string;
+		id: string;
+		data: Readonly<Record<string, unknown>>;
+	}) => ProjectionFacts | Promise<ProjectionFacts>;
+	/** Complete authoritative page, with a source timestamp covering all facts in each row. */
+	readonly listPage?: (input: {
+		tenantId: string;
+		cursor: string | null;
+		limit: number;
+	}) => Promise<{ members: readonly ProjectionMember[]; nextCursor: string | null }>;
+	/** Missing means deleted. Clerk active responses must include both eligibility flags. */
+	readonly getUser?: (input: { userId: string }) => Promise<
+		| {
+				id: string;
+				banned?: boolean;
+				locked?: boolean;
+				deleted?: boolean;
+				updatedAtMs?: number;
+		  }
+		| undefined
+	>;
+	/** Authoritative organization binding for WorkOS group.member_added / group.member_removed. */
+	readonly getGroupMemberOrganizations?: (input: {
+		groupId: string;
+		membershipId: string;
+	}) => Promise<{
+		groupId: string;
+		membershipId: string;
+		groupTenantId: string;
+		membershipTenantId: string;
+	}>;
+	readonly getMembership?: (input: {
+		tenantId: string;
+		userId: string;
+	}) => Promise<ProjectionMember | undefined>;
+}
+type Value = string | number | null;
+interface Sql {
+	query(
+		sql: string,
+		values?: readonly Value[],
+	): Promise<{ rows: readonly Readonly<Record<string, unknown>>[] }>;
+}
+type Transaction = <T>(fn: (tx: Sql) => Promise<T>) => Promise<T>;
+type Table = { readonly table: readonly string[]; readonly groupSubjectTypes: readonly string[] };
+interface Config extends ProjectionOptions {
+	provider: Provider;
+	dialect: "postgres" | "sqlite";
+	schema: string;
+	quoteIdentifier: (parts: readonly string[]) => string;
+	transaction: Transaction;
+}
+function projectionSchema(config: Config) {
+	const pg = config.dialect === "postgres";
+	const name = (suffix: string) =>
+		[config.tablePrefix ?? config.provider, suffix].filter(Boolean).join("_");
+	const qualified = (suffix: string) => config.quoteIdentifier([config.schema, name(suffix)]);
+	const table = Object.freeze([config.schema, name("identity_projection")]);
+	const projection = qualified("identity_projection"),
+		state = qualified("identity_sync_state"),
+		events = qualified("identity_sync_events"),
+		sweeps = qualified("identity_sync_sweeps"),
+		global = qualified("identity_sync_global_revocations");
+	const index = name("identity_projection_revision");
+	const int = pg ? "BIGINT" : "INTEGER",
+		json = pg ? "JSONB" : "TEXT";
+	const keys = "tenant_id TEXT NOT NULL, subject_type TEXT NOT NULL, id TEXT NOT NULL";
+	const pk = "PRIMARY KEY (tenant_id, subject_type, id)";
+	const ddl = [
+		`CREATE TABLE IF NOT EXISTS ${projection} (${keys}, eligible ${pg ? "BOOLEAN NOT NULL" : "INTEGER NOT NULL CHECK (eligible IN (0,1))"}, revision ${int} NOT NULL, assignments ${json} NOT NULL, groups ${json} NOT NULL, attributes ${json} NOT NULL, expires_at ${pg ? "TIMESTAMPTZ" : "INTEGER"}, ${pk})`,
+		`CREATE INDEX IF NOT EXISTS ${config.quoteIdentifier(pg ? [index] : [config.schema, index])} ON ${pg ? projection : config.quoteIdentifier([name("identity_projection")])} (tenant_id, revision)`,
+		`CREATE TABLE IF NOT EXISTS ${events} (provider TEXT NOT NULL,event_id TEXT NOT NULL PRIMARY KEY,received_at ${int} NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS ${state} (${keys},source_version_or_ts ${int} NOT NULL,last_sweep_epoch ${int} NOT NULL,tombstone_at_ms ${int},${pk})`,
+		`CREATE TABLE IF NOT EXISTS ${sweeps} (tenant_id TEXT NOT NULL PRIMARY KEY,active_sweep_epoch ${int} NOT NULL,completed_sweep_epoch ${int} NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS ${global} (provider TEXT NOT NULL,subject_type TEXT NOT NULL,id TEXT NOT NULL,state TEXT NOT NULL CHECK(state IN ('active','banned','locked','deleted')),state_updated_at_ms ${int} NOT NULL,deleted_at_ms ${int},PRIMARY KEY(provider,subject_type,id))`,
+	];
+	return {
+		projection,
+		table,
+		state,
+		events,
+		sweeps,
+		global,
+		migrations: {
+			compile: () => `${ddl.join(";\n")};`,
+			apply: () =>
+				config.transaction(async (tx) => {
+					for (const sql of ddl) await tx.query(sql);
+				}),
+			rollback: () =>
+				[global, sweeps, state, events, projection].map((t) => `DROP TABLE IF EXISTS ${t}`),
+		},
+	};
+}
+function synchronization(config: Config, schema: ReturnType<typeof projectionSchema>) {
+	const { projection, state: syncState, events, sweeps, global: globalUsers } = schema;
+	const pg = config.dialect === "postgres",
+		now = config.now ?? Date.now;
+	const verify = webhookVerifier(
+		config.provider,
+		config.webhookSecret,
+		config.toleranceMs ?? 300000,
+	);
+	const run = (tx: Sql, sql: string, params: readonly Value[] = []) => {
+		let index = 0;
+		return tx.query(pg ? sql.replace(/\?/g, () => `$${++index}`) : sql, params);
+	};
+	const key = "tenant_id=? AND subject_type=? AND id=?";
+	const globalKey = "provider=? AND subject_type='user' AND id=?";
+	const epochFor = `COALESCE((SELECT active_sweep_epoch FROM ${sweeps} WHERE tenant_id=?),0)`;
+	async function writeMember(
+		tx: Sql,
+		tenant: string,
+		member: ProjectionMember,
+		epoch?: number,
+		authoritative = false,
+		tombstoneAtMs?: number,
+	) {
+		const { eligible } = member;
+		const subjectType = identifier(member.subjectType ?? "user");
+		const id = identifier(member.id),
+			ts = milliseconds(member.sourceVersionMs);
+		if (identifier(member.tenantId) !== tenant || typeof eligible !== "boolean")
+			throw new TypeError("Invalid tenant membership");
+		const epochResult = await run(tx, `SELECT ${epochFor} AS epoch`, [tenant]);
+		const active = Number(epochResult.rows[0]?.epoch);
+		if (epoch !== undefined && epoch !== active) throw new Error("Superseded identity sweep");
+		// Only the authoritative lookup may replace facts at an existing watermark.
+		// Preserve the watermark in either case so a delayed delivery cannot replay,
+		// and let a revocation win a millisecond tie conservatively.
+		const max = pg ? "GREATEST" : "MAX";
+		const ordering = authoritative
+			? ""
+			: eligible
+				? "WHERE old.source_version_or_ts < excluded.source_version_or_ts"
+				: "WHERE old.source_version_or_ts < excluded.source_version_or_ts OR (old.source_version_or_ts = excluded.source_version_or_ts AND old.tombstone_at_ms IS NULL)";
+		const result = await run(
+			tx,
+			`INSERT INTO ${syncState} AS old (tenant_id,subject_type,id,source_version_or_ts,last_sweep_epoch,tombstone_at_ms)
+             VALUES (?,?,?,?,?,?)
+             ON CONFLICT(tenant_id,subject_type,id) DO UPDATE SET
+               source_version_or_ts=${max}(old.source_version_or_ts,excluded.source_version_or_ts),
+              last_sweep_epoch=excluded.last_sweep_epoch,tombstone_at_ms=excluded.tombstone_at_ms
+            ${ordering} RETURNING id`,
+			[tenant, subjectType, id, ts, active, eligible ? null : (tombstoneAtMs ?? ts)],
+		);
+		if (!result.rows.length) {
+			if (epoch !== undefined)
+				await run(tx, `UPDATE ${syncState} SET last_sweep_epoch=? WHERE ${key}`, [
+					epoch,
+					tenant,
+					subjectType,
+					id,
+				]);
+			return;
+		}
+		let expiry: number | null = null;
+		const boundaries = member.expiresAtMs ?? [];
+		if (!Array.isArray(boundaries)) throw new TypeError("Invalid projection expiry boundaries");
+		for (let i = 0; i < boundaries.length; i++) {
+			const boundary = milliseconds(boundaries[i]);
+			expiry = expiry === null ? boundary : Math.min(expiry, boundary);
+		}
+		await run(
+			tx,
+			`INSERT INTO ${projection} AS old (tenant_id,subject_type,id,eligible,revision,assignments,groups,attributes,expires_at)
+             VALUES (?,?,?,(?=1 AND NOT EXISTS(SELECT 1 FROM ${globalUsers} WHERE provider=? AND subject_type=? AND id=?
+                 AND (state<>'active' OR deleted_at_ms IS NOT NULL))),1,?,?,?,?)
+             ON CONFLICT(tenant_id,subject_type,id) DO UPDATE SET
+               eligible=excluded.eligible, revision=old.revision+1,
+               assignments=excluded.assignments,groups=excluded.groups,attributes=excluded.attributes,expires_at=excluded.expires_at`,
+			[
+				tenant,
+				subjectType,
+				id,
+				Number(eligible),
+				config.provider,
+				subjectType,
+				id,
+				canonicalValueJson(eligible ? (member.assignments ?? []) : []),
+				canonicalValueJson(eligible ? (member.groups ?? []) : []),
+				canonicalValueJson(member.attributes ?? {}),
+				pg && expiry !== null ? new Date(expiry).toISOString() : expiry,
+			],
+		);
+	}
+
+	async function setGlobal(
+		tx: Sql,
+		id: string,
+		state: GlobalState,
+		ts: number | undefined,
+		authoritative = false,
+	) {
+		const prev = (
+			await run(tx, `SELECT * FROM ${globalUsers} WHERE ${globalKey}`, [config.provider, id])
+		).rows[0];
+		const watermark = prev ? Number(prev.state_updated_at_ms) : -1;
+		const deleted = prev?.deleted_at_ms != null;
+		if (
+			state !== "deleted" &&
+			!authoritative &&
+			(deleted || ts === undefined || ts < watermark || (ts === watermark && state === "active"))
+		)
+			return;
+		if (deleted && state !== "deleted" && state !== "active") return;
+		const updated = ts === undefined ? Math.max(watermark, 0) : Math.max(ts, watermark);
+		const deletion =
+			state === "deleted" ? Math.max(Number(prev?.deleted_at_ms ?? 0), updated) : null;
+		await run(
+			tx,
+			`INSERT INTO ${globalUsers}(provider,subject_type,id,state,state_updated_at_ms,deleted_at_ms)
+             VALUES (?,'user',?,?,?,?)
+             ON CONFLICT(provider,subject_type,id) DO UPDATE SET
+               state=excluded.state,state_updated_at_ms=excluded.state_updated_at_ms,deleted_at_ms=excluded.deleted_at_ms`,
+			[config.provider, id, state, updated, deletion],
+		);
+		if (state === "deleted") {
+			const max = pg ? "GREATEST" : "MAX";
+			await run(
+				tx,
+				`UPDATE ${syncState} SET tombstone_at_ms=${max}(COALESCE(tombstone_at_ms,0),?),source_version_or_ts=${max}(source_version_or_ts,?)
+             WHERE subject_type='user' AND id=?`,
+				[deletion, updated, id],
+			);
+		}
+		await run(
+			tx,
+			`UPDATE ${projection} AS pr SET revision=revision+1,eligible=(?=1 AND EXISTS(SELECT 1 FROM ${syncState} AS st WHERE st.tenant_id=pr.tenant_id AND st.subject_type=pr.subject_type AND st.id=pr.id AND st.tombstone_at_ms IS NULL))${state === "deleted" ? ",assignments='[]',groups='[]'" : ""}
+             WHERE subject_type='user' AND id=?`,
+			[Number(state === "active"), id],
+		);
+	}
+	async function reconcile(tenant: string, transaction: Transaction) {
+		identifier(tenant);
+		const list = config.listPage;
+		if (!list) throw new TypeError("Missing authoritative listPage");
+		const start = milliseconds(now());
+		const epoch = await transaction(async (tx) => {
+			const result = await run(
+				tx,
+				`INSERT INTO ${sweeps} AS old (tenant_id,active_sweep_epoch,completed_sweep_epoch)
+             VALUES (?,1,0)
+             ON CONFLICT(tenant_id) DO UPDATE SET
+               active_sweep_epoch=old.active_sweep_epoch+1 RETURNING active_sweep_epoch`,
+				[tenant],
+			);
+			return Number(result.rows[0]?.active_sweep_epoch);
+		});
+		const seen = new Set<string>();
+		let cursor: string | null = null;
+		do {
+			const page = await list({ tenantId: tenant, cursor, limit: 100 });
+			if (!Array.isArray(page.members) || page.members.length > 100)
+				throw new TypeError("Invalid identity page");
+			await transaction(async (tx) => {
+				for (const m of page.members) await writeMember(tx, tenant, m, epoch);
+			});
+			cursor = page.nextCursor;
+			if (cursor !== null) {
+				identifier(cursor);
+				if (seen.has(cursor) || seen.size >= 9999) throw new Error("Invalid identity pagination");
+				seen.add(cursor);
+			}
+		} while (cursor !== null);
+		await transaction(async (tx) => {
+			const done = await run(
+				tx,
+				`UPDATE ${sweeps} SET completed_sweep_epoch=? WHERE tenant_id=? AND active_sweep_epoch=? RETURNING tenant_id`,
+				[epoch, tenant, epoch],
+			);
+			if (!done.rows.length) throw new Error("Superseded identity sweep");
+			const absent = `tenant_id=? AND last_sweep_epoch<?`;
+			await run(
+				tx,
+				`UPDATE ${projection} SET eligible=FALSE,revision=revision+1,assignments='[]',groups='[]' WHERE (tenant_id,subject_type,id) IN (SELECT tenant_id,subject_type,id FROM ${syncState} WHERE ${absent} AND tombstone_at_ms IS NULL)`,
+				[tenant, epoch],
+			);
+			await run(
+				tx,
+				`UPDATE ${syncState} SET tombstone_at_ms=COALESCE(tombstone_at_ms,?) WHERE ${absent}`,
+				[start, tenant, epoch],
+			);
+		});
+		return epoch;
+	}
+	return {
+		async handleWebhook(input: SignedWebhook) {
+			const received = milliseconds(now()),
+				e = verify(input, received);
+			return config.transaction(async (tx) => {
+				const inserted = await run(
+					tx,
+					`INSERT INTO ${events}(provider,event_id,received_at)
+             VALUES(?,?,?)
+             ON CONFLICT(event_id) DO NOTHING RETURNING event_id`,
+					[config.provider, e.eventId, received],
+				);
+				if (!inserted.rows.length) return "duplicate" as const;
+				if (e.kind === "user") await setGlobal(tx, e.id, e.state, e.tsMs);
+				else if (e.kind === "groupMember") {
+					const binding = await config.getGroupMemberOrganizations?.({
+						groupId: e.groupId,
+						membershipId: e.membershipId,
+					});
+					if (
+						!binding ||
+						binding.groupId !== e.groupId ||
+						binding.membershipId !== e.membershipId ||
+						binding.groupTenantId !== binding.membershipTenantId
+					)
+						throw new TypeError("Missing or inconsistent WorkOS group membership binding");
+					await reconcile(binding.groupTenantId, (fn) => fn(tx));
+				} else if (e.kind === "directory") await reconcile(e.tenantId, (fn) => fn(tx));
+				else
+					await writeMember(tx, e.tenantId, {
+						...(e.eligible &&
+							(await config.mapMembership?.({ tenantId: e.tenantId, id: e.id, data: e.data }))),
+						subjectType: "user",
+						tenantId: e.tenantId,
+						id: e.id,
+						sourceVersionMs: e.tsMs,
+						eligible: e.eligible,
+					});
+				return "accepted" as const;
+			});
+		},
+		reconcileTenant: (tenantId: string) => reconcile(tenantId, config.transaction),
+		async refetchUser(userId: string, tenantId?: string) {
+			identifier(userId);
+			if (tenantId !== undefined) identifier(tenantId);
+			const lookup = config.getUser,
+				membership = config.getMembership;
+			if (!lookup || (tenantId !== undefined && !membership))
+				throw new TypeError("Missing authoritative lookup");
+			await config.transaction(async (tx) => {
+				// Establish the SQL snapshot before remote I/O. Concurrent eligibility changes conflict
+				// with this transaction on PostgreSQL, and a retry performs a fresh lookup.
+				await run(tx, `SELECT state FROM ${globalUsers} WHERE ${globalKey}`, [
+					config.provider,
+					userId,
+				]);
+				const observed = milliseconds(now()),
+					user = await lookup({ userId });
+				if (
+					user &&
+					(user.id !== userId || (user.deleted !== undefined && typeof user.deleted !== "boolean"))
+				)
+					throw new TypeError("Invalid authoritative user");
+				const userVersion =
+					user?.updatedAtMs === undefined ? undefined : milliseconds(user.updatedAtMs);
+				const state = !user || user.deleted ? "deleted" : userState(config.provider, user);
+				await setGlobal(tx, userId, state, userVersion, true);
+				if (tenantId !== undefined && membership && state === "active") {
+					const m = await membership({ tenantId, userId });
+					if (m && (m.id !== userId || (m.subjectType ?? "user") !== "user"))
+						throw new TypeError("Invalid authoritative membership");
+					await writeMember(
+						tx,
+						tenantId,
+						m
+							? {
+									...m,
+									subjectType: "user",
+									id: userId,
+									sourceVersionMs: milliseconds(m.sourceVersionMs),
+								}
+							: { tenantId, id: userId, sourceVersionMs: 0, eligible: false },
+						undefined,
+						true,
+						m ? undefined : observed,
+					);
+				}
+			});
+		},
+	};
+}
+export type ProjectionKit<P extends { identity: unknown }> = Readonly<
+	P & {
+		source: TenantIdentityAdapter;
+		projection: Table;
+		pageIdentity: Readonly<{ source: TenantIdentityAdapter; resolver: P["identity"] }>;
+		migrations: ReturnType<typeof projectionSchema>["migrations"];
+	} & ReturnType<typeof synchronization>
+>;
+export function createProjectionKit<
+	E extends Sql,
+	P extends {
+		identity: {
+			resolvePrincipalInTransaction(input: {
+				executor: E;
+				tenantId: string;
+				subject: ResourceRef;
+			}): Promise<{ principal: TenantPrincipal }>;
+		};
+	},
+>(config: Config & { createProjection: (input: Table) => P }, executor: E): ProjectionKit<P> {
+	const schema = projectionSchema(config);
+	const projection = Object.freeze({
+		table: schema.table,
+		groupSubjectTypes: Object.freeze((config.groupSubjectTypes ?? ["team"]).map(identifier)),
+	});
+	const local = config.createProjection(projection);
+	const source: TenantIdentityAdapter = Object.freeze<TenantIdentityAdapter>({
+		async resolvePrincipal({ subject, tenantId }) {
+			return (
+				await local.identity.resolvePrincipalInTransaction({
+					executor,
+					tenantId: identifier(tenantId),
+					subject: { type: identifier(subject.type), id: identifier(subject.id) },
+				})
+			).principal;
+		},
+		async matchesInvitationRecipient({ principal, tenantId, recipient }) {
+			return (
+				principal.eligible &&
+				principal.tenantScope.id === tenantId &&
+				principal.tenantScope.type === "tenant" &&
+				recipient.type === "subject" &&
+				principal.subject.type === recipient.subject.type &&
+				principal.subject.id === recipient.subject.id &&
+				(await source.resolvePrincipal({ tenantId, subject: principal.subject })).eligible
+			);
+		},
+	});
+	synchronizedProjectionSources.add(source);
+	return Object.freeze({
+		...local,
+		source,
+		projection,
+		pageIdentity: Object.freeze({ source, resolver: local.identity as P["identity"] }),
+		migrations: schema.migrations,
+		...synchronization(config, schema),
+	});
+}

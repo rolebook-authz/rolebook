@@ -1,0 +1,146 @@
+---
+title: Installation
+description: Install Rolebook, then pick packages, entry points, runtimes, and peer dependencies.
+---
+
+The Rolebook engine is one package, `@rolebook/core`, with no runtime dependencies.
+
+## Install
+
+<InstallNote>
+  The Rolebook packages are not on npm yet, so these commands do not resolve today. The npm package named `rolebook` is an unrelated project, so do not install it. Until the packages are published, [build Rolebook from source](#build-from-source).
+</InstallNote>
+
+```sh
+npm install @rolebook/core
+# or
+bun add @rolebook/core
+pnpm add @rolebook/core
+```
+
+To have the CLI plan the setup for your framework, database, and sign-in provider and show every file
+and dependency before it changes anything, run `init` once with the scoped package name:
+
+```sh
+npx @rolebook/cli init
+```
+
+Never run `npx rolebook`: the unscoped package is an unrelated project. `init` adds `@rolebook/cli` as a
+dev dependency, so afterwards `npx --no rolebook` runs your project's copy. See
+[the rolebook command](/docs/cli#set-up-a-project).
+
+## Build from source
+
+To run the examples or work on Rolebook itself, clone the repository and use its pinned Bun (1.4.3):
+
+```sh
+bun ci
+bun run build && bun run build:packages   # the examples import the built packages
+bun examples/acl.ts                       # scoped roles, explicit deny, and revocation
+```
+
+`examples/acl.ts` is the [ACL recipe](/docs/recipes/acl) as a program, with in-memory records in place
+of a database. For resource sharing end to end, the
+[Hono, SQLite, and Better Auth reference app](/docs/hono#a-runnable-reference-app) serves documents over
+HTTP from one local SQLite file:
+
+```sh
+cd examples/sharing-hono-sqlite
+export ROLEBOOK_EXAMPLE_SECRET="$(openssl rand -base64 48)"
+bun run demo
+```
+
+## Choose the packages you need
+
+Add the sharing packages only when you need [resource sharing](/docs/sharing): the module itself, one
+storage adapter, and the identity adapter for your provider. For example, sharing on PostgreSQL with
+Better Auth uses `@rolebook/core`, `@rolebook/sharing`, `@rolebook/sharing-postgres` and
+`@rolebook/sharing-better-auth`.
+
+To layer organization-wide block, approval, or notify rules on top of core decisions, add
+[`@rolebook/guardrails`](/docs/guardrails). To answer checks for other services, or on a device without
+a connection, add the [decision service](/docs/decision-service) or [offline snapshots](/docs/offline).
+Each evaluates with `@rolebook/core`, which it declares as a peer; the decision service and offline packages
+also bring in `@rolebook/scalars-p1` as their own dependency, so you add it yourself only to call the
+parser directly.
+
+Not sure which packages you need? [Choose how decisions run](/docs/choosing) compares them.
+
+## Packages and entry points
+
+Every package is ECMAScript modules only (`"type": "module"`, `import` exports) and ships its own
+TypeScript declarations. There is no CommonJS build.
+
+| Package | Version | Entry points | Peer dependencies |
+| --- | --- | --- | --- |
+| `@rolebook/core` | 1.0.0 | `@rolebook/core`, `/authoring`, `/middleware/hono`, `/middleware/express`, `/middleware/fastify` | All optional, each only for its own middleware: `hono` `>=4.12.34 <5`, `express` `>=5.1.0 <6`, `fastify` `>=5.0.0 <6` |
+| `@rolebook/sharing` | 1.0.0 | `@rolebook/sharing`, `/checkpoints` | `@rolebook/core` `^1.0.0` |
+| `@rolebook/sharing-postgres` | 1.0.0 | `@rolebook/sharing-postgres`, `/guardrails` | `@rolebook/sharing` `^1.0.0`, `@rolebook/core` `^1.0.0`; `@rolebook/guardrails` `^1.0.0`, optional (only for `/guardrails`) |
+| `@rolebook/sharing-sqlite` | 1.0.0 | `@rolebook/sharing-sqlite`, `/bun`, `/bun-query` (Bun only), `/libsql`, `/guardrails` | `@rolebook/sharing` `^1.0.0`, `@rolebook/core` `^1.0.0`; `@libsql/client` `>=0.17.0 <0.18.0`, optional (only for `/libsql`); `@rolebook/guardrails` `^1.0.0`, optional (only for `/guardrails`) |
+| `@rolebook/teams` | 1.0.0 | `@rolebook/teams`, `/sql`, `/better-auth`, `/sqlite` | `@rolebook/sharing` `^1.0.0`, `@rolebook/core` `^1.0.0`; `@rolebook/sharing-postgres` `^1.0.0` and `@rolebook/sharing-sqlite` `^1.0.0`, each optional |
+| `@rolebook/sharing-better-auth` | 1.0.0 | `@rolebook/sharing-better-auth` | `@rolebook/sharing` `^1.0.0`, `@rolebook/core` `^1.0.0`, `better-auth` `>=1.7.7 <2` |
+| `@rolebook/better-auth` | 1.0.0 | `@rolebook/better-auth`, `/core`, `/postgres`, `/sqlite`, `/client`, `/react` | `@rolebook/core` `^1.0.0`, `better-auth` `>=1.7.14 <1.8`; optional peers per entry: `@rolebook/sharing` (every entry except `/core`), `@rolebook/sharing-postgres`, `@rolebook/sharing-sqlite`, `@rolebook/teams`, `@rolebook/client`, `@rolebook/react`, `nanostores`, `react` |
+| `@rolebook/sharing-clerk` | 1.0.0 | `@rolebook/sharing-clerk`, `/postgres`, `/sqlite` | `@rolebook/sharing` `^1.0.0`, `@rolebook/core` `^1.0.0`, `@clerk/backend` `>=3.17.0 <4`; `@rolebook/sharing-postgres` `^1.0.0` and `@rolebook/sharing-sqlite` `^1.0.0`, each optional (only for its projection kit) |
+| `@rolebook/sharing-workos` | 1.0.0 | `@rolebook/sharing-workos`, `/postgres`, `/sqlite` | `@rolebook/sharing` `^1.0.0`, `@rolebook/core` `^1.0.0`, `@workos-inc/node` `>=11.0.0 <13`; `@rolebook/sharing-postgres` `^1.0.0` and `@rolebook/sharing-sqlite` `^1.0.0`, each optional (only for its projection kit) |
+| `@rolebook/sharing-testkit` | 1.0.0 | `@rolebook/sharing-testkit` | `@rolebook/sharing` `^1.0.0`, `@rolebook/core` `^1.0.0` |
+| `@rolebook/http` | 1.0.0 | `@rolebook/http`, `/webhooks`, `@rolebook/http/openapi.json` | `@rolebook/sharing` `^1.0.0` |
+| `@rolebook/server` | 1.0.0 | `@rolebook/server`, `/webhooks`, `/hono`, `/next`, `/core` | `@rolebook/sharing` `^1.0.0`; `hono` `>=4.12.34 <5`, optional (only for `/hono`) |
+| `@rolebook/client` | 1.0.0 | `@rolebook/client` | `@rolebook/sharing` `^1.0.0` |
+| `@rolebook/react` | 1.0.0 | `@rolebook/react`, `/core`, `/admin` | `@rolebook/client` `^1.0.0`, `@rolebook/sharing` `^1.0.0`, `react` `>=18.3.0 <20` |
+| `@rolebook/cli` | 1.0.0 | `@rolebook/cli` (`rolebook` binary) | `@rolebook/core` `^1.0.0`, `@rolebook/sharing` `^1.0.0`; optional, each only for the commands that use it: `@rolebook/sharing-postgres`, `@rolebook/sharing-sqlite`, `@rolebook/guardrails`, `@rolebook/migrate` (all `^1.0.0`) |
+| `@rolebook/guardrails` | 1.0.0 | `@rolebook/guardrails` | `@rolebook/core` `^1.0.0` |
+| `@rolebook/connector` | 1.0.0 | `@rolebook/connector` | `@rolebook/sharing` `^1.0.0`, `@rolebook/core` `^1.0.0` |
+| `@rolebook/connector-protocol` | 1.0.0 | `@rolebook/connector-protocol`, `/testing` | `@rolebook/http` `^1.0.0`, `@rolebook/core` `^1.0.0` |
+| `@rolebook/decision-service` | 1.0.0 | `@rolebook/decision-service`, `/server`, `/jwks`, `/mtls`, `/sharing-postgres`, `/sharing-sqlite` | `@rolebook/core` `^1.0.0` |
+| `@rolebook/offline` | 1.0.0 | `@rolebook/offline` | `@rolebook/core` `^1.0.0` |
+| `@rolebook/scalars-p1` | 1.0.0 | `@rolebook/scalars-p1`, `@rolebook/scalars-p1/fixtures/p1-v1.json` | None |
+| `@rolebook/migrate` | 1.0.0 | `@rolebook/migrate` | `@rolebook/core` `^1.0.0` |
+
+`@rolebook/server` and `@rolebook/client` depend on `@rolebook/http`, and `@rolebook/decision-service` and
+`@rolebook/offline` depend on `@rolebook/scalars-p1`; your package manager installs those for you.
+
+The decision service and offline packages are independent of Sharing. Each needs code or
+configuration from you before it can answer:
+
+| Package | You supply |
+| --- | --- |
+| `@rolebook/decision-service` | A credential verifier, an authority provider for each scope, a clock, a random source, and the HTTP host that mounts the handler. Its optional [deployment entries](/docs/decision-service-deployment) provide a listener, JWKS and mTLS verifiers, and Sharing authority providers that you configure. |
+| `@rolebook/offline` | Root keys, a qualified clock, a trusted state store, and Ed25519 functions; an issuer also needs a durable sequence allocator. |
+| `@rolebook/scalars-p1` | Explicit limits on every call. It has no defaults. |
+
+The storage adapters do not depend on a database driver. They take a small parameterized executor that
+you build over the driver you already use (`pg`, `postgres.js`, `bun:sqlite`, `better-sqlite3`,
+`node:sqlite`, libSQL). The SQLite package ships executors for `bun:sqlite` and `@libsql/client`.
+
+## Runtime
+
+`@rolebook/core` declares Node.js 24 or later in its `engines` field. The core imports no Node.js built-in
+module, so it also runs on other runtimes that load ES modules. The sharing packages import
+`node:crypto` (invitation tokens, sealed cursors, policy digests), so they need Node.js, Bun, or a
+runtime with Node.js compatibility. `@rolebook/migrate` hashes with `node:crypto` too, so it needs
+Node.js or Bun. The SQLite `/bun` executor also uses `node:async_hooks` and expects
+a `bun:sqlite` database.
+
+`@rolebook/offline` imports `node:crypto` for SHA-256 and runs on Node.js 24 or later or on Bun; a
+browser is not a supported runtime for it. Ed25519 signing and verification come from the adapter you
+inject. `@rolebook/decision-service` is a web-standard `fetch` handler: mount it in a host that provides
+`Request` and `Response`, such as `Bun.serve`, a Node.js adapter, or a framework route.
+
+<Callout title="TypeScript">
+  The declarations use `const` type parameters and template literal types, so permissions are
+  checked at compile time. Use a current TypeScript release with `strict` enabled. The packages are
+  built and tested with `exactOptionalPropertyTypes` and `noUncheckedIndexedAccess` on, and the code
+  samples in these docs are type-checked with the same settings.
+</Callout>
+
+## Development of Rolebook itself
+
+The repository pins Bun 1.4.3. From a checkout:
+
+```sh
+bun ci
+bun run verify
+```
+
+`bun run build` builds the core into `dist/`, and `bun run build:packages` builds every package in
+dependency order. See the repository README for the coverage gates and the PostgreSQL test database.

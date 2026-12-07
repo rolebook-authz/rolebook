@@ -1,0 +1,534 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { sharingAdapterContractSubjects } from "@rolebook/sharing-testkit";
+import {
+	MutationDeadlineExceededError,
+	type MutationTransactionHooks,
+	type MutationTransactionPort,
+	mutationTransactionAdapter,
+	mutationTransactionPort,
+} from "@rolebook/sharing/internal/transaction-runtime";
+import {
+	withHookedSerializableRetry,
+	postgresMutationSql,
+	registerPostgresMutationTransactions,
+} from "../src/mutation-transaction.js";
+import {
+	createPgExecutor,
+	LOCAL_BOUNDS_SQL,
+	LOCAL_INNER_BOUNDS_SQL,
+	MIN_BOUNDED_BUDGET_MS,
+	openPgBoundedMutationTransaction,
+	openPgReadCommittedTransaction,
+	type PgPoolConnection,
+	provenServerVersion,
+	SESSION_BOUNDS_SQL,
+	SESSION_TRANSACTION_TIMEOUT_SQL,
+	settingMilliseconds,
+} from "../src/pg-executor.js";
+import { asSerializablePostgresTransaction, type ParameterizedSqlExecutor } from "../src/sql.js";
+import type { PostgresAdapterContext } from "../src/statements.js";
+import { closePolicyDatabases, policyVersionsPostgresFactory } from "./policy-postgres-harness.js";
+
+const { owner: contractOwner, viewer: contractViewer } = sharingAdapterContractSubjects;
+
+interface Session {
+	version: number | string;
+	transaction_timeout: string | null;
+	statement_timeout: string;
+	lock_timeout: string;
+}
+
+const PG18: Session = {
+	version: 180001,
+	transaction_timeout: "0",
+	statement_timeout: "0",
+	lock_timeout: "0",
+};
+
+function fixture(
+	session: Session = PG18,
+	hook?: (sql: string, values: readonly unknown[]) => Promise<void> | void,
+	extra: Record<string, Record<string, unknown>> = {},
+) {
+	const calls: { sql: string; values: readonly unknown[] }[] = [];
+	const released: (Error | boolean | undefined)[] = [];
+	let connections = 0;
+	const client: PgPoolConnection = {
+		async query(sql: string, values: unknown[] = []) {
+			calls.push({ sql, values });
+			await hook?.(sql, values);
+			if (sql === SESSION_BOUNDS_SQL) return { rows: [{ ...session }], rowCount: 1 };
+			if (sql === "SHOW transaction_isolation")
+				return { rows: [{ transaction_isolation: "serializable" }], rowCount: 1 };
+			for (const [prefix, row] of Object.entries(extra))
+				if (sql.startsWith(prefix)) return { rows: [row], rowCount: 1 };
+			return sql === "COMMIT"
+				? { rows: [], rowCount: 0, command: "COMMIT" }
+				: { rows: [], rowCount: 0 };
+		},
+		release(error) {
+			released.push(error);
+		},
+	};
+	const executor = createPgExecutor({
+		async connect() {
+			connections++;
+			return client;
+		},
+	});
+	return {
+		executor,
+		calls,
+		released,
+		statements: () => calls.map((call) => call.sql),
+		connections: () => connections,
+	};
+}
+
+const budget = (...values: number[]) => {
+	let index = 0;
+	return { remainingMs: () => values[Math.min(index++, values.length - 1)] as number };
+};
+
+describe("PostgreSQL native transaction bound", () => {
+	test("only PostgreSQL 17 and 18 are proven", () => {
+		expect(provenServerVersion(170000)).toBe(true);
+		expect(provenServerVersion(189999)).toBe(true);
+		expect(provenServerVersion(169999)).toBe(false);
+		expect(provenServerVersion(190000)).toBe(false);
+		expect(provenServerVersion(170000.5)).toBe(false);
+		expect(provenServerVersion("170000")).toBe(false);
+		expect(MIN_BOUNDED_BUDGET_MS).toBe(3);
+	});
+
+	test("duration settings parse as current_setting prints them", () => {
+		expect(settingMilliseconds("0")).toBe(0);
+		expect(settingMilliseconds("250")).toBe(250);
+		expect(settingMilliseconds("250ms")).toBe(250);
+		expect(settingMilliseconds(" 30s ")).toBe(30_000);
+		expect(settingMilliseconds("2min")).toBe(120_000);
+		expect(settingMilliseconds("1h")).toBe(3_600_000);
+		expect(settingMilliseconds("1d")).toBe(86_400_000);
+		// A positive bound below one millisecond stays a bound.
+		expect(settingMilliseconds("500us")).toBe(1);
+		expect(settingMilliseconds("1500us")).toBe(1);
+		expect(() => settingMilliseconds("soon")).toThrow();
+		expect(() => settingMilliseconds("-1s")).toThrow();
+		expect(() => settingMilliseconds(5)).toThrow();
+	});
+
+	test("PostgreSQL 18: the session bound precedes BEGIN, is pinned locally and restored", async () => {
+		const f = fixture();
+		const info = await openPgBoundedMutationTransaction(
+			f.executor,
+			budget(10_000),
+			async (tx, info) => {
+				await tx.query("UPDATE business");
+				return info;
+			},
+		);
+		expect(info).toEqual({ bounded: true });
+		expect(f.statements()).toEqual([
+			SESSION_BOUNDS_SQL,
+			SESSION_TRANSACTION_TIMEOUT_SQL,
+			"BEGIN ISOLATION LEVEL SERIALIZABLE",
+			LOCAL_BOUNDS_SQL,
+			"SHOW transaction_isolation",
+			"UPDATE business",
+			"COMMIT",
+			SESSION_TRANSACTION_TIMEOUT_SQL,
+		]);
+		expect(f.calls[1]?.values).toEqual(["10000ms"]);
+		expect(f.calls[3]?.values).toEqual(["10000ms", "9999ms", "9998ms"]);
+		expect(f.calls[7]?.values).toEqual(["0"]);
+		expect(f.released).toEqual([false]);
+	});
+
+	test("stricter existing settings are kept, looser ones are clamped below the budget", async () => {
+		const strict = fixture({
+			version: "170004",
+			transaction_timeout: "5s",
+			statement_timeout: "2s",
+			lock_timeout: "1s",
+		});
+		await openPgBoundedMutationTransaction(strict.executor, budget(10_000), async () => 1);
+		expect(strict.calls[1]?.values).toEqual(["5000ms"]);
+		expect(strict.calls[3]?.values).toEqual(["5000ms", "2000ms", "1000ms"]);
+		expect(strict.calls.at(-1)?.values).toEqual(["5s"]);
+
+		const loose = fixture({
+			version: 180000,
+			transaction_timeout: "1min",
+			statement_timeout: "1min",
+			lock_timeout: "1min",
+		});
+		await openPgBoundedMutationTransaction(
+			loose.executor,
+			budget(10_000, 10_000, 9_000),
+			async () => 1,
+		);
+		expect(loose.calls[1]?.values).toEqual(["10000ms"]);
+		// The budget is read again after BEGIN: the local bound is the smaller remainder.
+		expect(loose.calls[3]?.values).toEqual(["9000ms", "8999ms", "8998ms"]);
+	});
+
+	test("PostgreSQL 16 and 19 are not proven: statement and lock bounds only, never 0", async () => {
+		for (const session of [
+			{ version: 160004, transaction_timeout: null, statement_timeout: "0", lock_timeout: "0" },
+			{ version: 190000, transaction_timeout: "0", statement_timeout: "0", lock_timeout: "0" },
+		]) {
+			const f = fixture(session);
+			const info = await openPgBoundedMutationTransaction(
+				f.executor,
+				budget(4_000),
+				async (_tx, info) => info,
+			);
+			expect(info).toEqual({ bounded: false });
+			expect(f.statements()).toEqual([
+				SESSION_BOUNDS_SQL,
+				"BEGIN ISOLATION LEVEL SERIALIZABLE",
+				LOCAL_INNER_BOUNDS_SQL,
+				"SHOW transaction_isolation",
+				"COMMIT",
+			]);
+			expect(f.calls[2]?.values).toEqual(["3999ms", "3998ms"]);
+			expect(f.statements()).not.toContain(SESSION_TRANSACTION_TIMEOUT_SQL);
+		}
+	});
+
+	test("a budget below the minimum never takes a connection", async () => {
+		const f = fixture();
+		await expect(
+			openPgBoundedMutationTransaction(f.executor, budget(2), async () => 1) as Promise<number>,
+		).rejects.toBeInstanceOf(MutationDeadlineExceededError);
+		expect(f.connections()).toBe(0);
+	});
+
+	test("a budget spent after BEGIN rolls back and restores the session before a clean release", async () => {
+		const f = fixture();
+		let entered = false;
+		await expect(
+			openPgBoundedMutationTransaction(f.executor, budget(10_000, 10_000, 1), async () => {
+				entered = true;
+			}) as Promise<void>,
+		).rejects.toBeInstanceOf(MutationDeadlineExceededError);
+		expect(entered).toBe(false);
+		expect(f.statements()).toEqual([
+			SESSION_BOUNDS_SQL,
+			SESSION_TRANSACTION_TIMEOUT_SQL,
+			"BEGIN ISOLATION LEVEL SERIALIZABLE",
+			"ROLLBACK",
+			SESSION_TRANSACTION_TIMEOUT_SQL,
+		]);
+		expect(f.released).toEqual([false]);
+	});
+
+	test("a failed restore discards the client instead of returning it to the pool", async () => {
+		let sessionSets = 0;
+		const f = fixture(PG18, (sql) => {
+			if (sql === SESSION_TRANSACTION_TIMEOUT_SQL && ++sessionSets === 2)
+				throw new Error("connection lost");
+		});
+		expect(await openPgBoundedMutationTransaction(f.executor, budget(10_000), async () => 7)).toBe(
+			7,
+		);
+		expect(f.released).toEqual([true]);
+	});
+
+	test("a session that failed is never restored and is discarded", async () => {
+		const failure = Object.assign(new Error("terminating connection due to transaction timeout"), {
+			code: "25P04",
+		});
+		const f = fixture(PG18, (sql) => {
+			// The server ended the session: the statement and the ROLLBACK both fail.
+			if (sql === "UPDATE slow" || sql === "ROLLBACK") throw failure;
+		});
+		await expect(
+			openPgBoundedMutationTransaction(f.executor, budget(10_000), async (tx) => {
+				await tx.query("UPDATE slow");
+			}) as Promise<void>,
+		).rejects.toBe(failure);
+		expect(f.statements().filter((sql) => sql === SESSION_TRANSACTION_TIMEOUT_SQL)).toHaveLength(1);
+		expect(f.released).toEqual([true]);
+	});
+
+	test("a connection that arrives after the budget is discarded unused", async () => {
+		const released: unknown[] = [];
+		let queried = false;
+		let arrive: (client: PgPoolConnection) => void = () => {};
+		const executor = createPgExecutor({
+			connect: () =>
+				new Promise<PgPoolConnection>((resolve) => {
+					arrive = resolve;
+				}),
+		});
+		await expect(
+			openPgBoundedMutationTransaction(executor, budget(5), async () => 1) as Promise<number>,
+		).rejects.toBeInstanceOf(MutationDeadlineExceededError);
+		arrive({
+			async query() {
+				queried = true;
+				return { rows: [], rowCount: 0 };
+			},
+			release(error) {
+				released.push(error);
+			},
+		});
+		await Bun.sleep(1);
+		expect(released).toEqual([true]);
+		expect(queried).toBe(false);
+	});
+
+	test("a connection refused after the budget ran out is not an unhandled rejection", async () => {
+		let refuse: (error: Error) => void = () => {};
+		const executor = createPgExecutor({
+			connect: () =>
+				new Promise<PgPoolConnection>((_, reject) => {
+					refuse = reject;
+				}),
+		});
+		await expect(
+			openPgBoundedMutationTransaction(executor, budget(5), async () => 1) as Promise<number>,
+		).rejects.toBeInstanceOf(MutationDeadlineExceededError);
+		refuse(new Error("too many clients"));
+		await Bun.sleep(1);
+	});
+
+	test("a pool that rejects within the budget surfaces its own error", async () => {
+		const failure = new Error("too many clients");
+		const executor = createPgExecutor({
+			connect: async () => {
+				throw failure;
+			},
+		});
+		await expect(
+			openPgBoundedMutationTransaction(executor, budget(5_000), async () => 1) as Promise<number>,
+		).rejects.toBe(failure);
+	});
+
+	test("an executor that createPgExecutor did not make opens neither transaction", () => {
+		const custom = {
+			query: async () => ({ rows: [], rowCount: 0 }),
+			transaction: async () => {
+				throw new Error("unused");
+			},
+		} as unknown as ParameterizedSqlExecutor;
+		expect(openPgBoundedMutationTransaction(custom, budget(5_000), async () => 1)).toBeUndefined();
+		expect(openPgReadCommittedTransaction(custom, 100, async () => 1)).toBeUndefined();
+	});
+
+	test("a guard transaction is READ COMMITTED with bounded statements and locks", async () => {
+		const f = fixture();
+		expect(
+			await openPgReadCommittedTransaction(f.executor, 500, async (tx) => {
+				await tx.query("UPDATE guard");
+				return "closed";
+			}),
+		).toBe("closed");
+		expect(f.statements()).toEqual([
+			"BEGIN ISOLATION LEVEL SERIALIZABLE",
+			"SHOW transaction_isolation",
+			"SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+			LOCAL_INNER_BOUNDS_SQL,
+			"UPDATE guard",
+			"COMMIT",
+		]);
+		expect(f.calls[3]?.values).toEqual(["500ms", "500ms"]);
+		for (const bad of [0, 1.5, Number.NaN])
+			expect(() => openPgReadCommittedTransaction(f.executor, bad, async () => 1)).toThrow(
+				RangeError,
+			);
+	});
+});
+
+const NOW_PREFIX = "SELECT (EXTRACT(EPOCH FROM";
+const PRIMARY_PREFIX = "SELECT current_setting('server_version_num')::int AS version, pg_is_in";
+
+function contextFor(sql: ParameterizedSqlExecutor, now?: Date): PostgresAdapterContext {
+	return {
+		sql,
+		options: now ? { clock: { now: () => now } } : {},
+	} as unknown as PostgresAdapterContext;
+}
+
+function proofFixture(primary: Record<string, unknown>, nowMs: unknown = 1_700_000_000_123.7) {
+	const f = fixture(PG18, undefined, {
+		[NOW_PREFIX]: { now_ms: nowMs },
+		[PRIMARY_PREFIX]: primary,
+	});
+	const adapter = {};
+	registerPostgresMutationTransactions(adapter, contextFor(f.executor));
+	const port = mutationTransactionAdapter(adapter);
+	if (!port) throw new Error("registered");
+	return { ...f, port };
+}
+
+describe("PostgreSQL proof of absence", () => {
+	test("a verified PostgreSQL 18 primary offers a clock and a READ COMMITTED guard", async () => {
+		const f = proofFixture({ version: "180001", recovery: false });
+		expect(f.port.dialect).toBe("postgres");
+		expect(f.port.executor).toBe(f.executor);
+		const proof = await f.port.proof();
+		if (!proof) throw new Error("expected proof");
+		expect(await proof.now()).toBe(1_700_000_000_123);
+		const seen = await proof.guard(250, async (tx) => {
+			expect(tx.dialect).toBe("postgres");
+			expect(tx.bounded).toBe(false);
+			expect(tx.executor).toBe(f.executor);
+			expect(await tx.query("UPDATE guard", ["k"])).toEqual({ rows: [] });
+			expect(await tx.query("UPDATE guard")).toEqual({ rows: [] });
+			return tx.now();
+		});
+		expect(seen).toBe(1_700_000_000_123);
+		expect(f.statements()).toContain("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+	});
+
+	test("a standby, an unverified version or a custom executor offers no proof", async () => {
+		expect(await proofFixture({ version: 180001, recovery: true }).port.proof()).toBeUndefined();
+		expect(await proofFixture({ version: 160004, recovery: false }).port.proof()).toBeUndefined();
+		expect(await proofFixture({ version: 190000, recovery: false }).port.proof()).toBeUndefined();
+		const custom = {
+			query: async () => ({ rows: [{ version: 180001, recovery: false }], rowCount: 1 }),
+			transaction: async () => {
+				throw new Error("unused");
+			},
+		} as unknown as ParameterizedSqlExecutor;
+		const adapter = {};
+		registerPostgresMutationTransactions(adapter, contextFor(custom));
+		expect(await mutationTransactionAdapter(adapter)?.proof()).toBeUndefined();
+	});
+
+	test("a clock that does not answer a finite time fails closed", async () => {
+		const proof = await proofFixture({ version: 180001, recovery: false }, null).port.proof();
+		await expect(proof?.now() as Promise<number>).rejects.toThrow();
+	});
+
+	test("the configured adapter clock is the transaction's clock", async () => {
+		const now = new Date("2026-01-01T00:00:00.000Z");
+		const f = fixture(PG18, undefined, { [NOW_PREFIX]: { now_ms: now.getTime() } });
+		const tx = postgresMutationSql(contextFor(f.executor, now), f.executor, true);
+		expect(tx.bounded).toBe(true);
+		expect(await tx.now()).toBe(now.getTime());
+		expect(f.calls.at(-1)?.values).toEqual([now]);
+	});
+});
+
+describe("hooked serializable retry", () => {
+	const hooks = (remaining: number): MutationTransactionHooks => ({
+		deadline: { remainingMs: () => remaining },
+		enter: async () => {},
+		beforeCommit: async () => {},
+	});
+
+	test("an original executor runs each attempt in its bounded transaction", async () => {
+		const f = fixture();
+		const bounded = await withHookedSerializableRetry(
+			contextFor(f.executor),
+			hooks(10_000),
+			async (_transaction, hooked) => hooked.tx.bounded,
+			undefined,
+		);
+		expect(bounded).toBe(true);
+		expect(f.statements()[0]).toBe(SESSION_BOUNDS_SQL);
+	});
+
+	test("a custom executor gets an ordinary, unbounded transaction", async () => {
+		const statements: string[] = [];
+		const custom: ParameterizedSqlExecutor = {
+			async query(sql: string) {
+				statements.push(sql);
+				return sql === "SHOW transaction_isolation"
+					? { rows: [{ transaction_isolation: "serializable" }], rowCount: 1 }
+					: { rows: [], rowCount: 0 };
+			},
+			async transaction(_options, run) {
+				return run(asSerializablePostgresTransaction(custom));
+			},
+		} as ParameterizedSqlExecutor;
+		const bounded = await withHookedSerializableRetry(
+			contextFor(custom),
+			hooks(10_000),
+			async (_transaction, hooked) => hooked.tx.bounded,
+			undefined,
+		);
+		expect(bounded).toBe(false);
+		expect(statements).toEqual(["SHOW transaction_isolation"]);
+	});
+
+	test("a spent budget opens no attempt", async () => {
+		const f = fixture();
+		await expect(
+			withHookedSerializableRetry(contextFor(f.executor), hooks(0), async () => 1, undefined),
+		).rejects.toBeInstanceOf(MutationDeadlineExceededError);
+		expect(f.connections()).toBe(0);
+	});
+});
+
+describe("PostgreSQL flat mutations through the mutation-transaction port (PGlite)", () => {
+	const versions = policyVersionsPostgresFactory();
+	afterAll(closePolicyDatabases);
+
+	async function open() {
+		const fixture = await versions.create();
+		await fixture.seed("project_1");
+		const port = mutationTransactionPort(
+			fixture.sharing.forTenant({ tenantId: "tenant_a", actor: contractOwner }),
+		);
+		if (!port) throw new Error("a versioned tenant exposes the mutation-transaction port");
+		return { fixture, port };
+	}
+	const grant = (idempotencyKey: string) =>
+		({
+			kind: "grantRole",
+			resource: { type: "project", id: "project_1" },
+			subject: contractViewer,
+			role: "viewer",
+			idempotencyKey,
+		}) as Parameters<MutationTransactionPort["execute"]>[0];
+
+	test("hooks run in the writer's transaction; a custom executor runs them unbounded", async () => {
+		const { port } = await open();
+		const seen: string[] = [];
+		const result = await port.execute(grant("pg-hooked"), {
+			deadline: { remainingMs: () => 10_000 },
+			async enter(tx) {
+				expect(tx.dialect).toBe("postgres");
+				expect(tx.bounded).toBe(false);
+				expect(Number.isSafeInteger(await tx.now())).toBe(true);
+				expect((await tx.query("SELECT 1 AS one")).rows).toEqual([{ one: 1 }]);
+				seen.push("enter");
+			},
+			async beforeCommit(_tx, revision) {
+				seen.push(`beforeCommit ${revision}`);
+			},
+		});
+		expect(result).toMatchObject({ ok: true, code: "APPLIED" });
+		expect(seen).toEqual([
+			"enter",
+			`beforeCommit ${(result as { sharingRevision: string }).sharingRevision}`,
+		]);
+	});
+
+	test("a fault in beforeCommit rolls the change back", async () => {
+		const { fixture, port } = await open();
+		const error = await port
+			.execute(grant("pg-fault"), {
+				deadline: { remainingMs: () => 10_000 },
+				enter: async () => {},
+				beforeCommit: async () => {
+					throw new Error("beforeCommit fault");
+				},
+			})
+			.then(
+				() => undefined,
+				(caught: unknown) => caught,
+			);
+		expect((error as Error).message).toBe("beforeCommit fault");
+		const access = await fixture.sharing
+			.forTenant({ tenantId: "tenant_a", actor: contractOwner })
+			.describeAccess({ resource: { type: "project", id: "project_1" } });
+		expect(
+			access.ok && access.access.members.some((member) => member.subject.id === contractViewer.id),
+		).toBe(false);
+	});
+});

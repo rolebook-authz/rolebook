@@ -1,0 +1,138 @@
+{
+	"bundle": {
+		"name": "rolebook",
+		"version": "1.0.0",
+		"description": "Skills that teach your coding agent to add Rolebook authorization and sharing to an app the right way.",
+		"homepage": "https://rolebook.dev/agents",
+		"repository": "https://github.com/rolebook-authz/rolebook-skills",
+		"author": { "name": "Amakinto", "url": "https://github.com/rolebook-authz" },
+		"keywords": ["rolebook", "authorization", "rbac", "sharing", "permissions"]
+	},
+	"requirements": {
+		"core": {
+			"package": "@rolebook/core",
+			"range": ">=1.0.0 <2.0.0",
+			"label": "Rolebook",
+			"words": []
+		},
+		"sharing": {
+			"package": "@rolebook/sharing",
+			"range": ">=1.0.0 <2.0.0",
+			"label": "Sharing",
+			"words": ["Rolebook Sharing"]
+		},
+		"sharing-postgres": {
+			"package": "@rolebook/sharing-postgres",
+			"range": ">=1.0.0 <2.0.0",
+			"label": "PostgreSQL storage",
+			"words": ["PostgreSQL", "Postgres"]
+		},
+		"sharing-sqlite": {
+			"package": "@rolebook/sharing-sqlite",
+			"range": ">=1.0.0 <2.0.0",
+			"label": "SQLite storage",
+			"words": ["SQLite", "libSQL", "bun:sqlite"]
+		},
+		"sharing-better-auth": {
+			"package": "@rolebook/sharing-better-auth",
+			"range": ">=1.0.0 <2.0.0",
+			"label": "Better Auth identity",
+			"words": []
+		},
+		"sharing-clerk": {
+			"package": "@rolebook/sharing-clerk",
+			"range": ">=1.0.0 <2.0.0",
+			"label": "Clerk identity",
+			"words": []
+		},
+		"sharing-workos": {
+			"package": "@rolebook/sharing-workos",
+			"range": ">=1.0.0 <2.0.0",
+			"label": "WorkOS identity",
+			"words": []
+		},
+		"teams": {
+			"package": "@rolebook/teams",
+			"range": ">=1.0.0 <2.0.0",
+			"label": "Teams",
+			"words": []
+		},
+		"http": {
+			"package": "@rolebook/http",
+			"range": ">=1.0.0 <2.0.0",
+			"label": "HTTP wire contract",
+			"words": []
+		},
+		"server": {
+			"package": "@rolebook/server",
+			"range": ">=1.0.0 <2.0.0",
+			"label": "HTTP server",
+			"words": []
+		},
+		"client": {
+			"package": "@rolebook/client",
+			"range": ">=1.0.0 <2.0.0",
+			"label": "HTTP client",
+			"words": []
+		},
+		"sharing-testkit": {
+			"package": "@rolebook/sharing-testkit",
+			"range": ">=1.0.0 <2.0.0",
+			"label": "Adapter contract tests",
+			"words": []
+		}
+	},
+	"skills": {
+		"rolebook-setup": { "title": "Set up Rolebook", "requires": ["core"], "requiresAny": [] },
+		"rolebook-add-sharing": {
+			"title": "Add sharing",
+			"requires": ["core", "sharing"],
+			"requiresAny": [
+				["sharing-postgres", "sharing-sqlite"],
+				["sharing-better-auth", "sharing-clerk", "sharing-workos"]
+			]
+		},
+		"rolebook-add-screens": {
+			"title": "Add the screens",
+			"requires": ["core", "sharing"],
+			"requiresAny": [
+				["sharing-postgres", "sharing-sqlite"],
+				["sharing-better-auth", "sharing-clerk", "sharing-workos"]
+			]
+		},
+		"rolebook-write-roles": { "title": "Write roles", "requires": ["core"], "requiresAny": [] },
+		"rolebook-debug-denial": { "title": "Debug a no", "requires": ["core"], "requiresAny": [] },
+		"rolebook-launch-review": {
+			"title": "Review before launch",
+			"requires": ["core"],
+			"requiresAny": []
+		},
+		"rolebook-mount-api": {
+			"title": "Mount the API",
+			"requires": ["core", "sharing", "server"],
+			"requiresAny": [
+				["sharing-postgres", "sharing-sqlite"],
+				["sharing-better-auth", "sharing-clerk", "sharing-workos"]
+			]
+		},
+		"rolebook-custom-roles": {
+			"title": "Add custom roles",
+			"requires": ["core", "sharing"],
+			"requiresAny": [
+				["sharing-postgres", "sharing-sqlite"],
+				["sharing-better-auth", "sharing-clerk", "sharing-workos"]
+			]
+		},
+		"rolebook-operate-sharing": {
+			"title": "Run sharing in production",
+			"requires": ["core", "sharing"],
+			"requiresAny": [["sharing-postgres", "sharing-sqlite"]]
+		},
+		"rolebook-write-adapter": {
+			"title": "Write a storage adapter",
+			"requires": ["core", "sharing", "sharing-testkit"],
+			"requiresAny": []
+		}
+	},
+	"components": {}
+}

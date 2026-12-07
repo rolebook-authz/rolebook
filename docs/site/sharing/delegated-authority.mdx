@@ -1,0 +1,348 @@
+---
+title: Delegated workload & agent authority
+description: Opt-in, fail-closed delegated read and write authority for workloads, background jobs, and AI agents acting on behalf of a represented subject.
+---
+
+Opt-in **delegated authority** lets an authenticated actor (such as a background worker, service, or
+AI agent) check access and perform protected writes on behalf of a represented subject under explicit,
+stored, tenant-scoped grants.
+
+The in-process adapters support six profiles. Use `checkDelegated()` for `check`. The table shows the write methods available on a PostgreSQL or SQLite protected adapter scoped with `forScope({ tenantId, actor })`.
+
+| Grant profile | Scoped writer method |
+| --- | --- |
+| `protected.update` | `withAuthorizedTransaction(intent, options, operation)` |
+| `managed.update` | `withManagedUpdate(intent, options)` |
+| `managed.updates` | `withManagedUpdates(intent, options)` |
+| `managed.delete` | `withManagedDelete(intent, options)` |
+| `managed.move` | `withManagedMove(intent, options)` |
+
+Configure the adapter's `delegatedAttempts` and `delegatedWriteAuthority` against the deployment's delegation store. Pass `{ dispatch }` on the first attempt. Keep the returned `attemptHandle` with the original intent and pass `{ dispatch, attemptHandle }` on retry. When an error carries a handle, use it to recover the outcome. A handle belongs to one authority, restore epoch, tenant, actor and intent.
+
+A committed retry returns the original receipt even after the grant narrows, expires or is revoked. Both routes first admit the tenant and check the paired journals. A terminal void prevents execution. A conflicting identity or intent and an inconsistent receipt pair fail closed. A new effect commits its protected receipt, delegated outcome, decision event and outbox together. Grant lifecycle events stay in the delegation audit log.
+
+A batch accepts up to 32 updates and 256 expanded authorization tuples. Flat moves check the target and both parent actions. Enrolled moves also require complete subtree evidence, exclude bootstrap-dependent moves, screen each delegate for applicable deny authority and check the target at its destination before commit.
+
+This is unrelated to the Sharing [delegation ceiling](/docs/sharing/delegation), which bounds what
+a resource manager may hand out to other members.
+
+## Security boundaries
+
+Delegated authority is fail-closed by default and enforces strict boundaries on every request:
+
+- **Stored tenant-scoped grants only.** Authority comes only from rows loaded and locked inside the
+  operation's authority transaction (`SERIALIZABLE` on PostgreSQL, `BEGIN IMMEDIATE` on SQLite)
+  under the authenticated tenant. Request-supplied grant bodies, `onBehalfOf` claims, and bearer
+  tokens are ignored.
+- **Deny-only delegate composition.** The represented subject supplies the only positive `ALLOWED`
+  from Rolebook Core. Every delegate along the chain (root to leaf, ending with the authenticated
+  actor) is evaluated by Core and may only continue (`ALLOWED` or `NOT_GRANTED`) or refuse
+  (`EXPLICIT_DENY`). Any non-ordinary Core code or missing decision from any party fails closed as
+  `UNAVAILABLE`.
+- **Bounded chains (max depth 2) and non-amplification.** A root grant (depth `0`, issued by the
+  represented subject) carries `maxOnwardHops` of `0` or `1`. At most one child grant (depth `1`,
+  issued by the root's delegate) may follow, and its bounds must stay within its parent's in every
+  dimension (same anchor and incarnation in v1). Resolution re-checks attenuation on every use, so
+  narrowing a parent immediately invalidates wider children.
+- **Trusted receiving audience.** `createDelegationGrantService()` takes `receivingAudience`
+  strictly from trusted service configuration. Both the stored grant's audience and the caller's
+  claimed `dispatch.audience` must match it, preventing cross-service replay.
+- **Trusted anchor provenance and live incarnations.** Both grant issuance (`issueRoot`,
+  `issueChild`) and resolution (`checkDelegated`) require a transaction-bound `resolveAnchor`
+  callback that verifies tenant ownership and live incarnation for every anchor named on every
+  grant in the chain, as well as `tuple.resource` and every entry in `tuple.ancestry`. Foreign,
+  missing, or stale-incarnation resources (such as a deleted and re-created resource) are rejected
+  at issuance and fail closed as `UNAVAILABLE` at resolution.
+- **Immutable snapshots and strict lock order.** `checkDelegated()` captures and freezes the policy,
+  resource, and tuple once before any `await`, discovers the grant chain unlocked, acquires
+  earlier-rank identity and eligibility fences (`eligible`) BEFORE locking the grant chain rows
+  root-to-leaf, and revalidates that the locked chain's represented subject and delegates still
+  match the fenced identities. `issueChild()` enforces the same `discover -> eligible -> lock`
+  order.
+- **Static fact-class gate and complete durable context.** Delegated requests have no live session
+  of the represented subject. Before Core runs, the static fact-class gate walks the full inherited
+  closure of every policy role reachable for the requested permission and returns `UNAVAILABLE` if
+  any reachable rule (allow or deny) reads a `session`, `requestDerived`, or unregistered fact
+  path. `checkDelegated()` loads durable context only for the exact loaders reported by the gate,
+  enforces a bounded capture limit, and verifies every required loader's registered prefix is
+  present so a partial `{}` cannot make `exists: false` evaluate to `true`.
+- **Strict grant write rules and non-authoritative witnesses.** Grant writes (`issueRoot`,
+  `issueChild`, `narrow`, `revoke`) require direct dispatch (`{ mode: "direct" }`) and are never
+  delegable themselves. Administrator issuance, delegate renunciation, administrator revocation,
+  and delegating Sharing administration (members, invitations, ownership) are refused in v1. The
+  returned `DelegationWitness` (`rolebook/delegation-witness/v1`) carries only chain grant IDs,
+  incarnations, revisions, and expiries (`chainExpiresAt`) as diagnostic metadata and must never be
+  cached or reused as authorization evidence.
+
+## Storage setup
+
+Enable delegated authority on a PostgreSQL or SQLite resource descriptor by adding `delegation`:
+
+```ts
+import { trustedResource, type ResourceRef } from "@rolebook/core";
+import {
+  applyPostgresMigrations,
+  createPostgresSharingAdapter,
+  createResourceSharingMigrations,
+  type ParameterizedSqlExecutor,
+  type PostgresResourceDescriptor,
+} from "@rolebook/sharing-postgres";
+
+declare const executor: ParameterizedSqlExecutor;
+declare function lockTenantMembersForShare(
+  tx: ParameterizedSqlExecutor,
+  tenantId: string,
+  subjects: readonly ResourceRef[],
+): Promise<boolean>;
+
+const descriptor: PostgresResourceDescriptor = {
+  resourceType: "document",
+  table: "app.documents",
+  tenantColumn: "tenant_id",
+  idColumn: "id",
+  resourceVersionColumn: "version",
+  sharingTablePrefix: "doc",
+  resourceFromRow: (row) => trustedResource({ type: "document", id: String(row.id) }, [], {}),
+  delegation: { tablePrefix: "app_dg" },
+};
+
+// Appends the explicit-schema `delegated-authority:app:app_dg:v1` step.
+// Multi-resource lists sharing `(schema, tablePrefix)` are deduplicated by `applyPostgresMigrations`.
+await applyPostgresMigrations(executor, createResourceSharingMigrations(descriptor));
+
+const adapter = createPostgresSharingAdapter({
+  executor,
+  resource: descriptor,
+  lockEligibleSubjects: ({ executor: tx, tenantId, subjects }) =>
+    lockTenantMembersForShare(tx, tenantId, subjects),
+});
+
+// `adapter.delegation` is bound to `"app"` and prefix `"app_dg"`.
+const delegationStore = adapter.delegation;
+void delegationStore;
+```
+
+On SQLite, configure `delegation: { tablePrefix: "app_dg" }` on `SqliteResourceDescriptor`, run
+`applyResourceSharingMigrations(executor, descriptor)`, and use `adapter.delegation`. Standalone
+`createPostgresDelegationMigrations()`, `createPostgresDelegationStore()`,
+`applySqliteDelegationMigrations()`, and `createSqliteDelegationStore()` are also exported when you
+manage the delegation tables outside a resource descriptor.
+
+## Issuing grants and checking delegated requests
+
+Configure a closed `DelegationGrantModel` (using `"check"` operations in v1), a
+`DelegationFactRegistry`, and a `DelegationGrantService` bound to your service's trusted
+`receivingAudience`, then run grant writes and `checkDelegated()` inside your adapter's authority
+transaction with transaction-bound loaders for eligibility, anchor incarnations, durable context,
+and party bindings:
+
+```ts
+import { definePolicy, trustedResource, type ResourceRef } from "@rolebook/core";
+import {
+  checkDelegated,
+  createDelegationFactRegistry,
+  createDelegationGrantModel,
+  createDelegationGrantService,
+  type DelegatedCheckFacts,
+  type DelegatedCheckPartyBinding,
+  type DelegationGrantSession,
+} from "@rolebook/sharing";
+
+declare const session: DelegationGrantSession;
+declare const tenantId: string;
+
+// Transaction-bound loaders wired to the same SERIALIZABLE / IMMEDIATE transaction as `session`:
+// 1. Lock and verify every party's current active tenant membership before grant locks are taken.
+declare function lockEligibleTenantSubjects(
+  tenant: string,
+  subjects: readonly ResourceRef[],
+): Promise<boolean>;
+// 2. Load the live incarnationId of a resource row owned by `tenant` (or `undefined` if absent/foreign).
+declare function resolveTenantResourceIncarnation(
+  tenant: string,
+  resource: ResourceRef,
+): Promise<{ readonly incarnationId: string } | undefined>;
+// 3. Load complete durable context for the exact gate-approved loaders, including every registered prefix.
+declare function loadTenantDurableContext(
+  tenant: string,
+  loaders: readonly string[],
+): Promise<Readonly<Record<string, unknown>>>;
+// 4. Load each chain party's authoritative Rolebook subject, principals, and role assignments.
+declare function loadTenantPartyBinding(
+  tenant: string,
+  party: ResourceRef,
+  facts: DelegatedCheckFacts,
+): Promise<DelegatedCheckPartyBinding | undefined>;
+
+const policy = definePolicy({
+  resources: {
+    workspace: { actions: ["read"] },
+    document: { parent: "workspace", actions: ["read", "update"] },
+  },
+  roles: {
+    regional_reader: {
+      scope: "workspace",
+      rules: [
+        {
+          effect: "allow",
+          permission: "document:read",
+          where: { fact: "context.durable.region", operator: "equals", value: "eu" },
+        },
+      ],
+    },
+  },
+});
+
+const model = createDelegationGrantModel({
+  delegableOperations: [{ profile: "check", permission: "document:read" }],
+});
+
+const registry = createDelegationFactRegistry({
+  version: "facts-v1",
+  entries: [
+    { prefix: "subject.session", class: "session" },
+    { prefix: "context.durable.region", class: "durableContext", loader: "tenant-region" },
+  ],
+});
+
+const service = createDelegationGrantService({
+  model,
+  registry,
+  receivingAudience: "docs-api",
+});
+
+const alice: ResourceRef = { type: "user", id: "alice" };
+const agent: ResourceRef = { type: "service", id: "agent" };
+const now = Date.now();
+
+const issued = await service.issueRoot({
+  session,
+  tenantId,
+  trustedActor: alice,
+  dispatch: { mode: "direct" },
+  policy,
+  eligible: (subjects) => lockEligibleTenantSubjects(tenantId, subjects),
+  resolveAnchor: (resource) => resolveTenantResourceIncarnation(tenantId, resource),
+  request: {
+    delegate: agent,
+    audience: "docs-api",
+    maxOnwardHops: 0,
+    bounds: {
+      operations: [
+        {
+          profile: "check",
+          permission: "document:read",
+          fields: { resourceWide: true, exact: [] },
+        },
+      ],
+      modes: ["check"],
+      anchors: [
+        {
+          resource: { type: "workspace", id: "w1" },
+          incarnationId: "inc-w1",
+          appliesTo: "descendants",
+        },
+      ],
+      notBefore: now - 60_000,
+      expiresAt: now + 3_600_000,
+    },
+  },
+});
+
+if (issued.ok) {
+  const decision = await checkDelegated({
+    service,
+    session,
+    tenantId,
+    trustedActor: agent,
+    dispatch: {
+      mode: "delegated",
+      representedSubject: alice,
+      actor: agent,
+      grantId: issued.grant.id,
+      audience: "docs-api",
+    },
+    policy,
+    tuple: {
+      permission: "document:read",
+      resource: { type: "document", id: "d1" },
+      incarnationId: "inc-d1",
+      ancestry: [{ type: "workspace", id: "w1", incarnationId: "inc-w1" }],
+    },
+    resource: trustedResource({ type: "document", id: "d1" }, [{ type: "workspace", id: "w1" }], {}),
+    eligible: (subjects) => lockEligibleTenantSubjects(tenantId, subjects),
+    resolveAnchor: (resource) => resolveTenantResourceIncarnation(tenantId, resource),
+    loadDurableContext: (loaders) => loadTenantDurableContext(tenantId, loaders),
+    loadPartyBinding: (party, facts) => loadTenantPartyBinding(tenantId, party, facts),
+  });
+  void decision;
+}
+```
+
+### Integration checklist for callers
+
+- **Eligibility (`eligible`)**: Always query and lock the tenant's authoritative membership rows in
+  the active transaction (`FOR SHARE` on PostgreSQL, inside `BEGIN IMMEDIATE` on SQLite) for every
+  subject passed to `eligible`. Never stub `() => true` in production.
+- **Trusted incarnations (`resolveAnchor`)**: Always look up each `(resource.type, resource.id)`
+  inside the active transaction scoped to `tenantId` and return its live `incarnationId` (or
+  `undefined` when missing or owned by another tenant). Populate `tuple.incarnationId` and
+  `tuple.ancestry` from those same authoritative database rows, never from caller input.
+- **Complete durable context (`loadDurableContext`)**: Return a plain object containing every
+  registered prefix owned by the requested `loaders` (for example `{ durable: { region: "eu" } }`
+  for prefix `context.durable.region`) loaded under transactional fences. Partial objects or
+  oversized payloads fail closed as `UNAVAILABLE`.
+- **Authoritative party bindings (`loadPartyBinding`)**: Load each party's subject attributes
+  (only the classes reported in `facts.classes`), group principals, and role assignments from
+  authoritative tenant storage inside the transaction; never forward request-derived or session
+  attributes.
+
+Public decisions from `checkDelegated()` return only `ALLOWED` (with its non-authoritative
+`witness`), `REFUSED`, or `UNAVAILABLE`. For full symbol signatures see the
+[`@rolebook/sharing` delegated authority API](/docs/sharing/api-delegation#delegated-authority),
+[`@rolebook/sharing-postgres` API](/docs/sharing-postgres/api), and
+[`@rolebook/sharing-sqlite` API](/docs/sharing-sqlite/api).
+
+## Inspecting grants
+
+Call `service.listGrants({ session, tenantId, trustedActor, dispatch: { mode: "direct" }, request: { limit: 25 } })`
+inside the adapter's authority transaction. Take `tenantId` and `trustedActor`
+from the authenticated tenant context. The page contains grants representing
+that actor and grants they issued. Receiving a grant or holding an administrator
+role does not confer inspection rights. Only grants for the service's `receivingAudience` are visible.
+Like `narrow()` and `revoke()`, `listGrants()` skips the `eligible` check so subjects can inspect and
+revoke grants during identity provider outages. Hosts that bar deprovisioned users from inspection
+must enforce eligibility before calling `listGrants()`.
+
+A successful page carries `grants` and, when more records match, `nextCursor`.
+Pass it as `request.cursor` with the same tenant, actor, audience and filter. The limit
+must be an integer from 1 to 100. Records are ordered by grant ID. Each page
+reads current state, so changes between pages can affect subsequent results.
+Configure the service's `listingCursorKey` with a shared key from
+`generateListingCursorKey()` when multiple instances serve the same listing.
+Without configuration, a cursor lasts only for its service instance.
+
+The default page includes unrevoked grants within their own validity window.
+Set `request.includeInactive` to true to include scheduled, expired and revoked
+grants. Revocation takes precedence over expiry. Status uses the database clock
+for that page and describes the individual record. A delegated operation still
+requires a fresh chain, eligibility and policy check. Each summary contains the
+grant ID, represented subject, issuer, delegate, revision, expiry and status.
+
+## Recovering a sealed attempt
+
+Call `writer.forScope(scope).resolveOutcome(handle)` when the caller needs a final answer about an attempt. If both journals are empty, this call records a terminal void. The attempt can then never apply its effect, even if another represented subject later commits under the same actor and idempotency key.
+
+| Status | Meaning |
+| --- | --- |
+| `receipt` | Both journals agree on the committed receipt for this intent. |
+| `void` | This intent was voided. |
+| `conflict` | The key identifies a different intent or the protected slot is occupied by a verified different write. |
+| `unknown` | The scoped actor did not pass the current tenant eligibility check. |
+| `unavailable` | Recovery could not verify the attempt or its evidence. A protected receipt that claims this attempt without its paired delegated receipt produces this result even if the stored intent digest differs. |
+
+## Issuance retries and scoped listing
+
+Pass an `idempotencyKey` beside `request` to `issueRoot` or `issueChild`. A successful keyed issue returns `{ ok: true, code: "APPLIED", grantId }`. Each retry checks that the authenticated actor is currently eligible. Repeating the same grant bounds, in any array order, under the same tenant, actor and operation returns `ALREADY_APPLIED` with that ID. A different intent returns `CONFLICT`. The receipt, grant and lifecycle audit event commit together.
+
+For a role-specific page, set `request.role` to `issuer` or `representedSubject` and choose a limit from 1 to 200. The independent flags `includeRevoked` and `includeExpired` default to false. Scheduled grants appear on role-specific pages. Keep the same filters when passing the returned cursor. The [Sharing HTTP API](/docs/http-api) exposes these operations alongside delegated checks and sealed outcome recovery.

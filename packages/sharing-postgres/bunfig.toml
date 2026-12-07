@@ -1,0 +1,19 @@
+env = false
+
+[test]
+# The threshold is met only with a real PostgreSQL server (ROLEBOOK_POSTGRES_TEST_URL), which CI
+# provides and requires (ROLEBOOK_REQUIRE_POSTGRES=1). Without one, the SQL-recording suites and the
+# PGlite suites (pglite*, listing-prefilter, migration-*, retention) still run, but every protected
+# write, managed update/delete/move, mutation-journal, outbox, authorization-clock, concurrency and
+# role-fence suite skips, so a local `bun run verify` reaches only about 60% of lines and functions
+# and fails this gate by design: a local pass would otherwise hide that the suites proving the
+# SERIALIZABLE and lock behaviour did not run. With the server, 0.98 leaves room for the unreachable
+# exit after the retry loop in sql.ts while still catching a regression. Rolebook Core, sibling
+# packages (including @rolebook/sharing-sqlite, which only the cross-driver test loads), and the
+# tests/ helpers are excluded. Run it after building core and @rolebook/sharing.
+# `dist/**` is this package's own generated build, the same exclusion Sharing uses. Installed-root
+# tests still import that public entry; counting it beside `src` only duplicates compiled modules.
+# No `src` path is ignored.
+coverageThreshold = { lines = 0.98, functions = 1.0 }
+coverageSkipTestFiles = true
+coveragePathIgnorePatterns = ["../../dist/**", "dist/**", "../sharing/**", "../sharing-sqlite/**", "../sharing-testkit/**", "../guardrails/**", "../http/**", "../server/**", "../client/**", "tests/**"]

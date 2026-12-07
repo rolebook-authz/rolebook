@@ -1,0 +1,57 @@
+{
+	"schema": "rolebook/hierarchy-readmission/v1",
+	"cases": [
+		{
+			"change": "flat-policy-edit",
+			"admitted": true
+		},
+		{
+			"change": "flat-custom-role-edit",
+			"admitted": true
+		},
+		{
+			"change": "remove-ancestor-deny",
+			"admitted": false
+		},
+		{
+			"change": "change-rule-fields",
+			"admitted": false
+		},
+		{
+			"change": "management-after-inventory",
+			"admitted": false
+		},
+		{
+			"change": "expired-reaching-grant",
+			"admitted": false
+		},
+		{
+			"change": "legacy-baseline",
+			"admitted": false
+		},
+		{
+			"change": "stale-writer",
+			"admitted": false
+		},
+		{
+			"change": "restored-counter",
+			"admitted": false
+		},
+		{
+			"change": "wildcard-new-action",
+			"admitted": false
+		},
+		{
+			"change": "custom-template-swap",
+			"admitted": false
+		},
+		{
+			"change": "rotate-epoch",
+			"admitted": false
+		},
+		{
+			"change": "swap-receipt-semantics",
+			"admitted": false
+		}
+	]
+}

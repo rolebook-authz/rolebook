@@ -1,0 +1,11 @@
+{
+	"extends": "./tsconfig.json",
+	"compilerOptions": {
+		"noEmit": true,
+		// The tests cross-check against the Sharing test kit source, which is not a dependency.
+		"rootDir": "..",
+		"types": ["bun-types", "node"]
+	},
+	"include": ["src/**/*.ts", "tests/**/*.ts"],
+	"exclude": ["dist"]
+}

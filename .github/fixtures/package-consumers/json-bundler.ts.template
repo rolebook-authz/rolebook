@@ -1,0 +1,4 @@
+import document from "{{specifier}}";
+
+const keys = Object.keys(document);
+void keys;

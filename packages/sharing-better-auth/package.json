@@ -1,0 +1,48 @@
+{
+	"name": "@rolebook/sharing-better-auth",
+	"version": "1.0.0",
+	"description": "Better Auth identity and organization adapter for Rolebook Sharing.",
+	"type": "module",
+	"sideEffects": false,
+	"license": "Apache-2.0",
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js"
+		}
+	},
+	"scripts": {
+		"build": "bun run clean && tsc -p tsconfig.json",
+		"clean": "test ! -e dist || find dist -mindepth 1 -depth -delete",
+		"typecheck": "tsc -p tsconfig.json --noEmit",
+		"test": "bun test tests",
+		"test:coverage": "bun ../../.github/scripts/check-bun-version.ts && bun test tests --coverage",
+		"typecheck:tests": "tsc -p tsconfig.tests.json",
+		"verify": "bun run typecheck && bun run typecheck:tests && bun run build && bun run test:coverage"
+	},
+	"peerDependencies": {
+		"@rolebook/sharing": "^1.0.0",
+		"better-auth": ">=1.7.7 <2",
+		"@rolebook/core": "^1.0.0"
+	},
+	"devDependencies": {
+		"@rolebook/sharing": "workspace:*",
+		"better-auth": "^1.7.7"
+	},
+	"author": "Amakinto",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/rolebook-authz/rolebook",
+		"directory": "packages/sharing-better-auth"
+	},
+	"files": [
+		"dist",
+		"README.md",
+		"LICENSE",
+		"NOTICE"
+	],
+	"publishConfig": {
+		"access": "public",
+		"provenance": true
+	}
+}

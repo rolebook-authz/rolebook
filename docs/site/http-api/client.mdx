@@ -1,0 +1,593 @@
+---
+title: "@rolebook/client"
+description: A typed fetch client for the sharing HTTP API.
+---
+
+`@rolebook/client` calls a server mounted with [`@rolebook/server`](/docs/http-api/server). Its methods mirror
+`TenantSharing`, typed by your resource catalog when you pass it, and return the [wire shapes](/docs/http-api#the-wire-contract).
+
+```ts
+import { createIdempotencyKey, createSharingClient, SharingHttpError } from "@rolebook/client";
+
+const sharing = createSharingClient({
+  baseUrl: "/api/sharing",
+  credentials: "include",
+  headers: async () => ({ "x-request-id": crypto.randomUUID() }),
+});
+
+try {
+  const page = await sharing.listAccessible({ type: "project", action: "read", limit: 50 });
+  const history = await sharing.auditHistory({ resource: { type: "project", id: "project_1" }, limit: 20 });
+  if (history.ok) history.page.events[0]?.occurredAt.getTime(); // revived to a Date
+  await sharing.execute({
+    kind: "revokeMember",
+    resource: { type: "project", id: "project_1" },
+    subject: { type: "user", id: "user_789" },
+    idempotencyKey: createIdempotencyKey(),
+  });
+} catch (error) {
+  if (error instanceof SharingHttpError) console.error(error.status, error.code);
+  else throw error;
+}
+```
+
+- `baseUrl` is a path or an absolute URL; one trailing slash is removed. `fetch` defaults to the platform
+  `fetch`, and `credentials` to `"same-origin"`. `headers` may be a function, called per request.
+- Results are the wire shapes: `authorize` has no `decision`, `permissions` decisions are `{ allowed }`, listed
+  resources have no `snapshot`. `describeAccess` and `auditHistory` revive their timestamps to `Date`.
+- Six failures throw the client's own typed classes, matching the
+  [status codes](/docs/http-api#status-codes) of the wire contract:
+
+  | Response | Class |
+  | --- | --- |
+  | 400 `INVALID_CURSOR` | [`InvalidCursorError`](#invalidcursorerror) |
+  | 400 listing code from `listAccessible` | [`AccessibleListingError`](#accessiblelistingerror) |
+  | 400 audit code from `auditHistory` | [`AuditHistoryError`](#audithistoryerror) |
+  | 503 `ACCESS_LISTING_UNAVAILABLE` from `listAccessible` | [`AccessListingUnavailableError`](#accesslistingunavailableerror), with `reason` |
+  | 503 `HIERARCHY_UNAVAILABLE`, from any operation | [`HierarchyUnavailableError`](#hierarchyunavailableerror), with `reason` |
+  | 503 `AUDIT_UNAVAILABLE`, from any operation | [`AuditUnavailableError`](#auditunavailableerror) |
+
+  Every other HTTP error throws [`SharingHttpError`](#sharinghttperror), including a 503
+  `POLICY_UNAVAILABLE` when the server's policy store cannot be read; nothing was decided, and a later
+  call may succeed. A body that is not a wire error, at any status, is `SharingHttpError` with code
+  `UNEXPECTED_RESPONSE`, and a call that does not finish within `timeoutMs` is `SharingHttpError` with
+  code `TIMEOUT`. None of these is `instanceof` a class from `@rolebook/sharing`: check `name` or `code`.
+- An unavailable listing returned no page; it is not an empty result. See
+  [handling an unavailable listing](#handling-an-unavailable-listing).
+- Call `createIdempotencyKey()` once per user intent and send that key again when retrying the intent. A replay
+  answers `ALREADY_APPLIED` without an invitation token.
+
+## Handling an unavailable listing
+
+```ts
+import { AccessListingUnavailableError, createSharingClient } from "@rolebook/client";
+
+const sharing = createSharingClient({ baseUrl: "/api/sharing" });
+
+try {
+  const page = await sharing.listAccessible({ type: "project", action: "read", limit: 50 });
+  console.log(page.resources.length, page.exhausted);
+} catch (error) {
+  if (!(error instanceof AccessListingUnavailableError)) throw error;
+  // The server returned no page. Offer a retry; do not render an empty list.
+  console.warn(`listing unavailable: ${error.reason}`);
+}
+```
+
+The error has `code: "ACCESS_LISTING_UNAVAILABLE"` and a `reason`, one of the eight values of
+[`WireAccessListingUnavailableReason`](/docs/http-api/http#wireaccesslistingunavailablereason). The reasons
+`expiry_crossed`, `session_expired`, `snapshot_unavailable`, and `changed` may succeed on a later call,
+although `snapshot_unavailable` can also mean corrupt stored data that needs repair; the others indicate the
+server's configuration or identity data and need attention there. See the
+[reason table](/docs/sharing/listing#when-no-consistent-page-can-be-read).
+
+`import { ... } from "@rolebook/client"`. Signatures are checked against the built declarations.
+
+## Client
+
+### `createSharingClient`
+
+```ts api="@rolebook/client"
+function createSharingClient<
+  TResources extends SharingResourceConfigurations = SharingResourceConfigurations,
+>(options: SharingClientOptions): SharingClient<TResources>;
+```
+
+Creates a client. Pass your resource catalog type for typed resource types, actions, and roles.
+
+### `SharingClient`
+
+```ts api="@rolebook/client"
+interface SharingClient<TResources extends SharingResourceConfigurations> {
+  readonly delegated: {
+    check(input: import("@rolebook/http").DelegatedCheckRequest): Promise<import("@rolebook/http").DelegatedCheckResult>;
+    issueRoot(input: import("@rolebook/http").DelegatedIssueRootRequest): Promise<import("@rolebook/http").GrantWriteResult>;
+    issueChild(input: import("@rolebook/http").DelegatedIssueChildRequest): Promise<import("@rolebook/http").GrantWriteResult>;
+    narrow(input: import("@rolebook/http").DelegatedNarrowRequest): Promise<import("@rolebook/http").GrantWriteResult>;
+    revoke(input: import("@rolebook/http").DelegatedRevokeRequest): Promise<import("@rolebook/http").GrantWriteResult>;
+    listGrants(input: import("@rolebook/http").DelegatedListGrantsRequest): Promise<import("@rolebook/http").GrantListResult>;
+    resolveOutcome(input: import("@rolebook/http").DelegatedResolveOutcomeRequest): Promise<import("@rolebook/http").AttemptResult>;
+  };
+  authorize<TType extends ResourceType<TResources>>(input: {
+    readonly resource: ResourceKey<TType>;
+    readonly action: ActionFor<TResources, TType>;
+  }): Promise<WireSharingDecision>;
+  permissions<TType extends ResourceType<TResources>>(input: {
+    readonly resource: ResourceKey<TType>;
+  }): Promise<WireResourcePermissionsResult<ActionFor<TResources, TType>, TType>>;
+  describeAccess<TType extends ResourceType<TResources>>(input: {
+    readonly resource: ResourceKey<TType>;
+  }): Promise<ClientAccessDescriptionResult<RoleFor<TResources, TType>, TType>>;
+  describeInheritedAccess<TType extends ResourceType<TResources>>(input: {
+    readonly resource: ResourceKey<TType>;
+  }): Promise<ClientInheritedAccessDescriptionResult<RoleFor<TResources, TType>, TType>>;
+  listAccessible<TType extends ResourceType<TResources>>(input: {
+    readonly type: TType;
+    readonly action: ActionFor<TResources, TType>;
+    readonly limit: number;
+    readonly cursor?: string;
+  }): Promise<WireAccessiblePage<TType>>;
+  auditHistory<TType extends ResourceType<TResources>>(input: {
+    readonly resource: ResourceKey<TType>;
+    readonly limit: number;
+    readonly cursor?: string;
+  }): Promise<ClientAuditHistoryResult<TType>>;
+  execute<TType extends ResourceType<TResources>>(command: SharingCommand<TResources, TType>): Promise<WireMutationResult>;
+  explain<TType extends ResourceType<TResources>>(input: {
+    readonly resource: ResourceKey<TType>;
+    readonly action: ActionFor<TResources, TType>;
+    readonly subject?: WireRef;
+    readonly field?: string;
+  }): Promise<HttpInspectionResult>;
+}
+```
+
+The operations over HTTP. `explain` is described under [Inspection](#inspection).
+
+`execute` sends a command with `expectedSharingRevision` as `sharing.executeIfUnchanged`: it applies
+only while the resource's sharing revision is still that value, and resolves to
+`{ ok: false, code: "SHARING_REVISION_CHANGED" }` otherwise. A server that predates the operation,
+or a newer server whose sharing runtime does not declare
+[`conditionalExecution`](/docs/sharing/api-setup#tenantsharing), rejects with `SharingHttpError` 404
+`UNKNOWN_OPERATION` and applies nothing; the client never falls
+back to an unconditional `sharing.execute`. A key set to `undefined` still counts: the server
+refuses it with `SharingHttpError` 400. A command without the key is sent as before.
+
+```ts
+import { createIdempotencyKey, createSharingClient } from "@rolebook/client";
+
+const sharing = createSharingClient({ baseUrl: "/api/sharing" });
+const described = await sharing.describeAccess({ resource: { type: "project", id: "p1" } });
+if (described.ok) {
+  const result = await sharing.execute({
+    kind: "revokeMember",
+    resource: { type: "project", id: "p1" },
+    subject: { type: "user", id: "u2" },
+    idempotencyKey: createIdempotencyKey(),
+    expectedSharingRevision: described.access.sharingRevision,
+  });
+  if (!result.ok && result.code === "SHARING_REVISION_CHANGED") {
+    // Someone changed access since it was read: read it again and ask the user.
+  }
+}
+```
+
+### `SharingClientOptions`
+
+```ts api="@rolebook/client"
+interface SharingClientOptions {
+  readonly baseUrl: string;
+  readonly fetch?: (input: string, init: RequestInit) => Promise<Response>;
+  readonly headers?: SharingHeadersInit | (() => SharingHeadersInit | Promise<SharingHeadersInit>);
+  readonly credentials?: SharingCredentials;
+  readonly timeoutMs?: number;
+  readonly maxResponseBytes?: number;
+}
+```
+
+`timeoutMs` bounds each call, from sending the request to reading the whole response; it defaults
+to [`DEFAULT_TIMEOUT_MS`](#default_timeout_ms). `maxResponseBytes` caps how much of a response body
+is read; it defaults to [`DEFAULT_MAX_RESPONSE_BYTES`](#default_max_response_bytes). The client
+sends every request with `redirect: "error"` and never follows a redirect.
+
+### `SharingCredentials`
+
+```ts api="@rolebook/client"
+type SharingCredentials = "omit" | "same-origin" | "include";
+```
+
+### `SharingHeadersInit`
+
+```ts api="@rolebook/client"
+type SharingHeadersInit =
+  | Headers
+  | readonly (readonly [string, string])[]
+  | Readonly<Record<string, string>>;
+```
+
+### `createIdempotencyKey`
+
+```ts api="@rolebook/client"
+function createIdempotencyKey(): string;
+```
+
+A new random idempotency key for one user intent.
+
+### `DEFAULT_TIMEOUT_MS`
+
+```ts api="@rolebook/client"
+const DEFAULT_TIMEOUT_MS = 10000;
+```
+
+The default `timeoutMs`: 10 seconds, the default of the Python, Go and Rust SDKs.
+
+### `DEFAULT_MAX_RESPONSE_BYTES`
+
+```ts api="@rolebook/client"
+const DEFAULT_MAX_RESPONSE_BYTES = 4194304;
+```
+
+The default `maxResponseBytes`: 4 MiB, the default of the Python, Go and Rust SDKs.
+
+## Inspection
+
+`explain` calls [`sharing.explain`](/docs/http-api/http#inspection), the privileged current-state
+inspection of [`TenantSharing.explain`](/docs/sharing/inspection), when the server enables it. `subject`
+defaults to the authenticated actor.
+
+```ts
+import { createSharingClient } from "@rolebook/client";
+
+const sharing = createSharingClient({ baseUrl: "/api/sharing" });
+const result = await sharing.explain({
+  resource: { type: "project", id: "project_1" },
+  action: "read",
+  subject: { type: "user", id: "user_789" },
+});
+if (result.ok) console.log(result.explanation.decision.code);
+else console.log(result.code); // INVALID_REQUEST, NOT_FOUND_OR_DENIED, RATE_LIMITED, INSPECTION_UNAVAILABLE
+```
+
+It resolves to [`HttpInspectionResult`](/docs/http-api/http#httpinspectionresult) only for a 200 that
+matches the `ExplainResult` schema, or for exactly the fixed body of a 400, 404, 429, or 503. Every other
+response rejects as usual: a 404 or 200 body that is not exactly the contract is `SharingHttpError` with
+`UNEXPECTED_RESPONSE`, and a 401, a 413 for a body over 8 KiB, a timeout, or a network failure keep their
+usual errors. A disabled server, a hidden resource, a denied inspector, and an unavailable target are all
+`NOT_FOUND_OR_DENIED`, and nothing in the response tells them apart. The result is never a permission;
+do not retry `INSPECTION_UNAVAILABLE` automatically.
+
+## Errors
+
+### `SharingHttpError`
+
+```ts api="@rolebook/client"
+class SharingHttpError extends Error {
+  readonly status: number;
+  readonly code: WireErrorCode | SharingClientErrorCode;
+  readonly issues?: readonly WireIssue[];
+  constructor(
+    status: number,
+    code: WireErrorCode | SharingClientErrorCode,
+    message: string,
+    issues?: readonly WireIssue[],
+  );
+}
+```
+
+Any non-200 response other than the six typed errors ([`InvalidCursorError`](#invalidcursorerror),
+[`AccessibleListingError`](#accessiblelistingerror), [`AuditHistoryError`](#audithistoryerror),
+[`AccessListingUnavailableError`](#accesslistingunavailableerror),
+[`HierarchyUnavailableError`](#hierarchyunavailableerror), and
+[`AuditUnavailableError`](#auditunavailableerror)): `status`, `code`, and `issues`. That includes 503
+`POLICY_UNAVAILABLE`, and the client's own `UNEXPECTED_RESPONSE` and `TIMEOUT`.
+
+### `SharingClientErrorCode`
+
+```ts api="@rolebook/client"
+type SharingClientErrorCode = "UNEXPECTED_RESPONSE" | "TIMEOUT";
+```
+
+The codes the client produces itself. `UNEXPECTED_RESPONSE` means a response did not match the wire
+contract at any status, including an HTTP 200 body that is not the operation's result, a redirect,
+or a body over `maxResponseBytes`. `TIMEOUT` means the call did not finish within `timeoutMs`; its
+`status` is `0`. A timed-out mutation may still have been applied, so retry it with the same
+idempotency key.
+
+### `InvalidCursorError`
+
+```ts api="@rolebook/client"
+class InvalidCursorError extends RangeError {
+  readonly code: "INVALID_CURSOR";
+  constructor(message: string);
+}
+```
+
+The client's own class for a 400 `INVALID_CURSOR`.
+
+### `AccessibleListingError`
+
+```ts api="@rolebook/client"
+class AccessibleListingError extends RangeError {
+  readonly code: AccessibleListingErrorCode;
+  constructor(code: AccessibleListingErrorCode, message: string);
+}
+```
+
+The client's own class for a listing 400.
+
+### `AccessListingUnavailableError`
+
+```ts api="@rolebook/client"
+class AccessListingUnavailableError extends Error {
+  readonly code: "ACCESS_LISTING_UNAVAILABLE";
+  readonly reason: WireAccessListingUnavailableReason;
+  constructor(reason: WireAccessListingUnavailableReason, message: string);
+}
+```
+
+Thrown by `listAccessible` when the server answers HTTP 503 with a body that is exactly the listing refusal
+of [`WireError`](/docs/http-api/http#wireerror): the code `ACCESS_LISTING_UNAVAILABLE`, a message, and an
+allowlisted `reason`. Only that status on that operation produces this class; the same code on any other
+response is an ordinary `SharingHttpError`. The server returned no page, partial page, or weaker page. The class has `code` and
+`reason` and no `status`. It extends `Error`, not `RangeError`, and is the client's own class: it is not
+`instanceof` the `AccessListingUnavailableError` of `@rolebook/sharing`, and not a `SharingHttpError`.
+
+The body is validated against the closed error schema before any error is constructed. A body with a missing
+or unknown `reason`, a `reason` beside another code, `issues` beside this code, or any extra member does not
+match and throws `SharingHttpError` with `UNEXPECTED_RESPONSE`, like every other response that is not the
+wire contract.
+
+### `HierarchyUnavailableError`
+
+```ts api="@rolebook/client"
+class HierarchyUnavailableError extends Error {
+  readonly code: "HIERARCHY_UNAVAILABLE";
+  readonly reason: WireHierarchyUnavailableReason;
+  constructor(reason: WireHierarchyUnavailableReason, message: string);
+}
+```
+
+Thrown by any client operation when the server answers HTTP 503 with the closed `HIERARCHY_UNAVAILABLE` body of [`WireError`](/docs/http-api/http#wireerror): the tenant's hierarchy state could not be used and nothing was decided, listed or applied. `reason` is the server's allowlisted cause. Like `AccessListingUnavailableError`, it is the client's own class, not `instanceof` the `@rolebook/sharing` class and not a `SharingHttpError`; a body that does not match the closed schema throws `SharingHttpError` with `UNEXPECTED_RESPONSE`.
+
+### `AuditHistoryError`
+
+```ts api="@rolebook/client"
+class AuditHistoryError extends RangeError {
+  readonly code: AuditHistoryErrorCode;
+  constructor(code: AuditHistoryErrorCode, message: string);
+}
+```
+
+The client's own class for an audit 400.
+
+### `AuditUnavailableError`
+
+```ts api="@rolebook/client"
+class AuditUnavailableError extends Error {
+  readonly code: "AUDIT_UNAVAILABLE";
+  constructor(message: string);
+}
+```
+
+Thrown by any client operation when the server answers HTTP 503 with the `AUDIT_UNAVAILABLE` body of
+[`WireError`](/docs/http-api/http#wireerror): the server's strict decision audit could not record the
+decision, so no decision was returned. It carries no `reason` and no `status`. Like the other typed
+errors, it is the client's own class, not `instanceof` the `@rolebook/sharing` class and not a
+`SharingHttpError`.
+
+## Revived results
+
+### `ClientAccessDescriptionResult`
+
+```ts api="@rolebook/client"
+type ClientAccessDescriptionResult<TRole extends string = string, TType extends string = string> =
+  | {
+      readonly ok: true;
+      readonly code: "DESCRIBED";
+      readonly access: ClientAccessDescription<TRole, TType>;
+    }
+  | {
+      readonly ok: false;
+      readonly code: "NOT_FOUND_OR_DENIED";
+    };
+```
+
+`describeAccess()` with timestamps revived to `Date`.
+
+### `ClientAccessDescription`
+
+```ts api="@rolebook/client"
+interface ClientAccessDescription<TRole extends string = string, TType extends string = string> {
+  readonly resource: ResourceKey<TType>;
+  readonly sharingRevision: string;
+  readonly owner: ClientOwnership;
+  readonly members: readonly ClientAccessMember<TRole>[];
+  readonly invitations?: readonly ClientPendingInvitation<TRole>[];
+}
+```
+
+### `ClientAccessMember`
+
+```ts api="@rolebook/client"
+type ClientAccessMember<TRole extends string = string> = Omit<
+  WireAccessMember<TRole>,
+  "createdAt" | "expiresAt"
+> & {
+  readonly createdAt: Date;
+  readonly expiresAt?: Date;
+};
+```
+
+### `ClientOwnership`
+
+```ts api="@rolebook/client"
+type ClientOwnership = Omit<WireOwnership, "createdAt"> & {
+  readonly createdAt: Date;
+};
+```
+
+### `ClientPendingInvitation`
+
+```ts api="@rolebook/client"
+type ClientPendingInvitation<TRole extends string = string> = Omit<
+  WirePendingInvitation<TRole>,
+  "expiresAt" | "membershipExpiresAt" | "createdAt"
+> & {
+  readonly expiresAt: Date;
+  readonly membershipExpiresAt?: Date;
+  readonly createdAt: Date;
+};
+```
+
+### `ClientAuditHistoryResult`
+
+```ts api="@rolebook/client"
+type ClientAuditHistoryResult<TType extends string = string> =
+  | {
+      readonly ok: true;
+      readonly code: "LISTED";
+      readonly page: ClientAuditHistoryPage<TType>;
+    }
+  | {
+      readonly ok: false;
+      readonly code: "NOT_FOUND_OR_DENIED";
+    };
+```
+
+`auditHistory()` with timestamps revived to `Date`.
+
+### `ClientAuditHistoryPage`
+
+```ts api="@rolebook/client"
+interface ClientAuditHistoryPage<TType extends string = string> {
+  readonly resource: ResourceKey<TType>;
+  readonly events: readonly ClientAuditEvent[];
+  readonly nextCursor?: string;
+  readonly exhausted: boolean;
+}
+```
+
+### `ClientAuditEvent`
+
+```ts api="@rolebook/client"
+type ClientAuditEvent = Omit<WireAuditEvent, "occurredAt"> & {
+  readonly occurredAt: Date;
+};
+```
+
+## Wire types
+
+Re-exported from `@rolebook/http`; their declarations are on the [`@rolebook/http` page](/docs/http-api/http#wire-types).
+
+### `WireHierarchyUnavailableReason`
+
+See [`WireHierarchyUnavailableReason`](/docs/http-api/http#wirehierarchyunavailablereason).
+
+### `WireSharingDecision`
+
+See [`WireSharingDecision`](/docs/http-api/http#wiresharingdecision).
+
+### `WireResourcePermissionsResult`
+
+See [`WireResourcePermissionsResult`](/docs/http-api/http#wireresourcepermissionsresult).
+
+### `WireResourcePermissions`
+
+See [`WireResourcePermissions`](/docs/http-api/http#wireresourcepermissions).
+
+### `WireDecision`
+
+See [`WireDecision`](/docs/http-api/http#wiredecision).
+
+### `WireAccessDescriptionResult`
+
+See [`WireAccessDescriptionResult`](/docs/http-api/http#wireaccessdescriptionresult).
+
+### `WireAccessDescription`
+
+See [`WireAccessDescription`](/docs/http-api/http#wireaccessdescription).
+
+### `WireAccessMember`
+
+See [`WireAccessMember`](/docs/http-api/http#wireaccessmember).
+
+### `WireOwnership`
+
+See [`WireOwnership`](/docs/http-api/http#wireownership).
+
+### `WirePendingInvitation`
+
+See [`WirePendingInvitation`](/docs/http-api/http#wirependinginvitation).
+
+### `WireAccessiblePage`
+
+See [`WireAccessiblePage`](/docs/http-api/http#wireaccessiblepage).
+
+### `WireAccessibleResource`
+
+See [`WireAccessibleResource`](/docs/http-api/http#wireaccessibleresource).
+
+### `WireAuditHistoryResult`
+
+See [`WireAuditHistoryResult`](/docs/http-api/http#wireaudithistoryresult).
+
+### `WireAuditHistoryPage`
+
+See [`WireAuditHistoryPage`](/docs/http-api/http#wireaudithistorypage).
+
+### `WireAuditEvent`
+
+See [`WireAuditEvent`](/docs/http-api/http#wireauditevent).
+
+### `WireMutationResult`
+
+See [`WireMutationResult`](/docs/http-api/http#wiremutationresult).
+
+### `WireMutationFailureCode`
+
+See [`WireMutationFailureCode`](/docs/http-api/http#wiremutationfailurecode).
+
+### `WireRef`
+
+See [`WireRef`](/docs/http-api/http#wireref).
+
+### `WireDateTime`
+
+See [`WireDateTime`](/docs/http-api/http#wiredatetime).
+
+### `WireError`
+
+See [`WireError`](/docs/http-api/http#wireerror).
+
+### `WireErrorCode`
+
+See [`WireErrorCode`](/docs/http-api/http#wireerrorcode).
+
+### `WireIssue`
+
+See [`WireIssue`](/docs/http-api/http#wireissue).
+
+### `HttpInspectionResult`
+
+See [`HttpInspectionResult`](/docs/http-api/http#httpinspectionresult).
+
+### `ClientInheritedAccessDescriptionResult`
+
+```ts api="@rolebook/client"
+type ClientInheritedAccessDescriptionResult<TRole extends string = string, TType extends string = string> = {
+  readonly ok: true;
+  readonly code: "DESCRIBED";
+  readonly access: {
+    readonly direct: ClientAccessDescription<TRole, TType>;
+    readonly inherited: readonly import("@rolebook/sharing").InheritedAccessMember[];
+  };
+} | {
+  readonly ok: false;
+  readonly code: "NOT_FOUND_OR_DENIED";
+};
+```
+
+
+## Delegated requests
+
+Use the typed methods on `client.delegated`: `check`, `issueRoot`, `issueChild`, `narrow`, `revoke`, `listGrants` and `resolveOutcome`. Save an issuance key with its request before sending. Replaying the same intent returns the original grant ID with `ALREADY_APPLIED`. A changed intent under that key returns `CONFLICT`. Keep the original protected write intent with its sealed attempt handle for outcome recovery.

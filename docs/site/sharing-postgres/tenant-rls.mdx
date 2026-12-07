@@ -1,0 +1,179 @@
+---
+title: Tenant row-level security
+description: Running Rolebook Sharing beside tenant-only PostgreSQL row-level security on application tables.
+---
+
+Some applications protect their own resource tables with PostgreSQL row-level security (RLS) keyed
+on the tenant. Rolebook can run beside such a policy. Rolebook stays the authorization layer: Core
+evaluates every decision, and RLS is a second, coarser tenant fence on the application table only.
+
+Rolebook never generates, synthesizes or applies RLS policies, and never translates Rolebook policy
+rules into SQL policies. The application writes and owns its policies.
+
+## Setting the tenant
+
+`createPgExecutor` can set the tenant on every transaction it opens:
+
+```ts
+import { AsyncLocalStorage } from "node:async_hooks";
+import { createPgExecutor, type PgPoolSource } from "@rolebook/sharing-postgres";
+
+declare const pool: PgPoolSource;
+const tenantContext = new AsyncLocalStorage<string>();
+
+const executor = createPgExecutor(pool, {
+	tenantRlsContext: {
+		setting: "app.tenant_id",
+		getTenantId: () => tenantContext.getStore(),
+	},
+});
+
+// Run request work inside the authenticated tenant.
+await tenantContext.run("tenant-a", async () => {
+	await executor.transaction({ isolationLevel: "serializable" }, async (transaction) => {
+		await transaction.query("SELECT 1");
+	});
+});
+```
+
+Each transaction runs `BEGIN ISOLATION LEVEL SERIALIZABLE`, checks the isolation, then runs
+`SET LOCAL "app"."tenant_id" = E'tenant-a'` before any Rolebook or application statement. Strict
+listing and named-query pages set it after their read-only check. When `getTenantId()` returns
+`undefined`, the executor sets the empty string, so a session-level value left on a pooled
+connection never applies. An invalid value, or a `getTenantId()` that throws, rolls the
+transaction back and discards the connection. Standalone `executor.query()` never sets the tenant.
+See [`PgTenantRlsContext`](/docs/sharing-postgres/api#pgtenantrlscontext) for the accepted values.
+
+## Recommended policy
+
+Run the application with a role that is `NOSUPERUSER NOBYPASSRLS`, enable and force RLS on each
+application resource table, and add no other permissive policy that could widen what a tenant sees.
+
+For a `text` tenant column, compare under the byte-exact `"C"` collation, as Rolebook compares
+tenant keys:
+
+```sql
+ALTER TABLE app.document ENABLE ROW LEVEL SECURITY;
+ALTER TABLE app.document FORCE ROW LEVEL SECURITY;
+CREATE POLICY document_tenant ON app.document
+  USING (tenant_id COLLATE "C" = NULLIF(current_setting('app.tenant_id', true), ''))
+  WITH CHECK (tenant_id COLLATE "C" = NULLIF(current_setting('app.tenant_id', true), ''));
+```
+
+For a `uuid` tenant column, cast the setting:
+
+```sql
+CREATE POLICY document_tenant ON app.document
+  USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)
+  WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid);
+```
+
+`NULLIF(…, '')` turns the empty deny value into `NULL`, so no row matches. Under `"C"`,
+`Tenant-A` and `tenant-a` are different tenants. Equivalent UUID spellings are the same tenant.
+
+Keep every Rolebook-owned table free of RLS: the Sharing owner, member, invitation, idempotency,
+audit, lifecycle, revision floor and descriptor binding tables, the policy store, hierarchy control
+tables, the protected-write journal, governance and delegation tables, and local identity
+projection or directory tables. Several of these refuse RLS when they are migrated or used.
+
+## Compatibility
+
+### Supported when the executor opens the transaction
+
+These run with tenant-only RLS on the application table when the transaction comes from
+`createPgExecutor(pool, { tenantRlsContext })` and the tenant context matches the resource:
+
+- `createPostgresSharingAdapter`: `initializeResource`, `readAccess`, `readAccessBatch`,
+  `applyMutation`, and `withLifecycleTransaction` wrapping `initializeResourceInTransaction`,
+  `resourceDeletedInTransaction`, or a `resourceMovedInTransaction` whose source and destination
+  are the same canonical tenant (including equivalent UUID spellings).
+- Strict listing pages, `listAccessible` and `listAccess`, for an adapter whose tenant and resource
+  ID columns are both `text`. A `uuid` tenant or resource column makes the strict page unavailable
+  (`capability_missing`) with or without RLS.
+- `createPostgresAuthorizedQueries`, also only over `text` tenant and resource ID columns; the
+  factory refuses any other adapter.
+- Protected writes: `withManagedUpdate`, `withManagedUpdates` and the `withAuthorizedTransaction`
+  callback, whose application SQL runs under the same `SET LOCAL` tenant.
+
+Under a missing or different tenant, RLS hides the row and these fail closed: reads answer as for
+a missing resource, fresh mutations answer `NOT_FOUND_OR_DENIED`, a strict listing page throws
+`AccessListingUnavailableError`, and a named query returns an empty page.
+
+Application SQL fails in two different ways. An `UPDATE` or `DELETE` whose target row the `USING`
+clause hides matches no rows: it completes without an error and reports `0` affected rows, so check
+the affected row count. An `INSERT`, or an `UPDATE` of a visible row whose new values break the
+`WITH CHECK` clause, fails with SQLSTATE `42501`.
+
+### Caller-opened transactions
+
+Only `initializeResourceInTransaction` accepts a transaction the application opened itself and
+branded with `asSerializablePostgresTransaction()`. That transaction bypasses the executor, so the
+application must both open it at `SERIALIZABLE` isolation and issue the matching `SET LOCAL` on that
+same transaction before calling `initializeResourceInTransaction`:
+
+```sql
+BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE;
+SET LOCAL app.tenant_id = 'tenant-a';
+-- insert the application row, then call initializeResourceInTransaction on this transaction
+COMMIT;
+```
+
+`resourceDeletedInTransaction` and `resourceMovedInTransaction` require a registered serializable
+transaction, from `withLifecycleTransaction()` or a wrapper such as `withSerializableRetry()`, and
+throw `TypeError` before any SQL on a caller-opened one.
+
+### Reads and replays that do not depend on the application table
+
+These read RLS-free Rolebook tables, scoped by the explicit tenant parameter, not by RLS:
+
+- `listCandidates` returns advisory candidate IDs from the owner and member tables, even when the
+  application table hides the row. The Sharing module hydrates each candidate and runs the Core
+  `check()` before it returns anything; direct callers must do the same.
+- `readInvitation`, `listPendingInvitations` and `listAuditEvents` read invitations and audit
+  events directly, with no permission check of their own. The Sharing facade methods built on them
+  still need the visible application row: `acceptInvitation` checks the token digest, the recipient
+  identity and, on first acceptance, the creator's current authority; `describeAccess` requires
+  the `management.inspect` permission and includes pending invitations only with
+  `management.invitations` as well; `auditHistory` requires `management.inspect`.
+
+Replays answer from stored records, so a replay is not gated by the visible row or by a fresh
+permission check:
+
+- Mutation idempotency matches the stored `(tenant_id, resource_id, idempotency_key)` row and its
+  command fingerprint. With `createVersionedSharing`, a retry of the same command by the same actor
+  returns the stored success as `ALREADY_APPLIED` before re-authorization, even under a missing or
+  different tenant context. A different command under the same key, or a fresh key, runs fresh
+  authorization and fails closed on the hidden row. A plain `createSharing` instance reads the
+  resource before it reaches replay, so it also fails closed. Do not rely on replay under a
+  mismatched context for a hierarchy-enrolled resource: its mutation can check the target row
+  before it reads the idempotency record.
+- A protected-write receipt matches `(environment_id, scope_id, actor_type, actor_id,
+  idempotency_key)` and then the operation and the intent or payload digest. A matching receipt
+  replays as `replayed` before fresh resource authorization, under any tenant context, and the
+  callback does not run again. A different intent under the same key throws
+  `IdempotencyConflictError`.
+- Lifecycle replay is adapter-level. The adapter matches `(tenant_id, resource_id, operation,
+  idempotency_key)` and the fingerprint first; a different fingerprint is a `conflict`. A record
+  that stores the authorized sharing revision then answers `already_applied` when the command's
+  expected sharing revision matches, and `conflict` otherwise, before any application row is read,
+  so a live row recreated under the same key does not change the answer.
+
+A lifecycle record written before the sharing revision was stored replays only while the
+application row is absent. RLS can hide a live row, so replay such a record with the matching
+tenant context.
+
+### Refused or unsupported
+
+- `withManagedDelete` and `withManagedMove` refuse RLS on the target table, and a flat
+  `withManagedMove` also refuses RLS on the parent table.
+- A `resourceMovedInTransaction` between two different canonical tenants cannot work under one
+  tenant setting: the policy's `WITH CHECK` rejects the moved row with SQLSTATE `42501` and the
+  whole transaction rolls back.
+- `createPostgresBootstrapIntegrity` refuses RLS on its source relation.
+
+### Maintenance
+
+`runPostgresHierarchyInventory` is tenant-scoped and `pruneSettledRecords` accepts an optional
+tenant scope. Run `applyPostgresMigrations` and `createPostgresProtectedWriteDeliveryWorker`, which
+work across tenants on RLS-free Rolebook tables, with a separate executor that has no
+`tenantRlsContext`.

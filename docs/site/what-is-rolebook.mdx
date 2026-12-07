@@ -1,0 +1,93 @@
+---
+title: How Rolebook works
+description: "What Rolebook does, why login is not enough, and how to add permissions and sharing to your app."
+---
+
+**Login tells you who someone is. Rolebook decides what they can do.**
+
+Tools like Clerk, Better Auth, or WorkOS handle sign-in: passwords, passkeys, SSO, and organizations. Once a person is signed in, your app still has to answer dozens of everyday questions:
+
+- Can this person edit this document, or only view it?
+- Can they invite a teammate to one project without seeing the rest of the workspace?
+- Should guest access expire automatically next Friday?
+- Should only finance see the billing and cost-margin fields on a record?
+- Should deleting a workspace require a second person to approve it?
+- When someone says "why was I blocked?", can support see the exact rule that said no?
+
+Rolebook is the open-source (Apache 2.0) authorization layer that answers those questions for your app and keeps every permission, share, and audit record inside your own database.
+
+## What you get out of the box
+
+| Feature | What your customers experience |
+| --- | --- |
+| **Workspace and app roles** | Clear roles like Owner, Admin, Editor, and Viewer, defined in one place instead of scattered `if` checks across your codebase. |
+| **Google-Docs-style sharing** | Share individual projects, folders, or documents with people or teams, send invites, set expiry dates, and transfer ownership. |
+| **Drop-in React UI** | Ready-made share dialogs, member lists, invite forms, approval inboxes, and audit logs you can drop into your app. |
+| **Hidden fields and rules** | Hide sensitive fields (like `billingEmail` or `costMargin`) from roles that should not see them, or block actions unless MFA is turned on. |
+| **Guardrails and approvals** | Require a second person to approve high-risk actions, or block them outright across an organization. |
+| **Built-in audit trail and explanations** | Every decision tells you which rule allowed or blocked it, and every sharing change is saved in an audit log. |
+
+## Why Rolebook instead of custom code or a hosted permission service
+
+- **No scattered permission bugs:** Instead of writing ad-hoc checks on every screen and API route, your rules live in one policy file that TypeScript checks before your code even runs.
+- **Fails closed by default:** If something is missing, malformed, or unknown, Rolebook denies access rather than guessing. Explicit deny rules always beat allow rules.
+- **Your data stays in your database:** Memberships, invites, approvals, and audit logs live as normal tables in your own PostgreSQL or SQLite database. You do not send customer records to a third-party authorization cloud.
+- **Works with your existing stack:** Keep Clerk, Better Auth, or WorkOS for sign-in. Use Hono, Express, Fastify, or Next.js on the backend, React on the frontend, or call the same rules from Go, Python, and Rust.
+- **Open source under Apache 2.0:** Free to self-host and ship in commercial products, with no per-check billing or vendor lock-in.
+
+## Using Rolebook with an AI coding tool
+
+You do not need to memorize Rolebook's TypeScript API to add permissions to your app. Rolebook ships a dedicated [skills bundle](/docs/agents/skills) and plain-Markdown docs ([`/llms.txt`](/llms.txt)) built specifically for coding agents like Claude Code, Cursor, Codex, and Copilot.
+
+### 1. Install the Rolebook skills for your coding agent
+
+Run this once in your project folder (or ask your coding agent to run it):
+
+```sh
+npx plugins@1.3.6 add rolebook-authz/rolebook-skills
+```
+
+If you prefer not to install a plugin, you can simply tell your agent to read `https://rolebook.dev/llms.txt`.
+
+### 2. Describe your permissions in plain English
+
+Paste a prompt like this into your coding agent, editing the roles and items to match your app:
+
+```text
+Read https://rolebook.dev/llms.txt (or use the Rolebook skills) and add Rolebook authorization to this app.
+
+Our app has:
+- Sign-in: [Clerk / Better Auth / WorkOS]
+- Database: [PostgreSQL / SQLite]
+- Items: workspaces, folders, and documents
+- Roles:
+  - workspace_admin can read, edit, and delete anything in their workspace
+  - editor can read and edit documents shared with them
+  - viewer can only read documents shared with them
+- Sharing: users should be able to share individual documents with teammates and set optional expiry dates.
+
+Keep all permission checks on the server, add tests proving each role's allowed and blocked actions, and explain what you changed.
+```
+
+### 3. Run a pre-launch permission review
+
+Before you ship, ask your agent to run the `rolebook-launch-review` skill (or check against the [security model](/docs/security-model)) to catch missing server checks, leaked existence errors, or cross-tenant mistakes.
+
+## Technical starting points
+
+Ready to wire Rolebook into your codebase? Start with these pages:
+
+<Cards>
+  <Card title="Choose how decisions run" href="/docs/choosing">
+    Pick the right pieces: in-process engine, Sharing tables, HTTP API, decision service, or offline checks.
+  </Card>
+  <Card title="Quick start" href="/docs/getting-started">
+    Install `@rolebook/core`, define a policy, and run your first check in four short steps.
+  </Card>
+  <Card title="Adding sharing" href="/docs/adding-sharing">
+    Add per-item owners, members, invites, folder inheritance, and audit logs in PostgreSQL or SQLite.
+  </Card>
+  <Card title="Docs for agents and LLMs" href="/docs/agents">
+    Markdown endpoints (`/llms.txt`, `/llms-full.txt`, `.md`), the skills bundle, and the local MCP server.
+  </Card>
+</Cards>

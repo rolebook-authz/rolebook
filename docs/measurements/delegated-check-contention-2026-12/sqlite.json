@@ -1,0 +1,83 @@
+{
+	"backend": "sqlite",
+	"cpu": "Apple M1 Max",
+	"logical": 10,
+	"ram": 34359738368,
+	"os": "27.2.0",
+	"arch": "arm64",
+	"bun": "1.4.3",
+	"loadStart": [7.36083984375, 9.0263671875, 10.46240234375],
+	"runs": [
+		{
+			"readers": 1,
+			"seconds": 0.10834487500000001,
+			"checks": {
+				"count": 100,
+				"retries": 1,
+				"retriedOperations": 1,
+				"latencyMs": [0.36570800000001213, 0.6159999999999854, 1.3858330000000194],
+				"admissionP95Ms": 0.061666999999999916
+			},
+			"writers": {
+				"count": 25,
+				"retries": 24,
+				"retriedOperations": 24,
+				"latencyMs": [2.8857910000000118, 3.206457999999998, 3.207833000000008],
+				"admissionP95Ms": 2.4040410000000065
+			},
+			"checksPerSecond": 922.9785903578734,
+			"refused": 0,
+			"lockSamples": 0,
+			"blockedSamples": 0,
+			"maxObservedLockAgeMs": 0
+		},
+		{
+			"readers": 4,
+			"seconds": 1.6374140419999998,
+			"checks": {
+				"count": 400,
+				"retries": 611,
+				"retriedOperations": 297,
+				"latencyMs": [3.282166000000018, 14.601957999999968, 23.486500000000035],
+				"admissionP95Ms": 13.835290999999984
+			},
+			"writers": {
+				"count": 25,
+				"retries": 81,
+				"retriedOperations": 25,
+				"latencyMs": [14.725041000000147, 26.049749999999904, 35.39987499999995],
+				"admissionP95Ms": 22.901374999999916
+			},
+			"checksPerSecond": 244.28763265729953,
+			"refused": 10,
+			"lockSamples": 0,
+			"blockedSamples": 0,
+			"maxObservedLockAgeMs": 0
+		},
+		{
+			"readers": 12,
+			"seconds": 10.093307291,
+			"checks": {
+				"count": 1200,
+				"retries": 5582,
+				"retriedOperations": 1095,
+				"latencyMs": [33.24037500000122, 111.8563750000003, 130.39149999999972],
+				"admissionP95Ms": 111.10375000000022
+			},
+			"writers": {
+				"count": 25,
+				"retries": 174,
+				"retriedOperations": 25,
+				"latencyMs": [63.111791999999696, 130.70683299999928, 132.84662500000013],
+				"admissionP95Ms": 129.40641699999924
+			},
+			"checksPerSecond": 118.89066342704298,
+			"refused": 33,
+			"lockSamples": 0,
+			"blockedSamples": 0,
+			"maxObservedLockAgeMs": 0
+		}
+	],
+	"version": "3.54.0",
+	"loadEnd": [8.736328125, 9.2392578125, 10.51220703125]
+}

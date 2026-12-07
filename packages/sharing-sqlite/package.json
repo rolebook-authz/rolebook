@@ -1,0 +1,82 @@
+{
+	"name": "@rolebook/sharing-sqlite",
+	"version": "1.0.0",
+	"description": "SQLite adapters and migration helpers for Rolebook Sharing.",
+	"type": "module",
+	"sideEffects": false,
+	"license": "Apache-2.0",
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js"
+		},
+		"./bun": {
+			"types": "./dist/bun.d.ts",
+			"import": "./dist/bun.js"
+		},
+		"./bun-query": {
+			"types": "./dist/bun-query.d.ts",
+			"import": "./dist/bun-query.js"
+		},
+		"./libsql": {
+			"types": "./dist/libsql.d.ts",
+			"import": "./dist/libsql.js"
+		},
+		"./guardrails": {
+			"types": "./dist/guardrails.d.ts",
+			"import": "./dist/guardrails.js"
+		}
+	},
+	"scripts": {
+		"build": "bun run clean && tsc -p tsconfig.json",
+		"clean": "test ! -e dist || find dist -mindepth 1 -depth -delete",
+		"typecheck": "tsc -p tsconfig.json --noEmit",
+		"typecheck:tests": "tsc -p tsconfig.tests.json",
+		"test": "bun test tests",
+		"bench:listing": "bun bench/listing-prefilter.bench.ts",
+		"test:coverage": "bun ../../.github/scripts/check-bun-version.ts && bun test tests --coverage ${ROLEBOOK_SQLITE_TEST_PARALLEL:+--parallel=$ROLEBOOK_SQLITE_TEST_PARALLEL}",
+		"verify": "bun run typecheck && bun run build && bun run typecheck:tests && bun run test:coverage",
+		"bench:strict-page": "bun bench/strict-page-scan.bench.ts"
+	},
+	"peerDependencies": {
+		"@libsql/client": ">=0.17.0 <0.18.0",
+		"@rolebook/guardrails": "^1.0.0",
+		"@rolebook/sharing": "^1.0.0",
+		"@rolebook/core": "^1.0.0"
+	},
+	"peerDependenciesMeta": {
+		"@libsql/client": {
+			"optional": true
+		},
+		"@rolebook/guardrails": {
+			"optional": true
+		}
+	},
+	"devDependencies": {
+		"@libsql/client": "^0.17.0",
+		"@prisma/client-runtime-utils": "7.10.1",
+		"@rolebook/client": "workspace:*",
+		"@rolebook/guardrails": "workspace:*",
+		"@rolebook/http": "workspace:*",
+		"@rolebook/server": "workspace:*",
+		"@rolebook/sharing": "workspace:*",
+		"@rolebook/sharing-testkit": "workspace:*",
+		"drizzle-orm": "0.45.4"
+	},
+	"author": "Amakinto",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/rolebook-authz/rolebook",
+		"directory": "packages/sharing-sqlite"
+	},
+	"files": [
+		"dist",
+		"README.md",
+		"LICENSE",
+		"NOTICE"
+	],
+	"publishConfig": {
+		"access": "public",
+		"provenance": true
+	}
+}

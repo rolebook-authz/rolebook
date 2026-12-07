@@ -1,0 +1,39 @@
+{
+	"name": "@rolebook/example-sharing-hono-sqlite",
+	"version": "0.0.0",
+	"private": true,
+	"description": "Runnable reference app: Hono, Better Auth and Rolebook Sharing on one local SQLite file. Never published.",
+	"license": "Apache-2.0",
+	"author": "Amakinto",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/rolebook-authz/rolebook",
+		"directory": "examples/sharing-hono-sqlite"
+	},
+	"type": "module",
+	"scripts": {
+		"build": "bun run typecheck",
+		"typecheck": "tsc -p tsconfig.json",
+		"start": "bun scripts/start.ts",
+		"migrate": "bun scripts/migrate.ts",
+		"seed": "bun scripts/seed.ts",
+		"reset": "bun scripts/reset.ts",
+		"demo": "bun scripts/demo.ts",
+		"demo:ephemeral": "bun scripts/demo-ephemeral.ts",
+		"test": "bun test --timeout 60000 tests",
+		"verify": "bun run typecheck && bun run test && bun run demo:ephemeral"
+	},
+	"dependencies": {
+		"@rolebook/better-auth": "workspace:*",
+		"@rolebook/core": "workspace:*",
+		"@rolebook/server": "workspace:*",
+		"@rolebook/sharing": "workspace:*",
+		"@rolebook/sharing-sqlite": "workspace:*",
+		"better-auth": "1.7.29",
+		"hono": "4.13.23"
+	},
+	"devDependencies": {
+		"bun-types": "1.4.3",
+		"typescript": "7.0.2"
+	}
+}

@@ -1,0 +1,169 @@
+{
+	"format": "rolebook-authoring-fixtures",
+	"version": 1,
+	"suiteId": "core-authoring-v1",
+	"schema": {
+		"format": "rolebook-fact-schema",
+		"version": 1,
+		"id": "core-decision-suite-v1",
+		"facts": {
+			"context.region": {
+				"types": ["string"]
+			},
+			"resource.nested": {
+				"types": ["object"]
+			},
+			"resource.nested.toString": {
+				"types": ["json"]
+			},
+			"resource.ownerId": {
+				"types": ["string"]
+			},
+			"resource.tags.length": {
+				"types": ["number"]
+			}
+		}
+	},
+	"policies": [
+		{
+			"id": "workspace-projects",
+			"analysis": {
+				"ok": true,
+				"diagnostics": []
+			}
+		}
+	],
+	"cases": [
+		{
+			"id": "allow-workspace-editor",
+			"validateFacts": {
+				"ok": true,
+				"diagnostics": []
+			}
+		},
+		{
+			"id": "deny-precedence-blocked",
+			"validateFacts": {
+				"ok": true,
+				"diagnostics": []
+			}
+		},
+		{
+			"id": "deny-no-applicable-grant",
+			"validateFacts": {
+				"ok": true,
+				"diagnostics": []
+			}
+		},
+		{
+			"id": "field-allow-exact",
+			"validateFacts": {
+				"ok": true,
+				"diagnostics": []
+			}
+		},
+		{
+			"id": "field-allow-blocks-resource-wide",
+			"validateFacts": {
+				"ok": true,
+				"diagnostics": []
+			}
+		},
+		{
+			"id": "field-deny-blocks-resource-wide",
+			"validateFacts": {
+				"ok": true,
+				"diagnostics": []
+			}
+		},
+		{
+			"id": "unknown-fact-blocks-conditional-allow",
+			"validateFacts": {
+				"ok": true,
+				"diagnostics": []
+			}
+		},
+		{
+			"id": "unknown-fact-triggers-conditional-deny",
+			"validateFacts": {
+				"ok": true,
+				"diagnostics": []
+			}
+		},
+		{
+			"id": "reserved-subject-and-resource-id-precedence",
+			"validateFacts": {
+				"ok": true,
+				"diagnostics": []
+			}
+		},
+		{
+			"id": "grammar-own-property-only-no-prototype",
+			"validateFacts": {
+				"ok": true,
+				"diagnostics": []
+			}
+		},
+		{
+			"id": "grammar-no-array-index-traversal",
+			"validateFacts": {
+				"ok": true,
+				"diagnostics": []
+			}
+		},
+		{
+			"id": "grammar-unsafe-context-key-rejected",
+			"validateFacts": {
+				"ok": false,
+				"diagnostics": [
+					{
+						"severity": "error",
+						"code": "INVALID_FACTS",
+						"pointer": ""
+					}
+				]
+			}
+		},
+		{
+			"id": "code-invalid-request",
+			"validateFacts": {
+				"ok": true,
+				"diagnostics": []
+			}
+		},
+		{
+			"id": "code-invalid-subject",
+			"validateFacts": {
+				"ok": false,
+				"diagnostics": [
+					{
+						"severity": "error",
+						"code": "INVALID_FACTS",
+						"pointer": ""
+					}
+				]
+			}
+		},
+		{
+			"id": "code-invalid-assignment",
+			"validateFacts": {
+				"ok": true,
+				"diagnostics": []
+			}
+		},
+		{
+			"id": "code-unknown-role",
+			"validateFacts": {
+				"ok": true,
+				"diagnostics": []
+			}
+		},
+		{
+			"id": "code-resource-mismatch",
+			"validateFacts": {
+				"ok": true,
+				"diagnostics": []
+			}
+		}
+	]
+}

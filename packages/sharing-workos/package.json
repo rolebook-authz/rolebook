@@ -1,0 +1,70 @@
+{
+	"name": "@rolebook/sharing-workos",
+	"version": "1.0.0",
+	"description": "WorkOS identity and organization-membership adapter for Rolebook Sharing.",
+	"type": "module",
+	"sideEffects": false,
+	"license": "Apache-2.0",
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js"
+		},
+		"./postgres": {
+			"types": "./dist/postgres.d.ts",
+			"import": "./dist/postgres.js"
+		},
+		"./sqlite": {
+			"types": "./dist/sqlite.d.ts",
+			"import": "./dist/sqlite.js"
+		}
+	},
+	"scripts": {
+		"build": "bun run clean && tsc -p tsconfig.json",
+		"clean": "test ! -e dist || find dist -mindepth 1 -depth -delete",
+		"typecheck": "tsc -p tsconfig.json --noEmit",
+		"typecheck:tests": "tsc -p tsconfig.tests.json",
+		"test": "bun test tests",
+		"test:coverage": "bun ../../.github/scripts/check-bun-version.ts && bun test tests --coverage",
+		"verify": "bun run typecheck && bun run typecheck:tests && bun run build && bun run test:coverage"
+	},
+	"peerDependencies": {
+		"@workos-inc/node": ">=11.0.0 <13",
+		"@rolebook/sharing": "^1.0.0",
+		"@rolebook/core": "^1.0.0",
+		"@rolebook/sharing-postgres": "^1.0.0",
+		"@rolebook/sharing-sqlite": "^1.0.0"
+	},
+	"devDependencies": {
+		"@workos-inc/node": "^12.4.2",
+		"@rolebook/sharing": "workspace:*",
+		"@rolebook/sharing-postgres": "workspace:*",
+		"@rolebook/sharing-sqlite": "workspace:*",
+		"pg": "^8.23.1",
+		"@types/pg": "^8.23.1"
+	},
+	"author": "Amakinto",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/rolebook-authz/rolebook",
+		"directory": "packages/sharing-workos"
+	},
+	"files": [
+		"dist",
+		"README.md",
+		"LICENSE",
+		"NOTICE"
+	],
+	"publishConfig": {
+		"access": "public",
+		"provenance": true
+	},
+	"peerDependenciesMeta": {
+		"@rolebook/sharing-postgres": {
+			"optional": true
+		},
+		"@rolebook/sharing-sqlite": {
+			"optional": true
+		}
+	}
+}

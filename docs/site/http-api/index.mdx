@@ -1,0 +1,239 @@
+---
+title: HTTP API
+description: Serve the sharing operations over HTTP with @rolebook/server, and call them from a browser with @rolebook/client.
+---
+
+Three packages expose a [sharing](/docs/sharing) instance over HTTP:
+
+| Package | Role |
+| --- | --- |
+| [`@rolebook/http`](/docs/http-api/http) | The wire contract: operation names, JSON shapes, request decoding, result serialization, client codecs, and an OpenAPI 3.1 document. |
+| [`@rolebook/server`](/docs/http-api/server) | A web-standard `(request: Request) => Promise<Response>` handler, with Hono and Next.js adapters. |
+| [`@rolebook/client`](/docs/http-api/client) | A typed `fetch` client for browsers and other services. |
+
+<Callout title="Sharing API or decision service?">
+  This API serves the Sharing module: a signed-in actor asks about, lists, and changes access to shared
+  resources in its own tenant. For a plain check on any subject, action, and resource of a Core policy,
+  asked by another service with its own credential, mount the
+  [decision service](/docs/decision-service) instead. The two are independent handlers with separate
+  routes, media types, and authentication, and you can run both.
+  [Choose how decisions run](/docs/choosing) compares them.
+</Callout>
+
+## Serve it
+
+```ts title="server.ts" group=http
+import { createSharingHandler } from "@rolebook/server";
+import type { ResourceSharing, SharingResourceConfigurations, TenantContext } from "@rolebook/sharing";
+
+declare const sharing: ResourceSharing<SharingResourceConfigurations>;
+declare function sessionFor(request: Request): Promise<{ workspaceId: string; userId: string } | undefined>;
+
+export const sharingHandler = createSharingHandler({
+  basePath: "/api/sharing",
+  sharing,
+  async getContext(request): Promise<TenantContext | undefined> {
+    const session = await sessionFor(request);
+    if (!session) return undefined; // 401
+    return { tenantId: session.workspaceId, actor: { type: "user", id: session.userId } };
+  },
+});
+```
+
+`getContext` derives the tenant and the actor from the trusted session. Never read them from the request
+body or from headers the browser controls, and do not read the body yourself: the handler reads it after
+`getContext` returns.
+
+## Call it
+
+```ts title="client.ts" group=http
+import { createIdempotencyKey, createSharingClient } from "@rolebook/client";
+
+const client = createSharingClient({ baseUrl: "/api/sharing", credentials: "same-origin" });
+declare function showEditButton(projectId: string): void;
+
+const project = { type: "project", id: "project_1" } as const;
+const decision = await client.authorize({ resource: project, action: "update" });
+if (decision.allowed) showEditButton(project.id);
+```
+
+A check in the browser only decides what to show. The route that performs the update must authorize
+the same action again on the server.
+
+Commands answer with a result instead of throwing, so inspect it:
+
+```ts title="share.ts" group=http
+const granted = await client.execute({
+  kind: "grantRole",
+  resource: project,
+  subject: { type: "user", id: "user_789" },
+  role: "editor",
+  idempotencyKey: createIdempotencyKey(),
+});
+if (granted.ok) {
+  // "APPLIED", or "ALREADY_APPLIED" for a replay of the same idempotency key.
+  console.log(granted.code, granted.sharingRevision);
+} else {
+  // A refusal such as "FORBIDDEN", "ROLE_NOT_ALLOWED", or "NOT_FOUND_OR_DENIED". Nothing was applied.
+  console.warn(`Sharing refused: ${granted.code}`);
+}
+```
+
+## The wire contract
+
+Every operation is `POST {basePath}/v1/{operation}` with a JSON object body. Tenant and actor are never in
+the body. Dates are RFC 3339 strings from `Date.prototype.toISOString()`. There are 16 operations: nine
+direct operations, below, and seven [delegated operations](#delegated-operations) under the prefix
+`sharing.delegated.`.
+
+| Operation | Body keys copied | Result |
+| --- | --- | --- |
+| `sharing.authorize` | `resource`, `action` | `{ allowed, code }` |
+| `sharing.permissions` | `resource` | permissions, or `{ ok: false, code }` |
+| `sharing.describeAccess` | `resource` | access description, or `{ ok: false, code }` |
+| `sharing.describeInheritedAccess` | `resource` | `{ ok: true, code: "DESCRIBED", access: { direct, inherited } }`, or `{ ok: false, code: "NOT_FOUND_OR_DENIED" }` |
+| `sharing.listAccessible` | `type`, `action`, `limit`, `cursor` | `{ resources, nextCursor?, exhausted }` |
+| `sharing.auditHistory` | `resource`, `limit`, `cursor` | audit page, or `{ ok: false, code }` |
+| `sharing.execute` | `command` | mutation result |
+| `sharing.executeIfUnchanged` | `command`, `expectedSharingRevision` | mutation result |
+| `sharing.explain` | `resource`, `action`, `subject`, `field` | `{ ok: true, code: "EXPLAINED", explanation }` |
+
+`sharing.describeInheritedAccess` answers with the direct members and the members inherited from
+ancestor resources. `sharing.describeAccess` keeps its original contract, which has no inherited section:
+for a resource with inherited access it answers 503 `HIERARCHY_UNAVAILABLE` with the reason `enrolled`
+rather than a member list without the inherited members. See [inherited access](/docs/sharing/inheritance).
+
+The direct operations drop other body keys, except for `sharing.explain`, which refuses them (see
+[Inspection](/docs/http-api/http#inspection)). The delegated operations reject unknown keys throughout
+their request schemas. `sharing.execute` and `sharing.executeIfUnchanged`
+revive RFC 3339 `expiresAt` and `membershipExpiresAt` values back into `Date`s and forward every
+other command value unchanged. `sharing.executeIfUnchanged` applies the command only while the
+resource's sharing revision is still `expectedSharingRevision`, checked in the same commit, and
+answers `SHARING_REVISION_CHANGED` otherwise. A server without it, and a newer server whose
+sharing runtime does not declare `conditionalExecution`, answer 404 and apply nothing (see [Conditional commands](/docs/http-api/http#conditional-commands)). The OpenAPI schemas describe
+valid input, but the server does not enforce them: it forwards values to the sharing module, which answers
+most malformed values with a domain code.
+
+Pass the revision from `permissions` or `describeAccess` to Python's
+`execute_if_unchanged(command, revision)`, Go's `ExecuteIfUnchanged(ctx, command, revision)`,
+or Rust's `execute_if_unchanged(command, revision).await`. Like `@rolebook/client` and the HTTP schema, these methods accept an opaque
+revision string of 1 to 128 UTF-16 code units. Replaying a committed command with its
+original idempotency key returns `ALREADY_APPLIED`, even after the revision changes.
+HTTP 404 `UNKNOWN_OPERATION` is surfaced directly to the caller.
+
+Results are deliberately smaller than in-process ones: `authorize` returns `{ allowed, code }` without the
+Rolebook decision, `permissions` decisions are `{ allowed }` only, listed resources are `{ resource }` without
+a snapshot, and a mutation result carries no `policyVersion`. An `issueInvitation` result carries the
+invitation token only on `APPLIED`.
+
+## Status codes
+
+A domain outcome, allowed or not, is HTTP 200: the status never reveals whether a resource exists. Every
+other response body is `{ "error": { "code", "message", "issues"? } }`, with one variant: a listing refusal
+or a hierarchy refusal is `{ "error": { "code", "message", "reason" } }`, with a required `reason` and no
+`issues`. No other error carries a `reason`. `sharing.explain`, the privileged inspection, has a separate contract: it answers its
+failures with fixed bodies at 400, 404, 429, and 503, listed under
+[Inspection](/docs/http-api/http#inspection).
+
+| Status | Code | When |
+| --- | --- | --- |
+| 400 | `INVALID_REQUEST` | The body is not UTF-8, not strict JSON (a duplicate object key, nesting deeper than 64), or not a JSON object; or a command's `expectedSharingRevision` is misplaced (on `sharing.execute`, or inside the command) or missing (on `sharing.executeIfUnchanged`). |
+| 400 | `INVALID_CURSOR` | A listing or audit cursor does not open. |
+| 400 | `INVALID_LIMIT`, `UNKNOWN_RESOURCE_TYPE`, `UNKNOWN_ACTION`, `TOO_MANY_ASSIGNMENTS` | A listing request cannot be answered. |
+| 400 | `INVALID_LIMIT`, `UNKNOWN_RESOURCE_TYPE` | An audit request cannot be answered. |
+| 401 | `UNAUTHENTICATED` | `getContext` returned `undefined`, `null`, or a value without a non-empty `tenantId` and an `actor` with a non-empty `type` and `id`. |
+| 403 | `CSRF` | The origin check failed. |
+| 404 | `UNKNOWN_OPERATION` | The path is not a known operation; or it is `sharing.executeIfUnchanged` and the sharing runtime does not declare `conditionalExecution` (checked after authentication and the body; nothing is called); or it is a `sharing.delegated.` operation and the server has no delegated dispatch configured. |
+| 405 | `METHOD_NOT_ALLOWED` | The method is not `POST`. (A CORS preflight `OPTIONS` from a configured origin is answered instead.) |
+| 413 | `PAYLOAD_TOO_LARGE` | The body is longer than `maxBodyBytes`. |
+| 415 | `UNSUPPORTED_MEDIA_TYPE` | The content type is not `application/json`, or names a `charset` other than `utf-8` (`charset="utf-8"` and any case are accepted). |
+| 503 | `ACCESS_LISTING_UNAVAILABLE` | `sharing.listAccessible` only: no consistent page could be read. The body carries a `reason`. |
+| 503 | `HIERARCHY_UNAVAILABLE` | Any operation except `sharing.explain`: the tenant's hierarchy state cannot be used, so nothing was decided, listed, or applied. A fixed message and a `reason` from [`WIRE_HIERARCHY_UNAVAILABLE_REASONS`](/docs/http-api/http#wire_hierarchy_unavailable_reasons); not reported to `onInternalError`. An adapter-returned `HIERARCHY_UNAVAILABLE` mutation result stays a 200 result. |
+| 503 | `POLICY_UNAVAILABLE` | The active policy or the tenant's custom roles cannot be loaded from the policy store. A fixed message and no `reason`; not reported to `onInternalError`. `sharing.execute` reports the same cause as its 200 result `{ ok: false, code: "POLICY_UNAVAILABLE" }`. |
+| 503 | `AUDIT_UNAVAILABLE` | A strict decision audit could not record the decision, so no decision is returned. A fixed message and no `reason`; not reported to `onInternalError`. |
+| 500 | `INTERNAL` | Any other failure; reported to `onInternalError`. |
+
+The messages of `InvalidCursorError`, `AccessibleListingError`, and `AuditHistoryError` are forwarded
+verbatim, so keep the messages of any adapter subclasses free of tenant data.
+
+[`@rolebook/client`](/docs/http-api/client#errors) turns these responses into errors as follows:
+
+| Response | Client error |
+| --- | --- |
+| 400 `INVALID_CURSOR` | `InvalidCursorError` |
+| 400 listing code from `sharing.listAccessible` | `AccessibleListingError` |
+| 400 audit code from `sharing.auditHistory` | `AuditHistoryError` |
+| 503 `ACCESS_LISTING_UNAVAILABLE` from `sharing.listAccessible` | `AccessListingUnavailableError`, with `reason` |
+| 503 `HIERARCHY_UNAVAILABLE` | `HierarchyUnavailableError`, with `reason` |
+| 503 `AUDIT_UNAVAILABLE` | `AuditUnavailableError` |
+| Any other error body, including 503 `POLICY_UNAVAILABLE` | `SharingHttpError`, with `status`, `code`, and `issues` |
+| A body that does not match the wire contract, at any status | `SharingHttpError` with code `UNEXPECTED_RESPONSE` |
+| No answer within `timeoutMs` | `SharingHttpError` with code `TIMEOUT` and `status` `0` |
+
+### When a listing cannot be read
+
+`sharing.listAccessible` reads each page at [one coherent point](/docs/sharing/listing#what-one-page-guarantees).
+When the server cannot establish one, it answers HTTP 503 with a fixed message and one of eight reasons:
+
+```json
+{
+  "error": {
+    "code": "ACCESS_LISTING_UNAVAILABLE",
+    "message": "Access listing unavailable",
+    "reason": "session_expired"
+  }
+}
+```
+
+This is an expected outcome, not a server fault, and it is not reported to `onInternalError`. The server
+returned no page and no partial page, so do not show it as an empty list. An empty list is an HTTP 200
+answer: a page with no resources is valid, and it can be
+[empty without being exhausted](/docs/sharing/listing#pages-can-be-empty-and-not-exhausted), so continue with
+`nextCursor` until `exhausted` is `true`. The reasons `capability_missing`, `identity_evidence_missing`,
+`policy_evidence_missing`, and `unrepresentable_identity` point at the server's configuration or its identity
+data and need attention there; `expiry_crossed`, `session_expired`, `snapshot_unavailable`, and `changed` may
+succeed on a later request, although `snapshot_unavailable` can also mean corrupt stored data that needs
+repair. See the [reason table](/docs/sharing/listing#when-no-consistent-page-can-be-read). The reason never contains a tenant,
+subject, or resource value. [`@rolebook/client`](/docs/http-api/client#accesslistingunavailableerror) and
+the Python, Go, and Rust clients surface it as a typed error with the reason. `listAccess()` is a library
+call and has no HTTP operation.
+
+## CSRF and CORS
+
+A request with an `Origin` header is allowed when that origin is the request's own origin or is listed in
+`allowedOrigins` or `cors.origins`; `Origin: null` is refused. A request without `Origin` but with
+`Sec-Fetch-Site` is allowed only for `same-origin`. A request with neither header is allowed, so non-browser
+SDKs keep working; to accept browsers only, require `Sec-Fetch-Site` in `getContext` and return `undefined`
+without it. Behind a proxy that rewrites the host, list the public origin in `allowedOrigins`. CORS headers
+are added only when `cors` is set and the request's origin is in `cors.origins`.
+
+## Idempotency and instances
+
+Clients choose idempotency keys: one per user intent, sent again when retrying that intent. The server never
+generates or rewrites a key. A replay answers `ALREADY_APPLIED` without an invitation token.
+
+Listing and audit cursors are sealed with the sharing instance's `listingCursorKey`. Configure one shared key
+wherever more than one process, instance, or restart may page the same cursor; see
+[secret keys](/docs/sharing/setup#secret-keys).
+
+## Body limit
+
+`maxBodyBytes` defaults to 65,536 (`DEFAULT_MAX_BODY_BYTES`) and must be an integer from 1 to 1,048,576. A
+larger `Content-Length` is refused before the body is read, and a streamed body is cancelled as soon as it
+passes the limit. `sharing.explain` reads at most 8,192 bytes, or `maxBodyBytes` when that is smaller.
+
+## Delegated operations
+
+The server takes the actor and tenant from the authenticated session. It checks the audience claimed in a selection against its configured receiving audience. Each of the seven operations below uses the prefix `sharing.delegated.` (so `check` is `sharing.delegated.check`) and rejects unknown request properties.
+
+| Operation | Request | Result |
+| --- | --- | --- |
+| `check` | `dispatch` with `grantId`, `representedSubject` and `audience`, plus `permission`, `resource` and optional `field` | `ALLOWED`, `REFUSED` or `UNAVAILABLE`. An allow may include a chain witness. |
+| `issueRoot` | `delegate`, `audience`, `bounds`, `maxOnwardHops`, `idempotencyKey` | Grant ID on issuance or replay |
+| `issueChild` | `parentGrantId`, `delegate`, `bounds`, `idempotencyKey` | Grant ID on issuance or replay |
+| `narrow` | `grantId`, `expectedRevision`, `bounds` and optional `maxOnwardHops` | `CONFLICT` if the revision changed |
+| `revoke` | `grantId` | Repeated revocation succeeds |
+| `listGrants` | `role` (`issuer` or `representedSubject`), `limit` (1 to 200), optional `includeRevoked`, `includeExpired` and `cursor` | Grant summaries with optional `nextCursor` |
+| `resolveOutcome` | `attemptHandle` and original `intent` | `receipt`, `void`, `conflict`, `unknown` or `unavailable` |
+
+Grant timestamps use epoch milliseconds. Issue, narrow, revoke and list operations run as the authenticated actor. A missing delegated dispatch configuration returns HTTP 404 with `UNKNOWN_OPERATION`. Clients surface this error without retrying as a direct operation.

@@ -1,0 +1,7 @@
+env = false
+
+[test]
+coverageThreshold = { lines = 1.0, functions = 1.0 }
+coverageSkipTestFiles = true
+# The two-copies test loads a temporary copy of src; it is not this package's source.
+coveragePathIgnorePatterns = ["../../dist/**", "tests/**", "**/guardrails-copy-*/**"]

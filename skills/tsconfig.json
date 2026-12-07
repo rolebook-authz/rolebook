@@ -1,0 +1,11 @@
+{
+	"extends": "../tsconfig.json",
+	"compilerOptions": {
+		"paths": {
+			"@rolebook/core": ["../dist/index"],
+			"@rolebook/core/middleware/hono": ["../dist/middleware/hono"]
+		}
+	},
+	"include": ["scripts/**/*.ts", "tests/**/*.ts"],
+	"exclude": ["tests/fixtures", ".snippets", ".release", "dist"]
+}

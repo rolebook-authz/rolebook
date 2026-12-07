@@ -1,0 +1,61 @@
+---
+title: "@rolebook/sharing API"
+description: The index of the @rolebook/sharing API reference, grouped by task, with a page per group of exports.
+---
+
+`import { ... } from "@rolebook/sharing"`. The reference is split into six pages by task. Each
+documents its exports with their signatures, checked against the package's built declarations. For
+concepts and usage, start at [Resource sharing](/docs/sharing).
+
+## Jump by task
+
+| Task | Section |
+| --- | --- |
+| Define resources, roles, and start Sharing | [Creating sharing](/docs/sharing/api-setup#creating-sharing) · [Resource declarations and startup checks](/docs/sharing/api-setup#resource-declarations-and-startup-checks) |
+| Grant, change, revoke, invite, transfer ownership | [Commands and decisions](/docs/sharing/api-commands#commands-and-decisions) |
+| Check permissions, describe access, list items | [Reads](/docs/sharing/api-commands#reads) · [Inspection](/docs/sharing/api-commands#inspection) |
+| Publish policy versions and tenant custom roles | [Policy versions and custom roles](/docs/sharing/api-policy#policy-versions-and-custom-roles) · [Policy store](/docs/sharing/api-policy#policy-store) |
+| Add governance approvals or delegated workloads | [Governed sharing](/docs/sharing/api-delegation#governed-sharing) · [Delegated authority](/docs/sharing/api-delegation#delegated-authority) |
+| Deliver access-change webhooks or coexist with an ORM | [Access-change delivery](/docs/sharing/api-adapters#access-change-delivery) · [ORM coexistence](/docs/sharing/api-adapters#orm-coexistence) |
+| Implement or test a storage adapter | [Storage adapter contract](/docs/sharing/api-adapters#storage-adapter-contract) · [In-memory adapter](/docs/sharing/api-adapters#in-memory-adapter) · [Errors](/docs/sharing/api-errors#errors) |
+
+## Reference pages
+
+<Cards>
+  <Card title="Setup and configuration" href="/docs/sharing/api-setup">
+    `defineSharing`, `createSharing`, `createVersionedSharing`, `TenantSharing`, definitions and
+    typing, resource declarations and startup checks, operational diagnostics, keys, clocks, IDs, and
+    limits.
+  </Card>
+  <Card title="Commands, reads, and inspection" href="/docs/sharing/api-commands">
+    Sharing commands and decisions, `authorize` and access reads, inspection, hierarchy command
+    configuration, and decision metadata foundations.
+  </Card>
+  <Card title="Policy versions and custom roles" href="/docs/sharing/api-policy">
+    Versioned policies, tenant custom role administration, and the `PolicyStore` contract.
+  </Card>
+  <Card title="Governance and delegated authority" href="/docs/sharing/api-delegation">
+    Governed sharing requests and approvals, and delegated workload and agent authority.
+  </Card>
+  <Card title="Adapters, retention, and delivery" href="/docs/sharing/api-adapters">
+    The `SharingAdapter` contract, adapter helpers, the in-memory adapter, identity adapters,
+    retention, access-change delivery, and ORM coexistence.
+  </Card>
+  <Card title="Errors" href="/docs/sharing/api-errors">
+    Every error class and code the module throws or returns.
+  </Card>
+</Cards>
+
+## Sections by page
+
+| Page | Sections |
+| --- | --- |
+| [Setup and configuration](/docs/sharing/api-setup) | [Creating sharing](/docs/sharing/api-setup#creating-sharing) · [Definitions and typing](/docs/sharing/api-setup#definitions-and-typing) · [Resource declarations and startup checks](/docs/sharing/api-setup#resource-declarations-and-startup-checks) · [Operational diagnostics](/docs/sharing/api-setup#operational-diagnostics) · [Keys, clocks, and IDs](/docs/sharing/api-setup#keys-clocks-and-ids) · [Limits](/docs/sharing/api-setup#limits) |
+| [Commands, reads, and inspection](/docs/sharing/api-commands) | [Commands and decisions](/docs/sharing/api-commands#commands-and-decisions) · [Reads](/docs/sharing/api-commands#reads) · [Inspection](/docs/sharing/api-commands#inspection) · [Hierarchy command configuration](/docs/sharing/api-commands#hierarchy-command-configuration) · [Decision metadata foundations](/docs/sharing/api-commands#decision-metadata-foundations) |
+| [Policy versions and custom roles](/docs/sharing/api-policy) | [Policy versions and custom roles](/docs/sharing/api-policy#policy-versions-and-custom-roles) · [Policy store](/docs/sharing/api-policy#policy-store) |
+| [Governance and delegated authority](/docs/sharing/api-delegation) | [Governed sharing](/docs/sharing/api-delegation#governed-sharing) · [Delegated authority](/docs/sharing/api-delegation#delegated-authority) |
+| [Adapters, retention, and delivery](/docs/sharing/api-adapters) | [Storage adapter contract](/docs/sharing/api-adapters#storage-adapter-contract) · [Adapter helpers](/docs/sharing/api-adapters#adapter-helpers) · [In-memory adapter](/docs/sharing/api-adapters#in-memory-adapter) · [Identity](/docs/sharing/api-adapters#identity) · [Retention](/docs/sharing/api-adapters#retention) · [Access-change delivery](/docs/sharing/api-adapters#access-change-delivery) · [ORM coexistence](/docs/sharing/api-adapters#orm-coexistence) |
+| [Errors](/docs/sharing/api-errors) | [Errors](/docs/sharing/api-errors#errors) |
+
+The `@rolebook/sharing/checkpoints` entry point has its own page:
+[Checkpoints and evidence](/docs/sharing/checkpoints).

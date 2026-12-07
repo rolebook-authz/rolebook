@@ -1,0 +1,189 @@
+---
+title: Use Drizzle or Prisma with sharing
+description: Read application rows, map trusted facts, and compile writes for Rolebook-owned PostgreSQL and SQLite transactions.
+---
+
+Drizzle and Prisma can query your application tables normally. To change a shared resource on
+behalf of a subject, pass the intent to the Rolebook writer for that authenticated tenant and
+actor. The PostgreSQL stack takes the original `createPgExecutor(pool)` executor and runs the
+mutation at `SERIALIZABLE`. The SQLite stack takes the worker-backed
+`createBunSqliteQueryExecutor({ filename })` executor and runs `BEGIN IMMEDIATE`.
+
+## Keep migrations under one owner
+
+Create the application table first, with text tenant, ID and resource-version columns. For example,
+the SQLite storage configuration for a document table is:
+
+```json
+{
+  "dialect": "sqlite",
+  "filename": "app.db",
+  "policyStoreTablePrefix": "policy",
+  "journalPrefixes": ["writes"],
+  "resources": [{
+    "resourceType": "document", "table": "documents", "sharingTablePrefix": "doc",
+    "tenantColumn": "tenant_id", "idColumn": "id", "resourceVersionColumn": "version"
+  }]
+}
+```
+
+For PostgreSQL set `dialect` to `postgres`, replace `filename` with `"expectedSchema": "public"`
+and qualify the application table as `public.documents`. Use the same policy, hierarchy and journal
+prefixes in the running stack. Print the migration-owner SQL and configuration for your ORM:
+
+```sh
+rolebook schema --drizzle --config rolebook.storage.json
+rolebook schema --prisma --config rolebook.storage.json
+```
+
+The commands read the configuration and print to stdout. The same calls are available as
+`emitPostgresSchema(format, storage)` and `emitSqliteSchema(format, storage)`. The SQL describes
+a fresh schema, suitable for inspection and disposable shadow databases. In production, run
+the stack's migration installer to verify existing catalogs and establish descriptor bindings.
+SQLite's installer also owns its key-guard and delete-cleanup triggers.
+
+Copy the generated `tablesFilter` into `drizzle.config.ts` for push/pull. Keep query definitions
+for the excluded tables in a separate file outside the `schema` glob used by generate. The
+`.existing()` view declarations in the output are read-only query stubs. In Prisma, copy
+`experimental.externalTables` and `tables.external` into `prisma.config.ts`. After introspection,
+add `@@ignore` to Rolebook-owned models to keep them out of the generated client. Keep application
+models available to the client. If a Prisma-managed table references an external table, supply
+its referenced key in `migrations.initShadowDb`.
+
+Both lists exclude the whole participating application table because it contains
+`rolebook_sharing_revision` and Rolebook-owned constraints. Maintain its application columns with
+reviewed SQL. Other application tables can follow their ordinary ORM migration workflow.
+
+## Project a tenant-scoped row
+
+Select rows using the authenticated tenant and resource ID. Prisma projections can pass named
+result properties directly to a mapper. Every mapped property must be selected. A selected
+attribute whose value is `undefined` is omitted.
+
+```ts
+import { rowResource } from "@rolebook/sharing";
+
+const fromPrisma = rowResource({
+  type: "document", id: "id",
+  ancestors: [{ type: "workspace", id: "tenantId" }],
+  attributes: { visibility: "visibility" },
+});
+const resource = fromPrisma({ id: "doc1", tenantId: "acme", visibility: "team", internalNote: "private" });
+```
+
+For Drizzle, map TypeScript property keys. The descriptor resolves their physical column names
+for the SQL adapter. Add the returned descriptor to the stack's `descriptors` and pass its
+`managed` descriptor in `features.protectedWrites.document`. Declare the table columns in physical
+database order for managed schema admission. If the sharing revision is absent from the table
+definition, the helper expects the migration to append it last.
+
+```ts
+import { descriptorFromDrizzleTable } from "@rolebook/sharing";
+import { pgTable, text } from "drizzle-orm/pg-core";
+
+const documents = pgTable("documents", {
+  tenant: text("tenant_id"), id: text(), version: text(), visibility: text(), title: text(),
+});
+const descriptor = descriptorFromDrizzleTable(documents, {
+  dialect: "postgres", resourceType: "document", sharingTablePrefix: "doc",
+  tenantColumn: "tenant", idColumn: "id", resourceVersionColumn: "version",
+  ancestors: [{ type: "workspace", id: "tenant" }],
+  attributes: { visibility: "visibility" },
+  fields: [{ field: "title", column: "title", codec: "text" }],
+});
+```
+
+For SQLite use `sqliteTable` and `text` from `drizzle-orm/sqlite-core` with `dialect: "sqlite"`.
+The full column list checks catalog drift. Only listed attributes and ancestors become facts,
+and only listed fields become writable.
+
+## Apply a declared field patch
+
+Allocate the version once per logical intent. Retain the same token, payload and idempotency key
+when retrying. Pass the application version observed on the row as `expectedVersion`:
+
+```ts
+import { nextResourceVersion } from "@rolebook/sharing";
+import type { createPostgresProtectedWriteAdapter } from "@rolebook/sharing-postgres";
+
+declare const writer: ReturnType<ReturnType<typeof createPostgresProtectedWriteAdapter>["forScope"]>;
+declare const incarnationId: string, expectedVersion: string;
+const receipt = await writer.withManagedUpdate({
+  resource: { type: "document", id: "doc1" }, incarnationId,
+  action: "update", expectedVersion, postVersion: nextResourceVersion(),
+  patch: { title: "Budget" }, idempotencyKey: crypto.randomUUID(),
+});
+```
+
+The SQLite writer accepts the same intent. A stale application version refuses the update.
+Membership mutations have a separate precondition. Send the exact decimal string from the
+access snapshot as `expectedSharingRevision` beside the command in `sharing.executeIfUnchanged`.
+
+## Compile a trusted resource-wide update
+
+A resource-wide writer can compile parameterized SQL with either ORM. Keep user input in bound
+values and constrain the write to the tenant, resource and observed version. Set the new opaque
+version in the same statement as the changed authorization facts.
+
+```ts group=compiled
+import { sql } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
+import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
+// The SQL tag exposed as Prisma.sql by a generated Prisma client.
+import { sql as prismaSql } from "@prisma/client-runtime-utils";
+
+function changeVisibility(dialect: "postgres" | "sqlite", orm: "drizzle" | "prisma",
+  visibility: string, version: string, tenant: string, id: string, previous: string) {
+  if (orm === "prisma") {
+    const query = prismaSql`UPDATE documents SET visibility=${visibility}, version=${version}
+      WHERE tenant_id=${tenant} AND id=${id} AND version=${previous}`;
+    return { sql: dialect === "postgres" ? query.text : query.sql, params: query.values };
+  }
+  const compiler = dialect === "postgres" ? new PgDialect() : new SQLiteSyncDialect();
+  return compiler.sqlToQuery(sql`UPDATE documents SET visibility=${visibility}, version=${version}
+    WHERE tenant_id=${tenant} AND id=${id} AND version=${previous}`);
+}
+```
+
+Execute the compiled statement through the callback's executor. A Drizzle update builder's
+`.toSQL()` produces the same shape. For a Kysely builder use `.compile().sql` and
+`.compile().parameters` from the same compilation. Calling an ORM's execution method would check
+out a separate connection.
+
+```ts group=compiled
+import { nextResourceVersion } from "@rolebook/sharing";
+import type { ProtectedUpdateGuard as SqliteGuard, createSqliteProtectedWriteAdapter } from "@rolebook/sharing-sqlite";
+import type { createPostgresProtectedWriteAdapter } from "@rolebook/sharing-postgres";
+
+import type { ProtectedUpdateGuard as PostgresGuard } from "@rolebook/sharing-postgres";
+declare const pgWriter: ReturnType<ReturnType<typeof createPostgresProtectedWriteAdapter>["forScope"]>;
+declare const sqliteWriter: ReturnType<ReturnType<typeof createSqliteProtectedWriteAdapter>["forScope"]>;
+declare const dialect: "postgres" | "sqlite", orm: "drizzle" | "prisma";
+declare const tenantId: string, id: string, incarnationId: string;
+const postVersion = nextResourceVersion();
+const intent = { resource: { type: "document", id }, incarnationId, action: "update",
+  payload: { visibility: "team" }, postVersion, idempotencyKey: crypto.randomUUID() };
+const apply = async (guard: PostgresGuard | SqliteGuard) => {
+  const query = changeVisibility(dialect, orm, intent.payload.visibility, postVersion,
+    tenantId, guard.resource.ref.id, guard.resourceVersion);
+  if (!query.params.every((v): v is string => typeof v === "string")) throw Error("Unexpected parameter");
+  const result = await guard.executor.query(query.sql, query.params);
+  if (result.rowCount !== 1) throw Error("Stale resource");
+  return { version: postVersion };
+};
+if (dialect === "postgres") await pgWriter.withAuthorizedTransaction(intent, apply);
+else await sqliteWriter.withAuthorizedTransaction(intent, apply);
+```
+
+A revocation that wins the database race prevents the stale grant from authorizing the callback.
+Once the write holds its fence, competing revocations wait or encounter lock contention. If authority
+expires after the SQL runs and before the final check, Rolebook rolls back the row update and receipt.
+
+## Better Auth
+
+With the PostgreSQL Better Auth kit, pass the same original `pg.Pool` directly to Better Auth
+in built-in Kysely mode and to Rolebook. For the SQLite kit, use the same supported SQLite database
+handle. Drizzle or Prisma can own application queries in either setup. An ORM-backed Better Auth
+adapter receives `ADAPTER_UNSUPPORTED`, and a different database object receives `DATABASE_MISMATCH`.
+Teams that need an ORM-backed authentication adapter can use standalone sharing with a local
+identity projection maintained from their identity source.

@@ -1,0 +1,153 @@
+---
+title: Python SDK
+description: Call the Sharing HTTP API and the decision service from Python with a typed, standard-library client.
+---
+
+The Python SDK is the package `rolebook`. It is synchronous, typed, and uses only the standard library
+at runtime. It needs Python 3.9 or later. It is a client: authorization stays on your server, in
+`@rolebook/core`.
+
+## Install
+
+Download the wheel and checksums from the matching [GitHub Release](https://github.com/rolebook-authz/rolebook/releases) into a virtual environment, verify the checksum, and install it:
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+gh release download sdk/v0.1.0 --repo rolebook-authz/rolebook --dir rolebook-sdk-download
+cd rolebook-sdk-download
+# Linux: sha256sum -c SHA256SUMS; macOS: shasum -a 256 -c SHA256SUMS
+python -m pip install ./rolebook-0.1.0-py3-none-any.whl
+```
+
+Keep the SDK version aligned with your Rolebook server version, and upgrade them together.
+
+## Create a Sharing client
+
+Point the client at the base URL where you mounted the [Sharing HTTP API](/docs/http-api/server), and
+pass the caller's credential. Construct one client and reuse it: it is safe to share between threads.
+
+```python
+from rolebook import SharingClient
+
+sharing = SharingClient(
+    "https://app.example.com/api/sharing",
+    headers={"Authorization": "Bearer " + credential},
+)
+```
+
+The SDK sends no actor and no tenant. Your server's `getContext` verifies the credential and derives
+both. `headers` also accepts a callable that returns a mapping; it runs once per operation. Use the
+final HTTPS URL: redirects are refused.
+
+| Keyword | Default | Purpose |
+| --- | --- | --- |
+| `timeout` | `10` seconds | A wall-clock deadline for each attempt. |
+| `total_timeout` | `None` | Also bounds the whole call, including retries and backoff. |
+| `max_attempts` | `1` | Set 2 to 5 to retry transport errors and HTTP 500, 502, 503, and 504 with backoff. |
+| `max_response_bytes` | 4 MiB | At most 16 MiB. A larger response is a `ProtocolError`. |
+
+## Make your first check
+
+```python
+decision = sharing.authorize({"type": "project", "id": "project_1"}, "read")
+if not decision["allowed"]:
+    raise NotFound()  # decision["code"] is NOT_FOUND_OR_DENIED or FORBIDDEN
+# Perform the protected operation.
+```
+
+`permissions`, `describe_access`, `list_accessible`, `audit_history`, and `explain` follow the same
+pattern. Mutations go through `execute` or the helpers (`grant_role`, `change_role`, `revoke_member`,
+`transfer_ownership`, `issue_invitation`, `accept_invitation`, `revoke_invitation`), each with a
+keyword-only `idempotency_key` you save once per user intent:
+
+```python
+result = sharing.grant_role(
+    {"type": "project", "id": "project_1"},
+    {"type": "user", "id": "alice"},
+    "viewer",
+    idempotency_key=saved_key,
+)
+if not result["ok"]:
+    print(result["code"])
+```
+
+## Denial or unavailability
+
+A denial is an answer. Unavailability means there is no answer. Handle them separately, and refuse the
+operation in both cases.
+
+| You get | Meaning | What to do |
+| --- | --- | --- |
+| A result with `allowed` or `ok` false | HTTP 200 domain refusal, such as `NOT_FOUND_OR_DENIED` | Refuse, and show it as "not found" or "no access". |
+| `HierarchyUnavailableError`, `AccessListingUnavailableError` | HTTP 503 with an allowlisted `reason`. Nothing was decided, listed, or applied. | Refuse, and report it as an availability problem. |
+| `SharingHTTPError` | A non-200 response with `status` and a closed `code` | Refuse. Fix the request or credential for a 4xx. |
+| `TransportError` | No complete response arrived, including a missed deadline | Refuse. A mutation may have committed: resend the same command and key. |
+| `ProtocolError` | The response did not match the contract | Refuse. A mutation may have committed. Upgrade the SDK if the server is newer. |
+| `ValueError` | Invalid local input. Nothing was sent. | Fix the input. |
+
+The 503 classes subclass `SharingHTTPError`, so catch them first:
+
+```python
+from rolebook import (
+    HierarchyUnavailableError,
+    ProtocolError,
+    SharingHTTPError,
+    TransportError,
+)
+
+try:
+    decision = sharing.authorize(resource, "read")
+except HierarchyUnavailableError:
+    ...  # 503: report as unavailable, not as a denial
+except (TransportError, ProtocolError):
+    ...  # no proof of an outcome; for a mutation, replay the saved command and key
+except SharingHTTPError as error:
+    log.warning("sharing HTTP %s %s", error.status, error.code)
+```
+
+Exception text omits server messages and response bodies. `TransportError.cause` keeps the underlying
+exception for diagnostics; treat it as sensitive.
+
+## Call the decision service
+
+`DecisionClient` sends plain Core checks to the [decision service](/docs/decision-service) with a
+service credential. `enforce()` raises `DecisionRefused` for every outcome except `DecisionAllowed`.
+
+```python
+from rolebook import (
+    DecisionAllowed,
+    DecisionClient,
+    DecisionDenied,
+    DecisionNoDecision,
+    DecisionUnavailable,
+    enforce,
+)
+
+decisions = DecisionClient(
+    "https://decisions.example.com",
+    token_provider=load_service_token,  # or token="..."
+)
+outcome = decisions.check(
+    "acme", {"type": "user", "id": "alice"}, {"type": "project", "id": "p1"}, "read"
+)
+if isinstance(outcome, DecisionDenied):
+    print("denied", outcome.code)  # EXPLICIT_DENY or NOT_GRANTED
+elif isinstance(outcome, DecisionNoDecision):
+    print("no decision", outcome.error)  # the service could not decide
+elif isinstance(outcome, DecisionUnavailable):
+    print("unavailable", outcome.cause)  # transport, timeout, or contract violation
+enforce(outcome)  # passes only for DecisionAllowed
+```
+
+`DecisionNoDecision` and `DecisionUnavailable` are never a deny and never an allow: treat them as a
+refusal to proceed and report them as an availability problem. Invalid local input raises `ValueError`
+before anything is sent. Each call makes one attempt. `check_batch` sends 1 to 100 checks and returns a
+`BatchOutcome` with `enforce_item(id)` and `enforce_all()`.
+
+## Next
+
+- [Sharing HTTP API](/docs/http-api): every operation, result code, and error.
+- [Decision clients](/docs/decision-service-deployment#decision-clients): the shared decision contract.
+- The runnable examples in a checkout: `python3 examples/http/python/sharing.py check`, and a FastAPI
+  app in `examples/http/python/fastapi_app.py`.

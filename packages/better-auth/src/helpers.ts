@@ -1,0 +1,156 @@
+import type {
+	ActionFor,
+	ResourceKey,
+	ResourceSharing,
+	ResourceType,
+	SharingResourceConfigurations,
+	TenantContext,
+	TenantSharing,
+} from "@rolebook/sharing";
+import {
+	kitClosedError,
+	migrationsPendingError,
+	RolebookConfigurationError,
+	RolebookUnauthenticatedError,
+} from "./errors.js";
+import {
+	type AnyBetterAuthSharingKit,
+	isKit,
+	kitLifecycle,
+	type RolebookMigrationPlan,
+} from "./factory.js";
+import { BETTER_AUTH_SUBJECT_TYPE } from "./plugin.js";
+
+/** The parts of a Better Auth instance the helpers read. */
+export interface RolebookAuthLike {
+	readonly options: { readonly plugins?: readonly unknown[] };
+	/**
+	 * Only the `rolebook()` plugin's server-only `rolebookSession` endpoint is called, looked up at
+	 * run time so an instance whose plugin list is loosely typed still fits. `getSession` is never
+	 * read.
+	 */
+	readonly api: object;
+}
+
+/** The `rolebook()` plugin entry, as Better Auth keeps it in `auth.options.plugins`. */
+type RolebookPluginEntry = {
+	readonly id: "rolebook";
+	readonly options: { readonly kit: { readonly sharing: unknown } };
+};
+
+/**
+ * The Sharing resource configurations of the kit registered on `auth` through `rolebook(kit)`,
+ * read from that kit's `sharing`. A loosely typed instance (no typed plugin list, or no
+ * `rolebook()` entry in it) gets the untyped configurations.
+ */
+export type ExtractBetterAuthResources<TAuth> = TAuth extends {
+	readonly options: { readonly plugins?: readonly (infer P)[] | undefined };
+}
+	? [Extract<P, RolebookPluginEntry>] extends [never]
+		? SharingResourceConfigurations
+		: Extract<P, RolebookPluginEntry> extends {
+					readonly options: {
+						readonly kit: {
+							// A versioned kit's Sharing is a `VersionedResourceSharing`, which extends this.
+							readonly sharing: ResourceSharing<
+								infer TSharingResources extends SharingResourceConfigurations
+							>;
+						};
+					};
+			  }
+			? TSharingResources
+			: SharingResourceConfigurations
+	: SharingResourceConfigurations;
+
+function kitOf(auth: RolebookAuthLike): AnyBetterAuthSharingKit {
+	const plugin = (auth?.options?.plugins ?? []).find(
+		(candidate): candidate is { id: string; options: { kit: AnyBetterAuthSharingKit } } =>
+			typeof candidate === "object" &&
+			candidate !== null &&
+			(candidate as { id?: unknown }).id === "rolebook",
+	);
+	if (plugin === undefined) throw new TypeError("auth has no rolebook() plugin");
+	if (!isKit(plugin.options?.kit))
+		throw new RolebookConfigurationError(
+			"FOREIGN_KIT",
+			"the rolebook() plugin does not carry a kit from createBetterAuthSharing()",
+		);
+	return plugin.options.kit;
+}
+
+/** The explicit Rolebook migration plan of the kit registered on `auth`. */
+export function getRolebookMigrations(auth: RolebookAuthLike): RolebookMigrationPlan {
+	return kitOf(auth).migrations;
+}
+
+export interface RolebookRequestScope<
+	TResources extends SharingResourceConfigurations = SharingResourceConfigurations,
+> {
+	readonly actor: string;
+	readonly tenant: string;
+	/**
+	 * `authorize(...).allowed === true` for the session's actor in the session's organization. The
+	 * resource type and action are the kit's own.
+	 */
+	can<TType extends ResourceType<TResources>>(
+		resource: ResourceKey<TType>,
+		action: ActionFor<TResources, TType>,
+	): Promise<boolean>;
+	/** The Sharing facade bound to the session's actor and active organization. */
+	forTenant(): TenantSharing<TResources>;
+}
+
+/**
+ * Server-side Sharing for a request: the tenant and actor come only from Better Auth's
+ * authoritative session for `headers` (cookie cache bypassed). There is no way to name another
+ * tenant or actor.
+ */
+export function getRolebook<TAuth extends RolebookAuthLike>(
+	auth: TAuth,
+): {
+	forRequest(headers: Headers): Promise<RolebookRequestScope<ExtractBetterAuthResources<TAuth>>>;
+} {
+	const kit = kitOf(auth);
+	return Object.freeze({
+		async forRequest(
+			headers: Headers,
+		): Promise<RolebookRequestScope<ExtractBetterAuthResources<TAuth>>> {
+			// Not `auth.api.getSession`: a `customSession` plugin replaces that endpoint, and its
+			// projection must not choose the actor or the tenant.
+			const read = (auth.api as { readonly rolebookSession?: unknown }).rolebookSession;
+			if (typeof read !== "function") throw new TypeError("auth has no rolebook() plugin");
+			const result = (await (read as (input: { headers: Headers }) => Promise<unknown>)({
+				headers,
+			})) as { readonly actor?: unknown; readonly tenant?: unknown } | null | undefined;
+			const actor = result?.actor;
+			const tenant = result?.tenant;
+			if (
+				typeof actor !== "string" ||
+				actor.length === 0 ||
+				typeof tenant !== "string" ||
+				tenant.length === 0
+			)
+				throw new RolebookUnauthenticatedError();
+			// A versioned kit serves Sharing only once `apply()` has initialized it, and never after
+			// close: refuse with the typed configuration error before any Rolebook call.
+			const lifecycle = kitLifecycle(kit);
+			if (lifecycle.versioned && lifecycle.state !== "ready")
+				throw lifecycle.state === "closed" ? kitClosedError() : migrationsPendingError();
+			const context: TenantContext = Object.freeze({
+				tenantId: tenant,
+				actor: Object.freeze({ type: BETTER_AUTH_SUBJECT_TYPE, id: actor }),
+			});
+			const tenantSharing = () =>
+				kit.sharing.forTenant(context) as TenantSharing<ExtractBetterAuthResources<TAuth>>;
+			return Object.freeze({
+				actor,
+				tenant,
+				async can(resource: ResourceKey, action: string): Promise<boolean> {
+					const decision = await tenantSharing().authorize({ resource, action } as never);
+					return (decision as { readonly allowed?: unknown }).allowed === true;
+				},
+				forTenant: tenantSharing,
+			});
+		},
+	});
+}

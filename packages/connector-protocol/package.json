@@ -1,0 +1,54 @@
+{
+	"name": "@rolebook/connector-protocol",
+	"version": "1.0.0",
+	"description": "Wire protocol between a Rolebook connector and Rolebook Console: frames, commands, canonical signing and a conformance suite.",
+	"type": "module",
+	"sideEffects": false,
+	"license": "Apache-2.0",
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js"
+		},
+		"./testing": {
+			"types": "./dist/testing/index.d.ts",
+			"import": "./dist/testing/index.js"
+		}
+	},
+	"scripts": {
+		"build": "bun run clean && tsc -p tsconfig.json",
+		"clean": "test ! -e dist || find dist -mindepth 1 -depth -delete",
+		"typecheck": "tsc -p tsconfig.json --noEmit",
+		"typecheck:tests": "tsc -p tsconfig.tests.json",
+		"test": "bun test tests",
+		"test:coverage": "bun ../../.github/scripts/check-bun-version.ts && bun test tests --coverage",
+		"verify": "bun run typecheck && bun run typecheck:tests && bun run build && bun run test:coverage"
+	},
+	"dependencies": {
+		"zod": "^4.6.7"
+	},
+	"peerDependencies": {
+		"@rolebook/core": "^1.0.0",
+		"@rolebook/http": "^1.0.0"
+	},
+	"devDependencies": {
+		"@rolebook/guardrails": "workspace:*",
+		"@rolebook/http": "workspace:*"
+	},
+	"author": "Amakinto",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/rolebook-authz/rolebook",
+		"directory": "packages/connector-protocol"
+	},
+	"files": [
+		"dist",
+		"README.md",
+		"LICENSE",
+		"NOTICE"
+	],
+	"publishConfig": {
+		"access": "public",
+		"provenance": true
+	}
+}

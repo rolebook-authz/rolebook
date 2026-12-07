@@ -1,0 +1,5 @@
+import { {{value}} } from "{{specifier}}";
+{{typeImport}}
+void {{value}};
+const typed: {{typeExpr}} | undefined = undefined;
+void typed;

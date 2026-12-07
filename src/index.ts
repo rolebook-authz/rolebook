@@ -1,0 +1,78 @@
+export {
+	allowedScopes,
+	AuthorizationError,
+	check,
+	createAuthorizer,
+	enforce,
+	explain,
+	MAX_PRINCIPALS,
+	prepareAssignments,
+} from "./authorizer.js";
+export { canonicalPolicyJson, canonicalValueJson } from "./canonical.js";
+export { definePolicy } from "./define.js";
+export { diffPolicies } from "./diff.js";
+export { PolicyError } from "./internal/input.js";
+export { permittedFieldsOf, projectAllowedFields } from "./projection.js";
+export type {
+	FieldProjectionResult,
+	PermittedFieldsRequest,
+	PermittedFieldsResult,
+	ProjectFieldsRequest,
+} from "./projection.js";
+export { trustedResource } from "./resource.js";
+export type {
+	AllowedScopesResult,
+	AuthorizationDecision,
+	AuthorizationRequest,
+	AuthorizationScopeFilterRequest,
+	Authorizer,
+	AuthorizerOptions,
+	BindInput,
+	BoundAuthorizer,
+	CheckRequest,
+	ConcretePermission,
+	ConditionValue,
+	ConditionTraceLeaf,
+	ConditionTraceLogical,
+	ConditionTraceNode,
+	ConditionTraceReasonCode,
+	ConditionTraceResult,
+	DecisionCode,
+	DecisionExplanation,
+	DecisionTraceDetails,
+	DecisionTraceEntry,
+	DescendantScopeGrant,
+	ExplainOptions,
+	FactPath,
+	FactReference,
+	InternalErrorReporter,
+	MatchedRule,
+	PermissionFromResources,
+	PolicyCondition,
+	PolicyDiff,
+	PolicyErrorCode,
+	PolicyErrorLocation,
+	PolicyLiteral,
+	PolicyPermissionFromResources,
+	PolicyRule,
+	RequestPermission,
+	ResourceDefinition,
+	ResourceDefinitionChange,
+	ResourceDefinitions,
+	ResourceRef,
+	RoleAssignment,
+	RuleConditionTrace,
+	RuleTraceReasonCode,
+	RolebookPolicy,
+	RoleDefinition,
+	RoleDefinitionChange,
+	ScopedAuthorizer,
+	ScopedBoundAuthorizer,
+	ScopeFilterInvalidCode,
+	ScopeFilterRequest,
+	Subject,
+	TrustedResource,
+	ValueOperator,
+} from "./types.js";
+export * from "./decision-event.js";
+export type { DecisionTelemetryOptions, DecisionTelemetryMetrics } from "./decision-telemetry.js";

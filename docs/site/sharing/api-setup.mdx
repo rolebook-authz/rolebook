@@ -1,0 +1,1190 @@
+---
+title: "Setup and configuration API"
+description: "@rolebook/sharing exports that define resources and roles, create Sharing, run startup checks, and configure diagnostics, keys, IDs, and limits."
+---
+
+`import { ... } from "@rolebook/sharing"`. How a Sharing instance is defined, typed, created,
+checked at startup, and observed. Signatures are checked against the package's built declarations.
+The [API index](/docs/sharing/api) lists every page of the reference.
+
+## Creating sharing
+
+### `defineSharing`
+
+```ts api="@rolebook/sharing"
+function defineSharing<
+  const TPolicy extends RolebookPolicy,
+  const TResources extends SharingResourceConfigurations<
+    PolicyRole<TPolicy>,
+    PolicyPermission<TPolicy>
+  >,
+>(input: {
+  readonly policy: TPolicy;
+  readonly resources: TResources;
+}): SharingDefinition<TPolicy, TResources>;
+```
+
+Validates the catalog that maps storage labels to policy values, canonicalizes the policy as
+`definePolicy()` does, and freezes the result. Throws an `Error` for an unknown or non-lowercase resource
+type, an ownership or member role that is missing or at another scope, the ownership role listed as a
+member role, an empty `memberRoles` or `actions`, or an action or management permission that is not a
+concrete, declared permission of the type. `management.inspect` defaults to `management.members`. See
+[define and create](/docs/sharing/setup#definesharing).
+
+### `createSharing`
+
+```ts api="@rolebook/sharing"
+function createSharing<TResources extends SharingResourceConfigurations>(
+  options: CreateSharingOptions<TResources>,
+): ResourceSharingWithDiagnostics<TResources>;
+```
+
+Creates the sharing module over the definition's exact policy, with one Rolebook authorizer.
+The definition is validated again. Options are captured once; throws for an invalid `mutationRetries`,
+`mutationBackoffMs`, `mutationWait`, `maxInvitationTtlMs`, or cursor key, and a `TypeError` for
+invalid `diagnostics`. The returned instance also has a synchronous, factory-local
+[`diagnostics()`](#sharingdiagnostics) snapshot.
+
+### `CreateSharingOptions`
+
+```ts api="@rolebook/sharing"
+interface CreateSharingOptions<TResources extends SharingResourceConfigurations = SharingResourceConfigurations> {
+  readonly requireCapabilities?: readonly SharingCoreCapability[];
+  readonly definition: SharingDefinition<RolebookPolicy<string, string>, TResources>;
+  readonly identity: TenantIdentityAdapter;
+  readonly invitationTokens: InvitationTokenProtector;
+  readonly clock?: SharingClock;
+  readonly ids?: SharingIdGenerator;
+  readonly decisionAudit?: DecisionAuditOptions;
+  readonly mutationRetries?: number;
+  readonly mutationBackoffMs?: (retry: number) => number;
+  readonly mutationWait?: (milliseconds: number) => Promise<void>;
+  readonly maxInvitationTtlMs?: number;
+  readonly listingCursorKey?: string | Uint8Array | readonly (string | Uint8Array)[];
+  readonly inspection?: {
+    readonly audit: InspectionAuditSink;
+    readonly limiter: InspectionLimiter;
+  };
+  readonly diagnostics?: SharingDiagnosticsOptions | undefined;
+  readonly governance?: GovernanceAttachment;
+}
+```
+
+See [the options table](/docs/sharing/setup#createsharing). `mutationRetries` is an integer
+from 0 to 10 (default 3); `maxInvitationTtlMs` defaults to 30 days; `listingCursorKey` is one key or an
+ordered list of at most 8. `inspection` enables [`explain`](/docs/sharing/inspection); omit it to leave
+inspection disabled. When it is present, construction throws a `TypeError` unless `audit.append` and
+`limiter.acquire` are functions. `diagnostics` enables [operational diagnostics](#operational-diagnostics);
+omit it and every operation, promise and rejection is exactly as without it.
+
+### `createVersionedSharing`
+
+```ts api="@rolebook/sharing"
+function createVersionedSharing<TResources extends SharingResourceConfigurations>(
+  options: CreateVersionedSharingOptions<TResources>,
+): Promise<VersionedResourceSharingWithDiagnostics<TResources>>;
+```
+
+Async constructor of sharing that evaluates the policy store's active policy and per-tenant
+custom roles. Refuses to start (`PolicyStoreError`) unless every adapter reports
+`policyFence: "enforced"`. See [policy versions](/docs/sharing/versioned).
+
+### `CreateVersionedSharingOptions`
+
+```ts api="@rolebook/sharing"
+interface CreateVersionedSharingOptions<
+  TResources extends SharingResourceConfigurations = SharingResourceConfigurations,
+> extends CreateSharingOptions<TResources> {
+  readonly policyStore: PolicyStore;
+  readonly refreshIntervalMs?: number;
+  readonly maxStalenessMs?: number;
+  readonly seed?: "activate-if-empty" | "require-active";
+  readonly requiredPolicyRoles?: readonly string[];
+  readonly tenantCacheSize?: number;
+  readonly monotonicNow?: () => number;
+  readonly onSeedDrift?: (input: {
+    readonly seedDigest: string;
+    readonly activeDigest: string;
+    readonly generation: string;
+  }) => void;
+  readonly onInternalError?: PolicyErrorReporter;
+}
+```
+
+`CreateSharingOptions` plus the policy store and freshness settings: `refreshIntervalMs`
+(100 to 60,000, default 5,000), `maxStalenessMs` (up to 300,000, default 30,000, clamped up to the refresh
+interval), `seed` (default `"activate-if-empty"`), `requiredPolicyRoles`, `tenantCacheSize` (1 to 65,536,
+default 1,024), `monotonicNow`, `onSeedDrift`, and `onInternalError`.
+
+### `PolicyErrorReporter`
+
+```ts api="@rolebook/sharing"
+type PolicyErrorReporter = (
+  error: unknown,
+  context: {
+    readonly reason: PolicyUnavailableReason;
+    readonly tenantId?: string;
+  },
+) => void;
+```
+
+Receives the original error behind a `PolicyUnavailableError`, once per failed load, with the reason
+it was reported under. `tenantId` is present when the failure was loading that tenant's custom
+roles. A reporter that throws or rejects is ignored and cannot change the outcome.
+
+### `VersionedResourceSharing`
+
+```ts api="@rolebook/sharing"
+interface VersionedResourceSharing<TResources extends SharingResourceConfigurations>
+  extends ResourceSharing<TResources> {
+  readonly policies: PolicyAdministration;
+  readonly customRoles: CustomRoleAdministration;
+  current(): ActivePolicyState;
+  refresh(): Promise<ActivePolicyState>;
+}
+```
+
+`ResourceSharing` plus `policies` and `customRoles` administration, `current()` (the
+active policy state, synchronously) and `refresh()` (re-reads the pointer now).
+
+### `VersionedResourceSharingWithDiagnostics`
+
+```ts api="@rolebook/sharing"
+interface VersionedResourceSharingWithDiagnostics<TResources extends SharingResourceConfigurations> extends VersionedResourceSharing<TResources>, SharingDiagnosticsSource {
+  readonly decisionAuditMetrics?: {
+    readonly errorCount: number;
+  };
+}
+```
+
+What `createVersionedSharing()` returns. One diagnostics recorder serves the instance for its whole
+lifetime: a policy activation, a tenant reload or a refresh never resets it.
+
+### `ResourceSharing`
+
+```ts api="@rolebook/sharing"
+interface ResourceSharing<TResources extends SharingResourceConfigurations> {
+  forTenant(context: TenantContext): TenantSharing<TResources>;
+  readonly inspectionEnabled?: boolean;
+  previewCommand?(input: {
+    readonly tenantId: string;
+    readonly actor: ResourceRef;
+    readonly command: SharingCommandPreviewInput;
+  }): Promise<import("./command-preview.js").SharingCommandPreviewResult>;
+  listSubjectAccess?(input: {
+    readonly tenantId: string;
+    readonly actor: ResourceRef;
+  } & import("./subject-access.js").SubjectAccessQuery): Promise<import("./subject-access.js").SubjectAccessPage>;
+}
+```
+
+The module: `forTenant(context)` returns a `TenantSharing` bound to one tenant and actor.
+`inspectionEnabled` is `true` exactly when the instance was created with a valid `inspection`
+configuration, and is fixed for the instance's lifetime. `createSharing()` and
+`createVersionedSharing()` always set it. Absent, as on an older structural implementation of the
+interface, it means disabled.
+
+### `ResourceSharingWithDiagnostics`
+
+```ts api="@rolebook/sharing"
+interface ResourceSharingWithDiagnostics<TResources extends SharingResourceConfigurations> extends ResourceSharing<TResources>, SharingDiagnosticsSource {
+  readonly decisionAuditMetrics?: {
+    readonly errorCount: number;
+  };
+}
+```
+
+What `createSharing()` returns. `ResourceSharing` itself is unchanged, so a structural or
+third-party implementation does not need `diagnostics()`.
+
+### `TenantSharing`
+
+```ts api="@rolebook/sharing"
+interface TenantSharing<TResources extends SharingResourceConfigurations> {
+  authorize<TType extends ResourceType<TResources>>(input: {
+    readonly resource: ResourceKey<TType>;
+    readonly action: ActionFor<TResources, TType>;
+  }): Promise<SharingDecision>;
+  execute<TType extends ResourceType<TResources>>(command: SharingCommand<TResources, TType>): Promise<SharingMutationResult>;
+  readonly conditionalExecution?: true;
+  lookupExecution?<TType extends ResourceType<TResources>>(command: SharingCommand<TResources, TType>): Promise<SharingExecutionLookupResult>;
+  readonly governance?: GovernedSharing;
+  listAccessible<TType extends ResourceType<TResources>>(input: {
+    readonly type: TType;
+    readonly action: ActionFor<TResources, TType>;
+    readonly limit: number;
+    readonly cursor?: string;
+  }): Promise<AccessiblePage<TType>>;
+  describeAccess<TType extends ResourceType<TResources>>(input: {
+    readonly resource: ResourceKey<TType>;
+  }): Promise<AccessDescriptionResult<RoleFor<TResources, TType>, TType>>;
+  previewCommand?(command: SharingCommandPreviewInput): Promise<import("./command-preview.js").SharingCommandPreviewResult>;
+  listSubjectAccess?(input: import("./subject-access.js").SubjectAccessQuery): Promise<import("./subject-access.js").SubjectAccessPage>;
+  permissions<TType extends ResourceType<TResources>>(input: {
+    readonly resource: ResourceKey<TType>;
+  }): Promise<ResourcePermissionsResult<ActionFor<TResources, TType>, TType>>;
+  listAccess<TType extends ResourceType<TResources>>(input: {
+    readonly type: TType;
+    readonly limit: number;
+    readonly cursor?: string;
+  }): Promise<AccessPage<ActionFor<TResources, TType>, TType>>;
+  auditHistory<TType extends ResourceType<TResources>>(input: {
+    readonly resource: ResourceKey<TType>;
+    readonly limit: number;
+    readonly cursor?: string;
+  }): Promise<AuditHistoryResult<TType>>;
+  explain(input: {
+    readonly resource: ResourceKey;
+    readonly action: string;
+    readonly subject?: ResourceRef;
+    readonly field?: string;
+  }): Promise<InspectionResult>;
+}
+```
+
+The tenant-scoped operations: [`authorize`](/docs/sharing/reads#authorize),
+[`execute`](/docs/sharing/commands), [`listAccessible`](/docs/sharing/listing),
+[`describeAccess`](/docs/sharing/reads#describeaccess), [`permissions`](/docs/sharing/reads#permissions),
+[`listAccess`](/docs/sharing/listing#everything-the-actor-can-do-by-type),
+[`auditHistory`](/docs/sharing/reads#audithistory), and [`explain`](/docs/sharing/inspection). The
+context is captured when the facade is created. `explain`'s input is not narrowed by the catalog's
+types; it is validated at run time, and an unknown type or action answers `INVALID_REQUEST`.
+
+`explain` and `listAccess` are required members. A `TenantSharing` built by hand, such as a wrapper
+or a test double, must add both and decide what each does, normally forwarding to the same bound
+tenant: `listAccess: (input) => tenant.listAccess(input)`.
+
+`conditionalExecution` is `true` on every tenant `createSharing()` and `createVersionedSharing()`
+build: their `execute` honours a command's
+[`expectedSharingRevision`](/docs/sharing/api-commands#sharingcommandprecondition). `@rolebook/server` and the Better Auth
+plugin run an HTTP `sharing.executeIfUnchanged` request only on a tenant whose
+`conditionalExecution` reads as exactly `true`. For any other tenant (one built by hand, a wrapper
+that rebuilds the object without the flag, or one from an older `@rolebook/sharing`) they answer
+404 `UNKNOWN_OPERATION`, as a server without the operation does, and never call `execute`, so a
+runtime that would ignore the precondition never applies a conditional command unconditionally.
+In-process `execute()` calls do not consult the flag. A wrapper that spreads a tenant keeps the
+flag, and must then pass commands to `execute` unchanged.
+
+`lookupExecution(command)` reads what an earlier `execute` of the same command left in Sharing's
+idempotency record, and executes nothing: it never calls the adapter's `applyMutation`, and changes
+no membership, revision or audit event. Pass the command `execute` was given; its idempotency key,
+resource and every field the idempotency fingerprint covers bind the lookup, together with the
+tenant and actor of this facade. `expectedSharingRevision` does not. It runs the gates `execute`
+runs before a versioned instance replays a record: a configured resource type, a well-formed
+tenant and actor, and an actor the identity adapter resolves as a tenant member. The record is then
+read through the adapter's [`lookupMutationIdempotency`](/docs/sharing/api-adapters#sharingadapter), a pure read: on the
+memory, SQLite and PostgreSQL adapters that read takes no lock a writer takes, runs on a read-only
+connection, and writes nothing, not even the bookkeeping a writer creates for a tenant or resource
+that has no rows yet. It does not take the replay's writer route, so on a tenant whose hierarchy
+enrollment has started it reads nothing and answers `refused` with `HIERARCHY_UNAVAILABLE`.
+
+Only that read is lock-free. The call as a whole may also resolve the actor through the identity
+adapter; on a versioned instance, load the tenant's policy, which reads the policy store (on SQLite
+in a `BEGIN IMMEDIATE` transaction, on PostgreSQL with `FOR SHARE` on the policy pointer); and,
+when the key holds another command's record, check the actor's access through `permissions`,
+which runs the membership fence (on PostgreSQL a `SELECT … FOR SHARE`). On PostgreSQL every read
+runs in a SERIALIZABLE transaction, so none of it runs on a hot standby. Nothing here writes. An
+access check that fails, as one does in a read-only PostgreSQL transaction, answers as one that
+denies: `not_found`, so an actor without access gets the same answer for another command's record
+as for an unused key in every case. As with a replay, an
+exact fingerprint match answers `committed` to the actor who committed the command even after
+that actor has lost access to the resource. Only `committed` proves anything; see
+[`SharingExecutionLookupResult`](/docs/sharing/api-commands#sharingexecutionlookupresult). `createSharing()` and
+`createVersionedSharing()` tenants have it when every resource adapter implements
+`lookupMutationIdempotency`, as the first-party adapters do; it is optional on the interface, so a
+tenant built by hand, over another adapter, or from an older `@rolebook/sharing` may not, and a
+wrapper that spreads a tenant keeps it. Its calls are not counted in the
+[diagnostics](#operational-diagnostics) snapshot.
+
+`governance` is the server-side façade on that tenant. Its six methods are `request(command)`,
+`approve(requestId)`, `reject(requestId)`, `cancel(requestId)`, `apply(requestId)`, and
+`resolve(requestId)`. Each returns precisely `{ status }`, where `status` is `PENDING`, `APPROVED`,
+`REJECTED`, `APPLIED`, `VOID`, `REFUSED`, `UNAVAILABLE`, or `UNKNOWN_REQUEST`.
+
+Governed ownership transfers are refused on an inheriting type or a parent whose children inherit. On other scopes, a transfer is authorized in one of two modes, and recipient acceptance is not required. A non-owner
+request requires a counted direct-owner sponsor. An owner request records payload-bound, non-counting
+owner consent and needs an independent eligible quorum. Direct `execute()` returns
+`GOVERNANCE_REQUIRED` whenever governance applies and does not bypass approval effects.
+
+### `SharingCommandPreviewInput`
+
+```ts api="@rolebook/sharing"
+type SharingCommandPreviewInput = SharingCommand<SharingResourceConfigurations> | DistributiveOmit<SharingCommand<SharingResourceConfigurations>, "idempotencyKey">;
+```
+
+What `previewCommand()` takes: any `SharingCommand`, with `idempotencyKey` optional. It is typed
+against every configuration rather than the instance's own, so the optional method keeps a
+configured sharing assignable where `SharingResourceConfigurations` is expected. The preview
+validates the command at runtime exactly as `execute()` does.
+
+### `SharingCommandPreviewResult`
+
+```ts api="@rolebook/sharing"
+type SharingCommandPreviewResult = {
+  readonly ok: true;
+  readonly subject: ResourceRef | null;
+  readonly before: SharingCommandPreviewState;
+  readonly after: SharingCommandPreviewState;
+  readonly warnings: readonly SharingCommandPreviewWarning[];
+} | {
+  readonly ok: false;
+  readonly code: string;
+};
+```
+
+What `previewCommand()` answers. A refusal carries the code `execute()` would have returned for
+the same command, from the same gates in the same order, on one resource snapshot: the command
+checks, the actor's membership and management permission, self-promotion, the delegation ceiling,
+`expectedSharingRevision` (`SHARING_REVISION_CHANGED`), the mutation's own preparation (target
+eligibility, `GROUP_CANNOT_OWN`, expiry and invitation bounds) and the owner-only rule for a
+deny-bearing role given to a group. A success compares the target's direct role and its decision
+on every configured action before and after the change. Invitation commands have no single
+target: they answer with `subject: null` and the `NO_ACCESS_CHANGE` warning. No idempotency record
+is read and nothing is written or recorded: the prepared mutation is discarded.
+
+### `SharingCommandPreviewState`
+
+```ts api="@rolebook/sharing"
+interface SharingCommandPreviewState {
+  readonly role: string | null;
+  readonly allowed: Readonly<Record<string, boolean>>;
+}
+```
+
+One side of a preview: the target's direct role (`null` when it has none) and its canonical
+decision on each configured action.
+
+### `SharingCommandPreviewWarning`
+
+```ts api="@rolebook/sharing"
+type SharingCommandPreviewWarning = "KEEPS_ACCESS_THROUGH_TEAM" | "LOSES_OWNERSHIP" | "NO_ACCESS_CHANGE";
+```
+
+`KEEPS_ACCESS_THROUGH_TEAM`: the target has no direct role after the change but still holds an
+allowed action, through a group or an inherited grant. `LOSES_OWNERSHIP`: an ownership transfer
+without `formerOwnerRole`, so the current owner keeps no role. `NO_ACCESS_CHANGE`: an invitation
+command, which changes nobody's access until it is accepted.
+
+### `SubjectAccessQuery`
+
+```ts api="@rolebook/sharing"
+interface SubjectAccessQuery {
+  readonly subject: ResourceRef;
+  readonly type: string;
+  readonly limit: number;
+  readonly cursor?: string;
+}
+```
+
+The input to `listSubjectAccess()`: the subject whose access to list, one resource type, a page
+size, and the cursor from the previous page.
+
+### `SubjectAccessPage`
+
+```ts api="@rolebook/sharing"
+interface SubjectAccessPage {
+  readonly subject: ResourceRef;
+  readonly subjectEligible?: boolean;
+  readonly items: readonly SubjectAccessItem[];
+  readonly nextCursor?: string;
+  readonly exhausted: boolean;
+}
+```
+
+One page of `listSubjectAccess()`. The reading actor's own tenant eligibility is read first: an
+ineligible actor gets an empty, exhausted page without `subjectEligible` and learns nothing about
+the subject. Otherwise `subjectEligible` says whether the subject is a current tenant member, from
+the subject's own strict page. Entries the actor may not inspect are skipped before the limit is
+applied, scanning up to 200 subject entries per call, so a page may hold fewer items than `limit`
+and still carry a `nextCursor`. Each item is described at the same sharing revision (and policy
+version) it was listed at; a change in between is `AccessListingUnavailableError` (`changed`).
+`limit` is an integer from 1 to 100 (`INVALID_LIMIT` otherwise). `nextCursor` is sealed to the
+tenant, the reading actor, the subject and the type; replaying it under any other answers
+`InvalidCursorError`.
+
+### `SubjectAccessItem`
+
+```ts api="@rolebook/sharing"
+interface SubjectAccessItem {
+  readonly resource: ResourceKey;
+  readonly sharingRevision: string;
+  readonly allowed: Readonly<Record<string, boolean>>;
+  readonly reasons: readonly SubjectAccessReason[];
+}
+```
+
+One resource the subject can reach, kept only when the reading actor holds `management.inspect`
+on it: the subject's allowed actions and why it holds them.
+
+### `SubjectAccessReason`
+
+```ts api="@rolebook/sharing"
+type SubjectAccessReason = {
+  readonly kind: "owner";
+} | {
+  readonly kind: "member";
+  readonly role: string;
+  readonly expiresAt?: Date;
+} | {
+  readonly kind: "other";
+};
+```
+
+Why the subject holds access: as the owner, as a direct member with a role (and its expiry), or
+through another path such as a group or an inherited grant.
+
+### `TenantContext`
+
+```ts api="@rolebook/sharing"
+interface TenantContext {
+  readonly tenantId: string;
+  readonly actor: ResourceRef;
+}
+```
+
+The explicit tenant ID and the authenticated actor. A malformed tenant or actor fails closed
+before any callback runs.
+
+## Definitions and typing
+
+### `SharingDefinition`
+
+```ts api="@rolebook/sharing"
+interface SharingDefinition<
+  TPolicy extends RolebookPolicy = RolebookPolicy,
+  TResources extends SharingResourceConfigurations<
+    PolicyRole<TPolicy>,
+    PolicyPermission<TPolicy>
+  > = SharingResourceConfigurations<PolicyRole<TPolicy>, PolicyPermission<TPolicy>>,
+> {
+  readonly policy: TPolicy;
+  readonly resources: TResources;
+}
+```
+
+The frozen result of `defineSharing()`: the canonical policy and the resource catalog.
+
+### `SharingResourceConfiguration`
+
+```ts api="@rolebook/sharing"
+interface SharingResourceConfiguration<
+  TRole extends string = string,
+  TPermission extends string = string,
+  TAdapter extends SharingAdapter = SharingAdapter,
+> {
+  readonly memberRoles: Readonly<Record<string, TRole>>;
+  readonly ownershipRole: TRole;
+  readonly actions: Readonly<Record<string, TPermission>>;
+  readonly management: {
+    readonly members: TPermission;
+    readonly invitations: TPermission;
+    readonly ownership: TPermission;
+    readonly inspect?: TPermission;
+    readonly governanceInspect?: TPermission;
+  };
+  readonly adapter: TAdapter;
+  readonly inheritance?: "ancestors";
+}
+```
+
+One shareable resource type: member-role labels to policy roles, the ownership role, action
+labels to permissions, the management permissions, and its storage adapter. `inheritance:
+"ancestors"` opts the type in to [inherited access](/docs/sharing/inheritance): it is required for a
+`recursive` type or one below a recursive type, and only a first-party PostgreSQL or SQLite adapter
+accepts it.
+
+### `SharingResourceConfigurations`
+
+```ts api="@rolebook/sharing"
+type SharingResourceConfigurations<
+  TRole extends string = string,
+  TPermission extends string = string,
+> = Readonly<Record<string, SharingResourceConfiguration<TRole, TPermission>>>;
+```
+
+The resource catalog: resource type to configuration.
+
+### `PolicyRole`
+
+```ts api="@rolebook/sharing"
+type PolicyRole<TPolicy extends RolebookPolicy> =
+  TPolicy extends RolebookPolicy<infer TRole, string> ? TRole : never;
+```
+
+The role names of a policy type.
+
+### `PolicyPermission`
+
+```ts api="@rolebook/sharing"
+type PolicyPermission<TPolicy extends RolebookPolicy> =
+  TPolicy extends RolebookPolicy<string, infer TPermission>
+    ? ConcretePermission<TPermission>
+    : never;
+```
+
+The concrete permissions of a policy type (wildcards removed).
+
+### `ResourceType`
+
+```ts api="@rolebook/sharing"
+type ResourceType<TResources extends SharingResourceConfigurations> = keyof TResources & string;
+```
+
+The configured resource type names of a catalog.
+
+### `RoleFor`
+
+```ts api="@rolebook/sharing"
+type RoleFor<
+  TResources extends SharingResourceConfigurations,
+  TType extends ResourceType<TResources>,
+> = keyof TResources[TType]["memberRoles"] & string;
+```
+
+The member-role labels configured for one resource type.
+
+### `ActionFor`
+
+```ts api="@rolebook/sharing"
+type ActionFor<
+  TResources extends SharingResourceConfigurations,
+  TType extends ResourceType<TResources>,
+> = keyof TResources[TType]["actions"] & string;
+```
+
+The action labels configured for one resource type.
+
+### `ResourceKey`
+
+```ts api="@rolebook/sharing"
+interface ResourceKey<TType extends string = string> {
+  readonly type: TType;
+  readonly id: string;
+}
+```
+
+A `{ type, id }` reference to a shareable resource.
+
+## Resource declarations and startup checks
+
+A resource declaration pairs durable membership labels with scoped policy roles. Request startup checks through `requireCapabilities` on either sharing factory. The error identifies the capability and each missing binding.
+
+### `defineShareableResource`
+
+```ts api="@rolebook/sharing"
+function defineShareableResource(options: ShareableResourceOptions): import("./types.js").SharingDefinition<Readonly<import("@rolebook/core").RolebookPolicy<string, import("@rolebook/core").PolicyPermissionFromResources<{
+  readonly [x: string]: {
+    readonly actions: string[];
+  };
+}>, {
+  readonly [x: string]: {
+    readonly actions: string[];
+  };
+}>>, {
+  readonly [x: string]: {
+    readonly adapter: SharingAdapter;
+    readonly ownershipRole: string;
+    readonly memberRoles: Record<string, string>;
+    readonly actions: {
+      [x: string]: `${string}:${string}`;
+    };
+    readonly management: {
+      members: `${string}:${string}`;
+      invitations: `${string}:${string}`;
+      ownership: `${string}:${string}`;
+      inspect?: `${string}:${string}`;
+      governanceInspect?: `${string}:${string}`;
+    };
+  };
+}>;
+```
+
+### `ShareableResourceOptions`
+
+```ts api="@rolebook/sharing"
+interface ShareableResourceOptions {
+  readonly resource: string;
+  readonly adapter: SharingAdapter;
+  readonly ownershipRole: string;
+  readonly ownerRules?: readonly PolicyRule<Permission>[];
+  readonly memberRoles: readonly {
+    readonly label: string;
+    readonly policyRole?: string;
+    readonly rules: readonly PolicyRule<Permission>[];
+  }[];
+  readonly actions: Readonly<Record<string, Permission>>;
+  readonly management: SharingResourceConfiguration<string, Permission>["management"];
+}
+```
+
+### `SharingCoreCapability`
+
+```ts api="@rolebook/sharing"
+type SharingCoreCapability = "listing" | "versioned" | "emailInvitations";
+```
+
+### `StackCapability`
+
+```ts api="@rolebook/sharing"
+type StackCapability = SharingCoreCapability | "protectedWrites" | "hierarchy";
+```
+
+### `RolebookConfigurationError`
+
+```ts api="@rolebook/sharing"
+class RolebookConfigurationError<Code extends string = string> extends Error {
+  readonly code: Code;
+  readonly capability?: StackCapability | undefined;
+  readonly missing: readonly string[];
+  readonly remedy: string;
+  constructor(code: Code, message: string, capability?: StackCapability | undefined, missing?: readonly string[], remedy?: string);
+}
+```
+
+## Operational diagnostics
+
+Optional, factory-local and redacted. With `diagnostics` set, each call to a `TenantSharing` method is
+observed exactly once, at the public boundary, after any versioned conversion (a
+`PolicyUnavailableError` that `execute` returns as `POLICY_UNAVAILABLE` is a returned `unavailable`
+result, not a rejection). A rejection is only classified `rejected`: the caller still receives the
+identical exception object, a synchronous throw stays synchronous, and a floating failed call is
+still exactly one unhandled rejection. Mutation retries and candidate scans are separate
+intermediate events and never count as final results. Durations come from a separately captured
+`performance.now`, never the sharing clock or `monotonicNow`; a faulty reading is
+`timing: "unavailable"`, never NaN, infinite or negative. Observations carry fixed enums and counts
+only: no tenant, actor, resource, role, action or query names, IDs, tokens, cursors, revisions,
+policy versions, decisions, traces, context, facts or exception text.
+
+The observer gets one call at a time from a later timer turn, as a plain function. Observations wait
+in a FIFO of at most `queueLimit`; the oldest drops first and drops are counted. A call that exceeds
+`observerTimeoutMs` is reported as timed out but never cancelled: it keeps the single slot until it
+settles, and there is no abort signal. Synchronous CPU work in the observer cannot be preempted in
+the same process, so the observer must return or yield promptly. A throwing or rejecting observer is
+counted as `failed` and changes nothing else. Calls the observer makes into the same instance are
+recorded and queued, never delivered recursively. At most one observation is delivered per timer
+turn, so a burst larger than `queueLimit` drops the oldest even when the observer resolves at once.
+The snapshot counters are updated before an observation is queued, so they still count every
+processed event when observations drop.
+
+The observer runs from a timer that this or another call scheduled, so ambient asynchronous context
+(`AsyncLocalStorage`, OpenTelemetry) may belong to an unrelated request; Rolebook does not detach
+it. Never add tenant, request, subject or trace identifiers from ambient context to an exported
+observation, and never treat that context as the event's attribution.
+
+The snapshot describes this instance in this process. It is not global or production health, not an
+authorization, admission, fencing or retry input, and it proves nothing about reachability, current
+permission, completeness or backlog. Counts saturate at `Number.MAX_SAFE_INTEGER`. See the
+[runbook](https://github.com/rolebook-authz/rolebook/blob/main/docs/SHARING_DIAGNOSTICS.md).
+
+```ts
+import { createSharing, type CreateSharingOptions } from "@rolebook/sharing";
+
+declare const options: CreateSharingOptions;
+declare const metrics: { increment(name: string, labels: Record<string, string>): void };
+
+const sharing = createSharing({
+  ...options,
+  diagnostics: {
+    observe(observation) {
+      if (observation.type === "operation")
+        metrics.increment("rolebook.sharing.operation", {
+          operation: observation.operation,
+          result: observation.result,
+        });
+    },
+  },
+});
+const snapshot = sharing.diagnostics();
+snapshot.operations.authorize.rejected;
+```
+
+### `SharingDiagnosticsOptions`
+
+```ts api="@rolebook/sharing"
+interface SharingDiagnosticsOptions {
+  readonly observe?: SharingObserver;
+  readonly queueLimit?: number;
+  readonly observerTimeoutMs?: number;
+}
+```
+
+Exactly these keys, as own enumerable data properties of a plain object; an accessor is rejected
+without being invoked, and `null`, unknown keys and symbols are rejected. `observe` is optional:
+without it the instance only counts. `queueLimit` is an integer 1–1024 (default 64);
+`observerTimeoutMs` an integer 1–60,000 (default 1,000), reporting only. Every failure is
+`TypeError("Invalid sharing diagnostics options")`.
+
+### `SharingObserver`
+
+```ts api="@rolebook/sharing"
+type SharingObserver = (observation: SharingObservation) => void | PromiseLike<void>;
+```
+
+Diagnostics only: nothing awaits it or uses its result.
+
+### `SharingObservation`
+
+```ts api="@rolebook/sharing"
+type SharingObservation =
+  | SharingOperationObservation
+  | SharingRetryObservation
+  | SharingScanObservation;
+```
+
+`sequence` is a local ordinal per instance; a gap means dropped observations.
+
+### `SharingOperationObservation`
+
+```ts api="@rolebook/sharing"
+interface SharingOperationObservation {
+  readonly type: "operation";
+  readonly sequence: number;
+  readonly operation: SharingOperationName;
+  readonly settlement: "returned" | "rejected";
+  readonly result: SharingResultClass;
+  readonly code: SharingResultCode | "unknown" | null;
+  readonly timing: "measured" | "unavailable";
+  readonly durationMs: number | null;
+}
+```
+
+One settled public call. `code` is a known public code, `"unknown"` for a returned value this build
+does not recognise, or `null` for a page or a rejection. Classification reads only own data
+properties (`allowed`, `ok`, `code`, `resources`, `exhausted`) and never invokes a getter. A duration
+is an observation, not a performance bound.
+
+### `SharingOperationName`
+
+```ts api="@rolebook/sharing"
+type SharingOperationName =
+  | "authorize"
+  | "execute"
+  | "listAccessible"
+  | "listAccess"
+  | "describeAccess"
+  | "permissions"
+  | "auditHistory"
+  | "explain";
+```
+
+### `SharingResultClass`
+
+```ts api="@rolebook/sharing"
+type SharingResultClass =
+  | "allowed"
+  | "denied"
+  | "succeeded"
+  | "refused"
+  | "unavailable"
+  | "page"
+  | "unknown"
+  | "rejected";
+```
+
+`allowed` and `denied` exist only for `authorize`. `refused` is any other known `ok: false` code;
+`unavailable` is `POLICY_UNAVAILABLE`, `RATE_LIMITED` or `INSPECTION_UNAVAILABLE`. `unknown` is never
+read as an allow or a deny. `rejected` means the call threw or rejected; it mixes caller and input
+errors with operational faults, is not an authorization denial, and does not say which dependency
+failed. On a versioned instance an unusable policy is classified per method: `execute` returns
+`POLICY_UNAVAILABLE` (`unavailable`); `authorize`, `describeAccess`, `permissions` and
+`auditHistory` reject with `PolicyUnavailableError` (`rejected`); `listAccessible` and `listAccess`
+reject with it for a sticky or per-tenant failure and otherwise with `AccessListingUnavailableError`
+(`rejected`); `explain` returns `INSPECTION_UNAVAILABLE` (`unavailable`), a code that also covers
+limiter, audit, identity and deadline faults. A malformed context or request answers before any
+policy load.
+
+### `SharingResultCode`
+
+```ts api="@rolebook/sharing"
+type SharingResultCode =
+  | SharingDecision["code"]
+  | SharingMutationResult["code"]
+  | AccessDescriptionResult["code"]
+  | ResourcePermissionsResult["code"]
+  | AuditHistoryResult["code"]
+  | InspectionResult["code"];
+```
+
+### `SharingRetryObservation`
+
+```ts api="@rolebook/sharing"
+interface SharingRetryObservation {
+  readonly type: "retry";
+  readonly sequence: number;
+  readonly operation: "mutationRetry";
+  readonly reason: "revision-conflict";
+  readonly phase: "scheduled" | "backoff-failed" | "exhausted";
+  readonly retry: number;
+}
+```
+
+An intermediate event inside one `execute`, recorded where a revision conflict leads to another
+attempt. `scheduled`: retry number `retry` is next (its backoff pause first). `backoff-failed`: that
+pause threw or rejected, and `execute` rejects with the same exception. `exhausted`: every attempt
+conflicted (`retry` is the configured `mutationRetries`), and `execute` returns `CONFLICT`.
+
+### `SharingScanObservation`
+
+```ts api="@rolebook/sharing"
+interface SharingScanObservation {
+  readonly type: "scan";
+  readonly sequence: number;
+  readonly operation: "candidateScan";
+  readonly listing: SharingScanListing;
+  readonly status: SharingScanStatus;
+  readonly scanned: number;
+  readonly matched: number;
+  readonly pages: number;
+}
+```
+
+One bounded candidate scan inside a listing page: candidates examined (exact), kept by the evaluator,
+and adapter candidate pages requested. A strict page that retries scans again, and each scan is its
+own event; an ineligible actor runs no scan.
+
+### `SharingScanListing`
+
+```ts api="@rolebook/sharing"
+type SharingScanListing = "listAccessible" | "listAccess";
+```
+
+### `SharingScanStatus`
+
+```ts api="@rolebook/sharing"
+type SharingScanStatus = "exhausted" | "filled" | "scan-cap" | "partial" | "aborted";
+```
+
+`exhausted`: the adapter reported no further candidates and every offered one was examined; it is
+the only completeness claim, and only for that scan. `filled`: the limit was reached. `scan-cap`: the
+2,000-candidate examination cap was reached. `partial`: the scan stopped without either.
+`aborted`: the scan threw, and nothing from it was returned. Its `scanned` includes the candidate
+whose evaluation failed, and `pages` includes an adapter call that failed or returned a refused
+page, because both are counted before that work runs; `matched` counts only candidates kept before
+the failure.
+
+### `SharingScanTotals`
+
+```ts api="@rolebook/sharing"
+interface SharingScanTotals {
+  readonly scans: Readonly<Record<SharingScanStatus, number>>;
+  readonly scanned: number;
+  readonly matched: number;
+  readonly pages: number;
+}
+```
+
+### `SharingDiagnostics`
+
+```ts api="@rolebook/sharing"
+interface SharingDiagnostics {
+  readonly scope: "factory-local";
+  readonly enabled: boolean;
+  readonly operations: Readonly<
+    Record<SharingOperationName, Readonly<Record<SharingResultClass, number>>>
+  >;
+  readonly mutationRetries: {
+    readonly scheduled: number;
+    readonly backoffFailed: number;
+    readonly exhausted: number;
+  };
+  readonly candidateScans: Readonly<Record<SharingScanListing, SharingScanTotals>>;
+  readonly timingUnavailable: number;
+  readonly observation: {
+    readonly status: "disabled" | "healthy" | "degraded" | "stalled";
+    readonly queueLimit: number;
+    readonly queued: number;
+    readonly outstanding: 0 | 1;
+    readonly completed: number;
+    readonly failed: number;
+    readonly timedOut: number;
+    readonly dropped: number;
+  };
+}
+```
+
+Frozen, recomputed on every call. `enabled` is `false` without `diagnostics`, and every count is then 0.
+`observation` describes observer delivery (observer faults), never operation results:
+`degraded` after a drop or a failed or timed-out call until a later call completes, `stalled` while
+a timed-out call still holds the slot.
+
+### `SharingDiagnosticsSource`
+
+```ts api="@rolebook/sharing"
+interface SharingDiagnosticsSource {
+  diagnostics(): SharingDiagnostics;
+}
+```
+
+Synchronous and side-effect free; it never calls the observer.
+
+## Keys, clocks, and IDs
+
+### `createHmacInvitationTokens`
+
+```ts api="@rolebook/sharing"
+function createHmacInvitationTokens(key: string | Uint8Array): InvitationTokenProtector;
+```
+
+An `InvitationTokenProtector` that issues 32-byte random secrets and digests them with
+HMAC-SHA256. The key is a `generateInvitationTokenKey()` string or at least 32 random bytes as a
+`Uint8Array`, copied at construction; see [secret keys](/docs/sharing/setup#secret-keys).
+
+### `generateInvitationTokenKey`
+
+```ts api="@rolebook/sharing"
+function generateInvitationTokenKey(): string;
+```
+
+A new 32-byte random key in the checked `rbk1_` text form.
+
+### `generateListingCursorKey`
+
+```ts api="@rolebook/sharing"
+function generateListingCursorKey(): string;
+```
+
+A new 32-byte random key in the same checked `rbk1_` form, for `listingCursorKey`.
+
+### `InvitationTokenProtector`
+
+```ts api="@rolebook/sharing"
+interface InvitationTokenProtector {
+  issue(): {
+    readonly secret: string;
+    readonly digest: string;
+  };
+  digest(secret: string): string;
+}
+```
+
+Issues an invitation secret with its digest, and digests a presented secret.
+
+### `SharingClock`
+
+```ts api="@rolebook/sharing"
+interface SharingClock {
+  now(): Date;
+}
+```
+
+The wall clock the module and adapters use for expiry and timestamps.
+
+### `systemClock`
+
+```ts api="@rolebook/sharing"
+const systemClock: SharingClock;
+```
+
+The default clock: `new Date()`.
+
+### `SharingIdGenerator`
+
+```ts api="@rolebook/sharing"
+interface SharingIdGenerator {
+  next(): string;
+}
+```
+
+Generates invitation and audit event IDs.
+
+### `randomIdGenerator`
+
+```ts api="@rolebook/sharing"
+const randomIdGenerator: SharingIdGenerator;
+```
+
+The default generator: `crypto.randomUUID()`.
+
+## Limits
+
+### `MAX_OPAQUE_ID_LENGTH`
+
+```ts api="@rolebook/sharing"
+const MAX_OPAQUE_ID_LENGTH = 128;
+```
+
+The longest tenant, resource, subject, idempotency, and cursor ID: 128 characters.
+
+### `MAX_INVITATION_EMAIL_LENGTH`
+
+```ts api="@rolebook/sharing"
+const MAX_INVITATION_EMAIL_LENGTH = 320;
+```
+
+The longest invitation email address: 320 characters.
+
+### `MAX_GROUP_PRINCIPALS`
+
+```ts api="@rolebook/sharing"
+const MAX_GROUP_PRINCIPALS: typeof MAX_PRINCIPALS;
+```
+
+The most groups one principal may carry: Rolebook's `MAX_PRINCIPALS` (64).
+
+### `MAX_ACCESS_BATCH_SIZE`
+
+```ts api="@rolebook/sharing"
+const MAX_ACCESS_BATCH_SIZE = 200;
+```
+
+The most resource IDs one `readAccessBatch` call accepts.
+
+### `MAX_CANDIDATE_HINT_SIZE`
+
+```ts api="@rolebook/sharing"
+const MAX_CANDIDATE_HINT_SIZE = 256;
+```
+
+The most resource-scoped candidate hints, and member-role hints, one listing sends.
+
+### `MAX_AUDIT_PAGE_LIMIT`
+
+```ts api="@rolebook/sharing"
+const MAX_AUDIT_PAGE_LIMIT = 100;
+```
+
+The largest `limit` of `auditHistory()` and `listAuditEvents`.
+
+### `MAX_PENDING_INVITATIONS`
+
+```ts api="@rolebook/sharing"
+const MAX_PENDING_INVITATIONS = 256;
+```
+
+Maximum stored pending invitations in a complete access description, including expired rows.
+
+### `MAX_AUDIT_CURSOR_LENGTH`
+
+```ts api="@rolebook/sharing"
+const MAX_AUDIT_CURSOR_LENGTH = 512;
+```
+
+The longest raw cursor `listAuditEvents` may issue or receive.
+
+### `MAX_AUDIT_EVENT_ID_LENGTH`
+
+```ts api="@rolebook/sharing"
+const MAX_AUDIT_EVENT_ID_LENGTH = 256;
+```
+
+The longest audit event ID read back.
+
+### `MAX_POLICY_CURSOR_LENGTH`
+
+```ts api="@rolebook/sharing"
+const MAX_POLICY_CURSOR_LENGTH: number;
+```
+
+The longest policy-store cursor a first-party store issues; longer input is rejected.
+
+### `MAX_POLICY_DOCUMENT_BYTES`
+
+```ts api="@rolebook/sharing"
+const MAX_POLICY_DOCUMENT_BYTES = 1048576;
+```
+
+The largest stored policy document: 1 MiB.
+
+### `MAX_POLICY_LABEL_LENGTH`
+
+```ts api="@rolebook/sharing"
+const MAX_POLICY_LABEL_LENGTH = 128;
+```
+
+The longest version label.
+
+### `MAX_POLICY_PAGE_LIMIT`
+
+```ts api="@rolebook/sharing"
+const MAX_POLICY_PAGE_LIMIT = 100;
+```
+
+The largest page of versions, activations, or policy audit.
+
+### `MAX_CUSTOM_ROLES_PER_TENANT`
+
+```ts api="@rolebook/sharing"
+const MAX_CUSTOM_ROLES_PER_TENANT = 32;
+```
+
+Available, exceeding, and invalid custom roles per tenant.
+
+### `MAX_CUSTOM_ROLE_RECORDS_PER_TENANT`
+
+```ts api="@rolebook/sharing"
+const MAX_CUSTOM_ROLE_RECORDS_PER_TENANT = 256;
+```
+
+Custom-role rows per tenant, tombstones included.
+
+### `MAX_CUSTOM_ROLE_RULES`
+
+```ts api="@rolebook/sharing"
+const MAX_CUSTOM_ROLE_RULES = 64;
+```
+
+Operator rules on one custom role.
+
+### `MAX_IMPACT_PAIRS`
+
+```ts api="@rolebook/sharing"
+const MAX_IMPACT_PAIRS = 200;
+```
+
+Pairs one impact preview evaluates.
+
+### `MAX_IMPACT_SUBJECTS`
+
+```ts api="@rolebook/sharing"
+const MAX_IMPACT_SUBJECTS = 20;
+```
+
+Subjects one sampled impact preview takes.
+
+### `MAX_IMPACT_CANDIDATES_PER_SUBJECT`
+
+```ts api="@rolebook/sharing"
+const MAX_IMPACT_CANDIDATES_PER_SUBJECT = 50;
+```
+
+Candidate resources per sampled subject.
+
+### `MAX_POLICY_COUNTER`
+
+```ts api="@rolebook/sharing"
+const MAX_POLICY_COUNTER = 9223372036854775807n;
+```
+
+The largest generation or revision.
+
+### `CUSTOM_ROLE_LABEL`
+
+```ts api="@rolebook/sharing"
+const CUSTOM_ROLE_LABEL: RegExp;
+```
+
+`/^custom:[a-z][a-z0-9_]{0,47}$/`
+
+### `CUSTOM_POLICY_ROLE_PREFIX`
+
+```ts api="@rolebook/sharing"
+const CUSTOM_POLICY_ROLE_PREFIX = "rolebook.custom.";
+```
+
+The reserved prefix of derived custom-role policy roles. Published policies may not use it.
+
+### `POLICY_DIGEST`
+
+```ts api="@rolebook/sharing"
+const POLICY_DIGEST: RegExp;
+```
+
+`/^sha256:[0-9a-f]{64}$/`
+
+### `POLICY_GENERATION`
+
+```ts api="@rolebook/sharing"
+const POLICY_GENERATION: RegExp;
+```
+
+`/^(0|[1-9][0-9]{0,18})$/`; callers also require the value to be at most `MAX_POLICY_COUNTER`.

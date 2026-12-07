@@ -1,0 +1,328 @@
+{
+	"schemaVersion": 1,
+	"npmVersion": "10.9.9",
+	"npmVersionFloor": "10.9.9",
+	"typesNode": "26.6.11",
+	"externalPeers": {
+		"hono": "4.13.23",
+		"express": "5.3.0",
+		"@types/express": "5.0.6",
+		"fastify": "5.12.8",
+		"better-auth": "1.7.29",
+		"@clerk/backend": "3.36.0",
+		"@workos-inc/node": "12.4.2",
+		"@libsql/client": "0.17.4",
+		"bun-types": "1.4.3",
+		"react": "19.3.1",
+		"@types/react": "19.3.3",
+		"nanostores": "1.5.5"
+	},
+	"exports": {
+		"@rolebook/core": {
+			".": { "profile": "server", "value": "definePolicy", "type": "Authorizer" },
+			"./middleware/hono": {
+				"profile": "server",
+				"value": "createRolebookMiddleware",
+				"type": "RolebookMiddlewareOptions",
+				"optionalPeers": ["hono"]
+			},
+			"./middleware/express": {
+				"profile": "server",
+				"value": "createRolebookMiddleware",
+				"type": "RolebookMiddlewareOptions",
+				"optionalPeers": ["express", "@types/express"]
+			},
+			"./middleware/fastify": {
+				"profile": "server",
+				"value": "createRolebookMiddleware",
+				"type": "RolebookMiddlewareOptions",
+				"optionalPeers": ["fastify"]
+			},
+			"./authoring": { "profile": "server", "value": "defineFactSchema", "type": "FactSchema" }
+		},
+		"@rolebook/client": {
+			".": { "profile": "browser", "value": "createSharingClient" }
+		},
+		"@rolebook/cli": {
+			".": { "profile": "server", "value": "runCli", "type": "CliIo" }
+		},
+		"@rolebook/react": {
+			".": {
+				"profile": "browser",
+				"value": "SharingProvider",
+				"type": "SharingProviderProps",
+				"peers": ["react", "@types/react"]
+			},
+			"./core": { "profile": "browser", "value": "createIntentRegistry", "type": "IntentRegistry" },
+			"./admin": {
+				"profile": "browser",
+				"value": "ApprovalInbox",
+				"type": "ApprovalInboxProps",
+				"peers": ["react", "@types/react"]
+			}
+		},
+		"@rolebook/migrate": {
+			".": { "profile": "server", "value": "planRoleTableImport", "type": "ImportPlan" }
+		},
+		"@rolebook/http": {
+			".": { "profile": "browser", "value": "SHARING_OPERATIONS", "type": "WireError" },
+			"./webhooks": {
+				"profile": "browser",
+				"value": "verifyAccessChangeWebhook",
+				"type": "WireAccessChangeWebhook"
+			},
+			"./openapi.json": { "kind": "json" }
+		},
+		"@rolebook/server": {
+			".": {
+				"profile": "server",
+				"value": "createSharingHandler",
+				"type": "SharingHandlerOptions"
+			},
+			"./hono": {
+				"profile": "server",
+				"value": "createSharingHonoHandler",
+				"optionalPeers": ["hono"]
+			},
+			"./next": { "profile": "server", "value": "createSharingRouteHandlers" },
+			"./core": { "profile": "server", "value": "createSharingCore", "type": "SharingCoreOptions" },
+			"./webhooks": {
+				"profile": "server",
+				"value": "createWebhookDelivery",
+				"type": "WebhookDeliveryOptions"
+			}
+		},
+		"@rolebook/connector-protocol": {
+			".": { "profile": "server", "value": "verifyEnvelope", "type": "SigningKeyPair" },
+			"./testing": {
+				"profile": "server",
+				"value": "runConnectorConformance",
+				"type": "FakeCloudOptions"
+			}
+		},
+		"@rolebook/connector": {
+			".": {
+				"profile": "server",
+				"value": "createConsoleConnector",
+				"type": "ConsoleConnectorOptions"
+			}
+		},
+		"@rolebook/sharing": {
+			".": { "profile": "server", "value": "defineSharing", "type": "MemorySharingAdapter" },
+			"./checkpoints": {
+				"profile": "server",
+				"value": "createCheckpointCodec",
+				"type": "CheckpointPayload"
+			},
+			"./internal/transaction-runtime": {
+				"profile": "server",
+				"value": "getVersionedTransactionRuntime",
+				"type": "VersionedTransactionRuntime"
+			},
+			"./internal/identity-sync": {
+				"profile": "server",
+				"value": "createProjectionKit",
+				"type": "ProjectionOptions"
+			},
+			"./internal/delegation": {
+				"profile": "server",
+				"value": "createInternalDelegationGrantService",
+				"type": "InternalDelegationGrantService"
+			}
+		},
+		"@rolebook/sharing-sqlite": {
+			".": {
+				"profile": "server",
+				"value": "createSqliteSharingAdapter",
+				"type": "SqliteSharingAdapter"
+			},
+			"./bun": {
+				"profile": "server",
+				"value": "createBunSqliteExecutor",
+				"type": "BunSqliteStatementLike"
+			},
+			"./bun-query": {
+				"profile": "server",
+				"value": "createBunSqliteQueryExecutor",
+				"type": "SqliteQueryExecutor"
+			},
+			"./libsql": {
+				"profile": "server",
+				"value": "createLibsqlExecutor",
+				"optionalPeers": ["@libsql/client"]
+			},
+			"./guardrails": {
+				"profile": "server",
+				"value": "createSqliteApprovalStore",
+				"type": "SqliteApprovalStoreOptions"
+			}
+		},
+		"@rolebook/sharing-postgres": {
+			".": {
+				"profile": "server",
+				"value": "createPostgresSharingAdapter",
+				"type": "PostgresSharingAdapter"
+			},
+			"./guardrails": {
+				"profile": "server",
+				"value": "createPostgresApprovalStore",
+				"type": "PostgresApprovalStoreOptions"
+			}
+		},
+		"@rolebook/teams": {
+			".": { "profile": "server", "value": "withTeams", "type": "TeamRegistry" },
+			"./sql": { "profile": "server", "value": "createSqlTeamDirectory", "type": "SqlTeamTables" },
+			"./sqlite": {
+				"profile": "server",
+				"value": "createSqliteTeamLineageDirectory",
+				"type": "SqliteTeamTables"
+			},
+			"./better-auth": {
+				"profile": "server",
+				"value": "createBetterAuthTeamDirectory",
+				"type": "BetterAuthTeamTableOptions"
+			}
+		},
+		"@rolebook/sharing-better-auth": {
+			".": {
+				"profile": "server",
+				"value": "createBetterAuthIdentityAdapter",
+				"type": "BetterAuthDirectoryReader",
+				"peers": ["better-auth"]
+			}
+		},
+		"@rolebook/better-auth": {
+			".": {
+				"profile": "server",
+				"value": "createBetterAuthSharing",
+				"type": "BetterAuthSharingKit",
+				"peers": ["better-auth"]
+			},
+			"./core": {
+				"profile": "server",
+				"value": "createBetterAuthCoreBinding",
+				"type": "BetterAuthCoreAuthLike",
+				"peers": ["better-auth"]
+			},
+			"./postgres": {
+				"profile": "server",
+				"value": "createPostgresBetterAuthSharing",
+				"type": "PostgresBetterAuthSharingKit",
+				"peers": ["better-auth"]
+			},
+			"./sqlite": {
+				"profile": "server",
+				"value": "createSqliteBetterAuthSharing",
+				"type": "SqliteBetterAuthSharingKit",
+				"peers": ["better-auth"]
+			},
+			"./client": {
+				"profile": "browser",
+				"value": "rolebookClient",
+				"type": "ScopeState",
+				"peers": ["better-auth", "nanostores"]
+			},
+			"./react": {
+				"profile": "browser",
+				"value": "RolebookSharingProvider",
+				"type": "RolebookSharingProviderProps",
+				"peers": ["better-auth", "nanostores", "react", "@types/react"]
+			}
+		},
+		"@rolebook/sharing-clerk": {
+			"./postgres": {
+				"profile": "server",
+				"value": "createClerkPostgresIdentityProjectionKit"
+			},
+			"./sqlite": {
+				"profile": "server",
+				"value": "createClerkSqliteIdentityProjectionKit"
+			},
+			".": {
+				"profile": "server",
+				"value": "createClerkIdentityAdapter",
+				"type": "ClerkBackendDirectoryClient",
+				"peers": ["@clerk/backend"]
+			}
+		},
+		"@rolebook/sharing-workos": {
+			"./postgres": {
+				"profile": "server",
+				"value": "createWorkOSPostgresIdentityProjectionKit"
+			},
+			"./sqlite": {
+				"profile": "server",
+				"value": "createWorkOSSqliteIdentityProjectionKit"
+			},
+			".": {
+				"profile": "server",
+				"value": "createWorkOSIdentityAdapter",
+				"type": "WorkOSDirectoryReader",
+				"peers": ["@workos-inc/node"]
+			}
+		},
+		"@rolebook/sharing-testkit": {
+			".": {
+				"profile": "server",
+				"value": "sharingAdapterContract",
+				"type": "SharingAdapterContractFixture"
+			}
+		},
+		"@rolebook/scalars-p1": {
+			".": {
+				"profile": "browser",
+				"value": "parseP1",
+				"type": "P1Limits"
+			},
+			"./fixtures/p1-v1.json": {
+				"kind": "json"
+			}
+		},
+		"@rolebook/decision-service": {
+			".": {
+				"profile": "server",
+				"value": "createDecisionService",
+				"type": "DecisionServiceConfig"
+			},
+			"./server": {
+				"profile": "server",
+				"value": "createDecisionServer",
+				"type": "CreateDecisionServerOptions"
+			},
+			"./jwks": {
+				"profile": "server",
+				"value": "createJwksCredentialVerifier",
+				"type": "JwksCredentialVerifierOptions"
+			},
+			"./mtls": {
+				"profile": "server",
+				"value": "createMtlsCredentialVerifier",
+				"type": "MtlsCredentialVerifierOptions"
+			},
+			"./sharing-postgres": {
+				"profile": "server",
+				"value": "createPostgresSharingAuthorityProvider",
+				"type": "PostgresSharingAuthorityOptions"
+			},
+			"./sharing-sqlite": {
+				"profile": "server",
+				"value": "createSqliteSharingAuthorityProvider",
+				"type": "SqliteSharingAuthorityOptions"
+			}
+		},
+		"@rolebook/offline": {
+			".": {
+				"profile": "server",
+				"value": "createOfflineVerifier",
+				"type": "VerifyConfig"
+			}
+		},
+		"@rolebook/guardrails": {
+			".": {
+				"profile": "server",
+				"value": "createGuardrails",
+				"type": "GuardrailSet"
+			}
+		}
+	}
+}

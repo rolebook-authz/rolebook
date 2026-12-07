@@ -1,0 +1,163 @@
+# Hono, SQLite and Better Auth reference app
+
+A small, runnable server that shares documents between users with Rolebook Sharing. It uses
+[Hono](https://hono.dev), [Better Auth](https://www.better-auth.com) 1.7.14 (email and password,
+organization plugin) and one local SQLite file through `bun:sqlite`.
+
+This is a reference for reading and running on your own machine. It has no UI, it is never
+published, and it is not a production deployment: it serves plain HTTP on `127.0.0.1` only.
+
+## Run it
+
+From the repository root, once:
+
+```sh
+bun install
+bun run build && bun run build:packages   # the example imports the built packages
+```
+
+Then, in `examples/sharing-hono-sqlite`:
+
+```sh
+export ROLEBOOK_EXAMPLE_SECRET="$(openssl rand -base64 48)"   # at least 32 characters
+
+bun run demo      # the whole flow over loopback HTTP, on a throwaway database
+
+bun run migrate   # create the tables in data/app.db (safe to rerun)
+bun run seed      # two organizations, three users, two documents
+bun run start     # serve http://127.0.0.1:8787 (PORT to change it)
+bun run reset -- --yes   # delete data/app.db and its -wal/-shm files
+
+bun run test      # the smoke test
+```
+
+Every key comes from `ROLEBOOK_EXAMPLE_SECRET`: Better Auth's secret, the invitation token key, the
+listing cursor key and the seeded users' password are each derived from it with HKDF under their own
+label. Without it, or with fewer than 32 characters, every script stops before opening anything.
+Keep the same secret for one database: a different secret invalidates its sessions and cursors.
+`.env` files are never loaded (`bunfig.toml` sets `env = false`).
+
+## What the seed creates
+
+| Organization | Users | Document |
+| --- | --- | --- |
+| Acme | Alice (owner), Bob (member) | "Acme roadmap", owned by Alice |
+| Globex | Oscar (owner) | "Globex plans", owned by Oscar |
+
+Bob being an Acme member makes him eligible to be granted a role on Acme documents. It does not let
+him read any. Oscar is an outsider to Acme. `bun run seed` prints the IDs and the local password.
+
+## Routes
+
+| Route | What |
+| --- | --- |
+| `/api/auth/*` | Better Auth: `sign-up/email`, `sign-in/email`, `sign-out`, `organization/*` |
+| `POST /api/documents` | `{ title, body? }`: create a document in the selected organization, owned by the caller |
+| `GET /api/documents/:id` | Read a document the caller may `read` (`404 NOT_FOUND_OR_DENIED` otherwise) |
+| `POST /api/sharing/v1/<operation>` | The Rolebook Sharing HTTP API (`@rolebook/server/hono`) for the selected organization |
+
+The app routes need the Better Auth session cookie and an `x-organization-id` header. Try it with
+`curl` after `migrate`, `seed` and `start`:
+
+```sh
+O=http://127.0.0.1:8787
+curl -c alice.txt -H "Origin: $O" -H 'content-type: application/json' \
+  -d '{"email":"alice@example.test","password":"<password from seed>"}' $O/api/auth/sign-in/email
+curl -b alice.txt -H "Origin: $O" -H "x-organization-id: <acme id>" -H 'content-type: application/json' \
+  -d '{"command":{"kind":"grantRole","resource":{"type":"document","id":"<roadmap id>"},"subject":{"type":"user","id":"<bob id>"},"role":"viewer","idempotencyKey":"grant-bob-1"}}' \
+  $O/api/sharing/v1/sharing.execute
+```
+
+## How trust flows
+
+1. **Origin.** Every request must address `http://127.0.0.1:<port>` exactly. A different `Host`
+   (for example a DNS-rebinding name) is `421`. A browser request whose `Origin` is not that origin,
+   or that is a cross-site fetch, is `403 CSRF` before any session is read. Better Auth gets the same
+   origin as `baseURL` and as its only trusted origin.
+2. **Actor.** The actor is the user of Better Auth's verified session, read from the database on
+   every request (the cookie cache is bypassed). No session is `401`.
+3. **Organization.** `x-organization-id` is a selector, not authority. It is accepted only when
+   Better Auth's `member` table has a row for that organization and the session's user; otherwise
+   the documents routes answer `403` and the Sharing API `401`. Membership makes a user eligible to
+   act and to be granted a role. It gives no access to any document.
+4. **Writes re-prove membership.** Rolebook's SQLite membership fence checks the `member` table again
+   inside each write transaction, so a grant to a non-member answers `NOT_TENANT_MEMBER` and a write
+   racing a removal never commits. Creating a document inserts the row and initializes its owner in
+   one `BEGIN IMMEDIATE` transaction, and the initialization re-proves the owner's membership too.
+5. **Nothing else is read.** Actor or tenant claims in a body (`actor`, `tenantId`, `ownerId`,
+   `organizationId`) or in headers (`x-rolebook-actor`, `x-rolebook-tenant`) are ignored. The
+   Sharing API refuses `issueInvitation`, which would hand the invitation token to the caller.
+6. **Removal is immediate.** After Better Auth removes a member, their next request is refused, and
+   the `rolebook(kit)` plugin revokes their document memberships in that organization.
+
+## SQLite
+
+One canonical file (`data/app.db`) holds Better Auth's tables, the `document` table and Rolebook's
+tables, on two kinds of connection:
+
+- Better Auth's raw `bun:sqlite` connection, opened in `src/database.ts` with `journal_mode = WAL`,
+  `foreign_keys = ON`, `synchronous = FULL` and `busy_timeout = 0`. The kit checks this policy when
+  it is built and again before migrations.
+- The Rolebook kit's own worker connections to the same file (`@rolebook/better-auth/sqlite`). No
+  Better Auth statement joins a Rolebook transaction or the reverse. With `busy_timeout = 0` a write
+  that meets the other connection's lock fails at once; Rolebook's adapter retries its own writes a
+  bounded number of times, then fails closed with no partial state.
+
+`bun run migrate` runs Better Auth's migration, then creates `document` (its foreign keys reference
+Better Auth's `organization` and `user`), then applies Rolebook's plan through
+`getRolebookMigrations(auth).apply()` with the explicit descriptor in `src/document.ts`. Every step
+is idempotent. No DDL runs at startup or during a request.
+
+`data/` is git-ignored. The scripts only ever touch `data/` or a directory below it
+(`ROLEBOOK_EXAMPLE_DATA_DIR`, resolved against this folder); a path outside it, by `..`, an absolute
+path or a symlink, is refused. `reset` deletes only `app.db`, `app.db-wal`, `app.db-shm` and
+`app.db-journal`, only regular files, and only with `--yes`. Stop the server before a reset.
+
+## Files
+
+| File | What |
+| --- | --- |
+| `src/config.ts` | The secret, the derived keys, loopback host and port |
+| `src/paths.ts` | The `data/` directory and its confinement |
+| `src/database.ts` | Better Auth's connection, its policy, the `document` table |
+| `src/document.ts` | The policy, the `document` resource (owner, editor, viewer) and its SQLite descriptor |
+| `src/sharing.ts` | The Rolebook kit and the Sharing the HTTP API serves |
+| `src/auth.ts` | Better Auth with the organization plugin and `rolebook(kit)` |
+| `src/directory.ts` | Session actor and organization selector admission |
+| `src/documents.ts` | Atomic document creation |
+| `src/app.ts` | The Hono app and its routes |
+| `src/example.ts`, `src/server.ts` | Wiring, and serving on loopback |
+| `src/migrate.ts`, `src/seed.ts`, `src/reset.ts` | Migration, seed data, reset |
+| `src/agent.ts` | A cookie-keeping client for the demo and the test |
+| `scripts/*.ts` | The `bun run` entry points |
+| `tests/smoke.test.ts` | The smoke test |
+
+Browser code that calls the Sharing API types its client from the server's resources with a
+type-only import, so no server code reaches the bundle:
+
+```ts
+import { createSharingClient } from "@rolebook/client";
+import type { KitResources } from "./src/sharing.js";
+
+const sharing = createSharingClient<KitResources>({
+	baseUrl: "/api/sharing",
+	headers: { "x-organization-id": organizationId },
+});
+```
+
+## What the smoke test proves
+
+`bun run test` drives the real Hono app, real Better Auth, the real kit and SQLite on a temporary
+file:
+
+- an unauthenticated request is `401`;
+- a disallowed `Origin`, a cross-site fetch and a foreign `Host` are refused;
+- cross-tenant reads and selectors are denied, and a grant to a non-member is refused inside the write;
+- forged actor and tenant claims in the body or headers are ignored;
+- access ends with the very next request after membership removal;
+- a grant survives closing and reopening every SQLite connection;
+- rerunning the migration succeeds and leaves the schema unchanged;
+- a missing or short secret, and a data directory or reset outside `data/`, are refused.
+
+CI runs `bun run verify` (type-check, smoke test, and the demo with a one-off random secret under a
+time limit) whenever this example or a package it imports changes.

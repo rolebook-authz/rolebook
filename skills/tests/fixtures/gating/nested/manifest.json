@@ -1,0 +1,30 @@
+{
+	"bundle": {
+		"name": "rolebook",
+		"version": "0.0.0",
+		"description": "Nested gate fixture.",
+		"homepage": "https://rolebook.dev/agents",
+		"repository": "https://github.com/rolebook-authz/rolebook-skills",
+		"author": { "name": "Amakinto", "url": "https://github.com/rolebook-authz" },
+		"keywords": ["rolebook"]
+	},
+	"requirements": {
+		"core": { "package": "fixture-core", "range": ">=1.0.0 <2.0.0", "label": "Core", "words": [] },
+		"sharing": {
+			"package": "fixture-sharing",
+			"range": ">=1.0.0 <2.0.0",
+			"label": "Sharing",
+			"words": []
+		},
+		"server": {
+			"package": "fixture-server",
+			"range": ">=1.0.0 <2.0.0",
+			"label": "Server",
+			"words": []
+		}
+	},
+	"skills": {
+		"rolebook-nested": { "title": "Nested", "requires": ["core"], "requiresAny": [] }
+	},
+	"components": {}
+}

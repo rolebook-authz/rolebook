@@ -1,0 +1,42 @@
+---
+title: ReBAC patterns and boundaries
+description: Model a folder tree, teams, ownership and conditional permissions, and recognize when an application needs graph evaluation.
+---
+
+A document editor can get access through a folder role, a team membership, or a
+direct assignment. Rolebook evaluates the roles that reach the document for one
+subject and one permission. Start with the facts that make each role applicable.
+
+| Fact | Who owns it? | How it affects a check |
+| --- | --- | --- |
+| Identity, tenant eligibility and external group membership | Application or identity provider | Authenticate the actor and load current tenant-scoped facts from a trusted source. |
+| Resource existence, tenant, incarnation and business attributes | Application | Supply a trusted resource snapshot. A request body cannot establish ownership or ancestry. |
+| Parent and ancestry | Application for core checks. Sharing manages links for enrolled, inheriting resources. | Follow one parent per resource, with at most 16 recursive ancestors. A folder-scoped rule can reach a document below it. |
+| Direct members and owner | Application for core assignments. Sharing persists local ownership and memberships when used. | Give the document its own owner. Inheriting a folder permission does not transfer ownership of the document. |
+| Team lineage | The application owns the team directory and direct membership. On enrolled tenants, the SQL graph controls maintain nesting links and the teams package expands them. | Expand a bounded chain of at most four hops into the principals used by the check. |
+| Policy and conditions | Application defines the rules and supplies authoritative attribute values. Rolebook evaluates them. | A document rule can require the subject's department to match the document's department. |
+| Decision and enforcement | Rolebook evaluates matching rules. The application enforces the decision. | A matching explicit deny overrides every matching allow for that operation, including one from the owner role. |
+
+For a shared folder tree, use [inherited sharing](/docs/sharing/inheritance) for
+ancestor memberships, [teams](/docs/teams) for nested principals, and
+[conditions and fields](/docs/conditions-and-fields) for attribute comparisons.
+
+## When a tuple graph changes the answer
+
+Consider the relation `editor OR (viewer BUT NOT blocked)`. Exclusion applies
+only to the viewer branch. Translating `blocked` into an explicit deny on
+the read permission changes the result.
+
+| Subject on the document | Relation expression | Policy allowing editors and viewers with an explicit deny for blocked subjects |
+| --- | --- | --- |
+| Blocked editor | Allowed through editor | Denied |
+| Blocked viewer without editor | Denied | Denied |
+| Unblocked viewer | Allowed through viewer | Allowed |
+
+Use Rolebook when a bounded tree, scoped roles, team expansion and trusted
+attributes describe the decision, and a matching deny should win across paths.
+Choose a Zanzibar-style tuple-graph evaluator when the policy itself must
+traverse arbitrary typed relations, combine independent paths by intersection,
+or subtract one relationship from a particular branch. Supplying an application-computed
+boolean to a condition leaves the correctness, freshness and tenant isolation of
+that relationship computation with the application.

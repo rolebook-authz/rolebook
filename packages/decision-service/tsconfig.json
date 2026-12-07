@@ -1,0 +1,19 @@
+{
+	"extends": "../../tsconfig.json",
+	"compilerOptions": {
+		"noEmit": false,
+		"rootDir": "src",
+		"outDir": "dist",
+		"declaration": true,
+		"declarationMap": true,
+		"sourceMap": true,
+		"types": ["node"],
+		"paths": {
+			"@rolebook/core": ["../../dist/index"],
+			"@rolebook/scalars-p1": ["../scalars-p1/dist/index"],
+			"@rolebook/scalars-p1/fixtures/p1-v1.json": ["../scalars-p1/fixtures/p1-v1.json"]
+		}
+	},
+	"include": ["src/**/*.ts"],
+	"exclude": ["dist", "tests"]
+}

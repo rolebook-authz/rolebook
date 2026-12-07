@@ -1,0 +1,511 @@
+/* global process */
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import {
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { changedPaths, select, workspaceDependencies } from "./affected.mjs";
+
+const p = {
+	components: {
+		"apps/web": {},
+		"apps/api": {},
+		"packages/shared": {},
+		"apps/native": { native: true },
+	},
+	groups: {
+		web: { components: ["apps/web"] },
+		api: { components: ["apps/api"] },
+		native: { components: ["apps/native"] },
+	},
+};
+const m = {
+	"apps/web": { name: "web", dependencies: { shared: "workspace:*" } },
+	"apps/api": { name: "api" },
+	"packages/shared": { name: "shared" },
+};
+test("isolated clients do not test unrelated clients", () => {
+	const s = select(["apps/web/a.ts"], p, m);
+	assert.equal(s.web, true);
+	assert.equal(s.api, false);
+	assert.equal(s.native, false);
+});
+test("shared code selects its declared consumer", () => {
+	const s = select(["packages/shared/a.ts"], p, m);
+	assert.equal(s.web, true);
+	assert.equal(s.api, false);
+});
+test("independent sites never become invalid root workspace filters", () => {
+	const policy = {
+		components: { site: {}, shared: {} },
+		workspaces: ["shared"],
+		groups: { root: { components: ["shared"] }, site: { components: ["site"] } },
+	};
+	const manifests = {
+		site: { name: "site", dependencies: { shared: "workspace:*" } },
+		shared: { name: "shared" },
+	};
+	const site = select(["site/page.ts"], policy, manifests);
+	assert.deepEqual(site.selected, ["site"]);
+	assert.equal(site.root, false);
+	assert.equal(site.site, true);
+	const shared = select(["shared/index.ts"], policy, manifests);
+	assert.deepEqual(shared.selected, ["shared", "site"]);
+	assert.equal(shared.site, true);
+});
+test("docs need no application checks", () => {
+	for (const path of ["docs/guide.md", "README.md"]) {
+		const s = select([path], p, m);
+		assert.equal(s.code, false, path);
+		assert.equal(s.api, false, path);
+	}
+});
+test("CI configuration changes run every check", () => {
+	for (const paths of [
+		[".github/workflows/ci.yml"],
+		[".github/ci/affected.json"],
+		["docs/guide.md", ".github/scripts/check.ts"],
+	]) {
+		const s = select(paths, p, m);
+		assert.equal(s.full, true, paths.join(" "));
+		assert.equal(s.web, true, paths.join(" "));
+		assert.equal(s.api, true, paths.join(" "));
+		assert.equal(s.native, true, paths.join(" "));
+	}
+});
+test("empty diff is lightweight and manual full is explicit", () => {
+	assert.equal(select([], p, m).code, false);
+	const s = select(null, p, m);
+	assert.equal(s.web, true);
+	assert.equal(s.api, true);
+	assert.equal(s.native, true);
+});
+test("unknown root tooling selects JS but not unrelated native builds", () => {
+	const s = select(["tsconfig.json"], p, m);
+	assert.equal(s.web, true);
+	assert.equal(s.api, true);
+	assert.equal(s.native, false);
+});
+test("an unavailable diff fails rather than triggering full CI", () => {
+	assert.throws(() => changedPaths("pull_request", {}));
+	assert.equal(changedPaths("workflow_dispatch", {}), null);
+});
+test("the full PR includes earlier commits and both sides of a rename", () => {
+	const cwd = mkdtempSync(join(tmpdir(), "affected-ci-"));
+	const git = (...args) => execFileSync("git", args, { cwd }).toString().trim();
+	try {
+		git("init", "-q");
+		git("config", "user.name", "CI test");
+		git("config", "user.email", "ci@example.invalid");
+		mkdirSync(join(cwd, "apps/web"), { recursive: true });
+		writeFileSync(join(cwd, "apps/web/a.ts"), "a");
+		git("add", ".");
+		git("commit", "-qm", "base");
+		const base = git("rev-parse", "HEAD");
+		writeFileSync(join(cwd, "apps/web/b.ts"), "b");
+		git("add", ".");
+		git("commit", "-qm", "earlier");
+		mkdirSync(join(cwd, "apps/api"), { recursive: true });
+		renameSync(join(cwd, "apps/web/a.ts"), join(cwd, "apps/api/a.ts"));
+		git("add", "-A");
+		git("commit", "-qm", "rename");
+		assert.deepEqual(
+			changedPaths("pull_request", { pull_request: { base: { sha: base } } }, cwd).sort(),
+			["apps/api/a.ts", "apps/web/a.ts", "apps/web/b.ts"],
+		);
+	} finally {
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});
+test("project policy references real declared components", () => {
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+	for (const group of Object.values(policy.groups))
+		for (const folder of group.components) assert.ok(folder in policy.components, folder);
+});
+test("secret scanning includes docs changes without application builds", () => {
+	const policy = { ...p, groups: { ...p.groups, secrets: { components: [], changes: true } } };
+	const s = select(["README.md"], policy, m);
+	assert.equal(s.secrets, true);
+	assert.equal(s.code, false);
+	assert.equal(select([".github/workflows/ci.yml"], policy, m).secrets, true);
+	assert.equal(select([], policy, m).secrets, false);
+});
+test("build prerequisites include optional and peer workspace dependencies", () => {
+	const policy = {
+		components: { web: {}, core: {}, plugin: {} },
+		groups: {
+			buildCore: { components: ["core"], build: true },
+			buildPlugin: { components: ["plugin"], build: true },
+			testCore: { components: ["core"] },
+		},
+	};
+	const manifests = {
+		web: {
+			name: "web",
+			peerDependencies: { core: "workspace:*" },
+			optionalDependencies: { plugin: "workspace:*" },
+		},
+		core: { name: "core" },
+		plugin: { name: "plugin" },
+	};
+	const s = select(["web/page.ts"], policy, manifests);
+	assert.equal(s.buildCore, true);
+	assert.equal(s.buildPlugin, true);
+	assert.equal(s.testCore, false);
+});
+test("root component lint paths cannot silently expand to the entire monorepo", () => {
+	const policy = {
+		components: { ".": {}, website: {} },
+		rootPaths: ["src", "tests"],
+		groups: { core: { components: ["."] } },
+	};
+	const s = select(["src/main.ts"], policy, {
+		".": { name: "core" },
+		website: { name: "website" },
+	});
+	assert.equal(s.paths, "src tests website");
+	assert.ok(!s.paths.split(" ").includes("."));
+});
+test("native-only changes cannot run unfiltered JavaScript workspace commands", () => {
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+	const manifests = {};
+	for (const [folder, config] of Object.entries(policy.components))
+		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
+	for (const [folder, config] of Object.entries(policy.components))
+		if (config.native) {
+			const s = select([`${folder}/__scope_probe__.swift`], policy, manifests);
+			assert.equal(s.g0, false, `${folder} must not select JavaScript checks`);
+		}
+});
+test("the committed docs component stays independent of API and native tests", () => {
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+	const manifests = {};
+	for (const [folder, config] of Object.entries(policy.components))
+		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
+	for (const docsComponent of policy.groups.docs?.components ?? []) {
+		const s = select([`${docsComponent}/check-snippets.ts`], policy, manifests);
+		assert.ok(s.selected.includes(docsComponent));
+		for (const api of policy.groups.api?.components ?? [])
+			assert.ok(!s.selected.includes(api), `${docsComponent} must not test ${api}`);
+		for (const [folder, c] of Object.entries(policy.components))
+			if (c.native) assert.ok(!s.selected.includes(folder));
+	}
+	for (const excluded of policy.excluded ?? [])
+		assert.equal(select([`${excluded}/src/__scope_probe__.ts`], policy, manifests).code, false);
+});
+test("affected coverage preserves thresholds and does not require unrelated reports", () => {
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+	if (!policy.coverageChecker) return;
+	const checker = fileURLToPath(new URL("../../scripts/check-bun-coverage.mjs", import.meta.url));
+	const cwd = mkdtempSync(join(tmpdir(), "affected-coverage-"));
+	try {
+		mkdirSync(join(cwd, "apps/api/src"), { recursive: true });
+		mkdirSync(join(cwd, "apps/api/coverage"), { recursive: true });
+		writeFileSync(join(cwd, "apps/api/src/main.ts"), "export const main = 1;");
+		const run = (selected, args = ["--affected"]) =>
+			spawnSync(process.execPath, [checker, ...args], {
+				cwd,
+				encoding: "utf8",
+				env: {
+					...process.env,
+					CI_SELECTED: JSON.stringify(selected),
+					SKILLFULLY_BUN_COVERAGE_PROOF: "0",
+				},
+			});
+		assert.equal(run(["apps/website"]).status, 0);
+		assert.notEqual(run(["apps/api"]).status, 0, "missing selected coverage fails");
+		writeFileSync(
+			join(cwd, "apps/api/coverage/lcov.info"),
+			"SF:src/main.ts\nFNF:10\nFNH:10\nLF:10\nLH:10\nend_of_record\n",
+		);
+		assert.equal(run(["apps/api"]).status, 0, "unselected reports are unnecessary");
+		writeFileSync(
+			join(cwd, "apps/api/coverage/lcov.info"),
+			"SF:src/main.ts\nFNF:10\nFNH:1\nLF:10\nLH:1\nend_of_record\n",
+		);
+		assert.notEqual(run(["apps/api"]).status, 0, "thresholds still apply");
+		assert.notEqual(run([], []).status, 0, "manual full still requires every original report");
+	} finally {
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});
+test("unselected build dependencies are listed as prerequisites, dependencies first", () => {
+	const policy = {
+		components: { ".": {}, core: {}, kit: {}, plugin: {} },
+		workspaces: [".", "core", "kit", "plugin"],
+		groups: { plugin: { components: ["plugin"] } },
+	};
+	const manifests = {
+		".": { name: "root" },
+		core: { name: "core", peerDependencies: { root: "^1" } },
+		kit: { name: "kit", devDependencies: { core: "workspace:*" } },
+		plugin: { name: "plugin", devDependencies: { kit: "workspace:*", core: "workspace:*" } },
+	};
+	const s = select(["plugin/index.ts"], policy, manifests);
+	assert.deepEqual(s.selected, ["plugin"]);
+	assert.equal(s.prerequisites, ". core kit");
+	assert.equal(select(["core/index.ts"], policy, manifests).prerequisites, ".");
+	assert.equal(select(null, policy, manifests).prerequisites, "");
+});
+test("every project package check builds its prerequisites and gets PostgreSQL when it needs it", () => {
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+	const manifests = {};
+	for (const [folder, config] of Object.entries(policy.components))
+		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
+	const postgres = new Set(policy.groups.postgres.components);
+	for (const folder of policy.workspaces ?? []) {
+		if (folder === ".") continue;
+		const s = select([`${folder}/src/__scope_probe__.ts`], policy, manifests);
+		const built = new Set([...s.selected, ...s.prerequisites.split(" ").filter(Boolean)]);
+		for (const dependency of s.selected) {
+			// Native SDK consumers have no JavaScript manifest or workspace prerequisites.
+			const pkg = manifests[dependency] ?? {};
+			const deps = workspaceDependencies(pkg);
+			for (const name of Object.keys(deps)) {
+				const target = Object.keys(manifests).find((key) => manifests[key].name === name);
+				if (target) assert.ok(built.has(target), `${folder}: ${dependency} needs ${target} built`);
+			}
+		}
+		const tests = new URL(`../../${folder}/tests/`, import.meta.url);
+		const needsPostgres = readdirSync(tests, { recursive: true }).some(
+			(file) =>
+				file.endsWith(".ts") &&
+				readFileSync(new URL(file, tests), "utf8").includes("ROLEBOOK_POSTGRES_TEST_URL"),
+		);
+		if (needsPostgres) {
+			assert.ok(postgres.has(folder), `${folder} reads ROLEBOOK_POSTGRES_TEST_URL`);
+			assert.equal(s.postgres, true, `${folder} runs PostgreSQL suites`);
+		}
+	}
+});
+test("skills changes run g20 and build skills dependencies first", () => {
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+	const manifests = {};
+	for (const [folder, config] of Object.entries(policy.components))
+		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
+	const skills = select(["skills/src/rolebook-setup/SKILL.md"], policy, manifests);
+	assert.equal(skills.g20, true);
+	for (const group of ["g7", "g8", "g9", "g10", "g11", "g12", "g13", "g14"]) {
+		assert.equal(skills[group], false, group);
+	}
+	const prerequisites = skills.prerequisites.split(" ").filter(Boolean);
+	assert.equal(prerequisites.includes("skills"), false);
+	const byName = new Map(Object.entries(manifests).map(([folder, pkg]) => [pkg.name, folder]));
+	const direct = Object.keys(workspaceDependencies(manifests.skills))
+		.map((name) => byName.get(name))
+		.filter((folder) => folder !== undefined);
+	for (const folder of direct) assert.ok(prerequisites.includes(folder), folder);
+	for (let index = 0; index < prerequisites.length; index++) {
+		const folder = prerequisites[index];
+		const earlier = new Set(prerequisites.slice(0, index));
+		for (const name of Object.keys(workspaceDependencies(manifests[folder] ?? {}))) {
+			const target = byName.get(name);
+			if (target && prerequisites.includes(target))
+				assert.ok(earlier.has(target), `${target} before ${folder}`);
+		}
+	}
+	assert.equal(select(["packages/sharing/src/index.ts"], policy, manifests).g20, true);
+	assert.equal(select(["src/index.ts"], policy, manifests).g20, true);
+	assert.equal(select(["scripts/docs/check-snippets.ts"], policy, manifests).g20, false);
+	assert.equal(select(["docs/site/getting-started.mdx"], policy, manifests).g20, false);
+	assert.equal(select(["docs/specs/agent-skills.md"], policy, manifests).g20, false);
+	// A skill edit must also trigger docs verification so generated skill pages stay valid.
+	assert.equal(skills.docs, true);
+});
+
+test("docs-only changes select scripts/docs lint paths without the library lint group", () => {
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+	const manifests = {};
+	for (const [folder, config] of Object.entries(policy.components))
+		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
+	for (const path of [
+		"docs/site/getting-started.mdx",
+		"scripts/docs/check-snippets.ts",
+		"docs/MAINTAINING.md",
+	]) {
+		const scope = select([path], policy, manifests);
+		// ci.yml lints scripts/docs in the docs job because g15 gates the verify job's lint.
+		assert.equal(scope.docs, true, path);
+		assert.equal(scope.g15, false, path);
+		assert.equal(scope.full, false, path);
+		assert.equal(scope.paths, "scripts/docs", path);
+	}
+	const workflow = readFileSync(new URL("../workflows/ci.yml", import.meta.url), "utf8");
+	const docsJob = workflow.slice(workflow.indexOf("\n  docs:\n"));
+	assert.match(
+		docsJob,
+		/oxlint --deny-warnings --report-unused-disable-directives[^\n]* scripts\/docs\n/,
+	);
+	assert.match(docsJob, /oxfmt --check[^\n]* scripts\/docs\n/);
+});
+
+test("every oxlint run in CI and the root scripts fails on warnings", () => {
+	const workflow = readFileSync(new URL("../workflows/ci.yml", import.meta.url), "utf8");
+	const { scripts } = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url)));
+	const runs = [...workflow.split("\n"), ...Object.values(scripts)].filter((line) =>
+		/\boxlint --/.test(line),
+	);
+	assert.ok(runs.length >= 4, "expected the check, check:fix and both CI lint steps");
+	for (const run of runs) assert.match(run, /\boxlint (--fix )?--deny-warnings\b/, run);
+});
+
+test("SDK and example edits select only their language, while wire changes select all", () => {
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+	const manifests = {};
+	for (const [folder, config] of Object.entries(policy.components))
+		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
+	for (const language of ["python", "go", "rust"]) {
+		for (const path of [
+			`sdks/${language}/client.source`,
+			...(language === "rust"
+				? [
+						`sdks/rust/Cargo.toml`,
+						`sdks/rust/Cargo.lock`,
+						`examples/http/rust/Cargo.toml`,
+						`examples/http/rust/Cargo.lock`,
+						`examples/http/rust/src/main.rs`,
+					]
+				: [`examples/http/${language}/main.source`]),
+		]) {
+			const scope = select([path], policy, manifests);
+			assert.equal(scope[`sdk_${language}`], true, path);
+			for (const other of ["python", "go", "rust"])
+				if (other !== language) assert.equal(scope[`sdk_${other}`], false, path);
+			assert.equal(scope.g1, false, path);
+			assert.equal(scope.g15, false, path);
+			assert.equal(scope.docs, false, path);
+		}
+	}
+	for (const path of [
+		"src/authorizer.ts",
+		"packages/sharing/src/access.ts",
+		"packages/http/openapi.json",
+		"packages/server/src/handler.ts",
+		"sdks/tests/run.py",
+	]) {
+		const scope = select([path], policy, manifests);
+		assert.equal(scope.sdk_python, true, path);
+		assert.equal(scope.sdk_go, true, path);
+		assert.equal(scope.sdk_rust, true, path);
+	}
+	assert.equal(select(null, policy, manifests).sdk_python, true);
+	assert.equal(select(null, policy, manifests).sdk_go, true);
+	assert.equal(select(null, policy, manifests).sdk_rust, true);
+});
+test("a SQLite driver change also runs the PostgreSQL checks that load its sources", () => {
+	// packages/sharing-postgres/tests/cross-driver-named-queries.integration.test.ts loads the SQLite
+	// driver's sources at run time, so no manifest edge connects the two packages.
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+	const manifests = {};
+	for (const [folder, config] of Object.entries(policy.components))
+		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
+	const scope = select(["packages/sharing-sqlite/src/authorized-queries.ts"], policy, manifests);
+	assert.ok(scope.selected.includes("packages/sharing-sqlite"));
+	assert.ok(scope.selected.includes("packages/sharing-postgres"));
+	assert.equal(scope.g9, true);
+	assert.equal(scope.postgres, true);
+});
+
+test("the scalar boundary selects both consumers and their documentation", () => {
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+	const manifests = {};
+	for (const [folder, config] of Object.entries(policy.components))
+		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
+	for (const path of [
+		"packages/scalars-p1/src/number.ts",
+		"packages/scalars-p1/fixtures/p1-v1.json",
+	]) {
+		const scope = select([path], policy, manifests);
+		for (const directory of [
+			"packages/scalars-p1",
+			"packages/decision-service",
+			"packages/offline",
+			"scripts/docs",
+		])
+			assert.ok(scope.selected.includes(directory), `${path} selects ${directory}`);
+		assert.equal(scope.g15, true);
+		assert.equal(scope.docs, true);
+	}
+	for (const directory of ["packages/decision-service", "packages/offline"]) {
+		const scope = select([`${directory}/src/index.ts`], policy, manifests);
+		assert.ok(scope.selected.includes(directory));
+		assert.equal(scope.docs, true);
+		assert.equal(scope.g15, true);
+	}
+});
+
+test("spec edits stay docs-only while sharing-testkit tests select sharing-testkit", () => {
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+	const manifests = {};
+	for (const [folder, config] of Object.entries(policy.components))
+		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
+	for (const path of [
+		"docs/specs/access-page-consistency-2026-11-12.md",
+		"docs/decisions/relationship-semantics-2026-11.md",
+	]) {
+		const scope = select([path], policy, manifests);
+		assert.deepEqual(scope.selected, ["scripts/docs"], path);
+	}
+	const testkit = select(
+		["packages/sharing-testkit/tests/access-page-consistency.test.ts"],
+		policy,
+		manifests,
+	);
+	assert.ok(testkit.selected.includes("packages/sharing-testkit"));
+	assert.equal(testkit.g8, true);
+});
+
+test("decision-service image, probe and conformance corpus changes select the container check", () => {
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+	const manifests = {};
+	for (const [folder, config] of Object.entries(policy.components))
+		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
+	for (const path of [
+		"packages/decision-service/Dockerfile",
+		"packages/decision-service/Dockerfile.dockerignore",
+		"packages/decision-service/container/healthcheck.mjs",
+		"packages/decision-service/src/server/main.ts",
+		"packages/decision-service/tests/fixtures/container/decision-service.mjs",
+		"packages/scalars-p1/src/number.ts",
+		"sdks/conformance/decision-service-v1.json",
+		"src/authorizer.ts",
+	]) {
+		const scope = select([path], policy, manifests);
+		assert.equal(scope.decision_service, true, path);
+		assert.equal(scope.g15, true, path);
+	}
+	for (const path of [
+		"sdks/python/src/rolebook/decisions.py",
+		"docs/site/getting-started.mdx",
+		"packages/sharing-workos/src/index.ts",
+		"docs/MAINTAINING.md",
+	])
+		assert.equal(select([path], policy, manifests).decision_service, false, path);
+	assert.equal(select(null, policy, manifests).decision_service, true);
+
+	const workflow = readFileSync(new URL("../workflows/ci.yml", import.meta.url), "utf8");
+	assert.match(
+		workflow,
+		/\n {6}decision_service: \$\{\{ steps\.scope\.outputs\.decision_service \}\}\n/,
+	);
+	const job = workflow.slice(
+		workflow.indexOf("\n  decision-service-container:\n"),
+		workflow.indexOf("\n  verify:\n"),
+	);
+	assert.match(job, /\n {4}if: \$\{\{ needs\.affected\.outputs\.decision_service == 'true' \}\}\n/);
+	assert.match(job, /docker build [^\n]*-f packages\/decision-service\/Dockerfile/);
+	assert.match(job, /container-smoke\.sh "\$IMAGE"/);
+	assert.match(job, /\n {6}if: \$\{\{ always\(\) \}\}\n/);
+	const verify = workflow.slice(workflow.indexOf("\n  verify:\n"));
+	assert.match(verify, /\n {4}- decision-service-container\n/);
+});

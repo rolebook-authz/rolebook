@@ -1,0 +1,4 @@
+{
+	"title": "Core API",
+	"pages": ["hono", "express", "fastify", "authoring"]
+}

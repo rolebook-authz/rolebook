@@ -1,0 +1,687 @@
+{
+	"description": "Canonical sharing.explain wire cases, shared by the @rolebook/http, @rolebook/server, @rolebook/client and Python SDK tests. A case has a status and either body (a JSON value sent compact) or rawBody (exact text). expect.kind is result (the client returns expect.result) or error (an existing SDK exception: HTTP status and code; at status 200 with code UNEXPECTED_RESPONSE the Python SDK raises ProtocolError instead).",
+	"fixedBodies": {
+		"INVALID_REQUEST": {
+			"status": 400,
+			"text": "{\"error\":{\"code\":\"INVALID_REQUEST\",\"message\":\"Invalid request\"}}"
+		},
+		"NOT_FOUND_OR_DENIED": {
+			"status": 404,
+			"text": "{\"error\":{\"code\":\"NOT_FOUND_OR_DENIED\",\"message\":\"Not found or denied\"}}"
+		},
+		"RATE_LIMITED": {
+			"status": 429,
+			"text": "{\"error\":{\"code\":\"RATE_LIMITED\",\"message\":\"Rate limited\"}}"
+		},
+		"INSPECTION_UNAVAILABLE": {
+			"status": 503,
+			"text": "{\"error\":{\"code\":\"INSPECTION_UNAVAILABLE\",\"message\":\"Inspection unavailable\"}}"
+		}
+	},
+	"explained": {
+		"denied": {
+			"ok": true,
+			"code": "EXPLAINED",
+			"explanation": {
+				"schema": "rolebook-inspection",
+				"version": 1,
+				"inspectionId": "0123456789abcdef0123456789abcdef",
+				"mode": "current-state",
+				"evaluatedAt": 1735689600000,
+				"resource": { "type": "project", "id": "project_1" },
+				"target": { "type": "user", "id": "viewer" },
+				"action": "read",
+				"field": "metadata.title",
+				"sharingRevision": "7",
+				"policyVersion": "2026-11-01",
+				"policyDigest": "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0",
+				"redactionVersion": 1,
+				"capture": { "consistency": "captured-inputs" },
+				"decision": {
+					"allowed": false,
+					"code": "EXPLICIT_DENY",
+					"permission": "project:read",
+					"matched": {
+						"effect": "deny",
+						"role": "project_viewer",
+						"permission": "project:read",
+						"via": { "type": "team", "id": "design" }
+					},
+					"trace": [
+						{
+							"outcome": "matched",
+							"effect": "deny",
+							"role": "project_viewer",
+							"permission": "project:read",
+							"via": { "type": "team", "id": "design" },
+							"details": {
+								"ruleId": "project_viewer:1",
+								"reasonCode": "MATCHED",
+								"condition": {
+									"status": "evaluated",
+									"result": true,
+									"tree": {
+										"kind": "logical",
+										"path": "/where",
+										"operator": "all",
+										"result": true,
+										"children": [
+											{
+												"kind": "leaf",
+												"path": "/where/all/0",
+												"operator": "equals",
+												"fact": "resource.status",
+												"result": true,
+												"reasonCode": "SATISFIED"
+											},
+											{
+												"kind": "leaf",
+												"path": "/where/all/1",
+												"operator": "notEquals",
+												"fact": "resource.ownerId",
+												"operandFact": "subject.id",
+												"operandEvaluated": true,
+												"result": true,
+												"reasonCode": "SATISFIED"
+											}
+										],
+										"skippedChildren": 0,
+										"childrenTruncated": false
+									},
+									"truncated": false
+								}
+							}
+						},
+						{
+							"outcome": "not_matched",
+							"effect": "allow",
+							"role": "project_viewer",
+							"permission": "project:read",
+							"details": {
+								"ruleId": "project_viewer:0",
+								"reasonCode": "CONDITION_UNKNOWN_ALLOW",
+								"condition": {
+									"status": "evaluated",
+									"result": "unknown",
+									"tree": {
+										"kind": "leaf",
+										"path": "/where",
+										"operator": "exists",
+										"fact": "context.ip",
+										"result": "unknown",
+										"reasonCode": "MISSING_FACT"
+									},
+									"truncated": false
+								}
+							}
+						},
+						{
+							"outcome": "not_matched",
+							"effect": "allow",
+							"role": "project_editor",
+							"permission": "project:update",
+							"details": {
+								"ruleId": "project_editor:0",
+								"reasonCode": "PERMISSION_MISMATCH",
+								"condition": { "status": "not_evaluated", "reasonCode": "PERMISSION_MISMATCH" }
+							}
+						},
+						{
+							"outcome": "not_matched",
+							"effect": "allow",
+							"role": "project_owner",
+							"permission": "project:read",
+							"details": {
+								"ruleId": "project_owner:0",
+								"reasonCode": "CONDITION_FALSE",
+								"condition": {
+									"status": "evaluated",
+									"result": false,
+									"tree": {
+										"kind": "logical",
+										"path": "/where",
+										"operator": "any",
+										"result": false,
+										"children": [],
+										"skippedChildren": 2,
+										"childrenTruncated": true
+									},
+									"truncated": true
+								}
+							}
+						}
+					],
+					"traceTruncated": true,
+					"conditionTraceTruncated": true
+				}
+			}
+		},
+		"allowed": {
+			"ok": true,
+			"code": "EXPLAINED",
+			"explanation": {
+				"schema": "rolebook-inspection",
+				"version": 1,
+				"inspectionId": "fedcba9876543210fedcba9876543210",
+				"mode": "current-state",
+				"evaluatedAt": 0,
+				"resource": { "type": "project", "id": "project_1" },
+				"target": { "type": "user", "id": "owner" },
+				"action": "read",
+				"sharingRevision": "1",
+				"policyDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				"redactionVersion": 1,
+				"capture": { "consistency": "captured-inputs" },
+				"decision": {
+					"allowed": true,
+					"code": "ALLOWED",
+					"permission": "project:read",
+					"matched": { "effect": "allow", "role": "project_owner", "permission": "project:read" },
+					"trace": [
+						{
+							"outcome": "matched",
+							"effect": "allow",
+							"role": "project_owner",
+							"permission": "project:read",
+							"details": {
+								"ruleId": "project_owner:0",
+								"reasonCode": "MATCHED",
+								"condition": { "status": "absent" }
+							}
+						}
+					],
+					"traceTruncated": false,
+					"conditionTraceTruncated": false
+				}
+			}
+		},
+		"notGranted": {
+			"ok": true,
+			"code": "EXPLAINED",
+			"explanation": {
+				"schema": "rolebook-inspection",
+				"version": 1,
+				"inspectionId": "00000000000000000000000000000000",
+				"mode": "current-state",
+				"evaluatedAt": 9007199254740991,
+				"resource": { "type": "project", "id": "project_1" },
+				"target": { "type": "user", "id": "editor" },
+				"action": "manage_members",
+				"sharingRevision": "",
+				"policyDigest": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+				"redactionVersion": 1,
+				"capture": { "consistency": "captured-inputs" },
+				"decision": {
+					"allowed": false,
+					"code": "NOT_GRANTED",
+					"permission": "project:manage_members",
+					"trace": [],
+					"traceTruncated": false,
+					"conditionTraceTruncated": false
+				}
+			}
+		}
+	},
+	"deepCases": {
+		"description": "Deeply nested responses. Recipe, the same in every SDK test: take explained[sample], wrap leaf in N copies of logicalWrapper (each copy's children is the single node it wraps, innermost first), and put the result at treePath. coreMaximumLevels is Core's deepest condition (MAX.depth 16 in src/internal/input.ts: a root node at depth 0 and nodes down to depth 16, so 16 logical levels around a leaf), which is JSON depth coreMaximumJsonDepth and must be accepted. hostileLevels must be refused by the 64-level response nesting bound, and so must parserLevels nested arrays.",
+		"sample": "denied",
+		"treePath": ["explanation", "decision", "trace", 0, "details", "condition", "tree"],
+		"leaf": {
+			"kind": "leaf",
+			"path": "/where",
+			"operator": "equals",
+			"fact": "resource.status",
+			"result": true,
+			"reasonCode": "SATISFIED"
+		},
+		"logicalWrapper": {
+			"kind": "logical",
+			"path": "/where",
+			"operator": "not",
+			"result": false,
+			"children": [],
+			"skippedChildren": 0,
+			"childrenTruncated": false
+		},
+		"coreMaximumLevels": 16,
+		"coreMaximumJsonDepth": 40,
+		"hostileLevels": 200,
+		"parserLevels": 100000
+	},
+	"cases": [
+		{
+			"name": "explained explicit deny",
+			"status": 200,
+			"explained": "denied",
+			"expect": { "kind": "result", "explained": "denied" }
+		},
+		{
+			"name": "explained allow",
+			"status": 200,
+			"explained": "allowed",
+			"expect": { "kind": "result", "explained": "allowed" }
+		},
+		{
+			"name": "explained not granted",
+			"status": 200,
+			"explained": "notGranted",
+			"expect": { "kind": "result", "explained": "notGranted" }
+		},
+		{
+			"name": "invalid request",
+			"status": 400,
+			"rawBody": "{\"error\":{\"code\":\"INVALID_REQUEST\",\"message\":\"Invalid request\"}}",
+			"expect": { "kind": "result", "result": { "ok": false, "code": "INVALID_REQUEST" } }
+		},
+		{
+			"name": "not found or denied",
+			"status": 404,
+			"rawBody": "{\"error\":{\"code\":\"NOT_FOUND_OR_DENIED\",\"message\":\"Not found or denied\"}}",
+			"expect": { "kind": "result", "result": { "ok": false, "code": "NOT_FOUND_OR_DENIED" } }
+		},
+		{
+			"name": "rate limited",
+			"status": 429,
+			"rawBody": "{\"error\":{\"code\":\"RATE_LIMITED\",\"message\":\"Rate limited\"}}",
+			"expect": { "kind": "result", "result": { "ok": false, "code": "RATE_LIMITED" } }
+		},
+		{
+			"name": "inspection unavailable",
+			"status": 503,
+			"rawBody": "{\"error\":{\"code\":\"INSPECTION_UNAVAILABLE\",\"message\":\"Inspection unavailable\"}}",
+			"expect": { "kind": "result", "result": { "ok": false, "code": "INSPECTION_UNAVAILABLE" } }
+		},
+		{
+			"name": "fixed body with whitespace and reordered keys",
+			"status": 404,
+			"rawBody": " { \"error\" : { \"message\" : \"Not found or denied\", \"code\" : \"NOT_FOUND_OR_DENIED\" } } ",
+			"expect": { "kind": "result", "result": { "ok": false, "code": "NOT_FOUND_OR_DENIED" } }
+		},
+		{
+			"name": "transport 400 for malformed JSON",
+			"status": 400,
+			"body": {
+				"error": { "code": "INVALID_REQUEST", "message": "Request body is not valid JSON" }
+			},
+			"expect": { "kind": "error", "status": 400, "code": "INVALID_REQUEST" }
+		},
+		{
+			"name": "400 fixed body with issues",
+			"status": 400,
+			"body": {
+				"error": {
+					"code": "INVALID_REQUEST",
+					"message": "Invalid request",
+					"issues": [{ "path": "", "message": "must be a JSON object" }]
+				}
+			},
+			"expect": { "kind": "error", "status": 400, "code": "INVALID_REQUEST" }
+		},
+		{
+			"name": "unknown operation from an older server",
+			"status": 404,
+			"body": { "error": { "code": "UNKNOWN_OPERATION", "message": "Unknown operation" } },
+			"expect": { "kind": "error", "status": 404, "code": "UNKNOWN_OPERATION" }
+		},
+		{
+			"name": "404 with another message",
+			"status": 404,
+			"body": { "error": { "code": "NOT_FOUND_OR_DENIED", "message": "Target unavailable" } },
+			"expect": { "kind": "error", "status": 404, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "404 naming the hidden target code",
+			"status": 404,
+			"body": { "error": { "code": "TARGET_UNAVAILABLE", "message": "Not found or denied" } },
+			"expect": { "kind": "error", "status": 404, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "404 naming the hidden disabled code",
+			"status": 404,
+			"body": { "error": { "code": "INSPECTION_DISABLED", "message": "Not found or denied" } },
+			"expect": { "kind": "error", "status": 404, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "404 with the library failure shape",
+			"status": 404,
+			"body": { "ok": false, "code": "NOT_FOUND_OR_DENIED" },
+			"expect": { "kind": "error", "status": 404, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "404 fixed body with an extra key",
+			"status": 404,
+			"body": {
+				"error": { "code": "NOT_FOUND_OR_DENIED", "message": "Not found or denied", "cause": "x" }
+			},
+			"expect": { "kind": "error", "status": 404, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "404 fixed body with a duplicate key",
+			"status": 404,
+			"rawBody": "{\"error\":{\"code\":\"NOT_FOUND_OR_DENIED\",\"code\":\"NOT_FOUND_OR_DENIED\",\"message\":\"Not found or denied\"}}",
+			"expect": { "kind": "error", "status": 404, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "404 empty body",
+			"status": 404,
+			"rawBody": "",
+			"expect": { "kind": "error", "status": 404, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "400 carrying the 404 body",
+			"status": 400,
+			"body": { "error": { "code": "NOT_FOUND_OR_DENIED", "message": "Not found or denied" } },
+			"expect": { "kind": "error", "status": 400, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "503 carrying the 429 body",
+			"status": 503,
+			"body": { "error": { "code": "RATE_LIMITED", "message": "Rate limited" } },
+			"expect": { "kind": "error", "status": 503, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "418 carrying the 404 body",
+			"status": 418,
+			"body": { "error": { "code": "NOT_FOUND_OR_DENIED", "message": "Not found or denied" } },
+			"expect": { "kind": "error", "status": 418, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "429 carrying a transport error",
+			"status": 429,
+			"body": { "error": { "code": "INTERNAL", "message": "Internal error" } },
+			"expect": { "kind": "error", "status": 429, "code": "INTERNAL" }
+		},
+		{
+			"name": "503 from a proxy",
+			"status": 503,
+			"rawBody": "upstream unavailable",
+			"expect": { "kind": "error", "status": 503, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "unauthenticated",
+			"status": 401,
+			"body": {
+				"error": { "code": "UNAUTHENTICATED", "message": "No authenticated tenant context" }
+			},
+			"expect": { "kind": "error", "status": 401, "code": "UNAUTHENTICATED" }
+		},
+		{
+			"name": "cross-site refusal",
+			"status": 403,
+			"body": { "error": { "code": "CSRF", "message": "Cross-site request refused" } },
+			"expect": { "kind": "error", "status": 403, "code": "CSRF" }
+		},
+		{
+			"name": "method not allowed",
+			"status": 405,
+			"body": { "error": { "code": "METHOD_NOT_ALLOWED", "message": "Use POST" } },
+			"expect": { "kind": "error", "status": 405, "code": "METHOD_NOT_ALLOWED" }
+		},
+		{
+			"name": "body over 8 KiB",
+			"status": 413,
+			"body": {
+				"error": { "code": "PAYLOAD_TOO_LARGE", "message": "Request body exceeds 8192 bytes" }
+			},
+			"expect": { "kind": "error", "status": 413, "code": "PAYLOAD_TOO_LARGE" }
+		},
+		{
+			"name": "unsupported media type",
+			"status": 415,
+			"body": {
+				"error": {
+					"code": "UNSUPPORTED_MEDIA_TYPE",
+					"message": "Content-Type must be application/json"
+				}
+			},
+			"expect": { "kind": "error", "status": 415, "code": "UNSUPPORTED_MEDIA_TYPE" }
+		},
+		{
+			"name": "internal error",
+			"status": 500,
+			"body": { "error": { "code": "INTERNAL", "message": "Internal error" } },
+			"expect": { "kind": "error", "status": 500, "code": "INTERNAL" }
+		},
+		{
+			"name": "200 with a failure body",
+			"status": 200,
+			"body": { "ok": false, "code": "NOT_FOUND_OR_DENIED" },
+			"expect": { "kind": "error", "status": 200, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "200 with a hidden library code",
+			"status": 200,
+			"body": { "ok": false, "code": "TARGET_UNAVAILABLE" },
+			"expect": { "kind": "error", "status": 200, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "200 with an error envelope",
+			"status": 200,
+			"rawBody": "{\"error\":{\"code\":\"NOT_FOUND_OR_DENIED\",\"message\":\"Not found or denied\"}}",
+			"expect": { "kind": "error", "status": 200, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "200 without an explanation",
+			"status": 200,
+			"body": { "ok": true, "code": "EXPLAINED" },
+			"expect": { "kind": "error", "status": 200, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "200 with an unknown code",
+			"status": 200,
+			"explained": "allowed",
+			"patch": [{ "path": ["code"], "value": "EXPLAINED_V2" }],
+			"expect": { "kind": "error", "status": 200, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "200 with an extra top-level key",
+			"status": 200,
+			"explained": "allowed",
+			"patch": [{ "path": ["inspectionId"], "value": "fedcba9876543210fedcba9876543210" }],
+			"expect": { "kind": "error", "status": 200, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "200 with an extra envelope key",
+			"status": 200,
+			"explained": "allowed",
+			"patch": [{ "path": ["explanation", "context"], "value": { "tenantId": "tenant_a" } }],
+			"expect": { "kind": "error", "status": 200, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "200 with a where literal in a trace leaf",
+			"status": 200,
+			"explained": "denied",
+			"patch": [
+				{
+					"path": [
+						"explanation",
+						"decision",
+						"trace",
+						0,
+						"details",
+						"condition",
+						"tree",
+						"children",
+						0,
+						"value"
+					],
+					"value": "secret"
+				}
+			],
+			"expect": { "kind": "error", "status": 200, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "200 with a reason text in a trace entry",
+			"status": 200,
+			"explained": "allowed",
+			"patch": [
+				{ "path": ["explanation", "decision", "trace", 0, "reason"], "value": "Allowed by rule" }
+			],
+			"expect": { "kind": "error", "status": 200, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "200 allowed with a not granted code",
+			"status": 200,
+			"explained": "allowed",
+			"patch": [{ "path": ["explanation", "decision", "code"], "value": "NOT_GRANTED" }],
+			"expect": { "kind": "error", "status": 200, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "200 allowed matched by a deny",
+			"status": 200,
+			"explained": "allowed",
+			"patch": [{ "path": ["explanation", "decision", "matched", "effect"], "value": "deny" }],
+			"expect": { "kind": "error", "status": 200, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "200 not granted with a matched rule",
+			"status": 200,
+			"explained": "notGranted",
+			"patch": [
+				{
+					"path": ["explanation", "decision", "matched"],
+					"value": {
+						"effect": "allow",
+						"role": "project_owner",
+						"permission": "project:manage_members"
+					}
+				}
+			],
+			"expect": { "kind": "error", "status": 200, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "200 with an invalid core code",
+			"status": 200,
+			"explained": "notGranted",
+			"patch": [{ "path": ["explanation", "decision", "code"], "value": "INVALID_REQUEST" }],
+			"expect": { "kind": "error", "status": 200, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "200 with a short inspection ID",
+			"status": 200,
+			"explained": "allowed",
+			"patch": [{ "path": ["explanation", "inspectionId"], "value": "0123" }],
+			"expect": { "kind": "error", "status": 200, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "200 with a short policy digest",
+			"status": 200,
+			"explained": "allowed",
+			"patch": [{ "path": ["explanation", "policyDigest"], "value": "abc" }],
+			"expect": { "kind": "error", "status": 200, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "200 with a negative instant",
+			"status": 200,
+			"explained": "allowed",
+			"patch": [{ "path": ["explanation", "evaluatedAt"], "value": -1 }],
+			"expect": { "kind": "error", "status": 200, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "200 with a fractional instant",
+			"status": 200,
+			"explained": "allowed",
+			"patch": [{ "path": ["explanation", "evaluatedAt"], "value": 1.5 }],
+			"expect": { "kind": "error", "status": 200, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "200 with an unsafe instant",
+			"status": 200,
+			"explained": "allowed",
+			"patch": [{ "path": ["explanation", "evaluatedAt"], "value": 9007199254740992 }],
+			"expect": { "kind": "error", "status": 200, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "200 with a string instant",
+			"status": 200,
+			"explained": "allowed",
+			"patch": [{ "path": ["explanation", "evaluatedAt"], "value": "1735689600000" }],
+			"expect": { "kind": "error", "status": 200, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "200 with another envelope version",
+			"status": 200,
+			"explained": "allowed",
+			"patch": [{ "path": ["explanation", "version"], "value": 2 }],
+			"expect": { "kind": "error", "status": 200, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "200 with a transactional capture label",
+			"status": 200,
+			"explained": "allowed",
+			"patch": [{ "path": ["explanation", "capture", "consistency"], "value": "transactional" }],
+			"expect": { "kind": "error", "status": 200, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "200 with a null optional field",
+			"status": 200,
+			"explained": "allowed",
+			"patch": [{ "path": ["explanation", "field"], "value": null }],
+			"expect": { "kind": "error", "status": 200, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "200 with an unknown condition result",
+			"status": 200,
+			"explained": "denied",
+			"patch": [
+				{
+					"path": ["explanation", "decision", "trace", 1, "details", "condition", "result"],
+					"value": "maybe"
+				}
+			],
+			"expect": { "kind": "error", "status": 200, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "200 with negative skipped children",
+			"status": 200,
+			"explained": "denied",
+			"patch": [
+				{
+					"path": [
+						"explanation",
+						"decision",
+						"trace",
+						3,
+						"details",
+						"condition",
+						"tree",
+						"skippedChildren"
+					],
+					"value": -1
+				}
+			],
+			"expect": { "kind": "error", "status": 200, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "200 with a malformed target",
+			"status": 200,
+			"explained": "allowed",
+			"patch": [{ "path": ["explanation", "target"], "value": { "type": "user", "id": "" } }],
+			"expect": { "kind": "error", "status": 200, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "200 with a duplicate key",
+			"status": 200,
+			"rawBody": "{\"ok\":false,\"ok\":true,\"code\":\"EXPLAINED\"}",
+			"expect": { "kind": "error", "status": 200, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "200 with trailing data",
+			"status": 200,
+			"rawBody": "{\"ok\":false,\"code\":\"RATE_LIMITED\"} {}",
+			"expect": { "kind": "error", "status": 200, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "200 with a lone surrogate",
+			"status": 200,
+			"rawBody": "{\"ok\":true,\"code\":\"EXPLAINED\",\"explanation\":\"\\ud800\"}",
+			"expect": { "kind": "error", "status": 200, "code": "UNEXPECTED_RESPONSE" }
+		},
+		{
+			"name": "200 HTML page",
+			"status": 200,
+			"rawBody": "<html>login</html>",
+			"expect": { "kind": "error", "status": 200, "code": "UNEXPECTED_RESPONSE" }
+		}
+	]
+}

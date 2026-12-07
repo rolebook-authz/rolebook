@@ -1,0 +1,28 @@
+name: Publish SDKs
+'on':
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Full 40-character source SHA already merged into qa
+        type: string
+        required: true
+      version:
+        description: SDK version matching Python and Rust manifests (0.x.y)
+        type: string
+        required: true
+        default: '0.1.0'
+      publish:
+        description: Create GitHub release and tags (false only builds artifacts)
+        type: boolean
+        default: false
+permissions: {}
+jobs:
+  release:
+    permissions:
+      contents: write
+    # A local reference runs the release logic from the dispatched commit, not from a moving branch.
+    uses: ./.github/workflows/sdk-release.yml
+    with:
+      commit: ${{ inputs.commit }}
+      version: ${{ inputs.version }}
+      publish: ${{ inputs.publish }}

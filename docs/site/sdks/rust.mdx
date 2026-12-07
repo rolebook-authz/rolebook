@@ -1,0 +1,166 @@
+---
+title: Rust SDK
+description: Call the Sharing HTTP API and the decision service from async Rust with closed result and error enums.
+---
+
+The Rust SDK is the crate `rolebook`. It is an async client built on `reqwest` (with rustls) and needs
+Rust 1.96 or later and a Tokio runtime you own. It is a client: authorization stays on your server, in
+`@rolebook/core`.
+
+## Install
+
+Add the tagged SDK release from GitHub to your `Cargo.toml` alongside Tokio:
+
+```toml
+[dependencies]
+rolebook = { git = "https://github.com/rolebook-authz/rolebook.git", tag = "sdks/rust/v0.1.0" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+```
+
+Keep the SDK version aligned with your Rolebook server version, upgrade them together, and commit
+your `Cargo.lock`.
+
+The client creates no runtime. Your Tokio runtime must enable its I/O and time drivers, as the standard
+`#[tokio::main]` setup does.
+
+## Create a Sharing client
+
+Point the client at the base URL where you mounted the [Sharing HTTP API](/docs/http-api/server), and
+pass the caller's credential. Build it once; it is `Send + Sync` and cheap to clone.
+
+```rust
+use rolebook::{Client, HeaderMap, HeaderValue};
+
+let mut headers = HeaderMap::new();
+let mut credential = HeaderValue::from_str(&format!("Bearer {token}"))?;
+credential.set_sensitive(true);
+headers.insert("authorization", credential);
+
+let sharing = Client::builder("https://app.example.com/api/sharing")
+    .headers(headers)
+    .build()?;
+```
+
+The SDK sends no actor and no tenant. Your server's `getContext` verifies the credential and derives
+both. `header_provider` resolves headers once per operation instead of static `headers`. Use the final
+HTTPS URL: redirects are refused.
+
+| Builder method | Default | Purpose |
+| --- | --- | --- |
+| `.timeout(Duration)` | 10 seconds | Per attempt, including reading the response. |
+| `.max_attempts(n)` | 1 | Set 2 to 5 to retry transport errors and HTTP 500, 502, 503, and 504 with backoff. |
+| `.max_response_bytes(n)` | 4 MiB | At most 64 MiB, enforced as chunks arrive. |
+| `.http_client(client)` | private | Share one `reqwest::Client` across callers. Build it with redirects and retries off. |
+
+To bound a whole operation, including retries, wrap its future in `tokio::time::timeout`. Dropping the
+future stops local work, but it never rolls back a mutation the server may already have committed.
+
+## Make your first check
+
+```rust
+use rolebook::ResourceRef;
+
+let project = ResourceRef::new("project", "project_1");
+let decision = sharing.authorize(&project, "read").await?;
+if !decision.is_allowed() {
+    return Err("not found".into()); // Decision::Denied(NotFoundOrDenied | Forbidden)
+}
+// Perform the protected operation.
+```
+
+`permissions`, `describe_access`, `list_accessible`, `audit_history`, and `explain` return their own
+closed enums in the same way. Mutations go through `execute` or the helpers (`grant_role`,
+`change_role`, `revoke_member`, `transfer_ownership`, `issue_invitation`, `accept_invitation`,
+`revoke_invitation`), each taking a `MutationInput` with an idempotency key you save once per user
+intent:
+
+```rust
+use rolebook::{MutationInput, ResourceRef};
+
+let input = MutationInput {
+    resource: ResourceRef::new("project", "project_1"),
+    idempotency_key: saved_key,
+};
+let result = sharing
+    .grant_role(input, ResourceRef::new("user", "alice"), "viewer", None)
+    .await?;
+if !result.is_ok() {
+    eprintln!("refused: {}", result.code());
+}
+```
+
+## Denial or unavailability
+
+A denial is an answer. Unavailability means there is no answer. Handle them separately, and refuse the
+operation in both cases.
+
+| You get | Meaning | What to do |
+| --- | --- | --- |
+| `Ok(Decision::Denied(code))`, `MutationResult::Refused(code)` | HTTP 200 domain refusal | Refuse, and show it as "not found" or "no access". |
+| `Error::HierarchyUnavailable`, `Error::AccessListingUnavailable` | HTTP 503 with an allowlisted `reason`. Nothing was decided, listed, or applied. | Refuse, and report it as an availability problem. |
+| `Error::Http { status, code, .. }` | A non-200 response with a closed code | Refuse. Fix the request or credential for a 4xx. |
+| `Error::Transport(_)` | No complete response arrived | Refuse. A mutation may have committed: resend the same command and key. |
+| `Error::Protocol(_)` | The response did not match the contract | Refuse. A mutation may have committed. Upgrade the crate if the server is newer. |
+| `Error::Configuration(_)` | Invalid configuration or local input. Nothing was sent. | Fix the input. |
+
+`Error` is `#[non_exhaustive]`, so a match ends with a catch-all arm:
+
+```rust
+use rolebook::Error;
+
+match sharing.authorize(&project, "read").await {
+    Ok(decision) if decision.is_allowed() => { /* permitted */ }
+    Ok(_) => { /* denied: answer 404 */ }
+    Err(Error::HierarchyUnavailable { reason, .. }) => {
+        // 503: report as unavailable, not as a denial.
+        let _ = reason;
+    }
+    Err(Error::Transport(_) | Error::Protocol(_)) => {
+        // No proof of an outcome. For a mutation, replay the saved command and key.
+    }
+    Err(Error::Http { status, code, .. }) => {
+        eprintln!("sharing HTTP {status} {}", code.as_str());
+    }
+    Err(_) => { /* refuse */ }
+}
+```
+
+`Display` and `Debug` omit response bodies and server messages.
+
+## Call the decision service
+
+`DecisionClient` sends plain Core checks to the [decision service](/docs/decision-service) with a
+service credential. `enforce()` returns `Ok(())` only for `DecisionOutcome::Allowed`.
+
+```rust
+use rolebook::{CheckRequest, DecisionClient, DecisionOutcome, ResourceRef};
+
+let decisions = DecisionClient::builder("https://decisions.example.com")
+    .bearer_token(service_token)
+    .build()?;
+let check = CheckRequest::new(
+    ResourceRef::new("user", "alice"),
+    ResourceRef::new("project", "p1"),
+    "read",
+);
+let outcome = decisions.check("acme", &check).await?; // Err only for invalid local input
+match &outcome {
+    DecisionOutcome::Allowed(_) => {}
+    DecisionOutcome::Denied(denied) => eprintln!("denied: {}", denied.code.as_str()),
+    DecisionOutcome::NoDecision(none) => eprintln!("no decision: {}", none.error.as_str()),
+    DecisionOutcome::Unavailable(_) => eprintln!("unavailable"),
+}
+outcome.enforce()?;
+```
+
+`NoDecision` and `Unavailable` are never a deny and never an allow: treat them as a refusal to proceed
+and report them as an availability problem. Each call makes one attempt with a two-second default
+timeout. `check_batch` sends 1 to 100 checks and returns a `BatchOutcome` with `enforce_item(id)` and
+`enforce_all()`.
+
+## Next
+
+- [Sharing HTTP API](/docs/http-api): every operation, result code, and error.
+- [Decision clients](/docs/decision-service-deployment#decision-clients): the shared decision contract.
+- The runnable example in a checkout:
+  `cargo run --locked --manifest-path sdks/rust/Cargo.toml --example sharing -- check`.

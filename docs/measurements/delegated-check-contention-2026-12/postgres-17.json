@@ -1,0 +1,83 @@
+{
+	"backend": "postgres",
+	"cpu": "Apple M1 Max",
+	"logical": 10,
+	"ram": 34359738368,
+	"os": "27.2.0",
+	"arch": "arm64",
+	"bun": "1.4.3",
+	"loadStart": [14.51416015625, 11.63818359375, 11.33935546875],
+	"runs": [
+		{
+			"readers": 1,
+			"seconds": 0.2955225,
+			"checks": {
+				"count": 100,
+				"retries": 3,
+				"retriedOperations": 3,
+				"latencyMs": [2.1218749999999886, 4.027708000000075, 9.236708000000021],
+				"admissionP95Ms": 1.2702919999999267
+			},
+			"writers": {
+				"count": 25,
+				"retries": 0,
+				"retriedOperations": 0,
+				"latencyMs": [3.5221670000000245, 5.072207999999989, 6.321416999999997],
+				"admissionP95Ms": 0.7645840000000135
+			},
+			"checksPerSecond": 338.38371020819056,
+			"refused": 2,
+			"lockSamples": 105,
+			"blockedSamples": 5,
+			"maxObservedLockAgeMs": 0.421
+		},
+		{
+			"readers": 4,
+			"seconds": 0.3943710000000001,
+			"checks": {
+				"count": 400,
+				"retries": 2,
+				"retriedOperations": 2,
+				"latencyMs": [2.796208999999976, 5.97158300000001, 10.78533399999992],
+				"admissionP95Ms": 1.0695000000000618
+			},
+			"writers": {
+				"count": 25,
+				"retries": 0,
+				"retriedOperations": 0,
+				"latencyMs": [4.449958000000038, 7.741166000000021, 8.914833999999985],
+				"admissionP95Ms": 1.3314589999999953
+			},
+			"checksPerSecond": 1014.2733618851282,
+			"refused": 1,
+			"lockSamples": 133,
+			"blockedSamples": 12,
+			"maxObservedLockAgeMs": 1.222
+		},
+		{
+			"readers": 12,
+			"seconds": 0.9678365419999996,
+			"checks": {
+				"count": 1200,
+				"retries": 68,
+				"retriedOperations": 68,
+				"latencyMs": [5.9190830000000005, 11.349917000000005, 15.080165999999963],
+				"admissionP95Ms": 5.835915999999997
+			},
+			"writers": {
+				"count": 25,
+				"retries": 0,
+				"retriedOperations": 0,
+				"latencyMs": [6.983625000000075, 11.227499999999964, 11.99045799999999],
+				"admissionP95Ms": 2.6855000000000473
+			},
+			"checksPerSecond": 1239.8787893668934,
+			"refused": 51,
+			"lockSamples": 237,
+			"blockedSamples": 10,
+			"maxObservedLockAgeMs": 1.533
+		}
+	],
+	"version": "17.12 (Homebrew)",
+	"loadEnd": [14.552734375, 11.69384765625, 11.3603515625]
+}

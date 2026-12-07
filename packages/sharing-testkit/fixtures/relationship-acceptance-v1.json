@@ -1,0 +1,2252 @@
+{
+	"suite": "relationship-acceptance",
+	"version": 1,
+	"contract": "N71-D/2026-11-12",
+	"policies": {
+		"flat-org": {
+			"version": "a71-flat-org",
+			"resources": {
+				"organization": { "actions": ["read"] },
+				"workspace": { "parent": "organization", "actions": ["read"] },
+				"folder": { "parent": "workspace", "actions": ["read", "manage_members"] },
+				"document": { "parent": "folder", "actions": ["read", "update", "manage_members"] }
+			},
+			"roles": {
+				"document_viewer": {
+					"scope": "document",
+					"rules": [{ "effect": "allow", "permission": "document:read" }]
+				},
+				"document_editor": {
+					"scope": "document",
+					"rules": [
+						{ "effect": "allow", "permission": "document:read" },
+						{ "effect": "allow", "permission": "document:update" }
+					]
+				},
+				"document_owner": {
+					"scope": "document",
+					"rules": [{ "effect": "allow", "permission": "document:*" }]
+				},
+				"document_read_blocked": {
+					"scope": "document",
+					"rules": [{ "effect": "deny", "permission": "document:read" }]
+				},
+				"document_members_blocked": {
+					"scope": "document",
+					"rules": [{ "effect": "deny", "permission": "document:manage_members" }]
+				},
+				"folder_viewer": {
+					"scope": "folder",
+					"rules": [
+						{ "effect": "allow", "permission": "folder:read" },
+						{ "effect": "allow", "permission": "document:read" }
+					]
+				},
+				"folder_editor": {
+					"scope": "folder",
+					"rules": [
+						{ "effect": "allow", "permission": "document:read" },
+						{ "effect": "allow", "permission": "document:update" }
+					]
+				},
+				"folder_manager": {
+					"scope": "folder",
+					"rules": [
+						{ "effect": "allow", "permission": "folder:read" },
+						{ "effect": "allow", "permission": "folder:manage_members" },
+						{ "effect": "allow", "permission": "document:read" },
+						{ "effect": "allow", "permission": "document:manage_members" }
+					]
+				},
+				"folder_update_blocked": {
+					"scope": "folder",
+					"rules": [{ "effect": "deny", "permission": "document:update" }]
+				},
+				"folder_members_blocked": {
+					"scope": "folder",
+					"rules": [{ "effect": "deny", "permission": "document:manage_members" }]
+				},
+				"folder_title_editor": {
+					"scope": "folder",
+					"rules": [
+						{
+							"effect": "allow",
+							"permission": "document:update",
+							"fields": ["title", "metadata.*"]
+						}
+					]
+				},
+				"folder_secret_hidden": {
+					"scope": "folder",
+					"rules": [
+						{ "effect": "deny", "permission": "document:read", "fields": ["metadata.secret"] }
+					]
+				},
+				"folder_any_secret_hidden": {
+					"scope": "folder",
+					"rules": [{ "effect": "deny", "permission": "document:read", "fields": ["**.secret"] }]
+				},
+				"workspace_viewer": {
+					"scope": "workspace",
+					"rules": [{ "effect": "allow", "permission": "document:read" }]
+				},
+				"organization_viewer": {
+					"scope": "organization",
+					"rules": [{ "effect": "allow", "permission": "document:read" }]
+				}
+			}
+		},
+		"nested-folders": { "sameAs": "flat-org", "recursive": ["folder"] },
+		"folder-forest": {
+			"version": "a71-folder-forest",
+			"resources": {
+				"folder": { "actions": ["read"], "recursive": true },
+				"document": { "parent": "folder", "actions": ["read"] }
+			},
+			"roles": {
+				"folder_viewer": {
+					"scope": "folder",
+					"rules": [
+						{ "effect": "allow", "permission": "folder:read" },
+						{ "effect": "allow", "permission": "document:read" }
+					]
+				}
+			}
+		},
+		"sharing-flat": {
+			"version": "a71-sharing-flat",
+			"resources": {
+				"workspace": { "actions": ["read"] },
+				"document": {
+					"parent": "workspace",
+					"actions": [
+						"read",
+						"update",
+						"manage_members",
+						"manage_invitations",
+						"transfer_ownership"
+					]
+				}
+			},
+			"roles": {
+				"document_owner": {
+					"scope": "document",
+					"rules": [{ "effect": "allow", "permission": "document:*" }]
+				},
+				"document_viewer": {
+					"scope": "document",
+					"rules": [{ "effect": "allow", "permission": "document:read" }]
+				},
+				"document_editor": {
+					"scope": "document",
+					"rules": [
+						{ "effect": "allow", "permission": "document:read" },
+						{ "effect": "allow", "permission": "document:update" }
+					]
+				},
+				"document_manager": {
+					"scope": "document",
+					"rules": [
+						{ "effect": "allow", "permission": "document:read" },
+						{ "effect": "allow", "permission": "document:manage_members" },
+						{ "effect": "allow", "permission": "document:manage_invitations" }
+					]
+				},
+				"document_update_blocked": {
+					"scope": "document",
+					"rules": [{ "effect": "deny", "permission": "document:update" }]
+				},
+				"document_frozen": {
+					"scope": "document",
+					"rules": [
+						{ "effect": "deny", "permission": "document:update" },
+						{ "effect": "deny", "permission": "document:manage_members" },
+						{ "effect": "deny", "permission": "document:transfer_ownership" }
+					]
+				},
+				"workspace_lockdown": {
+					"scope": "workspace",
+					"rules": [{ "effect": "deny", "permission": "document:manage_members" }]
+				}
+			}
+		}
+	},
+	"sharingLab": {
+		"tenant": "w1",
+		"tenantScope": "workspace:w1",
+		"policy": "sharing-flat",
+		"resource": "document:d1",
+		"ancestors": ["workspace:w1"],
+		"owner": "user:owner",
+		"ownershipRole": "document_owner",
+		"memberRoles": {
+			"viewer": "document_viewer",
+			"editor": "document_editor",
+			"manager": "document_manager",
+			"update_blocked": "document_update_blocked",
+			"frozen": "document_frozen"
+		},
+		"actions": { "read": "document:read", "update": "document:update" },
+		"management": {
+			"members": "document:manage_members",
+			"invitations": "document:manage_invitations",
+			"ownership": "document:transfer_ownership"
+		}
+	},
+	"cases": [
+		{
+			"id": "a71-grammar-recursive-true-with-parent",
+			"kind": "policy",
+			"requires": ["core.recursive-ancestry/1"],
+			"derivation": "Contract 2.1: a type may carry recursive: true beside a parent of another type. Today's Core refuses the unknown key, so this is pending.",
+			"policy": {
+				"resources": {
+					"workspace": { "actions": ["read"] },
+					"folder": { "parent": "workspace", "actions": ["read"], "recursive": true }
+				},
+				"roles": {
+					"folder_viewer": {
+						"scope": "folder",
+						"rules": [{ "effect": "allow", "permission": "folder:read" }]
+					}
+				}
+			},
+			"expected": { "outcome": "accepted" }
+		},
+		{
+			"id": "a71-grammar-recursive-root-type",
+			"kind": "policy",
+			"requires": ["core.recursive-ancestry/1"],
+			"derivation": "Contract 2.1: a recursive type may have no parent; its chains then end at any resource of that type (a folder forest).",
+			"policy": {
+				"resources": {
+					"folder": { "actions": ["read"], "recursive": true },
+					"document": { "parent": "folder", "actions": ["read"] }
+				},
+				"roles": {
+					"folder_viewer": {
+						"scope": "folder",
+						"rules": [{ "effect": "allow", "permission": "document:read" }]
+					}
+				}
+			},
+			"expected": { "outcome": "accepted" }
+		},
+		{
+			"id": "a71-grammar-recursive-false-refused",
+			"kind": "policy",
+			"requires": ["core.recursive-ancestry/1"],
+			"derivation": "Contract 2.1: the flag has one canonical spelling. recursive: false is refused rather than read as absent. Today's Core also refuses it, but only because the key is unknown, so that is not evidence for this rule.",
+			"policy": {
+				"resources": {
+					"workspace": { "actions": ["read"] },
+					"folder": { "parent": "workspace", "actions": ["read"], "recursive": false }
+				},
+				"roles": {
+					"folder_viewer": {
+						"scope": "folder",
+						"rules": [{ "effect": "allow", "permission": "folder:read" }]
+					}
+				}
+			},
+			"expected": {
+				"outcome": "refused",
+				"code": "MALFORMED_RESOURCE",
+				"message": "resource definition is malformed"
+			}
+		},
+		{
+			"id": "a71-grammar-recursive-string-refused",
+			"kind": "policy",
+			"requires": ["core.recursive-ancestry/1"],
+			"derivation": "Contract 2.1: only the boolean literal true is valid; the string \"true\" is refused.",
+			"policy": {
+				"resources": {
+					"workspace": { "actions": ["read"] },
+					"folder": { "parent": "workspace", "actions": ["read"], "recursive": "true" }
+				},
+				"roles": {
+					"folder_viewer": {
+						"scope": "folder",
+						"rules": [{ "effect": "allow", "permission": "folder:read" }]
+					}
+				}
+			},
+			"expected": {
+				"outcome": "refused",
+				"code": "MALFORMED_RESOURCE",
+				"message": "resource definition is malformed"
+			}
+		},
+		{
+			"id": "a71-grammar-repeat-self-refused",
+			"kind": "policy",
+			"requires": [],
+			"derivation": "Contract 2.1 selects recursive: true and rejects the alternative spelling repeat: \"self\". The key is unknown to Core today and stays unknown under the extension, so this refusal is real evidence now.",
+			"policy": {
+				"resources": {
+					"workspace": { "actions": ["read"] },
+					"folder": { "parent": "workspace", "actions": ["read"], "repeat": "self" }
+				},
+				"roles": {
+					"folder_viewer": {
+						"scope": "folder",
+						"rules": [{ "effect": "allow", "permission": "folder:read" }]
+					}
+				}
+			},
+			"expected": {
+				"outcome": "refused",
+				"code": "MALFORMED_RESOURCE",
+				"message": "resource definition is malformed"
+			}
+		},
+		{
+			"id": "a71-grammar-self-parent-refused",
+			"kind": "policy",
+			"requires": [],
+			"derivation": "Contract 2.1: parent stays another type or absent. folder.parent = folder is a type cycle today and remains one; recursion is never spelled through parent.",
+			"policy": {
+				"resources": { "folder": { "parent": "folder", "actions": ["read"] } },
+				"roles": {
+					"folder_viewer": {
+						"scope": "folder",
+						"rules": [{ "effect": "allow", "permission": "folder:read" }]
+					}
+				}
+			},
+			"expected": {
+				"outcome": "refused",
+				"code": "MALFORMED_RESOURCE",
+				"message": "resource parents contain a cycle"
+			}
+		},
+		{
+			"id": "a71-grammar-self-parent-with-flag-refused",
+			"kind": "policy",
+			"requires": ["core.recursive-ancestry/1"],
+			"derivation": "Contract 2.1: the flag does not legalize a self parent. The definition is well formed, and the distinct-type parent graph is then found cyclic.",
+			"policy": {
+				"resources": { "folder": { "parent": "folder", "actions": ["read"], "recursive": true } },
+				"roles": {
+					"folder_viewer": {
+						"scope": "folder",
+						"rules": [{ "effect": "allow", "permission": "folder:read" }]
+					}
+				}
+			},
+			"expected": {
+				"outcome": "refused",
+				"code": "MALFORMED_RESOURCE",
+				"message": "resource parents contain a cycle"
+			}
+		},
+		{
+			"id": "a71-grammar-two-type-cycle-refused",
+			"kind": "policy",
+			"requires": [],
+			"derivation": "Contract 2.1: the parent graph over distinct types stays acyclic, exactly as today.",
+			"policy": {
+				"resources": {
+					"alpha": { "parent": "beta", "actions": ["read"] },
+					"beta": { "parent": "alpha", "actions": ["read"] }
+				},
+				"roles": {
+					"alpha_viewer": {
+						"scope": "alpha",
+						"rules": [{ "effect": "allow", "permission": "alpha:read" }]
+					}
+				}
+			},
+			"expected": {
+				"outcome": "refused",
+				"code": "MALFORMED_RESOURCE",
+				"message": "resource parents contain a cycle"
+			}
+		},
+		{
+			"id": "a71-chain-flat-complete",
+			"kind": "chain",
+			"requires": [],
+			"derivation": "Contract 2.2 restricted to a policy without the flag is today's rule: each entry is the declared parent type and the chain ends at a root type.",
+			"policy": "flat-org",
+			"resource": "document:d1",
+			"ancestors": ["folder:f1", "workspace:w1", "organization:o1"],
+			"expected": { "outcome": "valid" }
+		},
+		{
+			"id": "a71-chain-flat-same-type-nesting-refused",
+			"kind": "chain",
+			"requires": [],
+			"research": "q3-same-type-folder-nesting",
+			"derivation": "Contract 2.2: without recursive: true on folder a second folder is not the declared parent type. Nesting is never inferred; the research case stays unsupported.",
+			"policy": "flat-org",
+			"resource": "document:d1",
+			"ancestors": ["folder:f2", "folder:f1", "workspace:w1", "organization:o1"],
+			"expected": {
+				"outcome": "refused",
+				"code": "RESOURCE_MISMATCH",
+				"reason": "The resource or its ancestry is malformed (ancestor 1 is not the declared parent type)."
+			}
+		},
+		{
+			"id": "a71-chain-flat-stops-before-root",
+			"kind": "chain",
+			"requires": [],
+			"research": "q3-chain-ends-at-non-root-folder",
+			"derivation": "Contract 2.2 step 4: a chain whose last entry is of a type that declares a parent is incomplete and is refused, not read as a shorter hierarchy.",
+			"policy": "flat-org",
+			"resource": "document:d1",
+			"ancestors": ["folder:f1"],
+			"expected": {
+				"outcome": "refused",
+				"code": "RESOURCE_MISMATCH",
+				"reason": "The resource or its ancestry is malformed (its ancestry stops before the root)."
+			}
+		},
+		{
+			"id": "a71-chain-flat-parentless-document",
+			"kind": "chain",
+			"requires": [],
+			"research": "q3-parentless-document",
+			"derivation": "Contract 2.2 step 4 with no entries: the resource's own type declares a parent, so an empty chain stops before the root.",
+			"policy": "flat-org",
+			"resource": "document:d1",
+			"ancestors": [],
+			"expected": {
+				"outcome": "refused",
+				"code": "RESOURCE_MISMATCH",
+				"reason": "The resource or its ancestry is malformed (its ancestry stops before the root)."
+			}
+		},
+		{
+			"id": "a71-chain-flat-undeclared-ancestor-type",
+			"kind": "chain",
+			"requires": [],
+			"derivation": "Contract 2.2 step 3: an ancestor of a type the policy does not declare is neither the declared parent type nor a same-type hop.",
+			"policy": "flat-org",
+			"resource": "document:d1",
+			"ancestors": ["folder:f1", "vault:v1", "organization:o1"],
+			"expected": {
+				"outcome": "refused",
+				"code": "RESOURCE_MISMATCH",
+				"reason": "The resource or its ancestry is malformed (ancestor 1 is not the declared parent type)."
+			}
+		},
+		{
+			"id": "a71-chain-flat-undeclared-target-type",
+			"kind": "chain",
+			"requires": [],
+			"derivation": "Contract 2.2 step 1: no permission exists for a resource of an undeclared type, so the request is refused before its chain is read.",
+			"policy": "flat-org",
+			"resource": "vault:v1",
+			"ancestors": ["workspace:w1", "organization:o1"],
+			"expected": {
+				"outcome": "refused",
+				"code": "INVALID_REQUEST",
+				"reason": "The requested permission is not declared by this policy."
+			}
+		},
+		{
+			"id": "a71-chain-flat-self-as-ancestor",
+			"kind": "chain",
+			"requires": [],
+			"derivation": "Contract 2.4 compatibility: in a policy without the flag the type test always fails before the repeat test can be reached, so a self cycle is refused with today's wording.",
+			"policy": "flat-org",
+			"resource": "folder:f1",
+			"ancestors": ["folder:f1", "workspace:w1", "organization:o1"],
+			"expected": {
+				"outcome": "refused",
+				"code": "RESOURCE_MISMATCH",
+				"reason": "The resource or its ancestry is malformed (ancestor 0 is not the declared parent type)."
+			}
+		},
+		{
+			"id": "a71-chain-flat-17-ancestors",
+			"kind": "chain",
+			"requires": [],
+			"derivation": "Contract 2.2 step 2: seventeen entries are refused by count before any entry's type is read, so the cap outranks the unsupported shape.",
+			"policy": "flat-org",
+			"resource": "document:d1",
+			"ancestors": [
+				"folder:f15",
+				"folder:f14",
+				"folder:f13",
+				"folder:f12",
+				"folder:f11",
+				"folder:f10",
+				"folder:f9",
+				"folder:f8",
+				"folder:f7",
+				"folder:f6",
+				"folder:f5",
+				"folder:f4",
+				"folder:f3",
+				"folder:f2",
+				"folder:f1",
+				"workspace:w1",
+				"organization:o1"
+			],
+			"expected": {
+				"outcome": "refused",
+				"code": "RESOURCE_MISMATCH",
+				"reason": "The resource or its ancestry is malformed (its ancestors are malformed)."
+			}
+		},
+		{
+			"id": "a71-chain-nested-one-folder",
+			"kind": "chain",
+			"requires": ["core.recursive-ancestry/1"],
+			"derivation": "Contract 2.2: a chain that never uses a same-type hop is valid in a recursive policy exactly as in the flat one.",
+			"policy": "nested-folders",
+			"resource": "document:d1",
+			"ancestors": ["folder:f1", "workspace:w1", "organization:o1"],
+			"expected": { "outcome": "valid" }
+		},
+		{
+			"id": "a71-chain-nested-two-folders",
+			"kind": "chain",
+			"requires": ["core.recursive-ancestry/1"],
+			"derivation": "Contract 2.2 step 3: folder:f1 is of the same type as the level below it and folder is recursive, so the chain stays; workspace then advances.",
+			"policy": "nested-folders",
+			"resource": "document:d1",
+			"ancestors": ["folder:f2", "folder:f1", "workspace:w1", "organization:o1"],
+			"expected": { "outcome": "valid" }
+		},
+		{
+			"id": "a71-chain-nested-folder-target",
+			"kind": "chain",
+			"requires": ["core.recursive-ancestry/1"],
+			"derivation": "Contract 2.2: a folder is itself a checked resource; its first ancestor may be another folder.",
+			"policy": "nested-folders",
+			"resource": "folder:f3",
+			"ancestors": ["folder:f2", "folder:f1", "workspace:w1", "organization:o1"],
+			"expected": { "outcome": "valid" }
+		},
+		{
+			"id": "a71-chain-nested-16-ancestors",
+			"kind": "chain",
+			"requires": ["core.recursive-ancestry/1"],
+			"derivation": "Contract 2.3: the cap counts every ancestor of every type. Fourteen folders, a workspace and an organization are sixteen and are accepted.",
+			"policy": "nested-folders",
+			"resource": "document:d1",
+			"ancestors": [
+				"folder:f14",
+				"folder:f13",
+				"folder:f12",
+				"folder:f11",
+				"folder:f10",
+				"folder:f9",
+				"folder:f8",
+				"folder:f7",
+				"folder:f6",
+				"folder:f5",
+				"folder:f4",
+				"folder:f3",
+				"folder:f2",
+				"folder:f1",
+				"workspace:w1",
+				"organization:o1"
+			],
+			"expected": { "outcome": "valid" }
+		},
+		{
+			"id": "a71-chain-nested-17-ancestors",
+			"kind": "chain",
+			"requires": ["core.recursive-ancestry/1"],
+			"derivation": "Contract 2.3: a fifteenth folder makes seventeen ancestors. The chain is refused whole; nothing is truncated.",
+			"policy": "nested-folders",
+			"resource": "document:d1",
+			"ancestors": [
+				"folder:f15",
+				"folder:f14",
+				"folder:f13",
+				"folder:f12",
+				"folder:f11",
+				"folder:f10",
+				"folder:f9",
+				"folder:f8",
+				"folder:f7",
+				"folder:f6",
+				"folder:f5",
+				"folder:f4",
+				"folder:f3",
+				"folder:f2",
+				"folder:f1",
+				"workspace:w1",
+				"organization:o1"
+			],
+			"expected": {
+				"outcome": "refused",
+				"code": "RESOURCE_MISMATCH",
+				"reason": "The resource or its ancestry is malformed (its ancestors are malformed)."
+			}
+		},
+		{
+			"id": "a71-chain-nested-self-cycle",
+			"kind": "chain",
+			"requires": ["core.recursive-ancestry/1"],
+			"derivation": "Contract 2.2 step 3: a folder listed as its own ancestor passes the type test as a same-type hop and is then refused because it repeats the resource.",
+			"policy": "nested-folders",
+			"resource": "folder:f1",
+			"ancestors": ["folder:f1", "workspace:w1", "organization:o1"],
+			"expected": {
+				"outcome": "refused",
+				"code": "RESOURCE_MISMATCH",
+				"reason": "The resource or its ancestry is malformed (ancestor 0 repeats a resource)."
+			}
+		},
+		{
+			"id": "a71-chain-nested-repeated-folder",
+			"kind": "chain",
+			"requires": ["core.recursive-ancestry/1"],
+			"derivation": "Contract 2.2 step 3: same-type references must be distinct. A stored cycle f2, f1, f2 shows as a repeat at the first entry that closes it.",
+			"policy": "nested-folders",
+			"resource": "document:d1",
+			"ancestors": ["folder:f2", "folder:f1", "folder:f2", "workspace:w1", "organization:o1"],
+			"expected": {
+				"outcome": "refused",
+				"code": "RESOURCE_MISMATCH",
+				"reason": "The resource or its ancestry is malformed (ancestor 2 repeats a resource)."
+			}
+		},
+		{
+			"id": "a71-chain-nested-stops-at-folder",
+			"kind": "chain",
+			"requires": ["core.recursive-ancestry/1"],
+			"derivation": "Contract 2.2 step 4: recursion does not make folder a root type. A run of folders must still continue to workspace and organization.",
+			"policy": "nested-folders",
+			"resource": "document:d1",
+			"ancestors": ["folder:f2", "folder:f1"],
+			"expected": {
+				"outcome": "refused",
+				"code": "RESOURCE_MISMATCH",
+				"reason": "The resource or its ancestry is malformed (its ancestry stops before the root)."
+			}
+		},
+		{
+			"id": "a71-chain-nested-interleaved-type",
+			"kind": "chain",
+			"requires": ["core.recursive-ancestry/1"],
+			"derivation": "Contract 2.2 step 3: once the chain has advanced to workspace a folder cannot follow. Same-type entries are one contiguous run.",
+			"policy": "nested-folders",
+			"resource": "document:d1",
+			"ancestors": ["folder:f2", "workspace:w1", "folder:f1", "organization:o1"],
+			"expected": {
+				"outcome": "refused",
+				"code": "RESOURCE_MISMATCH",
+				"reason": "The resource or its ancestry is malformed (ancestor 2 is not the declared parent type)."
+			}
+		},
+		{
+			"id": "a71-chain-nested-undeclared-ancestor-type",
+			"kind": "chain",
+			"requires": ["core.recursive-ancestry/1"],
+			"derivation": "Contract 2.2 step 3: an undeclared type inside a folder run is neither a same-type hop nor the declared parent type.",
+			"policy": "nested-folders",
+			"resource": "document:d1",
+			"ancestors": ["folder:f2", "vault:v1", "workspace:w1", "organization:o1"],
+			"expected": {
+				"outcome": "refused",
+				"code": "RESOURCE_MISMATCH",
+				"reason": "The resource or its ancestry is malformed (ancestor 1 is not the declared parent type)."
+			}
+		},
+		{
+			"id": "a71-chain-nested-non-recursive-type-repeated",
+			"kind": "chain",
+			"requires": ["core.recursive-ancestry/1"],
+			"derivation": "Contract 2.1: the flag is per type. workspace is not recursive in this policy, so a second workspace is refused although folder nests.",
+			"policy": "nested-folders",
+			"resource": "document:d1",
+			"ancestors": ["folder:f1", "workspace:w1", "workspace:w0", "organization:o1"],
+			"expected": {
+				"outcome": "refused",
+				"code": "RESOURCE_MISMATCH",
+				"reason": "The resource or its ancestry is malformed (ancestor 2 is not the declared parent type)."
+			}
+		},
+		{
+			"id": "a71-chain-nested-same-id-across-types",
+			"kind": "chain",
+			"requires": ["core.recursive-ancestry/1"],
+			"derivation": "Contract 2.2 step 3: a reference is its type and id together. Equal ids under different types are different resources and do not repeat.",
+			"policy": "nested-folders",
+			"resource": "document:x",
+			"ancestors": ["folder:x", "folder:y", "workspace:x", "organization:x"],
+			"expected": { "outcome": "valid" }
+		},
+		{
+			"id": "a71-chain-forest-root-folder",
+			"kind": "chain",
+			"requires": ["core.recursive-ancestry/1"],
+			"derivation": "Contract 2.2 step 4: folder declares no parent here, so a chain may end at any folder. Which folder is the true root is the caller's obligation.",
+			"policy": "folder-forest",
+			"resource": "document:d1",
+			"ancestors": ["folder:f2", "folder:f1"],
+			"expected": { "outcome": "valid" }
+		},
+		{
+			"id": "a71-chain-forest-single-folder",
+			"kind": "chain",
+			"requires": ["core.recursive-ancestry/1"],
+			"derivation": "Contract 2.2: a resource of a recursive root type may have no ancestors at all.",
+			"policy": "folder-forest",
+			"resource": "folder:f1",
+			"ancestors": [],
+			"expected": { "outcome": "valid" }
+		},
+		{
+			"id": "a71-flat-direct-membership-matches-research",
+			"kind": "decision",
+			"requires": [],
+			"research": "q14-direct-membership-baseline",
+			"derivation": "Q14: with no relationship expansion the Core input and decision are today's. The input equals the research corpus's expected Core input.",
+			"policy": "flat-org",
+			"resource": "document:d1",
+			"ancestors": ["folder:f1", "workspace:w1", "organization:o1"],
+			"assignments": [
+				{
+					"subject": "user:alice",
+					"role": "document_viewer",
+					"on": "document:d1",
+					"appliesTo": "self"
+				}
+			],
+			"checks": [
+				{
+					"subject": "user:alice",
+					"permission": "document:read",
+					"expected": { "code": "ALLOWED", "role": "document_viewer" }
+				}
+			]
+		},
+		{
+			"id": "a71-flat-team-membership-matches-research",
+			"kind": "decision",
+			"requires": [],
+			"research": "q14-flat-team-baseline",
+			"derivation": "Q14 and Q2: a flat team principal with no parent links is today's input, and matched.via names the contributing team.",
+			"policy": "flat-org",
+			"resource": "document:d1",
+			"ancestors": ["folder:f1", "workspace:w1", "organization:o1"],
+			"assignments": [
+				{
+					"subject": "team:design",
+					"role": "document_editor",
+					"on": "document:d1",
+					"appliesTo": "self"
+				}
+			],
+			"checks": [
+				{
+					"subject": "user:alice",
+					"principals": ["team:design"],
+					"permission": "document:update",
+					"expected": { "code": "ALLOWED", "role": "document_editor", "via": "team:design" }
+				}
+			]
+		},
+		{
+			"id": "a71-flat-ancestor-membership-not-emitted",
+			"kind": "decision",
+			"requires": [],
+			"research": "q14-ancestor-membership-without-opt-in",
+			"derivation": "Q14: without an inheritance opt-in a folder membership produces no assignment, so the flat input is empty and nothing is granted.",
+			"policy": "flat-org",
+			"resource": "document:d1",
+			"ancestors": ["folder:f1", "workspace:w1", "organization:o1"],
+			"assignments": [],
+			"checks": [
+				{
+					"subject": "user:alice",
+					"permission": "document:read",
+					"expected": { "code": "NOT_GRANTED" }
+				}
+			]
+		},
+		{
+			"id": "a71-typed-inherited-allow-deny-and-self-scope",
+			"kind": "decision",
+			"requires": [],
+			"derivation": "Q5 on today's typed ancestry: a descendants assignment on the folder reaches the document, an inherited deny beats a direct allow, and a self assignment on the folder does not reach the document.",
+			"policy": "flat-org",
+			"resource": "document:d1",
+			"ancestors": ["folder:f1", "workspace:w1", "organization:o1"],
+			"assignments": [
+				{
+					"subject": "user:alice",
+					"role": "folder_editor",
+					"on": "folder:f1",
+					"appliesTo": "descendants"
+				},
+				{
+					"subject": "user:bob",
+					"role": "document_editor",
+					"on": "document:d1",
+					"appliesTo": "self"
+				},
+				{
+					"subject": "user:bob",
+					"role": "folder_update_blocked",
+					"on": "folder:f1",
+					"appliesTo": "descendants"
+				},
+				{ "subject": "user:carol", "role": "folder_viewer", "on": "folder:f1", "appliesTo": "self" }
+			],
+			"checks": [
+				{
+					"subject": "user:alice",
+					"permission": "document:update",
+					"expected": { "code": "ALLOWED", "role": "folder_editor" }
+				},
+				{
+					"subject": "user:bob",
+					"permission": "document:update",
+					"expected": { "code": "EXPLICIT_DENY", "role": "folder_update_blocked" }
+				},
+				{
+					"subject": "user:bob",
+					"permission": "document:read",
+					"expected": { "code": "ALLOWED", "role": "document_editor" }
+				},
+				{
+					"subject": "user:carol",
+					"permission": "document:read",
+					"expected": { "code": "NOT_GRANTED" }
+				}
+			]
+		},
+		{
+			"id": "a71-fields-typed-inherited-allow-is-exact",
+			"kind": "decision",
+			"requires": [],
+			"derivation": "Contract 5.3: a field-restricted allow from an ancestor grants only a requested field one of its patterns matches exactly; it never authorizes the resource-wide request, a parent path or a deeper path.",
+			"policy": "flat-org",
+			"resource": "document:d1",
+			"ancestors": ["folder:f1", "workspace:w1", "organization:o1"],
+			"assignments": [
+				{
+					"subject": "user:alice",
+					"role": "folder_title_editor",
+					"on": "folder:f1",
+					"appliesTo": "descendants"
+				}
+			],
+			"checks": [
+				{
+					"subject": "user:alice",
+					"permission": "document:update",
+					"field": "title",
+					"expected": { "code": "ALLOWED", "role": "folder_title_editor" }
+				},
+				{
+					"subject": "user:alice",
+					"permission": "document:update",
+					"field": "metadata.visibility",
+					"expected": { "code": "ALLOWED", "role": "folder_title_editor" }
+				},
+				{
+					"subject": "user:alice",
+					"permission": "document:update",
+					"expected": { "code": "NOT_GRANTED" }
+				},
+				{
+					"subject": "user:alice",
+					"permission": "document:update",
+					"field": "metadata",
+					"expected": { "code": "NOT_GRANTED" }
+				},
+				{
+					"subject": "user:alice",
+					"permission": "document:update",
+					"field": "metadata.visibility.level",
+					"expected": { "code": "NOT_GRANTED" }
+				}
+			]
+		},
+		{
+			"id": "a71-fields-typed-inherited-deny-overlaps",
+			"kind": "decision",
+			"requires": [],
+			"derivation": "Contract 5.3: a field-restricted deny from an ancestor matches the resource-wide request and every field that equals, contains or lies under a denied path, so it removes the document from a resource-wide read. A pattern starting with ** matches every field.",
+			"policy": "flat-org",
+			"resource": "document:d1",
+			"ancestors": ["folder:f1", "workspace:w1", "organization:o1"],
+			"assignments": [
+				{
+					"subject": "user:alice",
+					"role": "document_viewer",
+					"on": "document:d1",
+					"appliesTo": "self"
+				},
+				{
+					"subject": "user:alice",
+					"role": "folder_secret_hidden",
+					"on": "folder:f1",
+					"appliesTo": "descendants"
+				},
+				{
+					"subject": "user:bob",
+					"role": "document_viewer",
+					"on": "document:d1",
+					"appliesTo": "self"
+				},
+				{
+					"subject": "user:bob",
+					"role": "folder_any_secret_hidden",
+					"on": "folder:f1",
+					"appliesTo": "descendants"
+				}
+			],
+			"checks": [
+				{
+					"subject": "user:alice",
+					"permission": "document:read",
+					"expected": { "code": "EXPLICIT_DENY", "role": "folder_secret_hidden" }
+				},
+				{
+					"subject": "user:alice",
+					"permission": "document:read",
+					"field": "title",
+					"expected": { "code": "ALLOWED", "role": "document_viewer" }
+				},
+				{
+					"subject": "user:alice",
+					"permission": "document:read",
+					"field": "metadata",
+					"expected": { "code": "EXPLICIT_DENY", "role": "folder_secret_hidden" }
+				},
+				{
+					"subject": "user:alice",
+					"permission": "document:read",
+					"field": "metadata.secret.value",
+					"expected": { "code": "EXPLICIT_DENY", "role": "folder_secret_hidden" }
+				},
+				{
+					"subject": "user:alice",
+					"permission": "document:read",
+					"field": "metadata.public",
+					"expected": { "code": "ALLOWED", "role": "document_viewer" }
+				},
+				{
+					"subject": "user:bob",
+					"permission": "document:read",
+					"field": "title",
+					"expected": { "code": "EXPLICIT_DENY", "role": "folder_any_secret_hidden" }
+				}
+			]
+		},
+		{
+			"id": "a71-delegation-scope-only-counterexample",
+			"kind": "decision",
+			"requires": [],
+			"derivation": "Contract 6: a ceiling judged only at the folder would let this manager hand out folder_viewer, yet the manager is denied on the document and the invitee is allowed. It is the counterexample the scope-only rule fails; it is not the delegation rule itself.",
+			"policy": "flat-org",
+			"resource": "document:d1",
+			"ancestors": ["folder:f1", "workspace:w1", "organization:o1"],
+			"assignments": [
+				{
+					"subject": "user:mgr",
+					"role": "folder_manager",
+					"on": "folder:f1",
+					"appliesTo": "descendants"
+				},
+				{
+					"subject": "user:mgr",
+					"role": "document_read_blocked",
+					"on": "document:d1",
+					"appliesTo": "self"
+				},
+				{
+					"subject": "user:invitee",
+					"role": "folder_viewer",
+					"on": "folder:f1",
+					"appliesTo": "descendants"
+				}
+			],
+			"checks": [
+				{
+					"subject": "user:mgr",
+					"permission": "document:read",
+					"expected": { "code": "EXPLICIT_DENY", "role": "document_read_blocked" }
+				},
+				{
+					"subject": "user:invitee",
+					"permission": "document:read",
+					"expected": { "code": "ALLOWED", "role": "folder_viewer" }
+				}
+			]
+		},
+		{
+			"id": "a71-recovery-ordinary-binding-keeps-child-local-deny",
+			"kind": "decision",
+			"requires": [],
+			"derivation": "Contract 5.4: the ordinary binding, which every command except the owner's member recovery uses, includes the document's own memberships, so a deny that reaches the owner through a group still denies.",
+			"policy": "flat-org",
+			"resource": "document:d1",
+			"ancestors": ["folder:f1", "workspace:w1", "organization:o1"],
+			"assignments": [
+				{
+					"subject": "user:owner",
+					"role": "document_owner",
+					"on": "document:d1",
+					"appliesTo": "self"
+				},
+				{
+					"subject": "team:all",
+					"role": "document_members_blocked",
+					"on": "document:d1",
+					"appliesTo": "self"
+				}
+			],
+			"checks": [
+				{
+					"subject": "user:owner",
+					"principals": ["team:all"],
+					"permission": "document:manage_members",
+					"expected": {
+						"code": "EXPLICIT_DENY",
+						"role": "document_members_blocked",
+						"via": "team:all"
+					}
+				}
+			]
+		},
+		{
+			"id": "a71-recovery-typed-binding-keeps-inherited-deny",
+			"kind": "decision",
+			"requires": ["sharing.inheritance/1"],
+			"derivation": "Contract 5.4 OR-2: the recovery binding omits only memberships stored on the document. This is that binding with the folder's membership retained: Core denies member management and still allows the read. Sharing emits no ancestor membership today, so only Core's answer is evidence.",
+			"policy": "flat-org",
+			"resource": "document:d1",
+			"ancestors": ["folder:f1", "workspace:w1", "organization:o1"],
+			"assignments": [
+				{
+					"subject": "user:owner",
+					"role": "document_owner",
+					"on": "document:d1",
+					"appliesTo": "self"
+				},
+				{
+					"subject": "team:all",
+					"role": "folder_members_blocked",
+					"on": "folder:f1",
+					"appliesTo": "descendants"
+				}
+			],
+			"checks": [
+				{
+					"subject": "user:owner",
+					"principals": ["team:all"],
+					"permission": "document:manage_members",
+					"expected": {
+						"code": "EXPLICIT_DENY",
+						"role": "folder_members_blocked",
+						"via": "team:all"
+					}
+				},
+				{
+					"subject": "user:owner",
+					"principals": ["team:all"],
+					"permission": "document:read",
+					"expected": { "code": "ALLOWED", "role": "document_owner" }
+				}
+			]
+		},
+		{
+			"id": "a71-recovery-nested-binding-keeps-inherited-deny",
+			"kind": "decision",
+			"requires": ["core.recursive-ancestry/1", "sharing.inheritance/1"],
+			"derivation": "Contract 5.4 OR-2 under nesting: a deny stored on the grandparent folder is inherited, is not child-local, and stays in the document owner's recovery binding.",
+			"policy": "nested-folders",
+			"resource": "document:d1",
+			"ancestors": ["folder:f2", "folder:f1", "workspace:w1", "organization:o1"],
+			"assignments": [
+				{
+					"subject": "user:owner",
+					"role": "document_owner",
+					"on": "document:d1",
+					"appliesTo": "self"
+				},
+				{
+					"subject": "team:all",
+					"role": "folder_members_blocked",
+					"on": "folder:f1",
+					"appliesTo": "descendants"
+				}
+			],
+			"checks": [
+				{
+					"subject": "user:owner",
+					"principals": ["team:all"],
+					"permission": "document:manage_members",
+					"expected": {
+						"code": "EXPLICIT_DENY",
+						"role": "folder_members_blocked",
+						"via": "team:all"
+					}
+				}
+			]
+		},
+		{
+			"id": "a71-nested-inherited-allow-from-grandparent",
+			"kind": "decision",
+			"requires": ["core.recursive-ancestry/1"],
+			"research": "q3-same-type-folder-nesting",
+			"derivation": "Contract 2.5: a descendants assignment on folder f1 applies because f1 is literally in the chain. No scope is projected. The research case with this world stays unsupported for the unextended Core.",
+			"policy": "nested-folders",
+			"resource": "document:d1",
+			"ancestors": ["folder:f2", "folder:f1", "workspace:w1", "organization:o1"],
+			"assignments": [
+				{
+					"subject": "user:alice",
+					"role": "folder_viewer",
+					"on": "folder:f1",
+					"appliesTo": "descendants"
+				}
+			],
+			"checks": [
+				{
+					"subject": "user:alice",
+					"permission": "document:read",
+					"expected": { "code": "ALLOWED", "role": "folder_viewer" }
+				}
+			]
+		},
+		{
+			"id": "a71-nested-inherited-deny-beats-direct-allow",
+			"kind": "decision",
+			"requires": ["core.recursive-ancestry/1"],
+			"derivation": "Q5 under nesting: a deny inherited from the grandparent folder wins over an allow held directly on the document; the unrelated read is still allowed.",
+			"policy": "nested-folders",
+			"resource": "document:d1",
+			"ancestors": ["folder:f2", "folder:f1", "workspace:w1", "organization:o1"],
+			"assignments": [
+				{
+					"subject": "user:bob",
+					"role": "document_editor",
+					"on": "document:d1",
+					"appliesTo": "self"
+				},
+				{
+					"subject": "user:bob",
+					"role": "folder_update_blocked",
+					"on": "folder:f1",
+					"appliesTo": "descendants"
+				}
+			],
+			"checks": [
+				{
+					"subject": "user:bob",
+					"permission": "document:update",
+					"expected": { "code": "EXPLICIT_DENY", "role": "folder_update_blocked" }
+				},
+				{
+					"subject": "user:bob",
+					"permission": "document:read",
+					"expected": { "code": "ALLOWED", "role": "document_editor" }
+				}
+			]
+		},
+		{
+			"id": "a71-nested-self-scope-does-not-reach-descendants",
+			"kind": "decision",
+			"requires": ["core.recursive-ancestry/1"],
+			"derivation": "Contract 2.5: appliesTo self names one resource. A self assignment on either folder of the chain grants nothing on the document below.",
+			"policy": "nested-folders",
+			"resource": "document:d1",
+			"ancestors": ["folder:f2", "folder:f1", "workspace:w1", "organization:o1"],
+			"assignments": [
+				{
+					"subject": "user:carol",
+					"role": "folder_viewer",
+					"on": "folder:f2",
+					"appliesTo": "self"
+				},
+				{ "subject": "user:dave", "role": "folder_viewer", "on": "folder:f1", "appliesTo": "self" }
+			],
+			"checks": [
+				{
+					"subject": "user:carol",
+					"permission": "document:read",
+					"expected": { "code": "NOT_GRANTED" }
+				},
+				{
+					"subject": "user:dave",
+					"permission": "document:read",
+					"expected": { "code": "NOT_GRANTED" }
+				}
+			]
+		},
+		{
+			"id": "a71-nested-folder-rule-reaches-subfolder",
+			"kind": "decision",
+			"requires": ["core.recursive-ancestry/1"],
+			"derivation": "Contract 2.5, the new reach stated explicitly: a folder:read rule assigned with descendants on f1 applies to the nested folder f2. The same role assigned self on f1 does not, and self on f2 does.",
+			"policy": "nested-folders",
+			"resource": "folder:f2",
+			"ancestors": ["folder:f1", "workspace:w1", "organization:o1"],
+			"assignments": [
+				{
+					"subject": "user:alice",
+					"role": "folder_viewer",
+					"on": "folder:f1",
+					"appliesTo": "descendants"
+				},
+				{ "subject": "user:erin", "role": "folder_viewer", "on": "folder:f1", "appliesTo": "self" },
+				{ "subject": "user:frank", "role": "folder_viewer", "on": "folder:f2", "appliesTo": "self" }
+			],
+			"checks": [
+				{
+					"subject": "user:alice",
+					"permission": "folder:read",
+					"expected": { "code": "ALLOWED", "role": "folder_viewer" }
+				},
+				{
+					"subject": "user:erin",
+					"permission": "folder:read",
+					"expected": { "code": "NOT_GRANTED" }
+				},
+				{
+					"subject": "user:frank",
+					"permission": "folder:read",
+					"expected": { "code": "ALLOWED", "role": "folder_viewer" }
+				}
+			]
+		},
+		{
+			"id": "a71-fields-nested-inherited-allow-and-deny",
+			"kind": "decision",
+			"requires": ["core.recursive-ancestry/1"],
+			"derivation": "Contract 5.3 under nesting: field rules keep Core's meaning whatever scope contributes them. The grandparent's field allow is exact; its field deny blocks the resource-wide read and leaves an unrelated field readable.",
+			"policy": "nested-folders",
+			"resource": "document:d1",
+			"ancestors": ["folder:f2", "folder:f1", "workspace:w1", "organization:o1"],
+			"assignments": [
+				{
+					"subject": "user:alice",
+					"role": "folder_title_editor",
+					"on": "folder:f1",
+					"appliesTo": "descendants"
+				},
+				{
+					"subject": "user:bob",
+					"role": "document_viewer",
+					"on": "document:d1",
+					"appliesTo": "self"
+				},
+				{
+					"subject": "user:bob",
+					"role": "folder_secret_hidden",
+					"on": "folder:f1",
+					"appliesTo": "descendants"
+				}
+			],
+			"checks": [
+				{
+					"subject": "user:alice",
+					"permission": "document:update",
+					"field": "title",
+					"expected": { "code": "ALLOWED", "role": "folder_title_editor" }
+				},
+				{
+					"subject": "user:alice",
+					"permission": "document:update",
+					"expected": { "code": "NOT_GRANTED" }
+				},
+				{
+					"subject": "user:bob",
+					"permission": "document:read",
+					"expected": { "code": "EXPLICIT_DENY", "role": "folder_secret_hidden" }
+				},
+				{
+					"subject": "user:bob",
+					"permission": "document:read",
+					"field": "title",
+					"expected": { "code": "ALLOWED", "role": "document_viewer" }
+				}
+			]
+		},
+		{
+			"id": "a71-invitation-pending-on-folder-contributes-nothing",
+			"kind": "decision",
+			"requires": ["core.recursive-ancestry/1", "sharing.inheritance/1"],
+			"derivation": "Contract 5.2: a pending invitation on folder f1 is not a membership and yields no assignment at any scope, so the Core input for the invitee is empty and nothing below f1 is granted.",
+			"policy": "nested-folders",
+			"resource": "document:d1",
+			"ancestors": ["folder:f2", "folder:f1", "workspace:w1", "organization:o1"],
+			"assignments": [],
+			"checks": [
+				{
+					"subject": "user:bob",
+					"permission": "document:read",
+					"expected": { "code": "NOT_GRANTED" }
+				}
+			]
+		},
+		{
+			"id": "a71-invitation-accepted-on-folder-inherits",
+			"kind": "decision",
+			"requires": ["core.recursive-ancestry/1", "sharing.inheritance/1"],
+			"derivation": "Contract 5.2: acceptance writes an ordinary membership on f1. On an inheriting type it is emitted as a descendants assignment at f1, its stored scope, and reaches the nested document.",
+			"policy": "nested-folders",
+			"resource": "document:d1",
+			"ancestors": ["folder:f2", "folder:f1", "workspace:w1", "organization:o1"],
+			"assignments": [
+				{
+					"subject": "user:bob",
+					"role": "folder_viewer",
+					"on": "folder:f1",
+					"appliesTo": "descendants"
+				}
+			],
+			"checks": [
+				{
+					"subject": "user:bob",
+					"permission": "document:read",
+					"expected": { "code": "ALLOWED", "role": "folder_viewer" }
+				}
+			]
+		},
+		{
+			"id": "a71-lineage-four-hops-reach-subject",
+			"kind": "decision",
+			"requires": ["sharing.group-lineage/1"],
+			"derivation": "Q2 and Q8: four parent-group links above the direct group are within the limit. The five groups are Core's flat principals in canonical order and matched.via names the group that holds the grant. No production resolver exists, so only Core's answer on this input is evidence.",
+			"policy": "flat-org",
+			"resource": "document:d1",
+			"ancestors": ["folder:f1", "workspace:w1", "organization:o1"],
+			"assignments": [
+				{
+					"subject": "team:g4",
+					"role": "document_viewer",
+					"on": "document:d1",
+					"appliesTo": "self"
+				}
+			],
+			"checks": [
+				{
+					"subject": "user:alice",
+					"principals": ["team:g0", "team:g1", "team:g2", "team:g3", "team:g4"],
+					"lineage": {
+						"direct": ["team:g0"],
+						"parents": [
+							{ "child": "team:g0", "parent": "team:g1" },
+							{ "child": "team:g1", "parent": "team:g2" },
+							{ "child": "team:g2", "parent": "team:g3" },
+							{ "child": "team:g3", "parent": "team:g4" }
+						]
+					},
+					"permission": "document:read",
+					"expected": { "code": "ALLOWED", "role": "document_viewer", "via": "team:g4" }
+				}
+			]
+		},
+		{
+			"id": "a71-lineage-five-hops-refused",
+			"kind": "decision",
+			"requires": ["sharing.group-lineage/1"],
+			"derivation": "Q8: a fifth parent-group link exceeds the lineage limit. The resolution is refused whole before Core is asked; the far group is never dropped, because it could carry a deny. The resource here has three ancestors: the lineage budget is not paid from the ancestry cap.",
+			"policy": "flat-org",
+			"resource": "document:d1",
+			"ancestors": ["folder:f1", "workspace:w1", "organization:o1"],
+			"assignments": [
+				{
+					"subject": "team:g5",
+					"role": "document_viewer",
+					"on": "document:d1",
+					"appliesTo": "self"
+				}
+			],
+			"checks": [
+				{
+					"subject": "user:alice",
+					"lineage": {
+						"direct": ["team:g0"],
+						"parents": [
+							{ "child": "team:g0", "parent": "team:g1" },
+							{ "child": "team:g1", "parent": "team:g2" },
+							{ "child": "team:g2", "parent": "team:g3" },
+							{ "child": "team:g3", "parent": "team:g4" },
+							{ "child": "team:g4", "parent": "team:g5" }
+						]
+					},
+					"permission": "document:read",
+					"expected": { "unavailable": "lineage_depth_exceeded" }
+				}
+			]
+		},
+		{
+			"id": "a71-caps-16-ancestors-4-hops-256-assignments",
+			"kind": "decision",
+			"requires": ["core.recursive-ancestry/1", "sharing.inheritance/1", "sharing.group-lineage/1"],
+			"derivation": "Contract 2.3: sixteen ancestors and four group hops are separate budgets, both at their limit here. They meet only in the shared caps: sixteen groups on fourteen folders, a workspace and an organization are exactly 256 distinct assignments, which Core accepts.",
+			"policy": "nested-folders",
+			"resource": "document:d1",
+			"ancestors": [
+				"folder:f14",
+				"folder:f13",
+				"folder:f12",
+				"folder:f11",
+				"folder:f10",
+				"folder:f9",
+				"folder:f8",
+				"folder:f7",
+				"folder:f6",
+				"folder:f5",
+				"folder:f4",
+				"folder:f3",
+				"folder:f2",
+				"folder:f1",
+				"workspace:w1",
+				"organization:o1"
+			],
+			"assignments": [
+				{
+					"grid": {
+						"subjects": [
+							"team:a0",
+							"team:a1",
+							"team:a2",
+							"team:a3",
+							"team:a4",
+							"team:b0",
+							"team:b1",
+							"team:b2",
+							"team:b3",
+							"team:b4",
+							"team:c0",
+							"team:c1",
+							"team:c2",
+							"team:c3",
+							"team:c4",
+							"team:d0"
+						],
+						"role": "folder_viewer",
+						"on": [
+							"folder:f14",
+							"folder:f13",
+							"folder:f12",
+							"folder:f11",
+							"folder:f10",
+							"folder:f9",
+							"folder:f8",
+							"folder:f7",
+							"folder:f6",
+							"folder:f5",
+							"folder:f4",
+							"folder:f3",
+							"folder:f2",
+							"folder:f1"
+						],
+						"appliesTo": "descendants"
+					}
+				},
+				{
+					"grid": {
+						"subjects": [
+							"team:a0",
+							"team:a1",
+							"team:a2",
+							"team:a3",
+							"team:a4",
+							"team:b0",
+							"team:b1",
+							"team:b2",
+							"team:b3",
+							"team:b4",
+							"team:c0",
+							"team:c1",
+							"team:c2",
+							"team:c3",
+							"team:c4",
+							"team:d0"
+						],
+						"role": "workspace_viewer",
+						"on": ["workspace:w1"],
+						"appliesTo": "descendants"
+					}
+				},
+				{
+					"grid": {
+						"subjects": [
+							"team:a0",
+							"team:a1",
+							"team:a2",
+							"team:a3",
+							"team:a4",
+							"team:b0",
+							"team:b1",
+							"team:b2",
+							"team:b3",
+							"team:b4",
+							"team:c0",
+							"team:c1",
+							"team:c2",
+							"team:c3",
+							"team:c4",
+							"team:d0"
+						],
+						"role": "organization_viewer",
+						"on": ["organization:o1"],
+						"appliesTo": "descendants"
+					}
+				}
+			],
+			"checks": [
+				{
+					"subject": "user:alice",
+					"principals": [
+						"team:a0",
+						"team:a1",
+						"team:a2",
+						"team:a3",
+						"team:a4",
+						"team:b0",
+						"team:b1",
+						"team:b2",
+						"team:b3",
+						"team:b4",
+						"team:c0",
+						"team:c1",
+						"team:c2",
+						"team:c3",
+						"team:c4",
+						"team:d0"
+					],
+					"lineage": {
+						"direct": ["team:a0", "team:b0", "team:c0", "team:d0"],
+						"parents": [
+							{ "child": "team:a0", "parent": "team:a1" },
+							{ "child": "team:a1", "parent": "team:a2" },
+							{ "child": "team:a2", "parent": "team:a3" },
+							{ "child": "team:a3", "parent": "team:a4" },
+							{ "child": "team:b0", "parent": "team:b1" },
+							{ "child": "team:b1", "parent": "team:b2" },
+							{ "child": "team:b2", "parent": "team:b3" },
+							{ "child": "team:b3", "parent": "team:b4" },
+							{ "child": "team:c0", "parent": "team:c1" },
+							{ "child": "team:c1", "parent": "team:c2" },
+							{ "child": "team:c2", "parent": "team:c3" },
+							{ "child": "team:c3", "parent": "team:c4" }
+						]
+					},
+					"permission": "document:read",
+					"expected": { "code": "ALLOWED", "role": "folder_viewer", "via": "team:a0" }
+				}
+			]
+		},
+		{
+			"id": "a71-caps-16-ancestors-4-hops-257-assignments",
+			"kind": "decision",
+			"requires": ["core.recursive-ancestry/1", "sharing.inheritance/1", "sharing.group-lineage/1"],
+			"derivation": "Contract 2.3: one more distinct assignment, the subject's own membership on the document, makes 257. Neither the ancestry nor the lineage is past its limit; the shared assignment cap is, and the resolution is refused whole.",
+			"policy": "nested-folders",
+			"resource": "document:d1",
+			"ancestors": [
+				"folder:f14",
+				"folder:f13",
+				"folder:f12",
+				"folder:f11",
+				"folder:f10",
+				"folder:f9",
+				"folder:f8",
+				"folder:f7",
+				"folder:f6",
+				"folder:f5",
+				"folder:f4",
+				"folder:f3",
+				"folder:f2",
+				"folder:f1",
+				"workspace:w1",
+				"organization:o1"
+			],
+			"assignments": [
+				{
+					"grid": {
+						"subjects": [
+							"team:a0",
+							"team:a1",
+							"team:a2",
+							"team:a3",
+							"team:a4",
+							"team:b0",
+							"team:b1",
+							"team:b2",
+							"team:b3",
+							"team:b4",
+							"team:c0",
+							"team:c1",
+							"team:c2",
+							"team:c3",
+							"team:c4",
+							"team:d0"
+						],
+						"role": "folder_viewer",
+						"on": [
+							"folder:f14",
+							"folder:f13",
+							"folder:f12",
+							"folder:f11",
+							"folder:f10",
+							"folder:f9",
+							"folder:f8",
+							"folder:f7",
+							"folder:f6",
+							"folder:f5",
+							"folder:f4",
+							"folder:f3",
+							"folder:f2",
+							"folder:f1"
+						],
+						"appliesTo": "descendants"
+					}
+				},
+				{
+					"grid": {
+						"subjects": [
+							"team:a0",
+							"team:a1",
+							"team:a2",
+							"team:a3",
+							"team:a4",
+							"team:b0",
+							"team:b1",
+							"team:b2",
+							"team:b3",
+							"team:b4",
+							"team:c0",
+							"team:c1",
+							"team:c2",
+							"team:c3",
+							"team:c4",
+							"team:d0"
+						],
+						"role": "workspace_viewer",
+						"on": ["workspace:w1"],
+						"appliesTo": "descendants"
+					}
+				},
+				{
+					"grid": {
+						"subjects": [
+							"team:a0",
+							"team:a1",
+							"team:a2",
+							"team:a3",
+							"team:a4",
+							"team:b0",
+							"team:b1",
+							"team:b2",
+							"team:b3",
+							"team:b4",
+							"team:c0",
+							"team:c1",
+							"team:c2",
+							"team:c3",
+							"team:c4",
+							"team:d0"
+						],
+						"role": "organization_viewer",
+						"on": ["organization:o1"],
+						"appliesTo": "descendants"
+					}
+				},
+				{
+					"subject": "user:alice",
+					"role": "document_viewer",
+					"on": "document:d1",
+					"appliesTo": "self"
+				}
+			],
+			"checks": [
+				{
+					"subject": "user:alice",
+					"lineage": {
+						"direct": ["team:a0", "team:b0", "team:c0", "team:d0"],
+						"parents": [
+							{ "child": "team:a0", "parent": "team:a1" },
+							{ "child": "team:a1", "parent": "team:a2" },
+							{ "child": "team:a2", "parent": "team:a3" },
+							{ "child": "team:a3", "parent": "team:a4" },
+							{ "child": "team:b0", "parent": "team:b1" },
+							{ "child": "team:b1", "parent": "team:b2" },
+							{ "child": "team:b2", "parent": "team:b3" },
+							{ "child": "team:b3", "parent": "team:b4" },
+							{ "child": "team:c0", "parent": "team:c1" },
+							{ "child": "team:c1", "parent": "team:c2" },
+							{ "child": "team:c2", "parent": "team:c3" },
+							{ "child": "team:c3", "parent": "team:c4" }
+						]
+					},
+					"permission": "document:read",
+					"expected": { "unavailable": "assignment_cap" }
+				}
+			]
+		},
+		{
+			"id": "a71-preflight-typed-finite-universe-is-advisory",
+			"kind": "preflight",
+			"requires": ["sharing.move-preflight/1"],
+			"derivation": "Q13: the report names exactly the universe subjects allowed after the move but not before. bob widens by leaving a deny behind with no allow added, carol through a team, erin narrows and is not reported. dave is outside the universe and also widens: the report is silent about him, so it is no non-widening certificate and no move authority.",
+			"policy": "flat-org",
+			"permission": "document:update",
+			"resource": "document:d1",
+			"before": ["folder:f1", "workspace:w1", "organization:o1"],
+			"after": ["folder:f2", "workspace:w1", "organization:o1"],
+			"assignments": [
+				{
+					"subject": "user:alice",
+					"role": "document_editor",
+					"on": "document:d1",
+					"appliesTo": "self"
+				},
+				{
+					"subject": "user:bob",
+					"role": "document_editor",
+					"on": "document:d1",
+					"appliesTo": "self"
+				},
+				{
+					"subject": "user:bob",
+					"role": "folder_update_blocked",
+					"on": "folder:f1",
+					"appliesTo": "descendants"
+				},
+				{
+					"subject": "team:design",
+					"role": "folder_editor",
+					"on": "folder:f2",
+					"appliesTo": "descendants"
+				},
+				{
+					"subject": "user:erin",
+					"role": "folder_editor",
+					"on": "folder:f1",
+					"appliesTo": "descendants"
+				},
+				{
+					"subject": "user:dave",
+					"role": "folder_editor",
+					"on": "folder:f2",
+					"appliesTo": "descendants"
+				}
+			],
+			"universe": [
+				{ "subject": "user:alice", "before": "ALLOWED", "after": "ALLOWED" },
+				{ "subject": "user:bob", "before": "EXPLICIT_DENY", "after": "ALLOWED" },
+				{
+					"subject": "user:carol",
+					"principals": ["team:design"],
+					"before": "NOT_GRANTED",
+					"after": "ALLOWED"
+				},
+				{ "subject": "user:erin", "before": "ALLOWED", "after": "NOT_GRANTED" }
+			],
+			"outsideUniverse": [{ "subject": "user:dave", "before": "NOT_GRANTED", "after": "ALLOWED" }],
+			"expected": { "widened": ["user:bob", "user:carol"] }
+		},
+		{
+			"id": "a71-preflight-nested-deny-left-behind",
+			"kind": "preflight",
+			"requires": ["core.recursive-ancestry/1", "sharing.move-preflight/1"],
+			"derivation": "Q13 under nesting: moving the document out from under grandparent f1 leaves f1's inherited deny behind, so bob widens with no allow row added. dave, outside the universe, widens unreported.",
+			"policy": "nested-folders",
+			"permission": "document:update",
+			"resource": "document:d1",
+			"before": ["folder:f2", "folder:f1", "workspace:w1", "organization:o1"],
+			"after": ["folder:f3", "workspace:w1", "organization:o1"],
+			"assignments": [
+				{
+					"subject": "user:bob",
+					"role": "document_editor",
+					"on": "document:d1",
+					"appliesTo": "self"
+				},
+				{
+					"subject": "user:bob",
+					"role": "folder_update_blocked",
+					"on": "folder:f1",
+					"appliesTo": "descendants"
+				},
+				{
+					"subject": "user:dave",
+					"role": "folder_editor",
+					"on": "folder:f3",
+					"appliesTo": "descendants"
+				}
+			],
+			"universe": [{ "subject": "user:bob", "before": "EXPLICIT_DENY", "after": "ALLOWED" }],
+			"outsideUniverse": [{ "subject": "user:dave", "before": "NOT_GRANTED", "after": "ALLOWED" }],
+			"expected": { "widened": ["user:bob"] }
+		},
+		{
+			"id": "a71-expiry-strict-boundary",
+			"kind": "sharing",
+			"requires": [],
+			"derivation": "Contract 5.1: a membership is live exactly while expiresAt is after the instant. One millisecond before, it grants; at expiresAt it is absent, and the former member cannot tell the resource from a missing one. Nothing was written: the sharing revision is unchanged.",
+			"start": "2026-11-12T09:00:00.000Z",
+			"seed": {
+				"memberships": [
+					{ "subject": "user:bob", "role": "viewer", "expiresAt": "2026-11-12T12:00:00.000Z" }
+				]
+			},
+			"steps": [
+				{ "op": "clock", "at": "2026-11-12T11:59:59.999Z" },
+				{
+					"op": "authorize",
+					"actor": "user:bob",
+					"action": "read",
+					"expect": { "code": "ALLOWED", "core": "ALLOWED", "role": "document_viewer" }
+				},
+				{ "op": "revision", "expect": "1" },
+				{ "op": "clock", "at": "2026-11-12T12:00:00.000Z" },
+				{
+					"op": "authorize",
+					"actor": "user:bob",
+					"action": "read",
+					"expect": { "code": "NOT_FOUND_OR_DENIED" }
+				},
+				{ "op": "revision", "expect": "1" }
+			]
+		},
+		{
+			"id": "a71-expiry-expired-deny-widens-without-a-write",
+			"kind": "sharing",
+			"requires": [],
+			"derivation": "Contract 5.1: an expired membership is absent whatever its role's effect. While bob's own deny-carrying membership is live it beats the team's allow; at its expiry bob may update through the team, with no write and the same sharing revision.",
+			"start": "2026-11-12T09:00:00.000Z",
+			"seed": {
+				"memberships": [
+					{
+						"subject": "user:bob",
+						"role": "update_blocked",
+						"expiresAt": "2026-11-12T12:00:00.000Z"
+					},
+					{ "subject": "team:eng", "role": "editor" }
+				]
+			},
+			"groups": [{ "subject": "user:bob", "groups": ["team:eng"] }],
+			"steps": [
+				{ "op": "clock", "at": "2026-11-12T11:59:59.999Z" },
+				{
+					"op": "authorize",
+					"actor": "user:bob",
+					"action": "update",
+					"expect": {
+						"code": "FORBIDDEN",
+						"core": "EXPLICIT_DENY",
+						"role": "document_update_blocked"
+					}
+				},
+				{ "op": "clock", "at": "2026-11-12T12:00:00.000Z" },
+				{
+					"op": "authorize",
+					"actor": "user:bob",
+					"action": "update",
+					"expect": {
+						"code": "ALLOWED",
+						"core": "ALLOWED",
+						"role": "document_editor",
+						"via": "team:eng"
+					}
+				},
+				{ "op": "revision", "expect": "1" }
+			]
+		},
+		{
+			"id": "a71-expiry-valid-until-is-earliest-live-expiry",
+			"kind": "sharing",
+			"requires": ["sharing.dependency-validity/1"],
+			"derivation": "Contract 5.1 and Q10: evidence for a decision must carry validUntil, the earliest expiry among the live rows it recorded. Here the answer stays allowed across that instant but its proof changes from bob's own membership to the team's, with no write. Sharing runs these steps today; nothing yet emits validUntil.",
+			"start": "2026-11-12T09:00:00.000Z",
+			"seed": {
+				"memberships": [
+					{ "subject": "user:bob", "role": "viewer", "expiresAt": "2026-11-12T12:00:00.000Z" },
+					{ "subject": "team:eng", "role": "viewer", "expiresAt": "2026-11-12T15:00:00.000Z" }
+				]
+			},
+			"groups": [{ "subject": "user:bob", "groups": ["team:eng"] }],
+			"evidence": { "actor": "user:bob", "validUntil": "2026-11-12T12:00:00.000Z" },
+			"steps": [
+				{ "op": "clock", "at": "2026-11-12T11:59:59.999Z" },
+				{
+					"op": "authorize",
+					"actor": "user:bob",
+					"action": "read",
+					"expect": { "code": "ALLOWED", "core": "ALLOWED" }
+				},
+				{ "op": "clock", "at": "2026-11-12T12:00:00.000Z" },
+				{
+					"op": "authorize",
+					"actor": "user:bob",
+					"action": "read",
+					"expect": { "code": "ALLOWED", "core": "ALLOWED", "via": "team:eng" }
+				},
+				{ "op": "revision", "expect": "1" },
+				{ "op": "clock", "at": "2026-11-12T15:00:00.000Z" },
+				{
+					"op": "authorize",
+					"actor": "user:bob",
+					"action": "read",
+					"expect": { "code": "NOT_FOUND_OR_DENIED" }
+				},
+				{ "op": "revision", "expect": "1" }
+			]
+		},
+		{
+			"id": "a71-invitation-pending-accepted-and-revocation-are-distinct",
+			"kind": "sharing",
+			"requires": [],
+			"derivation": "Contract 5.2: a pending invitation grants nothing. Acceptance writes an ordinary membership. A consumed invitation can no longer be revoked, and trying leaves the membership in place; only revoking the membership removes the access.",
+			"start": "2026-11-12T09:00:00.000Z",
+			"seed": { "memberships": [] },
+			"steps": [
+				{
+					"op": "execute",
+					"actor": "user:owner",
+					"command": {
+						"kind": "issueInvitation",
+						"recipient": "user:bob",
+						"role": "viewer",
+						"invitationExpiresAt": "2026-11-12T10:00:00.000Z"
+					},
+					"saveInvitationAs": "for-bob",
+					"expect": "APPLIED"
+				},
+				{
+					"op": "authorize",
+					"actor": "user:bob",
+					"action": "read",
+					"expect": { "code": "NOT_FOUND_OR_DENIED" }
+				},
+				{
+					"op": "execute",
+					"actor": "user:bob",
+					"command": { "kind": "acceptInvitation", "invitation": "for-bob" },
+					"expect": "APPLIED"
+				},
+				{
+					"op": "authorize",
+					"actor": "user:bob",
+					"action": "read",
+					"expect": { "code": "ALLOWED", "core": "ALLOWED", "role": "document_viewer" }
+				},
+				{
+					"op": "execute",
+					"actor": "user:owner",
+					"command": { "kind": "revokeInvitation", "invitation": "for-bob" },
+					"expect": "INVITATION_UNAVAILABLE"
+				},
+				{
+					"op": "authorize",
+					"actor": "user:bob",
+					"action": "read",
+					"expect": { "code": "ALLOWED", "core": "ALLOWED", "role": "document_viewer" }
+				},
+				{
+					"op": "execute",
+					"actor": "user:owner",
+					"command": { "kind": "revokeMember", "subject": "user:bob" },
+					"expect": "APPLIED"
+				},
+				{
+					"op": "authorize",
+					"actor": "user:bob",
+					"action": "read",
+					"expect": { "code": "NOT_FOUND_OR_DENIED" }
+				}
+			]
+		},
+		{
+			"id": "a71-invitation-revoked-or-expired-before-acceptance",
+			"kind": "sharing",
+			"requires": [],
+			"derivation": "Contract 5.2: an invitation revoked before acceptance is unavailable. An invitation is acceptable exactly while its expiresAt is after the instant: one millisecond before it is accepted, at expiresAt it has expired and grants nothing.",
+			"start": "2026-11-12T09:00:00.000Z",
+			"seed": { "memberships": [] },
+			"steps": [
+				{
+					"op": "execute",
+					"actor": "user:owner",
+					"command": {
+						"kind": "issueInvitation",
+						"recipient": "user:bob",
+						"role": "viewer",
+						"invitationExpiresAt": "2026-11-12T10:00:00.000Z"
+					},
+					"saveInvitationAs": "revoked",
+					"expect": "APPLIED"
+				},
+				{
+					"op": "execute",
+					"actor": "user:owner",
+					"command": { "kind": "revokeInvitation", "invitation": "revoked" },
+					"expect": "APPLIED"
+				},
+				{
+					"op": "execute",
+					"actor": "user:bob",
+					"command": { "kind": "acceptInvitation", "invitation": "revoked" },
+					"expect": "INVITATION_UNAVAILABLE"
+				},
+				{
+					"op": "execute",
+					"actor": "user:owner",
+					"command": {
+						"kind": "issueInvitation",
+						"recipient": "user:bob",
+						"role": "viewer",
+						"invitationExpiresAt": "2026-11-12T10:00:00.000Z"
+					},
+					"saveInvitationAs": "late",
+					"expect": "APPLIED"
+				},
+				{
+					"op": "execute",
+					"actor": "user:owner",
+					"command": {
+						"kind": "issueInvitation",
+						"recipient": "user:carol",
+						"role": "viewer",
+						"invitationExpiresAt": "2026-11-12T10:00:00.000Z"
+					},
+					"saveInvitationAs": "on-time",
+					"expect": "APPLIED"
+				},
+				{ "op": "clock", "at": "2026-11-12T09:59:59.999Z" },
+				{
+					"op": "execute",
+					"actor": "user:carol",
+					"command": { "kind": "acceptInvitation", "invitation": "on-time" },
+					"expect": "APPLIED"
+				},
+				{ "op": "clock", "at": "2026-11-12T10:00:00.000Z" },
+				{
+					"op": "execute",
+					"actor": "user:bob",
+					"command": { "kind": "acceptInvitation", "invitation": "late" },
+					"expect": "INVITATION_EXPIRED"
+				},
+				{
+					"op": "authorize",
+					"actor": "user:bob",
+					"action": "read",
+					"expect": { "code": "NOT_FOUND_OR_DENIED" }
+				},
+				{
+					"op": "authorize",
+					"actor": "user:carol",
+					"action": "read",
+					"expect": { "code": "ALLOWED", "core": "ALLOWED", "role": "document_viewer" }
+				}
+			]
+		},
+		{
+			"id": "a71-invitation-lapses-with-creator-authority",
+			"kind": "sharing",
+			"requires": [],
+			"derivation": "Contract 5.2: an invitation carries its creator's authority only while the creator still holds it. After the manager's membership is revoked, a first acceptance is unavailable and grants nothing.",
+			"start": "2026-11-12T09:00:00.000Z",
+			"seed": { "memberships": [{ "subject": "user:mgr", "role": "manager" }] },
+			"steps": [
+				{
+					"op": "execute",
+					"actor": "user:mgr",
+					"command": {
+						"kind": "issueInvitation",
+						"recipient": "user:bob",
+						"role": "viewer",
+						"invitationExpiresAt": "2026-11-12T10:00:00.000Z"
+					},
+					"saveInvitationAs": "from-mgr",
+					"expect": "APPLIED"
+				},
+				{
+					"op": "execute",
+					"actor": "user:owner",
+					"command": { "kind": "revokeMember", "subject": "user:mgr" },
+					"expect": "APPLIED"
+				},
+				{
+					"op": "execute",
+					"actor": "user:bob",
+					"command": { "kind": "acceptInvitation", "invitation": "from-mgr" },
+					"expect": "INVITATION_UNAVAILABLE"
+				},
+				{
+					"op": "authorize",
+					"actor": "user:bob",
+					"action": "read",
+					"expect": { "code": "NOT_FOUND_OR_DENIED" }
+				}
+			]
+		},
+		{
+			"id": "a71-invitation-accepted-for-a-group",
+			"kind": "sharing",
+			"requires": [],
+			"derivation": "Contract 5.2: an invitation addressed to a group grants no member anything while pending. A member accepts it on the group's behalf; the membership belongs to the group, so every current member holds it and matched.via names the group.",
+			"start": "2026-11-12T09:00:00.000Z",
+			"seed": { "memberships": [] },
+			"groups": [
+				{ "subject": "user:bob", "groups": ["team:eng"] },
+				{ "subject": "user:carol", "groups": ["team:eng"] }
+			],
+			"steps": [
+				{
+					"op": "execute",
+					"actor": "user:owner",
+					"command": {
+						"kind": "issueInvitation",
+						"recipient": "team:eng",
+						"role": "viewer",
+						"invitationExpiresAt": "2026-11-12T10:00:00.000Z"
+					},
+					"saveInvitationAs": "for-eng",
+					"expect": "APPLIED"
+				},
+				{
+					"op": "authorize",
+					"actor": "user:carol",
+					"action": "read",
+					"expect": { "code": "NOT_FOUND_OR_DENIED" }
+				},
+				{
+					"op": "execute",
+					"actor": "user:bob",
+					"command": { "kind": "acceptInvitation", "invitation": "for-eng" },
+					"expect": "APPLIED"
+				},
+				{
+					"op": "authorize",
+					"actor": "user:carol",
+					"action": "read",
+					"expect": {
+						"code": "ALLOWED",
+						"core": "ALLOWED",
+						"role": "document_viewer",
+						"via": "team:eng"
+					}
+				},
+				{
+					"op": "authorize",
+					"actor": "user:bob",
+					"action": "read",
+					"expect": {
+						"code": "ALLOWED",
+						"core": "ALLOWED",
+						"role": "document_viewer",
+						"via": "team:eng"
+					}
+				}
+			]
+		},
+		{
+			"id": "a71-recovery-owner-lifts-local-group-deny",
+			"kind": "sharing",
+			"requires": [],
+			"derivation": "Contract 5.4 OR-1 and OR-3: a deny stored on the resource reaches its owner through a group. Ordinary checks, a grant and an ownership transfer honour it. Changing or revoking a membership is decided with the resource's own memberships left out, so the owner can lift it. A group can never own.",
+			"start": "2026-11-12T09:00:00.000Z",
+			"seed": {
+				"memberships": [
+					{ "subject": "user:mgr", "role": "manager" },
+					{ "subject": "team:all", "role": "frozen" }
+				]
+			},
+			"groups": [{ "subject": "user:owner", "groups": ["team:all"] }],
+			"steps": [
+				{
+					"op": "authorize",
+					"actor": "user:owner",
+					"action": "update",
+					"expect": {
+						"code": "FORBIDDEN",
+						"core": "EXPLICIT_DENY",
+						"role": "document_frozen",
+						"via": "team:all"
+					}
+				},
+				{
+					"op": "execute",
+					"actor": "user:owner",
+					"command": { "kind": "grantRole", "subject": "user:dave", "role": "viewer" },
+					"expect": "FORBIDDEN"
+				},
+				{
+					"op": "execute",
+					"actor": "user:owner",
+					"command": { "kind": "changeRole", "subject": "user:mgr", "role": "viewer" },
+					"expect": "APPLIED"
+				},
+				{
+					"op": "execute",
+					"actor": "user:owner",
+					"command": { "kind": "transferOwnership", "to": "user:heir" },
+					"expect": "FORBIDDEN"
+				},
+				{
+					"op": "execute",
+					"actor": "user:owner",
+					"command": { "kind": "revokeMember", "subject": "team:all" },
+					"expect": "APPLIED"
+				},
+				{
+					"op": "authorize",
+					"actor": "user:owner",
+					"action": "update",
+					"expect": { "code": "ALLOWED", "core": "ALLOWED", "role": "document_owner" }
+				},
+				{
+					"op": "execute",
+					"actor": "user:owner",
+					"command": { "kind": "transferOwnership", "to": "team:all" },
+					"expect": "GROUP_CANNOT_OWN"
+				}
+			]
+		},
+		{
+			"id": "a71-recovery-identity-deny-is-not-bypassed",
+			"kind": "sharing",
+			"requires": [],
+			"derivation": "Contract 5.4: recovery leaves out only memberships stored on the resource. A deny from the identity adapter's own assignment, here scoped to the workspace above the document, stays in the recovery binding, so the owner may not change or revoke a member. Recovery is not a bypass role.",
+			"start": "2026-11-12T09:00:00.000Z",
+			"seed": { "memberships": [{ "subject": "user:mgr", "role": "manager" }] },
+			"identityAssignments": [
+				{
+					"subject": "user:owner",
+					"role": "workspace_lockdown",
+					"on": "workspace:w1",
+					"appliesTo": "descendants"
+				}
+			],
+			"steps": [
+				{
+					"op": "authorize",
+					"actor": "user:owner",
+					"action": "read",
+					"expect": { "code": "ALLOWED", "core": "ALLOWED", "role": "document_owner" }
+				},
+				{
+					"op": "execute",
+					"actor": "user:owner",
+					"command": { "kind": "changeRole", "subject": "user:mgr", "role": "viewer" },
+					"expect": "FORBIDDEN"
+				},
+				{
+					"op": "execute",
+					"actor": "user:owner",
+					"command": { "kind": "revokeMember", "subject": "user:mgr" },
+					"expect": "FORBIDDEN"
+				},
+				{
+					"op": "authorize",
+					"actor": "user:mgr",
+					"action": "read",
+					"expect": { "code": "ALLOWED", "core": "ALLOWED", "role": "document_manager" }
+				}
+			]
+		}
+	]
+}

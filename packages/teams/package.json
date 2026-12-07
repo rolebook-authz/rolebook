@@ -1,0 +1,74 @@
+{
+	"name": "@rolebook/teams",
+	"version": "1.0.0",
+	"description": "Flat, bounded team principals for Rolebook and Rolebook Sharing.",
+	"type": "module",
+	"sideEffects": false,
+	"license": "Apache-2.0",
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js"
+		},
+		"./sql": {
+			"types": "./dist/sql.d.ts",
+			"import": "./dist/sql.js"
+		},
+		"./better-auth": {
+			"types": "./dist/better-auth.d.ts",
+			"import": "./dist/better-auth.js"
+		},
+		"./sqlite": {
+			"types": "./dist/sqlite.d.ts",
+			"import": "./dist/sqlite.js"
+		}
+	},
+	"scripts": {
+		"build": "bun run clean && tsc -p tsconfig.json",
+		"clean": "test ! -e dist || find dist -mindepth 1 -depth -delete",
+		"typecheck": "tsc -p tsconfig.json --noEmit",
+		"typecheck:tests": "tsc -p tsconfig.tests.json",
+		"test": "bun test tests --timeout 30000",
+		"test:coverage": "bun ../../.github/scripts/check-bun-version.ts && bun test tests --coverage --timeout 30000",
+		"verify": "bun run typecheck && bun run build && bun run typecheck:tests && bun run test:coverage"
+	},
+	"peerDependencies": {
+		"@rolebook/sharing": "^1.0.0",
+		"@rolebook/sharing-postgres": "^1.0.0",
+		"@rolebook/sharing-sqlite": "^1.0.0",
+		"@rolebook/core": "^1.0.0"
+	},
+	"peerDependenciesMeta": {
+		"@rolebook/sharing-postgres": {
+			"optional": true
+		},
+		"@rolebook/sharing-sqlite": {
+			"optional": true
+		}
+	},
+	"devDependencies": {
+		"@electric-sql/pglite": "^0.5.8",
+		"@rolebook/sharing": "workspace:*",
+		"@rolebook/sharing-postgres": "workspace:*",
+		"@rolebook/sharing-sqlite": "workspace:*",
+		"@rolebook/sharing-testkit": "workspace:*",
+		"@types/pg": "^8.23.1",
+		"pg": "^8.23.1"
+	},
+	"author": "Amakinto",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/rolebook-authz/rolebook",
+		"directory": "packages/teams"
+	},
+	"files": [
+		"dist",
+		"README.md",
+		"LICENSE",
+		"NOTICE"
+	],
+	"publishConfig": {
+		"access": "public",
+		"provenance": true
+	}
+}

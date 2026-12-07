@@ -1,0 +1,217 @@
+import type { ResourceRef } from "@rolebook/core";
+import { createBetterAuthMemberRemovedHandler } from "@rolebook/sharing-better-auth";
+import { RolebookConfigurationError } from "./errors.js";
+import {
+	type AnyBetterAuthSharingKit,
+	isKit,
+	kitHasOrganizationMember,
+	runWithMemberRemovalAbsenceGuard,
+} from "./factory.js";
+
+/** The `ResourceRef.type` of a Better Auth user, as `rolebook(kit)` binds every actor. */
+const USER = "user";
+
+/** At most this many candidate resources are read per page. */
+const PAGE_LIMIT = 100;
+
+/** What `removeMemberAccess()` did for one removed organization member. */
+export interface MemberAccessRemoval {
+	/** Direct resource memberships revoked, each through `sharing.execute` (`member.revoked`). */
+	readonly revoked: number;
+	/**
+	 * Resources the removed user owns. Ownership is never revoked here: transfer it with
+	 * `transferOwnership`. While the user is not an organization member it grants nothing.
+	 */
+	readonly owned: number;
+	/**
+	 * Revocations Sharing refused or skipped (for example because the user already rejoined the
+	 * organization (`MEMBER_ACTIVE`), the resource changed concurrently (`SHARING_REVISION_CHANGED`),
+	 * the resource's owner left the organization too, or a governed policy holds the change), by
+	 * code. The membership is still there.
+	 */
+	readonly refused: Readonly<Record<string, number>>;
+}
+
+function sameRef(left: ResourceRef, right: ResourceRef): boolean {
+	return left.type === right.type && left.id === right.id;
+}
+
+/**
+ * Revoke every direct resource membership a user holds in an organization, after Better Auth
+ * removed them from it. Authorization never depended on this: every Sharing operation already
+ * rechecks current organization membership, so a removed user lost access the moment the member
+ * row went. This removes the stale membership rows, so that re-adding the same user to the
+ * organization later does not silently bring their old resource access back.
+ *
+ * Each revocation is an ordinary `revokeMember` command executed as the resource's owner, guarded
+ * by `expectedSharingRevision` from the snapshot and preceded by a current non-membership check so
+ * a delayed cleanup never revokes access granted after the user rejoined the organization. It is
+ * audited (`member.revoked`), bumps the sharing revision, and is fenced and delivered like any
+ * other revocation. Owned resources are counted, not changed.
+ *
+ * A failure on one resource or resource type (for example a transient storage error, or a
+ * hierarchy-enrolled tenant where direct flat adapter enumeration throws
+ * `HierarchyUnavailableError`) does not abort remaining resources or resource types; after all
+ * types have been processed, the function throws an `Error` carrying the underlying failure(s) as
+ * `cause` and the partial `MemberAccessRemoval` summary as `result`.
+ *
+ * `rolebook(kit)` calls this after Better Auth's `/organization/remove-member` and
+ * `/organization/leave`; call it yourself when a member row is deleted any other way.
+ */
+export async function removeMemberAccess(
+	kit: AnyBetterAuthSharingKit,
+	event: { readonly organizationId: string; readonly userId: string },
+): Promise<MemberAccessRemoval> {
+	if (!isKit(kit))
+		throw new RolebookConfigurationError(
+			"FOREIGN_KIT",
+			"removeMemberAccess() requires a kit built by createBetterAuthSharing()",
+		);
+	let captured: { readonly organizationId: string; readonly userId: string } | undefined;
+	// The same validation as the hook adapter: bounded, non-empty IDs, frozen before any read.
+	await createBetterAuthMemberRemovedHandler({
+		onMemberRemoved: (removed) => {
+			captured = removed;
+		},
+	})({ organization: { id: event?.organizationId }, member: { userId: event?.userId } });
+	const { organizationId: tenantId, userId } = captured as NonNullable<typeof captured>;
+	const subject: ResourceRef = Object.freeze({ type: USER, id: userId });
+	const sharing = kit.sharing;
+	let revoked = 0;
+	let owned = 0;
+	const refused: Record<string, number> = {};
+	const failures: unknown[] = [];
+	const recordRefusal = (code: string) => {
+		refused[code] = (refused[code] ?? 0) + 1;
+	};
+	for (const [type, adapter] of Object.entries(kit.adapters)) {
+		try {
+			let cursor: string | undefined;
+			for (;;) {
+				const page = await adapter.listCandidates({
+					tenantId,
+					principals: [subject],
+					includeAllTenantResources: false,
+					resourceIds: [],
+					limit: PAGE_LIMIT,
+					...(cursor === undefined ? {} : { cursor }),
+				});
+				const resourceIds = page.candidates.map((candidate) => candidate.resourceId);
+				let snapshots: readonly Awaited<ReturnType<typeof adapter.readAccessBatch>>[number][];
+				if (resourceIds.length === 0) {
+					snapshots = [];
+				} else {
+					try {
+						snapshots = await adapter.readAccessBatch({
+							tenantId,
+							resourceIds,
+							requiredEligibleSubjects: [],
+						});
+					} catch {
+						// One bad resource snapshot must not skip healthy siblings or later pages.
+						const recovered: Awaited<ReturnType<typeof adapter.readAccessBatch>>[number][] = [];
+						for (const resourceId of resourceIds) {
+							try {
+								const single = await adapter.readAccessBatch({
+									tenantId,
+									resourceIds: [resourceId],
+									requiredEligibleSubjects: [],
+								});
+								recovered.push(...single);
+							} catch (resourceError) {
+								failures.push(resourceError);
+							}
+						}
+						snapshots = recovered;
+					}
+				}
+				for (const snapshot of snapshots) {
+					if (sameRef(snapshot.ownership.subject, subject)) {
+						owned += 1;
+						continue;
+					}
+					if (!snapshot.memberships.some((membership) => sameRef(membership.subject, subject)))
+						continue;
+					try {
+						// Positively confirm no `member` row exists in Better Auth both before invoking Sharing
+						// and inside `applyMutation`'s own transaction boundary so a concurrent rejoin cannot
+						// slip in between the pre-check and the revocation commit.
+						if (await kitHasOrganizationMember(kit, tenantId, userId)) {
+							recordRefusal("MEMBER_ACTIVE");
+							continue;
+						}
+						const { value: result, memberActive } = await runWithMemberRemovalAbsenceGuard(
+							kit,
+							tenantId,
+							userId,
+							() =>
+								sharing.forTenant({ tenantId, actor: snapshot.ownership.subject }).execute({
+									kind: "revokeMember",
+									resource: { type, id: snapshot.resourceId },
+									subject,
+									expectedSharingRevision: snapshot.sharingRevision,
+									// A fresh key per removal: a later removal of the same user, after a re-add and a
+									// new grant, must revoke again rather than replay this one.
+									idempotencyKey: `rolebook-member-removed-${globalThis.crypto.randomUUID()}`,
+								} as never),
+						);
+						if (result.ok) revoked += 1;
+						else if (memberActive) recordRefusal("MEMBER_ACTIVE");
+						else recordRefusal(result.code);
+					} catch (error) {
+						failures.push(error);
+					}
+				}
+				if (page.exhausted || page.nextCursor === undefined) break;
+				cursor = page.nextCursor;
+			}
+		} catch (error) {
+			failures.push(error);
+		}
+	}
+	const summary: MemberAccessRemoval = Object.freeze({
+		revoked,
+		owned,
+		refused: Object.freeze(refused),
+	});
+	if (failures.length > 0) {
+		const cause =
+			failures.length === 1
+				? failures[0]
+				: new AggregateError(
+						failures,
+						`Member access removal failed across ${failures.length} operations`,
+					);
+		const error = new Error(
+			`Member access removal encountered ${failures.length} error(s) for ${userId} in ${tenantId}`,
+			{ cause },
+		) as Error & { readonly result: MemberAccessRemoval };
+		Object.defineProperty(error, "result", { value: summary, enumerable: true });
+		throw error;
+	}
+	return summary;
+}
+
+/** The Better Auth paths after which a member row no longer exists. */
+export const MEMBER_REMOVAL_PATHS: ReadonlySet<string> = new Set([
+	"/organization/remove-member",
+	"/organization/leave",
+]);
+
+/**
+ * The removed member an organization endpoint answered with: `{ member }` from
+ * `/organization/remove-member`, the member itself from `/organization/leave`. An error answer, or
+ * anything without both IDs as strings, is no removal.
+ */
+export function removedMember(
+	returned: unknown,
+): { readonly organizationId: string; readonly userId: string } | undefined {
+	if (typeof returned !== "object" || returned === null) return undefined;
+	const wrapped = (returned as { readonly member?: unknown }).member;
+	const member = typeof wrapped === "object" && wrapped !== null ? wrapped : returned;
+	const organizationId = (member as { readonly organizationId?: unknown }).organizationId;
+	const userId = (member as { readonly userId?: unknown }).userId;
+	return typeof organizationId === "string" && typeof userId === "string"
+		? { organizationId, userId }
+		: undefined;
+}

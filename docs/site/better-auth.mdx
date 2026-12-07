@@ -1,0 +1,1135 @@
+---
+title: Better Auth plugin
+description: "@rolebook/better-auth: Rolebook Sharing as a Better Auth 1.7.14 plugin, with a client plugin and React bindings."
+---
+
+`@rolebook/better-auth` serves the Sharing operations from the Better Auth session. The actor is the
+signed-in user and the tenant is the session's active organization, read from Better Auth's
+authoritative session; nothing in a request body, a client-side scope or a `customSession`
+projection selects them. Decoding, decisions, fences and error mapping are the existing ones of
+`@rolebook/sharing`, its SQL adapters and `@rolebook/server/core`.
+
+| Entry | Use |
+| --- | --- |
+| `@rolebook/better-auth` | Server: `createBetterAuthSharing`, `rolebook`, `getRolebook`, `getRolebookMigrations`, and everything in `/core` |
+| `@rolebook/better-auth/core` | Server: `createBetterAuthCoreBinding`, `buildBetterAuthBindInput`, `parseBetterAuthMemberRoles` for Rolebook Core without Sharing |
+| `@rolebook/better-auth/postgres` | Server only: `createPostgresBetterAuthSharing`, the PostgreSQL-bound kit factory with `PostgresSharingAdapter` adapters |
+| `@rolebook/better-auth/sqlite` | Server only: `createSqliteBetterAuthSharing`, the SQLite-bound kit factory with `SqliteSharingAdapter` adapters |
+| `@rolebook/better-auth/client` | Browser: `rolebookClient`, `createScopeController` |
+| `@rolebook/better-auth/react` | Browser: `RolebookSharingProvider`, `useRolebookScope`, `useCan` |
+
+<InstallNote>
+  The `@rolebook/*` packages are not on npm yet. The npm package named `rolebook` is an unrelated project, so do not install it.
+</InstallNote>
+
+It needs `better-auth` `>=1.7.14 <1.8` with the organization plugin and server-side sessions, and the
+application installs the mandatory `@rolebook/sharing` peer, the SQL adapter it uses, and for the
+browser entries `@rolebook/client`, `nanostores` and (React) `@rolebook/react` with `react`
+`>=18.3 <20`.
+
+## Set up on PostgreSQL
+
+Build the kit before `betterAuth()`: nothing in it needs the `auth` object. Better Auth and Rolebook
+use the very same `pg` pool.
+
+`storage.executor` must be the very object `createPgExecutor(pool)` returns. Strict listing
+(`sharing.listAccessible`) opens its read-only page only on that checked executor. With a proxy or
+wrapper in its place, every page answers `503 ACCESS_LISTING_UNAVAILABLE` (`capability_missing`).
+
+```ts group=postgres-setup
+import { createBetterAuthSharing, getRolebookMigrations, rolebook } from "@rolebook/better-auth";
+import { createHmacInvitationTokens } from "@rolebook/sharing";
+import { createPgExecutor } from "@rolebook/sharing-postgres";
+import { betterAuth } from "better-auth";
+import { organization } from "better-auth/plugins";
+import pg from "pg";
+import { definePolicy, trustedResource } from "@rolebook/core";
+
+const policy = definePolicy({
+  version: "1",
+  resources: {
+    workspace: { actions: ["read"] },
+    project: { parent: "workspace", actions: ["read", "update", "share"] },
+  },
+  roles: {
+    project_owner: { scope: "project", rules: [{ effect: "allow", permission: "project:*" }] },
+    project_editor: {
+      scope: "project",
+      rules: [
+        { effect: "allow", permission: "project:read" },
+        { effect: "allow", permission: "project:update" },
+      ],
+    },
+  },
+});
+
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+
+export const kit = await createBetterAuthSharing({
+  storage: { dialect: "postgres", pool, executor: createPgExecutor(pool) },
+  definition: {
+    policy,
+    resources: {
+      project: {
+        memberRoles: { editor: "project_editor" },
+        ownershipRole: "project_owner",
+        actions: { read: "project:read", update: "project:update", share: "project:share" },
+        management: { members: "project:share", invitations: "project:share", ownership: "project:share" },
+      },
+    },
+  },
+  descriptors: {
+    project: {
+      resourceType: "project",
+      table: ["app", "project"],
+      tenantColumn: "workspace_id",
+      idColumn: "id",
+      resourceVersionColumn: "version",
+      sharingTablePrefix: "project",
+      resourceFromRow: (row) =>
+        trustedResource({ type: "project", id: String(row.id) }, [
+          { type: "workspace", id: String(row.workspace_id) },
+        ]),
+    },
+  },
+  invitationTokens: createHmacInvitationTokens(process.env.ROLEBOOK_INVITATION_KEY ?? ""),
+  listingCursorKey: process.env.ROLEBOOK_LISTING_CURSOR_KEY ?? "",
+});
+
+export const auth = betterAuth({
+  database: pool, // the same pool object
+  emailAndPassword: { enabled: true },
+  plugins: [organization(), rolebook(kit)],
+});
+
+// Better Auth's own migration, then the application's tables, then Rolebook's explicit plan.
+await (await auth.$context).runMigrations();
+await pool.query(
+  "CREATE TABLE IF NOT EXISTS app.project (workspace_id text NOT NULL, id text NOT NULL, version text NOT NULL, PRIMARY KEY (workspace_id, id))",
+);
+await getRolebookMigrations(auth).apply();
+```
+
+The keys come from your secret store (`generateListingCursorKey()` and the invitation-token key
+generator of `@rolebook/sharing`); the factory refuses an empty listing key.
+
+The kit's identity reads Better Auth's `member` and `user` rows (and, with teams, `team` and
+`teamMember`) through the Rolebook executor. Strict `sharing.listAccessible` pages resolve the actor
+with the same function inside the page's own read-only transaction, so a page always reflects
+Better Auth's rows as of that page. A malformed Better Auth directory fails the page closed
+(`503 ACCESS_LISTING_UNAVAILABLE`).
+
+### Versioned policy
+
+With `storage.policyStore`, the kit is registered before it is initialized: building it, registering
+`rolebook(kit)` and serving requests read, seed and migrate nothing. Keep the same order: Better
+Auth's migration, the application's tables, then `getRolebookMigrations(auth).apply()`.
+
+`apply()` does the following:
+
+1. It runs the idempotent policy-store and sharing steps.
+2. It builds the versioned Sharing instance, which seeds and activates the policy on an empty store.
+3. It publishes Sharing, the core and the `"<generation>:<digest>"` label together.
+
+Concurrent calls share one attempt. A failed call can be repeated, and a later call never seeds
+again.
+
+Until then, and after `kit.close()`:
+
+- operations, and `GET /rolebook/scope` for a session with an active organization, answer
+  `503 SHARING_SCHEMA_UNAVAILABLE`;
+- `kit.sharing`, `kit.core`, `kit.policyLabel()` and `getRolebook(auth).forRequest()` throw
+  `RolebookConfigurationError` with the code `MIGRATIONS_PENDING`, or `KIT_CLOSED` after close.
+
+A missing session is still `401`, and no active organization is still `no_active_organization`.
+
+`rolebook(kit)` accepts only a kit `createBetterAuthSharing()` built. Its `init` runs no SQL and
+refuses, with a `RolebookConfigurationError` code: an adapter-backed database or a Better Auth
+without its built-in Kysely database (`ADAPTER_UNSUPPORTED`), stateless sessions
+(`STATELESS_SESSIONS_UNSUPPORTED`), a database object other than the kit's (`DATABASE_MISMATCH`), a
+missing organization plugin (`ORGANIZATION_PLUGIN_REQUIRED`), and a Better Auth model named like a
+Rolebook table (`MODEL_NAME_COLLISION`). `better-auth/minimal` given a database object fails in Better
+Auth itself ("Direct database connection requires Kysely") before any plugin initializes; with an
+adapter it is `ADAPTER_UNSUPPORTED`.
+
+## Set up on SQLite
+
+Better Auth keeps its own raw `bun:sqlite` connection; the kit opens and owns separate Rolebook worker
+connections (`@rolebook/sharing-sqlite/bun-query`) to the same database file, so the two never share
+a transaction. Open the file by its absolute canonical path and configure Better Auth's connection
+yourself; the kit checks these settings and never changes them.
+
+```ts
+import { Database } from "bun:sqlite";
+import { createBetterAuthSharing, getRolebookMigrations, rolebook } from "@rolebook/better-auth";
+import type { CreateBetterAuthSharingOptions } from "@rolebook/better-auth";
+import { betterAuth } from "better-auth";
+import { organization } from "better-auth/plugins";
+
+declare const sharing: Omit<CreateBetterAuthSharingOptions, "storage">; // definition, descriptors, keys
+
+const database = new Database("/srv/app/data/app.db"); // absolute, canonical, existing file
+database.exec("PRAGMA journal_mode = WAL");
+database.exec("PRAGMA foreign_keys = ON");
+database.exec("PRAGMA synchronous = FULL");
+database.exec("PRAGMA busy_timeout = 0");
+
+const kit = await createBetterAuthSharing({ ...sharing, storage: { dialect: "sqlite", database } });
+export const auth = betterAuth({ database, plugins: [organization(), rolebook(kit)] });
+
+await (await auth.$context).runMigrations();
+database.exec(
+  "CREATE TABLE IF NOT EXISTS project (workspace_id TEXT NOT NULL, id TEXT NOT NULL, version TEXT NOT NULL, PRIMARY KEY (workspace_id, id))",
+);
+await getRolebookMigrations(auth).apply();
+
+// Shutdown: close the kit's Rolebook connections first, then the application's database.
+await kit.close();
+database.close();
+```
+
+- The filename must be absolute and equal to its `realpath`, and the connection's `main` database must
+  be that file; in-memory, temporary and `file:` URI databases, relative paths, `.`/`..` segments and
+  symlink aliases are refused (`SQLITE_FILE_IDENTITY`).
+- WAL, `foreign_keys = ON`, `synchronous = FULL` and `busy_timeout = 0` on Better Auth's connection are
+  checked when the kit is built and again by `apply()` (`SQLITE_CONNECTION_POLICY`).
+- With `busy_timeout = 0`, a write that meets the other connection's open write transaction fails
+  instead of waiting on the lock. Better Auth reports its own write error. A conflicting Rolebook
+  core-storage operation fails closed as `503` after the adapter's bounded retries, with no partial
+  Rolebook state. The public plugin endpoint first obtains an authoritative Better Auth session, and
+  that admission may wait while a Better Auth transaction is open, so endpoint requests have no
+  promise of an immediate HTTP `503`, cancellation or latency bound. Nothing retries a failed request
+  for the caller.
+- `kit.close()` closes only the kit's worker connections (idempotent). After that, every Rolebook
+  operation request is refused at admission with `503 SHARING_SCHEMA_UNAVAILABLE`, before the core
+  runs, including on a server that has already answered requests. Teams are PostgreSQL only.
+
+## Lifecycle on your database
+
+`kit.adapters.<type>` is a `RolebookResourceAdapter` from the root entry: the Sharing storage adapter
+and `initializeResource`. The root entry's types name neither SQL adapter package, so an application
+with one of them installed type-checks strictly. For transaction-bound lifecycle work
+(`withLifecycleTransaction`, `initializeResourceInTransaction`, deletion and moves), build the kit
+with `createPostgresBetterAuthSharing()` from `@rolebook/better-auth/postgres` or
+`createSqliteBetterAuthSharing()` from `@rolebook/better-auth/sqlite`. Each accepts only its own
+`storage.dialect` and returns the same kit, typed with that backend's own adapter. Both entries are
+server only.
+
+## Member removal
+
+Every Sharing operation rechecks current organization membership, so a user removed from an
+organization loses access to its resources on their next request, with or without any cleanup. Their
+resource membership rows would otherwise stay, and come back into force if the same user were added to
+the organization again. So by default `rolebook(kit)` revokes them once Better Auth has removed the
+member, through `/organization/remove-member` (an admin removes them) or `/organization/leave`, from
+HTTP or `auth.api`.
+
+Each revocation is an ordinary `revokeMember` command run as the resource's owner, guarded by
+`expectedSharingRevision` and a non-membership recheck so a delayed cleanup never revokes access
+granted after the user rejoined the organization: it is audited as `member.revoked`, bumps the
+resource's sharing revision, and reaches access-change webhooks like any other revocation.
+Resources the removed user owns are not changed; transfer them. The removal has already committed
+when the cleanup runs, so refused revocations and per-type failures (including hierarchy-enrolled
+tenants where direct flat adapter enumeration throws `HierarchyUnavailableError`) are reported to
+`onInternalError` without aborting remaining resource types or changing Better Auth's answer. A
+member row deleted any other way (SQL, organization deletion, an import) runs no hook: call
+[`removeMemberAccess`](#removememberaccess) yourself. Pass `rolebook(kit, { memberRemoval: "retain" })`
+to keep the rows instead.
+
+## Endpoints
+
+The plugin adds `POST /rolebook/v1/sharing.<operation>` for the seven Sharing operations and
+`sharing.executeIfUnchanged`, the conditional form of `sharing.execute`, with the existing wire format, and `GET /rolebook/scope`. They are not Better Auth actions, so they add
+nothing to `auth.api` or to path-inferred client methods. For each operation: Rolebook CSRF
+(same-origin, or an exact `trustedOrigins` origin, whatever Better Auth's own origin settings),
+`application/json`, an authoritative session with an active organization (`401 UNAUTHENTICATED`
+otherwise), the optional `x-rolebook-actor` / `x-rolebook-tenant` headers (a mismatch is
+`401 UNAUTHENTICATED`, after Better Auth's own session read and before any Rolebook core or storage
+call), readiness (`503 SHARING_SCHEMA_UNAVAILABLE` until `apply()` has run, and after
+`kit.close()`), then `@rolebook/server/core`. `GET /rolebook/scope` answers
+`{ status: "ready", scope: { actor, tenant, policy } }`, `{ status: "no_active_organization" }` or
+`401`, and ignores the expected-scope headers. For a static kit, scope does not depend on the Rolebook
+tables. For a versioned kit, scope with an active organization checks readiness first. It answers
+`503 SHARING_SCHEMA_UNAVAILABLE` before `apply()`, after `kit.close()`, or when the readiness probe
+fails or rejects. A request whose readiness probe is in flight when the kit closes answers the same
+503, for operations and for versioned scope.
+
+## Client and React
+
+```ts
+import { createScopeController, rolebookClient } from "@rolebook/better-auth/client";
+import { createAuthClient } from "better-auth/client";
+import { organizationClient } from "better-auth/client/plugins";
+
+export const authClient = createAuthClient({
+  plugins: [organizationClient(), rolebookClient()],
+});
+
+const scope = createScopeController({ rolebook: authClient.rolebook });
+scope.subscribe(() => console.log(scope.getSnapshot().status));
+scope.start(); // focus, page visible, same-origin channel, this client's session changes, any 401
+```
+
+`authClient.rolebook.fetchScope()` reads the scope through Better Auth's configured fetch and base
+URL; `sharingClientFor()` builds the existing `@rolebook/client` POST client for it, with cookies and
+only the actor/tenant refusal headers.
+
+```tsx
+import { RolebookSharingProvider, useCan } from "@rolebook/better-auth/react";
+import { MembersList } from "@rolebook/react";
+
+<RolebookSharingProvider
+  authClient={authClient}
+  scopeContext={mfaLevel} // optional: view identity only, never sent
+  actions={{ members: "share", invitations: "share" }}
+  fallback={<Spinner />}
+  signedOut={<SignIn />}
+  noActiveOrganization={<ChooseOrganization />}
+  unavailable={(code, retry) => <Retry code={code} onRetry={retry} />}
+>
+  <MembersList resource={project} />
+</RolebookSharingProvider>;
+```
+
+Any change of the server scope or `scopeContext` remounts the kit view. While the scope is re-read the
+previous view stays mounted but hidden and `aria-busy`, and a capture-phase fence cancels clicks,
+submits and activation keys inside it, so none of its controls starts an operation; an operation
+already in flight is not cancelled. A closed view's reads reject before any request and its invitation
+tokens are not handed over. `useCan(resource, action)` is a hint, `no_hint` until the server answers.
+On the server the provider renders `fallback` and reads nothing.
+
+## Server-side checks
+
+`getRolebook(auth).forRequest(headers)` binds Sharing to the request's authoritative session. When
+`auth` comes from `betterAuth({ plugins: [organization(), rolebook(kit)] })`, `can()` and
+`forTenant()` are typed by the kit's own resources: an action the resource does not declare is a type
+error. An instance whose plugin list is loosely typed gets string resource types and actions.
+
+```ts group=postgres-setup
+import { getRolebook } from "@rolebook/better-auth";
+
+export async function renameProject(request: Request, projectId: string): Promise<boolean> {
+  const scope = await getRolebook(auth).forRequest(request.headers);
+  // @ts-expect-error "archive" is not an action of the project resource
+  await scope.can({ type: "project", id: projectId }, "archive");
+  return scope.can({ type: "project", id: projectId }, "update");
+}
+```
+
+## Core binding without Sharing
+
+`@rolebook/better-auth/core` binds Better Auth to Rolebook Core alone: no kit, no Sharing tables.
+`createBetterAuthCoreBinding()` returns a `getBinding` for Core's Hono, Express or Fastify
+middleware. Per request it reads Better Auth's authoritative session (cookie cache bypassed), then
+the organization plugin's `getActiveMember`, checks both name the same user and organization, and
+maps each Better Auth role token through `roleMap` to a Rolebook role assigned at the organization's
+workspace resource. Its runtime import graph imports zero `@rolebook/*` modules (its only Rolebook
+import is type-only), so importing it never loads Sharing; `@rolebook/sharing` remains a peer of the
+package's other dependencies. A Hono `Context` can be passed directly as the binding source; with
+Express or Fastify, the `getBinding` callback converts `request.headers` to Web `Headers` first.
+
+```ts
+import { createBetterAuthCoreBinding } from "@rolebook/better-auth/core";
+import { betterAuth } from "better-auth";
+import { organization } from "better-auth/plugins";
+import { Hono } from "hono";
+import pg from "pg";
+import { definePolicy, trustedResource } from "@rolebook/core";
+import { createRolebookMiddleware } from "@rolebook/core/middleware/hono";
+
+const policy = definePolicy({
+  version: "1",
+  resources: { workspace: { actions: ["read", "manage"] } },
+  roles: {
+    workspace_admin: { scope: "workspace", rules: [{ effect: "allow", permission: "workspace:*" }] },
+    workspace_member: {
+      scope: "workspace",
+      rules: [{ effect: "allow", permission: "workspace:read" }],
+    },
+  },
+});
+
+const auth = betterAuth({
+  database: new pg.Pool({ connectionString: process.env.DATABASE_URL }),
+  plugins: [organization()],
+});
+
+const authorization = createRolebookMiddleware({
+  policy,
+  getBinding: createBetterAuthCoreBinding({
+    auth,
+    roleMap: { owner: "workspace_admin", admin: "workspace_admin", member: "workspace_member" },
+  }),
+});
+
+const app = new Hono();
+app.onError(authorization.onError);
+app.post(
+  "/orgs/:org/settings",
+  authorization.requirePermission((context) => ({
+    permission: "workspace:manage",
+    resource: trustedResource({ type: "workspace", id: context.req.param("org") ?? "" }, [], {}),
+  })),
+  (context) => context.text("saved"),
+);
+```
+
+No session, no active organization, or no membership binds nothing: `401`. A member whose mapped
+roles do not allow the permission: `403`. Better Auth stores several roles comma-separated and splits
+them without trimming, so `"member, admin"` is refused, not read as `admin`. Tokens missing from
+`roleMap` are ignored, or with `unknownRole: "reject"` refuse the binding. `loadExtras` adds
+application assignments, team principals, subject attributes or context after the member is
+verified.
+
+The default reads are trusted only when nothing else can answer them. Construction throws
+`BetterAuthCoreConfigurationError` for cookie-only sessions (`STATELESS_SESSIONS_UNSUPPORTED`), a
+missing or duplicated organization plugin, and any plugin or hook that could rewrite the session or
+the member: `customSession`, another plugin's `getSession` or `getActiveMember`, or a request hook
+(`CUSTOM_SESSION_UNSUPPORTED`). The same check runs once more on the effective options of
+`auth.$context` before the first request, since a plugin's `init()` can add hooks or plugins. With
+such a configuration, pass your own authoritative `resolveSession` and `getMember` instead.
+
+## API
+
+Signatures are checked against the built declarations.
+
+## Exports of `@rolebook/better-auth`
+
+### `RolebookConfigurationError`
+
+```ts api="@rolebook/better-auth"
+class RolebookConfigurationError extends SharingConfigurationError<RolebookConfigurationCode> {
+  constructor(code: RolebookConfigurationCode, message: string);
+}
+```
+
+### `RolebookConfigurationCode`
+
+```ts api="@rolebook/better-auth"
+type RolebookConfigurationCode = "FOREIGN_KIT" | "DATABASE_MISMATCH" | "ADAPTER_UNSUPPORTED" | "STATELESS_SESSIONS_UNSUPPORTED" | "ORGANIZATION_PLUGIN_REQUIRED" | "MODEL_NAME_COLLISION" | "TEAMS_REQUIRE_POSTGRES" | "SQLITE_FILE_IDENTITY" | "SQLITE_CONNECTION_POLICY" | "INVALID_OPTIONS" | "MIGRATIONS_PENDING" | "KIT_CLOSED";
+```
+
+### `RolebookUnauthenticatedError`
+
+```ts api="@rolebook/better-auth"
+class RolebookUnauthenticatedError extends Error {
+  readonly code: "UNAUTHENTICATED";
+  constructor(message?: string);
+}
+```
+
+### `BetterAuthSharingKit`
+
+```ts api="@rolebook/better-auth"
+interface BetterAuthSharingKit<TResources extends BetterAuthSharingResources = BetterAuthSharingResources> {
+  readonly dialect: "postgres" | "sqlite";
+  readonly sharing: ResourceSharing<SharingResourcesOf<TResources>> | VersionedResourceSharing<SharingResourcesOf<TResources>>;
+  readonly database: object;
+  readonly core: SharingCore;
+  readonly migrations: RolebookMigrationPlan;
+  readonly schema: Readonly<Record<string, DisabledModel>>;
+  readonly policyLabel: () => string;
+  readonly adapters: {
+    readonly [K in keyof TResources]: RolebookResourceAdapter;
+  };
+  readonly ready: () => Promise<boolean>;
+  readonly close: () => Promise<void>;
+  readonly onInternalError: (error: unknown, request: Request) => void;
+}
+```
+
+### `BetterAuthSharingResource`
+
+```ts api="@rolebook/better-auth"
+type BetterAuthSharingResource<TRole extends string = string, TPermission extends string = string> = Omit<SharingResourceConfiguration<TRole, TPermission>, "adapter">;
+```
+
+### `BetterAuthSharingResources`
+
+```ts api="@rolebook/better-auth"
+type BetterAuthSharingResources = Readonly<Record<string, BetterAuthSharingResource>>;
+```
+
+The resource configurations a kit is built from. The factories infer them with a `const` type
+parameter, so the literal resource types and actions survive into the kit.
+
+### `SharingResourcesOf`
+
+```ts api="@rolebook/better-auth"
+type SharingResourcesOf<TResources extends BetterAuthSharingResources> = {
+  readonly [K in keyof TResources]: TResources[K] & {
+    readonly adapter: SharingAdapter;
+  };
+};
+```
+
+The Sharing configurations of a kit built from `TResources`: each resource with the adapter the kit
+adds. `kit.sharing` is typed by it, and so are `getRolebook(auth).forRequest()`'s `can()` and
+`forTenant()`.
+
+### `AnyBetterAuthSharingKit`
+
+```ts api="@rolebook/better-auth"
+type AnyBetterAuthSharingKit = BetterAuthSharingKit<any>;
+```
+
+A kit of any resource set. A kit's Sharing type is invariant in its resources, so APIs that accept
+every kit (`rolebook`, `removeMemberAccess`) take this.
+
+### `BetterAuthSharingStorage`
+
+```ts api="@rolebook/better-auth"
+type BetterAuthSharingStorage = PostgresStorage | SqliteStorage;
+```
+
+### `CreateBetterAuthSharingOptions`
+
+```ts api="@rolebook/better-auth"
+interface CreateBetterAuthSharingOptions<TResources extends BetterAuthSharingResources = BetterAuthSharingResources> {
+  readonly storage: BetterAuthSharingStorage;
+  readonly betterAuthTables?: BetterAuthTables;
+  readonly definition: {
+    readonly policy: RolebookPolicy;
+    readonly resources: TResources;
+  };
+  readonly descriptors: {
+    readonly [K in keyof TResources]: PostgresTableDescriptor | SqliteTableDescriptor;
+  };
+  readonly invitationTokens: InvitationTokenProtector;
+  readonly listingCursorKey: string | Uint8Array | readonly (string | Uint8Array)[];
+  readonly teams?: {
+    readonly enabled: true;
+  };
+  readonly mapWorkspaceAssignments?: BetterAuthIdentityAdapterOptions["mapWorkspaceAssignments"];
+  readonly inspection?: CreateSharingOptions["inspection"];
+  readonly maxBodyBytes?: number;
+  readonly onInternalError?: (error: unknown, request: Request) => void;
+  readonly sharingOptions?: Pick<CreateSharingOptions, "clock" | "ids" | "mutationRetries" | "mutationBackoffMs" | "mutationWait" | "maxInvitationTtlMs">;
+}
+```
+
+### `createBetterAuthSharing`
+
+```ts api="@rolebook/better-auth"
+function createBetterAuthSharing<const TResources extends BetterAuthSharingResources>(options: CreateBetterAuthSharingOptions<TResources>): Promise<BetterAuthSharingKit<TResources>>;
+```
+
+### `DisabledModel`
+
+```ts api="@rolebook/better-auth"
+interface DisabledModel {
+  readonly modelName: string;
+  readonly fields: Record<string, never>;
+  readonly disableMigration: true;
+}
+```
+
+### `PostgresStorage`
+
+```ts api="@rolebook/better-auth"
+interface PostgresStorage {
+  readonly dialect: "postgres";
+  readonly pool: object;
+  readonly executor: PostgresSqlExecutor;
+  readonly policyStore?: {
+    readonly tablePrefix?: string;
+    readonly schema?: string;
+    readonly seed?: "activate-if-empty" | "require-active";
+    readonly refreshIntervalMs?: number;
+    readonly maxStalenessMs?: number;
+  };
+}
+```
+
+### `RolebookMigrationPlan`
+
+```ts api="@rolebook/better-auth"
+interface RolebookMigrationPlan {
+  readonly dialect: "postgres" | "sqlite";
+  readonly steps: readonly RolebookMigrationStep[];
+  compile(): string;
+  apply(): Promise<void>;
+  rollback(options?: {
+    readonly dropAudit?: boolean;
+  }): readonly RolebookRollbackStep[];
+}
+```
+
+### `RolebookMigrationStep`
+
+```ts api="@rolebook/better-auth"
+interface RolebookMigrationStep {
+  readonly name: string;
+  readonly sql: string;
+}
+```
+
+### `RolebookRollbackStep`
+
+```ts api="@rolebook/better-auth"
+interface RolebookRollbackStep extends RolebookMigrationStep {
+  readonly dataLoss?: string;
+}
+```
+
+### `SqliteStorage`
+
+```ts api="@rolebook/better-auth"
+interface SqliteStorage {
+  readonly dialect: "sqlite";
+  readonly database: BunSqliteRawDatabase;
+  readonly maxConnections?: number;
+}
+```
+
+### `getRolebook`
+
+```ts api="@rolebook/better-auth"
+function getRolebook<TAuth extends RolebookAuthLike>(auth: TAuth): {
+  forRequest(headers: Headers): Promise<RolebookRequestScope<ExtractBetterAuthResources<TAuth>>>;
+};
+```
+
+### `ExtractBetterAuthResources`
+
+```ts api="@rolebook/better-auth"
+type ExtractBetterAuthResources<TAuth> = TAuth extends {
+  readonly options: {
+    readonly plugins?: readonly (infer P)[] | undefined;
+  };
+} ? [
+  Extract<P, RolebookPluginEntry>
+] extends [
+  never
+] ? SharingResourceConfigurations : Extract<P, RolebookPluginEntry> extends {
+  readonly options: {
+    readonly kit: {
+      readonly sharing: ResourceSharing<infer TSharingResources extends SharingResourceConfigurations>;
+    };
+  };
+} ? TSharingResources : SharingResourceConfigurations : SharingResourceConfigurations;
+```
+
+The resources of the kit registered on `auth` through `rolebook(kit)`, read from the typed plugin list
+of `betterAuth({ plugins })`. An instance whose plugin list is loosely typed, or has no `rolebook()`
+entry, gets the untyped `SharingResourceConfigurations`.
+
+### `getRolebookMigrations`
+
+```ts api="@rolebook/better-auth"
+function getRolebookMigrations(auth: RolebookAuthLike): RolebookMigrationPlan;
+```
+
+### `RolebookAuthLike`
+
+```ts api="@rolebook/better-auth"
+interface RolebookAuthLike {
+  readonly options: {
+    readonly plugins?: readonly unknown[];
+  };
+  readonly api: object;
+}
+```
+
+### `RolebookRequestScope`
+
+```ts api="@rolebook/better-auth"
+interface RolebookRequestScope<TResources extends SharingResourceConfigurations = SharingResourceConfigurations> {
+  readonly actor: string;
+  readonly tenant: string;
+  can<TType extends ResourceType<TResources>>(resource: ResourceKey<TType>, action: ActionFor<TResources, TType>): Promise<boolean>;
+  forTenant(): TenantSharing<TResources>;
+}
+```
+
+### `RolebookPlugin`
+
+```ts api="@rolebook/better-auth"
+type RolebookPlugin<TKit extends AnyBetterAuthSharingKit = AnyBetterAuthSharingKit> = ReturnType<typeof rolebook<TKit>>;
+```
+
+### `rolebook`
+
+```ts api="@rolebook/better-auth"
+function rolebook<TKit extends AnyBetterAuthSharingKit>(kit: TKit, options?: RolebookPluginOptions): {
+  id: "rolebook";
+  schema: Readonly<Record<string, import("./factory.js").DisabledModel>>;
+  endpoints: RolebookEndpoints;
+  hooks: {
+    after: {
+      matcher: (context: {
+        readonly path?: string;
+      }) => boolean;
+      handler: import("better-auth").Middleware<import("better-auth").MiddlewareOptions, (inputContext: import("better-auth").MiddlewareInputContext<import("better-auth").MiddlewareOptions>) => Promise<void>>;
+    }[];
+  };
+  options: {
+    readonly kit: TKit;
+  };
+  rateLimit: {
+    window: number;
+    max: number;
+    pathMatcher: (path: string) => boolean;
+  }[];
+  init(ctx: import("better-auth").AuthContext): void;
+};
+```
+
+With the default `memberRemoval: "revoke"`, `hooks.after` holds one hook that runs
+[`removeMemberAccess`](#removememberaccess) after `/organization/remove-member` and
+`/organization/leave`; with `"retain"` it is empty.
+
+### `RolebookPluginOptions`
+
+```ts api="@rolebook/better-auth"
+interface RolebookPluginOptions {
+  readonly memberRemoval?: "revoke" | "retain";
+}
+```
+
+`memberRemoval` decides what happens to a user's resource memberships when Better Auth removes them
+from an organization. See [Member removal](#member-removal).
+
+### `removeMemberAccess`
+
+```ts api="@rolebook/better-auth"
+function removeMemberAccess(kit: AnyBetterAuthSharingKit, event: {
+  readonly organizationId: string;
+  readonly userId: string;
+}): Promise<MemberAccessRemoval>;
+```
+
+Revokes every direct resource membership the user holds in the organization. `rolebook(kit)` calls it
+after a removal; call it yourself when a member row is deleted another way, such as a direct SQL delete
+or an administrative import. Malformed or empty IDs reject before any read. It throws on a storage or
+hierarchy failure, after the revocations that already committed, so it is safe to call again.
+
+### `MemberAccessRemoval`
+
+```ts api="@rolebook/better-auth"
+interface MemberAccessRemoval {
+  readonly revoked: number;
+  readonly owned: number;
+  readonly refused: Readonly<Record<string, number>>;
+}
+```
+
+`revoked` counts memberships removed; `owned` counts resources the user owns, which are never changed
+(transfer them with `transferOwnership`); `refused` counts revocations Sharing refused, by result code,
+for example `NOT_TENANT_MEMBER` when the resource's owner has left the organization too.
+
+### `RolebookInitializeResourceInput`
+
+```ts api="@rolebook/better-auth"
+interface RolebookInitializeResourceInput {
+  readonly tenantId: string;
+  readonly resourceId: string;
+  readonly owner: OwnerRef;
+  readonly actor: ResourceRef;
+  readonly occurredAt: Date;
+}
+```
+
+### `RolebookInitializeResourceResult`
+
+```ts api="@rolebook/better-auth"
+type RolebookInitializeResourceResult = "applied" | "already_initialized" | "identity_ineligible" | "owner_mismatch" | "group_owner" | "not_found";
+```
+
+### `RolebookResourceAdapter`
+
+```ts api="@rolebook/better-auth"
+interface RolebookResourceAdapter extends SharingAdapter {
+  initializeResource(input: RolebookInitializeResourceInput): Promise<RolebookInitializeResourceResult>;
+}
+```
+
+### `BetterAuthTables`
+
+```ts api="@rolebook/better-auth"
+interface BetterAuthTables {
+  readonly schema?: string;
+  readonly user?: string;
+  readonly member?: string;
+  readonly team?: string;
+  readonly teamMember?: string;
+  readonly fields?: {
+    readonly memberId?: string;
+    readonly memberOrganizationId?: string;
+    readonly memberUserId?: string;
+    readonly memberRole?: string;
+    readonly userId?: string;
+    readonly userEmail?: string;
+    readonly userEmailVerified?: string;
+    readonly userName?: string;
+  };
+}
+```
+
+## Exports of `@rolebook/better-auth/core`
+
+The root entry re-exports every one of these.
+
+### `parseBetterAuthMemberRoles`
+
+```ts api="@rolebook/better-auth/core"
+function parseBetterAuthMemberRoles(role: unknown): readonly string[] | undefined;
+```
+
+The distinct role tokens of a member's `role` column in first-seen order, or `undefined` when the
+column is malformed. Tokens are split on commas without trimming, as Better Auth splits them, so a
+token with surrounding whitespace is refused rather than trimmed.
+
+### `buildBetterAuthBindInput`
+
+```ts api="@rolebook/better-auth/core"
+function buildBetterAuthBindInput<TRole extends string>(options: BuildBetterAuthBindInputOptions<TRole>): BindInput<TRole> | undefined;
+```
+
+The Core `BindInput` for a member already loaded by the application. `undefined` when the session
+and member disagree, the role column is malformed, a token is unmapped under
+`unknownRole: "reject"`, or Core's bounds are exceeded. An invalid role map or option throws
+`BetterAuthCoreConfigurationError` with `INVALID_OPTIONS`.
+
+### `createBetterAuthCoreBinding`
+
+```ts api="@rolebook/better-auth/core"
+function createBetterAuthCoreBinding<TRole extends string>(options: CreateBetterAuthCoreBindingOptions<TRole>): (source: BetterAuthBindingSource) => Promise<BindInput<TRole> | undefined>;
+```
+
+A `getBinding` for Core middleware or `createAuthorizer().bind()`. See
+[Core binding without Sharing](#core-binding-without-sharing).
+
+### `BetterAuthCoreConfigurationCode`
+
+```ts api="@rolebook/better-auth/core"
+type BetterAuthCoreConfigurationCode = "ORGANIZATION_PLUGIN_REQUIRED" | "CUSTOM_SESSION_UNSUPPORTED" | "STATELESS_SESSIONS_UNSUPPORTED" | "INVALID_OPTIONS";
+```
+
+### `BetterAuthCoreConfigurationError`
+
+```ts api="@rolebook/better-auth/core"
+class BetterAuthCoreConfigurationError extends Error {
+  readonly code: BetterAuthCoreConfigurationCode;
+  constructor(code: BetterAuthCoreConfigurationCode, message: string);
+}
+```
+
+Thrown at construction, or before the first request is bound, for a configuration the binding
+refuses.
+
+### `BetterAuthRoleMap`
+
+```ts api="@rolebook/better-auth/core"
+type BetterAuthRoleMap<TRole extends string = string> = Readonly<Record<string, TRole | readonly TRole[]>>;
+```
+
+### `BetterAuthBindingExtras`
+
+```ts api="@rolebook/better-auth/core"
+interface BetterAuthBindingExtras<TRole extends string = string> {
+  readonly subjectAttributes?: Readonly<Record<string, unknown>> | undefined;
+  readonly principals?: readonly ResourceRef[] | undefined;
+  readonly extraAssignments?: readonly RoleAssignment<TRole>[] | undefined;
+  readonly context?: Readonly<Record<string, unknown>> | undefined;
+}
+```
+
+### `BuildBetterAuthBindInputOptions`
+
+```ts api="@rolebook/better-auth/core"
+interface BuildBetterAuthBindInputOptions<TRole extends string = string> extends BetterAuthBindingExtras<TRole> {
+  readonly session: {
+    readonly userId: string;
+    readonly activeOrganizationId: string;
+  };
+  readonly member: {
+    readonly userId: string;
+    readonly organizationId: string;
+    readonly role: string;
+  };
+  readonly roleMap: BetterAuthRoleMap<TRole>;
+  readonly subjectType?: string | undefined;
+  readonly workspaceResourceType?: string | undefined;
+  readonly appliesTo?: "self" | "descendants" | undefined;
+  readonly unknownRole?: "ignore" | "reject" | undefined;
+}
+```
+
+### `BetterAuthCoreAuthPluginLike`
+
+```ts api="@rolebook/better-auth/core"
+interface BetterAuthCoreAuthPluginLike {
+  readonly id?: string | undefined;
+  readonly endpoints?: Readonly<Record<string, unknown>> | undefined;
+  readonly hooks?: {
+    readonly before?: readonly unknown[] | undefined;
+    readonly after?: readonly unknown[] | undefined;
+  } | undefined;
+}
+```
+
+### `BetterAuthCoreAuthOptionsLike`
+
+```ts api="@rolebook/better-auth/core"
+interface BetterAuthCoreAuthOptionsLike {
+  readonly database?: unknown;
+  readonly secondaryStorage?: unknown;
+  readonly hooks?: {
+    readonly before?: unknown;
+    readonly after?: unknown;
+  } | undefined;
+  readonly plugins?: readonly BetterAuthCoreAuthPluginLike[] | undefined;
+}
+```
+
+### `BetterAuthCoreAuthLike`
+
+```ts api="@rolebook/better-auth/core"
+interface BetterAuthCoreAuthLike {
+  readonly options?: BetterAuthCoreAuthOptionsLike | undefined;
+  readonly $context?: PromiseLike<{
+    readonly options?: BetterAuthCoreAuthOptionsLike | undefined;
+  }> | undefined;
+  readonly api: {
+    readonly getSession?: ((input: {
+      readonly headers: Headers;
+      readonly query?: {
+        readonly disableCookieCache?: boolean;
+      };
+    }) => Promise<unknown>) | undefined;
+    readonly getActiveMember?: ((input: {
+      readonly headers: Headers;
+    }) => Promise<unknown>) | undefined;
+  };
+}
+```
+
+The parts of a `betterAuth()` instance the binding reads. A real instance fits with no cast.
+
+### `BetterAuthCoreSession`
+
+```ts api="@rolebook/better-auth/core"
+interface BetterAuthCoreSession {
+  readonly userId: string;
+  readonly activeOrganizationId: string | null | undefined;
+}
+```
+
+### `BetterAuthCoreMember`
+
+```ts api="@rolebook/better-auth/core"
+interface BetterAuthCoreMember {
+  readonly userId: string;
+  readonly organizationId: string;
+  readonly role: string;
+}
+```
+
+### `CreateBetterAuthCoreBindingOptions`
+
+```ts api="@rolebook/better-auth/core"
+interface CreateBetterAuthCoreBindingOptions<TRole extends string = string> {
+  readonly auth?: BetterAuthCoreAuthLike | undefined;
+  readonly roleMap: BetterAuthRoleMap<TRole>;
+  readonly subjectType?: string | undefined;
+  readonly workspaceResourceType?: string | undefined;
+  readonly appliesTo?: "self" | "descendants" | undefined;
+  readonly unknownRole?: "ignore" | "reject" | undefined;
+  readonly resolveSession?: ((headers: Headers) => Promise<BetterAuthCoreSession | null | undefined>) | undefined;
+  readonly getMember?: ((input: {
+    readonly organizationId: string;
+    readonly userId: string;
+    readonly headers: Headers;
+  }) => Promise<BetterAuthCoreMember | null | undefined>) | undefined;
+  readonly loadExtras?: ((input: {
+    readonly organizationId: string;
+    readonly userId: string;
+    readonly memberRoles: readonly string[];
+    readonly headers: Headers;
+  }) => Promise<BetterAuthBindingExtras<TRole> | undefined>) | undefined;
+}
+```
+
+### `BetterAuthBindingSource`
+
+```ts api="@rolebook/better-auth/core"
+type BetterAuthBindingSource = Headers | Request | {
+  readonly req: {
+    readonly raw: Request;
+  };
+};
+```
+
+`Headers`, a `Request`, or a Hono `Context`.
+
+## Exports of `@rolebook/better-auth/postgres`
+
+### `createPostgresBetterAuthSharing`
+
+```ts api="@rolebook/better-auth/postgres"
+function createPostgresBetterAuthSharing<const TResources extends BetterAuthSharingResources>(options: CreatePostgresBetterAuthSharingOptions<TResources>): Promise<PostgresBetterAuthSharingKit<TResources>>;
+```
+
+### `CreatePostgresBetterAuthSharingOptions`
+
+```ts api="@rolebook/better-auth/postgres"
+type CreatePostgresBetterAuthSharingOptions<TResources extends BetterAuthSharingResources = BetterAuthSharingResources> = Omit<CreateBetterAuthSharingOptions<TResources>, "storage" | "descriptors"> & {
+  readonly storage: PostgresStorage;
+  readonly descriptors: {
+    readonly [K in keyof TResources]: PostgresResourceDescriptor;
+  };
+};
+```
+
+### `PostgresBetterAuthSharingKit`
+
+```ts api="@rolebook/better-auth/postgres"
+type PostgresBetterAuthSharingKit<TResources extends BetterAuthSharingResources = BetterAuthSharingResources> = Omit<BetterAuthSharingKit<TResources>, "dialect" | "adapters"> & {
+  readonly dialect: "postgres";
+  readonly adapters: {
+    readonly [K in keyof TResources]: PostgresSharingAdapter;
+  };
+};
+```
+
+## Exports of `@rolebook/better-auth/sqlite`
+
+### `createSqliteBetterAuthSharing`
+
+```ts api="@rolebook/better-auth/sqlite"
+function createSqliteBetterAuthSharing<const TResources extends BetterAuthSharingResources>(options: CreateSqliteBetterAuthSharingOptions<TResources>): Promise<SqliteBetterAuthSharingKit<TResources>>;
+```
+
+### `CreateSqliteBetterAuthSharingOptions`
+
+```ts api="@rolebook/better-auth/sqlite"
+type CreateSqliteBetterAuthSharingOptions<TResources extends BetterAuthSharingResources = BetterAuthSharingResources> = Omit<CreateBetterAuthSharingOptions<TResources>, "storage" | "descriptors" | "teams"> & {
+  readonly storage: SqliteStorage;
+  readonly descriptors: {
+    readonly [K in keyof TResources]: SqliteResourceDescriptor;
+  };
+};
+```
+
+### `SqliteBetterAuthSharingKit`
+
+```ts api="@rolebook/better-auth/sqlite"
+type SqliteBetterAuthSharingKit<TResources extends BetterAuthSharingResources = BetterAuthSharingResources> = Omit<BetterAuthSharingKit<TResources>, "dialect" | "adapters"> & {
+  readonly dialect: "sqlite";
+  readonly adapters: {
+    readonly [K in keyof TResources]: SqliteSharingAdapter;
+  };
+};
+```
+
+## Exports of `@rolebook/better-auth/client`
+
+### `createScopeController`
+
+```ts api="@rolebook/better-auth/client"
+function createScopeController(options: ScopeControllerOptions): ScopeController;
+```
+
+### `ScopeState`
+
+```ts api="@rolebook/better-auth/client"
+type ScopeState = {
+  readonly status: "inert";
+} | {
+  readonly status: "verifying";
+  readonly previous?: ReadyScope;
+  readonly epoch: number;
+} | ReadyScope | {
+  readonly status: "signed_out";
+} | {
+  readonly status: "no_active_organization";
+} | {
+  readonly status: "unavailable";
+  readonly code: string;
+};
+```
+
+### `rolebookClient`
+
+```ts api="@rolebook/better-auth/client"
+function rolebookClient(): {
+  id: "rolebook";
+  $InferServerPlugin: RolebookPlugin;
+  getAtoms: () => {
+    $rolebookScopeSignal: import("nanostores").PreinitializedWritableAtom<boolean> & object;
+  };
+  atomListeners: {
+    signal: "$rolebookScopeSignal";
+    matcher: typeof changesScope;
+    callback: () => void;
+  }[];
+  getActions: ($fetch: unknown, _store: unknown, options: unknown) => {
+    rolebook: RolebookActions;
+  };
+};
+```
+
+### `RolebookActions`
+
+```ts api="@rolebook/better-auth/client"
+interface RolebookActions {
+  fetchScope(signal?: AbortSignal): Promise<ScopeRead>;
+  sharingClientFor(server: ServerScope, sharingBase: string, onUnauthenticated: () => void): RolebookSharingClient;
+  register(controller: {
+    localChange(): void;
+  }): () => void;
+}
+```
+
+### `ScopeRead`
+
+```ts api="@rolebook/better-auth/client"
+type ScopeRead = {
+  readonly kind: "ready";
+  readonly scope: ServerScope;
+  readonly sharingBase: string;
+} | {
+  readonly kind: "no_active_organization";
+} | {
+  readonly kind: "signed_out";
+} | {
+  readonly kind: "unavailable";
+  readonly code: string;
+};
+```
+
+## Exports of `@rolebook/better-auth/react`
+
+### `RolebookSharingProvider`
+
+```ts api="@rolebook/better-auth/react"
+function RolebookSharingProvider(props: RolebookSharingProviderProps): ReactNode;
+```
+
+### `RolebookSharingProviderProps`
+
+```ts api="@rolebook/better-auth/react"
+type RolebookSharingProviderProps = Omit<SharingProviderProps, "client" | "scope"> & {
+  readonly authClient: {
+    readonly rolebook: RolebookActions;
+  };
+  readonly scopeContext?: SharingScope["context"];
+  readonly fallback?: ReactNode;
+  readonly signedOut?: ReactNode;
+  readonly noActiveOrganization?: ReactNode;
+  readonly unavailable?: (code: string, retry: () => void) => ReactNode;
+};
+```
+
+### `useRolebookScope`
+
+```ts api="@rolebook/better-auth/react"
+function useRolebookScope(): ScopeState;
+```
+
+### `useCan`
+
+```ts api="@rolebook/better-auth/react"
+function useCan(resource: SharingResource, action: string, options?: UseCanOptions): UseCanResult;
+```

@@ -1,0 +1,33 @@
+{
+	"kid": "sk_0fb429ac6adee417",
+	"publicKey": "nuK0_qwNBhQhVzk1J9KiVQyVHbTJhCCQZo_aAFnhpBo",
+	"privateKey": "MC4CAQAwBQYDK2VwBCIEILJiupwAwbDUJQ1-R3P1X21f74fkU1nRBJeuXW-8-LtL",
+	"frame": {
+		"type": "command",
+		"v": 1,
+		"id": "cmd_1",
+		"commandId": "cmd_1",
+		"environmentId": "env_test",
+		"seq": 1,
+		"issuedAt": "2026-11-01T12:00:00.000Z",
+		"expiresAt": "2026-11-01T12:01:00.000Z",
+		"kid": "sk_0fb429ac6adee417",
+		"name": "sharing.execute",
+		"params": {
+			"tenantId": "ws_1",
+			"change": {
+				"kind": "grantRole",
+				"resource": {
+					"type": "document",
+					"id": "doc_one"
+				},
+				"subject": {
+					"type": "user",
+					"id": "usr_dana"
+				},
+				"role": "viewer"
+			}
+		}
+	},
+	"sig": "_O5DtWk_MCPPwi8EXlkEUqK_yMQ5sfALj_DOKXwmU1rbEEAWUhO6byR3KsSvpKpTnOsWQMr2-1KiXRkAkG5XCA"
+}

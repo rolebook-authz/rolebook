@@ -1,0 +1,272 @@
+import { z } from "zod";
+import { DESIRED_STATE_TTL_MS, MUTATION_TTL_MS, READ_TTL_MS } from "./constants.js";
+import {
+	AccessView,
+	Change,
+	ChangePreview,
+	Counter,
+	Customer,
+	CustomRole,
+	ExecuteOutcome,
+	Explanation,
+	GuardrailsDocument,
+	Hash,
+	ImpactReport,
+	Item,
+	OpaqueId,
+	Person,
+	PersonAccessPage,
+	Ref,
+	RolesDocument,
+	TenantRolesResult,
+	Timestamp,
+} from "./wire.js";
+
+const page = <T extends z.ZodType>(item: T) =>
+	z.strictObject({ items: z.array(item), nextCursor: z.string().nullable() });
+const paging = {
+	query: z.string().optional(),
+	cursor: z.string().optional(),
+	limit: z.number().int().min(1).max(100),
+};
+const tenant = { tenantId: OpaqueId };
+const GovernanceStatus = z.enum([
+	"PENDING",
+	"APPROVED",
+	"REJECTED",
+	"APPLIED",
+	"VOID",
+	"REFUSED",
+	"UNAVAILABLE",
+	"UNKNOWN_REQUEST",
+]);
+export const commandSchemas = {
+	"directory.listCustomers": { params: z.strictObject(paging), result: page(Customer) },
+	"directory.getCustomer": {
+		params: z.strictObject(tenant),
+		result: z.strictObject({ customer: Customer }),
+	},
+	"directory.searchPeople": {
+		params: z.strictObject({
+			...tenant,
+			query: z.string().min(1).max(100),
+			limit: z.number().int().min(1).max(50),
+			kinds: z.array(z.enum(["person", "team"])).optional(),
+		}),
+		result: z.strictObject({ items: z.array(Person) }),
+	},
+	"directory.getPeople": {
+		params: z.strictObject({ ...tenant, subjects: z.array(Ref).min(1).max(50) }),
+		result: z.strictObject({ items: z.array(Person) }),
+	},
+	"directory.listResources": {
+		params: z.strictObject({ ...tenant, ...paging, type: OpaqueId }),
+		result: page(Item),
+	},
+	"access.describe": { params: z.strictObject({ ...tenant, resource: Ref }), result: AccessView },
+	"access.forPerson": {
+		params: z.strictObject({
+			...tenant,
+			subject: Ref,
+			type: OpaqueId,
+			cursor: z.string().optional(),
+			limit: z.number().int().min(1).max(50),
+		}),
+		result: PersonAccessPage,
+	},
+	"access.explain": {
+		params: z.strictObject({
+			...tenant,
+			subject: Ref,
+			resource: Ref,
+			action: z.string().min(1),
+			field: z.string().optional(),
+		}),
+		result: Explanation,
+	},
+	"access.previewChange": {
+		params: z.strictObject({ ...tenant, change: Change }),
+		result: ChangePreview,
+	},
+	"policy.preview": { params: z.strictObject({ document: RolesDocument }), result: ImpactReport },
+	"tenantRoles.preview": {
+		params: z.strictObject({ ...tenant, roles: z.array(CustomRole) }),
+		result: ImpactReport,
+	},
+	"tenantRoles.usage": {
+		params: z.strictObject({
+			...tenant,
+			roles: z.array(z.strictObject({ resourceType: OpaqueId, label: z.string() })),
+		}),
+		result: z.strictObject({
+			usage: z.array(
+				z.strictObject({
+					resourceType: OpaqueId,
+					label: z.string(),
+					memberships: Counter,
+					invitations: Counter,
+				}),
+			),
+		}),
+	},
+	// Read-only: the governance requests the console principal may see in one tenant. Appended
+	// under the existing `access.read` capability, so `hello` stays readable by older consoles.
+	"governance.listRequests": {
+		params: z.strictObject({
+			...tenant,
+			status: z.array(GovernanceStatus).min(1).max(8).optional(),
+			resource: Ref.optional(),
+			cursor: z.string().max(1024).optional(),
+			limit: z.number().int().min(1).max(100),
+		}),
+		result: z.discriminatedUnion("status", [
+			z.strictObject({
+				status: z.literal("OK"),
+				items: z.array(
+					z.strictObject({
+						requestId: OpaqueId,
+						commandKind: z.enum(["grantRole", "changeRole", "revokeMember", "transferOwnership"]),
+						resource: Ref,
+						status: GovernanceStatus,
+						createdAt: z.number().int().nonnegative(),
+						expiresAt: z.number().int().nonnegative(),
+						requester: Ref,
+						approvalCount: z.number().int().nonnegative(),
+						threshold: z.number().int().nonnegative(),
+					}),
+				),
+				nextCursor: z.string().nullable(),
+				exhausted: z.boolean(),
+			}),
+			z.strictObject({ status: z.literal("UNAVAILABLE") }),
+		]),
+	},
+	// Read-only: delegation grants where the console principal is the represented subject or the
+	// issuer (`role`), exactly as `DelegationGrantService.listGrants` answers it.
+	"delegation.listGrants": {
+		params: z.strictObject({
+			...tenant,
+			role: z.enum(["representedSubject", "issuer"]).optional(),
+			includeRevoked: z.boolean().optional(),
+			includeExpired: z.boolean().optional(),
+			includeInactive: z.boolean().optional(),
+			cursor: z.string().max(1024).optional(),
+			limit: z.number().int().min(1).max(100),
+		}),
+		result: z.strictObject({
+			grants: z.array(
+				z.strictObject({
+					id: OpaqueId,
+					representedSubject: Ref,
+					issuer: Ref,
+					delegate: Ref,
+					revision: z.number().int().nonnegative(),
+					expiresAt: z.number().int().nonnegative(),
+					status: z.enum(["revoked", "expired", "scheduled", "active"]),
+				}),
+			),
+			nextCursor: z.string().nullable(),
+		}),
+	},
+	"command.lookup": {
+		params: z.strictObject({
+			...tenant,
+			commandId: OpaqueId,
+			resource: Ref,
+			executeExpiresAt: Timestamp,
+		}),
+		result: z.discriminatedUnion("found", [
+			z.strictObject({ found: z.literal(false), definitive: z.boolean() }),
+			z.strictObject({ found: z.literal(true), sharingRevision: z.string() }),
+		]),
+	},
+	"sharing.execute": {
+		params: z.strictObject({ ...tenant, change: Change }),
+		result: ExecuteOutcome,
+	},
+	"policy.activate": {
+		params: z.strictObject({ number: Counter, hash: Hash, document: RolesDocument }),
+		result: z.strictObject({ number: Counter, hash: Hash }),
+	},
+	// The whole set replaces the active one, for the whole environment. A set with no policies
+	// turns guardrails off. `hash` is the SHA-256 of the canonical JSON of `document` as sent.
+	"guardrails.activate": {
+		params: z.strictObject({ number: Counter, hash: Hash, document: GuardrailsDocument }),
+		result: z.strictObject({ number: Counter, hash: Hash }),
+	},
+	"tenantRoles.set": {
+		params: z.strictObject({
+			...tenant,
+			revision: Counter,
+			hash: Hash,
+			roles: z.array(CustomRole),
+		}),
+		result: TenantRolesResult,
+	},
+} as const;
+export type CommandName = keyof typeof commandSchemas;
+export const CommandName = z.enum(Object.keys(commandSchemas) as [CommandName, ...CommandName[]]);
+export type CommandParams<N extends CommandName> = z.infer<(typeof commandSchemas)[N]["params"]>;
+export type CommandResult<N extends CommandName> = z.infer<(typeof commandSchemas)[N]["result"]>;
+
+/**
+ * The longest signed window the console issues for each command: desired state 120 s, changes and
+ * previews 60 s, every other read 15 s. A connector refuses a longer window.
+ */
+export const COMMAND_TTL_MS: Readonly<Record<CommandName, number>> = Object.freeze({
+	"directory.listCustomers": READ_TTL_MS,
+	"directory.getCustomer": READ_TTL_MS,
+	"directory.searchPeople": READ_TTL_MS,
+	"directory.getPeople": READ_TTL_MS,
+	"directory.listResources": READ_TTL_MS,
+	"access.describe": READ_TTL_MS,
+	"access.forPerson": READ_TTL_MS,
+	"access.previewChange": MUTATION_TTL_MS,
+	"access.explain": READ_TTL_MS,
+	"policy.preview": MUTATION_TTL_MS,
+	"tenantRoles.preview": MUTATION_TTL_MS,
+	"tenantRoles.usage": READ_TTL_MS,
+	"governance.listRequests": READ_TTL_MS,
+	"delegation.listGrants": READ_TTL_MS,
+	"command.lookup": READ_TTL_MS,
+	"sharing.execute": MUTATION_TTL_MS,
+	"policy.activate": DESIRED_STATE_TTL_MS,
+	"guardrails.activate": DESIRED_STATE_TTL_MS,
+	"tenantRoles.set": DESIRED_STATE_TTL_MS,
+});
+
+export function commandTtlMs(name: CommandName): number {
+	const ttl = COMMAND_TTL_MS[name];
+	if (ttl === undefined) throw new TypeError("Unknown command");
+	return ttl;
+}
+/**
+ * The command context is required to enforce the invitation-only result field, and that a
+ * `guardrails.activate` success names the set that was asked for.
+ */
+export function parseCommandResult<N extends CommandName>(
+	name: N,
+	params: CommandParams<N>,
+	value: unknown,
+): CommandResult<N> {
+	const result = commandSchemas[name].result.parse(value);
+	if (
+		name === "sharing.execute" &&
+		"invitation" in result &&
+		result.invitation &&
+		"change" in params &&
+		params.change.kind !== "issueInvitation"
+	)
+		throw new Error("Invitation result for non-invitation command");
+	// A success means the requested set is the active one. Any other pair is not an answer to this
+	// command, and a console must not record it.
+	if (
+		name === "guardrails.activate" &&
+		"number" in result &&
+		"number" in params &&
+		"hash" in params &&
+		(result.number !== params.number || result.hash !== params.hash)
+	)
+		throw new Error("Guardrails result for another set");
+	return result as CommandResult<N>;
+}

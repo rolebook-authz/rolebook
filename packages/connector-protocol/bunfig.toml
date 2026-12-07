@@ -1,0 +1,15 @@
+env = false
+
+[test]
+# The wire protocol is gated here. The conformance suite under src/testing runs against a real
+# connector in @rolebook/connector, so src/testing is excluded, along with dist and tests.
+# @rolebook/guardrails is the authority the guardrails grammar is compared with, not code under test.
+coverageThreshold = { lines = 0.98, functions = 1.0 }
+coverageSkipTestFiles = true
+coveragePathIgnorePatterns = [
+	"../../dist/**",
+	"../http/**",
+	"../guardrails/**",
+	"src/testing/**",
+	"tests/**",
+]

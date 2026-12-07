@@ -1,0 +1,81 @@
+{
+	"name": "@rolebook/cli",
+	"version": "1.0.0",
+	"description": "The rolebook command: set up Rolebook, check a setup, explain decisions, read and change access on your own Rolebook server, and run a local MCP server.",
+	"type": "module",
+	"sideEffects": false,
+	"license": "Apache-2.0",
+	"bin": {
+		"rolebook": "./dist/bin.js"
+	},
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js"
+		}
+	},
+	"engines": {
+		"node": ">=24"
+	},
+	"scripts": {
+		"build": "bun run clean && tsc -p tsconfig.json && chmod +x dist/bin.js",
+		"clean": "test ! -e dist || find dist -mindepth 1 -depth -delete",
+		"typecheck": "tsc -p tsconfig.json --noEmit",
+		"typecheck:tests": "tsc -p tsconfig.tests.json",
+		"test": "bun test tests",
+		"test:coverage": "bun ../../.github/scripts/check-bun-version.ts && bun test tests --coverage",
+		"verify": "bun run typecheck && bun run typecheck:tests && bun run build && bun run test:coverage"
+	},
+	"dependencies": {
+		"@rolebook/client": "workspace:*",
+		"@rolebook/http": "workspace:*",
+		"pg": "^8.23.1"
+	},
+	"peerDependencies": {
+		"@rolebook/sharing": "^1.0.0",
+		"@rolebook/core": "^1.0.0",
+		"@rolebook/sharing-postgres": "^1.0.0",
+		"@rolebook/sharing-sqlite": "^1.0.0",
+		"@rolebook/guardrails": "^1.0.0",
+		"@rolebook/migrate": "^1.0.0"
+	},
+	"devDependencies": {
+		"@rolebook/server": "workspace:*",
+		"@rolebook/sharing": "workspace:*",
+		"@types/pg": "^8.23.1",
+		"@rolebook/sharing-postgres": "workspace:*",
+		"@rolebook/sharing-sqlite": "workspace:*",
+		"@rolebook/guardrails": "workspace:*",
+		"@rolebook/migrate": "workspace:*"
+	},
+	"author": "Amakinto",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/rolebook-authz/rolebook",
+		"directory": "packages/cli"
+	},
+	"files": [
+		"dist",
+		"README.md",
+		"LICENSE",
+		"NOTICE"
+	],
+	"publishConfig": {
+		"access": "public",
+		"provenance": true
+	},
+	"peerDependenciesMeta": {
+		"@rolebook/sharing-postgres": {
+			"optional": true
+		},
+		"@rolebook/sharing-sqlite": {
+			"optional": true
+		},
+		"@rolebook/guardrails": {
+			"optional": true
+		},
+		"@rolebook/migrate": {
+			"optional": true
+		}
+	}
+}

@@ -1,0 +1,564 @@
+{
+	"$schema": "https://json-schema.org/draft/2020-12/schema",
+	"$id": "relationship-acceptance-v1.schema.json",
+	"title": "ROLEBOOK-71 relationship acceptance fixtures, version 1",
+	"description": "Hand-authored desired outcomes of the amended production contract N71-D. Every object is closed. Size bounds (cases, list items, object keys, text length, expanded assignments) are enforced by the loader in fixture.ts, because the shared validator deliberately supports no maximum keywords. A reference is the text type:id, split at the first colon.",
+	"type": "object",
+	"additionalProperties": false,
+	"required": ["suite", "version", "contract", "policies", "sharingLab", "cases"],
+	"properties": {
+		"suite": { "const": "relationship-acceptance" },
+		"version": { "const": 1 },
+		"contract": { "const": "N71-D/2026-11-12" },
+		"policies": {
+			"type": "object",
+			"additionalProperties": {
+				"oneOf": [{ "$ref": "#/$defs/policy" }, { "$ref": "#/$defs/derivedPolicy" }]
+			}
+		},
+		"sharingLab": { "$ref": "#/$defs/sharingLab" },
+		"cases": {
+			"type": "array",
+			"minItems": 1,
+			"items": {
+				"oneOf": [
+					{ "$ref": "#/$defs/policyCase" },
+					{ "$ref": "#/$defs/chainCase" },
+					{ "$ref": "#/$defs/decisionCase" },
+					{ "$ref": "#/$defs/preflightCase" },
+					{ "$ref": "#/$defs/sharingCase" }
+				]
+			}
+		}
+	},
+	"$defs": {
+		"name": { "type": "string", "pattern": "^[a-z][a-z0-9_-]*$" },
+		"ref": { "type": "string", "pattern": "^[a-z][a-z0-9_]*:[A-Za-z0-9_.-]+$" },
+		"refs": { "type": "array", "items": { "$ref": "#/$defs/ref" } },
+		"instant": {
+			"type": "string",
+			"pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+		},
+		"caseId": { "type": "string", "pattern": "^a71-[a-z0-9]+(-[a-z0-9]+)*$" },
+		"researchId": { "type": "string", "pattern": "^q[0-9]+-[a-z0-9]+(-[a-z0-9]+)*$" },
+		"capabilities": {
+			"type": "array",
+			"items": { "type": "string", "pattern": "^(core|sharing)\\.[a-z]+(-[a-z]+)*/[0-9]+$" }
+		},
+		"derivation": { "type": "string", "minLength": 20 },
+		"permission": { "type": "string", "pattern": "^[a-z][a-z0-9_]*:[a-z][a-z0-9_]*$" },
+		"rulePermission": {
+			"type": "string",
+			"pattern": "^[a-z][a-z0-9_]*:([a-z][a-z0-9_]*|\\*)$"
+		},
+		"field": { "type": "string", "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)*$" },
+		"coreCode": { "enum": ["ALLOWED", "NOT_GRANTED", "EXPLICIT_DENY"] },
+		"appliesTo": { "enum": ["self", "descendants"] },
+		"policy": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["resources", "roles"],
+			"properties": {
+				"version": { "type": "string", "minLength": 1 },
+				"resources": {
+					"type": "object",
+					"additionalProperties": { "$ref": "#/$defs/resourceDefinition" }
+				},
+				"roles": { "type": "object", "additionalProperties": { "$ref": "#/$defs/role" } }
+			}
+		},
+		"resourceDefinition": {
+			"description": "recursive and repeat accept any JSON value so that grammar cases can state malformed input; repeat exists only as the rejected alternative spelling.",
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["actions"],
+			"properties": {
+				"actions": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/name" } },
+				"parent": { "$ref": "#/$defs/name" },
+				"recursive": true,
+				"repeat": true
+			}
+		},
+		"role": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["scope", "rules"],
+			"properties": {
+				"scope": { "$ref": "#/$defs/name" },
+				"rules": { "type": "array", "items": { "$ref": "#/$defs/rule" } }
+			}
+		},
+		"rule": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["effect", "permission"],
+			"properties": {
+				"effect": { "enum": ["allow", "deny"] },
+				"permission": { "$ref": "#/$defs/rulePermission" },
+				"fields": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } }
+			}
+		},
+		"derivedPolicy": {
+			"description": "The named policy with recursive: true added to the listed types and nothing else changed.",
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["sameAs", "recursive"],
+			"properties": {
+				"sameAs": { "$ref": "#/$defs/name" },
+				"recursive": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/name" } }
+			}
+		},
+		"sharingLab": {
+			"description": "The one resource every sharing case runs on, through the real @rolebook/sharing memory adapter.",
+			"type": "object",
+			"additionalProperties": false,
+			"required": [
+				"tenant",
+				"tenantScope",
+				"policy",
+				"resource",
+				"ancestors",
+				"owner",
+				"ownershipRole",
+				"memberRoles",
+				"actions",
+				"management"
+			],
+			"properties": {
+				"tenant": { "type": "string", "minLength": 1 },
+				"tenantScope": { "$ref": "#/$defs/ref" },
+				"policy": { "$ref": "#/$defs/name" },
+				"resource": { "$ref": "#/$defs/ref" },
+				"ancestors": { "$ref": "#/$defs/refs" },
+				"owner": { "$ref": "#/$defs/ref" },
+				"ownershipRole": { "$ref": "#/$defs/name" },
+				"memberRoles": { "type": "object", "additionalProperties": { "$ref": "#/$defs/name" } },
+				"actions": { "type": "object", "additionalProperties": { "$ref": "#/$defs/permission" } },
+				"management": {
+					"type": "object",
+					"additionalProperties": false,
+					"required": ["members", "invitations", "ownership"],
+					"properties": {
+						"members": { "$ref": "#/$defs/permission" },
+						"invitations": { "$ref": "#/$defs/permission" },
+						"ownership": { "$ref": "#/$defs/permission" }
+					}
+				}
+			}
+		},
+		"assignment": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["subject", "role", "on", "appliesTo"],
+			"properties": {
+				"subject": { "$ref": "#/$defs/ref" },
+				"role": { "$ref": "#/$defs/name" },
+				"on": { "$ref": "#/$defs/ref" },
+				"appliesTo": { "$ref": "#/$defs/appliesTo" }
+			}
+		},
+		"assignmentGrid": {
+			"description": "Every listed subject on every listed resource, subjects outermost, in the order written.",
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["grid"],
+			"properties": {
+				"grid": {
+					"type": "object",
+					"additionalProperties": false,
+					"required": ["subjects", "role", "on", "appliesTo"],
+					"properties": {
+						"subjects": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/ref" } },
+						"role": { "$ref": "#/$defs/name" },
+						"on": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/ref" } },
+						"appliesTo": { "$ref": "#/$defs/appliesTo" }
+					}
+				}
+			}
+		},
+		"assignments": {
+			"type": "array",
+			"items": {
+				"oneOf": [{ "$ref": "#/$defs/assignment" }, { "$ref": "#/$defs/assignmentGrid" }]
+			}
+		},
+		"lineage": {
+			"description": "The stored group links a check's flat principals were resolved from.",
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["direct", "parents"],
+			"properties": {
+				"direct": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/ref" } },
+				"parents": {
+					"type": "array",
+					"items": {
+						"type": "object",
+						"additionalProperties": false,
+						"required": ["child", "parent"],
+						"properties": {
+							"child": { "$ref": "#/$defs/ref" },
+							"parent": { "$ref": "#/$defs/ref" }
+						}
+					}
+				}
+			}
+		},
+		"decided": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["code"],
+			"properties": {
+				"code": { "$ref": "#/$defs/coreCode" },
+				"role": { "$ref": "#/$defs/name" },
+				"via": { "$ref": "#/$defs/ref" }
+			}
+		},
+		"unavailable": {
+			"description": "The resolver must refuse before Core is asked.",
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["unavailable"],
+			"properties": {
+				"unavailable": {
+					"enum": ["cycle", "lineage_depth_exceeded", "principal_cap", "assignment_cap"]
+				}
+			}
+		},
+		"check": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["subject", "permission", "expected"],
+			"properties": {
+				"subject": { "$ref": "#/$defs/ref" },
+				"principals": { "$ref": "#/$defs/refs" },
+				"lineage": { "$ref": "#/$defs/lineage" },
+				"permission": { "$ref": "#/$defs/permission" },
+				"field": { "$ref": "#/$defs/field" },
+				"expected": {
+					"oneOf": [{ "$ref": "#/$defs/decided" }, { "$ref": "#/$defs/unavailable" }]
+				}
+			}
+		},
+		"preflightSubject": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["subject", "before", "after"],
+			"properties": {
+				"subject": { "$ref": "#/$defs/ref" },
+				"principals": { "$ref": "#/$defs/refs" },
+				"before": { "$ref": "#/$defs/coreCode" },
+				"after": { "$ref": "#/$defs/coreCode" }
+			}
+		},
+		"policyCase": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["id", "kind", "requires", "derivation", "policy", "expected"],
+			"properties": {
+				"id": { "$ref": "#/$defs/caseId" },
+				"kind": { "const": "policy" },
+				"requires": { "$ref": "#/$defs/capabilities" },
+				"derivation": { "$ref": "#/$defs/derivation" },
+				"policy": { "$ref": "#/$defs/policy" },
+				"expected": {
+					"oneOf": [
+						{
+							"type": "object",
+							"additionalProperties": false,
+							"required": ["outcome"],
+							"properties": { "outcome": { "const": "accepted" } }
+						},
+						{
+							"type": "object",
+							"additionalProperties": false,
+							"required": ["outcome", "code", "message"],
+							"properties": {
+								"outcome": { "const": "refused" },
+								"code": { "const": "MALFORMED_RESOURCE" },
+								"message": {
+									"enum": [
+										"resource definition is malformed",
+										"resource parents contain a cycle",
+										"resource parent chain exceeds the ancestry limit"
+									]
+								}
+							}
+						}
+					]
+				}
+			}
+		},
+		"chainCase": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": [
+				"id",
+				"kind",
+				"requires",
+				"derivation",
+				"policy",
+				"resource",
+				"ancestors",
+				"expected"
+			],
+			"properties": {
+				"id": { "$ref": "#/$defs/caseId" },
+				"kind": { "const": "chain" },
+				"requires": { "$ref": "#/$defs/capabilities" },
+				"derivation": { "$ref": "#/$defs/derivation" },
+				"research": { "$ref": "#/$defs/researchId" },
+				"policy": { "$ref": "#/$defs/name" },
+				"resource": { "$ref": "#/$defs/ref" },
+				"ancestors": { "$ref": "#/$defs/refs" },
+				"expected": {
+					"oneOf": [
+						{
+							"type": "object",
+							"additionalProperties": false,
+							"required": ["outcome"],
+							"properties": { "outcome": { "const": "valid" } }
+						},
+						{
+							"type": "object",
+							"additionalProperties": false,
+							"required": ["outcome", "code", "reason"],
+							"properties": {
+								"outcome": { "const": "refused" },
+								"code": { "enum": ["RESOURCE_MISMATCH", "INVALID_REQUEST"] },
+								"reason": { "type": "string", "minLength": 1 }
+							}
+						}
+					]
+				}
+			}
+		},
+		"decisionCase": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": [
+				"id",
+				"kind",
+				"requires",
+				"derivation",
+				"policy",
+				"resource",
+				"ancestors",
+				"assignments",
+				"checks"
+			],
+			"properties": {
+				"id": { "$ref": "#/$defs/caseId" },
+				"kind": { "const": "decision" },
+				"requires": { "$ref": "#/$defs/capabilities" },
+				"derivation": { "$ref": "#/$defs/derivation" },
+				"research": { "$ref": "#/$defs/researchId" },
+				"policy": { "$ref": "#/$defs/name" },
+				"resource": { "$ref": "#/$defs/ref" },
+				"ancestors": { "$ref": "#/$defs/refs" },
+				"assignments": { "$ref": "#/$defs/assignments" },
+				"checks": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/check" } }
+			}
+		},
+		"preflightCase": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": [
+				"id",
+				"kind",
+				"requires",
+				"derivation",
+				"policy",
+				"permission",
+				"resource",
+				"before",
+				"after",
+				"assignments",
+				"universe",
+				"outsideUniverse",
+				"expected"
+			],
+			"properties": {
+				"id": { "$ref": "#/$defs/caseId" },
+				"kind": { "const": "preflight" },
+				"requires": { "$ref": "#/$defs/capabilities" },
+				"derivation": { "$ref": "#/$defs/derivation" },
+				"policy": { "$ref": "#/$defs/name" },
+				"permission": { "$ref": "#/$defs/permission" },
+				"resource": { "$ref": "#/$defs/ref" },
+				"before": { "$ref": "#/$defs/refs" },
+				"after": { "$ref": "#/$defs/refs" },
+				"assignments": { "$ref": "#/$defs/assignments" },
+				"universe": {
+					"type": "array",
+					"minItems": 1,
+					"items": { "$ref": "#/$defs/preflightSubject" }
+				},
+				"outsideUniverse": {
+					"type": "array",
+					"minItems": 1,
+					"items": { "$ref": "#/$defs/preflightSubject" }
+				},
+				"expected": {
+					"type": "object",
+					"additionalProperties": false,
+					"required": ["widened"],
+					"properties": { "widened": { "$ref": "#/$defs/refs" } }
+				}
+			}
+		},
+		"sharingAuthorized": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["code"],
+			"properties": {
+				"code": { "enum": ["ALLOWED", "FORBIDDEN", "NOT_FOUND_OR_DENIED"] },
+				"core": { "$ref": "#/$defs/coreCode" },
+				"role": { "$ref": "#/$defs/name" },
+				"via": { "$ref": "#/$defs/ref" }
+			}
+		},
+		"sharingCommand": {
+			"description": "The loader checks that exactly the fields its kind needs are present.",
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["kind"],
+			"properties": {
+				"kind": {
+					"enum": [
+						"grantRole",
+						"changeRole",
+						"revokeMember",
+						"transferOwnership",
+						"issueInvitation",
+						"acceptInvitation",
+						"revokeInvitation"
+					]
+				},
+				"subject": { "$ref": "#/$defs/ref" },
+				"role": { "$ref": "#/$defs/name" },
+				"expiresAt": { "$ref": "#/$defs/instant" },
+				"to": { "$ref": "#/$defs/ref" },
+				"recipient": { "$ref": "#/$defs/ref" },
+				"invitationExpiresAt": { "$ref": "#/$defs/instant" },
+				"invitation": { "$ref": "#/$defs/alias" }
+			}
+		},
+		"alias": { "type": "string", "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$" },
+		"sharingStep": {
+			"oneOf": [
+				{
+					"type": "object",
+					"additionalProperties": false,
+					"required": ["op", "at"],
+					"properties": { "op": { "const": "clock" }, "at": { "$ref": "#/$defs/instant" } }
+				},
+				{
+					"type": "object",
+					"additionalProperties": false,
+					"required": ["op", "actor", "action", "expect"],
+					"properties": {
+						"op": { "const": "authorize" },
+						"actor": { "$ref": "#/$defs/ref" },
+						"action": { "$ref": "#/$defs/name" },
+						"expect": { "$ref": "#/$defs/sharingAuthorized" }
+					}
+				},
+				{
+					"type": "object",
+					"additionalProperties": false,
+					"required": ["op", "actor", "command", "expect"],
+					"properties": {
+						"op": { "const": "execute" },
+						"actor": { "$ref": "#/$defs/ref" },
+						"command": { "$ref": "#/$defs/sharingCommand" },
+						"saveInvitationAs": { "$ref": "#/$defs/alias" },
+						"expect": {
+							"enum": [
+								"APPLIED",
+								"ALREADY_APPLIED",
+								"NOT_FOUND_OR_DENIED",
+								"FORBIDDEN",
+								"NOT_TENANT_MEMBER",
+								"ROLE_NOT_ALLOWED",
+								"SELF_PROMOTION",
+								"OWNER_TRANSFER_REQUIRED",
+								"GROUP_CANNOT_OWN",
+								"MEMBER_ALREADY_EXISTS",
+								"INVITATION_EXPIRED",
+								"INVITATION_UNAVAILABLE",
+								"INVITATION_RECIPIENT_MISMATCH",
+								"MEMBERSHIP_EXPIRY_INVALID",
+								"CONFLICT"
+							]
+						}
+					}
+				},
+				{
+					"type": "object",
+					"additionalProperties": false,
+					"required": ["op", "expect"],
+					"properties": {
+						"op": { "const": "revision" },
+						"expect": { "type": "string", "pattern": "^[1-9][0-9]*$" }
+					}
+				}
+			]
+		},
+		"sharingCase": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["id", "kind", "requires", "derivation", "start", "seed", "steps"],
+			"properties": {
+				"id": { "$ref": "#/$defs/caseId" },
+				"kind": { "const": "sharing" },
+				"requires": { "$ref": "#/$defs/capabilities" },
+				"derivation": { "$ref": "#/$defs/derivation" },
+				"start": { "$ref": "#/$defs/instant" },
+				"seed": {
+					"type": "object",
+					"additionalProperties": false,
+					"required": ["memberships"],
+					"properties": {
+						"memberships": {
+							"type": "array",
+							"items": {
+								"type": "object",
+								"additionalProperties": false,
+								"required": ["subject", "role"],
+								"properties": {
+									"subject": { "$ref": "#/$defs/ref" },
+									"role": { "$ref": "#/$defs/name" },
+									"expiresAt": { "$ref": "#/$defs/instant" }
+								}
+							}
+						}
+					}
+				},
+				"groups": {
+					"type": "array",
+					"items": {
+						"type": "object",
+						"additionalProperties": false,
+						"required": ["subject", "groups"],
+						"properties": {
+							"subject": { "$ref": "#/$defs/ref" },
+							"groups": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/ref" } }
+						}
+					}
+				},
+				"identityAssignments": { "type": "array", "items": { "$ref": "#/$defs/assignment" } },
+				"evidence": {
+					"description": "Proposed dependency evidence for one actor: the instant from which a recorded proof is no longer current although nothing was written.",
+					"type": "object",
+					"additionalProperties": false,
+					"required": ["actor", "validUntil"],
+					"properties": {
+						"actor": { "$ref": "#/$defs/ref" },
+						"validUntil": { "$ref": "#/$defs/instant" }
+					}
+				},
+				"steps": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/sharingStep" } }
+			}
+		}
+	}
+}

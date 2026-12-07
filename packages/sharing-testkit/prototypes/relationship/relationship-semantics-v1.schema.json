@@ -1,0 +1,549 @@
+{
+	"$schema": "https://json-schema.org/draft/2020-12/schema",
+	"$id": "https://rolebook.dev/schemas/relationship-semantics-v1.json",
+	"title": "Rolebook relationship semantics corpus, version 1 (ROLEBOOK-71)",
+	"description": "Every object is closed (additionalProperties false). A resolution reads in stages (request references, the subject's groups, the target's chain, the memberships), each canonical and bounded; the first stage with a finding ends it. Within that stage, error precedence, earliest reported first: cross_tenant_link, dangling_link, cycle, context_required, lineage_depth_exceeded, ancestry_cap, principal_cap, assignment_cap, read_bound_exceeded, then the approach A only unsupported_core_ancestry, unsupported_permission, unsupported_relation. Rules a schema cannot state (unique ids, declared tenants, outcome kinds per request, Q14 core input, recorded differences) are checked by corpus.ts.",
+	"type": "object",
+	"required": ["suite", "version", "cases"],
+	"additionalProperties": false,
+	"properties": {
+		"suite": { "const": "relationship-semantics" },
+		"version": { "const": 1 },
+		"cases": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/case" } }
+	},
+	"$defs": {
+		"name": { "type": "string", "minLength": 1 },
+		"linkId": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$" },
+		"version": { "type": "integer", "minimum": 1 },
+		"ref": {
+			"type": "object",
+			"required": ["type", "id"],
+			"additionalProperties": false,
+			"properties": { "type": { "$ref": "#/$defs/name" }, "id": { "$ref": "#/$defs/name" } }
+		},
+		"subject": {
+			"type": "object",
+			"required": ["type", "id", "tenant"],
+			"additionalProperties": false,
+			"properties": {
+				"type": { "$ref": "#/$defs/name" },
+				"id": { "$ref": "#/$defs/name" },
+				"tenant": { "$ref": "#/$defs/name" }
+			}
+		},
+		"group": {
+			"type": "object",
+			"required": ["type", "id", "tenant", "incarnation"],
+			"additionalProperties": false,
+			"properties": {
+				"type": { "$ref": "#/$defs/name" },
+				"id": { "$ref": "#/$defs/name" },
+				"tenant": { "$ref": "#/$defs/name" },
+				"incarnation": { "$ref": "#/$defs/name" }
+			}
+		},
+		"condition": {
+			"description": "Conditional-edge grammar: the edge exists only while the request context's value under `context` is strictly equal to `equals`. A context without the key makes the edge unknown, and an unknown edge read by approach A makes the whole resolution context_required.",
+			"type": "object",
+			"required": ["context", "equals"],
+			"additionalProperties": false,
+			"properties": {
+				"context": { "$ref": "#/$defs/name" },
+				"equals": { "type": ["string", "number", "boolean"] }
+			}
+		},
+		"groupMembership": {
+			"type": "object",
+			"required": ["id", "version", "subject", "group"],
+			"additionalProperties": false,
+			"properties": {
+				"id": { "$ref": "#/$defs/linkId" },
+				"version": { "$ref": "#/$defs/version" },
+				"subject": { "$ref": "#/$defs/ref" },
+				"group": { "$ref": "#/$defs/ref" },
+				"condition": { "$ref": "#/$defs/condition" }
+			}
+		},
+		"groupParent": {
+			"type": "object",
+			"required": ["id", "version", "child", "parent"],
+			"additionalProperties": false,
+			"properties": {
+				"id": { "$ref": "#/$defs/linkId" },
+				"version": { "$ref": "#/$defs/version" },
+				"child": { "$ref": "#/$defs/ref" },
+				"parent": { "$ref": "#/$defs/ref" },
+				"condition": { "$ref": "#/$defs/condition" }
+			}
+		},
+		"resource": {
+			"type": "object",
+			"required": ["type", "id", "tenant", "incarnation", "sharingRevision"],
+			"additionalProperties": false,
+			"properties": {
+				"type": { "$ref": "#/$defs/name" },
+				"id": { "$ref": "#/$defs/name" },
+				"tenant": { "$ref": "#/$defs/name" },
+				"incarnation": { "$ref": "#/$defs/name" },
+				"sharingRevision": { "type": "integer", "minimum": 0 },
+				"parent": {
+					"type": "object",
+					"required": ["type", "id", "version"],
+					"additionalProperties": false,
+					"properties": {
+						"type": { "$ref": "#/$defs/name" },
+						"id": { "$ref": "#/$defs/name" },
+						"version": { "$ref": "#/$defs/version" }
+					}
+				}
+			}
+		},
+		"membership": {
+			"type": "object",
+			"required": ["id", "version", "principal", "role", "resource"],
+			"additionalProperties": false,
+			"properties": {
+				"id": { "$ref": "#/$defs/linkId" },
+				"version": { "$ref": "#/$defs/version" },
+				"principal": { "$ref": "#/$defs/ref" },
+				"role": { "$ref": "#/$defs/name" },
+				"resource": { "$ref": "#/$defs/ref" },
+				"condition": { "$ref": "#/$defs/condition" }
+			}
+		},
+		"world": {
+			"description": "Reachability scope: a check reads the subject's group links level by level (in canonical order, at most 65 links read per node, stopping at the 65th distinct group, a node with more than 65 links, or past the lineage limit), the target's single-parent chain (stopping one step past 16 ancestors), and the memberships the subject and its groups hold on the target or, for an inheriting type, on every chain resource (at most 512 rows). Both ends of every link read must be in the request's tenant.",
+			"type": "object",
+			"required": [
+				"tenants",
+				"policyRevision",
+				"inheritingTypes",
+				"subjects",
+				"groups",
+				"groupMemberships",
+				"groupParents",
+				"resources",
+				"memberships"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"tenants": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/name" } },
+				"policyRevision": { "$ref": "#/$defs/name" },
+				"inheritingTypes": { "type": "array", "items": { "$ref": "#/$defs/name" } },
+				"subjects": { "type": "array", "items": { "$ref": "#/$defs/subject" } },
+				"groups": { "type": "array", "items": { "$ref": "#/$defs/group" } },
+				"groupMemberships": { "type": "array", "items": { "$ref": "#/$defs/groupMembership" } },
+				"groupParents": { "type": "array", "items": { "$ref": "#/$defs/groupParent" } },
+				"resources": { "type": "array", "items": { "$ref": "#/$defs/resource" } },
+				"memberships": { "type": "array", "items": { "$ref": "#/$defs/membership" } }
+			}
+		},
+		"policy": {
+			"description": "A real Rolebook policy document; Core's definePolicy validates its body.",
+			"type": "object",
+			"required": ["resources", "roles"],
+			"additionalProperties": false,
+			"properties": {
+				"version": { "$ref": "#/$defs/name" },
+				"resources": { "type": "object" },
+				"roles": { "type": "object" }
+			}
+		},
+		"context": {
+			"type": "object",
+			"additionalProperties": { "type": ["string", "number", "boolean"] }
+		},
+		"request": {
+			"description": "Tagged by kind.",
+			"oneOf": [
+				{
+					"type": "object",
+					"required": ["kind", "tenant", "subject", "permission", "resource"],
+					"additionalProperties": false,
+					"properties": {
+						"kind": { "const": "check" },
+						"tenant": { "$ref": "#/$defs/name" },
+						"subject": { "$ref": "#/$defs/ref" },
+						"permission": { "$ref": "#/$defs/name" },
+						"resource": { "$ref": "#/$defs/ref" },
+						"context": { "$ref": "#/$defs/context" }
+					}
+				},
+				{
+					"type": "object",
+					"required": ["kind", "tenant", "subject", "permission", "resourceType"],
+					"additionalProperties": false,
+					"properties": {
+						"kind": { "const": "list" },
+						"tenant": { "$ref": "#/$defs/name" },
+						"subject": { "$ref": "#/$defs/ref" },
+						"permission": { "$ref": "#/$defs/name" },
+						"resourceType": { "$ref": "#/$defs/name" },
+						"context": { "$ref": "#/$defs/context" }
+					}
+				},
+				{
+					"type": "object",
+					"required": ["kind", "tenant", "resource", "newParent", "permission", "subjects"],
+					"additionalProperties": false,
+					"properties": {
+						"kind": { "const": "move-preflight" },
+						"tenant": { "$ref": "#/$defs/name" },
+						"resource": { "$ref": "#/$defs/ref" },
+						"newParent": { "$ref": "#/$defs/ref" },
+						"permission": { "$ref": "#/$defs/name" },
+						"subjects": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/ref" } },
+						"context": { "$ref": "#/$defs/context" }
+					}
+				}
+			]
+		},
+		"reason": {
+			"enum": [
+				"cross_tenant_link",
+				"dangling_link",
+				"cycle",
+				"context_required",
+				"lineage_depth_exceeded",
+				"ancestry_cap",
+				"principal_cap",
+				"assignment_cap",
+				"read_bound_exceeded"
+			]
+		},
+		"widened": {
+			"type": "array",
+			"items": {
+				"type": "object",
+				"required": ["resource", "subjects"],
+				"additionalProperties": false,
+				"properties": {
+					"resource": { "$ref": "#/$defs/ref" },
+					"subjects": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/ref" } }
+				}
+			}
+		},
+		"expected": {
+			"description": "Approach A's answer, tagged by outcome.",
+			"oneOf": [
+				{
+					"type": "object",
+					"required": ["outcome", "allowed", "code"],
+					"additionalProperties": false,
+					"properties": {
+						"outcome": { "const": "decision" },
+						"allowed": { "type": "boolean" },
+						"code": {
+							"enum": [
+								"ALLOWED",
+								"INVALID_REQUEST",
+								"INVALID_SUBJECT",
+								"INVALID_ASSIGNMENT",
+								"UNKNOWN_ROLE",
+								"RESOURCE_MISMATCH",
+								"EXPLICIT_DENY",
+								"NOT_GRANTED"
+							]
+						}
+					}
+				},
+				{
+					"type": "object",
+					"required": ["outcome", "reason"],
+					"additionalProperties": false,
+					"properties": {
+						"outcome": { "const": "unavailable" },
+						"reason": { "$ref": "#/$defs/reason" }
+					}
+				},
+				{
+					"type": "object",
+					"required": ["outcome", "reason"],
+					"additionalProperties": false,
+					"properties": {
+						"outcome": { "const": "unsupported" },
+						"reason": {
+							"enum": [
+								"unsupported_core_ancestry",
+								"unsupported_permission",
+								"unsupported_relation"
+							]
+						}
+					}
+				},
+				{
+					"type": "object",
+					"required": ["outcome", "resources"],
+					"additionalProperties": false,
+					"properties": {
+						"outcome": { "const": "listing" },
+						"resources": { "type": "array", "items": { "$ref": "#/$defs/name" } }
+					}
+				},
+				{
+					"type": "object",
+					"required": ["outcome", "widened"],
+					"additionalProperties": false,
+					"properties": {
+						"outcome": { "const": "preflight" },
+						"widened": { "$ref": "#/$defs/widened" }
+					}
+				}
+			]
+		},
+		"expectedGraph": {
+			"description": "Approach B's answer where it differs from approach A, with why. B never answers unsupported.",
+			"oneOf": [
+				{
+					"type": "object",
+					"required": ["outcome", "allowed", "why"],
+					"additionalProperties": false,
+					"properties": {
+						"outcome": { "const": "decision" },
+						"allowed": { "type": "boolean" },
+						"why": { "$ref": "#/$defs/name" }
+					}
+				},
+				{
+					"type": "object",
+					"required": ["outcome", "reason", "why"],
+					"additionalProperties": false,
+					"properties": {
+						"outcome": { "const": "unavailable" },
+						"reason": { "$ref": "#/$defs/reason" },
+						"why": { "$ref": "#/$defs/name" }
+					}
+				},
+				{
+					"type": "object",
+					"required": ["outcome", "resources", "why"],
+					"additionalProperties": false,
+					"properties": {
+						"outcome": { "const": "listing" },
+						"resources": { "type": "array", "items": { "$ref": "#/$defs/name" } },
+						"why": { "$ref": "#/$defs/name" }
+					}
+				},
+				{
+					"type": "object",
+					"required": ["outcome", "widened", "why"],
+					"additionalProperties": false,
+					"properties": {
+						"outcome": { "const": "preflight" },
+						"widened": { "$ref": "#/$defs/widened" },
+						"why": { "$ref": "#/$defs/name" }
+					}
+				}
+			]
+		},
+		"linkVersion": {
+			"type": "object",
+			"required": ["id", "version"],
+			"additionalProperties": false,
+			"properties": { "id": { "$ref": "#/$defs/linkId" }, "version": { "$ref": "#/$defs/version" } }
+		},
+		"linkSet": {
+			"description": "A complete set, sorted by id; an empty array records that the set was empty.",
+			"type": "array",
+			"items": { "$ref": "#/$defs/linkVersion" }
+		},
+		"dependencies": {
+			"description": "The complete dependency witness, minus the computed policy and context digests and the bounds, which the tests check separately.",
+			"type": "object",
+			"required": ["policyRevision", "inheritingTypes", "subject", "groups", "resources"],
+			"additionalProperties": false,
+			"properties": {
+				"policyRevision": { "$ref": "#/$defs/name" },
+				"inheritingTypes": { "type": "array", "items": { "$ref": "#/$defs/name" } },
+				"subject": {
+					"type": "object",
+					"required": ["type", "id", "tenant", "groupMemberships"],
+					"additionalProperties": false,
+					"properties": {
+						"type": { "$ref": "#/$defs/name" },
+						"id": { "$ref": "#/$defs/name" },
+						"tenant": { "$ref": "#/$defs/name" },
+						"groupMemberships": { "$ref": "#/$defs/linkSet" }
+					}
+				},
+				"groups": {
+					"type": "array",
+					"items": {
+						"type": "object",
+						"required": ["type", "id", "tenant", "incarnation", "parentLinks"],
+						"additionalProperties": false,
+						"properties": {
+							"type": { "$ref": "#/$defs/name" },
+							"id": { "$ref": "#/$defs/name" },
+							"tenant": { "$ref": "#/$defs/name" },
+							"incarnation": { "$ref": "#/$defs/name" },
+							"parentLinks": { "$ref": "#/$defs/linkSet" }
+						}
+					}
+				},
+				"resources": {
+					"type": "array",
+					"minItems": 1,
+					"items": {
+						"type": "object",
+						"required": ["type", "id", "tenant", "incarnation", "sharingRevision"],
+						"additionalProperties": false,
+						"properties": {
+							"type": { "$ref": "#/$defs/name" },
+							"id": { "$ref": "#/$defs/name" },
+							"tenant": { "$ref": "#/$defs/name" },
+							"incarnation": { "$ref": "#/$defs/name" },
+							"sharingRevision": { "type": "integer", "minimum": 0 },
+							"parentVersion": { "$ref": "#/$defs/version" },
+							"memberships": { "$ref": "#/$defs/linkSet" }
+						}
+					}
+				}
+			}
+		},
+		"relation": {
+			"description": "Closed relation-expression grammar: role, union, intersection, exclusion. Finite trees only; there are no references between relations, so evaluation always terminates. Approach A supports union of roles only and answers unsupported_relation otherwise.",
+			"oneOf": [
+				{
+					"type": "object",
+					"required": ["role"],
+					"additionalProperties": false,
+					"properties": { "role": { "$ref": "#/$defs/name" } }
+				},
+				{
+					"type": "object",
+					"required": ["union"],
+					"additionalProperties": false,
+					"properties": { "union": { "type": "array", "items": { "$ref": "#/$defs/relation" } } }
+				},
+				{
+					"type": "object",
+					"required": ["intersection"],
+					"additionalProperties": false,
+					"properties": {
+						"intersection": { "type": "array", "items": { "$ref": "#/$defs/relation" } }
+					}
+				},
+				{
+					"type": "object",
+					"required": ["exclusion"],
+					"additionalProperties": false,
+					"properties": {
+						"exclusion": {
+							"type": "object",
+							"required": ["base", "subtract"],
+							"additionalProperties": false,
+							"properties": {
+								"base": { "$ref": "#/$defs/relation" },
+								"subtract": { "$ref": "#/$defs/relation" }
+							}
+						}
+					}
+				}
+			]
+		},
+		"assignment": {
+			"type": "object",
+			"required": ["subject", "role", "scope"],
+			"additionalProperties": false,
+			"properties": {
+				"subject": { "$ref": "#/$defs/ref" },
+				"role": { "$ref": "#/$defs/name" },
+				"scope": {
+					"type": "object",
+					"required": ["resource", "appliesTo"],
+					"additionalProperties": false,
+					"properties": {
+						"resource": { "$ref": "#/$defs/ref" },
+						"appliesTo": { "enum": ["self", "descendants"] }
+					}
+				}
+			}
+		},
+		"coreInput": {
+			"description": "The normalized flat Core input A must produce: principals and assignments in canonical order.",
+			"type": "object",
+			"required": ["bind", "resource"],
+			"additionalProperties": false,
+			"properties": {
+				"bind": {
+					"type": "object",
+					"required": ["subject", "assignments"],
+					"additionalProperties": false,
+					"properties": {
+						"subject": { "$ref": "#/$defs/ref" },
+						"principals": { "type": "array", "items": { "$ref": "#/$defs/ref" } },
+						"assignments": { "type": "array", "items": { "$ref": "#/$defs/assignment" } },
+						"context": { "$ref": "#/$defs/context" }
+					}
+				},
+				"resource": {
+					"type": "object",
+					"required": ["ref", "ancestors", "attributes"],
+					"additionalProperties": false,
+					"properties": {
+						"ref": { "$ref": "#/$defs/ref" },
+						"ancestors": { "type": "array", "items": { "$ref": "#/$defs/ref" } },
+						"attributes": { "type": "object" }
+					}
+				}
+			}
+		},
+		"next": {
+			"description": "A tagged transition: the world after one change (or the same world under another context), A's answer there, and whether the earlier proof reads as current or stale.",
+			"type": "object",
+			"required": ["kind", "change", "world", "expected", "previousProof"],
+			"additionalProperties": false,
+			"properties": {
+				"kind": { "const": "transition" },
+				"change": { "$ref": "#/$defs/name" },
+				"world": { "$ref": "#/$defs/world" },
+				"policy": { "$ref": "#/$defs/policy" },
+				"context": { "$ref": "#/$defs/context" },
+				"expected": { "$ref": "#/$defs/expected" },
+				"expectedDependencies": { "$ref": "#/$defs/dependencies" },
+				"previousProof": { "enum": ["current", "stale"] }
+			}
+		},
+		"case": {
+			"type": "object",
+			"required": ["id", "question", "item", "world", "policy", "request", "expected"],
+			"additionalProperties": false,
+			"properties": {
+				"id": { "type": "string", "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$" },
+				"question": { "$ref": "#/$defs/name" },
+				"item": {
+					"enum": [
+						"Q1",
+						"Q2",
+						"Q3",
+						"Q4",
+						"Q5",
+						"Q6",
+						"Q7",
+						"Q8",
+						"Q9",
+						"Q10",
+						"Q11",
+						"Q12",
+						"Q13",
+						"Q14"
+					]
+				},
+				"world": { "$ref": "#/$defs/world" },
+				"policy": { "$ref": "#/$defs/policy" },
+				"request": { "$ref": "#/$defs/request" },
+				"relations": {
+					"description": "Relation definitions keyed by concrete permission, read by both approaches.",
+					"type": "object",
+					"additionalProperties": { "$ref": "#/$defs/relation" }
+				},
+				"expected": { "$ref": "#/$defs/expected" },
+				"expectedCoreInput": { "$ref": "#/$defs/coreInput" },
+				"expectedDependencies": { "$ref": "#/$defs/dependencies" },
+				"expectedGraph": { "$ref": "#/$defs/expectedGraph" },
+				"next": { "$ref": "#/$defs/next" }
+			}
+		}
+	}
+}

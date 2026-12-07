@@ -1,0 +1,11 @@
+{
+	"extends": "../tsconfig.json",
+	"compilerOptions": {
+		"noEmit": true,
+		"noUnusedLocals": false,
+		"paths": {
+			"@rolebook/core": ["../dist/index"],
+			"@rolebook/core/middleware/hono": ["../dist/middleware/hono"]
+		}
+	}
+}

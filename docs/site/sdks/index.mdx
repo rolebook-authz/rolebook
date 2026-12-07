@@ -1,0 +1,72 @@
+---
+title: SDKs for Go, Python, and Rust
+description: Call the Sharing HTTP API and the decision service from Go, Python, and Rust services.
+---
+
+Rolebook has one evaluator: `@rolebook/core`, running on your server. The Go, Python, and Rust SDKs
+never decide anything themselves. Each one sends a question to a Rolebook endpoint you host and turns
+the answer into typed results, so a service in another language gets the same decision your
+TypeScript code would.
+
+Every SDK ships two clients:
+
+| Client | Talks to | Who is asking | Use it for |
+| --- | --- | --- | --- |
+| Sharing client | The [Sharing HTTP API](/docs/http-api) you mount with `@rolebook/server` | The end user whose session the request carries | Checking, listing, and changing access to shared items on behalf of a signed-in user |
+| Decision client | The [decision service](/docs/decision-service) (`rolebook/decision-service/v1`) | A service credential with a grant | Plain Core checks on any subject the grant allows, from internal services |
+
+## How the three compare
+
+| | Go | Python | Rust |
+| --- | --- | --- | --- |
+| Package | Module `github.com/rolebook-authz/rolebook/sdks/go`, package `rolebook` | Package `rolebook` | Crate `rolebook` |
+| Runtime | Go 1.23 or later | Python 3.9 or later | Rust 1.96 or later, on a Tokio runtime you own |
+| Dependencies | Standard library only | Standard library only | `reqwest` (rustls), `serde`, `chrono`, `tokio` |
+| Call style | Synchronous, with `context.Context` | Synchronous, thread-safe | `async` |
+| Sharing client | `rolebook.NewClient` | `SharingClient` | `Client::builder` |
+| Decision client | `rolebook.NewDecisionClient` | `DecisionClient` | `DecisionClient::builder` |
+
+All three share one contract and one test corpus:
+
+- **Closed responses.** Every response is checked against a snapshot of the HTTP contract. An unknown
+  field or code is a protocol error, never a guess, so an unrecognized answer can never read as an allow.
+- **Denial is a result, unavailability is an error.** An HTTP 200 denial comes back as an ordinary result
+  (`allowed` is false). A transport failure, an HTTP error, or a malformed response is an error you
+  handle separately. Neither is ever an allow.
+- **Identity comes from your server.** No SDK sends an actor or a tenant. Your Sharing handler's
+  `getContext` reads them from the verified credential, and the decision service matches the caller's
+  grant.
+- **Retries are opt-in.** Each client makes one attempt by default. Mutations take an idempotency key you
+  generate and save once per user intent, so a retry or a replay never applies twice.
+- **A remote allow never fences a write.** An answer is an observation at the moment it was made. A
+  protected write still needs its own [transactional check](/docs/sharing-postgres/protected-updates).
+
+<Callout title="Keep versions aligned">
+  Install each SDK from the matching Rolebook GitHub Release (`go get github.com/rolebook-authz/rolebook/sdks/go@v0.1.0`,
+  the Python wheel asset, or the tagged Rust source dependency). Use the SDK release built from the
+  same Rolebook version as your server, and upgrade them together.
+</Callout>
+
+<Cards>
+  <Card title="Go" href="/docs/sdks/go">
+    A standard-library client with `errors.As` for every failure class.
+  </Card>
+  <Card title="Python" href="/docs/sdks/python">
+    A synchronous, typed client with exception classes for each failure.
+  </Card>
+  <Card title="Rust" href="/docs/sdks/rust">
+    An async client for Tokio with closed enums for results and errors.
+  </Card>
+</Cards>
+
+## Before you call
+
+1. Mount the Sharing HTTP API in your server with [`@rolebook/server`](/docs/http-api/server), or deploy
+   the [decision service](/docs/decision-service-deployment).
+2. Decide how the calling service authenticates: a user's session credential for Sharing, or a service
+   token for the decision service.
+3. Point the SDK at the final HTTPS URL. Every client refuses redirects.
+
+The [Sharing HTTP API reference](/docs/http-api) lists every operation and result code, and
+[decision clients](/docs/decision-service-deployment#decision-clients) covers the decision service
+contract the SDKs share.

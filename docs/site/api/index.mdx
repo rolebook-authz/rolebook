@@ -1,0 +1,1302 @@
+---
+title: "@rolebook/core"
+description: Every export of the @rolebook/core package, with its signature and behaviour.
+---
+
+`import { ... } from "@rolebook/core"`. The [Hono middleware](/docs/api/hono) is a separate entry point,
+`@rolebook/core/middleware/hono`. The optional [authoring checks](/docs/api/authoring) are another,
+`@rolebook/core/authoring`. Signatures on this page are checked against the package's built
+declarations.
+
+## Policies
+
+### `definePolicy`
+
+```ts api="@rolebook/core"
+function definePolicy<
+  const R extends ResourceDefinitions,
+  const Roles extends Record<
+    string,
+    RoleDefinition<string, PolicyPermissionFromResources<R>, ResourceNames<R>>
+  >,
+>(policy: {
+  readonly version?: string;
+  readonly resources: R & CheckedResources<R>;
+  readonly roles: Roles & CheckedRoles<Roles, PolicyPermissionFromResources<R>, ResourceNames<R>>;
+}): Readonly<RolebookPolicy<RoleNames<Roles>, PolicyPermissionFromResources<R>, R>>;
+```
+
+Validates, canonicalizes, compiles, and deeply freezes a policy, and returns the frozen canonical
+policy. The type parameters infer the literal resource, action, and role names, so rule permissions,
+role scopes, `parent` names, and inherited role names are checked at compile time. Throws a
+`PolicyError` for a malformed or inconsistent policy, or one over a [limit](/docs/limits). The error
+extends `Error`, its message starts with `Invalid Rolebook policy:`, and it carries a stable `code`
+and a `location` (`resource`, `role`, `rule`, `condition`) naming where the problem is.
+
+The returned object's compiled form and shared authorizer are cached by identity: define a policy once
+and reuse it. See [Policies](/docs/policies).
+
+### `diffPolicies`
+
+```ts api="@rolebook/core"
+function diffPolicies(from: RolebookPolicy, to: RolebookPolicy): PolicyDiff;
+```
+
+Returns the structural difference between two policies as a frozen [`PolicyDiff`](#policydiff). Both
+inputs are compiled first, so an invalid policy throws the same `PolicyError` as `definePolicy()`. Names in
+`added` and `removed` lists are sorted. Rule changes compare direct rules as a multiset of canonical
+rule JSON, and effective (inherited plus direct) rules separately.
+
+### `canonicalPolicyJson`
+
+```ts api="@rolebook/core"
+function canonicalPolicyJson(policy: RolebookPolicy): string;
+```
+
+The deterministic serialization of a policy's meaning: the compiled policy without its `version`
+label, every object's keys sorted by UTF-16 code unit, arrays in their order, no whitespace. Two
+policies with equal canonical JSON evaluate identically. Throws the same `Error` as `definePolicy()`
+for an invalid policy. `@rolebook/sharing` digests this string to identify policy versions.
+
+### `canonicalValueJson`
+
+```ts api="@rolebook/core"
+function canonicalValueJson(value: unknown): string;
+```
+
+The same writer applied to an already validated JSON-like value: `null`, a boolean, a finite number, a
+string, a dense array, or a plain object. Object keys are sorted. Throws a `TypeError` for anything
+else, including `undefined`, a non-finite number, a function, an accessor property, a cycle, or a
+non-plain object. It never calls `toJSON`.
+
+## Authorizers
+
+### `createAuthorizer`
+
+```ts api="@rolebook/core"
+function createAuthorizer<
+  TRole extends string,
+  TPermission extends string,
+  TResources extends ResourceDefinitions = ResourceDefinitions,
+>(
+  policy: RolebookPolicy<TRole, TPermission, TResources>,
+  options?: AuthorizerOptions,
+): ScopedAuthorizer<
+  TRole,
+  RequestPermission<TPermission, TResources>,
+  Extract<keyof TResources, string>
+>;
+```
+
+Compiles the policy (or reuses its cached compilation) and returns a frozen
+[`ScopedAuthorizer`](#scopedauthorizer): an [`Authorizer`](#authorizer) that also offers
+[`allowedScopes`](#allowedscopes), typed by the policy's resource names.
+Without `options.onInternalError`, the authorizer is shared per policy object: calling
+`createAuthorizer(policy)` again returns the same instance. With a reporter, each call returns a new
+authorizer, still on the cached compilation. Throws like `definePolicy()` for an invalid policy.
+
+### `check`
+
+```ts api="@rolebook/core"
+function check<
+  TRole extends string,
+  TPermission extends string,
+  TResources extends ResourceDefinitions = ResourceDefinitions,
+>(
+  policy: RolebookPolicy<TRole, TPermission, TResources>,
+  request: AuthorizationRequest<TRole, RequestPermission<TPermission, TResources>>,
+): AuthorizationDecision;
+```
+
+One-shot form of `createAuthorizer(policy).bind(binding).check(request)`, taking the binding and the
+check fields in one object. Never throws for malformed runtime input. A request with any key other
+than the binding keys and `permission`, `resource`, `field` is `INVALID_REQUEST`.
+
+### `enforce`
+
+```ts api="@rolebook/core"
+function enforce<
+  TRole extends string,
+  TPermission extends string,
+  TResources extends ResourceDefinitions = ResourceDefinitions,
+>(
+  policy: RolebookPolicy<TRole, TPermission, TResources>,
+  request: AuthorizationRequest<TRole, RequestPermission<TPermission, TResources>>,
+): AuthorizationDecision;
+```
+
+One-shot `enforce`: returns the allowed decision, or throws [`AuthorizationError`](#authorizationerror)
+carrying the denial.
+
+### `explain`
+
+```ts api="@rolebook/core"
+function explain<
+  TRole extends string,
+  TPermission extends string,
+  TResources extends ResourceDefinitions = ResourceDefinitions,
+>(
+  policy: RolebookPolicy<TRole, TPermission, TResources>,
+  request: AuthorizationRequest<TRole, RequestPermission<TPermission, TResources>>,
+  options?: ExplainOptions,
+): DecisionExplanation;
+```
+
+One-shot `explain`: the decision plus a bounded trace of evaluated rules. `options` is inspected
+only after the request snapshot is fixed. See [Decisions](/docs/authorization-decisions#explain).
+
+### `allowedScopes`
+
+```ts api="@rolebook/core"
+function allowedScopes<
+  TRole extends string,
+  TPermission extends string,
+  TResources extends ResourceDefinitions = ResourceDefinitions,
+>(
+  policy: RolebookPolicy<TRole, TPermission, TResources>,
+  request: AuthorizationScopeFilterRequest<
+    TRole,
+    RequestPermission<TPermission, TResources>,
+    Extract<keyof TResources, string>
+  >,
+): AllowedScopesResult;
+```
+
+One-shot form of `createAuthorizer(policy).bind(binding).allowedScopes(request)`. It answers which
+scopes of `scopeType` could hold a resource the binding may be allowed `permission` on, so a SQL
+list query can narrow its rows with a `WHERE` clause before checking them. `scopeType` must be the
+permission's resource type or one of its declared ancestor types. Malformed runtime input returns
+an `invalid` result; an invalid policy throws `PolicyError`, as `check` does.
+
+**`allowedScopes` is a pre-filter, never a grant.** The result is a sound over-approximation: every
+resource the binding may be allowed on is inside it, but not everything inside it is allowed.
+Resource-dependent conditions, denies held at other levels, and field denies are decided only by
+`check`. Callers **must** still run `check()` (or `enforce()`) on every row the query returns before
+disclosing it or acting on it. See [`AllowedScopesResult`](#allowedscopesresult).
+
+### `prepareAssignments`
+
+```ts api="@rolebook/core"
+function prepareAssignments<TRole extends string>(
+  value: readonly RoleAssignment<TRole>[],
+): readonly RoleAssignment<TRole>[] | undefined;
+function prepareAssignments(value: unknown): readonly RoleAssignment[] | undefined;
+```
+
+Validates and deep-freezes an assignment collection once, so repeated bindings over the same
+principal reuse the copy instead of making a new one per `bind()`. Passing the result to `bind()` is
+equivalent to passing the original: every entry is still validated, and the assignment count and node
+budgets still apply across reused and fresh entries together. Returns `undefined` for a collection
+that would not bind; keep your original value then and let `bind()` return its usual closed decision.
+See [reusing a validated collection](/docs/subjects-and-assignments#reusing-a-validated-collection).
+
+### `trustedResource`
+
+```ts api="@rolebook/core"
+function trustedResource(
+  ref: ResourceRef,
+  ancestors?: readonly ResourceRef[],
+  attributes?: Readonly<Record<string, unknown>>,
+): TrustedResource;
+```
+
+Creates a deeply frozen, caller-attested resource snapshot. `ancestors` defaults to `[]` and
+`attributes` to `{}`. Throws an `Error` when the reference, ancestry, or attributes are malformed or
+over the snapshot limits. It records no provenance: load every input authoritatively. See
+[trusted resources](/docs/trusted-resources).
+
+## Field projection
+
+### `permittedFieldsOf`
+
+```ts api="@rolebook/core"
+function permittedFieldsOf<TRole extends string, TPermission extends string>(
+  authorizer: Authorizer<TRole, TPermission>,
+  request: BindInput<NoInfer<TRole>> & PermittedFieldsRequest<NoInfer<TPermission>>,
+): PermittedFieldsResult;
+function permittedFieldsOf<TPermission extends string>(
+  authorizer: BoundAuthorizer<TPermission> & { readonly bind?: never },
+  request: PermittedFieldsRequest<NoInfer<TPermission>>,
+): PermittedFieldsResult;
+function permittedFieldsOf<
+  TRole extends string,
+  TPermission extends string,
+  TResources extends ResourceDefinitions = ResourceDefinitions,
+>(
+  policy: RolebookPolicy<TRole, TPermission, TResources>,
+  request: BindInput<NoInfer<TRole>> &
+    PermittedFieldsRequest<RequestPermission<NoInfer<TPermission>, TResources>>,
+): PermittedFieldsResult;
+```
+
+Checks each declared field with the bound authorizer's own single-field `check`, against one frozen
+snapshot of `resource` taken before the first check, and partitions the fields into `allowed` and
+`denied` in declared order. `decisions` holds each field's unchanged decision. An unbound authorizer
+or a policy also takes the `BindInput` keys, and binds once; a bound authorizer refuses them. A
+policy-shaped target is always compiled, so an invalid policy throws `PolicyError` exactly as
+[`check`](#check) does. Every other problem returns `valid: false` with empty lists and a `reason`:
+a malformed request or field list, an accessor on the target, or any structural decision code
+(`INVALID_REQUEST`, `INVALID_SUBJECT`, `INVALID_ASSIGNMENT`, `UNKNOWN_ROLE`, `RESOURCE_MISMATCH`)
+for any field. Getters on the target are never invoked.
+
+### `projectAllowedFields`
+
+```ts api="@rolebook/core"
+function projectAllowedFields<
+  TRole extends string,
+  TPermission extends string,
+  TRecord extends object,
+>(
+  authorizer: Authorizer<TRole, TPermission>,
+  request: BindInput<NoInfer<TRole>> & ProjectFieldsRequest<NoInfer<TPermission>, TRecord>,
+): FieldProjectionResult;
+function projectAllowedFields<TPermission extends string, TRecord extends object>(
+  authorizer: BoundAuthorizer<TPermission> & { readonly bind?: never },
+  request: ProjectFieldsRequest<NoInfer<TPermission>, TRecord>,
+): FieldProjectionResult;
+function projectAllowedFields<
+  TRole extends string,
+  TPermission extends string,
+  TRecord extends object,
+  TResources extends ResourceDefinitions = ResourceDefinitions,
+>(
+  policy: RolebookPolicy<TRole, TPermission, TResources>,
+  request: BindInput<NoInfer<TRole>> &
+    ProjectFieldsRequest<RequestPermission<NoInfer<TPermission>, TResources>, TRecord>,
+): FieldProjectionResult;
+```
+
+Runs [`permittedFieldsOf`](#permittedfieldsof), then copies each allowed leaf present in the plain
+`record` into a fresh, frozen object with standard prototypes. Declared fields must not overlap by
+prefix (`bank` with `bank.iban`). Denied paths are never read. Only own enumerable data properties
+are read; an accessor, a non-plain intermediate, or a declared leaf holding an object, an array with
+an object, `bigint`, a function, a symbol, a non-finite number, or a `Date` that is invalid,
+subclassed, or has own properties fails the whole call closed with `projected: undefined`. Copied
+numbers turn `-0` into `0`, dates are cloned, and copies share one 1,024-value budget and 16 levels.
+An absent, `undefined`, or `null` intermediate, or an absent or `undefined` leaf, is omitted without
+creating an empty parent. See [projecting allowed fields](/docs/conditions-and-fields#projecting-allowed-fields).
+
+### `PermittedFieldsRequest`
+
+```ts api="@rolebook/core"
+interface PermittedFieldsRequest<TPermission extends string = string> {
+  readonly permission: TPermission;
+  readonly resource: TrustedResource;
+  readonly fields: readonly string[];
+}
+```
+
+`fields` holds 1 to 64 unique concrete field paths. Patterns such as `*` are refused.
+
+### `ProjectFieldsRequest`
+
+```ts api="@rolebook/core"
+interface ProjectFieldsRequest<TPermission extends string = string, TRecord extends object = object>
+  extends PermittedFieldsRequest<TPermission> {
+  readonly record: TRecord;
+}
+```
+
+`record` must be loaded from the same authoritative row and version as `resource`, and stay
+unchanged for the whole call.
+
+### `PermittedFieldsResult`
+
+```ts api="@rolebook/core"
+type PermittedFieldsResult =
+  | {
+      readonly valid: true;
+      readonly allowed: readonly string[];
+      readonly denied: readonly string[];
+      readonly decisions: Readonly<Record<string, AuthorizationDecision>>;
+    }
+  | {
+      readonly valid: false;
+      readonly allowed: readonly [];
+      readonly denied: readonly [];
+      readonly decisions: Readonly<Record<string, AuthorizationDecision>>;
+      readonly reason: string;
+    };
+```
+
+Frozen. `decisions` has a null prototype and is empty when `valid` is `false`.
+
+### `FieldProjectionResult`
+
+```ts api="@rolebook/core"
+type FieldProjectionResult =
+  | {
+      readonly valid: true;
+      readonly projected: Readonly<Record<string, unknown>>;
+      readonly allowed: readonly string[];
+      readonly denied: readonly string[];
+      readonly decisions: Readonly<Record<string, AuthorizationDecision>>;
+    }
+  | {
+      readonly valid: false;
+      readonly projected: undefined;
+      readonly allowed: readonly [];
+      readonly denied: readonly [];
+      readonly decisions: Readonly<Record<string, AuthorizationDecision>>;
+      readonly reason: string;
+    };
+```
+
+Like `PermittedFieldsResult`, plus the projected copy. `JSON.stringify(projected)` always succeeds.
+
+## Errors
+
+### `AuthorizationError`
+
+```ts api="@rolebook/core"
+class AuthorizationError extends Error {
+  readonly decision: AuthorizationDecision;
+  constructor(decisionResult: AuthorizationDecision);
+}
+```
+
+Thrown by every `enforce()` on a denial. `name` is `"AuthorizationError"`, `message` is the decision's
+`reason`, and `decision` is the full denial. Test for it with `instanceof`.
+
+### `PolicyError`
+
+```ts api="@rolebook/core"
+class PolicyError extends Error {
+  readonly code: PolicyErrorCode;
+  readonly location: PolicyErrorLocation;
+  constructor(message: string, code: PolicyErrorCode, location?: PolicyErrorLocation);
+}
+```
+
+Thrown by `definePolicy()`, `createAuthorizer()`, and every other entry point that compiles a
+policy. `name` is `"PolicyError"`. The message starts with `Invalid Rolebook policy:` and ends with
+the location when one applies, such as `(role "member", rule 1)`. Branch on `code`, not on the
+message text.
+
+### `PolicyErrorCode`
+
+```ts api="@rolebook/core"
+type PolicyErrorCode =
+  | "MALFORMED_POLICY"
+  | "MALFORMED_RESOURCE"
+  | "MALFORMED_ROLE"
+  | "MALFORMED_RULE"
+  | "MALFORMED_CONDITION"
+  | "TOO_MANY_ROLES"
+  | "TOO_MANY_RULES"
+  | "COMPILED_LIMIT_EXCEEDED";
+```
+
+The stable classification of a policy error. The `MALFORMED_*` codes name the part of the policy
+that is invalid. The other three report a [limit](/docs/limits).
+
+### `PolicyErrorLocation`
+
+```ts api="@rolebook/core"
+interface PolicyErrorLocation {
+  readonly resource?: string;
+  readonly role?: string;
+  readonly rule?: number;
+  readonly condition?: string;
+}
+```
+
+Where in the policy the error was raised. Each field is present only when it applies. `rule` is the
+zero-based index of the rule in its role, and `condition` is a JSON Pointer from `/where`.
+
+## Constants
+
+### `MAX_PRINCIPALS`
+
+```ts api="@rolebook/core"
+const MAX_PRINCIPALS: 64;
+```
+
+The most group principals one binding may carry beside its subject.
+
+## Authorizer types
+
+### `Authorizer`
+
+```ts api="@rolebook/core"
+interface Authorizer<TRole extends string = string, TPermission extends string = string> {
+  readonly decisionTelemetryMetrics?: import("./decision-telemetry.js").DecisionTelemetryMetrics;
+  bind(input: BindInput<TRole>): BoundAuthorizer<TPermission>;
+  check(request: AuthorizationRequest<TRole, TPermission>): AuthorizationDecision;
+  enforce(request: AuthorizationRequest<TRole, TPermission>): AuthorizationDecision;
+  explain(request: AuthorizationRequest<TRole, TPermission>, options?: ExplainOptions): DecisionExplanation;
+}
+```
+
+`bind()` snapshots and validates a binding once and returns a [`BoundAuthorizer`](#boundauthorizer).
+A binding that fails validation still returns a bound authorizer, whose every check returns the
+binding's denial. `check`, `enforce`, and `explain` are the one-shot forms.
+
+### `BoundAuthorizer`
+
+```ts api="@rolebook/core"
+interface BoundAuthorizer<TPermission extends string = string> {
+  check(request: CheckRequest<TPermission>): AuthorizationDecision;
+  enforce(request: CheckRequest<TPermission>): AuthorizationDecision;
+  explain(request: CheckRequest<TPermission>, options?: ExplainOptions): DecisionExplanation;
+}
+```
+
+Checks against one binding. `check` never throws for malformed input; `enforce` throws
+`AuthorizationError` on denial; `explain` adds a trace. See [Decisions](/docs/authorization-decisions).
+
+### `ScopedAuthorizer`
+
+```ts api="@rolebook/core"
+interface ScopedAuthorizer<
+  TRole extends string = string,
+  TPermission extends string = string,
+  TScope extends string = string,
+> extends Authorizer<TRole, TPermission> {
+  bind(input: BindInput<TRole>): ScopedBoundAuthorizer<TPermission, TScope>;
+  allowedScopes(
+    request: AuthorizationScopeFilterRequest<TRole, TPermission, TScope>,
+  ): AllowedScopesResult;
+}
+```
+
+The authorizer `createAuthorizer()` returns. `bind()` returns a
+[`ScopedBoundAuthorizer`](#scopedboundauthorizer), and `allowedScopes` is the one-shot list
+pre-filter. `TScope` is the union of the policy's resource names. Every row a query selects with
+`allowedScopes` must still pass `check()` before it is disclosed or acted on.
+
+### `ScopedBoundAuthorizer`
+
+```ts api="@rolebook/core"
+interface ScopedBoundAuthorizer<TPermission extends string = string, TScope extends string = string>
+  extends BoundAuthorizer<TPermission> {
+  allowedScopes(request: ScopeFilterRequest<TPermission, TScope>): AllowedScopesResult;
+}
+```
+
+A [`BoundAuthorizer`](#boundauthorizer) that also answers [`allowedScopes`](#allowedscopes) for its
+binding. The middleware adapters always provide one. The result is a sound over-approximation for
+narrowing a list query, never a grant: run `check()` on every returned row.
+
+### `AuthorizerOptions`
+
+```ts api="@rolebook/core"
+interface AuthorizerOptions {
+  readonly decisionTelemetry?: import("./decision-telemetry.js").DecisionTelemetryOptions;
+  readonly onInternalError?: InternalErrorReporter;
+}
+```
+
+### `InternalErrorReporter`
+
+```ts api="@rolebook/core"
+type InternalErrorReporter = (
+  error: unknown,
+  context: {
+    readonly permission: string;
+  },
+) => void;
+```
+
+Called when evaluation itself throws. The decision is still a closed `INVALID_REQUEST`. The reporter
+runs synchronously and cannot influence the decision; a throw or a rejected promise from it is
+ignored, and returned promises are not awaited. It is not called for ordinary malformed input.
+
+### `BindInput`
+
+```ts api="@rolebook/core"
+interface BindInput<TRole extends string = string> {
+  readonly subject: Subject;
+  readonly principals?: readonly ResourceRef[];
+  readonly assignments: readonly RoleAssignment<TRole>[];
+  readonly context?: Readonly<Record<string, unknown>>;
+}
+```
+
+The binding: see [subjects, principals, and assignments](/docs/subjects-and-assignments). Only these
+keys are accepted. `principals` and `context` may be omitted or `undefined`.
+
+### `CheckRequest`
+
+```ts api="@rolebook/core"
+interface CheckRequest<TPermission extends string = string> {
+  readonly permission: TPermission;
+  readonly resource: TrustedResource;
+  readonly field?: string;
+}
+```
+
+One check: a concrete permission, a trusted resource of that permission's type, and an optional field
+path. An omitted and an `undefined` field both mean a resource-wide check.
+
+### `AuthorizationRequest`
+
+```ts api="@rolebook/core"
+interface AuthorizationRequest<TRole extends string = string, TPermission extends string = string>
+  extends BindInput<TRole>,
+    CheckRequest<TPermission> {}
+```
+
+A binding and a check in one object, for the one-shot functions.
+
+## Scope filter types
+
+### `ScopeFilterRequest`
+
+```ts api="@rolebook/core"
+interface ScopeFilterRequest<TPermission extends string = string, TScope extends string = string> {
+  readonly permission: TPermission;
+  readonly scopeType: TScope;
+  readonly field?: string | undefined;
+}
+```
+
+Asks which `scopeType` resources could hold a resource the bound principal may be allowed
+`permission` on. `scopeType` must be the permission's resource type or one of its declared ancestor
+types. An omitted and an `undefined` field both mean a resource-wide pre-filter.
+
+### `AuthorizationScopeFilterRequest`
+
+```ts api="@rolebook/core"
+interface AuthorizationScopeFilterRequest<
+  TRole extends string = string,
+  TPermission extends string = string,
+  TScope extends string = string,
+> extends BindInput<TRole>,
+    ScopeFilterRequest<TPermission, TScope> {}
+```
+
+A binding and a scope filter request in one object, for the one-shot
+[`allowedScopes`](#allowedscopes).
+
+### `AllowedScopesResult`
+
+```ts api="@rolebook/core"
+type AllowedScopesResult =
+  | {
+      readonly kind: "invalid";
+      readonly code: ScopeFilterInvalidCode;
+      readonly reason: string;
+    }
+  | {
+      readonly kind: "none";
+    }
+  | {
+      readonly kind: "scoped";
+      readonly scopeType: string;
+      readonly scopeIds: readonly string[];
+    }
+  | {
+      readonly kind: "broad";
+      readonly scopeType: string;
+      readonly scopeIds: readonly string[];
+      readonly includesDescendants: boolean;
+      readonly ancestorScopes: readonly ResourceRef[];
+      readonly descendantScopes: readonly DescendantScopeGrant[];
+    };
+```
+
+A sound over-approximation of where allowed resources can live, **never a grant**. Every row a query
+selects with it must still pass `check()` before it is disclosed or acted on, because
+resource-dependent conditions, denies held at other levels, and field denies are decided only
+there. Every ID list is unique and sorted by code unit.
+
+- `invalid`: the request or binding was malformed; select nothing.
+- `none`: no resource of the permission's type can be allowed; select nothing.
+- `scoped`: every allowed resource has a `scopeType` resource from `scopeIds` in its own ref or
+  ancestry.
+- `broad`: every allowed resource has an ancestor in `ancestorScopes`, has a `scopeType` resource
+  from `scopeIds` in its own ref or ancestry, or is (or, for `descendants`, sits under) a
+  `descendantScopes` resource. `includesDescendants` is true when `scopeType` is recursive and a
+  `scopeIds` grant also covers nested resources of that type.
+
+### `DescendantScopeGrant`
+
+```ts api="@rolebook/core"
+interface DescendantScopeGrant {
+  readonly resource: ResourceRef;
+  readonly appliesTo: "self" | "descendants";
+}
+```
+
+A grant held below the requested scope type, on `resource` alone (`self`) or also on its
+descendants (`descendants`).
+
+### `ScopeFilterInvalidCode`
+
+```ts api="@rolebook/core"
+type ScopeFilterInvalidCode =
+  | "INVALID_REQUEST"
+  | "INVALID_SUBJECT"
+  | "INVALID_ASSIGNMENT"
+  | "UNKNOWN_ROLE";
+```
+
+Why an [`AllowedScopesResult`](#allowedscopesresult) is `invalid`: the binding and input-validation
+subset of [`DecisionCode`](#decisioncode).
+
+## Decision types
+
+### `AuthorizationDecision`
+
+```ts api="@rolebook/core"
+interface AuthorizationDecision {
+  readonly allowed: boolean;
+  readonly code: DecisionCode;
+  readonly reason: string;
+  readonly permission: string;
+  readonly policyVersion?: string;
+  readonly matched?: MatchedRule;
+}
+```
+
+The frozen result of every check. `permission` is empty when the requested permission was not a
+string of at most 257 characters. `policyVersion` is present when the policy has a `version`.
+`matched` is present on `ALLOWED` and `EXPLICIT_DENY`.
+
+### `DecisionCode`
+
+```ts api="@rolebook/core"
+type DecisionCode =
+  | "ALLOWED"
+  | "INVALID_REQUEST"
+  | "INVALID_SUBJECT"
+  | "INVALID_ASSIGNMENT"
+  | "UNKNOWN_ROLE"
+  | "RESOURCE_MISMATCH"
+  | "EXPLICIT_DENY"
+  | "NOT_GRANTED";
+```
+
+See [decision codes](/docs/authorization-decisions#decision-codes) and [evaluation order](/docs/evaluation).
+
+### `MatchedRule`
+
+```ts api="@rolebook/core"
+interface MatchedRule {
+  readonly effect: "allow" | "deny";
+  readonly role: string;
+  readonly permission: string;
+  readonly via?: ResourceRef;
+}
+```
+
+The rule that decided. `role` is the role that defines the rule (for an inherited rule, the inherited
+role). `permission` is the rule's permission, which may be a wildcard. `via` names the group principal
+whose assignment contributed the rule; it is absent when the subject holds the rule directly.
+
+### `ExplainOptions`
+
+```ts api="@rolebook/core"
+interface ExplainOptions {
+  readonly detail?: "conditions";
+}
+```
+
+Only a runtime object whose single own enumerable data property is `detail: "conditions"` selects
+condition detail. Every other value keeps the rule-only explanation.
+
+### `ConditionTraceResult`
+
+```ts api="@rolebook/core"
+type ConditionTraceResult = true | false | "unknown";
+```
+
+### `ConditionTraceReasonCode`
+
+```ts api="@rolebook/core"
+type ConditionTraceReasonCode =
+  | "SATISFIED"
+  | "UNSATISFIED"
+  | "MISSING_FACT"
+  | "MISSING_OPERAND_FACT"
+  | "UNSUPPORTED_OPERANDS";
+```
+
+### `RuleTraceReasonCode`
+
+```ts api="@rolebook/core"
+type RuleTraceReasonCode =
+  | "PERMISSION_MISMATCH"
+  | "FIELD_MISMATCH"
+  | "CONDITION_FALSE"
+  | "CONDITION_UNKNOWN_ALLOW"
+  | "CONDITION_UNKNOWN_DENY"
+  | "MATCHED";
+```
+
+### `ConditionTraceLeaf`
+
+```ts api="@rolebook/core"
+interface ConditionTraceLeaf {
+  readonly kind: "leaf";
+  readonly path: string;
+  readonly operator: ValueOperator | "exists";
+  readonly fact: FactPath;
+  readonly operandFact?: FactPath;
+  readonly operandEvaluated?: boolean;
+  readonly result: ConditionTraceResult;
+  readonly reasonCode: ConditionTraceReasonCode;
+}
+```
+
+### `ConditionTraceLogical`
+
+```ts api="@rolebook/core"
+interface ConditionTraceLogical {
+  readonly kind: "logical";
+  readonly path: string;
+  readonly operator: "all" | "any" | "none" | "not";
+  readonly result: ConditionTraceResult;
+  readonly children: readonly ConditionTraceNode[];
+  readonly skippedChildren: number;
+  readonly childrenTruncated: boolean;
+}
+```
+
+### `ConditionTraceNode`
+
+```ts api="@rolebook/core"
+type ConditionTraceNode = ConditionTraceLeaf | ConditionTraceLogical;
+```
+
+### `RuleConditionTrace`
+
+```ts api="@rolebook/core"
+type RuleConditionTrace =
+  | { readonly status: "absent" }
+  | {
+      readonly status: "not_evaluated";
+      readonly reasonCode: "PERMISSION_MISMATCH" | "FIELD_MISMATCH";
+    }
+  | {
+      readonly status: "evaluated";
+      readonly result: ConditionTraceResult;
+      readonly tree?: ConditionTraceNode;
+      readonly truncated: boolean;
+    };
+```
+
+### `DecisionTraceDetails`
+
+```ts api="@rolebook/core"
+interface DecisionTraceDetails {
+  readonly ruleId: string;
+  readonly reasonCode: RuleTraceReasonCode;
+  readonly condition: RuleConditionTrace;
+}
+```
+
+`ruleId` is the defining role and rule index in the compiled policy snapshot, such as `reader:0`.
+It is not stable across rule reordering and it is not an assignment id.
+
+### `DecisionExplanation`
+
+```ts api="@rolebook/core"
+interface DecisionExplanation extends AuthorizationDecision {
+  readonly trace: readonly DecisionTraceEntry[];
+  readonly traceTruncated: boolean;
+  readonly conditionTraceTruncated?: boolean;
+  readonly optionsRejected?: true;
+}
+```
+
+`conditionTraceTruncated` is present only when condition detail was accepted. `optionsRejected` is
+present, and `true`, only when `explain()` received an options value it does not accept; the
+explanation is then rule-only and the decision is unaffected.
+
+### `DecisionTraceEntry`
+
+```ts api="@rolebook/core"
+interface DecisionTraceEntry {
+  readonly outcome: "matched" | "not_matched";
+  readonly effect: "allow" | "deny";
+  readonly role: string;
+  readonly permission: string;
+  readonly reason: string;
+  readonly via?: ResourceRef;
+  readonly details?: DecisionTraceDetails;
+}
+```
+
+One evaluated rule. The trace lists denies before allows and stops at the first match; it holds at
+most 64 entries. `details` is present on every retained rule when condition detail was accepted,
+and absent otherwise.
+
+## Policy types
+
+### `RolebookPolicy`
+
+```ts api="@rolebook/core"
+interface RolebookPolicy<
+  TRole extends string = string,
+  TPermission extends string = string,
+  TResources extends ResourceDefinitions = ResourceDefinitions,
+> {
+  readonly version?: string;
+  readonly resources: TResources;
+  readonly roles: Record<TRole, RoleDefinition<TRole, TPermission>>;
+}
+```
+
+### `ResourceDefinition`
+
+```ts api="@rolebook/core"
+interface ResourceDefinition<TAction extends string = string, TParent extends string = string> {
+  readonly actions: readonly TAction[];
+  readonly parent?: TParent;
+  readonly recursive?: true;
+}
+```
+
+`recursive: true` lets resources of the type nest under resources of the same type. It is the only
+accepted value; omit the key otherwise. See [Recursive resource types](/docs/policies#recursive-resource-types).
+
+### `ResourceDefinitions`
+
+```ts api="@rolebook/core"
+type ResourceDefinitions = Record<string, ResourceDefinition>;
+```
+
+### `RoleDefinition`
+
+```ts api="@rolebook/core"
+interface RoleDefinition<
+  TRole extends string = string,
+  TPermission extends string = string,
+  TScope extends string = string,
+> {
+  readonly scope: TScope;
+  readonly inherits?: readonly TRole[];
+  readonly rules: readonly PolicyRule<TPermission>[];
+}
+```
+
+### `PolicyRule`
+
+```ts api="@rolebook/core"
+interface PolicyRule<TPermission extends string = string> {
+  readonly effect: "allow" | "deny";
+  readonly permission: TPermission;
+  readonly where?: PolicyCondition;
+  readonly fields?: readonly string[];
+}
+```
+
+### `PolicyCondition`
+
+```ts api="@rolebook/core"
+type PolicyCondition =
+  | {
+      readonly fact: FactPath;
+      readonly operator: ValueOperator;
+      readonly value: ConditionValue;
+    }
+  | {
+      readonly fact: FactPath;
+      readonly operator: "exists";
+      readonly value?: boolean;
+    }
+  | {
+      readonly all: readonly PolicyCondition[];
+    }
+  | {
+      readonly any: readonly PolicyCondition[];
+    }
+  | {
+      readonly none: readonly PolicyCondition[];
+    }
+  | {
+      readonly not: PolicyCondition;
+    };
+```
+
+See [conditions](/docs/conditions-and-fields#conditions).
+
+### `ValueOperator`
+
+```ts api="@rolebook/core"
+type ValueOperator =
+  | "equals"
+  | "notEquals"
+  | "oneOf"
+  | "noneOf"
+  | "contains"
+  | "containsAll"
+  | "sizeEquals"
+  | "startsWith"
+  | "endsWith"
+  | "lessThan"
+  | "lessThanOrEqual"
+  | "greaterThan"
+  | "greaterThanOrEqual";
+```
+
+### `ConditionValue`
+
+```ts api="@rolebook/core"
+type ConditionValue = PolicyLiteral | FactReference;
+```
+
+### `PolicyLiteral`
+
+```ts api="@rolebook/core"
+type PolicyLiteral =
+  | null
+  | boolean
+  | number
+  | string
+  | readonly PolicyLiteral[]
+  | ({
+      readonly [key: string]: PolicyLiteral;
+    } & {
+      readonly fact?: never;
+    });
+```
+
+A literal object cannot have a `fact` key. That key is reserved for a
+[`FactReference`](#factreference), and the compiler rejects it in a literal at any depth.
+
+### `FactPath`
+
+```ts api="@rolebook/core"
+type FactPath = `subject.${string}` | `resource.${string}` | `context.${string}`;
+```
+
+### `FactReference`
+
+```ts api="@rolebook/core"
+interface FactReference {
+  readonly fact: FactPath;
+}
+```
+
+A condition operand that reads another fact, such as `{ fact: "subject.id" }`. It must be an object
+with exactly the `fact` key.
+
+### `PermissionFromResources`
+
+```ts api="@rolebook/core"
+type PermissionFromResources<R extends ResourceDefinitions> = {
+  [K in keyof R & string]: `${K}:${R[K]["actions"][number] & string}`;
+}[keyof R & string];
+```
+
+Every concrete `resource:action` a resource map declares.
+
+### `PolicyPermissionFromResources`
+
+```ts api="@rolebook/core"
+type PolicyPermissionFromResources<R extends ResourceDefinitions> =
+  | PermissionFromResources<R>
+  | {
+      [K in keyof R & string]: `${K}:*`;
+    }[keyof R & string];
+```
+
+Every permission a rule may name: the concrete permissions plus one `resource:*` wildcard per type.
+
+### `ConcretePermission`
+
+```ts api="@rolebook/core"
+type ConcretePermission<TPermission extends string> = TPermission extends `${string}:*`
+  ? never
+  : TPermission;
+```
+
+Removes wildcards from a permission union.
+
+### `RequestPermission`
+
+```ts api="@rolebook/core"
+type RequestPermission<
+  TPermission extends string,
+  TResources extends ResourceDefinitions = ResourceDefinitions,
+> = string extends keyof TResources
+  ? ConcretePermission<TPermission>
+  : PermissionFromResources<TResources> | ConcretePermission<TPermission>;
+```
+
+The permissions a request may name: every declared concrete permission, never a wildcard.
+
+### `PolicyDiff`
+
+```ts api="@rolebook/core"
+interface PolicyDiff {
+  readonly identical: boolean;
+  readonly version?: {
+    readonly from?: string;
+    readonly to?: string;
+  };
+  readonly resources: {
+    readonly added: readonly string[];
+    readonly removed: readonly string[];
+    readonly changed: readonly ResourceDefinitionChange[];
+  };
+  readonly roles: {
+    readonly added: readonly string[];
+    readonly removed: readonly string[];
+    readonly changed: readonly RoleDefinitionChange[];
+  };
+}
+```
+
+`identical` is true when both policies have no structural resource or role differences (ignoring
+the order of resource `actions` and role `inherits`); the version label is ignored and reported
+independently via `version` (where an absent side means no label).
+
+### `ResourceDefinitionChange`
+
+```ts api="@rolebook/core"
+interface ResourceDefinitionChange {
+  readonly resourceType: string;
+  readonly actionsAdded: readonly string[];
+  readonly actionsRemoved: readonly string[];
+  readonly parent?: {
+    readonly from?: string;
+    readonly to?: string;
+  };
+  readonly recursive?: {
+    readonly from?: true;
+    readonly to?: true;
+  };
+}
+```
+
+`parent` is present only when the parent changed; an absent side means no parent. `recursive` is
+present only when the `recursive` flag changed; an absent side means the type is not recursive.
+Turning the flag on changes which resources an assignment can reach, so a diff that only toggles it
+is still not `identical`.
+
+### `RoleDefinitionChange`
+
+```ts api="@rolebook/core"
+interface RoleDefinitionChange {
+  readonly role: string;
+  readonly scope?: {
+    readonly from: string;
+    readonly to: string;
+  };
+  readonly inheritsAdded: readonly string[];
+  readonly inheritsRemoved: readonly string[];
+  readonly rulesAdded: readonly PolicyRule[];
+  readonly rulesRemoved: readonly PolicyRule[];
+  readonly rulesReordered: boolean;
+  readonly effectiveRulesAdded: readonly PolicyRule[];
+  readonly effectiveRulesRemoved: readonly PolicyRule[];
+}
+```
+
+`scope` is present only when the scope changed. `rulesReordered` is true when the direct rules are the
+same multiset in a different order. The `effectiveRules*` lists compare inherited plus direct rules.
+
+## Subjects and resources
+
+### `Subject`
+
+```ts api="@rolebook/core"
+interface Subject {
+  readonly type: string;
+  readonly id: string;
+  readonly attributes?: Readonly<Record<string, unknown>>;
+}
+```
+
+### `ResourceRef`
+
+```ts api="@rolebook/core"
+interface ResourceRef {
+  readonly type: string;
+  readonly id: string;
+}
+```
+
+A `{ type, id }` reference with exactly those keys. `type` is a policy name; `id` is an opaque string
+of 1 to 128 characters.
+
+### `RoleAssignment`
+
+```ts api="@rolebook/core"
+interface RoleAssignment<TRole extends string = string> {
+  readonly subject: ResourceRef;
+  readonly role: TRole;
+  readonly scope: {
+    readonly resource: ResourceRef;
+    readonly appliesTo: "self" | "descendants";
+  };
+}
+```
+
+### `TrustedResource`
+
+```ts api="@rolebook/core"
+interface TrustedResource {
+  readonly ref: ResourceRef;
+  readonly ancestors: readonly ResourceRef[];
+  readonly attributes: Readonly<Record<string, unknown>>;
+}
+```
+
+Build it with [`trustedResource()`](#trustedresource). The type proves shape only, not provenance.
+
+### `DecisionDeliveryGuarantee`
+
+```ts api="@rolebook/core"
+type DecisionDeliveryGuarantee = "strict" | "best-effort";
+```
+
+### `DecisionEvent`
+
+```ts api="@rolebook/core"
+interface DecisionEvent {
+  readonly schema: "rolebook/decision-event/v1";
+  readonly version: 1;
+  readonly redactionVersion: 1;
+  readonly decisionId: string;
+  readonly tenantId: string;
+  readonly evaluatedAt: number;
+  readonly surface: DecisionSurface;
+  readonly guarantee: DecisionDeliveryGuarantee;
+  readonly actor: ResourceRef;
+  readonly credentialId?: string;
+  readonly subject?: ResourceRef;
+  readonly delegationChain?: readonly {
+    readonly grantId: string;
+    readonly incarnation: string;
+    readonly revision: number;
+  }[];
+  readonly operation: string;
+  readonly field?: string;
+  readonly resource?: ResourceRef;
+  readonly policyVersion?: string;
+  readonly policyDigest?: string;
+  readonly outcome: DecisionOutcome;
+  readonly code: DecisionEventCode;
+  readonly matched?: {
+    readonly effect: "allow" | "deny";
+    readonly role: string;
+    readonly ruleId?: string;
+    readonly via?: ResourceRef;
+  };
+  readonly allowlistedAttributes?: Readonly<Record<string, string | number | boolean | null>>;
+}
+```
+
+### `DecisionEventCode`
+
+```ts api="@rolebook/core"
+type DecisionEventCode =
+  | "EXPLICIT_DENY"
+  | "NOT_GRANTED"
+  | "INVALID_ASSIGNMENT"
+  | "INVALID_REQUEST"
+  | "UNKNOWN_ROLE"
+  | "RESOURCE_MISMATCH"
+  | "INVALID_SUBJECT"
+  | "ALLOWED"
+  | "APPLIED"
+  | "ALREADY_APPLIED"
+  | "REFUSED"
+  | "NOT_FOUND_OR_DENIED"
+  | "FORBIDDEN"
+  | "NOT_TENANT_MEMBER"
+  | "ROLE_NOT_ALLOWED"
+  | "SELF_PROMOTION"
+  | "OWNER_TRANSFER_REQUIRED"
+  | "GROUP_CANNOT_OWN"
+  | "MEMBER_ALREADY_EXISTS"
+  | "INVITATION_EXPIRED"
+  | "INVITATION_RECIPIENT_INVALID"
+  | "INVITATION_UNAVAILABLE"
+  | "INVITATION_RECIPIENT_MISMATCH"
+  | "MEMBERSHIP_EXPIRY_INVALID"
+  | "CONFLICT"
+  | "SHARING_REVISION_CHANGED"
+  | "POLICY_GENERATION_CHANGED"
+  | "TENANT_ROLES_CHANGED"
+  | "INHERITED_SCOPE_UNSUPPORTED"
+  | "GOVERNANCE_REQUIRED"
+  | "UNAVAILABLE"
+  | "POLICY_UNAVAILABLE"
+  | "HIERARCHY_UNAVAILABLE"
+  | "DELEGATION_UNAVAILABLE"
+  | "SUBJECT_OR_RESOURCE_UNAVAILABLE"
+  | "AUTHORITY_UNAVAILABLE"
+  | "AUTHORITY_INVALID"
+  | "SCOPE_BUSY"
+  | "DEADLINE_EXCEEDED"
+  | "INTERNAL_FAULT"
+  | "CONFIGURATION_CHANGED"
+  | "SERVICE_BUSY"
+  | "CLOCK_UNAVAILABLE";
+```
+
+### `DecisionEventSink`
+
+```ts api="@rolebook/core"
+interface DecisionEventSink {
+  append(event: DecisionEvent, options: {
+    readonly signal: AbortSignal;
+  }): void | Promise<void>;
+}
+```
+
+### `DecisionOutcome`
+
+```ts api="@rolebook/core"
+type DecisionOutcome = "allowed" | "denied" | "unavailable";
+```
+
+### `DecisionSurface`
+
+```ts api="@rolebook/core"
+type DecisionSurface =
+  | "core"
+  | "middleware.hono"
+  | "middleware.fastify"
+  | "middleware.express"
+  | "decision-service"
+  | "sharing.authorize"
+  | "sharing.checkDelegated"
+  | "sharing.execute"
+  | "sharing.protectedWrite";
+```
+
+### `DecisionTelemetryMetrics`
+
+```ts api="@rolebook/core"
+interface DecisionTelemetryMetrics {
+  readonly droppedCount: number;
+  readonly errorCount: number;
+  readonly unattributedDenialCount: number;
+}
+```
+
+### `DecisionTelemetryOptions`
+
+```ts api="@rolebook/core"
+interface DecisionTelemetryOptions<Request = void> {
+  readonly sink: DecisionEventSink;
+  readonly allowlistedAttributes?: (request: Request) => DecisionEvent["allowlistedAttributes"];
+  readonly tenant: string | ((request: Request) => string);
+  readonly actor?: (request: Request) => ResourceRef;
+}
+```
+
+### `createDecisionEvent`
+
+```ts api="@rolebook/core"
+function createDecisionEvent(input: Omit<DecisionEvent, "schema" | "version" | "redactionVersion" | "decisionId">): DecisionEvent;
+```
+
+### `snapshotDecisionEvent`
+
+```ts api="@rolebook/core"
+function snapshotDecisionEvent(input: unknown): DecisionEvent;
+```
+
+### `validDecisionCode`
+
+```ts api="@rolebook/core"
+function validDecisionCode(surface: DecisionSurface, outcome: DecisionOutcome, code: string): boolean;
+```

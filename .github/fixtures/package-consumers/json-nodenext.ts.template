@@ -1,0 +1,4 @@
+import document from "{{specifier}}" with { type: "json" };
+
+const keys = Object.keys(document);
+void keys;

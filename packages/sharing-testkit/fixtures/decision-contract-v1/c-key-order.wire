@@ -1,0 +1,1 @@
+{"contract":"rolebook/decision-contract/v1","policy":{"resources":{"b":{"actions":["x"]},"a":{"actions":["y"]},"B":{"actions":["z"]}},"roles":{"b":{"scope":"b","rules":[]},"A":{"scope":"a","rules":[]}}}}

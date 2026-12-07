@@ -1,0 +1,685 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import type { ResourceRef } from "@rolebook/core";
+import type { ConsoleAdministrationRequest } from "../src/index.js";
+import {
+	CONSOLE,
+	DANA,
+	DISABLED_TENANT,
+	document,
+	OTHER_TENANT,
+	OWNER,
+	PRIYA,
+	PROJECT,
+	TENANT,
+} from "./fixture.js";
+import { scenario } from "./support.js";
+
+let current: Awaited<ReturnType<typeof scenario>> | undefined;
+afterEach(async () => {
+	await current?.dispose();
+	current = undefined;
+});
+async function start(options: Parameters<typeof scenario>[0] = {}) {
+	current = await scenario(options);
+	return current;
+}
+
+const READS = [
+	"access.describe",
+	"access.forPerson",
+	"access.previewChange",
+	"governance.listRequests",
+	"delegation.listGrants",
+] as const;
+
+const params = {
+	"access.describe": { tenantId: TENANT, resource: PROJECT },
+	"access.forPerson": { tenantId: TENANT, subject: PRIYA, type: "project", limit: 10 },
+	"access.previewChange": {
+		tenantId: TENANT,
+		change: { kind: "grantRole", resource: PROJECT, subject: DANA, role: "viewer" },
+	},
+	"governance.listRequests": { tenantId: TENANT, limit: 10 },
+	"delegation.listGrants": { tenantId: TENANT, role: "issuer", limit: 10 },
+	"tenantRoles.usage": {
+		tenantId: TENANT,
+		roles: [{ resourceType: "project", label: "editor" }],
+	},
+} as const;
+
+describe("console preview and inspection commands", () => {
+	test("are not advertised and are refused without the opt-in flag", async () => {
+		const s = await start();
+		for (const name of READS) {
+			await s.cloud.signAndSend(name, params[name as keyof typeof params] as never);
+			expect(await s.result()).toMatchObject({
+				ok: false,
+				error: { code: "UNSUPPORTED_COMMAND" },
+			});
+		}
+		await s.cloud.signAndSend("policy.preview", {
+			document: { format: "rolebook.roles/1", roles: {} },
+		});
+		expect(await s.result()).toMatchObject({ ok: false, error: { code: "UNSUPPORTED_COMMAND" } });
+	});
+
+	test("are refused when the host's administration check denies them", async () => {
+		const asked: ConsoleAdministrationRequest[] = [];
+		const s = await start({
+			overrides: {
+				accessRead: true,
+				authorizeAdministration: (request) => {
+					asked.push(request);
+					return false;
+				},
+			},
+		});
+		for (const name of READS) {
+			await s.cloud.signAndSend(name, params[name as keyof typeof params] as never);
+			expect(await s.result()).toMatchObject({
+				ok: false,
+				error: { code: "UNSUPPORTED_COMMAND" },
+			});
+		}
+		expect(asked).toHaveLength(READS.length);
+		expect(asked.every((request) => request.operation === "access.read")).toBe(true);
+		expect(asked[0]).toEqual({ operation: "access.read", principal: CONSOLE, tenantId: TENANT });
+	});
+
+	test("describe, list a person's access and preview a change as the console principal", async () => {
+		const listed: unknown[] = [];
+		// The harness's in-process executor offers no strict pages, so the listing is stubbed; its
+		// answer is the shape Sharing's listSubjectAccess returns.
+		const s = await start({ overrides: { accessRead: true } });
+		const real = s.harness.sharing;
+		await s.restart({
+			accessRead: true,
+			sharing: {
+				...real,
+				inspectionEnabled: real.inspectionEnabled ?? false,
+				forTenant: (context: { readonly tenantId: string; readonly actor: ResourceRef }) => {
+					const tenant = real.forTenant(context);
+					return {
+						...tenant,
+						listSubjectAccess: async (input: unknown) => {
+							listed.push({ context, input });
+							return {
+								subject: PRIYA,
+								items: [
+									{
+										resource: PROJECT,
+										sharingRevision: "1",
+										allowed: { read: true },
+										reasons: [{ kind: "member", role: "editor" }],
+									},
+								],
+								subjectEligible: true,
+								exhausted: true,
+							};
+						},
+					} as never;
+				},
+			} as never,
+		});
+		await s.cloud.signAndSend("access.describe", params["access.describe"]);
+		const described = (await s.result()) as unknown as {
+			ok: boolean;
+			result: { access: { members: { subject: unknown; role: string }[] } };
+		};
+		expect(described.ok).toBe(true);
+		expect(described.result.access.members).toContainEqual(
+			expect.objectContaining({ subject: PRIYA, role: "editor" }),
+		);
+		await s.cloud.signAndSend("access.forPerson", params["access.forPerson"]);
+		expect(await s.result()).toMatchObject({
+			ok: true,
+			result: {
+				person: { subject: PRIYA },
+				eligible: true,
+				items: [{ item: { resource: PROJECT }, reasons: [{ kind: "member", role: "editor" }] }],
+				nextCursor: null,
+			},
+		});
+		const before = await s.harness.membership(DANA);
+		await s.cloud.signAndSend("access.previewChange", params["access.previewChange"]);
+		expect(await s.result()).toMatchObject({
+			ok: true,
+			result: {
+				person: { subject: DANA },
+				before: { role: null, allowed: { read: false } },
+				after: { role: "viewer", allowed: { read: true } },
+			},
+		});
+		expect(await s.harness.membership(DANA)).toBe(before);
+		expect(listed).toEqual([
+			{
+				context: { tenantId: TENANT, actor: CONSOLE },
+				input: { subject: PRIYA, type: "project", limit: 10 },
+			},
+		]);
+	});
+
+	test("access.forPerson reports the eligibility Sharing read, never one guessed from the page", async () => {
+		const s = await start({ overrides: { accessRead: true } });
+		const real = s.harness.sharing;
+		const pages: unknown[] = [
+			// An eligible member with nothing the console may see is still eligible.
+			{ subject: PRIYA, subjectEligible: true, items: [], exhausted: true },
+			// No eligibility on the page (an ineligible console principal) is never eligible, whatever
+			// the page holds.
+			{
+				subject: PRIYA,
+				items: [{ resource: PROJECT, sharingRevision: "1", allowed: { read: true }, reasons: [] }],
+				nextCursor: "c",
+				exhausted: false,
+			},
+			{ subject: PRIYA, subjectEligible: false, items: [], exhausted: true },
+		];
+		await s.restart({
+			accessRead: true,
+			sharing: {
+				...real,
+				inspectionEnabled: real.inspectionEnabled ?? false,
+				forTenant: (context: { readonly tenantId: string; readonly actor: ResourceRef }) =>
+					({
+						...real.forTenant(context),
+						listSubjectAccess: async () => pages.shift(),
+					}) as never,
+			} as never,
+		});
+		for (const eligible of [true, false, false]) {
+			await s.cloud.signAndSend("access.forPerson", params["access.forPerson"]);
+			expect(await s.result()).toMatchObject({ ok: true, result: { eligible } });
+		}
+	});
+
+	test("a listing without strict pages is unsupported, never a partial answer", async () => {
+		const s = await start({ overrides: { accessRead: true } });
+		await s.cloud.signAndSend("access.forPerson", params["access.forPerson"]);
+		expect(await s.result()).toMatchObject({
+			ok: false,
+			error: { code: "UNSUPPORTED_COMMAND", details: { code: "CAPABILITY_MISSING" } },
+		});
+	});
+
+	test("delegation.listGrants lists only the console principal's grants for the asked role", async () => {
+		const calls: unknown[] = [];
+		const s = await start({
+			overrides: {
+				accessRead: true,
+				delegatedGrants: async (input) => {
+					calls.push(input);
+					return { ok: true, grants: [] };
+				},
+			},
+		});
+		await s.cloud.signAndSend("delegation.listGrants", params["delegation.listGrants"]);
+		expect(await s.result()).toMatchObject({ ok: true, result: { grants: [], nextCursor: null } });
+		expect(calls).toEqual([
+			{ tenantId: TENANT, actor: CONSOLE, request: { role: "issuer", limit: 10 } },
+		]);
+		await s.cloud.signAndSend("delegation.listGrants", {
+			...params["delegation.listGrants"],
+			role: "representedSubject",
+			includeRevoked: true,
+		});
+		expect(await s.result()).toMatchObject({ ok: true });
+		expect(calls[1]).toEqual({
+			tenantId: TENANT,
+			actor: CONSOLE,
+			request: { role: "representedSubject", includeRevoked: true, limit: 10 },
+		});
+	});
+
+	test("governance.listRequests is unsupported on an instance without governance", async () => {
+		const s = await start({ overrides: { accessRead: true } });
+		await s.cloud.signAndSend("governance.listRequests", params["governance.listRequests"]);
+		expect(await s.result()).toMatchObject({ ok: false, error: { code: "UNSUPPORTED_COMMAND" } });
+	});
+
+	test("tenantRoles.usage counts one tenant's memberships under the tenantRoles check", async () => {
+		const asked: ConsoleAdministrationRequest[] = [];
+		const s = await start({
+			overrides: {
+				authorizeAdministration: (request) => {
+					asked.push(request);
+					return true;
+				},
+			},
+		});
+		await s.cloud.signAndSend("tenantRoles.usage", params["tenantRoles.usage"] as never);
+		expect(await s.result()).toMatchObject({
+			ok: true,
+			result: {
+				usage: [{ resourceType: "project", label: "editor", memberships: 1, invitations: 0 }],
+			},
+		});
+		expect(asked).toContainEqual({
+			operation: "tenantRoles.usage",
+			principal: CONSOLE,
+			tenantId: TENANT,
+		});
+	});
+
+	test("policy.preview compares a candidate over the host's sample and publishes nothing", async () => {
+		const s = await start({
+			overrides: {
+				policyPreview: true,
+				previewSample: () => [
+					{ tenantId: TENANT, subjects: [PRIYA], resourceType: "project", perSubjectLimit: 10 },
+				],
+			},
+		});
+		const before = s.harness.sharing.current();
+		// A custom role built on the editor template loses availability when the editor narrows.
+		expect(
+			await s.harness.sharing.customRoles.define({
+				tenantId: TENANT,
+				resourceType: "project",
+				name: "custom:updater",
+				template: "editor",
+				rules: [
+					{ effect: "allow", permission: "project:read" },
+					{ effect: "allow", permission: "project:update" },
+				],
+				expectedRevision: "0",
+				actor: OWNER,
+			}),
+		).toMatchObject({ ok: true });
+		const count = async (table: string) =>
+			Number(
+				(await s.harness.executor.query(`SELECT COUNT(*) AS n FROM ${table}`)).rows[0]?.n ?? -1,
+			);
+		const stored = {
+			versions: await count("rolebook_policy_version"),
+			audit: await count("rolebook_policy_audit"),
+		};
+		const narrowed = {
+			...document,
+			roles: {
+				...document.roles,
+				project_editor: {
+					...document.roles.project_editor,
+					rules: [{ effect: "allow", permission: "project:read" }],
+				},
+			},
+		};
+		await s.cloud.signAndSend("policy.preview", { document: narrowed } as never);
+		const answer = (await s.result()) as { ok: boolean; result?: unknown; error?: unknown };
+		expect(answer).toMatchObject({
+			ok: true,
+			result: {
+				peopleLosing: 1,
+				changes: [
+					{ direction: "lose", permission: "project:update", people: 1, items: 1 },
+					{ direction: "lose", permission: "project:read", people: 0, items: 0 },
+				],
+			},
+		});
+		expect(s.harness.sharing.current()).toEqual(before);
+		// Nothing was stored: no draft version and no policy.version_saved audit event.
+		expect(await count("rolebook_policy_version")).toBe(stored.versions);
+		expect(await count("rolebook_policy_audit")).toBe(stored.audit);
+	});
+
+	test("policy.preview reads only enabled tenants and releases only those still enabled", async () => {
+		const read: string[] = [];
+		let otherChecks = 0;
+		const s = await start({
+			overrides: {
+				policyPreview: true,
+				isTenantEnabled: (tenantId) =>
+					tenantId === TENANT || (tenantId === OTHER_TENANT && otherChecks++ < 2),
+				previewSample: () =>
+					[TENANT, DISABLED_TENANT, OTHER_TENANT].map((tenantId) => ({
+						tenantId,
+						subjects: [PRIYA],
+						resourceType: "project",
+						perSubjectLimit: 10,
+					})),
+			},
+		});
+		const real = s.harness.sharing;
+		const usageAsked: string[] = [];
+		await s.restart({
+			sharing: {
+				...real,
+				inspectionEnabled: real.inspectionEnabled ?? false,
+				current: () => real.current(),
+				policies: {
+					...real.policies,
+					readVersion: (input: never) => real.policies.readVersion(input),
+					previewImpact: async (input: { readonly tenantId: string }) => {
+						read.push(input.tenantId);
+						return {
+							ok: true,
+							code: "PREVIEWED",
+							exhaustive: true,
+							changes: [
+								{
+									subject: PRIYA,
+									resource: PROJECT,
+									label: "update",
+									permission: `project:update`,
+									before: { allowed: true, code: "ALLOWED" },
+									after: { allowed: false, code: "NOT_GRANTED" },
+								},
+							],
+							summary: { pairsEvaluated: 1 },
+						};
+					},
+					previewCustomRoles: async () => ({
+						ok: true,
+						code: "PREVIEWED",
+						tenants: [DISABLED_TENANT, OTHER_TENANT].map((tenantId) => ({
+							tenantId,
+							roles: [
+								{
+									resourceType: "project",
+									name: "custom:x",
+									activeStatus: "available",
+									candidateStatus: "retired",
+									permissions: { gained: [], lost: ["project:read"] },
+								},
+							],
+						})),
+					}),
+				},
+				customRoles: {
+					...real.customRoles,
+					usage: async (input: { readonly tenantId: string }) => {
+						usageAsked.push(input.tenantId);
+						return {
+							ok: true,
+							code: "COUNTED",
+							tenantId: input.tenantId,
+							usage: [
+								{ resourceType: "project", label: "custom:x", memberships: 4, invitations: 0 },
+							],
+						};
+					},
+				},
+			} as never,
+		});
+		await s.cloud.signAndSend("policy.preview", { document } as never);
+		expect(await s.result()).toMatchObject({
+			ok: true,
+			result: {
+				scanned: { memberships: 1, mappedRolePeople: 0, truncated: false },
+				peopleLosing: 1,
+				changes: [
+					{
+						direction: "lose",
+						permission: "project:update",
+						people: 1,
+						examples: [{ tenantId: TENANT }],
+					},
+				],
+			},
+		});
+		// The disabled tenant was never read; the one disabled during the preview was dropped.
+		expect(read).toEqual([TENANT, OTHER_TENANT]);
+		expect(usageAsked).toEqual([OTHER_TENANT]);
+	});
+
+	test("policy.preview pages custom-role changes to a bound and reports the rest as truncated", async () => {
+		const s = await start({ overrides: { policyPreview: true, previewSample: () => [] } });
+		const real = s.harness.sharing;
+		let pages = 0;
+		await s.restart({
+			sharing: {
+				...real,
+				inspectionEnabled: real.inspectionEnabled ?? false,
+				current: () => real.current(),
+				policies: {
+					...real.policies,
+					readVersion: (input: never) => real.policies.readVersion(input),
+					previewCustomRoles: async () => {
+						pages += 1;
+						return { ok: true, code: "PREVIEWED", tenants: [], nextCursor: `page-${pages}` };
+					},
+				},
+			} as never,
+		});
+		await s.cloud.signAndSend("policy.preview", { document } as never);
+		expect(await s.result()).toMatchObject({
+			ok: true,
+			result: { scanned: { truncated: true } },
+		});
+		expect(pages).toBe(10);
+	});
+
+	test("tenantRoles.preview validates a role set for one tenant", async () => {
+		const s = await start();
+		await s.cloud.signAndSend("tenantRoles.preview", { tenantId: TENANT, roles: [] });
+		expect(await s.result()).toMatchObject({
+			ok: true,
+			result: { peopleGaining: 0, peopleLosing: 0, changes: [] },
+		});
+		await s.cloud.signAndSend("tenantRoles.preview", {
+			tenantId: TENANT,
+			roles: [
+				{
+					label: "custom:auditor",
+					resourceType: "project",
+					name: "Auditor",
+					template: "missing",
+					rules: [],
+					revision: 1,
+					expectedRevision: 0,
+					available: true,
+				},
+			],
+		});
+		expect(await s.result()).toMatchObject({
+			ok: false,
+			error: { code: "INVALID_PARAMS", details: { code: "TEMPLATE_UNKNOWN" } },
+		});
+	});
+
+	test("forward pending invitations, governance pages, grants and role usage", async () => {
+		const s = await start({ overrides: { accessRead: true } });
+		const real = s.harness.sharing;
+		const queries: unknown[] = [];
+		let governanceStatus: "OK" | "UNAVAILABLE" = "OK";
+		const at = new Date("2030-01-01T00:00:00.000Z");
+		const item = {
+			requestId: "gov1.r",
+			commandKind: "grantRole",
+			resource: PROJECT,
+			status: "PENDING",
+			createdAt: 1,
+			expiresAt: 2,
+			requester: PRIYA,
+			approvalCount: 0,
+			threshold: 1,
+		};
+		const grant = (
+			id: string,
+			issuer: ResourceRef,
+			representedSubject: ResourceRef,
+			delegate: ResourceRef = DANA,
+		) => ({
+			id,
+			representedSubject,
+			issuer,
+			delegate,
+			revision: 1,
+			expiresAt: 2_000_000_000_000,
+			status: "active" as const,
+		});
+		let grants = [grant("g1", CONSOLE, PRIYA)];
+		await s.restart({
+			accessRead: true,
+			delegatedGrants: async () => ({ ok: true, grants, nextCursor: "next" }),
+			sharing: {
+				...real,
+				inspectionEnabled: real.inspectionEnabled ?? false,
+				customRoles: {
+					...real.customRoles,
+					preview: async () => ({
+						ok: true,
+						code: "PREVIEWED",
+						tenantId: TENANT,
+						revision: "1",
+						generation: "g",
+						changes: [
+							{
+								resourceType: "project",
+								name: "custom:reader",
+								before: "available",
+								after: "retired",
+								permissions: { gained: [], lost: ["project:read"] },
+							},
+							{
+								resourceType: "project",
+								name: "custom:writer",
+								before: "absent",
+								after: "available",
+								permissions: { gained: ["project:update"], lost: [] },
+							},
+							{
+								resourceType: "project",
+								name: "custom:same",
+								before: "retired",
+								after: "absent",
+								permissions: { gained: [], lost: [] },
+							},
+							// Still available, one permission removed: an impact, not an empty report.
+							{
+								resourceType: "project",
+								name: "custom:edited",
+								before: "available",
+								after: "available",
+								permissions: { gained: [], lost: ["project:update"] },
+							},
+						],
+					}),
+					usage: async () => ({
+						ok: true,
+						code: "COUNTED",
+						tenantId: TENANT,
+						usage: [
+							{ resourceType: "project", label: "custom:reader", memberships: 2, invitations: 0 },
+							{ resourceType: "project", label: "custom:edited", memberships: 3, invitations: 1 },
+						],
+					}),
+				},
+				forTenant: (context: { readonly tenantId: string; readonly actor: ResourceRef }) => {
+					const tenant = real.forTenant(context);
+					return {
+						...tenant,
+						describeAccess: async (input: never) => {
+							const described = await tenant.describeAccess(input);
+							if (!described.ok) return described;
+							return {
+								...described,
+								access: {
+									...described.access,
+									invitations: [
+										{
+											id: "inv-1",
+											recipient: { type: "subject", subject: DANA },
+											role: "viewer",
+											expiresAt: at,
+											membershipExpiresAt: at,
+											createdAt: at,
+											createdBy: PRIYA,
+										},
+									],
+								},
+							};
+						},
+						governance: {
+							listRequests: async (query: unknown) => {
+								queries.push(query);
+								return governanceStatus === "OK"
+									? { status: "OK", items: [item], nextCursor: "c2", exhausted: false }
+									: { status: "UNAVAILABLE" };
+							},
+						},
+					} as never;
+				},
+			} as never,
+		});
+		await s.cloud.signAndSend("access.describe", params["access.describe"]);
+		expect(await s.result()).toMatchObject({
+			ok: true,
+			result: {
+				access: {
+					invitations: [
+						{
+							id: "inv-1",
+							role: "viewer",
+							expiresAt: at.toISOString(),
+							membershipExpiresAt: at.toISOString(),
+						},
+					],
+				},
+			},
+		});
+		await s.cloud.signAndSend("governance.listRequests", {
+			tenantId: TENANT,
+			limit: 5,
+			cursor: "c1",
+			status: ["PENDING"],
+			resource: PROJECT,
+		});
+		expect(await s.result()).toMatchObject({
+			ok: true,
+			result: { status: "OK", items: [{ requestId: "gov1.r" }], nextCursor: "c2" },
+		});
+		expect(queries).toEqual([{ limit: 5, cursor: "c1", status: ["PENDING"], resource: PROJECT }]);
+		governanceStatus = "UNAVAILABLE";
+		await s.cloud.signAndSend("governance.listRequests", params["governance.listRequests"]);
+		expect(await s.result()).toMatchObject({ ok: true, result: { status: "UNAVAILABLE" } });
+		await s.cloud.signAndSend("delegation.listGrants", params["delegation.listGrants"]);
+		expect(await s.result()).toMatchObject({
+			ok: true,
+			result: { grants: [{ id: "g1", status: "active" }], nextCursor: "next" },
+		});
+		// A grant outside the asked relationship refuses the whole page: one the console only
+		// delegates under, or one it represents when it asked as issuer.
+		const delegateOnly = { ...grant("g2", PRIYA, PRIYA), delegate: CONSOLE };
+		for (const [role, page] of [
+			["issuer", [grant("g1", CONSOLE, PRIYA), delegateOnly]],
+			["issuer", [grant("g3", PRIYA, CONSOLE)]],
+			["representedSubject", [grant("g1", CONSOLE, PRIYA)]],
+			[undefined, [delegateOnly]],
+		] as const) {
+			grants = [...page];
+			await s.cloud.signAndSend("delegation.listGrants", {
+				tenantId: TENANT,
+				limit: 10,
+				...(role === undefined ? {} : { role }),
+			});
+			expect(await s.result()).toMatchObject({ ok: false, error: { code: "INTERNAL" } });
+		}
+		for (const [role, page] of [
+			["representedSubject", [grant("g3", PRIYA, CONSOLE)]],
+			[undefined, [grant("g1", CONSOLE, PRIYA), grant("g3", PRIYA, CONSOLE)]],
+		] as const) {
+			grants = [...page];
+			await s.cloud.signAndSend("delegation.listGrants", {
+				tenantId: TENANT,
+				limit: 10,
+				...(role === undefined ? {} : { role }),
+			});
+			expect(await s.result()).toMatchObject({ ok: true });
+		}
+		await s.cloud.signAndSend("tenantRoles.preview", { tenantId: TENANT, roles: [] });
+		expect(await s.result()).toMatchObject({
+			ok: true,
+			result: {
+				peopleLosing: 5,
+				peopleGaining: 0,
+				scanned: { memberships: 5, mappedRolePeople: 5 },
+				changes: [
+					{ direction: "lose", permission: "project:read", people: 2, items: 0 },
+					{ direction: "gain", permission: "project:update", people: 0, items: 0 },
+					{ direction: "lose", permission: "project:update", people: 3, items: 0 },
+				],
+			},
+		});
+	});
+});

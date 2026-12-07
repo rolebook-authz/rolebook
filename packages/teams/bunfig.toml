@@ -1,0 +1,9 @@
+env = false
+
+[test]
+# The memory and PGlite suites reach every line and function of the directories, the identity
+# wrapper, and the PostgreSQL fences without a PostgreSQL server; the real-PostgreSQL contract test
+# CI adds can only raise that. Rolebook Core and sibling packages are excluded, as are test helpers.
+coverageThreshold = { lines = 1.0, functions = 1.0 }
+coverageSkipTestFiles = true
+coveragePathIgnorePatterns = ["../../dist/**", "../sharing/**", "../sharing-postgres/**", "../sharing-sqlite/**", "../sharing-testkit/**", "tests/**"]

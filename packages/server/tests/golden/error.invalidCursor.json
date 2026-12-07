@@ -1,0 +1,9 @@
+{
+	"status": 400,
+	"body": {
+		"error": {
+			"code": "INVALID_CURSOR",
+			"message": "cursor must be a listing cursor issued for this tenant, actor, resource type, and action"
+		}
+	}
+}

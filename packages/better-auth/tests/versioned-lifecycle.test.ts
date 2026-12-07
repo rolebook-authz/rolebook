@@ -1,0 +1,185 @@
+/**
+ * The versioned (PostgreSQL policy store) kit's private lifecycle, without a database:
+ * construction, registration and every pre-init public
+ * surface run no SQL; `apply()` is the only transition; concurrent applies share one attempt; a
+ * failed attempt returns to pending; a close is terminal and wins over an in-flight apply. The
+ * real-PostgreSQL bootstrap, seed and generation proofs are in `versioned-postgres.test.ts`.
+ */
+import { describe, expect, test } from "bun:test";
+import { createHmacInvitationTokens } from "@rolebook/sharing";
+import {
+	createBetterAuthSharing,
+	getRolebook,
+	getRolebookMigrations,
+	RolebookConfigurationError,
+	RolebookUnauthenticatedError,
+	rolebook,
+} from "../src/index.js";
+import { INVITATION_KEY, LISTING_KEY, policy, postgresDescriptor, resources } from "./harness.js";
+
+const PENDING = "Rolebook migrations must be applied before versioned sharing is used";
+
+/** An executor that records every call and answers according to `mode`. */
+function fakeExecutor() {
+	const calls: string[] = [];
+	let mode: "fail" | "block" = "fail";
+	let release: (() => void) | undefined;
+	const gate = () =>
+		new Promise<void>((resolve) => {
+			release = resolve;
+		});
+	const answer = async (sql: string) => {
+		calls.push(sql);
+		if (mode === "block") await gate();
+		throw new Error("database unavailable");
+	};
+	return {
+		calls,
+		block() {
+			mode = "block";
+		},
+		release() {
+			release?.();
+		},
+		executor: {
+			query: (sql: string) => answer(sql),
+			transaction: (_options: unknown, _operation: unknown) => answer("BEGIN"),
+		},
+	};
+}
+
+async function versionedKit() {
+	const fake = fakeExecutor();
+	const kit = await createBetterAuthSharing({
+		storage: {
+			dialect: "postgres",
+			pool: {},
+			executor: fake.executor as never,
+			policyStore: { tablePrefix: "unit_pol" },
+		},
+		definition: { policy, resources },
+		descriptors: { project: postgresDescriptor("app", "unit") },
+		invitationTokens: createHmacInvitationTokens(INVITATION_KEY),
+		listingCursorKey: LISTING_KEY,
+	});
+	return { kit, fake };
+}
+
+function configurationCode(read: () => unknown): string | undefined {
+	try {
+		read();
+	} catch (error) {
+		if (error instanceof RolebookConfigurationError) return error.code;
+		throw error;
+	}
+	return undefined;
+}
+
+async function rejection(promise: Promise<unknown>): Promise<unknown> {
+	try {
+		await promise;
+	} catch (error) {
+		return error;
+	}
+	throw new Error("expected a rejection");
+}
+
+function authWith(plugin: unknown, session: unknown) {
+	return {
+		options: { plugins: [plugin] },
+		api: { rolebookSession: async () => session },
+	};
+}
+
+const SESSION = { actor: "alice", tenant: "acme" };
+
+describe("versioned kit before apply()", () => {
+	test("construction, registration and every pre-init surface run no SQL", async () => {
+		const { kit, fake } = await versionedKit();
+		const plugin = rolebook(kit);
+		const auth = authWith(plugin, SESSION);
+		// The migration plan, with the policy-store steps, is available from the pending kit.
+		const plan = getRolebookMigrations(auth);
+		expect(plan).toBe(kit.migrations);
+		expect(plan.compile()).toContain("unit_pol_policy_version");
+		expect(plan.compile()).toContain("unit_rolebook_member");
+		// Sharing, core and the policy label refuse with the typed, exact pending error.
+		for (const read of [() => kit.sharing, () => kit.core, () => kit.policyLabel()])
+			expect(configurationCode(read)).toBe("MIGRATIONS_PENDING");
+		try {
+			kit.policyLabel();
+		} catch (error) {
+			expect((error as Error).message).toBe(`MIGRATIONS_PENDING: ${PENDING}`);
+		}
+		expect(await kit.ready()).toBe(false);
+		// The server helper: the session first, then the pending refusal, before any Sharing call.
+		expect(
+			await rejection(getRolebook(authWith(plugin, null)).forRequest(new Headers())),
+		).toBeInstanceOf(RolebookUnauthenticatedError);
+		const pending = await rejection(getRolebook(auth).forRequest(new Headers()));
+		expect(pending).toBeInstanceOf(RolebookConfigurationError);
+		expect((pending as RolebookConfigurationError).code).toBe("MIGRATIONS_PENDING");
+		expect(fake.calls).toEqual([]);
+	});
+
+	test("concurrent applies share one attempt; a failure returns to pending and may be retried", async () => {
+		const { kit, fake } = await versionedKit();
+		const first = kit.migrations.apply();
+		const second = kit.migrations.apply();
+		expect(second).toBe(first);
+		const error = await rejection(first);
+		expect((error as Error).message).toContain("database unavailable");
+		const attempted = fake.calls.length;
+		expect(attempted).toBeGreaterThan(0);
+		expect(configurationCode(() => kit.sharing)).toBe("MIGRATIONS_PENDING");
+		expect(await kit.ready()).toBe(false);
+		// A later explicit apply runs again (and fails again here): no state was published.
+		await rejection(kit.migrations.apply());
+		expect(fake.calls.length).toBeGreaterThan(attempted);
+		expect(configurationCode(() => kit.core)).toBe("MIGRATIONS_PENDING");
+	});
+
+	test("close is terminal: an in-flight apply cannot publish and later applies run no SQL", async () => {
+		const { kit, fake } = await versionedKit();
+		fake.block();
+		const inFlight = kit.migrations.apply();
+		await Promise.resolve();
+		await kit.close();
+		fake.release();
+		const error = await rejection(inFlight);
+		expect(error).toBeInstanceOf(RolebookConfigurationError);
+		expect((error as RolebookConfigurationError).code).toBe("KIT_CLOSED");
+		for (const read of [() => kit.sharing, () => kit.core, () => kit.policyLabel()])
+			expect(configurationCode(read)).toBe("KIT_CLOSED");
+		const before = fake.calls.length;
+		const later = await rejection(kit.migrations.apply());
+		expect((later as RolebookConfigurationError).code).toBe("KIT_CLOSED");
+		expect(fake.calls.length).toBe(before);
+		expect(await kit.ready()).toBe(false);
+		const closed = await rejection(
+			getRolebook(authWith(rolebook(kit), SESSION)).forRequest(new Headers()),
+		);
+		expect((closed as RolebookConfigurationError).code).toBe("KIT_CLOSED");
+	});
+
+	test("a static kit is unchanged, and a forged kit is still refused", async () => {
+		const fake = fakeExecutor();
+		const kit = await createBetterAuthSharing({
+			storage: { dialect: "postgres", pool: {}, executor: fake.executor as never },
+			definition: { policy, resources },
+			descriptors: { project: postgresDescriptor("app", "unit") },
+			invitationTokens: createHmacInvitationTokens(INVITATION_KEY),
+			listingCursorKey: LISTING_KEY,
+		});
+		expect(typeof kit.sharing.forTenant).toBe("function");
+		expect(typeof kit.core.run).toBe("function");
+		expect(kit.policyLabel()).toBe(`static:${policy.version}`);
+		expect(fake.calls).toEqual([]);
+		expect(configurationCode(() => rolebook({ ...kit }))).toBe("FOREIGN_KIT");
+		expect(
+			configurationCode(() =>
+				getRolebookMigrations(authWith({ id: "rolebook", options: { kit: { ...kit } } }, null)),
+			),
+		).toBe("FOREIGN_KIT");
+	});
+});

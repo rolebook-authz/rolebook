@@ -1,0 +1,8 @@
+env = false
+
+[test]
+preload = ["./tests/setup-dom.ts"]
+# The versioned-kit lifecycle tests require the real PostgreSQL contract database.
+coverageThreshold = { functions = 1.0 }
+coverageSkipTestFiles = true
+coveragePathIgnorePatterns = ["../../dist/**", "../sharing/**", "../sharing-postgres/**", "../sharing-sqlite/**", "../sharing-better-auth/**", "../teams/**", "../http/**", "../server/**", "../client/**", "../react/**", "tests/**", "journey/**", "react18-cell/**"]

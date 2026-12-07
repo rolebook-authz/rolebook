@@ -1,0 +1,376 @@
+---
+title: Inherited access
+description: Let documents inherit access from their folder chain, with PostgreSQL or SQLite, opt-in per type and bounded.
+---
+
+By default every shared resource is decided on its own memberships. With inherited access, a
+membership stored on a folder also applies to everything below it in the folder chain: grant Alice
+`editor` on a folder and she can edit its documents and subfolders, at any depth up to the bound.
+Inheritance is opt-in per resource type, served only by the first-party PostgreSQL and SQLite
+adapters, and only for a tenant whose hierarchy has been enrolled and activated. An application that
+does not opt in is unchanged.
+
+## What inherits
+
+- A **membership** stored on an ancestor applies at that ancestor's scope (`descendants`), through
+  the ancestor type's configured member role. A role's rules decide what reaches the descendant: a
+  folder role needs a rule such as `document:read` to grant anything on a document.
+- **Ownership never inherits.** A folder's owner gains nothing over its contents from ownership.
+- **Deny wins.** A deny on an ancestor applies to every descendant, and an explicit deny on the
+  descendant itself wins over an inherited allow. The owner's recovery (`revokeMember` and
+  `changeRole` by the resource's own owner) leaves out only memberships stored on the resource
+  itself; an ancestor's deny still binds the owner.
+- **Expiry** is judged at every scope with one instant per read. An expired ancestor membership,
+  allow or deny, contributes nothing.
+- **Teams.** A team's membership on an ancestor applies to the team's members, as on the resource
+  itself.
+
+The chain is read from the managed hierarchy relation in the same snapshot as the decision. The
+`ancestors` your resource descriptor returns are not used for an enrolled tenant.
+
+## Bounds and what is not supported
+
+- **Depth:** at most 16 ancestors (17 resources counting the target). A structure command refuses a
+  placement that would exceed it, and a stored chain that exceeds it is refused, never shortened.
+- **Fail closed:** a missing, repeated, cyclic or cross-tenant chain row, a quarantined tenant, a
+  stale policy or configuration generation, or an unusable local identity answers
+  `HierarchyUnavailableError` (HTTP 503 `HIERARCHY_UNAVAILABLE`) with a typed `reason`. Nothing falls
+  back to a flat decision.
+- **Adapters:** the memory adapter and custom adapters have no inherited read; `defineSharing`
+  refuses `inheritance` on them.
+- **Flat tenants:** an opted-in type is never served on a tenant that is not enrolled. Once a
+  Sharing instance is built from a definition that opts it in, every path refuses it there by type,
+  before any lookup, replay, journal read or candidate scan: single reads, `describeAccess`, both
+  listings, commands and protected writes throw `not_enrolled`; named queries answer
+  `QUERY_UNAVAILABLE`, governed calls `UNAVAILABLE` and `explain` `INSPECTION_UNAVAILABLE`.
+  Lifecycle writers that initialize, delete or move a resource are not refused. This holds whatever policy is active (recursion published later, or
+  turned off) and whether or not `enable…InheritedReads` was called: on a flat tenant nothing proves
+  a chain complete, or that a resource presented as a root is one. Enroll a tenant before it uses
+  these types; keep types that must serve flat tenants out of the opt-in. This is deliberately
+  stricter than the `sharing.inheritance/1` contract, which lets types that do not reach a recursive
+  type keep their flat contract.
+- **Storage serves one kind:** a Sharing instance claims each first-party adapter's storage (its
+  executor and tables, not the adapter object) when it is constructed: inheriting for opted-in
+  types, flat otherwise. Defining alone claims nothing, so a definition that fails or is discarded
+  changes nothing. In a process, a storage serves inherited or flat access, not both: an instance
+  whose claim conflicts with an earlier one throws at construction, whichever adapter object it
+  uses, and `enable…InheritedReads` refuses storage already claimed flat. A definition that uses one
+  storage for both kinds throws before claiming anything. The claim lasts for the process and is
+  keyed by the executor object and the tables: two executors over one database, and other
+  processes, are separate storages, so give every process the same definition. When a definition
+  opts a type in, protected writers accept only the evaluating definition's own adapter for their
+  type.
+- **One control profile.** Inheriting types and their managed ancestors use the bootstrap provider’s control profile. Include each in the hierarchy command map. A non-recursive parent can pass its memberships to descendants while using only its own memberships for checks on itself. Put unrelated flat types in a separate Sharing definition and control profile.
+- **Create rows and initialize them in one transaction:** for an inheriting type, insert the
+  application row and initialize it in the same transaction (`withLifecycleTransaction` with
+  `initializeResourceInTransaction` while the tenant is flat, `structure.create` once it is
+  enrolled). Initialization takes the tenant barrier, so it either commits before `enroll` reads
+  the tenant (and `enroll` answers `unlinked_resources`) or is refused after it and rolls the row
+  back. Inserting the row in one transaction and initializing it in another is not supported for
+  inheriting types: a row committed while `enroll` or `activate` runs may be missed, and its later
+  initialization is refused on the enrolled tenant (or, if it committed while the tenant was still
+  flat, it holds an owner row the hierarchy does not place). The next `activate` answers
+  `unlinked_resources`. While the tenant is building, use `adoptBatch` to place an initialized row. If an out-of-band insert left an uninitialized row, remove it before activation. If an out-of-band delete left a dangling link, restore its application row. If a read has since quarantined the
+  tenant, `activate` refuses `quarantined`: call `releaseQuarantine` while it answers `verifying`.
+  When it answers `released` with state `active` the tenant is back. With state `building`, call
+  `activate` (it binds the current policy and roles, and answers `inventory_incomplete`), run the
+  inventory to completion, and call `activate` again; the inventory alone does not advance if the
+  policy or the tenant's roles changed while the tenant was quarantined.
+- **Governance proof limits.** When complete, locked evidence proves that a proposed change exceeds the Sharing proof limit of 255 assignments or the Core evaluation limit of 256, governance can record a terminal `REFUSED` outcome. An unconfirmed count, unreadable lineage, corrupt evidence or exhausted lock retries returns `UNAVAILABLE` and leaves the request retryable.
+- **Governed membership changes.** On an active tenant, an ancestor manager can approve `grantRole`, `changeRole` and `revokeMember` on a descendant. At application time Sharing checks the approver’s current memberships on the resource and its ancestors, including expiry, explicit denies and delegation limits. Owner recovery omits only memberships stored on the target. An ancestor deny still binds the owner. Governance answers `UNAVAILABLE` before reading requests when the tenant is unenrolled, building or quarantined, or when the evaluating definition differs from the admitted configuration.
+- **Ownership transfers.** Governed requests to transfer ownership are refused on a type that inherits access or passes access down to an inheriting type. Applying an earlier request checks the same restriction. A previously committed transfer keeps its receipt.
+- **Invitations.** Accepting an invitation creates a membership without approval. By default, publishing refuses ancestor roles and templates that allow the descendant’s invitation management permission, including conditional, inherited and wildcard allows. Tenant role changes, hierarchy admission, governance, issuing invitations and first acceptance check the tenant’s current roles. The guard checks all ancestor-scoped roles, including identity-provider roles on unmanaged ancestors. It conservatively includes each managed ancestor’s `ownershipRole`, even though ownership itself applies only to the resource it names. Each process captures the setting at construction. The hierarchy configuration digest excludes it, so every process in a deployment must use the same setting. Set `allowInheritedUngovernedInvitations: true` on the governance binding only when those ancestor roles should be able to invite without approval.
+- **Before publishing**, call `control.forTenant({ tenantId, actor }).previewPublishReadmission({ candidatePolicy, limit })` for each tenant while its old generation is active. The actor needs the tenant's bootstrap activation permission. Pass the same candidate and optional `candidateCustomRoles` and `candidateConfig` on every page, adding the returned `nextCursor`. Restart after a membership revision or policy change. A blocking grant identifies its scope, subject, role and expiry status. Expired reaching grants count because they can be renewed. Revoke blockers through the ordinary authorized commands, scan again, publish, and activate.
+- **Fresh receipts.** Calling `activate()` with a fresh idempotency key while the policy and configuration are current leaves an active tenant serving requests and reports `lifecycle_mismatch`. A tenant upgraded from an older receipt or released from quarantine establishes its version 4 baseline on the next policy or configuration generation. While still active, scan the candidate and revoke every blocking grant. A completed scan reporting `baseline_missing` found no blockers but could not verify a prior receipt. Publish the new generation, call `activate()`, run inventory to completion, and call `activate()` again. Activation writes the full authority semantics and binds their digest to the new receipt. Subsequent generations may retain reaching grants when those semantics match exactly. Each successful activation advances the lifecycle and issues a fresh receipt. Quarantine or authority epoch rotation invalidates the baseline link.
+- **After a publish that blocks activation**, publish a bridge generation that reproduces the last admitted authority semantics, including configuration, inherited rules and custom-role templates. Call `activate`, run inventory to completion, and call `activate` again. Once active, revoke the grants that would block the target policy. Publish the target, complete a clean activation and re-grant the recorded memberships through the usual delegation checks.
+- **When a bridge is impossible**, including a missing version 4 baseline, changed configuration or a retired custom-role name, publish a policy under which every stored grant on an inheriting scope is non-reaching. For a recursive folder, even an allow on `folder:read` reaches child folders. A role containing only denies can be non-reaching. Activate, inventory and activate again. Revoke every grant that would reach under the target policy, record the grants to restore, publish the target, activate and re-grant. Edit a custom role in place while it is live. A retired name cannot be reused and a membership naming it cannot be revoked through a command that requires a live role. Recovery requires ordinary authorization throughout. There is no administrative bypass or flat fallback.
+- **Configuration changes:** the configuration generation binds the command map, the opted-in
+  types and each type's member and ownership roles, public actions and management permissions
+  (tenant custom roles are bound by the tenant's role revision instead). Changing any of them, publishing a policy, or changing a tenant's custom
+  roles invalidates the activation, and inherited reads and membership writes refuse
+  (`policy_incompatible`) until the tenant is activated again: `activate` re-enters `building`, the
+  inventory runs, and `activate` completes. Without a matching receipt-bound baseline, activation refuses while a stored membership on an
+  inheriting scope carries an allow that reaches further, and while the tenant is not `active` its
+  membership writes are refused too, so such a grant cannot be removed then. Remove reaching grants
+  through the ordinary commands before changing the configuration, then re-activate and grant
+  again. A definition that disagrees with the one the adapters were enabled with is refused the
+  same way, on single reads, listings (empty or not), commands and their replays. Adding or removing
+  an inheriting type for an activated tenant is not supported: `activate` refuses it with a
+  `HierarchyUnavailableError` (usually `policy_incompatible`; a profile check may answer first)
+  and leaves the admission and its progress unchanged. A membership command under a mismatched
+  definition is refused `policy_incompatible` before the tenant's lifecycle state is considered, so
+  a `building` tenant answers `policy_incompatible` rather than `building` to it. A protected write
+  checks the lifecycle state first and may answer `building`; it reaches neither its journal nor
+  its target either way.
+- **Identity:** an enrolled tenant's reads resolve the actor from the complete local identity
+  projection (`createPostgresLocalIdentityProjection` or `createSqliteLocalIdentityProjection`) in
+  the read transaction. The generic identity adapter is not consulted. Every inheriting adapter
+  must be created with `pageIdentity`, whose `source` is the identity adapter the Sharing instance
+  uses: an enabled adapter always resolves page identity in the snapshot, so a page from an
+  instance with another identity adapter is refused (`identity_evidence_missing`).
+- **Ancestors must exist:** every ancestor's Sharing owner row is checked in the read's snapshot.
+  The owner row references the application row with a cascading foreign key, so this proves the
+  resource exists; on SQLite that holds only while `foreign_keys` is on for every connection that
+  writes the application tables. Every stored subtree height must also satisfy the writers' rules
+  (in range, above the link below, room for the depth above). A surviving link to a deleted
+  resource is refused.
+- **Listings:** `listAccessible()` and `listAccess()` include inherited access exactly as single
+  checks decide it. They need strict pages: the PostgreSQL adapter, or the SQLite worker executor
+  (`createBunSqliteQueryExecutor`). Without them they refuse with `capability_missing`, as for flat
+  tenants.
+- **`describeAccess()`** adds an `inherited` section. Inspection is decided first on the actor's
+  own read, so an actor without access learns nothing. An allowed inspector's read then covers every
+  subject's memberships on the chain, bounded at 4096 rows; a larger chain answers
+  `budget_exhausted`, never a shorter list. Direct members and inherited ones are judged at the same
+  instant, and pending invitations are fenced against a move or a sharing change after the read. The
+  section lists every live membership on every ancestor, so an inspector of a document sees who holds
+  roles on its folders, including roles whose rules do not reach the document; restrict
+  `management.inspect` accordingly. A retired custom role on an ancestor is listed with
+  `roleUnavailable: true` and grants nothing.
+- **Inspection and history.** Enrolled `explain` checks the inspector and evaluates the target using local identity and the managed ancestry in one snapshot. The audit sink must acknowledge before an explanation returns. `auditHistory()` pages the target's current-incarnation mutation events under the admission fence. `previewImpact()` compares sampled decisions over the enrolled projection.
+- **HTTP clients.** Use `sharing.describeInheritedAccess` to receive `access.direct` and `access.inherited`. A server predating this operation returns 404 `UNKNOWN_OPERATION`. The original `sharing.describeAccess` contract still answers 503 `HIERARCHY_UNAVAILABLE` for an authorized inherited description. Ownership transfer at an inheriting scope returns `INHERITED_SCOPE_UNSUPPORTED`.
+
+## Enabling it
+
+The example uses SQLite; PostgreSQL has the same functions with a `Postgres` prefix
+(`enablePostgresInheritedReads`, `createPostgresHierarchyControl`, `runPostgresHierarchyInventory`,
+`createPostgresBootstrapIntegrity`).
+
+1. **Policy.** Declare the bootstrap type that authorizes tenant-level hierarchy actions, a
+   recursive folder type, and documents below folders.
+2. **Configuration.** Set `inheritance: "ancestors"` on every inheriting type, and give each one
+   hierarchy commands (who may create, move and delete).
+3. **Storage.** Run the resource migrations (they install the hierarchy control relations), the
+   policy store migrations, and the policy catalog registration for the control profile. Keep a
+   bootstrap row per tenant in an application table and a local identity projection table.
+4. **Wire it.** Compute the configuration generation, enable inherited reads on the adapters, create
+   the versioned Sharing instance, then the hierarchy control facade.
+5. **Per tenant.** An actor allowed the bootstrap actions enrolls the tenant, an operator job runs
+   the activation inventory to completion, and the actor activates it. Then place resources with
+   `structure.create` and `structure.move`.
+
+```ts
+import {
+  createHmacInvitationTokens,
+  createVersionedSharing,
+  defineSharing,
+  type HierarchyCommandsInput,
+  hierarchyConfigurationGeneration,
+  type TenantIdentityAdapter,
+} from "@rolebook/sharing";
+import {
+  createSqliteBootstrapIntegrity,
+  createSqliteHierarchyControl,
+  createSqliteLocalIdentityProjection,
+  createSqlitePolicyFence,
+  createSqlitePolicyStore,
+  createSqliteSharingAdapter,
+  enableSqliteInheritedReads,
+  hierarchyControlTables,
+  type ParameterizedSqliteExecutor,
+  runSqliteHierarchyInventory,
+  type SqliteResourceDescriptor,
+} from "@rolebook/sharing-sqlite";
+import { definePolicy } from "@rolebook/core";
+
+declare const executor: ParameterizedSqliteExecutor;
+declare const identity: TenantIdentityAdapter;
+declare const folderDescriptor: SqliteResourceDescriptor;
+declare const documentDescriptor: SqliteResourceDescriptor;
+declare const invitationKey: string;
+
+const policy = definePolicy({
+  resources: {
+    tenant_admin: {
+      actions: ["root_create", "root_place", "enroll", "activate", "release", "repair"],
+    },
+    folder: {
+      recursive: true,
+      actions: ["read", "manage", "create", "add", "remove", "delete", "move"],
+    },
+    document: { parent: "folder", actions: ["read", "edit", "manage", "delete", "move"] },
+  },
+  roles: {
+    tenant_operator: {
+      scope: "tenant_admin",
+      rules: [{ effect: "allow", permission: "tenant_admin:*" }],
+    },
+    folder_owner: {
+      scope: "folder",
+      rules: [
+        { effect: "allow", permission: "folder:*" },
+        { effect: "allow", permission: "document:*" },
+      ],
+    },
+    folder_editor: {
+      scope: "folder",
+      rules: [
+        { effect: "allow", permission: "folder:read" },
+        { effect: "allow", permission: "document:read" },
+        { effect: "allow", permission: "document:edit" },
+      ],
+    },
+    document_owner: {
+      scope: "document",
+      rules: [{ effect: "allow", permission: "document:*" }],
+    },
+    document_viewer: {
+      scope: "document",
+      rules: [{ effect: "allow", permission: "document:read" }],
+    },
+  },
+});
+
+const projection = createSqliteLocalIdentityProjection({ table: "identity_projection" });
+const adapter = (resource: SqliteResourceDescriptor) =>
+  createSqliteSharingAdapter({
+    executor,
+    resource,
+    lockEligibleSubjects: projection.lockEligibleSubjects,
+    fencePolicy: createSqlitePolicyFence(),
+    pageIdentity: { source: identity, resolver: projection.identity },
+  });
+
+const definition = defineSharing({
+  policy,
+  resources: {
+    folder: {
+      adapter: adapter(folderDescriptor),
+      memberRoles: { editor: "folder_editor" },
+      ownershipRole: "folder_owner",
+      actions: { read: "folder:read" },
+      management: { members: "folder:manage", invitations: "folder:manage", ownership: "folder:manage" },
+      inheritance: "ancestors",
+    },
+    document: {
+      adapter: adapter(documentDescriptor),
+      memberRoles: { viewer: "document_viewer" },
+      ownershipRole: "document_owner",
+      actions: { read: "document:read", edit: "document:edit" },
+      management: {
+        members: "document:manage",
+        invitations: "document:manage",
+        ownership: "document:manage",
+      },
+      inheritance: "ancestors",
+    },
+  },
+});
+
+const commands: HierarchyCommandsInput = {
+  bootstrap: {
+    type: "tenant_admin",
+    actions: {
+      rootCreate: "tenant_admin:root_create",
+      rootPlacement: "tenant_admin:root_place",
+      enrollment: "tenant_admin:enroll",
+      activation: "tenant_admin:activate",
+      quarantineRelease: "tenant_admin:release",
+      heightRepair: "tenant_admin:repair",
+    },
+  },
+  types: {
+    folder: {
+      delete: "folder:delete",
+      move: "folder:move",
+      createChild: "folder:create",
+      addChild: "folder:add",
+      removeChild: "folder:remove",
+    },
+    document: { delete: "document:delete", move: "document:move" },
+  },
+};
+
+// One provider per control profile: the application table holding each tenant's bootstrap row.
+const bootstrap = createSqliteBootstrapIntegrity({
+  controlPrefix: hierarchyControlTables().prefix,
+  policyStore: { tablePrefix: "rolebook" },
+  descriptor: {
+    resourceType: "tenant_admin",
+    table: "tenant_admin",
+    tenantColumn: "workspace_id",
+    idColumn: "id",
+    versionColumn: "version",
+    incarnationColumn: "incarnation",
+  },
+});
+const configurationGeneration = hierarchyConfigurationGeneration({
+  label: "inherit-1",
+  definition,
+  commands,
+});
+enableSqliteInheritedReads({
+  definition,
+  commands,
+  configurationGeneration,
+  authorityEpoch: "epoch-1",
+  identity: projection,
+  bootstrap,
+});
+const sharing = await createVersionedSharing({
+  definition,
+  identity,
+  invitationTokens: createHmacInvitationTokens(invitationKey),
+  policyStore: createSqlitePolicyStore({ executor }),
+});
+const control = createSqliteHierarchyControl({
+  sharing,
+  policy,
+  commands,
+  bootstrap,
+  authorityEpoch: "epoch-1",
+  configurationGeneration,
+});
+
+// Per tenant, by an actor the policy allows the bootstrap actions.
+const operator = control.forTenant({ tenantId: "t1", actor: { type: "user", id: "admin" } });
+const enrolled = await operator.enroll({ idempotencyKey: "enroll-t1" });
+if (enrolled.status !== "enrolled" && enrolled.status !== "already_enrolled")
+  throw new Error(`enroll: ${enrolled.status}`);
+// Bounded batches: retry only while the inventory reports progress.
+let inventory = await runSqliteHierarchyInventory(control, "t1");
+for (let batch = 0; inventory.status === "progress" && batch < 1000; batch += 1)
+  inventory = await runSqliteHierarchyInventory(control, "t1");
+if (inventory.status !== "complete") throw new Error(`inventory: ${inventory.status}`);
+const activated = await operator.activate({ idempotencyKey: "activate-t1" });
+if (activated.status !== "activated") throw new Error(`activate: ${activated.status}`);
+```
+
+Activation is an authority change: it refuses while any stored membership on a would-be inheriting
+scope carries an allow that would reach further, so activate before granting on folders. (On a tenant
+that is not enrolled, opted-in types refuse every command, so there are no such grants to remove
+there.) Any later policy or configuration generation change makes inherited reads
+unavailable until the tenant is activated again.
+
+Once active, grants on folders go through the ordinary `execute` commands, and `describeAccess()`
+shows where inherited access comes from:
+
+```ts no-check
+const described = await sharing
+  .forTenant({ tenantId: "t1", actor })
+  .describeAccess({ resource: { type: "document", id: "d1" } });
+// described.access.inherited:
+// [{ from: { type: "folder", id: "f1" }, depth: 1, subject: { type: "user", id: "alice" }, role: "editor" }]
+```
+
+## Testing an adapter
+
+`@rolebook/sharing-testkit` exports `sharingInheritanceContract(factory)`: inherit from a parent and
+from a deeper ancestor, revoke on the parent, an explicit deny on the child, a move to another
+parent, expiry of the parent membership, a cross-tenant ancestor, a cyclic chain and an over-deep
+chain, and listing parity. The PostgreSQL and SQLite adapters run it; the memory adapter runs
+`sharingInheritanceRefusalContract`, which checks that it refuses the option.
+
+See [ReBAC patterns and boundaries](/docs/relationship-patterns) for how
+folder inheritance combines with local ownership, team principals and explicit denies.
+
+## Adopting existing resources
+
+Schedule a maintenance window for each tenant. Finish pending flat writes and initialize every existing row of every enrolled type with a Sharing owner and incarnation. Include parentless root types in the command map. On PostgreSQL, pause direct SQL writers through activation. Activation sees its transaction snapshot and serializes Sharing writers through the tenant barrier. A raw insert can bypass that barrier.
+
+1. Configure a distinct concrete bootstrap permission in `bootstrap.actions.adoption`. Adding this permission preserves `configurationGeneration` and keeps active tenants online. Call `control.forTenant({ tenantId, actor }).enrollForAdoption({ idempotencyKey })` with an actor allowed both adoption and enrollment. An uninitialized row returns `{ status: "not_initialized", type }` and rolls enrollment back. Success returns `enrolled` and puts the tenant in `building`. Ordinary `enroll` still requires all rows to be placed.
+2. Call `adoptBatch({ idempotencyKey, placements })` with 1–100 distinct targets. Each placement has a `resource` reference and a `parent` reference or `null`. Both references use `{ type, id }` in the scoped tenant. Use `null` for a policy-permitted root. A parent must already be placed or appear in the same batch. The operation orders parents before children and checks every edge and the 16-ancestor limit. Each successful batch returns `{ status: "adopted", lifecycleGeneration }`.
+3. Resume from the last committed batch after interruption. Reusing the same key with the same placements in any order replays the receipt in the same lifecycle. After activation, retrying a committed batch returns `conflict` because activation advanced the lifecycle generation. Changed placements, cycles, and conflicting links return `conflict`. Missing targets or parents return `not_initialized` with the type. Outside `building`, a new batch returns `invalid_state` with the current state. Failed batches roll back every link and height change. Sharing access, flat writes and ordinary structure commands remain closed during placement.
+4. Complete the membership inventory and activate. Both activation paths refuse incomplete placement with `{ status: "unlinked_resources", type }`. Resolve blocking ancestor grants before activation.
+
+Enrollment is permanent. If the maintenance window ends early, keep the tenant in `building` and resume with the remaining placements. Schema rollback refuses an enrolled tenant. Quarantine release also checks placement. A release to `building` retains committed links and requires inventory and activation before access resumes.

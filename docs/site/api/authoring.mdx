@@ -1,0 +1,497 @@
+---
+title: "@rolebook/core/authoring"
+description: The exports of the optional authoring entry point - fact schemas, policy diagnostics, and fact validation.
+---
+
+`import { ... } from "@rolebook/core/authoring"`. An optional entry point with no peers: `@rolebook/core` never
+imports it, so an application that does not use it does not load it. For usage, see
+[Fact schemas](/docs/fact-schemas).
+
+Nothing on this page changes what `check`, `enforce`, or `explain` decide, and nothing here is a
+grant. Validation checks the shape of facts. It cannot prove they are fresh or where they came from.
+
+## Schemas
+
+### `defineFactSchema`
+
+```ts api="@rolebook/core/authoring"
+function defineFactSchema(input: unknown): FactSchema;
+```
+
+Validates, copies, normalizes, and deeply freezes a fact schema, and returns the schema handle.
+Throws a [`FactSchemaError`](#factschemaerror) for malformed input.
+
+The input is snapshotted first, without running getters. A non-plain object, an accessor, a symbol
+key, a cycle, `undefined`, or a non-finite number fails the snapshot, as does going over a bound:
+4096 nodes, 32 levels, 64 KiB of serialized UTF-8, 64 keys in an object (256 in `facts` and in
+each resource's or action's fact map, 128 in `resources` and in each `actions` map), 128 array
+elements, or 512 characters in a string. The node and byte bounds apply to the schema's compact
+form: an explicit `required: false` on a declaration that has only `types` and `required` is not
+counted, so a normalized handle, which spells out every default, fits whenever its compact form
+does. Before that, the raw input may hold at most 4608 nodes and 74,240 bytes.
+
+A failed snapshot, a header that is not `format`, `version`, `id`, `facts`, and an optional
+`resources`, a malformed `resources` block, or more than 512 declarations in total, is one
+`INVALID_SCHEMA` diagnostic at the empty pointer. `version` must be `1`; there is no interpretation
+of later versions.
+
+`resources`, when present, maps 1 to 128 resource types to a block with `facts`, `actions`, or
+both. `facts` holds 1 to 256 declarations that apply to every action on that type. `actions` maps 1
+to 128 concrete action names, never `*`, to 1 to 256 declarations each. Resource types and action
+names follow the policy [naming rules](/docs/policies#names).
+
+After that, each declaration is checked and each bad one is one `INVALID_SCHEMA` diagnostic at its
+own pointer: global facts first at `/facts/<path>`, then each resource type in sorted order, its
+facts at `/resources/<type>/facts/<path>` and then each action in sorted order at
+`/resources/<type>/actions/<action>/<path>`, each map in sorted path order. A path is bad when it is
+not a [fact path](/docs/conditions-and-fields#facts), when it redeclares `subject.type`,
+`subject.id`, `resource.type`, or `resource.id`, when its declaration is malformed, or when an
+ancestor of it is a reserved identity or is declared without `object` or `json` in the same map.
+
+A scoped path is also bad when it redeclares a path of an enclosing layer (a global path, or for
+an action a path of its resource's `facts`), or when it and a path of an enclosing layer are a
+proper prefix pair whose shorter path is declared without `object` or `json`, whichever layer the
+shorter path is in. The scoped path is the one reported. Different resource types, and different
+actions of one type, never conflict with each other.
+
+The returned handle's facts are in sorted path order, with `required` always present. `resources`
+appears only when the input declared it, with resource types and actions in sorted order and an
+absent `facts` or `actions` block left out. The other
+functions accept only handles that this copy of the module returned. A structurally identical
+object, including a handle that went through `JSON.stringify`, is not accepted: pass it through
+`defineFactSchema` again.
+
+### `FactSchema`
+
+```ts api="@rolebook/core/authoring"
+interface FactSchema {
+  readonly format: "rolebook-fact-schema";
+  readonly version: 1;
+  readonly id: string;
+  readonly facts: FactDeclarations;
+  readonly resources?: Readonly<Record<string, FactSchemaResource>>;
+}
+```
+
+The normalized, frozen schema. `id` is 1 to 64 ASCII characters: a letter, then letters, digits,
+`_`, or `-`. `facts` holds 0 to 256 declarations. The handle carries no brand property; its origin
+is tracked privately. A handle, and its `JSON.stringify` copy, is always accepted again by
+`defineFactSchema`, which returns an equal handle.
+
+### `FactSchemaResource`
+
+```ts api="@rolebook/core/authoring"
+interface FactSchemaResource {
+  readonly facts?: FactDeclarations;
+  readonly actions?: Readonly<Record<string, FactDeclarations>>;
+}
+```
+
+The facts one resource type adds. `facts` applies to every action on that type; each entry of
+`actions` applies to that one action only. Every record in a handle is an ordinary object, so look
+names up with `Object.hasOwn`: a resource type or action may be named `toString` or `valueOf`.
+
+### `FactDeclarations`
+
+```ts api="@rolebook/core/authoring"
+type FactDeclarations = Readonly<
+  Record<
+    FactPath,
+    {
+      readonly types: readonly FactType[];
+      readonly required: boolean;
+    }
+  >
+>;
+```
+
+A normalized declaration map: paths in sorted order, `required` always present.
+
+### `FactDeclaration`
+
+```ts api="@rolebook/core/authoring"
+interface FactDeclaration {
+  readonly types: readonly FactType[];
+  readonly required?: boolean;
+}
+```
+
+One declaration as written. `types` is a non-empty list of at most 6 distinct types. `required`
+defaults to `false` and concerns presence, not non-null: a required fact whose value is `null`
+passes when `"null"` is one of its types. A declaration accepts only these two keys.
+
+### `FactType`
+
+```ts api="@rolebook/core/authoring"
+type FactType =
+  | FactScalarType
+  | "object"
+  | "json"
+  | {
+      readonly array: FactScalarType | "json";
+    };
+```
+
+| Type | A value matches when it is |
+| --- | --- |
+| `"string"`, `"number"`, `"boolean"` | That JavaScript type. Numbers are finite. |
+| `"integer"` | A number for which `Number.isSafeInteger` is true. |
+| `"iso-date"` | A string `YYYY-MM-DD` that is a real Gregorian date, year `0001` to `9999`. |
+| `"null"` | `null`. |
+| `"object"` | A plain object. Not an array, and not `null`. |
+| `{ array: T }` | An array whose every element matches `T`. `{ array: "json" }` is any array. |
+| `"json"` | Any value. It must be the declaration's only type. |
+
+A declaration has at most one array type. `object` and `json` do not declare their children: a
+path below them is known only when it is declared itself. A refinement may not be declared with
+the type it refines: `["integer", "number"]` and `["iso-date", "string"]` are malformed, while
+`["integer", "null"]` and `[{ array: "integer" }, "null"]` are fine.
+
+### `FactScalarType`
+
+```ts api="@rolebook/core/authoring"
+type FactScalarType = "string" | "number" | "integer" | "iso-date" | "boolean" | "null";
+```
+
+The types a scalar, or an array element, may be declared with. `integer` refines `number`, and
+`iso-date` refines `string`: Core still sees a number or a string. An `iso-date` string orders
+chronologically under Core's string comparisons, because every such date has the same fixed width.
+
+### `FactSchemaError`
+
+```ts api="@rolebook/core/authoring"
+class FactSchemaError extends Error {
+  readonly code: "INVALID_SCHEMA";
+  readonly diagnostics: readonly Diagnostic[];
+  readonly truncated: boolean;
+  constructor(diagnostics: readonly Diagnostic[], truncated: boolean);
+}
+```
+
+Thrown only by `defineFactSchema`. The message is always `Invalid Rolebook fact schema`; the frozen
+`diagnostics` say where. `name` is `"FactSchemaError"`.
+
+## Policy checks
+
+### `analyzePolicy`
+
+```ts api="@rolebook/core/authoring"
+function analyzePolicy(policy: unknown, schema: FactSchema): PolicyAnalysis;
+```
+
+Calls `definePolicy` once on `policy` and analyses only that frozen result, so changing the input
+afterwards cannot hide a diagnostic. Never throws. A schema that is not a handle from
+`defineFactSchema` is one `INVALID_SCHEMA` diagnostic, and a policy `definePolicy` rejects is one
+`INVALID_POLICY` diagnostic, both at the empty pointer and without the error's text.
+
+Otherwise it visits roles in sorted name order and each role's direct rules in order. Inherited
+rules are analysed once, in the role that defines them. A rule sees the global facts, the facts of
+its permission's resource type and, for a concrete action, that action's facts. A wildcard
+permission such as `document:*` sees no action facts, so a fact it reads must hold for every action. For each rule it reports `DUPLICATE_RULE`
+when the rule's canonical JSON equals an earlier rule of the same role, then walks the rule's
+`where`, every node in order, whatever a runtime short circuit would skip. For each comparison it
+reports an undeclared left fact, then an undeclared fact-reference operand, as `UNKNOWN_FACT`, and,
+when both are known, an operand type problem as `INCOMPATIBLE_OPERANDS` or
+`POSSIBLY_UNSUPPORTED_OPERANDS`. The reserved identities are known strings without being declared.
+An operand type problem is an error only when no declared type pair can work at runtime; a literal
+outside a refinement's domain, such as `12.5` against an `integer` fact, is a warning. See the
+[refinement table](/docs/fact-schemas#integer-and-date-facts).
+
+### `compilePolicy`
+
+```ts api="@rolebook/core/authoring"
+function compilePolicy(policy: unknown, schema: FactSchema): CompilePolicyResult;
+```
+
+`analyzePolicy`, plus the compiled policy when there is no error. Warnings do not prevent it. The
+policy is the object `definePolicy` returned for the same input, so its `canonicalPolicyJson` is the
+same as defining it without a schema.
+
+### `PolicyAnalysis`
+
+```ts api="@rolebook/core/authoring"
+interface PolicyAnalysis {
+  readonly ok: boolean;
+  readonly diagnostics: readonly Diagnostic[];
+  readonly truncated: boolean;
+}
+```
+
+`ok` is `false` when there is any error, including one omitted after the 128-diagnostic cap.
+`truncated` is `true` when a diagnostic was omitted. The whole result is frozen.
+
+### `CompilePolicyResult`
+
+```ts api="@rolebook/core/authoring"
+type CompilePolicyResult =
+  | {
+      readonly ok: true;
+      readonly policy: RolebookPolicy;
+      readonly diagnostics: readonly Diagnostic[];
+      readonly truncated: boolean;
+    }
+  | {
+      readonly ok: false;
+      readonly diagnostics: readonly Diagnostic[];
+      readonly truncated: boolean;
+    };
+```
+
+A failed result has no `policy` property.
+
+## Fact validation
+
+### `validateFacts`
+
+```ts api="@rolebook/core/authoring"
+function validateFacts(
+  schema: FactSchema,
+  facts: {
+    readonly subject: Subject;
+    readonly resource: TrustedResource;
+    readonly action?: string;
+    readonly context?: Readonly<Record<string, unknown>>;
+  },
+): ValidateFactsResult;
+```
+
+Checks a copy of the facts an application is about to bind against the schema. It performs no
+authorization, and a passing result is never a grant. Never throws.
+
+It first captures `subject`, `resource`, `action`, and `context` once and validates them with Core's own
+snapshot and shape rules, the same ones `bind` and `check` apply. Any structural fault, including
+an object with other keys, a malformed subject or trusted resource, an `undefined` value anywhere
+inside, or a value over Core's [limits](/docs/limits), is one `INVALID_FACTS` diagnostic at the
+empty pointer. An omitted or `undefined` `context` or `action` is treated as absent. An `action`
+that is not a concrete action name, such as `*`, is `INVALID_FACTS` too.
+
+The paths in scope are the global facts, the facts of the resource reference's type and, when
+`action` is given, that action's facts. Pass the exact concrete action of the permission you are
+about to check, from your own code, not from the request. An action the schema does not list adds
+nothing.
+
+Then, for each path in scope in sorted order, it reads the fact the way Core does, through own
+properties of plain objects only. The reserved `type` and `id` come from the subject and the
+resource reference, never from the attribute bags. A required fact that does not resolve is
+`MISSING_REQUIRED_FACT`; a fact that resolves to a value no declared type matches is
+`FACT_TYPE_MISMATCH`. An optional fact that does not resolve passes. Undeclared properties pass and
+are not removed. Pointers are logical, such as `/resource/ownerId` for `resource.ownerId`, and not
+locations in the input.
+
+### `ValidateFactsResult`
+
+```ts api="@rolebook/core/authoring"
+interface ValidateFactsResult {
+  readonly ok: boolean;
+  readonly diagnostics: readonly Diagnostic[];
+  readonly truncated: boolean;
+}
+```
+
+The same shape and cap as [`PolicyAnalysis`](#policyanalysis).
+
+## Diagnostics
+
+### `Diagnostic`
+
+```ts api="@rolebook/core/authoring"
+interface Diagnostic {
+  readonly severity: "error" | "warning";
+  readonly code: DiagnosticCode;
+  readonly pointer: string;
+  readonly message: string;
+}
+```
+
+`pointer` is an RFC 6901 JSON Pointer relative to the operation's input, not a line or column.
+`message` is a fixed sentence per code and never contains a path, literal, or value. Its wording
+may change between versions: key on `code`, `severity`, and `pointer`.
+
+### `DiagnosticCode`
+
+```ts api="@rolebook/core/authoring"
+type DiagnosticCode =
+  | "INVALID_SCHEMA"
+  | "INVALID_POLICY"
+  | "UNKNOWN_FACT"
+  | "INCOMPATIBLE_OPERANDS"
+  | "POSSIBLY_UNSUPPORTED_OPERANDS"
+  | "DUPLICATE_RULE"
+  | "INVALID_FACTS"
+  | "MISSING_REQUIRED_FACT"
+  | "FACT_TYPE_MISMATCH";
+```
+
+Each code has one severity. `POSSIBLY_UNSUPPORTED_OPERANDS` and `DUPLICATE_RULE` are warnings;
+every other code is an error. See the [code table](/docs/fact-schemas#diagnostics).
+
+### `toEditorDiagnostics`
+
+```ts api="@rolebook/core/authoring"
+function toEditorDiagnostics(diagnostics: readonly Diagnostic[]): readonly EditorDiagnostic[];
+```
+
+Returns a fresh frozen copy of each diagnostic, in order, for an editor integration. It reads no
+source file and writes nothing. It checks its input without running getters: at most 128 entries,
+each with exactly the four diagnostic keys, a known code with that code's severity, a valid JSON
+Pointer of at most 2048 characters, and a non-empty message of at most 160 characters. Anything else
+throws `TypeError("Invalid diagnostics")`.
+
+### `EditorDiagnostic`
+
+```ts api="@rolebook/core/authoring"
+interface EditorDiagnostic {
+  readonly pointer: string;
+  readonly severity: "error" | "warning";
+  readonly code: DiagnosticCode;
+  readonly message: string;
+}
+```
+
+The pointer is still a JSON Pointer into the policy, schema, or facts, not a source position. Mapping
+it to a line is the editor's job.
+
+## Editor metadata
+
+### `introspectAuthoring`
+
+```ts api="@rolebook/core/authoring"
+function introspectAuthoring(policy: unknown, schema: FactSchema): AuthoringIntrospection;
+```
+
+Describes what a policy editor may offer for one policy and fact schema: resource types, their
+actions and permissions, the field patterns rules already use, roles, and every fact in scope with
+the operators its declared types allow. The policy goes through `definePolicy` once and is analysed
+exactly as [`analyzePolicy`](#analyzepolicy) does, so the view's `diagnostics` are the same ones;
+pass them to [`toEditorDiagnostics`](#toeditordiagnostics) to show them beside the pickers.
+
+The result is deeply frozen and the same for the same input. It never throws: a schema that is not a
+handle, or a policy Core rejects, gives `ok: false`, empty `resources` and `roles`, and the one
+structural diagnostic. This is UI metadata. It grants nothing, and Core's evaluation does not change.
+
+```ts
+import { defineFactSchema, introspectAuthoring, toEditorDiagnostics } from "@rolebook/core/authoring";
+
+const schema = defineFactSchema({
+  format: "rolebook-fact-schema",
+  version: 1,
+  id: "app",
+  facts: { "subject.level": { types: ["number"], required: true } },
+});
+const view = introspectAuthoring(
+  {
+    resources: { doc: { actions: ["read", "write"] } },
+    roles: { member: { scope: "doc", rules: [{ effect: "allow", permission: "doc:read" }] } },
+  },
+  schema,
+);
+const doc = view.resources[0];
+const level = doc?.facts.find((fact) => fact.path === "subject.level");
+const operators = level?.operators.map((option) => option.operator);
+// ["exists", "equals", "notEquals", "oneOf", "noneOf", "lessThan", ...]
+const diagnostics = toEditorDiagnostics(view.diagnostics);
+void [operators, diagnostics];
+```
+
+### `AuthoringIntrospection`
+
+```ts api="@rolebook/core/authoring"
+interface AuthoringIntrospection {
+  readonly ok: boolean;
+  readonly schemaId: string | null;
+  readonly policyVersion: string | null;
+  readonly resources: readonly AuthoringResource[];
+  readonly roles: readonly AuthoringRole[];
+  readonly diagnostics: readonly Diagnostic[];
+  readonly truncated: boolean;
+}
+```
+
+`ok`, `diagnostics` and `truncated` are `analyzePolicy`'s. Resources and roles are sorted by name.
+`schemaId` is null when the schema is not a handle.
+
+### `AuthoringResource`
+
+```ts api="@rolebook/core/authoring"
+interface AuthoringResource {
+  readonly type: string;
+  readonly parent: string | null;
+  readonly recursive: boolean;
+  readonly actions: readonly AuthoringAction[];
+  readonly permissions: readonly string[];
+  readonly fieldPatterns: readonly string[];
+  readonly roles: readonly string[];
+  readonly facts: readonly AuthoringFact[];
+}
+```
+
+`permissions` lists each concrete permission in declared action order, then the `type:*` wildcard.
+`fieldPatterns` are the distinct field patterns the policy's rules on this type already use, sorted.
+`roles` are the roles scoped to this type. `facts` are the facts in scope for a wildcard rule.
+
+### `AuthoringAction`
+
+```ts api="@rolebook/core/authoring"
+interface AuthoringAction {
+  readonly name: string;
+  readonly permission: string;
+  readonly facts: readonly AuthoringFact[];
+}
+```
+
+`facts` are the facts in scope for a rule on this one action.
+
+### `AuthoringFact`
+
+```ts api="@rolebook/core/authoring"
+interface AuthoringFact {
+  readonly path: string;
+  readonly types: readonly FactType[];
+  readonly required: boolean;
+  readonly implicit: boolean;
+  readonly operators: readonly AuthoringOperatorOption[];
+}
+```
+
+Facts are sorted by path. `implicit` marks the reserved identities `subject.type`, `subject.id`,
+`resource.type` and `resource.id`, which are required strings.
+
+### `AuthoringOperatorOption`
+
+```ts api="@rolebook/core/authoring"
+interface AuthoringOperatorOption {
+  readonly operator: ValueOperator | "exists";
+  readonly operand: "none" | "value";
+  readonly literalKinds: readonly AuthoringValueKind[];
+  readonly conditionalKinds: readonly AuthoringValueKind[];
+}
+```
+
+`exists` comes first. It takes no comparison operand (`operand: "none"`), but accepts an optional
+boolean `value`: omitted or `true` holds when the fact is present, and `false` when it is absent.
+For a value operator, `literalKinds` are the literal kinds
+`analyzePolicy` accepts without a diagnostic, and `conditionalKinds` those it accepts with a
+`POSSIBLY_UNSUPPORTED_OPERANDS` warning. An operator that no literal kind can satisfy is left out.
+A comparison against another fact is checked only by `analyzePolicy`.
+
+### `AuthoringValueKind`
+
+```ts api="@rolebook/core/authoring"
+type AuthoringValueKind = "string" | "number" | "boolean" | "null" | "object" | "array";
+```
+
+A `string` here means a non-empty string: `contains` on a string fact never matches `""`.
+
+### `AuthoringRole`
+
+```ts api="@rolebook/core/authoring"
+interface AuthoringRole {
+  readonly name: string;
+  readonly scope: string;
+  readonly inherits: readonly string[];
+  readonly permissions: readonly string[];
+}
+```
+
+`permissions` are the distinct permissions the role's own rules name, sorted; inherited rules are
+not included.

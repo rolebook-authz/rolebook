@@ -1,0 +1,245 @@
+import { Database } from "bun:sqlite";
+import { expect, test } from "bun:test";
+import { trustedResource } from "@rolebook/core";
+import {
+	policyDigestOf,
+	type FalseAllowAcknowledgment,
+	type SharingImportSource,
+} from "@rolebook/migrate";
+import { createBunSqliteExecutor } from "../../sharing-sqlite/dist/bun.js";
+import {
+	applyResourceSharingMigrations,
+	createSqliteSharingAdapter,
+} from "../../sharing-sqlite/dist/index.js";
+import {
+	createHmacInvitationTokens,
+	generateInvitationTokenKey,
+	type TenantIdentityAdapter,
+} from "../../sharing/dist/index.js";
+import { reviewSharingImport, sharingImportApplication } from "./sqlite-sharing-import.js";
+
+test("review legacy decisions, import as the operator, replay, and approve a deny-lifting rollback", async () => {
+	using db = new Database(":memory:");
+	const executor = createBunSqliteExecutor(db);
+	db.exec(`CREATE TABLE document(tenant TEXT NOT NULL,id TEXT NOT NULL,version TEXT NOT NULL,PRIMARY KEY(tenant,id));
+	CREATE TABLE import_authority(tenant TEXT PRIMARY KEY,configuration TEXT,assignments TEXT,approved_plan TEXT,approved_rollback TEXT);
+	CREATE TABLE import_operator(tenant TEXT,subject_type TEXT,subject_id TEXT,role TEXT);
+	CREATE TABLE directory(tenant TEXT,id TEXT,PRIMARY KEY(tenant,id));
+	CREATE TABLE legacy(tenant TEXT,doc TEXT,user TEXT,role TEXT);
+	CREATE TABLE reviewed_owner(tenant TEXT,doc TEXT,user TEXT);
+	INSERT INTO document VALUES ('org','book','1'),('org','other','1');
+	INSERT INTO directory VALUES ('org','operator'),('org','owner'),('org','reader');
+	INSERT INTO reviewed_owner VALUES ('org','book','owner'),('org','other','owner');
+	INSERT INTO legacy VALUES ('org','book','reader','restricted');
+	INSERT INTO import_operator VALUES ('org','user','operator','importer');`);
+	const descriptor = {
+		resourceType: "document",
+		table: "document",
+		tenantColumn: "tenant",
+		idColumn: "id",
+		resourceVersionColumn: "version",
+		sharingTablePrefix: "doc",
+		resourceFromRow: (row: Readonly<Record<string, unknown>>) =>
+			trustedResource({ type: "document", id: String(row.id) }, []),
+	};
+	await applyResourceSharingMigrations(executor, descriptor);
+	const read = { effect: "allow", permission: "document:read" } as const,
+		deny = { effect: "deny", permission: "document:edit" } as const;
+	const policy = {
+		version: "one",
+		resources: { tenant: { actions: ["import"] }, document: { actions: ["read", "edit"] } },
+		roles: {
+			owner: { scope: "document", rules: [read, { effect: "allow", permission: "document:edit" }] },
+			reader: { scope: "document", rules: [read, deny] },
+			importer: { scope: "tenant", rules: [{ effect: "allow", permission: "tenant:import" }] },
+		},
+	} as const;
+	const configuration = {
+		tenantId: "org",
+		resourceType: "document",
+		memberRoles: { reader: "reader" },
+		ownershipRole: "owner",
+		groupSubjectTypes: ["team"],
+		inheritingTypes: [],
+		governedTypes: [],
+		configurationDigest: "a".repeat(64),
+		configurationGeneration: "1",
+		policyVersion: "one",
+		policyDigest: policyDigestOf(policy),
+		customRoleRevisions: {},
+		restoreEpoch: "first",
+		policy,
+	};
+	const adapter = createSqliteSharingAdapter({
+		executor,
+		resource: descriptor,
+		groupSubjectTypes: configuration.groupSubjectTypes,
+		async lockEligibleSubjects({ executor: tx, tenantId, subjects }) {
+			for (const s of subjects)
+				if (
+					s.type !== "user" ||
+					!(await tx.query("SELECT 1 FROM directory WHERE tenant=? AND id=?", [tenantId, s.id]))
+						.rows.length
+				)
+					return false;
+			return true;
+		},
+	});
+
+	const subject = (id: string) => ({ type: "user", id });
+	const source: SharingImportSource = {
+		importId: "books",
+		target: { ...configuration, priorMemberships: [], incarnations: {}, unrelatedAssignments: [] },
+		missingExpiry: "permanent",
+		roleMap: { restricted: { label: "reader", rules: [read, deny] } },
+		rows: db
+			.query<{ doc: string; user: string; role: string }, [string]>(
+				"SELECT doc,user,role FROM legacy WHERE tenant=?",
+			)
+			.all("org")
+			.map((r) => ({ tenantId: "org", resourceId: r.doc, subject: subject(r.user), role: r.role })),
+		owners: db
+			.query<{ doc: string; user: string; eligible: number }, [string]>(
+				"SELECT o.doc,o.user,EXISTS(SELECT 1 FROM directory d WHERE d.tenant=o.tenant AND d.id=o.user) AS eligible FROM reviewed_owner o WHERE o.tenant=?",
+			)
+			.all("org")
+			.map((r) => ({
+				tenantId: "org",
+				resourceId: r.doc,
+				owner: subject(r.user),
+				eligible: r.eligible === 1,
+			})),
+	};
+	const matrix = (
+		[
+			["reader", "read", "allow"],
+			["reader", "edit", "deny"],
+			["owner", "read", "deny"],
+			["outsider", "read", "deny"],
+		] as const
+	).map(([user, action, legacy]) => ({
+		subject: subject(user),
+		permission: `document:${action}`,
+		legacy: legacy as "allow" | "deny",
+		resourceId: "book",
+	}));
+	const at = new Date().toISOString();
+	const first = reviewSharingImport(source, matrix, at, []);
+	expect(first.cutover.ready).toBe(false);
+	const sample = first.report.samples.find((s) => s.bucket === "false_allow");
+	if (!sample) throw Error("Expected an owner false allow");
+	expect(sample.subject).toEqual(subject("owner"));
+	const approvals: FalseAllowAcknowledgment[] = [
+		{
+			runId: first.report.runId,
+			policyDigest: first.report.policyDigest,
+			sampleId: sample.sampleId,
+		},
+	];
+	const review = reviewSharingImport(source, matrix, at, approvals);
+	db.query("INSERT INTO import_authority VALUES(?,?,?,?,'')").run(
+		"org",
+		JSON.stringify(configuration),
+		"[]",
+		review.plan.planDigest,
+	);
+	const identity: TenantIdentityAdapter = {
+		async resolvePrincipal({ subject, tenantId }) {
+			return {
+				subject,
+				tenantScope: { type: "tenant", id: tenantId },
+				eligible:
+					subject.type === "user" &&
+					!!db.query("SELECT 1 FROM directory WHERE tenant=? AND id=?").get(tenantId, subject.id),
+				assignments: [],
+			};
+		},
+		async matchesInvitationRecipient() {
+			return false;
+		},
+	};
+	const tokens = createHmacInvitationTokens(generateInvitationTokenKey());
+	const app = sharingImportApplication(
+		configuration,
+		identity,
+		tokens,
+		adapter,
+		review,
+		subject("operator"),
+	);
+	const applied = await app.apply(0);
+	expect(applied.replayed).toBe(false);
+	const changed = reviewSharingImport(
+		{
+			...source,
+			owners: source.owners.map((o) =>
+				o.resourceId === "other" ? { ...o, owner: subject("reader") } : o,
+			),
+		},
+		matrix.filter((c) => c.subject.id !== "owner"),
+		at,
+		[],
+	);
+	db.query("UPDATE import_authority SET approved_plan=?").run(changed.plan.planDigest);
+	const conflicting = sharingImportApplication(
+		configuration,
+		identity,
+		tokens,
+		adapter,
+		changed,
+		subject("operator"),
+	);
+	await expect(conflicting.apply(1)).rejects.toThrow("CONFLICT");
+	db.query("UPDATE import_authority SET approved_plan=?").run(review.plan.planDigest);
+	expect((await app.apply(1)).replayed).toBe(false);
+	expect((await app.apply(1)).replayed).toBe(true);
+	const history = await app.sharing
+		.forTenant({ tenantId: "org", actor: subject("owner") })
+		.auditHistory({ resource: { type: "document", id: "book" }, limit: 10 });
+
+	if (!history.ok) throw Error("Expected audit history");
+	expect(history.page.events).toHaveLength(2);
+	for (const event of history.page.events)
+		expect(event).toMatchObject({
+			source: "import",
+			planDigest: review.plan.planDigest,
+			actor: subject("operator"),
+		});
+
+	expect((await app.apply(0)).replayed).toBe(true);
+	expect(db.query("SELECT source,actor_id,plan_digest FROM doc_rolebook_audit").get()).toEqual({
+		source: "import",
+		actor_id: "operator",
+		plan_digest: review.plan.planDigest,
+	});
+	const unrelated = [
+		{
+			resourceId: "book",
+			subject: subject("reader"),
+			rules: [{ effect: "allow", permission: "document:edit" } as const],
+			expiresAt: null,
+		},
+	];
+	db.query("UPDATE import_authority SET assignments=?").run(JSON.stringify(unrelated));
+	const current = db
+		.query<{ revision: string; incarnation: string }, []>(
+			"SELECT CAST(rolebook_sharing_revision AS TEXT) revision,incarnation_id incarnation FROM document d JOIN doc_rolebook_owner o ON d.id=o.resource_id AND d.tenant=o.tenant_id WHERE d.id='book'",
+		)
+		.get();
+	if (!current) throw Error("Missing imported owner");
+	const preview = app.previewRollback(0, applied.commit, {
+		...current,
+		restoreEpoch: "first",
+		reviewedAt: new Date().toISOString(),
+		unrelatedAssignments: unrelated,
+	});
+	if (!preview.ok) throw Error("Expected rollback preview");
+	expect(preview.plan.body.denyLifting).toEqual(["document:edit"]);
+	db.query("UPDATE import_authority SET approved_rollback=?").run(preview.plan.rollbackDigest);
+	await expect(app.rollback(0, preview.plan)).rejects.toThrow("ACKNOWLEDGMENT_REQUIRED");
+	await app.rollback(0, preview.plan, preview.plan.rollbackDigest);
+	expect((await app.rollback(0, preview.plan, preview.plan.rollbackDigest)).replayed).toBe(true);
+	expect((await app.apply(0)).replayed).toBe(true);
+	expect(db.query("SELECT 1 FROM doc_rolebook_owner WHERE resource_id='book'").get()).toBeNull();
+	expect(db.query("SELECT 1 FROM doc_rolebook_member").get()).toBeNull();
+});

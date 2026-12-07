@@ -1,0 +1,293 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { PACKAGE_RANGES, recipePackages } from "../src/recipes.js";
+import { run } from "./harness.js";
+import { scaffoldProject, typecheck } from "./scaffold-check.js";
+
+const REPO = resolve(import.meta.dir, "../../..");
+const scratch: string[] = [];
+afterAll(() => {
+	for (const dir of scratch) rmSync(dir, { recursive: true, force: true });
+});
+
+/** The @rolebook/* packages in this repository and the subpaths each one exports. */
+const EXPORTS = new Map<string, readonly string[]>([
+	[
+		"@rolebook/core",
+		Object.keys(JSON.parse(readFileSync(join(REPO, "package.json"), "utf8")).exports),
+	],
+	...readdirSync(join(REPO, "packages")).flatMap((entry): [string, string[]][] => {
+		try {
+			const manifest = JSON.parse(
+				readFileSync(join(REPO, "packages", entry, "package.json"), "utf8"),
+			);
+			return [[manifest.name, Object.keys(manifest.exports ?? { ".": "" })]];
+		} catch {
+			return [];
+		}
+	}),
+]);
+
+/** Packages an application brings with its framework, which init never adds. */
+const FRAMEWORK_PACKAGES = new Set(["react", "next", "hono"]);
+
+function filesUnder(dir: string, base = dir): Map<string, string> {
+	const files = new Map<string, string>();
+	for (const entry of readdirSync(dir)) {
+		if (entry === "node_modules") continue;
+		const path = join(dir, entry);
+		if (statSync(path).isDirectory())
+			for (const [key, value] of filesUnder(path, base)) files.set(key, value);
+		else if (/\.tsx?$/.test(entry))
+			files.set(path.slice(base.length + 1), readFileSync(path, "utf8"));
+	}
+	return files;
+}
+
+function specifiers(contents: string): string[] {
+	return [...contents.matchAll(/(?:from|import)\s+"([^"]+)"/g)].map((match) => match[1] as string);
+}
+
+function packageOf(specifier: string): { name: string; subpath: string } {
+	const parts = specifier.split("/");
+	const length = specifier.startsWith("@") ? 2 : 1;
+	const rest = parts.slice(length).join("/");
+	return { name: parts.slice(0, length).join("/"), subpath: rest === "" ? "." : `./${rest}` };
+}
+
+/** Every generated import names a real export of the packages the plan adds, and never `rolebook`. */
+function checkImports(files: Map<string, string>, dependencies: readonly string[]) {
+	for (const [path, contents] of files) {
+		expect({ path, unscoped: /["']rolebook(?:\/[^"']*)?["']/.test(contents) }).toEqual({
+			path,
+			unscoped: false,
+		});
+		for (const specifier of specifiers(contents)) {
+			if (specifier.startsWith(".") || /^(node|bun):/.test(specifier)) continue;
+			const { name, subpath } = packageOf(specifier);
+			if (name.startsWith("@rolebook/"))
+				expect({ specifier, exported: EXPORTS.get(name)?.includes(subpath) }).toEqual({
+					specifier,
+					exported: true,
+				});
+			if (FRAMEWORK_PACKAGES.has(name)) continue;
+			expect({ path, name, added: dependencies.includes(name) }).toEqual({
+				path,
+				name,
+				added: true,
+			});
+		}
+	}
+}
+
+/** Browser entries only: what a client component may import. */
+const BROWSER = new Set([
+	"react",
+	"@rolebook/client",
+	"@rolebook/react",
+	"@rolebook/better-auth/react",
+	"@rolebook/better-auth/client",
+	"better-auth/client",
+	"better-auth/client/plugins",
+]);
+
+/** Browser code imports browser packages and types only: no driver, SDK, secret or server file. */
+function checkClientBoundary(path: string, contents: string) {
+	if (path.endsWith(".tsx")) expect(contents.startsWith('"use client";\n')).toBe(true);
+	expect(contents).not.toContain("process.env");
+	for (const specifier of specifiers(contents)) {
+		const allowed = BROWSER.has(specifier) || /^\.\/auth-client(\.js)?$/.test(specifier);
+		expect({ path, specifier, allowed }).toEqual({ path, specifier, allowed: true });
+	}
+}
+
+interface Recipe {
+	readonly auth: "better-auth" | "clerk" | "workos" | "custom";
+	readonly db: "postgres" | "sqlite";
+	readonly framework: "next" | "hono" | "express" | "fastify" | "node";
+	readonly react: boolean;
+	readonly manager: "bun" | "npm";
+}
+
+const RECIPES: Recipe[] = [];
+for (const auth of ["better-auth", "clerk", "workos", "custom"] as const)
+	for (const db of ["postgres", "sqlite"] as const)
+		for (const framework of ["next", "hono", "express", "fastify", "node"] as const)
+			RECIPES.push({
+				auth,
+				db,
+				framework,
+				react: framework === "next" || framework === "hono",
+				// Better Auth on SQLite runs on Bun; the other SQLite recipes use libSQL under npm.
+				manager: db === "sqlite" && auth !== "better-auth" ? "npm" : "bun",
+			});
+
+// SQLite under Bun uses bun:sqlite for every sign-in provider.
+RECIPES.push({ auth: "clerk", db: "sqlite", framework: "node", react: false, manager: "bun" });
+
+async function scaffold(recipe: Recipe) {
+	const dir = scaffoldProject(`recipe-${recipe.auth}-${recipe.db}-${recipe.framework}`, {
+		packageManager: `${recipe.manager}@1.0.0`,
+	});
+	scratch.push(dir);
+	const argv = [
+		"init",
+		"--json",
+		"--mode",
+		"sharing",
+		"--auth",
+		recipe.auth,
+		"--db",
+		recipe.db,
+		"--framework",
+		recipe.framework,
+		recipe.react ? "--react" : "--no-react",
+	];
+	const result = await run(argv, { cwd: dir });
+	expect({ recipe, code: result.code, stderr: result.stderr }).toEqual({
+		recipe,
+		code: 0,
+		stderr: "",
+	});
+	return { dir, plan: JSON.parse(result.stdout), files: filesUnder(dir) };
+}
+
+describe("init recipes", () => {
+	test("each recipe adds exactly the packages its files import, and only scoped Rolebook ones", async () => {
+		for (const recipe of RECIPES) {
+			const { plan, files } = await scaffold(recipe);
+			const names = (key: string) => plan[key].map((pkg: { name: string }) => pkg.name);
+			const dependencies: string[] = names("dependencies");
+			const devDependencies: string[] = names("devDependencies");
+			expect(dependencies[0]).toBe("@rolebook/core");
+			expect(devDependencies[0]).toBe("@rolebook/cli");
+			expect([...dependencies, ...devDependencies].every((name) => name in PACKAGE_RANGES)).toBe(
+				true,
+			);
+			expect(dependencies).toContain(
+				recipe.db === "sqlite" ? "@rolebook/sharing-sqlite" : "@rolebook/sharing-postgres",
+			);
+			expect(dependencies.includes("@rolebook/react")).toBe(recipe.react);
+			expect(dependencies.includes("@rolebook/server")).toBe(recipe.auth !== "better-auth");
+			checkImports(files, [...dependencies, ...devDependencies]);
+			for (const [path, contents] of files)
+				if (path.endsWith(".tsx") || path.endsWith("auth-client.ts"))
+					checkClientBoundary(path, contents);
+			expect([...files.keys()].some((path) => path.endsWith("rolebook-provider.tsx"))).toBe(
+				recipe.react,
+			);
+		}
+	}, 120_000);
+
+	test("the provider recipes wire the verified session, explicit roles and the Sharing handler", async () => {
+		const clerk = await scaffold({
+			auth: "clerk",
+			db: "postgres",
+			framework: "next",
+			react: true,
+			manager: "bun",
+		});
+		const route = clerk.files.get("app/api/sharing/[...rolebook]/route.ts") as string;
+		expect(route).toContain('import { createSharingRouteHandlers } from "@rolebook/server/next";');
+		expect(route).toContain("export const { POST, OPTIONS } = createSharingRouteHandlers({");
+		expect(route).toContain('from "../../../../lib/authz/sharing"');
+		const context = clerk.files.get("lib/authz/context.ts") as string;
+		expect(context).toContain("clerk.authenticateRequest(request, { authorizedParties })");
+		expect(context).toContain("if (!userId || !orgId) return undefined;");
+		expect(context).toContain('request.headers.get("x-rolebook-tenant")');
+		expect(context).toContain('requiredEnv("NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY")');
+		const identity = clerk.files.get("lib/authz/identity.ts") as string;
+		expect(identity).toContain("createClerkPostgresIdentityProjectionKit");
+		expect(identity).toContain(
+			'{ "org:admin": "workspace_member", "org:member": "workspace_member" }',
+		);
+		expect(clerk.files.get("app/api/webhooks/clerk/route.ts")).toContain(
+			"export const POST = handleIdentityWebhook;",
+		);
+		expect(clerk.files.get("lib/authz/sharing-options.ts")).toContain(
+			'requireCapabilities: ["listing"]',
+		);
+		expect(clerk.plan.nextSteps).toContain(
+			"Set these server secrets: DATABASE_URL, CLERK_WEBHOOK_SECRET, ROLEBOOK_INVITATION_KEY, ROLEBOOK_LISTING_CURSOR_KEY, CLERK_SECRET_KEY, NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY, CLERK_AUTHORIZED_PARTIES",
+		);
+		expect(clerk.plan.nextSteps).toContain(
+			"Create your resource tables, then apply the Rolebook migrations as their own deploy step: bun lib/authz/migrate.ts (add --print to review the SQL first)",
+		);
+
+		const workos = await scaffold({
+			auth: "workos",
+			db: "sqlite",
+			framework: "hono",
+			react: false,
+			manager: "npm",
+		});
+		expect(workos.files.get("lib/authz/context.ts")).toContain(
+			"workos.userManagement.loadSealedSession({ sessionData, cookiePassword })",
+		);
+		expect(workos.files.get("lib/authz/sharing-route.ts")).toContain("createSharingHonoHandler");
+		expect(workos.files.get("lib/authz/database.ts")).toContain("createLibsqlExecutor");
+		expect(workos.plan.nextSteps).toContain(
+			'Mount sharingRoute from lib/authz/sharing-route.ts: app.all("/api/sharing/*", sharingRoute)',
+		);
+		expect(
+			workos.plan.nextSteps.some((step: string) => step.includes("npx tsx lib/authz/migrate.ts")),
+		).toBe(true);
+
+		const custom = await scaffold({
+			auth: "custom",
+			db: "postgres",
+			framework: "express",
+			react: false,
+			manager: "bun",
+		});
+		expect(custom.files.get("lib/authz/context.ts")).toContain("return undefined;");
+		expect(custom.files.get("lib/authz/sharing-options.ts")).toContain("eligible: false");
+		expect(custom.files.get("lib/authz/sharing-route.ts")).toContain("PUBLIC_ORIGIN");
+		expect(custom.plan.notes[0]).toContain("start closed");
+
+		const betterAuth = await scaffold({
+			auth: "better-auth",
+			db: "sqlite",
+			framework: "next",
+			react: true,
+			manager: "bun",
+		});
+		expect(betterAuth.files.get("lib/authz/auth.ts")).toContain(
+			"plugins: [organization(), rolebook(kit)]",
+		);
+		expect(betterAuth.files.get("lib/authz/sharing.ts")).toContain(
+			'storage: { dialect: "sqlite", database }',
+		);
+		expect(betterAuth.files.get("app/api/auth/[...all]/route.ts")).toContain(
+			"toNextJsHandler(auth)",
+		);
+		expect(betterAuth.files.has("lib/authz/context.ts")).toBe(false);
+	}, 60_000);
+
+	test("--adapter-tests adds the testkit as a dev dependency and points at sharing add", () => {
+		const packages = recipePackages({
+			mode: "sharing",
+			framework: "node",
+			packageManager: "npm",
+			db: "postgres",
+			auth: "custom",
+			adapterTests: true,
+		});
+		expect(packages.devDependencies).toEqual([
+			"@rolebook/cli",
+			"@types/pg",
+			"@rolebook/sharing-testkit",
+		]);
+	});
+
+	test("every recipe's files type-check against the built packages", async () => {
+		for (const recipe of RECIPES) {
+			const { dir } = await scaffold(recipe);
+			expect({ recipe, output: typecheck(dir, { bun: recipe.manager === "bun" }) }).toEqual({
+				recipe,
+				output: "",
+			});
+		}
+	}, 180_000);
+});

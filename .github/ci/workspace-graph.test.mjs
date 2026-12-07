@@ -1,0 +1,671 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import {
+	linkSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { select } from "./affected.mjs";
+import {
+	compareTrees,
+	parseShardSpec,
+	planTasks,
+	shardPackages,
+	workspaceTestWeight,
+} from "./workspace-graph.mjs";
+
+const root = {
+	name: "@rolebook/core",
+	directory: ".",
+	scripts: { build: "build", verify: "verify" },
+};
+const sharing = {
+	name: "@rolebook/sharing",
+	directory: "packages/sharing",
+	peerDependencies: { "@rolebook/core": "workspace:*" },
+	scripts: { build: "build", verify: "verify" },
+};
+const sqlite = {
+	name: "@rolebook/sharing-sqlite",
+	directory: "packages/sharing-sqlite",
+	peerDependencies: { "@rolebook/sharing": "workspace:*", "@rolebook/core": "workspace:*" },
+	devDependencies: { "@rolebook/teams": "workspace:*" },
+	scripts: { build: "build", verify: "verify" },
+};
+const teams = {
+	name: "@rolebook/teams",
+	directory: "packages/teams",
+	peerDependencies: { "@rolebook/sharing": "workspace:*" },
+	scripts: { build: "build", verify: "verify" },
+};
+const skills = {
+	name: "@rolebook/skills-bundle",
+	directory: "skills",
+	devDependencies: { "@rolebook/core": "workspace:*", "@rolebook/sharing": "workspace:*" },
+	scripts: { build: "build", verify: "verify" },
+};
+
+test("root freshness sits between the root build and a dependent build", () => {
+	const plan = planTasks([root, sharing], ["@rolebook/sharing"]);
+	const ids = plan.tasks.map((task) => task.id);
+	assert.ok(ids.indexOf("@rolebook/core:build") < ids.indexOf("@rolebook/core:fresh"));
+	assert.ok(ids.indexOf("@rolebook/core:fresh") < ids.indexOf("@rolebook/sharing:build"));
+	assert.ok(!ids.includes("@rolebook/core:verify"));
+});
+
+test("verify waits for dev-only test dependencies without making them production build edges", () => {
+	const plan = planTasks([root, sharing, sqlite, teams], ["@rolebook/sharing-sqlite"]);
+	const sqliteBuild = plan.tasks.find((task) => task.id === "@rolebook/sharing-sqlite:build");
+	const sqliteVerify = plan.tasks.find((task) => task.id === "@rolebook/sharing-sqlite:verify");
+	assert.ok(!sqliteBuild.dependsOn.includes("@rolebook/teams:build"));
+	assert.ok(sqliteVerify.dependsOn.includes("@rolebook/teams:build"));
+	assert.ok(!plan.tasks.some((task) => task.id === "@rolebook/teams:verify"));
+});
+
+test("exampleBuilds schedules the recipe dependency only for verification", () => {
+	const policy = { exampleBuilds: { [sharing.name]: [sqlite.name] } };
+	const plan = planTasks([root, sharing, sqlite, teams], [sharing.name], policy);
+	const dependencies = (task) =>
+		plan.tasks.find((t) => t.id === `${sharing.name}:${task}`).dependsOn;
+	assert.ok(dependencies("verify").includes(`${sqlite.name}:build`));
+	assert.ok(!dependencies("build").includes(`${sqlite.name}:build`));
+	assert.ok(!plan.tasks.some((t) => t.id === `${sqlite.name}:verify`));
+});
+
+test("a build-only plan orders production dependencies and adds no verify or dev builds", () => {
+	const noVerify = { ...sqlite, scripts: { build: "build" } };
+	const plan = planTasks(
+		[root, sharing, noVerify, teams],
+		["@rolebook/sharing-sqlite"],
+		{},
+		{
+			buildOnly: true,
+		},
+	);
+	const ids = plan.tasks.map((task) => task.id);
+	assert.deepEqual(
+		ids.filter((id) => id.endsWith(":build")),
+		["@rolebook/core:build", "@rolebook/sharing:build", "@rolebook/sharing-sqlite:build"],
+	);
+	assert.ok(!ids.some((id) => id.endsWith(":verify")));
+	assert.ok(!ids.includes("@rolebook/teams:build"));
+	assert.throws(
+		() => planTasks([root, sharing, noVerify], ["@rolebook/sharing-sqlite"]),
+		/no verify/,
+	);
+});
+
+test("skills build includes its declared workspace devDependencies", () => {
+	const plan = planTasks([root, sharing, skills], ["@rolebook/skills-bundle"], {
+		devBuild: ["@rolebook/skills-bundle"],
+	});
+	const build = plan.tasks.find((task) => task.id === "@rolebook/skills-bundle:build");
+	assert.ok(build.dependsOn.includes("@rolebook/sharing:build"));
+	assert.ok(build.dependsOn.includes("@rolebook/core:fresh"));
+});
+
+test("a build discovered through a dependency still waits for its own dependencies", () => {
+	const sharing = {
+		name: "sharing",
+		directory: "packages/sharing",
+		scripts: { build: "build", verify: "verify" },
+	};
+	const http = {
+		name: "http",
+		directory: "packages/http",
+		dependencies: { sharing: "workspace:*" },
+		scripts: { build: "build", verify: "verify" },
+	};
+	const kit = {
+		name: "kit",
+		directory: "packages/kit",
+		dependencies: { http: "workspace:*" },
+		scripts: { build: "build", verify: "verify" },
+	};
+	const plan = planTasks([sharing, http, kit], ["kit"]);
+	const httpBuild = plan.tasks.find((task) => task.id === "http:build");
+	assert.ok(httpBuild.dependsOn.includes("sharing:build"));
+	const ids = plan.tasks.map((task) => task.id);
+	assert.ok(ids.indexOf("sharing:build") < ids.indexOf("http:build"));
+	assert.ok(ids.indexOf("http:build") < ids.indexOf("kit:build"));
+});
+
+test("a dependency cycle names the edge", () => {
+	const left = {
+		name: "left",
+		directory: "packages/left",
+		dependencies: { right: "workspace:*" },
+		scripts: { build: "build", verify: "verify" },
+	};
+	const right = {
+		name: "right",
+		directory: "packages/right",
+		dependencies: { left: "workspace:*" },
+		scripts: { build: "build", verify: "verify" },
+	};
+	assert.throws(() => planTasks([left, right], ["left"]), /Workspace task cycle/);
+});
+
+test("unknown packages and duplicate names fail before execution", () => {
+	assert.throws(() => planTasks([root], ["missing"]), /Unknown package/);
+	assert.throws(
+		() =>
+			planTasks(
+				[root, { ...sharing, name: "@rolebook/core", directory: "packages/other" }],
+				["@rolebook/core"],
+			),
+		/Duplicate workspace name/,
+	);
+});
+
+test("representative selections still include the package that changed", () => {
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url), "utf8"));
+	const manifests = {};
+	for (const [folder, config] of Object.entries(policy.components)) {
+		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
+	}
+	const expectSelected = {
+		"src/index.ts": ".",
+		"packages/sharing-sqlite/src/index.ts": "packages/sharing-sqlite",
+		"packages/teams/src/index.ts": "packages/teams",
+		"skills/src/rolebook-setup/SKILL.md": "skills",
+		"examples/sharing-hono-sqlite/src/app.ts": "examples/sharing-hono-sqlite",
+		// The reference app builds against these, so a change to any of them reruns its smoke test.
+		"packages/better-auth/src/plugin.ts": "examples/sharing-hono-sqlite",
+		"packages/server/src/hono.ts": "examples/sharing-hono-sqlite",
+	};
+	for (const [path, folder] of Object.entries(expectSelected)) {
+		const scope = select([path], policy, manifests);
+		assert.ok(scope.selected.includes(folder), `${path} must select ${folder}`);
+	}
+	const docs = select(["docs/SECURITY_MODEL.md"], policy, manifests);
+	assert.ok(docs.selected.includes("scripts/docs"));
+	assert.ok(!docs.selected.includes("packages/sharing-sqlite"));
+});
+
+test("replacement of a hardlinked file is stale even when an in-place edit would not be", () => {
+	const directory = mkdtempSync(join(tmpdir(), "root-fresh-"));
+	try {
+		const source = join(directory, "dist");
+		const installed = join(directory, "installed");
+		mkdirSync(source);
+		mkdirSync(installed);
+		const live = join(source, "index.js");
+		writeFileSync(live, "one");
+		linkSync(live, join(installed, "index.js"));
+		writeFileSync(live, "one-edited-in-place");
+		const inPlace = compareTrees(
+			new Map([["index.js", readFileSync(live).toString()]]),
+			new Map([["index.js", readFileSync(join(installed, "index.js")).toString()]]),
+		);
+		assert.deepEqual(inPlace, []);
+		rmSync(live);
+		writeFileSync(live, "replaced");
+		const replaced = compareTrees(
+			new Map([["index.js", readFileSync(live).toString()]]),
+			new Map([["index.js", readFileSync(join(installed, "index.js")).toString()]]),
+		);
+		assert.deepEqual(replaced, ["index.js"]);
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test("parseShardSpec accepts 1-based <index>/<total> and rejects malformed or out-of-range values", () => {
+	assert.deepEqual(parseShardSpec("1/3"), { index: 1, total: 3 });
+	assert.deepEqual(parseShardSpec("3/3"), { index: 3, total: 3 });
+	for (const bad of ["0/3", "4/3", "1/0", "-1/3", "1/", "/3", "abc", "1/3 extra"]) {
+		assert.throws(() => parseShardSpec(bad), /Invalid --shard/, bad);
+	}
+});
+
+test("shardPackages balances heavy suites across disjoint shards covering every item", () => {
+	const items = [
+		{ name: "alpha", weight: 99 },
+		{ name: "beta", weight: 81 },
+		{ name: "gamma", weight: 36 },
+		{ name: "delta", weight: 15 },
+		{ name: "epsilon", weight: 10 },
+	];
+	const shards = [1, 2, 3].map((index) => shardPackages(items, index, 3));
+	assert.deepEqual(shards.flat().sort(), items.map((item) => item.name).sort());
+	assert.equal(new Set(shards.flat()).size, items.length);
+	const alphaShard = shards.findIndex((shard) => shard.includes("alpha"));
+	const betaShard = shards.findIndex((shard) => shard.includes("beta"));
+	assert.notEqual(alphaShard, betaShard);
+});
+
+function parseWorkflowShardMatrix(workflowText, jobId) {
+	const jobBlockPattern = new RegExp(`^  ${jobId}:\\n([\\s\\S]*?)(?=^  [a-z0-9-]+:|\\Z)`, "m");
+	const block = workflowText.match(jobBlockPattern)?.[1];
+	assert.ok(block, `workflow must define job ${jobId}`);
+	const matrixMatch = block.match(/^\s*shard:\s*\[([^\]]+)\]/m);
+	assert.ok(matrixMatch, `${jobId} must declare strategy.matrix.shard`);
+	const shards = matrixMatch[1]
+		.split(",")
+		.map((item) => Number(item.trim()))
+		.filter((item) => Number.isInteger(item));
+	assert.deepEqual(
+		shards,
+		Array.from({ length: shards.length }, (_, i) => i + 1),
+		`${jobId} matrix shards must be contiguous 1..N`,
+	);
+	assert.match(
+		block,
+		/JOB_INDEX:\s*\$\{\{\s*strategy\.job-index\s*\}\}/,
+		`${jobId} must derive shard index from strategy.job-index`,
+	);
+	assert.match(
+		block,
+		/JOB_TOTAL:\s*\$\{\{\s*strategy\.job-total\s*\}\}/,
+		`${jobId} must derive shard total from strategy.job-total`,
+	);
+	assert.match(
+		block,
+		/--shard "\$\(\(JOB_INDEX \+ 1\)\)\/\$\{JOB_TOTAL\}"/,
+		`${jobId} must pass derived shard index/total to workspaces CLI`,
+	);
+	return shards;
+}
+
+function discoverRootWorkspaces(repoRoot) {
+	const manifest = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8"));
+	const dirs = [];
+	for (const pattern of manifest.workspaces ?? []) {
+		if (pattern.endsWith("/*")) {
+			const parent = pattern.slice(0, -2);
+			for (const entry of readdirSync(join(repoRoot, parent), { withFileTypes: true })) {
+				if (!entry.isDirectory()) continue;
+				const dir = `${parent}/${entry.name}`;
+				if (readdirSync(join(repoRoot, dir)).includes("package.json")) dirs.push(dir);
+			}
+		} else {
+			dirs.push(pattern);
+		}
+	}
+	return dirs.sort();
+}
+
+function extractVerifyAggregatorScript(workflowText) {
+	const match = workflowText.match(
+		/^ {2}verify:\n[\s\S]*?- name: Verify package results\n[\s\S]*?run: \|\n((?:        .*\n?)+)/m,
+	);
+	assert.ok(match, "ci.yml must contain Verify package results run script");
+	return match[1].replace(/^ {8}/gm, "");
+}
+
+test("committed CI workflow shards partition every discovered non-root workspace disjointly and keep heavy suites apart", () => {
+	const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
+	const workflowText = readFileSync(join(repoRoot, ".github/workflows/ci.yml"), "utf8");
+	const pgMatrix = parseWorkflowShardMatrix(workflowText, "verify-workspaces-postgres");
+	const nonPgMatrix = parseWorkflowShardMatrix(workflowText, "verify-workspaces");
+
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url), "utf8"));
+	const postgresDirs = new Set(policy.groups.postgres.components);
+	assert.ok(
+		!postgresDirs.has("packages/react"),
+		"packages/react must stay in non-PostgreSQL shards so its Playwright E2E job runs",
+	);
+
+	const discoveredDirs = discoverRootWorkspaces(repoRoot);
+	assert.deepEqual(
+		discoveredDirs,
+		policy.workspaces.filter((dir) => dir !== ".").sort(),
+		"affected.json workspaces must match root package.json workspaces",
+	);
+
+	const records = discoveredDirs.map((dir) => {
+		const pkg = JSON.parse(readFileSync(join(repoRoot, dir, "package.json"), "utf8"));
+		return { name: pkg.name, dir, weight: workspaceTestWeight(repoRoot, dir) };
+	});
+	const pgItems = records.filter((item) => postgresDirs.has(item.dir));
+	const nonPgItems = records.filter((item) => !postgresDirs.has(item.dir));
+	const pgShards = pgMatrix.map((index) => shardPackages(pgItems, index, pgMatrix.length));
+	const nonPgShards = nonPgMatrix.map((index) =>
+		shardPackages(nonPgItems, index, nonPgMatrix.length),
+	);
+	const allAssigned = [...pgShards, ...nonPgShards].flat();
+	assert.equal(new Set(allAssigned).size, allAssigned.length, "no workspace is verified twice");
+	assert.deepEqual(
+		allAssigned.sort(),
+		records.map((item) => item.name).sort(),
+		"every non-root workspace belongs to a committed workflow shard",
+	);
+	const sharingShard = nonPgShards.findIndex((shard) => shard.includes("@rolebook/sharing"));
+	const sqliteShard = nonPgShards.findIndex((shard) => shard.includes("@rolebook/sharing-sqlite"));
+	assert.notEqual(sharingShard, sqliteShard, "sharing and sharing-sqlite run in parallel shards");
+	assert.deepEqual(pgShards[0], ["@rolebook/sharing-postgres"]);
+});
+
+test("committed Verify package aggregator script fails closed on missing, inconsistent, or failed inputs", () => {
+	const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
+	const workflowText = readFileSync(join(repoRoot, ".github/workflows/ci.yml"), "utf8");
+	const script = extractVerifyAggregatorScript(workflowText);
+	const runScript = (env) =>
+		spawnSync("sh", ["-c", script], {
+			env: { PATH: process.env.PATH ?? "/usr/bin:/bin", ...env },
+			encoding: "utf8",
+		});
+
+	// Legitimate passing cases: full run, non-root package run, docs-only skip
+	for (const [label, env] of [
+		[
+			"full run",
+			{
+				AFFECTED_RESULT: "success",
+				FULL: "true",
+				G6: "true",
+				G15: "true",
+				CORE_RESULT: "success",
+				CONSUMERS_RESULT: "success",
+				POSTGRES_RESULT: "success",
+				WORKSPACES_RESULT: "success",
+				DECISION_SERVICE: "true",
+				CONTAINER_RESULT: "success",
+			},
+		],
+		[
+			"non-root package run",
+			{
+				AFFECTED_RESULT: "success",
+				FULL: "false",
+				G6: "false",
+				G15: "true",
+				CORE_RESULT: "success",
+				CONSUMERS_RESULT: "success",
+				POSTGRES_RESULT: "skipped",
+				WORKSPACES_RESULT: "skipped",
+				DECISION_SERVICE: "true",
+				CONTAINER_RESULT: "success",
+			},
+		],
+		[
+			"package run without the decision service",
+			{
+				AFFECTED_RESULT: "success",
+				FULL: "false",
+				G6: "false",
+				G15: "true",
+				CORE_RESULT: "success",
+				CONSUMERS_RESULT: "success",
+				POSTGRES_RESULT: "skipped",
+				WORKSPACES_RESULT: "skipped",
+				DECISION_SERVICE: "false",
+				CONTAINER_RESULT: "skipped",
+			},
+		],
+		[
+			"docs-only skip",
+			{
+				AFFECTED_RESULT: "success",
+				FULL: "false",
+				G6: "false",
+				G15: "false",
+				CORE_RESULT: "skipped",
+				CONSUMERS_RESULT: "skipped",
+				POSTGRES_RESULT: "skipped",
+				WORKSPACES_RESULT: "skipped",
+				DECISION_SERVICE: "false",
+				CONTAINER_RESULT: "skipped",
+			},
+		],
+	]) {
+		const res = runScript(env);
+		assert.equal(res.status, 0, `${label} must pass (stderr: ${res.stderr})`);
+	}
+
+	// Fail-closed rejection cases: missing outputs, inconsistent implications, failures/cancellations/unexpected skips
+	for (const [label, env] of [
+		[
+			"missing G15 output",
+			{
+				AFFECTED_RESULT: "success",
+				FULL: "false",
+				G6: "false",
+				G15: "",
+				CORE_RESULT: "skipped",
+				CONSUMERS_RESULT: "skipped",
+				POSTGRES_RESULT: "skipped",
+				WORKSPACES_RESULT: "skipped",
+				DECISION_SERVICE: "false",
+				CONTAINER_RESULT: "skipped",
+			},
+		],
+		[
+			"missing FULL output",
+			{
+				AFFECTED_RESULT: "success",
+				FULL: "",
+				G6: "true",
+				G15: "true",
+				CORE_RESULT: "success",
+				CONSUMERS_RESULT: "success",
+				POSTGRES_RESULT: "success",
+				WORKSPACES_RESULT: "success",
+				DECISION_SERVICE: "true",
+				CONTAINER_RESULT: "success",
+			},
+		],
+		[
+			"inconsistent g6=true with g15=false",
+			{
+				AFFECTED_RESULT: "success",
+				FULL: "false",
+				G6: "true",
+				G15: "false",
+				CORE_RESULT: "skipped",
+				CONSUMERS_RESULT: "skipped",
+				POSTGRES_RESULT: "skipped",
+				WORKSPACES_RESULT: "skipped",
+				DECISION_SERVICE: "false",
+				CONTAINER_RESULT: "skipped",
+			},
+		],
+		[
+			"inconsistent full=true with g6=false",
+			{
+				AFFECTED_RESULT: "success",
+				FULL: "true",
+				G6: "false",
+				G15: "true",
+				CORE_RESULT: "success",
+				CONSUMERS_RESULT: "success",
+				POSTGRES_RESULT: "skipped",
+				WORKSPACES_RESULT: "skipped",
+				DECISION_SERVICE: "true",
+				CONTAINER_RESULT: "success",
+			},
+		],
+		[
+			"failed postgres shard",
+			{
+				AFFECTED_RESULT: "success",
+				FULL: "true",
+				G6: "true",
+				G15: "true",
+				CORE_RESULT: "success",
+				CONSUMERS_RESULT: "success",
+				POSTGRES_RESULT: "failure",
+				WORKSPACES_RESULT: "success",
+				DECISION_SERVICE: "true",
+				CONTAINER_RESULT: "success",
+			},
+		],
+		[
+			"cancelled workspace shard",
+			{
+				AFFECTED_RESULT: "success",
+				FULL: "true",
+				G6: "true",
+				G15: "true",
+				CORE_RESULT: "success",
+				CONSUMERS_RESULT: "success",
+				POSTGRES_RESULT: "success",
+				WORKSPACES_RESULT: "cancelled",
+				DECISION_SERVICE: "true",
+				CONTAINER_RESULT: "success",
+			},
+		],
+		[
+			"unexpected skip on required core check",
+			{
+				AFFECTED_RESULT: "success",
+				FULL: "false",
+				G6: "false",
+				G15: "true",
+				CORE_RESULT: "skipped",
+				CONSUMERS_RESULT: "success",
+				POSTGRES_RESULT: "skipped",
+				WORKSPACES_RESULT: "skipped",
+				DECISION_SERVICE: "true",
+				CONTAINER_RESULT: "success",
+			},
+		],
+		[
+			"failed package consumers check",
+			{
+				AFFECTED_RESULT: "success",
+				FULL: "true",
+				G6: "true",
+				G15: "true",
+				CORE_RESULT: "success",
+				CONSUMERS_RESULT: "failure",
+				POSTGRES_RESULT: "success",
+				WORKSPACES_RESULT: "success",
+				DECISION_SERVICE: "true",
+				CONTAINER_RESULT: "success",
+			},
+		],
+		[
+			"unexpected skip on required package consumers check",
+			{
+				AFFECTED_RESULT: "success",
+				FULL: "false",
+				G6: "false",
+				G15: "true",
+				CORE_RESULT: "success",
+				CONSUMERS_RESULT: "skipped",
+				POSTGRES_RESULT: "skipped",
+				WORKSPACES_RESULT: "skipped",
+				DECISION_SERVICE: "false",
+				CONTAINER_RESULT: "skipped",
+			},
+		],
+		[
+			"package consumers ran although g15 was not selected",
+			{
+				AFFECTED_RESULT: "success",
+				FULL: "false",
+				G6: "false",
+				G15: "false",
+				CORE_RESULT: "skipped",
+				CONSUMERS_RESULT: "success",
+				POSTGRES_RESULT: "skipped",
+				WORKSPACES_RESULT: "skipped",
+				DECISION_SERVICE: "false",
+				CONTAINER_RESULT: "skipped",
+			},
+		],
+		[
+			"missing decision_service output",
+			{
+				AFFECTED_RESULT: "success",
+				FULL: "false",
+				G6: "false",
+				G15: "true",
+				CORE_RESULT: "success",
+				CONSUMERS_RESULT: "success",
+				POSTGRES_RESULT: "skipped",
+				WORKSPACES_RESULT: "skipped",
+				DECISION_SERVICE: "",
+				CONTAINER_RESULT: "skipped",
+			},
+		],
+		[
+			"failed decision-service container check",
+			{
+				AFFECTED_RESULT: "success",
+				FULL: "false",
+				G6: "false",
+				G15: "true",
+				CORE_RESULT: "success",
+				CONSUMERS_RESULT: "success",
+				POSTGRES_RESULT: "skipped",
+				WORKSPACES_RESULT: "skipped",
+				DECISION_SERVICE: "true",
+				CONTAINER_RESULT: "failure",
+			},
+		],
+		[
+			"unexpected skip of the decision-service container check",
+			{
+				AFFECTED_RESULT: "success",
+				FULL: "false",
+				G6: "false",
+				G15: "true",
+				CORE_RESULT: "success",
+				CONSUMERS_RESULT: "success",
+				POSTGRES_RESULT: "skipped",
+				WORKSPACES_RESULT: "skipped",
+				DECISION_SERVICE: "true",
+				CONTAINER_RESULT: "skipped",
+			},
+		],
+		[
+			"container check ran although decision_service was not selected",
+			{
+				AFFECTED_RESULT: "success",
+				FULL: "false",
+				G6: "false",
+				G15: "true",
+				CORE_RESULT: "success",
+				CONSUMERS_RESULT: "success",
+				POSTGRES_RESULT: "skipped",
+				WORKSPACES_RESULT: "skipped",
+				DECISION_SERVICE: "false",
+				CONTAINER_RESULT: "success",
+			},
+		],
+		[
+			"full run without decision_service",
+			{
+				AFFECTED_RESULT: "success",
+				FULL: "true",
+				G6: "true",
+				G15: "true",
+				CORE_RESULT: "success",
+				CONSUMERS_RESULT: "success",
+				POSTGRES_RESULT: "success",
+				WORKSPACES_RESULT: "success",
+				DECISION_SERVICE: "false",
+				CONTAINER_RESULT: "skipped",
+			},
+		],
+		[
+			"decision_service without g15",
+			{
+				AFFECTED_RESULT: "success",
+				FULL: "false",
+				G6: "false",
+				G15: "false",
+				CORE_RESULT: "skipped",
+				CONSUMERS_RESULT: "skipped",
+				POSTGRES_RESULT: "skipped",
+				WORKSPACES_RESULT: "skipped",
+				DECISION_SERVICE: "true",
+				CONTAINER_RESULT: "success",
+			},
+		],
+	]) {
+		const res = runScript(env);
+		assert.notEqual(res.status, 0, `${label} must fail closed`);
+	}
+});

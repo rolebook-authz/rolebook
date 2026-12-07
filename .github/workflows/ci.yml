@@ -1,0 +1,715 @@
+# Hand-maintained: no generator in this repository writes this file. Edit it directly and keep
+# step conditions in their simplest form.
+# Automatic affected checks run on pull requests; full CI is manual.
+# Jobs run on GitHub-hosted ubuntu-24.04 by default (or the optional CI_RUNNER repository variable).
+name: CI
+'on':
+  pull_request: null
+  workflow_dispatch: null
+  workflow_call:
+    inputs:
+      full:
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: ci-affected-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  affected:
+    name: Affected checks
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    permissions:
+      contents: read
+    outputs:
+      g1: ${{ steps.scope.outputs.g1 }}
+      docs: ${{ steps.scope.outputs.docs }}
+      g6: ${{ steps.scope.outputs.g6 }}
+      g15: ${{ steps.scope.outputs.g15 }}
+      sdk_python: ${{ steps.scope.outputs.sdk_python }}
+      sdk_go: ${{ steps.scope.outputs.sdk_go }}
+      sdk_rust: ${{ steps.scope.outputs.sdk_rust }}
+      decision_service: ${{ steps.scope.outputs.decision_service }}
+      postgres: ${{ steps.scope.outputs.postgres }}
+      full: ${{ steps.scope.outputs.full }}
+      code: ${{ steps.scope.outputs.code }}
+      paths: ${{ steps.scope.outputs.paths }}
+      selected: ${{ steps.scope.outputs.selected }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Test and select affected checks
+      id: scope
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      env:
+        CI_FULL: ${{ inputs.full == true && github.event_name != 'pull_request' }}
+      with:
+        script: |
+          const {execFileSync} = require('node:child_process');
+          execFileSync(process.execPath, ['--test', '.github/ci/affected.test.mjs'], {stdio: 'inherit'});
+          execFileSync(process.execPath, ['--test', '.github/ci/workspace-graph.test.mjs'], {stdio: 'inherit'});
+          execFileSync(process.execPath, ['.github/ci/affected.mjs'], {stdio: 'inherit'});
+  verify-core:
+    name: Verify core and packages
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    timeout-minutes: 45
+    needs:
+    - affected
+    if: ${{ needs.affected.outputs.g15 == 'true' }}
+    services:
+      postgres:
+        # 18-alpine pinned by digest (2026-10-26), like the actions above.
+        # Full and root-affected runs verify PostgreSQL workspaces in verify-workspaces-postgres.
+        image: ${{ needs.affected.outputs.postgres == 'true' && needs.affected.outputs.g6 != 'true' && needs.affected.outputs.full != 'true' && 'postgres:18-alpine@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5' || '' }}
+        env:
+          POSTGRES_DB: rolebook
+          POSTGRES_USER: rolebook_bootstrap
+          POSTGRES_PASSWORD: rolebook-bootstrap
+        options: --tmpfs /var/lib/postgresql:rw,size=2g --health-cmd "pg_isready -h 127.0.0.1 -U rolebook_bootstrap -d rolebook" --health-start-period 120s --health-interval 5s --health-timeout 5s --health-retries 24
+        ports:
+        - 5432
+      postgres2:
+        image: ${{ needs.affected.outputs.postgres == 'true' && needs.affected.outputs.g6 != 'true' && needs.affected.outputs.full != 'true' && contains(fromJSON(needs.affected.outputs.selected), 'packages/sharing-postgres') && 'postgres:18-alpine@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5' || '' }}
+        env:
+          POSTGRES_DB: rolebook
+          POSTGRES_USER: rolebook_bootstrap
+          POSTGRES_PASSWORD: rolebook-bootstrap
+        options: --tmpfs /var/lib/postgresql:rw,size=1g --health-cmd "pg_isready -h 127.0.0.1 -U rolebook_bootstrap -d rolebook" --health-start-period 120s --health-interval 5s --health-timeout 5s --health-retries 24
+        ports:
+        - 5432
+    env:
+      ROLEBOOK_REQUIRE_POSTGRES: '1'
+      ROLEBOOK_SQLITE_TEST_PARALLEL: '3'
+      CI_PATHS: ${{ needs.affected.outputs.paths }}
+      CI_SELECTED: ${{ needs.affected.outputs.selected }}
+    steps:
+    - name: Check out source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Set up Bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: 1.4.3
+    - name: Install locked dependencies
+      run: bun ci
+    - name: Install the pinned npm
+      run: |
+        prefix="${RUNNER_TEMP}/pinned-npm"
+        mkdir -p "$prefix"
+        npm install -g --prefix "$prefix" npm@10.9.9
+        test "$("${prefix}/bin/npm" --version)" = "10.9.9"
+        echo "${prefix}/bin" >> "$GITHUB_PATH"
+      if: ${{ needs.affected.outputs.g6 == 'true' }}
+    - name: Lint GitHub Actions workflows
+      run: bun run lint:workflows
+      if: ${{ needs.affected.outputs.full == 'true' || needs.affected.outputs.g1 == 'true' }}
+    - name: Set isolated PostgreSQL URLs
+      env:
+        POSTGRES_PORT: ${{ job.services.postgres.ports['5432'] }}
+        POSTGRES_PORT_2: ${{ job.services.postgres2.ports['5432'] }}
+      run: |
+        {
+          echo "ROLEBOOK_POSTGRES_TEST_URL=postgresql://rolebook_contract:rolebook-contract@127.0.0.1:${POSTGRES_PORT}/rolebook"
+          echo "ROLEBOOK_POSTGRES_LEGACY_ROLE_URL=postgresql://rolebook_legacy_writer:rolebook-legacy-contract@127.0.0.1:${POSTGRES_PORT}/rolebook"
+          if [ -n "$POSTGRES_PORT_2" ]; then
+            echo "ROLEBOOK_POSTGRES_TEST_URLS=postgresql://rolebook_contract:rolebook-contract@127.0.0.1:${POSTGRES_PORT}/rolebook,postgresql://rolebook_contract:rolebook-contract@127.0.0.1:${POSTGRES_PORT_2}/rolebook"
+            echo "ROLEBOOK_POSTGRES_LEGACY_ROLE_URLS=postgresql://rolebook_legacy_writer:rolebook-legacy-contract@127.0.0.1:${POSTGRES_PORT}/rolebook,postgresql://rolebook_legacy_writer:rolebook-legacy-contract@127.0.0.1:${POSTGRES_PORT_2}/rolebook"
+            echo "ROLEBOOK_POSTGRES_TEST_PARALLEL=2"
+          fi
+        } >> "$GITHUB_ENV"
+      if: ${{ needs.affected.outputs.postgres == 'true' && needs.affected.outputs.g6 != 'true' && needs.affected.outputs.full != 'true' }}
+    - name: Provision restricted PostgreSQL contract roles
+      env:
+        POSTGRES_PORT: ${{ job.services.postgres.ports['5432'] }}
+        POSTGRES_PORT_2: ${{ job.services.postgres2.ports['5432'] }}
+      run: |
+        if [ -n "$POSTGRES_PORT_2" ]; then
+          sh .github/scripts/provision-postgres.sh "$POSTGRES_PORT" "$POSTGRES_PORT_2"
+        else
+          sh .github/scripts/provision-postgres.sh "$POSTGRES_PORT"
+        fi
+      if: ${{ needs.affected.outputs.postgres == 'true' && needs.affected.outputs.g6 != 'true' && needs.affected.outputs.full != 'true' }}
+    - name: Verify manifest and lockfile metadata
+      run: bun .github/scripts/check-manifest-lock.ts
+      if: ${{ needs.affected.outputs.g6 == 'true' || needs.affected.outputs.g1 == 'true' }}
+    - name: Check formatting and lint
+      run: bun run check
+      if: ${{ needs.affected.outputs.g6 == 'true' && needs.affected.outputs.full == 'true' }}
+    - name: "Check formatting and lint \xB7 affected 1"
+      run: |
+        bunx --no-install oxlint --deny-warnings --report-unused-disable-directives --no-error-on-unmatched-pattern $CI_PATHS
+        bunx --no-install oxfmt --check --no-error-on-unmatched-pattern $CI_PATHS
+      if: ${{ needs.affected.outputs.paths != '' && needs.affected.outputs.full != 'true' }}
+    - name: Type-check source
+      run: bun run typecheck
+      if: ${{ needs.affected.outputs.g6 == 'true' }}
+    - name: Build from a clean output directory
+      run: bun run build
+      if: ${{ needs.affected.outputs.g6 == 'true' }}
+    - name: Type-check examples and tests against the build
+      run: |
+        bun run typecheck:examples
+        bun run typecheck:tests
+      if: ${{ needs.affected.outputs.g6 == 'true' }}
+    - name: Install the hash-checked Node floor
+      run: bun .github/scripts/runtime-check-cli.ts install floor
+      if: ${{ needs.affected.outputs.g6 == 'true' }}
+    - name: Run core tests and enforce coverage thresholds
+      run: bun run test:coverage
+      if: ${{ needs.affected.outputs.g6 == 'true' }}
+    - name: Verify selected workspaces
+      env:
+        SELECTED: ${{ needs.affected.outputs.selected }}
+      run: |
+        printf '%s\n' "$SELECTED" > "${RUNNER_TEMP}/selected.json"
+        ROLEBOOK_SKIP_ROOT_VERIFY=1 bun run workspaces -- verify --selection-file "${RUNNER_TEMP}/selected.json" --json
+      if: ${{ needs.affected.outputs.g6 != 'true' && needs.affected.outputs.full != 'true' && needs.affected.outputs.selected != '[]' }}
+    # The @rolebook/react demo runs the real Sharing HTTP handler; these browser flows check keyboard
+    # focus, live errors, identity switches and durable unknown outcomes against it. The workspace
+    # step above has already built the packages it imports.
+    - name: Install Playwright Chromium for @rolebook/react
+      working-directory: packages/react
+      run: |
+        if ! bunx --no-install playwright install --with-deps chromium; then
+          echo "::warning::apt could not install Chromium's system packages; installing the browser only."
+          bunx --no-install playwright install chromium
+        fi
+      if: ${{ needs.affected.outputs.g6 != 'true' && needs.affected.outputs.full != 'true' && contains(fromJSON(needs.affected.outputs.selected), 'packages/react') }}
+    - name: Browser-test the @rolebook/react sharing demo
+      working-directory: packages/react
+      run: bun run test:e2e
+      env:
+        CI: "true"
+      if: ${{ needs.affected.outputs.g6 != 'true' && needs.affected.outputs.full != 'true' && contains(fromJSON(needs.affected.outputs.selected), 'packages/react') }}
+  verify-consumers:
+    name: Verify packed package exports
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    timeout-minutes: 30
+    needs:
+    - affected
+    if: ${{ needs.affected.outputs.g15 == 'true' }}
+    steps:
+    - name: Check out source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Set up Bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: 1.4.3
+    - name: Install locked dependencies
+      run: bun ci
+    - name: Install the pinned npm
+      run: |
+        prefix="${RUNNER_TEMP}/pinned-npm"
+        mkdir -p "$prefix"
+        npm install -g --prefix "$prefix" npm@10.9.9
+        test "$("${prefix}/bin/npm" --version)" = "10.9.9"
+        echo "${prefix}/bin" >> "$GITHUB_PATH"
+    - name: Verify packed package exports
+      env:
+        FULL: ${{ needs.affected.outputs.full }}
+        SELECTED: ${{ needs.affected.outputs.selected }}
+      run: |
+        result="${RUNNER_TEMP}/package-consumers-result.json"
+        if [ "$FULL" = "true" ]; then
+          bun run verify:packages -- --all --result "$result"
+        else
+          printf '%s\n' "$SELECTED" > "${RUNNER_TEMP}/selected.json"
+          bun run verify:packages -- --selection-file "${RUNNER_TEMP}/selected.json" --result "$result"
+        fi
+    - name: Check what each package would publish
+      run: bun run pack:check
+      if: ${{ needs.affected.outputs.full == 'true' }}
+  verify-workspaces-postgres:
+    name: Verify PostgreSQL workspaces (${{ matrix.shard }}/3)
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    timeout-minutes: 40
+    needs:
+    - affected
+    if: ${{ needs.affected.outputs.g6 == 'true' && needs.affected.outputs.g15 == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    services:
+      postgres:
+        # 18-alpine pinned by digest (2026-10-26), like the actions above.
+        image: postgres:18-alpine@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5
+        env:
+          POSTGRES_DB: rolebook
+          POSTGRES_USER: rolebook_bootstrap
+          POSTGRES_PASSWORD: rolebook-bootstrap
+        options: --tmpfs /var/lib/postgresql:rw,size=2g --health-cmd "pg_isready -h 127.0.0.1 -U rolebook_bootstrap -d rolebook" --health-start-period 120s --health-interval 5s --health-timeout 5s --health-retries 24
+        ports:
+        - 5432
+      postgres2:
+        image: ${{ matrix.shard == 1 && 'postgres:18-alpine@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5' || '' }}
+        env:
+          POSTGRES_DB: rolebook
+          POSTGRES_USER: rolebook_bootstrap
+          POSTGRES_PASSWORD: rolebook-bootstrap
+        options: --tmpfs /var/lib/postgresql:rw,size=1g --health-cmd "pg_isready -h 127.0.0.1 -U rolebook_bootstrap -d rolebook" --health-start-period 120s --health-interval 5s --health-timeout 5s --health-retries 24
+        ports:
+        - 5432
+    env:
+      ROLEBOOK_REQUIRE_POSTGRES: '1'
+    steps:
+    - name: Check out source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Set up Bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: 1.4.3
+    - name: Install locked dependencies
+      run: bun ci
+    - name: Set isolated PostgreSQL URLs
+      env:
+        POSTGRES_PORT: ${{ job.services.postgres.ports['5432'] }}
+        POSTGRES_PORT_2: ${{ job.services.postgres2.ports['5432'] }}
+      run: |
+        {
+          echo "ROLEBOOK_POSTGRES_TEST_URL=postgresql://rolebook_contract:rolebook-contract@127.0.0.1:${POSTGRES_PORT}/rolebook"
+          echo "ROLEBOOK_POSTGRES_LEGACY_ROLE_URL=postgresql://rolebook_legacy_writer:rolebook-legacy-contract@127.0.0.1:${POSTGRES_PORT}/rolebook"
+          if [ -n "$POSTGRES_PORT_2" ]; then
+            echo "ROLEBOOK_POSTGRES_TEST_URLS=postgresql://rolebook_contract:rolebook-contract@127.0.0.1:${POSTGRES_PORT}/rolebook,postgresql://rolebook_contract:rolebook-contract@127.0.0.1:${POSTGRES_PORT_2}/rolebook"
+            echo "ROLEBOOK_POSTGRES_LEGACY_ROLE_URLS=postgresql://rolebook_legacy_writer:rolebook-legacy-contract@127.0.0.1:${POSTGRES_PORT}/rolebook,postgresql://rolebook_legacy_writer:rolebook-legacy-contract@127.0.0.1:${POSTGRES_PORT_2}/rolebook"
+            echo "ROLEBOOK_POSTGRES_TEST_PARALLEL=2"
+          fi
+        } >> "$GITHUB_ENV"
+    - name: Provision restricted PostgreSQL contract roles
+      env:
+        POSTGRES_PORT: ${{ job.services.postgres.ports['5432'] }}
+        POSTGRES_PORT_2: ${{ job.services.postgres2.ports['5432'] }}
+      run: |
+        if [ -n "$POSTGRES_PORT_2" ]; then
+          sh .github/scripts/provision-postgres.sh "$POSTGRES_PORT" "$POSTGRES_PORT_2"
+        else
+          sh .github/scripts/provision-postgres.sh "$POSTGRES_PORT"
+        fi
+    - name: Verify PostgreSQL workspaces
+      env:
+        JOB_INDEX: ${{ strategy.job-index }}
+        JOB_TOTAL: ${{ strategy.job-total }}
+      run: ROLEBOOK_SKIP_ROOT_VERIFY=1 bun run workspaces -- verify --preset workspaces-postgres --shard "$((JOB_INDEX + 1))/${JOB_TOTAL}"
+  verify-workspaces:
+    name: Verify workspaces (${{ matrix.shard }}/3)
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    timeout-minutes: 30
+    needs:
+    - affected
+    if: ${{ needs.affected.outputs.g6 == 'true' && needs.affected.outputs.g15 == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    env:
+      # Fail-closed guard: any test here that unexpectedly requires PostgreSQL fails loudly instead
+      # of skipping silently.
+      ROLEBOOK_REQUIRE_POSTGRES: '1'
+      ROLEBOOK_SQLITE_TEST_PARALLEL: '3'
+    steps:
+    - name: Check out source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Set up Bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: 1.4.3
+    - name: Install locked dependencies
+      run: bun ci
+    - name: Plan workspace shard
+      id: plan
+      env:
+        JOB_INDEX: ${{ strategy.job-index }}
+        JOB_TOTAL: ${{ strategy.job-total }}
+      run: |
+        has_react=$(bun run workspaces -- plan --preset workspaces-non-postgres --shard "$((JOB_INDEX + 1))/${JOB_TOTAL}" | node -e 'const plan = JSON.parse(require("node:fs").readFileSync(0, "utf8")); console.log(plan.selected.includes("@rolebook/react") ? "true" : "false");')
+        echo "has_react=${has_react}" >> "$GITHUB_OUTPUT"
+    - name: Verify workspaces
+      env:
+        JOB_INDEX: ${{ strategy.job-index }}
+        JOB_TOTAL: ${{ strategy.job-total }}
+      run: ROLEBOOK_SKIP_ROOT_VERIFY=1 bun run workspaces -- verify --preset workspaces-non-postgres --shard "$((JOB_INDEX + 1))/${JOB_TOTAL}"
+    # The @rolebook/react demo runs the real Sharing HTTP handler; these browser flows check keyboard
+    # focus, live errors, identity switches and durable unknown outcomes against it. The workspace
+    # step above has already built the packages it imports.
+    - name: Install Playwright Chromium for @rolebook/react
+      working-directory: packages/react
+      if: ${{ steps.plan.outputs.has_react == 'true' }}
+      run: |
+        if ! bunx --no-install playwright install --with-deps chromium; then
+          echo "::warning::apt could not install Chromium's system packages; installing the browser only."
+          bunx --no-install playwright install chromium
+        fi
+    - name: Browser-test the @rolebook/react sharing demo
+      working-directory: packages/react
+      if: ${{ steps.plan.outputs.has_react == 'true' }}
+      run: bun run test:e2e
+      env:
+        CI: "true"
+  # The decision-service image: build it, run it with the test-only configuration module mounted
+  # read-only, check health and readiness, replay the wire conformance corpus against the
+  # container's socket, and check that the health probe follows a TLS or mTLS listener configured
+  # only in the module. Selected by packages/decision-service, its dependencies and sdks/conformance.
+  decision-service-container:
+    name: Decision-service container
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    timeout-minutes: 30
+    needs:
+    - affected
+    if: ${{ needs.affected.outputs.decision_service == 'true' }}
+    env:
+      DOCKER_BUILDKIT: '1'
+      IMAGE: rolebook-decision-service:ci-${{ github.run_id }}-${{ github.run_attempt }}
+      ROLEBOOK_SMOKE_ID: ci-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+    - name: Check out source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Set up Bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: 1.4.3
+    - name: Build the decision-service image
+      run: docker build --pull -f packages/decision-service/Dockerfile -t "$IMAGE" .
+    - name: Smoke-test the container and replay the conformance corpus
+      run: sh packages/decision-service/tests/fixtures/container/container-smoke.sh "$IMAGE"
+    - name: Remove the smoke-test containers and image
+      if: ${{ always() }}
+      run: |
+        ids=$(docker ps -aq --filter "label=rolebook.decision-service.smoke=${ROLEBOOK_SMOKE_ID}")
+        if [ -n "$ids" ]; then
+          # shellcheck disable=SC2086
+          docker rm -f $ids
+        fi
+        docker image rm -f "$IMAGE" || true
+  verify:
+    name: Verify package
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    timeout-minutes: 5
+    needs:
+    - affected
+    - verify-core
+    - verify-consumers
+    - verify-workspaces-postgres
+    - verify-workspaces
+    - decision-service-container
+    if: ${{ always() }}
+    steps:
+    - name: Verify package results
+      env:
+        AFFECTED_RESULT: ${{ needs.affected.result }}
+        FULL: ${{ needs.affected.outputs.full }}
+        G6: ${{ needs.affected.outputs.g6 }}
+        G15: ${{ needs.affected.outputs.g15 }}
+        CORE_RESULT: ${{ needs.verify-core.result }}
+        CONSUMERS_RESULT: ${{ needs.verify-consumers.result }}
+        POSTGRES_RESULT: ${{ needs.verify-workspaces-postgres.result }}
+        WORKSPACES_RESULT: ${{ needs.verify-workspaces.result }}
+        DECISION_SERVICE: ${{ needs.affected.outputs.decision_service }}
+        CONTAINER_RESULT: ${{ needs.decision-service-container.result }}
+      run: |
+        set -eu
+        test "$AFFECTED_RESULT" = success
+        for flag in "$FULL" "$G6" "$G15" "$DECISION_SERVICE"; do
+          case "$flag" in
+            true|false) ;;
+            *)
+              echo "Invalid affected boolean output: full='$FULL' g6='$G6' g15='$G15' decision_service='$DECISION_SERVICE'" >&2
+              exit 1
+              ;;
+          esac
+        done
+        if [ "$FULL" = true ]; then
+          test "$G6" = true
+          test "$DECISION_SERVICE" = true
+        fi
+        if [ "$DECISION_SERVICE" = true ]; then
+          test "$G15" = true
+          test "$CONTAINER_RESULT" = success
+        else
+          test "$CONTAINER_RESULT" = skipped
+        fi
+        if [ "$G6" = true ]; then
+          test "$G15" = true
+        fi
+        if [ "$G15" = true ]; then
+          test "$CORE_RESULT" = success
+          test "$CONSUMERS_RESULT" = success
+        else
+          test "$CORE_RESULT" = skipped
+          test "$CONSUMERS_RESULT" = skipped
+        fi
+        if [ "$G6" = true ] && [ "$G15" = true ]; then
+          test "$POSTGRES_RESULT" = success
+          test "$WORKSPACES_RESULT" = success
+        else
+          test "$POSTGRES_RESULT" = skipped
+          test "$WORKSPACES_RESULT" = skipped
+        fi
+  sdk-python:
+    name: Verify Python SDK
+    needs: affected
+    if: ${{ needs.affected.outputs.sdk_python == 'true' }}
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: '3.13.9'
+    - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: 1.4.3
+    - name: Create isolated SDK environment
+      run: |
+        python -m venv "$RUNNER_TEMP/rolebook-sdk-python"
+        echo "$RUNNER_TEMP/rolebook-sdk-python/bin" >> "$GITHUB_PATH"
+        echo "PIP_CACHE_DIR=$RUNNER_TEMP/rolebook-python-cache" >> "$GITHUB_ENV"
+    - name: Install pinned SDK development dependencies
+      run: |
+        python -m pip install -r sdks/python/requirements-dev.txt
+        python -m pip install --no-build-isolation --no-deps -e sdks/python
+    - name: Lint, type-check, test and build SDK
+      run: sh sdks/python/verify.sh
+    - name: Build HTTP fixture dependencies
+      run: |
+        bun ci
+        bun run build
+        bun run --cwd packages/sharing build
+        bun run --cwd packages/http build
+    - name: Check SDK against the HTTP handler
+      run: python sdks/tests/run.py --language python
+    - name: Lint and format-check FastAPI recipe
+      run: |
+        python -m ruff check --config sdks/python/pyproject.toml examples/http/python/fastapi_app.py examples/http/python/test_fastapi_app.py
+        python -m ruff format --config sdks/python/pyproject.toml --check examples/http/python/fastapi_app.py examples/http/python/test_fastapi_app.py
+    - name: Install pinned FastAPI recipe dependencies
+      run: python -m pip install -r examples/http/python/requirements.txt
+    - name: Check FastAPI recipe against the HTTP handler
+      run: python sdks/tests/run.py --language python --recipes
+  sdk-go:
+    name: Verify Go SDK
+    needs: affected
+    if: ${{ needs.affected.outputs.sdk_go == 'true' }}
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    timeout-minutes: 20
+    env:
+      GOTOOLCHAIN: local
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Configure temporary Go caches
+      run: |
+        echo "GOCACHE=$RUNNER_TEMP/rolebook-go-build" >> "$GITHUB_ENV"
+        echo "GOMODCACHE=$RUNNER_TEMP/rolebook-go-modules" >> "$GITHUB_ENV"
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version: '1.27.3'
+        cache: false
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: '3.13.9'
+    - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: 1.4.3
+    - name: Check formatting
+      run: test -z "$(gofmt -l sdks/go examples/http/go)"
+    - name: Vet, test and build SDK and example
+      run: |
+        go -C sdks/go vet ./...
+        go -C sdks/go test -race ./...
+        go -C sdks/go build ./...
+        go -C examples/http/go vet ./...
+        go -C examples/http/go build -o "$RUNNER_TEMP/rolebook-go-example" .
+    - name: Build HTTP fixture dependencies
+      run: |
+        bun ci
+        bun run build
+        bun run --cwd packages/sharing build
+        bun run --cwd packages/http build
+    - name: Check SDK against the HTTP handler
+      run: python sdks/tests/run.py --language go
+    - name: Check net/http recipe against the HTTP handler
+      run: python sdks/tests/run.py --language go --recipes
+  sdk-rust:
+    name: Verify Rust SDK
+    needs: affected
+    if: ${{ needs.affected.outputs.sdk_rust == 'true' }}
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Configure temporary Rust storage
+      run: |
+        echo "CARGO_HOME=$RUNNER_TEMP/rolebook-rust-cargo" >> "$GITHUB_ENV"
+        echo "RUSTUP_HOME=$RUNNER_TEMP/rolebook-rustup" >> "$GITHUB_ENV"
+        echo "CARGO_TARGET_DIR=$RUNNER_TEMP/rolebook-rust-target" >> "$GITHUB_ENV"
+    - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      with:
+        toolchain: '1.96.0'
+        components: rustfmt, clippy
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: '3.13.9'
+    - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: 1.4.3
+    - name: Format, lint, test and package Rust SDK
+      working-directory: sdks/rust
+      env:
+        RUSTDOCFLAGS: -D warnings
+      run: |
+        rustc --version
+        cargo fmt --check
+        cargo clippy --locked --all-targets -- -D warnings
+        cargo test --locked
+        cargo doc --locked --no-deps
+        cargo package --locked
+    - name: Build HTTP fixture dependencies
+      run: |
+        bun ci
+        bun run build
+        bun run --cwd packages/sharing build
+        bun run --cwd packages/http build
+    - name: Check Rust SDK against the HTTP handler
+      run: python sdks/tests/run.py --language rust
+    - name: Format, lint and build Axum recipe
+      working-directory: examples/http/rust
+      run: |
+        cargo fmt --check
+        cargo clippy --locked --all-targets -- -D warnings
+        cargo build --locked
+    - name: Check Axum recipe against the HTTP handler
+      run: python sdks/tests/run.py --language rust --recipes
+  docs:
+    name: Verify docs
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    timeout-minutes: 20
+    steps:
+    - working-directory: ${{ github.workspace }}
+      name: Verify affected-check selection
+      if: ${{ always() }}
+      env:
+        SELECTION_RESULT: ${{ needs.affected.result }}
+      run: test "$SELECTION_RESULT" = success
+    - name: Check out source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+      if: ${{ needs.affected.outputs.docs == 'true' }}
+    - name: Set up Bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: 1.4.3
+      if: ${{ needs.affected.outputs.docs == 'true' }}
+    - name: Install locked root dependencies
+      run: bun ci
+      if: ${{ needs.affected.outputs.docs == 'true' }}
+    # The verify job's affected lint runs only when a library component is selected. A
+    # docs-only change still lints scripts/docs here. A full run covers everything via bun run check.
+    - name: Check docs scripts formatting and lint
+      run: |
+        bunx --no-install oxlint --deny-warnings --report-unused-disable-directives --no-error-on-unmatched-pattern scripts/docs
+        bunx --no-install oxfmt --check --no-error-on-unmatched-pattern scripts/docs
+      if: ${{ needs.affected.outputs.docs == 'true' && needs.affected.outputs.full != 'true' }}
+    - name: Build core declarations for the docs snippet check
+      run: bun run build
+      if: ${{ needs.affected.outputs.docs == 'true' }}
+    # The docs code blocks are type-checked against every first-party package's dist/ output.
+    - name: Build first-party packages for the docs snippet check
+      run: bun run build:packages
+      if: ${{ needs.affected.outputs.docs == 'true' }}
+    - name: Verify docs MDX, snippets, and entry-point coverage
+      run: |
+        bun run check:docs
+        bun test scripts/docs/entry-points.test.ts
+      if: ${{ needs.affected.outputs.docs == 'true' }}
+    needs:
+    - affected
+    if: ${{ always() }}
+    env:
+      CI_PATHS: ${{ needs.affected.outputs.paths }}
+      CI_SELECTED: ${{ needs.affected.outputs.selected }}
+  runtimes:
+    name: Installed package runtimes
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    timeout-minutes: 30
+    needs:
+    - affected
+    if: ${{ needs.affected.outputs.code == 'true' }}
+    steps:
+    - name: Check out source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Set up Bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: 1.4.3
+    - name: Install locked dependencies
+      run: bun ci
+    - name: Install the hash-checked Node floor
+      id: floor
+      run: echo "bin=$(bun .github/scripts/runtime-check-cli.ts install floor)" >> "$GITHUB_OUTPUT"
+    - name: Verify installed packages on Node 24.0.0
+      run: bun run verify:runtimes -- --node-bin "${{ steps.floor.outputs.bin }}" --channel floor
+    - name: Install the hash-checked current Node patch
+      id: current
+      if: ${{ needs.affected.outputs.full == 'true' }}
+      run: echo "bin=$(bun .github/scripts/runtime-check-cli.ts install current)" >> "$GITHUB_OUTPUT"
+    - name: Verify installed packages on Node 24.22.2
+      if: ${{ needs.affected.outputs.full == 'true' }}
+      run: bun run verify:runtimes -- --node-bin "${{ steps.current.outputs.bin }}" --channel current
+  ci-ok:
+    name: CI Gate
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    timeout-minutes: 5
+    permissions: {}
+    needs:
+    - affected
+    - verify-core
+    - verify-consumers
+    - verify-workspaces-postgres
+    - verify-workspaces
+    - decision-service-container
+    - verify
+    - sdk-python
+    - sdk-go
+    - sdk-rust
+    - docs
+    - runtimes
+    if: ${{ always() }}
+    steps:
+    - name: Require every upstream CI job to succeed or skip
+      env:
+        RESULTS_JSON: ${{ toJSON(needs.*.result) }}
+      run: |
+        node -e '
+          const results = JSON.parse(process.env.RESULTS_JSON);
+          const bad = results.filter((r) => r !== "success" && r !== "skipped");
+          if (bad.length > 0) {
+            console.error("Upstream CI jobs did not succeed:", results);
+            process.exit(1);
+          }
+          console.log("All upstream CI jobs succeeded or skipped:", results);
+        '

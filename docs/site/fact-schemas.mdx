@@ -1,0 +1,442 @@
+---
+title: Fact schemas
+description: Declare the facts your policy reads, catch mistyped fact paths and operand types before deployment, and check request facts before binding.
+---
+
+A policy reads facts by path, and Core accepts any well-formed path. A typo such as
+`resource.stauts` is a valid policy: no request has that fact, so the comparison is unknown and an
+allow that needs it never matches. A **fact schema** declares which facts exist and what JSON types
+they hold. The optional `@rolebook/core/authoring` entry point checks a policy, or the facts of one
+request, against that schema.
+
+`@rolebook/core` never imports this entry point. If you do not use it, nothing changes.
+
+## What these checks prove, and what they do not
+
+- Validation checks **shape only**: that a fact is present and has a declared type. It cannot prove
+  that a fact is fresh or where it came from. Load facts from your own authoritative, tenant-scoped
+  records, exactly as before.
+- A passing result is **never a grant**. Nothing in `@rolebook/core/authoring` makes a request more
+  permitted.
+- Core's decision does not change. `check`, `enforce`, and `explain` decide exactly as they would
+  without a schema. A policy that `definePolicy()` accepts stays accepted by Core, even when the
+  authoring checks reject it.
+
+Use the checks to stop a bad policy at deployment and to notice a broken fact loader. Do not use
+them to decide who may do what.
+
+## Declare a fact schema
+
+```ts group=facts
+import { defineFactSchema } from "@rolebook/core/authoring";
+
+const projectFacts = defineFactSchema({
+  format: "rolebook-fact-schema",
+  version: 1,
+  id: "projects",
+  facts: {
+    "subject.department": { types: ["string"], required: true },
+    "subject.suspended": { types: ["boolean"] },
+    "resource.ownerId": { types: ["string"], required: true },
+    "resource.status": { types: ["string"] },
+    "resource.tags": { types: [{ array: "string" }] },
+    "resource.priority": { types: ["number", "null"] },
+    "context.ipCountry": { types: ["string", "null"] },
+  },
+});
+```
+
+The schema is plain data, so it can live in a JSON file next to the policy. Each key is a
+[fact path](/docs/conditions-and-fields#facts), and each declaration has:
+
+- `types`: one to six of `"string"`, `"number"`, `"integer"`, `"iso-date"`, `"boolean"`, `"null"`,
+  `"object"`, one array type such as `{ array: "string" }`, or `"json"` on its own for any value;
+- `required`: optional, `false` by default. It means the fact must be present. A required fact may
+  still be `null` when `"null"` is one of its types.
+
+`subject.type`, `subject.id`, `resource.type`, and `resource.id` are always known, required strings.
+Do not declare them.
+
+A path with dots means nested properties: `resource.metadata.visibility` is the `visibility`
+property of `resource.metadata`. When you declare both, the parent must allow `"object"` or
+`"json"`, because nothing else can be traversed. Arrays are never traversed, even when their
+elements are objects. A parent may be optional while a child is required: when the parent is
+missing, the child is reported missing.
+
+`defineFactSchema()` copies, checks, and freezes the schema, and throws a `FactSchemaError` when it
+is malformed. Its `diagnostics` point at each bad declaration, for example `/facts/subject.id` for
+a redeclared identity. The other functions accept only a schema that `defineFactSchema()` returned.
+A schema that went through `JSON.stringify` must be defined again.
+
+## Integer and date facts
+
+`"integer"` and `"iso-date"` refine `"number"` and `"string"`. Core still compares a number or a
+string; the refinement narrows what the schema accepts and what the analysis expects.
+
+- `"integer"` matches a number for which `Number.isSafeInteger` is true.
+- `"iso-date"` matches a string `YYYY-MM-DD` that is a real Gregorian date with a year from `0001`
+  to `9999`: `2024-02-29` matches, `2023-02-29` and `2024-2-29` do not. Every such date has the same
+  width, so Core's string ordering operators order them chronologically.
+
+A refinement cannot be declared with the type it refines: `["integer", "number"]` and
+`["iso-date", "string"]` are malformed. `["integer", "null"]`, `["iso-date", "null"]`, and
+`[{ array: "integer" }, "null"]` are fine.
+
+The analysis keeps Core's runtime rules for errors and adds warnings for values outside a
+refinement:
+
+| Comparison | Result |
+| --- | --- |
+| An `integer` fact against a number literal that is not a safe integer, with `equals`, `notEquals`, `oneOf`, `noneOf`, or an ordering operator | `POSSIBLY_UNSUPPORTED_OPERANDS` |
+| An `iso-date` fact against a string literal that is not a valid date, with the same operators | `POSSIBLY_UNSUPPORTED_OPERANDS` |
+| `contains` or `containsAll` on `{ array: "integer" }` or `{ array: "iso-date" }` with such a literal | `POSSIBLY_UNSUPPORTED_OPERANDS` |
+| An `iso-date` fact ordered against an `iso-date` fact | No diagnostic |
+| An `iso-date` fact ordered against a plain `string` fact, either way round | `POSSIBLY_UNSUPPORTED_OPERANDS` |
+| An `integer` fact ordered against an `integer` or `number` fact | No diagnostic |
+| An `integer` fact ordered against an `iso-date` fact or any string literal | `INCOMPATIBLE_OPERANDS` |
+| `contains`, `startsWith`, or `endsWith` on a `string` or `iso-date` fact, with an `iso-date` fact reference as the operand | No diagnostic: an `iso-date` is never empty |
+| The same operators with a plain `string` fact reference as the operand | `POSSIBLY_UNSUPPORTED_OPERANDS`: the string may be empty |
+
+A literal Core rejects, such as a non-array `oneOf` operand, is still `INVALID_POLICY` first.
+
+## Facts for one resource type or action
+
+Some facts exist only for one resource type, or only for one action on it. Declare them under
+`resources`:
+
+```ts group=facts
+const invoiceFacts = defineFactSchema({
+  format: "rolebook-fact-schema",
+  version: 1,
+  id: "invoices",
+  facts: { "subject.department": { types: ["string"], required: true } },
+  resources: {
+    invoice: {
+      facts: {
+        "resource.amountCents": { types: ["integer"], required: true },
+        "resource.periodEnd": { types: ["iso-date"], required: true },
+      },
+      actions: {
+        approve: { "context.today": { types: ["iso-date"], required: true } },
+      },
+    },
+  },
+});
+```
+
+`resources` maps a resource type to `facts`, which apply to every action on that type, and
+`actions`, which map one concrete action to the facts only it uses. Either block may be left out,
+but not both, and neither may be empty. A rule for `invoice:approve` sees the global facts, the
+invoice facts, and the `approve` facts. A rule for `invoice:*` sees no action facts, because it
+applies to every action. A rule for another resource type sees only the global facts.
+
+A scoped declaration cannot redeclare a path from an enclosing layer, and the shorter path of a
+parent and child pair across layers must allow `"object"` or `"json"`, whichever layer it is in.
+The diagnostic points at the scoped declaration, such as
+`/resources/invoice/actions/approve/context.today`.
+
+Bounds: 128 resource types, 128 actions per type, 256 declarations per map, and 512 declarations in
+total.
+
+## Check a policy before you deploy it
+
+`compilePolicy()` defines the policy with `definePolicy()` and checks every condition against the
+schema. This draft has a mistyped path, and it applies `startsWith`, a string operator, to an array:
+
+```ts group=facts
+import { compilePolicy } from "@rolebook/core/authoring";
+
+const draft = compilePolicy(
+  {
+    resources: { project: { actions: ["read", "update"] } },
+    roles: {
+      editor: {
+        scope: "project",
+        rules: [
+          {
+            effect: "allow",
+            permission: "project:update",
+            where: {
+              all: [
+                { fact: "resource.ownerId", operator: "equals", value: { fact: "subject.id" } },
+                { fact: "resource.stauts", operator: "equals", value: "draft" },
+                { fact: "resource.tags", operator: "startsWith", value: "eng-" },
+              ],
+            },
+          },
+        ],
+      },
+    },
+  },
+  projectFacts,
+);
+// draft.ok === false, and there is no draft.policy.
+// draft.diagnostics, without their messages:
+// { severity: "error", code: "UNKNOWN_FACT", pointer: "/roles/editor/rules/0/where/all/1/fact" }
+// { severity: "error", code: "INCOMPATIBLE_OPERANDS", pointer: "/roles/editor/rules/0/where/all/2/operator" }
+```
+
+`definePolicy()` accepts this draft. Only the authoring check rejects it.
+
+With the path fixed and `contains` in place of `startsWith`, the policy compiles. A warning does not
+stop it:
+
+```ts group=facts
+import { createAuthorizer } from "@rolebook/core";
+
+const compiled = compilePolicy(
+  {
+    resources: { project: { actions: ["read", "update"] } },
+    roles: {
+      editor: {
+        scope: "project",
+        rules: [
+          {
+            effect: "allow",
+            permission: "project:update",
+            where: {
+              all: [
+                { fact: "resource.ownerId", operator: "equals", value: { fact: "subject.id" } },
+                { fact: "resource.status", operator: "equals", value: "draft" },
+                { fact: "resource.tags", operator: "contains", value: "eng" },
+              ],
+            },
+          },
+          {
+            effect: "allow",
+            permission: "project:read",
+            where: { fact: "resource.priority", operator: "greaterThan", value: 2 },
+          },
+        ],
+      },
+    },
+  },
+  projectFacts,
+);
+// compiled.ok === true
+// compiled.diagnostics, without their messages:
+// { severity: "warning", code: "POSSIBLY_UNSUPPORTED_OPERANDS", pointer: "/roles/editor/rules/1/where/operator" }
+
+if (!compiled.ok) throw new Error("The policy failed its authoring checks");
+const authorizer = createAuthorizer(compiled.policy);
+```
+
+`resource.priority` may be `null`, and `greaterThan` compares only numbers or strings, so some
+declared values cannot satisfy the comparison. That is a warning, not an error: at runtime such a
+comparison is unknown, and an allow does not match. `compiled.policy` is the object `definePolicy()`
+returns for the same input, with the same `canonicalPolicyJson()`. `analyzePolicy()` returns the
+same `ok`, `diagnostics`, and `truncated` without the policy.
+
+The analysis checks:
+
+- **Fact paths.** The left fact of every comparison and every fact-reference operand must be declared
+  or be a reserved identity, in the scope of the rule's permission. Every node is visited, including
+  branches that a runtime short circuit would skip.
+- **Operand types.** For each operator, it compares every declared type of the fact with every type
+  of the operand. When no pair can work, it reports `INCOMPATIBLE_OPERANDS`. When some pairs cannot
+  work, or a pair needs a value the schema cannot describe (a non-empty string, a non-empty array, a
+  non-negative integer), it warns with `POSSIBLY_UNSUPPORTED_OPERANDS`. `equals`, `notEquals`, and
+  `exists` accept any declared type. A literal operand is already checked by `definePolicy()`.
+- **Duplicate rules.** A direct rule whose canonical JSON equals an earlier rule of the same role is a
+  `DUPLICATE_RULE` warning. The duplicate stays in the compiled policy.
+
+This is compatibility analysis. It does not prove that a condition can be true, and it does not look
+for contradictions, shadowed rules, or unused rules.
+
+## Validate facts before you bind
+
+`validateFacts()` checks the subject, the trusted resource, and the context you are about to bind.
+It performs no authorization. Decide in your own code what a failure means, and decide it before
+binding:
+
+```ts group=facts
+import type { Subject, TrustedResource } from "@rolebook/core";
+import { type Diagnostic, validateFacts } from "@rolebook/core/authoring";
+
+type Outcome = "allowed" | "denied" | "unavailable";
+
+function updateProject(
+  subject: Subject,
+  project: TrustedResource,
+  context: { readonly ipCountry: string | null },
+  report: (diagnostics: readonly Diagnostic[]) => void,
+): Outcome {
+  const facts = validateFacts(projectFacts, { subject, resource: project, context });
+  if (!facts.ok) {
+    // This application treats malformed facts like a database outage. Answering "denied" is
+    // the other safe choice. Either way, the request is not bound or checked.
+    report(facts.diagnostics);
+    return "unavailable";
+  }
+  const decision = authorizer
+    .bind({
+      subject,
+      assignments: [
+        {
+          subject: { type: subject.type, id: subject.id },
+          role: "editor",
+          scope: { resource: project.ref, appliesTo: "self" },
+        },
+      ],
+      context,
+    })
+    .check({ permission: "project:update", resource: project });
+  return decision.allowed ? "allowed" : "denied";
+}
+```
+
+The assignment here is inline to keep the example short. Load assignments as you always do.
+
+Suppose a loader returns the priority as a string and drops the owner column:
+
+```ts group=facts
+import { trustedResource } from "@rolebook/core";
+
+const alice: Subject = { type: "user", id: "alice", attributes: { department: "eng" } };
+const broken = trustedResource({ type: "project", id: "p2" }, [], {
+  status: "draft",
+  priority: "high",
+});
+
+const outcome = updateProject(alice, broken, { ipCountry: "DE" }, (diagnostics) => {
+  for (const { severity, code, pointer } of diagnostics) console.log(severity, code, pointer);
+});
+// error MISSING_REQUIRED_FACT /resource/ownerId
+// error FACT_TYPE_MISMATCH /resource/priority
+// outcome === "unavailable"
+```
+
+Without the validation, Core would still fail closed: the owner comparison is unknown, so the allow
+does not match and the answer is `"denied"`. Validation does not make that answer safer. It tells
+you that the loader is broken, and lets you choose an answer that says so.
+
+With a scoped schema, pass the action you are about to check so its facts are validated too. This
+period lock compiles against `invoiceFacts`, then validates the invoice before it checks
+`invoice:approve`:
+
+```ts group=facts
+const invoicePolicy = compilePolicy(
+  {
+    resources: { invoice: { actions: ["read", "approve"] } },
+    roles: {
+      approver: {
+        scope: "invoice",
+        rules: [
+          {
+            effect: "allow",
+            permission: "invoice:approve",
+            where: {
+              fact: "context.today",
+              operator: "lessThanOrEqual",
+              value: { fact: "resource.periodEnd" },
+            },
+          },
+        ],
+      },
+    },
+  },
+  invoiceFacts,
+);
+// invoicePolicy.ok === true, with no diagnostics.
+if (!invoicePolicy.ok) throw new Error("The invoice policy failed its authoring checks");
+const invoiceAuthorizer = createAuthorizer(invoicePolicy.policy);
+
+function approveInvoice(subject: Subject, invoice: TrustedResource, today: string): Outcome {
+  const context = { today };
+  const facts = validateFacts(invoiceFacts, {
+    subject,
+    resource: invoice,
+    action: "approve",
+    context,
+  });
+  if (!facts.ok) return "unavailable";
+  const decision = invoiceAuthorizer
+    .bind({
+      subject,
+      assignments: [
+        {
+          subject: { type: subject.type, id: subject.id },
+          role: "approver",
+          scope: { resource: invoice.ref, appliesTo: "self" },
+        },
+      ],
+      context,
+    })
+    .check({ permission: "invoice:approve", resource: invoice });
+  return decision.allowed ? "allowed" : "denied";
+}
+```
+
+Both dates are `iso-date` facts in the scope of `invoice:approve`, so the analysis accepts ordering
+them, and validation makes sure each one is a real date before Core compares them. The same rule on
+`invoice:*` would be an `UNKNOWN_FACT` error, because `context.today` is declared only for
+`approve`. Validation without an `action` checks only the global and `invoice` facts. Pass the action from your own code, the same one
+you check, never from the request. An `action` that is not a concrete action name, such as `*`, is
+`INVALID_FACTS`.
+
+Pointers here are logical: `/resource/ownerId` names the fact `resource.ownerId`, which Core reads
+from the resource's `attributes`. They are not locations in your input. A structural problem, such
+as an `undefined` value anywhere in the facts, a malformed subject, or a value over Core's
+[limits](/docs/limits), is one `INVALID_FACTS` error at the empty pointer instead of per-fact
+diagnostics.
+
+## What the checks deliberately do not do
+
+- **An `object` or `json` fact does not declare its children.** Declaring `resource.metadata` as
+  `"object"` does not make `resource.metadata.visibility` known. Each path a policy references must
+  be declared itself.
+- **Undeclared properties are allowed at runtime.** `validateFacts()` checks declared paths and
+  ignores the rest, within Core's structural limits. It removes nothing.
+- **Missing optional facts are not warned about.** A policy may reference an optional fact, and a
+  request may omit it. Core already fails closed on a missing fact: an allow does not match, and a
+  conditional deny does.
+- **No rule is rewritten or removed.** Duplicates are reported and kept. Branches are never
+  simplified by type.
+- **A policy Core accepts stays accepted by Core.** The checks run only where you call them.
+- **No duplicate-key detection.** The functions take parsed objects. If your schema or policy comes
+  from JSON text, duplicate keys are your parser's concern.
+
+## Diagnostics
+
+Every result has the same shape: `ok`, a frozen list of `diagnostics`, and `truncated`.
+
+| Code | Severity | Reported by | Meaning |
+| --- | --- | --- | --- |
+| `INVALID_SCHEMA` | error | `defineFactSchema` (thrown), the others | A malformed schema or declaration, or a schema that did not come from `defineFactSchema`. |
+| `INVALID_POLICY` | error | `analyzePolicy`, `compilePolicy` | `definePolicy()` rejects the policy. The error's text is not included. |
+| `UNKNOWN_FACT` | error | `analyzePolicy`, `compilePolicy` | A fact path, or a fact-reference operand, is not declared. |
+| `INCOMPATIBLE_OPERANDS` | error | `analyzePolicy`, `compilePolicy` | No declared type pair can satisfy the operator. |
+| `POSSIBLY_UNSUPPORTED_OPERANDS` | warning | `analyzePolicy`, `compilePolicy` | Some declared type pairs may not satisfy the operator. |
+| `DUPLICATE_RULE` | warning | `analyzePolicy`, `compilePolicy` | A direct rule repeats an earlier rule of the same role. |
+| `INVALID_FACTS` | error | `validateFacts` | The facts are structurally invalid. |
+| `MISSING_REQUIRED_FACT` | error | `validateFacts` | A required fact does not resolve. |
+| `FACT_TYPE_MISMATCH` | error | `validateFacts` | A fact's value matches none of its declared types. |
+
+- `ok` is `false` when there is any error. Warnings never make it `false`.
+- An operation records at most 128 diagnostics. `truncated` is `true` when it had more to report.
+  Errors past the cap still count, so a truncated result with only warnings showing can still have
+  `ok: false`.
+- `pointer` is an RFC 6901 JSON Pointer, not a line and column. In a policy it follows the policy's
+  structure, such as `/roles/editor/rules/0/where/all/1/fact`. A comparison's type problem points at
+  its `/operator`, and a duplicate rule at the rule. A schema declaration error points at
+  `/facts/<path>`, `/resources/<type>/facts/<path>`, or `/resources/<type>/actions/<action>/<path>`,
+  with the whole path as one segment. A structural failure uses the empty pointer.
+- The order is deterministic: schema paths and role names sorted by UTF-16 code unit, rules and
+  conditions in declaration order.
+- `message` is a fixed sentence for each code. It never contains a path, a literal, or a value, so a
+  diagnostic does not leak a fact. The wording is not a contract and may change: key your handling on
+  `code`, `severity`, and `pointer`.
+
+Diagnostics name fact paths and role names. Treat them as authoring metadata, and decide yourself
+whether to show them to end users.
+
+## Editor diagnostics
+
+`toEditorDiagnostics(diagnostics)` returns a fresh frozen `{ pointer, severity, code, message }` for
+each diagnostic, in order, ready to hand to an editor integration. It reads no file and throws
+`TypeError("Invalid diagnostics")` for anything that is not a list of at most 128 well-formed
+diagnostics. The pointer is still a JSON Pointer: mapping it to a line in your source file is the
+editor's job.
+
+See the [`@rolebook/core/authoring` API reference](/docs/api/authoring) for every signature. A runnable
+version of this page is `examples/authoring.ts` in the repository: `bun examples/authoring.ts`.

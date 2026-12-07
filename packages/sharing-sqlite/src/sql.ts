@@ -1,0 +1,418 @@
+/**
+ * The deliberately small SQL boundary used by this package. Drivers adapt their query API here;
+ * the sharing package never imports a SQLite driver. Statements use anonymous `?` parameters, one
+ * statement per call, so bun:sqlite, better-sqlite3, node:sqlite, and libSQL all accept them.
+ */
+import {
+	type MutationDeadline,
+	remainingMutationBudget,
+	waitWithinMutationBudget,
+} from "@rolebook/sharing/internal/transaction-runtime";
+export type SqlValue = string | number | bigint | null | Uint8Array;
+export type SqlRow = Readonly<Record<string, unknown>>;
+
+export interface SqlResult<TRow extends SqlRow = SqlRow> {
+	readonly rows: readonly TRow[];
+	/**
+	 * The number of rows returned when the statement returns rows (a SELECT or `RETURNING`
+	 * clause), otherwise the driver's count of changed rows. Drivers disagree on whether that
+	 * count includes foreign-key cascades and trigger writes, so the adapter never decides on it:
+	 * every statement whose effect it checks has a `RETURNING` clause.
+	 */
+	readonly rowCount: number;
+}
+
+export interface SqliteTransactionOptions {
+	/**
+	 * `immediate` must issue `BEGIN IMMEDIATE`, taking the database write lock before the first
+	 * statement. Every sharing mutation requires it. `deferred` (`BEGIN` or `BEGIN DEFERRED`)
+	 * is used only for read snapshots.
+	 */
+	readonly behavior: "immediate" | "deferred";
+}
+
+export interface ParameterizedSqliteExecutor {
+	query<TRow extends SqlRow = SqlRow>(
+		sql: string,
+		values?: readonly SqlValue[],
+	): Promise<SqlResult<TRow>>;
+	/**
+	 * Run `operation` on one connection between `BEGIN IMMEDIATE`/`BEGIN DEFERRED` and `COMMIT`,
+	 * rolling back when it throws. Implementations must not let another caller's statements run on
+	 * that connection while the transaction is open, and must reject nested transactions.
+	 */
+	transaction<T>(
+		options: SqliteTransactionOptions,
+		operation: (transaction: ParameterizedSqliteExecutor) => Promise<T>,
+	): Promise<T>;
+}
+
+declare const immediateTransaction: unique symbol;
+
+/**
+ * A transaction acquired through `withImmediateTransaction`. The brand makes the lifecycle
+ * interface require the write transaction which owns the application's resource mutation; a
+ * standalone executor cannot accidentally be passed in.
+ */
+export type ImmediateSqliteTransaction = ParameterizedSqliteExecutor & {
+	readonly [immediateTransaction]: true;
+};
+
+interface TransactionState {
+	rollbackOnly?: { readonly error: unknown };
+}
+
+const transactionStates = new WeakMap<ParameterizedSqliteExecutor, TransactionState>();
+
+/**
+ * Unchecked compile-time assertion for drivers or ORMs that expose their own transaction type. It
+ * does not inspect the transaction or register rollback-only state. Call it only after the
+ * application has explicitly opened the transaction with `BEGIN IMMEDIATE`.
+ *
+ * Lifecycle `...InTransaction()` methods still require the transaction supplied by
+ * `adapter.withLifecycleTransaction()`, which registers its rollback-only state.
+ */
+export function asImmediateSqliteTransaction(
+	transaction: ParameterizedSqliteExecutor,
+): ImmediateSqliteTransaction {
+	return transaction as ImmediateSqliteTransaction;
+}
+
+/**
+ * Whether `transaction` was opened by `withImmediateRetry`, so rollback-only state can be recorded
+ * on it. A transaction the application opened itself and passed through
+ * `asImmediateSqliteTransaction()` has none.
+ */
+export function isImmediateTransactionRegistered(transaction: ImmediateSqliteTransaction): boolean {
+	return transactionStates.has(transaction);
+}
+
+/** Requires the safe wrapper when a module needs sticky rollback-only behavior. */
+export function assertImmediateTransactionRegistered(
+	transaction: ImmediateSqliteTransaction,
+): void {
+	if (!isImmediateTransactionRegistered(transaction)) {
+		throw new TypeError("Lifecycle mutations require withLifecycleTransaction");
+	}
+}
+
+/** Mark the current transaction so a swallowed lifecycle error still rolls back. */
+export function markImmediateTransactionRollbackOnly(
+	transaction: ImmediateSqliteTransaction,
+	error: unknown,
+): void {
+	const state = transactionStates.get(transaction);
+	if (!state) throw new TypeError("Expected a transaction created by withImmediateRetry");
+	state.rollbackOnly ??= { error };
+}
+
+export interface ImmediateRetryOptions {
+	/** Includes the first attempt. Defaults to ten attempts; at most 100. */
+	readonly attempts?: number;
+	/** Performs a positive backoff pause. Defaults to a timer; inject one for deterministic tests. */
+	readonly wait?: (milliseconds: number) => Promise<void>;
+	/**
+	 * Milliseconds to pause before retry `retry` (1 for the first retry), from 0 to 1000. Defaults
+	 * to capped exponential backoff with full jitter; return 0 to retry immediately.
+	 */
+	readonly backoffMs?: (retry: number) => number;
+}
+
+const DEFAULT_ATTEMPTS = 10;
+const MAX_ATTEMPTS = 100;
+const RETRY_BACKOFF_BASE_MS = 5;
+const RETRY_BACKOFF_CAP_MS = 100;
+const MAX_RETRY_BACKOFF_MS = 1_000;
+
+/**
+ * A whole number of milliseconds drawn uniformly from zero to 5 ms doubled per retry, capped at
+ * 100 ms. Writers that found the database locked together would otherwise retry together and
+ * collide again; randomizing the whole interval spreads them out.
+ */
+function jitteredRetryBackoffMs(retry: number): number {
+	const ceiling = Math.min(RETRY_BACKOFF_CAP_MS, RETRY_BACKOFF_BASE_MS * 2 ** (retry - 1));
+	return Math.floor(Math.random() * (ceiling + 1));
+}
+
+const SQLITE_BUSY = 5;
+const SQLITE_LOCKED_SHAREDCACHE = 262;
+const RETRYABLE_CODE = /^SQLITE_(BUSY(_[A-Z]+)?|LOCKED_SHAREDCACHE)$/;
+
+function retryableResultCode(value: unknown): boolean {
+	return (
+		typeof value === "number" &&
+		Number.isInteger(value) &&
+		((value & 0xff) === SQLITE_BUSY || value === SQLITE_LOCKED_SHAREDCACHE)
+	);
+}
+
+/** Whether one error object (not its causes) carries a busy result code. */
+function busyErrorShape(error: object): boolean {
+	const { code, errcode, rawCode, extendedCode } = error as {
+		readonly code?: unknown;
+		readonly errcode?: unknown;
+		readonly rawCode?: unknown;
+		readonly extendedCode?: unknown;
+	};
+	if (typeof code === "string" && RETRYABLE_CODE.test(code)) return true;
+	if (typeof extendedCode === "string" && RETRYABLE_CODE.test(extendedCode)) return true;
+	return (
+		retryableResultCode(errcode) ||
+		retryableResultCode(rawCode) ||
+		retryableResultCode(extendedCode)
+	);
+}
+
+/** How many `cause` links past the thrown error are inspected for a driver error. */
+const MAX_CAUSE_DEPTH = 8;
+
+/**
+ * Whether a driver error means another connection holds the write lock (`SQLITE_BUSY` and its
+ * extended codes) or a shared-cache table lock (`SQLITE_LOCKED_SHAREDCACHE`). Safe to retry only
+ * when the operation is idempotent. A plain `SQLITE_LOCKED` is not retried: outside shared cache it
+ * reports a conflict within one connection (for example dropping a table a pending statement
+ * reads), which waiting cannot resolve. Recognizes bun:sqlite, better-sqlite3, and libSQL (`code:
+ * "SQLITE_BUSY"`), node:sqlite (`code: "ERR_SQLITE_ERROR"` with numeric `errcode`), and numeric
+ * `rawCode`/`extendedCode` result codes. An executor built on an ORM may wrap the driver error as
+ * `cause`, so the `cause` chain is walked too: at most `MAX_CAUSE_DEPTH` links, and never twice
+ * through one object, so a cyclic chain ends like any other.
+ */
+export function isRetryableBusyError(error: unknown): boolean {
+	const seen = new Set<object>();
+	let current: unknown = error;
+	for (let depth = 0; depth <= MAX_CAUSE_DEPTH; depth += 1) {
+		if (!current || typeof current !== "object" || seen.has(current)) return false;
+		seen.add(current);
+		if ("code" in current && current.code === "COMMIT_OUTCOME_UNKNOWN") return false;
+		if (busyErrorShape(current)) return true;
+		current = (current as { readonly cause?: unknown }).cause;
+	}
+	return false;
+}
+
+function retrySettings(options: ImmediateRetryOptions) {
+	const attempts = options.attempts ?? DEFAULT_ATTEMPTS;
+	const backoffMs = options.backoffMs ?? jitteredRetryBackoffMs;
+	const wait = options.wait ?? defaultWait;
+	if (!Number.isInteger(attempts) || attempts < 1 || attempts > MAX_ATTEMPTS) {
+		throw new RangeError(
+			`SQLite busy retry attempts must be an integer between 1 and ${MAX_ATTEMPTS}`,
+		);
+	}
+	if (typeof backoffMs !== "function") {
+		throw new TypeError("SQLite busy retry backoffMs must be a function");
+	}
+	if (typeof wait !== "function") throw new TypeError("SQLite busy retry wait must be a function");
+	return { attempts, backoffMs, wait };
+}
+
+// Each alternative consumes a fixed shape (one whitespace character, one ';', one line comment, one
+// block comment with no lazy body), so the repetition matches in linear time. A nested quantifier
+// such as (?:\s+)* backtracks exponentially on leading whitespace.
+const LEADING_TRIVIA = String.raw`^(?:\s|;|--[^\n]*(?:\n|$)|\/\*(?:[^*]|\*(?!\/))*\*\/)*`;
+
+/**
+ * Whether the first keyword SQLite would prepare is one of `keywords`. Leading whitespace,
+ * comments, and empty statements (`;`) are skipped, since SQLite skips them too before preparing
+ * the next statement.
+ */
+export function leadingKeywordPattern(keywords: readonly string[]): RegExp {
+	return new RegExp(`${LEADING_TRIVIA}(?:${keywords.join("|")})\\b`, "i");
+}
+
+export const TRANSACTION_CONTROL_KEYWORDS = [
+	"BEGIN",
+	"COMMIT",
+	"END",
+	"ROLLBACK",
+	"SAVEPOINT",
+	"RELEASE",
+] as const;
+
+/**
+ * A statement that would begin, end, or nest a transaction. A transaction handed to a callback must
+ * not run one: a callback that caught a lifecycle conflict could otherwise `COMMIT` the partial
+ * state that rollback-only marking exists to discard.
+ */
+const TRANSACTION_CONTROL = leadingKeywordPattern(TRANSACTION_CONTROL_KEYWORDS);
+
+export function assertNotTransactionControl(sql: string): void {
+	if (TRANSACTION_CONTROL.test(sql)) {
+		throw new Error(
+			"Transaction-control statements cannot run inside a managed SQLite transaction",
+		);
+	}
+}
+
+/**
+ * The first statement of every transaction a shipped executor opens. It reads a `main` table, so
+ * its first step opens the read snapshot (a deferred transaction otherwise takes it at the first
+ * application statement) and checks the connection's cached schema against that snapshot,
+ * reloading it when another connection changed it. Every later statement in the transaction is
+ * then prepared against the schema it runs on. Drivers that name a statement's columns before its
+ * first step (libSQL's client; node:sqlite's column count) would otherwise label the first
+ * statement after another connection's `ALTER TABLE` with the columns of the old schema.
+ */
+export const SCHEMA_SNAPSHOT_SQL = "SELECT 1 FROM main.sqlite_schema LIMIT 1";
+
+/**
+ * A fresh forwarding identity for one attempt's transaction that refuses transaction-control
+ * statements. Drivers may reuse one executor object for concurrent transactions, so per-attempt
+ * identities also keep rollback-only state from leaking between them.
+ */
+function guardedTransaction(
+	transaction: ParameterizedSqliteExecutor,
+	assertOpen?: () => void,
+): ParameterizedSqliteExecutor {
+	return Object.freeze({
+		// Async, so a refused statement rejects like any other query instead of throwing in place.
+		query: async (sql: string, values?: readonly SqlValue[]) => {
+			assertOpen?.();
+			assertNotTransactionControl(sql);
+			return transaction.query(sql, values);
+		},
+		async transaction<T>(
+			options: SqliteTransactionOptions,
+			run: (tx: ParameterizedSqliteExecutor) => Promise<T>,
+		) {
+			assertOpen?.();
+			return transaction.transaction(options, run);
+		},
+	}) as ParameterizedSqliteExecutor;
+}
+
+/**
+ * Runs `attempt` in a fresh transaction per attempt and retries the whole unit of work when the
+ * database is busy.
+ */
+async function retryTransactions<T>(
+	executor: ParameterizedSqliteExecutor,
+	behavior: SqliteTransactionOptions["behavior"],
+	attempt: (transaction: ParameterizedSqliteExecutor) => Promise<T>,
+	options: ImmediateRetryOptions,
+): Promise<T> {
+	return retryBusy(
+		() =>
+			executor.transaction({ behavior }, (transaction) => attempt(guardedTransaction(transaction))),
+		options,
+	);
+}
+
+/**
+ * Runs `run` again while it fails with a retryable busy error, under the validated retry policy
+ * (attempts, backoff, wait) every SQLite retry uses. Internal: the transaction helpers and the
+ * protected writer's worker-executor attempts.
+ */
+export async function retryBusy<T>(
+	run: () => Promise<T>,
+	options: ImmediateRetryOptions,
+	deadline?: MutationDeadline,
+): Promise<T> {
+	const { attempts, backoffMs, wait } = retrySettings(options);
+	for (let attemptIndex = 0; attemptIndex < attempts; attemptIndex += 1) {
+		// A bounded caller never starts an attempt once its budget is spent.
+		remainingMutationBudget(deadline);
+		try {
+			return await run();
+		} catch (error) {
+			if (!isRetryableBusyError(error) || attemptIndex === attempts - 1) throw error;
+			const delay = backoffMs(attemptIndex + 1);
+			if (!Number.isFinite(delay) || delay < 0 || delay > MAX_RETRY_BACKOFF_MS) {
+				throw new RangeError(
+					`SQLite busy retry backoffMs must return between 0 and ${MAX_RETRY_BACKOFF_MS} milliseconds`,
+					{ cause: error },
+				);
+			}
+			if (deadline) await waitWithinMutationBudget(deadline, delay, wait);
+			else if (delay > 0) await wait(delay);
+		}
+	}
+	throw new Error("Unreachable SQLite busy retry state");
+}
+
+/** Read snapshots: a retried `BEGIN DEFERRED` transaction. It carries no rollback-only state. */
+export function withDeferredRetry<T>(
+	executor: ParameterizedSqliteExecutor,
+	operation: (transaction: ParameterizedSqliteExecutor) => Promise<T>,
+	options: ImmediateRetryOptions = {},
+): Promise<T> {
+	return retryTransactions(executor, "deferred", operation, options);
+}
+
+/** Runs `operation` on an already guarded transaction with rollback-only state registered on it. */
+async function withRollbackOnlyState<T>(
+	transaction: ParameterizedSqliteExecutor,
+	operation: (transaction: ImmediateSqliteTransaction) => Promise<T>,
+): Promise<T> {
+	const state: TransactionState = {};
+	const scoped = guardedTransaction(transaction, () => {
+		if (!transactionStates.has(scoped)) throw new Error("Transaction is closed");
+	});
+	transactionStates.set(scoped, state);
+	try {
+		const result = await operation(asImmediateSqliteTransaction(scoped));
+		if (state.rollbackOnly !== undefined) throw state.rollbackOnly.error;
+		return result;
+	} finally {
+		transactionStates.delete(scoped);
+	}
+}
+
+/**
+ * Runs a unit of work in `BEGIN IMMEDIATE`, retrying `SQLITE_BUSY`. All adapter mutations include
+ * idempotency records, so a retry cannot duplicate a committed mutation.
+ */
+export function withImmediateRetry<T>(
+	executor: ParameterizedSqliteExecutor,
+	operation: (transaction: ImmediateSqliteTransaction) => Promise<T>,
+	options: ImmediateRetryOptions = {},
+): Promise<T> {
+	return withImmediateRetryWithin(executor, operation, options, undefined);
+}
+
+/**
+ * Internal: `withImmediateRetry` whose attempts and pauses spend `deadline`, a mutation budget; it
+ * never starts an attempt or a pause the budget cannot cover.
+ */
+export function withImmediateRetryWithin<T>(
+	executor: ParameterizedSqliteExecutor,
+	operation: (transaction: ImmediateSqliteTransaction) => Promise<T>,
+	options: ImmediateRetryOptions,
+	deadline: MutationDeadline | undefined,
+): Promise<T> {
+	return retryBusy(
+		() =>
+			executor.transaction({ behavior: "immediate" }, (tx) => withRollbackOnlyState(tx, operation)),
+		options,
+		deadline,
+	);
+}
+
+/**
+ * One attempt of `withImmediateRetry` on a `BEGIN IMMEDIATE` transaction the caller already
+ * opened: the same guarded identity and rollback-only state, without opening or retrying anything.
+ * Internal: the protected-write path uses it inside the worker executor's protected transaction.
+ */
+export function runImmediateAttempt<T>(
+	transaction: ParameterizedSqliteExecutor,
+	operation: (transaction: ImmediateSqliteTransaction) => Promise<T>,
+): Promise<T> {
+	return withRollbackOnlyState(transaction, operation);
+}
+
+/**
+ * Runs caller-owned application and sharing work in one retried `BEGIN IMMEDIATE` transaction.
+ * Lifecycle methods accept only the transaction handed to this callback; work performed after the
+ * callback commits is deliberately outside their atomicity guarantee.
+ */
+export function withImmediateTransaction<T>(
+	executor: ParameterizedSqliteExecutor,
+	operation: (transaction: ImmediateSqliteTransaction) => Promise<T>,
+	options: ImmediateRetryOptions = {},
+): Promise<T> {
+	return withImmediateRetry(executor, operation, options);
+}
+
+function defaultWait(milliseconds: number): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}

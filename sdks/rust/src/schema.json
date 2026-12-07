@@ -1,0 +1,2120 @@
+{
+	"GrantSelector": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["grantId", "representedSubject", "audience"],
+		"properties": {
+			"grantId": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 128
+			},
+			"representedSubject": {
+				"$ref": "#/components/schemas/Ref"
+			},
+			"audience": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 128
+			}
+		}
+	},
+	"GrantFields": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["resourceWide"],
+		"properties": {
+			"resourceWide": {
+				"type": "boolean"
+			},
+			"exact": {
+				"type": "array",
+				"minItems": 0,
+				"maxItems": 64,
+				"items": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 512
+				}
+			}
+		}
+	},
+	"GrantOperation": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["profile", "permission", "fields"],
+		"properties": {
+			"profile": {
+				"type": "string",
+				"enum": [
+					"check",
+					"protected.update",
+					"managed.update",
+					"managed.updates",
+					"managed.delete",
+					"managed.move"
+				]
+			},
+			"permission": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 129
+			},
+			"fields": {
+				"$ref": "#/components/schemas/GrantFields"
+			}
+		}
+	},
+	"GrantAnchor": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["resource", "incarnationId", "appliesTo"],
+		"properties": {
+			"resource": {
+				"$ref": "#/components/schemas/Ref"
+			},
+			"incarnationId": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 128
+			},
+			"appliesTo": {
+				"type": "string",
+				"enum": ["self", "descendants"]
+			}
+		}
+	},
+	"GrantBounds": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["operations", "modes", "anchors", "notBefore", "expiresAt"],
+		"properties": {
+			"operations": {
+				"type": "array",
+				"minItems": 1,
+				"maxItems": 32,
+				"items": {
+					"$ref": "#/components/schemas/GrantOperation"
+				}
+			},
+			"modes": {
+				"type": "array",
+				"minItems": 1,
+				"maxItems": 2,
+				"items": {
+					"type": "string",
+					"enum": ["check", "write"]
+				}
+			},
+			"anchors": {
+				"type": "array",
+				"minItems": 1,
+				"maxItems": 16,
+				"items": {
+					"$ref": "#/components/schemas/GrantAnchor"
+				}
+			},
+			"notBefore": {
+				"type": "integer",
+				"minimum": 0,
+				"maximum": 9007199254740991
+			},
+			"expiresAt": {
+				"type": "integer",
+				"minimum": 0,
+				"maximum": 9007199254740991
+			}
+		}
+	},
+	"GrantChainEntry": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["id", "incarnation", "revision", "expiresAt"],
+		"properties": {
+			"id": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 128
+			},
+			"incarnation": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 128
+			},
+			"revision": {
+				"type": "integer",
+				"minimum": 1,
+				"maximum": 9007199254740991
+			},
+			"expiresAt": {
+				"type": "integer",
+				"minimum": 0,
+				"maximum": 9007199254740991
+			}
+		}
+	},
+	"GrantWitness": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["schema", "chain", "chainExpiresAt"],
+		"properties": {
+			"schema": {
+				"type": "string",
+				"enum": ["rolebook/delegation-witness/v1"]
+			},
+			"chain": {
+				"type": "array",
+				"minItems": 1,
+				"maxItems": 2,
+				"items": {
+					"$ref": "#/components/schemas/GrantChainEntry"
+				}
+			},
+			"chainExpiresAt": {
+				"type": "integer",
+				"minimum": 0,
+				"maximum": 9007199254740991
+			}
+		}
+	},
+	"GrantSummary": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": [
+			"id",
+			"representedSubject",
+			"issuer",
+			"delegate",
+			"revision",
+			"expiresAt",
+			"status"
+		],
+		"properties": {
+			"id": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 128
+			},
+			"representedSubject": {
+				"$ref": "#/components/schemas/Ref"
+			},
+			"issuer": {
+				"$ref": "#/components/schemas/Ref"
+			},
+			"delegate": {
+				"$ref": "#/components/schemas/Ref"
+			},
+			"revision": {
+				"type": "integer",
+				"minimum": 1,
+				"maximum": 9007199254740991
+			},
+			"expiresAt": {
+				"type": "integer",
+				"minimum": 0,
+				"maximum": 9007199254740991
+			},
+			"status": {
+				"type": "string",
+				"enum": ["active", "scheduled", "expired", "revoked"]
+			}
+		}
+	},
+	"DelegatedCheckRequest": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["dispatch", "permission", "resource"],
+		"properties": {
+			"dispatch": {
+				"$ref": "#/components/schemas/GrantSelector"
+			},
+			"permission": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 129
+			},
+			"resource": {
+				"$ref": "#/components/schemas/Ref"
+			},
+			"field": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 512
+			}
+		}
+	},
+	"DelegatedIssueRootRequest": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["delegate", "audience", "bounds", "maxOnwardHops", "idempotencyKey"],
+		"properties": {
+			"delegate": {
+				"$ref": "#/components/schemas/Ref"
+			},
+			"audience": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 128
+			},
+			"bounds": {
+				"$ref": "#/components/schemas/GrantBounds"
+			},
+			"maxOnwardHops": {
+				"type": "integer",
+				"minimum": 0,
+				"maximum": 1
+			},
+			"idempotencyKey": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 128
+			}
+		}
+	},
+	"DelegatedIssueChildRequest": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["parentGrantId", "delegate", "bounds", "idempotencyKey"],
+		"properties": {
+			"parentGrantId": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 128
+			},
+			"delegate": {
+				"$ref": "#/components/schemas/Ref"
+			},
+			"bounds": {
+				"$ref": "#/components/schemas/GrantBounds"
+			},
+			"idempotencyKey": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 128
+			}
+		}
+	},
+	"DelegatedNarrowRequest": {
+		"type": "object",
+		"minProperties": 3,
+		"additionalProperties": false,
+		"required": ["grantId", "expectedRevision"],
+		"properties": {
+			"grantId": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 128
+			},
+			"expectedRevision": {
+				"type": "integer",
+				"minimum": 1,
+				"maximum": 9007199254740991
+			},
+			"bounds": {
+				"$ref": "#/components/schemas/GrantBounds"
+			},
+			"maxOnwardHops": {
+				"type": "integer",
+				"minimum": 0,
+				"maximum": 1
+			}
+		}
+	},
+	"DelegatedRevokeRequest": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["grantId"],
+		"properties": {
+			"grantId": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 128
+			}
+		}
+	},
+	"DelegatedListGrantsRequest": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["role", "limit"],
+		"properties": {
+			"role": {
+				"type": "string",
+				"enum": ["representedSubject", "issuer"]
+			},
+			"includeRevoked": {
+				"type": "boolean"
+			},
+			"includeExpired": {
+				"type": "boolean"
+			},
+			"limit": {
+				"type": "integer",
+				"minimum": 1,
+				"maximum": 200
+			},
+			"cursor": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 512
+			}
+		}
+	},
+	"DelegatedResolveOutcomeRequest": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["attemptHandle", "intent"],
+		"properties": {
+			"attemptHandle": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 22000
+			},
+			"intent": {}
+		}
+	},
+	"DelegatedAllowed": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["code"],
+		"properties": {
+			"code": {
+				"type": "string",
+				"enum": ["ALLOWED"]
+			},
+			"witness": {
+				"$ref": "#/components/schemas/GrantWitness"
+			}
+		}
+	},
+	"DelegatedDenied": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["code"],
+		"properties": {
+			"code": {
+				"type": "string",
+				"enum": ["REFUSED", "UNAVAILABLE"]
+			}
+		}
+	},
+	"GrantApplied": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["ok", "code", "grantId"],
+		"properties": {
+			"ok": {
+				"type": "boolean",
+				"const": true
+			},
+			"code": {
+				"type": "string",
+				"enum": ["APPLIED", "ALREADY_APPLIED"]
+			},
+			"grantId": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 128
+			}
+		}
+	},
+	"GrantRejected": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["ok", "code"],
+		"properties": {
+			"ok": {
+				"type": "boolean",
+				"const": false
+			},
+			"code": {
+				"type": "string",
+				"enum": ["REFUSED", "UNAVAILABLE", "INVALID_REQUEST", "CONFLICT"]
+			}
+		}
+	},
+	"GrantPage": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["ok", "grants"],
+		"properties": {
+			"ok": {
+				"type": "boolean",
+				"const": true
+			},
+			"grants": {
+				"type": "array",
+				"minItems": 0,
+				"maxItems": 200,
+				"items": {
+					"$ref": "#/components/schemas/GrantSummary"
+				}
+			},
+			"nextCursor": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 512
+			}
+		}
+	},
+	"AttemptReceipt": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["status", "receipt"],
+		"properties": {
+			"status": {
+				"type": "string",
+				"enum": ["receipt"]
+			},
+			"receipt": {}
+		}
+	},
+	"AttemptOutcome": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["status"],
+		"properties": {
+			"status": {
+				"type": "string",
+				"enum": ["void", "conflict", "unknown", "unavailable"]
+			}
+		}
+	},
+	"DelegatedCheckResult": {
+		"oneOf": [
+			{
+				"$ref": "#/components/schemas/DelegatedAllowed"
+			},
+			{
+				"$ref": "#/components/schemas/DelegatedDenied"
+			}
+		]
+	},
+	"GrantWriteResult": {
+		"oneOf": [
+			{
+				"$ref": "#/components/schemas/GrantApplied"
+			},
+			{
+				"$ref": "#/components/schemas/GrantRejected"
+			}
+		]
+	},
+	"GrantListResult": {
+		"oneOf": [
+			{
+				"$ref": "#/components/schemas/GrantPage"
+			},
+			{
+				"$ref": "#/components/schemas/GrantRejected"
+			}
+		]
+	},
+	"AttemptResult": {
+		"oneOf": [
+			{
+				"$ref": "#/components/schemas/AttemptReceipt"
+			},
+			{
+				"$ref": "#/components/schemas/AttemptOutcome"
+			}
+		]
+	},
+	"Ref": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["type", "id"],
+		"properties": {
+			"type": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 128
+			},
+			"id": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 128
+			}
+		}
+	},
+	"DateTime": {
+		"type": "string",
+		"format": "date-time",
+		"description": "RFC 3339 from Date.prototype.toISOString(), e.g. 2025-01-01T00:00:00.000Z"
+	},
+	"IdempotencyKey": {
+		"type": "string",
+		"minLength": 1,
+		"maxLength": 128,
+		"description": "One key per user intent, reused when retrying that intent."
+	},
+	"InvitationRecipient": {
+		"oneOf": [
+			{
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["type", "subject"],
+				"properties": {
+					"type": {
+						"type": "string",
+						"const": "subject"
+					},
+					"subject": {
+						"$ref": "#/components/schemas/Ref"
+					}
+				}
+			},
+			{
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["type", "email"],
+				"properties": {
+					"type": {
+						"type": "string",
+						"const": "email"
+					},
+					"email": {
+						"type": "string",
+						"minLength": 1,
+						"maxLength": 320
+					}
+				}
+			}
+		]
+	},
+	"GrantRoleCommand": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["kind", "resource", "subject", "role", "idempotencyKey"],
+		"properties": {
+			"kind": {
+				"type": "string",
+				"const": "grantRole"
+			},
+			"resource": {
+				"$ref": "#/components/schemas/Ref"
+			},
+			"subject": {
+				"$ref": "#/components/schemas/Ref"
+			},
+			"role": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 128
+			},
+			"idempotencyKey": {
+				"$ref": "#/components/schemas/IdempotencyKey"
+			},
+			"expiresAt": {
+				"$ref": "#/components/schemas/DateTime"
+			}
+		}
+	},
+	"ChangeRoleCommand": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["kind", "resource", "subject", "role", "idempotencyKey"],
+		"properties": {
+			"kind": {
+				"type": "string",
+				"const": "changeRole"
+			},
+			"resource": {
+				"$ref": "#/components/schemas/Ref"
+			},
+			"subject": {
+				"$ref": "#/components/schemas/Ref"
+			},
+			"role": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 128
+			},
+			"idempotencyKey": {
+				"$ref": "#/components/schemas/IdempotencyKey"
+			},
+			"expiresAt": {
+				"description": "absent keeps, null clears",
+				"oneOf": [
+					{
+						"$ref": "#/components/schemas/DateTime"
+					},
+					{
+						"type": "null"
+					}
+				]
+			}
+		}
+	},
+	"RevokeMemberCommand": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["kind", "resource", "subject", "idempotencyKey"],
+		"properties": {
+			"kind": {
+				"type": "string",
+				"const": "revokeMember"
+			},
+			"resource": {
+				"$ref": "#/components/schemas/Ref"
+			},
+			"subject": {
+				"$ref": "#/components/schemas/Ref"
+			},
+			"idempotencyKey": {
+				"$ref": "#/components/schemas/IdempotencyKey"
+			}
+		}
+	},
+	"TransferOwnershipCommand": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["kind", "resource", "to", "idempotencyKey"],
+		"properties": {
+			"kind": {
+				"type": "string",
+				"const": "transferOwnership"
+			},
+			"resource": {
+				"$ref": "#/components/schemas/Ref"
+			},
+			"to": {
+				"$ref": "#/components/schemas/Ref"
+			},
+			"idempotencyKey": {
+				"$ref": "#/components/schemas/IdempotencyKey"
+			},
+			"formerOwnerRole": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 128
+			}
+		}
+	},
+	"IssueInvitationCommand": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["kind", "resource", "recipient", "role", "expiresAt", "idempotencyKey"],
+		"properties": {
+			"kind": {
+				"type": "string",
+				"const": "issueInvitation"
+			},
+			"resource": {
+				"$ref": "#/components/schemas/Ref"
+			},
+			"recipient": {
+				"$ref": "#/components/schemas/InvitationRecipient"
+			},
+			"role": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 128
+			},
+			"expiresAt": {
+				"$ref": "#/components/schemas/DateTime"
+			},
+			"idempotencyKey": {
+				"$ref": "#/components/schemas/IdempotencyKey"
+			},
+			"membershipExpiresAt": {
+				"$ref": "#/components/schemas/DateTime"
+			}
+		}
+	},
+	"AcceptInvitationCommand": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["kind", "resource", "token", "idempotencyKey"],
+		"properties": {
+			"kind": {
+				"type": "string",
+				"const": "acceptInvitation"
+			},
+			"resource": {
+				"$ref": "#/components/schemas/Ref"
+			},
+			"token": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 512
+			},
+			"idempotencyKey": {
+				"$ref": "#/components/schemas/IdempotencyKey"
+			}
+		}
+	},
+	"RevokeInvitationCommand": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["kind", "resource", "invitationId", "idempotencyKey"],
+		"properties": {
+			"kind": {
+				"type": "string",
+				"const": "revokeInvitation"
+			},
+			"resource": {
+				"$ref": "#/components/schemas/Ref"
+			},
+			"invitationId": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 128
+			},
+			"idempotencyKey": {
+				"$ref": "#/components/schemas/IdempotencyKey"
+			}
+		}
+	},
+	"Command": {
+		"oneOf": [
+			{
+				"$ref": "#/components/schemas/GrantRoleCommand"
+			},
+			{
+				"$ref": "#/components/schemas/ChangeRoleCommand"
+			},
+			{
+				"$ref": "#/components/schemas/RevokeMemberCommand"
+			},
+			{
+				"$ref": "#/components/schemas/TransferOwnershipCommand"
+			},
+			{
+				"$ref": "#/components/schemas/IssueInvitationCommand"
+			},
+			{
+				"$ref": "#/components/schemas/AcceptInvitationCommand"
+			},
+			{
+				"$ref": "#/components/schemas/RevokeInvitationCommand"
+			}
+		],
+		"discriminator": {
+			"propertyName": "kind"
+		}
+	},
+	"AuthorizeRequest": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["resource", "action"],
+		"properties": {
+			"resource": {
+				"$ref": "#/components/schemas/Ref"
+			},
+			"action": {
+				"type": "string"
+			}
+		}
+	},
+	"ResourceRequest": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["resource"],
+		"properties": {
+			"resource": {
+				"$ref": "#/components/schemas/Ref"
+			}
+		}
+	},
+	"ListAccessibleRequest": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["type", "action", "limit"],
+		"properties": {
+			"type": {
+				"type": "string"
+			},
+			"action": {
+				"type": "string"
+			},
+			"limit": {
+				"type": "integer",
+				"minimum": 1,
+				"maximum": 100
+			},
+			"cursor": {
+				"type": "string"
+			}
+		}
+	},
+	"AuditHistoryRequest": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["resource", "limit"],
+		"properties": {
+			"resource": {
+				"$ref": "#/components/schemas/Ref"
+			},
+			"limit": {
+				"type": "integer",
+				"minimum": 1,
+				"maximum": 100
+			},
+			"cursor": {
+				"type": "string"
+			}
+		}
+	},
+	"ExecuteRequest": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["command"],
+		"properties": {
+			"command": {
+				"$ref": "#/components/schemas/Command"
+			}
+		}
+	},
+	"ExecuteIfUnchangedRequest": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["command", "expectedSharingRevision"],
+		"description": "The command applies only while the resource's sharing revision is expectedSharingRevision, checked in the same commit as the write; otherwise the result is SHARING_REVISION_CHANGED and nothing changes. A retry whose idempotency key already committed answers ALREADY_APPLIED. A server without this operation, or whose sharing runtime does not declare conditionalExecution, answers 404 UNKNOWN_OPERATION and applies nothing.",
+		"properties": {
+			"command": {
+				"$ref": "#/components/schemas/Command"
+			},
+			"expectedSharingRevision": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 128,
+				"description": "The sharingRevision the caller last read, from describeAccess or permissions."
+			}
+		}
+	},
+	"ExplainRequest": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["resource", "action"],
+		"properties": {
+			"resource": {
+				"$ref": "#/components/schemas/Ref"
+			},
+			"action": {
+				"type": "string"
+			},
+			"subject": {
+				"$ref": "#/components/schemas/Ref"
+			},
+			"field": {
+				"type": "string"
+			}
+		}
+	},
+	"Denied": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["ok", "code"],
+		"properties": {
+			"ok": {
+				"type": "boolean",
+				"const": false
+			},
+			"code": {
+				"type": "string",
+				"const": "NOT_FOUND_OR_DENIED"
+			}
+		}
+	},
+	"AuthorizeResult": {
+		"oneOf": [
+			{
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["allowed", "code"],
+				"properties": {
+					"allowed": {
+						"type": "boolean",
+						"const": true
+					},
+					"code": {
+						"type": "string",
+						"const": "ALLOWED"
+					}
+				}
+			},
+			{
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["allowed", "code"],
+				"properties": {
+					"allowed": {
+						"type": "boolean",
+						"const": false
+					},
+					"code": {
+						"type": "string",
+						"enum": ["NOT_FOUND_OR_DENIED", "FORBIDDEN"]
+					}
+				}
+			}
+		]
+	},
+	"PermissionsResult": {
+		"oneOf": [
+			{
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["ok", "code", "permissions"],
+				"properties": {
+					"ok": {
+						"type": "boolean",
+						"const": true
+					},
+					"code": {
+						"type": "string",
+						"const": "EVALUATED"
+					},
+					"permissions": {
+						"type": "object",
+						"additionalProperties": false,
+						"required": ["resource", "sharingRevision", "allowed", "decisions"],
+						"properties": {
+							"resource": {
+								"$ref": "#/components/schemas/Ref"
+							},
+							"sharingRevision": {
+								"type": "string"
+							},
+							"allowed": {
+								"type": "object",
+								"additionalProperties": {
+									"type": "boolean"
+								}
+							},
+							"decisions": {
+								"type": "object",
+								"additionalProperties": {
+									"type": "object",
+									"additionalProperties": false,
+									"required": ["allowed"],
+									"properties": {
+										"allowed": {
+											"type": "boolean"
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			},
+			{
+				"$ref": "#/components/schemas/Denied"
+			}
+		]
+	},
+	"Ownership": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["subject", "createdAt", "createdBy"],
+		"properties": {
+			"subject": {
+				"$ref": "#/components/schemas/Ref"
+			},
+			"createdAt": {
+				"$ref": "#/components/schemas/DateTime"
+			},
+			"createdBy": {
+				"$ref": "#/components/schemas/Ref"
+			}
+		}
+	},
+	"AccessMember": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["subject", "role", "createdAt", "createdBy"],
+		"properties": {
+			"subject": {
+				"$ref": "#/components/schemas/Ref"
+			},
+			"role": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 128
+			},
+			"createdAt": {
+				"$ref": "#/components/schemas/DateTime"
+			},
+			"createdBy": {
+				"$ref": "#/components/schemas/Ref"
+			},
+			"expiresAt": {
+				"$ref": "#/components/schemas/DateTime"
+			}
+		}
+	},
+	"PendingInvitation": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["id", "recipient", "role", "expiresAt", "createdAt", "createdBy"],
+		"properties": {
+			"id": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 128
+			},
+			"recipient": {
+				"$ref": "#/components/schemas/InvitationRecipient"
+			},
+			"role": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 128
+			},
+			"expiresAt": {
+				"$ref": "#/components/schemas/DateTime"
+			},
+			"membershipExpiresAt": {
+				"$ref": "#/components/schemas/DateTime"
+			},
+			"createdAt": {
+				"$ref": "#/components/schemas/DateTime"
+			},
+			"createdBy": {
+				"$ref": "#/components/schemas/Ref"
+			}
+		}
+	},
+	"DescribeAccessResult": {
+		"oneOf": [
+			{
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["ok", "code", "access"],
+				"properties": {
+					"ok": {
+						"type": "boolean",
+						"const": true
+					},
+					"code": {
+						"type": "string",
+						"const": "DESCRIBED"
+					},
+					"access": {
+						"type": "object",
+						"additionalProperties": false,
+						"required": ["resource", "sharingRevision", "owner", "members"],
+						"properties": {
+							"resource": {
+								"$ref": "#/components/schemas/Ref"
+							},
+							"sharingRevision": {
+								"type": "string"
+							},
+							"owner": {
+								"$ref": "#/components/schemas/Ownership"
+							},
+							"members": {
+								"type": "array",
+								"items": {
+									"$ref": "#/components/schemas/AccessMember"
+								}
+							},
+							"invitations": {
+								"type": "array",
+								"items": {
+									"$ref": "#/components/schemas/PendingInvitation"
+								}
+							}
+						}
+					}
+				}
+			},
+			{
+				"$ref": "#/components/schemas/Denied"
+			}
+		]
+	},
+	"DescribeInheritedAccessResult": {
+		"oneOf": [
+			{
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["ok", "code", "access"],
+				"properties": {
+					"ok": {
+						"type": "boolean",
+						"const": true
+					},
+					"code": {
+						"type": "string",
+						"const": "DESCRIBED"
+					},
+					"access": {
+						"type": "object",
+						"additionalProperties": false,
+						"required": ["direct", "inherited"],
+						"properties": {
+							"direct": {
+								"type": "object",
+								"additionalProperties": false,
+								"required": ["resource", "sharingRevision", "owner", "members"],
+								"properties": {
+									"resource": {
+										"$ref": "#/components/schemas/Ref"
+									},
+									"sharingRevision": {
+										"type": "string"
+									},
+									"owner": {
+										"$ref": "#/components/schemas/Ownership"
+									},
+									"members": {
+										"type": "array",
+										"items": {
+											"$ref": "#/components/schemas/AccessMember"
+										}
+									},
+									"invitations": {
+										"type": "array",
+										"items": {
+											"$ref": "#/components/schemas/PendingInvitation"
+										}
+									}
+								}
+							},
+							"inherited": {
+								"type": "array",
+								"maxItems": 4096,
+								"items": {
+									"type": "object",
+									"additionalProperties": false,
+									"required": ["from", "depth", "subject", "role"],
+									"properties": {
+										"from": {
+											"$ref": "#/components/schemas/Ref"
+										},
+										"depth": {
+											"type": "integer",
+											"minimum": 1,
+											"maximum": 16
+										},
+										"subject": {
+											"$ref": "#/components/schemas/Ref"
+										},
+										"role": {
+											"type": "string",
+											"minLength": 1,
+											"maxLength": 128
+										},
+										"roleUnavailable": {
+											"type": "boolean",
+											"const": true
+										},
+										"expiresAt": {
+											"$ref": "#/components/schemas/DateTime"
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			},
+			{
+				"$ref": "#/components/schemas/Denied"
+			}
+		]
+	},
+	"ListAccessibleResult": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["resources", "exhausted"],
+		"properties": {
+			"resources": {
+				"type": "array",
+				"items": {
+					"type": "object",
+					"additionalProperties": false,
+					"required": ["resource"],
+					"properties": {
+						"resource": {
+							"$ref": "#/components/schemas/Ref"
+						}
+					}
+				}
+			},
+			"nextCursor": {
+				"type": "string"
+			},
+			"exhausted": {
+				"type": "boolean"
+			}
+		}
+	},
+	"AuditEvent": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["id", "tenantId", "resourceType", "resourceId", "actor", "action", "occurredAt"],
+		"properties": {
+			"id": {
+				"type": "string"
+			},
+			"tenantId": {
+				"type": "string"
+			},
+			"resourceType": {
+				"type": "string"
+			},
+			"resourceId": {
+				"type": "string"
+			},
+			"actor": {
+				"$ref": "#/components/schemas/Ref"
+			},
+			"action": {
+				"type": "string",
+				"enum": [
+					"member.granted",
+					"member.role_changed",
+					"member.revoked",
+					"ownership.transferred",
+					"invitation.issued",
+					"invitation.consumed",
+					"invitation.revoked",
+					"resource.initialized",
+					"resource.deleted",
+					"resource.moved"
+				]
+			},
+			"subject": {
+				"$ref": "#/components/schemas/Ref"
+			},
+			"invitationId": {
+				"type": "string"
+			},
+			"fromTenantId": {
+				"type": "string"
+			},
+			"toTenantId": {
+				"type": "string"
+			},
+			"occurredAt": {
+				"$ref": "#/components/schemas/DateTime"
+			}
+		}
+	},
+	"AuditHistoryResult": {
+		"oneOf": [
+			{
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["ok", "code", "page"],
+				"properties": {
+					"ok": {
+						"type": "boolean",
+						"const": true
+					},
+					"code": {
+						"type": "string",
+						"const": "LISTED"
+					},
+					"page": {
+						"type": "object",
+						"additionalProperties": false,
+						"required": ["resource", "events", "exhausted"],
+						"properties": {
+							"resource": {
+								"$ref": "#/components/schemas/Ref"
+							},
+							"events": {
+								"type": "array",
+								"items": {
+									"$ref": "#/components/schemas/AuditEvent"
+								}
+							},
+							"nextCursor": {
+								"type": "string"
+							},
+							"exhausted": {
+								"type": "boolean"
+							}
+						}
+					}
+				}
+			},
+			{
+				"$ref": "#/components/schemas/Denied"
+			}
+		]
+	},
+	"ExecuteResult": {
+		"oneOf": [
+			{
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["ok", "code", "sharingRevision"],
+				"properties": {
+					"ok": {
+						"type": "boolean",
+						"const": true
+					},
+					"code": {
+						"type": "string",
+						"const": "APPLIED"
+					},
+					"sharingRevision": {
+						"type": "string"
+					},
+					"invitation": {
+						"type": "object",
+						"additionalProperties": false,
+						"required": ["id", "token"],
+						"properties": {
+							"id": {
+								"type": "string"
+							},
+							"token": {
+								"type": "string"
+							}
+						}
+					}
+				}
+			},
+			{
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["ok", "code", "sharingRevision"],
+				"properties": {
+					"ok": {
+						"type": "boolean",
+						"const": true
+					},
+					"code": {
+						"type": "string",
+						"const": "ALREADY_APPLIED"
+					},
+					"sharingRevision": {
+						"type": "string"
+					}
+				}
+			},
+			{
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["ok", "code"],
+				"properties": {
+					"ok": {
+						"type": "boolean",
+						"const": false
+					},
+					"code": {
+						"type": "string",
+						"enum": [
+							"NOT_FOUND_OR_DENIED",
+							"FORBIDDEN",
+							"NOT_TENANT_MEMBER",
+							"ROLE_NOT_ALLOWED",
+							"SELF_PROMOTION",
+							"OWNER_TRANSFER_REQUIRED",
+							"GROUP_CANNOT_OWN",
+							"MEMBER_ALREADY_EXISTS",
+							"INVITATION_EXPIRED",
+							"INVITATION_RECIPIENT_INVALID",
+							"INVITATION_UNAVAILABLE",
+							"INVITATION_RECIPIENT_MISMATCH",
+							"MEMBERSHIP_EXPIRY_INVALID",
+							"CONFLICT",
+							"SHARING_REVISION_CHANGED",
+							"POLICY_GENERATION_CHANGED",
+							"TENANT_ROLES_CHANGED",
+							"POLICY_UNAVAILABLE",
+							"GOVERNANCE_REQUIRED",
+							"HIERARCHY_UNAVAILABLE",
+							"DELEGATION_UNAVAILABLE",
+							"INHERITED_SCOPE_UNSUPPORTED"
+						]
+					}
+				}
+			}
+		]
+	},
+	"ExplainResult": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["ok", "code", "explanation"],
+		"properties": {
+			"ok": {
+				"type": "boolean",
+				"const": true
+			},
+			"code": {
+				"type": "string",
+				"const": "EXPLAINED"
+			},
+			"explanation": {
+				"$ref": "#/components/schemas/InspectionEnvelope"
+			}
+		}
+	},
+	"InspectionEnvelope": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": [
+			"schema",
+			"version",
+			"inspectionId",
+			"mode",
+			"evaluatedAt",
+			"resource",
+			"target",
+			"action",
+			"sharingRevision",
+			"policyDigest",
+			"redactionVersion",
+			"capture",
+			"decision"
+		],
+		"properties": {
+			"schema": {
+				"type": "string",
+				"const": "rolebook-inspection"
+			},
+			"version": {
+				"type": "integer",
+				"const": 1
+			},
+			"inspectionId": {
+				"type": "string",
+				"minLength": 32,
+				"maxLength": 32
+			},
+			"mode": {
+				"type": "string",
+				"const": "current-state"
+			},
+			"evaluatedAt": {
+				"type": "integer",
+				"minimum": 0,
+				"maximum": 9007199254740991
+			},
+			"resource": {
+				"$ref": "#/components/schemas/Ref"
+			},
+			"target": {
+				"$ref": "#/components/schemas/Ref"
+			},
+			"action": {
+				"type": "string"
+			},
+			"field": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 512
+			},
+			"sharingRevision": {
+				"type": "string"
+			},
+			"policyVersion": {
+				"type": "string"
+			},
+			"policyDigest": {
+				"type": "string",
+				"minLength": 64,
+				"maxLength": 64
+			},
+			"redactionVersion": {
+				"type": "integer",
+				"const": 1
+			},
+			"capture": {
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["consistency"],
+				"properties": {
+					"consistency": {
+						"type": "string",
+						"const": "captured-inputs"
+					}
+				}
+			},
+			"decision": {
+				"$ref": "#/components/schemas/InspectionDecision"
+			}
+		}
+	},
+	"InspectionDecision": {
+		"oneOf": [
+			{
+				"type": "object",
+				"additionalProperties": false,
+				"required": [
+					"allowed",
+					"code",
+					"permission",
+					"matched",
+					"trace",
+					"traceTruncated",
+					"conditionTraceTruncated"
+				],
+				"properties": {
+					"allowed": {
+						"type": "boolean",
+						"const": true
+					},
+					"code": {
+						"type": "string",
+						"const": "ALLOWED"
+					},
+					"permission": {
+						"type": "string"
+					},
+					"matched": {
+						"type": "object",
+						"additionalProperties": false,
+						"required": ["effect", "role", "permission"],
+						"properties": {
+							"effect": {
+								"type": "string",
+								"const": "allow"
+							},
+							"role": {
+								"type": "string"
+							},
+							"permission": {
+								"type": "string"
+							},
+							"via": {
+								"$ref": "#/components/schemas/Ref"
+							}
+						}
+					},
+					"trace": {
+						"type": "array",
+						"items": {
+							"$ref": "#/components/schemas/InspectionTraceEntry"
+						}
+					},
+					"traceTruncated": {
+						"type": "boolean"
+					},
+					"conditionTraceTruncated": {
+						"type": "boolean"
+					}
+				}
+			},
+			{
+				"type": "object",
+				"additionalProperties": false,
+				"required": [
+					"allowed",
+					"code",
+					"permission",
+					"matched",
+					"trace",
+					"traceTruncated",
+					"conditionTraceTruncated"
+				],
+				"properties": {
+					"allowed": {
+						"type": "boolean",
+						"const": false
+					},
+					"code": {
+						"type": "string",
+						"const": "EXPLICIT_DENY"
+					},
+					"permission": {
+						"type": "string"
+					},
+					"matched": {
+						"type": "object",
+						"additionalProperties": false,
+						"required": ["effect", "role", "permission"],
+						"properties": {
+							"effect": {
+								"type": "string",
+								"const": "deny"
+							},
+							"role": {
+								"type": "string"
+							},
+							"permission": {
+								"type": "string"
+							},
+							"via": {
+								"$ref": "#/components/schemas/Ref"
+							}
+						}
+					},
+					"trace": {
+						"type": "array",
+						"items": {
+							"$ref": "#/components/schemas/InspectionTraceEntry"
+						}
+					},
+					"traceTruncated": {
+						"type": "boolean"
+					},
+					"conditionTraceTruncated": {
+						"type": "boolean"
+					}
+				}
+			},
+			{
+				"type": "object",
+				"additionalProperties": false,
+				"required": [
+					"allowed",
+					"code",
+					"permission",
+					"trace",
+					"traceTruncated",
+					"conditionTraceTruncated"
+				],
+				"properties": {
+					"allowed": {
+						"type": "boolean",
+						"const": false
+					},
+					"code": {
+						"type": "string",
+						"const": "NOT_GRANTED"
+					},
+					"permission": {
+						"type": "string"
+					},
+					"trace": {
+						"type": "array",
+						"items": {
+							"$ref": "#/components/schemas/InspectionTraceEntry"
+						}
+					},
+					"traceTruncated": {
+						"type": "boolean"
+					},
+					"conditionTraceTruncated": {
+						"type": "boolean"
+					}
+				}
+			}
+		]
+	},
+	"InspectionTraceEntry": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["outcome", "effect", "role", "permission", "details"],
+		"properties": {
+			"outcome": {
+				"type": "string",
+				"enum": ["matched", "not_matched"]
+			},
+			"effect": {
+				"type": "string",
+				"enum": ["allow", "deny"]
+			},
+			"role": {
+				"type": "string"
+			},
+			"permission": {
+				"type": "string"
+			},
+			"via": {
+				"$ref": "#/components/schemas/Ref"
+			},
+			"details": {
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["ruleId", "reasonCode", "condition"],
+				"properties": {
+					"ruleId": {
+						"type": "string"
+					},
+					"reasonCode": {
+						"type": "string",
+						"enum": [
+							"PERMISSION_MISMATCH",
+							"FIELD_MISMATCH",
+							"CONDITION_FALSE",
+							"CONDITION_UNKNOWN_ALLOW",
+							"CONDITION_UNKNOWN_DENY",
+							"MATCHED"
+						]
+					},
+					"condition": {
+						"$ref": "#/components/schemas/InspectionRuleCondition"
+					}
+				}
+			}
+		}
+	},
+	"InspectionRuleCondition": {
+		"oneOf": [
+			{
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["status"],
+				"properties": {
+					"status": {
+						"type": "string",
+						"const": "absent"
+					}
+				}
+			},
+			{
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["status", "reasonCode"],
+				"properties": {
+					"status": {
+						"type": "string",
+						"const": "not_evaluated"
+					},
+					"reasonCode": {
+						"type": "string",
+						"enum": ["PERMISSION_MISMATCH", "FIELD_MISMATCH"]
+					}
+				}
+			},
+			{
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["status", "result", "truncated"],
+				"properties": {
+					"status": {
+						"type": "string",
+						"const": "evaluated"
+					},
+					"result": {
+						"$ref": "#/components/schemas/InspectionConditionResult"
+					},
+					"tree": {
+						"$ref": "#/components/schemas/InspectionConditionNode"
+					},
+					"truncated": {
+						"type": "boolean"
+					}
+				}
+			}
+		]
+	},
+	"InspectionConditionResult": {
+		"oneOf": [
+			{
+				"type": "boolean"
+			},
+			{
+				"type": "string",
+				"const": "unknown"
+			}
+		]
+	},
+	"InspectionConditionNode": {
+		"oneOf": [
+			{
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["kind", "path", "operator", "fact", "result", "reasonCode"],
+				"properties": {
+					"kind": {
+						"type": "string",
+						"const": "leaf"
+					},
+					"path": {
+						"type": "string"
+					},
+					"operator": {
+						"type": "string",
+						"enum": [
+							"equals",
+							"notEquals",
+							"oneOf",
+							"noneOf",
+							"contains",
+							"containsAll",
+							"sizeEquals",
+							"startsWith",
+							"endsWith",
+							"lessThan",
+							"lessThanOrEqual",
+							"greaterThan",
+							"greaterThanOrEqual",
+							"exists"
+						]
+					},
+					"fact": {
+						"type": "string"
+					},
+					"operandFact": {
+						"type": "string"
+					},
+					"operandEvaluated": {
+						"type": "boolean"
+					},
+					"result": {
+						"$ref": "#/components/schemas/InspectionConditionResult"
+					},
+					"reasonCode": {
+						"type": "string",
+						"enum": [
+							"SATISFIED",
+							"UNSATISFIED",
+							"MISSING_FACT",
+							"MISSING_OPERAND_FACT",
+							"UNSUPPORTED_OPERANDS"
+						]
+					}
+				}
+			},
+			{
+				"type": "object",
+				"additionalProperties": false,
+				"required": [
+					"kind",
+					"path",
+					"operator",
+					"result",
+					"children",
+					"skippedChildren",
+					"childrenTruncated"
+				],
+				"properties": {
+					"kind": {
+						"type": "string",
+						"const": "logical"
+					},
+					"path": {
+						"type": "string"
+					},
+					"operator": {
+						"type": "string",
+						"enum": ["all", "any", "none", "not"]
+					},
+					"result": {
+						"$ref": "#/components/schemas/InspectionConditionResult"
+					},
+					"children": {
+						"type": "array",
+						"items": {
+							"$ref": "#/components/schemas/InspectionConditionNode"
+						}
+					},
+					"skippedChildren": {
+						"type": "integer",
+						"minimum": 0,
+						"maximum": 9007199254740991
+					},
+					"childrenTruncated": {
+						"type": "boolean"
+					}
+				}
+			}
+		]
+	},
+	"Error": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["error"],
+		"properties": {
+			"error": {
+				"oneOf": [
+					{
+						"type": "object",
+						"additionalProperties": false,
+						"required": ["code", "message"],
+						"properties": {
+							"code": {
+								"type": "string",
+								"enum": [
+									"INVALID_REQUEST",
+									"INVALID_CURSOR",
+									"INVALID_LIMIT",
+									"UNKNOWN_RESOURCE_TYPE",
+									"UNKNOWN_ACTION",
+									"TOO_MANY_ASSIGNMENTS",
+									"UNAUTHENTICATED",
+									"CSRF",
+									"UNKNOWN_OPERATION",
+									"METHOD_NOT_ALLOWED",
+									"PAYLOAD_TOO_LARGE",
+									"UNSUPPORTED_MEDIA_TYPE",
+									"POLICY_UNAVAILABLE",
+									"AUDIT_UNAVAILABLE",
+									"INTERNAL"
+								]
+							},
+							"message": {
+								"type": "string"
+							},
+							"issues": {
+								"type": "array",
+								"items": {
+									"type": "object",
+									"additionalProperties": false,
+									"required": ["path", "message"],
+									"properties": {
+										"path": {
+											"type": "string"
+										},
+										"message": {
+											"type": "string"
+										}
+									}
+								}
+							}
+						}
+					},
+					{
+						"type": "object",
+						"additionalProperties": false,
+						"required": ["code", "message", "reason"],
+						"properties": {
+							"code": {
+								"type": "string",
+								"const": "ACCESS_LISTING_UNAVAILABLE"
+							},
+							"message": {
+								"type": "string"
+							},
+							"reason": {
+								"type": "string",
+								"enum": [
+									"capability_missing",
+									"identity_evidence_missing",
+									"policy_evidence_missing",
+									"unrepresentable_identity",
+									"expiry_crossed",
+									"session_expired",
+									"snapshot_unavailable",
+									"changed"
+								]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"additionalProperties": false,
+						"required": ["code", "message", "reason"],
+						"properties": {
+							"code": {
+								"type": "string",
+								"const": "HIERARCHY_UNAVAILABLE"
+							},
+							"message": {
+								"type": "string"
+							},
+							"reason": {
+								"type": "string",
+								"enum": [
+									"not_enrolled",
+									"enrolled",
+									"building",
+									"quarantined",
+									"epoch_mismatch",
+									"lifecycle_mismatch",
+									"protocol_floor",
+									"corrupt",
+									"barrier_missing",
+									"profile_unbound",
+									"profile_mismatch",
+									"budget_exhausted",
+									"policy_incompatible",
+									"unsupported_isolation",
+									"serialization_conflict",
+									"policy_identity_unresolved",
+									"policy_profile_mismatch",
+									"identity_unavailable",
+									"graph_quarantined",
+									"graph_corrupt",
+									"principal_cap",
+									"registry_unavailable",
+									"lineage_invalid",
+									"budget"
+								]
+							}
+						}
+					}
+				]
+			}
+		}
+	},
+	"ExplainInvalidRequest": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["error"],
+		"properties": {
+			"error": {
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["code", "message"],
+				"properties": {
+					"code": {
+						"type": "string",
+						"const": "INVALID_REQUEST"
+					},
+					"message": {
+						"type": "string",
+						"const": "Invalid request"
+					}
+				}
+			}
+		}
+	},
+	"ExplainNotFoundOrDenied": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["error"],
+		"properties": {
+			"error": {
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["code", "message"],
+				"properties": {
+					"code": {
+						"type": "string",
+						"const": "NOT_FOUND_OR_DENIED"
+					},
+					"message": {
+						"type": "string",
+						"const": "Not found or denied"
+					}
+				}
+			}
+		}
+	},
+	"ExplainRateLimited": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["error"],
+		"properties": {
+			"error": {
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["code", "message"],
+				"properties": {
+					"code": {
+						"type": "string",
+						"const": "RATE_LIMITED"
+					},
+					"message": {
+						"type": "string",
+						"const": "Rate limited"
+					}
+				}
+			}
+		}
+	},
+	"ExplainUnavailable": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["error"],
+		"properties": {
+			"error": {
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["code", "message"],
+				"properties": {
+					"code": {
+						"type": "string",
+						"const": "INSPECTION_UNAVAILABLE"
+					},
+					"message": {
+						"type": "string",
+						"const": "Inspection unavailable"
+					}
+				}
+			}
+		}
+	}
+}

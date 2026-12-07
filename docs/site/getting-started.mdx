@@ -1,0 +1,163 @@
+---
+title: Quick start
+description: Define a policy, bind a subject, check a permission.
+---
+
+This page walks through one complete permission check in four short steps, after a one-line install:
+
+- Define a **policy** with three resource types (organization, workspace, project) and an editor role.
+- **Bind** the signed-in user and the roles your app loaded for them.
+- Pass the target project as a **trusted resource** (with its parent workspace and organization) and call `check()`.
+- Throw on denial with `enforce()`, or inspect which rules ran with `explain()`.
+
+## 0. Install
+
+You need `@rolebook/core` and nothing else: no database, no network, and no framework. Every snippet
+below is type-checked against the built package.
+
+<InstallNote>
+  `@rolebook/core` is not on npm yet. To run this page today, use a checkout of the repository: see [build from source](/docs/installation#build-from-source).
+</InstallNote>
+
+```sh
+npm install @rolebook/core
+```
+
+## 1. Define a policy
+
+Resources declare their concrete actions and at most one parent type. Roles live at a scope and hold
+allow and deny rules. Define the policy once, at module level, and reuse the returned object:
+`definePolicy()` validates it, freezes it, and caches its compiled form by object identity.
+
+```ts title="policy.ts" group=quickstart
+import { definePolicy } from "@rolebook/core";
+
+export const policy = definePolicy({
+  version: "4.0.0",
+  resources: {
+    organization: { actions: ["read"] },
+    workspace: { parent: "organization", actions: ["read", "update"] },
+    project: { parent: "workspace", actions: ["read", "update", "delete"] },
+  },
+  roles: {
+    workspace_editor: {
+      scope: "workspace",
+      rules: [
+        { effect: "allow", permission: "project:read" },
+        { effect: "allow", permission: "project:update" },
+      ],
+    },
+  },
+});
+```
+
+`definePolicy()` throws a `PolicyError` with a stable code for a malformed policy, so a bad policy fails
+at startup rather than on a request. Permission strings are typed: `"project:archive"` would not compile, because `project`
+does not declare `archive`.
+
+## 2. Bind the request
+
+Load the subject's scoped assignments for this request from your own authoritative store, and bind
+them together with the authenticated subject. The subject itself never carries roles.
+
+```ts group=quickstart
+import { createAuthorizer } from "@rolebook/core";
+
+const authorization = createAuthorizer(policy).bind({
+  subject: { type: "user", id: "user_123", attributes: { mfa: true } },
+  assignments: [
+    {
+      subject: { type: "user", id: "user_123" },
+      role: "workspace_editor",
+      scope: {
+        resource: { type: "workspace", id: "ws_456" },
+        appliesTo: "descendants",
+      },
+    },
+  ],
+  context: { requestId: "req_789" },
+});
+```
+
+`appliesTo: "descendants"` makes the assignment cover the workspace itself and everything below it.
+
+## 3. Check against a trusted resource
+
+Load the resource through your authoritative, tenant-scoped data path, then snapshot it with its
+complete ancestry, from the immediate parent to the root.
+
+```ts group=quickstart
+import { trustedResource } from "@rolebook/core";
+
+const project = trustedResource(
+  { type: "project", id: "project_1" },
+  [
+    { type: "workspace", id: "ws_456" },
+    { type: "organization", id: "org_1" },
+  ],
+  { ownerId: "user_123", status: "draft" },
+);
+
+const decision = authorization.check({ permission: "project:update", resource: project });
+// decision.allowed === true
+// decision.code === "ALLOWED"
+// decision.matched -> { effect: "allow", role: "workspace_editor", permission: "project:update" }
+```
+
+The assignment applies because `ws_456` is in the project's ancestry. Checking `project:delete`
+returns `{ allowed: false, code: "NOT_GRANTED" }`: no applicable rule allows it.
+
+<Callout title="Fail-closed by design">
+  `check()` never throws on malformed runtime input. Unknown roles, extra keys, missing required
+  ancestors, or values past the engine's size limits always return `allowed: false` with a stable
+  denial code, never an accidental allow.
+</Callout>
+
+## 4. Enforce or explain
+
+`enforce()` runs the same check and throws `AuthorizationError` on any denial, which suits handlers that
+should stop. `explain()` runs the same evaluation and adds a bounded trace of the rules it evaluated.
+
+```ts group=quickstart
+import { AuthorizationError } from "@rolebook/core";
+
+try {
+  authorization.enforce({ permission: "project:delete", resource: project });
+} catch (error) {
+  if (error instanceof AuthorizationError) console.log(error.decision.code); // "NOT_GRANTED"
+}
+
+const explanation = authorization.explain({ permission: "project:update", resource: project });
+for (const entry of explanation.trace) {
+  console.log(entry.outcome, entry.effect, entry.role, entry.permission);
+}
+```
+
+## Next
+
+<Cards>
+  <Card title="Choose how decisions run" href="/docs/choosing">
+    Pick what you need around this engine: Sharing, the HTTP API, the decision service, or offline snapshots.
+  </Card>
+  <Card title="Access models" href="/docs/access-models">
+    How RBAC, ABAC, ACLs, ReBAC, and field-level permissions map onto one policy.
+  </Card>
+  <Card title="Policies" href="/docs/policies">
+    Resources, actions, rules, wildcards, and the policy lifecycle.
+  </Card>
+  <Card title="Roles and scopes" href="/docs/roles-and-scopes">
+    Where a role lives, what it may target, and inheritance.
+  </Card>
+  <Card title="Multi-tenant setup" href="/docs/multi-tenant">
+    Loading assignments and resources per tenant, safely.
+  </Card>
+  <Card title="Framework guides" href="/docs/hono">
+    Guard Hono, Express 5, Fastify 5, and Next.js routes with a binding and resource per request.
+  </Card>
+  <Card title="Testing your integration" href="/docs/testing">
+    Policy tests as a table or as JSON, and the adapter contracts.
+  </Card>
+  <Card title="Access guardrails" href="/docs/guardrails">
+    Add organization-wide block, approval, and notify rules on top of core checks.
+  </Card>
+</Cards>

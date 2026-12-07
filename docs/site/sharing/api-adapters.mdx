@@ -1,0 +1,1388 @@
+---
+title: "Adapters, retention, and delivery API"
+description: "@rolebook/sharing exports for the storage adapter contract, adapter helpers, the in-memory adapter, identity, retention, access-change delivery, and ORM coexistence."
+---
+
+`import { ... } from "@rolebook/sharing"`. What a storage or identity adapter implements, and the
+retention, delivery, and ORM helpers built on it. Signatures are checked against the package's built
+declarations. The [API index](/docs/sharing/api) lists every page of the reference.
+
+## Storage adapter contract
+
+What a storage adapter implements and exchanges with the module. See [storage adapters](/docs/sharing/adapters#storage-adapters).
+
+### `SharingAdapter`
+
+```ts api="@rolebook/sharing"
+interface SharingAdapter {
+  runConsistentPage?<T>(input: ConsistentPageInput, operation: (page: ConsistentPage) => Promise<T>): Promise<T>;
+  readonly policyFence?: "enforced";
+  readonly governanceGate?: GovernanceDirectGate;
+  readonly governanceBinding?: GovernanceBinding;
+  readAccess(input: {
+    readonly tenantId: string;
+    readonly resourceId: string;
+    readonly requiredEligibleSubjects: readonly ResourceRef[];
+    readonly requestingPrincipals?: readonly ResourceRef[];
+    readonly hierarchy?: HierarchyReadRuntime;
+  }): Promise<SharingAccessSnapshot | undefined>;
+  readAccessBatch(input: {
+    readonly tenantId: string;
+    readonly resourceIds: readonly string[];
+    readonly requiredEligibleSubjects: readonly ResourceRef[];
+    readonly requestingPrincipals?: readonly ResourceRef[];
+    readonly hierarchy?: HierarchyReadRuntime;
+  }): Promise<readonly SharingAccessSnapshot[]>;
+  readInvitation(input: {
+    readonly tenantId: string;
+    readonly resourceId: string;
+    readonly invitationId: string;
+  }): Promise<SharingInvitation | undefined>;
+  listPendingInvitations(input: {
+    readonly bounded?: true;
+    readonly tenantId: string;
+    readonly resourceId: string;
+    readonly incarnationId?: string;
+  }): Promise<readonly SharingInvitation[] | undefined>;
+  listAuditEvents(input: {
+    readonly tenantId: string;
+    readonly resourceId: string;
+    readonly limit: number;
+    readonly cursor?: string;
+    readonly incarnationId?: string;
+  }): Promise<AuditEventPage | undefined>;
+  readMutationIdempotency(input: ReadMutationIdempotencyRequest): Promise<ReadMutationIdempotencyResult>;
+  lookupMutationIdempotency?(input: ReadMutationIdempotencyRequest): Promise<ReadMutationIdempotencyResult>;
+  countRoleUsage?(input: {
+    readonly tenantId: string;
+    readonly roles: readonly string[];
+  }): Promise<readonly RoleUsageCount[]>;
+  applyMutation(input: ApplyMutationRequest): Promise<ApplyMutationResult>;
+  listCandidates(input: {
+    readonly tenantId: string;
+    readonly principals: readonly ResourceRef[];
+    readonly includeAllTenantResources: boolean;
+    readonly resourceIds: readonly string[];
+    readonly memberRoles?: readonly string[];
+    readonly cursor?: string;
+    readonly limit: number;
+    readonly refuseFlat?: boolean;
+    readonly hierarchy?: HierarchyReadRuntime;
+  }): Promise<AccessibleCandidatePage>;
+  resourceDeleted(input: {
+    readonly tenantId: string;
+    readonly resourceId: string;
+    readonly actor: ResourceRef;
+    readonly idempotencyKey: string;
+    readonly occurredAt: Date;
+  }): Promise<"applied" | "already_applied" | "not_found" | "unsupported">;
+  resourceMoved(input: {
+    readonly fromTenantId: string;
+    readonly toTenantId: string;
+    readonly resourceId: string;
+    readonly actor: ResourceRef;
+    readonly idempotencyKey: string;
+    readonly occurredAt: Date;
+  }): Promise<"applied" | "already_applied" | "not_found" | "unsupported">;
+}
+```
+
+The storage contract for one resource type.
+
+`runConsistentPage` reads one [listing page](/docs/sharing/listing#what-one-page-guarantees) at one coherent
+point. It opens one snapshot, calls `operation` exactly once with a session whose candidate and hydration
+reads, principal, policy state, and `evaluatedAt` all belong to that snapshot, seals every live expiry the
+page depended on, and closes. It has a finite lifetime, its reads are sequential, and it never retries
+`operation`. Whatever it cannot establish throws `AccessListingUnavailableError` with a reason; it never
+returns a weaker page. The member is optional so that existing custom adapters still compile: an adapter
+without it makes `listAccessible()` and `listAccess()` answer `capability_missing`. Every first-party
+adapter implements it.
+
+`lookupMutationIdempotency` answers what `readMutationIdempotency` answers, as a pure read for
+[`lookupExecution`](/docs/sharing/api-setup#tenantsharing): it writes nothing (not even bookkeeping a writer would create
+for a tenant or resource with no rows yet), takes no write lock, and works on a read-only connection
+where the adapter supports one. A tenant whose hierarchy enrollment has started is refused with
+`HierarchyUnavailableError` (reason `enrolled`), never read flat. On PostgreSQL a tenant ID that cannot
+be a value of the tenant column answers `missing` without a transaction; any other tenant is probed
+first, so an enrolled tenant is refused whatever the resource ID, as on SQLite, and an alias spelling of
+an enrolled tenant (a non-canonical form of a uuid tenant ID) is refused with reason
+`profile_mismatch`, which `lookupExecution` throws on. `readMutationIdempotency` keeps the
+replay route: on SQLite and PostgreSQL it runs the writer barrier, which can create a tenant's
+barrier row. The member is optional; a tenant offers `lookupExecution` only when every resource
+adapter of its instance implements it. The memory, SQLite and PostgreSQL adapters do, and
+`sharingAdapterContract` fails for an adapter without it.
+
+### `RoleUsageCount`
+
+```ts api="@rolebook/sharing"
+interface RoleUsageCount {
+  readonly role: string;
+  readonly memberships: number;
+  readonly invitations: number;
+}
+```
+
+What `SharingAdapter.countRoleUsage()` answers per stored role: live memberships (unexpired at the
+sharing clock) and open invitations (neither consumed, revoked nor expired) in one tenant. Only
+direct rows on the type's own sharing tables are counted, never inherited decisions, so a tenant
+enrolled in a hierarchy is counted the same way as a flat one.
+
+### `ConsistentPageInput`
+
+```ts api="@rolebook/sharing"
+interface ConsistentPageInput {
+  readonly tenantId: string;
+  readonly subject: ResourceRef;
+  readonly identity: TenantIdentityAdapter;
+  readonly policyStore?: PolicyStore;
+}
+```
+
+What Rolebook asks an adapter to read one page for: the tenant, the actor whose principal the page resolves,
+the identity adapter the sharing instance was created with, and, on a versioned instance, the policy store
+whose state the page must read in its snapshot.
+
+### `ConsistentPage`
+
+```ts api="@rolebook/sharing"
+interface ConsistentPage {
+  readonly evaluatedAt: string;
+  readonly principal: TenantPrincipal;
+  readonly policyState?: PagePolicyState;
+  listCandidates: SharingAdapter["listCandidates"];
+  readAccessBatch: SharingAdapter["readAccessBatch"];
+}
+```
+
+One page session. Its reads are sequential and see one snapshot, and every method throws once the callback
+has settled or the session has closed, so never retain it. `evaluatedAt` is the ISO 8601 UTC millisecond
+instant every expiry comparison of the page uses. `principal` is the actor's complete principal at the
+snapshot, which may be ineligible. `policyState` is present exactly when the input named a policy store.
+
+`readAccessBatch` returns every requested resource, projected to `requestingPrincipals` (required here), with
+memberships live at `evaluatedAt`; a requested resource that is missing or corrupt makes the call throw. It is
+narrower than the adapter's own method on `requiredEligibleSubjects`: the session proves eligibility only for
+its own actor. Requiring that actor reads nothing when the snapshot found it ineligible, and requiring any
+other subject throws `AccessListingUnavailableError` with `identity_evidence_missing`.
+
+### `PagePolicyState`
+
+```ts api="@rolebook/sharing"
+interface PagePolicyState {
+  readonly pointer: ActivePolicyPointer;
+  readonly version: StoredPolicyVersion | undefined;
+  readonly tenantRoles: TenantCustomRoles;
+}
+```
+
+Versioned policy state as read inside a page's snapshot: the active pointer, the stored version it names,
+and the tenant's custom roles.
+
+### `SharingAccessSnapshot`
+
+```ts api="@rolebook/sharing"
+interface SharingAccessSnapshot {
+  readonly tenantId: string;
+  readonly resourceId: string;
+  readonly resource: TrustedResource;
+  readonly resourceVersion: string;
+  readonly sharingRevision: string;
+  readonly ownership: SharingOwnership;
+  readonly memberships: readonly SharingMembership[];
+  readonly incarnationId?: string;
+}
+```
+
+One resource's authoritative state: the trusted snapshot, resource version, sharing revision,
+ownership, memberships, and incarnation ID.
+
+### `SharingOwnership`
+
+```ts api="@rolebook/sharing"
+interface SharingOwnership {
+  readonly subject: ResourceRef;
+  readonly createdAt: Date;
+  readonly createdBy: ResourceRef;
+}
+```
+
+The owner and when and by whom ownership was recorded.
+
+### `SharingMembership`
+
+```ts api="@rolebook/sharing"
+interface SharingMembership {
+  readonly expiryRemainderMicros?: number;
+  readonly subject: ResourceRef;
+  readonly role: string;
+  readonly createdAt: Date;
+  readonly createdBy: ResourceRef;
+  readonly expiresAt?: Date;
+}
+```
+
+A membership records the subject, role, creation and optional expiry. Storage adapters with
+microsecond resolution can preserve the fraction after `expiresAt` in `expiryRemainderMicros`.
+
+### `SharingInvitation`
+
+```ts api="@rolebook/sharing"
+interface SharingInvitation {
+  readonly id: string;
+  readonly recipient: InvitationRecipient;
+  readonly role: string;
+  readonly tokenDigest: string;
+  readonly expiresAt: Date;
+  readonly createdAt: Date;
+  readonly createdBy: ResourceRef;
+  readonly consumedAt?: Date;
+  readonly consumedBy?: ResourceRef;
+  readonly revokedAt?: Date;
+  readonly revokedBy?: ResourceRef;
+  readonly membershipExpiresAt?: Date;
+}
+```
+
+A stored invitation: recipient, role, token digest, expiry, and its lifecycle timestamps.
+
+### `SharingAuditEvent`
+
+```ts api="@rolebook/sharing"
+interface SharingAuditEvent {
+  readonly source?: string;
+  readonly planDigest?: string;
+  readonly id: string;
+  readonly tenantId: string;
+  readonly resourceType: string;
+  readonly resourceId: string;
+  readonly actor: ResourceRef;
+  readonly action:
+    | "member.granted"
+    | "member.role_changed"
+    | "member.revoked"
+    | "ownership.transferred"
+    | "invitation.issued"
+    | "invitation.consumed"
+    | "invitation.revoked"
+    | "resource.initialized"
+    | "resource.deleted"
+    | "resource.moved";
+  readonly subject?: ResourceRef;
+  readonly invitationId?: string;
+  readonly fromTenantId?: string;
+  readonly toTenantId?: string;
+  readonly occurredAt: Date;
+  readonly idempotencyKey: string;
+  readonly lineageDirect?: string;
+  readonly lineageWitness?: string;
+}
+```
+
+One audit event, committed with the mutation it records. `lineageDirect` is the canonical JSON of every contributing direct group for an invitation issued or consumed under a nested-team profile. `lineageWitness` is the lineage witness encoding from that same subject fact. Flat events, and historical rows written before those fields existed, omit both.
+
+### `AdapterMutation`
+
+```ts api="@rolebook/sharing"
+type AdapterMutation =
+  | {
+      readonly kind: "grantRole";
+      readonly subject: ResourceRef;
+      readonly role: string;
+      readonly expiresAt?: Date;
+    }
+  | {
+      readonly kind: "changeRole";
+      readonly subject: ResourceRef;
+      readonly role: string;
+      readonly expiresAt?: Date | null;
+    }
+  | {
+      readonly kind: "revokeMember";
+      readonly subject: ResourceRef;
+    }
+  | {
+      readonly kind: "transferOwnership";
+      readonly to: ResourceRef;
+      readonly formerOwnerRole?: string;
+    }
+  | {
+      readonly kind: "issueInvitation";
+      readonly invitation: SharingInvitation;
+    }
+  | {
+      readonly kind: "consumeInvitation";
+      readonly invitationId: string;
+      readonly tokenDigest: string;
+      readonly recipient: InvitationRecipient;
+      readonly subject: ResourceRef;
+      readonly consumedAt: Date;
+    }
+  | {
+      readonly kind: "revokeInvitation";
+      readonly invitationId: string;
+      readonly revokedAt: Date;
+      readonly revokedBy: ResourceRef;
+    };
+```
+
+The storage-level form of a command, prepared by the module after authorization.
+
+### `ApplyMutationRequest`
+
+```ts api="@rolebook/sharing"
+interface ApplyMutationRequest {
+  readonly tenantId: string;
+  readonly resourceId: string;
+  readonly expectedResourceVersion: string;
+  readonly expectedSharingRevision: string;
+  readonly actor: ResourceRef;
+  readonly requiredEligibleSubjects: readonly ResourceRef[];
+  readonly requiredAuthorizationFacts?: readonly TransactionalAuthorizationFact[];
+  readonly mutation: AdapterMutation;
+  readonly audit: SharingAuditEvent;
+  readonly idempotencyKey: string;
+  readonly idempotencyFingerprint: string;
+  readonly expectedPolicy?: ExpectedPolicy;
+  readonly policyVersion?: string;
+  readonly reliedAuthorityExpiries?: readonly number[];
+}
+```
+
+Everything `applyMutation` needs: expected version and revision, subjects and facts to fence,
+the mutation, its audit event, idempotency key and fingerprint, and, when versioned, the expected policy.
+
+### `ApplyMutationResult`
+
+```ts api="@rolebook/sharing"
+type ApplyMutationResult = {
+  readonly status: "applied";
+  readonly sharingRevision: string;
+  readonly policyVersion?: string;
+} | {
+  readonly status: "already_applied";
+  readonly sharingRevision: string;
+  readonly policyVersion?: string;
+} | {
+  readonly status: "conflict";
+} | {
+  readonly status: "not_found";
+} | {
+  readonly status: "invalid";
+  readonly reason: "last_owner" | "group_owner" | "member_exists" | "invitation_unavailable" | "invitation_recipient_mismatch" | "identity_ineligible" | "policy_generation_changed" | "tenant_roles_changed" | "policy_unfenced" | "hierarchy_unavailable" | "delegation_unavailable" | "inherited_scope_unsupported" | "governance_required";
+};
+```
+
+`applied`, `already_applied`, `conflict`, `not_found`, or `invalid` with a reason.
+
+### `ReadMutationIdempotencyRequest`
+
+```ts api="@rolebook/sharing"
+interface ReadMutationIdempotencyRequest {
+  readonly tenantId: string;
+  readonly resourceId: string;
+  readonly idempotencyKey: string;
+  readonly idempotencyFingerprint: string;
+}
+```
+
+A lookup of a committed idempotency record by key and fingerprint.
+
+### `ReadMutationIdempotencyResult`
+
+```ts api="@rolebook/sharing"
+type ReadMutationIdempotencyResult =
+  | {
+      readonly status: "already_applied";
+      readonly sharingRevision: string;
+      readonly policyVersion?: string;
+    }
+  | {
+      readonly status: "conflict";
+    }
+  | {
+      readonly status: "missing";
+    };
+```
+
+`already_applied`, `conflict` (another fingerprint), or `missing`.
+
+### `AccessibleCandidate`
+
+```ts api="@rolebook/sharing"
+interface AccessibleCandidate {
+  readonly resourceId: string;
+  readonly cursor: string;
+}
+```
+
+One listing candidate: a resource ID and the cursor just after it.
+
+### `AccessibleCandidatePage`
+
+```ts api="@rolebook/sharing"
+interface AccessibleCandidatePage {
+  readonly candidates: readonly AccessibleCandidate[];
+  readonly nextCursor?: string;
+  readonly exhausted: boolean;
+}
+```
+
+One page of candidates; non-exhausted pages carry an advancing `nextCursor`.
+
+### `AuditEventPage`
+
+```ts api="@rolebook/sharing"
+interface AuditEventPage {
+  readonly events: readonly SharingAuditEvent[];
+  readonly nextCursor?: string;
+  readonly exhausted: boolean;
+}
+```
+
+One page of an adapter's audit events, newest first, with a raw cursor.
+
+### `InvitationRecipientFenceInput`
+
+```ts api="@rolebook/sharing"
+interface InvitationRecipientFenceInput {
+  readonly tenantId: string;
+  readonly resourceId: string;
+  readonly invitationId: string;
+  readonly tokenDigest: string;
+  readonly recipient: InvitationRecipient;
+  readonly subject: ResourceRef;
+}
+```
+
+The exact recipient assertion an adapter checks while consuming an invitation, bound to the
+invitation, digest, tenant, resource, and accepting subject.
+
+## Adapter helpers
+
+Shared by the module and every first-party adapter, so a custom adapter can apply exactly the same rules.
+
+### `validOpaqueId`
+
+```ts api="@rolebook/sharing"
+function validOpaqueId(value: unknown): value is string;
+```
+
+Whether a value is a string of 1 to `MAX_OPAQUE_ID_LENGTH` (128) UTF-16 units.
+
+### `validAuditEventId`
+
+```ts api="@rolebook/sharing"
+function validAuditEventId(value: unknown): value is string;
+```
+
+Whether a value is a valid audit event ID: 1 to `MAX_AUDIT_EVENT_ID_LENGTH` units whose JSON
+encoding fits the audit cursor budget.
+
+### `sameRef`
+
+```ts api="@rolebook/sharing"
+function sameRef(left: ResourceRef, right: ResourceRef): boolean;
+```
+
+Whether two references have the same `type` and `id`.
+
+### `dedupeRefs`
+
+```ts api="@rolebook/sharing"
+function dedupeRefs(refs: readonly ResourceRef[]): readonly ResourceRef[];
+```
+
+Drops later duplicate references, keeping first-seen order (frozen).
+
+### `captureRequestingPrincipals`
+
+```ts api="@rolebook/sharing"
+function captureRequestingPrincipals(
+  principals: readonly ResourceRef[] | undefined,
+): readonly ResourceRef[] | undefined | null;
+```
+
+Snapshots a read's `requestingPrincipals`: `undefined` when absent, `null` when malformed
+(adapters then answer an empty read), otherwise a deduplicated frozen list.
+
+### `captureMemberRoleHint`
+
+```ts api="@rolebook/sharing"
+function captureMemberRoleHint(value: unknown): readonly string[] | undefined | null;
+```
+
+Snapshots `listCandidates.memberRoles`: `undefined` when absent, `null` when malformed (first-party
+adapters throw `RangeError`), otherwise a deduplicated frozen list.
+
+### `missingFactFenceMessage`
+
+```ts api="@rolebook/sharing"
+function missingFactFenceMessage(
+  adapter: string,
+  facts: readonly {
+    readonly type: string;
+  }[],
+  hint?: string,
+): string;
+```
+
+The operator message an adapter logs once when a mutation carries authorization facts but no
+fact fence is configured. The mutation still fails closed.
+
+## In-memory adapter
+
+### `createMemorySharingAdapter`
+
+```ts api="@rolebook/sharing"
+function createMemorySharingAdapter(
+  options?: CreateMemorySharingAdapterOptions,
+): MemorySharingAdapter;
+```
+
+A deterministic in-memory adapter for tests and the contract kit. Not for production: it takes no
+locks. See [the in-memory adapter](/docs/sharing/adapters#the-in-memory-adapter).
+
+### `CreateMemorySharingAdapterOptions`
+
+```ts api="@rolebook/sharing"
+interface CreateMemorySharingAdapterOptions {
+  readonly clock?: SharingClock;
+  readonly fenceEligibleSubjects?: (input: {
+    readonly tenantId: string;
+    readonly subjects: readonly ResourceRef[];
+  }) => boolean | Promise<boolean>;
+  readonly readEligibleSubjects?: MemoryEligibilityReader;
+  readonly fenceInvitationRecipient?: (input: InvitationRecipientFenceInput) => boolean;
+  readonly groupSubjectTypes?: readonly string[];
+  readonly revalidateAuthorizationFacts?: (input: {
+    readonly tenantId: string;
+    readonly facts: readonly TransactionalAuthorizationFact[];
+  }) => boolean | Promise<boolean>;
+  readonly fencePolicy?: (input: {
+    readonly tenantId: string;
+    readonly expectedPolicy: ExpectedPolicy;
+  }) => PolicyFenceResult;
+  readonly governanceGate?: GovernanceDirectGate;
+  readonly governanceBinding?: GovernanceBinding;
+}
+```
+
+`clock`, `fenceEligibleSubjects`, `readEligibleSubjects`, `fenceInvitationRecipient`, `groupSubjectTypes`
+(default `["team"]`), `revalidateAuthorizationFacts`, and `fencePolicy`.
+
+`readEligibleSubjects` is the evidence form of `fenceEligibleSubjects` for
+[listing pages](/docs/sharing/listing#tenant-eligibility). When `fenceEligibleSubjects` is configured without
+it, `listAccessible()` and `listAccess()` answer `identity_evidence_missing`; ordinary reads and mutations
+keep using `fenceEligibleSubjects`.
+
+### `MemoryEligibilityReader`
+
+```ts api="@rolebook/sharing"
+type MemoryEligibilityReader = (input: {
+  readonly tenantId: string;
+  readonly subjects: readonly ResourceRef[];
+  readonly evaluatedAt: string;
+}) => MemoryEligibilityEvidence;
+```
+
+Answers synchronously whether every subject is eligible at `evaluatedAt`, the adapter clock's reading for
+the page. Judge by that instant; do not read a clock.
+
+### `MemoryEligibilityEvidence`
+
+```ts api="@rolebook/sharing"
+interface MemoryEligibilityEvidence {
+  readonly eligible: boolean;
+  readonly expiryDependencies: readonly string[];
+}
+```
+
+`eligible` must be exactly a boolean. `expiryDependencies` lists every instant at which the answer could
+change on its own, as ISO 8601 UTC instants with exactly three fractional digits; it is empty only when the
+answer depends on no time.
+
+### `MemorySharingAdapter`
+
+```ts api="@rolebook/sharing"
+interface MemorySharingAdapter extends SharingAdapter, SettledRecordPruner {
+  seed(seed: MemorySharingSeed): void;
+  readAudit(): readonly SharingAuditEvent[];
+  advanceResourceVersion(input: {
+    readonly tenantId: string;
+    readonly resourceId: string;
+    readonly resource: TrustedResource;
+  }): void;
+}
+```
+
+The memory adapter, with `seed()`, `readAudit()`, `advanceResourceVersion()`, and pruning.
+
+### `MemorySharingSeed`
+
+```ts api="@rolebook/sharing"
+interface MemorySharingSeed {
+  readonly tenantId: string;
+  readonly resourceId: string;
+  readonly resource: TrustedResource;
+  readonly owner: OwnerRef;
+  readonly createdAt?: Date;
+  readonly createdBy?: ResourceRef;
+  readonly resourceVersion?: string;
+  readonly memberships?: readonly Omit<SharingMembership, "createdAt" | "createdBy">[];
+}
+```
+
+A resource to place in the memory adapter, with its owner and optional memberships.
+
+## Identity
+
+### `TenantIdentityAdapter`
+
+```ts api="@rolebook/sharing"
+interface TenantIdentityAdapter {
+  resolvePagePrincipal?(input: {
+    readonly tenantId: string;
+    readonly subject: ResourceRef;
+  }): Promise<PagePrincipalEvidence>;
+  capturePagePrincipal?(input: {
+    readonly tenantId: string;
+    readonly subject: ResourceRef;
+    readonly evaluatedAt: string;
+  }): PagePrincipalSnapshot;
+  resolvePrincipal(input: {
+    readonly tenantId: string;
+    readonly subject: ResourceRef;
+  }): Promise<TenantPrincipal>;
+  matchesInvitationRecipient(input: {
+    readonly tenantId: string;
+    readonly principal: TenantPrincipal;
+    readonly recipient: InvitationRecipient;
+  }): Promise<boolean>;
+}
+```
+
+Resolves a subject's eligibility, assignments, facts, and groups in an explicit tenant, and
+matches invitation recipients. See [identity adapters](/docs/sharing/adapters#identity-adapters).
+
+The two optional methods supply [identity evidence for listing pages](/docs/sharing/listing#identity).
+`resolvePagePrincipal` is for an external source with a non-repeating revision: Rolebook calls it before a
+page's snapshot opens and after the page was read, and accepts the page only when both answers match.
+Implement it only when the source has such a revision. `capturePagePrincipal` is for the in-memory adapter:
+it answers synchronously from in-process state, judged at `evaluatedAt`, and must not perform I/O, return a
+promise, or write. An identity adapter with neither needs the storage adapter's `pageIdentity` option.
+
+### `PagePrincipalSnapshot`
+
+```ts api="@rolebook/sharing"
+interface PagePrincipalSnapshot {
+  readonly principal: TenantPrincipal;
+  readonly expiryDependencies: readonly string[];
+}
+```
+
+A complete principal captured at one instant, with the expiry of every time-sensitive fact as ISO 8601 UTC
+instants with exactly three fractional digits. What `capturePagePrincipal` returns.
+
+### `PagePrincipalEvidence`
+
+```ts api="@rolebook/sharing"
+interface PagePrincipalEvidence extends PagePrincipalSnapshot {
+  readonly epoch: string;
+  readonly revision: string;
+}
+```
+
+What `resolvePagePrincipal` returns. `revision` never repeats within `epoch` and changes on every relevant
+change, including a change that is later restored and a set going from empty to non-empty. `epoch` changes
+whenever the provider's store is restored or re-created. Equal values, timestamps, and ETags are not
+substitutes.
+
+### `TenantPrincipal`
+
+```ts api="@rolebook/sharing"
+interface TenantPrincipal {
+  readonly eligible: boolean;
+  readonly subject: Subject;
+  readonly tenantScope: ResourceRef;
+  readonly assignments: readonly RoleAssignment[];
+  readonly assignmentExpiries?: readonly (number | null)[];
+  readonly authorizationFacts?: readonly TransactionalAuthorizationFact[];
+  readonly attributes?: Readonly<Record<string, unknown>>;
+  readonly groups?: readonly ResourceRef[];
+  readonly group?: boolean;
+}
+```
+
+What an identity adapter returns for one subject in one tenant. When supplied, `assignmentExpiries`
+has one entry per assignment in the same order. Each entry is an exclusive Unix timestamp in
+milliseconds or `null` for a permanent assignment. Fence these terms with authorization facts.
+
+### `TransactionalAuthorizationFact`
+
+```ts api="@rolebook/sharing"
+interface TransactionalAuthorizationFact {
+  readonly expiresAt?: number;
+  readonly type: string;
+  readonly tenantId: string;
+  readonly subject: ResourceRef;
+  readonly values: Readonly<Record<string, string>>;
+  readonly group?: ResourceRef;
+}
+```
+
+A provider-owned fact behind an assignment or a group membership. The module transports it
+unchanged; the storage adapter locks and compares it inside the mutation transaction. `group` names the
+group it attests. Use `expiresAt` for the exclusive Unix timestamp in milliseconds when the
+attested authority expires.
+
+### `GroupPrincipalRef`
+
+```ts api="@rolebook/sharing"
+type GroupPrincipalRef = ResourceRef & {
+  readonly [groupPrincipalBrand]: true;
+};
+```
+
+A reference branded as a flat group principal (a team). Build one with `groupPrincipal()`.
+
+### `OwnerRef`
+
+```ts api="@rolebook/sharing"
+type OwnerRef = ResourceRef & {
+  readonly [groupPrincipalBrand]?: never;
+};
+```
+
+A reference that may own a resource. A `GroupPrincipalRef` does not satisfy it.
+
+### `groupPrincipal`
+
+```ts api="@rolebook/sharing"
+function groupPrincipal(ref: ResourceRef): GroupPrincipalRef;
+```
+
+Brands a bounded `{ type, id }` as a group principal (a frozen copy). Throws `TypeError` otherwise.
+
+### `createWorkspaceIdentityAdapter`
+
+```ts api="@rolebook/sharing"
+function createWorkspaceIdentityAdapter<
+  TUser extends {
+    readonly id: string;
+  },
+>(options: WorkspaceIdentityAdapterOptions<TUser>): TenantIdentityAdapter;
+```
+
+The shared implementation behind the Better Auth, Clerk, and WorkOS adapters. See
+[`createWorkspaceIdentityAdapter`](/docs/sharing/adapters#createworkspaceidentityadapter).
+
+### `WorkspaceIdentityAdapterOptions`
+
+```ts api="@rolebook/sharing"
+interface WorkspaceIdentityAdapterOptions<
+  TUser extends {
+    readonly id: string;
+  },
+> {
+  readonly authorizationFactType: string;
+  readonly getMember: (input: {
+    readonly organizationId: string;
+    readonly userId: string;
+  }) => Promise<WorkspaceMemberRecord | undefined>;
+  readonly getUser: (input: { readonly userId: string }) => Promise<TUser | undefined>;
+  readonly snapshotUser: (user: TUser) => TUser | undefined;
+  readonly verifiedEmail: (user: TUser) => string | undefined;
+  readonly requireUser?: boolean | undefined;
+  readonly principalAttributes?:
+    | ((input: {
+        readonly user: TUser;
+        readonly member: WorkspaceMemberRecord;
+      }) => Readonly<Record<string, unknown>>)
+    | undefined;
+  readonly subjectType?: string | undefined;
+  readonly workspaceResourceType?: string | undefined;
+  readonly mapWorkspaceAssignments?:
+    | ((input: {
+        readonly tenantId: string;
+        readonly subject: ResourceRef;
+        readonly member: WorkspaceMemberRecord;
+      }) => readonly RoleAssignment[])
+    | undefined;
+  readonly normalizeEmail?: ((email: string) => string) | undefined;
+}
+```
+
+The provider-specific parts: the fact type, exact membership and user lookups, user
+snapshot and verified-email functions, and optional `requireUser`, `principalAttributes`, `subjectType`,
+`workspaceResourceType`, `mapWorkspaceAssignments`, and `normalizeEmail`.
+
+### `WorkspaceMemberRecord`
+
+```ts api="@rolebook/sharing"
+interface WorkspaceMemberRecord {
+  readonly id: string;
+  readonly organizationId: string;
+  readonly userId: string;
+  readonly role: string;
+}
+```
+
+The authority-bearing part of a provider membership: member ID, organization, user, role.
+
+### `createWorkspaceMemberRemovedHandler`
+
+```ts api="@rolebook/sharing"
+function createWorkspaceMemberRemovedHandler(input: {
+  readonly provider: string;
+  readonly onMemberRemoved: (event: WorkspaceMemberRemovedEvent) => void | Promise<void>;
+}): (event: WorkspaceMemberRemovedEvent) => Promise<void>;
+```
+
+Wraps a member-removal callback so it receives a validated, frozen event. Cleanup only:
+membership is still checked on every operation.
+
+### `WorkspaceMemberRemovedEvent`
+
+```ts api="@rolebook/sharing"
+interface WorkspaceMemberRemovedEvent {
+  readonly organizationId: string;
+  readonly userId: string;
+}
+```
+
+A provider member-removal notification: organization and user IDs.
+
+## Retention
+
+See [retention and pruning](/docs/sharing/retention).
+
+### `SettledRecordPruner`
+
+```ts api="@rolebook/sharing"
+interface SettledRecordPruner {
+  pruneSettledRecords(input: PruneSettledRecordsInput): Promise<PruneSettledRecordsResult>;
+}
+```
+
+The pruning method of the first-party adapters. Not part of `SharingAdapter`.
+
+### `PruneSettledRecordsInput`
+
+```ts api="@rolebook/sharing"
+type PruneSettledRecordsInput =
+  | PruneWithDefaultsInput
+  | PruneIdempotencyInput
+  | PruneInvitationsInput
+  | PruneBothInput;
+```
+
+One pruning request: defaults for both kinds, or named kinds with their retentions.
+
+### `PruneWithDefaultsInput`
+
+```ts api="@rolebook/sharing"
+type PruneWithDefaultsInput = PruneSettledRecordsBase & {
+  readonly kinds?: never;
+  readonly idempotencyRetentionMs?: never;
+  readonly invitationRetentionMs?: never;
+};
+```
+
+Both kinds at their 30-day defaults.
+
+### `PruneIdempotencyInput`
+
+```ts api="@rolebook/sharing"
+type PruneIdempotencyInput = PruneSettledRecordsBase &
+  IdempotencyRetention & {
+    readonly kinds: readonly ["idempotency"];
+    readonly invitationRetentionMs?: never;
+  };
+```
+
+Idempotency records only.
+
+### `PruneInvitationsInput`
+
+```ts api="@rolebook/sharing"
+type PruneInvitationsInput = PruneSettledRecordsBase &
+  InvitationRetention & {
+    readonly kinds: readonly ["invitations"];
+    readonly idempotencyRetentionMs?: never;
+  };
+```
+
+Settled invitations only.
+
+### `PruneBothInput`
+
+```ts api="@rolebook/sharing"
+type PruneBothInput = PruneSettledRecordsBase &
+  IdempotencyRetention &
+  InvitationRetention & {
+    readonly kinds:
+      | readonly ["idempotency", "invitations"]
+      | readonly ["invitations", "idempotency"];
+  };
+```
+
+Both kinds, each with its own retention.
+
+### `RetentionScope`
+
+```ts api="@rolebook/sharing"
+type RetentionScope =
+  | {
+      readonly tenantId: string;
+      readonly allTenants?: never;
+    }
+  | {
+      readonly allTenants: true;
+      readonly tenantId?: never;
+    };
+```
+
+One tenant, or `{ allTenants: true }`. There is no implicit all.
+
+### `SettledRecordKind`
+
+```ts api="@rolebook/sharing"
+type SettledRecordKind = "idempotency" | "invitations";
+```
+
+### `PruneSettledRecordsResult`
+
+```ts api="@rolebook/sharing"
+interface PruneSettledRecordsResult {
+  readonly deleted: {
+    readonly idempotency: number;
+    readonly invitations: number;
+  };
+  readonly exhausted: boolean;
+  readonly cutoffs: {
+    readonly idempotency?: Date;
+    readonly invitations?: Date;
+  };
+}
+```
+
+Rows deleted per kind, whether the backlog is `exhausted`, and the cutoffs used.
+
+### `PruneSettledRecordsRequest`
+
+```ts api="@rolebook/sharing"
+interface PruneSettledRecordsRequest {
+  readonly tenantId: string | undefined;
+  readonly idempotencyRetentionMs: number | undefined;
+  readonly invitationRetentionMs: number | undefined;
+  readonly limit: number;
+}
+```
+
+A validated, captured pruning request.
+
+### `capturePruneSettledRecordsInput`
+
+```ts api="@rolebook/sharing"
+function capturePruneSettledRecordsInput(input: unknown): PruneSettledRecordsRequest;
+```
+
+Validates and captures a pruning request, throwing `RetentionError` for anything invalid.
+
+### `pruneCutoffs`
+
+```ts api="@rolebook/sharing"
+function pruneCutoffs(
+  request: PruneSettledRecordsRequest,
+  now: number,
+): {
+  readonly idempotency?: Date;
+  readonly invitations?: Date;
+};
+```
+
+The cutoff instants for a captured request, measured back from `now`.
+
+### `pruneResult`
+
+```ts api="@rolebook/sharing"
+function pruneResult(
+  request: PruneSettledRecordsRequest,
+  cutoffs: PruneSettledRecordsResult["cutoffs"],
+  deleted: {
+    readonly idempotency: number;
+    readonly invitations: number;
+  },
+): PruneSettledRecordsResult;
+```
+
+Assembles a result: exhausted when every pruned kind deleted fewer rows than the limit.
+
+### `invitationSettledBefore`
+
+```ts api="@rolebook/sharing"
+function invitationSettledBefore(invitation: SharingInvitation, cutoff: Date): boolean;
+```
+
+Whether an invitation was consumed, revoked, or expired strictly before the cutoff.
+
+### `DEFAULT_IDEMPOTENCY_RETENTION_MS`
+
+```ts api="@rolebook/sharing"
+const DEFAULT_IDEMPOTENCY_RETENTION_MS: number;
+```
+
+30 days.
+
+### `DEFAULT_INVITATION_RETENTION_MS`
+
+```ts api="@rolebook/sharing"
+const DEFAULT_INVITATION_RETENTION_MS: number;
+```
+
+30 days.
+
+### `MIN_IDEMPOTENCY_RETENTION_MS`
+
+```ts api="@rolebook/sharing"
+const MIN_IDEMPOTENCY_RETENTION_MS = 86400000;
+```
+
+One day.
+
+### `MIN_INVITATION_RETENTION_MS`
+
+```ts api="@rolebook/sharing"
+const MIN_INVITATION_RETENTION_MS = 86400000;
+```
+
+One day.
+
+### `MAX_RETENTION_MS`
+
+```ts api="@rolebook/sharing"
+const MAX_RETENTION_MS = 3153600000000;
+```
+
+100 years of 365 days.
+
+### `MAX_PRUNE_BATCH`
+
+```ts api="@rolebook/sharing"
+const MAX_PRUNE_BATCH = 1000;
+```
+
+The largest `limit` of one pruning call.
+
+## Access-change delivery
+
+Shared types for draining committed access changes into a delivery queue that `createOutboxDeliveryWorker` runs. See [access-change webhooks](/docs/sharing/webhooks).
+
+### `ACCESS_CHANGE_ACTIONS`
+
+```ts api="@rolebook/sharing"
+const ACCESS_CHANGE_ACTIONS: readonly [
+  "member.granted",
+  "member.role_changed",
+  "member.revoked",
+  "ownership.transferred",
+  "invitation.issued",
+  "invitation.consumed"
+];
+```
+
+The six audit actions delivered as access changes, in this order. Every other audit action (`invitation.revoked`, `resource.initialized`, `resource.deleted`, `resource.moved`) is never queued.
+
+### `ACCESS_CHANGE_LIMITS`
+
+```ts api="@rolebook/sharing"
+const ACCESS_CHANGE_LIMITS: Readonly<{
+  maxDrainLimit: 1000;
+  maxClaimLimit: 1000;
+  maxLeaseMs: 300000;
+  maxDelayMs: 300000;
+  maxReasonLength: 1024;
+  maxInspectLimit: 1000;
+  maxPruneLimit: 1000;
+  maxRetainMs: 31536000000;
+}>;
+```
+
+Bounds the storage adapters' delivery stores enforce: drain, claim, prune and inspection limits of 1–1000, leases and retry delays of at most 300000 ms, a delivered-entry retention of at most a year, and dead-letter reasons of at most 1024 characters.
+
+### `accessChangeAction`
+
+```ts api="@rolebook/sharing"
+function accessChangeAction(value: unknown): AccessChangeAction | undefined;
+```
+
+Returns the action when it is one of `ACCESS_CHANGE_ACTIONS`, otherwise `undefined`.
+
+### `accessChangeDeliveryId`
+
+```ts api="@rolebook/sharing"
+function accessChangeDeliveryId(input: {
+  readonly resourceType: string;
+  readonly tenantId: string;
+  readonly resourceId: string;
+  readonly auditEventId: string;
+}): Promise<string>;
+```
+
+The delivery ID of one access change: `evt_` and 32 lowercase hex characters of SHA-256 over the resource type, tenant, resource ID and audit event ID. The same audit event always gets the same ID, across retries, requeues and drains; the same audit event ID on another resource, tenant or type gets a different one.
+
+### `captureAccessChangeEvent`
+
+```ts api="@rolebook/sharing"
+function captureAccessChangeEvent(value: unknown): AccessChangeEvent | undefined;
+```
+
+Validates an access change and copies exactly the allow-listed fields into a new frozen object. Unknown fields are dropped; a missing or malformed required field returns `undefined`.
+
+### `validDeadLetterReason`
+
+```ts api="@rolebook/sharing"
+function validDeadLetterReason(value: unknown): value is string;
+```
+
+True for a non-blank string of at most 1024 characters without NUL.
+
+### `validSubscriptionId`
+
+```ts api="@rolebook/sharing"
+function validSubscriptionId(value: unknown): value is string;
+```
+
+True for 1–64 characters of `A-Z a-z 0-9 . _ -`, starting with a letter or digit.
+
+### `AccessChangeAction`
+
+```ts api="@rolebook/sharing"
+type AccessChangeAction = (typeof ACCESS_CHANGE_ACTIONS)[number];
+```
+
+One of `ACCESS_CHANGE_ACTIONS`.
+
+### `AccessChangeClaim`
+
+```ts api="@rolebook/sharing"
+interface AccessChangeClaim extends OutboxDeliveryClaim {
+  readonly kind: AccessChangeAction;
+  readonly payload: AccessChangeEvent;
+  readonly attempt: number;
+}
+```
+
+A leased queue entry. `eventId` is the delivery ID, `payload` the allow-listed event, and `attempt` counts claims of this entry, this one included.
+
+### `AccessChangeDeadLetter`
+
+```ts api="@rolebook/sharing"
+interface AccessChangeDeadLetter {
+  readonly eventId: string;
+  readonly kind?: AccessChangeAction;
+  readonly resourceType: string;
+  readonly resourceId: string;
+  readonly attempts: number;
+  readonly reason: string;
+  readonly deadAt: string;
+  readonly token: AccessChangeDeadLetterToken;
+}
+```
+
+One dead-lettered entry of the subscription's tenant, with the exact token (subscription, tenant, generation) `requeue` and `discardDeadLetter` need. It carries the attempt count and reason, never the payload; `kind` is absent when the stored entry did not decode.
+
+### `AccessChangeDeadLetterToken`
+
+```ts api="@rolebook/sharing"
+interface AccessChangeDeadLetterToken extends OutboxDeliveryToken {
+  readonly subscriptionId: string;
+  readonly tenantId: string;
+}
+```
+
+A dead-lettered entry's subscription and exact current generation.
+
+### `AccessChangeDeliveryPort`
+
+```ts api="@rolebook/sharing"
+interface AccessChangeDeliveryPort extends OutboxDeliveryPort {
+  takeDeadLettered?(): readonly string[];
+  claim(input: {
+    readonly limit: number;
+    readonly leaseMs: number;
+  }): Promise<readonly AccessChangeClaim[]>;
+}
+```
+
+One subscription's queue as an `OutboxDeliveryPort`, bound to its tenant, so `createOutboxDeliveryWorker` can run it. `claim` returns at most one entry per resource of that tenant: the oldest undelivered one, and only when it is not leased, not waiting for its retry time and not dead-lettered. Settlement needs a token this port issued, its current generation, and a lease that has not expired.
+
+### `AccessChangeDeliveryStore`
+
+```ts api="@rolebook/sharing"
+interface AccessChangeDeliveryStore {
+  readonly environmentId: string;
+  readonly resourceTypes: readonly string[];
+  drain(input: {
+    readonly subscriptionId: string;
+    readonly tenantId: string;
+    readonly limit: number;
+  }): Promise<AccessChangeDrainResult>;
+  outbox(input: {
+    readonly subscriptionId: string;
+    readonly tenantId: string;
+  }): AccessChangeDeliveryPort;
+  pruneDelivered(input: {
+    readonly subscriptionId: string;
+    readonly tenantId: string;
+    readonly retainMs: number;
+    readonly limit: number;
+  }): Promise<number>;
+  inspectDeadLetters(input: {
+    readonly subscriptionId: string;
+    readonly tenantId: string;
+    readonly limit: number;
+  }): Promise<readonly AccessChangeDeadLetter[]>;
+  requeue(token: AccessChangeDeadLetterToken): Promise<boolean>;
+  discardDeadLetter(token: AccessChangeDeadLetterToken): Promise<boolean>;
+}
+```
+
+Delivery state kept apart from the audit tables: a tenant binding per subscription, a cursor per subscription and resource type, and a queue. `drain` reads at most `limit` audit rows of one tenant per resource type past the cursor, queues the access changes among them and advances the cursor past all of them in one transaction; a drain never updates or deletes an audit row. A subscription is bound to the tenant of its first drain, for every resource type; `drain` for another tenant throws, and `outbox` and `pruneDelivered` see only the bound tenant's entries. `pruneDelivered` deletes delivered entries older than `retainMs`; `discardDeadLetter` deletes one dead-lettered entry so its resource moves on. There is no order across resources. See [access-change webhooks](/docs/sharing/webhooks).
+
+### `AccessChangeDeliveryErrorCode`
+
+```ts api="@rolebook/sharing"
+type AccessChangeDeliveryErrorCode = "invalid-row" | "tenant-bound" | "tenant-spelling" | "foreign-cluster" | "missing-origin" | "missing-privilege" | "source-conflict";
+```
+
+Why a delivery store refused to continue, carried as `code` on the adapters' `AccessChangeDeliveryError`: a row that does not decode, a subscription bound to another tenant, a tenant ID that is not spelled as stored, PostgreSQL positions from another cluster, no recorded origin for a PostgreSQL audit table, a privilege the drain role, or the executor running `adoptCluster` or `rebaseline`, lacks (the message names the grant), or a resource type that another audit table already delivers under the same delivery prefix.
+
+### `INVALID_ENTRY_REASON`
+
+```ts api="@rolebook/sharing"
+const INVALID_ENTRY_REASON = "dead-lettered: the stored entry does not decode";
+```
+
+The reason a store records when it dead-letters a claimed entry that does not decode or names another tenant. The rest of the batch is still handed out.
+
+### `AccessChangeDrainResult`
+
+```ts api="@rolebook/sharing"
+interface AccessChangeDrainResult {
+  readonly enqueued: number;
+  readonly caughtUp: boolean;
+}
+```
+
+How many entries one `drain` queued, and whether every resource type's scan returned fewer rows than the limit and no page was discarded because another drain moved the cursor first, or a concurrent rebaseline or halt intervened.
+
+### `AccessChangeEvent`
+
+```ts api="@rolebook/sharing"
+interface AccessChangeEvent {
+  readonly id: string;
+  readonly tenantId: string;
+  readonly resourceType: string;
+  readonly resourceId: string;
+  readonly actor: AccessChangeRef;
+  readonly action: AccessChangeAction;
+  readonly subject?: AccessChangeRef;
+  readonly invitationId?: string;
+  readonly fromTenantId?: string;
+  readonly toTenantId?: string;
+  readonly occurredAt: string;
+}
+```
+
+One committed access change, restricted to the fields of the Sharing HTTP API's audit event. The audit row's idempotency key, incarnation and lineage are never copied, and invitation tokens are never stored in the audit table.
+
+### `AccessChangeRef`
+
+```ts api="@rolebook/sharing"
+interface AccessChangeRef {
+  readonly type: string;
+  readonly id: string;
+}
+```
+
+An actor or subject as the audit row recorded it.
+
+## ORM coexistence
+
+See [Drizzle and Prisma coexistence](/docs/recipes/orm-coexistence) for the PostgreSQL and SQLite recipes.
+
+### `RowMapping`
+
+```ts api="@rolebook/sharing"
+interface RowMapping {
+  readonly type: string;
+  readonly id: string;
+  readonly ancestors?: readonly {
+    readonly type: string;
+    readonly id: string;
+  }[];
+  readonly attributes?: Readonly<Record<string, string>>;
+}
+```
+
+### `DrizzleMapping`
+
+```ts api="@rolebook/sharing"
+interface DrizzleMapping {
+  readonly dialect: "postgres" | "sqlite";
+  readonly resourceType: string;
+  readonly sharingTablePrefix: string;
+  readonly tenantColumn: string;
+  readonly idColumn: string;
+  readonly resourceVersionColumn: string;
+  readonly ancestors?: RowMapping["ancestors"];
+  readonly attributes?: RowMapping["attributes"];
+  readonly fields?: readonly {
+    readonly field: string;
+    readonly column: string;
+    readonly codec: "text" | "boolean" | "safe-integer";
+    readonly nullable?: boolean;
+  }[];
+}
+```
+
+### `rowResource`
+
+```ts api="@rolebook/sharing"
+function rowResource(mapping: RowMapping): (row: Readonly<Record<string, unknown>>) => import("@rolebook/core").TrustedResource;
+```
+
+### `descriptorFromDrizzleTable`
+
+```ts api="@rolebook/sharing"
+function descriptorFromDrizzleTable(table: object, explicitMapping: DrizzleMapping): {
+  resourceType: string;
+  sharingTablePrefix: string;
+  table: string;
+  tenantColumn: string;
+  idColumn: string;
+  resourceVersionColumn: string;
+  resourceColumns: string[];
+  resourceFromRow: (row: Readonly<Record<string, unknown>>) => import("@rolebook/core").TrustedResource;
+  managed: {
+    target: {
+      schema: string;
+      table: string;
+      userColumns: string[];
+    };
+    fields: {
+      codec: "text" | "boolean" | "safe-integer";
+      nullable?: boolean;
+      field: string;
+      column: string;
+    }[];
+  } | undefined;
+};
+```
+
+### `nextResourceVersion`
+
+```ts api="@rolebook/sharing"
+function nextResourceVersion(): string;
+```

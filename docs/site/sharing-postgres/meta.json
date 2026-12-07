@@ -1,0 +1,14 @@
+{
+	"title": "@rolebook/sharing-postgres",
+	"pages": [
+		"migrations",
+		"fences",
+		"lifecycle",
+		"protected-updates",
+		"managed-updates",
+		"managed-deletion",
+		"managed-moves",
+		"tenant-rls",
+		"api"
+	]
+}

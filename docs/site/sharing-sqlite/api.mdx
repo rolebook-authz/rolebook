@@ -1,0 +1,2658 @@
+---
+title: "@rolebook/sharing-sqlite API"
+description: Every export of @rolebook/sharing-sqlite and its /bun, /bun-query, /libsql and /guardrails entry points.
+---
+
+Five entry points: `@rolebook/sharing-sqlite`, `@rolebook/sharing-sqlite/bun`,
+`@rolebook/sharing-sqlite/bun-query`, `@rolebook/sharing-sqlite/libsql`, and
+[`@rolebook/sharing-sqlite/guardrails`](#rolebooksharing-sqliteguardrails). Signatures are checked
+against the built declarations. Start with the [SQLite adapter guide](/docs/sharing-sqlite).
+
+## Adapter
+
+### `createSqliteSharingAdapter`
+
+```ts api="@rolebook/sharing-sqlite"
+function createSqliteSharingAdapter(
+  options: CreateSqliteSharingAdapterOptions,
+): SqliteSharingAdapter;
+```
+
+Creates the adapter for one application table. Validates the descriptor and `resourceColumns` before any SQL runs.
+
+### `CreateSqliteSharingAdapterOptions`
+
+```ts api="@rolebook/sharing-sqlite"
+interface CreateSqliteSharingAdapterOptions {
+  readonly executor: ParameterizedSqliteExecutor;
+  readonly resource: SqliteResourceDescriptor;
+  readonly clock?: SharingClock;
+  readonly lockEligibleSubjects: SqliteEligibilityFence;
+  readonly readEligibleSubjects?: SqliteEligibilityReader;
+  readonly lockInvitationRecipient?: SqliteInvitationRecipientFence;
+  readonly revalidateAuthorizationFacts?: SqliteAuthorizationFactFence;
+  readonly groupSubjectTypes?: readonly string[];
+  readonly busyRetry?: ImmediateRetryOptions;
+  readonly fencePolicy?: SqlitePolicyFence;
+  readonly governanceGate?: GovernanceDirectGate;
+  readonly governanceBinding?: GovernanceBinding;
+  readonly pageIdentity?: SqlitePageIdentity;
+  readonly groupGraph?: import("./group-graph-fence.js").SqliteGroupGraphOption;
+}
+```
+
+`executor`, `resource`, the required `lockEligibleSubjects`; optional
+`lockInvitationRecipient`, `revalidateAuthorizationFacts`, `groupSubjectTypes` (default `["team"]`),
+`busyRetry`, `fencePolicy`, and `clock`.
+
+Two options matter only to [`listAccessible()` and `listAccess()`](/docs/sharing/listing#what-a-consistent-page-requires),
+which read each page in one read-only transaction on a worker connection:
+
+- `readEligibleSubjects` is the evidence form of `lockEligibleSubjects`; see
+  [`SqliteEligibilityReader`](#sqliteeligibilityreader). The first-party fences carry their own, so set it
+  only beside a fence you wrote yourself. A custom fence without it makes every listing answer
+  `identity_evidence_missing`.
+- `pageIdentity` names the identity adapter of the sharing instance and the local projection it answers
+  from; see [`SqlitePageIdentity`](#sqlitepageidentity). Without it, the identity adapter must implement
+  `resolvePagePrincipal`, or listings answer `identity_evidence_missing`. A malformed value throws a
+  `TypeError` when the adapter is created.
+
+Listing also requires `executor` to be the worker-backed executor
+[`createBunSqliteQueryExecutor()`](#createbunsqlitequeryexecutor) returned, recognized by provenance and not
+by shape. An adapter built on any other executor, including the ones from `@rolebook/sharing-sqlite/bun` and
+`/libsql`, answers `capability_missing` for listings. This is the listing requirement only; other operations
+have their own executor requirements, described with each of them. An adapter
+`clock` does not apply to listing pages: they judge expiry by the database clock. With
+[versioned sharing](/docs/sharing/versioned), the policy store must be the one
+[`createSqlitePolicyStore()`](#createsqlitepolicystore) returned, created with this same executor object; a
+wrapped store or one on another executor answers `policy_evidence_missing`.
+
+`groupGraph` binds one nested-team profile: `teamType`, an explicit `identityStability`, and a
+transactional `directory`. SQLite has no row-share syntax; the directory is read inside the caller's
+`BEGIN IMMEDIATE` transaction. When a graph row exists and `groupGraph` is omitted, direct-only reads
+and writes refuse. Optional `integrity` is that deployment's bootstrap provider. When it is set, a
+read or mutation that finds structural corruption confirms the finding after the detecting
+transaction settles, with no user actor. A failed confirmation makes no quarantine claim. Build the
+commands with [`createSqliteGroupGraphControl()`](#createsqlitegroupgraphcontrol).
+Strict listing pages still require the worker executor
+[`createBunSqliteQueryExecutor()`](#createbunsqlitequeryexecutor); a graph command does not make another
+executor eligible for those pages.
+
+### `SqliteSharingAdapter`
+
+```ts api="@rolebook/sharing-sqlite"
+interface SqliteSharingAdapter extends SharingAdapter, SettledRecordPruner {
+  listAuditEvents(input: ListAuditEventsInput & {
+    readonly incarnationId?: undefined;
+  }): Promise<AuditEventPage>;
+  listAuditEvents(input: ListAuditEventsInput): Promise<AuditEventPage | undefined>;
+  listPendingInvitations(input: ListPendingInvitationsInput & {
+    readonly incarnationId?: undefined;
+    readonly bounded?: undefined;
+  }): Promise<readonly SharingInvitation[]>;
+  listPendingInvitations(input: ListPendingInvitationsInput): Promise<readonly SharingInvitation[] | undefined>;
+  withLifecycleTransaction<T>(operation: (transaction: ImmediateSqliteTransaction) => Promise<T>): Promise<T>;
+  resourceDeletedInTransaction(transaction: ImmediateSqliteTransaction, input: DeleteSqliteResourceInTransactionInput): Promise<SqliteLifecycleResult>;
+  resourceMovedInTransaction(transaction: ImmediateSqliteTransaction, input: MoveSqliteResourceInTransactionInput): Promise<SqliteLifecycleResult>;
+  initializeResource(input: InitializeSqliteSharingResourceInput): Promise<InitializeSqliteSharingResourceResult>;
+  initializeResourceInTransaction(executor: ImmediateSqliteTransaction, input: InitializeSqliteSharingResourceInput): Promise<InitializeSqliteSharingResourceResult>;
+  readonly delegation?: SqliteDelegationStore;
+  readonly decisionEvents?: import("@rolebook/sharing").DecisionEventStore;
+}
+```
+
+A `SharingAdapter` and `SettledRecordPruner` with `withLifecycleTransaction`, the two
+`...InTransaction` lifecycle methods, `initializeResource` / `initializeResourceInTransaction`, and the
+opt-in `delegation` store when `resource.delegation` is configured. Its
+list reads are typed to return a value when no `incarnationId` is passed.
+
+### `SqliteResourceDescriptor`
+
+```ts api="@rolebook/sharing-sqlite"
+interface SqliteResourceDescriptor {
+  readonly resourceType: string;
+  readonly table: string;
+  readonly tenantColumn: string;
+  readonly idColumn: string;
+  readonly resourceVersionColumn: string;
+  readonly sharingRevisionColumn?: string;
+  readonly resourceFromRow: (row: Readonly<Record<string, unknown>>) => TrustedResource;
+  readonly resourceVersion?: (row: Readonly<Record<string, unknown>>) => string;
+  readonly resourceColumns?: readonly string[];
+  readonly sharingTablePrefix: string;
+  readonly hierarchyControl?: {
+    readonly prefix?: string;
+  };
+  readonly governance?: {
+    readonly tablePrefix: string;
+  };
+  readonly delegation?: {
+    readonly tablePrefix: string;
+  };
+}
+```
+
+The application table (one unqualified name in `main`), its key and version columns, the snapshot callbacks, and the sharing table prefix.
+`hierarchyControl.prefix` names the hierarchy control profile (default `rolebook_control`) whose permanent tables in `main` this descriptor is immutably bound to; the resource migrations install them.
+
+## Nested team commands
+
+SQLite graph commands run in one `BEGIN IMMEDIATE` transaction. There is no SQL row lock; the
+immediate transaction is the write exclusion. [`createSqliteGroupGraphControl()`](#createsqlitegroupgraphcontrol)
+builds the facade from the deployment policy, six action permissions, two distinct binding ids, and
+the bootstrap row descriptor. The branded bootstrap provider and the compiled command object stay
+inside that call. The facade has no `confirm` method. Structural confirmation is the adapter's later
+transaction when `groupGraph.integrity` is the `integrity` object this call returns. Listing pages
+stay on the worker executor and are unaffected by a graph command.
+
+[`hierarchyControlTables()`](#hierarchycontroltables) names the `main` control tables for a prefix.
+Resource migrations install that same profile when the descriptor sets `hierarchyControl`.
+[`createHierarchyControlMigrations()`](#createhierarchycontrolmigrations) installs the profile on
+its own. [`applyPolicyCatalogRegistration()`](#applypolicycatalogregistration) appends control
+prefixes to the policy catalog. SQLite has no SQL roles that separate control from the graph.
+
+Activation stores `control_configuration` as `sha256:` plus 64 hexadecimal characters. That digest
+is the canonical identity of the profile, team type, identity stability, bootstrap type, both
+binding ids, the six permissions, the graph-independent providers, and the first-party local
+projection. Provider order, and the order of each provider's fact paths and fact types, do not
+change it. A later command whose action map differs throws `HierarchyUnavailableError` with reason
+`profile_mismatch` and does not write the edge.
+
+### `createSqliteGroupGraphControl`
+
+```ts api="@rolebook/sharing-sqlite"
+function createSqliteGroupGraphControl(options: SqliteGroupGraphControlOptions): Readonly<{
+  tables: HierarchyControlTableNames;
+  integrity: SqliteBootstrapIntegrity;
+  facade: Readonly<{
+    activate(tenantId: string): Promise<SqliteGroupGraphOutcome>;
+    link(tenantId: string, child: ResourceRef, parent: ResourceRef): Promise<SqliteGroupGraphOutcome>;
+    unlink(tenantId: string, child: ResourceRef, parent: ResourceRef): Promise<SqliteGroupGraphOutcome>;
+    repairUnlink(tenantId: string, child: ResourceRef, parent: ResourceRef): Promise<SqliteGroupGraphOutcome>;
+    repairBatch(tenantId: string, start: boolean, limit: number): Promise<SqliteGroupGraphOutcome>;
+    release(tenantId: string): Promise<SqliteGroupGraphOutcome>;
+  }>;
+}>;
+```
+
+The command set matches the PostgreSQL control. `repairBatch`'s `limit` is an integer from 1 through 64.
+A Core denial is `status: "denied"` with the decision left intact. A structural problem is
+`status: "refused"`. An unavailable graph throws `HierarchyUnavailableError`.
+
+```ts
+import { HierarchyUnavailableError, type PolicyStore } from "@rolebook/sharing";
+import {
+  createSqliteGroupGraphControl,
+  createSqliteLocalIdentityProjection,
+  type ParameterizedSqliteExecutor,
+} from "@rolebook/sharing-sqlite";
+import type { RolebookPolicy } from "@rolebook/core";
+
+declare const executor: ParameterizedSqliteExecutor;
+declare const policy: RolebookPolicy;
+declare const policyStore: PolicyStore;
+declare const sharing: object;
+declare const identity: ReturnType<typeof createSqliteLocalIdentityProjection>;
+
+const graph = createSqliteGroupGraphControl({
+  executor,
+  controlPrefix: "rolebook_control",
+  teamType: "team",
+  identityStability: "registry_incarnation",
+  actor: { type: "user", id: "ada" },
+  policy,
+  bootstrapType: "tenant_admin",
+  actions: {
+    activate: "tenant_admin:graph_activate",
+    link: "tenant_admin:graph_link",
+    unlink: "tenant_admin:graph_unlink",
+    repairUnlink: "tenant_admin:graph_repair_unlink",
+    heightRepair: "tenant_admin:graph_height_repair",
+    release: "tenant_admin:graph_release",
+  },
+  controlBindingId: "control-binding",
+  normalBindingId: "graph-binding",
+  providers: [
+    {
+      id: "local",
+      graphIndependent: true,
+      factPaths: ["subject.attribute"],
+      factTypes: ["attribute"],
+    },
+  ],
+  policyStore,
+  sharing,
+  identity,
+  bootstrap: {
+    policyStore: { tablePrefix: "rolebook" },
+    descriptor: {
+      resourceType: "tenant_admin",
+      table: "tenant_admin",
+      tenantColumn: "workspace_id",
+      idColumn: "id",
+      versionColumn: "version",
+      incarnationColumn: "incarnation",
+    },
+  },
+  registry(tx, tenantId) {
+    return {
+      async readEndpoint(group) {
+        const result = await tx.query<{ incarnation: string }>(
+          "SELECT incarnation FROM team WHERE tenant_id = ? AND id = ?",
+          [tenantId, group.id],
+        );
+        const row = result.rows[0];
+        return row
+          ? { present: true as const, incarnation: row.incarnation }
+          : { present: false as const };
+      },
+    };
+  },
+});
+
+try {
+  const outcome = await graph.facade.repairBatch("ws_456", true, 25);
+  if (outcome.status === "denied") outcome.decision.code;
+  if (outcome.status === "refused") outcome.refusal;
+  if (outcome.status === "applied") outcome.progress?.phase;
+} catch (error) {
+  if (error instanceof HierarchyUnavailableError) error.reason;
+}
+graph.tables.groupGraph;
+graph.integrity.descriptorDigest;
+```
+
+`executor` is the command connection. It is not a substitute for
+[`createBunSqliteQueryExecutor()`](#createbunsqlitequeryexecutor), which listing pages require.
+`controlPrefix` defaults to `rolebook_control` when omitted. The two binding ids are distinct opaque
+ids. Omit `providers` when the deployment declares no graph-independent fact paths.
+
+### `SqliteGroupGraphControlOptions`
+
+```ts api="@rolebook/sharing-sqlite"
+interface SqliteGroupGraphControlOptions {
+  readonly executor: ParameterizedSqliteExecutor;
+  readonly teamType: string;
+  readonly identityStability: "registry_incarnation" | "ids_never_reused";
+  readonly actor: ResourceRef;
+  readonly policy: RolebookPolicy;
+  readonly bootstrapType: string;
+  readonly actions: {
+    readonly activate: string;
+    readonly link: string;
+    readonly unlink: string;
+    readonly repairUnlink: string;
+    readonly heightRepair: string;
+    readonly release: string;
+  };
+  readonly controlBindingId: string;
+  readonly normalBindingId: string;
+  readonly providers?: readonly {
+    readonly id: string;
+    readonly graphIndependent: true;
+    readonly factPaths: readonly string[];
+    readonly factTypes: readonly string[];
+  }[];
+  readonly controlPrefix?: string;
+  readonly policyStore: PolicyStore;
+  readonly sharing: object;
+  readonly identity: ReturnType<typeof createSqliteLocalIdentityProjection>;
+  readonly bootstrap: {
+    readonly policyStore: {
+      readonly tablePrefix: string;
+    };
+    readonly descriptor: SqliteBootstrapRowDescriptor;
+  };
+  registry(tx: ParameterizedSqliteExecutor, tenantId: string): GroupRegistryReader;
+}
+```
+
+`actor` is the control subject. A control actor whose groups include `teamType`, or a lineage fact,
+is `identity_unavailable`. `identity` is the object
+[`createSqliteLocalIdentityProjection()`](#createsqlitelocalidentityprojection) returns.
+
+### `hierarchyControlTables`
+
+```ts api="@rolebook/sharing-sqlite"
+function hierarchyControlTables(tablePrefix?: string): HierarchyControlTableNames;
+```
+
+The returned table fields are unqualified names in `main`. `profileId` is the canonical JSON of
+`["main", prefix]`.
+
+### `createHierarchyControlMigrations`
+
+```ts api="@rolebook/sharing-sqlite"
+function createHierarchyControlMigrations(options?: {
+  readonly tablePrefix?: string;
+}): readonly ResourceSharingMigration[];
+```
+
+These statements create the control tables in `main`, including the group-graph tables. Resource
+migrations install this same profile for a descriptor that sets `hierarchyControl`.
+
+### `applyPolicyCatalogRegistration`
+
+```ts api="@rolebook/sharing-sqlite"
+function applyPolicyCatalogRegistration(executor: ParameterizedSqliteExecutor, input: {
+  readonly policyStore: SqliteQualifiedPolicyStoreConfig;
+  readonly controlPrefixes: readonly string[];
+  readonly retry?: ImmediateRetryOptions;
+}): Promise<{
+  readonly appended: number;
+  readonly catalogGeneration: string;
+}>;
+```
+
+### `SqliteQualifiedPolicyStoreConfig`
+
+```ts api="@rolebook/sharing-sqlite"
+interface SqliteQualifiedPolicyStoreConfig {
+  readonly tablePrefix: string;
+}
+```
+
+`tablePrefix` names the policy store whose catalog receives the control prefixes. `appended` is the
+number of prefixes this call added. `catalogGeneration` is the catalog generation after the write.
+
+### `SqliteBootstrapIntegrity`
+
+```ts api="@rolebook/sharing-sqlite"
+interface SqliteBootstrapIntegrity {
+  readonly resourceType: string;
+  readonly descriptorDigest: string;
+  readonly profileId: string;
+  readonly policyStoreId: string;
+}
+```
+
+`descriptorDigest` is the `sha256:` identity of the bootstrap row. Pass this object as
+`groupGraph.integrity` when the adapter confirms structural corruption after the detecting
+transaction.
+
+### `createSqliteGroupGraphFacade`
+
+```ts api="@rolebook/sharing-sqlite"
+function createSqliteGroupGraphFacade(options: SqliteGroupGraphFacadeOptions): Readonly<{
+  activate(tenantId: string): Promise<SqliteGroupGraphOutcome>;
+  link(tenantId: string, child: ResourceRef, parent: ResourceRef): Promise<SqliteGroupGraphOutcome>;
+  unlink(tenantId: string, child: ResourceRef, parent: ResourceRef): Promise<SqliteGroupGraphOutcome>;
+  repairUnlink(tenantId: string, child: ResourceRef, parent: ResourceRef): Promise<SqliteGroupGraphOutcome>;
+  repairBatch(tenantId: string, start: boolean, limit: number): Promise<SqliteGroupGraphOutcome>;
+  release(tenantId: string): Promise<SqliteGroupGraphOutcome>;
+}>;
+```
+
+The command set matches the PostgreSQL facade. `repairBatch`'s `limit` is an integer from 1 through 64.
+A Core denial is `status: "denied"` with the decision left intact. A structural problem is
+`status: "refused"`. An unavailable graph throws `HierarchyUnavailableError`. Build a new graph with
+[`createSqliteGroupGraphControl()`](#createsqlitegroupgraphcontrol). This function is the lower
+facade for a caller that already holds `tables` and an authority object. `busyRetry` bounds retries
+when the immediate transaction finds the database locked.
+
+### `SqliteGroupGraphFacadeOptions`
+
+```ts api="@rolebook/sharing-sqlite"
+interface SqliteGroupGraphFacadeOptions {
+  readonly executor: ParameterizedSqliteExecutor;
+  readonly tables: HierarchyControlTableNames;
+  readonly teamType: string;
+  readonly identityStability: "registry_incarnation" | "ids_never_reused";
+  readonly authority: SqliteGroupGraphAuthority;
+  readonly busyRetry?: ImmediateRetryOptions;
+}
+```
+
+`executor` is the command connection. It is not a substitute for
+[`createBunSqliteQueryExecutor()`](#createbunsqlitequeryexecutor), which listing pages require.
+
+### `SqliteGroupGraphAuthority`
+
+```ts api="@rolebook/sharing-sqlite"
+interface SqliteGroupGraphAuthority {
+  readonly actor: ResourceRef;
+  readonly commands: GroupGraphCommands;
+  readonly integrity: SqliteBootstrapIntegrity;
+  readonly policyStore: PolicyStore;
+  readonly sharing: object;
+  readonly identity: ReturnType<typeof createSqliteLocalIdentityProjection>;
+  registry(tx: ParameterizedSqliteExecutor, tenantId: string): GroupRegistryReader;
+}
+```
+
+`actor` is the control subject. `commands` is the compiled control object. `integrity` is the
+first-party bootstrap provider, and its profile id matches `tables`. `policyStore` is the store the
+versioned sharing instance reads, and `sharing` is that instance. `identity` is the object
+[`createSqliteLocalIdentityProjection()`](#createsqlitelocalidentityprojection) returns; the command
+reads it inside the immediate transaction and revalidates its facts. A control actor whose groups
+include `teamType`, or a lineage fact, is `identity_unavailable`. `registry` reads group endpoints
+in that same transaction.
+[`createSqliteGroupGraphControl()`](#createsqlitegroupgraphcontrol) compiles that provider and those
+commands from the policy, the six permissions, the binding ids, and the bootstrap descriptor.
+
+### `SqliteGroupGraphOutcome`
+
+```ts api="@rolebook/sharing-sqlite"
+type SqliteGroupGraphOutcome = (GroupGraphApplyResult & {
+  readonly progress?: GroupGraphRepairProgress;
+}) | {
+  readonly status: "denied";
+  readonly decision: AuthorizationDecision;
+};
+```
+
+`progress` is set by a repair batch. `denied` is the Core decision.
+
+## Inherited access
+
+The supported way to switch on [inherited access](/docs/sharing/inheritance) (`sharing.inheritance/1`).
+
+### `enableSqliteInheritedReads`
+
+```ts api="@rolebook/sharing-sqlite"
+function enableSqliteInheritedReads(options: EnableSqliteInheritedReadsOptions): void;
+```
+
+Enables inherited reads on every type of `definition` that sets `inheritance: "ancestors"`, replacing the internal readiness gate. Call it once, after `defineSharing` and before `createVersionedSharing`. Every option is read once and every adapter is validated before any is changed. It throws when an inheriting type is not on a first-party SQLite adapter or its adapter has no `pageIdentity`, when the inheriting types do not share one control profile (the bootstrap provider's), when the definition includes an unrelated flat first-party type, when `identity` is not a first-party local identity projection, when the command map omits an opted-in type or its managed ancestors, or when `configurationGeneration` does not bind this definition and command map. Once a Sharing instance is built from a definition that opts a type in, that type's storage refuses every tenant that is not enrolled (`not_enrolled`) on every read, listing, command, protected write and governed call (lifecycle writers that initialize, delete or move a resource are not refused); enroll a tenant before it uses the type. See [inherited access](/docs/sharing/inheritance).
+
+### `EnableSqliteInheritedReadsOptions`
+
+```ts api="@rolebook/sharing-sqlite"
+interface EnableSqliteInheritedReadsOptions {
+  readonly definition: SharingDefinition;
+  readonly commands: HierarchyCommandsInput;
+  readonly configurationGeneration: string;
+  readonly authorityEpoch: string;
+  readonly identity: ReturnType<typeof createSqliteLocalIdentityProjection>;
+  readonly bootstrap: SqliteBootstrapIntegrity;
+}
+```
+
+`configurationGeneration` comes from `hierarchyConfigurationGeneration`. `identity` is the complete local identity projection; an enrolled tenant's reads resolve the actor from it in the read transaction and never consult the generic identity adapter. `bootstrap` is the profile's one bootstrap provider; pass the same object to the control facade.
+
+### `createSqliteHierarchyControl`
+
+```ts api="@rolebook/sharing-sqlite"
+function createSqliteHierarchyControl(options: CreateSqliteHierarchyControlOptions): SqliteInheritanceControl;
+```
+
+The actor-authorized hierarchy control facade. `forTenant({ tenantId, actor })` returns `enroll`, `activate`, `releaseQuarantine` and `repairHeights` (each needs the matching bootstrap action) and `structure` with `create`, `move` and `delete` (each needs the configured command permissions on the resources involved). Every action is one transaction decided by Rolebook; a non-applied outcome rolls back. It throws when the Sharing definition's opted-in types and the command map differ.
+
+### `CreateSqliteHierarchyControlOptions`
+
+```ts api="@rolebook/sharing-sqlite"
+interface CreateSqliteHierarchyControlOptions {
+  readonly sharing: VersionedResourceSharing<SharingResourceConfigurations>;
+  readonly policy: RolebookPolicy;
+  readonly commands: HierarchyCommandsInput;
+  readonly bootstrap: SqliteBootstrapIntegrity;
+  readonly authorityEpoch: string;
+  readonly configurationGeneration: string;
+  readonly immediateRetry?: ImmediateRetryOptions;
+}
+```
+
+Use the same `bootstrap`, `authorityEpoch` and `configurationGeneration` as the inherited read configuration.
+
+### `SqliteInheritanceControl`
+
+```ts api="@rolebook/sharing-sqlite"
+interface SqliteInheritanceControl {
+  previewPublishReadmission(input: ReadmissionPreviewInput & {
+    readonly tenantId: string;
+    readonly actor: ResourceRef;
+  }): Promise<ReadmissionPreviewResult>;
+  forTenant(scope: {
+    readonly tenantId: string;
+    readonly actor: ResourceRef;
+  }): {
+    previewPublishReadmission(input: ReadmissionPreviewInput): Promise<ReadmissionPreviewResult>;
+    enroll(input: {
+      readonly idempotencyKey: string;
+    }): Promise<SqliteHierarchyControlResult>;
+    enrollForAdoption(input: { readonly idempotencyKey: string }): Promise<SqliteHierarchyControlResult>;
+    adoptBatch(input: {
+      readonly idempotencyKey: string;
+      readonly placements: readonly AdoptionPlacement[];
+    }): Promise<SqliteHierarchyControlResult>;
+    activate(input: {
+      readonly idempotencyKey: string;
+    }): Promise<SqliteHierarchyControlResult>;
+    releaseQuarantine(input: {
+      readonly idempotencyKey: string;
+    }): Promise<HierarchyControlResult>;
+    repairHeights(): Promise<HierarchyControlResult>;
+    readonly structure: ReturnType<SqliteHierarchyControl["forTenant"]>["structure"];
+  };
+}
+```
+
+The facade `createSqliteHierarchyControl` returns. After the actor is authorized, `enroll`, `activate` and `releaseQuarantine` answer `unlinked_resources`, on the same control transaction and before changing tenant state, while the tenant has a row of an inheriting type that the managed hierarchy does not place or a hierarchy link whose physical resource row is missing. To enroll initialized flat resources, use `enrollForAdoption` and place them with `adoptBatch`. See [Adopting existing resources](/docs/sharing/inheritance#adopting-existing-resources).
+
+### `SqliteHierarchyControlResult`
+
+```ts api="@rolebook/sharing-sqlite"
+type SqliteHierarchyControlResult = HierarchyControlResult;
+```
+
+An actor control action's answer. Through this facade `enroll`, `activate` and `releaseQuarantine` may also answer `unlinked_resources` with the first unplaced type, after the actor is authorized.
+
+### `runSqliteHierarchyInventory`
+
+```ts api="@rolebook/sharing-sqlite"
+function runSqliteHierarchyInventory(control: SqliteInheritanceControl, tenantId: string, batchSize?: number): Promise<HierarchyControlJobResult>;
+```
+
+One bounded, resumable batch of the activation inventory for a tenant in `building`: call it until it answers `complete`, then `activate`. An operator job, not an actor command; it changes no authority. Activation refuses while any stored membership on a would-be inheriting scope carries an allow that would reach further.
+
+### `createSqliteBootstrapIntegrity`
+
+```ts api="@rolebook/sharing-sqlite"
+function createSqliteBootstrapIntegrity(options: {
+  readonly controlPrefix?: string;
+  readonly policyStore: {
+    readonly tablePrefix: string;
+  };
+  readonly descriptor: SqliteBootstrapRowDescriptor;
+}): SqliteBootstrapIntegrity;
+```
+
+The profile's bootstrap integrity provider over the application table that holds each tenant's bootstrap row (the resource the bootstrap actions are checked on). Inherited reads prove the row in their own snapshot; commands lock it.
+
+### `SqliteBootstrapRowDescriptor`
+
+```ts api="@rolebook/sharing-sqlite"
+interface SqliteBootstrapRowDescriptor {
+  readonly resourceType: string;
+  readonly table: string;
+  readonly tenantColumn: string;
+  readonly idColumn: string;
+  readonly versionColumn: string;
+  readonly incarnationColumn: string;
+  readonly fields?: readonly {
+    readonly field: string;
+    readonly column: string;
+    readonly codec: "text" | "boolean" | "safe-integer";
+    readonly nullable?: boolean;
+  }[];
+}
+```
+
+Where the bootstrap row lives: its table and the tenant, id, version and incarnation columns, plus optional fields the bootstrap resource exposes to policy conditions.
+
+### `HierarchyControlResult`
+
+An actor control action's answer (`enrolled`, `already_enrolled`, `activated`, `inventory_incomplete`, `released`, `verifying`, `repairing`, `repaired`, `not_enrolled`, `denied`, `conflict`, `unlinked_resources`, `adopted`, `not_initialized`, `invalid_state`). `denied` and `conflict` are ordinary outcomes; tenant-level unavailability throws `HierarchyUnavailableError`. Declared by the control runtime this package bundles; it has no signature block here.
+
+### `HierarchyControlJobResult`
+
+An operator job's answer. The inventory answers `progress` until it is `complete`. Declared by the control runtime this package bundles; it has no signature block here.
+
+## Lifecycle
+
+### `InitializeSqliteSharingResourceInput`
+
+```ts api="@rolebook/sharing-sqlite"
+interface InitializeSqliteSharingResourceInput {
+  readonly tenantId: string;
+  readonly resourceId: string;
+  readonly owner: OwnerRef;
+  readonly actor: ResourceRef;
+  readonly occurredAt: Date;
+}
+```
+
+### `InitializeSqliteSharingResourceResult`
+
+```ts api="@rolebook/sharing-sqlite"
+type InitializeSqliteSharingResourceResult =
+  | "applied"
+  | "already_initialized"
+  | "identity_ineligible"
+  | "owner_mismatch"
+  | "group_owner"
+  | "not_found";
+```
+
+### `DeleteSqliteResourceInTransactionInput`
+
+```ts api="@rolebook/sharing-sqlite"
+interface DeleteSqliteResourceInTransactionInput extends SqliteLifecycleInput {
+  readonly tenantId: string;
+  readonly resourceId: string;
+  readonly deleteResource: (
+    transaction: ImmediateSqliteTransaction,
+  ) => Promise<SqliteLifecycleApplicationResult>;
+}
+```
+
+A deletion and your `deleteResource` callback; see [lifecycle](/docs/sharing-sqlite/operations#lifecycle).
+
+### `MoveSqliteResourceInTransactionInput`
+
+```ts api="@rolebook/sharing-sqlite"
+interface MoveSqliteResourceInTransactionInput extends SqliteLifecycleInput {
+  readonly fromTenantId: string;
+  readonly toTenantId: string;
+  readonly resourceId: string;
+  readonly resultingResourceVersion: string;
+  readonly moveResource: (
+    transaction: ImmediateSqliteTransaction,
+  ) => Promise<SqliteLifecycleApplicationResult>;
+}
+```
+
+A move and your `moveResource` callback.
+
+### `SqliteLifecycleApplicationResult`
+
+```ts api="@rolebook/sharing-sqlite"
+type SqliteLifecycleApplicationResult = "applied" | "not_found" | "conflict";
+```
+
+What your lifecycle callback returns.
+
+### `SqliteLifecycleResult`
+
+```ts api="@rolebook/sharing-sqlite"
+type SqliteLifecycleResult =
+  | "applied"
+  | "already_applied"
+  | "not_found"
+  | "conflict"
+  | "identity_ineligible";
+```
+
+What a lifecycle method returns.
+
+## Fences
+
+### `SqliteEligibilityFence`
+
+```ts api="@rolebook/sharing-sqlite"
+type SqliteEligibilityFence = (input: {
+  readonly executor: ParameterizedSqliteExecutor;
+  readonly tenantId: string;
+  readonly subjects: readonly ResourceRef[];
+  readonly ownerCandidates?: readonly ResourceRef[];
+}) => Promise<boolean>;
+```
+
+Verifies tenant eligibility under the write lock; may refuse `ownerCandidates`. Only `true` counts.
+
+### `SqliteEligibilityReader`
+
+```ts api="@rolebook/sharing-sqlite"
+type SqliteEligibilityReader = (input: {
+  readonly executor: ParameterizedSqliteExecutor;
+  readonly tenantId: string;
+  readonly subjects: readonly ResourceRef[];
+  readonly evaluatedAt: string;
+}) => Promise<SqliteEligibilityEvidence>;
+```
+
+The evidence form of a `SqliteEligibilityFence`, used by listing pages. It gives the same answer from the
+same authoritative rows, read through `executor`, which is the page's read-only transaction; that connection
+refuses writes. Judge every time-dependent fact at `evaluatedAt`, the page's instant, and never by the
+database's later clock.
+
+`createSqliteMembershipEligibilityFence()` and `createSqliteLocalIdentityProjection().lockEligibleSubjects`
+carry their own reader, recognized by provenance. If you wrap one of them in a function of your own, the
+wrapper is a custom fence: pass a reader wrapped the same way as `readEligibleSubjects`.
+
+### `SqliteEligibilityEvidence`
+
+```ts api="@rolebook/sharing-sqlite"
+interface SqliteEligibilityEvidence {
+  readonly eligible: boolean;
+  readonly expiryDependencies: readonly string[];
+}
+```
+
+What a reader returns. `eligible` must be a boolean, and only `true` makes the subjects eligible; an actor it
+refuses receives an empty exhausted page. `expiryDependencies` lists every instant at which a time-sensitive
+fact behind the answer changes it: a membership or projection expiry, and equally the end of a refusing
+condition. Each is an ISO 8601 UTC instant with exactly three fractional digits; SQLite pages compare whole
+milliseconds. Leave it empty only when the answer depends on no time. The page seals all of them, and one
+that passes before the seal refuses the page with `expiry_crossed`. A boolean, a missing field, or a
+malformed instant is `identity_evidence_missing`, never a page.
+
+### `createSqliteMembershipEligibilityFence`
+
+```ts api="@rolebook/sharing-sqlite"
+function createSqliteMembershipEligibilityFence(
+  descriptor: SqliteMembershipEligibilityDescriptor,
+): SqliteEligibilityFence;
+```
+
+A fence over an organization-member table, requiring exactly one row with the exact tenant and subject. It
+carries its own listing reader, which reads the same rows and declares no expiry, because row existence
+depends on no time.
+
+### `SqliteMembershipEligibilityDescriptor`
+
+```ts api="@rolebook/sharing-sqlite"
+interface SqliteMembershipEligibilityDescriptor {
+  readonly table: QualifiedIdentifier;
+  readonly tenantColumn: string;
+  readonly subjectIdColumn: string;
+  readonly subjectType?: string;
+}
+```
+
+### `SqliteInvitationRecipientFence`
+
+```ts api="@rolebook/sharing-sqlite"
+type SqliteInvitationRecipientFence = (input: {
+  readonly executor: ParameterizedSqliteExecutor;
+  readonly verification: InvitationRecipientFenceInput;
+}) => Promise<boolean>;
+```
+
+### `createSqliteEmailInvitationRecipientFence`
+
+```ts api="@rolebook/sharing-sqlite"
+function createSqliteEmailInvitationRecipientFence(
+  descriptor: SqliteEmailInvitationRecipientFenceDescriptor,
+): SqliteInvitationRecipientFence;
+```
+
+Requires a verified email equal to the invitation's (the verification flag stored as the integer 1).
+
+### `SqliteEmailInvitationRecipientFenceDescriptor`
+
+```ts api="@rolebook/sharing-sqlite"
+interface SqliteEmailInvitationRecipientFenceDescriptor {
+  readonly membershipTable: QualifiedIdentifier;
+  readonly membershipTenantColumn: string;
+  readonly membershipSubjectIdColumn: string;
+  readonly userTable: QualifiedIdentifier;
+  readonly userIdColumn: string;
+  readonly userEmailColumn: string;
+  readonly userEmailVerifiedColumn: string;
+  readonly subjectType?: string;
+  readonly emailNormalization?: "lower_trim" | "exact";
+}
+```
+
+### `SqliteAuthorizationFactFence`
+
+```ts api="@rolebook/sharing-sqlite"
+type SqliteAuthorizationFactFence = (input: {
+  readonly executor: ParameterizedSqliteExecutor;
+  readonly tenantId: string;
+  readonly facts: readonly TransactionalAuthorizationFact[];
+}) => Promise<SqliteAuthorizationFactFenceResult>;
+```
+
+`true` proceeds, `"conflict"` re-authorizes, anything else is `identity_ineligible`.
+
+### `SqliteAuthorizationFactFenceResult`
+
+```ts api="@rolebook/sharing-sqlite"
+type SqliteAuthorizationFactFenceResult = boolean | "conflict";
+```
+
+### `createSqliteWorkspaceRoleAuthorizationFactFence`
+
+```ts api="@rolebook/sharing-sqlite"
+function createSqliteWorkspaceRoleAuthorizationFactFence(
+  descriptor: SqliteWorkspaceRoleAuthorizationFactDescriptor,
+): SqliteAuthorizationFactFence;
+```
+
+Compares the exact tenant, subject, membership ID, and role behind mapped workspace assignments.
+
+### `SqliteWorkspaceRoleAuthorizationFactDescriptor`
+
+```ts api="@rolebook/sharing-sqlite"
+interface SqliteWorkspaceRoleAuthorizationFactDescriptor
+  extends SqliteMembershipEligibilityDescriptor {
+  readonly factType: string;
+  readonly memberIdColumn: string;
+  readonly roleColumn: string;
+}
+```
+
+## @rolebook/sharing-sqlite/guardrails
+
+`import { ... } from "@rolebook/sharing-sqlite/guardrails"`. The durable approval store for
+[`@rolebook/guardrails`](/docs/guardrails). Needs the optional peer `@rolebook/guardrails` `^1.0.0`.
+The root entry never references that package, so an application without guardrails does not
+install it.
+
+### `createSqliteApprovalStore`
+
+```ts api="@rolebook/sharing-sqlite/guardrails"
+function createSqliteApprovalStore(options: SqliteApprovalStoreOptions): ApprovalStore;
+```
+
+A guardrails `ApprovalStore` backed by SQLite: approval requests and their decisions persist in
+the main database and survive restarts. Apply the approval-store migrations first.
+
+### `SqliteApprovalStoreOptions`
+
+```ts api="@rolebook/sharing-sqlite/guardrails"
+interface SqliteApprovalStoreOptions {
+  readonly executor: ParameterizedSqliteExecutor;
+  readonly tablePrefix?: string;
+}
+```
+
+The executor and an optional table prefix (`rolebook` when omitted).
+
+### `createSqliteApprovalStoreMigrations`
+
+```ts api="@rolebook/sharing-sqlite/guardrails"
+function createSqliteApprovalStoreMigrations(options?: {
+  readonly tablePrefix?: string;
+}): readonly {
+  readonly name: string;
+  readonly sql: string;
+}[];
+```
+
+The ordered migrations that create the approval-store tables, for a migration runner you own.
+
+### `applySqliteApprovalStoreMigrations`
+
+```ts api="@rolebook/sharing-sqlite/guardrails"
+function applySqliteApprovalStoreMigrations(executor: ParameterizedSqliteExecutor, options?: {
+  readonly tablePrefix?: string;
+}): Promise<void>;
+```
+
+Applies the approval-store migrations through the executor.
+
+
+## Migrations
+
+### `applyResourceSharingMigrations`
+
+```ts api="@rolebook/sharing-sqlite"
+function applyResourceSharingMigrations(
+  executor: ParameterizedSqliteExecutor,
+  descriptor: SqliteResourceDescriptor,
+  retry?: ImmediateRetryOptions,
+): Promise<void>;
+```
+
+Validates and migrates one descriptor's schema in one retried `BEGIN IMMEDIATE` transaction. See [migrations](/docs/sharing-sqlite/migrations).
+
+### `applyResourceSharingRollbackMigrations`
+
+```ts api="@rolebook/sharing-sqlite"
+function applyResourceSharingRollbackMigrations(
+  executor: ParameterizedSqliteExecutor,
+  descriptor: SqliteResourceDescriptor,
+  options?: ResourceSharingRollbackOptions,
+  retry?: ImmediateRetryOptions,
+): Promise<void>;
+```
+
+Checks the descriptor registry and drops sharing-owned state in one transaction; keeps audit unless `dropAudit`.
+
+### `createResourceSharingMigrations`
+
+```ts api="@rolebook/sharing-sqlite"
+function createResourceSharingMigrations(
+  descriptor: SqliteResourceDescriptor,
+): readonly ResourceSharingMigration[];
+```
+
+The DDL a fresh database receives, for review. Do not run it yourself.
+
+### `createResourceSharingRollbackMigrations`
+
+```ts api="@rolebook/sharing-sqlite"
+function createResourceSharingRollbackMigrations(
+  descriptor: SqliteResourceDescriptor,
+  options?: ResourceSharingRollbackOptions,
+): readonly ResourceSharingRollbackMigration[];
+```
+
+The rollback steps with their data loss, for review.
+
+### `ResourceSharingMigration`
+
+```ts api="@rolebook/sharing-sqlite"
+interface ResourceSharingMigration {
+  readonly name: string;
+  readonly sql: string;
+}
+```
+
+### `ResourceSharingRollbackMigration`
+
+```ts api="@rolebook/sharing-sqlite"
+interface ResourceSharingRollbackMigration {
+  readonly name: string;
+  readonly sql: string;
+  readonly dataLoss?: string;
+}
+```
+
+### `ResourceSharingRollbackOptions`
+
+```ts api="@rolebook/sharing-sqlite"
+interface ResourceSharingRollbackOptions {
+  readonly dropAudit?: boolean;
+}
+```
+
+### `sharingTables`
+
+```ts api="@rolebook/sharing-sqlite"
+function sharingTables(descriptor: SqliteResourceDescriptor): SharingTableNames;
+```
+
+The sharing table names for a descriptor.
+
+### `SharingTableNames`
+
+```ts api="@rolebook/sharing-sqlite"
+interface SharingTableNames {
+  readonly binding: string;
+  readonly owner: string;
+  readonly member: string;
+  readonly invitation: string;
+  readonly audit: string;
+  readonly idempotency: string;
+  readonly lifecycle: string;
+  readonly revisionFloor: string;
+  readonly importReceipt: string;
+}
+```
+
+### `quoteIdentifier`
+
+```ts api="@rolebook/sharing-sqlite"
+function quoteIdentifier(identifier: QualifiedIdentifier): string;
+```
+
+Validates and double-quotes an identifier.
+
+### `QualifiedIdentifier`
+
+```ts api="@rolebook/sharing-sqlite"
+type QualifiedIdentifier = string | readonly string[];
+```
+
+## Policy store
+
+### `createSqlitePolicyStore`
+
+```ts api="@rolebook/sharing-sqlite"
+function createSqlitePolicyStore(options: CreateSqlitePolicyStoreOptions): PolicyStore;
+```
+
+A `PolicyStore` on SQLite, with busy retries.
+
+### `CreateSqlitePolicyStoreOptions`
+
+```ts api="@rolebook/sharing-sqlite"
+interface CreateSqlitePolicyStoreOptions {
+  readonly executor: ParameterizedSqliteExecutor;
+  readonly tablePrefix?: string;
+  readonly busyRetry?: ImmediateRetryOptions;
+}
+```
+
+`executor`, `tablePrefix` (default `rolebook`), `busyRetry`.
+
+### `createSqlitePolicyFence`
+
+```ts api="@rolebook/sharing-sqlite"
+function createSqlitePolicyFence(options?: {
+  readonly tablePrefix?: string;
+}): SqlitePolicyFence;
+```
+
+The policy fence for `fencePolicy`. Use the store's `tablePrefix`.
+
+### `SqlitePolicyFence`
+
+```ts api="@rolebook/sharing-sqlite"
+type SqlitePolicyFence = (input: {
+  readonly executor: ParameterizedSqliteExecutor;
+  readonly tenantId: string;
+  readonly expectedPolicy: ExpectedPolicy;
+}) => Promise<PolicyFenceResult>;
+```
+
+### `applyPolicyStoreMigrations`
+
+```ts api="@rolebook/sharing-sqlite"
+function applyPolicyStoreMigrations(
+  executor: ParameterizedSqliteExecutor,
+  options?: {
+    readonly tablePrefix?: string;
+    readonly retry?: ImmediateRetryOptions;
+  },
+): Promise<void>;
+```
+
+Creates or validates the policy-store tables in one `BEGIN IMMEDIATE` transaction.
+
+### `createPolicyStoreMigrations`
+
+```ts api="@rolebook/sharing-sqlite"
+function createPolicyStoreMigrations(options?: {
+  readonly tablePrefix?: string;
+}): readonly ResourceSharingMigration[];
+```
+
+The policy-store DDL, for review.
+
+### `createPolicyStoreRollbackMigrations`
+
+```ts api="@rolebook/sharing-sqlite"
+function createPolicyStoreRollbackMigrations(options?: {
+  readonly tablePrefix?: string;
+}): readonly ResourceSharingRollbackMigration[];
+```
+
+The policy-store rollback steps. The first step refuses while the hierarchy policy catalog holds
+any registered descriptor; run every step in one transaction, as
+`applyPolicyStoreRollbackMigrations` does.
+
+### `applyPolicyStoreRollbackMigrations`
+
+```ts api="@rolebook/sharing-sqlite"
+function applyPolicyStoreRollbackMigrations(
+  executor: ParameterizedSqliteExecutor,
+  options?: { readonly tablePrefix?: string; readonly retry?: ImmediateRetryOptions },
+): Promise<void>;
+```
+
+Runs the guard and every drop in one `BEGIN IMMEDIATE` transaction.
+
+### `policyStoreTables`
+
+```ts api="@rolebook/sharing-sqlite"
+function policyStoreTables(tablePrefix?: string): PolicyStoreTableNames;
+```
+
+The policy-store table names for a prefix.
+
+### `PolicyStoreTableNames`
+
+```ts api="@rolebook/sharing-sqlite"
+interface PolicyStoreTableNames {
+  readonly version: string;
+  readonly active: string;
+  readonly activation: string;
+  readonly tenantRole: string;
+  readonly tenantRoleRevision: string;
+  readonly audit: string;
+}
+```
+
+## Executor and transactions
+
+### `ParameterizedSqliteExecutor`
+
+```ts api="@rolebook/sharing-sqlite"
+interface ParameterizedSqliteExecutor {
+  query<TRow extends SqlRow = SqlRow>(
+    sql: string,
+    values?: readonly SqlValue[],
+  ): Promise<SqlResult<TRow>>;
+  transaction<T>(
+    options: SqliteTransactionOptions,
+    operation: (transaction: ParameterizedSqliteExecutor) => Promise<T>,
+  ): Promise<T>;
+}
+```
+
+The executor seam: one-statement queries with `?` parameters, and immediate or deferred transactions.
+
+### `SqliteTransactionOptions`
+
+```ts api="@rolebook/sharing-sqlite"
+interface SqliteTransactionOptions {
+  readonly behavior: "immediate" | "deferred";
+}
+```
+
+### `ImmediateSqliteTransaction`
+
+```ts api="@rolebook/sharing-sqlite"
+type ImmediateSqliteTransaction = ParameterizedSqliteExecutor & {
+  readonly [immediateTransaction]: true;
+};
+```
+
+An executor branded as a `BEGIN IMMEDIATE` transaction.
+
+### `SqlResult`
+
+```ts api="@rolebook/sharing-sqlite"
+interface SqlResult<TRow extends SqlRow = SqlRow> {
+  readonly rows: readonly TRow[];
+  readonly rowCount: number;
+}
+```
+
+### `SqlRow`
+
+```ts api="@rolebook/sharing-sqlite"
+type SqlRow = Readonly<Record<string, unknown>>;
+```
+
+### `SqlValue`
+
+```ts api="@rolebook/sharing-sqlite"
+type SqlValue = string | number | bigint | null | Uint8Array;
+```
+
+### `asImmediateSqliteTransaction`
+
+```ts api="@rolebook/sharing-sqlite"
+function asImmediateSqliteTransaction(
+  transaction: ParameterizedSqliteExecutor,
+): ImmediateSqliteTransaction;
+```
+
+Compile-time assertion that a transaction your driver opened is `BEGIN IMMEDIATE`.
+
+### `withImmediateRetry`
+
+```ts api="@rolebook/sharing-sqlite"
+function withImmediateRetry<T>(
+  executor: ParameterizedSqliteExecutor,
+  operation: (transaction: ImmediateSqliteTransaction) => Promise<T>,
+  options?: ImmediateRetryOptions,
+): Promise<T>;
+```
+
+Runs an idempotent unit of work in a busy-retried `BEGIN IMMEDIATE` transaction.
+
+### `withImmediateTransaction`
+
+```ts api="@rolebook/sharing-sqlite"
+function withImmediateTransaction<T>(
+  executor: ParameterizedSqliteExecutor,
+  operation: (transaction: ImmediateSqliteTransaction) => Promise<T>,
+  options?: ImmediateRetryOptions,
+): Promise<T>;
+```
+
+Runs caller-owned application and sharing work in one busy-retried `BEGIN IMMEDIATE` transaction.
+
+### `ImmediateRetryOptions`
+
+```ts api="@rolebook/sharing-sqlite"
+interface ImmediateRetryOptions {
+  readonly attempts?: number;
+  readonly wait?: (milliseconds: number) => Promise<void>;
+  readonly backoffMs?: (retry: number) => number;
+}
+```
+
+`attempts` (default 10, at most 100, including the first), `backoffMs` (0 to 1,000 ms), `wait`.
+
+### `isRetryableBusyError`
+
+```ts api="@rolebook/sharing-sqlite"
+function isRetryableBusyError(error: unknown): boolean;
+```
+
+True for `SQLITE_BUSY` and its extended codes and `SQLITE_LOCKED_SHAREDCACHE`, across drivers and `cause` chains.
+
+## Errors
+
+### `InvalidSqliteCursorError`
+
+```ts api="@rolebook/sharing-sqlite"
+class InvalidSqliteCursorError extends InvalidCursorError {
+  constructor();
+}
+```
+
+A listing cursor that is not a non-empty string of at most 128 characters. An `InvalidCursorError`.
+
+### `InvalidSqliteAuditCursorError`
+
+```ts api="@rolebook/sharing-sqlite"
+class InvalidSqliteAuditCursorError extends InvalidCursorError {
+  constructor(message?: string);
+}
+```
+
+A refused audit cursor. An `InvalidCursorError`.
+
+### `SqliteSharingRowError`
+
+```ts api="@rolebook/sharing-sqlite"
+class SqliteSharingRowError extends Error {
+  readonly code: "SQLITE_SHARING_ROW_INVALID";
+  readonly table: string;
+  readonly reason: string;
+  constructor(table: string, reason: string);
+}
+```
+
+An invitation, owner, or audit row that does not decode, or an audit cursor that cannot be issued.
+
+### `SqliteLifecycleConflictError`
+
+```ts api="@rolebook/sharing-sqlite"
+class SqliteLifecycleConflictError extends Error {
+  readonly code: "SQLITE_LIFECYCLE_CONFLICT";
+  constructor(message: string);
+}
+```
+
+A lifecycle postcondition failed; the transaction is rollback-only.
+
+### `SqliteJournalModeError`
+
+```ts api="@rolebook/sharing-sqlite"
+class SqliteJournalModeError extends Error {
+  readonly code: "SQLITE_JOURNAL_MODE_UNSUPPORTED";
+  constructor();
+}
+```
+
+A file database is not in WAL mode (`SQLITE_JOURNAL_MODE_UNSUPPORTED`).
+
+### `SqliteForeignKeysDisabledError`
+
+```ts api="@rolebook/sharing-sqlite"
+class SqliteForeignKeysDisabledError extends Error {
+  readonly code: "SQLITE_FOREIGN_KEYS_DISABLED";
+  constructor();
+}
+```
+
+A write transaction found `PRAGMA foreign_keys` off.
+
+### `PolicyStoreRowError`
+
+```ts api="@rolebook/sharing-sqlite"
+class PolicyStoreRowError extends Error {
+  readonly table: string;
+  readonly reason: string;
+  constructor(table: string, reason: string);
+}
+```
+
+A policy-store row that does not decode. `isPolicyStoreRowError` recognizes it.
+
+## @rolebook/sharing-sqlite/bun
+
+`import { ... } from "@rolebook/sharing-sqlite/bun"`. Typed structurally, so it never imports `bun:sqlite` and type-checks without bun types.
+
+### `createBunSqliteExecutor`
+
+```ts api="@rolebook/sharing-sqlite/bun"
+type OwnedDatabase = BunSqliteDatabaseLike & { close(): void };
+type OwnedExecutor = ParameterizedSqliteExecutor & { close(): Promise<void> };
+
+function createBunSqliteExecutor(
+  open: () => OwnedDatabase,
+  options?: BunSqliteExecutorOptions,
+): OwnedExecutor;
+function createBunSqliteExecutor(
+  database: BunSqliteDatabaseLike,
+  options?: BunSqliteExecutorOptions,
+): ParameterizedSqliteExecutor;
+```
+
+Passing a factory such as `createBunSqliteExecutor(() => new Database(path))` gives the executor
+ownership of the new connection. Its asynchronous `close()` drains queued operations and closes
+the database. Passing an existing handle leaves ownership with the caller.
+
+An executor over one bun:sqlite `Database` (or any synchronous driver of the same shape). It queues
+every statement and transaction on the connection, fails fast instead of deadlocking when code inside a
+transaction calls the outer executor, prepares a fresh statement for every call, enables foreign keys, and
+throws unless `busy_timeout` is 0.
+
+### `OwnedDatabase`
+
+A `BunSqliteDatabaseLike` handle with a synchronous `close()` method, returned by the factory passed to `createBunSqliteExecutor()`.
+
+### `OwnedExecutor`
+
+A `ParameterizedSqliteExecutor` with an asynchronous `close(): Promise<void>` method that drains in-flight work and closes its private database connection.
+
+### `BunSqliteExecutorOptions`
+
+```ts api="@rolebook/sharing-sqlite/bun"
+interface BunSqliteExecutorOptions {
+  readonly enableForeignKeys?: boolean;
+  readonly allowBusyTimeout?: boolean;
+}
+```
+
+`enableForeignKeys` (default `true`) and `allowBusyTimeout` (default `false`).
+
+### `BunSqliteDatabaseLike`
+
+```ts api="@rolebook/sharing-sqlite/bun"
+interface BunSqliteDatabaseLike {
+  prepare(sql: string): BunSqliteStatementLike;
+  readonly inTransaction: boolean;
+}
+```
+
+`prepare(sql)` must return a newly prepared statement on every call, never a cached one.
+
+### `BunSqliteStatementLike`
+
+```ts api="@rolebook/sharing-sqlite/bun"
+interface BunSqliteStatementLike {
+  readonly columnNames: readonly string[];
+  all(...values: SqlValue[]): unknown[];
+  run(...values: SqlValue[]): {
+    readonly changes: number | bigint;
+  };
+  finalize?(): void;
+}
+```
+
+## @rolebook/sharing-sqlite/bun-query
+
+`import { ... } from "@rolebook/sharing-sqlite/bun-query"`. Bun only. The executor that
+[named authorized queries](/docs/sharing/authorized-queries) require.
+
+### `createBunSqliteQueryExecutor`
+
+```ts api="@rolebook/sharing-sqlite/bun-query"
+function createBunSqliteQueryExecutor(options: {
+  readonly filename: string;
+  readonly maxConnections?: number;
+}): SqliteQueryExecutor;
+```
+
+Runs every connection in a library-owned Bun worker thread: one persistent worker per connection, each
+running a fixed module shipped in this package and receiving only SQL text and bound values. A
+synchronous bun:sqlite call cannot be stopped by a timer in the thread that runs it; here a query
+page's deadline answers at once while the page's worker is terminated, which takes effect when its
+SQLite call returns.
+`filename` is an absolute local path in canonical form
+(URIs, `:memory:`, relative paths and `//` or UNC network roots are refused), and `maxConnections` an
+integer from 1 to 32 (default 4). Invalid options throw `QueryConfigurationError`. Construction does
+no I/O; workers start when work needs them.
+
+The file must already exist with `PRAGMA encoding` UTF-8 and `PRAGMA journal_mode` WAL: a worker
+never creates, converts or migrates it, and any other encoding or journal mode fails with
+`QueryConfigurationError`. Each worker turns `PRAGMA foreign_keys` on and sets `PRAGMA synchronous = FULL`. It keeps the whole
+[`ParameterizedSqliteExecutor`](#parameterizedsqliteexecutor) contract: deferred and immediate
+transactions, sticky rollback after a caught SQL error, nested and finished transactions refused,
+and `SqliteCommitOutcomeUnknownError` for a `COMMIT` whose outcome is unknown. `query()` refuses
+transaction-control statements, and connection settings, `ATTACH` and temporary tables apply to one
+pooled connection only. One message is capped at 2 MiB of UTF-8 in each direction; an oversized
+request or result fails with `code: "QUERY_UNAVAILABLE"`, and a writing statement outside a
+transaction whose result is refused this way has still run.
+
+Pass the same object to `createSqliteSharingAdapter()`, `createSqlitePolicyStore()` and
+`createSqliteAuthorizedQueries()`. `createSqliteProtectedWriteAdapter()` accepts it too; see
+[on the worker executor](/docs/sharing-sqlite/protected-updates#on-the-worker-executor).
+
+### `SqliteQueryExecutor`
+
+```ts api="@rolebook/sharing-sqlite/bun-query"
+interface SqliteQueryExecutor extends ParameterizedSqliteExecutor {
+  close(): Promise<void>;
+  readonly [sqliteQueryExecutor]: true;
+}
+```
+
+`[sqliteQueryExecutor]` is a compile-time brand; the query factory checks provenance against the
+executors this package created, not the shape. `close()` refuses new work, terminates the workers
+this executor owns and resolves once every exit is confirmed; when that takes longer than 1,000 ms it
+rejects with [`QueryCloseError`](#querycloseerror), and a later call waits on the same cleanup again.
+A caller whose `COMMIT`, or statement outside a transaction, was in flight gets
+`SqliteCommitOutcomeUnknownError`: a killed worker may have committed, so reconcile before retrying.
+Terminating a worker stops it only when the SQLite call it is in returns, so a statement that never
+returns keeps its connection slot and `close()` keeps rejecting.
+
+`QueryCloseError` is also exported here; its declaration is under
+[named authorized queries](#querycloseerror).
+
+## @rolebook/sharing-sqlite/libsql
+
+`import { createLibsqlExecutor } from "@rolebook/sharing-sqlite/libsql"`. Needs the optional peer `@libsql/client` `>=0.17.0 <0.18.0`.
+
+### `createLibsqlExecutor`
+
+```ts api="@rolebook/sharing-sqlite/libsql"
+function createLibsqlExecutor(client: Client): ParameterizedSqliteExecutor;
+```
+
+An executor over a **local** `@libsql/client` (`file:` URL or `:memory:`). Throws a `TypeError` for a
+remote client. Binds integral numbers as integers, runs each query behind a schema read so result
+columns are named from the current schema, and refuses top-level transaction-control statements in
+`query()` (use `transaction()` instead).
+
+## Protected application updates
+
+See [the protected and managed update guide](/docs/sharing-sqlite/protected-updates) for authority setup, transaction guarantees, recovery and supported schema boundaries.
+
+Configure `delegatedAttempts` and `delegatedWriteAuthority` to enable scoped delegated writes. Pass `DelegatedWriteOptions` after the intent. For a raw protected update, pass the callback last. [Delegated authority](/docs/sharing/delegated-authority) describes the profiles and retry semantics.
+
+### `createSqliteProtectedWriteAdapter`
+
+```ts api="@rolebook/sharing-sqlite"
+function createSqliteProtectedWriteAdapter(options: CreateSqliteProtectedWriteAdapterOptions): Readonly<{
+  receiptRoute(): object;
+  forScope: (value: TenantContext) => Readonly<{
+    resolveOutcome: (token: DelegatedAttemptHandle, proposed?: {
+      intent: unknown;
+    }) => Promise<ResolvedOutcome>;
+    resolveOutcomeForIntent: (token: DelegatedAttemptHandle, intent: unknown) => Promise<ResolvedOutcome>;
+    withManagedMove(value: ManagedMoveIntent, delegated?: DelegatedWriteOptions): Promise<ProtectedWriteResult>;
+    lookupManagedMoveReceipt(value: ManagedMoveIntent): Promise<MutationReceipt | undefined>;
+    withManagedDelete(value: ManagedDeleteIntent, delegated?: DelegatedWriteOptions): Promise<ProtectedWriteResult>;
+    lookupManagedDeleteReceipt(value: ManagedDeleteIntent): Promise<MutationReceipt | undefined>;
+    withManagedUpdates(value: ManagedUpdateBatchIntent, delegated?: DelegatedWriteOptions): Promise<ProtectedWriteResult>;
+    lookupManagedUpdatesReceipt(value: ManagedUpdateBatchIntent): Promise<MutationReceipt | undefined>;
+    withAuthorizedTransaction: {
+      (value: ProtectedUpdateIntent, delegated: DelegatedWriteOptions, operation: (guard: ProtectedUpdateGuard) => Promise<unknown>): Promise<ProtectedWriteResult>;
+      (value: ProtectedUpdateIntent, operation: (guard: ProtectedUpdateGuard) => Promise<unknown>): Promise<ProtectedWriteResult>;
+    };
+    withManagedUpdate(value: ManagedUpdateIntent, delegated?: DelegatedWriteOptions): Promise<ProtectedWriteResult>;
+    lookupManagedReceipt(value: ManagedUpdateIntent): Promise<MutationReceipt | undefined>;
+    lookupReceipt(value: ProtectedUpdateIntent): Promise<MutationReceipt | undefined>;
+  }>;
+  delegatedDispatchOptions(): DelegatedDispatchOptions<ImmediateSqliteTransaction>;
+}>;
+```
+### `ProtectedWriteDeniedError`
+
+```ts api="@rolebook/sharing-sqlite"
+class ProtectedWriteDeniedError extends Error {
+  readonly code = "PROTECTED_WRITE_DENIED";
+  constructor();
+}
+```
+### `ProtectedWritePostconditionError`
+
+```ts api="@rolebook/sharing-sqlite"
+class ProtectedWritePostconditionError extends Error {
+  readonly code = "PROTECTED_WRITE_POSTCONDITION_FAILED";
+  constructor();
+}
+```
+### `ProtectedWriteRefusedError`
+
+```ts api="@rolebook/sharing-sqlite"
+class ProtectedWriteRefusedError extends Error {
+  readonly code = "PROTECTED_WRITE_REFUSED";
+  readonly refusal: "hierarchy_not_leaf" | "hierarchy_cycle" | "ancestry_cap" | "hierarchy_edge_refused" | "hierarchy_exists";
+  constructor(refusal: ProtectedWriteRefusedError["refusal"]);
+}
+```
+
+An enrolled managed delete or move that every authorization check (the protected action on the target included) allowed, refused by the stored hierarchy: `hierarchy_not_leaf` (the resource has children), `hierarchy_cycle` (the destination is the resource or below it), `ancestry_cap` (the moved subtree would end below 16 ancestors), `hierarchy_edge_refused` (the policy does not allow that parent type) or `hierarchy_exists` (the destination is the current parent). Nothing was changed and no receipt was written.
+
+### `ProtectedWriteTimeoutError`
+
+```ts api="@rolebook/sharing-sqlite"
+class ProtectedWriteTimeoutError extends Error {
+  readonly code = "PROTECTED_WRITE_TIMEOUT";
+  constructor();
+}
+```
+### `CreateSqliteProtectedWriteAdapterOptions`
+
+```ts api="@rolebook/sharing-sqlite"
+interface CreateSqliteProtectedWriteAdapterOptions {
+  readonly adapter: SqliteSharingAdapter;
+  readonly sharing: VersionedResourceSharing<SharingResourceConfigurations>;
+  readonly identity: TransactionalTenantIdentityResolver;
+  readonly environmentId: string;
+  readonly authorityEpoch: string;
+  readonly journalPrefix: string;
+  readonly delegatedWriteAuthority?: DelegatedWriteAuthority<ImmediateSqliteTransaction>;
+  readonly delegatedAttempts?: {
+    readonly application: string;
+    readonly authoritySet: string;
+    readonly source: RestoreEpochAuthority;
+    readonly key: string | Uint8Array | readonly (string | Uint8Array)[];
+    readonly now: () => number;
+  };
+  readonly maxLifetimeMs?: number;
+  readonly managed?: ManagedWriteDescriptor;
+  readonly managedMove?: SqliteManagedMoveDescriptor;
+  readonly hierarchy?: {
+    readonly control: SqliteInheritanceControl;
+    readonly parentIdColumn?: string;
+  };
+}
+```
+
+`hierarchy` enables managed delete and managed move on hierarchy-enrolled tenants. `control` is the deployment's hierarchy control facade (`createSqliteHierarchyControl`), built from the same versioned Sharing instance passed as `sharing` (not another instance over the same adapters and store) and the same authority epoch and configuration generation as the adapters' inherited reads; anything else throws at construction. This adapter's `maxLifetimeMs` bounds the whole write; the control's own lifetime does not apply. When `managedMove` is also configured, a move is captured under each route's own mapping, so adding either option keeps every existing receipt key, and the flat descriptor applies only on a flat tenant. `parentIdColumn`, when the application keeps its own parent column, is rewritten by an enrolled move; it must be projected by `managed` and not be a patchable field. Without `hierarchy`, an enrolled delete or move refuses `HIERARCHY_UNAVAILABLE` / `enrolled`. See [managed deletion](/docs/sharing-sqlite/managed-deletion) and [managed moves](/docs/sharing-sqlite/managed-moves).
+### `ProtectedUpdateGuard`
+
+```ts api="@rolebook/sharing-sqlite"
+interface ProtectedUpdateGuard {
+  readonly signal: AbortSignal;
+  readonly executor: ParameterizedSqliteExecutor;
+  readonly resource: TrustedResource;
+  readonly resourceVersion: string;
+  readonly incarnationId: string;
+  readonly metadata: AuthorizationDecisionMetadata | HierarchyAuthorizationDecisionMetadata;
+  readonly payload: unknown;
+}
+```
+### `ProtectedUpdateIntent`
+
+```ts api="@rolebook/sharing-sqlite"
+interface ProtectedUpdateIntent {
+  readonly resource: ResourceRef;
+  readonly action: string;
+  readonly incarnationId: string;
+  readonly idempotencyKey: string;
+  readonly payload: unknown;
+  readonly postVersion: string;
+}
+```
+### `TransactionalTenantIdentityResolver`
+
+```ts api="@rolebook/sharing-sqlite"
+interface TransactionalTenantIdentityResolver {
+  resolvePrincipalInTransaction(input: {
+    readonly executor: ParameterizedSqliteExecutor;
+    readonly tenantId: string;
+    readonly subject: ResourceRef;
+  }): Promise<{
+    readonly principal: TenantPrincipal;
+    readonly authority: "complete-local-projection";
+    readonly expiryDependencies: readonly number[];
+    readonly revisions: readonly AuthorityRevision[];
+  }>;
+}
+```
+### `createSqliteLocalIdentityProjection`
+
+```ts api="@rolebook/sharing-sqlite"
+function createSqliteLocalIdentityProjection(options: {
+  readonly table: QualifiedIdentifier;
+  readonly groupSubjectTypes?: readonly string[];
+}): {
+  readonly identity: TransactionalTenantIdentityResolver & QueryIdentityResolver<ParameterizedSqliteExecutor>;
+  readonly lockEligibleSubjects: SqliteEligibilityFence;
+  readonly readEligibleSubjects: SqliteEligibilityReader;
+  readonly revalidateAuthorizationFacts: SqliteAuthorizationFactFence;
+};
+```
+
+`identity` also has `resolveQueryPrincipalInTransaction` (see [`QueryIdentityResolver`](#queryidentityresolver))
+for [named authorized queries](/docs/sharing/authorized-queries). It returns the same complete local
+projection as `resolvePrincipalInTransaction`, but judges every expiry against the page's captured
+database time instead of sampling the clock again, and reports expiries as ISO 8601 millisecond
+instants.
+
+For [listing](/docs/sharing/listing#identity), `identity` is the `resolver` of
+[`SqlitePageIdentity`](#sqlitepageidentity). `lockEligibleSubjects` already carries its listing reader.
+`readEligibleSubjects` is that reader on its own, for an adapter whose `lockEligibleSubjects` wraps this
+projection's fence: pass it, wrapped the same way, as the adapter's `readEligibleSubjects`. It judges expiry
+at the page's instant and reports each eligible row's expiry.
+
+### `SqlitePageIdentity`
+
+```ts api="@rolebook/sharing-sqlite"
+interface SqlitePageIdentity {
+  readonly source: TenantIdentityAdapter;
+  readonly resolver: QueryIdentityResolver<ParameterizedSqliteExecutor>;
+}
+```
+
+Identity evidence for listing pages, passed as the adapter's `pageIdentity`. `source` is the exact identity
+adapter object the sharing instance is created with. `resolver` reads that identity's complete local
+projection through the page's transaction; use `createSqliteLocalIdentityProjection().identity`.
+
+Supplying both is your attestation that `source` answers from exactly that projection. Rolebook checks only
+that the sharing instance's identity is this same object. A sharing instance created with a different object,
+including a copy or a wrapper of `source`, does not match, and its listings need bracketed evidence from the
+identity adapter or answer `identity_evidence_missing`. The projection row and the adapter's eligibility
+authority are separate checks: a projection that says the actor is eligible does not override an eligibility
+fence that refuses the actor.
+
+### `createSqliteProtectedWriteOutbox`
+
+```ts api="@rolebook/sharing-sqlite"
+function createSqliteProtectedWriteOutbox(options: {
+  readonly executor: ParameterizedSqliteExecutor;
+  readonly tablePrefix: string;
+  readonly environmentId: string;
+  readonly operator?: ProtectedWriteOperator;
+}): Readonly<{
+  claim(input: {
+    readonly limit: number;
+    readonly leaseMs: number;
+  }): Promise<readonly ProtectedWriteOutboxClaim[]>;
+  inspectPending(input: {
+    readonly limit: number;
+  }): Promise<readonly Readonly<{
+    eventId: string;
+    kind: string;
+    generation: string;
+    state: "leased" | "ready";
+  }>[]>;
+  retry(token: ProtectedWriteOutboxClaim["deliveryToken"], input: {
+    readonly delayMs: number;
+  }): Promise<boolean>;
+  claimForInspection(input: {
+    readonly eventId: string;
+    readonly leaseMs: number;
+  }): Promise<{
+    readonly environmentId: string;
+    readonly eventId: string;
+    readonly generation: string;
+  } | undefined>;
+  quarantine(token: ProtectedWriteOutboxClaim["deliveryToken"], input: {
+    readonly reason: string;
+  }): Promise<{
+    readonly environmentId: string;
+    readonly eventId: string;
+    readonly generation: string;
+  } | undefined>;
+  inspectOperatorActions(input: {
+    readonly eventId: string;
+    readonly limit: number;
+    readonly afterGeneration?: string;
+  }): Promise<readonly ProtectedWriteOperatorAction[]>;
+  inspectDeadLetters(input: {
+    readonly limit: number;
+  }): Promise<readonly ProtectedWriteDeadLetter[]>;
+  requeue(token: ProtectedWriteOutboxClaim["deliveryToken"]): Promise<boolean>;
+  acknowledge(token: ProtectedWriteOutboxClaim["deliveryToken"]): Promise<boolean>;
+}>;
+```
+`inspectPending({ limit })` returns 1–1000 oldest pending rows, including leased rows, with
+`eventId`, `kind`, `generation` and `state`. It omits payload decoding and is a bounded snapshot,
+not pagination or a delivery watermark. A future retry delay also appears as `leased`.
+
+`retry(deliveryToken, { delayMs })` accepts 0–300000ms and only a current unexpired lease.
+It advances the fencing generation immediately, so the old ACK fails even during the delay.
+Stale, expired, delivered or foreign-environment claims return false; invalid bounds throw.
+Normal claim recovers expired leases after worker crashes. The generation is fencing metadata,
+not an authentication secret or exact attempt count; restrict inspection to trusted operators.
+Deduplicate destination effects by `(environmentId, eventId)`.
+
+Receipts and outbox rows are retained indefinitely. Explicit quarantine/requeue is available
+after the additive migration described below. No pruning, scheduler, HTTP route or console
+integration is provided.
+
+
+`claimForInspection({ eventId, leaseMs })` acquires one exact event's lease without decoding its
+payload. It cannot steal a live lease or claim a quarantined/delivered event; lease bounds are
+1–300000ms. `quarantine(currentToken, { reason })` requires that current unexpired lease and a
+nonblank reason of 1–1024 characters without NUL. It returns a new quarantine token or `undefined`
+for an ineligible/stale/foreign claim. Quarantine advances the generation and suppresses delivery;
+it does not mark the event delivered or change its payload.
+
+`inspectDeadLetters({ limit })` returns 1–1000 oldest active quarantines without decoding payloads.
+`requeue(quarantineToken)` requires the exact active quarantine generation, advances it again and
+makes the event available for normal claim. It returns false for stale/foreign/already-requeued
+state. Invalid input throws. Quarantine requires generation below 9223372036854775805 to leave
+headroom for requeue and a subsequent claim; no operation wraps or resets the counter.
+
+These are trusted environment-wide operator methods, not authenticated tenant-user endpoints.
+They preserve at-least-once delivery and stable event IDs through recovery. Requeue leaves corrupt
+payloads corrupt; resolve the producer/decoder/destination problem before redelivery.
+
+**Migration required:** stop/drain old workers, explicitly run the protected-write migrations to
+add `<prefix>_dead_v1`, then start only upgraded workers. Old binaries ignore quarantine and must
+not run concurrently. New worker paths fail closed if the table is absent. The original receipt
+and outbox schemas are unchanged. See [operator recovery](/docs/sharing-sqlite/protected-updates#quarantine-and-explicit-operator-recovery).
+
+
+`operator` is optional application-attested attribution copied at factory construction, not a
+credential or authorization bypass. Omitted identity records null. Each successful quarantine or
+requeue appends history atomically; append failure rolls back the transition. Failed/stale/foreign
+operations append nothing. Apply the explicit `<prefix>_actions_v1` migration before using upgraded
+operator workers, and stop/drain old binaries. Existing factory calls remain compatible after
+migration. History starts at upgraded-worker rollout: prior transitions are not fabricated, and
+mixed-version operator execution cannot claim complete history.
+
+`inspectOperatorActions({ eventId, limit, afterGeneration? })` reads immutable successful actions
+for one exact event in the bound environment. Limit is an integer 1–1000. The exclusive cursor is
+`"0"` (default) or a canonical positive signed-64-bit decimal generation. Use the last returned
+generation for the next page. Numeric generation order is independent of timestamps; gaps are
+normal because claims/retries also advance fencing generations. This is live per-event pagination,
+not a frozen or cross-event feed. Corrupt returned records fail closed. Retention is indefinite;
+append-only is an API guarantee under trusted DB ownership, not tamper evidence against database
+administrators. See [operator history](/docs/sharing-sqlite/protected-updates#retained-operator-action-history).
+
+
+### `ProtectedWriteOutboxClaim`
+
+```ts api="@rolebook/sharing-sqlite"
+type ProtectedWriteOutboxClaim = OutboxClaim;
+```
+### `IdempotencyConflictError`
+
+```ts api="@rolebook/sharing-sqlite"
+class IdempotencyConflictError extends Error {
+  readonly code: "IDEMPOTENCY_CONFLICT";
+  constructor();
+}
+```
+### `MutationJournalRowError`
+
+```ts api="@rolebook/sharing-sqlite"
+class MutationJournalRowError extends Error {
+  readonly code: "MUTATION_JOURNAL_CORRUPT";
+  constructor(cause: unknown);
+}
+```
+### `MutationReceipt`
+
+```ts api="@rolebook/sharing-sqlite"
+interface MutationReceipt {
+  readonly receiptId: string;
+  readonly result: unknown;
+  readonly metadata: AuthorizationDecisionMetadata | HierarchyAuthorizationDecisionMetadata | HierarchyBatchAuthorizationDecisionMetadata;
+  readonly sealedAt: string;
+}
+```
+
+`metadata.schemaVersion` is the stored metadata version, not a journal-table schema: 1 for a flat write, 2 for one enrolled target or a legacy multi-target batch, and 3 for an enrolled batch of 2–32 targets. A version-3 `hierarchy` block is evidence for its own target, not a capability.
+
+### `createProtectedWriteMigrations`
+
+```ts api="@rolebook/sharing-sqlite"
+function createProtectedWriteMigrations(options: {
+  readonly tablePrefix: string;
+}): readonly ResourceSharingMigration[];
+```
+### `applyProtectedWriteMigrations`
+
+```ts api="@rolebook/sharing-sqlite"
+function applyProtectedWriteMigrations(executor: ParameterizedSqliteExecutor, options: {
+  readonly tablePrefix: string;
+}): Promise<void>;
+```
+### `ManagedWriteDescriptor`
+
+```ts api="@rolebook/sharing-sqlite"
+interface ManagedWriteDescriptor {
+  readonly target: {
+    readonly schema?: string;
+    readonly table: string;
+    readonly userColumns: readonly string[];
+  };
+  readonly fields: readonly ManagedWriteField[];
+}
+```
+### `ManagedWriteField`
+
+```ts api="@rolebook/sharing-sqlite"
+interface ManagedWriteField {
+  readonly field: string;
+  readonly column: string;
+  readonly codec: "text" | "boolean" | "safe-integer";
+  readonly nullable?: boolean;
+}
+```
+### `ManagedUpdateIntent`
+
+```ts api="@rolebook/sharing-sqlite"
+interface ManagedUpdateIntent extends Omit<ProtectedUpdateIntent, "payload"> {
+  readonly expectedVersion: string;
+  readonly patch: Readonly<Record<string, string | boolean | number | null>>;
+}
+```
+### `SqliteCommitOutcomeUnknownError`
+
+```ts api="@rolebook/sharing-sqlite"
+class SqliteCommitOutcomeUnknownError extends Error {
+  readonly code = "COMMIT_OUTCOME_UNKNOWN";
+  constructor(cause: unknown);
+}
+```
+
+
+
+### `ManagedUpdateBatchIntent`
+
+```ts api="@rolebook/sharing-sqlite"
+interface ManagedUpdateBatchIntent {
+  readonly idempotencyKey: string;
+  readonly updates: readonly Omit<ManagedUpdateIntent, "idempotencyKey">[];
+}
+```
+
+An atomic batch of 1–32 distinct existing resources through one configured adapter in one tenant. Each update has the single-update fields except its idempotency key; the outer key binds the whole batch. Use `withManagedUpdates(intent)` and `lookupManagedUpdatesReceipt(intent)`. Input order is canonicalized by resource ID; reordered identical intent replays the same receipt. Create/delete/move and cross-adapter transactions are outside this contract.
+
+
+### `createSqliteProtectedWriteReceipts`
+
+```ts api="@rolebook/sharing-sqlite"
+function createSqliteProtectedWriteReceipts(options: {
+    readonly receiptRoute: object;
+}): Readonly<{
+    forScope(scope: ReceiptLookupScope): Readonly<{
+        lookup(input: {
+            readonly idempotencyKey: string;
+        }): Promise<MutationReceipt | undefined>;
+    }>;
+}>;
+```
+
+Trusted server lookup of a committed outcome by key. `receiptRoute` is the opaque object from `createSqliteProtectedWriteAdapter(...).receiptRoute()`. It captures that adapter's resource type, journal prefix and environment. A missing, cloned or foreign route throws before any journal read. Bind tenant and actor from authenticated server context and enforce application access policy before calling `lookup`. Every query includes environment, tenant, actor type, actor ID and key. It returns an immutable receipt or `undefined`; absence does not prove rollback, including while a `COMMIT` may still be in flight. This does not validate a proposed retry payload: use the protected adapter’s exact-intent receipt lookup for that. Receipt access can expose sensitive historical business results.
+
+
+### `ProtectedWriteDeadLetter`
+
+```ts api="@rolebook/sharing-sqlite"
+type ProtectedWriteDeadLetter = OutboxDeadLetter;
+```
+
+An immutable diagnostic record with `eventId`, `kind`, `reason`, ISO `quarantinedAt`, and
+`quarantineToken` (environment/event/generation). It contains no payload or receipt result. The
+underlying alias is an implementation type; applications use this exported type. Inspection
+returns only active quarantines and fails closed on inconsistent generation/identity evidence.
+The retained side row stores the latest quarantine/requeue state. The separate operator-action history retains successful transitions after the history upgrade.
+
+### `ManagedDeleteIntent`
+
+```ts api="@rolebook/sharing-sqlite"
+interface ManagedDeleteIntent extends Omit<ProtectedUpdateIntent, "payload" | "postVersion"> {
+  readonly expectedVersion: string;
+}
+```
+
+One callback-free deletion of an exact existing resource incarnation and version, using the
+configured managed descriptor. `withManagedDelete(intent)` authorizes the resource/action and
+atomically removes the business row and live sharing state while retaining lifecycle evidence,
+a receipt and one outbox event. `lookupManagedDeleteReceipt(intent)` recovers the original
+outcome; it does not authorize a replacement incarnation. See [Managed deletion](/docs/sharing-sqlite/managed-deletion).
+
+
+### `ProtectedWriteOperator`
+
+```ts api="@rolebook/sharing-sqlite"
+type ProtectedWriteOperator = OutboxOperator;
+```
+
+An optional application-attested `{ type, id }` identity copied and frozen at worker construction. Both fields are nonblank strings of at most 1024 characters without NUL. The library does not authenticate or authorize this identity. Omitted identity is recorded as null.
+
+
+### `ProtectedWriteOperatorAction`
+
+```ts api="@rolebook/sharing-sqlite"
+type ProtectedWriteOperatorAction = OutboxOperatorAction;
+```
+
+An immutable retained successful-action record with `environmentId`, `eventId`, stable `actionId`, resulting decimal `generation`, `action` (`quarantine` or `requeue`), nullable `operator`, nullable `reason`, and ISO `recordedAt`. Requeue reasons are null. The timestamp describes the transition inside its transaction, not exact COMMIT time. The action ID is a digest identifier, not a signature. No receipt or event payload is included.
+
+### `ManagedMoveIntent`
+
+```ts api="@rolebook/sharing-sqlite"
+interface ManagedMoveIntent extends Omit<ProtectedUpdateIntent, "payload"> {
+  readonly expectedVersion: string;
+  readonly sourceParent: ManagedParentExpectation;
+  readonly destinationParent: ManagedParentExpectation;
+}
+```
+
+### `ManagedParentExpectation`
+
+```ts api="@rolebook/sharing-sqlite"
+interface ManagedParentExpectation {
+  readonly type?: string;
+  readonly id: string;
+  readonly incarnationId: string;
+  readonly version: string;
+}
+```
+
+### `ManagedParentField`
+
+```ts api="@rolebook/sharing-sqlite"
+interface ManagedParentField {
+  readonly field: string;
+  readonly column: string;
+  readonly codec: "text" | "boolean" | "safe-integer";
+  readonly nullable?: boolean;
+}
+```
+
+### `SqliteManagedMoveDescriptor`
+
+```ts api="@rolebook/sharing-sqlite"
+interface SqliteManagedMoveDescriptor {
+  readonly parentIdColumn: string;
+  readonly parent: {
+    readonly resourceType: string;
+    readonly schema: string;
+    readonly table: string;
+    readonly tenantColumn: string;
+    readonly idColumn: string;
+    readonly versionColumn: string;
+    readonly incarnationColumn: string;
+    readonly expiresAtColumn?: string;
+    readonly userColumns: readonly string[];
+    readonly fields: readonly ManagedParentField[];
+  };
+  readonly sourceAction: string;
+  readonly destinationAction: string;
+}
+```
+
+
+### `createSqliteProtectedWriteDeliveryWorker`
+
+```ts api="@rolebook/sharing-sqlite"
+function createSqliteProtectedWriteDeliveryWorker(options: OutboxDeliveryOptions & {
+  readonly executor: ParameterizedSqliteExecutor;
+  readonly tablePrefix: string;
+  readonly environmentId: string;
+  readonly operator?: ProtectedWriteOperator;
+}): OutboxDeliveryWorkerWithDiagnostics;
+```
+
+Creates the shared bounded delivery worker over this adapter's existing protected-write outbox.
+Apply explicit journal/operator-history migrations first. Operator identity is copied at construction
+as application-attested attribution; omitted identity remains null. No authentication, daemon,
+scheduler, actual sink service or payload/receipt mutation is added.
+
+One pass claims batchSize1–32 events, starts at most that many concurrent sinks after releasing the
+claim connection, and serializes exact-token settlements. Lease bounds are1–300000ms and callback
+timeout is1–leaseMs. Only explicit delivered results permit ACK. Caller-selected retry/quarantine,
+unknown outcomes, stale leases and ambiguous ACKs follow the [shared delivery contract](/docs/sharing/outbox-delivery).
+Cancellation prevents future queued settlements but cannot undo submitted DB work or external
+sink effects. A worker stays busy while abandoned sink work remains. No automatic retry occurs.
+The optional `diagnostics` option is forwarded to the shared worker unchanged and validated at
+construction; `diagnostics()` returns the worker-local, redacted snapshot described in
+[worker diagnostics](/docs/sharing/outbox-delivery#worker-diagnostics).
+
+## Named authorized queries
+
+A small, fixed set of named queries over the adapter's own resource table that return only the
+resource keys the actor is allowed. Bun only, because it requires the worker-backed executor. The
+contract, bounds and guarantees are in the
+[named authorized queries guide](/docs/sharing/authorized-queries).
+
+### `createSqliteAuthorizedQueries`
+
+```ts api="@rolebook/sharing-sqlite"
+function createSqliteAuthorizedQueries(options: CreateSqliteAuthorizedQueriesOptions): AuthorizedQueries;
+```
+
+Checks every capability without database I/O and throws `QueryConfigurationError` before serving a
+request: the original adapter on an executor made by
+[`createBunSqliteQueryExecutor()`](#createbunsqlitequeryexecutor) (checked by provenance, not by
+shape), with an enforced `fencePolicy` for the policy store of `sharing`, which must use that same
+executor object; a resolver with `resolveQueryPrincipalInTransaction`; and a registry whose table,
+tenant and ID columns equal the adapter's descriptor. `createBunSqliteExecutor()`,
+`createLibsqlExecutor()` and any other executor are refused here. One page is one read-only
+`BEGIN DEFERRED` transaction on one worker connection. `close()` drains this factory's pages and never
+closes the executor.
+
+### `CreateSqliteAuthorizedQueriesOptions`
+
+```ts api="@rolebook/sharing-sqlite"
+interface CreateSqliteAuthorizedQueriesOptions {
+  readonly adapter: SqliteSharingAdapter;
+  readonly sharing: VersionedResourceSharing<SharingResourceConfigurations>;
+  readonly identity: QueryIdentityResolver<ParameterizedSqliteExecutor>;
+  readonly queries: readonly QueryDefinition[];
+  readonly listingCursorKey: string | Uint8Array | readonly (string | Uint8Array)[];
+  readonly environmentId: string;
+}
+```
+
+`queries` holds 1 to 64 definitions. `listingCursorKey` is one key or 1 to 8 keys: the first seals and
+every key opens, and there is no random default. `environmentId` matches
+`[A-Za-z][A-Za-z0-9_-]{0,63}` and is bound into every cursor. `identity` is usually
+`createSqliteLocalIdentityProjection().identity`.
+
+The shapes below are declared once in `@rolebook/sharing` and re-exported from this package and from
+`@rolebook/sharing-postgres`. Import them from the driver package: `@rolebook/sharing` does not
+export them from its root.
+
+### `AuthorizedQueries`
+
+```ts api="@rolebook/sharing/internal/transaction-runtime"
+interface AuthorizedQueries {
+  forTenant(binding: QueryTenantBinding): TenantAuthorizedQueries;
+  close(): Promise<void>;
+}
+```
+
+The factory. `forTenant(binding)` captures the trusted binding synchronously and throws
+`QueryConfigurationError` when it is invalid. `close()` rejects new requests, ends the pages in flight
+and resolves once they have settled; when that takes longer than 1,000 ms it rejects with
+`QueryCloseError`, and a later call waits on the same cleanup again.
+
+### `TenantAuthorizedQueries`
+
+```ts api="@rolebook/sharing/internal/transaction-runtime"
+interface TenantAuthorizedQueries {
+  query(request: QueryRequest): Promise<QueryResult>;
+}
+```
+
+`query()` never throws for an operational failure: every failure is a coded `QueryResult`.
+
+### `QueryTenantBinding`
+
+```ts api="@rolebook/sharing/internal/transaction-runtime"
+interface QueryTenantBinding {
+  readonly tenantId: string;
+  readonly actor: ResourceRef;
+  readonly context?: Readonly<Record<string, unknown>>;
+  readonly sessionBinding: string;
+}
+```
+
+Trusted server facts, never client input. `context` is plain JSON within Core's context bounds
+(default `{}`) and may not contain `tenantId` or `sharingRevision`. `sessionBinding` is your session or
+authority incarnation, 1 to 128 UTF-16 units; it is bound into every cursor and never returned.
+
+### `QueryRequest`
+
+```ts api="@rolebook/sharing/internal/transaction-runtime"
+interface QueryRequest {
+  readonly name: string;
+  readonly filters?: readonly QueryPredicate[];
+  readonly limit?: number;
+  readonly cursor?: string;
+}
+```
+
+`name` selects a registered query. `filters` is a conjunction (default none), `limit` an integer from
+1 to 100 (default 25, not bound to the cursor), and `cursor` the previous page's `nextCursor`.
+
+### `QueryPredicate`
+
+```ts api="@rolebook/sharing/internal/transaction-runtime"
+type QueryPredicate = {
+  readonly field: string;
+  readonly op: "eq" | "gt" | "gte" | "lt" | "lte";
+  readonly value: QueryScalar;
+} | {
+  readonly field: string;
+  readonly op: "in";
+  readonly value: readonly QueryScalar[];
+} | {
+  readonly field: string;
+  readonly op: "isNull";
+  readonly value: boolean;
+};
+type QueryScalar = string | number | boolean;
+```
+
+`field` is a registered filter name and `op` one of its registered operators. `in` takes 1 to 32
+distinct values of one type, ranges take integers or strings, and `isNull` is the only way to test for
+null. `QueryScalar` is not exported by name.
+
+### `QueryResult`
+
+```ts api="@rolebook/sharing/internal/transaction-runtime"
+type QueryResult = {
+  readonly ok: true;
+  readonly page: {
+    readonly items: readonly ResourceKey[];
+    readonly nextCursor?: string;
+    readonly exhausted: boolean;
+    readonly completion: "complete" | "budget_limited";
+    readonly evaluatedAt: number;
+    readonly queryVersion: string;
+    readonly schemaVersion: string;
+    readonly consistency: "local-snapshot";
+    readonly traversal: "live";
+  };
+} | {
+  readonly ok: false;
+  readonly code: QueryErrorCode;
+};
+type QueryErrorCode = "INVALID_REQUEST" | "INVALID_CURSOR" | "CURSOR_STALE_RESTART" | "QUERY_UNAVAILABLE";
+```
+
+`items` are resource keys only. `exhausted: true` comes with no `nextCursor`; otherwise `nextCursor` is
+present, even when `items` is empty. `evaluatedAt` is the page's database time in epoch milliseconds.
+`QueryErrorCode` is not exported by name. The codes are described in the
+[guide](/docs/sharing/authorized-queries#errors).
+
+### `QueryDefinition`
+
+```ts api="@rolebook/sharing/internal/transaction-runtime"
+interface QueryDefinition {
+  readonly name: string;
+  readonly version: string;
+  readonly resourceType: string;
+  readonly action: string;
+  readonly schemaVersion: string;
+  readonly table: string;
+  readonly tenantColumn: string;
+  readonly idColumn: string;
+  readonly filters: Readonly<Record<string, FilterColumn>>;
+  readonly sort: QuerySort;
+}
+```
+
+One trusted, server-registered query. `table`, `tenantColumn` and `idColumn` must equal the adapter's
+resource descriptor. Names, versions and filter names match `[A-Za-z][A-Za-z0-9_-]{0,63}`; SQL
+identifiers are unqualified `[A-Za-z_][A-Za-z0-9_]{0,62}`.
+
+### `FilterColumn`
+
+```ts api="@rolebook/sharing/internal/transaction-runtime"
+interface FilterColumn {
+  readonly column: string;
+  readonly type: ColumnType;
+  readonly operators: readonly QueryFilterOperator[];
+  readonly disclosable: true;
+}
+type QueryFilterOperator = "eq" | "in" | "gt" | "gte" | "lt" | "lte" | "isNull";
+```
+
+`operators` is non-empty and unique; range operators are invalid for `boolean`. `disclosable: true`
+attests that every subject who may run the query and receive this action's resources may learn the
+column's values by inference. `QueryFilterOperator` is not exported by name.
+
+### `QuerySort`
+
+```ts api="@rolebook/sharing/internal/transaction-runtime"
+interface QuerySort {
+  readonly column: string;
+  readonly type: ColumnType;
+  readonly direction: "asc" | "desc";
+  readonly nulls: "first" | "last";
+  readonly disclosable: true;
+}
+```
+
+The one sort. Resource IDs always break ties, ascending in binary order, whatever `direction` is.
+
+### `ColumnType`
+
+```ts api="@rolebook/sharing/internal/transaction-runtime"
+type ColumnType = "integer" | "string" | "boolean";
+```
+
+`integer` is a safe integer, `string` compares in binary UTF-8 order, and `boolean` sorts `false`
+before `true`. Every registered column may be nullable except the tenant and ID columns.
+
+### `QueryIdentityResolver`
+
+```ts api="@rolebook/sharing/internal/transaction-runtime"
+interface QueryIdentityResolver<TExecutor = unknown> {
+  resolveQueryPrincipalInTransaction(input: {
+    readonly executor: TExecutor;
+    readonly tenantId: string;
+    readonly subject: ResourceRef;
+    readonly evaluatedAt: string;
+  }): Promise<QueryPrincipalResolution>;
+}
+interface QueryPrincipalResolution {
+  readonly principal: TenantPrincipal;
+  readonly authority: "complete-local-projection";
+  readonly expiryDependencies: readonly string[];
+  readonly revisions: readonly AuthorityRevision[];
+}
+```
+
+Resolves the actor inside the page transaction. `evaluatedAt` is the page's captured database time
+(ISO 8601 UTC, milliseconds), and the resolver must judge every expiry against it. The local identity
+projection's `identity` implements it. `QueryPrincipalResolution` is not exported by name.
+
+### `QueryConfigurationError`
+
+```ts api="@rolebook/sharing/internal/transaction-runtime"
+class QueryConfigurationError extends Error {
+  readonly code: "QUERY_CONFIGURATION_INVALID";
+  constructor();
+}
+```
+
+Thrown by the factory and by `forTenant()` for an invalid or unsupported configuration or binding. Its
+message is fixed and it carries no cause. `instanceof` across separately bundled copies of
+`@rolebook/sharing` is not promised, so branch on `code`.
+
+### `QueryCloseError`
+
+```ts api="@rolebook/sharing/internal/transaction-runtime"
+class QueryCloseError extends Error {
+  readonly code: "QUERY_CLOSE_FAILED";
+  constructor();
+}
+```
+
+`close()` could not confirm within 1,000 ms that every owned page had been cleaned up. Its message is
+fixed and it carries no cause.
+
+
+## Governance attachment
+
+Create a SQLite governance attachment once for a sharing resource configuration. Give its `adapterOptions` to the SQLite sharing adapter and its `attachment` to the sharing configuration. The governing-rule resolver receives both tenant and resource identifiers, preserving tenant isolation when resource IDs overlap.
+
+### `createSqliteGovernanceAttachment`
+
+```ts api="@rolebook/sharing-sqlite"
+function createSqliteGovernanceAttachment(options: SqliteGovernanceAttachmentOptions): SqliteGovernanceAttachmentBundle;
+```
+
+
+### `SqliteGovernanceAdapterOptions`
+
+```ts api="@rolebook/sharing-sqlite"
+interface SqliteGovernanceAdapterOptions {
+  readonly governanceGate: GovernanceDirectGate;
+  readonly governanceBinding: GovernanceBinding;
+  readonly lockEligibleSubjects: SqliteEligibilityFence;
+  readonly fencePolicy?: SqlitePolicyFence;
+}
+```
+
+
+### `SqliteGovernanceAttachmentBundle`
+
+```ts api="@rolebook/sharing-sqlite"
+interface SqliteGovernanceAttachmentBundle {
+  readonly attachment: GovernanceAttachment;
+  readonly adapterOptions: SqliteGovernanceAdapterOptions;
+}
+```
+
+
+### `SqliteGovernanceAttachmentOptions`
+
+On an active inherited hierarchy, ancestor managers can approve governed grants, role changes and revocations on descendants. Keep the default invitation restriction unless ancestor managers should be able to add members by invitation without a quorum. To permit that access, set `binding.allowInheritedUngovernedInvitations` to `true`.
+
+Bind the identity assignment table and group graph that this tenant uses. For a source the application does not use, declare `evidenceSources.identity` or `evidenceSources.groups` as `"none"`. If a required source is missing, governed decisions return `UNAVAILABLE`. With `groups: "none"`, governance cannot see anyone's teams: wherever a group holds any role on the resource (or on a parent the resource inherits from, or anywhere in the tenant when the resource passes access down), approvals and rejections cannot be confirmed and answer `UNKNOWN_REQUEST`, so such a request cannot complete. Bind a group graph to govern resources that teams hold roles on. Without a group graph, a request whose target is a group also cannot complete, because nobody's membership of that group can be seen: an approval or rejection from someone who would otherwise count answers `UNAVAILABLE`, and from anyone else `UNKNOWN_REQUEST`, as for a request that does not exist.
+
+```ts api="@rolebook/sharing-sqlite"
+interface SqliteGovernanceAttachmentOptions {
+  readonly executor: ParameterizedSqliteExecutor;
+  readonly tablePrefix: string;
+  readonly requestTtlMs: number;
+  readonly restoreEpoch: string | (() => string | "pending" | "unavailable" | Promise<string | "pending" | "unavailable">);
+  readonly governingRule: (tenantId: string, resourceId: string, command: GovernanceFoundationCommandKind, scope: SqliteGovernanceRuleScope) => GovernanceRuleSnapshot | "clear" | "unavailable" | Promise<GovernanceRuleSnapshot | "clear" | "unavailable">;
+  readonly binding: GovernanceBinding;
+  readonly eligibility: SqliteEligibilityFence;
+  readonly policyFence?: SqlitePolicyFence;
+  readonly policyStore?: PolicyStore;
+  readonly policy: RolebookPolicy;
+  readonly sharing: SqliteGovernanceSharingConfig;
+  readonly groupGraph?: SqliteGovernanceGroupSource;
+  readonly identityAssignmentTable?: string;
+  readonly evidenceSources?: {
+    readonly identity?: "none";
+    readonly groups?: "none";
+  };
+  readonly clock?: () => number;
+  readonly outbox?: {
+    readonly tablePrefix: string;
+    readonly environmentId: string;
+  };
+}
+```
+
+
+### `SqliteGovernanceSharingConfig`
+
+```ts api="@rolebook/sharing-sqlite"
+interface SqliteGovernanceSharingConfig {
+  readonly resourceType: string;
+  readonly memberRoles: Readonly<Record<string, string>>;
+  readonly ownershipRole: string;
+  readonly management: {
+    readonly members: string;
+    readonly ownership: string;
+  };
+  readonly parents?: readonly GovernanceFoundationRef[];
+  readonly attributes?: Readonly<Record<string, unknown>>;
+  readonly inheritingTypes?: readonly string[];
+}
+```
+
+## Access-change delivery
+
+The delivery cursor and queue behind [access-change webhooks](/docs/sharing/webhooks).
+
+### `AccessChangeDeliveryError`
+
+```ts api="@rolebook/sharing-sqlite"
+class AccessChangeDeliveryError extends Error {
+  readonly code: AccessChangeDeliveryErrorCode;
+  constructor(code: AccessChangeDeliveryErrorCode, message: string);
+}
+```
+
+Thrown when delivery storage returns a row that does not decode, or when a subscription is bound to another tenant. Each resource type is drained in its own transaction: a drain that fails on one resource type keeps what earlier ones queued, and a failed page queues nothing and leaves its cursor where it was.
+
+### `applyAccessChangeDeliveryMigrations`
+
+```ts api="@rolebook/sharing-sqlite"
+function applyAccessChangeDeliveryMigrations(executor: ParameterizedSqliteExecutor, options: {
+  readonly tablePrefix: string;
+  readonly resources: readonly SqliteResourceDescriptor[];
+}): Promise<void>;
+```
+
+Creates the delivery tables and, on each audit table of `resources`, the trigger that positions every new row, in one `BEGIN IMMEDIATE` transaction, and refuses an existing object whose stored definition differs. Each audit table's counter starts at its highest existing position. Never run automatically.
+
+### `createAccessChangeDeliveryMigrations`
+
+```ts api="@rolebook/sharing-sqlite"
+function createAccessChangeDeliveryMigrations(options: {
+  readonly tablePrefix: string;
+  readonly resources: readonly SqliteResourceDescriptor[];
+}): readonly ResourceSharingMigration[];
+```
+
+The delivery table and trigger definitions, one object per step, for review. Apply them with `applyAccessChangeDeliveryMigrations`.
+
+### `createSqliteAccessChangeDeliveryStore`
+
+```ts api="@rolebook/sharing-sqlite"
+function createSqliteAccessChangeDeliveryStore(options: {
+  readonly executor: ParameterizedSqliteExecutor;
+  readonly tablePrefix: string;
+  readonly environmentId: string;
+  readonly resources: readonly SqliteResourceDescriptor[];
+}): AccessChangeDeliveryStore;
+```
+
+The SQLite delivery store over the audit tables of `resources`. Rows are drained in `delivery_seq` order, which the delivery trigger assigns from a counter that only grows, under the write lock the inserting transaction holds, and so is commit order. Every write retries `SQLITE_BUSY`. Bound to one `environmentId`.
+
+## Delegated authority
+
+Opt-in SQLite storage and migrations for delegated authority. See [delegated authority](/docs/sharing/delegated-authority).
+
+### `admitSqliteDelegationSchema`
+
+```ts api="@rolebook/sharing-sqlite"
+function admitSqliteDelegationSchema(tx: ParameterizedSqliteExecutor, tablePrefix: string): Promise<"absent" | "admitted">;
+```
+
+### `applySqliteDelegationMigrations`
+
+```ts api="@rolebook/sharing-sqlite"
+function applySqliteDelegationMigrations(executor: ParameterizedSqliteExecutor, options: {
+  readonly tablePrefix: string;
+}): Promise<void>;
+```
+
+### `createSqliteDelegationMigrations`
+
+```ts api="@rolebook/sharing-sqlite"
+function createSqliteDelegationMigrations(options: {
+  readonly tablePrefix: string;
+}): readonly ResourceSharingMigration[];
+```
+
+### `sqliteDelegationTables`
+
+```ts api="@rolebook/sharing-sqlite"
+function sqliteDelegationTables(tablePrefix: string): SqliteDelegationTableNames;
+```
+
+### `SqliteDelegationTableNames`
+
+```ts api="@rolebook/sharing-sqlite"
+interface SqliteDelegationTableNames {
+  readonly grant: string;
+  readonly outcome: string;
+  readonly audit: string;
+  readonly writeIdempotency: string;
+  readonly decisionEvent: string;
+  readonly decisionPageIndex: string;
+  readonly decisionRetentionIndex: string;
+  readonly grantRootIndex: string;
+  readonly grantParentIndex: string;
+  readonly grantRootPageIndex: string;
+  readonly grantIssuerPageIndex: string;
+  readonly grantLiveIndex: string;
+  readonly outcomeReceiptIndex: string;
+}
+```
+
+### `createSqliteDelegationStore`
+
+```ts api="@rolebook/sharing-sqlite"
+function createSqliteDelegationStore(options: SqliteDelegationStoreOptions): SqliteDelegationStore;
+```
+
+### `SqliteDelegationStore`
+
+```ts api="@rolebook/sharing-sqlite"
+interface SqliteDelegationStore extends StrictCheckAdapter<ImmediateSqliteTransaction>, TelemetryCheckAdapter<ImmediateSqliteTransaction> {
+  readonly decisionEvents: DecisionEventStore;
+  readonly tables: SqliteDelegationTableNames;
+  grantSession(tx: ImmediateSqliteTransaction): Promise<DelegationGrantSession>;
+  outcomeSession(tx: ImmediateSqliteTransaction): Promise<DelegatedOutcomeSession>;
+}
+```
+
+### `SqliteDelegationStoreOptions`
+
+```ts api="@rolebook/sharing-sqlite"
+interface SqliteDelegationStoreOptions {
+  readonly tablePrefix: string;
+  readonly executor?: ParameterizedSqliteExecutor;
+}
+```
+
+### `applySqliteDecisionEventMigrations`
+
+```ts api="@rolebook/sharing-sqlite"
+function applySqliteDecisionEventMigrations(executor: ParameterizedSqliteExecutor, options: {
+  readonly tablePrefix: string;
+}): Promise<void>;
+```
+
+### `createSqliteDecisionEventMigrations`
+
+```ts api="@rolebook/sharing-sqlite"
+function createSqliteDecisionEventMigrations(options: {
+  readonly tablePrefix: string;
+}): readonly ResourceSharingMigration[];
+```
+
+### `createSqliteDecisionEventStore`
+
+```ts api="@rolebook/sharing-sqlite"
+function createSqliteDecisionEventStore(options: SqliteDelegationStoreOptions & {
+  readonly executor: ParameterizedSqliteExecutor;
+}): DecisionEventStore;
+```
+
+### Restore epoch rotation
+
+`rotateSqliteHierarchyEpoch(control, tenantId, provider)` runs the operator's recovery job for an
+enrolled tenant. Build the provider with `toHierarchyEpochProvider` from `@rolebook/sharing`.
+The control must be configured for the admitted epoch. Rotation checks the lease at transaction
+entry and before commit. After a successful rotation, complete ordinary hierarchy re-admission.
+
+### Sealed attempt recovery
+
+The protected writer accepts a `delegatedAttempts` configuration with an application, authority
+set, restore epoch source, trusted clock and explicit sealing key. Its environment and tenant
+come from the writer and its authenticated scope. Configure a delegation store on the resource
+adapter as well. Call `writer.forScope(scope).resolveOutcome(handle)` to read the committed
+receipt or record a terminal void. Recovery checks current route admission, actor eligibility,
+the protected receipt and the delegated outcome in one transaction. A handle from a different
+authority or an earlier restore epoch returns `unavailable` before either journal is read.
+See [recovery statuses](/docs/sharing/delegated-authority#recovering-a-sealed-attempt).
+
+### `rotateSqliteHierarchyEpoch`
+
+```ts api="@rolebook/sharing-sqlite"
+function rotateSqliteHierarchyEpoch(control: SqliteInheritanceControl, tenantId: string, provider: import("@rolebook/sharing").HierarchyEpochProvider): Promise<HierarchyControlJobResult>;
+```
+
+### `ProtectedWriteResult`
+
+```ts api="@rolebook/sharing-sqlite"
+type ProtectedWriteResult = {
+  readonly status: "committed" | "replayed";
+  readonly attemptHandle?: DelegatedAttemptHandle;
+  readonly receipt: MutationReceipt;
+};
+```
+
+Delegated calls return the sealed attempt handle with the committed or replayed receipt. Persist it alongside the original intent.
+
+### Grant issuance receipts
+
+The delegation migration adds `<prefix>_delegation_write_idempotency_v1`. Its primary key combines tenant, actor type, actor ID, issuing operation and idempotency key. Each row stores the intent digest, grant ID and creation instant. Apply the migration before enabling keyed issuance. The adapter writes the receipt in the same authority transaction as the grant and its audit event.
+
+## Sharing stacks
+
+Pass the original checked executor, one descriptor per resource, and an identity source with its tenant eligibility fence or local projection. Protected writes and hierarchy use the local projection. On a new database, call `planSqliteSharingStackMigrations(options).apply()` before opening a versioned stack. Review the DDL with `compile()`. Rollback returns a plan for review and keeps sharing audit tables and the policy family by default. Protected-write journals and shared hierarchy control tables survive per-resource rollback.
+
+### `createSqliteSharingStack`
+
+```ts api="@rolebook/sharing-sqlite"
+function createSqliteSharingStack(options: SqliteSharingStackOptions): Promise<SqliteSharingStack>;
+```
+
+### `SqliteSharingStackOptions`
+
+```ts api="@rolebook/sharing-sqlite"
+interface SqliteSharingStackOptions {
+  readonly storage: {
+    readonly executor: AdapterOptions["executor"];
+    readonly policyStore?: Parameters<typeof createSqlitePolicyFence>[0];
+  };
+  readonly definition: {
+    readonly policy: RolebookPolicy;
+    readonly resources: Readonly<Record<string, Omit<SharingResourceConfiguration, "adapter">>>;
+  };
+  readonly descriptors: Readonly<Record<string, SqliteResourceDescriptor>>;
+  readonly identity: {
+    readonly source: CreateSharingOptions["identity"];
+    readonly lockInvitationRecipient?: AdapterOptions["lockInvitationRecipient"];
+  } & ({
+    readonly projection: Parameters<typeof createSqliteLocalIdentityProjection>[0];
+  } | {
+    readonly fences: Pick<AdapterOptions, "lockEligibleSubjects" | "readEligibleSubjects" | "revalidateAuthorizationFacts">;
+    readonly pageResolver?: NonNullable<AdapterOptions["pageIdentity"]>["resolver"];
+  });
+  readonly invitationTokens?: CreateSharingOptions["invitationTokens"];
+  readonly listingCursorKey?: CreateSharingOptions["listingCursorKey"];
+  readonly features?: {
+    readonly listing?: boolean;
+    readonly versioned?: boolean;
+    readonly protectedWrites?: Readonly<Record<string, WriterOptions>>;
+    readonly teams?: AdapterOptions["groupGraph"];
+    readonly hierarchy?: Omit<EnableSqliteInheritedReadsOptions, "identity" | "definition" | "configurationGeneration"> & ({
+      readonly configurationGeneration: string;
+    } | {
+      readonly label: string;
+    });
+  };
+  readonly requireCapabilities?: readonly StackCapability[];
+}
+```
+
+### `SqliteSharingStack`
+
+```ts api="@rolebook/sharing-sqlite"
+interface SqliteSharingStack {
+  readonly sharing: ReturnType<typeof createSharing> | Awaited<ReturnType<typeof createVersionedSharing>>;
+  readonly adapters: Readonly<Record<string, SqliteSharingAdapter>>;
+  readonly policyStore: ReturnType<typeof createSqlitePolicyStore> | undefined;
+  readonly hierarchy: ReturnType<typeof createSqliteHierarchyControl> | undefined;
+  readonly protectedWrites: Readonly<Record<string, ReturnType<typeof createSqliteProtectedWriteAdapter>>> | undefined;
+  readonly migrations: ReturnType<typeof buildMigrations>;
+}
+```
+
+### `planSqliteSharingStackMigrations`
+
+```ts api="@rolebook/sharing-sqlite"
+function planSqliteSharingStackMigrations(options: Pick<SqliteSharingStackOptions, "storage" | "descriptors" | "features">): Readonly<{
+  steps: readonly Readonly<import("./schema.js").ResourceSharingMigration>[];
+  compile: () => string;
+  apply: () => Promise<void>;
+  rollback: (options?: {
+    readonly dropAudit?: boolean;
+  }) => readonly Readonly<import("./schema.js").ResourceSharingRollbackMigration>[];
+}>;
+```
+
+## Transactional role-table imports
+
+Run imports inside the configured Sharing process so its storage claims are active and the writer
+refuses inheriting and governed resource types. Pass `plan.manifest.importId` for every chunk.
+The writer binds each chunk index to its reviewed plan and content under that operator and tenant.
+
+Both operations open and own the transaction, including receipt lookup and audit. Supply an
+original adapter instance, the authenticated operator, the manifest import ID, the reviewed
+manifest and plan digest, and the chunk and its index. An exact retry returns the saved receipt.
+A conflicting receipt, initialized resource, diverged revision or incarnation raises
+`CONFLICT`. A successful import seeds revision one and a fresh incarnation. The result reports
+memberships already expired at the sealed database instant. The writer emits `resource.initialized` for the owner and `member.granted` for each live (unexpired) imported member.
+Each event records the affected subject, operator, source and plan digest.
+
+The authority fence loads the approved plan digest, operator's Core binding, live configuration
+and expanded unrelated assignments for the tenant using the supplied transaction. Return the target
+descriptor's configuration fields, excluding `incarnations`, `priorMemberships` and
+`unrelatedAssignments`. Load the latter separately. Fence writes to each authority source,
+including directory, approvals, restore epoch and policy revisions, through commit.
+Configure the adapter policy fence and include its `expectedPolicy.generation` and
+`expectedPolicy.tenantRolesRevision` in the reviewed target. The writer checks those counters
+with the configured fence on the same connection. Read every application-owned authorization fact on the supplied SQLite connection while
+the immediate write lock is held. The writer checks `tenant:import` on the tenant resource and checks `authorityExpiresAt` before
+returning. Use null for permanent authority. Expiry or a missing grant raises `DENIED`.
+
+Rollback takes the original chunk command and the reviewed rollback plan. Supply the separately
+stored rollback digest through the fence. When the preview identifies potential deny lifting,
+set `acknowledgeDenyLifting` to that exact digest. A successful rollback retains the application
+resource, audit, revision floor and receipts. Each removed member has a `member.revoked` event.
+A `resource.deleted` event with the owner as subject closes the Sharing incarnation. See [the planner and review workflow](/docs/migrate#importing-into-the-sharing-schema).
+
+### `importSharingResourcesInTransaction`
+
+```ts api="@rolebook/sharing-sqlite"
+function importSharingResourcesInTransaction(adapter: SqliteSharingAdapter, input: ImportChunkCommand, fence: ImportAuthorityFence<ImmediateSqliteTransaction>): Promise<SharingImportResult>;
+```
+
+### `rollbackSharingImportInTransaction`
+
+```ts api="@rolebook/sharing-sqlite"
+function rollbackSharingImportInTransaction(adapter: SqliteSharingAdapter, input: ImportRollbackCommand, fence: ImportAuthorityFence<ImmediateSqliteTransaction>): Promise<SharingImportResult>;
+```
+
+### `ImportAuthorityFence`
+
+A callback with signature `(tx: T, tenantId: string, operator: ResourceRef) => Promise<authority>`.
+Load the following fields from the authenticated tenant's authority sources.
+
+| Field | Value |
+| --- | --- |
+| `configuration` | All fields of the reviewed `SharingImportTarget` except `priorMemberships`, `incarnations` and `unrelatedAssignments`, loaded at their current revisions |
+| `unrelatedAssignments` | Current expanded assignments for the tenant |
+| `binding` | A Core `BindInput` for the authenticated operator |
+| `authorityExpiresAt` | Earliest operator fact expiry as a UTC timestamp, or `null` |
+| `reviewedPlanDigest` | Approved import plan digest |
+| `reviewedRollbackDigest` | Approved rollback digest when rolling back |
+
+### `ImportChunkCommand`
+
+Pass `{ operator, importId: plan.manifest.importId, planDigest: plan.planDigest, manifest: plan.manifest, chunk: plan.chunks[chunkIndex], chunkIndex }`.
+Derive `operator` from the authenticated session.
+
+### `ImportRollbackCommand`
+
+Extends `ImportChunkCommand` with `rollback` from a successful rollback preview and optional
+`acknowledgeDenyLifting: rollback.rollbackDigest`. The original receipt belongs to the same operator and import ID.
+
+### `SharingImportResult`
+
+Contains `replayed`, `droppedExpired` and `commit`. The commit records the plan and chunk digests, revision, incarnation and sealed import time.
+
+## ORM coexistence
+
+See [Drizzle and Prisma coexistence](/docs/recipes/orm-coexistence) for the PostgreSQL and SQLite recipes.
+
+### `emitSqliteSchema`
+
+```ts api="@rolebook/sharing-sqlite"
+function emitSqliteSchema(format: "drizzle" | "prisma", storage: {
+  readonly resources: readonly Omit<SqliteResourceDescriptor, "resourceFromRow">[];
+  readonly policyStoreTablePrefix?: string;
+  readonly journalPrefixes?: readonly string[];
+}): string;
+```

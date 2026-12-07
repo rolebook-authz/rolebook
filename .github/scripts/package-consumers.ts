@@ -1,0 +1,1138 @@
+/**
+ * Packs publishable workspaces and typechecks a clean consumer against the tarballs.
+ * Runtime execution is ROLEBOOK-52. This command records type and metadata results only.
+ */
+import { createHash } from "node:crypto";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { satisfies } from "semver";
+import { nonWorkspaceDirectories } from "./selection";
+
+type ExportFixture = {
+	readonly profile?: "server" | "browser";
+	readonly value?: string;
+	readonly type?: string;
+	readonly kind?: "json";
+	readonly peers?: readonly string[];
+	readonly optionalPeers?: readonly string[];
+};
+
+type Matrix = {
+	readonly schemaVersion: number;
+	readonly npmVersion?: string;
+	readonly npmVersionFloor: string;
+	readonly typesNode: string;
+	readonly externalPeers: Readonly<Record<string, string>>;
+	readonly exports: Readonly<Record<string, Readonly<Record<string, ExportFixture>>>>;
+};
+
+type Manifest = {
+	name?: string;
+	version?: string;
+	private?: boolean;
+	license?: string;
+	workspaces?: string[];
+	exports?: unknown;
+	dependencies?: Record<string, string>;
+	optionalDependencies?: Record<string, string>;
+	peerDependencies?: Record<string, string>;
+	devDependencies?: Record<string, string>;
+	peerDependenciesMeta?: Record<string, unknown>;
+	overrides?: Record<string, unknown>;
+	publishConfig?: Record<string, unknown>;
+};
+
+type PackageInfo = {
+	readonly directory: string;
+	readonly manifest: Manifest;
+	readonly name: string;
+};
+
+export type PackageConsumerResult = {
+	readonly schemaVersion: 1;
+	readonly ok: boolean;
+	readonly skipped: boolean;
+	readonly commit: string;
+	readonly tools: Readonly<Record<string, string>>;
+	readonly packages: readonly {
+		readonly name: string;
+		readonly version: string;
+		readonly sha256: string;
+	}[];
+	readonly matrix: readonly string[];
+	readonly exitCodes: Readonly<Record<string, number>>;
+	readonly failures: readonly string[];
+};
+
+const scriptDirectory = dirname(fileURLToPath(import.meta.url));
+const defaultFixtureRoot = resolve(scriptDirectory, "../fixtures/package-consumers");
+const defaultMatrixPath = resolve(scriptDirectory, "../ci/package-consumers.json");
+
+function readJson<T>(path: string): T {
+	return JSON.parse(readFileSync(path, "utf8")) as T;
+}
+
+function spawn(
+	command: string,
+	args: readonly string[],
+	cwd: string,
+): { exitCode: number; stdout: string; stderr: string } {
+	const result = Bun.spawnSync([command, ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+	return {
+		exitCode: result.exitCode ?? 1,
+		stdout: result.stdout.toString(),
+		stderr: result.stderr.toString(),
+	};
+}
+
+export function unresolvedSpecifiers(manifest: Manifest): string[] {
+	const problems: string[] = [];
+	for (const field of [
+		"dependencies",
+		"optionalDependencies",
+		"peerDependencies",
+		"devDependencies",
+	] as const) {
+		for (const [name, range] of Object.entries(manifest[field] ?? {})) {
+			if (range.startsWith("workspace:") || range.startsWith("file:")) {
+				problems.push(`${manifest.name ?? "package"} ${field}.${name} is ${range}`);
+			}
+		}
+	}
+	return problems;
+}
+
+/**
+ * The unscoped npm name `rolebook` belongs to an unrelated project. Core is `@rolebook/core`, so a
+ * packed manifest must not depend on `rolebook`, and no packed declaration, module, generated
+ * scaffold or README example may import it. The `rolebook` binary of `@rolebook/cli` is a command name, not a
+ * dependency, and wire tags such as `"rolebook/core-v4"` are never import specifiers.
+ */
+const UNSCOPED_CORE = "rolebook";
+const UNSCOPED_CORE_SPECIFIER =
+	/(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*|\bimport\s+|declare\s+module\s+)(["'`])rolebook(?:\/[^"'`\s]*)?\1/;
+const SCANNED_FILE = /\.(?:[cm]?js|[cm]?ts|tsx|json|md)$/;
+
+export function unscopedCoreManifestFailures(manifest: Manifest): string[] {
+	const label = manifest.name ?? "package";
+	const fields: [string, unknown][] = [
+		["dependencies", manifest.dependencies],
+		["optionalDependencies", manifest.optionalDependencies],
+		["peerDependencies", manifest.peerDependencies],
+		["devDependencies", manifest.devDependencies],
+		["peerDependenciesMeta", manifest.peerDependenciesMeta],
+		["overrides", manifest.overrides],
+		...Object.entries(manifest.publishConfig ?? {}).map(([key, value]): [string, unknown] => [
+			`publishConfig.${key}`,
+			value,
+		]),
+	];
+	return fields
+		.filter(([, value]) => value !== null && typeof value === "object")
+		.filter(([, value]) => Object.hasOwn(value as object, UNSCOPED_CORE))
+		.map(
+			([field]) =>
+				`${label}: ${field}.${UNSCOPED_CORE} names the unrelated npm package; depend on @rolebook/core`,
+		);
+}
+
+/** Packed files that import the unscoped `rolebook` package, as `path` relative to the package. */
+export function unscopedCoreSourceFailures(
+	label: string,
+	files: readonly { readonly path: string; readonly text: string }[],
+): string[] {
+	return files
+		.filter((file) => SCANNED_FILE.test(file.path) && UNSCOPED_CORE_SPECIFIER.test(file.text))
+		.map(
+			(file) =>
+				`${label}: ${file.path} imports the unrelated npm package rolebook; import @rolebook/core`,
+		);
+}
+
+function packedFiles(directory: string): { path: string; text: string }[] {
+	return readdirSync(directory, { recursive: true, withFileTypes: true })
+		.filter((entry) => entry.isFile())
+		.map((entry) => join(entry.parentPath, entry.name))
+		.filter((path) => SCANNED_FILE.test(path))
+		.map((path) => ({ path: relative(directory, path), text: readFileSync(path, "utf8") }));
+}
+
+function exportKeys(value: unknown): string[] {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return ["."];
+	const keys = Object.keys(value as Record<string, unknown>).filter((key) => key.startsWith("."));
+	return keys.length > 0 ? keys : ["."];
+}
+
+function workspacePackages(root: string): PackageInfo[] {
+	const rootManifest = readJson<Manifest>(join(root, "package.json"));
+	const directories = ["."];
+	for (const pattern of rootManifest.workspaces ?? []) {
+		const glob = new Bun.Glob(`${pattern}/package.json`);
+		for (const match of glob.scanSync({ cwd: root })) {
+			directories.push(match.replace(/\/package\.json$/, ""));
+		}
+	}
+	return directories
+		.map((directory) => {
+			const manifest = readJson<Manifest>(join(root, directory, "package.json"));
+			return { directory, manifest, name: manifest.name ?? directory };
+		})
+		.filter((pkg) => pkg.manifest.private !== true);
+}
+
+function dependencyNames(manifest: Manifest): string[] {
+	return [
+		...Object.keys(manifest.dependencies ?? {}),
+		...Object.keys(manifest.optionalDependencies ?? {}),
+		...Object.keys(manifest.peerDependencies ?? {}),
+		...Object.keys(manifest.devDependencies ?? {}),
+	];
+}
+
+export function buildOrder(
+	packages: readonly PackageInfo[],
+	selected: ReadonlySet<string>,
+): PackageInfo[] {
+	const byName = new Map(packages.map((pkg) => [pkg.name, pkg]));
+	const wanted = new Set<string>();
+	const visit = (name: string) => {
+		if (wanted.has(name)) return;
+		const pkg = byName.get(name);
+		if (!pkg) return;
+		wanted.add(name);
+		for (const dep of dependencyNames(pkg.manifest)) visit(dep);
+	};
+	for (const name of selected) visit(name);
+	const pending = packages.filter((pkg) => wanted.has(pkg.name));
+	const ordered: PackageInfo[] = [];
+	const placed = new Set<string>();
+	while (pending.length > 0) {
+		const index = pending.findIndex((pkg) =>
+			dependencyNames(pkg.manifest).every((dep) => !wanted.has(dep) || placed.has(dep)),
+		);
+		if (index < 0) {
+			throw new Error(`Workspace build cycle among ${pending.map((pkg) => pkg.name).join(", ")}`);
+		}
+		const [pkg] = pending.splice(index, 1);
+		if (!pkg) break;
+		ordered.push(pkg);
+		placed.add(pkg.name);
+	}
+	return ordered;
+}
+
+function sha256File(path: string): string {
+	return createHash("sha256").update(readFileSync(path)).digest("hex");
+}
+
+function pack(root: string, pkg: PackageInfo, destination: string): string {
+	mkdirSync(destination, { recursive: true });
+	const result = spawn(
+		process.execPath,
+		["pm", "pack", "--destination", destination, "--ignore-scripts"],
+		join(root, pkg.directory),
+	);
+	if (result.exitCode !== 0) {
+		throw new Error(`${pkg.name}: bun pm pack failed\n${result.stderr || result.stdout}`);
+	}
+	const matches = [...result.stdout.matchAll(/^(\/\S+\.tgz)$/gm)].map((match) => match[1]);
+	const tarball = matches.at(-1);
+	if (!tarball) throw new Error(`${pkg.name}: bun pm pack did not report a tarball`);
+	return tarball;
+}
+
+function toolVersion(command: string, args: readonly string[]): string {
+	const result = spawn(command, args, process.cwd());
+	return (result.stdout || result.stderr).trim().split("\n")[0] ?? "unknown";
+}
+
+function compareVersions(actual: string, floor: string): boolean {
+	const parse = (value: string) => value.split(".").map((part) => Number.parseInt(part, 10) || 0);
+	const left = parse(actual);
+	const right = parse(floor);
+	for (let index = 0; index < 3; index += 1) {
+		const a = left[index] ?? 0;
+		const b = right[index] ?? 0;
+		if (a > b) return true;
+		if (a < b) return false;
+	}
+	return true;
+}
+
+function renderTemplate(template: string, values: Readonly<Record<string, string>>): string {
+	return template.replace(/\{\{(\w+)\}\}/g, (_, key: string) => values[key] ?? "");
+}
+
+type ConsumerFile = {
+	name: string;
+	contents: string;
+	profile: "server" | "browser";
+	json: boolean;
+	peers: readonly string[];
+	optionalPeers: readonly string[];
+};
+
+export function consumerFixtures(
+	selected: readonly PackageInfo[],
+	matrix: Matrix,
+	fixtureRoot: string,
+): ConsumerFile[] {
+	const valueTemplate = readFileSync(join(fixtureRoot, "value-entry.ts.template"), "utf8");
+	const jsonNode = readFileSync(join(fixtureRoot, "json-nodenext.ts.template"), "utf8");
+	const jsonBundler = readFileSync(join(fixtureRoot, "json-bundler.ts.template"), "utf8");
+	const files: ConsumerFile[] = [];
+	for (const pkg of selected) {
+		const mapped = matrix.exports[pkg.name] ?? {};
+		for (const [subpath, fixture] of Object.entries(mapped)) {
+			const specifier = subpath === "." ? pkg.name : `${pkg.name}${subpath.slice(1)}`;
+			const profile = fixture.profile ?? "server";
+			if (fixture.kind === "json") {
+				const slug = pkg.name.replaceAll("@", "").replaceAll("/", "-");
+				files.push({
+					name: `${slug}-json.nodenext.ts`,
+					contents: renderTemplate(jsonNode, { specifier }),
+					profile,
+					json: true,
+					peers: [],
+					optionalPeers: [],
+				});
+				files.push({
+					name: `${slug}-json.bundler.ts`,
+					contents: renderTemplate(jsonBundler, { specifier }),
+					profile,
+					json: true,
+					peers: [],
+					optionalPeers: [],
+				});
+				continue;
+			}
+			if (!fixture.value) throw new Error(`${pkg.name} ${subpath} fixture has no value import`);
+			const typeImport = fixture.type ? `import type { ${fixture.type} } from "${specifier}";` : "";
+			const typeExpr = fixture.type ?? `typeof ${fixture.value}`;
+			const slug = `${pkg.name.replaceAll("@", "").replaceAll("/", "-")}${
+				subpath === "." ? "" : `-${subpath.slice(2).replaceAll("/", "-")}`
+			}`;
+			files.push({
+				name: `${slug}.ts`,
+				contents: renderTemplate(valueTemplate, {
+					value: fixture.value,
+					specifier,
+					typeImport,
+					typeExpr,
+				}),
+				profile,
+				json: false,
+				peers: fixture.peers ?? [],
+				optionalPeers: fixture.optionalPeers ?? [],
+			});
+			for (const peer of fixture.peers ?? []) {
+				if (!matrix.externalPeers[peer]) {
+					throw new Error(`${pkg.name} fixture peer ${peer} has no pinned version`);
+				}
+			}
+			for (const peer of fixture.optionalPeers ?? []) {
+				if (!matrix.externalPeers[peer]) {
+					throw new Error(`${pkg.name} optional peer ${peer} has no pinned version`);
+				}
+			}
+		}
+	}
+	return files;
+}
+
+function writeTsconfig(
+	fixtureRoot: string,
+	baseName: string,
+	files: readonly string[],
+	browser: boolean,
+	json: boolean,
+	destination: string,
+	overrides?: Readonly<Record<string, unknown>>,
+) {
+	const base = readJson<{ compilerOptions: Record<string, unknown>; files: string[] }>(
+		join(fixtureRoot, baseName),
+	);
+	const browserOptions = readJson<{ compilerOptions: Record<string, unknown> }>(
+		join(fixtureRoot, "browser.options.json"),
+	);
+	const compilerOptions = { ...base.compilerOptions };
+	if (browser) Object.assign(compilerOptions, browserOptions.compilerOptions);
+	if (json) compilerOptions.resolveJsonModule = true;
+	if (overrides) Object.assign(compilerOptions, overrides);
+	writeFileSync(destination, `${JSON.stringify({ compilerOptions, files }, null, 2)}\n`);
+}
+
+export function assertOutsideCheckout(name: string, installed: string, checkout: string): void {
+	if (insideCheckout(installed, checkout)) {
+		throw new Error(`${name} resolved back into the checkout at ${installed}`);
+	}
+}
+
+function insideCheckout(path: string, checkout: string): boolean {
+	const resolved = realpathSync(path);
+	const root = realpathSync(checkout);
+	const rel = relative(root, resolved);
+	return rel === "" || (!rel.startsWith("..") && !rel.startsWith("/"));
+}
+
+/**
+ * `legacy` skips peer resolution, for consumers that install a whole closure side by side. `normal`
+ * is npm's standard resolution, as an application gets it: required peers are installed
+ * automatically and must agree, and optional peers are left out.
+ */
+export type PeerResolution = "legacy" | "normal";
+
+async function npmInstall(
+	consumer: string,
+	npm: string,
+	peerResolution: PeerResolution = "legacy",
+): Promise<string> {
+	const result = spawn(
+		npm,
+		[
+			"install",
+			"--ignore-scripts",
+			...(peerResolution === "legacy" ? ["--legacy-peer-deps"] : []),
+			"--no-audit",
+			"--no-fund",
+			"--no-package-lock",
+		],
+		consumer,
+	);
+	if (result.exitCode !== 0) {
+		throw new Error(`npm install failed in ${consumer}\n${result.stderr || result.stdout}`);
+	}
+	return `${result.stdout}\n${result.stderr}`;
+}
+
+/** Package names whose every copy must come from a packed tarball of this checkout. */
+function isRolebookPackage(name: string): boolean {
+	return name.startsWith("@rolebook/");
+}
+
+/** Lines of `npm install` output that report a peer conflict npm resolved by overriding it. */
+export function peerWarningFailures(label: string, output: string): string[] {
+	return output
+		.split("\n")
+		.filter((line) => /ERESOLVE|peer dep|conflicting peer|could not resolve/i.test(line))
+		.map((line) => `${label}: npm install reported a peer problem: ${line.trim()}`);
+}
+
+type InstalledNode = { readonly version?: string; readonly resolved?: string };
+
+/**
+ * Checks the tree npm installed for a normal-peer recipe, from the hidden lockfile
+ * (`node_modules/.package-lock.json`): every `@rolebook/*` copy resolved from a
+ * packed tarball rather than the registry, each is installed once, the unrelated unscoped `rolebook`
+ * is not installed at all, every `required` package is at
+ * the top level, and no `absent` package is anywhere in the tree.
+ */
+export function recipeTreeFailures(
+	label: string,
+	packages: Readonly<Record<string, InstalledNode>>,
+	expected: { readonly required: readonly string[]; readonly absent: readonly string[] },
+): string[] {
+	const failures: string[] = [];
+	const copies = new Map<string, string[]>();
+	for (const [path, node] of Object.entries(packages)) {
+		const marker = path.lastIndexOf("node_modules/");
+		if (marker < 0) continue;
+		const name = path.slice(marker + "node_modules/".length);
+		copies.set(name, [...(copies.get(name) ?? []), path]);
+		if (name === UNSCOPED_CORE)
+			failures.push(`${label}: ${path} is the unrelated npm package rolebook, not @rolebook/core`);
+		if (isRolebookPackage(name) && !node.resolved?.startsWith("file:"))
+			failures.push(
+				`${label}: ${path} resolved from ${node.resolved ?? "an unknown source"}, not a packed tarball`,
+			);
+	}
+	for (const [name, paths] of copies)
+		if (isRolebookPackage(name) && paths.length > 1)
+			failures.push(`${label}: ${name} is installed ${paths.length} times (${paths.join(", ")})`);
+	for (const name of expected.required)
+		if (!packages[`node_modules/${name}`])
+			failures.push(`${label}: ${name} is not installed at the top level`);
+	for (const name of expected.absent)
+		for (const path of copies.get(name) ?? [])
+			failures.push(`${label}: ${name} was installed at ${path}; the recipe must not pull it in`);
+	return failures;
+}
+
+/** Browser packages that a server-only recipe must not receive. */
+const UI_PACKAGES = ["@rolebook/client", "@rolebook/react", "react", "react-dom"] as const;
+
+type EntryRef = readonly [name: string, subpath: string];
+
+export type NormalPeerRecipe = {
+	readonly label: string;
+	/** The recipe runs when this package is selected. */
+	readonly trigger: string;
+	/** The application's direct dependencies from this checkout, as the docs advertise them. */
+	readonly packages: readonly string[];
+	/** Pinned registry packages (`externalPeers`) the application installs beside them. */
+	readonly externals: readonly string[];
+	/** Matrix entry fixtures that must typecheck. */
+	readonly entries: readonly EntryRef[];
+	/** Hand-written fixtures in the fixture root that must typecheck. */
+	readonly fixtures: readonly string[];
+	/** Matrix entry fixtures that must fail with `text`, proving the check sees a missing peer. */
+	readonly control?: { readonly entries: readonly EntryRef[]; readonly text: string };
+	readonly types?: readonly string[];
+	/** Packages that must not be anywhere in the installed tree. */
+	readonly absent: readonly string[];
+};
+
+/**
+ * Advertised application recipes, installed with npm's normal peer resolution (no
+ * `--legacy-peer-deps`). The consumer lists only the recipe's packages; every other packed tarball
+ * is an `overrides` entry, standing in for the registry, so a transitive dependency resolves to
+ * this checkout and a package nothing needs is never installed.
+ */
+export const NORMAL_PEER_RECIPES: readonly NormalPeerRecipe[] = (
+	["postgres", "sqlite"] as const
+).flatMap((dialect): NormalPeerRecipe[] => {
+	const adapter = `@rolebook/sharing-${dialect}`;
+	const other = dialect === "postgres" ? "@rolebook/sharing-sqlite" : "@rolebook/sharing-postgres";
+	const roots: EntryRef[] =
+		dialect === "postgres"
+			? [[adapter, "."]]
+			: [
+					[adapter, "."],
+					[adapter, "./bun"],
+					[adapter, "./bun-query"],
+				];
+	const unused = [other, "@rolebook/teams", "@libsql/client", ...UI_PACKAGES];
+	const sharing = ["@rolebook/core", "@rolebook/sharing", adapter];
+	return [
+		{
+			// `@rolebook/guardrails` is an optional peer: the root entries must not need it.
+			label: `recipe-sharing-${dialect}`,
+			trigger: adapter,
+			packages: sharing,
+			externals: [],
+			entries: roots,
+			fixtures: [],
+			control: {
+				entries: [[adapter, "./guardrails"]],
+				text: "Cannot find module '@rolebook/guardrails'",
+			},
+			absent: ["@rolebook/guardrails", ...unused],
+		},
+		{
+			label: `recipe-sharing-${dialect}-guardrails`,
+			trigger: adapter,
+			packages: [...sharing, "@rolebook/guardrails"],
+			externals: [],
+			entries: [...roots, [adapter, "./guardrails"]],
+			fixtures: [`sharing-${dialect}-approval-store.ts`],
+			absent: unused,
+		},
+		{
+			label: `recipe-better-auth-${dialect}`,
+			trigger: "@rolebook/better-auth",
+			packages: [...sharing, "@rolebook/better-auth"],
+			// Better Auth 1.7.14's own declarations import `bun:sqlite` types.
+			externals: ["better-auth", "bun-types"],
+			entries: [],
+			fixtures: [`better-auth-${dialect}-only.ts`, `better-auth-${dialect}-entry.ts`],
+			types: ["node", "bun-types"],
+			absent: ["@rolebook/guardrails", ...unused],
+		},
+	];
+});
+
+function typecheck(
+	tsc: string,
+	consumer: string,
+	config: string,
+): { exitCode: number; output: string } {
+	const result = spawn(tsc, ["-p", config, "--pretty", "false"], consumer);
+	return { exitCode: result.exitCode, output: `${result.stdout}\n${result.stderr}` };
+}
+
+export async function verifyPackageConsumers(options: {
+	readonly root: string;
+	readonly mode:
+		| { readonly kind: "all" }
+		| { readonly kind: "packages"; readonly names: readonly string[] }
+		| { readonly kind: "selection"; readonly directories: readonly string[] };
+	readonly matrixPath?: string;
+	readonly fixtureRoot?: string;
+	readonly toolsRoot?: string;
+	readonly keep?: boolean;
+	readonly resultPath?: string;
+}): Promise<PackageConsumerResult> {
+	const root = resolve(options.root);
+	const toolsRoot = options.toolsRoot ?? resolve(scriptDirectory, "../..");
+	const matrix = readJson<Matrix>(options.matrixPath ?? defaultMatrixPath);
+	const fixtureRoot = options.fixtureRoot ?? defaultFixtureRoot;
+	const failures: string[] = [];
+	const exitCodes: Record<string, number> = {};
+	const packed: { name: string; version: string; sha256: string; tarball: string }[] = [];
+	const directory = mkdtempSync(join(tmpdir(), "rolebook-package-consumers-"));
+	let skipped = false;
+	try {
+		const npmVersion = toolVersion("npm", ["--version"]);
+		if (matrix.npmVersion && npmVersion !== matrix.npmVersion) {
+			throw new Error(`npm ${npmVersion} is not the pinned version ${matrix.npmVersion}.`);
+		}
+		if (!compareVersions(npmVersion, matrix.npmVersionFloor)) {
+			throw new Error(
+				`npm ${npmVersion} is older than the pinned floor ${matrix.npmVersionFloor}.`,
+			);
+		}
+		const packages = workspacePackages(root);
+		const byName = new Map(packages.map((pkg) => [pkg.name, pkg]));
+		const byDirectory = new Map(packages.map((pkg) => [pkg.directory, pkg]));
+		let selected: PackageInfo[];
+		if (options.mode.kind === "all") selected = [...packages];
+		else if (options.mode.kind === "packages") {
+			selected = options.mode.names.map((name) => {
+				const pkg = byName.get(name);
+				if (!pkg) throw new Error(`Unknown package ${name}.`);
+				return pkg;
+			});
+		} else {
+			const known = new Set(packages.map((pkg) => pkg.directory));
+			for (const pattern of readJson<Manifest>(join(root, "package.json")).workspaces ?? []) {
+				for (const match of new Bun.Glob(`${pattern}/package.json`).scanSync({ cwd: root })) {
+					known.add(match.replace(/\/package\.json$/, ""));
+				}
+			}
+			// Separate apps and native SDKs, as affected.json declares them.
+			const ignored = nonWorkspaceDirectories();
+			const unknown = options.mode.directories.filter(
+				(dir) => !known.has(dir) && !ignored.has(dir),
+			);
+			if (unknown.length > 0) {
+				throw new Error(`Unknown workspace directories: ${unknown.join(", ")}`);
+			}
+			const chosen = options.mode.directories.filter((dir) => byDirectory.has(dir));
+			// Until ROLEBOOK-50, any publishable selection verifies the whole family.
+			selected = chosen.length === 0 ? [] : [...packages];
+			skipped = chosen.length === 0;
+		}
+		if (!skipped) {
+			failures.push(...peerRangeFailures(selected, matrix.externalPeers));
+			failures.push(...dependencyRangeFailures(packages, selected));
+			if (failures.length > 0) throw new Error(failures.join("\n"));
+		}
+		if (skipped) {
+			const result: PackageConsumerResult = {
+				schemaVersion: 1,
+				ok: true,
+				skipped: true,
+				commit: toolVersion("git", ["rev-parse", "HEAD"]),
+				tools: { npm: npmVersion },
+				packages: [],
+				matrix: [],
+				exitCodes: {},
+				failures: [],
+			};
+			if (options.resultPath)
+				writeFileSync(options.resultPath, `${JSON.stringify(result, null, 2)}\n`);
+			return result;
+		}
+		for (const pkg of selected) {
+			const keys = exportKeys(pkg.manifest.exports);
+			const mapped = matrix.exports[pkg.name];
+			if (!mapped) {
+				failures.push(`${pkg.name}: no fixture mapping`);
+				continue;
+			}
+			for (const key of keys) {
+				if (!mapped[key]) failures.push(`${pkg.name}: export ${key} has no fixture mapping`);
+			}
+		}
+		if (failures.length > 0) throw new Error(failures.join("\n"));
+		const ordered = buildOrder(packages, new Set(selected.map((pkg) => pkg.name)));
+		for (const pkg of ordered) {
+			const built = spawn(process.execPath, ["run", "build"], join(root, pkg.directory));
+			exitCodes[`build:${pkg.name}`] = built.exitCode;
+			if (built.exitCode !== 0) {
+				throw new Error(`${pkg.name}: build failed\n${built.stderr || built.stdout}`);
+			}
+			const tarball = pack(root, pkg, join(directory, "tarballs"));
+			const packedManifest = JSON.parse(
+				spawn("tar", ["-xOf", tarball, "package/package.json"], root).stdout,
+			) as Manifest;
+			failures.push(...unresolvedSpecifiers(packedManifest));
+			failures.push(...unscopedCoreManifestFailures(packedManifest));
+			const unpacked = join(directory, "unpacked", pkg.directory);
+			mkdirSync(unpacked, { recursive: true });
+			spawn("tar", ["-xzf", tarball, "-C", unpacked], root);
+			failures.push(
+				...unscopedCoreSourceFailures(pkg.name, packedFiles(join(unpacked, "package"))),
+			);
+			const archiveFiles = spawn("tar", ["-tzf", tarball], root)
+				.stdout.split("\n")
+				.map((line) => line.replace(/^package\//, ""))
+				.filter(Boolean);
+			const targets: string[] = [];
+			const walk = (value: unknown) => {
+				if (typeof value === "string" && value.startsWith("./")) targets.push(value.slice(2));
+				else if (value && typeof value === "object")
+					for (const nested of Object.values(value)) walk(nested);
+			};
+			walk(pkg.manifest.exports);
+			for (const target of targets) {
+				if (!archiveFiles.includes(target))
+					failures.push(`${pkg.name}: export target ${target} is not in the tarball`);
+			}
+			const digest = sha256File(tarball);
+			packed.push({
+				name: pkg.name,
+				version: pkg.manifest.version ?? "0.0.0",
+				sha256: digest,
+				tarball,
+			});
+			const publint = spawn(
+				join(toolsRoot, "node_modules/.bin/publint"),
+				["run", tarball, "--strict", "--pack", "false"],
+				root,
+			);
+			exitCodes[`publint:${pkg.name}`] = publint.exitCode;
+			if (publint.exitCode !== 0) {
+				failures.push(`${pkg.name}: publint\n${publint.stdout}\n${publint.stderr}`);
+			}
+			const attwArgs = [tarball, "--profile", "esm-only", "--format", "json"];
+			if (pkg.name === "@rolebook/http") attwArgs.push("--exclude-entrypoints", "openapi.json");
+			const attw = spawn(join(toolsRoot, "node_modules/.bin/attw"), attwArgs, root);
+			exitCodes[`attw:${pkg.name}`] = attw.exitCode;
+			if (attw.exitCode !== 0) failures.push(`${pkg.name}: attw\n${attw.stdout}\n${attw.stderr}`);
+		}
+		if (failures.length > 0) throw new Error(failures.join("\n"));
+
+		const tarballOf = new Map(packed.map((pkg) => [pkg.name, pkg.tarball]));
+		const localDependencies = (names: readonly string[]) =>
+			Object.fromEntries(
+				names
+					.filter((name) => tarballOf.has(name))
+					.map((name) => [name, `file:${tarballOf.get(name)}`]),
+			);
+		const closureNames = ordered.map((pkg) => pkg.name);
+
+		type CheckFile = {
+			name: string;
+			contents: string;
+			profile: "server" | "browser";
+			json: boolean;
+		};
+
+		const install = async (
+			label: string,
+			names: readonly string[],
+			extra: Readonly<Record<string, string>>,
+			peerResolution: PeerResolution = "legacy",
+			overrides?: Readonly<Record<string, string>>,
+		): Promise<{ consumer: string; output: string }> => {
+			const consumer = join(directory, label);
+			mkdirSync(consumer, { recursive: true });
+			const dependencies = { ...localDependencies(names), ...extra };
+			const manifest = {
+				name: label,
+				private: true,
+				type: "module",
+				dependencies,
+				...(overrides && Object.keys(overrides).length > 0 ? { overrides } : {}),
+			};
+			writeFileSync(join(consumer, "package.json"), `${JSON.stringify(manifest, null, 2)}\n`);
+			const output = await npmInstall(consumer, "npm", peerResolution);
+			for (const name of Object.keys(dependencies)) {
+				const installed = join(consumer, "node_modules", ...name.split("/"));
+				assertOutsideCheckout(name, installed, root);
+			}
+			return { consumer, output };
+		};
+
+		const check = (
+			label: string,
+			consumer: string,
+			files: readonly CheckFile[],
+			expectFailure: boolean,
+			compilerOptions?: Readonly<Record<string, unknown>>,
+			expectedText?: string,
+		) => {
+			for (const profile of ["server", "browser"] as const) {
+				for (const resolution of ["nodenext", "bundler"] as const) {
+					const relevant = files.filter((file) => file.profile === profile);
+					if (relevant.length === 0) continue;
+					const namesForResolution = relevant
+						.filter((file) =>
+							resolution === "bundler"
+								? !file.name.endsWith(".nodenext.ts")
+								: !file.name.endsWith(".bundler.ts"),
+						)
+						.map((file) => file.name);
+					if (namesForResolution.length === 0) continue;
+					for (const file of relevant) {
+						if (resolution === "nodenext" && file.name.endsWith(".bundler.ts")) continue;
+						if (resolution === "bundler" && file.name.endsWith(".nodenext.ts")) continue;
+						writeFileSync(join(consumer, file.name), file.contents);
+					}
+					const config = `${label}.${resolution}-${profile}.json`;
+					writeTsconfig(
+						fixtureRoot,
+						resolution === "nodenext" ? "nodenext.tsconfig.json" : "bundler.tsconfig.json",
+						namesForResolution,
+						profile === "browser",
+						relevant.some((file) => file.json),
+						join(consumer, config),
+						compilerOptions,
+					);
+					const checked = typecheck(join(toolsRoot, "node_modules/.bin/tsc"), consumer, config);
+					exitCodes[`${label}:${resolution}:${profile}`] = checked.exitCode;
+					const failed = checked.exitCode !== 0;
+					const wrongFailure =
+						expectFailure && expectedText && !checked.output.includes(expectedText);
+					if (failed !== expectFailure || wrongFailure) {
+						failures.push(
+							`${label} ${resolution} ${profile} ${expectFailure ? "was expected to fail" : "failed"}${expectedText ? ` with ${expectedText}` : ""}\n${checked.output}`,
+						);
+					}
+				}
+			}
+		};
+
+		const installAndCheck = async (
+			label: string,
+			names: readonly string[],
+			extra: Readonly<Record<string, string>>,
+			files: readonly CheckFile[],
+			expectFailure: boolean,
+			compilerOptions?: Readonly<Record<string, unknown>>,
+			expectedText?: string,
+		) => {
+			const { consumer } = await install(label, names, extra);
+			check(label, consumer, files, expectFailure, compilerOptions, expectedText);
+		};
+
+		const files = consumerFixtures(selected, matrix, fixtureRoot);
+		const peers: Record<string, string> = { "@types/node": matrix.typesNode };
+		await installAndCheck(
+			"family",
+			closureNames,
+			peers,
+			files.filter((file) => file.peers.length === 0 && file.optionalPeers.length === 0),
+			false,
+		);
+		const peerGroups = new Map<string, typeof files>();
+		for (const file of files) {
+			const names = [...file.peers, ...file.optionalPeers];
+			if (names.length === 0) continue;
+			const key = names.join("+");
+			const group = peerGroups.get(key) ?? [];
+			group.push(file);
+			peerGroups.set(key, group);
+		}
+		for (const [key, group] of peerGroups) {
+			const extra: Record<string, string> = {};
+			for (const peer of key.split("+")) extra[peer] = matrix.externalPeers[peer] ?? "";
+			const withTypes = [...group];
+			const compilerOptions: Record<string, unknown> = {};
+			if (key.includes("better-auth")) {
+				extra["bun-types"] = matrix.externalPeers["bun-types"] ?? "";
+				compilerOptions.types = ["bun-types"];
+			}
+			if (key.includes("@clerk/backend")) {
+				compilerOptions.lib = ["ES2022", "DOM"];
+				withTypes.push({
+					name: "clerk-ambient.d.ts",
+					contents: [
+						'declare module "@zxcvbn-ts/core" {}',
+						'declare module "@zxcvbn-ts/language-common" {}',
+						'declare module "@base-org/account" {}',
+						'declare module "@coinbase/wallet-sdk" {}',
+						'declare module "@stripe/stripe-js" {}',
+						"",
+					].join("\n"),
+					profile: "server",
+					json: false,
+					peers: [],
+					optionalPeers: [],
+				});
+				withTypes.push({
+					name: "clerk-global.ts",
+					contents:
+						"export {};\ndeclare global {\n\tinterface ClerkAppearanceRegistry {\n\t\ttheme: unknown;\n\t}\n}\n",
+					profile: "server",
+					json: false,
+					peers: [],
+					optionalPeers: [],
+				});
+			}
+			await installAndCheck(
+				`peers-${key.replaceAll("@", "").replaceAll("/", "-")}`,
+				closureNames,
+				{ ...peers, ...extra },
+				withTypes,
+				false,
+				Object.keys(compilerOptions).length > 0 ? compilerOptions : undefined,
+			);
+		}
+		if (selected.some((pkg) => pkg.name === "@rolebook/client")) {
+			const clientOnly = files.filter((file) => file.name.includes("rolebook-client"));
+			await installAndCheck(
+				"client-without-sharing",
+				closureNames.filter((name) => name !== "@rolebook/sharing"),
+				peers,
+				clientOnly,
+				true,
+				undefined,
+				"Cannot find module '@rolebook/sharing'",
+			);
+		}
+		if (selected.some((pkg) => pkg.name === "@rolebook/better-auth")) {
+			// The SQL backends (and teams) are optional peers of @rolebook/better-auth: an application
+			// installs one backend, and the root entry's declarations must resolve without the other.
+			for (const dialect of ["postgres", "sqlite"] as const) {
+				const absent = [
+					dialect === "postgres" ? "@rolebook/sharing-sqlite" : "@rolebook/sharing-postgres",
+					"@rolebook/teams",
+				];
+				const label = `better-auth-${dialect}-only`;
+				const names = [`${label}.ts`, `better-auth-${dialect}-entry.ts`];
+				await installAndCheck(
+					label,
+					closureNames.filter((pkg) => !absent.includes(pkg)),
+					{
+						...peers,
+						"better-auth": matrix.externalPeers["better-auth"] ?? "",
+						// Better Auth 1.7.14's own declarations import `bun:sqlite` types, so every Better
+						// Auth consumer needs bun-types, as in the peer groups above.
+						"bun-types": matrix.externalPeers["bun-types"] ?? "",
+					},
+					names.map((name) => ({
+						name,
+						contents: readFileSync(join(fixtureRoot, name), "utf8"),
+						profile: "server" as const,
+						json: false,
+					})),
+					false,
+					{ types: ["node", "bun-types"] },
+				);
+				for (const pkg of absent)
+					if (existsSync(join(directory, label, "node_modules", ...pkg.split("/"))))
+						failures.push(`${label}: ${pkg} was installed; the consumer must not have it`);
+			}
+		}
+		const entryFixtures = (entries: readonly EntryRef[]): CheckFile[] =>
+			entries.flatMap(([name, subpath]) => {
+				const pkg = byName.get(name);
+				const fixture = matrix.exports[name]?.[subpath];
+				if (!pkg || !fixture) throw new Error(`${name} ${subpath} has no fixture mapping`);
+				return consumerFixtures(
+					[pkg],
+					{ ...matrix, exports: { [name]: { [subpath]: fixture } } },
+					fixtureRoot,
+				);
+			});
+		for (const recipe of NORMAL_PEER_RECIPES) {
+			if (!selected.some((pkg) => pkg.name === recipe.trigger)) continue;
+			const unpacked = recipe.packages.filter((name) => !tarballOf.has(name));
+			if (unpacked.length > 0) {
+				failures.push(`${recipe.label}: ${unpacked.join(", ")} was not packed`);
+				continue;
+			}
+			const direct = new Set(recipe.packages);
+			const overrides = Object.fromEntries(
+				packed
+					.filter((pkg) => !direct.has(pkg.name))
+					.map((pkg) => [pkg.name, `file:${pkg.tarball}`]),
+			);
+			const extra: Record<string, string> = { "@types/node": matrix.typesNode };
+			for (const name of recipe.externals) extra[name] = matrix.externalPeers[name] ?? "";
+			const { consumer, output } = await install(
+				recipe.label,
+				recipe.packages,
+				extra,
+				"normal",
+				overrides,
+			);
+			failures.push(...peerWarningFailures(recipe.label, output));
+			const listed = spawn("npm", ["ls", "--all"], consumer);
+			exitCodes[`${recipe.label}:npm-ls`] = listed.exitCode;
+			if (listed.exitCode !== 0)
+				failures.push(`${recipe.label}: npm ls --all failed\n${listed.stdout}\n${listed.stderr}`);
+			const hidden = join(consumer, "node_modules/.package-lock.json");
+			if (!existsSync(hidden)) failures.push(`${recipe.label}: npm wrote no hidden lockfile`);
+			else
+				failures.push(
+					...recipeTreeFailures(
+						recipe.label,
+						readJson<{ packages?: Record<string, InstalledNode> }>(hidden).packages ?? {},
+						{ required: recipe.packages, absent: recipe.absent },
+					),
+				);
+			const compilerOptions = recipe.types ? { types: recipe.types } : undefined;
+			check(
+				recipe.label,
+				consumer,
+				[
+					...entryFixtures(recipe.entries),
+					...recipe.fixtures.map((name) => ({
+						name,
+						contents: readFileSync(join(fixtureRoot, name), "utf8"),
+						profile: "server" as const,
+						json: false,
+					})),
+				],
+				false,
+				compilerOptions,
+			);
+			if (recipe.control)
+				check(
+					`${recipe.label}-control`,
+					consumer,
+					entryFixtures(recipe.control.entries),
+					true,
+					compilerOptions,
+					recipe.control.text,
+				);
+		}
+		if (failures.length > 0) throw new Error(failures.join("\n"));
+		const result: PackageConsumerResult = {
+			schemaVersion: 1,
+			ok: true,
+			skipped: false,
+			commit: toolVersion("git", ["-C", root, "rev-parse", "HEAD"]),
+			tools: {
+				npm: toolVersion("npm", ["--version"]),
+				bun: toolVersion(process.execPath, ["--version"]),
+				tsc: toolVersion(join(toolsRoot, "node_modules/.bin/tsc"), ["--version"]),
+				publint: toolVersion(join(toolsRoot, "node_modules/.bin/publint"), ["--version"]),
+				attw: toolVersion(join(toolsRoot, "node_modules/.bin/attw"), ["--version"]),
+			},
+			packages: packed.map(({ name, version, sha256 }) => ({ name, version, sha256 })),
+			matrix: files.map((file) => file.name),
+			exitCodes,
+			failures: [],
+		};
+		if (options.resultPath)
+			writeFileSync(options.resultPath, `${JSON.stringify(result, null, 2)}\n`);
+		console.log(
+			`package consumers: ${packed.length} tarballs typechecked. Runtime execution was not run.`,
+		);
+		return result;
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		if (!failures.includes(message)) failures.push(message);
+		const result: PackageConsumerResult = {
+			schemaVersion: 1,
+			ok: false,
+			skipped,
+			commit: "",
+			tools: {},
+			packages: packed.map(({ name, version, sha256 }) => ({ name, version, sha256 })),
+			matrix: [],
+			exitCodes,
+			failures,
+		};
+		if (options.resultPath)
+			writeFileSync(options.resultPath, `${JSON.stringify(result, null, 2)}\n`);
+		return result;
+	} finally {
+		const failed = failures.length > 0;
+		if (!options.keep || !failed) rmSync(directory, { recursive: true, force: true });
+	}
+}
+
+function optionalResult(resultPath: string | undefined): { resultPath?: string } {
+	return resultPath === undefined ? {} : { resultPath };
+}
+
+export function dependencyRangeFailures(
+	packages: readonly PackageInfo[],
+	selected: readonly PackageInfo[] = packages,
+): string[] {
+	const versions = new Map(packages.map((pkg) => [pkg.name, pkg.manifest.version ?? ""]));
+	const failures: string[] = [];
+	for (const pkg of selected) {
+		const declared = {
+			...pkg.manifest.dependencies,
+			...pkg.manifest.optionalDependencies,
+		};
+		for (const [dep, range] of Object.entries(declared)) {
+			if (range.startsWith("workspace:") || range.startsWith("file:")) continue;
+			const version = versions.get(dep);
+			if (!version || satisfies(version, range, { includePrerelease: true })) continue;
+			failures.push(`${pkg.name} dependency ${dep} ${range} excludes ${version}`);
+		}
+	}
+	return failures;
+}
+
+export function peerRangeFailures(
+	packages: readonly PackageInfo[],
+	externalPeers: Readonly<Record<string, string>>,
+): string[] {
+	const versions = new Map(packages.map((pkg) => [pkg.name, pkg.manifest.version ?? ""]));
+	const failures: string[] = [];
+	for (const pkg of packages) {
+		for (const [dep, range] of Object.entries(pkg.manifest.peerDependencies ?? {})) {
+			if (range.startsWith("workspace:") || range.startsWith("file:")) continue;
+			const version = versions.get(dep) ?? externalPeers[dep];
+			if (!version || !satisfies(version, range, { includePrerelease: true })) {
+				if (!version) continue;
+				failures.push(`${pkg.name} peer ${dep} ${range} excludes ${version}`);
+			}
+		}
+	}
+	return failures;
+}
+
+export function selectionMode(argv: readonly string[]): {
+	mode: Parameters<typeof verifyPackageConsumers>[0]["mode"];
+	keep: boolean;
+	resultPath?: string;
+} {
+	const packages: string[] = [];
+	let all = false;
+	let selection: string | undefined;
+	let keep = false;
+	let resultPath: string | undefined;
+	for (let index = 0; index < argv.length; index += 1) {
+		const arg = argv[index];
+		if (arg === "--all") all = true;
+		else if (arg === "--keep") keep = true;
+		else if (arg === "--package") {
+			const name = argv[index + 1];
+			if (!name) throw new Error("--package requires a workspace package name");
+			packages.push(name);
+			index += 1;
+		} else if (arg === "--selection-file") {
+			const path = argv[index + 1];
+			if (!path) throw new Error("--selection-file requires a path");
+			selection = path;
+			index += 1;
+		} else if (arg === "--result") {
+			resultPath = argv[index + 1];
+			index += 1;
+		} else throw new Error(`Unknown argument ${arg}`);
+	}
+	const modes = [all, packages.length > 0, selection !== undefined].filter(Boolean).length;
+	if (modes !== 1) throw new Error("Choose exactly one of --all, --package, or --selection-file.");
+	if (all) return { mode: { kind: "all" }, keep, ...optionalResult(resultPath) };
+	if (packages.length > 0)
+		return { mode: { kind: "packages", names: packages }, keep, ...optionalResult(resultPath) };
+	const directories = JSON.parse(readFileSync(selection ?? "", "utf8")) as unknown;
+	if (!Array.isArray(directories) || directories.some((item) => typeof item !== "string")) {
+		throw new Error("--selection-file must be a JSON array of workspace directories");
+	}
+	return {
+		mode: { kind: "selection", directories },
+		keep,
+		...optionalResult(resultPath),
+	};
+}

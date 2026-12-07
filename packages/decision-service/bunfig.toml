@@ -1,0 +1,6 @@
+env = false
+
+[test]
+coverageThreshold = { lines = 1.0, functions = 1.0 }
+coverageSkipTestFiles = true
+coveragePathIgnorePatterns = ["../../dist/**", "../scalars-p1/**", "tests/**"]

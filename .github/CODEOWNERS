@@ -1,0 +1,26 @@
+# Security-critical, trust-boundary, and release surfaces require maintainer review.
+/src/ @rodrck
+/packages/sharing/ @rodrck
+/packages/sharing-postgres/ @rodrck
+/packages/sharing-sqlite/ @rodrck
+/packages/sharing-better-auth/ @rodrck
+/packages/sharing-clerk/ @rodrck
+/packages/sharing-workos/ @rodrck
+/packages/decision-service/ @rodrck
+/packages/server/ @rodrck
+/packages/http/ @rodrck
+/packages/offline/ @rodrck
+/packages/connector/ @rodrck
+/packages/connector-protocol/ @rodrck
+/packages/guardrails/ @rodrck
+/sdks/ @rodrck
+/docs/site/ @rodrck
+/scripts/docs/ @rodrck
+/.github/ @rodrck
+/.changeset/config.json @rodrck
+/SECURITY.md @rodrck
+/LICENSING.md @rodrck
+/LICENSE @rodrck
+/NOTICE @rodrck
+/CONTRIBUTING.md @rodrck
+/CODE_OF_CONDUCT.md @rodrck

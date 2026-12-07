@@ -1,0 +1,11 @@
+{
+	"title": "@rolebook/sharing-sqlite",
+	"pages": [
+		"migrations",
+		"operations",
+		"protected-updates",
+		"managed-deletion",
+		"managed-moves",
+		"api"
+	]
+}

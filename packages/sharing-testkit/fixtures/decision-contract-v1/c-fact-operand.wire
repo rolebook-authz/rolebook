@@ -1,0 +1,1 @@
+{"contract":"rolebook/decision-contract/v1","policy":{"resources":{"doc":{"actions":["read"]}},"roles":{"r":{"scope":"doc","rules":[{"effect":"allow","permission":"doc:read","where":{"fact":"resource.v","operator":"equals","value":{"fact":"subject.id"}}}]}}}}

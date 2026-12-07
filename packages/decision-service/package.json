@@ -1,0 +1,70 @@
+{
+	"name": "@rolebook/decision-service",
+	"version": "1.0.0",
+	"description": "Framework-neutral Fetch handler and hardened HTTP/TLS sidecar for the rolebook/decision-service/v1 Core check protocol, with JWKS and mTLS credential verifiers, Sharing authority providers and P1 byte admission.",
+	"type": "module",
+	"sideEffects": false,
+	"license": "Apache-2.0",
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js"
+		},
+		"./server": {
+			"types": "./dist/server/index.d.ts",
+			"import": "./dist/server/index.js"
+		},
+		"./jwks": {
+			"types": "./dist/jwks.d.ts",
+			"import": "./dist/jwks.js"
+		},
+		"./mtls": {
+			"types": "./dist/mtls.d.ts",
+			"import": "./dist/mtls.js"
+		},
+		"./sharing-postgres": {
+			"types": "./dist/sharing-postgres.d.ts",
+			"import": "./dist/sharing-postgres.js"
+		},
+		"./sharing-sqlite": {
+			"types": "./dist/sharing-sqlite.d.ts",
+			"import": "./dist/sharing-sqlite.js"
+		}
+	},
+	"scripts": {
+		"build": "bun run clean && tsc -p tsconfig.json",
+		"clean": "test ! -e dist || find dist -mindepth 1 -depth -delete",
+		"typecheck": "tsc -p tsconfig.json --noEmit",
+		"typecheck:tests": "tsc -p tsconfig.tests.json",
+		"test": "bun test tests",
+		"test:coverage": "bun ../../.github/scripts/check-bun-version.ts && bun test tests --coverage",
+		"verify": "bun run typecheck && bun run typecheck:tests && bun run build && bun run test:coverage"
+	},
+	"dependencies": {
+		"@rolebook/scalars-p1": "workspace:*"
+	},
+	"devDependencies": {
+		"@electric-sql/pglite": "^0.5.8",
+		"@rolebook/sharing-postgres": "workspace:*",
+		"@rolebook/sharing-sqlite": "workspace:*"
+	},
+	"peerDependencies": {
+		"@rolebook/core": "^1.0.0"
+	},
+	"author": "Amakinto",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/rolebook-authz/rolebook",
+		"directory": "packages/decision-service"
+	},
+	"files": [
+		"dist",
+		"README.md",
+		"LICENSE",
+		"NOTICE"
+	],
+	"publishConfig": {
+		"access": "public",
+		"provenance": true
+	}
+}

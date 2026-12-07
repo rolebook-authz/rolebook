@@ -1,0 +1,958 @@
+{
+	"format": "rolebook-core-fixtures",
+	"version": 1,
+	"suiteId": "core-authoring-v1",
+	"policies": [
+		{
+			"id": "workspace-projects",
+			"policy": {
+				"version": "4.0.0",
+				"resources": {
+					"organization": {
+						"actions": ["read"]
+					},
+					"workspace": {
+						"parent": "organization",
+						"actions": ["read", "update"]
+					},
+					"project": {
+						"parent": "workspace",
+						"actions": ["read", "update", "delete"]
+					}
+				},
+				"roles": {
+					"workspace_editor": {
+						"scope": "workspace",
+						"rules": [
+							{
+								"effect": "allow",
+								"permission": "project:read"
+							},
+							{
+								"effect": "allow",
+								"permission": "project:update"
+							}
+						]
+					},
+					"project_delete_blocker": {
+						"scope": "project",
+						"rules": [
+							{
+								"effect": "deny",
+								"permission": "project:update"
+							}
+						]
+					},
+					"project_title_editor": {
+						"scope": "project",
+						"rules": [
+							{
+								"effect": "allow",
+								"permission": "project:update",
+								"fields": ["title", "metadata.*"]
+							}
+						]
+					},
+					"project_secret_blocker": {
+						"scope": "project",
+						"rules": [
+							{
+								"effect": "allow",
+								"permission": "project:update"
+							},
+							{
+								"effect": "deny",
+								"permission": "project:update",
+								"fields": ["metadata.secret"]
+							}
+						]
+					},
+					"conditional_owner_editor": {
+						"scope": "project",
+						"rules": [
+							{
+								"effect": "allow",
+								"permission": "project:update",
+								"where": {
+									"fact": "resource.ownerId",
+									"operator": "equals",
+									"value": {
+										"fact": "subject.id"
+									}
+								}
+							}
+						]
+					},
+					"conditional_region_blocker": {
+						"scope": "project",
+						"rules": [
+							{
+								"effect": "allow",
+								"permission": "project:read"
+							},
+							{
+								"effect": "deny",
+								"permission": "project:read",
+								"where": {
+									"fact": "context.region",
+									"operator": "equals",
+									"value": "restricted"
+								}
+							}
+						]
+					},
+					"reserved_identity_checker": {
+						"scope": "project",
+						"rules": [
+							{
+								"effect": "allow",
+								"permission": "project:read",
+								"where": {
+									"all": [
+										{
+											"fact": "subject.type",
+											"operator": "equals",
+											"value": "user"
+										},
+										{
+											"fact": "subject.id",
+											"operator": "equals",
+											"value": "alice"
+										},
+										{
+											"fact": "resource.type",
+											"operator": "equals",
+											"value": "project"
+										},
+										{
+											"fact": "resource.id",
+											"operator": "equals",
+											"value": "proj_1"
+										}
+									]
+								}
+							}
+						]
+					},
+					"prototype_traversal_probe": {
+						"scope": "project",
+						"rules": [
+							{
+								"effect": "allow",
+								"permission": "project:read",
+								"where": {
+									"fact": "resource.nested.toString",
+									"operator": "exists",
+									"value": true
+								}
+							}
+						]
+					},
+					"array_index_traversal_probe": {
+						"scope": "project",
+						"rules": [
+							{
+								"effect": "allow",
+								"permission": "project:read",
+								"where": {
+									"fact": "resource.tags.length",
+									"operator": "equals",
+									"value": 2
+								}
+							}
+						]
+					}
+				}
+			}
+		}
+	],
+	"cases": [
+		{
+			"id": "allow-workspace-editor",
+			"policyId": "workspace-projects",
+			"binding": {
+				"subject": {
+					"type": "user",
+					"id": "alice"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"role": "workspace_editor",
+						"scope": {
+							"resource": {
+								"type": "workspace",
+								"id": "ws_1"
+							},
+							"appliesTo": "descendants"
+						}
+					}
+				]
+			},
+			"resource": {
+				"ref": {
+					"type": "project",
+					"id": "proj_1"
+				},
+				"ancestors": [
+					{
+						"type": "workspace",
+						"id": "ws_1"
+					},
+					{
+						"type": "organization",
+						"id": "org_1"
+					}
+				]
+			},
+			"request": {
+				"permission": "project:update"
+			},
+			"expect": {
+				"allowed": true,
+				"code": "ALLOWED"
+			}
+		},
+		{
+			"id": "deny-precedence-blocked",
+			"policyId": "workspace-projects",
+			"binding": {
+				"subject": {
+					"type": "user",
+					"id": "alice"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"role": "workspace_editor",
+						"scope": {
+							"resource": {
+								"type": "workspace",
+								"id": "ws_1"
+							},
+							"appliesTo": "descendants"
+						}
+					},
+					{
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"role": "project_delete_blocker",
+						"scope": {
+							"resource": {
+								"type": "project",
+								"id": "proj_1"
+							},
+							"appliesTo": "self"
+						}
+					}
+				]
+			},
+			"resource": {
+				"ref": {
+					"type": "project",
+					"id": "proj_1"
+				},
+				"ancestors": [
+					{
+						"type": "workspace",
+						"id": "ws_1"
+					},
+					{
+						"type": "organization",
+						"id": "org_1"
+					}
+				]
+			},
+			"request": {
+				"permission": "project:update"
+			},
+			"expect": {
+				"allowed": false,
+				"code": "EXPLICIT_DENY"
+			}
+		},
+		{
+			"id": "deny-no-applicable-grant",
+			"policyId": "workspace-projects",
+			"binding": {
+				"subject": {
+					"type": "user",
+					"id": "alice"
+				},
+				"assignments": []
+			},
+			"resource": {
+				"ref": {
+					"type": "project",
+					"id": "proj_1"
+				},
+				"ancestors": [
+					{
+						"type": "workspace",
+						"id": "ws_1"
+					},
+					{
+						"type": "organization",
+						"id": "org_1"
+					}
+				]
+			},
+			"request": {
+				"permission": "project:update"
+			},
+			"expect": {
+				"allowed": false,
+				"code": "NOT_GRANTED"
+			}
+		},
+		{
+			"id": "field-allow-exact",
+			"policyId": "workspace-projects",
+			"binding": {
+				"subject": {
+					"type": "user",
+					"id": "alice"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"role": "project_title_editor",
+						"scope": {
+							"resource": {
+								"type": "project",
+								"id": "proj_1"
+							},
+							"appliesTo": "self"
+						}
+					}
+				]
+			},
+			"resource": {
+				"ref": {
+					"type": "project",
+					"id": "proj_1"
+				},
+				"ancestors": [
+					{
+						"type": "workspace",
+						"id": "ws_1"
+					},
+					{
+						"type": "organization",
+						"id": "org_1"
+					}
+				]
+			},
+			"request": {
+				"permission": "project:update",
+				"field": "metadata.visibility"
+			},
+			"expect": {
+				"allowed": true,
+				"code": "ALLOWED"
+			}
+		},
+		{
+			"id": "field-allow-blocks-resource-wide",
+			"policyId": "workspace-projects",
+			"binding": {
+				"subject": {
+					"type": "user",
+					"id": "alice"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"role": "project_title_editor",
+						"scope": {
+							"resource": {
+								"type": "project",
+								"id": "proj_1"
+							},
+							"appliesTo": "self"
+						}
+					}
+				]
+			},
+			"resource": {
+				"ref": {
+					"type": "project",
+					"id": "proj_1"
+				},
+				"ancestors": [
+					{
+						"type": "workspace",
+						"id": "ws_1"
+					},
+					{
+						"type": "organization",
+						"id": "org_1"
+					}
+				]
+			},
+			"request": {
+				"permission": "project:update"
+			},
+			"expect": {
+				"allowed": false,
+				"code": "NOT_GRANTED"
+			}
+		},
+		{
+			"id": "field-deny-blocks-resource-wide",
+			"policyId": "workspace-projects",
+			"binding": {
+				"subject": {
+					"type": "user",
+					"id": "alice"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"role": "project_secret_blocker",
+						"scope": {
+							"resource": {
+								"type": "project",
+								"id": "proj_1"
+							},
+							"appliesTo": "self"
+						}
+					}
+				]
+			},
+			"resource": {
+				"ref": {
+					"type": "project",
+					"id": "proj_1"
+				},
+				"ancestors": [
+					{
+						"type": "workspace",
+						"id": "ws_1"
+					},
+					{
+						"type": "organization",
+						"id": "org_1"
+					}
+				]
+			},
+			"request": {
+				"permission": "project:update"
+			},
+			"expect": {
+				"allowed": false,
+				"code": "EXPLICIT_DENY"
+			}
+		},
+		{
+			"id": "unknown-fact-blocks-conditional-allow",
+			"policyId": "workspace-projects",
+			"binding": {
+				"subject": {
+					"type": "user",
+					"id": "alice"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"role": "conditional_owner_editor",
+						"scope": {
+							"resource": {
+								"type": "project",
+								"id": "proj_1"
+							},
+							"appliesTo": "self"
+						}
+					}
+				]
+			},
+			"resource": {
+				"ref": {
+					"type": "project",
+					"id": "proj_1"
+				},
+				"ancestors": [
+					{
+						"type": "workspace",
+						"id": "ws_1"
+					},
+					{
+						"type": "organization",
+						"id": "org_1"
+					}
+				],
+				"attributes": {}
+			},
+			"request": {
+				"permission": "project:update"
+			},
+			"expect": {
+				"allowed": false,
+				"code": "NOT_GRANTED"
+			}
+		},
+		{
+			"id": "unknown-fact-triggers-conditional-deny",
+			"policyId": "workspace-projects",
+			"binding": {
+				"subject": {
+					"type": "user",
+					"id": "alice"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"role": "conditional_region_blocker",
+						"scope": {
+							"resource": {
+								"type": "project",
+								"id": "proj_1"
+							},
+							"appliesTo": "self"
+						}
+					}
+				]
+			},
+			"resource": {
+				"ref": {
+					"type": "project",
+					"id": "proj_1"
+				},
+				"ancestors": [
+					{
+						"type": "workspace",
+						"id": "ws_1"
+					},
+					{
+						"type": "organization",
+						"id": "org_1"
+					}
+				]
+			},
+			"request": {
+				"permission": "project:read"
+			},
+			"expect": {
+				"allowed": false,
+				"code": "EXPLICIT_DENY"
+			}
+		},
+		{
+			"id": "reserved-subject-and-resource-id-precedence",
+			"policyId": "workspace-projects",
+			"binding": {
+				"subject": {
+					"type": "user",
+					"id": "alice",
+					"attributes": {
+						"type": "spoofed_type",
+						"id": "spoofed_id"
+					}
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"role": "reserved_identity_checker",
+						"scope": {
+							"resource": {
+								"type": "project",
+								"id": "proj_1"
+							},
+							"appliesTo": "self"
+						}
+					}
+				]
+			},
+			"resource": {
+				"ref": {
+					"type": "project",
+					"id": "proj_1"
+				},
+				"ancestors": [
+					{
+						"type": "workspace",
+						"id": "ws_1"
+					},
+					{
+						"type": "organization",
+						"id": "org_1"
+					}
+				],
+				"attributes": {
+					"type": "spoofed_resource_type",
+					"id": "spoofed_resource_id"
+				}
+			},
+			"request": {
+				"permission": "project:read"
+			},
+			"expect": {
+				"allowed": true,
+				"code": "ALLOWED"
+			}
+		},
+		{
+			"id": "grammar-own-property-only-no-prototype",
+			"policyId": "workspace-projects",
+			"binding": {
+				"subject": {
+					"type": "user",
+					"id": "alice"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"role": "prototype_traversal_probe",
+						"scope": {
+							"resource": {
+								"type": "project",
+								"id": "proj_1"
+							},
+							"appliesTo": "self"
+						}
+					}
+				]
+			},
+			"resource": {
+				"ref": {
+					"type": "project",
+					"id": "proj_1"
+				},
+				"ancestors": [
+					{
+						"type": "workspace",
+						"id": "ws_1"
+					},
+					{
+						"type": "organization",
+						"id": "org_1"
+					}
+				],
+				"attributes": {
+					"nested": {}
+				}
+			},
+			"request": {
+				"permission": "project:read"
+			},
+			"expect": {
+				"allowed": false,
+				"code": "NOT_GRANTED"
+			}
+		},
+		{
+			"id": "grammar-no-array-index-traversal",
+			"policyId": "workspace-projects",
+			"binding": {
+				"subject": {
+					"type": "user",
+					"id": "alice"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"role": "array_index_traversal_probe",
+						"scope": {
+							"resource": {
+								"type": "project",
+								"id": "proj_1"
+							},
+							"appliesTo": "self"
+						}
+					}
+				]
+			},
+			"resource": {
+				"ref": {
+					"type": "project",
+					"id": "proj_1"
+				},
+				"ancestors": [
+					{
+						"type": "workspace",
+						"id": "ws_1"
+					},
+					{
+						"type": "organization",
+						"id": "org_1"
+					}
+				],
+				"attributes": {
+					"tags": ["alpha", "beta"]
+				}
+			},
+			"request": {
+				"permission": "project:read"
+			},
+			"expect": {
+				"allowed": false,
+				"code": "NOT_GRANTED"
+			}
+		},
+		{
+			"id": "grammar-unsafe-context-key-rejected",
+			"policyId": "workspace-projects",
+			"binding": {
+				"subject": {
+					"type": "user",
+					"id": "alice"
+				},
+				"assignments": []
+			},
+			"resource": {
+				"ref": {
+					"type": "project",
+					"id": "proj_1"
+				},
+				"ancestors": [
+					{
+						"type": "workspace",
+						"id": "ws_1"
+					},
+					{
+						"type": "organization",
+						"id": "org_1"
+					}
+				]
+			},
+			"request": {
+				"permission": "project:read",
+				"context": {
+					"prototype": "disallowed"
+				}
+			},
+			"expect": {
+				"allowed": false,
+				"code": "INVALID_REQUEST"
+			}
+		},
+		{
+			"id": "code-invalid-request",
+			"policyId": "workspace-projects",
+			"binding": {
+				"subject": {
+					"type": "user",
+					"id": "alice"
+				},
+				"assignments": []
+			},
+			"resource": {
+				"ref": {
+					"type": "project",
+					"id": "proj_1"
+				},
+				"ancestors": [
+					{
+						"type": "workspace",
+						"id": "ws_1"
+					},
+					{
+						"type": "organization",
+						"id": "org_1"
+					}
+				]
+			},
+			"request": {
+				"permission": "project:*"
+			},
+			"expect": {
+				"allowed": false,
+				"code": "INVALID_REQUEST"
+			}
+		},
+		{
+			"id": "code-invalid-subject",
+			"policyId": "workspace-projects",
+			"binding": {
+				"subject": {
+					"type": "user",
+					"id": ""
+				},
+				"assignments": []
+			},
+			"resource": {
+				"ref": {
+					"type": "project",
+					"id": "proj_1"
+				},
+				"ancestors": [
+					{
+						"type": "workspace",
+						"id": "ws_1"
+					},
+					{
+						"type": "organization",
+						"id": "org_1"
+					}
+				]
+			},
+			"request": {
+				"permission": "project:read"
+			},
+			"expect": {
+				"allowed": false,
+				"code": "INVALID_SUBJECT"
+			}
+		},
+		{
+			"id": "code-invalid-assignment",
+			"policyId": "workspace-projects",
+			"binding": {
+				"subject": {
+					"type": "user",
+					"id": "alice"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"role": "workspace_editor",
+						"scope": {
+							"resource": {
+								"type": "project",
+								"id": "proj_1"
+							},
+							"appliesTo": "self"
+						}
+					}
+				]
+			},
+			"resource": {
+				"ref": {
+					"type": "project",
+					"id": "proj_1"
+				},
+				"ancestors": [
+					{
+						"type": "workspace",
+						"id": "ws_1"
+					},
+					{
+						"type": "organization",
+						"id": "org_1"
+					}
+				]
+			},
+			"request": {
+				"permission": "project:read"
+			},
+			"expect": {
+				"allowed": false,
+				"code": "INVALID_ASSIGNMENT"
+			}
+		},
+		{
+			"id": "code-unknown-role",
+			"policyId": "workspace-projects",
+			"binding": {
+				"subject": {
+					"type": "user",
+					"id": "alice"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "alice"
+						},
+						"role": "nonexistent_role",
+						"scope": {
+							"resource": {
+								"type": "project",
+								"id": "proj_1"
+							},
+							"appliesTo": "self"
+						}
+					}
+				]
+			},
+			"resource": {
+				"ref": {
+					"type": "project",
+					"id": "proj_1"
+				},
+				"ancestors": [
+					{
+						"type": "workspace",
+						"id": "ws_1"
+					},
+					{
+						"type": "organization",
+						"id": "org_1"
+					}
+				]
+			},
+			"request": {
+				"permission": "project:read"
+			},
+			"expect": {
+				"allowed": false,
+				"code": "UNKNOWN_ROLE"
+			}
+		},
+		{
+			"id": "code-resource-mismatch",
+			"policyId": "workspace-projects",
+			"binding": {
+				"subject": {
+					"type": "user",
+					"id": "alice"
+				},
+				"assignments": []
+			},
+			"resource": {
+				"ref": {
+					"type": "project",
+					"id": "proj_1"
+				},
+				"ancestors": [
+					{
+						"type": "organization",
+						"id": "org_1"
+					}
+				]
+			},
+			"request": {
+				"permission": "project:read"
+			},
+			"expect": {
+				"allowed": false,
+				"code": "RESOURCE_MISMATCH"
+			}
+		}
+	]
+}

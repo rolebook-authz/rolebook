@@ -1,0 +1,53 @@
+{
+	"name": "@rolebook/http",
+	"version": "1.0.0",
+	"description": "Wire contract for the Rolebook Sharing HTTP API: operations, codecs and OpenAPI.",
+	"type": "module",
+	"sideEffects": false,
+	"license": "Apache-2.0",
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js"
+		},
+		"./webhooks": {
+			"types": "./dist/webhooks.d.ts",
+			"import": "./dist/webhooks.js"
+		},
+		"./openapi.json": "./openapi.json"
+	},
+	"scripts": {
+		"build": "bun run clean && tsc -p tsconfig.json",
+		"clean": "test ! -e dist || find dist -mindepth 1 -depth -delete",
+		"typecheck": "tsc -p tsconfig.json --noEmit",
+		"typecheck:tests": "tsc -p tsconfig.tests.json",
+		"test": "bun test tests",
+		"test:coverage": "bun ../../.github/scripts/check-bun-version.ts && bun test tests --coverage",
+		"spec": "bun scripts/openapi.ts write",
+		"spec:check": "bun scripts/openapi.ts check",
+		"verify": "bun run typecheck && bun run typecheck:tests && bun run build && bun run spec:check && bun run test:coverage"
+	},
+	"peerDependencies": {
+		"@rolebook/sharing": "^1.0.0"
+	},
+	"devDependencies": {
+		"@rolebook/sharing": "workspace:*"
+	},
+	"author": "Amakinto",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/rolebook-authz/rolebook",
+		"directory": "packages/http"
+	},
+	"files": [
+		"dist",
+		"README.md",
+		"LICENSE",
+		"NOTICE",
+		"openapi.json"
+	],
+	"publishConfig": {
+		"access": "public",
+		"provenance": true
+	}
+}

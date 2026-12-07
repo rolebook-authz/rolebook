@@ -1,0 +1,1 @@
+{"contract":"rolebook/decision-contract/v1","policy":{"version":"1.0","resources":{"org":{"actions":["read"]},"ws":{"parent":"org","actions":["read","update"]},"doc":{"parent":"ws","actions":["read","update","delete"]}},"roles":{"__proto__":{"scope":"doc","rules":[{"effect":"allow","permission":"doc:read"}]}}}}

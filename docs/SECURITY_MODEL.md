@@ -1,0 +1,566 @@
+# Rolebook security model
+
+Rolebook is an embedded authorization decision library. An application binds a subject,
+scoped role assignments, and trusted request context to a policy, then checks a concrete action
+against a concrete resource. Rolebook evaluates those supplied facts locally and returns an
+allow or a coded denial.
+
+Rolebook is not an identity system, a resource database, or evidence that the supplied facts
+are true. This document defines the boundary that an integrating application must preserve. It
+is not an external security audit or certification.
+
+## Trust boundaries
+
+The application is responsible for establishing, before binding or checking:
+
+- The subject's canonical `type` and `id` from an authenticated identity.
+- Role assignments, including their subject, scoped resource, and descendant applicability.
+- The requested resource and ordered ancestry, loaded through an authoritative, tenant-scoped
+  application path.
+- Context facts, including their freshness and whether a client may influence them.
+- The policy version selected for the request. With `@rolebook/sharing`'s versioned constructor,
+  the sharing layer selects that version from the policy store and reports it on the decision.
+
+Whoever can call `policies.*` or `customRoles.*` can change every tenant's access. Rolebook
+records `actor` in the policy audit but does not authorize it. The connector must authenticate and
+authorize the console before calling these APIs. Tenant actors must never reach them.
+
+The policy store is authority data with the same standing as membership rows: it lives in the
+customer database; write access to its tables is write access to policy.
+
+Before the first `publish` (and before the first custom-role `define`), every process that writes
+sharing state must run adapters built with `fencePolicy` (and, for writers,
+`createVersionedSharing`). A process left on an unfenced adapter can commit under a superseded
+policy; Rolebook cannot detect it. The policy-store tables live in the same database as the
+sharing tables, the store and every fence use the same `tablePrefix`, and the fence reads only
+through the mutation transaction's executor.
+
+Rolebook treats those values as input. A decision says only that the supplied policy and facts
+matched; it does not prove identity, tenancy, membership, ownership, resource existence, or
+the freshness of a policy or context value.
+
+## Resource provenance
+
+`trustedResource(ref, ancestors, attributes)` makes an immutable caller-attested snapshot
+suitable for a check. Its `TrustedResource` type and structural validation do not represent a
+database row, external signature, or tenant proof, so they cannot establish provenance on their
+own. A type-correct ancestor ID is only caller-supplied data, not evidence of a relationship.
+
+Load a resource through an application query scoped to the authenticated tenant, construct the
+snapshot from that result, and pass immediate-parent-to-root ancestry in the policy's declared
+type order. Never treat a client-provided resource identifier, attributes, active-workspace
+selection, or claimed role as authorization proof. A structurally valid resource from another
+tenant is still the wrong input.
+
+## Core invariants
+
+For a policy that compiles successfully, Rolebook enforces these evaluation invariants:
+
+1. A check request names a concrete `resource:action`; wildcards are accepted only in policy
+   rules.
+2. A role assignment applies only when its subject matches the bound subject or one of the
+   binding's flat group principals, and its scope is the checked resource or an explicitly
+   allowed resource ancestor. Scope is inclusive:
+   `appliesTo: "descendants"` covers the named scope resource itself as well as its descendants,
+   while `appliesTo: "self"` covers only the named resource.
+3. Resource ancestry must be bounded, ordered, and consistent with the policy's declared
+   parent types. A type declared `recursive: true` may repeat as a contiguous run of distinct
+   same-type ancestors (`core.recursive-ancestry/1`); the run still counts against the
+   16-ancestor limit and must continue to the root type, and a repeated reference is refused.
+   Inside such a run Rolebook cannot detect an omitted ancestor, so completeness of the chain is
+   a caller obligation of the same kind as ID authenticity. A policy without the flag accepts and
+   refuses exactly the chains it did before.
+4. A role may contain rules for its scoped resource type or declared descendants. Rules for an
+   ancestor or unrelated resource type fail policy compilation because they can never apply.
+5. A rule matches only when its permission, optional condition, and optional field constraint
+   all match. A known false condition matches neither effect; an unknown condition never matches
+   an allow and conservatively matches a deny. Field patterns are dot-separated paths in which `*`
+   matches exactly one segment and `**` matches zero or more. A field-restricted allow matches only
+   a requested field that one of its patterns matches exactly, so it never authorizes a request
+   without a field. A field-restricted deny matches a request without a field, and a requested
+   field that equals, is an ancestor of, or is a descendant of some path one of its patterns
+   matches, because reading that field may expose the restricted path. A deny on
+   `metadata.secret` therefore matches `metadata` and `metadata.secret.value` but not `title` or
+   `metadata.public`, and a deny pattern that starts with `**` matches every field. An explicitly
+   `undefined` field is treated as an omitted field.
+6. Matching deny rules are evaluated before matching allow rules. Inherited rules retain their
+   effects; there is no implicit elevated-role bypass or action-level implication.
+7. Subject identity and resource identity are supplied through reserved canonical fields. Their
+   attribute bags cannot replace `type` or `id` during condition evaluation.
+8. Dynamic map access uses own properties. Unsafe prototype-key paths and accessor properties
+   are rejected during snapshotting and validation.
+9. Policy, binding, check request, resource, context, and condition values are copied into immutable,
+   JSON-like snapshots with finite numbers. Cycles, sparse arrays, accessors, and unsupported
+   object shapes are rejected or denied. Snapshotting reads captured own data-property descriptors
+   into native containers before validation, so subclass methods and changing property getters are
+   not evaluation inputs. An explicitly `undefined` value inside a snapshot is rejected like any
+   other non-JSON value; only the optional top-level `context`, `principals`, and `field` slots
+   treat `undefined` as omitted.
+10. `check()`, `enforce()`, and `explain()` run one decision path; explaining only observes it,
+   is bounded, and does not change the decision. `check()` and `enforce()` build no trace.
+   `{ detail: "conditions" }` adds condition trees, read only after the request snapshot is fixed.
+   They record fact paths and rule identifiers, not runtime values or policy literals. The rules
+   that do not decide the request share a budget of 256 condition-tree nodes in evaluation order;
+   the deciding rule's tree, itself at most 256 nodes, is always retained whole beside them, so one
+   explanation holds at most 512 nodes. A deciding rule beyond the 64-entry trace cap is still
+   omitted, as `traceTruncated` reports. Options are inspected without invoking accessors. Only a
+   plain object whose single own enumerable data property is `detail: "conditions"` selects
+   condition detail; `{}` and `{ detail: undefined }` select the rule-only trace. Every other value,
+   including one with an extra key, a non-plain prototype, an accessor, or one whose inspection
+   throws, also yields the rule-only trace and sets `optionsRejected: true` on the explanation, and
+   is never treated as an evaluator fault. Do not return a detailed explanation to an unauthorized
+   caller.
+11. The complete supplied assignment collection is validated before entries are filtered by
+    subject or resource applicability. A malformed assignment, unknown role, or role/scope
+    mismatch denies the binding even if that entry would not otherwise participate in a check.
+12. Group principals are flat and bounded. A binding carries at most 64 distinct principals, none
+    equal to the subject, each with the subject grammar; a malformed list denies the binding.
+    Principals are compared with assignment subjects and never expanded, so group nesting,
+    recursive subject sets, and membership graphs cannot be expressed. Deny precedence spans
+    every applicable assignment from the subject and every principal. Decisions and traces name
+    the contributing group in `via`.
+13. A binding may reuse a copy Rolebook itself produced through `prepareAssignments()` rather than
+    copying it again. Reuse is confined to values this library made, which are deeply frozen and
+    therefore cannot have changed since; it is further confined to the same snapshot profile and
+    to a position no deeper than the profile allows. It skips only the copy: every reused entry is
+    validated on every bind, and the assignment-count and node budgets are enforced across reused
+    and freshly copied entries together. A caller cannot register a value, and no reused value can
+    enter a decision that its original would not have entered.
+14. `permittedFieldsOf()` and `projectAllowedFields()` add no evaluation semantics. Each declared
+    concrete field is decided by the authorizer's own single-field `check`, against one frozen
+    resource snapshot shared by every field. Any structural decision code on any field fails the
+    whole call closed with no fields. Projection reads only allowed, declared leaves, never a denied
+    path or a getter, and refuses a leaf that holds an object, so no undeclared child is copied.
+    The record must come from the same authoritative row and version as the resource.
+
+## Policy errors and runtime outcomes
+
+Policy compilation is a deployment-time operation. `definePolicy()` and `createAuthorizer()`
+throw `PolicyError` (an `Error`) when a policy is malformed, internally inconsistent, or exceeds a
+validation limit. Treat this as a failed configuration rollout: validate the policy before making
+it available for requests. Its message starts with `Invalid Rolebook policy:` and ends with where
+the problem is, for example `(role "editor", rule 2, condition /where/all/1)`; rule indexes are
+zero-based, as in rule IDs. `error.location` carries the same `resource`, `role`, `rule`, and
+`condition` values, and `error.code` is a stable classification from a closed set:
+`MALFORMED_POLICY`, `MALFORMED_RESOURCE`, `MALFORMED_ROLE`, `MALFORMED_RULE`,
+`MALFORMED_CONDITION`, `TOO_MANY_ROLES`, `TOO_MANY_RULES`, and `COMPILED_LIMIT_EXCEEDED`. Branch on
+`code`, not on message text. Location names are policy keys, which the policy grammar already
+restricts, so a message never carries a policy literal or other free text.
+
+A fact reference is an operand that is exactly `{ "fact": "<subject|resource|context>.<path>" }`.
+Any other operand containing an object with an own `fact` key, at any depth, fails compilation
+with `MALFORMED_CONDITION`. That covers a mistyped root (`{ "fact": "subjct.id" }`), an invalid
+path, an extra key beside `fact`, and a reference placed inside an array or object literal, where
+references are never resolved. Accepting these as literal data would let a deny compare against a
+constant that never matches and so fail open. The `PolicyLiteral` type rejects the same shapes at
+compile time.
+
+Binding and checking are fail-closed. Invalid subjects, assignments, resources, fields,
+permissions, context, or unexpected runtime traversal failures return an
+`AuthorizationDecision` with a denial code such as `INVALID_SUBJECT`, `INVALID_ASSIGNMENT`,
+`INVALID_REQUEST`, `UNKNOWN_ROLE`, `RESOURCE_MISMATCH`, `EXPLICIT_DENY`, or `NOT_GRANTED`.
+Where Rolebook can say which input was malformed, the denial reason names it in parentheses, for
+example `(assignment 2 has a malformed scope)`, `(principal 1)`, or
+`(unsafe value at attributes.title)`. A reason names positions and object keys only, never a
+value, and every key it names has already passed the safe-name check. Reasons are diagnostics:
+branch on `code`, not on reason text.
+Runtime inputs are validated as complete envelopes: a binding, one-shot request, assignment,
+assignment scope, or trusted resource carrying a key the schema does not declare is denied
+(`INVALID_REQUEST`, `INVALID_ASSIGNMENT`, or `RESOURCE_MISMATCH` respectively) rather than having
+the key ignored. Storage adapters treat the result of an eligibility fence or authorization-fact
+revalidation callback as eligible only when it is literally `true`; any other value, including a
+truthy string, fails closed.
+
+`enforce()` returns an allowed decision or throws `AuthorizationError` containing the denial
+decision. Applications must map that exception deliberately at their framework boundary. Do
+not use exceptions, decision reasons, or traces as a substitute for an audit log.
+
+Because an unexpected evaluator fault is reported to the caller as an ordinary `INVALID_REQUEST`,
+it is indistinguishable from a malformed call. That is deliberate - a fault must not tell a caller
+more than a bad request does - but it means an evaluator regression looks like client error.
+`createAuthorizer(policy, { onInternalError })` takes an operator-side reporter for exactly this
+case. It is diagnostics only: it cannot influence the decision, it is not called for ordinary
+malformed input, and a reporter that throws or returns a rejected promise is ignored.
+
+Policy names (resource types, actions, roles, fact segments, and field segments) use a strict
+safe grammar because they participate in policy structure. Subject and resource IDs are opaque,
+bounded, non-empty strings; they may be numeric or UUID-style and are never interpreted as
+policy names. Dynamic `oneOf`, `noneOf`, and `containsAll` operands must resolve to non-empty
+arrays. Empty string needles do not match string `contains`, `startsWith`, or `endsWith`, though
+array `contains` retains ordinary element-membership semantics. Missing or malformed facts are
+unknown and cannot match an allow, except that `exists` deliberately tests presence:
+`exists: false` is a known match when its fact is absent.
+
+## Governed sharing
+
+A governance attachment (`GovernedSharing`) puts four membership commands behind an approval
+quorum: `grantRole`, `changeRole`, `revokeMember` and `transferOwnership`. For those four, a direct
+`execute` is refused (`governance_required`) inside the adapter transaction whenever a governing
+rule applies or the rule cannot be read. The boundary an integrating application must preserve:
+
+- **Invitations are not governed.** `issueInvitation`, `acceptInvitation` and `revokeInvitation`
+  never consult the governance gate or the governing rule. They run on the direct path with its
+  ordinary checks (`management.invitations`, the delegation ceiling, recipient matching), whether
+  or not the resource is governed. An accepted invitation creates a membership with the invited
+  role and membership expiry, and no approval is involved. On a governed resource, whoever holds
+  the invitations management permission can therefore add members without a quorum. An
+  application that relies on approvals for every new membership must keep that permission to the
+  principals it would trust to add members on their own, or map it to a permission no role grants.
+- **Requesters need no authority.** Any eligible tenant member may file a governed request against
+  any resource ID. Authority comes from the approvers, whose standing is evaluated exactly as a
+  direct check would evaluate it. On a type that does not inherit, a membership stored on a parent
+  (for example, a project manager for a document) never counts toward a grant, change, revoke or
+  transfer quorum on the child.
+- **Existence is not disclosed.** A request against a resource ID with no live incarnation (no
+  resource row, or sharing state never initialized or already deleted) is answered exactly as a
+  request against a stale incarnation: `apply` refuses it (`REFUSED`, recorded as
+  `INCARNATION_MISMATCH`), and any other decider is answered `UNKNOWN_REQUEST`, as for a caller
+  without standing. Incarnation IDs are random and opaque, and only reads of the resource disclose
+  them. A caller who already holds the live incarnation can learn the terminal outcomes of its own
+  request, such as a prior-state mismatch or an ineligible target. The host's `governingRule`
+  callback must answer independently of whether the resource exists. If it returns `"clear"` for
+  an unknown ID, `request` answers `REFUSED` there and reveals the difference.
+- **Membership expiry.** When a finite expiry is supplied, a governed grant or role change must
+  carry an expiry in the future, as on the direct path (`null` grants permanent membership, or
+  clears the expiry on a role change). One already past is refused at `request`. One that passes
+  while the request waits is refused terminally when it would apply (recorded as `INVALID_REQUEST`),
+  and an effect whose expiry is reached by the receipt instant is rolled back. An attempt that
+  already applied still answers `APPLIED` on replay. For a grant, an expired row is not prior state,
+  so the grant replaces it. A change must name a live membership, so an expired member is reinstated
+  with a grant. A governed revoke names the stored row, expired or not, so an expired membership can
+  be cleaned up exactly as on the direct path.
+
+## Explicit non-goals
+
+Rolebook does not authenticate users, issue sessions, store subjects or memberships, manage
+invitations, load resources, provide transactional workspace lifecycle, persist audit events,
+distribute policies, or execute accessible-resource queries. It also does not support arbitrary
+relationship graphs, recursive subject sets, or unbounded cross-resource traversal. Flat group
+principals are not an exception: the application supplies the subject's groups as data, and a
+group never contributes further groups.
+
+Bounded relationship model ([inherited access guide](https://rolebook.dev/docs/sharing/inheritance)):
+Core's `recursive: true` ancestry (`core.recursive-ancestry/1`, invariant 3) and Sharing's
+inherited access (`sharing.inheritance/1`) are implemented. Inherited access is opt-in and bounded:
+
+- **Opt-in per type.** A Sharing resource type inherits only with `inheritance: "ancestors"` in its
+  configuration. `defineSharing()` refuses a type that is recursive or sits below a recursive type
+  without it, exactly as before, and refuses the option on an adapter that has no inherited read
+  path (the memory adapter, or any custom adapter). Only the first-party PostgreSQL and SQLite
+  adapters serve inherited reads.
+- **Managed chains only.** On a tenant whose hierarchy is enrolled and activated (through the
+  actor-authorized hierarchy control facade), the chain comes from the managed hierarchy relation
+  at the decision's one read point, never from the application's `ancestors`. A membership stored
+  on an ancestor applies at that ancestor's scope (`descendants`); ownership never inherits. On a
+  tenant that is not enrolled, an opted-in type is refused (`HIERARCHY_UNAVAILABLE`,
+  `not_enrolled`), whatever ancestors the application supplies, rather than decided on a chain
+  whose completeness cannot be proved. One refusal serves every flat route: a Sharing instance
+  claims the storage of each opted-in type when it is constructed (one storage serves inherited or
+  flat access in a process, never both; a conflicting instance throws), and the adapter refuses at the point a transaction
+  proves the tenant flat, before any lookup, replay, journal read, candidate scan or inspection
+  read, whatever policy is active and whether or not inherited reads were enabled. This is
+  deliberately stricter than the contract, which lets opted-in types that do not reach a recursive
+  type keep their flat contract. Every ancestor's
+  resource must exist in the read's snapshot, and every stored subtree height must admit the
+  chain. A named query on an enrolled tenant checks the admission and the inheritance binding
+  before it scans, so a tenant that cannot be served refuses whether or not its filter matches.
+- **Deny still wins.** An inherited deny applies to every descendant, and an explicit deny on the
+  descendant itself wins over an inherited allow. The owner's recovery leaves out only memberships
+  stored on the resource itself (contract OR-2): an ancestor's deny still binds the owner, and a
+  group that holds rows on an ancestor is fenced like one holding rows on the resource.
+- **Fail closed.** A missing, repeated, cross-tenant or cyclic chain row, a chain of more than 16
+  ancestors, a stale policy or configuration generation, a quarantined tenant, or an unusable
+  local identity is refused with a typed `HIERARCHY_UNAVAILABLE`; it is never a shorter chain or a
+  flat fallback. Expiry is judged at every scope with the read point's one instant.
+- **Activation is an authority change.** Activation refuses while any stored membership on a
+  would-be inheriting scope carries a reaching allow, and every policy or configuration generation
+  change invalidates it until it is activated again. The configuration generation binds the
+  hierarchy command map, the opted-in types and their member and ownership roles, public actions and
+  management permissions. Every inherited read, strict listing page and enrolled command (replays
+  included) refuses (`policy_incompatible`) when the evaluating definition's opted-in types or
+  mapping differ from the ones the adapters were enabled with, or from the admission's inheriting
+  types, and `activate` refuses a changed type set before changing anything. The public control
+  facade refuses, after the actor decision and on the same transaction, to enroll or activate a
+  tenant holding resources the hierarchy does not place; existing resources are not adopted.
+  Sharing takes no lock on application tables: an atomic creation (row and initialization in one
+  transaction) is ordered by the tenant barrier, and creating the row and initializing it in
+  separate transactions is unsupported for inheriting types. A row left unplaced that way blocks
+  activation until the application deletes it (and releases a quarantine a read may have set).
+- **Governed inherited access.** An active admission must match the evaluating versioned Sharing definition before governance reads or writes state. Ancestor memberships participate in effect-time approval and their denies bind owner recovery. Fresh governed ownership transfers are refused at inheriting scopes. The governance binding defaults to refusing inherited invitation authority. Set `allowInheritedUngovernedInvitations` only when ancestor invitations may bypass approval.
+
+- **Known operational limit: reconfiguration.** Any policy publish or tenant custom-role change
+  invalidates the activation. Re-activation refuses while a stored membership on an inheriting scope
+  carries a reaching allow, and membership writes are refused until the tenant is active, so such a
+  grant cannot be revoked in between. The contract prescribes this; the recovery is a sequence of
+  policy changes and activations (documented in the inherited-access guide), not a bypass.
+- **Descriptions.** `describeAccess()` decides inspection on the actor's own read before it reads
+  every subject's chain memberships (bounded at 4096 rows), so an actor without access learns
+  nothing. Its `inherited` section lists every live membership on every ancestor to an allowed
+  inspector of the resource, including roles whose rules do not reach the resource's type; this is
+  deliberate, and `management.inspect` should be granted with that in mind.
+
+The SQL adapters' flat managed move still refuses recursive parent and child types. On an enrolled
+tenant, managed delete and managed move run through the same hierarchy command engine as the
+control facade's `structure.delete` and `structure.move` (links, heights, cycle and depth checks,
+parent checks and the move proof) inside the protected write's transaction, with its target
+decision, receipt and one final seal, when the protected adapter is given the deployment's
+hierarchy control (`hierarchy` option); without it they refuse `enrolled`. A managed delete removes
+a leaf only (`hierarchy_not_leaf` otherwise), and neither operation reaches the root position or
+another tenant. Bounded nested teams, below, are not this
+inheritance path.
+
+Delegated workload and AI agent authority is opt-in, fail-closed, and scoped to delegated `check`
+in public v1 through `@rolebook/sharing` together with `@rolebook/sharing-postgres` or
+`@rolebook/sharing-sqlite`
+([delegated authority guide](https://rolebook.dev/docs/sharing/delegated-authority);
+composed delegated write profiles and HTTP/SDK delegated dispatch are not supported in v1). Core (`@rolebook/core`) remains
+unchanged: a caller-supplied `onBehalfOf` value or bearer token is never evidence of authority, and
+an autonomous workload can always be checked as an ordinary subject with its own role assignments.
+When an application opts in to delegated authority (`createDelegationGrantModel()`,
+`createDelegationFactRegistry()`, `createDelegationGrantService()`, and `checkDelegated()`):
+
+- **Stored tenant-scoped grants only.** Authority comes only from stored rows loaded and locked
+  inside the operation's authority transaction (`SERIALIZABLE` on PostgreSQL, `BEGIN IMMEDIATE` on
+  SQLite) under the authenticated tenant. Request-supplied grant bodies, `onBehalfOf` claims, or
+  bearer tokens are ignored.
+- **Public v1 is `check`-only.** `createDelegationGrantService()` accepts only the `"check"`
+  profile and rejects models configured with write profiles (`protected.update`, `managed.*`).
+  Low-level chain validation and uncomposed write-outcome helpers are kept on an internal subpath
+  (`@rolebook/sharing/internal/delegation`) so callers cannot compose a fail-open delegated write
+  path from root exports.
+- **Deny-only delegate composition.** The represented subject supplies the only positive `ALLOWED`
+  from Core. Every delegate along the chain (root to leaf, ending with the authenticated actor) is
+  checked by Core and can only continue (`ALLOWED` or `NOT_GRANTED`) or refuse (`EXPLICIT_DENY`);
+  any non-ordinary Core code or missing decision from any party fails closed as `UNAVAILABLE`.
+- **Bounded chains and attenuation.** Chains have at most two grants (a root at depth 0 issued by
+  the represented subject with `maxOnwardHops` of 0 or 1, and at most one child at depth 1 issued
+  by the root's delegate). Child bounds must stay within the parent's in every dimension (same
+  anchor and incarnation in v1), re-checked at every resolution. Revoking a grant revokes its
+  subtree; narrowing increments `revision`. Administrator issuance, delegate renunciation,
+  administrator revocation, and delegating Sharing administration (members, invitations, ownership)
+  are refused in v1.
+- **Trusted receiving audience and anchor/incarnation provenance.** `createDelegationGrantService()`
+  takes `receivingAudience` strictly from trusted service configuration; both the stored grant's
+  audience and the caller's claimed `dispatch.audience` must match it. Issuance (`issueRoot`,
+  `issueChild`) and resolution (`checkDelegated`) require a transaction-bound `resolveAnchor`
+  callback that verifies tenant ownership and live incarnation for every named anchor on every
+  grant in the chain as well as the requested tuple resource and every ancestor, refusing foreign
+  or stale-incarnation anchors at issuance and returning `UNAVAILABLE` on stored foreign or
+  stale-incarnation dependencies at resolution.
+- Keyed root and child issuance verifies the authenticated actor's current tenant eligibility before
+  disclosing a replay or conflict. Grant bounds are canonical sets for replay. The issuance receipt,
+  grant and audit event commit atomically.
+- **Snapshot immutability, lock ordering, and static fact-class gating.** `checkDelegated()`
+  snapshots and freezes policy, resource, and tuple once before any `await`, follows the fixed
+  `discover -> eligible -> lock` order (revalidating that locked chain parties still match the
+  fenced identities), and runs the static fact-class gate over the complete inherited closure of
+  every reachable policy role before Core evaluation (returning `UNAVAILABLE` on any `session`,
+  `requestDerived`, or unregistered fact path). Durable context is loaded only for gate-reported
+  loaders under an explicit node cap and verified to contain every required loader's registered
+  prefix.
+- **Grant inspection.** `listGrants()` requires direct dispatch and lists a grant only when its
+  tenant and audience match the authenticated tenant and the service's `receivingAudience`, and the
+  authenticated actor is its represented subject or issuer. Each summary exposes only the grant ID,
+  represented subject, issuer, delegate, revision, expiry and status. Cursor authenticated data
+  binds the format version, tenant, actor type and ID, receiving audience and inactive filter.
+  Like `narrow()` and `revoke()`, inspection skips the `eligible` check so subjects can inspect and
+  revoke grants during identity provider outages. Hosts that bar deprovisioned users from inspection
+  must enforce eligibility before calling `listGrants()`.
+- **Diagnostic-only witnesses.** `DelegationWitness` (`rolebook/delegation-witness/v1`) carries
+  only chain grant IDs, incarnations, revisions, and expiries (`chainExpiresAt`); it is
+  non-authoritative metadata and must never be cached or reused as authorization evidence.
+
+This is unrelated to the Sharing delegation ceiling below, which bounds what a manager may hand out.
+
+Applications that need those capabilities must own the corresponding data, transaction, and
+integration boundaries outside the evaluator.
+
+The first-party `@rolebook/sharing` companion packages are one such integration layer. They do not
+change this core trust boundary: a sharing adapter must establish tenant-scoped resource provenance,
+current identity eligibility, membership, ownership, and ancestry before it creates a Rolebook
+binding. Sharing-package decisions remain no stronger than those authoritative inputs.
+`createVersionedSharing()` selects the policy version from the customer's policy store. Reads may
+use the previous generation for at most the configured refresh interval, or `maxStalenessMs` while
+the store is unreachable; writes fence the generation and the tenant's custom-role revision in the
+mutation transaction. An idempotency key replays its committed answer only while its record is
+kept: after `pruneSettledRecords()` deletes it, a retry of the key runs as a new command,
+re-authorized against current state. Pruning keeps idempotency records 30 days unless the call sets
+another retention, so operators choose one that outlasts every client's retry window.
+`lookupExecution()` reads such a record without executing anything: a committed answer reaches only
+the actor whose fingerprint it is, a record of another command is reported only to an actor who can
+see the resource, and `not_found` is never proof that a command did not run. `customRoles.set`
+writes a tenant's custom roles in one fenced transaction or not at all; like `define` and `remove`,
+it records the actor and does not authorize the caller. Custom roles are tenant-local labels bounded by a static template. A role
+that is deleted, invalid, or above its template is omitted from evaluation, and a membership that
+names it fails closed. See
+[the resource-sharing architecture](RESOURCE_SHARING_ARCHITECTURE.md) for the companion module's
+additional storage and concurrency invariants.
+
+Teams (`@rolebook/teams`) are flat group principals in the sharing layer. A team can hold resource
+memberships and receive subject-bound invitations, but it never acts and never owns a resource: the
+`OwnerRef` type rejects a team reference at compile time, the sharing module rejects a team owner
+(`GROUP_CANNOT_OWN`), and the memory, PostgreSQL, and SQLite adapters reject one again (`group_owner`). A
+member's team-derived access is read from the team directory on every request, so leaving a team
+ends it on the next request, while a direct grant is unaffected. Mutations a team role may have
+authorized carry a team-membership authorization fact for each team that holds a membership on the
+mutated resource (or receives the invitation being accepted), which the PostgreSQL fence locks and
+rechecks in the mutation transaction, and every mutation carries one fact with the actor's complete
+team set, even an empty one. The fence reads that set again in the transaction; a team joined since
+preflight changes it, so the mutation rolls back and is authorized again against the new teams and
+any deny they carry. Under `SERIALIZABLE` isolation a join committed before the transaction's
+snapshot is seen, and a later one is validly ordered after the mutation. Granting a team requires
+the eligibility fence to verify that the team belongs to the tenant. An actor cannot grant, change, or invite a team they currently belong
+to (`SELF_PROMOTION`), nor, unless they own the resource, revoke one whose role carries a deny;
+revoking an allow-only team membership only reduces their access and is permitted. Only the owner
+may give a team a role that carries a deny, and an owner's revocation or role change ignores
+membership-derived denies, so a less-trusted manager cannot lock the owner out. A failing team
+directory rejects the request rather than dropping a team, because a dropped team could carry a
+deny.
+
+A separately configured transactional profile may expand a member's direct teams through parent
+teams. Core still receives one deduplicated flat principal list of at most 64 groups. The expansion
+is optional and fail-closed: a cycle, a depth above 4, a corrupt row, a missing registry endpoint,
+or a larger closure is unavailable, not a shorter allow. A different valid lineage conflicts;
+duplicate, over-cap, or malformed evidence is unavailable. The profile id is the full
+`[schema, prefix]` JSON text. Identifier limits keep a legal PostgreSQL id at most 95 characters
+and a legal SQLite id at most 41, both inside the 128-character opaque-id bound. Nested
+membership writes do not rely on `SERIALIZABLE` alone for an empty membership set: PostgreSQL
+takes `LOCK TABLE ... IN SHARE MODE` on the membership table after the resource lock, and
+SQLite's `BEGIN IMMEDIATE` excludes other writers for the transaction. Flat `withTeams` is
+unchanged. Clerk, WorkOS, and Better Auth directories are not lineage authorities. This is not
+inherited resource sharing and not a general relationship graph.
+
+Sharing grants are made by actors less trusted than the owner, so the sharing module enforces a
+delegation ceiling: an actor other than the owner can hand out, change, or take away only access it
+holds itself on the resource. Granting, changing, or inviting to a role requires covering every
+allow it carries; changing or revoking a member requires covering the member's current role and
+every deny the change lifts, since lifting a deny hands out what it blocked. Coverage is a
+rule-level test (an unconditional or identical allow, and the actor's own denies carried
+identically) plus, for the resource's own type, a current Rolebook decision. An invitation is
+rechecked against its creator at first acceptance: a creator who is no longer eligible, may no
+longer manage invitations, or no longer covers the invited role makes it `INVITATION_UNAVAILABLE`.
+
+`SharingAdapter.requiredEligibleSubjects` is part of that contract: an adapter must hold the named
+subjects' tenant eligibility for the duration of the read or mutation, which closes the window
+between the identity preflight and the committed mutation. `@rolebook/sharing-postgres` does this
+with a `SERIALIZABLE` transaction and a `FOR SHARE` lock; `@rolebook/sharing-sqlite` holds the
+database write lock from `BEGIN IMMEDIATE` to commit, which excludes every other writer to that
+file. The in-memory adapter holds no
+transaction and takes no locks, so it can only re-check rather than hold, and only when its
+`fenceEligibleSubjects` option is configured; unconfigured, it treats every supplied subject as
+eligible. It is a fixture for the contract kit, not a production adapter. The reusable contract in
+`@rolebook/sharing-testkit` asserts that an adapter acts on the field.
+
+Access-change webhooks (`@rolebook/server/webhooks`) treat the endpoint URL as operator
+configuration. The sender requires `https:` (or loopback `http:`), refuses credentials and
+fragments, and never follows redirects, but it does not block private, link-local or loopback
+addresses, names that resolve to them, or DNS rebinding. A deployment that lets tenants choose
+endpoint URLs must route delivery through an egress control that enforces which addresses may be
+reached.
+
+## PostgreSQL tenant row-level security
+
+Rolebook never generates, synthesizes or applies PostgreSQL row-level security (RLS) policies, and
+never translates Rolebook policy rules into SQL policies. Core remains the only authorization
+evaluator. An application may still protect its own resource tables with a tenant-only RLS policy
+as a second, coarser fence. `createPgExecutor(pool, { tenantRlsContext })` supports that:
+
+- Options are captured once from own data properties of plain objects. The `setting` must be an
+  application-owned `<namespace>.<name>` matching `/^[a-z][a-z0-9_]{0,30}\.[a-z][a-z0-9_]{0,30}$/`;
+  the `pg`, `rolebook` and `plpgsql` namespaces are refused. Invalid options throw `TypeError`.
+- Every executor-opened transaction runs `SET LOCAL` on that setting after its isolation check and
+  before any caller SQL; read pages do so after their read-only check. `undefined` from
+  `getTenantId()` sets the empty string, a deny sentinel that overrides any session-level or role
+  default left on a pooled connection. A tenant value must be a well-formed string of 1 to 128
+  UTF-16 code units without control characters; any other value, or a throwing `getTenantId()`,
+  rolls the transaction back and discards the connection. The value is escaped into an `E''`
+  literal. Standalone `executor.query()` never issues `SET`.
+- `getTenantId()` must return the authenticated tenant from trusted request context. Rolebook does
+  not check that it matches the tenant a Sharing call names; the policy is the fence for that.
+
+The recommended policy runs the application as a `NOSUPERUSER NOBYPASSRLS` role, enables and
+forces RLS on each application resource table, adds no other permissive policy, and compares
+`tenant_id COLLATE "C"` (text) or `tenant_id` (uuid) with
+`NULLIF(current_setting('<setting>', true), '')` (cast to `uuid` for uuid columns) in both
+`USING` and `WITH CHECK`.
+
+Operator obligations and boundaries:
+
+- Every Rolebook-owned table (Sharing live and retained tables, the policy store, hierarchy
+  control, the protected-write journal, governance and delegation tables) and every local identity
+  projection or directory table must stay free of RLS. The protected-write journal, governance and
+  delegation tables, the hierarchy bootstrap source, and fresh managed deletes and moves refuse RLS
+  in SQL; the others are not checked on every read or write.
+- Supported with a matching tenant: adapter initialization, reads, mutations, lifecycle work in a
+  registered transaction (moves only between the same canonical tenant), strict listing pages,
+  authorized named queries, managed updates and protected update callbacks.
+- Only `initializeResourceInTransaction` accepts a caller-opened transaction branded with
+  `asSerializablePostgresTransaction()`. The caller must open it at `SERIALIZABLE` and issue the
+  matching `SET LOCAL` on that same transaction first. `resourceDeletedInTransaction` and
+  `resourceMovedInTransaction` throw `TypeError` on an unregistered transaction before any SQL.
+- `listCandidates` is advisory: it can return IDs from RLS-free owner and member tables that the
+  application table hides. The Sharing facade hydrates each candidate and runs the Core `check()`
+  before disclosing anything; direct callers must do the same.
+- `readInvitation`, `listPendingInvitations` and `listAuditEvents` read RLS-free Rolebook tables
+  scoped by the explicit tenant parameter. The facade methods built on them need the visible
+  application row: `acceptInvitation` checks the token digest, the recipient identity and, on first
+  acceptance, the creator's current authority; `describeAccess` requires `management.inspect` and
+  includes pending invitations only with `management.invitations`; `auditHistory` requires
+  `management.inspect`.
+- Replays answer from stored records, not from the visible row or a fresh permission check.
+  Mutation idempotency matches `(tenant_id, resource_id, idempotency_key)` and the fingerprint;
+  under `createVersionedSharing` a same-actor, same-command flat retry returns `ALREADY_APPLIED`
+  before re-authorization even under a missing or different tenant context, while a different
+  command under the key, a fresh key, or a plain `createSharing` instance fails closed. A
+  hierarchy-enrolled mutation can check the target row before the idempotency record, so do not
+  rely on its replay under a mismatched context. A protected receipt matches `(environment_id, scope_id,
+  actor_type, actor_id, idempotency_key)` and then the operation and intent or payload digest; a
+  stored receipt replays before fresh resource authorization under any tenant context, and a
+  different intent throws `IdempotencyConflictError`. Lifecycle replay is adapter-level: it matches
+  `(tenant_id, resource_id, operation, idempotency_key)` and the fingerprint, then a stored
+  `expected_sharing_revision` answers `already_applied` or `conflict` before the application row is
+  read.
+- A legacy lifecycle record without a stored sharing revision replays as applied only while the
+  application row is absent, and RLS can hide a live row. Replay such records with the matching
+  tenant context.
+- Refused or unsupported with RLS on the application table: fresh managed deletes, fresh managed
+  moves (target or flat parent), fresh moves between different canonical tenants (they fail closed
+  and roll back), and bootstrap integrity checks.
+- Migrations and the protected-write delivery worker run across tenants and must use a separate
+  executor without `tenantRlsContext`.
+
+## Limits
+
+The core uses hard bounds to keep policy compilation and runtime evaluation finite. Current
+limits are:
+
+| Input | Limit |
+| --- | ---: |
+| Policy roles and resource definitions | 128 each |
+| Actions per resource | 128 |
+| Direct rules per role / total direct rules | 256 / 4,096 |
+| Effective rules per role / total compiled rule weight | 4,096 / 16,384 |
+| Assignments in one binding | 256 |
+| Group principals in one binding (`MAX_PRINCIPALS`) | 64 |
+| Resource ancestry entries | 16 |
+| Condition-expression nodes / depth | 256 / 16 |
+| Field patterns per rule / path segments | 64 / 16 |
+| Runtime snapshot: nodes / array entries / object keys | 1,024 / 128 / 64 |
+| Assignment snapshot: nodes / array entries / object keys | 4,096 / 256 / 64 |
+| Policy envelope snapshot: nodes / array entries / object keys / depth | 32,768 / 4,096 / 129 / 54 |
+| Opaque subject and resource ID length | 1–128 characters |
+| Concrete request permission length | 257 characters |
+| Runtime, assignment, and literal snapshot depth / string length | 16 / 512 characters |
+| Explanation trace entries | 64; `traceTruncated` reports omitted evaluated rules |
+| Custom roles per tenant / records including tombstones / operator rules | 32 / 256 / 64 |
+| Impact preview: pairs / subjects / candidates per subject | 200 / 20 / 50 |
+| Policy document | 1 MiB |
+| Policy refresh interval | 100–60,000 ms |
+| Policy read staleness | ≤ 300,000 ms |
+
+Inputs beyond these limits deny safely at binding or checking time, except invalid policy data,
+which fails compilation. Boundary and adversarial tests for these limits live in
+`tests/v4-limits-and-closure.test.ts`.
+
+Malformed non-string or oversized request permissions are represented by an empty `permission`
+in the denial decision, so decisions cannot reflect unbounded caller input into logs or responses.

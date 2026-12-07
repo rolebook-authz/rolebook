@@ -1,0 +1,8 @@
+env = false
+
+[test]
+# The migration planners and the shadow comparison are gated here. Rolebook Core has its own gate,
+# so the built core is excluded, along with the test helpers.
+coverageThreshold = { lines = 1.0, functions = 1.0 }
+coverageSkipTestFiles = true
+coveragePathIgnorePatterns = ["../../dist/**", "tests/**"]
