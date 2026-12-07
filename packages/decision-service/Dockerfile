@@ -21,7 +21,7 @@ RUN set -eu; \
 	find /out -name '*.map' -delete
 
 # Node 24 matches the `engines` floor of every package in the image.
-FROM node:24-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS runtime
+FROM node:25-bookworm-slim@sha256:81db02c4b671288a03915da9534dbd54f96d0e7c24d80ccc54f5b36b2e684370 AS runtime
 LABEL org.opencontainers.image.title="rolebook-decision-service" \
 	org.opencontainers.image.description="Hardened HTTP/TLS sidecar for the rolebook/decision-service/v1 Core check protocol" \
 	org.opencontainers.image.source="https://github.com/rolebook-authz/rolebook" \
