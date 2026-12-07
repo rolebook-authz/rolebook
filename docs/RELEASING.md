@@ -55,27 +55,29 @@ Public npm publication requires a configured OIDC trusted-publisher workflow wit
 `publishConfig.provenance: true` against the public `rolebook-authz/rolebook` repository. Nothing in
 this document authorizes bypassing provenance.
 
-There is no publish workflow in this repository yet. npm attaches a provenance statement only when
-`npm publish` runs on a supported GitHub-hosted CI runner (not a self-hosted runner) with an OIDC
-identity token against a public source repository. A hand publication from a maintainer machine
-cannot satisfy `publishConfig.provenance: true`.
+`.github/workflows/npm-publish.yml` is the manual, tokenless OIDC publish workflow. It runs on
+GitHub-hosted `ubuntu-24.04` runners (never self-hosted runners), prepares tarballs in a read-only
+`prepare` job, and publishes from the protected `Release` GitHub Environment (`main` branch only,
+required reviewer approval, `id-token: write`, and no npm auth tokens). A hand publication from a
+maintainer machine cannot satisfy `publishConfig.provenance: true`.
 
-Once the source repository is public and a supported OIDC CI publish workflow is configured, execute
-a reviewed release plan as follows:
+Execute a reviewed release plan as follows:
 
-1. Confirm the npm org and the OIDC trusted-publisher configuration outside this repository. The
-   prepare workflow has `contents: read` and no registry token.
-2. Publish in dependency order through the provenance-capable CI workflow. `artifacts` in
-   `release-plan.json` lists the tarballs in the order `release:prepare` built them, dependencies
-   first.
-3. Publish each packed tarball with access public and provenance enabled. Do not publish
-   `packages/core` or any other staging directory. The patch uses the original directories.
-4. Check `npm view <name> version` against `release-plan.json`.
+1. Confirm the `@rolebook` npm org and per-package OIDC trusted-publisher configuration for
+   `rolebook-authz/rolebook` (`npm-publish.yml`, environment `Release`).
+2. Dispatch `.github/workflows/npm-publish.yml` on `main` with `expected_sha` set to the reviewed
+   commit SHA and `dry_run: true` first to verify digests, manifests, and dry-run packing.
+3. Dispatch `.github/workflows/npm-publish.yml` with `dry_run: false` and approve the `Release`
+   environment gate. `.github/scripts/npm-publish.ts` verifies `sourceCommit`, `patchSha256`, every
+   tarball SHA-256, and every packed manifest before publishing each `.tgz` in `artifacts`
+   dependency order with `--access public --provenance --ignore-scripts`.
+4. Confirm `npm view <name> version` and `dist.integrity` match `release-plan.json` (the workflow
+   verifies both after upload).
 5. Tag the reviewed commit only after those versions match. Tags are not created by
-   `release:prepare`.
+   `release:prepare` or `npm-publish.yml`.
 
-`.github/workflows/release-prepare.yml` runs the same command on demand and uploads the patch,
-the plan, and the digests.
+`.github/workflows/release-prepare.yml` runs `release:prepare` alone on demand and uploads the
+patch, the plan, and the digests without publishing.
 
 ## Support, compatibility, and deprecation
 
@@ -95,8 +97,8 @@ the plan, and the digests.
   fixed response or remediation SLA.
 - **Artifact integrity and provenance.** `release:prepare` records tarball SHA-256 digests and a
   `release-plan.json` for maintainer review. Every public manifest requires
-  `publishConfig.provenance: true`. Public npm publication remains held until the source repository
-  is public and a supported OIDC CI publish workflow is configured.
+  `publishConfig.provenance: true`, enforced by `.github/workflows/npm-publish.yml` and
+  `.github/scripts/npm-publish.ts` over tokenless GitHub Actions OIDC.
 - **Independent assurance boundary.** Automated CI, conformance suites, and model-assisted reviews
   do not constitute an external security audit or formal verification. Before making any external
   assurance claim, transaction, freshness, and tenant-isolation contracts require a separately

@@ -1,0 +1,131 @@
+name: Publish npm packages
+'on':
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Full 40-character source SHA on main to build and publish
+        type: string
+        required: true
+      dry_run:
+        description: Verify plan, digests, and npm publish --dry-run without uploading
+        type: boolean
+        required: true
+        default: true
+permissions: {}
+concurrency:
+  group: npm-publish
+  cancel-in-progress: false
+jobs:
+  prepare:
+    name: Build and pack release artifacts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Verify repository, branch, and expected SHA
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          ACTUAL_SHA: ${{ github.sha }}
+          ACTUAL_REF: ${{ github.ref }}
+          ACTUAL_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "$ACTUAL_REPO" != "rolebook-authz/rolebook" ]; then
+            echo "Refused: repository $ACTUAL_REPO is not rolebook-authz/rolebook" >&2
+            exit 1
+          fi
+          if [ "$ACTUAL_REF" != "refs/heads/main" ]; then
+            echo "Refused: npm-publish must run from refs/heads/main (got $ACTUAL_REF)" >&2
+            exit 1
+          fi
+          if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+            echo "Refused: checked-out SHA $ACTUAL_SHA does not match expected_sha $EXPECTED_SHA" >&2
+            exit 1
+          fi
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.3
+      - name: Install locked dependencies
+        run: bun ci
+      - name: Prepare release tarballs and plan
+        run: bun run release:prepare -- --out release-prep
+      - name: Upload prepared release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-release-prep
+          path: release-prep
+          retention-days: 7
+          if-no-files-found: error
+  publish:
+    name: Publish to npm over OIDC
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: Release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Verify repository, branch, and expected SHA
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          ACTUAL_SHA: ${{ github.sha }}
+          ACTUAL_REF: ${{ github.ref }}
+          ACTUAL_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "$ACTUAL_REPO" != "rolebook-authz/rolebook" ]; then
+            echo "Refused: repository $ACTUAL_REPO is not rolebook-authz/rolebook" >&2
+            exit 1
+          fi
+          if [ "$ACTUAL_REF" != "refs/heads/main" ]; then
+            echo "Refused: npm-publish must run from refs/heads/main (got $ACTUAL_REF)" >&2
+            exit 1
+          fi
+          if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+            echo "Refused: checked-out SHA $ACTUAL_SHA does not match expected_sha $EXPECTED_SHA" >&2
+            exit 1
+          fi
+      - name: Check out publish verifier from expected SHA
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts/npm-publish.ts
+      - name: Set up Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: Install pinned OIDC-capable npm
+        run: |
+          set -euo pipefail
+          prefix="${RUNNER_TEMP}/oidc-npm"
+          mkdir -p "$prefix"
+          npm install -g --prefix "$prefix" npm@11.17.0
+          test "$("${prefix}/bin/npm" --version)" = "11.17.0"
+          echo "${prefix}/bin" >> "$GITHUB_PATH"
+      - name: Download prepared release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-release-prep
+          path: release-prep
+      - name: Verify and publish prepared tarballs
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          # Explicitly unset any ambient token so npm must use OIDC trusted publishing.
+          NODE_AUTH_TOKEN: ''
+          NPM_TOKEN: ''
+        run: |
+          set -euo pipefail
+          if [ "$DRY_RUN" = "true" ]; then
+            node .github/scripts/npm-publish.ts --release-dir release-prep --expected-sha "$EXPECTED_SHA" --dry-run
+          else
+            node .github/scripts/npm-publish.ts --release-dir release-prep --expected-sha "$EXPECTED_SHA" --publish
+          fi
