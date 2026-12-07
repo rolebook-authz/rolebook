@@ -10,8 +10,9 @@ Trusted inputs stay fail-closed, and tenant data stays isolated. Command details
 
 Automatic CI runs on pull requests; full CI is manual. Do not publish or deploy unless explicitly requested.
 
-Make changes on a feature branch and open a pull request against `qa`. Review and required
-GitHub checks must pass before merging. Do not push directly to `qa`.
+Make changes on a feature branch created from `origin/main`, sign commits with `git commit -s`
+(DCO), and open a pull request against `main`. Review and required GitHub checks must pass
+before merging. Do not push directly to `main`.
 
 ## Cloud Agent
 

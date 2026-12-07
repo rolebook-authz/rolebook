@@ -38,16 +38,16 @@ jobs:
     - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: '3.13.9'
-    # Plain git, before any code from the checked-out tree runs: a commit that is not in qa
+    # Plain git, before any code from the checked-out tree runs: a commit that is not in main
     # history must not get to run its own tests or release script to pass this gate.
-    - name: Require the release commit to be in qa history
+    - name: Require the release commit to be in main history
       if: ${{ github.event_name != 'pull_request' }}
       env:
         RELEASE_COMMIT: ${{ inputs.commit }}
       run: |
         head="$(git rev-parse HEAD)"
         test "$head" = "$RELEASE_COMMIT"
-        git merge-base --is-ancestor "$head" origin/qa
+        git merge-base --is-ancestor "$head" origin/main
     - name: Use release tooling from the workflow commit
       run: git restore --source="$GITHUB_SHA" -- sdks/release/release.py sdks/release/test_release.py
     - name: Validate release identity and test publishing logic
@@ -68,7 +68,7 @@ jobs:
         if os.environ['IS_PR'] != 'true':
             validate_identity(version, os.environ['RELEASE_COMMIT'])
             assert head == os.environ['RELEASE_COMMIT'], 'Checkout SHA mismatch'
-            subprocess.run(['git', 'merge-base', '--is-ancestor', head, 'origin/qa'], check=True)
+            subprocess.run(['git', 'merge-base', '--is-ancestor', head, 'origin/main'], check=True)
         with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
             out.write(f'commit={head}\nversion={version}\n')
         PY

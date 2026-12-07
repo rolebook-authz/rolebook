@@ -25,7 +25,7 @@ Development entry point for the repository. Public product docs stay on
 | `@rolebook/connector-protocol` | Connector wire protocol: frames, commands, canonical signing (`.`) and a conformance suite (`./testing`) | `zod`. `@rolebook/core` and `@rolebook/http` are peers | server and tests |
 | `@rolebook/teams` | Team principals. Flat `withTeams` stays the default. `./sqlite` is the optional nested-lineage directory and does not load from the package root | sharing, `@rolebook/core`, `@rolebook/sharing-postgres` for `./sql` and `./better-auth`, and optional `@rolebook/sharing-sqlite` for `./sqlite` | server |
 | `@rolebook/migrate` | Role-table import planning, plan diffs, shadow comparison. Pure, no I/O | `@rolebook/core` | Node or Bun. The built package imports `node:crypto` |
-| `@rolebook/scalars-p1` | `rolebook/scalars-p1/v1` byte parser and shared exact-byte fixtures (ROLEBOOK-88). Publishable, not yet published | nothing | modern JavaScript with `Object.hasOwn`, `BigInt`, and 64-bit `DataView` operations; tested on the pinned Node/Bun matrix |
+| `@rolebook/scalars-p1` | `rolebook/scalars-p1/v1` byte parser and shared exact-byte fixtures (ROLEBOOK-88) | nothing | modern JavaScript with `Object.hasOwn`, `BigInt`, and 64-bit `DataView` operations; tested on the pinned Node/Bun matrix |
 | `@rolebook/decision-service` | Authenticated authority-loader single/batch checks (`.`), the HTTP/TLS sidecar and container entry point (`./server`), JWKS and mTLS credential verifiers (`./jwks`, `./mtls`), and Sharing authority providers (`./sharing-postgres`, `./sharing-sqlite`) | scalars-p1 and core | Node or Bun with Fetch; deployment adapters require qualification |
 | `@rolebook/offline` | Signed exact-check snapshot issuer/verifier | scalars-p1 and core | Node or Bun; enforcement requires a separately qualified host |
 | `skills` | Agent skills bundle | the packages above, as devDependencies | private workspace package |
@@ -149,7 +149,8 @@ The root task inside the runner is `verify:core`, never `verify`, so the runner 
 ### Releases
 
 `bun run changeset`, `bun run release:status`, and `bun run release:prepare` are described in
-[RELEASING.md](./RELEASING.md). Nothing in the repository publishes to npm.
+[RELEASING.md](./RELEASING.md). Publication runs from `main` via
+`.github/workflows/npm-publish.yml` after `Release` environment approval.
 
 The state and concurrency documentation of the versioned policy session (ROLEBOOK-44) is
 [Policy session state](./RESOURCE_SHARING_ARCHITECTURE.md#policy-session-state). The executable
@@ -273,8 +274,7 @@ Never regenerate expectations from Core output.
 
 ## Scalar profile P1
 
-ROLEBOOK-88's `rolebook/scalars-p1/v1` parser lives in the publishable, not yet
-published `packages/scalars-p1`. Its README states the number-conversion proof and the error precedence.
+ROLEBOOK-88's `rolebook/scalars-p1/v1` parser lives in `packages/scalars-p1`. Its README states the number-conversion proof and the error precedence.
 The language-neutral vectors are in `packages/scalars-p1/fixtures/p1-v1.json`, which other
 implementations read directly. Edit an expectation only from the specification, never from parser
 output; the package's tests re-verify admitted numeric values and bounded rejection vectors with
@@ -312,12 +312,12 @@ Third-party actions are pinned to full commit SHAs, with the release tag in a tr
 `github-actions` pin under the repository root together. It does not update npm, Docker, or the
 PostgreSQL image digest, and it does not change `bun-version` inputs.
 
-Dependabot reads this file from the default branch, which is `main`. Merging it into `qa` does
-not start an update. After it is on `main`, a maintainer can run **Insights → Dependency graph →
-Dependabot → Check for updates**. Version updates for GitHub Actions may need to be switched on
-in the repository's code-security settings. That switch does not enable secret scanning or any
-other security product. The job log is the Dependabot run on that page. The result is either one
-grouped pull request, opened against `main`, or an up-to-date check when no newer release exists.
+Dependabot reads this file from the default branch (`main`). A maintainer can also run **Insights →
+Dependency graph → Dependabot → Check for updates**. Version updates for GitHub Actions may need to
+be switched on in the repository's code-security settings. That switch does not enable secret
+scanning or any other security product. The job log is the Dependabot run on that page. The result
+is either one grouped pull request, opened against `main`, or an up-to-date check when no newer
+release exists.
 Merge that pull request by hand after reading the release notes and the workflow diff. Do not
 enable auto-merge for it.
 

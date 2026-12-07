@@ -14,8 +14,9 @@ to follow the [Code of Conduct](./CODE_OF_CONDUCT.md).
 
 ## Branch workflow
 
-- Open pull requests against **`qa`** (integration branch). Maintainers promote `qa` to `main`
-  via merge pull requests once full verification passes.
+- Branch from **`main`** and open pull requests against **`main`**. Merging to `main` does not
+  publish packages; releases are gated by changesets, full verification, and manual OIDC
+  publication (see [docs/RELEASING.md](./docs/RELEASING.md)).
 - Keep pull requests focused and small.
 
 ## Local setup (clone to green)

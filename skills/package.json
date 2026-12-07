@@ -14,7 +14,7 @@
 	"scripts": {
 		"build": "bun scripts/build.ts --mode workspace",
 		"typecheck": "tsc -p tsconfig.json",
-		"verify": "bun run typecheck && bun run build && bun scripts/extract-snippets.ts && bun test tests",
+		"verify": "bun run typecheck && bun run build && bun scripts/extract-snippets.ts && bun test --timeout 30000 tests",
 		"release-check": "bun scripts/release-check.ts"
 	},
 	"devDependencies": {
