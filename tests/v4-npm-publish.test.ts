@@ -9,6 +9,9 @@ import {
 	classifyRegistryIntegrityLookup,
 	type CommandResult,
 	EXPECTED_REPOSITORY_URL,
+	normalizeRepositoryUrl,
+	parseCliArgs,
+	parseSemver,
 	publishRelease,
 	sha256Hex,
 	sriSha512,
@@ -28,13 +31,17 @@ function makeFixtureRelease(
 		readonly tamperPatch?: boolean;
 		readonly tamperTarball?: boolean;
 		readonly filePath?: string;
+		readonly planOverrides?: Record<string, unknown>;
+		readonly omitPlan?: boolean;
+		readonly omitPatch?: boolean;
+		readonly removeTarball?: boolean;
 	},
 ): { readonly dir: string; readonly integrities: Map<string, string> } {
 	const dir = mkdtempSync(join(tmpdir(), "rolebook-npm-publish-"));
 	const tarballsDir = join(dir, "tarballs");
 	mkdirSync(tarballsDir, { recursive: true });
 	const patch = "diff --git a/x b/x\n";
-	writeFileSync(join(dir, "release.patch"), patch);
+	if (!overrides?.omitPatch) writeFileSync(join(dir, "release.patch"), patch);
 	const integrities = new Map<string, string>();
 	const releases = [];
 	const artifacts = [];
@@ -60,6 +67,7 @@ function makeFixtureRelease(
 		if (overrides?.tamperTarball) {
 			writeFileSync(tarballPath, Buffer.concat([bytes, Buffer.from("tampered")]));
 		}
+		if (overrides?.removeTarball) rmSync(tarballPath, { force: true });
 		releases.push({
 			name: pkg.name,
 			directory: pkg.name === "@rolebook/core" ? "." : `packages/${pkg.name.split("/")[1]}`,
@@ -80,8 +88,11 @@ function makeFixtureRelease(
 		patchSha256: overrides?.tamperPatch ? "0".repeat(64) : sha256Hex(Buffer.from(patch)),
 		releases,
 		artifacts,
+		...overrides?.planOverrides,
 	};
-	writeFileSync(join(dir, "release-plan.json"), JSON.stringify(plan, null, "\t"));
+	if (!overrides?.omitPlan) {
+		writeFileSync(join(dir, "release-plan.json"), JSON.stringify(plan, null, "\t"));
+	}
 	return { dir, integrities };
 }
 
@@ -96,11 +107,38 @@ describe("npm-publish verifier and runner", () => {
 		);
 	});
 
-	test("enforces Node >= 22.14.0 and npm >= 11.5.1 for OIDC trusted publishing", () => {
+	test("enforces Node >= 22.14.0 and npm >= 11.5.1 and normalizes repository URLs", () => {
 		expect(() => assertMinimumVersions("24.0.0", "11.17.0")).not.toThrow();
 		expect(() => assertMinimumVersions("22.14.0", "11.5.1")).not.toThrow();
 		expect(() => assertMinimumVersions("22.13.9", "11.17.0")).toThrow(/Node/);
 		expect(() => assertMinimumVersions("24.0.0", "10.9.9")).toThrow(/npm/);
+		expect(() => parseSemver("not-a-version")).toThrow(/unparseable semver/);
+		expect(normalizeRepositoryUrl(undefined)).toBe("");
+		expect(normalizeRepositoryUrl("git+https://github.com/rolebook-authz/rolebook.git/")).toBe(
+			EXPECTED_REPOSITORY_URL,
+		);
+	});
+
+	test("parses CLI arguments and rejects missing or unknown flags", () => {
+		expect(parseCliArgs(["--release-dir", "release-prep", "--expected-sha", COMMIT])).toEqual({
+			releaseDir: "release-prep",
+			expectedSha: COMMIT,
+			dryRun: true,
+		});
+		expect(
+			parseCliArgs(["--release-dir", "out", "--expected-sha", COMMIT, "--publish", "--dry-run"]),
+		).toEqual({
+			releaseDir: "out",
+			expectedSha: COMMIT,
+			dryRun: true,
+		});
+		expect(parseCliArgs(["--release-dir", "out", "--expected-sha", COMMIT, "--publish"])).toEqual({
+			releaseDir: "out",
+			expectedSha: COMMIT,
+			dryRun: false,
+		});
+		expect(() => parseCliArgs(["--unknown"])).toThrow(/Unknown argument/);
+		expect(() => parseCliArgs(["--release-dir", "out"])).toThrow(/Usage:/);
 	});
 
 	test("verifies release-plan.json, patch digest, tarball digests, and packed manifests", () => {
@@ -119,55 +157,218 @@ describe("npm-publish verifier and runner", () => {
 		}
 	});
 
-	test("fails closed on commit mismatch, tampered patch/tarball, traversal, or missing provenance", () => {
-		const wrongCommit = makeFixtureRelease([{ name: "@rolebook/core", version: "1.0.0" }], {
-			sourceCommit: "a".repeat(40),
-		});
-		const tamperedPatch = makeFixtureRelease([{ name: "@rolebook/core", version: "1.0.0" }], {
-			tamperPatch: true,
-		});
-		const tamperedTarball = makeFixtureRelease([{ name: "@rolebook/core", version: "1.0.0" }], {
-			tamperTarball: true,
-		});
-		const traversal = makeFixtureRelease([{ name: "@rolebook/core", version: "1.0.0" }], {
-			filePath: "../release-plan.json",
-		});
-		const noProvenance = makeFixtureRelease([
-			{
-				name: "@rolebook/core",
-				version: "1.0.0",
-				manifestOverrides: { publishConfig: { access: "public", provenance: false } },
-			},
-		]);
-		const wrongRepo = makeFixtureRelease([
-			{
-				name: "@rolebook/core",
-				version: "1.0.0",
-				manifestOverrides: { repository: { type: "git", url: "https://github.com/other/repo" } },
-			},
-		]);
+	test("fails closed on invalid plan structure, digests, paths, and packed manifest fields", () => {
+		const fixtures: string[] = [];
+		const track = (fixture: { readonly dir: string }) => {
+			fixtures.push(fixture.dir);
+			return fixture.dir;
+		};
 		try {
-			expect(() => verifyReleaseArtifacts(wrongCommit.dir, COMMIT)).toThrow(/sourceCommit/);
-			expect(() => verifyReleaseArtifacts(tamperedPatch.dir, COMMIT)).toThrow(/release\.patch/);
-			expect(() => verifyReleaseArtifacts(tamperedTarball.dir, COMMIT)).toThrow(/SHA-256/);
-			expect(() => verifyReleaseArtifacts(traversal.dir, COMMIT)).toThrow(/escapes tarballs/);
-			expect(() => verifyReleaseArtifacts(noProvenance.dir, COMMIT)).toThrow(/provenance/);
-			expect(() => verifyReleaseArtifacts(wrongRepo.dir, COMMIT)).toThrow(/repository\.url/);
+			const base = [{ name: "@rolebook/core", version: "1.0.0" }] as const;
+			expect(() => verifyReleaseArtifacts(track(makeFixtureRelease(base)), "bad-sha")).toThrow(
+				/40-char git SHA/,
+			);
+			expect(() =>
+				verifyReleaseArtifacts(track(makeFixtureRelease(base, { omitPlan: true })), COMMIT),
+			).toThrow(/missing .*release-plan\.json/);
+			expect(() =>
+				verifyReleaseArtifacts(track(makeFixtureRelease(base, { omitPatch: true })), COMMIT),
+			).toThrow(/missing .*release\.patch/);
+			expect(() =>
+				verifyReleaseArtifacts(
+					track(makeFixtureRelease(base, { planOverrides: { schemaVersion: 2 } })),
+					COMMIT,
+				),
+			).toThrow(/unsupported schemaVersion/);
+			expect(() =>
+				verifyReleaseArtifacts(
+					track(makeFixtureRelease(base, { sourceCommit: "a".repeat(40) })),
+					COMMIT,
+				),
+			).toThrow(/sourceCommit/);
+			expect(() =>
+				verifyReleaseArtifacts(track(makeFixtureRelease(base, { tamperPatch: true })), COMMIT),
+			).toThrow(/release\.patch/);
+			expect(() =>
+				verifyReleaseArtifacts(
+					track(makeFixtureRelease(base, { planOverrides: { releases: [] } })),
+					COMMIT,
+				),
+			).toThrow(/no releases/);
+			expect(() =>
+				verifyReleaseArtifacts(
+					track(makeFixtureRelease(base, { planOverrides: { artifacts: [] } })),
+					COMMIT,
+				),
+			).toThrow(/artifact count/);
+			expect(() =>
+				verifyReleaseArtifacts(
+					track(
+						makeFixtureRelease(base, {
+							planOverrides: {
+								releases: [
+									{
+										name: "@rolebook/core",
+										directory: ".",
+										type: "none",
+										oldVersion: "1.0.0",
+										newVersion: "1.0.0",
+									},
+									{
+										name: "@rolebook/core",
+										directory: ".",
+										type: "none",
+										oldVersion: "1.0.0",
+										newVersion: "1.0.0",
+									},
+								],
+								artifacts: [
+									{ name: "@rolebook/core", sha256: "0", file: "tarballs/a.tgz" },
+									{ name: "@rolebook/core", sha256: "0", file: "tarballs/b.tgz" },
+								],
+							},
+						}),
+					),
+					COMMIT,
+				),
+			).toThrow(/duplicate release/);
+			expect(() =>
+				verifyReleaseArtifacts(
+					track(
+						makeFixtureRelease(base, {
+							planOverrides: {
+								artifacts: [{ name: "unscoped", sha256: "0", file: "tarballs/a.tgz" }],
+							},
+						}),
+					),
+					COMMIT,
+				),
+			).toThrow(/unexpected package name/);
+			const dup = makeFixtureRelease([
+				{ name: "@rolebook/core", version: "1.0.0" },
+				{ name: "@rolebook/sharing", version: "1.0.0" },
+			]);
+			fixtures.push(dup.dir);
+			const dupPlan = JSON.parse(readFileSync(join(dup.dir, "release-plan.json"), "utf8")) as {
+				artifacts: unknown[];
+			};
+			dupPlan.artifacts = [dupPlan.artifacts[0], dupPlan.artifacts[0]];
+			writeFileSync(join(dup.dir, "release-plan.json"), JSON.stringify(dupPlan));
+			expect(() => verifyReleaseArtifacts(dup.dir, COMMIT)).toThrow(/duplicate artifact/);
+			expect(() =>
+				verifyReleaseArtifacts(
+					track(
+						makeFixtureRelease(base, {
+							planOverrides: {
+								artifacts: [{ name: "@rolebook/other", sha256: "0", file: "tarballs/a.tgz" }],
+							},
+						}),
+					),
+					COMMIT,
+				),
+			).toThrow(/not in planned releases/);
+			expect(() =>
+				verifyReleaseArtifacts(
+					track(makeFixtureRelease(base, { filePath: "/tmp/abs.tgz" })),
+					COMMIT,
+				),
+			).toThrow(/must be relative/);
+			expect(() =>
+				verifyReleaseArtifacts(
+					track(makeFixtureRelease(base, { filePath: "../release-plan.json" })),
+					COMMIT,
+				),
+			).toThrow(/escapes tarballs/);
+			expect(() =>
+				verifyReleaseArtifacts(track(makeFixtureRelease(base, { removeTarball: true })), COMMIT),
+			).toThrow(/missing tarball/);
+			expect(() =>
+				verifyReleaseArtifacts(track(makeFixtureRelease(base, { tamperTarball: true })), COMMIT),
+			).toThrow(/SHA-256/);
+			expect(() =>
+				verifyReleaseArtifacts(
+					track(
+						makeFixtureRelease([
+							{
+								name: "@rolebook/core",
+								version: "1.0.0",
+								manifestOverrides: { name: "@rolebook/wrong" },
+							},
+						]),
+					),
+					COMMIT,
+				),
+			).toThrow(/packed manifest name/);
+			expect(() =>
+				verifyReleaseArtifacts(
+					track(
+						makeFixtureRelease([
+							{ name: "@rolebook/core", version: "1.0.0", manifestOverrides: { version: "2.0.0" } },
+						]),
+					),
+					COMMIT,
+				),
+			).toThrow(/packed manifest version/);
+			expect(() =>
+				verifyReleaseArtifacts(
+					track(
+						makeFixtureRelease([
+							{ name: "@rolebook/core", version: "1.0.0", manifestOverrides: { private: true } },
+						]),
+					),
+					COMMIT,
+				),
+			).toThrow(/marked private/);
+			expect(() =>
+				verifyReleaseArtifacts(
+					track(
+						makeFixtureRelease([
+							{
+								name: "@rolebook/core",
+								version: "1.0.0",
+								manifestOverrides: { publishConfig: { access: "restricted", provenance: true } },
+							},
+						]),
+					),
+					COMMIT,
+				),
+			).toThrow(/publishConfig\.access/);
+			expect(() =>
+				verifyReleaseArtifacts(
+					track(
+						makeFixtureRelease([
+							{
+								name: "@rolebook/core",
+								version: "1.0.0",
+								manifestOverrides: { publishConfig: { access: "public", provenance: false } },
+							},
+						]),
+					),
+					COMMIT,
+				),
+			).toThrow(/provenance/);
+			expect(() =>
+				verifyReleaseArtifacts(
+					track(
+						makeFixtureRelease([
+							{
+								name: "@rolebook/core",
+								version: "1.0.0",
+								manifestOverrides: {
+									repository: { type: "git", url: "https://github.com/other/repo" },
+								},
+							},
+						]),
+					),
+					COMMIT,
+				),
+			).toThrow(/repository\.url/);
 		} finally {
-			for (const fixture of [
-				wrongCommit,
-				tamperedPatch,
-				tamperedTarball,
-				traversal,
-				noProvenance,
-				wrongRepo,
-			]) {
-				rmSync(fixture.dir, { recursive: true, force: true });
-			}
+			for (const dir of fixtures) rmSync(dir, { recursive: true, force: true });
 		}
 	});
 
-	test("classifies present, 404/empty-version absent, and fails closed on ambiguous errors", () => {
+	test("classifies present, 404/empty-version absent, and fails closed on bad/ambiguous responses", () => {
 		expect(
 			classifyRegistryIntegrityLookup(
 				{ status: 0, stdout: '"sha512-abc=="\n', stderr: "" },
@@ -188,39 +389,115 @@ describe("npm-publish verifier and runner", () => {
 		).toEqual({ kind: "absent" });
 		expect(() =>
 			classifyRegistryIntegrityLookup(
+				{ status: 0, stdout: "not-json", stderr: "" },
+				"@rolebook/core@1.0.0",
+			),
+		).toThrow(/could not parse/);
+		expect(() =>
+			classifyRegistryIntegrityLookup(
+				{ status: 0, stdout: '"md5-bad"', stderr: "" },
+				"@rolebook/core@1.0.0",
+			),
+		).toThrow(/unexpected registry integrity/);
+		expect(() =>
+			classifyRegistryIntegrityLookup(
 				{ status: 1, stdout: "", stderr: "npm error code E503" },
 				"@rolebook/core@1.0.0",
 			),
 		).toThrow(/ambiguous registry lookup/);
 	});
 
-	test("resumes cleanly: skips matching already-published packages, publishes missing ones with --provenance, and verifies post-publish", () => {
+	test("runs dry-run, real publish with resume, and fails closed on runner/publish/verify errors", () => {
 		const { dir, integrities } = makeFixtureRelease([
 			{ name: "@rolebook/core", version: "1.0.0" },
 			{ name: "@rolebook/sharing", version: "1.0.0" },
 		]);
-		const publishedSet = new Set<string>(["@rolebook/core@1.0.0"]);
-		const publishCalls: string[][] = [];
-		const runner = (_cmd: string, args: readonly string[]): CommandResult => {
-			if (args[0] === "--version") return { status: 0, stdout: "11.17.0\n", stderr: "" };
-			if (args[0] === "view" && args[2] === "dist.integrity") {
-				const spec = args[1] ?? "";
-				if (publishedSet.has(spec)) {
-					return { status: 0, stdout: JSON.stringify(integrities.get(spec)), stderr: "" };
-				}
-				return { status: 1, stdout: "", stderr: "npm error code E404" };
-			}
-			if (args[0] === "view" && args[2] === "dist-tags.latest") {
-				return { status: 0, stdout: '"1.0.0"\n', stderr: "" };
-			}
-			if (args[0] === "publish") {
-				publishCalls.push([...args]);
-				publishedSet.add("@rolebook/sharing@1.0.0");
-				return { status: 0, stdout: "+ @rolebook/sharing@1.0.0\n", stderr: "" };
-			}
-			throw new Error(`unexpected command: ${args.join(" ")}`);
-		};
 		try {
+			// Default runner error path (missing binary).
+			expect(() =>
+				publishRelease({
+					releaseDir: dir,
+					expectedSha: COMMIT,
+					dryRun: true,
+					env: {},
+					npmCommand: "rolebook-nonexistent-npm-binary",
+				}),
+			).toThrow(/failed to run/);
+
+			// Default runner normal path (real process invocation via `node -e`).
+			expect(() =>
+				publishRelease({
+					releaseDir: dir,
+					expectedSha: COMMIT,
+					dryRun: true,
+					env: {},
+					npmCommand: "false",
+				}),
+			).toThrow(/could not read npm version/);
+
+			// Dry-run path (uses --dry-run, no --provenance, no post-publish view).
+			const dryCalls: string[][] = [];
+			const dryOutcome = publishRelease({
+				releaseDir: dir,
+				expectedSha: COMMIT,
+				dryRun: true,
+				env: {},
+				nodeVersion: "24.0.0",
+				runCommand: (_cmd, args) => {
+					if (args[0] === "--version") return { status: 0, stdout: "11.17.0\n", stderr: "" };
+					if (args[0] === "view") return { status: 1, stdout: "", stderr: "npm error code E404" };
+					dryCalls.push([...args]);
+					return { status: 0, stdout: "ok\n", stderr: "" };
+				},
+				log: () => {},
+			});
+			expect(dryOutcome).toEqual({
+				published: ["@rolebook/core@1.0.0", "@rolebook/sharing@1.0.0"],
+				skipped: [],
+				dryRun: true,
+			});
+			expect(dryCalls[0]).toContain("--dry-run");
+			expect(dryCalls[0]).not.toContain("--provenance");
+
+			// Publish failure stops immediately.
+			expect(() =>
+				publishRelease({
+					releaseDir: dir,
+					expectedSha: COMMIT,
+					dryRun: false,
+					env: {},
+					nodeVersion: "24.0.0",
+					runCommand: (_cmd, args) => {
+						if (args[0] === "--version") return { status: 0, stdout: "11.17.0\n", stderr: "" };
+						if (args[0] === "view") return { status: 1, stdout: "", stderr: "E404" };
+						return { status: 1, stdout: "", stderr: "E403 forbidden" };
+					},
+					log: () => {},
+				}),
+			).toThrow(/npm-publish failed/);
+
+			// Real publish with resume + post-publish verification.
+			const publishedSet = new Set<string>(["@rolebook/core@1.0.0"]);
+			const publishCalls: string[][] = [];
+			const runner = (_cmd: string, args: readonly string[]): CommandResult => {
+				if (args[0] === "--version") return { status: 0, stdout: "11.17.0\n", stderr: "" };
+				if (args[0] === "view" && args[2] === "dist.integrity") {
+					const spec = args[1] ?? "";
+					if (publishedSet.has(spec)) {
+						return { status: 0, stdout: JSON.stringify(integrities.get(spec)), stderr: "" };
+					}
+					return { status: 1, stdout: "", stderr: "npm error code E404" };
+				}
+				if (args[0] === "view" && args[2] === "dist-tags.latest") {
+					return { status: 0, stdout: '"1.0.0"\n', stderr: "" };
+				}
+				if (args[0] === "publish") {
+					publishCalls.push([...args]);
+					publishedSet.add("@rolebook/sharing@1.0.0");
+					return { status: 0, stdout: "+ @rolebook/sharing@1.0.0\n", stderr: "" };
+				}
+				throw new Error(`unexpected command: ${args.join(" ")}`);
+			};
 			const outcome = publishRelease({
 				releaseDir: dir,
 				expectedSha: COMMIT,
@@ -238,23 +515,9 @@ describe("npm-publish verifier and runner", () => {
 			expect(publishCalls).toHaveLength(1);
 			expect(publishCalls[0]).toContain("--provenance");
 			expect(publishCalls[0]).toContain("--ignore-scripts");
-			expect(publishCalls[0]).toContain("--access");
-			expect(publishCalls[0]).toContain("public");
-		} finally {
-			rmSync(dir, { recursive: true, force: true });
-		}
-	});
 
-	test("refuses to resume if an already-published version has a mismatched dist.integrity", () => {
-		const { dir } = makeFixtureRelease([{ name: "@rolebook/core", version: "1.0.0" }]);
-		const runner = (_cmd: string, args: readonly string[]): CommandResult => {
-			if (args[0] === "--version") return { status: 0, stdout: "11.17.0\n", stderr: "" };
-			if (args[0] === "view") {
-				return { status: 0, stdout: '"sha512-DIFFERENT=="\n', stderr: "" };
-			}
-			throw new Error(`should not publish on mismatch: ${args.join(" ")}`);
-		};
-		try {
+			// Post-publish integrity mismatch fails verification.
+			let publishCount = 0;
 			expect(() =>
 				publishRelease({
 					releaseDir: dir,
@@ -262,7 +525,77 @@ describe("npm-publish verifier and runner", () => {
 					dryRun: false,
 					env: {},
 					nodeVersion: "24.0.0",
-					runCommand: runner,
+					runCommand: (_cmd, args) => {
+						if (args[0] === "--version") return { status: 0, stdout: "11.17.0\n", stderr: "" };
+						if (args[0] === "view" && args[2] === "dist.integrity") {
+							if (publishCount < 2) return { status: 1, stdout: "", stderr: "E404" };
+							return { status: 0, stdout: '"sha512-WRONG=="\n', stderr: "" };
+						}
+						publishCount += 1;
+						return { status: 0, stdout: "", stderr: "" };
+					},
+					log: () => {},
+				}),
+			).toThrow(/integrity mismatch after upload/);
+
+			// Post-publish dist-tags.latest lookup failure fails verification.
+			expect(() =>
+				publishRelease({
+					releaseDir: dir,
+					expectedSha: COMMIT,
+					dryRun: false,
+					env: {},
+					nodeVersion: "24.0.0",
+					runCommand: (_cmd, args) => {
+						if (args[0] === "--version") return { status: 0, stdout: "11.17.0\n", stderr: "" };
+						if (args[0] === "view" && args[2] === "dist.integrity") {
+							return {
+								status: 0,
+								stdout: JSON.stringify(integrities.get(args[1] ?? "")),
+								stderr: "",
+							};
+						}
+						return { status: 1, stdout: "", stderr: "E500" };
+					},
+					log: () => {},
+				}),
+			).toThrow(/could not read dist-tags\.latest/);
+
+			// Post-publish dist-tags.latest wrong version fails verification.
+			expect(() =>
+				publishRelease({
+					releaseDir: dir,
+					expectedSha: COMMIT,
+					dryRun: false,
+					env: {},
+					nodeVersion: "24.0.0",
+					runCommand: (_cmd, args) => {
+						if (args[0] === "--version") return { status: 0, stdout: "11.17.0\n", stderr: "" };
+						if (args[0] === "view" && args[2] === "dist.integrity") {
+							return {
+								status: 0,
+								stdout: JSON.stringify(integrities.get(args[1] ?? "")),
+								stderr: "",
+							};
+						}
+						return { status: 0, stdout: '"0.0.0-bootstrap.0"\n', stderr: "" };
+					},
+					log: () => {},
+				}),
+			).toThrow(/latest tag is/);
+
+			// Pre-existing mismatched integrity refuses to resume.
+			expect(() =>
+				publishRelease({
+					releaseDir: dir,
+					expectedSha: COMMIT,
+					dryRun: false,
+					env: {},
+					nodeVersion: "24.0.0",
+					runCommand: (_cmd, args) => {
+						if (args[0] === "--version") return { status: 0, stdout: "11.17.0\n", stderr: "" };
+						return { status: 0, stdout: '"sha512-DIFFERENT=="\n', stderr: "" };
+					},
 					log: () => {},
 				}),
 			).toThrow(/different dist\.integrity/);

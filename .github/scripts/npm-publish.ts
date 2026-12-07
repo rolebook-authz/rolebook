@@ -2,7 +2,6 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 
 export const EXPECTED_REPOSITORY = "rolebook-authz/rolebook";
 export const EXPECTED_REPOSITORY_URL = `https://github.com/${EXPECTED_REPOSITORY}`;
@@ -144,8 +143,8 @@ export function normalizeRepositoryUrl(url: string | undefined): string {
 	return url
 		.trim()
 		.replace(/^git\+/, "")
-		.replace(/\.git$/, "")
-		.replace(/\/+$/, "");
+		.replace(/\/+$/, "")
+		.replace(/\.git$/, "");
 }
 
 function defaultRunCommand(
@@ -331,7 +330,7 @@ export function publishRelease(options: PublishOptions): PublishOutcome {
 	const env = options.env ?? process.env;
 	const npmCommand = options.npmCommand ?? "npm";
 	const run = options.runCommand ?? defaultRunCommand;
-	const log = options.log ?? ((line: string) => console.log(line));
+	const log = options.log ?? console.log;
 	const nodeVersion = options.nodeVersion ?? process.versions.node;
 
 	assertNoAuthTokens(env);
@@ -428,7 +427,7 @@ export function publishRelease(options: PublishOptions): PublishOutcome {
 	return { published, skipped, dryRun: options.dryRun };
 }
 
-function parseCliArgs(argv: readonly string[]): {
+export function parseCliArgs(argv: readonly string[]): {
 	readonly releaseDir: string;
 	readonly expectedSha: string;
 	readonly dryRun: boolean;
@@ -454,16 +453,8 @@ function parseCliArgs(argv: readonly string[]): {
 	}
 	if (!releaseDir || !expectedSha) {
 		throw new Error(
-			"Usage: node .github/scripts/npm-publish.ts --release-dir <dir> --expected-sha <40-char-sha> [--dry-run | --publish]",
+			"Usage: node .github/scripts/npm-publish-cli.ts --release-dir <dir> --expected-sha <40-char-sha> [--dry-run | --publish]",
 		);
 	}
 	return { releaseDir, expectedSha, dryRun };
-}
-
-const isEntrypoint =
-	process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-
-if (isEntrypoint) {
-	const parsed = parseCliArgs(process.argv.slice(2));
-	publishRelease(parsed);
 }
