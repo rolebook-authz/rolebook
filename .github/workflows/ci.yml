@@ -680,6 +680,31 @@ jobs:
     - name: Verify installed packages on Node 24.22.2
       if: ${{ needs.affected.outputs.full == 'true' }}
       run: bun run verify:runtimes -- --node-bin "${{ steps.current.outputs.bin }}" --channel current
+  changeset-check:
+    name: Check changesets
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    needs:
+    - affected
+    if: ${{ github.event_name == 'pull_request' }}
+    steps:
+    - name: Check out source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Set up Bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: 1.4.3
+    - name: Install locked dependencies
+      run: bun ci
+    - name: Verify changesets against PR base
+      env:
+        PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      run: bun run changeset:check -- --base "$PR_BASE_SHA"
   ci-ok:
     name: CI Gate
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
@@ -687,6 +712,7 @@ jobs:
     permissions: {}
     needs:
     - affected
+    - changeset-check
     - verify-core
     - verify-consumers
     - verify-workspaces-postgres
