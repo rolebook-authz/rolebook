@@ -58,6 +58,7 @@ import {
 	readAccessBatch,
 	readInvitation,
 	lookupMutationIdempotency,
+	readCommandPreviewFacts,
 	readMutationIdempotency,
 } from "./reads.js";
 import { pruneSettledRecords } from "./retention.js";
@@ -323,6 +324,7 @@ export function createPostgresSharingAdapter(
 		listAuditEvents: (input) => listAuditEvents(context, input),
 		readMutationIdempotency: (input) => readMutationIdempotency(context, input),
 		lookupMutationIdempotency: (input) => lookupMutationIdempotency(context, input),
+		readCommandPreviewFacts: (input) => readCommandPreviewFacts(context, input),
 		applyMutation: (input) => applyMutation(context, input),
 		listCandidates: (input) => listCandidates(context, input),
 		withLifecycleTransaction: (operation) => withLifecycleTransaction(context, operation),

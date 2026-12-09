@@ -134,6 +134,8 @@ function sessionBoundClient(expected: Session, onMismatch: () => void) {
 		};
 	return {
 		describeAccess: watched(bound.describeAccess),
+		describeAccessDetails: watched(bound.describeAccessDetails),
+		describeInheritedAccess: watched(bound.describeInheritedAccess),
 		permissions: watched(bound.permissions),
 		auditHistory: watched(bound.auditHistory),
 		execute: watched(bound.execute),

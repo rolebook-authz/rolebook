@@ -153,6 +153,9 @@ export async function previewChangeCommand(
 	);
 	if (!preview.ok) {
 		if (preview.code === "NOT_FOUND_OR_DENIED") throw new ReadRefusal("NOT_FOUND");
+		// The library preview could not establish its stored-state evidence; the connector has no
+		// truer answer than that this preview is unsupported here.
+		if (preview.code === "PREVIEW_UNAVAILABLE") throw new ReadRefusal("UNSUPPORTED_COMMAND");
 		throw new ReadRefusal("INVALID_PARAMS", { code: preview.code });
 	}
 	const warnings: ChangePreview["warnings"] = [];

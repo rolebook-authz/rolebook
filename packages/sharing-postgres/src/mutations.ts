@@ -647,7 +647,7 @@ export async function enteredMutation(
 		return Object.freeze({ kind: "enrolled", result });
 	};
 	try {
-		return await (input.hooks
+		const entered = await (input.hooks
 			? withHookedSerializableRetry(
 					context,
 					input.hooks,
@@ -659,6 +659,14 @@ export async function enteredMutation(
 					(transaction) => route(transaction),
 					context.options.serializableRetry,
 				));
+		if (
+			entered.kind === "enrolled" &&
+			entered.result.ok &&
+			entered.result.code === "APPLIED" &&
+			input.command.kind === "issueInvitation"
+		)
+			warnFreshEmailIssue(context, input.command.recipient.type);
+		return entered;
 	} catch (error) {
 		if (error instanceof EnrolledOutcome)
 			return Object.freeze({ kind: "enrolled", result: error.result });
@@ -725,6 +733,27 @@ export async function applyPostgresGovernedEffect(
 	}
 }
 
+/**
+ * The missing verified-email fence diagnostic, word for word `@rolebook/sharing`'s
+ * `missingEmailInvitationFenceMessage`. Spelled locally on purpose: the declared peer range
+ * is `^1.0.0`, and Sharing 1.0.0 predates that export, so a static import of it would fail
+ * to link for a consumer still on the released peer.
+ */
+function missingEmailInvitationFenceMessage(adapter: string): string {
+	return `${adapter}: an email invitation was issued but lockInvitationRecipient is not configured on this adapter. Configure the adapter that accepts invitations with a verified-email recipient fence. Use requireCapabilities: ["emailInvitations"] there to check the configuration at startup.`;
+}
+
+/**
+ * Diagnose a genuinely applied fresh email issue once per adapter instance when no
+ * verified-email recipient fence is configured. The options object is the caller's, so the
+ * callback is looked up when the issue applies, exactly as the fence looks it up at acceptance.
+ */
+function warnFreshEmailIssue(context: PostgresAdapterContext, recipientType: string): void {
+	if (recipientType !== "email") return;
+	if (typeof context.options.lockInvitationRecipient === "function") return;
+	context.warnEmailInvitationOnce(missingEmailInvitationFenceMessage("PostgreSQL sharing adapter"));
+}
+
 export async function applyMutation(
 	context: PostgresAdapterContext,
 	input: ApplyMutationRequest,
@@ -749,7 +778,7 @@ export async function applyMutation(
 	};
 	const hooks = mutationHooksOf(input);
 	try {
-		return await (hooks
+		const result = await (hooks
 			? withHookedSerializableRetry(
 					context,
 					hooks,
@@ -757,6 +786,9 @@ export async function applyMutation(
 					options.serializableRetry,
 				)
 			: withSerializableRetry(sql, (transaction) => write(transaction), options.serializableRetry));
+		if (result.status === "applied" && input.mutation.kind === "issueInvitation")
+			warnFreshEmailIssue(context, input.mutation.invitation.recipient.type);
+		return result;
 	} catch (error) {
 		if (error instanceof StoppedMutationError) return error.result;
 		await confirmAfterGraphCorruption(context.options, error);

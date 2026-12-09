@@ -4,4 +4,4 @@ env = false
 # The kit is gated here. Upstream packages have their own gates.
 preload = ["./tests/setup-dom.ts"]
 coverageSkipTestFiles = true
-coveragePathIgnorePatterns = ["../../dist/**", "../sharing/**", "../http/**", "../server/**", "../client/**", "tests/**"]
+coveragePathIgnorePatterns = ["../../dist/**", "../sharing/**", "../sharing-sqlite/**", "../sharing-testkit/**", "../http/**", "../server/**", "../client/**", "tests/**"]

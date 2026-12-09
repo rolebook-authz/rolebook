@@ -15,6 +15,10 @@ import {
 	type SharingAuditEvent,
 } from "@rolebook/sharing";
 import {
+	bindMutationHooks,
+	type MutationTransactionHooks,
+} from "@rolebook/sharing/internal/transaction-runtime";
+import {
 	asSerializablePostgresTransaction,
 	createPostgresSharingAdapter,
 	createResourceSharingMigrations,
@@ -327,6 +331,252 @@ VALUES ('workspace', $1, 'user', $2, 'viewer', now(), 'user', 'owner',
 		expect(state?.memberships).toMatchObject([
 			{ subject: lapsed, role: "editor", expiresAt: membershipExpiresAt },
 		]);
+	});
+});
+
+describe("PGlite missing verified-email fence diagnosis", () => {
+	async function revision(resourceId: string): Promise<string> {
+		const result = await database.query<{ revision: string }>(
+			"SELECT rolebook_sharing_revision::text AS revision FROM app.project WHERE workspace_id = 'workspace' AND id = $1",
+			[resourceId],
+		);
+		return result.rows[0]?.revision ?? "missing";
+	}
+
+	async function issue(
+		on: PostgresSharingAdapter,
+		resourceId: string,
+		key: string,
+		recipient: { type: "email"; email: string } | { type: "subject"; subject: typeof member },
+		extra: Record<string, unknown> = {},
+		hooks?: MutationTransactionHooks,
+	) {
+		const occurredAt = new Date();
+		const request: ApplyMutationRequest = {
+			tenantId: "workspace",
+			resourceId,
+			expectedResourceVersion: "1",
+			expectedSharingRevision: await revision(resourceId),
+			actor: owner,
+			requiredEligibleSubjects: [owner],
+			idempotencyKey: key,
+			idempotencyFingerprint: key,
+			...extra,
+			mutation: {
+				kind: "issueInvitation",
+				invitation: {
+					id: key,
+					recipient,
+					role: "viewer",
+					tokenDigest: `digest-${key}`,
+					expiresAt: new Date(Date.now() + 60 * 60 * 1_000),
+					createdAt: occurredAt,
+					createdBy: owner,
+				},
+			},
+			audit: {
+				id: key,
+				tenantId: "workspace",
+				resourceType: "project",
+				resourceId,
+				actor: owner,
+				action: "invitation.issued",
+				invitationId: key,
+				occurredAt,
+				idempotencyKey: key,
+			},
+		};
+		return on.applyMutation(bindMutationHooks(request, hooks));
+	}
+
+	function captureWarnings(): { warnings: string[]; restore: () => void } {
+		const warnings: string[] = [];
+		const original = console.warn;
+		console.warn = (message: unknown) => {
+			warnings.push(String(message));
+		};
+		return {
+			warnings,
+			restore: () => {
+				console.warn = original;
+			},
+		};
+	}
+
+	test("a resource missing at the preview facts read is distinguishable from unavailable evidence", async () => {
+		const facts = await adapter.readCommandPreviewFacts?.({
+			tenantId: "workspace",
+			resourceId: "gone",
+			resourceVersion: "1",
+			sharingRevision: "0",
+			mutationKind: "grantRole",
+		});
+		expect(facts).toBeNull();
+	});
+
+	test("a hooked email issue warns only after a successful commit", async () => {
+		const id = "hooked-email";
+		await freshProject(id);
+		const on = createPostgresSharingAdapter({
+			executor,
+			resource,
+			lockEligibleSubjects: async () => true,
+		});
+		const send = (hooks: MutationTransactionHooks) =>
+			issue(on, id, id, { type: "email", email: "member@example.test" }, {}, hooks);
+		const hooks = {
+			deadline: { remainingMs: () => 10000 },
+			enter: async () => {},
+			beforeCommit: async () => {},
+		};
+		const captured = captureWarnings();
+		try {
+			await expect(
+				send({
+					...hooks,
+					beforeCommit: async () => {
+						throw new Error("rollback");
+					},
+				}),
+			).rejects.toThrow("rollback");
+			expect(captured.warnings).toEqual([]);
+			expect(await send(hooks)).toMatchObject({ status: "applied" });
+			expect(await send(hooks)).toMatchObject({ status: "already_applied" });
+			expect(captured.warnings).toHaveLength(1);
+		} finally {
+			captured.restore();
+		}
+	});
+
+	test("warns once on the first fresh email issue, never for subject issues, replays, or a configured fence", async () => {
+		await freshProject("email-diagnosis");
+		const captured = captureWarnings();
+		try {
+			await expect(
+				issue(adapter, "email-diagnosis", "subject-invitation", {
+					type: "subject",
+					subject: member,
+				}),
+			).resolves.toMatchObject({ status: "applied" });
+			expect(captured.warnings).toEqual([]);
+			await expect(
+				issue(adapter, "email-diagnosis", "email-invitation", {
+					type: "email",
+					email: "member@example.test",
+				}),
+			).resolves.toMatchObject({ status: "applied" });
+			expect(captured.warnings).toHaveLength(1);
+			const message = captured.warnings[0] as string;
+			expect(message).toContain("PostgreSQL sharing adapter");
+			expect(message).toContain("lockInvitationRecipient is not configured");
+			expect(message).toContain('requireCapabilities: ["emailInvitations"]');
+			expect(message).not.toContain("member@example.test");
+			expect(message).not.toContain("email-invitation");
+			expect(message).not.toContain("digest-email-invitation");
+			await expect(
+				issue(adapter, "email-diagnosis", "email-invitation-2", {
+					type: "email",
+					email: "member@example.test",
+				}),
+			).resolves.toMatchObject({ status: "applied" });
+			await expect(
+				issue(adapter, "email-diagnosis", "email-invitation", {
+					type: "email",
+					email: "member@example.test",
+				}),
+			).resolves.toMatchObject({ status: "already_applied" });
+			expect(captured.warnings).toHaveLength(1);
+		} finally {
+			captured.restore();
+		}
+		// A separately configured issuing instance with the fence stays silent.
+		const fenced = createPostgresSharingAdapter({
+			executor,
+			resource,
+			lockEligibleSubjects: async () => true,
+			lockInvitationRecipient: async () => true,
+		});
+		const silent = captureWarnings();
+		try {
+			await expect(
+				issue(fenced, "email-diagnosis", "fenced-invitation", {
+					type: "email",
+					email: "member@example.test",
+				}),
+			).resolves.toMatchObject({ status: "applied" });
+			expect(silent.warnings).toEqual([]);
+		} finally {
+			silent.restore();
+		}
+	});
+
+	test("both diagnostics latch independently, in either order", async () => {
+		for (const factsFirst of [true, false]) {
+			const resourceId = `email-diagnosis-order-${factsFirst}`;
+			await freshProject(resourceId);
+			const fresh = createPostgresSharingAdapter({
+				executor,
+				resource,
+				lockEligibleSubjects: async () => true,
+			});
+			const captured = captureWarnings();
+			try {
+				const email = () =>
+					issue(fresh, resourceId, `order-email-${factsFirst}`, {
+						type: "email",
+						email: "member@example.test",
+					});
+				const factGrant = async () => {
+					const occurredAt = new Date();
+					return fresh.applyMutation({
+						tenantId: "workspace",
+						resourceId,
+						expectedResourceVersion: "1",
+						expectedSharingRevision: await revision(resourceId),
+						actor: owner,
+						requiredEligibleSubjects: [owner, member],
+						requiredAuthorizationFacts: [
+							{ type: "workspace-role", tenantId: "workspace", subject: owner, values: {} },
+						],
+						idempotencyKey: `order-grant-${factsFirst}`,
+						idempotencyFingerprint: `order-grant-${factsFirst}`,
+						mutation: { kind: "grantRole", subject: member, role: "viewer" },
+						audit: {
+							id: `order-grant-${factsFirst}`,
+							tenantId: "workspace",
+							resourceType: "project",
+							resourceId,
+							actor: owner,
+							action: "member.granted",
+							subject: member,
+							occurredAt,
+							idempotencyKey: `order-grant-${factsFirst}`,
+						},
+					});
+				};
+				if (factsFirst) {
+					await factGrant();
+					await email();
+				} else {
+					await email();
+					await factGrant();
+				}
+				await email();
+				await factGrant();
+			} finally {
+				captured.restore();
+			}
+			expect(captured.warnings).toHaveLength(2);
+			const factWarning = captured.warnings.findIndex((entry) =>
+				entry.includes("revalidateAuthorizationFacts is not configured"),
+			);
+			const emailWarning = captured.warnings.findIndex((entry) =>
+				entry.includes("lockInvitationRecipient is not configured"),
+			);
+			expect(factWarning).toBeGreaterThanOrEqual(0);
+			expect(emailWarning).toBeGreaterThanOrEqual(0);
+			expect(factsFirst ? factWarning < emailWarning : emailWarning < factWarning).toBe(true);
+		}
 	});
 });
 

@@ -64,8 +64,9 @@ sharing change commits with its audit event, and a protected write commits with 
 ## The Sharing HTTP API
 
 [`@rolebook/http`, `@rolebook/server`, and `@rolebook/client`](/docs/http-api) expose one Sharing instance
-over HTTP as 16 operations. Nine work on shared resources directly: `sharing.authorize`,
+over HTTP as 17 operations. Ten work on shared resources directly: `sharing.authorize`,
 `sharing.permissions`, `sharing.describeAccess`, `sharing.describeInheritedAccess`,
+`sharing.describeAccessDetails`,
 `sharing.listAccessible`, `sharing.auditHistory`, `sharing.execute`, `sharing.executeIfUnchanged` (the
 conditional form of `sharing.execute`), and the opt-in `sharing.explain`. Seven more, under
 `sharing.delegated.*`, check, issue, narrow, revoke, list, and recover

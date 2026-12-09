@@ -33,6 +33,13 @@ class IntegrationTests(unittest.TestCase):
         self.assertTrue(owner.authorize(REF, "read")["allowed"])
         self.assertTrue(owner.permissions(REF)["ok"])
         self.assertTrue(owner.describe_access(REF)["ok"])
+        details = owner.describe_access_details(REF)
+        self.assertTrue(details["ok"])
+        self.assertEqual(details["access"]["inherited"], [])
+        self.assertEqual(
+            details["access"]["direct"]["sharingRevision"],
+            owner.describe_access(REF)["access"]["sharingRevision"],
+        )
         self.assertGreater(len(owner.list_accessible("project", "read")["resources"]), 0)
         self.assertEqual(
             owner.grant_role(REF, VIEWER, "viewer", idempotency_key="grant")["code"], "APPLIED"

@@ -78,6 +78,7 @@ test("sharing.explain is the seventh registered operation", () => {
 		"sharing.delegated.revoke",
 		"sharing.delegated.listGrants",
 		"sharing.delegated.resolveOutcome",
+		"sharing.describeAccessDetails",
 	]);
 	expect(isSharingOperation("sharing.explain")).toBe(true);
 	expect(OPERATION_KEYS["sharing.explain"]).toEqual(["resource", "action", "subject", "field"]);

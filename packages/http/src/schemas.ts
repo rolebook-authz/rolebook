@@ -474,6 +474,38 @@ export const SCHEMAS = {
 			createdBy: ref("Ref"),
 		},
 	},
+	// The direct rows of `sharing.describeAccessDetails` only: like `AccessMember` and
+	// `PendingInvitation`, plus the literal `roleUnavailable: true` a row whose role the current
+	// policy no longer offers may carry. The two older describe operations keep their original
+	// closed schemas above and never carry the flag.
+	DetailedAccessMember: {
+		type: "object",
+		additionalProperties: false,
+		required: ["subject", "role", "createdAt", "createdBy"],
+		properties: {
+			subject: ref("Ref"),
+			role: opaqueId,
+			roleUnavailable: booleanConst(true),
+			createdAt: ref("DateTime"),
+			createdBy: ref("Ref"),
+			expiresAt: ref("DateTime"),
+		},
+	},
+	DetailedPendingInvitation: {
+		type: "object",
+		additionalProperties: false,
+		required: ["id", "recipient", "role", "expiresAt", "createdAt", "createdBy"],
+		properties: {
+			id: opaqueId,
+			recipient: ref("InvitationRecipient"),
+			role: opaqueId,
+			roleUnavailable: booleanConst(true),
+			expiresAt: ref("DateTime"),
+			membershipExpiresAt: ref("DateTime"),
+			createdAt: ref("DateTime"),
+			createdBy: ref("Ref"),
+		},
+	},
 	DescribeAccessResult: {
 		oneOf: [
 			{
@@ -524,6 +556,56 @@ export const SCHEMAS = {
 									owner: ref("Ownership"),
 									members: { type: "array", items: ref("AccessMember") },
 									invitations: { type: "array", items: ref("PendingInvitation") },
+								},
+							},
+							inherited: {
+								type: "array",
+								maxItems: MAX_DESCRIBED_INHERITED_ROWS,
+								items: {
+									type: "object",
+									additionalProperties: false,
+									required: ["from", "depth", "subject", "role"],
+									properties: {
+										from: ref("Ref"),
+										depth: { type: "integer", minimum: 1, maximum: 16 },
+										subject: ref("Ref"),
+										role: opaqueId,
+										roleUnavailable: booleanConst(true),
+										expiresAt: ref("DateTime"),
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			ref("Denied"),
+		],
+	},
+	DescribeAccessDetailsResult: {
+		oneOf: [
+			{
+				type: "object",
+				additionalProperties: false,
+				required: ["ok", "code", "access"],
+				properties: {
+					ok: booleanConst(true),
+					code: stringConst("DESCRIBED"),
+					access: {
+						type: "object",
+						additionalProperties: false,
+						required: ["direct", "inherited"],
+						properties: {
+							direct: {
+								type: "object",
+								additionalProperties: false,
+								required: ["resource", "sharingRevision", "owner", "members"],
+								properties: {
+									resource: ref("Ref"),
+									sharingRevision: { type: "string" },
+									owner: ref("Ownership"),
+									members: { type: "array", items: ref("DetailedAccessMember") },
+									invitations: { type: "array", items: ref("DetailedPendingInvitation") },
 								},
 							},
 							inherited: {

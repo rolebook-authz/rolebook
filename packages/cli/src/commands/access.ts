@@ -73,6 +73,34 @@ export function moreLine(cursor: string): string {
 		: "More results: run with --json to read the next cursor";
 }
 
+/**
+ * One `access list` page as text lines. The global "none at all" message is earned only by an
+ * exhausted first page (no cursor was given): an empty page that can be continued — or any page
+ * after the first — says only that this page is empty, and keeps its continuation line.
+ */
+export function listLines(
+	page: {
+		readonly resources: readonly { readonly resource: { type: string; id: string } }[];
+		readonly nextCursor?: string;
+		readonly exhausted: boolean;
+	},
+	type: string,
+	action: string,
+	firstPage: boolean,
+): string[] {
+	return [
+		...(page.resources.length === 0
+			? [
+					firstPage && page.exhausted
+						? `No ${type} the configured identity can ${action}.`
+						: "No matches on this page.",
+				]
+			: []),
+		...page.resources.map((entry) => formatRef(entry.resource)),
+		...(page.nextCursor === undefined ? [] : [moreLine(page.nextCursor)]),
+	];
+}
+
 function describeLines(result: ClientAccessDescriptionResult): string[] {
 	if (!result.ok)
 		return ["NOT_FOUND_OR_DENIED: not found, or the configured identity cannot read its access"];
@@ -272,13 +300,9 @@ export async function runAccess(argv: readonly string[], io: CliIo): Promise<num
 				),
 				type,
 			);
-			emit(io, booleanFlag(args, "json"), page, () => [
-				...(page.resources.length === 0
-					? [`No ${type} the configured identity can ${action}.`]
-					: []),
-				...page.resources.map((entry) => formatRef(entry.resource)),
-				...(page.nextCursor === undefined ? [] : [moreLine(page.nextCursor)]),
-			]);
+			emit(io, booleanFlag(args, "json"), page, () =>
+				listLines(page, type, action, cursor === undefined),
+			);
 			return EXIT.ok;
 		}
 		case "history": {

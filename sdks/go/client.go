@@ -351,6 +351,15 @@ func (c *Client) DescribeAccess(ctx context.Context, resource Ref) (AccessResult
 	err := c.call(ctx, "sharing.describeAccess", map[string]any{"resource": resource}, &out)
 	return out, err
 }
+
+// DescribeAccessDetails reads the direct description and the inherited rows in one answer;
+// direct members and pending invitations may carry RoleUnavailable. A server that predates the
+// operation answers UNKNOWN_OPERATION.
+func (c *Client) DescribeAccessDetails(ctx context.Context, resource Ref) (AccessDetailsResult, error) {
+	var out AccessDetailsResult
+	err := c.call(ctx, "sharing.describeAccessDetails", map[string]any{"resource": resource}, &out)
+	return out, err
+}
 func (c *Client) ListAccessible(ctx context.Context, input ListRequest) (AccessiblePage, error) {
 	var out AccessiblePage
 	err := c.call(ctx, "sharing.listAccessible", input, &out)

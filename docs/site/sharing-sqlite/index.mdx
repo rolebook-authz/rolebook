@@ -28,6 +28,7 @@ import { Database } from "bun:sqlite";
 import { trustedResource } from "@rolebook/core";
 import {
   applyResourceSharingMigrations,
+  createSqliteEmailInvitationRecipientFence,
   createSqliteMembershipEligibilityFence,
   createSqliteSharingAdapter,
   type SqliteResourceDescriptor,
@@ -64,6 +65,18 @@ export const projectAdapter = createSqliteSharingAdapter({
     tenantColumn: "organization_id",
     subjectIdColumn: "user_id",
   }),
+  // Required for email invitations: at acceptance, this rechecks inside the write transaction
+  // that the accepting member's verified email (the integer 1 in email_verified) is the
+  // invitation's address.
+  lockInvitationRecipient: createSqliteEmailInvitationRecipientFence({
+    membershipTable: "member",
+    membershipTenantColumn: "organization_id",
+    membershipSubjectIdColumn: "user_id",
+    userTable: "user", // your identity-user table, for example Better Auth's
+    userIdColumn: "id",
+    userEmailColumn: "email",
+    userEmailVerifiedColumn: "email_verified",
+  }),
 });
 ```
 
@@ -72,6 +85,13 @@ application table is one unqualified table in `main`, and `sharingTablePrefix` i
 unique. The row passed to `resourceFromRow` also carries the reserved aliases
 `__rolebook_sharing_revision` (and `__rolebook_resource_version` for an INTEGER version), read back as
 exact text.
+
+If the application issues email invitations, also pass `requireCapabilities: ["emailInvitations"]` where
+the sharing instance is created (on `createSharing()`/`createVersionedSharing()`, or the sharing stack):
+startup then refuses to run until every resource adapter has a `lockInvitationRecipient`, instead of the
+first acceptance failing. An adapter without the fence still issues email invitations exactly as before,
+but logs that diagnosis once when the first one is issued, because without the verified-email callback
+no acceptance can ever recheck the recipient.
 
 ## With libSQL
 

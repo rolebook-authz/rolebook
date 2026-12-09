@@ -52,6 +52,10 @@ func TestIntegrationSharingWorkflow(t *testing.T) {
 	if e != nil || !access.OK || len(access.Access.Members) != 1 {
 		t.Fatal(access, e)
 	}
+	details, e := c.DescribeAccessDetails(ctx, resource)
+	if e != nil || !details.OK || details.Access == nil || len(details.Access.Inherited) != 0 || details.Access.Direct.SharingRevision != access.Access.SharingRevision {
+		t.Fatal(details, e)
+	}
 	page, e := c.ListAccessible(ctx, ListRequest{Type: "project", Action: "read", Limit: 10})
 	if e != nil || len(page.Resources) < 1 {
 		t.Fatal(page, e)

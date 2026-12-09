@@ -1824,6 +1824,123 @@
 					}
 				}
 			}
+		},
+		"/v1/sharing.describeAccessDetails": {
+			"post": {
+				"operationId": "sharing.describeAccessDetails",
+				"requestBody": {
+					"required": true,
+					"content": {
+						"application/json": {
+							"schema": {
+								"$ref": "#/components/schemas/ResourceRequest"
+							}
+						}
+					}
+				},
+				"responses": {
+					"200": {
+						"description": "Domain outcome. The status does not reveal whether a resource exists.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/DescribeAccessDetailsResult"
+								}
+							}
+						}
+					},
+					"400": {
+						"description": "The request body is invalid, or a listing, audit, or cursor check failed.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Error"
+								}
+							}
+						}
+					},
+					"401": {
+						"description": "No authenticated tenant context.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Error"
+								}
+							}
+						}
+					},
+					"403": {
+						"description": "Cross-site request refused.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Error"
+								}
+							}
+						}
+					},
+					"404": {
+						"description": "Unknown operation.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Error"
+								}
+							}
+						}
+					},
+					"405": {
+						"description": "Method not allowed.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Error"
+								}
+							}
+						}
+					},
+					"413": {
+						"description": "Request body exceeds the configured limit.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Error"
+								}
+							}
+						}
+					},
+					"415": {
+						"description": "Content-Type must be application/json.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Error"
+								}
+							}
+						}
+					},
+					"500": {
+						"description": "Internal error.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Error"
+								}
+							}
+						}
+					},
+					"503": {
+						"description": "The tenant's hierarchy state cannot be used (lifecycle, profile/codec, evidence or budget): HIERARCHY_UNAVAILABLE with its allowlisted `reason`. Nothing is decided, listed or applied; never retried silently. A mutation's ordinary domain rejection is the 200 result instead. Or: The active policy or the tenant's custom roles cannot be loaded (the policy store is unreachable, stale or invalid): POLICY_UNAVAILABLE, with a fixed message and no reason. Nothing is decided, listed or applied; a later request may succeed. sharing.execute and sharing.executeIfUnchanged report the same cause as their 200 result { ok: false, code: POLICY_UNAVAILABLE } instead.",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Error"
+								}
+							}
+						}
+					}
+				}
+			}
 		}
 	},
 	"components": {
@@ -3122,6 +3239,82 @@
 					}
 				}
 			},
+			"DetailedAccessMember": {
+				"type": "object",
+				"additionalProperties": false,
+				"required": [
+					"subject",
+					"role",
+					"createdAt",
+					"createdBy"
+				],
+				"properties": {
+					"subject": {
+						"$ref": "#/components/schemas/Ref"
+					},
+					"role": {
+						"type": "string",
+						"minLength": 1,
+						"maxLength": 128
+					},
+					"roleUnavailable": {
+						"type": "boolean",
+						"const": true
+					},
+					"createdAt": {
+						"$ref": "#/components/schemas/DateTime"
+					},
+					"createdBy": {
+						"$ref": "#/components/schemas/Ref"
+					},
+					"expiresAt": {
+						"$ref": "#/components/schemas/DateTime"
+					}
+				}
+			},
+			"DetailedPendingInvitation": {
+				"type": "object",
+				"additionalProperties": false,
+				"required": [
+					"id",
+					"recipient",
+					"role",
+					"expiresAt",
+					"createdAt",
+					"createdBy"
+				],
+				"properties": {
+					"id": {
+						"type": "string",
+						"minLength": 1,
+						"maxLength": 128
+					},
+					"recipient": {
+						"$ref": "#/components/schemas/InvitationRecipient"
+					},
+					"role": {
+						"type": "string",
+						"minLength": 1,
+						"maxLength": 128
+					},
+					"roleUnavailable": {
+						"type": "boolean",
+						"const": true
+					},
+					"expiresAt": {
+						"$ref": "#/components/schemas/DateTime"
+					},
+					"membershipExpiresAt": {
+						"$ref": "#/components/schemas/DateTime"
+					},
+					"createdAt": {
+						"$ref": "#/components/schemas/DateTime"
+					},
+					"createdBy": {
+						"$ref": "#/components/schemas/Ref"
+					}
+				}
+			},
 			"DescribeAccessResult": {
 				"oneOf": [
 					{
@@ -3237,6 +3430,114 @@
 												"type": "array",
 												"items": {
 													"$ref": "#/components/schemas/PendingInvitation"
+												}
+											}
+										}
+									},
+									"inherited": {
+										"type": "array",
+										"maxItems": 4096,
+										"items": {
+											"type": "object",
+											"additionalProperties": false,
+											"required": [
+												"from",
+												"depth",
+												"subject",
+												"role"
+											],
+											"properties": {
+												"from": {
+													"$ref": "#/components/schemas/Ref"
+												},
+												"depth": {
+													"type": "integer",
+													"minimum": 1,
+													"maximum": 16
+												},
+												"subject": {
+													"$ref": "#/components/schemas/Ref"
+												},
+												"role": {
+													"type": "string",
+													"minLength": 1,
+													"maxLength": 128
+												},
+												"roleUnavailable": {
+													"type": "boolean",
+													"const": true
+												},
+												"expiresAt": {
+													"$ref": "#/components/schemas/DateTime"
+												}
+											}
+										}
+									}
+								}
+							}
+						}
+					},
+					{
+						"$ref": "#/components/schemas/Denied"
+					}
+				]
+			},
+			"DescribeAccessDetailsResult": {
+				"oneOf": [
+					{
+						"type": "object",
+						"additionalProperties": false,
+						"required": [
+							"ok",
+							"code",
+							"access"
+						],
+						"properties": {
+							"ok": {
+								"type": "boolean",
+								"const": true
+							},
+							"code": {
+								"type": "string",
+								"const": "DESCRIBED"
+							},
+							"access": {
+								"type": "object",
+								"additionalProperties": false,
+								"required": [
+									"direct",
+									"inherited"
+								],
+								"properties": {
+									"direct": {
+										"type": "object",
+										"additionalProperties": false,
+										"required": [
+											"resource",
+											"sharingRevision",
+											"owner",
+											"members"
+										],
+										"properties": {
+											"resource": {
+												"$ref": "#/components/schemas/Ref"
+											},
+											"sharingRevision": {
+												"type": "string"
+											},
+											"owner": {
+												"$ref": "#/components/schemas/Ownership"
+											},
+											"members": {
+												"type": "array",
+												"items": {
+													"$ref": "#/components/schemas/DetailedAccessMember"
+												}
+											},
+											"invitations": {
+												"type": "array",
+												"items": {
+													"$ref": "#/components/schemas/DetailedPendingInvitation"
 												}
 											}
 										}

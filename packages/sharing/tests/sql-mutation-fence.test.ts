@@ -4,6 +4,7 @@
  */
 import { expect, test } from "bun:test";
 import type { EnrolledMutationIO } from "../src/hierarchy-mutation-runner.js";
+import { missingEmailInvitationFenceMessage } from "../src/refs.js";
 import {
 	fenceSharingMutation,
 	governedEffectCommand,
@@ -155,6 +156,13 @@ test("only a literal true passes each fence; changed facts ask for a fresh autho
 			recipient.value,
 		),
 	).resolves.toEqual({ status: "invalid", reason: "invitation_recipient_mismatch" });
+});
+
+test("the SQL email diagnostic identifies the accepting adapter's setup even when a separate adapter issued the invitation", () => {
+	const message = missingEmailInvitationFenceMessage("SQLite sharing adapter");
+	expect(message).toContain("lockInvitationRecipient is not configured on this adapter");
+	expect(message).toContain("adapter that accepts invitations");
+	expect(message).toContain('requireCapabilities: ["emailInvitations"]');
 });
 
 test("a subject recipient is compared directly, without the recipient fence", async () => {

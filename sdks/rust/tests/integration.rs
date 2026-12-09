@@ -83,6 +83,13 @@ async fn full_workflow() {
         panic!("access denied")
     };
     assert_eq!(access.members.len(), 1);
+    let AccessDetailsResult::Described(details) =
+        c.describe_access_details(&resource()).await.unwrap()
+    else {
+        panic!("access details denied")
+    };
+    assert_eq!(details.direct.sharing_revision, access.sharing_revision);
+    assert!(details.inherited.is_empty());
     assert!(access.members[0].expires_at.is_none());
     assert!(
         !c.list_accessible("project", "read", 10, None)

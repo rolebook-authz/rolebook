@@ -46,6 +46,12 @@ import {
 import { blocksSelfPromotion, preservesSingleOwner } from "./cases/ownership.js";
 import { decidesEveryActionInOneRead } from "./cases/permissions.js";
 import {
+	previewsExpiredMemberChanges,
+	previewsInvitationRevocationAndRefusals,
+	previewsMemberTransitionsOnStoredState,
+	previewsSelfTransferAsNoOp,
+} from "./cases/preview.js";
+import {
 	failsClosedWhenRequiredSubjectLosesEligibility,
 	projectsDirectMembershipsBySubject,
 } from "./cases/reads.js";
@@ -147,6 +153,28 @@ export function sharingListAccessContract(
 ): readonly SharingAdapterContractCase[] {
 	return Object.freeze(
 		[listsWhatPermissionsEvaluates, isolatesListAccessCursors].map((contractCase) => ({
+			name: contractCase.name,
+			run: () => contractCase.run(factory),
+		})),
+	);
+}
+
+/**
+ * The `previewCommand` stored-state contract, kept apart from `sharingAdapterContract` so that
+ * suite's cases, positions, and count stay as they are. It takes the same factory. Each case
+ * previews a fresh command on one seeded resource and executes the same command on an
+ * identically seeded twin, requiring the same answer and an untouched preview resource.
+ */
+export function sharingPreviewContract(
+	factory: SharingAdapterContractFactory,
+): readonly SharingAdapterContractCase[] {
+	return Object.freeze(
+		[
+			previewsMemberTransitionsOnStoredState,
+			previewsExpiredMemberChanges,
+			previewsSelfTransferAsNoOp,
+			previewsInvitationRevocationAndRefusals,
+		].map((contractCase) => ({
 			name: contractCase.name,
 			run: () => contractCase.run(factory),
 		})),

@@ -27,6 +27,16 @@ export function missingFactFenceMessage(
 	return hint ? `${base} ${hint}` : base;
 }
 
+/**
+ * The operator message a first-party SQL adapter logs, once per adapter instance, when a fresh
+ * email invitation is issued without a verified-email recipient fence. The issuing and
+ * accepting adapters may be configured separately. It names no tenant, resource, address,
+ * token or command data.
+ */
+export function missingEmailInvitationFenceMessage(adapter: string): string {
+	return `${adapter}: an email invitation was issued but lockInvitationRecipient is not configured on this adapter. Configure the adapter that accepts invitations with a verified-email recipient fence. Use requireCapabilities: ["emailInvitations"] there to check the configuration at startup.`;
+}
+
 /** Preserve first-seen order and drop later duplicates. */
 export function dedupeRefs(refs: readonly ResourceRef[]): readonly ResourceRef[] {
 	return Object.freeze(

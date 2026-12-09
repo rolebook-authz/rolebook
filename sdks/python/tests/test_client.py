@@ -22,7 +22,7 @@ from rolebook import (
     TransportError,
 )
 from rolebook._validation import SCHEMAS, valid
-from rolebook.types import MutationDenied
+from rolebook.types import InheritedAccessMember, MutationDenied
 
 REF = {"type": "project", "id": "p1"}
 USER = {"type": "user", "id": "alice"}
@@ -118,6 +118,111 @@ class ClientTests(unittest.TestCase):
                             "/sharing.delegated." + name
                         )
                     )
+
+    def test_describe_access_details(self):
+        at = "2025-01-01T00:00:00.000Z"
+        owner = {"subject": USER, "createdAt": at, "createdBy": USER}
+        details = {
+            "ok": True,
+            "code": "DESCRIBED",
+            "access": {
+                "direct": {
+                    "resource": REF,
+                    "sharingRevision": "7",
+                    "owner": owner,
+                    "members": [
+                        {"subject": USER, "role": "editor", "createdAt": at, "createdBy": USER},
+                        {
+                            "subject": USER,
+                            "role": "legacy",
+                            "roleUnavailable": True,
+                            "createdAt": at,
+                            "createdBy": USER,
+                            "expiresAt": at,
+                        },
+                    ],
+                    "invitations": [
+                        {
+                            "id": "inv_1",
+                            "recipient": {"type": "email", "email": "a@example.test"},
+                            "role": "legacy",
+                            "roleUnavailable": True,
+                            "expiresAt": at,
+                            "createdAt": at,
+                            "createdBy": USER,
+                        }
+                    ],
+                },
+                "inherited": [
+                    {
+                        "from": {"type": "folder", "id": "folder_1"},
+                        "depth": 1,
+                        "subject": USER,
+                        "role": "viewer",
+                    }
+                ],
+            },
+        }
+        self.response(details)
+        self.assertEqual(self.client.describe_access_details(REF), details)
+        self.assertTrue(
+            self.opener.open.call_args.args[0].full_url.endswith("/sharing.describeAccessDetails")
+        )
+        self.assertEqual(self.body(), {"resource": REF})
+        # A flat resource has an empty inherited list; a denial is a result, not an error.
+        flat = {
+            "ok": True,
+            "code": "DESCRIBED",
+            "access": {
+                "direct": {
+                    "resource": REF,
+                    "sharingRevision": "7",
+                    "owner": owner,
+                    "members": [],
+                },
+                "inherited": [],
+            },
+        }
+        self.response(flat)
+        self.assertEqual(self.client.describe_access_details(REF), flat)
+        self.response({"ok": False, "code": "NOT_FOUND_OR_DENIED"})
+        self.assertEqual(
+            self.client.describe_access_details(REF),
+            {"ok": False, "code": "NOT_FOUND_OR_DENIED"},
+        )
+        # The flag is closed: `roleUnavailable: false` is not a valid details row, and a direct
+        # flag is never valid on the older operation's payload.
+        dirty = json.loads(json.dumps(details))
+        dirty["access"]["direct"]["members"][0]["roleUnavailable"] = False
+        self.response(dirty)
+        with self.assertRaises(ProtocolError):
+            self.client.describe_access_details(REF)
+        legacy = {
+            "ok": True,
+            "code": "DESCRIBED",
+            "access": {
+                "resource": REF,
+                "sharingRevision": "7",
+                "owner": owner,
+                "members": [
+                    {
+                        "subject": USER,
+                        "role": "legacy",
+                        "roleUnavailable": True,
+                        "createdAt": at,
+                        "createdBy": USER,
+                    }
+                ],
+            },
+        }
+        self.response(legacy)
+        with self.assertRaises(ProtocolError):
+            self.client.describe_access(REF)
+        # An older server's 404 is the typed UNKNOWN_OPERATION error.
+        self.response({"error": {"code": "UNKNOWN_OPERATION", "message": "Unknown operation"}}, 404)
+        with self.assertRaises(SharingHTTPError) as caught:
+            self.client.describe_access_details(REF)
+        self.assertEqual(caught.exception.code, "UNKNOWN_OPERATION")
 
     def test_no_retry_by_default_and_transport_uncertainty(self):
         self.opener.open.side_effect = URLError("secret data must not escape")
@@ -361,6 +466,14 @@ class ClientTests(unittest.TestCase):
                     self.assertNotIsInstance(malformed.exception, HierarchyUnavailableError)
                     self.assertEqual(malformed.exception.code, "UNEXPECTED_RESPONSE")
                     self.assertEqual(malformed.exception.status, status)
+
+    def test_inherited_member_required_keys_match_the_wire_schema(self):
+        access = SCHEMAS["DescribeInheritedAccessResult"]["oneOf"][0]["properties"]["access"]
+        row = access["properties"]["inherited"]["items"]
+        self.assertEqual(InheritedAccessMember.__required_keys__, set(row["required"]))
+        self.assertEqual(
+            InheritedAccessMember.__optional_keys__, set(row["properties"]) - set(row["required"])
+        )
 
     def test_hierarchy_domain_refusals_are_results_not_errors(self):
         canonical = SCHEMAS["ExecuteResult"]["oneOf"][2]["properties"]["code"]["enum"]

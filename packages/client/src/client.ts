@@ -40,6 +40,7 @@ import {
 	SharingHttpError,
 } from "./errors.js";
 import type {
+	ClientAccessDescriptionDetailsResult,
 	ClientInheritedAccessDescriptionResult,
 	ClientAccessDescriptionResult,
 	ClientAuditHistoryResult,
@@ -122,6 +123,15 @@ export interface SharingClient<TResources extends SharingResourceConfigurations>
 	describeInheritedAccess<TType extends ResourceType<TResources>>(input: {
 		readonly resource: ResourceKey<TType>;
 	}): Promise<ClientInheritedAccessDescriptionResult<RoleFor<TResources, TType>, TType>>;
+	/**
+	 * The direct description and the inherited rows in one answer, with direct members and
+	 * pending invitations able to carry `roleUnavailable: true` (the same inspection permission
+	 * as `describeInheritedAccess`). A server that predates the operation rejects with
+	 * `SharingHttpError` 404 `UNKNOWN_OPERATION`.
+	 */
+	describeAccessDetails<TType extends ResourceType<TResources>>(input: {
+		readonly resource: ResourceKey<TType>;
+	}): Promise<ClientAccessDescriptionDetailsResult<RoleFor<TResources, TType>, TType>>;
 	listAccessible<TType extends ResourceType<TResources>>(input: {
 		readonly type: TType;
 		readonly action: ActionFor<TResources, TType>;
@@ -436,6 +446,7 @@ export function createSharingClient<
 		authorize: (input) => call("sharing.authorize", input),
 		permissions: (input) => call("sharing.permissions", input),
 		describeInheritedAccess: (input) => call("sharing.describeInheritedAccess", input),
+		describeAccessDetails: (input) => call("sharing.describeAccessDetails", input),
 		describeAccess: (input) => call("sharing.describeAccess", input),
 		listAccessible: (input) => call("sharing.listAccessible", input),
 		auditHistory: (input) => call("sharing.auditHistory", input),

@@ -11,6 +11,7 @@ import { ownDataRecord, parseRecipientSubject, validOpaqueId } from "./commands.
 import type { AccessCursorSealer, AuditCursorSealer, ListingCursorSealer } from "./cursors.js";
 import { membershipEnd } from "./delegation.js";
 import { validEpochMs } from "./epoch.js";
+import { observedFactExpiries } from "./fact-expiry-seal.js";
 import {
 	applyGraphSnapshotPrincipal,
 	graphSnapshotDecision,
@@ -131,20 +132,22 @@ function buildAssignments(
 		appliesTo: "self" as const,
 	});
 	const inherited = inheritedEvidence(state);
-	if (
-		principal.assignmentExpiries ||
-		principal.authorizationFacts?.some((fact) => fact.expiresAt !== undefined)
-	) {
+	// One expiry observation per fact judges this binding: the seal lookup
+	// when the principal carries one (a fact with no observation in it is a
+	// missing required observation and fails the binding closed), else one
+	// live read per distinct fact object. Presence, validity, and liveness
+	// all judge that same observation — never a second read of the
+	// original object's `expiresAt`.
+	const factEnds = observedFactExpiries(principal);
+	if (factEnds === undefined) return undefined;
+	if (principal.assignmentExpiries || factEnds.some((end) => end !== undefined)) {
 		const instant = inherited ? Date.parse(inherited.readPoint.evaluatedAt) : clock.now().getTime();
 		if (
 			!Number.isFinite(instant) ||
 			principal.assignmentExpiries?.some(
 				(end) => end !== null && (!validEpochMs(end) || end <= instant),
 			) ||
-			principal.authorizationFacts?.some(
-				({ expiresAt }) =>
-					expiresAt !== undefined && (!validEpochMs(expiresAt) || expiresAt <= instant),
-			)
+			factEnds.some((end) => end !== undefined && (!validEpochMs(end) || end <= instant))
 		)
 			return undefined;
 	}
@@ -452,9 +455,11 @@ export function captureResolvedPrincipal(
 		if (
 			authorizationFacts !== undefined &&
 			(!Array.isArray(authorizationFacts) ||
-				authorizationFacts.some(
-					(fact) => fact.expiresAt !== undefined && !validEpochMs(fact.expiresAt),
-				))
+				authorizationFacts.some((fact) => {
+					// Presence and validity judge this one observation of the end.
+					const end: unknown = fact.expiresAt;
+					return end !== undefined && !validEpochMs(end);
+				}))
 		)
 			return undefined;
 		let ends: readonly (number | null)[] | undefined;

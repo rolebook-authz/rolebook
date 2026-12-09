@@ -161,6 +161,8 @@ const METHODS = [
 	"authorize",
 	"permissions",
 	"describeAccess",
+	"describeInheritedAccess",
+	"describeAccessDetails",
 	"listAccessible",
 	"auditHistory",
 	"execute",
@@ -181,7 +183,11 @@ export function sharingClientFor(
 	});
 	const wrapped: Record<string, unknown> = {};
 	for (const method of METHODS) {
-		const call = inner[method] as (input: unknown) => Promise<unknown>;
+		// Forward only the methods the underlying client actually offers (an older client has no
+		// inherited or details description); an absent method stays absent on the wrapper.
+		const candidate: unknown = inner[method];
+		if (typeof candidate !== "function") continue;
+		const call = candidate as (input: unknown) => Promise<unknown>;
 		wrapped[method] = async (input: unknown) => {
 			try {
 				return await call(input);

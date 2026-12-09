@@ -100,6 +100,56 @@ export type WireAccessDescriptionResult<
 	  }
 	| { readonly ok: false; readonly code: "NOT_FOUND_OR_DENIED" };
 
+/** A direct member of `sharing.describeAccessDetails`: the flag is present only as literal `true`. */
+export interface WireDetailedAccessMember<
+	TRole extends string = string,
+> extends WireAccessMember<TRole> {
+	readonly roleUnavailable?: true;
+}
+
+/** A pending invitation of `sharing.describeAccessDetails`. */
+export interface WireDetailedPendingInvitation<
+	TRole extends string = string,
+> extends WirePendingInvitation<TRole> {
+	readonly roleUnavailable?: true;
+}
+
+/** The direct description of `sharing.describeAccessDetails`, whose rows may flag unavailable roles. */
+export interface WireDetailedAccessDescription<
+	TRole extends string = string,
+	TType extends string = string,
+> {
+	readonly resource: ResourceKey<TType>;
+	readonly sharingRevision: string;
+	readonly owner: WireOwnership;
+	readonly members: readonly WireDetailedAccessMember<TRole>[];
+	readonly invitations?: readonly WireDetailedPendingInvitation<TRole>[];
+}
+
+/** One inherited row on the wire: a live ancestor membership that applies to the resource. */
+export interface WireInheritedAccessMember {
+	readonly from: WireRef;
+	readonly depth: number;
+	readonly subject: WireRef;
+	readonly role: string;
+	readonly roleUnavailable?: true;
+	readonly expiresAt?: WireDateTime;
+}
+
+export type WireAccessDescriptionDetailsResult<
+	TRole extends string = string,
+	TType extends string = string,
+> =
+	| {
+			readonly ok: true;
+			readonly code: "DESCRIBED";
+			readonly access: {
+				readonly direct: WireDetailedAccessDescription<TRole, TType>;
+				readonly inherited: readonly WireInheritedAccessMember[];
+			};
+	  }
+	| { readonly ok: false; readonly code: "NOT_FOUND_OR_DENIED" };
+
 export interface WireAuditEvent {
 	readonly id: string;
 	readonly tenantId: string;

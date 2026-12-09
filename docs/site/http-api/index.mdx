@@ -82,7 +82,7 @@ if (granted.ok) {
 ## The wire contract
 
 Every operation is `POST {basePath}/v1/{operation}` with a JSON object body. Tenant and actor are never in
-the body. Dates are RFC 3339 strings from `Date.prototype.toISOString()`. There are 16 operations: nine
+the body. Dates are RFC 3339 strings from `Date.prototype.toISOString()`. There are 17 operations: ten
 direct operations, below, and seven [delegated operations](#delegated-operations) under the prefix
 `sharing.delegated.`.
 
@@ -92,6 +92,7 @@ direct operations, below, and seven [delegated operations](#delegated-operations
 | `sharing.permissions` | `resource` | permissions, or `{ ok: false, code }` |
 | `sharing.describeAccess` | `resource` | access description, or `{ ok: false, code }` |
 | `sharing.describeInheritedAccess` | `resource` | `{ ok: true, code: "DESCRIBED", access: { direct, inherited } }`, or `{ ok: false, code: "NOT_FOUND_OR_DENIED" }` |
+| `sharing.describeAccessDetails` | `resource` | same shape, with `roleUnavailable: true` possible on direct members and pending invitations |
 | `sharing.listAccessible` | `type`, `action`, `limit`, `cursor` | `{ resources, nextCursor?, exhausted }` |
 | `sharing.auditHistory` | `resource`, `limit`, `cursor` | audit page, or `{ ok: false, code }` |
 | `sharing.execute` | `command` | mutation result |
@@ -102,6 +103,12 @@ direct operations, below, and seven [delegated operations](#delegated-operations
 ancestor resources. `sharing.describeAccess` keeps its original contract, which has no inherited section:
 for a resource with inherited access it answers 503 `HIERARCHY_UNAVAILABLE` with the reason `enrolled`
 rather than a member list without the inherited members. See [inherited access](/docs/sharing/inheritance).
+`sharing.describeAccessDetails` answers with the same direct and inherited rows as
+`sharing.describeInheritedAccess`, under the same authorization, with one addition: a direct member or
+pending invitation whose stored role the current policy no longer offers carries `roleUnavailable: true`,
+as an inherited row already could. Flat resources answer `inherited: []`. The two older operations keep
+their original closed schemas and never carry the flag on direct rows. A server that predates
+`sharing.describeAccessDetails` returns 404 `UNKNOWN_OPERATION`.
 
 The direct operations drop other body keys, except for `sharing.explain`, which refuses them (see
 [Inspection](/docs/http-api/http#inspection)). The delegated operations reject unknown keys throughout

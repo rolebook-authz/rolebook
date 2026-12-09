@@ -5,6 +5,8 @@ import type {
 	SharingAccessSnapshot,
 	SharingAdapter,
 	SharingAuditEvent,
+	SharingCommandPreviewFacts,
+	SharingCommandPreviewFactsInput,
 	SharingInvitation,
 	SharingMembership,
 	SharingOwnership,
@@ -26,6 +28,7 @@ import {
 import type { RoleUsageCount } from "@rolebook/sharing";
 import {
 	attachGraphSnapshotDecision,
+	governanceCommandKind,
 	type HierarchyEnteredRead,
 	type HierarchyReadEntry,
 	type HierarchyReadRuntime,
@@ -1316,6 +1319,118 @@ export async function lookupMutationIdempotency(
 			async (transaction) => {
 				await flatReadProbe(context, transaction, input.tenantId);
 				return readIdempotency(context, transaction, input);
+			},
+			context.options.busyRetry,
+		),
+	);
+}
+
+/**
+ * `SharingAdapter.readCommandPreviewFacts`: the exact target's stored direct row (expired rows
+ * included) and/or one invitation's lifecycle state, with the resource's version, revision and
+ * incarnation, in one deferred transaction after the read-only flat probe. Writes nothing. A
+ * governed command answers `undefined`: its gate runs only inside a writer transaction, so a
+ * preview has no authoritative flat route. Liveness uses the write path's own comparison
+ * (`LIVE_MEMBERSHIP` at `expiryNow`).
+ */
+export async function readCommandPreviewFacts(
+	context: SqliteAdapterContext,
+	input: SharingCommandPreviewFactsInput,
+): Promise<SharingCommandPreviewFacts | null | undefined> {
+	if (context.options.governanceGate && governanceCommandKind(input.mutationKind) !== undefined)
+		return undefined;
+	const { ownerTable, memberTable, invitationTable, resourceTable, tenantColumn, idColumn } =
+		context;
+	return confirmedOuterRead(context, () =>
+		withDeferredRetry(
+			context.sql,
+			async (transaction) => {
+				await flatReadProbe(context, transaction, input.tenantId);
+				// Preview only: the shared `resourceRow` read takes the first row, but preview
+				// evidence must fail closed on a duplicate application resource row (a table
+				// whose key the application did not constrain), exactly as the PostgreSQL
+				// facts read does. Only a consistent empty result is the changed evidence
+				// `null` stands for; more than one row cannot be established (`undefined`).
+				const selection = await resourceSelectList(context, transaction);
+				const resources = await transaction.query<ResourceRow>(
+					`SELECT ${selection} FROM ${resourceTable} WHERE ${tenantColumn} = ? AND ${idColumn} = ? LIMIT 2`,
+					values(input.tenantId, input.resourceId),
+				);
+				if (resources.rows.length > 1) return undefined;
+				const resource = resources.rows[0];
+				if (!resource) return null;
+				const owner = await transaction.query<SqlRow>(
+					`SELECT ${sharingColumnList("owner")} FROM ${ownerTable} WHERE tenant_id = ? AND resource_id = ?`,
+					values(input.tenantId, input.resourceId),
+				);
+				const validated = validatedSnapshot(context, resource, input.resourceId);
+				if (!validated) return undefined;
+				// A resource with no sharing owner at all (deleted and reinserted under the same
+				// ID without initializing sharing) is changed evidence: `null`, which the preview
+				// answers as a conflict. A malformed or duplicate owner row is evidence that
+				// cannot be established: `undefined`, answered as unavailable.
+				if (owner.rows.length === 0) return null;
+				const ownerRow = single(owner);
+				if (!ownerRow || !ownershipFrom(ownerRow)) return undefined;
+				const proposedMs =
+					input.proposedExpiresAt === undefined
+						? undefined
+						: input.proposedExpiresAt instanceof Date
+							? input.proposedExpiresAt.getTime()
+							: Number.NaN;
+				if (proposedMs !== undefined && !Number.isFinite(proposedMs)) return undefined;
+				let membership: SharingCommandPreviewFacts["membership"];
+				if (input.subject) {
+					const rows = await transaction.query<SqlRow>(
+						`SELECT ${sharingColumnList("member")}, ${LIVE_MEMBERSHIP} AS rolebook_live FROM ${memberTable} AS membership WHERE tenant_id = ? AND resource_id = ? AND subject_type = ? AND subject_id = ?`,
+						values(
+							expiryNow(context),
+							input.tenantId,
+							input.resourceId,
+							input.subject.type,
+							input.subject.id,
+						),
+					);
+					const row = single(rows);
+					if (rows.rows.length > 1) return undefined;
+					if (!row) {
+						membership = Object.freeze({ stored: null, live: false });
+					} else {
+						const stored = membershipFrom(row);
+						if (!stored) return undefined;
+						membership = Object.freeze({ stored, live: Number(row.rolebook_live) === 1 });
+					}
+				}
+				let invitation: SharingCommandPreviewFacts["invitation"];
+				if (input.invitationId) {
+					const rows = await transaction.query<SqlRow>(
+						`SELECT consumed_at, revoked_at FROM ${invitationTable} WHERE tenant_id = ? AND resource_id = ? AND invitation_id = ?`,
+						values(input.tenantId, input.resourceId, input.invitationId),
+					);
+					const row = single(rows);
+					if (rows.rows.length > 1) return undefined;
+					invitation = Object.freeze({
+						status: !row
+							? ("missing" as const)
+							: row.consumed_at != null
+								? ("consumed" as const)
+								: row.revoked_at != null
+									? ("revoked" as const)
+									: ("pending" as const),
+					});
+				}
+				return Object.freeze({
+					resourceVersion: validated.resourceVersion,
+					sharingRevision: validated.sharingRevision,
+					...snapshotIncarnation(ownerRow),
+					...(membership ? { membership } : {}),
+					...(invitation ? { invitation } : {}),
+					// The write path compares a stored expiry against `expiryNow` (`LIVE_MEMBERSHIP`);
+					// the proposed instant is judged the same way, at this read.
+					...(proposedMs === undefined
+						? {}
+						: { proposedExpiryLive: proposedMs > expiryNow(context) }),
+				});
 			},
 			context.options.busyRetry,
 		),

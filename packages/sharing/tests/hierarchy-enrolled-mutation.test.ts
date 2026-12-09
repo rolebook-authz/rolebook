@@ -971,6 +971,40 @@ describe("enrolled membership writers through execute", () => {
 		).toMatchObject({ ok: false, code: "ROLE_NOT_ALLOWED" });
 	});
 
+	test("the effective inherited identity's fact expiry bounds a hand-out through the sealed planner", async () => {
+		// The generic identity callback throws if consulted (see fixture):
+		// only the fenced local identity — the inherited state's effective
+		// principal — can supply this fact end, and it caps the grant term.
+		const base = local(alice, [adminOfW1]);
+		const bounded = {
+			...base,
+			principal: {
+				...base.principal,
+				authorizationFacts: [
+					{
+						type: "local",
+						tenantId,
+						subject: alice,
+						values: { revision: "1" },
+						expiresAt: Date.parse(NOW) + 3_600_000,
+					},
+				],
+			},
+		};
+		const fx = await fixture({ actor: bounded });
+		expect(
+			await fx.as.execute({
+				kind: "grantRole",
+				resource: f1,
+				subject: gina,
+				role: "viewer",
+				expiresAt: new Date(Date.parse(NOW) + 2 * 3_600_000),
+				idempotencyKey: "effective-fact-bound",
+			}),
+		).toMatchObject({ ok: false, code: "FORBIDDEN" });
+		expect(fx.applied).toEqual([]);
+	});
+
 	test("the inherited state's evidence principal must be exactly the fenced projection", async () => {
 		const fx = await fixture({ actor: local(alice, [managerOfF1]), foreignEvidence: true });
 		await expect(

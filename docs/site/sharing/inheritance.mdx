@@ -128,7 +128,7 @@ The chain is read from the managed hierarchy relation in the same snapshot as th
   `management.inspect` accordingly. A retired custom role on an ancestor is listed with
   `roleUnavailable: true` and grants nothing.
 - **Inspection and history.** Enrolled `explain` checks the inspector and evaluates the target using local identity and the managed ancestry in one snapshot. The audit sink must acknowledge before an explanation returns. `auditHistory()` pages the target's current-incarnation mutation events under the admission fence. `previewImpact()` compares sampled decisions over the enrolled projection.
-- **HTTP clients.** Use `sharing.describeInheritedAccess` to receive `access.direct` and `access.inherited`. A server predating this operation returns 404 `UNKNOWN_OPERATION`. The original `sharing.describeAccess` contract still answers 503 `HIERARCHY_UNAVAILABLE` for an authorized inherited description. Ownership transfer at an inheriting scope returns `INHERITED_SCOPE_UNSUPPORTED`.
+- **HTTP clients.** Use `sharing.describeInheritedAccess` to receive `access.direct` and `access.inherited`. A server predating this operation returns 404 `UNKNOWN_OPERATION`. The original `sharing.describeAccess` contract still answers 503 `HIERARCHY_UNAVAILABLE` for an authorized inherited description. Ownership transfer at an inheriting scope returns `INHERITED_SCOPE_UNSUPPORTED`. `sharing.describeAccessDetails` returns the same two sections with `roleUnavailable: true` also possible on direct members and pending invitations, so a retired role is labelled wherever the row is shown.
 
 ## Enabling it
 

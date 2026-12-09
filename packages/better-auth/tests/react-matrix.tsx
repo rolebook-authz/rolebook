@@ -335,11 +335,11 @@ export function defineReactMatrix(cell: string, expectedMajor: number): void {
 			expect(Number(React.version.split(".")[0])).toBe(expectedMajor);
 		});
 
-		test("V1: first mount reads describeAccess, permissions and audit history; nothing is closed", async () => {
+		test("V1: first mount reads describeAccessDetails, permissions and audit history; nothing is closed", async () => {
 			const world = await reactWorld();
 			const seen = observer();
 			const view = await mount(world, seen, { audit: true });
-			// The first mount reads the scope, then describeAccess, permissions (the access store's
+			// The first mount reads the scope, then describeAccessDetails, permissions (the access store's
 			// and useCan's) and audit history through the real server. Those reads are asynchronous:
 			// wait for the required settled state and requests rather than assuming the fixed mount
 			// settle suffices. `loading`, `unavailable` or a missing request never satisfy this.
@@ -348,7 +348,7 @@ export function defineReactMatrix(cell: string, expectedMajor: number): void {
 					seen.scope?.status === "ready" &&
 					seen.access?.status === "fresh" &&
 					seen.can?.status === "ready" &&
-					sharingRequests(world, "sharing.describeAccess").length > 0 &&
+					sharingRequests(world, "sharing.describeAccessDetails").length > 0 &&
 					sharingRequests(world, "sharing.permissions").length > 0 &&
 					sharingRequests(world, "sharing.auditHistory").length > 0,
 				() => describeObserved(world, seen),
@@ -357,7 +357,7 @@ export function defineReactMatrix(cell: string, expectedMajor: number): void {
 			expect(seen.scope?.status).toBe("ready");
 			expect(seen.access?.status).toBe("fresh");
 			expect(seen.can?.status).toBe("ready");
-			expect(sharingRequests(world, "sharing.describeAccess").length).toBeGreaterThan(0);
+			expect(sharingRequests(world, "sharing.describeAccessDetails").length).toBeGreaterThan(0);
 			expect(sharingRequests(world, "sharing.permissions").length).toBeGreaterThan(0);
 			expect(sharingRequests(world, "sharing.auditHistory").length).toBeGreaterThan(0);
 			expect(view.container.textContent).not.toContain("view closed");
@@ -616,6 +616,35 @@ export function defineReactMatrix(cell: string, expectedMajor: number): void {
 			if (outcome.status === "applied") expect(outcome.invitation?.delivery).toBe("failed");
 		});
 
+		test("the provider falls back to inherited access on the Better Auth router's empty 404", async () => {
+			const world = await reactWorld();
+			const missing = await world.auth.handler(
+				new Request(`${BASE}/rolebook/v1/sharing.unregisteredDescription`, { method: "POST" }),
+			);
+			expect(missing.status).toBe(404);
+			expect(await missing.clone().text()).toBe("");
+			world.browser.intercept((request) =>
+				request.url.endsWith("/sharing.describeAccessDetails") ? missing.clone() : undefined,
+			);
+			const seen = observer();
+			const view = await mount(world, seen);
+			try {
+				await settleUntil(
+					() => seen.access?.status === "fresh",
+					() => describeObserved(world, seen),
+					"the older inherited description loads through the scoped provider",
+				);
+				const reads = sharingRequests(world).map((request) =>
+					new URL(request.url).pathname.split("/").pop(),
+				);
+				expect(reads).toContain("sharing.describeAccessDetails");
+				expect(reads).toContain("sharing.describeInheritedAccess");
+				expect(reads).not.toContain("sharing.describeAccess");
+			} finally {
+				await view.unmount();
+			}
+		});
+
 		test("V3: after a context remount, old-store invalidation and old-instance reads reject before fetch", async () => {
 			const world = await reactWorld();
 			const seen = observer();
@@ -632,6 +661,13 @@ export function defineReactMatrix(cell: string, expectedMajor: number): void {
 			expect(
 				viewClosed(await rejectionOf(oldCtx.client.describeAccess({ resource: PROJECT }))),
 			).toBe(true);
+			for (const method of ["describeAccessDetails", "describeInheritedAccess"] as const) {
+				const read = oldCtx.client[method];
+				if (!read) throw new Error(`expected the first-party client to offer ${method}`);
+				expect(viewClosed(await rejectionOf(read.call(oldCtx.client, { resource: PROJECT })))).toBe(
+					true,
+				);
+			}
 			expect(
 				viewClosed(await rejectionOf(oldCtx.client.auditHistory({ resource: PROJECT, limit: 5 }))),
 			).toBe(true);

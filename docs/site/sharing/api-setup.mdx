@@ -337,10 +337,114 @@ the same command, from the same gates in the same order, on one resource snapsho
 checks, the actor's membership and management permission, self-promotion, the delegation ceiling,
 `expectedSharingRevision` (`SHARING_REVISION_CHANGED`), the mutation's own preparation (target
 eligibility, `GROUP_CANNOT_OWN`, expiry and invitation bounds) and the owner-only rule for a
-deny-bearing role given to a group. A success compares the target's direct role and its decision
-on every configured action before and after the change. Invitation commands have no single
-target: they answer with `subject: null` and the `NO_ACCESS_CHANGE` warning. No idempotency record
-is read and nothing is written or recorded: the prepared mutation is discarded.
+deny-bearing role given to a group. It then judges the stored state as the write would: a live
+member cannot be granted again (`MEMBER_ALREADY_EXISTS`), a missing member cannot be changed or
+revoked, an expired stored row can be granted over, changed (an omitted expiry stays expired) or
+revoked, the owner keeps its `OWNER_TRANSFER_REQUIRED` precedence, a transfer to the current
+owner is an identical no-op, and only a pending invitation can be revoked. A success compares
+the target's direct role and its decision on every configured action before and after the
+change. Invitation commands have no single target: they answer with `subject: null` and the
+`NO_ACCESS_CHANGE` warning. `acceptInvitation` is the one command preview does not support; it
+answers `INVALID_COMMAND`. When the stored-state evidence cannot be established — a legacy
+adapter without `readCommandPreviewFacts`, or an enrolled or governed route with no
+authoritative read — the answer is `{ ok: false, code: "PREVIEW_UNAVAILABLE" }`. The grant
+target and the transfer recipient are read on the same snapshot the actor was authorized on,
+and expiry liveness is the adapter's own judgment, never a comparison with the application
+clock (the one legacy hookless stale-row exception below aside), so a persistent clock skew
+between the two changes nothing. A row whose stored state
+flips between the preview's reads — an expiry crossing without moving the sharing revision —
+answers `CONFLICT` rather than mixing two instants into one answer. Before answering, the
+preview also revalidates the actor's effective identity-based authorization and, for an
+eligible target, the target's identity evidence as Core consumes it at closing time: each
+side's principal is qualified against its own snapshot (graph-derived groups and facts
+included), each observation's Core binding is validated on the raw evidence — before any
+normalization or deduplication, on both the observed and the simulated-after state, with a
+real Core check, so Core's raw 256-assignment bound (a grant adding the crossing assignment
+included), own/accessor shapes and lazy unknown-role or scope errors all count — and the
+compared evidence is whether each side's binding is usable before and after, plus the
+canonical qualified evidence: the full subject including `subject.attributes` under Core's
+supported-value semantics, with any one dead or invalid assignment/fact expiry making the
+whole binding unusable exactly as Core fails it closed. Adding or dropping a sole dead or
+invalid assignment or fact between the gate and the closing bracket is therefore
+`CONFLICT` in both directions, while reordered or duplicated effectively identical
+evidence, two observations Core rejects on both sides (their decisions all-denied),
+still-live expiry instants, and persistent application/adapter clock skew never conflict.
+A fact's `subject` reference and a non-null `group` reference are captured exactly once in
+every shape — own or inherited, enumerable or not, a data value or a getter — and encode by
+their observable string `type`/`id` alone, each component read once and every other key on a
+reference object ignored unread, while the fact's own values and extensions stay evidence. An
+omitted group or an observable `group: undefined` encodes as an absent group (a defined group
+reference or a steady `null` stays evidence, detected on either side even when permissions
+are unchanged; equal references spelled differently are the same evidence), and a required
+reference that is missing, not an object, or carries a non-string `type`/`id` is malformed,
+hence unencodable on the same terms as unreadable evidence below. Target
+evidence that at least one side of the binding can use but that has no canonical encoding —
+evidence that cannot even be read, such as a throwing provider getter, included —
+is incomparable — equal to no other observation, an identical incomparable one included —
+so the preview answers `CONFLICT` for it, at the opening observation before the closing
+reads, and keeps answering `CONFLICT` for as long as the input stays unencodable; it is
+never equated with a both-rejected binding (whose evidence is never read at all), and it
+never displaces an independent earlier refusal. Each side is judged at its own snapshot's
+evaluator instant (an inherited read point's `evaluatedAt` where applicable), and the
+closing side's actual and simulated-after raw binding checks and evidence token all share
+the one closing observation time. In preview and execution alike, the authorization clock
+is pinned to immutable epoch milliseconds at that observation (an inherited read point's
+`evaluatedAt` where applicable) and only detached `Date` values are handed out, so a clock
+provider that returns one mutable `Date` cannot move the instant decisions — or, on the
+write path, the audit event — refer to; authorization and its dependent actor, group,
+delegation and revision checks run synchronously on the observed snapshot and principal
+(the idempotency replay is read only on the paths that end there), and everything judged
+after the preparation awaits — the owner-only deny rule from both captured actor and
+owner references, the transaction fences, the write's expected versions — is judged from
+those authorization-time captures. On the write path each attempt first seals the actor's
+— and, for a first invitation acceptance, separately the invitation creator's — effective
+fact list, reading each original fact object's raw `expiresAt` exactly once at that
+authorization observation (a numeric end, or an explicit no-expiry when the value is
+`undefined`), at the attempt's pinned instant: expiry presence and validation, every
+permission binding and delegation decision in the turn, the fence selection, and the
+authorization-time fence all judge that one sealed observation, never a later re-read.
+Sealing is one defensive invariant and nothing more: the fact list is snapshotted and
+frozen and the observed ends are held in a per-party, per-observation lookup keyed by the
+original fact object's identity — no fact is cloned and no descriptor is consulted again,
+so a class-instance fact keeps its identity and its getters keep their original receiver,
+and a numeric (or `undefined`) end is honoured even if its getter removed the
+`expiresAt` descriptor as it answered. Core likewise receives the original effective
+actor subject, `subject.attributes` included, unflattened: a subject Core itself refuses
+(for example, accessor-bearing attributes) keeps Core's ordinary refusal, and its
+idempotency-replay precedence, in preview and execution alike, while the
+authorization-time actor and owner references and the later captures still govern every
+judgment after preparation. The original fact object still reaches the adapter unchanged
+for transaction-local revalidation: only facts the existing fence rules
+select bind an end (an unrelated group fact's expiry never does), a required fact object no
+party observed at authorization is refused, when both parties observed the same object each
+party's end is retained, and a later in-place extension or removal of `expiresAt` cannot
+relax a captured numeric limit while a subsequently shortened or newly applicable
+commit-time end still binds alongside it. Everything the answer rests on is captured or computed
+when its observation is made: each authorization gate captures its minimal immutable
+evidence (resource versions, owner and actor, projected rows and the projected member's row, and the
+qualified actor's copied live-end deadlines on that gate's evaluator basis) synchronously
+when authorization observes them, before its own preparation resolves the target, and the
+opening evidence and decisions are computed before the closing reads — so in-place
+mutation of provider-owned identity data or adapter snapshot data during a gate's
+preparation or during those reads cannot rewrite any observation, and closing comparisons
+run capture to capture rather than against a rewritable adapter object. Finally, every
+success path re-checks the gate-live expiries of both observations (the opening and
+closing gates' captured actor ends, and the target's where there is one), each against its
+own snapshot's evaluator basis, synchronously after its last awaited closing read, with no
+extra I/O, so an expiry crossing during the closing preparation or the closing reads — a
+shortened closing expiry included — is still `CONFLICT` and precedes any deferred
+unavailable answer. Those closing checks are
+extra reads — one full gate re-evaluation, one target identity resolution with its
+snapshot, and one facts re-read. One conservative exception applies only on a legacy
+adapter without the facts hook: it supplies no live judgment of its own, so a target row
+present in the authorized snapshot but already expired by the sharing clock is stale
+evidence and answers `CONFLICT` (it can over-refuse under a skewed adapter that still
+considers the row live); with the hook, stored-row liveness is always the adapter's own
+judgment. A facts hook that omits the proposed-expiry judgment entirely keeps every
+refusal and conflict that can be established without it and answers
+`PREVIEW_UNAVAILABLE` only afterwards; a supplied non-boolean judgment — its own
+`undefined` included — is malformed evidence and is unavailable at once. No idempotency
+record is read, no invitation token or ID is allocated, and nothing is written or recorded.
 
 ### `SharingCommandPreviewState`
 
@@ -352,7 +456,21 @@ interface SharingCommandPreviewState {
 ```
 
 One side of a preview: the target's direct role (`null` when it has none) and its canonical
-decision on each configured action.
+decision on each configured action. The retained `role` and the effective `allowed` decisions
+follow different clocks on purpose: the role follows the adapter's live judgment of the stored
+row (a role change that omits its expiry retains the stored expiry, exactly as the write does,
+so an adapter-judged-expired retained row shows no role), while `allowed` is Core's decision
+evaluated at the captured authorization instant on the application clock, with
+adapter-judged-expired rows contributing no assignment. Adapter evidence is never compared
+with the application clock, so persistent skew between them changes neither side. The one
+exception is the legacy hookless stale-row `CONFLICT` documented under
+`SharingCommandPreviewResult` above: on an adapter without `readCommandPreviewFacts` there
+is no adapter live judgment to trust, so a target row present in the authorized snapshot
+but already expired by the sharing clock is stale evidence and the preview answers
+`CONFLICT` instead of returning a state at all (it can over-refuse under a skewed adapter
+that still considers the row live; adapters with the hook never take that branch). That
+exception decides only whether a hookless preview may answer, never any `role` or `allowed`
+value in a returned state.
 
 ### `SharingCommandPreviewWarning`
 

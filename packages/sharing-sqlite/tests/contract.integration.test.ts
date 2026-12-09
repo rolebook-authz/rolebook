@@ -3,6 +3,7 @@ import {
 	sharingAdapterContract,
 	sharingAdapterContractSubjects,
 	sharingAdapterContractTenants,
+	sharingPreviewContract,
 } from "@rolebook/sharing-testkit";
 import { sqliteAdapterContractFactory } from "./adapter-contract-fixture.js";
 import { bunExecutor, memoryDatabase } from "./support.js";
@@ -12,7 +13,30 @@ import { bunExecutor, memoryDatabase } from "./support.js";
 // reads and the canonical scan stay exercised here; the same contract runs strictly on the worker
 // executor (bun-query-compat.integration.test.ts), which is the strict-page evidence.
 describe("SQLite reusable sharing adapter contract", () => {
+	test("a resource missing at the preview facts read is distinguishable from unavailable evidence", async () => {
+		const db = memoryDatabase();
+		try {
+			const fixture = await sqliteAdapterContractFactory(async () => bunExecutor(db)).create();
+			const facts = await fixture.adapter.readCommandPreviewFacts?.({
+				tenantId: sharingAdapterContractTenants.primary,
+				resourceId: "gone",
+				resourceVersion: "1",
+				sharingRevision: "0",
+				mutationKind: "grantRole",
+			});
+			expect(facts).toBeNull();
+		} finally {
+			db.close();
+		}
+	});
 	for (const contract of sharingAdapterContract(
+		sqliteAdapterContractFactory(async () => bunExecutor(memoryDatabase()), {
+			unfencedListing: true,
+		}),
+	)) {
+		test(contract.name, contract.run, 30_000);
+	}
+	for (const contract of sharingPreviewContract(
 		sqliteAdapterContractFactory(async () => bunExecutor(memoryDatabase()), {
 			unfencedListing: true,
 		}),

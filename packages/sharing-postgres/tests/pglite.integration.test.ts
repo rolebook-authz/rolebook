@@ -21,6 +21,7 @@ import {
 	sharingAdapterContract,
 	sharingAdapterContractSubjects,
 	sharingListAccessContract,
+	sharingPreviewContract,
 	sharingAdapterContractTenants,
 } from "@rolebook/sharing-testkit";
 import { unfencedPages } from "../../sharing-testkit/prototypes/access-page-consistency/harness.js";
@@ -5301,6 +5302,12 @@ describe("PostgreSQL execution lookup", () => {
 
 describe("PostgreSQL listAccess contract", () => {
 	for (const contract of sharingListAccessContract(postgresContractFactory)) {
+		test(contract.name, contract.run, 30_000);
+	}
+});
+
+describe("PostgreSQL preview contract", () => {
+	for (const contract of sharingPreviewContract(postgresContractFactory)) {
 		test(contract.name, contract.run, 30_000);
 	}
 });

@@ -1,0 +1,286 @@
+{
+	"AccessMember": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["subject", "role", "createdAt", "createdBy"],
+		"properties": {
+			"subject": {
+				"$ref": "#/components/schemas/Ref"
+			},
+			"role": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 128
+			},
+			"createdAt": {
+				"$ref": "#/components/schemas/DateTime"
+			},
+			"createdBy": {
+				"$ref": "#/components/schemas/Ref"
+			},
+			"expiresAt": {
+				"$ref": "#/components/schemas/DateTime"
+			}
+		}
+	},
+	"DateTime": {
+		"type": "string",
+		"format": "date-time",
+		"description": "RFC 3339 from Date.prototype.toISOString(), e.g. 2025-01-01T00:00:00.000Z"
+	},
+	"Denied": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["ok", "code"],
+		"properties": {
+			"ok": {
+				"type": "boolean",
+				"const": false
+			},
+			"code": {
+				"type": "string",
+				"const": "NOT_FOUND_OR_DENIED"
+			}
+		}
+	},
+	"DescribeAccessResult": {
+		"oneOf": [
+			{
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["ok", "code", "access"],
+				"properties": {
+					"ok": {
+						"type": "boolean",
+						"const": true
+					},
+					"code": {
+						"type": "string",
+						"const": "DESCRIBED"
+					},
+					"access": {
+						"type": "object",
+						"additionalProperties": false,
+						"required": ["resource", "sharingRevision", "owner", "members"],
+						"properties": {
+							"resource": {
+								"$ref": "#/components/schemas/Ref"
+							},
+							"sharingRevision": {
+								"type": "string"
+							},
+							"owner": {
+								"$ref": "#/components/schemas/Ownership"
+							},
+							"members": {
+								"type": "array",
+								"items": {
+									"$ref": "#/components/schemas/AccessMember"
+								}
+							},
+							"invitations": {
+								"type": "array",
+								"items": {
+									"$ref": "#/components/schemas/PendingInvitation"
+								}
+							}
+						}
+					}
+				}
+			},
+			{
+				"$ref": "#/components/schemas/Denied"
+			}
+		]
+	},
+	"DescribeInheritedAccessResult": {
+		"oneOf": [
+			{
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["ok", "code", "access"],
+				"properties": {
+					"ok": {
+						"type": "boolean",
+						"const": true
+					},
+					"code": {
+						"type": "string",
+						"const": "DESCRIBED"
+					},
+					"access": {
+						"type": "object",
+						"additionalProperties": false,
+						"required": ["direct", "inherited"],
+						"properties": {
+							"direct": {
+								"type": "object",
+								"additionalProperties": false,
+								"required": ["resource", "sharingRevision", "owner", "members"],
+								"properties": {
+									"resource": {
+										"$ref": "#/components/schemas/Ref"
+									},
+									"sharingRevision": {
+										"type": "string"
+									},
+									"owner": {
+										"$ref": "#/components/schemas/Ownership"
+									},
+									"members": {
+										"type": "array",
+										"items": {
+											"$ref": "#/components/schemas/AccessMember"
+										}
+									},
+									"invitations": {
+										"type": "array",
+										"items": {
+											"$ref": "#/components/schemas/PendingInvitation"
+										}
+									}
+								}
+							},
+							"inherited": {
+								"type": "array",
+								"maxItems": 4096,
+								"items": {
+									"type": "object",
+									"additionalProperties": false,
+									"required": ["from", "depth", "subject", "role"],
+									"properties": {
+										"from": {
+											"$ref": "#/components/schemas/Ref"
+										},
+										"depth": {
+											"type": "integer",
+											"minimum": 1,
+											"maximum": 16
+										},
+										"subject": {
+											"$ref": "#/components/schemas/Ref"
+										},
+										"role": {
+											"type": "string",
+											"minLength": 1,
+											"maxLength": 128
+										},
+										"roleUnavailable": {
+											"type": "boolean",
+											"const": true
+										},
+										"expiresAt": {
+											"$ref": "#/components/schemas/DateTime"
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			},
+			{
+				"$ref": "#/components/schemas/Denied"
+			}
+		]
+	},
+	"InvitationRecipient": {
+		"oneOf": [
+			{
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["type", "subject"],
+				"properties": {
+					"type": {
+						"type": "string",
+						"const": "subject"
+					},
+					"subject": {
+						"$ref": "#/components/schemas/Ref"
+					}
+				}
+			},
+			{
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["type", "email"],
+				"properties": {
+					"type": {
+						"type": "string",
+						"const": "email"
+					},
+					"email": {
+						"type": "string",
+						"minLength": 1,
+						"maxLength": 320
+					}
+				}
+			}
+		]
+	},
+	"Ownership": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["subject", "createdAt", "createdBy"],
+		"properties": {
+			"subject": {
+				"$ref": "#/components/schemas/Ref"
+			},
+			"createdAt": {
+				"$ref": "#/components/schemas/DateTime"
+			},
+			"createdBy": {
+				"$ref": "#/components/schemas/Ref"
+			}
+		}
+	},
+	"PendingInvitation": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["id", "recipient", "role", "expiresAt", "createdAt", "createdBy"],
+		"properties": {
+			"id": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 128
+			},
+			"recipient": {
+				"$ref": "#/components/schemas/InvitationRecipient"
+			},
+			"role": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 128
+			},
+			"expiresAt": {
+				"$ref": "#/components/schemas/DateTime"
+			},
+			"membershipExpiresAt": {
+				"$ref": "#/components/schemas/DateTime"
+			},
+			"createdAt": {
+				"$ref": "#/components/schemas/DateTime"
+			},
+			"createdBy": {
+				"$ref": "#/components/schemas/Ref"
+			}
+		}
+	},
+	"Ref": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["type", "id"],
+		"properties": {
+			"type": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 128
+			},
+			"id": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 128
+			}
+		}
+	}
+}

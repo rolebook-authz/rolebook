@@ -12,6 +12,8 @@ import {
 	policyVersionsContract,
 	type SharingAdapterContractMembership,
 	sharingAdapterContract,
+	sharingPreviewContract,
+	type SharingAdapterContractFactory,
 	sharingAdapterContractSubjects,
 	sharingAdapterContractTenants,
 } from "../../sharing-testkit/src/index.js";
@@ -233,7 +235,7 @@ function createContractSharing(
 }
 
 describe("memory sharing adapter contract", () => {
-	for (const contract of sharingAdapterContract({
+	const factory: SharingAdapterContractFactory = {
 		create() {
 			const clock = new Clock();
 			const eligibility = new Eligibility();
@@ -306,7 +308,11 @@ describe("memory sharing adapter contract", () => {
 				},
 			};
 		},
-	})) {
+	};
+	for (const contract of sharingAdapterContract(factory)) {
+		test(contract.name, contract.run);
+	}
+	for (const contract of sharingPreviewContract(factory)) {
 		test(contract.name, contract.run);
 	}
 

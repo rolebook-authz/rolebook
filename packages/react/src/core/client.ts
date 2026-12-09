@@ -1,22 +1,86 @@
 import type {
 	ClientAccessDescriptionResult,
+	ClientAccessMember,
 	ClientAuditHistoryResult,
+	ClientInheritedAccessDescriptionResult,
+	ClientOwnership,
+	ClientPendingInvitation,
 	WireMutationResult,
 	WireResourcePermissionsResult,
 } from "@rolebook/client";
-import type { SharingCommand, SharingResourceConfigurations } from "@rolebook/sharing";
+import type {
+	InheritedAccessMember,
+	ResourceKey,
+	SharingCommand,
+	SharingResourceConfigurations,
+} from "@rolebook/sharing";
 import type { SharingResource } from "./scope.js";
 
 /**
- * The four `SharingClient` operations the kit uses, and nothing else: `describeAccess`,
- * `permissions`, `execute` and `auditHistory` from `@rolebook/client`. A `SharingClient` built by
- * `createSharingClient()` satisfies it, typed or not. The kit adds no endpoint and no receipt
- * lookup: an outcome it cannot read from these four calls stays unknown.
+ * A direct member as the details read reports it: the ordinary member, able to carry the
+ * literal `roleUnavailable: true` (absent for an available role). Spelled from the client
+ * types released in Client 1.0.0 on purpose: the declared peer range is `^1.0.0`, and
+ * naming the newer detailed client types here would make this package's declarations fail
+ * to load for a consumer still on the released peer. The shapes are identical, so a current
+ * client's detailed answers satisfy them structurally.
+ */
+export type SharingKitDetailedAccessMember<TRole extends string = string> =
+	ClientAccessMember<TRole> & { readonly roleUnavailable?: true };
+
+/** A pending invitation as the details read reports it; see `SharingKitDetailedAccessMember`. */
+export type SharingKitDetailedPendingInvitation<TRole extends string = string> =
+	ClientPendingInvitation<TRole> & { readonly roleUnavailable?: true };
+
+/** The direct description the details read returns; see `SharingKitDetailedAccessMember`. */
+export interface SharingKitDetailedAccessDescription<
+	TRole extends string = string,
+	TType extends string = string,
+> {
+	readonly resource: ResourceKey<TType>;
+	readonly sharingRevision: string;
+	readonly owner: ClientOwnership;
+	readonly members: readonly SharingKitDetailedAccessMember<TRole>[];
+	readonly invitations?: readonly SharingKitDetailedPendingInvitation<TRole>[];
+}
+
+/** The details read's answer: the direct description and inherited rows in one result. */
+export type SharingKitAccessDescriptionDetailsResult<
+	TRole extends string = string,
+	TType extends string = string,
+> =
+	| {
+			readonly ok: true;
+			readonly code: "DESCRIBED";
+			readonly access: {
+				readonly direct: SharingKitDetailedAccessDescription<TRole, TType>;
+				readonly inherited: readonly InheritedAccessMember[];
+			};
+	  }
+	| { readonly ok: false; readonly code: "NOT_FOUND_OR_DENIED" };
+
+/**
+ * The `SharingClient` operations the kit uses, and nothing else: `describeAccess`, `permissions`,
+ * `execute` and `auditHistory` from `@rolebook/client`, plus the two optional description reads.
+ * A `SharingClient` built by `createSharingClient()` satisfies it, typed or not; a client
+ * implementing only the original four methods still satisfies it. The kit adds no endpoint and
+ * no receipt lookup: an outcome it cannot read from these calls stays unknown.
  */
 export interface SharingKitClient {
 	describeAccess(input: {
 		readonly resource: SharingResource;
 	}): Promise<ClientAccessDescriptionResult>;
+	/**
+	 * The direct description and inherited rows in one answer, with direct members and pending
+	 * invitations able to carry `roleUnavailable: true`. Preferred when present; an old server's
+	 * typed 404 falls back to the next description read.
+	 */
+	describeAccessDetails?(input: {
+		readonly resource: SharingResource;
+	}): Promise<SharingKitAccessDescriptionDetailsResult>;
+	/** The direct description and inherited rows in one answer. Preferred after the details read. */
+	describeInheritedAccess?(input: {
+		readonly resource: SharingResource;
+	}): Promise<ClientInheritedAccessDescriptionResult>;
 	permissions(input: {
 		readonly resource: SharingResource;
 	}): Promise<WireResourcePermissionsResult>;

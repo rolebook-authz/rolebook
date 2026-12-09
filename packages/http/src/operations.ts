@@ -18,6 +18,8 @@ export const SHARING_OPERATIONS = Object.freeze([
 	"sharing.delegated.revoke",
 	"sharing.delegated.listGrants",
 	"sharing.delegated.resolveOutcome",
+	// Appended, so every earlier operation keeps its position.
+	"sharing.describeAccessDetails",
 ] as const);
 
 export type SharingOperation = (typeof SHARING_OPERATIONS)[number];
@@ -32,6 +34,7 @@ export const OPERATION_KEYS: Readonly<Record<SharingOperation, readonly string[]
 	"sharing.permissions": Object.freeze(["resource"]),
 	"sharing.describeInheritedAccess": Object.freeze(["resource"]),
 	"sharing.describeAccess": Object.freeze(["resource"]),
+	"sharing.describeAccessDetails": Object.freeze(["resource"]),
 	"sharing.listAccessible": Object.freeze(["type", "action", "limit", "cursor"]),
 	"sharing.auditHistory": Object.freeze(["resource", "limit", "cursor"]),
 	"sharing.execute": Object.freeze(["command"]),

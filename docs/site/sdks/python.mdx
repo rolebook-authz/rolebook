@@ -56,8 +56,10 @@ if not decision["allowed"]:
 # Perform the protected operation.
 ```
 
-`permissions`, `describe_access`, `list_accessible`, `audit_history`, and `explain` follow the same
-pattern. Mutations go through `execute` or the helpers (`grant_role`, `change_role`, `revoke_member`,
+`permissions`, `describe_access`, `describe_access_details`, `list_accessible`, `audit_history`, and
+`explain` follow the same pattern. `describe_access_details` returns the direct description and the
+inherited rows in one answer, with `roleUnavailable` possible on direct members and pending
+invitations. Mutations go through `execute` or the helpers (`grant_role`, `change_role`, `revoke_member`,
 `transfer_ownership`, `issue_invitation`, `accept_invitation`, `revoke_invitation`), each with a
 keyword-only `idempotency_key` you save once per user intent:
 

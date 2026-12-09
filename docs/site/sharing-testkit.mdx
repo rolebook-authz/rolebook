@@ -86,6 +86,16 @@ contain, on the database and executor you used. It does not qualify a different 
 or identity source, and a suite that was skipped or run against a substitute database shows nothing about
 the real one.
 
+## Preview contract
+
+`sharingPreviewContract(factory)` checks
+[`previewCommand()`](/docs/sharing/api-setup#sharingcommandpreviewresult) against stored state, over
+the adapter contract's factory. Each case previews a fresh command on one seeded resource and executes
+the same command on an identically seeded twin, requiring the same answer and an untouched preview
+resource: the described access, sharing revision, and audit history unchanged. It is a separate suite,
+so `sharingAdapterContract` keeps its cases, positions, and count. Register its cases with your test
+runner the same way.
+
 ## Policy contracts
 
 Three suites cover [versioned sharing](/docs/sharing/versioned): `policyVersionsContract` (13 cases) and
@@ -164,6 +174,22 @@ Nine cases in all. After the grant-source case:
 
 The adapter must implement `runConsistentPage`. The cases' identity adapters supply bracketed evidence, so
 the fixture configures no identity of its own.
+
+### `sharingPreviewContract`
+
+```ts api="@rolebook/sharing-testkit"
+function sharingPreviewContract(factory: SharingAdapterContractFactory): readonly SharingAdapterContractCase[];
+```
+
+The four `previewCommand()` stored-state cases, over the adapter contract's factory, in a stable
+order: member transitions judged exactly as execution decides them (a live member, a missing member,
+an expired row, and the owner), an expired member's retained, cleared and extended expiry, a transfer
+to the current owner as an identical `NO_ACCESS_CHANGE` no-op, and invitation revocation (pending,
+missing, consumed, already revoked, and expired but still pending) with a mismatched
+`expectedSharingRevision` (`SHARING_REVISION_CHANGED`) and `acceptInvitation` staying
+`INVALID_COMMAND`. Each case previews on one seeded resource and executes the same command on an
+identically seeded twin. A separate suite, so `sharingAdapterContract` keeps its cases and count; the
+fixture's sharing instance must offer `previewCommand()`.
 
 ### `SharingListAccessScopeFactory`
 

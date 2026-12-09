@@ -51,6 +51,11 @@ export interface SqliteAdapterContext {
 	readonly groupSubjectTypes: ReadonlySet<string>;
 	/** Log an operator configuration message at most once per adapter. */
 	readonly warnOnce: (message: string) => void;
+	/**
+	 * Log the missing verified-email invitation fence diagnostic at most once per adapter, on
+	 * its own latch: it neither suppresses nor is suppressed by `warnOnce`.
+	 */
+	readonly warnEmailInvitationOnce: (message: string) => void;
 	readonly descriptor: SqliteResourceDescriptor;
 	readonly sql: ParameterizedSqliteExecutor;
 	readonly resourceTable: string;
@@ -208,10 +213,21 @@ export function createAdapterContext(
 		warned = true;
 		console.warn(message);
 	};
+	let warnedEmailInvitation = false;
+	const warnEmailInvitationOnce = (message: string) => {
+		if (warnedEmailInvitation) return;
+		warnedEmailInvitation = true;
+		try {
+			console.warn(message);
+		} catch {
+			// A diagnostic must not turn a committed invitation into a failed command.
+		}
+	};
 	return Object.freeze({
 		options,
 		groupSubjectTypes,
 		warnOnce,
+		warnEmailInvitationOnce,
 		descriptor,
 		sql,
 		resourceTable,

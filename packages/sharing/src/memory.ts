@@ -14,6 +14,7 @@ import { membershipEnd } from "./delegation.js";
 import { validEpochMs } from "./epoch.js";
 import { AccessListingUnavailableError, InvalidCursorError } from "./errors.js";
 import { captureRepresentable } from "./fingerprint.js";
+import { GOVERNANCE_FOUNDATION_COMMAND_KINDS } from "./governance-foundation-types.js";
 import { inheritedInvitationOptIn } from "./governance-invitations.js";
 import {
 	refuseGovernedDirectMutation,
@@ -49,6 +50,8 @@ import type {
 	SharingAdapter,
 	SharingAuditEvent,
 	SharingClock,
+	SharingCommandPreviewFacts,
+	SharingCommandPreviewFactsInput,
 	SharingInvitation,
 	SharingMembership,
 	SharingOwnership,
@@ -1348,6 +1351,56 @@ export function createMemorySharingAdapter(
 			return Object.freeze(
 				roles.map((role) => Object.freeze({ role, ...(counts.get(role) as object) })),
 			) as readonly RoleUsageCount[];
+		},
+
+		// One synchronous read of the stored row (expired rows included) after the clock reading,
+		// so a reentrant clock callback cannot split the evidence. Writes nothing. A governed
+		// command has no flat preview route and answers `undefined`.
+		async readCommandPreviewFacts(
+			input: SharingCommandPreviewFactsInput,
+		): Promise<SharingCommandPreviewFacts | null | undefined> {
+			if (
+				options.governanceGate &&
+				(GOVERNANCE_FOUNDATION_COMMAND_KINDS as readonly string[]).includes(input.mutationKind)
+			)
+				return undefined;
+			const now = clockNow(clock);
+			const proposedEnd =
+				input.proposedExpiresAt === undefined
+					? undefined
+					: membershipEnd({ expiresAt: input.proposedExpiresAt });
+			if (proposedEnd !== undefined && !Number.isFinite(proposedEnd)) return undefined;
+			const state = states.get(stateKey(input.tenantId, input.resourceId));
+			if (!state) return null;
+			const stored = input.subject ? state.memberships.get(subjectKey(input.subject)) : undefined;
+			const invitation = input.invitationId ? state.invitations.get(input.invitationId) : undefined;
+			return Object.freeze({
+				resourceVersion: state.resourceVersion,
+				sharingRevision: state.sharingRevision,
+				incarnationId: state.incarnationId,
+				...(input.subject
+					? {
+							membership: Object.freeze({
+								stored: stored ? cloneMembership(stored) : null,
+								live: stored ? membershipLive(stored, now) : false,
+							}),
+						}
+					: {}),
+				...(input.invitationId
+					? {
+							invitation: Object.freeze({
+								status: !invitation
+									? ("missing" as const)
+									: invitation.consumedAt
+										? ("consumed" as const)
+										: invitation.revokedAt
+											? ("revoked" as const)
+											: ("pending" as const),
+							}),
+						}
+					: {}),
+				...(proposedEnd === undefined ? {} : { proposedExpiryLive: proposedEnd > now }),
+			});
 		},
 
 		async applyMutation(input: ApplyMutationRequest): Promise<ApplyMutationResult> {
