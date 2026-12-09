@@ -55,7 +55,8 @@ when memberships change.
 
 If your app already uses Better Auth, [`@rolebook/better-auth`](/docs/better-auth) wires up the
 Sharing server endpoints, client, and React bindings as a single plugin on Better Auth's built-in
-Kysely database. Its [`/core` entry](/docs/better-auth#core-binding-without-sharing) binds a Better
+Kysely database, or on [Drizzle over PostgreSQL](/docs/better-auth#set-up-on-postgresql-with-drizzle)
+through its `/drizzle` entry. Its [`/core` entry](/docs/better-auth#core-binding-without-sharing) binds a Better
 Auth session to the embedded engine alone, without Sharing, and does not depend on Better Auth's
 database adapter: it is tested with the built-in Kysely database, Drizzle and Prisma.
 

@@ -1,0 +1,5 @@
+---
+"@rolebook/better-auth": minor
+---
+
+Add Sharing on Better Auth's Drizzle adapter over PostgreSQL. The new `@rolebook/better-auth/drizzle` entry exports `createDrizzlePostgresAuthBinding({ db, schema, usePlural?, models? })`, which builds Better Auth's Drizzle adapter and returns a branded binding; pass `binding.database` to `betterAuth()` and `{ dialect: "postgres", pool, authBinding: binding }` as the kit's storage. When the kit is built and again before migrations apply, it proves that the pool and the Drizzle `db` reach the same PostgreSQL database (`DATABASE_MISMATCH`) and checks the mapped `user` and `member` tables, columns, keys and pool-role privileges against the catalog (new configuration code `IDENTITY_SCHEMA_MISMATCH`). `rolebook(kit)` accepts only the binding's adapter and matching Better Auth model names. Drizzle over SQLite or MySQL, `withReplicas()`, an app-built `drizzleAdapter()`, Prisma and other adapters stay refused for Sharing (`ADAPTER_UNSUPPORTED`); teams with the binding are `INVALID_OPTIONS`. `drizzle-orm` `^0.45.2` is a new optional peer used only by the `/drizzle` entry.

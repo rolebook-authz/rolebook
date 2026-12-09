@@ -155,6 +155,7 @@ export const ENTRY_POINTS: readonly {
 	{ module: "@rolebook/better-auth/core", page: "better-auth.mdx" },
 	{ module: "@rolebook/better-auth/postgres", page: "better-auth.mdx" },
 	{ module: "@rolebook/better-auth/sqlite", page: "better-auth.mdx" },
+	{ module: "@rolebook/better-auth/drizzle", page: "better-auth.mdx" },
 	{ module: "@rolebook/better-auth/client", page: "better-auth.mdx" },
 	{ module: "@rolebook/better-auth/react", page: "better-auth.mdx" },
 	{ module: "@rolebook/connector", page: "connect-to-rolebook-console.mdx" },

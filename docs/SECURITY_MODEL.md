@@ -471,6 +471,26 @@ transaction and takes no locks, so it can only re-check rather than hold, and on
 eligible. It is a fixture for the contract kit, not a production adapter. The reusable contract in
 `@rolebook/sharing-testkit` asserts that an adapter acts on the field.
 
+`@rolebook/better-auth` relies on that fence for Better Auth's `member` and `user` rows, so its
+Sharing kit must reach the database Better Auth writes to. On Better Auth's built-in Kysely database
+the kit and Better Auth share one `pg` pool. On Drizzle over PostgreSQL
+(`@rolebook/better-auth/drizzle`) they do not: Better Auth writes through the application's Drizzle
+`db`, Rolebook through its own `pg` pool, and neither shares a transaction with the other. The kit
+accepts only a binding `createDrizzlePostgresAuthBinding()` registered (a private `WeakMap`, so a
+copy or a hand-made object is refused) and, when it is built and again before migration DDL, proves
+rather than assumes the shared database: the same database name, OID and server start time through
+the pool, `db` and a `db` transaction, no standby, and an advisory lock on a random key taken through
+each side observed as held by the other side's backend. It then checks that the `user` and `member`
+tables the Drizzle schema names exist with accepted column types and an `id` key, that `db` resolves
+the same relations, and that the pool role can read them and take the fence's row locks and member
+removal's table lock (`IDENTITY_SCHEMA_MISMATCH`). `rolebook(kit)` accepts only the binding's own
+adapter object and Better Auth model names that match the binding's. These checks are point-in-time:
+the application must keep `db` and the pool pointed at the same primary for the life of the process
+(no replica routing, no connection-string changes), keep the pool role's privileges, and keep
+Rolebook's tables out of its Drizzle migrations. Drizzle over SQLite or MySQL, replica-routing
+handles, an application-built `drizzleAdapter()`, Prisma and other adapters are refused for Sharing
+(`ADAPTER_UNSUPPORTED`), as are Better Auth teams on the Drizzle binding (`INVALID_OPTIONS`).
+
 Access-change webhooks (`@rolebook/server/webhooks`) treat the endpoint URL as operator
 configuration. The sender requires `https:` (or loopback `http:`), refuses credentials and
 fragments, and never follows redirects, but it does not block private, link-local or loopback
