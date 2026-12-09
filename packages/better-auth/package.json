@@ -67,8 +67,8 @@
 		"react": ">=18.3.0 <20",
 		"@rolebook/core": "^1.0.0",
 		"drizzle-orm": "^0.45.2",
-		"@prisma/client": "^7.10.1",
-		"@prisma/adapter-pg": "^7.10.1"
+		"@prisma/client": "~7.10.1",
+		"@prisma/adapter-pg": "~7.10.1"
 	},
 	"peerDependenciesMeta": {
 		"@rolebook/client": {

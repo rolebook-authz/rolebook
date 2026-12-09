@@ -4,25 +4,16 @@
  * accepts only a binding of its own ORM, builds `createPgExecutor(pool)` and hands the PostgreSQL
  * kit construction (with the startup proofs) to `buildBetterAuthSharing()`.
  */
-import { RolebookConfigurationError } from "./errors.js";
+import { refuse } from "./errors.js";
 import {
 	type BetterAuthSharingResources,
 	buildBetterAuthSharing,
 	type CreateBetterAuthSharingOptions,
 	type PostgresStorage,
 } from "./factory.js";
-import {
-	type OrmLabels,
-	ormBindingInternals,
-	PRISMA_LABELS,
-	DRIZZLE_LABELS,
-} from "./orm-binding.js";
+import { type OrmLabels, ormBindingInternals } from "./orm-binding.js";
 import type { PostgresBetterAuthSharingKit } from "./postgres.js";
 import type { PostgresSqlExecutor } from "./storage-types.js";
-
-function refuse(code: "ADAPTER_UNSUPPORTED" | "INVALID_OPTIONS", message: string): never {
-	throw new RolebookConfigurationError(code, message);
-}
 
 export async function createOrmBetterAuthSharing<
 	const TResources extends BetterAuthSharingResources,
@@ -43,9 +34,8 @@ export async function createOrmBetterAuthSharing<
 		readonly dialect?: unknown;
 	};
 	const found = ormBindingInternals(authBinding);
-	if (found === undefined || found.kind !== labels.kind) {
-		const other =
-			found === undefined ? undefined : found.kind === "prisma" ? PRISMA_LABELS : DRIZZLE_LABELS;
+	if (found === undefined || found.labels.kind !== labels.kind) {
+		const other = found?.labels;
 		refuse(
 			"ADAPTER_UNSUPPORTED",
 			other === undefined
@@ -75,6 +65,7 @@ export async function createOrmBetterAuthSharing<
 		);
 	if (loose.teams !== undefined)
 		refuse("INVALID_OPTIONS", `teams are not supported with a ${labels.orm} auth binding`);
+	await internals.admit?.();
 	const pgExecutor = (await import("@rolebook/sharing-postgres")).createPgExecutor(
 		pool as never,
 	) as unknown as PostgresSqlExecutor;

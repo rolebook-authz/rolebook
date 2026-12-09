@@ -100,7 +100,16 @@ describe("versioned kit before apply()", () => {
 		const auth = authWith(plugin, SESSION);
 		// The migration plan, with the policy-store steps, is available from the pending kit.
 		const plan = getRolebookMigrations(auth);
-		expect(plan).toBe(kit.migrations);
+		expect(plan.steps).toBe(kit.migrations.steps);
+		expect(plan.compile()).toBe(kit.migrations.compile());
+		// apply() awaits Better Auth's initialization first: a rejected one, or none, runs no SQL.
+		const refused = new RolebookConfigurationError("IDENTITY_SCHEMA_MISMATCH", "init refused");
+		const failing = Promise.reject(refused);
+		failing.catch(() => {});
+		expect(await rejection(getRolebookMigrations({ ...auth, $context: failing }).apply())).toBe(
+			refused,
+		);
+		expect(await rejection(plan.apply())).toBeInstanceOf(TypeError);
 		expect(plan.compile()).toContain("unit_pol_policy_version");
 		expect(plan.compile()).toContain("unit_rolebook_member");
 		// Sharing, core and the policy label refuse with the typed, exact pending error.

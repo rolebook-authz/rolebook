@@ -9,12 +9,12 @@
  * Tables are created by Better Auth's own migration through its built-in Kysely database, then the
  * application's ORM reads and writes them; `drizzle-kit` and `prisma migrate` are not exercised.
  * Every cell runs with Better Auth's cookie cache on, so a stale cookie is a real stale read that
- * the binding has to refuse. On PostgreSQL each cell owns one fresh schema, dropped at teardown. The Prisma client is generated (`bun run test:prisma:generate`) by the Prisma
- * cell's setup, so it only runs when that cell does.
+ * the binding has to refuse. On PostgreSQL each cell owns one fresh schema, dropped at teardown.
+ * The Prisma client is generated per test process (`prismaClient()` in tests/prisma.ts) by the
+ * Prisma cell's setup, so it only runs when that cell does.
  */
 import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { join } from "node:path";
 import {
 	type AuthorizationDecision,
 	createAuthorizer,
@@ -41,6 +41,7 @@ import {
 } from "./harness.js";
 import { pgSchema, sqliteSchema } from "./orm/drizzle-schema.js";
 import { POSTGRES_URL } from "./pg.js";
+import { prismaClient } from "./prisma.js";
 
 const policy = definePolicy({
 	version: "core-adapters",
@@ -220,26 +221,16 @@ async function drizzleNodePostgres(): Promise<Cell> {
 	}
 }
 
-const PACKAGE_ROOT = join(import.meta.dir, "..");
-
 interface GeneratedPrismaClient {
 	$disconnect(): Promise<void>;
 }
 
 async function prismaPostgres(): Promise<Cell> {
-	// The generated client is not committed: generate it from tests/orm/prisma/schema.prisma.
-	const generated = Bun.spawnSync(["bun", "run", "test:prisma:generate"], {
-		cwd: PACKAGE_ROOT,
-		stdout: "pipe",
-		stderr: "pipe",
-	});
-	if (generated.exitCode !== 0)
-		throw new Error(`prisma generate failed:\n${generated.stdout}\n${generated.stderr}`);
-	// A computed specifier keeps the generated client out of the static type check.
-	const clientModule = join(PACKAGE_ROOT, "tests/orm/prisma/generated/client.ts");
-	const { PrismaClient } = (await import(clientModule)) as {
-		PrismaClient: new (options: { adapter: unknown }) => GeneratedPrismaClient;
-	};
+	// The generated client is not committed: this process generates its own from
+	// tests/orm/prisma/schema.prisma.
+	const PrismaClient = (await prismaClient()) as unknown as new (options: {
+		adapter: unknown;
+	}) => GeneratedPrismaClient;
 	const { PrismaPg } = await import("@prisma/adapter-pg");
 	const postgres = await postgresSchema();
 	try {

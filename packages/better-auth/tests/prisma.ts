@@ -1,10 +1,11 @@
 /**
  * Generated Prisma clients for the PostgreSQL suites. Nothing generated is committed:
  *
- * - `prismaClient()` runs `bun run test:prisma:generate` once per test process and loads the client
- *   generated from `tests/orm/prisma/schema.prisma` into `tests/orm/prisma/generated/` (Better
- *   Auth's own model, field and table names; no `@@schema`, so `PrismaPg`'s `schema` option places
- *   it).
+ * - `prismaClient()` generates the models of `tests/orm/prisma/schema.prisma` once per test process
+ *   into that process's own directory under `tests/orm/prisma/variants/` (Better Auth's own model,
+ *   field and table names; no `@@schema`, so `PrismaPg`'s `schema` option places it). Directories
+ *   are named after the generating process; those of finished processes are removed by the next
+ *   run.
  * - `prismaVariant(schema)` generates a client from the given Prisma schema text (models only; the
  *   generator and datasource blocks are added) into its own directory under
  *   `tests/orm/prisma/variants/`, loads it, and removes the directory at `drop()`. A variant can name
@@ -13,7 +14,7 @@
  *
  * Both directories are ignored by git and excluded from the test type check.
  */
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PrismaPg } from "@prisma/adapter-pg";
 
@@ -34,6 +35,52 @@ export interface PrismaClientLike {
 export { PrismaPg };
 
 let base: Promise<PrismaClientClass> | undefined;
+let swept = false;
+
+/**
+ * Remove the variant directories of test processes that are gone (a process cannot always remove its
+ * own: `bun test` may exit without running exit handlers). Each directory is named
+ * `<pid>-<random>` after the process that generated it, so a live process's directories are kept.
+ */
+function sweep(): void {
+	if (swept) return;
+	swept = true;
+	let entries: string[];
+	try {
+		entries = readdirSync(VARIANTS);
+	} catch {
+		return;
+	}
+	for (const entry of entries) {
+		const owner = /^(\d+)-[0-9a-f]{12}$/.exec(entry)?.[1];
+		if (owner === undefined || Number(owner) === process.pid) continue;
+		try {
+			process.kill(Number(owner), 0);
+		} catch (error) {
+			if ((error as { code?: unknown }).code === "ESRCH")
+				rmSync(join(VARIANTS, entry), { recursive: true, force: true });
+		}
+	}
+}
+
+/**
+ * Run the Prisma CLI of this package in `cwd` and return its standard output; throws when it exits
+ * with a code `allowed` does not list.
+ */
+export function prismaCli(
+	args: readonly string[],
+	cwd: string,
+	allowed: readonly number[] = [0],
+): { readonly code: number; readonly stdout: string } {
+	const run = Bun.spawnSync(
+		[process.execPath, join(PACKAGE_ROOT, "node_modules/prisma/build/index.js"), ...args],
+		{ cwd, stdout: "pipe", stderr: "pipe" },
+	);
+	const code = run.exitCode ?? -1;
+	if (!allowed.includes(code))
+		throw new Error(`prisma ${args.join(" ")} exited with ${code}:\n${run.stdout}\n${run.stderr}`);
+	return { code, stdout: run.stdout.toString() };
+}
 
 function generate(args: string[]): void {
 	const generated = Bun.spawnSync(
@@ -48,19 +95,19 @@ function generate(args: string[]): void {
 		throw new Error(`prisma generate failed:\n${generated.stdout}\n${generated.stderr}`);
 }
 
-/** The client generated from `tests/orm/prisma/schema.prisma` (generated once per process). */
+/**
+ * The client of `tests/orm/prisma/schema.prisma`'s models, generated once per test process into
+ * that process's own variant directory (two test processes never write the same files), and removed
+ * when the process exits.
+ */
 export function prismaClient(): Promise<PrismaClientClass> {
 	base ??= (async () => {
-		const generated = Bun.spawnSync(["bun", "run", "test:prisma:generate"], {
-			cwd: PACKAGE_ROOT,
-			stdout: "pipe",
-			stderr: "pipe",
-		});
-		if (generated.exitCode !== 0)
-			throw new Error(`prisma generate failed:\n${generated.stdout}\n${generated.stderr}`);
-		// A computed specifier keeps the generated client out of the static type check.
-		const module = join(PACKAGE_ROOT, "tests/orm/prisma/generated/client.ts");
-		return ((await import(module)) as { PrismaClient: PrismaClientClass }).PrismaClient;
+		const schema = readFileSync(join(PACKAGE_ROOT, "tests/orm/prisma/schema.prisma"), "utf8");
+		// The models only: prismaVariant adds its own generator and datasource blocks.
+		const models = schema.slice(schema.search(/^model /m));
+		const generated = await prismaVariant(models);
+		process.once("exit", generated.drop);
+		return generated.PrismaClient;
 	})();
 	return base;
 }
@@ -72,8 +119,9 @@ export function prismaClient(): Promise<PrismaClientClass> {
 export async function prismaVariant(
 	models: string,
 	options: { readonly schemas?: readonly string[]; readonly provider?: string } = {},
-): Promise<{ readonly PrismaClient: PrismaClientClass; drop(): void }> {
-	const id = crypto.randomUUID().replaceAll("-", "").slice(0, 12);
+): Promise<{ readonly PrismaClient: PrismaClientClass; readonly directory: string; drop(): void }> {
+	sweep();
+	const id = `${process.pid}-${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
 	const directory = join(VARIANTS, id);
 	mkdirSync(directory, { recursive: true });
 	try {
@@ -89,7 +137,11 @@ export async function prismaVariant(
 		generate(["--schema", join(directory, "schema.prisma")]);
 		const module = join(directory, "client/client.ts");
 		const { PrismaClient } = (await import(module)) as { PrismaClient: PrismaClientClass };
-		return { PrismaClient, drop: () => rmSync(directory, { recursive: true, force: true }) };
+		return {
+			PrismaClient,
+			directory,
+			drop: () => rmSync(directory, { recursive: true, force: true }),
+		};
 	} catch (error) {
 		rmSync(directory, { recursive: true, force: true });
 		throw error;

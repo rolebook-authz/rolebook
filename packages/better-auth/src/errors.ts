@@ -35,6 +35,11 @@ export class RolebookConfigurationError extends SharingConfigurationError<Rolebo
 	}
 }
 
+/** Internal: throw a `RolebookConfigurationError`. */
+export function refuse(code: RolebookConfigurationCode, message: string): never {
+	throw new RolebookConfigurationError(code, message);
+}
+
 /**
  * Thrown by `getRolebook(auth).forRequest()` when the request has no authenticated Better Auth
  * session, or the session has no active organization.

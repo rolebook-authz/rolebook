@@ -34,7 +34,7 @@ import {
 	type DrizzleRelation,
 	registerDrizzleBinding,
 } from "./drizzle-binding.js";
-import { RolebookConfigurationError } from "./errors.js";
+import { refuse } from "./errors.js";
 import type {
 	BetterAuthSharingResources,
 	CreateBetterAuthSharingOptions,
@@ -81,12 +81,8 @@ export interface CreateDrizzlePostgresAuthBindingOptions {
 	};
 }
 
-function refuse(code: "ADAPTER_UNSUPPORTED" | "INVALID_OPTIONS", message: string): never {
-	throw new RolebookConfigurationError(code, message);
-}
-
 function mismatch(message: string): never {
-	throw new RolebookConfigurationError("IDENTITY_SCHEMA_MISMATCH", message);
+	refuse("IDENTITY_SCHEMA_MISMATCH", message);
 }
 
 /** `text` with `$1`, `$2`, ... placeholders as one Drizzle SQL value with bound parameters. */
@@ -483,7 +479,7 @@ export function createDrizzlePostgresAuthBinding(
 	const memberRename = renameOf(models.member, "member");
 	const user = mapModel(schema, casing, "user", USER_FIELDS, userRename, usePlural);
 	const member = mapModel(schema, casing, "member", MEMBER_FIELDS, memberRename, usePlural);
-	// With Better Auth's `experimental.joins` its adapter reads through `db.query`, which is keyed by
+	// With Better Auth's `advanced.database.joins` its adapter reads through `db.query`, which is keyed by
 	// the schema given to `drizzle()`: it tries the model name, then the plural key. Each of those
 	// keys present there must hold the very table this binding maps.
 	const fullSchema = (db as { readonly _?: { readonly fullSchema?: unknown } })._?.fullSchema;
@@ -543,7 +539,6 @@ export function createDrizzlePostgresAuthBinding(
 	registerDrizzleBinding(
 		binding,
 		Object.freeze({
-			kind: "drizzle" as const,
 			labels: DRIZZLE_LABELS,
 			database,
 			probe: probeOf(db as PgDatabase<never, never>),

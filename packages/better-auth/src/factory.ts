@@ -33,7 +33,7 @@ import { kitClosedError, migrationsPendingError, RolebookConfigurationError } fr
 import { createKitIdentity, type KitPageResolver } from "./identity.js";
 import { type KitTeams, loadKitTeams } from "./optional-teams.js";
 import { type OrmBindingInternals, ormBindingInternals } from "./orm-binding.js";
-import { assertNoRelationCollision, proveSameDatabase, verifyIdentitySchema } from "./orm-proof.js";
+import { assertNoRelationCollision, migrationRelations, proveOrmStartup } from "./orm-proof.js";
 import {
 	createMemberPageEligibility,
 	createPostgresTeamPageEligibility,
@@ -152,6 +152,11 @@ export interface CreateBetterAuthSharingOptions<
 export interface RolebookMigrationStep {
 	readonly name: string;
 	readonly sql: string;
+	/**
+	 * PostgreSQL: the relations a step whose work runs in code (governance) creates by name,
+	 * schema-qualified, since its `sql` is only a comment.
+	 */
+	readonly relations?: readonly { readonly schema: string; readonly name: string }[];
 }
 
 export interface RolebookRollbackStep extends RolebookMigrationStep {
@@ -399,7 +404,7 @@ export async function createBetterAuthSharing<const TResources extends BetterAut
 	)
 		invalid(
 			ormBindingInternals((options.storage as { readonly authBinding?: unknown }).authBinding)
-				?.kind === "prisma"
+				?.labels.kind === "prisma"
 				? "a Prisma auth binding goes to createPrismaBetterAuthSharing() from @rolebook/better-auth/prisma"
 				: "a Drizzle auth binding goes to createDrizzleBetterAuthSharing() from @rolebook/better-auth/drizzle",
 		);
@@ -564,14 +569,7 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 				);
 	// ORM binding: prove the shared database and the identity schema now, and again before any DDL.
 	const built: Built =
-		orm === undefined
-			? constructed
-			: await guardOrm(
-					constructed,
-					orm,
-					ormArm?.pool as object,
-					executor as unknown as QueryExecutor,
-				);
+		orm === undefined ? constructed : await guardOrm(constructed, orm, ormArm?.pool as object);
 	const resources: Record<string, SharingResourceConfiguration> = {};
 	for (const type of resourceTypes) {
 		const configuration = options.definition.resources[type] as BetterAuthSharingResource;
@@ -756,19 +754,12 @@ interface Built {
  * An ORM arm's guarantees around a built PostgreSQL kit: no relation the Rolebook migrations create
  * is named like a relation of the ORM's schema, the same-database proof and the identity-schema
  * checks now, and both again immediately before `migrations.apply()` runs any DDL, on the same
- * captured pool and executor the DDL then runs through. Nothing here writes.
+ * captured pool the DDL then runs through, all within one startup budget. Nothing here writes.
  */
-async function guardOrm(
-	built: Built,
-	orm: OrmBindingInternals,
-	pool: object,
-	executor: QueryExecutor,
-): Promise<Built> {
-	assertNoRelationCollision(built.migrations.steps, orm);
-	const prove = async (): Promise<void> => {
-		await proveSameDatabase(pool as never, orm);
-		await verifyIdentitySchema((sql, values) => executor.query(sql, values as never), orm);
-	};
+async function guardOrm(built: Built, orm: OrmBindingInternals, pool: object): Promise<Built> {
+	assertNoRelationCollision(migrationRelations(built.migrations.steps), orm);
+	// One startup budget for the same-database proof and every catalog and model check.
+	const prove = (): Promise<void> => proveOrmStartup(pool as never, orm);
 	await prove();
 	const apply = built.migrations.apply;
 	return {
@@ -803,7 +794,13 @@ function plan(
 	rollback: (dropAudit: boolean) => readonly RolebookRollbackStep[],
 ): RolebookMigrationPlan {
 	const frozen = Object.freeze(
-		steps.map((step) => Object.freeze({ name: step.name, sql: step.sql })),
+		steps.map((step) =>
+			Object.freeze({
+				name: step.name,
+				sql: step.sql,
+				...(step.relations === undefined ? {} : { relations: step.relations }),
+			}),
+		),
 	);
 	return Object.freeze({
 		dialect,

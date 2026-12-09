@@ -79,7 +79,10 @@ async function sessionContext(
 ): Promise<{ readonly actor: string; readonly tenant: string | undefined } | undefined> {
 	const result = (await getAuthoritativeSessionFromCtx(ctx)) as
 		| {
-				readonly session?: { readonly activeOrganizationId?: unknown } | null;
+				readonly session?: {
+					readonly userId?: unknown;
+					readonly activeOrganizationId?: unknown;
+				} | null;
 				readonly user?: { readonly id?: unknown } | null;
 		  }
 		| null
@@ -87,6 +90,9 @@ async function sessionContext(
 	const userId = result?.user?.id;
 	if (result?.session == null || typeof userId !== "string" || !SCOPE_LABEL.test(userId))
 		return undefined;
+	// The user may come from a join (Better Auth's `advanced.database.joins`): it must be the very
+	// user the session row names, or the request is unauthenticated.
+	if (result.session.userId !== userId) return undefined;
 	const active = result.session.activeOrganizationId;
 	return {
 		actor: userId,
@@ -516,11 +522,15 @@ export function rolebook<TKit extends AnyBetterAuthSharingKit>(
 						"ADAPTER_UNSUPPORTED",
 						`Better Auth did not build the ${labels.orm} auth binding's adapter`,
 					);
-				// With native joins Better Auth's Drizzle adapter reads a session and its joined user
-				// through `db.query`, keyed by the schema given to `drizzle()`, but writes and deletes
-				// sessions through the binding's schema. The two can map the session model to different
-				// tables, so a session revoked in one table could still be read from the other: refused.
-				// Without native joins Better Auth joins by its own schema's fields, in separate queries.
+				// Better Auth's native joins are refused on both ORM arms. On Prisma, its adapter reads a
+				// joined user or member through a Prisma relation field picked by name; the generated
+				// client's data model does not record a relation's fields, referenced fields or
+				// cardinality, so Rolebook cannot prove that the relation is the one Better Auth's schema
+				// means. On Drizzle, its adapter reads a session and its joined user through `db.query`,
+				// keyed by the schema given to `drizzle()`, but writes and deletes sessions through the
+				// binding's schema; the two can map the session model to different tables, so a session
+				// revoked in one table could still be read from the other. Without native joins Better
+				// Auth joins by its own schema's fields, in separate queries. Any truthy value is refused.
 				if (
 					(
 						ctx.options as {
@@ -530,7 +540,9 @@ export function rolebook<TKit extends AnyBetterAuthSharingKit>(
 				)
 					throw new RolebookConfigurationError(
 						"ADAPTER_UNSUPPORTED",
-						"advanced.database.joins is not supported with the Drizzle auth binding: Better Auth's native joins read sessions through the schema given to drizzle(), which Rolebook cannot prove is the binding's schema for every model; leave it unset",
+						labels.kind === "prisma"
+							? "advanced.database.joins is not supported with the Prisma auth binding: Rolebook cannot verify which Prisma relation Better Auth's native joins follow; leave it unset"
+							: "advanced.database.joins is not supported with the Drizzle auth binding: Better Auth's native joins read sessions through the schema given to drizzle(), which Rolebook cannot prove is the binding's schema for every model; leave it unset",
 					);
 			}
 			if (!(ctx.options.plugins ?? []).some((plugin) => plugin.id === "organization"))

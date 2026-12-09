@@ -116,134 +116,141 @@ export async function pgSetup(options: PgSetupOptions = {}) {
 	const schema = `rb17_${id}`;
 	const prefix = `rb17p_${id}`;
 	const admin = new pg.Pool({ connectionString: POSTGRES_URL, max: 2 });
-	await admin.query(`CREATE SCHEMA "${schema}"`);
 	const pool = new pg.Pool({
 		connectionString: POSTGRES_URL,
 		max: options.poolMax ?? 12,
 		options: `-c search_path=${schema}`,
 	});
-	const drizzleArm = options.arm === "drizzle";
-	const prismaArm = options.arm === "prisma";
 	let dbPool: pg.Pool | undefined;
 	let prisma: PrismaClientLike | undefined;
-	let spy: Omit<ReturnType<typeof spyPool>, "pool">;
-	let database: unknown = pool;
-	let build: (
-		common: Omit<CreateBetterAuthSharingOptions<typeof resources>, "storage">,
-	) => Promise<BetterAuthSharingKit<typeof resources>>;
-	const policyStore =
-		options.policyStore === undefined
-			? {}
-			: { policyStore: { tablePrefix: `${prefix}_pol`, ...options.policyStore } };
-	if (drizzleArm) {
-		if (options.wrapExecutor !== undefined || options.teams)
-			throw new Error("the Drizzle arm takes no executor wrapper and no teams");
-		// The Drizzle arm checks Better Auth's tables at construction: they exist first.
-		await migrateBetterAuth(pool);
-		dbPool = new pg.Pool({
-			connectionString: POSTGRES_URL,
-			max: 6,
-			options: `-c search_path=${schema}`,
-		});
-		const binding = createDrizzlePostgresAuthBinding({
-			db: drizzle({ client: dbPool, schema: pgSchema }),
-			schema: pgSchema,
-		});
-		const recorded = spyPool(pool);
-		spy = recorded;
-		database = binding.database;
-		build = async (common) =>
-			(await createDrizzleBetterAuthSharing({
-				...(common as unknown as Omit<
-					CreateDrizzleBetterAuthSharingOptions<typeof resources>,
-					"storage"
-				>),
-				storage: { pool: recorded.pool, authBinding: binding, ...policyStore },
-			})) as unknown as BetterAuthSharingKit<typeof resources>;
-	} else if (prismaArm) {
-		if (options.wrapExecutor !== undefined || options.teams)
-			throw new Error("the Prisma arm takes no executor wrapper and no teams");
-		// The Prisma arm checks Better Auth's tables at construction: they exist first.
-		await migrateBetterAuth(pool);
-		dbPool = new pg.Pool({ connectionString: POSTGRES_URL, max: 6 });
-		const PrismaClient = await prismaClient();
-		prisma = new PrismaClient({ adapter: new PrismaPg(dbPool, { schema }) });
-		const binding = createPrismaPostgresAuthBinding({ prisma });
-		const recorded = spyPool(pool);
-		spy = recorded;
-		database = binding.database;
-		build = async (common) =>
-			(await createPrismaBetterAuthSharing({
-				...(common as unknown as Omit<
-					CreatePrismaBetterAuthSharingOptions<typeof resources>,
-					"storage"
-				>),
-				storage: { pool: recorded.pool, authBinding: binding, ...policyStore },
-			})) as unknown as BetterAuthSharingKit<typeof resources>;
-	} else {
-		const recorded = spyExecutor(createPgExecutor(pool));
-		spy = recorded;
-		const baseExecutor = options.checked ? createPgExecutor(pool) : recorded.executor;
-		const executor = options.wrapExecutor ? options.wrapExecutor(baseExecutor) : baseExecutor;
-		build = (common) =>
-			createBetterAuthSharing({
-				...common,
-				storage: { dialect: "postgres", pool, executor, ...policyStore },
+	const teardown = async () => {
+		await prisma?.$disconnect();
+		await pool.end();
+		await dbPool?.end();
+		try {
+			await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+		} finally {
+			await admin.end();
+		}
+	};
+	// Torn down on any failure before the set-up is returned (a failed generate, kit or migration).
+	try {
+		await admin.query(`CREATE SCHEMA "${schema}"`);
+		const drizzleArm = options.arm === "drizzle";
+		const prismaArm = options.arm === "prisma";
+		let spy: Omit<ReturnType<typeof spyPool>, "pool">;
+		let database: unknown = pool;
+		let build: (
+			common: Omit<CreateBetterAuthSharingOptions<typeof resources>, "storage">,
+		) => Promise<BetterAuthSharingKit<typeof resources>>;
+		const policyStore =
+			options.policyStore === undefined
+				? {}
+				: { policyStore: { tablePrefix: `${prefix}_pol`, ...options.policyStore } };
+		if (drizzleArm) {
+			if (options.wrapExecutor !== undefined || options.teams)
+				throw new Error("the Drizzle arm takes no executor wrapper and no teams");
+			// The Drizzle arm checks Better Auth's tables at construction: they exist first.
+			await migrateBetterAuth(pool);
+			dbPool = new pg.Pool({
+				connectionString: POSTGRES_URL,
+				max: 6,
+				options: `-c search_path=${schema}`,
 			});
-	}
-	const kit = await build({
-		definition: { policy, resources },
-		descriptors: { project: postgresDescriptor(schema, prefix) },
-		invitationTokens: createHmacInvitationTokens(INVITATION_KEY),
-		listingCursorKey: LISTING_KEY,
-		sharingOptions: { mutationBackoffMs: () => 0 },
-		...(options.teams ? { teams: { enabled: true } as const } : {}),
-		...options.kit,
-	});
-	const auth = createAuth(kit as BetterAuthSharingKit, database, {
-		...options.auth,
-		plugins: [organization(options.teams ? { teams: { enabled: true } } : {}), rolebook(kit)],
-	});
-	return {
-		schema,
-		prefix,
-		admin,
-		pool,
-		spy,
-		kit,
-		auth,
-		arm: options.arm ?? "kysely",
-		/** Better Auth's migration, the application's table, then (unless skipped) Rolebook's plan. */
-		async migrate(rolebookPlan = true) {
-			// The ORM arms' Better Auth tables were created before the kit (see above).
-			if (!drizzleArm && !prismaArm) await (await auth.$context).runMigrations();
-			await pool.query(
-				"CREATE TABLE project (workspace_id text NOT NULL, id text NOT NULL, version text NOT NULL, PRIMARY KEY (workspace_id, id))",
-			);
-			if (rolebookPlan) await kit.migrations.apply();
-		},
-		/** Tables, columns, constraints, indexes and triggers of this schema only. */
-		async fingerprint(): Promise<string> {
-			const { rows } = await admin.query(
-				`SELECT 'r:' || c.relname || ':' || c.relkind::text AS item FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1
+			const binding = createDrizzlePostgresAuthBinding({
+				db: drizzle({ client: dbPool, schema: pgSchema }),
+				schema: pgSchema,
+			});
+			const recorded = spyPool(pool);
+			spy = recorded;
+			database = binding.database;
+			build = async (common) =>
+				(await createDrizzleBetterAuthSharing({
+					...(common as unknown as Omit<
+						CreateDrizzleBetterAuthSharingOptions<typeof resources>,
+						"storage"
+					>),
+					storage: { pool: recorded.pool, authBinding: binding, ...policyStore },
+				})) as unknown as BetterAuthSharingKit<typeof resources>;
+		} else if (prismaArm) {
+			if (options.wrapExecutor !== undefined || options.teams)
+				throw new Error("the Prisma arm takes no executor wrapper and no teams");
+			// The Prisma arm checks Better Auth's tables at construction: they exist first.
+			await migrateBetterAuth(pool);
+			dbPool = new pg.Pool({ connectionString: POSTGRES_URL, max: 6 });
+			const PrismaClient = await prismaClient();
+			prisma = new PrismaClient({ adapter: new PrismaPg(dbPool, { schema }) });
+			const binding = createPrismaPostgresAuthBinding({ prisma });
+			const recorded = spyPool(pool);
+			spy = recorded;
+			database = binding.database;
+			build = async (common) =>
+				(await createPrismaBetterAuthSharing({
+					...(common as unknown as Omit<
+						CreatePrismaBetterAuthSharingOptions<typeof resources>,
+						"storage"
+					>),
+					storage: { pool: recorded.pool, authBinding: binding, ...policyStore },
+				})) as unknown as BetterAuthSharingKit<typeof resources>;
+		} else {
+			const recorded = spyExecutor(createPgExecutor(pool));
+			spy = recorded;
+			const baseExecutor = options.checked ? createPgExecutor(pool) : recorded.executor;
+			const executor = options.wrapExecutor ? options.wrapExecutor(baseExecutor) : baseExecutor;
+			build = (common) =>
+				createBetterAuthSharing({
+					...common,
+					storage: { dialect: "postgres", pool, executor, ...policyStore },
+				});
+		}
+		const kit = await build({
+			definition: { policy, resources },
+			descriptors: { project: postgresDescriptor(schema, prefix) },
+			invitationTokens: createHmacInvitationTokens(INVITATION_KEY),
+			listingCursorKey: LISTING_KEY,
+			sharingOptions: { mutationBackoffMs: () => 0 },
+			...(options.teams ? { teams: { enabled: true } as const } : {}),
+			...options.kit,
+		});
+		const auth = createAuth(kit as BetterAuthSharingKit, database, {
+			...options.auth,
+			plugins: [organization(options.teams ? { teams: { enabled: true } } : {}), rolebook(kit)],
+		});
+		return {
+			schema,
+			prefix,
+			admin,
+			pool,
+			spy,
+			kit,
+			auth,
+			arm: options.arm ?? "kysely",
+			/** Better Auth's migration, the application's table, then (unless skipped) Rolebook's plan. */
+			async migrate(rolebookPlan = true) {
+				// The ORM arms' Better Auth tables were created before the kit (see above).
+				if (!drizzleArm && !prismaArm) await (await auth.$context).runMigrations();
+				await pool.query(
+					"CREATE TABLE project (workspace_id text NOT NULL, id text NOT NULL, version text NOT NULL, PRIMARY KEY (workspace_id, id))",
+				);
+				if (rolebookPlan) await kit.migrations.apply();
+			},
+			/** Tables, columns, constraints, indexes and triggers of this schema only. */
+			async fingerprint(): Promise<string> {
+				const { rows } = await admin.query(
+					`SELECT 'r:' || c.relname || ':' || c.relkind::text AS item FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1
 UNION ALL SELECT 'c:' || conname || ':' || pg_get_constraintdef(co.oid) FROM pg_constraint co JOIN pg_namespace n ON n.oid = co.connamespace WHERE n.nspname = $1
 UNION ALL SELECT 't:' || tgname FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND NOT t.tgisinternal
 ORDER BY 1`,
-				[schema],
-			);
-			return rows.map((row) => row.item).join("\n");
-		},
-		async teardown() {
-			await prisma?.$disconnect();
-			await pool.end();
-			await dbPool?.end();
-			try {
-				await admin.query(`DROP SCHEMA "${schema}" CASCADE`);
-			} finally {
-				await admin.end();
-			}
-		},
-	};
+					[schema],
+				);
+				return rows.map((row) => row.item).join("\n");
+			},
+			teardown,
+		};
+	} catch (error) {
+		await teardown().catch(() => {});
+		throw error;
+	}
 }
 
 export type PgSetup = Awaited<ReturnType<typeof pgSetup>>;

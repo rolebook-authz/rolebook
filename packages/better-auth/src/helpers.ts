@@ -24,6 +24,8 @@ import { BETTER_AUTH_SUBJECT_TYPE } from "./plugin.js";
 /** The parts of a Better Auth instance the helpers read. */
 export interface RolebookAuthLike {
 	readonly options: { readonly plugins?: readonly unknown[] };
+	/** Better Auth's initialization; `getRolebookMigrations(auth).apply()` awaits it first. */
+	readonly $context?: PromiseLike<unknown>;
 	/**
 	 * Only the `rolebook()` plugin's server-only `rolebookSession` endpoint is called, looked up at
 	 * run time so an instance whose plugin list is loosely typed still fits. `getSession` is never
@@ -78,10 +80,43 @@ function kitOf(auth: RolebookAuthLike): AnyBetterAuthSharingKit {
 	return plugin.options.kit;
 }
 
-/** The explicit Rolebook migration plan of the kit registered on `auth`. */
+/**
+ * The explicit Rolebook migration plan of the kit registered on `auth`. Its `apply()` first awaits
+ * Better Auth's initialization (`auth.$context`), so `rolebook(kit)`'s init checks have passed
+ * before any DDL; a rejected initialization rejects `apply()` with the same error and nothing is
+ * created. Initialization reads no Rolebook table, so this works before Rolebook's tables exist.
+ */
 export function getRolebookMigrations(auth: RolebookAuthLike): RolebookMigrationPlan {
-	return kitOf(auth).migrations;
+	const migrations = kitOf(auth).migrations;
+	const context = (auth as { readonly $context?: unknown }).$context;
+	const run = async (): Promise<void> => {
+		if (
+			(typeof context !== "object" && typeof context !== "function") ||
+			context === null ||
+			typeof (context as PromiseLike<unknown>).then !== "function"
+		)
+			throw new TypeError(
+				"auth.$context is missing: pass the Better Auth instance rolebook(kit) is registered on",
+			);
+		await context;
+		await migrations.apply();
+	};
+	return Object.freeze({
+		...migrations,
+		// Concurrent applies of one kit's plan are one application, as with `kit.migrations.apply()`.
+		apply: (): Promise<void> => {
+			let pending = APPLYING.get(migrations);
+			if (pending === undefined) {
+				pending = run().finally(() => APPLYING.delete(migrations));
+				APPLYING.set(migrations, pending);
+			}
+			return pending;
+		},
+	});
 }
+
+/** The application of a kit's plan in progress through `getRolebookMigrations()`, per plan. */
+const APPLYING = new WeakMap<object, Promise<void>>();
 
 export interface RolebookRequestScope<
 	TResources extends SharingResourceConfigurations = SharingResourceConfigurations,

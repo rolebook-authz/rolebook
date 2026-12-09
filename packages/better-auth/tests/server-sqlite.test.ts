@@ -1148,4 +1148,40 @@ describe("getRolebook(auth).forRequest", () => {
 		// The helper's endpoint is server-only: it is not reachable over HTTP.
 		expect((await bob.json("/rolebook/session")).status).toBe(404);
 	});
+
+	test("a session whose joined user is not the user its row names is unauthenticated", async () => {
+		const w = await world();
+		const headers = new Headers({ cookie: w.bob.cookieHeader() });
+		expect((await getRolebook(w.auth).forRequest(headers)).actor).toBe(w.bobUser.id);
+		// A native join through another relation than session.userId (Better Auth's
+		// `advanced.database.joins`) would answer Bob's session with Alice's user row.
+		const internal = (await w.auth.$context).internalAdapter as {
+			findSession(token: string): Promise<{ session: unknown; user: { id: string } } | null>;
+		};
+		const findSession = internal.findSession.bind(internal);
+		const alice = (
+			await findSession(
+				decodeURIComponent(
+					(w.alice.cookies.get("better-auth.session_token") ?? "").split(".")[0] ?? "",
+				),
+			)
+		)?.user;
+		expect(alice?.id).toBe(w.aliceUser.id);
+		internal.findSession = async (token) => {
+			const found = await findSession(token);
+			return found === null ? null : { ...found, user: alice as { id: string } };
+		};
+		try {
+			expect(await rejection(getRolebook(w.auth).forRequest(headers))).toBeInstanceOf(
+				RolebookUnauthenticatedError,
+			);
+			const refused = await w.bob.sharing("sharing.authorize", {
+				resource: PROJECT,
+				action: "read",
+			});
+			expect(refused.status).toBe(401);
+		} finally {
+			internal.findSession = findSession;
+		}
+	});
 });

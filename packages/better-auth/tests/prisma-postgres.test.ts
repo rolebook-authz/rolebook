@@ -17,7 +17,9 @@
  * suite instead. Concurrency tests synchronize on a backend PostgreSQL reports as blocked
  * (`pg_blocking_pids()`) or on a pool's own wait queue, never on elapsed time.
  */
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { createHmacInvitationTokens } from "@rolebook/sharing";
 import { createPgExecutor } from "@rolebook/sharing-postgres";
 import { betterAuth } from "better-auth";
@@ -42,6 +44,7 @@ import {
 } from "../src/index.js";
 import { ormBindingInternals, type OrmProbeQuery } from "../src/orm-binding.js";
 import {
+	hasSqlState,
 	migrationRelations,
 	proveSameDatabase,
 	useProofTimeout,
@@ -51,6 +54,7 @@ import {
 	createPostgresBetterAuthSharing,
 	type PostgresBetterAuthSharingKit,
 } from "../src/postgres.js";
+import { supportedPrismaVersion } from "../src/prisma-version.js";
 import {
 	type CreatePrismaBetterAuthSharingOptions,
 	type CreatePrismaPostgresAuthBindingOptions,
@@ -81,11 +85,14 @@ import {
 	type PrismaClientClass,
 	type PrismaClientLike,
 	PrismaPg,
+	prismaCli,
 	prismaClient,
 	prismaVariant,
 } from "./prisma.js";
 
 const TIMEOUT = 60_000;
+// The refusals before I/O generate Prisma clients (about a second each, more under load).
+setDefaultTimeout(TIMEOUT);
 const PROJECT = { type: "project", id: "p1" } as const;
 const REQUIRED = /^(1|true|yes|on)$/i.test(process.env.ROLEBOOK_REQUIRE_POSTGRES?.trim() ?? "");
 const OFFLINE_URL = "postgres://nobody@127.0.0.1:9/none";
@@ -224,6 +231,17 @@ function otherAdapter(adapterName: string, provider = "postgres") {
 	};
 }
 
+/** The client without own property `key`, as a release of another layout would be. */
+function without(client: object, key: PropertyKey): object {
+	return new Proxy(client, {
+		get: (target, name, receiver) =>
+			name === key ? undefined : Reflect.get(target, name, receiver),
+		has: (target, name) => name !== key && Reflect.has(target, name),
+		getOwnPropertyDescriptor: (target, name) =>
+			name === key ? undefined : Reflect.getOwnPropertyDescriptor(target, name),
+	});
+}
+
 /** The client with some properties answered differently (a release that lacks them, say). */
 function masked(client: object, overrides: Readonly<Record<PropertyKey, unknown>>): object {
 	return new Proxy(client, {
@@ -296,10 +314,10 @@ describe("Prisma binding and kit: refusals before any I/O", () => {
 		}
 		// An empty extension list is the plain client: what the binding reads to tell them apart must
 		// be there, or the client is refused.
-		const opaque = masked(base, { _extensions: undefined });
+		const opaque = without(base, "_extensions");
 		expect(
 			(await refusal(() => createPrismaPostgresAuthBinding({ prisma: opaque }))).message,
-		).toContain("does not expose its extensions");
+		).toContain("_extensions is missing");
 	});
 
 	test("a client of another provider is ADAPTER_UNSUPPORTED", async () => {
@@ -316,26 +334,162 @@ describe("Prisma binding and kit: refusals before any I/O", () => {
 		expect(error.message).toContain("sqlite");
 	});
 
-	test("a client without interactive transactions, of another Prisma ORM major, or without its generated data model is ADAPTER_UNSUPPORTED", async () => {
+	test("a client without interactive transactions, or a transaction client, is ADAPTER_UNSUPPORTED", async () => {
 		const base = offlineClient();
 		const cases: readonly (readonly [Readonly<Record<PropertyKey, unknown>>, string])[] = [
 			[{ $transaction: undefined }, "interactive transactions"],
-			[{ _clientVersion: "6.19.0" }, "Prisma ORM 7"],
-			[{ _clientVersion: "7.9.0" }, "Prisma ORM 7"],
-			[{ _clientVersion: undefined }, "Prisma ORM 7"],
-			[{ _runtimeDataModel: undefined }, "data model"],
-			[{ _engineConfig: undefined }, "driver adapter"],
+			[
+				{ [Symbol.for("prisma.client.transaction.scope_context")]: {} },
+				"interactive-transaction client",
+			],
 			[{ [Symbol.toStringTag]: "Object" }, "PrismaClient instance"],
 		];
 		for (const [overrides, message] of cases) {
 			const error = await refusal(() =>
 				createPrismaPostgresAuthBinding({ prisma: masked(base, overrides) }),
 			);
-			expect({ code: error.code, message: error.message.includes(message) }).toEqual({
+			expect({ code: error.code, message: error.message }).toEqual({
 				code: "ADAPTER_UNSUPPORTED",
-				message: true,
+				message: expect.stringContaining(message),
 			});
 		}
+	});
+
+	test("only @prisma/client >=7.10.1 <7.11.0 without a pre-release is accepted", async () => {
+		const base = offlineClient();
+		for (const version of ["7.10.1", "7.10.2", "7.10.10"]) {
+			expect(supportedPrismaVersion(version)).toBe(true);
+			createPrismaPostgresAuthBinding({ prisma: masked(base, { _clientVersion: version }) });
+		}
+		for (const version of [
+			"7.10.0",
+			"7.10.1-dev.3",
+			"7.10.01",
+			"7.11.0",
+			"7.9.9",
+			"8.0.0",
+			"6.19.0",
+			undefined,
+			7.1,
+		]) {
+			expect(supportedPrismaVersion(version)).toBe(false);
+			const error = await refusal(() =>
+				createPrismaPostgresAuthBinding({ prisma: masked(base, { _clientVersion: version }) }),
+			);
+			expect({ code: error.code, message: error.message }).toEqual({
+				code: "ADAPTER_UNSUPPORTED",
+				message: expect.stringContaining(">=7.10.1 <7.11.0"),
+			});
+		}
+	});
+
+	test("every private field the binding reads must be there in the 7.10 layout: a missing field or one of another shape is ADAPTER_UNSUPPORTED, not read as unset", async () => {
+		const base = offlineClient() as unknown as Record<string, unknown>;
+		const engine = base._engineConfig as Record<string, unknown>;
+		const adapter = engine.adapter as Record<string, unknown>;
+		/** The client with `_engineConfig` (and its adapter) edited on copies. */
+		const withEngine = (
+			edit: (copy: Record<string, unknown>, adapterCopy: Record<string, unknown>) => void,
+		) => {
+			const adapterCopy = Object.assign(Object.create(Object.getPrototypeOf(adapter)), adapter);
+			const copy = { ...engine, adapter: adapterCopy };
+			edit(copy, adapterCopy);
+			return masked(base, { _engineConfig: copy });
+		};
+		const cases: readonly (readonly [object, string])[] = [
+			// Missing: another layout.
+			[without(base, "_clientVersion"), "_clientVersion is missing"],
+			[without(base, "_extensions"), "_extensions is missing"],
+			[without(base, "_activeProvider"), "_activeProvider is missing"],
+			[without(base, "_engineConfig"), "_engineConfig is missing"],
+			[without(base, "_runtimeDataModel"), "_runtimeDataModel is missing"],
+			[without(base, "_globalOmit"), "_globalOmit is missing"],
+			[withEngine((copy) => delete copy.accelerateUrl), "_engineConfig.accelerateUrl is missing"],
+			[withEngine((copy) => delete copy.inlineSchema), "_engineConfig.inlineSchema is missing"],
+			[withEngine((copy) => delete copy.adapter), "_engineConfig.adapter is missing"],
+			[withEngine((_copy, a) => delete a.options), "@prisma/adapter-pg options is missing"],
+			// Present, of another shape.
+			[masked(base, { _extensions: {} }), "_extensions has another shape"],
+			[masked(base, { _runtimeDataModel: { models: {} } }), "_runtimeDataModel has another shape"],
+			[masked(base, { _runtimeDataModel: undefined }), "_runtimeDataModel has another shape"],
+			[masked(base, { _engineConfig: "config" }), "_engineConfig has another shape"],
+			[masked(base, { _globalOmit: "omit" }), "_globalOmit has another shape"],
+			[
+				withEngine((_copy, a) => {
+					a.options = "options";
+				}),
+				"options are not an object",
+			],
+			[
+				withEngine((_copy, a) => {
+					a.options = { schema: 5 };
+				}),
+				"schema option is not a name",
+			],
+			[
+				withEngine((copy) => {
+					copy.inlineSchema = "";
+				}),
+				"does not carry the Prisma schema",
+			],
+			[
+				withEngine((copy) => {
+					copy.adapter = undefined;
+				}),
+				"has no driver adapter",
+			],
+		];
+		for (const [prisma, message] of cases) {
+			const error = await refusal(() => createPrismaPostgresAuthBinding({ prisma }));
+			expect({ code: error.code, message: error.message }).toEqual({
+				code: "ADAPTER_UNSUPPORTED",
+				message: expect.stringContaining(message),
+			});
+		}
+		// Present and unset is the plain client: no omit, no adapter options, no Accelerate.
+		createPrismaPostgresAuthBinding({ prisma: base });
+		createPrismaPostgresAuthBinding({
+			prisma: withEngine((_copy, a) => {
+				a.options = undefined;
+			}),
+		});
+	});
+
+	test("a driver adapter that only looks like @prisma/adapter-pg's (same fields, not a PrismaPg) is ADAPTER_UNSUPPORTED at kit construction, before any I/O", async () => {
+		const base = offlineClient() as unknown as Record<string, unknown>;
+		const engine = base._engineConfig as Record<string, unknown>;
+		// Every field the binding reads, on a plain object: the structural checks pass.
+		const lookalike = { ...(engine.adapter as Record<string, unknown>) };
+		const prisma = masked(base, { _engineConfig: { ...engine, adapter: lookalike } });
+		const authBinding = createPrismaPostgresAuthBinding({ prisma });
+		let connected = false;
+		const pool = {
+			connect: async () => {
+				connected = true;
+				throw new Error("no database in this test");
+			},
+		};
+		const error = await refusal(
+			createPrismaBetterAuthSharing(kitOptions({ pool, authBinding }, "lookalike")),
+		);
+		expect(error.code).toBe("ADAPTER_UNSUPPORTED");
+		expect(error.message).toContain("not a PrismaPg");
+		expect(connected).toBe(false);
+	});
+
+	test("Better Auth's user and member tables in two PostgreSQL schemas are IDENTITY_SCHEMA_MISMATCH", async () => {
+		const generated = await prismaVariant(
+			betterAuthModels({ schema: "rb_two_a" }).replace(
+				'@@map("member")\n  @@schema("rb_two_a")',
+				'@@map("member")\n  @@schema("rb_two_b")',
+			),
+			{ schemas: ["rb_two_a", "rb_two_b"] },
+		);
+		variants.push(generated.drop);
+		const prisma = offlineClient({}, generated.PrismaClient);
+		const error = await refusal(() => createPrismaPostgresAuthBinding({ prisma }));
+		expect(error.code).toBe("IDENTITY_SCHEMA_MISMATCH");
+		expect(error.message).toContain("must be in the same PostgreSQL schema");
 	});
 
 	test("a global omit on the user or member model, or a userDefinedTypeParser, is ADAPTER_UNSUPPORTED; an omit on another model is accepted", async () => {
@@ -397,7 +551,7 @@ describe("Prisma binding and kit: refusals before any I/O", () => {
 		);
 	});
 
-	test("the data model is checked field by field: a wrong Prisma type, an enum role, tables in two schemas, or a join relation to another model is IDENTITY_SCHEMA_MISMATCH", async () => {
+	test("the data model is checked field by field: a wrong Prisma type, an enum role, or tables in two schemas is IDENTITY_SCHEMA_MISMATCH", async () => {
 		const Shapes = await variant(
 			"shapes",
 			betterAuthModels({
@@ -457,10 +611,9 @@ model Audit {
 		const verified = await refused({ models: { user: { modelName: "textVerifiedUser" } } });
 		expect(verified.code).toBe("IDENTITY_SCHEMA_MISMATCH");
 		expect(verified.message).toContain("expected Boolean");
-		// Audit.member is the relation field Better Auth's joins would read as "member".
-		const join = await refused({});
-		expect(join.code).toBe("IDENTITY_SCHEMA_MISMATCH");
-		expect(join.message).toContain("Audit.member");
+		// A relation field named like a Better Auth model is irrelevant: native joins are refused at
+		// init, and Better Auth's own joins follow its schema's fields.
+		createPrismaPostgresAuthBinding({ prisma });
 	});
 
 	test("the binding is frozen and its brand cannot be forged: a plain object, a copy or an app-built Prisma adapter is refused", async () => {
@@ -561,7 +714,7 @@ model Audit {
 		expect(await code({ ...kitOptions(storage, "x"), storage: undefined })).toBe("INVALID_OPTIONS");
 	});
 
-	test("options are read once: the binding's prisma and models, and the kit's teams, cannot change after validation", async () => {
+	test("options are read once: the binding's prisma, models and usePlural, and the kit's teams, cannot change after validation", async () => {
 		let reads = 0;
 		const prisma = offlineClient();
 		const bindingOptions = {
@@ -571,8 +724,29 @@ model Audit {
 				return reads === 1 ? prisma : prisma.$extends({ client: { $late: () => 1 } });
 			},
 		};
+		let modelReads = 0;
+		let pluralReads = 0;
+		Object.defineProperties(bindingOptions, {
+			models: {
+				enumerable: true,
+				get() {
+					modelReads += 1;
+					// A later read would rename the member model to one the client does not have.
+					return modelReads === 1 ? {} : { member: { modelName: "nothing" } };
+				},
+			},
+			usePlural: {
+				enumerable: true,
+				get() {
+					pluralReads += 1;
+					return pluralReads === 1 ? false : "yes";
+				},
+			},
+		});
 		const authBinding = createPrismaPostgresAuthBinding(bindingOptions);
-		expect(reads).toBe(1);
+		expect({ reads, modelReads, pluralReads }).toEqual({ reads: 1, modelReads: 1, pluralReads: 1 });
+		const internals = internalsOf(authBinding);
+		expect(internals.tables.member).toBe("member");
 		let teamReads = 0;
 		const options = { ...kitOptions({ pool: offlinePool, authBinding }, "once") };
 		Object.defineProperty(options, "teams", {
@@ -589,6 +763,15 @@ model Audit {
 	});
 
 	test("a relation the Rolebook migrations create, named or derived by the Prisma schema, is MODEL_NAME_COLLISION before any I/O", async () => {
+		// Prisma names the index of @@index([column]) <table>_<column>_idx, the part before _idx
+		// cut to 59 bytes: for this table and column, exactly the 63-byte Rolebook index name
+		// <prefix>_rolebook_idempotency_created_idx (the table's own name is no Rolebook name).
+		const LONG_PREFIX = "pl".padEnd(30, "x");
+		const LONG_TABLE = `${LONG_PREFIX}_rolebook_idempotency_created_x`;
+		const LONG_COLUMN = "at";
+		expect(`${`${LONG_TABLE}_${LONG_COLUMN}`.slice(0, 59)}_idx`).toBe(
+			`${LONG_PREFIX}_rolebook_idempotency_created_idx`,
+		);
 		// One schema with four kinds of collision, each for its own kit prefix.
 		const Colliding = await variant(
 			"collision",
@@ -617,6 +800,27 @@ model PfMember {
   @@map("pf_rolebook_member")
   @@ignore
 }
+
+model pg_rolebook_member {
+  id String @id
+  @@ignore
+}
+
+model Tag {
+  id    String @id
+  notes Tagged[] @relation("ph_rolebook_member")
+}
+
+model Tagged {
+  id   String @id
+  tags Tag[] @relation("ph_rolebook_member")
+}
+
+model ${LONG_TABLE} {
+  id String @id
+  ${LONG_COLUMN} String
+  @@index([${LONG_COLUMN}])
+}
 `,
 			}),
 		);
@@ -630,6 +834,12 @@ model PfMember {
 			["pc", "pc_rolebook_member_subject_idx"],
 			// A model left out of the client (@@ignore), which Prisma Migrate still creates.
 			["pf", "pf_rolebook_member"],
+			// The same without @@map: the table is the model's name, which no string literal holds.
+			["pg", "pg_rolebook_member"],
+			// An implicit many-to-many table: _<relation name>.
+			["_ph", "_ph_rolebook_member"],
+			// An index name Prisma derives and truncates to PostgreSQL's 63 bytes.
+			[LONG_PREFIX, `${LONG_PREFIX}_rolebook_idempotency_created_idx`],
 		] as const) {
 			const error = await refusal(
 				createPrismaBetterAuthSharing(kitOptions({ pool: offlinePool, authBinding }, prefix)),
@@ -667,6 +877,79 @@ model PfMember {
 				)
 			).code,
 		).toBe("DATABASE_MISMATCH");
+	});
+
+	test("only declared names collide: a string default or a comment equal to a Rolebook name is not a collision, and a name in another schema is compared schema-qualified", async () => {
+		const Quiet = await variant(
+			"quiet-names",
+			betterAuthModels({
+				extra: `
+/// qa_rolebook_member is named in this comment only.
+model Note {
+  id    String @id
+  // qa_rolebook_member_subject_idx
+  label String @default("qa_rolebook_member")
+}
+`,
+			}),
+		);
+		const quiet = createPrismaPostgresAuthBinding({ prisma: offlineClient({}, Quiet) });
+		const error = await refusal(
+			createPrismaBetterAuthSharing(kitOptions({ pool: offlinePool, authBinding: quiet }, "qa")),
+		);
+		expect(error.code).toBe("DATABASE_MISMATCH");
+		// Governance tables are created in the resource's schema ("app" here): a model of that name
+		// in schema "app" collides, one in another schema does not.
+		const governed = (schema: string) =>
+			prismaVariant(
+				betterAuthModels({
+					schema: "rb_base",
+					extra: `
+model Request {
+  id String @id
+  @@map("qg_governance_request")
+  @@schema("${schema}")
+}
+`,
+				}),
+				{ schemas: [...new Set(["rb_base", schema])] },
+			);
+		for (const [schema, code] of [
+			["app", "MODEL_NAME_COLLISION"],
+			["elsewhere", "DATABASE_MISMATCH"],
+		] as const) {
+			const generated = await governed(schema);
+			variants.push(generated.drop);
+			const authBinding = createPrismaPostgresAuthBinding({
+				prisma: offlineClient({}, generated.PrismaClient),
+			});
+			const options = kitOptions({ pool: offlinePool, authBinding }, "qg");
+			const refused = await refusal(
+				createPrismaBetterAuthSharing({
+					...options,
+					descriptors: {
+						project: {
+							...postgresDescriptor("app", "qg"),
+							governance: { tablePrefix: "qg" },
+						},
+					},
+				}),
+			);
+			expect({ schema, code: refused.code }).toEqual({ schema, code });
+		}
+	});
+
+	test("a driver error's SQLSTATE is found wherever the driver puts it, and a non-SQLSTATE code never stands in for one", () => {
+		const prismaError = { meta: { driverAdapterError: { cause: { originalCode: "42501" } } } };
+		expect(hasSqlState(prismaError, "42501")).toBe(true);
+		// A Drizzle "Failed query" error carries the pg error as its cause.
+		expect(hasSqlState({ cause: { code: "57014" } }, "57014")).toBe(true);
+		// Each place is compared: a cause with a socket code does not hide the error's own SQLSTATE.
+		expect(hasSqlState({ code: "42501", cause: { code: "EPIPE" } }, "42501")).toBe(true);
+		expect(hasSqlState({ code: "EPIPE", cause: { code: "57014" } }, "57014")).toBe(true);
+		expect(hasSqlState({ code: "EPIPE" }, "42501")).toBe(false);
+		expect(hasSqlState(new Error("plain"), "42501")).toBe(false);
+		expect(hasSqlState(null, "42501")).toBe(false);
 	});
 
 	test("rolebook() refuses a foreign kit and names every kit factory, the Prisma one included", () => {
@@ -721,105 +1004,13 @@ async function withSchema<T>(
 	const schema = `rbpr_${id}`;
 	const prefix = `rbprp_${id}`;
 	const renamed = options.renamed === true;
-	const admin = new pg.Pool({ connectionString: POSTGRES_URL, max: 3 });
-	await admin.query(`CREATE SCHEMA "${schema}"`);
+	// Every backend of this test carries the schema's name, so lock assertions see only its own.
+	const admin = new pg.Pool({ connectionString: POSTGRES_URL, max: 3, application_name: schema });
 	const pools: pg.Pool[] = [];
 	const clients: PrismaClientLike[] = [];
-	const connect = (max: number, extra = "", bare = false) => {
-		const search = bare ? "" : `-c search_path=${schema}`;
-		const settings = [search, extra].filter((part) => part !== "").join(" ");
-		const created = new pg.Pool({
-			connectionString: POSTGRES_URL,
-			max,
-			...(settings === "" ? {} : { options: settings }),
-		});
-		pools.push(created);
-		return created;
-	};
-	const pool = connect(8);
-	// Prisma qualifies every table with the adapter's schema: no search_path on its pool.
-	const dbPool = connect(6, "", true);
-	const Base = renamed ? await renamedModels() : PrismaClient;
-	const client: Ctx["client"] = (given = {}) => {
-		const Client = given.Client ?? Base;
-		const target = given.schema === undefined ? schema : given.schema;
-		const created = new Client({
-			adapter: new PrismaPg(given.pool ?? dbPool, target === null ? undefined : { schema: target }),
-			...given.extra,
-		});
-		clients.push(created);
-		return created;
-	};
-	const prisma = client();
 	const cleanups: (() => Promise<unknown>)[] = [];
-	const ctx: Ctx = {
-		schema,
-		prefix,
-		admin,
-		pool,
-		dbPool,
-		prisma,
-		renamed,
-		onCleanup: (cleanup) => {
-			cleanups.push(cleanup);
-		},
-		client,
-		connect,
-		binding: (overrides = {}) =>
-			createPrismaPostgresAuthBinding({
-				prisma,
-				...(renamed ? { usePlural: true, models: RENAMED_MODELS } : {}),
-				...overrides,
-			}),
-		kit: async (binding, overrides = {}) => {
-			const { pool: storagePool, ...rest } = overrides;
-			const kit = await createPrismaBetterAuthSharing(
-				kitOptions({ pool: storagePool ?? pool, authBinding: binding }, prefix, schema, rest),
-			);
-			cleanups.push(() => kit.close());
-			return kit;
-		},
-		auth: (kit, database, extra = {}) =>
-			betterAuth({
-				baseURL: BASE,
-				secret: SECRET,
-				logger: { disabled: true },
-				database: database as never,
-				emailAndPassword: { enabled: true, requireEmailVerification: false },
-				trustedOrigins: [ORIGIN],
-				rateLimit: { enabled: false },
-				telemetry: { enabled: false },
-				...(renamed ? { user: RENAMED_MODELS.user } : {}),
-				plugins: [
-					organization(renamed ? { schema: { member: RENAMED_MODELS.member } } : {}),
-					rolebook(kit),
-				],
-				...extra,
-			} as never) as unknown as Auth,
-		rolebookRelations: async () => {
-			const { rows } = await admin.query(
-				"SELECT c.relname::text AS name FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname LIKE '%rolebook%' ORDER BY 1",
-				[schema],
-			);
-			return rows.map((row) => String(row.name));
-		},
-		advisoryLocks: async () => {
-			const { rows } = await admin.query(
-				"SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
-			);
-			return rows[0].n as number;
-		},
-	};
-	try {
-		if (options.migrate !== false) {
-			// Better Auth's tables (by its own migration) and the application's table exist first.
-			await migrateBetterAuth(pool, renamed ? RENAMED_PHYSICAL : {});
-			await pool.query(
-				"CREATE TABLE project (workspace_id text NOT NULL, id text NOT NULL, version text NOT NULL, PRIMARY KEY (workspace_id, id))",
-			);
-		}
-		return await run(ctx);
-	} finally {
+	// Cleanup is registered before anything is acquired: a failure anywhere below leaks nothing.
+	const release = async () => {
 		while (cleanups.length > 0) {
 			try {
 				await cleanups.pop()?.();
@@ -830,10 +1021,118 @@ async function withSchema<T>(
 		for (const created of clients) await created.$disconnect().catch(() => {});
 		for (const created of pools) await created.end().catch(() => {});
 		try {
-			await admin.query(`DROP SCHEMA "${schema}" CASCADE`);
+			await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
 		} finally {
 			await admin.end();
 		}
+	};
+	try {
+		await admin.query(`CREATE SCHEMA "${schema}"`);
+		return await run(await context());
+	} finally {
+		await release();
+	}
+
+	async function context(): Promise<Ctx> {
+		const connect = (max: number, extra = "", bare = false) => {
+			const search = bare ? "" : `-c search_path=${schema}`;
+			const settings = [search, extra].filter((part) => part !== "").join(" ");
+			const created = new pg.Pool({
+				connectionString: POSTGRES_URL,
+				max,
+				application_name: schema,
+				...(settings === "" ? {} : { options: settings }),
+			});
+			pools.push(created);
+			return created;
+		};
+		const pool = connect(8);
+		// Prisma qualifies every table with the adapter's schema: no search_path on its pool.
+		const dbPool = connect(6, "", true);
+		const Base = renamed ? await renamedModels() : PrismaClient;
+		const client: Ctx["client"] = (given = {}) => {
+			const Client = given.Client ?? Base;
+			const target = given.schema === undefined ? schema : given.schema;
+			const created = new Client({
+				adapter: new PrismaPg(
+					given.pool ?? dbPool,
+					target === null ? undefined : { schema: target },
+				),
+				...given.extra,
+			});
+			clients.push(created);
+			return created;
+		};
+		const prisma = client();
+		const ctx: Ctx = {
+			schema,
+			prefix,
+			admin,
+			pool,
+			dbPool,
+			prisma,
+			renamed,
+			onCleanup: (cleanup) => {
+				cleanups.push(cleanup);
+			},
+			client,
+			connect,
+			binding: (overrides = {}) =>
+				createPrismaPostgresAuthBinding({
+					prisma,
+					...(renamed ? { usePlural: true, models: RENAMED_MODELS } : {}),
+					...overrides,
+				}),
+			kit: async (binding, overrides = {}) => {
+				const { pool: storagePool, ...rest } = overrides;
+				const kit = await createPrismaBetterAuthSharing(
+					kitOptions({ pool: storagePool ?? pool, authBinding: binding }, prefix, schema, rest),
+				);
+				cleanups.push(() => kit.close());
+				return kit;
+			},
+			auth: (kit, database, extra = {}) =>
+				betterAuth({
+					baseURL: BASE,
+					secret: SECRET,
+					logger: { disabled: true },
+					database: database as never,
+					emailAndPassword: { enabled: true, requireEmailVerification: false },
+					trustedOrigins: [ORIGIN],
+					rateLimit: { enabled: false },
+					telemetry: { enabled: false },
+					...(renamed ? { user: RENAMED_MODELS.user } : {}),
+					plugins: [
+						organization(renamed ? { schema: { member: RENAMED_MODELS.member } } : {}),
+						rolebook(kit),
+					],
+					...extra,
+				} as never) as unknown as Auth,
+			rolebookRelations: async () => {
+				const { rows } = await admin.query(
+					"SELECT c.relname::text AS name FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname LIKE '%rolebook%' ORDER BY 1",
+					[schema],
+				);
+				return rows.map((row) => String(row.name));
+			},
+			advisoryLocks: async () => {
+				// Only this test's backends (tagged with the schema name): other test processes on the
+				// same server hold their own.
+				const { rows } = await admin.query(
+					"SELECT count(*)::int AS n FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE l.locktype = 'advisory' AND a.application_name = $1",
+					[schema],
+				);
+				return rows[0].n as number;
+			},
+		};
+		if (options.migrate !== false) {
+			// Better Auth's tables (by its own migration) and the application's table exist first.
+			await migrateBetterAuth(pool, renamed ? RENAMED_PHYSICAL : {});
+			await pool.query(
+				"CREATE TABLE project (workspace_id text NOT NULL, id text NOT NULL, version text NOT NULL, PRIMARY KEY (workspace_id, id))",
+			);
+		}
+		return ctx;
 	}
 }
 
@@ -843,7 +1142,11 @@ async function otherDatabase(ctx: Ctx): Promise<{ readonly pool: pg.Pool; drop()
 	await ctx.admin.query(`CREATE DATABASE "${name}"`);
 	const url = new URL(POSTGRES_URL as string);
 	url.pathname = `/${name}`;
-	const pool = new pg.Pool({ connectionString: url.toString(), max: 4 });
+	const pool = new pg.Pool({
+		connectionString: url.toString(),
+		max: 4,
+		application_name: ctx.schema,
+	});
 	return {
 		pool,
 		drop: async () => {
@@ -862,16 +1165,17 @@ async function otherSchema(
 	tag: string,
 ): Promise<{ readonly name: string; readonly pool: pg.Pool }> {
 	const name = `${ctx.schema}_${tag}`;
-	await ctx.admin.query(`CREATE SCHEMA "${name}"`);
 	const pool = new pg.Pool({
 		connectionString: POSTGRES_URL,
 		max: 4,
+		application_name: ctx.schema,
 		options: `-c search_path=${name}`,
 	});
 	ctx.onCleanup(async () => {
 		await pool.end();
-		await ctx.admin.query(`DROP SCHEMA "${name}" CASCADE`);
+		await ctx.admin.query(`DROP SCHEMA IF EXISTS "${name}" CASCADE`);
 	});
+	await ctx.admin.query(`CREATE SCHEMA "${name}"`);
 	return { name, pool };
 }
 
@@ -1160,7 +1464,7 @@ describe.skipIf(!WITH_PG)("Prisma on PostgreSQL: startup proofs", () => {
 	);
 
 	test(
-		"a Prisma connection that never answers the transaction's first statement: the proof still refuses within its deadline and grace periods, and Prisma's own transaction timeout ends it",
+		"a Prisma connection that never answers the transaction's first statement: the proof refuses after its deadline and grace, and Prisma's own transaction timeout ends that transaction",
 		async () => {
 			await withSchema(async (ctx) => {
 				const internals = internalsOf(ctx.binding());
@@ -1172,32 +1476,33 @@ describe.skipIf(!WITH_PG)("Prisma on PostgreSQL: startup proofs", () => {
 					...internals,
 					probe: {
 						...internals.probe,
-						transaction: <T>(run: (query: OrmProbeQuery) => Promise<T>) =>
-							internals.probe.transaction((query) =>
-								run((text, values) =>
-									text.includes("set_config") ? unanswered : query(text, values),
-								),
+						transaction: <T>(run: (query: OrmProbeQuery) => Promise<T>, ms?: number) =>
+							internals.probe.transaction(
+								(query) =>
+									run((text, values) =>
+										text.includes("set_config") ? unanswered : query(text, values),
+									),
+								ms,
 							),
 					},
 				};
 				useProofTimeout(500);
-				const started = Date.now();
 				try {
 					const error = await refusal(proveSameDatabase(ctx.pool, silent));
 					expect(error.code).toBe("DATABASE_MISMATCH");
 					expect(error.message).toContain("did not end");
-					// The deadline, then at most the rollback grace and the wait grace (2 s each).
-					expect(Date.now() - started).toBeLessThan(500 + 4_000 + 1_000);
+					// The pool side is back at once.
+					expect(ctx.pool.totalCount - ctx.pool.idleCount).toBe(0);
+					// The callback never settles; Prisma's timeout (the budget left plus the grace) rolls
+					// the transaction back and releases its connection all the same.
+					for (let i = 0; i < 1_000 && ctx.dbPool.totalCount !== ctx.dbPool.idleCount; i++)
+						await Bun.sleep(10);
+					expect(ctx.dbPool.totalCount - ctx.dbPool.idleCount).toBe(0);
+					expect(await ctx.advisoryLocks()).toBe(0);
 				} finally {
 					useProofTimeout(undefined);
 					answer();
 				}
-				// The pool side is already back; the late Prisma transaction rolls back once answered.
-				expect(ctx.pool.totalCount - ctx.pool.idleCount).toBe(0);
-				for (let i = 0; i < 1_000 && ctx.dbPool.totalCount !== ctx.dbPool.idleCount; i++)
-					await Bun.sleep(10);
-				expect(ctx.dbPool.totalCount - ctx.dbPool.idleCount).toBe(0);
-				expect(await ctx.advisoryLocks()).toBe(0);
 			});
 		},
 		TIMEOUT,
@@ -1234,6 +1539,194 @@ describe.skipIf(!WITH_PG)("Prisma on PostgreSQL: startup proofs", () => {
 				expect(await ctx.advisoryLocks()).toBe(0);
 				expect(await ctx.rolebookRelations()).toEqual([]);
 				fail = false;
+			});
+		},
+		TIMEOUT,
+	);
+
+	test.skipIf(!CAPS.createdb)(
+		"the reverse lock check alone refuses a Prisma transaction whose own lock is taken in another database",
+		async () => {
+			await withSchema(async (ctx) => {
+				const other = await otherDatabase(ctx);
+				try {
+					const real = internalsOf(ctx.binding());
+					// Honest for everything the forward check asks; the transaction's own lock (every
+					// try-lock after the first, which tests storage.pool's key) goes to another database.
+					const routed = {
+						...real,
+						probe: {
+							...real.probe,
+							transaction: <T>(run: (query: OrmProbeQuery) => Promise<T>, ms?: number) =>
+								real.probe.transaction((query) => {
+									let tries = 0;
+									return run(async (text, values) => {
+										if (text.includes("pg_try_advisory_xact_lock") && ++tries > 1)
+											return (await other.pool.query(text, values as unknown[])).rows;
+										return query(text, values);
+									});
+								}, ms),
+						},
+					};
+					const error = await refusal(proveSameDatabase(ctx.pool, routed));
+					expect(error.code).toBe("DATABASE_MISMATCH");
+					expect(error.message).toContain("storage.pool does not see");
+					expect(await ctx.advisoryLocks()).toBe(0);
+				} finally {
+					await other.drop();
+				}
+			});
+		},
+		TIMEOUT,
+	);
+
+	test(
+		"a pool statement that outlives the deadline (the server does not cancel it): the refusal comes after the deadline and grace, and that connection is destroyed, not handed to the next borrower",
+		async () => {
+			await withSchema(async (ctx) => {
+				const one = ctx.connect(1);
+				let stalledPid: number | undefined;
+				const stalling = {
+					connect: async () => {
+						const client = await one.connect();
+						return {
+							query: (text: string, values?: unknown[]) => {
+								if (!text.includes("relrowsecurity")) return client.query(text, values);
+								stalledPid = (client as unknown as { processID: number }).processID;
+								// Lifts the transaction's statement_timeout: only the client can end this.
+								return client.query("SET LOCAL statement_timeout = 0; SELECT pg_sleep(60)");
+							},
+							release: (destroy?: boolean | Error) => client.release(destroy),
+						};
+					},
+				};
+				useProofTimeout(1_000);
+				try {
+					const error = await refusal(verifyIdentitySchema(stalling, internalsOf(ctx.binding())));
+					expect(error.code).toBe("DATABASE_MISMATCH");
+					expect(error.message).toContain("did not finish");
+				} finally {
+					useProofTimeout(undefined);
+				}
+				expect(typeof stalledPid).toBe("number");
+				// The single-connection pool hands out a new connection, not the busy one.
+				const { rows } = await one.query("SELECT pg_backend_pid() AS pid");
+				expect(rows[0].pid).not.toBe(stalledPid);
+				await ctx.admin.query("SELECT pg_terminate_backend($1)", [stalledPid]);
+			});
+		},
+		TIMEOUT,
+	);
+
+	test(
+		"a Prisma BEGIN the driver answers only after the deadline: the proof refuses, and once the driver answers Prisma rolls back and releases the connection, leaving no session idle in a transaction",
+		async () => {
+			await withSchema(async (ctx) => {
+				const slow = ctx.connect(4, "", true);
+				const held = gate();
+				let delayed = 0;
+				slow.on("acquire", (client) => {
+					const marked = client as pg.PoolClient & { patched?: boolean };
+					if (marked.patched) return;
+					marked.patched = true;
+					const query = client.query.bind(client) as (...args: unknown[]) => Promise<unknown>;
+					(client as unknown as { query: (...args: unknown[]) => unknown }).query = async (
+						...args: unknown[]
+					) => {
+						const first = args[0] as string | { readonly text?: string };
+						const text = typeof first === "string" ? first : first?.text;
+						if (typeof text === "string" && /^\s*begin/i.test(text)) {
+							delayed += 1;
+							await held.opened;
+						}
+						return query(...args);
+					};
+				});
+				const binding = createPrismaPostgresAuthBinding({ prisma: ctx.client({ pool: slow }) });
+				useProofTimeout(1_000);
+				try {
+					const error = await refusal(ctx.kit(binding));
+					expect(error.code).toBe("DATABASE_MISMATCH");
+				} finally {
+					useProofTimeout(undefined);
+				}
+				expect(delayed).toBeGreaterThan(0);
+				expect(await ctx.rolebookRelations()).toEqual([]);
+				held.open();
+				const idleInTransaction = async () =>
+					(
+						await ctx.admin.query(
+							"SELECT count(*)::int AS n FROM pg_stat_activity WHERE application_name = $1 AND state LIKE 'idle in transaction%'",
+							[ctx.schema],
+						)
+					).rows[0].n as number;
+				for (
+					let i = 0;
+					i < 1_000 && (slow.totalCount !== slow.idleCount || (await idleInTransaction()) > 0);
+					i++
+				)
+					await Bun.sleep(10);
+				expect(slow.totalCount - slow.idleCount).toBe(0);
+				expect(await idleInTransaction()).toBe(0);
+				expect(await ctx.advisoryLocks()).toBe(0);
+			});
+		},
+		TIMEOUT,
+	);
+
+	test(
+		"row-level security on Better Auth's user or member table is IDENTITY_SCHEMA_MISMATCH at construction and before any DDL, whichever role would bypass it",
+		async () => {
+			await withSchema(async (ctx) => {
+				// The test role owns the table (and so bypasses plain RLS): refused all the same.
+				await ctx.pool.query('ALTER TABLE "member" ENABLE ROW LEVEL SECURITY');
+				const enabled = await refusal(ctx.kit(ctx.binding()));
+				expect(enabled.code).toBe("IDENTITY_SCHEMA_MISMATCH");
+				expect(enabled.message).toContain("row-level security");
+				await ctx.pool.query('ALTER TABLE "member" DISABLE ROW LEVEL SECURITY');
+				const binding = ctx.binding();
+				const kit = await ctx.kit(binding);
+				const auth = ctx.auth(kit, binding.database);
+				await ctx.pool.query('ALTER TABLE "user" FORCE ROW LEVEL SECURITY');
+				const forced = await refusal(getRolebookMigrations(auth as never).apply());
+				expect(forced.code).toBe("IDENTITY_SCHEMA_MISMATCH");
+				expect(forced.message).toContain("row-level security");
+				expect(await ctx.rolebookRelations()).toEqual([]);
+			});
+		},
+		TIMEOUT,
+	);
+
+	test(
+		"a data model that maps a field to another column of the same table is IDENTITY_SCHEMA_MISMATCH whatever the rows hold: on an empty table, and with the same values in both columns",
+		async () => {
+			await withSchema(async (ctx) => {
+				const generated = await prismaVariant(betterAuthModels());
+				ctx.onCleanup(async () => generated.drop());
+				await ctx.pool.query('ALTER TABLE "user" ADD COLUMN "email_shadow" text');
+				const prisma = ctx.client({ Client: generated.PrismaClient });
+				const fields = (
+					prisma as unknown as {
+						_runtimeDataModel: {
+							models: Record<string, { fields: { name: string; dbName?: string | null }[] }>;
+						};
+					}
+				)._runtimeDataModel.models.User?.fields;
+				const email = fields?.find((field) => field.name === "email");
+				if (email === undefined) throw new Error("no email field");
+				// What the binding reads now says email_shadow; Prisma's compiled queries read email.
+				email.dbName = "email_shadow";
+				const tampered = () => createPrismaPostgresAuthBinding({ prisma });
+				const empty = await refusal(ctx.kit(tampered()));
+				expect(empty.code).toBe("IDENTITY_SCHEMA_MISMATCH");
+				expect(empty.message).toContain('"email_shadow"');
+				const honest = ctx.binding();
+				const kit = await ctx.kit(honest);
+				await world(ctx, kit, ctx.auth(kit, honest.database));
+				await ctx.pool.query('UPDATE "user" SET "email_shadow" = "email"');
+				const same = await refusal(ctx.kit(tampered()));
+				expect(same.code).toBe("IDENTITY_SCHEMA_MISMATCH");
+				expect(same.message).toContain('"email_shadow"');
 			});
 		},
 		TIMEOUT,
@@ -1357,6 +1850,97 @@ describe.skipIf(!WITH_PG)("Prisma on PostgreSQL: startup proofs", () => {
 							)
 						).body,
 					).toMatchObject({ ok: true });
+				},
+				{ migrate: false },
+			);
+		},
+		TIMEOUT,
+	);
+
+	test(
+		"the documented layout end to end: Better Auth's and the resource's tables created by Prisma Migrate's SQL, Rolebook's in their own schema (pool search_path and hierarchyControl.schema), and prisma migrate diff empty after Rolebook's migrations and use",
+		async () => {
+			await withSchema(
+				async (ctx) => {
+					const app = ctx.schema;
+					const rolebookSchema = await otherSchema(ctx, "rb");
+					// The resource model declares the column Rolebook adds, and its key on (tenant, id).
+					const models = `${betterAuthModels({ schema: app })}
+model Project {
+  workspaceId               String @map("workspace_id")
+  id                        String
+  version                   String
+  rolebook_sharing_revision BigInt @default(0)
+  @@id([workspaceId, id])
+  @@map("project")
+  @@schema("${app}")
+}
+`;
+					const generated = await prismaVariant(models, { schemas: [app] });
+					ctx.onCleanup(async () => generated.drop());
+					writeFileSync(
+						join(generated.directory, "prisma.config.ts"),
+						`export default { schema: "schema.prisma", datasource: { url: ${JSON.stringify(POSTGRES_URL)} } };\n`,
+					);
+					const cli = (args: readonly string[], allowed?: readonly number[]) =>
+						prismaCli([...args, "--config", "prisma.config.ts"], generated.directory, allowed);
+					// Prisma Migrate's own SQL creates Better Auth's tables and the resource table.
+					const created = cli([
+						"migrate",
+						"diff",
+						"--from-empty",
+						"--to-schema",
+						"schema.prisma",
+						"--script",
+					]);
+					expect(created.stdout).toContain(`CREATE TABLE "${app}"."user"`);
+					await ctx.admin.query(created.stdout);
+					const binding = createPrismaPostgresAuthBinding({
+						prisma: ctx.client({ Client: generated.PrismaClient, schema: null }),
+					});
+					const kit = await ctx.kit(binding, {
+						pool: rolebookSchema.pool,
+						descriptors: {
+							project: {
+								...postgresDescriptor(app, ctx.prefix),
+								hierarchyControl: { schema: rolebookSchema.name },
+							},
+						},
+					});
+					const auth = ctx.auth(kit, binding.database);
+					const w = await world(ctx, kit, auth);
+					expect(
+						(
+							await w.alice.sharing(
+								"sharing.execute",
+								grant({ type: "user", id: w.bobUser.id }, "editor", "documented"),
+							)
+						).body,
+					).toMatchObject({ ok: true });
+					// Rolebook's relations are all in their own schema; the Prisma-managed one has none.
+					expect(await ctx.rolebookRelations()).toEqual([]);
+					const { rows } = await ctx.admin.query(
+						"SELECT count(*)::int AS n FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1",
+						[rolebookSchema.name],
+					);
+					expect(rows[0].n).toBeGreaterThan(0);
+					// Prisma Migrate sees nothing to change: --exit-code is 0 for an empty diff, 2 otherwise.
+					const diff = cli(
+						[
+							"migrate",
+							"diff",
+							"--from-config-datasource",
+							"--to-schema",
+							"schema.prisma",
+							"--script",
+							"--exit-code",
+						],
+						[0, 2],
+					);
+					expect({ code: diff.code, sql: diff.stdout.trim() }).toEqual({
+						code: 0,
+						sql: "-- This is an empty migration.",
+					});
 				},
 				{ migrate: false },
 			);
@@ -1675,12 +2259,12 @@ describe.skipIf(!WITH_PG)("Prisma on PostgreSQL: startup proofs", () => {
 	);
 
 	test(
-		"the collision inventory covers every relation the migrations create by name",
+		"the collision inventory covers every relation the migrations create by name, governance's and delegation's (created in code) included",
 		async () => {
 			await withSchema(async (ctx) => {
 				const binding = ctx.binding();
-				const kit = await createPrismaBetterAuthSharing(
-					kitOptions(
+				const kit = await createPrismaBetterAuthSharing({
+					...kitOptions(
 						{
 							pool: ctx.pool,
 							authBinding: binding,
@@ -1689,7 +2273,14 @@ describe.skipIf(!WITH_PG)("Prisma on PostgreSQL: startup proofs", () => {
 						ctx.prefix,
 						ctx.schema,
 					),
-				);
+					descriptors: {
+						project: {
+							...postgresDescriptor(ctx.schema, ctx.prefix),
+							governance: { tablePrefix: `${ctx.prefix}_gov` },
+							delegation: { tablePrefix: `${ctx.prefix}_dlg` },
+						},
+					},
+				});
 				ctx.onCleanup(() => kit.close());
 				const relations = `SELECT c.relname::text AS name, EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conindid = c.oid) AS backs_constraint
 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -1707,11 +2298,19 @@ WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'i', 'I', 'S', 'v', 'm')`;
 				for (const row of created) {
 					const name = row.name as string;
 					if (inventory.has(name)) continue;
-					expect({ name, implicit: row.backs_constraint === true && !sql.includes(name) }).toEqual({
-						name,
-						implicit: true,
-					});
+					// A name PostgreSQL chose: a constraint's index, named <table>_..._pkey/_key/_excl
+					// after a table the migrations create (PostgreSQL shortens both parts to fit 63
+					// bytes), and spelled nowhere in their SQL.
+					const implicit =
+						row.backs_constraint === true &&
+						!sql.includes(name) &&
+						/_(pkey|key|excl)$/.test(name) &&
+						([...inventory].some((table) => name.startsWith(`${table}_`)) ||
+							(name.length === 63 && name.startsWith(`${ctx.prefix}_`)));
+					expect({ name, implicit }).toEqual({ name, implicit: true });
 				}
+				// Governance's tables are created in code (no SQL names them) and still inventoried.
+				expect(inventory.has(`${ctx.prefix}_gov_governance_request`)).toBe(true);
 				expect(inventory.has("rolebook_access_delivery_origin")).toBe(true);
 			});
 		},
@@ -1736,12 +2335,10 @@ WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'i', 'I', 'S', 'v', 'm')`;
 							}),
 					},
 				};
-				const query = (text: string, values?: readonly (string | number)[]) =>
-					ctx.pool.query(text, values as unknown[] | undefined);
 				// The catalog checks resolve "<schema>"."member" on both sides, and the model check sees
 				// Prisma's query lock exactly that table.
-				await verifyIdentitySchema(query, shifted);
-				await verifyIdentitySchema(query, internals);
+				await verifyIdentitySchema(ctx.pool, shifted);
+				await verifyIdentitySchema(ctx.pool, internals);
 			});
 		},
 		TIMEOUT,
@@ -1804,10 +2401,33 @@ describe.skipIf(!WITH_PG)("Prisma on PostgreSQL: Better Auth init", () => {
 					],
 				});
 				expect((await refusal(renamedRole.$context)).code).toBe("IDENTITY_SCHEMA_MISMATCH");
+				// The auth-bound migration helper awaits that initialization: it creates nothing.
+				const applied = await refusal(getRolebookMigrations(renamedRole as never).apply());
+				expect(applied.code).toBe("IDENTITY_SCHEMA_MISMATCH");
+				expect(await ctx.rolebookRelations()).toEqual([]);
 				const renamedUser = ctx.auth(kit, binding.database, {
 					user: { modelName: "account_holder" },
 				});
 				expect((await refusal(renamedUser.$context)).code).toBe("IDENTITY_SCHEMA_MISMATCH");
+			});
+		},
+		TIMEOUT,
+	);
+
+	test(
+		"Better Auth's native joins (advanced.database.joins) are ADAPTER_UNSUPPORTED at init",
+		async () => {
+			await withSchema(async (ctx) => {
+				const binding = ctx.binding();
+				const kit = await ctx.kit(binding);
+				const joined = ctx.auth(kit, binding.database, {
+					advanced: { database: { joins: true } },
+				});
+				const error = await refusal(joined.$context);
+				expect(error.code).toBe("ADAPTER_UNSUPPORTED");
+				expect(error.message).toContain("advanced.database.joins");
+				await ctx.auth(kit, binding.database, { advanced: { database: { joins: false } } })
+					.$context;
 			});
 		},
 		TIMEOUT,

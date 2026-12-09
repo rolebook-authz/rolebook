@@ -14,24 +14,25 @@
 import type { PostgresResourceDescriptor } from "@rolebook/sharing-postgres";
 import type { DBAdapterInstance } from "better-auth";
 import { prismaAdapter } from "better-auth/adapters/prisma";
-import { RolebookConfigurationError } from "./errors.js";
+import { RolebookConfigurationError, refuse } from "./errors.js";
 import type {
 	BetterAuthSharingResources,
 	CreateBetterAuthSharingOptions,
 	PostgresStorage,
 } from "./factory.js";
 import {
+	type OrmBindingInternals,
 	type OrmModelMapping,
 	type OrmProbe,
 	type OrmProbeQuery,
 	type OrmRelation,
 	PRISMA_LABELS,
 	registerOrmBinding,
-	type ResolvedModelTables,
 } from "./orm-binding.js";
 import { createOrmBetterAuthSharing } from "./orm-factory.js";
-import { boundSql, proofTimeout } from "./orm-proof.js";
+import { boundSql, hasSqlState, PROOF_GRACE_MS, proofTimeout } from "./orm-proof.js";
 import type { PostgresBetterAuthSharingKit } from "./postgres.js";
+import { supportedPrismaVersion } from "./prisma-version.js";
 import { quote, resolveTables } from "./tables.js";
 
 /**
@@ -77,12 +78,8 @@ export interface CreatePrismaPostgresAuthBindingOptions {
 	};
 }
 
-function refuse(code: "ADAPTER_UNSUPPORTED" | "INVALID_OPTIONS", message: string): never {
-	throw new RolebookConfigurationError(code, message);
-}
-
 function mismatch(message: string): never {
-	throw new RolebookConfigurationError("IDENTITY_SCHEMA_MISMATCH", message);
+	refuse("IDENTITY_SCHEMA_MISMATCH", message);
 }
 
 /** One field of a generated client's runtime data model. */
@@ -91,6 +88,7 @@ interface DataModelField {
 	readonly kind?: unknown;
 	readonly type?: unknown;
 	readonly dbName?: unknown;
+	readonly relationName?: unknown;
 }
 
 interface DataModelModel {
@@ -107,18 +105,10 @@ interface PrismaInternals {
 	readonly $extends?: unknown;
 	readonly _clientVersion?: unknown;
 	readonly _activeProvider?: unknown;
-	readonly _extensions?: { readonly isEmpty?: unknown } | null;
+	readonly _extensions?: unknown;
 	readonly _globalOmit?: unknown;
-	readonly _runtimeDataModel?: { readonly models?: unknown } | null;
-	readonly _engineConfig?: {
-		readonly accelerateUrl?: unknown;
-		readonly inlineSchema?: unknown;
-		readonly adapter?: {
-			readonly adapterName?: unknown;
-			readonly provider?: unknown;
-			readonly options?: { readonly schema?: unknown; readonly userDefinedTypeParser?: unknown };
-		} | null;
-	} | null;
+	readonly _runtimeDataModel?: unknown;
+	readonly _engineConfig?: unknown;
 }
 
 /** Marks a Prisma interactive-transaction client (`tx`): its transaction scope. */
@@ -131,19 +121,47 @@ const PRISMA_PG = "@prisma/adapter-pg";
 interface CheckedClient {
 	readonly client: PrismaInternals;
 	readonly models: Readonly<Record<string, DataModelModel>>;
+	readonly enums: Readonly<Record<string, { readonly dbName?: unknown }>>;
 	/** The schema of models without `@@schema`: the adapter's `schema` option, else `public`. */
 	readonly defaultSchema: string;
 	readonly globalOmit: Readonly<Record<string, unknown>> | undefined;
 	/** The Prisma schema the client was generated from. */
 	readonly inlineSchema: string;
+	/** The driver adapter factory the client was built with. */
+	readonly adapter: object;
+}
+
+function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /**
- * Refuse a Prisma client Rolebook cannot rely on: not a Prisma ORM 7 client, a transaction client,
- * an extended client (`$extends` can rewrite any query or result; Accelerate and read replicas are
- * extensions), another provider, Prisma Accelerate (`accelerateUrl`), a driver adapter other than
- * `@prisma/adapter-pg`, or a `userDefinedTypeParser` (it maps values Better Auth reads, while
- * Rolebook reads stored ones).
+ * A private field of the 7.10 client layout: it must exist (an own property, possibly unset); a
+ * missing field means another layout, which Rolebook cannot read safely.
+ */
+function field(owner: object, key: string, what: string): unknown {
+	if (!Object.hasOwn(owner, key))
+		refuse(
+			"ADAPTER_UNSUPPORTED",
+			`this Prisma Client does not have the layout Rolebook reads (${what} is missing); use @prisma/client ~7.10.1`,
+		);
+	return (owner as Record<string, unknown>)[key];
+}
+
+function wrongShape(what: string): never {
+	refuse(
+		"ADAPTER_UNSUPPORTED",
+		`this Prisma Client does not have the layout Rolebook reads (${what} has another shape); use @prisma/client ~7.10.1`,
+	);
+}
+
+/**
+ * Refuse a Prisma client Rolebook cannot rely on: not a Prisma ORM 7.10 client, a transaction
+ * client, an extended client (`$extends` can rewrite any query or result; Accelerate and read
+ * replicas are extensions), another provider, Prisma Accelerate (`accelerateUrl`), a driver adapter
+ * other than `@prisma/adapter-pg`, or a `userDefinedTypeParser` (it maps values Better Auth reads,
+ * while Rolebook reads stored ones). Every private field read is checked against the 7.10 layout:
+ * a field that is missing or of another shape is refused, not read as unset.
  */
 function checkClient(value: unknown): CheckedClient {
 	if ((typeof value !== "object" && typeof value !== "function") || value === null)
@@ -164,51 +182,50 @@ function checkClient(value: unknown): CheckedClient {
 			"ADAPTER_UNSUPPORTED",
 			"prisma cannot run interactive transactions; Better Auth's adapter and Rolebook's proofs need them",
 		);
-	const version = client._clientVersion;
-	const [major, minor] = typeof version === "string" ? version.split(".").map(Number) : [];
-	if (major !== 7 || minor === undefined || !(minor >= 10))
-		refuse(
-			"ADAPTER_UNSUPPORTED",
-			`prisma must be a Prisma ORM 7 client (@prisma/client ^7.10.1); this one is ${typeof version === "string" ? version : "of an unknown version"}`,
-		);
-	const extensions = client._extensions;
+	// An extended client is a proxy with another layout: name it as what it is first.
+	const extended = client._extensions;
 	if (
-		typeof extensions !== "object" ||
-		extensions === null ||
-		typeof extensions.isEmpty !== "function"
+		isRecord(extended) &&
+		typeof extended.isEmpty === "function" &&
+		(extended.isEmpty as () => unknown).call(extended) !== true
 	)
-		refuse(
-			"ADAPTER_UNSUPPORTED",
-			"this Prisma Client release does not expose its extensions, so Rolebook cannot tell whether queries are rewritten",
-		);
-	if ((extensions.isEmpty as () => unknown).call(extensions) !== true)
 		refuse(
 			"ADAPTER_UNSUPPORTED",
 			"prisma is an extended client ($extends): an extension can rewrite queries and results Better Auth relies on (Accelerate and read replicas are extensions); pass the client without extensions",
 		);
-	if (client._activeProvider !== "postgresql")
+	const version = field(client, "_clientVersion", "_clientVersion");
+	if (!supportedPrismaVersion(version))
 		refuse(
 			"ADAPTER_UNSUPPORTED",
-			`prisma must be a PostgreSQL client; its provider is ${String(client._activeProvider)}`,
+			`prisma must be a Prisma ORM 7.10 client (@prisma/client >=7.10.1 <7.11.0, no pre-release); this one is ${typeof version === "string" ? version : "of an unknown version"}`,
 		);
-	const engine = client._engineConfig;
-	if (typeof engine !== "object" || engine === null)
-		refuse("ADAPTER_UNSUPPORTED", "this Prisma Client release does not expose its driver adapter");
-	if (engine.accelerateUrl !== undefined)
+	const extensions = field(client, "_extensions", "_extensions");
+	if (!isRecord(extensions) || typeof extensions.isEmpty !== "function") wrongShape("_extensions");
+	if ((extensions.isEmpty as () => unknown).call(extensions) !== true)
+		refuse("ADAPTER_UNSUPPORTED", "prisma is an extended client ($extends)");
+	const provider = field(client, "_activeProvider", "_activeProvider");
+	if (provider !== "postgresql")
+		refuse(
+			"ADAPTER_UNSUPPORTED",
+			`prisma must be a PostgreSQL client; its provider is ${String(provider)}`,
+		);
+	const engine = field(client, "_engineConfig", "_engineConfig");
+	if (!isRecord(engine)) wrongShape("_engineConfig");
+	if (field(engine, "accelerateUrl", "_engineConfig.accelerateUrl") !== undefined)
 		refuse(
 			"ADAPTER_UNSUPPORTED",
 			"prisma connects through Prisma Accelerate (accelerateUrl): Rolebook cannot prove which database it reaches, and Accelerate may answer from a cache; use @prisma/adapter-pg",
 		);
-	const adapter = engine.adapter;
-	if (typeof adapter !== "object" || adapter === null)
+	const adapter = field(engine, "adapter", "_engineConfig.adapter");
+	if (!isRecord(adapter))
 		refuse("ADAPTER_UNSUPPORTED", "prisma has no driver adapter; use @prisma/adapter-pg");
 	if (adapter.adapterName !== PRISMA_PG || adapter.provider !== "postgres")
 		refuse(
 			"ADAPTER_UNSUPPORTED",
 			`prisma's driver adapter (${String(adapter.adapterName)}) is not supported for Sharing; use @prisma/adapter-pg over a pg pool or connection string`,
 		);
-	const pgOptions = adapter.options;
-	if (pgOptions !== undefined && (typeof pgOptions !== "object" || pgOptions === null))
+	const pgOptions = field(adapter, "options", "the @prisma/adapter-pg options");
+	if (pgOptions !== undefined && !isRecord(pgOptions))
 		refuse("ADAPTER_UNSUPPORTED", "prisma's @prisma/adapter-pg options are not an object");
 	const schemaOption = pgOptions?.schema;
 	if (schemaOption !== undefined && (typeof schemaOption !== "string" || schemaOption.length === 0))
@@ -218,27 +235,25 @@ function checkClient(value: unknown): CheckedClient {
 			"ADAPTER_UNSUPPORTED",
 			"prisma's @prisma/adapter-pg has a userDefinedTypeParser: it maps values Better Auth reads, while Rolebook reads stored ones",
 		);
-	const dataModel = client._runtimeDataModel;
-	const models = dataModel?.models;
-	if (typeof models !== "object" || models === null)
+	const dataModel = field(client, "_runtimeDataModel", "_runtimeDataModel");
+	if (!isRecord(dataModel) || !isRecord(dataModel.models) || !isRecord(dataModel.enums))
+		wrongShape("_runtimeDataModel");
+	const inlineSchema = field(engine, "inlineSchema", "_engineConfig.inlineSchema");
+	if (typeof inlineSchema !== "string" || !/\bdatasource\b/.test(inlineSchema))
 		refuse(
 			"ADAPTER_UNSUPPORTED",
-			"this Prisma Client does not expose its generated data model, which the binding reads Better Auth's tables from",
+			"this Prisma Client does not carry the Prisma schema it was generated from, which the collision check reads",
 		);
-	const inlineSchema = engine.inlineSchema;
-	if (typeof inlineSchema !== "string")
-		refuse(
-			"ADAPTER_UNSUPPORTED",
-			"this Prisma Client does not expose the Prisma schema it was generated from, which the collision check reads",
-		);
-	const omit = client._globalOmit;
+	const omit = field(client, "_globalOmit", "_globalOmit");
+	if (omit !== undefined && !isRecord(omit)) wrongShape("_globalOmit");
 	return {
 		inlineSchema,
 		client,
-		models: models as Record<string, DataModelModel>,
-		defaultSchema: schemaOption ?? "public",
-		globalOmit:
-			typeof omit === "object" && omit !== null ? (omit as Record<string, unknown>) : undefined,
+		adapter,
+		models: dataModel.models as Record<string, DataModelModel>,
+		enums: dataModel.enums as Record<string, { readonly dbName?: unknown }>,
+		defaultSchema: (schemaOption as string | undefined) ?? "public",
+		globalOmit: omit as Record<string, unknown> | undefined,
 	};
 }
 
@@ -352,54 +367,140 @@ function mapModel<F extends string>(
 	};
 }
 
-/** A double-quoted string literal of a Prisma schema. */
-const PRISMA_STRING = /"((?:[^"\\\n]|\\.)*)"/g;
-
-/**
- * What the application's Prisma schema creates by name, for the collision check: every model's table
- * with its column names (Prisma derives index, key and sequence names from them), and every string
- * literal of the schema the client was generated from (each `map:` name of an index, key or
- * constraint is one; a literal that names nothing only makes the check stricter).
- */
-function relationsOf(checked: CheckedClient): readonly OrmRelation[] {
-	const relations: OrmRelation[] = [];
-	for (const [name, model] of Object.entries(checked.models)) {
-		const table = model.dbName ?? name;
-		const schema = model.schema ?? checked.defaultSchema;
-		const columns = fieldsOf(model)
-			.filter((field) => field.kind === "scalar" || field.kind === "enum")
-			.map((field) => field.dbName ?? field.name)
-			.filter((column): column is string => typeof column === "string");
-		if (typeof table === "string" && typeof schema === "string")
-			relations.push(Object.freeze({ schema, name: table, columns: Object.freeze(columns) }));
-	}
-	for (const match of checked.inlineSchema.matchAll(PRISMA_STRING))
-		relations.push(
-			Object.freeze({ schema: undefined, name: (match[1] ?? "").replaceAll('\\"', '"') }),
-		);
-	return Object.freeze(relations);
+/** One top-level block of a Prisma schema (comments removed, string literals kept). */
+interface PslBlock {
+	readonly kind: string;
+	readonly name: string;
+	readonly body: string;
 }
 
 /**
- * With Better Auth's `experimental.joins` its Prisma adapter reads a joined model through a
- * relation field named after it (the lower-cased model key, or that with an `s`). Each such
- * relation field, on any model, must point at the very model this binding maps, or Better Auth
- * would read a joined user or member from another table than Rolebook does.
+ * The top-level blocks of a Prisma schema: `//` and `///` comments are removed outside string
+ * literals, and a block's body runs to its closing brace outside string literals.
  */
-function checkJoinFields(checked: CheckedClient, mapped: MappedModel<string>): void {
-	const lower = mapped.mapping.key.toLowerCase();
-	const names = new Set([lower, `${lower}s`]);
-	for (const [modelName, model] of Object.entries(checked.models))
-		for (const field of fieldsOf(model))
-			if (
-				field.kind === "object" &&
-				typeof field.name === "string" &&
-				names.has(field.name) &&
-				field.type !== mapped.prismaModel
-			)
-				mismatch(
-					`the Prisma relation field ${modelName}.${field.name} points at model ${String(field.type)}, not ${mapped.prismaModel}; Better Auth's joins would read that model as "${mapped.mapping.key}"`,
-				);
+function pslBlocks(schema: string): readonly PslBlock[] {
+	let text = "";
+	for (let at = 0; at < schema.length; at++) {
+		const char = schema[at] as string;
+		if (char === '"') {
+			const end = stringEnd(schema, at);
+			text += schema.slice(at, end);
+			at = end - 1;
+		} else if (char === "/" && schema[at + 1] === "/") {
+			while (at < schema.length && schema[at] !== "\n") at++;
+			text += "\n";
+		} else text += char;
+	}
+	const blocks: PslBlock[] = [];
+	const header = /(?:^|\n)[ \t]*([A-Za-z]+)[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*\{/g;
+	let match: RegExpExecArray | null = header.exec(text);
+	while (match !== null) {
+		let at = header.lastIndex;
+		while (at < text.length && text[at] !== "}")
+			at = text[at] === '"' ? stringEnd(text, at) : at + 1;
+		blocks.push({
+			kind: match[1] as string,
+			name: match[2] as string,
+			body: text.slice(header.lastIndex, at),
+		});
+		header.lastIndex = at + 1;
+		match = header.exec(text);
+	}
+	return blocks;
+}
+
+/** The index just after the string literal that starts at `at` (escapes `\"` and `\\` honoured). */
+function stringEnd(text: string, at: number): number {
+	let end = at + 1;
+	while (end < text.length && text[end] !== '"' && text[end] !== "\n")
+		end += text[end] === "\\" ? 2 : 1;
+	return end + 1;
+}
+
+const PSL_STRING = String.raw`"((?:[^"\\\n]|\\.)*)"`;
+
+function pslString(literal: string): string {
+	return literal.replace(/\\(.)/g, "$1");
+}
+
+/** The first string argument of attribute `@name(...)` or `@@name(...)` in `text`. */
+function attributeName(text: string, attribute: string): string | undefined {
+	const match = new RegExp(String.raw`${attribute}\(\s*(?:name\s*:\s*)?${PSL_STRING}`).exec(text);
+	return match === null ? undefined : pslString(match[1] ?? "");
+}
+
+/** The suffixes Prisma appends to a table and its columns for its default PostgreSQL names. */
+const PRISMA_SUFFIXES = Object.freeze(["_key", "_idx", "_fkey", "_seq"]);
+
+/**
+ * What the application's Prisma schema creates by name, for the collision check, schema-qualified:
+ *
+ * - each model's table (`@@map`, else its name, in `@@schema`, else the adapter's schema), also
+ *   for a model with `@@ignore` (Prisma Migrate still manages its table), with its columns, from
+ *   which Prisma derives its default index, key, foreign key and sequence names
+ *   (`<table>_<columns>_key`, `_idx`, `_fkey`, `_seq`, `<table>_pkey`, truncated to 63 bytes);
+ * - each view, and each enum's type (types share the relation namespace);
+ * - each implicit many-to-many table (`_<relation name>`, with its `_AB_pkey`, `_AB_unique` and
+ *   `_B_index` indexes), in any schema;
+ * - each `map:` argument (an explicit index, key or constraint name), in its model's schema.
+ *
+ * Names come from declared blocks and from `@@map`, `@map` and `map:` arguments only, never from
+ * another string literal (a `@default("...")`) or a comment.
+ */
+function relationsOf(checked: CheckedClient): readonly OrmRelation[] {
+	const relations: OrmRelation[] = [];
+	const add = (relation: OrmRelation) => relations.push(Object.freeze(relation));
+	const table = (schema: string, name: string, columns: readonly string[]) =>
+		add({
+			schema,
+			name,
+			derived: Object.freeze({ columns: Object.freeze(columns), suffixes: PRISMA_SUFFIXES }),
+		});
+	const manyToMany = (relation: string) => {
+		const name = `_${relation}`;
+		add({
+			schema: undefined,
+			name,
+			derived: Object.freeze({ columns: Object.freeze(["A", "B"]), suffixes: PRISMA_SUFFIXES }),
+		});
+		for (const index of [`${name}_AB_pkey`, `${name}_AB_unique`, `${name}_B_index`])
+			add({ schema: undefined, name: index });
+	};
+	// The generated data model: what the client itself maps.
+	for (const [name, model] of Object.entries(checked.models)) {
+		const dbName = model.dbName ?? name;
+		const schema = model.schema ?? checked.defaultSchema;
+		const fields = fieldsOf(model);
+		const columns = fields
+			.filter((field) => field.kind === "scalar" || field.kind === "enum")
+			.map((field) => field.dbName ?? field.name)
+			.filter((column): column is string => typeof column === "string");
+		if (typeof dbName === "string" && typeof schema === "string") table(schema, dbName, columns);
+		for (const field of fields)
+			if (field.kind === "object" && typeof field.relationName === "string")
+				manyToMany(field.relationName);
+	}
+	// The schema text: blocks the data model leaves out (`@@ignore`, views) and explicit names.
+	for (const block of pslBlocks(checked.inlineSchema)) {
+		if (block.kind !== "model" && block.kind !== "view" && block.kind !== "enum") continue;
+		const schema = attributeName(block.body, "@@schema") ?? checked.defaultSchema;
+		const name = attributeName(block.body, "@@map") ?? block.name;
+		if (block.kind === "enum") {
+			add({ schema, name });
+			continue;
+		}
+		const columns: string[] = [];
+		for (const line of block.body.split("\n")) {
+			const fieldMatch = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s+[A-Za-z_]/.exec(line);
+			if (fieldMatch !== null && !line.trimStart().startsWith("@"))
+				columns.push(attributeName(line, "@map") ?? (fieldMatch[1] as string));
+			for (const explicit of line.matchAll(new RegExp(String.raw`\bmap\s*:\s*${PSL_STRING}`, "g")))
+				add({ schema, name: pslString(explicit[1] ?? "") });
+		}
+		if (block.kind === "view") add({ schema, name });
+		else table(schema, name, columns);
+	}
+	return Object.freeze(relations);
 }
 
 /** A global `omit` on a mapped model hides fields from every one of Better Auth's reads. */
@@ -446,10 +547,15 @@ function rowsOf(result: unknown): readonly Readonly<Record<string, unknown>>[] {
 	throw new Error("the Prisma client returned no rows array");
 }
 
-/** The ORM transaction's own bound: the proof's deadline and its grace periods, then Prisma ends it. */
-function transactionOptions(): { readonly maxWait: number; readonly timeout: number } {
-	const ms = proofTimeout();
-	return { maxWait: ms, timeout: ms + 4_000 };
+/**
+ * A Prisma transaction of the startup checks, bounded by the budget left (`ms`): Prisma abandons
+ * starting it after `maxWait` (and rolls back a `BEGIN` its driver answers later), and ends it
+ * client-side `PROOF_GRACE_MS` after `timeout`'s budget; the server bounds it from its first
+ * statement (`boundSql`).
+ */
+function transactionOptions(ms: number): { readonly maxWait: number; readonly timeout: number } {
+	const bound = Math.max(1, Math.ceil(ms));
+	return { maxWait: bound, timeout: bound + PROOF_GRACE_MS };
 }
 
 function probeOf(client: PrismaInternals): OrmProbe {
@@ -459,8 +565,8 @@ function probeOf(client: PrismaInternals): OrmProbe {
 			rowsOf(await handle.$queryRawUnsafe(text, ...values));
 	return Object.freeze({
 		query: bind(client as unknown as RawClient),
-		transaction: <T>(run: (query: OrmProbeQuery) => Promise<T>): Promise<T> =>
-			(client as unknown as Transacts).$transaction((tx) => run(bind(tx)), transactionOptions()),
+		transaction: <T>(run: (query: OrmProbeQuery) => Promise<T>, ms = proofTimeout()): Promise<T> =>
+			(client as unknown as Transacts).$transaction((tx) => run(bind(tx)), transactionOptions(ms)),
 	});
 }
 
@@ -471,101 +577,160 @@ WHERE l.pid = pg_backend_pid() AND l.locktype = 'relation' AND l.granted
   AND c.relnamespace NOT IN ('pg_catalog'::regnamespace, 'information_schema'::regnamespace)`;
 /** The partitions of a partitioned table (none for a plain table): a query on it may lock them too. */
 const PARTITIONS_SQL = "SELECT relid::oid::text AS oid FROM pg_partition_tree($1::oid::regclass)";
-/** How many rows of each table the binding compares, read through Prisma and through SQL. */
-const SAMPLE = 25;
+/** The SQL text another backend last ran, as the server recorded it (`pg_stat_activity`). */
+const ACTIVITY_SQL =
+	"SELECT query, current_setting('track_activities') AS tracking, current_setting('track_activity_query_size') AS size FROM pg_stat_activity WHERE pid = $1::int";
 
 /**
- * Prove through the Prisma client itself that Better Auth's model queries read the tables Rolebook
- * checked: in one read-only, repeatable-read Prisma transaction, each model's `findFirst` takes a
- * relation lock on exactly that table (by OID, partitions aside), and up to `SAMPLE` rows read
- * through the model hold, field by field, the values Rolebook reads from the mapped columns.
+ * The exact statement Prisma 7.10's query compiler emits for
+ * `findFirst({ where: { <id>: $1 }, select: { <field>: true } })`: every identifier quoted and
+ * schema-qualified, the primary key selected with the field (in either order), then optionally one
+ * trailing SQL comment (`comments`, sqlcommenter).
+ */
+function compiledSelect(sql: string, table: string, idColumn: string, column: string): boolean {
+	const text = sql.replace(/\s*\/\*(?:(?!\*\/)[\s\S])*\*\/\s*$/, "");
+	const id = `${table}.${quote(idColumn)}`;
+	const field = `${table}.${quote(column)}`;
+	const lists = idColumn === column ? [id] : [`${id}, ${field}`, `${field}, ${id}`, field];
+	return lists.some(
+		(list) => text === `SELECT ${list} FROM ${table} WHERE ${id} = $1 LIMIT $2 OFFSET $3`,
+	);
+}
+
+/**
+ * Prove through the Prisma client itself that Better Auth's model queries read the tables and
+ * columns Rolebook checked, independently of the rows they hold: in one read-only Prisma
+ * transaction, each model's `findFirst` takes a relation lock on exactly that table (by OID,
+ * partitions aside), and for each field Rolebook reads, the SQL Prisma compiled for a `findFirst`
+ * selecting that field names exactly the mapped schema-qualified table, the mapped `id` column and
+ * the mapped column. The SQL is read from `pg_stat_activity` (the transaction's backend sits idle in
+ * the transaction, showing the last statement it ran) by an autocommit query of the same client,
+ * so of the same role; the check needs a second Prisma connection meanwhile.
  */
 function verifierOf(
 	client: PrismaInternals,
 	user: MappedModel<(typeof USER_FIELDS)[number]>,
 	member: MappedModel<(typeof MEMBER_FIELDS)[number]>,
-): (tables: ResolvedModelTables) => Promise<void> {
-	return async (tables) => {
+): NonNullable<OrmBindingInternals["verifyModels"]> {
+	return async (tables, ms) => {
 		const checks = [
 			{ what: "user", mapped: user as MappedModel<string>, oid: tables.user },
 			{ what: "member", mapped: member as MappedModel<string>, oid: tables.member },
 		];
 		try {
-			await (client as unknown as Transacts).$transaction(
-				async (tx) => {
-					await tx.$queryRawUnsafe(boundSql(proofTimeout()));
-					await tx.$queryRawUnsafe("SET TRANSACTION READ ONLY");
-					const locked = async () =>
-						new Set(
-							rowsOf(await tx.$queryRawUnsafe(LOCKED_TABLES_SQL)).map((row) => String(row.oid)),
+			await (client as unknown as Transacts).$transaction(async (tx) => {
+				await tx.$queryRawUnsafe(boundSql(ms));
+				await tx.$queryRawUnsafe("SET TRANSACTION READ ONLY");
+				const pid = Number(
+					rowsOf(await tx.$queryRawUnsafe("SELECT pg_backend_pid() AS pid"))[0]?.pid,
+				);
+				const compiled = async (): Promise<string> => {
+					const row = rowsOf(
+						await (client as unknown as RawClient).$queryRawUnsafe(ACTIVITY_SQL, pid),
+					)[0];
+					const query = row?.query;
+					if (row?.tracking !== "on")
+						mismatch(
+							"track_activities is off, so Rolebook cannot read the SQL the Prisma client runs; turn it on (the PostgreSQL default)",
 						);
-					for (const { what, mapped, oid } of checks) {
-						const delegate = tx[mapped.mapping.key] as
-							| {
-									findFirst(args: unknown): Promise<unknown>;
-									findMany(args: unknown): Promise<unknown>;
-							  }
-							| undefined;
-						if (delegate === undefined || typeof delegate.findFirst !== "function")
-							mismatch(`the Prisma client has no model delegate prisma.${mapped.mapping.key}`);
-						const fields = Object.entries(mapped.mapping.fieldKeys);
-						const select = Object.fromEntries(fields.map(([, key]) => [key, true]));
-						const idKey = mapped.mapping.fieldKeys.id ?? "id";
-						const before = await locked();
-						// A key no row has: the query reads nothing, but locks the table it reads.
-						await delegate.findFirst({ where: { [idKey]: crypto.randomUUID() }, select });
-						const added = [...(await locked())].filter((relation) => !before.has(relation));
-						const partitions = new Set([
-							oid,
-							...rowsOf(await tx.$queryRawUnsafe(PARTITIONS_SQL, oid)).map((row) =>
-								String(row.oid),
-							),
-						]);
-						if (!added.includes(oid) || added.some((relation) => !partitions.has(relation)))
+					if (typeof query !== "string" || query === "<insufficient privilege>")
+						mismatch(
+							"the Prisma client's role cannot read the SQL of its own connections in pg_stat_activity (Rolebook proves the column mapping from it)",
+						);
+					if (Buffer.byteLength(query) >= Number(row?.size) - 1)
+						mismatch(
+							"the SQL the Prisma client runs is longer than track_activity_query_size, so Rolebook cannot read it whole; raise track_activity_query_size",
+						);
+					return query;
+				};
+				const locked = async () =>
+					new Set(
+						rowsOf(await tx.$queryRawUnsafe(LOCKED_TABLES_SQL)).map((row) => String(row.oid)),
+					);
+				for (const { what, mapped, oid } of checks) {
+					const delegate = tx[mapped.mapping.key] as
+						| { findFirst(args: unknown): Promise<unknown> }
+						| undefined;
+					if (delegate === undefined || typeof delegate.findFirst !== "function")
+						mismatch(`the Prisma client has no model delegate prisma.${mapped.mapping.key}`);
+					const fields = Object.entries(mapped.mapping.fieldKeys);
+					const idKey = mapped.mapping.fieldKeys.id ?? "id";
+					const columns = mapped.columns as Record<string, string>;
+					const table = `${quote(mapped.table.schema)}.${quote(mapped.table.name)}`;
+					const before = await locked();
+					// A key no row has: the query reads nothing, but locks the table it reads.
+					const missing = crypto.randomUUID();
+					await delegate.findFirst({
+						where: { [idKey]: missing },
+						select: Object.fromEntries(fields.map(([, key]) => [key, true])),
+					});
+					const added = [...(await locked())].filter((relation) => !before.has(relation));
+					const partitions = new Set([
+						oid,
+						...rowsOf(await tx.$queryRawUnsafe(PARTITIONS_SQL, oid)).map((row) => String(row.oid)),
+					]);
+					if (!added.includes(oid) || added.some((relation) => !partitions.has(relation)))
+						mismatch(
+							`Better Auth's ${what} model (prisma.${mapped.mapping.key}) reads another table than ${table} through the Prisma client`,
+						);
+					for (const [field, key] of fields) {
+						await delegate.findFirst({ where: { [idKey]: missing }, select: { [key]: true } });
+						const sql = await compiled();
+						if (!compiledSelect(sql, table, columns.id as string, columns[field] as string))
 							mismatch(
-								`Better Auth's ${what} model (prisma.${mapped.mapping.key}) reads another table than ${quote(mapped.table.schema)}.${quote(mapped.table.name)} through the Prisma client`,
+								`Better Auth's ${what}.${field} (prisma.${mapped.mapping.key}.${key}) is not read from ${table}.${quote(columns[field] as string)} through the Prisma client; Prisma ran: ${sql}`,
 							);
-						const rows = rowsOf(
-							await delegate.findMany({ take: SAMPLE, orderBy: { [idKey]: "asc" }, select }),
-						);
-						if (rows.length === 0) continue;
-						const idColumn = (mapped.columns as Record<string, string>).id as string;
-						const stored = rowsOf(
-							await tx.$queryRawUnsafe(
-								`SELECT ${fields
-									.map(
-										([field]) =>
-											`${quote((mapped.columns as Record<string, string>)[field] as string)}::text AS ${quote(field)}`,
-									)
-									.join(
-										", ",
-									)} FROM ${quote(mapped.table.schema)}.${quote(mapped.table.name)} WHERE ${quote(idColumn)}::text IN (SELECT jsonb_array_elements_text($1::text::jsonb))`,
-								JSON.stringify(rows.map((row) => String(row[idKey]))),
-							),
-						);
-						const byId = new Map(stored.map((row) => [String(row.id), row]));
-						for (const row of rows) {
-							const columns = byId.get(String(row[idKey]));
-							for (const [field, key] of fields) {
-								const through = row[key];
-								const text = through === null || through === undefined ? null : String(through);
-								if (columns === undefined || (columns[field] ?? null) !== text)
-									mismatch(
-										`Better Auth's ${what}.${field} (prisma.${mapped.mapping.key}.${key}) reads another value through the Prisma client than Rolebook reads from ${quote(mapped.table.name)}.${quote((mapped.columns as Record<string, string>)[field] as string)}`,
-									);
-							}
-						}
 					}
-				},
-				{ ...transactionOptions(), isolationLevel: "RepeatableRead" },
-			);
+				}
+			}, transactionOptions(ms));
 		} catch (error) {
 			if (error instanceof RolebookConfigurationError) throw error;
+			if (hasSqlState(error, "57014")) throw error;
 			mismatch(
 				`Better Auth's user or member model cannot be read through the Prisma client as mapped: ${(error as Error)?.message ?? String(error)}`,
 			);
 		}
 	};
+}
+
+/**
+ * The driver adapter's provenance, checked once the kit is built: it must be an instance of
+ * `PrismaPg` from the `@prisma/adapter-pg` this package resolves (loaded only here, lazily), at a
+ * supported version. The client itself is a proxy over plain objects, so its own provenance cannot be
+ * checked: the application process is trusted for the objects it passes (docs/SECURITY_MODEL.md).
+ */
+async function admitAdapter(adapter: object): Promise<void> {
+	let PrismaPg: unknown;
+	let manifest: { readonly name?: unknown; readonly version?: unknown } | undefined;
+	try {
+		PrismaPg = (await import("@prisma/adapter-pg")).PrismaPg;
+		const [{ createRequire }, { readFileSync }, { dirname, join }] = await Promise.all([
+			import("node:module"),
+			import("node:fs"),
+			import("node:path"),
+		]);
+		const main = createRequire(import.meta.url).resolve("@prisma/adapter-pg");
+		manifest = JSON.parse(readFileSync(join(dirname(main), "..", "package.json"), "utf8"));
+	} catch (error) {
+		refuse(
+			"ADAPTER_UNSUPPORTED",
+			`@prisma/adapter-pg cannot be loaded next to @rolebook/better-auth: ${(error as Error)?.message ?? String(error)}`,
+		);
+	}
+	if (
+		manifest?.name !== PRISMA_PG ||
+		typeof PrismaPg !== "function" ||
+		!(adapter instanceof PrismaPg)
+	)
+		refuse(
+			"ADAPTER_UNSUPPORTED",
+			"prisma's driver adapter is not a PrismaPg of the @prisma/adapter-pg installed with @rolebook/better-auth; build the client with new PrismaPg(...) from that package",
+		);
+	if (!supportedPrismaVersion(manifest.version))
+		refuse(
+			"ADAPTER_UNSUPPORTED",
+			`@prisma/adapter-pg must be >=7.10.1 <7.11.0 (no pre-release); the installed one is ${String(manifest.version)}`,
+		);
 }
 
 /**
@@ -576,8 +741,9 @@ function verifierOf(
  * client over `@prisma/adapter-pg` without extensions, a transaction client, Accelerate, a global
  * `omit` on the user or member model or a `userDefinedTypeParser` (`ADAPTER_UNSUPPORTED`); a
  * malformed option (`INVALID_OPTIONS`); a data model without Better Auth's user or member model or
- * one of the fields Rolebook reads, user and member tables in different schemas, or a relation
- * field Better Auth's joins would follow to another model (`IDENTITY_SCHEMA_MISMATCH`).
+ * one of the fields Rolebook reads, or user and member tables in different schemas
+ * (`IDENTITY_SCHEMA_MISMATCH`). Better Auth's native joins (`advanced.database.joins`) are refused at
+ * `rolebook(kit)` init.
  */
 export function createPrismaPostgresAuthBinding(
 	options: CreatePrismaPostgresAuthBindingOptions,
@@ -600,7 +766,6 @@ export function createPrismaPostgresAuthBinding(
 	if (user.prismaModel === member.prismaModel)
 		mismatch(`Better Auth's user and member models are the same Prisma model ${user.prismaModel}`);
 	for (const mapped of [user, member] as const) {
-		checkJoinFields(checked, mapped as MappedModel<string>);
 		checkOmit(checked, mapped as MappedModel<string>);
 	}
 	if (user.table.schema !== member.table.schema)
@@ -655,6 +820,7 @@ export function createPrismaPostgresAuthBinding(
 			member: member.mapping,
 			relations: relationsOf(checked),
 			verifyModels: verifierOf(client, user, member),
+			admit: () => admitAdapter(checked.adapter),
 		}),
 	);
 	return binding;

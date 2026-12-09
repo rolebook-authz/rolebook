@@ -89,8 +89,8 @@
         "react-dom-18": "npm:react-dom@18.3.1",
       },
       "peerDependencies": {
-        "@prisma/adapter-pg": "^7.10.1",
-        "@prisma/client": "^7.10.1",
+        "@prisma/adapter-pg": "~7.10.1",
+        "@prisma/client": "~7.10.1",
         "@rolebook/client": "^1.0.0",
         "@rolebook/core": "^1.0.0",
         "@rolebook/react": "^1.0.0",

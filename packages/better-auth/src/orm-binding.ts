@@ -22,8 +22,12 @@ export type OrmProbeQuery = (
 export interface OrmProbe {
 	/** One autocommit statement. */
 	readonly query: OrmProbeQuery;
-	/** One interactive transaction of the ORM, with a query function bound to it. */
-	transaction<T>(run: (query: OrmProbeQuery) => Promise<T>): Promise<T>;
+	/**
+	 * One interactive transaction of the ORM, with a query function bound to it. `ms` is the time
+	 * left in the startup budget: an ORM that bounds its own transactions (Prisma's `maxWait` and
+	 * `timeout`) bounds this one by it.
+	 */
+	transaction<T>(run: (query: OrmProbeQuery) => Promise<T>, ms?: number): Promise<T>;
 }
 
 /** Where one Better Auth model lives, as the ORM addresses it. */
@@ -34,14 +38,14 @@ export interface OrmModelMapping {
 	readonly fieldKeys: Readonly<Record<string, string>>;
 }
 
-/** A relation (table, index, view, sequence) the ORM's schema declares, and its schema if any. */
+/** A relation (table, index, view, sequence, type) the ORM's schema declares, and its schema if any. */
 export interface OrmRelation {
 	readonly schema: string | undefined;
 	readonly name: string;
 	/**
-	 * A table's column names, when the ORM names the table's indexes, keys and sequences itself
-	 * (Prisma: `<table>_<columns>_idx`, `_key`, `_fkey`, `_seq`, `<table>_pkey`): any such name a
-	 * migration creates collides too.
+	 * A table whose index, key and constraint names the ORM derives itself (Prisma:
+	 * `<table>_<columns><suffix>` and `<table>_pkey`, truncated to 63 bytes): its column names and
+	 * the suffixes. Any such name a migration creates collides too.
 	 */
 	readonly columns?: readonly string[];
 	/**
@@ -49,6 +53,10 @@ export interface OrmRelation {
 	 * indexes, so only a table of its name collides with it. Absent for a relation.
 	 */
 	readonly kind?: "type";
+	readonly derived?: {
+		readonly columns: readonly string[];
+		readonly suffixes: readonly string[];
+	};
 }
 
 /** How refusals name the ORM side, so each arm's messages speak its own terms. */
@@ -104,7 +112,6 @@ export interface ResolvedModelTables {
 }
 
 export interface OrmBindingInternals {
-	readonly kind: OrmKind;
 	readonly labels: OrmLabels;
 	readonly database: DBAdapterInstance;
 	readonly probe: OrmProbe;
@@ -122,9 +129,14 @@ export interface OrmBindingInternals {
 	readonly nonBaseTables?: ReadonlyMap<string, string>;
 	/**
 	 * After the catalog checks: prove, through the ORM's own model queries, that it reads the very
-	 * tables (and values) Rolebook checked. Refuses with `IDENTITY_SCHEMA_MISMATCH`; writes nothing.
+	 * tables and columns Rolebook checked. Refuses with `IDENTITY_SCHEMA_MISMATCH`; writes nothing.
 	 */
-	readonly verifyModels?: (tables: ResolvedModelTables) => Promise<void>;
+	readonly verifyModels?: (tables: ResolvedModelTables, ms: number) => Promise<void>;
+	/**
+	 * Before any I/O, at kit construction: checks that need the ORM's own installed packages (Prisma:
+	 * the driver adapter's class and version). Refuses with `ADAPTER_UNSUPPORTED`.
+	 */
+	readonly admit?: () => Promise<void>;
 }
 
 const REGISTRY = new WeakMap<object, OrmBindingInternals>();
@@ -133,7 +145,7 @@ const DATABASES = new WeakMap<object, OrmKind>();
 /** Internal: register a binding a binding factory built. */
 export function registerOrmBinding(binding: object, internals: OrmBindingInternals): void {
 	REGISTRY.set(binding, internals);
-	DATABASES.set(internals.database, internals.kind);
+	DATABASES.set(internals.database, internals.labels.kind);
 }
 
 /** Internal: the binding's private state, or undefined for anything else (a forged object). */

@@ -12,7 +12,6 @@ import {
 	type OrmProbe,
 	type OrmProbeQuery,
 	type OrmRelation,
-	ormBindingDatabaseKind,
 	ormBindingInternals,
 	registerOrmBinding,
 } from "./orm-binding.js";
@@ -52,10 +51,5 @@ export function registerDrizzleBinding(
 /** Internal: the Drizzle binding's private state, or undefined for anything else. */
 export function drizzleBindingInternals(value: unknown): DrizzleBindingInternals | undefined {
 	const internals = ormBindingInternals(value);
-	return internals?.kind === "drizzle" ? internals : undefined;
-}
-
-/** Internal: whether `value` is the `database` of a registered Drizzle binding. */
-export function isDrizzleBindingDatabase(value: unknown): boolean {
-	return ormBindingDatabaseKind(value) === "drizzle";
+	return internals?.labels.kind === "drizzle" ? internals : undefined;
 }
