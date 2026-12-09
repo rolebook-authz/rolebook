@@ -142,8 +142,12 @@ describe("pinned actionlint", () => {
 		expect(existsSync(join(root, ".github/actionlint.yaml"))).toBe(false);
 		const expected = "$" + "{{ fromJSON(vars.CI_RUNNER || '\"ubuntu-24.04\"') }}";
 		// npm OIDC trusted publishing and provenance require GitHub-hosted runners and must never
-		// accept a self-hosted runner override via vars.CI_RUNNER.
-		const hostedOnly = new Set([".github/workflows/npm-publish.yml"]);
+		// accept a self-hosted runner override via vars.CI_RUNNER. The Better Auth compatibility
+		// matrix installs unlocked registry code, so it must not land on a persistent runner either.
+		const hostedOnly = new Set([
+			".github/workflows/npm-publish.yml",
+			".github/workflows/better-auth-compat.yml",
+		]);
 		for (const file of await workflowFiles(root)) {
 			const text = readFileSync(join(root, file), "utf8");
 			const requiredRunner = hostedOnly.has(file) ? "ubuntu-24.04" : expected;

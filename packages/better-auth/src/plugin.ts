@@ -504,9 +504,9 @@ function checkOrmModels(
  * `createPostgresBetterAuthSharing()`, `createSqliteBetterAuthSharing()`,
  * `createDrizzleBetterAuthSharing()` or `createPrismaBetterAuthSharing()`. Its `init` runs no
  * DDL and no I/O: it refuses a different database object, adapter-backed (ORM) databases other than
- * the kit's own ORM auth binding, stateless sessions, a missing organization plugin, an
- * organization plugin that does not serve the member-removal paths (unless `options.memberRemoval`
- * is `"retain"`), Better Auth model names that disagree with an ORM binding, and model-name
+ * the kit's own ORM auth binding, stateless sessions, a missing organization plugin, plugins with
+ * which Better Auth would not serve the member-removal paths (unless `options.memberRemoval` is
+ * `"retain"`), Better Auth model names that disagree with an ORM binding, and model-name
  * collisions. Unless
  * `options.memberRemoval` is `"retain"`, it revokes a removed member's resource memberships (and,
  * with delegated operations, their delegation grants) after Better Auth's
@@ -657,14 +657,16 @@ export function rolebook<TKit extends AnyBetterAuthSharingKit>(
 					"ORGANIZATION_PLUGIN_REQUIRED",
 					"the Better Auth organization plugin supplies the tenant",
 				);
-			// The cleanup is an after-hook matched by path: if the organization plugin stopped serving
-			// one of those paths, the hook would never run and removed members would keep their access.
+			// The cleanup is an after-hook matched by path: if Better Auth stopped serving one of those
+			// paths (renamed upstream, or replaced by a later plugin's endpoint under the same key), the
+			// hook would never run and removed members would keep their access.
 			if (memberRemoval === "revoke") {
-				const missing = missingMemberRemovalPaths(organizationPlugins);
+				// Every plugin, in order: a later plugin can replace an organization endpoint by key.
+				const missing = missingMemberRemovalPaths(ctx.options.plugins ?? []);
 				if (missing.length > 0)
 					throw new RolebookConfigurationError(
 						"BETTER_AUTH_INCOMPATIBLE",
-						`the Better Auth organization plugin does not serve ${missing.join(" and ")}, which member-removal cleanup depends on; use a supported better-auth version or memberRemoval: "retain"`,
+						`Better Auth does not serve ${missing.join(" and ")} with these plugins, which member-removal cleanup depends on; use a supported better-auth version or memberRemoval: "retain"`,
 					);
 			}
 			if (orm !== undefined) checkOrmModels(orm, ctx.tables as never);

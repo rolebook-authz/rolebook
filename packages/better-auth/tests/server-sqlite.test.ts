@@ -186,9 +186,30 @@ describe("construction and init refusals", () => {
 	 * The real organization plugin with one endpoint taken away, or served under another path: what
 	 * an upstream rename would look like to `init`.
 	 */
-	function organizationWithout(key: "removeMember" | "leaveOrganization", renamedTo?: string) {
+	const REMOVE_MEMBER = "/organization/remove-member";
+	const LEAVE = "/organization/leave";
+
+	/** The real organization plugin's endpoints, each with its key, found by its served path. */
+	function organizationEndpoints() {
 		const plugin = organization();
 		const endpoints: Record<string, unknown> = { ...plugin.endpoints };
+		const keyOf = (path: string) => {
+			const key = Object.keys(endpoints).find(
+				(name) => (endpoints[name] as { readonly path?: unknown }).path === path,
+			);
+			if (key === undefined) throw new Error(`the organization plugin does not serve ${path}`);
+			return key;
+		};
+		return { plugin, endpoints, keyOf };
+	}
+
+	/**
+	 * The real organization plugin with the endpoint serving `path` taken away, optionally served
+	 * again under `renamedTo`: what an upstream rename of that path would look like to `init`.
+	 */
+	function organizationWithout(path: string, renamedTo?: string) {
+		const { plugin, endpoints, keyOf } = organizationEndpoints();
+		const key = keyOf(path);
 		delete endpoints[key];
 		if (renamedTo !== undefined)
 			endpoints[`${key}Renamed`] = createAuthEndpoint(renamedTo, { method: "POST" }, async () => ({
@@ -201,7 +222,7 @@ describe("construction and init refusals", () => {
 		const { own, kit } = await ownKit();
 		const missing = (await rejection(
 			createAuth(kit, own, {
-				plugins: [organizationWithout("removeMember"), rolebook(kit)],
+				plugins: [organizationWithout(REMOVE_MEMBER), rolebook(kit)],
 			}).$context,
 		)) as RolebookConfigurationError;
 		expect(missing).toBeInstanceOf(RolebookConfigurationError);
@@ -210,15 +231,53 @@ describe("construction and init refusals", () => {
 		expect(missing.message).not.toContain("/organization/leave");
 		const renamed = (await rejection(
 			createAuth(kit, own, {
-				plugins: [
-					organizationWithout("leaveOrganization", "/organization/leave-organization"),
-					rolebook(kit),
-				],
+				plugins: [organizationWithout(LEAVE, "/organization/leave-organization"), rolebook(kit)],
 			}).$context,
 		)) as RolebookConfigurationError;
 		expect(renamed.code).toBe("BETTER_AUTH_INCOMPATIBLE");
-		expect(renamed.message).toContain("/organization/leave,");
+		expect(renamed.message).toContain(`${LEAVE} with these plugins`);
 		expect(renamed.message).not.toContain("/organization/remove-member");
+	});
+
+	test("a later plugin that replaces an organization endpoint's key with another path refuses startup", async () => {
+		const { own, kit } = await ownKit();
+		const { keyOf } = organizationEndpoints();
+		// Better Auth merges plugin endpoints by key in plugin order: this one wins, and nothing serves
+		// /organization/remove-member any more, although the organization plugin still declares it.
+		const override = {
+			id: "remove-member-override",
+			endpoints: {
+				[keyOf(REMOVE_MEMBER)]: createAuthEndpoint(
+					"/organization/remove-member-v2",
+					{ method: "POST" },
+					async () => ({ ok: true }),
+				),
+			},
+		};
+		const error = (await rejection(
+			createAuth(kit, own, { plugins: [organization(), override, rolebook(kit)] }).$context,
+		)) as RolebookConfigurationError;
+		expect(error.code).toBe("BETTER_AUTH_INCOMPATIBLE");
+		expect(error.message).toContain(REMOVE_MEMBER);
+		expect(error.message).not.toContain(LEAVE);
+		// The same plugin placed before the organization plugin is overridden by it and changes nothing.
+		const context = await createAuth(kit, own, {
+			plugins: [override, organization(), rolebook(kit)],
+		}).$context;
+		expect(pluginIds(context)).toContain("rolebook");
+	});
+
+	test("an endpoint whose key changes but whose path stays is still served, so init accepts it", async () => {
+		const { own, kit } = await ownKit();
+		const { plugin, endpoints, keyOf } = organizationEndpoints();
+		for (const path of [REMOVE_MEMBER, LEAVE]) {
+			const key = keyOf(path);
+			endpoints[`${key}Renamed`] = endpoints[key];
+			delete endpoints[key];
+		}
+		const renamedKeys = { ...plugin, endpoints } as unknown as ReturnType<typeof organization>;
+		const context = await createAuth(kit, own, { plugins: [renamedKeys, rolebook(kit)] }).$context;
+		expect(pluginIds(context)).toContain("rolebook");
 	});
 
 	test('with memberRemoval: "retain" the member-removal paths are not required', async () => {
@@ -226,7 +285,7 @@ describe("construction and init refusals", () => {
 		const plugin = rolebook(kit, { memberRemoval: "retain" });
 		expect(plugin.hooks.after).toEqual([]);
 		const context = await createAuth(kit, own, {
-			plugins: [organizationWithout("removeMember"), plugin],
+			plugins: [organizationWithout(REMOVE_MEMBER), plugin],
 		}).$context;
 		expect(pluginIds(context)).toContain("rolebook");
 	});

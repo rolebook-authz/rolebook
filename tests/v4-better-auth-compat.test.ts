@@ -1,97 +1,167 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import {
 	existsSync,
-	lstatSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	readlinkSync,
 	realpathSync,
+	rmSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import {
 	betterAuthRoot,
 	bunInstaller,
+	type CompatError,
 	type CompatResult,
 	declaredPeerRange,
 	expandScript,
+	failureSummary,
 	fetchPackument,
 	type Installer,
-	type Lane,
 	isListFiles,
+	type Lane,
+	linkProblem,
 	lockedIntegrity,
 	lockedVersion,
 	loadMismatches,
+	MARKER_NAME,
+	markerPath,
 	matrixEntry,
 	type Packument,
 	parseLanes,
+	parseProbeReport,
 	parseRunArgs,
 	parseTestCounts,
 	peerFloor,
+	readProbeReports,
+	recoverWorkspace,
 	reportFileName,
 	resolveForWorkspace,
+	resolveLanes,
 	resolveSpec,
 	restoreLinks,
+	restoreWorkspace,
 	rootsFromListFiles,
 	type Runner,
 	runCompat,
+	safeWorkBase,
+	sha512Integrity,
 	streamingRunner,
 	summaryMarkdown,
-	takeProbeReports,
+	unresolvedEntry,
+	verifyInstalledTarball,
 	versionAt,
+	workspaceContext,
 	workspaceLinks,
 } from "../.github/scripts/better-auth-compat";
 
 const PINNED = "1.0.0";
-const integrityOf = (version: string) => `sha512-${Buffer.from(version).toString("base64")}`;
-const PACKUMENT: Packument = {
-	"dist-tags": { latest: "1.2.0", beta: "2.0.0-beta.1", canary: "0.9.0-canary.1", odd: "1.3.0" },
-	versions: {
-		"0.9.0-canary.1": { dist: { integrity: integrityOf("0.9.0-canary.1") } },
-		"1.0.0": { dist: { integrity: integrityOf("1.0.0") } },
-		"1.2.0": { dist: { integrity: integrityOf("1.2.0") } },
-		"2.0.0-beta.1": { dist: { integrity: integrityOf("2.0.0-beta.1") } },
-		"1.3.0": { dist: {} },
-	},
-};
-const CONTEXT = { peerRange: ">=1.0.0 <2", pinned: PINNED };
+
+/** Every fixture directory lives under one temporary directory, removed after the file's tests. */
+const FIXTURES = mkdtempSync(join(tmpdir(), "rolebook-ba-fixtures-"));
+afterAll(() => rmSync(FIXTURES, { recursive: true, force: true }));
+function tempDir(prefix: string): string {
+	return mkdtempSync(join(FIXTURES, prefix));
+}
+const BUN = process.execPath;
 
 function write(path: string, content: string): void {
 	mkdirSync(dirname(path), { recursive: true });
 	writeFileSync(path, content);
 }
 
+/** The files of the fake better-auth release `version`: what its tarball and an install hold. */
 function fakeBetterAuth(directory: string, version: string): string {
+	// 1.5.0 maps its package.json export elsewhere, so resolution from a workspace misses the root.
+	const exports =
+		version === "1.5.0"
+			? { exports: { "./package.json": "./nested/package.json", ".": "./index.js" } }
+			: {};
 	write(
 		join(directory, "package.json"),
-		JSON.stringify({ name: "better-auth", version, type: "module", main: "index.js" }),
+		JSON.stringify({ name: "better-auth", version, type: "module", main: "index.js", ...exports }),
 	);
+	if (version === "1.5.0") write(join(directory, "nested", "package.json"), '{"version":"1.5.0"}');
 	write(join(directory, "index.js"), `export const version = ${JSON.stringify(version)};\n`);
 	return directory;
 }
+
+/** A fake registry: one real gzipped tarball per version, with its real SHA-512 integrity. */
+const REGISTRY = tempDir("rolebook-ba-registry-");
+const VERSIONS = ["0.9.0-canary.1", "1.0.0", "1.1.0-rc.1", "1.2.0", "1.5.0", "2.0.0-beta.1"];
+const TARBALLS: Record<string, Uint8Array> = {};
+for (const version of VERSIONS) {
+	const source = join(REGISTRY, `src-${version}`);
+	fakeBetterAuth(join(source, "package"), version);
+	const archive = join(REGISTRY, `${version}.tgz`);
+	spawnSync("tar", ["-czf", archive, "-C", source, "package"], {
+		env: { ...process.env, COPYFILE_DISABLE: "1" },
+	});
+	TARBALLS[version] = new Uint8Array(readFileSync(archive));
+}
+const tarballUrl = (version: string) =>
+	`https://registry.example/better-auth/-/better-auth-${version}.tgz`;
+const integrityOf = (version: string) => sha512Integrity(TARBALLS[version] ?? new Uint8Array());
+const PACKUMENT: Packument = {
+	"dist-tags": {
+		latest: "1.2.0",
+		beta: "2.0.0-beta.1",
+		stale: "1.1.0-rc.1",
+		canary: "0.9.0-canary.1",
+		odd: "1.3.0",
+		untarred: "1.4.0",
+		weird: "latest-ish",
+	},
+	versions: {
+		...Object.fromEntries(
+			VERSIONS.map((version) => [
+				version,
+				{ dist: { integrity: integrityOf(version), tarball: tarballUrl(version) } },
+			]),
+		),
+		"1.3.0": { dist: {} },
+		"1.4.0": { dist: { integrity: "sha512-x" } },
+	},
+};
+const CONTEXT = { peerRange: ">=1.0.0 <2", pinned: PINNED };
+
+const fetchOk = (async (url: string) => {
+	if (url.endsWith("/better-auth")) return Response.json(PACKUMENT);
+	const version = /better-auth-(.+)\.tgz$/.exec(url)?.[1];
+	const bytes = version === undefined ? undefined : TARBALLS[version];
+	return bytes === undefined ? new Response("no", { status: 404 }) : new Response(bytes);
+}) as unknown as typeof fetch;
 
 function lockLine(version: string, integrity = integrityOf(version)): string {
 	return `    "better-auth": ["better-auth@${version}", "", {}, "${integrity}"],\n`;
 }
 
-const fetchOk = (async () => Response.json(PACKUMENT)) as unknown as typeof fetch;
+const APP_TEST =
+	'import { version } from "better-auth";\nimport { expect, test } from "bun:test";\ntest("loads", () => expect(typeof version).toBe("string"));\n';
+const PLAIN_TEST =
+	'import { expect, test } from "bun:test";\ntest("plain", () => expect(1).toBe(1));\n';
 
 /**
- * A workspace with two packages linked to a "pinned" better-auth 1.0.0: `app` (tests import
- * better-auth) and `lib` (tests import nothing). `test` scripts are real `bun test` runs.
+ * A checkout with two workspaces linked to a "pinned" better-auth 1.0.0 inside its own
+ * `node_modules`: `app` (its tests import better-auth) and `lib` (its tests import nothing). Both
+ * define every required script; `test` cells are real `bun test` runs.
  */
-function workspace(appTest = 'import { version } from "better-auth";') {
-	const root = mkdtempSync(join(tmpdir(), "rolebook-ba-compat-"));
+function workspace(appTest = APP_TEST) {
+	const root = realpathSync(tempDir("rolebook-ba-compat-"));
 	write(join(root, "package.json"), JSON.stringify({ name: "fixture", private: true }));
 	write(join(root, "bun.lock"), `{\n  "packages": {\n${lockLine(PINNED)}  }\n}\n`);
-	const store = fakeBetterAuth(join(root, "store", "better-auth"), PINNED);
+	const store = fakeBetterAuth(join(root, "node_modules", ".store", "better-auth"), PINNED);
 	const scripts = {
 		test: "bun test tests && bun run extra",
 		extra: "bun test extra",
 		typecheck: "tsc -p tsconfig.json --noEmit",
+		"typecheck:tests": "tsc -p tsconfig.tests.json",
 	};
 	for (const name of ["app", "lib"]) {
 		const directory = join(root, "packages", name);
@@ -100,15 +170,12 @@ function workspace(appTest = 'import { version } from "better-auth";') {
 			JSON.stringify({
 				name,
 				peerDependencies: { "better-auth": ">=1.0.0 <2" },
-				scripts: name === "app" ? scripts : { test: "bun test tests" },
+				scripts: name === "app" ? scripts : { ...scripts, test: "bun test tests" },
 			}),
 		);
 		mkdirSync(join(directory, "node_modules"), { recursive: true });
 		symlinkSync(store, join(directory, "node_modules", "better-auth"));
-		const body =
-			name === "app"
-				? `${appTest}\nimport { expect, test } from "bun:test";\ntest("loads", () => expect(typeof version).toBe("string"));\n`
-				: 'import { expect, test } from "bun:test";\ntest("plain", () => expect(1).toBe(1));\n';
+		const body = name === "app" ? appTest : PLAIN_TEST;
 		write(join(directory, "tests", "a.test.ts"), body);
 		write(join(directory, "extra", "b.test.ts"), body);
 	}
@@ -116,11 +183,12 @@ function workspace(appTest = 'import { version } from "better-auth";') {
 }
 
 const fakeInstaller =
-	(version: string, integrity = integrityOf(version)): Installer =>
-	async (directory) => ({
-		root: fakeBetterAuth(join(directory, "node_modules", "better-auth"), version),
-		lockText: lockLine(version, integrity),
-	});
+	(version: string, options: { integrity?: string; patch?: boolean } = {}): Installer =>
+	async (directory) => {
+		const root = fakeBetterAuth(join(directory, "node_modules", "better-auth"), version);
+		if (options.patch) writeFileSync(join(root, "index.js"), "export const version = 'patched';\n");
+		return { root, lockText: lockLine(version, options.integrity) };
+	};
 
 /** Real child processes for `bun test`; `tsc` answers with a file list naming `typesRoot`. */
 function runnerWith(typesRoot: (cwd: string) => string | undefined): Runner {
@@ -133,16 +201,45 @@ function runnerWith(typesRoot: (cwd: string) => string | undefined): Runner {
 			exitCode: 0,
 			stdout: `${listed}/elsewhere/lib.d.ts\nsrc/a.ts(1,1): error TS0\n`,
 			stderr: "",
+			pid: 1,
 		};
 	};
 }
+const linkedTypes = runnerWith((cwd) => join(cwd, "node_modules", "better-auth"));
 
 const ENV = { ...process.env, ROLEBOOK_POSTGRES_TEST_URL: "postgresql://fixture/none" };
 const quiet = () => {};
 
+function base(root: string) {
+	return {
+		root,
+		spec: "latest",
+		env: ENV,
+		fetchImpl: fetchOk,
+		installer: fakeInstaller("1.2.0"),
+		runner: linkedTypes,
+		log: quiet,
+	};
+}
+
+async function rejection(promise: Promise<unknown>): Promise<CompatError> {
+	try {
+		await promise;
+	} catch (error) {
+		return error as CompatError;
+	}
+	throw new Error("expected a rejection");
+}
+
+function expectInstalledState(root: string, store: string): void {
+	for (const pkg of ["packages/app", "packages/lib"])
+		expect(readlinkSync(join(root, pkg, "node_modules", "better-auth"))).toBe(store);
+	expect(existsSync(markerPath(root))).toBe(false);
+}
+
 describe("version resolution", () => {
 	test("reads the lockfile pin and the peer floor", () => {
-		expect(lockedVersion(lockLine("1.7.29"))).toBe("1.7.29");
+		expect(lockedVersion(lockLine("1.2.0"))).toBe("1.2.0");
 		expect(() => lockedVersion("{}")).toThrow(/no better-auth package entry/);
 		expect(peerFloor(">=1.7.14 <1.8")).toBe("1.7.14");
 		expect(peerFloor(">=1.7.14")).toBe("1.7.14");
@@ -151,15 +248,12 @@ describe("version resolution", () => {
 
 	test("the committed peer range and lockfile resolve floor and pinned", async () => {
 		const root = join(import.meta.dir, "..");
-		const range = declaredPeerRange(root, ["packages/better-auth"]);
-		expect(range).toBe(">=1.7.14 <1.8");
-		const pinned = lockedVersion(readFileSync(join(root, "bun.lock"), "utf8"));
+		expect(declaredPeerRange(root, ["packages/better-auth"])).toBe(">=1.7.14 <1.8");
+		const { pinned } = workspaceContext(root);
+		const dist = { integrity: "sha512-a", tarball: "https://r/t.tgz" };
 		const packument: Packument = {
 			"dist-tags": {},
-			versions: {
-				"1.7.14": { dist: { integrity: "sha512-a" } },
-				[pinned]: { dist: { integrity: "sha512-b" } },
-			},
+			versions: { "1.7.14": { dist }, [pinned]: { dist } },
 		};
 		expect((await resolveForWorkspace(root, "floor", { packument })).version).toBe("1.7.14");
 		expect((await resolveForWorkspace(root, "pinned", { packument })).version).toBe(pinned);
@@ -194,6 +288,7 @@ describe("version resolution", () => {
 			version: "1.0.0",
 			source: "floor",
 			inPeerRange: true,
+			tarball: tarballUrl("1.0.0"),
 		});
 		expect(resolveSpec("pinned", PACKUMENT, CONTEXT).source).toBe("pinned");
 		expect(resolveSpec("1.2.0", PACKUMENT, CONTEXT)).toMatchObject({
@@ -207,14 +302,13 @@ describe("version resolution", () => {
 			belowFloor: false,
 			prerelease: true,
 		});
-		expect(resolveSpec("canary", PACKUMENT, CONTEXT)).toMatchObject({
-			version: "0.9.0-canary.1",
-			belowFloor: true,
-		});
+		expect(resolveSpec("canary", PACKUMENT, CONTEXT)).toMatchObject({ belowFloor: true });
 		expect(() => resolveSpec("next", PACKUMENT, CONTEXT)).toThrow(/dist-tag "next" does not exist/);
 		expect(() => resolveSpec("^1.2.0", PACKUMENT, CONTEXT)).toThrow(/ranges are refused/);
 		expect(() => resolveSpec("1.9.9", PACKUMENT, CONTEXT)).toThrow(/is not published/);
 		expect(() => resolveSpec("odd", PACKUMENT, CONTEXT)).toThrow(/no published integrity/);
+		expect(() => resolveSpec("untarred", PACKUMENT, CONTEXT)).toThrow(/no published tarball/);
+		expect(() => resolveSpec("weird", PACKUMENT, CONTEXT)).toThrow(/not an exact version/);
 	});
 });
 
@@ -235,32 +329,64 @@ describe("matrix lanes", () => {
 		expect(() => parseLanes(["a"], { advisory: ["b"] })).toThrow(/no lane named "b"/);
 	});
 
-	test("labels carry the exact version, advisory status and range position", () => {
-		const [floor, next, canary, latest] = parseLanes(
-			["floor", "next=beta", "canary", "latest=1.2.0"],
-			{
-				advisory: ["canary"],
-				prerelease: ["next"],
-			},
-		);
+	test("labels carry the exact version, advisory status, range position and staleness", () => {
+		const lanes = parseLanes(["floor", "next=beta", "canary", "latest=1.2.0", "old=stale"], {
+			advisory: ["canary"],
+			prerelease: ["next", "old"],
+		});
 		const entry = (lane: Lane | undefined) => {
 			if (lane === undefined) throw new Error("missing lane");
-			return matrixEntry(lane, resolveSpec(lane.spec, PACKUMENT, CONTEXT));
+			return matrixEntry(lane, resolveSpec(lane.spec, PACKUMENT, CONTEXT), "1.2.0");
 		};
+		const [floor, next, canary, latest, old] = lanes;
 		expect(entry(floor).label).toBe("floor → 1.0.0");
 		expect(entry(latest).label).toBe("latest → 1.2.0");
 		expect(entry(next)).toMatchObject({
 			version: "2.0.0-beta.1",
 			label: "next (beta) → 2.0.0-beta.1; outside peer range >=1.0.0 <2",
-			inPeerRange: false,
+			error: "",
 		});
 		expect(entry(canary)).toMatchObject({
 			advisory: true,
 			expectedIncompatible: true,
 			label: "canary → 0.9.0-canary.1; advisory; below floor 1.0.0, expected incompatible",
 		});
+		expect(entry(old).label).toBe(
+			"old (stale) → 1.1.0-rc.1; outside peer range >=1.0.0 <2; stale prerelease, older than latest 1.2.0",
+		);
 		const [stable] = parseLanes(["next=latest"], { prerelease: ["next"] });
 		expect(() => entry(stable)).toThrow(/must resolve to a prerelease/);
+	});
+
+	test("an unresolvable lane becomes its own failing entry and the others still resolve", () => {
+		const lanes = parseLanes(["floor", "next=bta", "latest", "canary", "pre=latest"], {
+			advisory: ["canary"],
+			prerelease: ["pre"],
+		});
+		const entries = resolveLanes(lanes, PACKUMENT, CONTEXT);
+		expect(entries.map((entry) => [entry.lane, entry.version, entry.error === ""])).toEqual([
+			["floor", "1.0.0", true],
+			["next", "", false],
+			["latest", "1.2.0", true],
+			["canary", "0.9.0-canary.1", true],
+			["pre", "", false],
+		]);
+		expect(entries[1]).toMatchObject({
+			label: "next (bta) → unresolved",
+			error: expect.stringContaining('dist-tag "bta" does not exist'),
+		});
+		expect(entries[4]?.error).toContain("must resolve to a prerelease");
+		const offline = resolveLanes(lanes, new Error("registry down"), CONTEXT);
+		expect(offline.every((entry) => entry.error === "registry down")).toBe(true);
+		const broken = resolveLanes(lanes, PACKUMENT, new Error("no bun.lock"));
+		expect(broken.every((entry) => entry.error === "no bun.lock")).toBe(true);
+		const [canary] = parseLanes(["canary"], { advisory: ["canary"] });
+		if (canary === undefined) throw new Error("missing lane");
+		expect(unresolvedEntry(canary, "better-auth compat: gone\nfor good")).toMatchObject({
+			advisory: true,
+			label: "canary (canary) → unresolved; advisory",
+			error: "gone for good",
+		});
 	});
 });
 
@@ -272,22 +398,28 @@ describe("script expansion", () => {
 		loop: "bun run loop",
 		shell: "bun test $DIR",
 		other: "vitest run",
+		listOnly: "tsc -p tsconfig.json --listFilesOnly",
+		noCheck: "tsc -p tsconfig.json --NOCHECK=true",
+		showConfig: "tsc --showConfig",
+		build: "tsc -b",
+		named: "bun test -t loads tests",
+		only: "bun test --only tests",
 	};
 
-	test("adds the probe to bun test and --listFiles to tsc, following bun run", () => {
+	test("adds the probe to bun test (run by this Bun) and --listFiles to tsc, following bun run", () => {
 		expect(expandScript(scripts, "test", "/probe.ts")).toEqual([
 			{
 				kind: "test",
 				script: "test",
-				argv: ["bun", "test", "--preload", "/probe.ts", "tests", "journey"],
+				argv: [BUN, "test", "--preload", "/probe.ts", "tests", "journey"],
 			},
 			{
 				kind: "test",
 				script: "react",
-				argv: ["bun", "test", "--preload", "/probe.ts", "--preload", "./cell.ts", "cell"],
+				argv: [BUN, "test", "--preload", "/probe.ts", "--preload", "./cell.ts", "cell"],
 			},
 		]);
-		expect(expandScript(scripts, "typecheck", "/probe.ts")).toEqual([
+		expect(expandScript(scripts, "typecheck", "/probe.ts", "/bin/bun")).toEqual([
 			{
 				kind: "tsc",
 				script: "typecheck",
@@ -296,22 +428,26 @@ describe("script expansion", () => {
 		]);
 	});
 
-	test("refuses what it cannot observe", () => {
+	test("refuses what it cannot observe, flags that skip checking, and flags that narrow tests", () => {
 		expect(() => expandScript(scripts, "missing", "/p")).toThrow(/is not defined/);
 		expect(() => expandScript(scripts, "loop", "/p")).toThrow(/calls itself/);
 		expect(() => expandScript(scripts, "shell", "/p")).toThrow(/shell syntax/);
 		expect(() => expandScript(scripts, "other", "/p")).toThrow(/does not interpret/);
+		for (const name of ["listOnly", "noCheck", "showConfig", "build"])
+			expect(() => expandScript(scripts, name, "/p")).toThrow(/skips type checking/);
+		for (const name of ["named", "only"])
+			expect(() => expandScript(scripts, name, "/p")).toThrow(/narrows the tests/);
 	});
 });
 
 describe("load verification", () => {
 	test("finds Better Auth package roots by manifest name, wherever they are installed", () => {
-		const base = realpathSync(mkdtempSync(join(tmpdir(), "rolebook-ba-roots-")));
-		const linked = fakeBetterAuth(join(base, "node_modules", "better-auth"), "1.2.0");
+		const root = realpathSync(tempDir("rolebook-ba-roots-"));
+		const linked = fakeBetterAuth(join(root, "node_modules", "better-auth"), "1.2.0");
 		write(join(linked, "dist", "package.json"), '{"type":"module"}');
-		const loose = fakeBetterAuth(join(base, "copies", "anywhere"), "1.0.0");
+		const loose = fakeBetterAuth(join(root, "copies", "anywhere"), "1.0.0");
 		write(
-			join(base, "node_modules", "@better-auth", "core", "package.json"),
+			join(root, "node_modules", "@better-auth", "core", "package.json"),
 			'{"name":"@better-auth/core"}',
 		);
 		const names = new Map<string, string | null>();
@@ -319,42 +455,88 @@ describe("load verification", () => {
 		expect(betterAuthRoot(join(linked, "dist", "other.mjs"), names)).toBe(linked);
 		expect(betterAuthRoot(join(loose, "index.js"))).toBe(loose);
 		expect(
-			betterAuthRoot(join(base, "node_modules", "@better-auth", "core", "x.js"), names),
+			betterAuthRoot(join(root, "node_modules", "@better-auth", "core", "x.js"), names),
 		).toBeUndefined();
 		expect(betterAuthRoot("/no-such-root-anywhere/x.js")).toBeUndefined();
 		expect(
 			rootsFromListFiles(
-				`${linked}/a.d.ts\n${linked}/dist/b.d.ts\nsrc/x.ts(1,1): error\n${base}/lib.d.ts\n`,
+				`${linked}/a.d.ts\n${linked}/dist/b.d.ts\nsrc/x.ts(1,1): error\n${root}/lib.d.ts\n`,
 			),
 		).toEqual([linked]);
 	});
 
 	test("accepts only the requested root at the requested version", () => {
-		const base = mkdtempSync(join(tmpdir(), "rolebook-ba-load-"));
-		const wanted = fakeBetterAuth(join(base, "wanted"), "1.2.0");
-		const other = fakeBetterAuth(join(base, "other"), "1.0.0");
+		const root = tempDir("rolebook-ba-load-");
+		const wanted = fakeBetterAuth(join(root, "wanted"), "1.2.0");
+		const other = fakeBetterAuth(join(root, "other"), "1.0.0");
 		const expected = { root: wanted, version: "1.2.0" };
 		expect(loadMismatches([{ root: wanted, version: "1.2.0" }], expected)).toEqual([]);
 		expect(loadMismatches([{ root: other, version: "1.0.0" }], expected)).toHaveLength(2);
-		const gone = loadMismatches([{ root: join(base, "gone"), version: undefined }], expected);
+		const gone = loadMismatches([{ root: join(root, "gone"), version: undefined }], expected);
 		expect(gone.join("\n")).toContain("(unknown version)");
-		expect(versionAt(join(base, "gone"))).toBeUndefined();
-		expect(takeProbeReports(join(base, "no-reports"))).toEqual([]);
+		expect(versionAt(join(root, "gone"))).toBeUndefined();
 		expect(reportFileName(42)).toMatch(/^42-[0-9a-f-]{36}\.json$/);
 	});
 
-	test("tsc file lists are captured without being echoed", async () => {
+	test("probe reports must have exactly the expected shape", () => {
+		expect(parseProbeReport('{"pid":7,"roots":{"/a/better-auth":"1.2.0","/b":null}}')).toEqual({
+			pid: 7,
+			roots: { "/a/better-auth": "1.2.0", "/b": null },
+		});
+		for (const text of [
+			"not json",
+			"[]",
+			"null",
+			'{"pid":7}',
+			'{"pid":7,"roots":{},"extra":1}',
+			'{"pid":0,"roots":{}}',
+			'{"pid":"7","roots":{}}',
+			'{"pid":7,"roots":[]}',
+			'{"pid":7,"roots":null}',
+			'{"pid":7,"roots":{"relative":"1"}}',
+			'{"pid":7,"roots":{"/a":1}}',
+		])
+			expect(() => parseProbeReport(text), text).toThrow(/probe report/);
+		expect(readProbeReports(join(tmpdir(), "rolebook-ba-no-reports-here"))).toEqual([]);
+	});
+
+	test("tsc file lists are captured without being echoed, with the child's PID", async () => {
 		expect(isListFiles(["tsc", "-p", "x", "--listFiles"])).toBe(true);
 		expect(isListFiles(["bun", "test"])).toBe(false);
 		const result = await streamingRunner(isListFiles)(
 			["sh", "-c", "echo /listed/file.d.ts; echo diagnostic >&2", "--listFiles"],
 			{ cwd: tmpdir(), env: { PATH: process.env.PATH } },
 		);
-		expect(result).toEqual({
+		expect(result).toMatchObject({
 			exitCode: 0,
 			stdout: "/listed/file.d.ts\n",
 			stderr: "diagnostic\n",
 		});
+		expect(result.pid).toBeGreaterThan(0);
+	});
+
+	test("an abort stops the running child and settles only after it has exited", async () => {
+		const runner = streamingRunner(() => false);
+		const controller = new AbortController();
+		const started = Date.now();
+		const pending = runner(["sleep", "30"], {
+			cwd: tmpdir(),
+			env: { PATH: process.env.PATH },
+			signal: controller.signal,
+		});
+		setTimeout(() => controller.abort(), 50);
+		const result = await pending;
+		expect(result.exitCode).toBe(128);
+		expect(Date.now() - started).toBeLessThan(10_000);
+		// The child is gone: signal 0 to its PID fails.
+		expect(() => process.kill(result.pid ?? 0, 0)).toThrow();
+		const aborted = AbortSignal.abort();
+		const early = await runner(["sleep", "30"], {
+			cwd: tmpdir(),
+			env: { PATH: process.env.PATH },
+			signal: aborted,
+		});
+		expect(early.exitCode).toBe(128);
 	});
 
 	test("reads bun test counts and failed test names", () => {
@@ -374,93 +556,262 @@ describe("load verification", () => {
 		expect(parseTestCounts("")).toEqual({ pass: undefined, fail: undefined, failures: [] });
 	});
 
-	test("the installed tarball's integrity comes from the isolated lockfile", () => {
+	test("the isolated lockfile records the installed tarball's integrity", () => {
 		expect(lockedIntegrity(lockLine("1.2.0"), "1.2.0")).toBe(integrityOf("1.2.0"));
 		expect(() => lockedIntegrity(lockLine("1.2.0"), "1.3.0")).toThrow(/no integrity/);
 	});
 });
 
-describe("workspace links", () => {
-	test("refuse a workspace that is not in its installed state", () => {
-		const { root, store } = workspace();
-		expect(workspaceLinks(root, ["packages/app"], PINNED)[0]?.target).toBe(store);
-		expect(() => workspaceLinks(root, ["packages/app"], "1.2.0")).toThrow(/not the locked 1.2.0/);
-		expect(() => workspaceLinks(root, ["packages/none"], PINNED)).toThrow(/run bun ci first/);
-		mkdirSync(join(root, "packages", "copy", "node_modules", "better-auth"), { recursive: true });
-		expect(() => workspaceLinks(root, ["packages/copy"], PINNED)).toThrow(/is not a link/);
+describe("installed tarball verification", () => {
+	const resolution = {
+		version: "1.2.0",
+		integrity: integrityOf("1.2.0"),
+		tarball: tarballUrl("1.2.0"),
+	};
+	const install = () => fakeBetterAuth(join(tempDir("rolebook-ba-installed-"), "ba"), "1.2.0");
+	const scratch = () => tempDir("rolebook-ba-scratch-");
+
+	test("accepts an install that holds exactly the published tarball's files", async () => {
+		await verifyInstalledTarball(install(), resolution, scratch(), fetchOk);
 	});
 
-	test("restore reports a link it cannot put back", () => {
-		const base = mkdtempSync(join(tmpdir(), "rolebook-ba-restore-"));
+	test("refuses a patched, extended or incomplete install whatever the lockfile says", async () => {
+		const patched = install();
+		writeFileSync(join(patched, "index.js"), "export const version = 'patched';\n");
+		await expect(verifyInstalledTarball(patched, resolution, scratch(), fetchOk)).rejects.toThrow(
+			/changed index.js/,
+		);
+		const extended = install();
+		writeFileSync(join(extended, "extra.js"), "\n");
+		await expect(verifyInstalledTarball(extended, resolution, scratch(), fetchOk)).rejects.toThrow(
+			/extra extra.js/,
+		);
+		const incomplete = install();
+		rmSync(join(incomplete, "index.js"));
+		await expect(
+			verifyInstalledTarball(incomplete, resolution, scratch(), fetchOk),
+		).rejects.toThrow(/missing index.js/);
+	});
+
+	test("refuses a tarball that does not match the published integrity, or cannot be read", async () => {
+		await expect(
+			verifyInstalledTarball(
+				install(),
+				{ ...resolution, integrity: integrityOf("1.0.0") },
+				scratch(),
+				fetchOk,
+			),
+		).rejects.toThrow(/but the registry published/);
+		await expect(
+			verifyInstalledTarball(
+				install(),
+				{ ...resolution, integrity: "sha1-abc" },
+				scratch(),
+				fetchOk,
+			),
+		).rejects.toThrow(/no sha512 integrity/);
+		await expect(
+			verifyInstalledTarball(
+				install(),
+				{ ...resolution, tarball: "https://registry.example/missing.tgz" },
+				scratch(),
+				fetchOk,
+			),
+		).rejects.toThrow(/HTTP 404/);
+		const junk = new TextEncoder().encode("not a tarball");
+		const serveJunk = (async () => new Response(junk)) as unknown as typeof fetch;
+		await expect(
+			verifyInstalledTarball(
+				install(),
+				{ ...resolution, integrity: `sha1-x ${sha512Integrity(junk)}` },
+				scratch(),
+				serveJunk,
+			),
+		).rejects.toThrow(/could not extract/);
+	});
+});
+
+describe("work directory", () => {
+	test("is refused inside the checkout or under a workspace root, before anything is written", () => {
+		const { root } = workspace();
+		expect(() => safeWorkBase(join(root, "packages"), root)).toThrow(/inside the checkout/);
+		expect(() => safeWorkBase(root, root)).toThrow(/inside the checkout/);
+		expect(existsSync(join(root, "packages", "install"))).toBe(false);
+		const outer = realpathSync(tempDir("rolebook-ba-ws-"));
+		write(join(outer, "package.json"), JSON.stringify({ workspaces: ["packages/*"] }));
+		expect(() => safeWorkBase(join(outer, "elsewhere", "new"), root)).toThrow(
+			/inside the workspace root/,
+		);
+		expect(existsSync(join(outer, "elsewhere"))).toBe(false);
+	});
+
+	test("resolves a base that does not exist yet to its real absolute path", () => {
+		const { root } = workspace();
+		const outside = tempDir("rolebook-ba-base-");
+		expect(safeWorkBase(join(outside, "a", "b"), root)).toBe(join(realpathSync(outside), "a", "b"));
+	});
+});
+
+describe("workspace links", () => {
+	test("only a link into the workspace's own node_modules at the locked version is accepted", () => {
+		const { root, store } = workspace();
+		expect(workspaceLinks(root, ["packages/app"], PINNED)[0]?.target).toBe(store);
+		expect(linkProblem(root, "packages/app", "1.2.0")).toContain("not the locked 1.2.0");
+		expect(() => workspaceLinks(root, ["packages/app"], "1.2.0")).toThrow(/Run bun ci/);
+		expect(linkProblem(root, "packages/none", PINNED)).toContain("has no node_modules/better-auth");
+		mkdirSync(join(root, "packages", "copy", "node_modules", "better-auth"), { recursive: true });
+		expect(linkProblem(root, "packages/copy", PINNED)).toContain("is not a link");
+		const dangling = join(root, "packages", "dangling", "node_modules");
+		mkdirSync(dangling, { recursive: true });
+		symlinkSync(join(root, "nowhere"), join(dangling, "better-auth"));
+		expect(linkProblem(root, "packages/dangling", PINNED)).toContain("dangling link");
+	});
+
+	test("a stale swap to a temporary copy of the locked version is refused", () => {
+		const { root } = workspace();
+		// What a killed run of the `pinned` lane leaves: the link points at a temp install of 1.0.0.
+		const temp = fakeBetterAuth(join(tempDir("rolebook-ba-stale-"), "ba"), PINNED);
+		const link = join(root, "packages", "app", "node_modules", "better-auth");
+		rmSync(link);
+		symlinkSync(temp, link);
+		expect(linkProblem(root, "packages/app", PINNED)).toContain("outside the workspace install");
+		expect(() => workspaceLinks(root, ["packages/app"], PINNED)).toThrow(/outside the workspace/);
+	});
+
+	test("restore reports a link it cannot put back, and keeps the marker until all are verified", () => {
+		const { root, store, packages } = workspace();
 		const problems = restoreLinks([
-			{ path: join(base, "missing", "dir", "better-auth"), target: base },
+			{ path: join(root, "missing", "dir", "better-auth"), target: store },
 		]);
 		expect(problems).toHaveLength(1);
+		writeFileSync(markerPath(root), "{}");
+		const links = workspaceLinks(root, packages, PINNED);
+		const kept = restoreWorkspace(root, packages, PINNED, [
+			...links,
+			{ path: join(root, "missing", "dir", "better-auth"), target: store },
+		]);
+		expect(kept.at(-1)).toContain("was kept");
+		expect(existsSync(markerPath(root))).toBe(true);
+		expect(restoreWorkspace(root, packages, PINNED, links)).toEqual([]);
+		expect(existsSync(markerPath(root))).toBe(false);
+	});
+
+	test("recover puts back the links a killed run recorded in its marker", () => {
+		const { root, store, packages } = workspace();
+		expect(recoverWorkspace(root, packages)).toEqual([]);
+		const links = workspaceLinks(root, packages, PINNED);
+		writeFileSync(markerPath(root), JSON.stringify({ pid: 1, links }));
+		const temp = fakeBetterAuth(join(tempDir("rolebook-ba-killed-"), "ba"), "1.2.0");
+		for (const link of links) {
+			rmSync(link.path);
+			symlinkSync(temp, link.path);
+		}
+		expect(recoverWorkspace(root, packages)).toHaveLength(0);
+		expectInstalledState(root, store);
+		writeFileSync(markerPath(root), "{}");
+		const link = join(root, "packages", "app", "node_modules", "better-auth");
+		rmSync(link);
+		symlinkSync(temp, link);
+		expect(recoverWorkspace(root, packages).join("\n")).toContain("outside the workspace install");
+		expect(basename(markerPath(root))).toBe(MARKER_NAME);
 	});
 });
 
 describe("isolated install", () => {
-	test("installs one exact version outside the workspace and returns its lockfile", async () => {
-		const directory = mkdtempSync(join(tmpdir(), "rolebook-ba-install-"));
+	test("installs one exact version with this Bun, from the selected registry", async () => {
+		const directory = tempDir("rolebook-ba-install-");
 		const calls: string[][] = [];
 		const runner: Runner = async (argv, options) => {
 			calls.push([...argv]);
 			writeFileSync(join(options.cwd, "bun.lock"), lockLine("1.2.0"));
-			return { exitCode: 0, stdout: "", stderr: "" };
+			return { exitCode: 0, stdout: "", stderr: "", pid: 1 };
 		};
-		const installed = await bunInstaller(directory, "1.2.0", runner);
+		const installed = await bunInstaller(directory, "1.2.0", runner, {
+			registry: "https://registry.example",
+		});
 		expect(installed.root).toBe(join(directory, "node_modules", "better-auth"));
 		expect(lockedIntegrity(installed.lockText, "1.2.0")).toBe(integrityOf("1.2.0"));
 		expect(JSON.parse(readFileSync(join(directory, "package.json"), "utf8")).dependencies).toEqual({
 			"better-auth": "1.2.0",
 		});
-		expect(calls[0]?.slice(0, 2)).toEqual(["bun", "install"]);
-		const failing: Runner = async () => ({ exitCode: 1, stdout: "", stderr: "" });
-		await expect(bunInstaller(directory, "1.2.0", failing)).rejects.toThrow(/failed \(exit 1\)/);
+		expect(calls[0]).toEqual([
+			BUN,
+			"install",
+			"--ignore-scripts",
+			"--save-text-lockfile",
+			"--registry",
+			"https://registry.example",
+		]);
+		await bunInstaller(directory, "1.2.0", runner, {});
+		expect(calls[1]).not.toContain("--registry");
+		const failing: Runner = async () => ({ exitCode: 1, stdout: "", stderr: "", pid: 1 });
+		await expect(bunInstaller(directory, "1.2.0", failing, {})).rejects.toThrow(
+			/failed \(exit 1\)/,
+		);
 	});
 });
 
 describe("compatibility runs", () => {
-	test("a missing PostgreSQL URL fails before anything is installed", async () => {
-		const { root } = workspace();
+	test("refuses to start without PostgreSQL, with a marker, or with a required script missing", async () => {
+		const { root, store } = workspace();
+		await expect(runCompat({ ...base(root), env: { PATH: process.env.PATH } })).rejects.toThrow(
+			/ROLEBOOK_POSTGRES_TEST_URL is not set/,
+		);
+		writeFileSync(markerPath(root), "{}");
+		await expect(runCompat(base(root))).rejects.toThrow(/did not finish restoring/);
+		rmSync(markerPath(root));
+		const manifest = join(root, "packages", "lib", "package.json");
+		const parsed = JSON.parse(readFileSync(manifest, "utf8"));
+		delete parsed.scripts["typecheck:tests"];
+		writeFileSync(manifest, JSON.stringify(parsed));
 		await expect(
-			runCompat({ root, spec: "latest", env: { PATH: process.env.PATH }, log: quiet }),
-		).rejects.toThrow(/ROLEBOOK_POSTGRES_TEST_URL is not set/);
+			runCompat({ ...base(root), packages: ["packages/app", "packages/lib"] }),
+		).rejects.toThrow(/packages\/lib does not define the required script\(s\) typecheck:tests/);
+		expectInstalledState(root, store);
 	});
 
-	test("runs every step against the requested version, proves it, and restores the links", async () => {
+	test("a work directory inside the checkout is refused before anything is written", async () => {
+		const { root, store } = workspace();
+		await expect(
+			runCompat({ ...base(root), packages: ["packages/app"], workDir: join(root, "packages") }),
+		).rejects.toThrow(/inside the checkout/);
+		expect(readdirSync(join(root, "packages")).sort()).toEqual(["app", "lib"]);
+		expect(readlinkSync(join(root, "packages/app/node_modules/better-auth"))).toBe(store);
+	});
+
+	test("runs every cell against the requested version, proves it, and restores the links", async () => {
 		const { root, store, packages } = workspace();
 		const lines: string[] = [];
 		let swappedTo: string | undefined;
+		let markerSeen = false;
 		const result = await runCompat({
-			root,
-			spec: "latest",
+			...base(root),
 			lane: "latest",
 			packages,
 			mustLoadAtRuntime: ["packages/app"],
-			env: ENV,
-			fetchImpl: fetchOk,
-			installer: fakeInstaller("1.2.0"),
-			runner: runnerWith((cwd) => join(cwd, "node_modules", "better-auth")),
-			log: (line) => lines.push(line),
-			onSwapped: () => {
-				swappedTo = readlinkSync(join(root, "packages/app/node_modules/better-auth"));
+			runner: async (argv, options) => {
+				swappedTo ??= readlinkSync(join(root, "packages/app/node_modules/better-auth"));
+				markerSeen ||= existsSync(markerPath(root));
+				return linkedTypes(argv, options);
 			},
+			log: (line) => lines.push(line),
 		});
 		expect(lines[0]).toContain('"latest" resolved to 1.2.0');
 		expect(swappedTo).toBe(result.installed);
+		expect(markerSeen).toBe(true);
 		expect(result.ok).toBe(true);
-		expect(result.problems).toEqual([]);
 		expect(result.steps.map((step) => [step.package, step.script, step.loaded])).toEqual([
 			["packages/app", "typecheck", "types: 1.2.0"],
+			["packages/app", "typecheck:tests", "types: 1.2.0"],
 			["packages/app", "test", "runtime: 1.2.0"],
 			["packages/app", "extra", "runtime: 1.2.0"],
+			["packages/lib", "typecheck", "types: 1.2.0"],
+			["packages/lib", "typecheck:tests", "types: 1.2.0"],
 			["packages/lib", "test", "no better-auth module loaded at runtime"],
 		]);
-		expect(result.steps[1]).toMatchObject({ exitCode: 0, pass: 1, fail: 0 });
-		for (const pkg of packages)
-			expect(readlinkSync(join(root, pkg, "node_modules", "better-auth"))).toBe(store);
-		expect(existsSync(dirname(dirname(result.installed)))).toBe(false);
+		expect(result.steps[2]).toMatchObject({ exitCode: 0, pass: 1, fail: 0, problems: [] });
+		expectInstalledState(root, store);
+		expect(existsSync(result.installed)).toBe(false);
 		const summary = summaryMarkdown(result);
 		expect(summary).toContain("### Better Auth 1.2.0 (lane latest): PASS");
 		expect(summary).toContain("| packages/app | test | 0 | 1 | 0 | ✓ runtime: 1.2.0 |");
@@ -468,114 +819,166 @@ describe("compatibility runs", () => {
 
 	test("a test that loads the pinned copy fails the run even though it passes", async () => {
 		const { root, store } = workspace();
-		const bypass = `import { version } from ${JSON.stringify(join(store, "index.js"))};`;
+		const pinnedCopy = join(store, "index.js");
 		write(
 			join(root, "packages/app/tests/a.test.ts"),
-			`${bypass}\nimport { expect, test } from "bun:test";\ntest("loads", () => expect(version).toBe("1.0.0"));\n`,
+			`import { version } from ${JSON.stringify(pinnedCopy)};\nimport { expect, test } from "bun:test";\ntest("loads", () => expect(version).toBe("1.0.0"));\n`,
 		);
-		const workDir = mkdtempSync(join(tmpdir(), "rolebook-ba-keep-"));
+		const workDir = tempDir("rolebook-ba-keep-");
 		const result = await runCompat({
-			root,
+			...base(root),
 			spec: "1.2.0",
 			packages: ["packages/app"],
 			scripts: ["test"],
 			workDir,
-			env: ENV,
-			fetchImpl: fetchOk,
-			installer: fakeInstaller("1.2.0"),
-			runner: runnerWith(() => undefined),
-			log: quiet,
+			keep: true,
 		});
 		expect(result.ok).toBe(false);
 		expect(result.steps[0]).toMatchObject({ exitCode: 0, pass: 1 });
-		expect(result.steps[0]?.loadProblems.join("\n")).toContain("not 1.2.0");
-		expect(readlinkSync(join(root, "packages/app", "node_modules", "better-auth"))).toBe(store);
-		expect(existsSync(workDir)).toBe(true);
+		expect(result.steps[0]?.problems.join("\n")).toContain("not 1.2.0");
+		expectInstalledState(root, store);
+		// --keep leaves the private run directory inside the chosen base.
+		expect(readdirSync(workDir)).toHaveLength(1);
 		expect(summaryMarkdown(result)).toContain("FAIL");
 	});
 
-	test("unverifiable steps fail: no probe report, no runtime load, no type declarations", async () => {
-		const { root } = workspace("const version = 'none';");
-		const real = streamingRunner(() => false);
-		const runner: Runner = async (argv, options) => {
-			if (argv[0] === "tsc") return { exitCode: 0, stdout: "", stderr: "" };
-			if (argv.includes("extra")) return { exitCode: 0, stdout: "", stderr: "" };
-			return real(argv, options);
-		};
+	test("a cell that executes no test fails, even though bun test exits 0", async () => {
+		const { root } = workspace(
+			'import { test } from "bun:test";\nimport { version } from "better-auth";\ntest.skip("not run", () => console.log(version));\n',
+		);
 		const result = await runCompat({
-			root,
-			spec: "latest",
+			...base(root),
 			packages: ["packages/app"],
-			mustLoadAtRuntime: ["packages/app"],
-			env: ENV,
-			fetchImpl: fetchOk,
-			installer: fakeInstaller("1.2.0"),
-			runner,
-			log: quiet,
+			scripts: ["test"],
 		});
 		expect(result.ok).toBe(false);
-		expect(result.steps.map((step) => step.loaded)).toEqual([
-			"unverified",
-			"no better-auth module loaded at runtime",
-			"unverified",
-		]);
-		expect(result.steps[2]?.loadProblems[0]).toContain("expected one probe report");
-		expect(result.problems[0]).toContain("runtime version is unverified");
-		expect(summaryMarkdown(result)).toContain("✗ packages/app: no bun test process");
+		expect(result.steps[0]).toMatchObject({ exitCode: 0, pass: 0, fail: 0 });
+		expect(result.steps[0]?.problems).toContain("this cell executed no test");
 	});
 
-	test("an install of the wrong version or with the wrong integrity is refused before any swap", async () => {
-		const { root, store } = workspace();
-		const link = join(root, "packages/app/node_modules/better-auth");
-		const base = {
-			root,
-			spec: "latest",
+	test("every runtime cell of a must-load workspace must load better-auth", async () => {
+		const { root } = workspace(PLAIN_TEST);
+		const result = await runCompat({
+			...base(root),
 			packages: ["packages/app"],
-			env: ENV,
-			fetchImpl: fetchOk,
-			log: quiet,
+			scripts: ["test"],
+			mustLoadAtRuntime: ["packages/app"],
+		});
+		expect(result.ok).toBe(false);
+		expect(result.steps.map((step) => step.problems[0])).toEqual([
+			"packages/app tests must load better-auth at runtime; this cell loaded none",
+			"packages/app tests must load better-auth at runtime; this cell loaded none",
+		]);
+	});
+
+	test("missing, foreign and summary-less reports, and tsc without declarations, are unverified", async () => {
+		const { root } = workspace();
+		const real = streamingRunner(() => false);
+		const runner: Runner = async (argv, options) => {
+			if (argv[0] === "tsc") return { exitCode: 0, stdout: "", stderr: "", pid: 1 };
+			if (argv.includes("extra")) {
+				const ran = await real(argv, options);
+				return { ...ran, pid: (ran.pid ?? 0) + 1 };
+			}
+			if (argv.includes("tests")) return { exitCode: 0, stdout: "", stderr: "", pid: 1 };
+			return real(argv, options);
 		};
-		await expect(runCompat({ ...base, installer: fakeInstaller("1.0.0") })).rejects.toThrow(
-			/holds better-auth 1.0.0, not 1.2.0/,
+		const result = await runCompat({ ...base(root), packages: ["packages/app"], runner });
+		expect(result.ok).toBe(false);
+		const problems = result.steps.map((step) => step.problems.join(" | "));
+		expect(problems[0]).toContain("tsc read no better-auth declarations");
+		expect(problems[2]).toContain("printed no pass/fail summary");
+		expect(problems[2]).toContain("found 0");
+		expect(problems[3]).toContain("the probe report came from PID");
+	});
+
+	test("an install of the wrong version, integrity or content is refused before any swap", async () => {
+		const { root, store } = workspace();
+		const runs = [
+			[fakeInstaller("1.0.0"), /holds better-auth 1.0.0, not 1.2.0/],
+			[fakeInstaller("1.2.0", { integrity: "sha512-forged" }), /recorded integrity sha512-forged/],
+			[fakeInstaller("1.2.0", { patch: true }), /differs from its published tarball/],
+		] as const;
+		for (const [installer, message] of runs) {
+			const error = await rejection(
+				runCompat({ ...base(root), packages: ["packages/app"], installer }),
+			);
+			expect(error.message).toMatch(message);
+			expect(error.restoreProblems).toEqual([]);
+			expectInstalledState(root, store);
+		}
+	});
+
+	test("a workspace whose own resolution misses the install is refused, and the links come back", async () => {
+		const { root, store } = workspace();
+		const error = await rejection(
+			runCompat({
+				...base(root),
+				spec: "1.5.0",
+				packages: ["packages/app"],
+				installer: fakeInstaller("1.5.0"),
+			}),
 		);
-		await expect(
-			runCompat({ ...base, installer: fakeInstaller("1.2.0", "sha512-forged") }),
-		).rejects.toThrow(/registry published/);
-		expect(readlinkSync(link)).toBe(store);
-		expect(lstatSync(link).isSymbolicLink()).toBe(true);
+		expect(error.message).toMatch(
+			/packages\/app: loaded better-auth from .*nested, not the requested install/,
+		);
+		expect(error.restoreProblems).toEqual([]);
+		expectInstalledState(root, store);
 	});
 
 	test("a step that edits a committed manifest fails the run, and the links still come back", async () => {
 		const { root, store } = workspace();
 		const manifest = join(root, "packages/app/package.json");
-		const runner: Runner = async (argv) => {
-			if (argv[0] === "tsc") writeFileSync(manifest, `${readFileSync(manifest, "utf8")}\n`);
-			return { exitCode: 1, stdout: "", stderr: " 0 pass\n 1 fail\n" };
-		};
-		let restoreEarly: (() => string[]) | undefined;
 		const result = await runCompat({
-			root,
-			spec: "latest",
+			...base(root),
 			packages: ["packages/app"],
 			scripts: ["typecheck"],
-			env: ENV,
-			fetchImpl: fetchOk,
-			installer: fakeInstaller("1.2.0"),
-			runner,
-			log: quiet,
-			onSwapped: (restore) => {
-				restoreEarly = restore;
+			runner: async (argv, options) => {
+				if (argv[0] === "tsc") writeFileSync(manifest, `${readFileSync(manifest, "utf8")}\n`);
+				return linkedTypes(argv, options);
 			},
 		});
-		expect(restoreEarly?.()).toEqual([]);
 		expect(result.ok).toBe(false);
 		expect(result.restored).toBe(false);
 		expect(result.restoreProblems[0]).toContain("changed during the run");
-		expect(readlinkSync(join(root, "packages/app/node_modules/better-auth"))).toBe(store);
+		expectInstalledState(root, store);
+	});
+
+	test("an interruption stops the child, then restores, verifies and cleans up like any other end", async () => {
+		const { root, store } = workspace();
+		const controller = new AbortController();
+		const workDir = tempDir("rolebook-ba-abort-");
+		const real = streamingRunner(() => false);
+		let child: number | undefined;
+		const error = await rejection(
+			runCompat({
+				...base(root),
+				packages: ["packages/app"],
+				workDir,
+				signal: controller.signal,
+				runner: async (argv, options) => {
+					if (argv[0] === "tsc") {
+						setTimeout(() => controller.abort(new Error("interrupted by SIGTERM")), 50);
+						const ran = await real(["sleep", "30"], options);
+						child = ran.pid;
+						return ran;
+					}
+					return linkedTypes(argv, options);
+				},
+			}),
+		);
+		expect(error.message).toBe("interrupted by SIGTERM");
+		expect(error.restoreProblems).toEqual([]);
+		expect(() => process.kill(child ?? 0, 0)).toThrow();
+		expectInstalledState(root, store);
+		expect(readdirSync(workDir)).toEqual([]);
+		expect(failureSummary({ spec: "latest", lane: "latest", error })).toContain(
+			"Workspace restored: yes",
+		);
 	});
 });
 
-describe("run arguments and summary", () => {
+describe("run arguments and summaries", () => {
 	test("parses run options", () => {
 		expect(
 			parseRunArgs([
@@ -621,21 +1024,34 @@ describe("run arguments and summary", () => {
 					exitCode: 1,
 					failures: Array.from({ length: 52 }, (_, index) => `t${index}`),
 					loaded: "runtime: 0.9.0-canary.1",
-					loadProblems: [],
+					problems: [],
 				},
 			],
 			restored: false,
 			restoreProblems: ["link"],
-			problems: [],
+			problems: ["run-level"],
 			ok: false,
 		};
 		const summary = summaryMarkdown(result);
 		expect(summary).toContain("### Better Auth 0.9.0-canary.1: FAIL (advisory)");
 		expect(summary).toContain("below the floor 1.0.0, expected incompatible");
 		expect(summary).toContain("Advisory lane");
+		expect(summary).toContain("- ✗ run-level");
 		expect(summary).toContain("Workspace restored: NO: link");
 		expect(summary).toContain("| packages/app | test | 1 | - | - |");
 		expect(summary).toContain("… and 2 more");
+	});
+
+	test("an early failure still produces a summary, with any restore problems", () => {
+		const error = Object.assign(new Error("better-auth compat: dist-tag gone"), {
+			restoreProblems: ["a link"],
+		});
+		expect(failureSummary({ spec: "canary", lane: "canary", advisory: true, error })).toBe(
+			"### Better Auth `canary` (lane canary): ERROR (advisory)\n\n- better-auth compat: dist-tag gone\n- Workspace restored: NO: a link\n",
+		);
+		expect(failureSummary({ spec: "1.2.0", error: "plain" })).toContain(
+			"### Better Auth `1.2.0`: ERROR\n\n- plain\n- Workspace restored: yes",
+		);
 	});
 });
 
@@ -650,19 +1066,21 @@ describe("the compatibility workflow", () => {
 		jobs: Record<
 			string,
 			{
+				"runs-on"?: string;
 				strategy?: { "fail-fast"?: boolean; matrix?: string };
 				"continue-on-error"?: string;
 				env?: Record<string, string>;
 				services?: Record<string, { image?: string }>;
-				steps: Array<{ run?: string; env?: Record<string, string> }>;
+				steps: Array<{ name?: string; if?: string; run?: string; env?: Record<string, string> }>;
 			}
 		>;
 	};
 
-	test("runs on a schedule or by hand only, outside the pull request gate", () => {
+	test("runs on a schedule or by hand only, outside the pull request gate, on hosted runners", () => {
 		expect(Object.keys(workflow.on).sort()).toEqual(["schedule", "workflow_dispatch"]);
 		const ci = readFileSync(join(root, ".github/workflows/ci.yml"), "utf8");
 		expect(ci).not.toContain("better-auth-compat");
+		for (const job of Object.values(workflow.jobs)) expect(job["runs-on"]).toBe("ubuntu-24.04");
 	});
 
 	test("resolves the five lanes and runs each one on PostgreSQL without cancelling the others", () => {
@@ -676,6 +1094,8 @@ describe("the compatibility workflow", () => {
 		])
 			expect(resolve).toContain(lane);
 		expect(resolve).toContain("--prerelease next --advisory canary");
+		expect(resolve).toContain("bun -e");
+		expect(resolve).not.toContain("node -e");
 		expect(workflow.jobs.resolve?.steps.find((step) => step.env?.NEXT_SPEC)?.env?.NEXT_SPEC).toBe(
 			gha("vars.BETTER_AUTH_COMPAT_NEXT || 'beta'"),
 		);
@@ -685,6 +1105,10 @@ describe("the compatibility workflow", () => {
 		expect(compat?.["continue-on-error"]).toBe(gha("matrix.advisory"));
 		expect(compat?.env?.ROLEBOOK_REQUIRE_POSTGRES).toBe("1");
 		expect(compat?.services?.postgres?.image).toMatch(/^postgres:18-alpine@sha256:[0-9a-f]{64}$/);
+		const unresolved = compat?.steps[0];
+		expect(unresolved?.if).toBe(gha("matrix.error != ''"));
+		expect(unresolved?.run).toContain("GITHUB_STEP_SUMMARY");
+		expect(unresolved?.run).toContain("exit 1");
 		const runs = compat?.steps.map((step) => step.run ?? "").join("\n") ?? "";
 		expect(runs).toContain("ROLEBOOK_POSTGRES_TEST_URL=");
 		expect(runs).toContain("provision-postgres.sh");

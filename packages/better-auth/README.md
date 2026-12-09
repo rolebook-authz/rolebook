@@ -200,11 +200,11 @@ and server-side sessions, on any database adapter (above).
 
 | Area | Support |
 | --- | --- |
-| Better Auth | 1.7.14 (`>=1.7.14 <1.8`), with the organization plugin and server-side sessions. Pull requests test the pinned 1.7.29; a weekly compatibility run also tests 1.7.14, npm's `latest`, a prerelease (`beta` by default) and, for information only, `canary`, without changing this range |
+| Better Auth | 1.7.14 (`>=1.7.14 <1.8`), with the organization plugin and server-side sessions. Pull requests test the version `bun.lock` pins; a weekly compatibility run also tests 1.7.14, npm's `latest`, a prerelease (`beta` by default) and, for information only, `canary`, without changing this range |
 | Database | PostgreSQL through Better Auth's built-in Kysely database (a `pg` `Pool`), the same pool for Rolebook; PostgreSQL through Better Auth's Drizzle adapter built by `createDrizzlePostgresAuthBinding()`, with a `pg` pool to the same database for Rolebook and the kit from `createDrizzleBetterAuthSharing()` (below); PostgreSQL through Better Auth's Prisma adapter built by `createPrismaPostgresAuthBinding()` over a Prisma ORM 7 client on `@prisma/adapter-pg`, with the kit from `createPrismaBetterAuthSharing()` (below); or SQLite (below) |
 | Teams | Better Auth organization teams, PostgreSQL on the built-in Kysely database only |
 | Delegated operations | Opt-in, per operation; PostgreSQL on the built-in Kysely database only, with `@rolebook/sharing` 2.0.0 or later, a versioned kit with `storage.policyStore.schema`, `storage.executor` the very object `createPgExecutor(pool)` returned for that same `storage.pool` (which needs `@rolebook/sharing-postgres` 1.2.0 or later), the resource type's descriptor `table` schema-qualified (`[schema, table]`), and no teams; the factory refuses any other setup with `INVALID_OPTIONS`. `rolebook(kit)` refuses at init a `betterAuthTables` that does not name the `user` and `member` tables and columns Better Auth resolves from its renames, and with `betterAuthTables.schema` the kit refuses `apply()` (and answers not ready) unless that schema holds the tables the pool's `search_path` resolves (`IDENTITY_SCHEMA_MISMATCH`); each delegated operation and member-removal cleanup rechecks this on its own connection (an operation answers `UNAVAILABLE`, a cleanup revokes nothing and fails). SQLite, Drizzle and Prisma kits refuse the option with `INVALID_OPTIONS` (the Drizzle and Prisma option types also reject it) |
-| Refused at startup | Other ORM/adapter-backed databases (Prisma or Drizzle over SQLite or MySQL, a `drizzleAdapter()` or `prismaAdapter()` you build yourself, MongoDB, memory) and any Better Auth without its built-in Kysely database or a Drizzle or Prisma binding, and Better Auth's native joins (`advanced.database.joins`) with either binding (`ADAPTER_UNSUPPORTED`), stateless sessions (no database), a different database object, a missing organization plugin, an organization plugin that does not serve `/organization/remove-member` or `/organization/leave` while member-removal cleanup is on (`BETTER_AUTH_INCOMPATIBLE`), a Better Auth model named like a Rolebook table |
+| Refused at startup | Other ORM/adapter-backed databases (Prisma or Drizzle over SQLite or MySQL, a `drizzleAdapter()` or `prismaAdapter()` you build yourself, MongoDB, memory) and any Better Auth without its built-in Kysely database or a Drizzle or Prisma binding, and Better Auth's native joins (`advanced.database.joins`) with either binding (`ADAPTER_UNSUPPORTED`), stateless sessions (no database), a different database object, a missing organization plugin, plugins with which Better Auth would not serve `/organization/remove-member` or `/organization/leave` while member-removal cleanup is on (`BETTER_AUTH_INCOMPATIBLE`), a Better Auth model named like a Rolebook table |
 | `better-auth/minimal` | Refused for the kits on Better Auth's built-in Kysely database (PostgreSQL and SQLite): given a database object it fails in Better Auth itself ("Direct database connection requires Kysely") before any plugin initializes; given an adapter or only secondary storage, `@rolebook/core` refuses it with `ADAPTER_UNSUPPORTED`. Not refused for a kit on a Drizzle or Prisma binding, since the binding is an adapter |
 | SQLite | One existing database file. Better Auth keeps its raw `bun:sqlite` connection; the kit opens and owns separate Rolebook worker connections to the same file (see [SQLite](#sqlite)). Teams are not available on SQLite |
 | Browser | Cookie sessions; `BroadcastChannel` is used when present |
@@ -623,8 +623,10 @@ again and a retry reports `MEMBER_ACTIVE`. Review and revoke unwanted grants ind
 See [member removal](https://rolebook.dev/docs/better-auth#member-removal).
 
 The hook is matched by those two paths, so with the default `memberRemoval: "revoke"` the plugin's
-`init` checks that the organization plugin serves both. If either is missing (a Better Auth release
-that renamed it), startup is refused with `RolebookConfigurationError` code
+`init` merges every configured plugin's endpoints the way Better Auth does (in plugin order, a later
+plugin replacing an endpoint with the same key) and checks that the result serves both. If either is
+missing (a Better Auth release that renamed it, or a later plugin that replaced it with another
+path), startup is refused with `RolebookConfigurationError` code
 `BETTER_AUTH_INCOMPATIBLE`, naming the path, instead of the cleanup silently never running. With
 `memberRemoval: "retain"` nothing is checked.
 
@@ -771,7 +773,7 @@ On the server the provider renders `fallback` and reads nothing.
 
 ## Verified behaviour
 
-The package tests run against a real Better Auth server at the version the workspace pins (1.7.29);
+The package tests run against a real Better Auth server at the version `bun.lock` pins (1.7.29);
 the minimum of the supported range, 1.7.14, is not run separately. The PostgreSQL 18 suites run with
 `ROLEBOOK_POSTGRES_TEST_URL`.
 

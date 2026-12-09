@@ -157,11 +157,14 @@ The root task inside the runner is `verify:core`, never `verify`, so the runner 
 
 ### Better Auth compatibility matrix
 
-`@rolebook/better-auth` declares the peer `better-auth >=1.7.14 <1.8` and develops against the
-version in `bun.lock`. `bun run compat:better-auth -- run <spec>` runs the checks of
-`packages/better-auth` and `packages/sharing-better-auth` against one other Better Auth release.
-`<spec>` is an exact version, a dist-tag (`latest`, `beta`, `canary`), `floor` (the lower bound of
-the peer range) or `pinned` (the `bun.lock` version); ranges are refused. It needs PostgreSQL:
+The matrix is governed by `@rolebook/better-auth`'s peer range, `better-auth >=1.7.14 <1.8`: it
+defines `floor` and what "inside the peer range" means. `@rolebook/sharing-better-auth` declares the
+wider `>=1.7.7 <2` and is checked in every lane too, but its range does not set the lanes.
+Development uses the version in `bun.lock`. `bun run compat:better-auth -- run <spec>` runs the
+checks of `packages/better-auth` and `packages/sharing-better-auth` against one other Better Auth
+release. `<spec>` is an exact version, a dist-tag (`latest`, `beta`, `canary`), `floor` (the lower
+bound of the peer range) or `pinned` (the `bun.lock` version); ranges are refused, and a dist-tag
+must resolve to an exact version. It needs PostgreSQL:
 
 ```bash
 bun ci
@@ -173,50 +176,84 @@ bun run compat:better-auth -- run latest
 
 What one run does:
 
-1. Resolves `<spec>` against the npm registry and prints the exact version, whether it is inside
-   the peer range, and whether it is below the floor.
-2. Installs exactly that version with `bun install` into a temporary directory outside the
-   repository (`--work-dir <dir>` chooses it, `--keep` keeps it) and refuses an install whose
-   `better-auth` version or tarball integrity differs from what the registry published.
-3. Points `packages/better-auth/node_modules/better-auth` and
-   `packages/sharing-better-auth/node_modules/better-auth` at that install and runs each package's
+1. Resolves `<spec>` against the npm registry (`--registry <url>` chooses another; the install uses
+   the same one) and prints the exact version, whether it is inside the peer range, and whether it
+   is below the floor.
+2. Refuses to start when a workspace lacks one of the required scripts (`typecheck`,
+   `typecheck:tests`, `test`), when the links are not in their installed state, or when the marker
+   of an unfinished run exists (see below).
+3. Creates a fresh private directory for the run under the system temporary directory, or under
+   `--work-dir <dir>`. The base is resolved to its real absolute path first and refused when it lies
+   inside the checkout or under any directory whose `package.json` declares `workspaces`, so the
+   install can never join a workspace. `--keep` keeps the run directory.
+4. Installs exactly that version with `bun install --ignore-scripts` there and refuses an install
+   whose `better-auth` version or recorded integrity differs from what the registry published. It
+   then downloads the published tarball, checks its SHA-512 against the published integrity, and
+   compares the installed `better-auth` directory with the tarball's files byte for byte (no
+   missing, extra or changed file). The comparison is against the installed bytes, so it holds even
+   when Bun filled the directory from a warm cache.
+5. Writes the marker `node_modules/.rolebook-better-auth-compat.json` (recording the original
+   links), points `packages/better-auth/node_modules/better-auth` and
+   `packages/sharing-better-auth/node_modules/better-auth` at the install, and runs each package's
    `typecheck`, `typecheck:tests` and `test` scripts (expanded from `package.json`, with
-   `ROLEBOOK_REQUIRE_POSTGRES=1`). No manifest and no `bun.lock` is edited; their hashes are compared
-   before and after, and the links are put back after success, failure, SIGINT or SIGTERM.
-4. Checks which Better Auth was used. Each `bun test` process gets the preload
-   `.github/scripts/better-auth-compat-probe.ts`, which records every `better-auth` package root
-   in its module cache (found by its `package.json` name, wherever it lives); each `tsc` gets
-   `--listFiles`. A root other than the temporary install, a version other than the requested one,
-   a `bun test` process without a probe report, a `tsc` that read no Better Auth declarations, or
-   `packages/better-auth` tests that loaded no Better Auth at all fail the run even when every test
-   passed. `packages/sharing-better-auth` imports Better Auth types only, so its runtime suite loads
-   none and its check is the type check.
+   `ROLEBOOK_REQUIRE_POSTGRES=1`). Only `bun test …`, `tsc …` and `bun run <script>` joined by `&&`
+   are understood. A `tsc` flag that skips or replaces checking (`--noCheck`, `--listFilesOnly`,
+   `--showConfig`, `--build`, `--watch` and the like) and a `bun test` flag that narrows the tests
+   (`-t`, `--test-name-pattern`, `--only`) are refused. No manifest and no `bun.lock` is edited;
+   their hashes are compared before and after.
+6. Checks what each cell checked. Each `bun test` process gets the preload
+   `.github/scripts/better-auth-compat-probe.ts`, which writes one report into a directory private
+   to that invocation with its PID and every `better-auth` package root in its module cache (found
+   by its `package.json` name, wherever it lives); each `tsc` gets `--listFiles`. A cell fails, even
+   when it exits 0, if it executed no test, printed no pass/fail summary, left no report or a report
+   from another PID, loaded a root other than the install or a version other than the requested one,
+   or (`tsc`) read no Better Auth declarations. Every `packages/better-auth` test cell must load
+   Better Auth at runtime. `packages/sharing-better-auth` imports Better Auth types only, so its
+   runtime suite loads none and its check is the type check.
 
-The exit status is 0 only when every step passed, the loaded version was verified and the
-workspace was restored. The run ends with a Markdown table (also appended to `--summary-file` or
-`$GITHUB_STEP_SUMMARY`) with each step's exit code, pass and fail counts, failed test names and the
-Better Auth version it loaded. If a run was killed hard (SIGKILL), the next run refuses to start
-because a link no longer resolves to the locked version; `bun ci` restores it.
+Every end of a run (success, failure, an error, or SIGINT, SIGTERM or SIGHUP) goes through the same
+cleanup. On a signal the running child is stopped and reaped first. The cleanup then restores the
+links, verifies that each one resolves inside the workspace's own `node_modules` at the locked
+version, compares the manifest and lockfile hashes, removes the marker only when everything is back,
+and removes the run directory. A signal still exits non-zero (129, 130 or 143).
+
+The exit status is 0 only when every cell passed and was verified and the workspace was restored.
+The run ends with a Markdown table (also appended to `--summary-file` or `$GITHUB_STEP_SUMMARY`)
+with each cell's exit code, pass and fail counts, failed test names and the Better Auth version it
+loaded. A run that stops with an error writes the error and any restore problem there too.
+
+SIGKILL cannot be handled. A run killed that way leaves the marker and possibly moved links. The
+next run refuses to start because the marker exists, and a link that resolves outside the
+workspace's `node_modules` or to another version is refused too, even when the temporary copy has
+the locked version. `bun run compat:better-auth -- recover` puts back the links the marker records,
+verifies them and removes the marker. If `recover` cannot read the marker, `bun ci` repairs the
+links; then delete the marker and run `recover` again to verify them.
 
 `.github/workflows/better-auth-compat.yml` runs weekly (Monday 04:17 UTC) and on manual dispatch,
-never on pull requests, so it is not part of the required gate. Its **Resolve Better Auth versions**
-job turns the lanes into exact versions and lists them in the run summary; each lane then runs as
-its own job, named after the lane and the resolved version, with its own PostgreSQL 18 service:
+never on pull requests, so it is not part of the required gate. Both of its jobs run on
+GitHub-hosted `ubuntu-24.04` only, because the lanes install unlocked registry code. Its **Resolve
+Better Auth versions** job turns each lane into an exact version and lists them in the run summary;
+each lane then runs as its own job, named after the lane and the resolved version, with its own
+PostgreSQL 18 service:
 
 | Lane | Version | Fails the workflow |
 | --- | --- | --- |
-| `floor` | lower bound of the peer range (1.7.14) | yes |
-| `pinned` | `bun.lock` (1.7.29) | yes |
+| `floor` | lower bound of the peer range | yes |
+| `pinned` | the `bun.lock` version | yes |
 | `latest` | npm `latest` tag | yes |
 | `next` | the `BETTER_AUTH_COMPAT_NEXT` repository variable (a dist-tag or exact version), `beta` when unset; must resolve to a prerelease | yes |
 | `canary` | npm `canary` tag | no: advisory |
 
-Lanes run with `fail-fast: false`. A label ending in "outside peer range" is information for a
-future widening, not a supported version. The `canary` tag currently points at 1.0.0-canary.14,
-below the floor, so its label says "advisory; below floor 1.7.14, expected incompatible"; it runs
-with `continue-on-error`, so it reports its result without failing the run. Each job's summary has
-the per-step table; a red `canary` job with a green run is that advisory result. A passing lane
-does not change the peer range; widening it is a separate, reviewed change.
+Lanes run with `fail-fast: false`. Each lane resolves on its own: a lane that cannot be resolved (a
+missing dist-tag, an unpublished version, a registry error) becomes its own failing job, labelled
+"unresolved", with the reason in its summary, and the other lanes still run; an unresolved `canary`
+stays advisory. A `next` label ending in "stale prerelease, older than latest" means the tag points
+below `latest`; set `BETTER_AUTH_COMPAT_NEXT` to a current prerelease. A label ending in "outside
+peer range" is information for a future widening, not a supported version. When the `canary` tag
+points below the floor its label says "below floor …, expected incompatible"; the lane runs with
+`continue-on-error`, so it reports its result without failing the run, and a red `canary` job with a
+green run is that advisory result. A passing lane does not change the peer range; widening it is a
+separate, reviewed change.
 
 ### Releases
 

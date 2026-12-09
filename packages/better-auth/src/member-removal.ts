@@ -264,21 +264,34 @@ export const MEMBER_REMOVAL_PATHS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * The entries of `MEMBER_REMOVAL_PATHS` that none of the given organization plugins serves. A plugin
- * serves a path when one of its `endpoints` (Better Auth endpoint functions, each carrying the
- * `path` it was created with) has exactly that path.
+ * Better Auth's own endpoint keys that `getEndpoints()` (better-auth/api) spreads after the plugin
+ * endpoints, so a plugin endpoint under one of these keys is never served.
+ */
+const CORE_KEYS_AFTER_PLUGINS: readonly string[] = ["ok", "error"];
+
+/**
+ * The entries of `MEMBER_REMOVAL_PATHS` that Better Auth would not serve with these plugins. The
+ * effective endpoint map is built the way Better Auth's `getEndpoints()` builds it: every plugin's
+ * `endpoints` object spread in plugin order, so a later plugin's endpoint replaces an earlier one
+ * under the same key, then the core keys spread after them. A path is served when an endpoint left
+ * in that map carries it as its string `path`. Better Auth's core endpoints spread before the
+ * plugins never serve an `/organization/*` path, so they cannot satisfy the check.
  */
 export function missingMemberRemovalPaths(
-	organizationPlugins: readonly { readonly endpoints?: unknown }[],
+	plugins: readonly { readonly endpoints?: unknown }[],
 ): string[] {
-	const served = new Set<string>();
-	for (const plugin of organizationPlugins) {
+	// A Map keyed like the spread object: a later plugin's entry replaces an earlier one's.
+	const effective = new Map<string, unknown>();
+	for (const plugin of plugins) {
 		const endpoints = plugin.endpoints;
-		if (typeof endpoints !== "object" || endpoints === null) continue;
-		for (const endpoint of Object.values(endpoints)) {
-			const path = (endpoint as { readonly path?: unknown } | null | undefined)?.path;
-			if (typeof path === "string") served.add(path);
-		}
+		if (typeof endpoints === "object" && endpoints !== null)
+			for (const [key, endpoint] of Object.entries(endpoints)) effective.set(key, endpoint);
+	}
+	const served = new Set<string>();
+	for (const [key, endpoint] of effective) {
+		if (CORE_KEYS_AFTER_PLUGINS.includes(key)) continue;
+		const path = (endpoint as { readonly path?: unknown } | null | undefined)?.path;
+		if (typeof path === "string") served.add(path);
 	}
 	return [...MEMBER_REMOVAL_PATHS].filter((path) => !served.has(path));
 }

@@ -2,7 +2,8 @@
 # and @rolebook/sharing-better-auth checks against several Better Auth releases with
 # .github/scripts/better-auth-compat-cli.ts. Scheduled and manual only: it is not part of the pull
 # request gate, and the peer range in packages/better-auth/package.json does not follow from it.
-# Jobs run on GitHub-hosted ubuntu-24.04 by default (or the optional CI_RUNNER repository variable).
+# The lanes install unlocked registry code, so both jobs run only on GitHub-hosted ubuntu-24.04 and
+# never on a persistent self-hosted runner (CI_RUNNER does not apply here).
 name: Better Auth compatibility
 'on':
   schedule:
@@ -16,7 +17,7 @@ concurrency:
 jobs:
   resolve:
     name: Resolve Better Auth versions
-    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -46,13 +47,13 @@ jobs:
         {
           echo "### Better Auth lanes"
           echo
-          node -e 'for (const lane of JSON.parse(process.argv[1]).include) console.log(`- ${lane.label}`)' "$matrix"
+          bun -e 'for (const lane of JSON.parse(process.argv[1]).include) console.log(`- ${lane.label}${lane.error ? `: ${lane.error}` : ""}`)' "$matrix"
         } >> "$GITHUB_STEP_SUMMARY"
   compat:
     name: Better Auth ${{ matrix.label }}
     needs:
     - resolve
-    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     permissions:
       contents: read
@@ -76,6 +77,21 @@ jobs:
       # A PostgreSQL suite that would skip fails instead.
       ROLEBOOK_REQUIRE_POSTGRES: '1'
     steps:
+    # A lane that could not be resolved fails here, with its reason in the summary; the other lanes
+    # are unaffected.
+    - name: Fail an unresolved lane
+      if: ${{ matrix.error != '' }}
+      env:
+        LANE: ${{ matrix.lane }}
+        SPEC: ${{ matrix.spec }}
+        REASON: ${{ matrix.error }}
+        ADVISORY: ${{ matrix.advisory }}
+      run: |
+        note=""
+        if [ "$ADVISORY" = true ]; then note=" (advisory)"; fi
+        printf '### Better Auth `%s` (lane %s): UNRESOLVED%s\n\n- %s\n' "$SPEC" "$LANE" "$note" "$REASON" >> "$GITHUB_STEP_SUMMARY"
+        echo "::error::lane ${LANE} (${SPEC}) could not be resolved: ${REASON}"
+        exit 1
     - name: Check out source
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:

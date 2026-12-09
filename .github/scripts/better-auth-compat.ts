@@ -1,21 +1,22 @@
 /**
- * Better Auth compatibility matrix (ROLEBOOK-142). Runs the `@rolebook/sharing-better-auth` and
- * `@rolebook/better-auth` checks against one exact Better Auth release without editing a manifest
- * or `bun.lock`:
+ * Better Auth compatibility matrix (ROLEBOOK-142). Runs the `@rolebook/better-auth` and
+ * `@rolebook/sharing-better-auth` checks against one exact Better Auth release without editing a
+ * manifest or `bun.lock`:
  *
- * 1. resolve the requested version or dist-tag to an exact version from the registry;
- * 2. install exactly that version into a directory outside the repository and check that the
- *    installed tarball has the integrity the registry published for it;
- * 3. point each package's `node_modules/better-auth` link at that install, run the package's
- *    `typecheck`, `typecheck:tests` and `test` scripts, and restore the links afterwards, also on
- *    failure and on SIGINT/SIGTERM;
- * 4. prove which Better Auth was loaded: every `bun test` process gets a preload probe that lists the
- *    Better Auth package roots in its module cache, and every `tsc` run lists the declaration files it
- *    read. A root other than the requested install, a version other than the requested one, or a
- *    missing report fails the run, so a run that quietly uses the workspace's pinned version cannot
- *    pass.
+ * 1. resolve the requested version or dist-tag to an exact published version;
+ * 2. install exactly that version into a fresh private directory outside the checkout, then check
+ *    the installed `better-auth` directory byte for byte against the registry tarball whose SHA-512
+ *    matches the published integrity;
+ * 3. point each package's `node_modules/better-auth` link at that install (with a marker file in
+ *    the workspace `node_modules` while they are moved), run every required package script, and
+ *    restore and re-verify the links on success, failure and interruption;
+ * 4. prove what each cell checked: every `bun test` process gets a preload probe that reports the
+ *    Better Auth package roots in its module cache (matched to the spawned PID) and must execute at
+ *    least one test, and every `tsc` lists the declaration files it read. A root other than the
+ *    requested install, a version other than the requested one, a missing report, a cell that ran no
+ *    test, a flag that skips checking, or a missing script fails the run.
  */
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
 	existsSync,
@@ -31,19 +32,48 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, join, relative, resolve, sep } from "node:path";
 
 export const PACKAGE_NAME = "better-auth";
 export const DEFAULT_REGISTRY = "https://registry.npmjs.org";
-/** The workspaces whose checks run, in order. The first one's peer range defines `floor`. */
+/**
+ * The workspaces whose checks run, in order. The first one's peer range governs the matrix: it
+ * defines `floor` and "inside the peer range".
+ */
 export const DEFAULT_PACKAGES: readonly string[] = [
 	"packages/better-auth",
 	"packages/sharing-better-auth",
 ];
-/** The package scripts run per workspace, when the workspace defines them. */
+/** The package scripts every workspace must define; each one runs. */
 export const DEFAULT_SCRIPTS: readonly string[] = ["typecheck", "typecheck:tests", "test"];
+/** Workspaces whose every `bun test` cell must load Better Auth at runtime. */
+export const DEFAULT_MUST_LOAD_AT_RUNTIME: readonly string[] = ["packages/better-auth"];
 export const PROBE_PATH = join(import.meta.dir, "better-auth-compat-probe.ts");
 export const REPORT_DIR_ENV = "ROLEBOOK_BETTER_AUTH_COMPAT_REPORT_DIR";
+/** Present in the workspace `node_modules` while a run has the links moved. */
+export const MARKER_NAME = ".rolebook-better-auth-compat.json";
+
+/** `tsc` flags that skip or replace type checking. tsc options are case-insensitive. */
+const TSC_FORBIDDEN = new Set(
+	[
+		"--listFilesOnly",
+		"--noCheck",
+		"--showConfig",
+		"--build",
+		"-b",
+		"--watch",
+		"-w",
+		"--help",
+		"-h",
+		"-?",
+		"--all",
+		"--version",
+		"-v",
+		"--init",
+	].map((flag) => flag.toLowerCase()),
+);
+/** `bun test` flags that narrow which tests run. */
+const TEST_FORBIDDEN = new Set(["--only", "-t", "--test-name-pattern"]);
 
 export type Packument = {
 	readonly "dist-tags": Readonly<Record<string, string>>;
@@ -57,6 +87,7 @@ export type Resolution = {
 	readonly version: string;
 	readonly source: "exact" | "dist-tag" | "floor" | "pinned";
 	readonly integrity: string;
+	readonly tarball: string;
 	readonly peerRange: string;
 	readonly floor: string;
 	readonly inPeerRange: boolean;
@@ -69,6 +100,10 @@ const DIST_TAG = /^[A-Za-z][A-Za-z0-9._-]*$/;
 
 function fail(message: string): never {
 	throw new Error(`better-auth compat: ${message}`);
+}
+
+function messageOf(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
 }
 
 /** The version `bun.lock` pins for `better-auth`. */
@@ -148,15 +183,20 @@ export function resolveSpec(
 	} else {
 		fail(`"${spec}" is not floor, pinned, an exact version or a dist-tag; ranges are refused`);
 	}
-	const integrity = packument.versions[version]?.dist?.integrity;
+	// A registry answer reaches a package.json and a job label only as an exact version.
+	if (!EXACT_VERSION.test(version))
+		fail(`"${spec}" resolved to "${version}", which is not an exact version`);
+	const dist = packument.versions[version]?.dist;
 	if (packument.versions[version] === undefined)
 		fail(`better-auth@${version} (from "${spec}") is not published`);
-	if (!integrity) fail(`better-auth@${version} has no published integrity`);
+	if (!dist?.integrity) fail(`better-auth@${version} has no published integrity`);
+	if (!dist.tarball) fail(`better-auth@${version} has no published tarball`);
 	return {
 		spec,
 		version,
 		source,
-		integrity,
+		integrity: dist.integrity,
+		tarball: dist.tarball,
 		peerRange: context.peerRange,
 		floor,
 		inPeerRange: Bun.semver.satisfies(version, context.peerRange),
@@ -204,15 +244,21 @@ export function parseLanes(
 export type MatrixEntry = {
 	readonly lane: string;
 	readonly spec: string;
+	/** The exact version, or "" when the lane could not be resolved. */
 	readonly version: string;
 	readonly advisory: boolean;
 	readonly expectedIncompatible: boolean;
 	readonly inPeerRange: boolean;
 	readonly label: string;
+	/** Why the lane could not be resolved, or "" when it was. */
+	readonly error: string;
 };
 
-/** One GitHub Actions matrix entry per lane, each carrying its exact version and its label. */
-export function matrixEntry(lane: Lane, resolution: Resolution): MatrixEntry {
+/**
+ * One GitHub Actions matrix entry, carrying its exact version and its label. A lane that must be a
+ * prerelease is refused when it is not one, and flagged when it orders below `latest`.
+ */
+export function matrixEntry(lane: Lane, resolution: Resolution, latest?: string): MatrixEntry {
 	if (lane.requirePrerelease && !resolution.prerelease)
 		fail(
 			`lane "${lane.lane}" must resolve to a prerelease, but "${lane.spec}" is ${resolution.version}`,
@@ -222,6 +268,12 @@ export function matrixEntry(lane: Lane, resolution: Resolution): MatrixEntry {
 	if (lane.advisory) notes.push("advisory");
 	if (expectedIncompatible) notes.push(`below floor ${resolution.floor}, expected incompatible`);
 	else if (!resolution.inPeerRange) notes.push(`outside peer range ${resolution.peerRange}`);
+	if (
+		lane.requirePrerelease &&
+		latest !== undefined &&
+		Bun.semver.order(resolution.version, latest) < 0
+	)
+		notes.push(`stale prerelease, older than latest ${latest}`);
 	const via = lane.spec === resolution.version || lane.spec === lane.lane ? "" : ` (${lane.spec})`;
 	return {
 		lane: lane.lane,
@@ -231,7 +283,50 @@ export function matrixEntry(lane: Lane, resolution: Resolution): MatrixEntry {
 		expectedIncompatible,
 		inPeerRange: resolution.inPeerRange,
 		label: `${lane.lane}${via} → ${resolution.version}${notes.length > 0 ? `; ${notes.join("; ")}` : ""}`,
+		error: "",
 	};
+}
+
+/** A lane that could not be resolved: its own failing matrix entry, with the reason. */
+export function unresolvedEntry(lane: Lane, reason: string): MatrixEntry {
+	const short = reason
+		.replace(/\s+/g, " ")
+		.replace(/^better-auth compat: /, "")
+		.slice(0, 160);
+	return {
+		lane: lane.lane,
+		spec: lane.spec,
+		version: "",
+		advisory: lane.advisory,
+		expectedIncompatible: false,
+		inPeerRange: false,
+		label: `${lane.lane} (${lane.spec}) → unresolved${lane.advisory ? "; advisory" : ""}`,
+		error: short,
+	};
+}
+
+/**
+ * Resolves each lane on its own: a lane that cannot be resolved becomes a failing entry and the
+ * other lanes still run.
+ */
+export function resolveLanes(
+	lanes: readonly Lane[],
+	packument: Packument | Error,
+	context: { readonly peerRange: string; readonly pinned: string } | Error,
+): MatrixEntry[] {
+	return lanes.map((lane) => {
+		try {
+			if (packument instanceof Error) throw packument;
+			if (context instanceof Error) throw context;
+			return matrixEntry(
+				lane,
+				resolveSpec(lane.spec, packument, context),
+				packument["dist-tags"].latest,
+			);
+		} catch (error) {
+			return unresolvedEntry(lane, messageOf(error));
+		}
+	});
 }
 
 export type Step =
@@ -242,13 +337,15 @@ const SHELL_META = /["'`$|;<>&\\(){}*?]/;
 
 /**
  * The commands a package script runs, with the probe added to `bun test` and `--listFiles` added to
- * `tsc`. Only `bun test …`, `tsc …` and `bun run <script>` joined by `&&` are understood; anything
- * else is refused, so no command runs unobserved.
+ * `tsc`. Only `bun test …`, `tsc …` and `bun run <script>` joined by `&&` are understood, and flags
+ * that skip type checking or narrow the tests are refused, so no command runs unobserved. `bun` is
+ * the Bun running this script.
  */
 export function expandScript(
 	scripts: Readonly<Record<string, string>>,
 	name: string,
 	probe: string,
+	bun: string = process.execPath,
 	seen: ReadonlySet<string> = new Set(),
 ): Step[] {
 	const body = scripts[name];
@@ -259,16 +356,21 @@ export function expandScript(
 		const argv = segment.trim().split(/\s+/);
 		if (argv.some((token) => SHELL_META.test(token)))
 			fail(`script "${name}" uses shell syntax the compatibility run does not interpret: ${body}`);
+		const flags = argv.map((token) => (token.split("=")[0] ?? "").toLowerCase());
 		if (argv[0] === "bun" && argv[1] === "test") {
+			const narrowing = flags.find((flag) => TEST_FORBIDDEN.has(flag));
+			if (narrowing) fail(`script "${name}" narrows the tests with ${narrowing}`);
 			steps.push({
 				kind: "test",
 				script: name,
-				argv: ["bun", "test", "--preload", probe, ...argv.slice(2)],
+				argv: [bun, "test", "--preload", probe, ...argv.slice(2)],
 			});
 		} else if (argv[0] === "tsc") {
+			const bypass = flags.find((flag) => TSC_FORBIDDEN.has(flag));
+			if (bypass) fail(`script "${name}" passes ${bypass}, which skips type checking`);
 			steps.push({ kind: "tsc", script: name, argv: [...argv, "--listFiles"] });
 		} else if (argv[0] === "bun" && argv[1] === "run" && argv.length === 3 && argv[2]) {
-			steps.push(...expandScript(scripts, argv[2], probe, new Set([...seen, name])));
+			steps.push(...expandScript(scripts, argv[2], probe, bun, new Set([...seen, name])));
 		} else {
 			fail(
 				`script "${name}" runs "${segment.trim()}", which the compatibility run does not interpret`,
@@ -368,16 +470,39 @@ export function loadMismatches(
 
 export type ProbeReport = { readonly pid: number; readonly roots: Record<string, string | null> };
 
-/** Reads and removes the probe reports one `bun test` process wrote. */
-export function takeProbeReports(directory: string): ProbeReport[] {
-	if (!existsSync(directory)) return [];
-	const reports: ProbeReport[] = [];
-	for (const file of readdirSync(directory).sort()) {
-		const path = join(directory, file);
-		reports.push(readJson<ProbeReport>(path));
-		rmSync(path);
+/** Parses one probe report, refusing anything but `{ pid, roots }` of the expected types. */
+export function parseProbeReport(text: string): ProbeReport {
+	let value: unknown;
+	try {
+		value = JSON.parse(text);
+	} catch {
+		fail("a probe report is not JSON");
 	}
-	return reports;
+	const report = value as { pid?: unknown; roots?: unknown };
+	const shape =
+		typeof value === "object" &&
+		value !== null &&
+		!Array.isArray(value) &&
+		Object.keys(value).sort().join(",") === "pid,roots" &&
+		Number.isSafeInteger(report.pid) &&
+		(report.pid as number) > 0 &&
+		typeof report.roots === "object" &&
+		report.roots !== null &&
+		!Array.isArray(report.roots) &&
+		Object.entries(report.roots).every(
+			([path, version]) =>
+				path.startsWith("/") && (version === null || typeof version === "string"),
+		);
+	if (!shape) fail(`a probe report does not have the expected shape: ${text.slice(0, 200)}`);
+	return report as ProbeReport;
+}
+
+/** Reads the probe reports written into one step's private report directory. */
+export function readProbeReports(directory: string): ProbeReport[] {
+	if (!existsSync(directory)) return [];
+	return readdirSync(directory)
+		.sort()
+		.map((file) => parseProbeReport(readFileSync(join(directory, file), "utf8")));
 }
 
 export function parseTestCounts(output: string): {
@@ -408,7 +533,8 @@ export type StepResult = {
 	readonly failures: readonly string[];
 	/** What the step proves about the loaded Better Auth. */
 	readonly loaded: string;
-	readonly loadProblems: readonly string[];
+	/** Verification failures of this cell: what it loaded, and whether it checked anything. */
+	readonly problems: readonly string[];
 };
 
 export type CompatResult = {
@@ -424,22 +550,35 @@ export type CompatResult = {
 	readonly ok: boolean;
 };
 
-export type Runner = (
-	argv: readonly string[],
-	options: { readonly cwd: string; readonly env: Record<string, string | undefined> },
-) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
+export type RunOptions = {
+	readonly cwd: string;
+	readonly env: Record<string, string | undefined>;
+	readonly signal?: AbortSignal | undefined;
+};
+
+export type RunResult = {
+	readonly exitCode: number;
+	readonly stdout: string;
+	readonly stderr: string;
+	readonly pid: number | undefined;
+};
+
+export type Runner = (argv: readonly string[], options: RunOptions) => Promise<RunResult>;
 
 /** `tsc --listFiles` output is captured, not echoed: it lists every file the compiler read. */
 export function isListFiles(argv: readonly string[]): boolean {
 	return argv.includes("--listFiles");
 }
 
-/** Runs a command, streaming its stderr live (and its stdout unless `quietStdout`) while capturing both. */
+/**
+ * Runs a command, streaming its stderr live (and its stdout unless `quietStdout`) while capturing
+ * both. When `signal` aborts, the child gets SIGTERM and the promise settles only once it has exited.
+ */
 export function streamingRunner(quietStdout: (argv: readonly string[]) => boolean): Runner {
 	return (argv, options) =>
 		new Promise((resolvePromise, reject) => {
 			const [command, ...args] = argv;
-			const child = spawn(command ?? "", args, {
+			const child: ChildProcess = spawn(command ?? "", args, {
 				cwd: options.cwd,
 				env: options.env,
 				stdio: ["ignore", "pipe", "pipe"],
@@ -447,18 +586,22 @@ export function streamingRunner(quietStdout: (argv: readonly string[]) => boolea
 			let stdout = "";
 			let stderr = "";
 			const quiet = quietStdout(argv);
-			child.stdout.on("data", (chunk: Buffer) => {
+			const stop = () => child.kill("SIGTERM");
+			options.signal?.addEventListener("abort", stop, { once: true });
+			if (options.signal?.aborted) stop();
+			child.stdout?.on("data", (chunk: Buffer) => {
 				stdout += chunk.toString();
 				if (!quiet) process.stdout.write(chunk);
 			});
-			child.stderr.on("data", (chunk: Buffer) => {
+			child.stderr?.on("data", (chunk: Buffer) => {
 				stderr += chunk.toString();
 				process.stderr.write(chunk);
 			});
 			child.on("error", reject);
-			child.on("close", (code, signal) =>
-				resolvePromise({ exitCode: code ?? (signal ? 128 : 1), stdout, stderr }),
-			);
+			child.on("close", (code, signal) => {
+				options.signal?.removeEventListener("abort", stop);
+				resolvePromise({ exitCode: code ?? (signal ? 128 : 1), stdout, stderr, pid: child.pid });
+			});
 		});
 }
 
@@ -466,17 +609,21 @@ export type Installer = (
 	directory: string,
 	version: string,
 	runner: Runner,
+	options: { readonly registry?: string | undefined; readonly signal?: AbortSignal | undefined },
 ) => Promise<{ root: string; lockText: string }>;
 
-/** Installs exactly `better-auth@version` into `directory` with Bun, outside every workspace. */
-export const bunInstaller: Installer = async (directory, version, runner) => {
+/** Installs exactly `better-auth@version` into `directory` with this Bun, from `registry` if given. */
+export const bunInstaller: Installer = async (directory, version, runner, options) => {
 	writeFileSync(
 		join(directory, "package.json"),
 		`${JSON.stringify({ name: "rolebook-better-auth-compat", private: true, dependencies: { [PACKAGE_NAME]: version } }, null, 2)}\n`,
 	);
-	const result = await runner(["bun", "install", "--ignore-scripts", "--save-text-lockfile"], {
+	const argv = [process.execPath, "install", "--ignore-scripts", "--save-text-lockfile"];
+	if (options.registry !== undefined) argv.push("--registry", options.registry);
+	const result = await runner(argv, {
 		cwd: directory,
 		env: { ...process.env },
+		signal: options.signal,
 	});
 	if (result.exitCode !== 0)
 		fail(`bun install better-auth@${version} failed (exit ${result.exitCode})`);
@@ -499,6 +646,69 @@ export function lockedIntegrity(lockText: string, version: string): string {
 	return integrity;
 }
 
+/** The `sha512-…` integrity of some bytes, in the registry's format. */
+export function sha512Integrity(bytes: Uint8Array): string {
+	return `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
+}
+
+function filesUnder(directory: string): string[] {
+	const out: string[] = [];
+	const walk = (current: string) => {
+		for (const entry of readdirSync(current, { withFileTypes: true })) {
+			const path = join(current, entry.name);
+			if (entry.isDirectory()) walk(path);
+			else out.push(relative(directory, path));
+		}
+	};
+	walk(directory);
+	return out.sort();
+}
+
+/**
+ * Downloads the published tarball, checks its SHA-512 against the published integrity, and checks
+ * that the installed `better-auth` directory holds exactly the tarball's files, byte for byte. The
+ * comparison is with the installed bytes, so it holds whatever Bun's cache supplied them.
+ */
+export async function verifyInstalledTarball(
+	installedRoot: string,
+	resolution: Pick<Resolution, "version" | "integrity" | "tarball">,
+	scratch: string,
+	fetchImpl: typeof fetch = fetch,
+): Promise<void> {
+	const response = await fetchImpl(resolution.tarball);
+	if (!response.ok) fail(`GET ${resolution.tarball} answered HTTP ${response.status}`);
+	const bytes = new Uint8Array(await response.arrayBuffer());
+	const published = resolution.integrity.split(/\s+/).find((entry) => entry.startsWith("sha512-"));
+	if (published === undefined)
+		fail(`better-auth@${resolution.version} publishes no sha512 integrity`);
+	const actual = sha512Integrity(bytes);
+	if (actual !== published)
+		fail(`the downloaded tarball has integrity ${actual}, but the registry published ${published}`);
+	const extract = join(scratch, "tarball");
+	mkdirSync(extract, { recursive: true });
+	const archive = join(scratch, "better-auth.tgz");
+	writeFileSync(archive, bytes);
+	const untar = spawnSync("tar", ["-xzf", archive, "-C", extract], { encoding: "utf8" });
+	if (untar.status !== 0) fail(`could not extract ${resolution.tarball}: ${untar.stderr}`);
+	const packed = join(extract, "package");
+	const expected = filesUnder(packed);
+	const installed = filesUnder(installedRoot);
+	const differences = [
+		...expected.filter((file) => !installed.includes(file)).map((file) => `missing ${file}`),
+		...installed.filter((file) => !expected.includes(file)).map((file) => `extra ${file}`),
+		...expected
+			.filter((file) => installed.includes(file))
+			.filter(
+				(file) => !readFileSync(join(packed, file)).equals(readFileSync(join(installedRoot, file))),
+			)
+			.map((file) => `changed ${file}`),
+	];
+	if (differences.length > 0)
+		fail(
+			`the installed better-auth@${resolution.version} differs from its published tarball: ${differences.slice(0, 5).join(", ")}`,
+		);
+}
+
 export function fingerprint(paths: readonly string[]): Record<string, string> {
 	const out: Record<string, string> = {};
 	for (const path of paths)
@@ -506,25 +716,72 @@ export function fingerprint(paths: readonly string[]): Record<string, string> {
 	return out;
 }
 
+/**
+ * The real absolute path of a work directory base, refused when it lies inside the checkout or
+ * under any directory that holds a workspace root, where a `bun install` could join that workspace.
+ * Nothing is written before this check.
+ */
+export function safeWorkBase(base: string, root: string): string {
+	let existing = resolve(base);
+	const rest: string[] = [];
+	while (!existsSync(existing)) {
+		rest.unshift(basename(existing));
+		existing = dirname(existing);
+	}
+	const real = join(realpathSync(existing), ...rest);
+	const checkout = realpathSync(root);
+	if (real === checkout || real.startsWith(`${checkout}${sep}`))
+		fail(`the work directory ${real} is inside the checkout ${checkout}; choose one outside it`);
+	for (let directory = real; ; directory = dirname(directory)) {
+		const manifest = join(directory, "package.json");
+		if (
+			existsSync(manifest) &&
+			readJson<{ workspaces?: unknown }>(manifest).workspaces !== undefined
+		)
+			fail(`the work directory ${real} is inside the workspace root ${directory}`);
+		if (dirname(directory) === directory) break;
+	}
+	return real;
+}
+
 type Link = { readonly path: string; readonly target: string };
 
-/** Each workspace's `node_modules/better-auth` link, checked to be the installed pinned version. */
+/**
+ * Why a workspace's `node_modules/better-auth` is not in its installed state, if it is not: it must
+ * be a link whose real path is inside the workspace's own `node_modules` and whose version is the
+ * locked one. A temporary install of the locked version elsewhere is refused.
+ */
+export function linkProblem(root: string, pkg: string, pinned: string): string | undefined {
+	const path = join(root, pkg, "node_modules", PACKAGE_NAME);
+	let stat: ReturnType<typeof lstatSync>;
+	try {
+		stat = lstatSync(path);
+	} catch {
+		return `${pkg} has no node_modules/better-auth`;
+	}
+	if (!stat.isSymbolicLink()) return `${pkg}/node_modules/better-auth is not a link`;
+	let real: string;
+	try {
+		real = realpathSync(path);
+	} catch {
+		return `${pkg}/node_modules/better-auth is a dangling link to ${readlinkSync(path)}`;
+	}
+	const store = `${realpathSync(join(root, "node_modules"))}${sep}`;
+	if (!real.startsWith(store))
+		return `${pkg}/node_modules/better-auth resolves to ${real}, outside the workspace install ${store}`;
+	const installed = versionAt(real);
+	if (installed !== pinned)
+		return `${pkg}/node_modules/better-auth is ${installed ?? "unreadable"}, not the locked ${pinned}`;
+	return undefined;
+}
+
+/** Each workspace's link, refused unless every one is in its installed state. */
 export function workspaceLinks(root: string, packages: readonly string[], pinned: string): Link[] {
 	return packages.map((pkg) => {
+		const problem = linkProblem(root, pkg, pinned);
+		if (problem !== undefined)
+			fail(`${problem}; the workspace is not in its installed state. Run bun ci.`);
 		const path = join(root, pkg, "node_modules", PACKAGE_NAME);
-		let stat: ReturnType<typeof lstatSync>;
-		try {
-			stat = lstatSync(path);
-		} catch {
-			fail(`${pkg} has no node_modules/better-auth; run bun ci first`);
-		}
-		if (!stat.isSymbolicLink())
-			fail(`${pkg}/node_modules/better-auth is not a link; run bun ci to restore the workspace`);
-		const installed = versionAt(path);
-		if (installed !== pinned)
-			fail(
-				`${pkg}/node_modules/better-auth is ${installed ?? "unreadable"}, not the locked ${pinned}; the workspace is not in its installed state (an interrupted run?). Run bun ci.`,
-			);
 		return { path, target: readlinkSync(path) };
 	});
 }
@@ -541,10 +798,49 @@ export function restoreLinks(links: readonly Link[]): string[] {
 		try {
 			pointLink(link.path, link.target);
 		} catch (error) {
-			problems.push(`${link.path}: ${error instanceof Error ? error.message : String(error)}`);
+			problems.push(`${link.path}: ${messageOf(error)}`);
 		}
 	}
 	return problems;
+}
+
+export function markerPath(root: string): string {
+	return join(root, "node_modules", MARKER_NAME);
+}
+
+/**
+ * Restores and re-verifies the links, and removes the marker only when every link is back in its
+ * installed state. Returns what is still wrong.
+ */
+export function restoreWorkspace(
+	root: string,
+	packages: readonly string[],
+	pinned: string,
+	links: readonly Link[],
+): string[] {
+	const problems = restoreLinks(links);
+	for (const pkg of packages) {
+		const problem = linkProblem(root, pkg, pinned);
+		if (problem !== undefined) problems.push(problem);
+	}
+	if (problems.length === 0) rmSync(markerPath(root), { force: true });
+	else problems.push(`the marker ${markerPath(root)} was kept; run the recover command or bun ci`);
+	return problems;
+}
+
+/**
+ * Puts back the links a marker records (after a run that was killed) and verifies them. Without a
+ * marker it only verifies them.
+ */
+export function recoverWorkspace(
+	root: string,
+	packages: readonly string[] = DEFAULT_PACKAGES,
+): string[] {
+	const marker = markerPath(root);
+	const pinned = lockedVersion(readFileSync(join(root, "bun.lock"), "utf8"));
+	if (!existsSync(marker)) return packages.flatMap((pkg) => linkProblem(root, pkg, pinned) ?? []);
+	const recorded = readJson<{ links?: Link[] }>(marker).links ?? [];
+	return restoreWorkspace(root, packages, pinned, recorded);
 }
 
 export type CompatOptions = {
@@ -554,11 +850,9 @@ export type CompatOptions = {
 	readonly advisory?: boolean | undefined;
 	readonly packages?: readonly string[] | undefined;
 	readonly scripts?: readonly string[] | undefined;
-	/**
-	 * Workspaces whose tests must load Better Auth at runtime at least once, so an empty probe
-	 * report cannot pass for them. Defaults to `packages/better-auth`.
-	 */
+	/** Workspaces whose every `bun test` cell must load Better Auth at runtime. */
 	readonly mustLoadAtRuntime?: readonly string[] | undefined;
+	/** A base directory outside the checkout; each run creates its own private directory in it. */
 	readonly workDir?: string | undefined;
 	readonly keep?: boolean | undefined;
 	readonly registry?: string | undefined;
@@ -568,8 +862,8 @@ export type CompatOptions = {
 	readonly probe?: string | undefined;
 	readonly env?: Record<string, string | undefined> | undefined;
 	readonly log?: ((line: string) => void) | undefined;
-	/** Called once the links point at the requested install; returns the restore for signal handlers. */
-	readonly onSwapped?: ((restore: () => string[]) => void) | undefined;
+	/** Aborting stops the running child, then runs the same cleanup as any other end of the run. */
+	readonly signal?: AbortSignal | undefined;
 };
 
 /** Resolves a spec against the workspace's peer range and lockfile. */
@@ -583,29 +877,44 @@ export async function resolveForWorkspace(
 		readonly packument?: Packument | undefined;
 	} = {},
 ): Promise<Resolution> {
-	const packages = options.packages ?? DEFAULT_PACKAGES;
 	const packument =
 		options.packument ?? (await fetchPackument(options.registry, options.fetchImpl));
-	return resolveSpec(spec, packument, {
-		peerRange: declaredPeerRange(root, packages),
-		pinned: lockedVersion(readFileSync(join(root, "bun.lock"), "utf8")),
-	});
+	return resolveSpec(spec, packument, workspaceContext(root, options.packages));
 }
 
-/** One compatibility run. Never leaves the workspace links swapped. */
+/** The peer range and locked version the lanes resolve against. */
+export function workspaceContext(
+	root: string,
+	packages: readonly string[] = DEFAULT_PACKAGES,
+): { peerRange: string; pinned: string } {
+	return {
+		peerRange: declaredPeerRange(root, packages),
+		pinned: lockedVersion(readFileSync(join(root, "bun.lock"), "utf8")),
+	};
+}
+
+/** An error thrown by a run, with whatever the cleanup could not put right. */
+export type CompatError = Error & { readonly restoreProblems: readonly string[] };
+
+/** One compatibility run. Every end of it, an abort included, goes through the same cleanup. */
 export async function runCompat(options: CompatOptions): Promise<CompatResult> {
 	const root = resolve(options.root);
 	const packages = options.packages ?? DEFAULT_PACKAGES;
 	const scripts = options.scripts ?? DEFAULT_SCRIPTS;
-	const mustLoadAtRuntime = options.mustLoadAtRuntime ?? ["packages/better-auth"];
+	const mustLoadAtRuntime = options.mustLoadAtRuntime ?? DEFAULT_MUST_LOAD_AT_RUNTIME;
 	const log = options.log ?? console.log;
 	const runner = options.runner ?? streamingRunner(isListFiles);
 	const installer = options.installer ?? bunInstaller;
 	const probe = options.probe ?? PROBE_PATH;
 	const env = options.env ?? { ...process.env };
+	const signal = options.signal;
 	if (!env.ROLEBOOK_POSTGRES_TEST_URL)
 		fail(
 			"ROLEBOOK_POSTGRES_TEST_URL is not set; the PostgreSQL suites are part of the matrix and may not be skipped",
+		);
+	if (existsSync(markerPath(root)))
+		fail(
+			`${markerPath(root)} exists: an earlier run did not finish restoring the workspace. Run "bun run compat:better-auth -- recover" or bun ci.`,
 		);
 	const resolution = await resolveForWorkspace(root, options.spec, {
 		packages,
@@ -617,100 +926,102 @@ export async function runCompat(options: CompatOptions): Promise<CompatResult> {
 	);
 	const pinned = lockedVersion(readFileSync(join(root, "bun.lock"), "utf8"));
 	const links = workspaceLinks(root, packages, pinned);
+	const manifests = packages.map((pkg) => {
+		const manifest = readJson<{ scripts?: Record<string, string> }>(
+			join(root, pkg, "package.json"),
+		);
+		const missing = scripts.filter((script) => manifest.scripts?.[script] === undefined);
+		if (missing.length > 0)
+			fail(`${pkg} does not define the required script(s) ${missing.join(", ")}`);
+		return { pkg, scripts: manifest.scripts ?? {} };
+	});
+	const base = safeWorkBase(options.workDir ?? tmpdir(), root);
 	const committed = [
 		join(root, "bun.lock"),
 		join(root, "package.json"),
 		...packages.map((pkg) => join(root, pkg, "package.json")),
 	];
 	const before = fingerprint(committed);
-	const ownsWorkDir = options.workDir === undefined;
-	const workDir = options.workDir ?? mkdtempSync(join(tmpdir(), "rolebook-better-auth-compat-"));
-	mkdirSync(workDir, { recursive: true });
-	const reportDir = join(workDir, "probe-reports");
-	const installDir = join(workDir, "install");
-	mkdirSync(installDir, { recursive: true });
+	mkdirSync(base, { recursive: true });
+	const runDir = mkdtempSync(join(base, "rolebook-better-auth-compat-"));
+	const installDir = join(runDir, "install");
+	mkdirSync(installDir);
 	const steps: StepResult[] = [];
 	const problems: string[] = [];
-	let restoreProblems: string[] = [];
+	const restoreProblems: string[] = [];
 	let installedRoot = "";
+	let swapped = false;
+	let thrown: unknown;
 	try {
-		const installed = await installer(installDir, resolution.version, runner);
+		const installed = await installer(installDir, resolution.version, runner, {
+			registry: options.registry,
+			signal,
+		});
+		signal?.throwIfAborted();
 		installedRoot = realpathSync(installed.root);
 		const installedVersion = versionAt(installedRoot);
 		if (installedVersion !== resolution.version)
 			fail(`the isolated install holds better-auth ${installedVersion}, not ${resolution.version}`);
-		const integrity = lockedIntegrity(installed.lockText, resolution.version);
-		if (integrity !== resolution.integrity)
+		const locked = lockedIntegrity(installed.lockText, resolution.version);
+		if (locked !== resolution.integrity)
 			fail(
-				`installed better-auth@${resolution.version} has integrity ${integrity}, but the registry published ${resolution.integrity}`,
+				`the isolated install recorded integrity ${locked}, but the registry published ${resolution.integrity}`,
 			);
-		log(`Installed better-auth@${resolution.version} at ${installedRoot} (${integrity})`);
-		let swapped = false;
-		const restore = () => {
-			if (!swapped) return [];
-			swapped = false;
-			return restoreLinks(links);
-		};
-		try {
-			// Marked first: a failure halfway through the loop still restores the links already moved.
-			swapped = true;
-			for (const link of links) pointLink(link.path, installedRoot);
-			options.onSwapped?.(restore);
-			for (const pkg of packages) {
-				const directory = join(root, pkg);
-				// Resolution from the workspace itself must already land on the requested install.
-				const resolved = Bun.resolveSync(`${PACKAGE_NAME}/package.json`, directory);
-				const staticProblems = loadMismatches(
-					[{ root: dirname(resolved), version: versionAt(dirname(resolved)) }],
-					{ root: installedRoot, version: resolution.version },
-				);
-				if (staticProblems.length > 0) fail(`${pkg}: ${staticProblems.join("; ")}`);
-				const manifest = readJson<{ scripts?: Record<string, string> }>(
-					join(directory, "package.json"),
-				);
-				const packageScripts = manifest.scripts ?? {};
-				for (const script of scripts) {
-					if (packageScripts[script] === undefined) continue;
-					for (const step of expandScript(packageScripts, script, probe)) {
-						steps.push(
-							await runStep({
-								pkg,
-								directory,
-								root,
-								step,
-								runner,
-								env,
-								reportDir,
-								expected: { root: installedRoot, version: resolution.version },
-								log,
-							}),
-						);
-					}
-				}
-				const runtime = steps.filter(
-					(step) => step.package === pkg && step.loaded.startsWith("runtime:"),
-				);
-				if (mustLoadAtRuntime.includes(pkg) && runtime.length === 0)
-					problems.push(
-						`${pkg}: no bun test process reported a loaded better-auth, so the runtime version is unverified`,
+		await verifyInstalledTarball(installedRoot, resolution, runDir, options.fetchImpl);
+		log(`Installed better-auth@${resolution.version} at ${installedRoot}, matching its tarball`);
+		// The marker goes first: a run killed while the links are moved leaves it behind.
+		writeFileSync(markerPath(root), `${JSON.stringify({ pid: process.pid, links }, null, 2)}\n`);
+		swapped = true;
+		for (const link of links) pointLink(link.path, installedRoot);
+		for (const { pkg, scripts: packageScripts } of manifests) {
+			const directory = join(root, pkg);
+			// Resolution from the workspace itself must already land on the requested install.
+			const resolved = dirname(Bun.resolveSync(`${PACKAGE_NAME}/package.json`, directory));
+			const staticProblems = loadMismatches([{ root: resolved, version: versionAt(resolved) }], {
+				root: installedRoot,
+				version: resolution.version,
+			});
+			if (staticProblems.length > 0) fail(`${pkg}: ${staticProblems.join("; ")}`);
+			for (const script of scripts) {
+				for (const step of expandScript(packageScripts, script, probe)) {
+					signal?.throwIfAborted();
+					steps.push(
+						await runStep({
+							pkg,
+							directory,
+							root,
+							step,
+							runner,
+							env,
+							runDir,
+							signal,
+							mustLoadAtRuntime: mustLoadAtRuntime.includes(pkg),
+							expected: { root: installedRoot, version: resolution.version },
+							log,
+						}),
 					);
+				}
 			}
-		} finally {
-			restoreProblems = restore();
 		}
-	} finally {
-		const after = fingerprint(committed);
-		for (const path of committed)
-			if (before[path] !== after[path]) restoreProblems.push(`${path} changed during the run`);
-		// Reported here as well, because a run that throws never reaches the returned result.
-		for (const problem of restoreProblems) console.error(`better-auth-compat: ${problem}`);
-		if (ownsWorkDir && !options.keep) rmSync(workDir, { recursive: true, force: true });
+	} catch (error) {
+		thrown = error;
+	}
+	if (swapped) restoreProblems.push(...restoreWorkspace(root, packages, pinned, links));
+	const after = fingerprint(committed);
+	for (const path of committed)
+		if (before[path] !== after[path]) restoreProblems.push(`${path} changed during the run`);
+	for (const problem of restoreProblems) log(`✗ restore: ${problem}`);
+	if (!options.keep) rmSync(runDir, { recursive: true, force: true });
+	if (thrown !== undefined) {
+		const error = (thrown instanceof Error ? thrown : new Error(String(thrown))) as CompatError;
+		Object.defineProperty(error, "restoreProblems", { value: restoreProblems, enumerable: true });
+		throw error;
 	}
 	const ok =
 		restoreProblems.length === 0 &&
 		problems.length === 0 &&
 		steps.length > 0 &&
-		steps.every((step) => step.exitCode === 0 && step.loadProblems.length === 0);
+		steps.every((step) => step.exitCode === 0 && step.problems.length === 0);
 	return {
 		resolution,
 		lane: options.lane,
@@ -731,15 +1042,17 @@ async function runStep(input: {
 	step: Step;
 	runner: Runner;
 	env: Record<string, string | undefined>;
-	reportDir: string;
+	runDir: string;
+	signal: AbortSignal | undefined;
+	mustLoadAtRuntime: boolean;
 	expected: { root: string; version: string };
 	log: (line: string) => void;
 }): Promise<StepResult> {
-	const { pkg, directory, root, step, runner, reportDir, expected, log } = input;
+	const { pkg, directory, root, step, runner, expected, log } = input;
 	const command = step.argv.join(" ");
 	log(`\n▶ ${pkg}: ${step.script}: ${command}`);
-	rmSync(reportDir, { recursive: true, force: true });
-	mkdirSync(reportDir, { recursive: true });
+	// A private report directory per invocation: no other process's report can be counted.
+	const reportDir = mkdtempSync(join(input.runDir, "probe-"));
 	const bin = [join(directory, "node_modules", ".bin"), join(root, "node_modules", ".bin")];
 	const env = {
 		...input.env,
@@ -747,8 +1060,9 @@ async function runStep(input: {
 		ROLEBOOK_REQUIRE_POSTGRES: "1",
 		[REPORT_DIR_ENV]: reportDir,
 	};
-	const result = await runner(step.argv, { cwd: directory, env });
-	const loadProblems: string[] = [];
+	const result = await runner(step.argv, { cwd: directory, env, signal: input.signal });
+	input.signal?.throwIfAborted();
+	const problems: string[] = [];
 	let loaded: string;
 	let counts: ReturnType<typeof parseTestCounts> = {
 		pass: undefined,
@@ -757,29 +1071,41 @@ async function runStep(input: {
 	};
 	if (step.kind === "test") {
 		counts = parseTestCounts(`${result.stdout}\n${result.stderr}`);
-		const reports = takeProbeReports(reportDir);
-		if (reports.length !== 1) {
-			loadProblems.push(
+		if (counts.pass === undefined || counts.fail === undefined)
+			problems.push("bun test printed no pass/fail summary");
+		else if (counts.pass + counts.fail === 0) problems.push("this cell executed no test");
+		const reports = readProbeReports(reportDir);
+		const report = reports[0];
+		if (reports.length !== 1 || report === undefined) {
+			problems.push(
 				`expected one probe report from this bun test process, found ${reports.length}; the loaded Better Auth cannot be verified`,
 			);
 			loaded = "unverified";
+		} else if (report.pid !== result.pid) {
+			problems.push(
+				`the probe report came from PID ${report.pid}, not the spawned bun test (PID ${result.pid})`,
+			);
+			loaded = "unverified";
 		} else {
-			const observed = Object.entries(reports[0]?.roots ?? {}).map(([path, version]) => ({
+			const observed = Object.entries(report.roots).map(([path, version]) => ({
 				root: path,
 				version: version ?? undefined,
 			}));
-			loadProblems.push(...loadMismatches(observed, expected));
-			loaded =
-				observed.length === 0
-					? "no better-auth module loaded at runtime"
-					: `runtime: ${observed.map((entry) => `${entry.version}`).join(", ")}`;
+			problems.push(...loadMismatches(observed, expected));
+			if (observed.length === 0) {
+				loaded = "no better-auth module loaded at runtime";
+				if (input.mustLoadAtRuntime)
+					problems.push(`${pkg} tests must load better-auth at runtime; this cell loaded none`);
+			} else {
+				loaded = `runtime: ${observed.map((entry) => `${entry.version}`).join(", ")}`;
+			}
 		}
 	} else {
 		const roots = rootsFromListFiles(result.stdout);
 		const observed = roots.map((path) => ({ root: path, version: versionAt(path) }));
-		loadProblems.push(...loadMismatches(observed, expected));
+		problems.push(...loadMismatches(observed, expected));
 		if (observed.length === 0) {
-			loadProblems.push("tsc read no better-auth declarations; the typed coupling was not checked");
+			problems.push("tsc read no better-auth declarations; the typed coupling was not checked");
 			loaded = "unverified";
 		} else {
 			loaded = `types: ${observed.map((entry) => `${entry.version}`).join(", ")}`;
@@ -791,7 +1117,7 @@ async function runStep(input: {
 			.join("\n");
 		if (diagnostics !== "") log(diagnostics);
 	}
-	for (const problem of loadProblems) log(`✗ ${problem}`);
+	for (const problem of problems) log(`✗ ${problem}`);
 	return {
 		package: pkg,
 		script: step.script,
@@ -801,7 +1127,7 @@ async function runStep(input: {
 		...(counts.fail === undefined ? {} : { fail: counts.fail }),
 		failures: counts.failures,
 		loaded,
-		loadProblems,
+		problems,
 	};
 }
 
@@ -824,8 +1150,7 @@ export function summaryMarkdown(result: CompatResult): string {
 		"| --- | --- | --- | --- | --- | --- |",
 	);
 	for (const step of result.steps) {
-		const loaded =
-			step.loadProblems.length > 0 ? `✗ ${step.loadProblems.join("; ")}` : `✓ ${step.loaded}`;
+		const loaded = step.problems.length > 0 ? `✗ ${step.problems.join("; ")}` : `✓ ${step.loaded}`;
 		lines.push(
 			`| ${step.package} | ${step.script} | ${step.exitCode} | ${step.pass ?? "-"} | ${step.fail ?? "-"} | ${loaded} |`,
 		);
@@ -838,6 +1163,23 @@ export function summaryMarkdown(result: CompatResult): string {
 		for (const name of failures.slice(0, 50)) lines.push(`- ${name}`);
 		if (failures.length > 50) lines.push(`- … and ${failures.length - 50} more`);
 	}
+	return `${lines.join("\n")}\n`;
+}
+
+/** The summary of a run that ended with an error before producing a result. */
+export function failureSummary(input: {
+	readonly spec: string;
+	readonly lane?: string | undefined;
+	readonly advisory?: boolean | undefined;
+	readonly error: unknown;
+}): string {
+	const restoreProblems = (input.error as Partial<CompatError> | undefined)?.restoreProblems ?? [];
+	const lines = [
+		`### Better Auth \`${input.spec}\`${input.lane ? ` (lane ${input.lane})` : ""}: ERROR${input.advisory ? " (advisory)" : ""}`,
+		"",
+		`- ${messageOf(input.error)}`,
+		`- Workspace restored: ${restoreProblems.length === 0 ? "yes" : `NO: ${restoreProblems.join("; ")}`}`,
+	];
 	return `${lines.join("\n")}\n`;
 }
 
