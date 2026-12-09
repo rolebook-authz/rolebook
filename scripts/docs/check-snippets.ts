@@ -69,6 +69,7 @@ const MODULES: Record<string, string> = {
 	pg: "packages/sharing-postgres/node_modules/pg",
 	postgres: "packages/sharing-postgres/node_modules/postgres",
 	"drizzle-orm": "packages/sharing-postgres/node_modules/drizzle-orm",
+	"@prisma/adapter-pg": "packages/better-auth/node_modules/@prisma/adapter-pg",
 	"@prisma/client-runtime-utils":
 		"packages/sharing-postgres/node_modules/@prisma/client-runtime-utils",
 	"@types/pg": "packages/sharing-postgres/node_modules/@types/pg",
@@ -156,6 +157,7 @@ export const ENTRY_POINTS: readonly {
 	{ module: "@rolebook/better-auth/postgres", page: "better-auth.mdx" },
 	{ module: "@rolebook/better-auth/sqlite", page: "better-auth.mdx" },
 	{ module: "@rolebook/better-auth/drizzle", page: "better-auth.mdx" },
+	{ module: "@rolebook/better-auth/prisma", page: "better-auth.mdx" },
 	{ module: "@rolebook/better-auth/client", page: "better-auth.mdx" },
 	{ module: "@rolebook/better-auth/react", page: "better-auth.mdx" },
 	{ module: "@rolebook/connector", page: "connect-to-rolebook-console.mdx" },

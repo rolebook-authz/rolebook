@@ -516,8 +516,36 @@ routing (no replica routing, no connection-string or pooler-target changes), kee
 privileges, and keep Rolebook's tables out of its Drizzle migrations (`drizzle-kit push` would
 otherwise drop them; `tablesFilter: ["!*rolebook*"]` covers every Rolebook table except a policy
 store under a custom `tablePrefix`, which needs its own negated pattern). Drizzle over SQLite or MySQL, replica-routing handles, an application-built
-`drizzleAdapter()`, Prisma and other adapters are refused for Sharing (`ADAPTER_UNSUPPORTED`), as
-are Better Auth teams on the Drizzle binding (`INVALID_OPTIONS`).
+`drizzleAdapter()` or `prismaAdapter()`, and other adapters are refused for Sharing
+(`ADAPTER_UNSUPPORTED`), as are Better Auth teams on the Drizzle and Prisma bindings
+(`INVALID_OPTIONS`).
+
+On Prisma ORM 7 over PostgreSQL (`@rolebook/better-auth/prisma`) the same model holds with the
+application's `PrismaClient` in the place of `db`: `createPrismaBetterAuthSharing()` accepts only a
+binding `createPrismaPostgresAuthBinding()` registered (the same private registry; a Drizzle binding
+is refused, and the Kysely factories refuse both), and runs the same identity, advisory-lock, catalog,
+privilege and collision checks at construction and before DDL, the Prisma side through
+`$queryRawUnsafe` on the client and inside an interactive `$transaction`. Rolebook takes the physical
+user and member tables and columns from the client's generated data model (`@@map`, `@map`,
+`@@schema`, else the `PrismaPg` `schema` option, else `public`; Prisma schema-qualifies every table
+and ignores `search_path`). Because that data model is read from the client rather than from the
+queries Prisma compiles, the kit also proves it through the client's own model queries: in a
+read-only repeatable-read Prisma transaction, each model's `findFirst` must lock exactly the table
+Rolebook checked, and up to 25 rows read through the model must equal, field by field, what Rolebook
+reads from the mapped columns. The collision check covers every model's table, every name the
+client's Prisma schema spells out, and every index, key and sequence name Prisma derives from a
+table and its columns. The binding refuses anything that could make Better Auth read something other
+than what Rolebook checks: another provider, a driver adapter other than `@prisma/adapter-pg`, Prisma
+Accelerate (which may answer from a cache and whose database cannot be proven), any `$extends`
+extension (query and result extensions can rewrite reads; read replicas are an extension), an
+interactive-transaction client, a global `omit` of a user or member field, a `userDefinedTypeParser`,
+a field of another Prisma type, and a relation field Better Auth's joins would follow to another
+model. `@prisma/adapter-pg` runs each transaction on its own pool connection and other statements
+through the pool, so a write outside a transaction cannot join one. These checks are point-in-time
+too: the application must not change `PrismaPg`'s options or regenerate the client against another
+database without rebuilding the kit, and must keep Rolebook's tables out of Prisma Migrate (in their
+own PostgreSQL schema, which `prisma migrate` and `db push` otherwise plan to drop) and each resource
+table's revision column in its Prisma model.
 
 Access-change webhooks (`@rolebook/server/webhooks`) treat the endpoint URL as operator
 configuration. The sender requires `https:` (or loopback `http:`), refuses credentials and

@@ -22,6 +22,7 @@ owns admission only.
 | `@rolebook/better-auth/postgres` | `createPostgresBetterAuthSharing` | server |
 | `@rolebook/better-auth/sqlite` | `createSqliteBetterAuthSharing` | server |
 | `@rolebook/better-auth/drizzle` | `createDrizzlePostgresAuthBinding`, `createDrizzleBetterAuthSharing` (Better Auth on Drizzle over PostgreSQL) | server |
+| `@rolebook/better-auth/prisma` | `createPrismaPostgresAuthBinding`, `createPrismaBetterAuthSharing` (Better Auth on Prisma ORM 7 over PostgreSQL) | server |
 | `@rolebook/better-auth/client` | `rolebookClient`, `createScopeController` | browser |
 | `@rolebook/better-auth/react` | `RolebookSharingProvider`, `useRolebookScope`, `useCan` | browser |
 
@@ -58,10 +59,11 @@ bound to the write, use protected writes or Sharing.
 `@rolebook/better-auth/core` needs no kit and no Sharing tables. Its runtime import graph imports zero
 `@rolebook/*` modules (its only Rolebook import is type-only), so importing it never loads Sharing.
 This is a property of the `/core` entry's runtime imports, not of the package's install:
-`@rolebook/sharing` remains a peer of the package's other entries. If Better Auth runs on Prisma, on
-Drizzle over SQLite or MySQL, or on any other adapter, use this path: the Sharing plugin refuses those
-at startup (`ADAPTER_UNSUPPORTED`). Drizzle over PostgreSQL is supported through
-[`@rolebook/better-auth/drizzle`](#drizzle-on-postgresql).
+`@rolebook/sharing` remains a peer of the package's other entries. If Better Auth runs on Prisma or
+Drizzle over SQLite or MySQL, on another Prisma driver adapter, or on any other adapter, use this
+path: the Sharing plugin refuses those at startup (`ADAPTER_UNSUPPORTED`). Drizzle over PostgreSQL is
+supported through [`@rolebook/better-auth/drizzle`](#drizzle-on-postgresql), and Prisma over
+PostgreSQL through [`@rolebook/better-auth/prisma`](#prisma-on-postgresql).
 
 ```ts
 import { createBetterAuthCoreBinding } from "@rolebook/better-auth/core";
@@ -194,10 +196,10 @@ and server-side sessions, on any database adapter (above).
 | Area | Support |
 | --- | --- |
 | Better Auth | 1.7.14 (`>=1.7.14 <1.8`), with the organization plugin and server-side sessions |
-| Database | PostgreSQL through Better Auth's built-in Kysely database (a `pg` `Pool`), the same pool for Rolebook; PostgreSQL through Better Auth's Drizzle adapter built by `createDrizzlePostgresAuthBinding()`, with a `pg` pool to the same database for Rolebook and the kit from `createDrizzleBetterAuthSharing()` (below); or SQLite (below) |
+| Database | PostgreSQL through Better Auth's built-in Kysely database (a `pg` `Pool`), the same pool for Rolebook; PostgreSQL through Better Auth's Drizzle adapter built by `createDrizzlePostgresAuthBinding()`, with a `pg` pool to the same database for Rolebook and the kit from `createDrizzleBetterAuthSharing()` (below); PostgreSQL through Better Auth's Prisma adapter built by `createPrismaPostgresAuthBinding()` over a Prisma ORM 7 client on `@prisma/adapter-pg`, with the kit from `createPrismaBetterAuthSharing()` (below); or SQLite (below) |
 | Teams | Better Auth organization teams, PostgreSQL on the built-in Kysely database only |
-| Refused at startup | Other ORM/adapter-backed databases (Prisma, Drizzle over SQLite or MySQL, a `drizzleAdapter()` you build yourself, MongoDB, memory) and any Better Auth without its built-in Kysely database or the Drizzle binding, and Better Auth's native joins (`advanced.database.joins`) with the Drizzle binding (`ADAPTER_UNSUPPORTED`), stateless sessions (no database), a different database object, a missing organization plugin, a Better Auth model named like a Rolebook table |
-| `better-auth/minimal` | Refused for the kits on Better Auth's built-in Kysely database (PostgreSQL and SQLite): given a database object it fails in Better Auth itself ("Direct database connection requires Kysely") before any plugin initializes; given an adapter or only secondary storage, `@rolebook/core` refuses it with `ADAPTER_UNSUPPORTED`. Not refused for a kit on a Drizzle binding, since the binding is an adapter |
+| Refused at startup | Other ORM/adapter-backed databases (Prisma or Drizzle over SQLite or MySQL, a `drizzleAdapter()` or `prismaAdapter()` you build yourself, MongoDB, memory) and any Better Auth without its built-in Kysely database or a Drizzle or Prisma binding, and Better Auth's native joins (`advanced.database.joins`) with either binding (`ADAPTER_UNSUPPORTED`), stateless sessions (no database), a different database object, a missing organization plugin, a Better Auth model named like a Rolebook table |
+| `better-auth/minimal` | Refused for the kits on Better Auth's built-in Kysely database (PostgreSQL and SQLite): given a database object it fails in Better Auth itself ("Direct database connection requires Kysely") before any plugin initializes; given an adapter or only secondary storage, `@rolebook/core` refuses it with `ADAPTER_UNSUPPORTED`. Not refused for a kit on a Drizzle or Prisma binding, since the binding is an adapter |
 | SQLite | One existing database file. Better Auth keeps its raw `bun:sqlite` connection; the kit opens and owns separate Rolebook worker connections to the same file (see [SQLite](#sqlite)). Teams are not available on SQLite |
 | Browser | Cookie sessions; `BroadcastChannel` is used when present |
 
@@ -354,6 +356,81 @@ routing, for the life of the process. The proof uses only transaction-scoped sta
 on direct connections; a transaction-mode pooler must keep each transaction on one server connection.
 drizzle-orm 0.45.4 does not return its connection to the pool when a transaction's `BEGIN` fails
 (Better Auth's transactions included); size and monitor the Drizzle pool with that in mind.
+
+### Prisma on PostgreSQL
+
+When Better Auth runs on Prisma ORM 7 over PostgreSQL, `createPrismaPostgresAuthBinding()` from
+`@rolebook/better-auth/prisma` builds Better Auth's Prisma adapter (`provider: "postgresql"`,
+`transaction: true`) over your `PrismaClient` and returns a frozen, branded binding, and
+`createPrismaBetterAuthSharing()` from the same entry builds the kit, exactly as on Drizzle. The
+client must be generated by Prisma ORM `^7.10.1` (`prisma-client` or `prisma-client-js`) and connect
+through `@prisma/adapter-pg`. `@prisma/client` and `@prisma/adapter-pg` are optional peers; no module
+of this package imports them.
+
+```ts
+import {
+	createPrismaBetterAuthSharing,
+	createPrismaPostgresAuthBinding,
+} from "@rolebook/better-auth/prisma";
+import { PrismaPg } from "@prisma/adapter-pg";
+
+// Rolebook's tables in their own PostgreSQL schema, out of Prisma Migrate's reach.
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, options: "-c search_path=rolebook" });
+const prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL }) });
+const binding = createPrismaPostgresAuthBinding({
+	prisma,
+	// usePlural and models: { user, member } exactly as Better Auth is configured, when renamed
+});
+
+const kit = await createPrismaBetterAuthSharing({
+	storage: { pool, authBinding: binding },
+	definition,
+	// a schema-qualified table and hierarchyControl: { schema: "rolebook" } on each descriptor
+	descriptors: { project: projectDescriptor },
+	invitationTokens,
+	listingCursorKey,
+});
+const auth = betterAuth({
+	database: binding.database,
+	plugins: [organization(), rolebook(kit)],
+});
+```
+
+The binding takes Better Auth's physical `user` and `member` tables and columns from the client's
+generated data model (`@@map`, `@map`, `@@schema`, else `PrismaPg`'s `schema` option, else
+`public`). The kit runs the Drizzle arm's same-database, catalog, privilege and collision checks
+with the Prisma client in place of `db` (its side through `$queryRawUnsafe`, on the client and in an
+interactive `$transaction`), and then proves the mapping through the client's own model queries: in
+a read-only `REPEATABLE READ` Prisma transaction each model's `findFirst` must lock exactly the table
+Rolebook checked, and up to 25 rows read through the model must equal what Rolebook reads from the
+mapped columns. The collision check covers every model's table, every name the Prisma schema spells
+out (`@@ignore` models included) and every index, key and sequence name Prisma derives from a table
+and its columns.
+
+Refused (`ADAPTER_UNSUPPORTED`): anything but a Prisma ORM `>=7.10.1 <8` PostgreSQL client over
+`@prisma/adapter-pg`, Prisma Accelerate, any `$extends` extension (read replicas included), an
+interactive-transaction client, a client without `$transaction`, a global `omit` of a user or member
+field, a `userDefinedTypeParser`, a forged or copied binding, and a Drizzle binding (and the Drizzle
+kit refuses a Prisma binding). `IDENTITY_SCHEMA_MISMATCH`: a missing model or field, a field of
+another Prisma type (an enum `role` included), the two tables in different PostgreSQL schemas, and a
+relation field Better Auth's joins would follow to another model. Teams, an `executor` or
+`betterAuthTables` with a binding, and a binding given to the Kysely factories, are `INVALID_OPTIONS`.
+
+Set-up order on a new project (checked with `auth@1.7.29` and Prisma ORM 7.10.1): run
+`prisma generate`, then `npx auth@1.7 generate` against a module without Rolebook
+(`prismaAdapter(prisma, { provider: "postgresql" })`, `organization()`); add your resource models,
+each with `rolebook_sharing_revision BigInt @default(0)` and a key on exactly (tenant, id); run
+`prisma migrate dev` and `prisma generate`; create Rolebook's schema (`CREATE SCHEMA rolebook`);
+then switch to the binding and kit and run `getRolebookMigrations(auth).apply()`. Later
+`auth generate` runs need the database reachable and leave `schema.prisma` unchanged. With
+Rolebook's tables in `public`, Prisma 7.10.1's `migrate diff` plans `DROP TABLE` for each of them,
+`db push` stops on data loss and `migrate dev` asks to reset; in their own schema (not listed in the
+datasource's `schemas`), all three leave them alone.
+
+`@prisma/adapter-pg` runs each Prisma transaction on its own pool connection and other statements
+through the pool, so even on a one-connection pool a write outside a transaction waits rather than
+joining one. The checks run at startup and before DDL: do not change `PrismaPg`'s options or point
+the client elsewhere without rebuilding the kit.
 
 ### SQLite
 
@@ -657,10 +734,11 @@ the minimum of the supported range, 1.7.14, is not run separately. The PostgreSQ
   - a team join committed between a grant's authorization and its mutation transaction;
   - stale expected-scope headers, refused with zero Rolebook executor calls (Better Auth's
     authoritative session read comes first).
-- `tests/server-postgres.test.ts` and the first test of `tests/listing-postgres.test.ts` run on both
-  PostgreSQL arms: Better Auth's built-in Kysely database, and Better Auth on Drizzle through
-  `createDrizzlePostgresAuthBinding()` and `createDrizzleBetterAuthSharing()` (teams and a custom
-  executor on the Kysely arm only). The cookie-cache revocation test runs on both.
+- `tests/server-postgres.test.ts` and the first test of `tests/listing-postgres.test.ts` run on all
+  three PostgreSQL arms: Better Auth's built-in Kysely database, Better Auth on Drizzle through
+  `createDrizzlePostgresAuthBinding()` and `createDrizzleBetterAuthSharing()`, and Better Auth on
+  Prisma through `createPrismaPostgresAuthBinding()` and `createPrismaBetterAuthSharing()` (teams and
+  a custom executor on the Kysely arm only). The cookie-cache revocation test runs on all three.
 - `tests/storage-types.test.ts` keeps the existing storage option types source-compatible.
 - `tests/drizzle-postgres.test.ts` covers the Drizzle arm:
   - refusals before any I/O: SQLite, MySQL and replica-routing Drizzle databases, a driver without
@@ -693,6 +771,29 @@ the minimum of the supported range, 1.7.14, is not run separately. The PostgreSQ
     failing after writing while a Better Auth removal waits on its fence, and a rejoin in a Drizzle
     transaction against `removeMemberAccess`, each synchronized on `pg_blocking_pids()`;
   - tenant isolation with the same resource ID in two organizations, and a versioned kit.
+- `tests/prisma-postgres.test.ts` covers the Prisma arm, with clients it generates from Prisma schema
+  variants into git-ignored directories (`tests/prisma.ts`) and removes afterwards:
+  - refusals before any I/O: non-clients, other driver adapters (Neon, Prisma Postgres), Accelerate,
+    query, result, model and client extensions, a SQLite client, a client without `$transaction`, of
+    another Prisma release or without its data model, a global `omit`, a `userDefinedTypeParser`,
+    malformed options, missing models and fields, wrong Prisma types and an enum role, a join relation
+    to another model, forged and copied bindings, Prisma and Drizzle bindings given across, the Kysely
+    factories, options that change between reads, and relations the migrations create named by a
+    model's table, an index's `map:`, a Prisma-derived index name or an `@@ignore` model;
+  - `DATABASE_MISMATCH` for two databases (nothing created), for another database reporting this
+    one's identity, for a single-connection pool shared by both, before migration DDL, and with fault
+    injection: a deadline while the Prisma transaction holds its lock, a Prisma connection that never
+    answers, and a failed `BEGIN` (no lock or connection left); time zones and one shared pool are
+    accepted;
+  - `IDENTITY_SCHEMA_MISMATCH` for a data model pointing at another table or column than the client's
+    queries read (caught by the query's table lock and by the sampled values), a stale `@map`, the
+    live catalog breakages and missing privileges; `search_path` changes do not move Prisma's
+    schema-qualified tables; Better Auth's tables in their own PostgreSQL schema (by `PrismaPg`'s
+    `schema` option and by `@@schema`), uuid ids and `citext` columns work end to end;
+  - init checks, renames with `usePlural` end to end, a second Better Auth on one binding, atomic
+    Prisma transactions, a one-connection Prisma pool, the removal fences (including the stock
+    `/organization/remove-member`, synchronized on `pg_blocking_pids()`), tenant isolation and a
+    versioned kit.
 - `tests/listing-postgres.test.ts` covers strict `sharing.listAccessible` pages on
   `createPgExecutor(pool)` itself:
   - pages and cursor continuation, a forged cursor, and tenant isolation;
