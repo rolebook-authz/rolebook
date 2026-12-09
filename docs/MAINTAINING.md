@@ -155,6 +155,69 @@ The root task inside the runner is `verify:core`, never `verify`, so the runner 
   [RUNTIME_SUPPORT.md](./RUNTIME_SUPPORT.md).
 - `bun run lint:workflows` runs the pinned, hash-checked actionlint over `.github/workflows`.
 
+### Better Auth compatibility matrix
+
+`@rolebook/better-auth` declares the peer `better-auth >=1.7.14 <1.8` and develops against the
+version in `bun.lock`. `bun run compat:better-auth -- run <spec>` runs the checks of
+`packages/better-auth` and `packages/sharing-better-auth` against one other Better Auth release.
+`<spec>` is an exact version, a dist-tag (`latest`, `beta`, `canary`), `floor` (the lower bound of
+the peer range) or `pinned` (the `bun.lock` version); ranges are refused. It needs PostgreSQL:
+
+```bash
+bun ci
+bun run build && bun run build:packages
+export ROLEBOOK_POSTGRES_TEST_URL=postgresql://rolebook_contract:rolebook-contract@127.0.0.1:<port>/rolebook
+bun run compat:better-auth -- run floor
+bun run compat:better-auth -- run latest
+```
+
+What one run does:
+
+1. Resolves `<spec>` against the npm registry and prints the exact version, whether it is inside
+   the peer range, and whether it is below the floor.
+2. Installs exactly that version with `bun install` into a temporary directory outside the
+   repository (`--work-dir <dir>` chooses it, `--keep` keeps it) and refuses an install whose
+   `better-auth` version or tarball integrity differs from what the registry published.
+3. Points `packages/better-auth/node_modules/better-auth` and
+   `packages/sharing-better-auth/node_modules/better-auth` at that install and runs each package's
+   `typecheck`, `typecheck:tests` and `test` scripts (expanded from `package.json`, with
+   `ROLEBOOK_REQUIRE_POSTGRES=1`). No manifest and no `bun.lock` is edited; their hashes are compared
+   before and after, and the links are put back after success, failure, SIGINT or SIGTERM.
+4. Checks which Better Auth was used. Each `bun test` process gets the preload
+   `.github/scripts/better-auth-compat-probe.ts`, which records every `better-auth` package root
+   in its module cache (found by its `package.json` name, wherever it lives); each `tsc` gets
+   `--listFiles`. A root other than the temporary install, a version other than the requested one,
+   a `bun test` process without a probe report, a `tsc` that read no Better Auth declarations, or
+   `packages/better-auth` tests that loaded no Better Auth at all fail the run even when every test
+   passed. `packages/sharing-better-auth` imports Better Auth types only, so its runtime suite loads
+   none and its check is the type check.
+
+The exit status is 0 only when every step passed, the loaded version was verified and the
+workspace was restored. The run ends with a Markdown table (also appended to `--summary-file` or
+`$GITHUB_STEP_SUMMARY`) with each step's exit code, pass and fail counts, failed test names and the
+Better Auth version it loaded. If a run was killed hard (SIGKILL), the next run refuses to start
+because a link no longer resolves to the locked version; `bun ci` restores it.
+
+`.github/workflows/better-auth-compat.yml` runs weekly (Monday 04:17 UTC) and on manual dispatch,
+never on pull requests, so it is not part of the required gate. Its **Resolve Better Auth versions**
+job turns the lanes into exact versions and lists them in the run summary; each lane then runs as
+its own job, named after the lane and the resolved version, with its own PostgreSQL 18 service:
+
+| Lane | Version | Fails the workflow |
+| --- | --- | --- |
+| `floor` | lower bound of the peer range (1.7.14) | yes |
+| `pinned` | `bun.lock` (1.7.29) | yes |
+| `latest` | npm `latest` tag | yes |
+| `next` | the `BETTER_AUTH_COMPAT_NEXT` repository variable (a dist-tag or exact version), `beta` when unset; must resolve to a prerelease | yes |
+| `canary` | npm `canary` tag | no: advisory |
+
+Lanes run with `fail-fast: false`. A label ending in "outside peer range" is information for a
+future widening, not a supported version. The `canary` tag currently points at 1.0.0-canary.14,
+below the floor, so its label says "advisory; below floor 1.7.14, expected incompatible"; it runs
+with `continue-on-error`, so it reports its result without failing the run. Each job's summary has
+the per-step table; a red `canary` job with a green run is that advisory result. A passing lane
+does not change the peer range; widening it is a separate, reviewed change.
+
 ### Releases
 
 `bun run changeset`, `bun run release:status`, and `bun run release:prepare` are described in

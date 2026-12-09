@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import { afterAll, describe, expect, test } from "bun:test";
 import { betterAuth } from "better-auth";
 import { memoryAdapter } from "better-auth/adapters/memory";
-import { createAuthMiddleware } from "better-auth/api";
+import { createAuthEndpoint, createAuthMiddleware } from "better-auth/api";
 import { getSchema } from "better-auth/db";
 import { getMigrations } from "better-auth/db/migration";
 import { customSession, organization } from "better-auth/plugins";
@@ -164,6 +164,71 @@ describe("construction and init refusals", () => {
 		expect((await initError({ plugins: [rolebook(kit)] }, own)).code).toBe(
 			"ORGANIZATION_PLUGIN_REQUIRED",
 		);
+	});
+
+	function pluginIds(context: { readonly options: unknown }): string[] {
+		const plugins = (context.options as { readonly plugins?: readonly { readonly id: string }[] })
+			.plugins;
+		return (plugins ?? []).map((plugin) => plugin.id);
+	}
+
+	test("the installed organization plugin serves both member-removal paths, so init accepts it", async () => {
+		const { own, kit } = await ownKit();
+		const served = Object.values(organization().endpoints).map((endpoint) => endpoint.path);
+		expect(served).toContain("/organization/remove-member");
+		expect(served).toContain("/organization/leave");
+		const context = await createAuth(kit, own, { plugins: [organization(), rolebook(kit)] })
+			.$context;
+		expect(pluginIds(context)).toContain("rolebook");
+	});
+
+	/**
+	 * The real organization plugin with one endpoint taken away, or served under another path: what
+	 * an upstream rename would look like to `init`.
+	 */
+	function organizationWithout(key: "removeMember" | "leaveOrganization", renamedTo?: string) {
+		const plugin = organization();
+		const endpoints: Record<string, unknown> = { ...plugin.endpoints };
+		delete endpoints[key];
+		if (renamedTo !== undefined)
+			endpoints[`${key}Renamed`] = createAuthEndpoint(renamedTo, { method: "POST" }, async () => ({
+				ok: true,
+			}));
+		return { ...plugin, endpoints } as unknown as ReturnType<typeof organization>;
+	}
+
+	test("an organization plugin that does not serve a member-removal path refuses startup", async () => {
+		const { own, kit } = await ownKit();
+		const missing = (await rejection(
+			createAuth(kit, own, {
+				plugins: [organizationWithout("removeMember"), rolebook(kit)],
+			}).$context,
+		)) as RolebookConfigurationError;
+		expect(missing).toBeInstanceOf(RolebookConfigurationError);
+		expect(missing.code).toBe("BETTER_AUTH_INCOMPATIBLE");
+		expect(missing.message).toContain("/organization/remove-member");
+		expect(missing.message).not.toContain("/organization/leave");
+		const renamed = (await rejection(
+			createAuth(kit, own, {
+				plugins: [
+					organizationWithout("leaveOrganization", "/organization/leave-organization"),
+					rolebook(kit),
+				],
+			}).$context,
+		)) as RolebookConfigurationError;
+		expect(renamed.code).toBe("BETTER_AUTH_INCOMPATIBLE");
+		expect(renamed.message).toContain("/organization/leave,");
+		expect(renamed.message).not.toContain("/organization/remove-member");
+	});
+
+	test('with memberRemoval: "retain" the member-removal paths are not required', async () => {
+		const { own, kit } = await ownKit();
+		const plugin = rolebook(kit, { memberRemoval: "retain" });
+		expect(plugin.hooks.after).toEqual([]);
+		const context = await createAuth(kit, own, {
+			plugins: [organizationWithout("removeMember"), plugin],
+		}).$context;
+		expect(pluginIds(context)).toContain("rolebook");
 	});
 
 	test("better-auth/minimal is refused before any Rolebook I/O, with or without a direct database", async () => {

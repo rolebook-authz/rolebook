@@ -253,11 +253,35 @@ export async function removeMemberAccess(
 	return summary;
 }
 
-/** The Better Auth paths after which a member row no longer exists. */
+/**
+ * The Better Auth paths after which a member row no longer exists. The plugin's `init` checks that
+ * the organization plugin serves both, so an upstream rename refuses startup instead of silently
+ * disabling the cleanup.
+ */
 export const MEMBER_REMOVAL_PATHS: ReadonlySet<string> = new Set([
 	"/organization/remove-member",
 	"/organization/leave",
 ]);
+
+/**
+ * The entries of `MEMBER_REMOVAL_PATHS` that none of the given organization plugins serves. A plugin
+ * serves a path when one of its `endpoints` (Better Auth endpoint functions, each carrying the
+ * `path` it was created with) has exactly that path.
+ */
+export function missingMemberRemovalPaths(
+	organizationPlugins: readonly { readonly endpoints?: unknown }[],
+): string[] {
+	const served = new Set<string>();
+	for (const plugin of organizationPlugins) {
+		const endpoints = plugin.endpoints;
+		if (typeof endpoints !== "object" || endpoints === null) continue;
+		for (const endpoint of Object.values(endpoints)) {
+			const path = (endpoint as { readonly path?: unknown } | null | undefined)?.path;
+			if (typeof path === "string") served.add(path);
+		}
+	}
+	return [...MEMBER_REMOVAL_PATHS].filter((path) => !served.has(path));
+}
 
 /**
  * The removed member an organization endpoint answered with: `{ member }` from

@@ -1,0 +1,111 @@
+# Hand-maintained. Better Auth compatibility matrix (ROLEBOOK-142): runs the @rolebook/better-auth
+# and @rolebook/sharing-better-auth checks against several Better Auth releases with
+# .github/scripts/better-auth-compat-cli.ts. Scheduled and manual only: it is not part of the pull
+# request gate, and the peer range in packages/better-auth/package.json does not follow from it.
+# Jobs run on GitHub-hosted ubuntu-24.04 by default (or the optional CI_RUNNER repository variable).
+name: Better Auth compatibility
+'on':
+  schedule:
+  - cron: '17 4 * * 1'
+  workflow_dispatch: null
+permissions:
+  contents: read
+concurrency:
+  group: better-auth-compat-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  resolve:
+    name: Resolve Better Auth versions
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.lanes.outputs.matrix }}
+    steps:
+    - name: Check out source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Set up Bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: 1.4.3
+    # floor is the lower bound of the peer range, pinned the bun.lock version. next is the
+    # prerelease the BETTER_AUTH_COMPAT_NEXT repository variable names (a dist-tag or an exact
+    # version), the beta dist-tag by default. canary is the literal canary dist-tag, advisory.
+    - name: Resolve every lane to an exact version
+      id: lanes
+      env:
+        NEXT_SPEC: ${{ vars.BETTER_AUTH_COMPAT_NEXT || 'beta' }}
+      run: |
+        matrix=$(bun .github/scripts/better-auth-compat-cli.ts resolve \
+          --lane floor --lane pinned --lane latest --lane "next=${NEXT_SPEC}" --lane canary \
+          --prerelease next --advisory canary)
+        echo "matrix=${matrix}" >> "$GITHUB_OUTPUT"
+        {
+          echo "### Better Auth lanes"
+          echo
+          node -e 'for (const lane of JSON.parse(process.argv[1]).include) console.log(`- ${lane.label}`)' "$matrix"
+        } >> "$GITHUB_STEP_SUMMARY"
+  compat:
+    name: Better Auth ${{ matrix.label }}
+    needs:
+    - resolve
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    # An advisory lane reports its result without failing the workflow.
+    continue-on-error: ${{ matrix.advisory }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.resolve.outputs.matrix) }}
+    services:
+      postgres:
+        # 18-alpine pinned by digest (2026-10-26), as in ci.yml.
+        image: postgres:18-alpine@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5
+        env:
+          POSTGRES_DB: rolebook
+          POSTGRES_USER: rolebook_bootstrap
+          POSTGRES_PASSWORD: rolebook-bootstrap
+        options: --tmpfs /var/lib/postgresql:rw,size=2g --health-cmd "pg_isready -h 127.0.0.1 -U rolebook_bootstrap -d rolebook" --health-start-period 120s --health-interval 5s --health-timeout 5s --health-retries 24
+        ports:
+        - 5432
+    env:
+      # A PostgreSQL suite that would skip fails instead.
+      ROLEBOOK_REQUIRE_POSTGRES: '1'
+    steps:
+    - name: Check out source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Set up Bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: 1.4.3
+    - name: Install locked dependencies
+      run: bun ci
+    - name: Set the PostgreSQL URL
+      env:
+        POSTGRES_PORT: ${{ job.services.postgres.ports['5432'] }}
+      run: echo "ROLEBOOK_POSTGRES_TEST_URL=postgresql://rolebook_contract:rolebook-contract@127.0.0.1:${POSTGRES_PORT}/rolebook" >> "$GITHUB_ENV"
+    - name: Provision restricted PostgreSQL contract roles
+      env:
+        POSTGRES_PORT: ${{ job.services.postgres.ports['5432'] }}
+      run: sh .github/scripts/provision-postgres.sh "$POSTGRES_PORT"
+    - name: Build the workspace packages the suites import
+      run: |
+        bun run build
+        bun run build:packages
+    - name: Run the Better Auth checks against the resolved version
+      env:
+        LANE: ${{ matrix.lane }}
+        VERSION: ${{ matrix.version }}
+        ADVISORY: ${{ matrix.advisory }}
+      run: |
+        set -- run "$VERSION" --lane "$LANE" --work-dir "${RUNNER_TEMP}/better-auth-compat"
+        if [ "$ADVISORY" = true ]; then
+          set -- "$@" --advisory
+        fi
+        bun .github/scripts/better-auth-compat-cli.ts "$@"

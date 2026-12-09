@@ -38,6 +38,12 @@ or `@rolebook/sharing-sqlite`), the `/drizzle`
 entry `drizzle-orm` `^0.45.2`, the `/prisma` entry an application-generated Prisma ORM client
 (`@prisma/client` and `@prisma/adapter-pg` `~7.10.1`), and the browser entries `@rolebook/client`, `nanostores` and (React) `@rolebook/react` with `react` `>=18.3 <20`.
 
+Pull requests test the plugin against the `better-auth` version the repository pins (1.7.29). A
+weekly compatibility run also tests it against the lower bound of the range (1.7.14), the release
+on npm's `latest` tag, a prerelease (the `beta` tag unless the maintainers choose another), and,
+for information only, the `canary` tag. A result from that run, passing or failing, does not change
+the supported range above.
+
 What each Better Auth database layer supports:
 
 | Better Auth database layer | Core binding (`/core`) | Sharing | Teams | Delegated operations |
@@ -382,8 +388,10 @@ A missing session is still `401`, and no active organization is still `no_active
 Kysely database (`ADAPTER_UNSUPPORTED`; the message names `createDrizzleBetterAuthSharing()` or
 `createPrismaBetterAuthSharing()` when the database is a Drizzle or Prisma binding's), stateless sessions (`STATELESS_SESSIONS_UNSUPPORTED`), a database
 object other than the kit's (`DATABASE_MISMATCH`), a missing organization plugin
-(`ORGANIZATION_PLUGIN_REQUIRED`), and a Better Auth model named like a Rolebook table
-(`MODEL_NAME_COLLISION`). On this Kysely setup `better-auth/minimal` given a database object fails in
+(`ORGANIZATION_PLUGIN_REQUIRED`), an organization plugin that does not serve
+`/organization/remove-member` or `/organization/leave` while member-removal cleanup is on
+(`BETTER_AUTH_INCOMPATIBLE`, see [Member removal](#member-removal)), and a Better Auth model named
+like a Rolebook table (`MODEL_NAME_COLLISION`). On this Kysely setup `better-auth/minimal` given a database object fails in
 Better Auth itself ("Direct database connection requires Kysely") before any plugin initializes; with
 an adapter it is `ADAPTER_UNSUPPORTED`. A kit on a Drizzle or Prisma binding has its own init checks,
 [below](#set-up-on-postgresql-with-drizzle); `better-auth/minimal` is not refused there, since the
@@ -972,6 +980,13 @@ member row deleted any other way (SQL, organization deletion, an import) runs no
 [`removeMemberAccess`](#removememberaccess) yourself. Pass `rolebook(kit, { memberRemoval: "retain" })`
 to keep the rows instead.
 
+The cleanup runs after those two paths only. With the default `memberRemoval: "revoke"`, the plugin's
+`init` checks that the organization plugin's endpoints include both, and otherwise refuses startup
+with `RolebookConfigurationError` code `BETTER_AUTH_INCOMPATIBLE`, naming the missing path. That is
+what a Better Auth release that renamed either endpoint would produce: without the check, the hook
+would never run and removed members would keep their resource memberships and delegation grants. With
+`memberRemoval: "retain"` there is no hook and no check.
+
 On a kit with [delegated operations](#delegated-operations), the cleanup first revokes every live
 delegation grant in the organization whose represented subject, issuer or delegate is the removed
 user, whatever audience the grant names. It runs in one transaction that holds `SHARE` on Better Auth's `member` table, so a re-add waits
@@ -1374,7 +1389,7 @@ class RolebookConfigurationError extends SharingConfigurationError<RolebookConfi
 ### `RolebookConfigurationCode`
 
 ```ts api="@rolebook/better-auth"
-type RolebookConfigurationCode = "FOREIGN_KIT" | "DATABASE_MISMATCH" | "ADAPTER_UNSUPPORTED" | "STATELESS_SESSIONS_UNSUPPORTED" | "ORGANIZATION_PLUGIN_REQUIRED" | "MODEL_NAME_COLLISION" | "TEAMS_REQUIRE_POSTGRES" | "SQLITE_FILE_IDENTITY" | "SQLITE_CONNECTION_POLICY" | "INVALID_OPTIONS" | "IDENTITY_SCHEMA_MISMATCH" | "MIGRATIONS_PENDING" | "KIT_CLOSED";
+type RolebookConfigurationCode = "FOREIGN_KIT" | "DATABASE_MISMATCH" | "ADAPTER_UNSUPPORTED" | "STATELESS_SESSIONS_UNSUPPORTED" | "ORGANIZATION_PLUGIN_REQUIRED" | "MODEL_NAME_COLLISION" | "BETTER_AUTH_INCOMPATIBLE" | "TEAMS_REQUIRE_POSTGRES" | "SQLITE_FILE_IDENTITY" | "SQLITE_CONNECTION_POLICY" | "INVALID_OPTIONS" | "IDENTITY_SCHEMA_MISMATCH" | "MIGRATIONS_PENDING" | "KIT_CLOSED";
 ```
 
 `IDENTITY_SCHEMA_MISMATCH` is the Drizzle and Prisma arms': the Drizzle schema or the Prisma client's
