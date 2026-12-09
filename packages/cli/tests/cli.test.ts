@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import manifest from "../package.json" with { type: "json" };
 import { runCli } from "../src/cli.js";
 import { BASE_URL, OWNER_TOKEN, run } from "./harness.js";
 
@@ -8,8 +9,8 @@ describe("the rolebook command", () => {
 		expect(bare.code).toBe(2);
 		expect(bare.stdout).toContain("Usage: rolebook <command>");
 		for (const flag of ["--help", "-h", "help"]) expect((await run([flag])).code).toBe(0);
-		expect((await run(["--version"])).stdout).toBe("1.0.0\n");
-		expect((await run(["-v"])).stdout).toBe("1.0.0\n");
+		expect((await run(["--version"])).stdout).toBe(`${manifest.version}\n`);
+		expect((await run(["-v"])).stdout).toBe(`${manifest.version}\n`);
 		for (const command of ["init", "doctor", "explain", "access", "policy", "mcp"]) {
 			const help = await run([command, "--help"]);
 			expect({ command, code: help.code }).toEqual({ command, code: 0 });

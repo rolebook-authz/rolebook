@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import manifest from "../package.json" with { type: "json" };
 import { OWNER_TOKEN, testServer } from "./harness.js";
 
 /**
@@ -55,7 +56,11 @@ async function confirmedBin(args: string[]) {
 
 describe("the rolebook binary", () => {
 	test("runs --version and --help", async () => {
-		expect(await rolebook(["--version"])).toEqual({ code: 0, stdout: "1.0.0\n", stderr: "" });
+		expect(await rolebook(["--version"])).toEqual({
+			code: 0,
+			stdout: `${manifest.version}\n`,
+			stderr: "",
+		});
 		expect((await rolebook(["--help"])).stdout).toContain("policy diff");
 	});
 
