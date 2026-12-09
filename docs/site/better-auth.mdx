@@ -957,8 +957,9 @@ to keep the rows instead.
 
 ## Endpoints
 
-The plugin adds `POST /rolebook/v1/sharing.<operation>` for the seven Sharing operations and
-`sharing.executeIfUnchanged`, the conditional form of `sharing.execute`, with the existing wire format, and `GET /rolebook/scope`. They are not Better Auth actions, so they add
+The plugin adds `POST /rolebook/v1/sharing.<operation>` for the ten direct Sharing operations
+(`sharing.executeIfUnchanged`, the conditional form of `sharing.execute`, among them) with the
+existing wire format, and `GET /rolebook/scope`. It has no `sharing.delegated.*` endpoint. They are not Better Auth actions, so they add
 nothing to `auth.api` or to path-inferred client methods. For each operation: Rolebook CSRF
 (same-origin, or an exact `trustedOrigins` origin, whatever Better Auth's own origin settings),
 `application/json`, an authoritative session with an active organization (`401 UNAUTHENTICATED`

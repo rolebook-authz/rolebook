@@ -4,9 +4,9 @@ Rolebook for [Better Auth](https://www.better-auth.com) 1.7.14. The `/core` entr
 RBAC/ABAC with explanations on any Better Auth database adapter (tested with Kysely, Drizzle and
 Prisma): it binds the Better Auth session to
 the Rolebook Core engine, without Sharing (see [Core binding without Sharing](#core-binding-without-sharing)).
-The root entry is a Better Auth plugin for Rolebook Sharing. It serves the seven Sharing operations,
-and `sharing.executeIfUnchanged`, the conditional form of `sharing.execute`, from the Better Auth
-session, adds a session-scope endpoint, and ships a Better Auth client plugin and React bindings for
+The root entry is a Better Auth plugin for Rolebook Sharing. It serves the ten direct Sharing
+operations (`sharing.executeIfUnchanged`, the conditional form of `sharing.execute`, among them) from
+the Better Auth session, adds a session-scope endpoint, and ships a Better Auth client plugin and React bindings for
 `@rolebook/react`.
 
 The actor and the tenant always come from Better Auth's authoritative session: the signed-in user

@@ -327,25 +327,36 @@ a leaf only (`hierarchy_not_leaf` otherwise), and neither operation reaches the 
 another tenant. Bounded nested teams, below, are not this
 inheritance path.
 
-Delegated workload and AI agent authority is opt-in, fail-closed, and scoped to delegated `check`
-in public v1 through `@rolebook/sharing` together with `@rolebook/sharing-postgres` or
-`@rolebook/sharing-sqlite`
-([delegated authority guide](https://rolebook.dev/docs/sharing/delegated-authority);
-composed delegated write profiles and HTTP/SDK delegated dispatch are not supported in v1). Core (`@rolebook/core`) remains
-unchanged: a caller-supplied `onBehalfOf` value or bearer token is never evidence of authority, and
-an autonomous workload can always be checked as an ordinary subject with its own role assignments.
-When an application opts in to delegated authority (`createDelegationGrantModel()`,
-`createDelegationFactRegistry()`, `createDelegationGrantService()`, and `checkDelegated()`):
+Delegated workload and AI agent authority is opt-in and fail-closed, through `@rolebook/sharing`
+together with `@rolebook/sharing-postgres` or `@rolebook/sharing-sqlite`
+([delegated authority guide](https://rolebook.dev/docs/sharing/delegated-authority)). In process,
+`checkDelegated()` decides a delegated check, and the SQL protected-write adapters' scoped writers
+(`forScope(scope)`) execute the five delegated write profiles: `protected.update`
+(`withAuthorizedTransaction`), `managed.update`, `managed.updates`, `managed.delete` and
+`managed.move`. Over HTTP, `createDelegatedDispatch()` from `@rolebook/server`, passed to
+`createSharingHandler({ delegatedDispatch })` and called through `client.delegated.*` in
+`@rolebook/client` (or the Python, Go and Rust SDKs), serves seven opt-in operations: it can check
+delegated authority (`sharing.delegated.check`), manage grants (`issueRoot`, `issueChild`, `narrow`,
+`revoke`, `listGrants`) and recover a sealed attempt (`resolveOutcome`). No HTTP operation executes a
+protected or managed resource write; that requires an in-process scoped SQL writer. Core
+(`@rolebook/core`) remains unchanged: a caller-supplied `onBehalfOf` value or bearer token is never
+evidence of authority, and an autonomous workload can always be checked as an ordinary subject with
+its own role assignments. When an application opts in to delegated authority
+(`createDelegationGrantModel()`, `createDelegationFactRegistry()`, `createDelegationGrantService()`,
+`checkDelegated()`, and the adapters' delegated write options):
 
 - **Stored tenant-scoped grants only.** Authority comes only from stored rows loaded and locked
   inside the operation's authority transaction (`SERIALIZABLE` on PostgreSQL, `BEGIN IMMEDIATE` on
   SQLite) under the authenticated tenant. Request-supplied grant bodies, `onBehalfOf` claims, or
   bearer tokens are ignored.
-- **Public v1 is `check`-only.** `createDelegationGrantService()` accepts only the `"check"`
-  profile and rejects models configured with write profiles (`protected.update`, `managed.*`).
-  Low-level chain validation and uncomposed write-outcome helpers are kept on an internal subpath
-  (`@rolebook/sharing/internal/delegation`) so callers cannot compose a fail-open delegated write
-  path from root exports.
+- **Closed profiles, composed writes only.** A grant model names exactly the `(profile, permission)`
+  pairs it delegates (`createDelegationGrantModel({ delegableOperations })`): `check` and the five
+  write profiles above are all accepted, and a grant can bound only operations the model lists. A
+  delegated write is executed only inside a protected-write adapter's own transaction, which
+  resolves the chain, records the delegated outcome and commits the protected receipt together.
+  Low-level chain validation (`discoverChain`, `lockChain`) and uncomposed write-outcome helpers
+  are kept on an internal subpath (`@rolebook/sharing/internal/delegation`) so callers cannot
+  compose a fail-open delegated write path from root exports.
 - **Deny-only delegate composition.** The represented subject supplies the only positive `ALLOWED`
   from Core. Every delegate along the chain (root to leaf, ending with the authenticated actor) is
   checked by Core and can only continue (`ALLOWED` or `NOT_GRANTED`) or refuse (`EXPLICIT_DENY`);
@@ -387,6 +398,41 @@ When an application opts in to delegated authority (`createDelegationGrantModel(
 - **Diagnostic-only witnesses.** `DelegationWitness` (`rolebook/delegation-witness/v1`) carries
   only chain grant IDs, incarnations, revisions, and expiries (`chainExpiresAt`); it is
   non-authoritative metadata and must never be cached or reused as authorization evidence.
+
+What holds for each delegated operation over HTTP (`createDelegatedDispatch()` on
+`createSharingHandler()` or `@rolebook/server/core`; the SQL adapters' `delegatedDispatchOptions()`):
+
+- **Actor and tenant.** Every operation runs as the authenticated actor in the authenticated tenant,
+  both from the handler's trusted context (`getContext`), never from the body. A server without
+  `delegatedDispatch` answers every `sharing.delegated.*` path `404 UNKNOWN_OPERATION`, after
+  authentication.
+- **Rejected request fields.** The request schemas are closed at every depth, so a body carrying a key
+  the operation does not declare, such as `tenantId`, `actor`, `onBehalfOf` or `receivingAudience`, or
+  a `mode` or `actor` inside `check`'s `dispatch`, is `400 INVALID_REQUEST` and nothing is dispatched.
+  Only `resolveOutcome`'s `intent` is free-form JSON, compared by digest with the sealed attempt.
+- **Domain outcomes are HTTP 200.** A dispatch failure is reported to `onInternalError` and answered
+  as the operation's own `UNAVAILABLE` (`{ status: "unavailable" }` for `resolveOutcome`), never as a
+  500. The answers distinguish refusal from unavailability, an allowed check can carry a chain
+  witness, `listGrants` returns grant summaries and `resolveOutcome` can return a committed receipt.
+  There is no blanket non-disclosure guarantee across these operations. Within `narrow` and `revoke`,
+  an unknown grant ID and a grant the actor neither issued nor is represented by answer the same
+  `REFUSED`; `check` answers an unknown grant ID and a missing resource `REFUSED`.
+
+| Operation | Who may act | Eligibility fenced in the transaction | Audience | Replay and idempotency |
+| --- | --- | --- | --- | --- |
+| `check` | The actor as the chain's leaf delegate, for the represented subject the stored chain names | The represented subject and every delegate, before the chain rows are locked | `dispatch.audience` and the stored grant's audience must both equal `receivingAudience` | Read-only; the strict check commits a decision event with the answer |
+| `issueRoot` | The actor, as issuer and represented subject | The actor and the delegate; the actor again before a keyed replay or conflict is disclosed | The requested `audience` is stored as given; it is not compared with `receivingAudience` | `idempotencyKey` per tenant, actor and operation: the same canonical request answers `ALREADY_APPLIED` with the original `grantId`, a different one `CONFLICT` |
+| `issueChild` | The parent grant's delegate | The represented subject, the actor and the new delegate, before the parent chain is locked | Inherited from the root; not compared | As `issueRoot` |
+| `narrow` | The target's issuer or represented subject | None | Not compared | `expectedRevision` is a compare-and-set; a stale revision answers `CONFLICT` |
+| `revoke` | The target's issuer or represented subject | None | Not compared | Repeating it answers `APPLIED` again and sweeps any live descendant; the revocation is audited once |
+| `listGrants` | Lists grants whose represented subject or issuer is the actor | None | Only grants whose audience equals `receivingAudience` | The cursor binds the tenant, actor, audience and filters |
+| `resolveOutcome` | The actor and tenant the attempt handle was sealed for | The actor, before either journal is read | Not applicable; the handle binds the restore-epoch authority, tenant and actor | Answers a stored receipt or void; when both journals are empty and the intent matches, it records a terminal void, after which that attempt can never apply its effect |
+
+`listGrants`, `narrow` and `revoke` skip the eligibility check on this path, as the service does in
+process, so a deprovisioned actor can still list, narrow and revoke grants it issued or is represented
+by. A host that bars that must check eligibility before dispatching. That `narrow` and `revoke` do not
+compare the grant's audience with `receivingAudience` is tracked as ROLEBOOK-155; this document
+describes the behaviour as shipped.
 
 This is unrelated to the Sharing delegation ceiling below, which bounds what a manager may hand out.
 
