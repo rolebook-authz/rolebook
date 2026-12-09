@@ -291,6 +291,11 @@ function mapModel<F extends string>(
 		// drizzle-orm 0.45 keeps a customType's `toDriver` and `fromDriver` as the column's `mapTo` and
 		// `mapFrom` (private in its types, public at run time).
 		const mappers = column as unknown as { readonly mapTo?: unknown; readonly mapFrom?: unknown };
+		// A release that stores them elsewhere has neither property, so the mappers cannot be ruled out.
+		if (is(column, PgCustomColumn) && !("mapTo" in mappers && "mapFrom" in mappers))
+			mismatch(
+				`the Drizzle column "${key}.${columnKey}" (${model}.${field}) is a customType whose value mappers this drizzle-orm release does not expose, so Rolebook cannot tell that it stores values unchanged`,
+			);
 		if (
 			is(column, PgCustomColumn) &&
 			(typeof mappers.mapTo === "function" || typeof mappers.mapFrom === "function")

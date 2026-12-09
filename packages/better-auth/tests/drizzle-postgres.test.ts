@@ -338,6 +338,17 @@ describe("Drizzle binding and kit: refusals before any I/O", () => {
 				},
 			}),
 		).not.toThrow();
+		// A drizzle-orm release that keeps the mappers elsewhere must be refused, not waved through.
+		const opaque = member(text("organizationId"), plain("role") as never);
+		delete (opaque.role as unknown as { mapTo?: unknown }).mapTo;
+		const unknown = await refusal(() =>
+			createDrizzlePostgresAuthBinding({
+				db: offlineDb(),
+				schema: { ...pgSchema, member: opaque },
+			}),
+		);
+		expect(unknown.code).toBe("IDENTITY_SCHEMA_MISMATCH");
+		expect(unknown.message).toContain("does not expose");
 	});
 
 	test("the schema given to drizzle() must hold the binding's user and member tables under Better Auth's keys (db.query reads them)", async () => {
