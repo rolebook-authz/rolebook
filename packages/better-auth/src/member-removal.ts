@@ -4,6 +4,7 @@ import { RolebookConfigurationError } from "./errors.js";
 import {
 	type AnyBetterAuthSharingKit,
 	isKit,
+	kitDelegationCleanup,
 	kitHasOrganizationMember,
 	runWithMemberRemovalAbsenceGuard,
 } from "./factory.js";
@@ -30,6 +31,12 @@ export interface MemberAccessRemoval {
 	 * code. The membership is still there.
 	 */
 	readonly refused: Readonly<Record<string, number>>;
+	/**
+	 * Present only for a kit with delegated operations: the live delegation grants revoked because
+	 * the user was their represented subject, issuer or delegate in the organization. Each is
+	 * revoked as its issuer, with its subtree, and audited (`grant.revoked`).
+	 */
+	readonly delegationGrantsRevoked?: number;
 }
 
 function sameRef(left: ResourceRef, right: ResourceRef): boolean {
@@ -48,6 +55,12 @@ function sameRef(left: ResourceRef, right: ResourceRef): boolean {
  * a delayed cleanup never revokes access granted after the user rejoined the organization. It is
  * audited (`member.revoked`), bumps the sharing revision, and is fenced and delivered like any
  * other revocation. Owned resources are counted, not changed.
+ *
+ * With delegated operations enabled, it first revokes every live delegation grant in the
+ * organization whose represented subject, issuer or delegate is the user, in one transaction that
+ * holds `SHARE` on Better Auth's member table and skips the cleanup (`MEMBER_ACTIVE`) when the user
+ * is a member again. Until then the membership fence already refuses the user's delegated
+ * operations; the cleanup keeps a later re-add from reviving the grants.
  *
  * A failure on one resource or resource type (for example a transient storage error, or a
  * hierarchy-enrolled tenant where direct flat adapter enumeration throws
@@ -84,6 +97,20 @@ export async function removeMemberAccess(
 	const recordRefusal = (code: string) => {
 		refused[code] = (refused[code] ?? 0) + 1;
 	};
+	// Delegation grants first, in one transaction that holds SHARE on Better Auth's member table:
+	// a re-add waits for it, and a user who is a member again keeps every grant.
+	const cleanup = kitDelegationCleanup(kit);
+	let delegationGrantsRevoked: number | undefined;
+	if (cleanup !== undefined) {
+		delegationGrantsRevoked = 0;
+		try {
+			const outcome = await cleanup(tenantId, userId);
+			if (outcome.memberActive) recordRefusal("MEMBER_ACTIVE");
+			else delegationGrantsRevoked = outcome.revoked;
+		} catch (error) {
+			failures.push(error);
+		}
+	}
 	for (const [type, adapter] of Object.entries(kit.adapters)) {
 		try {
 			let cursor: string | undefined;
@@ -173,6 +200,7 @@ export async function removeMemberAccess(
 		revoked,
 		owned,
 		refused: Object.freeze(refused),
+		...(delegationGrantsRevoked === undefined ? {} : { delegationGrantsRevoked }),
 	});
 	if (failures.length > 0) {
 		const cause =

@@ -16,6 +16,7 @@ import {
 import { RolebookConfigurationError } from "./errors.js";
 import {
 	type AnyBetterAuthSharingKit,
+	type BetterAuthDelegatedOperation,
 	isKit,
 	kitClosed,
 	kitLifecycle,
@@ -67,6 +68,21 @@ const OPERATION_KEYS: Readonly<
 	"sharing.execute": "rolebookExecute",
 	"sharing.executeIfUnchanged": "rolebookExecuteIfUnchanged",
 	"sharing.explain": "rolebookExplain",
+});
+
+/**
+ * The endpoint key of each delegated operation. Registered only for the operations the kit's
+ * `delegated.operations` enables; without that option no `sharing.delegated.*` path exists, and
+ * Better Auth answers it 404 as before.
+ */
+const DELEGATED_KEYS: Readonly<Record<BetterAuthDelegatedOperation, string>> = Object.freeze({
+	check: "rolebookDelegatedCheck",
+	issueRoot: "rolebookDelegatedIssueRoot",
+	issueChild: "rolebookDelegatedIssueChild",
+	narrow: "rolebookDelegatedNarrow",
+	revoke: "rolebookDelegatedRevoke",
+	listGrants: "rolebookDelegatedListGrants",
+	resolveOutcome: "rolebookDelegatedResolveOutcome",
 });
 
 /**
@@ -415,8 +431,11 @@ function checkOrmModels(
  * DDL and no I/O: it refuses a different database object, adapter-backed (ORM) databases other than
  * the kit's own ORM auth binding, stateless sessions, a missing organization plugin, Better Auth
  * model names that disagree with an ORM binding, and model-name collisions. Unless
- * `options.memberRemoval` is `"retain"`, it revokes a removed member's resource memberships after
- * Better Auth's `/organization/remove-member` and `/organization/leave`.
+ * `options.memberRemoval` is `"retain"`, it revokes a removed member's resource memberships (and,
+ * with delegated operations, their delegation grants) after Better Auth's
+ * `/organization/remove-member` and `/organization/leave`. It serves the ten direct operations,
+ * and a `sharing.delegated.*` route only for each operation the kit's `delegated.operations`
+ * enables; those routes are HTTP-only (not typed on `auth.api`).
  */
 export function rolebook<TKit extends AnyBetterAuthSharingKit>(
 	kit: TKit,
@@ -448,6 +467,12 @@ export function rolebook<TKit extends AnyBetterAuthSharingKit>(
 	const endpoints = {} as Record<string, unknown>;
 	for (const operation of Object.keys(OPERATION_KEYS) as (keyof typeof OPERATION_KEYS)[])
 		endpoints[OPERATION_KEYS[operation]] = operationEndpoint(kit, operation, readiness);
+	for (const operation of kit.delegated?.operations ?? [])
+		endpoints[DELEGATED_KEYS[operation]] = operationEndpoint(
+			kit,
+			`sharing.delegated.${operation}`,
+			readiness,
+		);
 	endpoints.rolebookScope = scopeEndpoint(kit, readiness);
 	endpoints.rolebookSession = sessionEndpoint();
 	const ownModels = new Set(Object.values(kit.schema).map((model) => model.modelName));

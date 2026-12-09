@@ -1,16 +1,29 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { RolebookPolicy } from "@rolebook/core";
-import { createSharingCore, type SharingCore } from "@rolebook/server/core";
+import type { ResourceRef, RolebookPolicy } from "@rolebook/core";
+import {
+	createSharingCore,
+	type SharingCore,
+	type SharingCoreOptions,
+} from "@rolebook/server/core";
 import {
 	type CreateSharingOptions,
+	createDelegatedAttemptSealer,
+	type DelegatedAttemptHandle,
+	createDelegationGrantService,
 	createSharing,
 	createVersionedSharing,
+	type DelegationFactRegistry,
+	type DelegationGrantModel,
+	type DelegationGrantService,
 	defineSharing,
 	type InvitationTokenProtector,
+	type ResolvedOutcome,
 	type ResourceSharing,
+	type RestoreEpochAuthority,
 	type SharingAdapter,
 	type SharingResourceConfiguration,
 	type SharingResourceConfigurations,
+	type TenantContext,
 	type TenantIdentityAdapter,
 	type VersionedResourceSharing,
 } from "@rolebook/sharing";
@@ -19,9 +32,11 @@ import {
 	type BetterAuthIdentityAdapterOptions,
 } from "@rolebook/sharing-better-auth";
 import type {
+	createPostgresProtectedWriteAdapter,
 	ParameterizedSqlExecutor,
 	PostgresResourceDescriptor,
 	PostgresSharingAdapter,
+	SerializablePostgresTransaction,
 } from "@rolebook/sharing-postgres";
 import type {
 	ParameterizedSqliteExecutor,
@@ -112,6 +127,95 @@ export interface SqliteStorage {
 
 export type BetterAuthSharingStorage = PostgresStorage | SqliteStorage;
 
+/** The delegated operations `delegated.operations` may enable, by their short name. */
+export type BetterAuthDelegatedOperation =
+	| "check"
+	| "issueRoot"
+	| "issueChild"
+	| "narrow"
+	| "revoke"
+	| "listGrants"
+	| "resolveOutcome";
+
+const DELEGATED_OPERATIONS: ReadonlySet<string> = new Set<BetterAuthDelegatedOperation>([
+	"check",
+	"issueRoot",
+	"issueChild",
+	"narrow",
+	"revoke",
+	"listGrants",
+	"resolveOutcome",
+]);
+
+/**
+ * Delegated authority over HTTP (`sharing.delegated.*`). PostgreSQL on Better Auth's built-in
+ * Kysely database only, with a versioned kit (`storage.policyStore`) and without teams. Every value
+ * here must be the same on every instance and across restarts: grants, cursors and sealed attempt
+ * handles are bound to them.
+ */
+export interface BetterAuthDelegatedOptions<
+	TResources extends BetterAuthSharingResources = BetterAuthSharingResources,
+> {
+	/** The operations to serve, at least one. Any other is a 404, exactly as without this option. */
+	readonly operations: readonly BetterAuthDelegatedOperation[];
+	/** The resource type delegated checks and writes are about. Its descriptor's table is schema-qualified. */
+	readonly resourceType: keyof TResources & string;
+	readonly model: DelegationGrantModel;
+	readonly registry: DelegationFactRegistry;
+	/** The audience grants must name to be honored here. */
+	readonly receivingAudience: string;
+	/** This deployment's environment, bound into sealed attempt handles and receipts. */
+	readonly environmentId: string;
+	/** The current authority epoch; a sealed attempt from another epoch resolves as unavailable. */
+	readonly authorityEpoch: string;
+	/** Sealing of delegated attempt handles. */
+	readonly attempts: {
+		/** A `generateListingCursorKey()` string, or at least 32 random bytes. */
+		readonly key: string | Uint8Array | readonly (string | Uint8Array)[];
+		readonly application: string;
+		readonly authoritySet: string;
+		readonly source: RestoreEpochAuthority;
+		/** Default `Date.now`. */
+		readonly now?: () => number;
+	};
+	/**
+	 * The live incarnation of an ancestor whose type has no descriptor in this kit (for example the
+	 * workspace a project belongs to), read through the operation's own transaction. Required when
+	 * the policy gives `resourceType` such an ancestor. `undefined` answers UNAVAILABLE.
+	 */
+	readonly resolveAnchor?: (input: {
+		readonly executor: PostgresSqlExecutor;
+		readonly tenantId: string;
+		readonly resource: ResourceRef;
+	}) => Promise<{ readonly incarnationId: string } | undefined>;
+}
+
+/**
+ * Outcome recovery for one authenticated scope, from the kit's protected writer. Both methods are
+ * fenced by current organization membership before either journal is read: a non-member gets
+ * `{ status: "unknown" }`.
+ */
+export interface BetterAuthDelegatedWriter {
+	/** The committed outcome of a sealed attempt, or an atomic terminal `void` when none committed. */
+	resolveOutcome(handle: DelegatedAttemptHandle): Promise<ResolvedOutcome>;
+	/** As `resolveOutcome`, but `conflict` when the attempt committed a different intent. */
+	resolveOutcomeForIntent(
+		handle: DelegatedAttemptHandle,
+		intent: unknown,
+	): Promise<ResolvedOutcome>;
+}
+
+/** `kit.delegated`: present only when `delegated` was given. */
+export interface BetterAuthDelegatedKit {
+	readonly operations: readonly BetterAuthDelegatedOperation[];
+	/**
+	 * Outcome recovery through the protected writer bound to this kit's grant store, attempt sealer
+	 * and membership fence, for `scope` (the authenticated actor and active organization). Refused
+	 * until `apply()` initialized the kit.
+	 */
+	forScope(scope: TenantContext): BetterAuthDelegatedWriter;
+}
+
 export interface CreateBetterAuthSharingOptions<
 	TResources extends BetterAuthSharingResources = BetterAuthSharingResources,
 > {
@@ -133,6 +237,8 @@ export interface CreateBetterAuthSharingOptions<
 	readonly mapWorkspaceAssignments?: BetterAuthIdentityAdapterOptions["mapWorkspaceAssignments"];
 	/** Enables `sharing.explain`. */
 	readonly inspection?: CreateSharingOptions["inspection"];
+	/** Serve the listed `sharing.delegated.*` operations. Off by default. */
+	readonly delegated?: BetterAuthDelegatedOptions<TResources>;
 	/** 1..1_048_576, default 65_536. */
 	readonly maxBodyBytes?: number;
 	readonly onInternalError?: (error: unknown, request: Request) => void;
@@ -228,6 +334,8 @@ export interface BetterAuthSharingKit<
 	 */
 	readonly close: () => Promise<void>;
 	readonly onInternalError: (error: unknown, request: Request) => void;
+	/** The delegated operations this kit serves; absent unless `delegated` was given. */
+	readonly delegated?: BetterAuthDelegatedKit;
 }
 
 /**
@@ -389,6 +497,151 @@ function captureListingKey(
 	return invalid("listingCursorKey is required: a key or a non-empty ordered list of keys");
 }
 
+/** The validated `delegated` option, with the grant service it names. */
+interface DelegatedConfig {
+	readonly operations: readonly BetterAuthDelegatedOperation[];
+	readonly resourceType: string;
+	readonly service: DelegationGrantService;
+	readonly environmentId: string;
+	readonly authorityEpoch: string;
+	readonly attempts: {
+		readonly key: BetterAuthDelegatedOptions["attempts"]["key"];
+		readonly application: string;
+		readonly authoritySet: string;
+		readonly source: RestoreEpochAuthority;
+		readonly now: () => number;
+	};
+	readonly resolveAnchor: BetterAuthDelegatedOptions["resolveAnchor"];
+}
+
+const opaque = (value: unknown): value is string =>
+	typeof value === "string" && value.length > 0 && value.length <= 128;
+
+/**
+ * Validate `delegated` before anything is opened: PostgreSQL on the built-in Kysely database, a
+ * versioned kit, no teams, a known non-empty allowlist, a schema-qualified resource table, every
+ * restart-stable value present and well formed, and an anchor for every ancestor without a
+ * descriptor. Every refusal is `INVALID_OPTIONS`.
+ */
+function captureDelegated(
+	options: CreateBetterAuthSharingOptions,
+	ormArm: OrmArm | undefined,
+	listingCursorKey: CreateBetterAuthSharingOptions["listingCursorKey"],
+): DelegatedConfig | undefined {
+	const given = options.delegated;
+	if (given === undefined) return undefined;
+	if (typeof given !== "object" || given === null) invalid("delegated must be an object");
+	if (options.storage.dialect !== "postgres" || ormArm !== undefined)
+		invalid(
+			"delegated operations are PostgreSQL-only for now: build the kit with createBetterAuthSharing() over Better Auth's built-in Kysely database on PostgreSQL (not SQLite, Drizzle or Prisma)",
+		);
+	if (typeof options.storage.policyStore?.schema !== "string")
+		invalid(
+			"delegated operations require a versioned kit whose policy store names its schema (storage.policyStore.schema)",
+		);
+	if (options.teams !== undefined) invalid("delegated operations do not support teams yet");
+	const operations = given.operations;
+	if (!Array.isArray(operations) || operations.length === 0)
+		invalid("delegated.operations must list at least one operation");
+	for (const operation of operations)
+		if (typeof operation !== "string" || !DELEGATED_OPERATIONS.has(operation))
+			invalid(`delegated.operations names an unknown operation: ${String(operation)}`);
+	if (new Set(operations).size !== operations.length)
+		invalid("delegated.operations lists an operation twice");
+	const resourceType = given.resourceType;
+	const descriptors = options.descriptors as Record<string, PostgresTableDescriptor | undefined>;
+	if (typeof resourceType !== "string" || !Object.hasOwn(descriptors, resourceType))
+		invalid("delegated.resourceType must be a resource type of this kit");
+	const table = descriptors[resourceType]?.table;
+	if (!Array.isArray(table) || table.length !== 2)
+		invalid(
+			`delegated operations need descriptors.${resourceType}.table schema-qualified as [schema, table]`,
+		);
+	for (const [name, value] of [
+		["receivingAudience", given.receivingAudience],
+		["environmentId", given.environmentId],
+		["authorityEpoch", given.authorityEpoch],
+		["attempts.application", given.attempts?.application],
+		["attempts.authoritySet", given.attempts?.authoritySet],
+	] as const)
+		if (!opaque(value)) invalid(`delegated.${name} is required: a 1 to 128 character string`);
+	const attempts = given.attempts;
+	if (typeof attempts.source?.admitLease !== "function")
+		invalid("delegated.attempts.source must be a RestoreEpochAuthority");
+	const now = attempts.now ?? Date.now;
+	if (typeof now !== "function") invalid("delegated.attempts.now must be a function");
+	if (given.resolveAnchor !== undefined && typeof given.resolveAnchor !== "function")
+		invalid("delegated.resolveAnchor must be a function");
+	// Every ancestor type without a descriptor needs the application's anchor.
+	const resources = options.definition.policy.resources as Readonly<
+		Record<string, { readonly parent?: unknown } | undefined>
+	>;
+	let parent = resources[resourceType]?.parent;
+	for (let depth = 0; typeof parent === "string" && depth < 64; depth += 1) {
+		if (!Object.hasOwn(descriptors, parent) && given.resolveAnchor === undefined)
+			invalid(
+				`delegated.resolveAnchor is required: the policy gives ${resourceType} the ancestor type "${parent}", which has no descriptor in this kit`,
+			);
+		parent = resources[parent]?.parent;
+	}
+	let service: DelegationGrantService;
+	try {
+		// Both fail closed on a weak or malformed key, model, registry or audience.
+		createDelegatedAttemptSealer({
+			key: attempts.key,
+			source: attempts.source,
+			authority: undefined as never,
+			now,
+		});
+		service = createDelegationGrantService({
+			model: given.model,
+			registry: given.registry,
+			receivingAudience: given.receivingAudience,
+			listingCursorKey,
+		});
+	} catch (cause) {
+		const error = new RolebookConfigurationError(
+			"INVALID_OPTIONS",
+			`delegated is invalid: ${cause instanceof Error ? cause.message : String(cause)}`,
+		);
+		(error as { cause?: unknown }).cause = cause;
+		throw error;
+	}
+	return Object.freeze({
+		operations: Object.freeze([...operations]),
+		resourceType,
+		service,
+		environmentId: given.environmentId,
+		authorityEpoch: given.authorityEpoch,
+		attempts: Object.freeze({
+			key: attempts.key,
+			application: attempts.application,
+			authoritySet: attempts.authoritySet,
+			source: attempts.source,
+			now,
+		}),
+		resolveAnchor: given.resolveAnchor,
+	});
+}
+
+/** Internal: the delegation-grant cleanup of each kit that serves delegated operations. */
+const DELEGATION_CLEANUP = new WeakMap<
+	object,
+	(
+		tenantId: string,
+		userId: string,
+	) => Promise<{ readonly revoked: number; readonly memberActive: boolean }>
+>();
+
+/**
+ * Internal (not a package export): revoke every live delegation grant in which `userId` is the
+ * represented subject, the issuer or the delegate in `tenantId`, unless they are a member again.
+ * `undefined` for a kit without delegated operations.
+ */
+export function kitDelegationCleanup(kit: AnyBetterAuthSharingKit) {
+	return DELEGATION_CLEANUP.get(kit);
+}
+
 /**
  * Build the Sharing kit for one Better Auth deployment, before `betterAuth()` is called. Nothing
  * here needs the `auth` object. Construction order: Better Auth directory, identity (with teams),
@@ -459,6 +712,11 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 			"team fences exist for PostgreSQL only",
 		);
 	const listingCursorKey = captureListingKey(options.listingCursorKey);
+	const delegated = captureDelegated(
+		options as unknown as CreateBetterAuthSharingOptions,
+		ormArm,
+		listingCursorKey,
+	);
 	const resourceTypes = Object.keys(options.definition?.resources ?? {});
 	if (resourceTypes.length === 0) invalid("definition.resources must name at least one resource");
 	for (const type of resourceTypes) {
@@ -556,16 +814,17 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 	const constructed =
 		postgresStorage !== undefined
 			? await buildPostgres(
-					options as CreateBetterAuthSharingOptions,
+					options as unknown as CreateBetterAuthSharingOptions,
 					postgresStorage,
 					tables,
 					kitTeams,
 					pageIdentity,
 					guardAbsence,
 					beforeMutationSnapshot,
+					delegated,
 				)
 			: await buildSqlite(
-					options as CreateBetterAuthSharingOptions,
+					options as unknown as CreateBetterAuthSharingOptions,
 					sqliteFile as SqliteFile,
 					tables,
 					pageIdentity,
@@ -633,6 +892,7 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 				readonly sharing: VersionedResourceSharing<SharingResourceConfigurations>;
 				readonly core: SharingCore;
 				readonly label: () => string;
+				readonly writer?: ReturnType<typeof createPostgresProtectedWriteAdapter>;
 		  }
 		| undefined;
 	let applying: Promise<void> | undefined;
@@ -651,7 +911,11 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 			policyStore: store.store,
 			...store.options,
 		});
-		const core = buildCore(versioned);
+		const served =
+			delegated === undefined || built.delegated === undefined
+				? undefined
+				: await serveDelegated(delegated, built.delegated, versioned);
+		const core = served === undefined ? buildCore(versioned) : routeDelegated(versioned, served);
 		const label = () => {
 			const policy = versioned.current();
 			return `${policy.generation}:${policy.digest ?? "none"}`;
@@ -659,7 +923,12 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 		// A close while initializing is terminal: nothing is published.
 		if (state !== "initializing") throw kitClosedError();
 		// One synchronous publication of Sharing, core and label.
-		active = Object.freeze({ sharing: versioned, core, label });
+		active = Object.freeze({
+			sharing: versioned,
+			core,
+			label,
+			...(served === undefined ? {} : { writer: served.writer }),
+		});
 		state = "ready";
 	};
 	const apply = (): Promise<void> => {
@@ -695,6 +964,23 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 		get core() {
 			return current().core;
 		},
+		...(delegated === undefined
+			? {}
+			: {
+					delegated: Object.freeze({
+						operations: delegated.operations,
+						forScope: (scope: TenantContext): BetterAuthDelegatedWriter => {
+							const writer = (
+								current().writer as ReturnType<typeof createPostgresProtectedWriteAdapter>
+							).forScope(scope);
+							return Object.freeze({
+								resolveOutcome: (handle: DelegatedAttemptHandle) => writer.resolveOutcome(handle),
+								resolveOutcomeForIntent: (handle: DelegatedAttemptHandle, intent: unknown) =>
+									writer.resolveOutcomeForIntent(handle, intent),
+							});
+						},
+					}),
+				}),
 		migrations: Object.freeze({ ...built.migrations, apply }),
 		schema: built.schema,
 		policyLabel: () => current().label(),
@@ -719,17 +1005,44 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 		hasOrganizationMember,
 	});
 	LIFECYCLE.set(kit, { versioned: true, state: () => state });
+	if (built.delegated !== undefined) DELEGATION_CLEANUP.set(kit, built.delegated.cleanup);
 	return kit;
 
 	function buildCore(
 		sharing:
 			| ResourceSharing<SharingResourceConfigurations>
 			| VersionedResourceSharing<SharingResourceConfigurations>,
+		delegatedDispatch?: DelegatedDispatchHandler,
 	): SharingCore {
 		return createSharingCore({
 			sharing,
 			...(options.maxBodyBytes === undefined ? {} : { maxBodyBytes: options.maxBodyBytes }),
 			onInternalError: reporter,
+			...(delegatedDispatch === undefined ? {} : { delegatedDispatch }),
+		});
+	}
+
+	/**
+	 * Two cores over one Sharing instance: the enabled delegated operations go to the core with the
+	 * fenced dispatch, everything else (direct operations, and delegated operations left out of the
+	 * allowlist, which answer `404 UNKNOWN_OPERATION` after authentication) to the core without it.
+	 */
+	function routeDelegated(
+		sharing: VersionedResourceSharing<SharingResourceConfigurations>,
+		served: ServedDelegated,
+	): SharingCore {
+		const plain = buildCore(sharing);
+		const withDispatch = buildCore(sharing, served.dispatch);
+		const enabled = new Set(
+			(delegated as DelegatedConfig).operations.map(
+				(operation) => `sharing.delegated.${operation}`,
+			),
+		);
+		return Object.freeze({
+			inspectionEnabled: plain.inspectionEnabled,
+			maxBodyBytes: plain.maxBodyBytes,
+			run: (input: Parameters<SharingCore["run"]>[0]) =>
+				enabled.has(input.operation) ? withDispatch.run(input) : plain.run(input),
 		});
 	}
 }
@@ -738,6 +1051,106 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 interface PageIdentity {
 	readonly source: TenantIdentityAdapter;
 	readonly resolver: KitPageResolver;
+}
+
+/** The delegated dispatch handler `createSharingCore` accepts. */
+type DelegatedDispatchHandler = NonNullable<SharingCoreOptions["delegatedDispatch"]>;
+
+/** What `buildPostgres` prepared for delegated operations, before Sharing exists. */
+interface BuiltDelegated {
+	readonly adapter: PostgresSharingAdapter;
+	readonly executor: ParameterizedSqlExecutor;
+	readonly journalPrefix: string;
+	/** The kit's guarded membership fence, the one every adapter of this kit uses. */
+	readonly fence: (input: {
+		readonly executor: ParameterizedSqlExecutor;
+		readonly tenantId: string;
+		readonly subjects: readonly ResourceRef[];
+	}) => Promise<boolean>;
+	readonly identity: import("@rolebook/sharing-postgres").TransactionalTenantIdentityResolver;
+	readonly resolveAnchor: (
+		tx: SerializablePostgresTransaction,
+		tenantId: string,
+		ref: ResourceRef,
+	) => Promise<{ readonly incarnationId: string } | undefined>;
+	readonly cleanup: (
+		tenantId: string,
+		userId: string,
+	) => Promise<{ readonly revoked: number; readonly memberActive: boolean }>;
+}
+
+interface ServedDelegated {
+	readonly writer: ReturnType<typeof createPostgresProtectedWriteAdapter>;
+	readonly dispatch: DelegatedDispatchHandler;
+}
+
+/** Thrown inside an operation's transaction when the actor is not a member: answered REFUSED. */
+class NotAMember extends Error {}
+
+/**
+ * The protected writer over the kit's own adapter, Sharing, identity and grant store, and the
+ * delegated dispatch with the kit's membership fence first in every operation's transaction:
+ * before grant discovery in a strict check (`loadCheck`), and before any grant row in the five
+ * grant operations (`grantSession`). `resolveOutcome` is fenced by the writer itself, through the
+ * same adapter fence, before either journal. A writer the options cannot build (an executor that
+ * is not `createPgExecutor(pool)`, for example) is `INVALID_OPTIONS`.
+ */
+async function serveDelegated(
+	config: DelegatedConfig,
+	built: BuiltDelegated,
+	sharing: VersionedResourceSharing<SharingResourceConfigurations>,
+): Promise<ServedDelegated> {
+	const pg = await import("@rolebook/sharing-postgres");
+	const { createDelegatedDispatch } = await import("@rolebook/server");
+	let writer: ReturnType<typeof createPostgresProtectedWriteAdapter>;
+	let base: ReturnType<
+		ReturnType<typeof createPostgresProtectedWriteAdapter>["delegatedDispatchOptions"]
+	>;
+	try {
+		writer = pg.createPostgresProtectedWriteAdapter({
+			adapter: built.adapter,
+			sharing,
+			identity: built.identity,
+			environmentId: config.environmentId,
+			authorityEpoch: config.authorityEpoch,
+			journalPrefix: built.journalPrefix,
+			delegatedWriteAuthority: { service: config.service, resolveAnchor: built.resolveAnchor },
+			delegatedAttempts: config.attempts,
+		});
+		base = writer.delegatedDispatchOptions();
+	} catch (cause) {
+		const error = new RolebookConfigurationError(
+			"INVALID_OPTIONS",
+			"delegated operations could not be served: storage.executor must be createPgExecutor(pool) over the Better Auth pool",
+		);
+		(error as { cause?: unknown }).cause = cause;
+		throw error;
+	}
+	const member = async (tx: ParameterizedSqlExecutor, context: TenantContext) =>
+		(await built.fence({ executor: tx, tenantId: context.tenantId, subjects: [context.actor] })) ===
+		true;
+	const dispatch: DelegatedDispatchHandler = async (operation, context, input, report) => {
+		const refused = new NotAMember("The actor is not a member of the organization");
+		let fenced = false;
+		const run = createDelegatedDispatch({
+			...base,
+			async grantSession(tx) {
+				if (!(await member(tx, context))) {
+					fenced = true;
+					throw refused;
+				}
+				return base.grantSession(tx);
+			},
+			async loadCheck(tx, scope, resource) {
+				return (await member(tx, scope)) ? base.loadCheck(tx, scope, resource) : undefined;
+			},
+		});
+		const answer = await run(operation, context, input, (error) => {
+			if (error !== refused) report?.(error);
+		});
+		return fenced ? { ok: false, code: "REFUSED" } : answer;
+	};
+	return { writer, dispatch };
 }
 
 interface Built {
@@ -752,6 +1165,7 @@ interface Built {
 		readonly store: import("@rolebook/sharing").PolicyStore;
 		readonly options: Record<string, unknown>;
 	};
+	readonly delegated?: BuiltDelegated;
 }
 
 /**
@@ -830,6 +1244,7 @@ async function buildPostgres(
 		readonly executor: QueryExecutor;
 		readonly tenantId: string;
 	}) => Promise<void>,
+	delegated: DelegatedConfig | undefined,
 ): Promise<Built> {
 	const pg = await import("@rolebook/sharing-postgres");
 	// The public executor type is a structural copy (src/storage-types.ts); the backend's branded
@@ -862,7 +1277,20 @@ async function buildPostgres(
 		userEmailVerifiedColumn: tables.userEmailVerified,
 	});
 	let lockEligibleSubjects = eligibility;
-	let revalidateAuthorizationFacts = facts;
+	// The protected writer behind delegated operations requires a fact fence; with no mapped
+	// workspace assignments there are no facts, and this fence confirms the empty set.
+	let revalidateAuthorizationFacts =
+		facts ??
+		(delegated === undefined
+			? undefined
+			: pg.createPostgresWorkspaceRoleAuthorizationFactFence({
+					table: memberTable,
+					tenantColumn: tables.memberOrganizationId,
+					subjectIdColumn: tables.memberUserId,
+					factType: BETTER_AUTH_WORKSPACE_MEMBER_AUTHORIZATION_FACT,
+					memberIdColumn: tables.memberId,
+					roleColumn: tables.memberRole,
+				}));
 	// Without teams the membership fence carries its own read-only equivalent for strict pages.
 	let readEligibleSubjects: ReturnType<typeof createPostgresTeamPageEligibility> | undefined;
 	if (teams !== undefined) {
@@ -887,7 +1315,52 @@ async function buildPostgres(
 					tablePrefix: policyPrefix,
 					...(policy.schema === undefined ? {} : { schema: policy.schema }),
 				});
-	const descriptors = Object.entries(options.descriptors) as [string, PostgresResourceDescriptor][];
+	const given = Object.entries(options.descriptors) as [string, PostgresResourceDescriptor][];
+	// Delegated: the resource type's descriptor gains the grant store, under a prefix derived from
+	// its own sharing prefix, in its own (explicit) schema; the protected-write journal likewise.
+	let naming:
+		| {
+				readonly schema: string;
+				readonly delegation: ReturnType<typeof pg.postgresDelegationTables>;
+				readonly delegationPrefix: string;
+				readonly journalPrefix: string;
+				readonly journal: readonly string[];
+				readonly steps: readonly RolebookMigrationStep[];
+		  }
+		| undefined;
+	if (delegated !== undefined) {
+		const own = options.descriptors[delegated.resourceType] as PostgresResourceDescriptor;
+		const delegationPrefix = `${own.sharingTablePrefix}_rolebook`;
+		const journalPrefix = `${own.sharingTablePrefix}_rolebook_protected`;
+		try {
+			const schema = (own.table as readonly string[])[0] as string;
+			naming = {
+				schema,
+				delegation: pg.postgresDelegationTables(delegationPrefix),
+				delegationPrefix,
+				journalPrefix,
+				journal: ["receipt_v1", "outbox_v1", "dead_v1", "actions_v1"].map(
+					(suffix) => `${journalPrefix}_${suffix}`,
+				),
+				steps: [
+					...pg.createPostgresDecisionEventMigrations({ tablePrefix: delegationPrefix, schema }),
+					...pg.createProtectedWriteMigrations({ tablePrefix: journalPrefix }),
+				],
+			};
+		} catch (cause) {
+			const error = new RolebookConfigurationError(
+				"INVALID_OPTIONS",
+				`descriptors.${delegated.resourceType}.sharingTablePrefix is too long for the delegated tables`,
+			);
+			(error as { cause?: unknown }).cause = cause;
+			throw error;
+		}
+	}
+	const descriptors: [string, PostgresResourceDescriptor][] = given.map(([type, descriptor]) =>
+		naming !== undefined && type === delegated?.resourceType
+			? [type, { ...descriptor, delegation: { tablePrefix: naming.delegationPrefix } }]
+			: [type, descriptor],
+	);
 	const adapters: Record<string, StorageAdapter> = {};
 	const names = new Set<string>();
 	const baseLockEligibleSubjects = lockEligibleSubjects;
@@ -919,15 +1392,30 @@ async function buildPostgres(
 	}
 	if (policy !== undefined)
 		for (const name of Object.values(pg.policyStoreTables(policyPrefix))) names.add(name);
+	// Delegated: the grant store's tables (schema-qualified for the readiness probe) and the journal.
+	const delegatedTables =
+		naming === undefined
+			? []
+			: [
+					naming.delegation.grant,
+					naming.delegation.outcome,
+					naming.delegation.audit,
+					naming.delegation.writeIdempotency,
+					naming.delegation.decisionEvent,
+				];
+	if (naming !== undefined)
+		for (const name of [...delegatedTables, ...naming.journal]) names.add(name);
 	const steps: RolebookMigrationStep[] = [
 		...(policy === undefined ? [] : pg.createPolicyStoreMigrations({ tablePrefix: policyPrefix })),
 		...descriptors.flatMap(([, descriptor]) => pg.createResourceSharingMigrations(descriptor)),
+		...(naming?.steps ?? []),
 	];
 	const migrations = plan(
 		"postgres",
 		steps,
 		() => pg.applyPostgresMigrations(executor, steps),
 		(dropAudit) => [
+			...(naming === undefined ? [] : delegatedRollback(naming, dropAudit)),
 			...descriptors.flatMap(([, descriptor]) =>
 				pg.createResourceSharingRollbackMigrations(descriptor, { dropAudit }),
 			),
@@ -936,12 +1424,17 @@ async function buildPostgres(
 				: pg.createPolicyStoreRollbackMigrations({ tablePrefix: policyPrefix })),
 		],
 	);
-	const tableList = [...names];
+	const qualifiedDelegation = new Set(delegatedTables);
+	const tableList = [...names].map((name) =>
+		naming !== undefined && qualifiedDelegation.has(name)
+			? `${quote(naming.schema)}.${quote(name)}`
+			: quote(name),
+	);
 	const ready = async (): Promise<boolean> => {
 		for (const name of tableList) {
 			const { rows } = await executor.query<{ readonly present?: unknown }>(
 				"SELECT to_regclass($1::text) IS NOT NULL AS present",
-				[`"${name}"`],
+				[name],
 			);
 			if (rows[0]?.present !== true) return false;
 		}
@@ -974,6 +1467,196 @@ async function buildPostgres(
 		close: async () => {},
 		closed: () => false,
 		...(store === undefined ? {} : { policyStore: store }),
+		...(delegated === undefined || naming === undefined
+			? {}
+			: {
+					delegated: delegatedParts(
+						pg,
+						delegated,
+						naming,
+						adapters[delegated.resourceType] as PostgresSharingAdapter,
+						executor,
+						guardedLockEligibleSubjects,
+						pageIdentity,
+						tables,
+						descriptors,
+					),
+				}),
+	};
+}
+
+/**
+ * Rollback of the delegated tables, before the resource tables: the grant store's live tables. The
+ * evidence (grant audit, decision events) and the protected-write journal, whose outbox, quarantine
+ * and action history reference its receipts, go only with `dropAudit`, dependents first.
+ */
+function delegatedRollback(
+	naming: {
+		readonly schema: string;
+		readonly delegation: {
+			readonly [K in "grant" | "outcome" | "audit" | "writeIdempotency" | "decisionEvent"]: string;
+		};
+		readonly journal: readonly string[];
+	},
+	dropAudit: boolean,
+): RolebookRollbackStep[] {
+	const inSchema = (name: string) => `${quote(naming.schema)}.${quote(name)}`;
+	const [receipt, outbox, dead, actions] = naming.journal as [string, string, string, string];
+	const steps: [string, string, string][] = [
+		[naming.delegation.grant, inSchema(naming.delegation.grant), "Delegation grants are removed."],
+		[
+			naming.delegation.outcome,
+			inSchema(naming.delegation.outcome),
+			"Delegated attempt outcomes are removed; sealed attempt handles no longer resolve.",
+		],
+		[
+			naming.delegation.writeIdempotency,
+			inSchema(naming.delegation.writeIdempotency),
+			"Grant write replay protection is removed.",
+		],
+	];
+	if (dropAudit)
+		steps.push(
+			[
+				naming.delegation.audit,
+				inSchema(naming.delegation.audit),
+				"Delegation audit history is permanently removed; export it before running this step.",
+			],
+			[
+				naming.delegation.decisionEvent,
+				inSchema(naming.delegation.decisionEvent),
+				"Delegated decision events are permanently removed; export them before running this step.",
+			],
+			[actions, quote(actions), "Protected-write operator history is permanently removed."],
+			[dead, quote(dead), "Quarantined protected-write events are removed."],
+			[outbox, quote(outbox), "Undelivered protected-write events are removed."],
+			[
+				receipt,
+				quote(receipt),
+				"Protected-write receipts are removed; a retried write can no longer replay its receipt.",
+			],
+		);
+	return steps.map(([name, table, dataLoss]) => ({
+		name: `${name}:drop`,
+		sql: `DROP TABLE IF EXISTS ${table};`,
+		dataLoss,
+	}));
+}
+
+/**
+ * The parts of delegated operations that exist before Sharing: the kit's identity bound to one
+ * transaction, the live incarnation of a resource (the kit's owner rows, else the application's
+ * anchor), and the grant cleanup after a member removal.
+ */
+function delegatedParts(
+	pg: typeof import("@rolebook/sharing-postgres"),
+	config: DelegatedConfig,
+	naming: {
+		readonly schema: string;
+		readonly delegation: { readonly grant: string };
+		readonly journalPrefix: string;
+	},
+	adapter: PostgresSharingAdapter,
+	executor: ParameterizedSqlExecutor,
+	fence: BuiltDelegated["fence"],
+	pageIdentity: PageIdentity,
+	tables: ResolvedBetterAuthTables,
+	descriptors: readonly [string, PostgresResourceDescriptor][],
+): BuiltDelegated {
+	const owners = new Map(
+		descriptors.map(([type, descriptor]) => [type, quote(pg.sharingTables(descriptor).owner)]),
+	);
+	const anchor = config.resolveAnchor;
+	const resolveAnchor: BuiltDelegated["resolveAnchor"] = async (tx, tenantId, ref) => {
+		const owner = owners.get(ref.type);
+		const live =
+			owner !== undefined
+				? (
+						await tx.query<{ readonly incarnation_id?: unknown }>(
+							`SELECT incarnation_id FROM ${owner} WHERE tenant_id = $1 AND resource_id = $2`,
+							[tenantId, ref.id],
+						)
+					).rows[0]?.incarnation_id
+				: (
+						await anchor?.({
+							executor: tx as unknown as PostgresSqlExecutor,
+							tenantId,
+							resource: Object.freeze({ type: ref.type, id: ref.id }),
+						})
+					)?.incarnationId;
+		return typeof live === "string" && live.length > 0 ? { incarnationId: live } : undefined;
+	};
+	const identity: BuiltDelegated["identity"] = {
+		resolvePrincipalInTransaction: (input) =>
+			pageIdentity.resolver.resolveQueryPrincipalInTransaction({
+				executor: input.executor as unknown as QueryExecutor,
+				tenantId: input.tenantId,
+				subject: input.subject,
+				evaluatedAt: new Date().toISOString(),
+			}),
+	};
+	const store = adapter.delegation as NonNullable<PostgresSharingAdapter["delegation"]>;
+	const grantTable = `${quote(naming.schema)}.${quote(naming.delegation.grant)}`;
+	const memberTable = quotedTable(tables, tables.member);
+	const involved = `tenant_id = $1 AND revoked_at IS NULL AND ((root_subject_type = 'user' AND root_subject_id = $2) OR (issuer_type = 'user' AND issuer_id = $2) OR (delegate_type = 'user' AND delegate_id = $2))`;
+	const cleanup: BuiltDelegated["cleanup"] = (tenantId, userId) =>
+		pg.withSerializableRetry(executor, async (tx) => {
+			// Before any snapshot: SHARE on the member table, so a re-add waits for this transaction,
+			// and NOT DEFERRABLE fails (25001) if anything took a snapshot first.
+			await tx.query(`LOCK TABLE ${memberTable} IN SHARE MODE`);
+			await tx.query("SET TRANSACTION NOT DEFERRABLE");
+			const present = await tx.query(
+				`SELECT 1 FROM ${memberTable} WHERE ${quote(tables.memberOrganizationId)} = $1 AND ${quote(tables.memberUserId)} = $2 LIMIT 1`,
+				[tenantId, userId],
+			);
+			if (present.rows.length > 0) return { revoked: 0, memberActive: true };
+			const session = await store.grantSession(tx);
+			const count = async () =>
+				Number(
+					(
+						await tx.query<{ readonly n?: unknown }>(
+							`SELECT count(*)::int AS n FROM ${grantTable} WHERE ${involved}`,
+							[tenantId, userId],
+						)
+					).rows[0]?.n ?? 0,
+				);
+			const before = await count();
+			const failed: string[] = [];
+			for (let round = 0; round <= before; round += 1) {
+				// Shallowest first: revoking a root sweeps its subtree.
+				const next = (
+					await tx.query<{
+						readonly id: string;
+						readonly issuer_type: string;
+						readonly issuer_id: string;
+					}>(
+						`SELECT id, issuer_type, issuer_id FROM ${grantTable} WHERE ${involved} AND NOT (id = ANY($3::text[])) ORDER BY depth, id LIMIT 1`,
+						[tenantId, userId, failed],
+					)
+				).rows[0];
+				if (next === undefined) break;
+				// As the grant's issuer, whom the grant model always allows to revoke it.
+				const result = await config.service.revoke({
+					session,
+					tenantId,
+					trustedActor: { type: next.issuer_type, id: next.issuer_id },
+					dispatch: { mode: "direct" },
+					grantId: next.id,
+				});
+				if (!result.ok) failed.push(next.id);
+			}
+			if (failed.length > 0)
+				throw new Error(`Delegation grant cleanup refused ${failed.length} grant(s)`);
+			return { revoked: before - (await count()), memberActive: false };
+		});
+	return {
+		adapter,
+		executor,
+		journalPrefix: naming.journalPrefix,
+		fence: fence as BuiltDelegated["fence"],
+		identity,
+		resolveAnchor,
+		cleanup,
 	};
 }
 

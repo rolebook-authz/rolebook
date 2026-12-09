@@ -27,6 +27,10 @@ export {
 } from "./errors.js";
 export {
 	type AnyBetterAuthSharingKit,
+	type BetterAuthDelegatedKit,
+	type BetterAuthDelegatedOperation,
+	type BetterAuthDelegatedOptions,
+	type BetterAuthDelegatedWriter,
 	type BetterAuthSharingKit,
 	type BetterAuthSharingResource,
 	type BetterAuthSharingResources,
