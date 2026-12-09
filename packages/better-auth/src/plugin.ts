@@ -71,19 +71,21 @@ const OPERATION_KEYS: Readonly<
 });
 
 /**
- * The endpoint key of each delegated operation. Registered only for the operations the kit's
- * `delegated.operations` enables; without that option no `sharing.delegated.*` path exists, and
- * Better Auth answers it 404 as before.
+ * The endpoint key of each delegated operation. Registered, all seven, only for a kit with the
+ * `delegated` option: one the kit's `delegated.operations` leaves out (always `resolveOutcome`)
+ * answers `404 UNKNOWN_OPERATION` from the core after admission. Without that option no
+ * `sharing.delegated.*` path exists, and Better Auth answers it 404 as before.
  */
-const DELEGATED_KEYS: Readonly<Record<BetterAuthDelegatedOperation, string>> = Object.freeze({
-	check: "rolebookDelegatedCheck",
-	issueRoot: "rolebookDelegatedIssueRoot",
-	issueChild: "rolebookDelegatedIssueChild",
-	narrow: "rolebookDelegatedNarrow",
-	revoke: "rolebookDelegatedRevoke",
-	listGrants: "rolebookDelegatedListGrants",
-	resolveOutcome: "rolebookDelegatedResolveOutcome",
-});
+const DELEGATED_KEYS: Readonly<Record<BetterAuthDelegatedOperation | "resolveOutcome", string>> =
+	Object.freeze({
+		check: "rolebookDelegatedCheck",
+		issueRoot: "rolebookDelegatedIssueRoot",
+		issueChild: "rolebookDelegatedIssueChild",
+		narrow: "rolebookDelegatedNarrow",
+		revoke: "rolebookDelegatedRevoke",
+		listGrants: "rolebookDelegatedListGrants",
+		resolveOutcome: "rolebookDelegatedResolveOutcome",
+	});
 
 /**
  * The authenticated actor and organization of one request, read from Better Auth's authoritative
@@ -433,9 +435,10 @@ function checkOrmModels(
  * model names that disagree with an ORM binding, and model-name collisions. Unless
  * `options.memberRemoval` is `"retain"`, it revokes a removed member's resource memberships (and,
  * with delegated operations, their delegation grants) after Better Auth's
- * `/organization/remove-member` and `/organization/leave`. It serves the ten direct operations,
- * and a `sharing.delegated.*` route only for each operation the kit's `delegated.operations`
- * enables; those routes are HTTP-only (not typed on `auth.api`).
+ * `/organization/remove-member` and `/organization/leave`. It serves the ten direct operations
+ * and, for a kit with delegated operations, the seven `sharing.delegated.*` routes, of which those
+ * `delegated.operations` leaves out answer `404 UNKNOWN_OPERATION`; those routes are HTTP-only
+ * (not typed on `auth.api`).
  */
 export function rolebook<TKit extends AnyBetterAuthSharingKit>(
 	kit: TKit,
@@ -467,12 +470,13 @@ export function rolebook<TKit extends AnyBetterAuthSharingKit>(
 	const endpoints = {} as Record<string, unknown>;
 	for (const operation of Object.keys(OPERATION_KEYS) as (keyof typeof OPERATION_KEYS)[])
 		endpoints[OPERATION_KEYS[operation]] = operationEndpoint(kit, operation, readiness);
-	for (const operation of kit.delegated?.operations ?? [])
-		endpoints[DELEGATED_KEYS[operation]] = operationEndpoint(
-			kit,
-			`sharing.delegated.${operation}`,
-			readiness,
-		);
+	if (kit.delegated !== undefined)
+		for (const operation of Object.keys(DELEGATED_KEYS) as (keyof typeof DELEGATED_KEYS)[])
+			endpoints[DELEGATED_KEYS[operation]] = operationEndpoint(
+				kit,
+				`sharing.delegated.${operation}`,
+				readiness,
+			);
 	endpoints.rolebookScope = scopeEndpoint(kit, readiness);
 	endpoints.rolebookSession = sessionEndpoint();
 	const ownModels = new Set(Object.values(kit.schema).map((model) => model.modelName));

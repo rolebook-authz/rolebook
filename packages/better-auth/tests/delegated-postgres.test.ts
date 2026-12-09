@@ -1,9 +1,11 @@
 /**
  * Delegated operations (`sharing.delegated.*`) through the Better Auth plugin, on real PostgreSQL:
- * the opt-in allowlist, the seven operations over the plugin routes and through the client
- * wrapper, the membership fence against member removal in both orders (synchronized with
- * `pg_blocking_pids()`, never with sleeps), grant cleanup on removal (`revoke` and `retain`),
- * tenant isolation, the restart-stable sealing values, and construction refusals.
+ * the opt-in allowlist and `404 UNKNOWN_OPERATION` for the rest (`resolveOutcome` always), the six
+ * operations over the plugin routes and through the client wrapper, the membership fence against
+ * member removal in both orders (synchronized with `pg_blocking_pids()`, never with sleeps) and the
+ * SQL a removed member's operation runs, grant cleanup on removal (`revoke` and `retain`) and
+ * against a re-add, tenant isolation, restart-stable values, and construction refusals (those
+ * that need no database run without one).
  *
  * Every world owns one fresh schema (`pgSetup`), its teardown registered the moment it is
  * acquired, so the file passes under `--randomize`.
@@ -12,12 +14,9 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { SharingHttpError } from "@rolebook/client";
 import { createResponseHeaders } from "@rolebook/server/core";
 import {
-	createDelegatedAttemptSealer,
 	createDelegationFactRegistry,
 	createDelegationGrantModel,
 	createHmacInvitationTokens,
-	generateListingCursorKey,
-	type RestoreEpochAuthority,
 } from "@rolebook/sharing";
 import { createPgExecutor } from "@rolebook/sharing-postgres";
 import { organization } from "better-auth/plugins";
@@ -53,36 +52,9 @@ import { POSTGRES_URL, type PgSetup, pgSetup } from "./pg.js";
 
 const TIMEOUT = 120_000;
 const AUDIENCE = "rolebook-tests";
-const ENVIRONMENT = "env-1";
-const EPOCH = "epoch-1";
-const ALL = [
-	"check",
-	"issueRoot",
-	"issueChild",
-	"narrow",
-	"revoke",
-	"listGrants",
-	"resolveOutcome",
-] as const;
-const ATTEMPT_KEY = generateListingCursorKey();
+const ALL = ["check", "issueRoot", "issueChild", "narrow", "revoke", "listGrants"] as const;
 
 afterEach(cleanupAll);
-
-/** A restore-epoch source whose lease names `epoch`. */
-function source(epoch = EPOCH): RestoreEpochAuthority {
-	return {
-		async admitLease({ authority }) {
-			return {
-				authority,
-				epochSequence: "1",
-				generation: "1",
-				restoreEpoch: epoch,
-				observedAtMs: 0,
-				expiresAtMs: 253402300799999,
-			};
-		},
-	};
-}
 
 const model = createDelegationGrantModel({
 	delegableOperations: [
@@ -115,9 +87,6 @@ function delegatedOptions(
 		model,
 		registry,
 		receivingAudience: AUDIENCE,
-		environmentId: ENVIRONMENT,
-		authorityEpoch: EPOCH,
-		attempts: { key: ATTEMPT_KEY, application: "tests", authoritySet: "sharing", source: source() },
 		resolveAnchor,
 		...overrides,
 	};
@@ -202,8 +171,8 @@ type World = Awaited<ReturnType<typeof world>>;
 
 const grants = (setup: PgSetup) =>
 	`"${setup.schema}"."${setup.prefix}_rolebook_delegation_grant_v1"`;
-const outcomes = (setup: PgSetup) =>
-	`"${setup.schema}"."${setup.prefix}_rolebook_delegated_outcome_v1"`;
+const audits = (setup: PgSetup) =>
+	`"${setup.schema}"."${setup.prefix}_rolebook_delegation_audit_v1"`;
 
 function bounds(
 	target: {
@@ -251,46 +220,6 @@ function checkBody(w: World, grantId: string, represented: Ref, audience = AUDIE
 		resource: w.p1.ref,
 		permission: "project:read",
 	};
-}
-
-/** A sealed attempt handle for `actor` acting for `represented`, and its intent. */
-async function attempt(
-	w: World,
-	actor: Ref,
-	represented: Ref,
-	options: { readonly key?: string; readonly epoch?: string } = {},
-) {
-	const sealer = createDelegatedAttemptSealer({
-		key: options.key ?? ATTEMPT_KEY,
-		source: source(options.epoch),
-		now: Date.now,
-		authority: {
-			application: "tests",
-			environment: ENVIRONMENT,
-			tenant: w.acme.id,
-			authoritySet: "sharing",
-		},
-	});
-	const intent = {
-		resource: w.p1.ref,
-		action: "update",
-		incarnationId: w.p1.incarnationId,
-		idempotencyKey: crypto.randomUUID(),
-		postVersion: "2",
-		payload: { title: "after" },
-	};
-	const token = await sealer.issue(
-		{
-			tenantId: w.acme.id,
-			actor,
-			representedSubject: represented,
-			idempotencyKey: intent.idempotencyKey,
-			profile: "protected.update",
-		},
-		intent,
-	);
-	if (!token) throw new Error("Expected a sealed attempt");
-	return { attemptHandle: token as string, intent };
 }
 
 async function count(setup: PgSetup, table: string, where = "TRUE", values: unknown[] = []) {
@@ -422,10 +351,11 @@ function clientFor(w: World, agent: Agent, actor: Ref, onUnauthenticated = () =>
 }
 
 const SPOOFED = { tenantId: "other", actor: { type: "user", id: "x" } };
+const REFUSED = { ok: false, code: "REFUSED" };
 
 describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL: delegated operations", () => {
 	test(
-		"all seven operations through the plugin routes",
+		"the six operations through the plugin routes; resolveOutcome is UNKNOWN_OPERATION",
 		async () => {
 			const w = await world();
 			const { alice, bob, carol } = w.agents;
@@ -491,31 +421,17 @@ describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL: delegated operations", 
 					child.body.grantId,
 				]),
 			).toBe(1);
-			const sealed = await attempt(w, w.users.bob, w.users.alice);
-			expect(
-				(
-					await bob.sharing("sharing.delegated.resolveOutcome", {
-						...sealed,
-						intent: { ...sealed.intent, postVersion: "other" },
-					})
-				).body,
-			).toEqual({ status: "conflict" });
-			expect((await bob.sharing("sharing.delegated.resolveOutcome", sealed)).body).toEqual({
-				status: "void",
+			// Not served through the plugin: the core's 404, after admission.
+			const outcome = await bob.sharing("sharing.delegated.resolveOutcome", {
+				attemptHandle: "handle",
+				intent: {},
 			});
-			expect((await bob.sharing("sharing.delegated.resolveOutcome", sealed)).body).toEqual({
-				status: "void",
-			});
-			// The kit's own writer recovers the same attempt in process.
-			expect(
-				await w.setup.kit.delegated
-					?.forScope({ tenantId: w.acme.id, actor: w.users.bob })
-					.resolveOutcomeForIntent(sealed.attemptHandle as never, sealed.intent),
-			).toEqual({ status: "void" });
+			expect(outcome.status).toBe(404);
+			expect(outcome.body.error.code).toBe("UNKNOWN_OPERATION");
 			// Only the issuer or the represented subject may revoke.
-			expect(
-				(await carol.sharing("sharing.delegated.revoke", { grantId: rootId })).body,
-			).toMatchObject({ ok: false });
+			expect((await carol.sharing("sharing.delegated.revoke", { grantId: rootId })).body).toEqual(
+				REFUSED,
+			);
 			expect((await alice.sharing("sharing.delegated.revoke", { grantId: rootId })).body).toEqual({
 				ok: true,
 				code: "APPLIED",
@@ -529,19 +445,9 @@ describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL: delegated operations", 
 	);
 
 	test(
-		"all seven operations through the client wrapper: 401 handling, 404 as the client's error",
+		"the client wrapper: 401 handling, and 404 UNKNOWN_OPERATION for an operation not served",
 		async () => {
-			const w = await world({
-				operations: [
-					"check",
-					"issueRoot",
-					"issueChild",
-					"narrow",
-					"revoke",
-					"listGrants",
-					"resolveOutcome",
-				],
-			});
+			const w = await world();
 			const unauthenticated: string[] = [];
 			const alice = clientFor(w, w.agents.alice, w.users.alice, () =>
 				unauthenticated.push("alice"),
@@ -577,8 +483,15 @@ describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL: delegated operations", 
 					maxOnwardHops: 0,
 				}),
 			).toEqual({ ok: true, code: "APPLIED", grantId: root.grantId });
-			const sealed = await attempt(w, w.users.bob, w.users.alice);
-			expect(await bob.delegated.resolveOutcome(sealed)).toEqual({ status: "void" });
+			const outcome = await bob.delegated
+				.resolveOutcome({ attemptHandle: "handle", intent: {} })
+				.then(
+					() => undefined,
+					(caught: unknown) => caught,
+				);
+			expect(outcome).toBeInstanceOf(SharingHttpError);
+			expect((outcome as SharingHttpError).status).toBe(404);
+			expect((outcome as SharingHttpError).code).toBe("UNKNOWN_OPERATION");
 			expect(await alice.delegated.revoke({ grantId: root.grantId })).toEqual({
 				ok: true,
 				code: "APPLIED",
@@ -589,7 +502,7 @@ describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL: delegated operations", 
 			for (const call of [
 				() => bob.delegated.check(checkBody(w, root.grantId, w.users.alice) as never),
 				() => bob.delegated.listGrants({ role: "issuer", limit: 1 }),
-				() => bob.delegated.resolveOutcome(sealed),
+				() => bob.delegated.resolveOutcome({ attemptHandle: "handle", intent: {} }),
 			]) {
 				const error = await call().then(
 					() => undefined,
@@ -599,7 +512,8 @@ describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL: delegated operations", 
 				expect((error as SharingHttpError).status).toBe(401);
 			}
 			expect(unauthenticated).toEqual(["bob", "bob", "bob"]);
-			// A server without the route: the client's ordinary error, never a retry elsewhere.
+			// An operation the server leaves out: the client's ordinary error with the server's code,
+			// never a retry elsewhere.
 			const narrow = await world({ operations: ["check"] });
 			const limited = clientFor(narrow, narrow.agents.alice, narrow.users.alice);
 			const missing = await limited.delegated
@@ -616,6 +530,7 @@ describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL: delegated operations", 
 				);
 			expect(missing).toBeInstanceOf(SharingHttpError);
 			expect((missing as SharingHttpError).status).toBe(404);
+			expect((missing as SharingHttpError).code).toBe("UNKNOWN_OPERATION");
 		},
 		TIMEOUT,
 	);
@@ -637,7 +552,6 @@ describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL: delegated operations", 
 				],
 				["sharing.delegated.listGrants", { role: "issuer", limit: 1, receivingAudience: "x" }],
 				["sharing.delegated.revoke", { grantId: root, onBehalfOf: w.users.alice }],
-				["sharing.delegated.resolveOutcome", { attemptHandle: "x", intent: {}, tenantId: "t" }],
 			] as const) {
 				const answer = await w.agents.bob.sharing(operation, body);
 				expect(answer.status).toBe(400);
@@ -705,20 +619,22 @@ describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL: delegated operations", 
 	);
 
 	test(
-		"the allowlist: only the listed operations are routed and dispatched",
+		"the allowlist: only the listed operations are dispatched; the rest are UNKNOWN_OPERATION",
 		async () => {
 			const w = await world({ operations: ["check", "listGrants"] });
 			expect(w.setup.kit.delegated?.operations).toEqual(["check", "listGrants"]);
 			for (const operation of ["issueRoot", "issueChild", "narrow", "revoke", "resolveOutcome"]) {
-				const response = await w.agents.alice.request(
-					`/rolebook/v1/sharing.delegated.${operation}`,
-					{
-						method: "POST",
-						body: {},
-					},
-				);
+				// Routed and admitted, then the standard error body, as a server without dispatch.
+				const response = await w.agents.alice.sharing(`sharing.delegated.${operation}`, {});
 				expect(response.status).toBe(404);
-				expect(await response.text()).toBe("");
+				expect(response.body).toEqual({
+					error: { code: "UNKNOWN_OPERATION", message: expect.any(String) },
+				});
+				const anonymous = await new Agent(w.auth.handler).sharing(
+					`sharing.delegated.${operation}`,
+					{},
+				);
+				expect(anonymous.status).toBe(401);
 				// The kit's core answers an operation left out exactly as a core without dispatch.
 				const core = await w.setup.kit.core.run({
 					operation: `sharing.delegated.${operation}` as never,
@@ -784,7 +700,7 @@ describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL: delegated operations", 
 			}
 			expect(
 				(await w.agents.alice.sharing("sharing.delegated.revoke", { grantId: root })).body,
-			).toMatchObject({ ok: false });
+			).toEqual(REFUSED);
 			expect(await count(w.setup, grants(w.setup), "id = $1 AND revoked_at IS NULL", [root])).toBe(
 				1,
 			);
@@ -812,7 +728,6 @@ interface RaceCase {
 }
 
 const owner = (w: World) => `"${w.setup.prefix}_rolebook_owner"`;
-const REFUSED = { ok: false, code: "REFUSED" };
 
 const RACES: Readonly<Record<(typeof ALL)[number], RaceCase>> = {
 	check: {
@@ -915,28 +830,6 @@ const RACES: Readonly<Record<(typeof ALL)[number], RaceCase>> = {
 		applied: async (_w, p, body) =>
 			expect(body).toMatchObject({ ok: true, grants: [{ id: p.root }] }),
 	},
-	resolveOutcome: {
-		actor: (w) => w.users.bob,
-		lock: (w) => outcomes(w.setup),
-		prepare: async (w) => {
-			const sealed = await attempt(w, w.users.bob, w.users.alice);
-			return { handle: sealed.attemptHandle, intent: JSON.stringify(sealed.intent) };
-		},
-		run: (w, p) =>
-			w.agents.bob.sharing("sharing.delegated.resolveOutcome", {
-				attemptHandle: p.handle,
-				intent: JSON.parse(p.intent as string),
-			}),
-		refused: async (w, _p, body) => {
-			// No receipt, no new void: neither journal was read or written.
-			expect(body).toEqual({ status: "unknown" });
-			expect(await count(w.setup, outcomes(w.setup))).toBe(0);
-		},
-		applied: async (w, _p, body) => {
-			expect(body).toEqual({ status: "void" });
-			expect(await count(w.setup, outcomes(w.setup))).toBe(1);
-		},
-	},
 };
 
 describe.skipIf(POSTGRES_URL === undefined)(
@@ -996,25 +889,30 @@ describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL: grants after member rem
 			const { alice, bob, carol } = w.agents;
 			// R1 alice→bob (Bob the delegate), C1 bob→carol (Bob the issuer), R5 bob→carol on Bob's
 			// project (Bob issuer and represented subject), C5 carol→dave under R5 (Bob only the
-			// represented subject), R3 alice→carol (Bob nowhere).
+			// represented subject), R3 alice→carol (Bob nowhere), C3 carol→bob under R3 (Bob the
+			// delegate of a child).
 			const r1 = await issueRoot(w, alice, w.users.bob);
 			const c1 = await issueChild(w, bob, r1, w.users.carol);
 			const p2 = await w.project("p2", w.users.bob);
 			const r5 = await issueRoot(w, bob, w.users.carol, { target: p2 });
 			const c5 = await issueChild(w, carol, r5, w.users.dave, p2);
-			const r3 = await issueRoot(w, alice, w.users.carol);
-			const audits = await count(
-				w.setup,
-				`"${w.setup.schema}"."${w.setup.prefix}_rolebook_delegation_audit_v1"`,
-			);
+			const r3 = await issueRoot(w, alice, w.users.carol, { hops: 1 });
+			const c3 = await issueChild(w, carol, r3, w.users.bob);
 			await removeThroughBetterAuth(w, "bob@example.com");
-			expect(await live(w, [r1, c1, r5, c5, r3])).toEqual([r3]);
-			expect(
-				await count(
-					w.setup,
-					`"${w.setup.schema}"."${w.setup.prefix}_rolebook_delegation_audit_v1"`,
-				),
-			).toBeGreaterThan(audits);
+			expect(await live(w, [r1, c1, r5, c5, r3, c3])).toEqual([r3]);
+			// The audit: one grant.revoked per grant the cleanup revoked itself, the shallowest live
+			// grant first, attributed to that grant's issuer (Carol for C3, though Alice removed Bob).
+			// C1 and C5 went with their roots' subtrees and have no event of their own.
+			const { rows: revokedEvents } = await w.setup.admin.query(
+				`SELECT grant_id, actor_id FROM ${audits(w.setup)} WHERE kind = 'grant.revoked' ORDER BY grant_id`,
+			);
+			expect(revokedEvents).toEqual(
+				[
+					{ grant_id: r1, actor_id: w.users.alice.id },
+					{ grant_id: r5, actor_id: w.users.bob.id },
+					{ grant_id: c3, actor_id: w.users.carol.id },
+				].sort((a, b) => (a.grant_id < b.grant_id ? -1 : 1)),
+			);
 			// Better Auth 1.7 clears activeOrganizationId only on the remover's own session: Bob's
 			// sessions still name Acme. The fence, not the session, refuses him.
 			const { rows } = await w.setup.admin.query(
@@ -1098,6 +996,240 @@ describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL: grants after member rem
 	);
 });
 
+/** Bob's member row, to restore it as a re-add would. */
+async function memberRow(w: World, user: Ref): Promise<unknown> {
+	const { rows } = await w.setup.admin.query(
+		`SELECT row_to_json(m) AS row FROM "${w.setup.schema}"."member" m WHERE "organizationId" = $1 AND "userId" = $2`,
+		[w.acme.id, user.id],
+	);
+	return rows[0].row;
+}
+
+const READD = 'INSERT INTO "member" SELECT * FROM json_populate_record(NULL::"member", $1)';
+
+describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL: grant cleanup races a re-add", () => {
+	test(
+		"cleanup first: it holds SHARE on member, the re-add waits, and the grants stay revoked",
+		async () => {
+			const w = await world();
+			const r1 = await issueRoot(w, w.agents.alice, w.users.bob);
+			const row = await memberRow(w, w.users.bob);
+			await w.setup.admin.query(
+				`DELETE FROM "${w.setup.schema}"."member" WHERE "organizationId" = $1 AND "userId" = $2`,
+				[w.acme.id, w.users.bob.id],
+			);
+			const [locker, readder, watcher] = [
+				await connect(w.setup),
+				await connect(w.setup),
+				await connect(w.setup),
+			];
+			// Hold the cleanup after it took its lock: it reads the grant table only after LOCK TABLE.
+			await locker.query("BEGIN");
+			await locker.query(`LOCK TABLE ${grants(w.setup)} IN ACCESS EXCLUSIVE MODE`);
+			const cleanup = removeMemberAccess(w.setup.kit, {
+				organizationId: w.acme.id,
+				userId: w.users.bob.id,
+			});
+			const held = await blockedBy(watcher, locker.pid, "_rolebook_delegation_grant_v1");
+			// The re-add waits for the cleanup's backend, not for the locker.
+			const readding = readder.query(READD, [row]);
+			const waiting = await blockedBy(watcher, held.pid, "json_populate_record");
+			expect(waiting.pid).toBe(readder.pid);
+			await locker.query("COMMIT");
+			expect(await cleanup).toEqual({
+				revoked: 0,
+				owned: 0,
+				refused: {},
+				delegationGrantsRevoked: 1,
+			});
+			expect((await readding).rowCount).toBe(1);
+			// Bob is a member again; the grant he had stays revoked.
+			expect(await live(w, [r1])).toEqual([]);
+			expect(
+				(await w.agents.bob.sharing("sharing.delegated.check", checkBody(w, r1, w.users.alice)))
+					.body,
+			).toEqual({ code: "REFUSED" });
+			expect(w.reported).toEqual([]);
+		},
+		TIMEOUT,
+	);
+
+	test(
+		"re-add first: the cleanup waits for it, then finds a member and revokes nothing",
+		async () => {
+			const w = await world();
+			const r1 = await issueRoot(w, w.agents.alice, w.users.bob);
+			const row = await memberRow(w, w.users.bob);
+			await w.setup.admin.query(
+				`DELETE FROM "${w.setup.schema}"."member" WHERE "organizationId" = $1 AND "userId" = $2`,
+				[w.acme.id, w.users.bob.id],
+			);
+			const [readder, watcher] = [await connect(w.setup), await connect(w.setup)];
+			await readder.query("BEGIN");
+			expect((await readder.query(READD, [row])).rowCount).toBe(1);
+			const cleanup = removeMemberAccess(w.setup.kit, {
+				organizationId: w.acme.id,
+				userId: w.users.bob.id,
+			});
+			// The cleanup's first statement, LOCK TABLE ... IN SHARE MODE, waits for the re-add.
+			await blockedBy(watcher, readder.pid, "IN SHARE MODE");
+			await readder.query("COMMIT");
+			expect(await cleanup).toEqual({
+				revoked: 0,
+				owned: 0,
+				refused: { MEMBER_ACTIVE: 1 },
+				delegationGrantsRevoked: 0,
+			});
+			expect(await live(w, [r1])).toEqual([r1]);
+			expect(
+				(await w.agents.bob.sharing("sharing.delegated.check", checkBody(w, r1, w.users.alice)))
+					.body.code,
+			).toBe("ALLOWED");
+		},
+		TIMEOUT,
+	);
+});
+
+/** The relations of the grant store: a removed member's operation must name none of them. */
+function delegationRelations(setup: PgSetup): RegExp {
+	return new RegExp(
+		`${setup.prefix}_rolebook_(delegation_grant|delegated_outcome|delegation_audit|delegation_write_idempotency|decision_event)_v1`,
+	);
+}
+
+/**
+ * Every SQL text any `pg` client of this process sends while `run` runs. Parameters are not
+ * recorded: a relation can only be read by naming it in the statement text.
+ */
+async function recordSql<T>(
+	run: () => Promise<T>,
+): Promise<{ readonly result: T; readonly statements: readonly string[] }> {
+	const original = pg.Client.prototype.query;
+	const statements: string[] = [];
+	pg.Client.prototype.query = function (this: pg.Client, ...args: unknown[]) {
+		const first = args[0] as string | { readonly text?: unknown } | undefined;
+		statements.push(typeof first === "string" ? first : String(first?.text ?? ""));
+		return (original as (...rest: unknown[]) => unknown).apply(this, args);
+	} as typeof original;
+	try {
+		return { result: await run(), statements };
+	} finally {
+		pg.Client.prototype.query = original;
+	}
+}
+
+describe.skipIf(POSTGRES_URL === undefined)(
+	"PostgreSQL: a removed member's operation reads no grant row",
+	() => {
+		test(
+			"each of the six operations, a keyed replay of each issue, and a continued listing",
+			async () => {
+				const w = await world();
+				const { alice, bob } = w.agents;
+				const rootRequest = {
+					delegate: w.users.bob,
+					audience: AUDIENCE,
+					bounds: bounds(w.p1),
+					maxOnwardHops: 1,
+					idempotencyKey: crypto.randomUUID(),
+				};
+				const root = await alice.sharing("sharing.delegated.issueRoot", rootRequest);
+				const rootId = root.body.grantId as string;
+				const childRequest = {
+					parentGrantId: rootId,
+					delegate: w.users.carol,
+					bounds: bounds(w.p1, { expiresAt: Date.now() + 1_800_000 }),
+					idempotencyKey: crypto.randomUUID(),
+				};
+				expect(
+					(await bob.sharing("sharing.delegated.issueChild", childRequest)).body,
+				).toMatchObject({ ok: true, code: "APPLIED" });
+				await issueRoot(w, alice, w.users.carol);
+				const first = await alice.sharing("sharing.delegated.listGrants", {
+					role: "issuer",
+					limit: 1,
+				});
+				expect(typeof first.body.nextCursor).toBe("string");
+				// A member sees its statements touch the grant store: the recorder works.
+				const member = await recordSql(() =>
+					bob.sharing("sharing.delegated.check", checkBody(w, rootId, w.users.alice)),
+				);
+				expect(member.result.body.code).toBe("ALLOWED");
+				expect(member.statements.some((sql) => delegationRelations(w.setup).test(sql))).toBe(true);
+				// Alice and Bob lose their member rows; their sessions still name Acme.
+				await w.setup.admin.query(
+					`DELETE FROM "${w.setup.schema}"."member" WHERE "organizationId" = $1 AND "userId" = ANY($2::text[])`,
+					[w.acme.id, [w.users.alice.id, w.users.bob.id]],
+				);
+				const cases: readonly [string, Agent, string, Record<string, unknown>, unknown][] = [
+					[
+						"check",
+						bob,
+						"sharing.delegated.check",
+						checkBody(w, rootId, w.users.alice),
+						{ code: "REFUSED" },
+					],
+					[
+						"issueRoot",
+						alice,
+						"sharing.delegated.issueRoot",
+						{ ...rootRequest, idempotencyKey: crypto.randomUUID() },
+						REFUSED,
+					],
+					["issueRoot replay", alice, "sharing.delegated.issueRoot", rootRequest, REFUSED],
+					[
+						"issueChild",
+						bob,
+						"sharing.delegated.issueChild",
+						{ ...childRequest, idempotencyKey: crypto.randomUUID() },
+						REFUSED,
+					],
+					["issueChild replay", bob, "sharing.delegated.issueChild", childRequest, REFUSED],
+					[
+						"narrow",
+						alice,
+						"sharing.delegated.narrow",
+						{ grantId: rootId, expectedRevision: 1, maxOnwardHops: 0 },
+						REFUSED,
+					],
+					["revoke", alice, "sharing.delegated.revoke", { grantId: rootId }, REFUSED],
+					[
+						"listGrants",
+						alice,
+						"sharing.delegated.listGrants",
+						{ role: "issuer", limit: 1 },
+						REFUSED,
+					],
+					[
+						"listGrants with a cursor",
+						alice,
+						"sharing.delegated.listGrants",
+						{ role: "issuer", limit: 1, cursor: first.body.nextCursor },
+						REFUSED,
+					],
+				];
+				for (const [name, agent, operation, body, expected] of cases) {
+					const { result, statements } = await recordSql(() => agent.sharing(operation, body));
+					expect({ name, status: result.status, body: result.body }).toEqual({
+						name,
+						status: 200,
+						body: expected,
+					});
+					expect({
+						name,
+						touched: statements.filter((sql) => delegationRelations(w.setup).test(sql)),
+					}).toEqual({ name, touched: [] });
+					// The fence ran: the member table was read in the operation.
+					expect(statements.some((sql) => sql.includes('"member"'))).toBe(true);
+				}
+				expect(await live(w, [rootId])).toEqual([rootId]);
+				expect(w.reported).toEqual([]);
+			},
+			TIMEOUT,
+		);
+	},
+);
+
 /** Another kit and Better Auth instance over the same schema: a restart, or another instance. */
 async function restart(
 	w: World,
@@ -1126,9 +1258,9 @@ async function restart(
 	return { kit, as };
 }
 
-describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL: restart-stable sealing values", () => {
+describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL: restart-stable values", () => {
 	test(
-		"a restart with the same values recovers attempts and opens cursors; another key, epoch or audience does not",
+		"a restart with the same audience and cursor key honors grants and opens cursors; another audience does not",
 		async () => {
 			const w = await world();
 			const r1 = await issueRoot(w, w.agents.alice, w.users.bob);
@@ -1138,14 +1270,7 @@ describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL: restart-stable sealing 
 				limit: 1,
 			});
 			expect(typeof first.body.nextCursor).toBe("string");
-			const sealed = await attempt(w, w.users.bob, w.users.alice);
-			expect((await w.agents.bob.sharing("sharing.delegated.resolveOutcome", sealed)).body).toEqual(
-				{ status: "void" },
-			);
 			const same = await restart(w);
-			expect(
-				(await same.as(w.agents.bob).sharing("sharing.delegated.resolveOutcome", sealed)).body,
-			).toEqual({ status: "void" });
 			const next = await same.as(w.agents.alice).sharing("sharing.delegated.listGrants", {
 				role: "issuer",
 				limit: 1,
@@ -1160,36 +1285,6 @@ describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL: restart-stable sealing 
 						.sharing("sharing.delegated.check", checkBody(w, r1, w.users.alice))
 				).body.code,
 			).toBe("ALLOWED");
-			// Another attempt key: the handle does not open.
-			const rekeyed = await restart(w, {
-				attempts: {
-					key: generateListingCursorKey(),
-					application: "tests",
-					authoritySet: "sharing",
-					source: source(),
-				},
-			});
-			expect(
-				(await rekeyed.as(w.agents.bob).sharing("sharing.delegated.resolveOutcome", sealed)).body,
-			).toEqual({ status: "unavailable" });
-			// Another authority epoch: the handle of the old epoch is unavailable.
-			const epoch = await restart(w, {
-				authorityEpoch: "epoch-2",
-				attempts: {
-					key: ATTEMPT_KEY,
-					application: "tests",
-					authoritySet: "sharing",
-					source: source("epoch-2"),
-				},
-			});
-			expect(
-				(await epoch.as(w.agents.bob).sharing("sharing.delegated.resolveOutcome", sealed)).body,
-			).toEqual({ status: "unavailable" });
-			// A lease of another epoch than the configured one: unavailable as well.
-			const lagging = await attempt(w, w.users.bob, w.users.alice, { epoch: "epoch-0" });
-			expect(
-				(await w.agents.bob.sharing("sharing.delegated.resolveOutcome", lagging)).body,
-			).toEqual({ status: "unavailable" });
 			// Another receiving audience: the grant is not honored, and not listed.
 			const elsewhere = await restart(w, { receivingAudience: "another-audience" });
 			expect(
@@ -1218,23 +1313,13 @@ describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL: restart-stable sealing 
 	);
 
 	test(
-		"the plan, readiness and rollback cover the delegated tables; the writer waits for apply()",
+		"the plan, readiness and rollback cover the delegated tables, and no protected-write journal",
 		async () => {
 			const setup = await acquire({
 				checked: true,
 				policyStore: { qualified: true },
 				kit: { delegated: delegatedOptions() },
 			});
-			const pending = await Promise.resolve()
-				.then(() =>
-					setup.kit.delegated?.forScope({ tenantId: "t", actor: { type: "user", id: "u" } }),
-				)
-				.then(
-					() => undefined,
-					(error: unknown) => error,
-				);
-			expect(pending).toBeInstanceOf(RolebookConfigurationError);
-			expect((pending as RolebookConfigurationError).code).toBe("MIGRATIONS_PENDING");
 			const models = Object.values(setup.kit.schema).map((model) => model.modelName);
 			for (const suffix of [
 				"_rolebook_delegation_grant_v1",
@@ -1242,23 +1327,27 @@ describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL: restart-stable sealing 
 				"_rolebook_delegation_audit_v1",
 				"_rolebook_delegation_write_idempotency_v1",
 				"_rolebook_decision_event_v1",
-				"_rolebook_protected_receipt_v1",
-				"_rolebook_protected_outbox_v1",
-				"_rolebook_protected_dead_v1",
-				"_rolebook_protected_actions_v1",
 			])
 				expect(models).toContain(`${setup.prefix}${suffix}`);
+			expect(models.some((name) => name.includes("_protected_"))).toBe(false);
+			expect(setup.kit.migrations.steps.some((step) => /protected/.test(step.name))).toBe(false);
 			await setup.migrate();
 			expect(await setup.kit.ready()).toBe(true);
 			const kept = setup.kit.migrations.rollback().map((step) => step.name);
 			const all = setup.kit.migrations.rollback({ dropAudit: true }).map((step) => step.name);
-			expect(kept).toContain(`${setup.prefix}_rolebook_delegation_grant_v1:drop`);
+			expect(kept.slice(0, 3)).toEqual([
+				`${setup.prefix}_rolebook_delegation_grant_v1:drop`,
+				`${setup.prefix}_rolebook_delegated_outcome_v1:drop`,
+				`${setup.prefix}_rolebook_delegation_write_idempotency_v1:drop`,
+			]);
 			expect(kept).not.toContain(`${setup.prefix}_rolebook_delegation_audit_v1:drop`);
-			expect(kept).not.toContain(`${setup.prefix}_rolebook_protected_receipt_v1:drop`);
-			expect(all).toContain(`${setup.prefix}_rolebook_delegation_audit_v1:drop`);
-			expect(all).toContain(`${setup.prefix}_rolebook_protected_actions_v1:drop`);
+			expect(all.slice(0, 5)).toEqual([
+				...kept.slice(0, 3),
+				`${setup.prefix}_rolebook_delegation_audit_v1:drop`,
+				`${setup.prefix}_rolebook_decision_event_v1:drop`,
+			]);
 			// The delegated steps run first and leave no delegated relation behind.
-			for (const step of setup.kit.migrations.rollback({ dropAudit: true }).slice(0, 9))
+			for (const step of setup.kit.migrations.rollback({ dropAudit: true }).slice(0, 5))
 				await setup.pool.query(step.sql);
 			expect(await setup.kit.ready()).toBe(false);
 			const { rows } = await setup.admin.query(
@@ -1271,26 +1360,37 @@ describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL: restart-stable sealing 
 	);
 });
 
-/** Kit options over the world-less pool of a fresh schema, for construction refusals. */
+/** A pool that is never connected: construction refusals happen before any I/O. */
+function unconnectedPool(): pg.Pool {
+	const pool = new pg.Pool({ connectionString: "postgres://rolebook@127.0.0.1:9/unreachable" });
+	onCleanup(() => pool.end());
+	return pool;
+}
+
+/** The refusal `createBetterAuthSharing()` answers, over a pool it must never connect. */
 async function refusal(
-	given: Partial<BetterAuthDelegatedOptions<typeof resources>> | null,
+	given: Partial<BetterAuthDelegatedOptions<typeof resources>> | Record<string, unknown> | null,
 	storage: Record<string, unknown> = {},
 	extra: Record<string, unknown> = {},
 ): Promise<string> {
-	const setup = await acquire({});
+	const pool = unconnectedPool();
+	let connected = false;
+	pool.on("connect", () => {
+		connected = true;
+	});
 	const error = await createBetterAuthSharing({
 		storage: {
 			dialect: "postgres",
-			pool: setup.pool,
-			executor: createPgExecutor(setup.pool),
-			policyStore: { tablePrefix: `${setup.prefix}_pol`, schema: setup.schema },
+			pool,
+			executor: createPgExecutor(pool),
+			policyStore: { tablePrefix: "rb_pol", schema: "app" },
 			...storage,
 		} as never,
 		definition: { policy, resources },
-		descriptors: { project: postgresDescriptor(setup.schema, setup.prefix) },
+		descriptors: { project: postgresDescriptor("app", "rb") },
 		invitationTokens: createHmacInvitationTokens(INVITATION_KEY),
 		listingCursorKey: LISTING_KEY,
-		delegated: (given === null ? null : delegatedOptions(given)) as never,
+		delegated: (given === null ? null : { ...delegatedOptions(), ...given }) as never,
 		...extra,
 	}).then(
 		() => undefined,
@@ -1298,109 +1398,90 @@ async function refusal(
 	);
 	expect(error).toBeInstanceOf(RolebookConfigurationError);
 	expect((error as RolebookConfigurationError).code).toBe("INVALID_OPTIONS");
+	expect(connected).toBe(false);
 	return (error as Error).message;
 }
 
+describe("delegated construction refusals (no database)", () => {
+	test("allowlist names, keys, schema, anchors and teams are INVALID_OPTIONS", async () => {
+		expect(await refusal({ operations: ["check", "bogus" as never] })).toContain(
+			"unknown operation",
+		);
+		expect(await refusal({ operations: ["check", "resolveOutcome" as never] })).toContain(
+			"resolveOutcome is not available through the Better Auth plugin yet",
+		);
+		expect(await refusal({ operations: ["check", "check"] })).toContain("twice");
+		expect(await refusal({ operations: [] })).toContain("at least one");
+		expect(await refusal(null)).toContain("must be an object");
+		for (const key of ["attempts", "environmentId", "authorityEpoch"])
+			expect(await refusal({ [key]: "x" })).toContain(`delegated.${key} is not an option`);
+		expect(await refusal({ resourceType: "workspace" as never })).toContain("resourceType");
+		expect(await refusal({ receivingAudience: undefined as never })).toContain("receivingAudience");
+		expect(await refusal({ receivingAudience: "a".repeat(129) })).toContain("receivingAudience");
+		expect(await refusal({ model: {} as never })).toContain("delegated is invalid");
+		expect(await refusal({ resolveAnchor: undefined as never })).toContain(
+			'ancestor type "workspace"',
+		);
+		expect(await refusal({ resolveAnchor: "x" as never })).toContain("resolveAnchor");
+		expect(await refusal({}, { policyStore: undefined })).toContain("policyStore.schema");
+		expect(await refusal({}, { policyStore: { tablePrefix: "rb_pol" } })).toContain(
+			"policyStore.schema",
+		);
+		expect(await refusal({}, {}, { teams: { enabled: true } })).toContain("teams");
+		expect(
+			await refusal(
+				{},
+				{},
+				{ descriptors: { project: { ...postgresDescriptor("app", "rb"), table: "project" } } },
+			),
+		).toContain("schema-qualified");
+		expect(
+			await refusal(
+				{},
+				{},
+				{
+					descriptors: {
+						project: { ...postgresDescriptor("app", "rb"), sharingTablePrefix: "p".repeat(40) },
+					},
+				},
+			),
+		).toContain("too long");
+	});
+
+	test("missing or foreign descriptors are INVALID_OPTIONS, not a TypeError", async () => {
+		expect(await refusal({}, {}, { descriptors: undefined })).toContain("descriptors");
+		expect(await refusal({}, {}, { descriptors: {} })).toContain("descriptors.project");
+	});
+
+	test("an executor that is not createPgExecutor(pool) is refused at construction, before any DDL", async () => {
+		const pool = unconnectedPool();
+		const checked = createPgExecutor(pool);
+		const wrapped = {
+			query: checked.query.bind(checked),
+			transaction: checked.transaction.bind(checked),
+		};
+
+		expect(await refusal({}, { executor: wrapped })).toContain("createPgExecutor(pool) returns");
+	});
+
+	test("SQLite is refused at construction: PostgreSQL-only for now", async () => {
+		const { database } = fileDatabase();
+		const sqlite = await createBetterAuthSharing(
+			sqliteKitOptions(database, { delegated: delegatedOptions() }),
+		).then(
+			() => undefined,
+			(caught: unknown) => caught,
+		);
+		expect(sqlite).toBeInstanceOf(RolebookConfigurationError);
+		expect((sqlite as RolebookConfigurationError).code).toBe("INVALID_OPTIONS");
+		expect((sqlite as Error).message).toContain("PostgreSQL-only for now");
+	});
+});
+
 describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL: delegated construction refusals", () => {
 	test(
-		"allowlist names, restart-stable values, schema, anchors and teams are INVALID_OPTIONS",
+		"Drizzle and Prisma are refused at construction: PostgreSQL-only for now",
 		async () => {
-			expect(await refusal({ operations: ["check", "bogus" as never] })).toContain(
-				"unknown operation",
-			);
-			expect(await refusal({ operations: ["check", "check"] })).toContain("twice");
-			expect(await refusal({ operations: [] })).toContain("at least one");
-			expect(await refusal(null)).toContain("must be an object");
-			expect(await refusal({ resourceType: "workspace" as never })).toContain("resourceType");
-			expect(await refusal({ environmentId: "" })).toContain("environmentId");
-			expect(await refusal({ authorityEpoch: "e".repeat(129) })).toContain("authorityEpoch");
-			expect(await refusal({ receivingAudience: undefined as never })).toContain(
-				"receivingAudience",
-			);
-			expect(
-				await refusal({
-					attempts: {
-						key: "short",
-						application: "tests",
-						authoritySet: "sharing",
-						source: source(),
-					},
-				}),
-			).toContain("sealing key");
-			expect(
-				await refusal({
-					attempts: {
-						key: ATTEMPT_KEY,
-						application: "tests",
-						authoritySet: "sharing",
-						source: {} as never,
-					},
-				}),
-			).toContain("RestoreEpochAuthority");
-			expect(
-				await refusal({
-					attempts: {
-						key: ATTEMPT_KEY,
-						application: "tests",
-						authoritySet: "sharing",
-						source: source(),
-						now: 1 as never,
-					},
-				}),
-			).toContain("now");
-			expect(await refusal({ model: {} as never })).toContain("delegated is invalid");
-			expect(await refusal({ resolveAnchor: undefined as never })).toContain(
-				'ancestor type "workspace"',
-			);
-			expect(await refusal({ resolveAnchor: "x" as never })).toContain("resolveAnchor");
-			expect(await refusal({}, { policyStore: undefined })).toContain("policyStore.schema");
-			expect(await refusal({}, { policyStore: { tablePrefix: "rb_pol" } })).toContain(
-				"policyStore.schema",
-			);
-			expect(await refusal({}, {}, { teams: { enabled: true } })).toContain("teams");
-			const flat = await acquire({});
-			expect(
-				await refusal(
-					{},
-					{},
-					{
-						descriptors: {
-							project: { ...postgresDescriptor(flat.schema, flat.prefix), table: "project" },
-						},
-					},
-				),
-			).toContain("schema-qualified");
-			expect(
-				await refusal(
-					{},
-					{},
-					{
-						descriptors: {
-							project: {
-								...postgresDescriptor(flat.schema, flat.prefix),
-								sharingTablePrefix: "p".repeat(40),
-							},
-						},
-					},
-				),
-			).toContain("too long");
-		},
-		TIMEOUT,
-	);
-
-	test(
-		"SQLite, Drizzle and Prisma are refused at construction: PostgreSQL-only for now",
-		async () => {
-			const { database } = fileDatabase();
-			const sqlite = await createBetterAuthSharing(
-				sqliteKitOptions(database, { delegated: delegatedOptions() }),
-			).then(
-				() => undefined,
-				(caught: unknown) => caught,
-			);
-			expect(sqlite).toBeInstanceOf(RolebookConfigurationError);
-			expect((sqlite as RolebookConfigurationError).code).toBe("INVALID_OPTIONS");
-			expect((sqlite as Error).message).toContain("PostgreSQL-only for now");
 			for (const arm of ["drizzle", "prisma"] as const) {
 				const error = await pgSetup({
 					arm,
@@ -1417,25 +1498,6 @@ describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL: delegated construction 
 				expect((error as RolebookConfigurationError).code).toBe("INVALID_OPTIONS");
 				expect((error as Error).message).toContain("PostgreSQL-only for now");
 			}
-		},
-		TIMEOUT,
-	);
-
-	test(
-		"an executor that is not createPgExecutor(pool) fails apply() with INVALID_OPTIONS and stays pending",
-		async () => {
-			const setup = await acquire({
-				policyStore: { qualified: true },
-				kit: { delegated: delegatedOptions() },
-			});
-			const error = await setup.migrate().then(
-				() => undefined,
-				(caught: unknown) => caught,
-			);
-			expect(error).toBeInstanceOf(RolebookConfigurationError);
-			expect((error as RolebookConfigurationError).code).toBe("INVALID_OPTIONS");
-			expect((error as Error).message).toContain("createPgExecutor(pool)");
-			expect(await setup.kit.ready()).toBe(false);
 		},
 		TIMEOUT,
 	);

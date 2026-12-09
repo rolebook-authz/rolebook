@@ -33,8 +33,10 @@ export interface MemberAccessRemoval {
 	readonly refused: Readonly<Record<string, number>>;
 	/**
 	 * Present only for a kit with delegated operations: the live delegation grants revoked because
-	 * the user was their represented subject, issuer or delegate in the organization. Each is
-	 * revoked as its issuer, with its subtree, and audited (`grant.revoked`).
+	 * the user was their represented subject, issuer or delegate in the organization, subtrees
+	 * included. The cleanup revokes the shallowest such grant as that grant's issuer, again until
+	 * none is left: each grant it revokes itself gets one `grant.revoked` audit event attributed to
+	 * its issuer (not to whoever removed the member); descendants revoked with a subtree get none.
 	 */
 	readonly delegationGrantsRevoked?: number;
 }
@@ -58,9 +60,11 @@ function sameRef(left: ResourceRef, right: ResourceRef): boolean {
  *
  * With delegated operations enabled, it first revokes every live delegation grant in the
  * organization whose represented subject, issuer or delegate is the user, in one transaction that
- * holds `SHARE` on Better Auth's member table and skips the cleanup (`MEMBER_ACTIVE`) when the user
- * is a member again. Until then the membership fence already refuses the user's delegated
- * operations; the cleanup keeps a later re-add from reviving the grants.
+ * holds `SHARE` on Better Auth's member table (a re-add waits for it) and skips the cleanup
+ * (`MEMBER_ACTIVE`) when the user is a member again. Each grant is revoked as its issuer, the
+ * shallowest first, so the audit names that issuer; descendants swept with a subtree get no event
+ * of their own. Until then the membership fence already refuses the user's delegated operations;
+ * the cleanup keeps a later re-add from reviving the grants.
  *
  * A failure on one resource or resource type (for example a transient storage error, or a
  * hierarchy-enrolled tenant where direct flat adapter enumeration throws

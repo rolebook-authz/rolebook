@@ -30,7 +30,6 @@ export {
 	type BetterAuthDelegatedKit,
 	type BetterAuthDelegatedOperation,
 	type BetterAuthDelegatedOptions,
-	type BetterAuthDelegatedWriter,
 	type BetterAuthSharingKit,
 	type BetterAuthSharingResource,
 	type BetterAuthSharingResources,

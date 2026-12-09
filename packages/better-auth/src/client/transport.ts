@@ -219,8 +219,9 @@ export function sharingClientFor(
 		return wrapped;
 	};
 	const wrapped = wrap(inner, METHODS);
-	// The delegated operations go only to this server's plugin routes: a server without them
-	// answers 404, surfaced as the client's ordinary error, never retried elsewhere.
+	// The delegated operations go only to this server's plugin routes. One the server does not serve
+	// answers 404: `UNKNOWN_OPERATION` from a kit with delegated operations, an empty 404 without
+	// them. Either is the client's ordinary error, never retried elsewhere.
 	const delegated: unknown = inner.delegated;
 	if (typeof delegated === "object" && delegated !== null)
 		wrapped.delegated = Object.freeze(wrap(delegated, DELEGATED_METHODS));
