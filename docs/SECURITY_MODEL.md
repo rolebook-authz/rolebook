@@ -482,24 +482,34 @@ once, and, when the kit is built and again on that same pool before migration DD
 assumes the shared database. A pool transaction and a `db` transaction each read the database name,
 OID, server start time (as epoch) and `pg_is_in_recovery()`, and each sees the other's
 transaction-scoped advisory lock on a random key held by the other's backend. A standby on either
-side is refused: advisory locks work on a hot standby, so the recovery check is the guard there. The
-proof's statements end at a deadline on the server, and it rolls back or destroys its own pool
-connection and waits for its `db` transaction to end before returning. The kit then checks, against
+side is refused: advisory locks work on a hot standby, so the recovery check is the guard there.
+Each proof transaction's first statement, before any lock, bounds it on the server: any later
+statement or lock wait longer than the time left until the proof's deadline is cancelled
+(`statement_timeout`, `lock_timeout`), and the session ends if the transaction idles for that time
+plus 4 seconds. Past the deadline the proof rolls back (or destroys) its own pool connection and
+waits up to 2 seconds for its `db` transaction to end, then refuses; a `db` transaction whose
+connection does not answer can stay open until the server's bounds end it, holding at most a
+transaction-scoped advisory lock on a random key. The kit then checks, against
 the live catalog, that the `user` and `member` tables the Drizzle schema names (with Drizzle's
-column casing) exist as tables with accepted base column types and an `id` unique on its own, that
+column casing, and without `customType` value mappers on the columns Rolebook reads) exist as
+tables with accepted base column types and an `id` unique on its own, that
 `db` resolves the same relations, and that the pool role can read them and take the fence's row
 locks and member removal's table lock (`IDENTITY_SCHEMA_MISMATCH`). No relation the Rolebook
 migrations create by name may share a name with a relation the Drizzle schema declares
 (`MODEL_NAME_COLLISION`); relations outside the Drizzle schema are not inspected at construction.
 The binding snapshots the schema's entries once for both Rolebook and Better Auth's adapter, and
-gives each Better Auth instance its own adapter. It refuses a Drizzle database with a query cache,
-which could answer Better Auth's session reads after a revocation, a transaction handle, and drivers
-without interactive transactions. `rolebook(kit)` accepts only the binding's own adapter object and
+gives each Better Auth instance its own adapter; the schema given to `drizzle()` must hold the same
+user and member tables under Better Auth's keys, since `experimental.joins` reads through
+`db.query`. It refuses a Drizzle database with a query cache, which could answer Better Auth's
+session reads after a revocation, a transaction handle, any driver other than node-postgres, and a
+node-postgres database over a single `pg.Client`, on which Drizzle runs every transaction on the one
+connection so that a concurrent request's write could be rolled back with another's transaction. `rolebook(kit)` accepts only the binding's own adapter object and
 Better Auth model names that match the binding's. These checks are point-in-time: the application
 must keep `db` and the pool pointed at the same primary for the life of the process, with fixed
 routing (no replica routing, no connection-string or pooler-target changes), keep the pool role's
 privileges, and keep Rolebook's tables out of its Drizzle migrations (`drizzle-kit push` would
-otherwise drop them). Drizzle over SQLite or MySQL, replica-routing handles, an application-built
+otherwise drop them; `tablesFilter: ["!*rolebook*"]` covers every Rolebook table except a policy
+store under a custom `tablePrefix`, which needs its own negated pattern). Drizzle over SQLite or MySQL, replica-routing handles, an application-built
 `drizzleAdapter()`, Prisma and other adapters are refused for Sharing (`ADAPTER_UNSUPPORTED`), as
 are Better Auth teams on the Drizzle binding (`INVALID_OPTIONS`).
 

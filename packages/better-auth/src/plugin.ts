@@ -383,7 +383,9 @@ function checkDrizzleModels(
 }
 
 /**
- * The Better Auth plugin. It accepts only a kit from `createBetterAuthSharing()`. Its `init` runs no
+ * The Better Auth plugin. It accepts only a kit from `createBetterAuthSharing()`,
+ * `createPostgresBetterAuthSharing()`, `createSqliteBetterAuthSharing()` or
+ * `createDrizzleBetterAuthSharing()`. Its `init` runs no
  * DDL and no I/O: it refuses a different database object, adapter-backed (ORM) databases other than
  * the kit's own Drizzle auth binding, stateless sessions, a missing organization plugin, Better Auth
  * model names that disagree with a Drizzle binding, and model-name collisions. Unless
@@ -397,7 +399,7 @@ export function rolebook<TKit extends AnyBetterAuthSharingKit>(
 	if (!isKit(kit))
 		throw new RolebookConfigurationError(
 			"FOREIGN_KIT",
-			"rolebook(kit) requires a kit from createBetterAuthSharing()",
+			"rolebook(kit) requires a kit from createBetterAuthSharing(), createPostgresBetterAuthSharing(), createSqliteBetterAuthSharing() or createDrizzleBetterAuthSharing()",
 		);
 	const memberRemoval = options?.memberRemoval ?? "revoke";
 	if (memberRemoval !== "revoke" && memberRemoval !== "retain")

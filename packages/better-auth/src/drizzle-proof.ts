@@ -130,13 +130,35 @@ function randomKey(): [number, number] {
 	return [(words[0] ?? 0) >>> 1, (words[1] ?? 0) >>> 1];
 }
 
-/** How long a rollback may take after the deadline before the connection is destroyed instead. */
+/**
+ * After the deadline: how long the pool transaction's rollback may take before its connection is
+ * destroyed instead, and how long the proof waits for a `db` transaction that has begun to end.
+ */
 const ROLLBACK_GRACE_MS = 2_000;
 
+/** Whether `promise` settles within `ms`. */
+async function settlesWithin(promise: Promise<unknown>, ms: number): Promise<boolean> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		return await Promise.race([
+			promise.then(
+				() => true,
+				() => true,
+			),
+			new Promise<boolean>((resolve) => {
+				timer = setTimeout(() => resolve(false), ms);
+			}),
+		]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
 /**
- * Bound a proof transaction on the server: every statement and lock wait ends by the deadline
- * (`ms` from now). Idling is bounded later, as a backstop for a client that stops responding; the
- * proof itself ends the transaction first.
+ * Bound a proof transaction on the server, from its first statement on: the server cancels any
+ * later statement or lock wait that runs longer than `ms` (the time left until the deadline when
+ * the transaction starts), and ends the session when the transaction sits idle for `ms` plus twice
+ * the grace, a backstop for a client that stops answering.
  */
 function boundSql(ms: number): string {
 	const bound = Math.max(1, Math.ceil(ms));
@@ -160,14 +182,18 @@ function boundSql(ms: number): string {
  *    transaction then sees that key held by exactly the `db` transaction's pid and fails to take it.
  *
  * A lock is visible to another session only inside the same database of the same server, so a
- * coincidental holder of a key elsewhere cannot satisfy step 3. Both transactions bound their own
- * server-side life to the deadline (`statement_timeout`, `lock_timeout`,
- * `idle_in_transaction_session_timeout`). The pool connection is committed and released on success
- * and destroyed on any failure. When the deadline passes, the pool connection is destroyed (its
- * transaction and lock end with it); if the `db` transaction had begun, the proof waits for it to
- * end (each of its further statements fails at once) before refusing, so it never returns while
- * either of its transactions holds a lock. Needs two connections at once: one from `pool`, one
- * through `db`.
+ * coincidental holder of a key elsewhere cannot satisfy step 3. Each transaction's first statement
+ * bounds it on the server (`boundSql`); locks are taken only after it. The pool connection is
+ * committed and released on success, and rolled back (or destroyed) on any failure.
+ *
+ * The proof settles at most `2 * ROLLBACK_GRACE_MS` after its deadline: it rolls back the pool
+ * transaction (destroying the connection when the rollback does not finish within the grace), then,
+ * if the `db` transaction has begun, waits up to the grace for it to end (each of its further
+ * statements fails at once). If it has not ended by then (its driver does not answer), the proof
+ * refuses anyway. That `db` transaction may then stay open on its Drizzle connection until the
+ * server's bounds end it or the driver gives up; it holds at most a transaction-scoped advisory lock
+ * on a random key, and nothing if its first statement never ran. Needs two connections at once: one
+ * from `pool`, one through `db`.
  */
 export async function proveSameDatabase(
 	pool: ProofPool,
@@ -284,9 +310,12 @@ export async function proveSameDatabase(
 			// first statement and roll back. A statement still running ends at the deadline on the
 			// server (`statement_timeout`).
 			await rollbackOrDestroy();
-			// A `db` transaction that has begun may hold its lock: wait until it has ended. Its
-			// statements fail at once now, and the server ends a running one at the deadline.
-			if (dbTransaction.state === "open") await running.catch(() => {});
+			// A `db` transaction that has begun may hold its lock: wait, bounded, until it has ended. Its
+			// statements fail at once now, and the server cancels a running one (`statement_timeout`).
+			if (dbTransaction.state === "open" && !(await settlesWithin(running, ROLLBACK_GRACE_MS)))
+				throw databaseMismatch(
+					`the proof did not finish within ${proofTimeoutMs} ms, and its Drizzle transaction did not end within ${ROLLBACK_GRACE_MS} ms more (the Drizzle connection does not answer); the server ends that transaction by its own timeouts`,
+				);
 			throw databaseMismatch(
 				`the proof did not finish within ${proofTimeoutMs} ms (it needs a pool connection and a Drizzle connection at once)`,
 			);

@@ -726,7 +726,8 @@ identity.
 
 Better Auth can share the application's PostgreSQL database, allowing its authoritative member and
 user rows to be locked by the sharing transaction. That holds on Better Auth's built-in Kysely
-database and on Drizzle over PostgreSQL through `@rolebook/better-auth/drizzle`: there the sharing
+database and on Drizzle over PostgreSQL (node-postgres over a `pg.Pool`) through
+`@rolebook/better-auth/drizzle`: there the sharing
 transaction runs on Rolebook's own `pg` pool (read once by `createDrizzleBetterAuthSharing()`), never
 inside a Better Auth transaction, and the kit proves at construction and again on that pool before
 DDL that the pool and the Drizzle `db` reach the same primary database (identity plus

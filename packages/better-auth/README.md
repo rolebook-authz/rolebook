@@ -293,7 +293,11 @@ schema and Better Auth's tables; checked with `auth@1.7.29` and `drizzle-kit` 0.
 `organization()`), migrate with `drizzle-kit`, then switch to the binding and kit and run
 `getRolebookMigrations(auth).apply()`. Later `auth generate` runs need the database reachable and
 plan no Rolebook table. Set `tablesFilter: ["!*rolebook*"]` in `drizzle.config.ts`: without it,
-`drizzle-kit push` plans `DROP TABLE` for Rolebook's tables.
+`drizzle-kit push` plans `DROP TABLE` for the Rolebook tables it manages (`drizzle-kit` 0.x manages
+only `public` unless `schemaFilter` names more). Every Rolebook table name contains `rolebook` except
+the policy store's under a custom `storage.policyStore.tablePrefix` (`<tablePrefix>_policy_version`,
+...): add `"!<tablePrefix>_*"` for it. The `CREATE TABLE` statements in `kit.migrations.steps` name
+every table the kit creates.
 
 When the kit is built, and again on the same pool right before `apply()` runs DDL, it checks, writing
 nothing on failure:
@@ -301,8 +305,13 @@ nothing on failure:
 - **Same database** (`DATABASE_MISMATCH`): a pool transaction and a `db` transaction (and `db` on its
   own) agree on database name, OID and server start time (as epoch), neither is a standby, and each
   sees the other's transaction-scoped advisory lock on a random key held by the other's backend. Two
-  connections are needed at once; statements end at a 15 second deadline on the server, and the
-  proof rolls back its own transaction and waits for its `db` transaction to end before refusing.
+  connections are needed at once. The proof has a 15 second deadline: each transaction's first
+  statement sets `statement_timeout` and `lock_timeout` to the time left and
+  `idle_in_transaction_session_timeout` to that plus 4 seconds, before any lock is taken. Past the
+  deadline the proof rolls back its pool transaction (or destroys the connection) and waits up to
+  2 seconds each for that and for its `db` transaction to end, then refuses; a `db` transaction whose
+  connection does not answer may stay open until the server's timeouts end it, holding at most an
+  advisory lock on a random key.
 - **Better Auth's tables** (`IDENTITY_SCHEMA_MISMATCH`): the `user` and `member` tables and columns
   the Drizzle schema names (honouring `modelName`, `fields`, `usePlural` and the database's `casing`)
   exist as tables, the live column types are accepted (IDs `text`, `varchar` or `uuid`; email, name
@@ -317,9 +326,13 @@ At init, `rolebook(kit)` requires Better Auth's `database` to be `binding.databa
 you built or a wrapper is `ADAPTER_UNSUPPORTED`, anything else `DATABASE_MISMATCH`) and Better Auth's
 model and field names to match the binding's (`IDENTITY_SCHEMA_MISMATCH`). Each Better Auth instance
 that calls `binding.database` gets its own official adapter. A forged or copied binding, a SQLite or
-MySQL Drizzle database, a `withReplicas()` handle, a transaction handle, a driver without interactive
-transactions (`neon-http`, `xata-http`, `pg-proxy`) and a Drizzle query cache are
-`ADAPTER_UNSUPPORTED`; teams, an `executor` or `betterAuthTables` with a binding, and a binding given
+MySQL Drizzle database, a `withReplicas()` handle, a transaction handle, any driver other than
+`drizzle-orm/node-postgres`, a node-postgres database over a single `pg.Client` (Drizzle would run
+every transaction on that connection, so a concurrent request's write could be rolled back with it)
+and a Drizzle query cache are `ADAPTER_UNSUPPORTED`; a `customType` with `toDriver` or `fromDriver`
+on a column Rolebook reads, and a schema given to `drizzle()` that holds another user or member
+table under Better Auth's keys (read by `experimental.joins` through `db.query`), are
+`IDENTITY_SCHEMA_MISMATCH`; teams, an `executor` or `betterAuthTables` with a binding, and a binding given
 to `createBetterAuthSharing()`, are `INVALID_OPTIONS`.
 
 Rolebook never shares a transaction with a Better Auth write, on Drizzle as on the built-in database:
@@ -328,6 +341,8 @@ each Sharing mutation locks the `member` and `user` rows it depends on (`FOR SHA
 at startup and before DDL, not per request: keep `db` and `pool` on the same primary, with fixed
 routing, for the life of the process. The proof uses only transaction-scoped state, but it is tested
 on direct connections; a transaction-mode pooler must keep each transaction on one server connection.
+drizzle-orm 0.45.4 does not return its connection to the pool when a transaction's `BEGIN` fails
+(Better Auth's transactions included); size and monitor the Drizzle pool with that in mind.
 
 ### SQLite
 
@@ -638,23 +653,29 @@ the minimum of the supported range, 1.7.14, is not run separately. The PostgreSQ
 - `tests/storage-types.test.ts` keeps the existing storage option types source-compatible.
 - `tests/drizzle-postgres.test.ts` covers the Drizzle arm:
   - refusals before any I/O: SQLite, MySQL and replica-routing Drizzle databases, a driver without
-    interactive transactions, a query cache, a forged or copied binding, a missing schema or column,
+    interactive transactions or other than node-postgres, node-postgres over a single `pg.Client`,
+    a query cache, a forged or copied binding, a missing schema or column, a `customType` with value
+    mappers, a `drizzle()` schema holding another member table, options that change between reads,
     teams, an executor, `betterAuthTables`, a binding given to the Kysely factories, and relations the
     migrations create (including `rolebook_access_delivery_origin` and an index) named in the Drizzle
-    schema; the schema snapshot; Drizzle casing; the identity comparison (a standby first);
+    schema; the schema snapshot; Drizzle casing (`snake_case` and `camelCase`); the identity
+    comparison (a standby first);
   - `DATABASE_MISMATCH` for two databases on one server (nothing created in either), for another
     database that reports this one's identity (caught by the advisory-lock proof alone), for a
     single-connection pool shared by both, before migration DDL, and with fault injection: a deadline
-    passing while the `db` transaction holds its lock (no lock or connection left), and a failed
-    `BEGIN` (Rolebook's connection released); different session time zones are accepted;
-  - `IDENTITY_SCHEMA_MISMATCH` for another `search_path`, a missing column or table, a wrong live
+    passing while the `db` transaction holds its lock (no lock or connection left), a `db`
+    connection that never answers (the proof still settles within its bounds), and a failed `BEGIN`
+    (Rolebook's connection released); different session time zones are accepted;
+  - `IDENTITY_SCHEMA_MISMATCH` for another `search_path` (for `db`, and for a `db` transaction
+    only), a missing column or table, a wrong live
     type (including `emailVerified` as text and an enum role), a view, a dropped or partial key,
     missing privileges (including schema `USAGE`), a camelCase twin of a snake_case column, and
-    Better Auth renames the binding was not given; a unique index and `citext` columns are accepted;
+    Better Auth renames the binding was not given; a unique index and `citext` columns are accepted,
+    and uuid ids work end to end;
   - `storage.pool` read once; the collision inventory against what `apply()` really creates;
   - init refusals: an app-built or wrapped adapter, Prisma, the raw pool, the binding on a Kysely kit;
     a second Better Auth on one binding cannot redirect the first's transactions; the generator's
-    tables mark every Rolebook table migration-disabled;
+    tables mark every Rolebook table the kit registers migration-disabled;
   - renamed models and fields with `usePlural`, end to end;
   - Better Auth's Drizzle transactions rolling back whole, a member removal held open in one fencing a
     grant, `/organization/remove-member` waiting on a grant's `FOR SHARE` fence, a Rolebook write
