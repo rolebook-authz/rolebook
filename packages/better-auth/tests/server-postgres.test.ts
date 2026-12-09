@@ -4,7 +4,7 @@ import pg from "pg";
 import { getRolebookMigrations, removeMemberAccess } from "../src/index.js";
 import { Agent, createOrganization, inviteAndAccept, setActive, signUp } from "./harness.js";
 import { expectOwnerHandover } from "./owner-handover.js";
-import { POSTGRES_URL, type PgSetup, pgSetup } from "./pg.js";
+import { ARMS, POSTGRES_URL, type PgSetup, pgSetup } from "./pg.js";
 
 const PROJECT = { type: "project", id: "p1" } as const;
 const TIMEOUT = 60_000;
@@ -75,7 +75,14 @@ async function hold(statement: string, values: readonly unknown[]) {
 	};
 }
 
-describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL 18: plugin, migrations and fences", () => {
+// Every test runs on both storage arms: Better Auth's built-in Kysely database on the pool, and Better
+// Auth on Drizzle through `createDrizzlePostgresAuthBinding()` with the kit on `{ pool, authBinding }`.
+// Teams and a custom executor exist on the Kysely arm only (the Drizzle arm refuses teams and builds
+// its own executor).
+const eachArm = describe.skipIf(POSTGRES_URL === undefined).each(ARMS);
+
+eachArm("PostgreSQL 18 (%s): plugin, migrations and fences", (arm) => {
+	const kyselyOnly = arm === "kysely" ? test : test.skip;
 	test(
 		"PostgreSQL owner handover checks the revision and preserves stored ownership after removal",
 		async () => {
@@ -88,11 +95,14 @@ describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL 18: plugin, migrations a
 	test(
 		"schema registration is never planned; readiness is 503 before apply; apply is idempotent; no DDL on requests",
 		async () => {
-			await withSetup({}, async (setup) => {
-				const planned = await getMigrations(setup.auth.options as never);
-				const planned_names = new Set(planned.toBeCreated.map((table) => table.table));
-				for (const model of Object.values(setup.kit.schema))
-					expect(planned_names.has(model.modelName)).toBe(false);
+			await withSetup({ arm }, async (setup) => {
+				// Better Auth's own migration planner runs on its built-in Kysely database only.
+				if (arm === "kysely") {
+					const planned = await getMigrations(setup.auth.options as never);
+					const planned_names = new Set(planned.toBeCreated.map((table) => table.table));
+					for (const model of Object.values(setup.kit.schema))
+						expect(planned_names.has(model.modelName)).toBe(false);
+				}
 				await setup.migrate(false);
 				const alice = new Agent(setup.auth.handler);
 				await signUp(alice, "Alice", "alice@example.test");
@@ -120,9 +130,11 @@ describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL 18: plugin, migrations a
 				expect(setup.spy.ddl()).toEqual([]);
 				expect(await setup.fingerprint()).toBe(applied);
 				// Better Auth's own check still sees a clean schema (Rolebook tables are not diffed).
-				const after = await getMigrations(setup.auth.options as never);
-				expect(after.toBeCreated).toEqual([]);
-				expect(after.toBeAdded).toEqual([]);
+				if (arm === "kysely") {
+					const after = await getMigrations(setup.auth.options as never);
+					expect(after.toBeCreated).toEqual([]);
+					expect(after.toBeAdded).toEqual([]);
+				}
 			});
 		},
 		TIMEOUT,
@@ -131,7 +143,7 @@ describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL 18: plugin, migrations a
 	test(
 		"the composite foreign key restricts a key update; rollback reports data loss and keeps audit by default",
 		async () => {
-			await withSetup({}, async (setup) => {
+			await withSetup({ arm }, async (setup) => {
 				await world(setup);
 				let failure: unknown;
 				try {
@@ -161,7 +173,7 @@ describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL 18: plugin, migrations a
 	test(
 		"share, authorize, revoke; stale headers make zero Rolebook executor calls (after the Better Auth session read); body cannot pick the tenant",
 		async () => {
-			await withSetup({}, async (setup) => {
+			await withSetup({ arm }, async (setup) => {
 				const w = await world(setup);
 				expect(
 					(
@@ -223,7 +235,7 @@ describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL 18: plugin, migrations a
 		"a revoked session is refused at once even with Better Auth's cookie cache on",
 		async () => {
 			await withSetup(
-				{ auth: { session: { cookieCache: { enabled: true, maxAge: 300 } } } },
+				{ arm, auth: { session: { cookieCache: { enabled: true, maxAge: 300 } } } },
 				async (setup) => {
 					const w = await world(setup);
 					expect(
@@ -247,7 +259,7 @@ describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL 18: plugin, migrations a
 	test(
 		"race: a member removal holding its row lock against a grant to that member — the grant does not commit",
 		async () => {
-			await withSetup({}, async (setup) => {
+			await withSetup({ arm }, async (setup) => {
 				const w = await world(setup);
 				const removal = await hold(
 					'DELETE FROM "member" WHERE "userId" = $1 AND "organizationId" = $2',
@@ -273,10 +285,10 @@ describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL 18: plugin, migrations a
 		TIMEOUT,
 	);
 
-	test(
+	kyselyOnly(
 		"teams: team-derived access ends when the member leaves; a team-authorized grant racing the removal does not commit",
 		async () => {
-			await withSetup({ teams: true }, async (setup) => {
+			await withSetup({ arm, teams: true }, async (setup) => {
 				const w = await world(setup);
 				const team = await w.alice.json("/organization/create-team", {
 					body: { name: "Design", organizationId: w.acme.id },
@@ -324,10 +336,10 @@ describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL 18: plugin, migrations a
 		TIMEOUT,
 	);
 
-	test(
+	kyselyOnly(
 		"teams: a team join that commits between preflight and the mutation transaction forces re-authorization",
 		async () => {
-			await withSetup({ teams: true }, async (setup) => {
+			await withSetup({ arm, teams: true }, async (setup) => {
 				const w = await world(setup);
 				const dave = new Agent(setup.auth.handler);
 				const daveUser = await signUp(dave, "Dave", "dave@example.test");
@@ -462,7 +474,7 @@ describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL 18: plugin, migrations a
 	test(
 		"race: removeMemberAccess coordinates with concurrent rejoin on PostgreSQL via SHARE lock on member",
 		async () => {
-			await withSetup({}, async (setup) => {
+			await withSetup({ arm }, async (setup) => {
 				const w = await world(setup);
 				expect(
 					(
@@ -550,7 +562,7 @@ describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL 18: plugin, migrations a
 	test(
 		"removeMemberAccess completes without pool deadlock on a single-connection PostgreSQL pool",
 		async () => {
-			await withSetup({ poolMax: 1 }, async (setup) => {
+			await withSetup({ arm, poolMax: 1 }, async (setup) => {
 				const w = await world(setup);
 				expect(
 					(
@@ -575,7 +587,7 @@ describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL 18: plugin, migrations a
 		TIMEOUT,
 	);
 
-	test(
+	kyselyOnly(
 		"race: removeMemberAccess fails closed when a custom PostgreSQL executor takes a snapshot before the lock",
 		async () => {
 			let injectPreSnapshot = false;

@@ -10,7 +10,7 @@ import { kitIdentityBinding } from "../src/factory.js";
 import { type IdentityReadPath, observeIdentityReads } from "../src/identity.js";
 import { Agent, createOrganization, inviteAndAccept, setActive, signUp } from "./harness.js";
 import { expectOwnedBeforeRemoval } from "./owner-handover.js";
-import { POSTGRES_URL, type PgSetup, pgSetup } from "./pg.js";
+import { ARMS, POSTGRES_URL, type PgSetup, pgSetup } from "./pg.js";
 
 const TIMEOUT = 60_000;
 
@@ -99,13 +99,16 @@ async function world(setup: PgSetup) {
 	return { alice, bob, carol, dave, aliceUser, bobUser, carolUser, daveUser, acme, beta, grant };
 }
 
-describe.skipIf(POSTGRES_URL === undefined)(
-	"PostgreSQL 18: strict listing through the plugin",
-	() => {
+// The first test runs on both storage arms (Better Auth's built-in database, and Better Auth on
+// Drizzle with the kit on `{ pool, authBinding }`); teams exist on the Kysely arm only.
+describe.skipIf(POSTGRES_URL === undefined).each(ARMS)(
+	"PostgreSQL 18 (%s): strict listing through the plugin",
+	(arm) => {
+		const kyselyOnly = arm === "kysely" ? test : test.skip;
 		test(
 			"pages, continuation, forged cursor, tenant isolation, membership change, malformed directory",
 			async () => {
-				await withSetup({ checked: true }, async (setup) => {
+				await withSetup({ arm, checked: true }, async (setup) => {
 					const w = await world(setup);
 					await expectOwnedBeforeRemoval(setup.kit, w.acme.id, w.aliceUser.id, w.beta.id);
 					const binding = kitIdentityBinding(setup.kit);
@@ -191,7 +194,7 @@ SELECT "id" || '-dup', "organizationId", "userId", "role", "createdAt" FROM "mem
 			TIMEOUT,
 		);
 
-		test(
+		kyselyOnly(
 			"teams: a team-granted resource is listed for current members only, and leaves with the membership",
 			async () => {
 				await withSetup({ teams: true, checked: true }, async (setup) => {
@@ -226,7 +229,7 @@ SELECT "id" || '-dup', "organizationId", "userId", "role", "createdAt" FROM "mem
 			TIMEOUT,
 		);
 
-		test(
+		kyselyOnly(
 			"teams: a membership change committed during a page never yields a page of mixed team facts",
 			async () => {
 				await withSetup({ teams: true, checked: true }, async (setup) => {

@@ -3,11 +3,20 @@
  * prefix `rb17p_<random>`; Better Auth's pool and the Rolebook executor share one pool whose
  * `search_path` is that schema. Teardown drops only that schema. Runs only with
  * `ROLEBOOK_POSTGRES_TEST_URL`.
+ *
+ * With `arm: "drizzle"` the same world runs on the Drizzle storage arm: Better Auth's tables are
+ * created first (by its own migration, through a throwaway Kysely instance, since the Drizzle arm
+ * verifies them at construction), Better Auth runs on `createDrizzlePostgresAuthBinding()` over a
+ * Drizzle node-postgres database on a second pool to the same schema, and the kit gets
+ * `{ pool, authBinding }`. The spy then records the kit's pool connections (`spyPool`).
  */
 import { createHmacInvitationTokens } from "@rolebook/sharing";
 import { createPgExecutor } from "@rolebook/sharing-postgres";
+import { betterAuth } from "better-auth";
 import { organization } from "better-auth/plugins";
+import { drizzle } from "drizzle-orm/node-postgres";
 import pg from "pg";
+import { createDrizzlePostgresAuthBinding } from "../src/drizzle.js";
 import {
 	type BetterAuthSharingKit,
 	type CreateBetterAuthSharingOptions,
@@ -16,14 +25,17 @@ import {
 } from "../src/index.js";
 import {
 	type BetterAuthOptionsOverride,
+	BASE,
 	createAuth,
 	INVITATION_KEY,
 	LISTING_KEY,
 	policy,
 	postgresDescriptor,
 	resources,
+	SECRET,
 } from "./harness.js";
-import { spyExecutor } from "./spy.js";
+import { pgSchema } from "./orm/drizzle-schema.js";
+import { spyExecutor, spyPool } from "./spy.js";
 
 export const POSTGRES_URL = process.env.ROLEBOOK_POSTGRES_TEST_URL || undefined;
 
@@ -36,7 +48,35 @@ function suffix(): string {
 	return crypto.randomUUID().replaceAll("-", "").slice(0, 12);
 }
 
+/** The storage arms the shared PostgreSQL suites run on. */
+export const ARMS = ["kysely", "drizzle"] as const;
+export type Arm = (typeof ARMS)[number];
+
+/** Better Auth's own migration (organization plugin included) on `pool`, through Kysely. */
+export async function migrateBetterAuth(
+	pool: pg.Pool,
+	options: { readonly user?: object; readonly member?: object } = {},
+): Promise<void> {
+	const auth = betterAuth({
+		baseURL: BASE,
+		secret: SECRET,
+		logger: { disabled: true },
+		database: pool,
+		emailAndPassword: { enabled: true },
+		telemetry: { enabled: false },
+		...(options.user === undefined ? {} : { user: options.user as never }),
+		plugins: [
+			organization(
+				options.member === undefined ? {} : { schema: { member: options.member as never } },
+			),
+		],
+	});
+	await (await auth.$context).runMigrations();
+}
+
 export interface PgSetupOptions {
+	/** The storage arm. Defaults to `"kysely"` (Better Auth's built-in database on the pool). */
+	readonly arm?: Arm;
 	readonly teams?: boolean;
 	/**
 	 * Give the kit the production executor itself, `createPgExecutor(pool)`, instead of the
@@ -67,18 +107,42 @@ export async function pgSetup(options: PgSetupOptions = {}) {
 		max: options.poolMax ?? 12,
 		options: `-c search_path=${schema}`,
 	});
-	const spy = spyExecutor(createPgExecutor(pool));
-	const baseExecutor = options.checked ? createPgExecutor(pool) : spy.executor;
-	const executor = options.wrapExecutor ? options.wrapExecutor(baseExecutor) : baseExecutor;
+	const drizzleArm = options.arm === "drizzle";
+	let dbPool: pg.Pool | undefined;
+	let spy: Omit<ReturnType<typeof spyPool>, "pool">;
+	let storage: CreateBetterAuthSharingOptions["storage"];
+	let database: unknown = pool;
+	const policyStore =
+		options.policyStore === undefined
+			? {}
+			: { policyStore: { tablePrefix: `${prefix}_pol`, ...options.policyStore } };
+	if (drizzleArm) {
+		if (options.wrapExecutor !== undefined || options.teams)
+			throw new Error("the Drizzle arm takes no executor wrapper and no teams");
+		// The Drizzle arm checks Better Auth's tables at construction: they exist first.
+		await migrateBetterAuth(pool);
+		dbPool = new pg.Pool({
+			connectionString: POSTGRES_URL,
+			max: 6,
+			options: `-c search_path=${schema}`,
+		});
+		const binding = createDrizzlePostgresAuthBinding({
+			db: drizzle({ client: dbPool, schema: pgSchema }),
+			schema: pgSchema,
+		});
+		const recorded = spyPool(pool);
+		spy = recorded;
+		storage = { dialect: "postgres", pool: recorded.pool, authBinding: binding, ...policyStore };
+		database = binding.database;
+	} else {
+		const recorded = spyExecutor(createPgExecutor(pool));
+		spy = recorded;
+		const baseExecutor = options.checked ? createPgExecutor(pool) : recorded.executor;
+		const executor = options.wrapExecutor ? options.wrapExecutor(baseExecutor) : baseExecutor;
+		storage = { dialect: "postgres", pool, executor, ...policyStore };
+	}
 	const kit = await createBetterAuthSharing({
-		storage: {
-			dialect: "postgres",
-			pool,
-			executor,
-			...(options.policyStore === undefined
-				? {}
-				: { policyStore: { tablePrefix: `${prefix}_pol`, ...options.policyStore } }),
-		},
+		storage,
 		definition: { policy, resources },
 		descriptors: { project: postgresDescriptor(schema, prefix) },
 		invitationTokens: createHmacInvitationTokens(INVITATION_KEY),
@@ -87,7 +151,7 @@ export async function pgSetup(options: PgSetupOptions = {}) {
 		...(options.teams ? { teams: { enabled: true } as const } : {}),
 		...options.kit,
 	});
-	const auth = createAuth(kit as BetterAuthSharingKit, pool, {
+	const auth = createAuth(kit as BetterAuthSharingKit, database, {
 		...options.auth,
 		plugins: [organization(options.teams ? { teams: { enabled: true } } : {}), rolebook(kit)],
 	});
@@ -99,9 +163,11 @@ export async function pgSetup(options: PgSetupOptions = {}) {
 		spy,
 		kit,
 		auth,
+		arm: options.arm ?? "kysely",
 		/** Better Auth's migration, the application's table, then (unless skipped) Rolebook's plan. */
 		async migrate(rolebookPlan = true) {
-			await (await auth.$context).runMigrations();
+			// The Drizzle arm's Better Auth tables were created before the kit (see above).
+			if (!drizzleArm) await (await auth.$context).runMigrations();
 			await pool.query(
 				"CREATE TABLE project (workspace_id text NOT NULL, id text NOT NULL, version text NOT NULL, PRIMARY KEY (workspace_id, id))",
 			);
@@ -120,6 +186,7 @@ ORDER BY 1`,
 		},
 		async teardown() {
 			await pool.end();
+			await dbPool?.end();
 			try {
 				await admin.query(`DROP SCHEMA "${schema}" CASCADE`);
 			} finally {

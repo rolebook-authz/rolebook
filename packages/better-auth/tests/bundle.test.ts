@@ -84,6 +84,7 @@ describe("V6: browser entries import no server module", () => {
 			"./core",
 			"./postgres",
 			"./sqlite",
+			"./drizzle",
 			"./client",
 			"./react",
 		]);
@@ -96,13 +97,35 @@ describe("V6: browser entries import no server module", () => {
 			const imported = specifiers(readFileSync(join(root, "dist", `${entry}.js`), "utf8"));
 			expect(imported).toContain("./factory.js");
 		}
-		// No browser module names either dialect entry.
+		// No browser module names a dialect entry.
 		for (const file of [
 			...sources(join(root, "dist", "client")),
 			...sources(join(root, "dist", "react")),
 		])
 			for (const specifier of specifiers(readFileSync(file, "utf8")))
-				expect(/(^|\/)(postgres|sqlite)(\.js)?$/.test(specifier)).toBe(false);
+				expect(/(^|\/)(postgres|sqlite|drizzle)(\.js)?$/.test(specifier)).toBe(false);
+	});
+
+	test("the Drizzle entry is server-only, and drizzle-orm is imported by it alone", () => {
+		const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as {
+			exports: Record<string, Record<string, string>>;
+		};
+		expect(manifest.exports["./drizzle"]).toEqual({
+			types: "./dist/drizzle.d.ts",
+			import: "./dist/drizzle.js",
+		});
+		const imported = specifiers(readFileSync(join(root, "dist", "drizzle.js"), "utf8"));
+		expect(imported).toContain("better-auth/adapters/drizzle");
+		expect(imported).toContain("./drizzle-binding.js");
+		// drizzle-orm is an optional peer: no module but the Drizzle entry may name it.
+		for (const file of sources(join(root, "dist"))) {
+			if (relative(join(root, "dist"), file) === "drizzle.js") continue;
+			for (const specifier of specifiers(readFileSync(file, "utf8")))
+				expect({
+					file: relative(root, file),
+					drizzle: /^drizzle-orm(\/|$)/.test(specifier),
+				}).toEqual({ file: relative(root, file), drizzle: false });
+		}
 	});
 
 	test("the browser bundles build for the browser target without Node built-ins", async () => {
