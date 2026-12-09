@@ -54,9 +54,10 @@ the transaction that performs it, and deliver signed [access-change webhooks](/d
 when memberships change.
 
 If your app already uses Better Auth, [`@rolebook/better-auth`](/docs/better-auth) wires up the
-Sharing server endpoints, client, and React bindings as a single plugin. Its
-[`/core` entry](/docs/better-auth#core-binding-without-sharing) binds a Better Auth session to the
-embedded engine alone, without Sharing.
+Sharing server endpoints, client, and React bindings as a single plugin on Better Auth's built-in
+Kysely database. Its [`/core` entry](/docs/better-auth#core-binding-without-sharing) binds a Better
+Auth session to the embedded engine alone, without Sharing, and does not depend on Better Auth's
+database adapter: it is tested with the built-in Kysely database, Drizzle and Prisma.
 
 The module is a library in your server process. It is the only path with transactional guarantees: a
 sharing change commits with its audit event, and a protected write commits with its decision.

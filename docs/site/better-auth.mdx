@@ -1,18 +1,20 @@
 ---
 title: Better Auth plugin
-description: "@rolebook/better-auth: Rolebook Sharing as a Better Auth 1.7.14 plugin, with a client plugin and React bindings."
+description: "@rolebook/better-auth: typed RBAC/ABAC with explanations for any Better Auth adapter, and Rolebook Sharing as a Better Auth 1.7.14 plugin with a client plugin and React bindings."
 ---
 
-`@rolebook/better-auth` serves the Sharing operations from the Better Auth session. The actor is the
-signed-in user and the tenant is the session's active organization, read from Better Auth's
-authoritative session; nothing in a request body, a client-side scope or a `customSession`
-projection selects them. Decoding, decisions, fences and error mapping are the existing ones of
-`@rolebook/sharing`, its SQL adapters and `@rolebook/server/core`.
+`@rolebook/better-auth` connects Better Auth to Rolebook in two ways. Its `/core` entry binds the
+Better Auth session to the Rolebook Core engine: typed roles, attribute conditions and explained
+decisions, on whatever database Better Auth already uses. Its root entry serves the Sharing
+operations from the Better Auth session: per-resource memberships, invitations and ownership,
+stored next to Better Auth in its built-in Kysely database. In both, the actor is the signed-in user
+and the tenant is the session's active organization, read from Better Auth's authoritative session;
+nothing in a request body, a client-side scope or a `customSession` projection selects them.
 
 | Entry | Use |
 | --- | --- |
-| `@rolebook/better-auth` | Server: `createBetterAuthSharing`, `rolebook`, `getRolebook`, `getRolebookMigrations`, and everything in `/core` |
 | `@rolebook/better-auth/core` | Server: `createBetterAuthCoreBinding`, `buildBetterAuthBindInput`, `parseBetterAuthMemberRoles` for Rolebook Core without Sharing |
+| `@rolebook/better-auth` | Server: `createBetterAuthSharing`, `rolebook`, `getRolebook`, `getRolebookMigrations`, and everything in `/core` |
 | `@rolebook/better-auth/postgres` | Server only: `createPostgresBetterAuthSharing`, the PostgreSQL-bound kit factory with `PostgresSharingAdapter` adapters |
 | `@rolebook/better-auth/sqlite` | Server only: `createSqliteBetterAuthSharing`, the SQLite-bound kit factory with `SqliteSharingAdapter` adapters |
 | `@rolebook/better-auth/client` | Browser: `rolebookClient`, `createScopeController` |
@@ -22,10 +24,183 @@ projection selects them. Decoding, decisions, fences and error mapping are the e
   The `@rolebook/*` packages are not on npm yet. The npm package named `rolebook` is an unrelated project, so do not install it.
 </InstallNote>
 
-It needs `better-auth` `>=1.7.14 <1.8` with the organization plugin and server-side sessions, and the
-application installs the mandatory `@rolebook/sharing` peer, the SQL adapter it uses, and for the
-browser entries `@rolebook/client`, `nanostores` and (React) `@rolebook/react` with `react`
-`>=18.3 <20`.
+Every entry needs `better-auth` `>=1.7.14 <1.8` with the organization plugin and server-side
+sessions, and `@rolebook/core`. The `/core` entry needs nothing else. The Sharing entries also need
+the mandatory `@rolebook/sharing` peer and the SQL adapter the application uses, and the browser
+entries `@rolebook/client`, `nanostores` and (React) `@rolebook/react` with `react` `>=18.3 <20`.
+
+## Core binding without Sharing
+
+**Typed RBAC/ABAC with explanations for any Better Auth adapter.** With its default reads, the
+binding needs Better Auth's authoritative server-side sessions and the organization plugin's
+current-member read, `getActiveMember`. "Any adapter" means the binding is database-independent: it
+calls only `auth.api.getSession` and `auth.api.getActiveMember`, and never reads a table itself. It is
+tested against a real Better Auth on the built-in Kysely database, on Drizzle (`drizzleAdapter` over
+`drizzle-orm/bun-sqlite` and over node-postgres) and on Prisma (`prismaAdapter` over
+`@prisma/adapter-pg` on PostgreSQL). Other adapters, such as MongoDB or memory, are not tested.
+
+Two limits stay in force on every adapter. Stateless, cookie-only sessions are refused at construction
+(`STATELESS_SESSIONS_UNSUPPORTED`), because revoking such a session would not stop it. And a Core
+decision does not lock the application's later write: it describes the session, the membership and
+the resource as they were when `check()` ran. Scope the write to the same organization and id, and
+see [Point-in-time answers](/docs/choosing#what-stays-the-same-everywhere) for what that means.
+
+Start from your existing `auth` instance. `createBetterAuthCoreBinding()` turns a request into a Core
+`BindInput`, and `createAuthorizer(policy).bind(input)` decides with it:
+
+```ts prelude=better-auth-core
+import { createBetterAuthCoreBinding } from "@rolebook/better-auth/core";
+import { createAuthorizer, definePolicy, trustedResource } from "@rolebook/core";
+
+const policy = definePolicy({
+  version: "1",
+  resources: {
+    workspace: { actions: ["read", "manage"] },
+    document: { parent: "workspace", actions: ["read", "update"] },
+  },
+  roles: {
+    workspace_admin: {
+      scope: "workspace",
+      rules: [
+        { effect: "allow", permission: "workspace:*" },
+        { effect: "allow", permission: "document:*" },
+      ],
+    },
+    workspace_member: {
+      scope: "workspace",
+      rules: [
+        { effect: "allow", permission: "workspace:read" },
+        { effect: "allow", permission: "document:read" },
+        {
+          effect: "allow",
+          permission: "document:update",
+          where: { fact: "resource.authorId", operator: "equals", value: { fact: "subject.id" } },
+        },
+      ],
+    },
+  },
+});
+
+// `auth` is your existing betterAuth({ database, plugins: [organization()] }) instance,
+// on its built-in database, drizzleAdapter(...) or prismaAdapter(...).
+const getBinding = createBetterAuthCoreBinding({
+  auth,
+  roleMap: { owner: "workspace_admin", admin: "workspace_admin", member: "workspace_member" },
+});
+const authorizer = createAuthorizer(policy);
+
+export async function updateDocument(
+  request: Request,
+  organizationId: string,
+  documentId: string,
+): Promise<Response> {
+  const input = await getBinding(request);
+  // No session, no active organization, or no membership: nothing is bound.
+  if (input === undefined) return new Response("Unauthenticated", { status: 401 });
+
+  // Load the document by organization and id together, so another tenant's row is never read.
+  const document = await findDocument({ organizationId, id: documentId });
+  if (document === null) return new Response("Not found", { status: 404 });
+  const resource = trustedResource(
+    { type: "document", id: document.id },
+    [{ type: "workspace", id: document.organizationId }],
+    { authorId: document.authorId },
+  );
+
+  const authorization = authorizer.bind(input);
+  const decision = authorization.check({ permission: "document:update", resource });
+  if (!decision.allowed) {
+    // The same evaluation, with the rules it considered. Keep it on the server.
+    const explanation = authorization.explain({ permission: "document:update", resource });
+    console.info(decision.code, explanation.trace);
+    return new Response("Forbidden", { status: 403 });
+  }
+  // Write with the same organization and id in the WHERE clause.
+  return new Response("Updated");
+}
+```
+
+An owner or admin may update any document of the active organization. A member may read every
+document but update only those whose `authorId` is the member's own user id: for anyone else's
+document `check()` returns `NOT_GRANTED`, and `explain()` returns the same decision with a trace in
+which the conditional rule did not match. A document in another organization is denied, because the
+binding assigns roles only at the session's active organization.
+
+Per request the binding reads Better Auth's authoritative session (cookie cache bypassed), then the
+organization plugin's `getActiveMember`, checks both name the same user and organization, and maps
+each Better Auth role token through `roleMap` to a Rolebook role assigned at the organization's
+workspace resource. A role change, a removed member or a revoked session is seen on the next request.
+Its runtime import graph imports zero `@rolebook/*` modules (its only Rolebook import is type-only),
+so importing it never loads Sharing; `@rolebook/sharing` remains a peer of the package's other
+entries. A Hono `Context` can be passed directly as the binding source; with Express or Fastify, the
+`getBinding` callback converts `request.headers` to Web `Headers` first.
+
+The same binding is a `getBinding` for Core's framework middleware:
+
+```ts
+import { createBetterAuthCoreBinding } from "@rolebook/better-auth/core";
+import { betterAuth } from "better-auth";
+import { organization } from "better-auth/plugins";
+import { Hono } from "hono";
+import pg from "pg";
+import { definePolicy, trustedResource } from "@rolebook/core";
+import { createRolebookMiddleware } from "@rolebook/core/middleware/hono";
+
+const policy = definePolicy({
+  version: "1",
+  resources: { workspace: { actions: ["read", "manage"] } },
+  roles: {
+    workspace_admin: { scope: "workspace", rules: [{ effect: "allow", permission: "workspace:*" }] },
+    workspace_member: {
+      scope: "workspace",
+      rules: [{ effect: "allow", permission: "workspace:read" }],
+    },
+  },
+});
+
+const auth = betterAuth({
+  database: new pg.Pool({ connectionString: process.env.DATABASE_URL }),
+  plugins: [organization()],
+});
+
+const authorization = createRolebookMiddleware({
+  policy,
+  getBinding: createBetterAuthCoreBinding({
+    auth,
+    roleMap: { owner: "workspace_admin", admin: "workspace_admin", member: "workspace_member" },
+  }),
+});
+
+const app = new Hono();
+app.onError(authorization.onError);
+app.post(
+  "/orgs/:org/settings",
+  authorization.requirePermission((context) => ({
+    permission: "workspace:manage",
+    resource: trustedResource({ type: "workspace", id: context.req.param("org") ?? "" }, [], {}),
+  })),
+  (context) => context.text("saved"),
+);
+```
+
+No session, no active organization, or no membership binds nothing: `401`. A member whose mapped
+roles do not allow the permission: `403`. Better Auth stores several roles comma-separated and splits
+them without trimming, so `"member, admin"` is refused, not read as `admin`. Tokens missing from
+`roleMap` are ignored, or with `unknownRole: "reject"` refuse the binding. `loadExtras` adds
+application assignments, team principals, subject attributes or context after the member is
+verified. A member lookup that fails with a database error propagates as an error; it never binds.
+
+The default reads are trusted only when nothing else can answer them. Construction throws
+`BetterAuthCoreConfigurationError` for cookie-only sessions (`STATELESS_SESSIONS_UNSUPPORTED`), a
+missing or duplicated organization plugin, and any plugin or hook that could rewrite the session or
+the member: `customSession`, another plugin's `getSession` or `getActiveMember`, or a request hook
+(`CUSTOM_SESSION_UNSUPPORTED`). The same check runs once more on the effective options of
+`auth.$context` before the first request, since a plugin's `init()` can add hooks or plugins. With
+such a configuration, pass your own authoritative `resolveSession` and `getMember` instead.
+
+If Better Auth runs on Drizzle or Prisma, use this Core path. The Sharing plugin described in the rest
+of this page still needs Better Auth's built-in Kysely database and refuses an adapter-backed one at
+startup (`ADAPTER_UNSUPPORTED`).
 
 ## Set up on PostgreSQL
 
@@ -325,79 +500,6 @@ export async function renameProject(request: Request, projectId: string): Promis
   return scope.can({ type: "project", id: projectId }, "update");
 }
 ```
-
-## Core binding without Sharing
-
-`@rolebook/better-auth/core` binds Better Auth to Rolebook Core alone: no kit, no Sharing tables.
-`createBetterAuthCoreBinding()` returns a `getBinding` for Core's Hono, Express or Fastify
-middleware. Per request it reads Better Auth's authoritative session (cookie cache bypassed), then
-the organization plugin's `getActiveMember`, checks both name the same user and organization, and
-maps each Better Auth role token through `roleMap` to a Rolebook role assigned at the organization's
-workspace resource. Its runtime import graph imports zero `@rolebook/*` modules (its only Rolebook
-import is type-only), so importing it never loads Sharing; `@rolebook/sharing` remains a peer of the
-package's other dependencies. A Hono `Context` can be passed directly as the binding source; with
-Express or Fastify, the `getBinding` callback converts `request.headers` to Web `Headers` first.
-
-```ts
-import { createBetterAuthCoreBinding } from "@rolebook/better-auth/core";
-import { betterAuth } from "better-auth";
-import { organization } from "better-auth/plugins";
-import { Hono } from "hono";
-import pg from "pg";
-import { definePolicy, trustedResource } from "@rolebook/core";
-import { createRolebookMiddleware } from "@rolebook/core/middleware/hono";
-
-const policy = definePolicy({
-  version: "1",
-  resources: { workspace: { actions: ["read", "manage"] } },
-  roles: {
-    workspace_admin: { scope: "workspace", rules: [{ effect: "allow", permission: "workspace:*" }] },
-    workspace_member: {
-      scope: "workspace",
-      rules: [{ effect: "allow", permission: "workspace:read" }],
-    },
-  },
-});
-
-const auth = betterAuth({
-  database: new pg.Pool({ connectionString: process.env.DATABASE_URL }),
-  plugins: [organization()],
-});
-
-const authorization = createRolebookMiddleware({
-  policy,
-  getBinding: createBetterAuthCoreBinding({
-    auth,
-    roleMap: { owner: "workspace_admin", admin: "workspace_admin", member: "workspace_member" },
-  }),
-});
-
-const app = new Hono();
-app.onError(authorization.onError);
-app.post(
-  "/orgs/:org/settings",
-  authorization.requirePermission((context) => ({
-    permission: "workspace:manage",
-    resource: trustedResource({ type: "workspace", id: context.req.param("org") ?? "" }, [], {}),
-  })),
-  (context) => context.text("saved"),
-);
-```
-
-No session, no active organization, or no membership binds nothing: `401`. A member whose mapped
-roles do not allow the permission: `403`. Better Auth stores several roles comma-separated and splits
-them without trimming, so `"member, admin"` is refused, not read as `admin`. Tokens missing from
-`roleMap` are ignored, or with `unknownRole: "reject"` refuse the binding. `loadExtras` adds
-application assignments, team principals, subject attributes or context after the member is
-verified.
-
-The default reads are trusted only when nothing else can answer them. Construction throws
-`BetterAuthCoreConfigurationError` for cookie-only sessions (`STATELESS_SESSIONS_UNSUPPORTED`), a
-missing or duplicated organization plugin, and any plugin or hook that could rewrite the session or
-the member: `customSession`, another plugin's `getSession` or `getActiveMember`, or a request hook
-(`CUSTOM_SESSION_UNSUPPORTED`). The same check runs once more on the effective options of
-`auth.$context` before the first request, since a plugin's `init()` can add hooks or plugins. With
-such a configuration, pass your own authoritative `resolveSession` and `getMember` instead.
 
 ## API
 
