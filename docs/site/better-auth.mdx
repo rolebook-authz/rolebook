@@ -981,15 +981,17 @@ member row deleted any other way (SQL, organization deletion, an import) runs no
 to keep the rows instead.
 
 The cleanup runs after those two paths only. With the default `memberRemoval: "revoke"`, the plugin's
-`init` merges the endpoints of every configured plugin the way Better Auth does (in plugin order, a
-later plugin's endpoint replacing an earlier one with the same key) and checks that the result
-serves both paths. Otherwise it refuses startup with `RolebookConfigurationError` code
-`BETTER_AUTH_INCOMPATIBLE`, naming the missing path. That is what a Better Auth release that renamed
+`init` merges the endpoints of the plugin list visible at initialization the way Better Auth does
+(in plugin order, a later plugin's endpoint replacing an earlier one with the same key) and checks
+that both paths are among the merged endpoints' paths. Otherwise it refuses startup with
+`RolebookConfigurationError` code `BETTER_AUTH_INCOMPATIBLE`, naming the missing path. That is what a Better Auth release that renamed
 either endpoint would produce, and what a later plugin that replaces the organization endpoint
 under the same key with another path produces. A plugin that only serves the same path under
-another key is accepted. Without the check, the hook would never run and removed members would keep
-their resource memberships and delegation grants. With
-`memberRemoval: "retain"` there is no hook and no check.
+another key is accepted. The check does not cover a plugin that rewrites Better Auth's options
+during its own initialization (Better Auth routes the options it was created with, which are not
+visible at initialization), nor a path disabled at the HTTP layer with `disabledPaths`. Without the
+check, the hook would never run and removed members would keep their resource memberships and
+delegation grants. With `memberRemoval: "retain"` there is no hook and no check.
 
 On a kit with [delegated operations](#delegated-operations), the cleanup first revokes every live
 delegation grant in the organization whose represented subject, issuer or delegate is the removed

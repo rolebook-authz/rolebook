@@ -8,7 +8,8 @@
  *   check passed, the loaded Better Auth was verified, and the workspace was restored.
  *   SIGINT, SIGTERM and SIGHUP stop the running child, run the normal cleanup, and exit non-zero.
  * bun .github/scripts/better-auth-compat-cli.ts recover
- *   Puts back the links an interrupted (killed) run left moved, from its marker file.
+ *   After a killed run: puts back the links its marker records (refused while that run is alive),
+ *   or only removes a stale marker when the links already verify.
  */
 import { appendFileSync } from "node:fs";
 import { join } from "node:path";
@@ -61,7 +62,6 @@ if (command === "resolve") {
 	}
 	console.log(JSON.stringify({ include: resolveLanes(lanes, packument, context) }));
 } else if (command === "run") {
-	const args = parseRunArgs(rest);
 	const controller = new AbortController();
 	let received: { name: string; code: number } | undefined;
 	for (const [name, code] of [
@@ -77,10 +77,13 @@ if (command === "resolve") {
 			controller.abort(new Error(`better-auth compat: interrupted by ${name}`));
 		});
 	}
-	const summaryFile = args.summaryFile ?? process.env.GITHUB_STEP_SUMMARY;
+	let summaryFile = process.env.GITHUB_STEP_SUMMARY;
+	let args: ReturnType<typeof parseRunArgs> | undefined;
 	let summary: string;
 	let code: number;
 	try {
+		args = parseRunArgs(rest);
+		summaryFile = args.summaryFile ?? summaryFile;
 		const result = await runCompat({
 			root,
 			spec: args.spec,
@@ -95,7 +98,12 @@ if (command === "resolve") {
 		code = result.ok ? 0 : 1;
 	} catch (error) {
 		console.error(error);
-		summary = failureSummary({ spec: args.spec, lane: args.lane, advisory: args.advisory, error });
+		summary = failureSummary({
+			spec: args?.spec ?? rest[0] ?? "(none)",
+			lane: args?.lane,
+			advisory: args?.advisory,
+			error,
+		});
 		code = 1;
 	}
 	if (received !== undefined) code = received.code;
@@ -103,7 +111,12 @@ if (command === "resolve") {
 	if (summaryFile) appendFileSync(summaryFile, summary);
 	process.exit(code);
 } else if (command === "recover") {
-	const problems = recoverWorkspace(root);
+	let problems: string[];
+	try {
+		problems = recoverWorkspace(root);
+	} catch (error) {
+		problems = [error instanceof Error ? error.message : String(error)];
+	}
 	for (const problem of problems) console.error(`✗ ${problem}`);
 	console.log(problems.length === 0 ? "The workspace links are in their installed state." : "");
 	process.exit(problems.length === 0 ? 0 : 1);

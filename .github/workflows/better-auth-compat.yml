@@ -47,7 +47,7 @@ jobs:
         {
           echo "### Better Auth lanes"
           echo
-          bun -e 'for (const lane of JSON.parse(process.argv[1]).include) console.log(`- ${lane.label}${lane.error ? `: ${lane.error}` : ""}`)' "$matrix"
+          bun -e 'for (const lane of JSON.parse(process.argv[1]).include) console.log(lane.summary)' "$matrix"
         } >> "$GITHUB_STEP_SUMMARY"
   compat:
     name: Better Auth ${{ matrix.label }}
@@ -64,8 +64,9 @@ jobs:
       matrix: ${{ fromJSON(needs.resolve.outputs.matrix) }}
     services:
       postgres:
-        # 18-alpine pinned by digest (2026-10-26), as in ci.yml.
-        image: postgres:18-alpine@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5
+        # 18-alpine pinned by digest (2026-10-26), as in ci.yml. An unresolved lane gets an empty
+        # image, so GitHub starts no service and the lane fails on its own reason.
+        image: ${{ matrix.error == '' && 'postgres:18-alpine@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5' || '' }}
         env:
           POSTGRES_DB: rolebook
           POSTGRES_USER: rolebook_bootstrap
@@ -81,16 +82,13 @@ jobs:
     # are unaffected.
     - name: Fail an unresolved lane
       if: ${{ matrix.error != '' }}
+      # SUMMARY and ANNOTATION are single-line, bounded and escaped by the resolve step.
       env:
-        LANE: ${{ matrix.lane }}
-        SPEC: ${{ matrix.spec }}
-        REASON: ${{ matrix.error }}
-        ADVISORY: ${{ matrix.advisory }}
+        SUMMARY: ${{ matrix.summary }}
+        ANNOTATION: ${{ matrix.annotation }}
       run: |
-        note=""
-        if [ "$ADVISORY" = true ]; then note=" (advisory)"; fi
-        printf '### Better Auth `%s` (lane %s): UNRESOLVED%s\n\n- %s\n' "$SPEC" "$LANE" "$note" "$REASON" >> "$GITHUB_STEP_SUMMARY"
-        echo "::error::lane ${LANE} (${SPEC}) could not be resolved: ${REASON}"
+        printf '### Better Auth lane: UNRESOLVED\n\n%s\n' "$SUMMARY" >> "$GITHUB_STEP_SUMMARY"
+        printf '::error::%s\n' "$ANNOTATION"
         exit 1
     - name: Check out source
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

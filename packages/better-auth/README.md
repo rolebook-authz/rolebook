@@ -623,12 +623,14 @@ again and a retry reports `MEMBER_ACTIVE`. Review and revoke unwanted grants ind
 See [member removal](https://rolebook.dev/docs/better-auth#member-removal).
 
 The hook is matched by those two paths, so with the default `memberRemoval: "revoke"` the plugin's
-`init` merges every configured plugin's endpoints the way Better Auth does (in plugin order, a later
-plugin replacing an endpoint with the same key) and checks that the result serves both. If either is
-missing (a Better Auth release that renamed it, or a later plugin that replaced it with another
-path), startup is refused with `RolebookConfigurationError` code
-`BETTER_AUTH_INCOMPATIBLE`, naming the path, instead of the cleanup silently never running. With
-`memberRemoval: "retain"` nothing is checked.
+`init` merges the endpoints of the plugin list visible at initialization the way Better Auth does (in
+plugin order, a later plugin replacing an endpoint with the same key) and checks that both paths are
+among the merged endpoints' paths. If either is missing (a Better Auth release that renamed it, or a
+later plugin that replaced it with another path), startup is refused with
+`RolebookConfigurationError` code `BETTER_AUTH_INCOMPATIBLE`, naming the path, instead of the
+cleanup silently never running. The check does not cover a plugin that rewrites Better Auth's
+options during its own initialization, nor a path disabled at the HTTP layer with `disabledPaths`.
+With `memberRemoval: "retain"` nothing is checked.
 
 ### Delegated operations
 
@@ -773,8 +775,10 @@ On the server the provider renders `fallback` and reads nothing.
 
 ## Verified behaviour
 
-The package tests run against a real Better Auth server at the version `bun.lock` pins (1.7.29);
-the minimum of the supported range, 1.7.14, is not run separately. The PostgreSQL 18 suites run with
+The package tests run against a real Better Auth server. In an ordinary checkout and on pull
+requests that is the version `bun.lock` pins (1.7.29); the compatibility matrix (docs/MAINTAINING.md)
+runs the same suites against other releases, the range's minimum 1.7.14 among them. The PostgreSQL 18
+suites run with
 `ROLEBOOK_POSTGRES_TEST_URL`.
 
 - `tests/core-adapters.test.ts` runs the `/core` binding against a real Better Auth on the built-in

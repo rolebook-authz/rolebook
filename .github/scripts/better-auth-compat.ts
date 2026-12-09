@@ -72,8 +72,15 @@ const TSC_FORBIDDEN = new Set(
 		"--init",
 	].map((flag) => flag.toLowerCase()),
 );
-/** `bun test` flags that narrow which tests run. */
-const TEST_FORBIDDEN = new Set(["--only", "-t", "--test-name-pattern"]);
+/** `bun test` flags that narrow which tests run, or run only a subset of the files. */
+const TEST_FORBIDDEN = new Set([
+	"--only",
+	"-t",
+	"--test-name-pattern",
+	"--shard",
+	"--changed",
+	"--path-ignore-patterns",
+]);
 
 export type Packument = {
 	readonly "dist-tags": Readonly<Record<string, string>>;
@@ -139,10 +146,12 @@ export function declaredPeerRange(root: string, packages: readonly string[]): st
 export async function fetchPackument(
 	registry = DEFAULT_REGISTRY,
 	fetchImpl: typeof fetch = fetch,
+	signal?: AbortSignal,
 ): Promise<Packument> {
 	const url = `${registry.replace(/\/+$/, "")}/${PACKAGE_NAME}`;
 	const response = await fetchImpl(url, {
 		headers: { accept: "application/vnd.npm.install-v1+json" },
+		...(signal === undefined ? {} : { signal }),
 	});
 	if (!response.ok) fail(`GET ${url} answered HTTP ${response.status}`);
 	const body = (await response.json()) as Partial<Packument>;
@@ -252,6 +261,10 @@ export type MatrixEntry = {
 	readonly label: string;
 	/** Why the lane could not be resolved, or "" when it was. */
 	readonly error: string;
+	/** The lane's line for a Markdown summary. */
+	readonly summary: string;
+	/** The `::error::` message of an unresolved lane, escaped; "" when it was resolved. */
+	readonly annotation: string;
 };
 
 /**
@@ -268,40 +281,68 @@ export function matrixEntry(lane: Lane, resolution: Resolution, latest?: string)
 	if (lane.advisory) notes.push("advisory");
 	if (expectedIncompatible) notes.push(`below floor ${resolution.floor}, expected incompatible`);
 	else if (!resolution.inPeerRange) notes.push(`outside peer range ${resolution.peerRange}`);
+	// A malformed `latest` only drops this diagnostic; it never unresolves the lane.
 	if (
 		lane.requirePrerelease &&
 		latest !== undefined &&
+		EXACT_VERSION.test(latest) &&
 		Bun.semver.order(resolution.version, latest) < 0
 	)
 		notes.push(`stale prerelease, older than latest ${latest}`);
-	const via = lane.spec === resolution.version || lane.spec === lane.lane ? "" : ` (${lane.spec})`;
+	const via =
+		lane.spec === resolution.version || lane.spec === lane.lane ? "" : ` (${display(lane.spec)})`;
+	const label = `${lane.lane}${via} → ${resolution.version}${notes.length > 0 ? `; ${notes.join("; ")}` : ""}`;
 	return {
 		lane: lane.lane,
-		spec: lane.spec,
+		spec: display(lane.spec),
 		version: resolution.version,
 		advisory: lane.advisory,
 		expectedIncompatible,
 		inPeerRange: resolution.inPeerRange,
-		label: `${lane.lane}${via} → ${resolution.version}${notes.length > 0 ? `; ${notes.join("; ")}` : ""}`,
+		label,
 		error: "",
+		summary: `- ${markdownText(label)}`,
+		annotation: "",
 	};
+}
+
+/** A bounded single-line display value for text that may come from a repository variable. */
+export function display(text: string, max = 60): string {
+	// Control characters and runs of whitespace become one space.
+	const line = [...text]
+		.map((char) => (char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127 ? " " : char))
+		.join("")
+		.replace(/\s+/g, " ")
+		.trim();
+	return line.length > max ? `${line.slice(0, max - 1)}…` : line;
+}
+
+/** Escapes text for a Markdown line. */
+export function markdownText(text: string): string {
+	return text.replace(/[\\`*_[\]<>|#~!{}()]/g, (char) => `\\${char}`);
+}
+
+/** Escapes text for a GitHub Actions workflow command such as `::error::`. */
+export function annotationText(text: string): string {
+	return text.replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A");
 }
 
 /** A lane that could not be resolved: its own failing matrix entry, with the reason. */
 export function unresolvedEntry(lane: Lane, reason: string): MatrixEntry {
-	const short = reason
-		.replace(/\s+/g, " ")
-		.replace(/^better-auth compat: /, "")
-		.slice(0, 160);
+	const short = display(display(reason, 1000).replace(/^better-auth compat: /, ""), 160);
+	const spec = display(lane.spec);
+	const label = `${lane.lane} (${spec}) → unresolved${lane.advisory ? "; advisory" : ""}`;
 	return {
 		lane: lane.lane,
-		spec: lane.spec,
+		spec,
 		version: "",
 		advisory: lane.advisory,
 		expectedIncompatible: false,
 		inPeerRange: false,
-		label: `${lane.lane} (${lane.spec}) → unresolved${lane.advisory ? "; advisory" : ""}`,
+		label,
 		error: short,
+		summary: `- ${markdownText(label)}: ${markdownText(short)}`,
+		annotation: annotationText(`lane ${lane.lane} (${spec}) could not be resolved: ${short}`),
 	};
 }
 
@@ -368,7 +409,12 @@ export function expandScript(
 		} else if (argv[0] === "tsc") {
 			const bypass = flags.find((flag) => TSC_FORBIDDEN.has(flag));
 			if (bypass) fail(`script "${name}" passes ${bypass}, which skips type checking`);
-			steps.push({ kind: "tsc", script: name, argv: [...argv, "--listFiles"] });
+			// An explicit --noCheck false overrides a noCheck inherited from a tsconfig.
+			steps.push({
+				kind: "tsc",
+				script: name,
+				argv: [...argv, "--noCheck", "false", "--listFiles"],
+			});
 		} else if (argv[0] === "bun" && argv[1] === "run" && argv.length === 3 && argv[2]) {
 			steps.push(...expandScript(scripts, argv[2], probe, bun, new Set([...seen, name])));
 		} else {
@@ -505,11 +551,15 @@ export function readProbeReports(directory: string): ProbeReport[] {
 		.map((file) => parseProbeReport(readFileSync(join(directory, file), "utf8")));
 }
 
+/** ANSI escape sequences (colours), built without a control character in a regex literal. */
+const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*[A-Za-z]`, "g");
+
 export function parseTestCounts(output: string): {
 	pass: number | undefined;
 	fail: number | undefined;
 	failures: string[];
 } {
+	output = output.replace(ANSI, "");
 	const count = (word: string) => {
 		const matches = [...output.matchAll(new RegExp(`^\\s*(\\d+) ${word}$`, "gm"))];
 		const last = matches.at(-1)?.[1];
@@ -572,9 +622,13 @@ export function isListFiles(argv: readonly string[]): boolean {
 
 /**
  * Runs a command, streaming its stderr live (and its stdout unless `quietStdout`) while capturing
- * both. When `signal` aborts, the child gets SIGTERM and the promise settles only once it has exited.
+ * both. When `signal` aborts, the child gets SIGTERM, then SIGKILL if it is still running after
+ * `killAfterMs`; the promise settles only once it has exited.
  */
-export function streamingRunner(quietStdout: (argv: readonly string[]) => boolean): Runner {
+export function streamingRunner(
+	quietStdout: (argv: readonly string[]) => boolean,
+	killAfterMs = 10_000,
+): Runner {
 	return (argv, options) =>
 		new Promise((resolvePromise, reject) => {
 			const [command, ...args] = argv;
@@ -586,7 +640,11 @@ export function streamingRunner(quietStdout: (argv: readonly string[]) => boolea
 			let stdout = "";
 			let stderr = "";
 			const quiet = quietStdout(argv);
-			const stop = () => child.kill("SIGTERM");
+			let escalation: ReturnType<typeof setTimeout> | undefined;
+			const stop = () => {
+				child.kill("SIGTERM");
+				escalation = setTimeout(() => child.kill("SIGKILL"), killAfterMs);
+			};
 			options.signal?.addEventListener("abort", stop, { once: true });
 			if (options.signal?.aborted) stop();
 			child.stdout?.on("data", (chunk: Buffer) => {
@@ -600,6 +658,7 @@ export function streamingRunner(quietStdout: (argv: readonly string[]) => boolea
 			child.on("error", reject);
 			child.on("close", (code, signal) => {
 				options.signal?.removeEventListener("abort", stop);
+				clearTimeout(escalation);
 				resolvePromise({ exitCode: code ?? (signal ? 128 : 1), stdout, stderr, pid: child.pid });
 			});
 		});
@@ -609,22 +668,29 @@ export type Installer = (
 	directory: string,
 	version: string,
 	runner: Runner,
-	options: { readonly registry?: string | undefined; readonly signal?: AbortSignal | undefined },
+	options: { readonly registry: string; readonly signal?: AbortSignal | undefined },
 ) => Promise<{ root: string; lockText: string }>;
 
-/** Installs exactly `better-auth@version` into `directory` with this Bun, from `registry` if given. */
+/** Installs exactly `better-auth@version` into `directory` with this Bun, from `registry`. */
 export const bunInstaller: Installer = async (directory, version, runner, options) => {
 	writeFileSync(
 		join(directory, "package.json"),
 		`${JSON.stringify({ name: "rolebook-better-auth-compat", private: true, dependencies: { [PACKAGE_NAME]: version } }, null, 2)}\n`,
 	);
-	const argv = [process.execPath, "install", "--ignore-scripts", "--save-text-lockfile"];
-	if (options.registry !== undefined) argv.push("--registry", options.registry);
+	const argv = [
+		process.execPath,
+		"install",
+		"--ignore-scripts",
+		"--save-text-lockfile",
+		"--registry",
+		options.registry,
+	];
 	const result = await runner(argv, {
 		cwd: directory,
 		env: { ...process.env },
 		signal: options.signal,
 	});
+	options.signal?.throwIfAborted();
 	if (result.exitCode !== 0)
 		fail(`bun install better-auth@${version} failed (exit ${result.exitCode})`);
 	return {
@@ -651,13 +717,15 @@ export function sha512Integrity(bytes: Uint8Array): string {
 	return `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
 }
 
+/** Regular files under `directory`; any other entry (a symlink, a device) is refused, not followed. */
 function filesUnder(directory: string): string[] {
 	const out: string[] = [];
 	const walk = (current: string) => {
 		for (const entry of readdirSync(current, { withFileTypes: true })) {
 			const path = join(current, entry.name);
 			if (entry.isDirectory()) walk(path);
-			else out.push(relative(directory, path));
+			else if (entry.isFile()) out.push(relative(directory, path));
+			else fail(`${path} is not a regular file or directory`);
 		}
 	};
 	walk(directory);
@@ -674,8 +742,9 @@ export async function verifyInstalledTarball(
 	resolution: Pick<Resolution, "version" | "integrity" | "tarball">,
 	scratch: string,
 	fetchImpl: typeof fetch = fetch,
+	signal?: AbortSignal,
 ): Promise<void> {
-	const response = await fetchImpl(resolution.tarball);
+	const response = await fetchImpl(resolution.tarball, signal === undefined ? {} : { signal });
 	if (!response.ok) fail(`GET ${resolution.tarball} answered HTTP ${response.status}`);
 	const bytes = new Uint8Array(await response.arrayBuffer());
 	const published = resolution.integrity.split(/\s+/).find((entry) => entry.startsWith("sha512-"));
@@ -809,38 +878,134 @@ export function markerPath(root: string): string {
 }
 
 /**
- * Restores and re-verifies the links, and removes the marker only when every link is back in its
- * installed state. Returns what is still wrong.
+ * Why the links are not back where `links` recorded them: each one must point at exactly its saved
+ * target and be in its installed state.
  */
+export function linkMismatches(
+	root: string,
+	packages: readonly string[],
+	pinned: string,
+	links: readonly Link[],
+): string[] {
+	const problems = packages.flatMap((pkg) => linkProblem(root, pkg, pinned) ?? []);
+	for (const link of links) {
+		let target: string | undefined;
+		try {
+			target = readlinkSync(link.path);
+		} catch {
+			// Reported by linkProblem.
+		}
+		if (target !== undefined && target !== link.target)
+			problems.push(`${link.path} points at ${target}, not its saved target ${link.target}`);
+	}
+	return problems;
+}
+
+/** Restores the links and verifies them. Returns what is still wrong. */
 export function restoreWorkspace(
 	root: string,
 	packages: readonly string[],
 	pinned: string,
 	links: readonly Link[],
 ): string[] {
-	const problems = restoreLinks(links);
-	for (const pkg of packages) {
-		const problem = linkProblem(root, pkg, pinned);
-		if (problem !== undefined) problems.push(problem);
+	return [...restoreLinks(links), ...linkMismatches(root, packages, pinned, links)];
+}
+
+/** Whether a process with this PID is running (a process of another user counts). */
+export function pidAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "EPERM";
 	}
-	if (problems.length === 0) rmSync(markerPath(root), { force: true });
-	else problems.push(`the marker ${markerPath(root)} was kept; run the recover command or bun ci`);
-	return problems;
+}
+
+type Marker = { readonly pid: number; readonly links: readonly Link[] };
+
+/**
+ * Takes the marker as an exclusive lock: created atomically, refused when it exists. It records this
+ * process and the original links.
+ */
+export function acquireMarker(root: string, links: readonly Link[]): void {
+	const marker: Marker = { pid: process.pid, links };
+	try {
+		writeFileSync(markerPath(root), `${JSON.stringify(marker, null, 2)}\n`, { flag: "wx" });
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+		fail(
+			`${markerPath(root)} exists: another run is active or an earlier run did not finish restoring the workspace. Run "bun run compat:better-auth -- recover".`,
+		);
+	}
+}
+
+/** Removes the marker if this process owns it. */
+function releaseMarker(root: string): void {
+	const marker = readJson<Partial<Marker>>(markerPath(root));
+	if (marker.pid !== process.pid)
+		fail(`${markerPath(root)} belongs to PID ${String(marker.pid)}, not this run; it was kept`);
+	rmSync(markerPath(root));
 }
 
 /**
- * Puts back the links a marker records (after a run that was killed) and verifies them. Without a
- * marker it only verifies them.
+ * After a killed run: verifies the links, and with a marker left behind puts back the links it
+ * records. Refused while the recorded run is alive. The permitted link paths come from the checkout,
+ * never from the marker, and the whole record is validated before anything is written; when the
+ * links already verify, the stale marker is only removed.
  */
 export function recoverWorkspace(
 	root: string,
 	packages: readonly string[] = DEFAULT_PACKAGES,
+	isAlive: (pid: number) => boolean = pidAlive,
 ): string[] {
 	const marker = markerPath(root);
 	const pinned = lockedVersion(readFileSync(join(root, "bun.lock"), "utf8"));
-	if (!existsSync(marker)) return packages.flatMap((pkg) => linkProblem(root, pkg, pinned) ?? []);
-	const recorded = readJson<{ links?: Link[] }>(marker).links ?? [];
-	return restoreWorkspace(root, packages, pinned, recorded);
+	const current = packages.flatMap((pkg) => linkProblem(root, pkg, pinned) ?? []);
+	if (!existsSync(marker)) return current;
+	let record: { pid?: unknown; links?: unknown } = {};
+	try {
+		record = readJson<typeof record>(marker) ?? {};
+	} catch {
+		// An unreadable record restores nothing; the links may still verify.
+	}
+	if (typeof record.pid === "number" && record.pid !== process.pid && isAlive(record.pid))
+		fail(`the run that owns ${marker} (PID ${record.pid}) is still running; recover after it ends`);
+	if (current.length === 0) {
+		rmSync(marker);
+		return [];
+	}
+	const kept = `the marker ${marker} was kept; run bun ci, then recover again`;
+	const permitted = packages.map((pkg) => join(root, pkg, "node_modules", PACKAGE_NAME));
+	const links = Array.isArray(record.links) ? (record.links as unknown[]) : [];
+	const store = `${realpathSync(join(root, "node_modules"))}${sep}`;
+	const invalid: string[] = [];
+	const valid: Link[] = [];
+	for (const path of permitted) {
+		const entry = links.find(
+			(link) => typeof link === "object" && link !== null && (link as Link).path === path,
+		) as Partial<Link> | undefined;
+		const target = entry?.target;
+		if (typeof target !== "string") {
+			invalid.push(`the marker records no target for ${path}`);
+			continue;
+		}
+		let real = "";
+		try {
+			real = realpathSync(resolve(dirname(path), target));
+		} catch {
+			// Reported below.
+		}
+		if (!real.startsWith(store) || versionAt(real) !== pinned)
+			invalid.push(`the marker's target ${target} for ${path} is not the locked ${pinned} install`);
+		else valid.push({ path, target });
+	}
+	if (links.length !== permitted.length)
+		invalid.push("the marker does not record exactly the checkout's links");
+	if (invalid.length > 0) return [...current, ...invalid, kept];
+	const problems = restoreWorkspace(root, packages, pinned, valid);
+	if (problems.length > 0) return [...problems, kept];
+	rmSync(marker);
+	return [];
 }
 
 export type CompatOptions = {
@@ -875,10 +1040,12 @@ export async function resolveForWorkspace(
 		readonly registry?: string | undefined;
 		readonly fetchImpl?: typeof fetch | undefined;
 		readonly packument?: Packument | undefined;
+		readonly signal?: AbortSignal | undefined;
 	} = {},
 ): Promise<Resolution> {
 	const packument =
-		options.packument ?? (await fetchPackument(options.registry, options.fetchImpl));
+		options.packument ??
+		(await fetchPackument(options.registry, options.fetchImpl, options.signal));
 	return resolveSpec(spec, packument, workspaceContext(root, options.packages));
 }
 
@@ -893,10 +1060,26 @@ export function workspaceContext(
 	};
 }
 
-/** An error thrown by a run, with whatever the cleanup could not put right. */
-export type CompatError = Error & { readonly restoreProblems: readonly string[] };
+/**
+ * An error thrown by a run: whether it had moved the links, and whatever the cleanup could not put
+ * right.
+ */
+export type CompatError = Error & {
+	readonly swapped: boolean;
+	readonly restoreProblems: readonly string[];
+};
 
-/** One compatibility run. Every end of it, an abort included, goes through the same cleanup. */
+/** What a required script must run: `test*` only `bun test`, `typecheck*` only `tsc`. */
+function requiredKind(script: string): Step["kind"] | undefined {
+	if (script.startsWith("test")) return "test";
+	if (script.startsWith("typecheck")) return "tsc";
+	return undefined;
+}
+
+/**
+ * One compatibility run. Every end of it, an abort included, goes through the same cleanup, whose
+ * stages all run even when one of them throws.
+ */
 export async function runCompat(options: CompatOptions): Promise<CompatResult> {
 	const root = resolve(options.root);
 	const packages = options.packages ?? DEFAULT_PACKAGES;
@@ -908,32 +1091,32 @@ export async function runCompat(options: CompatOptions): Promise<CompatResult> {
 	const probe = options.probe ?? PROBE_PATH;
 	const env = options.env ?? { ...process.env };
 	const signal = options.signal;
+	// One registry for the resolution, the tarball and the install.
+	const registry = options.registry ?? DEFAULT_REGISTRY;
 	if (!env.ROLEBOOK_POSTGRES_TEST_URL)
 		fail(
 			"ROLEBOOK_POSTGRES_TEST_URL is not set; the PostgreSQL suites are part of the matrix and may not be skipped",
 		);
-	if (existsSync(markerPath(root)))
-		fail(
-			`${markerPath(root)} exists: an earlier run did not finish restoring the workspace. Run "bun run compat:better-auth -- recover" or bun ci.`,
-		);
-	const resolution = await resolveForWorkspace(root, options.spec, {
-		packages,
-		registry: options.registry,
-		fetchImpl: options.fetchImpl,
-	});
-	log(
-		`Better Auth "${options.spec}" resolved to ${resolution.version} (${resolution.source}; peer range ${resolution.peerRange}: ${resolution.inPeerRange ? "inside" : "outside"})`,
-	);
 	const pinned = lockedVersion(readFileSync(join(root, "bun.lock"), "utf8"));
 	const links = workspaceLinks(root, packages, pinned);
-	const manifests = packages.map((pkg) => {
+	// Every cell is known, and of the kind its script promises, before anything is written.
+	const cells = packages.map((pkg) => {
 		const manifest = readJson<{ scripts?: Record<string, string> }>(
 			join(root, pkg, "package.json"),
 		);
 		const missing = scripts.filter((script) => manifest.scripts?.[script] === undefined);
 		if (missing.length > 0)
 			fail(`${pkg} does not define the required script(s) ${missing.join(", ")}`);
-		return { pkg, scripts: manifest.scripts ?? {} };
+		const steps = scripts.flatMap((script) => {
+			const expanded = expandScript(manifest.scripts ?? {}, script, probe);
+			const kind = requiredKind(script);
+			if (kind !== undefined && !expanded.every((step) => step.kind === kind))
+				fail(
+					`${pkg} script "${script}" must run only ${kind === "test" ? "bun test" : "tsc"}, but it runs ${expanded.map((step) => (step.argv[0] === "tsc" ? "tsc" : "bun test")).join(", ")}`,
+				);
+			return expanded;
+		});
+		return { pkg, steps };
 	});
 	const base = safeWorkBase(options.workDir ?? tmpdir(), root);
 	const committed = [
@@ -942,22 +1125,33 @@ export async function runCompat(options: CompatOptions): Promise<CompatResult> {
 		...packages.map((pkg) => join(root, pkg, "package.json")),
 	];
 	const before = fingerprint(committed);
-	mkdirSync(base, { recursive: true });
-	const runDir = mkdtempSync(join(base, "rolebook-better-auth-compat-"));
-	const installDir = join(runDir, "install");
-	mkdirSync(installDir);
+	acquireMarker(root, links);
 	const steps: StepResult[] = [];
 	const problems: string[] = [];
 	const restoreProblems: string[] = [];
+	let runDir: string | undefined;
 	let installedRoot = "";
 	let swapped = false;
+	let resolution: Resolution | undefined;
 	let thrown: unknown;
 	try {
-		const installed = await installer(installDir, resolution.version, runner, {
-			registry: options.registry,
+		resolution = await resolveForWorkspace(root, options.spec, {
+			packages,
+			registry,
+			fetchImpl: options.fetchImpl,
 			signal,
 		});
-		signal?.throwIfAborted();
+		log(
+			`Better Auth "${options.spec}" resolved to ${resolution.version} (${resolution.source}; peer range ${resolution.peerRange}: ${resolution.inPeerRange ? "inside" : "outside"})`,
+		);
+		mkdirSync(base, { recursive: true });
+		runDir = mkdtempSync(join(base, "rolebook-better-auth-compat-"));
+		const installDir = join(runDir, "install");
+		mkdirSync(installDir);
+		const installed = await installer(installDir, resolution.version, runner, {
+			registry,
+			signal,
+		});
 		installedRoot = realpathSync(installed.root);
 		const installedVersion = versionAt(installedRoot);
 		if (installedVersion !== resolution.version)
@@ -967,13 +1161,12 @@ export async function runCompat(options: CompatOptions): Promise<CompatResult> {
 			fail(
 				`the isolated install recorded integrity ${locked}, but the registry published ${resolution.integrity}`,
 			);
-		await verifyInstalledTarball(installedRoot, resolution, runDir, options.fetchImpl);
+		await verifyInstalledTarball(installedRoot, resolution, runDir, options.fetchImpl, signal);
 		log(`Installed better-auth@${resolution.version} at ${installedRoot}, matching its tarball`);
-		// The marker goes first: a run killed while the links are moved leaves it behind.
-		writeFileSync(markerPath(root), `${JSON.stringify({ pid: process.pid, links }, null, 2)}\n`);
+		signal?.throwIfAborted();
 		swapped = true;
 		for (const link of links) pointLink(link.path, installedRoot);
-		for (const { pkg, scripts: packageScripts } of manifests) {
+		for (const { pkg, steps: packageSteps } of cells) {
 			const directory = join(root, pkg);
 			// Resolution from the workspace itself must already land on the requested install.
 			const resolved = dirname(Bun.resolveSync(`${PACKAGE_NAME}/package.json`, directory));
@@ -982,39 +1175,60 @@ export async function runCompat(options: CompatOptions): Promise<CompatResult> {
 				version: resolution.version,
 			});
 			if (staticProblems.length > 0) fail(`${pkg}: ${staticProblems.join("; ")}`);
-			for (const script of scripts) {
-				for (const step of expandScript(packageScripts, script, probe)) {
-					signal?.throwIfAborted();
-					steps.push(
-						await runStep({
-							pkg,
-							directory,
-							root,
-							step,
-							runner,
-							env,
-							runDir,
-							signal,
-							mustLoadAtRuntime: mustLoadAtRuntime.includes(pkg),
-							expected: { root: installedRoot, version: resolution.version },
-							log,
-						}),
-					);
-				}
+			for (const step of packageSteps) {
+				signal?.throwIfAborted();
+				steps.push(
+					await runStep({
+						pkg,
+						directory,
+						root,
+						step,
+						runner,
+						env,
+						runDir,
+						signal,
+						mustLoadAtRuntime: mustLoadAtRuntime.includes(pkg),
+						expected: { root: installedRoot, version: resolution.version },
+						log,
+					}),
+				);
 			}
 		}
 	} catch (error) {
 		thrown = error;
 	}
-	if (swapped) restoreProblems.push(...restoreWorkspace(root, packages, pinned, links));
-	const after = fingerprint(committed);
-	for (const path of committed)
-		if (before[path] !== after[path]) restoreProblems.push(`${path} changed during the run`);
+	// The single cleanup. Each stage runs even when an earlier one throws.
+	const stage = (name: string, action: () => void) => {
+		try {
+			action();
+		} catch (error) {
+			restoreProblems.push(`${name}: ${messageOf(error)}`);
+		}
+	};
+	stage("restoring the links", () => {
+		if (swapped) restoreProblems.push(...restoreWorkspace(root, packages, pinned, links));
+	});
+	stage("comparing the committed manifests", () => {
+		const after = fingerprint(committed);
+		for (const path of committed)
+			if (before[path] !== after[path]) restoreProblems.push(`${path} changed during the run`);
+	});
+	stage("releasing the marker", () => {
+		// Only once everything verified: otherwise the marker stays for recover.
+		if (restoreProblems.length === 0) releaseMarker(root);
+		else
+			restoreProblems.push(
+				`the marker ${markerPath(root)} was kept; run "bun run compat:better-auth -- recover"`,
+			);
+	});
+	stage("removing the run directory", () => {
+		if (runDir !== undefined && !options.keep) rmSync(runDir, { recursive: true, force: true });
+	});
 	for (const problem of restoreProblems) log(`✗ restore: ${problem}`);
-	if (!options.keep) rmSync(runDir, { recursive: true, force: true });
-	if (thrown !== undefined) {
+	if (thrown !== undefined || resolution === undefined) {
 		const error = (thrown instanceof Error ? thrown : new Error(String(thrown))) as CompatError;
 		Object.defineProperty(error, "restoreProblems", { value: restoreProblems, enumerable: true });
+		Object.defineProperty(error, "swapped", { value: swapped, enumerable: true });
 		throw error;
 	}
 	const ok =
@@ -1058,6 +1272,9 @@ async function runStep(input: {
 		...input.env,
 		PATH: [...bin, input.env.PATH ?? ""].join(delimiter),
 		ROLEBOOK_REQUIRE_POSTGRES: "1",
+		// Plain output: the pass/fail totals are parsed.
+		NO_COLOR: "1",
+		FORCE_COLOR: "0",
 		[REPORT_DIR_ENV]: reportDir,
 	};
 	const result = await runner(step.argv, { cwd: directory, env, signal: input.signal });
@@ -1173,12 +1390,18 @@ export function failureSummary(input: {
 	readonly advisory?: boolean | undefined;
 	readonly error: unknown;
 }): string {
-	const restoreProblems = (input.error as Partial<CompatError> | undefined)?.restoreProblems ?? [];
+	const error = input.error as Partial<CompatError> | undefined;
+	const restoreProblems = error?.restoreProblems ?? [];
+	let workspace: string;
+	if (restoreProblems.length > 0)
+		workspace = `Workspace restored: NO: ${restoreProblems.join("; ")}`;
+	else if (error?.swapped === true) workspace = "Workspace restored: yes";
+	else workspace = "Workspace: links not moved by this run";
 	const lines = [
-		`### Better Auth \`${input.spec}\`${input.lane ? ` (lane ${input.lane})` : ""}: ERROR${input.advisory ? " (advisory)" : ""}`,
+		`### Better Auth ${markdownText(display(input.spec))}${input.lane ? ` (lane ${input.lane})` : ""}: ERROR${input.advisory ? " (advisory)" : ""}`,
 		"",
-		`- ${messageOf(input.error)}`,
-		`- Workspace restored: ${restoreProblems.length === 0 ? "yes" : `NO: ${restoreProblems.join("; ")}`}`,
+		`- ${markdownText(display(messageOf(input.error), 2000))}`,
+		`- ${markdownText(workspace)}`,
 	];
 	return `${lines.join("\n")}\n`;
 }

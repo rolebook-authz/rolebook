@@ -1,6 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import {
+	chmodSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -15,23 +16,28 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import {
+	acquireMarker,
+	annotationText,
 	betterAuthRoot,
 	bunInstaller,
 	type CompatError,
 	type CompatResult,
 	declaredPeerRange,
+	display,
 	expandScript,
 	failureSummary,
 	fetchPackument,
 	type Installer,
 	isListFiles,
 	type Lane,
+	linkMismatches,
 	linkProblem,
 	lockedIntegrity,
 	lockedVersion,
 	loadMismatches,
 	MARKER_NAME,
 	markerPath,
+	markdownText,
 	matrixEntry,
 	type Packument,
 	parseLanes,
@@ -39,6 +45,7 @@ import {
 	parseRunArgs,
 	parseTestCounts,
 	peerFloor,
+	pidAlive,
 	readProbeReports,
 	recoverWorkspace,
 	reportFileName,
@@ -95,7 +102,7 @@ function fakeBetterAuth(directory: string, version: string): string {
 /** A fake registry: one real gzipped tarball per version, with its real SHA-512 integrity. */
 const REGISTRY = tempDir("rolebook-ba-registry-");
 const VERSIONS = ["0.9.0-canary.1", "1.0.0", "1.1.0-rc.1", "1.2.0", "1.5.0", "2.0.0-beta.1"];
-const TARBALLS: Record<string, Uint8Array> = {};
+const TARBALLS: Record<string, Uint8Array<ArrayBuffer>> = {};
 for (const version of VERSIONS) {
 	const source = join(REGISTRY, `src-${version}`);
 	fakeBetterAuth(join(source, "package"), version);
@@ -358,6 +365,41 @@ describe("matrix lanes", () => {
 		expect(() => entry(stable)).toThrow(/must resolve to a prerelease/);
 	});
 
+	test("a malformed latest drops only the staleness note", () => {
+		const lanes = parseLanes(["next=beta", "latest"], { prerelease: ["next"] });
+		const packument = {
+			...PACKUMENT,
+			"dist-tags": { ...PACKUMENT["dist-tags"], latest: "not-a-version" },
+		};
+		const [next, latest] = resolveLanes(lanes, packument, CONTEXT);
+		expect(next).toMatchObject({ version: "2.0.0-beta.1", error: "" });
+		expect(next?.label).not.toContain("stale");
+		expect(latest?.error).toContain("not an exact version");
+	});
+
+	test("a multi-line spec is shown as one bounded line, escaped for Markdown and annotations", () => {
+		expect(display("a\n\tb\u0000c   d")).toBe("a b c d");
+		expect(display("x".repeat(80))).toBe(`${"x".repeat(59)}…`);
+		expect(markdownText("a|b <c> `d` *e*")).toBe("a\\|b \\<c\\> \\`d\\` \\*e\\*");
+		expect(annotationText("50%\r\n")).toBe("50%25%0D%0A");
+		const [next] = parseLanes(["next=beta\n::warning::x|y"], { prerelease: ["next"] });
+		if (next === undefined) throw new Error("missing lane");
+		const entry = unresolvedEntry(next, "better-auth compat: bad\nspec 100%");
+		expect(entry).toMatchObject({
+			spec: "beta ::warning::x|y",
+			label: "next (beta ::warning::x|y) → unresolved",
+			error: "bad spec 100%",
+			summary: "- next \\(beta ::warning::x\\|y\\) → unresolved: bad spec 100%",
+			annotation: "lane next (beta ::warning::x|y) could not be resolved: bad spec 100%25",
+		});
+		const [floor] = parseLanes(["floor"]);
+		if (floor === undefined) throw new Error("missing lane");
+		expect(matrixEntry(floor, resolveSpec("floor", PACKUMENT, CONTEXT))).toMatchObject({
+			summary: "- floor → 1.0.0",
+			annotation: "",
+		});
+	});
+
 	test("an unresolvable lane becomes its own failing entry and the others still resolve", () => {
 		const lanes = parseLanes(["floor", "next=bta", "latest", "canary", "pre=latest"], {
 			advisory: ["canary"],
@@ -403,6 +445,9 @@ describe("script expansion", () => {
 		showConfig: "tsc --showConfig",
 		build: "tsc -b",
 		named: "bun test -t loads tests",
+		shard: "bun test --shard=1/3 tests",
+		changed: "bun test --changed tests",
+		ignored: "bun test --path-ignore-patterns tests/a.test.ts tests",
 		only: "bun test --only tests",
 	};
 
@@ -423,7 +468,7 @@ describe("script expansion", () => {
 			{
 				kind: "tsc",
 				script: "typecheck",
-				argv: ["tsc", "-p", "tsconfig.json", "--noEmit", "--listFiles"],
+				argv: ["tsc", "-p", "tsconfig.json", "--noEmit", "--noCheck", "false", "--listFiles"],
 			},
 		]);
 	});
@@ -435,7 +480,7 @@ describe("script expansion", () => {
 		expect(() => expandScript(scripts, "other", "/p")).toThrow(/does not interpret/);
 		for (const name of ["listOnly", "noCheck", "showConfig", "build"])
 			expect(() => expandScript(scripts, name, "/p")).toThrow(/skips type checking/);
-		for (const name of ["named", "only"])
+		for (const name of ["named", "only", "shard", "changed", "ignored"])
 			expect(() => expandScript(scripts, name, "/p")).toThrow(/narrows the tests/);
 	});
 });
@@ -539,6 +584,25 @@ describe("load verification", () => {
 		expect(early.exitCode).toBe(128);
 	});
 
+	test("a child that ignores SIGTERM is killed after the grace period", async () => {
+		const runner = streamingRunner(() => false, 300);
+		const controller = new AbortController();
+		const started = Date.now();
+		const pending = runner(
+			[
+				BUN,
+				"-e",
+				"process.on('SIGTERM', () => {}); console.log('ready'); setInterval(() => {}, 1000);",
+			],
+			{ cwd: tmpdir(), env: { PATH: process.env.PATH }, signal: controller.signal },
+		);
+		setTimeout(() => controller.abort(), 500);
+		const result = await pending;
+		expect(result.exitCode).toBe(128);
+		expect(Date.now() - started).toBeLessThan(10_000);
+		expect(() => process.kill(result.pid ?? 0, 0)).toThrow();
+	});
+
 	test("reads bun test counts and failed test names", () => {
 		const output = [
 			"(pass) a > b [1.00ms]",
@@ -554,6 +618,12 @@ describe("load verification", () => {
 			failures: ["suite > broken", "other"],
 		});
 		expect(parseTestCounts("")).toEqual({ pass: undefined, fail: undefined, failures: [] });
+		const esc = String.fromCharCode(27);
+		expect(
+			parseTestCounts(
+				`${esc}[31m(fail)${esc}[0m x\n${esc}[32m 4 pass${esc}[0m\n${esc}[31m 1 fail${esc}[0m\n`,
+			),
+		).toEqual({ pass: 4, fail: 1, failures: ["x"] });
 	});
 
 	test("the isolated lockfile records the installed tarball's integrity", () => {
@@ -591,6 +661,17 @@ describe("installed tarball verification", () => {
 		await expect(
 			verifyInstalledTarball(incomplete, resolution, scratch(), fetchOk),
 		).rejects.toThrow(/missing index.js/);
+	});
+
+	test("refuses an installed entry that is a symlink, even to identical content", async () => {
+		const linked = install();
+		const copy = join(dirname(linked), "index-copy.js");
+		writeFileSync(copy, readFileSync(join(linked, "index.js")));
+		rmSync(join(linked, "index.js"));
+		symlinkSync(copy, join(linked, "index.js"));
+		await expect(verifyInstalledTarball(linked, resolution, scratch(), fetchOk)).rejects.toThrow(
+			/index.js is not a regular file or directory/,
+		);
 	});
 
 	test("refuses a tarball that does not match the published integrity, or cannot be read", async () => {
@@ -678,42 +759,129 @@ describe("workspace links", () => {
 		expect(() => workspaceLinks(root, ["packages/app"], PINNED)).toThrow(/outside the workspace/);
 	});
 
-	test("restore reports a link it cannot put back, and keeps the marker until all are verified", () => {
+	test("restore reports a link it cannot put back, and a link that is not exactly its saved target", () => {
 		const { root, store, packages } = workspace();
-		const problems = restoreLinks([
-			{ path: join(root, "missing", "dir", "better-auth"), target: store },
-		]);
-		expect(problems).toHaveLength(1);
-		writeFileSync(markerPath(root), "{}");
+		const missing = { path: join(root, "missing", "dir", "better-auth"), target: store };
+		expect(restoreLinks([missing])).toHaveLength(1);
 		const links = workspaceLinks(root, packages, PINNED);
-		const kept = restoreWorkspace(root, packages, PINNED, [
-			...links,
-			{ path: join(root, "missing", "dir", "better-auth"), target: store },
-		]);
-		expect(kept.at(-1)).toContain("was kept");
-		expect(existsSync(markerPath(root))).toBe(true);
+		expect(restoreWorkspace(root, packages, PINNED, [...links, missing]).join("\n")).toContain(
+			"missing/dir/better-auth",
+		);
 		expect(restoreWorkspace(root, packages, PINNED, links)).toEqual([]);
-		expect(existsSync(markerPath(root))).toBe(false);
+		// Another copy of the locked version inside node_modules is the right version, not the saved link.
+		const copy = fakeBetterAuth(join(root, "node_modules", ".store", "copy"), PINNED);
+		const app = links[0];
+		if (app === undefined) throw new Error("missing link");
+		rmSync(app.path);
+		symlinkSync(copy, app.path);
+		expect(linkProblem(root, "packages/app", PINNED)).toBeUndefined();
+		expect(linkMismatches(root, packages, PINNED, links)).toEqual([
+			`${app.path} points at ${copy}, not its saved target ${store}`,
+		]);
+	});
+
+	test("the marker is an exclusive lock: only one run can hold it", () => {
+		const { root, packages } = workspace();
+		const links = workspaceLinks(root, packages, PINNED);
+		acquireMarker(root, links);
+		expect(JSON.parse(readFileSync(markerPath(root), "utf8"))).toEqual({ pid: process.pid, links });
+		expect(() => acquireMarker(root, links)).toThrow(/another run is active/);
+		expect(basename(markerPath(root))).toBe(MARKER_NAME);
+		rmSync(markerPath(root));
+		const modules = join(root, "node_modules");
+		chmodSync(modules, 0o555);
+		try {
+			expect(() => acquireMarker(root, links)).toThrow(/EACCES/);
+		} finally {
+			chmodSync(modules, 0o755);
+		}
+		expect(pidAlive(process.pid)).toBe(true);
+		expect(pidAlive(2 ** 30)).toBe(false);
 	});
 
 	test("recover puts back the links a killed run recorded in its marker", () => {
 		const { root, store, packages } = workspace();
 		expect(recoverWorkspace(root, packages)).toEqual([]);
 		const links = workspaceLinks(root, packages, PINNED);
-		writeFileSync(markerPath(root), JSON.stringify({ pid: 1, links }));
+		writeFileSync(markerPath(root), JSON.stringify({ pid: 2 ** 30, links }));
 		const temp = fakeBetterAuth(join(tempDir("rolebook-ba-killed-"), "ba"), "1.2.0");
 		for (const link of links) {
 			rmSync(link.path);
 			symlinkSync(temp, link.path);
 		}
-		expect(recoverWorkspace(root, packages)).toHaveLength(0);
+		expect(recoverWorkspace(root, packages)).toEqual([]);
 		expectInstalledState(root, store);
-		writeFileSync(markerPath(root), "{}");
-		const link = join(root, "packages", "app", "node_modules", "better-auth");
-		rmSync(link);
-		symlinkSync(temp, link);
-		expect(recoverWorkspace(root, packages).join("\n")).toContain("outside the workspace install");
-		expect(basename(markerPath(root))).toBe(MARKER_NAME);
+	});
+
+	test("recover is refused while the run that owns the marker is alive", () => {
+		const { root, packages } = workspace();
+		const links = workspaceLinks(root, packages, PINNED);
+		writeFileSync(markerPath(root), JSON.stringify({ pid: 4242, links }));
+		expect(() => recoverWorkspace(root, packages, (pid) => pid === 4242)).toThrow(
+			/PID 4242\) is still running/,
+		);
+		expect(existsSync(markerPath(root))).toBe(true);
+	});
+
+	test("a stale marker on a healthy checkout is removed without rewriting any link", () => {
+		const { root, store, packages } = workspace();
+		writeFileSync(
+			markerPath(root),
+			JSON.stringify({ pid: 2 ** 30, links: [{ path: "/etc/passwd", target: "/tmp" }] }),
+		);
+		expect(recoverWorkspace(root, packages)).toEqual([]);
+		expectInstalledState(root, store);
+		writeFileSync(markerPath(root), "not json");
+		expect(recoverWorkspace(root, packages)).toEqual([]);
+		expect(existsSync(markerPath(root))).toBe(false);
+	});
+
+	test("a marker record that is not exactly the checkout's links is refused before any write", () => {
+		const { root, store, packages } = workspace();
+		const links = workspaceLinks(root, packages, PINNED);
+		const temp = fakeBetterAuth(join(tempDir("rolebook-ba-broken-"), "ba"), "1.2.0");
+		const app = join(root, "packages", "app", "node_modules", "better-auth");
+		rmSync(app);
+		symlinkSync(temp, app);
+		const records = [
+			[
+				{ pid: 2 ** 30, links: [...links, { path: "/elsewhere/better-auth", target: store }] },
+				/exactly/,
+			],
+			[{ pid: 2 ** 30, links: [links[0]] }, /no target for .*packages\/lib/],
+			[{ pid: 2 ** 30, links: links.map((link) => ({ ...link, target: temp })) }, /not the locked/],
+			[
+				{ pid: 2 ** 30, links: links.map((link) => ({ ...link, target: "/nowhere" })) },
+				/not the locked/,
+			],
+			["not json", /no target/],
+		] as const;
+		for (const [record, message] of records) {
+			writeFileSync(markerPath(root), typeof record === "string" ? record : JSON.stringify(record));
+			const problems = recoverWorkspace(root, packages).join("\n");
+			expect(problems).toMatch(message);
+			expect(problems).toContain("was kept");
+			expect(readlinkSync(app)).toBe(temp);
+		}
+		// bun ci repairs the link, after which recover only clears the marker.
+		rmSync(app);
+		symlinkSync(store, app);
+		expect(recoverWorkspace(root, packages)).toEqual([]);
+		expectInstalledState(root, store);
+	});
+
+	test("recover reports a link that still does not verify after restoring", () => {
+		const { root, store, packages } = workspace();
+		const links = workspaceLinks(root, packages, PINNED);
+		writeFileSync(markerPath(root), JSON.stringify({ pid: 2 ** 30, links }));
+		const app = join(root, "packages", "app", "node_modules", "better-auth");
+		rmSync(app);
+		// The checkout's link location is no longer writable as a link: a directory sits there.
+		mkdirSync(join(app, "inner"), { recursive: true });
+		const problems = recoverWorkspace(root, packages).join("\n");
+		expect(problems).toContain("was kept");
+		rmSync(app, { recursive: true });
+		symlinkSync(store, app);
 	});
 });
 
@@ -742,12 +910,10 @@ describe("isolated install", () => {
 			"--registry",
 			"https://registry.example",
 		]);
-		await bunInstaller(directory, "1.2.0", runner, {});
-		expect(calls[1]).not.toContain("--registry");
 		const failing: Runner = async () => ({ exitCode: 1, stdout: "", stderr: "", pid: 1 });
-		await expect(bunInstaller(directory, "1.2.0", failing, {})).rejects.toThrow(
-			/failed \(exit 1\)/,
-		);
+		await expect(
+			bunInstaller(directory, "1.2.0", failing, { registry: "https://r" }),
+		).rejects.toThrow(/failed \(exit 1\)/);
 	});
 });
 
@@ -758,7 +924,12 @@ describe("compatibility runs", () => {
 			/ROLEBOOK_POSTGRES_TEST_URL is not set/,
 		);
 		writeFileSync(markerPath(root), "{}");
-		await expect(runCompat(base(root))).rejects.toThrow(/did not finish restoring/);
+		const held = await rejection(runCompat({ ...base(root), packages: ["packages/app"] }));
+		expect(held.message).toMatch(/another run is active/);
+		expect(held.swapped).toBeFalsy();
+		expect(failureSummary({ spec: "latest", error: held })).toContain(
+			"Workspace: links not moved by this run",
+		);
 		rmSync(markerPath(root));
 		const manifest = join(root, "packages", "lib", "package.json");
 		const parsed = JSON.parse(readFileSync(manifest, "utf8"));
@@ -941,6 +1112,128 @@ describe("compatibility runs", () => {
 		expect(result.ok).toBe(false);
 		expect(result.restored).toBe(false);
 		expect(result.restoreProblems[0]).toContain("changed during the run");
+		expect(result.restoreProblems.at(-1)).toContain("was kept");
+		expect(readlinkSync(join(root, "packages/app/node_modules/better-auth"))).toBe(store);
+		// The links verify, so recover only clears the kept marker.
+		expect(recoverWorkspace(root, ["packages/app"])).toEqual([]);
+		expectInstalledState(root, store);
+	});
+
+	test("a cleanup stage that throws does not stop the later stages, and every error is reported", async () => {
+		const { root, store } = workspace();
+		const manifest = join(root, "packages/app/package.json");
+		const workDir = tempDir("rolebook-ba-stages-");
+		const result = await runCompat({
+			...base(root),
+			packages: ["packages/app"],
+			scripts: ["typecheck"],
+			workDir,
+			runner: async (argv, options) => {
+				if (argv[0] === "tsc") {
+					writeFileSync(markerPath(root), JSON.stringify({ pid: 2 ** 30, links: [] }));
+					rmSync(manifest);
+				}
+				return linkedTypes(argv, options);
+			},
+		});
+		const problems = result.restoreProblems.join("\n");
+		expect(problems).toContain("comparing the committed manifests: ");
+		expect(problems).toContain("was kept");
+		expect(readdirSync(workDir)).toEqual([]);
+		expect(readlinkSync(join(root, "packages/app/node_modules/better-auth"))).toBe(store);
+	});
+
+	test("the marker is released only by its owner", async () => {
+		const { root } = workspace();
+		const result = await runCompat({
+			...base(root),
+			packages: ["packages/app"],
+			scripts: ["typecheck"],
+			runner: async (argv, options) => {
+				if (argv[0] === "tsc")
+					writeFileSync(markerPath(root), JSON.stringify({ pid: 2 ** 30, links: [] }));
+				return linkedTypes(argv, options);
+			},
+		});
+		expect(result.restoreProblems).toEqual([
+			`releasing the marker: better-auth compat: ${markerPath(root)} belongs to PID ${2 ** 30}, not this run; it was kept`,
+		]);
+		expect(existsSync(markerPath(root))).toBe(true);
+	});
+
+	test("two runs started together: the second is refused by the first one's marker", async () => {
+		const { root, store } = workspace();
+		const options = { ...base(root), packages: ["packages/app"], scripts: ["typecheck"] };
+		const [first, second] = await Promise.allSettled([runCompat(options), runCompat(options)]);
+		expect(first.status).toBe("fulfilled");
+		expect(second.status).toBe("rejected");
+		expect(second.status === "rejected" && String(second.reason)).toContain(
+			"another run is active",
+		);
+		expectInstalledState(root, store);
+	});
+
+	test("a required script must run checks of its own kind", async () => {
+		const { root, store } = workspace();
+		const manifest = join(root, "packages/app/package.json");
+		const original = readFileSync(manifest, "utf8");
+		const scripts = JSON.parse(original).scripts;
+		for (const [name, body, message] of [
+			["test", "tsc -p tsconfig.json", /"test" must run only bun test, but it runs tsc/],
+			["typecheck", "bun test tests", /"typecheck" must run only tsc, but it runs bun test/],
+		] as const) {
+			writeFileSync(
+				manifest,
+				JSON.stringify({ ...JSON.parse(original), scripts: { ...scripts, [name]: body } }),
+			);
+			await expect(runCompat({ ...base(root), packages: ["packages/app"] })).rejects.toThrow(
+				message,
+			);
+		}
+		writeFileSync(manifest, original);
+		expectInstalledState(root, store);
+	});
+
+	test("forced colour output still yields the pass/fail totals", async () => {
+		const { root } = workspace();
+		const result = await runCompat({
+			...base(root),
+			env: { ...ENV, FORCE_COLOR: "1" },
+			packages: ["packages/app"],
+			scripts: ["test"],
+		});
+		expect(result.ok).toBe(true);
+		expect(result.steps[0]).toMatchObject({ pass: 1, fail: 0 });
+	});
+
+	test("the registry fetches and the install see the abort signal", async () => {
+		const { root, store } = workspace();
+		const seen: (AbortSignal | undefined)[] = [];
+		const watching = (async (url: string, init?: RequestInit) => {
+			seen.push(init?.signal ?? undefined);
+			return fetchOk(url);
+		}) as unknown as typeof fetch;
+		const controller = new AbortController();
+		const error = await rejection(
+			runCompat({
+				...base(root),
+				packages: ["packages/app"],
+				fetchImpl: watching,
+				signal: controller.signal,
+				installer: async (directory, version, runner, options) => {
+					expect(options).toEqual({
+						registry: "https://registry.npmjs.org",
+						signal: controller.signal,
+					});
+					const installed = await fakeInstaller(version)(directory, version, runner, options);
+					controller.abort(new Error("stopped before the swap"));
+					return installed;
+				},
+			}),
+		);
+		expect(seen).toEqual([controller.signal, controller.signal]);
+		expect(error.message).toBe("stopped before the swap");
+		expect(error.swapped).toBe(false);
 		expectInstalledState(root, store);
 	});
 
@@ -1047,10 +1340,14 @@ describe("run arguments and summaries", () => {
 			restoreProblems: ["a link"],
 		});
 		expect(failureSummary({ spec: "canary", lane: "canary", advisory: true, error })).toBe(
-			"### Better Auth `canary` (lane canary): ERROR (advisory)\n\n- better-auth compat: dist-tag gone\n- Workspace restored: NO: a link\n",
+			"### Better Auth canary (lane canary): ERROR (advisory)\n\n- better-auth compat: dist-tag gone\n- Workspace restored: NO: a link\n",
 		);
 		expect(failureSummary({ spec: "1.2.0", error: "plain" })).toContain(
-			"### Better Auth `1.2.0`: ERROR\n\n- plain\n- Workspace restored: yes",
+			"### Better Auth 1.2.0: ERROR\n\n- plain\n- Workspace: links not moved by this run",
+		);
+		const swapped = Object.assign(new Error("x"), { swapped: true, restoreProblems: [] });
+		expect(failureSummary({ spec: "a|b\n<i>", error: swapped })).toBe(
+			"### Better Auth a\\|b \\<i\\>: ERROR\n\n- x\n- Workspace restored: yes\n",
 		);
 	});
 });
@@ -1104,9 +1401,16 @@ describe("the compatibility workflow", () => {
 		expect(compat?.strategy?.matrix).toBe(gha("fromJSON(needs.resolve.outputs.matrix)"));
 		expect(compat?.["continue-on-error"]).toBe(gha("matrix.advisory"));
 		expect(compat?.env?.ROLEBOOK_REQUIRE_POSTGRES).toBe("1");
-		expect(compat?.services?.postgres?.image).toMatch(/^postgres:18-alpine@sha256:[0-9a-f]{64}$/);
+		expect(compat?.services?.postgres?.image).toMatch(
+			/^\$\{\{ matrix\.error == '' && 'postgres:18-alpine@sha256:[0-9a-f]{64}' \|\| '' \}\}$/,
+		);
 		const unresolved = compat?.steps[0];
 		expect(unresolved?.if).toBe(gha("matrix.error != ''"));
+		expect(unresolved?.env).toEqual({
+			SUMMARY: gha("matrix.summary"),
+			ANNOTATION: gha("matrix.annotation"),
+		});
+		expect(unresolved?.run).toContain("printf '::error::%s\\n' \"$ANNOTATION\"");
 		expect(unresolved?.run).toContain("GITHUB_STEP_SUMMARY");
 		expect(unresolved?.run).toContain("exit 1");
 		const runs = compat?.steps.map((step) => step.run ?? "").join("\n") ?? "";
