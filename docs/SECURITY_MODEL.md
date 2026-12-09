@@ -410,9 +410,11 @@ What holds for each delegated operation over HTTP (`createDelegatedDispatch()` o
   the operation does not declare, such as `tenantId`, `actor`, `onBehalfOf` or `receivingAudience`, or
   a `mode` or `actor` inside `check`'s `dispatch`, is `400 INVALID_REQUEST` and nothing is dispatched.
   Only `resolveOutcome`'s `intent` is free-form JSON, compared by digest with the sealed attempt.
-- **Domain outcomes are HTTP 200.** A dispatch failure is reported to `onInternalError` and answered
-  as the operation's own `UNAVAILABLE` (`{ status: "unavailable" }` for `resolveOutcome`), never as a
-  500. The answers distinguish refusal from unavailability, an allowed check can carry a chain
+- **Domain outcomes are HTTP 200.** In `createDelegatedDispatch()`, a failure is reported to
+  `onInternalError` and answered as the operation's own `UNAVAILABLE` (`{ status: "unavailable" }` for
+  `resolveOutcome`), never as a 500. That holds for the dispatch `createDelegatedDispatch()` returns,
+  not for any `delegatedDispatch`: the handler validates whatever a dispatch answers, and an answer
+  that is not a valid result for the operation, or a dispatch that throws, is `500 INTERNAL`. The answers distinguish refusal from unavailability, an allowed check can carry a chain
   witness, `listGrants` returns grant summaries and `resolveOutcome` can return a committed receipt.
   There is no blanket non-disclosure guarantee across these operations. Within `narrow` and `revoke`,
   an unknown grant ID and a grant the actor neither issued nor is represented by answer the same
@@ -432,9 +434,16 @@ What holds for each delegated operation over HTTP (`createDelegatedDispatch()` o
 process, so a deprovisioned actor can still list, narrow and revoke grants it issued or is represented
 by. A host that bars that must check eligibility before dispatching. `@rolebook/better-auth` does so
 for every operation it serves: with its opt-in `delegated` option (PostgreSQL on Better Auth's built-in
-Kysely database only) it locks the actor's Better Auth `member` row in the operation's own transaction
-before any grant row or journal is read, for all seven operations, so a removed member gets `REFUSED`
-(`unknown` from `resolveOutcome`) from `listGrants`, `narrow` and `revoke` too. A removal that commits
+Kysely database only) it serves six operations, `check`, `issueRoot`, `issueChild`, `narrow`, `revoke`
+and `listGrants`, and answers `resolveOutcome` `404 UNKNOWN_OPERATION`, as a server without it does.
+It locks the actor's Better Auth `member` row in the operation's own transaction before any grant row
+is read, for all six, so a removed member gets `REFUSED` from `listGrants`, `narrow` and `revoke` too,
+and a refused `check` commits no decision event. Its delegated writes seal no attempt: no attempt
+key, restore-epoch authority (`createRestoreEpochAuthority()`) or authority epoch is configured, and a
+hierarchy-enrolled tenant, whose protected admission would need one, answers `UNAVAILABLE`. These
+operations therefore bind no restore epoch, and the
+[restore epoch coordination](POLICY_RECOVERY_RUNBOOK.md#external-restore-epoch-coordination) in the
+policy recovery runbook has nothing to advance for them. A removal that commits
 first wins; an operation that takes the fence first completes and the removal serializes after it. Its
 member-removal cleanup (the default `memberRemoval: "revoke"`) revokes the removed user's grants as
 represented subject, issuer or delegate, so a re-add does not revive them.

@@ -6,8 +6,8 @@ Prisma): it binds the Better Auth session to
 the Rolebook Core engine, without Sharing (see [Core binding without Sharing](#core-binding-without-sharing)).
 The root entry is a Better Auth plugin for Rolebook Sharing. It serves the ten direct Sharing
 operations (`sharing.executeIfUnchanged`, the conditional form of `sharing.execute`, among them) from
-the Better Auth session, serves the seven delegated operations (`sharing.delegated.*`) when the kit
-enables them (PostgreSQL only, see [Delegated operations](#delegated-operations)), adds a
+the Better Auth session, serves six of the seven delegated operations (`sharing.delegated.*`, all
+but `resolveOutcome`) when the kit enables them (PostgreSQL only, see [Delegated operations](#delegated-operations)), adds a
 session-scope endpoint, and ships a Better Auth client plugin and React bindings for
 `@rolebook/react`.
 
@@ -528,8 +528,8 @@ time. It returns the same kit `createBetterAuthSharing()` builds, typed with
 
 | Method and path | Purpose |
 | --- | --- |
-| `POST /rolebook/v1/sharing.authorize`, `.permissions`, `.describeAccess`, `.listAccessible`, `.auditHistory`, `.execute`, `.explain` | The existing Sharing wire, unchanged: `@rolebook/client` and the Python, Go and Rust SDKs work with `baseUrl` `<Better Auth base URL>/rolebook` |
-| `POST /rolebook/v1/sharing.delegated.check`, `.issueRoot`, `.issueChild`, `.narrow`, `.revoke`, `.listGrants`, `.resolveOutcome` | Only the operations listed in the kit's `delegated.operations` ([Delegated operations](#delegated-operations)); any other is not routed (`404`) |
+| `POST /rolebook/v1/sharing.authorize`, `.permissions`, `.describeAccess`, `.describeInheritedAccess`, `.describeAccessDetails`, `.listAccessible`, `.auditHistory`, `.execute`, `.executeIfUnchanged`, `.explain` | The ten direct operations on the existing Sharing wire, unchanged: `@rolebook/client` and the Python, Go and Rust SDKs work with `baseUrl` `<Better Auth base URL>/rolebook` |
+| `POST /rolebook/v1/sharing.delegated.check`, `.issueRoot`, `.issueChild`, `.narrow`, `.revoke`, `.listGrants`, `.resolveOutcome` | Routed only on a kit with `delegated` ([Delegated operations](#delegated-operations)): the operations in `delegated.operations` are served, any other (always `resolveOutcome`) answers `404 UNKNOWN_OPERATION` after authentication. Without `delegated` none is routed (Better Auth's empty `404`) |
 | `GET /rolebook/scope` | `{ status: "ready", scope: { actor, tenant, policy } }`, `{ status: "no_active_organization" }`, or `401 UNAUTHENTICATED` |
 
 They are not Better Auth actions: they add nothing to `auth.api` or to path-inferred client
@@ -608,23 +608,26 @@ changing Better Auth's answer. A member row deleted any other way runs no hook: 
 
 On a kit with delegated operations it first revokes, in one transaction holding `SHARE` on Better
 Auth's `member` table, every live delegation grant in the organization whose represented subject,
-issuer or delegate is the user, each as its issuer with its subtree (`grant.revoked`), and reports
-the count as `delegationGrantsRevoked`. A user who is a member again keeps every grant
+issuer or delegate is the user, each as its issuer with its subtree, and reports the count as
+`delegationGrantsRevoked`. Each grant it revokes itself is audited once as `grant.revoked` with that
+grant's issuer as the actor, not the remover; descendants revoked with a subtree get no event, and
+nothing in the delegation audit names the member removal. A user who is a member again keeps every grant
 (`MEMBER_ACTIVE`), and a later re-add does not revive revoked ones. `"retain"` keeps the grants too.
 
 ### Delegated operations
 
 `createBetterAuthSharing({ ..., delegated: { operations, resourceType, model, registry,
-receivingAudience, environmentId, authorityEpoch, attempts, resolveAnchor } })` serves the listed
-`sharing.delegated.*` operations, with the actor and organization from the authoritative session. The
-kit fences every one of the seven on the actor's Better Auth `member` row inside the operation's own
-transaction, before any grant row or journal is read: a non-member gets `REFUSED` (`unknown` from
-`resolveOutcome`). A removal that commits first wins; an operation that takes the fence first
-completes and the removal waits for it. `kit.delegated.forScope(scope)` recovers sealed attempts in
-process. The migration plan adds the delegation tables and the protected-write journal. The values in
-`delegated` and the kit's `listingCursorKey` must be the same on every instance and across restarts.
-See [Delegated operations](https://rolebook.dev/docs/better-auth#delegated-operations) for the
-options, refusals and recovery.
+receivingAudience, resolveAnchor } })` serves the listed `sharing.delegated.*` operations, any of
+`check`, `issueRoot`, `issueChild`, `narrow`, `revoke` and `listGrants`, with the actor and
+organization from the authoritative session. `resolveOutcome` is not available through the plugin yet:
+listing it is `INVALID_OPTIONS`, and its path answers `404 UNKNOWN_OPERATION`. The kit fences each of
+the six on the actor's Better Auth `member` row inside the operation's own transaction, before any
+grant row is read: a non-member gets `REFUSED`, and the refused operation reads no grant, idempotency
+or audit row and records no decision event. A removal that commits first wins; an operation that takes
+the fence first completes and the removal waits for it. The migration plan adds the delegation tables.
+`receivingAudience` and the kit's `listingCursorKey` must be the same on every instance and across
+restarts. See [Delegated operations](https://rolebook.dev/docs/better-auth#delegated-operations) for
+the options and refusals.
 
 ## Migrations
 
@@ -850,17 +853,20 @@ the minimum of the supported range, 1.7.14, is not run separately. The PostgreSQ
     `/organization/remove-member`, synchronized on `pg_blocking_pids()`), tenant isolation and a
     versioned kit.
 - `tests/delegated-postgres.test.ts` covers delegated operations on the built-in Kysely database:
-  - off by default and the per-operation allowlist (unlisted operations not routed, the core's
-    `404 UNKNOWN_OPERATION`);
-  - all seven operations through the plugin routes and through the client wrapper (401 handling, 404
+  - off by default and the per-operation allowlist (an unlisted operation, `resolveOutcome` always,
+    answers `404 UNKNOWN_OPERATION` through the plugin, the core and the client wrapper);
+  - the six operations through the plugin routes and through the client wrapper (401 handling, 404
     as the client's error), closed request bodies, and tenant isolation;
-  - the member-removal race for each of the seven in both orders, synchronized on
+  - the member-removal race for each of the six in both orders, synchronized on
     `pg_blocking_pids()`: removal first refuses, the operation first completes;
-  - grant cleanup under `memberRemoval` `"revoke"` and `"retain"`, a re-add, `MEMBER_ACTIVE`, and
-    `removeMemberAccess()` called directly;
-  - restarts with the same and with another attempt key, authority epoch and receiving audience;
-  - the migration plan, readiness and rollback, `forScope` before `apply()`, and construction
-    refusals, SQLite, Drizzle and Prisma included.
+  - a removed member's six operations, keyed replays and a continued listing page included, refused
+    with no statement on a delegation table, asserted on the SQL executed;
+  - grant cleanup under `memberRemoval` `"revoke"` and `"retain"`, its audit attribution, a re-add,
+    `MEMBER_ACTIVE`, `removeMemberAccess()` called directly, and the cleanup racing a re-add in both
+    orders, synchronized on `pg_blocking_pids()`;
+  - restarts with the same and with another receiving audience;
+  - the migration plan, readiness and rollback, and construction refusals, SQLite, Drizzle and
+    Prisma included (those that need no database run without one).
 - `tests/listing-postgres.test.ts` covers strict `sharing.listAccessible` pages on
   `createPgExecutor(pool)` itself:
   - pages and cursor continuation, a forged cursor, and tenant isolation;
