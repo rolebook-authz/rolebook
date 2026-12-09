@@ -1,6 +1,6 @@
 {
 	"name": "@rolebook/connector",
-	"version": "1.0.0",
+	"version": "1.0.1",
 	"description": "Outbound connector that applies signed Rolebook Console commands through the application's own Sharing instance.",
 	"type": "module",
 	"sideEffects": false,

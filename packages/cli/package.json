@@ -1,6 +1,6 @@
 {
 	"name": "@rolebook/cli",
-	"version": "1.0.0",
+	"version": "1.0.1",
 	"description": "The rolebook command: set up Rolebook, check a setup, explain decisions, read and change access on your own Rolebook server, and run a local MCP server.",
 	"type": "module",
 	"sideEffects": false,

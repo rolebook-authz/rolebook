@@ -58,7 +58,7 @@
     },
     "packages/better-auth": {
       "name": "@rolebook/better-auth",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "dependencies": {
         "@rolebook/http": "workspace:*",
         "@rolebook/server": "workspace:*",
@@ -109,7 +109,7 @@
     },
     "packages/cli": {
       "name": "@rolebook/cli",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "bin": {
         "rolebook": "./dist/bin.js",
       },
@@ -144,7 +144,7 @@
     },
     "packages/client": {
       "name": "@rolebook/client",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "dependencies": {
         "@rolebook/http": "workspace:*",
       },
@@ -158,7 +158,7 @@
     },
     "packages/connector": {
       "name": "@rolebook/connector",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "dependencies": {
         "@rolebook/connector-protocol": "workspace:*",
         "zod": "^4.6.7",
@@ -217,7 +217,7 @@
     },
     "packages/http": {
       "name": "@rolebook/http",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "devDependencies": {
         "@rolebook/sharing": "workspace:*",
       },
@@ -244,7 +244,7 @@
     },
     "packages/react": {
       "name": "@rolebook/react",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "devDependencies": {
         "@axe-core/playwright": "4.14.0",
         "@happy-dom/global-registrator": "21.0.4",
@@ -271,7 +271,7 @@
     },
     "packages/server": {
       "name": "@rolebook/server",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "dependencies": {
         "@rolebook/http": "workspace:*",
       },
@@ -289,7 +289,7 @@
     },
     "packages/sharing": {
       "name": "@rolebook/sharing",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "dependencies": {
         "canonicalize": "5.1.0",
         "jose": "6.3.0",
@@ -337,7 +337,7 @@
     },
     "packages/sharing-postgres": {
       "name": "@rolebook/sharing-postgres",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "devDependencies": {
         "@electric-sql/pglite": "^0.5.8",
         "@prisma/client-runtime-utils": "7.10.1",
@@ -361,7 +361,7 @@
     },
     "packages/sharing-sqlite": {
       "name": "@rolebook/sharing-sqlite",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "devDependencies": {
         "@libsql/client": "^0.17.0",
         "@prisma/client-runtime-utils": "7.10.1",
@@ -386,7 +386,7 @@
     },
     "packages/sharing-testkit": {
       "name": "@rolebook/sharing-testkit",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "devDependencies": {
         "@rolebook/client": "workspace:*",
         "@rolebook/server": "workspace:*",

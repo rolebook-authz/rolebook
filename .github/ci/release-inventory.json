@@ -2,9 +2,9 @@
 	"registry": "https://registry.npmjs.org",
 	"repository": "https://github.com/rolebook-authz/rolebook",
 	"defaultBranch": "main",
-	"checkedOn": "2026-12-07",
+	"checkedOn": "2026-12-09",
 	"publication": "npm-oidc",
-	"notes": "All 22 @rolebook/* packages are published to npm at 1.0.0 via GitHub Actions OIDC trusted publishing with Sigstore provenance. The root Core package is scoped as @rolebook/core because the unscoped npm package name rolebook belongs to an unrelated project. This file tracks intended package versions and latest published versions; it does not publish anything.",
+	"notes": "The @rolebook/* packages listed below are published to npm at their recorded versions via GitHub Actions OIDC trusted publishing with Sigstore provenance. The root Core package is scoped as @rolebook/core because the unscoped npm package name rolebook belongs to an unrelated project. This file tracks intended package versions and latest published versions; it does not publish anything.",
 	"packages": [
 		{
 			"name": "@rolebook/core",
@@ -15,20 +15,20 @@
 		{
 			"name": "@rolebook/sharing",
 			"directory": "packages/sharing",
-			"intendedVersion": "1.0.0",
-			"latestPublished": "1.0.0"
+			"intendedVersion": "1.1.0",
+			"latestPublished": "1.1.0"
 		},
 		{
 			"name": "@rolebook/sharing-postgres",
 			"directory": "packages/sharing-postgres",
-			"intendedVersion": "1.0.0",
-			"latestPublished": "1.0.0"
+			"intendedVersion": "1.1.0",
+			"latestPublished": "1.1.0"
 		},
 		{
 			"name": "@rolebook/sharing-sqlite",
 			"directory": "packages/sharing-sqlite",
-			"intendedVersion": "1.0.0",
-			"latestPublished": "1.0.0"
+			"intendedVersion": "1.1.0",
+			"latestPublished": "1.1.0"
 		},
 		{
 			"name": "@rolebook/sharing-better-auth",
@@ -51,26 +51,26 @@
 		{
 			"name": "@rolebook/sharing-testkit",
 			"directory": "packages/sharing-testkit",
-			"intendedVersion": "1.0.0",
-			"latestPublished": "1.0.0"
+			"intendedVersion": "1.1.0",
+			"latestPublished": "1.1.0"
 		},
 		{
 			"name": "@rolebook/http",
 			"directory": "packages/http",
-			"intendedVersion": "1.0.0",
-			"latestPublished": "1.0.0"
+			"intendedVersion": "1.1.0",
+			"latestPublished": "1.1.0"
 		},
 		{
 			"name": "@rolebook/server",
 			"directory": "packages/server",
-			"intendedVersion": "1.0.0",
-			"latestPublished": "1.0.0"
+			"intendedVersion": "1.1.0",
+			"latestPublished": "1.1.0"
 		},
 		{
 			"name": "@rolebook/client",
 			"directory": "packages/client",
-			"intendedVersion": "1.0.0",
-			"latestPublished": "1.0.0"
+			"intendedVersion": "1.1.0",
+			"latestPublished": "1.1.0"
 		},
 		{
 			"name": "@rolebook/connector-protocol",
@@ -81,26 +81,26 @@
 		{
 			"name": "@rolebook/connector",
 			"directory": "packages/connector",
-			"intendedVersion": "1.0.0",
-			"latestPublished": "1.0.0"
+			"intendedVersion": "1.0.1",
+			"latestPublished": "1.0.1"
 		},
 		{
 			"name": "@rolebook/cli",
 			"directory": "packages/cli",
-			"intendedVersion": "1.0.0",
-			"latestPublished": "1.0.0"
+			"intendedVersion": "1.0.1",
+			"latestPublished": "1.0.1"
 		},
 		{
 			"name": "@rolebook/react",
 			"directory": "packages/react",
-			"intendedVersion": "1.0.0",
-			"latestPublished": "1.0.0"
+			"intendedVersion": "1.1.0",
+			"latestPublished": "1.1.0"
 		},
 		{
 			"name": "@rolebook/better-auth",
 			"directory": "packages/better-auth",
-			"intendedVersion": "1.0.0",
-			"latestPublished": "1.0.0"
+			"intendedVersion": "1.1.0",
+			"latestPublished": "1.1.0"
 		},
 		{
 			"name": "@rolebook/teams",

@@ -1,6 +1,6 @@
 {
 	"name": "@rolebook/sharing-testkit",
-	"version": "1.0.0",
+	"version": "1.1.0",
 	"description": "Security contract tests for Rolebook Sharing adapters.",
 	"type": "module",
 	"sideEffects": false,
