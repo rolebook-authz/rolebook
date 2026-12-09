@@ -475,21 +475,33 @@ eligible. It is a fixture for the contract kit, not a production adapter. The re
 Sharing kit must reach the database Better Auth writes to. On Better Auth's built-in Kysely database
 the kit and Better Auth share one `pg` pool. On Drizzle over PostgreSQL
 (`@rolebook/better-auth/drizzle`) they do not: Better Auth writes through the application's Drizzle
-`db`, Rolebook through its own `pg` pool, and neither shares a transaction with the other. The kit
-accepts only a binding `createDrizzlePostgresAuthBinding()` registered (a private `WeakMap`, so a
-copy or a hand-made object is refused) and, when it is built and again before migration DDL, proves
-rather than assumes the shared database: the same database name, OID and server start time through
-the pool, `db` and a `db` transaction, no standby, and an advisory lock on a random key taken through
-each side observed as held by the other side's backend. It then checks that the `user` and `member`
-tables the Drizzle schema names exist with accepted column types and an `id` key, that `db` resolves
-the same relations, and that the pool role can read them and take the fence's row locks and member
-removal's table lock (`IDENTITY_SCHEMA_MISMATCH`). `rolebook(kit)` accepts only the binding's own
-adapter object and Better Auth model names that match the binding's. These checks are point-in-time:
-the application must keep `db` and the pool pointed at the same primary for the life of the process
-(no replica routing, no connection-string changes), keep the pool role's privileges, and keep
-Rolebook's tables out of its Drizzle migrations. Drizzle over SQLite or MySQL, replica-routing
-handles, an application-built `drizzleAdapter()`, Prisma and other adapters are refused for Sharing
-(`ADAPTER_UNSUPPORTED`), as are Better Auth teams on the Drizzle binding (`INVALID_OPTIONS`).
+`db`, Rolebook through its own `pg` pool, and neither shares a transaction with the other.
+`createDrizzleBetterAuthSharing()` accepts only a binding `createDrizzlePostgresAuthBinding()`
+registered (a private `WeakMap`, so a copy or a hand-made object is refused), reads `storage.pool`
+once, and, when the kit is built and again on that same pool before migration DDL, proves rather than
+assumes the shared database. A pool transaction and a `db` transaction each read the database name,
+OID, server start time (as epoch) and `pg_is_in_recovery()`, and each sees the other's
+transaction-scoped advisory lock on a random key held by the other's backend. A standby on either
+side is refused: advisory locks work on a hot standby, so the recovery check is the guard there. The
+proof's statements end at a deadline on the server, and it rolls back or destroys its own pool
+connection and waits for its `db` transaction to end before returning. The kit then checks, against
+the live catalog, that the `user` and `member` tables the Drizzle schema names (with Drizzle's
+column casing) exist as tables with accepted base column types and an `id` unique on its own, that
+`db` resolves the same relations, and that the pool role can read them and take the fence's row
+locks and member removal's table lock (`IDENTITY_SCHEMA_MISMATCH`). No relation the Rolebook
+migrations create by name may share a name with a relation the Drizzle schema declares
+(`MODEL_NAME_COLLISION`); relations outside the Drizzle schema are not inspected at construction.
+The binding snapshots the schema's entries once for both Rolebook and Better Auth's adapter, and
+gives each Better Auth instance its own adapter. It refuses a Drizzle database with a query cache,
+which could answer Better Auth's session reads after a revocation, a transaction handle, and drivers
+without interactive transactions. `rolebook(kit)` accepts only the binding's own adapter object and
+Better Auth model names that match the binding's. These checks are point-in-time: the application
+must keep `db` and the pool pointed at the same primary for the life of the process, with fixed
+routing (no replica routing, no connection-string or pooler-target changes), keep the pool role's
+privileges, and keep Rolebook's tables out of its Drizzle migrations (`drizzle-kit push` would
+otherwise drop them). Drizzle over SQLite or MySQL, replica-routing handles, an application-built
+`drizzleAdapter()`, Prisma and other adapters are refused for Sharing (`ADAPTER_UNSUPPORTED`), as
+are Better Auth teams on the Drizzle binding (`INVALID_OPTIONS`).
 
 Access-change webhooks (`@rolebook/server/webhooks`) treat the endpoint URL as operator
 configuration. The sender requires `https:` (or loopback `http:`), refuses credentials and

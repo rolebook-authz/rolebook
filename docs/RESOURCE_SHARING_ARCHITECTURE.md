@@ -727,10 +727,12 @@ identity.
 Better Auth can share the application's PostgreSQL database, allowing its authoritative member and
 user rows to be locked by the sharing transaction. That holds on Better Auth's built-in Kysely
 database and on Drizzle over PostgreSQL through `@rolebook/better-auth/drizzle`: there the sharing
-transaction runs on Rolebook's own `pg` pool, never inside a Better Auth transaction, and the kit
-proves at construction and before DDL that the pool and the Drizzle `db` reach the same database
-(identity plus a cross-observed advisory lock) and that the pool role can lock the mapped `member`
-and `user` tables. Keeping both on the same primary afterwards is the application's responsibility.
+transaction runs on Rolebook's own `pg` pool (read once by `createDrizzleBetterAuthSharing()`), never
+inside a Better Auth transaction, and the kit proves at construction and again on that pool before
+DDL that the pool and the Drizzle `db` reach the same primary database (identity plus
+transaction-scoped advisory locks each side sees the other hold) and that the pool role can lock the
+mapped `member` and `user` tables. Keeping both on the same primary, with fixed routing, afterwards is
+the application's responsibility.
 Other Better Auth adapters are refused for sharing. Clerk is normally a remote system and cannot be
 locked by that transaction. A Clerk API check or webhook-fed projection alone is therefore not an
 atomic mutation fence. PostgreSQL applications using Clerk must provide a database-local identity

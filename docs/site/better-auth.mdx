@@ -350,15 +350,18 @@ Until then, and after `kit.close()`:
 
 A missing session is still `401`, and no active organization is still `no_active_organization`.
 
-`rolebook(kit)` accepts only a kit `createBetterAuthSharing()` built. Its `init` runs no SQL and
-refuses, with a `RolebookConfigurationError` code: an adapter-backed database or a Better Auth
-without its built-in Kysely database (`ADAPTER_UNSUPPORTED`; for a kit on a Drizzle binding, see
-[below](#set-up-on-postgresql-with-drizzle)), stateless sessions
-(`STATELESS_SESSIONS_UNSUPPORTED`), a database object other than the kit's (`DATABASE_MISMATCH`), a
-missing organization plugin (`ORGANIZATION_PLUGIN_REQUIRED`), and a Better Auth model named like a
-Rolebook table (`MODEL_NAME_COLLISION`). `better-auth/minimal` given a database object fails in Better
-Auth itself ("Direct database connection requires Kysely") before any plugin initializes; with an
-adapter it is `ADAPTER_UNSUPPORTED`.
+`rolebook(kit)` accepts only a kit `createBetterAuthSharing()` or `createDrizzleBetterAuthSharing()`
+built. Its `init` runs no SQL. For a kit from `createBetterAuthSharing()` it refuses, with a
+`RolebookConfigurationError` code: an adapter-backed database or a Better Auth without its built-in
+Kysely database (`ADAPTER_UNSUPPORTED`; the message names `createDrizzleBetterAuthSharing()` when the
+database is a Drizzle binding's), stateless sessions (`STATELESS_SESSIONS_UNSUPPORTED`), a database
+object other than the kit's (`DATABASE_MISMATCH`), a missing organization plugin
+(`ORGANIZATION_PLUGIN_REQUIRED`), and a Better Auth model named like a Rolebook table
+(`MODEL_NAME_COLLISION`). On this Kysely setup `better-auth/minimal` given a database object fails in
+Better Auth itself ("Direct database connection requires Kysely") before any plugin initializes; with
+an adapter it is `ADAPTER_UNSUPPORTED`. A kit on a Drizzle binding has its own init checks,
+[below](#set-up-on-postgresql-with-drizzle); `better-auth/minimal` is not refused there, since the
+binding is an adapter.
 
 ## Set up on PostgreSQL with Drizzle
 
@@ -366,30 +369,33 @@ When Better Auth runs on Drizzle over PostgreSQL, let `createDrizzlePostgresAuth
 `@rolebook/better-auth/drizzle` build Better Auth's database adapter instead of calling
 `drizzleAdapter()` yourself. It builds Better Auth's official Drizzle adapter over your Drizzle `db`
 and `schema`, with `provider: "pg"` and `transaction: true`, and returns a frozen binding. Give
-`binding.database` to `betterAuth({ database })`, and the binding to the kit as `authBinding`, with a
-`pg` pool to the same database. The kit builds its own executor over that pool
-(`createPgExecutor(pool)`), so this storage takes no `executor`.
+`binding.database` to `betterAuth({ database })`, and build the kit with
+`createDrizzleBetterAuthSharing()` from the same entry, with the binding and a `pg` pool to the same
+database. The kit builds its own executor over that pool (`createPgExecutor(pool)`).
 
 ```ts
-import { createBetterAuthSharing, getRolebookMigrations, rolebook } from "@rolebook/better-auth";
-import type { CreateBetterAuthSharingOptions } from "@rolebook/better-auth";
-import { createDrizzlePostgresAuthBinding } from "@rolebook/better-auth/drizzle";
+import { getRolebookMigrations, rolebook } from "@rolebook/better-auth";
+import {
+  type CreateDrizzleBetterAuthSharingOptions,
+  createDrizzleBetterAuthSharing,
+  createDrizzlePostgresAuthBinding,
+} from "@rolebook/better-auth/drizzle";
 import { betterAuth } from "better-auth";
 import { organization } from "better-auth/plugins";
 import { drizzle } from "drizzle-orm/node-postgres";
 import pg from "pg";
 
 declare const authSchema: Record<string, unknown>; // Better Auth's Drizzle tables (user, session, member, ...)
-declare const sharing: Omit<CreateBetterAuthSharingOptions, "storage">; // definition, descriptors, keys
+declare const sharing: Omit<CreateDrizzleBetterAuthSharingOptions, "storage">; // definition, descriptors, keys
 
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
 const db = drizzle({ client: pool, schema: authSchema });
 
 const binding = createDrizzlePostgresAuthBinding({ db, schema: authSchema });
 
-export const kit = await createBetterAuthSharing({
+export const kit = await createDrizzleBetterAuthSharing({
   ...sharing,
-  storage: { dialect: "postgres", pool, authBinding: binding },
+  storage: { pool, authBinding: binding },
 });
 
 export const auth = betterAuth({
@@ -403,65 +409,127 @@ export const auth = betterAuth({
 await getRolebookMigrations(auth).apply();
 ```
 
-`schema` is required. The kit reads Better Auth's `user` and `member` rows, and it takes their
-physical table and column names from the Drizzle tables, as Drizzle declares them. When you rename
-Better Auth models or fields, or use Drizzle's `usePlural`, give the binding the same settings:
-`usePlural`, and `models.user` and `models.member` exactly as you pass
+### Set-up order with Better Auth's CLI
+
+The auth module above builds the kit at import, and the kit needs Better Auth's tables in a live
+database and the generated Drizzle schema. On a new project, Better Auth's CLI cannot generate that
+schema from this module yet (`auth generate` fails to load it). Tested with `auth@1.7.29` and
+`drizzle-kit` 0.31, this order works:
+
+1. Start the auth module without Rolebook: `database: drizzleAdapter(db, { provider: "pg" })` and
+   `plugins: [organization()]`. Run `npx auth@1.7 generate` to write the Drizzle schema.
+2. Migrate it with `drizzle-kit` (`generate` and `migrate`, or `push`).
+3. Switch the module to the layout above: the binding, the kit and `rolebook(kit)`. Then run
+   `getRolebookMigrations(auth).apply()`.
+
+Later `auth generate` runs import the full module, so they need the database reachable (the kit's
+startup checks run). They plan no Rolebook table: the kit registers every Rolebook table with
+Better Auth with its migration disabled. Keep Rolebook's tables out of `drizzle-kit`: without a
+filter, `drizzle-kit push` plans `DROP TABLE` for each of them, because they are not in your Drizzle
+schema. Set `tablesFilter: ["!*rolebook*"]` in `drizzle.config.ts`.
+
+### What the binding reads
+
+`schema` is required, and its entries are read once: replacing a table in the object later changes
+neither Rolebook's mapping nor Better Auth's adapter, which both use that snapshot. The kit reads
+Better Auth's `user` and `member` rows, and it takes their physical table and column names from the
+Drizzle tables, as Drizzle sends them: a column declared without a name follows the database's
+`casing` (`snake_case` maps `emailVerified` to `email_verified`). When you rename Better Auth models
+or fields, or use Drizzle's `usePlural`, give the binding the same settings: `usePlural`, and
+`models.user` and `models.member` exactly as you pass
 `betterAuth({ user: { modelName, fields } })` and `organization({ schema: { member: { modelName, fields } } })`.
-`db` and `pool` may share one `pg` pool or use two; the startup proof below needs two connections at
-once. Better Auth's tables must exist when the kit is built.
+`binding.database` is one function, but each Better Auth instance that calls it gets its own
+official adapter, so two instances on one binding cannot redirect each other's transactions.
 
-When the kit is built, and again immediately before `apply()` runs any DDL, it checks the following
-and writes nothing when a check fails:
+`createDrizzleBetterAuthSharing()` reads `storage.pool`, `storage.authBinding` and
+`storage.policyStore` once. `db` and `pool` may share one `pg` pool or use two; the startup proof
+below needs two connections at once.
 
-- **Same database** (`DATABASE_MISMATCH`). Through `db`, both on its own and inside a `db`
-  transaction, and through `pool`, the database name and OID, the server's start time (and the cluster
-  system identifier, when both connections may read it) are the same, and neither server is a standby
-  (`pg_is_in_recovery()`). Then an advisory lock proves it: a pool connection takes a lock on a random
-  key, and `db` sees it held by that connection and cannot take it. Then a `db` transaction takes the
-  lock, and the pool sees it held by that transaction and cannot take it, and can take it again once
-  the transaction commits. Locks and connections are released on every path. If the proof cannot finish
-  within 15 seconds, for example because `db` and `pool` share a pool of one connection, the kit
-  refuses with this code.
+### Startup checks
+
+When the kit is built, and again on the same pool immediately before `apply()` runs any DDL, it checks
+the following and writes nothing when a check fails:
+
+- **Same database** (`DATABASE_MISMATCH`). The pool opens a transaction and `db` opens one with
+  `db.transaction()`. Through both, and through `db` on its own, the database name and OID, the
+  server's start time (compared as epoch seconds, so session time zones do not matter), and the
+  cluster system identifier when both connections may read it, are the same. Neither server is a
+  standby (`pg_is_in_recovery()`; advisory locks work on a standby, so this is the check that refuses
+  one). Then advisory locks prove it, both transaction-scoped: the pool transaction takes a lock on a
+  random key, and the `db` transaction sees it held by that transaction's backend and cannot take it.
+  The `db` transaction takes a second key, and the pool transaction sees it held by the `db`
+  transaction's backend and cannot take it. Both transactions end their statements by a 15 second
+  deadline on the server (`statement_timeout`, `lock_timeout`). The proof commits, or rolls back its
+  pool transaction (destroying the connection if the rollback does not finish), and waits for a `db`
+  transaction that has begun to end before it returns or refuses. If the proof cannot finish by the
+  deadline, for example because `db` and `pool` share a pool of one connection, the kit refuses with
+  this code.
 - **Better Auth's tables** (`IDENTITY_SCHEMA_MISMATCH`). Through the pool's role and `search_path`,
-  the `user` and `member` tables the Drizzle schema names exist as tables. Each column Rolebook reads
-  has an accepted type: `text`, `varchar` or `uuid` for IDs, `text`, `varchar` or `citext` for email,
-  name and role, and `boolean` for `emailVerified`. `id` is a primary key or a unique column on both
-  tables. The pool's role may read those columns, may take the row locks Rolebook's fences take
-  (`UPDATE` on some column of both tables), and may take member removal's `SHARE` lock on `member`
-  (`UPDATE`, `DELETE` or `TRUNCATE`). `db`, on its own and in a transaction, resolves the same names
-  to the same tables.
-- **Table names** (`MODEL_NAME_COLLISION`). No Rolebook table has the name of a table in the Drizzle
-  schema.
+  the `user` and `member` tables the Drizzle schema names exist as tables (not views). The live
+  catalog decides the types, whatever the Drizzle column type: IDs are `text`, `varchar` or `uuid`;
+  email, name and role are `text`, `varchar` or `citext`; `emailVerified` is `boolean`. Enum and
+  domain types are refused, so a `pgEnum` role column is `IDENTITY_SCHEMA_MISMATCH`. `id` is unique
+  on its own on both tables: a primary key, a unique constraint, or a valid, non-partial unique index
+  on that one column. The pool's role may read those columns, may take the row locks Rolebook's
+  fences take (`UPDATE` on some column of both tables), and may take member removal's `SHARE` lock on
+  `member` (`UPDATE`, `DELETE` or `TRUNCATE`). `db`, on its own and in a transaction, resolves the
+  same names to the same tables.
+- **Relation names** (`MODEL_NAME_COLLISION`). Every table and index Rolebook's migrations create by
+  name (including shared ones such as `rolebook_access_delivery_origin`) differs from every table,
+  named index, named key, view and sequence in the Drizzle schema. A name unqualified on either side
+  collides with that name in any schema.
 
-At init, `rolebook(kit)` also refuses a Better Auth whose `database` is not `binding.database` itself:
-an adapter you built, or a function wrapping the binding's, is `ADAPTER_UNSUPPORTED`, and anything
-else, such as the pool, is `DATABASE_MISMATCH`. Better Auth's resolved model and field names for
-`user` and `member` must be the ones the binding was given (`IDENTITY_SCHEMA_MISMATCH`).
+Construction checks only these. It does not inspect relations outside the Drizzle schema; `apply()`
+validates existing Rolebook tables as on the Kysely setup.
+
+### Init checks
+
+At init, `rolebook(kit)` refuses a Better Auth whose `database` is not `binding.database` itself: an
+adapter you built, or a function wrapping the binding's, is `ADAPTER_UNSUPPORTED`, and anything else,
+such as the pool, is `DATABASE_MISMATCH`. Stateless sessions are `STATELESS_SESSIONS_UNSUPPORTED`.
+Better Auth's resolved model and field names for `user` and `member` must be the ones the binding was
+given (`IDENTITY_SCHEMA_MISMATCH`).
+
+### Transactions
 
 Better Auth writes through `db`, and Rolebook reads and locks Better Auth's rows through its own pool
 connections, as with the built-in Kysely database, where they also use separate connections. No
 Rolebook write shares a transaction with a Better Auth write. Each Sharing mutation reads the
 `member` and `user` rows it depends on `FOR SHARE` inside its own `SERIALIZABLE` transaction, so a
 Better Auth write to those rows either commits first, and the mutation sees it, or waits until the
-mutation commits or rolls back. Member removal cleanup also holds a `SHARE` lock on `member`. Because
-the binding turns the adapter's transactions on, the operations Better Auth runs as one transaction
-(removing a member, for example) commit or roll back whole.
+mutation commits or rolls back (Better Auth's `/organization/remove-member` waits on a grant in
+flight). Member removal cleanup also holds a `SHARE` lock on `member`. Because the binding turns the
+adapter's transactions on, the operations Better Auth runs as one transaction commit or roll back
+whole.
+
+### Refused configurations
 
 Refused, with a `RolebookConfigurationError` code:
 
 | Configuration | Code |
 | --- | --- |
 | A SQLite or MySQL Drizzle database, SQLite or MySQL tables, or a `withReplicas()` handle (Better Auth would read sessions from a replica) | `ADAPTER_UNSUPPORTED` |
+| A Drizzle transaction handle as `db` | `ADAPTER_UNSUPPORTED` |
+| A driver without interactive transactions: `drizzle-orm/neon-http`, `xata-http`, `pg-proxy` | `ADAPTER_UNSUPPORTED` |
+| A Drizzle database with a query cache (`drizzle({ cache })`): Better Auth's session and member reads must reach the database, or a revoked session could be served from the cache | `ADAPTER_UNSUPPORTED` |
 | An `authBinding` that `createDrizzlePostgresAuthBinding()` did not return, such as a copy or an object you built | `ADAPTER_UNSUPPORTED` |
-| A binding with `storage.dialect: "sqlite"` | `ADAPTER_UNSUPPORTED` |
+| A binding with `storage.dialect` other than `"postgres"` | `ADAPTER_UNSUPPORTED` |
 | A binding with `teams`, `storage.executor` or `betterAuthTables`, or a `pool` without `connect()` | `INVALID_OPTIONS` |
+| A binding passed to `createBetterAuthSharing()` or `createPostgresBetterAuthSharing()` | `INVALID_OPTIONS` |
 | Prisma, or any other adapter | `ADAPTER_UNSUPPORTED` |
 
+### What stays your responsibility
+
 The kit proves the shared database when it is built and before migration DDL, not on every request.
-Keep `db` and `pool` pointed at the same database for the life of the process, keep the pool role's
-privileges, and keep Rolebook's tables out of what your Drizzle migrations manage (for example with
-`drizzle-kit`'s `tablesFilter`).
+Keep `db` and `pool` pointed at the same primary database for the life of the process, with fixed
+routing: no replica routing, and no connection string or pooler target that changes after startup.
+The proof takes only transaction-scoped locks and settings, so it leaves nothing on a pooled server
+connection, but it is tested on direct connections only; a transaction-mode pooler (PgBouncer,
+Supavisor, a Neon pooled URL) must keep each transaction on one server connection. Keep the pool
+role's privileges. Keep Rolebook's tables out of `drizzle-kit` (`tablesFilter`, above).
+
+`drizzle-orm` is an optional peer, `^0.45.2`: the release line Rolebook is tested with. Better Auth's
+own Drizzle adapter also accepts the `1.0` release candidates; Rolebook's binding does not claim them.
 
 ## Set up on SQLite
 
@@ -730,7 +798,7 @@ every kit (`rolebook`, `removeMemberAccess`) take this.
 ### `BetterAuthSharingStorage`
 
 ```ts api="@rolebook/better-auth"
-type BetterAuthSharingStorage = PostgresStorage | DrizzlePostgresStorage | SqliteStorage;
+type BetterAuthSharingStorage = PostgresStorage | SqliteStorage;
 ```
 
 ### `CreateBetterAuthSharingOptions`
@@ -782,7 +850,6 @@ interface PostgresStorage {
   readonly dialect: "postgres";
   readonly pool: object;
   readonly executor: PostgresSqlExecutor;
-  readonly authBinding?: never;
   readonly policyStore?: {
     readonly tablePrefix?: string;
     readonly schema?: string;
@@ -792,22 +859,6 @@ interface PostgresStorage {
   };
 }
 ```
-
-### `DrizzlePostgresStorage`
-
-```ts api="@rolebook/better-auth"
-interface DrizzlePostgresStorage {
-  readonly dialect: "postgres";
-  readonly pool: object;
-  readonly authBinding: DrizzlePostgresAuthBinding;
-  readonly executor?: never;
-  readonly policyStore?: PostgresStorage["policyStore"];
-}
-```
-
-PostgreSQL storage for a Better Auth on Drizzle (see
-[Set up on PostgreSQL with Drizzle](#set-up-on-postgresql-with-drizzle)). The kit's `database` is
-`authBinding.database`.
 
 ### `RolebookMigrationPlan`
 
@@ -1245,7 +1296,7 @@ function createPostgresBetterAuthSharing<const TResources extends BetterAuthShar
 
 ```ts api="@rolebook/better-auth/postgres"
 type CreatePostgresBetterAuthSharingOptions<TResources extends BetterAuthSharingResources = BetterAuthSharingResources> = Omit<CreateBetterAuthSharingOptions<TResources>, "storage" | "descriptors"> & {
-  readonly storage: PostgresStorage | DrizzlePostgresStorage;
+  readonly storage: PostgresStorage;
   readonly descriptors: {
     readonly [K in keyof TResources]: PostgresResourceDescriptor;
   };
@@ -1302,21 +1353,58 @@ function createDrizzlePostgresAuthBinding(options: CreateDrizzlePostgresAuthBind
 ```
 
 Builds Better Auth's Drizzle adapter (`provider: "pg"`, `transaction: true`) and returns it in a
-frozen binding. It does not touch the database; the kit runs the checks. It throws
-`ADAPTER_UNSUPPORTED` for a SQLite, MySQL or `withReplicas()` database or for SQLite or MySQL tables,
-`INVALID_OPTIONS` for a missing `schema` or a malformed option, and `IDENTITY_SCHEMA_MISMATCH` when
-`schema` has no `user` or `member` table under Better Auth's model name, lacks a column Rolebook reads,
-declares `emailVerified` other than boolean or another column other than a string, or puts the two
-tables in different PostgreSQL schemas.
+frozen binding. It reads the entries of `schema` once and does not touch the database; the kit runs
+the checks. It throws `ADAPTER_UNSUPPORTED` for a database other than a Drizzle PostgreSQL database
+(SQLite, MySQL, `withReplicas()`), a Drizzle transaction handle, a driver without interactive
+transactions, a database with a query cache, or SQLite or MySQL tables; `INVALID_OPTIONS` for a
+missing `schema` or a malformed option; and `IDENTITY_SCHEMA_MISMATCH` when `schema` has no `user` or
+`member` table under Better Auth's model name, lacks a column Rolebook reads, or puts the two tables in
+different PostgreSQL schemas. Column types are checked against the live catalog by the kit.
 
 ### `DrizzlePostgresAuthBinding`
 
 ```ts api="@rolebook/better-auth/drizzle"
 interface DrizzlePostgresAuthBinding {
   readonly database: DBAdapterInstance;
-  readonly provider: "pg";
 }
 ```
+
+`database` is one function; each Better Auth instance that calls it gets its own official adapter.
+
+### `createDrizzleBetterAuthSharing`
+
+```ts api="@rolebook/better-auth/drizzle"
+function createDrizzleBetterAuthSharing<const TResources extends BetterAuthSharingResources>(options: CreateDrizzleBetterAuthSharingOptions<TResources>): Promise<PostgresBetterAuthSharingKit<TResources>>;
+```
+
+The Sharing kit for a Better Auth on a Drizzle binding. It reads `storage.pool`,
+`storage.authBinding` and `storage.policyStore` once, builds `createPgExecutor(pool)`, and runs the
+[startup checks](#startup-checks) before it returns; `migrations.apply()` runs them again on the same
+pool before any DDL. `rolebook(kit)` accepts the kit.
+
+### `CreateDrizzleBetterAuthSharingOptions`
+
+```ts api="@rolebook/better-auth/drizzle"
+type CreateDrizzleBetterAuthSharingOptions<TResources extends BetterAuthSharingResources = BetterAuthSharingResources> = Omit<CreateBetterAuthSharingOptions<TResources>, "storage" | "descriptors" | "betterAuthTables" | "teams"> & {
+  readonly storage: DrizzlePostgresStorage;
+  readonly descriptors: {
+    readonly [K in keyof TResources]: PostgresResourceDescriptor;
+  };
+};
+```
+
+### `DrizzlePostgresStorage`
+
+```ts api="@rolebook/better-auth/drizzle"
+interface DrizzlePostgresStorage {
+  readonly pool: object;
+  readonly authBinding: DrizzlePostgresAuthBinding;
+  readonly policyStore?: PostgresStorage["policyStore"];
+}
+```
+
+PostgreSQL storage for a Better Auth on Drizzle: a `pg` pool to the database the binding's `db`
+reaches, and the binding. The kit's `database` is `authBinding.database`.
 
 ### `DrizzleModelRename`
 
