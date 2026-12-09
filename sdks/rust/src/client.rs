@@ -438,6 +438,27 @@ impl Client {
             Ok(AccessResult::Denied)
         }
     }
+    /// The direct description and the inherited rows in one answer; direct members and pending
+    /// invitations may carry `role_unavailable`. A server that predates the operation answers
+    /// `UNKNOWN_OPERATION`.
+    pub async fn describe_access_details(
+        &self,
+        resource: &ResourceRef,
+    ) -> Result<AccessDetailsResult, Error> {
+        let v = self
+            .call(
+                "sharing.describeAccessDetails",
+                json!({"resource":resource}),
+                "ResourceRequest",
+                "DescribeAccessDetailsResult",
+            )
+            .await?;
+        if v["ok"] == true {
+            Ok(AccessDetailsResult::Described(decode(v["access"].clone())?))
+        } else {
+            Ok(AccessDetailsResult::Denied)
+        }
+    }
     pub async fn list_accessible(
         &self,
         resource_type: &str,

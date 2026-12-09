@@ -70,6 +70,105 @@ fn input() -> MutationInput {
     }
 }
 const ALLOW: &str = r#"{"allowed":true,"code":"ALLOWED"}"#;
+const DETAILS: &str = r#"{"ok":true,"code":"DESCRIBED","access":{"direct":{"resource":{"type":"project","id":"project_1"},"sharingRevision":"7","owner":{"subject":{"type":"user","id":"owner"},"createdAt":"2025-01-01T00:00:00.000Z","createdBy":{"type":"user","id":"owner"}},"members":[{"subject":{"type":"user","id":"editor"},"role":"editor","createdAt":"2025-01-01T00:00:00.000Z","createdBy":{"type":"user","id":"owner"}},{"subject":{"type":"user","id":"viewer"},"role":"legacy","roleUnavailable":true,"createdAt":"2025-01-01T00:00:00.000Z","createdBy":{"type":"user","id":"owner"},"expiresAt":"2025-02-01T00:00:00.000Z"}],"invitations":[{"id":"inv_1","recipient":{"type":"email","email":"a@example.test"},"role":"legacy","roleUnavailable":true,"expiresAt":"2025-02-01T00:00:00.000Z","createdAt":"2025-01-01T00:00:00.000Z","createdBy":{"type":"user","id":"owner"}}]},"inherited":[{"from":{"type":"folder","id":"folder_1"},"depth":1,"subject":{"type":"user","id":"editor"},"role":"viewer"}]}}"#;
+
+#[test]
+fn role_unavailable_is_true_only_for_direct_serde_use() {
+    // The client's schema validation already rejects `false`; the public types must too when
+    // used with serde directly, and `None` must serialize as absent, never as `null`.
+    let member = |flag: &str| {
+        format!(
+            r#"{{"subject":{{"type":"user","id":"viewer"}},"role":"legacy"{flag},"createdAt":"2025-01-01T00:00:00.000Z","createdBy":{{"type":"user","id":"owner"}}}}"#
+        )
+    };
+    let absent: DetailedMember = serde_json::from_str(&member("")).unwrap();
+    assert_eq!(absent.role_unavailable, None);
+    assert!(
+        !serde_json::to_string(&absent)
+            .unwrap()
+            .contains("roleUnavailable")
+    );
+    let flagged: DetailedMember =
+        serde_json::from_str(&member(r#","roleUnavailable":true"#)).unwrap();
+    assert_eq!(flagged.role_unavailable, Some(true));
+    assert!(
+        serde_json::from_str::<DetailedMember>(&member(r#","roleUnavailable":false"#)).is_err()
+    );
+    assert!(serde_json::from_str::<DetailedMember>(&member(r#","roleUnavailable":null"#)).is_err());
+}
+
+#[tokio::test]
+async fn describe_access_details_decodes_flags_dates_and_denial() {
+    let (url, requests, task) = server(one(200, DETAILS)).await;
+    let client = Client::builder(url).build().unwrap();
+    let AccessDetailsResult::Described(access) =
+        client.describe_access_details(&resource()).await.unwrap()
+    else {
+        panic!("details denied")
+    };
+    assert_eq!(access.direct.members[0].role_unavailable, None);
+    assert_eq!(access.direct.members[1].role_unavailable, Some(true));
+    assert!(access.direct.members[1].expires_at.is_some());
+    assert_eq!(
+        access.direct.invitations.as_ref().unwrap()[0].role_unavailable,
+        Some(true)
+    );
+    assert_eq!(access.inherited.len(), 1);
+    assert_eq!(access.inherited[0].depth, 1);
+    task.await.unwrap();
+    {
+        let raw = requests.lock().unwrap();
+        assert!(String::from_utf8_lossy(&raw[0]).contains("sharing.describeAccessDetails"));
+    }
+    // A denial is a result, and a flat description has an empty inherited list.
+    let (url, _requests, task) =
+        server(one(200, r#"{"ok":false,"code":"NOT_FOUND_OR_DENIED"}"#)).await;
+    let client = Client::builder(url).build().unwrap();
+    assert!(matches!(
+        client.describe_access_details(&resource()).await.unwrap(),
+        AccessDetailsResult::Denied
+    ));
+    task.await.unwrap();
+    // roleUnavailable: false fails the closed schema, and the flag never validates on the
+    // older operation's payload.
+    let dirty = DETAILS.replacen(
+        r#""role":"editor""#,
+        r#""role":"editor","roleUnavailable":false"#,
+        1,
+    );
+    let (url, _requests, task) = server(one(200, &dirty)).await;
+    let client = Client::builder(url).build().unwrap();
+    assert!(client.describe_access_details(&resource()).await.is_err());
+    task.await.unwrap();
+    let legacy = r#"{"ok":true,"code":"DESCRIBED","access":{"resource":{"type":"project","id":"project_1"},"sharingRevision":"7","owner":{"subject":{"type":"user","id":"owner"},"createdAt":"2025-01-01T00:00:00.000Z","createdBy":{"type":"user","id":"owner"}},"members":[{"subject":{"type":"user","id":"viewer"},"role":"legacy","roleUnavailable":true,"createdAt":"2025-01-01T00:00:00.000Z","createdBy":{"type":"user","id":"owner"}}]}}"#;
+    let (url, _requests, task) = server(one(200, legacy)).await;
+    let client = Client::builder(url).build().unwrap();
+    assert!(client.describe_access(&resource()).await.is_err());
+    task.await.unwrap();
+    // An older server's 404 surfaces as UNKNOWN_OPERATION.
+    let (url, _requests, task) = server(one(
+        404,
+        r#"{"error":{"code":"UNKNOWN_OPERATION","message":"Unknown operation"}}"#,
+    ))
+    .await;
+    let client = Client::builder(url).build().unwrap();
+    let error = client
+        .describe_access_details(&resource())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::Http {
+                status: 404,
+                code: WireErrorCode::UnknownOperation,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    task.await.unwrap();
+}
 fn one(status: u16, body: &str) -> Vec<(u16, String, Duration)> {
     vec![(status, body.into(), Duration::ZERO)]
 }

@@ -1,5 +1,11 @@
-import type { ClientAccessDescription, WireResourcePermissionsResult } from "@rolebook/client";
-import { errorCode, type SharingKitClient } from "./client.js";
+import type { WireResourcePermissionsResult } from "@rolebook/client";
+import type { InheritedAccessMember } from "@rolebook/sharing";
+import {
+	errorCode,
+	errorStatus,
+	type SharingKitClient,
+	type SharingKitDetailedAccessDescription,
+} from "./client.js";
 import {
 	baseScopeKey,
 	keyBelongsTo,
@@ -68,13 +74,23 @@ export type SharingAccessState =
 	| { readonly status: "loading" }
 	| {
 			readonly status: "fresh";
-			readonly access: ClientAccessDescription;
+			/**
+			 * The direct description, as existing consumers read it. When the details read answered,
+			 * its members and invitations may carry `roleUnavailable: true`.
+			 */
+			readonly access: SharingKitDetailedAccessDescription;
+			/**
+			 * Live ancestor memberships that apply to this resource, independent of `access`: empty
+			 * for a flat resource and whenever only `describeAccess` answered.
+			 */
+			readonly inherited?: readonly InheritedAccessMember[];
 			readonly hints: SharingActionHints;
 			readonly readAt: number;
 	  }
 	| {
 			readonly status: "stale";
-			readonly access: ClientAccessDescription;
+			readonly access: SharingKitDetailedAccessDescription;
+			readonly inherited?: readonly InheritedAccessMember[];
 			readonly hints: SharingActionHints;
 			/**
 			 * The hints of the last `fresh` answer, for display continuity only: a component keeps a
@@ -141,6 +157,90 @@ export function hintsFrom(
 		SharingHint,
 	];
 	return Object.freeze({ members, invitations, ownership, audit });
+}
+
+/** One description read's answer: the direct description and its inherited rows. */
+type KitDescriptionResult =
+	| {
+			readonly ok: true;
+			readonly code: "DESCRIBED";
+			readonly direct: SharingKitDetailedAccessDescription;
+			readonly inherited: readonly InheritedAccessMember[];
+	  }
+	| { readonly ok: false; readonly code: "NOT_FOUND_OR_DENIED" };
+
+const NO_INHERITED: readonly InheritedAccessMember[] = Object.freeze([]);
+
+/**
+ * Whether a thrown description error is an old server not knowing the operation: a typed
+ * `SharingHttpError` 404 whose code is `UNKNOWN_OPERATION`, or `UNEXPECTED_RESPONSE` (a released
+ * Better Auth router answers an unknown route with an empty body, which the client classifies
+ * that way). Only those two may fall back to an older read: a transport failure (status 0), a
+ * denial, a 503, a 404 with any other code, and every other error surface unchanged.
+ */
+export function isUnknownDescriptionOperation(error: unknown): boolean {
+	if (errorStatus(error) !== 404) return false;
+	const code = errorCode(error);
+	return code === "UNKNOWN_OPERATION" || code === "UNEXPECTED_RESPONSE";
+}
+
+/**
+ * Read one resource's description, preferring `describeAccessDetails`, then
+ * `describeInheritedAccess`, then `describeAccess`. A method the client does not offer is
+ * skipped. A later read is tried only when the earlier one throws
+ * `isUnknownDescriptionOperation`; the last method tried reports its own error. An
+ * `{ ok: false }` answer is a denial, never a reason to try an older read.
+ */
+export async function describeWithFallback(
+	client: SharingKitClient,
+	resource: SharingResource,
+): Promise<KitDescriptionResult> {
+	return describeNegotiated(client, resource, new Set());
+}
+
+/**
+ * `describeWithFallback`, with `unknown` remembering across calls which preferred reads this
+ * server has already proved it does not know: against an old server every load would
+ * otherwise repeat the same two 404s before the read that answers. Only the typed
+ * `UNKNOWN_OPERATION` answer is remembered — never a denial or any other failure, and
+ * never the ambiguous `UNEXPECTED_RESPONSE` 404: that classification also fits a transient
+ * or misrouted empty 404 from a server that does know the operation, so caching it would
+ * suppress the preferred read for the store's whole life. It still falls back for that
+ * one call. The store owns one set per store (the module holds no state), so a server
+ * upgraded mid-session is picked up by a new store, as a page reload creates; the older
+ * read keeps answering until then.
+ */
+async function describeNegotiated(
+	client: SharingKitClient,
+	resource: SharingResource,
+	unknown: Set<string>,
+): Promise<KitDescriptionResult> {
+	for (const method of ["describeAccessDetails", "describeInheritedAccess"] as const) {
+		if (unknown.has(method)) continue;
+		const read = client[method];
+		if (typeof read !== "function") continue;
+		try {
+			const result = await read.call(client, { resource });
+			if (!result.ok) return result;
+			return Object.freeze({
+				ok: true,
+				code: result.code,
+				direct: result.access.direct,
+				inherited: result.access.inherited,
+			});
+		} catch (error) {
+			if (!isUnknownDescriptionOperation(error)) throw error;
+			if (errorCode(error) === "UNKNOWN_OPERATION") unknown.add(method);
+		}
+	}
+	const result = await client.describeAccess({ resource });
+	if (!result.ok) return result;
+	return Object.freeze({
+		ok: true,
+		code: result.code,
+		direct: result.access,
+		inherited: NO_INHERITED,
+	});
 }
 
 export interface SharingAccessStore {
@@ -223,6 +323,8 @@ export function createSharingAccessStore(options: SharingAccessStoreOptions): Sh
 	};
 	const entries = new Map<string, Entry>();
 	const listeners = new Map<string, Set<() => void>>();
+	/** Preferred description reads this store's server has proved unknown; see `describeNegotiated`. */
+	const unknownDescriptionReads = new Set<string>();
 	let nextGeneration = 0;
 	/**
 	 * The scope of the latest `retain()`, as a `baseScopeKey`. Once set, no other scope is read:
@@ -267,6 +369,7 @@ export function createSharingAccessStore(options: SharingAccessStoreOptions): Sh
 		return Object.freeze({
 			status: "stale",
 			access: state.access,
+			inherited: state.inherited ?? NO_INHERITED,
 			hints: NO_HINTS,
 			lastHints: state.status === "fresh" ? state.hints : state.lastHints,
 			readAt: state.readAt,
@@ -328,18 +431,18 @@ export function createSharingAccessStore(options: SharingAccessStoreOptions): Sh
 
 	async function read(resource: SharingResource): Promise<SharingAccessState> {
 		for (let attempt = 1; ; attempt += 1) {
-			let described: Awaited<ReturnType<SharingKitClient["describeAccess"]>>;
+			let described: KitDescriptionResult;
 			let permitted: WireResourcePermissionsResult;
 			try {
 				[described, permitted] = await Promise.all([
-					client.describeAccess({ resource }),
+					describeNegotiated(client, resource, unknownDescriptionReads),
 					client.permissions({ resource }),
 				]);
 			} catch (error) {
 				return Object.freeze({ status: "unavailable", code: errorCode(error) });
 			}
 			if (described.ok !== true) return DENIED;
-			const access = described.access;
+			const access = described.direct;
 			if (access.resource.type !== resource.type || access.resource.id !== resource.id) {
 				return Object.freeze({ status: "unavailable", code: "UNEXPECTED_RESPONSE" });
 			}
@@ -353,6 +456,7 @@ export function createSharingAccessStore(options: SharingAccessStoreOptions): Sh
 			return Object.freeze({
 				status: "fresh",
 				access,
+				inherited: described.inherited,
 				hints: hintsFrom(permitted, actions, resource, access.sharingRevision),
 				readAt: now(),
 			});

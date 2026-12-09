@@ -56,12 +56,13 @@ test("B1: a saved row keeps keyboard focus, and stays mounted but disabled while
 	await list.getByLabel("Role for Vik Viewer").selectOption("editor");
 	const save = list.getByRole("button", { name: "Save changes for Vik Viewer" });
 	await save.focus();
-	// Hold the re-read that follows the save, so the description stays stale.
+	// Hold the re-read that follows the save, so the description stays stale. The client
+	// prefers `sharing.describeAccessDetails`, so that is the read to hold.
 	let release: () => void = () => undefined;
 	const held = new Promise<void>((resolve) => {
 		release = resolve;
 	});
-	await page.route("**/v1/sharing.describeAccess", async (route) => {
+	await page.route("**/v1/sharing.describeAccessDetails", async (route) => {
 		await held;
 		await route.continue().catch(() => undefined);
 	});
@@ -276,8 +277,9 @@ test("G3: a delayed read cannot show Mateo's answer under Olivia's label", async
 		holdRoute = resolve;
 	});
 	// Olivia saves a change; the first re-read that follows is held, later reads pass.
+	// The client prefers `sharing.describeAccessDetails`, so that is the read to hold.
 	let holding = true;
-	await b.route("**/v1/sharing.describeAccess", (route) => {
+	await b.route("**/v1/sharing.describeAccessDetails", (route) => {
 		if (!holding) return route.continue();
 		holding = false;
 		holdRoute(route);

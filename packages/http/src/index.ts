@@ -24,7 +24,12 @@ export {
 export type {
 	HttpInspectionResult,
 	WireAccessDescription,
+	WireAccessDescriptionDetailsResult,
 	WireAccessDescriptionResult,
+	WireDetailedAccessDescription,
+	WireDetailedAccessMember,
+	WireDetailedPendingInvitation,
+	WireInheritedAccessMember,
 	WireAccessiblePage,
 	WireAccessibleResource,
 	WireAccessMember,

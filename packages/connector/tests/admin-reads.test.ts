@@ -159,6 +159,30 @@ describe("console preview and inspection commands", () => {
 		]);
 	});
 
+	test("maps a library PREVIEW_UNAVAILABLE preview to UNSUPPORTED_COMMAND", async () => {
+		const s = await start({ overrides: { accessRead: true } });
+		const real = s.harness.sharing;
+		await s.restart({
+			accessRead: true,
+			sharing: {
+				...real,
+				inspectionEnabled: real.inspectionEnabled ?? false,
+				forTenant: (context: { readonly tenantId: string; readonly actor: ResourceRef }) => {
+					const tenant = real.forTenant(context);
+					return {
+						...tenant,
+						previewCommand: async () => ({ ok: false, code: "PREVIEW_UNAVAILABLE" }),
+					} as never;
+				},
+			} as never,
+		});
+		await s.cloud.signAndSend("access.previewChange", params["access.previewChange"]);
+		expect(await s.result()).toMatchObject({
+			ok: false,
+			error: { code: "UNSUPPORTED_COMMAND" },
+		});
+	});
+
 	test("access.forPerson reports the eligibility Sharing read, never one guessed from the page", async () => {
 		const s = await start({ overrides: { accessRead: true } });
 		const real = s.harness.sharing;

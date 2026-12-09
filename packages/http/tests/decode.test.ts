@@ -29,6 +29,7 @@ test("copies documented keys and drops everything else", () => {
 		"sharing.permissions": { resource: { type: "project", id: "project_1" } },
 		"sharing.describeInheritedAccess": { resource: { type: "project", id: "project_1" } },
 		"sharing.describeAccess": { resource: { type: "project", id: "project_1" } },
+		"sharing.describeAccessDetails": { resource: { type: "project", id: "project_1" } },
 		"sharing.listAccessible": { type: "project", action: "read", limit: null, cursor: null },
 		"sharing.auditHistory": {
 			resource: { type: "project", id: "project_1" },

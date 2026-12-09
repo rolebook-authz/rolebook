@@ -2,13 +2,18 @@ import { describe, expect, test } from "bun:test";
 import { createSharingClient } from "@rolebook/client";
 import { createSharingHandler } from "@rolebook/server";
 import { createFixture, editor, owner, project } from "../../client/tests/fixture.js";
-import { createSharingAccessStore, hintsFrom } from "../src/core/access.js";
+import {
+	createSharingAccessStore,
+	describeWithFallback,
+	hintsFrom,
+	isUnknownDescriptionOperation,
+} from "../src/core/access.js";
 import type { SharingKitClient } from "../src/core/client.js";
 import { createMemoryIntentStore } from "../src/core/intent-store.js";
 import { createIntentRegistry } from "../src/core/intents.js";
 import { createSharingMutationRunner } from "../src/core/mutations.js";
 import { scopeKey } from "../src/core/scope.js";
-import { deferred, scope } from "./helpers.js";
+import { deferred, httpError, scope } from "./helpers.js";
 
 const actions = {
 	members: "manage_members",
@@ -72,6 +77,204 @@ describe("hints", () => {
 		).toMatchObject({
 			members: "not_allowed",
 			audit: "no_hint",
+		});
+	});
+});
+
+describe("description read fallback", () => {
+	const direct = {
+		resource: project,
+		sharingRevision: "1",
+		owner: {
+			subject: { type: "user", id: "owner" },
+			createdAt: new Date(0),
+			createdBy: { type: "user", id: "owner" },
+		},
+		members: [
+			{
+				subject: { type: "user", id: "editor" },
+				role: "legacy",
+				roleUnavailable: true as const,
+				createdAt: new Date(0),
+				createdBy: { type: "user", id: "owner" },
+			},
+		],
+	};
+	const inheritedRows = [
+		{
+			from: { type: "folder", id: "folder_1" },
+			depth: 1,
+			subject: { type: "user", id: "editor" },
+			role: "viewer",
+		},
+	];
+	const described = (access: unknown) => ({ ok: true, code: "DESCRIBED", access }) as never;
+
+	function base(): SharingKitClient & { calls: string[] } {
+		const calls: string[] = [];
+		return {
+			calls,
+			describeAccess: async () => {
+				calls.push("describeAccess");
+				return described(direct);
+			},
+			permissions: async ({ resource }) => ({
+				ok: true,
+				code: "EVALUATED",
+				permissions: { resource, sharingRevision: "1", allowed: {}, decisions: {} },
+			}),
+			execute: async () => ({ ok: false, code: "FORBIDDEN" }),
+			auditHistory: async () => ({ ok: false, code: "NOT_FOUND_OR_DENIED" }),
+		} as SharingKitClient & { calls: string[] };
+	}
+
+	test("prefers details, carries inherited rows and direct flags into fresh and stale state", async () => {
+		const client = base();
+		client.describeAccessDetails = async () => {
+			client.calls.push("details");
+			return described({ direct, inherited: inheritedRows });
+		};
+		const store = createSharingAccessStore({ client, actions });
+		const state = await store.load(scope, project);
+		expect(state.status).toBe("fresh");
+		if (state.status !== "fresh") return;
+		expect(state.access.members[0]?.roleUnavailable).toBe(true);
+		expect(state.inherited).toEqual(inheritedRows);
+		expect(client.calls).toEqual(["details"]);
+		const reloading = store.invalidate(scope, project);
+		const stale = store.get(scopeKey(scope, project));
+		expect(stale.status).toBe("stale");
+		if (stale.status === "stale") expect(stale.inherited).toEqual(inheritedRows);
+		await reloading;
+	});
+
+	test("falls back only on a typed 404 UNKNOWN_OPERATION or UNEXPECTED_RESPONSE", async () => {
+		for (const code of ["UNKNOWN_OPERATION", "UNEXPECTED_RESPONSE"] as const) {
+			const client = base();
+			client.describeAccessDetails = async () => {
+				client.calls.push("details");
+				throw httpError(404, code);
+			};
+			client.describeInheritedAccess = async () => {
+				client.calls.push("inherited");
+				return described({ direct, inherited: inheritedRows });
+			};
+			const result = await describeWithFallback(client, project);
+			expect(result.ok).toBe(true);
+			expect(client.calls).toEqual(["details", "inherited"]);
+		}
+		// Both preferred reads unknown on an old server: the original read answers.
+		const client = base();
+		client.describeAccessDetails = async () => {
+			client.calls.push("details");
+			throw httpError(404, "UNKNOWN_OPERATION");
+		};
+		client.describeInheritedAccess = async () => {
+			client.calls.push("inherited");
+			throw httpError(404, "UNEXPECTED_RESPONSE");
+		};
+		const result = await describeWithFallback(client, project);
+		expect(result).toMatchObject({ ok: true, inherited: [] });
+		expect(client.calls).toEqual(["details", "inherited", "describeAccess"]);
+	});
+
+	test("a store caches only the proved UNKNOWN_OPERATION, never an ambiguous 404", async () => {
+		const client = base();
+		client.describeAccessDetails = async () => {
+			client.calls.push("details");
+			throw httpError(404, "UNKNOWN_OPERATION");
+		};
+		let inheritedAttempts = 0;
+		client.describeInheritedAccess = async () => {
+			client.calls.push("inherited");
+			inheritedAttempts += 1;
+			// A transient empty 404 first; the same server answers the operation afterwards.
+			if (inheritedAttempts === 1) throw httpError(404, "UNEXPECTED_RESPONSE");
+			return described({ direct, inherited: inheritedRows });
+		};
+		const store = createSharingAccessStore({ client, actions });
+		await store.load(scope, project);
+		expect(client.calls).toEqual(["details", "inherited", "describeAccess"]);
+		const reloaded = await store.invalidate(scope, project);
+		// The proved-unknown details read is not repeated, but the ambiguous
+		// UNEXPECTED_RESPONSE was not cached: the inherited read is retried and now answers.
+		expect(client.calls).toEqual(["details", "inherited", "describeAccess", "inherited"]);
+		expect(reloaded.status).toBe("fresh");
+		if (reloaded.status === "fresh") expect(reloaded.inherited).toEqual(inheritedRows);
+		// The exported one-shot helper stays stateless: it negotiates from scratch each call.
+		await describeWithFallback(client, project);
+		expect(client.calls.slice(4)).toEqual(["details", "inherited"]);
+	});
+
+	test("status 0, other 404 codes, 503s and denials never fall back", async () => {
+		for (const error of [
+			httpError(0, "UNEXPECTED_RESPONSE"),
+			httpError(404, "NOT_FOUND"),
+			httpError(503, "HIERARCHY_UNAVAILABLE"),
+			new TypeError("offline"),
+		]) {
+			expect(isUnknownDescriptionOperation(error)).toBe(false);
+			const client = base();
+			client.describeAccessDetails = async () => {
+				client.calls.push("details");
+				throw error;
+			};
+			await expect(describeWithFallback(client, project)).rejects.toBe(error);
+			expect(client.calls).toEqual(["details"]);
+		}
+		// A denial from the preferred read is the answer; no older read is tried.
+		const client = base();
+		client.describeAccessDetails = async () => ({ ok: false, code: "NOT_FOUND_OR_DENIED" });
+		await expect(describeWithFallback(client, project)).resolves.toEqual({
+			ok: false,
+			code: "NOT_FOUND_OR_DENIED",
+		});
+		expect(client.calls).toEqual([]);
+		// The last method tried reports its own error through the store.
+		const failing = base();
+		failing.describeAccessDetails = async () => {
+			throw httpError(404, "UNKNOWN_OPERATION");
+		};
+		failing.describeAccess = async () => {
+			throw httpError(503, "POLICY_UNAVAILABLE");
+		};
+		await expect(
+			createSharingAccessStore({ client: failing, actions }).load(scope, project),
+		).resolves.toEqual({ status: "unavailable", code: "POLICY_UNAVAILABLE" });
+	});
+
+	test("the released Better Auth router's empty 404 falls back through the real client", async () => {
+		const fixture = createFixture();
+		const handler = createSharingHandler({
+			sharing: fixture.sharing,
+			basePath: "/api/sharing",
+			getContext: () => fixture.context(owner),
+		});
+		const client = createSharingClient({
+			baseUrl: "http://app.test/api/sharing",
+			fetch: (input, init) => {
+				// The released router has no details endpoint: an empty 404, which the real client
+				// classifies as UNEXPECTED_RESPONSE. Every other operation reaches the real handler.
+				if (String(input).includes("sharing.describeAccessDetails")) {
+					return Promise.resolve(new Response(null, { status: 404 }));
+				}
+				return handler(new Request(input, init));
+			},
+		});
+		const store = createSharingAccessStore({ client, actions });
+		const state = await store.load(scope, project);
+		expect(state.status).toBe("fresh");
+		if (state.status === "fresh") expect(state.inherited).toEqual([]);
+	});
+
+	test("a stale direct revision still refuses hints through permissions", async () => {
+		const client = base();
+		client.describeAccessDetails = async () =>
+			described({ direct: { ...direct, sharingRevision: "9" }, inherited: inheritedRows });
+		const store = createSharingAccessStore({ client, actions });
+		await expect(store.load(scope, project)).resolves.toEqual({
+			status: "unavailable",
+			code: "REVISION_MISMATCH",
 		});
 	});
 });
@@ -184,6 +387,10 @@ describe("cache states", () => {
 		let reads = 0;
 		const counting: SharingKitClient = {
 			...client,
+			describeAccessDetails: (input) => {
+				reads += 1;
+				return client.describeAccessDetails(input);
+			},
 			describeAccess: (input) => {
 				reads += 1;
 				return client.describeAccess(input);
@@ -219,6 +426,10 @@ describe("cache states", () => {
 		let reads = 0;
 		const counting: SharingKitClient = {
 			...client,
+			describeAccessDetails: (input) => {
+				reads += 1;
+				return client.describeAccessDetails(input);
+			},
 			describeAccess: (input) => {
 				reads += 1;
 				return client.describeAccess(input);

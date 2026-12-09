@@ -5,6 +5,13 @@ import { createSharingHandler } from "@rolebook/server";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { createFixture, owner } from "../../client/tests/fixture.js";
+import { createFixture as createHierarchyFixture } from "../../sharing-sqlite/tests/inheritance-contract-fixture.js";
+import {
+	createPolicyLab,
+	editor,
+	invitee,
+	projectRef,
+} from "../../sharing/tests/policy-harness.js";
 import type { SharingKitClient } from "../src/core/client.js";
 import { createMemoryIntentStore } from "../src/core/intent-store.js";
 import {
@@ -166,6 +173,217 @@ describe("MembersList", () => {
 		);
 		expect(button(view, "Remove user:viewer")).toBeTruthy();
 		expect(view.querySelector("output[aria-live=polite]")).not.toBeNull();
+	});
+
+	test.each(["current", "old-server"])(
+		"the %s HTTP client renders the folder role on its document",
+		async (serverVersion) => {
+			const fixture = await createHierarchyFixture();
+			const tenantId = "tenant_a";
+			const actor = { type: "user", id: "operator" };
+			const folder = { type: "folder", id: "r1" };
+			const resource = { type: "document", id: "d1" };
+			try {
+				await fixture.create(tenantId, folder, null);
+				await fixture.create(tenantId, resource, folder);
+				const result = await fixture.sharing.forTenant({ tenantId, actor }).execute({
+					kind: "grantRole",
+					resource: folder,
+					subject: { type: "user", id: "alice" },
+					role: "viewer",
+					idempotencyKey: "grant-folder",
+				});
+				expect(result.ok).toBe(true);
+				const handler = createSharingHandler({
+					sharing: fixture.sharing,
+					getContext: () => ({ tenantId, actor }),
+				});
+				const operations: string[] = [];
+				const client = createSharingClient({
+					baseUrl: "http://app.test",
+					fetch: (input, init) => {
+						const path = new URL(input).pathname;
+						const op = path.slice(path.lastIndexOf("/") + 1);
+						operations.push(op);
+						if (serverVersion === "old-server" && op === "sharing.describeAccessDetails")
+							return Promise.resolve(new Response(null, { status: 404 }));
+						return handler(new Request(input, init));
+					},
+				});
+				const view = await render(
+					provider(
+						client,
+						<MembersList
+							resource={resource}
+							roles={[{ value: "viewer", label: "Document reviewer" }]}
+						/>,
+						{
+							scope: { tenant: tenantId, actor: "user:operator", policy: "hierarchy" },
+							describeSubject: (subject) => `Person ${subject.id}`,
+						},
+					),
+				);
+				const deadline = Date.now() + 3000;
+				while (!view.textContent?.includes("Person alice") && Date.now() < deadline) await settle();
+				const row = [...view.querySelectorAll("tbody tr")].find((item) =>
+					item.textContent?.includes("Person alice"),
+				);
+				expect(row?.textContent).toContain("folder:r1");
+				expect(row?.querySelector("td")?.textContent).toBe("viewer");
+				expect(operations.filter((op) => op !== "sharing.permissions")).toEqual(
+					serverVersion === "old-server"
+						? ["sharing.describeAccessDetails", "sharing.describeInheritedAccess"]
+						: ["sharing.describeAccessDetails"],
+				);
+				expect(row?.querySelector("button,select,input")).toBeNull();
+			} finally {
+				await fixture.close();
+			}
+		},
+	);
+
+	test("a retired custom role is labelled on both the member and the pending invitation over HTTP", async () => {
+		const lab = await createPolicyLab();
+		lab.seed();
+		const name = "custom:reader";
+		const named = { tenantId: "tenant_a", resourceType: "project", name, actor: owner } as const;
+		const defined = await lab.sharing.customRoles.define({
+			...named,
+			template: "viewer",
+			rules: [{ effect: "allow", permission: "project:read" }],
+			expectedRevision: "0",
+		});
+		if (!defined.ok) throw new Error(defined.code);
+		const tenant = lab.tenant(owner);
+		expect(
+			(
+				await tenant.execute({
+					kind: "grantRole",
+					role: name,
+					resource: projectRef,
+					subject: editor,
+					idempotencyKey: "member",
+				})
+			).ok,
+		).toBe(true);
+		expect(
+			(
+				await tenant.execute({
+					kind: "issueInvitation",
+					role: name,
+					resource: projectRef,
+					recipient: { type: "subject", subject: invitee },
+					expiresAt: new Date(lab.now().getTime() + 3600000),
+					idempotencyKey: "invite",
+				})
+			).ok,
+		).toBe(true);
+		expect(
+			(await lab.sharing.customRoles.remove({ ...named, expectedRevision: defined.revision })).ok,
+		).toBe(true);
+		const handler = createSharingHandler({
+			sharing: lab.sharing,
+			getContext: () => ({ tenantId: "tenant_a", actor: owner }),
+		});
+		const client = createSharingClient({
+			baseUrl: "http://app.test",
+			fetch: (input, init) => handler(new Request(input, init)),
+		});
+		const view = await render(
+			provider(client, <MembersList resource={projectRef} roles={roles} />),
+		);
+		const member = [...view.querySelectorAll("tbody tr")].find((row) =>
+			row.textContent?.includes("user:editor"),
+		);
+		const pending = [...view.querySelectorAll("li")].find((row) =>
+			row.textContent?.includes("user:invitee"),
+		);
+		expect(member?.textContent).toContain("(role unavailable)");
+		expect(pending?.textContent).toContain("(role unavailable)");
+	});
+
+	test.each(["denied", "stale-revision"])(
+		"the %s HTTP response keeps member controls hidden",
+		async (mode) => {
+			const fixture = createFixture();
+			const handler = createSharingHandler({
+				sharing: fixture.sharing,
+				getContext: () =>
+					fixture.context(mode === "denied" ? { type: "user", id: "outsider" } : owner),
+			});
+			const client = createSharingClient({
+				baseUrl: "http://app.test",
+				fetch: async (input, init) => {
+					const response = await handler(new Request(input, init));
+					if (mode !== "stale-revision" || !input.endsWith("sharing.permissions")) return response;
+					const result = await response.json();
+					result.permissions.sharingRevision = "old";
+					return Response.json(result);
+				},
+			});
+			const view = await render(provider(client, <MembersList resource={project} roles={roles} />));
+			expect(view.textContent).toContain(
+				mode === "denied" ? "cannot view who has access" : "Access could not be loaded",
+			);
+			expect(view.querySelector("table,select,[data-rolebook-remove]")).toBeNull();
+		},
+	);
+
+	test("inherited rows render read-only and unavailable roles are labelled", async () => {
+		const base = ownerClient();
+		const client: SharingKitClient = {
+			...base,
+			describeAccessDetails: async (input) => {
+				const direct = await base.describeAccess(input);
+				if (!direct.ok) return direct;
+				return {
+					ok: true,
+					code: "DESCRIBED",
+					access: {
+						direct: {
+							...direct.access,
+							members: direct.access.members.map((member, index) =>
+								index === 0 ? { ...member, roleUnavailable: true as const } : member,
+							),
+						},
+						inherited: [
+							{
+								from: { type: "folder", id: "folder_1" },
+								depth: 1,
+								subject: { type: "user", id: "viewer" },
+								role: "editor",
+							},
+							{
+								from: { type: "folder", id: "folder_2" },
+								depth: 2,
+								subject: { type: "user", id: "viewer" },
+								role: "legacy",
+								roleUnavailable: true,
+							},
+						],
+					},
+				};
+			},
+		};
+		const view = await render(
+			provider(client, <MembersList resource={project} roles={roles} />, {
+				describeSubject: (subject) => `Person ${subject.id}`,
+			}),
+		);
+		expect(view.textContent).toContain("Inherited access");
+		expect(view.textContent).toContain("parent role's rules decide");
+		expect(view.textContent).toContain("folder:folder_1");
+		expect(view.textContent).toContain("folder:folder_2");
+		// The direct member and the unavailable inherited row are explicitly labelled.
+		expect(view.textContent?.match(/\(role unavailable\)/g)).toHaveLength(2);
+		// Inherited rows are display-only: one table is the direct list (with controls), the
+		// inherited table holds no button or select.
+		const tables = [...view.querySelectorAll("table")];
+		expect(tables).toHaveLength(2);
+		expect(tables[1]?.querySelectorAll("button, select, input")).toHaveLength(0);
+		expect(tables[1]?.querySelectorAll("tbody tr")).toHaveLength(2);
+		// Direct controls still target only the direct grants.
+		expect(button(view, "Remove Person viewer")).toBeTruthy();
 	});
 
 	test("no control without an allowed hint unless offerWithoutHint; not_allowed never", async () => {

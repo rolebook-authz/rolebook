@@ -57,6 +57,7 @@ interface SharingAdapter {
     readonly tenantId: string;
     readonly roles: readonly string[];
   }): Promise<readonly RoleUsageCount[]>;
+  readCommandPreviewFacts?(input: SharingCommandPreviewFactsInput): Promise<SharingCommandPreviewFacts | null | undefined>;
   applyMutation(input: ApplyMutationRequest): Promise<ApplyMutationResult>;
   listCandidates(input: {
     readonly tenantId: string;
@@ -111,6 +112,77 @@ replay route: on SQLite and PostgreSQL it runs the writer barrier, which can cre
 barrier row. The member is optional; a tenant offers `lookupExecution` only when every resource
 adapter of its instance implements it. The memory, SQLite and PostgreSQL adapters do, and
 `sharingAdapterContract` fails for an adapter without it.
+
+`readCommandPreviewFacts` supplies the stored-state evidence
+[`previewCommand()`](/docs/sharing/api-setup#sharingcommandpreviewresult) judges: the exact target's
+stored direct row (an expired row returned, not filtered, and distinguished from no row) and, for
+`revokeInvitation`, one invitation's lifecycle state, read at one coherent point and bound to the
+resource version, sharing revision and incarnation the preview was authorized on. It writes nothing.
+A confirmed missing resource or a resource with no sharing owner at all — deleted and
+reinserted under the same ID without initializing sharing — (`null`), or facts that have
+changed since authorization, produce `CONFLICT`. Returning `undefined` means the
+facts cannot be established — a malformed or duplicate row, or a driver result whose row
+count disagrees with its rows — and the preview answers `PREVIEW_UNAVAILABLE`. An enrolled tenant is
+refused rather than read flat, and a governed command answers `undefined`. The member is optional so
+structural third-party adapters still compile: without it, a flat preview keeps every gate refusal and
+answers `PREVIEW_UNAVAILABLE` where the authorized snapshot cannot distinguish the stored states (a
+missing row from an expired one for `changeRole` and `revokeMember`, and every `revokeInvitation`).
+The memory, SQLite and PostgreSQL adapters implement it.
+
+### `SharingCommandPreviewFactsInput`
+
+```ts api="@rolebook/sharing"
+interface SharingCommandPreviewFactsInput {
+  readonly tenantId: string;
+  readonly resourceId: string;
+  readonly resourceVersion: string;
+  readonly sharingRevision: string;
+  readonly incarnationId?: string;
+  readonly mutationKind: string;
+  readonly subject?: ResourceRef;
+  readonly invitationId?: string;
+  readonly proposedExpiresAt?: Date;
+}
+```
+
+What `previewCommand()` asks `readCommandPreviewFacts` for: one exact target on one resource in one
+tenant. `mutationKind` is the adapter mutation kind the previewed command would apply. `subject` is
+present for member commands, `invitationId` for `revokeInvitation`. `proposedExpiresAt` is present
+when the previewed grant or role change carries an absolute expiry, and the answer must judge it in
+`proposedExpiryLive`. The resource version, sharing revision and incarnation bind the read to the
+state the preview was authorized on.
+
+### `SharingCommandPreviewFacts`
+
+```ts api="@rolebook/sharing"
+interface SharingCommandPreviewFacts {
+  readonly resourceVersion: string;
+  readonly sharingRevision: string;
+  readonly incarnationId?: string;
+  readonly membership?: {
+    readonly stored: SharingMembership | null;
+    readonly live: boolean;
+  };
+  readonly invitation?: {
+    readonly status: "missing" | "pending" | "consumed" | "revoked";
+  };
+  readonly proposedExpiryLive?: boolean;
+}
+```
+
+The evidence `readCommandPreviewFacts` returns, at one coherent read point. `membership.stored` is
+`null` when no direct row exists and otherwise the row as stored; `live` is judged with the adapter's
+own write-time expiry semantics, so PostgreSQL's timestamp precision applies. `invitation.status` is
+`"pending"` for the adapter's revocable row: neither consumed nor revoked, whatever its expiry, as at
+write time. `proposedExpiryLive` judges a requested `proposedExpiresAt` the same way: whether a row
+written with that expiry would be live for the adapter's next read. Without that judgment the preview
+answers `PREVIEW_UNAVAILABLE` for the command rather than trusting the application clock, which a
+skewed adapter clock would make a false-live preview. A legacy adapter without the hook, and a
+hook written before this judgment existed that simply omits it, likewise answer
+`PREVIEW_UNAVAILABLE` for a grant or role change carrying an absolute expiry — deferred until
+after every gate refusal, transition refusal, eligibility answer and conflict that does not need
+the judgment. A `proposedExpiryLive` that is present but not a boolean is malformed evidence and
+is not deferred.
 
 ### `RoleUsageCount`
 
@@ -528,6 +600,20 @@ function missingFactFenceMessage(
 
 The operator message an adapter logs once when a mutation carries authorization facts but no
 fact fence is configured. The mutation still fails closed.
+
+### `missingEmailInvitationFenceMessage`
+
+```ts api="@rolebook/sharing"
+function missingEmailInvitationFenceMessage(adapter: string): string;
+```
+
+The operator message a first-party SQL adapter logs once per adapter instance, on a latch independent
+of [`missingFactFenceMessage`](#missingfactfencemessage), when a fresh email invitation is issued
+without a configured `lockInvitationRecipient`. It names the missing callback and the
+`requireCapabilities: ["emailInvitations"]` startup check, and no tenant, resource, address, token or
+command data. Issuing still succeeds exactly as before; without the verified-email fence on the
+accepting adapter, no acceptance can recheck the recipient. Subject-ID invitations and replays do not
+trigger it.
 
 ## In-memory adapter
 

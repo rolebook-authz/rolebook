@@ -99,6 +99,59 @@ class Described(TypedDict):
 DescribeAccessResult = Union[Described, Denied]
 
 
+# Only `describe_access_details` carries `roleUnavailable`: present only as literal True.
+class DetailedAccessMember(_MemberRequired, total=False):
+    roleUnavailable: Literal[True]
+    expiresAt: str
+
+
+class DetailedPendingInvitation(_PendingRequired, total=False):
+    roleUnavailable: Literal[True]
+    membershipExpiresAt: str
+
+
+class _DetailedAccessRequired(TypedDict):
+    resource: ResourceRef
+    sharingRevision: str
+    owner: Ownership
+    members: List[DetailedAccessMember]
+
+
+class DetailedAccessDescription(_DetailedAccessRequired, total=False):
+    invitations: List[DetailedPendingInvitation]
+
+
+# The wire key is `from`, a Python keyword, so the row uses the functional syntax.
+_InheritedMemberRequired = TypedDict(
+    "_InheritedMemberRequired",
+    {
+        "from": ResourceRef,
+        "depth": int,
+        "subject": ResourceRef,
+        "role": str,
+    },
+)
+
+
+class InheritedAccessMember(_InheritedMemberRequired, total=False):
+    roleUnavailable: Literal[True]
+    expiresAt: str
+
+
+class DetailedAccess(TypedDict):
+    direct: DetailedAccessDescription
+    inherited: List[InheritedAccessMember]
+
+
+class DescribedDetails(TypedDict):
+    ok: Literal[True]
+    code: Literal["DESCRIBED"]
+    access: DetailedAccess
+
+
+DescribeAccessDetailsResult = Union[DescribedDetails, Denied]
+
+
 class AccessibleResource(TypedDict):
     resource: ResourceRef
 

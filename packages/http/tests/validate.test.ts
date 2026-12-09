@@ -48,6 +48,64 @@ const VALID: Record<SharingOperation, readonly unknown[]> = {
 		{ ok: false, code: "NOT_FOUND_OR_DENIED" },
 	],
 	"sharing.describeInheritedAccess": [{ ok: false, code: "NOT_FOUND_OR_DENIED" }],
+	"sharing.describeAccessDetails": [
+		{
+			ok: true,
+			code: "DESCRIBED",
+			access: {
+				direct: {
+					resource: ref,
+					sharingRevision: "2",
+					owner: { subject: user, createdAt: at, createdBy: user },
+					members: [
+						{ subject: user, role: "editor", createdAt: at, createdBy: user },
+						{
+							subject: user,
+							role: "legacy",
+							roleUnavailable: true,
+							createdAt: at,
+							createdBy: user,
+							expiresAt: at,
+						},
+					],
+					invitations: [
+						{
+							id: "inv_1",
+							recipient: { type: "email", email: "a@example.test" },
+							role: "legacy",
+							roleUnavailable: true,
+							expiresAt: at,
+							createdAt: at,
+							createdBy: user,
+						},
+					],
+				},
+				inherited: [
+					{
+						from: { type: "folder", id: "folder_1" },
+						depth: 1,
+						subject: user,
+						role: "editor",
+						expiresAt: at,
+					},
+				],
+			},
+		},
+		{
+			ok: true,
+			code: "DESCRIBED",
+			access: {
+				direct: {
+					resource: ref,
+					sharingRevision: "2",
+					owner: { subject: user, createdAt: at, createdBy: user },
+					members: [],
+				},
+				inherited: [],
+			},
+		},
+		{ ok: false, code: "NOT_FOUND_OR_DENIED" },
+	],
 	"sharing.describeAccess": [
 		{
 			ok: true,

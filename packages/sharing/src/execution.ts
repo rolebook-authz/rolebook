@@ -2,6 +2,7 @@ import type { ResourceRef, RoleAssignment } from "@rolebook/core";
 import {
 	bindPrincipal,
 	deniedWithoutAccess,
+	flatDecisionRefused,
 	lacksResourcePermission,
 	principalFor,
 	readState,
@@ -28,19 +29,36 @@ import {
 	roleHasDeny,
 } from "./delegation.js";
 import { validEpochMs } from "./epoch.js";
+import {
+	carryFactExpiryLookup,
+	createFactExpiryObservation,
+	type FactExpiryObservations,
+	mergeFactExpiryObservations,
+	observedFactExpiries,
+	type SealedFactPrincipal,
+	sealPrincipalFactExpiries,
+} from "./fact-expiry-seal.js";
 import { isGovernedExecutionKey } from "./governance-foundation-state.js";
+import { GOVERNANCE_FOUNDATION_COMMAND_KINDS } from "./governance-foundation-types.js";
 import { inheritedInvitationsSafe } from "./governance-invitations.js";
 import {
 	applyGraphSnapshotPrincipal,
+	attachGraphSnapshotDecision,
 	graphSnapshotDecision,
 	graphSnapshotInspected,
 	GROUP_LINEAGE_FACT_TYPE,
 	GROUP_MEMBER_FACT_TYPE,
 	isUnqualifiedGraphSnapshot,
+	markUnqualifiedGraphSnapshot,
 } from "./group-graph-facts.js";
 import { hierarchyMutationEntry } from "./hierarchy-mutation-entry.js";
 import { runEnrolledMutation } from "./hierarchy-mutation-runner.js";
-import { hierarchyReadRuntime, inheritedEvidence } from "./hierarchy-runtime.js";
+import {
+	attachInheritedEvidence,
+	hierarchyReadEntry,
+	hierarchyReadRuntime,
+	inheritedEvidence,
+} from "./hierarchy-runtime.js";
 import {
 	DelegationUnavailableError,
 	HierarchyUnavailableError,
@@ -72,6 +90,7 @@ import type {
 	SharingCommand,
 	SharingExecutionLookupResult,
 	SharingIdGenerator,
+	SharingMembership,
 	SharingMutationResult,
 	SharingResourceConfiguration,
 	SharingResourceConfigurations,
@@ -191,10 +210,22 @@ export function authorizationFactsForMutation(
 	const facts = principal.authorizationFacts ?? [];
 	const groups = principal.groups ?? [];
 	const required: TransactionalAuthorizationFact[] = [];
+	// Each fact's observable `group`, read exactly once in the loop below (a
+	// provider getter included) and judged from this capture thereafter.
+	const requiredGroups: (ResourceRef | undefined)[] = [];
 	let subjectFacts = 0;
-	for (const fact of facts) {
+	// Presence and validity judge one observation of each end: on a sealed
+	// principal it is the authorization observation itself, read from the
+	// seal lookup without touching the original object's `expiresAt`; a
+	// fact with no seal observation is a missing required observation and
+	// the selection is refused. On an unsealed principal each distinct
+	// fact object is read live once for this selection.
+	const observedEnds = observedFactExpiries(principal);
+	if (observedEnds === undefined) return undefined;
+	for (const [index, fact] of facts.entries()) {
+		const end: unknown = observedEnds[index];
 		if (
-			(fact.expiresAt !== undefined && !validEpochMs(fact.expiresAt)) ||
+			(end !== undefined && !validEpochMs(end)) ||
 			typeof fact.type !== "string" ||
 			fact.type.length === 0 ||
 			fact.tenantId !== tenantId ||
@@ -206,31 +237,39 @@ export function authorizationFactsForMutation(
 		if (group === undefined) {
 			subjectFacts += 1;
 			required.push(fact);
+			requiredGroups.push(undefined);
 			continue;
 		}
 		if (!groups.some((candidate) => sameRef(candidate, group))) return undefined;
 		// Flat group facts still travel only when that group can affect this mutation. Nested
 		// lineage and member facts are the complete set: omitting one would hide an ancestor.
 		const nested = fact.type === GROUP_LINEAGE_FACT_TYPE || fact.type === GROUP_MEMBER_FACT_TYPE;
-		if (nested || relevantGroups.some((candidate) => sameRef(candidate, group)))
+		if (nested || relevantGroups.some((candidate) => sameRef(candidate, group))) {
 			required.push(fact);
+			requiredGroups.push(group);
+		}
 	}
 	if (principal.assignments.length > 0 && subjectFacts === 0) return undefined;
 	// Every group that can affect this mutation must be fenceable. A relevant group the identity
 	// adapter reported without a fact tagged with it would contribute its rules unfenced, so a
 	// concurrent removal from that group could not close the mutation: refuse instead.
 	for (const group of relevantGroups) {
-		if (!required.some((fact) => fact.group !== undefined && sameRef(fact.group, group)))
+		if (!requiredGroups.some((candidate) => candidate !== undefined && sameRef(candidate, group)))
 			return undefined;
 	}
 	return Object.freeze(required);
 }
 
-/** The groups whose membership can affect this mutation; see `authorizationFactsForMutation`. */
-function groupsAffectingMutation(
+/**
+ * The groups whose membership can affect a mutation on this snapshot, apart
+ * from the group an invitation consumption is addressed to (known only once
+ * the mutation is prepared): see `authorizationFactsForMutation`. Copied
+ * references, so a caller may capture the answer at authorization time and
+ * judge the prepared mutation against it after the preparation `await`s.
+ */
+function groupsAffectingMutationBase(
 	principal: TenantPrincipal,
 	state: SharingAccessSnapshot,
-	mutation: PreparedMutation["mutation"],
 	memberships = true,
 ): readonly ResourceRef[] {
 	const groups = principal.groups ?? [];
@@ -245,15 +284,189 @@ function groupsAffectingMutation(
 			: evidence.snapshot.memberships.filter(
 					(membership) => target === undefined || !sameRef(membership.scope, target),
 				);
-	return groups.filter(
-		(group) =>
-			(memberships && state.memberships.some((membership) => sameRef(membership.subject, group))) ||
-			ancestorRows.some((membership) => sameRef(membership.subject, group)) ||
-			// A group assignment contributes rules without any stored resource membership.
-			principal.assignments.some((assignment) =>
-				assignmentApplies(state.resource, [group], assignment),
-			) ||
-			(mutation.kind === "consumeInvitation" && sameRef(mutation.subject, group)),
+	return Object.freeze(
+		groups
+			.filter(
+				(group) =>
+					(memberships &&
+						state.memberships.some((membership) => sameRef(membership.subject, group))) ||
+					ancestorRows.some((membership) => sameRef(membership.subject, group)) ||
+					// A group assignment contributes rules without any stored resource membership.
+					principal.assignments.some((assignment) =>
+						assignmentApplies(state.resource, [group], assignment),
+					),
+			)
+			.map((group) => copyRef(group)),
+	);
+}
+
+/** `base` plus the group an invitation consumption is addressed to, when it is one of `groups`. */
+function withConsumptionGroup(
+	base: readonly ResourceRef[],
+	groups: readonly ResourceRef[] | undefined,
+	mutation: PreparedMutation["mutation"],
+): readonly ResourceRef[] {
+	if (mutation.kind !== "consumeInvitation") return base;
+	let consumed: ResourceRef | undefined;
+	for (const group of groups ?? []) {
+		if (sameRef(mutation.subject, group)) {
+			consumed = group;
+			break;
+		}
+	}
+	if (consumed === undefined) return base;
+	for (const group of base) if (sameRef(group, consumed)) return base;
+	return Object.freeze([...base, copyRef(consumed)]);
+}
+
+/** The groups whose membership can affect this mutation; see `authorizationFactsForMutation`. */
+function groupsAffectingMutation(
+	principal: TenantPrincipal,
+	state: SharingAccessSnapshot,
+	mutation: PreparedMutation["mutation"],
+	memberships = true,
+): readonly ResourceRef[] {
+	return withConsumptionGroup(
+		groupsAffectingMutationBase(principal, state, memberships),
+		principal.groups,
+		mutation,
+	);
+}
+
+/**
+ * Seal one authorization observation of a snapshot's effective principal:
+ * on an inherited snapshot the binding judges the evidence principal, not
+ * the principal the caller presented, so that principal's fact list is
+ * sealed and re-attached on a detached copy of the snapshot (the graph
+ * decision carried over with it). The adapter's own snapshot object is
+ * never rewritten — a shared snapshot served again later keeps its own
+ * evidence — and a flat snapshot is returned unchanged. When the evidence
+ * principal IS the presented principal, its seal is the presented party's
+ * own, passed in as `presentedSeal`, so its facts are still observed once.
+ * Sealing only snapshots the list and records the expiry lookup on the
+ * wrapper: the evidence principal's subject and fact objects travel as
+ * their originals.
+ */
+export function sealEffectiveState(
+	state: SharingAccessSnapshot,
+	presented: TenantPrincipal,
+	presentedSeal: SealedFactPrincipal,
+): {
+	readonly state: SharingAccessSnapshot;
+	readonly effectiveSeal: SealedFactPrincipal | undefined;
+} {
+	const evidence = inheritedEvidence(state);
+	if (!evidence) return Object.freeze({ state, effectiveSeal: undefined });
+	// `effectiveSeal` is only a DISTINCT principal's seal: when the evidence
+	// principal is the presented one, the presented seal already covers it.
+	const distinct = evidence.principal !== presented;
+	// The effective principal is the SAME party's same observation: it
+	// seals under the presented seal's explicit observation, so a fact
+	// object both wrappers list is observed once for this party and turn,
+	// while a fact unique to the effective wrapper is observed as it seals.
+	const seal = distinct
+		? sealPrincipalFactExpiries(evidence.principal, presentedSeal.observation)
+		: presentedSeal;
+	const effectiveSeal = distinct ? seal : undefined;
+	if (seal.principal === evidence.principal) return Object.freeze({ state, effectiveSeal });
+	const copy: SharingAccessSnapshot = Object.freeze({ ...state });
+	attachInheritedEvidence(copy, { ...evidence, principal: seal.principal });
+	const decision = graphSnapshotDecision(state);
+	if (decision) attachGraphSnapshotDecision(copy, decision);
+	if (isUnqualifiedGraphSnapshot(state)) markUnqualifiedGraphSnapshot(copy);
+	return Object.freeze({ state: copy, effectiveSeal });
+}
+
+/**
+ * The actor principal as authorization observed it, detached from every
+ * provider-owned container later code re-reads across the preparation
+ * `await`s: the subject and tenant-scope references, the group list, and
+ * the assignment and fact arrays. The fact OBJECTS travel unchanged, as the
+ * adapter contract requires (`TransactionalAuthorizationFact` is transported
+ * verbatim for the adapter to revalidate, and internal graph facts carry
+ * identity-keyed audit metadata); sealing the array still stops facts being
+ * added, removed, or swapped after authorization, and the fence selection
+ * reads each fact's observable `group` exactly once. Preparation, the
+ * group-deny ownership check, the transaction fences and the audit event
+ * all judge this capture, so in-place mutation of the resolved principal
+ * while the target is being resolved cannot rewrite the actor or its groups.
+ */
+function captureAuthorizedPrincipal(
+	principal: TenantPrincipal,
+	actor: ResourceRef,
+): TenantPrincipal {
+	// The full subject, attributes included (Core spreads them into the
+	// `subject.*` fact root and recipient matching reads them), with the
+	// reference itself bound to the authorization-time observation.
+	const subject = Object.freeze({
+		...principal.subject,
+		type: actor.type,
+		id: actor.id,
+		...(principal.subject.attributes === undefined
+			? {}
+			: { attributes: Object.freeze({ ...principal.subject.attributes }) }),
+	});
+	// A capture derived from a sealed principal carries its seal lookup:
+	// the copied fact array lists the same original objects, so the
+	// identity-keyed observations stay the ones selection must judge.
+	return carryFactExpiryLookup(
+		principal,
+		Object.freeze({
+			eligible: principal.eligible,
+			subject,
+			tenantScope: copyRef(principal.tenantScope),
+			assignments: Object.freeze([...principal.assignments]),
+			...(principal.assignmentExpiries === undefined
+				? {}
+				: { assignmentExpiries: Object.freeze([...principal.assignmentExpiries]) }),
+			...(principal.authorizationFacts === undefined
+				? {}
+				: { authorizationFacts: Object.freeze([...principal.authorizationFacts]) }),
+			...(principal.attributes === undefined ? {} : { attributes: principal.attributes }),
+			...(principal.group === true ? { group: true as const } : {}),
+			...(principal.groups === undefined
+				? {}
+				: { groups: Object.freeze(principal.groups.map((group) => copyRef(group))) }),
+		}),
+	);
+}
+
+/**
+ * The principal the synchronous authorization itself judges, before any
+ * `await`: the group, assignment, and fact LISTS are snapshotted (their
+ * elements the original objects), but the subject — its `attributes`
+ * included — is the ORIGINAL object the identity resolution produced,
+ * unflattened and unread here beyond taking the reference. Core therefore
+ * snapshots the effective actor subject exactly as presented: an
+ * accessor-bearing or otherwise unplain `attributes` value is Core's
+ * ordinary refusal, judged by Core in the authorization order (replay
+ * verdicts included), never laundered into plain data or read eagerly by
+ * a capture running ahead of it. The authorization-time copies later
+ * phases rest on are taken separately, once authorization has passed:
+ * the copied actor/owner references every caller holds, and
+ * `captureAuthorizedPrincipal` for preparation, the fences, and the
+ * audit event. A seal lookup on the source is carried onto this wrapper.
+ */
+function captureDecisionPrincipal(principal: TenantPrincipal): TenantPrincipal {
+	return carryFactExpiryLookup(
+		principal,
+		Object.freeze({
+			eligible: principal.eligible,
+			subject: principal.subject,
+			tenantScope: copyRef(principal.tenantScope),
+			assignments: Object.freeze([...principal.assignments]),
+			...(principal.assignmentExpiries === undefined
+				? {}
+				: { assignmentExpiries: Object.freeze([...principal.assignmentExpiries]) }),
+			...(principal.authorizationFacts === undefined
+				? {}
+				: { authorizationFacts: Object.freeze([...principal.authorizationFacts]) }),
+			...(principal.attributes === undefined ? {} : { attributes: principal.attributes }),
+			...(principal.group === true ? { group: true as const } : {}),
+			...(principal.groups === undefined
+				? {}
+				: { groups: Object.freeze(principal.groups.map((group) => copyRef(group))) }),
+		}),
 	);
 }
 
@@ -396,18 +609,57 @@ function selfRevocationThroughGroup(
 		: undefined;
 }
 
-async function authorizeMutation(
+/**
+ * The authorization instant of one attempt as immutable epoch milliseconds: an
+ * inherited read point's `evaluatedAt` where the snapshot carries one, else one
+ * reading of the configured clock, reduced to a number the moment it is read.
+ * A clock may return the same provider-owned `Date` on every call and mutate it
+ * later; only the extracted number is ever kept, so no later mutation can move
+ * the instant authorization, its dependent checks, or the audit event refer to.
+ */
+function authorizationInstant(state: SharingAccessSnapshot, clock: SharingClock): number {
+	const inherited = inheritedEvidence(state);
+	return inherited ? Date.parse(inherited.readPoint.evaluatedAt) : clock.now().getTime();
+}
+
+/** A clock pinned to one immutable instant, handing out a detached `Date` per call. */
+function pinnedClock(instant: number): SharingClock {
+	return Object.freeze({ now: () => new Date(instant) });
+}
+
+/** A frozen copy of one reference, detached from the provider-owned original. */
+function copyRef(ref: ResourceRef): ResourceRef {
+	return Object.freeze({ type: ref.type, id: ref.id });
+}
+
+/**
+ * The synchronous verdict of `authorizeMutationSynchronously`: either settled
+ * (`undefined` authorized, or a refusal/success result), or decidable only once
+ * the idempotency record is read. A `replay` verdict is returned ONLY on paths
+ * that always end with that read (a denied own-group revocation, a transfer the
+ * actor may not freshly make), and its `finish` judges exclusively what was
+ * observed synchronously — the decision and the precomputed denial — so a
+ * provider mutation during the replay read cannot rewrite the answer, and the
+ * authorized path never crosses an `await` before its dependent checks run.
+ */
+type SynchronousAuthorization =
+	| { readonly kind: "settled"; readonly result: SharingMutationResult | undefined }
+	| {
+			readonly kind: "replay";
+			readonly finish: (replay: ReadMutationIdempotencyResult) => SharingMutationResult;
+	  };
+
+function authorizeMutationSynchronously(
 	access: SharingAccess,
 	command: CapturedSharingCommand,
-	context: TenantContext,
 	configuration: SharingResourceConfiguration,
 	state: SharingAccessSnapshot,
 	principal: TenantPrincipal,
-	idempotencyFingerprint: string,
-	ports: MutationPorts,
 	expiries: Set<number>,
-): Promise<SharingMutationResult | undefined> {
-	if (command.kind === "acceptInvitation") return undefined;
+): SynchronousAuthorization {
+	const settled = (result: SharingMutationResult | undefined): SynchronousAuthorization =>
+		Object.freeze({ kind: "settled" as const, result });
+	if (command.kind === "acceptInvitation") return settled(undefined);
 	const permission =
 		command.kind === "transferOwnership"
 			? configuration.management.ownership
@@ -437,33 +689,43 @@ async function authorizeMutation(
 		);
 	};
 	if (command.kind !== "transferOwnership") {
-		if (decision?.allowed) return undefined;
+		if (decision?.allowed) return settled(undefined);
 		// Un-sharing from one's own group can remove the very permission that allowed it, so a
 		// same-key retry of a committed revocation is denied now. Replay it instead of reporting
 		// FORBIDDEN; the fingerprint binds the key to this actor, tenant, and command.
 		if (command.kind === "revokeMember" && targetsOwnGroup(command, principal)) {
-			const replay = await ports.readReplay(
-				configuration,
-				context,
-				command,
-				idempotencyFingerprint,
-			);
-			// Only this actor's own committed revocation replays: the fingerprint binds the key to the
-			// actor, so no other caller gets this answer. It still tells the actor whether the resource
-			// exists, a documented exception that keeps the retry idempotent. A key that another
-			// command recorded is no replay and is denied like any other attempt.
-			if (replay.status === "already_applied") return successfulMutation(replay);
+			// The denial is computed NOW, from the observed evidence: only this actor's own
+			// committed revocation replays (the fingerprint binds the key to the actor, so no
+			// other caller gets this answer — it still tells the actor whether the resource
+			// exists, a documented exception that keeps the retry idempotent), and a key that
+			// another command recorded is no replay and is denied like any other attempt.
+			const denial = denied();
+			return Object.freeze({
+				kind: "replay" as const,
+				finish: (replay) =>
+					replay.status === "already_applied" ? successfulMutation(replay) : denial,
+			});
 		}
-		return denied();
+		return settled(denied());
 	}
-	if (decision?.allowed && sameRef(state.ownership.subject, principal.subject)) return undefined;
-	const replay = await ports.readReplay(configuration, context, command, idempotencyFingerprint);
+	if (decision?.allowed && sameRef(state.ownership.subject, principal.subject))
+		return settled(undefined);
 	// As above, only the actor's own committed transfer replays, so a former owner's retry still
-	// succeeds after the transfer left it with no access.
-	if (replay.status === "already_applied") return successfulMutation(replay);
-	if (replay.status === "conflict")
-		return decision?.allowed ? invalidMutation("CONFLICT") : denied();
-	return decision?.allowed ? invalidMutation("OWNER_TRANSFER_REQUIRED") : denied();
+	// succeeds after the transfer left it with no access. The allowed bit and the denial are
+	// judged from the observed evidence here, before the caller reads the record.
+	const allowed = decision?.allowed === true;
+	const denial = allowed ? undefined : denied();
+	return Object.freeze({
+		kind: "replay" as const,
+		finish: (replay) => {
+			if (replay.status === "already_applied") return successfulMutation(replay);
+			if (replay.status === "conflict")
+				return allowed ? invalidMutation("CONFLICT") : (denial as SharingMutationResult);
+			return allowed
+				? invalidMutation("OWNER_TRANSFER_REQUIRED")
+				: (denial as SharingMutationResult);
+		},
+	});
 }
 
 /** Prove and fence the exact sources of a non-owner transition at the captured instant. */
@@ -606,10 +868,33 @@ async function groupDenyRequiresOwnership(
 	return group ? invalidMutation("FORBIDDEN") : undefined;
 }
 
+/**
+ * What one attempt's authorization observed, captured synchronously before its
+ * first preparation `await`: the authorized snapshot's versions, the pinned
+ * authorization instant, the groups whose facts this mutation must fence
+ * (apart from a consumption group, added once prepared), the identity
+ * assignment fence verdict at that instant, and the actor's authorization-
+ * time fact-expiry observations, keyed by the original fact objects. Every
+ * post-preparation judgment — the creator revision comparison, the fact
+ * fences, the adapter's expected versions — is made from this capture, never
+ * from a snapshot or fact object its owner may have rewritten while the
+ * target was being resolved.
+ */
+interface AttemptAuthorizationCapture {
+	readonly resourceVersion: string;
+	readonly sharingRevision: string;
+	readonly instant: number;
+	readonly relevantGroups: readonly ResourceRef[];
+	readonly identityFenceOk: boolean;
+	readonly factExpiries: FactExpiryObservations;
+}
+
 /** The invitation creator a first acceptance must also fence in the storage transaction. */
 interface CreatorFence {
 	readonly subject: ResourceRef;
 	readonly facts: readonly TransactionalAuthorizationFact[];
+	/** The creator's own authorization-time fact-expiry observations, at the attempt's pinned clock. */
+	readonly factExpiries: FactExpiryObservations;
 }
 
 /**
@@ -627,7 +912,7 @@ async function invitationCreatorAuthority(
 	context: TenantContext,
 	command: CapturedSharingCommand,
 	configuration: SharingResourceConfiguration,
-	state: SharingAccessSnapshot,
+	authorized: AttemptAuthorizationCapture,
 	principal: TenantPrincipal,
 	prepared: PreparedMutation,
 	ports: MutationPorts,
@@ -649,16 +934,39 @@ async function invitationCreatorAuthority(
 	);
 	if (!creatorState) return "unavailable";
 	if (
-		creatorState.sharingRevision !== state.sharingRevision ||
-		creatorState.resourceVersion !== state.resourceVersion
+		creatorState.sharingRevision !== authorized.sharingRevision ||
+		creatorState.resourceVersion !== authorized.resourceVersion
 	)
 		return "conflict";
-	const qualified = qualifyGraphPrincipal(creator, creatorState, undefined);
-	const binding = bindPrincipal(access, configuration, creatorState, qualified);
+	// From here every judgment runs in this same turn, with no `await`
+	// before the binding, the cover check, or the fences below — the
+	// revision check above already ran first, ahead of all of it. Just
+	// after that gate, only the creator subject's `type`/`id` are copied
+	// (`copyRef` below): no creator attributes are read, copied, or
+	// flattened there. The creator is then qualified and sealed under
+	// its OWN explicit observation (its fact list and each fact's one
+	// `expiresAt` observation, the creator state's effective principal
+	// sharing that same observation), and the binding judges the
+	// resulting DECISION principal, so the original creator subject —
+	// `subject.attributes` included, unflattened — reaches Core exactly
+	// as the actor's does. Creator attributes Core cannot snapshot (an
+	// accessor included) therefore take Core's ordinary refusal here —
+	// the uniform `INVITATION_UNAVAILABLE`, with the accessor never
+	// invoked by any Sharing capture. Only on success, once every
+	// creator judgment below has passed, is a creator fence returned
+	// for later stages: that earlier `type`/`id` copy, the selected
+	// original fact objects, and the creator's expiry observations.
+	const creatorRef = copyRef(creator.subject);
+	const qualifiedCreator = qualifyGraphPrincipal(creator, creatorState, undefined);
+	const creatorSeal = sealPrincipalFactExpiries(qualifiedCreator, createFactExpiryObservation());
+	const sealedCreator = sealEffectiveState(creatorState, qualifiedCreator, creatorSeal);
+	const creatorSnapshot = sealedCreator.state;
+	const qualified = captureDecisionPrincipal(creatorSeal.principal);
+	const binding = bindPrincipal(access, configuration, creatorSnapshot, qualified);
 	const permission = configuration.management.invitations;
-	if (!binding?.bound.check({ permission, resource: creatorState.resource }).allowed)
+	if (!binding?.bound.check({ permission, resource: creatorSnapshot.resource }).allowed)
 		return "unavailable";
-	if (!isOwner(creatorState, qualified)) {
+	if (!isOwner(creatorSnapshot, qualified)) {
 		const role = memberPolicyRole(configuration, acceptance.role);
 		const consumer = mutationSubject(prepared.mutation);
 		const toGroup = consumer === undefined || !sameRef(consumer, principal.subject);
@@ -667,12 +975,12 @@ async function invitationCreatorAuthority(
 			!coversChange(
 				access,
 				configuration,
-				creatorState,
+				creatorSnapshot,
 				qualified,
 				{
-					now: prepared.now.getTime(),
+					now: authorized.instant,
 					current: undefined,
-					currentEnd: prepared.now.getTime(),
+					currentEnd: authorized.instant,
 					next: role,
 					nextEnd: acceptance.membershipEnd,
 					management: permission,
@@ -684,14 +992,31 @@ async function invitationCreatorAuthority(
 		)
 			return "unavailable";
 	}
-	if (!fenceIdentityAssignments(qualified, creatorState, prepared.now.getTime(), expiries))
+	if (!fenceIdentityAssignments(qualified, creatorSnapshot, authorized.instant, expiries))
 		return "unavailable";
 	const facts = authorizationFactsForMutation(
 		qualified,
 		context.tenantId,
-		groupsAffectingMutation(qualified, creatorState, prepared.mutation),
+		groupsAffectingMutation(qualified, creatorSnapshot, prepared.mutation),
 	);
-	return facts ? Object.freeze({ subject: qualified.subject, facts }) : "unavailable";
+	if (!facts) return "unavailable";
+	// Success: return the creator fence later stages need. Its subject
+	// is the `type`/`id` copy made just after the revision gate above —
+	// later stages need no creator attributes. The selected facts are
+	// the original objects throughout (sealing never clones a fact), so
+	// they travel to the adapter as selected; the ends that bind them are
+	// the creator's seal observations (the effective principal's merged
+	// in where it is a different principal), so a later in-place
+	// extension or removal on a creator fact object cannot relax the end
+	// this authorization relied on.
+	return Object.freeze({
+		subject: creatorRef,
+		facts,
+		factExpiries: mergeFactExpiryObservations(
+			creatorSeal.observations,
+			sealedCreator.effectiveSeal?.observations,
+		),
+	});
 }
 
 /**
@@ -733,8 +1058,9 @@ async function applyPreparedMutation(
 	command: CapturedSharingCommand,
 	context: TenantContext,
 	configuration: SharingResourceConfiguration,
-	state: SharingAccessSnapshot,
+	authorized: AttemptAuthorizationCapture,
 	principal: TenantPrincipal,
+	sealedActor: TenantPrincipal,
 	idempotencyFingerprint: string,
 	prepared: PreparedMutation,
 	creator: CreatorFence | undefined,
@@ -744,37 +1070,68 @@ async function applyPreparedMutation(
 	const audit = mutationAuditEvent(auditEventId(ids), context, command, principal, prepared);
 	const eligibilityTarget =
 		prepared.mutation.kind === "revokeMember" ? undefined : mutationSubject(prepared.mutation);
+	// The fenceable groups were captured at authorization (memberships the
+	// owner's recovery decision ignored already excluded there); only the
+	// group an invitation consumption is addressed to is known now.
+	const relevantGroups = withConsumptionGroup(
+		authorized.relevantGroups,
+		principal.groups,
+		prepared.mutation,
+	);
+	// Selection judges the actor's sealed principal — the frozen fact
+	// list authorization made, the actor reference it captured, and its
+	// seal lookup's expiry observations — and the selected facts are the
+	// original objects the adapter then receives.
 	const authorizationFacts = authorizationFactsForMutation(
-		principal,
+		sealedActor,
 		context.tenantId,
-		// Memberships the owner's recovery decision ignored cannot affect it, so need no fence.
-		groupsAffectingMutation(
-			principal,
-			state,
-			prepared.mutation,
-			!ownerRecovery(command, state, principal),
-		),
+		relevantGroups,
 	);
 	if (!authorizationFacts) return invalidMutation("FORBIDDEN");
 	const requiredAuthorizationFacts = creator
 		? Object.freeze([...authorizationFacts, ...creator.facts])
 		: authorizationFacts;
-	for (const fact of requiredAuthorizationFacts) {
-		if (fact.expiresAt === undefined) continue;
-		if (!validEpochMs(fact.expiresAt) || fact.expiresAt <= prepared.now.getTime())
-			return invalidMutation("FORBIDDEN");
-		expiries.add(fact.expiresAt);
+	// Only the facts selected above, by the existing fence rules, bind their
+	// captured ends — an unrelated group fact's expiry is never added. The
+	// actor's and the creator's captures merge by appending, so when both
+	// parties observed the same fact object, each party's
+	// authorization-time end is retained and judged at the
+	// attempt's pinned instant. A required fact object no party observed at
+	// authorization has no capture to fence and is refused; a present
+	// observation of `undefined` is the explicit no-expiry case and adds no
+	// limit. The fact object itself is also read once more here, at commit:
+	// a subsequently shortened (or newly added) end still binds, while a
+	// later extension or removal cannot erase a captured numeric limit.
+	const observedEnds = new Map<TransactionalAuthorizationFact, unknown[]>();
+	for (const capture of [authorized.factExpiries, creator?.factExpiries]) {
+		if (!capture) continue;
+		for (const [fact, ends] of capture) {
+			const seen = observedEnds.get(fact);
+			if (seen) seen.push(...ends);
+			else observedEnds.set(fact, [...ends]);
+		}
 	}
-	if (!fenceIdentityAssignments(principal, state, prepared.now.getTime(), expiries))
-		return invalidMutation("FORBIDDEN");
+	const judgedFacts = new Set<TransactionalAuthorizationFact>();
+	for (const fact of requiredAuthorizationFacts) {
+		if (judgedFacts.has(fact)) continue;
+		judgedFacts.add(fact);
+		const observations = observedEnds.get(fact);
+		if (observations === undefined) return invalidMutation("FORBIDDEN");
+		for (const end of [...observations, fact.expiresAt as unknown]) {
+			if (end === undefined) continue;
+			if (!validEpochMs(end) || end <= authorized.instant) return invalidMutation("FORBIDDEN");
+			expiries.add(end);
+		}
+	}
+	if (!authorized.identityFenceOk) return invalidMutation("FORBIDDEN");
 	// The budget is checked once more before the write; the adapter enforces it from here on.
 	remainingMutationBudget(hooks?.deadline);
 	const request: ApplyMutationRequest = {
 		tenantId: context.tenantId,
 		resourceId: command.resource.id,
 		...(expiries.size > 0 && { reliedAuthorityExpiries: [...expiries] }),
-		expectedResourceVersion: state.resourceVersion,
-		expectedSharingRevision: state.sharingRevision,
+		expectedResourceVersion: authorized.resourceVersion,
+		expectedSharingRevision: authorized.sharingRevision,
 		actor: principal.subject,
 		requiredEligibleSubjects: dedupeRefs([
 			principal.subject,
@@ -893,12 +1250,12 @@ async function revisionPrecondition(
 	command: CapturedSharingCommand,
 	context: TenantContext,
 	configuration: SharingResourceConfiguration,
-	state: SharingAccessSnapshot,
+	authorizedSharingRevision: string,
 	fingerprint: string,
 	ports: MutationPorts,
 ): Promise<SharingMutationResult | undefined> {
 	const expected = command.expectedSharingRevision;
-	if (expected === undefined || expected === state.sharingRevision) return undefined;
+	if (expected === undefined || expected === authorizedSharingRevision) return undefined;
 	const replay = await ports.readReplay(configuration, context, command, fingerprint);
 	if (replay.status === "already_applied") return successfulMutation(replay);
 	if (replay.status === "conflict") return invalidMutation("CONFLICT");
@@ -927,23 +1284,56 @@ async function attemptMutation(
 			command.kind === "acceptInvitation" ? "INVITATION_UNAVAILABLE" : "NOT_FOUND_OR_DENIED",
 		);
 	// Group checks, delegation, recipient match and the effect all see this snapshot's closure.
-	const principal = qualifyGraphPrincipal(resolved, state, member);
-	const inherited = inheritedEvidence(state);
-	const now = inherited ? new Date(inherited.readPoint.evaluatedAt) : execution.clock.now();
-	const access = { ...execution.access, clock: { now: () => now } };
+	const qualified = qualifyGraphPrincipal(resolved, state, member);
+	// Pin this attempt to one immutable instant (an inherited read point
+	// where the snapshot carries one) before anything is authorized: every
+	// binding, dependent check and audit timestamp below refers to it, and the
+	// pinned clock hands out detached `Date`s, so mutation of a provider-owned
+	// clock `Date` during the preparation `await`s cannot move it.
+	const instant = authorizationInstant(state, execution.clock);
+	const access = { ...execution.access, clock: pinnedClock(instant) };
+	// Bind the actor and owner references authorization observes, copied now:
+	// every later ownership judgment uses these, never the rewritable
+	// snapshot or principal objects.
+	const actorRef = copyRef(qualified.subject);
+	const ownerRef = copyRef(state.ownership.subject);
+	// Seal this attempt's authorization observation BEFORE any binding:
+	// the actor's fact list as qualified (and, on an inherited snapshot,
+	// the effective evidence principal's), with each original fact object's
+	// raw `expiresAt` read exactly once into the seal lookup. Every
+	// permission binding, group and delegation decision below, the fence
+	// selection at commit, and the authorization-time fence itself judge
+	// that one observation, on the original fact objects and the original
+	// effective subject (`captureDecisionPrincipal`): no subject or fact
+	// is flattened, cloned, or eagerly read ahead of Core. Only after the
+	// synchronous authorization passes are the authorization-time captures
+	// later phases rest on taken (`captureAuthorizedPrincipal` below,
+	// still in this turn), so a subject Core refuses keeps its ordinary
+	// refusal and replay precedence exactly as before.
+	const actorSeal = sealPrincipalFactExpiries(qualified, createFactExpiryObservation());
+	const sealedState = sealEffectiveState(state, qualified, actorSeal);
+	const snapshot = sealedState.state;
+	const principal = captureDecisionPrincipal(actorSeal.principal);
 	const expiries = new Set<number>();
-	const authorizationResult = await authorizeMutation(
+	// Authorization and its dependent actor/group/delegation checks run in
+	// THIS turn, on the snapshot and principal as observed: the synchronous
+	// verdict crosses an `await` only on the replay paths, which always end
+	// there. No provider callback during a later `await` can split the
+	// permission decision from the checks that rest on it.
+	const authorization = authorizeMutationSynchronously(
 		access,
 		command,
-		context,
 		configuration,
-		state,
+		snapshot,
 		principal,
-		fingerprint,
-		ports,
 		expiries,
 	);
-	if (authorizationResult) return authorizationResult;
+	if (authorization.kind === "replay") {
+		return authorization.finish(
+			await ports.readReplay(configuration, context, command, fingerprint),
+		);
+	}
+	if (authorization.result) return authorization.result;
 	if (
 		command.kind === "issueInvitation" &&
 		!inheritedInvitationsSafe(access.policy, access.resources, "tenant")
@@ -955,17 +1345,17 @@ async function attemptMutation(
 		access,
 		command,
 		configuration,
-		state,
+		snapshot,
 		principal,
 	);
 	if (selfRevocation) return selfRevocation;
 	const ceiling = delegationCeiling(
-		now.getTime(),
+		instant,
 		expiries,
 		access,
 		command,
 		configuration,
-		state,
+		snapshot,
 		principal,
 	);
 	if (ceiling) {
@@ -973,8 +1363,45 @@ async function attemptMutation(
 		const replay = await ports.readReplay(configuration, context, command, fingerprint);
 		return replay.status === "already_applied" ? successfulMutation(replay) : ceiling;
 	}
+	// Still the same turn: seal everything the post-preparation judgments use —
+	// the authorized versions and revision, the fenceable groups (memberships
+	// the owner's recovery decision ignored cannot affect it, so need no
+	// fence), the identity assignment fence at the pinned instant, and the
+	// actor's authorization-time fact-expiry observations — the seal's own
+	// observations (the effective principal's merged in where distinct),
+	// made above before any binding judged these facts.
+	const authorized: AttemptAuthorizationCapture = Object.freeze({
+		resourceVersion: snapshot.resourceVersion,
+		sharingRevision: snapshot.sharingRevision,
+		instant,
+		relevantGroups: groupsAffectingMutationBase(
+			principal,
+			snapshot,
+			!ownerRecovery(command, snapshot, principal),
+		),
+		identityFenceOk: fenceIdentityAssignments(principal, snapshot, instant, expiries),
+		factExpiries: mergeFactExpiryObservations(
+			actorSeal.observations,
+			sealedState.effectiveSeal?.observations,
+		),
+	});
+	// Still this turn, with authorization passed: the authorization-time
+	// captures the post-preparation phases rest on. The unsealed capture —
+	// original fact objects included — is what preparation and the audit
+	// event receive; the sealed capture (its lookup carried) is what the
+	// fence selection at commit judges, its subject bound to the copied
+	// actor reference above, exactly as authorization observed it.
+	const authorizedPrincipal = captureAuthorizedPrincipal(qualified, actorRef);
+	const sealedActor = captureAuthorizedPrincipal(actorSeal.principal, actorRef);
 	const checkRevision = () =>
-		revisionPrecondition(command, context, configuration, state, fingerprint, ports);
+		revisionPrecondition(
+			command,
+			context,
+			configuration,
+			authorized.sharingRevision,
+			fingerprint,
+			ports,
+		);
 	if (command.kind !== "acceptInvitation") {
 		const precondition = await checkRevision();
 		if (precondition) return precondition;
@@ -982,9 +1409,9 @@ async function attemptMutation(
 	const prepared = await execution.prepareMutation(
 		command,
 		context,
-		principal,
+		authorizedPrincipal,
 		configuration,
-		now,
+		new Date(instant),
 		ports.preparation,
 		checkRevision,
 	);
@@ -1005,14 +1432,22 @@ async function attemptMutation(
 		}
 		return prepared;
 	}
+	// The write and its audit event refer to the authorization instant, never
+	// to a `Date` preparation or its callbacks could have moved.
+	const preparedAtInstant: PreparedMutation = Object.freeze({
+		...prepared,
+		now: new Date(instant),
+	});
 	const groupDeny = await groupDenyRequiresOwnership(
 		access,
 		context,
 		command,
 		configuration,
-		state,
-		principal,
-		prepared,
+		// Ownership is judged from both references as authorization observed
+		// them, not from a snapshot rewritten during preparation.
+		{ ...snapshot, ownership: { ...snapshot.ownership, subject: ownerRef } },
+		authorizedPrincipal,
+		preparedAtInstant,
 		ports,
 	);
 	if (groupDeny) return groupDeny;
@@ -1022,15 +1457,15 @@ async function attemptMutation(
 		context,
 		command,
 		configuration,
-		state,
-		principal,
-		prepared,
+		authorized,
+		authorizedPrincipal,
+		preparedAtInstant,
 		ports,
 	);
 	if (creator === "unavailable") return invalidMutation("INVITATION_UNAVAILABLE");
 	if (creator === "conflict") return undefined;
-	if (prepared.acceptance) {
-		await ports.beforeAcceptanceRevision?.(prepared);
+	if (preparedAtInstant.acceptance) {
+		await ports.beforeAcceptanceRevision?.(preparedAtInstant);
 		const precondition = await checkRevision();
 		if (precondition) return precondition;
 	}
@@ -1041,10 +1476,11 @@ async function attemptMutation(
 		command,
 		context,
 		configuration,
-		state,
-		principal,
+		authorized,
+		authorizedPrincipal,
+		sealedActor,
 		fingerprint,
-		prepared,
+		preparedAtInstant,
 		creator,
 		ports,
 		hooks,
@@ -1303,6 +1739,87 @@ export async function lookupExecution(
 	);
 }
 
+/**
+ * The minimal immutable evidence one preview gate authorization observed, copied
+ * synchronously from the authorized snapshot and the qualified actor principal the
+ * moment they are observed — before the synchronous authorization and every preparation
+ * `await` inside the gate. Providers and adapters own the objects they return and
+ * may mutate them in place while the gate's preparation resolves the target, so
+ * everything a caller later rests on — the resource versions, the owner, the
+ * projected rows and the projected member's own row, and the qualified actor's
+ * live-end deadlines on this gate's evaluator basis — is taken from this capture,
+ * never re-read from the returned snapshot or principal object.
+ */
+export interface PreviewGateCapture {
+	readonly resourceVersion: string;
+	readonly sharingRevision: string;
+	readonly incarnationId: string | undefined;
+	readonly owner: ResourceRef;
+	/** The qualified actor's subject reference, copied when authorization observed it. */
+	readonly actor: ResourceRef;
+	/** One copied tuple per projected row: subject type/id, role, precise expiry end. */
+	readonly rows: readonly (readonly [string, string, string, number])[];
+	/** A frozen copy of the projected member's row, when the snapshot carries one. */
+	readonly memberRow: SharingMembership | undefined;
+	/** The qualified actor's attested ends that were valid and live at `instant`, copied. */
+	readonly actorLiveEnds: readonly number[];
+	/** This gate's evaluator instant: an inherited read point's `evaluatedAt`, else its clock. */
+	readonly instant: number;
+	/** The fixed evaluator basis for `actorLiveEnds`, when the snapshot carries a read point. */
+	readonly evaluatedAt: number | undefined;
+}
+
+/** A frozen copy of one membership row, detached from the adapter-owned original. */
+function copyPreviewMembership(row: SharingMembership): SharingMembership {
+	return Object.freeze({
+		subject: Object.freeze({ type: row.subject.type, id: row.subject.id }),
+		role: row.role,
+		createdAt: new Date(row.createdAt.getTime()),
+		createdBy: Object.freeze({ type: row.createdBy.type, id: row.createdBy.id }),
+		...(row.expiresAt === undefined ? {} : { expiresAt: new Date(row.expiresAt.getTime()) }),
+		...(row.expiryRemainderMicros === undefined
+			? {}
+			: { expiryRemainderMicros: row.expiryRemainderMicros }),
+	});
+}
+
+function capturePreviewGate(
+	state: SharingAccessSnapshot,
+	principal: TenantPrincipal,
+	member: ResourceRef | undefined,
+	instant: number,
+	inherited: boolean,
+): PreviewGateCapture {
+	// The gate-live ends judge the principal's seal observation, read from
+	// its lookup — never another read of an original fact's `expiresAt`.
+	// A fact with no seal observation contributes no live end here; the
+	// binding below refuses that missing required observation outright.
+	const ends = [
+		...(principal.assignmentExpiries ?? []).filter((end) => end !== null),
+		...(observedFactExpiries(principal) ?? []),
+	].filter((end): end is number => end !== undefined && validEpochMs(end) && end > instant);
+	const memberRow =
+		member === undefined
+			? undefined
+			: state.memberships.find((entry) => sameRef(entry.subject, member));
+	return Object.freeze({
+		resourceVersion: state.resourceVersion,
+		sharingRevision: state.sharingRevision,
+		incarnationId: state.incarnationId,
+		owner: Object.freeze({ type: state.ownership.subject.type, id: state.ownership.subject.id }),
+		actor: copyRef(principal.subject),
+		rows: Object.freeze(
+			state.memberships.map((row) =>
+				Object.freeze([row.subject.type, row.subject.id, row.role, membershipEnd(row)] as const),
+			),
+		),
+		memberRow: memberRow ? copyPreviewMembership(memberRow) : undefined,
+		actorLiveEnds: Object.freeze(ends),
+		instant,
+		evaluatedAt: inherited ? instant : undefined,
+	});
+}
+
 /** The answer of `previewMutationAuthorization`. */
 export type MutationAuthorizationPreview =
 	| {
@@ -1310,11 +1827,18 @@ export type MutationAuthorizationPreview =
 			readonly state: SharingAccessSnapshot;
 			readonly actor: TenantPrincipal;
 			readonly access: SharingAccess;
+			readonly capture: PreviewGateCapture;
 	  }
 	| { readonly authorized: false; readonly code: string };
 
 /** A revision check with nothing to check: a native bound function, not a closure. */
 const NO_REVISION_CHECK = Promise.resolve.bind(Promise, undefined) as () => Promise<undefined>;
+
+/** The only idempotency answer a preview ever finishes a replay verdict with. */
+const MISSING_REPLAY = Object.freeze({ status: "missing" as const });
+
+/** A replay read that never reads: a native bound function, not a closure. */
+const NO_REPLAY_READ = Promise.resolve.bind(Promise, MISSING_REPLAY) as MutationPorts["readReplay"];
 
 /**
  * Every check `execute` runs for one captured command (not `acceptInvitation`) before it writes, in
@@ -1325,7 +1849,11 @@ const NO_REVISION_CHECK = Promise.resolve.bind(Promise, undefined) as () => Prom
  * owner-only rule for a deny-bearing role given to a group. No idempotency record is read (a
  * preview has no key to replay) and nothing is written: the prepared mutation is discarded and
  * `applyMutation` is never reached. A denial hides the resource's existence exactly as `execute`
- * does.
+ * does. The authorized answer carries a `PreviewGateCapture` taken synchronously when the
+ * snapshot and qualified actor are observed, before the synchronous authorization and the preparation
+ * below: callers rest every later decision and closing comparison on that capture, never on
+ * the returned snapshot or principal object, which their owners may rewrite in place during
+ * the preparation's target resolution.
  */
 export async function previewMutationAuthorization(
 	baseAccess: SharingAccess,
@@ -1339,33 +1867,82 @@ export async function previewMutationAuthorization(
 	if (command.kind === "acceptInvitation") return refused("INVALID_COMMAND");
 	const invalid = validateMutationCommand(command, configuration, context.actor);
 	if (invalid && !invalid.ok) return refused(invalid.code);
+	// The ordinary preparation below resolves identities outside the adapter. Only run it when
+	// the command can be decided on the flat route.
+	if (
+		flatDecisionRefused(baseAccess, command.resource.type) ||
+		(configuration.adapter.governanceGate &&
+			GOVERNANCE_FOUNDATION_COMMAND_KINDS.some((kind) => kind === command.kind))
+	)
+		return refused("PREVIEW_UNAVAILABLE");
+	const entry = hierarchyReadEntry(configuration.adapter);
+	if (entry && (!entry.previewEnrolled || (await entry.previewEnrolled(context.tenantId))))
+		return refused("PREVIEW_UNAVAILABLE");
 	const ports: MutationPorts = Object.freeze({
 		...genericMutationPorts(baseAccess),
 		// A preview never reads or replays an idempotency record.
-		readReplay: async () => Object.freeze({ status: "missing" as const }),
+		readReplay: NO_REPLAY_READ,
 	});
 	const resolved = await ports.principal(context, context.actor, "actor");
 	if (!resolved) return refused("NOT_TENANT_MEMBER");
+	// A preview also projects the grant target and the transfer recipient into the authorized
+	// snapshot: their direct row is then observed at the same read point as the actor's
+	// authority, so no later read can mix a second observation into the answer.
 	const member =
-		command.kind === "changeRole" || command.kind === "revokeMember" ? command.subject : undefined;
+		command.kind === "grantRole" || command.kind === "changeRole" || command.kind === "revokeMember"
+			? command.subject
+			: command.kind === "transferOwnership"
+				? command.to
+				: undefined;
 	const state = await ports.readState(context, command.resource, configuration, resolved, member);
 	if (!state) return refused("NOT_FOUND_OR_DENIED");
-	const principal = qualifyGraphPrincipal(resolved, state, member);
+	const qualified = qualifyGraphPrincipal(resolved, state, member);
+	// Pin the gate to one immutable instant (an inherited read point where
+	// the snapshot carries one), reduced to epoch milliseconds the moment it
+	// is read; the pinned clock hands out detached `Date`s, so a clock
+	// provider mutating its returned `Date` during preparation cannot move
+	// the instant this gate's decisions refer to.
+	const instant = authorizationInstant(state, baseAccess.clock);
 	const inherited = inheritedEvidence(state);
-	const now = inherited ? new Date(inherited.readPoint.evaluatedAt) : baseAccess.clock.now();
-	const access: SharingAccess = { ...baseAccess, clock: { now: () => now } };
+	const access: SharingAccess = { ...baseAccess, clock: pinnedClock(instant) };
+	// Seal the gate's authorization observation first — the qualified
+	// actor's fact list with each fact's one `expiresAt` observation in
+	// its seal lookup (and the effective evidence principal's on an
+	// inherited snapshot) — then capture the gate observation NOW,
+	// synchronously, before authorization and every preparation `await`
+	// below, so provider/adapter mutation of the returned snapshot, its
+	// rows, or the qualified actor's fact arrays during those awaits
+	// cannot rewrite what this authorization observes and rests on, and
+	// the binding, delegation, and captured live ends all judge that one
+	// observation. The gate's authorization judges the original effective
+	// subject (see `captureDecisionPrincipal`), exactly as execute does;
+	// the capture below takes only the copied actor reference from it, so
+	// no subject value is flattened or eagerly read ahead of Core.
+	const actorSeal = sealPrincipalFactExpiries(qualified, createFactExpiryObservation());
+	const snapshot = sealEffectiveState(state, qualified, actorSeal).state;
+	const capture = capturePreviewGate(
+		snapshot,
+		actorSeal.principal,
+		member,
+		instant,
+		inherited !== undefined,
+	);
+	const principal = captureDecisionPrincipal(actorSeal.principal);
 	const expiries = new Set<number>();
-	const authorization = await authorizeMutation(
+	// Authorization and every dependent check through the revision
+	// precondition run in THIS turn; a preview has no key to replay, so the
+	// replay-only verdicts are finished with the same missing record the
+	// stubbed port always answered — without crossing an `await` first.
+	const synchronous = authorizeMutationSynchronously(
 		access,
 		command,
-		context,
 		configuration,
-		state,
+		snapshot,
 		principal,
-		"preview",
-		ports,
 		expiries,
 	);
+	const authorization =
+		synchronous.kind === "replay" ? synchronous.finish(MISSING_REPLAY) : synchronous.result;
 	if (authorization) return refused(authorization.ok ? "INVALID_COMMAND" : authorization.code);
 	if (
 		command.kind === "issueInvitation" &&
@@ -1378,46 +1955,63 @@ export async function previewMutationAuthorization(
 		access,
 		command,
 		configuration,
-		state,
+		snapshot,
 		principal,
 	);
 	if (selfRevocation && !selfRevocation.ok) return refused(selfRevocation.code);
 	const ceiling = delegationCeiling(
-		now.getTime(),
+		instant,
 		expiries,
 		access,
 		command,
 		configuration,
-		state,
+		snapshot,
 		principal,
 	);
 	if (ceiling && !ceiling.ok) return refused(ceiling.code);
 	// Execute's revision precondition, without its replay lookup: a preview has nothing to replay.
+	// Judged on the captured revision authorization observed, not the rewritable snapshot.
 	const moved =
 		command.expectedSharingRevision !== undefined &&
-		command.expectedSharingRevision !== state.sharingRevision;
+		command.expectedSharingRevision !== capture.sharingRevision;
 	if (moved) return refused("SHARING_REVISION_CHANGED");
+	// Preparation receives the actor as authorization observed it, at the
+	// pinned instant, both detached from provider-owned objects — the
+	// unsealed capture, original fact objects included, as before.
+	const authorizedPrincipal = captureAuthorizedPrincipal(qualified, capture.actor);
 	const prepared = (await prepareMutation(
 		command,
 		context,
-		principal,
+		authorizedPrincipal,
 		configuration,
-		now,
+		new Date(instant),
 		ports.preparation,
 		// Only `acceptInvitation` asks for a revision check, and it is never previewed.
 		NO_REVISION_CHECK,
+		// A preview allocates no invitation token or ID.
+		true,
 	)) as PreparedMutation | Extract<SharingMutationResult, { ok: false }>;
 	if (!prepared.ok) return refused(prepared.code);
+	// The one gate decision after the preparation `await` judges ownership
+	// from BOTH captured references — actor and owner as authorization
+	// observed them — not from a snapshot or principal their owners may have
+	// rewritten in place while the target was being resolved.
 	const groupDeny = await groupDenyRequiresOwnership(
 		access,
 		context,
 		command,
 		configuration,
-		state,
-		principal,
+		{ ...snapshot, ownership: { ...snapshot.ownership, subject: capture.owner } },
+		authorizedPrincipal,
 		prepared,
 		ports,
 	);
 	if (groupDeny && !groupDeny.ok) return refused(groupDeny.code);
-	return Object.freeze({ authorized: true as const, state, actor: principal, access });
+	return Object.freeze({
+		authorized: true as const,
+		state: snapshot,
+		actor: principal,
+		access,
+		capture,
+	});
 }

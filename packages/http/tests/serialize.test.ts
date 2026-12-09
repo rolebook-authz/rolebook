@@ -396,3 +396,102 @@ test("the inherited description preserves the strict v1 description and revives 
 		),
 	).toMatchObject({ ok: true });
 });
+
+test("the details description adds direct roleUnavailable flags the older operations omit", async () => {
+	const { reviveResult, isValidResult } = await import("../src/index.js");
+	const input = {
+		ok: true,
+		code: "DESCRIBED",
+		access: {
+			resource: project,
+			sharingRevision: "5",
+			owner: { subject: owner, createdAt: at, createdBy: owner },
+			members: [
+				{ subject: editor, role: "editor", createdAt: at, createdBy: owner },
+				{
+					subject: { type: "user", id: "viewer" },
+					role: "legacy",
+					roleUnavailable: true,
+					createdAt: at,
+					createdBy: owner,
+					expiresAt: later,
+				},
+			],
+			invitations: [
+				{
+					id: "inv_1",
+					recipient: { type: "email", email: "invitee@example.test" },
+					role: "legacy",
+					roleUnavailable: true,
+					expiresAt: later,
+					createdAt: at,
+					createdBy: owner,
+				},
+			],
+			inherited: [
+				{ from: project, depth: 1, subject: editor, role: "viewer", roleUnavailable: true },
+			],
+		},
+	};
+	const details = serializeResult("sharing.describeAccessDetails", input, {}) as {
+		access: {
+			direct: {
+				members: readonly Record<string, unknown>[];
+				invitations: readonly Record<string, unknown>[];
+			};
+			inherited: readonly Record<string, unknown>[];
+		};
+	};
+	expect(isValidResult("sharing.describeAccessDetails", details)).toBe(true);
+	expect(details.access.direct.members[0]).not.toHaveProperty("roleUnavailable");
+	expect(details.access.direct.members[1]).toMatchObject({ roleUnavailable: true });
+	expect(details.access.direct.invitations[0]).toMatchObject({ roleUnavailable: true });
+	expect(details.access.inherited[0]).toMatchObject({ roleUnavailable: true });
+	// The frozen v1 payloads omit the direct flags even though the library provides them.
+	for (const operation of ["sharing.describeAccess", "sharing.describeInheritedAccess"] as const) {
+		const wire = serializeResult(operation, input, {}) as {
+			access: Record<string, unknown>;
+		};
+		const direct = (operation === "sharing.describeAccess" ? wire.access : wire.access.direct) as {
+			members: readonly Record<string, unknown>[];
+			invitations: readonly Record<string, unknown>[];
+		};
+		expect(direct.members[1]).not.toHaveProperty("roleUnavailable");
+		expect(direct.invitations[0]).not.toHaveProperty("roleUnavailable");
+		expect(isValidResult(operation, wire)).toBe(true);
+	}
+	// Revival restores the flags and dates for the details operation only.
+	const revived = reviveResult("sharing.describeAccessDetails", details) as {
+		access: {
+			direct: {
+				members: readonly Record<string, unknown>[];
+				invitations: readonly Record<string, unknown>[];
+			};
+			inherited: readonly Record<string, unknown>[];
+		};
+	};
+	expect(revived.access.direct.members[1]).toMatchObject({
+		roleUnavailable: true,
+		expiresAt: later,
+	});
+	expect(revived.access.direct.invitations[0]).toMatchObject({ roleUnavailable: true });
+	expect(revived.access.inherited[0]).toMatchObject({ roleUnavailable: true });
+	// A flat description (no inherited section) serializes as an empty inherited list.
+	const flat = serializeResult(
+		"sharing.describeAccessDetails",
+		{ ok: true, code: "DESCRIBED", access: { ...input.access, inherited: undefined } },
+		{},
+	) as { access: { inherited: unknown[] } };
+	expect(flat.access.inherited).toEqual([]);
+	expect(
+		serializeResult(
+			"sharing.describeAccessDetails",
+			{ ok: false, code: "NOT_FOUND_OR_DENIED" },
+			{},
+		),
+	).toEqual({ ok: false, code: "NOT_FOUND_OR_DENIED" });
+	// A direct flag on an older operation's payload fails its closed schema.
+	const dirty = JSON.parse(JSON.stringify(serializeResult("sharing.describeAccess", input, {})));
+	dirty.access.members[1].roleUnavailable = true;
+	expect(isValidResult("sharing.describeAccess", dirty)).toBe(false);
+});

@@ -34,6 +34,7 @@ type OperationKey =
 	| "rolebookPermissions"
 	| "rolebookDescribeInheritedAccess"
 	| "rolebookDescribeAccess"
+	| "rolebookDescribeAccessDetails"
 	| "rolebookListAccessible"
 	| "rolebookAuditHistory"
 	| "rolebookExecute"
@@ -47,6 +48,7 @@ const OPERATION_KEYS: Readonly<
 	"sharing.permissions": "rolebookPermissions",
 	"sharing.describeInheritedAccess": "rolebookDescribeInheritedAccess",
 	"sharing.describeAccess": "rolebookDescribeAccess",
+	"sharing.describeAccessDetails": "rolebookDescribeAccessDetails",
 	"sharing.listAccessible": "rolebookListAccessible",
 	"sharing.auditHistory": "rolebookAuditHistory",
 	"sharing.execute": "rolebookExecute",

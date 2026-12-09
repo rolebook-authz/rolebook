@@ -72,6 +72,73 @@ type AccessResult struct {
 	Code   string             `json:"code"`
 	Access *AccessDescription `json:"access,omitempty"`
 }
+
+// DetailedMember is one direct member of DescribeAccessDetails. RoleUnavailable is set only
+// when the stored role is no longer offered; it is absent otherwise.
+type DetailedMember struct {
+	Subject         Ref        `json:"subject"`
+	Role            string     `json:"role"`
+	RoleUnavailable bool       `json:"roleUnavailable,omitempty"`
+	CreatedAt       time.Time  `json:"createdAt"`
+	CreatedBy       Ref        `json:"createdBy"`
+	ExpiresAt       *time.Time `json:"expiresAt,omitempty"`
+}
+
+// DetailedPendingInvitation is one pending invitation of DescribeAccessDetails.
+type DetailedPendingInvitation struct {
+	ID                  string     `json:"id"`
+	Recipient           Recipient  `json:"recipient"`
+	Role                string     `json:"role"`
+	RoleUnavailable     bool       `json:"roleUnavailable,omitempty"`
+	ExpiresAt           time.Time  `json:"expiresAt"`
+	MembershipExpiresAt *time.Time `json:"membershipExpiresAt,omitempty"`
+	CreatedAt           time.Time  `json:"createdAt"`
+	CreatedBy           Ref        `json:"createdBy"`
+}
+type DetailedAccessDescription struct {
+	Resource        Ref                         `json:"resource"`
+	SharingRevision string                      `json:"sharingRevision"`
+	Owner           Ownership                   `json:"owner"`
+	Members         []DetailedMember            `json:"members"`
+	Invitations     []DetailedPendingInvitation `json:"invitations,omitempty"`
+}
+
+// MarshalJSON preserves an explicitly reported empty invitation list (`[]`) and omits an
+// unspecified one: `omitempty` alone would drop both, erasing the distinction the wire
+// carries between a description that reports no invitations and one that reports an
+// invitation list known to be empty.
+func (d DetailedAccessDescription) MarshalJSON() ([]byte, error) {
+	var invitations *[]DetailedPendingInvitation
+	if d.Invitations != nil {
+		invitations = &d.Invitations
+	}
+	return json.Marshal(struct {
+		Resource        Ref                          `json:"resource"`
+		SharingRevision string                       `json:"sharingRevision"`
+		Owner           Ownership                    `json:"owner"`
+		Members         []DetailedMember             `json:"members"`
+		Invitations     *[]DetailedPendingInvitation `json:"invitations,omitempty"`
+	}{d.Resource, d.SharingRevision, d.Owner, d.Members, invitations})
+}
+
+// InheritedMember is one live ancestor membership that applies to the resource.
+type InheritedMember struct {
+	From            Ref        `json:"from"`
+	Depth           int        `json:"depth"`
+	Subject         Ref        `json:"subject"`
+	Role            string     `json:"role"`
+	RoleUnavailable bool       `json:"roleUnavailable,omitempty"`
+	ExpiresAt       *time.Time `json:"expiresAt,omitempty"`
+}
+type AccessDetails struct {
+	Direct    *DetailedAccessDescription `json:"direct"`
+	Inherited []InheritedMember          `json:"inherited"`
+}
+type AccessDetailsResult struct {
+	OK     bool           `json:"ok"`
+	Code   string         `json:"code"`
+	Access *AccessDetails `json:"access,omitempty"`
+}
 type AccessibleResource struct {
 	Resource Ref `json:"resource"`
 }

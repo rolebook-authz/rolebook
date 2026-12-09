@@ -5,6 +5,8 @@ import type {
 	ReadMutationIdempotencyResult,
 	SharingAccessSnapshot,
 	SharingAdapter,
+	SharingCommandPreviewFacts,
+	SharingCommandPreviewFactsInput,
 	SharingInvitation,
 	SharingMembership,
 	SharingOwnership,
@@ -25,6 +27,7 @@ import {
 import type { RoleUsageCount } from "@rolebook/sharing";
 import {
 	attachGraphSnapshotDecision,
+	governanceCommandKind,
 	type HierarchyEnteredRead,
 	type HierarchyReadEntry,
 	type HierarchyReadRuntime,
@@ -76,6 +79,7 @@ import { sharingTables } from "./schema.js";
 import { type ParameterizedSqlExecutor, type SqlRow, withSerializableRetry } from "./sql.js";
 import {
 	expiryClock,
+	expiryNowSql,
 	flatReadProbe,
 	flatWriterBarrier,
 	liveMembershipSql,
@@ -1626,6 +1630,147 @@ export async function lookupMutationIdempotency(
 				await flatReadProbe(context, transaction, input.tenantId);
 				if (!resourceValid) return { status: "missing" as const };
 				return readIdempotency(context, transaction, input);
+			},
+			context.options.serializableRetry,
+		),
+	);
+}
+
+/**
+ * `SharingAdapter.readCommandPreviewFacts`: the exact target's stored direct row (expired rows
+ * included) and/or one invitation's lifecycle state, with the resource's version, revision and
+ * incarnation, in one serializable read after the read-only flat probe. Writes nothing. A
+ * governed command answers `undefined`: its gate runs only inside a writer transaction, so a
+ * preview has no authoritative flat route. Liveness is the write path's own timestamptz
+ * comparison (`liveMembershipSql` at `expiryClock`), microsecond precision included.
+ */
+export async function readCommandPreviewFacts(
+	context: PostgresAdapterContext,
+	input: SharingCommandPreviewFactsInput,
+): Promise<SharingCommandPreviewFacts | null | undefined> {
+	if (context.options.governanceGate && governanceCommandKind(input.mutationKind) !== undefined)
+		return undefined;
+	if (
+		!validPostgresId(input.tenantId, context.tenantSqlType) ||
+		!validPostgresId(input.resourceId, context.resourceSqlType)
+	)
+		return undefined;
+	const {
+		ownerTable,
+		memberTable,
+		invitationTable,
+		resourceSelection,
+		resourceTable,
+		tenantColumn,
+		idColumn,
+	} = context;
+	return confirmedOuterRead(context, () =>
+		withSerializableRetry(
+			context.sql,
+			async (transaction) => {
+				await flatReadProbe(context, transaction, input.tenantId);
+				// The resource row is evidence like every other row here: a result whose
+				// `rowCount` disagrees with its rows, or that carries more than the one
+				// resource, cannot be established (`undefined`), never a usable row taken
+				// from the front or an absent resource. Only a consistent empty result is
+				// the changed evidence `null` stands for.
+				const resourceResult = await transaction.query<ResourceRow>(
+					`SELECT ${resourceSelection} FROM ${resourceTable} WHERE ${tenantColumn} = $1 AND ${idColumn} = $2 LIMIT 2`,
+					values(input.tenantId, input.resourceId),
+				);
+				if (
+					resourceResult.rowCount !== resourceResult.rows.length ||
+					resourceResult.rows.length > 1
+				)
+					return undefined;
+				const resource = resourceResult.rows[0];
+				if (!resource) return null;
+				const owner = await transaction.query<SqlRow>(
+					`SELECT * FROM ${ownerTable} WHERE tenant_id = $1 AND resource_id = $2`,
+					values(input.tenantId, input.resourceId),
+				);
+				const resourceId = asString(resource[context.descriptor.idColumn]);
+				if (!resourceId) return undefined;
+				const validated = validatedSnapshot(context, resource, resourceId);
+				if (!validated) return undefined;
+				// A resource with no sharing owner at all (deleted and reinserted under the same
+				// ID without initializing sharing) is changed evidence: `null`, which the preview
+				// answers as a conflict. A malformed or duplicate owner row — and any result
+				// whose `rowCount` disagrees with its rows — is evidence that cannot be
+				// established: `undefined`, answered as unavailable. `single` alone would read
+				// an inconsistent result as absent, so the count is checked first.
+				if (owner.rowCount !== owner.rows.length) return undefined;
+				if (owner.rows.length === 0) return null;
+				const ownerRow = single(owner);
+				const ownership = ownerRow ? ownershipFrom(ownerRow) : undefined;
+				if (!ownership) return undefined;
+				let membership: SharingCommandPreviewFacts["membership"];
+				if (input.subject) {
+					const rows = await transaction.query<SqlRow>(
+						`SELECT membership.*, (date_part('microseconds', membership.expires_at)::int % 1000) AS expiry_remainder_micros, ${liveMembershipSql("membership", "$5")} AS rolebook_live FROM ${memberTable} AS membership WHERE tenant_id = $1 AND resource_id = $2 AND subject_type = $3 AND subject_id = $4`,
+						values(
+							input.tenantId,
+							input.resourceId,
+							input.subject.type,
+							input.subject.id,
+							expiryClock(context),
+						),
+					);
+					if (rows.rowCount !== rows.rows.length || rows.rows.length > 1) return undefined;
+					const row = single(rows);
+					if (!row) {
+						membership = Object.freeze({ stored: null, live: false });
+					} else {
+						const stored = membershipFrom(row);
+						if (!stored || typeof row.rolebook_live !== "boolean") return undefined;
+						membership = Object.freeze({ stored, live: row.rolebook_live });
+					}
+				}
+				let invitation: SharingCommandPreviewFacts["invitation"];
+				if (input.invitationId) {
+					const rows = await transaction.query<SqlRow>(
+						`SELECT consumed_at, revoked_at FROM ${invitationTable} WHERE tenant_id = $1 AND resource_id = $2 AND invitation_id = $3`,
+						values(input.tenantId, input.resourceId, input.invitationId),
+					);
+					if (rows.rowCount !== rows.rows.length || rows.rows.length > 1) return undefined;
+					const row = single(rows);
+					invitation = Object.freeze({
+						status: !row
+							? ("missing" as const)
+							: row.consumed_at != null
+								? ("consumed" as const)
+								: row.revoked_at != null
+									? ("revoked" as const)
+									: ("pending" as const),
+					});
+				}
+				let proposedExpiryLive: boolean | undefined;
+				if (input.proposedExpiresAt !== undefined) {
+					if (
+						!(input.proposedExpiresAt instanceof Date) ||
+						!Number.isFinite(input.proposedExpiresAt.getTime())
+					)
+						return undefined;
+					// Judged in SQL at timestamptz (microsecond) precision against the same
+					// `expiryNowSql` instant the write path compares stored expiries with.
+					const proposed = await transaction.query<SqlRow>(
+						`SELECT ($1::timestamptz > ${expiryNowSql("$2")}) AS proposed_live`,
+						values(input.proposedExpiresAt, expiryClock(context)),
+					);
+					if (proposed.rowCount !== proposed.rows.length || proposed.rows.length !== 1)
+						return undefined;
+					const live = proposed.rows[0]?.proposed_live;
+					if (typeof live !== "boolean") return undefined;
+					proposedExpiryLive = live;
+				}
+				return Object.freeze({
+					resourceVersion: validated.resourceVersion,
+					sharingRevision: validated.sharingRevision,
+					...incarnationFrom(ownerRow as SqlRow),
+					...(membership ? { membership } : {}),
+					...(invitation ? { invitation } : {}),
+					...(proposedExpiryLive === undefined ? {} : { proposedExpiryLive }),
+				});
 			},
 			context.options.serializableRetry,
 		),

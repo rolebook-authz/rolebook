@@ -22,6 +22,12 @@ function refs(value: unknown, found: string[] = []): string[] {
 	return found;
 }
 
+test("the released v1.0.0 access description schemas and their dependencies stay compatible", async () => {
+	const frozen = await Bun.file(new URL("./fixtures/describe-v1.0.0.json", import.meta.url)).json();
+	const { schemas } = openApiDocument().components as { schemas: Record<string, unknown> };
+	for (const [name, schema] of Object.entries(frozen)) expect(schemas[name]).toEqual(schema);
+});
+
 test("the document matches openapi.json and its refs resolve", async () => {
 	const document = openApiDocument();
 	const text = `${JSON.stringify(document, null, "\t")}\n`;
@@ -123,6 +129,7 @@ test("closure F2: every normal sharing operation declares the hierarchy 503; exp
 		"sharing.delegated.revoke",
 		"sharing.delegated.listGrants",
 		"sharing.delegated.resolveOutcome",
+		"sharing.describeAccessDetails",
 	];
 	expect(SHARING_OPERATIONS.filter((operation) => operation !== "sharing.explain")).toEqual(
 		normal as never,

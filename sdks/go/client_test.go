@@ -125,6 +125,61 @@ func TestDecisionAndInvalidSuccess(t *testing.T) {
 		t.Fatal(d, e)
 	}
 }
+func TestDescribeAccessDetails(t *testing.T) {
+	at := `"2025-01-01T00:00:00.000Z"`
+	owner := `{"subject":{"type":"user","id":"owner"},"createdAt":` + at + `,"createdBy":{"type":"user","id":"owner"}}`
+	details := `{"ok":true,"code":"DESCRIBED","access":{"direct":{"resource":{"type":"project","id":"1"},"sharingRevision":"7","owner":` + owner + `,"members":[{"subject":{"type":"user","id":"editor"},"role":"editor","createdAt":` + at + `,"createdBy":{"type":"user","id":"owner"}},{"subject":{"type":"user","id":"viewer"},"role":"legacy","roleUnavailable":true,"createdAt":` + at + `,"createdBy":{"type":"user","id":"owner"},"expiresAt":` + at + `}],"invitations":[{"id":"inv_1","recipient":{"type":"email","email":"a@example.test"},"role":"legacy","roleUnavailable":true,"expiresAt":` + at + `,"createdAt":` + at + `,"createdBy":{"type":"user","id":"owner"}}]},"inherited":[{"from":{"type":"folder","id":"folder_1"},"depth":1,"subject":{"type":"user","id":"editor"},"role":"viewer"}]}}`
+	var path string
+	c := testClient(t, func(r *http.Request) (*http.Response, error) {
+		path = r.URL.Path
+		return response(200, details), nil
+	}, 1)
+	out, e := c.DescribeAccessDetails(context.Background(), Ref{"project", "1"})
+	if e != nil || !out.OK || out.Access == nil || out.Access.Direct == nil {
+		t.Fatal(out, e)
+	}
+	if !strings.HasSuffix(path, "/sharing.describeAccessDetails") {
+		t.Fatal("unexpected operation path", path)
+	}
+	members := out.Access.Direct.Members
+	if members[0].RoleUnavailable || !members[1].RoleUnavailable || members[1].ExpiresAt == nil {
+		t.Fatal("roleUnavailable not decoded", members)
+	}
+	if !out.Access.Direct.Invitations[0].RoleUnavailable || len(out.Access.Inherited) != 1 {
+		t.Fatal("details not decoded", out.Access)
+	}
+	// A denial is a result; a flat description has an empty inherited list.
+	for body, ok := range map[string]bool{
+		`{"ok":false,"code":"NOT_FOUND_OR_DENIED"}`: false,
+		`{"ok":true,"code":"DESCRIBED","access":{"direct":{"resource":{"type":"project","id":"1"},"sharingRevision":"7","owner":` + owner + `,"members":[]},"inherited":[]}}`: true,
+	} {
+		c := testClient(t, func(*http.Request) (*http.Response, error) { return response(200, body), nil }, 1)
+		out, e := c.DescribeAccessDetails(context.Background(), Ref{"project", "1"})
+		if e != nil || out.OK != ok {
+			t.Fatal(body, out, e)
+		}
+	}
+	// roleUnavailable: false is not valid, and the flag is never valid on the older operation.
+	dirty := strings.Replace(details, `"role":"editor"`, `"role":"editor","roleUnavailable":false`, 1)
+	c = testClient(t, func(*http.Request) (*http.Response, error) { return response(200, dirty), nil }, 1)
+	if _, e := c.DescribeAccessDetails(context.Background(), Ref{"project", "1"}); e == nil {
+		t.Fatal("roleUnavailable false must fail closed")
+	}
+	legacy := `{"ok":true,"code":"DESCRIBED","access":{"resource":{"type":"project","id":"1"},"sharingRevision":"7","owner":` + owner + `,"members":[{"subject":{"type":"user","id":"viewer"},"role":"legacy","roleUnavailable":true,"createdAt":` + at + `,"createdBy":{"type":"user","id":"owner"}}]}}`
+	c = testClient(t, func(*http.Request) (*http.Response, error) { return response(200, legacy), nil }, 1)
+	if _, e := c.DescribeAccess(context.Background(), Ref{"project", "1"}); e == nil {
+		t.Fatal("a direct flag must fail the older operation's closed schema")
+	}
+	// An older server's 404 surfaces as UNKNOWN_OPERATION.
+	c = testClient(t, func(*http.Request) (*http.Response, error) {
+		return response(404, `{"error":{"code":"UNKNOWN_OPERATION","message":"Unknown operation"}}`), nil
+	}, 1)
+	_, e = c.DescribeAccessDetails(context.Background(), Ref{"project", "1"})
+	var httpErr *HTTPError
+	if !errors.As(e, &httpErr) || httpErr.Status != 404 || httpErr.Code != "UNKNOWN_OPERATION" {
+		t.Fatal("expected UNKNOWN_OPERATION", e)
+	}
+}
 func TestRetryCapturesHeadersBodyAndKey(t *testing.T) {
 	calls, headers := 0, 0
 	var bodies []string

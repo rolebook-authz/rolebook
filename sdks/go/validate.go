@@ -35,14 +35,15 @@ var requestSchemas = map[string]string{
 	"sharing.delegated.listGrants":     "DelegatedListGrantsRequest",
 	"sharing.delegated.resolveOutcome": "DelegatedResolveOutcomeRequest",
 
-	"sharing.authorize":          "AuthorizeRequest",
-	"sharing.permissions":        "ResourceRequest",
-	"sharing.describeAccess":     "ResourceRequest",
-	"sharing.listAccessible":     "ListAccessibleRequest",
-	"sharing.auditHistory":       "AuditHistoryRequest",
-	"sharing.execute":            "ExecuteRequest",
-	"sharing.executeIfUnchanged": "ExecuteIfUnchangedRequest",
-	"sharing.explain":            "ExplainRequest",
+	"sharing.authorize":             "AuthorizeRequest",
+	"sharing.permissions":           "ResourceRequest",
+	"sharing.describeAccess":        "ResourceRequest",
+	"sharing.describeAccessDetails": "ResourceRequest",
+	"sharing.listAccessible":        "ListAccessibleRequest",
+	"sharing.auditHistory":          "AuditHistoryRequest",
+	"sharing.execute":               "ExecuteRequest",
+	"sharing.executeIfUnchanged":    "ExecuteIfUnchangedRequest",
+	"sharing.explain":               "ExplainRequest",
 }
 
 const maxValidationDepth = 256
@@ -112,14 +113,15 @@ func validate(op string, raw []byte) error {
 		"sharing.delegated.listGrants":     "GrantListResult",
 		"sharing.delegated.resolveOutcome": "AttemptResult",
 
-		"sharing.authorize":          "AuthorizeResult",
-		"sharing.permissions":        "PermissionsResult",
-		"sharing.describeAccess":     "DescribeAccessResult",
-		"sharing.listAccessible":     "ListAccessibleResult",
-		"sharing.auditHistory":       "AuditHistoryResult",
-		"sharing.execute":            "ExecuteResult",
-		"sharing.executeIfUnchanged": "ExecuteResult",
-		"sharing.explain":            "ExplainResult",
+		"sharing.authorize":             "AuthorizeResult",
+		"sharing.permissions":           "PermissionsResult",
+		"sharing.describeAccess":        "DescribeAccessResult",
+		"sharing.describeAccessDetails": "DescribeAccessDetailsResult",
+		"sharing.listAccessible":        "ListAccessibleResult",
+		"sharing.auditHistory":          "AuditHistoryResult",
+		"sharing.execute":               "ExecuteResult",
+		"sharing.executeIfUnchanged":    "ExecuteResult",
+		"sharing.explain":               "ExplainResult",
 	}[op]
 	return validateSchema(name, raw)
 }

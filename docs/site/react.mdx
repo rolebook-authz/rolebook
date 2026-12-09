@@ -128,6 +128,10 @@ a grant that was later revoked.
 - **Minimal browser storage.** The browser stores only digests, keys, statuses, and timestamps,
   never payloads, emails, roles, or invitation tokens. Invitation tokens go once to
   `onInvitationIssued`.
+- **Direct and inherited access, labelled.** `MembersList` shows ancestor roles read-only beside the
+  direct grants you can change, and marks a stored role the policy no longer offers as unavailable
+  wherever its row appears. Against an older server without the newer description reads, the kit falls
+  back to `describeAccess` and shows direct access only.
 - **Accessibility.** Labelled controls and tables, live status and alert regions, focus-trapped
   confirmation dialogs, and customizable `messages` / `formatMessage` for localization.
 
@@ -397,6 +401,13 @@ interface InviteMemberProps {
 function MembersList(props: MembersListProps): ReactNode;
 ```
 
+Lists the owner, direct members, and pending invitations, with direct controls targeting only direct
+grants. A row whose stored role is no longer offered is labelled role unavailable, on direct members,
+pending invitations, and inherited rows alike. Inherited access appears in a separate read-only
+section (subject, the role key assigned on the ancestor, source resource, depth, and expiry) explaining that the ancestor role's rules
+decide its effect here and it can only be changed on the ancestor; one person's grants from different
+ancestors stay distinct rows.
+
 ### `MembersListProps`
 
 ```ts api="@rolebook/react"
@@ -466,12 +477,14 @@ type SharingAccessState = {
   readonly status: "loading";
 } | {
   readonly status: "fresh";
-  readonly access: ClientAccessDescription;
+  readonly access: SharingKitDetailedAccessDescription;
+  readonly inherited?: readonly InheritedAccessMember[];
   readonly hints: SharingActionHints;
   readonly readAt: number;
 } | {
   readonly status: "stale";
-  readonly access: ClientAccessDescription;
+  readonly access: SharingKitDetailedAccessDescription;
+  readonly inherited?: readonly InheritedAccessMember[];
   readonly hints: SharingActionHints;
   readonly lastHints: SharingActionHints;
   readonly readAt: number;
@@ -482,6 +495,14 @@ type SharingAccessState = {
   readonly code: string;
 };
 ```
+
+The state of one resource's description in one scope. On `fresh` and `stale`, `access` is the direct
+description as existing consumers read it (its members and invitations may carry
+`roleUnavailable: true` when the details read answered), and `inherited` holds the live ancestor
+memberships. The built-in store supplies an empty list for flat resources and for legacy
+`describeAccess` responses. Custom stores and fixtures can omit this field.
+Hints still come from a `permissions()` answer matching the resource and the direct description's
+sharing revision; `stale` keeps the last description for display with every hint `no_hint`.
 
 ### `SharingAccessStore`
 
@@ -599,6 +620,12 @@ interface SharingKitClient {
   describeAccess(input: {
     readonly resource: SharingResource;
   }): Promise<ClientAccessDescriptionResult>;
+  describeAccessDetails?(input: {
+    readonly resource: SharingResource;
+  }): Promise<SharingKitAccessDescriptionDetailsResult>;
+  describeInheritedAccess?(input: {
+    readonly resource: SharingResource;
+  }): Promise<ClientInheritedAccessDescriptionResult>;
   permissions(input: {
     readonly resource: SharingResource;
   }): Promise<WireResourcePermissionsResult>;
@@ -610,6 +637,76 @@ interface SharingKitClient {
   execute(command: SharingCommand<SharingResourceConfigurations>): Promise<WireMutationResult>;
 }
 ```
+
+The client operations the kit uses. The two description reads are optional: a client implementing
+only the original four methods (`describeAccess`, `permissions`, `auditHistory`, `execute`) still
+satisfies this interface, and a client from `createSharingClient()` satisfies it as it is. The access
+store prefers `describeAccessDetails`, then `describeInheritedAccess`, then `describeAccess`, skipping
+a method the client does not offer. It falls back to the next read only when the earlier one throws a
+typed HTTP 404 with code `UNKNOWN_OPERATION` or `UNEXPECTED_RESPONSE` (the latter covers an old Better
+Auth router's empty unknown-route answer); the last read tried reports its own error, and denials,
+404s with any other code, 503s, transport failures, and malformed answers surface unchanged. An
+`{ ok: false }` answer is a denial, never a reason to try an older read. A store remembers which
+preferred reads its server has proved unknown in that way, so later loads go straight to the read
+that answers instead of repeating the 404s; the exported one-shot `describeWithFallback` stays
+stateless and negotiates from scratch on every call.
+
+### `SharingKitAccessDescriptionDetailsResult`
+
+```ts api="@rolebook/react/core"
+type SharingKitAccessDescriptionDetailsResult<TRole extends string = string, TType extends string = string> = {
+  readonly ok: true;
+  readonly code: "DESCRIBED";
+  readonly access: {
+    readonly direct: SharingKitDetailedAccessDescription<TRole, TType>;
+    readonly inherited: readonly InheritedAccessMember[];
+  };
+} | {
+  readonly ok: false;
+  readonly code: "NOT_FOUND_OR_DENIED";
+};
+```
+
+The details read's answer: the direct description and inherited rows in one result. It and the
+three detailed-row types below are spelled from the `@rolebook/client` types released in Client
+1.0.0 plus the literal `roleUnavailable: true` flag, so this package's declarations still load
+for a consumer on the released `^1.0.0` client peer. They are structurally identical to the
+client's newer `Client…Detailed…` types, so a current client's detailed answers satisfy them.
+
+### `SharingKitDetailedAccessDescription`
+
+```ts api="@rolebook/react/core"
+interface SharingKitDetailedAccessDescription<TRole extends string = string, TType extends string = string> {
+  readonly resource: ResourceKey<TType>;
+  readonly sharingRevision: string;
+  readonly owner: ClientOwnership;
+  readonly members: readonly SharingKitDetailedAccessMember<TRole>[];
+  readonly invitations?: readonly SharingKitDetailedPendingInvitation<TRole>[];
+}
+```
+
+The direct description the details read returns, and what `fresh` and `stale` access states carry.
+
+### `SharingKitDetailedAccessMember`
+
+```ts api="@rolebook/react/core"
+type SharingKitDetailedAccessMember<TRole extends string = string> = ClientAccessMember<TRole> & {
+  readonly roleUnavailable?: true;
+};
+```
+
+A direct member as the details read reports it: the ordinary member, able to carry the literal
+`roleUnavailable: true` (absent for an available role).
+
+### `SharingKitDetailedPendingInvitation`
+
+```ts api="@rolebook/react/core"
+type SharingKitDetailedPendingInvitation<TRole extends string = string> = ClientPendingInvitation<TRole> & {
+  readonly roleUnavailable?: true;
+};
+```
+
+A pending invitation as the details read reports it.
 
 ### `describeOutcome`
 
@@ -852,6 +949,11 @@ const DEFAULT_MESSAGES: Readonly<{
   "members.invitationTo": "Invitation to {recipient} as {role}, expires {expires}";
   "members.revokeInvitation": "Revoke invitation to {recipient}";
   "members.noHint": "Permission could not be confirmed; the server will decide.";
+  "members.roleUnavailable": "(role unavailable)";
+  "members.inherited": "Inherited access";
+  "members.inheritedNote": "These roles come from a parent item. The parent role's rules decide what they allow here, and they can only be changed on the parent item.";
+  "members.column.source": "From";
+  "members.column.depth": "Depth";
   "invite.title": "Invite someone";
   "invite.search": "Search people";
   "invite.searchButton": "Search";

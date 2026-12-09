@@ -43,6 +43,8 @@
 		"@rolebook/client": "workspace:*",
 		"@rolebook/server": "workspace:*",
 		"@rolebook/sharing": "workspace:*",
+		"@rolebook/sharing-sqlite": "workspace:*",
+		"@rolebook/sharing-testkit": "workspace:*",
 		"@types/react": "19.3.0",
 		"@types/react-dom": "19.3.0",
 		"react": "19.3.1",

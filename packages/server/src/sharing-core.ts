@@ -71,6 +71,7 @@ async function runOperation<TResources extends SharingResourceConfigurations>(
 		case "sharing.permissions":
 			return tenant.permissions(input as never);
 		case "sharing.describeInheritedAccess":
+		case "sharing.describeAccessDetails":
 		case "sharing.describeAccess":
 			return tenant.describeAccess(input as never);
 		case "sharing.listAccessible":

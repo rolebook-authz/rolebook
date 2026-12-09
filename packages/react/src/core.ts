@@ -16,7 +16,15 @@ export {
 } from "./core/access.js";
 export { AUDIT_LOADING, readAuditPage, type SharingAuditState } from "./core/audit.js";
 export { canonicalJson, sha256Hex } from "./core/canonical.js";
-export { errorCode, provesNotApplied, type SharingKitClient } from "./core/client.js";
+export {
+	errorCode,
+	provesNotApplied,
+	type SharingKitAccessDescriptionDetailsResult,
+	type SharingKitClient,
+	type SharingKitDetailedAccessDescription,
+	type SharingKitDetailedAccessMember,
+	type SharingKitDetailedPendingInvitation,
+} from "./core/client.js";
 export { describeOutcome, type OutcomeAnnouncement } from "./core/describe.js";
 export {
 	SharingCommandError,

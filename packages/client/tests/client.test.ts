@@ -731,6 +731,96 @@ test("new description is a separate operation and an older server returns UNKNOW
 	});
 });
 
+test("access details is a separate operation carrying direct and inherited rows", async () => {
+	const { handler } = handlerFor();
+	const client = clientOver(handler);
+	const legacy = await client.describeAccess({ resource: project });
+	const details = await client.describeAccessDetails({ resource: project });
+	expect(details.ok && details.access.direct).toEqual(legacy.ok && legacy.access);
+	expect(details.ok && details.access.inherited).toEqual([]);
+	// Dates revive and the literal flag survives only on this operation's rows.
+	const body = {
+		ok: true,
+		code: "DESCRIBED",
+		access: {
+			direct: {
+				resource: project,
+				sharingRevision: "7",
+				owner: {
+					subject: { type: "user", id: "owner" },
+					createdAt: "2025-01-01T00:00:00.000Z",
+					createdBy: { type: "user", id: "owner" },
+				},
+				members: [
+					{
+						subject: { type: "user", id: "editor" },
+						role: "legacy",
+						roleUnavailable: true,
+						createdAt: "2025-01-01T00:00:00.000Z",
+						createdBy: { type: "user", id: "owner" },
+						expiresAt: "2025-02-01T00:00:00.000Z",
+					},
+				],
+				invitations: [
+					{
+						id: "inv_1",
+						recipient: { type: "email", email: "invitee@example.test" },
+						role: "legacy",
+						roleUnavailable: true,
+						expiresAt: "2025-02-01T00:00:00.000Z",
+						createdAt: "2025-01-01T00:00:00.000Z",
+						createdBy: { type: "user", id: "owner" },
+					},
+				],
+			},
+			inherited: [
+				{
+					from: { type: "folder", id: "folder_1" },
+					depth: 1,
+					subject: { type: "user", id: "editor" },
+					role: "viewer",
+				},
+			],
+		},
+	};
+	const golden = clientOver(async (request) => {
+		expect(new URL(request.url).pathname).toContain("sharing.describeAccessDetails");
+		return Response.json(body);
+	});
+	const revived = await golden.describeAccessDetails({ resource: project });
+	expect(revived.ok && revived.access.direct.members[0]).toMatchObject({
+		roleUnavailable: true,
+		createdAt: new Date("2025-01-01T00:00:00.000Z"),
+		expiresAt: new Date("2025-02-01T00:00:00.000Z"),
+	});
+	expect(revived.ok && revived.access.direct.invitations?.[0]).toMatchObject({
+		roleUnavailable: true,
+	});
+	expect(revived.ok && revived.access.inherited).toHaveLength(1);
+	// A denial resolves as the closed NOT_FOUND_OR_DENIED result, never an exception.
+	const denied = clientOver(async () => Response.json({ ok: false, code: "NOT_FOUND_OR_DENIED" }));
+	await expect(denied.describeAccessDetails({ resource: project })).resolves.toEqual({
+		ok: false,
+		code: "NOT_FOUND_OR_DENIED",
+	});
+	// An older server's 404 is the typed UNKNOWN_OPERATION error.
+	const old = clientOver(async () =>
+		Response.json(
+			{ error: { code: "UNKNOWN_OPERATION", message: "Unknown operation" } },
+			{ status: 404 },
+		),
+	);
+	await expect(old.describeAccessDetails({ resource: project })).rejects.toMatchObject({
+		status: 404,
+		code: "UNKNOWN_OPERATION",
+	});
+	// The details payload is refused as a response to an older operation (closed schemas).
+	const misplaced = clientOver(async () => Response.json(body));
+	await expect(misplaced.describeAccess({ resource: project })).rejects.toMatchObject({
+		code: "UNEXPECTED_RESPONSE",
+	});
+});
+
 test("strict audit failure is a typed 503", async () => {
 	const client = createSharingClient({
 		baseUrl: "http://app.test/api/sharing/",

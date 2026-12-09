@@ -1076,6 +1076,70 @@
 			}
 		}
 	},
+	"DetailedAccessMember": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["subject", "role", "createdAt", "createdBy"],
+		"properties": {
+			"subject": {
+				"$ref": "#/components/schemas/Ref"
+			},
+			"role": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 128
+			},
+			"roleUnavailable": {
+				"type": "boolean",
+				"const": true
+			},
+			"createdAt": {
+				"$ref": "#/components/schemas/DateTime"
+			},
+			"createdBy": {
+				"$ref": "#/components/schemas/Ref"
+			},
+			"expiresAt": {
+				"$ref": "#/components/schemas/DateTime"
+			}
+		}
+	},
+	"DetailedPendingInvitation": {
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["id", "recipient", "role", "expiresAt", "createdAt", "createdBy"],
+		"properties": {
+			"id": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 128
+			},
+			"recipient": {
+				"$ref": "#/components/schemas/InvitationRecipient"
+			},
+			"role": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 128
+			},
+			"roleUnavailable": {
+				"type": "boolean",
+				"const": true
+			},
+			"expiresAt": {
+				"$ref": "#/components/schemas/DateTime"
+			},
+			"membershipExpiresAt": {
+				"$ref": "#/components/schemas/DateTime"
+			},
+			"createdAt": {
+				"$ref": "#/components/schemas/DateTime"
+			},
+			"createdBy": {
+				"$ref": "#/components/schemas/Ref"
+			}
+		}
+	},
 	"DescribeAccessResult": {
 		"oneOf": [
 			{
@@ -1170,6 +1234,97 @@
 										"type": "array",
 										"items": {
 											"$ref": "#/components/schemas/PendingInvitation"
+										}
+									}
+								}
+							},
+							"inherited": {
+								"type": "array",
+								"maxItems": 4096,
+								"items": {
+									"type": "object",
+									"additionalProperties": false,
+									"required": ["from", "depth", "subject", "role"],
+									"properties": {
+										"from": {
+											"$ref": "#/components/schemas/Ref"
+										},
+										"depth": {
+											"type": "integer",
+											"minimum": 1,
+											"maximum": 16
+										},
+										"subject": {
+											"$ref": "#/components/schemas/Ref"
+										},
+										"role": {
+											"type": "string",
+											"minLength": 1,
+											"maxLength": 128
+										},
+										"roleUnavailable": {
+											"type": "boolean",
+											"const": true
+										},
+										"expiresAt": {
+											"$ref": "#/components/schemas/DateTime"
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			},
+			{
+				"$ref": "#/components/schemas/Denied"
+			}
+		]
+	},
+	"DescribeAccessDetailsResult": {
+		"oneOf": [
+			{
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["ok", "code", "access"],
+				"properties": {
+					"ok": {
+						"type": "boolean",
+						"const": true
+					},
+					"code": {
+						"type": "string",
+						"const": "DESCRIBED"
+					},
+					"access": {
+						"type": "object",
+						"additionalProperties": false,
+						"required": ["direct", "inherited"],
+						"properties": {
+							"direct": {
+								"type": "object",
+								"additionalProperties": false,
+								"required": ["resource", "sharingRevision", "owner", "members"],
+								"properties": {
+									"resource": {
+										"$ref": "#/components/schemas/Ref"
+									},
+									"sharingRevision": {
+										"type": "string"
+									},
+									"owner": {
+										"$ref": "#/components/schemas/Ownership"
+									},
+									"members": {
+										"type": "array",
+										"items": {
+											"$ref": "#/components/schemas/DetailedAccessMember"
+										}
+									},
+									"invitations": {
+										"type": "array",
+										"items": {
+											"$ref": "#/components/schemas/DetailedPendingInvitation"
 										}
 									}
 								}

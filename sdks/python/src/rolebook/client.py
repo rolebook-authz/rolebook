@@ -45,6 +45,7 @@ from .types import (
     AccessiblePage,
     AuditHistoryResult,
     AuthorizationDecision,
+    DescribeAccessDetailsResult,
     DescribeAccessResult,
     HttpInspectionResult,
     InvitationRecipient,
@@ -556,6 +557,20 @@ class SharingClient:
                 {"resource": resource},
                 "ResourceRequest",
                 "DescribeAccessResult",
+            ),
+        )
+
+    def describe_access_details(self, resource: ResourceRef) -> DescribeAccessDetailsResult:
+        """The direct description and inherited rows in one answer; direct members and pending
+        invitations may carry ``roleUnavailable: True``. A server that predates the operation
+        raises `SharingHTTPError` 404 ``UNKNOWN_OPERATION``."""
+        return cast(
+            DescribeAccessDetailsResult,
+            self._call(
+                "sharing.describeAccessDetails",
+                {"resource": resource},
+                "ResourceRequest",
+                "DescribeAccessDetailsResult",
             ),
         )
 

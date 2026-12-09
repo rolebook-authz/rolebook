@@ -45,8 +45,12 @@ export {
 } from "./errors.js";
 export type {
 	ClientAccessDescription,
+	ClientAccessDescriptionDetailsResult,
 	ClientAccessDescriptionResult,
 	ClientAccessMember,
+	ClientDetailedAccessDescription,
+	ClientDetailedAccessMember,
+	ClientDetailedPendingInvitation,
 	ClientInheritedAccessDescriptionResult,
 	ClientAuditEvent,
 	ClientAuditHistoryPage,

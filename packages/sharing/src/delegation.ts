@@ -7,6 +7,7 @@ import type {
 	TrustedResource,
 } from "@rolebook/core";
 import { validEnd, validEpochMs } from "./epoch.js";
+import { observedFactExpiries } from "./fact-expiry-seal.js";
 import { sameRef } from "./refs.js";
 import type { TenantPrincipal } from "./types.js";
 
@@ -386,15 +387,23 @@ export function temporalCeiling(
 export function factDeadlines(principal: TenantPrincipal): (subject: ResourceRef) => number {
 	const ends = new Map<string, number>();
 	const key = (ref: ResourceRef) => JSON.stringify([ref.type, ref.id]);
-	for (const fact of principal.authorizationFacts ?? []) {
-		if (fact.expiresAt === undefined) continue;
+	// Presence, validity, and the deadline all judge one observation per
+	// fact: the principal's seal lookup when it carries one, else one live
+	// read per distinct fact object. A fact with no seal observation is a
+	// missing required observation: its end is unusable, exactly like a
+	// malformed one, which the temporal ceiling refuses.
+	let observed = observedFactExpiries(principal);
+	if (observed === undefined) {
+		const unusable: unknown[] = [];
+		for (let index = 0; index < (principal.authorizationFacts?.length ?? 0); index += 1)
+			unusable.push(Number.NaN);
+		observed = unusable;
+	}
+	for (const [index, fact] of (principal.authorizationFacts ?? []).entries()) {
+		const end: unknown = observed[index];
+		if (end === undefined) continue;
 		const id = key(fact.group ?? principal.subject);
-		ends.set(
-			id,
-			validEpochMs(fact.expiresAt)
-				? Math.min(ends.get(id) ?? Infinity, fact.expiresAt)
-				: Number.NaN,
-		);
+		ends.set(id, validEpochMs(end) ? Math.min(ends.get(id) ?? Infinity, end) : Number.NaN);
 	}
 	return (subject) => ends.get(key(subject)) ?? Infinity;
 }

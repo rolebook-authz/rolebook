@@ -34,7 +34,9 @@ try {
 - `baseUrl` is a path or an absolute URL; one trailing slash is removed. `fetch` defaults to the platform
   `fetch`, and `credentials` to `"same-origin"`. `headers` may be a function, called per request.
 - Results are the wire shapes: `authorize` has no `decision`, `permissions` decisions are `{ allowed }`, listed
-  resources have no `snapshot`. `describeAccess` and `auditHistory` revive their timestamps to `Date`.
+  resources have no `snapshot`. The description reads (`describeAccess`, `describeInheritedAccess`,
+  `describeAccessDetails`) and `auditHistory` revive their timestamps to `Date`, preserving
+  `roleUnavailable` flags and absent fields.
 - Six failures throw the client's own typed classes, matching the
   [status codes](/docs/http-api#status-codes) of the wire contract:
 
@@ -121,6 +123,9 @@ interface SharingClient<TResources extends SharingResourceConfigurations> {
   describeInheritedAccess<TType extends ResourceType<TResources>>(input: {
     readonly resource: ResourceKey<TType>;
   }): Promise<ClientInheritedAccessDescriptionResult<RoleFor<TResources, TType>, TType>>;
+  describeAccessDetails<TType extends ResourceType<TResources>>(input: {
+    readonly resource: ResourceKey<TType>;
+  }): Promise<ClientAccessDescriptionDetailsResult<RoleFor<TResources, TType>, TType>>;
   listAccessible<TType extends ResourceType<TResources>>(input: {
     readonly type: TType;
     readonly action: ActionFor<TResources, TType>;
@@ -143,6 +148,10 @@ interface SharingClient<TResources extends SharingResourceConfigurations> {
 ```
 
 The operations over HTTP. `explain` is described under [Inspection](#inspection).
+`describeAccessDetails()` returns the direct description and the inherited rows in one answer, with
+`roleUnavailable: true` possible on direct members and pending invitations; see
+[Revived results](#revived-results). A server that predates the operation rejects with
+`SharingHttpError` 404 `UNKNOWN_OPERATION`.
 
 `execute` sends a command with `expectedSharingRevision` as `sharing.executeIfUnchanged`: it applies
 only while the resource's sharing revision is still that value, and resolves to
@@ -438,6 +447,63 @@ type ClientPendingInvitation<TRole extends string = string> = Omit<
   readonly createdAt: Date;
 };
 ```
+
+### `ClientAccessDescriptionDetailsResult`
+
+```ts api="@rolebook/client"
+type ClientAccessDescriptionDetailsResult<TRole extends string = string, TType extends string = string> = {
+  readonly ok: true;
+  readonly code: "DESCRIBED";
+  readonly access: {
+    readonly direct: ClientDetailedAccessDescription<TRole, TType>;
+    readonly inherited: readonly import("@rolebook/sharing").InheritedAccessMember[];
+  };
+} | {
+  readonly ok: false;
+  readonly code: "NOT_FOUND_OR_DENIED";
+};
+```
+
+`describeAccessDetails()` with timestamps revived to `Date`: the direct description and the inherited
+rows in one answer. Flat resources answer `inherited: []`.
+
+### `ClientDetailedAccessDescription`
+
+```ts api="@rolebook/client"
+interface ClientDetailedAccessDescription<TRole extends string = string, TType extends string = string> {
+  readonly resource: ResourceKey<TType>;
+  readonly sharingRevision: string;
+  readonly owner: ClientOwnership;
+  readonly members: readonly ClientDetailedAccessMember<TRole>[];
+  readonly invitations?: readonly ClientDetailedPendingInvitation<TRole>[];
+}
+```
+
+Like [`ClientAccessDescription`](#clientaccessdescription), except its rows may flag an unavailable
+role.
+
+### `ClientDetailedAccessMember`
+
+```ts api="@rolebook/client"
+type ClientDetailedAccessMember<TRole extends string = string> = Omit<WireDetailedAccessMember<TRole>, "createdAt" | "expiresAt"> & {
+  readonly createdAt: Date;
+  readonly expiresAt?: Date;
+};
+```
+
+A direct member with `roleUnavailable: true` possible and timestamps revived to `Date`.
+
+### `ClientDetailedPendingInvitation`
+
+```ts api="@rolebook/client"
+type ClientDetailedPendingInvitation<TRole extends string = string> = Omit<WireDetailedPendingInvitation<TRole>, "expiresAt" | "membershipExpiresAt" | "createdAt"> & {
+  readonly expiresAt: Date;
+  readonly membershipExpiresAt?: Date;
+  readonly createdAt: Date;
+};
+```
+
+A pending invitation with `roleUnavailable: true` possible and timestamps revived to `Date`.
 
 ### `ClientAuditHistoryResult`
 

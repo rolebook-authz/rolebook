@@ -68,8 +68,12 @@ if !decision.is_allowed() {
 // Perform the protected operation.
 ```
 
-`permissions`, `describe_access`, `list_accessible`, `audit_history`, and `explain` return their own
-closed enums in the same way. Mutations go through `execute` or the helpers (`grant_role`,
+`permissions`, `describe_access`, `describe_access_details`, `list_accessible`, `audit_history`, and
+`explain` return their own closed enums in the same way. `describe_access_details` returns the direct
+description and the inherited rows in one answer, with `role_unavailable` possible on direct members
+and pending invitations. The flag is true-only on the wire: `Some(true)` or absent (`None`, which
+serializes as no field); a present `false` or `null` fails to deserialize, including when the
+public types are used with serde directly. Mutations go through `execute` or the helpers (`grant_role`,
 `change_role`, `revoke_member`, `transfer_ownership`, `issue_invitation`, `accept_invitation`,
 `revoke_invitation`), each taking a `MutationInput` with an idempotency key you save once per user
 intent:

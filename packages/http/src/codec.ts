@@ -58,7 +58,7 @@ function withOptionalDate(
 	target[key] = reviveDate(source[key]);
 }
 
-function reviveDescribe(json: Record<string, unknown>): unknown {
+function reviveDescribe(json: Record<string, unknown>, includeRoleUnavailable = false): unknown {
 	if (json.ok !== true) return json;
 	const access = json.access as Record<string, unknown>;
 	const owner = access.owner as Record<string, unknown>;
@@ -69,6 +69,8 @@ function reviveDescribe(json: Record<string, unknown>): unknown {
 			createdAt: reviveDate(member.createdAt),
 			createdBy: copyRef(member.createdBy),
 		};
+		// Only the details operation's direct rows carry the flag; older payloads never gain it.
+		if (includeRoleUnavailable && member.roleUnavailable === true) revived.roleUnavailable = true;
 		withOptionalDate(member, "expiresAt", revived);
 		return revived;
 	});
@@ -93,6 +95,8 @@ function reviveDescribe(json: Record<string, unknown>): unknown {
 					createdAt: reviveDate(invitation.createdAt),
 					createdBy: copyRef(invitation.createdBy),
 				};
+				if (includeRoleUnavailable && invitation.roleUnavailable === true)
+					revived.roleUnavailable = true;
 				withOptionalDate(invitation, "membershipExpiresAt", revived);
 				return revived;
 			},
@@ -152,9 +156,17 @@ export function reviveResult(operation: SharingOperation, json: unknown): unknow
 		};
 	}
 	if (operation === "sharing.describeAccess" && isPlainObject(json)) return reviveDescribe(json);
-	if (operation === "sharing.describeInheritedAccess" && isPlainObject(json) && json.ok === true) {
+	if (
+		(operation === "sharing.describeInheritedAccess" ||
+			operation === "sharing.describeAccessDetails") &&
+		isPlainObject(json) &&
+		json.ok === true
+	) {
 		const access = json.access as Record<string, unknown>;
-		const { access: direct } = reviveDescribe({ ...json, access: access.direct }) as {
+		const { access: direct } = reviveDescribe(
+			{ ...json, access: access.direct },
+			operation === "sharing.describeAccessDetails",
+		) as {
 			access: unknown;
 		};
 		const inherited = (access.inherited as Record<string, unknown>[]).map((row) => {

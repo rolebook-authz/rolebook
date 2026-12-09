@@ -4,6 +4,7 @@ import {
 	type SharingKitClient,
 	SharingProvider,
 	type SharingProviderProps,
+	type SharingResource,
 	type SharingScope,
 } from "@rolebook/react";
 import { type ReactNode, useLayoutEffect, useMemo, useState } from "react";
@@ -48,6 +49,20 @@ export function ScopedSharing({ composed, serverClient, kitProps }: ScopedSharin
 	const client = useMemo<SharingKitClient>(
 		() => ({
 			describeAccess: (input) => (gate.closed ? closedRead() : serverClient.describeAccess(input)),
+			// The optional description reads are forwarded only when the server client offers
+			// them, under the same closed-view gate as every other read.
+			...(typeof serverClient.describeAccessDetails === "function"
+				? {
+						describeAccessDetails: (input: { readonly resource: SharingResource }) =>
+							gate.closed ? closedRead() : serverClient.describeAccessDetails(input),
+					}
+				: {}),
+			...(typeof serverClient.describeInheritedAccess === "function"
+				? {
+						describeInheritedAccess: (input: { readonly resource: SharingResource }) =>
+							gate.closed ? closedRead() : serverClient.describeInheritedAccess(input),
+					}
+				: {}),
 			permissions: (input) => (gate.closed ? closedRead() : serverClient.permissions(input)),
 			auditHistory: (input) => (gate.closed ? closedRead() : serverClient.auditHistory(input)),
 			execute: (command) => serverClient.execute(command as never),

@@ -488,6 +488,70 @@ export const MAX_ACCESS_BATCH_SIZE = 200;
 /** Rolebook's global assignment limit; bounds complete direct-resource candidate hints. */
 export const MAX_CANDIDATE_HINT_SIZE = 256;
 
+/** What `SharingAdapter.readCommandPreviewFacts` is asked for: one exact target on one resource. */
+export interface SharingCommandPreviewFactsInput {
+	readonly tenantId: string;
+	readonly resourceId: string;
+	/** The resource version the preview was authorized on; the read is bound to it. */
+	readonly resourceVersion: string;
+	/** The sharing revision the preview was authorized on; the read is bound to it. */
+	readonly sharingRevision: string;
+	/** The incarnation the preview was authorized on, when the authorized snapshot carries one. */
+	readonly incarnationId?: string;
+	/** The adapter mutation kind the previewed command would apply (`grantRole`, …). */
+	readonly mutationKind: string;
+	/** Present for member commands: whose stored direct row to read, exactly. */
+	readonly subject?: ResourceRef;
+	/** Present for `revokeInvitation`: which invitation's lifecycle state to read. */
+	readonly invitationId?: string;
+	/**
+	 * Present when the previewed grant or role change carries an absolute expiry: the instant
+	 * the new row would carry. The facts answer must judge it (`proposedExpiryLive`) at the
+	 * same read point; an omitted expiry (retained) and an explicit clearing ask for no
+	 * judgment and carry no value here.
+	 */
+	readonly proposedExpiresAt?: Date;
+}
+
+/** The stored-state evidence `readCommandPreviewFacts` returns, at one coherent read point. */
+export interface SharingCommandPreviewFacts {
+	readonly resourceVersion: string;
+	readonly sharingRevision: string;
+	readonly incarnationId?: string;
+	/**
+	 * The exact subject's stored direct membership row: `stored: null` when no row exists, else
+	 * the row as stored (an expired row is returned, not filtered). `live` is false for a missing
+	 * row and otherwise judged with the adapter's own write-time expiry semantics.
+	 */
+	readonly membership?: {
+		readonly stored: SharingMembership | null;
+		readonly live: boolean;
+	};
+	/**
+	 * One invitation's lifecycle state. `"pending"` is the adapter's revocable row: neither
+	 * consumed nor revoked (its expiry does not change revocability, as at write time).
+	 */
+	readonly invitation?: {
+		readonly status: "missing" | "pending" | "consumed" | "revoked";
+	};
+	/**
+	 * When the input carried `proposedExpiresAt`: whether a row written with that expiry
+	 * would be live under the adapter's own write-time expiry semantics at this read point,
+	 * its clock and stored precision included (PostgreSQL compares at microsecond
+	 * precision). Without this adapter judgment a preview must not report the proposed row
+	 * as live or expired from the application clock: under clock skew the two disagree, and
+	 * the adapter's next read — what a fresh execution's subject would actually get — follows
+	 * the adapter. A hook that cannot judge it omits the field entirely and the preview
+	 * answers `PREVIEW_UNAVAILABLE` for that command — deferred until after every refusal
+	 * and conflict the preview can establish without the judgment, so an older hook keeps
+	 * the same gate, transition, eligibility and conflict answers as a current one. A
+	 * hook that supplies the field with any non-boolean value — its own `undefined`
+	 * included — has answered malformedly: that is not an omission and is
+	 * `PREVIEW_UNAVAILABLE` immediately, never deferred.
+	 */
+	readonly proposedExpiryLive?: boolean;
+}
+
 export interface SharingAdapter {
 	/**
 	 * Read one strict `listAccess()`/`listAccessible()` page at one coherent point: open one
@@ -639,6 +703,20 @@ export interface SharingAdapter {
 		readonly tenantId: string;
 		readonly roles: readonly string[];
 	}): Promise<readonly RoleUsageCount[]>;
+	/**
+	 * Read-only evidence for `previewCommand`: the exact target's stored membership row (expired
+	 * rows included, distinguished from a missing row) and/or one invitation's lifecycle state,
+	 * read at one coherent point in the tenant and bound to the resource version, sharing
+	 * revision and incarnation the caller was authorized on. Must write nothing and never serve
+	 * a tenant whose authoritative route is not this flat read: an enrolled tenant is refused,
+	 * as `lookupMutationIdempotency` refuses it, and a governed command answers `undefined`.
+	 * `null` means the resource was observed to be absent. `undefined` means the facts cannot be established. Optional so structural third-party
+	 * adapters still compile: without it, previews follow the legacy matrix and some answer
+	 * `PREVIEW_UNAVAILABLE`. The memory, SQLite and PostgreSQL adapters implement it.
+	 */
+	readCommandPreviewFacts?(
+		input: SharingCommandPreviewFactsInput,
+	): Promise<SharingCommandPreviewFacts | null | undefined>;
 	applyMutation(input: ApplyMutationRequest): Promise<ApplyMutationResult>;
 	listCandidates(input: {
 		readonly tenantId: string;
@@ -1176,7 +1254,12 @@ export interface TenantSharing<TResources extends SharingResourceConfigurations>
 	 * Read-only dry run of one sharing command (`idempotencyKey` optional): the same gates
 	 * `execute` runs, in the same order and with the same refusal codes, then the target's decision
 	 * on every configured action before and after the change. Nothing is written, prepared or
-	 * recorded. Present on `createSharing()` and `createVersionedSharing()` tenants.
+	 * recorded, and no invitation token or ID is allocated. `acceptInvitation` is the one command
+	 * preview does not support: it answers `INVALID_COMMAND`. When the stored-state evidence a
+	 * truthful preview needs cannot be established (a legacy adapter without
+	 * `readCommandPreviewFacts`, or an enrolled or governed route with no authoritative read),
+	 * the answer is `{ ok: false, code: "PREVIEW_UNAVAILABLE" }` instead of a guess. Present on
+	 * `createSharing()` and `createVersionedSharing()` tenants.
 	 */
 	previewCommand?(
 		command: SharingCommandPreviewInput,

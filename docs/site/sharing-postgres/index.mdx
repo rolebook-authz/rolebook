@@ -178,6 +178,13 @@ Then pass `projectAdapter` as the `adapter` of the `project` type in [`defineSha
 See [fences](/docs/sharing-postgres/fences) for what each fence locks, mapped workspace roles, teams, and
 the policy fence.
 
+If the application issues email invitations, also pass `requireCapabilities: ["emailInvitations"]` where
+the sharing instance is created (on `createSharing()`/`createVersionedSharing()`, or the sharing stack):
+startup then refuses to run until every resource adapter has a `lockInvitationRecipient`, instead of the
+first acceptance failing. An adapter without the fence still issues email invitations exactly as before,
+but logs that diagnosis once when the first one is issued, because without the verified-email callback
+no acceptance can ever recheck the recipient.
+
 | Option | Meaning |
 | --- | --- |
 | `executor` | The executor above. |

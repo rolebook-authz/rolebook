@@ -172,6 +172,111 @@ pub struct AccessDescription {
     pub members: Vec<Member>,
     pub invitations: Option<Vec<PendingInvitation>>,
 }
+
+/// Deserialize the wire's true-only flag: absent reads as `None` (via `default`), a present
+/// value must be the literal `true` — `false` and `null` are not valid wire values, matching
+/// the closed response schema (`const: true`) even for direct serde use of these types.
+fn de_true_only<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    if bool::deserialize(deserializer)? {
+        Ok(Some(true))
+    } else {
+        Err(<D::Error as serde::de::Error>::custom(
+            "roleUnavailable is present only as true",
+        ))
+    }
+}
+
+/// Serialize the wire's true-only flag: `Some(true)` writes `true`; `None` is skipped by
+/// `skip_serializing_if` before this runs. A constructed `Some(false)` has no valid wire
+/// form, so serialization fails rather than masking the invalid value as `false` or absent.
+fn ser_true_only<S>(value: &Option<bool>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match value {
+        Some(true) => serializer.serialize_bool(true),
+        Some(false) => Err(<S::Error as serde::ser::Error>::custom(
+            "roleUnavailable is present only as true",
+        )),
+        None => serializer.serialize_none(),
+    }
+}
+
+/// One direct member of `describe_access_details`; `role_unavailable` is set only as `Some(true)`.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetailedMember {
+    pub subject: ResourceRef,
+    pub role: String,
+    #[serde(
+        default,
+        deserialize_with = "de_true_only",
+        serialize_with = "ser_true_only",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub role_unavailable: Option<bool>,
+    pub created_at: Timestamp,
+    pub created_by: ResourceRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Timestamp>,
+}
+/// One pending invitation of `describe_access_details`.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetailedPendingInvitation {
+    pub id: String,
+    pub recipient: Recipient,
+    pub role: String,
+    #[serde(
+        default,
+        deserialize_with = "de_true_only",
+        serialize_with = "ser_true_only",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub role_unavailable: Option<bool>,
+    pub expires_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membership_expires_at: Option<Timestamp>,
+    pub created_at: Timestamp,
+    pub created_by: ResourceRef,
+}
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetailedAccessDescription {
+    pub resource: ResourceRef,
+    pub sharing_revision: String,
+    pub owner: Ownership,
+    pub members: Vec<DetailedMember>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invitations: Option<Vec<DetailedPendingInvitation>>,
+}
+/// One live ancestor membership that applies to the resource.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InheritedMember {
+    pub from: ResourceRef,
+    pub depth: u32,
+    pub subject: ResourceRef,
+    pub role: String,
+    #[serde(
+        default,
+        deserialize_with = "de_true_only",
+        serialize_with = "ser_true_only",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub role_unavailable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Timestamp>,
+}
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessDetails {
+    pub direct: DetailedAccessDescription,
+    pub inherited: Vec<InheritedMember>,
+}
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AccessibleResource {
     pub resource: ResourceRef,
@@ -254,6 +359,11 @@ pub enum PermissionsResult {
 #[derive(Debug)]
 pub enum AccessResult {
     Described(Box<AccessDescription>),
+    Denied,
+}
+#[derive(Debug)]
+pub enum AccessDetailsResult {
+    Described(Box<AccessDetails>),
     Denied,
 }
 #[derive(Debug)]

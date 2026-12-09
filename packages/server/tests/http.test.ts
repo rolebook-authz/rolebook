@@ -533,6 +533,97 @@ test("sharing.inheritance/1: an inherited describeAccess answer is the unchanged
 	);
 });
 
+test("sharing.describeAccessDetails carries direct roleUnavailable flags and inherited rows; the older operations omit the direct flags", async () => {
+	const fixture = createFixture();
+	const wrapped = {
+		...fixture.sharing,
+		forTenant(context: Parameters<typeof fixture.sharing.forTenant>[0]) {
+			const tenant = fixture.sharing.forTenant(context);
+			return {
+				...tenant,
+				describeAccess: async (input: Parameters<typeof tenant.describeAccess>[0]) => {
+					const result = await tenant.describeAccess(input);
+					if (!result.ok) return result;
+					const member = result.access.members[0];
+					if (!member) throw new Error("fixture describe must include a member");
+					return {
+						...result,
+						access: {
+							...result.access,
+							members: [{ ...member, role: "legacy", roleUnavailable: true as const }],
+							invitations: [
+								{
+									id: "inv_1",
+									recipient: { type: "email", email: "invitee@example.test" } as const,
+									role: "legacy",
+									roleUnavailable: true as const,
+									expiresAt: new Date("2025-02-01T00:00:00.000Z"),
+									createdAt: member.createdAt,
+									createdBy: member.createdBy,
+								},
+							],
+							inherited: [
+								{
+									from: { type: "folder", id: "folder_1" },
+									depth: 1,
+									subject: member.subject,
+									role: "viewer",
+								},
+							],
+						},
+					};
+				},
+			} as typeof tenant;
+		},
+	} as typeof fixture.sharing;
+	const handler = handlerFor(fixture, { sharing: wrapped });
+	const details = await post(handler, "owner", "sharing.describeAccessDetails", {
+		resource: project,
+	});
+	expect(details.status).toBe(200);
+	const detailsBody = (await jsonBody(details)) as {
+		access: {
+			direct: {
+				members: Record<string, unknown>[];
+				invitations: Record<string, unknown>[];
+			};
+			inherited: Record<string, unknown>[];
+		};
+	};
+	expect(detailsBody.access.direct.members[0]).toMatchObject({ roleUnavailable: true });
+	expect(detailsBody.access.direct.invitations[0]).toMatchObject({ roleUnavailable: true });
+	expect(detailsBody.access.inherited).toHaveLength(1);
+	const inherited = await post(handler, "owner", "sharing.describeInheritedAccess", {
+		resource: project,
+	});
+	expect(inherited.status).toBe(200);
+	const inheritedBody = (await jsonBody(inherited)) as typeof detailsBody;
+	expect(inheritedBody.access.direct.members[0]).not.toHaveProperty("roleUnavailable");
+	expect(inheritedBody.access.direct.invitations[0]).not.toHaveProperty("roleUnavailable");
+	expect(inheritedBody.access.inherited).toHaveLength(1);
+	// A flat fixture answers details with an empty inherited list, and a stranger is denied.
+	const flatDetails = await post(
+		handlerFor(createFixture()),
+		"owner",
+		"sharing.describeAccessDetails",
+		{ resource: project },
+	);
+	expect(flatDetails.status).toBe(200);
+	expect(await jsonBody(flatDetails)).toMatchObject({
+		ok: true,
+		code: "DESCRIBED",
+		access: { direct: { resource: project }, inherited: [] },
+	});
+	const denied = await post(
+		handlerFor(createFixture()),
+		"invitee",
+		"sharing.describeAccessDetails",
+		{ resource: project },
+	);
+	expect(denied.status).toBe(200);
+	expect(await jsonBody(denied)).toEqual({ ok: false, code: "NOT_FOUND_OR_DENIED" });
+});
+
 test("C0-1: execute through the REAL sharing path — a thrown adapter HierarchyUnavailableError is 503 with its exact reason, never a 200 result; an adapter-RETURNED hierarchy_unavailable stays a 200 domain result", async () => {
 	const grant = {
 		command: {

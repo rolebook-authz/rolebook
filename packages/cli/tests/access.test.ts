@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { listLines } from "../src/commands/access.js";
 import {
 	confirmed,
 	env,
@@ -8,6 +9,83 @@ import {
 	run,
 	testServer,
 } from "./harness.js";
+
+describe("access list empty pages", () => {
+	const entry = { resource: { type: "project", id: "project_9" } };
+
+	test("an empty first page with a continuation is not the global none", () => {
+		expect(
+			listLines(
+				{ resources: [], nextCursor: "cursor-1", exhausted: false },
+				"project",
+				"read",
+				true,
+			),
+		).toEqual(["No matches on this page.", "More: --cursor='cursor-1'"]);
+		// The continuation it names can still hold a later match.
+		expect(listLines({ resources: [entry], exhausted: true }, "project", "read", false)).toEqual([
+			"project:project_9",
+		]);
+	});
+
+	test("access list follows a continuation and scopes empty output to the requested page", async () => {
+		const args = ["access", "list", "--type", "project", "--action", "read"];
+		const fetch = async (_url: string, init: RequestInit) => {
+			const { cursor } = JSON.parse(String(init.body));
+			if (cursor === "later") return Response.json({ resources: [entry], exhausted: true });
+			if (cursor === "end") return Response.json({ resources: [], exhausted: true });
+			return Response.json({ resources: [], nextCursor: "later", exhausted: false });
+		};
+		const first = await run(args, { env: env(), fetch });
+		expect(first.code).toBe(0);
+		expect(first.stdout.trim()).toBe("No matches on this page.\nMore: --cursor='later'");
+		const later = await run([...args, "--cursor", "later"], { env: env(), fetch });
+		expect(later.stdout.trim()).toBe("project:project_9");
+		const last = await run([...args, "--cursor", "end"], { env: env(), fetch });
+		expect(last.stdout.trim()).toBe("No matches on this page.");
+		expect(last.code).toBe(0);
+		expect(later.code).toBe(0);
+		for (const [flags, page] of [
+			[[], { resources: [], nextCursor: "later", exhausted: false }],
+			[["--cursor", "end"], { resources: [], exhausted: true }],
+		] as const) {
+			const json = await run([...args, ...flags, "--json"], { env: env(), fetch });
+			expect(json.code).toBe(0);
+			expect(JSON.parse(json.stdout)).toEqual(page);
+		}
+	});
+
+	test("an exhausted empty first page keeps the global message", () => {
+		expect(listLines({ resources: [], exhausted: true }, "project", "read", true)).toEqual([
+			"No project the configured identity can read.",
+		]);
+	});
+
+	test("an empty final page requested with a cursor is page-local", () => {
+		expect(listLines({ resources: [], exhausted: true }, "project", "read", false)).toEqual([
+			"No matches on this page.",
+		]);
+		expect(
+			listLines(
+				{ resources: [], nextCursor: "cursor-2", exhausted: false },
+				"project",
+				"read",
+				false,
+			),
+		).toEqual(["No matches on this page.", "More: --cursor='cursor-2'"]);
+	});
+
+	test("nonempty output is unchanged", () => {
+		expect(
+			listLines(
+				{ resources: [entry], nextCursor: "cursor-3", exhausted: false },
+				"project",
+				"read",
+				true,
+			),
+		).toEqual(["project:project_9", "More: --cursor='cursor-3'"]);
+	});
+});
 
 describe("access reads", () => {
 	test("check answers allowed and denied with exit 0 and 1", async () => {

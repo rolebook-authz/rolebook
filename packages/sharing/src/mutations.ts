@@ -391,6 +391,7 @@ export function createMutationPreparation(options: MutationPreparationOptions) {
 		command: CommandOf<"issueInvitation">,
 		principal: TenantPrincipal,
 		now: Date,
+		preview = false,
 	): PreparationResult {
 		const recipient = command.recipient;
 		if (recipient.type === "subject" && sameRef(recipient.subject, principal.subject)) {
@@ -409,6 +410,24 @@ export function createMutationPreparation(options: MutationPreparationOptions) {
 		const membershipExpiresAt = command.membershipExpiresAt;
 		if (membershipExpiresAt !== undefined && !(membershipExpiresAt > expiresAt)) {
 			return invalidMutation("MEMBERSHIP_EXPIRY_INVALID");
+		}
+		if (preview) {
+			// A preview validates exactly as above and stops: it must not allocate or publish an
+			// invitation token or ID, so neither generator is called. The placeholder mutation is
+			// discarded by the preview gate and never reaches an adapter.
+			const placeholder: SharingInvitation = Object.freeze({
+				id: "preview-invitation",
+				recipient,
+				role: command.role,
+				tokenDigest: "preview",
+				expiresAt: new Date(expiresAt),
+				createdAt: now,
+				createdBy: principal.subject,
+				...(membershipExpiresAt === undefined
+					? {}
+					: { membershipExpiresAt: new Date(membershipExpiresAt) }),
+			});
+			return { ok: true, now, mutation: { kind: "issueInvitation", invitation: placeholder } };
 		}
 		const token = options.invitationTokens.issue();
 		const id = options.ids.next();
@@ -442,6 +461,8 @@ export function createMutationPreparation(options: MutationPreparationOptions) {
 		/** An enrolled writer's transaction-bound ports; the ordinary I/O otherwise. */
 		bound: PreparationPorts | undefined,
 		checkRevision: RevisionCheck,
+		/** Preview only: validate an `issueInvitation` without allocating its token or ID. */
+		preview = false,
 	): Promise<PreparationResult | SharingMutationResult> {
 		const ports = bound ?? generic;
 		switch (command.kind) {
@@ -461,7 +482,7 @@ export function createMutationPreparation(options: MutationPreparationOptions) {
 			case "transferOwnership":
 				return targetMutations.transferOwnership(command, context, now, ports);
 			case "issueInvitation":
-				return issueInvitation(command, principal, now);
+				return issueInvitation(command, principal, now, preview);
 			case "revokeMember":
 			case "revokeInvitation":
 				return prepareDirectMutation(command, principal, now);
@@ -543,7 +564,9 @@ export function mutationAuditEvent(
 		resourceType: command.resource.type,
 		resourceId: command.resource.id,
 		actor: principal.subject,
-		occurredAt: prepared.now,
+		// Detached from `prepared.now`: mutating that `Date` (or a mutation
+		// timestamp aliasing it) cannot move the audit instant.
+		occurredAt: new Date(prepared.now.getTime()),
 		idempotencyKey: command.idempotencyKey,
 		...details,
 		...(lineageDirect === undefined ? {} : { lineageDirect }),

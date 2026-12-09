@@ -48,6 +48,8 @@ test("every operation's response through the plugin equals createSharingHandler'
 		["sharing.authorize", { resource: PROJECT }],
 		["sharing.permissions", { resource: PROJECT }],
 		["sharing.describeAccess", { resource: PROJECT }],
+		["sharing.describeAccessDetails", { resource: PROJECT }],
+		["sharing.describeInheritedAccess", { resource: PROJECT }],
 		["sharing.listAccessible", { type: "project", action: "read", limit: 10 }],
 		["sharing.listAccessible", { type: "project", action: "read", limit: 10, cursor: "forged" }],
 		["sharing.auditHistory", { resource: PROJECT, limit: 5 }],

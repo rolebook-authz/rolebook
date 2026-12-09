@@ -8,8 +8,9 @@ operation names, which body keys each copies, the request decoder, the result se
 and revive helpers, the JSON schemas, and an OpenAPI 3.1 document. You rarely import it directly; use
 [`@rolebook/server`](/docs/http-api/server) and [`@rolebook/client`](/docs/http-api/client).
 
-The OpenAPI document ships as `@rolebook/http/openapi.json` (title "Rolebook Sharing API", paths
-`/v1/sharing.authorize` through `/v1/sharing.explain`) and is also produced by `openApiDocument()`.
+The OpenAPI document ships as `@rolebook/http/openapi.json` (title "Rolebook Sharing API", one
+`/v1/{operation}` path per operation in [`SHARING_OPERATIONS`](#sharing_operations)) and is also
+produced by `openApiDocument()`.
 
 `import { ... } from "@rolebook/http"`. Signatures are checked against the built declarations.
 
@@ -34,13 +35,19 @@ const SHARING_OPERATIONS: readonly [
   "sharing.delegated.narrow",
   "sharing.delegated.revoke",
   "sharing.delegated.listGrants",
-  "sharing.delegated.resolveOutcome"
+  "sharing.delegated.resolveOutcome",
+  "sharing.describeAccessDetails"
 ];
 ```
 
-The nine operation names, in order. `sharing.explain` is the privileged inspection; see
-[Inspection](#inspection). `sharing.executeIfUnchanged` was appended later, so every earlier
+The 17 operation names, in order: ten direct operations and seven `sharing.delegated.*` operations.
+`sharing.explain` is the privileged inspection; see [Inspection](#inspection).
+`sharing.executeIfUnchanged` and `sharing.describeAccessDetails` were appended later, so every earlier
 operation keeps its position; see [Conditional commands](#conditional-commands).
+`sharing.describeAccessDetails` takes the same resource-only body as
+`sharing.describeInheritedAccess` and answers with the direct description and inherited rows in one
+result; see [`WireAccessDescriptionDetailsResult`](#wireaccessdescriptiondetailsresult). A server that
+predates it answers 404 `UNKNOWN_OPERATION`.
 
 ### `SharingOperation`
 
@@ -222,7 +229,8 @@ print here. Its keys: `Ref`, `DateTime`, `IdempotencyKey`, `InvitationRecipient`
 (`GrantRoleCommand` through `RevokeInvitationCommand`) and `Command`, the request schemas
 (`AuthorizeRequest`, `ResourceRequest`, `ListAccessibleRequest`, `AuditHistoryRequest`, `ExecuteRequest`), and
 the result schemas (`Denied`, `AuthorizeResult`, `PermissionsResult`, `Ownership`, `AccessMember`,
-`PendingInvitation`, `DescribeAccessResult`, `ListAccessibleResult`, `AuditEvent`, `AuditHistoryResult`,
+`PendingInvitation`, `DetailedAccessMember`, `DetailedPendingInvitation`, `DescribeAccessResult`,
+`DescribeAccessDetailsResult`, `ListAccessibleResult`, `AuditEvent`, `AuditHistoryResult`,
 `ExecuteResult`, `Error`), and the [inspection](#inspection) schemas (`ExplainRequest`, `ExplainResult`,
 `InspectionEnvelope`, `InspectionDecision`, `InspectionTraceEntry`, `InspectionRuleCondition`,
 `InspectionConditionResult`, `InspectionConditionNode`, and the fixed failure bodies
@@ -251,6 +259,7 @@ const REQUEST_SCHEMA_NAMES: Readonly<{
   readonly "sharing.permissions": "ResourceRequest";
   readonly "sharing.describeInheritedAccess": "ResourceRequest";
   readonly "sharing.describeAccess": "ResourceRequest";
+  readonly "sharing.describeAccessDetails": "ResourceRequest";
   readonly "sharing.listAccessible": "ListAccessibleRequest";
   readonly "sharing.auditHistory": "AuditHistoryRequest";
   readonly "sharing.execute": "ExecuteRequest";
@@ -276,6 +285,7 @@ const RESULT_SCHEMA_NAMES: Readonly<{
   readonly "sharing.permissions": "PermissionsResult";
   readonly "sharing.describeInheritedAccess": "DescribeInheritedAccessResult";
   readonly "sharing.describeAccess": "DescribeAccessResult";
+  readonly "sharing.describeAccessDetails": "DescribeAccessDetailsResult";
   readonly "sharing.listAccessible": "ListAccessibleResult";
   readonly "sharing.auditHistory": "AuditHistoryResult";
   readonly "sharing.execute": "ExecuteResult";
@@ -544,6 +554,83 @@ interface WirePendingInvitation<TRole extends string = string> {
   readonly createdBy: WireRef;
 }
 ```
+
+### `WireAccessDescriptionDetailsResult`
+
+```ts api="@rolebook/http"
+type WireAccessDescriptionDetailsResult<TRole extends string = string, TType extends string = string> = {
+  readonly ok: true;
+  readonly code: "DESCRIBED";
+  readonly access: {
+    readonly direct: WireDetailedAccessDescription<TRole, TType>;
+    readonly inherited: readonly WireInheritedAccessMember[];
+  };
+} | {
+  readonly ok: false;
+  readonly code: "NOT_FOUND_OR_DENIED";
+};
+```
+
+`sharing.describeAccessDetails`' result: the direct description and the inherited rows in one answer,
+under the same authorization as `sharing.describeInheritedAccess`. Flat resources answer
+`inherited: []`. Anything the actor may not see answers `NOT_FOUND_OR_DENIED`.
+
+### `WireDetailedAccessDescription`
+
+```ts api="@rolebook/http"
+interface WireDetailedAccessDescription<TRole extends string = string, TType extends string = string> {
+  readonly resource: ResourceKey<TType>;
+  readonly sharingRevision: string;
+  readonly owner: WireOwnership;
+  readonly members: readonly WireDetailedAccessMember<TRole>[];
+  readonly invitations?: readonly WireDetailedPendingInvitation<TRole>[];
+}
+```
+
+The direct half: like [`WireAccessDescription`](#wireaccessdescription), except its members and
+invitations may flag a role the current policy no longer offers. `invitations` stays optional, as on
+the older operations.
+
+### `WireDetailedAccessMember`
+
+```ts api="@rolebook/http"
+interface WireDetailedAccessMember<TRole extends string = string> extends WireAccessMember<TRole> {
+  readonly roleUnavailable?: true;
+}
+```
+
+A direct member of the details result. `roleUnavailable` is present only as the literal `true`, when
+the stored role is no longer offered; it is omitted for available roles. The older describe operations
+never carry it on direct rows.
+
+### `WireDetailedPendingInvitation`
+
+```ts api="@rolebook/http"
+interface WireDetailedPendingInvitation<TRole extends string = string> extends WirePendingInvitation<TRole> {
+  readonly roleUnavailable?: true;
+}
+```
+
+A pending invitation of the details result, with the same `roleUnavailable: true` flag for a stored
+role the current policy no longer offers.
+
+### `WireInheritedAccessMember`
+
+```ts api="@rolebook/http"
+interface WireInheritedAccessMember {
+  readonly from: WireRef;
+  readonly depth: number;
+  readonly subject: WireRef;
+  readonly role: string;
+  readonly roleUnavailable?: true;
+  readonly expiresAt?: WireDateTime;
+}
+```
+
+One inherited row: a live ancestor membership that applies to the resource. `from` is the source
+resource and `depth` its distance (1 for the parent). `roleUnavailable: true` marks an ancestor role
+the current policy no longer offers, which grants nothing; otherwise the ancestor role's rules decide
+what the row allows here.
 
 ### `WireAccessiblePage`
 

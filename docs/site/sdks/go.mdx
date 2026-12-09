@@ -60,8 +60,10 @@ if !decision.Allowed {
 // Perform the protected operation.
 ```
 
-`Permissions`, `DescribeAccess`, `ListAccessible`, `AuditHistory`, and `Explain` follow the same
-pattern. Mutations go through `Execute` or the typed helpers (`GrantRole`, `ChangeRole`, `RevokeMember`,
+`Permissions`, `DescribeAccess`, `DescribeAccessDetails`, `ListAccessible`, `AuditHistory`, and
+`Explain` follow the same pattern. `DescribeAccessDetails` returns the direct description and the
+inherited rows in one answer, with `RoleUnavailable` possible on direct members and pending
+invitations. Mutations go through `Execute` or the typed helpers (`GrantRole`, `ChangeRole`, `RevokeMember`,
 `TransferOwnership`, `IssueInvitation`, `AcceptInvitation`, `RevokeInvitation`), each with an
 idempotency key you save once per user intent:
 

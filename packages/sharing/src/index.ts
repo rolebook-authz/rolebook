@@ -138,6 +138,7 @@ export {
 	captureRequestingPrincipals,
 	dedupeRefs,
 	groupPrincipal,
+	missingEmailInvitationFenceMessage,
 	missingFactFenceMessage,
 	sameRef,
 } from "./refs.js";
@@ -279,6 +280,8 @@ export type {
 	SharingInvitation,
 	SharingMembership,
 	RoleUsageCount,
+	SharingCommandPreviewFacts,
+	SharingCommandPreviewFactsInput,
 	SharingCommandPreviewInput,
 	SharingMutationResult,
 	SharingOwnership,

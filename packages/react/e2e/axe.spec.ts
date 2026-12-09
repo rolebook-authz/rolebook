@@ -215,6 +215,52 @@ test("axe: refused change, denied view and an empty tenant", async ({ page }) =>
 	await expectNoViolations(page, "other tenant", FORM_RULES);
 });
 
+test("axe: inherited access table and unavailable role labels", async ({ page }) => {
+	// The demo tenant is flat, so its real handler returns no inherited rows. Augment that
+	// one real response in transport with inherited rows and unavailable flags (the same
+	// closed wire shape a hierarchy tenant's handler returns), so the shipped components
+	// render them in a real browser and axe scans the result.
+	await page.route("**/v1/sharing.describeAccessDetails", async (route) => {
+		const response = await route.fetch();
+		const body = (await response.json()) as {
+			ok?: unknown;
+			access?: {
+				direct?: { members?: Record<string, unknown>[] };
+				inherited?: unknown[];
+			};
+		};
+		if (body.ok === true && body.access?.direct?.members) {
+			const first = body.access.direct.members[0];
+			if (first) first.roleUnavailable = true;
+			body.access.inherited = [
+				{
+					from: { type: "folder", id: "folder_1" },
+					depth: 1,
+					subject: { type: "user", id: "eden" },
+					role: "editor",
+				},
+				{
+					from: { type: "folder", id: "folder_2" },
+					depth: 2,
+					subject: { type: "user", id: "eden" },
+					role: "legacy",
+					roleUnavailable: true,
+				},
+			];
+		}
+		await route.fulfill({ response, json: body });
+	});
+	await openAs(page, "Olivia Owner");
+	const list = section(page, "members");
+	// The inherited table is named by its heading, and unavailable roles are labelled
+	// on the direct member and the inherited row alike.
+	const inheritedTable = list.getByRole("table", { name: "Inherited access" });
+	await expect(inheritedTable).toBeVisible();
+	await expect(inheritedTable).toContainText("folder:folder_1");
+	await expect(list.getByText("(role unavailable)")).toHaveCount(2);
+	await expectNoViolations(page, "inherited access", [...FORM_RULES, "th-has-data-cells"]);
+});
+
 // The gate is only meaningful if it can fail. Two real defects injected into the members section
 // must be reported against that section, so a misconfigured scan cannot pass vacuously.
 test("axe: the gate reports violations injected into the kit", async ({ page }) => {

@@ -1,5 +1,9 @@
-import type { ClientAccessMember, ClientPendingInvitation } from "@rolebook/client";
+import type { InheritedAccessMember } from "@rolebook/sharing";
 import { type ReactNode, useEffect, useId, useRef, useState } from "react";
+import type {
+	SharingKitDetailedAccessMember,
+	SharingKitDetailedPendingInvitation,
+} from "../core/client.js";
 import type { SharingMutationOutcome } from "../core/mutations.js";
 import type { SharingResource } from "../core/scope.js";
 import {
@@ -41,7 +45,7 @@ export interface MembersListProps {
 interface PendingRevoke {
 	readonly viewKey: string;
 	readonly resource: SharingResource;
-	readonly member: ClientAccessMember;
+	readonly member: SharingKitDetailedAccessMember;
 }
 
 /** A row whose removal was confirmed here: where focus goes when it disappears. */
@@ -51,7 +55,7 @@ interface RemovedRow {
 	readonly index: number;
 }
 
-const memberKey = (member: ClientAccessMember) =>
+const memberKey = (member: SharingKitDetailedAccessMember) =>
 	`${member.subject.type}\u0000${member.subject.id}`;
 
 /**
@@ -143,7 +147,7 @@ function MembersListView(props: MembersListProps): ReactNode {
 			</>
 		);
 	} else {
-		const { access } = state;
+		const { access, inherited = [] } = state;
 		const ownerName = describeSubject(access.owner.subject);
 		body = (
 			<>
@@ -215,6 +219,7 @@ function MembersListView(props: MembersListProps): ReactNode {
 						}
 					/>
 				) : null}
+				{inherited.length > 0 ? <InheritedAccess inherited={inherited} /> : null}
 			</>
 		);
 	}
@@ -262,7 +267,7 @@ function MembersListView(props: MembersListProps): ReactNode {
 }
 
 function MemberRow(props: {
-	readonly member: ClientAccessMember;
+	readonly member: SharingKitDetailedAccessMember;
 	readonly name: string;
 	readonly roleLabel: string;
 	readonly roles: readonly RoleOption[] | undefined;
@@ -358,6 +363,7 @@ function MemberRow(props: {
 				) : (
 					props.roleLabel
 				)}
+				{member.roleUnavailable === true ? <span> {t("members.roleUnavailable")}</span> : null}
 			</td>
 			<td>
 				{canChangeExpiry ? (
@@ -412,11 +418,11 @@ function MemberRow(props: {
 }
 
 function Invitations(props: {
-	readonly invitations: readonly ClientPendingInvitation[];
+	readonly invitations: readonly SharingKitDetailedPendingInvitation[];
 	readonly roleLabel: (role: string) => string;
 	readonly mode: ControlMode;
 	readonly busy: boolean;
-	readonly onRevoke: (invitation: ClientPendingInvitation, index: number) => void;
+	readonly onRevoke: (invitation: SharingKitDetailedPendingInvitation, index: number) => void;
 }): ReactNode {
 	const { t, describeSubject } = useSharingContext();
 	const headingId = useId();
@@ -436,6 +442,9 @@ function Invitations(props: {
 								role: props.roleLabel(invitation.role),
 								expires: invitation.expiresAt.toLocaleString(),
 							})}
+							{invitation.roleUnavailable === true ? (
+								<span> {t("members.roleUnavailable")}</span>
+							) : null}
 							{props.mode !== "hidden" ? (
 								<ActionButton
 									unavailable={props.mode !== "enabled" || props.busy}
@@ -449,6 +458,60 @@ function Invitations(props: {
 					);
 				})}
 			</ul>
+		</section>
+	);
+}
+
+const inheritedKey = (row: InheritedAccessMember) =>
+	`${row.from.type}\u0000${row.from.id}\u0000${row.subject.type}\u0000${row.subject.id}`;
+
+/**
+ * Access inherited from ancestor resources, read-only here: the ancestor role's rules decide
+ * what it allows on this resource, and only a change on the ancestor can change it. Rows are
+ * keyed by source and subject, so one person's grants from different ancestors stay distinct.
+ */
+function InheritedAccess(props: {
+	readonly inherited: readonly InheritedAccessMember[];
+}): ReactNode {
+	const { t, describeSubject } = useSharingContext();
+	const headingId = useId();
+	return (
+		<section aria-labelledby={headingId}>
+			<h3 id={headingId}>{t("members.inherited")}</h3>
+			<p>{t("members.inheritedNote")}</p>
+			<table aria-labelledby={headingId}>
+				<thead>
+					<tr>
+						<th scope="col">{t("members.column.member")}</th>
+						<th scope="col">{t("members.column.role")}</th>
+						<th scope="col">{t("members.column.source")}</th>
+						<th scope="col">{t("members.column.depth")}</th>
+						<th scope="col">{t("members.column.expires")}</th>
+					</tr>
+				</thead>
+				<tbody>
+					{props.inherited.map((row) => (
+						<tr key={inheritedKey(row)}>
+							<th scope="row">{describeSubject(row.subject)}</th>
+							<td>
+								{row.role}
+								{row.roleUnavailable === true ? <span> {t("members.roleUnavailable")}</span> : null}
+							</td>
+							<td>{`${row.from.type}:${row.from.id}`}</td>
+							<td>{row.depth}</td>
+							<td>
+								{row.expiresAt === undefined ? (
+									t("members.never")
+								) : (
+									<time dateTime={row.expiresAt.toISOString()}>
+										{row.expiresAt.toLocaleString()}
+									</time>
+								)}
+							</td>
+						</tr>
+					))}
+				</tbody>
+			</table>
 		</section>
 	);
 }

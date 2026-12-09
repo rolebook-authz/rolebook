@@ -75,6 +75,7 @@ function serializePermissions(result: unknown): unknown {
 interface MemberLike {
 	readonly subject: RefLike;
 	readonly role: string;
+	readonly roleUnavailable?: true;
 	readonly createdAt: Date;
 	readonly createdBy: RefLike;
 	readonly expiresAt?: Date;
@@ -84,16 +85,26 @@ interface InvitationLike {
 	readonly id: string;
 	readonly recipient: RecipientLike;
 	readonly role: string;
+	readonly roleUnavailable?: true;
 	readonly expiresAt: Date;
 	readonly membershipExpiresAt?: Date;
 	readonly createdAt: Date;
 	readonly createdBy: RefLike;
 }
 
-function serializeMember(member: MemberLike): Record<string, unknown> {
+/**
+ * Serialize one direct member. Only `sharing.describeAccessDetails` carries the literal
+ * `roleUnavailable: true` flag; the two older describe operations omit it even when the
+ * library's description provides it, so their frozen payloads stay byte-identical.
+ */
+function serializeMember(
+	member: MemberLike,
+	includeRoleUnavailable = false,
+): Record<string, unknown> {
 	const serialized: Record<string, unknown> = {
 		subject: refOf(member.subject),
 		role: member.role,
+		...(includeRoleUnavailable && member.roleUnavailable === true ? { roleUnavailable: true } : {}),
 		createdAt: iso(member.createdAt),
 		createdBy: refOf(member.createdBy),
 	};
@@ -105,11 +116,17 @@ function serializeMember(member: MemberLike): Record<string, unknown> {
 	return serialized;
 }
 
-function serializeInvitation(invitation: InvitationLike): Record<string, unknown> {
+function serializeInvitation(
+	invitation: InvitationLike,
+	includeRoleUnavailable = false,
+): Record<string, unknown> {
 	const serialized: Record<string, unknown> = {
 		id: invitation.id,
 		recipient: recipientOf(invitation.recipient),
 		role: invitation.role,
+		...(includeRoleUnavailable && invitation.roleUnavailable === true
+			? { roleUnavailable: true }
+			: {}),
 		expiresAt: iso(invitation.expiresAt),
 	};
 	assignOptional(
@@ -122,7 +139,7 @@ function serializeInvitation(invitation: InvitationLike): Record<string, unknown
 	return serialized;
 }
 
-function serializeDescribe(result: unknown): unknown {
+function serializeDescribe(result: unknown, includeRoleUnavailable = false): unknown {
 	const source = result as {
 		readonly ok: boolean;
 		readonly code: string;
@@ -148,11 +165,11 @@ function serializeDescribe(result: unknown): unknown {
 			createdAt: iso(access.owner.createdAt),
 			createdBy: refOf(access.owner.createdBy),
 		},
-		members: access.members.map((member) => serializeMember(member)),
+		members: access.members.map((member) => serializeMember(member, includeRoleUnavailable)),
 	};
 	if (access.invitations !== undefined) {
 		serialized.invitations = access.invitations.map((invitation) =>
-			serializeInvitation(invitation),
+			serializeInvitation(invitation, includeRoleUnavailable),
 		);
 	}
 	return { ok: true, code: source.code, access: serialized };
@@ -314,6 +331,54 @@ export function copyWireData(value: unknown, depth = 1): unknown {
 	return Object.fromEntries(entries);
 }
 
+/**
+ * The `{ direct, inherited }` description shared by `sharing.describeInheritedAccess` and
+ * `sharing.describeAccessDetails`. Only the details operation's direct rows carry
+ * `roleUnavailable`; inherited rows carry it in both. A flat description has no inherited
+ * section in the library result and serializes as `inherited: []`.
+ */
+function serializeDescribeWithInherited(result: unknown, directRoleUnavailable: boolean): unknown {
+	const description = serializeDescribe(result, directRoleUnavailable) as {
+		ok: boolean;
+		code: string;
+		access?: Record<string, unknown>;
+	};
+	if (!description.ok) return description;
+	const access = (
+		result as {
+			access: {
+				members: readonly unknown[];
+				inherited?: readonly {
+					from: RefLike;
+					depth: number;
+					subject: RefLike;
+					role: string;
+					roleUnavailable?: true;
+					expiresAt?: Date;
+				}[];
+			};
+		}
+	).access;
+	const inherited = access.inherited ?? [];
+	if (inherited.length > MAX_DESCRIBED_INHERITED_ROWS)
+		return { ok: false, code: "NOT_FOUND_OR_DENIED" };
+	return {
+		ok: true,
+		code: description.code,
+		access: {
+			direct: description.access,
+			inherited: inherited.map((row) => ({
+				from: refOf(row.from),
+				depth: row.depth,
+				subject: refOf(row.subject),
+				role: row.role,
+				...(row.roleUnavailable === true ? { roleUnavailable: true } : {}),
+				...(row.expiresAt === undefined ? {} : { expiresAt: iso(row.expiresAt) }),
+			})),
+		},
+	};
+}
+
 export function serializeResult(
 	operation: SharingOperation,
 	result: unknown,
@@ -327,47 +392,10 @@ export function serializeResult(
 			return serializePermissions(result);
 		case "sharing.describeAccess":
 			return serializeDescribe(result);
-		case "sharing.describeInheritedAccess": {
-			const description = serializeDescribe(result) as {
-				ok: boolean;
-				code: string;
-				access?: Record<string, unknown>;
-			};
-			if (!description.ok) return description;
-			const access = (
-				result as {
-					access: {
-						members: readonly unknown[];
-						inherited?: readonly {
-							from: RefLike;
-							depth: number;
-							subject: RefLike;
-							role: string;
-							roleUnavailable?: true;
-							expiresAt?: Date;
-						}[];
-					};
-				}
-			).access;
-			const inherited = access.inherited ?? [];
-			if (inherited.length > MAX_DESCRIBED_INHERITED_ROWS)
-				return { ok: false, code: "NOT_FOUND_OR_DENIED" };
-			return {
-				ok: true,
-				code: description.code,
-				access: {
-					direct: description.access,
-					inherited: inherited.map((row) => ({
-						from: refOf(row.from),
-						depth: row.depth,
-						subject: refOf(row.subject),
-						role: row.role,
-						...(row.roleUnavailable === true ? { roleUnavailable: true } : {}),
-						...(row.expiresAt === undefined ? {} : { expiresAt: iso(row.expiresAt) }),
-					})),
-				},
-			};
-		}
+		case "sharing.describeInheritedAccess":
+			return serializeDescribeWithInherited(result, false);
+		case "sharing.describeAccessDetails":
+			return serializeDescribeWithInherited(result, true);
 		case "sharing.listAccessible":
 			return serializeList(result);
 		case "sharing.auditHistory":

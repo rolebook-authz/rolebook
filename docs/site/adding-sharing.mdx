@@ -150,6 +150,8 @@ export const sharing = createSharing({
   identity,
   invitationTokens: createHmacInvitationTokens(process.env.SHARING_INVITATION_KEY!),
   listingCursorKey: process.env.SHARING_LISTING_CURSOR_KEY!,
+  // Refuse to start until every adapter can recheck a verified email at acceptance (step 3).
+  requireCapabilities: ["emailInvitations"],
 });
 ```
 

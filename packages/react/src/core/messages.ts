@@ -34,6 +34,12 @@ export const DEFAULT_MESSAGES = Object.freeze({
 	"members.invitationTo": "Invitation to {recipient} as {role}, expires {expires}",
 	"members.revokeInvitation": "Revoke invitation to {recipient}",
 	"members.noHint": "Permission could not be confirmed; the server will decide.",
+	"members.roleUnavailable": "(role unavailable)",
+	"members.inherited": "Inherited access",
+	"members.inheritedNote":
+		"These roles come from a parent item. The parent role's rules decide what they allow here, and they can only be changed on the parent item.",
+	"members.column.source": "From",
+	"members.column.depth": "Depth",
 
 	"invite.title": "Invite someone",
 	"invite.search": "Search people",
