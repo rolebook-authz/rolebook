@@ -99,7 +99,11 @@ export interface PgSetupOptions {
 	 */
 	readonly checked?: boolean;
 	/** Build a versioned kit over a policy store in this schema, table prefix `<prefix>_pol`. */
-	readonly policyStore?: { readonly seed?: "activate-if-empty" | "require-active" };
+	readonly policyStore?: {
+		readonly seed?: "activate-if-empty" | "require-active";
+		/** Name this schema as the policy store's explicit schema. */
+		readonly qualified?: boolean;
+	};
 	/** Maximum connections on the test pool. Defaults to 12. */
 	readonly poolMax?: number;
 	/** Optional wrapper around the executor passed to `createBetterAuthSharing`. */
@@ -146,7 +150,13 @@ export async function pgSetup(options: PgSetupOptions = {}) {
 		const policyStore =
 			options.policyStore === undefined
 				? {}
-				: { policyStore: { tablePrefix: `${prefix}_pol`, ...options.policyStore } };
+				: {
+						policyStore: {
+							tablePrefix: `${prefix}_pol`,
+							...(options.policyStore.seed === undefined ? {} : { seed: options.policyStore.seed }),
+							...(options.policyStore.qualified === true ? { schema } : {}),
+						},
+					};
 		if (drizzleArm) {
 			if (options.wrapExecutor !== undefined || options.teams)
 				throw new Error("the Drizzle arm takes no executor wrapper and no teams");

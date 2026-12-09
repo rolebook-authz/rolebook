@@ -47,6 +47,18 @@ export const descriptorsMatch: [
 type LocalExecutor = import("../src/storage-types.js").PostgresSqlExecutor;
 type PgExecutor = import("@rolebook/sharing-postgres").ParameterizedSqlExecutor;
 export const executorAssignable: [PgExecutor] extends [LocalExecutor] ? true : false = true;
+/** The protected writer's outcome recovery satisfies the root's local delegated-writer type. */
+type PgWriter = ReturnType<
+	ReturnType<
+		typeof import("@rolebook/sharing-postgres").createPostgresProtectedWriteAdapter
+	>["forScope"]
+>;
+type LocalWriter = import("../src/factory.js").BetterAuthDelegatedWriter;
+export const delegatedWriterAssignable: [
+	Pick<PgWriter, "resolveOutcome" | "resolveOutcomeForIntent">,
+] extends [LocalWriter]
+	? true
+	: false = true;
 
 /** The common adapter's `initializeResource` input/result equal both backends' own. */
 type LocalInit = import("../src/storage-types.js").RolebookInitializeResourceInput;
