@@ -14,6 +14,14 @@ Make changes on a feature branch created from `origin/main`, sign commits with `
 (DCO), and open a pull request against `main`. Review and required GitHub checks must pass
 before merging. Do not push directly to `main`.
 
+## Public documentation
+
+When a feature or bug fix changes what developers can do, the results or errors they receive,
+or how they configure Rolebook, update the relevant pages under `docs/site/` in the same
+pull request. Describe the observable behavior and update affected examples. Link the
+updated pages in the PR description. If a fix restores behavior already documented
+accurately, link the existing section and explain why it still applies.
+
 ## Cloud Agent
 
 `bun` is Bun 1.4.3 for the repository root and workspaces.

@@ -7,6 +7,10 @@
 - [ ] Does not change evaluation outcomes, fail-closed defaults, SQL migrations, or tenant isolation.
 - [ ] Changes evaluation outcomes, fail-closed defaults, SQL migrations, or tenant isolation (explain the invariant and point to the test that proves it).
 
+## Documentation
+
+<!-- For developer-visible changes, link the affected docs/site/ pages. If a fix restores the documented behavior, link the existing section and explain why it still applies. -->
+
 ## Verification
 
 <!-- List the commands you ran (for example `bun run check`, `bun run typecheck`, `bun run build`, package tests). -->
