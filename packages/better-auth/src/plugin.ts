@@ -13,8 +13,15 @@ import {
 	getAuthoritativeSessionFromCtx,
 	isStateful,
 } from "better-auth/api";
+import type { DrizzleBindingInternals, DrizzleModelMapping } from "./drizzle-binding.js";
 import { RolebookConfigurationError } from "./errors.js";
-import { type AnyBetterAuthSharingKit, isKit, kitClosed, kitLifecycle } from "./factory.js";
+import {
+	type AnyBetterAuthSharingKit,
+	isKit,
+	kitClosed,
+	kitDrizzleBinding,
+	kitLifecycle,
+} from "./factory.js";
 import { MEMBER_REMOVAL_PATHS, removeMemberAccess, removedMember } from "./member-removal.js";
 
 /** The request header a client may send to refuse a request made for another actor. */
@@ -330,9 +337,52 @@ function isAdapter(database: unknown): boolean {
 }
 
 /**
+ * Drizzle kits: the model and field names Better Auth resolved (its `ctx.tables`, with every
+ * `modelName` and `fields` rename and the adapter's `usePlural`) must be exactly the Drizzle schema
+ * keys the binding derived Rolebook's physical tables and columns from.
+ */
+function checkDrizzleModels(
+	drizzle: DrizzleBindingInternals,
+	tables: Readonly<
+		Record<
+			string,
+			| {
+					readonly modelName?: unknown;
+					readonly fields?: Readonly<Record<string, { readonly fieldName?: unknown }>>;
+			  }
+			| undefined
+		>
+	>,
+): void {
+	const check = (model: "user" | "member", mapping: DrizzleModelMapping) => {
+		const table = tables[model];
+		const modelName = typeof table?.modelName === "string" ? table.modelName : model;
+		const key = drizzle.usePlural ? `${modelName}s` : modelName;
+		if (key !== mapping.key)
+			throw new RolebookConfigurationError(
+				"IDENTITY_SCHEMA_MISMATCH",
+				`Better Auth addresses its ${model} model as "${key}" but the Drizzle auth binding mapped "${mapping.key}"; pass the same renames to createDrizzlePostgresAuthBinding({ models })`,
+			);
+		for (const [field, columnKey] of Object.entries(mapping.fieldKeys)) {
+			// Better Auth never renames `id`.
+			const fieldName = field === "id" ? "id" : table?.fields?.[field]?.fieldName;
+			const resolved = typeof fieldName === "string" && fieldName.length > 0 ? fieldName : field;
+			if (resolved !== columnKey)
+				throw new RolebookConfigurationError(
+					"IDENTITY_SCHEMA_MISMATCH",
+					`Better Auth addresses ${model}.${field} as "${resolved}" but the Drizzle auth binding mapped "${columnKey}"; pass the same renames to createDrizzlePostgresAuthBinding({ models })`,
+				);
+		}
+	};
+	check("user", drizzle.user);
+	check("member", drizzle.member);
+}
+
+/**
  * The Better Auth plugin. It accepts only a kit from `createBetterAuthSharing()`. Its `init` runs no
- * DDL and no I/O: it refuses a different database object, adapter-backed (ORM) databases,
- * stateless sessions, a missing organization plugin and model-name collisions. Unless
+ * DDL and no I/O: it refuses a different database object, adapter-backed (ORM) databases other than
+ * the kit's own Drizzle auth binding, stateless sessions, a missing organization plugin, Better Auth
+ * model names that disagree with a Drizzle binding, and model-name collisions. Unless
  * `options.memberRemoval` is `"retain"`, it revokes a removed member's resource memberships after
  * Better Auth's `/organization/remove-member` and `/organization/leave`.
  */
@@ -397,13 +447,31 @@ export function rolebook<TKit extends AnyBetterAuthSharingKit>(
 					"ADAPTER_UNSUPPORTED",
 					"Better Auth must be the full 'better-auth' build with its built-in Kysely database (a pg Pool or bun:sqlite Database); ORM adapters and better-auth/minimal are not supported",
 				);
-			if (isAdapter(database)) throw unsupported();
+			const drizzle = kitDrizzleBinding(kit);
+			if (drizzle === undefined) {
+				if (isAdapter(database)) throw unsupported();
+			} else if (database !== kit.database) {
+				// A Drizzle kit accepts exactly the adapter its binding built: not an adapter the
+				// application built itself, not a wrapper around the binding's, not a raw pool.
+				if (isAdapter(database))
+					throw new RolebookConfigurationError(
+						"ADAPTER_UNSUPPORTED",
+						"betterAuth({ database }) must be the Drizzle auth binding's own database (binding.database); an application-built or wrapped adapter is refused",
+					);
+				throw new RolebookConfigurationError(
+					"DATABASE_MISMATCH",
+					"betterAuth({ database }) must be the Drizzle auth binding's database (binding.database)",
+				);
+			}
 			if (!isStateful({ context: ctx } as never))
 				throw new RolebookConfigurationError(
 					"STATELESS_SESSIONS_UNSUPPORTED",
 					"sessions must be stored server-side so revocation is authoritative",
 				);
-			if ((ctx.adapter as { readonly id?: unknown } | undefined)?.id !== "kysely")
+			if (
+				(ctx.adapter as { readonly id?: unknown } | undefined)?.id !==
+				(drizzle === undefined ? "kysely" : "drizzle")
+			)
 				throw unsupported();
 			if (database !== kit.database)
 				throw new RolebookConfigurationError(
@@ -415,6 +483,7 @@ export function rolebook<TKit extends AnyBetterAuthSharingKit>(
 					"ORGANIZATION_PLUGIN_REQUIRED",
 					"the Better Auth organization plugin supplies the tenant",
 				);
+			if (drizzle !== undefined) checkDrizzleModels(drizzle, ctx.tables as never);
 			for (const [key, table] of Object.entries(
 				ctx.tables as Record<string, { modelName?: unknown }>,
 			)) {

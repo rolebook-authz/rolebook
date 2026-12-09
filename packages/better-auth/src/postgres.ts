@@ -15,13 +15,15 @@ import {
 	type BetterAuthSharingResources,
 	type CreateBetterAuthSharingOptions,
 	createBetterAuthSharing,
+	type DrizzlePostgresStorage,
 	type PostgresStorage,
 } from "./factory.js";
 
 export type CreatePostgresBetterAuthSharingOptions<
 	TResources extends BetterAuthSharingResources = BetterAuthSharingResources,
 > = Omit<CreateBetterAuthSharingOptions<TResources>, "storage" | "descriptors"> & {
-	readonly storage: PostgresStorage;
+	/** A pool and executor, or with Better Auth on Drizzle a pool and `authBinding`. */
+	readonly storage: PostgresStorage | DrizzlePostgresStorage;
 	/** One `@rolebook/sharing-postgres` table descriptor per resource type. */
 	readonly descriptors: { readonly [K in keyof TResources]: PostgresResourceDescriptor };
 };

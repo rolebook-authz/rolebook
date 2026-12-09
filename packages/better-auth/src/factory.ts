@@ -29,6 +29,16 @@ import type {
 	SqliteSharingAdapter,
 } from "@rolebook/sharing-sqlite";
 import type { QueryExecutor } from "./directory.js";
+import {
+	type DrizzleBindingInternals,
+	type DrizzlePostgresAuthBinding,
+	drizzleBindingInternals,
+} from "./drizzle-binding.js";
+import {
+	assertNoTableCollision,
+	proveSameDatabase,
+	verifyIdentitySchema,
+} from "./drizzle-proof.js";
 import { kitClosedError, migrationsPendingError, RolebookConfigurationError } from "./errors.js";
 import { createKitIdentity, type KitPageResolver } from "./identity.js";
 import { type KitTeams, loadKitTeams } from "./optional-teams.js";
@@ -80,6 +90,8 @@ export interface PostgresStorage {
 	readonly pool: object;
 	/** An executor over that same pool, normally `createPgExecutor(pool)`. */
 	readonly executor: PostgresSqlExecutor;
+	/** Only with Drizzle: see `DrizzlePostgresStorage`. */
+	readonly authBinding?: never;
 	/**
 	 * Store published policy versions and tenant-local custom roles in this database, and build a
 	 * versioned Sharing instance whose writes fence the policy generation.
@@ -108,7 +120,24 @@ export interface SqliteStorage {
 	readonly maxConnections?: number;
 }
 
-export type BetterAuthSharingStorage = PostgresStorage | SqliteStorage;
+/**
+ * PostgreSQL storage for a Better Auth on Drizzle. `authBinding` comes from
+ * `createDrizzlePostgresAuthBinding()` (`@rolebook/better-auth/drizzle`) and its `database` is what
+ * `betterAuth({ database })` receives. `pool` is a `pg` pool to the same database: the kit builds its
+ * own executor over it (`createPgExecutor(pool)`), so there is no `executor` option. At construction
+ * and again before any migration DDL the kit proves that the Drizzle handle and `pool` reach the same
+ * database (`DATABASE_MISMATCH`) and that the Drizzle schema, the live catalog and the pool role agree
+ * about Better Auth's user and member tables (`IDENTITY_SCHEMA_MISMATCH`).
+ */
+export interface DrizzlePostgresStorage {
+	readonly dialect: "postgres";
+	readonly pool: object;
+	readonly authBinding: DrizzlePostgresAuthBinding;
+	readonly executor?: never;
+	readonly policyStore?: PostgresStorage["policyStore"];
+}
+
+export type BetterAuthSharingStorage = PostgresStorage | DrizzlePostgresStorage | SqliteStorage;
 
 export interface CreateBetterAuthSharingOptions<
 	TResources extends BetterAuthSharingResources = BetterAuthSharingResources,
@@ -189,7 +218,10 @@ export interface BetterAuthSharingKit<
 	readonly sharing:
 		| ResourceSharing<SharingResourcesOf<TResources>>
 		| VersionedResourceSharing<SharingResourcesOf<TResources>>;
-	/** The pool or database object; `rolebook(kit)` requires Better Auth's `database` to be it. */
+	/**
+	 * The pool or database object, or with Drizzle the binding's adapter; `rolebook(kit)` requires
+	 * Better Auth's `database` to be it.
+	 */
 	readonly database: object;
 	readonly core: SharingCore;
 	readonly migrations: RolebookMigrationPlan;
@@ -223,6 +255,16 @@ export interface BetterAuthSharingKit<
 export type AnyBetterAuthSharingKit = BetterAuthSharingKit<any>;
 
 const KITS = new WeakSet<object>();
+
+/** Internal: the Drizzle binding of each kit built on the Drizzle storage arm. */
+const DRIZZLE_KITS = new WeakMap<object, DrizzleBindingInternals>();
+
+/** Internal (not a package export): the kit's Drizzle binding, if it was built on Drizzle. */
+export function kitDrizzleBinding(
+	kit: AnyBetterAuthSharingKit,
+): DrizzleBindingInternals | undefined {
+	return DRIZZLE_KITS.get(kit);
+}
 
 /** A kit's private lifecycle state. */
 export type KitState = "pending" | "initializing" | "ready" | "closed";
@@ -380,16 +422,38 @@ export async function createBetterAuthSharing<const TResources extends BetterAut
 	const storage = options.storage;
 	if (storage?.dialect !== "postgres" && storage?.dialect !== "sqlite")
 		invalid('storage.dialect must be "postgres" or "sqlite"');
-	const database = storage.dialect === "postgres" ? storage.pool : storage.database;
-	if (typeof database !== "object" || database === null)
+	const bindingValue = (storage as { readonly authBinding?: unknown }).authBinding;
+	const drizzle = bindingValue === undefined ? undefined : drizzleBindingInternals(bindingValue);
+	if (bindingValue !== undefined && drizzle === undefined)
+		throw new RolebookConfigurationError(
+			"ADAPTER_UNSUPPORTED",
+			"storage.authBinding must be a binding createDrizzlePostgresAuthBinding() returned",
+		);
+	if (drizzle !== undefined && storage.dialect !== "postgres")
+		throw new RolebookConfigurationError(
+			"ADAPTER_UNSUPPORTED",
+			'a Drizzle auth binding is PostgreSQL only: storage.dialect must be "postgres"',
+		);
+	const storagePool = storage.dialect === "postgres" ? storage.pool : storage.database;
+	if (typeof storagePool !== "object" || storagePool === null)
 		invalid("storage must name the database object passed to betterAuth({ database })");
-	if (
+	if (drizzle !== undefined) {
+		if ((storage as { readonly executor?: unknown }).executor !== undefined)
+			invalid("with storage.authBinding the kit builds its own executor over storage.pool");
+		if (typeof (storagePool as { readonly connect?: unknown }).connect !== "function")
+			invalid("storage.pool must be a pg pool to the database Better Auth's Drizzle db uses");
+		if (options.betterAuthTables !== undefined)
+			invalid("with storage.authBinding the Better Auth tables come from the Drizzle schema");
+		if (options.teams !== undefined) invalid("teams are not supported with a Drizzle auth binding");
+	} else if (
 		storage.dialect === "postgres" &&
 		(typeof storage.executor?.query !== "function" ||
 			typeof storage.executor.transaction !== "function")
 	)
 		invalid("storage.executor must be a Rolebook SQL executor over the same pool");
-	const tables = resolveTables(options.betterAuthTables);
+	// With Drizzle, Better Auth's `database` is the binding's adapter, not the pool.
+	const database: object = drizzle?.database ?? storagePool;
+	const tables = drizzle?.tables ?? resolveTables(options.betterAuthTables);
 	if (storage.dialect === "sqlite" && tables.schema !== undefined)
 		invalid("betterAuthTables.schema is PostgreSQL only");
 	if (options.teams !== undefined && options.teams.enabled !== true)
@@ -414,7 +478,21 @@ export async function createBetterAuthSharing<const TResources extends BetterAut
 	// SQLite: verify the raw Better Auth connection's file and policy, then open Rolebook's own
 	// worker connections to that file. Nothing here writes or runs DDL.
 	const sqliteFile = storage.dialect === "sqlite" ? await openSqlite(storage) : undefined;
-	const executor = storage.dialect === "postgres" ? storage.executor : sqliteFile?.executor;
+	// Drizzle: the kit's own checked executor over the pool, exactly as `createPgExecutor(pool)`.
+	const postgresStorage: PostgresStorage | undefined =
+		storage.dialect !== "postgres"
+			? undefined
+			: drizzle === undefined
+				? (storage as PostgresStorage)
+				: {
+						dialect: "postgres",
+						pool: storage.pool,
+						executor: (await import("@rolebook/sharing-postgres")).createPgExecutor(
+							storage.pool as never,
+						) as unknown as PostgresSqlExecutor,
+						...(storage.policyStore === undefined ? {} : { policyStore: storage.policyStore }),
+					};
+	const executor = postgresStorage?.executor ?? sqliteFile?.executor;
 	// Teams is an optional peer, loaded and validated here only when enabled (a missing or malformed
 	// peer is a construction error, never a silently team-less kit).
 	const kitTeams: KitTeams | undefined = teams
@@ -493,11 +571,11 @@ export async function createBetterAuthSharing<const TResources extends BetterAut
 		return true;
 	};
 	// 3 and 4. Fences and storage adapters for the dialect, each given the page identity.
-	const built =
-		storage.dialect === "postgres"
+	const constructed =
+		postgresStorage !== undefined
 			? await buildPostgres(
 					options as CreateBetterAuthSharingOptions,
-					storage,
+					postgresStorage,
 					tables,
 					kitTeams,
 					pageIdentity,
@@ -511,6 +589,11 @@ export async function createBetterAuthSharing<const TResources extends BetterAut
 					pageIdentity,
 					guardAbsence,
 				);
+	// Drizzle: prove the shared database and the identity schema now, and again before any DDL.
+	const built: Built =
+		drizzle === undefined
+			? constructed
+			: await guardDrizzle(constructed, drizzle, storagePool, executor as unknown as QueryExecutor);
 	const resources: Record<string, SharingResourceConfiguration> = {};
 	for (const type of resourceTypes) {
 		const configuration = options.definition.resources[type] as BetterAuthSharingResource;
@@ -548,6 +631,7 @@ export async function createBetterAuthSharing<const TResources extends BetterAut
 		// 8. Register.
 		kitRef = kit;
 		KITS.add(kit);
+		if (drizzle !== undefined) DRIZZLE_KITS.set(kit, drizzle);
 		BINDINGS.set(kit, {
 			sharingIdentity: shared.identity,
 			pageIdentity,
@@ -648,6 +732,7 @@ export async function createBetterAuthSharing<const TResources extends BetterAut
 	// 8. Register.
 	kitRef = kit;
 	KITS.add(kit);
+	if (drizzle !== undefined) DRIZZLE_KITS.set(kit, drizzle);
 	BINDINGS.set(kit, {
 		sharingIdentity: shared.identity,
 		pageIdentity,
@@ -686,6 +771,39 @@ interface Built {
 	readonly policyStore?: {
 		readonly store: import("@rolebook/sharing").PolicyStore;
 		readonly options: Record<string, unknown>;
+	};
+}
+
+/**
+ * The Drizzle arm's guarantees around a built PostgreSQL kit: no Rolebook table named like a table
+ * of the Drizzle schema, the same-database proof and the identity-schema checks now, and the proof
+ * and checks again immediately before `migrations.apply()` runs any DDL. Nothing here writes.
+ */
+async function guardDrizzle(
+	built: Built,
+	drizzle: DrizzleBindingInternals,
+	pool: object,
+	executor: QueryExecutor,
+): Promise<Built> {
+	assertNoTableCollision(
+		Object.values(built.schema).map((model) => model.modelName),
+		drizzle,
+	);
+	const prove = async (): Promise<void> => {
+		await proveSameDatabase(pool as never, drizzle);
+		await verifyIdentitySchema((sql, values) => executor.query(sql, values as never), drizzle);
+	};
+	await prove();
+	const apply = built.migrations.apply;
+	return {
+		...built,
+		migrations: Object.freeze({
+			...built.migrations,
+			apply: async (): Promise<void> => {
+				await prove();
+				await apply();
+			},
+		}),
 	};
 }
 
