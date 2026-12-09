@@ -13,7 +13,8 @@
 		"scripts/docs/.snippets",
 		"skills/.snippets",
 		"skills/.release",
-		"packages/better-auth/tests/orm/prisma/generated"
+		"packages/better-auth/tests/orm/prisma/generated",
+		"packages/better-auth/tests/orm/prisma/variants"
 	],
 	"rules": {
 		"eslint/array-callback-return": "error",

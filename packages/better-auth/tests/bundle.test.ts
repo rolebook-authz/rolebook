@@ -85,6 +85,7 @@ describe("V6: browser entries import no server module", () => {
 			"./postgres",
 			"./sqlite",
 			"./drizzle",
+			"./prisma",
 			"./client",
 			"./react",
 		]);
@@ -103,7 +104,7 @@ describe("V6: browser entries import no server module", () => {
 			...sources(join(root, "dist", "react")),
 		])
 			for (const specifier of specifiers(readFileSync(file, "utf8")))
-				expect(/(^|\/)(postgres|sqlite|drizzle)(\.js)?$/.test(specifier)).toBe(false);
+				expect(/(^|\/)(postgres|sqlite|drizzle|prisma)(\.js)?$/.test(specifier)).toBe(false);
 	});
 
 	test("the Drizzle entry is server-only, and drizzle-orm is imported by it alone", () => {
@@ -125,6 +126,38 @@ describe("V6: browser entries import no server module", () => {
 					file: relative(root, file),
 					drizzle: /^drizzle-orm(\/|$)/.test(specifier),
 				}).toEqual({ file: relative(root, file), drizzle: false });
+		}
+	});
+
+	test("the Prisma entry is server-only, and no module imports a Prisma package", () => {
+		const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as {
+			exports: Record<string, Record<string, string>>;
+			peerDependenciesMeta: Record<string, { optional?: boolean }>;
+		};
+		expect(manifest.exports["./prisma"]).toEqual({
+			types: "./dist/prisma.d.ts",
+			import: "./dist/prisma.js",
+		});
+		expect(manifest.peerDependenciesMeta["@prisma/client"]).toEqual({ optional: true });
+		expect(manifest.peerDependenciesMeta["@prisma/adapter-pg"]).toEqual({ optional: true });
+		const imported = specifiers(readFileSync(join(root, "dist", "prisma.js"), "utf8"));
+		expect(imported).toContain("better-auth/adapters/prisma");
+		expect(imported).toContain("./orm-binding.js");
+		// The binding reads the application's client; it never loads @prisma/client or a driver adapter.
+		for (const file of sources(join(root, "dist")))
+			for (const specifier of specifiers(readFileSync(file, "utf8")))
+				expect({
+					file: relative(root, file),
+					prisma: specifier.startsWith("@prisma/"),
+				}).toEqual({ file: relative(root, file), prisma: false });
+		// Only the Prisma entry names Better Auth's Prisma adapter.
+		for (const file of sources(join(root, "dist"))) {
+			if (relative(join(root, "dist"), file) === "prisma.js") continue;
+			for (const specifier of specifiers(readFileSync(file, "utf8")))
+				expect({
+					file: relative(root, file),
+					adapter: specifier === "better-auth/adapters/prisma",
+				}).toEqual({ file: relative(root, file), adapter: false });
 		}
 	});
 

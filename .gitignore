@@ -32,3 +32,4 @@ packages/react/playwright-report/
 
 # Prisma client generated for the packages/better-auth adapter tests
 packages/better-auth/tests/orm/prisma/generated/
+packages/better-auth/tests/orm/prisma/variants/

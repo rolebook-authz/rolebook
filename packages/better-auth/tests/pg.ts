@@ -9,6 +9,11 @@
  * verifies them at construction), Better Auth runs on `createDrizzlePostgresAuthBinding()` over a
  * Drizzle node-postgres database on a second pool to the same schema, and the kit gets
  * `createDrizzleBetterAuthSharing({ storage: { pool, authBinding } })`. The spy then records the kit's pool connections (`spyPool`).
+ *
+ * With `arm: "prisma"` the same world runs on the Prisma storage arm, the same way: Better Auth's
+ * tables first, then Better Auth on `createPrismaPostgresAuthBinding()` over the generated client of
+ * `tests/orm/prisma/schema.prisma` on `@prisma/adapter-pg` (a second pool, the adapter's `schema`
+ * option naming this schema), and the kit from `createPrismaBetterAuthSharing()`.
  */
 import { createHmacInvitationTokens } from "@rolebook/sharing";
 import { createPgExecutor } from "@rolebook/sharing-postgres";
@@ -28,6 +33,11 @@ import {
 	rolebook,
 } from "../src/index.js";
 import {
+	type CreatePrismaBetterAuthSharingOptions,
+	createPrismaBetterAuthSharing,
+	createPrismaPostgresAuthBinding,
+} from "../src/prisma.js";
+import {
 	type BetterAuthOptionsOverride,
 	BASE,
 	createAuth,
@@ -39,6 +49,7 @@ import {
 	SECRET,
 } from "./harness.js";
 import { pgSchema } from "./orm/drizzle-schema.js";
+import { type PrismaClientLike, PrismaPg, prismaClient } from "./prisma.js";
 import { spyExecutor, spyPool } from "./spy.js";
 
 export const POSTGRES_URL = process.env.ROLEBOOK_POSTGRES_TEST_URL || undefined;
@@ -53,7 +64,7 @@ function suffix(): string {
 }
 
 /** The storage arms the shared PostgreSQL suites run on. */
-export const ARMS = ["kysely", "drizzle"] as const;
+export const ARMS = ["kysely", "drizzle", "prisma"] as const;
 export type Arm = (typeof ARMS)[number];
 
 /** Better Auth's own migration (organization plugin included) on `pool`, through Kysely. */
@@ -112,7 +123,9 @@ export async function pgSetup(options: PgSetupOptions = {}) {
 		options: `-c search_path=${schema}`,
 	});
 	const drizzleArm = options.arm === "drizzle";
+	const prismaArm = options.arm === "prisma";
 	let dbPool: pg.Pool | undefined;
+	let prisma: PrismaClientLike | undefined;
 	let spy: Omit<ReturnType<typeof spyPool>, "pool">;
 	let database: unknown = pool;
 	let build: (
@@ -143,6 +156,26 @@ export async function pgSetup(options: PgSetupOptions = {}) {
 			(await createDrizzleBetterAuthSharing({
 				...(common as unknown as Omit<
 					CreateDrizzleBetterAuthSharingOptions<typeof resources>,
+					"storage"
+				>),
+				storage: { pool: recorded.pool, authBinding: binding, ...policyStore },
+			})) as unknown as BetterAuthSharingKit<typeof resources>;
+	} else if (prismaArm) {
+		if (options.wrapExecutor !== undefined || options.teams)
+			throw new Error("the Prisma arm takes no executor wrapper and no teams");
+		// The Prisma arm checks Better Auth's tables at construction: they exist first.
+		await migrateBetterAuth(pool);
+		dbPool = new pg.Pool({ connectionString: POSTGRES_URL, max: 6 });
+		const PrismaClient = await prismaClient();
+		prisma = new PrismaClient({ adapter: new PrismaPg(dbPool, { schema }) });
+		const binding = createPrismaPostgresAuthBinding({ prisma });
+		const recorded = spyPool(pool);
+		spy = recorded;
+		database = binding.database;
+		build = async (common) =>
+			(await createPrismaBetterAuthSharing({
+				...(common as unknown as Omit<
+					CreatePrismaBetterAuthSharingOptions<typeof resources>,
 					"storage"
 				>),
 				storage: { pool: recorded.pool, authBinding: binding, ...policyStore },
@@ -182,8 +215,8 @@ export async function pgSetup(options: PgSetupOptions = {}) {
 		arm: options.arm ?? "kysely",
 		/** Better Auth's migration, the application's table, then (unless skipped) Rolebook's plan. */
 		async migrate(rolebookPlan = true) {
-			// The Drizzle arm's Better Auth tables were created before the kit (see above).
-			if (!drizzleArm) await (await auth.$context).runMigrations();
+			// The ORM arms' Better Auth tables were created before the kit (see above).
+			if (!drizzleArm && !prismaArm) await (await auth.$context).runMigrations();
 			await pool.query(
 				"CREATE TABLE project (workspace_id text NOT NULL, id text NOT NULL, version text NOT NULL, PRIMARY KEY (workspace_id, id))",
 			);
@@ -201,6 +234,7 @@ ORDER BY 1`,
 			return rows.map((row) => row.item).join("\n");
 		},
 		async teardown() {
+			await prisma?.$disconnect();
 			await pool.end();
 			await dbPool?.end();
 			try {

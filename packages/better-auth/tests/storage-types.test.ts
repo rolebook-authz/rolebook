@@ -1,8 +1,8 @@
 /**
  * Public option types stay source-compatible: code written against the PostgreSQL and SQLite
  * storage arms (narrowing `BetterAuthSharingStorage` by `dialect`, reading `storage.executor`)
- * compiles unchanged. The Drizzle arm has its own options type and factory in
- * `@rolebook/better-auth/drizzle`. `bun run typecheck:tests` is the real assertion here.
+ * compiles unchanged. The Drizzle and Prisma arms have their own options types and factories in
+ * `@rolebook/better-auth/drizzle` and `@rolebook/better-auth/prisma`. `bun run typecheck:tests` is the real assertion here.
  */
 import { expect, test } from "bun:test";
 import type {
@@ -11,6 +11,11 @@ import type {
 } from "../src/drizzle.js";
 import type { BetterAuthSharingStorage, PostgresStorage } from "../src/index.js";
 import type { CreatePostgresBetterAuthSharingOptions } from "../src/postgres.js";
+import type {
+	CreatePrismaBetterAuthSharingOptions,
+	PrismaPostgresAuthBinding,
+	PrismaPostgresStorage,
+} from "../src/prisma.js";
 import type { PostgresSqlExecutor } from "../src/storage-types.js";
 
 type Equal<A, B> =
@@ -43,13 +48,25 @@ const drizzleStorage: Equal<
 	DrizzlePostgresStorage
 > = true;
 
-test("the PostgreSQL and SQLite storage option types are unchanged by the Drizzle arm", () => {
-	expect([storageIsPostgres, executorRequired, drizzleSeparate, drizzleStorage]).toEqual([
-		true,
-		true,
-		true,
-		true,
-	]);
+// The Prisma arm likewise: its own storage type, and its binding is not the Drizzle one.
+const prismaStorage: Equal<CreatePrismaBetterAuthSharingOptions["storage"], PrismaPostgresStorage> =
+	true;
+const prismaBinding: Equal<PrismaPostgresStorage["authBinding"], PrismaPostgresAuthBinding> = true;
+const prismaNotDrizzle: Equal<
+	CreatePrismaBetterAuthSharingOptions,
+	CreateDrizzleBetterAuthSharingOptions
+> = false;
+
+test("the PostgreSQL and SQLite storage option types are unchanged by the Drizzle and Prisma arms", () => {
+	expect([
+		storageIsPostgres,
+		executorRequired,
+		drizzleSeparate,
+		drizzleStorage,
+		prismaStorage,
+		prismaBinding,
+		prismaNotDrizzle,
+	]).toEqual([true, true, true, true, true, true, false]);
 	expect(typeof executorOf).toBe("function");
 	expect(typeof postgresExecutor).toBe("function");
 });
