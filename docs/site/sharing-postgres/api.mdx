@@ -1147,10 +1147,12 @@ interface ResourceSharingMigration {
   readonly name: string;
   readonly sql: string;
   readonly apply?: (executor: Pick<ParameterizedSqlExecutor, "query">) => Promise<void>;
+  readonly relations?: readonly { readonly schema: string; readonly name: string }[];
 }
 ```
 
-One named migration step.
+One named migration step. A step with `apply` (governance) runs that instead of `sql`, and
+`relations` lists every table and index the callback creates by name, schema-qualified.
 
 ### `ResourceSharingRollbackMigration`
 

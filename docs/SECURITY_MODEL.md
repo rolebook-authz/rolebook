@@ -525,22 +525,38 @@ application's `PrismaClient` in the place of `db`: `createPrismaBetterAuthSharin
 binding `createPrismaPostgresAuthBinding()` registered (the same private registry; a Drizzle binding
 is refused, and the Kysely factories refuse both), and runs the same identity, advisory-lock, catalog,
 privilege and collision checks at construction and before DDL, the Prisma side through
-`$queryRawUnsafe` on the client and inside an interactive `$transaction`. Rolebook takes the physical
+`$queryRawUnsafe` on the client and inside interactive `$transaction`s. Rolebook takes the physical
 user and member tables and columns from the client's generated data model (`@@map`, `@map`,
 `@@schema`, else the `PrismaPg` `schema` option, else `public`; Prisma schema-qualifies every table
 and ignores `search_path`). Because that data model is read from the client rather than from the
-queries Prisma compiles, the kit also proves it through the client's own model queries: in a
-read-only repeatable-read Prisma transaction, each model's `findFirst` must lock exactly the table
-Rolebook checked, and up to 25 rows read through the model must equal, field by field, what Rolebook
-reads from the mapped columns. The collision check covers every model's table, every name the
-client's Prisma schema spells out, and every index, key and sequence name Prisma derives from a
-table and its columns. The binding refuses anything that could make Better Auth read something other
-than what Rolebook checks: another provider, a driver adapter other than `@prisma/adapter-pg`, Prisma
-Accelerate (which may answer from a cache and whose database cannot be proven), any `$extends`
-extension (query and result extensions can rewrite reads; read replicas are an extension), an
-interactive-transaction client, a global `omit` of a user or member field, a `userDefinedTypeParser`,
-a field of another Prisma type, and a relation field Better Auth's joins would follow to another
-model. `@prisma/adapter-pg` runs each transaction on its own pool connection and other statements
+queries Prisma compiles, the kit also proves it through the client's own model queries, independently
+of the rows: in a read-only Prisma transaction, each model's `findFirst` must lock exactly the table
+Rolebook checked, and for each field Rolebook reads, the SQL Prisma compiled for a `findFirst`
+selecting it (read from `pg_stat_activity` by the same client) must name exactly the mapped
+schema-qualified table, `id` column and column. The collision check is schema-qualified and covers
+every model's table (`@@ignore` models included), view and enum type, every implicit many-to-many
+table and its indexes, every `map:` name, and every index, key and sequence name Prisma derives from
+a table and its columns (cut to 63 bytes as Prisma does), against every relation Rolebook's
+migrations create by name, governance's included. The binding refuses anything that could make
+Better Auth read something other than what Rolebook checks: another provider, a driver adapter other
+than `@prisma/adapter-pg`, Prisma Accelerate (which may answer from a cache and whose database cannot
+be proven), any `$extends` extension (query and result extensions can rewrite reads; read replicas
+are an extension), an interactive-transaction client, a global `omit` of a user or member field, a
+`userDefinedTypeParser`, and a field of another Prisma type. Better Auth's native joins
+(`advanced.database.joins`) are refused at init on Prisma: its 7.10 data model does not record which
+fields a relation joins on, so the user a session join returns cannot be verified. On every arm a
+session whose `userId` differs from the id of the user returned with it is unauthenticated. Only
+`@prisma/client` `>=7.10.1 <7.11.0` is accepted, and a missing or reshaped private field the binding
+reads is refused rather than read as unset.
+
+The application process is trusted for the objects it passes. The client's version, tag and private
+fields, and the adapter's name, are structural checks that guard against misconfiguration and
+releases of another layout, not against application code that builds a lookalike: a Prisma client is
+a proxy over plain objects with no checkable provenance. The one provenance check is the driver
+adapter: at kit construction it must be an instance of `PrismaPg` from the `@prisma/adapter-pg`
+(`>=7.10.1 <7.11.0`) that `@rolebook/better-auth/prisma` resolves. An application that hands Rolebook
+a forged client or pool can make it read other data than Better Auth; that is outside this model,
+like any other code running in the application process. `@prisma/adapter-pg` runs each transaction on its own pool connection and other statements
 through the pool, so a write outside a transaction cannot join one. These checks are point-in-time
 too: the application must not change `PrismaPg`'s options or regenerate the client against another
 database without rebuilding the kit, and must keep Rolebook's tables out of Prisma Migrate (in their
@@ -587,6 +603,11 @@ Operator obligations and boundaries:
   projection or directory table must stay free of RLS. The protected-write journal, governance and
   delegation tables, the hierarchy bootstrap source, and fresh managed deletes and moves refuse RLS
   in SQL; the others are not checked on every read or write.
+- Better Auth's `user` and `member` tables, the authoritative identity tables Sharing fences on,
+  must stay free of RLS: Rolebook's pool and Better Auth's ORM could otherwise see different rows.
+  The Drizzle and Prisma kits refuse RLS enabled or forced on them at construction and before
+  migration DDL, whichever roles would bypass it (`IDENTITY_SCHEMA_MISMATCH`); on Better Auth's
+  built-in Kysely database both use the same pool and role, and the kit does not check.
 - Supported with a matching tenant: adapter initialization, reads, mutations, lifecycle work in a
   registered transaction (moves only between the same canonical tenant), strict listing pages,
   authorized named queries, managed updates and protected update callbacks.

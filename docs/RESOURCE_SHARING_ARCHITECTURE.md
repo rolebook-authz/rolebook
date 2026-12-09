@@ -733,9 +733,9 @@ transaction runs on Rolebook's own `pg` pool (read once by `createDrizzleBetterA
 `createPrismaBetterAuthSharing()`), never inside a Better Auth transaction, and the kit proves at
 construction and again on that pool before DDL that the pool and the ORM's database handle reach the
 same primary database (identity plus transaction-scoped advisory locks each side sees the other
-hold) and that the pool role can lock the mapped `member` and `user` tables. On Prisma it also proves,
-through the client's own model queries, that Better Auth reads the very tables and values Rolebook
-checked. Keeping both on the same primary, with fixed routing, afterwards is the application's
+hold), that the pool role can lock the mapped `member` and `user` tables, and that neither has
+row-level security. On Prisma it also proves, through the client's own model queries and the SQL
+Prisma compiles for them, that Better Auth reads the very tables and columns Rolebook checked. Keeping both on the same primary, with fixed routing, afterwards is the application's
 responsibility.
 Other Better Auth adapters are refused for sharing. Clerk is normally a remote system and cannot be
 locked by that transaction. A Clerk API check or webhook-fed projection alone is therefore not an
