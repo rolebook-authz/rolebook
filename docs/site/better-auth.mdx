@@ -955,11 +955,176 @@ member row deleted any other way (SQL, organization deletion, an import) runs no
 [`removeMemberAccess`](#removememberaccess) yourself. Pass `rolebook(kit, { memberRemoval: "retain" })`
 to keep the rows instead.
 
+On a kit with [delegated operations](#delegated-operations), the cleanup first revokes every live
+delegation grant in the organization whose represented subject, issuer or delegate is the removed
+user, each as its issuer, with its subtree, audited as `grant.revoked`. It runs in one transaction that
+holds `SHARE` on Better Auth's `member` table, so a re-add waits for it, and it revokes nothing when the
+user is a member again (`refused.MEMBER_ACTIVE`). A later re-add does not bring the grants back. With
+`"retain"` the grants stay; the membership fence still refuses the user's delegated operations while
+they are not a member.
+
+## Delegated operations
+
+The `delegated` option serves [delegated operations](/docs/http-api#delegated-operations) from the
+plugin: `POST /rolebook/v1/sharing.delegated.<operation>` for each operation it lists, and no other.
+It is off by default. Without it, or for an operation it leaves out, the path is not routed (Better
+Auth's `404` with an empty body) and `kit.core` answers `404 UNKNOWN_OPERATION`. Each operation can be
+enabled on its own, `resolveOutcome` included.
+
+```ts
+import { createBetterAuthSharing, rolebook } from "@rolebook/better-auth";
+import { definePolicy, trustedResource } from "@rolebook/core";
+import {
+  createDelegationFactRegistry,
+  createDelegationGrantModel,
+  createHmacInvitationTokens,
+  type RestoreEpochAuthority,
+} from "@rolebook/sharing";
+import { createPgExecutor } from "@rolebook/sharing-postgres";
+import { betterAuth } from "better-auth";
+import { organization } from "better-auth/plugins";
+import pg from "pg";
+
+declare const restoreEpochs: RestoreEpochAuthority; // your restore-epoch authority
+
+const policy = definePolicy({
+  version: "1",
+  resources: {
+    workspace: { actions: ["read"] },
+    project: { parent: "workspace", actions: ["read", "update", "share"] },
+  },
+  roles: {
+    project_owner: { scope: "project", rules: [{ effect: "allow", permission: "project:*" }] },
+    project_editor: {
+      scope: "project",
+      rules: [
+        { effect: "allow", permission: "project:read" },
+        { effect: "allow", permission: "project:update" },
+      ],
+    },
+  },
+});
+
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+
+export const kit = await createBetterAuthSharing({
+  storage: {
+    dialect: "postgres",
+    pool,
+    executor: createPgExecutor(pool),
+    policyStore: { schema: "app" }, // a versioned kit whose policy store names its schema
+  },
+  definition: {
+    policy,
+    resources: {
+      project: {
+        memberRoles: { editor: "project_editor" },
+        ownershipRole: "project_owner",
+        actions: { read: "project:read", update: "project:update", share: "project:share" },
+        management: { members: "project:share", invitations: "project:share", ownership: "project:share" },
+      },
+    },
+  },
+  descriptors: {
+    project: {
+      resourceType: "project",
+      table: ["app", "project"], // schema-qualified
+      tenantColumn: "workspace_id",
+      idColumn: "id",
+      resourceVersionColumn: "version",
+      sharingTablePrefix: "project",
+      resourceFromRow: (row) =>
+        trustedResource({ type: "project", id: String(row.id) }, [
+          { type: "workspace", id: String(row.workspace_id) },
+        ]),
+    },
+  },
+  invitationTokens: createHmacInvitationTokens(process.env.ROLEBOOK_INVITATION_KEY ?? ""),
+  listingCursorKey: process.env.ROLEBOOK_LISTING_CURSOR_KEY ?? "",
+  delegated: {
+    operations: ["check", "issueRoot", "issueChild", "narrow", "revoke", "listGrants", "resolveOutcome"],
+    resourceType: "project",
+    model: createDelegationGrantModel({
+      delegableOperations: [{ profile: "check", permission: "project:read" }],
+    }),
+    registry: createDelegationFactRegistry({ version: "v1", entries: [] }),
+    receivingAudience: "app-api",
+    environmentId: "production",
+    authorityEpoch: "epoch-1",
+    attempts: {
+      key: process.env.ROLEBOOK_ATTEMPT_KEY ?? "",
+      application: "app",
+      authoritySet: "sharing",
+      source: restoreEpochs,
+    },
+    // `workspace` has no descriptor here: read the organization in the operation's transaction.
+    resolveAnchor: async ({ executor, tenantId, resource }) => {
+      if (resource.type !== "workspace" || resource.id !== tenantId) return undefined;
+      const { rows } = await executor.query<{ readonly id: string }>(
+        'SELECT id FROM "organization" WHERE id = $1',
+        [tenantId],
+      );
+      return rows[0] === undefined ? undefined : { incarnationId: rows[0].id };
+    },
+  },
+});
+
+export const auth = betterAuth({
+  database: pool,
+  plugins: [organization(), rolebook(kit)],
+});
+```
+
+Delegated operations are PostgreSQL only for now, on Better Auth's built-in Kysely database with
+`createBetterAuthSharing()`. The factory refuses with `INVALID_OPTIONS`, before any SQL:
+
+- SQLite, `createDrizzleBetterAuthSharing()` and `createPrismaBetterAuthSharing()` ("PostgreSQL-only
+  for now");
+- a kit without `storage.policyStore.schema`, or with teams;
+- an empty `operations`, an unknown or repeated operation name;
+- a `resourceType` that is not one of the kit's resources, or whose descriptor's `table` is not
+  `[schema, table]`;
+- a missing or longer than 128 characters `receivingAudience`, `environmentId`, `authorityEpoch`,
+  `attempts.application` or `attempts.authoritySet`;
+- an `attempts.source` without `admitLease`, a weak `attempts.key`, a model or registry Sharing refuses;
+- no `resolveAnchor` while the policy gives `resourceType` an ancestor type without a descriptor.
+
+`storage.executor` must be the very object `createPgExecutor(pool)` returns: otherwise `apply()` fails
+with `INVALID_OPTIONS`. `receivingAudience`, `environmentId`, `authorityEpoch`, `attempts` and the
+kit's `listingCursorKey` must be the same on every instance and across restarts: grants, listing
+cursors and sealed attempt handles are bound to them. After a restart with the same values, an attempt
+sealed before it resolves as before and a listing cursor still opens. With another `attempts.key` or
+`authorityEpoch`, an earlier attempt resolves as `{ status: "unavailable" }`; with another
+`receivingAudience`, grants issued for the old one are neither honored nor listed.
+
+The actor and the organization come from the authoritative session, as for every other operation;
+request bodies are closed, so a `tenantId`, `actor` or `receivingAudience` field is
+`400 INVALID_REQUEST`. On top of what [the HTTP API](/docs/http-api#delegated-operations) checks, the
+kit fences all seven operations on the actor's Better Auth `member` row in the operation's own
+transaction, before any grant row or journal is read: a user who is not a member of the active
+organization gets `{ code: "REFUSED" }` from `check`, `{ ok: false, code: "REFUSED" }` from
+`issueRoot`, `issueChild`, `narrow`, `revoke` and `listGrants`, and `{ status: "unknown" }` from
+`resolveOutcome`. A removal that commits first wins: the removed user's operation is refused. An
+operation that takes the fence first completes, and the removal waits for it. The fence does not rely on
+the session's `activeOrganizationId`: Better Auth clears it only on the session that called
+`/organization/remove-member` or `/organization/leave`, so a removed user's other sessions keep it.
+
+`kit.delegated` lists the enabled operations. `kit.delegated.forScope({ tenantId, actor })` recovers a
+sealed attempt in process, through the same writer and fence: `resolveOutcome(handle)` and
+`resolveOutcomeForIntent(handle, intent)`. It throws `MIGRATIONS_PENDING` until `apply()` has run.
+
+The migration plan adds the delegation tables (`<sharingTablePrefix>_rolebook_*`: grants, outcomes,
+write idempotency, the delegation audit and decision events) in the resource table's schema, and the
+protected-write journal (`<sharingTablePrefix>_rolebook_protected_*`); readiness checks them all.
+`migrations.rollback()` drops the grant, outcome and idempotency tables; with `dropAudit: true` it also
+drops the audit, the decision events and the journal.
+
 ## Endpoints
 
 The plugin adds `POST /rolebook/v1/sharing.<operation>` for the ten direct Sharing operations
 (`sharing.executeIfUnchanged`, the conditional form of `sharing.execute`, among them) with the
-existing wire format, and `GET /rolebook/scope`. It has no `sharing.delegated.*` endpoint. They are not Better Auth actions, so they add
+existing wire format, `GET /rolebook/scope`, and, with [delegated operations](#delegated-operations),
+`POST /rolebook/v1/sharing.delegated.<operation>` for each enabled one. They are not Better Auth actions, so they add
 nothing to `auth.api` or to path-inferred client methods. For each operation: Rolebook CSRF
 (same-origin, or an exact `trustedOrigins` origin, whatever Better Auth's own origin settings),
 `application/json`, an authoritative session with an active organization (`401 UNAUTHENTICATED`
@@ -1086,8 +1251,70 @@ interface BetterAuthSharingKit<TResources extends BetterAuthSharingResources = B
   readonly ready: () => Promise<boolean>;
   readonly close: () => Promise<void>;
   readonly onInternalError: (error: unknown, request: Request) => void;
+  readonly delegated?: BetterAuthDelegatedKit;
 }
 ```
+
+`delegated` is present only when the kit was built with the `delegated` option.
+
+### `BetterAuthDelegatedOperation`
+
+```ts api="@rolebook/better-auth"
+type BetterAuthDelegatedOperation = "check" | "issueRoot" | "issueChild" | "narrow" | "revoke" | "listGrants" | "resolveOutcome";
+```
+
+### `BetterAuthDelegatedOptions`
+
+```ts api="@rolebook/better-auth"
+interface BetterAuthDelegatedOptions<TResources extends BetterAuthSharingResources = BetterAuthSharingResources> {
+  readonly operations: readonly BetterAuthDelegatedOperation[];
+  readonly resourceType: keyof TResources & string;
+  readonly model: DelegationGrantModel;
+  readonly registry: DelegationFactRegistry;
+  readonly receivingAudience: string;
+  readonly environmentId: string;
+  readonly authorityEpoch: string;
+  readonly attempts: {
+    readonly key: string | Uint8Array | readonly (string | Uint8Array)[];
+    readonly application: string;
+    readonly authoritySet: string;
+    readonly source: RestoreEpochAuthority;
+    readonly now?: () => number;
+  };
+  readonly resolveAnchor?: (input: {
+    readonly executor: PostgresSqlExecutor;
+    readonly tenantId: string;
+    readonly resource: ResourceRef;
+  }) => Promise<{
+    readonly incarnationId: string;
+  } | undefined>;
+}
+```
+
+See [Delegated operations](#delegated-operations). `resolveAnchor` answers the live incarnation of an
+ancestor whose type has no descriptor in the kit, read through `executor`, the operation's own
+transaction; `undefined` answers the operation's `UNAVAILABLE`.
+
+### `BetterAuthDelegatedKit`
+
+```ts api="@rolebook/better-auth"
+interface BetterAuthDelegatedKit {
+  readonly operations: readonly BetterAuthDelegatedOperation[];
+  forScope(scope: TenantContext): BetterAuthDelegatedWriter;
+}
+```
+
+### `BetterAuthDelegatedWriter`
+
+```ts api="@rolebook/better-auth"
+interface BetterAuthDelegatedWriter {
+  resolveOutcome(handle: DelegatedAttemptHandle): Promise<ResolvedOutcome>;
+  resolveOutcomeForIntent(handle: DelegatedAttemptHandle, intent: unknown): Promise<ResolvedOutcome>;
+}
+```
+
+The same statuses as the `resolveOutcome` operation; a scope whose actor is not a member of the
+organization gets `{ status: "unknown" }`.
 
 ### `BetterAuthSharingResource`
 
@@ -1153,6 +1380,7 @@ interface CreateBetterAuthSharingOptions<TResources extends BetterAuthSharingRes
   };
   readonly mapWorkspaceAssignments?: BetterAuthIdentityAdapterOptions["mapWorkspaceAssignments"];
   readonly inspection?: CreateSharingOptions["inspection"];
+  readonly delegated?: BetterAuthDelegatedOptions<TResources>;
   readonly maxBodyBytes?: number;
   readonly onInternalError?: (error: unknown, request: Request) => void;
   readonly sharingOptions?: Pick<CreateSharingOptions, "clock" | "ids" | "mutationRetries" | "mutationBackoffMs" | "mutationWait" | "maxInvitationTtlMs">;
@@ -1370,7 +1598,8 @@ function removeMemberAccess(kit: AnyBetterAuthSharingKit, event: {
 }): Promise<MemberAccessRemoval>;
 ```
 
-Revokes every direct resource membership the user holds in the organization. `rolebook(kit)` calls it
+Revokes every direct resource membership the user holds in the organization, and, on a kit with
+delegated operations, the delegation grants they take part in there. `rolebook(kit)` calls it
 after a removal; call it yourself when a member row is deleted another way, such as a direct SQL delete
 or an administrative import. Malformed or empty IDs reject before any read. It throws on a storage or
 hierarchy failure, after the revocations that already committed, so it is safe to call again.
@@ -1382,6 +1611,7 @@ interface MemberAccessRemoval {
   readonly revoked: number;
   readonly owned: number;
   readonly refused: Readonly<Record<string, number>>;
+  readonly delegationGrantsRevoked?: number;
 }
 ```
 
@@ -1390,6 +1620,9 @@ them unchanged. [Inventory and transfer ownership before removal](/docs/recipes/
 because this count arrives after the member has lost eligibility and can be partial on failure.
 `revoked` counts memberships removed. `refused` counts revocations Sharing refused, by result code,
 for example `NOT_TENANT_MEMBER` when the resource's owner has left the organization too.
+`delegationGrantsRevoked`, present only on a kit with [delegated operations](#delegated-operations),
+counts the live delegation grants revoked, subtrees included; when the user is a member again it
+revokes none and `refused.MEMBER_ACTIVE` counts one more.
 
 ### `RolebookInitializeResourceInput`
 

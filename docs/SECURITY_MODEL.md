@@ -430,9 +430,17 @@ What holds for each delegated operation over HTTP (`createDelegatedDispatch()` o
 
 `listGrants`, `narrow` and `revoke` skip the eligibility check on this path, as the service does in
 process, so a deprovisioned actor can still list, narrow and revoke grants it issued or is represented
-by. A host that bars that must check eligibility before dispatching. That `narrow` and `revoke` do not
-compare the grant's audience with `receivingAudience` is tracked as ROLEBOOK-155; this document
-describes the behaviour as shipped.
+by. A host that bars that must check eligibility before dispatching. `@rolebook/better-auth` does so
+for every operation it serves: with its opt-in `delegated` option (PostgreSQL on Better Auth's built-in
+Kysely database only) it locks the actor's Better Auth `member` row in the operation's own transaction
+before any grant row or journal is read, for all seven operations, so a removed member gets `REFUSED`
+(`unknown` from `resolveOutcome`) from `listGrants`, `narrow` and `revoke` too. A removal that commits
+first wins; an operation that takes the fence first completes and the removal serializes after it. Its
+member-removal cleanup (the default `memberRemoval: "revoke"`) revokes the removed user's grants as
+represented subject, issuer or delegate, so a re-add does not revive them.
+
+That `narrow` and `revoke` do not compare the grant's audience with `receivingAudience` is tracked as
+ROLEBOOK-155; this document describes the behaviour as shipped.
 
 This is unrelated to the Sharing delegation ceiling below, which bounds what a manager may hand out.
 
