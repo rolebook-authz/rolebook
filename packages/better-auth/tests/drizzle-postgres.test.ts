@@ -52,14 +52,6 @@ import { drizzle as drizzlePgProxy } from "drizzle-orm/pg-proxy";
 import pg from "pg";
 import { drizzleBindingInternals, type DrizzleProbeQuery } from "../src/drizzle-binding.js";
 import {
-	compareIdentity,
-	type Identity,
-	migrationRelations,
-	proveSameDatabase,
-	useDrizzleProofTimeout,
-	verifyIdentitySchema,
-} from "../src/drizzle-proof.js";
-import {
 	type CreateDrizzleBetterAuthSharingOptions,
 	type CreateDrizzlePostgresAuthBindingOptions,
 	createDrizzleBetterAuthSharing,
@@ -74,6 +66,14 @@ import {
 	removeMemberAccess,
 	rolebook,
 } from "../src/index.js";
+import {
+	compareIdentity,
+	type Identity,
+	migrationRelations,
+	proveSameDatabase,
+	useDrizzleProofTimeout,
+	verifyIdentitySchema,
+} from "../src/orm-proof.js";
 import {
 	createPostgresBetterAuthSharing,
 	type PostgresBetterAuthSharingKit,

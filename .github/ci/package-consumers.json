@@ -230,6 +230,12 @@
 				"type": "DrizzlePostgresAuthBinding",
 				"peers": ["better-auth", "drizzle-orm"]
 			},
+			"./prisma": {
+				"profile": "server",
+				"value": "createPrismaPostgresAuthBinding",
+				"type": "PrismaPostgresAuthBinding",
+				"peers": ["better-auth"]
+			},
 			"./client": {
 				"profile": "browser",
 				"value": "rolebookClient",

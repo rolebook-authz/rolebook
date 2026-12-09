@@ -29,15 +29,11 @@ import type {
 	SqliteSharingAdapter,
 } from "@rolebook/sharing-sqlite";
 import type { QueryExecutor } from "./directory.js";
-import type { DrizzleBindingInternals } from "./drizzle-binding.js";
-import {
-	assertNoRelationCollision,
-	proveSameDatabase,
-	verifyIdentitySchema,
-} from "./drizzle-proof.js";
 import { kitClosedError, migrationsPendingError, RolebookConfigurationError } from "./errors.js";
 import { createKitIdentity, type KitPageResolver } from "./identity.js";
 import { type KitTeams, loadKitTeams } from "./optional-teams.js";
+import { type OrmBindingInternals, ormBindingInternals } from "./orm-binding.js";
+import { assertNoRelationCollision, proveSameDatabase, verifyIdentitySchema } from "./orm-proof.js";
 import {
 	createMemberPageEligibility,
 	createPostgresTeamPageEligibility,
@@ -196,7 +192,8 @@ export interface BetterAuthSharingKit<
 		| ResourceSharing<SharingResourcesOf<TResources>>
 		| VersionedResourceSharing<SharingResourcesOf<TResources>>;
 	/**
-	 * The pool or database object, or with Drizzle the binding's adapter; `rolebook(kit)` requires
+	 * The pool or database object, or with an ORM binding (Drizzle, Prisma) the binding's adapter;
+	 * `rolebook(kit)` requires
 	 * Better Auth's `database` to be it.
 	 */
 	readonly database: object;
@@ -233,14 +230,12 @@ export type AnyBetterAuthSharingKit = BetterAuthSharingKit<any>;
 
 const KITS = new WeakSet<object>();
 
-/** Internal: the Drizzle binding of each kit built on the Drizzle storage arm. */
-const DRIZZLE_KITS = new WeakMap<object, DrizzleBindingInternals>();
+/** Internal: the ORM binding of each kit built on an ORM storage arm (Drizzle, Prisma). */
+const ORM_KITS = new WeakMap<object, OrmBindingInternals>();
 
-/** Internal (not a package export): the kit's Drizzle binding, if it was built on Drizzle. */
-export function kitDrizzleBinding(
-	kit: AnyBetterAuthSharingKit,
-): DrizzleBindingInternals | undefined {
-	return DRIZZLE_KITS.get(kit);
+/** Internal (not a package export): the kit's ORM binding, if it was built on one. */
+export function kitOrmBinding(kit: AnyBetterAuthSharingKit): OrmBindingInternals | undefined {
+	return ORM_KITS.get(kit);
 }
 
 /** A kit's private lifecycle state. */
@@ -403,31 +398,35 @@ export async function createBetterAuthSharing<const TResources extends BetterAut
 		"authBinding" in options.storage
 	)
 		invalid(
-			"a Drizzle auth binding goes to createDrizzleBetterAuthSharing() from @rolebook/better-auth/drizzle",
+			ormBindingInternals((options.storage as { readonly authBinding?: unknown }).authBinding)
+				?.kind === "prisma"
+				? "a Prisma auth binding goes to createPrismaBetterAuthSharing() from @rolebook/better-auth/prisma"
+				: "a Drizzle auth binding goes to createDrizzleBetterAuthSharing() from @rolebook/better-auth/drizzle",
 		);
 	return buildBetterAuthSharing(options, undefined);
 }
 
-/** The Drizzle arm of a kit: the binding's private state and the pool read once by its factory. */
-export interface DrizzleArm {
-	readonly internals: DrizzleBindingInternals;
+/** The ORM arm of a kit: the binding's private state and the pool read once by its factory. */
+export interface OrmArm {
+	readonly internals: OrmBindingInternals;
 	readonly pool: object;
 }
 
 /**
- * Internal (not a package export): the kit construction behind `createBetterAuthSharing()` and
- * `createDrizzleBetterAuthSharing()`. With `drizzleArm`, `options.storage` is the PostgreSQL
- * storage that factory froze (its captured pool and the executor it built over that pool).
+ * Internal (not a package export): the kit construction behind `createBetterAuthSharing()`,
+ * `createDrizzleBetterAuthSharing()` and `createPrismaBetterAuthSharing()`. With `ormArm`,
+ * `options.storage` is the PostgreSQL storage that factory froze (its captured pool and the
+ * executor it built over that pool).
  */
 export async function buildBetterAuthSharing<const TResources extends BetterAuthSharingResources>(
 	options: CreateBetterAuthSharingOptions<TResources>,
-	drizzleArm: DrizzleArm | undefined,
+	ormArm: OrmArm | undefined,
 ): Promise<BetterAuthSharingKit<TResources>> {
 	if (typeof options !== "object" || options === null) invalid("options are required");
 	const storage = options.storage;
 	if (storage?.dialect !== "postgres" && storage?.dialect !== "sqlite")
 		invalid('storage.dialect must be "postgres" or "sqlite"');
-	const drizzle = drizzleArm?.internals;
+	const orm = ormArm?.internals;
 	const storagePool = storage.dialect === "postgres" ? storage.pool : storage.database;
 	if (typeof storagePool !== "object" || storagePool === null)
 		invalid("storage must name the database object passed to betterAuth({ database })");
@@ -437,9 +436,9 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 			typeof storage.executor.transaction !== "function")
 	)
 		invalid("storage.executor must be a Rolebook SQL executor over the same pool");
-	// With Drizzle, Better Auth's `database` is the binding's adapter, not the pool.
-	const database: object = drizzle?.database ?? storagePool;
-	const tables = drizzle?.tables ?? resolveTables(options.betterAuthTables);
+	// With an ORM binding, Better Auth's `database` is the binding's adapter, not the pool.
+	const database: object = orm?.database ?? storagePool;
+	const tables = orm?.tables ?? resolveTables(options.betterAuthTables);
 	if (storage.dialect === "sqlite" && tables.schema !== undefined)
 		invalid("betterAuthTables.schema is PostgreSQL only");
 	if (options.teams !== undefined && options.teams.enabled !== true)
@@ -563,14 +562,14 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 					pageIdentity,
 					guardAbsence,
 				);
-	// Drizzle: prove the shared database and the identity schema now, and again before any DDL.
+	// ORM binding: prove the shared database and the identity schema now, and again before any DDL.
 	const built: Built =
-		drizzle === undefined
+		orm === undefined
 			? constructed
-			: await guardDrizzle(
+			: await guardOrm(
 					constructed,
-					drizzle,
-					drizzleArm?.pool as object,
+					orm,
+					ormArm?.pool as object,
 					executor as unknown as QueryExecutor,
 				);
 	const resources: Record<string, SharingResourceConfiguration> = {};
@@ -610,7 +609,7 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 		// 8. Register.
 		kitRef = kit;
 		KITS.add(kit);
-		if (drizzle !== undefined) DRIZZLE_KITS.set(kit, drizzle);
+		if (orm !== undefined) ORM_KITS.set(kit, orm);
 		BINDINGS.set(kit, {
 			sharingIdentity: shared.identity,
 			pageIdentity,
@@ -711,7 +710,7 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 	// 8. Register.
 	kitRef = kit;
 	KITS.add(kit);
-	if (drizzle !== undefined) DRIZZLE_KITS.set(kit, drizzle);
+	if (orm !== undefined) ORM_KITS.set(kit, orm);
 	BINDINGS.set(kit, {
 		sharingIdentity: shared.identity,
 		pageIdentity,
@@ -754,21 +753,21 @@ interface Built {
 }
 
 /**
- * The Drizzle arm's guarantees around a built PostgreSQL kit: no relation the Rolebook migrations
- * create is named like a relation of the Drizzle schema, the same-database proof and the
- * identity-schema checks now, and both again immediately before `migrations.apply()` runs any DDL,
- * on the same captured pool and executor the DDL then runs through. Nothing here writes.
+ * An ORM arm's guarantees around a built PostgreSQL kit: no relation the Rolebook migrations create
+ * is named like a relation of the ORM's schema, the same-database proof and the identity-schema
+ * checks now, and both again immediately before `migrations.apply()` runs any DDL, on the same
+ * captured pool and executor the DDL then runs through. Nothing here writes.
  */
-async function guardDrizzle(
+async function guardOrm(
 	built: Built,
-	drizzle: DrizzleBindingInternals,
+	orm: OrmBindingInternals,
 	pool: object,
 	executor: QueryExecutor,
 ): Promise<Built> {
-	assertNoRelationCollision(built.migrations.steps, drizzle);
+	assertNoRelationCollision(built.migrations.steps, orm);
 	const prove = async (): Promise<void> => {
-		await proveSameDatabase(pool as never, drizzle);
-		await verifyIdentitySchema((sql, values) => executor.query(sql, values as never), drizzle);
+		await proveSameDatabase(pool as never, orm);
+		await verifyIdentitySchema((sql, values) => executor.query(sql, values as never), orm);
 	};
 	await prove();
 	const apply = built.migrations.apply;

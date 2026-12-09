@@ -32,18 +32,17 @@ import {
 	type DrizzleProbe,
 	type DrizzleProbeQuery,
 	type DrizzleRelation,
-	drizzleBindingInternals,
 	registerDrizzleBinding,
 } from "./drizzle-binding.js";
 import { RolebookConfigurationError } from "./errors.js";
-import {
-	type BetterAuthSharingResources,
-	buildBetterAuthSharing,
-	type CreateBetterAuthSharingOptions,
-	type PostgresStorage,
+import type {
+	BetterAuthSharingResources,
+	CreateBetterAuthSharingOptions,
+	PostgresStorage,
 } from "./factory.js";
+import { DRIZZLE_LABELS } from "./orm-binding.js";
+import { createOrmBetterAuthSharing } from "./orm-factory.js";
 import type { PostgresBetterAuthSharingKit } from "./postgres.js";
-import type { PostgresSqlExecutor } from "./storage-types.js";
 import { resolveTables } from "./tables.js";
 
 export type { DrizzlePostgresAuthBinding } from "./drizzle-binding.js";
@@ -544,6 +543,8 @@ export function createDrizzlePostgresAuthBinding(
 	registerDrizzleBinding(
 		binding,
 		Object.freeze({
+			kind: "drizzle" as const,
+			labels: DRIZZLE_LABELS,
 			database,
 			probe: probeOf(db as PgDatabase<never, never>),
 			usePlural,
@@ -593,62 +594,5 @@ export async function createDrizzleBetterAuthSharing<
 >(
 	options: CreateDrizzleBetterAuthSharingOptions<TResources>,
 ): Promise<PostgresBetterAuthSharingKit<TResources>> {
-	if (typeof options !== "object" || options === null)
-		refuse("INVALID_OPTIONS", "options are required");
-	// One read of every option: what is validated is what the kit is built from.
-	const given = { ...options };
-	const storage = given.storage as unknown;
-	if (typeof storage !== "object" || storage === null)
-		refuse("INVALID_OPTIONS", "storage is required: { pool, authBinding }");
-	// Each property is read exactly once: what is proven is what the kit uses.
-	const { pool, authBinding, policyStore, executor, dialect } = storage as {
-		readonly pool?: unknown;
-		readonly authBinding?: unknown;
-		readonly policyStore?: PostgresStorage["policyStore"];
-		readonly executor?: unknown;
-		readonly dialect?: unknown;
-	};
-	const drizzle = drizzleBindingInternals(authBinding);
-	if (drizzle === undefined)
-		refuse(
-			"ADAPTER_UNSUPPORTED",
-			"storage.authBinding must be a binding createDrizzlePostgresAuthBinding() returned",
-		);
-	if (dialect !== undefined && dialect !== "postgres")
-		refuse("ADAPTER_UNSUPPORTED", "a Drizzle auth binding is PostgreSQL only");
-	if (executor !== undefined)
-		refuse("INVALID_OPTIONS", "with a Drizzle auth binding the kit builds its own executor");
-	if (
-		typeof pool !== "object" ||
-		pool === null ||
-		typeof (pool as { readonly connect?: unknown }).connect !== "function"
-	)
-		refuse(
-			"INVALID_OPTIONS",
-			"storage.pool must be a pg pool to the database Better Auth's Drizzle db uses",
-		);
-	const loose = given as { readonly betterAuthTables?: unknown; readonly teams?: unknown };
-	if (loose.betterAuthTables !== undefined)
-		refuse(
-			"INVALID_OPTIONS",
-			"with a Drizzle auth binding the Better Auth tables come from the Drizzle schema",
-		);
-	if (loose.teams !== undefined)
-		refuse("INVALID_OPTIONS", "teams are not supported with a Drizzle auth binding");
-	const pgExecutor = (await import("@rolebook/sharing-postgres")).createPgExecutor(
-		pool as never,
-	) as unknown as PostgresSqlExecutor;
-	const kit = await buildBetterAuthSharing(
-		{
-			...(given as unknown as CreateBetterAuthSharingOptions<TResources>),
-			storage: Object.freeze({
-				dialect: "postgres",
-				pool,
-				executor: pgExecutor,
-				...(policyStore === undefined ? {} : { policyStore }),
-			}),
-		},
-		{ internals: drizzle, pool },
-	);
-	return kit as unknown as PostgresBetterAuthSharingKit<TResources>;
+	return createOrmBetterAuthSharing<TResources>(options, DRIZZLE_LABELS);
 }

@@ -1,12 +1,19 @@
 /**
- * Startup proofs for the Drizzle PostgreSQL storage arm. Better Auth writes through the
- * application's Drizzle `db`; Rolebook reads and locks Better Auth's rows through its own executor
+ * Startup proofs for the ORM PostgreSQL storage arms (Drizzle, Prisma). Better Auth writes through
+ * the application's ORM handle; Rolebook reads and locks Better Auth's rows through its own executor
  * over `pool`. Rolebook's fences are sound only when both reach the same live PostgreSQL database
  * and the same user and member tables, so the kit proves that at construction and again right
  * before any migration DDL. Every failure is a `RolebookConfigurationError`; nothing here writes.
+ * Messages name the ORM side by the binding's labels (`the Drizzle database`, `the Prisma client`).
  */
-import type { DrizzleBindingInternals, DrizzleProbeQuery } from "./drizzle-binding.js";
 import { RolebookConfigurationError } from "./errors.js";
+import {
+	DRIZZLE_LABELS,
+	type OrmBindingInternals,
+	type OrmLabels,
+	type OrmProbeQuery,
+	type OrmRelation,
+} from "./orm-binding.js";
 import { quotedTable, type ResolvedBetterAuthTables } from "./tables.js";
 
 /** The `pg` pool surface the proof needs: one checked-out connection at a time. */
@@ -25,14 +32,25 @@ export interface ProofPool {
 /** Internal test seam: the proof's deadline. */
 let proofTimeoutMs = 15_000;
 
-export function useDrizzleProofTimeout(ms: number | undefined): void {
+export function useProofTimeout(ms: number | undefined): void {
 	proofTimeoutMs = ms ?? 15_000;
 }
 
-function databaseMismatch(message: string): RolebookConfigurationError {
+/** The test seam's name on the Drizzle arm. */
+export const useDrizzleProofTimeout = useProofTimeout;
+
+/** Internal: the proof's current deadline, for the ORM transaction's own timeout. */
+export function proofTimeout(): number {
+	return proofTimeoutMs;
+}
+
+function databaseMismatch(
+	message: string,
+	labels: OrmLabels = DRIZZLE_LABELS,
+): RolebookConfigurationError {
 	return new RolebookConfigurationError(
 		"DATABASE_MISMATCH",
-		`the Drizzle database and storage.pool are not proven to be the same PostgreSQL database: ${message}`,
+		`${labels.database} and storage.pool are not proven to be the same PostgreSQL database: ${message}`,
 	);
 }
 
@@ -67,7 +85,11 @@ export interface Identity {
 	readonly pid: number;
 }
 
-function identityOf(rows: readonly Readonly<Record<string, unknown>>[], side: string): Identity {
+function identityOf(
+	rows: readonly Readonly<Record<string, unknown>>[],
+	side: string,
+	labels: OrmLabels,
+): Identity {
 	const row = rows.length === 1 ? rows[0] : undefined;
 	if (
 		row === undefined ||
@@ -76,9 +98,9 @@ function identityOf(rows: readonly Readonly<Record<string, unknown>>[], side: st
 		typeof row.recovery !== "boolean" ||
 		typeof row.started !== "string"
 	)
-		throw databaseMismatch(`${side} returned no database identity`);
+		throw databaseMismatch(`${side} returned no database identity`, labels);
 	const pid = Number(row.pid);
-	if (!Number.isSafeInteger(pid)) throw databaseMismatch(`${side} returned no backend pid`);
+	if (!Number.isSafeInteger(pid)) throw databaseMismatch(`${side} returned no backend pid`, labels);
 	return {
 		name: row.name,
 		oid: row.oid,
@@ -93,16 +115,28 @@ function identityOf(rows: readonly Readonly<Record<string, unknown>>[], side: st
  * refused first: advisory locks work on a hot standby, so `pg_is_in_recovery()` is the only guard
  * against proving the shared database on one.
  */
-export function compareIdentity(pool: Identity, other: Identity, side: string): void {
+export function compareIdentity(
+	pool: Identity,
+	other: Identity,
+	side: string,
+	labels: OrmLabels = DRIZZLE_LABELS,
+): void {
 	if (pool.recovery)
-		throw databaseMismatch("storage.pool reaches a server in recovery (a standby)");
-	if (other.recovery) throw databaseMismatch(`${side} reaches a server in recovery (a standby)`);
+		throw databaseMismatch("storage.pool reaches a server in recovery (a standby)", labels);
+	if (other.recovery)
+		throw databaseMismatch(`${side} reaches a server in recovery (a standby)`, labels);
 	if (pool.name !== other.name)
-		throw databaseMismatch(`storage.pool is in "${pool.name}" and ${side} in "${other.name}"`);
+		throw databaseMismatch(
+			`storage.pool is in "${pool.name}" and ${side} in "${other.name}"`,
+			labels,
+		);
 	if (pool.oid !== other.oid)
-		throw databaseMismatch(`storage.pool and ${side} see different database OIDs`);
+		throw databaseMismatch(`storage.pool and ${side} see different database OIDs`, labels);
 	if (pool.started !== other.started)
-		throw databaseMismatch(`storage.pool and ${side} reach servers started at different times`);
+		throw databaseMismatch(
+			`storage.pool and ${side} reach servers started at different times`,
+			labels,
+		);
 }
 
 async function systemIdentifier(
@@ -160,15 +194,16 @@ async function settlesWithin(promise: Promise<unknown>, ms: number): Promise<boo
  * the transaction starts), and ends the session when the transaction sits idle for `ms` plus twice
  * the grace, a backstop for a client that stops answering.
  */
-function boundSql(ms: number): string {
+export function boundSql(ms: number): string {
 	const bound = Math.max(1, Math.ceil(ms));
 	const idle = bound + ROLLBACK_GRACE_MS * 2;
-	return `SELECT set_config('statement_timeout', '${bound}', true), set_config('lock_timeout', '${bound}', true), set_config('idle_in_transaction_session_timeout', '${idle}', true)`;
+	// Distinct column names: an ORM that returns rows as objects (Prisma) keeps each.
+	return `SELECT set_config('statement_timeout', '${bound}', true) AS statement_timeout, set_config('lock_timeout', '${bound}', true) AS lock_timeout, set_config('idle_in_transaction_session_timeout', '${idle}', true) AS idle_timeout`;
 }
 
 /**
- * Prove that `probe` (the application's Drizzle `db`, autocommit and inside `db.transaction`) and
- * `pool` reach the same database on the same server, and that neither is a standby. Both sides work
+ * Prove that `probe` (the application's ORM handle, `db` below: a Drizzle `db` or a Prisma client,
+ * autocommit and inside one of its interactive transactions) and `pool` reach the same database on the same server, and that neither is a standby. Both sides work
  * in explicit transactions and take only transaction-scoped advisory locks, reading the backend pid
  * inside the same transaction, so nothing outlives a transaction (also behind a transaction-mode
  * pooler, which pins one server connection per transaction):
@@ -190,15 +225,17 @@ function boundSql(ms: number): string {
  * transaction (destroying the connection when the rollback does not finish within the grace), then,
  * if the `db` transaction has begun, waits up to the grace for it to end (each of its further
  * statements fails at once). If it has not ended by then (its driver does not answer), the proof
- * refuses anyway. That `db` transaction may then stay open on its Drizzle connection until the
+ * refuses anyway. That `db` transaction may then stay open on its ORM connection until the
  * server's bounds end it or the driver gives up; it holds at most a transaction-scoped advisory lock
  * on a random key, and nothing if its first statement never ran. Needs two connections at once: one
  * from `pool`, one through `db`.
  */
 export async function proveSameDatabase(
 	pool: ProofPool,
-	internals: DrizzleBindingInternals,
+	internals: OrmBindingInternals,
 ): Promise<void> {
+	const labels = internals.labels ?? DRIZZLE_LABELS;
+	const mismatch = (message: string) => databaseMismatch(message, labels);
 	const deadlineAt = Date.now() + proofTimeoutMs;
 	const remaining = () => Math.max(1, deadlineAt - Date.now());
 	let client: PoolClient | undefined;
@@ -235,14 +272,13 @@ export async function proveSameDatabase(
 		release(!ok);
 	};
 	const onPool = async (text: string, values: unknown[] = []) => {
-		if (abandoned || released || client === undefined)
-			throw databaseMismatch("the proof was abandoned");
+		if (abandoned || released || client === undefined) throw mismatch("the proof was abandoned");
 		return (await client.query(text, values)).rows;
 	};
 	const guarded =
-		(query: DrizzleProbeQuery): DrizzleProbeQuery =>
+		(query: OrmProbeQuery): OrmProbeQuery =>
 		(text, values) => {
-			if (abandoned) return Promise.reject(databaseMismatch("the proof was abandoned"));
+			if (abandoned) return Promise.reject(mismatch("the proof was abandoned"));
 			return query(text, values);
 		};
 	const proof = async (): Promise<void> => {
@@ -259,35 +295,36 @@ export async function proveSameDatabase(
 		inTransaction = true;
 		await onPool("BEGIN");
 		await onPool(boundSql(remaining()));
-		const poolIdentity = identityOf(await onPool(IDENTITY_SQL), "storage.pool");
+		const poolIdentity = identityOf(await onPool(IDENTITY_SQL), "storage.pool", labels);
 		const dbQuery = guarded(probe.query);
 		compareIdentity(
 			poolIdentity,
-			identityOf(await dbQuery(IDENTITY_SQL), "the Drizzle database"),
-			"the Drizzle database",
+			identityOf(await dbQuery(IDENTITY_SQL), labels.database, labels),
+			labels.database,
+			labels,
 		);
 		const dbSystem = await systemIdentifier(() => dbQuery(SYSTEM_SQL));
 		if (poolSystem !== undefined && dbSystem !== undefined && poolSystem !== dbSystem)
-			throw databaseMismatch("storage.pool and the Drizzle database are different clusters");
-		const poolKey = await freeKey((key) => onPool(TRY_XACT_LOCK_SQL, key));
+			throw mismatch(`storage.pool and ${labels.database} are different clusters`);
+		const poolKey = await freeKey((key) => onPool(TRY_XACT_LOCK_SQL, key), labels);
 		try {
 			await probe.transaction(async (raw) => {
 				dbTransaction.state = "open";
 				const query = guarded(raw);
 				await query(boundSql(remaining()));
-				const dbIdentity = identityOf(await query(IDENTITY_SQL), "a Drizzle transaction");
-				compareIdentity(poolIdentity, dbIdentity, "a Drizzle transaction");
+				const dbIdentity = identityOf(await query(IDENTITY_SQL), labels.transaction, labels);
+				compareIdentity(poolIdentity, dbIdentity, labels.transaction, labels);
 				const seen = pids(await query(HOLDERS_SQL, poolKey));
 				if (seen.size !== 1 || !seen.has(poolIdentity.pid))
-					throw databaseMismatch("the Drizzle database does not see storage.pool's advisory lock");
+					throw mismatch(`${labels.database} does not see storage.pool's advisory lock`);
 				if (flag(await query(TRY_XACT_LOCK_SQL, poolKey), "acquired"))
-					throw databaseMismatch("the Drizzle database took a lock storage.pool holds");
-				const dbKey = await freeKey((key) => query(TRY_XACT_LOCK_SQL, key));
+					throw mismatch(`${labels.database} took a lock storage.pool holds`);
+				const dbKey = await freeKey((key) => query(TRY_XACT_LOCK_SQL, key), labels);
 				const holders = pids(await onPool(HOLDERS_SQL, dbKey));
 				if (holders.size !== 1 || !holders.has(dbIdentity.pid))
-					throw databaseMismatch("storage.pool does not see a Drizzle transaction's advisory lock");
+					throw mismatch(`storage.pool does not see ${labels.transaction}'s advisory lock`);
 				if (flag(await onPool(TRY_XACT_LOCK_SQL, dbKey), "acquired"))
-					throw databaseMismatch("storage.pool took a lock a Drizzle transaction holds");
+					throw mismatch(`storage.pool took a lock ${labels.transaction} holds`);
 			});
 		} finally {
 			dbTransaction.state = "closed";
@@ -313,29 +350,28 @@ export async function proveSameDatabase(
 			// A `db` transaction that has begun may hold its lock: wait, bounded, until it has ended. Its
 			// statements fail at once now, and the server cancels a running one (`statement_timeout`).
 			if (dbTransaction.state === "open" && !(await settlesWithin(running, ROLLBACK_GRACE_MS)))
-				throw databaseMismatch(
-					`the proof did not finish within ${proofTimeoutMs} ms, and its Drizzle transaction did not end within ${ROLLBACK_GRACE_MS} ms more (the Drizzle connection does not answer); the server ends that transaction by its own timeouts`,
+				throw mismatch(
+					`the proof did not finish within ${proofTimeoutMs} ms, and its ${labels.orm} transaction did not end within ${ROLLBACK_GRACE_MS} ms more (the ${labels.orm} connection does not answer); the server ends that transaction by its own timeouts`,
 				);
-			throw databaseMismatch(
-				`the proof did not finish within ${proofTimeoutMs} ms (it needs a pool connection and a Drizzle connection at once)`,
+			throw mismatch(
+				`the proof did not finish within ${proofTimeoutMs} ms (it needs a pool connection and a ${labels.orm} connection at once)`,
 			);
 		}
 		release(false);
 	} catch (error) {
 		// A failure inside the `db` transaction has already rolled it back (the proof awaited it).
 		await rollbackOrDestroy();
-		// A statement the server cancelled at the deadline (`statement_timeout`), directly or wrapped by Drizzle.
-		const cancelled = (value: unknown) =>
-			(value as { readonly code?: unknown } | null)?.code === "57014";
-		if (cancelled(error) || cancelled((error as { readonly cause?: unknown } | null)?.cause))
-			throw databaseMismatch(
-				`the proof did not finish within ${proofTimeoutMs} ms (it needs a pool connection and a Drizzle connection at once)`,
+		// A statement the server cancelled at the deadline (`statement_timeout`), directly or wrapped
+		// by the ORM.
+		if (sqlState(error) === "57014")
+			throw mismatch(
+				`the proof did not finish within ${proofTimeoutMs} ms (it needs a pool connection and a ${labels.orm} connection at once)`,
 			);
 		if (error instanceof RolebookConfigurationError) throw error;
 		// Drizzle wraps driver errors ("Failed query: ..."): keep the driver's reason in the message.
 		const cause = (error as { readonly cause?: unknown } | null)?.cause;
 		const reason = (error as Error)?.message ?? String(error);
-		const failure = databaseMismatch(
+		const failure = mismatch(
 			cause instanceof Error && !reason.includes(cause.message)
 				? `${reason.trim()} (${cause.message})`
 				: reason,
@@ -347,15 +383,37 @@ export async function proveSameDatabase(
 	}
 }
 
+/**
+ * The SQLSTATE of a driver error: in a Prisma error's `meta.driverAdapterError.cause.originalCode`,
+ * as the `cause` of a Drizzle "Failed query" error, or on a `pg` error itself.
+ */
+export function sqlState(error: unknown): string | undefined {
+	const value = error as {
+		readonly code?: unknown;
+		readonly cause?: { readonly code?: unknown } | null;
+		readonly meta?: {
+			readonly driverAdapterError?: { readonly cause?: { readonly originalCode?: unknown } };
+		} | null;
+	} | null;
+	for (const code of [
+		value?.meta?.driverAdapterError?.cause?.originalCode,
+		value?.cause?.code,
+		value?.code,
+	])
+		if (typeof code === "string" && /^[0-9A-Z]{5}$/.test(code)) return code;
+	return undefined;
+}
+
 /** Take a transaction lock on a fresh random key (another is drawn if someone else holds it). */
 async function freeKey(
 	tryLock: (key: [number, number]) => Promise<readonly Readonly<Record<string, unknown>>[]>,
+	labels: OrmLabels,
 ): Promise<[number, number]> {
 	for (let attempt = 0; attempt < 5; attempt++) {
 		const candidate = randomKey();
 		if (flag(await tryLock(candidate), "acquired")) return candidate;
 	}
-	throw databaseMismatch("no free advisory lock key was found");
+	throw databaseMismatch("no free advisory lock key was found", labels);
 }
 
 /**
@@ -420,26 +478,29 @@ const REGCLASS_SQL = "SELECT to_regclass($1::text)::oid::text AS oid";
 
 /**
  * Check, through the pool's own role and `search_path`, that Better Auth's user and member tables
- * named by the Drizzle schema exist as tables, have each column Rolebook reads with an accepted
+ * named by the ORM's schema exist as tables, have each column Rolebook reads with an accepted
  * type, keep `id` unique on its own, and that the pool role may read those columns, take the row
  * locks the fences take (`FOR SHARE`) and the `SHARE` table lock member removal takes. Then check
- * that the Drizzle `db` (autocommit and in a transaction) resolves the same names to the same
- * tables. Any difference, or a permission error while looking, is `IDENTITY_SCHEMA_MISMATCH`.
+ * that the ORM handle (autocommit and in a transaction) resolves the same names to the same tables,
+ * and, where the binding can (Prisma), that its own model queries read those tables. Any
+ * difference, or a permission error while looking, is `IDENTITY_SCHEMA_MISMATCH`.
  */
 export async function verifyIdentitySchema(
 	query: (
 		sql: string,
 		values?: readonly (string | number)[],
 	) => Promise<{ readonly rows: readonly Readonly<Record<string, unknown>>[] }>,
-	internals: DrizzleBindingInternals,
+	internals: OrmBindingInternals,
 ): Promise<void> {
+	const labels = internals.labels ?? DRIZZLE_LABELS;
 	try {
-		await verifyTables(query, internals);
+		await verifyTables(query, internals, labels);
 	} catch (error) {
-		// `to_regclass` of a schema-qualified name the role may not use raises instead of returning NULL.
-		if ((error as { readonly code?: unknown } | null)?.code === "42501")
+		// `to_regclass` of a schema-qualified name the role may not use raises instead of returning
+		// NULL.
+		if (sqlState(error) === "42501")
 			schemaMismatch(
-				`storage.pool's role or the Drizzle database's role may not look up Better Auth's tables: ${(error as Error).message}`,
+				`storage.pool's role or ${labels.database}'s role may not look up Better Auth's tables: ${(error as Error).message}`,
 			);
 		throw error;
 	}
@@ -450,7 +511,8 @@ async function verifyTables(
 		sql: string,
 		values?: readonly (string | number)[],
 	) => Promise<{ readonly rows: readonly Readonly<Record<string, unknown>>[] }>,
-	internals: DrizzleBindingInternals,
+	internals: OrmBindingInternals,
+	labels: OrmLabels,
 ): Promise<void> {
 	const tables = internals.tables;
 	const resolved: { readonly name: string; readonly oid: string }[] = [];
@@ -500,15 +562,19 @@ async function verifyTables(
 			);
 		resolved.push({ name, oid });
 	}
-	const sameTables = async (run: DrizzleProbeQuery, side: string) => {
+	const sameTables = async (run: OrmProbeQuery, side: string) => {
 		for (const { name, oid } of resolved) {
 			const rows = await run(REGCLASS_SQL, [name]);
 			if (rows.length !== 1 || rows[0]?.oid !== oid)
 				schemaMismatch(`${side} resolves ${name} to a different table than storage.pool`);
 		}
 	};
-	await sameTables(internals.probe.query, "the Drizzle database");
-	await internals.probe.transaction((run) => sameTables(run, "a Drizzle transaction"));
+	await sameTables(internals.probe.query, labels.database);
+	await internals.probe.transaction((run) => sameTables(run, labels.transaction));
+	// The ORM's own model queries (Prisma): they must read these very tables.
+	const [user, member] = resolved;
+	if (internals.verifyModels !== undefined && user !== undefined && member !== undefined)
+		await internals.verifyModels({ user: user.oid, member: member.oid });
 }
 
 const NAME = String.raw`(?:"(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_$]*)`;
@@ -550,20 +616,60 @@ export function migrationRelations(steps: Iterable<{ readonly sql: string }>): r
 	return [...found.values()];
 }
 
+/** The suffixes of the index, key and sequence names an ORM derives from a table and its columns. */
+const DERIVED_SUFFIXES = ["_idx", "_key", "_fkey", "_seq"] as const;
+
 /**
- * Every relation the kit's migrations create must not be named like a relation of the Drizzle
- * schema (Better Auth's or the application's: a table, its named indexes and keys, a view, a
- * sequence; an enum type only when the migrations create a table of its name) in the namespace it
+/**
+ * Whether `name` is one an ORM derives from the declared table: `<table>_pkey`, or `<table>_`, one
+ * or more of its columns joined by `_`, and a derived suffix.
+ */
+function derivedName(declared: OrmRelation, name: string): boolean {
+	const columns = declared.columns;
+	if (columns === undefined || !name.startsWith(`${declared.name}_`)) return false;
+	const rest = name.slice(declared.name.length + 1);
+	if (rest === "pkey") return true;
+	return DERIVED_SUFFIXES.some(
+		(suffix) =>
+			rest.endsWith(suffix) &&
+			rest.length > suffix.length &&
+			joinsColumns(rest.slice(0, -suffix.length), columns),
+	);
+}
+
+/** Whether `text` is one or more of `columns` joined by `_` (a column name may itself hold `_`). */
+function joinsColumns(text: string, columns: readonly string[]): boolean {
+	const reach: boolean[] = new Array<boolean>(text.length + 1).fill(false);
+	reach[0] = true;
+	for (let at = 0; at < text.length; at++) {
+		if (reach[at] !== true) continue;
+		for (const column of columns) {
+			if (column.length === 0 || !text.startsWith(column, at)) continue;
+			const end: number = at + column.length;
+			if (end === text.length) reach[end] = true;
+			else if (text[end] === "_") reach[end + 1] = true;
+		}
+	}
+	return reach[text.length] === true;
+}
+
+/**
+ * Every relation the kit's migrations create must not be named like a relation of the ORM's schema
+ * (Better Auth's or the application's: with Drizzle a table, its named indexes and keys, a view, a
+ * sequence; with Prisma every model's table, every name the Prisma schema spells out, and every
+ * index, key and sequence name Prisma derives from a table and its columns; an enum type only when
+ * the migrations create a table of its name) in the namespace it
  * resolves to: refused before any I/O. An unqualified name on either
  * side may resolve to any schema on the `search_path`, so it collides with that name in any schema.
  */
 export function assertNoRelationCollision(
 	steps: Iterable<{ readonly sql: string }>,
-	internals: DrizzleBindingInternals,
+	internals: OrmBindingInternals,
 ): void {
+	const labels = internals.labels ?? DRIZZLE_LABELS;
 	for (const created of migrationRelations(steps))
 		for (const declared of internals.relations) {
-			if (declared.name !== created.name) continue;
+			if (declared.name !== created.name && !derivedName(declared, created.name)) continue;
 			// An enum type collides with a table's row type, never with an index.
 			if (declared.kind === "type" && created.kind !== "table") continue;
 			if (
@@ -574,7 +680,7 @@ export function assertNoRelationCollision(
 				continue;
 			throw new RolebookConfigurationError(
 				"MODEL_NAME_COLLISION",
-				`the Rolebook migrations create "${created.name}", which the Drizzle schema already declares`,
+				`the Rolebook migrations create "${created.name}", which ${labels.schema} already declares`,
 			);
 		}
 }
