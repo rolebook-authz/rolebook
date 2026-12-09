@@ -529,7 +529,7 @@ time. It returns the same kit `createBetterAuthSharing()` builds, typed with
 | Method and path | Purpose |
 | --- | --- |
 | `POST /rolebook/v1/sharing.authorize`, `.permissions`, `.describeAccess`, `.describeInheritedAccess`, `.describeAccessDetails`, `.listAccessible`, `.auditHistory`, `.execute`, `.executeIfUnchanged`, `.explain` | The ten direct operations on the existing Sharing wire, unchanged: `@rolebook/client` and the Python, Go and Rust SDKs work with `baseUrl` `<Better Auth base URL>/rolebook` |
-| `POST /rolebook/v1/sharing.delegated.check`, `.issueRoot`, `.issueChild`, `.narrow`, `.revoke`, `.listGrants`, `.resolveOutcome` | Routed only on a kit with `delegated` ([Delegated operations](#delegated-operations)): the operations in `delegated.operations` are served, any other (always `resolveOutcome`) answers `404 UNKNOWN_OPERATION` after authentication. Without `delegated` none is routed (Better Auth's empty `404`) |
+| `POST /rolebook/v1/sharing.delegated.check`, `.issueRoot`, `.issueChild`, `.narrow`, `.revoke`, `.listGrants`, `.resolveOutcome` | Routed only on a kit with `delegated` ([Delegated operations](#delegated-operations)): the operations in `delegated.operations` are served, any other (always `resolveOutcome`) answers `404 UNKNOWN_OPERATION` after authentication (`503 SHARING_SCHEMA_UNAVAILABLE` before `apply()` or after `close()`, like every Rolebook route). Without `delegated` none is routed (Better Auth's empty `404`) |
 | `GET /rolebook/scope` | `{ status: "ready", scope: { actor, tenant, policy } }`, `{ status: "no_active_organization" }`, or `401 UNAUTHENTICATED` |
 
 They are not Better Auth actions: they add nothing to `auth.api` or to path-inferred client

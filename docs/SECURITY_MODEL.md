@@ -438,15 +438,20 @@ Kysely database only) it serves six operations, `check`, `issueRoot`, `issueChil
 and `listGrants`, and answers `resolveOutcome` `404 UNKNOWN_OPERATION`, as a server without it does.
 It locks the actor's Better Auth `member` row in the operation's own transaction before any grant row
 is read, for all six, so a removed member gets `REFUSED` from `listGrants`, `narrow` and `revoke` too,
-and a refused `check` commits no decision event. Its delegated writes seal no attempt: no attempt
-key, restore-epoch authority (`createRestoreEpochAuthority()`) or authority epoch is configured, and a
-hierarchy-enrolled tenant, whose protected admission would need one, answers `UNAVAILABLE`. These
+and a refused `check` commits no decision event. The plugin serves no delegated resource write and
+seals or opens no attempt: the application supplies no attempt key, restore-epoch authority
+(`createRestoreEpochAuthority()`) or authority epoch, the kit configures inert internal placeholders
+for them, and a hierarchy-enrolled tenant, whose protected admission would need a real one, answers
+`UNAVAILABLE`. These
 operations therefore bind no restore epoch, and the
 [restore epoch coordination](POLICY_RECOVERY_RUNBOOK.md#external-restore-epoch-coordination) in the
 policy recovery runbook has nothing to advance for them. A removal that commits
 first wins; an operation that takes the fence first completes and the removal serializes after it. Its
 member-removal cleanup (the default `memberRemoval: "revoke"`) revokes the removed user's grants as
-represented subject, issuer or delegate, so a re-add does not revive them.
+represented subject, issuer or delegate, so once that cleanup has committed a re-add does not revive
+them. A re-add that commits before the cleanup takes its lock keeps the grants (the cleanup then
+revokes nothing), and a cleanup that fails, or a member row deleted outside Better Auth's hooks,
+revokes nothing until `removeMemberAccess` is called.
 
 That `narrow` and `revoke` do not compare the grant's audience with `receivingAudience` is tracked as
 ROLEBOOK-155; this document describes the behaviour as shipped.

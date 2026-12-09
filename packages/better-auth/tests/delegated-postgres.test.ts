@@ -1429,6 +1429,9 @@ describe("delegated construction refusals (no database)", () => {
 		);
 		expect(await refusal({}, {}, { teams: { enabled: true } })).toContain("teams");
 		expect(
+			await refusal({}, {}, { definition: { policy: { ...policy, resources: null }, resources } }),
+		).toContain("definition.policy must be a Rolebook policy");
+		expect(
 			await refusal(
 				{},
 				{},

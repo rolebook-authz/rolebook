@@ -958,8 +958,10 @@ to keep the rows instead.
 On a kit with [delegated operations](#delegated-operations), the cleanup first revokes every live
 delegation grant in the organization whose represented subject, issuer or delegate is the removed
 user. It runs in one transaction that holds `SHARE` on Better Auth's `member` table, so a re-add waits
-for it, and it revokes nothing when the user is a member again (`refused.MEMBER_ACTIVE`). A later
-re-add does not bring the grants back. With `"retain"` the grants stay; the membership fence still
+for it, and it revokes nothing when the user is a member again (`refused.MEMBER_ACTIVE`). Once the
+cleanup has committed, a later re-add does not bring the grants back. The `SHARE` lock covers the
+whole `member` table, across organizations, so member inserts, updates and deletes wait while a
+removal's cleanup runs; its length grows with the number of grants it revokes. With `"retain"` the grants stay; the membership fence still
 refuses the user's delegated operations while they are not a member.
 
 The cleanup revokes the shallowest such grant as that grant's issuer, then the next, until none is
@@ -976,6 +978,8 @@ own in `operations`. It is off by default; without it no `sharing.delegated.*` p
 Auth's `404` with an empty body). With it, all seven `POST /rolebook/v1/sharing.delegated.<operation>`
 paths are routed, and one that `operations` leaves out answers, after authentication,
 `404 UNKNOWN_OPERATION` with the standard error body, as a server without delegated dispatch does.
+Like every Rolebook route, these paths first pass the readiness check: before `apply()`, or after the
+kit is closed, they answer `503 SHARING_SCHEMA_UNAVAILABLE` instead.
 `resolveOutcome` is always one of those: it is not available through the plugin yet, since nothing in
 a Better Auth deployment seals an attempt the kit could recover. Listing it in `operations` is
 `INVALID_OPTIONS`.

@@ -675,7 +675,8 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 		options.delegated !== undefined &&
 		(typeof options.definition.policy !== "object" ||
 			options.definition.policy === null ||
-			typeof options.definition.policy.resources !== "object")
+			typeof options.definition.policy.resources !== "object" ||
+			options.definition.policy.resources === null)
 	)
 		invalid("definition.policy must be a Rolebook policy");
 	const delegated = captureDelegated(
