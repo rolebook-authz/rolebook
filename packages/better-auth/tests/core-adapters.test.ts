@@ -7,8 +7,9 @@
  * `auth.api.getActiveMember`, so any difference here is a difference in Better Auth's adapter.
  *
  * Tables are created by Better Auth's own migration through its built-in Kysely database, then the
- * application's ORM reads and writes them. On PostgreSQL each cell owns one fresh schema, dropped
- * at teardown. The Prisma client is generated (`bun run test:prisma:generate`) by the Prisma
+ * application's ORM reads and writes them; `drizzle-kit` and `prisma migrate` are not exercised.
+ * Every cell runs with Better Auth's cookie cache on, so a stale cookie is a real stale read that
+ * the binding has to refuse. On PostgreSQL each cell owns one fresh schema, dropped at teardown. The Prisma client is generated (`bun run test:prisma:generate`) by the Prisma
  * cell's setup, so it only runs when that cell does.
  */
 import { Database } from "bun:sqlite";
@@ -27,7 +28,7 @@ import { organization } from "better-auth/plugins";
 import { drizzle as drizzleSqlite } from "drizzle-orm/bun-sqlite";
 import { drizzle as drizzlePg } from "drizzle-orm/node-postgres";
 import pg from "pg";
-import { createBetterAuthCoreBinding } from "../src/core.js";
+import { BetterAuthCoreConfigurationError, createBetterAuthCoreBinding } from "../src/core.js";
 import {
 	Agent,
 	BASE,
@@ -90,6 +91,8 @@ function authOver(database: unknown) {
 		logger: { disabled: true },
 		database: database as never,
 		emailAndPassword: { enabled: true, requireEmailVerification: false },
+		// The cache is on so the binding's bypass is exercised: a stale cookie really is stale here.
+		session: { cookieCache: { enabled: true, maxAge: 300 } },
 		trustedOrigins: [ORIGIN],
 		rateLimit: { enabled: false },
 		telemetry: { enabled: false },
@@ -107,9 +110,24 @@ async function migrate(connection: Database | pg.Pool): Promise<void> {
 interface Cell {
 	/** Better Auth over the adapter under test. */
 	readonly auth: Auth;
-	/** Make every member lookup fail with a database error. */
-	breakMemberTable(): Promise<void>;
+	/** Rename a Better Auth table away, so every read of it fails with a database error. */
+	breakTable(table: BrokenTable): Promise<void>;
+	/** Undo `breakTable`. */
+	restoreTable(table: BrokenTable): Promise<void>;
 	teardown(): Promise<void>;
+}
+
+type BrokenTable = "member" | "session";
+
+function sqliteTables(database: Database): Pick<Cell, "breakTable" | "restoreTable"> {
+	return {
+		breakTable: async (table) => {
+			database.exec(`ALTER TABLE "${table}" RENAME TO "${table}_gone"`);
+		},
+		restoreTable: async (table) => {
+			database.exec(`ALTER TABLE "${table}_gone" RENAME TO "${table}"`);
+		},
+	};
 }
 
 async function kyselySqlite(): Promise<Cell> {
@@ -117,9 +135,7 @@ async function kyselySqlite(): Promise<Cell> {
 	await migrate(database);
 	return {
 		auth: authOver(database),
-		breakMemberTable: async () => {
-			database.exec('ALTER TABLE "member" RENAME TO "member_gone"');
-		},
+		...sqliteTables(database),
 		teardown: async () => database.close(),
 	};
 }
@@ -130,50 +146,78 @@ async function drizzleBunSqlite(): Promise<Cell> {
 	const db = drizzleSqlite({ client: database, schema: sqliteSchema });
 	return {
 		auth: authOver(drizzleAdapter(db, { provider: "sqlite", schema: sqliteSchema })),
-		breakMemberTable: async () => {
-			database.exec('ALTER TABLE "member" RENAME TO "member_gone"');
-		},
+		...sqliteTables(database),
 		teardown: async () => database.close(),
 	};
 }
 
-/** One fresh schema `rbca_<random>` and a pool whose `search_path` is that schema. */
+/**
+ * One fresh schema `rbca_<random>` and a pool whose `search_path` is that schema. A `options`
+ * parameter in the test URL would take precedence over the pool's own, so it is removed, and the
+ * effective schema is asserted before anything is created.
+ */
 async function postgresSchema() {
 	if (POSTGRES_URL === undefined) throw new Error("ROLEBOOK_POSTGRES_TEST_URL is not set");
 	const schema = `rbca_${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
+	const url = new URL(POSTGRES_URL);
+	url.searchParams.delete("options");
 	const admin = new pg.Pool({ connectionString: POSTGRES_URL, max: 2 });
-	await admin.query(`CREATE SCHEMA "${schema}"`);
 	const pool = new pg.Pool({
-		connectionString: POSTGRES_URL,
+		connectionString: url.toString(),
 		max: 8,
 		options: `-c search_path=${schema}`,
 	});
-	await migrate(pool);
-	return {
-		schema,
-		pool,
-		breakMemberTable: async () => {
-			await admin.query(`ALTER TABLE "${schema}"."member" RENAME TO "member_gone"`);
-		},
-		async drop(): Promise<void> {
+	let created = false;
+	async function drop(): Promise<void> {
+		try {
 			await pool.end();
+		} finally {
 			try {
-				await admin.query(`DROP SCHEMA "${schema}" CASCADE`);
+				if (created) await admin.query(`DROP SCHEMA "${schema}" CASCADE`);
 			} finally {
 				await admin.end();
 			}
+		}
+	}
+	try {
+		await admin.query(`CREATE SCHEMA "${schema}"`);
+		created = true;
+		const effective = await pool.query<{ schema: string | null }>(
+			"SELECT current_schema() AS schema",
+		);
+		if (effective.rows[0]?.schema !== schema)
+			throw new Error(
+				`the test pool resolves schema ${effective.rows[0]?.schema}, not ${schema}; refusing to migrate`,
+			);
+		await migrate(pool);
+	} catch (error) {
+		await drop().catch(() => undefined);
+		throw error;
+	}
+	const tables: Pick<Cell, "breakTable" | "restoreTable"> = {
+		breakTable: async (table) => {
+			await admin.query(`ALTER TABLE "${schema}"."${table}" RENAME TO "${table}_gone"`);
+		},
+		restoreTable: async (table) => {
+			await admin.query(`ALTER TABLE "${schema}"."${table}_gone" RENAME TO "${table}"`);
 		},
 	};
+	return { schema, pool, tables, drop };
 }
 
 async function drizzleNodePostgres(): Promise<Cell> {
 	const postgres = await postgresSchema();
-	const db = drizzlePg({ client: postgres.pool, schema: pgSchema });
-	return {
-		auth: authOver(drizzleAdapter(db, { provider: "pg", schema: pgSchema })),
-		breakMemberTable: postgres.breakMemberTable,
-		teardown: postgres.drop,
-	};
+	try {
+		const db = drizzlePg({ client: postgres.pool, schema: pgSchema });
+		return {
+			auth: authOver(drizzleAdapter(db, { provider: "pg", schema: pgSchema })),
+			...postgres.tables,
+			teardown: postgres.drop,
+		};
+	} catch (error) {
+		await postgres.drop().catch(() => undefined);
+		throw error;
+	}
 }
 
 const PACKAGE_ROOT = join(import.meta.dir, "..");
@@ -198,17 +242,25 @@ async function prismaPostgres(): Promise<Cell> {
 	};
 	const { PrismaPg } = await import("@prisma/adapter-pg");
 	const postgres = await postgresSchema();
-	const prisma = new PrismaClient({
-		adapter: new PrismaPg(postgres.pool, { schema: postgres.schema }),
-	});
-	return {
-		auth: authOver(prismaAdapter(prisma, { provider: "postgresql" })),
-		breakMemberTable: postgres.breakMemberTable,
-		async teardown() {
-			await prisma.$disconnect();
-			await postgres.drop();
-		},
-	};
+	try {
+		const prisma = new PrismaClient({
+			adapter: new PrismaPg(postgres.pool, { schema: postgres.schema }),
+		});
+		return {
+			auth: authOver(prismaAdapter(prisma, { provider: "postgresql" })),
+			...postgres.tables,
+			async teardown() {
+				try {
+					await prisma.$disconnect();
+				} finally {
+					await postgres.drop();
+				}
+			},
+		};
+	} catch (error) {
+		await postgres.drop().catch(() => undefined);
+		throw error;
+	}
 }
 
 interface Document {
@@ -217,8 +269,10 @@ interface Document {
 }
 
 /**
- * The application: one binding and one authorizer per process. A route loads its resource by
- * organization and id from its own store (here a map), then decides with `check()`; `explain()` is
+ * The application: one binding and one authorizer per process. A document route first requires
+ * `workspace:read` on the requested organization, so another tenant's store is never read and a
+ * foreign id answers the same 404 whether or not it exists there. It then loads the document by
+ * organization and id from its own store (here a map) and decides with `check()`; `explain()` is
  * computed alongside so every answer can be compared with its explanation.
  */
 function application(
@@ -228,6 +282,8 @@ function application(
 ) {
 	const getBinding = createBetterAuthCoreBinding<Role>({ auth, roleMap, unknownRole });
 	const authorizer = createAuthorizer(policy);
+	/** The organization of every document-store read, in order. */
+	const reads: string[] = [];
 	async function handle(
 		cookie: string | undefined,
 		permission: string,
@@ -245,10 +301,15 @@ function application(
 			return { status: 500 };
 		}
 		if (input === undefined) return { status: 401 };
+		const bound = authorizer.bind(input);
+		const workspace = trustedResource({ type: "workspace", id: organizationId }, [], {});
 		let resource: ReturnType<typeof trustedResource>;
 		if (documentId === undefined) {
-			resource = trustedResource({ type: "workspace", id: organizationId }, [], {});
+			resource = workspace;
 		} else {
+			if (!bound.check({ permission: "workspace:read", resource: workspace }).allowed)
+				return { status: 404 };
+			reads.push(organizationId);
 			const document = documents.get(organizationId)?.get(documentId);
 			if (document === undefined) return { status: 404 };
 			resource = trustedResource(
@@ -257,7 +318,6 @@ function application(
 				{ authorId: document.authorId, locked: document.locked },
 			);
 		}
-		const bound = authorizer.bind(input);
 		const request = { permission: permission as never, resource };
 		const decision = bound.check(request);
 		const explanation = bound.explain(request);
@@ -266,7 +326,7 @@ function application(
 		expect(explanation.matched).toEqual(decision.matched);
 		return { status: decision.allowed ? 200 : 403, decision };
 	}
-	return { getBinding, handle };
+	return { getBinding, handle, reads };
 }
 
 const cells: readonly {
@@ -361,7 +421,9 @@ for (const { name, adapterId, postgres, create } of cells) {
 		});
 
 		test("role-based allow and deny, with explain() agreeing with check()", async () => {
-			// Alice created Globex last, so it is her active organization; she owns it.
+			// Alice owns Globex. Refresh her cookie first: with the cache on, the default member read
+			// follows the cookie, and a cookie older than her stored active organization binds nothing.
+			await setActive(agents.alice, globex);
 			const owner = await app.handle(cookie("alice"), "workspace:manage", globex);
 			expect(owner.status).toBe(200);
 			expect(owner.decision?.matched).toMatchObject({ effect: "allow", role: "workspace_admin" });
@@ -381,6 +443,14 @@ for (const { name, adapterId, postgres, create } of cells) {
 			expect(notAuthor.decision?.code).toBe("NOT_GRANTED");
 			// A document is loaded by organization and id: Acme's id cannot reach Globex's draft.
 			expect((await app.handle(cookie("carol"), "document:read", acme, "draft")).status).toBe(404);
+			// Carol is not a member of Globex. Naming it reads nothing there, and a document that
+			// exists in Globex answers exactly like one that does not.
+			const before = app.reads.length;
+			const exists = await app.handle(cookie("carol"), "document:read", globex, "draft");
+			const missing = await app.handle(cookie("carol"), "document:read", globex, "no-such");
+			expect(exists).toEqual({ status: 404 });
+			expect(missing).toEqual({ status: 404 });
+			expect(app.reads.slice(before)).toEqual([]);
 			await setActive(agents.bob, globex);
 			// Bob is a member of Globex: he may update his own draft, not Alice's roadmap.
 			const author = await app.handle(cookie("bob"), "document:update", globex, "draft");
@@ -419,7 +489,12 @@ for (const { name, adapterId, postgres, create } of cells) {
 				assignments: [["workspace_admin", acme]],
 			});
 			expect((await app.handle(cookie("bob"), "workspace:manage", acme)).status).toBe(200);
+			const acmeCookie = cookie("bob");
 			await setActive(agents.bob, globex);
+			// The cookie from before the switch still carries cached Acme session data. The stored
+			// session now names Globex, so the stale cookie binds nothing: never the Acme admin.
+			expect(await app.getBinding(new Headers({ cookie: acmeCookie }))).toBeUndefined();
+			expect((await app.handle(acmeCookie, "workspace:manage", acme)).status).toBe(401);
 			expect(await bindingFor()).toEqual({
 				subject: { type: "user", id: users.bob.id },
 				assignments: [["workspace_member", globex]],
@@ -446,21 +521,32 @@ for (const { name, adapterId, postgres, create } of cells) {
 			const updated = await agents.alice.json("/organization/update-member-role", {
 				body: { memberId: bobMember?.id, role: "admin", organizationId: globex },
 			});
-			expect(updated.status).toBe(200);
-			expect((await app.handle(cookie("bob"), "workspace:manage", globex)).status).toBe(200);
-			const demoted = await agents.alice.json("/organization/update-member-role", {
-				body: { memberId: bobMember?.id, role: "member", organizationId: globex },
-			});
-			expect(demoted.status).toBe(200);
+			try {
+				expect(updated.status).toBe(200);
+				expect((await app.handle(cookie("bob"), "workspace:manage", globex)).status).toBe(200);
+			} finally {
+				const demoted = await agents.alice.json("/organization/update-member-role", {
+					body: { memberId: bobMember?.id, role: "member", organizationId: globex },
+				});
+				expect(demoted.status).toBe(200);
+			}
 			expect((await app.handle(cookie("bob"), "workspace:manage", globex)).status).toBe(403);
 		});
 
-		test("a revoked session binds nothing", async () => {
-			await setActive(agents.carol, acme);
-			const revoked = cookie("carol");
+		test("a revoked session binds nothing, though its cookie cache is still warm", async () => {
+			// A user of this test only: signing out must not disturb the other tests' sessions.
+			const erin = new Agent(auth.handler);
+			await signUp(erin, "erin", "erin@example.test");
+			await inviteAndAccept(agents.alice, erin, acme, "erin@example.test", "member");
+			await setActive(erin, acme);
+			const revoked = erin.cookieHeader();
 			expect((await app.handle(revoked, "workspace:read", acme)).status).toBe(200);
-			const signedOut = await agents.carol.json("/sign-out", { body: {} });
+			const signedOut = await erin.json("/sign-out", { body: {} });
 			expect(signedOut.status).toBe(200);
+			// Control: Better Auth's ordinary read still answers from the cookie cache, so the
+			// refusal below is the binding's authoritative read and not an empty cache.
+			const cached = await auth.api.getSession({ headers: new Headers({ cookie: revoked }) });
+			expect(cached?.session.userId).toBeDefined();
 			expect(await app.getBinding(new Headers({ cookie: revoked }))).toBeUndefined();
 			expect((await app.handle(revoked, "workspace:read", acme)).status).toBe(401);
 		});
@@ -489,37 +575,49 @@ for (const { name, adapterId, postgres, create } of cells) {
 					update: { role },
 				});
 			const strict = application(auth, documents, "reject");
-			// Better Auth splits on commas without trimming: " admin" is not "admin". Refused.
-			await setRole("member, admin");
-			expect(await app.getBinding(new Headers({ cookie: cookie("bob") }))).toBeUndefined();
-			expect((await app.handle(cookie("bob"), "workspace:read", globex)).status).toBe(401);
-			// An unmapped token is ignored by default: bound, with no workspace role, so denied.
-			await setRole("superuser");
-			const ignored = await app.getBinding(new Headers({ cookie: cookie("bob") }));
-			expect(ignored?.assignments).toEqual([]);
-			const unknown = await app.handle(cookie("bob"), "workspace:read", globex);
-			expect(unknown.status).toBe(403);
-			expect(unknown.decision?.code).toBe("NOT_GRANTED");
-			// Under unknownRole "reject" it refuses the binding.
-			expect((await strict.handle(cookie("bob"), "workspace:read", globex)).status).toBe(401);
-			await setRole("member,superuser");
-			expect((await app.handle(cookie("bob"), "workspace:read", globex)).status).toBe(200);
-			expect((await strict.handle(cookie("bob"), "workspace:read", globex)).status).toBe(401);
-			await setRole("member");
+			try {
+				// Better Auth splits on commas without trimming: " admin" is not "admin". Refused.
+				await setRole("member, admin");
+				expect(await app.getBinding(new Headers({ cookie: cookie("bob") }))).toBeUndefined();
+				expect((await app.handle(cookie("bob"), "workspace:read", globex)).status).toBe(401);
+				// An unmapped token is ignored by default: bound, with no workspace role, so denied.
+				await setRole("superuser");
+				const ignored = await app.getBinding(new Headers({ cookie: cookie("bob") }));
+				expect(ignored?.assignments).toEqual([]);
+				const unknown = await app.handle(cookie("bob"), "workspace:read", globex);
+				expect(unknown.status).toBe(403);
+				expect(unknown.decision?.code).toBe("NOT_GRANTED");
+				// Under unknownRole "reject" it refuses the binding.
+				expect((await strict.handle(cookie("bob"), "workspace:read", globex)).status).toBe(401);
+				await setRole("member,superuser");
+				expect((await app.handle(cookie("bob"), "workspace:read", globex)).status).toBe(200);
+				expect((await strict.handle(cookie("bob"), "workspace:read", globex)).status).toBe(401);
+			} finally {
+				await setRole("member");
+			}
 			expect((await app.handle(cookie("bob"), "workspace:read", globex)).status).toBe(200);
 		});
 
-		test("a failed member lookup propagates as an error, never an allow", async () => {
-			await setActive(agents.bob, acme);
-			expect((await app.handle(cookie("bob"), "workspace:manage", acme)).status).toBe(200);
-			await cell.breakMemberTable();
-			const failure = await app
-				.getBinding(new Headers({ cookie: cookie("bob") }))
-				.then(() => undefined)
-				.catch((error: unknown) => error);
-			expect(failure).toBeDefined();
-			expect((await app.handle(cookie("bob"), "workspace:manage", acme)).status).toBe(500);
-			expect((await app.handle(cookie("bob"), "workspace:read", acme)).status).toBe(500);
-		});
+		for (const table of ["member", "session"] as const) {
+			test(`a failed ${table} lookup propagates as an error, never an allow`, async () => {
+				await setActive(agents.bob, acme);
+				expect((await app.handle(cookie("bob"), "workspace:manage", acme)).status).toBe(200);
+				await cell.breakTable(table);
+				try {
+					const failure = await app
+						.getBinding(new Headers({ cookie: cookie("bob") }))
+						.then(() => undefined)
+						.catch((error: unknown) => error);
+					// A store failure, not a refusal of the configuration.
+					expect(failure).toBeInstanceOf(Error);
+					expect(failure).not.toBeInstanceOf(BetterAuthCoreConfigurationError);
+					expect((await app.handle(cookie("bob"), "workspace:manage", acme)).status).toBe(500);
+					expect((await app.handle(cookie("bob"), "workspace:read", acme)).status).toBe(500);
+				} finally {
+					await cell.restoreTable(table);
+				}
+				expect((await app.handle(cookie("bob"), "workspace:manage", acme)).status).toBe(200);
+			});
+		}
 	});
 }

@@ -1,7 +1,8 @@
 # @rolebook/better-auth
 
 Rolebook for [Better Auth](https://www.better-auth.com) 1.7.14. The `/core` entry gives typed
-RBAC/ABAC with explanations on any Better Auth database adapter: it binds the Better Auth session to
+RBAC/ABAC with explanations on any Better Auth database adapter (tested with Kysely, Drizzle and
+Prisma): it binds the Better Auth session to
 the Rolebook Core engine, without Sharing (see [Core binding without Sharing](#core-binding-without-sharing)).
 The root entry is a Better Auth plugin for Rolebook Sharing. It serves the seven Sharing operations,
 and `sharing.executeIfUnchanged`, the conditional form of `sharing.execute`, from the Better Auth
@@ -45,9 +46,10 @@ tested against a real Better Auth on the built-in Kysely database, on Drizzle (`
 `@prisma/adapter-pg` on PostgreSQL). Other adapters, such as MongoDB or memory, are not tested.
 
 Two limits stay in force on every adapter. Stateless, cookie-only sessions are refused at construction
-(`STATELESS_SESSIONS_UNSUPPORTED`). And a Core decision does not lock the application's later write: it
-describes the session, the membership and the resource as they were when `check()` ran, so scope the
-write to the same organization and id.
+(`STATELESS_SESSIONS_UNSUPPORTED`). And a Core decision does not lock the application's later write:
+`check()` evaluates the session, the membership and the resource row as your code loaded them, and any
+of them can change before the write runs. A write that depends on a loaded fact has to re-assert it,
+as the example below does, or load and write in one transaction.
 
 `@rolebook/better-auth/core` needs no kit and no Sharing tables. Its runtime import graph imports zero
 `@rolebook/*` modules (its only Rolebook import is type-only), so importing it never loads Sharing.
@@ -102,6 +104,14 @@ export async function updateDocument(request: Request, organizationId: string, d
   // No session, no active organization, or no membership: nothing is bound.
   if (input === undefined) return new Response("Unauthenticated", { status: 401 });
 
+  const authorization = authorizer.bind(input);
+
+  // `organizationId` comes from the caller. Authorize it before reading anything in it, and answer
+  // like a missing document, so a caller cannot probe another organization's ids.
+  const workspace = trustedResource({ type: "workspace", id: organizationId }, [], {});
+  if (!authorization.check({ permission: "workspace:read", resource: workspace }).allowed)
+    return new Response("Not found", { status: 404 });
+
   // Your own query, by organization and id together.
   const document = await findDocument({ organizationId, id: documentId });
   if (document === null) return new Response("Not found", { status: 404 });
@@ -111,14 +121,15 @@ export async function updateDocument(request: Request, organizationId: string, d
     { authorId: document.authorId },
   );
 
-  const authorization = authorizer.bind(input);
   const decision = authorization.check({ permission: "document:update", resource });
   if (!decision.allowed) {
     const explanation = authorization.explain({ permission: "document:update", resource });
     console.info(decision.code, explanation.trace); // server-side only
     return new Response("Forbidden", { status: 403 });
   }
-  // Write with the same organization and id in the WHERE clause.
+  // The decision used the row as loaded. Make the write fail if it changed: repeat the organization,
+  // the id and the authorId the decision relied on in the WHERE clause, or load and write in one
+  // transaction. Zero rows updated means the facts moved; do not treat it as success.
   return new Response("Updated");
 }
 ```
@@ -147,6 +158,9 @@ commas without trimming, exactly as Better Auth splits them; a token with surrou
 refuses the binding. Unmapped tokens are ignored, or refuse the binding with `unknownRole: "reject"`.
 `loadExtras` adds application assignments, flat group principals, subject attributes or context after
 the member is verified. Anything missing or inconsistent binds nothing (a `401` in the middleware).
+Only the session read bypasses the cookie cache: `getActiveMember` still honours it, so with the cache
+on, a cookie older than the stored active organization binds nothing until Better Auth refreshes it.
+Pass `getMember` to read the member from your store instead.
 A role change, a removed member or a revoked session is seen on the next request.
 
 The default reads are used only when nothing else in the configuration can answer them. Construction
@@ -503,18 +517,23 @@ On the server the provider renders `fallback` and reads nothing.
 
 ## Verified behaviour
 
-The package tests run against a real Better Auth 1.7.14 server. The PostgreSQL 18 suites run with
+The package tests run against a real Better Auth server at the version the workspace pins (1.7.29);
+the minimum of the supported range, 1.7.14, is not run separately. The PostgreSQL 18 suites run with
 `ROLEBOOK_POSTGRES_TEST_URL`.
 
 - `tests/core-adapters.test.ts` runs the `/core` binding against a real Better Auth on the built-in
   Kysely database and on `drizzleAdapter` over `drizzle-orm/bun-sqlite` (always), and on
   `drizzleAdapter` over node-postgres and `prismaAdapter` over `@prisma/adapter-pg` (with
   `ROLEBOOK_POSTGRES_TEST_URL`; the Prisma cell first runs `bun run test:prisma:generate`, which
-  writes the client to the git-ignored `tests/orm/prisma/generated`). Each covers:
+  writes the client to the git-ignored `tests/orm/prisma/generated`). The tables are created by
+  Better Auth's own migration, not by `drizzle-kit` or `prisma migrate`, and every cell runs with the
+  cookie cache on. Each covers:
   - role-based and attribute-conditioned allows and denies, with `explain()` agreeing with `check()`;
   - one user with different roles in two organizations, switching the active organization;
-  - a revoked session, a removed member and a role change, each seen on the next request;
-  - malformed and unknown stored roles, and a failed member lookup, none of which allows.
+  - a revoked session whose cookie cache is still warm, a cookie from before an organization switch,
+    a removed member and a role change, each seen on the next request;
+  - a request naming another organization, answered without reading that organization's documents;
+  - malformed and unknown stored roles, and failed member and session lookups, none of which allows.
 - `tests/server-postgres.test.ts` covers:
   - migrations, readiness, no DDL on requests, restricted key updates and rollback plans;
   - session revocation with the cookie cache on;
