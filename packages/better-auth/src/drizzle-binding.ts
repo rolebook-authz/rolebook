@@ -1,21 +1,25 @@
 /**
  * The Drizzle PostgreSQL auth binding's private registry. This module imports nothing from
- * `drizzle-orm` or Better Auth's Drizzle adapter, so the root entry and the factory can recognise a
- * binding without either installed. Only `createDrizzlePostgresAuthBinding()` (in `drizzle.ts`)
- * registers bindings; a plain object, or a copy of a binding, is never in the registry.
+ * `drizzle-orm` or Better Auth's Drizzle adapter, so the root entry and the plugin can recognise a
+ * binding (and its `database`) without either installed. Only `createDrizzlePostgresAuthBinding()`
+ * (in `drizzle.ts`) registers bindings; a plain object, or a copy of a binding, is never in the
+ * registry.
  */
 import type { DBAdapterInstance } from "better-auth";
 import type { ResolvedBetterAuthTables } from "./tables.js";
 
 /**
  * What `createDrizzlePostgresAuthBinding()` returns. Pass `database` to `betterAuth({ database })`
- * and the binding itself to the kit's storage as `authBinding`. The object is frozen and branded:
- * the kit and `rolebook(kit)` accept only a binding that function created.
+ * and the binding itself to `createDrizzleBetterAuthSharing({ storage: { pool, authBinding } })`.
+ * The object is frozen and branded: the kit and `rolebook(kit)` accept only a binding that function
+ * created.
  */
 export interface DrizzlePostgresAuthBinding {
-	/** Better Auth's Drizzle adapter (provider `pg`, transactions on), built by the binding. */
+	/**
+	 * Better Auth's Drizzle adapter (provider `pg`, transactions on). One stable function: each
+	 * Better Auth instance that calls it gets its own freshly built official adapter.
+	 */
 	readonly database: DBAdapterInstance;
-	readonly provider: "pg";
 }
 
 /** One statement's rows, through the application's Drizzle handle. */
@@ -40,6 +44,12 @@ export interface DrizzleModelMapping {
 	readonly fieldKeys: Readonly<Record<string, string>>;
 }
 
+/** A relation (table, index, view, sequence) the Drizzle schema declares, and its schema if any. */
+export interface DrizzleRelation {
+	readonly schema: string | undefined;
+	readonly name: string;
+}
+
 export interface DrizzleBindingInternals {
 	readonly database: DBAdapterInstance;
 	readonly probe: DrizzleProbe;
@@ -48,11 +58,12 @@ export interface DrizzleBindingInternals {
 	readonly tables: ResolvedBetterAuthTables;
 	readonly user: DrizzleModelMapping;
 	readonly member: DrizzleModelMapping;
-	/** Every PostgreSQL table in the Drizzle schema object: its schema (if any) and name. */
-	readonly schemaTables: readonly { readonly schema: string | undefined; readonly name: string }[];
+	/** Every relation name the Drizzle schema declares, for the collision check. */
+	readonly relations: readonly DrizzleRelation[];
 }
 
 const REGISTRY = new WeakMap<object, DrizzleBindingInternals>();
+const DATABASES = new WeakSet<object>();
 
 /** Internal: register a binding `createDrizzlePostgresAuthBinding()` built. */
 export function registerDrizzleBinding(
@@ -60,9 +71,15 @@ export function registerDrizzleBinding(
 	internals: DrizzleBindingInternals,
 ): void {
 	REGISTRY.set(binding, internals);
+	DATABASES.add(internals.database);
 }
 
 /** Internal: the binding's private state, or undefined for anything else (a forged object). */
 export function drizzleBindingInternals(value: unknown): DrizzleBindingInternals | undefined {
 	return typeof value === "object" && value !== null ? REGISTRY.get(value) : undefined;
+}
+
+/** Internal: whether `value` is the `database` of a registered Drizzle binding. */
+export function isDrizzleBindingDatabase(value: unknown): boolean {
+	return typeof value === "function" && DATABASES.has(value);
 }

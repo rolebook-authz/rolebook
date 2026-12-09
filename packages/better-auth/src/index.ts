@@ -34,7 +34,6 @@ export {
 	type CreateBetterAuthSharingOptions,
 	createBetterAuthSharing,
 	type DisabledModel,
-	type DrizzlePostgresStorage,
 	type PostgresStorage,
 	type RolebookMigrationPlan,
 	type RolebookMigrationStep,

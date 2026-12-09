@@ -40,23 +40,26 @@ function schemaMismatch(message: string): never {
 	throw new RolebookConfigurationError("IDENTITY_SCHEMA_MISMATCH", message);
 }
 
+/**
+ * The database identity, read inside the transaction whose backend holds (or looks for) the lock.
+ * The postmaster start time is compared as epoch seconds: its text form follows the session's
+ * `TimeZone`, which two connections to one server may set differently.
+ */
 const IDENTITY_SQL = `SELECT current_database()::text AS name, d.oid::text AS oid, pg_is_in_recovery() AS recovery,
-  pg_postmaster_start_time()::text AS started, pg_backend_pid() AS pid
+  extract(epoch FROM pg_postmaster_start_time())::text AS started, pg_backend_pid() AS pid
 FROM pg_database d WHERE d.datname = current_database()`;
 /** Readable by superusers and `pg_monitor` only on some servers: compared when both sides read it. */
 const SYSTEM_SQL = "SELECT system_identifier::text AS system FROM pg_control_system()";
-const TRY_LOCK_SQL = "SELECT pg_try_advisory_lock($1::int4, $2::int4) AS acquired";
-const UNLOCK_SQL = "SELECT pg_advisory_unlock($1::int4, $2::int4) AS released";
-/** A transaction-scoped try: in autocommit it is released when the statement ends. */
-const TRY_XACT_LOCK_SQL =
-	"SELECT pg_try_advisory_xact_lock($1::int4, $2::int4) AS acquired, pg_backend_pid() AS pid";
+/** Transaction-scoped: released at the end of its transaction, never left on a pooled connection. */
+const TRY_XACT_LOCK_SQL = "SELECT pg_try_advisory_xact_lock($1::int4, $2::int4) AS acquired";
 /** The holders of the two-key advisory lock in the current database. */
 const HOLDERS_SQL = `SELECT l.pid FROM pg_locks l
 WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 2
   AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
   AND l.classid = ($1::int4)::oid AND l.objid = ($2::int4)::oid`;
 
-interface Identity {
+/** The parts of a connection's identity the proof compares. */
+export interface Identity {
 	readonly name: string;
 	readonly oid: string;
 	readonly recovery: boolean;
@@ -85,7 +88,12 @@ function identityOf(rows: readonly Readonly<Record<string, unknown>>[], side: st
 	};
 }
 
-function compareIdentity(pool: Identity, other: Identity, side: string): void {
+/**
+ * Internal: compare storage.pool's identity with another side's. A standby on either side is
+ * refused first: advisory locks work on a hot standby, so `pg_is_in_recovery()` is the only guard
+ * against proving the shared database on one.
+ */
+export function compareIdentity(pool: Identity, other: Identity, side: string): void {
 	if (pool.recovery)
 		throw databaseMismatch("storage.pool reaches a server in recovery (a standby)");
 	if (other.recovery) throw databaseMismatch(`${side} reaches a server in recovery (a standby)`);
@@ -122,127 +130,209 @@ function randomKey(): [number, number] {
 	return [(words[0] ?? 0) >>> 1, (words[1] ?? 0) >>> 1];
 }
 
+/** How long a rollback may take after the deadline before the connection is destroyed instead. */
+const ROLLBACK_GRACE_MS = 2_000;
+
+/**
+ * Bound a proof transaction on the server: every statement and lock wait ends by the deadline
+ * (`ms` from now). Idling is bounded later, as a backstop for a client that stops responding; the
+ * proof itself ends the transaction first.
+ */
+function boundSql(ms: number): string {
+	const bound = Math.max(1, Math.ceil(ms));
+	const idle = bound + ROLLBACK_GRACE_MS * 2;
+	return `SELECT set_config('statement_timeout', '${bound}', true), set_config('lock_timeout', '${bound}', true), set_config('idle_in_transaction_session_timeout', '${idle}', true)`;
+}
+
 /**
  * Prove that `probe` (the application's Drizzle `db`, autocommit and inside `db.transaction`) and
- * `pool` reach the same database on the same server, and that neither is a standby:
+ * `pool` reach the same database on the same server, and that neither is a standby. Both sides work
+ * in explicit transactions and take only transaction-scoped advisory locks, reading the backend pid
+ * inside the same transaction, so nothing outlives a transaction (also behind a transaction-mode
+ * pooler, which pins one server connection per transaction):
  *
- * 1. the database name, its OID and the postmaster start time agree (and the cluster system
- *    identifier, when both sides may read it), and `pg_is_in_recovery()` is false on both;
- * 2. a pool connection takes a session advisory lock on a fresh random key (another key is drawn
- *    if someone else holds it). Through `db`, `pg_locks` of `db`'s current database shows that
- *    lock held by exactly that pool connection's pid, and `db` cannot take it. The pool
- *    connection releases it;
- * 3. inside a `db` transaction, `db` takes the same key as a transaction lock. Through the pool,
- *    `pg_locks` shows it held by that transaction's pid and the pool connection cannot take it.
- *    After the transaction commits, the pool connection can take it again (and releases it).
+ * 1. the pool opens a transaction on one checked-out connection and reads its identity: database
+ *    name, OID, postmaster start time (as epoch), pid, and `pg_is_in_recovery()`; `db` reads the
+ *    same in autocommit (and the cluster system identifier is compared when both may read it);
+ * 2. the pool's transaction takes a transaction lock on a fresh random key;
+ * 3. inside a `db` transaction, `db` reads its identity, sees in `pg_locks` the pool's key held by
+ *    exactly the pool transaction's pid, fails to take it, and takes a second fresh key; the pool's
+ *    transaction then sees that key held by exactly the `db` transaction's pid and fails to take it.
  *
  * A lock is visible to another session only inside the same database of the same server, so a
- * coincidental holder of the key elsewhere cannot satisfy steps 2 and 3. Every lock and connection
- * is released on every path; on any error the pool connection is destroyed rather than returned.
- * Needs two connections at once: one from `pool`, one through `db`.
+ * coincidental holder of a key elsewhere cannot satisfy step 3. Both transactions bound their own
+ * server-side life to the deadline (`statement_timeout`, `lock_timeout`,
+ * `idle_in_transaction_session_timeout`). The pool connection is committed and released on success
+ * and destroyed on any failure. When the deadline passes, the pool connection is destroyed (its
+ * transaction and lock end with it); if the `db` transaction had begun, the proof waits for it to
+ * end (each of its further statements fails at once) before refusing, so it never returns while
+ * either of its transactions holds a lock. Needs two connections at once: one from `pool`, one
+ * through `db`.
  */
 export async function proveSameDatabase(
 	pool: ProofPool,
 	internals: DrizzleBindingInternals,
 ): Promise<void> {
+	const deadlineAt = Date.now() + proofTimeoutMs;
+	const remaining = () => Math.max(1, deadlineAt - Date.now());
 	let client: PoolClient | undefined;
 	let released = false;
 	let abandoned = false;
+	/** "open" from the first statement of the db transaction until `db.transaction` settles. */
+	const dbTransaction: { state: "none" | "open" | "closed" } = { state: "none" };
+	let inTransaction = false;
 	const release = (destroy: boolean) => {
 		if (client === undefined || released) return;
 		released = true;
 		client.release(destroy ? true : undefined);
+	};
+	/**
+	 * End the pool transaction before returning: ROLLBACK (queued after a statement still running,
+	 * which the server ends by the deadline), then give the connection back. A rollback that fails
+	 * or does not finish within the grace destroys the connection instead.
+	 */
+	const rollbackOrDestroy = async (): Promise<void> => {
+		const held = client;
+		if (held === undefined || released) return;
+		if (!inTransaction) return release(false);
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const ok = await Promise.race([
+			held.query("ROLLBACK").then(
+				() => true,
+				() => false,
+			),
+			new Promise<boolean>((resolve) => {
+				timer = setTimeout(() => resolve(false), ROLLBACK_GRACE_MS);
+			}),
+		]);
+		clearTimeout(timer);
+		release(!ok);
 	};
 	const onPool = async (text: string, values: unknown[] = []) => {
 		if (abandoned || released || client === undefined)
 			throw databaseMismatch("the proof was abandoned");
 		return (await client.query(text, values)).rows;
 	};
+	const guarded =
+		(query: DrizzleProbeQuery): DrizzleProbeQuery =>
+		(text, values) => {
+			if (abandoned) return Promise.reject(databaseMismatch("the proof was abandoned"));
+			return query(text, values);
+		};
 	const proof = async (): Promise<void> => {
 		const probe = internals.probe;
-		client = await pool.connect();
+		const connected = await pool.connect();
+		client = connected;
 		if (abandoned) {
 			// The deadline passed while the pool was exhausted: give the late connection back at once.
 			release(true);
 			return;
 		}
-		const poolIdentity = identityOf(await onPool(IDENTITY_SQL), "storage.pool");
-		const dbIdentity = identityOf(await probe.query(IDENTITY_SQL), "the Drizzle database");
-		compareIdentity(poolIdentity, dbIdentity, "the Drizzle database");
+		// Read before the transaction: without the privilege it fails, which would abort it.
 		const poolSystem = await systemIdentifier(() => onPool(SYSTEM_SQL));
-		const dbSystem = await systemIdentifier(() => probe.query(SYSTEM_SQL));
+		inTransaction = true;
+		await onPool("BEGIN");
+		await onPool(boundSql(remaining()));
+		const poolIdentity = identityOf(await onPool(IDENTITY_SQL), "storage.pool");
+		const dbQuery = guarded(probe.query);
+		compareIdentity(
+			poolIdentity,
+			identityOf(await dbQuery(IDENTITY_SQL), "the Drizzle database"),
+			"the Drizzle database",
+		);
+		const dbSystem = await systemIdentifier(() => dbQuery(SYSTEM_SQL));
 		if (poolSystem !== undefined && dbSystem !== undefined && poolSystem !== dbSystem)
 			throw databaseMismatch("storage.pool and the Drizzle database are different clusters");
-		// Step 2: the pool holds, `db` observes.
-		let key: [number, number] | undefined;
-		for (let attempt = 0; attempt < 5 && key === undefined; attempt++) {
-			const candidate = randomKey();
-			if (flag(await onPool(TRY_LOCK_SQL, candidate), "acquired")) key = candidate;
+		const poolKey = await freeKey((key) => onPool(TRY_XACT_LOCK_SQL, key));
+		try {
+			await probe.transaction(async (raw) => {
+				dbTransaction.state = "open";
+				const query = guarded(raw);
+				await query(boundSql(remaining()));
+				const dbIdentity = identityOf(await query(IDENTITY_SQL), "a Drizzle transaction");
+				compareIdentity(poolIdentity, dbIdentity, "a Drizzle transaction");
+				const seen = pids(await query(HOLDERS_SQL, poolKey));
+				if (seen.size !== 1 || !seen.has(poolIdentity.pid))
+					throw databaseMismatch("the Drizzle database does not see storage.pool's advisory lock");
+				if (flag(await query(TRY_XACT_LOCK_SQL, poolKey), "acquired"))
+					throw databaseMismatch("the Drizzle database took a lock storage.pool holds");
+				const dbKey = await freeKey((key) => query(TRY_XACT_LOCK_SQL, key));
+				const holders = pids(await onPool(HOLDERS_SQL, dbKey));
+				if (holders.size !== 1 || !holders.has(dbIdentity.pid))
+					throw databaseMismatch("storage.pool does not see a Drizzle transaction's advisory lock");
+				if (flag(await onPool(TRY_XACT_LOCK_SQL, dbKey), "acquired"))
+					throw databaseMismatch("storage.pool took a lock a Drizzle transaction holds");
+			});
+		} finally {
+			dbTransaction.state = "closed";
 		}
-		if (key === undefined) throw databaseMismatch("no free advisory lock key was found");
-		const seen = pids(await probe.query(HOLDERS_SQL, key));
-		if (seen.size !== 1 || !seen.has(poolIdentity.pid))
-			throw databaseMismatch("the Drizzle database does not see storage.pool's advisory lock");
-		if (flag(await probe.query(TRY_XACT_LOCK_SQL, key), "acquired"))
-			throw databaseMismatch("the Drizzle database took a lock storage.pool holds");
-		if (!flag(await onPool(UNLOCK_SQL, key), "released"))
-			throw databaseMismatch("storage.pool lost its advisory lock");
-		// Step 3: a `db` transaction holds, the pool observes.
-		await probe.transaction(async (query: DrizzleProbeQuery) => {
-			const held = await query(TRY_XACT_LOCK_SQL, key);
-			if (!flag(held, "acquired"))
-				throw databaseMismatch("a Drizzle transaction could not take a free advisory lock");
-			const holder = Number(held[0]?.pid);
-			compareIdentity(
-				poolIdentity,
-				identityOf(await query(IDENTITY_SQL), "a Drizzle transaction"),
-				"a Drizzle transaction",
-			);
-			const holders = pids(await onPool(HOLDERS_SQL, key));
-			if (holders.size !== 1 || !holders.has(holder))
-				throw databaseMismatch("storage.pool does not see a Drizzle transaction's advisory lock");
-			if (flag(await onPool(TRY_LOCK_SQL, key), "acquired")) {
-				await onPool(UNLOCK_SQL, key);
-				throw databaseMismatch("storage.pool took a lock a Drizzle transaction holds");
-			}
-		});
-		// After commit the transaction lock is gone: the pool takes and releases it.
-		if (!flag(await onPool(TRY_LOCK_SQL, key), "acquired"))
-			throw databaseMismatch("the Drizzle transaction's advisory lock outlived its commit");
-		if (!flag(await onPool(UNLOCK_SQL, key), "released"))
-			throw databaseMismatch("storage.pool lost its advisory lock");
+		await onPool("COMMIT");
+		inTransaction = false;
 	};
 	let timer: ReturnType<typeof setTimeout> | undefined;
-	const deadline = new Promise<never>((_, reject) => {
-		timer = setTimeout(() => {
-			abandoned = true;
-			// Destroying the connection drops any session lock and frees its pool slot, so a `db`
-			// query waiting for that slot (a shared single-connection pool) can finish.
-			release(true);
-			reject(
-				databaseMismatch(
-					`the proof did not finish within ${proofTimeoutMs} ms (it needs a pool connection and a Drizzle connection at once)`,
-				),
-			);
-		}, proofTimeoutMs);
+	const deadline = new Promise<"deadline">((resolve) => {
+		timer = setTimeout(() => resolve("deadline"), proofTimeoutMs);
 	});
 	const running = proof();
+	running.catch(() => {});
 	try {
-		await Promise.race([running, deadline]);
+		const first = await Promise.race([running.then(() => "done" as const), deadline]);
+		if (first === "deadline") {
+			abandoned = true;
+			// Roll back the pool transaction (its lock ends with it) and free its pool slot, so a `db`
+			// transaction waiting for that slot (a shared single-connection pool) can start, fail at its
+			// first statement and roll back. A statement still running ends at the deadline on the
+			// server (`statement_timeout`).
+			await rollbackOrDestroy();
+			// A `db` transaction that has begun may hold its lock: wait until it has ended. Its
+			// statements fail at once now, and the server ends a running one at the deadline.
+			if (dbTransaction.state === "open") await running.catch(() => {});
+			throw databaseMismatch(
+				`the proof did not finish within ${proofTimeoutMs} ms (it needs a pool connection and a Drizzle connection at once)`,
+			);
+		}
 		release(false);
 	} catch (error) {
-		release(true);
+		// A failure inside the `db` transaction has already rolled it back (the proof awaited it).
+		await rollbackOrDestroy();
+		// A statement the server cancelled at the deadline (`statement_timeout`), directly or wrapped by Drizzle.
+		const cancelled = (value: unknown) =>
+			(value as { readonly code?: unknown } | null)?.code === "57014";
+		if (cancelled(error) || cancelled((error as { readonly cause?: unknown } | null)?.cause))
+			throw databaseMismatch(
+				`the proof did not finish within ${proofTimeoutMs} ms (it needs a pool connection and a Drizzle connection at once)`,
+			);
 		if (error instanceof RolebookConfigurationError) throw error;
-		const failure = databaseMismatch((error as Error)?.message ?? String(error));
+		// Drizzle wraps driver errors ("Failed query: ..."): keep the driver's reason in the message.
+		const cause = (error as { readonly cause?: unknown } | null)?.cause;
+		const reason = (error as Error)?.message ?? String(error);
+		const failure = databaseMismatch(
+			cause instanceof Error && !reason.includes(cause.message)
+				? `${reason.trim()} (${cause.message})`
+				: reason,
+		);
 		(failure as { cause?: unknown }).cause = error;
 		throw failure;
 	} finally {
 		clearTimeout(timer);
-		running.catch(() => {});
 	}
 }
 
-/** The columns Rolebook reads, per table, with the PostgreSQL types it accepts. */
+/** Take a transaction lock on a fresh random key (another is drawn if someone else holds it). */
+async function freeKey(
+	tryLock: (key: [number, number]) => Promise<readonly Readonly<Record<string, unknown>>[]>,
+): Promise<[number, number]> {
+	for (let attempt = 0; attempt < 5; attempt++) {
+		const candidate = randomKey();
+		if (flag(await tryLock(candidate), "acquired")) return candidate;
+	}
+	throw databaseMismatch("no free advisory lock key was found");
+}
+
+/**
+ * The columns Rolebook reads, per table, with the PostgreSQL base types it accepts (`varchar` is
+ * `character varying`). Enum and domain types are refused: Rolebook binds these columns as text.
+ */
 const ID_TYPES = new Set(["text", "varchar", "uuid"]);
 const TEXT_TYPES = new Set(["text", "varchar", "citext"]);
 
@@ -250,7 +340,7 @@ interface Expected {
 	readonly what: string;
 	readonly table: string;
 	readonly columns: readonly { readonly name: string; readonly types: ReadonlySet<string> }[];
-	/** The column that must be a single-column primary key or unique constraint. */
+	/** The column that must be unique on its own: a primary key, unique constraint or unique index. */
 	readonly key: string;
 	/** `LOCK TABLE ... IN SHARE MODE` (member removal) needs UPDATE, DELETE or TRUNCATE. */
 	readonly lockTable: boolean;
@@ -290,22 +380,43 @@ const RELATION_SQL = `SELECT c.oid::text AS oid, c.relkind::text AS kind, n.oid:
   (has_table_privilege(c.oid, 'UPDATE') OR has_table_privilege(c.oid, 'DELETE') OR has_table_privilege(c.oid, 'TRUNCATE')) AS table_lock
 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = to_regclass($1::text)`;
 const COLUMNS_SQL = `SELECT a.attname::text AS name, a.attnum::int AS num, t.typname::text AS type,
-  has_column_privilege(a.attrelid, a.attnum, 'SELECT') AS readable
+  t.typtype::text AS kind, has_column_privilege(a.attrelid, a.attnum, 'SELECT') AS readable
 FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid
 WHERE a.attrelid = $1::oid AND a.attnum > 0 AND NOT a.attisdropped`;
-const KEY_SQL = `SELECT 1 AS present FROM pg_constraint
-WHERE conrelid = $1::oid AND contype IN ('p', 'u') AND conkey = ARRAY[$2::int2]`;
+/** A valid, non-partial unique index on exactly that column (primary keys and unique constraints have one). */
+const KEY_SQL = `SELECT 1 AS present FROM pg_index
+WHERE indrelid = $1::oid AND indisunique AND indisvalid AND indpred IS NULL AND indexprs IS NULL
+  AND indnkeyatts = 1 AND indkey[0] = $2::int2`;
 const REGCLASS_SQL = "SELECT to_regclass($1::text)::oid::text AS oid";
 
 /**
  * Check, through the pool's own role and `search_path`, that Better Auth's user and member tables
  * named by the Drizzle schema exist as tables, have each column Rolebook reads with an accepted
- * type, keep `id` as a primary key or unique column, and that the pool role may read those columns,
- * take the row locks the fences take (`FOR SHARE`) and the `SHARE` table lock member removal takes.
- * Then check that the Drizzle `db` (autocommit and in a transaction) resolves the same names to the
- * same tables. Any difference is `IDENTITY_SCHEMA_MISMATCH`.
+ * type, keep `id` unique on its own, and that the pool role may read those columns, take the row
+ * locks the fences take (`FOR SHARE`) and the `SHARE` table lock member removal takes. Then check
+ * that the Drizzle `db` (autocommit and in a transaction) resolves the same names to the same
+ * tables. Any difference, or a permission error while looking, is `IDENTITY_SCHEMA_MISMATCH`.
  */
 export async function verifyIdentitySchema(
+	query: (
+		sql: string,
+		values?: readonly (string | number)[],
+	) => Promise<{ readonly rows: readonly Readonly<Record<string, unknown>>[] }>,
+	internals: DrizzleBindingInternals,
+): Promise<void> {
+	try {
+		await verifyTables(query, internals);
+	} catch (error) {
+		// `to_regclass` of a schema-qualified name the role may not use raises instead of returning NULL.
+		if ((error as { readonly code?: unknown } | null)?.code === "42501")
+			schemaMismatch(
+				`storage.pool's role or the Drizzle database's role may not look up Better Auth's tables: ${(error as Error).message}`,
+			);
+		throw error;
+	}
+}
+
+async function verifyTables(
 	query: (
 		sql: string,
 		values?: readonly (string | number)[],
@@ -341,6 +452,10 @@ export async function verifyIdentitySchema(
 		for (const column of expected.columns) {
 			const live = columns.get(column.name);
 			if (live === undefined) schemaMismatch(`${name} has no column "${column.name}"`);
+			if (live.kind !== "b")
+				schemaMismatch(
+					`${name}."${column.name}" is ${live.kind === "e" ? "an enum" : "a domain or composite"} type (${String(live.type)}); expected one of ${[...column.types].join(", ")}`,
+				);
 			if (!column.types.has(String(live.type)))
 				schemaMismatch(
 					`${name}."${column.name}" is ${String(live.type)}, expected one of ${[...column.types].join(", ")}`,
@@ -351,7 +466,9 @@ export async function verifyIdentitySchema(
 		const keyColumn = columns.get(expected.key);
 		const { rows: keys } = await query(KEY_SQL, [oid, Number(keyColumn?.num)]);
 		if (keys.length === 0)
-			schemaMismatch(`${name}."${expected.key}" is not a primary key or unique column`);
+			schemaMismatch(
+				`${name}."${expected.key}" is not a primary key, unique constraint or unique index on that column alone`,
+			);
 		resolved.push({ name, oid });
 	}
 	const sameTables = async (run: DrizzleProbeQuery, side: string) => {
@@ -365,19 +482,60 @@ export async function verifyIdentitySchema(
 	await internals.probe.transaction((run) => sameTables(run, "a Drizzle transaction"));
 }
 
+const NAME = String.raw`(?:"(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_$]*)`;
+/** Every relation a migration statement names when it creates one: tables and indexes. */
+const CREATES = new RegExp(
+	String.raw`\bCREATE\s+(?:UNIQUE\s+)?(?:TABLE|INDEX)\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(${NAME}(?:\s*\.\s*${NAME})?)`,
+	"gi",
+);
+
+function unquote(part: string): string {
+	return part.startsWith('"') ? part.slice(1, -1).replaceAll('""', '"') : part.toLowerCase();
+}
+
 /**
- * A Rolebook table whose name is also a table of the Drizzle schema (Better Auth's or the
- * application's) would be the same relation on the shared `search_path`: refused.
+ * Internal: the relations (tables and indexes) the migration SQL creates by name, each with its
+ * schema when qualified. Names PostgreSQL picks itself (`<table>_pkey`, ...) are left out: it picks
+ * one that is free.
  */
-export function assertNoTableCollision(
-	rolebookTables: Iterable<string>,
+export function migrationRelations(
+	steps: Iterable<{ readonly sql: string }>,
+): readonly { readonly schema: string | undefined; readonly name: string }[] {
+	const found = new Map<string, { readonly schema: string | undefined; readonly name: string }>();
+	for (const step of steps)
+		for (const match of step.sql.matchAll(CREATES)) {
+			const parts = (match[1] ?? "").split(new RegExp(String.raw`\s*\.\s*(?=${NAME}$)`));
+			const relation =
+				parts.length === 2
+					? { schema: unquote(parts[0] ?? ""), name: unquote(parts[1] ?? "") }
+					: { schema: undefined, name: unquote(parts[0] ?? "") };
+			found.set(`${relation.schema ?? ""}.${relation.name}`, relation);
+		}
+	return [...found.values()];
+}
+
+/**
+ * Every relation the kit's migrations create must not be named like a relation of the Drizzle
+ * schema (Better Auth's or the application's: a table, its named indexes and keys, a view, a
+ * sequence) in the namespace it resolves to: refused before any I/O. An unqualified name on either
+ * side may resolve to any schema on the `search_path`, so it collides with that name in any schema.
+ */
+export function assertNoRelationCollision(
+	steps: Iterable<{ readonly sql: string }>,
 	internals: DrizzleBindingInternals,
 ): void {
-	const appTables = new Set(internals.schemaTables.map((table) => table.name));
-	for (const name of rolebookTables)
-		if (appTables.has(name))
+	for (const created of migrationRelations(steps))
+		for (const declared of internals.relations) {
+			if (declared.name !== created.name) continue;
+			if (
+				created.schema !== undefined &&
+				declared.schema !== undefined &&
+				created.schema !== declared.schema
+			)
+				continue;
 			throw new RolebookConfigurationError(
 				"MODEL_NAME_COLLISION",
-				`the Rolebook table "${name}" has the name of a table in the Drizzle schema`,
+				`the Rolebook migrations create "${created.name}", which the Drizzle schema already declares`,
 			);
+		}
 }

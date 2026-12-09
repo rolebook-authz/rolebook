@@ -1,45 +1,71 @@
 /**
- * The Drizzle PostgreSQL storage arm: `createDrizzlePostgresAuthBinding()` from
- * `@rolebook/better-auth/drizzle` and the kit on `{ dialect: "postgres", pool, authBinding }`.
- * The shared Sharing behaviour runs on this arm in `server-postgres.test.ts` and
- * `listing-postgres.test.ts`; this file covers what is specific to it: what the binding and the kit
- * refuse before any I/O, the same-database proof, the identity-schema checks against the live
- * catalog, Better Auth renames and `usePlural`, init checks, transaction boundaries between Better
- * Auth's Drizzle writes and Rolebook's fences, member removal and tenant isolation.
+ * The Drizzle PostgreSQL storage arm: `createDrizzlePostgresAuthBinding()` and
+ * `createDrizzleBetterAuthSharing()` from `@rolebook/better-auth/drizzle`. The shared Sharing
+ * behaviour runs on this arm in `server-postgres.test.ts` and `listing-postgres.test.ts`; this file
+ * covers what is specific to it: what the binding and the kit refuse before any I/O, the
+ * same-database proof (with fault injection), the identity-schema checks against the live catalog,
+ * Better Auth renames and `usePlural`, init checks, transaction boundaries between Better Auth's
+ * Drizzle writes and Rolebook's fences, member removal and tenant isolation.
  *
  * Every PostgreSQL test owns one fresh schema `rbdz_<random>` (and, where it needs one, a second
  * database or role), all removed at the end. Runs only with `ROLEBOOK_POSTGRES_TEST_URL`; the
- * refusals before I/O run without it.
+ * refusals before I/O run without it. Tests that need CREATEDB, CREATEROLE or the citext extension
+ * are skipped without them, and with `ROLEBOOK_REQUIRE_POSTGRES` set a missing capability fails the
+ * suite instead. Concurrency tests synchronize on a backend PostgreSQL reports as blocked
+ * (`pg_blocking_pids()`), never on elapsed time.
  */
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { createHmacInvitationTokens } from "@rolebook/sharing";
+import { createPgExecutor } from "@rolebook/sharing-postgres";
 import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { prismaAdapter } from "better-auth/adapters/prisma";
+import { getAuthTables } from "better-auth/db";
 import { organization } from "better-auth/plugins";
 import { drizzle as drizzleSqlite } from "drizzle-orm/bun-sqlite";
+import { NoopCache } from "drizzle-orm/cache/core";
 import { drizzle as drizzleMysqlProxy } from "drizzle-orm/mysql-proxy";
 import { drizzle as drizzleNodePg, type NodePgDatabase } from "drizzle-orm/node-postgres";
-import { boolean, pgTable, text, withReplicas } from "drizzle-orm/pg-core";
+import {
+	boolean,
+	customType,
+	index,
+	pgEnum,
+	pgTable,
+	text,
+	timestamp,
+	withReplicas,
+} from "drizzle-orm/pg-core";
 import { drizzle as drizzlePgProxy } from "drizzle-orm/pg-proxy";
 import pg from "pg";
 import { drizzleBindingInternals, type DrizzleProbeQuery } from "../src/drizzle-binding.js";
-import { proveSameDatabase, useDrizzleProofTimeout } from "../src/drizzle-proof.js";
 import {
+	compareIdentity,
+	type Identity,
+	migrationRelations,
+	proveSameDatabase,
+	useDrizzleProofTimeout,
+} from "../src/drizzle-proof.js";
+import {
+	type CreateDrizzleBetterAuthSharingOptions,
 	type CreateDrizzlePostgresAuthBindingOptions,
+	createDrizzleBetterAuthSharing,
 	createDrizzlePostgresAuthBinding,
 	type DrizzlePostgresAuthBinding,
 } from "../src/drizzle.js";
 import {
-	type BetterAuthSharingKit,
-	type CreateBetterAuthSharingOptions,
+	type AnyBetterAuthSharingKit,
 	createBetterAuthSharing,
 	getRolebookMigrations,
 	RolebookConfigurationError,
 	removeMemberAccess,
 	rolebook,
 } from "../src/index.js";
+import {
+	createPostgresBetterAuthSharing,
+	type PostgresBetterAuthSharingKit,
+} from "../src/postgres.js";
 import {
 	Agent,
 	type Auth,
@@ -67,6 +93,35 @@ import { migrateBetterAuth, POSTGRES_URL } from "./pg.js";
 
 const TIMEOUT = 60_000;
 const PROJECT = { type: "project", id: "p1" } as const;
+const REQUIRED = /^(1|true|yes|on)$/i.test(process.env.ROLEBOOK_REQUIRE_POSTGRES?.trim() ?? "");
+
+/** What the test role may do on the test server; a missing capability skips (or, required, fails). */
+const CAPS = await (async () => {
+	if (POSTGRES_URL === undefined) return { createdb: false, createrole: false, citext: false };
+	const client = new pg.Client({ connectionString: POSTGRES_URL });
+	await client.connect();
+	try {
+		const { rows } = await client.query(
+			`SELECT r.rolsuper OR r.rolcreatedb AS createdb, r.rolsuper OR r.rolcreaterole AS createrole,
+  EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'citext') AS citext
+FROM pg_roles r WHERE r.rolname = current_user`,
+		);
+		return {
+			createdb: rows[0]?.createdb === true,
+			createrole: rows[0]?.createrole === true,
+			citext: rows[0]?.citext === true,
+		};
+	} finally {
+		await client.end();
+	}
+})();
+if (REQUIRED && POSTGRES_URL !== undefined)
+	for (const [capability, present] of Object.entries(CAPS))
+		if (!present)
+			throw new Error(
+				`ROLEBOOK_REQUIRE_POSTGRES is set but the test server lacks ${capability}, which the Drizzle suite needs`,
+			);
+const WITH_PG = POSTGRES_URL !== undefined;
 
 function suffix(): string {
 	return crypto.randomUUID().replaceAll("-", "").slice(0, 12);
@@ -84,8 +139,8 @@ async function refusal(
 	throw new Error("expected a configuration refusal");
 }
 
-type KitOptions = CreateBetterAuthSharingOptions<typeof resources>;
-type Kit = BetterAuthSharingKit<typeof resources>;
+type KitOptions = CreateDrizzleBetterAuthSharingOptions<typeof resources>;
+type Kit = PostgresBetterAuthSharingKit<typeof resources>;
 
 function kitOptions(
 	storage: KitOptions["storage"],
@@ -104,52 +159,88 @@ function kitOptions(
 	};
 }
 
-/** A Drizzle PostgreSQL database that never reaches a server: construction refusals only. */
-function offlineDb() {
-	return drizzlePgProxy(async () => {
-		throw new Error("no database in this test");
-	});
-}
-
+/** A pool that is never connected: construction refusals only. */
 const offlinePool = {
 	connect: async () => {
 		throw new Error("no database in this test");
 	},
 };
 
+/** A Drizzle node-postgres database over a pool that never connects (nothing here queries it). */
+function offlineDb(config: Record<string, unknown> = {}) {
+	return drizzleNodePg({
+		client: new pg.Pool({ connectionString: "postgres://nobody@127.0.0.1:9/none" }),
+		...config,
+	});
+}
+
 function grant(subject: { type: string; id: string }, role: string, idempotencyKey: string) {
 	return { command: { kind: "grantRole", resource: PROJECT, subject, role, idempotencyKey } };
 }
 
+function identity(overrides: Partial<Identity> = {}): Identity {
+	return {
+		name: "app",
+		oid: "16384",
+		recovery: false,
+		started: "1765000000.123456",
+		pid: 1,
+		...overrides,
+	};
+}
+
+/** A Drizzle query cache that caches every query (`strategy: "all"`) in memory. */
+class MemoryCache extends NoopCache {
+	readonly entries = new Map<string, unknown>();
+	override strategy(): "all" {
+		return "all";
+	}
+	override async get(key: string) {
+		return this.entries.get(key) as never;
+	}
+	override async put(key: string, response: unknown) {
+		this.entries.set(key, response);
+	}
+}
+
 describe("Drizzle binding and kit: refusals before any I/O", () => {
-	test("a SQLite or MySQL Drizzle database, or SQLite tables, is ADAPTER_UNSUPPORTED", async () => {
+	test("a SQLite or MySQL Drizzle database, SQLite tables, a replica router or a non-database is ADAPTER_UNSUPPORTED", async () => {
 		const sqlite = drizzleSqlite({ client: new Database(":memory:"), schema: sqliteSchema });
+		const code = async (options: CreateDrizzlePostgresAuthBindingOptions) =>
+			(await refusal(() => createDrizzlePostgresAuthBinding(options))).code;
+		expect(await code({ db: sqlite, schema: sqliteSchema })).toBe("ADAPTER_UNSUPPORTED");
 		expect(
-			(await refusal(() => createDrizzlePostgresAuthBinding({ db: sqlite, schema: sqliteSchema })))
-				.code,
-		).toBe("ADAPTER_UNSUPPORTED");
-		const mysql = drizzleMysqlProxy(async () => ({ rows: [] }));
-		expect(
-			(await refusal(() => createDrizzlePostgresAuthBinding({ db: mysql, schema: pgSchema }))).code,
+			await code({ db: drizzleMysqlProxy(async () => ({ rows: [] })), schema: pgSchema }),
 		).toBe("ADAPTER_UNSUPPORTED");
 		// A PostgreSQL database with a SQLite schema.
-		expect(
-			(
-				await refusal(() =>
-					createDrizzlePostgresAuthBinding({ db: offlineDb(), schema: sqliteSchema }),
-				)
-			).code,
-		).toBe("ADAPTER_UNSUPPORTED");
+		expect(await code({ db: offlineDb(), schema: sqliteSchema })).toBe("ADAPTER_UNSUPPORTED");
 		// A replica-routing handle would let Better Auth read sessions from a replica.
-		const routed = withReplicas(offlineDb(), [offlineDb()]);
-		expect(
-			(await refusal(() => createDrizzlePostgresAuthBinding({ db: routed, schema: pgSchema })))
-				.code,
-		).toBe("ADAPTER_UNSUPPORTED");
-		// Not a Drizzle database at all.
-		expect(
-			(await refusal(() => createDrizzlePostgresAuthBinding({ db: {}, schema: pgSchema }))).code,
-		).toBe("ADAPTER_UNSUPPORTED");
+		expect(await code({ db: withReplicas(offlineDb(), [offlineDb()]), schema: pgSchema })).toBe(
+			"ADAPTER_UNSUPPORTED",
+		);
+		expect(await code({ db: {}, schema: pgSchema })).toBe("ADAPTER_UNSUPPORTED");
+	});
+
+	test("a driver without interactive transactions (pg-proxy here; neon-http and xata-http alike) is ADAPTER_UNSUPPORTED", async () => {
+		const proxy = drizzlePgProxy(async () => ({ rows: [] }));
+		const error = await refusal(() =>
+			createDrizzlePostgresAuthBinding({ db: proxy, schema: pgSchema }),
+		);
+		expect(error.code).toBe("ADAPTER_UNSUPPORTED");
+		expect(error.message).toContain("interactive transactions");
+	});
+
+	test("a Drizzle database with a query cache is ADAPTER_UNSUPPORTED: Better Auth's session reads must reach the database", async () => {
+		const cached = offlineDb({ cache: new MemoryCache() });
+		const error = await refusal(() =>
+			createDrizzlePostgresAuthBinding({ db: cached, schema: pgSchema }),
+		);
+		expect(error.code).toBe("ADAPTER_UNSUPPORTED");
+		expect(error.message).toContain("cache");
+		// The default (no `cache`) is accepted.
+		expect(() =>
+			createDrizzlePostgresAuthBinding({ db: offlineDb(), schema: pgSchema }),
+		).not.toThrow();
 	});
 
 	test("a missing schema or option is INVALID_OPTIONS; a schema without the tables or columns Rolebook reads is IDENTITY_SCHEMA_MISMATCH", async () => {
@@ -182,17 +273,6 @@ describe("Drizzle binding and kit: refusals before any I/O", () => {
 				})
 			).code,
 		).toBe("IDENTITY_SCHEMA_MISMATCH");
-		// emailVerified declared as text.
-		const wrongType = {
-			...pgSchema,
-			user: pgTable("user", {
-				id: text("id").primaryKey(),
-				name: text("name").notNull(),
-				email: text("email").notNull(),
-				emailVerified: text("emailVerified").notNull(),
-			}),
-		};
-		expect((await invalid({ db, schema: wrongType })).code).toBe("IDENTITY_SCHEMA_MISMATCH");
 		// A table name that is not a plain SQL identifier.
 		const odd = {
 			...pgSchema,
@@ -206,10 +286,63 @@ describe("Drizzle binding and kit: refusals before any I/O", () => {
 		expect((await invalid({ db, schema: odd })).code).toBe("IDENTITY_SCHEMA_MISMATCH");
 	});
 
+	test("the schema's entries are read once: replacing schema.member later changes neither Rolebook's mapping nor the adapter's", async () => {
+		const schema: Record<string, unknown> = { ...pgSchema };
+		const binding = createDrizzlePostgresAuthBinding({ db: offlineDb(), schema });
+		schema.member = pgTable("member_decoy", {
+			id: text("id").primaryKey(),
+			organizationId: text("organizationId").notNull(),
+			userId: text("userId").notNull(),
+			role: text("role").notNull(),
+		});
+		const internals = drizzleBindingInternals(binding);
+		expect(internals?.tables.member).toBe("member");
+		// The adapter's own schema problems check reads the same snapshot.
+		const adapter = (
+			binding.database as unknown as (options: unknown) => {
+				readonly options?: { schema?: unknown };
+			}
+		)({ plugins: [organization()] });
+		const adapterSchema = adapter.options?.schema as Record<string, unknown> | undefined;
+		expect(adapterSchema?.member).toBe(pgSchema.member);
+		expect(Object.isFrozen(adapterSchema)).toBe(true);
+	});
+
+	test("column names follow the database's Drizzle casing: snake_case maps a key-named emailVerified to email_verified", () => {
+		const keyNamed = {
+			...pgSchema,
+			user: pgTable("user", {
+				id: text().primaryKey(),
+				name: text().notNull(),
+				email: text().notNull(),
+				emailVerified: boolean().notNull(),
+			}),
+		};
+		const snake = drizzleBindingInternals(
+			createDrizzlePostgresAuthBinding({
+				db: offlineDb({ casing: "snake_case" }),
+				schema: keyNamed,
+			}),
+		);
+		expect(snake?.tables.userEmailVerified).toBe("email_verified");
+		// Without casing the key is the name; an explicit name is never recased.
+		const plain = drizzleBindingInternals(
+			createDrizzlePostgresAuthBinding({ db: offlineDb(), schema: keyNamed }),
+		);
+		expect(plain?.tables.userEmailVerified).toBe("emailVerified");
+		const explicit = drizzleBindingInternals(
+			createDrizzlePostgresAuthBinding({
+				db: offlineDb({ casing: "snake_case" }),
+				schema: pgSchema,
+			}),
+		);
+		expect(explicit?.tables.userEmailVerified).toBe("emailVerified");
+	});
+
 	test("the binding is frozen and its brand cannot be forged: a plain object, a copy or an app-built adapter is refused", async () => {
 		const binding = createDrizzlePostgresAuthBinding({ db: offlineDb(), schema: pgSchema });
 		expect(Object.isFrozen(binding)).toBe(true);
-		expect(binding.provider).toBe("pg");
+		expect(Object.keys(binding)).toEqual(["database"]);
 		expect(typeof binding.database).toBe("function");
 		const forged = [
 			{ ...binding },
@@ -220,19 +353,14 @@ describe("Drizzle binding and kit: refusals before any I/O", () => {
 					schema: pgSchema,
 					transaction: true,
 				}),
-				provider: "pg",
 			},
 			Object.create(binding),
 		];
 		for (const authBinding of forged) {
 			const error = await refusal(
-				createBetterAuthSharing(
+				createDrizzleBetterAuthSharing(
 					kitOptions(
-						{
-							dialect: "postgres",
-							pool: offlinePool,
-							authBinding: authBinding as DrizzlePostgresAuthBinding,
-						},
+						{ pool: offlinePool, authBinding: authBinding as DrizzlePostgresAuthBinding },
 						"forged",
 					),
 				),
@@ -241,65 +369,98 @@ describe("Drizzle binding and kit: refusals before any I/O", () => {
 		}
 	});
 
-	test("with a binding: SQLite storage, teams, an executor or betterAuthTables are refused", async () => {
+	test("with a binding: another dialect, teams, an executor, betterAuthTables or a non-pool is refused, and the Kysely factories refuse a binding", async () => {
 		const authBinding = createDrizzlePostgresAuthBinding({ db: offlineDb(), schema: pgSchema });
-		const sqlite = await refusal(
-			createBetterAuthSharing(
-				kitOptions(
-					{ dialect: "sqlite", database: new Database(":memory:"), authBinding } as never,
-					"x",
-				),
-			),
+		const storage = { pool: offlinePool, authBinding } as const;
+		const code = async (options: unknown) =>
+			(await refusal(createDrizzleBetterAuthSharing(options as KitOptions))).code;
+		expect(await code(kitOptions({ ...storage, dialect: "sqlite" } as never, "x"))).toBe(
+			"ADAPTER_UNSUPPORTED",
 		);
-		expect(sqlite.code).toBe("ADAPTER_UNSUPPORTED");
-		const storage = { dialect: "postgres", pool: offlinePool, authBinding } as const;
+		expect(await code({ ...kitOptions(storage, "x"), teams: { enabled: true } })).toBe(
+			"INVALID_OPTIONS",
+		);
+		expect(
+			await code(
+				kitOptions({ ...storage, executor: { query() {}, transaction() {} } } as never, "x"),
+			),
+		).toBe("INVALID_OPTIONS");
+		expect(
+			await code({ ...kitOptions(storage, "x"), betterAuthTables: { member: "member" } }),
+		).toBe("INVALID_OPTIONS");
+		expect(await code(kitOptions({ ...storage, pool: {} }, "x"))).toBe("INVALID_OPTIONS");
+		// The binding belongs to createDrizzleBetterAuthSharing(): the Kysely factories refuse it.
+		const kyselyStorage = {
+			dialect: "postgres",
+			pool: offlinePool,
+			executor: { query() {}, transaction() {} },
+			authBinding,
+		};
+		const root = await refusal(
+			createBetterAuthSharing({ ...kitOptions(storage, "x"), storage: kyselyStorage } as never),
+		);
+		expect(root.code).toBe("INVALID_OPTIONS");
+		expect(root.message).toContain("createDrizzleBetterAuthSharing");
 		expect(
 			(
 				await refusal(
-					createBetterAuthSharing(kitOptions(storage, "x", "app", { teams: { enabled: true } })),
+					createPostgresBetterAuthSharing({
+						...kitOptions(storage, "x"),
+						storage: kyselyStorage,
+					} as never),
 				)
 			).code,
-		).toBe("INVALID_OPTIONS");
-		expect(
-			(
-				await refusal(
-					createBetterAuthSharing(
-						kitOptions({ ...storage, executor: { query() {}, transaction() {} } } as never, "x"),
-					),
-				)
-			).code,
-		).toBe("INVALID_OPTIONS");
-		expect(
-			(
-				await refusal(
-					createBetterAuthSharing(
-						kitOptions(storage, "x", "app", { betterAuthTables: { member: "member" } }),
-					),
-				)
-			).code,
-		).toBe("INVALID_OPTIONS");
-		expect(
-			(await refusal(createBetterAuthSharing(kitOptions({ ...storage, pool: {} } as never, "x"))))
-				.code,
 		).toBe("INVALID_OPTIONS");
 	});
 
-	test("a Rolebook table named like a table of the Drizzle schema is MODEL_NAME_COLLISION, before any I/O", async () => {
-		const schema = {
-			...pgSchema,
-			// The application's own table, named like the kit's member table for prefix `proj`.
-			appTable: pgTable("proj_rolebook_member", {
-				id: text("id").primaryKey(),
-				flag: boolean("flag"),
-			}),
+	test("a relation the Rolebook migrations create, named in the Drizzle schema, is MODEL_NAME_COLLISION before any I/O", async () => {
+		const column = { id: text("id").primaryKey(), flag: boolean("flag") };
+		const cases: readonly Record<string, unknown>[] = [
+			// The kit's member table for prefix `proj`.
+			{ appTable: pgTable("proj_rolebook_member", column) },
+			// The delivery origin table every sharing migration creates, though no model is registered for it.
+			{ origin: pgTable("rolebook_access_delivery_origin", column) },
+			// An index of the application's own table, named like one the migrations create.
+			{
+				notes: pgTable("notes", column, (table) => [
+					index("proj_rolebook_member_subject_idx").on(table.flag),
+				]),
+			},
+		];
+		for (const extra of cases) {
+			const authBinding = createDrizzlePostgresAuthBinding({
+				db: offlineDb(),
+				schema: { ...pgSchema, ...extra },
+			});
+			const error = await refusal(
+				createDrizzleBetterAuthSharing(kitOptions({ pool: offlinePool, authBinding }, "proj")),
+			);
+			expect(error.code).toBe("MODEL_NAME_COLLISION");
+		}
+	});
+
+	test("the identity comparison refuses a standby on either side first, then any differing name, OID or start time", () => {
+		const fails = (pool: Identity, other: Identity) => {
+			try {
+				compareIdentity(pool, other, "the Drizzle database");
+			} catch (error) {
+				expect(error).toBeInstanceOf(RolebookConfigurationError);
+				expect((error as RolebookConfigurationError).code).toBe("DATABASE_MISMATCH");
+				return (error as Error).message;
+			}
+			return undefined;
 		};
-		const authBinding = createDrizzlePostgresAuthBinding({ db: offlineDb(), schema });
-		const error = await refusal(
-			createBetterAuthSharing(
-				kitOptions({ dialect: "postgres", pool: offlinePool, authBinding }, "proj"),
-			),
+		expect(fails(identity(), identity({ pid: 2 }))).toBeUndefined();
+		// Advisory locks work on a hot standby: recovery is refused even when all else agrees.
+		expect(fails(identity({ recovery: true }), identity({ recovery: true }))).toContain(
+			"storage.pool reaches a server in recovery",
 		);
-		expect(error.code).toBe("MODEL_NAME_COLLISION");
+		expect(fails(identity(), identity({ recovery: true }))).toContain(
+			"the Drizzle database reaches a server in recovery",
+		);
+		expect(fails(identity(), identity({ name: "other" }))).toContain('"other"');
+		expect(fails(identity(), identity({ oid: "1" }))).toContain("OIDs");
+		expect(fails(identity(), identity({ started: "1765000000.123457" }))).toContain("started");
 	});
 });
 
@@ -319,24 +480,36 @@ interface Ctx {
 		binding: DrizzlePostgresAuthBinding,
 		overrides?: Partial<KitOptions> & { readonly pool?: object },
 	): Promise<Kit>;
-	auth(kit: Kit, database: unknown, extra?: Record<string, unknown>): Auth;
+	auth(kit: AnyBetterAuthSharingKit, database: unknown, extra?: Record<string, unknown>): Auth;
 	/** Relations in this schema whose name contains `rolebook`. */
 	rolebookRelations(): Promise<string[]>;
+	/** Advisory locks held in this database. */
+	advisoryLocks(): Promise<number>;
+	/** A pool to this schema with extra connection options. */
+	connect(max: number, options?: string): pg.Pool;
 }
 
 async function withSchema<T>(
 	run: (ctx: Ctx) => Promise<T>,
-	options: { readonly renamed?: boolean } = {},
+	options: { readonly renamed?: boolean; readonly migrate?: boolean } = {},
 ): Promise<T> {
 	if (POSTGRES_URL === undefined) throw new Error("ROLEBOOK_POSTGRES_TEST_URL is not set");
 	const id = suffix();
 	const schema = `rbdz_${id}`;
 	const prefix = `rbdzp_${id}`;
 	const renamed = options.renamed === true;
-	const admin = new pg.Pool({ connectionString: POSTGRES_URL, max: 2 });
+	const admin = new pg.Pool({ connectionString: POSTGRES_URL, max: 3 });
 	await admin.query(`CREATE SCHEMA "${schema}"`);
-	const connect = (max: number) =>
-		new pg.Pool({ connectionString: POSTGRES_URL, max, options: `-c search_path=${schema}` });
+	const pools: pg.Pool[] = [];
+	const connect = (max: number, extra = "") => {
+		const created = new pg.Pool({
+			connectionString: POSTGRES_URL,
+			max,
+			options: `-c search_path=${schema}${extra ? ` ${extra}` : ""}`,
+		});
+		pools.push(created);
+		return created;
+	};
 	const pool = connect(8);
 	const dbPool = connect(6);
 	const cleanups: (() => Promise<unknown>)[] = [];
@@ -353,6 +526,7 @@ async function withSchema<T>(
 		onCleanup: (cleanup) => {
 			cleanups.push(cleanup);
 		},
+		connect,
 		binding: (overrides = {}) =>
 			createDrizzlePostgresAuthBinding({
 				db,
@@ -362,13 +536,8 @@ async function withSchema<T>(
 			}),
 		kit: async (binding, overrides = {}) => {
 			const { pool: storagePool, ...rest } = overrides;
-			const kit = await createBetterAuthSharing(
-				kitOptions(
-					{ dialect: "postgres", pool: storagePool ?? pool, authBinding: binding },
-					prefix,
-					schema,
-					rest,
-				),
+			const kit = await createDrizzleBetterAuthSharing(
+				kitOptions({ pool: storagePool ?? pool, authBinding: binding }, prefix, schema, rest),
 			);
 			cleanups.push(() => kit.close());
 			return kit;
@@ -397,13 +566,21 @@ async function withSchema<T>(
 			);
 			return rows.map((row) => String(row.name));
 		},
+		advisoryLocks: async () => {
+			const { rows } = await admin.query(
+				"SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+			);
+			return rows[0].n as number;
+		},
 	};
 	try {
-		// Better Auth's tables (by its own migration) and the application's table exist first.
-		await migrateBetterAuth(pool, renamed ? RENAMED_PHYSICAL : {});
-		await pool.query(
-			"CREATE TABLE project (workspace_id text NOT NULL, id text NOT NULL, version text NOT NULL, PRIMARY KEY (workspace_id, id))",
-		);
+		if (options.migrate !== false) {
+			// Better Auth's tables (by its own migration) and the application's table exist first.
+			await migrateBetterAuth(pool, renamed ? RENAMED_PHYSICAL : {});
+			await pool.query(
+				"CREATE TABLE project (workspace_id text NOT NULL, id text NOT NULL, version text NOT NULL, PRIMARY KEY (workspace_id, id))",
+			);
+		}
 		return await run(ctx);
 	} finally {
 		while (cleanups.length > 0) {
@@ -413,14 +590,32 @@ async function withSchema<T>(
 				// Best effort.
 			}
 		}
-		await pool.end();
-		await dbPool.end();
+		for (const created of pools) await created.end().catch(() => {});
 		try {
 			await admin.query(`DROP SCHEMA "${schema}" CASCADE`);
 		} finally {
 			await admin.end();
 		}
 	}
+}
+
+/** A second database on the server, with a pool to it; dropped by the returned cleanup. */
+async function otherDatabase(ctx: Ctx): Promise<{ readonly pool: pg.Pool; drop(): Promise<void> }> {
+	const name = `rbdz_db_${suffix()}`;
+	await ctx.admin.query(`CREATE DATABASE "${name}"`);
+	const url = new URL(POSTGRES_URL as string);
+	url.pathname = `/${name}`;
+	const pool = new pg.Pool({ connectionString: url.toString(), max: 4 });
+	return {
+		pool,
+		drop: async () => {
+			try {
+				await pool.end();
+			} finally {
+				await ctx.admin.query(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`);
+			}
+		},
+	};
 }
 
 /** Alice owns p1 in Acme; Bob and Carol are Acme members. */
@@ -475,71 +670,87 @@ function gate<T = void>() {
 	return { open, opened };
 }
 
-describe.skipIf(POSTGRES_URL === undefined)("Drizzle on PostgreSQL: startup proofs", () => {
-	test(
+/**
+ * Wait until PostgreSQL reports a backend of this database blocked (`pg_blocking_pids()`), by
+ * `blocker` when given, running a statement that matches `like`. Returns the blocked backend's pid.
+ */
+async function blocked(
+	ctx: Ctx,
+	options: { readonly blocker?: number; readonly like?: string } = {},
+): Promise<number> {
+	for (let attempt = 0; attempt < 1_000; attempt++) {
+		const { rows } = await ctx.admin.query(
+			`SELECT pid FROM pg_stat_activity
+WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0
+  AND ($1::int IS NULL OR $1::int = ANY (pg_blocking_pids(pid)))
+  AND ($2::text IS NULL OR query ILIKE $2::text)
+ORDER BY pid LIMIT 1`,
+			[options.blocker ?? null, options.like ?? null],
+		);
+		if (rows.length > 0) return rows[0].pid as number;
+		await Bun.sleep(10);
+	}
+	throw new Error(`no backend became blocked (${JSON.stringify(options)})`);
+}
+
+/**
+ * A session advisory lock a test holds on its own connection, which a trigger in Rolebook's
+ * transaction waits on: the transaction then holds its fences until the test releases the gate.
+ */
+async function lockGate(ctx: Ctx) {
+	const client = await ctx.admin.connect();
+	const key = Math.floor(Math.random() * 2 ** 30);
+	await client.query("SELECT pg_advisory_lock($1)", [key]);
+	const { rows } = await client.query("SELECT pg_backend_pid() AS pid");
+	let released = false;
+	const release = async () => {
+		if (released) return;
+		released = true;
+		try {
+			await client.query("SELECT pg_advisory_unlock($1)", [key]);
+		} finally {
+			client.release();
+		}
+	};
+	return { key, pid: rows[0].pid as number, release };
+}
+
+describe.skipIf(!WITH_PG)("Drizzle on PostgreSQL: startup proofs", () => {
+	test.skipIf(!CAPS.createdb)(
 		"two databases on the same server are DATABASE_MISMATCH, and nothing is created in either",
 		async () => {
 			await withSchema(async (ctx) => {
-				const other = `rbdz_db_${suffix()}`;
-				try {
-					await ctx.admin.query(`CREATE DATABASE "${other}"`);
-				} catch (error) {
-					if ((error as { code?: string }).code === "42501") {
-						console.log("SKIP two-database proof: the test role may not create databases");
-						return;
-					}
-					throw error;
-				}
-				const url = new URL(POSTGRES_URL as string);
-				url.pathname = `/${other}`;
-				const otherPool = new pg.Pool({ connectionString: url.toString(), max: 4 });
+				const other = await otherDatabase(ctx);
 				try {
 					// Better Auth's tables exist in the other database too, so only the proof can tell.
-					await migrateBetterAuth(otherPool);
-					const db = drizzleNodePg({ client: otherPool, schema: pgSchema });
+					await migrateBetterAuth(other.pool);
+					const db = drizzleNodePg({ client: other.pool, schema: pgSchema });
 					const binding = createDrizzlePostgresAuthBinding({ db, schema: pgSchema });
 					const error = await refusal(ctx.kit(binding));
 					expect(error.code).toBe("DATABASE_MISMATCH");
 					expect(await ctx.rolebookRelations()).toEqual([]);
-					const { rows } = await otherPool.query(
+					const { rows } = await other.pool.query(
 						"SELECT count(*)::int AS n FROM pg_class WHERE relname LIKE '%rolebook%'",
 					);
 					expect(rows[0].n).toBe(0);
-					// No advisory lock and no connection was left behind.
-					const { rows: locks } = await ctx.admin.query(
-						"SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory'",
-					);
-					expect(locks[0].n).toBe(0);
+					expect(await ctx.advisoryLocks()).toBe(0);
 				} finally {
-					await otherPool.end();
-					await ctx.admin.query(`DROP DATABASE IF EXISTS "${other}" WITH (FORCE)`);
+					await other.drop();
 				}
 			});
 		},
 		TIMEOUT,
 	);
 
-	test(
+	test.skipIf(!CAPS.createdb)(
 		"the advisory-lock proof alone refuses another database that reports this database's identity",
 		async () => {
 			await withSchema(async (ctx) => {
-				const other = `rbdz_db_${suffix()}`;
-				try {
-					await ctx.admin.query(`CREATE DATABASE "${other}"`);
-				} catch (error) {
-					if ((error as { code?: string }).code === "42501") {
-						console.log("SKIP impersonation proof: the test role may not create databases");
-						return;
-					}
-					throw error;
-				}
-				const url = new URL(POSTGRES_URL as string);
-				url.pathname = `/${other}`;
-				const otherPool = new pg.Pool({ connectionString: url.toString(), max: 4 });
+				const other = await otherDatabase(ctx);
 				try {
 					const real = drizzleBindingInternals(
 						createDrizzlePostgresAuthBinding({
-							db: drizzleNodePg({ client: otherPool, schema: pgSchema }),
+							db: drizzleNodePg({ client: other.pool, schema: pgSchema }),
 							schema: pgSchema,
 						}),
 					);
@@ -572,14 +783,28 @@ describe.skipIf(POSTGRES_URL === undefined)("Drizzle on PostgreSQL: startup proo
 					const honest = drizzleBindingInternals(ctx.binding());
 					if (honest === undefined) throw new Error("unregistered binding");
 					await proveSameDatabase(ctx.pool, honest);
-					const { rows: locks } = await ctx.admin.query(
-						"SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory'",
-					);
-					expect(locks[0].n).toBe(0);
+					expect(await ctx.advisoryLocks()).toBe(0);
 				} finally {
-					await otherPool.end();
-					await ctx.admin.query(`DROP DATABASE IF EXISTS "${other}" WITH (FORCE)`);
+					await other.drop();
 				}
+			});
+		},
+		TIMEOUT,
+	);
+
+	test(
+		"sessions with different TimeZone settings on one server are the same database",
+		async () => {
+			await withSchema(async (ctx) => {
+				const utc = ctx.connect(4, "-c TimeZone=UTC");
+				const kiribati = ctx.connect(4, "-c TimeZone=Pacific/Kiritimati");
+				const binding = createDrizzlePostgresAuthBinding({
+					db: drizzleNodePg({ client: kiribati, schema: pgSchema }),
+					schema: pgSchema,
+				});
+				const kit = await ctx.kit(binding, { pool: utc });
+				expect(kit.dialect).toBe("postgres");
+				expect(await ctx.advisoryLocks()).toBe(0);
 			});
 		},
 		TIMEOUT,
@@ -589,12 +814,7 @@ describe.skipIf(POSTGRES_URL === undefined)("Drizzle on PostgreSQL: startup proo
 		"a single-connection pool shared by Drizzle and Rolebook cannot be proven: DATABASE_MISMATCH within the deadline, and the pool is usable afterwards",
 		async () => {
 			await withSchema(async (ctx) => {
-				const shared = new pg.Pool({
-					connectionString: POSTGRES_URL,
-					max: 1,
-					options: `-c search_path=${ctx.schema}`,
-				});
-				ctx.onCleanup(() => shared.end());
+				const shared = ctx.connect(1);
 				const binding = createDrizzlePostgresAuthBinding({
 					db: drizzleNodePg({ client: shared, schema: pgSchema }),
 					schema: pgSchema,
@@ -610,6 +830,123 @@ describe.skipIf(POSTGRES_URL === undefined)("Drizzle on PostgreSQL: startup proo
 				const { rows } = await shared.query("SELECT 1 AS one");
 				expect(rows[0].one).toBe(1);
 				expect(await ctx.rolebookRelations()).toEqual([]);
+				expect(await ctx.advisoryLocks()).toBe(0);
+			});
+		},
+		TIMEOUT,
+	);
+
+	test(
+		"a deadline that passes while the Drizzle transaction holds its lock: the proof returns only after that transaction ended, and no lock or pool connection is left",
+		async () => {
+			await withSchema(async (ctx) => {
+				const binding = ctx.binding();
+				const internals = drizzleBindingInternals(binding);
+				if (internals === undefined) throw new Error("unregistered binding");
+				// The pool side's check of the Drizzle transaction's lock stalls on the server.
+				const stalling = {
+					connect: async () => {
+						const client = await ctx.pool.connect();
+						return {
+							query: (text: string, values?: unknown[]) =>
+								client.query(
+									text.includes("FROM pg_locks") ? "SELECT pg_sleep(60) AS stalled" : text,
+									text.includes("FROM pg_locks") ? [] : values,
+								),
+							release: (destroy?: boolean | Error) => client.release(destroy),
+						};
+					},
+				};
+				let dbTransactionEnded = false;
+				const observed = {
+					...internals,
+					probe: {
+						...internals.probe,
+						transaction: <T>(run: (query: DrizzleProbeQuery) => Promise<T>) =>
+							internals.probe.transaction(run).finally(() => {
+								dbTransactionEnded = true;
+							}),
+					},
+				};
+				useDrizzleProofTimeout(1_500);
+				try {
+					const error = await refusal(proveSameDatabase(stalling, observed));
+					expect(error.code).toBe("DATABASE_MISMATCH");
+					expect(error.message).toContain("did not finish");
+				} finally {
+					useDrizzleProofTimeout(undefined);
+				}
+				expect(dbTransactionEnded).toBe(true);
+				expect(await ctx.advisoryLocks()).toBe(0);
+				expect(ctx.pool.totalCount - ctx.pool.idleCount).toBe(0);
+				expect(ctx.dbPool.totalCount - ctx.dbPool.idleCount).toBe(0);
+			});
+		},
+		TIMEOUT,
+	);
+
+	test(
+		"a failure at the Drizzle transaction's BEGIN is DATABASE_MISMATCH, and the proof's own pool connection is not left checked out",
+		async () => {
+			await withSchema(async (ctx) => {
+				const failing = new pg.Pool({
+					connectionString: POSTGRES_URL,
+					max: 4,
+					options: `-c search_path=${ctx.schema}`,
+				});
+				let fail = true;
+				const checkedOut = new Set<pg.PoolClient>();
+				failing.on("release", (_error, client) => {
+					checkedOut.delete(client);
+				});
+				failing.on("acquire", (client) => {
+					checkedOut.add(client);
+					const marked = client as pg.PoolClient & { patched?: boolean };
+					if (marked.patched) return;
+					marked.patched = true;
+					const query = client.query.bind(client) as (...args: unknown[]) => unknown;
+					(client as unknown as { query: (...args: unknown[]) => unknown }).query = (
+						...args: unknown[]
+					) => {
+						const first = args[0] as string | { readonly text?: string };
+						const text = typeof first === "string" ? first : first?.text;
+						if (fail && typeof text === "string" && /^\s*begin/i.test(text))
+							return Promise.reject(new Error("injected BEGIN failure"));
+						return query(...args);
+					};
+				});
+				const binding = createDrizzlePostgresAuthBinding({
+					db: drizzleNodePg({ client: failing, schema: pgSchema }),
+					schema: pgSchema,
+				});
+				const error = await refusal(ctx.kit(binding));
+				expect(error.code).toBe("DATABASE_MISMATCH");
+				expect(error.message).toContain("injected BEGIN failure");
+				expect(ctx.pool.totalCount - ctx.pool.idleCount).toBe(0);
+				expect(await ctx.advisoryLocks()).toBe(0);
+				expect(await ctx.rolebookRelations()).toEqual([]);
+				fail = false;
+				// drizzle-orm 0.45's node-postgres transaction() runs BEGIN before its try/finally, so
+				// a failed BEGIN leaves Drizzle's own checkout borrowed (as for any Better Auth
+				// transaction); Rolebook cannot release a client it never receives. Destroy it here.
+				for (const client of checkedOut) client.release(true);
+				await failing.end();
+			});
+		},
+		TIMEOUT,
+	);
+
+	test(
+		"a Drizzle transaction handle as db is ADAPTER_UNSUPPORTED",
+		async () => {
+			await withSchema(async (ctx) => {
+				await ctx.db.transaction(async (tx) => {
+					const error = await refusal(() =>
+						createDrizzlePostgresAuthBinding({ db: tx, schema: pgSchema }),
+					);
+					expect(error.code).toBe("ADAPTER_UNSUPPORTED");
+					expect(error.message).toContain("transaction");
+				});
 			});
 		},
 		TIMEOUT,
@@ -653,11 +990,31 @@ describe.skipIf(POSTGRES_URL === undefined)("Drizzle on PostgreSQL: startup proo
 			"expected one of",
 		],
 		[
+			"emailVerified stored as text",
+			'ALTER TABLE "user" ALTER COLUMN "emailVerified" TYPE text',
+			'"emailVerified" is text',
+		],
+		[
+			"a role column of an enum type",
+			`CREATE TYPE member_role AS ENUM ('owner', 'admin', 'member'); ALTER TABLE "member" ALTER COLUMN "role" TYPE member_role USING "role"::member_role`,
+			"an enum type",
+		],
+		[
 			"a member id that is no longer a key",
 			'ALTER TABLE "member" DROP CONSTRAINT "member_pkey"',
 			"not a primary key",
 		],
+		[
+			"a member id unique only through a partial index",
+			`ALTER TABLE "member" DROP CONSTRAINT "member_pkey"; CREATE UNIQUE INDEX member_id_partial ON "member" ("id") WHERE "role" <> 'gone'`,
+			"not a primary key",
+		],
 		["a missing table", 'ALTER TABLE "member" RENAME TO "member_gone"', "does not exist"],
+		[
+			"a view in place of the member table",
+			'ALTER TABLE "member" RENAME TO "member_base"; CREATE VIEW "member" AS SELECT * FROM "member_base"',
+			"is not a table",
+		],
 	];
 	for (const [what, statement, message] of breakages)
 		test(
@@ -675,32 +1032,133 @@ describe.skipIf(POSTGRES_URL === undefined)("Drizzle on PostgreSQL: startup proo
 		);
 
 	test(
+		"a role enum declared with pgEnum in the Drizzle schema is refused by the live catalog check",
+		async () => {
+			await withSchema(async (ctx) => {
+				await ctx.pool.query(
+					`CREATE TYPE member_role AS ENUM ('owner', 'admin', 'member'); ALTER TABLE "member" ALTER COLUMN "role" TYPE member_role USING "role"::member_role`,
+				);
+				const memberRole = pgEnum("member_role", ["owner", "admin", "member"]);
+				const schema = {
+					...pgSchema,
+					member: pgTable("member", {
+						id: text("id").primaryKey(),
+						organizationId: text("organizationId").notNull(),
+						userId: text("userId").notNull(),
+						role: memberRole("role").notNull(),
+						createdAt: timestamp("createdAt").notNull(),
+					}),
+				};
+				const error = await refusal(ctx.kit(ctx.binding({ schema })));
+				expect(error.code).toBe("IDENTITY_SCHEMA_MISMATCH");
+				expect(error.message).toContain("an enum type");
+			});
+		},
+		TIMEOUT,
+	);
+
+	test(
+		"a member id unique through a plain unique index (no constraint) is accepted",
+		async () => {
+			await withSchema(async (ctx) => {
+				await ctx.pool.query(
+					'ALTER TABLE "member" DROP CONSTRAINT "member_pkey"; CREATE UNIQUE INDEX member_id_unique ON "member" ("id")',
+				);
+				const kit = await ctx.kit(ctx.binding());
+				expect(kit.dialect).toBe("postgres");
+			});
+		},
+		TIMEOUT,
+	);
+
+	test.skipIf(!CAPS.citext)(
+		"citext email, name and role columns (a Drizzle customType) are accepted, and Sharing works over them",
+		async () => {
+			await withSchema(async (ctx) => {
+				await ctx.admin.query(`CREATE EXTENSION IF NOT EXISTS citext SCHEMA "${ctx.schema}"`);
+				await ctx.pool.query(
+					'ALTER TABLE "user" ALTER COLUMN "email" TYPE citext, ALTER COLUMN "name" TYPE citext; ALTER TABLE "member" ALTER COLUMN "role" TYPE citext',
+				);
+				const citext = customType<{ data: string }>({ dataType: () => "citext" });
+				const schema = {
+					...pgSchema,
+					user: pgTable("user", {
+						id: text("id").primaryKey(),
+						name: citext("name").notNull(),
+						email: citext("email").notNull().unique(),
+						emailVerified: boolean("emailVerified").notNull(),
+						image: text("image"),
+						createdAt: timestamp("createdAt").notNull(),
+						updatedAt: timestamp("updatedAt").notNull(),
+					}),
+					member: pgTable("member", {
+						id: text("id").primaryKey(),
+						organizationId: text("organizationId").notNull(),
+						userId: text("userId").notNull(),
+						role: citext("role").notNull(),
+						createdAt: timestamp("createdAt").notNull(),
+					}),
+				};
+				const db = drizzleNodePg({ client: ctx.dbPool, schema });
+				const binding = createDrizzlePostgresAuthBinding({ db, schema });
+				const kit = await ctx.kit(binding);
+				const auth = ctx.auth(kit, binding.database);
+				const w = await world(ctx, kit, auth);
+				expect(
+					(
+						await w.alice.sharing(
+							"sharing.execute",
+							grant({ type: "user", id: w.bobUser.id }, "editor", "citext"),
+						)
+					).body,
+				).toMatchObject({ ok: true });
+			});
+		},
+		TIMEOUT,
+	);
+
+	test(
+		"with snake_case casing Rolebook checks the column Drizzle sends: an unused camelCase twin cannot satisfy it",
+		async () => {
+			await withSchema(async (ctx) => {
+				// Both spellings exist; Drizzle (snake_case, key-named columns) reads email_verified.
+				await ctx.pool.query('ALTER TABLE "user" ADD COLUMN "email_verified" text');
+				const keyNamed = {
+					...pgSchema,
+					user: pgTable("user", {
+						id: text().primaryKey(),
+						name: text().notNull(),
+						email: text().notNull(),
+						emailVerified: boolean().notNull(),
+					}),
+				};
+				const db = drizzleNodePg({ client: ctx.dbPool, schema: keyNamed, casing: "snake_case" });
+				const binding = createDrizzlePostgresAuthBinding({ db, schema: keyNamed });
+				const error = await refusal(ctx.kit(binding));
+				expect(error.code).toBe("IDENTITY_SCHEMA_MISMATCH");
+				expect(error.message).toContain('"email_verified" is text');
+				// Once the column Drizzle uses has the right type, the same binding is accepted.
+				await ctx.pool.query(
+					'ALTER TABLE "user" ALTER COLUMN "email_verified" TYPE boolean USING false',
+				);
+				expect((await ctx.kit(binding)).dialect).toBe("postgres");
+			});
+		},
+		TIMEOUT,
+	);
+
+	test.skipIf(!CAPS.createrole)(
 		"a pool role without the privileges the fences need is IDENTITY_SCHEMA_MISMATCH",
 		async () => {
 			await withSchema(async (ctx) => {
 				const role = `rbdz_role_${suffix()}`;
-				try {
-					await ctx.admin.query(`CREATE ROLE "${role}" NOLOGIN`);
-					await ctx.admin.query(`GRANT "${role}" TO CURRENT_USER`);
-				} catch (error) {
-					if ((error as { code?: string }).code === "42501") {
-						console.log("SKIP privilege proof: the test role may not create roles");
-						return;
-					}
-					throw error;
-				}
+				await ctx.admin.query(`CREATE ROLE "${role}" NOLOGIN`);
+				await ctx.admin.query(`GRANT "${role}" TO CURRENT_USER`);
 				ctx.onCleanup(async () => {
 					await ctx.admin.query(`DROP OWNED BY "${role}"`);
 					await ctx.admin.query(`DROP ROLE "${role}"`);
 				});
-				await ctx.admin.query(`GRANT USAGE ON SCHEMA "${ctx.schema}" TO "${role}"`);
-				await ctx.admin.query(`GRANT SELECT ON ALL TABLES IN SCHEMA "${ctx.schema}" TO "${role}"`);
-				const limited = new pg.Pool({
-					connectionString: POSTGRES_URL,
-					max: 4,
-					options: `-c search_path=${ctx.schema} -c role=${role}`,
-				});
-				ctx.onCleanup(() => limited.end());
+				const limited = ctx.connect(4, `-c role=${role}`);
 				const check = async (expected: string | undefined) => {
 					const attempt = ctx.kit(ctx.binding(), { pool: limited });
 					if (expected === undefined) return attempt;
@@ -709,6 +1167,10 @@ describe.skipIf(POSTGRES_URL === undefined)("Drizzle on PostgreSQL: startup proo
 					expect(error.message).toContain(expected);
 					return undefined;
 				};
+				// No USAGE on the schema: the role cannot even see Better Auth's tables.
+				await check("does not exist");
+				await ctx.admin.query(`GRANT USAGE ON SCHEMA "${ctx.schema}" TO "${role}"`);
+				await ctx.admin.query(`GRANT SELECT ON ALL TABLES IN SCHEMA "${ctx.schema}" TO "${role}"`);
 				// SELECT only: no row lock on user or member.
 				await check("FOR SHARE");
 				await ctx.admin.query(`GRANT UPDATE ("name") ON "${ctx.schema}"."user" TO "${role}"`);
@@ -732,51 +1194,115 @@ describe.skipIf(POSTGRES_URL === undefined)("Drizzle on PostgreSQL: startup proo
 	);
 
 	test(
+		"storage.pool is read once: the pool proven at construction is the pool the DDL runs on",
+		async () => {
+			await withSchema(async (ctx) => {
+				const binding = ctx.binding();
+				let reads = 0;
+				const storage = {
+					get pool() {
+						reads += 1;
+						// Any later read would get a pool that is not even connected.
+						return reads === 1 ? ctx.pool : offlinePool;
+					},
+					authBinding: binding,
+				};
+				const kit = await createDrizzleBetterAuthSharing(
+					kitOptions(storage, ctx.prefix, ctx.schema),
+				);
+				ctx.onCleanup(() => kit.close());
+				await kit.migrations.apply();
+				expect(reads).toBe(1);
+				expect(await ctx.rolebookRelations()).toContain(`${ctx.prefix}_rolebook_member`);
+			});
+		},
+		TIMEOUT,
+	);
+
+	test.skipIf(!CAPS.createdb)(
 		"the proofs run again before migration DDL: a pool that now reaches another database, or a broken catalog, applies nothing",
 		async () => {
 			await withSchema(async (ctx) => {
-				const other = `rbdz_db_${suffix()}`;
-				let otherPool: pg.Pool | undefined;
+				const other = await otherDatabase(ctx);
 				try {
-					await ctx.admin.query(`CREATE DATABASE "${other}"`);
-					const url = new URL(POSTGRES_URL as string);
-					url.pathname = `/${other}`;
-					otherPool = new pg.Pool({ connectionString: url.toString(), max: 4 });
-				} catch (error) {
-					if ((error as { code?: string }).code !== "42501") throw error;
-				}
-				// The kit's pool is a switch: the proven pool at construction, then (maybe) another.
-				let current: { connect(): Promise<unknown> } = ctx.pool;
-				const switching = { connect: () => current.connect() };
-				const binding = ctx.binding();
-				const kit = await ctx.kit(binding, { pool: switching });
-				const auth = ctx.auth(kit, binding.database);
-				if (otherPool !== undefined) {
-					await migrateBetterAuth(otherPool);
-					await otherPool.query(`CREATE SCHEMA "${ctx.schema}"`);
-					current = otherPool;
+					// The kit's pool is a switch: the proven pool at construction, then another.
+					let current: { connect(): Promise<unknown> } = ctx.pool;
+					const switching = { connect: () => current.connect() };
+					const binding = ctx.binding();
+					const kit = await ctx.kit(binding, { pool: switching });
+					const auth = ctx.auth(kit, binding.database);
+					await migrateBetterAuth(other.pool);
+					await other.pool.query(`CREATE SCHEMA "${ctx.schema}"`);
+					current = other.pool;
 					const error = await refusal(getRolebookMigrations(auth as never).apply());
 					expect(error.code).toBe("DATABASE_MISMATCH");
-					const { rows } = await otherPool.query(
+					const { rows } = await other.pool.query(
 						"SELECT count(*)::int AS n FROM pg_class WHERE relname LIKE '%rolebook%'",
 					);
 					expect(rows[0].n).toBe(0);
 					current = ctx.pool;
-				} else console.log("SKIP database switch: the test role may not create databases");
-				expect(await ctx.rolebookRelations()).toEqual([]);
-				await ctx.pool.query('ALTER TABLE "member" DROP COLUMN "role"');
-				const broken = await refusal(getRolebookMigrations(auth as never).apply());
-				expect(broken.code).toBe("IDENTITY_SCHEMA_MISMATCH");
-				expect(await ctx.rolebookRelations()).toEqual([]);
-				await otherPool?.end();
-				await ctx.admin.query(`DROP DATABASE IF EXISTS "${other}" WITH (FORCE)`).catch(() => {});
+					expect(await ctx.rolebookRelations()).toEqual([]);
+					await ctx.pool.query('ALTER TABLE "member" DROP COLUMN "role"');
+					const broken = await refusal(getRolebookMigrations(auth as never).apply());
+					expect(broken.code).toBe("IDENTITY_SCHEMA_MISMATCH");
+					expect(await ctx.rolebookRelations()).toEqual([]);
+				} finally {
+					await other.drop();
+				}
+			});
+		},
+		TIMEOUT,
+	);
+
+	test(
+		"the collision inventory covers every relation the migrations create by name",
+		async () => {
+			await withSchema(async (ctx) => {
+				const binding = ctx.binding();
+				const kit = await createDrizzleBetterAuthSharing(
+					kitOptions(
+						{
+							pool: ctx.pool,
+							authBinding: binding,
+							policyStore: { tablePrefix: `${ctx.prefix}_pol` },
+						},
+						ctx.prefix,
+						ctx.schema,
+					),
+				);
+				ctx.onCleanup(() => kit.close());
+				const relations = `SELECT c.relname::text AS name, EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conindid = c.oid) AS backs_constraint
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'i', 'I', 'S', 'v', 'm')`;
+				const before = new Set(
+					(await ctx.admin.query(relations, [ctx.schema])).rows.map((row) => row.name as string),
+				);
+				await kit.migrations.apply();
+				const inventory = new Set(migrationRelations(kit.migrations.steps).map((r) => r.name));
+				const sql = kit.migrations.compile();
+				const created = (await ctx.admin.query(relations, [ctx.schema])).rows.filter(
+					(row) => !before.has(row.name as string),
+				);
+				expect(created.length).toBeGreaterThan(0);
+				for (const row of created) {
+					const name = row.name as string;
+					// Either named by the migrations (and inventoried), or a constraint's index whose
+					// name PostgreSQL chose itself (it picks a free one).
+					if (inventory.has(name)) continue;
+					expect({ name, implicit: row.backs_constraint === true && !sql.includes(name) }).toEqual({
+						name,
+						implicit: true,
+					});
+				}
+				// The origin table is shared by every sharing kit and inventoried though no model names it.
+				expect(inventory.has("rolebook_access_delivery_origin")).toBe(true);
 			});
 		},
 		TIMEOUT,
 	);
 });
 
-describe.skipIf(POSTGRES_URL === undefined)("Drizzle on PostgreSQL: Better Auth init", () => {
+describe.skipIf(!WITH_PG)("Drizzle on PostgreSQL: Better Auth init", () => {
 	test(
 		"init accepts only the binding's own adapter: an app-built Drizzle adapter, a wrapper, Prisma, a raw pool or Kysely is refused",
 		async () => {
@@ -798,18 +1324,11 @@ describe.skipIf(POSTGRES_URL === undefined)("Drizzle on PostgreSQL: Better Auth 
 				);
 				// The pool itself: Better Auth would run on Kysely, not on the binding.
 				expect(await code(ctx.pool)).toBe("DATABASE_MISMATCH");
-				// The binding's adapter given to a Better Auth whose kit is not a Drizzle kit.
-				const kyselyKit = await createBetterAuthSharing(
-					kitOptions(
-						{
-							dialect: "postgres",
-							pool: ctx.pool,
-							executor: (await import("@rolebook/sharing-postgres")).createPgExecutor(ctx.pool),
-						},
-						`${ctx.prefix}k`,
-						ctx.schema,
-					),
-				);
+				// The binding's adapter given to a Better Auth whose kit is a Kysely kit.
+				const kyselyKit = await createBetterAuthSharing({
+					...kitOptions({ pool: ctx.pool, authBinding: binding }, `${ctx.prefix}k`, ctx.schema),
+					storage: { dialect: "postgres", pool: ctx.pool, executor: createPgExecutor(ctx.pool) },
+				} as never);
 				const kyselyAuth = betterAuth({
 					baseURL: BASE,
 					secret: SECRET,
@@ -817,7 +1336,9 @@ describe.skipIf(POSTGRES_URL === undefined)("Drizzle on PostgreSQL: Better Auth 
 					database: binding.database,
 					plugins: [organization(), rolebook(kyselyKit)],
 				});
-				expect((await refusal(kyselyAuth.$context)).code).toBe("ADAPTER_UNSUPPORTED");
+				const kysely = await refusal(kyselyAuth.$context);
+				expect(kysely.code).toBe("ADAPTER_UNSUPPORTED");
+				expect(kysely.message).toContain("createDrizzleBetterAuthSharing");
 				// The binding's own adapter is accepted.
 				await ctx.auth(kit, binding.database).$context;
 			});
@@ -846,9 +1367,94 @@ describe.skipIf(POSTGRES_URL === undefined)("Drizzle on PostgreSQL: Better Auth 
 		},
 		TIMEOUT,
 	);
+
+	test(
+		"a second Better Auth on the same binding with another member model cannot redirect the first's transactions",
+		async () => {
+			await withSchema(async (ctx) => {
+				// The alternate member table exists and holds a copy of every membership.
+				const memberAlt = pgTable("member_alt", {
+					id: text("id").primaryKey(),
+					organizationId: text("organizationId").notNull(),
+					userId: text("userId").notNull(),
+					role: text("role").notNull(),
+					createdAt: timestamp("createdAt").notNull(),
+				});
+				const schema = { ...pgSchema, member_alt: memberAlt };
+				const binding = createDrizzlePostgresAuthBinding({
+					db: drizzleNodePg({ client: ctx.dbPool, schema }),
+					schema,
+				});
+				const kit = await ctx.kit(binding);
+				const auth = ctx.auth(kit, binding.database);
+				const w = await world(ctx, kit, auth);
+				await ctx.pool.query(
+					'CREATE TABLE "member_alt" (LIKE "member" INCLUDING ALL); INSERT INTO "member_alt" SELECT * FROM "member"',
+				);
+				// A second instance (without Rolebook, so init does not refuse it) builds its adapter
+				// from the same binding with another member model.
+				const second = betterAuth({
+					baseURL: BASE,
+					secret: SECRET,
+					logger: { disabled: true },
+					database: binding.database,
+					emailAndPassword: { enabled: true },
+					telemetry: { enabled: false },
+					plugins: [organization({ schema: { member: { modelName: "member_alt" } } })],
+				});
+				await second.$context;
+				// The first instance's transaction still deletes from its own member table.
+				const adapter = (await auth.$context).adapter;
+				await adapter.transaction(async (trx) => {
+					await trx.delete({
+						model: "member",
+						where: [
+							{ field: "organizationId", value: w.acme.id },
+							{ field: "userId", value: w.bobUser.id },
+						],
+					});
+				});
+				const count = async (table: string) =>
+					(
+						await ctx.pool.query(
+							`SELECT count(*)::int AS n FROM "${table}" WHERE "userId" = $1 AND "organizationId" = $2`,
+							[w.bobUser.id, w.acme.id],
+						)
+					).rows[0].n as number;
+				expect(await count("member")).toBe(0);
+				expect(await count("member_alt")).toBe(1);
+			});
+		},
+		TIMEOUT,
+	);
+
+	test(
+		"Better Auth's schema generator plans no Rolebook table on the Drizzle arm",
+		async () => {
+			await withSchema(async (ctx) => {
+				const binding = ctx.binding();
+				const kit = await ctx.kit(binding);
+				const auth = ctx.auth(kit, binding.database);
+				// The tables Better Auth's CLI generator (`auth generate`) reads: every Rolebook table is
+				// registered with migrations disabled, which the generator skips.
+				const tables = getAuthTables((await auth.$context).options) as Record<
+					string,
+					{ readonly modelName?: string; readonly disableMigrations?: boolean }
+				>;
+				const rolebookTables = Object.entries(tables).filter(([key]) => key in kit.schema);
+				expect(rolebookTables.length).toBe(Object.keys(kit.schema).length);
+				for (const [, table] of rolebookTables) expect(table.disableMigrations).toBe(true);
+				const planned = Object.entries(tables)
+					.filter(([, table]) => table.disableMigrations !== true)
+					.map(([, table]) => table.modelName ?? "");
+				expect(planned.filter((name) => name.includes("rolebook"))).toEqual([]);
+			});
+		},
+		TIMEOUT,
+	);
 });
 
-describe.skipIf(POSTGRES_URL === undefined)("Drizzle on PostgreSQL: Sharing", () => {
+describe.skipIf(!WITH_PG)("Drizzle on PostgreSQL: Sharing", () => {
 	test(
 		"renamed models and fields with usePlural: Rolebook reads the physical tables and columns",
 		async () => {
@@ -940,58 +1546,112 @@ describe.skipIf(POSTGRES_URL === undefined)("Drizzle on PostgreSQL: Sharing", ()
 				for (const outcome of ["rollback", "commit"] as const) {
 					const removed = gate();
 					const release = gate();
-					const removal = adapter
-						.transaction(async (trx) => {
-							await trx.delete({
-								model: "member",
-								where: [
-									{ field: "organizationId", value: w.acme.id },
-									{ field: "userId", value: w.bobUser.id },
-								],
+					try {
+						const removal = adapter
+							.transaction(async (trx) => {
+								await trx.delete({
+									model: "member",
+									where: [
+										{ field: "organizationId", value: w.acme.id },
+										{ field: "userId", value: w.bobUser.id },
+									],
+								});
+								removed.open();
+								await release.opened;
+								if (outcome === "rollback") throw new Error("forced rollback");
+							})
+							.catch((error: Error) => error.message);
+						await removed.opened;
+						let settled = false;
+						const pending = w.alice
+							.sharing(
+								"sharing.execute",
+								grant({ type: "user", id: w.bobUser.id }, "viewer", `held-${outcome}`),
+							)
+							.then((result) => {
+								settled = true;
+								return result;
 							});
-							removed.open();
-							await release.opened;
-							if (outcome === "rollback") throw new Error("forced rollback");
+						// The grant's fence is blocked on the row Better Auth's open transaction deleted.
+						await blocked(ctx, { like: "%FOR SHARE%" });
+						expect(settled).toBe(false);
+						release.open();
+						await removal;
+						const result = await pending;
+						expect(result.status).toBe(200);
+						if (outcome === "rollback") {
+							expect(result.body).toMatchObject({ ok: true });
+							expect(await rolebookMembers(ctx, w.bobUser.id)).toBe(1);
+							// Clear the grant for the next round.
+							expect(
+								(
+									await w.alice.sharing("sharing.execute", {
+										command: {
+											kind: "revokeMember",
+											resource: PROJECT,
+											subject: { type: "user", id: w.bobUser.id },
+											idempotencyKey: "held-reset",
+										},
+									})
+								).body,
+							).toMatchObject({ ok: true });
+						} else {
+							expect(result.body.ok).toBe(false);
+							expect(await rolebookMembers(ctx, w.bobUser.id)).toBe(0);
+						}
+					} finally {
+						removed.open();
+						release.open();
+					}
+				}
+			});
+		},
+		TIMEOUT,
+	);
+
+	test(
+		"Better Auth's /organization/remove-member waits on a grant's FOR SHARE fence, then removes the member and the grant",
+		async () => {
+			await withSchema(async (ctx) => {
+				const binding = ctx.binding();
+				const kit = await ctx.kit(binding);
+				const auth = ctx.auth(kit, binding.database);
+				const w = await world(ctx, kit, auth);
+				const held = await lockGate(ctx);
+				try {
+					// Rolebook's grant transaction, after its fences, waits on the gate before committing.
+					await ctx.pool.query(`CREATE FUNCTION hold_grant() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM pg_advisory_xact_lock(${held.key});
+  RETURN NEW;
+END $$`);
+					await ctx.pool.query(
+						`CREATE TRIGGER hold_grant AFTER INSERT ON "${ctx.prefix}_rolebook_member" FOR EACH ROW EXECUTE FUNCTION hold_grant()`,
+					);
+					const pending = w.alice.sharing(
+						"sharing.execute",
+						grant({ type: "user", id: w.bobUser.id }, "viewer", "held-by-gate"),
+					);
+					const grantPid = await blocked(ctx, { blocker: held.pid });
+					let removedSettled = false;
+					const removal = w.alice
+						.json("/organization/remove-member", {
+							body: { memberIdOrEmail: "bob@example.test", organizationId: w.acme.id },
 						})
-						.catch((error: Error) => error.message);
-					await removed.opened;
-					let settled = false;
-					const pending = w.alice
-						.sharing(
-							"sharing.execute",
-							grant({ type: "user", id: w.bobUser.id }, "viewer", `held-${outcome}`),
-						)
 						.then((result) => {
-							settled = true;
+							removedSettled = true;
 							return result;
 						});
-					await Bun.sleep(300);
-					// The grant's fence waits on the row Better Auth's open transaction deleted.
-					expect(settled).toBe(false);
-					release.open();
-					await removal;
-					const result = await pending;
-					expect(result.status).toBe(200);
-					if (outcome === "rollback") {
-						expect(result.body).toMatchObject({ ok: true });
-						expect(await rolebookMembers(ctx, w.bobUser.id)).toBe(1);
-						// Clear the grant for the next round.
-						expect(
-							(
-								await w.alice.sharing("sharing.execute", {
-									command: {
-										kind: "revokeMember",
-										resource: PROJECT,
-										subject: { type: "user", id: w.bobUser.id },
-										idempotencyKey: "held-reset",
-									},
-								})
-							).body,
-						).toMatchObject({ ok: true });
-					} else {
-						expect(result.body.ok).toBe(false);
-						expect(await rolebookMembers(ctx, w.bobUser.id)).toBe(0);
-					}
+					// Better Auth's delete of Bob's member row is blocked by the grant's FOR SHARE lock.
+					await blocked(ctx, { blocker: grantPid });
+					expect(removedSettled).toBe(false);
+					await held.release();
+					expect((await pending).body).toMatchObject({ ok: true });
+					expect((await removal).status).toBe(200);
+					// The removal committed after the grant, and its hook revoked the new membership.
+					expect(await rolebookMembers(ctx, w.bobUser.id)).toBe(0);
+				} finally {
+					await held.release();
 				}
 			});
 		},
@@ -1008,58 +1668,58 @@ describe.skipIf(POSTGRES_URL === undefined)("Drizzle on PostgreSQL: Sharing", ()
 				const auth = ctx.auth(kit, binding.database);
 				const w = await world(ctx, kit, auth);
 				const adapter = (await auth.$context).adapter;
-				// Fail Rolebook's transaction after its membership row is written, after a pause in which
-				// the test starts a Better Auth removal of the same member.
-				await ctx.pool
-					.query(`CREATE FUNCTION fail_after_write() RETURNS trigger LANGUAGE plpgsql AS $$
+				const held = await lockGate(ctx);
+				try {
+					// Rolebook's transaction fails after its membership row is written, once the gate opens.
+					await ctx.pool
+						.query(`CREATE FUNCTION fail_after_write() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-  PERFORM pg_sleep(1.5);
+  PERFORM pg_advisory_xact_lock(${held.key});
   RAISE EXCEPTION 'forced failure after the Rolebook write';
 END $$`);
-				await ctx.pool.query(
-					`CREATE TRIGGER fail_after_write AFTER INSERT ON "${ctx.prefix}_rolebook_member" FOR EACH ROW EXECUTE FUNCTION fail_after_write()`,
-				);
-				const pending = w.alice.sharing(
-					"sharing.execute",
-					grant({ type: "user", id: w.bobUser.id }, "viewer", "fails-after-write"),
-				);
-				// Once Rolebook's transaction holds Bob's member row FOR SHARE and sleeps in the trigger,
-				// Better Auth removes Bob through its Drizzle adapter.
-				for (let waited = 0; ; waited += 25) {
-					const { rows } = await ctx.admin.query(
-						"SELECT count(*)::int AS n FROM pg_stat_activity WHERE wait_event = 'PgSleep' AND datname = current_database()",
+					await ctx.pool.query(
+						`CREATE TRIGGER fail_after_write AFTER INSERT ON "${ctx.prefix}_rolebook_member" FOR EACH ROW EXECUTE FUNCTION fail_after_write()`,
 					);
-					if (rows[0].n > 0) break;
-					if (waited > 10_000) throw new Error("the Rolebook write never reached its trigger");
-					await Bun.sleep(25);
+					const order: string[] = [];
+					const pending = w.alice
+						.sharing(
+							"sharing.execute",
+							grant({ type: "user", id: w.bobUser.id }, "viewer", "fails-after-write"),
+						)
+						.then((result) => {
+							order.push("grant");
+							return result;
+						});
+					// Rolebook's transaction holds Bob's member row FOR SHARE and waits on the gate.
+					const grantPid = await blocked(ctx, { blocker: held.pid });
+					const removal = adapter
+						.deleteMany({
+							model: "member",
+							where: [
+								{ field: "organizationId", value: w.acme.id },
+								{ field: "userId", value: w.bobUser.id },
+							],
+						})
+						.then((count) => {
+							order.push("removal");
+							return count;
+						});
+					// Better Auth's Drizzle delete is blocked by Rolebook's fence.
+					await blocked(ctx, { blocker: grantPid });
+					expect(order).toEqual([]);
+					await held.release();
+					const result = await pending;
+					expect(result.body.ok === true).toBe(false);
+					// The removal was blocked by the grant's backend until that transaction rolled back.
+					expect(await removal).toBe(1);
+					expect(await rolebookMembers(ctx, w.bobUser.id)).toBe(0);
+					const { rows } = await ctx.pool.query(
+						`SELECT count(*)::int AS n FROM "${ctx.prefix}_rolebook_idempotency" WHERE idempotency_key = 'fails-after-write'`,
+					);
+					expect(rows[0].n).toBe(0);
+				} finally {
+					await held.release();
 				}
-				let removedAt = 0;
-				const removal = adapter
-					.deleteMany({
-						model: "member",
-						where: [
-							{ field: "organizationId", value: w.acme.id },
-							{ field: "userId", value: w.bobUser.id },
-						],
-					})
-					.then((count) => {
-						removedAt = Date.now();
-						return count;
-					});
-				await Bun.sleep(300);
-				// The removal waits on the row lock Rolebook's fence holds.
-				expect(removedAt).toBe(0);
-				const result = await pending;
-				const failedAt = Date.now();
-				expect(result.body.ok === true).toBe(false);
-				expect(await removal).toBe(1);
-				// The removal committed only after Rolebook's transaction ended.
-				expect(removedAt).toBeGreaterThanOrEqual(failedAt - 50);
-				expect(await rolebookMembers(ctx, w.bobUser.id)).toBe(0);
-				const { rows } = await ctx.pool.query(
-					`SELECT count(*)::int AS n FROM "${ctx.prefix}_rolebook_idempotency" WHERE idempotency_key = 'fails-after-write'`,
-				);
-				expect(rows[0].n).toBe(0);
 			});
 		},
 		TIMEOUT,
@@ -1093,34 +1753,39 @@ END $$`);
 				// it, then sees the member and keeps the grant.
 				const inserted = gate();
 				const release = gate();
-				const rejoin = adapter.transaction(async (trx) => {
-					await trx.create({
-						model: "member",
-						data: {
-							organizationId: w.acme.id,
-							userId: w.bobUser.id,
-							role: "member",
-							createdAt: new Date(),
-						},
+				try {
+					const rejoin = adapter.transaction(async (trx) => {
+						await trx.create({
+							model: "member",
+							data: {
+								organizationId: w.acme.id,
+								userId: w.bobUser.id,
+								role: "member",
+								createdAt: new Date(),
+							},
+						});
+						inserted.open();
+						await release.opened;
 					});
+					await inserted.opened;
+					let settled = false;
+					const cleanup = removeMemberAccess(kit, {
+						organizationId: w.acme.id,
+						userId: w.bobUser.id,
+					}).then((summary) => {
+						settled = true;
+						return summary;
+					});
+					await blocked(ctx, { like: "%LOCK TABLE%" });
+					expect(settled).toBe(false);
+					release.open();
+					await rejoin;
+					expect(await cleanup).toEqual({ revoked: 0, owned: 0, refused: { MEMBER_ACTIVE: 1 } });
+					expect(await rolebookMembers(ctx, w.bobUser.id)).toBe(1);
+				} finally {
 					inserted.open();
-					await release.opened;
-				});
-				await inserted.opened;
-				let settled = false;
-				const cleanup = removeMemberAccess(kit, {
-					organizationId: w.acme.id,
-					userId: w.bobUser.id,
-				}).then((summary) => {
-					settled = true;
-					return summary;
-				});
-				await Bun.sleep(300);
-				expect(settled).toBe(false);
-				release.open();
-				await rejoin;
-				expect(await cleanup).toEqual({ revoked: 0, owned: 0, refused: { MEMBER_ACTIVE: 1 } });
-				expect(await rolebookMembers(ctx, w.bobUser.id)).toBe(1);
+					release.open();
+				}
 			});
 		},
 		TIMEOUT,
@@ -1197,10 +1862,9 @@ END $$`);
 		async () => {
 			await withSchema(async (ctx) => {
 				const binding = ctx.binding();
-				const versioned = await createBetterAuthSharing(
+				const versioned = await createDrizzleBetterAuthSharing(
 					kitOptions(
 						{
-							dialect: "postgres",
 							pool: ctx.pool,
 							authBinding: binding,
 							policyStore: { tablePrefix: `${ctx.prefix}_pol` },

@@ -8,7 +8,7 @@
  * created first (by its own migration, through a throwaway Kysely instance, since the Drizzle arm
  * verifies them at construction), Better Auth runs on `createDrizzlePostgresAuthBinding()` over a
  * Drizzle node-postgres database on a second pool to the same schema, and the kit gets
- * `{ pool, authBinding }`. The spy then records the kit's pool connections (`spyPool`).
+ * `createDrizzleBetterAuthSharing({ storage: { pool, authBinding } })`. The spy then records the kit's pool connections (`spyPool`).
  */
 import { createHmacInvitationTokens } from "@rolebook/sharing";
 import { createPgExecutor } from "@rolebook/sharing-postgres";
@@ -16,7 +16,11 @@ import { betterAuth } from "better-auth";
 import { organization } from "better-auth/plugins";
 import { drizzle } from "drizzle-orm/node-postgres";
 import pg from "pg";
-import { createDrizzlePostgresAuthBinding } from "../src/drizzle.js";
+import {
+	type CreateDrizzleBetterAuthSharingOptions,
+	createDrizzleBetterAuthSharing,
+	createDrizzlePostgresAuthBinding,
+} from "../src/drizzle.js";
 import {
 	type BetterAuthSharingKit,
 	type CreateBetterAuthSharingOptions,
@@ -110,8 +114,10 @@ export async function pgSetup(options: PgSetupOptions = {}) {
 	const drizzleArm = options.arm === "drizzle";
 	let dbPool: pg.Pool | undefined;
 	let spy: Omit<ReturnType<typeof spyPool>, "pool">;
-	let storage: CreateBetterAuthSharingOptions["storage"];
 	let database: unknown = pool;
+	let build: (
+		common: Omit<CreateBetterAuthSharingOptions<typeof resources>, "storage">,
+	) => Promise<BetterAuthSharingKit<typeof resources>>;
 	const policyStore =
 		options.policyStore === undefined
 			? {}
@@ -132,17 +138,27 @@ export async function pgSetup(options: PgSetupOptions = {}) {
 		});
 		const recorded = spyPool(pool);
 		spy = recorded;
-		storage = { dialect: "postgres", pool: recorded.pool, authBinding: binding, ...policyStore };
 		database = binding.database;
+		build = async (common) =>
+			(await createDrizzleBetterAuthSharing({
+				...(common as unknown as Omit<
+					CreateDrizzleBetterAuthSharingOptions<typeof resources>,
+					"storage"
+				>),
+				storage: { pool: recorded.pool, authBinding: binding, ...policyStore },
+			})) as unknown as BetterAuthSharingKit<typeof resources>;
 	} else {
 		const recorded = spyExecutor(createPgExecutor(pool));
 		spy = recorded;
 		const baseExecutor = options.checked ? createPgExecutor(pool) : recorded.executor;
 		const executor = options.wrapExecutor ? options.wrapExecutor(baseExecutor) : baseExecutor;
-		storage = { dialect: "postgres", pool, executor, ...policyStore };
+		build = (common) =>
+			createBetterAuthSharing({
+				...common,
+				storage: { dialect: "postgres", pool, executor, ...policyStore },
+			});
 	}
-	const kit = await createBetterAuthSharing({
-		storage,
+	const kit = await build({
 		definition: { policy, resources },
 		descriptors: { project: postgresDescriptor(schema, prefix) },
 		invitationTokens: createHmacInvitationTokens(INVITATION_KEY),

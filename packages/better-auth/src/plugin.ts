@@ -13,7 +13,11 @@ import {
 	getAuthoritativeSessionFromCtx,
 	isStateful,
 } from "better-auth/api";
-import type { DrizzleBindingInternals, DrizzleModelMapping } from "./drizzle-binding.js";
+import {
+	type DrizzleBindingInternals,
+	type DrizzleModelMapping,
+	isDrizzleBindingDatabase,
+} from "./drizzle-binding.js";
 import { RolebookConfigurationError } from "./errors.js";
 import {
 	type AnyBetterAuthSharingKit,
@@ -439,45 +443,54 @@ export function rolebook<TKit extends AnyBetterAuthSharingKit>(
 		],
 		init(ctx) {
 			const database = ctx.options.database as unknown;
-			// Only the full `better-auth` build with its built-in Kysely adapter is supported. An ORM
-			// adapter is a function or adapter object; `better-auth/minimal` has no Kysely adapter (with a
-			// direct database it throws before plugins initialize; with an adapter it reaches here).
-			const unsupported = () =>
-				new RolebookConfigurationError(
-					"ADAPTER_UNSUPPORTED",
-					"Better Auth must be the full 'better-auth' build with its built-in Kysely database (a pg Pool or bun:sqlite Database); ORM adapters and better-auth/minimal are not supported",
-				);
 			const drizzle = kitDrizzleBinding(kit);
-			if (drizzle === undefined) {
-				if (isAdapter(database)) throw unsupported();
-			} else if (database !== kit.database) {
-				// A Drizzle kit accepts exactly the adapter its binding built: not an adapter the
-				// application built itself, not a wrapper around the binding's, not a raw pool.
-				if (isAdapter(database))
-					throw new RolebookConfigurationError(
-						"ADAPTER_UNSUPPORTED",
-						"betterAuth({ database }) must be the Drizzle auth binding's own database (binding.database); an application-built or wrapped adapter is refused",
-					);
-				throw new RolebookConfigurationError(
-					"DATABASE_MISMATCH",
-					"betterAuth({ database }) must be the Drizzle auth binding's database (binding.database)",
-				);
-			}
-			if (!isStateful({ context: ctx } as never))
-				throw new RolebookConfigurationError(
+			const stateless = () =>
+				new RolebookConfigurationError(
 					"STATELESS_SESSIONS_UNSUPPORTED",
 					"sessions must be stored server-side so revocation is authoritative",
 				);
-			if (
-				(ctx.adapter as { readonly id?: unknown } | undefined)?.id !==
-				(drizzle === undefined ? "kysely" : "drizzle")
-			)
-				throw unsupported();
-			if (database !== kit.database)
-				throw new RolebookConfigurationError(
-					"DATABASE_MISMATCH",
-					"betterAuth({ database }) must be the same object as the kit's storage pool or database",
-				);
+			if (drizzle === undefined) {
+				// A kit from createBetterAuthSharing(): only the full `better-auth` build with its
+				// built-in Kysely database. An ORM adapter is a function or adapter object;
+				// `better-auth/minimal` has no Kysely adapter (with a direct database it throws before
+				// plugins initialize; with an adapter it reaches here and is refused as one).
+				const unsupported = () =>
+					new RolebookConfigurationError(
+						"ADAPTER_UNSUPPORTED",
+						isDrizzleBindingDatabase(database)
+							? "betterAuth({ database }) is a Drizzle auth binding's database, but this kit was built by createBetterAuthSharing() for Better Auth's built-in Kysely database; build it with createDrizzleBetterAuthSharing({ storage: { pool, authBinding } }) from @rolebook/better-auth/drizzle"
+							: "Better Auth must be the full 'better-auth' build with its built-in Kysely database (a pg Pool or bun:sqlite Database); ORM adapters are supported only through @rolebook/better-auth/drizzle (Drizzle on PostgreSQL)",
+					);
+				if (isAdapter(database)) throw unsupported();
+				if (!isStateful({ context: ctx } as never)) throw stateless();
+				if ((ctx.adapter as { readonly id?: unknown } | undefined)?.id !== "kysely")
+					throw unsupported();
+				if (database !== kit.database)
+					throw new RolebookConfigurationError(
+						"DATABASE_MISMATCH",
+						"betterAuth({ database }) must be the same object as the kit's storage pool or database",
+					);
+			} else {
+				// A Drizzle kit accepts exactly the adapter its binding built: not an adapter the
+				// application built itself, not a wrapper around the binding's, not a raw pool.
+				if (database !== kit.database) {
+					if (isAdapter(database))
+						throw new RolebookConfigurationError(
+							"ADAPTER_UNSUPPORTED",
+							"betterAuth({ database }) must be the Drizzle auth binding's own database (binding.database); an application-built or wrapped adapter is refused",
+						);
+					throw new RolebookConfigurationError(
+						"DATABASE_MISMATCH",
+						"betterAuth({ database }) must be the Drizzle auth binding's database (binding.database)",
+					);
+				}
+				if (!isStateful({ context: ctx } as never)) throw stateless();
+				if ((ctx.adapter as { readonly id?: unknown } | undefined)?.id !== "drizzle")
+					throw new RolebookConfigurationError(
+						"ADAPTER_UNSUPPORTED",
+						"Better Auth did not build the Drizzle auth binding's adapter",
+					);
+			}
 			if (!(ctx.options.plugins ?? []).some((plugin) => plugin.id === "organization"))
 				throw new RolebookConfigurationError(
 					"ORGANIZATION_PLUGIN_REQUIRED",
