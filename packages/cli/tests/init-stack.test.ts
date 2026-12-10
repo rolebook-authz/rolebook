@@ -253,6 +253,79 @@ describe("init plans", () => {
 		expect(refused.stderr).toContain("--db is a resource sharing option: use --mode sharing");
 	});
 
+	test("Sharing is added at ^2.0.0 for a new project, at 1.x beside a declared companion that predates Sharing 2", async () => {
+		const sharing = (plan: { dependencies: { name: string; range: string }[] }) =>
+			plan.dependencies.find((pkg) => pkg.name === "@rolebook/sharing");
+		const plan = async (files: Record<string, string | object>) =>
+			(
+				await init(
+					["--json", "--dry-run", "--mode", "sharing", "--db", "postgres", "--auth", "custom"],
+					{
+						cwd: project(files),
+					},
+				)
+			).json();
+		// A new project: Sharing 2 and every companion at its first release that accepts it.
+		const fresh = await plan({ "package.json": { dependencies: {} } });
+		expect(sharing(fresh)).toEqual({ name: "@rolebook/sharing", range: "^2.0.0", status: "add" });
+		expect(fresh.notes.some((note: string) => note.includes("@rolebook/sharing is added"))).toBe(
+			false,
+		);
+		// A companion pinned at 1.1.0 (installed), and one whose declared range starts there.
+		for (const files of [
+			{
+				"package.json": { dependencies: { "@rolebook/server": "1.1.0" } },
+				"node_modules/@rolebook/server/package.json": {
+					name: "@rolebook/server",
+					version: "1.1.0",
+				},
+			},
+			{ "package.json": { dependencies: { "@rolebook/server": "~1.1.0" } } },
+			// A range init cannot read counts as one that may predate Sharing 2.
+			{ "package.json": { dependencies: { "@rolebook/server": "latest" } } },
+		]) {
+			const pinned = await plan(files);
+			expect(sharing(pinned)).toEqual({
+				name: "@rolebook/sharing",
+				range: "^1.1.0",
+				status: "add",
+			});
+			const note = pinned.notes.find((text: string) => text.includes("@rolebook/sharing is added"));
+			expect(note).toContain(
+				"@rolebook/sharing is added at ^1.1.0, not ^2.0.0, because @rolebook/server@",
+			);
+			expect(pinned.install.commands[0].args).toContain("@rolebook/sharing@^1.1.0");
+		}
+		// The CLI as a dev dependency below its floor counts too.
+		const cli = await plan({ "package.json": { devDependencies: { "@rolebook/cli": "^1.0.0" } } });
+		expect(sharing(cli)?.range).toBe("^1.1.0");
+		// Companions on a release that accepts Sharing 2 (installed, declared, or a later major).
+		for (const files of [
+			{
+				"package.json": { dependencies: { "@rolebook/server": "^1.1.0" } },
+				"node_modules/@rolebook/server/package.json": {
+					name: "@rolebook/server",
+					version: "1.2.0",
+				},
+			},
+			{ "package.json": { dependencies: { "@rolebook/sharing-postgres": "^1.3.0" } } },
+			{ "package.json": { dependencies: { "@rolebook/server": "2.0.0" } } },
+		]) {
+			expect(sharing(await plan(files))?.range).toBe("^2.0.0");
+		}
+		// Sharing already declared is left as it is, whatever the companions.
+		const declared = await plan({
+			"package.json": {
+				dependencies: { "@rolebook/sharing": "^1.0.0", "@rolebook/server": "1.0.0" },
+			},
+		});
+		expect(sharing(declared)).toEqual({
+			name: "@rolebook/sharing",
+			range: "^1.0.0",
+			status: "not-installed",
+		});
+	});
+
 	test("Better Auth notes its requirements, and --adapter-tests adds the testkit", async () => {
 		const dir = project({ "package.json": { dependencies: { "better-auth": "*", prisma: "*" } } });
 		const plan = (

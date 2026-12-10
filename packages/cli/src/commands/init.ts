@@ -13,6 +13,7 @@ import {
 	type Manifest,
 	SCOPED_PACKAGES,
 	readManifest,
+	satisfiesCaret,
 } from "../project.js";
 import {
 	type Mode,
@@ -20,6 +21,7 @@ import {
 	type RecipeChoices,
 	recipeFiles,
 	recipePackages,
+	SHARING_1_RANGE,
 } from "../recipes.js";
 import { safeText } from "../safe.js";
 import {
@@ -440,6 +442,33 @@ async function planPackages(
 	);
 }
 
+/**
+ * The declared `@rolebook/*` packages (beside Core and Sharing) that may be a release before their
+ * first one whose Sharing peer accepts Sharing 2, the floor `PACKAGE_RANGES` gives them: the
+ * installed version when there is one, else the lowest version the declared range allows. A range
+ * this cannot read (`*`, a union, a tag) counts as such a release. Each is named as `name@range`.
+ */
+async function sharing1Pins(
+	root: string,
+	planned: readonly PlannedPackage[],
+): Promise<readonly string[]> {
+	const pins: string[] = [];
+	for (const pkg of planned) {
+		if (pkg.status === "add" || pkg.name === CORE_PACKAGE || pkg.name === "@rolebook/sharing")
+			continue;
+		const floor = PACKAGE_RANGES[pkg.name];
+		if (floor === undefined || !pkg.name.startsWith("@rolebook/")) continue;
+		const installed = (await installedManifest(root, pkg.name))?.manifest.version;
+		const lowest = installed ?? /^[\^~=]?v?(\d+\.\d+\.\d+)$/.exec(pkg.range.trim())?.[1];
+		const major = Number(lowest?.split(".")[0]);
+		const accepts =
+			lowest !== undefined &&
+			(satisfiesCaret(lowest, floor) === true || major > Number(floor.slice(1).split(".")[0]));
+		if (!accepts) pins.push(`${pkg.name}@${installed ?? pkg.range}`);
+	}
+	return pins;
+}
+
 const SOURCE_LABEL: Readonly<Record<Source, string>> = {
 	flag: "",
 	detected: " (detected)",
@@ -596,8 +625,22 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 	const conflicts = files.filter((file) => file.status === "exists").map((file) => file.path);
 
 	const packages = recipePackages(recipe);
-	const dependencies = await planPackages(root, manifest, packages.dependencies);
+	let dependencies = await planPackages(root, manifest, packages.dependencies);
 	const devDependencies = await planPackages(root, manifest, packages.devDependencies);
+	const notes = [...choices.notes];
+	// A new project gets Sharing 2. Beside a declared Rolebook package whose release only accepts
+	// Sharing 1.x, Sharing is added at 1.x instead, so the install has no peer conflict.
+	if (dependencies.some((pkg) => pkg.name === "@rolebook/sharing" && pkg.status === "add")) {
+		const pins = await sharing1Pins(root, [...dependencies, ...devDependencies]);
+		if (pins.length > 0) {
+			dependencies = dependencies.map((pkg) =>
+				pkg.name === "@rolebook/sharing" ? { ...pkg, range: SHARING_1_RANGE } : pkg,
+			);
+			notes.push(
+				`@rolebook/sharing is added at ${SHARING_1_RANGE}, not ${PACKAGE_RANGES["@rolebook/sharing"]}, because ${pins.join(", ")} in package.json may only accept Sharing 1.x. Update ${pins.length === 1 ? "it" : "them"} to the release init adds for a new project, then @rolebook/sharing to ${PACKAGE_RANGES["@rolebook/sharing"]}, for audience-bound delegation grant writes.`,
+			);
+		}
+	}
 	const spec = (pkg: PlannedPackage) => `${pkg.name}@${pkg.range}`;
 	const commands: InstallCommand[] = installCommands(
 		choices.packageManager.value,
@@ -627,7 +670,7 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 					`Install commands (in ${root}):`,
 					...commands.map((command) => `  ${displayCommand(command)}`),
 				]),
-		...(choices.notes.length === 0 ? [] : ["Notes:", ...choices.notes.map((note) => `  ${note}`)]),
+		...(notes.length === 0 ? [] : ["Notes:", ...notes.map((note) => `  ${note}`)]),
 	]);
 
 	let write = !dryRun;
@@ -737,7 +780,7 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 			},
 			files,
 			conflicts,
-			notes: choices.notes,
+			notes,
 			nextSteps,
 		},
 		() => [

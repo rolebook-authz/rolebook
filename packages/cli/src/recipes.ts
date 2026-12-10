@@ -48,6 +48,13 @@ export const PACKAGE_RANGES: Readonly<Record<string, string>> = {
 	nanostores: "^1.3.0",
 };
 
+/**
+ * The `@rolebook/sharing` range added beside an `@rolebook/*` package the project already declares
+ * at a release whose Sharing peer is 1.x only: every Rolebook package accepts Sharing 1.1 and later
+ * 1.x releases (the test kit's floor), so the project installs without a peer conflict.
+ */
+export const SHARING_1_RANGE = "^1.1.0";
+
 export interface RecipePackages {
 	readonly dependencies: readonly string[];
 	readonly devDependencies: readonly string[];
