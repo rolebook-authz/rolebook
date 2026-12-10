@@ -983,6 +983,28 @@ member row deleted any other way (SQL, organization deletion, an import) runs no
 [`removeMemberAccess`](#removememberaccess) yourself. Pass `rolebook(kit, { memberRemoval: "retain" })`
 to keep the rows instead.
 
+The cleanup identifies the removed member from the removal's response: the `member` that
+`/organization/remove-member` answers with, or the member `/organization/leave` answers with.
+Better Auth runs after-hooks in order, the application's global `hooks.after` first and then each
+plugin's in plugin order, and each one sees the response the earlier ones left. So an **earlier**
+after-hook, another plugin's or the application's global `hooks.after`, that replaces that response
+prevents the cleanup. The hook then reports an `Error` with the message
+`Member-removal cleanup skipped because the response did not identify a removed member.` to
+`onInternalError` and leaves Better Auth's answer as it is. A refused removal (its response is an
+`APIError`, for example `401` without a session) is ordinary and not reported. An earlier after-hook
+that throws an `APIError` after a committed removal leaves the cleanup seeing an error, so it stays
+quiet; one that throws any other exception stops Better Auth's hook chain before the cleanup runs.
+In those setups call [`removeMemberAccess`](#removememberaccess) yourself with the actual removed
+organization and user IDs once the removal has committed, ideally before the same user can be added
+again.
+
+What such a skip puts at risk is limited. The removed user has no access either way, because every
+operation rechecks membership. What is lost is the revocation of their stored grants (resource
+memberships and, on a kit with [delegated operations](#delegated-operations), delegation grants),
+which come back into force if the same user is added to the organization again, and the
+`member.revoked` audit events (and `grant.revoked` for delegation grants) that the revocation would
+have written.
+
 The cleanup is an after-hook matched by the endpoint's path, so it runs after those two paths only,
 for an HTTP request and for an `auth.api` call alike (Better Auth runs after-hooks for both). With the
 default `memberRemoval: "revoke"`, the plugin's `init` checks, for each of the two paths, that the
@@ -1009,10 +1031,10 @@ Better Auth runs the hook after `auth.api` calls as after HTTP requests, and the
 handler's own path. A genuine handler marked `SERVER_ONLY`, or a removal path listed in
 `disabledPaths`, answers 404 over HTTP, so members can be removed there only through `auth.api` (for
 example `auth.api.removeMember()` or `auth.api.leaveOrganization()`), and the cleanup and its audit
-run after those calls; startup is not refused. The check does not cover a plugin that rewrites Better
-Auth's options during its own initialization (Better Auth routes the options it was created with,
-which are not visible at initialization), or a member removed by another endpoint or outside Better
-Auth, which runs no hook.
+run after those calls; startup is not refused. A plugin that rewrites Better Auth's routing options
+during its own initialization is unsupported: the check cannot see it (Better Auth routes the
+options it was created with, which are not visible at initialization). Nor does the check cover a
+member removed by another endpoint or outside Better Auth, which runs no hook.
 Without the check, the hook would never run and removed members would keep their resource
 memberships and delegation grants. With `memberRemoval: "retain"` there is no hook and no check.
 

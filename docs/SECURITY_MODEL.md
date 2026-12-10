@@ -458,6 +458,20 @@ leaves the grants live. Block rejoining until `removeMemberAccess` succeeds whil
 absent. After a rejoin, the grants can work again and cleanup reports `MEMBER_ACTIVE`. Review and
 revoke any unwanted grants explicitly.
 
+The cleanup identifies the removed member from the removal's response, as Better Auth's after-hook
+chain leaves it. An earlier after-hook (another plugin's, or the application's global `hooks.after`)
+that replaces that response prevents the cleanup, and the plugin reports
+`Member-removal cleanup skipped because the response did not identify a removed member.` through
+`onInternalError`. An earlier after-hook that throws an `APIError` after a committed removal leaves
+the cleanup seeing an error, which it treats as a refused removal and does not report; any other
+thrown exception stops the hook chain before the cleanup runs. Applications with such hooks call
+`removeMemberAccess()` themselves with the actual removed organization and user IDs after the
+removal commits, ideally before any re-add. Access is not at risk: every operation rechecks
+membership, so the removed user has none either way. What a skipped cleanup loses is the revocation
+of stored grants (resource memberships, and delegation grants on kits that enable them), which come
+back if the same user is re-added, and the `member.revoked` audit events. Routing rewrites by a
+plugin during Better Auth's initialization are unsupported: the startup check cannot see them.
+
 Each service therefore creates, narrows and revokes only grants for its own `receivingAudience`
 (ROLEBOOK-155). Where several services with different audiences share one tenant's grant store, a
 grant is managed through the service it names, and a session at one service cannot issue for, or

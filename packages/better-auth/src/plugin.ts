@@ -11,6 +11,7 @@ import {
 	createAuthEndpoint,
 	createAuthMiddleware,
 	getAuthoritativeSessionFromCtx,
+	isAPIError,
 	isStateful,
 } from "better-auth/api";
 import { RolebookConfigurationError } from "./errors.js";
@@ -336,19 +337,32 @@ export interface RolebookPluginOptions {
 /** A placeholder for the internal-error hook when the removal came from `auth.api`, not HTTP. */
 const NO_REQUEST_URL = "http://rolebook.invalid/organization/member-removed";
 
+/** Reported when an after-hook sees a removal answer that names no removed member. */
+const MEMBER_REMOVAL_UNIDENTIFIED =
+	"Member-removal cleanup skipped because the response did not identify a removed member.";
+
 /**
  * After Better Auth answered a member removal: revoke the removed user's resource memberships. The
  * removal already committed, so a cleanup failure is reported through the kit's internal-error hook
  * and never changes Better Auth's answer.
+ *
+ * The removed member is read from the answer this hook sees. An `APIError` there is an ordinary
+ * refused removal and stays quiet. Any other answer that names no removed member (an earlier
+ * after-hook replaced the response) is reported as a skipped cleanup: Rolebook cannot tell whether a
+ * removal committed, nor whom it removed.
  */
 function memberRemovalHook(kit: AnyBetterAuthSharingKit) {
 	return {
 		matcher: (context: { readonly path?: string }) =>
 			typeof context.path === "string" && MEMBER_REMOVAL_PATHS.has(context.path),
 		handler: createAuthMiddleware(async (ctx) => {
-			const removed = removedMember((ctx.context as { readonly returned?: unknown }).returned);
-			if (removed === undefined) return;
+			const returned = (ctx.context as { readonly returned?: unknown }).returned;
+			const removed = removedMember(returned);
 			const request = ctx.request instanceof Request ? ctx.request : new Request(NO_REQUEST_URL);
+			if (removed === undefined) {
+				if (!isAPIError(returned)) report(kit, new Error(MEMBER_REMOVAL_UNIDENTIFIED), request);
+				return;
+			}
 			try {
 				const summary = await removeMemberAccess(kit, removed);
 				if (Object.keys(summary.refused).length > 0) {

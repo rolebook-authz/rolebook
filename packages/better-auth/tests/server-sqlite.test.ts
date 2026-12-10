@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import { afterAll, describe, expect, test } from "bun:test";
 import { betterAuth } from "better-auth";
 import { memoryAdapter } from "better-auth/adapters/memory";
-import { createAuthEndpoint, createAuthMiddleware } from "better-auth/api";
+import { createAuthEndpoint, createAuthMiddleware, isAPIError } from "better-auth/api";
 import { getSchema } from "better-auth/db";
 import { getMigrations } from "better-auth/db/migration";
 import { customSession, organization } from "better-auth/plugins";
@@ -61,11 +61,12 @@ afterAll(cleanupAll);
 async function world(
 	auth: BetterAuthOptionsOverride = {},
 	plugins?: (kit: Awaited<ReturnType<typeof sqliteSetup>>["kit"]) => readonly unknown[],
+	kitOverrides: Parameters<typeof sqliteKitOptions>[1] = {},
 ) {
-	const setup = plugins === undefined ? await sqliteSetup({}, auth) : await customSetup();
+	const setup = plugins === undefined ? await sqliteSetup(kitOverrides, auth) : await customSetup();
 	async function customSetup() {
 		const { database, filename } = fileDatabase();
-		const kit = await createBetterAuthSharing(sqliteKitOptions(database));
+		const kit = await createBetterAuthSharing(sqliteKitOptions(database, kitOverrides));
 		onCleanup(() => kit.close());
 		return {
 			database,
@@ -1565,4 +1566,159 @@ describe("getRolebook(auth).forRequest", () => {
 			internal.findSession = findSession;
 		}
 	});
+});
+
+describe("member-removal cleanup that cannot identify the removed member", () => {
+	const SKIPPED =
+		"Member-removal cleanup skipped because the response did not identify a removed member.";
+	const REMOVAL_PATHS = new Set(["/organization/remove-member", "/organization/leave"]);
+
+	/**
+	 * A plugin listed before rolebook(kit) whose after-hook replaces every successful removal answer
+	 * with `{ ok: true }`: Rolebook's after-hook runs later and sees only the replacement.
+	 */
+	const rewriter = {
+		id: "removal-rewriter",
+		hooks: {
+			after: [
+				{
+					matcher: (context: { readonly path?: string }) =>
+						typeof context.path === "string" && REMOVAL_PATHS.has(context.path),
+					handler: createAuthMiddleware(async (ctx) => {
+						const returned = (ctx.context as { readonly returned?: unknown }).returned;
+						if (!isAPIError(returned)) return ctx.json({ ok: true });
+					}),
+				},
+			],
+		},
+	};
+
+	type Removal = "/organization/remove-member" | "/organization/leave";
+	type Via = "http" | "auth.api";
+
+	async function removalWorld(
+		plugins: (kit: Awaited<ReturnType<typeof sqliteSetup>>["kit"]) => readonly unknown[],
+	) {
+		const reports: unknown[] = [];
+		const w = await world({}, plugins, { onInternalError: (error) => void reports.push(error) });
+		await w.alice.sharing("sharing.execute", {
+			command: {
+				kind: "grantRole",
+				resource: PROJECT,
+				subject: { type: "user", id: w.bobUser.id },
+				role: "viewer",
+				idempotencyKey: "grant-before-unidentified-removal",
+			},
+		});
+		return { ...w, reports };
+	}
+
+	/** Removes Bob (Alice removes him, or Bob leaves) over HTTP or through headers-only auth.api. */
+	async function remove(
+		w: Awaited<ReturnType<typeof removalWorld>>,
+		path: Removal,
+		via: Via,
+		authenticated = true,
+	): Promise<{ readonly status: number; readonly body: unknown }> {
+		const agent = path === "/organization/remove-member" ? w.alice : w.bob;
+		const body =
+			path === "/organization/remove-member"
+				? { memberIdOrEmail: "bob@example.test", organizationId: w.acme.id }
+				: { organizationId: w.acme.id };
+		if (via === "http") {
+			const caller = authenticated ? agent : new Agent(w.auth.handler);
+			const response = await caller.request(path, { body });
+			return { status: response.status, body: await response.json().catch(() => undefined) };
+		}
+		const api = w.auth.api as unknown as Record<
+			"removeMember" | "leaveOrganization",
+			(input: { body: unknown; headers: Headers }) => Promise<unknown>
+		>;
+		const headers = new Headers(authenticated ? { cookie: agent.cookieHeader() } : {});
+		try {
+			const answer = await api[
+				path === "/organization/remove-member" ? "removeMember" : "leaveOrganization"
+			]({ body, headers });
+			return { status: 200, body: answer };
+		} catch (error) {
+			if (!isAPIError(error)) throw error;
+			return { status: (error as { readonly statusCode: number }).statusCode, body: error };
+		}
+	}
+
+	async function bobStillGranted(w: Awaited<ReturnType<typeof removalWorld>>): Promise<boolean> {
+		const described = await w.alice.sharing("sharing.describeAccess", { resource: PROJECT });
+		return JSON.stringify(described.body).includes(w.bobUser.id);
+	}
+
+	async function revocationAudited(w: Awaited<ReturnType<typeof removalWorld>>): Promise<boolean> {
+		const audit = await w.alice.sharing("sharing.auditHistory", { resource: PROJECT, limit: 10 });
+		return JSON.stringify(audit.body).includes("member.revoked");
+	}
+
+	const cases: [Removal, Via][] = [
+		["/organization/remove-member", "http"],
+		["/organization/remove-member", "auth.api"],
+		["/organization/leave", "http"],
+		["/organization/leave", "auth.api"],
+	];
+
+	test.each(cases)(
+		"%s over %s: an earlier after-hook that replaces the answer is reported once, and the grants remain",
+		async (path, via) => {
+			const w = await removalWorld((kit) => [organization(), rewriter, rolebook(kit)]);
+			const answer = await remove(w, path, via);
+			// Better Auth's answer is the rewriter's, untouched by Rolebook.
+			expect(answer).toEqual({ status: 200, body: { ok: true } });
+			expect(w.reports).toHaveLength(1);
+			expect(w.reports[0]).toBeInstanceOf(Error);
+			expect((w.reports[0] as Error).message).toBe(SKIPPED);
+			// The documented limit: the removal committed, so Bob has no access, but his stored grant was
+			// not revoked and no member.revoked event was written.
+			expect(
+				(await w.bob.sharing("sharing.authorize", { resource: PROJECT, action: "read" })).body,
+			).not.toMatchObject({ allowed: true });
+			expect(await bobStillGranted(w)).toBe(true);
+			expect(await revocationAudited(w)).toBe(false);
+			// removeMemberAccess() with the actual IDs completes the cleanup.
+			expect(
+				await removeMemberAccess(w.kit, { organizationId: w.acme.id, userId: w.bobUser.id }),
+			).toEqual({ revoked: 1, owned: 0, refused: {} });
+			expect(await bobStillGranted(w)).toBe(false);
+			expect(w.reports).toHaveLength(1);
+		},
+	);
+
+	test.each(cases)("%s over %s: an ordinary refused removal is not reported", async (path, via) => {
+		const w = await removalWorld((kit) => [organization(), rolebook(kit)]);
+		const answer = await remove(w, path, via, false);
+		expect(answer.status).toBe(401);
+		expect(w.reports).toEqual([]);
+		expect(await bobStillGranted(w)).toBe(true);
+	});
+
+	test.each(cases)(
+		"%s over %s: a normal removal cleans up and audits without a report",
+		async (path, via) => {
+			const w = await removalWorld((kit) => [organization(), rolebook(kit)]);
+			expect((await remove(w, path, via)).status).toBe(200);
+			expect(await bobStillGranted(w)).toBe(false);
+			expect(await revocationAudited(w)).toBe(true);
+			expect(w.reports).toEqual([]);
+		},
+	);
+
+	test.each(cases)(
+		'%s over %s: memberRemoval: "retain" reports nothing, even with a rewriter',
+		async (path, via) => {
+			const w = await removalWorld((kit) => [
+				organization(),
+				rewriter,
+				rolebook(kit, { memberRemoval: "retain" }),
+			]);
+			expect(await remove(w, path, via)).toEqual({ status: 200, body: { ok: true } });
+			expect(w.reports).toEqual([]);
+			expect(await bobStillGranted(w)).toBe(true);
+		},
+	);
 });

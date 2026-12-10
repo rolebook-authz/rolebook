@@ -608,6 +608,20 @@ failures (including hierarchy-enrolled tenants where direct flat adapter enumera
 changing Better Auth's answer. A member row deleted any other way runs no hook: call
 `removeMemberAccess()` yourself. `rolebook(kit, { memberRemoval: "retain" })` keeps the rows.
 
+The cleanup identifies the removed member from the removal's response. Better Auth runs the
+application's global `hooks.after` first, then each plugin's after-hooks in plugin order, so an
+earlier after-hook (another plugin's, or the global `hooks.after`) that replaces that response
+prevents the cleanup; the hook then reports
+`Member-removal cleanup skipped because the response did not identify a removed member.` to
+`onInternalError`, without changing the answer. A refused removal (an `APIError` response) is not
+reported. An earlier after-hook that throws an `APIError` after a committed removal leaves the
+cleanup seeing an error, so it stays quiet; any other thrown exception stops the hook chain before
+the cleanup runs. In those setups call `removeMemberAccess()` yourself with the actual removed
+organization and user IDs after the removal commits, ideally before any re-add. The removed user
+has no access either way, because every operation rechecks membership; what a skip loses is the
+revocation of their stored grants (delegation grants included, on kits that enable them), which
+come back if the same user is re-added, and the `member.revoked` audit events.
+
 On a kit with delegated operations it first revokes, in one transaction holding `SHARE` on Better
 Auth's `member` table, every live delegation grant in the organization whose represented subject,
 issuer or delegate is the user, each as its issuer with its subtree, and reports the count as
@@ -635,9 +649,9 @@ the hook too), startup is refused with `RolebookConfigurationError` code `BETTER
 naming the path and the reason, instead of the cleanup silently never running. A key renamed with
 the path unchanged is accepted. The HTTP method, `SERVER_ONLY` and `disabledPaths` are not read: a
 genuine handler that only `auth.api` reaches still runs the cleanup after each call, so startup is
-not refused. The check does not cover a plugin that rewrites Better Auth's options during its own
-initialization, or a
-member removed by another endpoint or outside Better Auth. With `memberRemoval: "retain"` nothing is
+not refused. A plugin that rewrites Better Auth's routing options during its own initialization is
+unsupported: the check cannot see it. Nor does the check cover a member removed by another endpoint
+or outside Better Auth. With `memberRemoval: "retain"` nothing is
 checked.
 
 ### Delegated operations
