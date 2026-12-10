@@ -27,6 +27,7 @@ import {
 import {
 	MEMBER_REMOVAL_PATHS,
 	memberRemovalHandlerProblems,
+	memberRemovalOrganizationProblem,
 	removeMemberAccess,
 	removedMember,
 } from "./member-removal.js";
@@ -682,6 +683,11 @@ export function rolebook<TKit extends AnyBetterAuthSharingKit>(
 			// for those paths are the ones Better Auth keeps (and no other function claims the path), a
 			// removal could run without the hook, or the hook after something that removed nobody.
 			if (memberRemoval === "revoke") {
+				// Exactly one organization plugin: with two, Better Auth's endpoint merge and its plugin
+				// lookup can pick different instances, so there is no single handler to check.
+				const duplicate = memberRemovalOrganizationProblem(ctx.options.plugins ?? []);
+				if (duplicate !== undefined)
+					throw new RolebookConfigurationError("BETTER_AUTH_INCOMPATIBLE", duplicate);
 				// Every plugin, in order: a later plugin can replace an organization endpoint by key. This is
 				// the plugin list visible at initialization (1.7.14 to 1.7.30 pass the same plugin objects,
 				// in order, that they merge); a plugin rewriting options during init could make them differ.

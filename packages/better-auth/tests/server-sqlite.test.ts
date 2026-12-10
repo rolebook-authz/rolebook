@@ -199,6 +199,55 @@ describe("construction and init refusals", () => {
 		expect(pluginIds(context)).toContain("rolebook");
 	});
 
+	test("automatic cleanup needs exactly one organization plugin: two instances, or one twice, are refused", async () => {
+		const { own, kit } = await ownKit();
+		const single = organization();
+		for (const [name, plugins] of [
+			["two organization() instances", [organization(), organization()]],
+			["the same instance twice", [single, single]],
+			["the same instance twice around another plugin", [single, { id: "other" }, single]],
+		] as const) {
+			const error = (await rejection(
+				createAuth(kit, own, { plugins: [...plugins, rolebook(kit)] }).$context,
+			)) as RolebookConfigurationError;
+			expect({ name, error }).toMatchObject({
+				name,
+				error: { code: "BETTER_AUTH_INCOMPATIBLE" },
+			});
+			expect(error).toBeInstanceOf(RolebookConfigurationError);
+			expect(error.message).toContain("exactly one Better Auth organization plugin");
+			expect(error.message).toContain(
+				`but ${plugins.filter((p) => p.id === "organization").length} are registered`,
+			);
+		}
+		// One instance is accepted.
+		expect(
+			pluginIds(await createAuth(kit, own, { plugins: [single, rolebook(kit)] }).$context),
+		).toContain("rolebook");
+		// Zero keeps its own code.
+		expect(
+			(
+				(await rejection(
+					createAuth(kit, own, { plugins: [rolebook(kit)] }).$context,
+				)) as RolebookConfigurationError
+			).code,
+		).toBe("ORGANIZATION_PLUGIN_REQUIRED");
+	});
+
+	test('with memberRemoval: "retain" two organization plugins start as before', async () => {
+		const { own, kit } = await ownKit();
+		const single = organization();
+		for (const plugins of [
+			[organization(), organization()],
+			[single, single],
+		]) {
+			const context = await createAuth(kit, own, {
+				plugins: [...plugins, rolebook(kit, { memberRemoval: "retain" })],
+			}).$context;
+			expect(pluginIds(context)).toContain("rolebook");
+		}
+	});
+
 	/**
 	 * The real organization plugin with one endpoint taken away, or served under another path: what
 	 * an upstream rename would look like to `init`.
@@ -358,7 +407,8 @@ describe("construction and init refusals", () => {
 		const { keyOf } = organizationEndpoints();
 		const replaced = async () => ({ replaced: true });
 		// Whatever its route: a lowercase or listed POST, no method, "*", SERVER_ONLY, a bare function,
-		// another organization() instance's own handler, or a non-function.
+		// another organization() instance's own handler carried by a plugin that is not an organization
+		// plugin (two actual organization plugins are refused earlier, see above), or a non-function.
 		const variants: Record<string, unknown> = {
 			"lowercase post": createAuthEndpoint(REMOVE_MEMBER, { method: "post" } as never, replaced),
 			"a list naming post": createAuthEndpoint(

@@ -270,6 +270,22 @@ export const MEMBER_REMOVAL_PATHS: ReadonlySet<string> = new Set([
  */
 const CORE_KEYS_AFTER_PLUGINS: readonly string[] = ["ok", "error"];
 
+/**
+ * Why automatic member-removal cleanup cannot run with these plugins' organization instances, or
+ * `undefined` for exactly one (zero is the caller's `ORGANIZATION_PLUGIN_REQUIRED`). Every entry
+ * whose `id` is `"organization"` counts, so the same instance registered twice counts twice. With
+ * two or more there is no single organization plugin to check: Better Auth's endpoint merge keeps
+ * the last instance's handler under each key while its plugin lookup by ID finds the first.
+ */
+export function memberRemovalOrganizationProblem(
+	plugins: readonly { readonly id?: unknown }[],
+): string | undefined {
+	const count = plugins.filter((plugin) => plugin.id === "organization").length;
+	return count > 1
+		? `member-removal cleanup needs exactly one Better Auth organization plugin, but ${count} are registered (the same instance registered twice counts twice); register it once, or use memberRemoval: "retain"`
+		: undefined;
+}
+
 /** Why a member-removal path's handler is not the organization plugin's own. */
 export interface MemberRemovalHandlerProblem {
 	readonly path: string;
@@ -277,7 +293,7 @@ export interface MemberRemovalHandlerProblem {
 }
 
 /**
- * Whether the configured organization plugin's own handler for each of `MEMBER_REMOVAL_PATHS` is the
+ * Whether the sole configured organization plugin's own handler for each of `MEMBER_REMOVAL_PATHS` is the
  * function Better Auth keeps, decided by identity, not by route. Better Auth (1.7.14 to 1.7.30)
  * builds its endpoint map by spreading every plugin's `endpoints` object in plugin order, so a later
  * plugin's entry replaces an earlier one under the same key, then spreads its core `ok` and `error`
@@ -296,7 +312,8 @@ export interface MemberRemovalHandlerProblem {
  * `disabledPaths` is read: Better Auth runs the after-hooks for `auth.api` calls as for HTTP
  * requests, and the hook sees the endpoint's own `path`, so a genuine handler that only `auth.api`
  * reaches still triggers the cleanup. This checks the plugin list visible at initialization; a
- * plugin that rewrites Better Auth's options during init could make the routed list differ.
+ * plugin that rewrites Better Auth's routing options during init is unsupported. Call it after
+ * `memberRemovalOrganizationProblem()` has found exactly one organization plugin.
  */
 export function memberRemovalHandlerProblems(
 	plugins: readonly { readonly id?: unknown; readonly endpoints?: unknown }[],
