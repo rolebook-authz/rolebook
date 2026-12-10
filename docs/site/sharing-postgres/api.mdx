@@ -1297,7 +1297,9 @@ interface PostgresSearchPathCheckOptions {
 ```
 
 Names the schema the tables must resolve to and which table sets to check: the sharing tables of
-each resource, the policy store tables, and the protected-write journal tables.
+each resource, all eight policy store tables (those of
+[`policyStoreFamilyTables`](#policystorefamilytables), the policy header and catalog included), and
+the protected-write journal tables.
 
 ### `PostgresSearchPathResolution`
 
