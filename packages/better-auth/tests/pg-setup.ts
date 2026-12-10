@@ -1,6 +1,6 @@
 /**
- * Fixture-setup credentials for the ORM PostgreSQL suites (`drizzle-postgres.test.ts`). A few of
- * their tests need a second database or a throwaway role,
+ * Fixture-setup credentials for the ORM PostgreSQL suites (`drizzle-postgres.test.ts`,
+ * `prisma-postgres.test.ts`). A few of their tests need a second database or a throwaway role,
  * which the restricted test role may not create: CI connects as `rolebook_contract`, provisioned
  * NOCREATEDB NOCREATEROLE. `ROLEBOOK_POSTGRES_SETUP_URL` names a separate role on the same server
  * and database that may (CI provisions `rolebook_fixture_setup`: CREATEDB and CREATEROLE, not a

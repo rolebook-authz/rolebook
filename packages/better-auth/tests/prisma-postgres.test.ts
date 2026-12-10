@@ -12,9 +12,10 @@
  * and a variant per Prisma schema a test needs, all under git-ignored directories and removed at the
  * end. Every PostgreSQL test owns one fresh schema `rbpr_<random>` (and, where it needs one, a second
  * database or role), all removed at the end. Runs only with `ROLEBOOK_POSTGRES_TEST_URL`; the
- * refusals before I/O run without it. Tests that need CREATEDB, CREATEROLE or the citext extension
- * are skipped without them, and with `ROLEBOOK_REQUIRE_POSTGRES` set a missing capability fails the
- * suite instead. Concurrency tests synchronize on a backend PostgreSQL reports as blocked
+ * refusals before I/O run without it. A second database and a throwaway role are created by the
+ * fixture-setup role of `ROLEBOOK_POSTGRES_SETUP_URL` (see `pg-setup.ts`), never by the test role;
+ * tests that need CREATEDB, CREATEROLE or the citext extension are skipped without them, and with
+ * `ROLEBOOK_REQUIRE_POSTGRES` set a missing capability fails the suite instead. Concurrency tests synchronize on a backend PostgreSQL reports as blocked
  * (`pg_blocking_pids()`) or on a pool's own wait queue, never on elapsed time.
  */
 import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
@@ -81,6 +82,12 @@ import {
 	signUp,
 } from "./harness.js";
 import { pgSchema, RENAMED_MODELS, RENAMED_PHYSICAL } from "./orm/drizzle-schema.js";
+import {
+	createScratchDatabase,
+	createScratchRole,
+	requireSetupCapabilities,
+	SETUP_CAPS,
+} from "./pg-setup.js";
 import { migrateBetterAuth, POSTGRES_URL } from "./pg.js";
 import {
 	betterAuthModels,
@@ -96,35 +103,10 @@ const TIMEOUT = 60_000;
 // The refusals before I/O generate Prisma clients (about a second each, more under load).
 setDefaultTimeout(TIMEOUT);
 const PROJECT = { type: "project", id: "p1" } as const;
-const REQUIRED = /^(1|true|yes|on)$/i.test(process.env.ROLEBOOK_REQUIRE_POSTGRES?.trim() ?? "");
 const OFFLINE_URL = "postgres://nobody@127.0.0.1:9/none";
 
-/** What the test role may do on the test server; a missing capability skips (or, required, fails). */
-const CAPS = await (async () => {
-	if (POSTGRES_URL === undefined) return { createdb: false, createrole: false, citext: false };
-	const client = new pg.Client({ connectionString: POSTGRES_URL });
-	await client.connect();
-	try {
-		const { rows } = await client.query(
-			`SELECT r.rolsuper OR r.rolcreatedb AS createdb, r.rolsuper OR r.rolcreaterole AS createrole,
-  EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'citext') AS citext
-FROM pg_roles r WHERE r.rolname = current_user`,
-		);
-		return {
-			createdb: rows[0]?.createdb === true,
-			createrole: rows[0]?.createrole === true,
-			citext: rows[0]?.citext === true,
-		};
-	} finally {
-		await client.end();
-	}
-})();
-if (REQUIRED && POSTGRES_URL !== undefined)
-	for (const [capability, present] of Object.entries(CAPS))
-		if (!present)
-			throw new Error(
-				`ROLEBOOK_REQUIRE_POSTGRES is set but the test server lacks ${capability}, which the Prisma suite needs`,
-			);
+requireSetupCapabilities("Prisma");
+const CAPS = SETUP_CAPS;
 const WITH_PG = POSTGRES_URL !== undefined;
 
 /** The client generated from `tests/orm/prisma/schema.prisma`: Better Auth's own names. */
@@ -1232,12 +1214,10 @@ async function withSchema<T>(
 
 /** A second database on the server, with a pool to it; dropped by the returned cleanup. */
 async function otherDatabase(ctx: Ctx): Promise<{ readonly pool: pg.Pool; drop(): Promise<void> }> {
-	const name = `rbpr_db_${suffix()}`;
-	await ctx.admin.query(`CREATE DATABASE "${name}"`);
-	const url = new URL(POSTGRES_URL as string);
-	url.pathname = `/${name}`;
+	// Created and dropped by the setup role (pg-setup.ts); the pool connects as the test role.
+	const scratch = await createScratchDatabase(`rbpr_db_${suffix()}`);
 	const pool = new pg.Pool({
-		connectionString: url.toString(),
+		connectionString: scratch.url,
 		max: 4,
 		application_name: ctx.schema,
 	});
@@ -1247,7 +1227,7 @@ async function otherDatabase(ctx: Ctx): Promise<{ readonly pool: pg.Pool; drop()
 			try {
 				await pool.end();
 			} finally {
-				await ctx.admin.query(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`);
+				await scratch.drop();
 			}
 		},
 	};
@@ -1872,13 +1852,10 @@ describe.skipIf(!WITH_PG)("Prisma on PostgreSQL: startup proofs", () => {
 				// The same role on both: storage.pool reads the statements, one Prisma connection is enough.
 				expect((await ctx.kit(binding)).dialect).toBe("postgres");
 				// A pool role with every privilege the fences need, but not the Prisma client's role.
-				const role = `rbpr_role_${suffix()}`;
-				await ctx.admin.query(`CREATE ROLE "${role}" NOLOGIN`);
-				await ctx.admin.query(`GRANT "${role}" TO CURRENT_USER`);
-				ctx.onCleanup(async () => {
-					await ctx.admin.query(`DROP OWNED BY "${role}"`);
-					await ctx.admin.query(`DROP ROLE "${role}"`);
-				});
+				// Created by the setup role and granted to the test role (pg-setup.ts).
+				const scratch = await createScratchRole(`rbpr_role_${suffix()}`, ctx.schema);
+				const role = scratch.name;
+				ctx.onCleanup(() => scratch.drop(ctx.admin));
 				await ctx.admin.query(`GRANT USAGE ON SCHEMA "${ctx.schema}" TO "${role}"`);
 				await ctx.admin.query(
 					`GRANT SELECT, UPDATE, DELETE ON ALL TABLES IN SCHEMA "${ctx.schema}" TO "${role}"`,
@@ -2319,13 +2296,10 @@ model Project {
 		"a pool role without the privileges the fences need is IDENTITY_SCHEMA_MISMATCH",
 		async () => {
 			await withSchema(async (ctx) => {
-				const role = `rbpr_role_${suffix()}`;
-				await ctx.admin.query(`CREATE ROLE "${role}" NOLOGIN`);
-				await ctx.admin.query(`GRANT "${role}" TO CURRENT_USER`);
-				ctx.onCleanup(async () => {
-					await ctx.admin.query(`DROP OWNED BY "${role}"`);
-					await ctx.admin.query(`DROP ROLE "${role}"`);
-				});
+				// Created by the setup role and granted to the test role (pg-setup.ts).
+				const scratch = await createScratchRole(`rbpr_role_${suffix()}`, ctx.schema);
+				const role = scratch.name;
+				ctx.onCleanup(() => scratch.drop(ctx.admin));
 				const limited = ctx.connect(4, `-c role=${role}`);
 				const check = async (expected: string | undefined) => {
 					const attempt = ctx.kit(ctx.binding(), { pool: limited });
