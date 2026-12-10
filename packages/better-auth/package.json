@@ -46,7 +46,6 @@
 		"typecheck:tests": "tsc -p tsconfig.tests.json",
 		"test": "bun test tests journey && bun run test:react18",
 		"test:react18": "bun test --preload ./react18-cell/preload.ts react18-cell",
-		"test:prisma:generate": "prisma generate --schema tests/orm/prisma/schema.prisma",
 		"test:coverage": "bun ../../.github/scripts/check-bun-version.ts && bun test tests journey --coverage && bun run test:react18",
 		"verify": "bun run typecheck && bun run typecheck:tests && bun run build && bun run test:coverage"
 	},

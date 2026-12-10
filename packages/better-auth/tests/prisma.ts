@@ -4,8 +4,8 @@
  * - `prismaClient()` generates the models of `tests/orm/prisma/schema.prisma` once per test process
  *   into that process's own directory under `tests/orm/prisma/variants/` (Better Auth's own model,
  *   field and table names; no `@@schema`, so `PrismaPg`'s `schema` option places it). Directories
- *   are named after the generating process; those of finished processes are removed by the next
- *   run.
+ *   are named after the generating host, boot and process; this host's directories of finished
+ *   processes, older than an hour, are removed by a later run.
  * - `prismaVariant(schema)` generates a client from the given Prisma schema text (models only; the
  *   generator and datasource blocks are added) into its own directory under
  *   `tests/orm/prisma/variants/`, loads it, and removes the directory at `drop()`. A variant can name
@@ -14,7 +14,9 @@
  *
  * Both directories are ignored by git and excluded from the test type check.
  */
-import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { hostname, uptime } from "node:os";
 import { join } from "node:path";
 import { PrismaPg } from "@prisma/adapter-pg";
 
@@ -38,9 +40,24 @@ let base: Promise<PrismaClientClass> | undefined;
 let swept = false;
 
 /**
+ * This machine (or container) and boot: the part of a variant directory's name that says whose
+ * process ids its `<pid>` belongs to. Two hosts or PID namespaces sharing the package directory
+ * never judge each other's processes.
+ */
+const HOST = createHash("sha256")
+	// Boot time to the minute: processes of one boot agree on it (a boundary only skips a sweep).
+	.update(`${hostname()}\0${Math.round((Date.now() / 1000 - uptime()) / 60)}`)
+	.digest("hex")
+	.slice(0, 8);
+
+/** A directory younger than this is never swept, even when its process looks gone. */
+const SWEEP_AGE_MS = 60 * 60 * 1000;
+
+/**
  * Remove the variant directories of test processes that are gone (a process cannot always remove its
  * own: `bun test` may exit without running exit handlers). Each directory is named
- * `<pid>-<random>` after the process that generated it, so a live process's directories are kept.
+ * `<host>-<pid>-<random>` after the host, boot and process that generated it; only this host's
+ * directories of a process that no longer runs, older than an hour, are removed.
  */
 function sweep(): void {
 	if (swept) return;
@@ -52,13 +69,15 @@ function sweep(): void {
 		return;
 	}
 	for (const entry of entries) {
-		const owner = /^(\d+)-[0-9a-f]{12}$/.exec(entry)?.[1];
-		if (owner === undefined || Number(owner) === process.pid) continue;
+		const match = /^([0-9a-f]{8})-(\d+)-[0-9a-f]{12}$/.exec(entry);
+		if (match === null || match[1] !== HOST || Number(match[2]) === process.pid) continue;
+		const directory = join(VARIANTS, entry);
 		try {
-			process.kill(Number(owner), 0);
+			if (Date.now() - statSync(directory).mtimeMs < SWEEP_AGE_MS) continue;
+			process.kill(Number(match[2]), 0);
 		} catch (error) {
 			if ((error as { code?: unknown }).code === "ESRCH")
-				rmSync(join(VARIANTS, entry), { recursive: true, force: true });
+				rmSync(directory, { recursive: true, force: true });
 		}
 	}
 }
@@ -118,21 +137,29 @@ export function prismaClient(): Promise<PrismaClientClass> {
  */
 export async function prismaVariant(
 	models: string,
-	options: { readonly schemas?: readonly string[]; readonly provider?: string } = {},
+	options: {
+		readonly schemas?: readonly string[];
+		readonly provider?: string;
+		readonly previewFeatures?: readonly string[];
+	} = {},
 ): Promise<{ readonly PrismaClient: PrismaClientClass; readonly directory: string; drop(): void }> {
 	sweep();
-	const id = `${process.pid}-${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
+	const id = `${HOST}-${process.pid}-${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
 	const directory = join(VARIANTS, id);
 	mkdirSync(directory, { recursive: true });
 	try {
 		const provider = JSON.stringify(options.provider ?? "postgresql");
+		const preview =
+			options.previewFeatures === undefined
+				? ""
+				: `\n  previewFeatures = ${JSON.stringify(options.previewFeatures)}`;
 		const datasource =
 			options.schemas === undefined
 				? `datasource db {\n  provider = ${provider}\n}`
 				: `datasource db {\n  provider = ${provider}\n  schemas  = [${options.schemas.map((s) => JSON.stringify(s)).join(", ")}]\n}`;
 		writeFileSync(
 			join(directory, "schema.prisma"),
-			`generator client {\n  provider = "prisma-client"\n  output   = "./client"\n}\n\n${datasource}\n\n${models}\n`,
+			`generator client {\n  provider = "prisma-client"\n  output   = "./client"${preview}\n}\n\n${datasource}\n\n${models}\n`,
 		);
 		generate(["--schema", join(directory, "schema.prisma")]);
 		const module = join(directory, "client/client.ts");

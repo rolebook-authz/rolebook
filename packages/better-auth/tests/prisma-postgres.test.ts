@@ -19,6 +19,7 @@
  */
 import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { join } from "node:path";
 import { createHmacInvitationTokens } from "@rolebook/sharing";
 import { createPgExecutor } from "@rolebook/sharing-postgres";
@@ -54,6 +55,7 @@ import {
 	createPostgresBetterAuthSharing,
 	type PostgresBetterAuthSharingKit,
 } from "../src/postgres.js";
+import { activityText, compiledSelect, recognizedSelect } from "../src/prisma-activity.js";
 import { supportedPrismaVersion } from "../src/prisma-version.js";
 import {
 	type CreatePrismaBetterAuthSharingOptions,
@@ -806,6 +808,12 @@ model pg_rolebook_member {
   @@ignore
 }
 
+enum Mood {
+  calm
+  busy
+  @@map("pk_rolebook_member")
+}
+
 model Tag {
   id    String @id
   notes Tagged[] @relation("ph_rolebook_member")
@@ -840,6 +848,8 @@ model ${LONG_TABLE} {
 			["_ph", "_ph_rolebook_member"],
 			// An index name Prisma derives and truncates to PostgreSQL's 63 bytes.
 			[LONG_PREFIX, `${LONG_PREFIX}_rolebook_idempotency_created_idx`],
+			// An enum's type (@@map), which shares PostgreSQL's relation namespace.
+			["pk", "pk_rolebook_member"],
 		] as const) {
 			const error = await refusal(
 				createPrismaBetterAuthSharing(kitOptions({ pool: offlinePool, authBinding }, prefix)),
@@ -869,6 +879,31 @@ model ${LONG_TABLE} {
 			),
 		);
 		expect(origin.code).toBe("MODEL_NAME_COLLISION");
+		// A view (Prisma's views preview feature; 7.10 lists it in the client's data model too).
+		const viewed = await prismaVariant(
+			betterAuthModels({
+				extra: 'view MemberView {\n  id String @unique\n  @@map("pv_rolebook_member")\n}',
+			}),
+			{ previewFeatures: ["views"] },
+		);
+		variants.push(viewed.drop);
+		const view = await refusal(
+			createPrismaBetterAuthSharing(
+				kitOptions(
+					{
+						pool: offlinePool,
+						authBinding: createPrismaPostgresAuthBinding({
+							prisma: offlineClient({}, viewed.PrismaClient),
+						}),
+					},
+					"pv",
+				),
+			),
+		);
+		expect({ code: view.code, named: view.message.includes("pv_rolebook_member") }).toEqual({
+			code: "MODEL_NAME_COLLISION",
+			named: true,
+		});
 		// A prefix nothing collides with goes on to the proof (here refused on the offline pool).
 		expect(
 			(
@@ -950,6 +985,65 @@ model Request {
 		expect(hasSqlState({ code: "EPIPE" }, "42501")).toBe(false);
 		expect(hasSqlState(new Error("plain"), "42501")).toBe(false);
 		expect(hasSqlState(null, "42501")).toBe(false);
+	});
+
+	test("pg_stat_activity is read in bytes, not as the unit string: a statement that fills track_activity_query_size, or a hidden, disabled or missing backend, is not taken as text", () => {
+		const row = (query: string, size: string, state: string | null = "idle in transaction") => ({
+			state,
+			query,
+			size,
+		});
+		expect(activityText(row("SELECT 1", "1024"))).toEqual({ kind: "text", sql: "SELECT 1" });
+		// PostgreSQL keeps at most size - 1 bytes: a statement that long may have been cut.
+		expect(activityText(row("x".repeat(1022), "1024"))).toEqual({
+			kind: "text",
+			sql: "x".repeat(1022),
+		});
+		expect(activityText(row("x".repeat(1023), "1024"))).toEqual({ kind: "truncated", size: 1024 });
+		// Multi-byte text is measured in bytes.
+		expect(activityText(row("é".repeat(512), "1024")).kind).toBe("truncated");
+		// current_setting() answers "1kB": anything but a byte count fails closed.
+		expect(activityText(row("SELECT 1", "1kB")).kind).toBe("truncated");
+		expect(activityText(row("<insufficient privilege>", "1024", null))).toEqual({ kind: "hidden" });
+		expect(activityText(row("", "1024", "disabled"))).toEqual({ kind: "disabled" });
+		expect(activityText(undefined)).toEqual({ kind: "missing" });
+	});
+
+	test("a compiled statement of another shape (another Prisma release) is told apart from one that names another column", () => {
+		const table = '"s"."user"';
+		const select = (list: string, tail = "LIMIT $2 OFFSET $3") =>
+			`SELECT ${list} FROM ${table} WHERE ${table}."id" = $1 ${tail}`;
+		const ok = select(`${table}."id", ${table}."email"`);
+		expect(recognizedSelect(ok)).toBe(true);
+		expect(compiledSelect(ok, table, '"id"', '"email"')).toBe(true);
+		expect(compiledSelect(`${ok} /*traceparent='00-1'*/`, table, '"id"', '"email"')).toBe(true);
+		// Same shape, another column: a mapping mismatch.
+		const shadow = select(`${table}."id", ${table}."email_shadow"`);
+		expect(recognizedSelect(shadow)).toBe(true);
+		expect(compiledSelect(shadow, table, '"id"', '"email"')).toBe(false);
+		// Another shape: not recognized, so not reported as a mapping mismatch.
+		for (const other of [
+			select(`${table}."id", ${table}."email"`, "LIMIT $2"),
+			`SELECT ${table}."email" AS "email" FROM ${table} WHERE ${table}."id" = $1 LIMIT $2 OFFSET $3`,
+			`SELECT "t0"."email" FROM ${table} AS "t0" WHERE "t0"."id" = $1 LIMIT $2 OFFSET $3`,
+		])
+			expect({ other, recognized: recognizedSelect(other) }).toEqual({ other, recognized: false });
+	});
+
+	test("a PrismaPg from the CommonJS build of the same @prisma/adapter-pg (an application that require()s it) is accepted", async () => {
+		const { PrismaPg: CommonJsPrismaPg } = createRequire(import.meta.url)("@prisma/adapter-pg") as {
+			readonly PrismaPg: typeof PrismaPg;
+		};
+		expect(CommonJsPrismaPg).not.toBe(PrismaPg);
+		const prisma = new PrismaClient({
+			adapter: new CommonJsPrismaPg({ connectionString: OFFLINE_URL }),
+		});
+		const authBinding = createPrismaPostgresAuthBinding({ prisma });
+		// Past the adapter check, on to the proof (refused on the offline pool).
+		const error = await refusal(
+			createPrismaBetterAuthSharing(kitOptions({ pool: offlinePool, authBinding }, "cjs")),
+		);
+		expect(error.code).toBe("DATABASE_MISMATCH");
 	});
 
 	test("rolebook() refuses a foreign kit and names every kit factory, the Prisma one included", () => {
@@ -1733,6 +1827,76 @@ describe.skipIf(!WITH_PG)("Prisma on PostgreSQL: startup proofs", () => {
 	);
 
 	test(
+		"Prisma's maxWait bounds the proof's transactions: with every Prisma connection busy, the transaction is given up at maxWait and its callback never runs",
+		async () => {
+			await withSchema(async (ctx) => {
+				const one = ctx.connect(1, "", true);
+				const internals = internalsOf(
+					createPrismaPostgresAuthBinding({ prisma: ctx.client({ pool: one }) }),
+				);
+				const held = await one.connect();
+				let ran = false;
+				const started = performance.now();
+				let failure: unknown;
+				try {
+					await internals.probe.transaction(async () => {
+						ran = true;
+					}, 500);
+				} catch (error) {
+					failure = error;
+				}
+				const elapsed = performance.now() - started;
+				held.release();
+				expect(ran).toBe(false);
+				// Prisma's own maxWait error, not anything Rolebook's deadline produced.
+				expect(String((failure as Error | undefined)?.message)).toContain(
+					"Unable to start a transaction in the given time",
+				);
+				// Generous for a loaded CI machine; the wait itself is 500 ms.
+				expect(elapsed).toBeLessThan(10_000);
+				// Once the connection is free Prisma rolls the late transaction back: nothing runs.
+				for (let i = 0; i < 500 && one.totalCount !== one.idleCount; i++) await Bun.sleep(10);
+				expect(ran).toBe(false);
+				expect(one.totalCount - one.idleCount).toBe(0);
+			});
+		},
+		TIMEOUT,
+	);
+
+	test.skipIf(!CAPS.createrole)(
+		"a Prisma pool of one connection: the mapping proof reads Prisma's statements through storage.pool, and a pool role that may not see them is refused at once, naming the requirement",
+		async () => {
+			await withSchema(async (ctx) => {
+				const one = ctx.connect(1, "", true);
+				const binding = createPrismaPostgresAuthBinding({ prisma: ctx.client({ pool: one }) });
+				// The same role on both: storage.pool reads the statements, one Prisma connection is enough.
+				expect((await ctx.kit(binding)).dialect).toBe("postgres");
+				// A pool role with every privilege the fences need, but not the Prisma client's role.
+				const role = `rbpr_role_${suffix()}`;
+				await ctx.admin.query(`CREATE ROLE "${role}" NOLOGIN`);
+				await ctx.admin.query(`GRANT "${role}" TO CURRENT_USER`);
+				ctx.onCleanup(async () => {
+					await ctx.admin.query(`DROP OWNED BY "${role}"`);
+					await ctx.admin.query(`DROP ROLE "${role}"`);
+				});
+				await ctx.admin.query(`GRANT USAGE ON SCHEMA "${ctx.schema}" TO "${role}"`);
+				await ctx.admin.query(
+					`GRANT SELECT, UPDATE, DELETE ON ALL TABLES IN SCHEMA "${ctx.schema}" TO "${role}"`,
+				);
+				const limited = ctx.connect(4, `-c role=${role}`);
+				const error = await refusal(ctx.kit(binding, { pool: limited }));
+				expect(error.code).toBe("IDENTITY_SCHEMA_MISMATCH");
+				expect(error.message).toContain("at least two connections");
+				// With a second Prisma connection, the Prisma client reads them itself.
+				const two = ctx.connect(2, "", true);
+				const both = createPrismaPostgresAuthBinding({ prisma: ctx.client({ pool: two }) });
+				expect((await ctx.kit(both, { pool: limited })).dialect).toBe("postgres");
+			});
+		},
+		TIMEOUT,
+	);
+
+	test(
 		"a Prisma interactive-transaction client (tx) as prisma is ADAPTER_UNSUPPORTED",
 		async () => {
 			await withSchema(async (ctx) => {
@@ -1754,8 +1918,8 @@ describe.skipIf(!WITH_PG)("Prisma on PostgreSQL: startup proofs", () => {
 				const elsewhere = await otherSchema(ctx, "b");
 				await migrateBetterAuth(elsewhere.pool);
 				const shifted = ctx.connect(4, `-c search_path=${elsewhere.name}`, true);
-				// The client's schema is this test's schema: the catalog, the lock check and the sample
-				// comparison all follow it, not the search_path.
+				// The client's schema is this test's schema: the catalog, the lock check and the compiled
+				// SQL check all follow it, not the search_path.
 				const binding = createPrismaPostgresAuthBinding({ prisma: ctx.client({ pool: shifted }) });
 				const kit = await ctx.kit(binding);
 				const auth = ctx.auth(kit, binding.database);
@@ -1977,7 +2141,7 @@ model Project {
 	);
 
 	test(
-		"a client whose data model points Rolebook at another column than its queries read is IDENTITY_SCHEMA_MISMATCH: the sampled values differ",
+		"a client whose data model points Rolebook at another column than its queries read is IDENTITY_SCHEMA_MISMATCH: the SQL Prisma compiles names the other column",
 		async () => {
 			await withSchema(async (ctx) => {
 				const generated = await prismaVariant(betterAuthModels());
@@ -2069,7 +2233,7 @@ model Project {
 						).body,
 					).toMatchObject({ ok: true });
 					expect(await rolebookMembers(ctx, w.bobUser.id)).toBe(1);
-					// The proofs run again before DDL, now with rows to sample.
+					// The proofs run again before DDL, now with rows in the tables.
 					await kit.migrations.apply();
 				},
 				{ migrate: false },
@@ -2549,7 +2713,7 @@ describe.skipIf(!WITH_PG)("Prisma on PostgreSQL: Sharing", () => {
 						(await w.bob.sharing("sharing.authorize", { resource: PROJECT, action: "update" }))
 							.body,
 					).toMatchObject({ allowed: true });
-					// The proofs run again before DDL, now sampling the renamed tables' rows.
+					// The proofs run again before DDL, now on the renamed tables with rows in them.
 					await kit.migrations.apply();
 					const removed = await w.alice.json("/organization/remove-member", {
 						body: { memberIdOrEmail: "bob@example.test", organizationId: w.acme.id },

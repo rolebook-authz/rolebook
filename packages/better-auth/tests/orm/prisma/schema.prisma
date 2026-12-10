@@ -1,8 +1,8 @@
 // Better Auth 1.7 core tables plus the organization plugin, for the Prisma cell of
 // tests/core-adapters.test.ts. Model and field names are Better Auth's own (camelCase columns,
 // singular tables), so the tables Better Auth's built-in migration creates are the ones Prisma
-// reads. Generate with `bun run test:prisma:generate` from packages/better-auth; the client is
-// written to ./generated, which is ignored by git.
+// reads. The suites generate a client from the models below (`prismaClient()` in tests/prisma.ts),
+// with their own generator and datasource blocks, into a per-process directory under ./variants.
 
 generator client {
   provider = "prisma-client"

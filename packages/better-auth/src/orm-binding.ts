@@ -131,7 +131,14 @@ export interface OrmBindingInternals {
 	 * After the catalog checks: prove, through the ORM's own model queries, that it reads the very
 	 * tables and columns Rolebook checked. Refuses with `IDENTITY_SCHEMA_MISMATCH`; writes nothing.
 	 */
-	readonly verifyModels?: (tables: ResolvedModelTables, ms: number) => Promise<void>;
+	readonly verifyModels?: (
+		tables: ResolvedModelTables,
+		ms: number,
+		onPool: (
+			text: string,
+			values?: unknown[],
+		) => Promise<readonly Readonly<Record<string, unknown>>[]>,
+	) => Promise<void>;
 	/**
 	 * Before any I/O, at kit construction: checks that need the ORM's own installed packages (Prisma:
 	 * the driver adapter's class and version). Refuses with `ADAPTER_UNSUPPORTED`.

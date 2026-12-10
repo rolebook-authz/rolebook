@@ -98,25 +98,32 @@ export function getRolebookMigrations(auth: RolebookAuthLike): RolebookMigration
 			throw new TypeError(
 				"auth.$context is missing: pass the Better Auth instance rolebook(kit) is registered on",
 			);
+		// This instance's own initialization first: another Better Auth instance on the same kit
+		// that is already applying never stands in for it.
 		await context;
-		await migrations.apply();
+		let shared = APPLYING.get(migrations);
+		if (shared === undefined) {
+			shared = migrations.apply().finally(() => APPLYING.delete(migrations));
+			APPLYING.set(migrations, shared);
+		}
+		await shared;
 	};
+	let mine: Promise<void> | undefined;
 	return Object.freeze({
 		...migrations,
-		// Concurrent applies of one kit's plan are one application, as with `kit.migrations.apply()`.
+		// Concurrent applies of this plan are one call; concurrent plans of one kit share one
+		// application, each after its own instance's initialization.
 		apply: (): Promise<void> => {
-			let pending = APPLYING.get(migrations);
-			if (pending === undefined) {
-				pending = run().finally(() => APPLYING.delete(migrations));
-				APPLYING.set(migrations, pending);
-			}
-			return pending;
+			mine ??= run().finally(() => {
+				mine = undefined;
+			});
+			return mine;
 		},
 	});
 }
 
-/** The application of a kit's plan in progress through `getRolebookMigrations()`, per plan. */
-const APPLYING = new WeakMap<object, Promise<void>>();
+/** The application of a kit's migrations in progress through `getRolebookMigrations()`. */
+const APPLYING = new WeakMap<object, Promise<unknown>>();
 
 export interface RolebookRequestScope<
 	TResources extends SharingResourceConfigurations = SharingResourceConfigurations,

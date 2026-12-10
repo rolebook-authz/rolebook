@@ -680,7 +680,9 @@ async function verifyTables(session: Session, internals: OrmBindingInternals): P
 	const [user, member] = resolved;
 	const verifyModels = internals.verifyModels;
 	if (verifyModels !== undefined && user !== undefined && member !== undefined)
-		await session.ormWork((ms) => verifyModels({ user: user.oid, member: member.oid }, ms));
+		await session.ormWork((ms) =>
+			verifyModels({ user: user.oid, member: member.oid }, ms, session.onPool),
+		);
 }
 
 const NAME = String.raw`(?:"(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_$]*)`;

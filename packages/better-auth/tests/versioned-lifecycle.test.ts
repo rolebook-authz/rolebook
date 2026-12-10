@@ -110,6 +110,16 @@ describe("versioned kit before apply()", () => {
 			refused,
 		);
 		expect(await rejection(plan.apply())).toBeInstanceOf(TypeError);
+		// A second Better Auth instance on the same kit awaits its own initialization: it does not
+		// join an apply() of the first that is still waiting on the first's.
+		const waiting = getRolebookMigrations({ ...auth, $context: new Promise<never>(() => {}) });
+		void waiting.apply();
+		const second = new RolebookConfigurationError("ADAPTER_UNSUPPORTED", "second refused");
+		const secondContext = Promise.reject(second);
+		secondContext.catch(() => {});
+		expect(
+			await rejection(getRolebookMigrations({ ...auth, $context: secondContext }).apply()),
+		).toBe(second);
 		expect(plan.compile()).toContain("unit_pol_policy_version");
 		expect(plan.compile()).toContain("unit_rolebook_member");
 		// Sharing, core and the policy label refuse with the typed, exact pending error.

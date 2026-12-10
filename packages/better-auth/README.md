@@ -409,7 +409,9 @@ interactive `$transaction`s, `maxWait` the budget left and `timeout` that plus 2
 proves the mapping through the client's own model queries, whatever the rows hold: in a read-only
 Prisma transaction each model's `findFirst` must lock exactly the table Rolebook checked, and the SQL
 Prisma compiled for a `findFirst` of each field Rolebook reads (read from `pg_stat_activity` through
-the client; `track_activities` on) must name exactly the mapped schema-qualified table and columns.
+`storage.pool`, else through the client, which then needs a second connection; `track_activities`
+on, and `track_activity_query_size` large enough) must name exactly the mapped schema-qualified table
+and columns; a statement of a shape Prisma 7.10 does not produce is refused as unrecognized.
 The schema-qualified collision check covers every model's table (`@@ignore` models included), view
 and enum type, every implicit many-to-many table and its indexes, every `@@map`/`@map`/`map:` name,
 and every index, key and sequence name Prisma derives from a table and its columns (cut to 63 bytes
@@ -726,8 +728,9 @@ the minimum of the supported range, 1.7.14, is not run separately. The PostgreSQ
 - `tests/core-adapters.test.ts` runs the `/core` binding against a real Better Auth on the built-in
   Kysely database and on `drizzleAdapter` over `drizzle-orm/bun-sqlite` (always), and on
   `drizzleAdapter` over node-postgres and `prismaAdapter` over `@prisma/adapter-pg` (with
-  `ROLEBOOK_POSTGRES_TEST_URL`; the Prisma cell first runs `bun run test:prisma:generate`, which
-  writes the client to the git-ignored `tests/orm/prisma/generated`). The tables are created by
+  `ROLEBOOK_POSTGRES_TEST_URL`; the Prisma cell generates its client from the models of
+  `tests/orm/prisma/schema.prisma` once per test process, into its own git-ignored directory under
+  `tests/orm/prisma/variants/`, removed by a later run once that process has ended). The tables are created by
   Better Auth's own migration, not by `drizzle-kit` or `prisma migrate`, and every cell runs with the
   cookie cache on. Each covers:
   - role-based and attribute-conditioned allows and denies, with `explain()` agreeing with `check()`;

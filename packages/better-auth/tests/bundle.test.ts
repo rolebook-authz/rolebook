@@ -144,10 +144,11 @@ describe("V6: browser entries import no server module", () => {
 		expect(imported).toContain("better-auth/adapters/prisma");
 		expect(imported).toContain("./orm-binding.js");
 		// The binding reads the application's client; it never loads @prisma/client. Only the Prisma
-		// entry loads @prisma/adapter-pg, lazily (a dynamic import when a kit is built), to check the
-		// client's driver adapter is its PrismaPg.
+		// entry loads @prisma/adapter-pg, lazily (a dynamic import, and its CommonJS build through
+		// createRequire, when a kit is built), to check the client's driver adapter is its PrismaPg.
 		const source = readFileSync(join(root, "dist", "prisma.js"), "utf8");
 		expect(source).toContain('await import("@prisma/adapter-pg")');
+		expect(source).toContain('require("@prisma/adapter-pg")');
 		expect(source).not.toMatch(/\bfrom\s*["']@prisma\//);
 		for (const file of sources(join(root, "dist")))
 			for (const specifier of specifiers(readFileSync(file, "utf8")))
