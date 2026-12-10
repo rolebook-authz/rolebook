@@ -144,3 +144,133 @@ test("a qualifier that appears only in a comment, or on only some tables, is ref
 	expect(elsewhere.code).toBe(2);
 	rmSync(cwd, { recursive: true });
 });
+
+test("the real adapter's plan passes for schemas and prefixes that share names or case", async () => {
+	for (const [expectedSchema, policyStoreTablePrefix] of [
+		// The schema is named like one of the family's tables: a qualifier, never a mention.
+		["Policy_policy_version", "Policy"],
+		["policy_policy_audit", "policy"],
+		["public", "policy"],
+		["Mixed_Case", "Rb"],
+	] as const) {
+		const cwd = project({
+			dialect: "postgres",
+			expectedSchema,
+			resources: [resource],
+			policyStoreTablePrefix,
+		});
+		const plan = await run(["migrate", "plan"], { cwd, env: {} });
+		expect({ expectedSchema, code: plan.code, stderr: plan.stderr }).toEqual({
+			expectedSchema,
+			code: 0,
+			stderr: "",
+		});
+		expect(plan.stdout).toContain(
+			`CREATE TABLE IF NOT EXISTS "${expectedSchema}"."${policyStoreTablePrefix}_policy_version"`,
+		);
+		rmSync(cwd, { recursive: true });
+	}
+});
+
+test("a CREATE TABLE inside a string literal or a dollar-quoted body does not count", async () => {
+	const cwd = project({
+		dialect: "postgres",
+		expectedSchema: "rb_app",
+		resources: [resource],
+		policyStoreTablePrefix: "policy",
+	});
+	const create = 'CREATE TABLE IF NOT EXISTS "rb_app"."policy_policy_header"';
+	const replacing = (replacement: string) =>
+		planWith(cwd, (options) =>
+			original.createPolicyStoreMigrations(options).map((step) => ({
+				name: step.name,
+				sql: step.sql.replace(create, replacement),
+			})),
+		);
+	// The header table is no longer created at the top level; every mention is still qualified.
+	const literal = await replacing(`SELECT '${create}';\nCREATE TEMP TABLE scratch`);
+	expect(literal.code).toBe(2);
+	expect(literal.stdout).toBe("");
+	expect(literal.stderr).toContain("does not qualify the policy store by expectedSchema");
+	const body = await replacing(
+		`DO $body$ BEGIN ${create} (x int); END $body$;\nCREATE TEMP TABLE scratch`,
+	);
+	expect(body.code).toBe(2);
+	expect(body.stdout).toBe("");
+	// An unqualified mention inside a body is a mention all the same.
+	const inBody = await planWith(cwd, (options) =>
+		original.createPolicyStoreMigrations(options).map((step, index) => ({
+			name: step.name,
+			sql:
+				index === 0
+					? `${step.sql}\nDO $$ BEGIN PERFORM 1 FROM "${options.tablePrefix}_policy_version"; END $$;`
+					: step.sql,
+		})),
+	);
+	expect(inBody.code).toBe(2);
+	expect(inBody.stdout).toBe("");
+	rmSync(cwd, { recursive: true });
+});
+
+test("an unquoted mention is case-folded as PostgreSQL does: a mixed-case bare name is refused", async () => {
+	const cwd = project({
+		dialect: "postgres",
+		expectedSchema: "rb_app",
+		resources: [resource],
+		policyStoreTablePrefix: "policy",
+	});
+	const mixed = await planWith(cwd, (options) =>
+		original.createPolicyStoreMigrations(options).map((step, index) => ({
+			name: step.name,
+			sql: index === 0 ? `${step.sql}\nGRANT SELECT ON Policy_Policy_Header TO PUBLIC;` : step.sql,
+		})),
+	);
+	expect(mixed.code).toBe(2);
+	expect(mixed.stdout).toBe("");
+	expect(mixed.stderr).toContain("does not qualify the policy store by expectedSchema");
+	// Qualified by an unquoted schema that folds to the expected one, it is accepted.
+	const folded = await planWith(cwd, (options) =>
+		original.createPolicyStoreMigrations(options).map((step, index) => ({
+			name: step.name,
+			sql:
+				index === 0
+					? `${step.sql}\nGRANT SELECT ON RB_APP.Policy_Policy_Header TO PUBLIC;`
+					: step.sql,
+		})),
+	);
+	expect(folded.code).toBe(0);
+	expect(folded.stdout).toContain("GRANT SELECT ON RB_APP.Policy_Policy_Header TO PUBLIC;");
+	rmSync(cwd, { recursive: true });
+});
+
+test("SQL the check cannot read is refused with a clear message", async () => {
+	const cwd = project({
+		dialect: "postgres",
+		expectedSchema: "rb_app",
+		resources: [resource],
+		policyStoreTablePrefix: "policy",
+	});
+	for (const tail of [
+		`SELECT 'unterminated`,
+		`SELECT $tag$ unterminated`,
+		`/* unterminated`,
+		`SELECT U&"d\\0061ta"`,
+		"SELECT `x`",
+	]) {
+		const refused = await planWith(cwd, (options) =>
+			original.createPolicyStoreMigrations(options).map((step, index) => ({
+				name: step.name,
+				sql: index === 0 ? `${step.sql}\n${tail}` : step.sql,
+			})),
+		);
+		expect({ tail, code: refused.code, stdout: refused.stdout }).toEqual({
+			tail,
+			code: 2,
+			stdout: "",
+		});
+		expect(refused.stderr).toContain(
+			"emitted policy-store SQL that rolebook migrate plan cannot check",
+		);
+	}
+	rmSync(cwd, { recursive: true });
+});

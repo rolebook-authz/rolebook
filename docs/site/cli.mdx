@@ -626,9 +626,18 @@ creates them there whatever the applying session's `search_path`; this needs
 `@rolebook/sharing-postgres` 1.2.0 or later. With `policyStoreTablePrefix` set and an older
 `@rolebook/sharing-postgres` installed (1.0.0 and 1.1.0 ignore the schema and name the tables without
 one), `migrate plan` prints nothing and exits 2 with "The installed @rolebook/sharing-postgres does
-not qualify the policy store by expectedSchema". The check reads the SQL without its comments: each of
-the policy store's eight tables must be created as `"<expectedSchema>"."<table>"` and named that way
-everywhere in the plan, and the plan printed is exactly the one checked. The resource sharing steps still name the sharing tables
+not qualify the policy store by expectedSchema". The check reads each step's SQL token by token, as
+PostgreSQL does: comments and string literals are not SQL, a dollar-quoted body (a `DO` block's or a
+function's code) is read as SQL of its own, a quoted name is taken as written and an unquoted one in
+lower case. Each of the policy store's eight tables must be the target of a top-level
+`CREATE TABLE` qualified by exactly `expectedSchema` (one inside a literal or a body does not count),
+and every name of one of those tables, in the statements and in their bodies, must be qualified by
+`expectedSchema`; a name followed by a dot is a qualifier, so a schema named like one of the tables
+is accepted. SQL the check cannot read (an unterminated comment, literal, name or body, or a
+`U&` Unicode escape) is refused the same way, with exit 2, nothing printed and "emitted policy-store
+SQL that rolebook migrate plan cannot check". The plan printed is exactly the one checked. String
+literals are not checked, so a name inside one (such as a `to_regclass('...')` argument) is the
+adapter's to qualify. The resource sharing steps still name the sharing tables
 without a schema, so apply them with a `search_path` that leads to `expectedSchema`. It needs no
 database connection and applies nothing.
 

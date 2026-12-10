@@ -74,95 +74,215 @@ const POLICY_STORE_TABLES = [
 	"policy_catalog",
 ] as const;
 
+/** One SQL token: an identifier (its PostgreSQL value), a literal, a dollar-quoted body or a mark. */
+type SqlToken =
+	| { readonly kind: "identifier"; readonly value: string; readonly quoted: boolean }
+	| { readonly kind: "literal" }
+	| { readonly kind: "body"; readonly text: string }
+	| { readonly kind: "number" }
+	| { readonly kind: "punct"; readonly value: string };
+
+/** SQL `rolebook migrate plan` cannot read with certainty; the plan is refused, not guessed at. */
+class UncheckableSql extends Error {}
+
+const IDENTIFIER_START = /[A-Za-z_\u0080-\uffff]/;
+const IDENTIFIER_PART = /[A-Za-z0-9_$\u0080-\uffff]/;
+const PUNCTUATION = new Set("()[],;:.+-*/<>=~!@#%^&|?");
+
 /**
- * `sql` without its comments: `--` to the end of the line and (nested) block comments, except inside
- * a string literal or a quoted identifier, which are kept as they are.
+ * PostgreSQL's lexical structure, as far as the policy-store check needs it: whitespace, `--` and
+ * nested block comments (dropped), single-quoted literals (`''` inside; `E'...'` also with backslash
+ * escapes), dollar-quoted bodies (`$$...$$`, `$tag$...$tag$`), quoted identifiers (`""` inside,
+ * taken verbatim) and unquoted ones (ASCII letters folded to lower case, as PostgreSQL does), numbers,
+ * positional parameters and punctuation. Anything else, an unterminated comment, literal, identifier
+ * or body, and Unicode-escape (`U&`) forms throw `UncheckableSql`.
  */
-function withoutSqlComments(sql: string): string {
-	let out = "";
+function tokenizeSql(sql: string): SqlToken[] {
+	const tokens: SqlToken[] = [];
 	let index = 0;
+	const at = (offset = 0) => sql[index + offset] ?? "";
+	/** The end of a quoted run opened at `open` by `quote`, a doubled quote being part of it. */
+	const quotedEnd = (open: number, quote: string, backslashes: boolean): number => {
+		let cursor = open + 1;
+		for (;;) {
+			if (cursor >= sql.length) throw new UncheckableSql(`an unterminated ${quote} quote`);
+			const char = sql[cursor];
+			if (backslashes && char === "\\") cursor += 2;
+			else if (char === quote) {
+				if (sql[cursor + 1] === quote) cursor += 2;
+				else return cursor + 1;
+			} else cursor += 1;
+		}
+	};
 	while (index < sql.length) {
-		const char = sql[index] as string;
-		const next = sql[index + 1];
-		if (char === "'" || char === '"') {
-			// A literal or quoted identifier; a doubled quote inside it is part of it.
-			let end = index + 1;
-			for (;;) {
-				const close = sql.indexOf(char, end);
-				if (close === -1) {
-					end = sql.length;
-					break;
-				}
-				if (sql[close + 1] === char) {
-					end = close + 2;
-					continue;
-				}
-				end = close + 1;
-				break;
-			}
-			out += sql.slice(index, end);
-			index = end;
-		} else if (char === "-" && next === "-") {
+		const char = at();
+		if (/[ \t\n\r\f\v]/.test(char)) {
+			index += 1;
+		} else if (char === "-" && at(1) === "-") {
 			const newline = sql.indexOf("\n", index);
-			index = newline === -1 ? sql.length : newline;
-			out += " ";
-		} else if (char === "/" && next === "*") {
+			index = newline === -1 ? sql.length : newline + 1;
+		} else if (char === "/" && at(1) === "*") {
 			let depth = 1;
 			index += 2;
-			while (index < sql.length && depth > 0) {
-				if (sql[index] === "/" && sql[index + 1] === "*") {
+			while (depth > 0) {
+				if (index >= sql.length) throw new UncheckableSql("an unterminated block comment");
+				if (at() === "/" && at(1) === "*") {
 					depth += 1;
 					index += 2;
-				} else if (sql[index] === "*" && sql[index + 1] === "/") {
+				} else if (at() === "*" && at(1) === "/") {
 					depth -= 1;
 					index += 2;
 				} else index += 1;
 			}
-			out += " ";
-		} else {
-			out += char;
+		} else if (char === "'") {
+			index = quotedEnd(index, "'", false);
+			tokens.push({ kind: "literal" });
+		} else if (char === '"') {
+			const end = quotedEnd(index, '"', false);
+			const value = sql.slice(index + 1, end - 1).replaceAll('""', '"');
+			if (value === "") throw new UncheckableSql("a zero-length quoted identifier");
+			tokens.push({ kind: "identifier", value, quoted: true });
+			index = end;
+		} else if (char === "$" && /[0-9]/.test(at(1))) {
+			// A positional parameter, $1.
 			index += 1;
-		}
+			while (/[0-9]/.test(at())) index += 1;
+			tokens.push({ kind: "punct", value: "$" });
+		} else if (char === "$") {
+			const tag = /^\$(?:[A-Za-z_\u0080-\uffff][A-Za-z0-9_\u0080-\uffff]*)?\$/.exec(
+				sql.slice(index),
+			);
+			if (tag === null) throw new UncheckableSql("a $ that opens no dollar-quoted body");
+			const close = sql.indexOf(tag[0], index + tag[0].length);
+			if (close === -1) throw new UncheckableSql(`an unterminated ${tag[0]} body`);
+			tokens.push({ kind: "body", text: sql.slice(index + tag[0].length, close) });
+			index = close + tag[0].length;
+		} else if (/[0-9]/.test(char) || (char === "." && /[0-9]/.test(at(1)))) {
+			index += 1;
+			while (/[0-9A-Za-z_.]/.test(at())) {
+				// `1.e3`, `0x1F`, `1_000`: one number; a dot followed by a letter ends it.
+				if (at() === "." && /[A-Za-z_]/.test(at(1)) && !/[eE]/.test(at(1))) break;
+				index += 1;
+			}
+			tokens.push({ kind: "number" });
+		} else if (IDENTIFIER_START.test(char)) {
+			let end = index + 1;
+			while (end < sql.length && IDENTIFIER_PART.test(sql[end] as string)) end += 1;
+			const word = sql.slice(index, end);
+			const next = sql[end];
+			if ((word === "U" || word === "u") && next === "&")
+				throw new UncheckableSql("a Unicode-escape (U&) string or identifier");
+			if (next === "'" && /^[EeBbXxNn]$/.test(word)) {
+				// E'...' (backslash escapes), B'...', X'...', N'...': one literal.
+				index = quotedEnd(end, "'", word === "E" || word === "e");
+				tokens.push({ kind: "literal" });
+				continue;
+			}
+			tokens.push({
+				kind: "identifier",
+				value: word.replace(/[A-Z]+/g, (c) => c.toLowerCase()),
+				quoted: false,
+			});
+			index = end;
+		} else if (PUNCTUATION.has(char)) {
+			tokens.push({ kind: "punct", value: char });
+			index += 1;
+		} else throw new UncheckableSql(`the character ${JSON.stringify(char)}`);
 	}
-	return out;
+	return tokens;
 }
 
-const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-const quoteIdentifier = (value: string) => `"${value.replaceAll('"', '""')}"`;
+const isWord = (token: SqlToken | undefined, word: string) =>
+	token?.kind === "identifier" && !token.quoted && token.value === word;
+const isDot = (token: SqlToken | undefined) => token?.kind === "punct" && token.value === ".";
+const isName = (token: SqlToken | undefined, name: string) =>
+	token?.kind === "identifier" && token.value === name;
+
+/**
+ * Check one statement list's tokens, and recursively the dollar-quoted bodies in it (a `DO` block's
+ * or a function's code): every identifier that names a policy-store table must be qualified by
+ * exactly `schema` (`<schema>.<table>`, nothing before the schema). An identifier followed by a dot
+ * is in qualifier position and is never taken as a table mention. Returns the tables a top-level
+ * `CREATE [UNLOGGED] TABLE [IF NOT EXISTS] <schema>.<table>` creates; a CREATE inside a body or a
+ * literal does not count.
+ */
+function checkPolicyTokens(
+	tokens: readonly SqlToken[],
+	schema: string,
+	tables: ReadonlySet<string>,
+	topLevel: boolean,
+): { readonly created: Set<string>; readonly unqualified: boolean } {
+	const created = new Set<string>();
+	let unqualified = false;
+	tokens.forEach((token, index) => {
+		if (token.kind === "body") {
+			const inner = checkPolicyTokens(tokenizeSql(token.text), schema, tables, false);
+			if (inner.unqualified) unqualified = true;
+			return;
+		}
+		if (token.kind !== "identifier" || !tables.has(token.value)) return;
+		if (isDot(tokens[index + 1])) return;
+		if (!isDot(tokens[index - 1]) || !isName(tokens[index - 2], schema) || isDot(tokens[index - 3]))
+			unqualified = true;
+	});
+	if (topLevel)
+		for (let index = 0; index < tokens.length; index += 1) {
+			if (!isWord(tokens[index], "create")) continue;
+			let cursor = index + 1;
+			if (isWord(tokens[cursor], "unlogged")) cursor += 1;
+			if (!isWord(tokens[cursor], "table")) continue;
+			cursor += 1;
+			if (
+				isWord(tokens[cursor], "if") &&
+				isWord(tokens[cursor + 1], "not") &&
+				isWord(tokens[cursor + 2], "exists")
+			)
+				cursor += 3;
+			const target = tokens[cursor + 2];
+			if (
+				isName(tokens[cursor], schema) &&
+				isDot(tokens[cursor + 1]) &&
+				target?.kind === "identifier" &&
+				!isDot(tokens[cursor + 3])
+			)
+				created.add(target.value);
+		}
+	return { created, unqualified };
+}
 
 /**
  * PostgreSQL: refuse a policy-store plan the loaded `@rolebook/sharing-postgres` did not qualify by
  * `expectedSchema`. Releases before 1.2.0 accept the `schema` option and silently ignore it, so their
  * SQL names the policy store without a schema and, applied under another search_path, creates it
- * where `doctor --db` and the runtime do not read it. The check is on the DDL itself rather than on
- * a version number or a sibling export, and on the SQL without its comments: each of the policy
- * store's eight tables must be created as `"expectedSchema"."<table>"`, and no statement may name
- * one of them any other way. The caller prints exactly the steps checked here.
+ * where `doctor --db` and the runtime do not read it. The check reads the DDL itself (not a version
+ * number or a sibling export), token by token (tokenizeSql): each of the policy store's eight tables
+ * must be the target of a top-level `CREATE TABLE` qualified by exactly `expectedSchema`, and every
+ * identifier naming one of them, in the statements and in their dollar-quoted bodies, must be
+ * qualified by it. Comments and string literals are not read as SQL. SQL the tokenizer cannot read
+ * is refused. The caller prints exactly the steps checked here.
  */
 function assertPolicyStepsInSchema(
 	steps: readonly MigrationStep[],
 	schema: string,
 	tablePrefix: string,
 ) {
-	const sql = steps.map((step) => withoutSqlComments(step.sql)).join("\n;\n");
-	const qualifier = `${escapeRegExp(quoteIdentifier(schema))}\\s*\\.\\s*`;
+	const tables = new Set(POLICY_STORE_TABLES.map((suffix) => `${tablePrefix}_${suffix}`));
 	const created = new Set<string>();
-	const targets =
-		/\bCREATE\s+(?:UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?((?:"(?:[^"]|"")*"|[A-Za-z_][A-Za-z0-9_$]*)(?:\s*\.\s*(?:"(?:[^"]|"")*"|[A-Za-z_][A-Za-z0-9_$]*))?)/gi;
-	for (const match of sql.matchAll(targets)) created.add((match[1] as string).replace(/\s+/g, ""));
-	const qualified = (table: string) => `${quoteIdentifier(schema)}.${quoteIdentifier(table)}`;
-	const inSchema = POLICY_STORE_TABLES.every((suffix) => {
-		const table = `${tablePrefix}_${suffix}`;
-		if (!created.has(qualified(table))) return false;
-		// Every mention of the table, quoted or bare, must carry the schema.
-		const name = escapeRegExp(table);
-		const mention = new RegExp(`(?:"${name}"|(?<![A-Za-z0-9_$"])${name}(?![A-Za-z0-9_$"]))`, "g");
-		const ofSchema = new RegExp(`${qualifier}$`);
-		for (const found of sql.matchAll(mention))
-			if (!found[0].startsWith('"') || !ofSchema.test(sql.slice(0, found.index))) return false;
-		return true;
-	});
-	if (steps.length > 0 && inSchema) return;
+	let unqualified = false;
+	try {
+		for (const step of steps) {
+			const result = checkPolicyTokens(tokenizeSql(step.sql), schema, tables, true);
+			for (const table of result.created) created.add(table);
+			if (result.unqualified) unqualified = true;
+		}
+	} catch (error) {
+		if (!(error instanceof UncheckableSql)) throw error;
+		throw new CliError(
+			"PEER_UNSUPPORTED",
+			`The installed @rolebook/sharing-postgres emitted policy-store SQL that rolebook migrate plan cannot check (${error.message}). No plan was printed.`,
+		);
+	}
+	if (steps.length > 0 && !unqualified && [...tables].every((table) => created.has(table))) return;
 	throw new CliError(
 		"PEER_UNSUPPORTED",
 		"The installed @rolebook/sharing-postgres does not qualify the policy store by expectedSchema. Install @rolebook/sharing-postgres 1.2.0 or later; no plan was printed.",
