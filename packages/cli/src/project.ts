@@ -27,9 +27,9 @@ export const CORE_PACKAGE = "@rolebook/core";
 /** The unscoped npm name, held by an unrelated project: never a Rolebook package. */
 export const UNRELATED_PACKAGE = "rolebook";
 
-/** The npm name "rolebook" is held by an unrelated project, so nothing here says to install it from npm. */
-export const NOT_PUBLISHED =
-	'Rolebook is not on npm yet. Do not install the npm package named "rolebook": it is unrelated.';
+/** Where Rolebook is on npm: the scoped packages, never the unrelated unscoped "rolebook". */
+export const SCOPED_PACKAGES =
+	'Rolebook packages are on npm under the @rolebook scope: install @rolebook/core (and @rolebook/sharing for Sharing). Do not install the npm package named "rolebook": it is unrelated.';
 
 /** The installed manifest of `name`, looked up the way Node does: node_modules up the tree. */
 export async function installedManifest(

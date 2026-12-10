@@ -11,7 +11,7 @@ import {
 	type Framework,
 	installedManifest,
 	type Manifest,
-	NOT_PUBLISHED,
+	SCOPED_PACKAGES,
 	readManifest,
 } from "../project.js";
 import {
@@ -676,12 +676,12 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 
 	const policyPath = posix.join(authz, "policy.ts");
 	const nextSteps: string[] = [];
-	// A declared but missing dependency still needs the warning: installing it would fetch from npm.
+	// A declared but missing dependency still needs the note: it names the scoped packages to install.
 	if (
 		!Object.hasOwn(declaredDependencies(manifest), CORE_PACKAGE) ||
 		(await installedManifest(root, CORE_PACKAGE)) === undefined
 	)
-		nextSteps.push(NOT_PUBLISHED);
+		nextSteps.push(SCOPED_PACKAGES);
 	if (choices.mode.value === "core") {
 		nextSteps.push(`Rename the resources and roles in ${policyPath} to your model`);
 		const wiring = files.find((file) => file.path !== policyPath);

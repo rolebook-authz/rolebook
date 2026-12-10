@@ -11,7 +11,7 @@ import {
 	CORE_PACKAGE,
 	declaredDependencies,
 	installedManifest,
-	NOT_PUBLISHED,
+	SCOPED_PACKAGES,
 	readManifest,
 	satisfiesCaret,
 	UNRELATED_PACKAGE,
@@ -108,7 +108,7 @@ async function packageChecks(dir: string): Promise<DoctorCheck[]> {
 			checks.push({
 				id: name,
 				status: "fail",
-				detail: `${name} is declared but not installed. ${NOT_PUBLISHED}`,
+				detail: `${name} is declared but not installed. ${SCOPED_PACKAGES}`,
 			});
 			continue;
 		}
