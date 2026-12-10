@@ -40,7 +40,6 @@ import type {
 	SqliteResourceDescriptor,
 	SqliteSharingAdapter,
 } from "@rolebook/sharing-sqlite";
-import { revokeDelegationGrantOfAnyAudience } from "@rolebook/sharing/internal/delegation";
 import type { QueryExecutor } from "./directory.js";
 import { kitClosedError, migrationsPendingError, RolebookConfigurationError } from "./errors.js";
 import { createKitIdentity, type KitPageResolver } from "./identity.js";
@@ -522,12 +521,29 @@ export function capturePolicyStore(storage: object): CapturedPolicyStore | undef
 	}) as CapturedPolicyStore;
 }
 
+type RevokeOfAnyAudience =
+	typeof import("@rolebook/sharing/internal/delegation").revokeDelegationGrantOfAnyAudience;
+
+/**
+ * Sharing 2's cross-audience cleanup entry, or `undefined` on Sharing 1.x, whose
+ * `@rolebook/sharing/internal/delegation` lacks it. Loaded only for a kit with `delegated`, and read
+ * as a property of the module: a static named import would fail to link on Sharing 1.x and refuse
+ * the whole plugin, though only delegated operations need it.
+ */
+async function loadRevokeOfAnyAudience(): Promise<unknown> {
+	const entry: { readonly [name: string]: unknown } =
+		await import("@rolebook/sharing/internal/delegation");
+	return entry.revokeDelegationGrantOfAnyAudience;
+}
+
 /** The validated `delegated` option, with the grant service it names. */
 interface DelegatedConfig {
 	readonly operations: readonly BetterAuthDelegatedOperation[];
 	readonly resourceType: string;
 	readonly service: DelegationGrantService;
 	readonly resolveAnchor: BetterAuthDelegatedOptions["resolveAnchor"];
+	/** Sharing 2's cross-audience cleanup entry, read once when the kit was built. */
+	readonly revokeOfAnyAudience: RevokeOfAnyAudience;
 }
 
 const DELEGATED_KEYS: ReadonlySet<string> = new Set([
@@ -554,11 +570,18 @@ function captureDelegated(
 	ormArm: OrmArm | undefined,
 	listingCursorKey: CreateBetterAuthSharingOptions["listingCursorKey"],
 	policyStore: CapturedPolicyStore | undefined,
+	revokeOfAnyAudience: unknown,
 ): DelegatedConfig | undefined {
 	const given = options.delegated;
 	if (given === undefined) return undefined;
 	if (typeof given !== "object" || given === null || Array.isArray(given))
 		invalid("delegated must be an object");
+	// Sharing before 2.0.0 has no audience-bound grant service and no cross-audience cleanup entry.
+	// Never fall back to `service.revoke`: there it is not bound to the receiving audience.
+	if (typeof revokeOfAnyAudience !== "function")
+		invalid(
+			"delegated operations need @rolebook/sharing 2.0.0 or later (the installed version does not bind delegation grant writes to the receiving audience)",
+		);
 	if (options.storage.dialect !== "postgres" || ormArm !== undefined)
 		invalid(
 			"delegated operations are PostgreSQL-only for now: build the kit with createBetterAuthSharing() over Better Auth's built-in Kysely database on PostgreSQL (not SQLite, Drizzle or Prisma)",
@@ -630,6 +653,7 @@ function captureDelegated(
 		resourceType,
 		service,
 		resolveAnchor: given.resolveAnchor,
+		revokeOfAnyAudience: revokeOfAnyAudience as RevokeOfAnyAudience,
 	});
 }
 
@@ -753,6 +777,7 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 		ormArm,
 		listingCursorKey,
 		policyStore,
+		options.delegated === undefined ? undefined : await loadRevokeOfAnyAudience(),
 	);
 	const reporter = options.onInternalError ?? defaultReporter;
 	if (typeof reporter !== "function") invalid("onInternalError must be a function");
@@ -1685,7 +1710,7 @@ function delegatedParts(
 				// As the grant's issuer, whom the grant model always allows to revoke it. Through the
 				// cleanup path, which spans audiences: a removed member's grants for another
 				// receivingAudience on this grant store are revoked too.
-				const result = await revokeDelegationGrantOfAnyAudience(config.service, {
+				const result = await config.revokeOfAnyAudience(config.service, {
 					session,
 					tenantId,
 					trustedActor: { type: next.issuer_type, id: next.issuer_id },

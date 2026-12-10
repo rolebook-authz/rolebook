@@ -97,7 +97,10 @@ not changed. A keyed `issueRoot()` or `issueChild()` whose receipt was committed
 still replays that receipt at the service that recorded it; retried at another service, the same
 `idempotencyKey` answers `CONFLICT`, since the recorded intent names the recording service's
 audience.
-`@rolebook/better-auth` 1.2.0 needs Sharing 2.0.0; the other packages accept Sharing 1.x and 2.x.
+
+The other `@rolebook/*` packages accept Sharing 1.x and 2.x. `@rolebook/better-auth` does too, but
+its delegated operations need Sharing 2.0.0 or later: with the `delegated` option on Sharing 1.x the
+factory refuses with `INVALID_OPTIONS` while building the kit.
 
 ## Storage setup
 

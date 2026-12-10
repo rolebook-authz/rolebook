@@ -40,7 +40,7 @@ What each Better Auth database layer supports:
 
 | Better Auth database layer | Core binding (`/core`) | Sharing | Teams | Delegated operations |
 | --- | --- | --- | --- | --- |
-| Built-in Kysely on PostgreSQL (a `pg` `Pool`) | Yes | Yes: `createBetterAuthSharing()` or `/postgres` | Yes | Yes, opt-in: a versioned kit with `storage.policyStore.schema`, `storage.executor` the very object `createPgExecutor(pool)` returns, the resource type's descriptor `table` schema-qualified (`[schema, table]`), and no teams |
+| Built-in Kysely on PostgreSQL (a `pg` `Pool`) | Yes | Yes: `createBetterAuthSharing()` or `/postgres` | Yes | Yes, opt-in: a versioned kit with `storage.policyStore.schema`, `storage.executor` the very object `createPgExecutor(pool)` returns, the resource type's descriptor `table` schema-qualified (`[schema, table]`), no teams, and `@rolebook/sharing` 2.0.0 or later |
 | Built-in Kysely on SQLite (`bun:sqlite`) | Yes | Yes: `createBetterAuthSharing()` or `/sqlite` | No: `TEAMS_REQUIRE_POSTGRES` | No: `INVALID_OPTIONS` |
 | Drizzle on PostgreSQL (node-postgres) | Yes | Yes: `/drizzle` | No: `INVALID_OPTIONS` | No: `INVALID_OPTIONS`, and a type error |
 | Prisma on PostgreSQL (`@prisma/adapter-pg`) | Yes | Yes: `/prisma` | No: `INVALID_OPTIONS` | No: `INVALID_OPTIONS`, and a type error |
@@ -1096,6 +1096,8 @@ Delegated operations are PostgreSQL only for now, on Better Auth's built-in Kyse
 `createBetterAuthSharing()`. The factory refuses with `INVALID_OPTIONS` while building the kit,
 before any SQL:
 
+- an installed `@rolebook/sharing` before 2.0.0, which has no audience-bound grant service ("need
+  @rolebook/sharing 2.0.0 or later"); without `delegated` the plugin works on Sharing 1.x and 2.x;
 - SQLite, `createDrizzleBetterAuthSharing()` and `createPrismaBetterAuthSharing()` ("PostgreSQL-only
   for now");
 - a kit without `storage.policyStore.schema`, or with teams;
