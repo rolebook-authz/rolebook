@@ -1004,13 +1004,15 @@ response visible to Rolebook, which cannot establish whether the removal committ
   which case nothing was removed.
 - A response that still looks like a member (`member.organizationId` and `member.userId`, or those
   fields at the top level) is not reported: the cleanup runs for the organization and user the
-  response names, whether or not that is the member Better Auth removed. Revocation is attempted
-  per stored grant, and each attempt is refused for an active member, so a member still in the
-  organization keeps every grant and each refused attempt counts under `MEMBER_ACTIVE` in the
-  summary reported to `onInternalError`. A member with no direct resource memberships there has no
-  grant to attempt: on a kit without delegated operations nothing is reported. On a kit with
-  [delegated operations](#delegated-operations) the cleanup checks the membership even with no
-  grants, so an active member is reported as `MEMBER_ACTIVE`. A user who is not a member of that
+  response names, whether or not that is the member Better Auth removed. Revocation is
+  attempted once per direct resource membership the user holds there, and each attempt is refused
+  for an active member, so a member still in the organization keeps every membership and each
+  refused attempt counts under `MEMBER_ACTIVE` in the summary reported to `onInternalError`. A
+  member with no direct resource memberships there has nothing to attempt: on a kit without
+  delegated operations nothing is reported. On a kit with
+  [delegated operations](#delegated-operations) the delegation cleanup checks the membership once,
+  whether the user holds no delegation grant or many, and an active member adds exactly one
+  `MEMBER_ACTIVE` for it. A user who is not a member of that
   organization has their stored grants there revoked.
 - After-hooks are trusted application code. One that substitutes a member of a different
   organization, or a different user, makes the cleanup act on the organization and user it names:
