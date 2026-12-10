@@ -159,21 +159,21 @@ describe("stack detection", () => {
 
 	test("install commands for each package manager, quoted for a shell when shown", () => {
 		const deps = ["@rolebook/core@^1.0.0"];
-		const dev = ["@rolebook/cli@^1.0.0"];
+		const dev = ["@rolebook/cli@^1.1.0"];
 		expect(installCommands("bun", deps, dev, false).map(displayCommand)).toEqual([
 			"bun add @rolebook/core@^1.0.0",
-			"bun add --dev @rolebook/cli@^1.0.0",
+			"bun add --dev @rolebook/cli@^1.1.0",
 		]);
 		expect(installCommands("pnpm", deps, dev, false).map(displayCommand)).toEqual([
 			"pnpm add @rolebook/core@^1.0.0",
-			"pnpm add --save-dev @rolebook/cli@^1.0.0",
+			"pnpm add --save-dev @rolebook/cli@^1.1.0",
 		]);
 		expect(installCommands("npm", deps, dev, false).map(displayCommand)).toEqual([
 			"npm install @rolebook/core@^1.0.0",
-			"npm install --save-dev @rolebook/cli@^1.0.0",
+			"npm install --save-dev @rolebook/cli@^1.1.0",
 		]);
 		expect(installCommands("yarn", [], dev, false).map(displayCommand)).toEqual([
-			"yarn add --dev @rolebook/cli@^1.0.0",
+			"yarn add --dev @rolebook/cli@^1.1.0",
 		]);
 		expect(installCommands("npm", [], [], true)).toEqual([{ command: "npm", args: ["install"] }]);
 		expect(installCommands("npm", [], [], false)).toEqual([]);
@@ -200,12 +200,12 @@ describe("init plans", () => {
 				packageManager: { value: "bun", source: "detected", evidence: ["bun.lock"] },
 			},
 			dependencies: [{ name: "@rolebook/core", range: "^1.0.0", status: "add" }],
-			devDependencies: [{ name: "@rolebook/cli", range: "^1.0.0", status: "add" }],
+			devDependencies: [{ name: "@rolebook/cli", range: "^1.1.0", status: "add" }],
 			install: {
 				status: "skipped",
 				commands: [
 					{ command: "bun", args: ["add", "@rolebook/core@^1.0.0"] },
-					{ command: "bun", args: ["add", "--dev", "@rolebook/cli@^1.0.0"] },
+					{ command: "bun", args: ["add", "--dev", "@rolebook/cli@^1.1.0"] },
 				],
 			},
 			files: [
@@ -216,7 +216,7 @@ describe("init plans", () => {
 		});
 		expect(plan.choices.db).toBeUndefined();
 		expect(plan.nextSteps).toContain(
-			"Install the packages: bun add @rolebook/core@^1.0.0 && bun add --dev @rolebook/cli@^1.0.0 (or run init again with --install)",
+			"Install the packages: bun add @rolebook/core@^1.0.0 && bun add --dev @rolebook/cli@^1.1.0 (or run init again with --install)",
 		);
 		expect(result.ran).toEqual([]);
 	});
@@ -374,7 +374,7 @@ describe("init plans", () => {
 			{ command: "pnpm", args: ["add", "@rolebook/core@^1.0.0"], cwd: dir, stdoutToStderr: true },
 			{
 				command: "pnpm",
-				args: ["add", "--save-dev", "@rolebook/cli@^1.0.0"],
+				args: ["add", "--save-dev", "@rolebook/cli@^1.1.0"],
 				cwd: dir,
 				stdoutToStderr: true,
 			},

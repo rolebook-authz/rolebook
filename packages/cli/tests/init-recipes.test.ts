@@ -291,3 +291,109 @@ describe("init recipes", () => {
 		}
 	}, 180_000);
 });
+
+/** The release planner's view, loaded at run time (it lives outside the package). */
+interface Planner {
+	loadReleasePlan(source: string): Promise<{
+		readonly document: {
+			readonly releases: readonly {
+				readonly name: string;
+				readonly newVersion: string;
+				readonly peerUpdates: Readonly<Record<string, string>>;
+			}[];
+		};
+		readonly staging: string;
+	}>;
+	rangeCovers(range: string, version: string): boolean;
+}
+
+describe("init recipe ranges", () => {
+	test("every recipe's Rolebook packages accept each other at the planned release", async () => {
+		const planner = (await import(join(REPO, ".github/scripts/release-plan.ts"))) as Planner;
+		const { document, staging } = await planner.loadReleasePlan(REPO);
+		rmSync(staging, { recursive: true, force: true });
+		const planned = new Map(document.releases.map((release) => [release.name, release]));
+		const inventory = new Map<string, string>(
+			(
+				JSON.parse(readFileSync(join(REPO, ".github/ci/release-inventory.json"), "utf8")) as {
+					packages: { name: string; latestPublished: string }[];
+				}
+			).packages.map((entry) => [entry.name, entry.latestPublished]),
+		);
+		/** Each package's version and published peers once the planned release is out. */
+		const released = new Map<string, { version: string; peers: Record<string, string> }>();
+		for (const entry of readdirSync(join(REPO, "packages"))) {
+			let manifest: {
+				name: string;
+				version: string;
+				peerDependencies?: Record<string, string>;
+				publishConfig?: { peerDependencies?: Record<string, string> };
+			};
+			try {
+				manifest = JSON.parse(readFileSync(join(REPO, "packages", entry, "package.json"), "utf8"));
+			} catch {
+				continue;
+			}
+			const release = planned.get(manifest.name);
+			released.set(manifest.name, {
+				version: release?.newVersion ?? manifest.version,
+				peers: {
+					...manifest.peerDependencies,
+					...manifest.publishConfig?.peerDependencies,
+					...release?.peerUpdates,
+				},
+			});
+		}
+		const core = JSON.parse(readFileSync(join(REPO, "package.json"), "utf8"));
+		released.set("@rolebook/core", {
+			version: planned.get("@rolebook/core")?.newVersion ?? core.version,
+			peers: {},
+		});
+		const problems: string[] = [];
+		for (const auth of ["better-auth", "clerk", "workos", "custom"] as const)
+			for (const db of ["postgres", "sqlite"] as const)
+				for (const react of [false, true])
+					for (const adapterTests of [false, true]) {
+						const { dependencies, devDependencies } = recipePackages({
+							mode: "sharing",
+							framework: "hono",
+							packageManager: "npm",
+							auth,
+							db,
+							react,
+							adapterTests,
+						});
+						const names = [...dependencies, ...devDependencies].filter((name) =>
+							name.startsWith("@rolebook/"),
+						);
+						for (const name of names) {
+							const range = PACKAGE_RANGES[name] as string;
+							const target = released.get(name);
+							if (target === undefined) {
+								problems.push(`${name} is not in this repository`);
+								continue;
+							}
+							if (!planner.rangeCovers(range, target.version))
+								problems.push(`${name} ${range} does not cover the planned ${target.version}`);
+							// A version already on npm that is not the planned one predates the release
+							// the recipe is written for, so the range must not resolve to it.
+							const published = inventory.get(name);
+							if (
+								planned.has(name) &&
+								published !== undefined &&
+								planner.rangeCovers(range, published)
+							)
+								problems.push(`${name} ${range} still resolves to the published ${published}`);
+							for (const [peer, peerRange] of Object.entries(target.peers)) {
+								if (!names.includes(peer)) continue;
+								const installed = released.get(peer)?.version as string;
+								if (!planner.rangeCovers(peerRange, installed))
+									problems.push(
+										`${name}@${target.version} needs ${peer} ${peerRange}, but the recipe installs ${installed}`,
+									);
+							}
+						}
+					}
+		expect([...new Set(problems)]).toEqual([]);
+	});
+});

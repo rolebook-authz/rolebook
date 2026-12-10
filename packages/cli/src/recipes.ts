@@ -21,20 +21,24 @@ export interface RecipeChoices {
 	readonly adapterTests?: boolean;
 }
 
-/** The version range each package is added with, so the plan is the same on every machine. */
+/**
+ * The version range each package is added with, so the plan is the same on every machine. A new
+ * project gets Sharing 2 (audience-bound delegation grant writes); every package added beside it
+ * starts at its first release whose `@rolebook/sharing` peer accepts Sharing 2.
+ */
 export const PACKAGE_RANGES: Readonly<Record<string, string>> = {
 	"@rolebook/core": "^1.0.0",
-	"@rolebook/cli": "^1.0.0",
-	"@rolebook/sharing": "^1.0.0",
-	"@rolebook/server": "^1.0.0",
-	"@rolebook/client": "^1.0.0",
-	"@rolebook/react": "^1.0.0",
-	"@rolebook/better-auth": "^1.0.0",
-	"@rolebook/sharing-clerk": "^1.0.0",
-	"@rolebook/sharing-workos": "^1.0.0",
-	"@rolebook/sharing-postgres": "^1.0.0",
-	"@rolebook/sharing-sqlite": "^1.0.0",
-	"@rolebook/sharing-testkit": "^1.0.0",
+	"@rolebook/cli": "^1.1.0",
+	"@rolebook/sharing": "^2.0.0",
+	"@rolebook/server": "^1.2.0",
+	"@rolebook/client": "^1.2.0",
+	"@rolebook/react": "^1.2.0",
+	"@rolebook/better-auth": "^1.2.0",
+	"@rolebook/sharing-clerk": "^1.1.0",
+	"@rolebook/sharing-workos": "^1.1.0",
+	"@rolebook/sharing-postgres": "^1.2.0",
+	"@rolebook/sharing-sqlite": "^1.2.0",
+	"@rolebook/sharing-testkit": "^1.2.0",
 	"better-auth": "~1.7.14",
 	"@clerk/backend": "^3.17.0",
 	"@workos-inc/node": "^12.4.2",
