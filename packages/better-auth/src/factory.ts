@@ -777,6 +777,25 @@ function ownDataList(value: unknown, where: string): unknown {
 	return Object.freeze(copy);
 }
 
+/** The nested records of a resource configuration a delegated kit copies before any await. */
+const NESTED_RESOURCE_RECORDS = ["management", "actions", "memberRoles"] as const;
+
+/**
+ * A delegated kit's copy of one nested record of a resource configuration (`management`,
+ * `actions`, `memberRoles`): a plain object whose own enumerable string keys are data properties,
+ * each read once into a frozen copy. An accessor is refused unread (`INVALID_OPTIONS`).
+ */
+function captureResourceRecord(value: unknown, where: string): Readonly<Record<string, unknown>> {
+	if (typeof value !== "object" || value === null || Array.isArray(value))
+		invalid(`${where} must be a plain object`);
+	const prototype = Object.getPrototypeOf(value);
+	if (prototype !== Object.prototype && prototype !== null)
+		invalid(`${where} must be a plain object`);
+	const copy: Record<string, unknown> = {};
+	for (const key of Object.keys(value)) copy[key] = ownData(value, key, where);
+	return Object.freeze(copy);
+}
+
 /**
  * The fields each nested descriptor record may have: `true` when required. Every field is a string.
  */
@@ -1176,11 +1195,23 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 	}
 	// Each resource configuration, copied once before anything is awaited (as the kit then spreads it
 	// next to its adapter): a change to `definition.resources` afterwards reaches nothing.
+	// With `delegated`, its nested `management`, `actions` and `memberRoles` records are copied too,
+	// as own data properties (an accessor is refused unread), so a caller that changes them while
+	// construction awaits changes nothing the kit was built from.
 	const resourceConfigurations = new Map<string, BetterAuthSharingResource>();
-	for (const type of resourceTypes)
-		resourceConfigurations.set(type, {
+	for (const type of resourceTypes) {
+		const configuration: Record<string, unknown> = {
 			...(definitionResources[type] as BetterAuthSharingResource),
-		});
+		};
+		if (delegatedInput !== undefined)
+			for (const key of NESTED_RESOURCE_RECORDS)
+				if (configuration[key] !== undefined)
+					configuration[key] = captureResourceRecord(
+						configuration[key],
+						`definition.resources.${type}.${key}`,
+					);
+		resourceConfigurations.set(type, configuration as unknown as BetterAuthSharingResource);
+	}
 	// Delegated: the policy is canonicalized (validated, copied and frozen) once, here, and that one
 	// policy is what the anchor requirement is checked against and what Sharing is defined with.
 	let policy: RolebookPolicy = definitionOption.policy;
@@ -1419,18 +1450,8 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 	// on every readiness probe (the resolution can change when a table appears earlier on the path).
 	const sameBetterAuthRelations =
 		delegated !== undefined && tables.schema !== undefined
-			? async (): Promise<boolean> => {
-					const { rows } = await (executor as unknown as QueryExecutor).query(
-						"SELECT COALESCE(to_regclass($1) = to_regclass($2), false) AND COALESCE(to_regclass($3) = to_regclass($4), false) AS same",
-						[
-							quote(tables.user),
-							quotedTable(tables, tables.user),
-							quote(tables.member),
-							quotedTable(tables, tables.member),
-						],
-					);
-					return (rows[0] as { readonly same?: unknown } | undefined)?.same === true;
-				}
+			? (): Promise<boolean> =>
+					betterAuthRelationsMatch(executor as unknown as ParameterizedSqlExecutor, tables)
 			: undefined;
 	const initialize = async (): Promise<void> => {
 		if (sameBetterAuthRelations !== undefined && !(await sameBetterAuthRelations()))
@@ -1609,6 +1630,39 @@ interface BuiltDelegated {
 		tenantId: string,
 		userId: string,
 	) => Promise<{ readonly revoked: number; readonly memberActive: boolean }>;
+	/**
+	 * With `betterAuthTables.schema`: throws unless this transaction's own `search_path` resolves
+	 * Better Auth's `user` and `member` to the tables the schema names. Without one, nothing to check.
+	 */
+	readonly assertSameRelations: (tx: Pick<ParameterizedSqlExecutor, "query">) => Promise<void>;
+}
+
+/**
+ * Whether Better Auth's unqualified `user` and `member` names, resolved through this connection's
+ * `search_path`, are the relations `betterAuthTables.schema` qualifies. Only meaningful with a
+ * schema; without one both sides are the same unqualified names.
+ */
+async function betterAuthRelationsMatch(
+	executor: Pick<ParameterizedSqlExecutor, "query">,
+	tables: ResolvedBetterAuthTables,
+): Promise<boolean> {
+	const { rows } = await executor.query<{ readonly same?: unknown }>(
+		"SELECT COALESCE(to_regclass($1) = to_regclass($2), false) AND COALESCE(to_regclass($3) = to_regclass($4), false) AS same",
+		[
+			quote(tables.user),
+			quotedTable(tables, tables.user),
+			quote(tables.member),
+			quotedTable(tables, tables.member),
+		],
+	);
+	return rows[0]?.same === true;
+}
+
+/** The refusal when an operation's or a cleanup's own connection resolves other tables. */
+function relationsMismatchError(tables: ResolvedBetterAuthTables): Error {
+	return new Error(
+		`Better Auth's "${tables.user}" and "${tables.member}" tables, resolved through this connection's search_path, are not the ones betterAuthTables.schema "${tables.schema}" names; nothing was read or changed`,
+	);
 }
 
 /** Thrown inside an operation's transaction when the actor is not a member: answered REFUSED. */
@@ -1687,6 +1741,9 @@ async function serveDelegated(
 	}
 	const fence = async (tx: ParameterizedSqlExecutor, context: TenantContext | undefined) => {
 		if (context === undefined) throw new TypeError("A delegated operation needs its scope");
+		// The operation's own connection must reach the tables the fence names: otherwise the
+		// dispatch answers UNAVAILABLE (reported), having read no grant row.
+		await built.assertSameRelations(tx);
 		if (
 			(await built.fence({
 				executor: tx,
@@ -1747,23 +1804,26 @@ const KIT_SUPPLIED_SHARING_KEYS: ReadonlySet<string> = new Set([
  *
  * `strict` (a kit with `delegated`): only the declared fields, each an own data property, copied by
  * name; any other key is refused (`INVALID_OPTIONS`), and so is a getter, unread. Without
- * `delegated`, as in `@rolebook/better-auth` 1.1.0, every own enumerable property is copied once
- * with ordinary reads (a getter runs once, and its value is used) and passed on, except that a key
+ * `delegated`, as in `@rolebook/better-auth` 1.1.0, any value is spread once with ordinary reads
+ * (every own enumerable property, a getter run once and its value used; an array's too) and passed
+ * on, except that a key
  * the kit supplies itself (`definition`, `identity`, `listingCursorKey`) is refused instead of
  * replacing what the kit built and checked.
  */
 function captureSharingOptions(given: unknown, strict: boolean): Readonly<Record<string, unknown>> {
 	if (given === undefined) return {};
-	if (typeof given !== "object" || given === null || Array.isArray(given))
-		invalid("sharingOptions must be an object");
 	if (!strict) {
-		// One spread: each own enumerable property (string or symbol key) read once.
-		const copy: Record<string | symbol, unknown> = { ...given };
+		// One spread, exactly as 1.1.0 spread it into Sharing's options: each own enumerable
+		// property (string or symbol key) of whatever was given read once, an array's indexes and
+		// extra properties included; `null` and primitives other than strings spread nothing.
+		const copy: Record<string | symbol, unknown> = { ...(given as object) };
 		for (const key of Object.keys(copy))
 			if (KIT_SUPPLIED_SHARING_KEYS.has(key))
 				invalid(`sharingOptions.${key} is supplied by the kit and cannot be replaced`);
 		return Object.freeze(copy);
 	}
+	if (typeof given !== "object" || given === null || Array.isArray(given))
+		invalid("sharingOptions must be an object");
 	const copy: Record<string, unknown> = {};
 	for (const key of Reflect.ownKeys(given)) {
 		if (typeof key !== "string" || !SHARING_OPTION_KEYS.has(key))
@@ -2213,6 +2273,10 @@ function delegatedParts(
 	const store = adapter.delegation as NonNullable<PostgresSharingAdapter["delegation"]>;
 	const grantTable = `${quote(naming.schema)}.${quote(naming.delegation.grant)}`;
 	const memberTable = quotedTable(tables, tables.member);
+	const assertSameRelations: BuiltDelegated["assertSameRelations"] = async (tx) => {
+		if (tables.schema !== undefined && !(await betterAuthRelationsMatch(tx, tables)))
+			throw relationsMismatchError(tables);
+	};
 	const involved = `tenant_id = $1 AND revoked_at IS NULL AND ((root_subject_type = 'user' AND root_subject_id = $2) OR (issuer_type = 'user' AND issuer_id = $2) OR (delegate_type = 'user' AND delegate_id = $2))`;
 	const cleanup: BuiltDelegated["cleanup"] = (tenantId, userId) =>
 		pg.withSerializableRetry(executor, async (tx) => {
@@ -2220,6 +2284,9 @@ function delegatedParts(
 			// and NOT DEFERRABLE fails (25001) if anything took a snapshot first.
 			await tx.query(`LOCK TABLE ${memberTable} IN SHARE MODE`);
 			await tx.query("SET TRANSACTION NOT DEFERRABLE");
+			// This connection must resolve Better Auth's tables to the locked ones before the
+			// membership read: otherwise nothing is revoked and the removal reports the failure.
+			await assertSameRelations(tx);
 			const present = await tx.query(
 				`SELECT 1 FROM ${memberTable} WHERE ${quote(tables.memberOrganizationId)} = $1 AND ${quote(tables.memberUserId)} = $2 LIMIT 1`,
 				[tenantId, userId],
@@ -2274,6 +2341,7 @@ function delegatedParts(
 		identity,
 		resolveAnchor,
 		cleanup,
+		assertSameRelations,
 	};
 }
 

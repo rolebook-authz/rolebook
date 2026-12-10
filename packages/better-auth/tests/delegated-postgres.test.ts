@@ -26,6 +26,7 @@ import { sharingClientFor } from "../src/client/transport.js";
 import {
 	type BetterAuthDelegatedOptions,
 	type BetterAuthSharingKit,
+	type CreateBetterAuthSharingOptions,
 	createBetterAuthSharing,
 	RolebookConfigurationError,
 	removeMemberAccess,
@@ -108,17 +109,22 @@ type Ref = { readonly type: "user"; readonly id: string };
 async function world(
 	delegated: Partial<BetterAuthDelegatedOptions<typeof resources>> | false = {},
 	plugin?: Parameters<typeof rolebook>[1],
+	extra: Pick<Parameters<typeof pgSetup>[0] & object, "id"> & {
+		readonly kit?: Partial<CreateBetterAuthSharingOptions<typeof resources>>;
+	} = {},
 ) {
 	// Everything the kit reports; a refused non-member is an answer, never a report.
 	const reported: unknown[] = [];
 	const setup = await acquire({
 		checked: true,
 		policyStore: { qualified: true },
+		...(extra.id === undefined ? {} : { id: extra.id }),
 		kit: {
 			onInternalError: (error) => {
 				reported.push(error);
 			},
 			...(delegated === false ? {} : { delegated: delegatedOptions(delegated) }),
+			...extra.kit,
 		},
 	});
 	await setup.migrate();
@@ -973,6 +979,87 @@ describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL: grants after member rem
 				delegationGrantsRevoked: 1,
 			});
 			expect(await live(w, [r3])).toEqual([]);
+		},
+		TIMEOUT,
+	);
+
+	test(
+		"betterAuthTables.schema: an operation's or a cleanup's own connection that resolves other user and member tables reads no grant and revokes nothing",
+		async () => {
+			const id = crypto.randomUUID().replaceAll("-", "").slice(0, 12);
+			const schema = `rb17_${id}`;
+			const shadow = `${schema}_sh`;
+			const w = await world({}, undefined, { id, kit: { betterAuthTables: { schema } } });
+			// Every connection of the pool (Better Auth's and the kit's), held at once and given a
+			// session search_path: unqualified names then resolve in `shadow` first.
+			const everyConnection = async (sql: string) => {
+				const clients = await Promise.all(Array.from({ length: 12 }, () => w.setup.pool.connect()));
+				try {
+					for (const client of clients) await client.query(sql);
+				} finally {
+					for (const client of clients) client.release();
+				}
+			};
+			onCleanup(() => w.setup.admin.query(`DROP SCHEMA IF EXISTS "${shadow}" CASCADE`));
+			const r1 = await issueRoot(w, w.agents.alice, w.users.bob);
+			const r3 = await issueRoot(w, w.agents.alice, w.users.carol);
+			// Stale copies: Bob still a member there, Carol not.
+			await w.setup.admin.query(`CREATE SCHEMA "${shadow}"`);
+			for (const table of ["user", "member"])
+				await w.setup.admin.query(
+					`CREATE TABLE "${shadow}"."${table}" (LIKE "${schema}"."${table}" INCLUDING ALL)`,
+				);
+			await w.setup.admin.query(
+				`INSERT INTO "${shadow}"."member" SELECT * FROM "${schema}"."member" WHERE "userId" <> $1`,
+				[w.users.carol.id],
+			);
+			await w.setup.admin.query(
+				`DELETE FROM "${schema}"."member" WHERE "organizationId" = $1 AND "userId" = $2`,
+				[w.acme.id, w.users.bob.id],
+			);
+			await everyConnection(`SET search_path TO "${shadow}", "${schema}"`);
+			const mismatch = /are not the ones betterAuthTables\.schema/;
+			// The operation: UNAVAILABLE and reported, not a decision from the stale member row.
+			const core = await w.setup.kit.core.run({
+				operation: "sharing.delegated.check",
+				request: new Request(`${BASE}/rolebook/v1/sharing.delegated.check`, {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify(checkBody(w, r1, w.users.alice)),
+				}),
+				context: { tenantId: w.acme.id, actor: w.users.bob },
+				headers: createResponseHeaders(),
+			});
+			expect(await core.json()).toEqual({ code: "UNAVAILABLE" });
+			expect(w.reported.some((error) => mismatch.test(String((error as Error)?.message)))).toBe(
+				true,
+			);
+			// The cleanup: Carol is a member in the schema's table, absent from the stale one. Nothing
+			// is revoked and the removal fails with the mismatch.
+			const failed = await removeMemberAccess(w.setup.kit, {
+				organizationId: w.acme.id,
+				userId: w.users.carol.id,
+			}).then(
+				() => undefined,
+				(error: unknown) => error as Error & { readonly result?: unknown },
+			);
+			expect(String((failed?.cause as Error | undefined)?.message)).toMatch(mismatch);
+			expect(failed?.result).toEqual({
+				revoked: 0,
+				owned: 0,
+				refused: {},
+				delegationGrantsRevoked: 0,
+			});
+			expect(await live(w, [r1, r3])).toEqual([r1, r3].sort());
+			// Back on the schema's tables: Bob's grant goes with the ordinary cleanup.
+			await everyConnection("RESET search_path");
+			expect(
+				await removeMemberAccess(w.setup.kit, {
+					organizationId: w.acme.id,
+					userId: w.users.bob.id,
+				}),
+			).toEqual({ revoked: 0, owned: 0, refused: {}, delegationGrantsRevoked: 1 });
+			expect(await live(w, [r1, r3])).toEqual([r3]);
 		},
 		TIMEOUT,
 	);
@@ -1940,7 +2027,7 @@ describe("delegated construction refusals (no database)", () => {
 		expect(trapped).toBe(0);
 	});
 
-	test("sharingOptions: with delegated only the declared fields pass, as own data properties; without it, 1.1.0's reading, but definition or identity there is refused", async () => {
+	test("sharingOptions: with delegated only the declared fields pass, as own data properties; without it, 1.1.0's spread of any value, but definition or identity there is refused", async () => {
 		const pool = unconnectedPool();
 		let invoked = 0;
 		const getterClock = () =>
@@ -1988,6 +2075,23 @@ describe("delegated construction refusals (no database)", () => {
 			...delegatedKitOptions(pool, undefined),
 			sharingOptions: { mutationRetries: 2, unknownOption: 1 },
 		} as never);
+		// Without delegated, any value is spread as in 1.1.0: an array with an extra property,
+		// null and a number construct a kit, and a kit-supplied key inside an array is still refused.
+		for (const sharingOptions of [Object.assign([], { mutationRetries: 2 }), null, 0])
+			expect(
+				(
+					await createBetterAuthSharing({
+						...delegatedKitOptions(pool, undefined),
+						sharingOptions,
+					} as never)
+				).database,
+			).toBe(pool);
+		expect(await attempt(Object.assign([], { identity: {} }), false)).toContain(
+			"sharingOptions.identity is supplied by the kit",
+		);
+		// With delegated, sharingOptions must be a plain object.
+		for (const sharingOptions of [Object.assign([], { mutationRetries: 2 }), null, 0])
+			expect(await attempt(sharingOptions)).toContain("sharingOptions must be an object");
 		// The declared fields pass with delegated too.
 		await createBetterAuthSharing({
 			...delegatedKitOptions(pool, delegatedOptions()),
@@ -2095,6 +2199,48 @@ describe("delegated construction refusals (no database)", () => {
 		const sql = kit.migrations.steps.map((step) => step.sql).join("\n");
 		expect(`${sql}\n${rollback}`).not.toContain('"second"');
 		expect(rollback).toContain("'note|app.project|");
+	});
+
+	test("with delegated, a resource configuration's management, actions and memberRoles are copied before the first await; an accessor there is refused unread", async () => {
+		const pool = unconnectedPool();
+		const project = {
+			...resources.project,
+			management: { ...resources.project.management },
+			actions: { ...resources.project.actions },
+			memberRoles: { ...resources.project.memberRoles },
+		};
+		const building = createBetterAuthSharing({
+			...delegatedKitOptions(pool, delegatedOptions()),
+			definition: { policy, resources: { project } },
+		} as never);
+		// Changed while construction awaits: Sharing would refuse each of these permissions and roles.
+		(project.management as Record<string, string>).members = "project:no_such_permission";
+		(project.actions as Record<string, string>).read = "project:no_such_permission";
+		(project.memberRoles as Record<string, string>).viewer = "no_such_role";
+		const kit = await building;
+		expect(kit.database).toBe(pool);
+		let invoked = 0;
+		for (const key of ["management", "actions", "memberRoles"] as const) {
+			const accessor = Object.defineProperty({ ...resources.project[key] }, "extra", {
+				get() {
+					invoked += 1;
+					return "project:read";
+				},
+				enumerable: true,
+			});
+			const error = await createBetterAuthSharing({
+				...delegatedKitOptions(pool, delegatedOptions()),
+				definition: { policy, resources: { project: { ...resources.project, [key]: accessor } } },
+			} as never).then(
+				() => undefined,
+				(caught: unknown) => caught,
+			);
+			expect((error as RolebookConfigurationError).code).toBe("INVALID_OPTIONS");
+			expect((error as Error).message).toContain(
+				`definition.resources.project.${key}.extra must be a data property`,
+			);
+		}
+		expect(invoked).toBe(0);
 	});
 
 	test("maxBodyBytes outside the core's range is refused while the kit is built, before migrations could write", async () => {
