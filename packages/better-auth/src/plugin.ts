@@ -352,8 +352,9 @@ const MEMBER_REMOVAL_UNIDENTIFIED =
  * before any other field is read) is a refused removal and stays quiet. Any other response that
  * names no removed member is reported as a skipped cleanup, including a refused removal whose
  * `APIError` an earlier hook replaced with plain JSON (nothing was removed then). A response that
- * names a member, genuine or not, starts the cleanup for that member, and the cleanup rechecks the
- * membership through its fence (a member still in the organization is refused, not revoked). Reading
+ * names a member, genuine or not, starts the cleanup for the organization and user it names. Each
+ * stored grant's revocation rechecks the membership through its fence and is refused for an active
+ * member; without grants (and without delegated operations) nothing is attempted or reported. Reading
  * the response is inside the `try`: an accessor that throws is reported, not propagated.
  */
 function memberRemovalHook(kit: AnyBetterAuthSharingKit) {

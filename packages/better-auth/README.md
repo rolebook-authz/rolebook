@@ -619,8 +619,15 @@ response that names no removed member is reported to `onInternalError` as
 `Member-removal cleanup skipped because the response did not identify a removed member.`, without
 changing the answer; that includes a refused removal whose `APIError` an earlier hook replaced with
 plain JSON, when nothing was removed. A replacement that still looks like a member is not reported:
-the cleanup runs for the member it names and rechecks the membership through its fence, so a member
-still in the organization is refused (`MEMBER_ACTIVE`, reported) and keeps every grant. A response
+the cleanup runs for the organization and user it names. Revocation is attempted per stored grant
+and each attempt is refused for an active member, so a member still in the organization keeps every
+grant and each refused attempt is reported as `MEMBER_ACTIVE`; with no direct resource memberships
+there, a kit without delegated operations reports nothing, while a kit with delegated operations
+checks the membership even with no grants and reports `MEMBER_ACTIVE`. After-hooks are trusted
+code: one that substitutes a member of a different organization, or a different user, makes the
+cleanup act on the organization and user it names (current membership protects that user, an absent
+user's stored grants in that organization are revoked), and the member actually removed keeps their
+grants until you revoke them. A response
 field whose getter throws is reported, never thrown. In setups with such hooks call
 `removeMemberAccess()` yourself with the actual removed organization and user IDs after the removal
 commits, ideally before any re-add. The removed user
