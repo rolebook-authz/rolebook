@@ -170,6 +170,7 @@ must resolve to an exact version. It needs PostgreSQL:
 bun ci
 bun run build && bun run build:packages
 export ROLEBOOK_POSTGRES_TEST_URL=postgresql://rolebook_contract:rolebook-contract@127.0.0.1:<port>/rolebook
+export ROLEBOOK_POSTGRES_SETUP_URL=postgresql://rolebook_fixture_setup:rolebook-fixture-setup@127.0.0.1:<port>/rolebook
 bun run compat:better-auth -- run floor
 bun run compat:better-auth -- run latest
 ```
