@@ -320,7 +320,7 @@ nothing on failure:
   role may read them and take the fences' row locks and member removal's table lock, and `db`
   resolves the same tables.
 - **Names** (`MODEL_NAME_COLLISION`): no table or index the Rolebook migrations create is named like a
-  table, named index or key, view or sequence of the Drizzle schema.
+  table, named index or key, view, sequence or enum type of the Drizzle schema.
 
 At init, `rolebook(kit)` requires Better Auth's `database` to be `binding.database` itself (an adapter
 you built or a wrapper is `ADAPTER_UNSUPPORTED`, anything else `DATABASE_MISMATCH`) and Better Auth's
@@ -329,7 +329,9 @@ that calls `binding.database` gets its own official adapter. A forged or copied 
 MySQL Drizzle database, a `withReplicas()` handle, a transaction handle, any driver other than
 `drizzle-orm/node-postgres`, a node-postgres database over a single `pg.Client` (Drizzle would run
 every transaction on that connection, so a concurrent request's write could be rolled back with it)
-and a Drizzle query cache are `ADAPTER_UNSUPPORTED`; a `customType` with `toDriver` or `fromDriver`
+and a Drizzle query cache are `ADAPTER_UNSUPPORTED`; a user or member entry that is an `alias()` or
+other wrapper of a table rather than the base `pgTable()` (Better Auth would read the underlying
+table while Rolebook checked the alias's name), a `customType` with `toDriver` or `fromDriver`
 on a column Rolebook reads, and a schema given to `drizzle()` that holds another user or member
 table under Better Auth's keys (read by `experimental.joins` through `db.query`), are
 `IDENTITY_SCHEMA_MISMATCH`. Better Auth's native joins (`advanced.database.joins`) are refused at init
@@ -657,10 +659,10 @@ the minimum of the supported range, 1.7.14, is not run separately. The PostgreSQ
 - `tests/drizzle-postgres.test.ts` covers the Drizzle arm:
   - refusals before any I/O: SQLite, MySQL and replica-routing Drizzle databases, a driver without
     interactive transactions or other than node-postgres, node-postgres over a single `pg.Client`,
-    a query cache, a forged or copied binding, a missing schema or column, a `customType` with value
-    mappers, a `drizzle()` schema holding another member table, options that change between reads,
+    a query cache, a forged or copied binding, a missing schema or column, an aliased or wrapped user
+    or member table, a view or subquery in their place, a `customType` with value mappers, a `drizzle()` schema holding another member table, options that change between reads,
     teams, an executor, `betterAuthTables`, a binding given to the Kysely factories, and relations the
-    migrations create (including `rolebook_access_delivery_origin` and an index) named in the Drizzle
+    migrations create (including `rolebook_access_delivery_origin`, an index and an enum type) named in the Drizzle
     schema; the schema snapshot; Drizzle casing (`snake_case` and `camelCase`); the identity
     comparison (a standby first);
   - `DATABASE_MISMATCH` for two databases on one server (nothing created in either), for another

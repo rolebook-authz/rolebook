@@ -32,13 +32,17 @@ import { drizzle as drizzleMysqlProxy } from "drizzle-orm/mysql-proxy";
 import { drizzle as drizzleNodePg, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import {
 	boolean,
+	alias,
 	customType,
+	getTableConfig,
 	index,
 	PgDatabase,
 	PgDialect,
 	PgSession,
 	pgEnum,
+	pgSchema as pgSchemaOf,
 	pgTable,
+	pgView,
 	text,
 	timestamp,
 	uuid,
@@ -418,6 +422,40 @@ describe("Drizzle binding and kit: refusals before any I/O", () => {
 		expect((await invalid({ db, schema: odd })).code).toBe("IDENTITY_SCHEMA_MISMATCH");
 	});
 
+	test("an aliased or wrapped user or member table is IDENTITY_SCHEMA_MISMATCH: Better Auth would read the underlying table", async () => {
+		const db = offlineDb();
+		const invalid = (schema: Record<string, unknown>) =>
+			refusal(() => createDrizzlePostgresAuthBinding({ db, schema }));
+		// getTableConfig() names the alias, while Drizzle's SELECT and UPDATE reach the base "member".
+		const aliased = alias(pgSchema.member, "member_shadow");
+		expect(getTableConfig(aliased).name).toBe("member_shadow");
+		const refusedAlias = await invalid({ ...pgSchema, member: aliased });
+		expect(refusedAlias.code).toBe("IDENTITY_SCHEMA_MISMATCH");
+		expect(refusedAlias.message).toContain("aliased");
+		expect((await invalid({ ...pgSchema, user: alias(pgSchema.user, "user_shadow") })).code).toBe(
+			"IDENTITY_SCHEMA_MISMATCH",
+		);
+		// An alias under its own table's name is still a Proxy, and still refused.
+		expect((await invalid({ ...pgSchema, member: alias(pgSchema.member, "member") })).code).toBe(
+			"IDENTITY_SCHEMA_MISMATCH",
+		);
+		// Any other Proxy over a table.
+		expect((await invalid({ ...pgSchema, member: new Proxy(pgSchema.member, {}) })).code).toBe(
+			"IDENTITY_SCHEMA_MISMATCH",
+		);
+		// A view or a subquery is not a table.
+		const view = pgView("member_view").as((qb) => qb.select().from(pgSchema.member));
+		expect((await invalid({ ...pgSchema, member: view })).code).toBe("IDENTITY_SCHEMA_MISMATCH");
+		const subquery = offlineDb().select().from(pgSchema.member).as("member_sq");
+		expect((await invalid({ ...pgSchema, member: subquery })).code).toBe(
+			"IDENTITY_SCHEMA_MISMATCH",
+		);
+		// The base tables themselves are accepted.
+		expect(
+			drizzleBindingInternals(createDrizzlePostgresAuthBinding({ db, schema: pgSchema })),
+		).toBeDefined();
+	});
+
 	test("the schema's entries are read once: replacing schema.member later changes neither Rolebook's mapping nor the adapter's", async () => {
 		const schema: Record<string, unknown> = { ...pgSchema };
 		const binding = createDrizzlePostgresAuthBinding({ db: offlineDb(), schema });
@@ -581,6 +619,11 @@ describe("Drizzle binding and kit: refusals before any I/O", () => {
 					index("proj_rolebook_member_subject_idx").on(table.flag),
 				]),
 			},
+			// An enum type: PostgreSQL types and table row types share one namespace, so the kit's
+			// CREATE TABLE would fail on it.
+			{ appEnum: pgEnum("proj_rolebook_member", ["a", "b"]) },
+			// The same in the schema the migrations qualify their tables with.
+			{ appEnum: pgSchemaOf("app").enum("proj_rolebook_member", ["a", "b"]) },
 		];
 		for (const extra of cases) {
 			const authBinding = createDrizzlePostgresAuthBinding({

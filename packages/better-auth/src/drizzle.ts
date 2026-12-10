@@ -8,6 +8,7 @@
  * reach the same PostgreSQL database, and that the Drizzle schema, the live catalog and the pool
  * role agree about Better Auth's user and member tables.
  */
+import { types } from "node:util";
 import type { PostgresResourceDescriptor } from "@rolebook/sharing-postgres";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { entityKind, getTableColumns, is, type SQL, sql, Table } from "drizzle-orm";
@@ -16,6 +17,7 @@ import {
 	getMaterializedViewConfig,
 	getTableConfig,
 	getViewConfig,
+	isPgEnum,
 	isPgSequence,
 	PgDatabase,
 	PgCustomColumn,
@@ -251,6 +253,39 @@ function renameOf(
 }
 
 /**
+ * Refuse a table that is not a plain base `pgTable()`: an `alias(table, "x")` (a Proxy whose
+ * `getTableConfig()` name is the alias, while Better Auth's adapter writes and reads the underlying
+ * table) or any other Proxy over a table. drizzle-orm marks a base table with an own
+ * `Table.Symbol.IsAlias` of `false` and its alias Proxy answers `true`; a release without those
+ * symbols cannot show the difference, so it is refused too.
+ */
+function assertBaseTable(table: object, key: string): void {
+	const symbols = (Table as unknown as { readonly Symbol?: Readonly<Record<string, unknown>> })
+		.Symbol;
+	const isAlias = symbols?.IsAlias;
+	const name = symbols?.Name;
+	const originalName = symbols?.OriginalName;
+	if (typeof isAlias !== "symbol" || typeof name !== "symbol" || typeof originalName !== "symbol")
+		mismatch(
+			`this drizzle-orm release does not mark aliased tables, so Rolebook cannot tell that schema.${key} is a base table`,
+		);
+	const read = table as Readonly<Record<symbol, unknown>>;
+	const own = Object.getOwnPropertyDescriptor(table, isAlias);
+	if (
+		types.isProxy(table) ||
+		own === undefined ||
+		!("value" in own) ||
+		own.value !== false ||
+		read[isAlias] !== false ||
+		typeof read[name] !== "string" ||
+		read[name] !== read[originalName]
+	)
+		mismatch(
+			`schema.${key} is an aliased or wrapped Drizzle table; Better Auth's adapter would read the underlying table while Rolebook checked the alias's name. Give the base pgTable() itself`,
+		);
+}
+
+/**
  * One model's Drizzle table, the column of each field, and the physical names: each column's name
  * as Drizzle sends it, after the database's `casing`. Column types are not judged here: the live
  * catalog check decides (so `citext` and other custom types are judged by what PostgreSQL holds).
@@ -274,6 +309,7 @@ function mapModel<F extends string>(
 	if (is(table, Table) && !is(table, PgTable))
 		refuse("ADAPTER_UNSUPPORTED", `schema.${key} is not a Drizzle PostgreSQL table`);
 	if (!is(table, PgTable)) mismatch(`schema.${key} is not a Drizzle PostgreSQL table`);
+	assertBaseTable(table, key);
 	const config = getTableConfig(table);
 	const declared = getTableColumns(table) as Record<
 		string,
@@ -313,7 +349,11 @@ function mapModel<F extends string>(
 	};
 }
 
-/** Every relation name the schema declares: tables, their named indexes and keys, views, sequences. */
+/**
+ * Every relation name the schema declares: tables, their named indexes and keys, views, sequences,
+ * and enum types (PostgreSQL gives each table a row type of its name, so an enum named like a
+ * table the migrations create makes that CREATE TABLE fail).
+ */
 function relationsOf(schema: Readonly<Record<string, unknown>>): readonly DrizzleRelation[] {
 	const relations: DrizzleRelation[] = [];
 	const add = (schemaName: string | undefined, name: string | undefined) => {
@@ -339,6 +379,8 @@ function relationsOf(schema: Readonly<Record<string, unknown>>): readonly Drizzl
 			add(config.schema, config.name);
 		} else if (isPgSequence(value)) {
 			add(value.schema, value.seqName);
+		} else if (isPgEnum(value)) {
+			add(value.schema, value.enumName);
 		}
 	}
 	return Object.freeze(relations);
@@ -352,8 +394,9 @@ function relationsOf(schema: Readonly<Record<string, unknown>>): readonly Drizzl
  * transaction handle, a driver other than node-postgres, a node-postgres database over a single
  * `pg.Client`, a configured query cache, or SQLite/MySQL tables (`ADAPTER_UNSUPPORTED`); a missing
  * schema or malformed option (`INVALID_OPTIONS`); a schema without Better Auth's user or member
- * table or one of the columns Rolebook reads, a `customType` with value mappers on such a column,
- * or a `drizzle()` schema holding another user or member table (`IDENTITY_SCHEMA_MISMATCH`).
+ * table or one of the columns Rolebook reads, a user or member entry that is an `alias()` or other
+ * wrapper of a table rather than the base `pgTable()`, a `customType` with value mappers on such a
+ * column, or a `drizzle()` schema holding another user or member table (`IDENTITY_SCHEMA_MISMATCH`).
  */
 export function createDrizzlePostgresAuthBinding(
 	options: CreateDrizzlePostgresAuthBindingOptions,
