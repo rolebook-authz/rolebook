@@ -97,6 +97,7 @@ import {
 	prismaCli,
 	prismaClient,
 	prismaVariant,
+	releasePrismaClient,
 } from "./prisma.js";
 
 const TIMEOUT = 60_000;
@@ -114,8 +115,9 @@ const PrismaClient = await prismaClient();
 
 /** Generated variants, removed when the file's tests are done. */
 const variants: (() => void)[] = [];
-afterAll(() => {
+afterAll(async () => {
 	for (const drop of variants.splice(0)) drop();
+	await releasePrismaClient();
 });
 
 /** A variant client generated once per process (by key), and removed at the end. */
@@ -1085,13 +1087,16 @@ async function withSchema<T>(
 	const pools: pg.Pool[] = [];
 	const clients: PrismaClientLike[] = [];
 	const cleanups: (() => Promise<unknown>)[] = [];
+	// Every cleanup runs even when one fails. A failed cleanup (a scratch role or database left
+	// behind) then fails a test that passed; a failing test keeps its own error.
+	const failures: unknown[] = [];
 	// Cleanup is registered before anything is acquired: a failure anywhere below leaks nothing.
 	const release = async () => {
 		while (cleanups.length > 0) {
 			try {
 				await cleanups.pop()?.();
-			} catch {
-				// Best effort.
+			} catch (error) {
+				failures.push(error);
 			}
 		}
 		for (const created of clients) await created.$disconnect().catch(() => {});
@@ -1102,12 +1107,16 @@ async function withSchema<T>(
 			await admin.end();
 		}
 	};
+	let result: T;
 	try {
 		await admin.query(`CREATE SCHEMA "${schema}"`);
-		return await run(await context());
+		result = await run(await context());
 	} finally {
 		await release();
 	}
+	if (failures.length > 0)
+		throw new AggregateError(failures, `test fixture cleanup failed in ${schema}`);
+	return result;
 
 	async function context(): Promise<Ctx> {
 		const connect = (max: number, extra = "", bare = false) => {

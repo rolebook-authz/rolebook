@@ -41,7 +41,10 @@ import {
 } from "./harness.js";
 import { pgSchema, sqliteSchema } from "./orm/drizzle-schema.js";
 import { POSTGRES_URL } from "./pg.js";
-import { prismaClient } from "./prisma.js";
+import { prismaClient, releasePrismaClient } from "./prisma.js";
+
+// The generated Prisma client's directory is removed when this file's tests are done.
+afterAll(releasePrismaClient);
 
 const policy = definePolicy({
 	version: "core-adapters",

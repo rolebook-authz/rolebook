@@ -37,6 +37,7 @@ export interface PrismaClientLike {
 export { PrismaPg };
 
 let base: Promise<PrismaClientClass> | undefined;
+let dropBase: (() => void) | undefined;
 let swept = false;
 
 /**
@@ -117,7 +118,8 @@ function generate(args: string[]): void {
 /**
  * The client of `tests/orm/prisma/schema.prisma`'s models, generated once per test process into
  * that process's own variant directory (two test processes never write the same files), and removed
- * when the process exits.
+ * by `releasePrismaClient()` or when the process exits (`bun test` may exit without running exit
+ * handlers, so each suite releases it in `afterAll`).
  */
 export function prismaClient(): Promise<PrismaClientClass> {
 	base ??= (async () => {
@@ -125,10 +127,24 @@ export function prismaClient(): Promise<PrismaClientClass> {
 		// The models only: prismaVariant adds its own generator and datasource blocks.
 		const models = schema.slice(schema.search(/^model /m));
 		const generated = await prismaVariant(models);
+		dropBase = generated.drop;
 		process.once("exit", generated.drop);
 		return generated.PrismaClient;
 	})();
 	return base;
+}
+
+/**
+ * Remove the directory of `prismaClient()`'s generated client. Clients already loaded keep working;
+ * a later `prismaClient()` generates a new one.
+ */
+export async function releasePrismaClient(): Promise<void> {
+	const pending = base;
+	base = undefined;
+	await pending?.catch(() => {});
+	const drop = dropBase;
+	dropBase = undefined;
+	drop?.();
 }
 
 /**
