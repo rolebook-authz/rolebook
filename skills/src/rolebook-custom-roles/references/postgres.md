@@ -4,7 +4,9 @@
 
 The policy store and its fence live in the same database as the sharing tables. Build both with the same `tablePrefix` (the default is `rolebook`, independent of `sharingTablePrefix`). The fence runs inside each mutation transaction and reads only through that transaction.
 
-Add the policy-store steps to the list `applyPostgresMigrations()` runs on every deploy. They add the version, activation, active-pointer, tenant-role, tenant-role revision, and policy-audit tables, and every step can be re-run.
+Add the policy-store steps to the list `applyPostgresMigrations()` runs on every deploy. They add eight tables: the policy version, activation, active-pointer, tenant-role, tenant-role revision, policy-audit, policy header and policy catalog tables. The store refuses to start without any one of them, and every step can be re-run.
+
+The store, the fence and the migrations must name the same schema. With `@rolebook/sharing-postgres` 1.2 or later, pass the store's `schema` to `createPolicyStoreMigrations()` as well, as below: the steps then create the tables in that schema whatever the migrating session's `search_path`. Releases 1.0 and 1.1 have no `schema` option there and create the tables unqualified, so call `createPolicyStoreMigrations()` without it and run the migration on a connection whose `search_path` puts the store's schema first (here `SET search_path TO public`); otherwise the tables land where the store and fence do not read them.
 
 This is the adapter from `rolebook-add-sharing` with `fencePolicy` added, plus the store. The resource migrations also install the permanent, schema-qualified hierarchy control tables. A schema-qualified `table` (as below) binds them to that schema; an unqualified `table` must name one with `hierarchyControl: { schema }`, or the migration throws.
 
@@ -41,12 +43,13 @@ const projectResource = {
 // Run on every deploy, the policy-store steps with the sharing steps. Never skip a step by name.
 export async function migrateSharing() {
 	await applyPostgresMigrations(executor, [
-		...createPolicyStoreMigrations(),
+		...createPolicyStoreMigrations({ schema: "public" }),
 		...createResourceSharingMigrations(projectResource),
 	]);
 }
 
-// The store and every fence use the same tablePrefix (here the default, "rolebook").
+// The store, every fence and the migrations use the same tablePrefix (here the default,
+// "rolebook") and the same schema.
 export const policyStore = createPostgresPolicyStore({ executor, schema: "public" });
 
 export const projectAdapter = createPostgresSharingAdapter({
