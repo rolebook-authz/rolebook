@@ -100,10 +100,16 @@ jobs:
         bun-version: 1.4.3
     - name: Install locked dependencies
       run: bun ci
-    - name: Set the PostgreSQL URL
+    - name: Set the PostgreSQL URLs
       env:
         POSTGRES_PORT: ${{ job.services.postgres.ports['5432'] }}
-      run: echo "ROLEBOOK_POSTGRES_TEST_URL=postgresql://rolebook_contract:rolebook-contract@127.0.0.1:${POSTGRES_PORT}/rolebook" >> "$GITHUB_ENV"
+      # As in ci.yml: the suites assert as rolebook_contract, and the Drizzle and Prisma suites create
+      # their scratch databases and roles as rolebook_fixture_setup (provisioned below).
+      run: |
+        {
+          echo "ROLEBOOK_POSTGRES_TEST_URL=postgresql://rolebook_contract:rolebook-contract@127.0.0.1:${POSTGRES_PORT}/rolebook"
+          echo "ROLEBOOK_POSTGRES_SETUP_URL=postgresql://rolebook_fixture_setup:rolebook-fixture-setup@127.0.0.1:${POSTGRES_PORT}/rolebook"
+        } >> "$GITHUB_ENV"
     - name: Provision restricted PostgreSQL contract roles
       env:
         POSTGRES_PORT: ${{ job.services.postgres.ports['5432'] }}

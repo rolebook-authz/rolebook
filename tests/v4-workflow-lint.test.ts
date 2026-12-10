@@ -157,6 +157,25 @@ describe("pinned actionlint", () => {
 		}
 	});
 
+	test("every workflow that tests as rolebook_contract also sets the fixture-setup URL", async () => {
+		// The Drizzle and Prisma suites fail at load in required mode without a role that may create
+		// their scratch databases and roles (docs/MAINTAINING.md).
+		const root = join(import.meta.dir, "..");
+		const contract = /ROLEBOOK_POSTGRES_TEST_URL=postgresql:\/\/rolebook_contract:/g;
+		const setup =
+			/ROLEBOOK_POSTGRES_SETUP_URL=postgresql:\/\/rolebook_fixture_setup:rolebook-fixture-setup@/g;
+		const found: string[] = [];
+		for (const file of await workflowFiles(root)) {
+			const text = readFileSync(join(root, file), "utf8");
+			const tests = [...text.matchAll(contract)].length;
+			if (tests === 0) continue;
+			found.push(file);
+			expect(`${file}: ${[...text.matchAll(setup)].length}`).toBe(`${file}: ${tests}`);
+			expect(`${file}: ${text.includes("provision-postgres.sh")}`).toBe(`${file}: true`);
+		}
+		expect(found).toContain(".github/workflows/better-auth-compat.yml");
+	});
+
 	test("download and extract failures stay in the installer", async () => {
 		const platformId = actionlintPlatform();
 		const cacheRoot = mkdtempSync(join(tmpdir(), "actionlint-download-"));

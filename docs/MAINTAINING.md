@@ -95,9 +95,9 @@ bun run verify:runtimes -- --node-bin "$(bun .github/scripts/runtime-check-cli.t
   and `prisma-postgres.test.ts`) also need a scratch database and a scratch role, which
   `rolebook_contract` (NOCREATEDB NOCREATEROLE) may not create. Their fixture setup alone connects
   with `ROLEBOOK_POSTGRES_SETUP_URL`, as the `rolebook_fixture_setup` role (CREATEDB CREATEROLE,
-  not a superuser) that `.github/scripts/provision-postgres.sh` provisions and `ci.yml` passes;
-  every assertion still runs as `rolebook_contract`, and no other suite reads the variable.
-  Without it, setup uses the test URL, which works only when that role is a superuser. With
+  not a superuser) that `.github/scripts/provision-postgres.sh` provisions and `ci.yml` and
+  `better-auth-compat.yml` pass; every assertion still runs as `rolebook_contract`, and no other
+  suite reads the variable. Without it, setup uses the test URL, which works only when that role is a superuser. With
   `ROLEBOOK_REQUIRE_POSTGRES=1` each suite fails at load when setup lacks CREATEDB or CREATEROLE or
   the server lacks citext.
 - `verify:packages` refuses an npm other than the pinned 10.9.9 in
