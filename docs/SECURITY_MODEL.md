@@ -370,7 +370,10 @@ its own role assignments. When an application opts in to delegated authority
   are refused in v1.
 - **Trusted receiving audience and anchor/incarnation provenance.** `createDelegationGrantService()`
   takes `receivingAudience` strictly from trusted service configuration; both the stored grant's
-  audience and the caller's claimed `dispatch.audience` must match it. Issuance (`issueRoot`,
+  audience and the caller's claimed `dispatch.audience` must match it. The four grant writes are
+  bound to it too: `issueRoot` refuses any other requested audience, and `issueChild`, `narrow` and
+  `revoke` answer a grant of another audience as they answer an unknown one, before any row is
+  locked. Issuance (`issueRoot`,
   `issueChild`) and resolution (`checkDelegated`) require a transaction-bound `resolveAnchor`
   callback that verifies tenant ownership and live incarnation for every named anchor on every
   grant in the chain as well as the requested tuple resource and every ancestor, refusing foreign
@@ -423,10 +426,10 @@ What holds for each delegated operation over HTTP (`createDelegatedDispatch()` o
 | Operation | Who may act | Eligibility fenced in the transaction | Audience | Replay and idempotency |
 | --- | --- | --- | --- | --- |
 | `check` | The actor as the chain's leaf delegate, for the represented subject the stored chain names | The represented subject and every delegate, before the chain rows are locked | `dispatch.audience` and the stored grant's audience must both equal `receivingAudience` | Read-only; the strict check commits a decision event with the answer |
-| `issueRoot` | The actor, as issuer and represented subject | The actor and the delegate; the actor again before a keyed replay or conflict is disclosed | The requested `audience` is stored as given; it is not compared with `receivingAudience` | `idempotencyKey` per tenant, actor and operation: the same canonical request answers `ALREADY_APPLIED` with the original `grantId`, a different one `CONFLICT` |
-| `issueChild` | The parent grant's delegate | The represented subject, the actor and the new delegate, before the parent chain is locked | Inherited from the root; not compared | As `issueRoot` |
-| `narrow` | The target's issuer or represented subject | None | Not compared | `expectedRevision` is a compare-and-set; a stale revision answers `CONFLICT` |
-| `revoke` | The target's issuer or represented subject | None | Not compared | Repeating it answers `APPLIED` again and sweeps any live descendant; the revocation is audited once |
+| `issueRoot` | The actor, as issuer and represented subject | The actor and the delegate; the actor again before a keyed replay or conflict is disclosed | The requested `audience` must equal `receivingAudience`; another answers `REFUSED`, and writes no grant or idempotency receipt | `idempotencyKey` per tenant, actor and operation: the same canonical request answers `ALREADY_APPLIED` with the original `grantId`, a different one `CONFLICT` |
+| `issueChild` | The parent grant's delegate | The represented subject, the actor and the new delegate, before the parent chain is locked | Inherited from the root; a parent of another audience answers `REFUSED` like an unknown parent, before any row is locked | As `issueRoot` |
+| `narrow` | The target's issuer or represented subject | None | A target of another audience answers `REFUSED` like an unknown grant, whatever `expectedRevision` is, before any row is locked | `expectedRevision` is a compare-and-set; a stale revision answers `CONFLICT` |
+| `revoke` | The target's issuer or represented subject | None | As `narrow` | Repeating it answers `APPLIED` again and sweeps any live descendant; the revocation is audited once |
 | `listGrants` | Lists grants whose represented subject or issuer is the actor | None | Only grants whose audience equals `receivingAudience` | The cursor binds the tenant, actor, audience and filters |
 | `resolveOutcome` | The actor and tenant the attempt handle was sealed for | The actor, before either journal is read | Not applicable; the handle binds the restore-epoch authority, tenant and actor | Answers a stored receipt or void; when both journals are empty and the intent matches, it records a terminal void, after which that attempt can never apply its effect |
 
@@ -453,8 +456,14 @@ them. A re-add that commits before the cleanup takes its lock keeps the grants (
 revokes nothing), and a cleanup that fails, or a member row deleted outside Better Auth's hooks,
 revokes nothing until `removeMemberAccess` is called.
 
-That `narrow` and `revoke` do not compare the grant's audience with `receivingAudience` is tracked as
-ROLEBOOK-155; this document describes the behaviour as shipped.
+Each service therefore creates, narrows and revokes only grants for its own `receivingAudience`
+(ROLEBOOK-155). Where several services with different audiences share one tenant's grant store, a
+grant is managed through the service it names, and a session at one service cannot issue for, or
+withdraw authority at, another. A keyed `issueRoot` or `issueChild` retry whose receipt was committed
+before this rule still replays that receipt. The one path that spans audiences is trusted host
+cleanup: `@rolebook/better-auth`'s member-removal cleanup revokes the removed user's grants of every
+audience in the organization, as each grant's issuer, through an internal entry point that no request
+reaches.
 
 This is unrelated to the Sharing delegation ceiling below, which bounds what a manager may hand out.
 

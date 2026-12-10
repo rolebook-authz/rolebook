@@ -46,7 +46,11 @@ Delegated authority is fail-closed by default and enforces strict boundaries on 
   narrowing a parent immediately invalidates wider children.
 - **Trusted receiving audience.** `createDelegationGrantService()` takes `receivingAudience`
   strictly from trusted service configuration. Both the stored grant's audience and the caller's
-  claimed `dispatch.audience` must match it, preventing cross-service replay.
+  claimed `dispatch.audience` must match it, preventing cross-service replay. Grant writes are
+  bound to it as well: `issueRoot()` refuses a requested `audience` other than `receivingAudience`
+  (`REFUSED`, reason `audience`), and `issueChild()`, `narrow()` and `revoke()` answer a grant of
+  another audience like an unknown one (`REFUSED`, reason `unknown`). When several services with
+  different audiences share a grant store, issue and manage each grant through the service it names.
 - **Trusted anchor provenance and live incarnations.** Both grant issuance (`issueRoot`,
   `issueChild`) and resolution (`checkDelegated`) require a transaction-bound `resolveAnchor`
   callback that verifies tenant ownership and live incarnation for every anchor named on every

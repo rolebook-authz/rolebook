@@ -972,7 +972,7 @@ to keep the rows instead.
 
 On a kit with [delegated operations](#delegated-operations), the cleanup first revokes every live
 delegation grant in the organization whose represented subject, issuer or delegate is the removed
-user. It runs in one transaction that holds `SHARE` on Better Auth's `member` table, so a re-add waits
+user, whatever audience the grant names. It runs in one transaction that holds `SHARE` on Better Auth's `member` table, so a re-add waits
 for it, and it revokes nothing when the user is a member again (`refused.MEMBER_ACTIVE`). Once the
 cleanup has committed, a later re-add does not bring the grants back. The `SHARE` lock covers the
 whole `member` table, across organizations, so member inserts, updates and deletes wait while a
@@ -1110,7 +1110,9 @@ before any SQL:
 
 `receivingAudience` and the kit's `listingCursorKey` must be the same on every instance and across
 restarts. After a restart with the same values, grants are honored and a listing cursor still opens;
-with another `receivingAudience`, grants issued for the old one are neither honored nor listed. There
+with another `receivingAudience`, grants issued for the old one are neither honored nor listed, and
+cannot be narrowed, revoked or extended with a child grant here; member-removal cleanup still revokes
+them. `issueRoot` answers `REFUSED` for an `audience` other than `receivingAudience`. There
 is no attempt sealing, restore epoch or authority epoch to configure: the plugin serves no operation
 that uses one.
 

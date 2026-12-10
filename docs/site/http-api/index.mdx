@@ -251,8 +251,10 @@ process, through a SQL protected-write adapter's scoped writer. `check`, `issueR
 `narrow` and `revoke` do not, so a host that bars deprovisioned users from them must check eligibility
 before dispatching. The [Better Auth plugin](/docs/better-auth#delegated-operations) does: it serves six of these
 operations, not `resolveOutcome`, and fences each on the actor's organization membership in the
-operation's own transaction. `check` and `listGrants` compare grants with the configured receiving audience;
-`issueRoot` stores the audience it is given, and `narrow` and `revoke` do not compare it. Answers are
+operation's own transaction. Every operation that names a grant is bound to the configured receiving
+audience: `check` and `listGrants` honor and list only its grants, `issueRoot` answers `REFUSED` for
+any other `audience`, and `issueChild`, `narrow` and `revoke` answer `REFUSED` for a grant of another
+audience, exactly as for an unknown grant ID. Answers are
 domain outcomes with HTTP 200: they tell a refusal from an unavailability, and can carry a chain
 witness, grant summaries or a committed receipt. A `resolveOutcome` call for an attempt with no
 recorded outcome records a terminal void.

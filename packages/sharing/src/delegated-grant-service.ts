@@ -596,6 +596,12 @@ export interface DelegationGrantService {
 	listGrants(
 		input: WriterInput & { readonly request: ListGrantsRequest },
 	): Promise<ListGrantsResult>;
+	/**
+	 * The four grant writes are bound to receivingAudience. issueRoot refuses a requested audience
+	 * other than receivingAudience (`REFUSED`, reason `audience`); issueChild, narrow and revoke
+	 * answer a grant of another audience as they answer an unknown one (`REFUSED`, reason
+	 * `unknown`), before any row is locked.
+	 */
 	issueRoot(input: KeyedIssueInput): Promise<IdempotentGrantWriteResult>;
 	issueRoot(input: IssueInput): Promise<GrantWriteResult>;
 	issueChild(
@@ -626,6 +632,24 @@ export interface InternalDelegationResolver {
 }
 
 const internalResolvers = new WeakMap<DelegationGrantService, InternalDelegationResolver>();
+const tenantWideRevokers = new WeakMap<
+	DelegationGrantService,
+	(input: WriterInput & { readonly grantId: string }) => Promise<GrantWriteResult>
+>();
+
+/**
+ * Revokes a grant of any audience, for trusted host cleanup such as removing a tenant member:
+ * the same relation check, subtree sweep and audit event as `revoke`, without the comparison
+ * with `receivingAudience`. Never dispatch a request to it: `revoke` is the caller-facing path.
+ */
+export function revokeDelegationGrantOfAnyAudience(
+	service: DelegationGrantService,
+	input: WriterInput & { readonly grantId: string },
+): Promise<GrantWriteResult> {
+	const revokeAny = tenantWideRevokers.get(service);
+	if (!revokeAny) throw new TypeError("Unknown delegation grant service");
+	return revokeAny(input);
+}
 
 /** Internal lookup used by `checkDelegated()`; returns `undefined` for forged service objects. */
 export function getInternalDelegationResolver(
@@ -678,17 +702,20 @@ function buildDelegationGrantService(
 		tenantId: string,
 		grantId: string,
 		relates: (discovered: DelegationGrantRecord) => boolean,
+		anyAudience = false,
 	): Promise<DelegationGrantRecord[] | GrantWriteResult> => {
 		if (!validOpaqueId(grantId)) return failure("INVALID_REQUEST", "malformed_request");
 		const discovered = decodeDelegationGrantRow(await session.readGrant(tenantId, grantId));
-		// Unknown, unreadable and unrelated targets refuse identically, before any row is locked or
-		// any dependent row is read: an unrelated actor holding a grant id learns nothing and
-		// cannot take FOR UPDATE locks on another party's chain. The relation is re-checked by
-		// the model on the locked rows.
+		// Unknown, unreadable, unrelated and other-audience targets refuse identically, before any
+		// row is locked or any dependent row is read: an unrelated actor holding a grant id learns
+		// nothing and cannot take FOR UPDATE locks on another party's chain, and this service
+		// manages only grants for its own receivingAudience. The relation is re-checked by the
+		// model on the locked rows.
 		if (
 			!discovered ||
 			discovered.tenantId !== tenantId ||
 			discovered.id !== grantId ||
+			(!anyAudience && discovered.audience !== receivingAudience) ||
 			!relates(discovered)
 		)
 			return failure("REFUSED", "unknown");
@@ -698,7 +725,8 @@ function buildDelegationGrantService(
 			!chain ||
 			chain.some((grant, index) => grant.id !== ids[index]) ||
 			chainIds(chain.at(-1) as DelegationGrantRecord).join("\u0000") !== ids.join("\u0000") ||
-			structuralFault(chain, tenantId) !== undefined
+			structuralFault(chain, tenantId) !== undefined ||
+			(!anyAudience && chain.some((grant) => grant.audience !== receivingAudience))
 		)
 			return failure("UNAVAILABLE", "corrupt_chain");
 		return chain;
@@ -977,6 +1005,8 @@ function buildDelegationGrantService(
 			now,
 		});
 		if (!issued.ok) return issued;
+		// This service issues only grants it can itself honor, list, narrow and revoke.
+		if (issued.grant.audience !== receivingAudience) return failure("REFUSED", "audience");
 		if (!factGate(policy, issued.grant)) return failure("UNAVAILABLE", "fact_gate");
 		const eligible = await eligibility(eligibleFn, [actor, issued.grant.delegate]);
 		if (eligible !== "ok") return failure(eligible, "eligibility");
@@ -1018,6 +1048,7 @@ function buildDelegationGrantService(
 			!discovered ||
 			discovered.tenantId !== tenantId ||
 			discovered.id !== parentId ||
+			discovered.audience !== receivingAudience ||
 			!sameParty(discovered.delegate, actor)
 		)
 			return failure("REFUSED", "unknown");
@@ -1057,7 +1088,8 @@ function buildDelegationGrantService(
 			!locked ||
 			locked.some((grant, index) => grant.id !== ids[index]) ||
 			chainIds(locked.at(-1) as DelegationGrantRecord).join("\u0000") !== ids.join("\u0000") ||
-			structuralFault(locked, tenantId) !== undefined
+			structuralFault(locked, tenantId) !== undefined ||
+			locked.some((grant) => grant.audience !== receivingAudience)
 		)
 			return failure("UNAVAILABLE", "corrupt_chain");
 		const root = locked[0] as DelegationGrantRecord;
@@ -1142,8 +1174,9 @@ function buildDelegationGrantService(
 		return Object.freeze({ ok: true as const, grant: plan.grant, revoked });
 	};
 
-	const revoke = async (
+	const revokeWithin = async (
 		input: WriterInput & { readonly grantId: string },
+		anyAudience: boolean,
 	): Promise<GrantWriteResult> => {
 		const { session, tenantId, trustedActor, dispatch, grantId } = input;
 		const actor = directOnly({ tenantId, trustedActor, dispatch });
@@ -1153,6 +1186,7 @@ function buildDelegationGrantService(
 			tenantId,
 			grantId,
 			(target) => sameParty(target.issuer, actor) || sameParty(target.rootSubject, actor),
+			anyAudience,
 		);
 		if (!Array.isArray(locked)) return locked as GrantWriteResult;
 		if (!model.mayRevoke(actor, locked)) return failure("REFUSED", "not_issuer");
@@ -1164,6 +1198,7 @@ function buildDelegationGrantService(
 		if (target.revokedAt === null) await audit(session, "grant.revoked", grant, actor, now);
 		return Object.freeze({ ok: true as const, grant, revoked });
 	};
+	const revoke = (input: WriterInput & { readonly grantId: string }) => revokeWithin(input, false);
 
 	const grantCursors = createGrantCursorSealer(options.listingCursorKey);
 	const listGrants: DelegationGrantService["listGrants"] = async ({
@@ -1328,6 +1363,7 @@ function buildDelegationGrantService(
 			revoke,
 		});
 		internalResolvers.set(publicService, resolver);
+		tenantWideRevokers.set(publicService, (input) => revokeWithin(input, true));
 		return publicService as InternalDelegationGrantService;
 	}
 
@@ -1355,6 +1391,7 @@ function buildDelegationGrantService(
 		lockChain,
 	});
 	internalResolvers.set(internalService, resolver);
+	tenantWideRevokers.set(internalService, (input) => revokeWithin(input, true));
 	return internalService;
 }
 

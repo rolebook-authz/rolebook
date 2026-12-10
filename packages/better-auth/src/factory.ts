@@ -40,6 +40,7 @@ import type {
 	SqliteResourceDescriptor,
 	SqliteSharingAdapter,
 } from "@rolebook/sharing-sqlite";
+import { revokeDelegationGrantOfAnyAudience } from "@rolebook/sharing/internal/delegation";
 import type { QueryExecutor } from "./directory.js";
 import { kitClosedError, migrationsPendingError, RolebookConfigurationError } from "./errors.js";
 import { createKitIdentity, type KitPageResolver } from "./identity.js";
@@ -1681,8 +1682,10 @@ function delegatedParts(
 					)
 				).rows[0];
 				if (next === undefined) break;
-				// As the grant's issuer, whom the grant model always allows to revoke it.
-				const result = await config.service.revoke({
+				// As the grant's issuer, whom the grant model always allows to revoke it. Through the
+				// cleanup path, which spans audiences: a removed member's grants for another
+				// receivingAudience on this grant store are revoked too.
+				const result = await revokeDelegationGrantOfAnyAudience(config.service, {
 					session,
 					tenantId,
 					trustedActor: { type: next.issuer_type, id: next.issuer_id },

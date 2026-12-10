@@ -1313,6 +1313,79 @@ describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL: restart-stable values",
 	);
 
 	test(
+		"two audiences on one grant store: each issues and manages only its own grants, and member removal revokes both",
+		async () => {
+			const w = await world();
+			const r1 = await issueRoot(w, w.agents.alice, w.users.bob);
+			const elsewhere = await restart(w, { receivingAudience: "another-audience" });
+			const there = { alice: elsewhere.as(w.agents.alice), bob: elsewhere.as(w.agents.bob) };
+			// A root for the other service's audience is refused, and leaves no receipt: the same
+			// key still applies at the service the audience names.
+			const forHere = {
+				delegate: w.users.carol,
+				audience: AUDIENCE,
+				bounds: bounds(w.p1),
+				maxOnwardHops: 0,
+				idempotencyKey: crypto.randomUUID(),
+			};
+			expect((await there.alice.sharing("sharing.delegated.issueRoot", forHere)).body).toEqual(
+				REFUSED,
+			);
+			expect(
+				(await w.agents.alice.sharing("sharing.delegated.issueRoot", forHere)).body,
+			).toMatchObject({ ok: true, code: "APPLIED" });
+			// The grant's own delegate and issuer are refused at the other service.
+			expect(
+				(
+					await there.bob.sharing("sharing.delegated.issueChild", {
+						parentGrantId: r1,
+						delegate: w.users.carol,
+						bounds: bounds(w.p1, { expiresAt: Date.now() + 1_800_000 }),
+						idempotencyKey: crypto.randomUUID(),
+					})
+				).body,
+			).toEqual(REFUSED);
+			for (const expectedRevision of [1, 7])
+				expect(
+					(
+						await there.alice.sharing("sharing.delegated.narrow", {
+							grantId: r1,
+							expectedRevision,
+							maxOnwardHops: 0,
+						})
+					).body,
+				).toEqual(REFUSED);
+			expect((await there.alice.sharing("sharing.delegated.revoke", { grantId: r1 })).body).toEqual(
+				REFUSED,
+			);
+			expect(
+				await count(w.setup, grants(w.setup), "id = $1 AND revision = 1 AND revoked_at IS NULL", [
+					r1,
+				]),
+			).toBe(1);
+			// Its own audience it serves, and the first service refuses that grant in turn.
+			const r2 = (
+				await there.alice.sharing("sharing.delegated.issueRoot", {
+					...forHere,
+					delegate: w.users.bob,
+					audience: "another-audience",
+					idempotencyKey: crypto.randomUUID(),
+				})
+			).body.grantId as string;
+			expect(typeof r2).toBe("string");
+			expect(
+				(await w.agents.alice.sharing("sharing.delegated.revoke", { grantId: r2 })).body,
+			).toEqual(REFUSED);
+			expect(await live(w, [r1, r2])).toEqual([r1, r2].sort());
+			// Member removal is tenant-wide: the first service's cleanup revokes Bob's grants of
+			// both audiences.
+			await removeThroughBetterAuth(w, "bob@example.com");
+			expect(await live(w, [r1, r2])).toEqual([]);
+		},
+		TIMEOUT,
+	);
+
+	test(
 		"the plan, readiness and rollback cover the delegated tables, and no protected-write journal",
 		async () => {
 			const setup = await acquire({
