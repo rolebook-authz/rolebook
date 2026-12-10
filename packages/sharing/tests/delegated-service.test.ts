@@ -735,6 +735,25 @@ describe("grant service", () => {
 		await expect(
 			revokeDelegationGrantOfAnyAudience({} as never, { ...issue, grantId: top.id }),
 		).rejects.toThrow(TypeError);
+		// The same through the public factory, the service an application builds.
+		const publicElsewhere = createDelegationGrantService({
+			model,
+			registry,
+			receivingAudience: "elsewhere",
+			listingCursorKey: sharingRoot.generateListingCursorKey(),
+		});
+		const other = new MemorySession();
+		const chain = await issueChain(other);
+		const otherIssue = { ...issue, session: other };
+		expect(answer(await publicElsewhere.revoke({ ...otherIssue, grantId: chain.top.id }))).toBe(
+			"REFUSED:unknown",
+		);
+		const publicCleaned = await revokeDelegationGrantOfAnyAudience(publicElsewhere, {
+			...otherIssue,
+			grantId: chain.top.id,
+		});
+		expect(publicCleaned.ok && publicCleaned.revoked).toBe(2);
+		expect(other.rows.get(`t1/${chain.leaf.id}`)?.revokedAt).toBe(other.now);
 	});
 	describe("chain discovery and locking", () => {
 		const dispatch = (grantId: string, overrides: Record<string, unknown> = {}) => ({
