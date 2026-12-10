@@ -25,7 +25,7 @@ import {
 } from "./factory.js";
 import {
 	MEMBER_REMOVAL_PATHS,
-	missingMemberRemovalPaths,
+	memberRemovalHandlerProblems,
 	removeMemberAccess,
 	removedMember,
 } from "./member-removal.js";
@@ -499,14 +499,21 @@ function checkOrmModels(
 		}
 }
 
+/** How each member-removal handler problem reads in the startup refusal. */
+const MEMBER_REMOVAL_PROBLEM = {
+	missing: "the organization plugin has no handler at that path",
+	replaced: "a later plugin replaced it",
+	ambiguous: "another endpoint declares the same path",
+} as const;
+
 /**
  * The Better Auth plugin. It accepts only a kit from `createBetterAuthSharing()`,
  * `createPostgresBetterAuthSharing()`, `createSqliteBetterAuthSharing()`,
  * `createDrizzleBetterAuthSharing()` or `createPrismaBetterAuthSharing()`. Its `init` runs no
  * DDL and no I/O: it refuses a different database object, adapter-backed (ORM) databases other than
  * the kit's own ORM auth binding, stateless sessions, a missing organization plugin, plugins with
- * which Better Auth would not serve the member-removal paths (unless `options.memberRemoval` is
- * `"retain"`), Better Auth model names that disagree with an ORM binding, and model-name
+ * which Better Auth would not run the organization plugin's own member-removal handlers (unless
+ * `options.memberRemoval` is `"retain"`), Better Auth model names that disagree with an ORM binding, and model-name
  * collisions. Unless
  * `options.memberRemoval` is `"retain"`, it revokes a removed member's resource memberships (and,
  * with delegated operations, their delegation grants) after Better Auth's
@@ -657,20 +664,22 @@ export function rolebook<TKit extends AnyBetterAuthSharingKit>(
 					"ORGANIZATION_PLUGIN_REQUIRED",
 					"the Better Auth organization plugin supplies the tenant",
 				);
-			// The cleanup is an after-hook matched by path: if Better Auth stopped serving one of those
-			// paths (renamed upstream, or replaced by a later plugin's endpoint under the same key), the
-			// hook would never run and removed members would keep their access.
+			// The cleanup is an after-hook matched by path: unless the organization plugin's own handlers
+			// for those paths are the ones Better Auth keeps (and no other function claims the path), a
+			// removal could run without the hook, or the hook after something that removed nobody.
 			if (memberRemoval === "revoke") {
 				// Every plugin, in order: a later plugin can replace an organization endpoint by key. This is
-				// the plugin list visible at initialization (1.7.14 to 1.7.29 pass the same plugin objects,
-				// in order, that they route); Better Auth routes the options it was created with, which a
-				// plugin rewriting options during init could make differ. `disabledPaths` is not read: a
-				// disabled removal path is reachable only through auth.api, whose calls run this hook too.
-				const missing = missingMemberRemovalPaths(ctx.options.plugins ?? []);
-				if (missing.length > 0)
+				// the plugin list visible at initialization (1.7.14 to 1.7.30 pass the same plugin objects,
+				// in order, that they merge); a plugin rewriting options during init could make them differ.
+				const problems = memberRemovalHandlerProblems(ctx.options.plugins ?? []);
+				if (problems.length > 0)
 					throw new RolebookConfigurationError(
 						"BETTER_AUTH_INCOMPATIBLE",
-						`Better Auth does not serve ${missing.join(" and ")} with these plugins, which member-removal cleanup depends on; use a supported better-auth version or memberRemoval: "retain"`,
+						`Better Auth would not run the organization plugin's own handler for ${problems
+							.map(({ path, reason }) => `${path} (${MEMBER_REMOVAL_PROBLEM[reason]})`)
+							.join(
+								" and ",
+							)} with these plugins, which member-removal cleanup depends on; use a supported better-auth version, remove the plugin that replaces it, or memberRemoval: "retain"`,
 					);
 			}
 			if (orm !== undefined) checkOrmModels(orm, ctx.tables as never);

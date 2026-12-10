@@ -16,7 +16,7 @@ import {
 	removeMemberAccess,
 	rolebook,
 } from "../src/index.js";
-import { missingMemberRemovalPaths } from "../src/member-removal.js";
+import { memberRemovalHandlerProblems } from "../src/member-removal.js";
 import {
 	Agent,
 	BASE,
@@ -58,8 +58,22 @@ const PROJECT = { type: "project", id: "p1" } as const;
 afterAll(cleanupAll);
 
 /** Alice owns p1 in Acme; Bob is a plain Acme member. */
-async function world(auth: BetterAuthOptionsOverride = {}) {
-	const setup = await sqliteSetup({}, auth);
+async function world(
+	auth: BetterAuthOptionsOverride = {},
+	plugins?: (kit: Awaited<ReturnType<typeof sqliteSetup>>["kit"]) => readonly unknown[],
+) {
+	const setup = plugins === undefined ? await sqliteSetup({}, auth) : await customSetup();
+	async function customSetup() {
+		const { database, filename } = fileDatabase();
+		const kit = await createBetterAuthSharing(sqliteKitOptions(database));
+		onCleanup(() => kit.close());
+		return {
+			database,
+			filename,
+			kit,
+			auth: createAuth(kit, database, { ...auth, plugins: plugins?.(kit) as never }),
+		};
+	}
 	await migrateSqlite(setup);
 	const alice = new Agent(setup.auth.handler);
 	const bob = new Agent(setup.auth.handler);
@@ -237,7 +251,9 @@ describe("construction and init refusals", () => {
 			}).$context,
 		)) as RolebookConfigurationError;
 		expect(renamed.code).toBe("BETTER_AUTH_INCOMPATIBLE");
-		expect(renamed.message).toContain(`${LEAVE} with these plugins`);
+		expect(renamed.message).toContain(
+			`${LEAVE} (the organization plugin has no handler at that path)`,
+		);
 		expect(renamed.message).not.toContain("/organization/remove-member");
 	});
 
@@ -293,92 +309,181 @@ describe("construction and init refusals", () => {
 		expect(error.code).toBe("BETTER_AUTH_INCOMPATIBLE");
 		expect(error.message).toContain(REMOVE_MEMBER);
 		expect(error.message).not.toContain(LEAVE);
-		// A POST at the path under another key, beside the GET, serves the removal: accepted.
-		const both = {
-			...override,
-			endpoints: {
-				...override.endpoints,
-				removeMemberPost: createAuthEndpoint(REMOVE_MEMBER, { method: "POST" }, async () => ({
-					ok: true,
-				})),
-			},
-		};
-		const context = await createAuth(kit, own, {
-			plugins: [organization(), both, rolebook(kit)],
-		}).$context;
-		expect(pluginIds(context)).toContain("rolebook");
+		expect(error.message).toContain("a later plugin replaced it");
 	});
 
-	test("the guard decides a POST at a removal path as Better Auth's router does", async () => {
+	test("an unrelated POST that declares a removal path is refused, even beside the genuine handler", async () => {
+		const { own, kit } = await ownKit();
+		const { keyOf } = organizationEndpoints();
+		// The genuine handler moved to another path and an unrelated POST answering { ok: true } now
+		// occupies the old one: Better Auth routes a POST there, but it removes nobody.
+		const unrelated = createAuthEndpoint(REMOVE_MEMBER, { method: "POST" }, async () => ({
+			ok: true,
+		}));
+		const moved = {
+			id: "remove-member-moved",
+			endpoints: {
+				[keyOf(REMOVE_MEMBER)]: createAuthEndpoint(
+					"/organization/remove-member-v2",
+					{ method: "POST" },
+					async () => ({ ok: true }),
+				),
+				removeMemberPost: unrelated,
+			},
+		};
+		const replaced = (await rejection(
+			createAuth(kit, own, { plugins: [organization(), moved, rolebook(kit)] }).$context,
+		)) as RolebookConfigurationError;
+		expect(replaced.code).toBe("BETTER_AUTH_INCOMPATIBLE");
+		expect(replaced.message).toContain(`${REMOVE_MEMBER} (a later plugin replaced it)`);
+		// The same unrelated endpoint beside the untouched genuine handler: both would trigger the
+		// cleanup hook, which matches the path alone, so it is ambiguous and refused.
+		const beside = { id: "remove-member-beside", endpoints: { removeMemberPost: unrelated } };
+		for (const plugins of [
+			[organization(), beside],
+			[beside, organization()],
+		]) {
+			const ambiguous = (await rejection(
+				createAuth(kit, own, { plugins: [...plugins, rolebook(kit)] }).$context,
+			)) as RolebookConfigurationError;
+			expect(ambiguous.code).toBe("BETTER_AUTH_INCOMPATIBLE");
+			expect(ambiguous.message).toContain(`${REMOVE_MEMBER} (another endpoint declares`);
+			expect(ambiguous.message).not.toContain(LEAVE);
+		}
+	});
+
+	test("the guard compares handlers by identity: any replacement under the organization key is refused", async () => {
 		const { own, kit } = await ownKit();
 		const { keyOf } = organizationEndpoints();
 		const replaced = async () => ({ replaced: true });
-		const variants: Record<string, { readonly endpoint: unknown; readonly routed: boolean }> = {
-			// Routed for POST by better-call's createRouter(): rou3 upper-cases each method, and an
-			// undefined method matches every method.
-			"lowercase post": {
-				endpoint: createAuthEndpoint(REMOVE_MEMBER, { method: "post" } as never, replaced),
-				routed: true,
-			},
-			"a list naming post": {
-				endpoint: createAuthEndpoint(REMOVE_MEMBER, { method: ["GET", "post"] } as never, replaced),
-				routed: true,
-			},
-			"options without a method": {
-				endpoint: createAuthEndpoint(REMOVE_MEMBER, {} as never, replaced),
-				routed: true,
-			},
-			// Not routed: "*" is a literal method no request has, SERVER_ONLY is answered only through
-			// auth.api, and a method outside options is never read (toAuthEndpoints copies options).
-			"method *": {
-				endpoint: createAuthEndpoint(REMOVE_MEMBER, { method: "*" } as never, replaced),
-				routed: false,
-			},
-			SERVER_ONLY: {
-				endpoint: createAuthEndpoint(
-					REMOVE_MEMBER,
-					{ method: "POST", metadata: { SERVER_ONLY: true } } as never,
-					replaced,
-				),
-				routed: false,
-			},
-			"a top-level method only": {
-				endpoint: Object.assign(async () => ({ replaced: true }), {
-					path: REMOVE_MEMBER,
-					method: "POST",
-				}),
-				routed: false,
-			},
+		// Whatever its route: a lowercase or listed POST, no method, "*", SERVER_ONLY, a bare function,
+		// another organization() instance's own handler, or a non-function.
+		const variants: Record<string, unknown> = {
+			"lowercase post": createAuthEndpoint(REMOVE_MEMBER, { method: "post" } as never, replaced),
+			"a list naming post": createAuthEndpoint(
+				REMOVE_MEMBER,
+				{ method: ["GET", "post"] } as never,
+				replaced,
+			),
+			"options without a method": createAuthEndpoint(REMOVE_MEMBER, {} as never, replaced),
+			"method *": createAuthEndpoint(REMOVE_MEMBER, { method: "*" } as never, replaced),
+			SERVER_ONLY: createAuthEndpoint(
+				REMOVE_MEMBER,
+				{ method: "POST", metadata: { SERVER_ONLY: true } } as never,
+				replaced,
+			),
+			"a top-level method only": Object.assign(async () => ({ replaced: true }), {
+				path: REMOVE_MEMBER,
+				method: "POST",
+			}),
+			"a fresh organization() handler": organizationEndpoints().endpoints[keyOf(REMOVE_MEMBER)],
+			"an object": { path: REMOVE_MEMBER },
 		};
-		for (const [name, { endpoint, routed }] of Object.entries(variants)) {
+		for (const [name, endpoint] of Object.entries(variants)) {
 			const override = {
 				id: "remove-member-variant",
 				endpoints: { [keyOf(REMOVE_MEMBER)]: endpoint },
 			};
-			// What Better Auth's own router answers for a POST at the path, without Rolebook.
-			const plain = createAuth(kit, own, { plugins: [organization(), override] });
-			await (await plain.$context).runMigrations();
-			const response = await plain.handler(
-				new Request(`${BASE}${REMOVE_MEMBER}`, {
-					method: "POST",
-					headers: { "content-type": "application/json", origin: ORIGIN },
-					body: "{}",
-				}),
-			);
-			expect({ name, routed: response.status !== 404 }).toEqual({ name, routed });
-			expect({ name, missing: missingMemberRemovalPaths([organization(), override]) }).toEqual({
+			expect({ name, problems: memberRemovalHandlerProblems([organization(), override]) }).toEqual({
 				name,
-				missing: routed ? [] : [REMOVE_MEMBER],
+				problems: [{ path: REMOVE_MEMBER, reason: "replaced" }],
 			});
-			const started = createAuth(kit, own, {
-				plugins: [organization(), override, rolebook(kit)],
-			}).$context;
-			if (routed) expect(pluginIds(await started)).toContain("rolebook");
+			expect({
+				name,
+				code: (
+					(await rejection(
+						createAuth(kit, own, { plugins: [organization(), override, rolebook(kit)] }).$context,
+					)) as RolebookConfigurationError
+				).code,
+			}).toEqual({ name, code: "BETTER_AUTH_INCOMPATIBLE" });
+		}
+		// Better Auth's core ok and error keys are spread after the plugins and replace a plugin's
+		// endpoint there.
+		const { plugin, endpoints } = organizationEndpoints();
+		endpoints.ok = endpoints[keyOf(LEAVE)];
+		delete endpoints[keyOf(LEAVE)];
+		expect(
+			memberRemovalHandlerProblems([{ ...plugin, endpoints } as { readonly id: string }]),
+		).toEqual([{ path: LEAVE, reason: "replaced" }]);
+		// The genuine plugin passes, and an unrelated plugin's endpoints at other paths change nothing.
+		expect(memberRemovalHandlerProblems([organization()])).toEqual([]);
+		expect(
+			memberRemovalHandlerProblems([
+				organization(),
+				{
+					id: "other",
+					endpoints: { other: createAuthEndpoint("/other", { method: "POST" }, replaced) },
+				},
+			]),
+		).toEqual([]);
+	});
+
+	/** The organization plugin with its genuine removal and leave handlers marked SERVER_ONLY. */
+	function serverOnlyOrganization() {
+		const { plugin, endpoints, keyOf } = organizationEndpoints();
+		for (const path of [REMOVE_MEMBER, LEAVE]) {
+			const endpoint = endpoints[keyOf(path)] as {
+				options: { metadata?: Record<string, unknown> };
+			};
+			endpoint.options = {
+				...endpoint.options,
+				metadata: { ...endpoint.options.metadata, SERVER_ONLY: true },
+			};
+		}
+		return plugin;
+	}
+
+	test("a genuine SERVER_ONLY removal and leave start, and their auth.api calls run the cleanup and audit", async () => {
+		for (const path of [REMOVE_MEMBER, LEAVE]) {
+			const w = await world({}, (kit) => [serverOnlyOrganization(), rolebook(kit)]);
+			const bob = { type: "user", id: w.bobUser.id };
+			await w.alice.sharing("sharing.execute", {
+				command: {
+					kind: "grantRole",
+					resource: PROJECT,
+					subject: bob,
+					role: "viewer",
+					idempotencyKey: `grant-before-server-only-${path}`,
+				},
+			});
+			expect(
+				(await w.bob.sharing("sharing.authorize", { resource: PROJECT, action: "read" })).body,
+			).toMatchObject({ allowed: true });
+			// SERVER_ONLY: Better Auth does not route the path over HTTP.
+			const overHttp =
+				path === REMOVE_MEMBER
+					? await w.alice.request(path, {
+							body: { memberIdOrEmail: "bob@example.test", organizationId: w.acme.id },
+						})
+					: await w.bob.request(path, { body: { organizationId: w.acme.id } });
+			expect({ path, status: overHttp.status }).toEqual({ path, status: 404 });
+			const api = w.auth.api as unknown as {
+				removeMember(input: { body: unknown; headers: Headers }): Promise<unknown>;
+				leaveOrganization(input: { body: unknown; headers: Headers }): Promise<unknown>;
+			};
+			if (path === REMOVE_MEMBER)
+				await api.removeMember({
+					body: { memberIdOrEmail: "bob@example.test", organizationId: w.acme.id },
+					headers: new Headers({ cookie: w.alice.cookieHeader() }),
+				});
 			else
-				expect({
-					name,
-					code: ((await rejection(started)) as RolebookConfigurationError).code,
-				}).toEqual({ name, code: "BETTER_AUTH_INCOMPATIBLE" });
+				await api.leaveOrganization({
+					body: { organizationId: w.acme.id },
+					headers: new Headers({ cookie: w.bob.cookieHeader() }),
+				});
+			const described = await w.alice.sharing("sharing.describeAccess", { resource: PROJECT });
+			expect({ path, kept: JSON.stringify(described.body).includes(w.bobUser.id) }).toEqual({
+				path,
+				kept: false,
+			});
+			const audit = await w.alice.sharing("sharing.auditHistory", {
+				resource: PROJECT,
+				limit: 10,
+			});
+			expect({ path, audited: JSON.stringify(audit.body).includes("member.revoked") }).toEqual({
+				path,
+				audited: true,
+			});
 		}
 	});
 

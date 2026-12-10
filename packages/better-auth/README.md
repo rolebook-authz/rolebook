@@ -204,7 +204,7 @@ and server-side sessions, on any database adapter (above).
 | Database | PostgreSQL through Better Auth's built-in Kysely database (a `pg` `Pool`), the same pool for Rolebook; PostgreSQL through Better Auth's Drizzle adapter built by `createDrizzlePostgresAuthBinding()`, with a `pg` pool to the same database for Rolebook and the kit from `createDrizzleBetterAuthSharing()` (below); PostgreSQL through Better Auth's Prisma adapter built by `createPrismaPostgresAuthBinding()` over a Prisma ORM 7 client on `@prisma/adapter-pg`, with the kit from `createPrismaBetterAuthSharing()` (below); or SQLite (below) |
 | Teams | Better Auth organization teams, PostgreSQL on the built-in Kysely database only |
 | Delegated operations | Opt-in, per operation; PostgreSQL on the built-in Kysely database only, with `@rolebook/sharing` 2.0.0 or later, a versioned kit with `storage.policyStore.schema`, `storage.executor` the very object `createPgExecutor(pool)` returned for that same `storage.pool` (which needs `@rolebook/sharing-postgres` 1.2.0 or later), the resource type's descriptor `table` schema-qualified (`[schema, table]`), and no teams; the factory refuses any other setup with `INVALID_OPTIONS`. `rolebook(kit)` refuses at init a `betterAuthTables` that does not name the `user` and `member` tables and columns Better Auth resolves from its renames, and with `betterAuthTables.schema` the kit refuses `apply()` (and answers not ready) unless that schema holds the tables the pool's `search_path` resolves (`IDENTITY_SCHEMA_MISMATCH`); each delegated operation and member-removal cleanup rechecks this on its own connection (an operation answers `UNAVAILABLE`, a cleanup revokes nothing and fails). SQLite, Drizzle and Prisma kits refuse the option with `INVALID_OPTIONS` (the Drizzle and Prisma option types also reject it) |
-| Refused at startup | Other ORM/adapter-backed databases (Prisma or Drizzle over SQLite or MySQL, a `drizzleAdapter()` or `prismaAdapter()` you build yourself, MongoDB, memory) and any Better Auth without its built-in Kysely database or a Drizzle or Prisma binding, and Better Auth's native joins (`advanced.database.joins`) with either binding (`ADAPTER_UNSUPPORTED`), stateless sessions (no database), a different database object, a missing organization plugin, plugins with which Better Auth would not serve `/organization/remove-member` or `/organization/leave` while member-removal cleanup is on (`BETTER_AUTH_INCOMPATIBLE`), a Better Auth model named like a Rolebook table |
+| Refused at startup | Other ORM/adapter-backed databases (Prisma or Drizzle over SQLite or MySQL, a `drizzleAdapter()` or `prismaAdapter()` you build yourself, MongoDB, memory) and any Better Auth without its built-in Kysely database or a Drizzle or Prisma binding, and Better Auth's native joins (`advanced.database.joins`) with either binding (`ADAPTER_UNSUPPORTED`), stateless sessions (no database), a different database object, a missing organization plugin, plugins with which Better Auth would not run the organization plugin's own handler for `/organization/remove-member` or `/organization/leave` while member-removal cleanup is on (`BETTER_AUTH_INCOMPATIBLE`), a Better Auth model named like a Rolebook table |
 | `better-auth/minimal` | Refused for the kits on Better Auth's built-in Kysely database (PostgreSQL and SQLite): given a database object it fails in Better Auth itself ("Direct database connection requires Kysely") before any plugin initializes; given an adapter or only secondary storage, `@rolebook/core` refuses it with `ADAPTER_UNSUPPORTED`. Not refused for a kit on a Drizzle or Prisma binding, since the binding is an adapter |
 | SQLite | One existing database file. Better Auth keeps its raw `bun:sqlite` connection; the kit opens and owns separate Rolebook worker connections to the same file (see [SQLite](#sqlite)). Teams are not available on SQLite |
 | Browser | Cookie sessions; `BroadcastChannel` is used when present |
@@ -623,17 +623,20 @@ again and a retry reports `MEMBER_ACTIVE`. Review and revoke unwanted grants ind
 See [member removal](https://rolebook.dev/docs/better-auth#member-removal).
 
 The hook is matched by the endpoint's path and runs after an HTTP request and an `auth.api` call
-alike, so with the default `memberRemoval: "revoke"` the plugin's `init` merges the endpoints of the
-plugin list visible at initialization the way Better Auth does (in plugin order, a later plugin
-replacing an endpoint with the same key) and checks, as Better Auth's router builds its routes, that
-a `POST` at each path is routed to an endpoint with exactly that path. If either is not (a Better
-Auth release that renamed it, a later plugin that replaced it with another path, or a replacement
-that left only a `GET` there, is `SERVER_ONLY`, has the method `"*"` or sets its method outside
-`options`), startup is refused with `RolebookConfigurationError` code `BETTER_AUTH_INCOMPATIBLE`,
-naming the path, instead of the cleanup silently never running. Methods compare without case, as in
-the router. `disabledPaths` is not read: a removal path listed there answers 404 over HTTP and is
-reachable only through `auth.api`, whose calls run the cleanup, so startup is not refused. The check
-does not cover a plugin that rewrites Better Auth's options during its own initialization, or a
+alike, so with the default `memberRemoval: "revoke"` the plugin's `init` checks that the handler
+Better Auth will run at each path is the configured organization plugin's own: it finds that
+endpoint and its key on the organization plugin instance, merges the endpoints of the plugin list
+visible at initialization the way Better Auth does (in plugin order, a later plugin replacing an
+endpoint with the same key, then Better Auth's `ok` and `error`), and requires the very same
+function under that key, with no other surviving function declaring the same path. If the handler is
+missing (a Better Auth release that renamed the path), replaced (a later plugin's endpoint under its
+key, whatever its route) or ambiguous (an unrelated endpoint at the same path, which would trigger
+the hook too), startup is refused with `RolebookConfigurationError` code `BETTER_AUTH_INCOMPATIBLE`,
+naming the path and the reason, instead of the cleanup silently never running. A key renamed with
+the path unchanged is accepted. The HTTP method, `SERVER_ONLY` and `disabledPaths` are not read: a
+genuine handler that only `auth.api` reaches still runs the cleanup after each call, so startup is
+not refused. The check does not cover a plugin that rewrites Better Auth's options during its own
+initialization, or a
 member removed by another endpoint or outside Better Auth. With `memberRemoval: "retain"` nothing is
 checked.
 
