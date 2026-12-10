@@ -730,7 +730,8 @@ the minimum of the supported range, 1.7.14, is not run separately. The PostgreSQ
   `drizzleAdapter` over node-postgres and `prismaAdapter` over `@prisma/adapter-pg` (with
   `ROLEBOOK_POSTGRES_TEST_URL`; the Prisma cell generates its client from the models of
   `tests/orm/prisma/schema.prisma` once per test process, into its own git-ignored directory under
-  `tests/orm/prisma/variants/`, removed by a later run once that process has ended). The tables are created by
+  `tests/orm/prisma/variants/`, removed when the suite finishes; a later run sweeps this host's
+  directories of processes that ended without removing theirs, once older than an hour). The tables are created by
   Better Auth's own migration, not by `drizzle-kit` or `prisma migrate`, and every cell runs with the
   cookie cache on. Each covers:
   - role-based and attribute-conditioned allows and denies, with `explain()` agreeing with `check()`;
@@ -784,7 +785,9 @@ the minimum of the supported range, 1.7.14, is not run separately. The PostgreSQ
     transaction against `removeMemberAccess`, each synchronized on `pg_blocking_pids()`;
   - tenant isolation with the same resource ID in two organizations, and a versioned kit.
 - `tests/prisma-postgres.test.ts` covers the Prisma arm, with clients it generates from Prisma schema
-  variants into git-ignored directories (`tests/prisma.ts`) and removes afterwards:
+  variants into git-ignored directories (`tests/prisma.ts`). The suite removes each variant and its
+  base client when it finishes, attempting every removal even when one fails; a later run sweeps the
+  directories of processes that ended without removing theirs:
   - refusals before any I/O: non-clients, other driver adapters (Neon, Prisma Postgres), Accelerate,
     query, result, model and client extensions, a SQLite client, a client without `$transaction`, of
     another Prisma release (7.10.0, pre-releases, 7.11, 8) or with a private field missing or of

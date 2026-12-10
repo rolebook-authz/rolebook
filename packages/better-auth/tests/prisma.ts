@@ -4,8 +4,9 @@
  * - `prismaClient()` generates the models of `tests/orm/prisma/schema.prisma` once per test process
  *   into that process's own directory under `tests/orm/prisma/variants/` (Better Auth's own model,
  *   field and table names; no `@@schema`, so `PrismaPg`'s `schema` option places it). Directories
- *   are named after the generating host, boot and process; this host's directories of finished
- *   processes, older than an hour, are removed by a later run.
+ *   are named after the generating host, boot and process. Each suite removes its own in `afterAll`
+ *   (`releasePrismaClient()`); this host's directories of processes that ended without removing
+ *   theirs, older than an hour, are removed by a later run.
  * - `prismaVariant(schema)` generates a client from the given Prisma schema text (models only; the
  *   generator and datasource blocks are added) into its own directory under
  *   `tests/orm/prisma/variants/`, loads it, and removes the directory at `drop()`. A variant can name

@@ -65,6 +65,7 @@ import {
 	createPrismaPostgresAuthBinding,
 	type PrismaPostgresAuthBinding,
 } from "../src/prisma.js";
+import { attemptAll, captureOutcome, settleOutcome } from "./fixture-cleanup.js";
 import {
 	Agent,
 	type Auth,
@@ -116,8 +117,11 @@ const PrismaClient = await prismaClient();
 /** Generated variants, removed when the file's tests are done. */
 const variants: (() => void)[] = [];
 afterAll(async () => {
-	for (const drop of variants.splice(0)) drop();
-	await releasePrismaClient();
+	// Every variant is attempted and the base client is removed even when a deletion fails.
+	const failures: unknown[] = [];
+	await attemptAll([...variants.splice(0), releasePrismaClient], failures);
+	if (failures.length > 0)
+		throw new AggregateError(failures, "removing the generated Prisma clients failed");
 });
 
 /** A variant client generated once per process (by key), and removed at the end. */
@@ -1087,36 +1091,26 @@ async function withSchema<T>(
 	const pools: pg.Pool[] = [];
 	const clients: PrismaClientLike[] = [];
 	const cleanups: (() => Promise<unknown>)[] = [];
-	// Every cleanup runs even when one fails. A failed cleanup (a scratch role or database left
-	// behind) then fails a test that passed; a failing test keeps its own error.
-	const failures: unknown[] = [];
-	// Cleanup is registered before anything is acquired: a failure anywhere below leaks nothing.
-	const release = async () => {
-		while (cleanups.length > 0) {
-			try {
-				await cleanups.pop()?.();
-			} catch (error) {
-				failures.push(error);
-			}
-		}
-		for (const created of clients) await created.$disconnect().catch(() => {});
-		for (const created of pools) await created.end().catch(() => {});
-		try {
-			await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
-		} finally {
-			await admin.end();
-		}
-	};
-	let result: T;
-	try {
+	// Every cleanup step runs even when one fails, the schema drop and admin.end() included. A failed
+	// cleanup (a scratch role or database left behind) then fails a test that passed; a failing test
+	// keeps its own error, with the cleanup failures attached (fixture-cleanup.ts). Cleanup is
+	// registered before anything is acquired: a failure anywhere below leaks nothing.
+	const outcome = await captureOutcome(async () => {
 		await admin.query(`CREATE SCHEMA "${schema}"`);
-		result = await run(await context());
-	} finally {
-		await release();
-	}
-	if (failures.length > 0)
-		throw new AggregateError(failures, `test fixture cleanup failed in ${schema}`);
-	return result;
+		return run(await context());
+	});
+	const failures: unknown[] = [];
+	await attemptAll(
+		[
+			...cleanups.reverse(),
+			...clients.map((created) => () => created.$disconnect()),
+			...pools.map((created) => () => created.end()),
+			() => admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`),
+			() => admin.end(),
+		],
+		failures,
+	);
+	return settleOutcome(`test fixture in ${schema}`, outcome, failures);
 
 	async function context(): Promise<Ctx> {
 		const connect = (max: number, extra = "", bare = false) => {
