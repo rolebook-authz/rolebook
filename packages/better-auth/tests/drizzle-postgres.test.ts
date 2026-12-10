@@ -1681,6 +1681,62 @@ describe.skipIf(!WITH_PG)("Drizzle on PostgreSQL: Better Auth init", () => {
 	);
 
 	test(
+		"Better Auth's native joins (advanced.database.joins) are ADAPTER_UNSUPPORTED at init",
+		async () => {
+			await withSchema(async (ctx) => {
+				const binding = ctx.binding();
+				const kit = await ctx.kit(binding);
+				for (const joins of [true, "false", 1, {}]) {
+					const joined = ctx.auth(kit, binding.database, {
+						advanced: { database: { joins } },
+					});
+					const error = await refusal(joined.$context);
+					expect(error.code).toBe("ADAPTER_UNSUPPORTED");
+					expect(error.message).toContain("advanced.database.joins");
+				}
+				await ctx.auth(kit, binding.database, { advanced: { database: { joins: false } } })
+					.$context;
+			});
+		},
+		TIMEOUT,
+	);
+
+	test(
+		"a drizzle() schema that maps session to another table than the binding's is refused when joins are on",
+		async () => {
+			await withSchema(async (ctx) => {
+				// The binding and the schema given to drizzle() agree on user and member but not on
+				// session: with native joins Better Auth would read sessions from session_shadow and
+				// revoke them in session.
+				const sessionShadow = pgTable("session_shadow", {
+					id: text("id").primaryKey(),
+					expiresAt: timestamp("expiresAt").notNull(),
+					token: text("token").notNull().unique(),
+					createdAt: timestamp("createdAt").notNull(),
+					updatedAt: timestamp("updatedAt").notNull(),
+					ipAddress: text("ipAddress"),
+					userAgent: text("userAgent"),
+					userId: text("userId").notNull(),
+					activeOrganizationId: text("activeOrganizationId"),
+				});
+				const binding = createDrizzlePostgresAuthBinding({
+					db: drizzleNodePg({
+						client: ctx.dbPool,
+						schema: { ...pgSchema, session: sessionShadow },
+					}),
+					schema: pgSchema,
+				});
+				const kit = await ctx.kit(binding);
+				const joined = ctx.auth(kit, binding.database, {
+					advanced: { database: { joins: true } },
+				});
+				expect((await refusal(joined.$context)).code).toBe("ADAPTER_UNSUPPORTED");
+			});
+		},
+		TIMEOUT,
+	);
+
+	test(
 		"a second Better Auth on the same binding with another member model cannot redirect the first's transactions",
 		async () => {
 			await withSchema(async (ctx) => {

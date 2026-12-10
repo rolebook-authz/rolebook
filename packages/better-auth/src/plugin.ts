@@ -492,6 +492,22 @@ export function rolebook<TKit extends AnyBetterAuthSharingKit>(
 						"ADAPTER_UNSUPPORTED",
 						"Better Auth did not build the Drizzle auth binding's adapter",
 					);
+				// With native joins Better Auth's Drizzle adapter reads a session and its joined user
+				// through `db.query`, keyed by the schema given to `drizzle()`, but writes and deletes
+				// sessions through the binding's schema. The two can map the session model to different
+				// tables, so a session revoked in one table could still be read from the other: refused.
+				// Without native joins Better Auth joins by its own schema's fields, in separate queries.
+				if (
+					(
+						ctx.options as {
+							readonly advanced?: { readonly database?: { readonly joins?: unknown } };
+						}
+					).advanced?.database?.joins
+				)
+					throw new RolebookConfigurationError(
+						"ADAPTER_UNSUPPORTED",
+						"advanced.database.joins is not supported with the Drizzle auth binding: Better Auth's native joins read sessions through the schema given to drizzle(), which Rolebook cannot prove is the binding's schema for every model; leave it unset",
+					);
 			}
 			if (!(ctx.options.plugins ?? []).some((plugin) => plugin.id === "organization"))
 				throw new RolebookConfigurationError(

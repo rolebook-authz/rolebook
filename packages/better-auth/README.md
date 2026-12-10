@@ -196,7 +196,7 @@ and server-side sessions, on any database adapter (above).
 | Better Auth | 1.7.14 (`>=1.7.14 <1.8`), with the organization plugin and server-side sessions |
 | Database | PostgreSQL through Better Auth's built-in Kysely database (a `pg` `Pool`), the same pool for Rolebook; PostgreSQL through Better Auth's Drizzle adapter built by `createDrizzlePostgresAuthBinding()`, with a `pg` pool to the same database for Rolebook and the kit from `createDrizzleBetterAuthSharing()` (below); or SQLite (below) |
 | Teams | Better Auth organization teams, PostgreSQL on the built-in Kysely database only |
-| Refused at startup | Other ORM/adapter-backed databases (Prisma, Drizzle over SQLite or MySQL, a `drizzleAdapter()` you build yourself, MongoDB, memory) and any Better Auth without its built-in Kysely database or the Drizzle binding (`ADAPTER_UNSUPPORTED`), stateless sessions (no database), a different database object, a missing organization plugin, a Better Auth model named like a Rolebook table |
+| Refused at startup | Other ORM/adapter-backed databases (Prisma, Drizzle over SQLite or MySQL, a `drizzleAdapter()` you build yourself, MongoDB, memory) and any Better Auth without its built-in Kysely database or the Drizzle binding, and Better Auth's native joins (`advanced.database.joins`) with the Drizzle binding (`ADAPTER_UNSUPPORTED`), stateless sessions (no database), a different database object, a missing organization plugin, a Better Auth model named like a Rolebook table |
 | `better-auth/minimal` | Refused for the kits on Better Auth's built-in Kysely database (PostgreSQL and SQLite): given a database object it fails in Better Auth itself ("Direct database connection requires Kysely") before any plugin initializes; given an adapter or only secondary storage, `@rolebook/core` refuses it with `ADAPTER_UNSUPPORTED`. Not refused for a kit on a Drizzle binding, since the binding is an adapter |
 | SQLite | One existing database file. Better Auth keeps its raw `bun:sqlite` connection; the kit opens and owns separate Rolebook worker connections to the same file (see [SQLite](#sqlite)). Teams are not available on SQLite |
 | Browser | Cookie sessions; `BroadcastChannel` is used when present |
@@ -332,7 +332,10 @@ every transaction on that connection, so a concurrent request's write could be r
 and a Drizzle query cache are `ADAPTER_UNSUPPORTED`; a `customType` with `toDriver` or `fromDriver`
 on a column Rolebook reads, and a schema given to `drizzle()` that holds another user or member
 table under Better Auth's keys (read by `experimental.joins` through `db.query`), are
-`IDENTITY_SCHEMA_MISMATCH`; teams, an `executor` or `betterAuthTables` with a binding, and a binding given
+`IDENTITY_SCHEMA_MISMATCH`. Better Auth's native joins (`advanced.database.joins`) are refused at init
+(`ADAPTER_UNSUPPORTED`): with them, Better Auth reads sessions through the schema given to `drizzle()`
+but writes and deletes them through the binding's, so a revoked session could survive in another
+table. Teams, an `executor` or `betterAuthTables` with a binding, and a binding given
 to `createBetterAuthSharing()`, are `INVALID_OPTIONS`.
 
 Rolebook never shares a transaction with a Better Auth write, on Drizzle as on the built-in database:
