@@ -79,6 +79,21 @@ Delegated authority is fail-closed by default and enforces strict boundaries on 
   incarnations, revisions, and expiries (`chainExpiresAt`) as diagnostic metadata and must never be
   cached or reused as authorization evidence.
 
+### Upgrading to Sharing 2.0.0
+
+Sharing 2.0.0 binds the grant writes to `receivingAudience`, as described above. Before 2.0.0 a
+service stored a root for any requested `audience` and ran `issueChild()`, `narrow()` and
+`revoke()` on a grant of any audience. In a deployment where several services share one grant
+store:
+
+- send each `issueChild()`, `narrow()` and `revoke()` to the service whose `receivingAudience` is
+  the grant's audience;
+- have each service call `issueRoot()` only for its own `receivingAudience`.
+
+A call that still goes to another service is answered `REFUSED`: reason `audience` from
+`issueRoot()`, reason `unknown` from the others. Grants already stored are not changed.
+`@rolebook/better-auth` 1.2.0 needs Sharing 2.0.0; the other packages accept Sharing 1.x and 2.x.
+
 ## Storage setup
 
 Enable delegated authority on a PostgreSQL or SQLite resource descriptor by adding `delegation`:
