@@ -537,7 +537,7 @@ pool's role may not see it; a possibly truncated statement or one of an unrecogn
 refused) must name exactly the mapped
 schema-qualified table, `id` column and column. The collision check is schema-qualified and covers
 every model's table (`@@ignore` models included), view and enum type, every implicit many-to-many
-table and its indexes, every `map:` name, and every index, key and sequence name Prisma derives from
+table (a relation with lists on both sides) and its indexes, every `map:` name, and every index, key and sequence name Prisma derives from
 a table and its columns (cut to 63 bytes as Prisma does), against every relation Rolebook's
 migrations create by name, governance's included. The binding refuses anything that could make
 Better Auth read something other than what Rolebook checks: another provider, a driver adapter other

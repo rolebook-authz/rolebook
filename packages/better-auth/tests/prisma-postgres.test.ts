@@ -962,6 +962,48 @@ model Request {
 		}
 	});
 
+	test("only an implicit many-to-many relation (lists on both sides) has a _<relation> table: a named one-to-many or one-to-one relation is no collision", async () => {
+		const Related = await variant(
+			"relation-kinds",
+			betterAuthModels({
+				extra: `
+model Folder {
+  id    String @id
+  files File[] @relation("ro_rolebook_member")
+  cover File?  @relation("rp_rolebook_member")
+}
+
+model File {
+  id       String  @id
+  folderId String
+  folder   Folder  @relation("ro_rolebook_member", fields: [folderId], references: [id])
+  coverOf  String? @unique
+  coverFor Folder? @relation("rp_rolebook_member", fields: [coverOf], references: [id])
+}
+
+model Label {
+  id     String  @id
+  labels Label[] @relation("rq_rolebook_member")
+  of     Label[] @relation("rq_rolebook_member")
+}
+`,
+			}),
+		);
+		const authBinding = createPrismaPostgresAuthBinding({ prisma: offlineClient({}, Related) });
+		const code = async (prefix: string) =>
+			(
+				await refusal(
+					createPrismaBetterAuthSharing(kitOptions({ pool: offlinePool, authBinding }, prefix)),
+				)
+			).code;
+		// One-to-many and one-to-one: Prisma creates no _ro_rolebook_member or _rp_rolebook_member
+		// table, so the kit goes on to the proof (refused here on the offline pool).
+		expect(await code("_ro")).toBe("DATABASE_MISMATCH");
+		expect(await code("_rp")).toBe("DATABASE_MISMATCH");
+		// An implicit many-to-many self-relation does create _rq_rolebook_member.
+		expect(await code("_rq")).toBe("MODEL_NAME_COLLISION");
+	});
+
 	test("a driver error's SQLSTATE is found wherever the driver puts it, and a non-SQLSTATE code never stands in for one", () => {
 		const prismaError = { meta: { driverAdapterError: { cause: { originalCode: "42501" } } } };
 		expect(hasSqlState(prismaError, "42501")).toBe(true);

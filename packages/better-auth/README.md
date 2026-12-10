@@ -414,7 +414,8 @@ Prisma compiled for a `findFirst` of each field Rolebook reads (read from `pg_st
 on, and `track_activity_query_size` large enough) must name exactly the mapped schema-qualified table
 and columns; a statement of a shape Prisma 7.10 does not produce is refused as unrecognized.
 The schema-qualified collision check covers every model's table (`@@ignore` models included), view
-and enum type, every implicit many-to-many table and its indexes, every `@@map`/`@map`/`map:` name,
+and enum type, every implicit many-to-many table (a relation with lists on both sides) and its
+indexes, every `@@map`/`@map`/`map:` name,
 and every index, key and sequence name Prisma derives from a table and its columns (cut to 63 bytes
 as Prisma does); never other string literals or comments.
 

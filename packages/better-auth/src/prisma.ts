@@ -434,6 +434,26 @@ function attributeName(text: string, attribute: string): string | undefined {
 const PRISMA_SUFFIXES = Object.freeze(["_key", "_idx", "_fkey", "_seq"]);
 
 /**
+ * For each model block of the schema text, whether each field's type is a list (`Tag[]`): the
+ * generated data model leaves that out. A field the text does not show is absent.
+ */
+function listFieldsOf(
+	blocks: readonly PslBlock[],
+): ReadonlyMap<string, ReadonlyMap<string, boolean>> {
+	const models = new Map<string, Map<string, boolean>>();
+	for (const block of blocks) {
+		if (block.kind !== "model") continue;
+		const fields = new Map<string, boolean>();
+		for (const line of block.body.split("\n")) {
+			const match = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s+[A-Za-z_][A-Za-z0-9_.]*(\[\])?/.exec(line);
+			if (match !== null) fields.set(match[1] as string, match[2] !== undefined);
+		}
+		models.set(block.name, fields);
+	}
+	return models;
+}
+
+/**
  * What the application's Prisma schema creates by name, for the collision check, schema-qualified:
  *
  * - each model's table (`@@map`, else its name, in `@@schema`, else the adapter's schema), also
@@ -442,7 +462,9 @@ const PRISMA_SUFFIXES = Object.freeze(["_key", "_idx", "_fkey", "_seq"]);
  *   (`<table>_<columns>_key`, `_idx`, `_fkey`, `_seq`, `<table>_pkey`, truncated to 63 bytes);
  * - each view, and each enum's type (types share the relation namespace);
  * - each implicit many-to-many table (`_<relation name>`, with its `_AB_pkey`, `_AB_unique` and
- *   `_B_index` indexes), in any schema;
+ *   `_B_index` indexes): only a relation whose two fields are both lists (`Tag[]` on each side, so
+ *   no explicit relation model holds the foreign keys), in the schema of each of its two models.
+ *   A relation whose list-ness the schema text does not show is counted, which only refuses more;
  * - each `map:` argument (an explicit index, key or constraint name), in its model's schema.
  *
  * Names come from declared blocks and from `@@map`, `@map` and `map:` arguments only, never from
@@ -457,16 +479,23 @@ function relationsOf(checked: CheckedClient): readonly OrmRelation[] {
 			name,
 			derived: Object.freeze({ columns: Object.freeze(columns), suffixes: PRISMA_SUFFIXES }),
 		});
-	const manyToMany = (relation: string) => {
+	const manyToMany = (relation: string, schemas: ReadonlySet<string>) => {
 		const name = `_${relation}`;
-		add({
-			schema: undefined,
-			name,
-			derived: Object.freeze({ columns: Object.freeze(["A", "B"]), suffixes: PRISMA_SUFFIXES }),
-		});
-		for (const index of [`${name}_AB_pkey`, `${name}_AB_unique`, `${name}_B_index`])
-			add({ schema: undefined, name: index });
+		for (const schema of schemas) {
+			add({
+				schema,
+				name,
+				derived: Object.freeze({ columns: Object.freeze(["A", "B"]), suffixes: PRISMA_SUFFIXES }),
+			});
+			for (const index of [`${name}_AB_pkey`, `${name}_AB_unique`, `${name}_B_index`])
+				add({ schema, name: index });
+		}
 	};
+	const blocks = pslBlocks(checked.inlineSchema);
+	const lists = listFieldsOf(blocks);
+	// Each named relation's object fields, across models: an implicit many-to-many relation has two
+	// list fields (a self-relation has both on one model); any other relation has a non-list side.
+	const sides = new Map<string, { readonly model: string; readonly list: boolean | undefined }[]>();
 	// The generated data model: what the client itself maps.
 	for (const [name, model] of Object.entries(checked.models)) {
 		const dbName = model.dbName ?? name;
@@ -478,12 +507,26 @@ function relationsOf(checked: CheckedClient): readonly OrmRelation[] {
 			.filter((column): column is string => typeof column === "string");
 		if (typeof dbName === "string" && typeof schema === "string") table(schema, dbName, columns);
 		for (const field of fields)
-			if (field.kind === "object" && typeof field.relationName === "string")
-				manyToMany(field.relationName);
+			if (field.kind === "object" && typeof field.relationName === "string") {
+				const list = typeof field.name === "string" ? lists.get(name)?.get(field.name) : undefined;
+				const entry = sides.get(field.relationName) ?? [];
+				entry.push({ model: name, list });
+				sides.set(field.relationName, entry);
+			}
+	}
+	for (const [relation, entry] of sides) {
+		// Provably not many-to-many: exactly two sides, one of them shown to be a single object.
+		if (entry.length === 2 && entry.some((side) => side.list === false)) continue;
+		const schemas = new Set<string>();
+		for (const side of entry) {
+			const schema = checked.models[side.model]?.schema ?? checked.defaultSchema;
+			if (typeof schema === "string") schemas.add(schema);
+		}
+		manyToMany(relation, schemas);
 	}
 	// The schema text: blocks the data model may leave out (`@@ignore` models, views, enums) and
 	// explicit names.
-	for (const block of pslBlocks(checked.inlineSchema)) {
+	for (const block of blocks) {
 		if (block.kind !== "model" && block.kind !== "view" && block.kind !== "enum") continue;
 		const schema = attributeName(block.body, "@@schema") ?? checked.defaultSchema;
 		const name = attributeName(block.body, "@@map") ?? block.name;

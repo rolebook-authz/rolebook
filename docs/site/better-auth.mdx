@@ -762,7 +762,9 @@ and the Prisma side's transactions are bounded by it too.
   built from the declared `model`, `view` and `enum` blocks and the `@@map`, `@map` and `map:`
   arguments of the client's Prisma schema, never from other string literals or comments: every
   model's table (`@@ignore` models included), every view, every enum's type, every implicit
-  many-to-many table (`_<relation name>`, with its `_AB_pkey` and `_B_index`), every explicit
+  many-to-many table (`_<relation name>`, with its `_AB_pkey` and `_B_index`, in the schema of each
+  of its two models; only a relation whose two fields are both lists: a one-to-many or one-to-one
+  relation has no such table, whatever its name), every explicit
   `map:` name, and every index, key and sequence name Prisma derives from a table and its columns
   (`<table>_<columns>_idx`, `_key`, `_fkey`, `_seq`, and `<table>_pkey`, cut to PostgreSQL's 63
   bytes as Prisma does).
