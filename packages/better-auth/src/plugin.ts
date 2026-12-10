@@ -380,6 +380,21 @@ function checkDrizzleModels(
 	};
 	check("user", drizzle.user);
 	check("member", drizzle.member);
+	// Every model Better Auth addresses through the binding (session, account, organization,
+	// invitation, ... and plugins' models) must be a plain base table: with an alias, a view or a
+	// subquery under the key, Better Auth's adapter selects through one relation and deletes through
+	// another, so a session it deleted could stay readable. A key the schema lacks fails in Better
+	// Auth's adapter itself.
+	for (const [model, table] of Object.entries(tables)) {
+		const modelName = typeof table?.modelName === "string" ? table.modelName : model;
+		const key = drizzle.usePlural ? `${modelName}s` : modelName;
+		const problem = drizzle.nonBaseTables.get(key);
+		if (problem !== undefined)
+			throw new RolebookConfigurationError(
+				"IDENTITY_SCHEMA_MISMATCH",
+				`Better Auth addresses its ${model} model as schema.${key} of the Drizzle auth binding, which ${problem}; Better Auth's adapter would read and delete through different relations. Give the base pgTable() itself`,
+			);
+	}
 }
 
 /**

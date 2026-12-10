@@ -625,6 +625,20 @@ describe("Drizzle binding and kit: refusals before any I/O", () => {
 			// The same in the schema the migrations qualify their tables with.
 			{ appEnum: pgSchemaOf("app").enum("proj_rolebook_member", ["a", "b"]) },
 		];
+		// An enum named like an index the migrations create is legal: PostgreSQL types share their
+		// namespace with table row types, not with indexes.
+		const legal = createDrizzlePostgresAuthBinding({
+			db: offlineDb(),
+			schema: { ...pgSchema, appEnum: pgEnum("proj_rolebook_member_subject_idx", ["a", "b"]) },
+		});
+		const notCollision = await createDrizzleBetterAuthSharing(
+			kitOptions({ pool: offlinePool, authBinding: legal }, "proj"),
+		).then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		expect(notCollision).toBeInstanceOf(Error);
+		expect((notCollision as { code?: unknown }).code).not.toBe("MODEL_NAME_COLLISION");
 		for (const extra of cases) {
 			const authBinding = createDrizzlePostgresAuthBinding({
 				db: offlineDb(),
@@ -1719,6 +1733,82 @@ describe.skipIf(!WITH_PG)("Drizzle on PostgreSQL: Better Auth init", () => {
 				});
 				expect((await refusal(renamedUser.$context)).code).toBe("IDENTITY_SCHEMA_MISMATCH");
 			});
+		},
+		TIMEOUT,
+	);
+
+	test(
+		"every Better Auth model the binding's schema holds must be a base pgTable(): an aliased, viewed or subqueried session is IDENTITY_SCHEMA_MISMATCH at init",
+		async () => {
+			await withSchema(async (ctx) => {
+				const viewed = pgView("session_view").as((qb) => qb.select().from(pgSchema.session));
+				const subquery = ctx.db.select().from(pgSchema.session).as("session");
+				const cases: readonly [string, Record<string, unknown>][] = [
+					// Better Auth's session SELECT would reach "session" while its DELETE targets the alias.
+					["session", { session: alias(pgSchema.session, "session_shadow") }],
+					// An alias under its own table's name is still a Proxy.
+					["session", { session: alias(pgSchema.session, "session") }],
+					["session", { session: viewed }],
+					["session", { session: subquery }],
+					["session", { session: new Proxy(pgSchema.session, {}) }],
+					// The same rule for every other model Better Auth addresses through the binding.
+					["account", { account: alias(pgSchema.account, "account") }],
+					["organization", { organization: alias(pgSchema.organization, "organization") }],
+					["invitation", { invitation: alias(pgSchema.invitation, "invitation_shadow") }],
+					["verification", { verification: alias(pgSchema.verification, "verification") }],
+				];
+				for (const [model, extra] of cases) {
+					const binding = ctx.binding({ schema: { ...pgSchema, ...extra } });
+					const kit = await ctx.kit(binding);
+					const error = await refusal(ctx.auth(kit, binding.database).$context);
+					expect({ model, code: error.code }).toEqual({ model, code: "IDENTITY_SCHEMA_MISMATCH" });
+					expect(error.message).toContain(`its ${model} model as schema.${model}`);
+				}
+				// An alias under a key Better Auth never addresses is not its concern.
+				const unused = ctx.binding({
+					schema: { ...pgSchema, sessionShadow: alias(pgSchema.session, "session_shadow") },
+				});
+				await ctx.auth(await ctx.kit(unused), unused.database).$context;
+				// A renamed session model is checked under Better Auth's resolved name.
+				const renamed = ctx.binding({
+					schema: { ...pgSchema, login_session: alias(pgSchema.session, "login_session") },
+				});
+				const renamedKit = await ctx.kit(renamed);
+				const error = await refusal(
+					ctx.auth(renamedKit, renamed.database, { session: { modelName: "login_session" } })
+						.$context,
+				);
+				expect(error.code).toBe("IDENTITY_SCHEMA_MISMATCH");
+				expect(error.message).toContain("schema.login_session");
+				const based = ctx.binding({ schema: { ...pgSchema, login_session: pgSchema.session } });
+				await ctx.auth(await ctx.kit(based), based.database, {
+					session: { modelName: "login_session" },
+				}).$context;
+			});
+		},
+		TIMEOUT,
+	);
+
+	test(
+		"with usePlural the base-table rule applies to Better Auth's plural keys",
+		async () => {
+			await withSchema(
+				async (ctx) => {
+					const binding = ctx.binding({
+						schema: { ...renamedPgSchema, sessions: alias(pgSchema.session, "session") },
+					});
+					const kit = await ctx.kit(binding);
+					const error = await refusal(ctx.auth(kit, binding.database).$context);
+					expect(error.code).toBe("IDENTITY_SCHEMA_MISMATCH");
+					expect(error.message).toContain("its session model as schema.sessions");
+					// The singular key is not what Better Auth addresses with usePlural.
+					const singular = ctx.binding({
+						schema: { ...renamedPgSchema, session: alias(pgSchema.session, "session") },
+					});
+					await ctx.auth(await ctx.kit(singular), singular.database).$context;
+				},
+				{ renamed: true },
+			);
 		},
 		TIMEOUT,
 	);

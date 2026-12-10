@@ -253,22 +253,20 @@ function renameOf(
 }
 
 /**
- * Refuse a table that is not a plain base `pgTable()`: an `alias(table, "x")` (a Proxy whose
- * `getTableConfig()` name is the alias, while Better Auth's adapter writes and reads the underlying
- * table) or any other Proxy over a table. drizzle-orm marks a base table with an own
- * `Table.Symbol.IsAlias` of `false` and its alias Proxy answers `true`; a release without those
- * symbols cannot show the difference, so it is refused too.
+ * Why `table` is not a plain base `pgTable()`, or `undefined` when it is one: an
+ * `alias(table, "x")` (a Proxy whose `getTableConfig()` name is the alias, while Better Auth's
+ * adapter writes and reads the underlying table) or any other Proxy over a table. drizzle-orm marks
+ * a base table with an own `Table.Symbol.IsAlias` of `false` and its alias Proxy answers `true`; a
+ * release without those symbols cannot show the difference, so it is refused too.
  */
-function assertBaseTable(table: object, key: string): void {
+function baseTableProblem(table: object): string | undefined {
 	const symbols = (Table as unknown as { readonly Symbol?: Readonly<Record<string, unknown>> })
 		.Symbol;
 	const isAlias = symbols?.IsAlias;
 	const name = symbols?.Name;
 	const originalName = symbols?.OriginalName;
 	if (typeof isAlias !== "symbol" || typeof name !== "symbol" || typeof originalName !== "symbol")
-		mismatch(
-			`this drizzle-orm release does not mark aliased tables, so Rolebook cannot tell that schema.${key} is a base table`,
-		);
+		return "cannot be told apart from an alias: this drizzle-orm release does not mark aliased tables";
 	const read = table as Readonly<Record<symbol, unknown>>;
 	const own = Object.getOwnPropertyDescriptor(table, isAlias);
 	if (
@@ -280,9 +278,34 @@ function assertBaseTable(table: object, key: string): void {
 		typeof read[name] !== "string" ||
 		read[name] !== read[originalName]
 	)
+		return "is an aliased or wrapped Drizzle table";
+	return undefined;
+}
+
+/** Refuse a user or member table that is not a plain base `pgTable()` (`baseTableProblem`). */
+function assertBaseTable(table: object, key: string): void {
+	const problem = baseTableProblem(table);
+	if (problem !== undefined)
 		mismatch(
-			`schema.${key} is an aliased or wrapped Drizzle table; Better Auth's adapter would read the underlying table while Rolebook checked the alias's name. Give the base pgTable() itself`,
+			`schema.${key} ${problem}; Better Auth's adapter would read the underlying table while Rolebook checked the alias's name. Give the base pgTable() itself`,
 		);
+}
+
+/**
+ * Every key of the binding's schema whose entry is not a plain base `pgTable()` (a view, a
+ * subquery, an alias or other Proxy over a table, an enum, ...), with why. `rolebook(kit)` refuses
+ * any of them that Better Auth addresses as one of its models: Better Auth's Drizzle adapter would
+ * select through one relation and delete through another, so a revoked session could stay readable.
+ */
+function nonBaseTablesOf(schema: Readonly<Record<string, unknown>>): ReadonlyMap<string, string> {
+	const problems = new Map<string, string>();
+	for (const [key, value] of Object.entries(schema)) {
+		const problem = is(value, PgTable)
+			? baseTableProblem(value)
+			: "is not a Drizzle PostgreSQL base table (a view, subquery or other value)";
+		if (problem !== undefined) problems.set(key, problem);
+	}
+	return problems;
 }
 
 /**
@@ -351,14 +374,19 @@ function mapModel<F extends string>(
 
 /**
  * Every relation name the schema declares: tables, their named indexes and keys, views, sequences,
- * and enum types (PostgreSQL gives each table a row type of its name, so an enum named like a
- * table the migrations create makes that CREATE TABLE fail).
+ * and enum types, marked `kind: "type"` (PostgreSQL gives each table a row type of its name, so an
+ * enum named like a table the migrations create makes that CREATE TABLE fail; an index of the
+ * enum's name does not collide).
  */
 function relationsOf(schema: Readonly<Record<string, unknown>>): readonly DrizzleRelation[] {
 	const relations: DrizzleRelation[] = [];
-	const add = (schemaName: string | undefined, name: string | undefined) => {
+	const add = (schemaName: string | undefined, name: string | undefined, kind?: "type") => {
 		if (typeof name === "string" && name.length > 0)
-			relations.push(Object.freeze({ schema: schemaName, name }));
+			relations.push(
+				Object.freeze(
+					kind === undefined ? { schema: schemaName, name } : { schema: schemaName, name, kind },
+				),
+			);
 	};
 	for (const value of Object.values(schema)) {
 		if (is(value, Table) && !is(value, PgTable))
@@ -380,7 +408,7 @@ function relationsOf(schema: Readonly<Record<string, unknown>>): readonly Drizzl
 		} else if (isPgSequence(value)) {
 			add(value.schema, value.seqName);
 		} else if (isPgEnum(value)) {
-			add(value.schema, value.enumName);
+			add(value.schema, value.enumName, "type");
 		}
 	}
 	return Object.freeze(relations);
@@ -493,6 +521,7 @@ export function createDrizzlePostgresAuthBinding(
 			user: user.mapping,
 			member: member.mapping,
 			relations,
+			nonBaseTables: nonBaseTablesOf(schema),
 		}),
 	);
 	return binding;

@@ -514,7 +514,7 @@ async function verifyTables(
 const NAME = String.raw`(?:"(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_$]*)`;
 /** Every relation a migration statement names when it creates one: tables and indexes. */
 const CREATES = new RegExp(
-	String.raw`\bCREATE\s+(?:UNIQUE\s+)?(?:TABLE|INDEX)\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(${NAME}(?:\s*\.\s*${NAME})?)`,
+	String.raw`\bCREATE\s+(?:UNIQUE\s+)?(TABLE|INDEX)\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(${NAME}(?:\s*\.\s*${NAME})?)`,
 	"gi",
 );
 
@@ -524,21 +524,28 @@ function unquote(part: string): string {
 
 /**
  * Internal: the relations (tables and indexes) the migration SQL creates by name, each with its
- * schema when qualified. Names PostgreSQL picks itself (`<table>_pkey`, ...) are left out: it picks
+ * kind and its schema when qualified. Names PostgreSQL picks itself (`<table>_pkey`, ...) are left out: it picks
  * one that is free.
  */
-export function migrationRelations(
-	steps: Iterable<{ readonly sql: string }>,
-): readonly { readonly schema: string | undefined; readonly name: string }[] {
-	const found = new Map<string, { readonly schema: string | undefined; readonly name: string }>();
+export function migrationRelations(steps: Iterable<{ readonly sql: string }>): readonly {
+	readonly schema: string | undefined;
+	readonly name: string;
+	readonly kind: "table" | "index";
+}[] {
+	const found = new Map<
+		string,
+		{ readonly schema: string | undefined; readonly name: string; readonly kind: "table" | "index" }
+	>();
 	for (const step of steps)
 		for (const match of step.sql.matchAll(CREATES)) {
-			const parts = (match[1] ?? "").split(new RegExp(String.raw`\s*\.\s*(?=${NAME}$)`));
+			const kind: "table" | "index" =
+				(match[1] ?? "").toUpperCase() === "TABLE" ? "table" : "index";
+			const parts = (match[2] ?? "").split(new RegExp(String.raw`\s*\.\s*(?=${NAME}$)`));
 			const relation =
 				parts.length === 2
-					? { schema: unquote(parts[0] ?? ""), name: unquote(parts[1] ?? "") }
-					: { schema: undefined, name: unquote(parts[0] ?? "") };
-			found.set(`${relation.schema ?? ""}.${relation.name}`, relation);
+					? { schema: unquote(parts[0] ?? ""), name: unquote(parts[1] ?? ""), kind }
+					: { schema: undefined, name: unquote(parts[0] ?? ""), kind };
+			found.set(`${kind}:${relation.schema ?? ""}.${relation.name}`, relation);
 		}
 	return [...found.values()];
 }
@@ -546,7 +553,8 @@ export function migrationRelations(
 /**
  * Every relation the kit's migrations create must not be named like a relation of the Drizzle
  * schema (Better Auth's or the application's: a table, its named indexes and keys, a view, a
- * sequence) in the namespace it resolves to: refused before any I/O. An unqualified name on either
+ * sequence; an enum type only when the migrations create a table of its name) in the namespace it
+ * resolves to: refused before any I/O. An unqualified name on either
  * side may resolve to any schema on the `search_path`, so it collides with that name in any schema.
  */
 export function assertNoRelationCollision(
@@ -556,6 +564,8 @@ export function assertNoRelationCollision(
 	for (const created of migrationRelations(steps))
 		for (const declared of internals.relations) {
 			if (declared.name !== created.name) continue;
+			// An enum type collides with a table's row type, never with an index.
+			if (declared.kind === "type" && created.kind !== "table") continue;
 			if (
 				created.schema !== undefined &&
 				declared.schema !== undefined &&

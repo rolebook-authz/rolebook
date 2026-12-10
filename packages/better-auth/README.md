@@ -320,11 +320,16 @@ nothing on failure:
   role may read them and take the fences' row locks and member removal's table lock, and `db`
   resolves the same tables.
 - **Names** (`MODEL_NAME_COLLISION`): no table or index the Rolebook migrations create is named like a
-  table, named index or key, view, sequence or enum type of the Drizzle schema.
+  table, named index or key, view or sequence of the Drizzle schema, and no table like an enum type
+  there (an enum named like a Rolebook index is legal in PostgreSQL and accepted).
 
 At init, `rolebook(kit)` requires Better Auth's `database` to be `binding.database` itself (an adapter
 you built or a wrapper is `ADAPTER_UNSUPPORTED`, anything else `DATABASE_MISMATCH`) and Better Auth's
-model and field names to match the binding's (`IDENTITY_SCHEMA_MISMATCH`). Each Better Auth instance
+model and field names to match the binding's (`IDENTITY_SCHEMA_MISMATCH`). Every model Better Auth
+addresses through the binding (session, account, verification, organization, invitation, plugins'
+models) must be a base `pgTable()` in the binding's `schema` under Better Auth's resolved model name:
+an alias, view or subquery there is `IDENTITY_SCHEMA_MISMATCH` (Better Auth's adapter would select
+through one relation and delete through another, so a deleted session could stay readable). Each Better Auth instance
 that calls `binding.database` gets its own official adapter. A forged or copied binding, a SQLite or
 MySQL Drizzle database, a `withReplicas()` handle, a transaction handle, any driver other than
 `drizzle-orm/node-postgres`, a node-postgres database over a single `pg.Client` (Drizzle would run
@@ -660,7 +665,7 @@ the minimum of the supported range, 1.7.14, is not run separately. The PostgreSQ
   - refusals before any I/O: SQLite, MySQL and replica-routing Drizzle databases, a driver without
     interactive transactions or other than node-postgres, node-postgres over a single `pg.Client`,
     a query cache, a forged or copied binding, a missing schema or column, an aliased or wrapped user
-    or member table, a view or subquery in their place, a `customType` with value mappers, a `drizzle()` schema holding another member table, options that change between reads,
+    or member table, a view or subquery in their place, an enum named like a Rolebook index (accepted), a `customType` with value mappers, a `drizzle()` schema holding another member table, options that change between reads,
     teams, an executor, `betterAuthTables`, a binding given to the Kysely factories, and relations the
     migrations create (including `rolebook_access_delivery_origin`, an index and an enum type) named in the Drizzle
     schema; the schema snapshot; Drizzle casing (`snake_case` and `camelCase`); the identity

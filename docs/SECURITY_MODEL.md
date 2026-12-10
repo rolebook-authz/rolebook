@@ -495,12 +495,18 @@ column casing, and without `customType` value mappers on the columns Rolebook re
 tables with accepted base column types and an `id` unique on its own, that
 `db` resolves the same relations, and that the pool role can read them and take the fence's row
 locks and member removal's table lock (`IDENTITY_SCHEMA_MISMATCH`). No relation the Rolebook
-migrations create by name may share a name with a relation the Drizzle schema declares
-(`MODEL_NAME_COLLISION`); relations outside the Drizzle schema are not inspected at construction.
+migrations create by name may share a name with a relation the Drizzle schema declares, and no
+table they create may share a name with an enum type there (`MODEL_NAME_COLLISION`); relations
+outside the Drizzle schema are not inspected at construction.
 The binding snapshots the schema's entries once for both Rolebook and Better Auth's adapter, and
-gives each Better Auth instance its own adapter; the schema given to `drizzle()` must hold the same
-user and member tables under Better Auth's keys, since `experimental.joins` reads through
-`db.query`. It refuses a Drizzle database with a query cache, which could answer Better Auth's
+gives each Better Auth instance its own adapter. Better Auth's native joins
+(`advanced.database.joins`), which read through the schema given to `drizzle()` (`db.query`), are
+refused at `rolebook(kit)` init, so Better Auth reads and deletes sessions through the binding's
+schema only; the binding also refuses a `drizzle()` schema holding another user or member table
+under Better Auth's keys. At init every model Better Auth addresses through the binding (session,
+account, organization, invitation, plugins' models) must be a base `pgTable()` under Better Auth's
+resolved model name: an alias, view or subquery would let Better Auth select through one relation and
+delete through another, so a deleted session could stay readable (`IDENTITY_SCHEMA_MISMATCH`). It refuses a Drizzle database with a query cache, which could answer Better Auth's
 session reads after a revocation, a transaction handle, any driver other than node-postgres, and a
 node-postgres database over a single `pg.Client`, on which Drizzle runs every transaction on the one
 connection so that a concurrent request's write could be rolled back with another's transaction. `rolebook(kit)` accepts only the binding's own adapter object and

@@ -48,6 +48,11 @@ export interface DrizzleModelMapping {
 export interface DrizzleRelation {
 	readonly schema: string | undefined;
 	readonly name: string;
+	/**
+	 * `"type"` for an enum type: it shares its namespace with the row types of tables, not with
+	 * indexes, so only a table of its name collides with it. Absent for a relation.
+	 */
+	readonly kind?: "type";
 }
 
 export interface DrizzleBindingInternals {
@@ -60,6 +65,11 @@ export interface DrizzleBindingInternals {
 	readonly member: DrizzleModelMapping;
 	/** Every relation name the Drizzle schema declares, for the collision check. */
 	readonly relations: readonly DrizzleRelation[];
+	/**
+	 * Every key of the binding's schema whose entry is not a plain base `pgTable()`, with why.
+	 * `rolebook(kit)` refuses each one Better Auth addresses as a model.
+	 */
+	readonly nonBaseTables: ReadonlyMap<string, string>;
 }
 
 const REGISTRY = new WeakMap<object, DrizzleBindingInternals>();
