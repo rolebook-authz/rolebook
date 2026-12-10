@@ -118,4 +118,49 @@ describe("the ORM factories refuse delegated before anything else", () => {
 			mock.module(ENTRY, () => original);
 		}
 	});
+	test("an own non-enumerable, accessor or inherited delegated is refused for the ORM reason, without invoking a getter", async () => {
+		let invoked = 0;
+		const base = () => ({
+			storage: { pool: { connect: async () => undefined }, authBinding: {} },
+			definition: { policy, resources },
+			descriptors: { project: postgresDescriptor("app", "unit") },
+			invitationTokens: createHmacInvitationTokens(INVITATION_KEY),
+			listingCursorKey: LISTING_KEY,
+		});
+		const shapes: Record<string, () => object> = {
+			"own non-enumerable": () =>
+				Object.defineProperty(base(), "delegated", { value: DELEGATED, enumerable: false }),
+			"own accessor": () =>
+				Object.defineProperty(base(), "delegated", {
+					get() {
+						invoked += 1;
+						return DELEGATED;
+					},
+					enumerable: true,
+				}),
+			"own accessor answering undefined": () =>
+				Object.defineProperty(base(), "delegated", {
+					get() {
+						invoked += 1;
+						return undefined;
+					},
+					enumerable: true,
+				}),
+			inherited: () => Object.assign(Object.create({ delegated: DELEGATED }), base()),
+		};
+		for (const [factory, orm] of [
+			[createDrizzleBetterAuthSharing, "Drizzle"],
+			[createPrismaBetterAuthSharing, "Prisma"],
+		] as const) {
+			for (const [shape, make] of Object.entries(shapes)) {
+				const error = await refusal(factory(make() as never));
+				expect(`${shape}: ${error.code}`).toBe(`${shape}: INVALID_OPTIONS`);
+				expect(error.message).toContain(`not with a ${orm} auth binding`);
+			}
+			// An own `delegated: undefined` is no delegation: the next refusal is the binding's.
+			const absent = await refusal(factory({ ...base(), delegated: undefined } as never));
+			expect(absent.code).toBe("ADAPTER_UNSUPPORTED");
+		}
+		expect(invoked).toBe(0);
+	});
 });

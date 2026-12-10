@@ -21,6 +21,19 @@ export async function createOrmBetterAuthSharing<
 >(options: unknown, labels: OrmLabels): Promise<PostgresBetterAuthSharingKit<TResources>> {
 	if (typeof options !== "object" || options === null)
 		refuse("INVALID_OPTIONS", "options are required");
+	// Delegated operations cannot run on an ORM binding whatever else is installed, so this refusal
+	// comes first: before the options are spread (a spread drops an inherited or non-enumerable
+	// `delegated` and invokes a getter), before storage or the binding is examined, before Prisma's
+	// admission loads its driver, before an executor is built and before the Sharing version is
+	// probed, so a caller is never told to upgrade a package for an operation that would still be
+	// refused afterwards. Read from the caller's own object without invoking a getter: an own
+	// accessor, an own data value other than `undefined`, or an inherited one is refused.
+	const own = Object.getOwnPropertyDescriptor(options, "delegated");
+	if (own !== undefined ? !("value" in own) || own.value !== undefined : "delegated" in options)
+		refuse(
+			"INVALID_OPTIONS",
+			`delegated operations are PostgreSQL-only for now, on Better Auth's built-in Kysely database: build the kit with createBetterAuthSharing(), not with a ${labels.orm} auth binding`,
+		);
 	// One read of every option: what is validated is what the kit is built from.
 	const given = { ...options };
 	const storage = (given as { readonly storage?: unknown }).storage;
@@ -35,15 +48,6 @@ export async function createOrmBetterAuthSharing<
 		readonly dialect?: unknown;
 	};
 	const policyStore = capturePolicyStore(storage);
-	// Delegated operations cannot run on an ORM binding whatever else is installed, so this refusal
-	// comes first: before the binding is examined, before Prisma's admission loads its driver,
-	// before an executor is built and before the Sharing version is probed, so a caller is never
-	// told to upgrade a package for an operation that would still be refused afterwards.
-	if ((given as { readonly delegated?: unknown }).delegated !== undefined)
-		refuse(
-			"INVALID_OPTIONS",
-			`delegated operations are PostgreSQL-only for now, on Better Auth's built-in Kysely database: build the kit with createBetterAuthSharing(), not with a ${labels.orm} auth binding`,
-		);
 	const found = ormBindingInternals(authBinding);
 	if (found === undefined || found.labels.kind !== labels.kind) {
 		const other = found?.labels;
