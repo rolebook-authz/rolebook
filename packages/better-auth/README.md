@@ -622,16 +622,20 @@ for refusals before allowing a rejoin. If the user already rejoined, surviving g
 again and a retry reports `MEMBER_ACTIVE`. Review and revoke unwanted grants individually.
 See [member removal](https://rolebook.dev/docs/better-auth#member-removal).
 
-The hook is matched by those two paths, so with the default `memberRemoval: "revoke"` the plugin's
-`init` merges the endpoints of the plugin list visible at initialization the way Better Auth does (in
-plugin order, a later plugin replacing an endpoint with the same key) and checks that the merged
-endpoints serve a `POST` at both paths. If either is missing (a Better Auth release that renamed it, a
-later plugin that replaced it with another path, or a replacement that left only a `GET` there),
-startup is refused with
-`RolebookConfigurationError` code `BETTER_AUTH_INCOMPATIBLE`, naming the path, instead of the
-cleanup silently never running. The check does not cover a plugin that rewrites Better Auth's
-options during its own initialization, nor a path disabled at the HTTP layer with `disabledPaths`.
-With `memberRemoval: "retain"` nothing is checked.
+The hook is matched by the endpoint's path and runs after an HTTP request and an `auth.api` call
+alike, so with the default `memberRemoval: "revoke"` the plugin's `init` merges the endpoints of the
+plugin list visible at initialization the way Better Auth does (in plugin order, a later plugin
+replacing an endpoint with the same key) and checks, as Better Auth's router builds its routes, that
+a `POST` at each path is routed to an endpoint with exactly that path. If either is not (a Better
+Auth release that renamed it, a later plugin that replaced it with another path, or a replacement
+that left only a `GET` there, is `SERVER_ONLY`, has the method `"*"` or sets its method outside
+`options`), startup is refused with `RolebookConfigurationError` code `BETTER_AUTH_INCOMPATIBLE`,
+naming the path, instead of the cleanup silently never running. Methods compare without case, as in
+the router. `disabledPaths` is not read: a removal path listed there answers 404 over HTTP and is
+reachable only through `auth.api`, whose calls run the cleanup, so startup is not refused. The check
+does not cover a plugin that rewrites Better Auth's options during its own initialization, or a
+member removed by another endpoint or outside Better Auth. With `memberRemoval: "retain"` nothing is
+checked.
 
 ### Delegated operations
 

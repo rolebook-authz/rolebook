@@ -16,9 +16,11 @@ import {
 	removeMemberAccess,
 	rolebook,
 } from "../src/index.js";
+import { missingMemberRemovalPaths } from "../src/member-removal.js";
 import {
 	Agent,
 	BASE,
+	type BetterAuthOptionsOverride,
 	cleanupAll,
 	createAuth,
 	createOrganization,
@@ -56,8 +58,8 @@ const PROJECT = { type: "project", id: "p1" } as const;
 afterAll(cleanupAll);
 
 /** Alice owns p1 in Acme; Bob is a plain Acme member. */
-async function world() {
-	const setup = await sqliteSetup();
+async function world(auth: BetterAuthOptionsOverride = {}) {
+	const setup = await sqliteSetup({}, auth);
 	await migrateSqlite(setup);
 	const alice = new Agent(setup.auth.handler);
 	const bob = new Agent(setup.auth.handler);
@@ -305,6 +307,116 @@ describe("construction and init refusals", () => {
 			plugins: [organization(), both, rolebook(kit)],
 		}).$context;
 		expect(pluginIds(context)).toContain("rolebook");
+	});
+
+	test("the guard decides a POST at a removal path as Better Auth's router does", async () => {
+		const { own, kit } = await ownKit();
+		const { keyOf } = organizationEndpoints();
+		const replaced = async () => ({ replaced: true });
+		const variants: Record<string, { readonly endpoint: unknown; readonly routed: boolean }> = {
+			// Routed for POST by better-call's createRouter(): rou3 upper-cases each method, and an
+			// undefined method matches every method.
+			"lowercase post": {
+				endpoint: createAuthEndpoint(REMOVE_MEMBER, { method: "post" } as never, replaced),
+				routed: true,
+			},
+			"a list naming post": {
+				endpoint: createAuthEndpoint(REMOVE_MEMBER, { method: ["GET", "post"] } as never, replaced),
+				routed: true,
+			},
+			"options without a method": {
+				endpoint: createAuthEndpoint(REMOVE_MEMBER, {} as never, replaced),
+				routed: true,
+			},
+			// Not routed: "*" is a literal method no request has, SERVER_ONLY is answered only through
+			// auth.api, and a method outside options is never read (toAuthEndpoints copies options).
+			"method *": {
+				endpoint: createAuthEndpoint(REMOVE_MEMBER, { method: "*" } as never, replaced),
+				routed: false,
+			},
+			SERVER_ONLY: {
+				endpoint: createAuthEndpoint(
+					REMOVE_MEMBER,
+					{ method: "POST", metadata: { SERVER_ONLY: true } } as never,
+					replaced,
+				),
+				routed: false,
+			},
+			"a top-level method only": {
+				endpoint: Object.assign(async () => ({ replaced: true }), {
+					path: REMOVE_MEMBER,
+					method: "POST",
+				}),
+				routed: false,
+			},
+		};
+		for (const [name, { endpoint, routed }] of Object.entries(variants)) {
+			const override = {
+				id: "remove-member-variant",
+				endpoints: { [keyOf(REMOVE_MEMBER)]: endpoint },
+			};
+			// What Better Auth's own router answers for a POST at the path, without Rolebook.
+			const plain = createAuth(kit, own, { plugins: [organization(), override] });
+			await (await plain.$context).runMigrations();
+			const response = await plain.handler(
+				new Request(`${BASE}${REMOVE_MEMBER}`, {
+					method: "POST",
+					headers: { "content-type": "application/json", origin: ORIGIN },
+					body: "{}",
+				}),
+			);
+			expect({ name, routed: response.status !== 404 }).toEqual({ name, routed });
+			expect({ name, missing: missingMemberRemovalPaths([organization(), override]) }).toEqual({
+				name,
+				missing: routed ? [] : [REMOVE_MEMBER],
+			});
+			const started = createAuth(kit, own, {
+				plugins: [organization(), override, rolebook(kit)],
+			}).$context;
+			if (routed) expect(pluginIds(await started)).toContain("rolebook");
+			else
+				expect({
+					name,
+					code: ((await rejection(started)) as RolebookConfigurationError).code,
+				}).toEqual({ name, code: "BETTER_AUTH_INCOMPATIBLE" });
+		}
+	});
+
+	test("a removal path in disabledPaths starts: HTTP answers 404, and an auth.api removal still runs the cleanup", async () => {
+		const w = await world({ disabledPaths: [REMOVE_MEMBER] });
+		const bob = { type: "user", id: w.bobUser.id };
+		await w.alice.sharing("sharing.execute", {
+			command: {
+				kind: "grantRole",
+				resource: PROJECT,
+				subject: bob,
+				role: "viewer",
+				idempotencyKey: "grant-before-api-removal",
+			},
+		});
+		expect(
+			(await w.bob.sharing("sharing.authorize", { resource: PROJECT, action: "read" })).body,
+		).toMatchObject({ allowed: true });
+		const overHttp = await w.alice.request("/organization/remove-member", {
+			body: { memberIdOrEmail: "bob@example.test", organizationId: w.acme.id },
+		});
+		expect(overHttp.status).toBe(404);
+		expect(
+			(await w.bob.sharing("sharing.authorize", { resource: PROJECT, action: "read" })).body,
+		).toMatchObject({ allowed: true });
+		// The endpoint is still callable through auth.api, and Better Auth runs its after-hooks there.
+		await (
+			w.auth.api as unknown as {
+				removeMember(input: { body: unknown; headers: Headers }): Promise<unknown>;
+			}
+		).removeMember({
+			body: { memberIdOrEmail: "bob@example.test", organizationId: w.acme.id },
+			headers: new Headers({ cookie: w.alice.cookieHeader() }),
+		});
+		const described = await w.alice.sharing("sharing.describeAccess", { resource: PROJECT });
+		expect(JSON.stringify(described.body)).not.toContain(w.bobUser.id);
+		const audit = await w.alice.sharing("sharing.auditHistory", { resource: PROJECT, limit: 10 });
+		expect(JSON.stringify(audit.body)).toContain("member.revoked");
 	});
 
 	test("an endpoint whose key changes but whose path stays is still served, so init accepts it", async () => {

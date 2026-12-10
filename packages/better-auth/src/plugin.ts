@@ -664,8 +664,8 @@ export function rolebook<TKit extends AnyBetterAuthSharingKit>(
 				// Every plugin, in order: a later plugin can replace an organization endpoint by key. This is
 				// the plugin list visible at initialization (1.7.14 to 1.7.29 pass the same plugin objects,
 				// in order, that they route); Better Auth routes the options it was created with, which a
-				// plugin rewriting options during init could make differ, and `disabledPaths` is applied
-				// at the HTTP layer. Neither is visible here.
+				// plugin rewriting options during init could make differ. `disabledPaths` is not read: a
+				// disabled removal path is reachable only through auth.api, whose calls run this hook too.
 				const missing = missingMemberRemovalPaths(ctx.options.plugins ?? []);
 				if (missing.length > 0)
 					throw new RolebookConfigurationError(

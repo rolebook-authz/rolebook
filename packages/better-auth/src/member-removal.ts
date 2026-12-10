@@ -255,8 +255,8 @@ export async function removeMemberAccess(
 
 /**
  * The Better Auth paths after which a member row no longer exists, each served as a `POST`. The
- * plugin's `init` checks that Better Auth serves a `POST` endpoint at both, so an upstream rename
- * refuses startup instead of silently disabling the cleanup.
+ * plugin's `init` checks that Better Auth routes a `POST` at both to an endpoint with exactly that
+ * path, so an upstream rename refuses startup instead of silently disabling the cleanup.
  */
 export const MEMBER_REMOVAL_PATHS: ReadonlySet<string> = new Set([
 	"/organization/remove-member",
@@ -269,15 +269,31 @@ export const MEMBER_REMOVAL_PATHS: ReadonlySet<string> = new Set([
  */
 const CORE_KEYS_AFTER_PLUGINS: readonly string[] = ["ok", "error"];
 
-/** Whether a Better Auth endpoint is routed for `POST`: its `options.method` (else `method`). */
-function acceptsPost(endpoint: unknown): boolean {
-	const declared = endpoint as
-		| { readonly options?: { readonly method?: unknown }; readonly method?: unknown }
-		| null
-		| undefined;
-	const method = declared?.options?.method ?? declared?.method;
-	const names = Array.isArray(method) ? method : [method];
-	return names.some((name) => name === "POST" || name === "*");
+/**
+ * Whether Better Auth's router adds a route that a `POST` request matches for this endpoint, decided
+ * as better-call's `createRouter()` (1.4.4 to 1.4.6, the releases Better Auth 1.7.14 to 1.7.30 pin)
+ * and rou3 0.9 do: an endpoint without `options` is not routed, and neither is one whose
+ * `options.metadata.SERVER_ONLY` is set; each of `options.method` (a string or a list) is added
+ * upper-cased, so `"post"` routes `POST`, while `"*"` is a literal method no request has; an
+ * undefined method or `""` matches every method. A top-level `method` is not read: Better Auth's
+ * `toAuthEndpoints()` copies only `path` and `options` to the routed endpoint.
+ */
+function routedForPost(endpoint: unknown): boolean {
+	const options = (endpoint as { readonly options?: unknown } | null | undefined)?.options;
+	if (!options || typeof options !== "object") return false;
+	const routed = options as {
+		readonly method?: unknown;
+		readonly metadata?: { readonly SERVER_ONLY?: unknown };
+	};
+	if (routed.metadata?.SERVER_ONLY) return false;
+	const methods: readonly unknown[] = Array.isArray(routed.method)
+		? routed.method
+		: [routed.method];
+	return methods.some(
+		(method) =>
+			method === undefined ||
+			(typeof method === "string" && (method === "" || method.toUpperCase() === "POST")),
+	);
 }
 
 /**
@@ -285,11 +301,17 @@ function acceptsPost(endpoint: unknown): boolean {
  * effective endpoint map is built the way Better Auth's `getEndpoints()` builds it: every plugin's
  * `endpoints` object spread in plugin order, so a later plugin's endpoint replaces an earlier one
  * under the same key, then the core keys spread after them. A path is served when an endpoint left
- * in that map carries it as its string `path` and accepts `POST` (its `options.method` is `"POST"`,
- * `"*"` or a list naming either). An endpoint that moved the removal `POST` elsewhere and left, say,
- * a `GET` at the old path does not count: the member is removed by the `POST`, so the cleanup would
- * never run after it. Better Auth's core endpoints spread before the plugins never serve an
- * `/organization/*` path, so they cannot satisfy the check.
+ * in that map has exactly that string `path` and its route matches a `POST` request (see
+ * `routedForPost`). The member-removal cleanup is an after-hook that matches the endpoint's own
+ * `path`, so these do not count: an endpoint that moved the removal `POST` elsewhere and left, say, a
+ * `GET` at the old path; an endpoint that answers only `auth.api` (`SERVER_ONLY`) or no request at
+ * all (`"*"`, or a `method` outside `options`); and a parameter or wildcard route that would match
+ * the path, since the hook sees its pattern, not the path. Better Auth's core endpoints spread
+ * before the plugins never serve an `/organization/*` path, so they cannot satisfy the check.
+ *
+ * The application's `disabledPaths` is not read: a removal path listed there answers 404 over HTTP,
+ * but the endpoint stays callable through `auth.api`, and Better Auth runs the same after-hooks for
+ * those calls, so the cleanup still runs after every removal at that path.
  */
 export function missingMemberRemovalPaths(
 	plugins: readonly { readonly endpoints?: unknown }[],
@@ -305,7 +327,7 @@ export function missingMemberRemovalPaths(
 	for (const [key, endpoint] of effective) {
 		if (CORE_KEYS_AFTER_PLUGINS.includes(key)) continue;
 		const path = (endpoint as { readonly path?: unknown } | null | undefined)?.path;
-		if (typeof path === "string" && acceptsPost(endpoint)) served.add(path);
+		if (typeof path === "string" && routedForPost(endpoint)) served.add(path);
 	}
 	return [...MEMBER_REMOVAL_PATHS].filter((path) => !served.has(path));
 }
