@@ -204,8 +204,9 @@ const isName = (token: SqlToken | undefined, name: string) =>
  * Check one statement list's tokens, and recursively the dollar-quoted bodies in it (a `DO` block's
  * or a function's code): every identifier that names a policy-store table must be qualified by
  * exactly `schema` (`<schema>.<table>`, nothing before the schema), also where it qualifies a
- * column (`<schema>.<table>.<column>`; a bare `<table>.<column>`, as in `COMMENT ON COLUMN`, is
- * refused). Only `schema` itself, followed by a dot, is taken as a qualifier rather than a
+ * column (`<schema>.<table>.<column>`). In a column name (`COMMENT ON COLUMN`, `SECURITY LABEL ...
+ * ON COLUMN`, PL/pgSQL `%TYPE`) a two-part name is `<table>.<column>`, so one naming a policy-store
+ * table or spelt like `schema` is refused, as is a longer name naming either. Only `schema` itself, followed by a dot, is taken as a qualifier rather than a
  * mention (so a schema named like a policy-store table qualifies its names). Returns the tables a `CREATE [UNLOGGED] TABLE [IF NOT EXISTS] <schema>.<table>` creates
  * at the head of a top-level statement (first, or after a `;`); a CREATE inside a body, a literal or
  * another statement (`EXPLAIN CREATE TABLE ... AS`) does not count.
@@ -218,7 +219,48 @@ function checkPolicyTokens(
 ): { readonly created: Set<string>; readonly unqualified: boolean } {
 	const created = new Set<string>();
 	let unqualified = false;
+	// Column names: `COMMENT ON COLUMN` and `SECURITY LABEL ... ON COLUMN` take `[schema.]table.column`,
+	// and a PL/pgSQL `name%TYPE` reads `[schema.]table.column` too. There a two-part name is
+	// `table.column`, an unqualified table, even when its first part is spelt like `schema`; so such a
+	// name is checked as a whole here, and its tokens are not read again below.
+	const columnName = new Set<number>();
+	const checkColumnName = (parts: readonly number[]) => {
+		for (const part of parts) columnName.add(part);
+		const names = parts.map((part) => (tokens[part] as { value: string }).value);
+		const involved = names.some((name) => tables.has(name) || name === schema);
+		if (names.length === 3) {
+			if (tables.has(names[1] as string) && names[0] !== schema) unqualified = true;
+		} else if (names.length !== 1 && involved) unqualified = true;
+	};
+	/** The token indices of the dotted name from `start` on (identifiers joined by dots). */
+	const nameFrom = (start: number): number[] => {
+		const parts: number[] = [];
+		let cursor = start;
+		while (tokens[cursor]?.kind === "identifier") {
+			parts.push(cursor);
+			if (!isDot(tokens[cursor + 1])) break;
+			cursor += 2;
+		}
+		return parts;
+	};
 	tokens.forEach((token, index) => {
+		if (isWord(token, "on") && isWord(tokens[index + 1], "column")) {
+			const parts = nameFrom(index + 2);
+			if (parts.length > 0) checkColumnName(parts);
+		}
+		if (
+			token.kind === "punct" &&
+			token.value === "%" &&
+			isWord(tokens[index + 1], "type") &&
+			tokens[index - 1]?.kind === "identifier"
+		) {
+			let start = index - 1;
+			while (isDot(tokens[start - 1]) && tokens[start - 2]?.kind === "identifier") start -= 2;
+			checkColumnName(nameFrom(start));
+		}
+	});
+	tokens.forEach((token, index) => {
+		if (columnName.has(index)) return;
 		if (token.kind === "body") {
 			const inner = checkPolicyTokens(tokenizeSql(token.text), schema, tables, false);
 			if (inner.unqualified) unqualified = true;

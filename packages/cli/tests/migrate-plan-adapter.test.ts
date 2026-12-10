@@ -334,6 +334,57 @@ test("a policy-store table qualifying a column must itself be qualified: COMMENT
 	rmSync(cwd, { recursive: true });
 });
 
+test("a column name is table.column or schema.table.column: a two-part name is an unqualified table, even spelt like the schema", async () => {
+	// The schema is named like one of the family's tables, so `policy_policy_audit.id` could be
+	// misread as that schema qualifying `id`: in a column name it is the unqualified table.
+	const cwd = project({
+		dialect: "postgres",
+		expectedSchema: "policy_policy_audit",
+		resources: [resource],
+		policyStoreTablePrefix: "policy",
+	});
+	const appending = (tail: string) =>
+		planWith(cwd, (options) =>
+			original.createPolicyStoreMigrations(options).map((step, index) => ({
+				name: step.name,
+				sql: index === 0 ? `${step.sql}\n${tail}` : step.sql,
+			})),
+		);
+	for (const tail of [
+		"COMMENT ON COLUMN policy_policy_audit.id IS 'x';",
+		// The schema and a table as table.column: no schema at all.
+		"COMMENT ON COLUMN policy_policy_audit.policy_policy_header IS 'x';",
+		"SECURITY LABEL FOR selinux ON COLUMN policy_policy_audit.id IS 'x';",
+		"COMMENT ON COLUMN db.policy_policy_audit.policy_policy_header.id IS 'x';",
+		"DO $$ DECLARE v policy_policy_audit.id%TYPE; BEGIN NULL; END $$;",
+		"DO $$ DECLARE v public.policy_policy_header.id%TYPE; BEGIN NULL; END $$;",
+	]) {
+		const refused = await appending(tail);
+		expect({ tail, code: refused.code, stdout: refused.stdout }).toEqual({
+			tail,
+			code: 2,
+			stdout: "",
+		});
+		expect(refused.stderr).toContain("does not qualify the policy store by expectedSchema");
+	}
+	for (const tail of [
+		"COMMENT ON COLUMN policy_policy_audit.policy_policy_audit.id IS 'x';",
+		"COMMENT ON COLUMN policy_policy_audit.policy_policy_header.policy_policy_audit IS 'x';",
+		"DO $$ DECLARE v policy_policy_audit.policy_policy_header.id%TYPE; w integer; BEGIN NULL; END $$;",
+		// Names that touch neither the schema nor the family.
+		"COMMENT ON COLUMN app.notes.id IS 'x';",
+		"DO $$ DECLARE v notes.id%TYPE; BEGIN NULL; END $$;",
+	]) {
+		const accepted = await appending(tail);
+		expect({ tail, code: accepted.code, stderr: accepted.stderr }).toEqual({
+			tail,
+			code: 0,
+			stderr: "",
+		});
+	}
+	rmSync(cwd, { recursive: true });
+});
+
 test("a carriage return ends a line comment, as a line feed does", async () => {
 	const cwd = project({
 		dialect: "postgres",

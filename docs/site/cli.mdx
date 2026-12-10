@@ -636,7 +636,11 @@ qualified by exactly `expectedSchema` (one inside a literal or a body, or after 
 statements and in their bodies, must be qualified by `expectedSchema`, also where it qualifies a
 column (`COMMENT ON COLUMN <table>.<column>` is refused, `<schema>.<table>.<column>` accepted);
 `expectedSchema` followed by a dot is a qualifier, so a schema named like one of the tables is
-accepted. SQL the check cannot read (an unterminated comment, literal, name or body, or a
+accepted. A column name (in `COMMENT ON COLUMN`, `SECURITY LABEL ... ON COLUMN` and a PL/pgSQL
+`%TYPE`) is read as PostgreSQL reads it: two parts are `<table>.<column>`, so a two-part name that
+names one of the tables, or whose first part is spelt like `expectedSchema`, is refused (it names a
+table through the `search_path`), and so is a longer name than `<schema>.<table>.<column>` that
+names either. SQL the check cannot read (an unterminated comment, literal, name or body, or a
 `U&` Unicode escape) is refused the same way, with exit 2, nothing printed and "emitted policy-store
 SQL that rolebook migrate plan cannot check". The plan printed is exactly the one checked. String
 literals are not checked, so a name inside one (such as a `to_regclass('...')` argument) is the
