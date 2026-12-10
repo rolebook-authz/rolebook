@@ -1903,6 +1903,39 @@ describe.skipIf(!WITH_PG)("Prisma on PostgreSQL: startup proofs", () => {
 	);
 
 	test(
+		"a mapping proof that completes only after the deadline, within the grace: the checks refuse as late, after that work has ended",
+		async () => {
+			await withSchema(async (ctx) => {
+				const internals = internalsOf(ctx.binding());
+				let ended = false;
+				const late = {
+					...internals,
+					// The model queries succeed, but only after the startup budget has run out.
+					verifyModels: async () => {
+						await Bun.sleep(900);
+						ended = true;
+					},
+				};
+				useProofTimeout(500);
+				const started = Date.now();
+				try {
+					const error = await refusal(verifyIdentitySchema(ctx.pool, late));
+					expect(error.code).toBe("DATABASE_MISMATCH");
+					expect(error.message).toContain("did not finish within 500 ms");
+					expect(error.message).not.toContain("did not end");
+					expect(Date.now() - started).toBeLessThan(500 + 2_000);
+				} finally {
+					useProofTimeout(undefined);
+				}
+				expect(ended).toBe(true);
+				expect(ctx.pool.totalCount - ctx.pool.idleCount).toBe(0);
+				expect(await ctx.advisoryLocks()).toBe(0);
+			});
+		},
+		TIMEOUT,
+	);
+
+	test(
 		"a Prisma BEGIN the driver answers only after the deadline: the proof refuses, and once the driver answers Prisma rolls back and releases the connection, leaving no session idle in a transaction",
 		async () => {
 			await withSchema(async (ctx) => {
