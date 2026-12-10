@@ -20,8 +20,8 @@ owns admission only.
 | `@rolebook/better-auth/client` | `rolebookClient`, `createScopeController` | browser |
 | `@rolebook/better-auth/react` | `RolebookSharingProvider`, `useRolebookScope`, `useCan` | browser |
 
-Rolebook is not on npm yet, and the npm package named `rolebook` is an unrelated project, so do
-not install it. The application provides the peers: `better-auth >=1.7.14 <1.8`, `rolebook ^4` and
+Rolebook's packages are on npm under the `@rolebook` scope, and the npm package named `rolebook` is
+an unrelated project, so do not install it. The application provides the peers: `better-auth >=1.7.14 <1.8`, `rolebook ^4` and
 `@rolebook/sharing` (required by every entry except `/core`: the plugin, the SQL adapters and
 `@rolebook/server/core` must share one Sharing module instance, so it is a peer, marked optional only
 for the Sharing-free `/core` entry); for the server, the SQL adapter you use (`@rolebook/sharing-postgres` or

@@ -25,7 +25,7 @@ npx --no rolebook --help
 
 ## Set up a project: `init`
 
-Once `@rolebook/cli` is published, the first run in a project is `npx @rolebook/cli init`. Never
+The first run in a project is `npx @rolebook/cli init`, which downloads the scoped package. Never
 `npx rolebook`: the unscoped npm package `rolebook` is unrelated and has a `rolebook` command of its
 own. After `init` adds `@rolebook/cli` as a dev dependency, `npx --no rolebook <command>` runs that
 local copy.
