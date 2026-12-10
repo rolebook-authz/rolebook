@@ -1419,8 +1419,13 @@ interface PostgresStorage {
 and the rest, `rolebook_*` by default). The migration plan creates them in that schema, the
 readiness probe checks them there and `migrations.rollback()` drops them there, whatever the pool's
 `search_path`, which is where the store reads them. Without it they are unqualified and resolve
-through the pool's `search_path`. The per-resource sharing tables still resolve through the
-`search_path`.
+through the pool's `search_path`. The readiness probe checks all eight tables of the family,
+including `<tablePrefix>_policy_header` and `<tablePrefix>_policy_catalog`. The per-resource sharing
+tables still resolve through the `search_path`.
+
+The factory reads `storage.policyStore` and each of its fields once, as own data properties, and
+builds the store, the policy fence, the migrations, the rollback and the readiness probe from those
+values. A getter or an inherited property there is refused with `INVALID_OPTIONS`.
 
 ### `RolebookMigrationPlan`
 

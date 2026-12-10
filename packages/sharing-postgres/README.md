@@ -947,8 +947,9 @@ owned `rb_rf_*` schema, and drops only that schema. It does not connect as the b
 
 `createPolicyStoreMigrations()` and `createPolicyStoreRollbackMigrations()` add the policy-version,
 activation, active-pointer, tenant-role, tenant-role revision, and policy-audit tables.
-`policyStoreTables(tablePrefix)` names them. The default prefix is `rolebook`, which is independent
-of a resource's `sharingTablePrefix`. Apply them with `applyPostgresMigrations()` on every deploy,
+`policyStoreTables(tablePrefix)` names them; `policyStoreFamilyTables(tablePrefix)` lists those six
+plus the policy header and catalog, all eight tables the store needs. The default prefix is
+`rolebook`, which is independent of a resource's `sharingTablePrefix`. Apply them with `applyPostgresMigrations()` on every deploy,
 as with the sharing migrations. The sharing idempotency table gains a nullable `policy_version` column in the same
 upgrade pass, so a committed command can be replayed with the version it evaluated.
 

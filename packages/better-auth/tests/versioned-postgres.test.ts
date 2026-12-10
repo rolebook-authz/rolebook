@@ -605,17 +605,19 @@ WHERE n.nspname = $1 AND starts_with(p.proname::text, $2) ORDER BY 1`,
 					expect(await family(elsewhere)).toEqual([]);
 					expect(await kit.ready()).toBe(true);
 
-					// Readiness probes the configured schema: a missing table there is not ready, even
-					// with a same-named table on the search_path.
+					// Readiness probes the whole family in the configured schema: any one table missing
+					// there is not ready, even with a same-named table on the search_path.
 					await admin.query(`CREATE TABLE "${elsewhere}"."${pol}_policy_audit" (decoy text)`);
-					await admin.query(
-						`ALTER TABLE "${configured}"."${pol}_policy_audit" RENAME TO "${pol}_policy_audit_moved"`,
-					);
-					expect(await kit.ready()).toBe(false);
-					await admin.query(
-						`ALTER TABLE "${configured}"."${pol}_policy_audit_moved" RENAME TO "${pol}_policy_audit"`,
-					);
-					expect(await kit.ready()).toBe(true);
+					for (const table of ["policy_audit", "policy_header", "policy_catalog"]) {
+						await admin.query(
+							`ALTER TABLE "${configured}"."${pol}_${table}" RENAME TO "${pol}_${table}_moved"`,
+						);
+						expect({ table, ready: await kit.ready() }).toEqual({ table, ready: false });
+						await admin.query(
+							`ALTER TABLE "${configured}"."${pol}_${table}_moved" RENAME TO "${pol}_${table}"`,
+						);
+						expect(await kit.ready()).toBe(true);
+					}
 
 					// Rollback, run on the search_path connection, drops the configured family and leaves
 					// the same-named table on the search_path alone.

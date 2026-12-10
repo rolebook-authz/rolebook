@@ -186,6 +186,91 @@ describe("versioned kit before apply()", () => {
 		expect((closed as RolebookConfigurationError).code).toBe("KIT_CLOSED");
 	});
 
+	test("storage.policyStore is read once: an accessor is refused, and every use names one store", async () => {
+		const build = (policyStore: object, storage: Record<string, unknown> = {}) =>
+			createBetterAuthSharing({
+				storage: {
+					dialect: "postgres",
+					pool: {},
+					executor: fakeExecutor().executor as never,
+					policyStore: policyStore as never,
+					...storage,
+				},
+				definition: { policy, resources },
+				descriptors: { project: postgresDescriptor("app", "unit") },
+				invitationTokens: createHmacInvitationTokens(INVITATION_KEY),
+				listingCursorKey: LISTING_KEY,
+			});
+		// A getter that answers schema "first" once and "second" afterwards: the store and the fence
+		// could otherwise be built against different policy stores. It is refused without being read.
+		let reads = 0;
+		const changing = {
+			tablePrefix: "unit_pol",
+			get schema() {
+				reads += 1;
+				return reads === 1 ? "first" : "second";
+			},
+		};
+		for (const policyStore of [
+			changing,
+			{
+				schema: "first",
+				get tablePrefix() {
+					reads += 1;
+					return reads === 1 ? "unit_pol" : "other_pol";
+				},
+			},
+			Object.create({ schema: "first", tablePrefix: "unit_pol" }),
+		]) {
+			const error = await rejection(build(policyStore));
+			expect(error).toBeInstanceOf(RolebookConfigurationError);
+			expect((error as RolebookConfigurationError).code).toBe("INVALID_OPTIONS");
+			expect((error as Error).message).toMatch(/storage\.policyStore\.(schema|tablePrefix)/);
+		}
+		const storage = {
+			get policyStore() {
+				reads += 1;
+				return { tablePrefix: "unit_pol", schema: "first" };
+			},
+		};
+		const outer = await rejection(
+			createBetterAuthSharing({
+				storage: Object.defineProperties(
+					{ dialect: "postgres", pool: {}, executor: fakeExecutor().executor },
+					Object.getOwnPropertyDescriptors(storage),
+				) as never,
+				definition: { policy, resources },
+				descriptors: { project: postgresDescriptor("app", "unit") },
+				invitationTokens: createHmacInvitationTokens(INVITATION_KEY),
+				listingCursorKey: LISTING_KEY,
+			}),
+		);
+		expect((outer as RolebookConfigurationError).code).toBe("INVALID_OPTIONS");
+		expect(reads).toBe(0);
+		// A proxy that describes a different schema on every inspection is inspected once: the
+		// migration and rollback plans name only the first answer.
+		let inspections = 0;
+		const proxy = new Proxy(
+			{ tablePrefix: "unit_pol", schema: "first" },
+			{
+				getOwnPropertyDescriptor(target, key) {
+					const descriptor = Reflect.getOwnPropertyDescriptor(target, key);
+					if (key !== "schema" || descriptor === undefined) return descriptor;
+					inspections += 1;
+					return { ...descriptor, value: inspections === 1 ? "first" : "second" };
+				},
+			},
+		);
+		const kit = await build(proxy);
+		expect(inspections).toBe(1);
+		const sql = [
+			kit.migrations.compile(),
+			...kit.migrations.rollback({ dropAudit: true }).map((step) => step.sql),
+		].join("\n");
+		expect(sql).toContain('"first"."unit_pol_policy_version"');
+		expect(sql).not.toContain('"second"');
+	});
+
 	test("a static kit is unchanged, and a forged kit is still refused", async () => {
 		const fake = fakeExecutor();
 		const kit = await createBetterAuthSharing({

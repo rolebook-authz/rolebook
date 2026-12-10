@@ -464,6 +464,63 @@ function captureListingKey(
 	return invalid("listingCursorKey is required: a key or a non-empty ordered list of keys");
 }
 
+/**
+ * An own data property, read without invoking a getter. Absent is `undefined`; an accessor or an
+ * inherited property is refused, since its value could change between two reads.
+ */
+function ownData(target: object, key: string, where: string): unknown {
+	const descriptor = Object.getOwnPropertyDescriptor(target, key);
+	if (descriptor === undefined) {
+		if (key in target) invalid(`${where}.${key} must be an own data property`);
+		return undefined;
+	}
+	if (!("value" in descriptor)) invalid(`${where}.${key} must be a data property`);
+	return descriptor.value;
+}
+
+/** `storage.policyStore`, read once: every later use (store, fence, DDL, readiness) sees these. */
+interface CapturedPolicyStore {
+	readonly tablePrefix: string;
+	readonly schema?: string;
+	readonly seed?: unknown;
+	readonly refreshIntervalMs?: unknown;
+	readonly maxStalenessMs?: unknown;
+}
+
+const POLICY_STORE_KEYS = [
+	"tablePrefix",
+	"schema",
+	"seed",
+	"refreshIntervalMs",
+	"maxStalenessMs",
+] as const;
+
+/**
+ * Capture `storage.policyStore` once, each field an own data property. A getter could answer one
+ * schema or prefix when the store is built and another when the fence, the migrations or the
+ * readiness probe are, so the kit would authorize against one policy store and fence or migrate
+ * another; an accessor is refused instead. The policy store's own constructors validate the values.
+ */
+function capturePolicyStore(storage: PostgresStorage): CapturedPolicyStore | undefined {
+	const given = ownData(storage, "policyStore", "storage");
+	if (given === undefined) return undefined;
+	if (typeof given !== "object" || given === null || Array.isArray(given))
+		invalid("storage.policyStore must be an object");
+	const read: Partial<Record<(typeof POLICY_STORE_KEYS)[number], unknown>> = {};
+	for (const key of POLICY_STORE_KEYS) {
+		const value = ownData(given, key, "storage.policyStore");
+		if (value !== undefined) read[key] = value;
+	}
+	if (read.tablePrefix !== undefined && typeof read.tablePrefix !== "string")
+		invalid("storage.policyStore.tablePrefix must be a string");
+	if (read.schema !== undefined && typeof read.schema !== "string")
+		invalid("storage.policyStore.schema must be a string");
+	return Object.freeze({
+		...read,
+		tablePrefix: (read.tablePrefix as string | undefined) ?? "rolebook",
+	}) as CapturedPolicyStore;
+}
+
 /** The validated `delegated` option, with the grant service it names. */
 interface DelegatedConfig {
 	readonly operations: readonly BetterAuthDelegatedOperation[];
@@ -495,6 +552,7 @@ function captureDelegated(
 	options: CreateBetterAuthSharingOptions,
 	ormArm: OrmArm | undefined,
 	listingCursorKey: CreateBetterAuthSharingOptions["listingCursorKey"],
+	policyStore: CapturedPolicyStore | undefined,
 ): DelegatedConfig | undefined {
 	const given = options.delegated;
 	if (given === undefined) return undefined;
@@ -504,7 +562,7 @@ function captureDelegated(
 		invalid(
 			"delegated operations are PostgreSQL-only for now: build the kit with createBetterAuthSharing() over Better Auth's built-in Kysely database on PostgreSQL (not SQLite, Drizzle or Prisma)",
 		);
-	if (typeof options.storage.policyStore?.schema !== "string")
+	if (typeof policyStore?.schema !== "string")
 		invalid(
 			"delegated operations require a versioned kit whose policy store names its schema (storage.policyStore.schema)",
 		);
@@ -679,10 +737,12 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 			options.definition.policy.resources === null)
 	)
 		invalid("definition.policy must be a Rolebook policy");
+	const policyStore = storage.dialect === "postgres" ? capturePolicyStore(storage) : undefined;
 	const delegated = captureDelegated(
 		options as unknown as CreateBetterAuthSharingOptions,
 		ormArm,
 		listingCursorKey,
+		policyStore,
 	);
 	const reporter = options.onInternalError ?? defaultReporter;
 	if (typeof reporter !== "function") invalid("onInternalError must be a function");
@@ -782,6 +842,7 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 					guardAbsence,
 					beforeMutationSnapshot,
 					delegated,
+					policyStore,
 				)
 			: await buildSqlite(
 					options as unknown as CreateBetterAuthSharingOptions,
@@ -1220,6 +1281,7 @@ async function buildPostgres(
 		readonly tenantId: string;
 	}) => Promise<void>,
 	delegated: DelegatedConfig | undefined,
+	policy: CapturedPolicyStore | undefined,
 ): Promise<Built> {
 	const pg = await import("@rolebook/sharing-postgres");
 	// The public executor type is a structural copy (src/storage-types.ts); the backend's branded
@@ -1281,7 +1343,8 @@ async function buildPostgres(
 			options.betterAuthTables?.team ?? "team",
 		);
 	}
-	const policy = storage.policyStore;
+	// `policy` was captured once (capturePolicyStore): the store, the fence, the migrations, the
+	// rollback and the readiness probe all name the same schema and prefix.
 	const policyPrefix = policy?.tablePrefix ?? "rolebook";
 	const fencePolicy =
 		policy === undefined
@@ -1372,10 +1435,10 @@ async function buildPostgres(
 				"delegated operations require storage.executor to be the very object createPgExecutor(pool) returns",
 			);
 	}
-	// The policy store's tables, schema-qualified for the readiness probe when the store names its
-	// schema: the migration creates them there and the store reads them there.
-	const policyTables =
-		policy === undefined ? [] : Object.values(pg.policyStoreTables(policyPrefix));
+	// Every table of the policy store's family (the store refuses without any one of them),
+	// schema-qualified for the readiness probe when the store names its schema: the migration
+	// creates them there and the store reads them there.
+	const policyTables = policy === undefined ? [] : pg.policyStoreFamilyTables(policyPrefix);
 	for (const name of policyTables) names.add(name);
 	const policyMigrationOptions = {
 		tablePrefix: policyPrefix,

@@ -76,6 +76,16 @@ const FAMILY_KEYS = [
 	"catalog",
 ] as const;
 
+/**
+ * Every table a policy store with `tablePrefix` needs, unqualified: the six `policyStoreTables()`
+ * names, then the header and the hierarchy catalog. The store and the policy fence refuse unless
+ * all of them exist in one schema.
+ */
+export function policyStoreFamilyTables(tablePrefix = "rolebook"): readonly string[] {
+	const names = policyFamilyNames(tablePrefix);
+	return Object.freeze(FAMILY_KEYS.map((key) => names[key]));
+}
+
 export function policyFamilyNames(tablePrefix: string): PolicyFamilyNames {
 	assertIdentifierPart(tablePrefix);
 	const names: PolicyFamilyNames = {

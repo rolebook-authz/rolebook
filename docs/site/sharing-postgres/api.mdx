@@ -1408,6 +1408,16 @@ function policyStoreTables(tablePrefix?: string): PolicyStoreTableNames;
 
 The policy-store table names for a prefix.
 
+### `policyStoreFamilyTables`
+
+```ts api="@rolebook/sharing-postgres"
+function policyStoreFamilyTables(tablePrefix?: string): readonly string[];
+```
+
+Every table a policy store with that prefix needs, unqualified: the six `policyStoreTables()` names,
+then `<prefix>_policy_header` and `<prefix>_policy_catalog`. The store and the policy fence refuse
+unless all eight exist in one schema, so a readiness probe should check this list.
+
 ### `PolicyStoreTableNames`
 
 ```ts api="@rolebook/sharing-postgres"
