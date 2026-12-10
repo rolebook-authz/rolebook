@@ -9,6 +9,7 @@ import {
 	type BetterAuthSharingResources,
 	buildBetterAuthSharing,
 	type CreateBetterAuthSharingOptions,
+	capturePolicyStore,
 	type PostgresStorage,
 } from "./factory.js";
 import { type OrmLabels, ormBindingInternals } from "./orm-binding.js";
@@ -25,14 +26,15 @@ export async function createOrmBetterAuthSharing<
 	const storage = (given as { readonly storage?: unknown }).storage;
 	if (typeof storage !== "object" || storage === null)
 		refuse("INVALID_OPTIONS", "storage is required: { pool, authBinding }");
-	// Each property is read exactly once: what is proven is what the kit uses.
-	const { pool, authBinding, policyStore, executor, dialect } = storage as {
+	// Each property is read exactly once: what is proven is what the kit uses. storage.policyStore
+	// and its fields are captured as own data properties, as for the Kysely kit, and passed down.
+	const { pool, authBinding, executor, dialect } = storage as {
 		readonly pool?: unknown;
 		readonly authBinding?: unknown;
-		readonly policyStore?: PostgresStorage["policyStore"];
 		readonly executor?: unknown;
 		readonly dialect?: unknown;
 	};
+	const policyStore = capturePolicyStore(storage);
 	const found = ormBindingInternals(authBinding);
 	if (found === undefined || found.labels.kind !== labels.kind) {
 		const other = found?.labels;
@@ -76,10 +78,12 @@ export async function createOrmBetterAuthSharing<
 				dialect: "postgres",
 				pool,
 				executor: pgExecutor,
-				...(policyStore === undefined ? {} : { policyStore }),
+				...(policyStore === undefined
+					? {}
+					: { policyStore: policyStore as NonNullable<PostgresStorage["policyStore"]> }),
 			}),
 		},
-		{ internals, pool },
+		{ internals, pool, policyStore },
 	);
 	return kit as unknown as PostgresBetterAuthSharingKit<TResources>;
 }

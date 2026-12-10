@@ -479,7 +479,7 @@ function ownData(target: object, key: string, where: string): unknown {
 }
 
 /** `storage.policyStore`, read once: every later use (store, fence, DDL, readiness) sees these. */
-interface CapturedPolicyStore {
+export interface CapturedPolicyStore {
 	readonly tablePrefix: string;
 	readonly schema?: string;
 	readonly seed?: unknown;
@@ -501,7 +501,7 @@ const POLICY_STORE_KEYS = [
  * readiness probe are, so the kit would authorize against one policy store and fence or migrate
  * another; an accessor is refused instead. The policy store's own constructors validate the values.
  */
-function capturePolicyStore(storage: PostgresStorage): CapturedPolicyStore | undefined {
+export function capturePolicyStore(storage: object): CapturedPolicyStore | undefined {
 	const given = ownData(storage, "policyStore", "storage");
 	if (given === undefined) return undefined;
 	if (typeof given !== "object" || given === null || Array.isArray(given))
@@ -680,6 +680,8 @@ export async function createBetterAuthSharing<const TResources extends BetterAut
 export interface OrmArm {
 	readonly internals: OrmBindingInternals;
 	readonly pool: object;
+	/** `storage.policyStore` as the ORM factory captured it from the caller's storage. */
+	readonly policyStore: CapturedPolicyStore | undefined;
 }
 
 /**
@@ -737,7 +739,14 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 			options.definition.policy.resources === null)
 	)
 		invalid("definition.policy must be a Rolebook policy");
-	const policyStore = storage.dialect === "postgres" ? capturePolicyStore(storage) : undefined;
+	// An ORM factory captured the caller's storage.policyStore already (ormArm.policyStore); the
+	// storage it froze is not read for it again.
+	const policyStore =
+		ormArm !== undefined
+			? ormArm.policyStore
+			: storage.dialect === "postgres"
+				? capturePolicyStore(storage)
+				: undefined;
 	const delegated = captureDelegated(
 		options as unknown as CreateBetterAuthSharingOptions,
 		ormArm,

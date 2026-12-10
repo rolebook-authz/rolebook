@@ -1423,7 +1423,9 @@ through the pool's `search_path`. The readiness probe checks all eight tables of
 including `<tablePrefix>_policy_header` and `<tablePrefix>_policy_catalog`. The per-resource sharing
 tables still resolve through the `search_path`.
 
-The factory reads `storage.policyStore` and each of its fields once, as own data properties, and
+Each kit factory (`createBetterAuthSharing()`, `createPostgresBetterAuthSharing()`,
+`createDrizzleBetterAuthSharing()` and `createPrismaBetterAuthSharing()`) reads `storage.policyStore`
+and each of its fields once, as own data properties, and
 builds the store, the policy fence, the migrations, the rollback and the readiness probe from those
 values. A getter or an inherited property there is refused with `INVALID_OPTIONS`.
 
