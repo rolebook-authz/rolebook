@@ -188,7 +188,7 @@ describe("versioned kit before apply()", () => {
 		expect((closed as RolebookConfigurationError).code).toBe("KIT_CLOSED");
 	});
 
-	test("storage.policyStore is read once: an accessor is refused, and every use names one store", async () => {
+	test("storage.policyStore is read once without delegated (a getter runs once, as in 1.1.0), and every use names one store", async () => {
 		const build = (policyStore: object, storage: Record<string, unknown> = {}) =>
 			createBetterAuthSharing({
 				storage: {
@@ -203,8 +203,13 @@ describe("versioned kit before apply()", () => {
 				invitationTokens: createHmacInvitationTokens(INVITATION_KEY),
 				listingCursorKey: LISTING_KEY,
 			});
-		// A getter that answers schema "first" once and "second" afterwards: the store and the fence
-		// could otherwise be built against different policy stores. It is refused without being read.
+		const plans = (kit: Awaited<ReturnType<typeof build>>) =>
+			[
+				kit.migrations.compile(),
+				...kit.migrations.rollback({ dropAudit: true }).map((step) => step.sql),
+			].join("\n");
+		// A getter that answers schema "first" once and "second" afterwards: read once, so the store,
+		// the fence, the migrations and the rollback all name "first".
 		let reads = 0;
 		const changing = {
 			tablePrefix: "unit_pol",
@@ -213,62 +218,58 @@ describe("versioned kit before apply()", () => {
 				return reads === 1 ? "first" : "second";
 			},
 		};
-		for (const policyStore of [
-			changing,
-			{
-				schema: "first",
-				get tablePrefix() {
-					reads += 1;
-					return reads === 1 ? "unit_pol" : "other_pol";
-				},
+		expect(plans(await build(changing))).not.toContain('"second"');
+		expect(reads).toBe(1);
+		reads = 0;
+		const prefix = {
+			schema: "first",
+			get tablePrefix() {
+				reads += 1;
+				return reads === 1 ? "unit_pol" : "other_pol";
 			},
-			Object.create({ schema: "first", tablePrefix: "unit_pol" }),
-		]) {
-			const error = await rejection(build(policyStore));
-			expect(error).toBeInstanceOf(RolebookConfigurationError);
-			expect((error as RolebookConfigurationError).code).toBe("INVALID_OPTIONS");
-			expect((error as Error).message).toMatch(/storage\.policyStore\.(schema|tablePrefix)/);
-		}
+		};
+		const prefixed = plans(await build(prefix));
+		expect(prefixed).toContain('"first"."unit_pol_policy_version"');
+		expect(prefixed).not.toContain("other_pol");
+		expect(reads).toBe(1);
+		// Inherited fields are read as 1.1.0 read them.
+		expect(
+			plans(await build(Object.create({ schema: "first", tablePrefix: "unit_pol" }))),
+		).toContain('"first"."unit_pol_policy_version"');
+		// storage.policyStore itself as a getter: read once.
+		reads = 0;
 		const storage = {
 			get policyStore() {
 				reads += 1;
-				return { tablePrefix: "unit_pol", schema: "first" };
+				return { tablePrefix: "unit_pol", schema: reads === 1 ? "first" : "second" };
 			},
 		};
-		const outer = await rejection(
-			createBetterAuthSharing({
-				storage: Object.defineProperties(
-					{ dialect: "postgres", pool: {}, executor: fakeExecutor().executor },
-					Object.getOwnPropertyDescriptors(storage),
-				) as never,
-				definition: { policy, resources },
-				descriptors: { project: postgresDescriptor("app", "unit") },
-				invitationTokens: createHmacInvitationTokens(INVITATION_KEY),
-				listingCursorKey: LISTING_KEY,
-			}),
-		);
-		expect((outer as RolebookConfigurationError).code).toBe("INVALID_OPTIONS");
-		expect(reads).toBe(0);
-		// A proxy that describes a different schema on every inspection is inspected once: the
-		// migration and rollback plans name only the first answer.
+		const outer = await createBetterAuthSharing({
+			storage: Object.defineProperties(
+				{ dialect: "postgres", pool: {}, executor: fakeExecutor().executor },
+				Object.getOwnPropertyDescriptors(storage),
+			) as never,
+			definition: { policy, resources },
+			descriptors: { project: postgresDescriptor("app", "unit") },
+			invitationTokens: createHmacInvitationTokens(INVITATION_KEY),
+			listingCursorKey: LISTING_KEY,
+		});
+		expect(reads).toBe(1);
+		expect(plans(outer)).not.toContain('"second"');
+		// A proxy that answers a different schema on every read is read once.
 		let inspections = 0;
 		const proxy = new Proxy(
 			{ tablePrefix: "unit_pol", schema: "first" },
 			{
-				getOwnPropertyDescriptor(target, key) {
-					const descriptor = Reflect.getOwnPropertyDescriptor(target, key);
-					if (key !== "schema" || descriptor === undefined) return descriptor;
+				get(target, key, receiver) {
+					if (key !== "schema") return Reflect.get(target, key, receiver);
 					inspections += 1;
-					return { ...descriptor, value: inspections === 1 ? "first" : "second" };
+					return inspections === 1 ? "first" : "second";
 				},
 			},
 		);
-		const kit = await build(proxy);
+		const sql = plans(await build(proxy));
 		expect(inspections).toBe(1);
-		const sql = [
-			kit.migrations.compile(),
-			...kit.migrations.rollback({ dropAudit: true }).map((step) => step.sql),
-		].join("\n");
 		expect(sql).toContain('"first"."unit_pol_policy_version"');
 		expect(sql).not.toContain('"second"');
 	});
@@ -289,9 +290,9 @@ describe("versioned kit before apply()", () => {
 		expect(fake.calls).toEqual([]);
 	});
 
-	test("the Drizzle and Prisma factories capture storage.policyStore as the Kysely kit does", async () => {
-		// No binding is needed: the policy store is captured, and refused, before the binding is
-		// examined, so a well-formed policy store reaches the binding refusal instead.
+	test("the Drizzle and Prisma factories capture storage.policyStore as a Kysely kit without delegated does", async () => {
+		// No binding is needed: the policy store is captured before the binding is examined, so a
+		// well-formed policy store reaches the binding refusal.
 		for (const factory of [createDrizzleBetterAuthSharing, createPrismaBetterAuthSharing]) {
 			const build = (storage: object) =>
 				factory({
@@ -327,21 +328,22 @@ describe("versioned kit before apply()", () => {
 				{ pool: {}, authBinding: {}, policyStore: Object.create({ schema: "first" }) },
 				outer,
 				inherited,
-			]) {
-				const error = await rejection(build(storage));
-				expect(error).toBeInstanceOf(RolebookConfigurationError);
-				expect((error as RolebookConfigurationError).code).toBe("INVALID_OPTIONS");
-				expect((error as Error).message).toMatch(/storage\.policyStore/);
-			}
-			expect(reads).toBe(0);
-			// A proxy is inspected once, by the factory: the binding refusal comes after it.
+			])
+				expect(await code(storage)).toBe("ADAPTER_UNSUPPORTED");
+			// Each getter ran once.
+			expect(reads).toBe(2);
+			// A malformed policy store is refused first.
+			expect(await code({ pool: {}, authBinding: {}, policyStore: { tablePrefix: 1 } })).toBe(
+				"INVALID_OPTIONS",
+			);
+			// A proxy is read once, by the factory: the binding refusal comes after it.
 			let inspections = 0;
 			const proxy = new Proxy(
 				{ tablePrefix: "unit_pol", schema: "first" },
 				{
-					getOwnPropertyDescriptor(target, key) {
+					get(target, key, receiver) {
 						if (key === "schema") inspections += 1;
-						return Reflect.getOwnPropertyDescriptor(target, key);
+						return Reflect.get(target, key, receiver);
 					},
 				},
 			);

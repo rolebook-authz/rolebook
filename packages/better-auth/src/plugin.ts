@@ -20,6 +20,7 @@ import {
 	isKit,
 	kitClosed,
 	kitLifecycle,
+	kitBetterAuthTables,
 	kitOrmBinding,
 } from "./factory.js";
 import { MEMBER_REMOVAL_PATHS, removeMemberAccess, removedMember } from "./member-removal.js";
@@ -366,6 +367,73 @@ function isAdapter(database: unknown): boolean {
 	);
 }
 
+/** Better Auth's resolved tables (`ctx.tables`): each model's `modelName` and its fields' names. */
+type ResolvedAuthTables = Readonly<
+	Record<
+		string,
+		| {
+				readonly modelName?: unknown;
+				readonly fields?: Readonly<Record<string, { readonly fieldName?: unknown }>>;
+		  }
+		| undefined
+	>
+>;
+
+/**
+ * A Kysely kit with delegated operations: the tables and columns its membership fence and identity
+ * read (`betterAuthTables`) must be the ones Better Auth itself reads and writes. On the built-in
+ * Kysely database Better Auth names each table by its model's resolved `modelName` (no plural
+ * form) and each column by its field's resolved `fieldName`, from `betterAuth({ user })` and the
+ * organization plugin's `schema.member`. Otherwise, with the old table left in place, the fence
+ * would read a member row Better Auth no longer has. `id` is never renamed. I/O-free; the schema
+ * a qualified `betterAuthTables.schema` resolves to is checked against the pool's resolution by
+ * the kit itself, before `migrations.apply()` and on every readiness probe.
+ */
+function checkDelegatedModels(
+	kitTables: ReturnType<typeof kitBetterAuthTables>,
+	tables: ResolvedAuthTables,
+): void {
+	const models = {
+		user: {
+			table: kitTables.user,
+			fields: {
+				id: kitTables.userId,
+				email: kitTables.userEmail,
+				emailVerified: kitTables.userEmailVerified,
+				name: kitTables.userName,
+			},
+		},
+		member: {
+			table: kitTables.member,
+			fields: {
+				id: kitTables.memberId,
+				organizationId: kitTables.memberOrganizationId,
+				userId: kitTables.memberUserId,
+				role: kitTables.memberRole,
+			},
+		},
+	} as const;
+	for (const model of ["user", "member"] as const) {
+		const table = tables[model];
+		const modelName = typeof table?.modelName === "string" ? table.modelName : model;
+		const expected = models[model];
+		if (modelName !== expected.table)
+			throw new RolebookConfigurationError(
+				"IDENTITY_SCHEMA_MISMATCH",
+				`Better Auth stores its ${model} model in "${modelName}" but the kit's betterAuthTables name "${expected.table}"; delegated operations require betterAuthTables to match Better Auth's model and field names`,
+			);
+		for (const [field, column] of Object.entries(expected.fields)) {
+			const fieldName = field === "id" ? "id" : table?.fields?.[field]?.fieldName;
+			const resolved = typeof fieldName === "string" && fieldName.length > 0 ? fieldName : field;
+			if (resolved !== column)
+				throw new RolebookConfigurationError(
+					"IDENTITY_SCHEMA_MISMATCH",
+					`Better Auth stores ${model}.${field} in "${resolved}" but the kit's betterAuthTables name "${column}"; delegated operations require betterAuthTables to match Better Auth's model and field names`,
+				);
+		}
+	}
+}
+
 /**
  * ORM kits (Drizzle, Prisma): the model and field names Better Auth resolved (its `ctx.tables`, with
  * every `modelName` and `fields` rename and the adapter's `usePlural`) must be exactly the model and
@@ -580,6 +648,8 @@ export function rolebook<TKit extends AnyBetterAuthSharingKit>(
 					"the Better Auth organization plugin supplies the tenant",
 				);
 			if (orm !== undefined) checkOrmModels(orm, ctx.tables as never);
+			else if (kit.delegated !== undefined)
+				checkDelegatedModels(kitBetterAuthTables(kit), ctx.tables as ResolvedAuthTables);
 			for (const [key, table] of Object.entries(
 				ctx.tables as Record<string, { modelName?: unknown }>,
 			)) {

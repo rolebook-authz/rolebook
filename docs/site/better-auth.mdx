@@ -1119,10 +1119,20 @@ before any SQL:
   its `table` or `resourceColumns`, or a field of its `hierarchyControl`, `governance` or
   `delegation`) is a getter or inherited rather than an own data property (it is refused without
   being called);
-- a `resourceType` whose descriptor has a `hierarchyControl`, `governance` or `delegation` that is
-  present but not a plain object (an array, `null`, or an object whose prototype is neither
-  `Object.prototype` nor `null`), or that has a symbol key or a non-enumerable field, or a
-  `resourceColumns` that is not a list;
+- any descriptor of the kit (the selected one or another) that is a getter or inherited, or has a
+  field, `table` or `resourceColumns` entry, or nested field that is, rather than an own data
+  property (refused without being called);
+- a descriptor with a `hierarchyControl`, `governance` or `delegation` that is present but not a
+  plain object (an array, `null`, or an object whose prototype is neither `Object.prototype` nor
+  `null`), or that has a symbol key, a non-enumerable field, a key other than its own fields
+  (`hierarchyControl`: `schema`, `prefix`; `governance`: `tablePrefix`; `delegation`: `tablePrefix`,
+  `schema`; an own `__proto__` key included), a field that is not a string, or no `schema`
+  (`hierarchyControl`) or `tablePrefix` (`governance`, `delegation`); or a `resourceColumns` that is
+  not a list;
+- a `listingCursorKey` list entry that is a getter or a hole, a `sharingOptions` key other than the
+  six its type names, or a `sharingOptions` or `storage.policyStore` field that is a getter or
+  inherited (each refused without being called; without `delegated` they are read as before, see
+  [`CreateBetterAuthSharingOptions`](#createbetterauthsharingoptions));
 - a missing `receivingAudience`, or one longer than 128 characters; a model or registry Sharing refuses;
 - no `resolveAnchor` while the policy gives `resourceType` an ancestor type without a descriptor.
 - a `delegated` option, or any of its fields or `operations` entries, that is a getter or inherited
@@ -1133,9 +1143,28 @@ The factory reads `delegated`, a copy of its `operations` and each of its fields
 awaits anything, and builds the kit from that copy: changing the object afterwards changes nothing.
 It copies the descriptor `resourceType` selects the same way, and validates it, builds its storage
 adapter, names the delegated tables and plans their migrations and rollback from that one copy, so
-they always name the same schema. The `descriptors` map's other entries are each read once, and the
-selected entry is not read again. The policy is validated and frozen once too, and the anchor
-requirement is checked against the same policy Sharing is defined with.
+they always name the same schema. The `descriptors` map's other entries are each copied the same way
+before anything is awaited, and the selected entry is not read again; each nested record is copied
+into a new record holding only its named fields, so a caller's key can never give the copy another
+prototype. Every resource configuration in `definition.resources` is copied once before anything
+is awaited too, so changing a descriptor or a configuration after the factory is called cannot
+redirect an adapter, the migrations or the rollback plan. The policy is validated and frozen once
+too, and the anchor requirement is checked against the same policy Sharing is defined with.
+
+At init, `rolebook(kit)` refuses a kit with `delegated` whose `betterAuthTables` do not name the
+tables and columns Better Auth itself uses (`IDENTITY_SCHEMA_MISMATCH`): the `user` and `member`
+table names must be the models' resolved `modelName` (`betterAuth({ user: { modelName } })`,
+`organization({ schema: { member: { modelName } } })`) and each mapped column the field's resolved
+name (`fields`), for `user` (`email`, `emailVerified`, `name`) and `member` (`organizationId`,
+`userId`, `role`); `id` is never renamed. Without this check, an application that renamed `member`
+while the old table still existed would leave the membership fence reading the old table, where a
+removed member's row would still satisfy it. With `betterAuthTables.schema`, the kit also requires
+that schema's `user` and `member` to be the very tables the unqualified names resolve to through the
+pool's `search_path`, where Better Auth's queries reach them (`to_regclass`). Init stays free of
+I/O, so this is checked by the kit: `migrations.apply()` refuses before any DDL
+(`IDENTITY_SCHEMA_MISMATCH`), and every readiness probe answers not ready while the two differ (for
+example after a same-named table appears earlier on the `search_path`). A kit without `delegated`
+is not checked this way: it relies on `betterAuthTables` matching Better Auth's renames, as before.
 
 `receivingAudience` and the kit's `listingCursorKey` must be the same on every instance and across
 restarts. After a restart with the same values, grants are honored and a listing cursor still opens;
@@ -1413,11 +1442,24 @@ interface CreateBetterAuthSharingOptions<TResources extends BetterAuthSharingRes
 }
 ```
 
-`listingCursorKey` is read once and copied: a `Uint8Array` as a copy of its bytes, a list as a copy
-of its entries, each of which must be an own data property (a getter is refused without being
-called, and so is a hole). `sharingOptions` passes only the six fields its type names, each read
-once as an own data property; any other key, such as `definition` or `identity`, is refused rather
-than spread over what the kit supplies. Both refusals are `INVALID_OPTIONS`.
+`listingCursorKey` is read once and copied: a `Uint8Array` (or a subclass) as a copy of its bytes,
+taken without consulting the subclass or any Proxy trap (a Proxy is refused), a list as a copy of its
+entries (a hole is refused). `sharingOptions` is read once and copied: each own enumerable property,
+an enumerable getter run once and its value used, and passed to Sharing as before; a
+`definition`, `identity` or `listingCursorKey` key there is refused rather than spread over what the
+kit built and checked. With `delegated`, stricter rules apply: each `listingCursorKey` list entry and
+each `sharingOptions` field must be an own data property (a getter is refused without being called),
+and `sharingOptions` passes only the six fields its type names (any other key is refused). Every
+refusal here is `INVALID_OPTIONS`.
+
+`maxBodyBytes` must be an integer from 1 to 1048576, as the server core requires; outside that
+range the factory throws the core's `TypeError` ("maxBodyBytes must be an integer from 1 to
+1048576") while it builds the kit, before anything is opened or written. Before, a versioned kit
+accepted it and `migrations.apply()` ran the DDL and seeded the policy store before the core
+refused it.
+
+`options.storage` and its `dialect` are read once, by `createPostgresBetterAuthSharing()` and
+`createSqliteBetterAuthSharing()` too, and the kit is built from the storage they checked.
 
 ### `createBetterAuthSharing`
 
@@ -1467,9 +1509,10 @@ adds the one step that drops them (refused while the hierarchy catalog holds an 
 
 Each kit factory (`createBetterAuthSharing()`, `createPostgresBetterAuthSharing()`,
 `createDrizzleBetterAuthSharing()` and `createPrismaBetterAuthSharing()`) reads `storage.policyStore`
-and each of its fields once, as own data properties, and
-builds the store, the policy fence, the migrations, the rollback and the readiness probe from those
-values. A getter or an inherited property there is refused with `INVALID_OPTIONS`.
+and each of its fields once (a getter runs once and its value is used) and builds the store, the
+policy fence, the migrations, the rollback and the readiness probe from those values. With
+`delegated`, `storage.policyStore` and its fields must be own data properties: a getter or an
+inherited property is refused with `INVALID_OPTIONS` without being called.
 
 ### `RolebookMigrationPlan`
 

@@ -40,14 +40,14 @@ export async function createOrmBetterAuthSharing<
 	if (typeof storage !== "object" || storage === null)
 		refuse("INVALID_OPTIONS", "storage is required: { pool, authBinding }");
 	// Each property is read exactly once: what is proven is what the kit uses. storage.policyStore
-	// and its fields are captured as own data properties, as for the Kysely kit, and passed down.
+	// and its fields are captured once, as for a Kysely kit without delegated, and passed down.
 	const { pool, authBinding, executor, dialect } = storage as {
 		readonly pool?: unknown;
 		readonly authBinding?: unknown;
 		readonly executor?: unknown;
 		readonly dialect?: unknown;
 	};
-	const policyStore = capturePolicyStore(storage);
+	const policyStore = capturePolicyStore(storage, false);
 	const found = ormBindingInternals(authBinding);
 	if (found === undefined || found.labels.kind !== labels.kind) {
 		const other = found?.labels;

@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { types } from "node:util";
 import { definePolicy, type ResourceRef, type RolebookPolicy } from "@rolebook/core";
 import {
 	createSharingCore,
@@ -360,8 +361,21 @@ const BINDINGS = new WeakMap<
 		readonly sharingIdentity: TenantIdentityAdapter;
 		readonly pageIdentity: PageIdentity;
 		readonly hasOrganizationMember: (tenantId: string, userId: string) => Promise<boolean>;
+		/** The Better Auth tables and columns the kit's fences and identity read. */
+		readonly tables: ResolvedBetterAuthTables;
 	}
 >();
+
+/** Internal (not a package export): the Better Auth tables and columns the kit reads. */
+export function kitBetterAuthTables(kit: AnyBetterAuthSharingKit): ResolvedBetterAuthTables {
+	const binding = BINDINGS.get(kit);
+	if (binding === undefined)
+		throw new RolebookConfigurationError(
+			"FOREIGN_KIT",
+			"kit was not created by createBetterAuthSharing()",
+		);
+	return binding.tables;
+}
 
 /** Internal test seam (not a package export): the kit's Sharing identity and page identity. */
 export function kitIdentityBinding(
@@ -458,32 +472,52 @@ function invalid(message: string): never {
 const MAX_LISTING_KEYS = 1024;
 
 /**
- * `listingCursorKey`, read once and copied: a string as is, a `Uint8Array` as a fresh copy of its
- * bytes, a list as a frozen dense copy of its entries (each an own data property, read through its
- * property descriptor, so a getter is refused without being invoked, and so is a hole). Only the
- * copy is handed to Sharing, so the key that was checked is the key that seals and opens cursors,
- * and a caller that mutates its key or list afterwards changes nothing.
+ * A private copy of a `Uint8Array` key's bytes. Only a genuine `Uint8Array` (any realm or subclass)
+ * is accepted, recognised by its internal slots (`util.types.isUint8Array`), so a Proxy is refused
+ * without any of its traps running; the copy is `new Uint8Array(value)`, which reads the bytes
+ * through those slots and never consults a subclass's species constructor. `undefined` when the
+ * value is not one, or its buffer is detached.
  */
-function captureListingKey(key: unknown): CreateBetterAuthSharingOptions["listingCursorKey"] {
+function copyKeyBytes(value: unknown): Uint8Array | undefined {
+	if (!types.isUint8Array(value)) return undefined;
+	try {
+		return new Uint8Array(value);
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * `listingCursorKey`, read once and copied: a string as is, a `Uint8Array` as a fresh copy of its
+ * bytes (copyKeyBytes), a list as a frozen dense copy of its entries. Only the copy is handed to
+ * Sharing, so the key that was checked is the key that seals and opens cursors, and a caller that
+ * mutates its key or list afterwards changes nothing.
+ *
+ * `strict` (a kit with `delegated`): each list entry must be an own data property, read through its
+ * property descriptor, so a getter is refused without being invoked, and so is a hole. Without
+ * `delegated` the list is read as `@rolebook/better-auth` 1.1.0 read it, with ordinary property
+ * reads (a getter runs once, and its value is used).
+ */
+function captureListingKey(
+	key: unknown,
+	strict: boolean,
+): CreateBetterAuthSharingOptions["listingCursorKey"] {
 	const refuse = (): never =>
 		invalid("listingCursorKey is required: a key or a non-empty ordered list of keys");
 	const one = (value: unknown): string | Uint8Array => {
 		if (typeof value === "string" && value.length > 0) return value;
-		if (value instanceof Uint8Array) {
-			try {
-				// Throws for anything without a typed array's internal slots, such as a proxy.
-				return Uint8Array.prototype.slice.call(value);
-			} catch {
-				return refuse();
-			}
-		}
-		return refuse();
+		return copyKeyBytes(value) ?? refuse();
 	};
 	if (!Array.isArray(key)) return one(key);
-	const length = ownData(key, "length", "listingCursorKey");
+	const length = strict ? ownData(key, "length", "listingCursorKey") : key.length;
 	if (typeof length !== "number" || length === 0 || length > MAX_LISTING_KEYS) return refuse();
 	const copy: (string | Uint8Array)[] = [];
 	for (let index = 0; index < length; index += 1) {
+		if (!strict) {
+			// One ordinary read per entry; a hole reads as undefined and is refused.
+			copy.push(one((key as readonly unknown[])[index]));
+			continue;
+		}
 		// One property descriptor per index: the density check and the value are the same read.
 		const entry = Object.getOwnPropertyDescriptor(key, index);
 		if (entry === undefined) invalid("listingCursorKey must be a dense list");
@@ -525,19 +559,31 @@ const POLICY_STORE_KEYS = [
 ] as const;
 
 /**
- * Capture `storage.policyStore` once, each field an own data property. A getter could answer one
- * schema or prefix when the store is built and another when the fence, the migrations or the
- * readiness probe are, so the kit would authorize against one policy store and fence or migrate
- * another; an accessor is refused instead. The policy store's own constructors validate the values.
+ * Capture `storage.policyStore` once, each field read once, so the store, the fence, the
+ * migrations, the rollback and the readiness probe all see the same schema and prefix. The policy
+ * store's own constructors validate the values.
+ *
+ * `strict` (a kit with `delegated`): `policyStore` and each field must be an own data property; a
+ * getter could answer one schema or prefix when the store is built and another when the fence, the
+ * migrations or the readiness probe are, so an accessor is refused without being invoked. Without
+ * `delegated` they are read as `@rolebook/better-auth` 1.1.0 read them, with ordinary property reads
+ * (a getter runs once, and its value is used everywhere).
  */
-export function capturePolicyStore(storage: object): CapturedPolicyStore | undefined {
-	const given = ownData(storage, "policyStore", "storage");
+export function capturePolicyStore(
+	storage: object,
+	strict: boolean,
+): CapturedPolicyStore | undefined {
+	const given = strict
+		? ownData(storage, "policyStore", "storage")
+		: (storage as { readonly policyStore?: unknown }).policyStore;
 	if (given === undefined) return undefined;
 	if (typeof given !== "object" || given === null || Array.isArray(given))
 		invalid("storage.policyStore must be an object");
 	const read: Partial<Record<(typeof POLICY_STORE_KEYS)[number], unknown>> = {};
 	for (const key of POLICY_STORE_KEYS) {
-		const value = ownData(given, key, "storage.policyStore");
+		const value = strict
+			? ownData(given, key, "storage.policyStore")
+			: (given as Readonly<Record<string, unknown>>)[key];
 		if (value !== undefined) read[key] = value;
 	}
 	if (read.tablePrefix !== undefined && typeof read.tablePrefix !== "string")
@@ -732,27 +778,55 @@ function ownDataList(value: unknown, where: string): unknown {
 }
 
 /**
+ * The fields each nested descriptor record may have: `true` when required. Every field is a string.
+ */
+const NESTED_DESCRIPTOR_FIELDS = {
+	hierarchyControl: { schema: true, prefix: false },
+	governance: { tablePrefix: true },
+	delegation: { tablePrefix: true, schema: false },
+} as const satisfies Record<string, Record<string, boolean>>;
+
+/**
  * A frozen copy of a nested descriptor record (`hierarchyControl`, `governance`, `delegation`), or
  * `undefined` when it is absent. Anything else must be a plain object: not an array, not `null`,
  * with `Object.prototype` or `null` as its prototype, and only own enumerable data properties under
- * string keys. Every property is read once through its descriptor, so a getter is refused without
- * being invoked, and only the copy is passed on.
+ * the field names `@rolebook/sharing-postgres` defines for that record, each a string (an unknown
+ * key, a missing required field or a non-string is refused). Every property is read once through
+ * its descriptor, so a getter is refused without being invoked. The copy is a null-prototype record
+ * holding only those named fields, so no key of the caller's (an own `__proto__` among them) can
+ * give it a prototype or any other property.
  */
-function ownDataRecord(value: unknown, where: string): unknown {
+function ownDataRecord(
+	value: unknown,
+	where: string,
+	fields: Readonly<Record<string, boolean>>,
+): unknown {
 	if (value === undefined) return undefined;
 	if (typeof value !== "object" || value === null || Array.isArray(value))
 		invalid(`${where} must be a plain object`);
 	const prototype = Object.getPrototypeOf(value);
 	if (prototype !== Object.prototype && prototype !== null)
 		invalid(`${where} must be a plain object`);
-	const copy: Record<string, unknown> = {};
+	const read = new Map<string, string>();
 	for (const key of Reflect.ownKeys(value)) {
 		if (typeof key !== "string") invalid(`${where} must have only string keys`);
+		if (!Object.hasOwn(fields, key)) invalid(`${where}.${key} is not an option`);
 		const field = Object.getOwnPropertyDescriptor(value, key);
 		if (field === undefined) continue;
 		if (!("value" in field)) invalid(`${where}.${key} must be a data property`);
 		if (field.enumerable !== true) invalid(`${where}.${key} must be enumerable`);
-		copy[key] = field.value;
+		if (field.value === undefined) continue;
+		if (typeof field.value !== "string") invalid(`${where}.${key} must be a string`);
+		read.set(key, field.value);
+	}
+	const copy: Record<string, string> = Object.create(null);
+	for (const [key, required] of Object.entries(fields)) {
+		const field = read.get(key);
+		if (field === undefined) {
+			if (required) invalid(`${where}.${key} is required`);
+			continue;
+		}
+		copy[key] = field;
 	}
 	return Object.freeze(copy);
 }
@@ -780,17 +854,28 @@ function captureDelegatedDescriptor(
 	if (typeof given !== "object" || given === null) return undefined;
 	const where = `descriptors.${resourceType}`;
 	const copy: Record<string, unknown> = {};
-	// Every other own enumerable field is carried over too, under the same rule.
+	// Every other own enumerable field is carried over too, under the same rule. Each is defined as
+	// an own data property, so an own `__proto__` key stays a field and never sets the prototype.
 	const keys = new Set([...DESCRIPTOR_KEYS, ...Object.keys(given)]);
 	for (const key of keys) {
 		const field = ownData(given, key, where);
-		if (field !== undefined) copy[key] = field;
+		if (field !== undefined)
+			Object.defineProperty(copy, key, {
+				value: field,
+				enumerable: true,
+				writable: true,
+				configurable: true,
+			});
 	}
 	copy.table = ownDataList(copy.table, `${where}.table`);
 	copy.resourceColumns = ownDataList(copy.resourceColumns, `${where}.resourceColumns`);
 	if (copy.resourceColumns === undefined) delete copy.resourceColumns;
 	for (const nested of ["hierarchyControl", "governance", "delegation"] as const) {
-		copy[nested] = ownDataRecord(copy[nested], `${where}.${nested}`);
+		copy[nested] = ownDataRecord(
+			copy[nested],
+			`${where}.${nested}`,
+			NESTED_DESCRIPTOR_FIELDS[nested],
+		);
 		if (copy[nested] === undefined) delete copy[nested];
 	}
 	return Object.freeze(copy) as unknown as PostgresResourceDescriptor;
@@ -942,20 +1027,49 @@ export function kitDelegationCleanup(kit: AnyBetterAuthSharingKit) {
 export async function createBetterAuthSharing<const TResources extends BetterAuthSharingResources>(
 	options: CreateBetterAuthSharingOptions<TResources>,
 ): Promise<BetterAuthSharingKit<TResources>> {
-	if (
-		typeof options === "object" &&
-		options !== null &&
-		typeof options.storage === "object" &&
-		options.storage !== null &&
-		"authBinding" in options.storage
-	)
+	return createKyselyBetterAuthSharing(options, captureStorage(options));
+}
+
+/**
+ * `options.storage` and its `dialect`, each read once by the first factory that looks at them (a
+ * dialect entry such as `createPostgresBetterAuthSharing()` included): the storage and dialect it
+ * checked are the ones the kit is built from, whatever a getter would answer on a later read.
+ */
+export interface CapturedStorage {
+	readonly storage: unknown;
+	readonly dialect: unknown;
+}
+
+/** Internal (not a package export): read `options.storage` and `storage.dialect` once. */
+export function captureStorage(options: unknown): CapturedStorage {
+	if (typeof options !== "object" || options === null) invalid("options are required");
+	const storage: unknown = (options as { readonly storage?: unknown }).storage;
+	const dialect: unknown =
+		typeof storage === "object" && storage !== null
+			? (storage as { readonly dialect?: unknown }).dialect
+			: undefined;
+	return Object.freeze({ storage, dialect });
+}
+
+/**
+ * Internal (not a package export): `createBetterAuthSharing()` over a storage already captured by
+ * `captureStorage()`, for the dialect entries.
+ */
+export async function createKyselyBetterAuthSharing<
+	const TResources extends BetterAuthSharingResources,
+>(
+	options: CreateBetterAuthSharingOptions<TResources>,
+	captured: CapturedStorage,
+): Promise<BetterAuthSharingKit<TResources>> {
+	const storage = captured.storage;
+	if (typeof storage === "object" && storage !== null && "authBinding" in storage)
 		invalid(
-			ormBindingInternals((options.storage as { readonly authBinding?: unknown }).authBinding)
-				?.labels.kind === "prisma"
+			ormBindingInternals((storage as { readonly authBinding?: unknown }).authBinding)?.labels
+				.kind === "prisma"
 				? "a Prisma auth binding goes to createPrismaBetterAuthSharing() from @rolebook/better-auth/prisma"
 				: "a Drizzle auth binding goes to createDrizzleBetterAuthSharing() from @rolebook/better-auth/drizzle",
 		);
-	return buildBetterAuthSharing(options, undefined);
+	return buildBetterAuthSharing(options, undefined, captured);
 }
 
 /** The ORM arm of a kit: the binding's private state and the pool read once by its factory. */
@@ -975,8 +1089,11 @@ export interface OrmArm {
 export async function buildBetterAuthSharing<const TResources extends BetterAuthSharingResources>(
 	options: CreateBetterAuthSharingOptions<TResources>,
 	ormArm: OrmArm | undefined,
+	capturedStorage?: CapturedStorage,
 ): Promise<BetterAuthSharingKit<TResources>> {
 	if (typeof options !== "object" || options === null) invalid("options are required");
+	// `options.storage` and its dialect, read once (by the dialect entry, when one was called).
+	const { storage: storageOption, dialect } = capturedStorage ?? captureStorage(options);
 	// `delegated` and its fields, read once and before anything is awaited (captureDelegatedInput).
 	const delegatedInput = captureDelegatedInput(options);
 	// Every option the kit is built from is read once, here, before anything is awaited: what is
@@ -988,8 +1105,7 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 		delegatedInput === undefined
 			? undefined
 			: captureDelegatedDescriptor(descriptorMap, delegatedInput.resourceType);
-	const storage = options.storage;
-	const dialect: unknown = storage?.dialect;
+	const storage = storageOption as BetterAuthSharingStorage;
 	if (dialect !== "postgres" && dialect !== "sqlite")
 		invalid('storage.dialect must be "postgres" or "sqlite"');
 	const pgStorage = dialect === "postgres" ? (storage as PostgresStorage) : undefined;
@@ -1027,8 +1143,9 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 			"team fences exist for PostgreSQL only",
 		);
 	const mapWorkspaceAssignments = options.mapWorkspaceAssignments;
-	const listingCursorKey = captureListingKey(options.listingCursorKey);
-	const sharingOptions = captureSharingOptions(options.sharingOptions);
+	const strict = delegatedInput !== undefined;
+	const listingCursorKey = captureListingKey(options.listingCursorKey, strict);
+	const sharingOptions = captureSharingOptions(options.sharingOptions, strict);
 	const definitionOption = options.definition;
 	const definitionResources = definitionOption?.resources;
 	const resourceTypes = Object.keys(definitionResources ?? {});
@@ -1036,14 +1153,19 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 	if (typeof descriptorMap !== "object" || descriptorMap === null)
 		invalid("descriptors must map every resource type to its table descriptor");
 	// Each own enumerable entry read once, in the map's order. The entry `delegated` selects is not
-	// read again: its snapshot (captureDelegatedDescriptor) stands in its place.
+	// read again: its snapshot (captureDelegatedDescriptor) stands in its place. With `delegated`
+	// every other entry is snapshotted the same way, before anything is awaited, so no descriptor a
+	// caller changes after construction starts can redirect an adapter, the migrations or the
+	// rollback plan.
 	const descriptorEntries = new Map<string, unknown>();
 	for (const type of Object.keys(descriptorMap))
 		descriptorEntries.set(
 			type,
-			delegatedDescriptor !== undefined && type === delegatedInput?.resourceType
-				? delegatedDescriptor
-				: (descriptorMap as Record<string, unknown>)[type],
+			delegatedInput === undefined
+				? (descriptorMap as Record<string, unknown>)[type]
+				: type === delegatedInput.resourceType && delegatedDescriptor !== undefined
+					? delegatedDescriptor
+					: captureDelegatedDescriptor(descriptorMap, type),
 		);
 	for (const type of resourceTypes) {
 		const descriptor = descriptorEntries.get(type) as
@@ -1052,6 +1174,13 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 		if (descriptor?.resourceType !== type)
 			invalid(`descriptors.${type} must be the table descriptor of resource type "${type}"`);
 	}
+	// Each resource configuration, copied once before anything is awaited (as the kit then spreads it
+	// next to its adapter): a change to `definition.resources` afterwards reaches nothing.
+	const resourceConfigurations = new Map<string, BetterAuthSharingResource>();
+	for (const type of resourceTypes)
+		resourceConfigurations.set(type, {
+			...(definitionResources[type] as BetterAuthSharingResource),
+		});
 	// Delegated: the policy is canonicalized (validated, copied and frozen) once, here, and that one
 	// policy is what the anchor requirement is checked against and what Sharing is defined with.
 	let policy: RolebookPolicy = definitionOption.policy;
@@ -1075,8 +1204,13 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 		ormArm !== undefined
 			? ormArm.policyStore
 			: pgStorage !== undefined
-				? capturePolicyStore(pgStorage)
+				? capturePolicyStore(pgStorage, strict)
 				: undefined;
+	const reporter = options.onInternalError ?? defaultReporter;
+	// Read once: every core (with and without the delegated dispatch) gets the same limit.
+	const maxBodyBytes = options.maxBodyBytes;
+	const inspection = options.inspection;
+	const invitationTokens = options.invitationTokens;
 	const delegated = captureDelegated(
 		{
 			dialect,
@@ -1103,11 +1237,12 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 	// the executor has to be the one `createPgExecutor()` built over this very pool, which the plugin
 	// then requires to be Better Auth's `database` (`kit.database`). Checked before anything opens.
 	if (delegated !== undefined) await assertExecutorOfPool(pgExecutor, storagePool);
-	const reporter = options.onInternalError ?? defaultReporter;
-	// Read once: every core (with and without the delegated dispatch) gets the same limit.
-	const maxBodyBytes = options.maxBodyBytes;
-	const inspection = options.inspection;
 	if (typeof reporter !== "function") invalid("onInternalError must be a function");
+	// The server core's own range check, made here, before anything is opened or written: a
+	// versioned kit builds its core only after `migrations.apply()` has run the DDL and seeded the
+	// policy store, so the core's later refusal would come after those writes. Same error and
+	// message as the core's.
+	assertMaxBodyBytes(maxBodyBytes);
 
 	// SQLite: verify the raw Better Auth connection's file and policy, then open Rolebook's own
 	// worker connections to that file. Nothing here writes or runs DDL.
@@ -1211,14 +1346,14 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 		orm === undefined ? constructed : await guardOrm(constructed, orm, ormArm?.pool as object);
 	const resources: Record<string, SharingResourceConfiguration> = {};
 	for (const type of resourceTypes) {
-		const configuration = definitionResources[type] as BetterAuthSharingResource;
+		const configuration = resourceConfigurations.get(type) as BetterAuthSharingResource;
 		resources[type] = { ...configuration, adapter: built.adapters[type] as SharingAdapter };
 	}
 	const definition = defineSharing({ policy, resources });
 	const shared = {
 		definition,
 		identity,
-		invitationTokens: options.invitationTokens,
+		invitationTokens,
 		listingCursorKey,
 		...(inspection === undefined ? {} : { inspection }),
 		...sharingOptions,
@@ -1251,6 +1386,7 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 			sharingIdentity: shared.identity,
 			pageIdentity,
 			hasOrganizationMember,
+			tables,
 		});
 		LIFECYCLE.set(kit, {
 			versioned: false,
@@ -1276,7 +1412,32 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 		if (state !== "ready" || active === undefined) throw migrationsPendingError();
 		return active;
 	};
+	// Delegated, with `betterAuthTables.schema`: Better Auth's Kysely queries name `user` and `member`
+	// unqualified, resolved through the pool's `search_path`, while the kit's fences name them in
+	// that schema. Both must be one relation, or the fence could read a stale same-named table
+	// while Better Auth removes the member from another. Checked before `apply()` runs any DDL and
+	// on every readiness probe (the resolution can change when a table appears earlier on the path).
+	const sameBetterAuthRelations =
+		delegated !== undefined && tables.schema !== undefined
+			? async (): Promise<boolean> => {
+					const { rows } = await (executor as unknown as QueryExecutor).query(
+						"SELECT COALESCE(to_regclass($1) = to_regclass($2), false) AND COALESCE(to_regclass($3) = to_regclass($4), false) AS same",
+						[
+							quote(tables.user),
+							quotedTable(tables, tables.user),
+							quote(tables.member),
+							quotedTable(tables, tables.member),
+						],
+					);
+					return (rows[0] as { readonly same?: unknown } | undefined)?.same === true;
+				}
+			: undefined;
 	const initialize = async (): Promise<void> => {
+		if (sameBetterAuthRelations !== undefined && !(await sameBetterAuthRelations()))
+			throw new RolebookConfigurationError(
+				"IDENTITY_SCHEMA_MISMATCH",
+				`betterAuthTables.schema "${tables.schema}" must hold the "${tables.user}" and "${tables.member}" tables Better Auth's queries reach through the pool's search_path; the delegated membership fence would read other tables than Better Auth writes`,
+			);
 		// The existing idempotent policy-store and resource steps, then (once) versioned Sharing.
 		await built.migrations.apply();
 		if (state === "closed") throw kitClosedError();
@@ -1344,7 +1505,12 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 		adapters: Object.freeze({ ...built.adapters }) as BetterAuthSharingKit<TResources>["adapters"],
 		ready: hooked(
 			() => kit,
-			(): Promise<boolean> => (state === "ready" ? built.ready() : Promise.resolve(false)),
+			async (): Promise<boolean> => {
+				if (state !== "ready") return false;
+				if (sameBetterAuthRelations !== undefined && !(await sameBetterAuthRelations()))
+					return false;
+				return built.ready();
+			},
 		),
 		close: async (): Promise<void> => {
 			state = "closed";
@@ -1360,6 +1526,7 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 		sharingIdentity: shared.identity,
 		pageIdentity,
 		hasOrganizationMember,
+		tables,
 	});
 	LIFECYCLE.set(kit, { versioned: true, state: () => state });
 	if (built.delegated !== undefined) DELEGATION_CLEANUP.set(kit, built.delegated.cleanup);
@@ -1403,6 +1570,13 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 				enabled.has(input.operation) ? withDispatch.run(input) : plain.run(input),
 		});
 	}
+}
+
+/** The range `createSharingCore()` accepts for `maxBodyBytes`; absent (or `null`) is its default. */
+function assertMaxBodyBytes(value: unknown): void {
+	if (value === undefined || value === null) return;
+	if (!Number.isInteger(value) || (value as number) < 1 || (value as number) > 1_048_576)
+		throw new TypeError("maxBodyBytes must be an integer from 1 to 1048576");
 }
 
 /** The strict listing identity given to every adapter: the kit's identity and its page resolver. */
@@ -1548,7 +1722,7 @@ async function serveDelegated(
 	};
 }
 
-/** The `sharingOptions` fields a kit passes on to Sharing; any other key is refused. */
+/** The `sharingOptions` fields a kit with `delegated` passes on to Sharing; any other key is refused. */
 const SHARING_OPTION_KEYS: ReadonlySet<string> = new Set([
 	"clock",
 	"ids",
@@ -1559,14 +1733,37 @@ const SHARING_OPTION_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * `sharingOptions`, read once: only the declared fields, each an own data property, copied by name.
- * Any other key (such as `definition` or `identity`, which the kit itself supplies) is refused
- * (`INVALID_OPTIONS`) rather than spread over what the kit built, and so is a getter, unread.
+ * The options the kit itself gives Sharing from what it captured and validated: a `sharingOptions`
+ * key may never replace one of them.
  */
-function captureSharingOptions(given: unknown): Readonly<Record<string, unknown>> {
+const KIT_SUPPLIED_SHARING_KEYS: ReadonlySet<string> = new Set([
+	"definition",
+	"identity",
+	"listingCursorKey",
+]);
+
+/**
+ * `sharingOptions`, read once and copied; only the copy reaches Sharing.
+ *
+ * `strict` (a kit with `delegated`): only the declared fields, each an own data property, copied by
+ * name; any other key is refused (`INVALID_OPTIONS`), and so is a getter, unread. Without
+ * `delegated`, as in `@rolebook/better-auth` 1.1.0, every own enumerable property is copied once
+ * with ordinary reads (a getter runs once, and its value is used) and passed on, except that a key
+ * the kit supplies itself (`definition`, `identity`, `listingCursorKey`) is refused instead of
+ * replacing what the kit built and checked.
+ */
+function captureSharingOptions(given: unknown, strict: boolean): Readonly<Record<string, unknown>> {
 	if (given === undefined) return {};
 	if (typeof given !== "object" || given === null || Array.isArray(given))
 		invalid("sharingOptions must be an object");
+	if (!strict) {
+		// One spread: each own enumerable property (string or symbol key) read once.
+		const copy: Record<string | symbol, unknown> = { ...given };
+		for (const key of Object.keys(copy))
+			if (KIT_SUPPLIED_SHARING_KEYS.has(key))
+				invalid(`sharingOptions.${key} is supplied by the kit and cannot be replaced`);
+		return Object.freeze(copy);
+	}
 	const copy: Record<string, unknown> = {};
 	for (const key of Reflect.ownKeys(given)) {
 		if (typeof key !== "string" || !SHARING_OPTION_KEYS.has(key))
