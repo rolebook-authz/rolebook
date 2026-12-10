@@ -642,7 +642,7 @@ const tenantWideRevokers = new WeakMap<
  * the same relation check, subtree sweep and audit event as `revoke`, without the comparison
  * with `receivingAudience`. Never dispatch a request to it: `revoke` is the caller-facing path.
  */
-export function revokeDelegationGrantOfAnyAudience(
+export async function revokeDelegationGrantOfAnyAudience(
 	service: DelegationGrantService,
 	input: WriterInput & { readonly grantId: string },
 ): Promise<GrantWriteResult> {

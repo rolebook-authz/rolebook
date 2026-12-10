@@ -664,7 +664,7 @@ describe("grant service", () => {
 		}) => (result.ok ? "ok" : `${result.code}:${result.reason}`);
 		const snapshot = () => JSON.stringify([[...session.rows], session.audit, session.locks]);
 		const before = snapshot();
-		// A root for another audience is refused, keyed or not, and leaves no receipt to replay.
+		// A root for another audience is refused, and nothing is stored.
 		const foreignRoot = { delegate: bob, audience: "aud", bounds: bounds(), maxOnwardHops: 1 };
 		const issue = { session, tenantId: "t1", trustedActor: alice, dispatch: direct, policy };
 		const facts = { eligible: eligibleAll, resolveAnchor: resolveDefaultAnchor };
@@ -707,6 +707,17 @@ describe("grant service", () => {
 		expect(answer(await elsewhere.revoke({ ...issue, grantId: top.id }))).toBe(
 			"UNAVAILABLE:corrupt_chain",
 		);
+		expect(
+			answer(
+				await elsewhere.issueChild({
+					...issue,
+					...facts,
+					trustedActor: bob,
+					parentId: top.id,
+					request: { delegate: carol, bounds: bounds() },
+				}),
+			),
+		).toBe("UNAVAILABLE:corrupt_chain");
 		session.readGrant = read;
 		// Trusted host cleanup revokes across audiences, with revoke's relation check and audit.
 		const stranger = await revokeDelegationGrantOfAnyAudience(elsewhere, {
@@ -721,9 +732,9 @@ describe("grant service", () => {
 		});
 		expect(cleaned.ok && cleaned.revoked).toBe(2);
 		expect(session.audit.filter((event) => event.kind === "grant.revoked")).toHaveLength(1);
-		expect(() =>
+		await expect(
 			revokeDelegationGrantOfAnyAudience({} as never, { ...issue, grantId: top.id }),
-		).toThrow(TypeError);
+		).rejects.toThrow(TypeError);
 	});
 	describe("chain discovery and locking", () => {
 		const dispatch = (grantId: string, overrides: Record<string, unknown> = {}) => ({
@@ -3223,6 +3234,7 @@ describe("I-4 and I-2: trusted receivingAudience and checkDelegated", () => {
 			// ...and does NOT export partial-validation or uncomposed write-outcome building blocks.
 			const rootKeys = new Set(Object.keys(sharingRoot));
 			for (const internalOnly of [
+				"revokeDelegationGrantOfAnyAudience",
 				"validateChain",
 				"checkLeafSelection",
 				"structuralFault",

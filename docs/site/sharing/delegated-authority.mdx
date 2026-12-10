@@ -47,9 +47,10 @@ Delegated authority is fail-closed by default and enforces strict boundaries on 
 - **Trusted receiving audience.** `createDelegationGrantService()` takes `receivingAudience`
   strictly from trusted service configuration. Both the stored grant's audience and the caller's
   claimed `dispatch.audience` must match it, preventing cross-service replay. Grant writes are
-  bound to it as well: `issueRoot()` refuses a requested `audience` other than `receivingAudience`
-  (`REFUSED`, reason `audience`), and `issueChild()`, `narrow()` and `revoke()` answer a grant of
-  another audience like an unknown one (`REFUSED`, reason `unknown`). When several services with
+  bound to it as well: a new `issueRoot()` answers `REFUSED` for a requested `audience` other than
+  `receivingAudience`, and `issueChild()`, `narrow()` and `revoke()` answer `REFUSED` for a grant of
+  another audience, as for an unknown one. A keyed retry whose `idempotencyKey` is already recorded
+  is answered from that receipt first. When several services with
   different audiences share a grant store, issue and manage each grant through the service it names.
 - **Trusted anchor provenance and live incarnations.** Both grant issuance (`issueRoot`,
   `issueChild`) and resolution (`checkDelegated`) require a transaction-bound `resolveAnchor`

@@ -460,10 +460,12 @@ Each service therefore creates, narrows and revokes only grants for its own `rec
 (ROLEBOOK-155). Where several services with different audiences share one tenant's grant store, a
 grant is managed through the service it names, and a session at one service cannot issue for, or
 withdraw authority at, another. A keyed `issueRoot` or `issueChild` retry whose receipt was committed
-before this rule still replays that receipt. The one path that spans audiences is trusted host
-cleanup: `@rolebook/better-auth`'s member-removal cleanup revokes the removed user's grants of every
-audience in the organization, as each grant's issuer, through an internal entry point that no request
-reaches.
+before this rule still replays that receipt. `@rolebook/better-auth`'s member-removal cleanup is the
+one first-party path that spans audiences: it revokes the removed user's grants of every audience in
+the organization, as each grant's issuer, through an internal entry point. No delegated operation
+reaches that entry point and no caller chooses the grant it revokes; it runs only once the member row
+is gone. A host without that plugin whose own cleanup must revoke grants of several audiences calls
+`revoke` on a service configured for each.
 
 This is unrelated to the Sharing delegation ceiling below, which bounds what a manager may hand out.
 

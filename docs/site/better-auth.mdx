@@ -1112,7 +1112,7 @@ before any SQL:
 restarts. After a restart with the same values, grants are honored and a listing cursor still opens;
 with another `receivingAudience`, grants issued for the old one are neither honored nor listed, and
 cannot be narrowed, revoked or extended with a child grant here; member-removal cleanup still revokes
-them. `issueRoot` answers `REFUSED` for an `audience` other than `receivingAudience`. There
+them. A new `issueRoot` answers `REFUSED` for an `audience` other than `receivingAudience`. There
 is no attempt sealing, restore epoch or authority epoch to configure: the plugin serves no operation
 that uses one.
 
