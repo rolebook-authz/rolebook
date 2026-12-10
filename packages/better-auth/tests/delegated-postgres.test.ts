@@ -1757,6 +1757,202 @@ describe("delegated construction refusals (no database)", () => {
 		expect(kit.delegated?.operations).toEqual(["check", "listGrants"]);
 	});
 
+	test("a nested descriptor record must be a plain object of own data properties: getters are never invoked", async () => {
+		let invoked = 0;
+		const getter = {
+			get() {
+				invoked += 1;
+				return "app";
+			},
+			enumerable: true,
+		};
+		const withNested = (nested: Record<string, unknown>) => ({
+			descriptors: { project: { ...postgresDescriptor("app", "rb"), ...nested } },
+		});
+		// An array carrying a `schema` getter: before, it was passed on whole and the getter ran
+		// three times while the kit was built.
+		const array = Object.defineProperty([], "schema", getter);
+		expect(await refusal({}, {}, withNested({ hierarchyControl: array }))).toContain(
+			"descriptors.project.hierarchyControl must be a plain object",
+		);
+		// A record whose prototype is neither Object.prototype nor null, and null itself.
+		const inherited = Object.assign(Object.create({ schema: "app" }), {
+			prefix: "rolebook_control",
+		});
+		expect(await refusal({}, {}, withNested({ hierarchyControl: inherited }))).toContain(
+			"descriptors.project.hierarchyControl must be a plain object",
+		);
+		expect(await refusal({}, {}, withNested({ governance: null }))).toContain(
+			"descriptors.project.governance must be a plain object",
+		);
+		// A getter, enumerable or not, on a plain record; a non-enumerable data field; a symbol key.
+		expect(
+			await refusal(
+				{},
+				{},
+				withNested({ delegation: Object.defineProperty({}, "schema", getter) }),
+			),
+		).toContain("descriptors.project.delegation.schema must be a data property");
+		expect(
+			await refusal(
+				{},
+				{},
+				withNested({
+					governance: Object.defineProperty({}, "tablePrefix", { value: "rb_gov" }),
+				}),
+			),
+		).toContain("descriptors.project.governance.tablePrefix must be enumerable");
+		expect(
+			await refusal({}, {}, withNested({ hierarchyControl: { schema: "app", [Symbol("x")]: 1 } })),
+		).toContain("descriptors.project.hierarchyControl must have only string keys");
+		// A resourceColumns that is an object rather than a list.
+		expect(
+			await refusal(
+				{},
+				{},
+				withNested({ resourceColumns: Object.defineProperty({}, "0", getter) }),
+			),
+		).toContain("descriptors.project.resourceColumns must be a list");
+		expect(invoked).toBe(0);
+		// A null-prototype record is a plain object and is accepted.
+		const pool = unconnectedPool();
+		const options = delegatedKitOptions(pool, delegatedOptions());
+		(options as { descriptors: unknown }).descriptors = {
+			project: {
+				...postgresDescriptor("app", "rb"),
+				hierarchyControl: Object.assign(Object.create(null), { schema: "app" }),
+			},
+		};
+		const kit = await createBetterAuthSharing(options as never);
+		expect(kit.delegated?.operations.length).toBeGreaterThan(0);
+	});
+
+	test("the selected descriptor entry is read only once; every other entry is read once", async () => {
+		const pool = unconnectedPool();
+		const reads = new Map<PropertyKey, number>();
+		const counting = (target: Record<string, unknown>) =>
+			new Proxy(target, {
+				get(object, key, receiver) {
+					reads.set(key, (reads.get(key) ?? 0) + 1);
+					return Reflect.get(object, key, receiver);
+				},
+			});
+		// Delegated: the snapshot reads the selected entry through its property descriptor only.
+		const delegatedKit = delegatedKitOptions(pool, delegatedOptions());
+		(delegatedKit as { descriptors: unknown }).descriptors = counting({
+			project: postgresDescriptor("app", "rb"),
+		});
+		await createBetterAuthSharing(delegatedKit as never);
+		expect(reads.get("project") ?? 0).toBe(0);
+		// Without delegated: each entry is read exactly once.
+		reads.clear();
+		const plain = delegatedKitOptions(pool, undefined);
+		(plain as { descriptors: unknown }).descriptors = counting({
+			project: postgresDescriptor("app", "rb"),
+		});
+		await createBetterAuthSharing(plain as never);
+		expect(reads.get("project")).toBe(1);
+	});
+
+	test("listingCursorKey is copied once: a getter or a hole in a key list is refused, unread", async () => {
+		let invoked = 0;
+		const getterList = Object.defineProperty([LISTING_KEY, LISTING_KEY], 1, {
+			get() {
+				invoked += 1;
+				return LISTING_KEY;
+			},
+			enumerable: true,
+		});
+		const pool = unconnectedPool();
+		const attempt = async (listingCursorKey: unknown) => {
+			const error = await createBetterAuthSharing({
+				...delegatedKitOptions(pool, undefined),
+				listingCursorKey,
+			} as never).then(
+				() => undefined,
+				(caught: unknown) => caught,
+			);
+			expect(error).toBeInstanceOf(RolebookConfigurationError);
+			expect((error as RolebookConfigurationError).code).toBe("INVALID_OPTIONS");
+			return (error as Error).message;
+		};
+		expect(await attempt(getterList)).toContain("listingCursorKey.1 must be a data property");
+		const holed: string[] = [LISTING_KEY, LISTING_KEY, LISTING_KEY];
+		delete holed[1];
+		expect(await attempt(holed)).toContain("listingCursorKey must be a dense list");
+		expect(invoked).toBe(0);
+		// A key list changed while the kit is being built is not read again.
+		const keys = [LISTING_KEY];
+		const building = createBetterAuthSharing({
+			...delegatedKitOptions(pool, undefined),
+			listingCursorKey: keys,
+		} as never);
+		keys[0] = "";
+		await building;
+	});
+
+	test("sharingOptions passes only its declared fields: definition or identity there is refused", async () => {
+		const pool = unconnectedPool();
+		let invoked = 0;
+		const attempt = async (sharingOptions: unknown, delegated = true) => {
+			const error = await createBetterAuthSharing({
+				...delegatedKitOptions(pool, delegated ? delegatedOptions() : undefined),
+				sharingOptions,
+			} as never).then(
+				() => undefined,
+				(caught: unknown) => caught,
+			);
+			expect(error).toBeInstanceOf(RolebookConfigurationError);
+			expect((error as RolebookConfigurationError).code).toBe("INVALID_OPTIONS");
+			return (error as Error).message;
+		};
+		expect(await attempt({ definition: { policy, resources } })).toContain(
+			"sharingOptions.definition is not an option",
+		);
+		expect(await attempt({ identity: {} }, false)).toContain(
+			"sharingOptions.identity is not an option",
+		);
+		expect(
+			await attempt(
+				Object.defineProperty({}, "clock", {
+					get() {
+						invoked += 1;
+						return { now: () => new Date() };
+					},
+					enumerable: true,
+				}),
+			),
+		).toContain("sharingOptions.clock must be a data property");
+		expect(invoked).toBe(0);
+		// The declared fields still pass.
+		await createBetterAuthSharing({
+			...delegatedKitOptions(pool, undefined),
+			sharingOptions: { mutationRetries: 2 },
+		} as never);
+	});
+
+	test("without delegated, an accessor policy.resources is refused by Sharing and never invoked", async () => {
+		const pool = unconnectedPool();
+		let invoked = 0;
+		const accessorPolicy = Object.defineProperty({ ...policy }, "resources", {
+			get() {
+				invoked += 1;
+				return policy.resources;
+			},
+			enumerable: true,
+		});
+		const options = delegatedKitOptions(pool, undefined);
+		const error = await createBetterAuthSharing({
+			...options,
+			definition: { policy: accessorPolicy, resources },
+		} as never).then(
+			() => undefined,
+			(caught: unknown) => caught,
+		);
+		expect(error).toBeInstanceOf(Error);
+		expect(invoked).toBe(0);
+	});
+
 	test("SQLite is refused at construction: PostgreSQL-only for now", async () => {
 		const { database } = fileDatabase();
 		const sqlite = await createBetterAuthSharing(

@@ -454,14 +454,43 @@ function invalid(message: string): never {
 	throw new RolebookConfigurationError("INVALID_OPTIONS", message);
 }
 
-function captureListingKey(
-	key: CreateBetterAuthSharingOptions["listingCursorKey"],
-): CreateBetterAuthSharingOptions["listingCursorKey"] {
-	const ok = (value: unknown) =>
-		(typeof value === "string" && value.length > 0) || value instanceof Uint8Array;
-	if (ok(key)) return key;
-	if (Array.isArray(key) && key.length > 0 && key.every(ok)) return key;
-	return invalid("listingCursorKey is required: a key or a non-empty ordered list of keys");
+/** More keys than this is not a rotation list; refused before reading its entries. */
+const MAX_LISTING_KEYS = 1024;
+
+/**
+ * `listingCursorKey`, read once and copied: a string as is, a `Uint8Array` as a fresh copy of its
+ * bytes, a list as a frozen dense copy of its entries (each an own data property, read through its
+ * property descriptor, so a getter is refused without being invoked, and so is a hole). Only the
+ * copy is handed to Sharing, so the key that was checked is the key that seals and opens cursors,
+ * and a caller that mutates its key or list afterwards changes nothing.
+ */
+function captureListingKey(key: unknown): CreateBetterAuthSharingOptions["listingCursorKey"] {
+	const refuse = (): never =>
+		invalid("listingCursorKey is required: a key or a non-empty ordered list of keys");
+	const one = (value: unknown): string | Uint8Array => {
+		if (typeof value === "string" && value.length > 0) return value;
+		if (value instanceof Uint8Array) {
+			try {
+				// Throws for anything without a typed array's internal slots, such as a proxy.
+				return Uint8Array.prototype.slice.call(value);
+			} catch {
+				return refuse();
+			}
+		}
+		return refuse();
+	};
+	if (!Array.isArray(key)) return one(key);
+	const length = ownData(key, "length", "listingCursorKey");
+	if (typeof length !== "number" || length === 0 || length > MAX_LISTING_KEYS) return refuse();
+	const copy: (string | Uint8Array)[] = [];
+	for (let index = 0; index < length; index += 1) {
+		// One property descriptor per index: the density check and the value are the same read.
+		const entry = Object.getOwnPropertyDescriptor(key, index);
+		if (entry === undefined) invalid("listingCursorKey must be a dense list");
+		if (!("value" in entry)) invalid(`listingCursorKey.${index} must be a data property`);
+		copy.push(one(entry.value));
+	}
+	return Object.freeze(copy);
 }
 
 /**
@@ -680,9 +709,14 @@ const DESCRIPTOR_KEYS: readonly string[] = [
 /** More entries than this is not a list of column names; refused before reading. */
 const MAX_DESCRIPTOR_LIST = 1024;
 
-/** A dense, frozen copy of an array of own data entries, or `value` unchanged if it is no array. */
+/**
+ * A dense, frozen copy of an array of own data entries. A string (a table name) is returned as is,
+ * `undefined` stays absent, and any other value is refused: an object that is not an array could
+ * carry getters a later reader would invoke.
+ */
 function ownDataList(value: unknown, where: string): unknown {
-	if (!Array.isArray(value)) return value;
+	if (value === undefined || typeof value === "string") return value;
+	if (!Array.isArray(value)) invalid(`${where} must be a list`);
 	const length = ownData(value, "length", where);
 	if (typeof length !== "number" || length > MAX_DESCRIPTOR_LIST)
 		invalid(`${where} lists too many entries`);
@@ -697,13 +731,28 @@ function ownDataList(value: unknown, where: string): unknown {
 	return Object.freeze(copy);
 }
 
-/** A frozen copy of the named own data fields of `value`, or `value` unchanged if no object. */
-function ownDataRecord(value: unknown, keys: readonly string[], where: string): unknown {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) return value;
+/**
+ * A frozen copy of a nested descriptor record (`hierarchyControl`, `governance`, `delegation`), or
+ * `undefined` when it is absent. Anything else must be a plain object: not an array, not `null`,
+ * with `Object.prototype` or `null` as its prototype, and only own enumerable data properties under
+ * string keys. Every property is read once through its descriptor, so a getter is refused without
+ * being invoked, and only the copy is passed on.
+ */
+function ownDataRecord(value: unknown, where: string): unknown {
+	if (value === undefined) return undefined;
+	if (typeof value !== "object" || value === null || Array.isArray(value))
+		invalid(`${where} must be a plain object`);
+	const prototype = Object.getPrototypeOf(value);
+	if (prototype !== Object.prototype && prototype !== null)
+		invalid(`${where} must be a plain object`);
 	const copy: Record<string, unknown> = {};
-	for (const key of keys) {
-		const field = ownData(value, key, where);
-		if (field !== undefined) copy[key] = field;
+	for (const key of Reflect.ownKeys(value)) {
+		if (typeof key !== "string") invalid(`${where} must have only string keys`);
+		const field = Object.getOwnPropertyDescriptor(value, key);
+		if (field === undefined) continue;
+		if (!("value" in field)) invalid(`${where}.${key} must be a data property`);
+		if (field.enumerable !== true) invalid(`${where}.${key} must be enumerable`);
+		copy[key] = field.value;
 	}
 	return Object.freeze(copy);
 }
@@ -740,20 +789,10 @@ function captureDelegatedDescriptor(
 	copy.table = ownDataList(copy.table, `${where}.table`);
 	copy.resourceColumns = ownDataList(copy.resourceColumns, `${where}.resourceColumns`);
 	if (copy.resourceColumns === undefined) delete copy.resourceColumns;
-	copy.hierarchyControl = ownDataRecord(
-		copy.hierarchyControl,
-		["schema", "prefix"],
-		`${where}.hierarchyControl`,
-	);
-	if (copy.hierarchyControl === undefined) delete copy.hierarchyControl;
-	copy.governance = ownDataRecord(copy.governance, ["tablePrefix"], `${where}.governance`);
-	if (copy.governance === undefined) delete copy.governance;
-	copy.delegation = ownDataRecord(
-		copy.delegation,
-		["tablePrefix", "schema"],
-		`${where}.delegation`,
-	);
-	if (copy.delegation === undefined) delete copy.delegation;
+	for (const nested of ["hierarchyControl", "governance", "delegation"] as const) {
+		copy[nested] = ownDataRecord(copy[nested], `${where}.${nested}`);
+		if (copy[nested] === undefined) delete copy[nested];
+	}
 	return Object.freeze(copy) as unknown as PostgresResourceDescriptor;
 }
 
@@ -989,16 +1028,23 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 		);
 	const mapWorkspaceAssignments = options.mapWorkspaceAssignments;
 	const listingCursorKey = captureListingKey(options.listingCursorKey);
+	const sharingOptions = captureSharingOptions(options.sharingOptions);
 	const definitionOption = options.definition;
 	const definitionResources = definitionOption?.resources;
 	const resourceTypes = Object.keys(definitionResources ?? {});
 	if (resourceTypes.length === 0) invalid("definition.resources must name at least one resource");
 	if (typeof descriptorMap !== "object" || descriptorMap === null)
 		invalid("descriptors must map every resource type to its table descriptor");
-	// Each enumerable entry read once; the delegated one is replaced by its snapshot.
-	const descriptorEntries = new Map<string, unknown>(Object.entries(descriptorMap));
-	if (delegatedDescriptor !== undefined)
-		descriptorEntries.set(delegatedInput?.resourceType as string, delegatedDescriptor);
+	// Each own enumerable entry read once, in the map's order. The entry `delegated` selects is not
+	// read again: its snapshot (captureDelegatedDescriptor) stands in its place.
+	const descriptorEntries = new Map<string, unknown>();
+	for (const type of Object.keys(descriptorMap))
+		descriptorEntries.set(
+			type,
+			delegatedDescriptor !== undefined && type === delegatedInput?.resourceType
+				? delegatedDescriptor
+				: (descriptorMap as Record<string, unknown>)[type],
+		);
 	for (const type of resourceTypes) {
 		const descriptor = descriptorEntries.get(type) as
 			| { readonly resourceType?: unknown }
@@ -1036,9 +1082,15 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 			dialect,
 			teams: teamsOption,
 			descriptors: descriptorEntries,
-			policyResources: policy.resources as Readonly<
-				Record<string, { readonly parent?: unknown } | undefined>
-			>,
+			// Read only on the delegated path, from the policy canonicalized above. A kit without
+			// `delegated` leaves the caller's policy to Sharing (Core's validation refuses an
+			// accessor there without invoking it), so nothing here may read it first.
+			policyResources:
+				delegatedInput === undefined
+					? {}
+					: (policy.resources as Readonly<
+							Record<string, { readonly parent?: unknown } | undefined>
+						>),
 			descriptor: delegatedDescriptor,
 		},
 		delegatedInput,
@@ -1169,7 +1221,7 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 		invitationTokens: options.invitationTokens,
 		listingCursorKey,
 		...(inspection === undefined ? {} : { inspection }),
-		...options.sharingOptions,
+		...sharingOptions,
 	} as CreateSharingOptions<SharingResourceConfigurations>;
 	// 5–7, static: Sharing, the shared server core (decoding, dispatch and error mapping live only
 	// there), then the frozen kit with its migration plan, schema registration and readiness.
@@ -1494,6 +1546,37 @@ async function serveDelegated(
 			? { code: "REFUSED" }
 			: { ok: false, code: "REFUSED" };
 	};
+}
+
+/** The `sharingOptions` fields a kit passes on to Sharing; any other key is refused. */
+const SHARING_OPTION_KEYS: ReadonlySet<string> = new Set([
+	"clock",
+	"ids",
+	"mutationRetries",
+	"mutationBackoffMs",
+	"mutationWait",
+	"maxInvitationTtlMs",
+]);
+
+/**
+ * `sharingOptions`, read once: only the declared fields, each an own data property, copied by name.
+ * Any other key (such as `definition` or `identity`, which the kit itself supplies) is refused
+ * (`INVALID_OPTIONS`) rather than spread over what the kit built, and so is a getter, unread.
+ */
+function captureSharingOptions(given: unknown): Readonly<Record<string, unknown>> {
+	if (given === undefined) return {};
+	if (typeof given !== "object" || given === null || Array.isArray(given))
+		invalid("sharingOptions must be an object");
+	const copy: Record<string, unknown> = {};
+	for (const key of Reflect.ownKeys(given)) {
+		if (typeof key !== "string" || !SHARING_OPTION_KEYS.has(key))
+			invalid(`sharingOptions.${String(key)} is not an option`);
+	}
+	for (const key of SHARING_OPTION_KEYS) {
+		const value = ownData(given, key, "sharingOptions");
+		if (value !== undefined) copy[key] = value;
+	}
+	return Object.freeze(copy);
 }
 
 /** Options the factory read once, handed to the dialect builders instead of being read again. */

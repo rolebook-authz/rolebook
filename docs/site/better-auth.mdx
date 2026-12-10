@@ -1119,6 +1119,10 @@ before any SQL:
   its `table` or `resourceColumns`, or a field of its `hierarchyControl`, `governance` or
   `delegation`) is a getter or inherited rather than an own data property (it is refused without
   being called);
+- a `resourceType` whose descriptor has a `hierarchyControl`, `governance` or `delegation` that is
+  present but not a plain object (an array, `null`, or an object whose prototype is neither
+  `Object.prototype` nor `null`), or that has a symbol key or a non-enumerable field, or a
+  `resourceColumns` that is not a list;
 - a missing `receivingAudience`, or one longer than 128 characters; a model or registry Sharing refuses;
 - no `resolveAnchor` while the policy gives `resourceType` an ancestor type without a descriptor.
 - a `delegated` option, or any of its fields or `operations` entries, that is a getter or inherited
@@ -1129,7 +1133,8 @@ The factory reads `delegated`, a copy of its `operations` and each of its fields
 awaits anything, and builds the kit from that copy: changing the object afterwards changes nothing.
 It copies the descriptor `resourceType` selects the same way, and validates it, builds its storage
 adapter, names the delegated tables and plans their migrations and rollback from that one copy, so
-they always name the same schema. The policy is validated and frozen once too, and the anchor
+they always name the same schema. The `descriptors` map's other entries are each read once, and the
+selected entry is not read again. The policy is validated and frozen once too, and the anchor
 requirement is checked against the same policy Sharing is defined with.
 
 `receivingAudience` and the kit's `listingCursorKey` must be the same on every instance and across
@@ -1407,6 +1412,12 @@ interface CreateBetterAuthSharingOptions<TResources extends BetterAuthSharingRes
   readonly sharingOptions?: Pick<CreateSharingOptions, "clock" | "ids" | "mutationRetries" | "mutationBackoffMs" | "mutationWait" | "maxInvitationTtlMs">;
 }
 ```
+
+`listingCursorKey` is read once and copied: a `Uint8Array` as a copy of its bytes, a list as a copy
+of its entries, each of which must be an own data property (a getter is refused without being
+called, and so is a hole). `sharingOptions` passes only the six fields its type names, each read
+once as an own data property; any other key, such as `definition` or `identity`, is refused rather
+than spread over what the kit supplies. Both refusals are `INVALID_OPTIONS`.
 
 ### `createBetterAuthSharing`
 
