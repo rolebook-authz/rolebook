@@ -9,10 +9,12 @@
  *
  * Every PostgreSQL test owns one fresh schema `rbdz_<random>` (and, where it needs one, a second
  * database or role), all removed at the end. Runs only with `ROLEBOOK_POSTGRES_TEST_URL`; the
- * refusals before I/O run without it. Tests that need CREATEDB, CREATEROLE or the citext extension
- * are skipped without them, and with `ROLEBOOK_REQUIRE_POSTGRES` set a missing capability fails the
- * suite instead. Concurrency tests synchronize on a backend PostgreSQL reports as blocked
- * (`pg_blocking_pids()`), never on elapsed time.
+ * refusals before I/O run without it. A second database and a throwaway role are created by the
+ * fixture-setup role of `ROLEBOOK_POSTGRES_SETUP_URL` (see `pg-setup.ts`), never by the test role;
+ * tests that need CREATEDB, CREATEROLE or the citext extension are skipped without them, and with
+ * `ROLEBOOK_REQUIRE_POSTGRES` set a missing capability fails the suite instead. Concurrency tests
+ * synchronize on a backend PostgreSQL reports as blocked (`pg_blocking_pids()`), never on elapsed
+ * time.
  */
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
@@ -95,38 +97,19 @@ import {
 	renamedPgSchema,
 	sqliteSchema,
 } from "./orm/drizzle-schema.js";
+import {
+	createScratchDatabase,
+	createScratchRole,
+	requireSetupCapabilities,
+	SETUP_CAPS,
+} from "./pg-setup.js";
 import { migrateBetterAuth, POSTGRES_URL } from "./pg.js";
 
 const TIMEOUT = 60_000;
 const PROJECT = { type: "project", id: "p1" } as const;
-const REQUIRED = /^(1|true|yes|on)$/i.test(process.env.ROLEBOOK_REQUIRE_POSTGRES?.trim() ?? "");
 
-/** What the test role may do on the test server; a missing capability skips (or, required, fails). */
-const CAPS = await (async () => {
-	if (POSTGRES_URL === undefined) return { createdb: false, createrole: false, citext: false };
-	const client = new pg.Client({ connectionString: POSTGRES_URL });
-	await client.connect();
-	try {
-		const { rows } = await client.query(
-			`SELECT r.rolsuper OR r.rolcreatedb AS createdb, r.rolsuper OR r.rolcreaterole AS createrole,
-  EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'citext') AS citext
-FROM pg_roles r WHERE r.rolname = current_user`,
-		);
-		return {
-			createdb: rows[0]?.createdb === true,
-			createrole: rows[0]?.createrole === true,
-			citext: rows[0]?.citext === true,
-		};
-	} finally {
-		await client.end();
-	}
-})();
-if (REQUIRED && POSTGRES_URL !== undefined)
-	for (const [capability, present] of Object.entries(CAPS))
-		if (!present)
-			throw new Error(
-				`ROLEBOOK_REQUIRE_POSTGRES is set but the test server lacks ${capability}, which the Drizzle suite needs`,
-			);
+requireSetupCapabilities("Drizzle");
+const CAPS = SETUP_CAPS;
 const WITH_PG = POSTGRES_URL !== undefined;
 
 function suffix(): string {
@@ -771,19 +754,17 @@ async function withSchema<T>(
 }
 
 /** A second database on the server, with a pool to it; dropped by the returned cleanup. */
-async function otherDatabase(ctx: Ctx): Promise<{ readonly pool: pg.Pool; drop(): Promise<void> }> {
-	const name = `rbdz_db_${suffix()}`;
-	await ctx.admin.query(`CREATE DATABASE "${name}"`);
-	const url = new URL(POSTGRES_URL as string);
-	url.pathname = `/${name}`;
-	const pool = new pg.Pool({ connectionString: url.toString(), max: 4 });
+async function otherDatabase(): Promise<{ readonly pool: pg.Pool; drop(): Promise<void> }> {
+	// Created and dropped by the setup role (pg-setup.ts); the pool connects as the test role.
+	const scratch = await createScratchDatabase(`rbdz_db_${suffix()}`);
+	const pool = new pg.Pool({ connectionString: scratch.url, max: 4 });
 	return {
 		pool,
 		drop: async () => {
 			try {
 				await pool.end();
 			} finally {
-				await ctx.admin.query(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`);
+				await scratch.drop();
 			}
 		},
 	};
@@ -891,7 +872,7 @@ describe.skipIf(!WITH_PG)("Drizzle on PostgreSQL: startup proofs", () => {
 		"two databases on the same server are DATABASE_MISMATCH, and nothing is created in either",
 		async () => {
 			await withSchema(async (ctx) => {
-				const other = await otherDatabase(ctx);
+				const other = await otherDatabase();
 				try {
 					// Better Auth's tables exist in the other database too, so only the proof can tell.
 					await migrateBetterAuth(other.pool);
@@ -917,7 +898,7 @@ describe.skipIf(!WITH_PG)("Drizzle on PostgreSQL: startup proofs", () => {
 		"the advisory-lock proof alone refuses another database that reports this database's identity",
 		async () => {
 			await withSchema(async (ctx) => {
-				const other = await otherDatabase(ctx);
+				const other = await otherDatabase();
 				try {
 					const real = drizzleBindingInternals(
 						createDrizzlePostgresAuthBinding({
@@ -1484,13 +1465,10 @@ WHERE n.nspname = $1 AND c.relname IN ('user', 'member') AND a.attname IN ('id',
 		"a pool role without the privileges the fences need is IDENTITY_SCHEMA_MISMATCH",
 		async () => {
 			await withSchema(async (ctx) => {
-				const role = `rbdz_role_${suffix()}`;
-				await ctx.admin.query(`CREATE ROLE "${role}" NOLOGIN`);
-				await ctx.admin.query(`GRANT "${role}" TO CURRENT_USER`);
-				ctx.onCleanup(async () => {
-					await ctx.admin.query(`DROP OWNED BY "${role}"`);
-					await ctx.admin.query(`DROP ROLE "${role}"`);
-				});
+				// Created by the setup role and granted to the test role (pg-setup.ts).
+				const scratch = await createScratchRole(`rbdz_role_${suffix()}`, ctx.schema);
+				const role = scratch.name;
+				ctx.onCleanup(() => scratch.drop(ctx.admin));
 				const limited = ctx.connect(4, `-c role=${role}`);
 				const check = async (expected: string | undefined) => {
 					const attempt = ctx.kit(ctx.binding(), { pool: limited });
@@ -1556,7 +1534,7 @@ WHERE n.nspname = $1 AND c.relname IN ('user', 'member') AND a.attname IN ('id',
 		"the proofs run again before migration DDL: a pool that now reaches another database, or a broken catalog, applies nothing",
 		async () => {
 			await withSchema(async (ctx) => {
-				const other = await otherDatabase(ctx);
+				const other = await otherDatabase();
 				try {
 					// The kit's pool is a switch: the proven pool at construction, then another.
 					let current: { connect(): Promise<unknown> } = ctx.pool;
