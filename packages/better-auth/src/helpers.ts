@@ -17,6 +17,7 @@ import {
 	type AnyBetterAuthSharingKit,
 	isKit,
 	kitLifecycle,
+	kitOrmBinding,
 	type RolebookMigrationPlan,
 } from "./factory.js";
 import { BETTER_AUTH_SUBJECT_TYPE } from "./plugin.js";
@@ -24,7 +25,13 @@ import { BETTER_AUTH_SUBJECT_TYPE } from "./plugin.js";
 /** The parts of a Better Auth instance the helpers read. */
 export interface RolebookAuthLike {
 	readonly options: { readonly plugins?: readonly unknown[] };
-	/** Better Auth's initialization; `getRolebookMigrations(auth).apply()` awaits it first. */
+	/**
+	 * Better Auth's initialization; `getRolebookMigrations(auth).apply()` awaits it first, so
+	 * `rolebook(kit)`'s init checks pass before any DDL. Required when the kit was built by
+	 * `createDrizzleBetterAuthSharing()` or `createPrismaBetterAuthSharing()` (their init checks gate
+	 * the DDL; without it `apply()` rejects with a `TypeError`). For a kit on Better Auth's built-in
+	 * Kysely database it may be left out: the plan is then the kit's own `migrations`, as before.
+	 */
 	readonly $context?: PromiseLike<unknown>;
 	/**
 	 * Only the `rolebook()` plugin's server-only `rolebookSession` endpoint is called, looked up at
@@ -85,10 +92,17 @@ function kitOf(auth: RolebookAuthLike): AnyBetterAuthSharingKit {
  * Better Auth's initialization (`auth.$context`), so `rolebook(kit)`'s init checks have passed
  * before any DDL; a rejected initialization rejects `apply()` with the same error and nothing is
  * created. Initialization reads no Rolebook table, so this works before Rolebook's tables exist.
+ * An `auth` without `$context` (a structural `RolebookAuthLike`) gets the kit's own `migrations`
+ * when the kit is on Better Auth's built-in Kysely database, and a plan whose `apply()` rejects
+ * with a `TypeError` when it is a Drizzle or Prisma kit.
  */
 export function getRolebookMigrations(auth: RolebookAuthLike): RolebookMigrationPlan {
-	const migrations = kitOf(auth).migrations;
+	const kit = kitOf(auth);
+	const migrations = kit.migrations;
 	const context = (auth as { readonly $context?: unknown }).$context;
+	// A structural instance without `$context` on a Kysely kit: the kit's own plan, as in 1.x. The
+	// Drizzle and Prisma kits' init checks gate their DDL, so they need it (`run` refuses below).
+	if (context === undefined && kitOrmBinding(kit) === undefined) return migrations;
 	const run = async (): Promise<void> => {
 		if (
 			(typeof context !== "object" && typeof context !== "function") ||

@@ -1678,6 +1678,28 @@ WHERE n.nspname = $1 AND c.relname IN ('user', 'member') AND a.attname IN ('id',
 	);
 
 	test(
+		"a Drizzle kit's migration plan needs Better Auth's initialization: without auth.$context apply() is a TypeError and creates nothing",
+		async () => {
+			await withSchema(async (ctx) => {
+				const binding = ctx.binding();
+				const kit = await ctx.kit(binding);
+				const auth = ctx.auth(kit, binding.database);
+				const structural = { options: auth.options, api: auth.api };
+				let error: unknown;
+				try {
+					await getRolebookMigrations(structural as never).apply();
+				} catch (caught) {
+					error = caught;
+				}
+				expect(error).toBeInstanceOf(TypeError);
+				expect((error as Error).message).toContain("auth.$context");
+				expect(await ctx.rolebookRelations()).toEqual([]);
+			});
+		},
+		TIMEOUT,
+	);
+
+	test(
 		"the collision inventory covers every relation the migrations create by name, governance's and delegation's (created in code) included",
 		async () => {
 			await withSchema(async (ctx) => {

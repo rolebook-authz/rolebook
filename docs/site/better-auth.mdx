@@ -1261,6 +1261,10 @@ The explicit migration plan of the kit registered on `auth`. Its `apply()` first
 Auth or Rolebook rejects the configuration, `apply()` rejects with that error and creates nothing.
 Initialization reads no Rolebook table, so this works on a new database where Better Auth's tables
 exist and Rolebook's do not. Concurrent `apply()` calls on one kit's plan are one application.
+`$context` is required when the kit was built by `createDrizzleBetterAuthSharing()` or
+`createPrismaBetterAuthSharing()`: without it, `apply()` rejects with a `TypeError` and creates
+nothing. For a kit on Better Auth's built-in Kysely database, a structural `RolebookAuthLike`
+without `$context` gets the kit's own `migrations`, as in 1.x.
 
 ### `RolebookAuthLike`
 

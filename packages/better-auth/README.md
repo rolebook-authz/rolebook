@@ -618,7 +618,10 @@ await getRolebookMigrations(auth).apply();
 ```
 
 The plan has `steps` and `compile()` for review, `apply()`, and `rollback({ dropAudit })`, which
-keeps audit tables unless asked and reports `dataLoss`. Every step is idempotent. No DDL runs at
+keeps audit tables unless asked and reports `dataLoss`. `apply()` first awaits `auth.$context`, so
+`rolebook(kit)`'s init checks pass before any DDL; a Drizzle or Prisma kit requires it (without it
+`apply()` is a `TypeError`), while a structural object without `$context` on a Kysely kit gets the
+kit's own `migrations`, as in 1.x. Every step is idempotent. No DDL runs at
 startup or during requests; until `apply()` has run, the operations answer
 `503 SHARING_SCHEMA_UNAVAILABLE`.
 
