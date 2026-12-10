@@ -30,7 +30,8 @@ Rolebook is not on npm yet, and the npm package named `rolebook` is an unrelated
 not install it. The application provides the peers: `better-auth >=1.7.14 <1.8`, `rolebook ^4` and
 `@rolebook/sharing` (required by every entry except `/core`: the plugin, the SQL adapters and
 `@rolebook/server/core` must share one Sharing module instance, so it is a peer, marked optional only
-for the Sharing-free `/core` entry); for the server, the SQL adapter you use (`@rolebook/sharing-postgres` or
+for the Sharing-free `/core` entry); for the server, the SQL adapter you use (`@rolebook/sharing-postgres`
+`^1.2.0`, whose migrations declare the relations the Drizzle and Prisma kits check for collisions, or
 `@rolebook/sharing-sqlite`) and optionally `@rolebook/teams`; for the browser entries,
 `@rolebook/client`, `nanostores`, and for React, `@rolebook/react` and `react >=18.3 <20`.
 `@rolebook/server`, `@rolebook/http` and `@rolebook/sharing-better-auth` are dependencies. The root

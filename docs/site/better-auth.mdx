@@ -30,7 +30,9 @@ nothing in a request body, a client-side scope or a `customSession` projection s
 
 Every entry needs `better-auth` `>=1.7.14 <1.8` with the organization plugin and server-side
 sessions, and `@rolebook/core`. The `/core` entry needs nothing else. The Sharing entries also need
-the mandatory `@rolebook/sharing` peer and the SQL adapter the application uses, the `/drizzle`
+the mandatory `@rolebook/sharing` peer and the SQL adapter the application uses
+(`@rolebook/sharing-postgres` `^1.2.0`, whose migrations declare the relations the Drizzle and Prisma
+kits check for collisions, or `@rolebook/sharing-sqlite`), the `/drizzle`
 entry `drizzle-orm` `^0.45.2`, the `/prisma` entry an application-generated Prisma ORM client
 (`@prisma/client` and `@prisma/adapter-pg` `~7.10.1`), and the browser entries `@rolebook/client`, `nanostores` and (React) `@rolebook/react` with `react` `>=18.3 <20`.
 
