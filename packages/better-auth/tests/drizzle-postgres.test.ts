@@ -74,6 +74,7 @@ import {
 	createPostgresBetterAuthSharing,
 	type PostgresBetterAuthSharingKit,
 } from "../src/postgres.js";
+import { attemptAll, captureOutcome, settleOutcome } from "./fixture-cleanup.js";
 import {
 	Agent,
 	type Auth,
@@ -727,11 +728,10 @@ async function withSchema<T>(
 			return rows[0].n as number;
 		},
 	};
-	// Every cleanup runs even when one fails. A failed cleanup (a scratch role or database left
-	// behind) then fails a test that passed; a failing test keeps its own error.
-	const failures: unknown[] = [];
-	let result: T;
-	try {
+	// Every cleanup step runs even when one fails, the schema drop and admin.end() included. A failed
+	// cleanup (a scratch role or database left behind) then fails a test that passed; a failing test
+	// keeps its own error, with the cleanup failures attached (fixture-cleanup.ts).
+	const outcome = await captureOutcome(async () => {
 		if (options.migrate !== false) {
 			// Better Auth's tables (by its own migration) and the application's table exist first.
 			await migrateBetterAuth(pool, renamed ? RENAMED_PHYSICAL : {});
@@ -739,25 +739,19 @@ async function withSchema<T>(
 				"CREATE TABLE project (workspace_id text NOT NULL, id text NOT NULL, version text NOT NULL, PRIMARY KEY (workspace_id, id))",
 			);
 		}
-		result = await run(ctx);
-	} finally {
-		while (cleanups.length > 0) {
-			try {
-				await cleanups.pop()?.();
-			} catch (error) {
-				failures.push(error);
-			}
-		}
-		for (const created of pools) await created.end().catch(() => {});
-		try {
-			await admin.query(`DROP SCHEMA "${schema}" CASCADE`);
-		} finally {
-			await admin.end();
-		}
-	}
-	if (failures.length > 0)
-		throw new AggregateError(failures, `test fixture cleanup failed in ${schema}`);
-	return result;
+		return run(ctx);
+	});
+	const failures: unknown[] = [];
+	await attemptAll(
+		[
+			...cleanups.reverse(),
+			...pools.map((created) => () => created.end()),
+			() => admin.query(`DROP SCHEMA "${schema}" CASCADE`),
+			() => admin.end(),
+		],
+		failures,
+	);
+	return settleOutcome(`test fixture in ${schema}`, outcome, failures);
 }
 
 /** A second database on the server, with a pool to it; dropped by the returned cleanup. */
