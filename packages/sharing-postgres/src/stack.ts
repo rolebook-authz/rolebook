@@ -279,10 +279,13 @@ function buildMigrations(
 					),
 				})
 			: [];
-	// The stack's policy-store DDL stays unqualified (search_path-resolved) as before, even with
-	// `policyStore.schema`: only the tablePrefix is passed.
-	const policyMigrationOptions =
-		policyOptions.tablePrefix === undefined ? {} : { tablePrefix: policyOptions.tablePrefix };
+	// The policy-store DDL names the store's own schema when it has one, as the runtime store and
+	// fence do: apply and rollback never resolve the family through the migrating session's
+	// search_path to a same-prefix family elsewhere.
+	const policyMigrationOptions = {
+		...(policyOptions.tablePrefix === undefined ? {} : { tablePrefix: policyOptions.tablePrefix }),
+		...(policyOptions.schema === undefined ? {} : { schema: policyOptions.schema }),
+	};
 	const steps = [
 		...(versioned ? createPolicyStoreMigrations(policyMigrationOptions) : []),
 		...entries.flatMap((d) => createResourceSharingMigrations(d)),

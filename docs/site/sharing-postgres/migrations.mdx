@@ -161,7 +161,8 @@ activation, active-pointer, tenant-role, tenant-role revision, and policy-audit 
 `policyStoreTables(prefix)` names them. The default prefix is `rolebook`. Without `schema` the names
 are unqualified and resolve through the migrating session's `search_path`; with it they are qualified
 by that schema, which should be the `schema` the store is built with. `createPostgresSharingStack()`
-still migrates its policy store unqualified, even with `policyStore.schema`. Apply them
+and `planPostgresSharingStackMigrations()` pass `policyStore.schema` to both, so with it the stack
+creates and drops its policy store in that schema. Apply them
 with `applyPostgresMigrations()` on every deploy, in the same database as the sharing tables. See
 [policy fence](/docs/sharing-postgres/fences#policy-fence).
 
