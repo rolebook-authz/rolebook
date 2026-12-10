@@ -48,8 +48,11 @@ tested against a real Better Auth on the built-in Kysely database, on Drizzle (`
 Two limits stay in force on every adapter. Stateless, cookie-only sessions are refused at construction
 (`STATELESS_SESSIONS_UNSUPPORTED`). And a Core decision does not lock the application's later write:
 `check()` evaluates the session, the membership and the resource row as your code loaded them, and any
-of them can change before the write runs. A write that depends on a loaded fact has to re-assert it,
-as the example below does, or load and write in one transaction.
+of them can change before the write runs. A write that depends on the loaded resource row has to
+re-assert it, as the example's last comment describes (repeat the decision's facts in the write's
+`WHERE` clause), or load the row and write it in one transaction. The session and the membership are
+not re-checked at write time (Better Auth reads them through its own connection); for a decision
+bound to the write, use protected writes or Sharing.
 
 `@rolebook/better-auth/core` needs no kit and no Sharing tables. Its runtime import graph imports zero
 `@rolebook/*` modules (its only Rolebook import is type-only), so importing it never loads Sharing.
@@ -160,7 +163,12 @@ refuses the binding. Unmapped tokens are ignored, or refuse the binding with `un
 the member is verified. Anything missing or inconsistent binds nothing (a `401` in the middleware).
 Only the session read bypasses the cookie cache: `getActiveMember` still honours it, so with the cache
 on, a cookie older than the stored active organization binds nothing until Better Auth refreshes it.
-Pass `getMember` to read the member from your store instead.
+That is the case right after `organization/create` and `organization/accept-invitation`: they set the
+stored active organization without rewriting the cache cookie, so the binding answers `401` until the
+client calls `organization/set-active` or the cookie cache's `maxAge` passes (`/get-session` does not
+refresh it). Call `set-active` after either, or pass `getMember` to read the member from your store
+instead. With the default `getActiveMember`, an error in its own session read is swallowed into a
+`401`; a `getMember` you pass propagates database errors.
 A role change, a removed member or a revoked session is seen on the next request.
 
 The default reads are used only when nothing else in the configuration can answer them. Construction

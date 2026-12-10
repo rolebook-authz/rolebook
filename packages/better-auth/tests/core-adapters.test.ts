@@ -309,7 +309,7 @@ function application(
 		} else {
 			if (!bound.check({ permission: "workspace:read", resource: workspace }).allowed)
 				return { status: 404 };
-			reads.push(organizationId);
+			reads.push(`${organizationId}/${documentId}`);
 			const document = documents.get(organizationId)?.get(documentId);
 			if (document === undefined) return { status: 404 };
 			resource = trustedResource(
@@ -438,6 +438,8 @@ for (const { name, adapterId, postgres, create } of cells) {
 			await setActive(agents.carol, acme);
 			// Carol is a member of Acme: she may read Bob's notes but not update them.
 			expect((await app.handle(cookie("carol"), "document:read", acme, "notes")).status).toBe(200);
+			// The allowed read loaded that very document, in Acme.
+			expect(app.reads.at(-1)).toBe(`${acme}/notes`);
 			const notAuthor = await app.handle(cookie("carol"), "document:update", acme, "notes");
 			expect(notAuthor.status).toBe(403);
 			expect(notAuthor.decision?.code).toBe("NOT_GRANTED");

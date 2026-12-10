@@ -43,8 +43,12 @@ Two limits stay in force on every adapter. Stateless, cookie-only sessions are r
 (`STATELESS_SESSIONS_UNSUPPORTED`), because revoking such a session would not stop it. And a Core
 decision does not lock the application's later write: `check()` evaluates the session, the membership
 and the resource row as your code loaded them, and any of them can change before the write runs. A
-write that depends on a loaded fact has to re-assert it, as the example below does, or load and
-write in one transaction. See
+write that depends on the loaded resource row has to re-assert it, as the example's last comment
+describes (repeat the facts the decision used in the write's `WHERE` clause), or load the row and
+write it in one transaction. The session and the membership are not re-checked at write time: Better
+Auth reads them through its own connection, so neither remedy covers a role change, a removed member
+or a revoked session that lands between the decision and the write. For a decision bound to the
+write, use [protected writes](/docs/sharing-postgres/protected-updates) with Sharing. See
 [Point-in-time answers](/docs/choosing#what-stays-the-same-everywhere) for what that means.
 
 Start from your existing `auth` instance. `createBetterAuthCoreBinding()` turns a request into a Core
@@ -144,7 +148,13 @@ each Better Auth role token through `roleMap` to a Rolebook role assigned at the
 workspace resource. A role change, a removed member or a revoked session is seen on the next request.
 Only the session read bypasses the cookie cache: `getActiveMember` still honours it, so with the
 cache on, a cookie older than the stored active organization disagrees with the session and binds
-nothing until Better Auth refreshes it. Pass `getMember` to read the member from your store instead.
+nothing until Better Auth refreshes it. The common case: `organization/create` and
+`organization/accept-invitation` set the stored active organization (through the adapter) without
+rewriting the cache cookie, so right after either one the binding sees no active organization and
+answers `401` until the client calls `organization/set-active` (which rewrites the cookie) or the
+cookie cache's `maxAge` passes; `/get-session` does not refresh it. Call `set-active` after creating
+an organization or accepting an invitation, or pass `getMember` to read the member from your store
+instead.
 Its runtime import graph imports zero `@rolebook/*` modules (its only Rolebook import is type-only),
 so importing it never loads Sharing; `@rolebook/sharing` remains a peer of the package's other
 entries. A Hono `Context` can be passed directly as the binding source; with Express or Fastify, the
@@ -203,7 +213,10 @@ roles do not allow the permission: `403`. Better Auth stores several roles comma
 them without trimming, so `"member, admin"` is refused, not read as `admin`. Tokens missing from
 `roleMap` are ignored, or with `unknownRole: "reject"` refuse the binding. `loadExtras` adds
 application assignments, team principals, subject attributes or context after the member is
-verified. A member lookup that fails with a database error propagates as an error; it never binds.
+verified. A `getMember` you pass that fails with a database error propagates as an error; it never
+binds. The default `getActiveMember` read is different: an error in its own session read is
+swallowed by Better Auth into a `401` (deny), so a session-store outage looks like a signed-out
+request. Pass `getMember` for strict store reads.
 
 The default reads are trusted only when nothing else can answer them. Construction throws
 `BetterAuthCoreConfigurationError` for cookie-only sessions (`STATELESS_SESSIONS_UNSUPPORTED`), a
