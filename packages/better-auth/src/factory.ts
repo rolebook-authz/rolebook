@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { ResourceRef, RolebookPolicy } from "@rolebook/core";
+import { definePolicy, type ResourceRef, type RolebookPolicy } from "@rolebook/core";
 import {
 	createSharingCore,
 	type SharingCore,
@@ -574,6 +574,13 @@ async function assertExecutorOfPool(executor: unknown, pool: unknown): Promise<v
 interface DelegatedConfig {
 	readonly operations: readonly BetterAuthDelegatedOperation[];
 	readonly resourceType: string;
+	/**
+	 * The resource type's descriptor, captured once (captureDelegatedDescriptor). The adapter, the
+	 * delegated table names, the migrations and the rollback are built from it alone.
+	 */
+	readonly descriptor: PostgresResourceDescriptor;
+	/** The schema of `descriptor.table`, the delegated tables' schema. */
+	readonly schema: string;
 	readonly service: DelegationGrantService;
 	readonly resolveAnchor: BetterAuthDelegatedOptions["resolveAnchor"];
 	/** Sharing 2's cross-audience cleanup entry, read once when the kit was built. */
@@ -632,9 +639,11 @@ function captureDelegatedInput(options: object): DelegatedInput | undefined {
 			invalid("delegated.operations lists more operations than exist");
 		const copy: unknown[] = [];
 		for (let index = 0; index < length; index += 1) {
-			if (Object.getOwnPropertyDescriptor(list, index) === undefined)
-				invalid("delegated.operations must be a dense list");
-			copy.push(ownData(list, String(index), "delegated.operations"));
+			// One property descriptor per index: the density check and the value are the same read.
+			const entry = Object.getOwnPropertyDescriptor(list, index);
+			if (entry === undefined) invalid("delegated.operations must be a dense list");
+			if (!("value" in entry)) invalid(`delegated.operations.${index} must be a data property`);
+			copy.push(entry.value);
 		}
 		operations = Object.freeze(copy);
 	}
@@ -649,6 +658,105 @@ function captureDelegatedInput(options: object): DelegatedInput | undefined {
 	});
 }
 
+/** The fields of a PostgreSQL resource descriptor, each read once by `captureDelegatedDescriptor`. */
+const DESCRIPTOR_KEYS: readonly string[] = [
+	"resourceType",
+	"table",
+	"tenantColumn",
+	"idColumn",
+	"tenantSqlType",
+	"resourceSqlType",
+	"resourceVersionColumn",
+	"sharingRevisionColumn",
+	"resourceFromRow",
+	"resourceVersion",
+	"resourceColumns",
+	"sharingTablePrefix",
+	"hierarchyControl",
+	"governance",
+	"delegation",
+];
+
+/** More entries than this is not a list of column names; refused before reading. */
+const MAX_DESCRIPTOR_LIST = 1024;
+
+/** A dense, frozen copy of an array of own data entries, or `value` unchanged if it is no array. */
+function ownDataList(value: unknown, where: string): unknown {
+	if (!Array.isArray(value)) return value;
+	const length = ownData(value, "length", where);
+	if (typeof length !== "number" || length > MAX_DESCRIPTOR_LIST)
+		invalid(`${where} lists too many entries`);
+	const copy: unknown[] = [];
+	for (let index = 0; index < length; index += 1) {
+		// One property descriptor per index: the density check and the value are the same read.
+		const entry = Object.getOwnPropertyDescriptor(value, index);
+		if (entry === undefined) invalid(`${where} must be a dense list`);
+		if (!("value" in entry)) invalid(`${where}.${index} must be a data property`);
+		copy.push(entry.value);
+	}
+	return Object.freeze(copy);
+}
+
+/** A frozen copy of the named own data fields of `value`, or `value` unchanged if no object. */
+function ownDataRecord(value: unknown, keys: readonly string[], where: string): unknown {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return value;
+	const copy: Record<string, unknown> = {};
+	for (const key of keys) {
+		const field = ownData(value, key, where);
+		if (field !== undefined) copy[key] = field;
+	}
+	return Object.freeze(copy);
+}
+
+/**
+ * The descriptor `delegated.resourceType` selects, read once, synchronously, before anything is
+ * awaited: every field (and its table tuple, column list and nested options) an own data property,
+ * copied into a frozen snapshot. A getter or an inherited field is refused (`INVALID_OPTIONS`)
+ * without being invoked. Validation, the storage adapter, the delegated table names, the migrations
+ * and the rollback all use only this snapshot, so they can never name different schemas.
+ * `undefined` when the option names no descriptor of `descriptors` (validation refuses that later).
+ */
+function captureDelegatedDescriptor(
+	descriptors: unknown,
+	resourceType: unknown,
+): PostgresResourceDescriptor | undefined {
+	if (
+		typeof descriptors !== "object" ||
+		descriptors === null ||
+		typeof resourceType !== "string" ||
+		!Object.hasOwn(descriptors, resourceType)
+	)
+		return undefined;
+	const given = ownData(descriptors, resourceType, "descriptors");
+	if (typeof given !== "object" || given === null) return undefined;
+	const where = `descriptors.${resourceType}`;
+	const copy: Record<string, unknown> = {};
+	// Every other own enumerable field is carried over too, under the same rule.
+	const keys = new Set([...DESCRIPTOR_KEYS, ...Object.keys(given)]);
+	for (const key of keys) {
+		const field = ownData(given, key, where);
+		if (field !== undefined) copy[key] = field;
+	}
+	copy.table = ownDataList(copy.table, `${where}.table`);
+	copy.resourceColumns = ownDataList(copy.resourceColumns, `${where}.resourceColumns`);
+	if (copy.resourceColumns === undefined) delete copy.resourceColumns;
+	copy.hierarchyControl = ownDataRecord(
+		copy.hierarchyControl,
+		["schema", "prefix"],
+		`${where}.hierarchyControl`,
+	);
+	if (copy.hierarchyControl === undefined) delete copy.hierarchyControl;
+	copy.governance = ownDataRecord(copy.governance, ["tablePrefix"], `${where}.governance`);
+	if (copy.governance === undefined) delete copy.governance;
+	copy.delegation = ownDataRecord(
+		copy.delegation,
+		["tablePrefix", "schema"],
+		`${where}.delegation`,
+	);
+	if (copy.delegation === undefined) delete copy.delegation;
+	return Object.freeze(copy) as unknown as PostgresResourceDescriptor;
+}
+
 /**
  * Validate `delegated` before anything is opened: PostgreSQL on the built-in Kysely database, a
  * versioned kit, no teams, only known keys, a known non-empty allowlist without `resolveOutcome`, a
@@ -657,7 +765,17 @@ function captureDelegatedInput(options: object): DelegatedInput | undefined {
  * refusal is `INVALID_OPTIONS`.
  */
 function captureDelegated(
-	options: CreateBetterAuthSharingOptions,
+	read: {
+		/** Each read once by the factory: the values the kit is built from. */
+		readonly dialect: "postgres" | "sqlite";
+		readonly teams: unknown;
+		/** The descriptors, each entry read once (the selected one is its snapshot). */
+		readonly descriptors: ReadonlyMap<string, unknown>;
+		/** The canonical (frozen) policy's resources. */
+		readonly policyResources: Readonly<Record<string, { readonly parent?: unknown } | undefined>>;
+		/** The selected descriptor's snapshot (captureDelegatedDescriptor). */
+		readonly descriptor: PostgresResourceDescriptor | undefined;
+	},
 	given: DelegatedInput | undefined,
 	ormArm: OrmArm | undefined,
 	listingCursorKey: CreateBetterAuthSharingOptions["listingCursorKey"],
@@ -671,7 +789,7 @@ function captureDelegated(
 		invalid(
 			"delegated operations need @rolebook/sharing 2.0.0 or later (the installed version does not bind delegation grant writes to the receiving audience)",
 		);
-	if (options.storage.dialect !== "postgres" || ormArm !== undefined)
+	if (read.dialect !== "postgres" || ormArm !== undefined)
 		invalid(
 			"delegated operations are PostgreSQL-only for now: build the kit with createBetterAuthSharing() over Better Auth's built-in Kysely database on PostgreSQL (not SQLite, Drizzle or Prisma)",
 		);
@@ -679,7 +797,7 @@ function captureDelegated(
 		invalid(
 			"delegated operations require a versioned kit whose policy store names its schema (storage.policyStore.schema)",
 		);
-	if (options.teams !== undefined) invalid("delegated operations do not support teams yet");
+	if (read.teams !== undefined) invalid("delegated operations do not support teams yet");
 	for (const key of given.keys)
 		if (!DELEGATED_KEYS.has(key)) invalid(`delegated.${key} is not an option`);
 	const operations = given.operations;
@@ -696,11 +814,20 @@ function captureDelegated(
 	if (new Set(operations).size !== operations.length)
 		invalid("delegated.operations lists an operation twice");
 	const resourceType = given.resourceType;
-	const descriptors = options.descriptors as Record<string, PostgresTableDescriptor | undefined>;
-	if (typeof resourceType !== "string" || !Object.hasOwn(descriptors, resourceType))
+	const descriptors = read.descriptors;
+	if (typeof resourceType !== "string" || !descriptors.has(resourceType))
 		invalid("delegated.resourceType must be a resource type of this kit");
-	const table = descriptors[resourceType]?.table;
-	if (!Array.isArray(table) || table.length !== 2)
+	// Only the snapshot is read: its table tuple is a frozen copy of two own data entries.
+	const descriptor = read.descriptor;
+	const table = descriptor?.table;
+	if (
+		descriptor === undefined ||
+		descriptor.resourceType !== resourceType ||
+		!Array.isArray(table) ||
+		table.length !== 2 ||
+		typeof table[0] !== "string" ||
+		typeof table[1] !== "string"
+	)
 		invalid(
 			`delegated operations need descriptors.${resourceType}.table schema-qualified as [schema, table]`,
 		);
@@ -710,12 +837,10 @@ function captureDelegated(
 	if (resolveAnchor !== undefined && typeof resolveAnchor !== "function")
 		invalid("delegated.resolveAnchor must be a function");
 	// Every ancestor type without a descriptor needs the application's anchor.
-	const resources = options.definition.policy.resources as Readonly<
-		Record<string, { readonly parent?: unknown } | undefined>
-	>;
+	const resources = read.policyResources;
 	let parent = resources[resourceType]?.parent;
 	for (let depth = 0; typeof parent === "string" && depth < 64; depth += 1) {
-		if (!Object.hasOwn(descriptors, parent) && resolveAnchor === undefined)
+		if (!descriptors.has(parent) && resolveAnchor === undefined)
 			invalid(
 				`delegated.resolveAnchor is required: the policy gives ${resourceType} the ancestor type "${parent}", which has no descriptor in this kit`,
 			);
@@ -742,6 +867,8 @@ function captureDelegated(
 		// Already a frozen dense copy (captureDelegatedInput).
 		operations: operations as readonly BetterAuthDelegatedOperation[],
 		resourceType,
+		descriptor,
+		schema: table[0] as string,
 		service,
 		resolveAnchor: resolveAnchor as BetterAuthDelegatedOptions["resolveAnchor"],
 		revokeOfAnyAudience: revokeOfAnyAudience as RevokeOfAnyAudience,
@@ -813,62 +940,107 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 	if (typeof options !== "object" || options === null) invalid("options are required");
 	// `delegated` and its fields, read once and before anything is awaited (captureDelegatedInput).
 	const delegatedInput = captureDelegatedInput(options);
+	// Every option the kit is built from is read once, here, before anything is awaited: what is
+	// validated is what every adapter, fence, migration and cleanup then uses.
+	const descriptorMap: unknown = options.descriptors;
+	// The descriptor `delegated` selects, as a frozen snapshot of own data properties, taken before
+	// any other entry of the map is read (captureDelegatedDescriptor).
+	const delegatedDescriptor =
+		delegatedInput === undefined
+			? undefined
+			: captureDelegatedDescriptor(descriptorMap, delegatedInput.resourceType);
 	const storage = options.storage;
-	if (storage?.dialect !== "postgres" && storage?.dialect !== "sqlite")
+	const dialect: unknown = storage?.dialect;
+	if (dialect !== "postgres" && dialect !== "sqlite")
 		invalid('storage.dialect must be "postgres" or "sqlite"');
+	const pgStorage = dialect === "postgres" ? (storage as PostgresStorage) : undefined;
 	const orm = ormArm?.internals;
 	// The pool (or database) and the executor are each read once: what is checked (delegated: the
 	// executor belongs to this pool) is what every adapter, fence, migration and cleanup then uses.
-	const storagePool: unknown = storage.dialect === "postgres" ? storage.pool : storage.database;
+	const storagePool: unknown =
+		pgStorage !== undefined ? pgStorage.pool : (storage as SqliteStorage).database;
 	if (typeof storagePool !== "object" || storagePool === null)
 		invalid("storage must name the database object passed to betterAuth({ database })");
-	const pgExecutor = storage.dialect === "postgres" ? storage.executor : undefined;
+	const pgExecutor = pgStorage?.executor;
 	if (
-		storage.dialect === "postgres" &&
+		pgStorage !== undefined &&
 		(typeof pgExecutor?.query !== "function" || typeof pgExecutor.transaction !== "function")
 	)
 		invalid("storage.executor must be a Rolebook SQL executor over the same pool");
 	// With an ORM binding, Better Auth's `database` is the binding's adapter, not the pool.
 	const database: object = orm?.database ?? storagePool;
-	const tables = orm?.tables ?? resolveTables(options.betterAuthTables);
-	if (storage.dialect === "sqlite" && tables.schema !== undefined)
+	const betterAuthTables = options.betterAuthTables;
+	const tables = orm?.tables ?? resolveTables(betterAuthTables);
+	if (dialect === "sqlite" && tables.schema !== undefined)
 		invalid("betterAuthTables.schema is PostgreSQL only");
-	if (options.teams !== undefined && options.teams.enabled !== true)
+	const teamsOption: unknown = options.teams;
+	if (
+		teamsOption !== undefined &&
+		(typeof teamsOption !== "object" ||
+			teamsOption === null ||
+			(teamsOption as { readonly enabled?: unknown }).enabled !== true)
+	)
 		invalid("teams must be { enabled: true } or omitted");
-	const teams = options.teams?.enabled === true;
-	if (teams && storage.dialect !== "postgres")
+	const teams = teamsOption !== undefined;
+	if (teams && dialect !== "postgres")
 		throw new RolebookConfigurationError(
 			"TEAMS_REQUIRE_POSTGRES",
 			"team fences exist for PostgreSQL only",
 		);
+	const mapWorkspaceAssignments = options.mapWorkspaceAssignments;
 	const listingCursorKey = captureListingKey(options.listingCursorKey);
-	const resourceTypes = Object.keys(options.definition?.resources ?? {});
+	const definitionOption = options.definition;
+	const definitionResources = definitionOption?.resources;
+	const resourceTypes = Object.keys(definitionResources ?? {});
 	if (resourceTypes.length === 0) invalid("definition.resources must name at least one resource");
-	if (typeof options.descriptors !== "object" || options.descriptors === null)
+	if (typeof descriptorMap !== "object" || descriptorMap === null)
 		invalid("descriptors must map every resource type to its table descriptor");
+	// Each enumerable entry read once; the delegated one is replaced by its snapshot.
+	const descriptorEntries = new Map<string, unknown>(Object.entries(descriptorMap));
+	if (delegatedDescriptor !== undefined)
+		descriptorEntries.set(delegatedInput?.resourceType as string, delegatedDescriptor);
 	for (const type of resourceTypes) {
-		const descriptor = (options.descriptors as Record<string, { resourceType?: unknown }>)[type];
+		const descriptor = descriptorEntries.get(type) as
+			| { readonly resourceType?: unknown }
+			| undefined;
 		if (descriptor?.resourceType !== type)
 			invalid(`descriptors.${type} must be the table descriptor of resource type "${type}"`);
 	}
-	if (
-		delegatedInput !== undefined &&
-		(typeof options.definition.policy !== "object" ||
-			options.definition.policy === null ||
-			typeof options.definition.policy.resources !== "object" ||
-			options.definition.policy.resources === null)
-	)
-		invalid("definition.policy must be a Rolebook policy");
+	// Delegated: the policy is canonicalized (validated, copied and frozen) once, here, and that one
+	// policy is what the anchor requirement is checked against and what Sharing is defined with.
+	let policy: RolebookPolicy = definitionOption.policy;
+	if (delegatedInput !== undefined) {
+		if (typeof policy !== "object" || policy === null)
+			invalid("definition.policy must be a Rolebook policy");
+		try {
+			policy = definePolicy(policy as never) as unknown as RolebookPolicy;
+		} catch (cause) {
+			const error = new RolebookConfigurationError(
+				"INVALID_OPTIONS",
+				`definition.policy must be a Rolebook policy: ${cause instanceof Error ? cause.message : String(cause)}`,
+			);
+			(error as { cause?: unknown }).cause = cause;
+			throw error;
+		}
+	}
 	// An ORM factory captured the caller's storage.policyStore already (ormArm.policyStore); the
 	// storage it froze is not read for it again.
 	const policyStore =
 		ormArm !== undefined
 			? ormArm.policyStore
-			: storage.dialect === "postgres"
-				? capturePolicyStore(storage)
+			: pgStorage !== undefined
+				? capturePolicyStore(pgStorage)
 				: undefined;
 	const delegated = captureDelegated(
-		options as unknown as CreateBetterAuthSharingOptions,
+		{
+			dialect,
+			teams: teamsOption,
+			descriptors: descriptorEntries,
+			policyResources: policy.resources as Readonly<
+				Record<string, { readonly parent?: unknown } | undefined>
+			>,
+			descriptor: delegatedDescriptor,
+		},
 		delegatedInput,
 		ormArm,
 		listingCursorKey,
@@ -880,23 +1052,24 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 	// then requires to be Better Auth's `database` (`kit.database`). Checked before anything opens.
 	if (delegated !== undefined) await assertExecutorOfPool(pgExecutor, storagePool);
 	const reporter = options.onInternalError ?? defaultReporter;
+	// Read once: every core (with and without the delegated dispatch) gets the same limit.
+	const maxBodyBytes = options.maxBodyBytes;
+	const inspection = options.inspection;
 	if (typeof reporter !== "function") invalid("onInternalError must be a function");
 
 	// SQLite: verify the raw Better Auth connection's file and policy, then open Rolebook's own
 	// worker connections to that file. Nothing here writes or runs DDL.
-	const sqliteFile = storage.dialect === "sqlite" ? await openSqlite(storage) : undefined;
+	const sqliteFile = dialect === "sqlite" ? await openSqlite(storage as SqliteStorage) : undefined;
 	const executor = pgExecutor ?? sqliteFile?.executor;
 	// Teams is an optional peer, loaded and validated here only when enabled (a missing or malformed
 	// peer is a construction error, never a silently team-less kit).
 	const kitTeams: KitTeams | undefined = teams
 		? await loadKitTeams({
 				...(tables.schema === undefined ? {} : { schema: tables.schema }),
-				...(options.betterAuthTables?.team === undefined
+				...(betterAuthTables?.team === undefined ? {} : { teamTable: betterAuthTables.team }),
+				...(betterAuthTables?.teamMember === undefined
 					? {}
-					: { teamTable: options.betterAuthTables.team }),
-				...(options.betterAuthTables?.teamMember === undefined
-					? {}
-					: { teamMemberTable: options.betterAuthTables.teamMember }),
+					: { teamMemberTable: betterAuthTables.teamMember }),
 			})
 		: undefined;
 	// 1 and 2. Directory and identity over Better Auth's member and user rows (and, with teams, its
@@ -905,10 +1078,8 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 	const kitIdentity = createKitIdentity({
 		executor: executor as unknown as QueryExecutor,
 		tables,
-		dialect: storage.dialect,
-		...(options.mapWorkspaceAssignments === undefined
-			? {}
-			: { mapWorkspaceAssignments: options.mapWorkspaceAssignments }),
+		dialect,
+		...(mapWorkspaceAssignments === undefined ? {} : { mapWorkspaceAssignments }),
 		...(kitTeams === undefined ? {} : { teams: kitTeams }),
 	});
 	const identity: TenantIdentityAdapter = kitIdentity.identity;
@@ -918,7 +1089,7 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 	});
 	let kitRef: object | undefined;
 	const memberCheckSql =
-		storage.dialect === "postgres"
+		dialect === "postgres"
 			? `SELECT 1 FROM ${quotedTable(tables, tables.member)} WHERE ${quote(tables.memberOrganizationId)} = $1 AND ${quote(tables.memberUserId)} = $2 LIMIT 1`
 			: `SELECT 1 FROM ${quotedTable(tables, tables.member)} WHERE ${quote(tables.memberOrganizationId)} = ? AND ${quote(tables.memberUserId)} = ? LIMIT 1`;
 	const hasOrganizationMember = async (tenantId: string, userId: string): Promise<boolean> => {
@@ -964,10 +1135,14 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 		return true;
 	};
 	// 3 and 4. Fences and storage adapters for the dialect, each given the page identity.
+	const captured: CapturedOptions = Object.freeze({
+		descriptors: descriptorEntries,
+		mapWorkspaceAssignments,
+		teamTable: betterAuthTables?.team,
+	});
 	const constructed =
 		pgExecutor !== undefined
 			? await buildPostgres(
-					options as unknown as CreateBetterAuthSharingOptions,
 					pgExecutor as unknown as ParameterizedSqlExecutor,
 					tables,
 					kitTeams,
@@ -976,38 +1151,33 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 					beforeMutationSnapshot,
 					delegated,
 					policyStore,
+					captured,
 				)
-			: await buildSqlite(
-					options as unknown as CreateBetterAuthSharingOptions,
-					sqliteFile as SqliteFile,
-					tables,
-					pageIdentity,
-					guardAbsence,
-				);
+			: await buildSqlite(sqliteFile as SqliteFile, tables, pageIdentity, guardAbsence, captured);
 	// ORM binding: prove the shared database and the identity schema now, and again before any DDL.
 	const built: Built =
 		orm === undefined ? constructed : await guardOrm(constructed, orm, ormArm?.pool as object);
 	const resources: Record<string, SharingResourceConfiguration> = {};
 	for (const type of resourceTypes) {
-		const configuration = options.definition.resources[type] as BetterAuthSharingResource;
+		const configuration = definitionResources[type] as BetterAuthSharingResource;
 		resources[type] = { ...configuration, adapter: built.adapters[type] as SharingAdapter };
 	}
-	const definition = defineSharing({ policy: options.definition.policy, resources });
+	const definition = defineSharing({ policy, resources });
 	const shared = {
 		definition,
 		identity,
 		invitationTokens: options.invitationTokens,
 		listingCursorKey,
-		...(options.inspection === undefined ? {} : { inspection: options.inspection }),
+		...(inspection === undefined ? {} : { inspection }),
 		...options.sharingOptions,
 	} as CreateSharingOptions<SharingResourceConfigurations>;
 	// 5–7, static: Sharing, the shared server core (decoding, dispatch and error mapping live only
 	// there), then the frozen kit with its migration plan, schema registration and readiness.
 	if (built.policyStore === undefined) {
 		const sharing = createSharing(shared);
-		const version = options.definition.policy.version;
+		const version = policy.version;
 		const kit: BetterAuthSharingKit<TResources> = Object.freeze({
-			dialect: storage.dialect,
+			dialect,
 			sharing,
 			database,
 			core: buildCore(sharing),
@@ -1105,7 +1275,7 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 		return attempt;
 	};
 	const kit = Object.freeze({
-		dialect: storage.dialect,
+		dialect,
 		get sharing() {
 			return current().sharing;
 		},
@@ -1151,7 +1321,7 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 	): SharingCore {
 		return createSharingCore({
 			sharing,
-			...(options.maxBodyBytes === undefined ? {} : { maxBodyBytes: options.maxBodyBytes }),
+			...(maxBodyBytes === undefined ? {} : { maxBodyBytes }),
 			onInternalError: reporter,
 			...(delegatedDispatch === undefined ? {} : { delegatedDispatch }),
 		});
@@ -1326,6 +1496,14 @@ async function serveDelegated(
 	};
 }
 
+/** Options the factory read once, handed to the dialect builders instead of being read again. */
+interface CapturedOptions {
+	/** Every descriptor entry, read once; a delegated kit's selected one is its frozen snapshot. */
+	readonly descriptors: ReadonlyMap<string, unknown>;
+	readonly mapWorkspaceAssignments: CreateBetterAuthSharingOptions["mapWorkspaceAssignments"];
+	readonly teamTable: string | undefined;
+}
+
 interface Built {
 	readonly adapters: Record<string, StorageAdapter>;
 	readonly migrations: RolebookMigrationPlan;
@@ -1404,7 +1582,6 @@ function plan(
 }
 
 async function buildPostgres(
-	options: CreateBetterAuthSharingOptions,
 	executor: ParameterizedSqlExecutor,
 	tables: ResolvedBetterAuthTables,
 	teams: KitTeams | undefined,
@@ -1419,6 +1596,7 @@ async function buildPostgres(
 	}) => Promise<void>,
 	delegated: DelegatedConfig | undefined,
 	policy: CapturedPolicyStore | undefined,
+	captured: CapturedOptions,
 ): Promise<Built> {
 	const pg = await import("@rolebook/sharing-postgres");
 	// `executor` is the storage executor the factory read once (the public executor type is a
@@ -1431,7 +1609,7 @@ async function buildPostgres(
 		subjectIdColumn: tables.memberUserId,
 	});
 	const facts =
-		options.mapWorkspaceAssignments === undefined
+		captured.mapWorkspaceAssignments === undefined
 			? undefined
 			: pg.createPostgresWorkspaceRoleAuthorizationFactFence({
 					table: memberTable,
@@ -1475,10 +1653,7 @@ async function buildPostgres(
 		});
 		lockEligibleSubjects = fences.lockEligibleSubjects as typeof eligibility;
 		revalidateAuthorizationFacts = fences.revalidateAuthorizationFacts as typeof facts;
-		readEligibleSubjects = createPostgresTeamPageEligibility(
-			tables,
-			options.betterAuthTables?.team ?? "team",
-		);
+		readEligibleSubjects = createPostgresTeamPageEligibility(tables, captured.teamTable ?? "team");
 	}
 	// `policy` was captured once (capturePolicyStore): the store, the fence, the migrations, the
 	// rollback and the readiness probe all name the same schema and prefix.
@@ -1490,7 +1665,7 @@ async function buildPostgres(
 					tablePrefix: policyPrefix,
 					...(policy.schema === undefined ? {} : { schema: policy.schema }),
 				});
-	const given = Object.entries(options.descriptors) as [string, PostgresResourceDescriptor][];
+	const given = [...captured.descriptors] as [string, PostgresResourceDescriptor][];
 	// Delegated: the resource type's descriptor gains the grant store, under a prefix derived from
 	// its own sharing prefix, in its own (explicit) schema, and the decision events strict checks
 	// commit. No protected-write journal: the kit's writer never writes.
@@ -1504,11 +1679,12 @@ async function buildPostgres(
 		  }
 		| undefined;
 	if (delegated !== undefined) {
-		const own = options.descriptors[delegated.resourceType] as PostgresResourceDescriptor;
+		// Only the snapshot the factory validated: its table tuple names the schema once.
+		const own = delegated.descriptor;
 		const delegationPrefix = `${own.sharingTablePrefix}_rolebook`;
 		const journalPrefix = `${own.sharingTablePrefix}_rolebook_protected`;
 		try {
-			const schema = (own.table as readonly string[])[0] as string;
+			const schema = delegated.schema;
 			naming = {
 				schema,
 				delegation: pg.postgresDelegationTables(delegationPrefix),
@@ -1527,7 +1703,7 @@ async function buildPostgres(
 	}
 	const descriptors: [string, PostgresResourceDescriptor][] = given.map(([type, descriptor]) =>
 		naming !== undefined && type === delegated?.resourceType
-			? [type, { ...descriptor, delegation: { tablePrefix: naming.delegationPrefix } }]
+			? [type, { ...delegated.descriptor, delegation: { tablePrefix: naming.delegationPrefix } }]
 			: [type, descriptor],
 	);
 	const adapters: Record<string, StorageAdapter> = {};
@@ -1843,7 +2019,6 @@ async function openSqlite(storage: SqliteStorage): Promise<SqliteFile> {
 }
 
 async function buildSqlite(
-	options: CreateBetterAuthSharingOptions,
 	sqliteFile: SqliteFile,
 	tables: ResolvedBetterAuthTables,
 	pageIdentity: PageIdentity,
@@ -1851,6 +2026,7 @@ async function buildSqlite(
 		readonly executor: QueryExecutor;
 		readonly tenantId: string;
 	}) => Promise<boolean>,
+	captured: CapturedOptions,
 ): Promise<Built> {
 	const sqlite = await import("@rolebook/sharing-sqlite");
 	const executor: ParameterizedSqliteExecutor = sqliteFile.executor;
@@ -1868,7 +2044,7 @@ async function buildSqlite(
 		subjectIdColumn: tables.memberUserId,
 	});
 	const facts =
-		options.mapWorkspaceAssignments === undefined
+		captured.mapWorkspaceAssignments === undefined
 			? undefined
 			: sqlite.createSqliteWorkspaceRoleAuthorizationFactFence({
 					table: tables.member,
@@ -1887,7 +2063,7 @@ async function buildSqlite(
 		userEmailColumn: tables.userEmail,
 		userEmailVerifiedColumn: tables.userEmailVerified,
 	});
-	const descriptors = Object.entries(options.descriptors) as [string, SqliteResourceDescriptor][];
+	const descriptors = [...captured.descriptors] as [string, SqliteResourceDescriptor][];
 	const adapters: Record<string, StorageAdapter> = {};
 	const names = new Set<string>();
 	const guards: [string, string][] = [];

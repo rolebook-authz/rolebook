@@ -1101,8 +1101,9 @@ before any SQL:
 - an installed `@rolebook/sharing` before 2.0.0, which has no audience-bound grant service ("need
   @rolebook/sharing 2.0.0 or later"); without `delegated` the plugin works on Sharing 1.x and 2.x;
 - SQLite, `createDrizzleBetterAuthSharing()` and `createPrismaBetterAuthSharing()` ("PostgreSQL-only
-  for now"); the Drizzle and Prisma factories refuse `delegated` before they examine the binding,
-  load a driver or check the installed Sharing version;
+  for now"); the Drizzle and Prisma factories refuse `delegated` before they read any other option,
+  examine the binding, load a driver or check the installed Sharing version, whether it is an own
+  property (enumerable or not), a getter (never called) or inherited;
 - a kit without `storage.policyStore.schema`, or with teams;
 - a `storage.executor` other than the very object `createPgExecutor(pool)` returned for the same
   `storage.pool` (a wrapper, a copy, or a genuine executor built over another pool), or an installed
@@ -1114,6 +1115,10 @@ before any SQL:
 - an empty `operations`, an unknown or repeated operation name, or `resolveOutcome`;
 - a `resourceType` that is not one of the kit's resources, or whose descriptor's `table` is not
   `[schema, table]`, or whose `sharingTablePrefix` is too long for the delegated tables;
+- a `resourceType` whose descriptor (the `descriptors` entry itself, any of its fields, an entry of
+  its `table` or `resourceColumns`, or a field of its `hierarchyControl`, `governance` or
+  `delegation`) is a getter or inherited rather than an own data property (it is refused without
+  being called);
 - a missing `receivingAudience`, or one longer than 128 characters; a model or registry Sharing refuses;
 - no `resolveAnchor` while the policy gives `resourceType` an ancestor type without a descriptor.
 - a `delegated` option, or any of its fields or `operations` entries, that is a getter or inherited
@@ -1122,6 +1127,10 @@ before any SQL:
 
 The factory reads `delegated`, a copy of its `operations` and each of its fields once, before it
 awaits anything, and builds the kit from that copy: changing the object afterwards changes nothing.
+It copies the descriptor `resourceType` selects the same way, and validates it, builds its storage
+adapter, names the delegated tables and plans their migrations and rollback from that one copy, so
+they always name the same schema. The policy is validated and frozen once too, and the anchor
+requirement is checked against the same policy Sharing is defined with.
 
 `receivingAudience` and the kit's `listingCursorKey` must be the same on every instance and across
 restarts. After a restart with the same values, grants are honored and a listing cursor still opens;
@@ -2015,7 +2024,8 @@ type CreateDrizzleBetterAuthSharingOptions<TResources extends BetterAuthSharingR
 ```
 
 `delegated` is typed `never`: a Drizzle kit has no [delegated operations](#delegated-operations), and
-a value passed anyway is `INVALID_OPTIONS` at construction.
+a value passed anyway (own, non-enumerable, a getter or inherited) is `INVALID_OPTIONS` at
+construction.
 
 ### `DrizzlePostgresStorage`
 
@@ -2107,7 +2117,8 @@ type CreatePrismaBetterAuthSharingOptions<TResources extends BetterAuthSharingRe
 ```
 
 `delegated` is typed `never`: a Prisma kit has no [delegated operations](#delegated-operations), and
-a value passed anyway is `INVALID_OPTIONS` at construction.
+a value passed anyway (own, non-enumerable, a getter or inherited) is `INVALID_OPTIONS` at
+construction.
 
 ### `PrismaPostgresStorage`
 

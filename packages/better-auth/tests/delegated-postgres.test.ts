@@ -1639,6 +1639,102 @@ describe("delegated construction refusals (no database)", () => {
 		expect(invoked).toBe(0);
 	});
 
+	test("the delegated descriptor is captured once: a getter or inherited field is refused without being invoked", async () => {
+		let invoked = 0;
+		// Answers ["app","project"] on its first two reads and ["second","project"] after: without
+		// one snapshot, decision events landed in "app", grants in "second", rollback in "app".
+		const reads: string[][] = [
+			["app", "project"],
+			["app", "project"],
+		];
+		const changing = Object.defineProperty({ ...postgresDescriptor("app", "rb") }, "table", {
+			get() {
+				invoked += 1;
+				return reads.shift() ?? ["second", "project"];
+			},
+			enumerable: true,
+		});
+		expect(await refusal({}, {}, { descriptors: { project: changing } })).toContain(
+			"descriptors.project.table must be a data property",
+		);
+		// An inherited table, an accessor entry of the tuple, and the map entry itself as a getter.
+		const { table: _table, ...withoutTable } = postgresDescriptor("app", "rb");
+		expect(
+			await refusal(
+				{},
+				{},
+				{
+					descriptors: {
+						project: Object.assign(Object.create({ table: ["app", "project"] }), withoutTable),
+					},
+				},
+			),
+		).toContain("descriptors.project.table must be an own data property");
+		const tuple = Object.defineProperty(["app", "project"], 0, {
+			get() {
+				invoked += 1;
+				return "app";
+			},
+		});
+		expect(
+			await refusal(
+				{},
+				{},
+				{ descriptors: { project: { ...postgresDescriptor("app", "rb"), table: tuple } } },
+			),
+		).toContain("descriptors.project.table.0 must be a data property");
+		const entry = Object.defineProperty({}, "project", {
+			get() {
+				invoked += 1;
+				return postgresDescriptor("app", "rb");
+			},
+			enumerable: true,
+		});
+		expect(await refusal({}, {}, { descriptors: entry })).toContain(
+			"descriptors.project must be a data property",
+		);
+		const hierarchy = Object.defineProperty({}, "schema", {
+			get() {
+				invoked += 1;
+				return "app";
+			},
+		});
+		expect(
+			await refusal(
+				{},
+				{},
+				{
+					descriptors: {
+						project: { ...postgresDescriptor("app", "rb"), hierarchyControl: hierarchy },
+					},
+				},
+			),
+		).toContain("descriptors.project.hierarchyControl.schema must be a data property");
+		expect(invoked).toBe(0);
+	});
+
+	test("the delegated descriptor is captured once: one schema for the adapter, migrations and rollback", async () => {
+		const pool = unconnectedPool();
+		const descriptor = { ...postgresDescriptor("app", "rb") } as { table: unknown };
+		const table = descriptor.table as string[];
+		const options = delegatedKitOptions(pool, delegatedOptions());
+		(options as { descriptors: unknown }).descriptors = { project: descriptor };
+		const building = createBetterAuthSharing(options as never);
+		// Changed after construction captured it, while it awaits: never read.
+		table[0] = "second";
+		descriptor.table = ["second", "project"];
+		const kit = await building;
+		const sql = kit.migrations.steps.map((step) => step.sql).join("\n");
+		const rollback = kit.migrations
+			.rollback({ dropAudit: true })
+			.map((step) => step.sql)
+			.join("\n");
+		expect(sql).toContain('"app"."rb_rolebook_decision_event');
+		expect(sql).toContain('"app"."rb_rolebook_delegation_grant');
+		expect(rollback).toContain('DROP TABLE IF EXISTS "app"."rb_rolebook_delegation_grant_v1"');
+		expect(`${sql}\n${rollback}`).not.toContain('"second"');
+	});
+
 	test("delegated is captured once: changing it during or after construction changes nothing", async () => {
 		const pool = unconnectedPool();
 		const given = delegatedOptions({ operations: ["check", "listGrants"] }) as {
