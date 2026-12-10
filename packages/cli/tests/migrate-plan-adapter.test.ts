@@ -373,6 +373,11 @@ test("a column name is table.column or schema.table.column: a two-part name is a
 		"DO $$ DECLARE v policy_policy_audit.policy_policy_header.id%TYPE; w integer; BEGIN NULL; END $$;",
 		// Names that touch neither the schema nor the family.
 		"COMMENT ON COLUMN app.notes.id IS 'x';",
+		// A nested block comment, a positional parameter and an E'' literal with a backslash-escaped
+		// quote are not names: a family table inside the comment or the literal is not a mention.
+		"/* outer /* policy_policy_header */ still a comment */ SELECT 1;",
+		"PREPARE q AS SELECT $1::text, 1.5e3, .5;",
+		"SELECT E'it\\'s policy_policy_header';",
 		"DO $$ DECLARE v notes.id%TYPE; BEGIN NULL; END $$;",
 	]) {
 		const accepted = await appending(tail);

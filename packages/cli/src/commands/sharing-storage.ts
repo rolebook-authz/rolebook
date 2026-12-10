@@ -83,7 +83,12 @@ type SqlToken =
 	| { readonly kind: "punct"; readonly value: string };
 
 /** SQL `rolebook migrate plan` cannot read with certainty; the plan is refused, not guessed at. */
-class UncheckableSql extends Error {}
+class UncheckableSql extends Error {
+	constructor(what: string) {
+		super(what);
+		this.name = "UncheckableSql";
+	}
+}
 
 const IDENTIFIER_START = /[A-Za-z_\u0080-\uffff]/;
 const IDENTIFIER_PART = /[A-Za-z0-9_$\u0080-\uffff]/;
