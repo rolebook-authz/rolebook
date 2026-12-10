@@ -1092,7 +1092,12 @@ interface BuiltDelegated {
 }
 
 /** Thrown inside an operation's transaction when the actor is not a member: answered REFUSED. */
-class NotAMember extends Error {}
+class NotAMember extends Error {
+	constructor() {
+		super("The actor is not a member of the organization");
+		this.name = "NotAMember";
+	}
+}
 
 /**
  * The writer's dispatch options require an attempt sealer, environment and authority epoch, which
@@ -1103,9 +1108,11 @@ class NotAMember extends Error {}
  * admission port a Better Auth kit never has: such a tenant answers UNAVAILABLE either way.
  */
 const UNUSED_ATTEMPT_SOURCE: RestoreEpochAuthority = Object.freeze({
-	admitLease: async () => {
-		throw new Error("Delegated attempts are not available through the Better Auth plugin");
-	},
+	// Never called by this kit; if it were, every lease is refused.
+	admitLease: Promise.reject.bind(
+		Promise,
+		new Error("Delegated attempts are not available through the Better Auth plugin"),
+	) as RestoreEpochAuthority["admitLease"],
 });
 const INTERNAL_LABEL = "rolebook-better-auth-delegated";
 
@@ -1167,13 +1174,10 @@ async function serveDelegated(
 				subjects: [context.actor],
 			})) !== true
 		)
-			throw new NotAMember("The actor is not a member of the organization");
+			throw new NotAMember();
 	};
 	const run = createDelegatedDispatch({
 		...base,
-		protectedWriter: () => {
-			throw new TypeError("resolveOutcome is not served by the Better Auth plugin");
-		},
 		async grantSession(tx) {
 			await fence(tx, DISPATCH_SCOPE.getStore());
 			return base.grantSession(tx);
