@@ -32,6 +32,7 @@ export interface SetupCapabilities {
 interface ServerIdentity {
 	readonly database: string;
 	readonly port: string;
+	/** Postmaster start as epoch seconds: independent of each role's TimeZone setting. */
 	readonly started: string;
 	readonly role: string;
 }
@@ -42,7 +43,7 @@ async function identify(url: string): Promise<ServerIdentity & SetupCapabilities
 	try {
 		const { rows } = await client.query(
 			`SELECT current_database()::text AS database, coalesce(inet_server_port()::text, '') AS port,
-  pg_postmaster_start_time()::text AS started, current_user::text AS role,
+  extract(epoch FROM pg_postmaster_start_time())::text AS started, current_user::text AS role,
   r.rolsuper OR r.rolcreatedb AS createdb, r.rolsuper OR r.rolcreaterole AS createrole,
   EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'citext') AS citext
 FROM pg_roles r WHERE r.rolname = current_user`,
