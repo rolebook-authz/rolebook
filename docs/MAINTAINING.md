@@ -248,9 +248,13 @@ the locked version. `bun run compat:better-auth -- recover` then:
   changes nothing and keeps the marker; run `bun ci` to repair the links, then `recover` again,
   which finds them verified and removes the marker.
 
-`.github/workflows/better-auth-compat.yml` runs weekly (Monday 04:17 UTC) and on manual dispatch,
-never on pull requests, so it is not part of the required gate. Both of its jobs run on
-GitHub-hosted `ubuntu-24.04` only, because the lanes install unlocked registry code. Its **Resolve
+`.github/workflows/better-auth-compat.yml` runs only on manual dispatch (Actions, **Better Auth
+compatibility**, **Run workflow**): never on a schedule and never on pull requests, so it is not part
+of the required gate. Both of its jobs use the runner expression the CI jobs use,
+`fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"')`: GitHub-hosted `ubuntu-24.04` unless `CI_RUNNER`
+names another. The lanes install unlocked registry code, so dispatch it only where each job gets a
+disposable runner; run `bun run compat:better-auth -- run <spec>` locally instead when it does not.
+Its **Resolve
 Better Auth versions** job turns each lane into an exact version and lists them in the run summary;
 each lane then runs as its own job, named after the lane and the resolved version, with its own
 PostgreSQL 18 service:

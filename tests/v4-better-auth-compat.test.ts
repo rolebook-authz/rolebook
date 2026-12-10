@@ -1373,11 +1373,12 @@ describe("the compatibility workflow", () => {
 		>;
 	};
 
-	test("runs on a schedule or by hand only, outside the pull request gate, on hosted runners", () => {
-		expect(Object.keys(workflow.on).sort()).toEqual(["schedule", "workflow_dispatch"]);
+	test("runs by hand only, outside the pull request gate, on the CI runner expression", () => {
+		expect(Object.keys(workflow.on)).toEqual(["workflow_dispatch"]);
 		const ci = readFileSync(join(root, ".github/workflows/ci.yml"), "utf8");
 		expect(ci).not.toContain("better-auth-compat");
-		for (const job of Object.values(workflow.jobs)) expect(job["runs-on"]).toBe("ubuntu-24.04");
+		for (const job of Object.values(workflow.jobs))
+			expect(job["runs-on"]).toBe(gha(`fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"')`));
 	});
 
 	test("resolves the five lanes and runs each one on PostgreSQL without cancelling the others", () => {

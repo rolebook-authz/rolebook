@@ -1,13 +1,12 @@
 # Hand-maintained. Better Auth compatibility matrix (ROLEBOOK-142): runs the @rolebook/better-auth
 # and @rolebook/sharing-better-auth checks against several Better Auth releases with
-# .github/scripts/better-auth-compat-cli.ts. Scheduled and manual only: it is not part of the pull
-# request gate, and the peer range in packages/better-auth/package.json does not follow from it.
-# The lanes install unlocked registry code, so both jobs run only on GitHub-hosted ubuntu-24.04 and
-# never on a persistent self-hosted runner (CI_RUNNER does not apply here).
+# .github/scripts/better-auth-compat-cli.ts. Manual dispatch only: it never runs on a schedule and
+# is not part of the pull request gate, and the peer range in packages/better-auth/package.json does
+# not follow from it. Both jobs use the runner expression every other CI job uses (vars.CI_RUNNER,
+# GitHub-hosted ubuntu-24.04 by default). The lanes install unlocked registry code, so dispatch it
+# only on a runner that is disposable for each job.
 name: Better Auth compatibility
 'on':
-  schedule:
-  - cron: '17 4 * * 1'
   workflow_dispatch: null
 permissions:
   contents: read
@@ -17,7 +16,7 @@ concurrency:
 jobs:
   resolve:
     name: Resolve Better Auth versions
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -53,7 +52,7 @@ jobs:
     name: Better Auth ${{ matrix.label }}
     needs:
     - resolve
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
     timeout-minutes: 40
     permissions:
       contents: read
