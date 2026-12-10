@@ -267,6 +267,46 @@ describe("construction and init refusals", () => {
 		expect(pluginIds(context)).toContain("rolebook");
 	});
 
+	test("a replacement that moves the removal POST and leaves a GET at the old path refuses startup", async () => {
+		const { own, kit } = await ownKit();
+		const { keyOf } = organizationEndpoints();
+		// The path string is still served, but only for GET: the member is now removed by a POST at
+		// another path, after which the cleanup hook never runs.
+		const override = {
+			id: "remove-member-moved",
+			endpoints: {
+				[keyOf(REMOVE_MEMBER)]: createAuthEndpoint(REMOVE_MEMBER, { method: "GET" }, async () => ({
+					ok: true,
+				})),
+				removeMemberMoved: createAuthEndpoint(
+					"/organization/remove-member-v2",
+					{ method: "POST" },
+					async () => ({ ok: true }),
+				),
+			},
+		};
+		const error = (await rejection(
+			createAuth(kit, own, { plugins: [organization(), override, rolebook(kit)] }).$context,
+		)) as RolebookConfigurationError;
+		expect(error.code).toBe("BETTER_AUTH_INCOMPATIBLE");
+		expect(error.message).toContain(REMOVE_MEMBER);
+		expect(error.message).not.toContain(LEAVE);
+		// A POST at the path under another key, beside the GET, serves the removal: accepted.
+		const both = {
+			...override,
+			endpoints: {
+				...override.endpoints,
+				removeMemberPost: createAuthEndpoint(REMOVE_MEMBER, { method: "POST" }, async () => ({
+					ok: true,
+				})),
+			},
+		};
+		const context = await createAuth(kit, own, {
+			plugins: [organization(), both, rolebook(kit)],
+		}).$context;
+		expect(pluginIds(context)).toContain("rolebook");
+	});
+
 	test("an endpoint whose key changes but whose path stays is still served, so init accepts it", async () => {
 		const { own, kit } = await ownKit();
 		const { plugin, endpoints, keyOf } = organizationEndpoints();
