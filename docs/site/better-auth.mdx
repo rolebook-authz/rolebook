@@ -36,6 +36,21 @@ kits check for collisions, or `@rolebook/sharing-sqlite`), the `/drizzle`
 entry `drizzle-orm` `^0.45.2`, the `/prisma` entry an application-generated Prisma ORM client
 (`@prisma/client` and `@prisma/adapter-pg` `~7.10.1`), and the browser entries `@rolebook/client`, `nanostores` and (React) `@rolebook/react` with `react` `>=18.3 <20`.
 
+What each Better Auth database layer supports:
+
+| Better Auth database layer | Core binding (`/core`) | Sharing | Teams | Delegated operations |
+| --- | --- | --- | --- | --- |
+| Built-in Kysely on PostgreSQL (a `pg` `Pool`) | Yes | Yes: `createBetterAuthSharing()` or `/postgres` | Yes | Yes, opt-in: a versioned kit with `storage.policyStore.schema`, without teams |
+| Built-in Kysely on SQLite (`bun:sqlite`) | Yes | Yes: `createBetterAuthSharing()` or `/sqlite` | No: `TEAMS_REQUIRE_POSTGRES` | No: `INVALID_OPTIONS` |
+| Drizzle on PostgreSQL (node-postgres) | Yes | Yes: `/drizzle` | No: `INVALID_OPTIONS` | No: `INVALID_OPTIONS`, and a type error |
+| Prisma on PostgreSQL (`@prisma/adapter-pg`) | Yes | Yes: `/prisma` | No: `INVALID_OPTIONS` | No: `INVALID_OPTIONS`, and a type error |
+
+Delegated operations need Better Auth's built-in Kysely database on PostgreSQL. With any other
+database layer (Drizzle or Prisma over SQLite or MySQL, MongoDB, memory) only the Core binding is
+available, and the Sharing plugin refuses it at startup (`ADAPTER_UNSUPPORTED`);
+[Core binding without Sharing](#core-binding-without-sharing) lists the adapters the Core binding is
+tested on.
+
 ## Core binding without Sharing
 
 **Typed RBAC/ABAC with explanations for any Better Auth adapter.** With its default reads, the
@@ -1961,13 +1976,17 @@ pool before any DDL. `rolebook(kit)` accepts the kit.
 ### `CreateDrizzleBetterAuthSharingOptions`
 
 ```ts api="@rolebook/better-auth/drizzle"
-type CreateDrizzleBetterAuthSharingOptions<TResources extends BetterAuthSharingResources = BetterAuthSharingResources> = Omit<CreateBetterAuthSharingOptions<TResources>, "storage" | "descriptors" | "betterAuthTables" | "teams"> & {
+type CreateDrizzleBetterAuthSharingOptions<TResources extends BetterAuthSharingResources = BetterAuthSharingResources> = Omit<CreateBetterAuthSharingOptions<TResources>, "storage" | "descriptors" | "betterAuthTables" | "teams" | "delegated"> & {
   readonly storage: DrizzlePostgresStorage;
   readonly descriptors: {
     readonly [K in keyof TResources]: PostgresResourceDescriptor;
   };
+  readonly delegated?: never;
 };
 ```
+
+`delegated` is typed `never`: a Drizzle kit has no [delegated operations](#delegated-operations), and
+a value passed anyway is `INVALID_OPTIONS` at construction.
 
 ### `DrizzlePostgresStorage`
 
@@ -2049,13 +2068,17 @@ again on the same pool before any DDL. `rolebook(kit)` accepts the kit.
 ### `CreatePrismaBetterAuthSharingOptions`
 
 ```ts api="@rolebook/better-auth/prisma"
-type CreatePrismaBetterAuthSharingOptions<TResources extends BetterAuthSharingResources = BetterAuthSharingResources> = Omit<CreateBetterAuthSharingOptions<TResources>, "storage" | "descriptors" | "betterAuthTables" | "teams"> & {
+type CreatePrismaBetterAuthSharingOptions<TResources extends BetterAuthSharingResources = BetterAuthSharingResources> = Omit<CreateBetterAuthSharingOptions<TResources>, "storage" | "descriptors" | "betterAuthTables" | "teams" | "delegated"> & {
   readonly storage: PrismaPostgresStorage;
   readonly descriptors: {
     readonly [K in keyof TResources]: PostgresResourceDescriptor;
   };
+  readonly delegated?: never;
 };
 ```
+
+`delegated` is typed `never`: a Prisma kit has no [delegated operations](#delegated-operations), and
+a value passed anyway is `INVALID_OPTIONS` at construction.
 
 ### `PrismaPostgresStorage`
 
