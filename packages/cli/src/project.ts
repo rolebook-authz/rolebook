@@ -62,8 +62,23 @@ export function detectFramework(manifest: Manifest): Framework {
 	return "node";
 }
 
-/** Whether `version` satisfies a caret range ("^1.0.0", "^0.1.0"). undefined: not a caret range. */
+/**
+ * Whether `version` satisfies a caret range ("^1.0.0", "^0.1.0") or a union of caret ranges
+ * ("^1.0.0 || ^2.0.0", as Rolebook publishes peers that accept two majors). A union is satisfied
+ * when any arm is; it is false only when every arm is a caret range the version misses.
+ * undefined: not a caret range or union of them.
+ */
 export function satisfiesCaret(version: string, range: string): boolean | undefined {
+	if (range.includes("||")) {
+		const arms = range.split("||").map((arm) => arm.trim());
+		let unknown = false;
+		for (const arm of arms) {
+			const result = arm.includes("||") ? undefined : satisfiesCaret(version, arm);
+			if (result === true) return true;
+			if (result === undefined) unknown = true;
+		}
+		return unknown ? undefined : false;
+	}
 	const parse = (text: string) => {
 		// Build metadata (+sha.1) does not take part in precedence.
 		const match = /^(\d+)\.(\d+)\.(\d+)(?:\+[0-9A-Za-z.-]+)?$/.exec(text);

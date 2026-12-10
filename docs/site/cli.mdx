@@ -169,8 +169,9 @@ npx --no rolebook doctor
 ```
 
 `doctor` checks the Node version, that every `@rolebook/*` dependency, `@rolebook/core` included,
-is installed and that its Rolebook peers are installed at a matching version (a range other than
-`^x.y.z` is reported as unchecked), that the policy passes `definePolicy`, and, when `ROLEBOOK_URL`
+is installed and that its Rolebook peers are installed at a matching version (a caret range
+`^x.y.z` or a union of them such as `^1.0.0 || ^2.0.0`, matched when any arm matches; another range
+is reported as unchecked), that the policy passes `definePolicy`, and, when `ROLEBOOK_URL`
 is set, that your server answers and accepts the configured credentials. A dependency on the
 unscoped `rolebook`, an unrelated npm package, fails the check. It changes nothing in the project.
 To inspect persisted sharing storage instead, see [Sharing storage](#sharing-storage).
