@@ -174,7 +174,7 @@ try {
 	if (
 		diff.code !== 2 ||
 		!diff.stderr.includes(
-			'Rolebook is not on npm yet. Do not install the npm package named "rolebook": it is unrelated.',
+			'Rolebook packages are on npm under the @rolebook scope: install @rolebook/core (and @rolebook/sharing for Sharing). Do not install the npm package named "rolebook": it is unrelated.',
 		)
 	)
 		throw new Error(JSON.stringify(diff));
