@@ -1,4 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { PGlite } from "@electric-sql/pglite";
 import {
 	isPolicyStoreRowError,
@@ -148,12 +149,25 @@ WHERE n.nspname = $1 AND p.proname LIKE 'rbq\\_%' ORDER BY 1`,
 				await database.exec(step.sql);
 			expect(await relations("configured")).toEqual([]);
 			expect(await relations("elsewhere")).toEqual(["rbq_policy_version"]);
-			// Without a schema the SQL is unqualified, as before.
-			for (const step of [
-				...createPolicyStoreMigrations({ tablePrefix: "rbq" }),
-				...createPolicyStoreRollbackMigrations({ tablePrefix: "rbq" }),
-			])
-				expect(step.sql).not.toContain('"configured"');
+			// Without a schema the steps are exactly those of the builders before `schema` existed:
+			// SHA-256 of the JSON of every step, taken from those builders (default and "rbq" prefix).
+			const digest = (value: unknown) =>
+				createHash("sha256").update(JSON.stringify(value)).digest("hex");
+			expect(
+				[undefined, { tablePrefix: "rbq" }].map((options) => [
+					digest(createPolicyStoreMigrations(options)),
+					digest(createPolicyStoreRollbackMigrations(options)),
+				]),
+			).toEqual([
+				[
+					"5ef2ec929777618baf4dda8c206248e9b1866d12ab1ac1f7eb43ae42ddbdb017",
+					"f17b589c6d87cd9c4583b8f125bef5b0fd16d01e3c5dde6341892de3eaa328d6",
+				],
+				[
+					"5485bfb3b3bacf2c03dc26f278adf3447f25beedf4de5a3798196a3b99d4eea1",
+					"66458ec5bfe1693182dfa34ad7c53e337b089afba7a16a808714ac251eb704f6",
+				],
+			]);
 			expect(() => createPolicyStoreMigrations({ schema: 'bad"name' })).toThrow();
 			expect(() => createPolicyStoreRollbackMigrations({ schema: 'bad"name' })).toThrow();
 		} finally {
