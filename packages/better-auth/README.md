@@ -34,7 +34,9 @@ yet), and the npm package named `rolebook` is an unrelated project, so do not in
 `@rolebook/sharing` (required by every entry except `/core`: the plugin, the SQL adapters and
 `@rolebook/server/core` must share one Sharing module instance, so it is a peer, marked optional only
 for the Sharing-free `/core` entry); for the server, the SQL adapter you use (`@rolebook/sharing-postgres`
-`^1.2.0`, whose migrations declare the relations the Drizzle and Prisma kits check for collisions, or
+`^1.2.0`, the first release whose policy-store migrations take a schema, which lists the eight
+policy-store tables, whose migrations declare the relations the Drizzle and Prisma kits check for
+collisions, and which can prove a delegated kit's executor belongs to its pool; or
 `@rolebook/sharing-sqlite`) and optionally `@rolebook/teams`; for the browser entries,
 `@rolebook/client`, `nanostores`, and for React, `@rolebook/react` and `react >=18.3 <20`.
 `@rolebook/server`, `@rolebook/http` and `@rolebook/sharing-better-auth` are dependencies. The root
@@ -202,7 +204,7 @@ and server-side sessions, on any database adapter (above).
 | Better Auth | 1.7.14 (`>=1.7.14 <1.8`), with the organization plugin and server-side sessions |
 | Database | PostgreSQL through Better Auth's built-in Kysely database (a `pg` `Pool`), the same pool for Rolebook; PostgreSQL through Better Auth's Drizzle adapter built by `createDrizzlePostgresAuthBinding()`, with a `pg` pool to the same database for Rolebook and the kit from `createDrizzleBetterAuthSharing()` (below); PostgreSQL through Better Auth's Prisma adapter built by `createPrismaPostgresAuthBinding()` over a Prisma ORM 7 client on `@prisma/adapter-pg`, with the kit from `createPrismaBetterAuthSharing()` (below); or SQLite (below) |
 | Teams | Better Auth organization teams, PostgreSQL on the built-in Kysely database only |
-| Delegated operations | Opt-in, per operation; PostgreSQL on the built-in Kysely database only, with `@rolebook/sharing` 2.0.0 or later, a versioned kit with `storage.policyStore.schema`, `storage.executor` the very object `createPgExecutor(pool)` returns, the resource type's descriptor `table` schema-qualified (`[schema, table]`), and no teams; the factory refuses any other setup with `INVALID_OPTIONS`. SQLite, Drizzle and Prisma kits refuse the option with `INVALID_OPTIONS` (the Drizzle and Prisma option types also reject it) |
+| Delegated operations | Opt-in, per operation; PostgreSQL on the built-in Kysely database only, with `@rolebook/sharing` 2.0.0 or later, a versioned kit with `storage.policyStore.schema`, `storage.executor` the very object `createPgExecutor(pool)` returned for that same `storage.pool` (which needs `@rolebook/sharing-postgres` 1.2.0 or later), the resource type's descriptor `table` schema-qualified (`[schema, table]`), and no teams; the factory refuses any other setup with `INVALID_OPTIONS`. SQLite, Drizzle and Prisma kits refuse the option with `INVALID_OPTIONS` (the Drizzle and Prisma option types also reject it) |
 | Refused at startup | Other ORM/adapter-backed databases (Prisma or Drizzle over SQLite or MySQL, a `drizzleAdapter()` or `prismaAdapter()` you build yourself, MongoDB, memory) and any Better Auth without its built-in Kysely database or a Drizzle or Prisma binding, and Better Auth's native joins (`advanced.database.joins`) with either binding (`ADAPTER_UNSUPPORTED`), stateless sessions (no database), a different database object, a missing organization plugin, a Better Auth model named like a Rolebook table |
 | `better-auth/minimal` | Refused for the kits on Better Auth's built-in Kysely database (PostgreSQL and SQLite): given a database object it fails in Better Auth itself ("Direct database connection requires Kysely") before any plugin initializes; given an adapter or only secondary storage, `@rolebook/core` refuses it with `ADAPTER_UNSUPPORTED`. Not refused for a kit on a Drizzle or Prisma binding, since the binding is an adapter |
 | SQLite | One existing database file. Better Auth keeps its raw `bun:sqlite` connection; the kit opens and owns separate Rolebook worker connections to the same file (see [SQLite](#sqlite)). Teams are not available on SQLite |
@@ -647,7 +649,9 @@ await getRolebookMigrations(auth).apply();
 ```
 
 The plan has `steps` and `compile()` for review, `apply()`, and `rollback({ dropAudit })`, which
-keeps audit tables unless asked and reports `dataLoss`. `apply()` first awaits `auth.$context`, so
+keeps audit tables unless asked and reports `dataLoss`. With a versioned policy store that includes
+the whole policy-store family, which holds the policy and custom-role audit history: only
+`rollback({ dropAudit: true })` drops it. `apply()` first awaits `auth.$context`, so
 `rolebook(kit)`'s init checks pass before any DDL; a Drizzle or Prisma kit requires it (without it
 `apply()` is a `TypeError`), while a structural object without `$context` on a Kysely kit gets the
 kit's own `migrations`, as in 1.x. Every step is idempotent. No DDL runs at

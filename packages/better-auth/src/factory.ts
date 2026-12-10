@@ -536,6 +536,40 @@ async function loadRevokeOfAnyAudience(): Promise<unknown> {
 	return entry.revokeDelegationGrantOfAnyAudience;
 }
 
+type ExecutorPoolPredicate =
+	typeof import("@rolebook/sharing-postgres/internal/executor-identity").isPgExecutorForPool;
+
+/**
+ * Refuse (`INVALID_OPTIONS`) unless `executor` is the very object `createPgExecutor(pool)` returned
+ * for exactly this `pool`. A copy, a wrapper, or a genuine executor of another pool is refused: its
+ * membership fences and grant writes would run on another database than Better Auth's. The
+ * predicate's entry point is loaded only here, for a kit with `delegated`, so the plugin without it
+ * still works on a `@rolebook/sharing-postgres` that lacks the entry point.
+ */
+async function assertExecutorOfPool(executor: unknown, pool: unknown): Promise<void> {
+	let predicate: unknown;
+	try {
+		const entry: { readonly [name: string]: unknown } =
+			await import("@rolebook/sharing-postgres/internal/executor-identity");
+		predicate = entry.isPgExecutorForPool;
+	} catch (cause) {
+		const error = new RolebookConfigurationError(
+			"INVALID_OPTIONS",
+			"delegated operations need @rolebook/sharing-postgres 1.2.0 or later (the installed version cannot prove that storage.executor belongs to storage.pool)",
+		);
+		(error as { cause?: unknown }).cause = cause;
+		throw error;
+	}
+	if (typeof predicate !== "function")
+		invalid(
+			"delegated operations need @rolebook/sharing-postgres 1.2.0 or later (the installed version cannot prove that storage.executor belongs to storage.pool)",
+		);
+	if ((predicate as ExecutorPoolPredicate)(executor, pool) !== true)
+		invalid(
+			"delegated operations require storage.executor to be the very object createPgExecutor(pool) returns for storage.pool, the pool passed to betterAuth({ database })",
+		);
+}
+
 /** The validated `delegated` option, with the grant service it names. */
 interface DelegatedConfig {
 	readonly operations: readonly BetterAuthDelegatedOperation[];
@@ -559,6 +593,63 @@ const opaque = (value: unknown): value is string =>
 	typeof value === "string" && value.length > 0 && value.length <= 128;
 
 /**
+ * `delegated`, read once: the option itself, a dense copy of its operation list and each field, all
+ * own data properties. Validation and the kit use only this snapshot, so a getter cannot answer one
+ * audience or operation list when it is checked and another when the kit is built from it, and a
+ * caller that mutates its options afterwards changes nothing.
+ */
+interface DelegatedInput {
+	/** Every own enumerable string key of the option, for the unknown-key check. */
+	readonly keys: readonly string[];
+	readonly operations: unknown;
+	readonly resourceType: unknown;
+	readonly model: unknown;
+	readonly registry: unknown;
+	readonly receivingAudience: unknown;
+	readonly resolveAnchor: unknown;
+}
+
+/** More entries than this cannot be a list of distinct known operations; refused before reading. */
+const MAX_DELEGATED_OPERATIONS = 64;
+
+/**
+ * Capture `options.delegated` and its fields once, synchronously, before anything is awaited. A
+ * getter or an inherited property is refused (`INVALID_OPTIONS`) without being invoked; a hole in
+ * `operations` is refused too. `undefined` when the option is absent.
+ */
+function captureDelegatedInput(options: object): DelegatedInput | undefined {
+	const given = ownData(options, "delegated", "options");
+	if (given === undefined) return undefined;
+	if (typeof given !== "object" || given === null || Array.isArray(given))
+		invalid("delegated must be an object");
+	const keys = Object.keys(given);
+	const field = (key: string) => ownData(given, key, "delegated");
+	const list = field("operations");
+	let operations: unknown = list;
+	if (Array.isArray(list)) {
+		const length = ownData(list, "length", "delegated.operations");
+		if (typeof length !== "number" || length > MAX_DELEGATED_OPERATIONS)
+			invalid("delegated.operations lists more operations than exist");
+		const copy: unknown[] = [];
+		for (let index = 0; index < length; index += 1) {
+			if (Object.getOwnPropertyDescriptor(list, index) === undefined)
+				invalid("delegated.operations must be a dense list");
+			copy.push(ownData(list, String(index), "delegated.operations"));
+		}
+		operations = Object.freeze(copy);
+	}
+	return Object.freeze({
+		keys: Object.freeze(keys),
+		operations,
+		resourceType: field("resourceType"),
+		model: field("model"),
+		registry: field("registry"),
+		receivingAudience: field("receivingAudience"),
+		resolveAnchor: field("resolveAnchor"),
+	});
+}
+
+/**
  * Validate `delegated` before anything is opened: PostgreSQL on the built-in Kysely database, a
  * versioned kit, no teams, only known keys, a known non-empty allowlist without `resolveOutcome`, a
  * schema-qualified resource table, a well-formed receiving audience, and an anchor for every
@@ -567,15 +658,13 @@ const opaque = (value: unknown): value is string =>
  */
 function captureDelegated(
 	options: CreateBetterAuthSharingOptions,
+	given: DelegatedInput | undefined,
 	ormArm: OrmArm | undefined,
 	listingCursorKey: CreateBetterAuthSharingOptions["listingCursorKey"],
 	policyStore: CapturedPolicyStore | undefined,
 	revokeOfAnyAudience: unknown,
 ): DelegatedConfig | undefined {
-	const given = options.delegated;
 	if (given === undefined) return undefined;
-	if (typeof given !== "object" || given === null || Array.isArray(given))
-		invalid("delegated must be an object");
 	// Sharing before 2.0.0 has no audience-bound grant service and no cross-audience cleanup entry.
 	// Never fall back to `service.revoke`: there it is not bound to the receiving audience.
 	if (typeof revokeOfAnyAudience !== "function")
@@ -591,7 +680,7 @@ function captureDelegated(
 			"delegated operations require a versioned kit whose policy store names its schema (storage.policyStore.schema)",
 		);
 	if (options.teams !== undefined) invalid("delegated operations do not support teams yet");
-	for (const key of Object.keys(given))
+	for (const key of given.keys)
 		if (!DELEGATED_KEYS.has(key)) invalid(`delegated.${key} is not an option`);
 	const operations = given.operations;
 	if (!Array.isArray(operations) || operations.length === 0)
@@ -617,7 +706,8 @@ function captureDelegated(
 		);
 	if (!opaque(given.receivingAudience))
 		invalid("delegated.receivingAudience is required: a 1 to 128 character string");
-	if (given.resolveAnchor !== undefined && typeof given.resolveAnchor !== "function")
+	const resolveAnchor = given.resolveAnchor;
+	if (resolveAnchor !== undefined && typeof resolveAnchor !== "function")
 		invalid("delegated.resolveAnchor must be a function");
 	// Every ancestor type without a descriptor needs the application's anchor.
 	const resources = options.definition.policy.resources as Readonly<
@@ -625,7 +715,7 @@ function captureDelegated(
 	>;
 	let parent = resources[resourceType]?.parent;
 	for (let depth = 0; typeof parent === "string" && depth < 64; depth += 1) {
-		if (!Object.hasOwn(descriptors, parent) && given.resolveAnchor === undefined)
+		if (!Object.hasOwn(descriptors, parent) && resolveAnchor === undefined)
 			invalid(
 				`delegated.resolveAnchor is required: the policy gives ${resourceType} the ancestor type "${parent}", which has no descriptor in this kit`,
 			);
@@ -635,8 +725,8 @@ function captureDelegated(
 	try {
 		// Fails closed on a malformed model, registry or audience.
 		service = createDelegationGrantService({
-			model: given.model,
-			registry: given.registry,
+			model: given.model as DelegationGrantModel,
+			registry: given.registry as DelegationFactRegistry,
 			receivingAudience: given.receivingAudience,
 			listingCursorKey,
 		});
@@ -649,10 +739,11 @@ function captureDelegated(
 		throw error;
 	}
 	return Object.freeze({
-		operations: Object.freeze([...operations]),
+		// Already a frozen dense copy (captureDelegatedInput).
+		operations: operations as readonly BetterAuthDelegatedOperation[],
 		resourceType,
 		service,
-		resolveAnchor: given.resolveAnchor,
+		resolveAnchor: resolveAnchor as BetterAuthDelegatedOptions["resolveAnchor"],
 		revokeOfAnyAudience: revokeOfAnyAudience as RevokeOfAnyAudience,
 	});
 }
@@ -720,17 +811,21 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 	ormArm: OrmArm | undefined,
 ): Promise<BetterAuthSharingKit<TResources>> {
 	if (typeof options !== "object" || options === null) invalid("options are required");
+	// `delegated` and its fields, read once and before anything is awaited (captureDelegatedInput).
+	const delegatedInput = captureDelegatedInput(options);
 	const storage = options.storage;
 	if (storage?.dialect !== "postgres" && storage?.dialect !== "sqlite")
 		invalid('storage.dialect must be "postgres" or "sqlite"');
 	const orm = ormArm?.internals;
-	const storagePool = storage.dialect === "postgres" ? storage.pool : storage.database;
+	// The pool (or database) and the executor are each read once: what is checked (delegated: the
+	// executor belongs to this pool) is what every adapter, fence, migration and cleanup then uses.
+	const storagePool: unknown = storage.dialect === "postgres" ? storage.pool : storage.database;
 	if (typeof storagePool !== "object" || storagePool === null)
 		invalid("storage must name the database object passed to betterAuth({ database })");
+	const pgExecutor = storage.dialect === "postgres" ? storage.executor : undefined;
 	if (
 		storage.dialect === "postgres" &&
-		(typeof storage.executor?.query !== "function" ||
-			typeof storage.executor.transaction !== "function")
+		(typeof pgExecutor?.query !== "function" || typeof pgExecutor.transaction !== "function")
 	)
 		invalid("storage.executor must be a Rolebook SQL executor over the same pool");
 	// With an ORM binding, Better Auth's `database` is the binding's adapter, not the pool.
@@ -757,7 +852,7 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 			invalid(`descriptors.${type} must be the table descriptor of resource type "${type}"`);
 	}
 	if (
-		options.delegated !== undefined &&
+		delegatedInput !== undefined &&
 		(typeof options.definition.policy !== "object" ||
 			options.definition.policy === null ||
 			typeof options.definition.policy.resources !== "object" ||
@@ -774,20 +869,23 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 				: undefined;
 	const delegated = captureDelegated(
 		options as unknown as CreateBetterAuthSharingOptions,
+		delegatedInput,
 		ormArm,
 		listingCursorKey,
 		policyStore,
-		options.delegated === undefined ? undefined : await loadRevokeOfAnyAudience(),
+		delegatedInput === undefined ? undefined : await loadRevokeOfAnyAudience(),
 	);
+	// Delegated fences and grant writes must run on the database Better Auth authenticates against:
+	// the executor has to be the one `createPgExecutor()` built over this very pool, which the plugin
+	// then requires to be Better Auth's `database` (`kit.database`). Checked before anything opens.
+	if (delegated !== undefined) await assertExecutorOfPool(pgExecutor, storagePool);
 	const reporter = options.onInternalError ?? defaultReporter;
 	if (typeof reporter !== "function") invalid("onInternalError must be a function");
 
 	// SQLite: verify the raw Better Auth connection's file and policy, then open Rolebook's own
 	// worker connections to that file. Nothing here writes or runs DDL.
 	const sqliteFile = storage.dialect === "sqlite" ? await openSqlite(storage) : undefined;
-	const postgresStorage: PostgresStorage | undefined =
-		storage.dialect === "postgres" ? storage : undefined;
-	const executor = postgresStorage?.executor ?? sqliteFile?.executor;
+	const executor = pgExecutor ?? sqliteFile?.executor;
 	// Teams is an optional peer, loaded and validated here only when enabled (a missing or malformed
 	// peer is a construction error, never a silently team-less kit).
 	const kitTeams: KitTeams | undefined = teams
@@ -867,10 +965,10 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 	};
 	// 3 and 4. Fences and storage adapters for the dialect, each given the page identity.
 	const constructed =
-		postgresStorage !== undefined
+		pgExecutor !== undefined
 			? await buildPostgres(
 					options as unknown as CreateBetterAuthSharingOptions,
-					postgresStorage,
+					pgExecutor as unknown as ParameterizedSqlExecutor,
 					tables,
 					kitTeams,
 					pageIdentity,
@@ -1307,7 +1405,7 @@ function plan(
 
 async function buildPostgres(
 	options: CreateBetterAuthSharingOptions,
-	storage: PostgresStorage,
+	executor: ParameterizedSqlExecutor,
 	tables: ResolvedBetterAuthTables,
 	teams: KitTeams | undefined,
 	pageIdentity: PageIdentity,
@@ -1323,9 +1421,9 @@ async function buildPostgres(
 	policy: CapturedPolicyStore | undefined,
 ): Promise<Built> {
 	const pg = await import("@rolebook/sharing-postgres");
-	// The public executor type is a structural copy (src/storage-types.ts); the backend's branded
-	// transaction type is compile-time only, and the object is the application's own executor.
-	const executor = storage.executor as unknown as ParameterizedSqlExecutor;
+	// `executor` is the storage executor the factory read once (the public executor type is a
+	// structural copy, src/storage-types.ts; the backend's branded transaction type is compile-time
+	// only). With `delegated`, the factory has proven it is `createPgExecutor()`'s over the kit's pool.
 	const memberTable = qualified(tables, tables.member);
 	const eligibility = pg.createPostgresMembershipEligibilityFence({
 		table: memberTable,
@@ -1461,19 +1559,6 @@ async function buildPostgres(
 		});
 		for (const name of Object.values(pg.sharingTables(descriptor))) names.add(name);
 	}
-	// Delegated dispatch runs only on the checked executor `createPgExecutor(pool)` returns: refuse
-	// any other now, before any DDL, rather than at `apply()`.
-	if (delegated !== undefined) {
-		const { readAdapterCapabilities } =
-			await import("@rolebook/sharing/internal/transaction-runtime");
-		if (
-			readAdapterCapabilities(adapters[delegated.resourceType] as object)?.checkedQueryExecutor !==
-			true
-		)
-			invalid(
-				"delegated operations require storage.executor to be the very object createPgExecutor(pool) returns",
-			);
-	}
 	// Every table of the policy store's family (the store refuses without any one of them),
 	// schema-qualified for the readiness probe when the store names its schema: the migration
 	// creates them there and the store reads them there.
@@ -1509,7 +1594,9 @@ async function buildPostgres(
 			...descriptors.flatMap(([, descriptor]) =>
 				pg.createResourceSharingRollbackMigrations(descriptor, { dropAudit }),
 			),
-			...(policy === undefined
+			// The policy family holds the policy and custom-role audit history and can only be rolled
+			// back as a whole, so it goes only with `dropAudit`, as in createPostgresSharingStack().
+			...(policy === undefined || !dropAudit
 				? []
 				: pg.createPolicyStoreRollbackMigrations(policyMigrationOptions)),
 		],

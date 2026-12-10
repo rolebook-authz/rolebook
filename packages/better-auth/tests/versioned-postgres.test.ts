@@ -11,7 +11,11 @@ import {
 	POLICY_DIGEST,
 	type VersionedResourceSharing,
 } from "@rolebook/sharing";
-import { createPgExecutor } from "@rolebook/sharing-postgres";
+import {
+	applyPostgresMigrations,
+	createPgExecutor,
+	createPolicyStoreMigrations,
+} from "@rolebook/sharing-postgres";
 import pg from "pg";
 import { useReadyProbeHook } from "../src/factory.js";
 import {
@@ -605,9 +609,16 @@ WHERE n.nspname = $1 AND starts_with(p.proname::text, $2) ORDER BY 1`,
 					expect(await family(elsewhere)).toEqual([]);
 					expect(await kit.ready()).toBe(true);
 
+					// A same-named policy family on the search_path, which no step may touch.
+					const decoy = createPgExecutor(admin);
+					await applyPostgresMigrations(
+						decoy,
+						createPolicyStoreMigrations({ tablePrefix: pol, schema: elsewhere }),
+					);
+					const decoyFamily = await family(elsewhere);
+					expect(decoyFamily).toContain(`${pol}_policy_audit`);
 					// Readiness probes the whole family in the configured schema: any one table missing
 					// there is not ready, even with a same-named table on the search_path.
-					await admin.query(`CREATE TABLE "${elsewhere}"."${pol}_policy_audit" (decoy text)`);
 					for (const table of ["policy_audit", "policy_header", "policy_catalog"]) {
 						await admin.query(
 							`ALTER TABLE "${configured}"."${pol}_${table}" RENAME TO "${pol}_${table}_moved"`,
@@ -619,12 +630,19 @@ WHERE n.nspname = $1 AND starts_with(p.proname::text, $2) ORDER BY 1`,
 						expect(await kit.ready()).toBe(true);
 					}
 
-					// Rollback, run on the search_path connection, drops the configured family and leaves
-					// the same-named table on the search_path alone.
+					// The default rollback keeps the policy family, which holds the audit history, in
+					// both schemas.
+					const kept = kit.migrations.rollback();
+					expect(kept.some((step) => step.name.startsWith("policy-store:"))).toBe(false);
+					for (const step of kept) await pool.query(step.sql);
+					expect(await family(configured)).toEqual(created);
+					expect(await family(elsewhere)).toEqual(decoyFamily);
+					// Rollback with dropAudit, run on the search_path connection, drops the configured
+					// family and leaves the same-named family on the search_path alone.
 					for (const step of kit.migrations.rollback({ dropAudit: true }))
 						await pool.query(step.sql);
 					expect(await family(configured)).toEqual([]);
-					expect(await family(elsewhere)).toEqual([`${pol}_policy_audit`]);
+					expect(await family(elsewhere)).toEqual(decoyFamily);
 					expect(await kit.ready()).toBe(false);
 				} finally {
 					await pool.end();

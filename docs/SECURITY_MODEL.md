@@ -552,7 +552,13 @@ eligible. It is a fixture for the contract kit, not a production adapter. The re
 
 `@rolebook/better-auth` relies on that fence for Better Auth's `member` and `user` rows, so its
 Sharing kit must reach the database Better Auth writes to. On Better Auth's built-in Kysely database
-the kit and Better Auth share one `pg` pool. On Drizzle over PostgreSQL
+the kit and Better Auth share one `pg` pool: `rolebook(kit)` requires Better Auth's `database` to be
+the kit's `storage.pool`. A kit that serves delegated operations also requires its
+`storage.executor` to be the executor `createPgExecutor()` built over that very pool, which
+`@rolebook/sharing-postgres` records privately when it builds one (a `WeakMap` from executor to pool,
+read through the internal `@rolebook/sharing-postgres/internal/executor-identity` entry); a genuine
+executor of another pool is refused while the kit is built, so membership fences and grant writes
+cannot run on another database than the one Better Auth authenticates against. On Drizzle over PostgreSQL
 (`@rolebook/better-auth/drizzle`) they do not: Better Auth writes through the application's Drizzle
 `db`, Rolebook through its own `pg` pool, and neither shares a transaction with the other.
 `createDrizzleBetterAuthSharing()` accepts only a binding `createDrizzlePostgresAuthBinding()`

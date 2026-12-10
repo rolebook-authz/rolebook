@@ -273,6 +273,22 @@ describe("versioned kit before apply()", () => {
 		expect(sql).not.toContain('"second"');
 	});
 
+	test("rollback keeps the whole policy family unless dropAudit is set", async () => {
+		const { kit, fake } = await versionedKit();
+		const policyStep = (steps: readonly { readonly name: string }[]) =>
+			steps.filter((step) => step.name.startsWith("policy-store:"));
+		// The policy family holds the policy and custom-role audit history: kept by default.
+		const kept = kit.migrations.rollback();
+		expect(policyStep(kept)).toEqual([]);
+		expect(kept.some((step) => step.sql.includes("unit_pol_"))).toBe(false);
+		expect(policyStep(kit.migrations.rollback({ dropAudit: false }))).toEqual([]);
+		// With dropAudit the family goes, in one step that names its data loss.
+		const dropped = policyStep(kit.migrations.rollback({ dropAudit: true }));
+		expect(dropped.map((step) => step.name)).toEqual(["policy-store:unit_pol:rollback"]);
+		expect((dropped[0] as { readonly dataLoss?: string }).dataLoss).toMatch(/audit history/);
+		expect(fake.calls).toEqual([]);
+	});
+
 	test("the Drizzle and Prisma factories capture storage.policyStore as the Kysely kit does", async () => {
 		// No binding is needed: the policy store is captured, and refused, before the binding is
 		// examined, so a well-formed policy store reaches the binding refusal instead.

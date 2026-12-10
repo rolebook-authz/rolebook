@@ -35,6 +35,15 @@ export async function createOrmBetterAuthSharing<
 		readonly dialect?: unknown;
 	};
 	const policyStore = capturePolicyStore(storage);
+	// Delegated operations cannot run on an ORM binding whatever else is installed, so this refusal
+	// comes first: before the binding is examined, before Prisma's admission loads its driver,
+	// before an executor is built and before the Sharing version is probed, so a caller is never
+	// told to upgrade a package for an operation that would still be refused afterwards.
+	if ((given as { readonly delegated?: unknown }).delegated !== undefined)
+		refuse(
+			"INVALID_OPTIONS",
+			`delegated operations are PostgreSQL-only for now, on Better Auth's built-in Kysely database: build the kit with createBetterAuthSharing(), not with a ${labels.orm} auth binding`,
+		);
 	const found = ormBindingInternals(authBinding);
 	if (found === undefined || found.labels.kind !== labels.kind) {
 		const other = found?.labels;

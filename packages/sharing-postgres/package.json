@@ -17,6 +17,10 @@
 		"./postgres-js": {
 			"types": "./dist/postgres-js.d.ts",
 			"import": "./dist/postgres-js.js"
+		},
+		"./internal/executor-identity": {
+			"types": "./dist/internal/executor-identity.d.ts",
+			"import": "./dist/internal/executor-identity.js"
 		}
 	},
 	"scripts": {

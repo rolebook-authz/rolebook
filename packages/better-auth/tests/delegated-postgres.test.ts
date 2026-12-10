@@ -1440,6 +1440,40 @@ function unconnectedPool(): pg.Pool {
 	return pool;
 }
 
+/** Delegated kit options over `pool` and its own `createPgExecutor(pool)`. */
+function delegatedKitOptions(
+	pool: pg.Pool,
+	delegated: BetterAuthDelegatedOptions<typeof resources> | undefined,
+) {
+	return {
+		storage: {
+			dialect: "postgres" as const,
+			pool,
+			executor: createPgExecutor(pool),
+			policyStore: { tablePrefix: "rb_pol", schema: "app" },
+		},
+		definition: { policy, resources },
+		descriptors: { project: postgresDescriptor("app", "rb") },
+		invitationTokens: createHmacInvitationTokens(INVITATION_KEY),
+		listingCursorKey: LISTING_KEY,
+		...(delegated === undefined ? {} : { delegated }),
+	};
+}
+
+/** The refusal for `delegated` given exactly as is (not spread), over a matching pool and executor. */
+async function delegatedRefusal(delegated: object): Promise<string> {
+	const pool = unconnectedPool();
+	const error = await createBetterAuthSharing(
+		delegatedKitOptions(pool, delegated as never) as never,
+	).then(
+		() => undefined,
+		(caught: unknown) => caught,
+	);
+	expect(error).toBeInstanceOf(RolebookConfigurationError);
+	expect((error as RolebookConfigurationError).code).toBe("INVALID_OPTIONS");
+	return (error as Error).message;
+}
+
 /** The refusal `createBetterAuthSharing()` answers, over a pool it must never connect. */
 async function refusal(
 	given: Partial<BetterAuthDelegatedOptions<typeof resources>> | Record<string, unknown> | null,
@@ -1538,6 +1572,93 @@ describe("delegated construction refusals (no database)", () => {
 		};
 
 		expect(await refusal({}, { executor: wrapped })).toContain("createPgExecutor(pool) returns");
+	});
+
+	test("a genuine createPgExecutor executor of another pool is refused; the matching pair builds", async () => {
+		// The executor is checked and frozen, but its fences and grant writes would run on another
+		// database than the pool Better Auth authenticates against.
+		const other = createPgExecutor(unconnectedPool());
+		expect(await refusal({}, { executor: other })).toContain(
+			"createPgExecutor(pool) returns for storage.pool",
+		);
+		const pool = unconnectedPool();
+		let connected = false;
+		pool.on("connect", () => {
+			connected = true;
+		});
+		const kit = await createBetterAuthSharing(delegatedKitOptions(pool, delegatedOptions()));
+		expect(kit.database).toBe(pool);
+		expect(kit.delegated?.operations).toEqual([...ALL]);
+		expect(connected).toBe(false);
+	});
+
+	test("delegated is captured once: a getter or inherited field is refused without being invoked", async () => {
+		let invoked = 0;
+		const getter = (value: unknown) => ({
+			get() {
+				invoked += 1;
+				return value;
+			},
+			enumerable: true,
+		});
+		const withGetter = (key: string, value: unknown) =>
+			Object.defineProperty({ ...delegatedOptions() }, key, getter(value));
+		for (const key of ["operations", "receivingAudience", "resolveAnchor", "resourceType"]) {
+			const given = withGetter(
+				key,
+				(delegatedOptions() as unknown as Record<string, unknown>)[key],
+			);
+			expect(await delegatedRefusal(given)).toContain(`delegated.${key} must be a data property`);
+		}
+		const { receivingAudience: _audience, ...rest } = delegatedOptions();
+		expect(
+			await delegatedRefusal(Object.assign(Object.create({ receivingAudience: AUDIENCE }), rest)),
+		).toContain("delegated.receivingAudience must be an own data property");
+		const operations = Object.defineProperty([...ALL], 1, getter("issueRoot"));
+		expect(await delegatedRefusal(delegatedOptions({ operations: operations as never }))).toContain(
+			"delegated.operations.1 must be a data property",
+		);
+		const holey: unknown[] = ["check"];
+		holey[2] = "revoke";
+		expect(await delegatedRefusal(delegatedOptions({ operations: holey as never }))).toContain(
+			"dense list",
+		);
+		// The option itself as a getter on the options object.
+		const pool = unconnectedPool();
+		const outer = Object.defineProperty(
+			delegatedKitOptions(pool, undefined),
+			"delegated",
+			getter(delegatedOptions()),
+		);
+		const error = await createBetterAuthSharing(outer as never).then(
+			() => undefined,
+			(caught: unknown) => caught,
+		);
+		expect((error as RolebookConfigurationError).code).toBe("INVALID_OPTIONS");
+		expect((error as Error).message).toContain("options.delegated must be a data property");
+		expect(invoked).toBe(0);
+	});
+
+	test("delegated is captured once: changing it during or after construction changes nothing", async () => {
+		const pool = unconnectedPool();
+		const given = delegatedOptions({ operations: ["check", "listGrants"] }) as {
+			-readonly [K in keyof BetterAuthDelegatedOptions<typeof resources>]: unknown;
+		};
+		const operations = given.operations as string[];
+		const options = delegatedKitOptions(pool, given as never) as { delegated?: unknown };
+		// Construction captured the option synchronously, before its first await: what is changed
+		// now, while it awaits, and after it returns is never read.
+		const building = createBetterAuthSharing(options as never);
+		operations.push("bogus");
+		operations[0] = "resolveOutcome";
+		given.receivingAudience = "a".repeat(500);
+		given.resolveAnchor = "not a function";
+		options.delegated = { operations: [] };
+		const kit = await building;
+		expect(kit.delegated?.operations).toEqual(["check", "listGrants"]);
+		expect(Object.isFrozen(kit.delegated?.operations)).toBe(true);
+		operations.length = 0;
+		expect(kit.delegated?.operations).toEqual(["check", "listGrants"]);
 	});
 
 	test("SQLite is refused at construction: PostgreSQL-only for now", async () => {

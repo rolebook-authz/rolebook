@@ -31,8 +31,10 @@ nothing in a request body, a client-side scope or a `customSession` projection s
 Every entry needs `better-auth` `>=1.7.14 <1.8` with the organization plugin and server-side
 sessions, and `@rolebook/core`. The `/core` entry needs nothing else. The Sharing entries also need
 the mandatory `@rolebook/sharing` peer and the SQL adapter the application uses
-(`@rolebook/sharing-postgres` `^1.2.0`, whose migrations declare the relations the Drizzle and Prisma
-kits check for collisions, or `@rolebook/sharing-sqlite`), the `/drizzle`
+(`@rolebook/sharing-postgres` `^1.2.0`, the first release whose policy-store migrations take a schema,
+which lists the eight policy-store tables, whose migrations declare the relations the Drizzle and
+Prisma kits check for collisions, and which can prove a delegated kit's executor belongs to its pool;
+or `@rolebook/sharing-sqlite`), the `/drizzle`
 entry `drizzle-orm` `^0.45.2`, the `/prisma` entry an application-generated Prisma ORM client
 (`@prisma/client` and `@prisma/adapter-pg` `~7.10.1`), and the browser entries `@rolebook/client`, `nanostores` and (React) `@rolebook/react` with `react` `>=18.3 <20`.
 
@@ -40,7 +42,7 @@ What each Better Auth database layer supports:
 
 | Better Auth database layer | Core binding (`/core`) | Sharing | Teams | Delegated operations |
 | --- | --- | --- | --- | --- |
-| Built-in Kysely on PostgreSQL (a `pg` `Pool`) | Yes | Yes: `createBetterAuthSharing()` or `/postgres` | Yes | Yes, opt-in: a versioned kit with `storage.policyStore.schema`, `storage.executor` the very object `createPgExecutor(pool)` returns, the resource type's descriptor `table` schema-qualified (`[schema, table]`), no teams, and `@rolebook/sharing` 2.0.0 or later |
+| Built-in Kysely on PostgreSQL (a `pg` `Pool`) | Yes | Yes: `createBetterAuthSharing()` or `/postgres` | Yes | Yes, opt-in: a versioned kit with `storage.policyStore.schema`, `storage.executor` the very object `createPgExecutor(pool)` returned for that same `storage.pool`, the resource type's descriptor `table` schema-qualified (`[schema, table]`), no teams, `@rolebook/sharing` 2.0.0 or later and `@rolebook/sharing-postgres` 1.2.0 or later |
 | Built-in Kysely on SQLite (`bun:sqlite`) | Yes | Yes: `createBetterAuthSharing()` or `/sqlite` | No: `TEAMS_REQUIRE_POSTGRES` | No: `INVALID_OPTIONS` |
 | Drizzle on PostgreSQL (node-postgres) | Yes | Yes: `/drizzle` | No: `INVALID_OPTIONS` | No: `INVALID_OPTIONS`, and a type error |
 | Prisma on PostgreSQL (`@prisma/adapter-pg`) | Yes | Yes: `/prisma` | No: `INVALID_OPTIONS` | No: `INVALID_OPTIONS`, and a type error |
@@ -1099,9 +1101,14 @@ before any SQL:
 - an installed `@rolebook/sharing` before 2.0.0, which has no audience-bound grant service ("need
   @rolebook/sharing 2.0.0 or later"); without `delegated` the plugin works on Sharing 1.x and 2.x;
 - SQLite, `createDrizzleBetterAuthSharing()` and `createPrismaBetterAuthSharing()` ("PostgreSQL-only
-  for now");
+  for now"); the Drizzle and Prisma factories refuse `delegated` before they examine the binding,
+  load a driver or check the installed Sharing version;
 - a kit without `storage.policyStore.schema`, or with teams;
-- a `storage.executor` other than the very object `createPgExecutor(pool)` returns;
+- a `storage.executor` other than the very object `createPgExecutor(pool)` returned for the same
+  `storage.pool` (a wrapper, a copy, or a genuine executor built over another pool), or an installed
+  `@rolebook/sharing-postgres` before 1.2.0, which cannot prove that pairing ("need
+  @rolebook/sharing-postgres 1.2.0 or later"); the pool is the one `rolebook(kit)` then requires to be
+  Better Auth's `database`;
 - a key other than `operations`, `resourceType`, `model`, `registry`, `receivingAudience` and
   `resolveAnchor`;
 - an empty `operations`, an unknown or repeated operation name, or `resolveOutcome`;
@@ -1109,6 +1116,12 @@ before any SQL:
   `[schema, table]`, or whose `sharingTablePrefix` is too long for the delegated tables;
 - a missing `receivingAudience`, or one longer than 128 characters; a model or registry Sharing refuses;
 - no `resolveAnchor` while the policy gives `resourceType` an ancestor type without a descriptor.
+- a `delegated` option, or any of its fields or `operations` entries, that is a getter or inherited
+  rather than an own data property (it is refused without being called), or an `operations` list
+  with a hole.
+
+The factory reads `delegated`, a copy of its `operations` and each of its fields once, before it
+awaits anything, and builds the kit from that copy: changing the object afterwards changes nothing.
 
 `receivingAudience` and the kit's `listingCursorKey` must be the same on every instance and across
 restarts. After a restart with the same values, grants are honored and a listing cursor still opens;
@@ -1421,11 +1434,16 @@ interface PostgresStorage {
 
 `policyStore.schema` names the schema of the policy store's tables (`<tablePrefix>_policy_version`
 and the rest, `rolebook_*` by default). The migration plan creates them in that schema, the
-readiness probe checks them there and `migrations.rollback()` drops them there, whatever the pool's
-`search_path`, which is where the store reads them. Without it they are unqualified and resolve
+readiness probe checks them there and `migrations.rollback({ dropAudit: true })` drops them there,
+whatever the pool's `search_path`, which is where the store reads them. Without it they are unqualified and resolve
 through the pool's `search_path`. The readiness probe checks all eight tables of the family,
 including `<tablePrefix>_policy_header` and `<tablePrefix>_policy_catalog`. The per-resource sharing
 tables still resolve through the `search_path`.
+
+The policy store's tables hold the policy and custom-role audit history and are rolled back only as
+a whole, so `migrations.rollback()` keeps all eight of them; `migrations.rollback({ dropAudit: true })`
+adds the one step that drops them (refused while the hierarchy catalog holds an entry), as
+`createPostgresSharingStack()` does. Before, the default rollback plan dropped them too.
 
 Each kit factory (`createBetterAuthSharing()`, `createPostgresBetterAuthSharing()`,
 `createDrizzleBetterAuthSharing()` and `createPrismaBetterAuthSharing()`) reads `storage.policyStore`

@@ -8,7 +8,9 @@
 import { afterAll, describe, expect, mock, test } from "bun:test";
 import { createHmacInvitationTokens } from "@rolebook/sharing";
 import * as real from "@rolebook/sharing/internal/delegation";
+import { createDrizzleBetterAuthSharing } from "../src/drizzle.js";
 import { createBetterAuthSharing, RolebookConfigurationError } from "../src/index.js";
+import { createPrismaBetterAuthSharing } from "../src/prisma.js";
 import { INVITATION_KEY, LISTING_KEY, policy, postgresDescriptor, resources } from "./harness.js";
 
 const ENTRY = "@rolebook/sharing/internal/delegation";
@@ -75,5 +77,45 @@ describe("delegated operations on a Sharing release without the audience-bound c
 		expect(error.message).toContain(NEEDS_SHARING_2);
 		mock.module(ENTRY, () => original);
 		expect((await refusal(build(DELEGATED))).message).not.toContain(NEEDS_SHARING_2);
+	});
+});
+
+describe("the ORM factories refuse delegated before anything else", () => {
+	test("a Drizzle or Prisma caller is told delegation is unsupported there, never to upgrade Sharing", async () => {
+		// On a Sharing without the audience-bound cleanup, and with no binding at all: the refusal
+		// comes before the binding is examined, Prisma's admission, executor construction and the
+		// Sharing-version probe, and connects nothing.
+		mock.module(ENTRY, () => sharing1);
+		try {
+			for (const [factory, orm] of [
+				[createDrizzleBetterAuthSharing, "Drizzle"],
+				[createPrismaBetterAuthSharing, "Prisma"],
+			] as const) {
+				let connects = 0;
+				const pool = {
+					connect: async () => {
+						connects += 1;
+						throw new Error("no connection expected");
+					},
+				};
+				const error = await refusal(
+					factory({
+						storage: { pool, authBinding: {} } as never,
+						definition: { policy, resources },
+						descriptors: { project: postgresDescriptor("app", "unit") },
+						invitationTokens: createHmacInvitationTokens(INVITATION_KEY),
+						listingCursorKey: LISTING_KEY,
+						delegated: DELEGATED,
+					} as never),
+				);
+				expect(error.code).toBe("INVALID_OPTIONS");
+				expect(error.message).toContain("PostgreSQL-only for now");
+				expect(error.message).toContain(`not with a ${orm} auth binding`);
+				expect(error.message).not.toContain(NEEDS_SHARING_2);
+				expect(connects).toBe(0);
+			}
+		} finally {
+			mock.module(ENTRY, () => original);
+		}
 	});
 });
