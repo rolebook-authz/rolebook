@@ -532,7 +532,9 @@ and ignores `search_path`). Because that data model is read from the client rath
 queries Prisma compiles, the kit also proves it through the client's own model queries, independently
 of the rows: in a read-only Prisma transaction, each model's `findFirst` must lock exactly the table
 Rolebook checked, and for each field Rolebook reads, the SQL Prisma compiled for a `findFirst`
-selecting it (read from `pg_stat_activity` by the same client) must name exactly the mapped
+selecting it (read from `pg_stat_activity` through the pool, or through the same client when the
+pool's role may not see it; a possibly truncated statement or one of an unrecognized shape is
+refused) must name exactly the mapped
 schema-qualified table, `id` column and column. The collision check is schema-qualified and covers
 every model's table (`@@ignore` models included), view and enum type, every implicit many-to-many
 table and its indexes, every `map:` name, and every index, key and sequence name Prisma derives from
@@ -554,7 +556,7 @@ fields, and the adapter's name, are structural checks that guard against misconf
 releases of another layout, not against application code that builds a lookalike: a Prisma client is
 a proxy over plain objects with no checkable provenance. The one provenance check is the driver
 adapter: at kit construction it must be an instance of `PrismaPg` from the `@prisma/adapter-pg`
-(`>=7.10.1 <7.11.0`) that `@rolebook/better-auth/prisma` resolves. An application that hands Rolebook
+(`>=7.10.1 <7.11.0`) that `@rolebook/better-auth/prisma` resolves, in its ES module or CommonJS build. An application that hands Rolebook
 a forged client or pool can make it read other data than Better Auth; that is outside this model,
 like any other code running in the application process. `@prisma/adapter-pg` runs each transaction on its own pool connection and other statements
 through the pool, so a write outside a transaction cannot join one. These checks are point-in-time

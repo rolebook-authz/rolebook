@@ -242,7 +242,9 @@ through `createPrismaPostgresAuthBinding()`, and refuses any other adapter at st
 ## Set up on PostgreSQL
 
 Build the kit before `betterAuth()`: nothing in it needs the `auth` object. Better Auth and Rolebook
-use the very same `pg` pool.
+use the very same `pg` pool. Because both read through that one pool and its role, this setup does
+not check row-level security on Better Auth's tables as the Drizzle and Prisma setups do: a policy on
+`user` or `member` applies to Rolebook's reads exactly as to Better Auth's.
 
 `storage.executor` must be the very object `createPgExecutor(pool)` returns. Strict listing
 (`sharing.listAccessible`) opens its read-only page only on that checked executor. With a proxy or
@@ -742,10 +744,16 @@ and the Prisma side's transactions are bounded by it too.
   OID; a partition of it is allowed), and for each field Rolebook reads, the SQL Prisma compiled for
   a `findFirst` selecting it must name exactly the mapped schema-qualified table, the mapped `id`
   column and the mapped column. This proves the mapping whatever the rows hold, an empty table
-  included. Rolebook reads that SQL from `pg_stat_activity` through the client itself, so
-  `track_activities` must be on (the PostgreSQL default), the client's role must be able to see its
-  own sessions' queries there (any role can), and `track_activity_query_size` must hold the
-  statement (the default 1024 bytes does).
+  included. Rolebook reads that SQL from `pg_stat_activity` through `storage.pool`, and through the
+  Prisma client itself when the pool's role may not see the client's statements there (a role sees
+  only its own sessions' statements unless it has `pg_read_all_stats`). So `track_activities` must
+  be on (the PostgreSQL default), and `track_activity_query_size` must hold the statement (the
+  default 1024 bytes does; a statement that fills it may have been cut, and is refused). When the
+  pool's role cannot see the client's statements, the Prisma client needs a second connection to
+  read them: a Prisma pool of one connection (`new PrismaPg({ ..., max: 1 })`) is then refused at
+  once, naming that requirement; with one role for both, one connection is enough. The proof is
+  tied to the SQL Prisma 7.10's query compiler produces: a statement of another shape is refused
+  as one Rolebook does not recognize, told apart from a statement that names another column.
 - **Relation names** (`MODEL_NAME_COLLISION`), compared schema-qualified (a name whose schema is
   not known on one side collides in any schema). Rolebook's side is every table and index its
   migrations create by name, those that governance creates in code included. The Prisma side is
@@ -795,7 +803,7 @@ Refused, with a `RolebookConfigurationError` code:
 | Anything but a Prisma ORM client `>=7.10.1 <7.11.0` (no pre-release), or a client whose private fields Rolebook reads (the generated data model, extensions, engine configuration, driver adapter and its options, schema) are missing or of another shape than in 7.10 | `ADAPTER_UNSUPPORTED` |
 | A provider other than `postgresql` | `ADAPTER_UNSUPPORTED` |
 | A driver adapter other than `@prisma/adapter-pg` (such as `@prisma/adapter-neon` or `@prisma/adapter-ppg`); Prisma itself refuses a SQLite adapter (D1, libSQL) on a PostgreSQL client | `ADAPTER_UNSUPPORTED` |
-| At kit construction: a driver adapter that is not an instance of `PrismaPg` from the `@prisma/adapter-pg` the `/prisma` entry resolves, or that package missing or outside `>=7.10.1 <7.11.0` | `ADAPTER_UNSUPPORTED` |
+| At kit construction: a driver adapter that is not an instance of `PrismaPg` from the `@prisma/adapter-pg` the `/prisma` entry resolves (its ES module or its CommonJS build, so an application that `require()`s it is accepted), or that package missing or outside `>=7.10.1 <7.11.0` | `ADAPTER_UNSUPPORTED` |
 | Prisma Accelerate (`accelerateUrl`): Rolebook cannot prove which database it reaches, and it may answer from a cache | `ADAPTER_UNSUPPORTED` |
 | An extended client (`$extends`): a query, result, model or client extension can rewrite what Better Auth reads, and read replicas and Accelerate are extensions | `ADAPTER_UNSUPPORTED` |
 | An interactive-transaction client (`tx`) as `prisma`, or a client without `$transaction` | `ADAPTER_UNSUPPORTED` |
@@ -804,6 +812,7 @@ Refused, with a `RolebookConfigurationError` code:
 | No Prisma model behind `prisma.<model>` for Better Auth's `user` or `member`, a field Rolebook reads missing or of another type, the same model for both, or the two tables in different PostgreSQL schemas | `IDENTITY_SCHEMA_MISMATCH` |
 | Better Auth's native joins (`advanced.database.joins`), at `rolebook(kit)` init | `ADAPTER_UNSUPPORTED` |
 | Row-level security enabled or forced on Better Auth's `user` or `member` table, at kit construction and before `apply()` | `IDENTITY_SCHEMA_MISMATCH` |
+| The SQL Prisma compiled cannot be read whole from `pg_stat_activity` (`track_activities` off, a statement that fills `track_activity_query_size`, or neither role may see it), is of a shape Prisma 7.10 does not produce, or a Prisma pool of one connection when `storage.pool`'s role cannot see the client's statements | `IDENTITY_SCHEMA_MISMATCH` |
 | An `authBinding` that `createPrismaPostgresAuthBinding()` did not return, such as a copy, an object you built or a Drizzle binding | `ADAPTER_UNSUPPORTED` |
 | A binding with `storage.dialect` other than `"postgres"` | `ADAPTER_UNSUPPORTED` |
 | A binding with `teams`, `storage.executor` or `betterAuthTables`, or a `pool` without `connect()` | `INVALID_OPTIONS` |
