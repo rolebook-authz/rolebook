@@ -623,7 +623,10 @@ npx --no rolebook migrate plan --config rolebook.storage.json
 first when `policyStoreTablePrefix` is set, each as SQL under a `-- <name>` comment. On PostgreSQL the
 policy store's tables, indexes and functions are qualified by `expectedSchema`, so applying the plan
 creates them there whatever the applying session's `search_path`; this needs
-`@rolebook/sharing-postgres` 1.2.0 or later. The resource sharing steps still name the sharing tables
+`@rolebook/sharing-postgres` 1.2.0 or later. With `policyStoreTablePrefix` set and an older
+`@rolebook/sharing-postgres` installed (1.0.0 and 1.1.0 ignore the schema and name the tables without
+one), `migrate plan` prints nothing and exits 2 with "The installed @rolebook/sharing-postgres does
+not qualify the policy store by expectedSchema". The resource sharing steps still name the sharing tables
 without a schema, so apply them with a `search_path` that leads to `expectedSchema`. It needs no
 database connection and applies nothing.
 

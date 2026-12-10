@@ -73,6 +73,22 @@ function migrationSteps<D>(
 		...config.resources.flatMap(dialect.createResourceSharingMigrations),
 	];
 }
+/**
+ * PostgreSQL: refuse a policy-store plan the loaded `@rolebook/sharing-postgres` did not qualify by
+ * `expectedSchema`. Releases before 1.2.0 accept the `schema` option and silently ignore it, so their
+ * SQL names the policy store without a schema and, applied under another search_path, creates it
+ * where `doctor --db` and the runtime do not read it. The check is on the SQL itself rather than on
+ * a version number or a sibling export: whatever package resolved, the printed plan must name the
+ * schema in every policy-store step.
+ */
+function assertPolicyStepsInSchema(steps: readonly { sql: string }[], schema: string) {
+	const qualifier = `"${schema.replaceAll('"', '""')}".`;
+	if (steps.length > 0 && steps.every((step) => step.sql.includes(qualifier))) return;
+	throw new CliError(
+		"PEER_UNSUPPORTED",
+		"The installed @rolebook/sharing-postgres does not qualify the policy store by expectedSchema. Install @rolebook/sharing-postgres 1.2.0 or later; no plan was printed.",
+	);
+}
 const storageName = (value: unknown) =>
 	typeof value === "string" && /^[A-Za-z_][A-Za-z_0-9]*$/.test(value);
 function validateOptions(value: unknown, keys: readonly string[], required?: string) {
@@ -164,10 +180,21 @@ export async function runMigrate(argv: readonly string[], io: CliIo) {
 	const args = parseArgs(argv, { config: "string" });
 	if (args.positionals.join(" ") !== "plan") throw usage(MIGRATE_HELP);
 	const config = await loadStorage(io.cwd, stringFlag(args, "config"));
-	const steps =
-		config.dialect === "sqlite"
-			? migrationSteps(config, await import("@rolebook/sharing-sqlite"))
-			: migrationSteps(config, await import("@rolebook/sharing-postgres"), config.expectedSchema);
+	let steps: readonly { name: string; sql: string }[];
+	if (config.dialect === "sqlite")
+		steps = migrationSteps(config, await import("@rolebook/sharing-sqlite"));
+	else {
+		const pg = await import("@rolebook/sharing-postgres");
+		if (config.policyStoreTablePrefix !== undefined)
+			assertPolicyStepsInSchema(
+				pg.createPolicyStoreMigrations({
+					tablePrefix: config.policyStoreTablePrefix,
+					schema: config.expectedSchema,
+				}),
+				config.expectedSchema,
+			);
+		steps = migrationSteps(config, pg, config.expectedSchema);
+	}
 	io.stdout(
 		`${steps
 			.map((step) => `-- ${step.name}\n${step.sql.trim().replace(/;?$/, ";")}`)
