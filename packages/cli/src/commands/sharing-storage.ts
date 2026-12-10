@@ -57,13 +57,19 @@ function migrationSteps<D>(
 		createResourceSharingMigrations(d: D): readonly { name: string; sql: string }[];
 		createPolicyStoreMigrations(o: {
 			tablePrefix: string;
+			schema?: string;
 		}): readonly { name: string; sql: string }[];
 	},
+	/** PostgreSQL: `expectedSchema`, so the policy store is created there whatever the applying session's search_path. */
+	policySchema?: string,
 ) {
 	return [
 		...(config.policyStoreTablePrefix === undefined
 			? []
-			: dialect.createPolicyStoreMigrations({ tablePrefix: config.policyStoreTablePrefix })),
+			: dialect.createPolicyStoreMigrations({
+					tablePrefix: config.policyStoreTablePrefix,
+					...(policySchema === undefined ? {} : { schema: policySchema }),
+				})),
 		...config.resources.flatMap(dialect.createResourceSharingMigrations),
 	];
 }
@@ -161,7 +167,7 @@ export async function runMigrate(argv: readonly string[], io: CliIo) {
 	const steps =
 		config.dialect === "sqlite"
 			? migrationSteps(config, await import("@rolebook/sharing-sqlite"))
-			: migrationSteps(config, await import("@rolebook/sharing-postgres"));
+			: migrationSteps(config, await import("@rolebook/sharing-postgres"), config.expectedSchema);
 	io.stdout(
 		`${steps
 			.map((step) => `-- ${step.name}\n${step.sql.trim().replace(/;?$/, ";")}`)

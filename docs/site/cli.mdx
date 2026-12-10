@@ -612,7 +612,11 @@ npx --no rolebook migrate plan --config rolebook.storage.json
 ```
 
 `migrate plan` prints every migration step the selected adapter would create, the policy store's
-first when `policyStoreTablePrefix` is set, each as SQL under a `-- <name>` comment. It needs no
+first when `policyStoreTablePrefix` is set, each as SQL under a `-- <name>` comment. On PostgreSQL the
+policy store's tables, indexes and functions are qualified by `expectedSchema`, so applying the plan
+creates them there whatever the applying session's `search_path`; this needs
+`@rolebook/sharing-postgres` 1.2.0 or later. The resource sharing steps still name the sharing tables
+without a schema, so apply them with a `search_path` that leads to `expectedSchema`. It needs no
 database connection and applies nothing.
 
 ### Inspect a database

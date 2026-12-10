@@ -62,7 +62,10 @@
 	],
 	"publishConfig": {
 		"access": "public",
-		"provenance": true
+		"provenance": true,
+		"peerDependencies": {
+			"@rolebook/sharing-postgres": "^1.2.0"
+		}
 	},
 	"peerDependenciesMeta": {
 		"@rolebook/sharing-postgres": {
