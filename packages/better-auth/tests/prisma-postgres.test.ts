@@ -1004,6 +1004,171 @@ model Label {
 		expect(await code("_rq")).toBe("MODEL_NAME_COLLISION");
 	});
 
+	test("implicit many-to-many tables come from relations of @@ignore models too, pair by relation name and models, and take Prisma's schema and 63-byte names", async () => {
+		const LONG_A = `A${"v".repeat(40)}longmodelnameforrelations`;
+		const LONG_B = `B${"w".repeat(40)}longmodelnameforrelations`;
+		const generated = await prismaVariant(
+			betterAuthModels({
+				schema: "rb_base",
+				extra: `
+model IgnoredA {
+  id String @id
+  bs IgnoredB[] @relation("ri_rolebook_member")
+  @@ignore
+  @@schema("rb_base")
+}
+
+model IgnoredB {
+  id String @id
+  as IgnoredA[] @relation("ri_rolebook_member")
+  @@ignore
+  @@schema("rb_base")
+}
+
+model IgnoredC {
+  id String @id
+  ds IgnoredD[]
+  @@ignore
+  @@schema("rb_base")
+}
+
+model IgnoredD {
+  id String @id
+  cs IgnoredC[]
+  @@ignore
+  @@schema("rb_base")
+}
+
+model OwnerA {
+  id    String  @id
+  items ItemA[] @relation("rt_rolebook_member")
+  @@schema("rb_base")
+}
+
+model ItemA {
+  id      String @id
+  ownerId String
+  owner   OwnerA @relation(fields: [ownerId], references: [id], name: "rt_rolebook_member")
+  @@schema("rb_base")
+}
+
+model OwnerB {
+  id    String  @id
+  items ItemB[] @relation("rt_rolebook_member")
+  @@schema("rb_base")
+}
+
+model ItemB {
+  id      String @id
+  ownerId String
+  owner   OwnerB @relation("rt_rolebook_member", fields: [ownerId], references: [id])
+  @@schema("rb_base")
+}
+
+model Apple {
+  id      String   @id
+  bananas Banana[]
+  @@map("zzz_apple")
+  @@schema("rb_side")
+}
+
+model Banana {
+  id     String  @id
+  apples Apple[]
+  @@map("aaa_banana")
+  @@schema("rb_base")
+}
+
+model Date {
+  id       String   @id
+  cherries cherry[]
+  @@schema("rb_base")
+}
+
+model cherry {
+  id    String @id
+  dates Date[]
+  @@schema("rb_side")
+}
+
+model ${LONG_A} {
+  id String @id
+  bs ${LONG_B}[]
+  @@schema("rb_base")
+}
+
+model ${LONG_B} {
+  id String @id
+  as ${LONG_A}[]
+  @@schema("rb_base")
+}
+`,
+			}),
+			{ schemas: ["rb_base", "rb_side"] },
+		);
+		variants.push(generated.drop);
+		const authBinding = createPrismaPostgresAuthBinding({
+			prisma: offlineClient({}, generated.PrismaClient),
+		});
+		const declared = (ormBindingInternals(authBinding)?.relations ?? []).map(
+			(relation) => `${relation.schema ?? "*"}.${relation.name}`,
+		);
+		// Two @@ignore models (absent from the client's data model) with lists on both sides: Prisma
+		// Migrate creates their join table, under an explicit and under the default relation name.
+		expect(declared).toContain("rb_base._ri_rolebook_member");
+		expect(declared).toContain("rb_base._IgnoredCToIgnoredD");
+		expect(declared).toContain("rb_base._IgnoredCToIgnoredD_B_index");
+		// Prisma 7.10 puts the table in the schema of the first model in its order (by model name,
+		// not table name: Apple before Banana, Date before cherry), only there.
+		expect(declared).toContain("rb_side._AppleToBanana");
+		expect(declared).not.toContain("rb_base._AppleToBanana");
+		expect(declared).toContain("rb_base._DateTocherry");
+		expect(declared).not.toContain("rb_side._DateTocherry");
+		// Names cut to 63 bytes as Prisma cuts them: the table, and each index's prefix.
+		const long = `_${LONG_A}To${LONG_B}`;
+		expect(declared).toContain(`rb_base.${long.slice(0, 63)}`);
+		expect(declared).toContain(`rb_base.${long.slice(0, 55)}_AB_pkey`);
+		expect(declared).toContain(`rb_base.${long.slice(0, 55)}_B_index`);
+		// One relation name reused by two one-to-many pairs is two relations, neither many-to-many.
+		expect(declared.filter((name) => name.includes("_rt_rolebook_member"))).toEqual([]);
+		const code = async (prefix: string) =>
+			(
+				await refusal(
+					createPrismaBetterAuthSharing(kitOptions({ pool: offlinePool, authBinding }, prefix)),
+				)
+			).code;
+		expect(await code("_ri")).toBe("MODEL_NAME_COLLISION");
+		expect(await code("_rt")).toBe("DATABASE_MISMATCH");
+	});
+
+	test("an enum named like an index the Rolebook migrations create is legal; one named like a table collides", async () => {
+		const Enums = await variant(
+			"enum-kinds",
+			betterAuthModels({
+				extra: `
+enum Mood {
+  calm
+  @@map("ea_rolebook_member_subject_idx")
+}
+
+enum Tone {
+  low
+  @@map("eb_rolebook_member")
+}
+`,
+			}),
+		);
+		const authBinding = createPrismaPostgresAuthBinding({ prisma: offlineClient({}, Enums) });
+		const code = async (prefix: string) =>
+			(
+				await refusal(
+					createPrismaBetterAuthSharing(kitOptions({ pool: offlinePool, authBinding }, prefix)),
+				)
+			).code;
+		expect(await code("ea")).toBe("DATABASE_MISMATCH");
+		expect(await code("eb")).toBe("MODEL_NAME_COLLISION");
+	});
+
 	test("a driver error's SQLSTATE is found wherever the driver puts it, and a non-SQLSTATE code never stands in for one", () => {
 		const prismaError = { meta: { driverAdapterError: { cause: { originalCode: "42501" } } } };
 		expect(hasSqlState(prismaError, "42501")).toBe(true);
@@ -2130,6 +2295,27 @@ model Project {
 				},
 				{ migrate: false },
 			);
+		},
+		TIMEOUT,
+	);
+
+	test(
+		"a partitioned member table is accepted: the Prisma query's locks on its partitions count as reads of that table",
+		async () => {
+			await withSchema(async (ctx) => {
+				await ctx.pool.query(`
+					ALTER TABLE "member" RENAME TO "member_plain";
+					CREATE TABLE "member" (LIKE "member_plain" INCLUDING DEFAULTS) PARTITION BY HASH ("id");
+					ALTER TABLE "member" ADD PRIMARY KEY ("id");
+					CREATE TABLE "member_p0" PARTITION OF "member" FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+					CREATE TABLE "member_p1" PARTITION OF "member" FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+					INSERT INTO "member" SELECT * FROM "member_plain";
+					DROP TABLE "member_plain";
+				`);
+				const kit = await ctx.kit(ctx.binding());
+				expect(kit.dialect).toBe("postgres");
+				expect(await ctx.advisoryLocks()).toBe(0);
+			});
 		},
 		TIMEOUT,
 	);

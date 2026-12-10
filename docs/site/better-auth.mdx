@@ -761,10 +761,14 @@ and the Prisma side's transactions are bounded by it too.
   migrations create by name, those that governance creates in code included. The Prisma side is
   built from the declared `model`, `view` and `enum` blocks and the `@@map`, `@map` and `map:`
   arguments of the client's Prisma schema, never from other string literals or comments: every
-  model's table (`@@ignore` models included), every view, every enum's type, every implicit
-  many-to-many table (`_<relation name>`, with its `_AB_pkey` and `_B_index`, in the schema of each
-  of its two models; only a relation whose two fields are both lists: a one-to-many or one-to-one
-  relation has no such table, whatever its name), every explicit
+  model's table (`@@ignore` models included), every view, every enum's type (compared with
+  Rolebook's tables only: an enum named like a Rolebook index is legal), every implicit
+  many-to-many table (`_<relation name>`, the default name `<A>To<B>` of its two models in Prisma's
+  order, with its `_AB_pkey` and `_B_index`, each cut to 63 bytes as Prisma 7.10 cuts them, in the
+  schema of the first of its two models in Prisma's order, as Prisma Migrate places it; only a
+  relation whose two fields are both lists: a one-to-many or one-to-one relation has no such table,
+  whatever its name; a relation is one name between one pair of models, read from the schema text
+  for `@@ignore` models the client leaves out), every explicit
   `map:` name, and every index, key and sequence name Prisma derives from a table and its columns
   (`<table>_<columns>_idx`, `_key`, `_fkey`, `_seq`, and `<table>_pkey`, cut to PostgreSQL's 63
   bytes as Prisma does).

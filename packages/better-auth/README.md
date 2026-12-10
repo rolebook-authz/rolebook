@@ -414,8 +414,9 @@ Prisma compiled for a `findFirst` of each field Rolebook reads (read from `pg_st
 on, and `track_activity_query_size` large enough) must name exactly the mapped schema-qualified table
 and columns; a statement of a shape Prisma 7.10 does not produce is refused as unrecognized.
 The schema-qualified collision check covers every model's table (`@@ignore` models included), view
-and enum type, every implicit many-to-many table (a relation with lists on both sides) and its
-indexes, every `@@map`/`@map`/`map:` name,
+and enum type (an enum only against Rolebook's tables), every implicit many-to-many table (a
+relation with lists on both sides, `@@ignore` models included, paired by relation name and models,
+named and placed as Prisma 7.10 does) and its indexes, every `@@map`/`@map`/`map:` name,
 and every index, key and sequence name Prisma derives from a table and its columns (cut to 63 bytes
 as Prisma does); never other string literals or comments.
 
@@ -798,8 +799,10 @@ the minimum of the supported range, 1.7.14, is not run separately. The PostgreSQ
     enum role, tables in two schemas, forged and copied bindings, Prisma and Drizzle bindings given
     across, the Kysely factories, options that change between reads, and relations the migrations
     create named by a model's table, an index's `map:`, a Prisma-derived index name (truncated to 63
-    bytes included), an `@@ignore` model or an implicit many-to-many table, while string defaults,
-    comments and names in another schema do not collide;
+    bytes included), an `@@ignore` model or an implicit many-to-many table (of `@@ignore` models too,
+    in Prisma's schema and with its 63-byte names), while string defaults, comments, names in
+    another schema, an enum named like a Rolebook index and one relation name reused by two
+    one-to-many pairs do not collide;
   - `DATABASE_MISMATCH` for two databases (nothing created), for another database reporting this
     one's identity, for a single-connection pool shared by both, before migration DDL, and with fault
     injection: a deadline while the Prisma transaction holds its lock, a Prisma connection that never
