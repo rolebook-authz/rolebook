@@ -51,39 +51,118 @@ async function loadStorage(dir: string, path: string | undefined): Promise<Stora
 	}
 }
 
+type MigrationStep = { readonly name: string; readonly sql: string };
+
+/** The resource steps after the policy-store steps, which the caller built (and checked) once. */
 function migrationSteps<D>(
-	config: { resources: readonly D[]; policyStoreTablePrefix?: string },
-	dialect: {
-		createResourceSharingMigrations(d: D): readonly { name: string; sql: string }[];
-		createPolicyStoreMigrations(o: {
-			tablePrefix: string;
-			schema?: string;
-		}): readonly { name: string; sql: string }[];
-	},
-	/** PostgreSQL: `expectedSchema`, so the policy store is created there whatever the applying session's search_path. */
-	policySchema?: string,
-) {
-	return [
-		...(config.policyStoreTablePrefix === undefined
-			? []
-			: dialect.createPolicyStoreMigrations({
-					tablePrefix: config.policyStoreTablePrefix,
-					...(policySchema === undefined ? {} : { schema: policySchema }),
-				})),
-		...config.resources.flatMap(dialect.createResourceSharingMigrations),
-	];
+	config: { resources: readonly D[] },
+	dialect: { createResourceSharingMigrations(d: D): readonly MigrationStep[] },
+	policySteps: readonly MigrationStep[],
+): readonly MigrationStep[] {
+	return [...policySteps, ...config.resources.flatMap(dialect.createResourceSharingMigrations)];
 }
+
+/** The eight tables of the policy store's family, by their suffix after the table prefix. */
+const POLICY_STORE_TABLES = [
+	"policy_version",
+	"policy_active",
+	"policy_activation",
+	"tenant_role",
+	"tenant_role_revision",
+	"policy_audit",
+	"policy_header",
+	"policy_catalog",
+] as const;
+
+/**
+ * `sql` without its comments: `--` to the end of the line and (nested) block comments, except inside
+ * a string literal or a quoted identifier, which are kept as they are.
+ */
+function withoutSqlComments(sql: string): string {
+	let out = "";
+	let index = 0;
+	while (index < sql.length) {
+		const char = sql[index] as string;
+		const next = sql[index + 1];
+		if (char === "'" || char === '"') {
+			// A literal or quoted identifier; a doubled quote inside it is part of it.
+			let end = index + 1;
+			for (;;) {
+				const close = sql.indexOf(char, end);
+				if (close === -1) {
+					end = sql.length;
+					break;
+				}
+				if (sql[close + 1] === char) {
+					end = close + 2;
+					continue;
+				}
+				end = close + 1;
+				break;
+			}
+			out += sql.slice(index, end);
+			index = end;
+		} else if (char === "-" && next === "-") {
+			const newline = sql.indexOf("\n", index);
+			index = newline === -1 ? sql.length : newline;
+			out += " ";
+		} else if (char === "/" && next === "*") {
+			let depth = 1;
+			index += 2;
+			while (index < sql.length && depth > 0) {
+				if (sql[index] === "/" && sql[index + 1] === "*") {
+					depth += 1;
+					index += 2;
+				} else if (sql[index] === "*" && sql[index + 1] === "/") {
+					depth -= 1;
+					index += 2;
+				} else index += 1;
+			}
+			out += " ";
+		} else {
+			out += char;
+			index += 1;
+		}
+	}
+	return out;
+}
+
+const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const quoteIdentifier = (value: string) => `"${value.replaceAll('"', '""')}"`;
+
 /**
  * PostgreSQL: refuse a policy-store plan the loaded `@rolebook/sharing-postgres` did not qualify by
  * `expectedSchema`. Releases before 1.2.0 accept the `schema` option and silently ignore it, so their
  * SQL names the policy store without a schema and, applied under another search_path, creates it
- * where `doctor --db` and the runtime do not read it. The check is on the SQL itself rather than on
- * a version number or a sibling export: whatever package resolved, the printed plan must name the
- * schema in every policy-store step.
+ * where `doctor --db` and the runtime do not read it. The check is on the DDL itself rather than on
+ * a version number or a sibling export, and on the SQL without its comments: each of the policy
+ * store's eight tables must be created as `"expectedSchema"."<table>"`, and no statement may name
+ * one of them any other way. The caller prints exactly the steps checked here.
  */
-function assertPolicyStepsInSchema(steps: readonly { sql: string }[], schema: string) {
-	const qualifier = `"${schema.replaceAll('"', '""')}".`;
-	if (steps.length > 0 && steps.every((step) => step.sql.includes(qualifier))) return;
+function assertPolicyStepsInSchema(
+	steps: readonly MigrationStep[],
+	schema: string,
+	tablePrefix: string,
+) {
+	const sql = steps.map((step) => withoutSqlComments(step.sql)).join("\n;\n");
+	const qualifier = `${escapeRegExp(quoteIdentifier(schema))}\\s*\\.\\s*`;
+	const created = new Set<string>();
+	const targets =
+		/\bCREATE\s+(?:UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?((?:"(?:[^"]|"")*"|[A-Za-z_][A-Za-z0-9_$]*)(?:\s*\.\s*(?:"(?:[^"]|"")*"|[A-Za-z_][A-Za-z0-9_$]*))?)/gi;
+	for (const match of sql.matchAll(targets)) created.add((match[1] as string).replace(/\s+/g, ""));
+	const qualified = (table: string) => `${quoteIdentifier(schema)}.${quoteIdentifier(table)}`;
+	const inSchema = POLICY_STORE_TABLES.every((suffix) => {
+		const table = `${tablePrefix}_${suffix}`;
+		if (!created.has(qualified(table))) return false;
+		// Every mention of the table, quoted or bare, must carry the schema.
+		const name = escapeRegExp(table);
+		const mention = new RegExp(`(?:"${name}"|(?<![A-Za-z0-9_$"])${name}(?![A-Za-z0-9_$"]))`, "g");
+		const ofSchema = new RegExp(`${qualifier}$`);
+		for (const found of sql.matchAll(mention))
+			if (!found[0].startsWith('"') || !ofSchema.test(sql.slice(0, found.index))) return false;
+		return true;
+	});
+	if (steps.length > 0 && inSchema) return;
 	throw new CliError(
 		"PEER_UNSUPPORTED",
 		"The installed @rolebook/sharing-postgres does not qualify the policy store by expectedSchema. Install @rolebook/sharing-postgres 1.2.0 or later; no plan was printed.",
@@ -180,20 +259,29 @@ export async function runMigrate(argv: readonly string[], io: CliIo) {
 	const args = parseArgs(argv, { config: "string" });
 	if (args.positionals.join(" ") !== "plan") throw usage(MIGRATE_HELP);
 	const config = await loadStorage(io.cwd, stringFlag(args, "config"));
-	let steps: readonly { name: string; sql: string }[];
-	if (config.dialect === "sqlite")
-		steps = migrationSteps(config, await import("@rolebook/sharing-sqlite"));
-	else {
+	let steps: readonly MigrationStep[];
+	const tablePrefix = config.policyStoreTablePrefix;
+	if (config.dialect === "sqlite") {
+		const sqlite = await import("@rolebook/sharing-sqlite");
+		steps = migrationSteps(
+			config,
+			sqlite,
+			tablePrefix === undefined ? [] : sqlite.createPolicyStoreMigrations({ tablePrefix }),
+		);
+	} else {
 		const pg = await import("@rolebook/sharing-postgres");
-		if (config.policyStoreTablePrefix !== undefined)
-			assertPolicyStepsInSchema(
-				pg.createPolicyStoreMigrations({
-					tablePrefix: config.policyStoreTablePrefix,
-					schema: config.expectedSchema,
-				}),
-				config.expectedSchema,
-			);
-		steps = migrationSteps(config, pg, config.expectedSchema);
+		// Built once: the steps checked are the steps printed.
+		const policySteps =
+			tablePrefix === undefined
+				? []
+				: Object.freeze(
+						pg
+							.createPolicyStoreMigrations({ tablePrefix, schema: config.expectedSchema })
+							.map((step) => Object.freeze({ name: step.name, sql: step.sql })),
+					);
+		if (tablePrefix !== undefined)
+			assertPolicyStepsInSchema(policySteps, config.expectedSchema, tablePrefix);
+		steps = migrationSteps(config, pg, policySteps);
 	}
 	io.stdout(
 		`${steps
