@@ -600,7 +600,7 @@ export interface DelegationGrantService {
 	 * The four grant writes are bound to receivingAudience. issueRoot refuses a requested audience
 	 * other than receivingAudience (`REFUSED`, reason `audience`); issueChild, narrow and revoke
 	 * answer a grant of another audience as they answer an unknown one (`REFUSED`, reason
-	 * `unknown`), before any row is locked.
+	 * `unknown`), before any grant row is locked.
 	 */
 	issueRoot(input: KeyedIssueInput): Promise<IdempotentGrantWriteResult>;
 	issueRoot(input: IssueInput): Promise<GrantWriteResult>;

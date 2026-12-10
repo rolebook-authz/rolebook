@@ -90,8 +90,13 @@ store:
   the grant's audience;
 - have each service call `issueRoot()` only for its own `receivingAudience`.
 
-A call that still goes to another service is answered `REFUSED`: reason `audience` from
-`issueRoot()`, reason `unknown` from the others. Grants already stored are not changed.
+A fresh write that still goes to another service is answered `REFUSED`: reason `audience` from
+`issueRoot()`, reason `unknown` from the others, before any grant row is locked (an eligibility
+fence, such as the Better Auth plugin's membership fence, can run first). Grants already stored are
+not changed. A keyed `issueRoot()` or `issueChild()` whose receipt was committed before the upgrade
+still replays that receipt at the service that recorded it; retried at another service, the same
+`idempotencyKey` answers `CONFLICT`, since the recorded intent names the recording service's
+audience.
 `@rolebook/better-auth` 1.2.0 needs Sharing 2.0.0; the other packages accept Sharing 1.x and 2.x.
 
 ## Storage setup
