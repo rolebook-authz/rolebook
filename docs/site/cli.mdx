@@ -627,13 +627,16 @@ creates them there whatever the applying session's `search_path`; this needs
 `@rolebook/sharing-postgres` installed (1.0.0 and 1.1.0 ignore the schema and name the tables without
 one), `migrate plan` prints nothing and exits 2 with "The installed @rolebook/sharing-postgres does
 not qualify the policy store by expectedSchema". The check reads each step's SQL token by token, as
-PostgreSQL does: comments and string literals are not SQL, a dollar-quoted body (a `DO` block's or a
-function's code) is read as SQL of its own, a quoted name is taken as written and an unquoted one in
-lower case. Each of the policy store's eight tables must be the target of a top-level
-`CREATE TABLE` qualified by exactly `expectedSchema` (one inside a literal or a body does not count),
-and every name of one of those tables, in the statements and in their bodies, must be qualified by
-`expectedSchema`; a name followed by a dot is a qualifier, so a schema named like one of the tables
-is accepted. SQL the check cannot read (an unterminated comment, literal, name or body, or a
+PostgreSQL does: comments (a `--` comment ends at a line feed or a carriage return) and string
+literals are not SQL, a dollar-quoted body (a `DO` block's or a function's code) is read as SQL of its
+own, a quoted name is taken as written and an unquoted one in lower case. Each of the policy store's
+eight tables must be the target of a `CREATE TABLE` that begins a top-level statement and is
+qualified by exactly `expectedSchema` (one inside a literal or a body, or after another keyword as in
+`EXPLAIN CREATE TABLE ... AS`, does not count), and every name of one of those tables, in the
+statements and in their bodies, must be qualified by `expectedSchema`, also where it qualifies a
+column (`COMMENT ON COLUMN <table>.<column>` is refused, `<schema>.<table>.<column>` accepted);
+`expectedSchema` followed by a dot is a qualifier, so a schema named like one of the tables is
+accepted. SQL the check cannot read (an unterminated comment, literal, name or body, or a
 `U&` Unicode escape) is refused the same way, with exit 2, nothing printed and "emitted policy-store
 SQL that rolebook migrate plan cannot check". The plan printed is exactly the one checked. String
 literals are not checked, so a name inside one (such as a `to_regclass('...')` argument) is the

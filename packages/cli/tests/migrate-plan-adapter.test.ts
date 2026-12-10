@@ -274,3 +274,84 @@ test("SQL the check cannot read is refused with a clear message", async () => {
 	}
 	rmSync(cwd, { recursive: true });
 });
+
+test("only a CREATE TABLE at the head of a top-level statement counts: EXPLAIN CREATE TABLE ... AS creates nothing", async () => {
+	const cwd = project({
+		dialect: "postgres",
+		expectedSchema: "rb_app",
+		resources: [resource],
+		policyStoreTablePrefix: "policy",
+	});
+	const create = 'CREATE TABLE IF NOT EXISTS "rb_app"."policy_policy_header"';
+	const explained = await planWith(cwd, (options) =>
+		original.createPolicyStoreMigrations(options).map((step) => ({
+			name: step.name,
+			sql: step.sql.replace(
+				create,
+				'EXPLAIN CREATE TABLE "rb_app"."policy_policy_header" AS SELECT 1;\nCREATE TEMP TABLE scratch',
+			),
+		})),
+	);
+	expect(explained.code).toBe(2);
+	expect(explained.stdout).toBe("");
+	expect(explained.stderr).toContain("does not qualify the policy store by expectedSchema");
+	rmSync(cwd, { recursive: true });
+});
+
+test("a policy-store table qualifying a column must itself be qualified: COMMENT ON COLUMN table.column is refused, schema.table.column accepted", async () => {
+	const cwd = project({
+		dialect: "postgres",
+		expectedSchema: "rb_app",
+		resources: [resource],
+		policyStoreTablePrefix: "policy",
+	});
+	const appending = (tail: string) =>
+		planWith(cwd, (options) =>
+			original.createPolicyStoreMigrations(options).map((step, index) => ({
+				name: step.name,
+				sql: index === 0 ? `${step.sql}\n${tail}` : step.sql,
+			})),
+		);
+	for (const tail of [
+		"COMMENT ON COLUMN policy_policy_header.id IS 'x';",
+		'COMMENT ON COLUMN "policy_policy_header"."id" IS \'x\';',
+		// Qualified by another schema, or with something before the schema.
+		"COMMENT ON COLUMN public.policy_policy_header.id IS 'x';",
+		"COMMENT ON COLUMN db.rb_app.policy_policy_header.id IS 'x';",
+	]) {
+		const refused = await appending(tail);
+		expect({ tail, code: refused.code, stdout: refused.stdout }).toEqual({
+			tail,
+			code: 2,
+			stdout: "",
+		});
+	}
+	const qualified = await appending(
+		'COMMENT ON COLUMN "rb_app"."policy_policy_header".id IS \'x\';',
+	);
+	expect(qualified.code).toBe(0);
+	expect(qualified.stdout).toContain('COMMENT ON COLUMN "rb_app"."policy_policy_header".id');
+	rmSync(cwd, { recursive: true });
+});
+
+test("a carriage return ends a line comment, as a line feed does", async () => {
+	const cwd = project({
+		dialect: "postgres",
+		expectedSchema: "rb_app",
+		resources: [resource],
+		policyStoreTablePrefix: "policy",
+	});
+	const hidden = await planWith(cwd, (options) =>
+		original.createPolicyStoreMigrations(options).map((step, index) => ({
+			name: step.name,
+			sql:
+				index === 0
+					? `${step.sql}\n-- a note\rGRANT SELECT ON policy_policy_header TO PUBLIC;`
+					: step.sql,
+		})),
+	);
+	expect(hidden.code).toBe(2);
+	expect(hidden.stdout).toBe("");
+	expect(hidden.stderr).toContain("does not qualify the policy store by expectedSchema");
+	rmSync(cwd, { recursive: true });
+});

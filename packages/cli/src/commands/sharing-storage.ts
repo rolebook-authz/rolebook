@@ -119,8 +119,10 @@ function tokenizeSql(sql: string): SqlToken[] {
 		if (/[ \t\n\r\f\v]/.test(char)) {
 			index += 1;
 		} else if (char === "-" && at(1) === "-") {
-			const newline = sql.indexOf("\n", index);
-			index = newline === -1 ? sql.length : newline + 1;
+			// A line comment ends at a line feed or a carriage return, as in PostgreSQL's scanner.
+			let end = index + 2;
+			while (end < sql.length && sql[end] !== "\n" && sql[end] !== "\r") end += 1;
+			index = end;
 		} else if (char === "/" && at(1) === "*") {
 			let depth = 1;
 			index += 2;
@@ -201,10 +203,12 @@ const isName = (token: SqlToken | undefined, name: string) =>
 /**
  * Check one statement list's tokens, and recursively the dollar-quoted bodies in it (a `DO` block's
  * or a function's code): every identifier that names a policy-store table must be qualified by
- * exactly `schema` (`<schema>.<table>`, nothing before the schema). An identifier followed by a dot
- * is in qualifier position and is never taken as a table mention. Returns the tables a top-level
- * `CREATE [UNLOGGED] TABLE [IF NOT EXISTS] <schema>.<table>` creates; a CREATE inside a body or a
- * literal does not count.
+ * exactly `schema` (`<schema>.<table>`, nothing before the schema), also where it qualifies a
+ * column (`<schema>.<table>.<column>`; a bare `<table>.<column>`, as in `COMMENT ON COLUMN`, is
+ * refused). Only `schema` itself, followed by a dot, is taken as a qualifier rather than a
+ * mention (so a schema named like a policy-store table qualifies its names). Returns the tables a `CREATE [UNLOGGED] TABLE [IF NOT EXISTS] <schema>.<table>` creates
+ * at the head of a top-level statement (first, or after a `;`); a CREATE inside a body, a literal or
+ * another statement (`EXPLAIN CREATE TABLE ... AS`) does not count.
  */
 function checkPolicyTokens(
 	tokens: readonly SqlToken[],
@@ -221,13 +225,19 @@ function checkPolicyTokens(
 			return;
 		}
 		if (token.kind !== "identifier" || !tables.has(token.value)) return;
-		if (isDot(tokens[index + 1])) return;
-		if (!isDot(tokens[index - 1]) || !isName(tokens[index - 2], schema) || isDot(tokens[index - 3]))
-			unqualified = true;
+		const qualified =
+			isDot(tokens[index - 1]) && isName(tokens[index - 2], schema) && !isDot(tokens[index - 3]);
+		if (qualified) return;
+		// `schema` itself (should it be named like a policy-store table) qualifying a name.
+		if (token.value === schema && isDot(tokens[index + 1])) return;
+		unqualified = true;
 	});
 	if (topLevel)
 		for (let index = 0; index < tokens.length; index += 1) {
 			if (!isWord(tokens[index], "create")) continue;
+			// Only the head of a statement: `EXPLAIN CREATE TABLE ... AS SELECT` creates nothing.
+			const previous = tokens[index - 1];
+			if (index > 0 && !(previous?.kind === "punct" && previous.value === ";")) continue;
 			let cursor = index + 1;
 			if (isWord(tokens[cursor], "unlogged")) cursor += 1;
 			if (!isWord(tokens[cursor], "table")) continue;
