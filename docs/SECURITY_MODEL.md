@@ -459,12 +459,20 @@ absent. After a rejoin, the grants can work again and cleanup reports `MEMBER_AC
 revoke any unwanted grants explicitly.
 
 The cleanup identifies the removed member from the removal's response, as Better Auth's after-hook
-chain leaves it. An earlier after-hook (another plugin's, or the application's global `hooks.after`)
-that replaces that response prevents the cleanup, and the plugin reports
-`Member-removal cleanup skipped because the response did not identify a removed member.` through
-`onInternalError`. An earlier after-hook that throws an `APIError` after a committed removal leaves
-the cleanup seeing an error, which it treats as a refused removal and does not report; any other
-thrown exception stops the hook chain before the cleanup runs. Applications with such hooks call
+chain leaves it, so what it reports describes the response visible to Rolebook and cannot establish
+whether a removal committed. The application's global `hooks.after` runs before every plugin's
+after-hooks; an `APIError` thrown by an earlier after-hook becomes the response the later hooks see
+and lets them run, and any other thrown exception stops the chain before the cleanup runs. An
+`APIError` response (checked before any other field is read) is treated as a refused removal and not
+reported, even when an earlier hook threw it after a committed removal; a later hook can supersede
+that error again. Any other response that names no removed member is reported through
+`onInternalError` as `Member-removal cleanup skipped because the response did not identify a removed
+member.`; that also happens when an earlier hook replaced a refused removal's `APIError` with plain
+JSON, when nothing was removed. A replacement that still looks like a member is not reported: the
+cleanup runs for the member it names, and its fence rechecks the membership, so a member still in
+the organization is refused (`MEMBER_ACTIVE`, reported) and keeps every grant, while a user who is
+not a member has their stored grants in that organization revoked. Reading the response never
+throws out of the hook; a throwing accessor is reported. Applications with such hooks call
 `removeMemberAccess()` themselves with the actual removed organization and user IDs after the
 removal commits, ideally before any re-add. Access is not at risk: every operation rechecks
 membership, so the removed user has none either way. What a skipped cleanup loses is the revocation

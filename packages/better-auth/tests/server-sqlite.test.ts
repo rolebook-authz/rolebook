@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import { afterAll, describe, expect, test } from "bun:test";
 import { betterAuth } from "better-auth";
 import { memoryAdapter } from "better-auth/adapters/memory";
-import { createAuthEndpoint, createAuthMiddleware, isAPIError } from "better-auth/api";
+import { APIError, createAuthEndpoint, createAuthMiddleware, isAPIError } from "better-auth/api";
 import { getSchema } from "better-auth/db";
 import { getMigrations } from "better-auth/db/migration";
 import { customSession, organization } from "better-auth/plugins";
@@ -1755,6 +1755,129 @@ describe("member-removal cleanup that cannot identify the removed member", () =>
 			expect(await bobStillGranted(w)).toBe(false);
 			expect(await revocationAudited(w)).toBe(true);
 			expect(w.reports).toEqual([]);
+		},
+	);
+
+	/** A plugin listed before rolebook(kit) whose after-hook answers every removal with `replace()`. */
+	const replacing = (replace: (returned: unknown) => unknown) => ({
+		id: "removal-replacer",
+		hooks: {
+			after: [
+				{
+					matcher: (context: { readonly path?: string }) =>
+						typeof context.path === "string" && REMOVAL_PATHS.has(context.path),
+					handler: createAuthMiddleware(async (ctx) =>
+						ctx.json(replace((ctx.context as { readonly returned?: unknown }).returned) as never),
+					),
+				},
+			],
+		},
+	});
+
+	test.each(cases)(
+		"%s over %s: a refused removal whose APIError an earlier hook replaced with plain JSON is reported, and nothing was removed",
+		async (path, via) => {
+			const w = await removalWorld((kit) => [
+				organization(),
+				replacing(() => ({ ok: true })),
+				rolebook(kit),
+			]);
+			// Unauthenticated: Better Auth refuses the removal, and the replacer hides the refusal.
+			await remove(w, path, via, false);
+			// The report fires although nothing was removed: it describes the response Rolebook saw,
+			// not what Better Auth committed.
+			expect(w.reports).toHaveLength(1);
+			expect((w.reports[0] as Error).message).toBe(SKIPPED);
+			const rows = w.database
+				.query('SELECT count(*) AS n FROM member WHERE "userId" = ? AND "organizationId" = ?')
+				.get(w.bobUser.id, w.acme.id) as { readonly n: number };
+			expect(rows.n).toBe(1);
+			expect(await bobStillGranted(w)).toBe(true);
+		},
+	);
+
+	test("a response whose fields throw when read is reported, never thrown, and the answer is Better Auth's", async () => {
+		const thrown = new Error("member accessor failed");
+		const hostile = Object.defineProperty({ ok: true }, "member", {
+			get() {
+				throw thrown;
+			},
+			enumerable: false,
+		});
+		const w = await removalWorld((kit) => [
+			organization(),
+			replacing(() => hostile),
+			rolebook(kit),
+		]);
+		const api = w.auth.api as unknown as {
+			removeMember(input: { body: unknown; headers: Headers }): Promise<unknown>;
+		};
+		const answer = await api.removeMember({
+			body: { memberIdOrEmail: "bob@example.test", organizationId: w.acme.id },
+			headers: new Headers({ cookie: w.alice.cookieHeader() }),
+		});
+		expect(answer).toBe(hostile);
+		expect(w.reports).toEqual([thrown]);
+	});
+
+	test("an APIError response is recognized before any of its fields is read", async () => {
+		let read = 0;
+		const w = await removalWorld((kit) => [
+			organization(),
+			{
+				id: "removal-refuser",
+				hooks: {
+					after: [
+						{
+							matcher: (context: { readonly path?: string }) =>
+								typeof context.path === "string" && REMOVAL_PATHS.has(context.path),
+							handler: createAuthMiddleware(async () => {
+								// An APIError thrown by an earlier after-hook lets the later hooks run, with
+								// the error as the response they see.
+								throw Object.defineProperty(new APIError("FORBIDDEN"), "member", {
+									get() {
+										read += 1;
+										return { organizationId: "o", userId: "u" };
+									},
+								});
+							}),
+						},
+					],
+				},
+			},
+			rolebook(kit),
+		]);
+		const answer = await remove(w, "/organization/remove-member", "auth.api");
+		expect(answer.status).toBe(403);
+		expect(read).toBe(0);
+		expect(w.reports).toEqual([]);
+	});
+
+	test.each(cases)(
+		"%s over %s: a replacement naming a still-active member is refused by the cleanup's fence (MEMBER_ACTIVE), and nothing is revoked",
+		async (path, via) => {
+			let bobId = "";
+			let acmeId = "";
+			const w = await removalWorld((kit) => [
+				organization(),
+				// Forges a removed member: Bob, who is still a member (the removal itself is refused).
+				replacing(() => ({ member: { organizationId: acmeId, userId: bobId } })),
+				rolebook(kit),
+			]);
+			bobId = w.bobUser.id;
+			acmeId = w.acme.id;
+			await remove(w, path, via, false);
+			expect(w.reports).toHaveLength(1);
+			expect((w.reports[0] as { readonly result?: unknown }).result).toEqual({
+				revoked: 0,
+				owned: 0,
+				refused: { MEMBER_ACTIVE: 1 },
+			});
+			expect(await bobStillGranted(w)).toBe(true);
+			expect(await revocationAudited(w)).toBe(false);
+			expect(
+				(await w.bob.sharing("sharing.authorize", { resource: PROJECT, action: "read" })).body,
+			).toMatchObject({ allowed: true });
 		},
 	);
 

@@ -608,16 +608,22 @@ failures (including hierarchy-enrolled tenants where direct flat adapter enumera
 changing Better Auth's answer. A member row deleted any other way runs no hook: call
 `removeMemberAccess()` yourself. `rolebook(kit, { memberRemoval: "retain" })` keeps the rows.
 
-The cleanup identifies the removed member from the removal's response. Better Auth runs the
-application's global `hooks.after` first, then each plugin's after-hooks in plugin order, so an
-earlier after-hook (another plugin's, or the global `hooks.after`) that replaces that response
-prevents the cleanup; the hook then reports
-`Member-removal cleanup skipped because the response did not identify a removed member.` to
-`onInternalError`, without changing the answer. A refused removal (an `APIError` response) is not
-reported. An earlier after-hook that throws an `APIError` after a committed removal leaves the
-cleanup seeing an error, so it stays quiet; any other thrown exception stops the hook chain before
-the cleanup runs. In those setups call `removeMemberAccess()` yourself with the actual removed
-organization and user IDs after the removal commits, ideally before any re-add. The removed user
+The cleanup identifies the removed member from the removal's response, so it works from the
+response visible to Rolebook and cannot establish whether a removal committed. Better Auth runs the
+application's global `hooks.after` first, then each plugin's after-hooks in plugin order; an
+`APIError` thrown by an earlier after-hook becomes the response later hooks see and lets them run,
+and any other exception stops the chain before the cleanup. An `APIError` response (recognized
+before any other field is read) is treated as a refused removal and not reported, even when an
+earlier hook threw it after a committed removal, and a later hook can supersede it again. Any other
+response that names no removed member is reported to `onInternalError` as
+`Member-removal cleanup skipped because the response did not identify a removed member.`, without
+changing the answer; that includes a refused removal whose `APIError` an earlier hook replaced with
+plain JSON, when nothing was removed. A replacement that still looks like a member is not reported:
+the cleanup runs for the member it names and rechecks the membership through its fence, so a member
+still in the organization is refused (`MEMBER_ACTIVE`, reported) and keeps every grant. A response
+field whose getter throws is reported, never thrown. In setups with such hooks call
+`removeMemberAccess()` yourself with the actual removed organization and user IDs after the removal
+commits, ideally before any re-add. The removed user
 has no access either way, because every operation rechecks membership; what a skip loses is the
 revocation of their stored grants (delegation grants included, on kits that enable them), which
 come back if the same user is re-added, and the `member.revoked` audit events.

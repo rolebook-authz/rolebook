@@ -343,28 +343,38 @@ const MEMBER_REMOVAL_UNIDENTIFIED =
 	"Member-removal cleanup skipped because the response did not identify a removed member.";
 
 /**
- * After Better Auth answered a member removal: revoke the removed user's resource memberships. The
- * removal already committed, so a cleanup failure is reported through the kit's internal-error hook
- * and never changes Better Auth's answer.
+ * After Better Auth answered a member removal: revoke the removed user's resource memberships. A
+ * cleanup failure is reported through the kit's internal-error hook and never changes Better Auth's
+ * answer; nothing here throws.
  *
- * The removed member is read from the answer this hook sees. An `APIError` there is an ordinary
- * refused removal and stays quiet. Any other answer that names no removed member (an earlier
- * after-hook replaced the response) is reported as a skipped cleanup: Rolebook cannot tell whether a
- * removal committed, nor whom it removed.
+ * The removed member is read from the response this hook sees, which is not proof of what Better
+ * Auth committed: an earlier after-hook can replace the response. An `APIError` (checked first,
+ * before any other field is read) is a refused removal and stays quiet. Any other response that
+ * names no removed member is reported as a skipped cleanup, including a refused removal whose
+ * `APIError` an earlier hook replaced with plain JSON (nothing was removed then). A response that
+ * names a member, genuine or not, starts the cleanup for that member, and the cleanup rechecks the
+ * membership through its fence (a member still in the organization is refused, not revoked). Reading
+ * the response is inside the `try`: an accessor that throws is reported, not propagated.
  */
 function memberRemovalHook(kit: AnyBetterAuthSharingKit) {
 	return {
 		matcher: (context: { readonly path?: string }) =>
 			typeof context.path === "string" && MEMBER_REMOVAL_PATHS.has(context.path),
 		handler: createAuthMiddleware(async (ctx) => {
-			const returned = (ctx.context as { readonly returned?: unknown }).returned;
-			const removed = removedMember(returned);
-			const request = ctx.request instanceof Request ? ctx.request : new Request(NO_REQUEST_URL);
-			if (removed === undefined) {
-				if (!isAPIError(returned)) report(kit, new Error(MEMBER_REMOVAL_UNIDENTIFIED), request);
-				return;
+			let request: Request;
+			try {
+				request = ctx.request instanceof Request ? ctx.request : new Request(NO_REQUEST_URL);
+			} catch {
+				request = new Request(NO_REQUEST_URL);
 			}
 			try {
+				const returned = (ctx.context as { readonly returned?: unknown }).returned;
+				if (isAPIError(returned)) return;
+				const removed = removedMember(returned);
+				if (removed === undefined) {
+					report(kit, new Error(MEMBER_REMOVAL_UNIDENTIFIED), request);
+					return;
+				}
 				const summary = await removeMemberAccess(kit, removed);
 				if (Object.keys(summary.refused).length > 0) {
 					const error = new Error(
