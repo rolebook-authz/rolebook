@@ -1372,8 +1372,15 @@ async function buildPostgres(
 				"delegated operations require storage.executor to be the very object createPgExecutor(pool) returns",
 			);
 	}
-	if (policy !== undefined)
-		for (const name of Object.values(pg.policyStoreTables(policyPrefix))) names.add(name);
+	// The policy store's tables, schema-qualified for the readiness probe when the store names its
+	// schema: the migration creates them there and the store reads them there.
+	const policyTables =
+		policy === undefined ? [] : Object.values(pg.policyStoreTables(policyPrefix));
+	for (const name of policyTables) names.add(name);
+	const policyMigrationOptions = {
+		tablePrefix: policyPrefix,
+		...(policy?.schema === undefined ? {} : { schema: policy.schema }),
+	};
 	// Delegated: the grant store's tables, schema-qualified for the readiness probe.
 	const delegatedTables =
 		naming === undefined
@@ -1387,7 +1394,7 @@ async function buildPostgres(
 				];
 	for (const name of delegatedTables) names.add(name);
 	const steps: RolebookMigrationStep[] = [
-		...(policy === undefined ? [] : pg.createPolicyStoreMigrations({ tablePrefix: policyPrefix })),
+		...(policy === undefined ? [] : pg.createPolicyStoreMigrations(policyMigrationOptions)),
 		...descriptors.flatMap(([, descriptor]) => pg.createResourceSharingMigrations(descriptor)),
 		...(naming?.steps ?? []),
 	];
@@ -1402,14 +1409,17 @@ async function buildPostgres(
 			),
 			...(policy === undefined
 				? []
-				: pg.createPolicyStoreRollbackMigrations({ tablePrefix: policyPrefix })),
+				: pg.createPolicyStoreRollbackMigrations(policyMigrationOptions)),
 		],
 	);
 	const qualifiedDelegation = new Set(delegatedTables);
+	const qualifiedPolicy = new Set(policy?.schema === undefined ? [] : policyTables);
 	const tableList = [...names].map((name) =>
 		naming !== undefined && qualifiedDelegation.has(name)
 			? `${quote(naming.schema)}.${quote(name)}`
-			: quote(name),
+			: policy?.schema !== undefined && qualifiedPolicy.has(name)
+				? `${quote(policy.schema)}.${quote(name)}`
+				: quote(name),
 	);
 	const ready = async (): Promise<boolean> => {
 		for (const name of tableList) {

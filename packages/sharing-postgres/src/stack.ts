@@ -279,8 +279,12 @@ function buildMigrations(
 					),
 				})
 			: [];
+	// The stack's policy-store DDL stays unqualified (search_path-resolved) as before, even with
+	// `policyStore.schema`: only the tablePrefix is passed.
+	const policyMigrationOptions =
+		policyOptions.tablePrefix === undefined ? {} : { tablePrefix: policyOptions.tablePrefix };
 	const steps = [
-		...(versioned ? createPolicyStoreMigrations(policyOptions) : []),
+		...(versioned ? createPolicyStoreMigrations(policyMigrationOptions) : []),
 		...entries.flatMap((d) => createResourceSharingMigrations(d)),
 		...register,
 		...journals.flatMap((tablePrefix) => createProtectedWriteMigrations({ tablePrefix })),
@@ -291,7 +295,9 @@ function buildMigrations(
 		(dropAudit) => [
 			...entries.flatMap((d) => createResourceSharingRollbackMigrations(d, { dropAudit })),
 			// The policy family owns audit history and can only be rolled back as a whole.
-			...(versioned && dropAudit ? createPolicyStoreRollbackMigrations(policyOptions) : []),
+			...(versioned && dropAudit
+				? createPolicyStoreRollbackMigrations(policyMigrationOptions)
+				: []),
 		],
 	);
 }

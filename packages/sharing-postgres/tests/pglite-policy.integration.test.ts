@@ -106,6 +106,61 @@ describe("PostgreSQL policy store schema", () => {
 		}
 	});
 
+	test("with schema, migrations and rollback create and drop the family in that schema whatever the search_path", async () => {
+		const database = new PGlite();
+		const relations = async (schema: string) =>
+			(
+				await database.query<{ name: string }>(
+					`SELECT c.relname AS name FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = $1 AND c.relname LIKE 'rbq\\_%'
+UNION ALL SELECT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+WHERE n.nspname = $1 AND p.proname LIKE 'rbq\\_%' ORDER BY 1`,
+					[schema],
+				)
+			).rows.map((row) => row.name);
+		try {
+			await database.exec(
+				"CREATE SCHEMA configured; CREATE SCHEMA elsewhere; SET search_path TO elsewhere",
+			);
+			const migrations = createPolicyStoreMigrations({ tablePrefix: "rbq", schema: "configured" });
+			for (const migration of migrations) await database.exec(migration.sql);
+			// Rerunnable, like the unqualified steps.
+			for (const migration of migrations) await database.exec(migration.sql);
+			expect(await relations("elsewhere")).toEqual([]);
+			const created = await relations("configured");
+			for (const table of Object.values(policyStoreTables("rbq"))) expect(created).toContain(table);
+			expect(created).toContain("rbq_policy_header");
+			expect(created).toContain("rbq_policy_header_guard");
+			// A store built with that schema finds the family (and its header names that schema),
+			// though the search_path points elsewhere.
+			const store = createPostgresPolicyStore({
+				executor: pgliteExecutor(database),
+				tablePrefix: "rbq",
+				schema: "configured",
+			});
+			expect((await store.readActivePointer()).generation).toBe("0");
+			// A same-named table on the search_path is not the family: rollback leaves it alone.
+			await database.exec("CREATE TABLE elsewhere.rbq_policy_version (decoy text)");
+			for (const step of createPolicyStoreRollbackMigrations({
+				tablePrefix: "rbq",
+				schema: "configured",
+			}))
+				await database.exec(step.sql);
+			expect(await relations("configured")).toEqual([]);
+			expect(await relations("elsewhere")).toEqual(["rbq_policy_version"]);
+			// Without a schema the SQL is unqualified, as before.
+			for (const step of [
+				...createPolicyStoreMigrations({ tablePrefix: "rbq" }),
+				...createPolicyStoreRollbackMigrations({ tablePrefix: "rbq" }),
+			])
+				expect(step.sql).not.toContain('"configured"');
+			expect(() => createPolicyStoreMigrations({ schema: 'bad"name' })).toThrow();
+			expect(() => createPolicyStoreRollbackMigrations({ schema: 'bad"name' })).toThrow();
+		} finally {
+			await database.close();
+		}
+	});
+
 	test("corrupt policy rows and cursors fail closed", async () => {
 		const database = new PGlite();
 		try {

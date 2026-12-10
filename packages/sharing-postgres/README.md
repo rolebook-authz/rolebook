@@ -82,7 +82,8 @@ are the exception below: they are always schema-qualified by the descriptor's co
 (`hierarchyControl: { schema, prefix? }`, or the schema of a qualified `table`) and are never
 resolved through `search_path`; an unqualified `table` without `hierarchyControl` is refused. Every
 other table the package owns is created and queried without a schema: the sharing tables (`<prefix>_rolebook_*` and `rolebook_sharing_descriptor_binding`), the
-policy-store tables, and the protected-write journal (`<journalPrefix>_receipt_v1`, `_outbox_v1`,
+policy-store tables (unless `createPolicyStoreMigrations({ schema })` and
+`createPolicyStoreRollbackMigrations({ schema })` qualify them), and the protected-write journal (`<journalPrefix>_receipt_v1`, `_outbox_v1`,
 `_dead_v1`, `_actions_v1`). PostgreSQL resolves those names through each session's `search_path`
 (after any temporary table of the same name). The migration role and every application role
 must therefore resolve them to the same schema. If they do not, migrations create the tables in

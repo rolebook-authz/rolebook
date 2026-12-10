@@ -1400,6 +1400,13 @@ interface PostgresStorage {
 }
 ```
 
+`policyStore.schema` names the schema of the policy store's tables (`<tablePrefix>_policy_version`
+and the rest, `rolebook_*` by default). The migration plan creates them in that schema, the
+readiness probe checks them there and `migrations.rollback()` drops them there, whatever the pool's
+`search_path`, which is where the store reads them. Without it they are unqualified and resolve
+through the pool's `search_path`. The per-resource sharing tables still resolve through the
+`search_path`.
+
 ### `RolebookMigrationPlan`
 
 ```ts api="@rolebook/better-auth"
