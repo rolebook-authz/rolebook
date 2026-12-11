@@ -8,6 +8,7 @@ import { emit } from "../output.js";
 import {
 	CORE_PACKAGE,
 	everyDeclaredDependency,
+	everyDeclaredRange,
 	type Framework,
 	installedManifest,
 	type Manifest,
@@ -449,23 +450,36 @@ async function planPackages(
  * Every `@rolebook/*` package the project declares, in any dependency section and whatever the
  * recipe, that has a Sharing peer (`SHARING_2_FLOORS`) and may be a release before its first one
  * whose Sharing peer accepts Sharing 2: the installed version when there is one, else the lowest
- * version the declared range allows. A range this cannot read (`*`, a union, a tag) counts as such
- * a release. Each is named as `name@version-or-range`, in name order.
+ * version the declared range allows. A package declared in more than one section is held to every
+ * declaration (a package manager may resolve any of them: npm lets `optionalDependencies` override
+ * `dependencies`): the installed version and the lowest version of each range must all accept
+ * Sharing 2. A range this cannot read (`*`, a union, a tag)
+ * counts as such a release. Each is named as `name@version-or-range` (the first that may not
+ * accept Sharing 2), in name order.
  */
 async function sharing1Pins(root: string, manifest: Manifest): Promise<readonly string[]> {
 	const pins: string[] = [];
-	const declared = everyDeclaredDependency(manifest);
+	const declared = everyDeclaredRange(manifest);
 	for (const name of Object.keys(declared).sort()) {
 		if (!Object.hasOwn(SHARING_2_FLOORS, name)) continue;
 		const floor = SHARING_2_FLOORS[name] as string;
-		const range = declared[name] as string;
+		const accepts = (version: string | undefined) =>
+			version !== undefined &&
+			(satisfiesCaret(version, floor) === true ||
+				Number(version.split(".")[0]) > Number(floor.slice(1).split(".")[0]));
+		const ranges = declared[name] as readonly string[];
 		const installed = (await installedManifest(root, name))?.manifest.version;
-		const lowest = installed ?? /^[\^~=]?v?(\d+\.\d+\.\d+)$/.exec(range.trim())?.[1];
-		const major = Number(lowest?.split(".")[0]);
-		const accepts =
-			lowest !== undefined &&
-			(satisfiesCaret(lowest, floor) === true || major > Number(floor.slice(1).split(".")[0]));
-		if (!accepts) pins.push(`${name}@${installed ?? range}`);
+		const lowest = (range: string) => /^[\^~=]?v?(\d+\.\d+\.\d+)$/.exec(range.trim())?.[1];
+		// Declared once: the installed version when there is one, else the range's lowest version.
+		// Declared in several sections: the installed version and every range's lowest version.
+		const candidates: readonly (readonly [label: string, version: string | undefined])[] = [
+			...(installed === undefined ? [] : [[installed, installed] as const]),
+			...(installed === undefined || ranges.length > 1
+				? ranges.map((range) => [range, lowest(range)] as const)
+				: []),
+		];
+		const pin = candidates.find(([, version]) => !accepts(version));
+		if (pin !== undefined) pins.push(`${name}@${pin[0]}`);
 	}
 	return pins;
 }

@@ -338,6 +338,28 @@ describe("init plans", () => {
 			});
 			expect(JSON.stringify(elsewhere.install.commands)).not.toContain("@rolebook/sharing@");
 		}
+		// Declared in two sections, in either order, Sharing is never planned again, and the range
+		// shown is the one npm installs (optionalDependencies over dependencies).
+		for (const [manifest, range] of [
+			[
+				{
+					dependencies: { "@rolebook/sharing": "^2.0.0" },
+					optionalDependencies: { "@rolebook/sharing": "^1.1.0" },
+				},
+				"^1.1.0",
+			],
+			[
+				{
+					optionalDependencies: { "@rolebook/sharing": "^2.0.0" },
+					dependencies: { "@rolebook/sharing": "^1.1.0" },
+				},
+				"^2.0.0",
+			],
+		] as const) {
+			const both = await plan({ "package.json": manifest });
+			expect(sharing(both)).toEqual({ name: "@rolebook/sharing", range, status: "not-installed" });
+			expect(JSON.stringify(both.install.commands)).not.toContain("@rolebook/sharing@");
+		}
 	});
 
 	test("every declared @rolebook/* package with a Sharing peer is checked against its floor, whatever the recipe and dependency section", async () => {
@@ -374,6 +396,48 @@ describe("init plans", () => {
 		]) {
 			expect(sharing(await plan({ "package.json": manifest }))?.range).toBe("^2.0.0");
 		}
+		// Declared in two sections, a companion is held to both declarations, in either order: npm
+		// resolves the optionalDependencies entry over the dependencies one, so a range below the
+		// floor in either section holds Sharing at ^1.1.0.
+		for (const [manifest, pin] of [
+			[
+				{
+					dependencies: { "@rolebook/http": "1.2.0" },
+					optionalDependencies: { "@rolebook/http": "1.1.0" },
+				},
+				"@rolebook/http@1.1.0",
+			],
+			[
+				{
+					dependencies: { "@rolebook/http": "1.1.0" },
+					optionalDependencies: { "@rolebook/http": "1.2.0" },
+				},
+				"@rolebook/http@1.1.0",
+			],
+			[
+				{
+					devDependencies: { "@rolebook/teams": "^1.1.0" },
+					peerDependencies: { "@rolebook/teams": "^1.0.0" },
+				},
+				"@rolebook/teams@^1.0.0",
+			],
+		] as const) {
+			const pinned = await plan({ "package.json": manifest });
+			expect({ pin, sharing: sharing(pinned)?.range }).toEqual({ pin, sharing: "^1.1.0" });
+			const note = pinned.notes.find((text: string) => text.includes("@rolebook/sharing is added"));
+			expect(note).toContain(`because ${pin} in package.json may only accept Sharing 1.x`);
+		}
+		// Both declarations at or past the floor: Sharing 2.
+		expect(
+			sharing(
+				await plan({
+					"package.json": {
+						dependencies: { "@rolebook/http": "1.2.0" },
+						optionalDependencies: { "@rolebook/http": "^1.2.0" },
+					},
+				}),
+			)?.range,
+		).toBe("^2.0.0");
 		// A package without a Sharing peer is not a reason to hold Sharing back.
 		expect(
 			sharing(await plan({ "package.json": { dependencies: { "@rolebook/guardrails": "1.0.0" } } }))

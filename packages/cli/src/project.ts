@@ -56,20 +56,36 @@ export function declaredDependencies(manifest: Manifest): Record<string, string>
  * Every package the manifest declares in any dependency section (`dependencies`,
  * `devDependencies`, `optionalDependencies` and `peerDependencies`), with its range: a package
  * declared in any of them is already part of the project and is never planned as a new install.
- * When two sections name one package, `dependencies` wins, then `optionalDependencies`, then
- * `devDependencies`, then `peerDependencies`. Only string ranges are taken.
+ * When two sections name one package, the range shown is the one npm installs:
+ * `optionalDependencies` wins (npm lets it override `dependencies`), then `dependencies`, then
+ * `devDependencies`, then `peerDependencies`. A check that must hold whatever is resolved reads
+ * every range instead (everyDeclaredRange). Only string ranges are taken.
  */
 export function everyDeclaredDependency(manifest: Manifest): Record<string, string> {
 	const declared: Record<string, string> = {};
+	for (const [name, ranges] of Object.entries(everyDeclaredRange(manifest)))
+		declared[name] = ranges[ranges.length - 1] as string;
+	return declared;
+}
+
+/**
+ * Every range the manifest declares for each package, across `peerDependencies`,
+ * `devDependencies`, `dependencies` and `optionalDependencies`, in that order. A package declared
+ * in more than one section has every one of its ranges here: which one the package manager
+ * resolves depends on the manager (npm lets `optionalDependencies` override `dependencies`), so a
+ * check that must hold whatever is resolved considers all of them. Only string ranges are taken.
+ */
+export function everyDeclaredRange(manifest: Manifest): Record<string, readonly string[]> {
+	const declared: Record<string, string[]> = {};
 	for (const section of [
 		manifest.peerDependencies,
 		manifest.devDependencies,
-		manifest.optionalDependencies,
 		manifest.dependencies,
+		manifest.optionalDependencies,
 	]) {
 		if (section === null || typeof section !== "object") continue;
 		for (const [name, range] of Object.entries(section))
-			if (typeof range === "string") declared[name] = range;
+			if (typeof range === "string") (declared[name] ??= []).push(range);
 	}
 	return declared;
 }
