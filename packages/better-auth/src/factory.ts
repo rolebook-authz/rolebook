@@ -566,6 +566,15 @@ function thrownText(thrown: unknown): string {
 	}
 }
 
+/** Whether a thrown value is a configuration error; a value that cannot be inspected is not. */
+function isConfigurationError(thrown: unknown): thrown is RolebookConfigurationError {
+	try {
+		return thrown instanceof RolebookConfigurationError;
+	} catch {
+		return false;
+	}
+}
+
 /**
  * Run `read` over caller-supplied options: a configuration error passes through, and any other throw
  * (a Proxy trap, a revoked Proxy) is `INVALID_OPTIONS` with the error as its cause.
@@ -574,7 +583,7 @@ function readingOptions<T>(read: () => T): T {
 	try {
 		return read();
 	} catch (cause) {
-		if (cause instanceof RolebookConfigurationError) throw cause;
+		if (isConfigurationError(cause)) throw cause;
 		const error = new RolebookConfigurationError(
 			"INVALID_OPTIONS",
 			`options could not be read: ${thrownText(cause)}`,

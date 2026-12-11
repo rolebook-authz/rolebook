@@ -2559,6 +2559,21 @@ describe("delegated construction refusals (no database)", () => {
 		expect(unformattableError).toBeInstanceOf(RolebookConfigurationError);
 		expect((unformattableError as RolebookConfigurationError).code).toBe("INVALID_OPTIONS");
 		expect((unformattableError as { cause?: unknown }).cause).toBe(unformattable);
+		// So is a thrown value that cannot even be inspected: a revoked Proxy.
+		const revocable = Proxy.revocable({}, {});
+		revocable.revoke();
+		const revokedError = await createBetterAuthSharing(
+			new Proxy(given(), {
+				ownKeys: () => {
+					throw revocable.proxy;
+				},
+			}) as never,
+		).then(
+			() => undefined,
+			(caught: unknown) => caught,
+		);
+		expect(revokedError instanceof RolebookConfigurationError).toBe(true);
+		expect((revokedError as RolebookConfigurationError).code).toBe("INVALID_OPTIONS");
 		// The same for a trap of `storage`, captured under the same rule.
 		const options = given();
 		options.storage = new Proxy(options.storage as object, { ownKeys: trap });
