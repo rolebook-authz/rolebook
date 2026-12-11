@@ -420,8 +420,65 @@ function stringEnd(text: string, at: number): number {
 
 const PSL_STRING = String.raw`"((?:[^"\\\n]|\\.)*)"`;
 
+/** The single-character escapes of a Prisma schema string literal and what each stands for. */
+const PSL_ESCAPES: Readonly<Record<string, string>> = Object.freeze({
+	'"': '"',
+	"\\": "\\",
+	"/": "/",
+	b: "\b",
+	f: "\f",
+	n: "\n",
+	r: "\r",
+	t: "\t",
+});
+
+/**
+ * The value of a Prisma schema string literal's content, decoded as Prisma's schema parser decodes
+ * it: `\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, and `\uXXXX` (four hex digits; a high
+ * surrogate only as the first half of a `\uXXXX\uXXXX` pair). Prisma refuses any other escape, a
+ * short or braced `\u`, and a lone surrogate, so a schema holding one cannot have produced this
+ * client: it is refused rather than read another way than Prisma Migrate reads it.
+ */
 function pslString(literal: string): string {
-	return literal.replace(/\\(.)/g, "$1");
+	let out = "";
+	const invalid = (): never =>
+		mismatch(
+			`the Prisma client's schema holds a string literal Prisma's parser refuses ("${literal}"); regenerate the client from a valid schema`,
+		);
+	const hex = (at: number): number | undefined => {
+		const digits = literal.slice(at, at + 4);
+		return /^[0-9A-Fa-f]{4}$/.test(digits) ? Number.parseInt(digits, 16) : undefined;
+	};
+	for (let at = 0; at < literal.length; at++) {
+		const char = literal[at] as string;
+		if (char !== "\\") {
+			out += char;
+			continue;
+		}
+		const next = literal[at + 1];
+		if (next === undefined) invalid();
+		const simple = Object.hasOwn(PSL_ESCAPES, next as string)
+			? PSL_ESCAPES[next as string]
+			: undefined;
+		if (simple !== undefined) {
+			out += simple;
+			at += 1;
+			continue;
+		}
+		if (next !== "u") invalid();
+		const unit = hex(at + 2);
+		if (unit === undefined || (unit >= 0xdc00 && unit <= 0xdfff)) invalid();
+		if ((unit as number) >= 0xd800 && (unit as number) <= 0xdbff) {
+			const low = literal.slice(at + 6, at + 8) === "\\u" ? hex(at + 8) : undefined;
+			if (low === undefined || low < 0xdc00 || low > 0xdfff) invalid();
+			out += String.fromCharCode(unit as number, low as number);
+			at += 11;
+		} else {
+			out += String.fromCharCode(unit as number);
+			at += 5;
+		}
+	}
+	return out;
 }
 
 /** The first string argument of attribute `@name(...)` or `@@name(...)` in `text`. */

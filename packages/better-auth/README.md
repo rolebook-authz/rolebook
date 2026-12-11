@@ -418,7 +418,8 @@ and enum type (an enum only against Rolebook's tables), every implicit many-to-m
 relation with lists on both sides, `@@ignore` models included, paired by relation name and models,
 named and placed as Prisma 7.10 does) and its indexes, every `@@map`/`@map`/`map:` name,
 and every index, key and sequence name Prisma derives from a table and its columns (cut to 63 bytes
-as Prisma does); never other string literals or comments.
+as Prisma does); never other string literals or comments. Names are decoded with Prisma's string
+escapes (`\uXXXX`, `\t`, `\/`, ...), as Prisma Migrate reads them.
 
 Refused (`ADAPTER_UNSUPPORTED`): anything but a Prisma ORM `>=7.10.1 <7.11.0` PostgreSQL client
 (private fields missing or of another shape included) over a `PrismaPg` of `@prisma/adapter-pg`

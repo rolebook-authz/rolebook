@@ -1141,6 +1141,69 @@ model ${LONG_B} {
 		expect(await code("_rt")).toBe("DATABASE_MISMATCH");
 	});
 
+	test("relation names are decoded with Prisma's string escapes: the inventory names exactly the join tables and indexes prisma migrate diff creates", async () => {
+		// Escapes Prisma's schema parser decodes: \u with four hex digits (either case, and a
+		// surrogate pair), \t, \/ and \\. Both models are @@ignore, so only the schema text names them.
+		const names = [
+			String.raw`\u004AoinUnicode`,
+			String.raw`lc\u004a\u004Bz`,
+			String.raw`S\uD83D\uDE00z`,
+			String.raw`Tab\tX\/Y`,
+			String.raw`Q\\y`,
+		];
+		const side = (model: string, other: string) =>
+			`model ${model} {\n  id String @id\n${names
+				.map((name, at) => `  f${at} ${other}[] @relation("${name}")\n`)
+				.join("")}  @@ignore\n}\n`;
+		const generated = await prismaVariant(
+			betterAuthModels({ extra: `${side("EscA", "EscB")}\n${side("EscB", "EscA")}` }),
+		);
+		variants.push(generated.drop);
+		// Offline: --from-empty --to-schema never connects to the configured database.
+		writeFileSync(
+			join(generated.directory, "prisma.config.ts"),
+			`export default { schema: "schema.prisma", datasource: { url: "postgresql://offline@127.0.0.1:9/offline" } };\n`,
+		);
+		const script = prismaCli(
+			[
+				"migrate",
+				"diff",
+				"--from-empty",
+				"--to-schema",
+				"schema.prisma",
+				"--script",
+				"--config",
+				"prisma.config.ts",
+			],
+			generated.directory,
+		).stdout;
+		const created = [
+			...[...script.matchAll(/^CREATE TABLE "(_[^\n]*)" \(/gm)].map((match) => match[1]),
+			...[...script.matchAll(/CONSTRAINT "(_[^\n]*_AB_pkey)" PRIMARY KEY/g)].map(
+				(match) => match[1],
+			),
+			...[...script.matchAll(/^CREATE (?:UNIQUE )?INDEX "(_[^\n]*?)" ON/gm)].map(
+				(match) => match[1],
+			),
+		];
+		expect(created).toContain("_JoinUnicode");
+		expect(created).toContain("_lcJKz");
+		expect(created).toContain("_S\u{1F600}z");
+		expect(created).toContain("_Tab\tX/Y");
+		expect(created).toContain(`_Q${"\\"}y`);
+		expect(created).toContain("_JoinUnicode_B_index");
+		const authBinding = createPrismaPostgresAuthBinding({
+			prisma: offlineClient({}, generated.PrismaClient),
+		});
+		const declared = (ormBindingInternals(authBinding)?.relations ?? []).map(
+			(relation) => relation.name,
+		);
+		for (const name of created) expect(declared).toContain(name as string);
+		// The undecoded spelling is no relation Prisma Migrate creates.
+		expect(declared).not.toContain(String.raw`_u004AoinUnicode`);
+		expect(declared.filter((name) => name.includes("\\u"))).toEqual([]);
+	});
+
 	test("an enum named like an index the Rolebook migrations create is legal; one named like a table collides", async () => {
 		const Enums = await variant(
 			"enum-kinds",
