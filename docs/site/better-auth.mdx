@@ -1181,7 +1181,7 @@ be a class instance whose methods live on its prototype. When each provider's me
 differs:
 
 - `inspection`: Sharing reads `audit.append` and `limiter.acquire` once, when the Sharing instance
-  is created (while the kit is built, or, with `storage.policyStore`, in `kit.initialize()`), and
+  is created (while the kit is built, or, with `storage.policyStore`, when `kit.migrations.apply()` runs), and
   calls those captured functions on the original `audit` and `limiter` objects. Replacing either
   method, or `audit` or `limiter` themselves, after that changes nothing; the state those objects
   hold is still read on each call.
