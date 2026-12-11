@@ -960,6 +960,44 @@ model Request {
 			);
 			expect({ schema, code: refused.code }).toEqual({ schema, code });
 		}
+		// An enum type collides only with a table's row type: named like a governance index (created
+		// in code) it is legal, named like a governance table it collides.
+		for (const [name, code] of [
+			["qg_governance_request_execution_key", "DATABASE_MISMATCH"],
+			["qg_governance_request_pk", "DATABASE_MISMATCH"],
+			["qg_governance_outcome", "MODEL_NAME_COLLISION"],
+		] as const) {
+			const generated = await prismaVariant(
+				betterAuthModels({
+					schema: "rb_base",
+					extra: `
+enum Stage {
+  open
+  @@map("${name}")
+  @@schema("app")
+}
+`,
+				}),
+				{ schemas: ["rb_base", "app"] },
+			);
+			variants.push(generated.drop);
+			const authBinding = createPrismaPostgresAuthBinding({
+				prisma: offlineClient({}, generated.PrismaClient),
+			});
+			const options = kitOptions({ pool: offlinePool, authBinding }, "qg");
+			const refused = await refusal(
+				createPrismaBetterAuthSharing({
+					...options,
+					descriptors: {
+						project: {
+							...postgresDescriptor("app", "qg"),
+							governance: { tablePrefix: "qg" },
+						},
+					},
+				}),
+			);
+			expect({ name, code: refused.code }).toEqual({ name, code });
+		}
 	});
 
 	test("only an implicit many-to-many relation (lists on both sides) has a _<relation> table: a named one-to-many or one-to-one relation is no collision", async () => {

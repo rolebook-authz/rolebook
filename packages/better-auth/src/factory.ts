@@ -154,9 +154,13 @@ export interface RolebookMigrationStep {
 	readonly sql: string;
 	/**
 	 * PostgreSQL: the relations a step whose work runs in code (governance) creates by name,
-	 * schema-qualified, since its `sql` is only a comment.
+	 * schema-qualified, since its `sql` is only a comment; `kind` tells a table from an index.
 	 */
-	readonly relations?: readonly { readonly schema: string; readonly name: string }[];
+	readonly relations?: readonly {
+		readonly schema: string;
+		readonly name: string;
+		readonly kind?: "table" | "index";
+	}[];
 }
 
 export interface RolebookRollbackStep extends RolebookMigrationStep {

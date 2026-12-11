@@ -722,7 +722,11 @@ export interface CreatedRelation {
 export function migrationRelations(
 	steps: Iterable<{
 		readonly sql: string;
-		readonly relations?: readonly { readonly schema: string; readonly name: string }[];
+		readonly relations?: readonly {
+			readonly schema: string;
+			readonly name: string;
+			readonly kind?: "table" | "index";
+		}[];
 	}>,
 ): readonly CreatedRelation[] {
 	const found = new Map<string, CreatedRelation>();
@@ -743,8 +747,14 @@ export function migrationRelations(
 		}
 		for (const match of step.sql.matchAll(CONSTRAINT_INDEXES))
 			add({ schema: undefined, name: unquote(match[1] ?? ""), kind: "index" });
+		// A relation without a kind (from a release that did not set one) counts as a table, which
+		// only refuses more.
 		for (const relation of step.relations ?? [])
-			add({ schema: relation.schema, name: relation.name, kind: "table" });
+			add({
+				schema: relation.schema,
+				name: relation.name,
+				kind: relation.kind === "index" ? "index" : "table",
+			});
 	}
 	return Object.freeze([...found.values()]);
 }

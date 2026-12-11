@@ -113,9 +113,14 @@ export interface ResourceSharingMigration {
 	readonly apply?: (executor: Pick<ParameterizedSqlExecutor, "query">) => Promise<void>;
 	/**
 	 * With `apply`: every relation (table, index, constraint index) the callback creates by name,
-	 * schema-qualified, since `sql` does not spell them out.
+	 * schema-qualified, since `sql` does not spell them out. `kind` tells a table from an index (a
+	 * constraint's index included); a relation without one is a table.
 	 */
-	readonly relations?: readonly { readonly schema: string; readonly name: string }[];
+	readonly relations?: readonly {
+		readonly schema: string;
+		readonly name: string;
+		readonly kind?: "table" | "index";
+	}[];
 }
 
 /**
@@ -1495,14 +1500,14 @@ function governanceOwnerSteps(
 					schema,
 					tablePrefix,
 				}),
-			relations: Object.freeze(
-				[
-					...tables,
+			relations: Object.freeze([
+				...tables.map((name) => Object.freeze({ schema, name, kind: "table" as const })),
+				...[
 					...tables.map((table) => `${table}_pk`),
 					names.requestExecutionKey,
 					names.outcomeOneReceipt,
-				].map((name) => Object.freeze({ schema, name })),
-			),
+				].map((name) => Object.freeze({ schema, name, kind: "index" as const })),
+			]),
 		},
 	];
 }

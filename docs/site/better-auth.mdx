@@ -1194,12 +1194,17 @@ interface RolebookMigrationPlan {
 interface RolebookMigrationStep {
   readonly name: string;
   readonly sql: string;
-  readonly relations?: readonly { readonly schema: string; readonly name: string }[];
+  readonly relations?: readonly {
+    readonly schema: string;
+    readonly name: string;
+    readonly kind?: "table" | "index";
+  }[];
 }
 ```
 
 On PostgreSQL, `relations` lists the tables and indexes a step whose work runs in code (governance)
-creates by name, schema-qualified, since its `sql` is only a comment.
+creates by name, schema-qualified, since its `sql` is only a comment. `kind` is `"index"` for an index
+(a constraint's index included) and `"table"` for a table; a relation without one is a table.
 
 ### `RolebookRollbackStep`
 
