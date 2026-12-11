@@ -368,57 +368,124 @@ function mapModel<F extends string>(
 	};
 }
 
-/** One top-level block of a Prisma schema (comments removed, string literals kept). */
+/**
+ * A piece of Prisma schema text read once by {@link lexPsl}: `code` is the text with every comment
+ * blanked out and the content of every string literal blanked out (its quotes kept), so a search
+ * of `code` finds attributes, arguments and braces only where Prisma's parser reads them; `source`
+ * is the same text with comments blanked out and string literals kept, offset for offset, from
+ * which a literal found in `code` is read.
+ */
+interface PslText {
+	readonly code: string;
+	readonly source: string;
+}
+
+/** One top-level block of a Prisma schema. */
 interface PslBlock {
 	readonly kind: string;
 	readonly name: string;
-	readonly body: string;
+	readonly body: PslText;
+}
+
+/** Refuses schema text this reader cannot read the way Prisma's parser reads it. */
+function unreadable(what: string): never {
+	return mismatch(
+		`the Prisma client's schema holds ${what}, which Rolebook cannot read with confidence; regenerate the client from a valid schema`,
+	);
 }
 
 /**
- * The top-level blocks of a Prisma schema: `//` and `///` comments are removed outside string
- * literals, and a block's body runs to its closing brace outside string literals.
+ * Prisma's schema grammar (Prisma 7.10's parser): string literals are double-quoted on one line,
+ * with backslash escapes; `//` and `///` comments run to the end of the line; `/* ... *\/`
+ * comments do not nest and end at the first `*\/`. Outside string literals, a comment is blanked
+ * out (newlines kept); inside one, nothing is a comment. An unterminated string literal or block
+ * comment is refused.
  */
-function pslBlocks(schema: string): readonly PslBlock[] {
-	let text = "";
-	for (let at = 0; at < schema.length; at++) {
+function lexPsl(schema: string): PslText {
+	let code = "";
+	let source = "";
+	const blank = (text: string) => text.replace(/[^\n]/g, " ");
+	for (let at = 0; at < schema.length;) {
 		const char = schema[at] as string;
 		if (char === '"') {
-			const end = stringEnd(schema, at);
-			text += schema.slice(at, end);
-			at = end - 1;
-		} else if (char === "/" && schema[at + 1] === "/") {
-			while (at < schema.length && schema[at] !== "\n") at++;
-			text += "\n";
-		} else text += char;
+			let end = at + 1;
+			while (end < schema.length && schema[end] !== '"' && schema[end] !== "\n")
+				end += schema[end] === "\\" && schema[end + 1] !== "\n" ? 2 : 1;
+			if (schema[end] !== '"') unreadable("an unterminated string literal");
+			const literal = schema.slice(at, end + 1);
+			code += `"${blank(literal.slice(1, -1))}"`;
+			source += literal;
+			at = end + 1;
+		} else if (char === "/" && (schema[at + 1] === "/" || schema[at + 1] === "*")) {
+			const line = schema[at + 1] === "/";
+			const close = line ? schema.indexOf("\n", at) : schema.indexOf("*/", at + 2);
+			if (!line && close === -1) unreadable("an unterminated block comment");
+			const end = close === -1 ? schema.length : line ? close : close + 2;
+			const comment = blank(schema.slice(at, end));
+			code += comment;
+			source += comment;
+			at = end;
+		} else {
+			code += char;
+			source += char;
+			at += 1;
+		}
 	}
+	return { code, source };
+}
+
+/** `text` from `start` to `end`, in both its views. */
+function pslSlice(text: PslText, start: number, end: number): PslText {
+	return { code: text.code.slice(start, end), source: text.source.slice(start, end) };
+}
+
+/** The lines of `text`, in both its views (comments and literals keep their line breaks). */
+function pslLines(text: PslText): readonly PslText[] {
+	const lines: PslText[] = [];
+	let start = 0;
+	for (const line of text.code.split("\n")) {
+		lines.push(pslSlice(text, start, start + line.length));
+		start += line.length + 1;
+	}
+	return lines;
+}
+
+/**
+ * The top-level blocks of a Prisma schema: a block's body runs to its closing brace. A brace inside
+ * a body (no model, view, enum, datasource or generator holds one) is refused, as the reader would
+ * otherwise end the block at the wrong place.
+ */
+function pslBlocks(schema: string): readonly PslBlock[] {
+	const text = lexPsl(schema);
 	const blocks: PslBlock[] = [];
 	const header = /(?:^|\n)[ \t]*([A-Za-z]+)[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*\{/g;
-	let match: RegExpExecArray | null = header.exec(text);
+	let match: RegExpExecArray | null = header.exec(text.code);
 	while (match !== null) {
-		let at = header.lastIndex;
-		while (at < text.length && text[at] !== "}")
-			at = text[at] === '"' ? stringEnd(text, at) : at + 1;
+		const close = text.code.indexOf("}", header.lastIndex);
+		const opens = text.code.indexOf("{", header.lastIndex);
+		if (close === -1 || (opens !== -1 && opens < close))
+			unreadable(`a ${match[1]} block ${match[2]} whose closing brace is not its first brace`);
 		blocks.push({
 			kind: match[1] as string,
 			name: match[2] as string,
-			body: text.slice(header.lastIndex, at),
+			body: pslSlice(text, header.lastIndex, close),
 		});
-		header.lastIndex = at + 1;
-		match = header.exec(text);
+		header.lastIndex = close + 1;
+		match = header.exec(text.code);
 	}
 	return blocks;
 }
 
-/** The index just after the string literal that starts at `at` (escapes `\"` and `\\` honoured). */
-function stringEnd(text: string, at: number): number {
-	let end = at + 1;
-	while (end < text.length && text[end] !== '"' && text[end] !== "\n")
-		end += text[end] === "\\" ? 2 : 1;
-	return end + 1;
+/**
+ * The string literal at the start of `text.code` from `at`, after optional whitespace: the decoded
+ * value, else `undefined` when no string literal stands there.
+ */
+function literalFrom(text: PslText, at: number): string | undefined {
+	const match = /^\s*"[^"\n]*"/.exec(text.code.slice(at));
+	if (match === null) return undefined;
+	const close = at + match[0].length - 1;
+	return pslString(text.source.slice(text.code.lastIndexOf('"', close - 1) + 1, close));
 }
-
-const PSL_STRING = String.raw`"((?:[^"\\\n]|\\.)*)"`;
 
 /** The single-character escapes of a Prisma schema string literal and what each stands for. */
 const PSL_ESCAPES: Readonly<Record<string, string>> = Object.freeze({
@@ -481,10 +548,28 @@ function pslString(literal: string): string {
 	return out;
 }
 
-/** The first string argument of attribute `@name(...)` or `@@name(...)` in `text`. */
-function attributeName(text: string, attribute: string): string | undefined {
-	const match = new RegExp(String.raw`${attribute}\(\s*(?:name\s*:\s*)?${PSL_STRING}`).exec(text);
-	return match === null ? undefined : pslString(match[1] ?? "");
+/**
+ * Where attribute `@name(` or `@@name(` opens in `text` outside string literals and comments: the
+ * index just after its parenthesis, else `undefined`. A second one is refused (Prisma allows each
+ * of these attributes once per field or block).
+ */
+function attributeOpen(text: PslText, attribute: string): number | undefined {
+	const found = [...text.code.matchAll(new RegExp(String.raw`(?<![@\w.])${attribute}\s*\(`, "g"))];
+	if (found.length > 1) unreadable(`attribute ${attribute} more than once in one place`);
+	const match = found[0];
+	return match === undefined ? undefined : match.index + match[0].length;
+}
+
+/**
+ * The name attribute `@name(...)` or `@@name(...)` gives in `text`: its first argument, a string
+ * literal, optionally spelt `name: "..."`. The attribute with any other first argument is refused.
+ */
+function attributeName(text: PslText, attribute: string): string | undefined {
+	const open = attributeOpen(text, attribute);
+	if (open === undefined) return undefined;
+	const named = /^\s*name\s*:/.exec(text.code.slice(open));
+	const value = literalFrom(text, open + (named?.[0].length ?? 0));
+	return value ?? unreadable(`attribute ${attribute} without a string literal as its name`);
 }
 
 /** The suffixes Prisma appends to a table and its columns for its default PostgreSQL names. */
@@ -518,8 +603,10 @@ function textRelationSides(blocks: readonly PslBlock[]): readonly RelationSide[]
 	const sides: RelationSide[] = [];
 	for (const block of blocks) {
 		if (block.kind !== "model") continue;
-		for (const line of block.body.split("\n")) {
-			const match = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)(\[\])?/.exec(line);
+		for (const line of pslLines(block.body)) {
+			const match = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)(\[\])?/.exec(
+				line.code,
+			);
 			if (match === null || !models.has(match[2] as string)) continue;
 			const target = match[2] as string;
 			const pair = [block.name, target].sort(byCodeUnit);
@@ -539,13 +626,24 @@ function textRelationSides(blocks: readonly PslBlock[]): readonly RelationSide[]
  * The relation name a field line's `@relation(...)` gives: its first argument when that is a
  * string, else its `name:` argument wherever it stands (`@relation(fields: [...], name: "x")`).
  */
-function relationNameOf(line: string): string | undefined {
-	const args = new RegExp(String.raw`@relation\(\s*((?:[^)"]|${PSL_STRING})*)\)`).exec(line)?.[1];
-	if (args === undefined) return undefined;
-	const named =
-		new RegExp(String.raw`^${PSL_STRING}`).exec(args) ??
-		new RegExp(String.raw`(?:^|,)\s*name\s*:\s*${PSL_STRING}`).exec(args);
-	return named === null ? undefined : pslString(named[1] ?? "");
+function relationNameOf(line: PslText): string | undefined {
+	const open = attributeOpen(line, "@relation");
+	if (open === undefined) return undefined;
+	const close = line.code.indexOf(")", open);
+	if (close === -1) unreadable("attribute @relation without its closing parenthesis");
+	const args = pslSlice(line, open, close);
+	const first = literalFrom(args, 0);
+	if (first !== undefined) return first;
+	const names = [...args.code.matchAll(/(?:^|,)\s*name\s*:/g)];
+	if (names.length === 0) return undefined;
+	const name =
+		names.length === 1
+			? literalFrom(
+					args,
+					(names[0] as RegExpExecArray).index + (names[0] as RegExpExecArray)[0].length,
+				)
+			: undefined;
+	return name ?? unreadable("attribute @relation whose name: argument is not one string literal");
 }
 
 /** `text` cut to at most `max` UTF-8 bytes, on a character boundary (as PostgreSQL would). */
@@ -678,12 +776,17 @@ function relationsOf(checked: CheckedClient): readonly OrmRelation[] {
 			continue;
 		}
 		const columns: string[] = [];
-		for (const line of block.body.split("\n")) {
-			const fieldMatch = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s+[A-Za-z_]/.exec(line);
-			if (fieldMatch !== null && !line.trimStart().startsWith("@"))
+		for (const line of pslLines(block.body)) {
+			const fieldMatch = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s+[A-Za-z_]/.exec(line.code);
+			if (fieldMatch !== null)
 				columns.push(attributeName(line, "@map") ?? (fieldMatch[1] as string));
-			for (const explicit of line.matchAll(new RegExp(String.raw`\bmap\s*:\s*${PSL_STRING}`, "g")))
-				add({ schema, name: pslString(explicit[1] ?? "") });
+			for (const explicit of line.code.matchAll(/(?<![\w.])map\s*:/g))
+				add({
+					schema,
+					name:
+						literalFrom(line, explicit.index + explicit[0].length) ??
+						unreadable("a map: argument that is not a string literal"),
+				});
 		}
 		if (block.kind === "view") add({ schema, name });
 		else table(schema, name, columns);

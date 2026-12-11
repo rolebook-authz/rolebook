@@ -1278,6 +1278,129 @@ model ${LONG_B} {
 		}
 	});
 
+	test("attributes are read only outside string literals and comments: an attribute spelt inside a @default string does not hide the model's @@map from the inventory", async () => {
+		// An @@ignore model: only the schema text names its table. The @default string spells "@@map(";
+		// Prisma's parser reads it as a string, and the model's table is project_rolebook_owner.
+		const generated = await prismaVariant(
+			betterAuthModels({
+				extra: `model Spelt {\n  id String @id\n  label String @default("@@map(") @map("ordinary")\n  @@map("sx_rolebook_owner")\n  @@ignore\n}\n`,
+			}),
+		);
+		variants.push(generated.drop);
+		writeFileSync(
+			join(generated.directory, "prisma.config.ts"),
+			`export default { schema: "schema.prisma", datasource: { url: "postgresql://offline@127.0.0.1:9/offline" } };\n`,
+		);
+		const script = prismaCli(
+			[
+				"migrate",
+				"diff",
+				"--from-empty",
+				"--to-schema",
+				"schema.prisma",
+				"--script",
+				"--config",
+				"prisma.config.ts",
+			],
+			generated.directory,
+		).stdout;
+		expect(script).toContain('CREATE TABLE "sx_rolebook_owner" (');
+		expect(script).toContain("\"ordinary\" TEXT NOT NULL DEFAULT '@@map('");
+		const authBinding = createPrismaPostgresAuthBinding({
+			prisma: offlineClient({}, generated.PrismaClient),
+		});
+		const declared = (ormBindingInternals(authBinding)?.relations ?? []).map(
+			(relation) => relation.name,
+		);
+		expect(declared).toContain("sx_rolebook_owner");
+		expect(declared.filter((name) => name.includes(") @map("))).toEqual([]);
+		const error = await refusal(
+			createPrismaBetterAuthSharing(kitOptions({ pool: offlinePool, authBinding }, "sx")),
+		);
+		expect({ code: error.code, named: error.message.includes("sx_rolebook_owner") }).toEqual({
+			code: "MODEL_NAME_COLLISION",
+			named: true,
+		});
+	});
+
+	test("attribute-looking text in comments, in a @default string and in a @relation name is not read as an attribute; text the reader cannot read is IDENTITY_SCHEMA_MISMATCH", async () => {
+		const base = offlineClient() as unknown as Record<string, unknown>;
+		const engine = base._engineConfig as Record<string, unknown>;
+		const schema = engine.inlineSchema as string;
+		const withText = (extra: string) =>
+			masked(base, { _engineConfig: { ...engine, inlineSchema: `${schema}\n${extra}` } });
+		const declaredOf = (extra: string) =>
+			(
+				ormBindingInternals(createPrismaPostgresAuthBinding({ prisma: withText(extra) }))
+					?.relations ?? []
+			).map((relation) => `${relation.schema ?? "*"}.${relation.name}`);
+		const declared = declaredOf(`
+// @@map("line_comment_table") @@schema("line_comment_schema")
+/// @@map("doc_comment_table")
+/* @@map("block_comment_table")
+   model Hidden { id String @id }
+*/
+model CommentA {
+  id String @id
+  // @@map("inner_line_comment")
+  /* @@map("inner_block_comment") "unbalanced quote
+  */
+  label String @default("@@map(\\"default_table\\") // not a comment /* nor this */") @map("label_col")
+  bs CommentB[] @relation(name: "@relation(\\"other\\") map: \\"fake_index\\"")
+  @@map("comment_a_table")
+  @@ignore
+}
+model CommentB {
+  id String @id
+  as CommentA[] @relation(name: "@relation(\\"other\\") map: \\"fake_index\\"")
+  @@ignore
+}
+`);
+		expect(declared).toContain("public.comment_a_table");
+		expect(declared).toContain("public.CommentB");
+		expect(declared).toContain(`public._@relation("other") map: "fake_index"`);
+		for (const name of [
+			"line_comment_table",
+			"doc_comment_table",
+			"block_comment_table",
+			"Hidden",
+			"inner_line_comment",
+			"inner_block_comment",
+			"default_table",
+			"fake_index",
+			"CommentA",
+		])
+			expect(declared).not.toContain(`public.${name}`);
+		expect(declared.filter((name) => name.includes("line_comment_schema"))).toEqual([]);
+		// The label column is label_col, read from @map outside the string.
+		const table = (
+			ormBindingInternals(
+				createPrismaPostgresAuthBinding({
+					prisma: withText(
+						'model ColumnOnly {\n  id String @id\n  label String @default("@map(\\"x\\")") @map("label_col")\n  @@ignore\n}',
+					),
+				}),
+			)?.relations ?? []
+		).find((relation) => relation.name === "ColumnOnly");
+		expect(table?.derived?.columns).toEqual(["id", "label_col"]);
+		// What the reader cannot read with confidence is refused, never guessed.
+		for (const extra of [
+			"/* an unterminated block comment\nmodel Late {\n  id String @id\n}",
+			'model Open {\n  id String @id\n  label String @default("unterminated)\n}',
+			'model Twice {\n  id String @id\n  @@map("one")\n  @@map("two")\n}',
+			"model Bare {\n  id String @id\n  @@map(name)\n}",
+			'model Braced {\n  id String @id\n  label Json @default("{}") { }\n}',
+			"model Index {\n  id String @id\n  @@index([id], map: other)\n}",
+			"model RelA {\n  id String @id\n  b RelB[] @relation(name: Bad)\n  @@ignore\n}\nmodel RelB {\n  id String @id\n  a RelA[]\n  @@ignore\n}",
+			'model RelC {\n  id String @id\n  d RelD[] @relation("x"\n  @@ignore\n}\nmodel RelD {\n  id String @id\n  c RelC[]\n  @@ignore\n}',
+		]) {
+			const error = await refusal(() =>
+				createPrismaPostgresAuthBinding({ prisma: withText(extra) }),
+			);
+			expect({ extra, code: error.code }).toEqual({ extra, code: "IDENTITY_SCHEMA_MISMATCH" });
+		}
+	});
+
 	test("an enum named like an index the Rolebook migrations create is legal; one named like a table collides", async () => {
 		const Enums = await variant(
 			"enum-kinds",

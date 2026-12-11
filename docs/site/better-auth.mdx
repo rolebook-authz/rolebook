@@ -760,8 +760,13 @@ and the Prisma side's transactions are bounded by it too.
   not known on one side collides in any schema). Rolebook's side is every table and index its
   migrations create by name, those that governance creates in code included. The Prisma side is
   built from the declared `model`, `view` and `enum` blocks and the `@@map`, `@map` and `map:`
-  arguments of the client's Prisma schema, never from other string literals or comments (each name
-  decoded with Prisma's string escapes, so `@relation("\u004AoinUnicode")` names `_JoinUnicode`): every
+  arguments of the client's Prisma schema, never from other string literals or comments (an
+  attribute is recognized only outside string literals and `//`, `///` and `/* */` comments, so
+  `@default("@@map(")` hides nothing; schema text Rolebook cannot read as Prisma's parser reads it,
+  such as an unterminated string or block comment, an attribute given twice, or a `@@map`, `@map`,
+  `@@schema`, `map:` or `@relation` `name:` argument that is not a string literal, is refused with
+  `IDENTITY_SCHEMA_MISMATCH`; each name decoded with Prisma's string escapes, so
+  `@relation("\u004AoinUnicode")` names `_JoinUnicode`): every
   model's table (`@@ignore` models included), every view, every enum's type (compared with
   Rolebook's tables only: an enum named like a Rolebook index is legal), every implicit
   many-to-many table (`_<relation name>`, the default name `<A>To<B>` of its two models in Prisma's
