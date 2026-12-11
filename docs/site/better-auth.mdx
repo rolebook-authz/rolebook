@@ -1165,12 +1165,15 @@ that schema's `user` and `member` to be the very tables the unqualified names re
 pool's `search_path`, where Better Auth's queries reach them (`to_regclass`). Init stays free of
 I/O, so this is checked by the kit: `migrations.apply()` refuses before any DDL
 (`IDENTITY_SCHEMA_MISMATCH`), and every readiness probe answers not ready while the two differ (for
-example after a same-named table appears earlier on the `search_path`). Each delegated operation
-and each member-removal cleanup checks it again on its own connection, inside its own transaction,
-before reading any member or grant row: an operation whose connection resolves other tables answers
-`UNAVAILABLE` (reported to `onInternalError`), and a cleanup revokes nothing and fails (the
-`rolebook(kit)` hook reports the failure to `onInternalError`; `removeMemberAccess()` throws it as
-the `cause`). A kit without `delegated` is not checked this way: it relies on `betterAuthTables` matching Better Auth's renames, as before.
+example after a same-named table appears earlier on the `search_path`). Each delegated operation,
+the member-removal grant cleanup and each direct resource membership revocation of a member-removal
+cleanup check it again on their own connection, inside their own transaction, before reading any
+member or grant row: an operation whose connection resolves other tables answers `UNAVAILABLE`
+(reported to `onInternalError`). A member-removal cleanup that finds other tables stops there as a
+whole: it revokes no delegation grant and no direct resource membership, because the user may still
+be a member in the table Better Auth writes, and fails once (the `rolebook(kit)` hook reports the
+failure to `onInternalError` once; `removeMemberAccess()` throws an error whose `cause` is the
+mismatch and whose `result` counts nothing revoked). A kit without `delegated` is not checked this way: it relies on `betterAuthTables` matching Better Auth's renames, as before.
 
 `receivingAudience` and the kit's `listingCursorKey` must be the same on every instance and across
 restarts. After a restart with the same values, grants are honored and a listing cursor still opens;

@@ -24,6 +24,10 @@ import { organization } from "better-auth/plugins";
 import pg from "pg";
 import { sharingClientFor } from "../src/client/transport.js";
 import {
+	BetterAuthRelationMismatchError,
+	runWithMemberRemovalAbsenceGuard,
+} from "../src/factory.js";
+import {
 	type BetterAuthDelegatedOptions,
 	type BetterAuthSharingKit,
 	type CreateBetterAuthSharingOptions,
@@ -1005,12 +1009,34 @@ describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL: grants after member rem
 			});
 			const r1 = await issueRoot(w, w.agents.alice, w.users.bob);
 			const r3 = await issueRoot(w, w.agents.alice, w.users.carol);
-			// Stale copies: Bob still a member there, Carol not.
+			// Bob also holds a direct resource membership on p1.
+			const asAlice = () =>
+				w.setup.kit.sharing.forTenant({ tenantId: w.acme.id, actor: w.users.alice });
+			expect(
+				await asAlice().execute({
+					kind: "grantRole",
+					resource: w.p1.ref,
+					subject: w.users.bob,
+					role: "viewer",
+					idempotencyKey: crypto.randomUUID(),
+				} as never),
+			).toMatchObject({ ok: true });
+			const bobOnP1 = async () => {
+				const [snapshot] = await w.setup.kit.adapters.project.readAccessBatch({
+					tenantId: w.acme.id,
+					resourceIds: [w.p1.ref.id],
+					requiredEligibleSubjects: [],
+				});
+				return snapshot?.memberships.some((membership) => membership.subject.id === w.users.bob.id);
+			};
+			expect(await bobOnP1()).toBe(true);
+			// Stale copies: Bob (and Dave) still members there, Carol not; every user is there.
 			await w.setup.admin.query(`CREATE SCHEMA "${shadow}"`);
 			for (const table of ["user", "member"])
 				await w.setup.admin.query(
 					`CREATE TABLE "${shadow}"."${table}" (LIKE "${schema}"."${table}" INCLUDING ALL)`,
 				);
+			await w.setup.admin.query(`INSERT INTO "${shadow}"."user" SELECT * FROM "${schema}"."user"`);
 			await w.setup.admin.query(
 				`INSERT INTO "${shadow}"."member" SELECT * FROM "${schema}"."member" WHERE "userId" <> $1`,
 				[w.users.carol.id],
@@ -1053,14 +1079,62 @@ describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL: grants after member rem
 				delegationGrantsRevoked: 0,
 			});
 			expect(await live(w, [r1, r3])).toEqual([r1, r3].sort());
-			// Back on the schema's tables: Bob's grant goes with the ordinary cleanup.
+			// Bob is still a member in the table Better Auth reads, absent from the schema's: the
+			// cleanup stops at the mismatch and revokes neither his grant nor his direct membership.
+			const stopped = await removeMemberAccess(w.setup.kit, {
+				organizationId: w.acme.id,
+				userId: w.users.bob.id,
+			}).then(
+				() => undefined,
+				(error: unknown) => error as Error & { readonly result?: unknown },
+			);
+			expect(stopped?.message).toMatch(/^Member access removal stopped for /);
+			expect(stopped?.cause).toBeInstanceOf(BetterAuthRelationMismatchError);
+			expect(stopped?.result).toEqual({
+				revoked: 0,
+				owned: 0,
+				refused: {},
+				delegationGrantsRevoked: 0,
+			});
+			expect(await bobOnP1()).toBe(true);
+			expect(await live(w, [r1])).toEqual([r1]);
+			// The direct revocation's own transaction checks the relations before any membership read.
+			const revocation = await runWithMemberRemovalAbsenceGuard(
+				w.setup.kit,
+				w.acme.id,
+				w.users.bob.id,
+				() =>
+					asAlice().execute({
+						kind: "revokeMember",
+						resource: w.p1.ref,
+						subject: w.users.bob,
+						idempotencyKey: crypto.randomUUID(),
+					} as never),
+			).then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			expect(revocation).toBeInstanceOf(BetterAuthRelationMismatchError);
+			expect(String((revocation as Error).message)).toMatch(mismatch);
+			expect(await bobOnP1()).toBe(true);
+			// Through Better Auth: Dave's removal commits in the table it reaches, and the cleanup
+			// after it stops at the mismatch, reported exactly once.
+			const before = w.reported.length;
+			await removeThroughBetterAuth(w, "dave@example.com");
+			const stops = w.reported
+				.slice(before)
+				.filter((error) => (error as Error)?.cause instanceof BetterAuthRelationMismatchError);
+			expect(stops).toHaveLength(1);
+			expect(w.reported.slice(before)).toEqual(stops);
+			// Back on the schema's tables: Bob's grant and membership go with the ordinary cleanup.
 			await everyConnection("RESET search_path");
 			expect(
 				await removeMemberAccess(w.setup.kit, {
 					organizationId: w.acme.id,
 					userId: w.users.bob.id,
 				}),
-			).toEqual({ revoked: 0, owned: 0, refused: {}, delegationGrantsRevoked: 1 });
+			).toEqual({ revoked: 1, owned: 0, refused: {}, delegationGrantsRevoked: 1 });
+			expect(await bobOnP1()).toBe(false);
 			expect(await live(w, [r1, r3])).toEqual([r3]);
 		},
 		TIMEOUT,

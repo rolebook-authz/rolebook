@@ -3,6 +3,7 @@ import { createBetterAuthMemberRemovedHandler } from "@rolebook/sharing-better-a
 import { RolebookConfigurationError } from "./errors.js";
 import {
 	type AnyBetterAuthSharingKit,
+	BetterAuthRelationMismatchError,
 	isKit,
 	kitDelegationCleanup,
 	kitHasOrganizationMember,
@@ -72,6 +73,12 @@ function sameRef(left: ResourceRef, right: ResourceRef): boolean {
  * types have been processed, the function throws an `Error` carrying the underlying failure(s) as
  * `cause` and the partial `MemberAccessRemoval` summary as `result`.
  *
+ * A delegated kit with `betterAuthTables.schema` whose connection resolves Better Auth's `user` and
+ * `member` to other relations than that schema's stops the whole cleanup at the first transaction
+ * that sees it, before any membership read: it throws an `Error` whose `cause` is the mismatch and
+ * whose `result` is the summary so far, and revokes nothing more, because the user may still be a
+ * member in the table Better Auth writes.
+ *
  * `rolebook(kit)` calls this after Better Auth's `/organization/remove-member` and
  * `/organization/leave`; call it yourself when a member row is deleted any other way.
  */
@@ -98,6 +105,23 @@ export async function removeMemberAccess(
 	let owned = 0;
 	const refused: Record<string, number> = {};
 	const failures: unknown[] = [];
+	const summarize = (): MemberAccessRemoval =>
+		Object.freeze({
+			revoked,
+			owned,
+			refused: Object.freeze({ ...refused }),
+			...(delegationGrantsRevoked === undefined ? {} : { delegationGrantsRevoked }),
+		});
+	// Better Auth's tables resolved to other relations than the kit names: the kit cannot tell who
+	// is still a member, so the whole cleanup stops here, reported once, with nothing more revoked.
+	const stop = (mismatch: BetterAuthRelationMismatchError): never => {
+		const error = new Error(
+			`Member access removal stopped for ${userId} in ${tenantId}: ${mismatch.message}`,
+			{ cause: mismatch },
+		) as Error & { readonly result: MemberAccessRemoval };
+		Object.defineProperty(error, "result", { value: summarize(), enumerable: true });
+		throw error;
+	};
 	const recordRefusal = (code: string) => {
 		refused[code] = (refused[code] ?? 0) + 1;
 	};
@@ -112,6 +136,7 @@ export async function removeMemberAccess(
 			if (outcome.memberActive) recordRefusal("MEMBER_ACTIVE");
 			else delegationGrantsRevoked = outcome.revoked;
 		} catch (error) {
+			if (error instanceof BetterAuthRelationMismatchError) stop(error);
 			failures.push(error);
 		}
 	}
@@ -190,6 +215,7 @@ export async function removeMemberAccess(
 						else if (memberActive) recordRefusal("MEMBER_ACTIVE");
 						else recordRefusal(result.code);
 					} catch (error) {
+						if (error instanceof BetterAuthRelationMismatchError) throw error;
 						failures.push(error);
 					}
 				}
@@ -197,15 +223,11 @@ export async function removeMemberAccess(
 				cursor = page.nextCursor;
 			}
 		} catch (error) {
+			if (error instanceof BetterAuthRelationMismatchError) stop(error);
 			failures.push(error);
 		}
 	}
-	const summary: MemberAccessRemoval = Object.freeze({
-		revoked,
-		owned,
-		refused: Object.freeze(refused),
-		...(delegationGrantsRevoked === undefined ? {} : { delegationGrantsRevoked }),
-	});
+	const summary = summarize();
 	if (failures.length > 0) {
 		const cause =
 			failures.length === 1

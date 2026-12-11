@@ -393,6 +393,8 @@ interface MemberRemovalAbsenceGuard {
 	readonly tenantId: string;
 	readonly userId: string;
 	memberActive: boolean;
+	/** Set when a revocation transaction found Better Auth's tables resolved to other relations. */
+	relationMismatch: BetterAuthRelationMismatchError | undefined;
 }
 
 const MEMBER_REMOVAL_GUARD = new AsyncLocalStorage<MemberRemovalAbsenceGuard>();
@@ -415,8 +417,22 @@ export async function runWithMemberRemovalAbsenceGuard<T>(
 			"FOREIGN_KIT",
 			"kit was not created by createBetterAuthSharing()",
 		);
-	const guard: MemberRemovalAbsenceGuard = { kit, tenantId, userId, memberActive: false };
-	const value = await MEMBER_REMOVAL_GUARD.run(guard, work);
+	const guard: MemberRemovalAbsenceGuard = {
+		kit,
+		tenantId,
+		userId,
+		memberActive: false,
+		relationMismatch: undefined,
+	};
+	let value: T;
+	try {
+		value = await MEMBER_REMOVAL_GUARD.run(guard, work);
+	} catch (error) {
+		// A relation mismatch found inside the transaction is the answer, whatever wrapped it.
+		throw guard.relationMismatch ?? error;
+	}
+	// Sharing may answer a failed transaction as a result rather than throw: the mismatch still wins.
+	if (guard.relationMismatch !== undefined) throw guard.relationMismatch;
 	return { value, memberActive: guard.memberActive };
 }
 
@@ -1335,6 +1351,22 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 			// with SQLSTATE 25001 if a custom executor ran any snapshot-taking query (e.g.,
 			// `SELECT set_config(...)`) after BEGIN and before invoking our callback.
 			await input.executor.query("SET TRANSACTION NOT DEFERRABLE");
+			// Delegated, with `betterAuthTables.schema`: this transaction must resolve Better Auth's
+			// unqualified tables to the ones the kit names before it reads any membership, in the
+			// same state the reads see. Otherwise the revocation could act on a member who is still
+			// active in the table Better Auth writes: the whole cleanup stops, nothing revoked.
+			if (
+				delegated !== undefined &&
+				tables.schema !== undefined &&
+				!(await betterAuthRelationsMatch(
+					input.executor as unknown as Pick<ParameterizedSqlExecutor, "query">,
+					tables,
+				))
+			) {
+				const error = new BetterAuthRelationMismatchError(tables);
+				guard.relationMismatch = error;
+				throw error;
+			}
 		}
 	};
 	const guardAbsence = async (input: {
@@ -1658,11 +1690,18 @@ async function betterAuthRelationsMatch(
 	return rows[0]?.same === true;
 }
 
-/** The refusal when an operation's or a cleanup's own connection resolves other tables. */
-function relationsMismatchError(tables: ResolvedBetterAuthTables): Error {
-	return new Error(
-		`Better Auth's "${tables.user}" and "${tables.member}" tables, resolved through this connection's search_path, are not the ones betterAuthTables.schema "${tables.schema}" names; nothing was read or changed`,
-	);
+/**
+ * Internal (not a package export): the refusal when an operation's, a cleanup's or a revocation's
+ * own connection resolves Better Auth's `user` and `member` to other relations than
+ * `betterAuthTables.schema` names. `removeMemberAccess()` stops at the first one.
+ */
+export class BetterAuthRelationMismatchError extends Error {
+	constructor(tables: ResolvedBetterAuthTables) {
+		super(
+			`Better Auth's "${tables.user}" and "${tables.member}" tables, resolved through this connection's search_path, are not the ones betterAuthTables.schema "${tables.schema}" names; nothing was read or changed`,
+		);
+		this.name = "BetterAuthRelationMismatchError";
+	}
 }
 
 /** Thrown inside an operation's transaction when the actor is not a member: answered REFUSED. */
@@ -2275,7 +2314,7 @@ function delegatedParts(
 	const memberTable = quotedTable(tables, tables.member);
 	const assertSameRelations: BuiltDelegated["assertSameRelations"] = async (tx) => {
 		if (tables.schema !== undefined && !(await betterAuthRelationsMatch(tx, tables)))
-			throw relationsMismatchError(tables);
+			throw new BetterAuthRelationMismatchError(tables);
 	};
 	const involved = `tenant_id = $1 AND revoked_at IS NULL AND ((root_subject_type = 'user' AND root_subject_id = $2) OR (issuer_type = 'user' AND issuer_id = $2) OR (delegate_type = 'user' AND delegate_id = $2))`;
 	const cleanup: BuiltDelegated["cleanup"] = (tenantId, userId) =>
