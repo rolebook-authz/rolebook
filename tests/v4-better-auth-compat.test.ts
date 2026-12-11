@@ -1232,6 +1232,20 @@ describe("compatibility runs", () => {
 		expect(sharedPeerProblems(fixture, peers)).toEqual([
 			expect.stringMatching(/broken\/package\.json in the isolated install could not be inspected/),
 		]);
+		// A package root linked straight to a directory outside any node_modules is read there.
+		const direct = tempDir("rolebook-ba-direct-");
+		write(
+			join(direct, ".cache", "adapter", "package", "package.json"),
+			JSON.stringify({ name: "adapter", peerDependencies: { "drizzle-orm": "^1.0.0" } }),
+		);
+		mkdirSync(join(direct, "node_modules", "@better-auth"), { recursive: true });
+		symlinkSync(
+			join(direct, ".cache", "adapter", "package"),
+			join(direct, "node_modules", "@better-auth", "drizzle-adapter"),
+		);
+		expect(sharedPeerProblems(direct, peers)).toEqual([
+			expect.stringMatching(/@better-auth\/drizzle-adapter at .* declares drizzle-orm "\^1\.0\.0"/),
+		]);
 		// A store inside the install but outside node_modules is still read.
 		const cached = tempDir("rolebook-ba-cached-");
 		const entry = join(cached, ".cache", "links", "adapter@2");

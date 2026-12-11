@@ -945,7 +945,8 @@ export function linkSharedPeers(installDir: string, peers: readonly SharedPeer[]
  * comparators must all hold; a link whose real path leaves the install (Bun's global virtual store
  * outside it, for one), where modules resolve imports from that path and would not find the linked
  * peer; and anything the walk could not inspect. A link that stays inside the install is not
- * followed: its target is walked in place.
+ * followed, its target being walked in place, but the manifest of a package root reached through
+ * one is read at its real path, once.
  */
 export function sharedPeerProblems(installDir: string, peers: readonly SharedPeer[]): string[] {
 	const { satisfies } = createRequire(import.meta.url)("semver") as typeof import("semver");
@@ -964,7 +965,10 @@ export function sharedPeerProblems(installDir: string, peers: readonly SharedPee
 	const missing = (error: unknown): boolean =>
 		typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
 	/** The manifest of the package root `directory`, named `name` by its place in `node_modules`. */
+	const inspected = new Set<string>();
 	const inspectRoot = (directory: string, name: string): void => {
+		if (inspected.has(directory)) return;
+		inspected.add(directory);
 		const path = join(directory, "package.json");
 		let manifest: unknown;
 		try {
@@ -1014,6 +1018,10 @@ export function sharedPeerProblems(installDir: string, peers: readonly SharedPee
 					problems.push(
 						`${path} links out of the isolated install to ${real}; modules there resolve imports from that path and would not find the shared peer`,
 					);
+				// A package root linked to a directory the walk reaches by another path, or by none
+				// that makes it a root: its manifest is read where it really is.
+				else if (roots && !entry.name.startsWith("@") && !entry.name.startsWith("."))
+					inspectRoot(real, name);
 			} else if (entry.isDirectory()) {
 				if (roots && !entry.name.startsWith("@") && !entry.name.startsWith("."))
 					inspectRoot(path, name);
