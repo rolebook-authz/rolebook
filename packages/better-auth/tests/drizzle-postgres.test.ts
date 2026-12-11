@@ -443,6 +443,21 @@ describe("Drizzle binding and kit: refusals before any I/O", () => {
 		expect((await invalid({ ...pgSchema, member: new Proxy(pgSchema.member, {}) })).code).toBe(
 			"IDENTITY_SCHEMA_MISMATCH",
 		);
+		// A revoked Proxy, whose every trap throws a TypeError: refused before any introspection,
+		// under the member key and under a key Better Auth does not address alike.
+		const revoked = () => {
+			const { proxy, revoke } = Proxy.revocable(pgSchema.member, {});
+			revoke();
+			return proxy;
+		};
+		const revokedMember = await invalid({ ...pgSchema, member: revoked() });
+		expect(revokedMember.code).toBe("IDENTITY_SCHEMA_MISMATCH");
+		expect(revokedMember.message).toContain("schema.member");
+		const revokedOther = await invalid({ ...pgSchema, memberShadow: revoked() });
+		expect(revokedOther.code).toBe("IDENTITY_SCHEMA_MISMATCH");
+		expect(revokedOther.message).toContain(
+			"schema.memberShadow is a Proxy that cannot be inspected",
+		);
 		// A view or a subquery is not a table.
 		const view = pgView("member_view").as((qb) => qb.select().from(pgSchema.member));
 		expect((await invalid({ ...pgSchema, member: view })).code).toBe("IDENTITY_SCHEMA_MISMATCH");

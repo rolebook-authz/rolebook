@@ -282,6 +282,23 @@ function baseTableProblem(table: object): string | undefined {
 	return undefined;
 }
 
+/**
+ * Run `inspect` over a schema entry; when the entry is a Proxy (an `alias()`, any other wrapper, or
+ * a revoked Proxy whose every trap throws), an error from its traps is `IDENTITY_SCHEMA_MISMATCH`
+ * instead of a raw `TypeError`. A Rolebook configuration error passes through unchanged.
+ */
+function inspectEntry<T>(key: string, value: unknown, inspect: () => T): T {
+	if (!types.isProxy(value)) return inspect();
+	try {
+		return inspect();
+	} catch (error) {
+		if (error instanceof RolebookConfigurationError) throw error;
+		return mismatch(
+			`schema.${key} is a Proxy that cannot be inspected (${error instanceof Error ? error.message : String(error)}); give the base pgTable() itself`,
+		);
+	}
+}
+
 /** Refuse a user or member table that is not a plain base `pgTable()` (`baseTableProblem`). */
 function assertBaseTable(table: object, key: string): void {
 	const problem = baseTableProblem(table);
@@ -300,9 +317,12 @@ function assertBaseTable(table: object, key: string): void {
 function nonBaseTablesOf(schema: Readonly<Record<string, unknown>>): ReadonlyMap<string, string> {
 	const problems = new Map<string, string>();
 	for (const [key, value] of Object.entries(schema)) {
-		const problem = is(value, PgTable)
-			? baseTableProblem(value)
-			: "is not a Drizzle PostgreSQL base table (a view, subquery or other value)";
+		// Every Proxy is a problem; it is named without running any of its traps.
+		const problem = types.isProxy(value)
+			? "is an aliased or wrapped Drizzle table"
+			: is(value, PgTable)
+				? baseTableProblem(value)
+				: "is not a Drizzle PostgreSQL base table (a view, subquery or other value)";
 		if (problem !== undefined) problems.set(key, problem);
 	}
 	return problems;
@@ -329,6 +349,10 @@ function mapModel<F extends string>(
 	const table = Object.hasOwn(schema, key) ? schema[key] : undefined;
 	if (table === undefined)
 		mismatch(`the Drizzle schema has no table under "${key}" (Better Auth's ${model} model)`);
+	if (types.isProxy(table))
+		mismatch(
+			`schema.${key} is an aliased or wrapped Drizzle table; Better Auth's adapter would read the underlying table while Rolebook checked the alias's name. Give the base pgTable() itself`,
+		);
 	if (is(table, Table) && !is(table, PgTable))
 		refuse("ADAPTER_UNSUPPORTED", `schema.${key} is not a Drizzle PostgreSQL table`);
 	if (!is(table, PgTable)) mismatch(`schema.${key} is not a Drizzle PostgreSQL table`);
@@ -388,30 +412,36 @@ function relationsOf(schema: Readonly<Record<string, unknown>>): readonly Drizzl
 				),
 			);
 	};
-	for (const value of Object.values(schema)) {
-		if (is(value, Table) && !is(value, PgTable))
-			refuse("ADAPTER_UNSUPPORTED", "the Drizzle schema holds a SQLite or MySQL table");
-		if (is(value, PgTable)) {
-			const config = getTableConfig(value);
-			add(config.schema, config.name);
-			for (const index of config.indexes) add(config.schema, index.config.name);
-			for (const key of config.primaryKeys) add(config.schema, key.getName());
-			for (const unique of config.uniqueConstraints) add(config.schema, unique.getName());
-			for (const column of config.columns)
-				if (column.isUnique) add(config.schema, column.uniqueName);
-		} else if (is(value, PgMaterializedView)) {
-			const config = getMaterializedViewConfig(value);
-			add(config.schema, config.name);
-		} else if (is(value, PgView)) {
-			const config = getViewConfig(value);
-			add(config.schema, config.name);
-		} else if (isPgSequence(value)) {
-			add(value.schema, value.seqName);
-		} else if (isPgEnum(value)) {
-			add(value.schema, value.enumName, "type");
-		}
-	}
+	for (const [key, value] of Object.entries(schema))
+		inspectEntry(key, value, () => addRelationsOf(value, add));
 	return Object.freeze(relations);
+}
+
+/** Add the relation names one schema entry declares (`relationsOf`). */
+function addRelationsOf(
+	value: unknown,
+	add: (schemaName: string | undefined, name: string | undefined, kind?: "type") => void,
+): void {
+	if (is(value, Table) && !is(value, PgTable))
+		refuse("ADAPTER_UNSUPPORTED", "the Drizzle schema holds a SQLite or MySQL table");
+	if (is(value, PgTable)) {
+		const config = getTableConfig(value);
+		add(config.schema, config.name);
+		for (const index of config.indexes) add(config.schema, index.config.name);
+		for (const key of config.primaryKeys) add(config.schema, key.getName());
+		for (const unique of config.uniqueConstraints) add(config.schema, unique.getName());
+		for (const column of config.columns) if (column.isUnique) add(config.schema, column.uniqueName);
+	} else if (is(value, PgMaterializedView)) {
+		const config = getMaterializedViewConfig(value);
+		add(config.schema, config.name);
+	} else if (is(value, PgView)) {
+		const config = getViewConfig(value);
+		add(config.schema, config.name);
+	} else if (isPgSequence(value)) {
+		add(value.schema, value.seqName);
+	} else if (isPgEnum(value)) {
+		add(value.schema, value.enumName, "type");
+	}
 }
 
 /**

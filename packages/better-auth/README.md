@@ -336,7 +336,8 @@ MySQL Drizzle database, a `withReplicas()` handle, a transaction handle, any dri
 every transaction on that connection, so a concurrent request's write could be rolled back with it)
 and a Drizzle query cache are `ADAPTER_UNSUPPORTED`; a user or member entry that is an `alias()` or
 other wrapper of a table rather than the base `pgTable()` (Better Auth would read the underlying
-table while Rolebook checked the alias's name), a `customType` with `toDriver` or `fromDriver`
+table while Rolebook checked the alias's name), a Proxy in the schema whose traps throw (such as a
+revoked one, under any key), a `customType` with `toDriver` or `fromDriver`
 on a column Rolebook reads, and a schema given to `drizzle()` that holds another user or member
 table under Better Auth's keys (read by `experimental.joins` through `db.query`), are
 `IDENTITY_SCHEMA_MISMATCH`. Better Auth's native joins (`advanced.database.joins`) are refused at init
