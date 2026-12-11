@@ -265,6 +265,52 @@ export const MEMBER_REMOVAL_PATHS: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * An endpoint path as Better Auth's router files it: better-call's `createRouter` adds every
+ * endpoint with rou3's `addRoute(router, method, endpoint.path, endpoint)`, which prefixes a missing
+ * leading `/` and drops trailing empty segments, so `organization/leave`, `/organization/leave/`
+ * and `/organization/leave` are one route (rou3 0.9.2, `addRoute` and `splitRoute`). The request
+ * side is the same: `findRoute` drops one trailing `/` before it looks the path up, and better-call
+ * refuses a request path with `//`. Matching is case-sensitive and decodes nothing. `undefined` for
+ * a value that is not a string.
+ */
+export function routedPath(path: unknown): string | undefined {
+	if (typeof path !== "string") return undefined;
+	const segments = (path.startsWith("/") ? path : `/${path}`).split("/").slice(1);
+	while (segments.length > 0 && segments[segments.length - 1] === "") segments.pop();
+	return `/${segments.join("/")}`;
+}
+
+/** Characters that make a rou3 path segment dynamic (a param, wildcard, group or modifier) or escaped. */
+const DYNAMIC_SEGMENT = /[:*(){}\\?+]/;
+
+/**
+ * Whether Better Auth's router could match `path` (a member-removal path, two static segments) to an
+ * endpoint declaring `pattern`, whatever `advanced.skipTrailingSlashes` says. Decided as rou3 files
+ * the pattern (routedPath): a static pattern matches only when every segment is equal; a pattern
+ * with a dynamic segment (`:id`, `*`, `**`, a group `{...}`, a regular expression `(...)`, a modifier
+ * or an escape) matches when its static segments before the first dynamic one are a prefix of
+ * `path`'s, since from there a param or wildcard could cover the rest. rou3 0.9.2's `findRoute`
+ * prefers a static route over a dynamic one, but that order is an implementation detail of one
+ * release, so a dynamic pattern that could reach the path is treated as a competitor (fail closed).
+ * A trailing-slash variant is the same route: without `skipTrailingSlashes` it is the one a request
+ * with the trailing slash reaches, and with it, a request without the slash too (better-call 1.4.6
+ * `createRouter`, `processRequest`). Any other non-empty value that is not a string is an endpoint
+ * the router cannot file as it stands: counted as matching. An absent or empty path is never routed.
+ */
+function routeMayMatch(pattern: unknown, path: string): boolean {
+	if (pattern === undefined || pattern === null || pattern === "") return false;
+	const routed = routedPath(pattern);
+	if (routed === undefined) return true;
+	const segments = routed.split("/").slice(1);
+	const target = path.split("/").slice(1);
+	for (const [index, segment] of segments.entries()) {
+		if (DYNAMIC_SEGMENT.test(segment)) return true;
+		if (segment !== target[index]) return false;
+	}
+	return segments.length === target.length;
+}
+
+/**
  * Better Auth's own endpoint keys that `getEndpoints()` (better-auth/api) spreads after the plugin
  * endpoints, so a plugin endpoint under one of these keys is replaced and never runs.
  */
@@ -362,10 +408,12 @@ export interface MemberRemovalEndpoints {
  *   that path (renamed or removed upstream);
  * - `replaced`: the organization plugin has one, under some key, but the merged map holds another
  *   value under that key (a later plugin replaced it, or the key is `ok` or `error`);
- * - `ambiguous`: another surviving value in the merged map declares the same path and either Better
- *   Auth's router could route a POST to it (see `mayServePost`: a second POST there competes with the
- *   genuine handler for the route) or it has one of the genuine handler's operation ids, so the hook
- *   could not tell its dispatches apart.
+ * - `ambiguous`: another surviving value in the merged map declares a path Better Auth's router could
+ *   match to that path (the same path, a trailing-slash or leading-slash variant, or a param or
+ *   wildcard pattern that could cover it: see `routeMayMatch`), and either the router could route a
+ *   POST to it (see `mayServePost`: a second POST there competes with the genuine handler for the
+ *   route, and rou3 serves the first one registered) or it has one of the genuine handler's
+ *   operation ids, so the hook could not tell its dispatches apart.
  *
  * An endpoint at the same path that serves only other methods (a `GET`, say) under its own operation
  * id is accepted: Better Auth dispatches it with its own `operationId`, which the hook does not act
@@ -420,11 +468,13 @@ export function memberRemovalEndpoints(
 		const ids = new Set<unknown>();
 		for (const [key, endpoint] of effective)
 			if (endpoint === genuine) ids.add(operationIdOf(endpoint, key));
-		// Any other surviving value that declares the path must serve no POST and have its own id.
+		// Any other surviving value whose path Better Auth's router could match to this one (a
+		// trailing-slash variant, a param or wildcard covering it: routeMayMatch) must serve no POST
+		// and have its own id.
 		const competing = [...effective].some(
 			([key, endpoint]) =>
 				endpoint !== genuine &&
-				pathOf(endpoint) === path &&
+				routeMayMatch(pathOf(endpoint), path) &&
 				(mayServePost(endpoint) || ids.has(operationIdOf(endpoint, key))),
 		);
 		if (kept.size !== 1 || competing) {

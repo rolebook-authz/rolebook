@@ -16,7 +16,11 @@ import {
 	removeMemberAccess,
 	rolebook,
 } from "../src/index.js";
-import { memberRemovalEndpoints, memberRemovalHandlerProblems } from "../src/member-removal.js";
+import {
+	type MemberRemovalHandlerProblem,
+	memberRemovalEndpoints,
+	memberRemovalHandlerProblems,
+} from "../src/member-removal.js";
 import {
 	Agent,
 	BASE,
@@ -453,6 +457,144 @@ describe("construction and init refusals", () => {
 			expect({ name, code: error.code }).toEqual({ name, code: "BETTER_AUTH_INCOMPATIBLE" });
 			expect(error.message).toContain(`${LEAVE} (another endpoint declares the same path`);
 		}
+	});
+
+	test("a POST that Better Auth's router could match to a removal path is refused, whatever its spelling and skipTrailingSlashes: a trailing-slash variant, a param or a wildcard", async () => {
+		const { own, kit } = await ownKit();
+		const answer = async () => ({ ok: true });
+		// createAuthEndpoint refuses a path with "//"; a hand-made endpoint (a function with `path` and
+		// `options`, which is all Better Auth's router reads) can still declare one.
+		const before = (path: string, options: Record<string, unknown> = { method: "POST" }) => ({
+			id: "removal-path-competitor",
+			endpoints: {
+				competitor: (path.includes("//")
+					? Object.assign(async () => ({ ok: true }), { path, options })
+					: createAuthEndpoint(path, options as never, answer)) as unknown as ReturnType<
+					typeof createAuthEndpoint
+				>,
+			},
+		});
+		// The scenario first, without rolebook(kit): with skipTrailingSlashes, a plugin registered
+		// before organization() at /organization/leave/ answers POST /organization/leave, and the
+		// organization plugin's handler never runs (rou3 files both under one route and serves the
+		// first registered; better-call skips its trailing-slash check).
+		const plain = betterAuth({
+			baseURL: BASE,
+			secret: SECRET,
+			logger: { disabled: true },
+			database: own as never,
+			emailAndPassword: { enabled: true, requireEmailVerification: false },
+			trustedOrigins: [ORIGIN],
+			rateLimit: { enabled: false },
+			advanced: { skipTrailingSlashes: true },
+			plugins: [before(`${LEAVE}/`), organization()],
+		});
+		await (await plain.$context).runMigrations();
+		const routed = await plain.handler(
+			new Request(`${BASE}${LEAVE}`, {
+				method: "POST",
+				headers: { "content-type": "application/json", origin: ORIGIN },
+				body: JSON.stringify({ organizationId: "acme" }),
+			}),
+		);
+		expect({ status: routed.status, body: await routed.json() }).toEqual({
+			status: 200,
+			body: { ok: true },
+		});
+		// The guard refuses it, with and without skipTrailingSlashes, before or after organization().
+		for (const advanced of [
+			undefined,
+			{ skipTrailingSlashes: true },
+			{ skipTrailingSlashes: false },
+		])
+			for (const order of ["before", "after"] as const) {
+				const competitor = before(`${LEAVE}/`);
+				const plugins =
+					order === "before" ? [competitor, organization()] : [organization(), competitor];
+				expect(memberRemovalHandlerProblems(plugins)).toEqual([
+					{ path: LEAVE, reason: "ambiguous" },
+				]);
+				const error = (await rejection(
+					createAuth(kit, own, {
+						plugins: [...plugins, rolebook(kit)],
+						...(advanced === undefined ? {} : { advanced }),
+					}).$context,
+				)) as RolebookConfigurationError;
+				expect({ advanced, order, code: error.code }).toEqual({
+					advanced,
+					order,
+					code: "BETTER_AUTH_INCOMPATIBLE",
+				});
+				expect(error.message).toContain(`${LEAVE} (another endpoint declares`);
+			}
+		// Every pattern the router could match to a removal path is a competitor there: spellings rou3
+		// files as the same route, params, wildcards, groups and regular expressions covering it. A
+		// dynamic segment after a matching prefix counts as covering the rest (fail closed), so
+		// /:area/leave, /organization/lea* and a group or expression there compete with both.
+		const both: MemberRemovalHandlerProblem[] = [
+			{ path: REMOVE_MEMBER, reason: "ambiguous" },
+			{ path: LEAVE, reason: "ambiguous" },
+		];
+		const leaveOnly: MemberRemovalHandlerProblem[] = [{ path: LEAVE, reason: "ambiguous" }];
+		for (const [path, problems] of [
+			[`${LEAVE}/`, leaveOnly],
+			[`${LEAVE}//`, leaveOnly],
+			["organization/leave", leaveOnly],
+			["organization/leave/", leaveOnly],
+			["/organization/leave/:rest?", leaveOnly],
+			["/:area/leave", both],
+			["/organization/:action", both],
+			["/organization/:action?", both],
+			["/organization/*", both],
+			["/organization/**", both],
+			["/**", both],
+			["/organization/lea*", both],
+			["/organization/{leave}", both],
+			["/organization/(leave|join)", both],
+		] as const)
+			expect({
+				path,
+				problems: memberRemovalHandlerProblems([organization(), before(path)]),
+			}).toEqual({ path, problems });
+		// Patterns the router cannot match to either removal path: another static path (case-sensitive),
+		// a param under another prefix, an empty middle segment (better-call refuses a request with
+		// //), and a param or wildcard covering the path that serves only GET under its own id.
+		for (const [path, options] of [
+			["/organization/leaver", { method: "POST" }],
+			["/Organization/leave", { method: "POST" }],
+			["/organization//leave", { method: "POST" }],
+			["/callback/:id", { method: "POST" }],
+			["/organization/leave-team", { method: "POST" }],
+			["/organization/:action", { method: "GET" }],
+			["/**", { method: "GET" }],
+		] as const)
+			expect({
+				path,
+				problems: memberRemovalHandlerProblems([organization(), before(path, options)]),
+			}).toEqual({ path, problems: [] });
+	});
+
+	test("with skipTrailingSlashes the genuine leave handler reached as /organization/leave/ still runs the cleanup", async () => {
+		const w = await world({ advanced: { skipTrailingSlashes: true } });
+		await w.alice.sharing("sharing.execute", {
+			command: {
+				kind: "grantRole",
+				resource: PROJECT,
+				subject: { type: "user", id: w.bobUser.id },
+				role: "viewer",
+				idempotencyKey: "grant-before-trailing-leave",
+			},
+		});
+		expect(
+			(await w.bob.sharing("sharing.authorize", { resource: PROJECT, action: "read" })).body,
+		).toMatchObject({ allowed: true });
+		const left = await w.bob.json(`${LEAVE}/`, { body: { organizationId: w.acme.id } });
+		expect(left.status).toBe(200);
+		// The membership row is gone, through Sharing: the cleanup ran for the trailing-slash request.
+		const described = await w.alice.sharing("sharing.describeAccess", { resource: PROJECT });
+		expect(JSON.stringify(described.body)).not.toContain(w.bobUser.id);
+		const audit = await w.alice.sharing("sharing.auditHistory", { resource: PROJECT, limit: 10 });
+		expect(JSON.stringify(audit.body)).toContain("member.revoked");
 	});
 
 	test("the guard records the genuine handlers' operation ids: their keys, every key a handler survives under, or an explicit id", async () => {

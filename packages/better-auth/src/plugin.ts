@@ -27,6 +27,7 @@ import {
 import {
 	MEMBER_REMOVAL_PATHS,
 	memberRemovalEndpoints,
+	routedPath,
 	memberRemovalOrganizationProblem,
 	removeMemberAccess,
 	removedMember,
@@ -369,10 +370,16 @@ function memberRemovalHook(
 	operations: ReadonlyMap<string, ReadonlySet<unknown>>,
 ) {
 	return {
-		matcher: (context: { readonly path?: string; readonly operationId?: unknown }) =>
-			typeof context.path === "string" &&
-			MEMBER_REMOVAL_PATHS.has(context.path) &&
-			operations.get(context.path)?.has(context.operationId) === true,
+		matcher: (context: { readonly path?: string; readonly operationId?: unknown }) => {
+			// Better Auth gives the after-hooks the endpoint's declared path; read as its router files
+			// paths (routedPath), so a trailing-slash spelling of a removal path is the same path.
+			const path = routedPath(context.path);
+			return (
+				path !== undefined &&
+				MEMBER_REMOVAL_PATHS.has(path) &&
+				operations.get(path)?.has(context.operationId) === true
+			);
+		},
 		handler: createAuthMiddleware(async (ctx) => {
 			let request: Request;
 			try {

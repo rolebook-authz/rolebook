@@ -1060,14 +1060,26 @@ requires the very same function under that key. Otherwise it refuses startup wit
   route (and with the genuine handler moved away removals would run without it). An endpoint whose
   `method` names `POST` in any case, `*`, or nothing the router can read (no method, an empty list)
   counts as one that could serve `POST`. So does any endpoint whose operation id is one of the
-  genuine handler's (see below).
+  genuine handler's (see below). "The same path" is compared the way Better Auth's router matches
+  paths, not as text: its router files a path without its trailing slashes and with a leading
+  slash added, so `/organization/leave/` and `organization/leave` are the same route as
+  `/organization/leave`, and it serves the first endpoint registered there. With
+  `advanced.skipTrailingSlashes: true` a plugin registered before `organization()` that serves
+  `POST /organization/leave/` therefore answers `POST /organization/leave` instead of the genuine
+  handler; without it, it answers the request with the trailing slash. Either way it is refused,
+  whatever `skipTrailingSlashes` says. A path with a dynamic part (a param such as `:action`, a
+  wildcard `*` or `**`, a group, a regular expression or a modifier) whose static segments before
+  it lead to a removal path, such as `/organization/:action`, `/organization/*` or `/**`, counts as
+  the same path too. Matching is case-sensitive, so `/Organization/leave` is another path.
 
 The cleanup hook acts only on the genuine handler's own calls. Better Auth (1.7.14 to
 1.8.0-beta.13) dispatches every endpoint, over HTTP and through `auth.api` alike, with an
 `operationId` it sets itself: the endpoint's `options.operationId`, else its OpenAPI
 `operationId`, else its key in the merged endpoint map (`removeMember` and `leaveOrganization` for
 the organization plugin). `init` records the genuine handler's operation id (one per key it survives
-under), and the hook runs only for a call at the path that carries it. An endpoint at the same path
+under), and the hook runs only for a call at the path that carries it (Better Auth gives the hook
+the endpoint's declared path, read the way its router files it, so the genuine handler reached as
+`/organization/leave/` with `skipTrailingSlashes` runs the cleanup). An endpoint at the same path
 that serves only other methods under its own operation id, such as a `GET /organization/leave` of
 your own, is therefore accepted at startup, and its calls start no cleanup and report nothing.
 One `rolebook(kit)` plugin object registered in two `betterAuth()` instances whose genuine handlers
