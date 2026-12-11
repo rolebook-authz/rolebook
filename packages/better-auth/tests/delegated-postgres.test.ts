@@ -25,6 +25,7 @@ import pg from "pg";
 import { sharingClientFor } from "../src/client/transport.js";
 import {
 	BetterAuthRelationMismatchError,
+	kitDelegationCleanup,
 	runWithMemberRemovalAbsenceGuard,
 } from "../src/factory.js";
 import {
@@ -2419,6 +2420,56 @@ describe("delegated construction refusals (no database)", () => {
 		expect(invoked).toBe(3);
 		await createBetterAuthSharing(fieldsGetter(false) as never);
 		expect(invoked).toBe(4);
+	});
+
+	test("whether delegated is given is decided once, by the first read: a getter that adds it later builds a plain kit, and one that removes it cannot weaken the strict path", async () => {
+		const pool = unconnectedPool();
+		// Absent at entry; the `storage` getter (which runs, as in 1.1.0) adds it.
+		const adding = () => {
+			let invoked = 0;
+			const { storage, ...rest } = delegatedKitOptions(pool, undefined);
+			const options: Record<string, unknown> = Object.defineProperty(rest, "storage", {
+				get() {
+					invoked += 1;
+					options.delegated = delegatedOptions();
+					return storage;
+				},
+				enumerable: true,
+			});
+			return { options, invoked: () => invoked };
+		};
+		for (const factory of [createBetterAuthSharing, createPostgresBetterAuthSharing]) {
+			const given = adding();
+			const kit = await factory(given.options as never);
+			expect(given.invoked()).toBe(1);
+			expect(given.options.delegated).toBeDefined();
+			// A plain 1.1.0 kit: no kit.delegated (so rolebook(kit) routes no sharing.delegated.*), no
+			// delegation tables or models, no grant cleanup.
+			expect(kit.delegated).toBeUndefined();
+			expect(kitDelegationCleanup(kit)).toBeUndefined();
+			expect(kit.migrations.steps.some((step) => /delegat|protected/.test(step.name))).toBe(false);
+			expect(
+				Object.values(kit.schema).some((model) => /delegat|protected/.test(model.modelName)),
+			).toBe(false);
+		}
+		// Given at entry; removed right after that first read (a Proxy whose target loses it), so a
+		// second read would find no `delegated`: the kit is still the delegated one.
+		const target: Record<string, unknown> = delegatedKitOptions(
+			pool,
+			delegatedOptions({ operations: ["check", "listGrants"] }),
+		);
+		let reads = 0;
+		const removing = new Proxy(target, {
+			getOwnPropertyDescriptor(object, key) {
+				const descriptor = Reflect.getOwnPropertyDescriptor(object, key);
+				if (key === "delegated" && reads++ === 0) delete object.delegated;
+				return descriptor;
+			},
+		});
+		const strict = await createBetterAuthSharing(removing as never);
+		expect(Object.hasOwn(target, "delegated")).toBe(false);
+		expect(strict.delegated?.operations).toEqual(["check", "listGrants"]);
+		expect(kitDelegationCleanup(strict)).toBeDefined();
 	});
 
 	test("an own __proto__ key in a descriptor or a nested record never gives the snapshot a caller's prototype", async () => {

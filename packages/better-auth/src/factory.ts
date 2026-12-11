@@ -747,13 +747,11 @@ interface DelegatedInput {
 const MAX_DELEGATED_OPERATIONS = 64;
 
 /**
- * Capture `options.delegated` and its fields once, synchronously, before anything is awaited. A
- * getter or an inherited property is refused (`INVALID_OPTIONS`) without being invoked; a hole in
- * `operations` is refused too. `undefined` when the option is absent.
+ * Capture the `delegated` option (the value of the factory's one read of it, captureStorage) and
+ * its fields once, synchronously, before anything is awaited. A getter or an inherited property is
+ * refused (`INVALID_OPTIONS`) without being invoked; a hole in `operations` is refused too.
  */
-function captureDelegatedInput(options: object): DelegatedInput | undefined {
-	const option = ownData(options, "delegated", "options");
-	if (option === undefined) return undefined;
+function captureDelegatedInput(option: unknown): DelegatedInput {
 	const given = captureOwnData(option, "delegated");
 	const keys = Object.keys(given);
 	const read = (key: string) => field(given, key);
@@ -1050,32 +1048,47 @@ export async function createBetterAuthSharing<const TResources extends BetterAut
 /**
  * `options.storage` and its `dialect`, each read once by the first factory that looks at them (a
  * dialect entry such as `createPostgresBetterAuthSharing()` included): the storage and dialect it
- * checked are the ones the kit is built from, whatever a getter would answer on a later read.
+ * checked are the ones the kit is built from, whatever a getter would answer on a later read. It
+ * also carries the factory's one answer to whether `delegated` is given (`delegated`): every later
+ * step follows it and never reads `delegated` from the caller's object again.
  */
-export interface CapturedStorage {
-	readonly storage: unknown;
-	readonly dialect: unknown;
-	/**
-	 * A kit with `delegated`: the options themselves, captured under the one capture rule
-	 * (captureOwnData) before any other read, with `storage` replaced by its own capture. Every later
-	 * read of an option is a read of this copy. Absent without `delegated`.
-	 */
-	readonly options?: Readonly<Record<string, unknown>>;
-}
+export type CapturedStorage =
+	| {
+			/** Without `delegated`: the kit is built with delegated operations off. */
+			readonly delegated: false;
+			readonly storage: unknown;
+			readonly dialect: unknown;
+	  }
+	| {
+			/** With `delegated`: the strict path. */
+			readonly delegated: true;
+			readonly storage: unknown;
+			readonly dialect: unknown;
+			/**
+			 * The options themselves, captured under the one capture rule (captureOwnData) before any
+			 * other read, with `storage` replaced by its own capture and `delegated` by the value of the
+			 * first read. Every later read of an option is a read of this copy.
+			 */
+			readonly options: Readonly<Record<string, unknown>>;
+	  };
 
 /**
  * Internal (not a package export): read `options.storage` and `storage.dialect` once.
  *
  * Whether `delegated` is given is answered first, from its own property descriptor, so a getter is
- * refused without being invoked (ownData). With `delegated`, the options object and `storage` are
- * each captured under the one capture rule (captureOwnData) before anything else is read: an
- * accessor anywhere on them is refused unread, and the kit is built from the copies only. Without
- * `delegated`, `storage` and `dialect` are read as `@rolebook/better-auth` 1.1.0 read them, with one
- * ordinary property read each (a getter runs once, and its value is used).
+ * refused without being invoked (ownData), and that one read decides the path for the whole factory.
+ * With `delegated`, the options object and `storage` are each captured under the one capture rule
+ * (captureOwnData) before anything else is read: an accessor anywhere on them is refused unread,
+ * and the kit is built from the copies only (a Proxy that hides `delegated` on the second read
+ * changes nothing: the copy holds the first read's value). Without `delegated`, `storage` and
+ * `dialect` are read as `@rolebook/better-auth` 1.1.0 read them, with one ordinary property read
+ * each (a getter runs once, and its value is used); a getter that adds `delegated` then is never
+ * seen, and the kit is built without delegated operations.
  */
 export function captureStorage(options: unknown): CapturedStorage {
 	if (typeof options !== "object" || options === null) invalid("options are required");
-	if (ownData(options, "delegated", "options") !== undefined) {
+	const delegated = ownData(options, "delegated", "options");
+	if (delegated !== undefined) {
 		const own = captureOwnData(options, "options");
 		const given = field(own, "storage");
 		if (given === undefined) invalid("storage is required");
@@ -1083,7 +1096,9 @@ export function captureStorage(options: unknown): CapturedStorage {
 		const copy: Record<string, unknown> = Object.create(null);
 		for (const key of Object.keys(own)) copy[key] = own[key];
 		copy.storage = storage;
+		copy.delegated = delegated;
 		return Object.freeze({
+			delegated: true,
 			storage,
 			dialect: field(storage, "dialect"),
 			options: Object.freeze(copy),
@@ -1094,7 +1109,7 @@ export function captureStorage(options: unknown): CapturedStorage {
 		typeof storage === "object" && storage !== null
 			? (storage as { readonly dialect?: unknown }).dialect
 			: undefined;
-	return Object.freeze({ storage, dialect });
+	return Object.freeze({ delegated: false, storage, dialect });
 }
 
 /**
@@ -1150,18 +1165,23 @@ export interface OrmArm {
 export async function buildBetterAuthSharing<const TResources extends BetterAuthSharingResources>(
 	options: CreateBetterAuthSharingOptions<TResources>,
 	ormArm: OrmArm | undefined,
-	capturedStorage?: CapturedStorage,
+	capturedStorage: CapturedStorage,
 ): Promise<BetterAuthSharingKit<TResources>> {
 	if (typeof options !== "object" || options === null) invalid("options are required");
-	// `options.storage` and its dialect, read once (by the dialect entry, when one was called). With
-	// `delegated`, the options themselves are captured first (captureStorage) and every option below
-	// is read from that copy, never from the caller's object.
-	const capturedOptions = capturedStorage ?? captureStorage(options);
-	const { storage: storageOption, dialect } = capturedOptions;
-	const source = (capturedOptions.options ??
-		options) as unknown as CreateBetterAuthSharingOptions<TResources>;
-	// `delegated` and its fields, read once and before anything is awaited (captureDelegatedInput).
-	const delegatedInput = captureDelegatedInput(source);
+	// `options.storage` and its dialect, read once by the entry point (captureStorage, or the ORM
+	// factory), with its one answer to whether `delegated` is given. With `delegated`, every option
+	// below is read from the captured copy, never from the caller's object; without it, `delegated`
+	// is never read again, so the kit is built with delegated operations off whatever the caller's
+	// object holds by now.
+	const { storage: storageOption, dialect } = capturedStorage;
+	const source = (capturedStorage.delegated
+		? capturedStorage.options
+		: options) as unknown as CreateBetterAuthSharingOptions<TResources>;
+	// `delegated` and its fields, read once from the copy and before anything is awaited
+	// (captureDelegatedInput).
+	const delegatedInput = capturedStorage.delegated
+		? captureDelegatedInput(field(capturedStorage.options, "delegated"))
+		: undefined;
 	// Every option the kit is built from is read once, here, before anything is awaited: what is
 	// validated is what every adapter, fence, migration and cleanup then uses. With `delegated`, the
 	// descriptor map is captured too (captureOwnData), so its keys and entries are read once.

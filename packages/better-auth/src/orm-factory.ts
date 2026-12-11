@@ -84,19 +84,23 @@ export async function createOrmBetterAuthSharing<
 	const pgExecutor = (await import("@rolebook/sharing-postgres")).createPgExecutor(
 		pool as never,
 	) as unknown as PostgresSqlExecutor;
+	const frozenStorage = Object.freeze({
+		dialect: "postgres",
+		pool,
+		executor: pgExecutor,
+		...(policyStore === undefined
+			? {}
+			: { policyStore: policyStore as NonNullable<PostgresStorage["policyStore"]> }),
+	});
+	// The decision above is the factory's only one: the kit is built without delegated operations,
+	// whatever the spread copy or the caller's object holds by now.
 	const kit = await buildBetterAuthSharing(
 		{
 			...(given as unknown as CreateBetterAuthSharingOptions<TResources>),
-			storage: Object.freeze({
-				dialect: "postgres",
-				pool,
-				executor: pgExecutor,
-				...(policyStore === undefined
-					? {}
-					: { policyStore: policyStore as NonNullable<PostgresStorage["policyStore"]> }),
-			}),
+			storage: frozenStorage,
 		},
 		{ internals, pool, policyStore },
+		{ delegated: false, storage: frozenStorage, dialect: "postgres" },
 	);
 	return kit as unknown as PostgresBetterAuthSharingKit<TResources>;
 }
