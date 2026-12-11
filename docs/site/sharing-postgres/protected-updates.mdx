@@ -109,6 +109,9 @@ The projection is application-owned, with a primary key on `(tenant_id, subject_
 | `attributes` | `jsonb NOT NULL` | Complete policy-visible subject attributes. |
 | `expires_at` | nullable `timestamptz` | Earliest validity boundary of all represented facts. |
 
+The [account lifecycle helpers](/docs/sharing-postgres#keep-accounts-in-sync) cover sign-up,
+eligibility, tenant roles and removal in your application transaction.
+
 Every relevant writer must update this row and advance its revision, including empty/nonempty group
 and assignment transitions. Facts in additional unfenced tables are outside this contract. The
 adapter makes no claim about freshness relative to an external identity provider. The scope may be

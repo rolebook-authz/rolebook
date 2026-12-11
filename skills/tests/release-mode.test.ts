@@ -202,6 +202,7 @@ test("PostgreSQL local accounts ship without an organization provider", async ()
 		result.files.find((file) => file.path.endsWith("/identity.md"))?.segments ?? [],
 	);
 	expect(identity).toContain("createPostgresLocalIdentityAdapter");
+	expect(identity).toContain("createPostgresLocalIdentityLifecycle");
 	expect(identity).toContain("local.adapterOptions");
 	expect(identity).not.toContain("## Better Auth");
 });
@@ -284,6 +285,7 @@ test("everything except sharing-postgres keeps the SQLite teams stop and launch 
 		result.files.find((file) => file.path.endsWith("/identity.md"))?.segments ?? [],
 	);
 	expect(identity).not.toContain("createPostgresLocalIdentityAdapter");
+	expect(identity).not.toContain("createPostgresLocalIdentityLifecycle");
 	expect(rows(sharing).some((row) => row.packageName === "@rolebook/teams")).toBe(true);
 	const checklist = joinSegments(
 		result.files.find((file) => file.path.endsWith("/checklist.md"))?.segments ?? [],

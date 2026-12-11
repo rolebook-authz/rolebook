@@ -1060,6 +1060,12 @@ and increments revision. `expires_at` must be `timestamptz` and is the earliest
 validity boundary of every represented fact. Facts held in additional unfenced tables do not meet this contract.
 This adapter makes no claim about freshness relative to an external identity provider.
 
+Use [`createPostgresLocalIdentityLifecycle`](https://rolebook.dev/docs/sharing-postgres#keep-accounts-in-sync)
+to provision an account, change eligibility, grant or revoke a tenant role, or remove the identity row.
+Pass the same transaction that writes the profile. Repeating sign-up preserves bans and grants.
+Role changes preserve eligibility. Account removal leaves resource ownership and sharing history to
+the application.
+
 The scope identifier may represent an application authorization namespace; it need
 not be a SaaS organization. Identities and policy models remain application-defined.
 Protected writes use database time regardless of an ordinary Sharing test clock.

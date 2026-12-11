@@ -13,6 +13,7 @@ approval store has its own entry,
 | Task | Section |
 | --- | --- |
 | Wire a full stack or single adapter | [Sharing stacks](#sharing-stacks) · [Adapter](#adapter) · [Migrations](#migrations) |
+| Maintain local accounts | [Account lifecycle](#createpostgreslocalidentitylifecycle) · [Local identity](#createpostgreslocalidentityadapter) |
 | Commit SQL with a membership change | [Membership transactions](#membership-transactions) · [postgres.js](#rolebooksharing-postgrespostgres-js) |
 | Fence writes and run protected updates | [Fences](#fences) · [Protected application updates](#protected-application-updates) |
 | Query your own tables with authorized paging | [Named authorized queries](#named-authorized-queries) |
@@ -1918,6 +1919,42 @@ authorization fact revalidation. Use the returned `projection` for membership tr
 
 Only an eligible principal in that tenant with the invited subject's exact type and ID can match.
 Group principals and email recipients never match. The application authenticates actors and maintains the rows.
+
+### `createPostgresLocalIdentityLifecycle`
+
+```ts api="@rolebook/sharing-postgres"
+function createPostgresLocalIdentityLifecycle(options: {
+    readonly table: QualifiedIdentifier;
+    readonly tenantId: string;
+}): Readonly<{
+    provisionInTransaction(tx: SerializablePostgresTransaction, subject: ResourceRef): Promise<boolean>;
+    setEligibilityInTransaction(tx: SerializablePostgresTransaction, subject: ResourceRef, eligible: boolean): Promise<boolean>;
+    setTenantRoleInTransaction(tx: SerializablePostgresTransaction, subject: ResourceRef, role: string, granted: boolean): Promise<boolean>;
+    removeInTransaction(tx: SerializablePostgresTransaction, subject: ResourceRef): Promise<boolean>;
+}>;
+```
+
+[Maintain local accounts](/docs/sharing-postgres#keep-accounts-in-sync) in the same `SERIALIZABLE`
+transaction as the application write. Supply the authoritative projection table and one server-configured
+tenant ID. Pass a subject reference with exactly `type` and `id`. Each method returns `true` for a change
+and `false` when the requested state already holds.
+
+- `provisionInTransaction` inserts an eligible identity at revision 1 with empty assignments, groups
+  and attributes, and no expiry. An existing row keeps its eligibility and authority.
+- `setEligibilityInTransaction` changes the eligibility flag. It preserves role assignments and expiry.
+- `setTenantRoleInTransaction` grants or revokes the subject's named role on
+  `{ type: "tenant", id: tenantId }` with `appliesTo: "descendants"`. Revocation removes every matching
+  grant. Other assignments keep their order. The application supplies a role defined by its policy.
+- `removeInTransaction` deletes the identity row. Repeating removal returns `false`. A missing row
+  invalidates prior identity evidence. Resource ownership, sharing records and audit history are unchanged.
+
+Both setters require an existing row and increment its revision once per change. A missing row or invalid
+projection shape raises `PostgresSharingRowError`. A change at the maximum bigint revision raises
+`RangeError`. A no-op keeps the revision unchanged.
+
+The helpers never open or commit a transaction. With [`withSerializableTransaction`](#withserializabletransaction),
+a failed helper marks the whole transaction for rollback even if the callback catches the error. In an
+application-managed transaction, let errors propagate so the application rolls back both writes.
 
 ### `createPostgresLocalIdentityProjection`
 

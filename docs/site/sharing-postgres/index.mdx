@@ -60,17 +60,68 @@ Only that eligible account can accept. A service with ID `"42"` has a different 
 the invitation. The adapter declines email recipients. Email invitations require a separate identity
 setup that verifies the address and rechecks it in the transaction.
 
-Your application provisions and maintains the [complete identity row](/docs/sharing-postgres/protected-updates#complete-local-identity-authority)
-in the same transaction as each account change. Start with empty assignments and groups unless the account
-has explicit grants. Eligibility alone grants no role. Advance `revision` on every authority change,
-including the first or last group or role, and set `expires_at` to the earliest expiry of any represented
-fact, or null if none expire. A ban, for example, updates both eligibility and revision together.
+### Keep accounts in sync
 
-```sql
-UPDATE app.identity_projection
-SET eligible = false, revision = revision + 1
-WHERE tenant_id = $1 AND subject_type = $2 AND id = $3;
+Use [`createPostgresLocalIdentityLifecycle`](/docs/sharing-postgres/api#createpostgreslocalidentitylifecycle)
+with the same tenant and [identity table](/docs/sharing-postgres/protected-updates#complete-local-identity-authority)
+as the adapter. Run the account write and its matching helper on the same transaction. For example, a
+ban should either update both the profile and the projection or leave both unchanged.
+
+```ts title="account-status.ts"
+import {
+  createPostgresLocalIdentityLifecycle,
+  withSerializableTransaction,
+  type ParameterizedSqlExecutor,
+} from "@rolebook/sharing-postgres";
+
+declare const executor: ParameterizedSqlExecutor;
+const tenantId = "app-production";
+const people = createPostgresLocalIdentityLifecycle({
+  table: ["app", "identity_projection"],
+  tenantId,
+});
+
+// Call only after authorizing this account change on the server.
+export async function setBanned(userId: string, banned: boolean) {
+  await withSerializableTransaction(executor, async (tx) => {
+    const profile = await tx.query(
+      "UPDATE app.profile SET banned = $3 WHERE tenant_id = $1 AND id = $2 RETURNING id::text AS id",
+      [tenantId, userId, banned],
+    );
+    const id = profile.rows[0]?.id;
+    if (profile.rowCount !== 1 || typeof id !== "string") throw new Error("Missing profile");
+    await people.setEligibilityInTransaction(tx, { type: "user", id }, !banned);
+  });
+}
 ```
+
+Use the canonical account ID as text in the projection, including when the profile key is a UUID.
+Pass the authenticated subject's type and ID as `subject`. Your application authorizes each operation
+and chooses the role name. Keep the transaction callback safe to retry and let errors roll it back.
+
+| Account event | Call on the same transaction |
+| --- | --- |
+| Sign-up | `people.provisionInTransaction(tx, subject)` |
+| Ban or unban | `people.setEligibilityInTransaction(tx, subject, !banned)` |
+| Grant or revoke platform admin | `people.setTenantRoleInTransaction(tx, subject, "platform_admin", granted)` |
+| Delete the account | `people.removeInTransaction(tx, subject)` |
+
+Provisioning starts with an eligible account and no roles. Replaying sign-up preserves a ban and
+existing grants. Banning preserves assignments, so unbanning restores their effect if they are still
+valid. Revoke a role separately if it should stay revoked.
+
+Define `platform_admin` in your policy with scope `tenant`. The assignment covers that tenant and
+its descendants. Declare the parent relationship in the policy and include the matching
+`{ type: "tenant", id: tenantId }` in each resource's trusted ancestry. A tenant ID column alone
+does not establish that relationship.
+
+Changes to eligibility or tenant roles advance the row's revision. If you also maintain attributes,
+groups or expiring grants, update the complete row and its revision when those facts change. Keep
+`expires_at` at the earliest expiry of all represented facts, or null when none expire.
+
+Removing an account deletes its identity row. Handle ownership, memberships, invitations and audit
+retention separately. Keep subject IDs unique across account lifetimes so old records cannot attach to
+a new account.
 
 ## PostgreSQL versions
 
