@@ -508,8 +508,9 @@ function operationIdOf(endpoint: unknown, key: string): unknown {
 /**
  * Whether Better Auth's router could route a POST to this endpoint: its `options.method` (a string or
  * a list) names `POST` in any case or `*`, or it declares no method the router could read (no
- * options, no method, or a method that is not a string). Only an endpoint that declares other methods
- * and none of these is left out.
+ * options, no method, an empty method, a hole in the list, or a method that is not a string): rou3
+ * files an absent or empty method under its default entry, which serves every method. Only an
+ * endpoint that declares other methods and none of these is left out.
  */
 function mayServePost(endpoint: unknown): boolean {
 	const options =
@@ -520,11 +521,16 @@ function mayServePost(endpoint: unknown): boolean {
 		typeof options === "object" && options !== null
 			? (options as { readonly method?: unknown }).method
 			: undefined;
-	const methods: readonly unknown[] = Array.isArray(method) ? method : [method];
+	// `Array.from` turns a hole into `undefined`, as the router's own loop over the list reads it.
+	const methods: readonly unknown[] = Array.isArray(method) ? Array.from(method) : [method];
 	return (
 		methods.length === 0 ||
 		methods.some(
-			(entry) => typeof entry !== "string" || entry.toUpperCase() === "POST" || entry === "*",
+			(entry) =>
+				typeof entry !== "string" ||
+				entry === "" ||
+				entry.toUpperCase() === "POST" ||
+				entry === "*",
 		)
 	);
 }
@@ -546,7 +552,7 @@ function servesPost(endpoint: unknown): boolean {
 			: undefined;
 	if (typeof options !== "object" || options === null) return false;
 	const method = (options as { readonly method?: unknown }).method;
-	const methods: readonly unknown[] = Array.isArray(method) ? method : [method];
+	const methods: readonly unknown[] = Array.isArray(method) ? Array.from(method) : [method];
 	return methods.some(
 		(entry) =>
 			entry === undefined ||

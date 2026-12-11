@@ -1067,7 +1067,7 @@ requires the very same function under that key. Otherwise it refuses startup wit
   different surviving function under another key, such as an unrelated `POST` answering
   `{ ok: true }` at `/organization/remove-member`, which competes with the genuine handler for the
   route (and with the genuine handler moved away removals would run without it). An endpoint whose
-  `method` names `POST` in any case, `*`, or nothing the router can read (no method, an empty list)
+  `method` names `POST` in any case, `*`, or nothing the router can read (no method, an empty method, an empty list or a list with a hole)
   counts as one that could serve `POST`. So does any endpoint whose operation id is one of the
   genuine handler's (see below). "The same path" is compared the way Better Auth's router matches
   paths, not as text: its router files a path without its trailing slashes and with a leading

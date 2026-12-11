@@ -542,6 +542,9 @@ describe("construction and init refusals", () => {
 			["method *", { method: "*" }],
 			["no method", {}],
 			["an empty method list", { method: [] }],
+			["an empty method", { method: "" }],
+			["a list with a hole", { method: new Array<string>(1) }],
+			["a list naming GET and a hole", { method: Object.assign(new Array<string>(2), ["GET"]) }],
 			["a GET with the genuine key as operationId", { method: "GET", operationId: keyOf(LEAVE) }],
 			[
 				"a GET with the genuine key as OpenAPI operationId",
