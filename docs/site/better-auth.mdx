@@ -1055,8 +1055,8 @@ requires the very same function under that key. Otherwise it refuses startup wit
   not send a `POST` there, because its `method` names other methods only (such as a `GET` left at
   `/organization/leave` by a release that moved the removal `POST` to another path), is `"*"` (the
   router files it as a literal method name, not a wildcard) or is an empty list. Only `"POST"` in
-  any case, a list naming it, or no `method` at all (which the router serves for every method)
-  counts. The cleanup would never run for the moved removal, so this Better Auth
+  any case, a list naming it, or a method the router files under its default entry and so serves
+  for every method (no `method` at all, an empty string `""`, or a list with a hole in it) counts. The cleanup would never run for the moved removal, so this Better Auth
   version's organization plugin is not supported for `memberRemoval: "revoke"`. An organization
   plugin that serves both a `GET` and the removal `POST` at the path is accepted: the `POST` is the
   handler the cleanup follows;
@@ -1067,8 +1067,10 @@ requires the very same function under that key. Otherwise it refuses startup wit
   different surviving function under another key, such as an unrelated `POST` answering
   `{ ok: true }` at `/organization/remove-member`, which competes with the genuine handler for the
   route (and with the genuine handler moved away removals would run without it). An endpoint whose
-  `method` names `POST` in any case, `*`, or nothing the router can read (no method, an empty method, an empty list or a list with a hole)
-  counts as one that could serve `POST`. So does any endpoint whose operation id is one of the
+  `method` names `POST` in any case, `*`, or nothing the router can read (no method, an empty
+  method, an empty list or a list with a hole) counts as one that could serve `POST`. This reading
+  is deliberately wider than the router's: the router never sends a `POST` to a `"*"` or an
+  empty-list endpoint, but a competitor declared that way is refused all the same. So does any endpoint whose operation id is one of the
   genuine handler's (see below). "The same path" is compared the way Better Auth's router matches
   paths, not as text: its router files a path without its trailing slashes and with a leading
   slash added, so `/organization/leave/` and `organization/leave` are the same route as
