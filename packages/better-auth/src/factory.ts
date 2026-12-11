@@ -1411,7 +1411,8 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 			// Delegated, with `betterAuthTables.schema`: this transaction must resolve Better Auth's
 			// unqualified tables to the ones the kit names before it reads any membership, in the
 			// same state the reads see. Otherwise the revocation could act on a member who is still
-			// active in the table Better Auth writes: the whole cleanup stops, nothing revoked.
+			// active in the table Better Auth writes: this transaction revokes nothing and the cleanup
+			// stops here (what earlier transactions committed stays, counted in the error's result).
 			if (
 				delegated !== undefined &&
 				tables.schema !== undefined &&

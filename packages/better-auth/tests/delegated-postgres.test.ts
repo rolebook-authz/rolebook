@@ -1141,6 +1141,127 @@ describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL: grants after member rem
 	);
 
 	test(
+		"betterAuthTables.schema: tables that first differ partway stop the member-removal cleanup there, keep what earlier transactions committed, and report it in result",
+		async () => {
+			const id = crypto.randomUUID().replaceAll("-", "").slice(0, 12);
+			const schema = `rb17_${id}`;
+			const shadow = `${schema}_sh`;
+			const w = await world({}, undefined, { id, kit: { betterAuthTables: { schema } } });
+			onCleanup(async () => {
+				await w.setup.admin.query(`DROP SCHEMA IF EXISTS "${shadow}" CASCADE`);
+			});
+			const r1 = await issueRoot(w, w.agents.alice, w.users.bob);
+			expect(
+				await w.setup.kit.sharing.forTenant({ tenantId: w.acme.id, actor: w.users.alice }).execute({
+					kind: "grantRole",
+					resource: w.p1.ref,
+					subject: w.users.bob,
+					role: "viewer",
+					idempotencyKey: crypto.randomUUID(),
+				} as never),
+			).toMatchObject({ ok: true });
+			const bobOnP1 = async () => {
+				const [snapshot] = await w.setup.kit.adapters.project.readAccessBatch({
+					tenantId: w.acme.id,
+					resourceIds: [w.p1.ref.id],
+					requiredEligibleSubjects: [],
+				});
+				return snapshot?.memberships.some((membership) => membership.subject.id === w.users.bob.id);
+			};
+			// A stale copy of user and member in which Bob is still a member; Bob removed from the
+			// schema's member table, which the kit names.
+			await w.setup.admin.query(`CREATE SCHEMA "${shadow}"`);
+			for (const table of ["user", "member"])
+				await w.setup.admin.query(
+					`CREATE TABLE "${shadow}"."${table}" (LIKE "${schema}"."${table}" INCLUDING ALL)`,
+				);
+			await w.setup.admin.query(`INSERT INTO "${shadow}"."user" SELECT * FROM "${schema}"."user"`);
+			await w.setup.admin.query(
+				`INSERT INTO "${shadow}"."member" SELECT * FROM "${schema}"."member"`,
+			);
+			await w.setup.admin.query(
+				`DELETE FROM "${schema}"."member" WHERE "organizationId" = $1 AND "userId" = $2`,
+				[w.acme.id, w.users.bob.id],
+			);
+			// The tables first differ after the cleanup's first transaction (the delegation-grant
+			// cleanup) commits: every connection checked out after that COMMIT resolves the
+			// unqualified names in the stale copy first.
+			const pool = w.setup.pool as unknown as {
+				connect: (...args: unknown[]) => unknown;
+			};
+			const original = pool.connect.bind(pool);
+			let armed = false;
+			let diverged = false;
+			const watched = new WeakSet<object>();
+			const prepare = async (client: pg.PoolClient) => {
+				if (!watched.has(client)) {
+					watched.add(client);
+					const query = client.query.bind(client) as (...args: unknown[]) => unknown;
+					(client as unknown as { query: unknown }).query = (...args: unknown[]) => {
+						const text =
+							typeof args[0] === "string" ? args[0] : (args[0] as { text?: unknown })?.text;
+						const result = query(...args);
+						if (armed && typeof text === "string" && /^\s*COMMIT\b/i.test(text)) {
+							armed = false;
+							return Promise.resolve(result).then((value) => {
+								diverged = true;
+								return value;
+							});
+						}
+						return result;
+					};
+				}
+				await client.query(
+					diverged ? `SET search_path TO "${shadow}", "${schema}"` : "RESET search_path",
+				);
+			};
+			pool.connect = (...args: unknown[]) => {
+				const callback = args[0] as
+					| ((error: unknown, client?: pg.PoolClient, done?: unknown) => void)
+					| undefined;
+				if (typeof callback !== "function")
+					return (original() as Promise<pg.PoolClient>).then(async (client) => {
+						await prepare(client);
+						return client;
+					});
+				return original((error: unknown, client: pg.PoolClient, done: unknown) => {
+					if (error) return callback(error, client, done);
+					prepare(client).then(
+						() => callback(undefined, client, done),
+						(cause: unknown) => callback(cause, client, done),
+					);
+				});
+			};
+			onCleanup(() => {
+				pool.connect = original;
+			});
+			armed = true;
+			const stopped = await removeMemberAccess(w.setup.kit, {
+				organizationId: w.acme.id,
+				userId: w.users.bob.id,
+			}).then(
+				() => undefined,
+				(error: unknown) => error as Error & { readonly result?: unknown },
+			);
+			pool.connect = original;
+			expect(diverged).toBe(true);
+			expect(stopped?.message).toMatch(/^Member access removal stopped for /);
+			expect(stopped?.cause).toBeInstanceOf(BetterAuthRelationMismatchError);
+			// The grant cleanup committed before the tables differed: its revocation stays and is
+			// counted. The direct revocation's transaction saw the mismatch and revoked nothing.
+			expect(stopped?.result).toEqual({
+				revoked: 0,
+				owned: 0,
+				refused: {},
+				delegationGrantsRevoked: 1,
+			});
+			expect(await live(w, [r1])).toEqual([]);
+			expect(await bobOnP1()).toBe(true);
+		},
+		TIMEOUT,
+	);
+
+	test(
 		'"retain": grants stay, the fence refuses the removed user, and a re-add restores them',
 		async () => {
 			const w = await world({}, { memberRemoval: "retain" });

@@ -1187,11 +1187,16 @@ example after a same-named table appears earlier on the `search_path`). Each del
 the member-removal grant cleanup and each direct resource membership revocation of a member-removal
 cleanup check it again on their own connection, inside their own transaction, before reading any
 member or grant row: an operation whose connection resolves other tables answers `UNAVAILABLE`
-(reported to `onInternalError`). A member-removal cleanup that finds other tables stops there as a
-whole: it revokes no delegation grant and no direct resource membership, because the user may still
-be a member in the table Better Auth writes, and fails once (the `rolebook(kit)` hook reports the
-failure to `onInternalError` once; `removeMemberAccess()` throws an error whose `cause` is the
-mismatch and whose `result` counts nothing revoked). A kit without `delegated` is not checked this way: it relies on `betterAuthTables` matching Better Auth's renames, as before.
+(reported to `onInternalError`). A member-removal cleanup runs the grant cleanup first, as one
+transaction, then each direct resource membership revocation as a transaction of its own; a
+transaction that finds other tables revokes nothing, and the cleanup stops there, because the user
+may still be a member in the table Better Auth writes, and fails once (the `rolebook(kit)` hook
+reports the failure to `onInternalError` once; `removeMemberAccess()` throws an error whose `cause`
+is the mismatch and whose `result` counts what was revoked before it). Tables that differ when the
+cleanup starts are found by its first transaction, the grant cleanup, so nothing at all is revoked
+(`result` counts zero). Tables that first differ partway, between two transactions, stop the cleanup
+at the next transaction: revocations already committed by earlier transactions stay, and `result`
+counts them. A kit without `delegated` is not checked this way: it relies on `betterAuthTables` matching Better Auth's renames, as before.
 
 `receivingAudience` and the kit's `listingCursorKey` must be the same on every instance and across
 restarts. After a restart with the same values, grants are honored and a listing cursor still opens;
