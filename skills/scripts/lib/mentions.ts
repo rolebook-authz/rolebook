@@ -115,7 +115,12 @@ export function mentionHits(
 		}
 	}
 	for (const [name, ids] of index.byName) {
-		const pattern = new RegExp(`(?<![\\w$])${escapeRegExp(name)}(?![\\w$])`, "g");
+		// The plugin factory shares its name with the unscoped package, skill slugs and domain.
+		// Only a call names the factory unambiguously in prose.
+		const pattern =
+			name === "rolebook"
+				? /(?<![\w$])rolebook(?=\s*\()/g
+				: new RegExp(`(?<![\\w$])${escapeRegExp(name)}(?![\\w$])`, "g");
 		for (const match of text.matchAll(pattern)) {
 			const start = match.index ?? 0;
 			const end = start + match[0].length;

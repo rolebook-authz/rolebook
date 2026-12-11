@@ -450,6 +450,7 @@
       "name": "@rolebook/skills-bundle",
       "version": "1.0.0",
       "devDependencies": {
+        "@rolebook/better-auth": "workspace:*",
         "@rolebook/client": "workspace:*",
         "@rolebook/core": "workspace:*",
         "@rolebook/http": "workspace:*",

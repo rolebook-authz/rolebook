@@ -11,6 +11,18 @@ Find out why someone cannot do something. Read and reproduce. Change nothing unt
 
 <!-- rolebook:requirements -->
 
+<!-- rolebook:requires better-auth -->
+
+## Better Auth startup failures
+
+If `@rolebook/better-auth` fails before a request runs, record the code and installed peer versions. Check the [plugin guide](https://rolebook.dev/docs/better-auth) for the installed release. A compatibility test against a prerelease does not widen the supported Better Auth range (`>=1.7.14 <1.8`).
+
+- `STATELESS_SESSIONS_UNSUPPORTED` requires server-side sessions. For `ORGANIZATION_PLUGIN_REQUIRED`, register the organization plugin.
+- For `ADAPTER_UNSUPPORTED`, check the selected factory and its database adapter. For `DATABASE_MISMATCH`, verify the kit and Better Auth use the same database. For `IDENTITY_SCHEMA_MISMATCH`, check the actual user and member tables and field mappings before applying migrations.
+- For `BETTER_AUTH_INCOMPATIBLE`, check that exactly one organization plugin owns the remove-member and leave POST handlers. Resolve conflicting routes or use a compatible release. Keep removal cleanup enabled and test both paths before serving traffic.
+
+<!-- /rolebook:requires -->
+
 ## Pin down the question
 
 1. Ask who: the user id and the tenant id.
