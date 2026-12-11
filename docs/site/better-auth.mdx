@@ -1067,10 +1067,18 @@ requires the very same function under that key. Otherwise it refuses startup wit
   `advanced.skipTrailingSlashes: true` a plugin registered before `organization()` that serves
   `POST /organization/leave/` therefore answers `POST /organization/leave` instead of the genuine
   handler; without it, it answers the request with the trailing slash. Either way it is refused,
-  whatever `skipTrailingSlashes` says. A path with a dynamic part (a param such as `:action`, a
-  wildcard `*` or `**`, a group, a regular expression or a modifier) whose static segments before
-  it lead to a removal path, such as `/organization/:action`, `/organization/*` or `/**`, counts as
-  the same path too. Matching is case-sensitive, so `/Organization/leave` is another path.
+  whatever `skipTrailingSlashes` says. A path with a dynamic part counts as the same path when the
+  router could match it to a removal path, compared segment by segment as the router (rou3) does: a
+  static segment must be equal, a param such as `:action` takes exactly one segment, `*` takes one
+  segment (or none when it ends the path), `**` takes the rest of the path (also none, unless it is
+  named, `**:rest`), and groups and modifiers (`{...}`, `:x?`, `:x+`, `:x*`) are expanded as the
+  router expands them; then both must end together. So `/organization/:action`, `/organization/*`,
+  `/organization/leave/*`, `/organization/**`, `/**` and `/:a/:b` count as the same path, while
+  `/organization/:orgId/invitations`, `/organization/leave/:x`,
+  `/organization/:orgId/members/:memberId` and `/:a/:b/:c` do not, and are accepted. A segment
+  holding a regular expression or a partial wildcard (`lea*`, `(leave|join)`) is taken to match any
+  single segment, the segments around it still being compared. Matching is case-sensitive, so
+  `/Organization/leave` is another path.
 
 The cleanup hook acts only on the genuine handler's own calls. Better Auth (1.7.14 to
 1.8.0-beta.13) dispatches every endpoint, over HTTP and through `auth.api` alike, with an

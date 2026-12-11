@@ -280,34 +280,178 @@ export function routedPath(path: unknown): string | undefined {
 	return `/${segments.join("/")}`;
 }
 
-/** Characters that make a rou3 path segment dynamic (a param, wildcard, group or modifier) or escaped. */
-const DYNAMIC_SEGMENT = /[:*(){}\\?+]/;
+/**
+ * One segment of a route as rou3 0.9.2 files it (`addRoute`, `segmentKey`): a static segment that
+ * must equal the request's; a param (`:id`, `*`, or any segment holding `:`, `(` or an unescaped
+ * `*`, such as `lea*` or `:id.json`), which takes exactly one segment, or none when it is a bare `*`
+ * ending the route; or a wildcard (a segment starting with `**`, `**:name` included), which takes the
+ * rest of the path, ignoring any segment after it, and may take none only when it is a bare `**`.
+ * A param whose segment is a regular expression or a partial-segment wildcard is matched by rou3
+ * against the request's segment; it is modelled here as taking any one segment (`exact: false`),
+ * which only finds more matches.
+ */
+type RouteSegment =
+	| { readonly kind: "static"; readonly value: string }
+	| { readonly kind: "param"; readonly optional: boolean }
+	| { readonly kind: "wildcard"; readonly optional: boolean };
 
 /**
- * Whether Better Auth's router could match `path` (a member-removal path, two static segments) to an
- * endpoint declaring `pattern`, whatever `advanced.skipTrailingSlashes` says. Decided as rou3 files
- * the pattern (routedPath): a static pattern matches only when every segment is equal; a pattern
- * with a dynamic segment (`:id`, `*`, `**`, a group `{...}`, a regular expression `(...)`, a modifier
- * or an escape) matches when its static segments before the first dynamic one are a prefix of
- * `path`'s, since from there a param or wildcard could cover the rest. rou3 0.9.2's `findRoute`
- * prefers a static route over a dynamic one, but that order is an implementation detail of one
- * release, so a dynamic pattern that could reach the path is treated as a competitor (fail closed).
- * A trailing-slash variant is the same route: without `skipTrailingSlashes` it is the one a request
- * with the trailing slash reaches, and with it, a request without the slash too (better-call 1.4.6
- * `createRouter`, `processRequest`). Any other non-empty value that is not a string is an endpoint
- * the router cannot file as it stands: counted as matching. An absent or empty path is never routed.
+ * rou3 0.9.2's `scanFirstGroup` and `expandGroupDelimiters`: the first `{...}` group, outside
+ * parentheses and not escaped, expanded into the paths `addRoute` files instead (`{x}` is `x`, `{x}?`
+ * is `x` and nothing, `{x}+` and `{x}*` become the regular expression `(?:x)+` or `(?:x)*` in their
+ * segment). `undefined` without a group; a repeated group spanning segments throws, as in rou3.
  */
-function routeMayMatch(pattern: unknown, path: string): boolean {
-	if (pattern === undefined || pattern === null || pattern === "") return false;
-	const routed = routedPath(pattern);
-	if (routed === undefined) return true;
-	const segments = routed.split("/").slice(1);
-	const target = path.split("/").slice(1);
-	for (const [index, segment] of segments.entries()) {
-		if (DYNAMIC_SEGMENT.test(segment)) return true;
-		if (segment !== target[index]) return false;
+function expandFirstGroup(path: string): readonly string[] | undefined {
+	if (!path.includes("{")) return undefined;
+	let open = 0;
+	let depth = 0;
+	for (; open < path.length; open++) {
+		const c = path.charCodeAt(open);
+		if (c === 92) open++;
+		else if (c === 40) depth++;
+		else if (c === 41 && depth > 0) depth--;
+		else if (c === 123 && depth === 0) break;
 	}
-	return segments.length === target.length;
+	if (open >= path.length) return undefined;
+	let close = open + 1;
+	depth = 0;
+	for (; close < path.length; close++) {
+		const c = path.charCodeAt(close);
+		if (c === 92) close++;
+		else if (c === 40) depth++;
+		else if (c === 41 && depth > 0) depth--;
+		else if (c === 125 && depth === 0) break;
+	}
+	if (close >= path.length) return undefined;
+	const modifier = path[close + 1];
+	const repeated = modifier === "?" || modifier === "+" || modifier === "*";
+	const before = path.slice(0, open);
+	const body = path.slice(open + 1, close);
+	const after = path.slice(close + (repeated ? 2 : 1));
+	if (!repeated) return [before + body + after];
+	if (modifier === "?") return [before + body + after, before + after];
+	if (body.includes("/")) throw new Error("unsupported group repetition across segments");
+	return [`${before}(?:${body})${modifier}${after}`];
+}
+
+/** rou3 0.9.2's `hasSegmentWildcard`: an unescaped `*` outside parentheses. */
+function hasSegmentWildcard(segment: string): boolean {
+	let depth = 0;
+	for (let at = 0; at < segment.length; at++) {
+		const c = segment.charCodeAt(at);
+		if (c === 92) at++;
+		else if (c === 40) depth++;
+		else if (c === 41 && depth > 0) depth--;
+		else if (c === 42 && depth === 0) return true;
+	}
+	return false;
+}
+
+/** rou3 0.9.2's `encodeEscapes` placeholder for an escaped `:`, `(`, `)`, `{` or `}`. */
+const ESCAPED = "�";
+
+/** rou3 0.9.2's `segmentKey`, as a RouteSegment (`optional` is settled by the caller). */
+function segmentOf(segment: string, last: boolean): RouteSegment {
+	if (segment.startsWith("**")) return { kind: "wildcard", optional: segment.length === 2 };
+	if (
+		segment === "*" ||
+		segment.includes(":") ||
+		segment.includes("(") ||
+		hasSegmentWildcard(segment)
+	)
+		return { kind: "param", optional: segment === "*" && last };
+	if (segment === "\\*") return { kind: "static", value: "*" };
+	if (segment === "\\*\\*") return { kind: "static", value: "**" };
+	return {
+		kind: "static",
+		value: segment.replace(/�([A-E])/g, (_, c: string) => ":(){}"["ABCDE".indexOf(c)] as string),
+	};
+}
+
+/**
+ * The segment lists rou3 0.9.2's `addRoute(router, method, pattern)` files for `pattern`: a missing
+ * leading `/` added, groups expanded, escapes encoded, trailing empty segments dropped, then each
+ * `:name?`, `:name+` or `:name*` modifier expanded (`?`: with and without the segment; `+`: a
+ * `**:name` wildcard; `*`: the wildcard and without the segment), each step as rou3 takes it.
+ */
+function routeShapes(pattern: string): RouteSegment[][] {
+	const path = pattern.startsWith("/") ? pattern : `/${pattern}`;
+	const grouped = expandFirstGroup(path);
+	if (grouped !== undefined) return grouped.flatMap(routeShapes);
+	const encoded = path.includes("\\")
+		? path.replace(/\\([:(){}])/g, (_, c: string) => ESCAPED + "ABCDE"[":(){}".indexOf(c)])
+		: path;
+	const segments = encoded.split("/").slice(1);
+	while (segments.length > 0 && segments[segments.length - 1] === "") segments.pop();
+	for (const [index, segment] of segments.entries()) {
+		const last = segment.charCodeAt(segment.length - 1);
+		if (last !== 63 && last !== 43 && last !== 42) continue;
+		const modified = /^(.*:[\w-]+(?:\([^)]*\))?)([?+*])$/.exec(segment);
+		if (modified === null) continue;
+		const before = segments.slice(0, index);
+		const after = segments.slice(index + 1);
+		const base = modified[1] as string;
+		const join = (parts: readonly string[]) => `/${parts.join("/")}`;
+		if (modified[2] === "?")
+			return [join([...before, base, ...after]), join([...before, ...after])].flatMap(routeShapes);
+		const name = /:([\w-]+)/.exec(base)?.[1] ?? "_";
+		const wildcard = join([...before, `**:${name}`, ...after]);
+		return (modified[2] === "+" ? [wildcard] : [wildcard, join([...before, ...after])]).flatMap(
+			routeShapes,
+		);
+	}
+	const shape: RouteSegment[] = [];
+	for (const [index, segment] of segments.entries()) {
+		const key = segmentOf(segment, index === segments.length - 1);
+		shape.push(key);
+		// rou3 stops reading the route at a wildcard.
+		if (key.kind === "wildcard") break;
+	}
+	return [shape];
+}
+
+/**
+ * Whether one filed route matches the request segments `path` from `at` on, as rou3 0.9.2's
+ * `_lookupTree` walks it: a static segment must equal the request's, a param takes one segment, a
+ * wildcard takes the rest; when the request ends, the route must end too, or end in a bare `*` or
+ * `**`, which may take nothing.
+ */
+function shapeMatches(shape: readonly RouteSegment[], path: readonly string[]): boolean {
+	for (const [index, segment] of shape.entries()) {
+		if (segment.kind === "wildcard") return index < path.length || segment.optional;
+		if (index === path.length)
+			return segment.kind === "param" && segment.optional && index === shape.length - 1;
+		if (segment.kind === "static" && segment.value !== path[index]) return false;
+	}
+	return shape.length === path.length;
+}
+
+/**
+ * Whether Better Auth's router could match `path` (a member-removal path: static segments, no
+ * trailing `/`) to an endpoint declaring `pattern`, whatever `advanced.skipTrailingSlashes` says.
+ * better-call's `createRouter` files every endpoint with rou3's `addRoute(router, method,
+ * endpoint.path, endpoint)` and looks requests up with `findRoute`; this follows rou3 0.9.2 segment by
+ * segment (routeShapes, shapeMatches): `/organization/:orgId/invitations` or `/organization/leave/:x`
+ * can never take `/organization/leave`, while `/organization/:action`, `/organization/*`,
+ * `/organization/leave/*` (a bare trailing `*` may take nothing), `/organization/**`, `/**` and
+ * `/:a/:b` can. A param holding a regular expression or a partial-segment wildcard (`lea*`) is taken
+ * to match any one segment, the segments around it still being compared. rou3 prefers a static route
+ * over a dynamic one, but that order is an implementation detail of one release, so a dynamic route
+ * that could reach the path counts (fail closed). A trailing-slash variant is the same route
+ * (routedPath). Any other non-empty value that is not a string, or a pattern rou3 would refuse to
+ * file, counts as matching. An absent or empty path is never routed.
+ */
+export function routeMayMatch(pattern: unknown, path: string): boolean {
+	if (pattern === undefined || pattern === null || pattern === "") return false;
+	if (typeof pattern !== "string") return true;
+	const target = path.split("/").slice(1);
+	let shapes: RouteSegment[][];
+	try {
+		shapes = routeShapes(pattern);
+	} catch {
+		return true;
+	}
+	return shapes.some((shape) => shapeMatches(shape, target));
 }
 
 /**

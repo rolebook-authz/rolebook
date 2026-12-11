@@ -1,5 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { afterAll, describe, expect, test } from "bun:test";
+import { dirname } from "node:path";
+import { fileURLToPath } from "node:url";
 import { betterAuth } from "better-auth";
 import { memoryAdapter } from "better-auth/adapters/memory";
 import { APIError, createAuthEndpoint, createAuthMiddleware, isAPIError } from "better-auth/api";
@@ -20,6 +22,7 @@ import {
 	type MemberRemovalHandlerProblem,
 	memberRemovalEndpoints,
 	memberRemovalHandlerProblems,
+	routeMayMatch,
 } from "../src/member-removal.js";
 import {
 	Agent,
@@ -528,9 +531,9 @@ describe("construction and init refusals", () => {
 				expect(error.message).toContain(`${LEAVE} (another endpoint declares`);
 			}
 		// Every pattern the router could match to a removal path is a competitor there: spellings rou3
-		// files as the same route, params, wildcards, groups and regular expressions covering it. A
-		// dynamic segment after a matching prefix counts as covering the rest (fail closed), so
-		// /:area/leave, /organization/lea* and a group or expression there compete with both.
+		// files as the same route, params, wildcards, groups and modifiers covering it, matched segment
+		// by segment. A regular expression or a partial-segment wildcard is taken to match any one
+		// segment (fail closed), so /organization/lea* and /organization/(leave|join) compete with both.
 		const both: MemberRemovalHandlerProblem[] = [
 			{ path: REMOVE_MEMBER, reason: "ambiguous" },
 			{ path: LEAVE, reason: "ambiguous" },
@@ -542,14 +545,21 @@ describe("construction and init refusals", () => {
 			["organization/leave", leaveOnly],
 			["organization/leave/", leaveOnly],
 			["/organization/leave/:rest?", leaveOnly],
-			["/:area/leave", both],
+			["/organization/leave/*", leaveOnly],
+			["/organization/leave/**", leaveOnly],
+			["/organization/leave/{:rest}?", leaveOnly],
+			["/:area/leave", leaveOnly],
 			["/organization/:action", both],
 			["/organization/:action?", both],
+			["/organization/:action+", both],
 			["/organization/*", both],
 			["/organization/**", both],
+			["/organization/**:rest", both],
 			["/**", both],
+			["/**/unread", both],
+			["/:a/:b", both],
 			["/organization/lea*", both],
-			["/organization/{leave}", both],
+			["/organization/{leave}", leaveOnly],
 			["/organization/(leave|join)", both],
 		] as const)
 			expect({
@@ -567,11 +577,129 @@ describe("construction and init refusals", () => {
 			["/organization/leave-team", { method: "POST" }],
 			["/organization/:action", { method: "GET" }],
 			["/**", { method: "GET" }],
+			// Dynamic segments that never line up with /organization/leave or /organization/remove-member.
+			["/organization/:orgId/invitations", { method: "POST" }],
+			["/organization/leave/:x", { method: "POST" }],
+			["/organization/leave/**:rest", { method: "POST" }],
+			["/organization/:orgId/members/:memberId", { method: "POST" }],
+			["/:a/:b/:c", { method: "POST" }],
+			["/:a", { method: "POST" }],
+			["/team/:action", { method: "POST" }],
+			["/:area/join", { method: "POST" }],
 		] as const)
 			expect({
 				path,
 				problems: memberRemovalHandlerProblems([organization(), before(path, options)]),
 			}).toEqual({ path, problems: [] });
+		// Accepted beside the genuine organization plugin by rolebook(kit) too.
+		const context = await createAuth(kit, own, {
+			plugins: [organization(), before("/organization/:orgId/invitations"), rolebook(kit)],
+		}).$context;
+		expect(pluginIds(context)).toContain("rolebook");
+	});
+
+	test("routeMayMatch agrees with the installed rou3: never a false negative, and exact wherever a segment is modelled exactly", async () => {
+		// rou3 as better-call (Better Auth's router) imports it, from Better Auth's own dependencies.
+		const betterAuthEntry = fileURLToPath(import.meta.resolve("better-auth"));
+		const betterCall = Bun.resolveSync("better-call", dirname(betterAuthEntry));
+		const rou3 = (await import(Bun.resolveSync("rou3", dirname(betterCall)))) as {
+			createRouter(): object;
+			addRoute(router: object, method: string, path: string, data: unknown): void;
+			findRoute(router: object, method: string, path: string): unknown;
+		};
+		// Exactly modelled: static, `:name`, `*`, `**`, `**:name`, escapes, groups and modifiers.
+		const exact = [
+			"/organization/leave",
+			"organization/leave",
+			"/organization/leave/",
+			"/organization/leave//",
+			"/organization//leave",
+			"/Organization/leave",
+			"/organization/leaver",
+			"/organization/:action",
+			"/organization/:action?",
+			"/organization/:action+",
+			"/organization/:action*",
+			"/organization/:orgId/invitations",
+			"/organization/:orgId/members/:memberId",
+			"/organization/leave/:x",
+			"/organization/leave/:x?",
+			"/organization/leave/:x+",
+			"/organization/leave/:x*",
+			"/organization/leave/*",
+			"/organization/leave/*/more",
+			"/organization/leave/**",
+			"/organization/leave/**:rest",
+			"/organization/*",
+			"/organization/*/x",
+			"/organization/**",
+			"/organization/**:rest",
+			"/organization/**/never-read",
+			"/*",
+			"/*/*",
+			"/*/*/*",
+			"/**",
+			"/**:all",
+			"/:a",
+			"/:a/:b",
+			"/:a/:b/:c",
+			"/:a/leave",
+			"/:a/remove-member",
+			"/:a/join",
+			"/organization/{leave}",
+			"/organization/{leave}?",
+			"/organization{/leave}?",
+			"/{organization/}?leave",
+			"/organization/leave{/:x}?",
+			"/organization/\\:action",
+			"/organization/\\*",
+			"/organization/\\*\\*",
+			"/",
+			"",
+		];
+		// Approximated: a regular expression or a partial-segment wildcard is taken to match any one
+		// segment, so routeMayMatch may answer true where rou3 does not, never the reverse.
+		const approximated = [
+			"/organization/lea*",
+			"/organization/*ve",
+			"/organization/(leave|join)",
+			"/organization/:action(\\d+)",
+			"/organization/:a.:b",
+			"/organization/{lea}+ve",
+			"/organization/x:action",
+			"/:area(org.*)/leave",
+		];
+		const removalPaths = ["/organization/leave", "/organization/remove-member"];
+		const routes = (pattern: string, path: string) => {
+			const router = rou3.createRouter();
+			rou3.addRoute(router, "POST", pattern, { pattern });
+			return rou3.findRoute(router, "POST", path) !== undefined;
+		};
+		// Patterns rou3 cannot file (better-call's createRouter would throw, so nothing is routed).
+		const unfiled: string[] = [];
+		for (const pattern of [...exact, ...approximated])
+			for (const path of removalPaths) {
+				let real: boolean;
+				try {
+					real = routes(pattern, path);
+				} catch {
+					unfiled.push(pattern);
+					continue;
+				}
+				const modelled = routeMayMatch(pattern, path);
+				if (real) expect({ pattern, path, modelled }).toEqual({ pattern, path, modelled: true });
+				else if (exact.includes(pattern))
+					expect({ pattern, path, modelled }).toEqual({ pattern, path, modelled: false });
+			}
+		expect([...new Set(unfiled)]).toEqual(["/organization/{lea}+ve"]);
+		// The approximations do answer true where rou3 does not (otherwise they would be exact).
+		expect(routes("/organization/(leave|join)", "/organization/remove-member")).toBe(false);
+		expect(routeMayMatch("/organization/(leave|join)", "/organization/remove-member")).toBe(true);
+		// A pattern rou3 refuses to file counts as matching, as does a path that is not a string.
+		expect(() => routes("/organization/{a/b}+", "/organization/leave")).toThrow();
+		expect(routeMayMatch("/organization/{a/b}+", "/organization/leave")).toBe(true);
+		expect(routeMayMatch(42, "/organization/leave")).toBe(true);
+		expect(routeMayMatch(undefined, "/organization/leave")).toBe(false);
 	});
 
 	test("with skipTrailingSlashes the genuine leave handler reached as /organization/leave/ still runs the cleanup", async () => {
