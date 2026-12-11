@@ -1000,7 +1000,9 @@ describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL: grants after member rem
 					for (const client of clients) client.release();
 				}
 			};
-			onCleanup(() => w.setup.admin.query(`DROP SCHEMA IF EXISTS "${shadow}" CASCADE`));
+			onCleanup(async () => {
+				await w.setup.admin.query(`DROP SCHEMA IF EXISTS "${shadow}" CASCADE`);
+			});
 			const r1 = await issueRoot(w, w.agents.alice, w.users.bob);
 			const r3 = await issueRoot(w, w.agents.alice, w.users.carol);
 			// Stale copies: Bob still a member there, Carol not.
