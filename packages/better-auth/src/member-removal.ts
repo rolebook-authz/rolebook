@@ -529,6 +529,31 @@ function mayServePost(endpoint: unknown): boolean {
 	);
 }
 
+/**
+ * Whether Better Auth's router definitely routes a POST at the endpoint's path to it, read exactly as
+ * better-call's `createRouter` (1.4.6) files endpoints with rou3's `addRoute` (0.9.2): an endpoint
+ * without `options` is never filed; otherwise each entry of `options.method` (a list, or the one
+ * value) is filed under its upper-cased name, an absent entry under `""`, and rou3's `findRoute`
+ * serves a POST from the `POST` or the `""` entry only. So `"POST"` in any case, a list naming it,
+ * and an absent method (filed under `""`, which serves every method) route a POST; `"*"` (filed as a
+ * literal method name, never a wildcard), an empty list and any other value do not. The conservative
+ * reading for other endpoints is `mayServePost`.
+ */
+function servesPost(endpoint: unknown): boolean {
+	const options =
+		typeof endpoint === "function" || (typeof endpoint === "object" && endpoint !== null)
+			? (endpoint as { readonly options?: unknown }).options
+			: undefined;
+	if (typeof options !== "object" || options === null) return false;
+	const method = (options as { readonly method?: unknown }).method;
+	const methods: readonly unknown[] = Array.isArray(method) ? method : [method];
+	return methods.some(
+		(entry) =>
+			entry === undefined ||
+			(typeof entry === "string" && (entry === "" || entry.toUpperCase() === "POST")),
+	);
+}
+
 /** What the startup guard found: the problems, and each path's genuine operation ids. */
 export interface MemberRemovalEndpoints {
 	readonly problems: readonly MemberRemovalHandlerProblem[];
@@ -550,10 +575,10 @@ export interface MemberRemovalEndpoints {
  *
  * - `missing`: no organization plugin in `plugins` has a callable endpoint whose `path` is exactly
  *   that path (renamed or removed upstream);
- * - `unsupported`: it has, but none that the router could route a POST to (see `mayServePost`): a
- *   release that moved the removal POST elsewhere and left, say, a `GET` at the path, whose removals
- *   the hook would never see. Of the organization plugin's endpoints at the path, only those that may
- *   serve POST are the genuine handler's candidates below;
+ * - `unsupported`: it has, but none that the router definitely routes a POST to (see `servesPost`):
+ *   a release that moved the removal POST elsewhere and left, say, a `GET`, a `"*"` or an empty
+ *   method list at the path, whose removals the hook would never see. Of the organization plugin's
+ *   endpoints at the path, only those that serve POST are the genuine handler's candidates below;
  * - `replaced`: the organization plugin has one, under some key, but the merged map holds another
  *   value under that key (a later plugin replaced it, or the key is `ok` or `error`);
  * - `ambiguous`: another surviving value in the merged map declares a path Better Auth's router could
@@ -603,9 +628,9 @@ export function memberRemovalEndpoints(
 			problems.push({ path, reason: "missing" });
 			continue;
 		}
-		// The removal is a POST: an organization endpoint at the path that cannot receive one is not
-		// the handler the cleanup follows.
-		const posts = own.filter(([, endpoint]) => mayServePost(endpoint));
+		// The removal is a POST: only an organization endpoint at the path that the router definitely
+		// routes a POST to (servesPost) is the handler the cleanup follows.
+		const posts = own.filter(([, endpoint]) => servesPost(endpoint));
 		if (posts.length === 0) {
 			problems.push({ path, reason: "unsupported" });
 			continue;

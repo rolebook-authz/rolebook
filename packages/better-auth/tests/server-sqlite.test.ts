@@ -329,7 +329,40 @@ describe("construction and init refusals", () => {
 			);
 			return { ...plugin, endpoints } as unknown as ReturnType<typeof organization>;
 		};
-		for (const method of ["GET", ["GET", "DELETE"]]) {
+		// What the installed Better Auth router does with each: a plain betterAuth() (no rolebook) with
+		// the moved plugin, asked for POST at the old and the new path.
+		const routes = async (method: unknown) => {
+			const plain = betterAuth({
+				baseURL: BASE,
+				secret: SECRET,
+				logger: { disabled: true },
+				database: own as never,
+				emailAndPassword: { enabled: true, requireEmailVerification: false },
+				trustedOrigins: [ORIGIN],
+				rateLimit: { enabled: false },
+				plugins: [moved(method)],
+			});
+			await (await plain.$context).runMigrations();
+			const post = async (path: string) =>
+				(
+					await plain.handler(
+						new Request(`${BASE}${path}`, {
+							method: "POST",
+							headers: { "content-type": "application/json", origin: ORIGIN },
+							body: JSON.stringify({ organizationId: "acme" }),
+						}),
+					)
+				).status;
+			return { old: await post(LEAVE), moved: await post("/organization/leave-organization") };
+		};
+		// The router never sends a POST to a GET, a list without POST, "*" (rou3 files it as a literal
+		// method name, not a wildcard) or an empty list: the old POST is a 404 and the cleanup would
+		// never run.
+		for (const method of ["GET", ["GET", "DELETE"], "*", []]) {
+			expect({ method, routes: await routes(method) }).toEqual({
+				method,
+				routes: { old: 404, moved: 200 },
+			});
 			const plugins = [moved(method)];
 			expect({ method, problems: memberRemovalHandlerProblems(plugins) }).toEqual({
 				method,
@@ -348,6 +381,21 @@ describe("construction and init refusals", () => {
 				plugins: [...plugins, rolebook(kit, { memberRemoval: "retain" })],
 			}).$context;
 			expect(pluginIds(retained)).toContain("rolebook");
+		}
+		// The router does send a POST to "post" (upper-cased when filed), a list naming POST, and no
+		// method at all (filed under "", which serves every method): the handler is accepted.
+		for (const method of ["post", ["GET", "POST"], undefined]) {
+			expect({ method, routes: await routes(method) }).toEqual({
+				method,
+				routes: { old: 200, moved: 200 },
+			});
+			const plugins = [moved(method)];
+			expect({ method, problems: memberRemovalHandlerProblems(plugins) }).toEqual({
+				method,
+				problems: [],
+			});
+			const context = await createAuth(kit, own, { plugins: [...plugins, rolebook(kit)] }).$context;
+			expect(pluginIds(context)).toContain("rolebook");
 		}
 		// The organization plugin serving both a GET and the POST at the path: the POST is the genuine
 		// handler, the GET its own endpoint under its own operation id.

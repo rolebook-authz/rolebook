@@ -1051,9 +1051,12 @@ requires the very same function under that key. Otherwise it refuses startup wit
 
 - the organization plugin has no handler at that path, which is what a Better Auth release that
   renamed either endpoint would produce;
-- the organization plugin's handler at that path does not accept `POST` (its `method` names other
-  methods only, such as a `GET` left at `/organization/leave` by a release that moved the removal
-  `POST` to another path): the cleanup would never run for the moved removal, so this Better Auth
+- the organization plugin's handler at that path does not accept `POST`: Better Auth's router would
+  not send a `POST` there, because its `method` names other methods only (such as a `GET` left at
+  `/organization/leave` by a release that moved the removal `POST` to another path), is `"*"` (the
+  router files it as a literal method name, not a wildcard) or is an empty list. Only `"POST"` in
+  any case, a list naming it, or no `method` at all (which the router serves for every method)
+  counts. The cleanup would never run for the moved removal, so this Better Auth
   version's organization plugin is not supported for `memberRemoval: "revoke"`. An organization
   plugin that serves both a `GET` and the removal `POST` at the path is accepted: the `POST` is the
   handler the cleanup follows;
