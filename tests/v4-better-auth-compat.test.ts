@@ -1661,7 +1661,8 @@ describe("the compatibility workflow", () => {
 		jobs: Record<
 			string,
 			{
-				"runs-on"?: string;
+				"runs-on"?: string[];
+				if?: string;
 				strategy?: { "fail-fast"?: boolean; matrix?: string };
 				"continue-on-error"?: string;
 				env?: Record<string, string>;
@@ -1671,12 +1672,18 @@ describe("the compatibility workflow", () => {
 		>;
 	};
 
-	test("runs by hand only, outside the pull request gate, on the CI runner expression", () => {
+	test("runs manually only on the configured self-hosted Linux runner", () => {
 		expect(Object.keys(workflow.on)).toEqual(["workflow_dispatch"]);
 		const ci = readFileSync(join(root, ".github/workflows/ci.yml"), "utf8");
 		expect(ci).not.toContain("better-auth-compat");
+		expect(workflow.jobs.resolve?.if).toBe(gha("vars.BETTER_AUTH_COMPAT_RUNNER_LABEL != ''"));
+		expect(Object.keys(workflow.jobs)).toEqual(["resolve", "compat"]);
 		for (const job of Object.values(workflow.jobs))
-			expect(job["runs-on"]).toBe(gha(`fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"')`));
+			expect(job["runs-on"]).toEqual([
+				"self-hosted",
+				"linux",
+				gha("vars.BETTER_AUTH_COMPAT_RUNNER_LABEL"),
+			]);
 	});
 
 	test("resolves the five lanes and runs each one on PostgreSQL without cancelling the others", () => {

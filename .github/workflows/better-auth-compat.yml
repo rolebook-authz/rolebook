@@ -2,10 +2,10 @@
 # and @rolebook/sharing-better-auth checks against several Better Auth releases with
 # .github/scripts/better-auth-compat-cli.ts. Manual dispatch only: it never runs on a schedule and
 # is not part of the pull request gate, and the peer range in packages/better-auth/package.json does
-# not follow from it. Both jobs use the runner expression every other CI job uses (vars.CI_RUNNER,
-# GitHub-hosted ubuntu-24.04 by default). The lanes install unlocked registry code, so dispatch it
-# only on a runner that is disposable for each job.
+# not follow from it. The lanes install unlocked registry code. Only dispatch to a
+# verified Rolebook Linux runner that is disposable for each job.
 name: Better Auth compatibility
+run-name: ${{ vars.BETTER_AUTH_COMPAT_RUNNER_LABEL && 'Better Auth compatibility' || 'Skipped - set BETTER_AUTH_COMPAT_RUNNER_LABEL' }}
 'on':
   workflow_dispatch: null
 permissions:
@@ -16,7 +16,8 @@ concurrency:
 jobs:
   resolve:
     name: Resolve Better Auth versions
-    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    if: ${{ vars.BETTER_AUTH_COMPAT_RUNNER_LABEL != '' }}
+    runs-on: [self-hosted, linux, "${{ vars.BETTER_AUTH_COMPAT_RUNNER_LABEL }}"]
     timeout-minutes: 5
     permissions:
       contents: read
@@ -52,7 +53,7 @@ jobs:
     name: Better Auth ${{ matrix.label }}
     needs:
     - resolve
-    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    runs-on: [self-hosted, linux, "${{ vars.BETTER_AUTH_COMPAT_RUNNER_LABEL }}"]
     timeout-minutes: 40
     permissions:
       contents: read

@@ -137,17 +137,22 @@ describe("pinned actionlint", () => {
 		await expect(lintWorkflows(root, installed)).resolves.toMatchObject({ version: "1.7.12" });
 	});
 
-	test("every workflow uses the configurable runner expression defaulting to ubuntu-24.04", async () => {
+	test("each workflow uses its designated runners", async () => {
 		const root = join(import.meta.dir, "..");
 		expect(existsSync(join(root, ".github/actionlint.yaml"))).toBe(false);
 		const expected = "$" + "{{ fromJSON(vars.CI_RUNNER || '\"ubuntu-24.04\"') }}";
-		// npm OIDC trusted publishing and provenance require GitHub-hosted runners and must never
-		// accept a self-hosted runner override via vars.CI_RUNNER. The Better Auth compatibility
-		// matrix is manual only and uses the same runner expression as CI.
-		const hostedOnly = new Set([".github/workflows/npm-publish.yml"]);
+		// npm provenance requires hosted runners. The manual compatibility matrix needs a
+		// separate, disposable self-hosted runner for each job.
+		const overrides = new Map([
+			[".github/workflows/npm-publish.yml", "ubuntu-24.04"],
+			[
+				".github/workflows/better-auth-compat.yml",
+				'[self-hosted, linux, "$' + '{{ vars.BETTER_AUTH_COMPAT_RUNNER_LABEL }}"]',
+			],
+		]);
 		for (const file of await workflowFiles(root)) {
 			const text = readFileSync(join(root, file), "utf8");
-			const requiredRunner = hostedOnly.has(file) ? "ubuntu-24.04" : expected;
+			const requiredRunner = overrides.get(file) ?? expected;
 			for (const match of text.matchAll(/runs-on:\s*(.+)/g)) {
 				expect(`${file}: ${match[1]?.trim()}`).toBe(`${file}: ${requiredRunner}`);
 			}

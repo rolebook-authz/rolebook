@@ -264,10 +264,14 @@ the locked version. `bun run compat:better-auth -- recover` then:
 
 `.github/workflows/better-auth-compat.yml` runs only on manual dispatch (Actions, **Better Auth
 compatibility**, **Run workflow**): never on a schedule and never on pull requests, so it is not part
-of the required gate. Both of its jobs use the runner expression the CI jobs use,
-`fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"')`: GitHub-hosted `ubuntu-24.04` unless `CI_RUNNER`
-names another. The lanes install unlocked registry code, so dispatch it only where each job gets a
-disposable runner; run `bun run compat:better-auth -- run <spec>` locally instead when it does not.
+of the required gate. The lanes install unlocked registry code. Before dispatching, verify that a
+self-hosted Linux runner registered for Rolebook has a dedicated project label, supports Docker
+services and is replaced after each job. Set the repository variable
+`BETTER_AUTH_COMPAT_RUNNER_LABEL` to that label. Both jobs require `self-hosted`, `linux` and
+the configured label. When the variable is empty, the run is named **Skipped** and no job starts.
+There is no hosted fallback. Without a disposable runner, run
+`bun run compat:better-auth -- run <spec>` locally.
+
 Its **Resolve
 Better Auth versions** job turns each lane into an exact version and lists them in the run summary;
 each lane then runs as its own job, named after the lane and the resolved version, with its own
