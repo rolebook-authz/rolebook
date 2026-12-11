@@ -67,6 +67,7 @@ const MODULES: Record<string, string> = {
 	"@clerk/backend": "packages/sharing-clerk/node_modules/@clerk/backend",
 	"@workos-inc/node": "packages/sharing-workos/node_modules/@workos-inc/node",
 	pg: "packages/sharing-postgres/node_modules/pg",
+	postgres: "packages/sharing-postgres/node_modules/postgres",
 	"drizzle-orm": "packages/sharing-postgres/node_modules/drizzle-orm",
 	"@prisma/client-runtime-utils":
 		"packages/sharing-postgres/node_modules/@prisma/client-runtime-utils",
@@ -106,6 +107,7 @@ export const ENTRY_POINTS: readonly {
 	},
 	{ module: "@rolebook/sharing/checkpoints", page: "sharing/checkpoints.mdx" },
 	{ module: "@rolebook/sharing-postgres", page: "sharing-postgres/api.mdx" },
+	{ module: "@rolebook/sharing-postgres/postgres-js", page: "sharing-postgres/api.mdx" },
 	{ module: "@rolebook/sharing-postgres/guardrails", page: "sharing-postgres/api.mdx" },
 	{ module: "@rolebook/sharing-sqlite", page: "sharing-sqlite/api.mdx" },
 	{ module: "@rolebook/sharing-sqlite/bun", page: "sharing-sqlite/api.mdx" },

@@ -10,8 +10,8 @@ if either part fails.
 
 ## Accept a join request
 
-Use the original adapter from your sharing definition, a checked `createPgExecutor(pool)` executor
-and the same `createPostgresLocalIdentityProjection` object that supplied the adapter's
+Use the original adapter from your sharing definition, a checked executor from `createPgExecutor(pool)`
+or [postgres.js](#using-postgresjs), and the same `createPostgresLocalIdentityProjection` object that supplied the adapter's
 `lockEligibleSubjects` and `revalidateAuthorizationFacts` fences. The projection is the authoritative
 identity source for this operation. The writer never calls a remote identity provider.
 With versioned Sharing, use the same executor and matching schema-qualified policy store and fence.
@@ -57,6 +57,51 @@ const result = await writer.execute({
   await tx.apply();
 });
 if (!result.ok) throw new Error(result.code);
+```
+
+## Using postgres.js
+
+Install the optional `postgres` peer (tested with 3.4.9). Pass the pool to the factory once.
+Use this executor for both the resource adapter and any versioned policy store.
+
+```ts
+import postgres from "postgres";
+import { createPostgresJsExecutor } from "@rolebook/sharing-postgres/postgres-js";
+
+declare const connectionString: string;
+const pool = postgres(connectionString);
+const executor = createPostgresJsExecutor(pool);
+```
+
+Rolebook reserves a connection for each attempt and checks `SERIALIZABLE` before your callback.
+Passing a transaction opened with `pool.begin` is unsupported. Your application calls
+`pool.end()` at shutdown. Use the driver's default column names and type conversions.
+Strict list pages, named queries and protected updates still require the checked `pg` executor.
+
+For Drizzle, compile a statement with `.toSQL()` and run its SQL and parameters through the
+callback. Drizzle's postgres.js constructor expects driver options and modifies type parsers
+and serializers. The transaction handle exposes only your context, payload, query and command.
+
+```ts
+import { drizzle } from "drizzle-orm/postgres-js";
+import { pgTable, text } from "drizzle-orm/pg-core";
+import type { PostgresMembershipTransaction } from "@rolebook/sharing-postgres";
+
+const db = drizzle.mock();
+const approvals = pgTable("approvals", {
+  tenant: text("tenant_id"),
+  reviewer: text("reviewer_id"),
+  request: text("request_id"),
+});
+async function approve(tx: PostgresMembershipTransaction) {
+  const { requestId } = tx.payload as { requestId: string };
+  const query = db.insert(approvals).values({
+    tenant: tx.context.tenantId, reviewer: tx.context.actor.id, request: requestId,
+  }).toSQL();
+  if (!query.params.every(value => typeof value === "string")) throw new Error("Expected text");
+  await tx.query(query.sql, query.params);
+  await tx.apply();
+}
 ```
 
 ## Callback contract

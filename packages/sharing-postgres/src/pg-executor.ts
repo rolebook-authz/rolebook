@@ -71,7 +71,7 @@ export class PostgresCommitOutcomeUnknownError extends Error {
 }
 
 /** Server-reported transaction rejection, as opposed to a lost acknowledgement. */
-function commitWasRejected(error: unknown): boolean {
+export function commitWasRejected(error: unknown): boolean {
 	const code = (error as { code?: unknown } | null)?.code;
 	return (
 		typeof code === "string" &&

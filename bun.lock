@@ -349,14 +349,17 @@
         "@types/pg": "^8.23.1",
         "drizzle-orm": "0.45.4",
         "pg": "^8.23.1",
+        "postgres": "3.4.9",
       },
       "peerDependencies": {
         "@rolebook/core": "^1.0.0",
         "@rolebook/guardrails": "^1.0.0",
         "@rolebook/sharing": "^1.0.0",
+        "postgres": "^3.4.9",
       },
       "optionalPeers": [
         "@rolebook/guardrails",
+        "postgres",
       ],
     },
     "packages/sharing-sqlite": {
@@ -1104,6 +1107,8 @@
     "playwright": ["playwright@1.63.0", "", { "dependencies": { "playwright-core": "1.63.0" }, "bin": { "playwright": "cli.js" } }, "sha512-+7ziBLidS4NaNCdt57SUDT+wYmmd5fmiQejUic/kb+YsYSCPyOOE9sebzMjNmQrsnNpDJqd4WHvV/8lfKfUDUg=="],
 
     "playwright-core": ["playwright-core@1.63.0", "", { "bin": { "playwright-core": "cli.js" } }, "sha512-rYCsBF/M5HjUch52bbtVONEFjv6Xu8sm8h72dNlR5bzIE1fvC/bxgspzkjSfU+MweEMmPM8KJebG6nnyxo5mCg=="],
+
+    "postgres": ["postgres@3.4.9", "", {}, "sha512-GD3qdB0x1z9xgFI6cdRD6xu2Sp2WCOEoe3mtnyB5Ee0XrrL5Pe+e4CCnJrRMnL1zYtRDZmQQVbvOttLnKDLnaw=="],
 
     "postgres-array": ["postgres-array@2.0.0", "", {}, "sha512-VpZrUqU5A69eQyW2c5CA1jtLecCsN2U/bD6VilrFDWq5+5UIEVO7nazS3TEcHf1zuPYO/sqGvUvW62g86RXZuA=="],
 

@@ -23,6 +23,7 @@ import {
 	PostgresCommitOutcomeUnknownError,
 } from "./pg-executor.js";
 import { getPostgresPolicyAuthority, samePostgresPolicyFence } from "./policy-store.js";
+import { isPostgresJsExecutor } from "./postgres-js-executor.js";
 import { readAccessInTransaction } from "./reads.js";
 import {
 	type ParameterizedSqlExecutor,
@@ -153,7 +154,7 @@ export function createPostgresMembershipWriter<T extends SharingResourceConfigur
 	const type = db.descriptor.resourceType;
 	const catalog = fixed?.access.resources ?? versioned?.definitionResources;
 	if (
-		!isCheckedPgExecutor(db.sql) ||
+		(!isCheckedPgExecutor(db.sql) && !isPostgresJsExecutor(db.sql)) ||
 		!isPostgresLocalIdentityProjection(projection) ||
 		db.options.lockEligibleSubjects !== projection.lockEligibleSubjects ||
 		db.options.revalidateAuthorizationFacts !== projection.revalidateAuthorizationFacts ||

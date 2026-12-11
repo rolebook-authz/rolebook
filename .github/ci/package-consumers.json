@@ -15,7 +15,8 @@
 		"bun-types": "1.4.3",
 		"react": "19.3.1",
 		"@types/react": "19.3.3",
-		"nanostores": "1.5.5"
+		"nanostores": "1.5.5",
+		"postgres": "3.4.9"
 	},
 	"exports": {
 		"@rolebook/core": {
@@ -167,6 +168,12 @@
 				"profile": "server",
 				"value": "createPostgresApprovalStore",
 				"type": "PostgresApprovalStoreOptions"
+			},
+			"./postgres-js": {
+				"profile": "server",
+				"value": "createPostgresJsExecutor",
+				"type": "PostgresJsClient",
+				"optionalPeers": ["postgres"]
 			}
 		},
 		"@rolebook/teams": {
