@@ -910,6 +910,21 @@ export type SharingCommand<
 		  }
 	);
 
+/** One direct membership change and one application effect share a replay key. */
+export type MembershipCommand<
+	TResources extends SharingResourceConfigurations = SharingResourceConfigurations,
+> = Extract<SharingCommand<TResources>, { kind: "grantRole" | "changeRole" | "revokeMember" }>;
+
+export interface MembershipIntent<
+	TResources extends SharingResourceConfigurations = SharingResourceConfigurations,
+> {
+	readonly context: TenantContext;
+	readonly command: MembershipCommand<TResources>;
+	readonly operation: string;
+	/** Every application input affecting the write, as a canonical JSON value. */
+	readonly payload: unknown;
+}
+
 export type SharingDecision =
 	| { readonly allowed: true; readonly code: "ALLOWED"; readonly decision: AuthorizationDecision }
 	| {

@@ -638,6 +638,13 @@ export function governanceInspectFor(
 	return (type) => governanceInspectPermission(resources, type);
 }
 
+const staticRuntimes = new WeakMap<object, SharingRuntimeView>();
+
+/** Internal. Only a fixed-policy instance can supply its runtime without a policy-store read. */
+export function getStaticTransactionRuntime(instance: object): SharingRuntimeView | undefined {
+	return staticRuntimes.get(instance);
+}
+
 /** Create the deep resource-sharing module. Rolebook remains the only policy evaluator. */
 export function createSharing<TResources extends SharingResourceConfigurations>(
 	options: CreateSharingOptions<TResources>,
@@ -648,7 +655,7 @@ export function createSharing<TResources extends SharingResourceConfigurations>(
 	// sharing.inheritance/1: after every validation, this instance's definition claims its storage
 	// (inheriting for opted-in types, flat otherwise); a conflicting instance throws here.
 	claimDefinitionStorage(definition.resources, definition.policy);
-	return Object.freeze({
+	const instance = Object.freeze({
 		forTenant(context: TenantContext) {
 			return tenantFacade<TResources>(
 				() => runtime,
@@ -673,6 +680,8 @@ export function createSharing<TResources extends SharingResourceConfigurations>(
 		...(shared.decisionAudit && { decisionAuditMetrics: shared.decisionAudit.metrics }),
 		diagnostics: () => shared.diagnostics?.snapshot() ?? disabledSharingDiagnostics(),
 	});
+	staticRuntimes.set(instance, runtime);
+	return instance;
 }
 
 /** The top-level spelling of the tenant-scoped previews: each call binds `{ tenantId, actor }`. */

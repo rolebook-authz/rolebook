@@ -657,3 +657,9 @@ export {
 	remainingMutationBudget,
 	waitWithinMutationBudget,
 } from "../mutation-transaction.js";
+
+// Single-command application transactions use the same capture, validation and planner as execute.
+export { getStaticTransactionRuntime, captureTenantContext } from "../sharing.js";
+export { captureSharingCommand, malformedContext } from "../commands.js";
+export { readState } from "../access.js";
+export { attemptMutation, validateMutationCommand, type MutationPorts } from "../execution.js";

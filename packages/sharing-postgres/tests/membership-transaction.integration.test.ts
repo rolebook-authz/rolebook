@@ -1,0 +1,441 @@
+import { describe, expect, test } from "bun:test";
+import {
+	createSharing,
+	createHmacInvitationTokens,
+	defineSharing,
+	createVersionedSharing,
+	type MembershipIntent,
+	type SharingResourceConfigurations,
+} from "@rolebook/sharing";
+import {
+	createPgExecutor,
+	createPostgresMembershipWriter,
+	createPostgresLocalIdentityProjection,
+	createPostgresSharingAdapter,
+	createPostgresPolicyFence,
+	createPostgresPolicyStore,
+	type PostgresMembershipTransaction,
+	type PgPoolSource,
+} from "../src/index.js";
+import {
+	setup,
+	user,
+	policy,
+	sharingConfig,
+	remote,
+	invitationKey,
+} from "./hierarchy-control-fixture.js";
+import { postgresTestUrl } from "./postgres-gate.js";
+
+const owner = user("alice");
+const member = user("bob");
+const resource = { type: "workspace", id: "w1" };
+function intent(
+	idempotencyKey: string,
+): MembershipIntent<SharingResourceConfigurations<string, `${string}:${string}`>> {
+	return {
+		context: { tenantId: "t1", actor: owner },
+		operation: "accept",
+		payload: { request: "r1" },
+		command: { kind: "grantRole", role: "viewer", resource, subject: member, idempotencyKey },
+	};
+}
+async function effect(tx: PostgresMembershipTransaction) {
+	await tx.query("INSERT INTO effects VALUES ($1)", [tx.context.tenantId]);
+	return tx.apply();
+}
+
+async function fixture(versioned = false, governed = false, enrolled = false) {
+	const lab = await setup();
+	const { schema, pool, descriptors } = lab;
+	let fault: "before" | "after" | undefined;
+	const source: PgPoolSource = {
+		async connect() {
+			const client = await pool.connect();
+			return {
+				release: client.release.bind(client),
+				async query(sql, params) {
+					if (sql === "COMMIT" && fault) {
+						const mode = fault;
+						fault = undefined;
+						await client.query(mode === "after" ? "COMMIT" : "ROLLBACK");
+						throw new Error("lost acknowledgement", { cause: { code: "40001" } });
+					}
+					return client.query(sql, params);
+				},
+			};
+		},
+	};
+	const executor = createPgExecutor(source);
+	const projection = createPostgresLocalIdentityProjection({
+		table: [schema, "identity_projection"],
+	});
+	const adapter = createPostgresSharingAdapter({
+		executor,
+		resource: descriptors.workspace,
+		...(governed ? { governanceGate: { beforeMutation: () => "required" as const } } : {}),
+		lockEligibleSubjects: projection.lockEligibleSubjects,
+		revalidateAuthorizationFacts: projection.revalidateAuthorizationFacts,
+		...(versioned ? { fencePolicy: createPostgresPolicyFence({ schema }) } : {}),
+	});
+	const definition = defineSharing({
+		policy,
+		resources: {
+			workspace: { ...sharingConfig("workspace", adapter), adapter },
+		} as SharingResourceConfigurations<string, `${string}:${string}`>,
+	});
+	const options = {
+		definition,
+		identity: remote,
+		invitationTokens: createHmacInvitationTokens(invitationKey),
+	};
+	const sharing = versioned
+		? await createVersionedSharing({
+				...options,
+				policyStore: createPostgresPolicyStore({ executor, schema }),
+			})
+		: createSharing(options);
+	const writer = createPostgresMembershipWriter({ sharing, adapter, projection });
+	await executor.query("CREATE TABLE effects(tenant_id text)");
+	if (enrolled) await lab.activateTenant();
+	else {
+		await executor.query("INSERT INTO workspace (workspace_id,id,version) VALUES ('t1','w1','v1')");
+		expect(
+			await adapter.initializeResource({
+				tenantId: "t1",
+				resourceId: "w1",
+				actor: owner,
+				owner,
+				occurredAt: new Date(),
+			}),
+		).toBe("applied");
+	}
+	const count = async () => (await executor.query("SELECT * FROM effects")).rowCount;
+	return {
+		lab,
+		adapter,
+		projection,
+		sharing,
+		writer,
+		executor,
+		count,
+		options,
+		fail: (mode: typeof fault) => {
+			fault = mode;
+		},
+	};
+}
+
+const suite = postgresTestUrl ? describe : describe.skip;
+suite("membership transactions", () => {
+	test("grant, change and revoke share a receipt with SQL on a checked connection", async () => {
+		const { lab, writer, adapter, projection, sharing, executor, count } = await fixture();
+		try {
+			expect(() =>
+				createPostgresMembershipWriter({ sharing, adapter, projection: { ...projection } }),
+			).toThrow();
+			const request = intent("grant");
+			const payload = { request: "r1" };
+			let handle: PostgresMembershipTransaction | undefined;
+			const pending = writer.execute({ ...request, payload }, async (tx) => {
+				handle = tx;
+				expect(tx.payload).toEqual({ request: "r1" });
+				expect(
+					(await tx.query("SELECT current_setting('transaction_isolation') AS level")).rows[0]
+						?.level,
+				).toBe("serializable");
+				const before = await tx.query("SELECT pg_backend_pid() AS pid");
+				const result = await effect(tx);
+				expect(await tx.query("SELECT pg_backend_pid() AS pid")).toEqual(before);
+				return result;
+			});
+			payload.request = "changed";
+			expect(await pending).toMatchObject({ code: "APPLIED" });
+			if (!handle) throw new Error("Missing callback");
+			await expect(handle.query("SELECT 1")).rejects.toThrow("ended");
+			expect(await writer.execute(request, effect)).toMatchObject({ code: "ALREADY_APPLIED" });
+			for (const changed of [
+				{ payload },
+				{ operation: "other" },
+				{ command: { ...request.command, expectedSharingRevision: "1" } },
+				{ context: { tenantId: "t1", actor: member } },
+				{ command: { ...request.command, subject: user("nora") } },
+			])
+				expect(await writer.execute({ ...request, ...changed }, effect)).toMatchObject({
+					code: "CONFLICT",
+				});
+			expect(await count()).toBe(1);
+			const change = {
+				...request,
+				command: {
+					kind: "changeRole" as const,
+					resource,
+					subject: member,
+					role: "viewer",
+					expiresAt: new Date(Date.now() + 60000),
+					idempotencyKey: "change",
+				},
+			};
+			expect(await writer.execute(change, effect)).toMatchObject({ code: "APPLIED" });
+			expect(
+				await writer.execute(
+					{
+						...request,
+						command: { kind: "revokeMember", resource, subject: member, idempotencyKey: "remove" },
+					},
+					effect,
+				),
+			).toMatchObject({ code: "APPLIED" });
+			expect(await count()).toBe(3);
+			expect(
+				(
+					await executor.query(
+						`SELECT * FROM "${lab.descriptors.workspace.sharingTablePrefix}_rolebook_audit" WHERE idempotency_key IN ('grant','change','remove')`,
+					)
+				).rowCount,
+			).toBe(3);
+		} finally {
+			await lab.close();
+		}
+	});
+	test("a standalone grant cannot complete the combined intent", async () => {
+		const { lab, projection, writer, executor, count, options } = await fixture();
+		try {
+			const ordinary = createSharing({
+				...options,
+				identity: {
+					...remote,
+					async resolvePrincipal({ tenantId, subject }) {
+						return (
+							await projection.identity.resolvePrincipalInTransaction({
+								tenantId,
+								subject,
+								executor,
+							})
+						).principal;
+					},
+				},
+			});
+			const request = intent("same-key");
+			expect(await ordinary.forTenant(request.context).execute(request.command)).toMatchObject({
+				code: "APPLIED",
+			});
+			expect(await writer.execute(request, effect)).toMatchObject({ code: "CONFLICT" });
+			expect(await count()).toBe(0);
+		} finally {
+			await lab.close();
+		}
+	});
+	test("governance refuses the entire transaction", async () => {
+		const { lab, writer, count } = await fixture(false, true);
+		try {
+			expect(await writer.execute(intent("gated"), effect)).toMatchObject({
+				code: "GOVERNANCE_REQUIRED",
+			});
+			expect(await count()).toBe(0);
+		} finally {
+			await lab.close();
+		}
+	});
+	test("enrolled tenants fail before work", async () => {
+		const { lab, writer } = await fixture(false, false, true);
+		try {
+			let called = false;
+			await expect(
+				writer.execute(intent("blocked"), async () => {
+					called = true;
+				}),
+			).rejects.toMatchObject({ code: "HIERARCHY_UNAVAILABLE" });
+			expect(called).toBe(false);
+		} finally {
+			await lab.close();
+		}
+	});
+	test("versioned policy, identity and command reads use earlier uncommitted writes", async () => {
+		const { lab, writer, executor, count } = await fixture(true);
+		try {
+			await executor.query("UPDATE identity_projection SET eligible=false WHERE id='bob'");
+			expect(
+				await writer.execute(intent("first"), async (tx) => {
+					await tx.query(
+						"UPDATE identity_projection SET eligible=true,revision=revision+1 WHERE tenant_id=$1 AND id='bob'",
+						[tx.context.tenantId],
+					);
+					return effect(tx);
+				}),
+			).toMatchObject({ code: "APPLIED" });
+			expect(await writer.execute(intent("first"), effect)).toMatchObject({
+				code: "ALREADY_APPLIED",
+			});
+			expect(await count()).toBe(1);
+		} finally {
+			await lab.close();
+		}
+	});
+	test("refusal, throw, pending SQL, unexpected commands and misuse never partly commit", async () => {
+		const { lab, writer, count, executor } = await fixture();
+		try {
+			const request = intent("bad");
+			expect(
+				await writer.execute(
+					{
+						...request,
+						command: { ...request.command, expectedSharingRevision: "stale" },
+					},
+					effect,
+				),
+			).toMatchObject({ code: "SHARING_REVISION_CHANGED" });
+			const forbidden = { ...request, context: { tenantId: "t1", actor: user("nora") } };
+			expect(
+				await writer.execute(forbidden, async (tx) => {
+					await effect(tx);
+				}),
+			).toMatchObject({ ok: false });
+			expect(
+				await writer.execute({ ...request, context: { tenantId: "other", actor: owner } }, effect),
+			).toMatchObject({ ok: false });
+			expect(
+				await writer.execute(
+					{ ...request, command: { ...request.command, subject: owner } },
+					effect,
+				),
+			).toMatchObject({ code: "SELF_PROMOTION" });
+			expect(
+				await writer.execute(
+					{
+						...request,
+						command: { ...request.command, kind: "transferOwnership", to: member } as never,
+					},
+					effect,
+				),
+			).toMatchObject({ ok: false });
+			expect(await writer.execute({ ...request, command: null as never }, effect)).toMatchObject({
+				ok: false,
+			});
+			await expect(
+				writer.execute(request, async (tx) => {
+					await effect(tx);
+					throw new Error("undo");
+				}),
+			).rejects.toThrow("undo");
+			await expect(
+				writer.execute(request, async (tx) => {
+					await effect(tx);
+					await tx.apply().catch(() => {});
+				}),
+			).rejects.toThrow("Only one");
+			await expect(
+				writer.execute(request, async (tx) => {
+					await tx.query("INSERT INTO effects VALUES ('bad')");
+				}),
+			).rejects.toThrow("requires apply");
+			await expect(
+				writer.execute(request, async (tx) => {
+					await effect(tx);
+					await tx.query("SELECT 1; COMMIT").catch(() => {});
+				}),
+			).rejects.toThrow("one application");
+			await expect(
+				writer.execute(request, async (tx) => {
+					await effect(tx);
+					void tx.query("SELECT pg_sleep(0.01)");
+				}),
+			).rejects.toThrow("awaited");
+			await expect(
+				writer.execute(request, async (tx) => {
+					await effect(tx);
+					await tx.query("SELECT 1/0").catch(() => {});
+				}),
+			).rejects.toThrow();
+			await expect(
+				writer.execute(request, async (tx) => {
+					await Promise.allSettled([tx.query("SELECT pg_sleep(0.01)"), tx.apply()]);
+				}),
+			).rejects.toThrow("Await each");
+			expect(await count()).toBe(0);
+			await expect(
+				writer.execute(request, async (tx) => {
+					await tx.query("INSERT INTO effects VALUES ('bad')");
+					await tx.query("UPDATE identity_projection SET attributes='[]'::jsonb WHERE id='bob'");
+					await tx.apply().catch(() => {});
+				}),
+			).rejects.toMatchObject({ code: "CONSISTENCY_UNAVAILABLE" });
+			expect(
+				await writer.execute(
+					{ ...request, command: { ...request.command, subject: user("missing") } },
+					effect,
+				),
+			).toMatchObject({ code: "NOT_TENANT_MEMBER" });
+			await executor.query("UPDATE identity_projection SET eligible=false WHERE id='bob'");
+			expect(await writer.execute(request, effect)).toMatchObject({ code: "NOT_TENANT_MEMBER" });
+			expect(await count()).toBe(0);
+		} finally {
+			await lab.close();
+		}
+	});
+	test("a concurrent duplicate runs no second effect, known rollback retries the whole callback", async () => {
+		const { lab, writer, count, executor } = await fixture();
+		try {
+			let runs = 0;
+			const request = intent("race");
+			const run = () =>
+				writer.execute(request, async (tx) => {
+					runs++;
+					await effect(tx);
+					if (runs === 1) {
+						await executor.query(
+							"UPDATE identity_projection SET revision=revision+1 WHERE id='erin'",
+						);
+						// The first attempt's snapshot predates that commit, forcing a real 40001.
+						await tx.query("UPDATE identity_projection SET revision=revision+1 WHERE id='erin'");
+					}
+				});
+			const results = await Promise.all([run(), run()]);
+			expect(results.map((x) => x.code).sort()).toEqual(["ALREADY_APPLIED", "APPLIED"]);
+			expect(runs).toBe(2);
+			expect(await count()).toBe(1);
+		} finally {
+			await lab.close();
+		}
+	});
+	test("loss of commit acknowledgement requires a matching combined record on a fresh checkout", async () => {
+		const { lab, writer, count, fail } = await fixture();
+		try {
+			let runs = 0;
+			const work = (tx: PostgresMembershipTransaction) => {
+				runs++;
+				return effect(tx);
+			};
+			fail("before");
+			await expect(writer.execute(intent("lost"), work)).rejects.toMatchObject({
+				code: "COMMIT_OUTCOME_UNKNOWN",
+			});
+			expect(await count()).toBe(0);
+			fail("after");
+			expect(await writer.execute(intent("confirmed"), work)).toMatchObject({
+				code: "ALREADY_APPLIED",
+			});
+			expect(runs).toBe(2);
+			expect(await count()).toBe(1);
+		} finally {
+			await lab.close();
+		}
+	});
+	test("expiry after apply and a refused command roll back the application write", async () => {
+		const { lab, writer, count, executor } = await fixture();
+		try {
+			await executor.query(
+				"UPDATE identity_projection SET expires_at=clock_timestamp()+interval '1 second' WHERE id='alice'",
+			);
+			expect(
+				await writer.execute(intent("expiry"), async (tx) => {
+					expect(await effect(tx)).toMatchObject({ code: "APPLIED" });
+					await tx.query("SELECT pg_sleep(1.05)");
+				}),
+			).toMatchObject({ code: "CONFLICT" });
+			expect(await count()).toBe(0);
+		} finally {
+			await lab.close();
+		}
+	});
+});

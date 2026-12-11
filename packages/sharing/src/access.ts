@@ -509,8 +509,11 @@ export async function readState(
 	{
 		projection: projected = true,
 		hierarchy,
+		readAccess,
 	}: {
 		readonly projection?: boolean;
+		/** A writer can bind the same adapter read to its open database transaction. */
+		readonly readAccess?: SharingResourceConfiguration["adapter"]["readAccess"];
 		/**
 		 * Read-only decision paths only: the evaluating runtime, so a first-party adapter may serve an
 		 * enrolled tenant from the registered hierarchy. Writers never pass it (enrolled writers stay
@@ -539,7 +542,7 @@ export async function readState(
 	if (projecting && member !== undefined) markMembershipReadTarget(input, member);
 	else if (!projecting) markMembershipReadTarget(input, "all");
 	const { value: state, sawGraph } = await runWithGraphReadScope(() =>
-		configuration.adapter.readAccess(input),
+		readAccess ? readAccess(input) : configuration.adapter.readAccess(input),
 	);
 	if (
 		!state ||

@@ -271,6 +271,8 @@ export type {
 	SharingAdapter,
 	SharingAuditEvent,
 	SharingClock,
+	MembershipCommand,
+	MembershipIntent,
 	SharingCommand,
 	SharingCommandPrecondition,
 	SharingDecision,
