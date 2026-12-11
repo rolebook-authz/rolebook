@@ -58,6 +58,7 @@ import {
 	rootsFromListFiles,
 	type Runner,
 	runCompat,
+	sharedPeerProblems,
 	safeWorkBase,
 	sha512Integrity,
 	streamingRunner,
@@ -1143,6 +1144,39 @@ describe("compatibility runs", () => {
 		symlinkSync(join(directory, "gone"), join(directory, "node_modules", "drizzle-orm"));
 		const peer = { peer: "drizzle-orm", target: drizzle, version: "0.45.4" };
 		expect(() => linkSharedPeers(directory, [peer])).toThrow(/already holds drizzle-orm/);
+		// A copy nested under another package, or in Bun's store, would shadow the link.
+		const peers = [peer];
+		const nested = tempDir("rolebook-ba-nested-");
+		fakeDrizzle(join(nested, "node_modules", "better-auth", "node_modules", "drizzle-orm"));
+		expect(sharedPeerProblems(nested, peers)).toEqual([
+			expect.stringMatching(
+				/already holds drizzle-orm at .*better-auth\/node_modules\/drizzle-orm/,
+			),
+		]);
+		const stored = tempDir("rolebook-ba-stored-");
+		fakeDrizzle(
+			join(stored, "node_modules", ".bun", "drizzle-orm@1.0.0", "node_modules", "drizzle-orm"),
+		);
+		expect(sharedPeerProblems(stored, peers)).toHaveLength(1);
+		// A declared peer range decides whether the workspace's version may be shared.
+		const ranged = tempDir("rolebook-ba-ranged-");
+		const declare = (name: string, range: unknown) =>
+			write(
+				join(ranged, "node_modules", ".bun", "x@1", "node_modules", name, "package.json"),
+				JSON.stringify({ name, version: "1.0.0", peerDependencies: { "drizzle-orm": range } }),
+			);
+		declare("better-auth", "^0.45.2 || >=1.0.0-rc.1 <2.0.0");
+		declare("@better-auth/drizzle-adapter", "^0.45.2");
+		expect(sharedPeerProblems(ranged, peers)).toEqual([]);
+		declare("@better-auth/drizzle-adapter", ">=1.0.0 <2.0.0");
+		expect(sharedPeerProblems(ranged, peers)).toEqual([
+			expect.stringMatching(
+				/@better-auth\/drizzle-adapter at .* declares drizzle-orm ">=1\.0\.0 <2\.0\.0", which excludes the workspace's drizzle-orm@0\.45\.4/,
+			),
+		]);
+		declare("@better-auth/drizzle-adapter", 7);
+		expect(sharedPeerProblems(ranged, peers)).toHaveLength(1);
+		expect(sharedPeerProblems(tempDir("rolebook-ba-empty-"), peers)).toEqual([]);
 		// A scoped peer gets its scope directory.
 		linkSharedPeers(directory, [{ ...peer, peer: "@scope/peer" }]);
 		expect(readlinkSync(join(directory, "node_modules", "@scope", "peer"))).toBe(drizzle);

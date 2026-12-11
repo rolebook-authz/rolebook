@@ -930,6 +930,71 @@ export function linkSharedPeers(installDir: string, peers: readonly SharedPeer[]
 	}
 }
 
+/**
+ * Why the isolated install cannot share `peers`, read from the install itself before anything is
+ * linked. Two things are refused: a copy of the peer anywhere in the install, top level or nested,
+ * which a module beside it would load instead of the workspace's; and an installed package whose
+ * `peerDependencies` range for the peer excludes the workspace's version, a pairing that package
+ * says it does not support. Bun's `.bun` store is walked as directories; links are not followed.
+ */
+export function sharedPeerProblems(installDir: string, peers: readonly SharedPeer[]): string[] {
+	const problems: string[] = [];
+	const visit = (path: string, name: string): void => {
+		let stat: ReturnType<typeof lstatSync>;
+		try {
+			stat = lstatSync(path);
+		} catch {
+			return;
+		}
+		if (peers.some(({ peer }) => peer === name)) {
+			problems.push(
+				`the isolated install already holds ${name} at ${path}; the run shares the workspace's copy and will not load a second one`,
+			);
+			return;
+		}
+		if (!stat.isDirectory()) return;
+		let declared: unknown;
+		try {
+			declared = readJson<{ peerDependencies?: unknown }>(
+				join(path, "package.json"),
+			).peerDependencies;
+		} catch {
+			declared = undefined;
+		}
+		if (typeof declared === "object" && declared !== null) {
+			for (const { peer, version } of peers) {
+				if (!Object.hasOwn(declared, peer)) continue;
+				const range = (declared as Record<string, unknown>)[peer];
+				if (typeof range !== "string" || !Bun.semver.satisfies(version, range))
+					problems.push(
+						`${name} at ${path} declares ${peer} "${String(range)}", which excludes the workspace's ${peer}@${version}; this pairing is not one it supports`,
+					);
+			}
+		}
+		walk(join(path, "node_modules"));
+	};
+	const entries = (directory: string): string[] => {
+		try {
+			return lstatSync(directory).isDirectory() ? readdirSync(directory).sort() : [];
+		} catch {
+			return [];
+		}
+	};
+	function walk(modules: string): void {
+		for (const entry of entries(modules)) {
+			const path = join(modules, entry);
+			if (entry.startsWith("@")) {
+				for (const scoped of entries(path)) visit(join(path, scoped), `${entry}/${scoped}`);
+			} else if (entry.startsWith(".")) {
+				// A store such as Bun's `.bun/<name>@<version>/node_modules`.
+				for (const stored of entries(path)) walk(join(path, stored, "node_modules"));
+			} else visit(path, entry);
+		}
+	}
+	walk(join(installDir, "node_modules"));
+	return problems;
+}
+
 function pointLink(path: string, target: string): void {
 	rmSync(path, { force: true });
 	symlinkSync(target, path);
@@ -1244,6 +1309,8 @@ export async function runCompat(options: CompatOptions): Promise<CompatResult> {
 		await verifyInstalledTarball(installedRoot, resolution, runDir, options.fetchImpl, signal);
 		log(`Installed better-auth@${resolution.version} at ${installedRoot}, matching its tarball`);
 		// After the tarball check, which walks only the better-auth directory.
+		const peerProblems = sharedPeerProblems(installDir, sharedPeers);
+		if (peerProblems.length > 0) fail(peerProblems.join("; "));
 		linkSharedPeers(installDir, sharedPeers);
 		for (const { peer, version, target } of sharedPeers)
 			log(`Shared the workspace's ${peer}@${version} (${target}) with the isolated install`);

@@ -207,7 +207,10 @@ What one run does:
    then linked into the install's `node_modules` from the workspace. The linked copy is the one the
    workspaces resolve, from the workspace's own `node_modules`, so the suites load one `drizzle-orm`
    at the locked version. The run refuses to start when the workspaces resolve no copy or more than
-   one, and refuses an install that already holds a `drizzle-orm`.
+   one. Before linking it reads the install and refuses one that already holds a `drizzle-orm`
+   anywhere, top level or nested, and one where an installed package declares a `drizzle-orm` peer
+   range that excludes the workspace's version: that lane fails instead of reporting a pairing
+   Better Auth does not support.
 6. Points `packages/better-auth/node_modules/better-auth` and
    `packages/sharing-better-auth/node_modules/better-auth` at the install and runs each package's
    cells with `ROLEBOOK_REQUIRE_POSTGRES=1` and plain output (`NO_COLOR=1`, `FORCE_COLOR=0`; colour
