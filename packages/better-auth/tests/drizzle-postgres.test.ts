@@ -667,6 +667,43 @@ describe("Drizzle binding and kit: refusals before any I/O", () => {
 		}
 	});
 
+	test("Drizzle names are compared as PostgreSQL stores them: clipped to 63 bytes at a whole character; a lone surrogate is IDENTITY_SCHEMA_MISMATCH", async () => {
+		const column = { id: text("id").primaryKey() };
+		// A 60-byte Rolebook index name, then a four-byte character PostgreSQL drops (64 bytes).
+		const prefix = "dz".padEnd(27, "x");
+		const created = `${prefix}_rolebook_idempotency_created_idx`;
+		expect(new TextEncoder().encode(created).length).toBe(60);
+		const kitWith = (extra: Record<string, unknown>, kitPrefix: string) =>
+			refusal(
+				createDrizzleBetterAuthSharing(
+					kitOptions(
+						{
+							pool: offlinePool,
+							authBinding: createDrizzlePostgresAuthBinding({
+								db: offlineDb(),
+								schema: { ...pgSchema, ...extra },
+							}),
+						},
+						kitPrefix,
+					),
+				),
+			);
+		const clipped = await kitWith({ clipped: pgTable(`${created}\u{1F600}`, column) }, prefix);
+		expect({ code: clipped.code, named: clipped.message.includes(created) }).toEqual({
+			code: "MODEL_NAME_COLLISION",
+			named: true,
+		});
+		// A two-byte character fits (62 bytes): PostgreSQL keeps it, and nothing collides.
+		expect((await kitWith({ kept: pgTable(`${created}\u00E9`, column) }, prefix)).code).toBe(
+			"DATABASE_MISMATCH",
+		);
+		const lone = await kitWith({ lone: pgTable("lone_\uD800", column) }, "proj");
+		expect({ code: lone.code, message: lone.message }).toEqual({
+			code: "IDENTITY_SCHEMA_MISMATCH",
+			message: expect.stringContaining("lone UTF-16 surrogate"),
+		});
+	});
+
 	test("the identity comparison refuses a standby on either side first, then any differing name, OID or start time", () => {
 		const fails = (pool: Identity, other: Identity) => {
 			try {

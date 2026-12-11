@@ -46,12 +46,14 @@ import {
 } from "../src/index.js";
 import { ormBindingInternals, type OrmProbeQuery } from "../src/orm-binding.js";
 import {
+	assertNoRelationCollision,
 	hasSqlState,
 	migrationRelations,
 	proveSameDatabase,
 	useProofTimeout,
 	verifyIdentitySchema,
 } from "../src/orm-proof.js";
+import { clipCodePoints, pgIdentifier, pgSerialSequenceName } from "../src/pg-identifier.js";
 import {
 	createPostgresBetterAuthSharing,
 	type PostgresBetterAuthSharingKit,
@@ -1276,6 +1278,279 @@ model ${LONG_B} {
 				message: expect.stringContaining("string literal Prisma's parser refuses"),
 			});
 		}
+	});
+
+	test("identifiers are clipped as PostgreSQL clips them: whole characters within 63 bytes, serial sequences by makeObjectName, and a lone surrogate is refused", async () => {
+		const names = [
+			`${"a".repeat(60)}\u{1F600}z`,
+			`${"a".repeat(59)}\u{1F600}z`,
+			`${"b".repeat(61)}€z`,
+			`${"b".repeat(60)}€z`,
+			`${"c".repeat(62)}éz`,
+			`${"c".repeat(61)}éz`,
+			`${"d".repeat(63)}`,
+			`${"é".repeat(40)}`,
+			"short",
+		];
+		// Without the database, the model's own expectations: whole characters, never half a pair.
+		expect(pgIdentifier(names[0] as string)).toBe("a".repeat(60));
+		expect(pgIdentifier(names[1] as string)).toBe(`${"a".repeat(59)}\u{1F600}`);
+		expect(pgIdentifier(names[2] as string)).toBe("b".repeat(61));
+		expect(pgIdentifier(names[4] as string)).toBe("c".repeat(62));
+		expect(pgIdentifier(names[7] as string)).toBe("é".repeat(31));
+		expect(clipCodePoints(`_${"\u{1F600}".repeat(60)}`, 55)).toBe(`_${"\u{1F600}".repeat(54)}`);
+		for (const lone of ["x\uD83D", "\uDE00x", `${"a".repeat(70)}\uD800`]) {
+			const error = await refusal(() => pgIdentifier(lone));
+			expect(error.code).toBe("IDENTITY_SCHEMA_MISMATCH");
+		}
+		const serial = [
+			["t", "id"],
+			["t".repeat(40), "c".repeat(30)],
+			["t".repeat(70), "id"],
+			[`${"t".repeat(26)}\u{1F600}${"t".repeat(20)}`, `${"c".repeat(27)}éc`],
+			[`${"€".repeat(30)}`, `${"é".repeat(20)}`],
+		] as const;
+		if (POSTGRES_URL === undefined) return;
+		const quote = (name: string) => `"${name.replaceAll('"', '""')}"`;
+		// PostgreSQL itself: a text cast to name clips as identifiers are clipped, and a temporary
+		// table's serial column gets the sequence name PostgreSQL chooses.
+		const client = new pg.Client({ connectionString: POSTGRES_URL });
+		await client.connect();
+		try {
+			for (const name of names) {
+				const stored = (await client.query<{ n: string }>("SELECT $1::text::name AS n", [name]))
+					.rows[0]?.n;
+				expect({ name, clipped: pgIdentifier(name) }).toEqual({ name, clipped: stored as string });
+			}
+			for (const [table, column] of serial) {
+				await client.query("BEGIN");
+				try {
+					// In a schema of its own, rolled back with the transaction.
+					const schema = `serial_names_${suffix()}`;
+					await client.query(`CREATE SCHEMA ${schema}`);
+					await client.query(`CREATE TABLE ${schema}.${quote(table)} (${quote(column)} serial)`);
+					const sequence = (
+						await client.query<{ relname: string }>(
+							"SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'S' AND n.nspname = $1",
+							[schema],
+						)
+					).rows.map((row) => row.relname);
+					expect({ table, column, sequence: [pgSerialSequenceName(table, column)] }).toEqual({
+						table,
+						column,
+						sequence,
+					});
+				} finally {
+					await client.query("ROLLBACK");
+				}
+			}
+		} finally {
+			await client.end();
+		}
+	});
+
+	test("a Prisma name PostgreSQL clips to a Rolebook name is MODEL_NAME_COLLISION, whatever the width of the character at the cut", async () => {
+		// <prefix>_rolebook_idempotency_created_idx is an index the Rolebook migrations create; an
+		// implicit many-to-many table _<relation> spelling it and then a character that no longer
+		// fits in 63 bytes is stored by PostgreSQL as exactly that index's name.
+		const created = (prefix: string) => `${prefix}_rolebook_idempotency_created_idx`;
+		const P4 = "_m4".padEnd(27, "x");
+		const P3 = "_m3".padEnd(28, "x");
+		const P2 = "_m2".padEnd(29, "x");
+		const FITS = "_m5".padEnd(27, "x");
+		// A model-derived index: Prisma cuts <table>_<column> to the last whole character within 59
+		// bytes before _idx, here 58 bytes (the two-byte character would end at byte 60).
+		const DX = "dx".padEnd(29, "x");
+		const DX_TABLE = `${DX}_rolebook_idempotency_createdéx`;
+		expect(new TextEncoder().encode(created(P4)).length).toBe(60);
+		expect(new TextEncoder().encode(created(DX)).length).toBe(62);
+		const relation = (name: string, tail: string) => `${name.slice(1)}${tail}`;
+		const joined = (name: string, model: string) => `
+model ${model}A {
+  id String @id
+  bs ${model}B[] @relation("${name}")
+}
+
+model ${model}B {
+  id String @id
+  as ${model}A[] @relation("${name}")
+}
+`;
+		const Clipped = await variant(
+			"clipped-collision",
+			betterAuthModels({
+				extra: `${joined(relation(created(P4), "\u{1F600}z"), "Four")}${joined(relation(created(P3), "€z"), "Three")}${joined(relation(created(P2), "éz"), "Two")}${joined(relation(created(FITS), "é"), "Fits")}
+model DxLong {
+  id String @id
+  at String
+  @@index([at])
+  @@map("${DX_TABLE}")
+}
+`,
+			}),
+		);
+		const authBinding = createPrismaPostgresAuthBinding({ prisma: offlineClient({}, Clipped) });
+		for (const prefix of [P4, P3, P2, DX]) {
+			const error = await refusal(
+				createPrismaBetterAuthSharing(kitOptions({ pool: offlinePool, authBinding }, prefix)),
+			);
+			expect({ prefix, code: error.code, named: error.message.includes(created(prefix)) }).toEqual({
+				prefix,
+				code: "MODEL_NAME_COLLISION",
+				named: true,
+			});
+		}
+		// The two-byte character fits (62 bytes): PostgreSQL keeps it, and nothing collides.
+		const fits = await refusal(
+			createPrismaBetterAuthSharing(kitOptions({ pool: offlinePool, authBinding }, FITS)),
+		);
+		expect(fits.code).toBe("DATABASE_MISMATCH");
+	});
+
+	test.skipIf(!WITH_PG)(
+		"every name prisma migrate diff creates, as PostgreSQL stores it, is in the inventory or derived from it, with characters straddling each cut",
+		async () => {
+			const relations = [
+				// Prisma keeps 55 characters before _AB_pkey and _B_index (here 56 or 57 bytes, so the
+				// name it writes is 64 or 65 bytes and PostgreSQL clips it), and 56 bytes before _A_fkey.
+				`${"s".repeat(10)}é${"s".repeat(50)}`,
+				`${"s".repeat(10)}éé${"s".repeat(50)}`,
+				`${"r".repeat(52)}ézz`,
+				`${"q".repeat(59)}\u{1F600}zz`,
+			];
+			const models = relations
+				.map(
+					(name, at) => `
+model JoinA${at} {
+  id String @id
+  bs JoinB${at}[] @relation("${name}")
+}
+
+model JoinB${at} {
+  id String @id
+  as JoinA${at}[] @relation("${name}")
+}
+`,
+				)
+				.join("");
+			const generated = await prismaVariant(
+				betterAuthModels({
+					extra: `${models}
+model Straddle {
+  id    Int    @id @default(autoincrement())
+  d     Int
+  o     Int    @unique
+  other Peer   @relation(fields: [o], references: [id])
+  @@index([d])
+  @@map("${"x".repeat(58)}éyy")
+}
+
+model Peer {
+  id       Int       @id
+  e        Int
+  straddle Straddle?
+  @@unique([e])
+  @@map("${"u".repeat(57)}€yy")
+}
+`,
+				}),
+			);
+			variants.push(generated.drop);
+			writeFileSync(
+				join(generated.directory, "prisma.config.ts"),
+				`export default { schema: "schema.prisma", datasource: { url: "postgresql://offline@127.0.0.1:9/offline" } };\n`,
+			);
+			const script = prismaCli(
+				[
+					"migrate",
+					"diff",
+					"--from-empty",
+					"--to-schema",
+					"schema.prisma",
+					"--script",
+					"--config",
+					"prisma.config.ts",
+				],
+				generated.directory,
+			).stdout;
+			const written = [
+				...[...script.matchAll(/^CREATE TABLE "([^"\n]*)" \(/gm)].map(
+					(match) => match[1] as string,
+				),
+				...[...script.matchAll(/CONSTRAINT "([^"\n]*)"/g)].map((match) => match[1] as string),
+				...[...script.matchAll(/^CREATE (?:UNIQUE )?INDEX "([^"\n]*)" ON/gm)].map(
+					(match) => match[1] as string,
+				),
+			].filter((name) => /^(_[sqr]|x{58}|u{57})/.test(name));
+			// Each join table and its four constraint and index names, the two tables, their primary
+			// keys, the index, the unique keys and the foreign key.
+			expect(written.length).toBe(relations.length * 5 + 8);
+			expect(written.some((name) => new TextEncoder().encode(name).length > 63)).toBe(true);
+			const client = new pg.Client({ connectionString: POSTGRES_URL });
+			await client.connect();
+			let stored: string[];
+			try {
+				stored = (
+					await client.query<{ n: string[] }>(
+						"SELECT array_agg(x::name::text ORDER BY o) AS n FROM unnest($1::text[]) WITH ORDINALITY AS u(x, o)",
+						[written],
+					)
+				).rows[0]?.n as string[];
+			} finally {
+				await client.end();
+			}
+			const internals = ormBindingInternals(
+				createPrismaPostgresAuthBinding({ prisma: offlineClient({}, generated.PrismaClient) }),
+			);
+			if (internals === undefined) throw new Error("expected the binding's internals");
+			const missed: string[] = [];
+			for (const name of stored) {
+				try {
+					assertNoRelationCollision([{ schema: undefined, name, kind: "index" }], internals);
+					missed.push(name);
+				} catch (error) {
+					expect((error as RolebookConfigurationError).code).toBe("MODEL_NAME_COLLISION");
+				}
+			}
+			expect(missed).toEqual([]);
+			// The serial sequence PostgreSQL names for Straddle.id.
+			const sequence = pgSerialSequenceName(`${"x".repeat(58)}éyy`, "id");
+			expect(
+				(
+					await refusal(() =>
+						assertNoRelationCollision(
+							[{ schema: undefined, name: sequence, kind: "index" }],
+							internals,
+						),
+					)
+				).code,
+			).toBe("MODEL_NAME_COLLISION");
+		},
+	);
+
+	test("a name with a lone surrogate in the client's data model is IDENTITY_SCHEMA_MISMATCH when the kit compares names, never clipped by guess", async () => {
+		const base = offlineClient() as unknown as Record<string, unknown>;
+		const dataModel = base._runtimeDataModel as { models: Record<string, Record<string, unknown>> };
+		const lone = masked(base, {
+			_runtimeDataModel: {
+				...dataModel,
+				models: {
+					...dataModel.models,
+					Lone: {
+						...(Object.values(dataModel.models)[0] as object),
+						dbName: `${"l".repeat(70)}\uD800`,
+					},
+				},
+			},
+		});
+		const authBinding = createPrismaPostgresAuthBinding({ prisma: lone });
+		const error = await refusal(
+			createPrismaBetterAuthSharing(kitOptions({ pool: offlinePool, authBinding }, "ls")),
+		);
+		expect({ code: error.code, message: error.message }).toEqual({
+			code: "IDENTITY_SCHEMA_MISMATCH",
+			message: expect.stringContaining("lone UTF-16 surrogate"),
+		});
 	});
 
 	test("attributes are read only outside string literals and comments: an attribute spelt inside a @default string does not hide the model's @@map from the inventory", async () => {

@@ -508,7 +508,9 @@ the following and writes nothing when a check fails:
   schema, and every table also differs from every enum type there (PostgreSQL gives every table a row
   type of its name, so an enum named like a Rolebook table would fail its `CREATE TABLE`; an enum named
   like a Rolebook index is legal). A name unqualified on either side collides with that name in any
-  schema.
+  schema. Names are compared as PostgreSQL stores them, clipped to 63 bytes of UTF-8 at the last
+  whole character that fits; a name holding a lone UTF-16 surrogate is refused with
+  `IDENTITY_SCHEMA_MISMATCH`.
 
 Construction checks only these. It does not inspect relations outside the Drizzle schema; `apply()`
 validates existing Rolebook tables as on the Kysely setup.
@@ -770,14 +772,21 @@ and the Prisma side's transactions are bounded by it too.
   model's table (`@@ignore` models included), every view, every enum's type (compared with
   Rolebook's tables only: an enum named like a Rolebook index is legal), every implicit
   many-to-many table (`_<relation name>`, the default name `<A>To<B>` of its two models in Prisma's
-  order, with its `_AB_pkey` and `_B_index`, each cut to 63 bytes as Prisma 7.10 cuts them, in the
-  schema of the first of its two models in Prisma's order, as Prisma Migrate places it; only a
+  order, with its `_AB_pkey`, `_B_index`, `_A_fkey` and `_B_fkey`, each cut as Prisma 7.10 cuts
+  it: the table name whole, the part before `_AB_pkey` and `_B_index` to its first 55 characters,
+  and the part before `_A_fkey` and `_B_fkey` to 56 bytes; in the schema of the first of its two models in Prisma's order, as Prisma Migrate places it; only a
   relation whose two fields are both lists: a one-to-many or one-to-one relation has no such table,
   whatever its name; a relation is one name between one pair of models, read from the schema text
   for `@@ignore` models the client leaves out), every explicit
   `map:` name, and every index, key and sequence name Prisma derives from a table and its columns
-  (`<table>_<columns>_idx`, `_key`, `_fkey`, `_seq`, and `<table>_pkey`, cut to PostgreSQL's 63
-  bytes as Prisma does).
+  (`<table>_<columns>_idx`, `_key`, `_fkey`, and `<table>_pkey`, the part before the suffix cut to
+  the last whole character that fits 63 bytes, as Prisma does), and the `<table>_<column>_seq`
+  sequence PostgreSQL names for a `serial` column (it shortens the longer of the two parts first).
+  Every name is compared as PostgreSQL stores it: clipped to 63 bytes of UTF-8 at the last whole
+  character that fits, so a join table whose name is a Rolebook index's name followed by a
+  character that no longer fits collides with that index, whatever the character's width. A name
+  holding a lone UTF-16 surrogate has no UTF-8 spelling and is refused with
+  `IDENTITY_SCHEMA_MISMATCH`.
 
 When a check outlives the budget, the kit refuses with `DATABASE_MISMATCH` and cleans up before it
 returns: the pool connection is rolled back, or destroyed if its statement has not ended within 2

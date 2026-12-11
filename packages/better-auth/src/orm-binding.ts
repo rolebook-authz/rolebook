@@ -44,7 +44,8 @@ export interface OrmRelation {
 	readonly name: string;
 	/**
 	 * A table whose index, key and constraint names the ORM derives itself (Prisma:
-	 * `<table>_<columns><suffix>` and `<table>_pkey`, truncated to 63 bytes): its column names and
+	 * `<table>_<columns><suffix>` and `<table>_pkey`, the part before the suffix cut to the last
+	 * whole character within 63 bytes; and PostgreSQL's `<table>_<column>_seq`): its column names and
 	 * the suffixes. Any such name a migration creates collides too.
 	 */
 	readonly columns?: readonly string[];

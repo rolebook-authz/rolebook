@@ -13,6 +13,13 @@ import {
 	type OrmProbeQuery,
 	type OrmRelation,
 } from "./orm-binding.js";
+import {
+	MAX_IDENTIFIER_BYTES,
+	pgIdentifier,
+	pgSerialSequenceName,
+	utf8Bytes,
+	utf8Width,
+} from "./pg-identifier.js";
 import { quotedTable, type ResolvedBetterAuthTables } from "./tables.js";
 
 /** The `pg` pool surface the proof needs: one checked-out connection at a time. */
@@ -759,62 +766,76 @@ export function migrationRelations(
 	return Object.freeze([...found.values()]);
 }
 
-/** PostgreSQL's identifier limit (`NAMEDATALEN - 1`), in bytes. */
-const MAX_IDENTIFIER_BYTES = 63;
-const UTF8 = new TextEncoder();
-
-function bytes(text: string): number {
-	return UTF8.encode(text).length;
-}
-
 /**
  * Whether `name` is one the ORM derives from the declared table (Prisma's default index and
  * constraint names): `<table>_<columns>` followed by one of the table's suffixes, or `<table>` and
- * `_pkey`, where `<columns>` is one or more of its columns joined by `_`. Prisma truncates the part
- * before the suffix so that the whole name fits PostgreSQL's 63 bytes, so a 63-byte name matches
- * when that part is a prefix of such a sequence.
+ * `_pkey`, where `<columns>` is one or more of its columns joined by `_`. Prisma cuts the part before
+ * the suffix to the last whole character that fits PostgreSQL's 63 bytes with the suffix, so a
+ * shorter name matches when that part is such a cut: a prefix of the full part whose next character
+ * no longer fits. The `_seq` suffix is the sequence PostgreSQL itself names for a `serial` column
+ * (`makeObjectName`), which shortens the table and the column parts separately.
  */
 function derivedName(declared: OrmRelation, name: string): boolean {
 	const derived = declared.derived;
 	if (derived === undefined) return false;
-	const truncated = bytes(name) === MAX_IDENTIFIER_BYTES;
 	const table = declared.name;
+	/** Whether `base` is the cut of a longer part whose next code point is at `next[at]`. */
+	const cutBefore = (base: string, limit: number) => (next: string, at: number) => {
+		const bytes = utf8Bytes(base);
+		return bytes <= limit && bytes + utf8Width(next.codePointAt(at) as number) > limit;
+	};
 	if (name.endsWith("_pkey")) {
 		const base = name.slice(0, -"_pkey".length);
-		if (base === table || (truncated && table.startsWith(base) && base.length > 0)) return true;
+		const cut = cutBefore(base, MAX_IDENTIFIER_BYTES - "_pkey".length);
+		if (
+			base === table ||
+			(base.length < table.length && table.startsWith(base) && cut(table, base.length))
+		)
+			return true;
 	}
 	for (const suffix of derived.suffixes) {
 		if (!name.endsWith(suffix)) continue;
+		if (suffix === "_seq") {
+			for (const column of derived.columns)
+				if (pgSerialSequenceName(table, column) === name) return true;
+			continue;
+		}
 		const base = name.slice(0, -suffix.length);
-		if (base.startsWith(`${table}_`)) {
-			const rest = base.slice(table.length + 1);
-			if (rest.length > 0 && joinsColumns(rest, derived.columns, truncated)) return true;
-		} else if (truncated && `${table}_`.startsWith(base) && base.length > 0) return true;
+		const cut = cutBefore(base, MAX_IDENTIFIER_BYTES - utf8Bytes(suffix));
+		const head = `${table}_`;
+		if (base.startsWith(head)) {
+			if (joinsColumns(base.slice(head.length), derived.columns, cut)) return true;
+		} else if (head.startsWith(base) && cut(head, base.length)) return true;
 	}
 	return false;
 }
 
 /**
- * Whether `text` is one or more of `columns` joined by `_` (a column name may itself hold `_`);
- * with `prefix`, also a proper prefix of such a sequence (a truncated name).
+ * Whether `text` is one or more of `columns` joined by `_` (a column name may itself hold `_`), or,
+ * when `cut(column, at)` says the part was cut before `column`'s code point at `at`, a proper prefix
+ * of such a sequence that ends there (a shortened name).
  */
-function joinsColumns(text: string, columns: readonly string[], prefix: boolean): boolean {
-	const reach: boolean[] = new Array<boolean>(text.length + 1).fill(false);
-	reach[0] = true;
-	for (let at = 0; at < text.length; at++) {
-		if (reach[at] !== true) continue;
+function joinsColumns(
+	text: string,
+	columns: readonly string[],
+	cut: (column: string, at: number) => boolean,
+): boolean {
+	// starts[at]: a column may begin at `at` (the start, or right after a column and its `_`).
+	const starts: boolean[] = new Array<boolean>(text.length + 1).fill(false);
+	starts[0] = true;
+	for (let at = 0; at <= text.length; at++) {
+		if (starts[at] !== true) continue;
+		const rest = text.slice(at);
 		for (const column of columns) {
 			if (column.length === 0) continue;
-			const rest = text.slice(at);
-			// Truncated inside this column (or right after it, before its `_`).
-			if (prefix && (column.startsWith(rest) || `${column}_` === rest)) return true;
-			if (!text.startsWith(column, at)) continue;
-			const end: number = at + column.length;
-			if (end === text.length) reach[end] = true;
-			else if (text[end] === "_") reach[end + 1] = true;
+			if (column === rest) return true;
+			if (rest.length < column.length && column.startsWith(rest) && cut(column, rest.length))
+				return true;
+			if (text.startsWith(column, at) && text[at + column.length] === "_")
+				starts[at + column.length + 1] = true;
 		}
 	}
-	return reach[text.length] === true;
+	return false;
 }
 
 /**
@@ -832,9 +853,16 @@ export function assertNoRelationCollision(
 	internals: OrmBindingInternals,
 ): void {
 	const labels = internals.labels;
-	for (const relation of created)
-		for (const declared of internals.relations) {
-			if (declared.name !== relation.name && !derivedName(declared, relation.name)) continue;
+	// PostgreSQL stores each name clipped to 63 bytes (whole characters), so names are compared as
+	// stored; a name with a lone surrogate is refused (IDENTITY_SCHEMA_MISMATCH) before any match.
+	const stored = internals.relations.map((declared) => {
+		for (const column of declared.derived?.columns ?? []) utf8Bytes(column);
+		return pgIdentifier(declared.name);
+	});
+	for (const relation of created) {
+		const name = pgIdentifier(relation.name);
+		for (const [at, declared] of internals.relations.entries()) {
+			if (stored[at] !== name && !derivedName(declared, name)) continue;
 			// An enum type collides with a table's row type, never with an index.
 			if (declared.kind === "type" && relation.kind !== "table") continue;
 			if (
@@ -848,4 +876,5 @@ export function assertNoRelationCollision(
 				`the Rolebook migrations create "${relation.name}"${relation.schema === undefined ? "" : ` in schema "${relation.schema}"`}, which ${labels.schema} already declares${declared.schema === undefined ? "" : ` in schema "${declared.schema}"`}`,
 			);
 		}
+	}
 }

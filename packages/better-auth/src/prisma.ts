@@ -31,6 +31,7 @@ import {
 } from "./orm-binding.js";
 import { createOrmBetterAuthSharing } from "./orm-factory.js";
 import { boundSql, hasSqlState, PROOF_GRACE_MS, proofTimeout } from "./orm-proof.js";
+import { clipBytes, clipCodePoints, MAX_IDENTIFIER_BYTES, pgIdentifier } from "./pg-identifier.js";
 import type { PostgresBetterAuthSharingKit } from "./postgres.js";
 import { ACTIVITY_SQL, activityText, compiledSelect, recognizedSelect } from "./prisma-activity.js";
 import { supportedPrismaVersion } from "./prisma-version.js";
@@ -646,27 +647,22 @@ function relationNameOf(line: PslText): string | undefined {
 	return name ?? unreadable("attribute @relation whose name: argument is not one string literal");
 }
 
-/** `text` cut to at most `max` UTF-8 bytes, on a character boundary (as PostgreSQL would). */
-function truncateBytes(text: string, max: number): string {
-	let out = text;
-	while (bytesOf(out) > max) out = out.slice(0, -1);
-	return out;
-}
-
-function bytesOf(text: string): number {
-	return new TextEncoder().encode(text).length;
-}
-
 /**
  * What the application's Prisma schema creates by name, for the collision check, schema-qualified:
  *
  * - each model's table (`@@map`, else its name, in `@@schema`, else the adapter's schema), also
  *   for a model with `@@ignore` (Prisma Migrate still manages its table), with its columns, from
  *   which Prisma derives its default index, key, foreign key and sequence names
- *   (`<table>_<columns>_key`, `_idx`, `_fkey`, `_seq`, `<table>_pkey`, truncated to 63 bytes);
+ *   (`<table>_<columns>_key`, `_idx`, `_fkey`, `<table>_pkey`, the part before the suffix cut to
+ *   the last whole character that fits 63 bytes; and the `<table>_<column>_seq` PostgreSQL names
+ *   a `serial` column's sequence);
  * - each view, and each enum's type (`kind: "type"`: it collides only with a table's row type);
- * - each implicit many-to-many table (`_<relation name>`, with its `_AB_pkey`, `_AB_unique` and
- *   `_B_index` indexes, each cut as Prisma 7.10 cuts them to 63 bytes): only a relation whose two
+ * - each implicit many-to-many table (`_<relation name>`, which Prisma 7.10 leaves whole and
+ *   PostgreSQL clips to 63 bytes), with its `_AB_pkey`, `_AB_unique` and `_B_index` indexes (Prisma
+ *   7.10 keeps the first 55 characters, 53 for `_AB_unique`, of `_<relation name>` before the
+ *   suffix, and PostgreSQL clips the result to 63 bytes) and its `_A_fkey` and `_B_fkey` foreign
+ *   keys (the first 56 bytes before the suffix; Prisma 7.10 fails when byte 56 falls inside a
+ *   character, which is modelled as the cut before it, which only refuses more): only a relation whose two
  *   fields are both lists (`Tag[]` on each side, so no explicit relation model holds the foreign
  *   keys). A relation is one relation name between one pair of models (Prisma allows a name to be
  *   reused by unrelated pairs), from the generated data model and, for models and fields it leaves
@@ -692,11 +688,23 @@ function relationsOf(checked: CheckedClient): readonly OrmRelation[] {
 		const base = `_${relation}`;
 		add({
 			schema,
-			name: truncateBytes(base, 63),
+			name: pgIdentifier(base),
 			derived: Object.freeze({ columns: Object.freeze(["A", "B"]), suffixes: PRISMA_SUFFIXES }),
 		});
+		// Prisma 7.10's own cuts (read from the SQL `prisma migrate diff` writes); PostgreSQL then
+		// clips each name to 63 bytes.
 		for (const suffix of ["_AB_pkey", "_AB_unique", "_B_index"])
-			add({ schema, name: `${truncateBytes(base, 63 - suffix.length)}${suffix}` });
+			add({
+				schema,
+				name: pgIdentifier(
+					`${clipCodePoints(base, MAX_IDENTIFIER_BYTES - suffix.length)}${suffix}`,
+				),
+			});
+		for (const suffix of ["_A_fkey", "_B_fkey"])
+			add({
+				schema,
+				name: pgIdentifier(`${clipBytes(base, MAX_IDENTIFIER_BYTES - suffix.length)}${suffix}`),
+			});
 	};
 	const blocks = pslBlocks(checked.inlineSchema);
 	const textSchemas = new Map<string, string>();
