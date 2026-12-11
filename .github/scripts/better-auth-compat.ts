@@ -35,6 +35,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join, relative, resolve, sep } from "node:path";
+import { satisfies as satisfiesNpmRange } from "semver";
 
 export const PACKAGE_NAME = "better-auth";
 export const DEFAULT_REGISTRY = "https://registry.npmjs.org";
@@ -935,37 +936,63 @@ export function linkSharedPeers(installDir: string, peers: readonly SharedPeer[]
  * linked. Two things are refused: a copy of the peer anywhere in the install, top level or nested,
  * which a module beside it would load instead of the workspace's; and an installed package whose
  * `peerDependencies` range for the peer excludes the workspace's version, a pairing that package
- * says it does not support. Bun's `.bun` store is walked as directories; links are not followed.
+ * says it does not support, judged by npm's range rules (`semver`), under which space-separated
+ * comparators must all hold. A copy is recognised by its directory name or its manifest name, so an
+ * aliased one counts. A package or store entry that is a link out of the install (Bun's global
+ * virtual store, for one) is refused too: a module there resolves its imports from its real path
+ * and would not find the linked peer. Links inside the install are not followed; their targets are
+ * walked where they are.
  */
 export function sharedPeerProblems(installDir: string, peers: readonly SharedPeer[]): string[] {
 	const problems: string[] = [];
-	const visit = (path: string, name: string): void => {
+	const inside = `${realpathSync(installDir)}${sep}`;
+	const holds = (name: string | undefined, path: string): boolean => {
+		if (name === undefined || !peers.some(({ peer }) => peer === name)) return false;
+		problems.push(
+			`the isolated install already holds ${name} at ${path}; the run shares the workspace's copy and will not load a second one`,
+		);
+		return true;
+	};
+	/** Whether `path` is a real directory to walk; a link is reported when it leaves the install. */
+	const walkable = (path: string): boolean => {
 		let stat: ReturnType<typeof lstatSync>;
 		try {
 			stat = lstatSync(path);
 		} catch {
-			return;
+			return false;
 		}
-		if (peers.some(({ peer }) => peer === name)) {
-			problems.push(
-				`the isolated install already holds ${name} at ${path}; the run shares the workspace's copy and will not load a second one`,
-			);
-			return;
+		if (stat.isSymbolicLink()) {
+			let real: string | undefined;
+			try {
+				real = realpathSync(path);
+			} catch {
+				real = undefined;
+			}
+			if (real !== undefined && !real.startsWith(inside))
+				problems.push(
+					`${path} links out of the isolated install to ${real}; modules there resolve imports from that path and would not find the shared peer`,
+				);
+			return false;
 		}
-		if (!stat.isDirectory()) return;
-		let declared: unknown;
+		return stat.isDirectory();
+	};
+	const visit = (path: string, name: string): void => {
+		if (holds(name, path)) return;
+		if (!walkable(path)) return;
+		let manifest: { name?: unknown; peerDependencies?: unknown } = {};
 		try {
-			declared = readJson<{ peerDependencies?: unknown }>(
-				join(path, "package.json"),
-			).peerDependencies;
+			manifest = readJson<typeof manifest>(join(path, "package.json"));
 		} catch {
-			declared = undefined;
+			// No readable manifest: nothing declared here, but nested packages are still walked.
 		}
+		if (typeof manifest.name === "string" && manifest.name !== name && holds(manifest.name, path))
+			return;
+		const declared = manifest.peerDependencies;
 		if (typeof declared === "object" && declared !== null) {
 			for (const { peer, version } of peers) {
 				if (!Object.hasOwn(declared, peer)) continue;
 				const range = (declared as Record<string, unknown>)[peer];
-				if (typeof range !== "string" || !Bun.semver.satisfies(version, range))
+				if (typeof range !== "string" || !satisfiesNpmRange(version, range))
 					problems.push(
 						`${name} at ${path} declares ${peer} "${String(range)}", which excludes the workspace's ${peer}@${version}; this pairing is not one it supports`,
 					);
@@ -973,13 +1000,8 @@ export function sharedPeerProblems(installDir: string, peers: readonly SharedPee
 		}
 		walk(join(path, "node_modules"));
 	};
-	const entries = (directory: string): string[] => {
-		try {
-			return lstatSync(directory).isDirectory() ? readdirSync(directory).sort() : [];
-		} catch {
-			return [];
-		}
-	};
+	const entries = (directory: string): string[] =>
+		walkable(directory) ? readdirSync(directory).sort() : [];
 	function walk(modules: string): void {
 		for (const entry of entries(modules)) {
 			const path = join(modules, entry);
@@ -987,7 +1009,8 @@ export function sharedPeerProblems(installDir: string, peers: readonly SharedPee
 				for (const scoped of entries(path)) visit(join(path, scoped), `${entry}/${scoped}`);
 			} else if (entry.startsWith(".")) {
 				// A store such as Bun's `.bun/<name>@<version>/node_modules`.
-				for (const stored of entries(path)) walk(join(path, stored, "node_modules"));
+				for (const stored of entries(path))
+					if (walkable(join(path, stored))) walk(join(path, stored, "node_modules"));
 			} else visit(path, entry);
 		}
 	}

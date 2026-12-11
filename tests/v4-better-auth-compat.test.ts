@@ -1174,9 +1174,33 @@ describe("compatibility runs", () => {
 				/@better-auth\/drizzle-adapter at .* declares drizzle-orm ">=1\.0\.0 <2\.0\.0", which excludes the workspace's drizzle-orm@0\.45\.4/,
 			),
 		]);
+		// npm reads space-separated comparators as "all of them".
+		declare("@better-auth/drizzle-adapter", "^1.0.0 *");
+		expect(sharedPeerProblems(ranged, peers)).toHaveLength(1);
 		declare("@better-auth/drizzle-adapter", 7);
 		expect(sharedPeerProblems(ranged, peers)).toHaveLength(1);
 		expect(sharedPeerProblems(tempDir("rolebook-ba-empty-"), peers)).toEqual([]);
+		// An aliased copy is recognised by its manifest name.
+		const aliased = tempDir("rolebook-ba-aliased-");
+		fakeDrizzle(join(aliased, "node_modules", "orm-v1"), "1.0.0");
+		expect(sharedPeerProblems(aliased, peers)).toEqual([
+			expect.stringMatching(/already holds drizzle-orm at .*orm-v1/),
+		]);
+		// A store entry or package linked out of the install is refused; one linked inside is not.
+		const outside = tempDir("rolebook-ba-outside-");
+		const cache = tempDir("rolebook-ba-cache-");
+		mkdirSync(join(cache, "entry", "node_modules"), { recursive: true });
+		mkdirSync(join(outside, "node_modules", ".bun", "kept@1", "node_modules", "kept"), {
+			recursive: true,
+		});
+		symlinkSync(join(cache, "entry"), join(outside, "node_modules", ".bun", "x@1"));
+		symlinkSync(
+			join(outside, "node_modules", ".bun", "kept@1", "node_modules", "kept"),
+			join(outside, "node_modules", "kept"),
+		);
+		expect(sharedPeerProblems(outside, peers)).toEqual([
+			expect.stringMatching(/x@1 links out of the isolated install/),
+		]);
 		// A scoped peer gets its scope directory.
 		linkSharedPeers(directory, [{ ...peer, peer: "@scope/peer" }]);
 		expect(readlinkSync(join(directory, "node_modules", "@scope", "peer"))).toBe(drizzle);
