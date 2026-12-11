@@ -126,12 +126,17 @@ accepts 2.x: `@rolebook/server`, `@rolebook/client`, `@rolebook/react`, `@rolebo
 `@rolebook/sharing-clerk`, `@rolebook/sharing-workos` and `@rolebook/cli` at `^1.1.0`, and
 `@rolebook/core` at `^1.0.0`.
 
-A package already declared in `package.json` is left as it is. When one of those `@rolebook/*`
-packages may be a release before the one above (its installed version, else the lowest version its
-declared range allows, is older; or its range is one `init` cannot read, such as `latest`), its
-Sharing peer accepts only 1.x, so `init` adds `@rolebook/sharing` at `^1.1.0` instead of `^2.0.0`
-and says so in a note that names each such package, for example "@rolebook/sharing is added at
-^1.1.0, not ^2.0.0, because @rolebook/server@1.1.0 in package.json may only accept Sharing 1.x".
+A package already declared in `package.json`, in `dependencies`, `devDependencies`,
+`optionalDependencies` or `peerDependencies`, is left as it is and never added again. `init`
+also checks every `@rolebook/*` package the project declares, in any of those sections and whether
+or not the recipe adds it, whose Sharing peer only accepts 2.x from a known release: the ones above,
+and `@rolebook/connector` and `@rolebook/sharing-better-auth` from `^1.1.0`, `@rolebook/http` from
+`^1.2.0`, and `@rolebook/teams` from `^1.1.0`. When one of them may be a release before that one
+(its installed version, else the lowest version its declared range allows, is older; or its range
+is one `init` cannot read, such as `latest`), its Sharing peer accepts only 1.x, so `init` adds
+`@rolebook/sharing` at `^1.1.0` instead of `^2.0.0` and says so in a note that names each such
+package, for example "@rolebook/sharing is added at ^1.1.0, not ^2.0.0, because
+@rolebook/better-auth@1.1.0 in package.json may only accept Sharing 1.x".
 Update those packages, then `@rolebook/sharing` to `^2.0.0`, for audience-bound delegation grant
 writes. A declared `@rolebook/sharing` is never changed.
 

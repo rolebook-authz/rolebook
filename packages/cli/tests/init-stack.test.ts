@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runCli } from "../src/cli.js";
+import type { PlannedPackage } from "../src/commands/init.js";
 import type { CliIo } from "../src/io.js";
+import { PACKAGE_RANGES, SHARING_2_FLOORS } from "../src/recipes.js";
 import {
 	detectAuth,
 	detectDatabase,
@@ -254,7 +256,7 @@ describe("init plans", () => {
 	});
 
 	test("Sharing is added at ^2.0.0 for a new project, at 1.x beside a declared companion that predates Sharing 2", async () => {
-		const sharing = (plan: { dependencies: { name: string; range: string }[] }) =>
+		const sharing = (plan: { dependencies: PlannedPackage[] }) =>
 			plan.dependencies.find((pkg) => pkg.name === "@rolebook/sharing");
 		const plan = async (files: Record<string, string | object>) =>
 			(
@@ -324,6 +326,81 @@ describe("init plans", () => {
 			range: "^1.0.0",
 			status: "not-installed",
 		});
+		// Declared in an optional or peer dependency section, Sharing is the project's own too: no
+		// ^2.0.0 install is planned beside it.
+		for (const section of ["optionalDependencies", "peerDependencies"]) {
+			const elsewhere = await plan({
+				"package.json": { [section]: { "@rolebook/sharing": "^1.1.0" } },
+			});
+			expect({ section, sharing: sharing(elsewhere) }).toEqual({
+				section,
+				sharing: { name: "@rolebook/sharing", range: "^1.1.0", status: "not-installed" },
+			});
+			expect(JSON.stringify(elsewhere.install.commands)).not.toContain("@rolebook/sharing@");
+		}
+	});
+
+	test("every declared @rolebook/* package with a Sharing peer is checked against its floor, whatever the recipe and dependency section", async () => {
+		const sharing = (plan: { dependencies: PlannedPackage[] }) =>
+			plan.dependencies.find((pkg) => pkg.name === "@rolebook/sharing");
+		const plan = async (files: Record<string, string | object>) =>
+			(
+				await init(
+					["--json", "--dry-run", "--mode", "sharing", "--db", "postgres", "--auth", "custom"],
+					{ cwd: project(files) },
+				)
+			).json();
+		// Better Auth is outside the custom-auth recipe, yet its declared 1.1.0 only accepts Sharing
+		// 1.x; so do companions no recipe adds (@rolebook/teams, @rolebook/http), in any section.
+		for (const [manifest, pin] of [
+			[{ dependencies: { "@rolebook/better-auth": "1.1.0" } }, "@rolebook/better-auth@1.1.0"],
+			[{ dependencies: { "@rolebook/teams": "^1.0.0" } }, "@rolebook/teams@^1.0.0"],
+			[{ optionalDependencies: { "@rolebook/http": "~1.1.0" } }, "@rolebook/http@~1.1.0"],
+			[{ peerDependencies: { "@rolebook/connector": "1.0.1" } }, "@rolebook/connector@1.0.1"],
+		] as const) {
+			const pinned = await plan({ "package.json": manifest });
+			expect({ pin, sharing: sharing(pinned) }).toEqual({
+				pin,
+				sharing: { name: "@rolebook/sharing", range: "^1.1.0", status: "add" },
+			});
+			const note = pinned.notes.find((text: string) => text.includes("@rolebook/sharing is added"));
+			expect(note).toContain(`because ${pin} in package.json may only accept Sharing 1.x`);
+		}
+		// At or past their floors they accept Sharing 2.
+		for (const manifest of [
+			{ dependencies: { "@rolebook/better-auth": "^1.2.0" } },
+			{ dependencies: { "@rolebook/teams": "^1.1.0" } },
+			{ peerDependencies: { "@rolebook/connector": "^1.1.0" } },
+		]) {
+			expect(sharing(await plan({ "package.json": manifest }))?.range).toBe("^2.0.0");
+		}
+		// A package without a Sharing peer is not a reason to hold Sharing back.
+		expect(
+			sharing(await plan({ "package.json": { dependencies: { "@rolebook/guardrails": "1.0.0" } } }))
+				?.range,
+		).toBe("^2.0.0");
+		// Every workspace package with a Sharing peer has a floor.
+		const packagesDir = join(import.meta.dir, "..", "..");
+		for (const directory of readdirSync(packagesDir)) {
+			const path = join(packagesDir, directory, "package.json");
+			if (!existsSync(path)) continue;
+			const manifest = JSON.parse(readFileSync(path, "utf8")) as {
+				name: string;
+				peerDependencies?: Record<string, string>;
+			};
+			if (manifest.peerDependencies?.["@rolebook/sharing"] !== undefined)
+				expect({
+					name: manifest.name,
+					floor: Object.hasOwn(SHARING_2_FLOORS, manifest.name),
+				}).toEqual({
+					name: manifest.name,
+					floor: true,
+				});
+		}
+		// The floors agree with the ranges a recipe adds.
+		for (const [name, floor] of Object.entries(SHARING_2_FLOORS))
+			if (Object.hasOwn(PACKAGE_RANGES, name))
+				expect({ name, floor }).toEqual({ name, floor: PACKAGE_RANGES[name] as string });
 	});
 
 	test("Better Auth notes its requirements, and --adapter-tests adds the testkit", async () => {

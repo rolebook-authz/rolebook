@@ -49,6 +49,28 @@ export const PACKAGE_RANGES: Readonly<Record<string, string>> = {
 };
 
 /**
+ * Every `@rolebook/*` package with a `@rolebook/sharing` peer, at the first release whose Sharing peer
+ * accepts Sharing 2.x: an earlier release declared in a project accepts only Sharing 1.x. These
+ * match `PACKAGE_RANGES` for the packages a recipe adds.
+ */
+export const SHARING_2_FLOORS: Readonly<Record<string, string>> = Object.freeze({
+	"@rolebook/better-auth": "^1.2.0",
+	"@rolebook/cli": "^1.1.0",
+	"@rolebook/client": "^1.2.0",
+	"@rolebook/connector": "^1.1.0",
+	"@rolebook/http": "^1.2.0",
+	"@rolebook/react": "^1.2.0",
+	"@rolebook/server": "^1.2.0",
+	"@rolebook/sharing-better-auth": "^1.1.0",
+	"@rolebook/sharing-clerk": "^1.1.0",
+	"@rolebook/sharing-postgres": "^1.2.0",
+	"@rolebook/sharing-sqlite": "^1.2.0",
+	"@rolebook/sharing-testkit": "^1.2.0",
+	"@rolebook/sharing-workos": "^1.1.0",
+	"@rolebook/teams": "^1.1.0",
+});
+
+/**
  * The `@rolebook/sharing` range added beside an `@rolebook/*` package the project already declares
  * at a release whose Sharing peer is 1.x only: every Rolebook package accepts Sharing 1.1 and later
  * 1.x releases (the test kit's floor), so the project installs without a peer conflict.

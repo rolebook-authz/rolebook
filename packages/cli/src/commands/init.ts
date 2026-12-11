@@ -7,7 +7,7 @@ import { CliError, type CliIo, EXIT } from "../io.js";
 import { emit } from "../output.js";
 import {
 	CORE_PACKAGE,
-	declaredDependencies,
+	everyDeclaredDependency,
 	type Framework,
 	installedManifest,
 	type Manifest,
@@ -22,6 +22,7 @@ import {
 	recipeFiles,
 	recipePackages,
 	SHARING_1_RANGE,
+	SHARING_2_FLOORS,
 } from "../recipes.js";
 import { safeText } from "../safe.js";
 import {
@@ -427,7 +428,9 @@ async function planPackages(
 	manifest: Manifest,
 	names: readonly string[],
 ): Promise<PlannedPackage[]> {
-	const declared = declaredDependencies(manifest);
+	// A package declared in any dependency section (an optional or peer one included) is the
+	// project's own declaration: it is reported as declared, never planned as a new install.
+	const declared = everyDeclaredDependency(manifest);
 	return Promise.all(
 		names.map(async (name) => {
 			const range = PACKAGE_RANGES[name] as string;
@@ -443,28 +446,26 @@ async function planPackages(
 }
 
 /**
- * The declared `@rolebook/*` packages (beside Core and Sharing) that may be a release before their
- * first one whose Sharing peer accepts Sharing 2, the floor `PACKAGE_RANGES` gives them: the
- * installed version when there is one, else the lowest version the declared range allows. A range
- * this cannot read (`*`, a union, a tag) counts as such a release. Each is named as `name@range`.
+ * Every `@rolebook/*` package the project declares, in any dependency section and whatever the
+ * recipe, that has a Sharing peer (`SHARING_2_FLOORS`) and may be a release before its first one
+ * whose Sharing peer accepts Sharing 2: the installed version when there is one, else the lowest
+ * version the declared range allows. A range this cannot read (`*`, a union, a tag) counts as such
+ * a release. Each is named as `name@version-or-range`, in name order.
  */
-async function sharing1Pins(
-	root: string,
-	planned: readonly PlannedPackage[],
-): Promise<readonly string[]> {
+async function sharing1Pins(root: string, manifest: Manifest): Promise<readonly string[]> {
 	const pins: string[] = [];
-	for (const pkg of planned) {
-		if (pkg.status === "add" || pkg.name === CORE_PACKAGE || pkg.name === "@rolebook/sharing")
-			continue;
-		const floor = PACKAGE_RANGES[pkg.name];
-		if (floor === undefined || !pkg.name.startsWith("@rolebook/")) continue;
-		const installed = (await installedManifest(root, pkg.name))?.manifest.version;
-		const lowest = installed ?? /^[\^~=]?v?(\d+\.\d+\.\d+)$/.exec(pkg.range.trim())?.[1];
+	const declared = everyDeclaredDependency(manifest);
+	for (const name of Object.keys(declared).sort()) {
+		if (!Object.hasOwn(SHARING_2_FLOORS, name)) continue;
+		const floor = SHARING_2_FLOORS[name] as string;
+		const range = declared[name] as string;
+		const installed = (await installedManifest(root, name))?.manifest.version;
+		const lowest = installed ?? /^[\^~=]?v?(\d+\.\d+\.\d+)$/.exec(range.trim())?.[1];
 		const major = Number(lowest?.split(".")[0]);
 		const accepts =
 			lowest !== undefined &&
 			(satisfiesCaret(lowest, floor) === true || major > Number(floor.slice(1).split(".")[0]));
-		if (!accepts) pins.push(`${pkg.name}@${installed ?? pkg.range}`);
+		if (!accepts) pins.push(`${name}@${installed ?? range}`);
 	}
 	return pins;
 }
@@ -631,7 +632,7 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 	// A new project gets Sharing 2. Beside a declared Rolebook package whose release only accepts
 	// Sharing 1.x, Sharing is added at 1.x instead, so the install has no peer conflict.
 	if (dependencies.some((pkg) => pkg.name === "@rolebook/sharing" && pkg.status === "add")) {
-		const pins = await sharing1Pins(root, [...dependencies, ...devDependencies]);
+		const pins = await sharing1Pins(root, manifest);
 		if (pins.length > 0) {
 			dependencies = dependencies.map((pkg) =>
 				pkg.name === "@rolebook/sharing" ? { ...pkg, range: SHARING_1_RANGE } : pkg,
@@ -721,7 +722,7 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 	const nextSteps: string[] = [];
 	// A declared but missing dependency still needs the note: it names the scoped packages to install.
 	if (
-		!Object.hasOwn(declaredDependencies(manifest), CORE_PACKAGE) ||
+		!Object.hasOwn(everyDeclaredDependency(manifest), CORE_PACKAGE) ||
 		(await installedManifest(root, CORE_PACKAGE)) === undefined
 	)
 		nextSteps.push(SCOPED_PACKAGES);

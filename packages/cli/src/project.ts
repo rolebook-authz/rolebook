@@ -7,6 +7,7 @@ export interface Manifest {
 	readonly dependencies?: Readonly<Record<string, string>>;
 	readonly devDependencies?: Readonly<Record<string, string>>;
 	readonly peerDependencies?: Readonly<Record<string, string>>;
+	readonly optionalDependencies?: Readonly<Record<string, string>>;
 	readonly peerDependenciesMeta?: Readonly<Record<string, { readonly optional?: boolean }>>;
 }
 
@@ -49,6 +50,28 @@ export async function installedManifest(
 
 export function declaredDependencies(manifest: Manifest): Record<string, string> {
 	return { ...manifest.devDependencies, ...manifest.dependencies };
+}
+
+/**
+ * Every package the manifest declares in any dependency section (`dependencies`,
+ * `devDependencies`, `optionalDependencies` and `peerDependencies`), with its range: a package
+ * declared in any of them is already part of the project and is never planned as a new install.
+ * When two sections name one package, `dependencies` wins, then `optionalDependencies`, then
+ * `devDependencies`, then `peerDependencies`. Only string ranges are taken.
+ */
+export function everyDeclaredDependency(manifest: Manifest): Record<string, string> {
+	const declared: Record<string, string> = {};
+	for (const section of [
+		manifest.peerDependencies,
+		manifest.devDependencies,
+		manifest.optionalDependencies,
+		manifest.dependencies,
+	]) {
+		if (section === null || typeof section !== "object") continue;
+		for (const [name, range] of Object.entries(section))
+			if (typeof range === "string") declared[name] = range;
+	}
+	return declared;
 }
 
 export type Framework = "next" | "hono" | "express" | "fastify" | "node";
