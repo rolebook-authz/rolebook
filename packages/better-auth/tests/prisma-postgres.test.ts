@@ -1242,6 +1242,42 @@ model ${LONG_B} {
 		expect(declared.filter((name) => name.includes("\\u"))).toEqual([]);
 	});
 
+	test("a relation name with an escape Prisma's schema parser refuses is IDENTITY_SCHEMA_MISMATCH: the client cannot have come from that schema", async () => {
+		const base = offlineClient() as unknown as Record<string, unknown>;
+		const engine = base._engineConfig as Record<string, unknown>;
+		const schema = engine.inlineSchema as string;
+		// Two @@ignore models joined under `name`: only the schema text names them.
+		const withRelation = (name: string) => {
+			const side = (model: string, other: string) =>
+				`model ${model} {\n  id String @id\n  f ${other}[] @relation("${name}")\n  @@ignore\n}\n`;
+			return masked(base, {
+				_engineConfig: {
+					...engine,
+					inlineSchema: `${schema}\n${side("BadEscA", "BadEscB")}\n${side("BadEscB", "BadEscA")}`,
+				},
+			});
+		};
+		// The control: a valid escape is read.
+		createPrismaPostgresAuthBinding({ prisma: withRelation(String.raw`Ok\u004Ab`) });
+		for (const name of [
+			String.raw`Bad\qEscape`,
+			String.raw`Short\u12`,
+			String.raw`Braced\u{4A}`,
+			String.raw`Low\uDC00z`,
+			String.raw`High\uD83Dz`,
+			String.raw`HighThenHigh\uD83D\uD83Dz`,
+		]) {
+			const error = await refusal(() =>
+				createPrismaPostgresAuthBinding({ prisma: withRelation(name) }),
+			);
+			expect({ name, code: error.code, message: error.message }).toEqual({
+				name,
+				code: "IDENTITY_SCHEMA_MISMATCH",
+				message: expect.stringContaining("string literal Prisma's parser refuses"),
+			});
+		}
+	});
+
 	test("an enum named like an index the Rolebook migrations create is legal; one named like a table collides", async () => {
 		const Enums = await variant(
 			"enum-kinds",
