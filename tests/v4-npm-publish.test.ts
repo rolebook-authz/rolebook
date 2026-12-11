@@ -407,6 +407,22 @@ describe("npm-publish verifier and runner", () => {
 		).toThrow(/ambiguous registry lookup/);
 	});
 
+	test("only an explicit npm not-found code establishes registry absence", () => {
+		const spec = "@rolebook/core@1.0.0";
+		const summary = "Upstream returned 404 Not Found during metadata refresh";
+		const classify = (code: string, stderr: string) =>
+			classifyRegistryIntegrityLookup(
+				{ status: 1, stdout: JSON.stringify({ error: { code, summary } }), stderr },
+				spec,
+			);
+		expect(classify("E404", "")).toEqual({ kind: "absent" });
+		expect(() => classify("E503", summary)).toThrow(/ambiguous registry lookup/);
+		expect(() => classify("E404", "npm error code E503")).toThrow(/ambiguous registry lookup/);
+		expect(() =>
+			classifyRegistryIntegrityLookup({ status: 1, stdout: "", stderr: summary }, spec),
+		).toThrow(/ambiguous registry lookup/);
+	});
+
 	test("runs dry-run, real publish with resume, and fails closed on runner/publish/verify errors", async () => {
 		const { dir, integrities } = makeFixtureRelease([
 			{ name: "@rolebook/core", version: "1.0.0" },

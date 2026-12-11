@@ -296,8 +296,19 @@ export function verifyReleaseArtifacts(
 }
 
 function registryNotFound(result: CommandResult): boolean {
-	const output = `${result.stdout}\n${result.stderr}`;
-	return output.includes("E404") || /404 Not Found/i.test(output);
+	// npm view --json writes its error object to stdout. Registry messages can
+	// mention a different HTTP status, so use only npm's reported error code.
+	let code: unknown;
+	try {
+		code = JSON.parse(result.stdout)?.error?.code;
+	} catch {
+		// npm can also report the code only on stderr.
+	}
+	const stderr = result.stderr.trim();
+	const codes = [...stderr.matchAll(/^npm (?:error|ERR!) code (\S+)\r?$/gm)];
+	if (code !== undefined && code !== "E404") return false;
+	if (codes.length > 0) return codes.every((match) => match[1] === "E404");
+	return code === "E404" || stderr === "E404";
 }
 
 export function classifyRegistryIntegrityLookup(
