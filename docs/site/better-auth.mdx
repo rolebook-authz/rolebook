@@ -1169,13 +1169,28 @@ the value of the first read. `createDrizzleBetterAuthSharing()` and
 
 What the copy holds differs by kind of option. Configuration is copied once, while the kit is
 built: the records listed above, `delegated` with its `operations` list, and `listingCursorKey`;
-changing them afterwards changes nothing. Trusted providers are not copied: `inspection` (its
-`audit` and `limiter`), `invitationTokens` (its `issue` and `digest`), `mapWorkspaceAssignments`,
-`delegated.model`, `delegated.registry` and `delegated.resolveAnchor` are taken from the copied
-options object once, but the kit holds those objects and functions by reference and looks their
-methods up when it uses them, exactly as 1.1.0 did, so a provider may be a class instance whose
-methods live on its prototype. Do not mutate or replace a provider's members after the kit is
-built: the kit would use what they hold at the time of each call.
+changing them afterwards changes nothing. Trusted providers are not copied: `inspection`,
+`invitationTokens`, `mapWorkspaceAssignments`, `delegated.model`, `delegated.registry` and
+`delegated.resolveAnchor` are taken from the copied options object once, while the kit is built,
+and the kit holds those objects and functions by reference, exactly as 1.1.0 did, so a provider may
+be a class instance whose methods live on its prototype. When each provider's methods are read
+differs:
+
+- `inspection`: Sharing reads `audit.append` and `limiter.acquire` once, when the Sharing instance
+  is created (while the kit is built, or, with `storage.policyStore`, in `kit.initialize()`), and
+  calls those captured functions on the original `audit` and `limiter` objects. Replacing either
+  method, or `audit` or `limiter` themselves, after that changes nothing; the state those objects
+  hold is still read on each call.
+- `invitationTokens`: `issue` and `digest` are looked up on the provider object each time a token is
+  issued or digested, so replacing them changes what later calls run.
+- `mapWorkspaceAssignments` and `delegated.resolveAnchor` are functions, read once while the kit is
+  built and called on each use.
+- `delegated.model` and `delegated.registry` are read once while the kit is built and must be the
+  frozen objects `createDelegationGrantModel()` and `createDelegationFactRegistry()` return; their
+  members are read on use, but cannot change.
+
+Do not mutate or replace a provider or its members after the kit is built: depending on the
+provider, the change either takes effect on later calls or is ignored.
 
 The factory reads `delegated`, a copy of its `operations` and each of its fields once, before it
 awaits anything, and builds the kit from that copy: changing the object afterwards changes nothing.
