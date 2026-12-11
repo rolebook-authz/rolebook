@@ -39,6 +39,13 @@ Rolebook treats those values as input. A decision says only that the supplied po
 matched; it does not prove identity, tenancy, membership, ownership, resource existence, or
 the freshness of a policy or context value.
 
+The [PostgreSQL authorized key reader](site/sharing-postgres/authorized-keys.mdx) runs trusted
+application SQL inside its read snapshot. The application must constrain each query and join by
+tenant and allowed resource IDs, including an empty set. The query handle cannot enforce those
+predicates or restrict what a SQL function reads. A container grant covers only content the
+application explicitly protects by that container. Keep keys and rows private until the read
+promise resolves so a failed expiry check, identity recheck or commit cannot disclose them.
+
 ## Resource provenance
 
 `trustedResource(ref, ancestors, attributes)` makes an immutable caller-attested snapshot
@@ -423,7 +430,9 @@ directory rejects the request rather than dropping a team, because a dropped tea
 deny.
 
 A separately configured transactional profile may expand a member's direct teams through parent
-teams. Core still receives one deduplicated flat principal list of at most 64 groups. The expansion
+teams. Strict PostgreSQL and SQLite pages take the configured teams from that snapshot's directory
+even when the rest of the identity is resolved before and after the read. Core and the membership
+expiry check use the same teams. Core receives one deduplicated flat principal list of at most 64 groups. The expansion
 is optional and fail-closed: a cycle, a depth above 4, a corrupt row, a missing registry endpoint,
 or a larger closure is unavailable, not a shorter allow. A different valid lineage conflicts;
 duplicate, over-cap, or malformed evidence is unavailable. The profile id is the full

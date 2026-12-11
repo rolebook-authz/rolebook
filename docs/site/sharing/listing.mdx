@@ -28,6 +28,10 @@ for (;;) {
 actor may do at least one thing, with every action's decision. Both calls read each page the same way, with
 the same guarantee, bounds, and errors; this page describes them together and then what differs.
 
+To order posts across all readable projects, use [PostgreSQL authorized keys](/docs/sharing-postgres/authorized-keys).
+The reader checks the complete candidate set and runs your content query in one snapshot.
+It rejects the read if the set exceeds 2,000 candidates.
+
 ## Pages can be empty and not exhausted
 
 The storage adapter returns **candidates**, not decisions: resources the actor owns or is a member of
@@ -137,6 +141,11 @@ exhausted page, exactly as `authorize()` would deny it, whatever the identity ad
 The actor's principal must demonstrably belong to the page's point. There are three ways to supply that
 evidence, and an identity adapter that offers none of them answers `identity_evidence_missing`. Do not assume
 that an identity adapter qualifies because it works for `authorize()`.
+
+With `groupGraph` configured on PostgreSQL or SQLite, the page reads direct and parent teams
+from the directory inside its snapshot. This also applies when Rolebook checks an external
+identity before and after the read. The directory replaces hints for the configured team type.
+A deny from a parent team can therefore override a direct grant.
 
 The identity adapters in `@rolebook/sharing-better-auth`, `@rolebook/sharing-clerk` and
 `@rolebook/sharing-workos`, and a `withTeams()` wrapper from `@rolebook/teams`, offer no page method. To

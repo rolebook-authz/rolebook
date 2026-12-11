@@ -5,6 +5,7 @@
 		"fences",
 		"lifecycle",
 		"membership-transactions",
+		"authorized-keys",
 		"protected-updates",
 		"managed-updates",
 		"managed-deletion",

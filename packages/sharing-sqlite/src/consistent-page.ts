@@ -41,7 +41,10 @@ import {
 } from "./bun-query-executor.js";
 import { eligibilityEvidenceOf, type SqliteEligibilityReader } from "./eligibility.js";
 import { PolicyStoreRowError, SqliteSharingRowError } from "./errors.js";
-import { qualifySqliteResolvedPrincipal } from "./group-graph-fence.js";
+import {
+	qualifySqliteGraphPrincipal,
+	qualifySqliteResolvedPrincipal,
+} from "./group-graph-fence.js";
 import {
 	resolveSqliteLocalIdentityOnce,
 	sqliteHierarchyReadConfiguration,
@@ -200,6 +203,8 @@ export function sqlitePageBackend(
 			const tx = () =>
 				!ended && transaction ? transaction : pageUnavailable("snapshot_unavailable");
 			return {
+				qualifyBracketedPrincipal: (principal) =>
+					qualifySqliteGraphPrincipal(context, tx(), input.tenantId, principal),
 				async begin() {
 					if (ended || running) pageUnavailable("snapshot_unavailable");
 					// The clock lease ends before the data lease opens its snapshot.

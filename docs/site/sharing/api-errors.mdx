@@ -9,6 +9,19 @@ lists every page of the reference.
 
 ## Errors
 
+### `AuthorizedKeyLimitError`
+
+```ts api="@rolebook/sharing"
+class AuthorizedKeyLimitError extends RangeError {
+  readonly code: "AUTHORIZED_KEY_LIMIT_EXCEEDED";
+  readonly limit = 2000;
+  constructor();
+}
+```
+
+An [authorized key read](/docs/sharing-postgres/authorized-keys) found more than 2,000 distinct
+candidates, including denied resources. The application callback receives no partial set.
+
 ### `AccessibleListingError`
 
 ```ts api="@rolebook/sharing"

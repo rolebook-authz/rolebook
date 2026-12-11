@@ -1446,6 +1446,12 @@ class VersionedSession {
 		this.pageBridge = bridge;
 	}
 
+	listingRuntime() {
+		const versioned = this.listing(false);
+		if (!versioned) throw new TypeError("Missing versioned page bridge");
+		return { access: this.active.base.access, versioned };
+	}
+
 	private async describe(
 		context: TenantContext,
 		malformed: boolean,
@@ -1679,6 +1685,7 @@ export async function createVersionedSharing<TResources extends SharingResourceC
 	const api = session.api<TResources>();
 	const bridge: VersionedTransactionRuntime = Object.freeze({
 		policyStore: policyStore,
+		listingRuntime: () => session.listingRuntime(),
 		definitionResources: definition.resources,
 		buildFromStoredState(
 			input: Parameters<VersionedTransactionRuntime["buildFromStoredState"]>[0],

@@ -17,6 +17,7 @@ import {
 	type SharingAdapter,
 	type TenantPrincipal,
 } from "../src/index.js";
+import { synchronizedProjectionSources } from "../src/internal/projection-sources.js";
 import { inProcessIdentity } from "./page-hooks.js";
 import { createPolicyLab, viewer } from "./policy-harness.js";
 
@@ -344,6 +345,63 @@ describe("strict listing: a policy snapshot the bridge refuses is policy_evidenc
 });
 
 describe("page runner and memory: bracketed expiry and backend settlement", () => {
+	test("qualifying bracketed team hints cannot change the requesting actor", async () => {
+		const source = inProcessIdentity(() => principal());
+		const base = backendWith({ kind: "capture", snapshot: {} });
+		const run = createConsistentPageRunner({
+			...base,
+			prepare: () => ({ identityInSnapshot: false }),
+			open: (input, deadline) => ({
+				...base.open(input, deadline),
+				qualifyBracketedPrincipal: async (resolved) => ({
+					...resolved,
+					subject: { ...actor, id: "another" },
+				}),
+			}),
+		});
+		const identity = {
+			...source,
+			resolvePagePrincipal: async () => ({
+				principal: principal(),
+				epoch: "directory",
+				revision: "1",
+				expiryDependencies: [],
+			}),
+		};
+		await expect(
+			run({ tenantId: "t", subject: actor, identity }, async () => "unsafe"),
+		).rejects.toMatchObject({ reason: "identity_evidence_missing" });
+	});
+
+	test("a synchronized identity revoked at commit withholds the buffered result", async () => {
+		const evidence = {
+			...principal(),
+			authorizationFacts: [
+				{ type: "identity", tenantId: "t", subject: actor, values: { fingerprint: "a" } },
+			],
+		};
+		const base = backendWith({
+			kind: "capture",
+			snapshot: { principal: evidence, expiryDependencies: [] },
+		});
+		let committed = false;
+		const run = createConsistentPageRunner({
+			...base,
+			open: (input, deadline) => ({
+				...base.open(input, deadline),
+				async commit() {
+					committed = true;
+				},
+			}),
+		});
+		const identity = inProcessIdentity(() => (committed ? principal(false) : evidence));
+		synchronizedProjectionSources.add(identity);
+		await expect(
+			run({ tenantId: "t", subject: actor, identity }, async () => "private"),
+		).rejects.toMatchObject({ reason: "changed" });
+		expect(committed).toBe(true);
+	});
+
 	test("a bracketed identity expiry before the seal is expiry_crossed; a later one lists", async () => {
 		let now = Date.parse("2026-11-12T12:00:00.000Z");
 		const memory = createMemorySharingAdapter({ clock: { now: () => new Date(now) } });

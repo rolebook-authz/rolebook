@@ -8,9 +8,12 @@ import {
 } from "@rolebook/core";
 import { createCursorSealers } from "../src/cursors.js";
 import {
+	AuthorizedKeyLimitError,
 	createHmacInvitationTokens,
+	createMemoryPolicyStore,
 	createMemorySharingAdapter,
 	createSharing,
+	createVersionedSharing,
 	defineSharing,
 	generateInvitationTokenKey,
 	generateListingCursorKey,
@@ -20,6 +23,7 @@ import {
 	type SharingResourceConfiguration,
 	type TenantPrincipal,
 } from "../src/index.js";
+import { runAuthorizedKeyRead } from "../src/internal/transaction-runtime.js";
 import {
 	listingCandidatePlan,
 	roleGrantsUnconditionally,
@@ -27,7 +31,12 @@ import {
 	roleMayGrantResourceWide,
 } from "../src/prefilter.js";
 import { listingCursorV1 } from "./fixtures/listing-cursor-v1.js";
-import { staticPageIdentity, withPageReads } from "./page-hooks.js";
+import {
+	inProcessIdentity,
+	staticPageIdentity,
+	withPageHooks,
+	withPageReads,
+} from "./page-hooks.js";
 
 const tenantId = "workspace_a";
 const start = new Date("2025-01-01T00:00:00.000Z");
@@ -324,6 +333,122 @@ async function allowedIds(
 	}
 	return found;
 }
+
+describe("complete authorized keys", () => {
+	const context = { tenantId, actor: alice };
+
+	test("Core decides conditional grants, independent allows and applicable denies", async () => {
+		const { sharing, configuration, assignmentsFor, batchSizes } = await createHarness();
+		assignmentsFor.current = scenarios.S3;
+		const ids = await runAuthorizedKeyRead(
+			sharing,
+			configuration.adapter,
+			{ context, type: "project", action: "update" },
+			async (_page, keys) => keys,
+		);
+		expect(ids).toEqual(await allowedIds(sharing, alice, "update"));
+		expect(ids).toContain("r03"); // draft
+		expect(ids).not.toContain("r07"); // published, no other allow
+		expect(ids).toContain("r01"); // published, editor
+		expect(ids).not.toContain("r00"); // draft, team deny
+		expect(batchSizes).toEqual([30]);
+		expect(Object.isFrozen(ids)).toBe(true);
+	});
+
+	test("a versioned read hydrates at most ten batches of 200 and never returns a prefix", async () => {
+		const policyStore = createMemoryPolicyStore();
+		const memory = createMemorySharingAdapter({ fencePolicy: policyStore.fence });
+		const sizes: number[] = [];
+		const adapter = withPageHooks(memory, {
+			afterReadAccessBatch({ input }) {
+				sizes.push(input.resourceIds.length);
+			},
+		});
+		const sharing = await createVersionedSharing({
+			definition: defineSharing({ policy, resources: { project: projectConfiguration(adapter) } }),
+			policyStore,
+			identity: inProcessIdentity(() => principalFor(scenarios.S2)),
+			invitationTokens: createHmacInvitationTokens(generateInvitationTokenKey()),
+			listingCursorKey: generateListingCursorKey(),
+		});
+		function seed(index: number) {
+			const id = resourceId(index);
+			memory.seed({
+				tenantId,
+				resourceId: id,
+				owner,
+				resource: trustedResource({ type: "project", id }, [
+					{ type: "folder", id: "folder" },
+					{ type: "workspace", id: tenantId },
+				]),
+			});
+		}
+		let calls = 0;
+		const read = () =>
+			runAuthorizedKeyRead(
+				sharing,
+				adapter,
+				{ context, type: "project", action: "read" },
+				async (_page, keys) => {
+					calls += 1;
+					return keys;
+				},
+			);
+		for (let index = 0; index < 2_000; index += 1) seed(index);
+		expect(await read()).toHaveLength(2_000);
+		expect(sizes).toEqual(Array(10).fill(200));
+		seed(2_000);
+		await expect(read()).rejects.toBeInstanceOf(AuthorizedKeyLimitError);
+		expect(sizes).toEqual(Array(20).fill(200));
+		expect(calls).toBe(1);
+	}, 15_000);
+
+	test.each(["duplicate", "cursor cycle", "no progress"] as const)(
+		"rejects %s before the application sees keys",
+		async (fault) => {
+			const memory = createMemorySharingAdapter();
+			seedThirty(memory);
+			let step = 0;
+			const adapter = withPageHooks(memory, {
+				mapCandidates() {
+					if (fault === "no progress")
+						return { candidates: [], nextCursor: "c1", exhausted: false };
+					const index = step++;
+					const cursor = fault === "cursor cycle" && index === 2 ? "c0" : `c${index}`;
+					const id = fault === "duplicate" ? "r00" : resourceId(index);
+					return {
+						candidates: [{ resourceId: id, cursor }],
+						nextCursor: cursor,
+						exhausted: index === 2,
+					};
+				},
+			});
+			const sharing = createSharing({
+				definition: defineSharing({
+					policy,
+					resources: { project: projectConfiguration(adapter) },
+				}),
+				identity: inProcessIdentity(() => principalFor(scenarios.S2)),
+				invitationTokens: createHmacInvitationTokens(generateInvitationTokenKey()),
+				listingCursorKey: generateListingCursorKey(),
+			});
+			let called = false;
+			const read = runAuthorizedKeyRead(
+				sharing,
+				adapter,
+				{ context, type: "project", action: "read" },
+				async () => {
+					called = true;
+				},
+			);
+			await expect(read).rejects.toMatchObject({
+				code: fault === "cursor cycle" ? "INVALID_CANDIDATE_PAGE" : "ACCESS_LISTING_UNAVAILABLE",
+			});
+			expect(called).toBe(false);
+			expect(adapter.counters.pages).toBe(1);
+		},
+	);
+});
 
 describe("listing pre-filter", () => {
 	test("P1 differential: pages equal authorize for every scenario, action, limit, and clock", async () => {
