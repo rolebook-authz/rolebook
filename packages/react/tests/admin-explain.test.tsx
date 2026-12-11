@@ -124,9 +124,9 @@ function explained(
 									result: "unknown",
 									children: [],
 									skippedChildren: 0,
-									childrenTruncated: false,
+									childrenTruncated: true,
 								},
-								truncated: false,
+								truncated: true,
 							},
 						},
 					},
@@ -199,7 +199,7 @@ describe("AccessExplainer", () => {
 			"where.all[0]: resource.status equals subject.status → true (SATISFIED)",
 		);
 		expect(rules[0]?.textContent).toContain("where.all[1]: resource.status equals → true");
-		expect(rules[0]?.textContent).toContain("2 more children not shown.");
+		expect(rules[0]?.textContent).toContain("Conditions skipped after the result was known: 2.");
 		expect(rules[0]?.textContent).toContain("The condition trace was shortened.");
 		expect(rules[1]?.textContent).toContain(
 			"Not matched: deny project:write from role guest (assigned directly)",
@@ -207,6 +207,9 @@ describe("AccessExplainer", () => {
 		expect(rules[1]?.textContent).toContain("Condition not evaluated (PERMISSION_MISMATCH).");
 		expect(rules[2]?.textContent).toContain("No condition.");
 		expect(rules[3]?.textContent).toContain("Condition result: unknown.");
+		expect(rules[3]?.textContent).toContain("The condition trace was shortened.");
+		expect(rules[3]?.textContent).not.toContain("Conditions skipped");
+		expect(rules[3]?.textContent).not.toContain("0 more children");
 		expect(rules[4]?.textContent).toContain("Condition result: false.");
 		expect(text).toContain("More rules were evaluated than are shown.");
 		expect(text).toContain("Some condition traces were shortened.");
@@ -259,7 +262,10 @@ describe("AccessExplainer", () => {
 	test("each fixed failure has its own message; server text is never shown", async () => {
 		for (const [code, text] of [
 			["INVALID_REQUEST", "not valid"],
-			["NOT_FOUND_OR_DENIED", "you may not inspect it"],
+			[
+				"NOT_FOUND_OR_DENIED",
+				"Inspection may be disabled, the resource or subject may be unavailable, or you may lack permission to inspect the resource.",
+			],
 			["RATE_LIMITED", "Too many"],
 			["INSPECTION_UNAVAILABLE", "Explanations are unavailable"],
 		] as const) {

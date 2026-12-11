@@ -493,7 +493,7 @@ function NodeView(props: { readonly node: ConditionNode; readonly t: AdminFormat
 					))}
 				</ul>
 			)}
-			{node.skippedChildren > 0 || node.childrenTruncated ? (
+			{node.skippedChildren > 0 ? (
 				<p>{t("explain.node.skipped", { count: node.skippedChildren })}</p>
 			) : null}
 		</li>

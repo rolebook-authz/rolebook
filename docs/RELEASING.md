@@ -74,8 +74,14 @@ Execute a reviewed release plan as follows:
    environment gate. `.github/scripts/npm-publish.ts` verifies `sourceCommit`, `patchSha256`, every
    tarball SHA-256, and every packed manifest before publishing each `.tgz` in `artifacts`
    dependency order with `--access public --provenance --ignore-scripts`.
-4. Confirm `npm view <name> version` and `dist.integrity` match `release-plan.json` (the workflow
-   verifies both after upload).
+4. Confirm each package’s `dist-tags.latest` matches its planned version. Verify the original
+   tarball’s SHA-256 against `release-plan.json`, then compute its SHA-512 SRI and compare it with
+   `npm view <name>@<version> dist.integrity`. If a version is still missing or its `latest` tag has not updated,
+   the verifier repeats registry reads for pending packages only. It makes up to 11 checks with
+   increasing delays capped at one minute (7 minutes 15 seconds of scheduled waiting across the
+   release). A visible version with a different integrity hash fails immediately. After a visibility
+   timeout, rerun the failed job to verify the original artifacts. The job skips versions already
+   published with matching integrity.
 5. Tag the reviewed commit only after those versions match. Tags are not created by
    `release:prepare` or `npm-publish.yml`.
 
