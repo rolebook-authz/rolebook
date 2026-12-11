@@ -494,6 +494,11 @@ export function defineReactMatrix(cell: string, expectedMajor: number): void {
 			const world = await reactWorld();
 			const seen = observer();
 			const view = await mount(world, seen, { scopeContext: "mfa:1" });
+			await settleUntil(
+				() => seen.can?.status === "ready",
+				() => describeObserved(world, seen),
+				"C2 initial permission read",
+			);
 			expect(seen.can?.hint).toBe("allowed");
 			// Hold the old view's next permissions read and forge its answer as "not allowed".
 			const release = deferred<undefined>();
@@ -983,6 +988,11 @@ export function defineReactMatrix(cell: string, expectedMajor: number): void {
 				const world = await reactWorld();
 				const seen = observer();
 				const view = await mount(world, seen, { activity: "visible" });
+				await settleUntil(
+					() => seen.access?.status === "fresh",
+					() => describeObserved(world, seen),
+					"V5 initial visible access",
+				);
 				const ctx = seen.ctx as SharingContextValue;
 				expect(seen.access?.status).toBe("fresh");
 				await view.render({ activity: "hidden" });
@@ -992,7 +1002,11 @@ export function defineReactMatrix(cell: string, expectedMajor: number): void {
 				expect(viewClosed(hiddenRead)).toBe(true);
 				expect(sharingRequests(world).length).toBe(before);
 				await view.render({ activity: "visible" });
-				await settle();
+				await settleUntil(
+					() => sharingRequests(world).length > before && seen.access?.status === "fresh",
+					() => describeObserved(world, seen),
+					"V5 access reloaded after showing the view",
+				);
 				expect(sharingRequests(world).length).toBeGreaterThan(before);
 				expect(seen.access?.status).toBe("fresh");
 				await view.unmount();
