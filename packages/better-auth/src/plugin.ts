@@ -353,9 +353,10 @@ const MEMBER_REMOVAL_UNIDENTIFIED =
  * names no removed member is reported as a skipped cleanup, including a refused removal whose
  * `APIError` an earlier hook replaced with plain JSON (nothing was removed then). A response that
  * names a member, genuine or not, starts the cleanup for the organization and user it names. Each
- * stored grant's revocation rechecks the membership through its fence and is refused for an active
- * member; without grants (and without delegated operations) nothing is attempted or reported. Reading
- * the response is inside the `try`: an accessor that throws is reported, not propagated.
+ * direct resource membership's revocation rechecks the membership through its fence and is refused
+ * for an active member; without direct resource memberships (and without delegated operations)
+ * nothing is attempted or reported. Reading the response is inside the `try`: an accessor that
+ * throws is reported, not propagated.
  *
  * The hook acts only on a dispatch of the organization plugin's own handler: one at a member-removal
  * path whose `operationId` (which Better Auth's endpoint wrapper sets on every HTTP and `auth.api`
