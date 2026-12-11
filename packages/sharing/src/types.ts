@@ -57,6 +57,8 @@ export interface SharingResourceConfiguration<
 	TPermission extends string = string,
 	TAdapter extends SharingAdapter = SharingAdapter,
 > {
+	/** Allow eligible non-owners to remove their own live, deny-free direct membership. */
+	readonly allowLeave?: boolean;
 	readonly memberRoles: Readonly<Record<string, TRole>>;
 	readonly ownershipRole: TRole;
 	readonly actions: Readonly<Record<string, TPermission>>;
@@ -292,6 +294,7 @@ export interface SharingAuditEvent {
 		| "member.granted"
 		| "member.role_changed"
 		| "member.revoked"
+		| "member.left"
 		| "ownership.transferred"
 		| "invitation.issued"
 		| "invitation.consumed"
@@ -675,8 +678,8 @@ export interface SharingAdapter {
 		readonly incarnationId?: string;
 	}): Promise<AuditEventPage | undefined>;
 	/**
-	 * Look up a committed idempotency row. Must not mutate sharing state. Used so
-	 * a former owner can replay `transferOwnership` after live ownership checks fail.
+	 * Look up a committed idempotency row. Must not mutate sharing state. For example, an
+	 * eligible actor can replay `leave` or `transferOwnership` after losing resource access.
 	 */
 	readMutationIdempotency(
 		input: ReadMutationIdempotencyRequest,
@@ -869,6 +872,12 @@ export type SharingCommand<
 				readonly idempotencyKey: string;
 		  }
 		| {
+				/** Remove only the bound actor's own direct membership. */
+				readonly kind: "leave";
+				readonly resource: ResourceKey<TType>;
+				readonly idempotencyKey: string;
+		  }
+		| {
 				readonly kind: "revokeMember";
 				readonly resource: ResourceKey<TType>;
 				readonly subject: ResourceRef;
@@ -913,7 +922,10 @@ export type SharingCommand<
 /** One direct membership change and one application effect share a replay key. */
 export type MembershipCommand<
 	TResources extends SharingResourceConfigurations = SharingResourceConfigurations,
-> = Extract<SharingCommand<TResources>, { kind: "grantRole" | "changeRole" | "revokeMember" }>;
+> = Extract<
+	SharingCommand<TResources>,
+	{ kind: "grantRole" | "changeRole" | "revokeMember" | "leave" }
+>;
 
 export interface MembershipIntent<
 	TResources extends SharingResourceConfigurations = SharingResourceConfigurations,

@@ -332,6 +332,7 @@ interface SharingAuditEvent {
     | "member.granted"
     | "member.role_changed"
     | "member.revoked"
+    | "member.left"
     | "ownership.transferred"
     | "invitation.issued"
     | "invitation.consumed"
@@ -1171,13 +1172,14 @@ const ACCESS_CHANGE_ACTIONS: readonly [
   "member.granted",
   "member.role_changed",
   "member.revoked",
+  "member.left",
   "ownership.transferred",
   "invitation.issued",
   "invitation.consumed"
 ];
 ```
 
-The six audit actions delivered as access changes, in this order. Every other audit action (`invitation.revoked`, `resource.initialized`, `resource.deleted`, `resource.moved`) is never queued.
+The seven audit actions delivered as access changes, in this order. Every other audit action (`invitation.revoked`, `resource.initialized`, `resource.deleted`, `resource.moved`) is never queued.
 
 ### `ACCESS_CHANGE_LIMITS`
 

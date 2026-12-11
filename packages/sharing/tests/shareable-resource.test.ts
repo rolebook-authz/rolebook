@@ -59,6 +59,18 @@ test("resource declarations preserve stored labels and explicit field rules", ()
 		"concrete",
 	);
 });
+test("leave requires a boolean opt-in on the declared resource itself", () => {
+	const inherited = Object.setPrototypeOf({ ...input }, { allowLeave: true });
+	expect(defineShareableResource(inherited).resources.project?.allowLeave).toBeUndefined();
+	const options = { ...input, allowLeave: true };
+	const definition = defineShareableResource(options);
+	options.allowLeave = false;
+	expect(definition.resources.project?.allowLeave).toBe(true);
+	expect(() => defineShareableResource({ ...input, allowLeave: "true" as never })).toThrow(
+		"allowLeave",
+	);
+});
+
 test("custom adapters cannot satisfy startup preflight structurally", () => {
 	const definition = defineShareableResource(input);
 	for (const capability of ["listing", "versioned", "emailInvitations"] as const)

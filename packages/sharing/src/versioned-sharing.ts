@@ -1228,7 +1228,7 @@ class VersionedSession {
 				previewCommand: async (command) =>
 					malformed
 						? Object.freeze({ ok: false as const, code: "NOT_FOUND_OR_DENIED" })
-						: previewCommand(await this.runtimeFor(captured.tenantId), captured, command),
+						: previewCommand(() => this.runtimeFor(captured.tenantId), captured, command),
 				listSubjectAccess: async (input) => {
 					if (malformed)
 						throw new AccessibleListingError("UNKNOWN_RESOURCE_TYPE", "invalid context");

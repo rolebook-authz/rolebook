@@ -2722,6 +2722,27 @@
 					}
 				}
 			},
+			"LeaveCommand": {
+				"type": "object",
+				"additionalProperties": false,
+				"required": [
+					"kind",
+					"resource",
+					"idempotencyKey"
+				],
+				"properties": {
+					"kind": {
+						"type": "string",
+						"const": "leave"
+					},
+					"resource": {
+						"$ref": "#/components/schemas/Ref"
+					},
+					"idempotencyKey": {
+						"$ref": "#/components/schemas/IdempotencyKey"
+					}
+				}
+			},
 			"RevokeMemberCommand": {
 				"type": "object",
 				"additionalProperties": false,
@@ -2876,6 +2897,9 @@
 					},
 					{
 						"$ref": "#/components/schemas/ChangeRoleCommand"
+					},
+					{
+						"$ref": "#/components/schemas/LeaveCommand"
 					},
 					{
 						"$ref": "#/components/schemas/RevokeMemberCommand"
@@ -3655,6 +3679,7 @@
 							"member.granted",
 							"member.role_changed",
 							"member.revoked",
+							"member.left",
 							"ownership.transferred",
 							"invitation.issued",
 							"invitation.consumed",

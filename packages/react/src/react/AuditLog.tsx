@@ -84,7 +84,7 @@ function AuditLogView(props: AuditLogProps): ReactNode {
 			actor: describeSubject(event.actor),
 			action,
 			subject:
-				event.subject === undefined
+				event.action === "member.left" || event.subject === undefined
 					? ""
 					: t("audit.subject", { subject: describeSubject(event.subject) }),
 		});

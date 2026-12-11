@@ -34,6 +34,11 @@ type SharingCommand<
       readonly idempotencyKey: string;
     }
   | {
+      readonly kind: "leave";
+      readonly resource: ResourceKey<TType>;
+      readonly idempotencyKey: string;
+    }
+  | {
       readonly kind: "revokeMember";
       readonly resource: ResourceKey<TType>;
       readonly subject: ResourceRef;
@@ -70,7 +75,7 @@ type SharingCommand<
   );
 ```
 
-The seven commands `execute()` accepts. Role fields take a configured label or a custom role
+The eight commands `execute()` accepts. Role fields take a configured label or a custom role
 label. Any command may carry a [`SharingCommandPrecondition`](#sharingcommandprecondition). See
 [commands](/docs/sharing/commands).
 
@@ -78,7 +83,7 @@ label. Any command may carry a [`SharingCommandPrecondition`](#sharingcommandpre
 
 ```ts api="@rolebook/sharing"
 type MembershipCommand<TResources extends SharingResourceConfigurations = SharingResourceConfigurations> =
-  Extract<SharingCommand<TResources>, { kind: "grantRole" | "changeRole" | "revokeMember"; }>;
+  Extract<SharingCommand<TResources>, { kind: "grantRole" | "changeRole" | "revokeMember" | "leave"; }>;
 ```
 
 The membership operations supported by a [PostgreSQL membership transaction](/docs/sharing-postgres/membership-transactions).

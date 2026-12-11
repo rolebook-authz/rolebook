@@ -40,15 +40,19 @@ function testDatabaseUrl() {
 const owner = user("alice");
 const member = user("bob");
 const resource = { type: "workspace", id: "w1" };
-function intent(
-	idempotencyKey: string,
-): MembershipIntent<SharingResourceConfigurations<string, `${string}:${string}`>> {
+const leave = {
+	context: { tenantId: "t1", actor: member },
+	operation: "leave-workspace",
+	payload: { workspace: resource.id },
+	command: { kind: "leave", resource, idempotencyKey: "leave" },
+} as const;
+function intent(idempotencyKey: string) {
 	return {
 		context: { tenantId: "t1", actor: owner },
 		operation: "accept",
 		payload: { request: "r1" },
 		command: { kind: "grantRole", role: "viewer", resource, subject: member, idempotencyKey },
-	};
+	} satisfies MembershipIntent<SharingResourceConfigurations<string, `${string}:${string}`>>;
 }
 async function effect(tx: PostgresMembershipTransaction) {
 	await tx.query("INSERT INTO effects VALUES ($1)", [tx.context.tenantId]);
@@ -64,6 +68,7 @@ async function createFixture(
 	const lab = await setup();
 	const { schema, pool, descriptors } = lab;
 	let fault: "before" | "after" | undefined;
+	let afterCommit: (() => Promise<unknown>) | undefined;
 	const source: PgPoolSource = {
 		async connect() {
 			const client = await pool.connect();
@@ -74,6 +79,7 @@ async function createFixture(
 						const mode = fault;
 						fault = undefined;
 						await client.query(mode === "after" ? "COMMIT" : "ROLLBACK");
+						if (mode === "after") await afterCommit?.();
 						throw new Error("lost acknowledgement", { cause: { code: "40001" } });
 					}
 					return client.query(sql, params);
@@ -110,7 +116,7 @@ async function createFixture(
 	const definition = defineSharing({
 		policy,
 		resources: {
-			workspace: { ...sharingConfig("workspace", adapter), adapter },
+			workspace: { ...sharingConfig("workspace", adapter), adapter, allowLeave: true },
 		} as SharingResourceConfigurations<string, `${string}:${string}`>,
 	});
 	const options = {
@@ -149,7 +155,8 @@ async function createFixture(
 		executor,
 		count,
 		options,
-		fail: (mode: typeof fault) => {
+		fail: (mode: typeof fault, onCommit?: () => Promise<unknown>) => {
+			afterCommit = onCommit;
 			if (!client) {
 				fault = mode;
 				return;
@@ -167,6 +174,7 @@ async function createFixture(
 					await work(conn);
 					if (mode === "before") throw lost;
 				});
+				await afterCommit?.();
 				throw lost;
 			}) as unknown as typeof begin;
 		},
@@ -263,6 +271,99 @@ suite.each(["pg", "postgres.js"] as const)("membership transactions (%s)", (driv
 					)
 				).rowCount,
 			).toBe(3);
+		} finally {
+			await lab.close();
+		}
+	});
+	test("leave rolls back for the last application admin and replays after losing access", async () => {
+		const { lab, writer, adapter, executor } = await fixture(true);
+		try {
+			const grant = await writer.execute(intent("grant"), (tx) => tx.apply());
+			if (!grant.ok) throw new Error(grant.code);
+			const request = {
+				...leave,
+				command: { ...leave.command, expectedSharingRevision: grant.sharingRevision },
+			};
+			await executor.query("CREATE TABLE admins (tenant_id text, workspace_id text, user_id text)");
+			await executor.query("INSERT INTO admins VALUES ('t1', 'w1', 'bob')");
+			const events = async () => {
+				const page = await adapter.listAuditEvents({ tenantId: "t1", resourceId: "w1", limit: 10 });
+				return page?.events.filter((event) => event.idempotencyKey === "leave");
+			};
+			let runs = 0;
+			const removeAdmin = async (tx: PostgresMembershipTransaction) => {
+				runs++;
+				const { tenantId, actor } = tx.context;
+				const { workspace } = tx.payload as { workspace: string };
+				await tx.query("DELETE FROM admins WHERE tenant_id=$1 AND workspace_id=$2 AND user_id=$3", [
+					tenantId,
+					workspace,
+					actor.id,
+				]);
+				expect(await tx.apply()).toMatchObject({ code: "APPLIED" });
+				const remaining = await tx.query(
+					"SELECT 1 FROM admins WHERE tenant_id=$1 AND workspace_id=$2",
+					[tenantId, workspace],
+				);
+				if (!remaining.rowCount) throw new Error("Last workspace admin");
+			};
+			await expect(writer.execute(request, removeAdmin)).rejects.toThrow("Last workspace admin");
+			expect((await executor.query("SELECT user_id FROM admins")).rows).toEqual([
+				{ user_id: "bob" },
+			]);
+			expect(await events()).toEqual([]);
+			await executor.query("INSERT INTO admins VALUES ('t1', 'w1', 'alice')");
+			const applied = await writer.execute(request, removeAdmin);
+			if (!applied.ok) throw new Error(applied.code);
+			expect(applied.code).toBe("APPLIED");
+			expect((await executor.query("SELECT user_id FROM admins")).rows).toEqual([
+				{ user_id: "alice" },
+			]);
+			expect(
+				await adapter.readAccess({
+					tenantId: "t1",
+					resourceId: "w1",
+					requiredEligibleSubjects: [owner],
+				}),
+			).toMatchObject({ memberships: [] });
+			expect(await writer.execute(request, removeAdmin)).toEqual({
+				...applied,
+				code: "ALREADY_APPLIED",
+			});
+			expect(
+				await writer.execute(
+					{ ...request, context: { tenantId: "t1", actor: owner } },
+					removeAdmin,
+				),
+			).toMatchObject({ code: "CONFLICT" });
+			await executor.query(
+				"UPDATE identity_projection SET eligible=false, revision=revision+1 WHERE tenant_id='t1' AND id='bob'",
+			);
+			expect(await writer.execute(request, removeAdmin)).toMatchObject({
+				code: "NOT_TENANT_MEMBER",
+			});
+			expect(runs).toBe(2);
+			expect(await events()).toMatchObject([
+				{ action: "member.left", actor: member, subject: member },
+			]);
+		} finally {
+			await lab.close();
+		}
+	});
+	test("a lost leave acknowledgement cannot replay to a newly ineligible actor", async () => {
+		const { lab, writer, executor, count, fail } = await fixture();
+		try {
+			expect(await writer.execute(intent("grant"), (tx) => tx.apply())).toMatchObject({
+				code: "APPLIED",
+			});
+			fail("after", () =>
+				executor.query("DELETE FROM identity_projection WHERE tenant_id='t1' AND id='bob'"),
+			);
+			await expect(writer.execute(leave, effect)).rejects.toMatchObject({
+				code: "COMMIT_OUTCOME_UNKNOWN",
+			});
+			expect(await writer.execute(leave, effect)).toMatchObject({ code: "NOT_TENANT_MEMBER" });
+			expect(await count()).toBe(1);
 		} finally {
 			await lab.close();
 		}

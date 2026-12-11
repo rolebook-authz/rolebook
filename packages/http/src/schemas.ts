@@ -28,6 +28,7 @@ const auditActions = [
 	"member.granted",
 	"member.role_changed",
 	"member.revoked",
+	"member.left",
 	"ownership.transferred",
 	"invitation.issued",
 	"invitation.consumed",
@@ -226,6 +227,16 @@ export const SCHEMAS = {
 			},
 		},
 	},
+	LeaveCommand: {
+		type: "object",
+		additionalProperties: false,
+		required: ["kind", "resource", "idempotencyKey"],
+		properties: {
+			kind: kind("leave"),
+			resource: ref("Ref"),
+			idempotencyKey: ref("IdempotencyKey"),
+		},
+	},
 	RevokeMemberCommand: {
 		type: "object",
 		additionalProperties: false,
@@ -289,6 +300,7 @@ export const SCHEMAS = {
 		oneOf: [
 			ref("GrantRoleCommand"),
 			ref("ChangeRoleCommand"),
+			ref("LeaveCommand"),
 			ref("RevokeMemberCommand"),
 			ref("TransferOwnershipCommand"),
 			ref("IssueInvitationCommand"),

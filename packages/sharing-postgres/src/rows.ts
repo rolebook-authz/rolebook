@@ -193,6 +193,7 @@ const AUDIT_ACTIONS: ReadonlySet<string> = new Set<SharingAuditEvent["action"]>(
 	"member.granted",
 	"member.role_changed",
 	"member.revoked",
+	"member.left",
 	"ownership.transferred",
 	"invitation.issued",
 	"invitation.consumed",
@@ -249,6 +250,7 @@ export function auditEventFrom(
 		!occurredAt ||
 		!idempotencyKey ||
 		(hasSubject && !subject) ||
+		(action === "member.left" && (subject?.type !== actor.type || subject.id !== actor.id)) ||
 		!invitationId ||
 		!fromTenantId ||
 		!toTenantId ||

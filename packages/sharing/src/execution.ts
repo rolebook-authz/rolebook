@@ -1,6 +1,7 @@
 import type { ResourceRef, RoleAssignment } from "@rolebook/core";
 import {
 	bindPrincipal,
+	canonicalOutcome,
 	deniedWithoutAccess,
 	flatDecisionRefused,
 	lacksResourcePermission,
@@ -14,6 +15,7 @@ import {
 	type CapturedSharingCommand,
 	captureSharingCommand,
 	commandFingerprintPayload,
+	memberSubjectOf,
 	validAuditEventId,
 	validOpaqueId,
 } from "./commands.js";
@@ -475,6 +477,11 @@ export function validateMutationCommand(
 	configuration: SharingResourceConfiguration,
 	actor: ResourceRef,
 ): SharingMutationResult | undefined {
+	if (
+		command.kind === "leave" &&
+		(!Object.hasOwn(configuration, "allowLeave") || configuration.allowLeave !== true)
+	)
+		return invalidMutation("NOT_FOUND_OR_DENIED");
 	const role = "role" in command ? command.role : undefined;
 	if (role !== undefined && !Object.hasOwn(configuration.memberRoles, role)) {
 		return invalidMutation("ROLE_NOT_ALLOWED");
@@ -517,7 +524,7 @@ function readIdempotencyReplay(
  * is unchanged. Applying the same decision twice is stable.
  *
  * ROLEBOOK-111: a graph read replaces requested team principals with the directory's lineage, so a
- * `changeRole`/`revokeMember` snapshot is usable only when its decision attests that the changed
+ * `changeRole`/`revokeMember`/`leave` snapshot is usable only when its decision attests that the changed
  * member's own row was read (selected exactly, or every row unprojected). Without that attestation
  * (a forwarding adapter that copied the input and dropped Sharing's read mark, or an adapter that
  * predates it) the member's current role may be missing and the delegation ceiling would see
@@ -636,7 +643,7 @@ function copyRef(ref: ResourceRef): ResourceRef {
  * The synchronous verdict of `authorizeMutationSynchronously`: either settled
  * (`undefined` authorized, or a refusal/success result), or decidable only once
  * the idempotency record is read. A `replay` verdict is returned ONLY on paths
- * that always end with that read (a denied own-group revocation, a transfer the
+ * that always end with that read (a denied leave or own-group revocation, a transfer the
  * actor may not freshly make), and its `finish` judges exclusively what was
  * observed synchronously — the decision and the precomputed denial — so a
  * provider mutation during the replay read cannot rewrite the answer, and the
@@ -649,8 +656,46 @@ type SynchronousAuthorization =
 			readonly finish: (replay: ReadMutationIdempotencyResult) => SharingMutationResult;
 	  };
 
+/**
+ * Only the target resource's direct row can be left. Even a conditional or inherited deny
+ * could protect access granted elsewhere, so removing one is never a self-service operation.
+ */
+function authorizeLeave(
+	access: SharingAccess,
+	actor: ResourceRef,
+	configuration: SharingResourceConfiguration,
+	state: SharingAccessSnapshot,
+	principal: TenantPrincipal,
+	expiries: Set<number>,
+): SharingMutationResult | undefined {
+	if (!sameRef(principal.subject, actor)) return invalidMutation("NOT_TENANT_MEMBER");
+	if (sameRef(state.ownership.subject, actor)) return invalidMutation("OWNER_TRANSFER_REQUIRED");
+	const rows = state.memberships.filter((row) => sameRef(row.subject, actor));
+	const [membership] = rows;
+	if (!membership || rows.length !== 1) return invalidMutation("NOT_FOUND_OR_DENIED");
+	const now = access.clock.now().getTime();
+	const end = membershipEnd(membership);
+	if (!validEpochMs(now) || !(end > now)) return invalidMutation("NOT_FOUND_OR_DENIED");
+	const label = membership.role;
+	const role = typeof label === "string" ? memberPolicyRole(configuration, label) : undefined;
+	if (role === undefined || roleHasDeny(access.policy, role))
+		return invalidMutation("SELF_PROMOTION");
+	// Keep the hierarchy, expiry and Core input checks. Either ordinary decision is valid here:
+	// the actor needs no management permission to give up a deny-free membership.
+	const binding = bindPrincipal(access, configuration, state, principal);
+	const decision = binding?.bound.check({
+		permission: configuration.management.members,
+		resource: state.resource,
+	});
+	if (canonicalOutcome(decision) === undefined) return invalidMutation("NOT_FOUND_OR_DENIED");
+	// A revoke can clean up an expired row, but a leave must still be live at the writer's seal.
+	if (end !== Infinity) expiries.add(Math.floor(end));
+	return undefined;
+}
+
 function authorizeMutationSynchronously(
 	access: SharingAccess,
+	actor: ResourceRef,
 	command: CapturedSharingCommand,
 	configuration: SharingResourceConfiguration,
 	state: SharingAccessSnapshot,
@@ -660,6 +705,17 @@ function authorizeMutationSynchronously(
 	const settled = (result: SharingMutationResult | undefined): SynchronousAuthorization =>
 		Object.freeze({ kind: "settled" as const, result });
 	if (command.kind === "acceptInvitation") return settled(undefined);
+	if (command.kind === "leave") {
+		const denial = authorizeLeave(access, actor, configuration, state, principal, expiries);
+		if (!denial) return settled(undefined);
+		// A successful leave removed its own authority. Only this actor's exact replay may
+		// override the fresh denial; a different fingerprint must not disclose a stored key.
+		return Object.freeze({
+			kind: "replay" as const,
+			finish: (replay) =>
+				replay.status === "already_applied" ? successfulMutation(replay) : denial,
+		});
+	}
 	const permission =
 		command.kind === "transferOwnership"
 			? configuration.management.ownership
@@ -1274,8 +1330,7 @@ export async function attemptMutation(
 ): Promise<SharingMutationResult | undefined> {
 	const resolved = await ports.principal(context, context.actor, "actor");
 	if (!resolved) return invalidMutation("NOT_TENANT_MEMBER");
-	const member =
-		command.kind === "changeRole" || command.kind === "revokeMember" ? command.subject : undefined;
+	const member = command.kind === "grantRole" ? undefined : memberSubjectOf(command, context.actor);
 	const state = await ports.readState(context, command.resource, configuration, resolved, member);
 	// No token is valid for a missing resource. Answering as for a wrong token keeps acceptance from
 	// telling an existing resource from a missing one.
@@ -1295,7 +1350,7 @@ export async function attemptMutation(
 	// Bind the actor and owner references authorization observes, copied now:
 	// every later ownership judgment uses these, never the rewritable
 	// snapshot or principal objects.
-	const actorRef = copyRef(qualified.subject);
+	const actorRef = command.kind === "leave" ? context.actor : copyRef(qualified.subject);
 	const ownerRef = copyRef(state.ownership.subject);
 	// Seal this attempt's authorization observation BEFORE any binding:
 	// the actor's fact list as qualified (and, on an inherited snapshot,
@@ -1322,6 +1377,7 @@ export async function attemptMutation(
 	// permission decision from the checks that rest on it.
 	const authorization = authorizeMutationSynchronously(
 		access,
+		context.actor,
 		command,
 		configuration,
 		snapshot,
@@ -1377,7 +1433,8 @@ export async function attemptMutation(
 		relevantGroups: groupsAffectingMutationBase(
 			principal,
 			snapshot,
-			!ownerRecovery(command, snapshot, principal),
+			// A leave never relies on a group's membership on this resource.
+			command.kind !== "leave" && !ownerRecovery(command, snapshot, principal),
 		),
 		identityFenceOk: fenceIdentityAssignments(principal, snapshot, instant, expiries),
 		factExpiries: mergeFactExpiryObservations(
@@ -1789,6 +1846,7 @@ function capturePreviewGate(
 	member: ResourceRef | undefined,
 	instant: number,
 	inherited: boolean,
+	leaving: boolean,
 ): PreviewGateCapture {
 	// The gate-live ends judge the principal's seal observation, read from
 	// its lookup — never another read of an original fact's `expiresAt`.
@@ -1802,6 +1860,8 @@ function capturePreviewGate(
 		member === undefined
 			? undefined
 			: state.memberships.find((entry) => sameRef(entry.subject, member));
+	// A leave depends on its row remaining live through the last closing read.
+	if (leaving && memberRow) ends.push(membershipEnd(memberRow));
 	return Object.freeze({
 		resourceVersion: state.resourceVersion,
 		sharingRevision: state.sharingRevision,
@@ -1843,7 +1903,7 @@ const NO_REPLAY_READ = Promise.resolve.bind(Promise, MISSING_REPLAY) as Mutation
 /**
  * Every check `execute` runs for one captured command (not `acceptInvitation`) before it writes, in
  * the same order and on one resource snapshot: the command checks, the actor's tenant membership,
- * the management-permission check, self-promotion, self-revocation through a group, the
+ * the management-permission or direct leave check, self-promotion, self-revocation through a group, the
  * delegation ceiling, the caller's `expectedSharingRevision`, the mutation's own preparation
  * (target resolution and eligibility, `GROUP_CANNOT_OWN`, expiry and invitation bounds) and the
  * owner-only rule for a deny-bearing role given to a group. No idempotency record is read (a
@@ -1872,7 +1932,8 @@ export async function previewMutationAuthorization(
 	if (
 		flatDecisionRefused(baseAccess, command.resource.type) ||
 		(configuration.adapter.governanceGate &&
-			GOVERNANCE_FOUNDATION_COMMAND_KINDS.some((kind) => kind === command.kind))
+			(command.kind === "leave" ||
+				GOVERNANCE_FOUNDATION_COMMAND_KINDS.some((kind) => kind === command.kind)))
 	)
 		return refused("PREVIEW_UNAVAILABLE");
 	const entry = hierarchyReadEntry(configuration.adapter);
@@ -1889,11 +1950,7 @@ export async function previewMutationAuthorization(
 	// snapshot: their direct row is then observed at the same read point as the actor's
 	// authority, so no later read can mix a second observation into the answer.
 	const member =
-		command.kind === "grantRole" || command.kind === "changeRole" || command.kind === "revokeMember"
-			? command.subject
-			: command.kind === "transferOwnership"
-				? command.to
-				: undefined;
+		command.kind === "transferOwnership" ? command.to : memberSubjectOf(command, context.actor);
 	const state = await ports.readState(context, command.resource, configuration, resolved, member);
 	if (!state) return refused("NOT_FOUND_OR_DENIED");
 	const qualified = qualifyGraphPrincipal(resolved, state, member);
@@ -1926,6 +1983,7 @@ export async function previewMutationAuthorization(
 		member,
 		instant,
 		inherited !== undefined,
+		command.kind === "leave",
 	);
 	const principal = captureDecisionPrincipal(actorSeal.principal);
 	const expiries = new Set<number>();
@@ -1935,6 +1993,7 @@ export async function previewMutationAuthorization(
 	// stubbed port always answered — without crossing an `await` first.
 	const synchronous = authorizeMutationSynchronously(
 		access,
+		context.actor,
 		command,
 		configuration,
 		snapshot,

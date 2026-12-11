@@ -129,6 +129,7 @@ const policy = definePolicy({
 
 /** Optional settings. `inspection` enables `TenantSharing.explain` on the fixture instance. */
 export interface FixtureOptions {
+	readonly allowLeave?: boolean;
 	readonly inspection?: CreateSharingOptions<SharingResourceConfigurations>["inspection"];
 }
 
@@ -162,6 +163,7 @@ export function createFixture(options: FixtureOptions = {}): {
 		policy,
 		resources: {
 			project: {
+				allowLeave: options.allowLeave ?? false,
 				memberRoles: { editor: "project_editor", viewer: "project_viewer" },
 				ownershipRole: "project_owner",
 				actions: {

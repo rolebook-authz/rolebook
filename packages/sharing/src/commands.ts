@@ -200,6 +200,19 @@ export function captureSharingCommand(value: unknown): CaptureResult {
 						: { ...common, kind, subject, role, ...(expiresAt === undefined ? {} : { expiresAt }) };
 				break;
 			}
+			case "leave":
+				if (
+					Object.keys(source).some(
+						(key) =>
+							key !== "kind" &&
+							key !== "resource" &&
+							key !== "idempotencyKey" &&
+							key !== "expectedSharingRevision",
+					)
+				)
+					return invalid("NOT_FOUND_OR_DENIED");
+				command = { ...common, kind };
+				break;
 			case "revokeMember": {
 				const subject = parseRecipientSubject(source.subject);
 				if (!subject) return invalid("NOT_TENANT_MEMBER");
@@ -267,6 +280,23 @@ export function captureSharingCommand(value: unknown): CaptureResult {
 	}
 }
 
+/** The subject whose stored direct row the transition judges, for member commands only. */
+export function memberSubjectOf(
+	command: CapturedSharingCommand,
+	actor: ResourceRef,
+): ResourceRef | undefined {
+	switch (command.kind) {
+		case "leave":
+			return actor;
+		case "grantRole":
+		case "changeRole":
+		case "revokeMember":
+			return command.subject;
+		default:
+			return undefined;
+	}
+}
+
 function canonicalRef(reference: ResourceRef): Readonly<{ type: string; id: string }> {
 	return { type: reference.type, id: reference.id };
 }
@@ -303,6 +333,9 @@ export function commandFingerprintPayload(
 				role: command.role,
 				...(command.expiresAt === undefined ? {} : { expiresAt: command.expiresAt }),
 			};
+			break;
+		case "leave":
+			value = { kind: command.kind, resource: canonicalRef(command.resource) };
 			break;
 		case "revokeMember":
 			value = {

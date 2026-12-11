@@ -564,6 +564,7 @@ export const OutboxEvent = z.strictObject({
 		"member.granted",
 		"member.role_changed",
 		"member.revoked",
+		"member.left",
 		"ownership.transferred",
 		"invitation.issued",
 		"invitation.consumed",

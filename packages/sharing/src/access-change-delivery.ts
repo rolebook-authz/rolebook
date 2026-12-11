@@ -21,6 +21,7 @@ export const ACCESS_CHANGE_ACTIONS = Object.freeze([
 	"member.granted",
 	"member.role_changed",
 	"member.revoked",
+	"member.left",
 	"ownership.transferred",
 	"invitation.issued",
 	"invitation.consumed",
@@ -275,6 +276,7 @@ export function captureAccessChangeEvent(value: unknown): AccessChangeEvent | un
 		resourceId.length > 256 ||
 		!action ||
 		!actor ||
+		(action === "member.left" && (subject?.type !== actor.type || subject.id !== actor.id)) ||
 		(rawSubject !== undefined && rawSubject !== null && !subject) ||
 		invitationId === null ||
 		fromTenantId === null ||

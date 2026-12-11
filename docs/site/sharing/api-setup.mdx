@@ -334,7 +334,7 @@ type SharingCommandPreviewResult = {
 
 What `previewCommand()` answers. A refusal carries the code `execute()` would have returned for
 the same command, from the same gates in the same order, on one resource snapshot: the command
-checks, the actor's membership and management permission, self-promotion, the delegation ceiling,
+checks, the actor's membership and required authority, self-promotion, the delegation ceiling,
 `expectedSharingRevision` (`SHARING_REVISION_CHANGED`), the mutation's own preparation (target
 eligibility, `GROUP_CANNOT_OWN`, expiry and invitation bounds) and the owner-only rule for a
 deny-bearing role given to a group. It then judges the stored state as the write would: a live
@@ -343,7 +343,8 @@ revoked, an expired stored row can be granted over, changed (an omitted expiry s
 revoked, the owner keeps its `OWNER_TRANSFER_REQUIRED` precedence, a transfer to the current
 owner is an identical no-op, and only a pending invitation can be revoked. A success compares
 the target's direct role and its decision on every configured action before and after the
-change. Invitation commands have no single target: they answer with `subject: null` and the
+change. For `leave`, the target is the actor and the preview requires a live direct
+membership with a resolved, deny-free role. Invitation commands have no single target: they answer with `subject: null` and the
 `NO_ACCESS_CHANGE` warning. `acceptInvitation` is the one command preview does not support; it
 answers `INVALID_COMMAND`. When the stored-state evidence cannot be established — a legacy
 adapter without `readCommandPreviewFacts`, or an enrolled or governed route with no
@@ -590,6 +591,7 @@ interface SharingResourceConfiguration<
   TPermission extends string = string,
   TAdapter extends SharingAdapter = SharingAdapter,
 > {
+  readonly allowLeave?: boolean;
   readonly memberRoles: Readonly<Record<string, TRole>>;
   readonly ownershipRole: TRole;
   readonly actions: Readonly<Record<string, TPermission>>;
@@ -609,7 +611,7 @@ One shareable resource type: member-role labels to policy roles, the ownership r
 labels to permissions, the management permissions, and its storage adapter. `inheritance:
 "ancestors"` opts the type in to [inherited access](/docs/sharing/inheritance): it is required for a
 `recursive` type or one below a recursive type, and only a first-party PostgreSQL or SQLite adapter
-accepts it.
+accepts it. Set `allowLeave: true` to let a member [leave their own direct membership](/docs/sharing/commands#leave-a-resource).
 
 ### `SharingResourceConfigurations`
 
@@ -713,6 +715,7 @@ function defineShareableResource(options: ShareableResourceOptions): import("./t
       inspect?: `${string}:${string}`;
       governanceInspect?: `${string}:${string}`;
     };
+    readonly allowLeave?: boolean;
   };
 }>;
 ```
@@ -723,6 +726,7 @@ function defineShareableResource(options: ShareableResourceOptions): import("./t
 interface ShareableResourceOptions {
   readonly resource: string;
   readonly adapter: SharingAdapter;
+  readonly allowLeave?: boolean;
   readonly ownershipRole: string;
   readonly ownerRules?: readonly PolicyRule<Permission>[];
   readonly memberRoles: readonly {

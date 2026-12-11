@@ -118,6 +118,7 @@ import {
 } from "./access.js";
 import {
 	captureSharingCommand,
+	memberSubjectOf,
 	ownDataRecord,
 	parseRecipientSubject,
 	type CapturedSharingCommand,
@@ -209,6 +210,9 @@ export function decidePreviewTransition(input: {
 			if (input.targetIsOwner) return refused("OWNER_TRANSFER_REQUIRED");
 			// Missing and expired rows have the same grant outcome, so the legacy unknown applies too.
 			return input.stored === "live" ? refused("MEMBER_ALREADY_EXISTS") : applied;
+		case "leave":
+			if (input.targetIsOwner) return refused("OWNER_TRANSFER_REQUIRED");
+			return input.stored === "live" ? applied : refused("NOT_FOUND_OR_DENIED");
 		case "changeRole":
 		case "revokeMember":
 			if (input.targetIsOwner) return refused("OWNER_TRANSFER_REQUIRED");
@@ -224,36 +228,14 @@ export function decidePreviewTransition(input: {
 
 /** Capture a command for preview. A command without an idempotency key is given a fixed one. */
 function capturePreviewCommand(value: unknown): ReturnType<typeof captureSharingCommand> {
-	if (value === null || typeof value !== "object" || Array.isArray(value))
-		return captureSharingCommand(value);
-	const source = value as Record<string, unknown>;
+	// Capture before supplying a key so spreading cannot erase a non-enumerable subject or
+	// run accessors on the caller's command.
+	const source = ownDataRecord(value);
 	return captureSharingCommand(
-		Object.hasOwn(source, "idempotencyKey")
-			? source
-			: { ...source, idempotencyKey: PREVIEW_IDEMPOTENCY_KEY },
+		source && !Object.hasOwn(source, "idempotencyKey")
+			? { ...source, idempotencyKey: PREVIEW_IDEMPOTENCY_KEY }
+			: source,
 	);
-}
-
-function targetOf(command: CapturedSharingCommand): ResourceRef | null {
-	switch (command.kind) {
-		case "grantRole":
-		case "changeRole":
-		case "revokeMember":
-			return command.subject;
-		case "transferOwnership":
-			return command.to;
-		default:
-			return null;
-	}
-}
-
-/** The subject whose stored direct row the transition judges, for member commands only. */
-function memberSubjectOf(command: CapturedSharingCommand): ResourceRef | undefined {
-	return command.kind === "grantRole" ||
-		command.kind === "changeRole" ||
-		command.kind === "revokeMember"
-		? command.subject
-		: undefined;
 }
 
 function directRole(
@@ -813,6 +795,8 @@ function appliedSnapshot(
 				],
 			};
 		}
+		case "leave":
+			return { ...state, memberships: others(actor) };
 		case "revokeMember":
 			return { ...state, memberships: others(command.subject) };
 		case "transferOwnership": {
@@ -956,6 +940,7 @@ function captureFacts(
 		readonly incarnationId: string | undefined;
 	},
 	command: CapturedSharingCommand,
+	member: ResourceRef | undefined,
 ):
 	| {
 			readonly kind: "facts";
@@ -988,7 +973,6 @@ function captureFacts(
 	let stored: PreviewStoredMembership = "no-live-row";
 	let existing: SharingMembership | undefined;
 	let existingLiveRole: string | null = null;
-	const member = memberSubjectOf(command);
 	if (member !== undefined) {
 		const captured = captureStoredMembership(record.membership, member);
 		if (!captured) return unavailable;
@@ -1035,12 +1019,19 @@ function captureFacts(
 
 /** Read-only dry run of `command` for `context.actor`. Never writes. */
 export async function previewCommand(
-	runtime: SharingRuntimeView,
+	runtime: SharingRuntimeView | (() => Promise<SharingRuntimeView>),
 	context: TenantContext,
 	input: unknown,
 ): Promise<SharingCommandPreviewResult> {
 	try {
-		return await previewCaptured(runtime, context, input);
+		// As for execute, capture before a versioned runtime can yield to provider callbacks.
+		const captured = capturePreviewCommand(input);
+		if (!captured.ok) return captured;
+		return await previewCaptured(
+			typeof runtime === "function" ? await runtime() : runtime,
+			context,
+			captured.command,
+		);
 	} catch (error) {
 		// An enrolled tenant has no flat preview route: report unavailable, never simulate flat.
 		if (error instanceof HierarchyUnavailableError && error.reason === "enrolled")
@@ -1052,14 +1043,11 @@ export async function previewCommand(
 async function previewCaptured(
 	runtime: SharingRuntimeView,
 	context: TenantContext,
-	input: unknown,
+	command: CapturedSharingCommand,
 ): Promise<SharingCommandPreviewResult> {
 	const access = runtime.access;
 	const refused = (code: string): SharingCommandPreviewResult =>
 		Object.freeze({ ok: false as const, code });
-	const captured = capturePreviewCommand(input);
-	if (!captured.ok) return refused(captured.code);
-	const command = captured.command;
 	const configuration = resourceConfiguration(access.resources, command.resource.type);
 	if (!configuration) return refused("NOT_FOUND_OR_DENIED");
 	const gate = await previewMutationAuthorization(
@@ -1082,8 +1070,8 @@ async function previewCaptured(
 	// ends on this gate's evaluator basis all come from the capture alone.
 	const gateCapture = gate.capture;
 	const now = new Date(gateCapture.instant);
-	const subject = targetOf(command);
-	const member = memberSubjectOf(command);
+	const member = memberSubjectOf(command, context.actor);
+	const subject = command.kind === "transferOwnership" ? command.to : (member ?? null);
 	const adapter = configuration.adapter;
 	const readFacts = adapter.readCommandPreviewFacts;
 	const subjectIsOwner = subject !== null && sameRef(gateCapture.owner, subject);
@@ -1157,7 +1145,7 @@ async function previewCaptured(
 					...(gateCapture.incarnationId === undefined
 						? {}
 						: { incarnationId: gateCapture.incarnationId }),
-					mutationKind: command.kind,
+					mutationKind: command.kind === "leave" ? "revokeMember" : command.kind,
 					...(member === undefined ? {} : { subject: member }),
 					...(command.kind === "revokeInvitation" ? { invitationId: command.invitationId } : {}),
 					...(proposedExpiry === undefined ? {} : { proposedExpiresAt: new Date(proposedExpiry) }),
@@ -1171,7 +1159,12 @@ async function previewCaptured(
 	 */
 	const factsUnchanged = async (): Promise<"same" | "changed" | "unavailable"> => {
 		if (typeof readFacts !== "function" || factsInput === undefined) return "same";
-		const again = captureFacts(await readFacts.call(adapter, factsInput), gateCapture, command);
+		const again = captureFacts(
+			await readFacts.call(adapter, factsInput),
+			gateCapture,
+			command,
+			member,
+		);
 		if (again.kind === "unavailable") return "unavailable";
 		if (again.kind === "conflict") return "changed";
 		const sameExisting =
@@ -1189,7 +1182,12 @@ async function previewCaptured(
 			: "changed";
 	};
 	if (typeof readFacts === "function" && factsInput !== undefined) {
-		const facts = captureFacts(await readFacts.call(adapter, factsInput), gateCapture, command);
+		const facts = captureFacts(
+			await readFacts.call(adapter, factsInput),
+			gateCapture,
+			command,
+			member,
+		);
 		if (facts.kind === "conflict") return refused("CONFLICT");
 		if (facts.kind === "unavailable") return refused("PREVIEW_UNAVAILABLE");
 		// Bind the facts to the authorized snapshot with the adapter's own judgments on both
@@ -1269,7 +1267,8 @@ async function previewCaptured(
 			warnings: Object.freeze(["NO_ACCESS_CHANGE" as const]),
 		});
 	}
-	const resolved = await principalFor(gate.access, context, subject, "target");
+	const subjectKind = command.kind === "leave" ? "actor" : "target";
+	const resolved = await principalFor(gate.access, context, subject, subjectKind);
 	if (!resolved) {
 		// Revoking a member needs no eligible target at write time either: an inactive subject's
 		// live row can still be cleaned up. Its decisions are denied before and after, exactly as
@@ -1460,7 +1459,7 @@ async function previewCaptured(
 	// side's. Reordered/effectively identical evidence and two observations Core
 	// rejects on both sides are equal (see `observationEvidence`); anything else is
 	// `CONFLICT`.
-	const freshTarget = await principalFor(gate.access, context, subject, "target");
+	const freshTarget = await principalFor(gate.access, context, subject, subjectKind);
 	if (!freshTarget) return refused("CONFLICT");
 	const targetAgain = await readState(
 		context,

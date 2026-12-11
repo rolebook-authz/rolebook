@@ -1,6 +1,6 @@
 ---
 title: Membership transactions
-description: Commit a grant, role change or revocation and your own SQL together, with one replay key.
+description: Commit a grant, role change, revocation or voluntary departure and your own SQL together, with one replay key.
 ---
 
 Use `createPostgresMembershipWriter` when a membership change also changes application data.
@@ -107,11 +107,17 @@ async function approve(tx: PostgresMembershipTransaction) {
 ## Callback contract
 
 Rolebook opens a checked `SERIALIZABLE` transaction and locks the existing resource row.
-Call `tx.apply()` exactly once for the captured `grantRole`, `changeRole` or `revokeMember`.
+Call `tx.apply()` exactly once for the captured `grantRole`, `changeRole`, `revokeMember` or `leave`.
+
+For [`leave`](/docs/sharing/commands#leave-a-resource), enable `allowLeave` on the resource and
+omit the subject. Use `tx.context.actor` for the person leaving. If the application must keep
+at least one admin, enforce that rule in the transaction on every path that can remove or
+demote an admin. Throw on violation. Keep direct command endpoints from bypassing the check.
+A retry still requires an eligible tenant actor, even after they lose resource access.
+
 Authorization sees your earlier writes through the same connection. Normal role, revision,
 eligibility, delegation and governance checks apply. Your callback can run more SQL after
 a successful command. A refusal aborts the transaction even if you ignore its result.
-Throw to abort for an application rule such as keeping at least one group admin.
 Only the result of `execute` confirms success. Rolebook checks expiring authority again after
 the callback exits.
 
@@ -136,7 +142,8 @@ triggers are part of your trusted application. Send external notifications only 
   A loser retries on a serialization failure and sees the same receipt, or propagates the
   database error if its retry budget runs out.
 - If the commit acknowledgement is lost, a fresh checkout looks for the exact combined receipt.
-  A match returns `ALREADY_APPLIED`. A miss, mismatch or unavailable lookup throws
+  A match returns `ALREADY_APPLIED`. For `leave`, Rolebook also checks tenant eligibility again.
+  A miss, mismatch, failed eligibility check or unavailable lookup throws
   `PostgresCommitOutcomeUnknownError` (`COMMIT_OUTCOME_UNKNOWN`). Investigate the application
   state before another attempt. The original commit could still be in flight.
 - The reconciliation window lasts until the resource moves or is deleted, or its ordinary

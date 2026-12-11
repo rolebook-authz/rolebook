@@ -200,6 +200,15 @@ test("every library command failure code is a valid result of both command opera
 	}
 });
 
+test("leave has no subject on either command endpoint", () => {
+	const command = { kind: "leave", resource: ref, idempotencyKey: "leave-1" };
+	expect(matchesSchema("ExecuteRequest", { command })).toBe(true);
+	expect(
+		matchesSchema("ExecuteIfUnchangedRequest", { command, expectedSharingRevision: "4" }),
+	).toBe(true);
+	expect(matchesSchema("ExecuteRequest", { command: { ...command, subject: user } })).toBe(false);
+});
+
 test("the conditional request carries exactly one precondition beside its command", () => {
 	const command = { kind: "revokeMember", resource: ref, subject: user, idempotencyKey: "k" };
 	expect(

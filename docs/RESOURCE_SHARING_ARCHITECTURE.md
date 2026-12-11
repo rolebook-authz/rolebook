@@ -51,6 +51,10 @@ every configured resource adapter reports `policyFence: "enforced"`.
    including primitive invitation-expiry timestamps. An actor cannot grant or change their own
    resource membership, and an actor other than the owner can hand out, change, or take away only
    access it holds itself on the resource (see [Delegation ceiling](#delegation-ceiling)).
+   A resource can opt in to `leave`. This authorizes only the eligible actor's live direct
+   membership, never ownership or a group. The effective role must resolve and carry no denies.
+   The adapter applies a revision-fenced revocation under removal governance and records
+   `member.left` with that actor as subject.
    Mutation authorization is evaluated from the same sharing revision that the adapter
    conditionally updates. A versioned instance also fences the active policy generation and the
    tenant's custom-role revision in that same transaction, so a write cannot commit under a
@@ -110,7 +114,7 @@ every configured resource adapter reports `policyFence: "enforced"`.
     its groups, none of the type's configured action or management permissions) exactly as for a
     missing resource: `NOT_FOUND_OR_DENIED`, or `INVITATION_UNAVAILABLE` when accepting an
     invitation, whatever the decision code. On `createSharing()`, the one exception is a retry of
-    the actor's own committed `transferOwnership`, or of the `revokeMember` that un-shared its own
+    the actor's own committed `leave`, `transferOwnership`, or of the `revokeMember` that un-shared its own
     group, which still replays as `ALREADY_APPLIED` under the same idempotency key. On
     `createVersionedSharing()`, that replay covers any command of the actor's own committed
     idempotency key: the fingerprint binds the actor, tenant, and command, and the original

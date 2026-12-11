@@ -198,6 +198,11 @@ quorum: `grantRole`, `changeRole`, `revokeMember` and `transferOwnership`. For t
 `execute` is refused (`governance_required`) inside the adapter transaction whenever a governing
 rule applies or the rule cannot be read. The boundary an integrating application must preserve:
 
+- **Self-removal follows revocation governance.** On a type with `allowLeave: true`, an
+  eligible non-owner can leave their own live direct membership only when the role resolves
+  and its full inheritance chain has no denies. The adapter checks `revokeMember` governance
+  in the same transaction. A required approval blocks direct `leave`. Use a governed
+  `revokeMember` request for the removal.
 - **Invitations are not governed.** `issueInvitation`, `acceptInvitation` and `revokeInvitation`
   never consult the governance gate or the governing rule. They run on the direct path with its
   ordinary checks (`management.invitations`, the delegation ceiling, recipient matching), whether
