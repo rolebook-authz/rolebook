@@ -98,9 +98,12 @@ still replays that receipt at the service that recorded it; retried at another s
 `idempotencyKey` answers `CONFLICT`, since the recorded intent names the recording service's
 audience.
 
-The other `@rolebook/*` packages accept Sharing 1.x and 2.x. `@rolebook/better-auth` does too, but
-its delegated operations need Sharing 2.0.0 or later: with the `delegated` option on Sharing 1.x the
-factory refuses with `INVALID_OPTIONS` while building the kit.
+If you stay on Sharing 1.x, use at least 1.2.0 with `@rolebook/sharing-postgres` for membership
+transactions and at least 1.1.0 with `@rolebook/sharing-testkit`. Both packages also accept Sharing 2.x.
+
+`@rolebook/better-auth` accepts Sharing 1.x and 2.x. Its delegated operations require Sharing 2.0.0
+or later. On Sharing 1.x, passing the `delegated` option makes the factory refuse with
+`INVALID_OPTIONS` while building the kit.
 
 ## Storage setup
 
