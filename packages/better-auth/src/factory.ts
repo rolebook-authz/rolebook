@@ -1055,17 +1055,61 @@ export async function createBetterAuthSharing<const TResources extends BetterAut
 export interface CapturedStorage {
 	readonly storage: unknown;
 	readonly dialect: unknown;
+	/**
+	 * A kit with `delegated`: the options themselves, captured under the one capture rule
+	 * (captureOwnData) before any other read, with `storage` replaced by its own capture. Every later
+	 * read of an option is a read of this copy. Absent without `delegated`.
+	 */
+	readonly options?: Readonly<Record<string, unknown>>;
 }
 
-/** Internal (not a package export): read `options.storage` and `storage.dialect` once. */
+/**
+ * Internal (not a package export): read `options.storage` and `storage.dialect` once.
+ *
+ * Whether `delegated` is given is answered first, from its own property descriptor, so a getter is
+ * refused without being invoked (ownData). With `delegated`, the options object and `storage` are
+ * each captured under the one capture rule (captureOwnData) before anything else is read: an
+ * accessor anywhere on them is refused unread, and the kit is built from the copies only. Without
+ * `delegated`, `storage` and `dialect` are read as `@rolebook/better-auth` 1.1.0 read them, with one
+ * ordinary property read each (a getter runs once, and its value is used).
+ */
 export function captureStorage(options: unknown): CapturedStorage {
 	if (typeof options !== "object" || options === null) invalid("options are required");
+	if (ownData(options, "delegated", "options") !== undefined) {
+		const own = captureOwnData(options, "options");
+		const given = field(own, "storage");
+		if (given === undefined) invalid("storage is required");
+		const storage = captureOwnData(given, "storage");
+		const copy: Record<string, unknown> = Object.create(null);
+		for (const key of Object.keys(own)) copy[key] = own[key];
+		copy.storage = storage;
+		return Object.freeze({
+			storage,
+			dialect: field(storage, "dialect"),
+			options: Object.freeze(copy),
+		});
+	}
 	const storage: unknown = (options as { readonly storage?: unknown }).storage;
 	const dialect: unknown =
 		typeof storage === "object" && storage !== null
 			? (storage as { readonly dialect?: unknown }).dialect
 			: undefined;
 	return Object.freeze({ storage, dialect });
+}
+
+/**
+ * `betterAuthTables` of a kit with `delegated`: the record and its `fields` captured under the one
+ * capture rule (captureOwnData), so an accessor is refused unread and `resolveTables` reads each
+ * name from a frozen copy that cannot answer differently on a second read.
+ */
+function captureBetterAuthTables(value: unknown): BetterAuthTables | undefined {
+	if (value === undefined) return undefined;
+	const own = captureOwnData(value, "betterAuthTables");
+	const copy: Record<string, unknown> = Object.create(null);
+	for (const key of Object.keys(own)) copy[key] = own[key];
+	if (copy.fields !== undefined)
+		copy.fields = captureOwnData(copy.fields, "betterAuthTables.fields");
+	return Object.freeze(copy) as BetterAuthTables;
 }
 
 /**
@@ -1109,13 +1153,22 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 	capturedStorage?: CapturedStorage,
 ): Promise<BetterAuthSharingKit<TResources>> {
 	if (typeof options !== "object" || options === null) invalid("options are required");
-	// `options.storage` and its dialect, read once (by the dialect entry, when one was called).
-	const { storage: storageOption, dialect } = capturedStorage ?? captureStorage(options);
+	// `options.storage` and its dialect, read once (by the dialect entry, when one was called). With
+	// `delegated`, the options themselves are captured first (captureStorage) and every option below
+	// is read from that copy, never from the caller's object.
+	const capturedOptions = capturedStorage ?? captureStorage(options);
+	const { storage: storageOption, dialect } = capturedOptions;
+	const source = (capturedOptions.options ??
+		options) as unknown as CreateBetterAuthSharingOptions<TResources>;
 	// `delegated` and its fields, read once and before anything is awaited (captureDelegatedInput).
-	const delegatedInput = captureDelegatedInput(options);
+	const delegatedInput = captureDelegatedInput(source);
 	// Every option the kit is built from is read once, here, before anything is awaited: what is
-	// validated is what every adapter, fence, migration and cleanup then uses.
-	const descriptorMap: unknown = options.descriptors;
+	// validated is what every adapter, fence, migration and cleanup then uses. With `delegated`, the
+	// descriptor map is captured too (captureOwnData), so its keys and entries are read once.
+	const descriptorMap: unknown =
+		delegatedInput === undefined
+			? source.descriptors
+			: captureOwnData(source.descriptors, "descriptors");
 	// The descriptor `delegated` selects, as a frozen snapshot of own data properties, taken before
 	// any other entry of the map is read (captureDelegatedDescriptor).
 	const delegatedDescriptor =
@@ -1141,16 +1194,21 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 		invalid("storage.executor must be a Rolebook SQL executor over the same pool");
 	// With an ORM binding, Better Auth's `database` is the binding's adapter, not the pool.
 	const database: object = orm?.database ?? storagePool;
-	const betterAuthTables = options.betterAuthTables;
+	const betterAuthTables =
+		delegatedInput === undefined
+			? source.betterAuthTables
+			: captureBetterAuthTables(source.betterAuthTables);
 	const tables = orm?.tables ?? resolveTables(betterAuthTables);
 	if (dialect === "sqlite" && tables.schema !== undefined)
 		invalid("betterAuthTables.schema is PostgreSQL only");
-	const teamsOption: unknown = options.teams;
+	const teamsOption: unknown = source.teams;
 	if (
 		teamsOption !== undefined &&
 		(typeof teamsOption !== "object" ||
 			teamsOption === null ||
-			(teamsOption as { readonly enabled?: unknown }).enabled !== true)
+			(delegatedInput === undefined
+				? (teamsOption as { readonly enabled?: unknown }).enabled
+				: field(captureOwnData(teamsOption, "teams"), "enabled")) !== true)
 	)
 		invalid("teams must be { enabled: true } or omitted");
 	const teams = teamsOption !== undefined;
@@ -1159,11 +1217,15 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 			"TEAMS_REQUIRE_POSTGRES",
 			"team fences exist for PostgreSQL only",
 		);
-	const mapWorkspaceAssignments = options.mapWorkspaceAssignments;
+	const mapWorkspaceAssignments = source.mapWorkspaceAssignments;
 	const strict = delegatedInput !== undefined;
-	const listingCursorKey = captureListingKey(options.listingCursorKey, strict);
-	const sharingOptions = captureSharingOptions(options.sharingOptions, strict);
-	const definitionOption = options.definition;
+	const listingCursorKey = captureListingKey(source.listingCursorKey, strict);
+	const sharingOptions = captureSharingOptions(source.sharingOptions, strict);
+	// With `delegated`, `definition` is captured once (captureOwnData): its resources and policy are
+	// each read once, from the copy.
+	const definitionOption = (
+		strict ? captureOwnData(source.definition, "definition") : source.definition
+	) as CreateBetterAuthSharingOptions<TResources>["definition"];
 	const definitionResources = definitionOption?.resources;
 	// With `delegated`, the resources map is captured once under the one rule (captureOwnData).
 	const capturedDefinitionResources =
@@ -1248,11 +1310,11 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 			: pgStorage !== undefined
 				? capturePolicyStore(pgStorage, strict)
 				: undefined;
-	const reporter = options.onInternalError ?? defaultReporter;
+	const reporter = source.onInternalError ?? defaultReporter;
 	// Read once: every core (with and without the delegated dispatch) gets the same limit.
-	const maxBodyBytes = options.maxBodyBytes;
-	const inspection = options.inspection;
-	const invitationTokens = options.invitationTokens;
+	const maxBodyBytes = source.maxBodyBytes;
+	const inspection = source.inspection;
+	const invitationTokens = source.invitationTokens;
 	const delegated = captureDelegated(
 		{
 			dialect,

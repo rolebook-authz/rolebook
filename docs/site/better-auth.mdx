@@ -1140,12 +1140,19 @@ before any SQL:
   with a hole;
 - with `delegated`, a `definition.resources` map, a resource configuration, or its `management`,
   `actions` or `memberRoles`, that is not a plain object or has a field that is a getter (refused
-  without being called; `management` itself as a getter included).
+  without being called; `management` itself as a getter included);
+- with `delegated`, an options object, `storage`, `definition`, `descriptors`, `teams` or
+  `betterAuthTables` (or its `fields`) that is not a plain object or has a getter or an inherited
+  field: `delegated` itself is read from its own property descriptor first (a getter there is
+  refused unread), then the options object and `storage` are copied before any other option is
+  read, and the kit reads every option, each `betterAuthTables` name included, once from those
+  copies.
 
-With `delegated`, every caller-supplied record the factory copies (the `delegated` option, each
-descriptor and its `hierarchyControl`, `governance` and `delegation`, `definition.resources` and each
-resource configuration with its `management`, `actions` and `memberRoles`, `sharingOptions` and
-`storage.policyStore`) is copied under one rule. It must be a plain object: not an array or `null`,
+With `delegated`, every caller-supplied record the factory copies (the options object itself,
+`storage`, `definition`, `descriptors`, `teams`, `betterAuthTables` and its `fields`, the `delegated`
+option, each descriptor and its `hierarchyControl`, `governance` and `delegation`,
+`definition.resources` and each resource configuration with its `management`, `actions` and
+`memberRoles`, `sharingOptions` and `storage.policyStore`) is copied under one rule. It must be a plain object: not an array or `null`,
 and with `Object.prototype` or `null` as its prototype, so a class instance is refused. Every own key
 must be a string naming an enumerable data property, read once through its property descriptor, so
 a getter is refused without being called. The keys `__proto__`, `constructor` and `prototype` are

@@ -2210,6 +2210,96 @@ describe("delegated construction refusals (no database)", () => {
 		expect(kit.migrations.steps.map((step) => step.sql).join("\n")).toContain('"app"."rb_pol_');
 	});
 
+	test("with delegated the options object, storage and betterAuthTables are captured before any read: their getters are refused unread; without delegated they run as in 1.1.0", async () => {
+		const pool = unconnectedPool();
+		let invoked = 0;
+		const getter = (value: unknown) => ({
+			get() {
+				invoked += 1;
+				return value;
+			},
+			enumerable: true,
+		});
+		const attempt = async (options: object) => {
+			const error = await createBetterAuthSharing(options as never).then(
+				() => undefined,
+				(caught: unknown) => caught,
+			);
+			expect(error).toBeInstanceOf(RolebookConfigurationError);
+			expect((error as RolebookConfigurationError).code).toBe("INVALID_OPTIONS");
+			return (error as Error).message;
+		};
+		// A getter for `storage` on the options object.
+		const storageGetter = (delegated: boolean) => {
+			const { storage, ...rest } = delegatedKitOptions(
+				pool,
+				delegated ? delegatedOptions() : undefined,
+			);
+			return Object.defineProperty(rest, "storage", getter(storage));
+		};
+		expect(await attempt(storageGetter(true))).toContain("options.storage must be a data property");
+		// A getter on betterAuthTables.schema (a second read could answer another schema).
+		const tablesGetter = (delegated: boolean) => ({
+			...delegatedKitOptions(pool, delegated ? delegatedOptions() : undefined),
+			betterAuthTables: Object.defineProperty({}, "schema", getter("public")),
+		});
+		expect(await attempt(tablesGetter(true))).toContain(
+			"betterAuthTables.schema must be a data property",
+		);
+		// A getter on a nested name record: betterAuthTables.fields.memberUserId, and the fields
+		// record itself.
+		const fieldsGetter = (delegated: boolean) => ({
+			...delegatedKitOptions(pool, delegated ? delegatedOptions() : undefined),
+			betterAuthTables: { fields: Object.defineProperty({}, "memberUserId", getter("userId")) },
+		});
+		expect(await attempt(fieldsGetter(true))).toContain(
+			"betterAuthTables.fields.memberUserId must be a data property",
+		);
+		expect(
+			await attempt({
+				...delegatedKitOptions(pool, delegatedOptions()),
+				betterAuthTables: Object.defineProperty({}, "fields", getter({})),
+			}),
+		).toContain("betterAuthTables.fields must be a data property");
+		// A getter for `storage.pool`, and for a top-level option read later (`teams`, `definition`).
+		const { storage, ...rest } = delegatedKitOptions(pool, delegatedOptions());
+		expect(
+			await attempt({
+				...rest,
+				storage: Object.defineProperty({ ...storage }, "pool", getter(pool)),
+			}),
+		).toContain("storage.pool must be a data property");
+		for (const key of ["definition", "descriptors", "teams", "maxBodyBytes"])
+			expect(
+				await attempt(
+					Object.defineProperty(
+						{ ...delegatedKitOptions(pool, delegatedOptions()) },
+						key,
+						getter(undefined),
+					),
+				),
+			).toContain(`options.${key} must be a data property`);
+		// An inherited option is not an own data property of the options object either.
+		expect(await attempt(Object.assign(Object.create({ storage }), rest) as object)).toContain(
+			"options must be a plain object",
+		);
+		expect(invoked).toBe(0);
+		// The options are read from the copy: a caller that swaps storage after the call changes
+		// nothing the kit was built from.
+		const swapped = delegatedKitOptions(pool, delegatedOptions());
+		const building = createBetterAuthSharing(swapped as never);
+		(swapped as { storage: unknown }).storage = { dialect: "sqlite" };
+		expect((await building).database).toBe(pool);
+		// Without delegated, as in 1.1.0: each getter runs, and its value is used.
+		expect((await createBetterAuthSharing(storageGetter(false) as never)).database).toBe(pool);
+		expect(invoked).toBe(1);
+		await createBetterAuthSharing(tablesGetter(false) as never);
+		// resolveTables reads betterAuthTables.schema twice, as 1.1.0 did.
+		expect(invoked).toBe(3);
+		await createBetterAuthSharing(fieldsGetter(false) as never);
+		expect(invoked).toBe(4);
+	});
+
 	test("an own __proto__ key in a descriptor or a nested record never gives the snapshot a caller's prototype", async () => {
 		const pool = unconnectedPool();
 		const planted = { schema: "elsewhere", tablePrefix: "planted" };
