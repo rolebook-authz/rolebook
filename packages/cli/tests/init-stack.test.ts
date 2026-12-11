@@ -4,6 +4,12 @@ import { join } from "node:path";
 import { runCli } from "../src/cli.js";
 import type { PlannedPackage } from "../src/commands/init.js";
 import type { CliIo } from "../src/io.js";
+import {
+	declaredDependencies,
+	everyDeclaredDependency,
+	everyDeclaredRange,
+	type Manifest,
+} from "../src/project.js";
 import { PACKAGE_RANGES, SHARING_2_FLOORS } from "../src/recipes.js";
 import {
 	detectAuth,
@@ -673,6 +679,75 @@ describe("init plans", () => {
 			"Found yarn.lock and package-lock.json. Which package manager? (yarn, npm): ",
 		);
 		expect(asked.stdout).toContain("Package manager: npm (chosen)");
+	});
+});
+
+describe("package names that are Object.prototype members", () => {
+	// JSON text, not an object literal: `{ "__proto__": ... }` in a literal would set a prototype.
+	const NAMES = ["constructor", "__proto__", "toString", "hasOwnProperty"] as const;
+	const manifestText = (sections: readonly string[], name: string, extra = "") =>
+		`{${sections.map((section) => `"${section}": {"${name}": "1.0.0"${extra}}`).join(", ")}}`;
+	const SECTIONS = [
+		["dependencies"],
+		["devDependencies"],
+		["peerDependencies"],
+		["optionalDependencies"],
+		["dependencies", "optionalDependencies"],
+		["devDependencies", "peerDependencies"],
+	] as const;
+
+	test("are ordinary entries: every range read, never an inherited member or the record's prototype", () => {
+		for (const name of NAMES)
+			for (const sections of SECTIONS) {
+				const manifest = JSON.parse(manifestText(sections, name)) as Manifest;
+				const ranges = everyDeclaredRange(manifest);
+				expect({ name, sections, keys: Object.keys(ranges), ranges: ranges[name] }).toEqual({
+					name,
+					sections,
+					keys: [name],
+					ranges: sections.map(() => "1.0.0"),
+				});
+				const declared = everyDeclaredDependency(manifest);
+				expect({ name, keys: Object.keys(declared), range: declared[name] }).toEqual({
+					name,
+					keys: [name],
+					range: "1.0.0",
+				});
+				const direct = declaredDependencies(manifest);
+				const directly = sections.some(
+					(section) => section === "dependencies" || section === "devDependencies",
+				);
+				expect({ name, keys: Object.keys(direct) }).toEqual({ name, keys: directly ? [name] : [] });
+			}
+		// A name not declared is not found through the prototype either.
+		const empty = everyDeclaredRange({ dependencies: { "@rolebook/core": "^1.0.0" } });
+		for (const name of NAMES)
+			expect(Object.hasOwn(empty, name) || empty[name] !== undefined).toBe(false);
+	});
+
+	test("rolebook init plans for a project that declares them, in one section or two", async () => {
+		for (const name of NAMES)
+			for (const sections of SECTIONS) {
+				const result = await init(
+					["--json", "--dry-run", "--mode", "sharing", "--db", "postgres", "--auth", "custom"],
+					{
+						cwd: project({
+							"package.json": manifestText(sections, name, ', "@rolebook/better-auth": "1.1.0"'),
+						}),
+					},
+				);
+				expect({ name, sections, code: result.code, stderr: result.stderr }).toEqual({
+					name,
+					sections,
+					code: 0,
+					stderr: "",
+				});
+				// The project's own declarations are still read: Better Auth 1.1.0 holds Sharing back.
+				const sharing = (result.json().dependencies as PlannedPackage[]).find(
+					(pkg) => pkg.name === "@rolebook/sharing",
+				);
+				expect(sharing?.range).toBe("^1.1.0");
+			}
 	});
 });
 

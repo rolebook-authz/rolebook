@@ -48,8 +48,18 @@ export async function installedManifest(
 	}
 }
 
+/**
+ * An empty record keyed by package names read from a manifest. It has no prototype, so a package
+ * named `constructor`, `toString`, `hasOwnProperty` or `__proto__` is an entry like any other: never
+ * an inherited member found by a lookup, and never the record's prototype.
+ */
+function byPackageName<T>(): Record<string, T> {
+	return Object.create(null) as Record<string, T>;
+}
+
+/** `devDependencies` then `dependencies` (a name in both keeps its `dependencies` range). */
 export function declaredDependencies(manifest: Manifest): Record<string, string> {
-	return { ...manifest.devDependencies, ...manifest.dependencies };
+	return Object.assign(byPackageName<string>(), manifest.devDependencies, manifest.dependencies);
 }
 
 /**
@@ -62,7 +72,7 @@ export function declaredDependencies(manifest: Manifest): Record<string, string>
  * every range instead (everyDeclaredRange). Only string ranges are taken.
  */
 export function everyDeclaredDependency(manifest: Manifest): Record<string, string> {
-	const declared: Record<string, string> = {};
+	const declared = byPackageName<string>();
 	for (const [name, ranges] of Object.entries(everyDeclaredRange(manifest)))
 		declared[name] = ranges[ranges.length - 1] as string;
 	return declared;
@@ -76,7 +86,7 @@ export function everyDeclaredDependency(manifest: Manifest): Record<string, stri
  * check that must hold whatever is resolved considers all of them. Only string ranges are taken.
  */
 export function everyDeclaredRange(manifest: Manifest): Record<string, readonly string[]> {
-	const declared: Record<string, string[]> = {};
+	const declared = byPackageName<string[]>();
 	for (const section of [
 		manifest.peerDependencies,
 		manifest.devDependencies,
