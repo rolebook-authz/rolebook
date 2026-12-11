@@ -1138,6 +1138,23 @@ describe("compatibility runs", () => {
 		expect(error.message).toMatch(/already holds drizzle-orm/);
 		expect(error.swapped).toBe(false);
 		expectInstalledState(root, store);
+		// A dependency that declares a range excluding the workspace's copy fails the same way.
+		const rangedInstaller: Installer = async (directory, version, runner, options) => {
+			const installed = await fakeInstaller("1.2.0")(directory, version, runner, options);
+			write(
+				join(directory, "node_modules", "adapter", "package.json"),
+				JSON.stringify({ name: "adapter", peerDependencies: { "drizzle-orm": "^1.0.0" } }),
+			);
+			return installed;
+		};
+		const excluded = await rejection(
+			runCompat({ ...base(root), packages: ["packages/app"], installer: rangedInstaller }),
+		);
+		expect(excluded.message).toMatch(
+			/adapter at .* declares drizzle-orm "\^1\.0\.0", which excludes/,
+		);
+		expect(excluded.swapped).toBe(false);
+		expectInstalledState(root, store);
 		// A dangling link counts as an entry too.
 		const directory = tempDir("rolebook-ba-dangling-");
 		mkdirSync(join(directory, "node_modules"));
@@ -1200,6 +1217,20 @@ describe("compatibility runs", () => {
 		);
 		expect(sharedPeerProblems(outside, peers)).toEqual([
 			expect.stringMatching(/x@1 links out of the isolated install/),
+		]);
+		// A manifest a package ships outside any node_modules is a fixture, not an installed package.
+		const fixture = tempDir("rolebook-ba-fixture-");
+		write(join(fixture, "node_modules", "better-auth", "package.json"), '{"name":"better-auth"}');
+		fakeDrizzle(join(fixture, "node_modules", "better-auth", "test", "fixtures", "drizzle"));
+		write(
+			join(fixture, "node_modules", "better-auth", "test", "fixtures", "app", "package.json"),
+			JSON.stringify({ name: "app", peerDependencies: { "drizzle-orm": "^1.0.0" } }),
+		);
+		expect(sharedPeerProblems(fixture, peers)).toEqual([]);
+		// A package manifest that cannot be read is a problem, not a pass.
+		write(join(fixture, "node_modules", "broken", "package.json"), "{");
+		expect(sharedPeerProblems(fixture, peers)).toEqual([
+			expect.stringMatching(/broken\/package\.json in the isolated install could not be inspected/),
 		]);
 		// A store inside the install but outside node_modules is still read.
 		const cached = tempDir("rolebook-ba-cached-");

@@ -21,6 +21,7 @@
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
+	type Dirent,
 	existsSync,
 	lstatSync,
 	mkdirSync,
@@ -933,15 +934,18 @@ export function linkSharedPeers(installDir: string, peers: readonly SharedPeer[]
 
 /**
  * Why the isolated install cannot share `peers`, read from the install itself before anything is
- * linked. Every real directory under the install is walked, whatever layout or store Bun chose,
- * and every `package.json` in it is read. Three things are refused: a copy of the peer, recognised
- * by a `node_modules/<peer>` entry or by a manifest named like it (so an aliased copy counts),
- * which a module beside it would load instead of the workspace's; a manifest whose
+ * linked. Every real directory under the install is walked, whatever layout or store Bun chose, to
+ * find every `node_modules` directory; the entries of one (and of its `@scope` directories) are
+ * the installed package roots, the only places a bare import resolves to. A `package.json`
+ * anywhere else, a fixture a package ships for one, is not a package root and is not read. Refused:
+ * a copy of the peer, a root named like it in `node_modules` or in its manifest (so an aliased copy
+ * counts), which a module beside it would load instead of the workspace's; a root whose
  * `peerDependencies` range for the peer excludes the workspace's version, judged by npm's range
  * rules (`semver`, loaded here so that only a run needs it), under which space-separated
- * comparators must all hold; and a link whose real path leaves the install (Bun's global virtual
- * store outside it, for one), where modules resolve imports from that path and would not find the
- * linked peer. A link that stays inside the install is not followed: its target is walked in place.
+ * comparators must all hold; a link whose real path leaves the install (Bun's global virtual store
+ * outside it, for one), where modules resolve imports from that path and would not find the linked
+ * peer; and anything the walk could not inspect. A link that stays inside the install is not
+ * followed: its target is walked in place.
  */
 export function sharedPeerProblems(installDir: string, peers: readonly SharedPeer[]): string[] {
 	const { satisfies } = createRequire(import.meta.url)("semver") as typeof import("semver");
@@ -954,54 +958,67 @@ export function sharedPeerProblems(installDir: string, peers: readonly SharedPee
 			`the isolated install already holds ${name} at ${path}; the run shares the workspace's copy and will not load a second one`,
 		);
 	};
-	const walk = (directory: string): void => {
-		let manifest: { name?: unknown; peerDependencies?: unknown } | undefined;
+	const unread = (path: string, error: unknown): void => {
+		problems.push(`${path} in the isolated install could not be inspected: ${messageOf(error)}`);
+	};
+	const missing = (error: unknown): boolean =>
+		typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
+	/** The manifest of the package root `directory`, named `name` by its place in `node_modules`. */
+	const inspectRoot = (directory: string, name: string): void => {
+		const path = join(directory, "package.json");
+		let manifest: unknown;
 		try {
-			manifest = readJson<{ name?: unknown; peerDependencies?: unknown }>(
-				join(directory, "package.json"),
-			);
-		} catch {
-			manifest = undefined;
+			manifest = JSON.parse(readFileSync(path, "utf8"));
+		} catch (error) {
+			if (!missing(error)) unread(path, error);
+			return;
 		}
-		if (typeof manifest === "object" && manifest !== null) {
-			if (isPeer(manifest.name)) held(manifest.name, directory);
-			const declared = manifest.peerDependencies;
-			if (typeof declared === "object" && declared !== null) {
-				for (const { peer, version } of peers) {
-					if (!Object.hasOwn(declared, peer)) continue;
-					const range = (declared as Record<string, unknown>)[peer];
-					if (typeof range !== "string" || !satisfies(version, range))
-						problems.push(
-							`${String(manifest.name)} at ${directory} declares ${peer} "${String(range)}", which excludes the workspace's ${peer}@${version}; this pairing is not one it supports`,
-						);
-				}
-			}
+		if (typeof manifest !== "object" || manifest === null) return;
+		const { name: declaredName, peerDependencies: declared } = manifest as Record<string, unknown>;
+		if (declaredName !== name && isPeer(declaredName)) held(declaredName, directory);
+		if (typeof declared !== "object" || declared === null) return;
+		for (const { peer, version } of peers) {
+			if (!Object.hasOwn(declared, peer)) continue;
+			const range = (declared as Record<string, unknown>)[peer];
+			if (typeof range !== "string" || !satisfies(version, range))
+				problems.push(
+					`${name} at ${directory} declares ${peer} "${String(range)}", which excludes the workspace's ${peer}@${version}; this pairing is not one it supports`,
+				);
 		}
-		for (const entry of readdirSync(directory, { withFileTypes: true })) {
+	};
+	const walk = (directory: string): void => {
+		let entries: Dirent[];
+		try {
+			entries = readdirSync(directory, { withFileTypes: true });
+		} catch (error) {
+			unread(directory, error);
+			return;
+		}
+		const scope = basename(directory).startsWith("@") ? basename(directory) : undefined;
+		const modules = scope === undefined ? directory : dirname(directory);
+		const roots = basename(modules) === "node_modules";
+		for (const entry of entries) {
 			const path = join(directory, entry.name);
-			// A `node_modules/<peer>` entry of any kind, a dangling link included, is a copy. A real
-			// directory whose manifest carries the name is reported once, when it is walked.
-			const scope = basename(directory).startsWith("@") ? basename(directory) : undefined;
-			const modules = scope === undefined ? directory : dirname(directory);
 			const name = scope === undefined ? entry.name : `${scope}/${entry.name}`;
-			if (
-				basename(modules) === "node_modules" &&
-				isPeer(name) &&
-				!(entry.isDirectory() && manifestName(path) === name)
-			)
-				held(name, path);
+			// A `node_modules/<peer>` entry of any kind, a dangling link included, is a copy.
+			if (roots && isPeer(name)) held(name, path);
 			if (entry.isSymbolicLink()) {
 				let real: string | undefined;
 				try {
 					real = realpathSync(path);
-				} catch {
-					real = undefined;
+				} catch (error) {
+					if (!missing(error)) unread(path, error);
+					continue;
 				}
-				if (real !== undefined && !`${real}${sep}`.startsWith(inside))
+				if (!`${real}${sep}`.startsWith(inside))
 					problems.push(
 						`${path} links out of the isolated install to ${real}; modules there resolve imports from that path and would not find the shared peer`,
 					);
-			} else if (entry.isDirectory()) walk(path);
+			} else if (entry.isDirectory()) {
+				if (roots && !entry.name.startsWith("@") && !entry.name.startsWith("."))
+					inspectRoot(path, name);
+				walk(path);
+			}
 		}
 	};
 	walk(realpathSync(installDir));

@@ -202,17 +202,17 @@ What one run does:
    directory with the tarball's files byte for byte: no missing, extra or changed file, and no entry
    that is not a regular file or directory (a symlink is refused, not followed). The comparison is
    against the installed bytes, so it holds even when Bun filled the directory from a warm cache.
-   The install holds no optional peer of Better Auth, and Better Auth's modules resolve their
-   imports from it, so `drizzle-orm`, which Better Auth's Drizzle adapter imports when it loads, is
+   Bun does not install Better Auth's optional peers for it, and Better Auth's modules resolve
+   their imports from the install, so `drizzle-orm`, which Better Auth's Drizzle adapter imports when it loads, is
    then linked into the install's `node_modules` from the workspace. The linked copy is the one the
    workspaces resolve, from the workspace's own `node_modules`, so the suites load one `drizzle-orm`
    at the locked version. The run refuses to start when the workspaces resolve no copy or more than
-   one. Before linking it walks every directory of the install and refuses one that already holds
-   a `drizzle-orm`, under its own name or an alias (recognised by the manifest's name); one where
+   one. Before linking it walks every directory of the install, reads each package
+   installed in a `node_modules` there, and refuses an install that already holds a `drizzle-orm`, under its own name or an alias (recognised by the manifest's name); one where
    an installed package declares a `drizzle-orm` peer range that excludes the workspace's version
    by npm's range rules; and one where an entry is a link out of the install, as Bun's isolated
    linker makes with a global virtual store outside it (`BUN_INSTALL_GLOBAL_STORE=1`), whose
-   modules would not find the linked copy. That lane fails instead of reporting a `drizzle-orm`
+   modules would not find the linked copy; and one with a package or folder it could not read. That lane fails instead of reporting a `drizzle-orm`
    pairing Better Auth does not support. The check covers `drizzle-orm` only: another optional
    peer a future release loads is not linked and not checked.
 6. Points `packages/better-auth/node_modules/better-auth` and
