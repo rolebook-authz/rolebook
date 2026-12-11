@@ -34,7 +34,7 @@ import {
 	type DrizzleRelation,
 	registerDrizzleBinding,
 } from "./drizzle-binding.js";
-import { refuse } from "./errors.js";
+import { RolebookConfigurationError, refuse } from "./errors.js";
 import type {
 	BetterAuthSharingResources,
 	CreateBetterAuthSharingOptions,
