@@ -72,8 +72,8 @@ export const SHARING_2_FLOORS: Readonly<Record<string, string>> = Object.freeze(
 
 /**
  * The `@rolebook/sharing` range added beside an `@rolebook/*` package the project already declares
- * at a release whose Sharing peer is 1.x only: every Rolebook package accepts Sharing 1.1 and later
- * 1.x releases (the test kit's floor), so the project installs without a peer conflict.
+ * at a release whose Sharing peer is 1.x only. SQLite accepts this fallback. PostgreSQL requires
+ * Sharing ^1.2.0 or ^2.0.0, so that recipe reports the required upgrade instead.
  */
 export const SHARING_1_RANGE = "^1.1.0";
 

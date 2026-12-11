@@ -136,13 +136,22 @@ and `@rolebook/connector` and `@rolebook/sharing-better-auth` from `^1.1.0`, `@r
 is one `init` cannot read, such as `latest`; a package declared in more than one section is held to
 every declaration, since npm installs its `optionalDependencies` range over its `dependencies` one:
 the installed version and each range's lowest version must all be at that release), its Sharing
-peer accepts only 1.x, so `init` adds
+peer may accept only 1.x. For SQLite without a PostgreSQL adapter, `init` then adds
 `@rolebook/sharing` at `^1.1.0` instead of `^2.0.0` and says so in a note that names each such
 package, for example "@rolebook/sharing is added at ^1.1.0, not ^2.0.0, because
 @rolebook/better-auth@1.1.0 in package.json may only accept Sharing 1.x".
 Update those packages, then `@rolebook/sharing` to `^2.0.0`, for audience-bound delegation grant
 writes. A declared `@rolebook/sharing`, in any section, is never changed; declared in more than one
 section, the plan shows the range npm installs (`optionalDependencies` over `dependencies`).
+
+When the recipe adds `@rolebook/sharing-postgres` or the project already declares it, the
+adapter must match `^1.2.0` and Sharing must match `^1.2.0 || ^2.0.0`. The SQLite fallback
+to Sharing 1.1 cannot satisfy this peer. If `init` cannot verify a compatible plan, it exits
+with status 2 before writing files or running the package manager. For example, with
+`@rolebook/server@1.1.0`, upgrade the server to `^1.2.0` and any other packages named in
+the error to releases that accept Sharing 2. Update an existing Sharing 1.1 declaration to
+`^2.0.0`, then rerun `init --mode sharing --db postgres --auth custom --dry-run` with
+your chosen sign-in provider.
 
 <Callout type="warn" title="Better Auth with SQLite requires Bun">
   Rolebook shares Better Auth's own `bun:sqlite` Database, so `--auth better-auth --db sqlite` runs

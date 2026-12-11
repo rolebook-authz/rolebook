@@ -261,13 +261,80 @@ describe("init plans", () => {
 		expect(refused.stderr).toContain("--db is a resource sharing option: use --mode sharing");
 	});
 
-	test("Sharing is added at ^2.0.0 for a new project, at 1.x beside a declared companion that predates Sharing 2", async () => {
+	test("PostgreSQL refuses incompatible peer plans before writing files or installing", async () => {
+		const args = ["--json", "--mode", "sharing", "--db", "postgres", "--auth", "custom"];
+		for (const [manifest, pin] of [
+			[{ dependencies: { "@rolebook/server": "1.1.0" } }, "@rolebook/server@1.1.0"],
+			[{ devDependencies: { "@rolebook/cli": "~1.0.0" } }, "@rolebook/cli@~1.0.0"],
+			[
+				{ dependencies: { "@rolebook/server": "1.1.0", "@rolebook/sharing": "^2.0.0" } },
+				"@rolebook/server@1.1.0",
+			],
+			[{ dependencies: { "@rolebook/sharing": "1.1.0" } }, "@rolebook/sharing@1.1.0"],
+			[{ peerDependencies: { "@rolebook/sharing": "~1.1.0" } }, "@rolebook/sharing@~1.1.0"],
+			[
+				{ dependencies: { "@rolebook/sharing-postgres": "1.1.0" } },
+				"@rolebook/sharing-postgres@1.1.0",
+			],
+			[
+				{
+					dependencies: { "@rolebook/sharing": "^2.0.0" },
+					optionalDependencies: { "@rolebook/sharing": "1.1.0" },
+				},
+				"@rolebook/sharing@1.1.0",
+			],
+		] as const) {
+			const cwd = project({ "package.json": manifest });
+			for (const flag of ["--dry-run", "--install"]) {
+				const result = await init([...args, flag], { cwd });
+				expect(result.code).toBe(2);
+				expect(result.stderr).toContain(pin);
+				expect(result.stderr).toContain("^1.2.0");
+				expect(result.ran).toEqual([]);
+				expect(existsSync(join(cwd, "lib", "authz"))).toBe(false);
+			}
+		}
+		const withAdapter = await init(
+			["--json", "--dry-run", "--mode", "sharing", "--db", "sqlite", "--auth", "custom"],
+			{
+				cwd: project({
+					"package.json": {
+						dependencies: { "@rolebook/server": "1.1.0", "@rolebook/sharing-postgres": "^1.2.0" },
+					},
+				}),
+			},
+		);
+		expect(withAdapter.stderr).toContain("@rolebook/server@1.1.0");
+		const installed = await init([...args, "--dry-run"], {
+			cwd: project({
+				"package.json": { dependencies: { "@rolebook/sharing": "^1.0.0" } },
+				"node_modules/@rolebook/sharing/package.json": {
+					name: "@rolebook/sharing",
+					version: "1.1.0",
+				},
+			}),
+		});
+		expect(installed.stderr).toContain("@rolebook/sharing@1.1.0");
+		for (const dependencies of [
+			{},
+			{ "@rolebook/sharing": "^2.0.0" },
+			{ "@rolebook/sharing": "1.2.0", "@rolebook/server": "1.1.0" },
+		]) {
+			const result = await init([...args, "--dry-run"], {
+				cwd: project({ "package.json": { dependencies } }),
+			});
+			expect(result.code).toBe(0);
+			expect(result.json().install.commands[0].args).toContain("@rolebook/sharing-postgres@^1.2.0");
+		}
+	});
+
+	test("SQLite: Sharing is added at ^2.0.0 for a new project, at 1.x beside a declared companion that predates Sharing 2", async () => {
 		const sharing = (plan: { dependencies: PlannedPackage[] }) =>
 			plan.dependencies.find((pkg) => pkg.name === "@rolebook/sharing");
 		const plan = async (files: Record<string, string | object>) =>
 			(
 				await init(
-					["--json", "--dry-run", "--mode", "sharing", "--db", "postgres", "--auth", "custom"],
+					["--json", "--dry-run", "--mode", "sharing", "--db", "sqlite", "--auth", "custom"],
 					{
 						cwd: project(files),
 					},
@@ -374,7 +441,7 @@ describe("init plans", () => {
 		const plan = async (files: Record<string, string | object>) =>
 			(
 				await init(
-					["--json", "--dry-run", "--mode", "sharing", "--db", "postgres", "--auth", "custom"],
+					["--json", "--dry-run", "--mode", "sharing", "--db", "sqlite", "--auth", "custom"],
 					{ cwd: project(files) },
 				)
 			).json();
@@ -729,7 +796,7 @@ describe("package names that are Object.prototype members", () => {
 		for (const name of NAMES)
 			for (const sections of SECTIONS) {
 				const result = await init(
-					["--json", "--dry-run", "--mode", "sharing", "--db", "postgres", "--auth", "custom"],
+					["--json", "--dry-run", "--mode", "sharing", "--db", "sqlite", "--auth", "custom"],
 					{
 						cwd: project({
 							"package.json": manifestText(sections, name, ', "@rolebook/better-auth": "1.1.0"'),
