@@ -1246,6 +1246,28 @@ describe("compatibility runs", () => {
 		expect(sharedPeerProblems(direct, peers)).toEqual([
 			expect.stringMatching(/@better-auth\/drizzle-adapter at .* declares drizzle-orm "\^1\.0\.0"/),
 		]);
+		// A link that cannot be resolved and a folder that cannot be listed are problems too.
+		const unreadable = tempDir("rolebook-ba-unreadable-");
+		mkdirSync(join(unreadable, "node_modules", "closed"), { recursive: true });
+		symlinkSync(join(unreadable, "node_modules", "b"), join(unreadable, "node_modules", "a"));
+		symlinkSync(join(unreadable, "node_modules", "a"), join(unreadable, "node_modules", "b"));
+		chmodSync(join(unreadable, "node_modules", "closed"), 0o000);
+		try {
+			const found = sharedPeerProblems(unreadable, peers);
+			expect(found).toHaveLength(4);
+			for (const entry of ["a: ELOOP", "b: ELOOP", "closed: EACCES", "package.json: EACCES"])
+				expect(
+					found.filter((problem) =>
+						problem.includes(
+							`${entry.split(": ")[0]} in the isolated install could not be inspected: ${entry.split(": ")[1]}`,
+						),
+					),
+				).toHaveLength(1);
+			for (const problem of found)
+				expect(problem).toContain("in the isolated install could not be inspected");
+		} finally {
+			chmodSync(join(unreadable, "node_modules", "closed"), 0o700);
+		}
 		// A store inside the install but outside node_modules is still read.
 		const cached = tempDir("rolebook-ba-cached-");
 		const entry = join(cached, ".cache", "links", "adapter@2");
