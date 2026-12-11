@@ -368,7 +368,14 @@ function pendingRegistryCheck(
 	}
 	if (result.status !== 0 || !result.stdout.trim())
 		return `${artifact.name} latest tag is not visible yet`;
-	const latest: unknown = JSON.parse(result.stdout);
+	let latest: unknown;
+	try {
+		latest = JSON.parse(result.stdout);
+	} catch {
+		throw new Error(
+			`npm-publish verification failed: invalid JSON for dist-tags.latest on ${artifact.name}`,
+		);
+	}
 	if (typeof latest !== "string")
 		throw new Error(
 			`npm-publish verification failed: invalid dist-tags.latest for ${artifact.name}`,

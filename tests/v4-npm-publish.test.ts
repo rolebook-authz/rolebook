@@ -571,6 +571,7 @@ describe("npm-publish verifier and runner", () => {
 
 			for (const [field, stdout, error] of [
 				["dist.integrity", "", /timed out.*is not visible yet/],
+				["dist-tags.latest", "{", /invalid JSON for dist-tags\.latest on @rolebook\/core/],
 				["dist-tags.latest", "{}", /invalid dist-tags.latest/],
 			] as const) {
 				let slept = 0;
