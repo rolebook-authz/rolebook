@@ -1685,7 +1685,7 @@ describe("delegated construction refusals (no database)", () => {
 		);
 		expect(await refusal({ operations: ["check", "check"] })).toContain("twice");
 		expect(await refusal({ operations: [] })).toContain("at least one");
-		expect(await refusal(null)).toContain("must be an object");
+		expect(await refusal(null)).toContain("delegated must be a plain object");
 		for (const key of ["attempts", "environmentId", "authorityEpoch"])
 			expect(await refusal({ [key]: "x" })).toContain(`delegated.${key} is not an option`);
 		expect(await refusal({ resourceType: "workspace" as never })).toContain("resourceType");
@@ -1779,7 +1779,7 @@ describe("delegated construction refusals (no database)", () => {
 		const { receivingAudience: _audience, ...rest } = delegatedOptions();
 		expect(
 			await delegatedRefusal(Object.assign(Object.create({ receivingAudience: AUDIENCE }), rest)),
-		).toContain("delegated.receivingAudience must be an own data property");
+		).toContain("delegated must be a plain object");
 		const operations = Object.defineProperty([...ALL], 1, getter("issueRoot"));
 		expect(await delegatedRefusal(delegatedOptions({ operations: operations as never }))).toContain(
 			"delegated.operations.1 must be a data property",
@@ -1835,7 +1835,7 @@ describe("delegated construction refusals (no database)", () => {
 					},
 				},
 			),
-		).toContain("descriptors.project.table must be an own data property");
+		).toContain("descriptors.project must be a plain object");
 		const tuple = Object.defineProperty(["app", "project"], 0, {
 			get() {
 				invoked += 1;
@@ -2167,7 +2167,7 @@ describe("delegated construction refusals (no database)", () => {
 		);
 		// With delegated, sharingOptions must be a plain object.
 		for (const sharingOptions of [Object.assign([], { mutationRetries: 2 }), null, 0])
-			expect(await attempt(sharingOptions)).toContain("sharingOptions must be an object");
+			expect(await attempt(sharingOptions)).toContain("sharingOptions must be a plain object");
 		// The declared fields pass with delegated too.
 		await createBetterAuthSharing({
 			...delegatedKitOptions(pool, delegatedOptions()),
@@ -2224,7 +2224,7 @@ describe("delegated construction refusals (no database)", () => {
 			(caught: unknown) => caught,
 		);
 		expect((error as RolebookConfigurationError).code).toBe("INVALID_OPTIONS");
-		expect((error as Error).message).toContain("hierarchyControl.__proto__ is not an option");
+		expect((error as Error).message).toContain("hierarchyControl.__proto__ is a reserved key");
 		// An unknown field and a non-string field are refused too; a missing required one as well.
 		for (const [record, message] of [
 			[{ governance: { tablePrefix: "rb_gov", extra: "x" } }, "governance.extra is not an option"],
@@ -2240,16 +2240,58 @@ describe("delegated construction refusals (no database)", () => {
 			);
 			expect((refused as Error).message).toContain(message);
 		}
-		// On the descriptor itself an own __proto__ stays a field: the snapshot keeps its prototype.
+		// On the descriptor itself, on the delegated option and on a resource configuration, an own
+		// __proto__, constructor or prototype key is refused too.
 		const descriptor = JSON.parse(`{"__proto__":${JSON.stringify(planted)}}`);
 		Object.assign(descriptor, postgresDescriptor("app", "rb"));
-		const kit = await createBetterAuthSharing({
-			...delegatedKitOptions(pool, delegatedOptions()),
-			descriptors: { project: descriptor },
-		} as never);
-		const sql = kit.migrations.steps.map((step) => step.sql).join("\n");
-		expect(sql).not.toContain("planted");
-		expect(sql).not.toContain('"elsewhere"');
+		for (const [options, message] of [
+			[{ descriptors: { project: descriptor } }, "descriptors.project.__proto__ is a reserved key"],
+			[
+				{ descriptors: { project: { ...postgresDescriptor("app", "rb"), constructor: "x" } } },
+				"descriptors.project.constructor is a reserved key",
+			],
+			[
+				{
+					definition: {
+						policy,
+						resources: {
+							project: {
+								...resources.project,
+								memberRoles: JSON.parse('{"viewer":"viewer","__proto__":{"editor":"editor"}}'),
+							},
+						},
+					},
+				},
+				"definition.resources.project.memberRoles.__proto__ is a reserved key",
+			],
+			[
+				{
+					definition: {
+						policy,
+						resources: { project: { ...resources.project, actions: { prototype: "x" } } },
+					},
+				},
+				"definition.resources.project.actions.prototype is a reserved key",
+			],
+		] as const) {
+			const refused = await createBetterAuthSharing({
+				...delegatedKitOptions(pool, delegatedOptions()),
+				...options,
+			} as never).then(
+				() => undefined,
+				(caught: unknown) => caught,
+			);
+			expect((refused as RolebookConfigurationError).code).toBe("INVALID_OPTIONS");
+			expect((refused as Error).message).toContain(message);
+		}
+		const reserved = await createBetterAuthSharing({
+			...delegatedKitOptions(pool, undefined),
+			delegated: JSON.parse(`{"__proto__":{"receivingAudience":"${AUDIENCE}"}}`),
+		} as never).then(
+			() => undefined,
+			(caught: unknown) => caught,
+		);
+		expect((reserved as Error).message).toContain("delegated.__proto__ is a reserved key");
 	});
 
 	test("with delegated, every descriptor and resource configuration is snapshotted before the first await", async () => {
@@ -2317,6 +2359,123 @@ describe("delegated construction refusals (no database)", () => {
 			);
 		}
 		expect(invoked).toBe(0);
+		// A getter for `management` itself, on the resource configuration: refused unread.
+		const managementGetter = () =>
+			Object.defineProperty({ ...resources.project }, "management", {
+				get() {
+					invoked += 1;
+					return { ...resources.project.management };
+				},
+				enumerable: true,
+			});
+		const refusedGetter = await createBetterAuthSharing({
+			...delegatedKitOptions(pool, delegatedOptions()),
+			definition: { policy, resources: { project: managementGetter() } },
+		} as never).then(
+			() => undefined,
+			(caught: unknown) => caught,
+		);
+		expect((refusedGetter as RolebookConfigurationError).code).toBe("INVALID_OPTIONS");
+		expect((refusedGetter as Error).message).toContain(
+			"definition.resources.project.management must be a data property",
+		);
+		expect(invoked).toBe(0);
+		// Without delegated, as in 1.1.0: the configuration is spread, so the getter runs once.
+		const plain = await createBetterAuthSharing({
+			...delegatedKitOptions(pool, undefined),
+			definition: { policy, resources: { project: managementGetter() } },
+		} as never);
+		expect(plain.database).toBe(pool);
+		expect(invoked).toBe(1);
+	});
+
+	test("with delegated, a class instance is refused wherever a plain record is captured; without it, 1.1.0 accepts one", async () => {
+		const pool = unconnectedPool();
+		class Settings {
+			readonly kind = "settings";
+		}
+		// Own enumerable data fields only; what differs is the prototype (Settings.prototype).
+		const instance = (values: object) => {
+			const object = new Settings() as unknown as Record<string, unknown>;
+			delete object.kind;
+			return Object.assign(object, values);
+		};
+		for (const [options, message] of [
+			[
+				{
+					definition: {
+						policy,
+						resources: {
+							project: { ...resources.project, management: instance(resources.project.management) },
+						},
+					},
+				},
+				"definition.resources.project.management must be a plain object",
+			],
+			[
+				{ definition: { policy, resources: { project: instance(resources.project) } } },
+				"definition.resources.project must be a plain object",
+			],
+			[
+				{ definition: { policy, resources: instance(resources) } },
+				"definition.resources must be a plain object",
+			],
+			[
+				{ descriptors: { project: instance(postgresDescriptor("app", "rb")) } },
+				"descriptors.project must be a plain object",
+			],
+			[
+				{
+					descriptors: {
+						project: {
+							...postgresDescriptor("app", "rb"),
+							governance: instance({ tablePrefix: "rb_gov" }),
+						},
+					},
+				},
+				"descriptors.project.governance must be a plain object",
+			],
+			[
+				{ sharingOptions: instance({ mutationRetries: 2 }) },
+				"sharingOptions must be a plain object",
+			],
+			[
+				{
+					storage: {
+						dialect: "postgres",
+						pool,
+						executor: createPgExecutor(pool),
+						policyStore: instance({ tablePrefix: "rb_pol", schema: "app" }),
+					},
+				},
+				"storage.policyStore must be a plain object",
+			],
+		] as const) {
+			const refused = await createBetterAuthSharing({
+				...delegatedKitOptions(pool, delegatedOptions()),
+				...options,
+			} as never).then(
+				() => undefined,
+				(caught: unknown) => caught,
+			);
+			expect((refused as RolebookConfigurationError).code).toBe("INVALID_OPTIONS");
+			expect((refused as Error).message).toContain(message);
+		}
+		expect(await delegatedRefusal(instance(delegatedOptions()) as never)).toContain(
+			"delegated must be a plain object",
+		);
+		// Without delegated nothing changes: class-instance records build a kit, as in 1.1.0.
+		const kit = await createBetterAuthSharing({
+			...delegatedKitOptions(pool, undefined),
+			definition: {
+				policy,
+				resources: {
+					project: { ...resources.project, management: instance(resources.project.management) },
+				},
+			},
+			sharingOptions: instance({ mutationRetries: 2 }),
+		} as never);
+		expect(kit.database).toBe(pool);
 	});
 
 	test("maxBodyBytes outside the core's range is refused while the kit is built, before migrations could write", async () => {

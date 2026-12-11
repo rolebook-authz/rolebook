@@ -557,6 +557,42 @@ function ownData(target: object, key: string, where: string): unknown {
 	return descriptor.value;
 }
 
+/** Keys a captured record never carries: each could reach a prototype or a constructor. */
+const RESERVED_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
+
+/**
+ * The one capture rule of the delegated path for a caller-supplied record (an option object, a
+ * descriptor, a resource configuration and its nested records): it must be an object whose prototype
+ * is `Object.prototype` or `null` (not an array, a class instance or `null`), and every own key a
+ * string naming an enumerable data property. Each property is read once through its descriptor, so
+ * an accessor is refused without being invoked; `__proto__`, `constructor` and `prototype` are
+ * refused as keys. The copy is a frozen null-prototype record, so no key of the caller's can give it
+ * a prototype or any property the caller did not own. Every refusal is `INVALID_OPTIONS`.
+ */
+function captureOwnData(value: unknown, where: string): Readonly<Record<string, unknown>> {
+	if (typeof value !== "object" || value === null || Array.isArray(value))
+		invalid(`${where} must be a plain object`);
+	const prototype = Object.getPrototypeOf(value);
+	if (prototype !== Object.prototype && prototype !== null)
+		invalid(`${where} must be a plain object`);
+	const copy: Record<string, unknown> = Object.create(null);
+	for (const key of Reflect.ownKeys(value)) {
+		if (typeof key !== "string") invalid(`${where} must have only string keys`);
+		if (RESERVED_KEYS.has(key)) invalid(`${where}.${key} is a reserved key`);
+		const field = Object.getOwnPropertyDescriptor(value, key);
+		if (field === undefined) continue;
+		if (!("value" in field)) invalid(`${where}.${key} must be a data property`);
+		if (field.enumerable !== true) invalid(`${where}.${key} must be enumerable`);
+		copy[key] = field.value;
+	}
+	return Object.freeze(copy);
+}
+
+/** A field of a captured record (captureOwnData): no prototype, so only the caller's own fields. */
+function field(record: Readonly<Record<string, unknown>>, key: string): unknown {
+	return Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
 /** `storage.policyStore`, read once: every later use (store, fence, DDL, readiness) sees these. */
 export interface CapturedPolicyStore {
 	readonly tablePrefix: string;
@@ -595,11 +631,11 @@ export function capturePolicyStore(
 	if (given === undefined) return undefined;
 	if (typeof given !== "object" || given === null || Array.isArray(given))
 		invalid("storage.policyStore must be an object");
+	const own = strict ? captureOwnData(given, "storage.policyStore") : undefined;
 	const read: Partial<Record<(typeof POLICY_STORE_KEYS)[number], unknown>> = {};
 	for (const key of POLICY_STORE_KEYS) {
-		const value = strict
-			? ownData(given, key, "storage.policyStore")
-			: (given as Readonly<Record<string, unknown>>)[key];
+		const value =
+			own !== undefined ? field(own, key) : (given as Readonly<Record<string, unknown>>)[key];
 		if (value !== undefined) read[key] = value;
 	}
 	if (read.tablePrefix !== undefined && typeof read.tablePrefix !== "string")
@@ -716,13 +752,12 @@ const MAX_DELEGATED_OPERATIONS = 64;
  * `operations` is refused too. `undefined` when the option is absent.
  */
 function captureDelegatedInput(options: object): DelegatedInput | undefined {
-	const given = ownData(options, "delegated", "options");
-	if (given === undefined) return undefined;
-	if (typeof given !== "object" || given === null || Array.isArray(given))
-		invalid("delegated must be an object");
+	const option = ownData(options, "delegated", "options");
+	if (option === undefined) return undefined;
+	const given = captureOwnData(option, "delegated");
 	const keys = Object.keys(given);
-	const field = (key: string) => ownData(given, key, "delegated");
-	const list = field("operations");
+	const read = (key: string) => field(given, key);
+	const list = read("operations");
 	let operations: unknown = list;
 	if (Array.isArray(list)) {
 		const length = ownData(list, "length", "delegated.operations");
@@ -741,32 +776,13 @@ function captureDelegatedInput(options: object): DelegatedInput | undefined {
 	return Object.freeze({
 		keys: Object.freeze(keys),
 		operations,
-		resourceType: field("resourceType"),
-		model: field("model"),
-		registry: field("registry"),
-		receivingAudience: field("receivingAudience"),
-		resolveAnchor: field("resolveAnchor"),
+		resourceType: read("resourceType"),
+		model: read("model"),
+		registry: read("registry"),
+		receivingAudience: read("receivingAudience"),
+		resolveAnchor: read("resolveAnchor"),
 	});
 }
-
-/** The fields of a PostgreSQL resource descriptor, each read once by `captureDelegatedDescriptor`. */
-const DESCRIPTOR_KEYS: readonly string[] = [
-	"resourceType",
-	"table",
-	"tenantColumn",
-	"idColumn",
-	"tenantSqlType",
-	"resourceSqlType",
-	"resourceVersionColumn",
-	"sharingRevisionColumn",
-	"resourceFromRow",
-	"resourceVersion",
-	"resourceColumns",
-	"sharingTablePrefix",
-	"hierarchyControl",
-	"governance",
-	"delegation",
-];
 
 /** More entries than this is not a list of column names; refused before reading. */
 const MAX_DESCRIPTOR_LIST = 1024;
@@ -797,22 +813,6 @@ function ownDataList(value: unknown, where: string): unknown {
 const NESTED_RESOURCE_RECORDS = ["management", "actions", "memberRoles"] as const;
 
 /**
- * A delegated kit's copy of one nested record of a resource configuration (`management`,
- * `actions`, `memberRoles`): a plain object whose own enumerable string keys are data properties,
- * each read once into a frozen copy. An accessor is refused unread (`INVALID_OPTIONS`).
- */
-function captureResourceRecord(value: unknown, where: string): Readonly<Record<string, unknown>> {
-	if (typeof value !== "object" || value === null || Array.isArray(value))
-		invalid(`${where} must be a plain object`);
-	const prototype = Object.getPrototypeOf(value);
-	if (prototype !== Object.prototype && prototype !== null)
-		invalid(`${where} must be a plain object`);
-	const copy: Record<string, unknown> = {};
-	for (const key of Object.keys(value)) copy[key] = ownData(value, key, where);
-	return Object.freeze(copy);
-}
-
-/**
  * The fields each nested descriptor record may have: `true` when required. Every field is a string.
  */
 const NESTED_DESCRIPTOR_FIELDS = {
@@ -837,22 +837,14 @@ function ownDataRecord(
 	fields: Readonly<Record<string, boolean>>,
 ): unknown {
 	if (value === undefined) return undefined;
-	if (typeof value !== "object" || value === null || Array.isArray(value))
-		invalid(`${where} must be a plain object`);
-	const prototype = Object.getPrototypeOf(value);
-	if (prototype !== Object.prototype && prototype !== null)
-		invalid(`${where} must be a plain object`);
+	const own = captureOwnData(value, where);
 	const read = new Map<string, string>();
-	for (const key of Reflect.ownKeys(value)) {
-		if (typeof key !== "string") invalid(`${where} must have only string keys`);
+	for (const key of Object.keys(own)) {
 		if (!Object.hasOwn(fields, key)) invalid(`${where}.${key} is not an option`);
-		const field = Object.getOwnPropertyDescriptor(value, key);
-		if (field === undefined) continue;
-		if (!("value" in field)) invalid(`${where}.${key} must be a data property`);
-		if (field.enumerable !== true) invalid(`${where}.${key} must be enumerable`);
-		if (field.value === undefined) continue;
-		if (typeof field.value !== "string") invalid(`${where}.${key} must be a string`);
-		read.set(key, field.value);
+		const entry = own[key];
+		if (entry === undefined) continue;
+		if (typeof entry !== "string") invalid(`${where}.${key} must be a string`);
+		read.set(key, entry);
 	}
 	const copy: Record<string, string> = Object.create(null);
 	for (const [key, required] of Object.entries(fields)) {
@@ -888,20 +880,10 @@ function captureDelegatedDescriptor(
 	const given = ownData(descriptors, resourceType, "descriptors");
 	if (typeof given !== "object" || given === null) return undefined;
 	const where = `descriptors.${resourceType}`;
-	const copy: Record<string, unknown> = {};
-	// Every other own enumerable field is carried over too, under the same rule. Each is defined as
-	// an own data property, so an own `__proto__` key stays a field and never sets the prototype.
-	const keys = new Set([...DESCRIPTOR_KEYS, ...Object.keys(given)]);
-	for (const key of keys) {
-		const field = ownData(given, key, where);
-		if (field !== undefined)
-			Object.defineProperty(copy, key, {
-				value: field,
-				enumerable: true,
-				writable: true,
-				configurable: true,
-			});
-	}
+	// Every own field, under the one capture rule (captureOwnData); an absent field stays absent.
+	const own = captureOwnData(given, where);
+	const copy: Record<string, unknown> = Object.create(null);
+	for (const key of Object.keys(own)) if (own[key] !== undefined) copy[key] = own[key];
 	copy.table = ownDataList(copy.table, `${where}.table`);
 	copy.resourceColumns = ownDataList(copy.resourceColumns, `${where}.resourceColumns`);
 	if (copy.resourceColumns === undefined) delete copy.resourceColumns;
@@ -1183,7 +1165,12 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 	const sharingOptions = captureSharingOptions(options.sharingOptions, strict);
 	const definitionOption = options.definition;
 	const definitionResources = definitionOption?.resources;
-	const resourceTypes = Object.keys(definitionResources ?? {});
+	// With `delegated`, the resources map is captured once under the one rule (captureOwnData).
+	const capturedDefinitionResources =
+		strict && definitionResources !== undefined
+			? captureOwnData(definitionResources, "definition.resources")
+			: undefined;
+	const resourceTypes = Object.keys(capturedDefinitionResources ?? definitionResources ?? {});
 	if (resourceTypes.length === 0) invalid("definition.resources must name at least one resource");
 	if (typeof descriptorMap !== "object" || descriptorMap === null)
 		invalid("descriptors must map every resource type to its table descriptor");
@@ -1216,16 +1203,24 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 	// construction awaits changes nothing the kit was built from.
 	const resourceConfigurations = new Map<string, BetterAuthSharingResource>();
 	for (const type of resourceTypes) {
-		const configuration: Record<string, unknown> = {
-			...(definitionResources[type] as BetterAuthSharingResource),
-		};
-		if (delegatedInput !== undefined)
-			for (const key of NESTED_RESOURCE_RECORDS)
-				if (configuration[key] !== undefined)
-					configuration[key] = captureResourceRecord(
-						configuration[key],
-						`definition.resources.${type}.${key}`,
-					);
+		let configuration: Record<string, unknown>;
+		if (delegatedInput === undefined) {
+			configuration = { ...(definitionResources[type] as BetterAuthSharingResource) };
+		} else {
+			const where = `definition.resources.${type}`;
+			// The configuration itself and each nested record under the one capture rule, so a
+			// getter (on `management` too) is refused unread.
+			const own = captureOwnData(
+				field(capturedDefinitionResources as Readonly<Record<string, unknown>>, type),
+				where,
+			);
+			configuration = {};
+			for (const key of Object.keys(own))
+				configuration[key] =
+					(NESTED_RESOURCE_RECORDS as readonly string[]).includes(key) && own[key] !== undefined
+						? captureOwnData(own[key], `${where}.${key}`)
+						: own[key];
+		}
 		resourceConfigurations.set(type, configuration as unknown as BetterAuthSharingResource);
 	}
 	// Delegated: the policy is canonicalized (validated, copied and frozen) once, here, and that one
@@ -1861,16 +1856,11 @@ function captureSharingOptions(given: unknown, strict: boolean): Readonly<Record
 				invalid(`sharingOptions.${key} is supplied by the kit and cannot be replaced`);
 		return Object.freeze(copy);
 	}
-	if (typeof given !== "object" || given === null || Array.isArray(given))
-		invalid("sharingOptions must be an object");
+	const own = captureOwnData(given, "sharingOptions");
 	const copy: Record<string, unknown> = {};
-	for (const key of Reflect.ownKeys(given)) {
-		if (typeof key !== "string" || !SHARING_OPTION_KEYS.has(key))
-			invalid(`sharingOptions.${String(key)} is not an option`);
-	}
-	for (const key of SHARING_OPTION_KEYS) {
-		const value = ownData(given, key, "sharingOptions");
-		if (value !== undefined) copy[key] = value;
+	for (const key of Object.keys(own)) {
+		if (!SHARING_OPTION_KEYS.has(key)) invalid(`sharingOptions.${key} is not an option`);
+		if (own[key] !== undefined) copy[key] = own[key];
 	}
 	return Object.freeze(copy);
 }
