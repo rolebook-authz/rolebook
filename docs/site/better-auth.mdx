@@ -981,6 +981,16 @@ whole `member` table, across organizations, so member inserts, updates and delet
 removal's cleanup runs; its length grows with the number of grants it revokes. With `"retain"` the grants stay; the membership fence still
 refuses the user's delegated operations while they are not a member.
 
+<Callout type="warn" title="Retry failed cleanup before the user rejoins">
+  A successful removal response does not confirm grant cleanup. If `onInternalError` reports a
+  cleanup failure, pause re-invitations and other ways to rejoin. Fix the underlying error, then
+  call [`removeMemberAccess(kit, { organizationId, userId })`](#removememberaccess) while the
+  user is absent. Check that the call succeeds and inspect `refused` before allowing a rejoin.
+  If they already rejoined, previously live grants can work again. A retry returns
+  `refused.MEMBER_ACTIVE` and leaves grants intact. Review the surviving grants and explicitly
+  revoke any that should no longer apply.
+</Callout>
+
 The cleanup revokes the shallowest such grant as that grant's issuer, then the next, until none is
 left. Each grant it revokes itself gets one `grant.revoked` audit event whose actor is that grant's
 issuer, not the administrator who removed the member: when Alice removes Bob, a child grant from Carol

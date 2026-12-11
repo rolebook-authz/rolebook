@@ -454,7 +454,9 @@ member-removal cleanup (the default `memberRemoval: "revoke"`) revokes the remov
 represented subject, issuer or delegate, so once that cleanup has committed a re-add does not revive
 them. A re-add that commits before the cleanup takes its lock keeps the grants (the cleanup then
 revokes nothing), and a cleanup that fails, or a member row deleted outside Better Auth's hooks,
-revokes nothing until `removeMemberAccess` is called.
+leaves the grants live. Block rejoining until `removeMemberAccess` succeeds while the user is
+absent. After a rejoin, the grants can work again and cleanup reports `MEMBER_ACTIVE`. Review and
+revoke any unwanted grants explicitly.
 
 Each service therefore creates, narrows and revokes only grants for its own `receivingAudience`
 (ROLEBOOK-155). Where several services with different audiences share one tenant's grant store, a

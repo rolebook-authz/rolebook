@@ -896,6 +896,53 @@ async function removeThroughBetterAuth(w: World, email: string) {
 }
 
 describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL: grants after member removal", () => {
+	for (const retryBeforeRejoin of [true, false]) {
+		test(
+			`failed grant cleanup: retry ${retryBeforeRejoin ? "before" : "after"} rejoining`,
+			async () => {
+				const w = await world();
+				const { alice, bob } = w.agents;
+				const grant = await issueRoot(w, alice, w.users.bob);
+				const target = { organizationId: w.acme.id, userId: w.users.bob.id };
+				const check = async () =>
+					(await bob.sharing("sharing.delegated.check", checkBody(w, grant, w.users.alice))).body
+						.code;
+				// Force PostgreSQL to roll back the hook's revocation after Better Auth commits removal.
+				const alter = `ALTER TABLE ${grants(w.setup)}`;
+				await w.setup.admin.query(
+					`${alter} ADD CONSTRAINT block_cleanup CHECK (revoked_at IS NULL)`,
+				);
+				try {
+					await removeThroughBetterAuth(w, "bob@example.com");
+				} finally {
+					await w.setup.admin.query(`${alter} DROP CONSTRAINT block_cleanup`);
+				}
+				expect(w.reported).toHaveLength(1);
+				expect(w.reported[0]).toMatchObject({ result: { delegationGrantsRevoked: 0 } });
+				expect(await live(w, [grant])).toEqual([grant]);
+				expect(await check()).toBe("REFUSED");
+				if (retryBeforeRejoin) {
+					expect(await removeMemberAccess(w.setup.kit, target)).toMatchObject({
+						delegationGrantsRevoked: 1,
+						refused: {},
+					});
+					expect(await live(w, [grant])).toEqual([]);
+				}
+				await inviteAndAccept(alice, bob, w.acme.id, "bob@example.com");
+				await setActive(bob, w.acme.id);
+				if (!retryBeforeRejoin) {
+					expect(await removeMemberAccess(w.setup.kit, target)).toMatchObject({
+						delegationGrantsRevoked: 0,
+						refused: { MEMBER_ACTIVE: 1 },
+					});
+					expect(await live(w, [grant])).toEqual([grant]);
+				}
+				expect(await check()).toBe(retryBeforeRejoin ? "REFUSED" : "ALLOWED");
+			},
+			TIMEOUT,
+		);
+	}
+
 	test(
 		'"revoke": every grant of the removed user goes, in each role, and a re-add revives none',
 		async () => {

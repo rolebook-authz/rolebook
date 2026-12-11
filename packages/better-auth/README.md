@@ -616,6 +616,12 @@ grant's issuer as the actor, not the remover; descendants revoked with a subtree
 nothing in the delegation audit names the member removal. A user who is a member again keeps every grant
 (`MEMBER_ACTIVE`), and a later re-add does not revive revoked ones. `"retain"` keeps the grants too.
 
+If `onInternalError` reports a cleanup failure, pause rejoining, fix the error and retry
+`removeMemberAccess(kit, { organizationId, userId })` while the user is absent. Check the result
+for refusals before allowing a rejoin. If the user already rejoined, surviving grants can work
+again and a retry reports `MEMBER_ACTIVE`. Review and revoke unwanted grants individually.
+See [member removal](https://rolebook.dev/docs/better-auth#member-removal).
+
 ### Delegated operations
 
 `createBetterAuthSharing({ ..., delegated: { operations, resourceType, model, registry,
