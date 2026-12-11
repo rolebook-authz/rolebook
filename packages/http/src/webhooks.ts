@@ -52,6 +52,7 @@ export const ACCESS_CHANGE_WEBHOOK_TYPES: readonly AccessChangeAction[] = Object
 	"member.granted",
 	"member.role_changed",
 	"member.revoked",
+	"member.left",
 	"ownership.transferred",
 	"invitation.issued",
 	"invitation.consumed",
@@ -105,6 +106,7 @@ function captureEvent(value: unknown): Captured | undefined {
 		typeof action !== "string" ||
 		!TYPES.has(action) ||
 		!actor ||
+		(action === "member.left" && (subject?.type !== actor.type || subject.id !== actor.id)) ||
 		(source.subject !== undefined && source.subject !== null && !subject) ||
 		invitationId === null ||
 		fromTenantId === null ||

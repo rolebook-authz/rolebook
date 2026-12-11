@@ -38,6 +38,7 @@ const AUDIT_ACTIONS: ReadonlySet<string> = new Set<SharingAuditEvent["action"]>(
 	"member.granted",
 	"member.role_changed",
 	"member.revoked",
+	"member.left",
 	"ownership.transferred",
 	"invitation.issued",
 	"invitation.consumed",
@@ -118,6 +119,7 @@ function captureAuditEvent(
 		typeof action !== "string" ||
 		!AUDIT_ACTIONS.has(action) ||
 		!actor ||
+		(action === "member.left" && (subject?.type !== actor.type || subject.id !== actor.id)) ||
 		(source.subject !== undefined && !subject) ||
 		provenance === null ||
 		planDigest === null ||

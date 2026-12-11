@@ -350,7 +350,7 @@ function createStore(binding: GovernanceBinding, gate: GovernanceDirectGate) {
 	return { attachment, controls };
 }
 
-function harness(attach = true) {
+function harness(attach = true, allowLeave = false) {
 	const calls: GovernanceDirectCommand[] = [];
 	let sawTransaction = false;
 	let mode: GateMode = "required";
@@ -381,6 +381,7 @@ function harness(attach = true) {
 			policy,
 			resources: {
 				project: {
+					allowLeave,
 					memberRoles: { viewer: "project_viewer" },
 					ownershipRole: "project_owner",
 					actions: { read: "project:read" },
@@ -547,6 +548,30 @@ test("a governed direct command refuses inside the adapter and writes nothing", 
 			idempotencyKey: "g-1",
 		}),
 	).toMatchObject({ ok: true, code: "APPLIED" });
+});
+
+test("leave observes removal governance and replays after losing access", async () => {
+	const { owner, calls, setMode, tenant } = harness(false, true);
+	setMode("clear");
+	expect(
+		await owner.execute({
+			kind: "grantRole",
+			resource: project,
+			subject: viewer,
+			role: "viewer",
+			idempotencyKey: "grant",
+		}),
+	).toMatchObject({ ok: true });
+	const member = tenant(viewer);
+	const leave = { kind: "leave", resource: project, idempotencyKey: "leave" } as const;
+	setMode("required");
+	expect(await member.execute(leave)).toEqual({ ok: false, code: "GOVERNANCE_REQUIRED" });
+	expect(calls.at(-1)).toEqual({ tenantId, resourceId: project.id, kind: "revokeMember" });
+	setMode("clear");
+	expect(await member.execute(leave)).toMatchObject({ ok: true, code: "APPLIED" });
+	setMode("required");
+	expect(await member.execute(leave)).toMatchObject({ ok: true, code: "ALREADY_APPLIED" });
+	expect(calls).toHaveLength(3);
 });
 
 test("replay answers before the gate, and a throwing or unreadable gate refuses", async () => {

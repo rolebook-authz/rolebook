@@ -190,6 +190,7 @@ export interface SharingVersioning {
 const SNAPSHOT_KEYS = [
 	"adapter",
 	"inheritance",
+	"allowLeave",
 	"memberRoles",
 	"ownershipRole",
 	"actions",
@@ -218,6 +219,8 @@ export function snapshotDefinitionInput(input: unknown): {
 			// The optional `inheritance` is read only when present (`in` also sees prototype getters),
 			// so a flat configuration that refuses unknown property reads constructs as before.
 			if (key === "inheritance" && !(key in source)) continue;
+			// A prototype property must never opt a resource into self-removal.
+			if (key === "allowLeave" && !Object.hasOwn(source, key)) continue;
 			const value = source[key];
 			if (value !== undefined) copy[key] = value;
 		}

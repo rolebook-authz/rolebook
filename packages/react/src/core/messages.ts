@@ -87,6 +87,7 @@ export const DEFAULT_MESSAGES = Object.freeze({
 	"audit.action.member.granted": "granted access to",
 	"audit.action.member.role_changed": "changed the role of",
 	"audit.action.member.revoked": "removed",
+	"audit.action.member.left": "left",
 	"audit.action.ownership.transferred": "transferred ownership to",
 	"audit.action.invitation.issued": "invited",
 	"audit.action.invitation.consumed": "accepted an invitation",

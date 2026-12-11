@@ -7,6 +7,7 @@ type Permission = `${string}:${string}`;
 export interface ShareableResourceOptions {
 	readonly resource: string;
 	readonly adapter: SharingAdapter;
+	readonly allowLeave?: boolean;
 	readonly ownershipRole: string;
 	/** Additional owner permissions. The owner receives the explicitly named management actions. */
 	readonly ownerRules?: readonly PolicyRule<Permission>[];
@@ -22,6 +23,7 @@ export interface ShareableResourceOptions {
 /** Build one policy and its matching sharing catalog without deriving any writable fields. */
 export function defineShareableResource(options: ShareableResourceOptions) {
 	const { resource, ownershipRole, adapter } = options;
+	const allowLeave = Object.hasOwn(options, "allowLeave") ? options.allowLeave : undefined;
 	const management = { ...options.management };
 	const actions = { ...options.actions };
 	for (const key of Object.keys(management)) {
@@ -67,6 +69,15 @@ export function defineShareableResource(options: ShareableResourceOptions) {
 	});
 	return defineSharing({
 		policy,
-		resources: { [resource]: { adapter, ownershipRole, memberRoles, actions, management } },
+		resources: {
+			[resource]: {
+				adapter,
+				ownershipRole,
+				memberRoles,
+				actions,
+				management,
+				...(allowLeave === undefined ? {} : { allowLeave }),
+			},
+		},
 	});
 }

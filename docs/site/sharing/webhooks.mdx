@@ -22,6 +22,7 @@ One request is sent for each audit event with one of these actions. Every other 
 | `member.granted`        | A member is granted a role.                   |
 | `member.role_changed`   | A member's role changes.                      |
 | `member.revoked`        | A member is removed.                          |
+| `member.left`           | A member leaves their direct membership.      |
 | `ownership.transferred` | Ownership moves to another subject.           |
 | `invitation.issued`     | An invitation is created.                     |
 | `invitation.consumed`   | An invitation is accepted.                    |
@@ -587,7 +588,7 @@ One request body. `event` is a `WireAuditEvent`.
 const ACCESS_CHANGE_WEBHOOK_TYPES: readonly AccessChangeAction[];
 ```
 
-The six `type` values a body can have.
+The seven `type` values a body can have.
 
 ### `AccessChangeWebhookVerification`
 

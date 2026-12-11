@@ -483,6 +483,9 @@ export function createMutationPreparation(options: MutationPreparationOptions) {
 				return targetMutations.transferOwnership(command, context, now, ports);
 			case "issueInvitation":
 				return issueInvitation(command, principal, now, preview);
+			case "leave":
+				// Keep the storage operation (including its governance gate) a member removal.
+				return { ok: true, now, mutation: { kind: "revokeMember", subject: context.actor } };
 			case "revokeMember":
 			case "revokeInvitation":
 				return prepareDirectMutation(command, principal, now);
@@ -528,7 +531,10 @@ export function mutationAuditEvent(
 	principal: TenantPrincipal,
 	prepared: PreparedMutation,
 ): SharingAuditEvent {
-	const details = auditDetails(prepared.mutation);
+	const details =
+		command.kind === "leave"
+			? { action: "member.left" as const, subject: context.actor }
+			: auditDetails(prepared.mutation);
 	const lineageFact = principal.authorizationFacts?.find(
 		(fact) => fact.type === GROUP_LINEAGE_FACT_TYPE && fact.group === undefined,
 	);

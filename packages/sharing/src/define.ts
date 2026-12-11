@@ -101,6 +101,11 @@ export function defineSharing<
 			throw new Error(`Unknown or invalid sharing resource type: ${resourceType}`);
 		}
 		const configuration = rawConfiguration;
+		const allowLeave = Object.hasOwn(configuration, "allowLeave")
+			? configuration.allowLeave
+			: undefined;
+		if (allowLeave !== undefined && typeof allowLeave !== "boolean")
+			throw new TypeError(`Invalid allowLeave for ${resourceType}: expected a boolean`);
 		const inheritance = captureInheritance(
 			resourceType,
 			(configuration as { readonly inheritance?: unknown }).inheritance,
@@ -171,6 +176,7 @@ export function defineSharing<
 			management: Object.freeze({ ...configuration.management, inspect }),
 			adapter: configuration.adapter,
 			...(inheritance === undefined ? {} : { inheritance }),
+			...(allowLeave === undefined ? {} : { allowLeave }),
 		});
 	}
 	if (Object.keys(resources).length === 0)

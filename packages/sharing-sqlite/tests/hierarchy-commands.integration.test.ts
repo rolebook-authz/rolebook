@@ -212,6 +212,7 @@ const commandMap = {
 } as const;
 const sharingConfig = (type: string, adapter: unknown, members = `${type}:manage`) => ({
 	adapter,
+	allowLeave: type === "folder" || type === "document",
 	memberRoles:
 		type === "folder"
 			? {
@@ -1336,6 +1337,53 @@ describe.each(["bun", "libsql", "worker"] as const)(
 	},
 );
 
+test("enrolled leave requires a direct grant and replays only for an eligible actor", async () => {
+	const fx = await setup("bun");
+	try {
+		const as = (id: string) => fx.sharing.forTenant({ tenantId: TENANT, actor: user(id) });
+		const folder = ref("folder", "f1");
+		const document = ref("document", "d1");
+		fx.setIdentity("gina", []);
+		const grant = await as("alice").execute({
+			kind: "grantRole",
+			resource: folder,
+			subject: user("gina"),
+			role: "reader",
+			idempotencyKey: "reader",
+		});
+		if (!grant.ok) throw new Error(grant.code);
+		const read = () => as("gina").authorize({ resource: document, action: "read" });
+		expect(await read()).toMatchObject({ allowed: true });
+		expect(
+			await as("gina").execute({
+				kind: "leave",
+				resource: document,
+				idempotencyKey: "inherited",
+			}),
+		).toMatchObject({ code: "NOT_FOUND_OR_DENIED" });
+		const leave = {
+			kind: "leave",
+			resource: folder,
+			idempotencyKey: "leave",
+			expectedSharingRevision: grant.sharingRevision,
+		} as const;
+		const result = await as("gina").execute(leave);
+		if (!result.ok) throw new Error(result.code);
+		expect(result.code).toBe("APPLIED");
+		expect(await read()).toMatchObject({ allowed: false });
+		expect(await as("gina").execute(leave)).toEqual({ ...result, code: "ALREADY_APPLIED" });
+		fx.setIdentity("gina", [], { eligible: false });
+		expect(await as("gina").execute(leave)).toMatchObject({ code: "NOT_TENANT_MEMBER" });
+		const history = await as("bob").auditHistory({ resource: folder, limit: 10 });
+		if (!history.ok) throw new Error(history.code);
+		expect(history.page.events.filter((event) => event.action === "member.left")).toMatchObject([
+			{ actor: user("gina"), subject: user("gina") },
+		]);
+	} finally {
+		await fx.close();
+	}
+}, 60_000);
+
 describe.each(["bun", "libsql", "worker"] as const)("enrolled writers on SQLite (%s)", (driver) => {
 	test("grant/renew/revoke, DS counterexamples, transfer refusal, invitations, IN-7 revisions", async () => {
 		const fx = await setup(driver);
@@ -1422,6 +1470,13 @@ describe.each(["bun", "libsql", "worker"] as const)("enrolled writers on SQLite 
 					idempotencyKey: "x2",
 				}),
 			).toMatchObject({ ok: false, code: "INHERITED_SCOPE_UNSUPPORTED" });
+			expect(
+				await as("hank").execute({
+					kind: "leave",
+					resource: ref("folder", "f2"),
+					idempotencyKey: "lift-deny",
+				}),
+			).toMatchObject({ ok: false, code: "SELF_PROMOTION" });
 			expect(
 				await as("owner").execute({
 					kind: "revokeMember",
@@ -3983,6 +4038,11 @@ test("enrolled governance refuses direct mutation and applies grant, change, rev
 			threshold: 1,
 			status: "applied",
 		});
+		await direct(
+			{ kind: "leave", resource: { type: "folder", id: folderId }, idempotencyKey: "direct-leave" },
+			"direct-leave",
+			sharing.forTenant({ tenantId, actor: target }),
+		);
 		await direct(
 			{
 				kind: "revokeMember",

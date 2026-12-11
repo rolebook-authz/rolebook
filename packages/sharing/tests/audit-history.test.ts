@@ -432,6 +432,8 @@ describe("auditHistory()", () => {
 				{ resourceId: sibling.id },
 				{ resourceType: "folder" },
 				{ action: "member.promoted" },
+				{ action: "member.left" },
+				{ action: "member.left", subject: viewer },
 				{ action: 7 },
 				{ actor: { type: "user" } },
 				{ subject: { id: "x" } },

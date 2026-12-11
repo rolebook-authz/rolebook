@@ -185,7 +185,8 @@ export function createPostgresMembershipWriter<T extends SharingResourceConfigur
 			!(
 				command.kind === "grantRole" ||
 				command.kind === "changeRole" ||
-				command.kind === "revokeMember"
+				command.kind === "revokeMember" ||
+				command.kind === "leave"
 			)
 		)
 			return { ok: false, code: "NOT_FOUND_OR_DENIED" };
@@ -205,14 +206,7 @@ export function createPostgresMembershipWriter<T extends SharingResourceConfigur
 			const gate = await admitPostgresGroupGraph(db, tx, tenantId);
 			if (gate.kind !== "flat") throw new runtime.HierarchyUnavailableError("lineage_invalid");
 		}
-		async function attempt(tx: SerializablePostgresTransaction): Promise<SharingMutationResult> {
-			await admit(tx);
-			// The winner bumps this row. A concurrent duplicate either sees its receipt here or
-			// gets a serialization rollback at the lock, before any application SQL.
-			if (!(await lockResourceRow(db, tx, tenantId, resourceId)))
-				throw new Refusal({ ok: false, code: "NOT_FOUND_OR_DENIED" });
-			const existing = await readReceipt(tx);
-			if (existing.status === "conflict") throw new Refusal(conflict);
+		async function transactionIdentity(tx: SerializablePostgresTransaction) {
 			const { evaluatedAt } = await readPostgresAuthorizationClock(tx);
 			const expiries: number[] = [];
 			const principal: runtime.MutationPorts["principal"] = async (_, subject, role) => {
@@ -228,6 +222,17 @@ export function createPostgresMembershipWriter<T extends SharingResourceConfigur
 				for (const expiry of resolved.expiryDependencies) expiries.push(Date.parse(expiry));
 				return resolved.principal;
 			};
+			return { evaluatedAt, expiries, principal };
+		}
+		async function attempt(tx: SerializablePostgresTransaction): Promise<SharingMutationResult> {
+			await admit(tx);
+			// The winner bumps this row. A concurrent duplicate either sees its receipt here or
+			// gets a serialization rollback at the lock, before any application SQL.
+			if (!(await lockResourceRow(db, tx, tenantId, resourceId)))
+				throw new Refusal({ ok: false, code: "NOT_FOUND_OR_DENIED" });
+			const existing = await readReceipt(tx);
+			if (existing.status === "conflict") throw new Refusal(conflict);
+			const { evaluatedAt, expiries, principal } = await transactionIdentity(tx);
 			if (existing.status === "already_applied") {
 				if (!(await principal(context, actor, "actor")))
 					throw new Refusal({ ok: false, code: "NOT_TENANT_MEMBER" });
@@ -294,7 +299,14 @@ export function createPostgresMembershipWriter<T extends SharingResourceConfigur
 			try {
 				const found = await openSerializableTransaction(db.sql, async (tx) => {
 					await admit(tx);
-					return readReceipt(tx);
+					const stored = await readReceipt(tx);
+					// Leave removes resource access. Its receipt still requires an eligible tenant
+					// actor, including on this independent checkout after a lost acknowledgement.
+					if (command.kind === "leave" && stored.status === "already_applied") {
+						const { principal } = await transactionIdentity(tx);
+						if (!(await principal(context, actor, "actor"))) throw error;
+					}
+					return stored;
 				});
 				if (found.status === "already_applied") return replay(found);
 			} catch {

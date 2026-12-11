@@ -382,6 +382,20 @@ describe("focus survives the removal of the control that had it", () => {
 		};
 	}
 
+	test("a self-removal names the departing member once", async () => {
+		const actor = { type: "user", id: "viewer" };
+		const client = pagedAudit([
+			async () => ({
+				events: [{ ...auditEvent("left", 1), action: "member.left", actor, subject: actor }],
+				more: false,
+			}),
+		]);
+		const page = await render(view(client, <AuditLog resource={project} />));
+		const line = page.querySelector("[data-rolebook-audit] li")?.textContent;
+		expect(line).toContain("user:viewer left");
+		expect(line?.match(/user:viewer/g)).toHaveLength(1);
+	});
+
 	test('"Load older" that adds events focuses the first new one', async () => {
 		const client = pagedAudit([
 			async () => ({ events: [auditEvent("e1", 3), auditEvent("e2", 2)], more: true }),

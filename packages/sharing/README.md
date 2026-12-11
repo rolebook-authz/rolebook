@@ -183,6 +183,14 @@ is kept by identity, and a raw policy object is validated and copied into a froz
 definition time. The catalog, the authorizer, and every delegation and deny check read that one
 snapshot, so a later change to the caller's policy object cannot reach a sharing decision.
 
+## Let members leave
+
+Set `allowLeave: true` on the resource type to enable
+[`leave`](https://rolebook.dev/docs/sharing/commands#leave-a-resource). The eligible actor can
+give up their own live direct membership without managing members. Omit `subject`. The owner
+must transfer first, and roles carrying any deny cannot be dropped this way. Removal governance
+still applies. A successful leave records `member.left` and preserves other sources of access.
+
 ## Delegation ceiling
 
 The delegation ceiling below limits what a manager may hand out to members; it is separate from
@@ -325,12 +333,13 @@ event. `execute()` consults the record at these points, in this order:
 | Point | Runs when | Matching record | Otherwise | Purpose |
 | --- | --- | --- | --- | --- |
 | Versioned pre-check (`createVersionedSharing()` only) | The type is configured, the tenant and actor IDs are well formed, and the actor resolves as an eligible tenant member (`NOT_TENANT_MEMBER` otherwise). Runs before role validation and authorization. | `ALREADY_APPLIED` with the original `policyVersion` | Continues normally | A deleted custom role or a lost management permission cannot turn a committed command into a refusal. |
+| Leave | The eligible actor no longer holds the direct membership. | `ALREADY_APPLIED` | `NOT_FOUND_OR_DENIED` | Leaving removes the direct membership. |
 | Own-group revocation | `revokeMember` names a group the actor currently belongs to, the group `SELF_PROMOTION` check passed, and the management check denied it. | `ALREADY_APPLIED` | `FORBIDDEN`, or `NOT_FOUND_OR_DENIED` without a relationship, for another fingerprint too | Un-sharing one's own group can remove the permission that allowed it. |
 | Ownership transfer | `transferOwnership`, unless the actor is the current owner and is allowed `management.ownership`. | `ALREADY_APPLIED` | With `management.ownership`: `CONFLICT` for another fingerprint, else `OWNER_TRANSFER_REQUIRED`. Without it: `FORBIDDEN` or `NOT_FOUND_OR_DENIED` | A former owner's retry still succeeds after the transfer left it without ownership or access. |
 | Preparation refusal | Authorization and the [delegation ceiling](#delegation-ceiling) passed, then preparation refused with `NOT_TENANT_MEMBER`, `INVITATION_EXPIRED` (`issueInvitation`), or `MEMBERSHIP_EXPIRY_INVALID` (`grantRole`, `changeRole`). | `ALREADY_APPLIED` | `CONFLICT` for another fingerprint, else the refusal | A target that left the tenant, or an expiry that passed, after the commit does not turn the retry into a refusal. |
 | Storage write | Every other check passed. The memory, PostgreSQL, and SQLite adapters compare the key before the revision compare, in the mutation transaction. | `ALREADY_APPLIED` | On a `conflict`, `execute()` reads the record: `CONFLICT` at once for another fingerprint, `ALREADY_APPLIED` if it now matches, else a revision race that is [retried](#conflict-retries) | The ordinary replay of a retry that is still authorized. |
 
-The first three rows can answer an actor that has no relationship left, the exception described
+The first four rows can answer an actor that has no relationship left, the exception described
 in [Denials and resource existence](#denials-and-resource-existence) and
 [Versioned policies and custom roles](#versioned-policies-and-custom-roles). Every replay lasts
 only as long as the record: once [pruned](#pruning-settled-records), the key runs as a new command.
@@ -1090,8 +1099,7 @@ missing resource answers `INVITATION_UNAVAILABLE`, as a wrong token does. A call
 relationship, such as a viewer asking to edit or a member whose role carries a deny, already knows
 the resource exists and gets `FORBIDDEN`, with the Rolebook decision on `authorize()`.
 
-One exception keeps retries safe for the two commands that can take away the actor's own access: a
-former owner retrying its own `transferOwnership`, or a member retrying the `revokeMember` that
+An eligible member retrying `leave`, a former owner retrying its own `transferOwnership`, or a member retrying the `revokeMember` that
 un-shared its own group, still gets `ALREADY_APPLIED` under the same idempotency key. The key is
 bound to the actor, tenant, and command, so only the actor who made the change gets this answer. It
 confirms that the change committed and that the resource still exists under that ID, so a former

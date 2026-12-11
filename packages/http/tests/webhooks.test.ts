@@ -163,6 +163,30 @@ describe("access-change webhook verification", () => {
 	const body = serializeAccessChangeWebhook({ id: ID, environmentId: "production", event });
 	const now = () => NOW;
 
+	test("member.left requires the same actor and subject and survives signed delivery", async () => {
+		const { invitationId: _invitationId, ...base } = event;
+		const left = { ...base, action: "member.left" } as const;
+		const serialize = (subject: typeof event.actor | typeof event.subject) =>
+			serializeAccessChangeWebhook({
+				id: ID,
+				environmentId: "production",
+				event: { ...left, subject },
+			});
+		expect(() => serialize(event.subject)).toThrow(TypeError);
+		const payload = serialize(event.actor);
+		expect(
+			await verifyAccessChangeWebhook({
+				secret: SECRET,
+				headers: await signed(payload),
+				body: payload,
+				now,
+			}),
+		).toMatchObject({
+			ok: true,
+			webhook: { type: "member.left", event: { actor: event.actor, subject: event.actor } },
+		});
+	});
+
 	test("accepts a valid signature and returns the allow-listed body", async () => {
 		const result = await verifyAccessChangeWebhook({
 			secret: SECRET,

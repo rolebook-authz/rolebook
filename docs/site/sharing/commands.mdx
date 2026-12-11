@@ -1,6 +1,6 @@
 ---
 title: Commands
-description: execute() and its seven commands, tenant.governance, idempotency, conflict retries, expiring memberships, and result codes.
+description: execute() and its eight commands, tenant.governance, idempotency, conflict retries, expiring memberships, and result codes.
 ---
 
 Every change to sharing state is a command passed to `execute()` on a tenant facade. The module
@@ -36,6 +36,7 @@ label on a versioned instance).
 | `grantRole` | `subject`, `role`, optional `expiresAt` | `management.members` |
 | `changeRole` | `subject`, `role`, optional `expiresAt` (`Date`, `null`, or omitted) | `management.members` |
 | `revokeMember` | `subject` | `management.members` |
+| `leave` | No additional fields | A live direct membership on a resource with `allowLeave: true` |
 | `transferOwnership` | `to`, optional `formerOwnerRole` | `management.ownership`, and to be the current owner |
 | `issueInvitation` | `recipient`, `role`, `expiresAt`, optional `membershipExpiresAt` | `management.invitations` |
 | `acceptInvitation` | `token` | to match the invitation's recipient |
@@ -56,6 +57,37 @@ change it. `changeRole` replaces the role of an existing membership. Neither may
 
 `revokeMember` deletes a membership. A successful commit is the linearization point: the next
 authorization and listing read the new state. Positive decisions are never cached by the module.
+
+### Leave a resource
+
+Set `allowLeave: true` on the resource type in `defineSharing` or `defineShareableResource`.
+The signed-in member can then leave without `management.members`. Bind the actor from the
+session and omit `subject`. Sharing rejects a supplied target.
+
+```ts prelude=sharing
+const result = await tenant.execute({
+  kind: "leave",
+  resource: { type: "project", id: projectId },
+  idempotencyKey: "leave-request-42",
+});
+```
+
+Leaving removes only the actor’s live direct membership. Team, inherited, public and tenant-wide
+access may still apply. The audit event is `member.left`, with the actor as its subject.
+Reuse the key for retries of this request and choose a new key after rejoining.
+
+- With leaving disabled (the default), or with no live direct membership, Sharing returns
+  `NOT_FOUND_OR_DENIED`. An owner must transfer ownership first (`OWNER_TRANSFER_REQUIRED`).
+- Removing a deny can increase access. A role with any deny, including an inherited,
+  conditional or field deny, blocks leaving (`SELF_PROMOTION`). Unresolved roles also fail closed.
+  If a custom role is unavailable, the owner can remove the membership with `revokeMember`.
+  Calling `revokeMember` on yourself still returns `SELF_PROMOTION`.
+- Removal governance still applies. If you receive `GOVERNANCE_REQUIRED`, request a
+  governed `revokeMember`.
+
+Your application defines any minimum number of admins. Enforce it on every removal and
+demotion path, including `leave`. A [PostgreSQL membership transaction](/docs/sharing-postgres/membership-transactions)
+can roll back the command if it would remove the last admin.
 
 ### Transfer ownership
 
@@ -134,9 +166,10 @@ command with the same key answers `ALREADY_APPLIED` with the sharing revision of
 Reusing a key for a different command, or from a different actor, is `CONFLICT` once the command is
 otherwise authorized, returned after the first attempt without retries.
 
-On `createSharing()`, a retry is authorized against current state before it replays, with two
-exceptions that keep retries safe for commands that remove the actor's own access: a former owner
-retrying its `transferOwnership`, and a member retrying the `revokeMember` that un-shared its own team.
+On `createSharing()`, Sharing checks current authority before replaying a command, with
+exceptions for commands that remove the actor's own access. An eligible tenant member
+can replay their own `leave`, the `transferOwnership` they issued as owner, or the `revokeMember`
+that un-shared their own team.
 A retried grant whose target has since left the tenant, or whose short expiry has since passed, still
 answers its original success. On [`createVersionedSharing()`](/docs/sharing/versioned), the actor's own
 committed key replays before validation and authorization, with the `policyVersion` of the original
@@ -269,8 +302,8 @@ A successful result is `{ ok: true, code: "APPLIED" | "ALREADY_APPLIED", sharing
 | `FORBIDDEN` | The actor has a relationship to the resource but Rolebook or the delegation ceiling refuses the command. |
 | `NOT_TENANT_MEMBER` | The actor or the target subject is not an eligible member of the tenant, or the tenant or actor ID is malformed. |
 | `ROLE_NOT_ALLOWED` | The role label (or `formerOwnerRole`) is not configured for the type, or names an unavailable custom role. |
-| `SELF_PROMOTION` | The actor targets its own membership, a team it belongs to, or its own invitation. |
-| `OWNER_TRANSFER_REQUIRED` | `grantRole`, `changeRole`, or `revokeMember` targets the current owner, or an actor allowed `management.ownership` that is not the current owner sends a `transferOwnership` whose key holds no record (its own committed transfer replays; a key recorded for another command or actor is `CONFLICT`). Without `management.ownership`, a transfer is `FORBIDDEN` or `NOT_FOUND_OR_DENIED`. |
+| `SELF_PROMOTION` | The actor tries to leave a role carrying a deny, targets its own membership with a management command, a team it belongs to, or its own invitation. |
+| `OWNER_TRANSFER_REQUIRED` | The owner tries to `leave`, or `grantRole`, `changeRole`, or `revokeMember` targets the current owner, or an actor allowed `management.ownership` that is not the current owner sends a `transferOwnership` whose key holds no record (its own committed transfer replays; a key recorded for another command or actor is `CONFLICT`). Without `management.ownership`, a transfer is `FORBIDDEN` or `NOT_FOUND_OR_DENIED`. |
 | `GROUP_CANNOT_OWN` | Ownership would go to a group. |
 | `MEMBER_ALREADY_EXISTS` | `grantRole` for a subject with a live membership. |
 | `INVITATION_EXPIRED` | The invitation's `expiresAt` is invalid when issued, or it has expired when accepted. |

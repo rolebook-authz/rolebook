@@ -194,6 +194,7 @@ const AUDIT_ACTIONS: ReadonlySet<string> = new Set<SharingAuditEvent["action"]>(
 	"member.granted",
 	"member.role_changed",
 	"member.revoked",
+	"member.left",
 	"ownership.transferred",
 	"invitation.issued",
 	"invitation.consumed",
@@ -257,6 +258,8 @@ export function auditEventFrom(row: SqlRow, resourceType: string): SharingAuditE
 		typeof action !== "string" ||
 		!AUDIT_ACTIONS.has(action) ||
 		!subject ||
+		(action === "member.left" &&
+			(!subject.present || subject.ref.type !== actor.type || subject.ref.id !== actor.id)) ||
 		!invitationId ||
 		!fromTenantId ||
 		!toTenantId ||

@@ -173,3 +173,35 @@ test("a field the command does not declare is refused, never dropped", async () 
 	});
 	expect(await jsonBody(applied)).toMatchObject({ ok: true, code: "APPLIED" });
 });
+
+test("leave binds the session actor and refuses an explicit target before applying", async () => {
+	const fixture = createFixture({ allowLeave: true });
+	const handler = handlerFor(fixture);
+	await post(handler, "owner", "sharing.execute", { command: command("grant-first") });
+	const leave = { kind: "leave", resource: project2, idempotencyKey: "leave" };
+	const forged = await post(handler, "viewer", "sharing.execute", {
+		command: { ...leave, subject: invitee },
+	});
+	expect(forged.status).toBe(400);
+	expect(await jsonBody(forged)).toMatchObject({
+		error: { code: "INVALID_REQUEST", issues: [{ path: "command.subject" }] },
+	});
+	expect(await members(fixture)).toEqual(["invitee"]);
+	const body = { command: leave, expectedSharingRevision: await revisionOf(fixture) };
+	for (const code of ["APPLIED", "ALREADY_APPLIED"]) {
+		const response = await post(handler, "invitee", "sharing.executeIfUnchanged", body);
+		expect(await jsonBody(response)).toMatchObject({ ok: true, code });
+	}
+	expect(await members(fixture)).toEqual([]);
+	const history = await post(handler, "owner", "sharing.auditHistory", {
+		resource: project2,
+		limit: 10,
+	});
+	expect(await jsonBody(history)).toMatchObject({
+		page: {
+			events: expect.arrayContaining([
+				expect.objectContaining({ action: "member.left", actor: invitee, subject: invitee }),
+			]),
+		},
+	});
+});

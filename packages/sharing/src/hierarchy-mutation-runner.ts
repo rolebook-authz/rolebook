@@ -200,6 +200,7 @@ function seedsOf(
 			if (invitation?.recipient.type === "subject") add(invitation.recipient.subject, "target");
 			break;
 		}
+		case "leave": // Only the actor seed, already included above.
 		case "revokeInvitation":
 			break;
 	}

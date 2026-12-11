@@ -203,7 +203,7 @@ export interface GraphSnapshotDecision {
 	 * ROLEBOOK-111: the membership rows this snapshot read besides the actor's own selection. A
 	 * `ResourceRef` is the one changed/revoked member whose own row was selected; `"all"` means every
 	 * membership on the resource was read unprojected. Absent: only the actor's selection. Sharing
-	 * refuses a `changeRole`/`revokeMember` whose snapshot does not attest its member this way.
+	 * refuses a `changeRole`/`revokeMember`/`leave` whose snapshot does not attest its member this way.
 	 */
 	readonly inspected?: MembershipReadTarget;
 }
@@ -249,7 +249,7 @@ export type MembershipReadTarget = ResourceRef | "all";
 /**
  * ROLEBOOK-111: the read target Sharing marks on the exact `readAccess` input it builds.
  *
- * - A member: a `changeRole`/`revokeMember` read. A graph adapter replaces requested team
+ * - A member: a `changeRole`/`revokeMember`/`leave` read. A graph adapter replaces requested team
  *   principals with the directory's lineage, so without this mark a target team the actor is not
  *   in would be dropped and the delegation ceiling would see no current membership. The mark
  *   selects that one row on the target only: it is never lineage, never a snapshot decision group,

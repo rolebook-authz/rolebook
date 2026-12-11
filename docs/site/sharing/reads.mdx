@@ -100,7 +100,7 @@ do {
 
 - `limit` is an integer from 1 to `MAX_AUDIT_PAGE_LIMIT` (100).
 - Each event is a frozen `AuditHistoryEvent`: a `SharingAuditEvent` without the caller-chosen
-  `idempotencyKey`. Actions are `member.granted`, `member.role_changed`, `member.revoked`,
+  `idempotencyKey`. Actions are `member.granted`, `member.role_changed`, `member.revoked`, `member.left`,
   `ownership.transferred`, `invitation.issued`, `invitation.consumed`, `invitation.revoked`,
   `resource.initialized`, `resource.deleted`, and `resource.moved`. An invitation issued or consumed
   under a nested-team profile also carries `lineageDirect` and `lineageWitness`. Flat events omit both.

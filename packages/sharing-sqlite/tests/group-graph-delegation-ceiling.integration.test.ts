@@ -202,6 +202,7 @@ async function setup(options: {
 			resources: {
 				document: {
 					adapter: served,
+					allowLeave: true,
 					ownershipRole: "document_owner",
 					memberRoles: {
 						manager: "document_manager",
@@ -302,6 +303,32 @@ const variants = [
 	{ name: "with groupGraph", groupGraph: true },
 	{ name: "with groupGraph and stale team hints", groupGraph: true, hints: true },
 ] as const;
+
+test("leave removes only the actor's direct grant and preserves access through the team", async () => {
+	const { database, as, memberRole } = await setup({ groupGraph: true });
+	try {
+		const command = { kind: "leave", resource: document, idempotencyKey: "leave" } as const;
+		const result = await as(manager).execute(command);
+		if (!result.ok) throw new Error(result.code);
+		expect(result.code).toBe("APPLIED");
+		expect(await memberRole(manager)).toBeUndefined();
+		expect(await memberRole(crew)).toBe("viewer");
+		expect(await as(manager).authorize({ resource: document, action: "read" })).toMatchObject({
+			allowed: true,
+		});
+		expect(await as(manager).execute(command)).toEqual({ ...result, code: "ALREADY_APPLIED" });
+		expect(await as(manager).execute({ ...command, idempotencyKey: "team-only" })).toMatchObject({
+			code: "NOT_FOUND_OR_DENIED",
+		});
+		const history = await as(owner).auditHistory({ resource: document, limit: 10 });
+		if (!history.ok) throw new Error(history.code);
+		expect(history.page.events.filter((event) => event.action === "member.left")).toMatchObject([
+			{ actor: manager, subject: manager },
+		]);
+	} finally {
+		database.close();
+	}
+});
 
 describe("group graph delegation ceiling (ROLEBOOK-111)", () => {
 	for (const variant of variants) {

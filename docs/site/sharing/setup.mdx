@@ -57,6 +57,7 @@ const projectSharing = defineSharing({
   policy,
   resources: {
     project: {
+      allowLeave: true, // Optional. Let members leave their own direct membership.
       // Label stored in membership rows -> policy role.
       memberRoles: { viewer: "project_viewer", editor: "project_editor", manager: "project_manager" },
       ownershipRole: "project_owner",
@@ -74,6 +75,9 @@ const projectSharing = defineSharing({
   },
 });
 ```
+
+Omitting `allowLeave` disables [self-removal](/docs/sharing/commands#leave-a-resource).
+When supplied, it must be a boolean. Each resource type opts in separately.
 
 It throws an `Error` when:
 

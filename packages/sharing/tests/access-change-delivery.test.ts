@@ -20,11 +20,12 @@ const event = {
 };
 
 describe("access-change events", () => {
-	test("delivers exactly the six access-change actions", () => {
+	test("delivers exactly the seven access-change actions", () => {
 		expect([...ACCESS_CHANGE_ACTIONS]).toEqual([
 			"member.granted",
 			"member.role_changed",
 			"member.revoked",
+			"member.left",
 			"ownership.transferred",
 			"invitation.issued",
 			"invitation.consumed",
@@ -38,6 +39,15 @@ describe("access-change events", () => {
 			1,
 		])
 			expect(accessChangeAction(other)).toBeUndefined();
+	});
+
+	test("only delivers a leave with the actor as subject", () => {
+		const left = { ...event, action: "member.left" } as const;
+		expect(captureAccessChangeEvent(left)).toBeUndefined();
+		expect(captureAccessChangeEvent({ ...left, subject: event.actor })).toEqual({
+			...left,
+			subject: event.actor,
+		});
 	});
 
 	test("captures only allow-listed fields", () => {
