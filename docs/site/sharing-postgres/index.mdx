@@ -20,6 +20,58 @@ over `pg`, Postgres.js, Kysely, Drizzle, or your own database boundary.
 - [Named authorized queries](/docs/sharing/authorized-queries) serve registered, filtered and sorted
   queries over a resource table on the checked `createPgExecutor(pool)` executor.
 
+## Local accounts
+
+If your app has individual accounts and no organizations, choose one stable tenant ID in server
+configuration. Use it for the resource rows, identity rows and calls to `forTenant`. Authenticate each
+actor on the server. A background job can act as a non-login service account with its own subject type.
+Never take the actor or tenant from request data.
+
+```ts title="local-accounts.ts"
+import {
+  createPostgresLocalIdentityAdapter,
+  createPostgresSharingAdapter,
+  type ParameterizedSqlExecutor,
+  type PostgresResourceDescriptor,
+} from "@rolebook/sharing-postgres";
+
+declare const executor: ParameterizedSqlExecutor;
+declare const projectTable: PostgresResourceDescriptor;
+
+const local = createPostgresLocalIdentityAdapter({
+  executor,
+  table: ["app", "identity_projection"],
+  tenantId: "app-production",
+});
+
+export const identity = local.source;
+export const projectAdapter = createPostgresSharingAdapter({
+  ...local.adapterOptions,
+  resource: projectTable,
+});
+```
+
+Pass `identity` directly to `createSharing`. Keep the same object so [listing pages](/docs/sharing/listing#identity)
+can read the projection in their transaction. For [membership transactions](/docs/sharing-postgres/membership-transactions),
+pass `local.projection` to `createPostgresMembershipWriter`.
+
+Invite a subject such as `{ type: "subject", subject: { type: "user", id: "42" } }`.
+Only that eligible account can accept. A service with ID `"42"` has a different type and cannot use
+the invitation. The adapter declines email recipients. Email invitations require a separate identity
+setup that verifies the address and rechecks it in the transaction.
+
+Your application provisions and maintains the [complete identity row](/docs/sharing-postgres/protected-updates#complete-local-identity-authority)
+in the same transaction as each account change. Start with empty assignments and groups unless the account
+has explicit grants. Eligibility alone grants no role. Advance `revision` on every authority change,
+including the first or last group or role, and set `expires_at` to the earliest expiry of any represented
+fact, or null if none expire. A ban, for example, updates both eligibility and revision together.
+
+```sql
+UPDATE app.identity_projection
+SET eligible = false, revision = revision + 1
+WHERE tenant_id = $1 AND subject_type = $2 AND id = $3;
+```
+
 ## PostgreSQL versions
 
 - **Baseline: PostgreSQL 13 or later.** The schema and every mutation need no newer release.

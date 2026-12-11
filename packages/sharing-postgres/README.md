@@ -770,23 +770,20 @@ compares, in SQL at microsecond precision, every identity and eligibility expiry
 every live membership projected for the requesting principals on every examined resource.
 
 ```ts
-const projection = createPostgresLocalIdentityProjection({ table: "identity_projection" });
-const identity: TenantIdentityAdapter = {
-  async resolvePrincipal(input) {
-    return (await projection.identity.resolvePrincipalInTransaction({ executor, ...input })).principal;
-  },
-  async matchesInvitationRecipient() {
-    return false;
-  },
-};
-const adapter = createPostgresSharingAdapter({
-  executor, // createPgExecutor(pool): required for strict pages
-  resource,
-  lockEligibleSubjects: projection.lockEligibleSubjects, // carries its strict-page evidence
-  pageIdentity: { source: identity, resolver: projection.identity },
+const local = createPostgresLocalIdentityAdapter({
+  executor,
+  table: "identity_projection",
+  tenantId: "app-production", // server configuration
 });
-// createSharing({ ..., identity, ... }) with the SAME identity object.
+const identity = local.source; // pass this exact object to createSharing
+const adapter = createPostgresSharingAdapter({ ...local.adapterOptions, resource });
 ```
+
+For [local accounts](https://rolebook.dev/docs/sharing-postgres#local-accounts), authenticate the actor
+on the server. Subject invitations match only an eligible account with the same tenant, type and ID.
+A service and a person can share an ID. Email recipients never match. The app owns the complete
+projection row, advances its revision on every authority change and stores the earliest fact expiry.
+Eligibility grants no implicit role. Use `local.projection` for membership transactions.
 
 - **Capability.** Only the checked `createPgExecutor` pool and `text` tenant/resource columns; any
   other executor (PGlite, a custom executor) answers `capability_missing`. The page reads its clocks

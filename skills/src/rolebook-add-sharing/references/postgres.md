@@ -2,11 +2,13 @@
 
 # PostgreSQL
 
-The eligibility fence is mandatory. It must name the identity provider's real member table and columns in this database. With Clerk or WorkOS that table is the app's local membership mirror. If there is no mirror, stop.
+For local accounts, follow `identity.md#local-accounts`. Keep the resource descriptor and migrations below, use the configured tenant for the resource's tenant column, and replace the adapter declaration with the local recipe. Its options already supply the mandatory eligibility fence.
+
+For an organization directory, the eligibility fence below must name the identity provider's real member table and columns in this database. With Clerk or WorkOS that table is the app's local membership mirror. If there is no mirror, stop.
 
 `sharingTablePrefix` is unique per table. `resourceColumns` lists what `resourceFromRow` reads. Re-run the whole migration list on every deploy with `applyPostgresMigrations()`, which commits each step on its own and bounds its lock wait. Never skip a step because its name ran before. The migration adds a unique `(tenant, id)` index, so review it on large tables.
 
-If workspace roles are mapped to assignments, add `createPostgresWorkspaceRoleAuthorizationFactFence()` as `revalidateAuthorizationFacts`.
+For a directory whose workspace roles are mapped to assignments, add `createPostgresWorkspaceRoleAuthorizationFactFence()` as `revalidateAuthorizationFacts`.
 
 Create the record and initialize its owner in the same transaction with `initializeResourceInTransaction()`. Backfill existing records with a one-off script that calls `initializeResource()` per record with its current owner, and run that script only after the user confirms. Route deletes and moves through `withLifecycleTransaction()` with `resourceDeletedInTransaction()` or `resourceMovedInTransaction()`.
 

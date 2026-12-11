@@ -195,6 +195,17 @@ test("core only ships the four core skills and no Sharing text", async () => {
 	expect(assertions.includes("resourceMovedInTransaction")).toBe(false);
 });
 
+test("PostgreSQL local accounts ship without an organization provider", async () => {
+	const { result } = await scenario("local-accounts", ["core", "sharing", "sharing-postgres"]);
+	expect(result.shipped).toContain("rolebook-add-sharing");
+	const identity = joinSegments(
+		result.files.find((file) => file.path.endsWith("/identity.md"))?.segments ?? [],
+	);
+	expect(identity).toContain("createPostgresLocalIdentityAdapter");
+	expect(identity).toContain("local.adapterOptions");
+	expect(identity).not.toContain("## Better Auth");
+});
+
 test("core and sharing without storage, identity, server, or testkit skips every sharing skill", async () => {
 	const { result } = await scenario("sharing", ["core", "sharing"]);
 	expect(result.shipped).toEqual([
@@ -268,6 +279,11 @@ test("everything except sharing-postgres keeps the SQLite teams stop and launch 
 			[],
 	);
 	expect(sharing.includes("Teams are not supported")).toBe(true);
+	expect(sharing).not.toContain("identity.md#local-accounts");
+	const identity = joinSegments(
+		result.files.find((file) => file.path.endsWith("/identity.md"))?.segments ?? [],
+	);
+	expect(identity).not.toContain("createPostgresLocalIdentityAdapter");
 	expect(rows(sharing).some((row) => row.packageName === "@rolebook/teams")).toBe(true);
 	const checklist = joinSegments(
 		result.files.find((file) => file.path.endsWith("/checklist.md"))?.segments ?? [],

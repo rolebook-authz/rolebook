@@ -151,37 +151,26 @@ own; see [Teams](/docs/teams).
 table in the same database, and tell the adapter which identity adapter answers from it:
 
 ```ts title="listing-identity.ts" group=page-identity
-import type { TenantIdentityAdapter } from "@rolebook/sharing";
 import {
-  createPostgresLocalIdentityProjection,
+  createPostgresLocalIdentityAdapter,
   createPostgresSharingAdapter,
   type ParameterizedSqlExecutor,
   type PostgresResourceDescriptor,
 } from "@rolebook/sharing-postgres";
 
-declare const executor: ParameterizedSqlExecutor; // from createPgExecutor(pool)
+declare const executor: ParameterizedSqlExecutor;
 declare const projectTable: PostgresResourceDescriptor;
-// Your recipient matching, as for any identity adapter.
-declare const matchesInvitationRecipient: TenantIdentityAdapter["matchesInvitationRecipient"];
 
-const projection = createPostgresLocalIdentityProjection({ table: ["app", "identity_projection"] });
-
-// The identity adapter the sharing instance is created with. It answers from the projection only.
-export const identity: TenantIdentityAdapter = {
-  async resolvePrincipal(input) {
-    const resolved = await projection.identity.resolvePrincipalInTransaction({ executor, ...input });
-    return resolved.principal;
-  },
-  matchesInvitationRecipient,
-};
-
-export const projectAdapter = createPostgresSharingAdapter({
+const local = createPostgresLocalIdentityAdapter({
   executor,
+  table: ["app", "identity_projection"],
+  tenantId: "app-production",
+});
+
+export const identity = local.source;
+export const projectAdapter = createPostgresSharingAdapter({
+  ...local.adapterOptions,
   resource: projectTable,
-  lockEligibleSubjects: projection.lockEligibleSubjects,
-  revalidateAuthorizationFacts: projection.revalidateAuthorizationFacts,
-  // Attests that `identity` answers from exactly this projection.
-  pageIdentity: { source: identity, resolver: projection.identity },
 });
 ```
 
