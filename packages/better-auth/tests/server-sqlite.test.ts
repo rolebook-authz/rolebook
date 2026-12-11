@@ -16,7 +16,7 @@ import {
 	removeMemberAccess,
 	rolebook,
 } from "../src/index.js";
-import { memberRemovalHandlerProblems } from "../src/member-removal.js";
+import { memberRemovalEndpoints, memberRemovalHandlerProblems } from "../src/member-removal.js";
 import {
 	Agent,
 	BASE,
@@ -400,6 +400,110 @@ describe("construction and init refusals", () => {
 			expect(ambiguous.message).toContain(`${REMOVE_MEMBER} (another endpoint declares`);
 			expect(ambiguous.message).not.toContain(LEAVE);
 		}
+	});
+
+	test("an endpoint at a removal path that serves only other methods, under its own operation id, is accepted; POST, *, no method or the genuine operation id is refused", async () => {
+		const { own, kit } = await ownKit();
+		const { keyOf } = organizationEndpoints();
+		const answer = async () => ({ ok: true });
+		const at = (path: string, options: Record<string, unknown>) => ({
+			id: "removal-path-neighbour",
+			endpoints: { neighbour: createAuthEndpoint(path, options as never, answer) },
+		});
+		// Accepted, at either path: Better Auth dispatches it with its own operation id.
+		for (const path of [REMOVE_MEMBER, LEAVE])
+			for (const options of [
+				{ method: "GET" },
+				{ method: ["GET", "DELETE"] },
+				{ method: "GET", metadata: { openapi: { operationId: "listNeighbours" } } },
+			]) {
+				const plugins = [organization(), at(path, options)];
+				expect({ path, options, problems: memberRemovalHandlerProblems(plugins) }).toEqual({
+					path,
+					options,
+					problems: [],
+				});
+				const context = await createAuth(kit, own, { plugins: [...plugins, rolebook(kit)] })
+					.$context;
+				expect(pluginIds(context)).toContain("rolebook");
+			}
+		// Refused: anything Better Auth's router could send a POST to, or that would be dispatched
+		// with the genuine handler's operation id (its key, or an explicit one).
+		for (const [name, options] of [
+			["a second POST", { method: "POST" }],
+			["a lowercase post", { method: "post" }],
+			["a list naming POST", { method: ["GET", "POST"] }],
+			["method *", { method: "*" }],
+			["no method", {}],
+			["an empty method list", { method: [] }],
+			["a GET with the genuine key as operationId", { method: "GET", operationId: keyOf(LEAVE) }],
+			[
+				"a GET with the genuine key as OpenAPI operationId",
+				{ method: "GET", metadata: { openapi: { operationId: keyOf(LEAVE) } } },
+			],
+		] as const) {
+			const plugins = [organization(), at(LEAVE, options)];
+			expect({ name, problems: memberRemovalHandlerProblems(plugins) }).toEqual({
+				name,
+				problems: [{ path: LEAVE, reason: "ambiguous" }],
+			});
+			const error = (await rejection(
+				createAuth(kit, own, { plugins: [...plugins, rolebook(kit)] }).$context,
+			)) as RolebookConfigurationError;
+			expect({ name, code: error.code }).toEqual({ name, code: "BETTER_AUTH_INCOMPATIBLE" });
+			expect(error.message).toContain(`${LEAVE} (another endpoint declares the same path`);
+		}
+	});
+
+	test("the guard records the genuine handlers' operation ids: their keys, every key a handler survives under, or an explicit id", async () => {
+		const { plugin, endpoints, keyOf } = organizationEndpoints();
+		expect(memberRemovalEndpoints([organization()])).toEqual({
+			problems: [],
+			operations: new Map([
+				[REMOVE_MEMBER, new Set([keyOf(REMOVE_MEMBER)])],
+				[LEAVE, new Set([keyOf(LEAVE)])],
+			]),
+		});
+		// The same handler re-exported under a second key by another plugin is dispatched under both.
+		const alias = { id: "alias", endpoints: { leaveAlias: endpoints[keyOf(LEAVE)] } };
+		expect(memberRemovalEndpoints([plugin, alias]).operations.get(LEAVE)).toEqual(
+			new Set([keyOf(LEAVE), "leaveAlias"]),
+		);
+		// An explicit operationId wins over the key, as in Better Auth's getOperationId.
+		const leave = endpoints[keyOf(LEAVE)] as { options: Record<string, unknown> };
+		leave.options = { ...leave.options, operationId: "leaveExplicitly" };
+		expect(memberRemovalEndpoints([plugin]).operations.get(LEAVE)).toEqual(
+			new Set(["leaveExplicitly"]),
+		);
+		// A problem records no operation for that path.
+		expect(memberRemovalEndpoints([organizationWithout(LEAVE)]).operations.has(LEAVE)).toBe(false);
+	});
+
+	test("one rolebook(kit) plugin object in two Better Auth instances must see the same removal operation ids", async () => {
+		const { own, kit } = await ownKit();
+		const shared = rolebook(kit);
+		expect(
+			pluginIds(await createAuth(kit, own, { plugins: [organization(), shared] }).$context),
+		).toContain("rolebook");
+		// Same plugin list again: accepted.
+		expect(
+			pluginIds(await createAuth(kit, own, { plugins: [organization(), shared] }).$context),
+		).toContain("rolebook");
+		// Renamed keys dispatch under other operation ids: refused for the shared object.
+		const { plugin, endpoints, keyOf } = organizationEndpoints();
+		const key = keyOf(LEAVE);
+		endpoints[`${key}Renamed`] = endpoints[key];
+		delete endpoints[key];
+		const renamed = { ...plugin, endpoints } as unknown as ReturnType<typeof organization>;
+		const error = (await rejection(
+			createAuth(kit, own, { plugins: [renamed, shared] }).$context,
+		)) as RolebookConfigurationError;
+		expect(error.code).toBe("BETTER_AUTH_INCOMPATIBLE");
+		expect(error.message).toContain("call rolebook(kit) once per betterAuth()");
+		// A fresh plugin object for that instance is accepted.
+		expect(
+			pluginIds(await createAuth(kit, own, { plugins: [renamed, rolebook(kit)] }).$context),
+		).toContain("rolebook");
 	});
 
 	test("the guard compares handlers by identity: any replacement under the organization key is refused", async () => {
@@ -1752,6 +1856,62 @@ describe("member-removal cleanup that cannot identify the removed member", () =>
 		async (path, via) => {
 			const w = await removalWorld((kit) => [organization(), rolebook(kit)]);
 			expect((await remove(w, path, via)).status).toBe(200);
+			expect(await bobStillGranted(w)).toBe(false);
+			expect(await revocationAudited(w)).toBe(true);
+			expect(w.reports).toEqual([]);
+		},
+	);
+
+	test.each(["http", "auth.api"] as const)(
+		"a GET at each member-removal path beside the genuine handlers starts; over %s it is not matched, so it cleans up nothing and reports nothing",
+		async (via) => {
+			// Answers a plain body, then one naming Bob as a removed member: either would have made the
+			// path-only hook report a skipped cleanup or start one for Bob, who is still a member.
+			let answer: unknown = { ok: true };
+			const gets = {
+				id: "removal-path-get",
+				endpoints: {
+					removeMemberGet: createAuthEndpoint(
+						"/organization/remove-member",
+						{ method: "GET" },
+						async () => answer,
+					),
+					leaveGet: createAuthEndpoint(
+						"/organization/leave",
+						{ method: "GET" },
+						async () => answer,
+					),
+				},
+			};
+			const w = await removalWorld((kit) => [organization(), gets, rolebook(kit)]);
+			const api = w.auth.api as unknown as Record<
+				"removeMemberGet" | "leaveGet",
+				(input: { headers: Headers }) => Promise<unknown>
+			>;
+			for (const body of [
+				{ ok: true },
+				{ member: { organizationId: w.acme.id, userId: w.bobUser.id } },
+			]) {
+				answer = body;
+				for (const [path, key] of [
+					["/organization/remove-member", "removeMemberGet"],
+					["/organization/leave", "leaveGet"],
+				] as const) {
+					if (via === "http") {
+						const response = await w.alice.request(path, { method: "GET" });
+						expect({ path, status: response.status }).toEqual({ path, status: 200 });
+						expect(await response.json()).toEqual(body);
+					} else
+						expect(
+							await api[key]({ headers: new Headers({ cookie: w.alice.cookieHeader() }) }),
+						).toEqual(body);
+				}
+			}
+			expect(w.reports).toEqual([]);
+			expect(await bobStillGranted(w)).toBe(true);
+			expect(await revocationAudited(w)).toBe(false);
+			// The genuine removal beside them still cleans up, without a report.
+			expect((await remove(w, "/organization/remove-member", via)).status).toBe(200);
 			expect(await bobStillGranted(w)).toBe(false);
 			expect(await revocationAudited(w)).toBe(true);
 			expect(w.reports).toEqual([]);

@@ -26,7 +26,7 @@ import {
 } from "./factory.js";
 import {
 	MEMBER_REMOVAL_PATHS,
-	memberRemovalHandlerProblems,
+	memberRemovalEndpoints,
 	memberRemovalOrganizationProblem,
 	removeMemberAccess,
 	removedMember,
@@ -356,11 +356,22 @@ const MEMBER_REMOVAL_UNIDENTIFIED =
  * stored grant's revocation rechecks the membership through its fence and is refused for an active
  * member; without grants (and without delegated operations) nothing is attempted or reported. Reading
  * the response is inside the `try`: an accessor that throws is reported, not propagated.
+ *
+ * The hook acts only on a dispatch of the organization plugin's own handler: one at a member-removal
+ * path whose `operationId` (which Better Auth's endpoint wrapper sets on every HTTP and `auth.api`
+ * dispatch) is one `init` recorded for that handler in `operations`. Another endpoint at the same path
+ * (a `GET`, say, which `init` accepted) is not matched, so it starts no cleanup and reports nothing.
+ * Before `init` has recorded anything, nothing is matched.
  */
-function memberRemovalHook(kit: AnyBetterAuthSharingKit) {
+function memberRemovalHook(
+	kit: AnyBetterAuthSharingKit,
+	operations: ReadonlyMap<string, ReadonlySet<unknown>>,
+) {
 	return {
-		matcher: (context: { readonly path?: string }) =>
-			typeof context.path === "string" && MEMBER_REMOVAL_PATHS.has(context.path),
+		matcher: (context: { readonly path?: string; readonly operationId?: unknown }) =>
+			typeof context.path === "string" &&
+			MEMBER_REMOVAL_PATHS.has(context.path) &&
+			operations.get(context.path)?.has(context.operationId) === true,
 		handler: createAuthMiddleware(async (ctx) => {
 			let request: Request;
 			try {
@@ -529,7 +540,8 @@ function checkOrmModels(
 const MEMBER_REMOVAL_PROBLEM = {
 	missing: "the organization plugin has no handler at that path",
 	replaced: "a later plugin replaced it",
-	ambiguous: "another endpoint declares the same path",
+	ambiguous:
+		"another endpoint declares the same path and could serve POST or has the same operation id",
 } as const;
 
 /**
@@ -588,11 +600,15 @@ export function rolebook<TKit extends AnyBetterAuthSharingKit>(
 	endpoints.rolebookScope = scopeEndpoint(kit, readiness);
 	endpoints.rolebookSession = sessionEndpoint();
 	const ownModels = new Set(Object.values(kit.schema).map((model) => model.modelName));
+	// Each member-removal path's genuine operation ids, recorded by `init` for the hook.
+	const removalOperations = new Map<string, ReadonlySet<unknown>>();
 	return {
 		id: PLUGIN_ID,
 		schema: kit.schema,
 		endpoints: endpoints as RolebookEndpoints,
-		hooks: { after: memberRemoval === "revoke" ? [memberRemovalHook(kit)] : [] },
+		hooks: {
+			after: memberRemoval === "revoke" ? [memberRemovalHook(kit, removalOperations)] : [],
+		},
 		options: { kit } as { readonly kit: TKit },
 		rateLimit: [
 			{
@@ -700,9 +716,9 @@ export function rolebook<TKit extends AnyBetterAuthSharingKit>(
 				if (duplicate !== undefined)
 					throw new RolebookConfigurationError("BETTER_AUTH_INCOMPATIBLE", duplicate);
 				// Every plugin, in order: a later plugin can replace an organization endpoint by key. This is
-				// the plugin list visible at initialization (1.7.14 to 1.7.30 pass the same plugin objects,
+				// the plugin list visible at initialization (1.7.14 to 1.8.0-beta.13 pass the same plugin objects,
 				// in order, that they merge); a plugin rewriting options during init could make them differ.
-				const problems = memberRemovalHandlerProblems(ctx.options.plugins ?? []);
+				const { problems, operations } = memberRemovalEndpoints(ctx.options.plugins ?? []);
 				if (problems.length > 0)
 					throw new RolebookConfigurationError(
 						"BETTER_AUTH_INCOMPATIBLE",
@@ -712,6 +728,20 @@ export function rolebook<TKit extends AnyBetterAuthSharingKit>(
 								" and ",
 							)} with these plugins, which member-removal cleanup depends on; use a supported better-auth version, remove the plugin that replaces it, or memberRemoval: "retain"`,
 					);
+				// One plugin object, one set of genuine operations: the hook is shared by every Better Auth
+				// instance this object is registered in, so a second one that dispatches the handlers under
+				// other operation ids is refused rather than letting either instance's hook miss them.
+				const same = (left: ReadonlySet<unknown> | undefined, right: ReadonlySet<unknown>) =>
+					left !== undefined && left.size === right.size && [...right].every((id) => left.has(id));
+				if (
+					removalOperations.size > 0 &&
+					[...operations].some(([path, ids]) => !same(removalOperations.get(path), ids))
+				)
+					throw new RolebookConfigurationError(
+						"BETTER_AUTH_INCOMPATIBLE",
+						"this rolebook(kit) plugin object is already registered in another Better Auth instance whose member-removal endpoints have other operation ids; call rolebook(kit) once per betterAuth()",
+					);
+				for (const [path, ids] of operations) removalOperations.set(path, ids);
 			}
 			if (orm !== undefined) checkOrmModels(orm, ctx.tables as never);
 			else if (kit.delegated !== undefined)

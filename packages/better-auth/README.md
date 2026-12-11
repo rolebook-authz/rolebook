@@ -650,7 +650,7 @@ for refusals before allowing a rejoin. If the user already rejoined, surviving g
 again and a retry reports `MEMBER_ACTIVE`. Review and revoke unwanted grants individually.
 See [member removal](https://rolebook.dev/docs/better-auth#member-removal).
 
-The hook is matched by the endpoint's path and runs after an HTTP request and an `auth.api` call
+The hook is matched by the endpoint's path and operation id and runs after an HTTP request and an `auth.api` call
 alike, so with the default `memberRemoval: "revoke"` the plugin's `init` requires exactly one
 organization plugin (two or more, the same instance registered twice included, are refused with
 `BETTER_AUTH_INCOMPATIBLE`; none keeps `ORGANIZATION_PLUGIN_REQUIRED`), then checks that the handler
@@ -658,14 +658,17 @@ Better Auth will run at each path is that organization plugin's own: it finds th
 endpoint and its key on the organization plugin instance, merges the endpoints of the plugin list
 visible at initialization the way Better Auth does (in plugin order, a later plugin replacing an
 endpoint with the same key, then Better Auth's `ok` and `error`), and requires the very same
-function under that key, with no other surviving function declaring the same path. If the handler is
+function under that key. If the handler is
 missing (a Better Auth release that renamed the path), replaced (a later plugin's endpoint under its
-key, whatever its route) or ambiguous (an unrelated endpoint at the same path, which would trigger
-the hook too), startup is refused with `RolebookConfigurationError` code `BETTER_AUTH_INCOMPATIBLE`,
+key, whatever its route) or ambiguous (another endpoint at the same path that could serve `POST`, or
+that Better Auth would dispatch with the genuine handler's operation id), startup is refused with `RolebookConfigurationError` code `BETTER_AUTH_INCOMPATIBLE`,
 naming the path and the reason, instead of the cleanup silently never running. A key renamed with
-the path unchanged is accepted. The HTTP method, `SERVER_ONLY` and `disabledPaths` are not read: a
-genuine handler that only `auth.api` reaches still runs the cleanup after each call, so startup is
-not refused. A plugin that rewrites Better Auth's routing options during its own initialization is
+the path unchanged is accepted. The hook acts only on calls that Better Auth dispatches with the
+genuine handler's operation id (its `options.operationId`, OpenAPI `operationId` or key, which
+Better Auth sets on every HTTP and `auth.api` dispatch), so an endpoint of your own at the same path
+that serves only other methods (a `GET`, say) is accepted and its calls start no cleanup and report
+nothing. `SERVER_ONLY` and `disabledPaths` are not read: a genuine handler that only `auth.api`
+reaches still runs the cleanup after each call, so startup is not refused. A plugin that rewrites Better Auth's routing options during its own initialization is
 unsupported: the check cannot see it. Nor does the check cover a member removed by another endpoint
 or outside Better Auth. With `memberRemoval: "retain"` nothing is
 checked.

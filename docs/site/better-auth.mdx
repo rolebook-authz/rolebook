@@ -1033,7 +1033,7 @@ which come back into force if the same user is added to the organization again, 
 `member.revoked` audit events (and `grant.revoked` for delegation grants) that the revocation would
 have written.
 
-The cleanup is an after-hook matched by the endpoint's path, so it runs after those two paths only,
+The cleanup is an after-hook matched by the endpoint's path and operation id, so it runs after those two paths only,
 for an HTTP request and for an `auth.api` call alike (Better Auth runs after-hooks for both). With the
 default `memberRemoval: "revoke"`, the plugin's `init` first requires exactly one organization
 plugin: none is refused with `ORGANIZATION_PLUGIN_REQUIRED`, and two or more, counting the same
@@ -1054,15 +1054,29 @@ requires the very same function under that key. Otherwise it refuses startup wit
 - a later plugin replaced it: another value under the organization plugin's key, whatever its path,
   method or route, and even another `organization()` instance's handler carried by a plugin that is
   not itself an organization plugin;
-- another endpoint declares the same path: a different surviving function under another key, such
-  as an unrelated `POST` answering `{ ok: true }` at `/organization/remove-member`. The hook matches
-  the path alone, so that function's calls would trigger the cleanup too, and with the genuine
-  handler moved away removals would run without it.
+- another endpoint declares the same path and could serve `POST` or has the same operation id: a
+  different surviving function under another key, such as an unrelated `POST` answering
+  `{ ok: true }` at `/organization/remove-member`, which competes with the genuine handler for the
+  route (and with the genuine handler moved away removals would run without it). An endpoint whose
+  `method` names `POST` in any case, `*`, or nothing the router can read (no method, an empty list)
+  counts as one that could serve `POST`. So does any endpoint whose operation id is one of the
+  genuine handler's (see below).
+
+The cleanup hook acts only on the genuine handler's own calls. Better Auth (1.7.14 to
+1.8.0-beta.13) dispatches every endpoint, over HTTP and through `auth.api` alike, with an
+`operationId` it sets itself: the endpoint's `options.operationId`, else its OpenAPI
+`operationId`, else its key in the merged endpoint map (`removeMember` and `leaveOrganization` for
+the organization plugin). `init` records the genuine handler's operation id (one per key it survives
+under), and the hook runs only for a call at the path that carries it. An endpoint at the same path
+that serves only other methods under its own operation id, such as a `GET /organization/leave` of
+your own, is therefore accepted at startup, and its calls start no cleanup and report nothing.
+One `rolebook(kit)` plugin object registered in two `betterAuth()` instances whose genuine handlers
+have different operation ids is refused in the second (`BETTER_AUTH_INCOMPATIBLE`); call
+`rolebook(kit)` once per instance.
 
 The organization plugin's key is read from the instance, so a release that renames the key but keeps
-the path is accepted. The check reads neither the HTTP method nor `SERVER_ONLY` nor `disabledPaths`:
-Better Auth runs the hook after `auth.api` calls as after HTTP requests, and the hook sees the
-handler's own path. A genuine handler marked `SERVER_ONLY`, or a removal path listed in
+the path is accepted. The check reads neither `SERVER_ONLY` nor `disabledPaths`: Better Auth runs
+the hook after `auth.api` calls as after HTTP requests, with the same operation id. A genuine handler marked `SERVER_ONLY`, or a removal path listed in
 `disabledPaths`, answers 404 over HTTP, so members can be removed there only through `auth.api` (for
 example `auth.api.removeMember()` or `auth.api.leaveOrganization()`), and the cleanup and its audit
 run after those calls; startup is not refused. A plugin that rewrites Better Auth's routing options
@@ -1833,6 +1847,7 @@ function rolebook<TKit extends AnyBetterAuthSharingKit>(kit: TKit, options?: Rol
     after: {
       matcher: (context: {
         readonly path?: string;
+        readonly operationId?: unknown;
       }) => boolean;
       handler: import("better-auth").Middleware<import("better-auth").MiddlewareOptions, (inputContext: import("better-auth").MiddlewareInputContext<import("better-auth").MiddlewareOptions>) => Promise<void>>;
     }[];

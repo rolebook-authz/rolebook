@@ -255,7 +255,7 @@ export async function removeMemberAccess(
 
 /**
  * The Better Auth paths after which a member row no longer exists. The cleanup is an after-hook
- * matched on these exact paths; the plugin's `init` checks that the configured organization plugin's
+ * matched on these exact paths and the genuine handlers' operation ids; the plugin's `init` checks that the configured organization plugin's
  * own handlers for them are the ones Better Auth keeps, so an upstream rename or a replacement
  * refuses startup instead of silently disabling the cleanup.
  */
@@ -293,31 +293,93 @@ export interface MemberRemovalHandlerProblem {
 }
 
 /**
- * Whether the sole configured organization plugin's own handler for each of `MEMBER_REMOVAL_PATHS` is the
- * function Better Auth keeps, decided by identity, not by route. Better Auth (1.7.14 to 1.7.30)
- * builds its endpoint map by spreading every plugin's `endpoints` object in plugin order, so a later
- * plugin's entry replaces an earlier one under the same key, then spreads its core `ok` and `error`
- * after them; it keeps each function as it is, and only `auth.api` wraps them afterwards. So, for
- * each path:
+ * The operation id Better Auth gives an endpoint under `key` of its merged endpoint map, exactly as
+ * its `getOperationId(endpoint, key)` (better-auth/api, `dispatch`) does in 1.7.14 to 1.8.0-beta.13:
+ * the endpoint's `options.operationId`, else its OpenAPI `operationId`, else the key. Its endpoint
+ * wrapper (`toAuthEndpoints`) puts that value on the context of every dispatch, HTTP and `auth.api`
+ * alike, as `operationId`, after the caller's own fields, so a caller cannot choose it; the after-hooks
+ * see it there.
+ */
+function operationIdOf(endpoint: unknown, key: string): unknown {
+	const options =
+		typeof endpoint === "function" || (typeof endpoint === "object" && endpoint !== null)
+			? (endpoint as { readonly options?: unknown }).options
+			: undefined;
+	const own =
+		typeof options === "object" && options !== null
+			? (options as {
+					readonly operationId?: unknown;
+					readonly metadata?: { readonly openapi?: { readonly operationId?: unknown } };
+				})
+			: undefined;
+	return own?.operationId ?? own?.metadata?.openapi?.operationId ?? key;
+}
+
+/**
+ * Whether Better Auth's router could route a POST to this endpoint: its `options.method` (a string or
+ * a list) names `POST` in any case or `*`, or it declares no method the router could read (no
+ * options, no method, or a method that is not a string). Only an endpoint that declares other methods
+ * and none of these is left out.
+ */
+function mayServePost(endpoint: unknown): boolean {
+	const options =
+		typeof endpoint === "function" || (typeof endpoint === "object" && endpoint !== null)
+			? (endpoint as { readonly options?: unknown }).options
+			: undefined;
+	const method =
+		typeof options === "object" && options !== null
+			? (options as { readonly method?: unknown }).method
+			: undefined;
+	const methods: readonly unknown[] = Array.isArray(method) ? method : [method];
+	return (
+		methods.length === 0 ||
+		methods.some(
+			(entry) => typeof entry !== "string" || entry.toUpperCase() === "POST" || entry === "*",
+		)
+	);
+}
+
+/** What the startup guard found: the problems, and each path's genuine operation ids. */
+export interface MemberRemovalEndpoints {
+	readonly problems: readonly MemberRemovalHandlerProblem[];
+	/**
+	 * For each of `MEMBER_REMOVAL_PATHS` without a problem: the operation ids under which Better Auth
+	 * dispatches the organization plugin's own handler (one per key it survives under). The cleanup
+	 * hook acts only on a dispatch at that path carrying one of them.
+	 */
+	readonly operations: ReadonlyMap<string, ReadonlySet<unknown>>;
+}
+
+/**
+ * Whether the sole configured organization plugin's own handler for each of `MEMBER_REMOVAL_PATHS` is
+ * the function Better Auth keeps, decided by identity, not by route, and how the cleanup hook tells
+ * that handler's dispatches apart. Better Auth (1.7.14 to 1.8.0-beta.13) builds its endpoint map by
+ * spreading every plugin's `endpoints` object in plugin order, so a later plugin's entry replaces an
+ * earlier one under the same key, then spreads its core `ok` and `error` after them; it keeps each
+ * function as it is, and only `auth.api` wraps them afterwards. So, for each path:
  *
  * - `missing`: no organization plugin in `plugins` has a callable endpoint whose `path` is exactly
  *   that path (renamed or removed upstream);
  * - `replaced`: the organization plugin has one, under some key, but the merged map holds another
  *   value under that key (a later plugin replaced it, or the key is `ok` or `error`);
- * - `ambiguous`: another surviving function in the merged map declares the same path under another
- *   key. The cleanup hook matches the path alone, so that function's calls would trigger it too.
+ * - `ambiguous`: another surviving value in the merged map declares the same path and either Better
+ *   Auth's router could route a POST to it (see `mayServePost`: a second POST there competes with the
+ *   genuine handler for the route) or it has one of the genuine handler's operation ids, so the hook
+ *   could not tell its dispatches apart.
  *
- * The key is found on the organization plugin instance itself, so a key renamed upstream with the
- * path unchanged still passes. Neither the HTTP method nor `SERVER_ONLY` nor the application's
- * `disabledPaths` is read: Better Auth runs the after-hooks for `auth.api` calls as for HTTP
- * requests, and the hook sees the endpoint's own `path`, so a genuine handler that only `auth.api`
- * reaches still triggers the cleanup. This checks the plugin list visible at initialization; a
- * plugin that rewrites Better Auth's routing options during init is unsupported. Call it after
- * `memberRemovalOrganizationProblem()` has found exactly one organization plugin.
+ * An endpoint at the same path that serves only other methods (a `GET`, say) under its own operation
+ * id is accepted: Better Auth dispatches it with its own `operationId`, which the hook does not act
+ * on. The key is found on the organization plugin instance itself, so a key renamed upstream with the
+ * path unchanged still passes. Neither `SERVER_ONLY` nor the application's `disabledPaths` is read:
+ * Better Auth runs the after-hooks for `auth.api` calls as for HTTP requests, with the same
+ * `operationId`, so a genuine handler that only `auth.api` reaches still triggers the cleanup. This
+ * checks the plugin list visible at initialization; a plugin that rewrites Better Auth's routing
+ * options during init is unsupported. Call it after `memberRemovalOrganizationProblem()` has found
+ * exactly one organization plugin.
  */
-export function memberRemovalHandlerProblems(
+export function memberRemovalEndpoints(
 	plugins: readonly { readonly id?: unknown; readonly endpoints?: unknown }[],
-): MemberRemovalHandlerProblem[] {
+): MemberRemovalEndpoints {
 	const entries = (endpoints: unknown): [string, unknown][] =>
 		typeof endpoints === "object" && endpoints !== null ? Object.entries(endpoints) : [];
 	// A Map keyed like the spread object: a later plugin's entry replaces an earlier one's, and the
@@ -333,6 +395,7 @@ export function memberRemovalHandlerProblems(
 			: undefined;
 	const organizations = plugins.filter((plugin) => plugin.id === "organization");
 	const problems: MemberRemovalHandlerProblem[] = [];
+	const operations = new Map<string, ReadonlySet<unknown>>();
 	for (const path of MEMBER_REMOVAL_PATHS) {
 		// The organization plugin's own callable handlers for exactly this path, with their keys.
 		const own = organizations.flatMap((plugin) =>
@@ -352,13 +415,32 @@ export function memberRemovalHandlerProblems(
 			problems.push({ path, reason: "replaced" });
 			continue;
 		}
-		// Every surviving function that declares the path, under any key, must be that one handler.
-		const declaring = new Set(
-			[...effective.values()].filter((endpoint) => pathOf(endpoint) === path),
+		const [genuine] = kept;
+		// Every key the genuine handler survives under is a dispatch of it, each with its operation id.
+		const ids = new Set<unknown>();
+		for (const [key, endpoint] of effective)
+			if (endpoint === genuine) ids.add(operationIdOf(endpoint, key));
+		// Any other surviving value that declares the path must serve no POST and have its own id.
+		const competing = [...effective].some(
+			([key, endpoint]) =>
+				endpoint !== genuine &&
+				pathOf(endpoint) === path &&
+				(mayServePost(endpoint) || ids.has(operationIdOf(endpoint, key))),
 		);
-		if (kept.size !== 1 || declaring.size !== 1) problems.push({ path, reason: "ambiguous" });
+		if (kept.size !== 1 || competing) {
+			problems.push({ path, reason: "ambiguous" });
+			continue;
+		}
+		operations.set(path, ids);
 	}
-	return problems;
+	return { problems, operations };
+}
+
+/** The problems `memberRemovalEndpoints()` finds, alone. */
+export function memberRemovalHandlerProblems(
+	plugins: readonly { readonly id?: unknown; readonly endpoints?: unknown }[],
+): MemberRemovalHandlerProblem[] {
+	return [...memberRemovalEndpoints(plugins).problems];
 }
 
 /**
