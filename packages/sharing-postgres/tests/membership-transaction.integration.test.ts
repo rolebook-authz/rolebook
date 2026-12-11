@@ -7,6 +7,9 @@ import {
 	type MembershipIntent,
 	type SharingResourceConfigurations,
 } from "@rolebook/sharing";
+import { pgTable, text } from "drizzle-orm/pg-core";
+import { drizzle } from "drizzle-orm/postgres-js";
+import postgres from "postgres";
 import {
 	createPgExecutor,
 	createPostgresMembershipWriter,
@@ -16,7 +19,9 @@ import {
 	createPostgresPolicyStore,
 	type PostgresMembershipTransaction,
 	type PgPoolSource,
+	type SerializablePostgresTransaction,
 } from "../src/index.js";
+import { createPostgresJsExecutor } from "../src/postgres-js.js";
 import {
 	setup,
 	user,
@@ -26,6 +31,11 @@ import {
 	invitationKey,
 } from "./hierarchy-control-fixture.js";
 import { postgresTestUrl } from "./postgres-gate.js";
+
+function testDatabaseUrl() {
+	if (!postgresTestUrl) throw new Error("Missing test database");
+	return postgresTestUrl;
+}
 
 const owner = user("alice");
 const member = user("bob");
@@ -45,7 +55,12 @@ async function effect(tx: PostgresMembershipTransaction) {
 	return tx.apply();
 }
 
-async function fixture(versioned = false, governed = false, enrolled = false) {
+async function createFixture(
+	driver: "pg" | "postgres.js",
+	versioned = false,
+	governed = false,
+	enrolled = false,
+) {
 	const lab = await setup();
 	const { schema, pool, descriptors } = lab;
 	let fault: "before" | "after" | undefined;
@@ -66,7 +81,21 @@ async function fixture(versioned = false, governed = false, enrolled = false) {
 			};
 		},
 	};
-	const executor = createPgExecutor(source);
+	const client =
+		driver === "postgres.js"
+			? postgres(testDatabaseUrl(), {
+					connection: { search_path: `${schema},pg_catalog` },
+					onnotice: () => {},
+				})
+			: undefined;
+	const executor = client ? createPostgresJsExecutor(client) : createPgExecutor(source);
+	if (client) {
+		const close = lab.close;
+		lab.close = async () => {
+			await client.end();
+			await close();
+		};
+	}
 	const projection = createPostgresLocalIdentityProjection({
 		table: [schema, "identity_projection"],
 	});
@@ -121,13 +150,53 @@ async function fixture(versioned = false, governed = false, enrolled = false) {
 		count,
 		options,
 		fail: (mode: typeof fault) => {
-			fault = mode;
+			if (!client) {
+				fault = mode;
+				return;
+			}
+			const begin = client.begin;
+			// Lose the response on either side of the real driver's COMMIT. Always restore
+			// the original begin for the independent reconciliation transaction.
+			client.begin = (async (
+				options: string,
+				work: (conn: postgres.TransactionSql) => Promise<unknown>,
+			) => {
+				client.begin = begin;
+				const lost = new Error("lost acknowledgement", { cause: { code: "40001" } });
+				await begin(options, async (conn) => {
+					await work(conn);
+					if (mode === "before") throw lost;
+				});
+				throw lost;
+			}) as unknown as typeof begin;
 		},
 	};
 }
 
 const suite = postgresTestUrl ? describe : describe.skip;
-suite("membership transactions", () => {
+suite.each(["pg", "postgres.js"] as const)("membership transactions (%s)", (driver) => {
+	const fixture = (versioned = false, governed = false, enrolled = false) =>
+		createFixture(driver, versioned, governed, enrolled);
+	test("compiled Drizzle SQL runs on the handle without binding a driver", async () => {
+		const { lab, writer, count } = await fixture();
+		try {
+			const table = pgTable("effects", { tenantId: text("tenant_id") });
+			const db = drizzle.mock();
+			expect(
+				await writer.execute(intent("orm"), async (tx) => {
+					expect(() => drizzle(tx as never)).toThrow();
+					const statement = db.insert(table).values({ tenantId: tx.context.tenantId }).toSQL();
+					if (!statement.params.every((value) => typeof value === "string"))
+						throw new TypeError("Expected text parameters");
+					expect((await tx.query(statement.sql, statement.params)).rowCount).toBe(1);
+					await tx.apply();
+				}),
+			).toMatchObject({ code: "APPLIED" });
+			expect(await count()).toBe(1);
+		} finally {
+			await lab.close();
+		}
+	});
 	test("grant, change and revoke share a receipt with SQL on a checked connection", async () => {
 		const { lab, writer, adapter, projection, sharing, executor, count } = await fixture();
 		try {
@@ -436,6 +505,62 @@ suite("membership transactions", () => {
 			expect(await count()).toBe(0);
 		} finally {
 			await lab.close();
+		}
+	});
+});
+
+suite("postgres.js executor", () => {
+	test("verifies isolation, handles text arrays and dates and refuses a nested or detached transaction", async () => {
+		const client = postgres(testDatabaseUrl(), { max: 1 });
+		try {
+			const executor = createPostgresJsExecutor(client);
+			const options = { isolationLevel: "serializable" } as const;
+			await client.begin(async (connection) => {
+				expect(() => createPostgresJsExecutor(connection as never)).toThrow("pool");
+			});
+			const date = new Date("2026-03-16T00:00:00Z");
+			const names = ["text,with,commas", "a\b", "NULL", 'a"b'];
+			const result = await executor.query(
+				"SELECT $1::text[] AS names, $2::timestamptz AS at, $3::text[] AS empty",
+				[names, date, []],
+			);
+			expect(result.rows).toEqual([{ names, at: date, empty: [] }]);
+			let handle: SerializablePostgresTransaction | undefined;
+			await expect(
+				executor.transaction(options, async (tx) => {
+					handle = tx;
+					await tx.transaction(options, async () => {}).catch(() => {});
+				}),
+			).rejects.toThrow("Nested");
+			if (!handle) throw new Error("Missing transaction");
+			await expect(handle.query("SELECT 1")).rejects.toThrow("ended");
+			await expect(handle.transaction(options, async () => {})).rejects.toThrow("ended");
+			await expect(
+				executor.transaction(options, async (tx) => {
+					void tx.query("SELECT pg_sleep(0.02)");
+				}),
+			).rejects.toThrow("awaited");
+			await expect(
+				executor.transaction(options, async (tx) => {
+					await tx.query("SELECT 1/0").catch(() => {});
+					await tx.query("SELECT 1").catch(() => {});
+				}),
+			).rejects.toMatchObject({ code: "22012" });
+			await expect(
+				executor.transaction({ isolationLevel: "read committed" } as never, async () => {}),
+			).rejects.toMatchObject({ code: "CONSISTENCY_UNAVAILABLE" });
+			const begin = client.begin;
+			client.begin = ((_: string, work: (conn: postgres.TransactionSql) => Promise<void>) =>
+				begin("isolation level read committed", work)) as unknown as typeof begin;
+			let called = false;
+			await expect(
+				executor.transaction(options, async () => {
+					called = true;
+				}),
+			).rejects.toMatchObject({ code: "CONSISTENCY_UNAVAILABLE" });
+			expect(called).toBe(false);
+		} finally {
+			await client.end();
 		}
 	});
 });

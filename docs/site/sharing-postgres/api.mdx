@@ -13,6 +13,7 @@ approval store has its own entry,
 | Task | Section |
 | --- | --- |
 | Wire a full stack or single adapter | [Sharing stacks](#sharing-stacks) · [Adapter](#adapter) · [Migrations](#migrations) |
+| Commit SQL with a membership change | [Membership transactions](#membership-transactions) · [postgres.js](#rolebooksharing-postgrespostgres-js) |
 | Fence writes and run protected updates | [Fences](#fences) · [Protected application updates](#protected-application-updates) |
 | Query your own tables with authorized paging | [Named authorized queries](#named-authorized-queries) |
 | Enable folder inheritance or nested teams | [Inherited access](#inherited-access) · [Nested team commands](#nested-team-commands) |
@@ -975,6 +976,27 @@ interface PostgresWorkspaceRoleAuthorizationFactDescriptor
 ```
 
 The member-table descriptor plus the fact type, member ID column, and role column.
+
+## @rolebook/sharing-postgres/postgres-js
+
+### `createPostgresJsExecutor`
+
+```ts api="@rolebook/sharing-postgres/postgres-js"
+function createPostgresJsExecutor(client: PostgresJsClient): ParameterizedSqlExecutor;
+```
+
+Open each transaction through the pool's `begin` and check its isolation on the reserved connection.
+See [using postgres.js](/docs/sharing-postgres/membership-transactions#using-postgresjs) for setup
+and the limits of this executor.
+
+### `PostgresJsClient`
+
+```ts api="@rolebook/sharing-postgres/postgres-js"
+type PostgresJsClient = Pick<Sql, "begin" | "unsafe" | "array">;
+```
+
+The required methods of the application's postgres.js pool. Pass the original pool and keep it open
+for the lifetime of the adapter.
 
 ## @rolebook/sharing-postgres/guardrails
 

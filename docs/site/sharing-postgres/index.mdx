@@ -13,7 +13,7 @@ over `pg`, Postgres.js, Kysely, Drizzle, or your own database boundary.
 - Each sharing mutation runs at `SERIALIZABLE` isolation. It locks the application row and the required
   workspace member rows (`FOR SHARE`), compares exact resource versions and sharing revisions, and writes
   the idempotency record and audit event before committing. Serialization failures and deadlocks retry.
-- [Membership transactions](/docs/sharing-postgres/membership-transactions) commit your own SQL with a grant, role change or revocation.
+- [Membership transactions](/docs/sharing-postgres/membership-transactions) commit your own SQL with a grant, role change or revocation using `pg` or the [optional postgres.js executor](/docs/sharing-postgres/membership-transactions#using-postgresjs).
 - Migrations are generated per resource, idempotent, and validate the existing schema before changing it.
 - PostgreSQL 13 or later is required (`gen_random_uuid()`). See
   [PostgreSQL versions](#postgresql-versions) for what newer releases add.
