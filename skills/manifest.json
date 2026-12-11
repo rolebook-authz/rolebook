@@ -3,7 +3,7 @@
 		"name": "rolebook",
 		"version": "1.0.0",
 		"description": "Skills that teach your coding agent to add Rolebook authorization and sharing to an app the right way.",
-		"homepage": "https://rolebook.dev/agents",
+		"homepage": "https://rolebook.dev/docs/agents/skills",
 		"repository": "https://github.com/rolebook-authz/rolebook-skills",
 		"author": { "name": "Amakinto", "url": "https://github.com/rolebook-authz" },
 		"keywords": ["rolebook", "authorization", "rbac", "sharing", "permissions"]

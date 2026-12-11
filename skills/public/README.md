@@ -20,4 +20,4 @@ Claude Code without either CLI:
 /plugin install rolebook@rolebook
 ```
 
-Docs: https://rolebook.dev/agents
+Docs: https://rolebook.dev/docs/agents/skills
