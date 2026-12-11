@@ -89,7 +89,7 @@
 			"requires": ["core", "sharing"],
 			"requiresAny": [
 				["sharing-postgres", "sharing-sqlite"],
-				["sharing-better-auth", "sharing-clerk", "sharing-workos"]
+				["sharing-postgres", "sharing-better-auth", "sharing-clerk", "sharing-workos"]
 			]
 		},
 		"rolebook-add-screens": {

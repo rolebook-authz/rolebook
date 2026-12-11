@@ -119,6 +119,7 @@ export type {
 	PostgresManagedField,
 	PostgresManagedWriteDescriptor,
 } from "./managed-write.js";
+export { createPostgresLocalIdentityAdapter } from "./local-identity-adapter.js";
 export { createPostgresLocalIdentityProjection } from "./local-identity-projection.js";
 export {
 	hierarchyControlTables,

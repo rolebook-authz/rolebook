@@ -31,6 +31,7 @@ test("dist links stay inside the skill and match headings", async () => {
 		}
 		const identity = markdown.find((file) => file.path.endsWith("/identity.md"));
 		const slugs = headingSlugs(joinSegments(identity?.segments ?? []));
+		expect(slugs.has("local-accounts")).toBe(true);
 		expect(slugs.has("better-auth")).toBe(true);
 		expect(slugs.has("clerk")).toBe(true);
 		expect(slugs.has("workos")).toBe(true);

@@ -1891,11 +1891,40 @@ interface ManagedUpdateIntent extends Omit<ProtectedUpdateIntent, "payload"> {
 ```
 
 
+### `createPostgresLocalIdentityAdapter`
+
+```ts api="@rolebook/sharing-postgres"
+function createPostgresLocalIdentityAdapter(options: {
+    readonly executor: ParameterizedSqlExecutor;
+    readonly table: QualifiedIdentifier;
+    readonly tenantId: string;
+}): {
+    readonly source: TenantIdentityAdapter;
+    readonly projection: ReturnType<typeof createPostgresLocalIdentityProjection>;
+    readonly adapterOptions: {
+        readonly executor: ParameterizedSqlExecutor;
+        readonly lockEligibleSubjects: PostgresEligibilityFence;
+        readonly readEligibleSubjects: PostgresEligibilityReader;
+        readonly revalidateAuthorizationFacts: PostgresAuthorizationFactFence;
+        readonly pageIdentity: PostgresPageIdentity;
+    };
+};
+```
+
+Connects [local accounts](/docs/sharing-postgres#local-accounts) to Sharing in one server-configured tenant.
+Pass `source` to `createSharing` as its identity and spread `adapterOptions` into each PostgreSQL resource
+adapter. These options bind the same source and projection to strict pages, eligibility checks and
+authorization fact revalidation. Use the returned `projection` for membership transactions.
+
+Only an eligible principal in that tenant with the invited subject's exact type and ID can match.
+Group principals and email recipients never match. The application authenticates actors and maintains the rows.
+
 ### `createPostgresLocalIdentityProjection`
 
 ```ts api="@rolebook/sharing-postgres"
 function createPostgresLocalIdentityProjection(options: {
     readonly table: QualifiedIdentifier;
+    readonly tenantId?: string;
     readonly groupSubjectTypes?: readonly string[];
 }): {
     readonly identity: TransactionalTenantIdentityResolver & QueryIdentityResolver<ParameterizedSqlExecutor>;
@@ -1905,7 +1934,12 @@ function createPostgresLocalIdentityProjection(options: {
 };
 ```
 
-Builds a resolver plus eligibility and authorization-fact fences for a complete application-owned local identity row. The table contract is described in [Complete local identity authority](/docs/sharing-postgres/protected-updates#complete-local-identity-authority). Writers must advance the row revision for every relevant change, including absent-to-present assignments/groups. External identity freshness and facts in additional unfenced tables are outside the contract.
+Builds a resolver plus eligibility and authorization-fact fences for a complete application-owned local identity row.
+Omit `tenantId` for a multi-tenant projection. Supplying it pins all reads and fences to one tenant.
+An invalid pin throws at construction. For a different tenant, resolution returns an ineligible principal
+and the fences reject the request without reading the table.
+
+The table contract is described in [Complete local identity authority](/docs/sharing-postgres/protected-updates#complete-local-identity-authority). Writers must advance the row revision for every relevant change, including absent-to-present assignments/groups. External identity freshness and facts in additional unfenced tables are outside the contract.
 
 `identity` also has `resolveQueryPrincipalInTransaction` (see [`QueryIdentityResolver`](#queryidentityresolver)) for [named authorized queries](/docs/sharing/authorized-queries): the same complete local projection, with every expiry judged against the page's captured database time.
 

@@ -35,25 +35,31 @@ Any other database: stop, and name the supported ones listed above.
 
 ## Pick the identity source
 
+<!-- rolebook:requires sharing-postgres -->
+
+For individual accounts in PostgreSQL with no organizations, use the local account adapter in `references/identity.md#local-accounts`. Choose it even when a provider handles sign-in only. This recipe requires `@rolebook/sharing-postgres` and `@rolebook/sharing` 1.2.0 or later within the supported ranges.
+
+<!-- /rolebook:requires -->
+
 <!-- rolebook:requires sharing-better-auth -->
 
-If `better-auth` is a dependency, the identity source is Better Auth. Follow `references/identity.md#better-auth`.
+If Better Auth supplies organization membership through `better-auth`, use Better Auth. Follow `references/identity.md#better-auth`.
 
 <!-- /rolebook:requires -->
 
 <!-- rolebook:requires sharing-clerk -->
 
-If `@clerk/backend` is a dependency, the identity source is Clerk. Follow `references/identity.md#clerk`.
+If Clerk supplies organization membership through `@clerk/backend`, use Clerk. Follow `references/identity.md#clerk`.
 
 <!-- /rolebook:requires -->
 
 <!-- rolebook:requires sharing-workos -->
 
-If `@workos-inc/node` is a dependency, the identity source is WorkOS. Follow `references/identity.md#workos`.
+If WorkOS supplies organization membership through `@workos-inc/node`, use WorkOS. Follow `references/identity.md#workos`.
 
 <!-- /rolebook:requires -->
 
-If none of these is a dependency, stop. A custom identity adapter is out of scope.
+If none of these supported identity sources fits, stop. A custom identity adapter is out of scope.
 
 <!-- rolebook:requires teams sharing-postgres sharing-better-auth -->
 
@@ -132,7 +138,7 @@ Add the list route (`listProjects`) only when the app already has a configuratio
 
 <!-- rolebook:requires sharing-postgres -->
 
-On PostgreSQL that executor is the checked `createPgExecutor` pool, with `text` tenant and id columns.
+On PostgreSQL that executor is the checked `createPgExecutor` pool, with `text` tenant and id columns. For local accounts, `local.adapterOptions` supplies both the eligibility and page identity evidence.
 
 <!-- /rolebook:requires -->
 
@@ -148,7 +154,7 @@ On SQLite that executor is the worker executor over a file-backed WAL database.
 
 <!-- /rolebook:requires -->
 
-The identity adapters in `references/identity.md` supply no identity evidence, so with them every listing answers `AccessListingUnavailableError` (`identity_evidence_missing`). Building that evidence is a custom identity adapter, which is out of scope. If the app does not already have all three, do not add the list route: tell the user that listing needs page identity and eligibility evidence these adapters do not supply, point them to [listing identity](https://rolebook.dev/docs/sharing/listing#identity), and stop there for listing. When you do add it, it answers 503 with the `reason` for that error.
+The provider directory examples in `references/identity.md` lack page identity evidence. If any of the three requirements is missing, skip the list route and explain which [listing evidence](https://rolebook.dev/docs/sharing/listing#identity) the app needs. When added, the route answers 503 with the `reason` for `AccessListingUnavailableError`.
 
 ## Test it
 

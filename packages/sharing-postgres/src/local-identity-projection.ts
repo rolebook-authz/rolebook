@@ -1,6 +1,11 @@
 import { createHash } from "node:crypto";
 import { canonicalValueJson, type ResourceRef, type RoleAssignment } from "@rolebook/core";
-import { ConsistencyUnavailableError, parseCounter, type TenantPrincipal } from "@rolebook/sharing";
+import {
+	ConsistencyUnavailableError,
+	parseCounter,
+	validOpaqueId,
+	type TenantPrincipal,
+} from "@rolebook/sharing";
 import {
 	type CommandLocalProjectionIssuer,
 	commandLocalProjectionIssuer,
@@ -35,6 +40,8 @@ const digest = (value: unknown) =>
  */
 export function createPostgresLocalIdentityProjection(options: {
 	readonly table: QualifiedIdentifier;
+	/** Restrict every identity read and fence to one server-configured tenant. */
+	readonly tenantId?: string;
 	readonly groupSubjectTypes?: readonly string[];
 }): {
 	/**
@@ -54,6 +61,9 @@ export function createPostgresLocalIdentityProjection(options: {
 	readonly revalidateAuthorizationFacts: PostgresAuthorizationFactFence;
 } {
 	const table = quoteIdentifier(Array.isArray(options.table) ? [...options.table] : options.table);
+	const pinned = options.tenantId;
+	if ((pinned !== undefined || Object.hasOwn(options, "tenantId")) && !validOpaqueId(pinned))
+		throw new TypeError("Expected a non-empty local identity tenant ID");
 	const source = digest({ table });
 	const groupTypes = new Set(options.groupSubjectTypes ?? ["team"]);
 	/**
@@ -104,7 +114,10 @@ export function createPostgresLocalIdentityProjection(options: {
 		subject: ResourceRef,
 		at?: string,
 	): Promise<QueryPrincipalResolution> => {
-		const current = await read(executor, tenantId, subject, false, at);
+		const current =
+			pinned !== undefined && tenantId !== pinned
+				? undefined
+				: await read(executor, tenantId, subject, false, at);
 		if (!current)
 			return {
 				principal: {
@@ -183,6 +196,8 @@ export function createPostgresLocalIdentityProjection(options: {
 		subjects,
 		evaluatedAt,
 	}) => {
+		if (pinned !== undefined && tenantId !== pinned)
+			return { eligible: false, expiryDependencies: [] };
 		const expiryDependencies: string[] = [];
 		for (const subject of subjects) {
 			const current = await read(executor, tenantId, subject, false, evaluatedAt);
@@ -198,6 +213,7 @@ export function createPostgresLocalIdentityProjection(options: {
 		subjects,
 		ownerCandidates,
 	}) => {
+		if (pinned !== undefined && tenantId !== pinned) return false;
 		for (const subject of [...subjects].sort(compareRefs)) {
 			const current = await read(executor, tenantId, subject, true);
 			if (
@@ -218,6 +234,7 @@ export function createPostgresLocalIdentityProjection(options: {
 		tenantId,
 		facts,
 	}) => {
+		if (pinned !== undefined && tenantId !== pinned) return false;
 		const seen = new Map<string, Awaited<ReturnType<typeof read>>>();
 		for (const fact of [...facts].sort((a, b) => compareRefs(a.subject, b.subject))) {
 			if (fact.type !== FACT_TYPE || fact.tenantId !== tenantId || fact.values.source !== source)
