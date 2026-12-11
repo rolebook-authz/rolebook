@@ -31,7 +31,13 @@ import {
 } from "./orm-binding.js";
 import { createOrmBetterAuthSharing } from "./orm-factory.js";
 import { boundSql, hasSqlState, PROOF_GRACE_MS, proofTimeout } from "./orm-proof.js";
-import { clipBytes, clipCodePoints, MAX_IDENTIFIER_BYTES, pgIdentifier } from "./pg-identifier.js";
+import {
+	clipBytes,
+	clipCodePoints,
+	MAX_IDENTIFIER_BYTES,
+	pgIdentifier,
+	pgSchema,
+} from "./pg-identifier.js";
 import type { PostgresBetterAuthSharingKit } from "./postgres.js";
 import { ACTIVITY_SQL, activityText, compiledSelect, recognizedSelect } from "./prisma-activity.js";
 import { supportedPrismaVersion } from "./prisma-version.js";
@@ -1098,7 +1104,8 @@ export function createPrismaPostgresAuthBinding(
 	for (const mapped of [user, member] as const) {
 		checkOmit(checked, mapped as MappedModel<string>);
 	}
-	if (user.table.schema !== member.table.schema)
+	// Compared as PostgreSQL stores the names (a lone surrogate is IDENTITY_SCHEMA_MISMATCH).
+	if (pgSchema(user.table.schema) !== pgSchema(member.table.schema))
 		mismatch("Better Auth's user and member tables must be in the same PostgreSQL schema");
 	let tables: ReturnType<typeof resolveTables>;
 	try {

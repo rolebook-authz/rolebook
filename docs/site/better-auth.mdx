@@ -508,8 +508,9 @@ the following and writes nothing when a check fails:
   schema, and every table also differs from every enum type there (PostgreSQL gives every table a row
   type of its name, so an enum named like a Rolebook table would fail its `CREATE TABLE`; an enum named
   like a Rolebook index is legal). A name unqualified on either side collides with that name in any
-  schema. Names are compared as PostgreSQL stores them, clipped to 63 bytes of UTF-8 at the last
-  whole character that fits; a name holding a lone UTF-16 surrogate is refused with
+  schema. Names, schema names included, are compared as PostgreSQL stores them, clipped to 63 bytes
+  of UTF-8 at the last whole character that fits (a 64-byte schema name is the schema named by its
+  first 63 bytes); a name holding a lone UTF-16 surrogate is refused with
   `IDENTITY_SCHEMA_MISMATCH`.
 
 Construction checks only these. It does not inspect relations outside the Drizzle schema; `apply()`
@@ -784,7 +785,9 @@ and the Prisma side's transactions are bounded by it too.
   sequence PostgreSQL names for a `serial` column (it shortens the longer of the two parts first).
   Every name is compared as PostgreSQL stores it: clipped to 63 bytes of UTF-8 at the last whole
   character that fits, so a join table whose name is a Rolebook index's name followed by a
-  character that no longer fits collides with that index, whatever the character's width. A name
+  character that no longer fits collides with that index, whatever the character's width. Schema
+  names are compared the same way: Prisma writes a 64-byte `@@schema` name unchanged, and
+  PostgreSQL stores it as the schema named by its first 63 bytes. A name
   holding a lone UTF-16 surrogate has no UTF-8 spelling and is refused with
   `IDENTITY_SCHEMA_MISMATCH`.
 

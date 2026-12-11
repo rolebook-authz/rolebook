@@ -42,6 +42,7 @@ import type {
 } from "./factory.js";
 import { DRIZZLE_LABELS } from "./orm-binding.js";
 import { createOrmBetterAuthSharing } from "./orm-factory.js";
+import { pgSchema } from "./pg-identifier.js";
 import type { PostgresBetterAuthSharingKit } from "./postgres.js";
 import { resolveTables } from "./tables.js";
 
@@ -496,7 +497,8 @@ export function createDrizzlePostgresAuthBinding(
 					mismatch(
 						`the schema given to drizzle() holds another table under "${candidate}" than the binding's schema.${mapped.mapping.key}; Better Auth's joins (db.query) would read that table`,
 					);
-	if (user.table.schema !== member.table.schema)
+	// Compared as PostgreSQL stores the names (a lone surrogate is IDENTITY_SCHEMA_MISMATCH).
+	if (pgSchema(user.table.schema) !== pgSchema(member.table.schema))
 		mismatch("Better Auth's user and member tables must be in the same PostgreSQL schema");
 	let tables: ReturnType<typeof resolveTables>;
 	try {

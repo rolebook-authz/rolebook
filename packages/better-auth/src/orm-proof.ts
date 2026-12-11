@@ -16,6 +16,7 @@ import {
 import {
 	MAX_IDENTIFIER_BYTES,
 	pgIdentifier,
+	pgSchema,
 	pgSerialSequenceName,
 	utf8Bytes,
 	utf8Width,
@@ -855,21 +856,23 @@ export function assertNoRelationCollision(
 	const labels = internals.labels;
 	// PostgreSQL stores each name clipped to 63 bytes (whole characters), so names are compared as
 	// stored; a name with a lone surrogate is refused (IDENTITY_SCHEMA_MISMATCH) before any match.
+	// Schema names are compared as stored too, on both sides.
 	const stored = internals.relations.map((declared) => {
 		for (const column of declared.derived?.columns ?? []) utf8Bytes(column);
 		return pgIdentifier(declared.name);
 	});
-	for (const relation of created) {
-		const name = pgIdentifier(relation.name);
+	const storedSchemas = internals.relations.map((declared) => pgSchema(declared.schema));
+	const createdNames = created.map((relation) => pgIdentifier(relation.name));
+	const createdSchemas = created.map((relation) => pgSchema(relation.schema));
+	for (const [index, relation] of created.entries()) {
+		const name = createdNames[index] as string;
+		const schema = createdSchemas[index];
 		for (const [at, declared] of internals.relations.entries()) {
 			if (stored[at] !== name && !derivedName(declared, name)) continue;
 			// An enum type collides with a table's row type, never with an index.
 			if (declared.kind === "type" && relation.kind !== "table") continue;
-			if (
-				relation.schema !== undefined &&
-				declared.schema !== undefined &&
-				relation.schema !== declared.schema
-			)
+			const declaredSchema = storedSchemas[at];
+			if (schema !== undefined && declaredSchema !== undefined && schema !== declaredSchema)
 				continue;
 			throw new RolebookConfigurationError(
 				"MODEL_NAME_COLLISION",

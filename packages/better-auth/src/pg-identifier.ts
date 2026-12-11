@@ -60,6 +60,15 @@ export function pgIdentifier(name: string): string {
 	return clipBytes(name, MAX_IDENTIFIER_BYTES);
 }
 
+/**
+ * The schema name PostgreSQL stores for `schema` (`pgIdentifier`), or `undefined` for a name whose
+ * schema is not known. Schema names are compared as stored: a 64-byte name and its first 63 bytes
+ * are the same namespace. A lone surrogate is refused (`IDENTITY_SCHEMA_MISMATCH`).
+ */
+export function pgSchema(schema: string | undefined): string | undefined {
+	return schema === undefined ? undefined : pgIdentifier(schema);
+}
+
 /** The first `count` code points of `text` (Prisma 7.10 cuts a join table's index prefix so). */
 export function clipCodePoints(text: string, count: number): string {
 	return String.fromCodePoint(...codePoints(text).slice(0, count));

@@ -704,6 +704,54 @@ describe("Drizzle binding and kit: refusals before any I/O", () => {
 		});
 	});
 
+	test("Drizzle schema names are compared as PostgreSQL stores them: a 64-byte schema is the schema of its first 63 bytes; a lone surrogate is IDENTITY_SCHEMA_MISMATCH", async () => {
+		// The governance tables are created in the descriptor's schema, here 63 bytes; the enum's
+		// schema is 64 bytes, which PostgreSQL stores as those same 63 bytes: one namespace.
+		const stored = "s".repeat(63);
+		const long = `${stored}x`;
+		const other = `${"s".repeat(62)}t`;
+		const kitWith = (extra: Record<string, unknown>, rolebookSchema: string) =>
+			refusal(
+				createDrizzleBetterAuthSharing(
+					kitOptions(
+						{
+							pool: offlinePool,
+							authBinding: createDrizzlePostgresAuthBinding({
+								db: offlineDb(),
+								schema: { ...pgSchema, ...extra },
+							}),
+						},
+						"qg",
+						rolebookSchema,
+						{
+							descriptors: {
+								project: {
+									...postgresDescriptor(rolebookSchema, "qg"),
+									governance: { tablePrefix: "qg" },
+								},
+							},
+						},
+					),
+				),
+			);
+		const appEnum = pgSchemaOf(long).enum("qg_governance_request", ["a", "b"]);
+		const collision = await kitWith({ appEnum }, stored);
+		expect({ code: collision.code, named: collision.message.includes(long) }).toEqual({
+			code: "MODEL_NAME_COLLISION",
+			named: true,
+		});
+		// Another schema once clipped (its first 63 bytes differ): no collision, on to the proof.
+		expect((await kitWith({ appEnum }, other)).code).toBe("DATABASE_MISMATCH");
+		const lone = await kitWith(
+			{ appEnum: pgSchemaOf("lone_\uD800").enum("unrelated_enum", ["a"]) },
+			stored,
+		);
+		expect({ code: lone.code, message: lone.message }).toEqual({
+			code: "IDENTITY_SCHEMA_MISMATCH",
+			message: expect.stringContaining("lone UTF-16 surrogate"),
+		});
+	});
+
 	test("the identity comparison refuses a standby on either side first, then any differing name, OID or start time", () => {
 		const fails = (pool: Identity, other: Identity) => {
 			try {

@@ -904,6 +904,70 @@ model ${LONG_TABLE} {
 		).toBe("DATABASE_MISMATCH");
 	});
 
+	test("@@schema names are compared as PostgreSQL stores them: a 64-byte schema is the schema of its first 63 bytes", async () => {
+		// Prisma writes a 64-byte @@schema name unchanged into its migration SQL; PostgreSQL stores it
+		// as its first 63 bytes, the schema the governance tables are created in here.
+		const stored = "s".repeat(63);
+		const long = `${stored}x`;
+		const other = `${"s".repeat(62)}t`;
+		const generated = await prismaVariant(
+			betterAuthModels({
+				schema: "rb_base",
+				extra: `
+model Request {
+  id String @id
+  @@map("qg_governance_request")
+  @@schema("${long}")
+}
+`,
+			}),
+			{ schemas: ["rb_base", long] },
+		);
+		variants.push(generated.drop);
+		const authBinding = createPrismaPostgresAuthBinding({
+			prisma: offlineClient({}, generated.PrismaClient),
+		});
+		for (const [rolebookSchema, code] of [
+			[stored, "MODEL_NAME_COLLISION"],
+			// Another schema once clipped (its first 63 bytes differ): on to the proof.
+			[other, "DATABASE_MISMATCH"],
+		] as const) {
+			const options = kitOptions({ pool: offlinePool, authBinding }, "qg");
+			const refused = await refusal(
+				createPrismaBetterAuthSharing({
+					...options,
+					descriptors: {
+						project: {
+							...postgresDescriptor(rolebookSchema, "qg"),
+							governance: { tablePrefix: "qg" },
+						},
+					},
+				}),
+			);
+			expect({ rolebookSchema, code: refused.code }).toEqual({ rolebookSchema, code });
+		}
+		// A default schema (the adapter's schema option) with a lone surrogate is refused, never clipped.
+		const lone = await refusal(async () =>
+			createPrismaBetterAuthSharing(
+				kitOptions(
+					{
+						pool: offlinePool,
+						authBinding: createPrismaPostgresAuthBinding({
+							prisma: new PrismaClient({
+								adapter: new PrismaPg({ connectionString: OFFLINE_URL }, { schema: "lone_\uD800" }),
+							}),
+						}),
+					},
+					"qg",
+				),
+			),
+		);
+		expect({ code: lone.code, message: lone.message }).toEqual({
+			code: "IDENTITY_SCHEMA_MISMATCH",
+			message: expect.stringContaining("lone UTF-16 surrogate"),
+		});
+	});
+
 	test("only declared names collide: a string default or a comment equal to a Rolebook name is not a collision, and a name in another schema is compared schema-qualified", async () => {
 		const Quiet = await variant(
 			"quiet-names",
