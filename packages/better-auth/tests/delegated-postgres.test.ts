@@ -2472,6 +2472,87 @@ describe("delegated construction refusals (no database)", () => {
 		expect(kitDelegationCleanup(strict)).toBeDefined();
 	});
 
+	test("with delegated, each top-level option's descriptor is read once from the caller's object, and a throw while reading is INVALID_OPTIONS", async () => {
+		const pool = unconnectedPool();
+		const given = () =>
+			delegatedKitOptions(
+				pool,
+				delegatedOptions({ operations: ["check", "listGrants"] }),
+			) as Record<string, unknown>;
+		// Counts every descriptor read per key and every key listing.
+		const target = given();
+		const reads = new Map<PropertyKey, number>();
+		let listings = 0;
+		const counting = new Proxy(target, {
+			getOwnPropertyDescriptor(object, key) {
+				reads.set(key, (reads.get(key) ?? 0) + 1);
+				return Reflect.getOwnPropertyDescriptor(object, key);
+			},
+			ownKeys(object) {
+				listings += 1;
+				return Reflect.ownKeys(object);
+			},
+		});
+		for (const factory of [createBetterAuthSharing, createPostgresBetterAuthSharing]) {
+			reads.clear();
+			listings = 0;
+			const kit = await factory(counting as never);
+			expect(kit.delegated?.operations).toEqual(["check", "listGrants"]);
+			expect(listings).toBe(1);
+			expect(Object.fromEntries(reads)).toEqual(
+				Object.fromEntries(Reflect.ownKeys(target).map((key) => [key, 1])),
+			);
+		}
+		// A Proxy whose descriptor reads throw from the second on: never reached, so the kit builds.
+		const secondThrows = (() => {
+			const seen = new Set<PropertyKey>();
+			return new Proxy(given(), {
+				getOwnPropertyDescriptor(object, key) {
+					if (seen.has(key)) throw new Error(`second read of ${String(key)}`);
+					seen.add(key);
+					return Reflect.getOwnPropertyDescriptor(object, key);
+				},
+			});
+		})();
+		expect((await createBetterAuthSharing(secondThrows as never)).delegated).toBeDefined();
+		// A trap that throws while the options are read is INVALID_OPTIONS, the trap's error its cause.
+		const refusedBy = async (handler: ProxyHandler<Record<string, unknown>>) => {
+			const error = await createBetterAuthSharing(new Proxy(given(), handler) as never).then(
+				() => undefined,
+				(caught: unknown) => caught,
+			);
+			expect(error).toBeInstanceOf(RolebookConfigurationError);
+			return {
+				code: (error as RolebookConfigurationError).code,
+				cause: ((error as { cause?: unknown }).cause as Error | undefined)?.message,
+			};
+		};
+		const trap = () => {
+			throw new Error("trap");
+		};
+		expect(await refusedBy({ ownKeys: trap })).toEqual({ code: "INVALID_OPTIONS", cause: "trap" });
+		expect(await refusedBy({ getPrototypeOf: trap })).toEqual({
+			code: "INVALID_OPTIONS",
+			cause: "trap",
+		});
+		expect(
+			await refusedBy({
+				getOwnPropertyDescriptor: (object, key) => {
+					if (key === "delegated") throw new Error("trap");
+					return Reflect.getOwnPropertyDescriptor(object, key);
+				},
+			}),
+		).toEqual({ code: "INVALID_OPTIONS", cause: "trap" });
+		// The same for a trap of `storage`, captured under the same rule.
+		const options = given();
+		options.storage = new Proxy(options.storage as object, { ownKeys: trap });
+		const storageError = await createBetterAuthSharing(options as never).then(
+			() => undefined,
+			(caught: unknown) => caught,
+		);
+		expect((storageError as RolebookConfigurationError).code).toBe("INVALID_OPTIONS");
+	});
+
 	test("an own __proto__ key in a descriptor or a nested record never gives the snapshot a caller's prototype", async () => {
 		const pool = unconnectedPool();
 		const planted = { schema: "elsewhere", tablePrefix: "planted" };

@@ -1164,7 +1164,11 @@ for the whole construction. A getter that runs afterwards (without `delegated`, 
 `storage` runs as in 1.1.0) and adds `delegated` to the options object is never seen: the kit is
 built without delegated operations, exactly as a 1.1.0 kit. A change that removes `delegated` after
 that read cannot turn a delegated kit into a plain one: the kit is built from the copy, which holds
-the value of the first read. `createDrizzleBetterAuthSharing()` and
+the value of the first read. Copying the options object reuses that read for `delegated`: its keys
+are listed once and every other key's property descriptor is read once, so no top-level option is
+read twice from your object. An error thrown while the options object or `storage` is read (by a
+Proxy trap, for example) is refused with `INVALID_OPTIONS` (`options could not be read: ...`, the
+original error as its `cause`). `createDrizzleBetterAuthSharing()` and
 `createPrismaBetterAuthSharing()` decide once too, and build their kit without delegated operations.
 
 What the copy holds differs by kind of option. Configuration is copied once, while the kit is

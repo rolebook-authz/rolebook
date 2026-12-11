@@ -557,6 +557,24 @@ function ownData(target: object, key: string, where: string): unknown {
 	return descriptor.value;
 }
 
+/**
+ * Run `read` over caller-supplied options: a configuration error passes through, and any other throw
+ * (a Proxy trap, a revoked Proxy) is `INVALID_OPTIONS` with the error as its cause.
+ */
+function readingOptions<T>(read: () => T): T {
+	try {
+		return read();
+	} catch (cause) {
+		if (cause instanceof RolebookConfigurationError) throw cause;
+		const error = new RolebookConfigurationError(
+			"INVALID_OPTIONS",
+			`options could not be read: ${cause instanceof Error ? cause.message : String(cause)}`,
+		);
+		(error as { cause?: unknown }).cause = cause;
+		throw error;
+	}
+}
+
 /** Keys a captured record never carries: each could reach a prototype or a constructor. */
 const RESERVED_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
 
@@ -569,7 +587,12 @@ const RESERVED_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", 
  * refused as keys. The copy is a frozen null-prototype record, so no key of the caller's can give it
  * a prototype or any property the caller did not own. Every refusal is `INVALID_OPTIONS`.
  */
-function captureOwnData(value: unknown, where: string): Readonly<Record<string, unknown>> {
+function captureOwnData(
+	value: unknown,
+	where: string,
+	/** Descriptors already read from `value` (by key), each used instead of a second read. */
+	known?: ReadonlyMap<string, PropertyDescriptor | undefined>,
+): Readonly<Record<string, unknown>> {
 	if (typeof value !== "object" || value === null || Array.isArray(value))
 		invalid(`${where} must be a plain object`);
 	const prototype = Object.getPrototypeOf(value);
@@ -579,7 +602,8 @@ function captureOwnData(value: unknown, where: string): Readonly<Record<string, 
 	for (const key of Reflect.ownKeys(value)) {
 		if (typeof key !== "string") invalid(`${where} must have only string keys`);
 		if (RESERVED_KEYS.has(key)) invalid(`${where}.${key} is a reserved key`);
-		const field = Object.getOwnPropertyDescriptor(value, key);
+		const field =
+			known?.has(key) === true ? known.get(key) : Object.getOwnPropertyDescriptor(value, key);
 		if (field === undefined) continue;
 		if (!("value" in field)) invalid(`${where}.${key} must be a data property`);
 		if (field.enumerable !== true) invalid(`${where}.${key} must be enumerable`);
@@ -1079,29 +1103,44 @@ export type CapturedStorage =
  * refused without being invoked (ownData), and that one read decides the path for the whole factory.
  * With `delegated`, the options object and `storage` are each captured under the one capture rule
  * (captureOwnData) before anything else is read: an accessor anywhere on them is refused unread,
- * and the kit is built from the copies only (a Proxy that hides `delegated` on the second read
- * changes nothing: the copy holds the first read's value). Without `delegated`, `storage` and
+ * and the kit is built from the copies only. The options' capture reuses the first read for
+ * `delegated` (no top-level descriptor is read twice), and a throw while reading the options or
+ * `storage` is `INVALID_OPTIONS`. Without `delegated`, `storage` and
  * `dialect` are read as `@rolebook/better-auth` 1.1.0 read them, with one ordinary property read
  * each (a getter runs once, and its value is used); a getter that adds `delegated` then is never
  * seen, and the kit is built without delegated operations.
  */
 export function captureStorage(options: unknown): CapturedStorage {
 	if (typeof options !== "object" || options === null) invalid("options are required");
-	const delegated = ownData(options, "delegated", "options");
+	// The one read of `delegated`'s descriptor: it decides the path and, with `delegated`, is the
+	// descriptor the capture of the options uses for that key (never read a second time).
+	const first = readingOptions(() => {
+		const descriptor = Object.getOwnPropertyDescriptor(options, "delegated");
+		if (descriptor === undefined && "delegated" in options)
+			invalid("options.delegated must be an own data property");
+		return descriptor;
+	});
+	if (first !== undefined && !("value" in first))
+		invalid("options.delegated must be a data property");
+	const delegated: unknown = first?.value;
 	if (delegated !== undefined) {
-		const own = captureOwnData(options, "options");
-		const given = field(own, "storage");
-		if (given === undefined) invalid("storage is required");
-		const storage = captureOwnData(given, "storage");
-		const copy: Record<string, unknown> = Object.create(null);
-		for (const key of Object.keys(own)) copy[key] = own[key];
-		copy.storage = storage;
-		copy.delegated = delegated;
-		return Object.freeze({
-			delegated: true,
-			storage,
-			dialect: field(storage, "dialect"),
-			options: Object.freeze(copy),
+		// One `Reflect.ownKeys` and one descriptor per key of the options and of `storage`; a throw
+		// while reading them (a Proxy trap) is INVALID_OPTIONS, never the trap's own error.
+		return readingOptions(() => {
+			const own = captureOwnData(options, "options", new Map([["delegated", first]]));
+			const given = field(own, "storage");
+			if (given === undefined) invalid("storage is required");
+			const storage = captureOwnData(given, "storage");
+			const copy: Record<string, unknown> = Object.create(null);
+			for (const key of Object.keys(own)) copy[key] = own[key];
+			copy.storage = storage;
+			copy.delegated = delegated;
+			return Object.freeze({
+				delegated: true as const,
+				storage,
+				dialect: field(storage, "dialect"),
+				options: Object.freeze(copy),
+			});
 		});
 	}
 	const storage: unknown = (options as { readonly storage?: unknown }).storage;
