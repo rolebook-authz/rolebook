@@ -2543,6 +2543,22 @@ describe("delegated construction refusals (no database)", () => {
 				},
 			}),
 		).toEqual({ code: "INVALID_OPTIONS", cause: "trap" });
+		// A thrown value that cannot be formatted (no prototype, so no `toString`) is still
+		// INVALID_OPTIONS, and stays the cause.
+		const unformattable: unknown = Object.create(null);
+		const unformattableError = await createBetterAuthSharing(
+			new Proxy(given(), {
+				ownKeys: () => {
+					throw unformattable;
+				},
+			}) as never,
+		).then(
+			() => undefined,
+			(caught: unknown) => caught,
+		);
+		expect(unformattableError).toBeInstanceOf(RolebookConfigurationError);
+		expect((unformattableError as RolebookConfigurationError).code).toBe("INVALID_OPTIONS");
+		expect((unformattableError as { cause?: unknown }).cause).toBe(unformattable);
 		// The same for a trap of `storage`, captured under the same rule.
 		const options = given();
 		options.storage = new Proxy(options.storage as object, { ownKeys: trap });

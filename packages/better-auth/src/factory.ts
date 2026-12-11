@@ -557,6 +557,15 @@ function ownData(target: object, key: string, where: string): unknown {
 	return descriptor.value;
 }
 
+/** A thrown value as text, for a message; a value that cannot be formatted is named as such. */
+function thrownText(thrown: unknown): string {
+	try {
+		return thrown instanceof Error ? String(thrown.message) : String(thrown);
+	} catch {
+		return "a value that could not be formatted";
+	}
+}
+
 /**
  * Run `read` over caller-supplied options: a configuration error passes through, and any other throw
  * (a Proxy trap, a revoked Proxy) is `INVALID_OPTIONS` with the error as its cause.
@@ -568,7 +577,7 @@ function readingOptions<T>(read: () => T): T {
 		if (cause instanceof RolebookConfigurationError) throw cause;
 		const error = new RolebookConfigurationError(
 			"INVALID_OPTIONS",
-			`options could not be read: ${cause instanceof Error ? cause.message : String(cause)}`,
+			`options could not be read: ${thrownText(cause)}`,
 		);
 		(error as { cause?: unknown }).cause = cause;
 		throw error;
