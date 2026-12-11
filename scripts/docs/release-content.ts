@@ -162,7 +162,7 @@ export async function liveProblems(
 	for (const { name, latestPublished } of packages) {
 		if (!latestPublished) continue;
 		tasks.push(
-			check(`https://registry.npmjs.org/${name.replace("/", "%2f")}/latest`, (body) => {
+			check(`https://registry.npmjs.org/${encodeURIComponent(name)}/latest`, (body) => {
 				const record = JSON.parse(body);
 				return record.name === name && record.version === latestPublished
 					? []

@@ -41,6 +41,7 @@ test("live verification exercises every public source and reports independent fa
 	const read = async (url: string) => {
 		if (url.endsWith("plugin.json")) return JSON.stringify(manifest.bundle);
 		if (url.endsWith("/latest")) {
+			expect(new URL(url).pathname.split("/")).toHaveLength(3);
 			const pkg = inventory.packages.find(({ name }) =>
 				decodeURIComponent(url).endsWith(`/${name}/latest`),
 			);
