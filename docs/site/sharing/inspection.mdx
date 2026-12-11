@@ -180,7 +180,7 @@ A success is `{ ok: true, code: "EXPLAINED", explanation }`, deeply frozen. `exp
 `decision.code` is `ALLOWED`, `EXPLICIT_DENY`, or `NOT_GRANTED`. Each `trace` entry is
 `{ outcome, effect, role, permission, via?, details }`, and `details` is Core's `DecisionTraceDetails`
 unchanged: the rule ID, the rule's reason code, and the structured condition record with its logical
-operators, partial trees, skipped children, and truncation flags exactly as Core returned them. See
+operators, partial trees, skipped children, and truncation flags exactly as Core returned them. The React explainer counts conditions skipped after the result was known. A separate message marks details omitted by the trace limit, which supplies no count. See
 [decisions](/docs/authorization-decisions) for how to read a Core trace. Rule IDs are local to `policyDigest`, not
 durable grant IDs.
 
@@ -326,9 +326,10 @@ inspector come from the server's `getContext`, never from the body, and any othe
 | `RATE_LIMITED` | 429 | `{ "error": { "code": "RATE_LIMITED", "message": "Rate limited" } }` |
 | `INSPECTION_UNAVAILABLE`, or anything thrown | 503 | `{ "error": { "code": "INSPECTION_UNAVAILABLE", "message": "Inspection unavailable" } }` |
 
-- A disabled server, a private denial, and an unavailable target are one identical 404: status, body,
-  and headers. A disabled server answers it without reading the body and without calling the limiter,
-  the audit sink, or `explain`.
+- A disabled server, a private denial, and an unavailable target share the same 404 status, body,
+  and headers. The CLI and React explainer give the same possible causes for each: inspection may
+  be disabled, the resource or subject may be unavailable, or the caller may lack permission.
+  A disabled server answers without reading the body or calling the limiter, audit sink, or `explain`.
 - The body may be at most 8 KiB; a longer one is the ordinary 413 `PAYLOAD_TOO_LARGE`, decided while
   reading and before parsing.
 - Every response of the operation carries `Cache-Control: no-store`. No body, query, or exception text is

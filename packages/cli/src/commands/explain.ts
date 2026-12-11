@@ -25,7 +25,7 @@ Exit status: 0 explained, 1 not explained (refused, not found, rate limited), 2 
 const FAILURE_TEXT: Record<string, string> = {
 	INVALID_REQUEST: "The server refused the request as invalid",
 	NOT_FOUND_OR_DENIED:
-		"Not found, inspection is off, or the configured identity may not inspect this item",
+		"Inspection may be disabled, the resource or subject may be unavailable, or you may lack permission to inspect the resource.",
 	RATE_LIMITED: "The server's inspection rate limit was reached; try again later",
 	INSPECTION_UNAVAILABLE: "Inspection is unavailable on the server right now",
 };

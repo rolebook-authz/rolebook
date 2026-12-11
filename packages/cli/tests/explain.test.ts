@@ -81,14 +81,30 @@ describe("explain", () => {
 		expect(field.stdout + field.stderr).toMatch(/field title|INVALID_REQUEST/);
 	});
 
-	test("a refused inspection exits 1 with the reason", async () => {
+	test("disabled inspection and an unavailable subject give the same possible causes", async () => {
 		const disabled = testServer({ inspection: false });
 		const result = await run(["explain", "--resource", "project:project_1", "--action", "read"], {
 			env: env(),
 			fetch: disabled.fetch,
 		});
 		expect(result.code).toBe(1);
-		expect(result.stdout).toContain("NOT_FOUND_OR_DENIED: Not found, inspection is off");
+		expect(result.stdout).toContain(
+			"NOT_FOUND_OR_DENIED: Inspection may be disabled, the resource or subject may be unavailable, or you may lack permission to inspect the resource.",
+		);
+		const missing = await run(
+			[
+				"explain",
+				"--resource",
+				"project:project_1",
+				"--action",
+				"read",
+				"--subject",
+				"user:missing",
+			],
+			{ env: env(), fetch: testServer().fetch },
+		);
+		expect(missing.code).toBe(1);
+		expect(missing.stdout).toBe(result.stdout);
 	});
 
 	test("an unauthenticated identity is reported, not explained", async () => {

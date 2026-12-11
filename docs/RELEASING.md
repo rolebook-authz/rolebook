@@ -75,7 +75,12 @@ Execute a reviewed release plan as follows:
    tarball SHA-256, and every packed manifest before publishing each `.tgz` in `artifacts`
    dependency order with `--access public --provenance --ignore-scripts`.
 4. Confirm `npm view <name> version` and `dist.integrity` match `release-plan.json` (the workflow
-   verifies both after upload).
+   verifies both after upload). If a version is still missing or its `latest` tag has not updated,
+   the verifier repeats registry reads for pending packages only. It makes up to 11 checks with
+   increasing delays capped at one minute (7 minutes 15 seconds of scheduled waiting across the
+   release). A visible version with a different integrity hash fails immediately. After a visibility
+   timeout, rerun the failed job to verify the original artifacts. The job skips versions already
+   published with matching integrity.
 5. Tag the reviewed commit only after those versions match. Tags are not created by
    `release:prepare` or `npm-publish.yml`.
 

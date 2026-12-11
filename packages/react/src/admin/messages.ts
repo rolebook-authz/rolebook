@@ -105,12 +105,12 @@ export const DEFAULT_ADMIN_MESSAGES = Object.freeze({
 	"explain.condition.truncated": "The condition trace was shortened.",
 	"explain.node.leaf": "{path}: {fact} {operator} → {result} ({reasonCode})",
 	"explain.node.logical": "{path}: {operator} → {result}",
-	"explain.node.skipped": "{count} more children not shown.",
+	"explain.node.skipped": "Conditions skipped after the result was known: {count}.",
 	"explain.traceTruncated": "More rules were evaluated than are shown.",
 	"explain.conditionTraceTruncated": "Some condition traces were shortened.",
 	"explain.failure.INVALID_REQUEST": "The explanation request is not valid.",
 	"explain.failure.NOT_FOUND_OR_DENIED":
-		"No explanation: the resource was not found, or you may not inspect it.",
+		"Inspection may be disabled, the resource or subject may be unavailable, or you may lack permission to inspect the resource.",
 	"explain.failure.RATE_LIMITED": "Too many explanations were requested. Try again later.",
 	"explain.failure.INSPECTION_UNAVAILABLE": "Explanations are unavailable right now.",
 

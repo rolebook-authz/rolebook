@@ -407,14 +407,14 @@ describe("npm-publish verifier and runner", () => {
 		).toThrow(/ambiguous registry lookup/);
 	});
 
-	test("runs dry-run, real publish with resume, and fails closed on runner/publish/verify errors", () => {
+	test("runs dry-run, real publish with resume, and fails closed on runner/publish/verify errors", async () => {
 		const { dir, integrities } = makeFixtureRelease([
 			{ name: "@rolebook/core", version: "1.0.0" },
 			{ name: "@rolebook/sharing", version: "1.0.0" },
 		]);
 		try {
 			// Default runner error path (missing binary).
-			expect(() =>
+			await expect(
 				publishRelease({
 					releaseDir: dir,
 					expectedSha: COMMIT,
@@ -422,10 +422,10 @@ describe("npm-publish verifier and runner", () => {
 					env: {},
 					npmCommand: "rolebook-nonexistent-npm-binary",
 				}),
-			).toThrow(/failed to run/);
+			).rejects.toThrow(/failed to run/);
 
 			// Default runner normal path (real process invocation via `node -e`).
-			expect(() =>
+			await expect(
 				publishRelease({
 					releaseDir: dir,
 					expectedSha: COMMIT,
@@ -433,11 +433,11 @@ describe("npm-publish verifier and runner", () => {
 					env: {},
 					npmCommand: "false",
 				}),
-			).toThrow(/could not read npm version/);
+			).rejects.toThrow(/could not read npm version/);
 
 			// Dry-run path (uses --dry-run, no --provenance, no post-publish view).
 			const dryCalls: string[][] = [];
-			const dryOutcome = publishRelease({
+			const dryOutcome = await publishRelease({
 				releaseDir: dir,
 				expectedSha: COMMIT,
 				dryRun: true,
@@ -460,7 +460,7 @@ describe("npm-publish verifier and runner", () => {
 			expect(dryCalls[0]).not.toContain("--provenance");
 
 			// Publish failure stops immediately.
-			expect(() =>
+			await expect(
 				publishRelease({
 					releaseDir: dir,
 					expectedSha: COMMIT,
@@ -474,7 +474,7 @@ describe("npm-publish verifier and runner", () => {
 					},
 					log: () => {},
 				}),
-			).toThrow(/npm-publish failed/);
+			).rejects.toThrow(/npm-publish failed/);
 
 			// Real publish with resume + post-publish verification.
 			const publishedSet = new Set<string>(["@rolebook/core@1.0.0"]);
@@ -498,7 +498,7 @@ describe("npm-publish verifier and runner", () => {
 				}
 				throw new Error(`unexpected command: ${args.join(" ")}`);
 			};
-			const outcome = publishRelease({
+			const outcome = await publishRelease({
 				releaseDir: dir,
 				expectedSha: COMMIT,
 				dryRun: false,
@@ -516,9 +516,71 @@ describe("npm-publish verifier and runner", () => {
 			expect(publishCalls[0]).toContain("--provenance");
 			expect(publishCalls[0]).toContain("--ignore-scripts");
 
+			// Only the pending package is re-checked while its version and latest tag propagate.
+			publishedSet.delete("@rolebook/sharing@1.0.0");
+			publishCalls.length = 0;
+			let versionChecks = 0;
+			let tagChecks = 0;
+			let coreChecks = 0;
+			const waits: number[] = [];
+			const recovered = await publishRelease({
+				releaseDir: dir,
+				expectedSha: COMMIT,
+				dryRun: false,
+				env: {},
+				nodeVersion: "24.0.0",
+				wait: async (ms) => {
+					waits.push(ms);
+				},
+				log: () => {},
+				runCommand: (cmd, args) => {
+					if (args.includes("--prefer-online")) {
+						if (args[1]?.startsWith("@rolebook/core")) coreChecks++;
+						if (args[1] === "@rolebook/sharing@1.0.0" && ++versionChecks === 1)
+							return { status: 1, stdout: "", stderr: "E404" };
+						if (args[1] === "@rolebook/sharing") {
+							tagChecks++;
+							if (tagChecks === 1) return { status: 1, stdout: "", stderr: "E404" };
+							if (tagChecks === 2) return { status: 0, stdout: "", stderr: "" };
+							if (tagChecks === 3) return { status: 0, stdout: '"0.9.0"', stderr: "" };
+						}
+					}
+					return runner(cmd, args);
+				},
+			});
+			expect(recovered).toEqual(outcome);
+			expect(publishCalls).toHaveLength(1);
+			expect(waits).toEqual([5000, 10000, 20000, 40000]);
+			expect(coreChecks).toBe(2);
+
+			for (const [field, stdout, error] of [
+				["dist.integrity", "", /timed out.*is not visible yet/],
+				["dist-tags.latest", "{}", /invalid dist-tags.latest/],
+			] as const) {
+				let slept = 0;
+				await expect(
+					publishRelease({
+						releaseDir: dir,
+						expectedSha: COMMIT,
+						dryRun: false,
+						env: {},
+						nodeVersion: "24.0.0",
+						log: () => {},
+						wait: async () => {
+							slept++;
+						},
+						runCommand: (cmd, args) =>
+							args.includes("--prefer-online") && args[2] === field
+								? { status: 0, stdout, stderr: "" }
+								: runner(cmd, args),
+					}),
+				).rejects.toThrow(error);
+				expect(slept).toBe(field === "dist.integrity" ? 10 : 0);
+			}
+
 			// Post-publish integrity mismatch fails verification.
 			let publishCount = 0;
-			expect(() =>
+			await expect(
 				publishRelease({
 					releaseDir: dir,
 					expectedSha: COMMIT,
@@ -536,10 +598,10 @@ describe("npm-publish verifier and runner", () => {
 					},
 					log: () => {},
 				}),
-			).toThrow(/integrity mismatch after upload/);
+			).rejects.toThrow(/integrity mismatch after upload/);
 
 			// Post-publish dist-tags.latest lookup failure fails verification.
-			expect(() =>
+			await expect(
 				publishRelease({
 					releaseDir: dir,
 					expectedSha: COMMIT,
@@ -559,10 +621,12 @@ describe("npm-publish verifier and runner", () => {
 					},
 					log: () => {},
 				}),
-			).toThrow(/could not read dist-tags\.latest/);
+			).rejects.toThrow(/could not read dist-tags\.latest/);
 
-			// Post-publish dist-tags.latest wrong version fails verification.
-			expect(() =>
+			// A persistently stale latest tag exhausts the shared retry budget.
+			const delays: number[] = [];
+			const pendingLogs: string[] = [];
+			await expect(
 				publishRelease({
 					releaseDir: dir,
 					expectedSha: COMMIT,
@@ -580,12 +644,17 @@ describe("npm-publish verifier and runner", () => {
 						}
 						return { status: 0, stdout: '"0.0.0-bootstrap.0"\n', stderr: "" };
 					},
-					log: () => {},
+					wait: async (ms) => {
+						delays.push(ms);
+					},
+					log: (line) => pendingLogs.push(line),
 				}),
-			).toThrow(/latest tag is/);
+			).rejects.toThrow(/verification timed out/);
+			expect(delays).toHaveLength(10);
+			expect(pendingLogs.join("\n")).toContain("latest tag is 0.0.0-bootstrap.0");
 
 			// Pre-existing mismatched integrity refuses to resume.
-			expect(() =>
+			await expect(
 				publishRelease({
 					releaseDir: dir,
 					expectedSha: COMMIT,
@@ -598,7 +667,7 @@ describe("npm-publish verifier and runner", () => {
 					},
 					log: () => {},
 				}),
-			).toThrow(/different dist\.integrity/);
+			).rejects.toThrow(/different dist\.integrity/);
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}

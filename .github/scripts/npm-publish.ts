@@ -2,6 +2,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 export const EXPECTED_REPOSITORY = "rolebook-authz/rolebook";
 export const EXPECTED_REPOSITORY_URL = `https://github.com/${EXPECTED_REPOSITORY}`;
@@ -74,6 +75,7 @@ export interface PublishOptions {
 	readonly npmCommand?: string;
 	readonly runCommand?: CommandRunner;
 	readonly log?: (line: string) => void;
+	readonly wait?: (ms: number) => Promise<void>;
 }
 
 export interface PublishOutcome {
@@ -293,6 +295,11 @@ export function verifyReleaseArtifacts(
 	return verified;
 }
 
+function registryNotFound(result: CommandResult): boolean {
+	const output = `${result.stdout}\n${result.stderr}`;
+	return output.includes("E404") || /404 Not Found/i.test(output);
+}
+
 export function classifyRegistryIntegrityLookup(
 	result: CommandResult,
 	spec: string,
@@ -317,8 +324,7 @@ export function classifyRegistryIntegrityLookup(
 		}
 		return { kind: "present", integrity: parsed };
 	}
-	const combined = `${result.stdout}\n${result.stderr}`;
-	if (combined.includes("E404") || /404 Not Found/i.test(combined)) {
+	if (registryNotFound(result)) {
 		return { kind: "absent" };
 	}
 	throw new Error(
@@ -326,7 +332,41 @@ export function classifyRegistryIntegrityLookup(
 	);
 }
 
-export function publishRelease(options: PublishOptions): PublishOutcome {
+// Shared across the whole release; a slow registry must not multiply the wait by the package count.
+const verificationDelaysMs = [
+	0, 5_000, 10_000, 20_000, 40_000, 60_000, 60_000, 60_000, 60_000, 60_000, 60_000,
+];
+
+function pendingRegistryCheck(
+	artifact: VerifiedArtifact,
+	view: (spec: string, field: string) => CommandResult,
+): string | undefined {
+	const spec = `${artifact.name}@${artifact.version}`;
+	const lookup = classifyRegistryIntegrityLookup(view(spec, "dist.integrity"), spec);
+	if (lookup.kind === "absent") return `${spec} is not visible yet`;
+	if (lookup.integrity !== artifact.integrity) {
+		throw new Error(
+			`npm-publish verification failed: ${spec} integrity mismatch after upload (registry=${lookup.integrity}, expected=${artifact.integrity})`,
+		);
+	}
+	const result = view(artifact.name, "dist-tags.latest");
+	if (result.status !== 0 && !registryNotFound(result)) {
+		throw new Error(
+			`npm-publish verification failed: could not read dist-tags.latest for ${artifact.name}: ${result.stderr.trim() || result.stdout.trim()}`,
+		);
+	}
+	if (result.status !== 0 || !result.stdout.trim())
+		return `${artifact.name} latest tag is not visible yet`;
+	const latest: unknown = JSON.parse(result.stdout);
+	if (typeof latest !== "string")
+		throw new Error(
+			`npm-publish verification failed: invalid dist-tags.latest for ${artifact.name}`,
+		);
+	if (latest !== artifact.version)
+		return `${artifact.name} latest tag is ${latest}, expected ${artifact.version}`;
+}
+
+export async function publishRelease(options: PublishOptions): Promise<PublishOutcome> {
 	const env = options.env ?? process.env;
 	const npmCommand = options.npmCommand ?? "npm";
 	const run = options.runCommand ?? defaultRunCommand;
@@ -391,36 +431,30 @@ export function publishRelease(options: PublishOptions): PublishOutcome {
 	}
 
 	if (!options.dryRun) {
-		for (const artifact of artifacts) {
-			const spec = `${artifact.name}@${artifact.version}`;
-			const verifyIntegrity = classifyRegistryIntegrityLookup(
-				run(
-					npmCommand,
-					["view", spec, "dist.integrity", "--json", "--registry", NPM_REGISTRY_URL],
-					env,
-				),
-				spec,
-			);
-			if (verifyIntegrity.kind !== "present" || verifyIntegrity.integrity !== artifact.integrity) {
-				throw new Error(`npm-publish verification failed: ${spec} integrity mismatch after upload`);
-			}
-			const tagResult = run(
+		const pending = new Set(artifacts);
+		const wait = options.wait ?? delay;
+		const view = (spec: string, field: string) =>
+			run(
 				npmCommand,
-				["view", artifact.name, "dist-tags.latest", "--json", "--registry", NPM_REGISTRY_URL],
+				["view", spec, field, "--json", "--prefer-online", "--registry", NPM_REGISTRY_URL],
 				env,
 			);
-			if (tagResult.status !== 0) {
-				throw new Error(
-					`npm-publish verification failed: could not read dist-tags.latest for ${artifact.name}`,
-				);
+		let reasons: string[] = [];
+		for (const ms of verificationDelaysMs) {
+			if (ms > 0) await wait(ms);
+			reasons = [];
+			for (const artifact of pending) {
+				const reason = pendingRegistryCheck(artifact, view);
+				if (reason === undefined) pending.delete(artifact);
+				else reasons.push(reason);
 			}
-			const latest = JSON.parse(tagResult.stdout.trim()) as unknown;
-			if (latest !== artifact.version) {
-				throw new Error(
-					`npm-publish verification failed: ${artifact.name} latest tag is ${String(latest)}, expected ${artifact.version}`,
-				);
-			}
+			if (pending.size === 0) break;
+			log(`Pending registry verification: ${reasons.join("; ")}`);
 		}
+		if (pending.size > 0)
+			throw new Error(
+				`npm-publish verification timed out after ${verificationDelaysMs.length} checks: ${reasons.join("; ")}`,
+			);
 		log(`Verified dist.integrity and dist-tags.latest for all ${artifacts.length} packages.`);
 	}
 
