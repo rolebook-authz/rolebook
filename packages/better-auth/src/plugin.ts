@@ -547,6 +547,8 @@ function checkOrmModels(
 /** How each member-removal handler problem reads in the startup refusal. */
 const MEMBER_REMOVAL_PROBLEM = {
 	missing: "the organization plugin has no handler at that path",
+	unsupported:
+		"the organization plugin's handler at that path does not accept POST: this Better Auth version's organization plugin is not supported for memberRemoval: \"revoke\"",
 	replaced: "a later plugin replaced it",
 	ambiguous:
 		"another endpoint declares the same path and could serve POST or has the same operation id",

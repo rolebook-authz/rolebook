@@ -479,7 +479,7 @@ export function memberRemovalOrganizationProblem(
 /** Why a member-removal path's handler is not the organization plugin's own. */
 export interface MemberRemovalHandlerProblem {
 	readonly path: string;
-	readonly reason: "missing" | "replaced" | "ambiguous";
+	readonly reason: "missing" | "unsupported" | "replaced" | "ambiguous";
 }
 
 /**
@@ -550,6 +550,10 @@ export interface MemberRemovalEndpoints {
  *
  * - `missing`: no organization plugin in `plugins` has a callable endpoint whose `path` is exactly
  *   that path (renamed or removed upstream);
+ * - `unsupported`: it has, but none that the router could route a POST to (see `mayServePost`): a
+ *   release that moved the removal POST elsewhere and left, say, a `GET` at the path, whose removals
+ *   the hook would never see. Of the organization plugin's endpoints at the path, only those that may
+ *   serve POST are the genuine handler's candidates below;
  * - `replaced`: the organization plugin has one, under some key, but the merged map holds another
  *   value under that key (a later plugin replaced it, or the key is `ok` or `error`);
  * - `ambiguous`: another surviving value in the merged map declares a path Better Auth's router could
@@ -599,9 +603,16 @@ export function memberRemovalEndpoints(
 			problems.push({ path, reason: "missing" });
 			continue;
 		}
+		// The removal is a POST: an organization endpoint at the path that cannot receive one is not
+		// the handler the cleanup follows.
+		const posts = own.filter(([, endpoint]) => mayServePost(endpoint));
+		if (posts.length === 0) {
+			problems.push({ path, reason: "unsupported" });
+			continue;
+		}
 		// The organization handlers Better Auth keeps: the value under their key is the very function.
 		const kept = new Set(
-			own.filter(([key, endpoint]) => effective.get(key) === endpoint).map(([, fn]) => fn),
+			posts.filter(([key, endpoint]) => effective.get(key) === endpoint).map(([, fn]) => fn),
 		);
 		if (kept.size === 0) {
 			problems.push({ path, reason: "replaced" });

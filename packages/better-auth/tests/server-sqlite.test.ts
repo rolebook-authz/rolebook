@@ -314,6 +314,57 @@ describe("construction and init refusals", () => {
 		expect(renamed.message).not.toContain("/organization/remove-member");
 	});
 
+	test("an organization plugin whose endpoint at a removal path cannot receive POST (the POST moved elsewhere) refuses startup", async () => {
+		const { own, kit } = await ownKit();
+		// A simulated future release: the leave POST moved to /organization/leave-organization, and a
+		// GET left at /organization/leave, still on the organization plugin.
+		const moved = (method: unknown) => {
+			const { plugin, endpoints, keyOf } = organizationEndpoints();
+			const key = keyOf(LEAVE);
+			endpoints[key] = createAuthEndpoint(LEAVE, { method } as never, async () => ({ ok: true }));
+			endpoints[`${key}Moved`] = createAuthEndpoint(
+				"/organization/leave-organization",
+				{ method: "POST" },
+				async () => ({ ok: true }),
+			);
+			return { ...plugin, endpoints } as unknown as ReturnType<typeof organization>;
+		};
+		for (const method of ["GET", ["GET", "DELETE"]]) {
+			const plugins = [moved(method)];
+			expect({ method, problems: memberRemovalHandlerProblems(plugins) }).toEqual({
+				method,
+				problems: [{ path: LEAVE, reason: "unsupported" }],
+			});
+			const error = (await rejection(
+				createAuth(kit, own, { plugins: [...plugins, rolebook(kit)] }).$context,
+			)) as RolebookConfigurationError;
+			expect({ method, code: error.code }).toEqual({ method, code: "BETTER_AUTH_INCOMPATIBLE" });
+			expect(error.message).toContain(
+				`${LEAVE} (the organization plugin's handler at that path does not accept POST: this Better Auth version's organization plugin is not supported for memberRemoval: "revoke")`,
+			);
+			expect(error.message).not.toContain(REMOVE_MEMBER);
+			// With memberRemoval: "retain" nothing is checked.
+			const retained = await createAuth(kit, own, {
+				plugins: [...plugins, rolebook(kit, { memberRemoval: "retain" })],
+			}).$context;
+			expect(pluginIds(retained)).toContain("rolebook");
+		}
+		// The organization plugin serving both a GET and the POST at the path: the POST is the genuine
+		// handler, the GET its own endpoint under its own operation id.
+		const { plugin, endpoints, keyOf } = organizationEndpoints();
+		endpoints.leaveOrganizationStatus = createAuthEndpoint(LEAVE, { method: "GET" }, async () => ({
+			ok: true,
+		}));
+		const both = [{ ...plugin, endpoints } as unknown as ReturnType<typeof organization>];
+		expect(memberRemovalEndpoints(both)).toEqual({
+			problems: [],
+			operations: new Map([
+				[REMOVE_MEMBER, new Set([keyOf(REMOVE_MEMBER)])],
+				[LEAVE, new Set([keyOf(LEAVE)])],
+			]),
+		});
+	});
+
 	test("a later plugin that replaces an organization endpoint's key with another path refuses startup", async () => {
 		const { own, kit } = await ownKit();
 		const { keyOf } = organizationEndpoints();
