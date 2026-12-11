@@ -7,6 +7,8 @@
  * 2. install exactly that version into a fresh private directory outside the checkout, then check
  *    the installed `better-auth` directory byte for byte against the registry tarball whose SHA-512
  *    matches the published integrity;
+ *    Then link the workspace's own copy of each optional peer the suites load through Better Auth
+ *    (`drizzle-orm`) into that install, so one instance of it is loaded;
  * 3. point each package's `node_modules/better-auth` link at that install (with a marker file in
  *    the workspace `node_modules` while they are moved), run every required package script, and
  *    restore and re-verify the links on success, failure and interruption;
@@ -48,6 +50,14 @@ export const DEFAULT_PACKAGES: readonly string[] = [
 export const DEFAULT_SCRIPTS: readonly string[] = ["typecheck", "typecheck:tests", "test"];
 /** Workspaces whose every `bun test` cell must load Better Auth at runtime. */
 export const DEFAULT_MUST_LOAD_AT_RUNTIME: readonly string[] = ["packages/better-auth"];
+/**
+ * Optional peers of Better Auth that the checked suites load through it. Its Drizzle adapter
+ * imports `drizzle-orm` when it loads, and `packages/better-auth` tests import that adapter. A
+ * `bun install` of Better Auth alone leaves optional peers out, and modules loaded from the
+ * isolated install resolve their imports there, so each of these is linked into the isolated
+ * install from the workspace: the very copy the workspaces resolve, one instance at runtime.
+ */
+export const DEFAULT_SHARED_PEERS: readonly string[] = ["drizzle-orm"];
 export const PROBE_PATH = join(import.meta.dir, "better-auth-compat-probe.ts");
 export const REPORT_DIR_ENV = "ROLEBOOK_BETTER_AUTH_COMPAT_REPORT_DIR";
 /** Present in the workspace `node_modules` while a run has the links moved. */
@@ -855,6 +865,71 @@ export function workspaceLinks(root: string, packages: readonly string[], pinned
 	});
 }
 
+export type SharedPeer = {
+	readonly peer: string;
+	readonly target: string;
+	readonly version: string;
+};
+
+/**
+ * The workspace's installed copy of `peer` that the run's workspaces resolve, looked up the way the
+ * module resolver does: the nearest `node_modules/<peer>` from each workspace up to the checkout
+ * root. Refused unless exactly one real copy is found, inside the workspace's own `node_modules`,
+ * with a `package.json` named `peer`.
+ */
+export function workspacePeer(root: string, packages: readonly string[], peer: string): SharedPeer {
+	const found = new Set<string>();
+	for (const pkg of packages) {
+		for (let directory = join(root, pkg); ; directory = dirname(directory)) {
+			const candidate = join(directory, "node_modules", peer);
+			if (existsSync(candidate)) {
+				found.add(realpathSync(candidate));
+				break;
+			}
+			if (directory === root || dirname(directory) === directory) break;
+		}
+	}
+	if (found.size === 0)
+		fail(
+			`no workspace in this run resolves ${peer}, which its suites load through Better Auth; run bun ci`,
+		);
+	if (found.size > 1)
+		fail(
+			`the workspaces resolve different copies of ${peer} (${[...found].join(", ")}); the run shares exactly one with Better Auth`,
+		);
+	const [target = ""] = found;
+	const store = `${realpathSync(join(root, "node_modules"))}${sep}`;
+	if (!target.startsWith(store))
+		fail(`${peer} resolves to ${target}, outside the workspace install ${store}`);
+	if (manifestName(target) !== peer) fail(`${target} is not the ${peer} package`);
+	const version = versionAt(target);
+	if (version === undefined) fail(`${target} has no version`);
+	return { peer, target, version };
+}
+
+/**
+ * Links each shared peer into the isolated install's top-level `node_modules`, where every module
+ * of the install resolves it, whatever layout Bun chose. An entry already there is refused, not
+ * replaced: the run never loads a second copy beside the workspace's.
+ */
+export function linkSharedPeers(installDir: string, peers: readonly SharedPeer[]): void {
+	for (const { peer, target } of peers) {
+		const path = join(installDir, "node_modules", peer);
+		let present = true;
+		try {
+			lstatSync(path);
+		} catch {
+			present = false;
+		}
+		if (present)
+			fail(
+				`the isolated install already holds ${peer} at ${path}; the run shares the workspace's copy and will not load a second one`,
+			);
+		mkdirSync(dirname(path), { recursive: true });
+		symlinkSync(target, path);
+	}
+}
+
 function pointLink(path: string, target: string): void {
 	rmSync(path, { force: true });
 	symlinkSync(target, path);
@@ -1017,6 +1092,8 @@ export type CompatOptions = {
 	readonly scripts?: readonly string[] | undefined;
 	/** Workspaces whose every `bun test` cell must load Better Auth at runtime. */
 	readonly mustLoadAtRuntime?: readonly string[] | undefined;
+	/** Optional peers of Better Auth linked from the workspace into the isolated install. */
+	readonly sharedPeers?: readonly string[] | undefined;
 	/** A base directory outside the checkout; each run creates its own private directory in it. */
 	readonly workDir?: string | undefined;
 	readonly keep?: boolean | undefined;
@@ -1118,6 +1195,9 @@ export async function runCompat(options: CompatOptions): Promise<CompatResult> {
 		});
 		return { pkg, steps };
 	});
+	const sharedPeers = (options.sharedPeers ?? DEFAULT_SHARED_PEERS).map((peer) =>
+		workspacePeer(root, packages, peer),
+	);
 	const base = safeWorkBase(options.workDir ?? tmpdir(), root);
 	const committed = [
 		join(root, "bun.lock"),
@@ -1163,6 +1243,10 @@ export async function runCompat(options: CompatOptions): Promise<CompatResult> {
 			);
 		await verifyInstalledTarball(installedRoot, resolution, runDir, options.fetchImpl, signal);
 		log(`Installed better-auth@${resolution.version} at ${installedRoot}, matching its tarball`);
+		// After the tarball check, which walks only the better-auth directory.
+		linkSharedPeers(installDir, sharedPeers);
+		for (const { peer, version, target } of sharedPeers)
+			log(`Shared the workspace's ${peer}@${version} (${target}) with the isolated install`);
 		signal?.throwIfAborted();
 		swapped = true;
 		for (const link of links) pointLink(link.path, installedRoot);

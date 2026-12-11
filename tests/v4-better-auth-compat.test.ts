@@ -32,6 +32,7 @@ import {
 	type Lane,
 	linkMismatches,
 	linkProblem,
+	linkSharedPeers,
 	lockedIntegrity,
 	lockedVersion,
 	loadMismatches,
@@ -66,6 +67,7 @@ import {
 	versionAt,
 	workspaceContext,
 	workspaceLinks,
+	workspacePeer,
 } from "../.github/scripts/better-auth-compat";
 
 const PINNED = "1.0.0";
@@ -96,6 +98,18 @@ function fakeBetterAuth(directory: string, version: string): string {
 	);
 	if (version === "1.5.0") write(join(directory, "nested", "package.json"), '{"version":"1.5.0"}');
 	write(join(directory, "index.js"), `export const version = ${JSON.stringify(version)};\n`);
+	// Like Better Auth's Drizzle adapter: imports its optional peer drizzle-orm when it loads.
+	write(join(directory, "adapter.js"), 'export { is } from "drizzle-orm";\n');
+	return directory;
+}
+
+/** A fake drizzle-orm: an optional peer of Better Auth, installed in the workspace only. */
+function fakeDrizzle(directory: string, version = "0.45.4"): string {
+	write(
+		join(directory, "package.json"),
+		JSON.stringify({ name: "drizzle-orm", version, type: "module", main: "index.js" }),
+	);
+	write(join(directory, "index.js"), "export function is() { return true; }\n");
 	return directory;
 }
 
@@ -164,6 +178,7 @@ function workspace(appTest = APP_TEST) {
 	write(join(root, "package.json"), JSON.stringify({ name: "fixture", private: true }));
 	write(join(root, "bun.lock"), `{\n  "packages": {\n${lockLine(PINNED)}  }\n}\n`);
 	const store = fakeBetterAuth(join(root, "node_modules", ".store", "better-auth"), PINNED);
+	const drizzle = fakeDrizzle(join(root, "node_modules", ".store", "drizzle-orm"));
 	const scripts = {
 		test: "bun test tests && bun run extra",
 		extra: "bun test extra",
@@ -182,11 +197,12 @@ function workspace(appTest = APP_TEST) {
 		);
 		mkdirSync(join(directory, "node_modules"), { recursive: true });
 		symlinkSync(store, join(directory, "node_modules", "better-auth"));
+		symlinkSync(drizzle, join(directory, "node_modules", "drizzle-orm"));
 		const body = name === "app" ? appTest : PLAIN_TEST;
 		write(join(directory, "tests", "a.test.ts"), body);
 		write(join(directory, "extra", "b.test.ts"), body);
 	}
-	return { root, store, packages: ["packages/app", "packages/lib"] };
+	return { root, store, drizzle, packages: ["packages/app", "packages/lib"] };
 }
 
 const fakeInstaller =
@@ -915,6 +931,50 @@ describe("isolated install", () => {
 			bunInstaller(directory, "1.2.0", failing, { registry: "https://r" }),
 		).rejects.toThrow(/failed \(exit 1\)/);
 	});
+
+	test("the real Drizzle adapter, installed without its optional peers, loads only with the shared drizzle-orm", () => {
+		// The locked Better Auth laid out as an isolated install holds it: better-auth and its
+		// Drizzle adapter copied (so they resolve imports from the install), its dependencies
+		// linked, and no optional peer.
+		const repo = join(import.meta.dir, "..");
+		const installed = realpathSync(join(repo, "packages/better-auth/node_modules/better-auth"));
+		const store = dirname(installed);
+		const install = tempDir("rolebook-ba-real-install-");
+		const modules = join(install, "node_modules");
+		const manifest = JSON.parse(readFileSync(join(installed, "package.json"), "utf8"));
+		const adapter = "@better-auth/drizzle-adapter";
+		expect(Object.keys(manifest.dependencies)).toContain(adapter);
+		expect(manifest.peerDependenciesMeta["drizzle-orm"]).toEqual({ optional: true });
+		for (const dependency of ["better-auth", ...Object.keys(manifest.dependencies)]) {
+			const target = join(modules, dependency);
+			mkdirSync(dirname(target), { recursive: true });
+			const source = realpathSync(join(store, dependency));
+			if (dependency === "better-auth" || dependency === adapter)
+				spawnSync("cp", ["-R", source, target]);
+			else symlinkSync(source, target);
+		}
+		const load = () =>
+			spawnSync(
+				BUN,
+				[
+					"-e",
+					`await import("better-auth/adapters/drizzle"); console.log(Bun.resolveSync("drizzle-orm", ${JSON.stringify(join(modules, adapter))}));`,
+				],
+				{ cwd: install, encoding: "utf8" },
+			);
+		const without = load();
+		expect(without.status).not.toBe(0);
+		expect(without.stderr).toContain("Cannot find package 'drizzle-orm'");
+		const shared = workspacePeer(repo, ["packages/better-auth"], "drizzle-orm");
+		linkSharedPeers(install, [shared]);
+		const withPeer = load();
+		expect(withPeer.stderr).toBe("");
+		expect(withPeer.status).toBe(0);
+		// The adapter resolves the very copy the workspace resolves: one drizzle-orm at runtime.
+		expect(realpathSync(withPeer.stdout.trim())).toBe(
+			realpathSync(Bun.resolveSync("drizzle-orm", join(repo, "packages/better-auth"))),
+		);
+	});
 });
 
 describe("compatibility runs", () => {
@@ -986,6 +1046,106 @@ describe("compatibility runs", () => {
 		const summary = summaryMarkdown(result);
 		expect(summary).toContain("### Better Auth 1.2.0 (lane latest): PASS");
 		expect(summary).toContain("| packages/app | test | 0 | 1 | 0 | ✓ runtime: 1.2.0 |");
+	});
+
+	test("Better Auth's adapter loads the workspace's own copy of its optional peer drizzle-orm", async () => {
+		// The isolated install holds better-auth alone; its adapter imports drizzle-orm when it loads.
+		const { root, store, drizzle } = workspace(
+			[
+				'import { is } from "better-auth/adapter.js";',
+				'import { is as workspaceIs } from "drizzle-orm";',
+				'import { expect, test } from "bun:test";',
+				'test("one drizzle-orm", () => expect(is).toBe(workspaceIs));',
+				"",
+			].join("\n"),
+		);
+		const lines: string[] = [];
+		let shared: string | undefined;
+		const result = await runCompat({
+			...base(root),
+			packages: ["packages/app"],
+			scripts: ["test"],
+			runner: async (argv, options) => {
+				const installed = readlinkSync(join(root, "packages/app/node_modules/better-auth"));
+				const peer = join(dirname(installed), "drizzle-orm");
+				if (existsSync(peer)) shared ??= readlinkSync(peer);
+				return linkedTypes(argv, options);
+			},
+			log: (line) => lines.push(line),
+		});
+		expect(result.steps.map((step) => [step.exitCode, step.pass, step.fail])).toEqual([
+			[0, 1, 0],
+			[0, 1, 0],
+		]);
+		expect(result.ok).toBe(true);
+		expect(shared).toBe(drizzle);
+		expect(lines).toContain(
+			`Shared the workspace's drizzle-orm@0.45.4 (${drizzle}) with the isolated install`,
+		);
+		expectInstalledState(root, store);
+	});
+
+	test("a shared peer is refused unless the workspaces resolve exactly one copy of their own", async () => {
+		const missing = workspace();
+		rmSync(join(missing.root, "packages/lib/node_modules/drizzle-orm"));
+		// A workspace that resolves no copy is fine while another one does.
+		expect(workspacePeer(missing.root, missing.packages, "drizzle-orm").target).toBe(
+			missing.drizzle,
+		);
+		rmSync(join(missing.root, "packages/app/node_modules/drizzle-orm"));
+		await expect(runCompat({ ...base(missing.root), packages: missing.packages })).rejects.toThrow(
+			/no workspace in this run resolves drizzle-orm/,
+		);
+		// Refused before the marker is taken.
+		expectInstalledState(missing.root, missing.store);
+
+		const two = workspace();
+		const other = fakeDrizzle(join(two.root, "node_modules", ".store", "drizzle-orm-2"));
+		rmSync(join(two.root, "packages/lib/node_modules/drizzle-orm"));
+		symlinkSync(other, join(two.root, "packages/lib/node_modules/drizzle-orm"));
+		expect(() => workspacePeer(two.root, two.packages, "drizzle-orm")).toThrow(
+			/resolve different copies of drizzle-orm/,
+		);
+
+		const outside = workspace();
+		const foreign = fakeDrizzle(tempDir("rolebook-ba-foreign-"));
+		for (const pkg of outside.packages) {
+			rmSync(join(outside.root, pkg, "node_modules", "drizzle-orm"));
+			symlinkSync(foreign, join(outside.root, pkg, "node_modules", "drizzle-orm"));
+		}
+		expect(() => workspacePeer(outside.root, outside.packages, "drizzle-orm")).toThrow(
+			/outside the workspace install/,
+		);
+
+		const misnamed = workspace();
+		write(join(misnamed.drizzle, "package.json"), JSON.stringify({ name: "other", version: "1" }));
+		expect(() => workspacePeer(misnamed.root, misnamed.packages, "drizzle-orm")).toThrow(
+			/is not the drizzle-orm package/,
+		);
+	});
+
+	test("an isolated install that already holds a shared peer is refused before any swap", async () => {
+		const { root, store, drizzle } = workspace();
+		const installer: Installer = async (directory, version, runner, options) => {
+			const installed = await fakeInstaller("1.2.0")(directory, version, runner, options);
+			fakeDrizzle(join(directory, "node_modules", "drizzle-orm"));
+			return installed;
+		};
+		const error = await rejection(
+			runCompat({ ...base(root), packages: ["packages/app"], installer }),
+		);
+		expect(error.message).toMatch(/already holds drizzle-orm/);
+		expect(error.swapped).toBe(false);
+		expectInstalledState(root, store);
+		// A dangling link counts as an entry too.
+		const directory = tempDir("rolebook-ba-dangling-");
+		mkdirSync(join(directory, "node_modules"));
+		symlinkSync(join(directory, "gone"), join(directory, "node_modules", "drizzle-orm"));
+		const peer = { peer: "drizzle-orm", target: drizzle, version: "0.45.4" };
+		expect(() => linkSharedPeers(directory, [peer])).toThrow(/already holds drizzle-orm/);
+		// A scoped peer gets its scope directory.
+		linkSharedPeers(directory, [{ ...peer, peer: "@scope/peer" }]);
+		expect(readlinkSync(join(directory, "node_modules", "@scope", "peer"))).toBe(drizzle);
 	});
 
 	test("a test that loads the pinned copy fails the run even though it passes", async () => {

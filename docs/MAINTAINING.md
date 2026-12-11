@@ -202,6 +202,12 @@ What one run does:
    directory with the tarball's files byte for byte: no missing, extra or changed file, and no entry
    that is not a regular file or directory (a symlink is refused, not followed). The comparison is
    against the installed bytes, so it holds even when Bun filled the directory from a warm cache.
+   The install holds no optional peer of Better Auth, and Better Auth's modules resolve their
+   imports from it, so `drizzle-orm`, which Better Auth's Drizzle adapter imports when it loads, is
+   then linked into the install's `node_modules` from the workspace. The linked copy is the one the
+   workspaces resolve, from the workspace's own `node_modules`, so the suites load one `drizzle-orm`
+   at the locked version. The run refuses to start when the workspaces resolve no copy or more than
+   one, and refuses an install that already holds a `drizzle-orm`.
 6. Points `packages/better-auth/node_modules/better-auth` and
    `packages/sharing-better-auth/node_modules/better-auth` at the install and runs each package's
    cells with `ROLEBOOK_REQUIRE_POSTGRES=1` and plain output (`NO_COLOR=1`, `FORCE_COLOR=0`; colour
