@@ -33,9 +33,9 @@ import {
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join, relative, resolve, sep } from "node:path";
-import { satisfies as satisfiesNpmRange } from "semver";
 
 export const PACKAGE_NAME = "better-auth";
 export const DEFAULT_REGISTRY = "https://registry.npmjs.org";
@@ -933,88 +933,78 @@ export function linkSharedPeers(installDir: string, peers: readonly SharedPeer[]
 
 /**
  * Why the isolated install cannot share `peers`, read from the install itself before anything is
- * linked. Two things are refused: a copy of the peer anywhere in the install, top level or nested,
- * which a module beside it would load instead of the workspace's; and an installed package whose
- * `peerDependencies` range for the peer excludes the workspace's version, a pairing that package
- * says it does not support, judged by npm's range rules (`semver`), under which space-separated
- * comparators must all hold. A copy is recognised by its directory name or its manifest name, so an
- * aliased one counts. A package or store entry that is a link out of the install (Bun's global
- * virtual store, for one) is refused too: a module there resolves its imports from its real path
- * and would not find the linked peer. Links inside the install are not followed; their targets are
- * walked where they are.
+ * linked. Every real directory under the install is walked, whatever layout or store Bun chose,
+ * and every `package.json` in it is read. Three things are refused: a copy of the peer, recognised
+ * by a `node_modules/<peer>` entry or by a manifest named like it (so an aliased copy counts),
+ * which a module beside it would load instead of the workspace's; a manifest whose
+ * `peerDependencies` range for the peer excludes the workspace's version, judged by npm's range
+ * rules (`semver`, loaded here so that only a run needs it), under which space-separated
+ * comparators must all hold; and a link whose real path leaves the install (Bun's global virtual
+ * store outside it, for one), where modules resolve imports from that path and would not find the
+ * linked peer. A link that stays inside the install is not followed: its target is walked in place.
  */
 export function sharedPeerProblems(installDir: string, peers: readonly SharedPeer[]): string[] {
+	const { satisfies } = createRequire(import.meta.url)("semver") as typeof import("semver");
 	const problems: string[] = [];
 	const inside = `${realpathSync(installDir)}${sep}`;
-	const holds = (name: string | undefined, path: string): boolean => {
-		if (name === undefined || !peers.some(({ peer }) => peer === name)) return false;
+	const isPeer = (name: unknown): name is string =>
+		typeof name === "string" && peers.some(({ peer }) => peer === name);
+	const held = (name: string, path: string): void => {
 		problems.push(
 			`the isolated install already holds ${name} at ${path}; the run shares the workspace's copy and will not load a second one`,
 		);
-		return true;
 	};
-	/** Whether `path` is a real directory to walk; a link is reported when it leaves the install. */
-	const walkable = (path: string): boolean => {
-		let stat: ReturnType<typeof lstatSync>;
+	const walk = (directory: string): void => {
+		let manifest: { name?: unknown; peerDependencies?: unknown } | undefined;
 		try {
-			stat = lstatSync(path);
+			manifest = readJson<{ name?: unknown; peerDependencies?: unknown }>(
+				join(directory, "package.json"),
+			);
 		} catch {
-			return false;
+			manifest = undefined;
 		}
-		if (stat.isSymbolicLink()) {
-			let real: string | undefined;
-			try {
-				real = realpathSync(path);
-			} catch {
-				real = undefined;
+		if (typeof manifest === "object" && manifest !== null) {
+			if (isPeer(manifest.name)) held(manifest.name, directory);
+			const declared = manifest.peerDependencies;
+			if (typeof declared === "object" && declared !== null) {
+				for (const { peer, version } of peers) {
+					if (!Object.hasOwn(declared, peer)) continue;
+					const range = (declared as Record<string, unknown>)[peer];
+					if (typeof range !== "string" || !satisfies(version, range))
+						problems.push(
+							`${String(manifest.name)} at ${directory} declares ${peer} "${String(range)}", which excludes the workspace's ${peer}@${version}; this pairing is not one it supports`,
+						);
+				}
 			}
-			if (real !== undefined && !real.startsWith(inside))
-				problems.push(
-					`${path} links out of the isolated install to ${real}; modules there resolve imports from that path and would not find the shared peer`,
-				);
-			return false;
 		}
-		return stat.isDirectory();
-	};
-	const visit = (path: string, name: string): void => {
-		if (holds(name, path)) return;
-		if (!walkable(path)) return;
-		let manifest: { name?: unknown; peerDependencies?: unknown } = {};
-		try {
-			manifest = readJson<typeof manifest>(join(path, "package.json"));
-		} catch {
-			// No readable manifest: nothing declared here, but nested packages are still walked.
-		}
-		if (typeof manifest.name === "string" && manifest.name !== name && holds(manifest.name, path))
-			return;
-		const declared = manifest.peerDependencies;
-		if (typeof declared === "object" && declared !== null) {
-			for (const { peer, version } of peers) {
-				if (!Object.hasOwn(declared, peer)) continue;
-				const range = (declared as Record<string, unknown>)[peer];
-				if (typeof range !== "string" || !satisfiesNpmRange(version, range))
+		for (const entry of readdirSync(directory, { withFileTypes: true })) {
+			const path = join(directory, entry.name);
+			// A `node_modules/<peer>` entry of any kind, a dangling link included, is a copy. A real
+			// directory whose manifest carries the name is reported once, when it is walked.
+			const scope = basename(directory).startsWith("@") ? basename(directory) : undefined;
+			const modules = scope === undefined ? directory : dirname(directory);
+			const name = scope === undefined ? entry.name : `${scope}/${entry.name}`;
+			if (
+				basename(modules) === "node_modules" &&
+				isPeer(name) &&
+				!(entry.isDirectory() && manifestName(path) === name)
+			)
+				held(name, path);
+			if (entry.isSymbolicLink()) {
+				let real: string | undefined;
+				try {
+					real = realpathSync(path);
+				} catch {
+					real = undefined;
+				}
+				if (real !== undefined && !`${real}${sep}`.startsWith(inside))
 					problems.push(
-						`${name} at ${path} declares ${peer} "${String(range)}", which excludes the workspace's ${peer}@${version}; this pairing is not one it supports`,
+						`${path} links out of the isolated install to ${real}; modules there resolve imports from that path and would not find the shared peer`,
 					);
-			}
+			} else if (entry.isDirectory()) walk(path);
 		}
-		walk(join(path, "node_modules"));
 	};
-	const entries = (directory: string): string[] =>
-		walkable(directory) ? readdirSync(directory).sort() : [];
-	function walk(modules: string): void {
-		for (const entry of entries(modules)) {
-			const path = join(modules, entry);
-			if (entry.startsWith("@")) {
-				for (const scoped of entries(path)) visit(join(path, scoped), `${entry}/${scoped}`);
-			} else if (entry.startsWith(".")) {
-				// A store such as Bun's `.bun/<name>@<version>/node_modules`.
-				for (const stored of entries(path))
-					if (walkable(join(path, stored))) walk(join(path, stored, "node_modules"));
-			} else visit(path, entry);
-		}
-	}
-	walk(join(installDir, "node_modules"));
+	walk(realpathSync(installDir));
 	return problems;
 }
 

@@ -1201,6 +1201,19 @@ describe("compatibility runs", () => {
 		expect(sharedPeerProblems(outside, peers)).toEqual([
 			expect.stringMatching(/x@1 links out of the isolated install/),
 		]);
+		// A store inside the install but outside node_modules is still read.
+		const cached = tempDir("rolebook-ba-cached-");
+		const entry = join(cached, ".cache", "links", "adapter@2");
+		write(
+			join(entry, "node_modules", "adapter", "package.json"),
+			JSON.stringify({ name: "adapter", peerDependencies: { "drizzle-orm": "^1.0.0 *" } }),
+		);
+		mkdirSync(join(cached, "node_modules", ".bun"), { recursive: true });
+		symlinkSync(entry, join(cached, "node_modules", ".bun", "adapter@2"));
+		symlinkSync(join(entry, "node_modules", "adapter"), join(cached, "node_modules", "adapter"));
+		expect(sharedPeerProblems(cached, peers)).toEqual([
+			expect.stringMatching(/adapter at .* declares drizzle-orm "\^1\.0\.0 \*"/),
+		]);
 		// A scoped peer gets its scope directory.
 		linkSharedPeers(directory, [{ ...peer, peer: "@scope/peer" }]);
 		expect(readlinkSync(join(directory, "node_modules", "@scope", "peer"))).toBe(drizzle);
