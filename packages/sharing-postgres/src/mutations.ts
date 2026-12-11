@@ -424,7 +424,7 @@ WHERE tenant_id = $1 AND resource_id = $2 AND invitation_id = $3 FOR SHARE`,
 	return type && id ? { type, id } : undefined;
 }
 
-async function applyMutationInTransaction(
+export async function applyMutationInTransaction(
 	context: PostgresAdapterContext,
 	transaction: ParameterizedSqlExecutor,
 	input: ApplyMutationRequest,
@@ -516,9 +516,18 @@ async function applyMutationInTransaction(
 	// The revision is known; the hooked caller's completion precedes the final seal.
 	if (hooked && committed.status === "applied")
 		await hooked.hooks.beforeCommit(hooked.tx, String(committed.sharingRevision));
-	if (input.reliedAuthorityExpiries?.length) {
+	await sealMutationExpiries(context, transaction, input.reliedAuthorityExpiries);
+	return committed;
+}
+
+export async function sealMutationExpiries(
+	context: PostgresAdapterContext,
+	transaction: ParameterizedSqlExecutor,
+	expiries: readonly number[] | undefined,
+): Promise<void> {
+	if (expiries?.length) {
 		let deadline = Infinity;
-		for (const at of input.reliedAuthorityExpiries) {
+		for (const at of expiries) {
 			if (!validEpochMs(at)) throw new StoppedMutationError({ status: "conflict" });
 			deadline = Math.min(deadline, at);
 		}
@@ -530,7 +539,6 @@ async function applyMutationInTransaction(
 		);
 		if (row?.live !== true) throw new StoppedMutationError({ status: "conflict" });
 	}
-	return committed;
 }
 
 /**

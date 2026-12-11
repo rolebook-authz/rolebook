@@ -74,6 +74,28 @@ The seven commands `execute()` accepts. Role fields take a configured label or a
 label. Any command may carry a [`SharingCommandPrecondition`](#sharingcommandprecondition). See
 [commands](/docs/sharing/commands).
 
+### `MembershipCommand`
+
+```ts api="@rolebook/sharing"
+type MembershipCommand<TResources extends SharingResourceConfigurations = SharingResourceConfigurations> =
+  Extract<SharingCommand<TResources>, { kind: "grantRole" | "changeRole" | "revokeMember"; }>;
+```
+
+The membership operations supported by a [PostgreSQL membership transaction](/docs/sharing-postgres/membership-transactions).
+
+### `MembershipIntent`
+
+```ts api="@rolebook/sharing"
+interface MembershipIntent<TResources extends SharingResourceConfigurations = SharingResourceConfigurations> {
+  readonly context: TenantContext;
+  readonly command: MembershipCommand<TResources>;
+  readonly operation: string;
+  readonly payload: unknown;
+}
+```
+
+A server-authenticated context, a single membership command and the application operation with its JSON inputs.
+
 ### `SharingCommandPrecondition`
 
 ```ts api="@rolebook/sharing"

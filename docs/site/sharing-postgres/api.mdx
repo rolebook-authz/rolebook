@@ -19,6 +19,42 @@ approval store has its own entry,
 | Add delegated workloads or guardrails approval storage | [Delegated authority](#delegated-authority) · [`@rolebook/sharing-postgres/guardrails`](#rolebooksharing-postgresguardrails) |
 | Import an existing role table or coexist with Drizzle/Prisma | [Transactional role-table imports](#transactional-role-table-imports) · [ORM coexistence](#orm-coexistence) |
 
+## Membership transactions
+
+### `createPostgresMembershipWriter`
+
+```ts api="@rolebook/sharing-postgres"
+function createPostgresMembershipWriter<T extends SharingResourceConfigurations>(options: {
+  readonly sharing: ResourceSharing<T>;
+  readonly adapter: PostgresSharingAdapter;
+  readonly projection: ReturnType<typeof createPostgresLocalIdentityProjection>;
+}): PostgresMembershipWriter<T>;
+```
+
+Binds the checked adapter, policy and local projection. See [membership transactions](/docs/sharing-postgres/membership-transactions).
+
+### `PostgresMembershipWriter`
+
+```ts api="@rolebook/sharing-postgres"
+interface PostgresMembershipWriter<T extends SharingResourceConfigurations> {
+  execute(intent: MembershipIntent<T>, work: (transaction: PostgresMembershipTransaction) => Promise<unknown>): Promise<SharingMutationResult>;
+}
+```
+
+Runs one captured membership command and one application effect. An exact replay skips the callback.
+
+### `PostgresMembershipTransaction`
+
+```ts api="@rolebook/sharing-postgres"
+interface PostgresMembershipTransaction extends Pick<ParameterizedSqlExecutor, "query"> {
+  readonly context: TenantContext;
+  readonly payload: unknown;
+  apply(): Promise<SharingMutationResult>;
+}
+```
+
+Use the scoped query handle for application SQL. Await `apply()` exactly once.
+
 ## Adapter
 
 ### `createPostgresSharingAdapter`

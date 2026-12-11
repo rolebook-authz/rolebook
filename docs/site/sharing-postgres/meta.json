@@ -4,6 +4,7 @@
 		"migrations",
 		"fences",
 		"lifecycle",
+		"membership-transactions",
 		"protected-updates",
 		"managed-updates",
 		"managed-deletion",

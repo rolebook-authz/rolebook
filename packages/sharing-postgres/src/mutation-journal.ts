@@ -143,7 +143,7 @@ function validGeneration(value: unknown): value is string {
 	);
 }
 
-function captureJson(value: unknown): unknown {
+export function captureJson(value: unknown): unknown {
 	const copy: unknown = JSON.parse(canonicalValueJson(value));
 	const freeze = (item: unknown): void => {
 		if (item !== null && typeof item === "object") {

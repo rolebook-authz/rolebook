@@ -250,3 +250,8 @@ export type {
 } from "@rolebook/sharing/internal/transaction-runtime";
 
 export { emitPostgresSchema } from "./orm-schema.js";
+export {
+	createPostgresMembershipWriter,
+	type PostgresMembershipTransaction,
+	type PostgresMembershipWriter,
+} from "./membership-transaction.js";

@@ -4,6 +4,7 @@ import { policyDigest } from "../src/index.js";
 import {
 	authorizeManagedFields,
 	getVersionedTransactionRuntime,
+	getStaticTransactionRuntime,
 	evaluateLoadedAccess,
 } from "../src/internal/transaction-runtime.js";
 import { contractPolicy, createPolicyLab, editor, owner, projectRef } from "./policy-harness.js";
@@ -23,6 +24,7 @@ test("transaction runtime uses supplied authority without refreshing or mutating
 	const lab = await createPolicyLab();
 	lab.seed(undefined, [{ subject: editor, role: "viewer" }]);
 	const before = lab.sharing.current();
+	expect(getStaticTransactionRuntime(lab.sharing)).toBeUndefined();
 	const bridge = getVersionedTransactionRuntime(lab.sharing);
 	expect(bridge.policyStore).toBe(lab.store);
 	const input = await loaded(lab);

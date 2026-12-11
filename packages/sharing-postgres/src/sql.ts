@@ -140,6 +140,7 @@ export function isRetryableSerializationError(error: unknown): boolean {
 		if (!current || typeof current !== "object" || seen.has(current)) return false;
 		seen.add(current);
 		const { code, cause } = current as { readonly code?: unknown; readonly cause?: unknown };
+		if (code === "COMMIT_OUTCOME_UNKNOWN") return false;
 		if (code === "40001" || code === "40P01") return true;
 		current = cause;
 	}

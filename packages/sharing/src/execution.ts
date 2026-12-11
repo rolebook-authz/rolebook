@@ -470,7 +470,7 @@ function captureDecisionPrincipal(principal: TenantPrincipal): TenantPrincipal {
 	);
 }
 
-function validateMutationCommand(
+export function validateMutationCommand(
 	command: CapturedSharingCommand,
 	configuration: SharingResourceConfiguration,
 	actor: ResourceRef,
@@ -1263,7 +1263,7 @@ async function revisionPrecondition(
 }
 
 /** One complete authorization and commit attempt. `undefined` reports a revision conflict. */
-async function attemptMutation(
+export async function attemptMutation(
 	execution: MutationExecution,
 	context: TenantContext,
 	command: CapturedSharingCommand,

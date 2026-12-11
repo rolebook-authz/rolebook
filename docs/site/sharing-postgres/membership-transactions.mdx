@@ -1,0 +1,100 @@
+---
+title: Membership transactions
+description: Commit a grant, role change or revocation and your own SQL together, with one replay key.
+---
+
+Use `createPostgresMembershipWriter` when a membership change also changes application data.
+For example, approving a join request should create a membership and mark the request accepted in
+one commit. The membership, sharing revision, audit event, replay record and your SQL all roll back
+if either part fails.
+
+## Accept a join request
+
+Use the original adapter from your sharing definition, a checked `createPgExecutor(pool)` executor
+and the same `createPostgresLocalIdentityProjection` object that supplied the adapter's
+`lockEligibleSubjects` and `revalidateAuthorizationFacts` fences. The projection is the authoritative
+identity source for this operation. The writer never calls a remote identity provider.
+With versioned Sharing, use the same executor and matching schema-qualified policy store and fence.
+The writer loads the current policy and tenant roles inside the transaction. Fixed-policy Sharing
+uses its compiled policy. Enrolled hierarchies, inheriting storage and nested group graphs fail
+closed before application work runs.
+
+```ts
+import type { ResourceSharing, SharingResourceConfigurations, TenantContext } from "@rolebook/sharing";
+import {
+  createPostgresMembershipWriter,
+  type createPostgresLocalIdentityProjection,
+  type PostgresSharingAdapter,
+} from "@rolebook/sharing-postgres";
+
+declare const sharing: ResourceSharing<SharingResourceConfigurations>;
+declare const adapter: PostgresSharingAdapter;
+declare const projection: ReturnType<typeof createPostgresLocalIdentityProjection>;
+declare const context: TenantContext; // From the authenticated server request.
+declare const requestId: string, projectId: string, applicantId: string;
+
+const writer = createPostgresMembershipWriter({ sharing, adapter, projection });
+const result = await writer.execute({
+  context,
+  operation: "approve-join-request",
+  payload: { requestId, projectId, applicantId },
+  command: {
+    kind: "grantRole",
+    resource: { type: "project", id: projectId },
+    subject: { type: "user", id: applicantId },
+    role: "viewer",
+    idempotencyKey: requestId,
+  },
+}, async (tx) => {
+  const request = tx.payload as { requestId: string; projectId: string; applicantId: string };
+  const accepted = await tx.query(
+    `UPDATE join_requests SET status = 'accepted', reviewed_by = $1
+     WHERE tenant_id = $2 AND project_id = $3 AND id = $4
+       AND applicant_id = $5 AND status = 'pending'`,
+    [tx.context.actor.id, tx.context.tenantId, request.projectId, request.requestId, request.applicantId],
+  );
+  if (accepted.rowCount !== 1) throw new Error("Join request unavailable");
+  await tx.apply();
+});
+if (!result.ok) throw new Error(result.code);
+```
+
+## Callback contract
+
+Rolebook opens a checked `SERIALIZABLE` transaction and locks the existing resource row.
+Call `tx.apply()` exactly once for the captured `grantRole`, `changeRole` or `revokeMember`.
+Authorization sees your earlier writes through the same connection. Normal role, revision,
+eligibility, delegation and governance checks apply. Your callback can run more SQL after
+a successful command. A refusal aborts the transaction even if you ignore its result.
+Throw to abort for an application rule such as keeping at least one group admin.
+Only the result of `execute` confirms success. Rolebook checks expiring authority again after
+the callback exits.
+
+Await each operation before starting the next. The handle expires on exit. Pending operations
+drain before rollback. Use trusted server SQL with bound parameters and explicit tenant and actor
+checks. The handle accepts single SELECT, INSERT, UPDATE, DELETE or WITH statements without embedded
+semicolons. Use a query builder's [compiled SQL](/docs/recipes/orm-coexistence) with `tx.query`.
+Never issue transaction control, write Rolebook tables directly or change facts that authorized
+a command after it ran. Keep resource versions and identity revisions current. SQL functions and
+triggers are part of your trusted application. Send external notifications only after commit.
+
+## Retries and recovery
+
+- A known serialization rollback or deadlock retries the whole callback within the adapter's
+  `serializableRetry` budget. Use the frozen `tx.payload` and `tx.context` for every attempt.
+- The tenant, resource and idempotency key select one record. The fingerprint covers the actor,
+  full command including any revision precondition, operation name and canonical JSON payload.
+  Include every input that changes the application effect. A different intent or an existing
+  standalone command under that key returns `CONFLICT`.
+- An eligible actor repeating the same intent gets `ALREADY_APPLIED` with the stored sharing
+  revision, without executing the callback. Concurrent duplicates serialize on the resource.
+  A loser retries on a serialization failure and sees the same receipt, or propagates the
+  database error if its retry budget runs out.
+- If the commit acknowledgement is lost, a fresh checkout looks for the exact combined receipt.
+  A match returns `ALREADY_APPLIED`. A miss, mismatch or unavailable lookup throws
+  `PostgresCommitOutcomeUnknownError` (`COMMIT_OUTCOME_UNKNOWN`). Investigate the application
+  state before another attempt. The original commit could still be in flight.
+- The reconciliation window lasts until the resource moves or is deleted, or its ordinary
+  idempotency record is pruned. Set your retention cutoff beyond the longest interval in which
+  clients can retry or operators may need to reconcile a write. After that window, a missing
+  receipt cannot establish rollback.
