@@ -1,5 +1,11 @@
 # @rolebook/cli
 
+## 1.0.2
+
+### Patch Changes
+
+- Include an unavailable subject among the possible reasons for an inspection refusal.
+
 ## 1.0.1
 
 ### Patch Changes

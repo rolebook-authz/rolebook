@@ -2,7 +2,7 @@
 	"registry": "https://registry.npmjs.org",
 	"repository": "https://github.com/rolebook-authz/rolebook",
 	"defaultBranch": "main",
-	"checkedOn": "2026-12-09",
+	"checkedOn": "2026-12-11",
 	"publication": "npm-oidc",
 	"notes": "The @rolebook/* packages listed below are published to npm at their recorded versions via GitHub Actions OIDC trusted publishing with Sigstore provenance. The root Core package is scoped as @rolebook/core because the unscoped npm package name rolebook belongs to an unrelated project. This file tracks intended package versions and latest published versions; it does not publish anything.",
 	"packages": [
@@ -87,14 +87,14 @@
 		{
 			"name": "@rolebook/cli",
 			"directory": "packages/cli",
-			"intendedVersion": "1.0.1",
-			"latestPublished": "1.0.1"
+			"intendedVersion": "1.0.2",
+			"latestPublished": "1.0.2"
 		},
 		{
 			"name": "@rolebook/react",
 			"directory": "packages/react",
-			"intendedVersion": "1.1.0",
-			"latestPublished": "1.1.0"
+			"intendedVersion": "1.1.1",
+			"latestPublished": "1.1.1"
 		},
 		{
 			"name": "@rolebook/better-auth",

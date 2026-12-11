@@ -1,5 +1,11 @@
 # @rolebook/react
 
+## 1.1.1
+
+### Patch Changes
+
+- Distinguish skipped conditions from truncated traces and clarify possible reasons for an inspection refusal.
+
 ## 1.1.0
 
 ### Minor Changes
