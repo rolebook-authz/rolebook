@@ -125,7 +125,10 @@ links from the skills into the docs.
 After publishing and promoting the reviewed release to rolebook.dev, run
 `bun run verify:release-content` from the checkout that records that release. The command builds the local skills bundle to discover its plugin manifests. It then reads
 public endpoints and compares npm's latest versions, the public installation and skills guides, the plugin
-manifests, Better Auth entries and the full LLM corpus with that checkout. It also checks the public landing pages,
-the legacy agents link and each skill guide. Each failure names its URL. If the site is behind,
+manifests, Better Auth entries and the full LLM corpus with that checkout. For the homepage,
+installation and Better Auth guides, skills index and each skill guide, it verifies the final
+destination, canonical link, main heading and page-specific text. The legacy `/agents` URL can
+serve its own page or redirect to `/docs/agents/skills`. A generic homepage returned with HTTP 200
+for a guide fails verification. Each failure names its URL. If the site is behind,
 check the website's pinned Rolebook revision before changing the recorded versions.
 This command never publishes or deploys.

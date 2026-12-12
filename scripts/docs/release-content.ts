@@ -107,12 +107,81 @@ export function sourceProblems(): string[] {
 	return errors;
 }
 
-type ReadPublic = (url: string) => Promise<string>;
-async function get(url: string): Promise<string> {
+const htmlPages = new Map<string, { heading: string; marker: string }>([
+	["/", { heading: "Your app's permissions,", marker: "Rolebook decides" }],
+	[
+		"/agents",
+		{ heading: "Set up Rolebook with your coding agent", marker: "rolebook-authz/rolebook-skills" },
+	],
+	["/docs/installation", { heading: "Installation", marker: "@rolebook/core" }],
+	["/docs/better-auth", { heading: "Better Auth plugin", marker: "@rolebook/better-auth/core" }],
+	[skillsPath, { heading: "Skills", marker: "rolebook-authz/rolebook-skills" }],
+]);
+for (const [name, skill] of Object.entries(skills)) {
+	htmlPages.set(`${skillsPath}/${name}`, {
+		heading: skill.title,
+		marker: `The ${name} agent skill.`,
+	});
+}
+
+function htmlProblems(path: string, body: string, finalUrl: string): string[] {
+	// With the marketing page disabled the site redirects /agents to the public guide.
+	const destination = new URL(finalUrl);
+	const actual = destination.pathname.replace(/\/$/, "") || "/";
+	if (
+		destination.origin !== site ||
+		(actual !== path && !(path === "/agents" && actual === skillsPath))
+	) {
+		return [`Unexpected redirect to ${finalUrl}`];
+	}
+	const page = htmlPages.get(actual);
+	if (!page) return [`Unknown page ${actual}`];
+	const canonicals: string[] = [];
+	let heading = "";
+	let content = "";
+	new HTMLRewriter()
+		.on("head link[rel=canonical]", {
+			element(link) {
+				canonicals.push(link.getAttribute("href") ?? "");
+			},
+		})
+		.on("main h1", {
+			text(chunk) {
+				heading += chunk.text;
+			},
+		})
+		.on("main p, main code, main td", {
+			text(chunk) {
+				content += chunk.text;
+			},
+		})
+		.transform(body);
+	const errors: string[] = [];
+	const expected = `${site}${actual}`;
+	if (
+		canonicals.length !== 1 ||
+		canonicals[0]?.replace(/\/$/, "") !== expected.replace(/\/$/, "")
+	) {
+		errors.push(`Expected one canonical link to ${expected}`);
+	}
+	heading = heading
+		.replace(/&#39;|&apos;/g, "'")
+		.replace(/\s+/g, " ")
+		.trim();
+	if (!heading) errors.push("Missing page heading");
+	else if (actual === "/" ? !heading.startsWith(page.heading) : heading !== page.heading) {
+		errors.push(`Expected page heading "${page.heading}", got "${heading}"`);
+	}
+	if (!content.includes(page.marker)) errors.push(`Missing page content: ${page.marker}`);
+	return errors;
+}
+
+type ReadPublic = (url: string) => Promise<{ url: string; body: string }>;
+const get: ReadPublic = async (url) => {
 	const response = await fetch(url, { signal: AbortSignal.timeout(15000) });
 	if (!response.ok) throw new Error(`HTTP ${response.status}`);
-	return response.text();
-}
+	return { url: response.url, body: await response.text() };
+};
 
 // Run against a reviewed release checkout after promotion. Ordinary PR checks stay offline.
 export function pluginPaths(directory: string): string[] {
@@ -129,9 +198,10 @@ export async function liveProblems(
 	request: ReadPublic = get,
 ): Promise<string[]> {
 	const errors: string[] = [];
-	const check = async (url: string, inspect: (body: string) => string[]) => {
+	const check = async (url: string, inspect: (body: string, finalUrl: string) => string[]) => {
 		try {
-			const results = inspect(await request(url));
+			const response = await request(url);
+			const results = inspect(response.body, response.url);
 			for (const issue of results) errors.push(`${url}: ${issue}`);
 		} catch (error) {
 			errors.push(`${url}: ${String(error)}`);
@@ -148,15 +218,8 @@ export async function liveProblems(
 			...guideProblems(body),
 		]),
 		...paths.map((file) => check(`${raw}/${file}`, (body) => pluginProblems(JSON.parse(body)))),
-		...[
-			"/",
-			"/agents",
-			"/docs/installation",
-			"/docs/better-auth",
-			skillsPath,
-			...Object.keys(skills).map((name) => `${skillsPath}/${name}`),
-		].map((path) =>
-			check(`${site}${path}`, (body) => (body.includes("<h1") ? [] : ["Missing page heading"])),
+		...[...htmlPages.keys()].map((path) =>
+			check(`${site}${path}`, (body, finalUrl) => htmlProblems(path, body, finalUrl)),
 		),
 	];
 	for (const { name, latestPublished } of packages) {
