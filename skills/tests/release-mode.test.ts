@@ -205,6 +205,11 @@ test("PostgreSQL local accounts ship without an organization provider", async ()
 	expect(identity).toContain("createPostgresLocalIdentityLifecycle");
 	expect(identity).toContain("local.adapterOptions");
 	expect(identity).not.toContain("## Better Auth");
+	expect(
+		result.files.some(
+			(file) => file.path === "skills/rolebook-add-sharing/references/independent-groups.md",
+		),
+	).toBe(true);
 });
 
 test("core and sharing without storage, identity, server, or testkit skips every sharing skill", async () => {
@@ -281,6 +286,8 @@ test("everything except sharing-postgres keeps the SQLite teams stop and launch 
 	);
 	expect(sharing.includes("Teams are not supported")).toBe(true);
 	expect(sharing).not.toContain("identity.md#local-accounts");
+	expect(sharing).not.toContain("references/independent-groups.md");
+	expect(result.files.some((file) => file.path.endsWith("/independent-groups.md"))).toBe(false);
 	const identity = joinSegments(
 		result.files.find((file) => file.path.endsWith("/identity.md"))?.segments ?? [],
 	);

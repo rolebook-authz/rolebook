@@ -1,6 +1,6 @@
 ---
 name: rolebook-add-sharing
-description: "Makes one resource type shareable with Rolebook Sharing: owners, members with roles, invitations to existing users, access that ends on a date, listing what a user can access, and the database tables and server routes it needs. Use when the user wants people to share a project, folder, document, or other record with colleagues, invite a user, transfer ownership, give access until a date, or list the records a user can access."
+description: "Makes one resource type shareable with Rolebook Sharing: owners, members with roles, invitations to existing users, access that ends on a date, listing what a user can access, and the database tables and server routes it needs. Use when the user wants to share records, run independently administered groups in one tenant, invite a user, transfer ownership, give access until a date, or list the records a user can access."
 license: Apache-2.0
 compatibility: "TypeScript apps using Rolebook with a supported storage adapter (Node 24+ or Bun 1.4+)."
 ---
@@ -16,6 +16,16 @@ Make one resource type shareable: owners, members, invitations to existing users
 1. Confirm the app has a Rolebook policy file and server checks.
 2. If it does not, run `rolebook-setup` first and stop.
 3. Ask which one resource type this run covers.
+
+## Decide what a group represents
+
+If each club or community has its own admins, make each group a resource with its own memberships. Use a team principal only when the members should collectively receive access to another resource. A team cannot own a resource.
+
+<!-- rolebook:requires sharing-postgres -->
+
+For independently administered groups with local accounts on PostgreSQL, read `references/independent-groups.md` before choosing an owner or exposing any routes. Its membership and admission checks replace the generic write routes for that resource.
+
+<!-- /rolebook:requires -->
 
 ## Pick the storage
 
@@ -128,7 +138,7 @@ Follow `references/routes.md`.
 
 ## Add the sharing routes
 
-Add the routes in `references/routes.md`: grant (optional end date), change role (set, keep, or clear the end date), remove, transfer ownership, invite, revoke an invitation, and accept. Every route the share dialog of `rolebook-add-screens` calls is here.
+Add the routes in `references/routes.md` that fit the application's admission and ownership rules. The reference covers grant (optional end date), change role (set, keep, or clear the end date), remove, transfer ownership, invite, revoke an invitation, and accept. Never expose a second route that skips a required application check.
 
 Add the list route (`listProjects`) only when the app already has a configuration that can read a consistent listing page:
 

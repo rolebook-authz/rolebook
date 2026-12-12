@@ -1,0 +1,291 @@
+---
+title: Independently administered groups
+description: Run many clubs in one tenant with local accounts, several admins per club and a service owner that survives staff changes.
+---
+
+Alice runs the chess club and plays in the music club. She can approve a chess application.
+Her music membership lets her read the music page, but gives her no say over who joins.
+When she steps down, another chess admin can carry on without taking ownership.
+
+Model **each club as a shareable resource**. Give Alice the `admin` membership on chess
+and `member` on music. Use a [team principal](/docs/teams) only if the club's members
+should receive a grant together on another resource, such as a shared folder.
+A club membership does not automatically create a team. A team cannot own a resource.
+
+Every club needs exactly one owner. Here a non-login service account owns the clubs and
+several people hold ordinary admin memberships. This is an application choice. A human
+owner works too if you arrange succession before that person leaves.
+
+<Callout type="warn" title="Keep the owner eligible">
+  If the owner loses tenant eligibility, members retain their own access but nobody can transfer
+  ownership or perform owner-only recovery. There is no admin override. [Transfer every
+  club](#rotate-the-service-owner) before you disable or delete the service account.
+</Callout>
+
+## Set up the club resource
+
+The TypeScript blocks below form one server module. Use a checked `pg` pool,
+[local accounts](/docs/sharing-postgres#local-accounts) and a single tenant ID from server
+configuration. Each club is independent, with no inherited memberships or nested teams.
+In this example the application's trusted schema `app` is first on the
+migration and runtime connections' `search_path`. Use these application tables alongside
+the [identity projection](/docs/sharing-postgres/protected-updates#complete-local-identity-authority).
+
+```sql
+CREATE TABLE app.club (
+  tenant_id text NOT NULL, id text NOT NULL, name text NOT NULL,
+  version text NOT NULL, PRIMARY KEY (tenant_id, id)
+);
+CREATE TABLE app.club_request (
+  tenant_id text NOT NULL, club_id text NOT NULL, id text NOT NULL,
+  applicant_id text NOT NULL, approved_by text,
+  PRIMARY KEY (tenant_id, club_id, id),
+  FOREIGN KEY (tenant_id, club_id) REFERENCES app.club (tenant_id, id)
+);
+```
+
+Load the [two stable secrets](/docs/sharing/setup#secret-keys) at startup. The same local
+projection supplies identity, eligibility and transactional checks. Keep the specific adapter
+and Sharing instance for the membership writer and authorized key reader.
+
+```ts group=clubs
+import type { Pool } from "pg";
+import { definePolicy, trustedResource } from "@rolebook/core";
+import { createHmacInvitationTokens, createSharing, defineSharing } from "@rolebook/sharing";
+import {
+  createPgExecutor, createPostgresAuthorizedKeyReader, createPostgresLocalIdentityAdapter,
+  createPostgresLocalIdentityLifecycle, createPostgresMembershipWriter,
+  createPostgresSharingAdapter, withSerializableTransaction,
+  type PostgresMembershipTransaction, type PostgresResourceDescriptor,
+} from "@rolebook/sharing-postgres";
+
+declare const pool: Pool, invitationKey: string, listingCursorKey: string;
+const tenantId = "community";
+const executor = createPgExecutor(pool);
+const accounts = { tenantId, table: ["app", "identity_projection"] } as const;
+const local = createPostgresLocalIdentityAdapter({ ...accounts, executor });
+const people = createPostgresLocalIdentityLifecycle(accounts);
+const service = { type: "service", id: "club-owner" } as const;
+const club = (id: string) => ({ type: "club", id } as const);
+const user = (id: string) => ({ type: "user", id } as const);
+
+const resource = {
+  resourceType: "club", table: ["app", "club"], sharingTablePrefix: "club",
+  tenantColumn: "tenant_id", idColumn: "id", resourceVersionColumn: "version",
+  resourceFromRow: row => trustedResource(club(String(row.id)), [
+    { type: "tenant", id: String(row.tenant_id) },
+  ]),
+} as const satisfies PostgresResourceDescriptor;
+const adapter = createPostgresSharingAdapter({ ...local.adapterOptions, resource });
+```
+
+The admin inherits read access and can manage members. This app admits members by
+request, so it reserves invitation management and ownership transfer for the owner.
+The [delegation ceiling](/docs/sharing/delegation) still applies to every admin.
+
+```ts group=clubs
+const policy = definePolicy({
+  resources: {
+    tenant: { actions: ["read"] },
+    club: { parent: "tenant", actions: ["read", "manage_members", "invite", "transfer"] },
+  },
+  roles: {
+    club_owner: { scope: "club", rules: [{ effect: "allow", permission: "club:*" }] },
+    club_member: { scope: "club", rules: [{ effect: "allow", permission: "club:read" }] },
+    club_admin: {
+      scope: "club", inherits: ["club_member"],
+      rules: [{ effect: "allow", permission: "club:manage_members" }],
+    },
+  },
+});
+const definition = defineSharing({
+  policy,
+  resources: {
+    club: {
+      adapter, allowLeave: true, ownershipRole: "club_owner",
+      memberRoles: { admin: "club_admin", member: "club_member" },
+      actions: { read: "club:read" },
+      management: {
+        members: "club:manage_members", invitations: "club:invite", ownership: "club:transfer",
+      },
+    },
+  },
+});
+const sharing = createSharing({
+  definition, identity: local.source, requireCapabilities: ["listing"],
+  invitationTokens: createHmacInvitationTokens(invitationKey), listingCursorKey,
+});
+const writer = createPostgresMembershipWriter({ sharing, adapter, projection: local.projection });
+const reader = createPostgresAuthorizedKeyReader({ sharing, adapter });
+```
+
+## Give the club its first admins
+
+Apply the complete [sharing migrations](/docs/sharing-postgres/migrations) for `resource`
+on every deploy. Provision users with their profiles at sign-up. Provision the service in
+a trusted setup job. Repeating provisioning preserves an existing ban.
+
+```ts group=clubs
+async function provisionOwner() {
+  await withSerializableTransaction(executor, async tx => {
+    await people.provisionInTransaction(tx, service);
+  });
+}
+
+async function createClub(id: string, name: string) {
+  await withSerializableTransaction(executor, async tx => {
+    await tx.query(
+      "INSERT INTO app.club (tenant_id, id, name, version) VALUES ($1, $2, $3, '1')",
+      [tenantId, id, name],
+    );
+    const result = await adapter.initializeResourceInTransaction(tx, {
+      tenantId, resourceId: id, owner: service, actor: service, occurredAt: new Date(),
+    });
+    if (result !== "applied") throw new Error("Club initialization failed");
+  });
+}
+
+async function appointFounder(id: string, founderId: string, key: string) {
+  return sharing.forTenant({ tenantId, actor: service }).execute({
+    kind: "grantRole", resource: club(id), subject: user(founderId),
+    role: "admin", idempotencyKey: key,
+  });
+}
+```
+
+Keep these functions private to authorized provisioning jobs. Record the approved founders
+and stable per-grant keys in your application. Initialization and grants are separate commits.
+Keep a new club out of circulation until the grants succeed. Resume an interrupted setup from
+the saved plan. A normal admin can later grant `admin` to another eligible person or use
+`changeRole` for an existing member. Run human actions as the authenticated user. Never
+let a request choose the service identity, tenant or actor.
+
+## Approve a request once
+
+Store the applicant from their authenticated session when they request access. In this handler,
+`reviewerId` comes from the reviewing admin's session. Load the applicant from the saved request.
+The conditional update checks those facts again in the
+[membership transaction](/docs/sharing-postgres/membership-transactions).
+
+```ts group=clubs
+async function approve(reviewerId: string, clubId: string, requestId: string,
+                       applicantId: string, key: string) {
+  return writer.execute({
+    context: { tenantId, actor: user(reviewerId) },
+    operation: "approve-club-request", payload: { clubId, requestId, applicantId },
+    command: {
+      kind: "grantRole", resource: club(clubId), subject: user(applicantId),
+      role: "member", idempotencyKey: key,
+    },
+  }, async tx => {
+    if (!(await tx.apply()).ok) return;
+    const saved = tx.payload as { clubId: string; requestId: string; applicantId: string };
+    const changed = await tx.query(
+      `UPDATE app.club_request SET approved_by = $1
+       WHERE tenant_id = $2 AND club_id = $3 AND id = $4
+         AND applicant_id = $5 AND approved_by IS NULL`,
+      [tx.context.actor.id, tx.context.tenantId, saved.clubId, saved.requestId, saved.applicantId],
+    );
+    if (changed.rowCount !== 1) throw new Error("Request unavailable");
+  });
+}
+```
+
+The application owns admission rules. Throwing rolls back the grant and the request update
+together. Only the outer result with `ok: true` confirms success. Use a fresh key per intent
+and reuse it on retry. An exact replay returns `ALREADY_APPLIED` without repeating the
+callback. Send notifications after commit.
+
+For a **reusable join link**, keep its secret digest, expiry, revocation and remaining uses in
+application storage. A link can create a pending request for the signed-in person. If granting
+access consumes a use, check the digest, tenant, club, expiry and revocation and decrement a
+positive balance in the same transaction as the grant. Require exactly one changed row.
+Rate-limit redemptions and bind the link record ID to the replay payload. A Rolebook
+[invitation](/docs/sharing/commands#invitations) targets one recipient.
+
+## Keep an admin when someone leaves
+
+Here an active club needs at least one eligible human with a permanent direct admin
+membership. The service owner does not count. The writer locks the club row, applies
+the change and lets the application check the resulting roster before commit.
+
+```ts group=clubs
+async function keepAdmin(tx: PostgresMembershipTransaction) {
+  if (!(await tx.apply()).ok) return;
+  const { clubId } = tx.payload as { clubId: string };
+  const admins = await tx.query(
+    `SELECT 1 FROM app.club_rolebook_member m
+     JOIN app.identity_projection p
+       ON p.tenant_id = m.tenant_id AND p.subject_type = m.subject_type AND p.id = m.subject_id
+     WHERE m.tenant_id = $1 AND m.resource_id = $2 AND m.subject_type = 'user'
+       AND m.role = 'admin' AND m.expires_at IS NULL AND p.eligible AND p.expires_at IS NULL
+     LIMIT 1 FOR SHARE OF p`,
+    [tx.context.tenantId, clubId],
+  );
+  if (admins.rowCount !== 1) throw new Error("Appoint another admin first");
+}
+
+async function leave(sessionUserId: string, clubId: string, key: string) {
+  return writer.execute({
+    context: { tenantId, actor: user(sessionUserId) },
+    operation: "leave-club", payload: { clubId },
+    command: { kind: "leave", resource: club(clubId), idempotencyKey: key },
+  }, keepAdmin);
+}
+```
+
+`leave` takes no target. It removes the actor's own live direct membership.
+Use the same callback and `{ clubId }` payload for `changeRole` and `revokeMember`.
+Close any generic command endpoint that could bypass the rule. The query reads the
+membership table generated for prefix `club`. Never edit it directly.
+
+Apply the same invariant to account bans and deletions. Lock affected clubs in a consistent
+order and check the remaining admins in the same serializable transaction as the
+[eligibility update](/docs/sharing-postgres#keep-accounts-in-sync). This example only counts
+nonexpiring accounts and memberships so a passing check cannot lapse with time.
+
+## List the clubs someone joined
+
+A member can retain read access after leaving, for example through a tenant role.
+Use [authorized keys](/docs/sharing-postgres/authorized-keys) to restrict a joined list
+to live direct memberships that also pass the full read decision.
+
+```ts group=clubs
+async function joined(sessionUserId: string) {
+  return reader.read({
+    context: { tenantId, actor: user(sessionUserId) },
+    type: "club", action: "read", directMembershipOnly: true,
+  }, async tx => {
+    const result = await tx.query(
+      `SELECT id, name FROM app.club
+       WHERE tenant_id = $1 AND id = ANY($2::text[]) ORDER BY name, id`,
+      [tx.context.tenantId, tx.resourceIds],
+    );
+    return result.rows;
+  });
+}
+```
+
+Ownership alone does not count. Keep both predicates even for an empty ID array.
+Wait for the read to resolve before returning rows. If the read examines more than
+2,000 candidates, it throws `AuthorizedKeyLimitError`. Never present a partial list as complete.
+
+## Rotate the service owner
+
+Provision a distinct eligible replacement service. Stop assigning new clubs to the old
+service and inventory every club it owns. Run the following in an authorized maintenance
+job with the **current owner** as actor and a stable key per handover.
+
+```ts group=clubs
+async function handOver(clubId: string, key: string) {
+  return sharing.forTenant({ tenantId, actor: service }).execute({
+    kind: "transferOwnership", resource: club(clubId),
+    to: { type: "service", id: "club-owner-v2" }, idempotencyKey: key,
+  });
+}
+```
+
+Check each result and verify the old service owns no remaining clubs before disabling it.
+If you disabled it early, restore its eligibility under an authorized recovery procedure
+and retry the transfer. Reinitializing the resource cannot replace its owner.
+See [transfer ownership](/docs/sharing/commands#transfer-ownership).
