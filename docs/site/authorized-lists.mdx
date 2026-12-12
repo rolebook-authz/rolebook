@@ -290,7 +290,10 @@ many rows. Unless catalog evidence and the current policy prove **every** mapped
 structurally valid, a page first validates the entire filtered tenant universe in batches of
 128, even before a cursor and beyond the first grant. Unbounded text point facts, arbitrary JSON
 and dynamic ancestry require this pass. Observable-only titles do not. Exact calls combine
-validation with traversal. A malformed resource fails the whole operation.
+validation with traversal. If a batch exceeds the remaining budget, `count` and `pageWithTotal`
+reject with `BUDGET_EXCEEDED` before validating the resources in that batch. A malformed resource
+detected earlier fails the operation with `RESOURCE_INVALID`. Neither failure returns partial
+results. [Test these failures separately](/docs/query-testkit#failures-are-compared-too).
 
 ## Choose database mode
 

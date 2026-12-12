@@ -235,6 +235,13 @@ transaction fault, name it per operation in `expectedRefusals`. That operation i
 and must reject with exactly that code. Never set it from an outcome you observed. When the reference
 itself fails, its failure takes precedence.
 
+Test malformed rows and budget exhaustion in separate fixtures. For example, with two matching
+rows and a checked PostgreSQL `scanBudget` of one, `page` can detect a malformed resource while
+`count` and `pageWithTotal` reject the oversized batch with `BUDGET_EXCEEDED`. If the oracle
+expects `RESOURCE_INVALID`, both exact calls produce `WRONG_FAILURE` even if you declared the
+budget refusals. Give malformed-row cases enough budget for every filtered candidate, including
+denied rows. Use valid resources when testing the budget itself.
+
 ## Check your harness with broken lists
 
 A comparison that always passes proves nothing. Before you trust a passing report, check that your

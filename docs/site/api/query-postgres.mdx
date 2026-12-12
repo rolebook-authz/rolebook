@@ -677,8 +677,10 @@ interface QueryExecutor {
 List-only adapters can implement these three methods. A checked `page` spends one unit per candidate,
 including denials. `count` counts all granted keys. `pageWithTotal` finds the requested page
 and counts the entire filtered authorized set in the same snapshot, including the prefix.
-In checked mode both exact calls refuse if the full candidate count exceeds budget. Separate calls always
-have independent snapshots and instants.
+In checked mode both exact calls check the size of each batch against the remaining budget
+before evaluating its rows. They can reject with `BUDGET_EXCEEDED` before reaching a malformed
+resource that `page` detects during validation. Separate calls always have independent snapshots
+and instants.
 
 ### `ListQuery`
 

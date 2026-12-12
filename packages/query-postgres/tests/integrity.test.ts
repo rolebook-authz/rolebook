@@ -146,7 +146,11 @@ postgres(
 		expect(driver.connects).toBe(connects);
 		expect(await run.checkKey(context, "foreign")).toBeNull();
 		expect((await run.checkKey(context, "ok"))?.allowed).toBe(true);
+		// The empty document ID fails page validation. Both exact calls see two
+		// candidates and reject the batch before decoding either one.
+		await expect(run.page({ context, size: 1 })).rejects.toThrow("RESOURCE_INVALID");
 		await expect(run.count({ context })).rejects.toThrow("BUDGET_EXCEEDED");
+		await expect(run.pageWithTotal({ context, size: 1 })).rejects.toThrow("BUDGET_EXCEEDED");
 		fault = "authority";
 		await expect(run.checkKey(context, "foreign")).rejects.toThrow("AUTHORITY_INVALID");
 		fault = "duplicate";
