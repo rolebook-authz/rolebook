@@ -1254,7 +1254,8 @@ Delegated operations are PostgreSQL only for now, on Better Auth's built-in Kyse
 before any SQL:
 
 - an installed `@rolebook/sharing` before 2.0.0, which has no audience-bound grant service ("need
-  @rolebook/sharing 2.0.0 or later"); without `delegated` the plugin works on Sharing 1.x and 2.x;
+  @rolebook/sharing 2.0.0 or later"); the SQLite kit can still use Sharing 1.x
+  without delegation. For PostgreSQL, [upgrade Sharing and its adapter together](/docs/sharing/delegated-authority#upgrading-to-sharing-200).
 - SQLite, `createDrizzleBetterAuthSharing()` and `createPrismaBetterAuthSharing()` ("PostgreSQL-only
   for now"); the Drizzle and Prisma factories refuse `delegated` before they read any other option,
   examine the binding, load a driver or check the installed Sharing version, whether it is an own

@@ -58,7 +58,7 @@
     },
     "packages/better-auth": {
       "name": "@rolebook/better-auth",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "dependencies": {
         "@rolebook/http": "workspace:*",
         "@rolebook/server": "workspace:*",
@@ -94,8 +94,8 @@
         "@rolebook/client": "^1.0.0",
         "@rolebook/core": "^1.0.0",
         "@rolebook/react": "^1.0.0",
-        "@rolebook/sharing": "^1.0.0",
-        "@rolebook/sharing-postgres": "^1.0.0",
+        "@rolebook/sharing": "^1.0.0 || ^2.0.0",
+        "@rolebook/sharing-postgres": "^1.2.0",
         "@rolebook/sharing-sqlite": "^1.0.0",
         "@rolebook/teams": "^1.0.0",
         "better-auth": ">=1.7.14 <1.8",
@@ -119,7 +119,7 @@
     },
     "packages/cli": {
       "name": "@rolebook/cli",
-      "version": "1.0.2",
+      "version": "1.1.0",
       "bin": {
         "rolebook": "./dist/bin.js",
       },
@@ -141,8 +141,8 @@
         "@rolebook/core": "^1.0.0",
         "@rolebook/guardrails": "^1.0.0",
         "@rolebook/migrate": "^1.0.0",
-        "@rolebook/sharing": "^1.0.0",
-        "@rolebook/sharing-postgres": "^1.0.0",
+        "@rolebook/sharing": "^1.0.0 || ^2.0.0",
+        "@rolebook/sharing-postgres": "^1.2.0",
         "@rolebook/sharing-sqlite": "^1.0.0",
       },
       "optionalPeers": [
@@ -154,7 +154,7 @@
     },
     "packages/client": {
       "name": "@rolebook/client",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "dependencies": {
         "@rolebook/http": "workspace:*",
       },
@@ -163,12 +163,12 @@
         "@rolebook/sharing": "workspace:*",
       },
       "peerDependencies": {
-        "@rolebook/sharing": "^1.0.0",
+        "@rolebook/sharing": "^1.0.0 || ^2.0.0",
       },
     },
     "packages/connector": {
       "name": "@rolebook/connector",
-      "version": "1.0.1",
+      "version": "1.1.0",
       "dependencies": {
         "@rolebook/connector-protocol": "workspace:*",
         "zod": "^4.6.7",
@@ -185,12 +185,12 @@
       },
       "peerDependencies": {
         "@rolebook/core": "^1.0.0",
-        "@rolebook/sharing": "^1.0.0",
+        "@rolebook/sharing": "^1.0.0 || ^2.0.0",
       },
     },
     "packages/connector-protocol": {
       "name": "@rolebook/connector-protocol",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "dependencies": {
         "zod": "^4.6.7",
       },
@@ -227,12 +227,12 @@
     },
     "packages/http": {
       "name": "@rolebook/http",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "devDependencies": {
         "@rolebook/sharing": "workspace:*",
       },
       "peerDependencies": {
-        "@rolebook/sharing": "^1.0.0",
+        "@rolebook/sharing": "^1.0.0 || ^2.0.0",
       },
     },
     "packages/migrate": {
@@ -254,7 +254,7 @@
     },
     "packages/react": {
       "name": "@rolebook/react",
-      "version": "1.1.1",
+      "version": "1.2.0",
       "devDependencies": {
         "@axe-core/playwright": "4.14.0",
         "@happy-dom/global-registrator": "21.0.4",
@@ -271,7 +271,7 @@
       },
       "peerDependencies": {
         "@rolebook/client": "^1.0.0",
-        "@rolebook/sharing": "^1.0.0",
+        "@rolebook/sharing": "^1.0.0 || ^2.0.0",
         "react": ">=18.3.0 <20",
       },
     },
@@ -281,7 +281,7 @@
     },
     "packages/server": {
       "name": "@rolebook/server",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "dependencies": {
         "@rolebook/http": "workspace:*",
       },
@@ -290,7 +290,7 @@
         "hono": "^4.13.23",
       },
       "peerDependencies": {
-        "@rolebook/sharing": "^1.0.0",
+        "@rolebook/sharing": "^1.0.0 || ^2.0.0",
         "hono": ">=4.12.34 <5",
       },
       "optionalPeers": [
@@ -299,7 +299,7 @@
     },
     "packages/sharing": {
       "name": "@rolebook/sharing",
-      "version": "1.1.0",
+      "version": "2.0.0",
       "dependencies": {
         "canonicalize": "5.1.0",
         "jose": "6.3.0",
@@ -311,20 +311,20 @@
     },
     "packages/sharing-better-auth": {
       "name": "@rolebook/sharing-better-auth",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "devDependencies": {
         "@rolebook/sharing": "workspace:*",
         "better-auth": "^1.7.7",
       },
       "peerDependencies": {
         "@rolebook/core": "^1.0.0",
-        "@rolebook/sharing": "^1.0.0",
+        "@rolebook/sharing": "^1.0.0 || ^2.0.0",
         "better-auth": ">=1.7.7 <2",
       },
     },
     "packages/sharing-clerk": {
       "name": "@rolebook/sharing-clerk",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "devDependencies": {
         "@clerk/backend": "^3.36.0",
         "@rolebook/sharing": "workspace:*",
@@ -336,7 +336,7 @@
       "peerDependencies": {
         "@clerk/backend": ">=3.17.0 <4",
         "@rolebook/core": "^1.0.0",
-        "@rolebook/sharing": "^1.0.0",
+        "@rolebook/sharing": "^1.0.0 || ^2.0.0",
         "@rolebook/sharing-postgres": "^1.0.0",
         "@rolebook/sharing-sqlite": "^1.0.0",
       },
@@ -347,7 +347,7 @@
     },
     "packages/sharing-postgres": {
       "name": "@rolebook/sharing-postgres",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "devDependencies": {
         "@electric-sql/pglite": "^0.5.8",
         "@prisma/client-runtime-utils": "7.10.1",
@@ -364,7 +364,7 @@
       "peerDependencies": {
         "@rolebook/core": "^1.0.0",
         "@rolebook/guardrails": "^1.0.0",
-        "@rolebook/sharing": "^1.0.0",
+        "@rolebook/sharing": "^1.2.0 || ^2.0.0",
         "postgres": "^3.4.9",
       },
       "optionalPeers": [
@@ -374,7 +374,7 @@
     },
     "packages/sharing-sqlite": {
       "name": "@rolebook/sharing-sqlite",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "devDependencies": {
         "@libsql/client": "^0.17.0",
         "@prisma/client-runtime-utils": "7.10.1",
@@ -390,7 +390,7 @@
         "@libsql/client": ">=0.17.0 <0.18.0",
         "@rolebook/core": "^1.0.0",
         "@rolebook/guardrails": "^1.0.0",
-        "@rolebook/sharing": "^1.0.0",
+        "@rolebook/sharing": "^1.0.0 || ^2.0.0",
       },
       "optionalPeers": [
         "@libsql/client",
@@ -399,7 +399,7 @@
     },
     "packages/sharing-testkit": {
       "name": "@rolebook/sharing-testkit",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "devDependencies": {
         "@rolebook/client": "workspace:*",
         "@rolebook/server": "workspace:*",
@@ -407,12 +407,12 @@
       },
       "peerDependencies": {
         "@rolebook/core": "^1.0.0",
-        "@rolebook/sharing": "^1.0.0",
+        "@rolebook/sharing": "^1.1.0 || ^2.0.0",
       },
     },
     "packages/sharing-workos": {
       "name": "@rolebook/sharing-workos",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "devDependencies": {
         "@rolebook/sharing": "workspace:*",
         "@rolebook/sharing-postgres": "workspace:*",
@@ -423,7 +423,7 @@
       },
       "peerDependencies": {
         "@rolebook/core": "^1.0.0",
-        "@rolebook/sharing": "^1.0.0",
+        "@rolebook/sharing": "^1.0.0 || ^2.0.0",
         "@rolebook/sharing-postgres": "^1.0.0",
         "@rolebook/sharing-sqlite": "^1.0.0",
         "@workos-inc/node": ">=11.0.0 <13",
@@ -435,7 +435,7 @@
     },
     "packages/teams": {
       "name": "@rolebook/teams",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "devDependencies": {
         "@electric-sql/pglite": "^0.5.8",
         "@rolebook/sharing": "workspace:*",
@@ -447,7 +447,7 @@
       },
       "peerDependencies": {
         "@rolebook/core": "^1.0.0",
-        "@rolebook/sharing": "^1.0.0",
+        "@rolebook/sharing": "^1.0.0 || ^2.0.0",
         "@rolebook/sharing-postgres": "^1.0.0",
         "@rolebook/sharing-sqlite": "^1.0.0",
       },

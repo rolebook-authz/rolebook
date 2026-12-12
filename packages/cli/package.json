@@ -1,6 +1,6 @@
 {
 	"name": "@rolebook/cli",
-	"version": "1.0.2",
+	"version": "1.1.0",
 	"description": "The rolebook command: set up Rolebook, check a setup, explain decisions, read and change access on your own Rolebook server, and run a local MCP server.",
 	"type": "module",
 	"sideEffects": false,
@@ -32,9 +32,9 @@
 		"pg": "^8.23.1"
 	},
 	"peerDependencies": {
-		"@rolebook/sharing": "^1.0.0",
+		"@rolebook/sharing": "^1.0.0 || ^2.0.0",
 		"@rolebook/core": "^1.0.0",
-		"@rolebook/sharing-postgres": "^1.0.0",
+		"@rolebook/sharing-postgres": "^1.2.0",
 		"@rolebook/sharing-sqlite": "^1.0.0",
 		"@rolebook/guardrails": "^1.0.0",
 		"@rolebook/migrate": "^1.0.0"
@@ -62,11 +62,7 @@
 	],
 	"publishConfig": {
 		"access": "public",
-		"provenance": true,
-		"peerDependencies": {
-			"@rolebook/sharing": "^1.0.0 || ^2.0.0",
-			"@rolebook/sharing-postgres": "^1.2.0"
-		}
+		"provenance": true
 	},
 	"peerDependenciesMeta": {
 		"@rolebook/sharing-postgres": {

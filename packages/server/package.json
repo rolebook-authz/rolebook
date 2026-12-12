@@ -1,6 +1,6 @@
 {
 	"name": "@rolebook/server",
-	"version": "1.1.0",
+	"version": "1.2.0",
 	"description": "Mountable fetch handler for the Rolebook Sharing HTTP API, with Hono and Next.js adapters.",
 	"type": "module",
 	"sideEffects": false,
@@ -40,7 +40,7 @@
 		"@rolebook/http": "workspace:*"
 	},
 	"peerDependencies": {
-		"@rolebook/sharing": "^1.0.0",
+		"@rolebook/sharing": "^1.0.0 || ^2.0.0",
 		"hono": ">=4.12.34 <5"
 	},
 	"peerDependenciesMeta": {
@@ -66,9 +66,6 @@
 	],
 	"publishConfig": {
 		"access": "public",
-		"provenance": true,
-		"peerDependencies": {
-			"@rolebook/sharing": "^1.0.0 || ^2.0.0"
-		}
+		"provenance": true
 	}
 }

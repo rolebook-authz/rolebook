@@ -98,8 +98,10 @@ still replays that receipt at the service that recorded it; retried at another s
 `idempotencyKey` answers `CONFLICT`, since the recorded intent names the recording service's
 audience.
 
-If you stay on Sharing 1.x, use at least 1.2.0 with `@rolebook/sharing-postgres` for membership
-transactions and at least 1.1.0 with `@rolebook/sharing-testkit`. Both packages also accept Sharing 2.x.
+Upgrade `@rolebook/sharing-postgres` to 1.2.0 and `@rolebook/sharing` to 2.0.0 together.
+The PostgreSQL adapter accepts `^1.2.0 || ^2.0.0`, but the last published Sharing 1.x is
+1.1.0. If you stay on that version, keep the PostgreSQL adapter and Better Auth PostgreSQL
+plugin on 1.1.x. Membership transactions and the new ORM kits require the upgrade.
 
 `@rolebook/better-auth` accepts Sharing 1.x and 2.x. Its delegated operations require Sharing 2.0.0
 or later. On Sharing 1.x, passing the `delegated` option makes the factory refuse with
