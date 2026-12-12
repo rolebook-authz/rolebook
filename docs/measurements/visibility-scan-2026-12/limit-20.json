@@ -1,0 +1,1280 @@
+{
+	"environment": {
+		"bun": "1.4.3",
+		"platform": "darwin 27.2.0",
+		"cpu": "Apple M1 Max",
+		"server": "18.7 (Homebrew)"
+	},
+	"traversals": 5,
+	"limit": 20,
+	"projects": 10000,
+	"seed": 166,
+	"results": [
+		{
+			"layout": "mixed",
+			"publicProjects": 5000,
+			"method": "listAccessible",
+			"pageMs": {
+				"samples": 1255,
+				"p50": 9.41,
+				"p95": 17.1,
+				"max": 62.1
+			},
+			"runs": [
+				{
+					"calls": 251,
+					"matched": 5000,
+					"emptyContinuations": 0,
+					"partialContinuations": 0,
+					"finalRows": 0,
+					"scanned": 10000,
+					"batches": 251,
+					"scanCaps": 0,
+					"statements": 10793,
+					"firstMatch": {
+						"call": 1,
+						"ms": 20.26
+					},
+					"firstLimit": {
+						"call": 1,
+						"ms": 20.26
+					},
+					"totalMs": 3334.13
+				},
+				{
+					"calls": 251,
+					"matched": 5000,
+					"emptyContinuations": 0,
+					"partialContinuations": 0,
+					"finalRows": 0,
+					"scanned": 10000,
+					"batches": 251,
+					"scanCaps": 0,
+					"statements": 10793,
+					"firstMatch": {
+						"call": 1,
+						"ms": 17.46
+					},
+					"firstLimit": {
+						"call": 1,
+						"ms": 17.46
+					},
+					"totalMs": 3211.49
+				},
+				{
+					"calls": 251,
+					"matched": 5000,
+					"emptyContinuations": 0,
+					"partialContinuations": 0,
+					"finalRows": 0,
+					"scanned": 10000,
+					"batches": 251,
+					"scanCaps": 0,
+					"statements": 10793,
+					"firstMatch": {
+						"call": 1,
+						"ms": 17.69
+					},
+					"firstLimit": {
+						"call": 1,
+						"ms": 17.69
+					},
+					"totalMs": 2567.24
+				},
+				{
+					"calls": 251,
+					"matched": 5000,
+					"emptyContinuations": 0,
+					"partialContinuations": 0,
+					"finalRows": 0,
+					"scanned": 10000,
+					"batches": 251,
+					"scanCaps": 0,
+					"statements": 10793,
+					"firstMatch": {
+						"call": 1,
+						"ms": 16.57
+					},
+					"firstLimit": {
+						"call": 1,
+						"ms": 16.57
+					},
+					"totalMs": 1780.17
+				},
+				{
+					"calls": 251,
+					"matched": 5000,
+					"emptyContinuations": 0,
+					"partialContinuations": 0,
+					"finalRows": 0,
+					"scanned": 10000,
+					"batches": 251,
+					"scanCaps": 0,
+					"statements": 10793,
+					"firstMatch": {
+						"call": 1,
+						"ms": 18.51
+					},
+					"firstLimit": {
+						"call": 1,
+						"ms": 18.51
+					},
+					"totalMs": 1760.01
+				}
+			]
+		},
+		{
+			"layout": "mixed",
+			"publicProjects": 5000,
+			"method": "listAccess",
+			"pageMs": {
+				"samples": 1255,
+				"p50": 5.3,
+				"p95": 16.51,
+				"max": 18.4
+			},
+			"runs": [
+				{
+					"calls": 251,
+					"matched": 5000,
+					"emptyContinuations": 0,
+					"partialContinuations": 0,
+					"finalRows": 0,
+					"scanned": 10000,
+					"batches": 251,
+					"scanCaps": 0,
+					"statements": 10793,
+					"firstMatch": {
+						"call": 1,
+						"ms": 18.4
+					},
+					"firstLimit": {
+						"call": 1,
+						"ms": 18.4
+					},
+					"totalMs": 1742.49
+				},
+				{
+					"calls": 251,
+					"matched": 5000,
+					"emptyContinuations": 0,
+					"partialContinuations": 0,
+					"finalRows": 0,
+					"scanned": 10000,
+					"batches": 251,
+					"scanCaps": 0,
+					"statements": 10793,
+					"firstMatch": {
+						"call": 1,
+						"ms": 16.36
+					},
+					"firstLimit": {
+						"call": 1,
+						"ms": 16.36
+					},
+					"totalMs": 1790.41
+				},
+				{
+					"calls": 251,
+					"matched": 5000,
+					"emptyContinuations": 0,
+					"partialContinuations": 0,
+					"finalRows": 0,
+					"scanned": 10000,
+					"batches": 251,
+					"scanCaps": 0,
+					"statements": 10793,
+					"firstMatch": {
+						"call": 1,
+						"ms": 16.65
+					},
+					"firstLimit": {
+						"call": 1,
+						"ms": 16.65
+					},
+					"totalMs": 1659.02
+				},
+				{
+					"calls": 251,
+					"matched": 5000,
+					"emptyContinuations": 0,
+					"partialContinuations": 0,
+					"finalRows": 0,
+					"scanned": 10000,
+					"batches": 251,
+					"scanCaps": 0,
+					"statements": 10793,
+					"firstMatch": {
+						"call": 1,
+						"ms": 15.38
+					},
+					"firstLimit": {
+						"call": 1,
+						"ms": 15.38
+					},
+					"totalMs": 1683.69
+				},
+				{
+					"calls": 251,
+					"matched": 5000,
+					"emptyContinuations": 0,
+					"partialContinuations": 0,
+					"finalRows": 0,
+					"scanned": 10000,
+					"batches": 251,
+					"scanCaps": 0,
+					"statements": 10793,
+					"firstMatch": {
+						"call": 1,
+						"ms": 15.52
+					},
+					"firstLimit": {
+						"call": 1,
+						"ms": 15.52
+					},
+					"totalMs": 1691.49
+				}
+			]
+		},
+		{
+			"layout": "mixed",
+			"publicProjects": 1000,
+			"method": "listAccessible",
+			"pageMs": {
+				"samples": 255,
+				"p50": 11.14,
+				"p95": 35.11,
+				"max": 92.59
+			},
+			"runs": [
+				{
+					"calls": 51,
+					"matched": 1000,
+					"emptyContinuations": 0,
+					"partialContinuations": 0,
+					"finalRows": 0,
+					"scanned": 10000,
+					"batches": 108,
+					"scanCaps": 0,
+					"statements": 3447,
+					"firstMatch": {
+						"call": 1,
+						"ms": 48.37
+					},
+					"firstLimit": {
+						"call": 1,
+						"ms": 48.37
+					},
+					"totalMs": 783.98
+				},
+				{
+					"calls": 51,
+					"matched": 1000,
+					"emptyContinuations": 0,
+					"partialContinuations": 0,
+					"finalRows": 0,
+					"scanned": 10000,
+					"batches": 108,
+					"scanCaps": 0,
+					"statements": 3447,
+					"firstMatch": {
+						"call": 1,
+						"ms": 92.59
+					},
+					"firstLimit": {
+						"call": 1,
+						"ms": 92.59
+					},
+					"totalMs": 736.37
+				},
+				{
+					"calls": 51,
+					"matched": 1000,
+					"emptyContinuations": 0,
+					"partialContinuations": 0,
+					"finalRows": 0,
+					"scanned": 10000,
+					"batches": 108,
+					"scanCaps": 0,
+					"statements": 3447,
+					"firstMatch": {
+						"call": 1,
+						"ms": 49.5
+					},
+					"firstLimit": {
+						"call": 1,
+						"ms": 49.5
+					},
+					"totalMs": 717.43
+				},
+				{
+					"calls": 51,
+					"matched": 1000,
+					"emptyContinuations": 0,
+					"partialContinuations": 0,
+					"finalRows": 0,
+					"scanned": 10000,
+					"batches": 108,
+					"scanCaps": 0,
+					"statements": 3447,
+					"firstMatch": {
+						"call": 1,
+						"ms": 49.15
+					},
+					"firstLimit": {
+						"call": 1,
+						"ms": 49.15
+					},
+					"totalMs": 907.41
+				},
+				{
+					"calls": 51,
+					"matched": 1000,
+					"emptyContinuations": 0,
+					"partialContinuations": 0,
+					"finalRows": 0,
+					"scanned": 10000,
+					"batches": 108,
+					"scanCaps": 0,
+					"statements": 3447,
+					"firstMatch": {
+						"call": 1,
+						"ms": 53.49
+					},
+					"firstLimit": {
+						"call": 1,
+						"ms": 53.49
+					},
+					"totalMs": 756.42
+				}
+			]
+		},
+		{
+			"layout": "mixed",
+			"publicProjects": 1000,
+			"method": "listAccess",
+			"pageMs": {
+				"samples": 255,
+				"p50": 13.31,
+				"p95": 38.21,
+				"max": 108.15
+			},
+			"runs": [
+				{
+					"calls": 51,
+					"matched": 1000,
+					"emptyContinuations": 0,
+					"partialContinuations": 0,
+					"finalRows": 0,
+					"scanned": 10000,
+					"batches": 108,
+					"scanCaps": 0,
+					"statements": 3447,
+					"firstMatch": {
+						"call": 1,
+						"ms": 53.38
+					},
+					"firstLimit": {
+						"call": 1,
+						"ms": 53.38
+					},
+					"totalMs": 859.17
+				},
+				{
+					"calls": 51,
+					"matched": 1000,
+					"emptyContinuations": 0,
+					"partialContinuations": 0,
+					"finalRows": 0,
+					"scanned": 10000,
+					"batches": 108,
+					"scanCaps": 0,
+					"statements": 3447,
+					"firstMatch": {
+						"call": 1,
+						"ms": 53.14
+					},
+					"firstLimit": {
+						"call": 1,
+						"ms": 53.14
+					},
+					"totalMs": 836.55
+				},
+				{
+					"calls": 51,
+					"matched": 1000,
+					"emptyContinuations": 0,
+					"partialContinuations": 0,
+					"finalRows": 0,
+					"scanned": 10000,
+					"batches": 108,
+					"scanCaps": 0,
+					"statements": 3447,
+					"firstMatch": {
+						"call": 1,
+						"ms": 50.09
+					},
+					"firstLimit": {
+						"call": 1,
+						"ms": 50.09
+					},
+					"totalMs": 1007.3
+				},
+				{
+					"calls": 51,
+					"matched": 1000,
+					"emptyContinuations": 0,
+					"partialContinuations": 0,
+					"finalRows": 0,
+					"scanned": 10000,
+					"batches": 108,
+					"scanCaps": 0,
+					"statements": 3447,
+					"firstMatch": {
+						"call": 1,
+						"ms": 53.42
+					},
+					"firstLimit": {
+						"call": 1,
+						"ms": 53.42
+					},
+					"totalMs": 891.98
+				},
+				{
+					"calls": 51,
+					"matched": 1000,
+					"emptyContinuations": 0,
+					"partialContinuations": 0,
+					"finalRows": 0,
+					"scanned": 10000,
+					"batches": 108,
+					"scanCaps": 0,
+					"statements": 3447,
+					"firstMatch": {
+						"call": 1,
+						"ms": 52.3
+					},
+					"firstLimit": {
+						"call": 1,
+						"ms": 52.3
+					},
+					"totalMs": 900.45
+				}
+			]
+		},
+		{
+			"layout": "mixed",
+			"publicProjects": 100,
+			"method": "listAccessible",
+			"pageMs": {
+				"samples": 30,
+				"p50": 65.15,
+				"p95": 154.29,
+				"max": 165.48
+			},
+			"runs": [
+				{
+					"calls": 6,
+					"matched": 100,
+					"emptyContinuations": 0,
+					"partialContinuations": 2,
+					"finalRows": 8,
+					"scanned": 10000,
+					"batches": 57,
+					"scanCaps": 2,
+					"statements": 1380,
+					"firstMatch": {
+						"call": 1,
+						"ms": 154.29
+					},
+					"firstLimit": {
+						"call": 2,
+						"ms": 221.41
+					},
+					"totalMs": 448.46
+				},
+				{
+					"calls": 6,
+					"matched": 100,
+					"emptyContinuations": 0,
+					"partialContinuations": 2,
+					"finalRows": 8,
+					"scanned": 10000,
+					"batches": 57,
+					"scanCaps": 2,
+					"statements": 1380,
+					"firstMatch": {
+						"call": 1,
+						"ms": 165.48
+					},
+					"firstLimit": {
+						"call": 2,
+						"ms": 231.02
+					},
+					"totalMs": 440.04
+				},
+				{
+					"calls": 6,
+					"matched": 100,
+					"emptyContinuations": 0,
+					"partialContinuations": 2,
+					"finalRows": 8,
+					"scanned": 10000,
+					"batches": 57,
+					"scanCaps": 2,
+					"statements": 1380,
+					"firstMatch": {
+						"call": 1,
+						"ms": 151.84
+					},
+					"firstLimit": {
+						"call": 2,
+						"ms": 216.61
+					},
+					"totalMs": 443.23
+				},
+				{
+					"calls": 6,
+					"matched": 100,
+					"emptyContinuations": 0,
+					"partialContinuations": 2,
+					"finalRows": 8,
+					"scanned": 10000,
+					"batches": 57,
+					"scanCaps": 2,
+					"statements": 1380,
+					"firstMatch": {
+						"call": 1,
+						"ms": 152.8
+					},
+					"firstLimit": {
+						"call": 2,
+						"ms": 218.48
+					},
+					"totalMs": 425.72
+				},
+				{
+					"calls": 6,
+					"matched": 100,
+					"emptyContinuations": 0,
+					"partialContinuations": 2,
+					"finalRows": 8,
+					"scanned": 10000,
+					"batches": 57,
+					"scanCaps": 2,
+					"statements": 1380,
+					"firstMatch": {
+						"call": 1,
+						"ms": 153.44
+					},
+					"firstLimit": {
+						"call": 2,
+						"ms": 219.73
+					},
+					"totalMs": 428.24
+				}
+			]
+		},
+		{
+			"layout": "mixed",
+			"publicProjects": 100,
+			"method": "listAccess",
+			"pageMs": {
+				"samples": 30,
+				"p50": 82.03,
+				"p95": 181.47,
+				"max": 204.32
+			},
+			"runs": [
+				{
+					"calls": 6,
+					"matched": 100,
+					"emptyContinuations": 0,
+					"partialContinuations": 2,
+					"finalRows": 8,
+					"scanned": 10000,
+					"batches": 57,
+					"scanCaps": 2,
+					"statements": 1380,
+					"firstMatch": {
+						"call": 1,
+						"ms": 169.45
+					},
+					"firstLimit": {
+						"call": 2,
+						"ms": 284.18
+					},
+					"totalMs": 592.13
+				},
+				{
+					"calls": 6,
+					"matched": 100,
+					"emptyContinuations": 0,
+					"partialContinuations": 2,
+					"finalRows": 8,
+					"scanned": 10000,
+					"batches": 57,
+					"scanCaps": 2,
+					"statements": 1380,
+					"firstMatch": {
+						"call": 1,
+						"ms": 204.32
+					},
+					"firstLimit": {
+						"call": 2,
+						"ms": 294.47
+					},
+					"totalMs": 603.5
+				},
+				{
+					"calls": 6,
+					"matched": 100,
+					"emptyContinuations": 0,
+					"partialContinuations": 2,
+					"finalRows": 8,
+					"scanned": 10000,
+					"batches": 57,
+					"scanCaps": 2,
+					"statements": 1380,
+					"firstMatch": {
+						"call": 1,
+						"ms": 171.24
+					},
+					"firstLimit": {
+						"call": 2,
+						"ms": 253.27
+					},
+					"totalMs": 560.81
+				},
+				{
+					"calls": 6,
+					"matched": 100,
+					"emptyContinuations": 0,
+					"partialContinuations": 2,
+					"finalRows": 8,
+					"scanned": 10000,
+					"batches": 57,
+					"scanCaps": 2,
+					"statements": 1380,
+					"firstMatch": {
+						"call": 1,
+						"ms": 181.47
+					},
+					"firstLimit": {
+						"call": 2,
+						"ms": 260.87
+					},
+					"totalMs": 511.79
+				},
+				{
+					"calls": 6,
+					"matched": 100,
+					"emptyContinuations": 0,
+					"partialContinuations": 2,
+					"finalRows": 8,
+					"scanned": 10000,
+					"batches": 57,
+					"scanCaps": 2,
+					"statements": 1380,
+					"firstMatch": {
+						"call": 1,
+						"ms": 179.47
+					},
+					"firstLimit": {
+						"call": 2,
+						"ms": 288.7
+					},
+					"totalMs": 570.9
+				}
+			]
+		},
+		{
+			"layout": "mixed",
+			"publicProjects": 10,
+			"method": "listAccessible",
+			"pageMs": {
+				"samples": 25,
+				"p50": 63.27,
+				"p95": 150.8,
+				"max": 155.31
+			},
+			"runs": [
+				{
+					"calls": 5,
+					"matched": 10,
+					"emptyContinuations": 0,
+					"partialContinuations": 4,
+					"finalRows": 2,
+					"scanned": 10000,
+					"batches": 55,
+					"scanCaps": 4,
+					"statements": 1315,
+					"firstMatch": {
+						"call": 1,
+						"ms": 155.31
+					},
+					"firstLimit": null,
+					"totalMs": 430.63
+				},
+				{
+					"calls": 5,
+					"matched": 10,
+					"emptyContinuations": 0,
+					"partialContinuations": 4,
+					"finalRows": 2,
+					"scanned": 10000,
+					"batches": 55,
+					"scanCaps": 4,
+					"statements": 1315,
+					"firstMatch": {
+						"call": 1,
+						"ms": 150
+					},
+					"firstLimit": null,
+					"totalMs": 403.27
+				},
+				{
+					"calls": 5,
+					"matched": 10,
+					"emptyContinuations": 0,
+					"partialContinuations": 4,
+					"finalRows": 2,
+					"scanned": 10000,
+					"batches": 55,
+					"scanCaps": 4,
+					"statements": 1315,
+					"firstMatch": {
+						"call": 1,
+						"ms": 150.8
+					},
+					"firstLimit": null,
+					"totalMs": 400.5
+				},
+				{
+					"calls": 5,
+					"matched": 10,
+					"emptyContinuations": 0,
+					"partialContinuations": 4,
+					"finalRows": 2,
+					"scanned": 10000,
+					"batches": 55,
+					"scanCaps": 4,
+					"statements": 1315,
+					"firstMatch": {
+						"call": 1,
+						"ms": 147.12
+					},
+					"firstLimit": null,
+					"totalMs": 397.59
+				},
+				{
+					"calls": 5,
+					"matched": 10,
+					"emptyContinuations": 0,
+					"partialContinuations": 4,
+					"finalRows": 2,
+					"scanned": 10000,
+					"batches": 55,
+					"scanCaps": 4,
+					"statements": 1315,
+					"firstMatch": {
+						"call": 1,
+						"ms": 142.59
+					},
+					"firstLimit": null,
+					"totalMs": 389.02
+				}
+			]
+		},
+		{
+			"layout": "mixed",
+			"publicProjects": 10,
+			"method": "listAccess",
+			"pageMs": {
+				"samples": 25,
+				"p50": 77.49,
+				"p95": 161.39,
+				"max": 229.14
+			},
+			"runs": [
+				{
+					"calls": 5,
+					"matched": 10,
+					"emptyContinuations": 0,
+					"partialContinuations": 4,
+					"finalRows": 2,
+					"scanned": 10000,
+					"batches": 55,
+					"scanCaps": 4,
+					"statements": 1315,
+					"firstMatch": {
+						"call": 1,
+						"ms": 160.97
+					},
+					"firstLimit": null,
+					"totalMs": 460.06
+				},
+				{
+					"calls": 5,
+					"matched": 10,
+					"emptyContinuations": 0,
+					"partialContinuations": 4,
+					"finalRows": 2,
+					"scanned": 10000,
+					"batches": 55,
+					"scanCaps": 4,
+					"statements": 1315,
+					"firstMatch": {
+						"call": 1,
+						"ms": 161.39
+					},
+					"firstLimit": null,
+					"totalMs": 463.4
+				},
+				{
+					"calls": 5,
+					"matched": 10,
+					"emptyContinuations": 0,
+					"partialContinuations": 4,
+					"finalRows": 2,
+					"scanned": 10000,
+					"batches": 55,
+					"scanCaps": 4,
+					"statements": 1315,
+					"firstMatch": {
+						"call": 1,
+						"ms": 161.35
+					},
+					"firstLimit": null,
+					"totalMs": 464.42
+				},
+				{
+					"calls": 5,
+					"matched": 10,
+					"emptyContinuations": 0,
+					"partialContinuations": 4,
+					"finalRows": 2,
+					"scanned": 10000,
+					"batches": 55,
+					"scanCaps": 4,
+					"statements": 1315,
+					"firstMatch": {
+						"call": 1,
+						"ms": 229.14
+					},
+					"firstLimit": null,
+					"totalMs": 538.31
+				},
+				{
+					"calls": 5,
+					"matched": 10,
+					"emptyContinuations": 0,
+					"partialContinuations": 4,
+					"finalRows": 2,
+					"scanned": 10000,
+					"batches": 55,
+					"scanCaps": 4,
+					"statements": 1315,
+					"firstMatch": {
+						"call": 1,
+						"ms": 160.34
+					},
+					"firstLimit": null,
+					"totalMs": 500.54
+				}
+			]
+		},
+		{
+			"layout": "tail",
+			"publicProjects": 100,
+			"method": "listAccessible",
+			"pageMs": {
+				"samples": 45,
+				"p50": 71.96,
+				"p95": 176.24,
+				"max": 202.34
+			},
+			"runs": [
+				{
+					"calls": 9,
+					"matched": 100,
+					"emptyContinuations": 4,
+					"partialContinuations": 0,
+					"finalRows": 20,
+					"scanned": 10000,
+					"batches": 59,
+					"scanCaps": 4,
+					"statements": 1487,
+					"firstMatch": {
+						"call": 5,
+						"ms": 676.6
+					},
+					"firstLimit": {
+						"call": 5,
+						"ms": 676.6
+					},
+					"totalMs": 748
+				},
+				{
+					"calls": 9,
+					"matched": 100,
+					"emptyContinuations": 4,
+					"partialContinuations": 0,
+					"finalRows": 20,
+					"scanned": 10000,
+					"batches": 59,
+					"scanCaps": 4,
+					"statements": 1487,
+					"firstMatch": {
+						"call": 5,
+						"ms": 603.8
+					},
+					"firstLimit": {
+						"call": 5,
+						"ms": 603.8
+					},
+					"totalMs": 633.6
+				},
+				{
+					"calls": 9,
+					"matched": 100,
+					"emptyContinuations": 4,
+					"partialContinuations": 0,
+					"finalRows": 20,
+					"scanned": 10000,
+					"batches": 59,
+					"scanCaps": 4,
+					"statements": 1487,
+					"firstMatch": {
+						"call": 5,
+						"ms": 462.18
+					},
+					"firstLimit": {
+						"call": 5,
+						"ms": 462.18
+					},
+					"totalMs": 490.85
+				},
+				{
+					"calls": 9,
+					"matched": 100,
+					"emptyContinuations": 4,
+					"partialContinuations": 0,
+					"finalRows": 20,
+					"scanned": 10000,
+					"batches": 59,
+					"scanCaps": 4,
+					"statements": 1487,
+					"firstMatch": {
+						"call": 5,
+						"ms": 463.02
+					},
+					"firstLimit": {
+						"call": 5,
+						"ms": 463.02
+					},
+					"totalMs": 489.27
+				},
+				{
+					"calls": 9,
+					"matched": 100,
+					"emptyContinuations": 4,
+					"partialContinuations": 0,
+					"finalRows": 20,
+					"scanned": 10000,
+					"batches": 59,
+					"scanCaps": 4,
+					"statements": 1487,
+					"firstMatch": {
+						"call": 5,
+						"ms": 488.32
+					},
+					"firstLimit": {
+						"call": 5,
+						"ms": 488.32
+					},
+					"totalMs": 513.17
+				}
+			]
+		},
+		{
+			"layout": "tail",
+			"publicProjects": 100,
+			"method": "listAccess",
+			"pageMs": {
+				"samples": 45,
+				"p50": 80.87,
+				"p95": 172.03,
+				"max": 185.64
+			},
+			"runs": [
+				{
+					"calls": 9,
+					"matched": 100,
+					"emptyContinuations": 4,
+					"partialContinuations": 0,
+					"finalRows": 20,
+					"scanned": 10000,
+					"batches": 59,
+					"scanCaps": 4,
+					"statements": 1487,
+					"firstMatch": {
+						"call": 5,
+						"ms": 541.05
+					},
+					"firstLimit": {
+						"call": 5,
+						"ms": 541.05
+					},
+					"totalMs": 562.58
+				},
+				{
+					"calls": 9,
+					"matched": 100,
+					"emptyContinuations": 4,
+					"partialContinuations": 0,
+					"finalRows": 20,
+					"scanned": 10000,
+					"batches": 59,
+					"scanCaps": 4,
+					"statements": 1487,
+					"firstMatch": {
+						"call": 5,
+						"ms": 525.19
+					},
+					"firstLimit": {
+						"call": 5,
+						"ms": 525.19
+					},
+					"totalMs": 549.09
+				},
+				{
+					"calls": 9,
+					"matched": 100,
+					"emptyContinuations": 4,
+					"partialContinuations": 0,
+					"finalRows": 20,
+					"scanned": 10000,
+					"batches": 59,
+					"scanCaps": 4,
+					"statements": 1487,
+					"firstMatch": {
+						"call": 5,
+						"ms": 500.35
+					},
+					"firstLimit": {
+						"call": 5,
+						"ms": 500.35
+					},
+					"totalMs": 521.87
+				},
+				{
+					"calls": 9,
+					"matched": 100,
+					"emptyContinuations": 4,
+					"partialContinuations": 0,
+					"finalRows": 20,
+					"scanned": 10000,
+					"batches": 59,
+					"scanCaps": 4,
+					"statements": 1487,
+					"firstMatch": {
+						"call": 5,
+						"ms": 504.25
+					},
+					"firstLimit": {
+						"call": 5,
+						"ms": 504.25
+					},
+					"totalMs": 524.46
+				},
+				{
+					"calls": 9,
+					"matched": 100,
+					"emptyContinuations": 4,
+					"partialContinuations": 0,
+					"finalRows": 20,
+					"scanned": 10000,
+					"batches": 59,
+					"scanCaps": 4,
+					"statements": 1487,
+					"firstMatch": {
+						"call": 5,
+						"ms": 518.38
+					},
+					"firstLimit": {
+						"call": 5,
+						"ms": 518.38
+					},
+					"totalMs": 543.31
+				}
+			]
+		},
+		{
+			"layout": "none",
+			"publicProjects": 0,
+			"method": "listAccessible",
+			"pageMs": {
+				"samples": 25,
+				"p50": 75.28,
+				"p95": 162.38,
+				"max": 169.81
+			},
+			"runs": [
+				{
+					"calls": 5,
+					"matched": 0,
+					"emptyContinuations": 4,
+					"partialContinuations": 0,
+					"finalRows": 0,
+					"scanned": 10000,
+					"batches": 55,
+					"scanCaps": 4,
+					"statements": 1315,
+					"firstMatch": null,
+					"firstLimit": null,
+					"totalMs": 449.29
+				},
+				{
+					"calls": 5,
+					"matched": 0,
+					"emptyContinuations": 4,
+					"partialContinuations": 0,
+					"finalRows": 0,
+					"scanned": 10000,
+					"batches": 55,
+					"scanCaps": 4,
+					"statements": 1315,
+					"firstMatch": null,
+					"firstLimit": null,
+					"totalMs": 437.84
+				},
+				{
+					"calls": 5,
+					"matched": 0,
+					"emptyContinuations": 4,
+					"partialContinuations": 0,
+					"finalRows": 0,
+					"scanned": 10000,
+					"batches": 55,
+					"scanCaps": 4,
+					"statements": 1315,
+					"firstMatch": null,
+					"firstLimit": null,
+					"totalMs": 435.49
+				},
+				{
+					"calls": 5,
+					"matched": 0,
+					"emptyContinuations": 4,
+					"partialContinuations": 0,
+					"finalRows": 0,
+					"scanned": 10000,
+					"batches": 55,
+					"scanCaps": 4,
+					"statements": 1315,
+					"firstMatch": null,
+					"firstLimit": null,
+					"totalMs": 490.76
+				},
+				{
+					"calls": 5,
+					"matched": 0,
+					"emptyContinuations": 4,
+					"partialContinuations": 0,
+					"finalRows": 0,
+					"scanned": 10000,
+					"batches": 55,
+					"scanCaps": 4,
+					"statements": 1315,
+					"firstMatch": null,
+					"firstLimit": null,
+					"totalMs": 456.26
+				}
+			]
+		},
+		{
+			"layout": "none",
+			"publicProjects": 0,
+			"method": "listAccess",
+			"pageMs": {
+				"samples": 25,
+				"p50": 73.27,
+				"p95": 158.79,
+				"max": 167.28
+			},
+			"runs": [
+				{
+					"calls": 5,
+					"matched": 0,
+					"emptyContinuations": 4,
+					"partialContinuations": 0,
+					"finalRows": 0,
+					"scanned": 10000,
+					"batches": 55,
+					"scanCaps": 4,
+					"statements": 1315,
+					"firstMatch": null,
+					"firstLimit": null,
+					"totalMs": 446.8
+				},
+				{
+					"calls": 5,
+					"matched": 0,
+					"emptyContinuations": 4,
+					"partialContinuations": 0,
+					"finalRows": 0,
+					"scanned": 10000,
+					"batches": 55,
+					"scanCaps": 4,
+					"statements": 1315,
+					"firstMatch": null,
+					"firstLimit": null,
+					"totalMs": 442.09
+				},
+				{
+					"calls": 5,
+					"matched": 0,
+					"emptyContinuations": 4,
+					"partialContinuations": 0,
+					"finalRows": 0,
+					"scanned": 10000,
+					"batches": 55,
+					"scanCaps": 4,
+					"statements": 1315,
+					"firstMatch": null,
+					"firstLimit": null,
+					"totalMs": 450.88
+				},
+				{
+					"calls": 5,
+					"matched": 0,
+					"emptyContinuations": 4,
+					"partialContinuations": 0,
+					"finalRows": 0,
+					"scanned": 10000,
+					"batches": 55,
+					"scanCaps": 4,
+					"statements": 1315,
+					"firstMatch": null,
+					"firstLimit": null,
+					"totalMs": 474.84
+				},
+				{
+					"calls": 5,
+					"matched": 0,
+					"emptyContinuations": 4,
+					"partialContinuations": 0,
+					"finalRows": 0,
+					"scanned": 10000,
+					"batches": 55,
+					"scanCaps": 4,
+					"statements": 1315,
+					"firstMatch": null,
+					"firstLimit": null,
+					"totalMs": 458.65
+				}
+			]
+		}
+	]
+}

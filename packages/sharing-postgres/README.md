@@ -832,6 +832,11 @@ Eligibility grants no implicit role. Use `local.projection` for membership trans
   95 at limit 100; typically 0.1–0.15 s, at most 1.33 s observed. `bun run bench:strict-page` reproduces it with
   `ROLEBOOK_POSTGRES_TEST_URL` set. An application row with no ownership row (never initialized) is
   never a candidate.
+- **Sparse visibility.** With a tenant-wide conditional grant, the position of public projects
+  affects how many calls precede the first match. In a 10,000-project benchmark with 1% public,
+  the first match appeared on call one with shuffled IDs and call five with public IDs at the end.
+  Run `bun run bench:visibility 5 20 10000` with `ROLEBOOK_POSTGRES_TEST_URL` set to a test database.
+  See the [measurements and reproduction steps](../../docs/measurements/visibility-scan-2026-12.md).
 
 ## Migration and pagination regression coverage
 
