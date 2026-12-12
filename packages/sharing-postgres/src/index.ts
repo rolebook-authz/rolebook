@@ -199,6 +199,7 @@ export {
 export { AuthorizedKeyLimitError } from "@rolebook/sharing";
 export {
 	createPostgresAuthorizedKeyReader,
+	MAX_AUTHORIZED_KEY_INPUT,
 	type PostgresAuthorizedKeyReader,
 	type PostgresAuthorizedKeyTransaction,
 } from "./authorized-keys.js";

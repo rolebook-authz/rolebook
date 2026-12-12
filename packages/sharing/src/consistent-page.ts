@@ -40,6 +40,7 @@ import {
 } from "./hierarchy-runtime.js";
 import { isHierarchyUnavailableError } from "./hierarchy-structure.js";
 import { synchronizedProjectionSources } from "./internal/projection-sources.js";
+import { strictId } from "./named-query-registry.js";
 import type { PolicyStore } from "./policy-store.js";
 import { captureRef, captureRequestingPrincipals, sameRef } from "./refs.js";
 import type {
@@ -94,7 +95,27 @@ export interface PageDeadline {
 	readonly signal: AbortSignal;
 }
 
+/** Alternate sources for complete reads. Never passed as hints to a general listing adapter. */
+export interface AuthorizedKeySelection {
+	readonly directMembershipOnly: boolean;
+	readonly resourceIds?: readonly string[];
+}
+
+export type KeyCandidateReader = (
+	request: Parameters<SharingAdapter["listCandidates"]>[0],
+	selection: AuthorizedKeySelection | undefined,
+) => ReturnType<SharingAdapter["listCandidates"]>;
+
+// Keep the narrower source private to the open page. An adapter that cannot prove the
+// requested selection must never silently use the ordinary candidate scan.
+const keySources = new WeakMap<ConsistentPage, KeyCandidateReader>();
+
+export function keyCandidateReader(page: ConsistentPage): KeyCandidateReader | undefined {
+	return keySources.get(page);
+}
+
 export interface PageBackendSession {
+	readonly listKeyCandidates?: KeyCandidateReader;
 	/** Bind driver-specific reads to this exact page. The disposer runs before sealing. */
 	bindPage?(page: ConsistentPage): () => void;
 	/** Replace external team hints with the directory lineage used by this snapshot's SQL. */
@@ -219,6 +240,24 @@ function denseArray(value: unknown, max: number): readonly unknown[] | undefined
 		items.push(descriptor.value);
 	}
 	return items;
+}
+
+/** Snapshot all caller input before the first await. An empty selection stays empty. */
+export function captureKeySelection(
+	request: Readonly<Record<string, unknown>>,
+): AuthorizedKeySelection | undefined {
+	const direct = request.directMembershipOnly;
+	if (Object.hasOwn(request, "directMembershipOnly") && typeof direct !== "boolean")
+		throw new TypeError("directMembershipOnly must be a boolean");
+	if (!Object.hasOwn(request, "resourceIds"))
+		return direct === true ? Object.freeze({ directMembershipOnly: true }) : undefined;
+	const ids = denseArray(request.resourceIds, MAX_ACCESS_BATCH_SIZE);
+	if (!ids || !ids.every(strictId))
+		throw new RangeError(`resourceIds must contain at most ${MAX_ACCESS_BATCH_SIZE} valid IDs`);
+	return Object.freeze({
+		directMembershipOnly: direct === true,
+		resourceIds: Object.freeze([...new Set(ids)]),
+	});
 }
 
 function dependencies(value: unknown, microseconds: boolean): readonly string[] {
@@ -781,11 +820,23 @@ function sessionPage(
 				return snapshots;
 			}),
 	});
+	const readKeys = session.listKeyCandidates;
+	if (readKeys) {
+		keySources.set(page, (request, selection) =>
+			step(() => {
+				const actor = request.principals[0];
+				if (request.tenantId !== input.tenantId || !actor || !sameRef(actor, input.subject))
+					pageUnavailable("snapshot_unavailable");
+				return readKeys.call(session, request, selection);
+			}),
+		);
+	}
 	const unbind = session.bindPage?.(page);
 	return {
 		page,
 		close() {
 			closed = true;
+			keySources.delete(page);
 			unbind?.();
 		},
 	};

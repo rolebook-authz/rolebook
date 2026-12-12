@@ -62,21 +62,90 @@ ineligible actor gets an empty array. Missing identity, eligibility or policy ev
 read. An applicable deny wins. A false conditional allow grants nothing, and another applicable
 allow can still grant access.
 
+## List projects the actor joined
+
+Set `directMembershipOnly: true` to start with the actor's live memberships. For example, an
+administrator who joined five projects can see those five in a **Joined** tab even if they can
+read thousands of other projects. Apply your ordering and page limit in the callback.
+
+```ts
+import type { TenantContext } from "@rolebook/sharing";
+import type { PostgresAuthorizedKeyReader } from "@rolebook/sharing-postgres";
+
+declare const reader: PostgresAuthorizedKeyReader;
+declare const context: TenantContext;
+
+const joined = await reader.read(
+  { context, type: "project", action: "read", directMembershipOnly: true },
+  async (tx) => {
+    const result = await tx.query(
+      `SELECT id, title, created_at FROM projects
+       WHERE tenant_id = $1 AND id = ANY($2::text[])
+       ORDER BY created_at DESC, id LIMIT 25`,
+      [tx.context.tenantId, tx.resourceIds],
+    );
+    return result.rows;
+  },
+);
+```
+
+The membership must match the tenant, target project and actor's exact subject type and ID at
+`tx.evaluatedAt`. Ownership alone, team membership, membership on a parent, public access and
+tenant-wide roles do not qualify. Core still evaluates the full policy for each candidate.
+For example, a direct viewer can appear in an edit list if a team grants edit. An applicable
+team or ancestor deny still wins. If the direct membership expires during the query, Rolebook
+withholds the result even when a different assignment grants the action.
+
+## Check IDs your application selected
+
+Pass `resourceIds` to check a bounded set, such as a user's pinned projects. Combine it with
+`directMembershipOnly: true` to keep only pins the user has joined. Omit the flag to include
+all allowed pins.
+
+```ts
+import type { TenantContext } from "@rolebook/sharing";
+import type { PostgresAuthorizedKeyReader } from "@rolebook/sharing-postgres";
+
+declare const reader: PostgresAuthorizedKeyReader;
+declare const context: TenantContext;
+
+const allowedPins = await reader.read(
+  { context, type: "project", action: "read", resourceIds: ["p3", "p1", "p3", "p2"] },
+  async (tx) => tx.resourceIds,
+);
+// If p3 and p2 are readable, allowedPins is ["p3", "p2"].
+```
+
+`MAX_AUTHORIZED_KEY_INPUT` is **200 IDs before deduplication**. Use a dense array of nonempty
+strings up to 128 UTF-16 code units, with no ASCII control characters or unpaired surrogates.
+An invalid array or an oversized selection raises `RangeError`. An unknown option or a
+non-boolean `directMembershipOnly` raises `TypeError`. Omit unused options.
+
+Each allowed ID appears once in first-occurrence order. An empty array selects nothing.
+Missing and inaccessible IDs are both omitted. These calls skip candidate scan diagnostics
+because a count could reveal whether a supplied ID exists. Once Rolebook finds a candidate
+in the snapshot, missing or foreign data during hydration fails the entire read.
+
 ## What counts toward the limit
 
 Each call can examine **2,000 distinct candidates**, including denied ones, in batches of at most
-200. Rolebook checks for another candidate in the same snapshot. Exactly 2,000 can succeed.
+200. Rolebook checks for another candidate in the same snapshot. If it finds one, the next batch
+must start with that ID. Exactly 2,000 can succeed.
 At 2,001, [`AuthorizedKeyLimitError`](/docs/sharing/api-errors#authorizedkeylimiterror)
 rejects the read before the callback runs. Never catch this error and fall back to an
 unfiltered query. Repeated candidates, stalled cursors and missing hydrated rows also fail the
-read. The separate 256-assignment hint bound still applies.
+read. The separate 256-assignment hint bound applies in every mode.
 
-A tenant-wide assignment that can grant the action on whole resources makes **every initialized
+By default, a tenant-wide assignment that can grant the action on whole resources makes **every initialized
 project in that tenant** a candidate. The planner ignores rule conditions when choosing candidates.
 For example, a public-project rule can reach the limit with one public project and 2,000 private
 ones. A SQL `LIMIT 25` on posts has no effect on that count. Each call to
 [`listAccessible`](/docs/sharing/listing) opens a fresh snapshot, so collecting successive
 pages cannot provide the same guarantee.
+
+Both options narrow the source **before** the 2,000-candidate limit. With only
+`directMembershipOnly: true`, five live direct memberships cost five candidates, even with a
+tenant-wide grant. More than 2,000 live direct memberships still raise `AuthorizedKeyLimitError`.
 
 ## Keep results private until the read resolves
 

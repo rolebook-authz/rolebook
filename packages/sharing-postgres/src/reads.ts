@@ -28,6 +28,7 @@ import {
 import type { RoleUsageCount } from "@rolebook/sharing";
 import {
 	attachGraphSnapshotDecision,
+	type AuthorizedKeySelection,
 	governanceCommandKind,
 	type HierarchyEnteredRead,
 	type HierarchyReadEntry,
@@ -1188,9 +1189,16 @@ export async function listCandidates(
 	);
 }
 
+interface KeyScan {
+	readonly selection: AuthorizedKeySelection | undefined;
+	readonly evaluatedAt: string;
+	readonly progress: { expectedFirst?: string };
+}
+
 export async function listCandidatesInTransaction(
 	context: PostgresAdapterContext,
 	input: ListCandidatesInput,
+	keys?: KeyScan,
 ): Promise<AccessibleCandidatePage> {
 	const { sql, resourceSqlType, resourceTable, tenantColumn, idColumn, ownerTable, memberTable } =
 		context;
@@ -1243,6 +1251,14 @@ export async function listCandidatesInTransaction(
 			await validatePostgresQueryAdmission(context, sql, input.tenantId, input.hierarchy);
 	} else if (storageInheriting(context.options))
 		await postgresTenantEnrolled(context, sql, input.tenantId);
+	// A complete read may narrow the source even for an enrolled tenant. Keep admission and
+	// graph validation above, and all membership and ancestor evidence in strict hydration.
+	if (keys?.selection) {
+		const actor = capturedPrincipals[0];
+		if (!actor || resourceSqlType !== "text" || context.tenantSqlType !== "text")
+			throw new ConsistencyUnavailableError("dependency_unavailable");
+		return selectedKeyCandidates(context, input, actor, keys, inherited);
+	}
 	const includeAll = input.includeAllTenantResources || inherited;
 	const candidateId = includeAll ? idColumn : "resource_id";
 	// Filter IDs the lookahead row included, so one unrepresentable application ID cannot
@@ -1281,7 +1297,82 @@ export async function listCandidatesInTransaction(
 					memberRoles ?? null,
 				),
 			);
-	const ids = result.rows.map((row) => candidateCursor(row.resource_id, resourceSqlType));
+	return candidatePage(result.rows, limit, resourceSqlType, keys?.progress);
+}
+
+/** Source direct keys from the subject index before applying the scan limit. Never prefilter
+ * by the direct role: an independent grant can supply the requested permission. */
+async function selectedKeyCandidates(
+	context: PostgresAdapterContext,
+	input: ListCandidatesInput,
+	actor: ResourceRef,
+	{ selection, evaluatedAt, progress }: KeyScan,
+	inherited: boolean,
+): Promise<AccessibleCandidatePage> {
+	const { sql, memberTable, ownerTable, resourceTable, tenantColumn, idColumn } = context;
+	const { resourceIds, directMembershipOnly } = selection ?? {};
+	const { tenantId, cursor, limit } = input;
+	if (!directMembershipOnly && !resourceIds)
+		throw new ConsistencyUnavailableError("dependency_unavailable");
+	// An application-selected ID can be absent. On flat storage, ignore application rows
+	// never initialized for sharing. A membership with a missing owner must still reach
+	// strict hydration, as must every physical target on an enrolled hierarchy.
+	const result = directMembershipOnly
+		? await sql.query(
+				`SELECT tenant_id, subject_type, subject_id, resource_id FROM ${memberTable}
+			 WHERE tenant_id = $1 AND subject_type = $2 AND subject_id = $3
+			   AND (expires_at IS NULL OR expires_at > $4::timestamptz)
+			   AND ($5::text[] IS NULL OR resource_id = ANY($5::text[]))
+			   AND ($6::text IS NULL OR resource_id > $6)
+			 ORDER BY resource_id LIMIT $7`,
+				values(
+					tenantId,
+					actor.type,
+					actor.id,
+					evaluatedAt,
+					resourceIds ?? null,
+					cursor ?? null,
+					limit + 1,
+				),
+			)
+		: await sql.query(
+				`SELECT r.${tenantColumn} AS tenant_id, r.${idColumn} AS resource_id
+			 FROM ${resourceTable} AS r
+			 WHERE r.${tenantColumn} COLLATE "C" = $1 AND r.${idColumn} COLLATE "C" = ANY($2::text[])
+			   AND ($3::boolean
+			     OR EXISTS (SELECT 1 FROM ${ownerTable} o WHERE o.tenant_id = $1 AND o.resource_id = r.${idColumn} COLLATE "C")
+			     OR EXISTS (SELECT 1 FROM ${memberTable} m WHERE m.tenant_id = $1 AND m.resource_id = r.${idColumn} COLLATE "C"))
+			 ORDER BY r.${idColumn} COLLATE "C" LIMIT $4`,
+				values(tenantId, resourceIds ?? [], inherited, limit + 1),
+			);
+	// Validate the lookahead too. A supplied selection always fits in one full batch.
+	if (resourceIds && result.rows.length > resourceIds.length)
+		throw new ConsistencyUnavailableError("dependency_unavailable");
+	for (const row of result.rows) {
+		if (
+			row.tenant_id !== tenantId ||
+			(directMembershipOnly && (row.subject_type !== actor.type || row.subject_id !== actor.id))
+		)
+			throw new ConsistencyUnavailableError("dependency_unavailable");
+	}
+	return candidatePage(result.rows, limit, "text", progress);
+}
+
+function candidatePage(
+	rows: readonly SqlRow[],
+	limit: number,
+	resourceSqlType: "text" | "uuid",
+	progress?: KeyScan["progress"],
+): AccessibleCandidatePage {
+	const ids = rows.map((row) => candidateCursor(row.resource_id, resourceSqlType));
+	// A complete read stays in one snapshot. The extra row that proved there was
+	// another batch must reappear as its first ID, even if the driver reports exhaustion.
+	if (progress) {
+		if (progress.expectedFirst !== undefined && ids[0] !== progress.expectedFirst)
+			throw new ConsistencyUnavailableError("dependency_unavailable");
+		const next = ids[limit];
+		if (next !== undefined) progress.expectedFirst = next;
+	}
 	const pageIds = ids.slice(0, limit);
 	const exhausted = ids.length <= limit;
 	const nextCursor = pageIds.at(-1);
@@ -1465,14 +1556,13 @@ export async function readQueryAccessBatchInTransaction(
 		`SELECT * FROM ${context.ownerTable} WHERE tenant_id = ${tenantKey.scalar(1)} AND resource_id = ANY(${resourceKey.array(2)})`,
 		values(input.tenantId, idsParameter),
 	);
-	const [types, subjectIds] = principalArrays(
-		await expandPostgresLineagePrincipals(
-			context,
-			transaction,
-			input.tenantId,
-			principals as readonly ResourceRef[],
-		),
+	const expanded = await expandPostgresLineagePrincipals(
+		context,
+		transaction,
+		input.tenantId,
+		principals as readonly ResourceRef[],
 	);
+	const [types, subjectIds] = principalArrays(expanded);
 	const membershipRows = await transaction.query<SqlRow>(
 		`SELECT * FROM ${context.memberTable} AS membership WHERE tenant_id = ${tenantKey.scalar(1)} AND resource_id = ANY(${resourceKey.array(2)}) AND ${principalPairSql("membership", "$3", "$4")} AND (membership.expires_at IS NULL OR membership.expires_at > CAST($5 AS timestamptz)) ORDER BY resource_id, subject_type, subject_id`,
 		values(input.tenantId, idsParameter, types, subjectIds, input.evaluatedAt),
@@ -1506,11 +1596,14 @@ export async function readQueryAccessBatchInTransaction(
 	for (const row of membershipRows.rows) {
 		const id = row.resource_id;
 		const membership = membershipFrom(row);
+		// The evaluator skips unrelated subjects. Verify the projection before it can
+		// silently discard a deny returned under a different subject.
 		if (
 			row.tenant_id !== input.tenantId ||
 			typeof id !== "string" ||
 			!wanted.has(id) ||
-			!membership
+			!membership ||
+			!expanded.some((principal) => sameRef(principal, membership.subject))
 		)
 			unavailable();
 		const {

@@ -10,7 +10,13 @@ import {
 } from "./access.js";
 import { ownDataRecord, validOpaqueId } from "./commands.js";
 import type { ConsistentPage } from "./consistent-page-types.js";
-import { exactInstant, pageUnavailable } from "./consistent-page.js";
+import {
+	type AuthorizedKeySelection,
+	exactInstant,
+	type KeyCandidateReader,
+	keyCandidateReader,
+	pageUnavailable,
+} from "./consistent-page.js";
 import type { AccessCursorScope, ListingCursorScope } from "./cursors.js";
 import {
 	AccessibleListingError,
@@ -32,6 +38,7 @@ import {
 	type ListingCandidatePlan,
 	listingCandidatePlan,
 } from "./prefilter.js";
+import { sameRef } from "./refs.js";
 import type {
 	SharingDiagnosticsSink,
 	SharingScanListing,
@@ -114,14 +121,18 @@ interface ListingRequest<TType extends string> {
  * its cursor discipline, and its hydration; only the candidate plan and the decision differ.
  */
 interface ScanRequest<TType extends string, TEntry> {
+	readonly keys?: {
+		readonly read: KeyCandidateReader;
+		readonly selection: AuthorizedKeySelection | undefined;
+	};
 	readonly type: TType;
 	readonly limit: number;
 	readonly position: string | undefined;
 	readonly configuration: SharingResourceConfiguration;
 	/**
 	 * The evaluating runtime (versioned): an enrolled tenant's candidates hydrate from the
-	 * registered hierarchy at one read point, and the scan covers every tenant resource of the type
-	 * (inherited access is not membership-driven), so a page is complete or unavailable.
+	 * registered hierarchy at one read point. Without an explicit key selection the scan covers
+	 * every tenant resource of the type, since inherited access is not membership-driven.
 	 */
 	readonly hierarchy?: HierarchyReadRuntime | undefined;
 	/** The superset filter for this principal; it never decides access. */
@@ -362,7 +373,11 @@ async function runCandidateScan<TType extends string, TEntry>(
 	scan: CandidateScan<TEntry>,
 	progress: { pages: number },
 ): Promise<ScanResult<TEntry>> {
-	const plan = request.plan(principal);
+	const keys = request.keys;
+	const plan: ListingCandidatePlan = keys?.selection
+		? { dense: false, includeAllTenantResources: false, resourceIds: [], memberRoles: undefined }
+		: request.plan(principal);
+	const selected = keys?.selection?.resourceIds && new Set(keys.selection.resourceIds);
 	const seenCursors = new Set(scan.cursor === undefined ? [] : [scan.cursor]);
 	// Every candidate rebinds, because each carries its own resource-scoped assignment and
 	// sharing revision, but the principal's own assignments are identical across all of them.
@@ -400,25 +415,32 @@ async function runCandidateScan<TType extends string, TEntry>(
 			: Math.min(overFetch, MAX_CANDIDATE_SCAN - scan.scanned);
 		overFetch = Math.min(MAX_ACCESS_BATCH_SIZE, overFetch * 2);
 		progress.pages += 1;
-		const adapterPage = await request.configuration.adapter.listCandidates({
+		const candidateRequest = {
 			tenantId: context.tenantId,
 			principals: requestingPrincipals(principal),
 			includeAllTenantResources: plan.includeAllTenantResources,
 			resourceIds: plan.resourceIds,
-			// First-party adapters scan every tenant resource for an ENROLLED tenant (inherited access
-			// is not membership-driven); flat tenants keep their plan.
+			// Even a restricted key source needs the evaluating runtime for hierarchy admission.
 			...(request.hierarchy === undefined ? {} : { hierarchy: request.hierarchy }),
 			...(plan.memberRoles === undefined ? {} : { memberRoles: plan.memberRoles }),
 			...(scan.cursor !== undefined ? { cursor: scan.cursor } : {}),
 			limit: candidateLimit,
-		});
+		};
+		const adapterPage = keys
+			? await keys.read(candidateRequest, keys.selection)
+			: await request.configuration.adapter.listCandidates(candidateRequest);
 		const page = captureCandidatePage(adapterPage, candidateLimit, seenCursors);
 		// Inside one snapshot an unaddressable or repeated candidate is corrupt evidence: skipping it
 		// could claim a completeness the snapshot does not have. Refused before anything is hydrated.
 		const offered = new Set<string>();
 		for (const candidate of page.candidates) {
 			const id = candidate.resourceId;
-			if (!validOpaqueId(id) || offered.has(id) || scan.seen.has(id))
+			if (
+				!validOpaqueId(id) ||
+				offered.has(id) ||
+				scan.seen.has(id) ||
+				(selected && !selected.has(id))
+			)
 				pageUnavailable("snapshot_unavailable");
 			offered.add(id);
 		}
@@ -460,10 +482,12 @@ function scanAllowed<TType extends string, TEntry>(
 	request: Omit<ListingRequest<TType>, "scope">,
 	principal: TenantPrincipal,
 	project: (resource: ResourceKey<TType>, state: SharingAccessSnapshot) => TEntry,
+	keys?: ScanRequest<TType, TEntry>["keys"],
 ): Promise<ScanResult<TEntry>> {
 	return scanCandidatePages(
 		context,
 		{
+			...(keys && { keys }),
 			type: request.type,
 			limit: request.limit,
 			position: request.position,
@@ -478,6 +502,15 @@ function scanAllowed<TType extends string, TEntry>(
 					request.permission,
 				),
 			decide: (state, listingPrincipal, resource) => {
+				// The driver selects live rows at evaluatedAt. The actor's own row must still
+				// be present in the strict projection, even if a different assignment grants.
+				if (
+					keys?.selection?.directMembershipOnly &&
+					!state.memberships.some((membership) =>
+						sameRef(membership.subject, listingPrincipal.subject),
+					)
+				)
+					pageUnavailable("snapshot_unavailable");
 				// `evaluate`, split as the named-query check splits it: no binding is the canonical
 				// denial; a decision that is not canonical is a fault, never an omitted entry.
 				const binding = bindPrincipal(access, request.configuration, state, listingPrincipal);
@@ -492,7 +525,10 @@ function scanAllowed<TType extends string, TEntry>(
 			},
 		},
 		principal,
-		access.diagnostics ? { sink: access.diagnostics, listing: "listAccessible" } : undefined,
+		// With caller-selected IDs, a scan count could distinguish one missing ID from a denial.
+		access.diagnostics && !keys?.selection?.resourceIds
+			? { sink: access.diagnostics, listing: "listAccessible" }
+			: undefined,
 	);
 }
 
@@ -526,6 +562,7 @@ export async function withAuthorizedKeys<T>(
 	adapter: SharingAdapter,
 	versioned: VersionedListing | undefined,
 	operation: (page: ConsistentPage, ids: readonly string[], context: TenantContext) => Promise<T>,
+	selection?: AuthorizedKeySelection,
 ): Promise<T> {
 	const configured = listingAction(access, type, action);
 	if (configured.configuration.adapter !== adapter)
@@ -538,6 +575,8 @@ export async function withAuthorizedKeys<T>(
 		async (runtime, configuration, principal, page) => {
 			if (!page) pageUnavailable("snapshot_unavailable");
 			if (!principal) return operation(page, Object.freeze([]), context);
+			const read = keyCandidateReader(page);
+			if (selection && !read) pageUnavailable("capability_missing");
 			// A full final batch is conclusive only with the driver's same-snapshot lookahead.
 			const scan = await scanAllowed(
 				runtime,
@@ -551,12 +590,19 @@ export async function withAuthorizedKeys<T>(
 				},
 				principal,
 				(resource) => resource.id,
+				read && { read, selection },
 			);
 			if (!scan.exhausted) {
 				if (scan.scanned !== MAX_CANDIDATE_SCAN) pageUnavailable("snapshot_unavailable");
 				throw new AuthorizedKeyLimitError();
 			}
-			return operation(page, scan.resources, context);
+			if (!selection?.resourceIds) return operation(page, scan.resources, context);
+			const allowed = new Set(scan.resources);
+			return operation(
+				page,
+				Object.freeze(selection.resourceIds.filter((id) => allowed.has(id))),
+				context,
+			);
 		},
 		// Once application code may have run, repeating the callback would be unsafe.
 		1,
