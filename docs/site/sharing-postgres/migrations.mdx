@@ -70,13 +70,14 @@ only accepted values, and both default to `text`.
 
 ## Upgrades handled by reruns
 
-Each of these arrives as new SQL in existing steps, applied by an ordinary rerun:
+Run the complete resource migrations before starting upgraded writers. If you still have cascading
+update keys, pause resource moves through the upgrade. Run all steps to apply the following changes.
 
 - **Restricting keys.** Live foreign keys become `ON DELETE CASCADE ON UPDATE RESTRICT`. Re-adding a key
   validates every row under a `SHARE ROW EXCLUSIVE` lock, so schedule it like any foreign-key addition.
   Afterwards, application code that changes an initialized resource's tenant or ID directly fails with
-  `23001`: move it through [`resourceMovedInTransaction()`](/docs/sharing-postgres/lifecycle). Deploy the
-  adapter before running this migration.
+  `23001`: move it through [`resourceMovedInTransaction()`](/docs/sharing-postgres/lifecycle). Older
+  adapters that rely on cascading updates cannot move resources after this step.
 - **Revision floors.** `<prefix>_rolebook_revision_floor` keeps the highest sharing revision each key has
   held, outliving deletions and moves, so a resource re-created under a reused ID never repeats a
   revision a stale authorization expects. It is backfilled once. Never prune it, and grant the adapter's
@@ -90,6 +91,10 @@ Each of these arrives as new SQL in existing steps, applied by an ordinary rerun
 - **Idempotency `created_at`.** `created_at timestamptz NOT NULL DEFAULT now()` and two indexes, needed by
   [pruning](/docs/sharing/retention). On a large table you can build the indexes concurrently first; see
   the package README for the exact statements.
+- **Actor on mutation retries.** The `idempotency-actor` step adds nullable `actor_digest text` with
+  no default. New writers require this column even without a configured clock. A missing column rolls
+  back a new mutation. Existing records and inserts from older writers keep `NULL` and still replay.
+  See [what the digest identifies](/docs/sharing/retention#what-pruning-changes).
 - **Policy version on idempotency rows.** A nullable `policy_version` column, for versioned replays.
 
 During a rolling upgrade, an instance on an older release keeps working against the upgraded schema,

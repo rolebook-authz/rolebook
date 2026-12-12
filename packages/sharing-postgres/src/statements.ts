@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { ResourceRef } from "@rolebook/core";
 import {
 	type ApplyMutationRequest,
@@ -766,6 +767,18 @@ WHERE tenant_id = $1 AND resource_id = $2 AND idempotency_key = $3`,
 	return { status: "missing" };
 }
 
+// A pruned key may be reused and a no-op transfer has no audit event. Bind the actor at
+// insertion, independently of both the command fingerprint and the audit history.
+export function replayActorDigest(tenantId: string, actor: ResourceRef): string {
+	const payload = JSON.stringify([
+		"rolebook:sharing:replay-actor:v1",
+		tenantId,
+		actor.type,
+		actor.id,
+	]);
+	return `sha256:${createHash("sha256").update(payload, "utf8").digest("hex")}`;
+}
+
 export async function recordIdempotency(
 	context: PostgresAdapterContext,
 	executor: ParameterizedSqlExecutor,
@@ -785,14 +798,14 @@ export async function recordIdempotency(
 			input.policyVersion.length <= 512
 			? input.policyVersion
 			: null,
+		replayActorDigest(canonicalPostgresId(input.tenantId, context.tenantSqlType), input.actor),
 	);
-	// `created_at` is named only for a configured clock. Otherwise the column default (`now()`)
-	// stamps the row, so this release keeps writing to a schema whose migration has not run yet.
+	// Only a configured clock overrides the database default.
 	const clock = expiryClock(context);
 	await executor.query(
 		clock === null
-			? `INSERT INTO ${idempotencyTable} (tenant_id, resource_id, idempotency_key, idempotency_fingerprint, resulting_sharing_revision, policy_version) VALUES ($1, $2, $3, $4, $5, $6)`
-			: `INSERT INTO ${idempotencyTable} (tenant_id, resource_id, idempotency_key, idempotency_fingerprint, resulting_sharing_revision, policy_version, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+			? `INSERT INTO ${idempotencyTable} (tenant_id, resource_id, idempotency_key, idempotency_fingerprint, resulting_sharing_revision, policy_version, actor_digest) VALUES ($1, $2, $3, $4, $5, $6, $7)`
+			: `INSERT INTO ${idempotencyTable} (tenant_id, resource_id, idempotency_key, idempotency_fingerprint, resulting_sharing_revision, policy_version, actor_digest, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
 		clock === null ? recorded : [...recorded, clock],
 	);
 }

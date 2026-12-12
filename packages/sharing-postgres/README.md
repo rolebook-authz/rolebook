@@ -420,9 +420,9 @@ action is not `RESTRICT`, keeping its name. Re-adding validates every existing r
 `SHARE ROW EXCLUSIVE` lock on the sharing table and the application table, so schedule it like any
 foreign-key addition on large tables. After the upgrade, application code that changes the tenant or
 ID of an initialized resource directly fails with `23001`: move it through
-`resourceMovedInTransaction()`. Deploy this adapter before running the migration. It handles both
-key shapes, while an earlier adapter's move path fails closed against restricting keys, because
-it relied on the cascade. Until the upgrade is installed, the post-delete survivor check can only
+`resourceMovedInTransaction()`. If the installed adapter relies on cascading keys, pause moves
+before migrating and resume them once the new adapter is deployed. The older move path fails
+closed against restricting keys. Until the upgrade is installed, the post-delete survivor check can only
 see rows that kept the deleted key: it compares the tenants holding rows for that resource ID
 before and after the callback, so a deletion callback that changes the resource ID instead of
 deleting the row (with or without the tenant) carries the grants to a key the check does not look
@@ -498,6 +498,20 @@ module denies instead of listing a resource created after the caller was authori
 a key its columns reject, or a resource with no invitations, answers `[]`. One row that does not decode throws
 `PostgresSharingRowError` (see below) rather than answering a partial or empty list, which would
 hide invitations that can still be accepted.
+
+### Mutation retry attribution
+
+Apply all resource migrations before deploying new writers. The `<owner>:idempotency-actor`
+step adds nullable `actor_digest text` without a default. Adding it takes an `ACCESS EXCLUSIVE`
+lock and leaves existing rows untouched. Older writers can omit the column. New writers require
+it and roll back the mutation if it is missing.
+
+The digest covers the canonical tenant key and the actor's exact type and ID. It is an unkeyed
+SHA-256 digest, so treat it as personal data. It shares the row's retention and has no effect on
+command matching. This applies only to mutation retries. Lifecycle receipts are unchanged.
+A legacy row's `NULL` means unknown. A pruned key can appear again for another actor, and a
+transfer to the current owner writes a retry record without an audit event. Neither case permits
+a reliable backfill from history.
 
 ### Pruning settled records
 
@@ -590,10 +604,8 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS "<prefix>_rolebook_idempotency_created_i
 A plain `DROP INDEX` takes an `ACCESS EXCLUSIVE` lock on the idempotency table and, queued behind a
 long transaction, stalls every sharing write. Run these two statements separately too.
 
-Without a configured `clock`, an idempotency insert leaves `created_at` to the column default, so
-this release keeps writing to a schema whose migration has not run yet and the migration may run
-before or after the deploy. With a `clock` (deterministic tests), the insert names the column and
-needs the migration first. Pruning idempotency records on a schema without the column throws
+Without a configured `clock`, an idempotency insert leaves `created_at` to the column default.
+With a `clock` (deterministic tests), the insert names the column. Both paths require `actor_digest`. Pruning idempotency records on a schema without the column throws
 `RetentionSchemaError` (`SCHEMA_NOT_UPGRADED`) before deleting anything. That error extends
 `Error`, not `RangeError`: it reports a database that needs its migrations, not a bad request.
 

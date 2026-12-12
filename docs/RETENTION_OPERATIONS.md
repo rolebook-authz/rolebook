@@ -115,7 +115,9 @@ include (not an exhaustive list):
   retention passes. Revoke a pending one and prune after the retention to remove it sooner; the
   minimum retention is one day.
 - **Idempotency records**: the `issueInvitation` record holds a keyed digest of the command,
-  recipient email included, and follows the idempotency retention.
+  recipient email included, and follows the idempotency retention. New PostgreSQL mutation
+  records also carry a tenant-scoped actor digest. It is linkable to a known subject. Older
+  records may have no actor digest, even after migration.
 - **Audit rows and policy audit**: keep actor, subject, tenant and resource identifiers and are
   never pruned. Identifiers can be personal data (an email, a name, or an ID that maps to a
   person), depending on what your application chose. Inspect the fields your deployment actually

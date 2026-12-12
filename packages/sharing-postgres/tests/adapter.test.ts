@@ -878,11 +878,12 @@ describe("PostgreSQL sharing adapter", () => {
 				mutation: { kind: "transferOwnership", to: { type: "user", id: "owner" } },
 			}),
 		).resolves.toEqual({ status: "already_applied", sharingRevision: "4" });
-		expect(
-			executor.queries.some((query) =>
-				query.sql.includes('INSERT INTO "project_rolebook_idempotency"'),
-			),
-		).toBe(true);
+		const record = executor.queries.find((query) =>
+			query.sql.includes('INSERT INTO "project_rolebook_idempotency"'),
+		);
+		expect(record?.values?.[6]).toBe(
+			"sha256:dbf24891d167e7436de6bfbdf884362084742b74920360de748962bd5781e0d8",
+		);
 		expect(
 			executor.queries.some((query) =>
 				query.sql.includes('UPDATE "app"."project" SET "rolebook_sharing_revision"'),
