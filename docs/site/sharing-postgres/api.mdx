@@ -2044,6 +2044,24 @@ The helpers never open or commit a transaction. With [`withSerializableTransacti
 a failed helper marks the whole transaction for rollback even if the callback catches the error. In an
 application-managed transaction, let errors propagate so the application rolls back both writes.
 
+### `erasePostgresLocalUser`
+
+```ts api="@rolebook/sharing-postgres"
+function erasePostgresLocalUser<T extends SharingResourceConfigurations>(input: {
+    readonly sharing: ResourceSharing<T>;
+    readonly tenantId: string;
+    readonly userId: string;
+}): Promise<void>;
+```
+
+[Erase a local user's sharing data](/docs/sharing-postgres#erase-a-local-users-sharing-data)
+for the exact `{ type: "user", id: userId }` in the pinned tenant. This trusted maintenance
+function opens its own transaction across the supplied fixed-policy Sharing catalog.
+It requires a permanently disabled local account and leaves the identity row in place.
+Invalid inputs and incompatible adapters throw `TypeError`. Ownership, incomplete attribution,
+unsupported storage and database failures reject the call. Keep the user disabled until
+completion is confirmed.
+
 ### `createPostgresLocalIdentityProjection`
 
 ```ts api="@rolebook/sharing-postgres"
