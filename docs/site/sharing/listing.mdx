@@ -519,7 +519,12 @@ The limit is 1–100. The sealed cursor works only for this operation, tenant, r
 exact owner type and ID. Configure a shared [cursor key](#sealed-cursors) to resume across
 processes. PostgreSQL UUID tenant IDs must use lowercase, hyphenated canonical spelling.
 
-Memory and flat PostgreSQL and SQLite adapters support this read. An adapter without the optional
+Memory and flat PostgreSQL and SQLite adapters support this read. Inventory requires UTF-8
+database encoding and, on PostgreSQL, UTF-8 client encoding. Other encodings fail with
+`invalid_page` even for an empty result. PostgreSQL orders text IDs with `COLLATE "C"`.
+An index using a different collation may require an extra sort.
+
+An adapter without the optional
 capability raises `OwnerInventoryUnavailableError` with reason `capability_missing`. A configured
 inheriting type raises `unsupported_hierarchy`. SQL adapters reject enrolled tenants with
 `HIERARCHY_UNAVAILABLE`. Invalid or inconsistent page evidence raises `invalid_page`. Treat

@@ -67,7 +67,7 @@ import {
 	postgresTenantEnrolled,
 	validatePostgresQueryAdmission,
 } from "./hierarchy-reads.js";
-import { assertFlatRouteServed, storageInheriting } from "./inherited-flat-refusal.js";
+import { storageInheriting } from "./inherited-flat-refusal.js";
 import { pageKey } from "./page-keys.js";
 import {
 	asString,
@@ -1190,13 +1190,21 @@ export async function readOwnerInventory(
 				canonicalPostgresId(after, context.resourceSqlType) !== after))
 	)
 		throw new TypeError("Owner inventory requires canonical PostgreSQL keys");
+	// Text pages require byte order. A default-collation index may still need a sort
+	// unless its resource_id key also uses COLLATE "C".
 	const order = context.resourceSqlType === "uuid" ? "o.resource_id" : 'o.resource_id COLLATE "C"';
 	const { ownerTable, resourceTable, idColumn, tenantColumn, revisionColumn } = context;
 	return withSerializableRetry(
 		context.sql,
 		async (tx) => {
 			await flatReadProbe(context, tx, tenantId);
-			assertFlatRouteServed(context.options);
+			const encoding = (
+				await tx.query<SqlRow>(
+					"SELECT current_setting('server_encoding') AS encoding, current_setting('client_encoding') AS client_encoding",
+				)
+			).rows[0];
+			if (encoding?.encoding !== "UTF8" || encoding.client_encoding !== "UTF8")
+				throw new OwnerInventoryUnavailableError("invalid_page");
 			const result = await tx.query<SqlRow>(
 				`SELECT o.tenant_id, o.resource_id, o.subject_type, o.subject_id, o.incarnation_id,
        CAST(r.${revisionColumn} AS TEXT) AS sharing_revision

@@ -261,3 +261,5 @@ export {
 	type SharingInheritanceContractFactory,
 	type SharingInheritanceContractFixture,
 } from "./inheritance.js";
+
+export { sharingOwnerInventoryContract } from "./owner-inventory.js";
