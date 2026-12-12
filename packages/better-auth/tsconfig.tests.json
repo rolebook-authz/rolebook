@@ -14,5 +14,5 @@
 		"react18-cell/**/*.ts",
 		"react18-cell/**/*.tsx"
 	],
-	"exclude": ["dist", "tests/orm/prisma/generated"]
+	"exclude": ["dist", "tests/orm/prisma/variants"]
 }

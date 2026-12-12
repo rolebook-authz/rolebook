@@ -17,6 +17,7 @@ import {
 	type AnyBetterAuthSharingKit,
 	isKit,
 	kitLifecycle,
+	kitOrmBinding,
 	type RolebookMigrationPlan,
 } from "./factory.js";
 import { BETTER_AUTH_SUBJECT_TYPE } from "./plugin.js";
@@ -24,6 +25,14 @@ import { BETTER_AUTH_SUBJECT_TYPE } from "./plugin.js";
 /** The parts of a Better Auth instance the helpers read. */
 export interface RolebookAuthLike {
 	readonly options: { readonly plugins?: readonly unknown[] };
+	/**
+	 * Better Auth's initialization; `getRolebookMigrations(auth).apply()` awaits it first, so
+	 * `rolebook(kit)`'s init checks pass before any DDL. Required when the kit was built by
+	 * `createDrizzleBetterAuthSharing()` or `createPrismaBetterAuthSharing()` (their init checks gate
+	 * the DDL; without it `apply()` rejects with a `TypeError`). For a kit on Better Auth's built-in
+	 * Kysely database it may be left out: the plan is then the kit's own `migrations`, as before.
+	 */
+	readonly $context?: PromiseLike<unknown>;
 	/**
 	 * Only the `rolebook()` plugin's server-only `rolebookSession` endpoint is called, looked up at
 	 * run time so an instance whose plugin list is loosely typed still fits. `getSession` is never
@@ -78,10 +87,57 @@ function kitOf(auth: RolebookAuthLike): AnyBetterAuthSharingKit {
 	return plugin.options.kit;
 }
 
-/** The explicit Rolebook migration plan of the kit registered on `auth`. */
+/**
+ * The explicit Rolebook migration plan of the kit registered on `auth`. Its `apply()` first awaits
+ * Better Auth's initialization (`auth.$context`), so `rolebook(kit)`'s init checks have passed
+ * before any DDL; a rejected initialization rejects `apply()` with the same error and nothing is
+ * created. Initialization reads no Rolebook table, so this works before Rolebook's tables exist.
+ * An `auth` without `$context` (a structural `RolebookAuthLike`) gets the kit's own `migrations`
+ * when the kit is on Better Auth's built-in Kysely database, and a plan whose `apply()` rejects
+ * with a `TypeError` when it is a Drizzle or Prisma kit.
+ */
 export function getRolebookMigrations(auth: RolebookAuthLike): RolebookMigrationPlan {
-	return kitOf(auth).migrations;
+	const kit = kitOf(auth);
+	const migrations = kit.migrations;
+	const context = (auth as { readonly $context?: unknown }).$context;
+	// A structural instance without `$context` on a Kysely kit: the kit's own plan, as in 1.x. The
+	// Drizzle and Prisma kits' init checks gate their DDL, so they need it (`run` refuses below).
+	if (context === undefined && kitOrmBinding(kit) === undefined) return migrations;
+	const run = async (): Promise<void> => {
+		if (
+			(typeof context !== "object" && typeof context !== "function") ||
+			context === null ||
+			typeof (context as PromiseLike<unknown>).then !== "function"
+		)
+			throw new TypeError(
+				"auth.$context is missing: pass the Better Auth instance rolebook(kit) is registered on",
+			);
+		// This instance's own initialization first: another Better Auth instance on the same kit
+		// that is already applying never stands in for it.
+		await context;
+		let shared = APPLYING.get(migrations);
+		if (shared === undefined) {
+			shared = migrations.apply().finally(() => APPLYING.delete(migrations));
+			APPLYING.set(migrations, shared);
+		}
+		await shared;
+	};
+	let mine: Promise<void> | undefined;
+	return Object.freeze({
+		...migrations,
+		// Concurrent applies of this plan are one call; concurrent plans of one kit share one
+		// application, each after its own instance's initialization.
+		apply: (): Promise<void> => {
+			mine ??= run().finally(() => {
+				mine = undefined;
+			});
+			return mine;
+		},
+	});
 }
+
+/** The application of a kit's migrations in progress through `getRolebookMigrations()`. */
+const APPLYING = new WeakMap<object, Promise<unknown>>();
 
 export interface RolebookRequestScope<
 	TResources extends SharingResourceConfigurations = SharingResourceConfigurations,

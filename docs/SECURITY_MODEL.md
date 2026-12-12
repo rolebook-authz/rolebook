@@ -471,6 +471,101 @@ transaction and takes no locks, so it can only re-check rather than hold, and on
 eligible. It is a fixture for the contract kit, not a production adapter. The reusable contract in
 `@rolebook/sharing-testkit` asserts that an adapter acts on the field.
 
+`@rolebook/better-auth` relies on that fence for Better Auth's `member` and `user` rows, so its
+Sharing kit must reach the database Better Auth writes to. On Better Auth's built-in Kysely database
+the kit and Better Auth share one `pg` pool. On Drizzle over PostgreSQL
+(`@rolebook/better-auth/drizzle`) they do not: Better Auth writes through the application's Drizzle
+`db`, Rolebook through its own `pg` pool, and neither shares a transaction with the other.
+`createDrizzleBetterAuthSharing()` accepts only a binding `createDrizzlePostgresAuthBinding()`
+registered (a private `WeakMap`, so a copy or a hand-made object is refused), reads `storage.pool`
+once, and, when the kit is built and again on that same pool before migration DDL, proves rather than
+assumes the shared database. A pool transaction and a `db` transaction each read the database name,
+OID, server start time (as epoch) and `pg_is_in_recovery()`, and each sees the other's
+transaction-scoped advisory lock on a random key held by the other's backend. A standby on either
+side is refused: advisory locks work on a hot standby, so the recovery check is the guard there.
+Each proof transaction's first statement, before any lock, bounds it on the server: any later
+statement or lock wait longer than the time left until the proof's deadline is cancelled
+(`statement_timeout`, `lock_timeout`), and the session ends if the transaction idles for that time
+plus 4 seconds. Past the deadline the proof rolls back (or destroys) its own pool connection and
+waits up to 2 seconds for its `db` transaction to end, then refuses; a `db` transaction whose
+connection does not answer can stay open until the server's bounds end it, holding at most a
+transaction-scoped advisory lock on a random key. The kit then checks, against
+the live catalog, that the `user` and `member` tables the Drizzle schema names (with Drizzle's
+column casing, and without `customType` value mappers on the columns Rolebook reads) exist as
+tables with accepted base column types and an `id` unique on its own, that
+`db` resolves the same relations, and that the pool role can read them and take the fence's row
+locks and member removal's table lock (`IDENTITY_SCHEMA_MISMATCH`). No relation the Rolebook
+migrations create by name may share a name with a relation the Drizzle schema declares, and no
+table they create may share a name with an enum type there (`MODEL_NAME_COLLISION`); relations
+outside the Drizzle schema are not inspected at construction.
+The binding snapshots the schema's entries once for both Rolebook and Better Auth's adapter, and
+gives each Better Auth instance its own adapter. Better Auth's native joins
+(`advanced.database.joins`), which read through the schema given to `drizzle()` (`db.query`), are
+refused at `rolebook(kit)` init, so Better Auth reads and deletes sessions through the binding's
+schema only; the binding also refuses a `drizzle()` schema holding another user or member table
+under Better Auth's keys. At init every model Better Auth addresses through the binding (session,
+account, organization, invitation, plugins' models) must be a base `pgTable()` under Better Auth's
+resolved model name: an alias, view or subquery would let Better Auth select through one relation and
+delete through another, so a deleted session could stay readable (`IDENTITY_SCHEMA_MISMATCH`). It refuses a Drizzle database with a query cache, which could answer Better Auth's
+session reads after a revocation, a transaction handle, any driver other than node-postgres, and a
+node-postgres database over a single `pg.Client`, on which Drizzle runs every transaction on the one
+connection so that a concurrent request's write could be rolled back with another's transaction. `rolebook(kit)` accepts only the binding's own adapter object and
+Better Auth model names that match the binding's. These checks are point-in-time: the application
+must keep `db` and the pool pointed at the same primary for the life of the process, with fixed
+routing (no replica routing, no connection-string or pooler-target changes), keep the pool role's
+privileges, and keep Rolebook's tables out of its Drizzle migrations (`drizzle-kit push` would
+otherwise drop them; `tablesFilter: ["!*rolebook*"]` covers every Rolebook table except a policy
+store under a custom `tablePrefix`, which needs its own negated pattern). Drizzle over SQLite or MySQL, replica-routing handles, an application-built
+`drizzleAdapter()` or `prismaAdapter()`, and other adapters are refused for Sharing
+(`ADAPTER_UNSUPPORTED`), as are Better Auth teams on the Drizzle and Prisma bindings
+(`INVALID_OPTIONS`).
+
+On Prisma ORM 7 over PostgreSQL (`@rolebook/better-auth/prisma`) the same model holds with the
+application's `PrismaClient` in the place of `db`: `createPrismaBetterAuthSharing()` accepts only a
+binding `createPrismaPostgresAuthBinding()` registered (the same private registry; a Drizzle binding
+is refused, and the Kysely factories refuse both), and runs the same identity, advisory-lock, catalog,
+privilege and collision checks at construction and before DDL, the Prisma side through
+`$queryRawUnsafe` on the client and inside interactive `$transaction`s. Rolebook takes the physical
+user and member tables and columns from the client's generated data model (`@@map`, `@map`,
+`@@schema`, else the `PrismaPg` `schema` option, else `public`; Prisma schema-qualifies every table
+and ignores `search_path`). Because that data model is read from the client rather than from the
+queries Prisma compiles, the kit also proves it through the client's own model queries, independently
+of the rows: in a read-only Prisma transaction, each model's `findFirst` must lock exactly the table
+Rolebook checked, and for each field Rolebook reads, the SQL Prisma compiled for a `findFirst`
+selecting it (read from `pg_stat_activity` through the pool, or through the same client when the
+pool's role may not see it; a possibly truncated statement or one of an unrecognized shape is
+refused) must name exactly the mapped
+schema-qualified table, `id` column and column. The collision check is schema-qualified and covers
+every model's table (`@@ignore` models included), view and enum type (an enum only against
+Rolebook's tables), every implicit many-to-many table (a relation with lists on both sides, `@@ignore`
+models included, in the schema and under the 63-byte names Prisma 7.10 gives it) and its indexes, every `map:` name, and every index, key and sequence name Prisma derives from
+a table and its columns (cut to 63 bytes as Prisma does), against every relation Rolebook's
+migrations create by name, governance's included. The binding refuses anything that could make
+Better Auth read something other than what Rolebook checks: another provider, a driver adapter other
+than `@prisma/adapter-pg`, Prisma Accelerate (which may answer from a cache and whose database cannot
+be proven), any `$extends` extension (query and result extensions can rewrite reads; read replicas
+are an extension), an interactive-transaction client, a global `omit` of a user or member field, a
+`userDefinedTypeParser`, and a field of another Prisma type. Better Auth's native joins
+(`advanced.database.joins`) are refused at init on Prisma: its 7.10 data model does not record which
+fields a relation joins on, so the user a session join returns cannot be verified. On every arm a
+session whose `userId` differs from the id of the user returned with it is unauthenticated. Only
+`@prisma/client` `>=7.10.1 <7.11.0` is accepted, and a missing or reshaped private field the binding
+reads is refused rather than read as unset.
+
+The application process is trusted for the objects it passes. The client's version, tag and private
+fields, and the adapter's name, are structural checks that guard against misconfiguration and
+releases of another layout, not against application code that builds a lookalike: a Prisma client is
+a proxy over plain objects with no checkable provenance. The one provenance check is the driver
+adapter: at kit construction it must be an instance of `PrismaPg` from the `@prisma/adapter-pg`
+(`>=7.10.1 <7.11.0`) that `@rolebook/better-auth/prisma` resolves, in its ES module or CommonJS build. An application that hands Rolebook
+a forged client or pool can make it read other data than Better Auth; that is outside this model,
+like any other code running in the application process. `@prisma/adapter-pg` runs each transaction on its own pool connection and other statements
+through the pool, so a write outside a transaction cannot join one. These checks are point-in-time
+too: the application must not change `PrismaPg`'s options or regenerate the client against another
+database without rebuilding the kit, and must keep Rolebook's tables out of Prisma Migrate (in their
+own PostgreSQL schema, which `prisma migrate` and `db push` otherwise plan to drop) and each resource
+table's revision column in its Prisma model.
+
 Access-change webhooks (`@rolebook/server/webhooks`) treat the endpoint URL as operator
 configuration. The sender requires `https:` (or loopback `http:`), refuses credentials and
 fragments, and never follows redirects, but it does not block private, link-local or loopback
@@ -511,6 +606,11 @@ Operator obligations and boundaries:
   projection or directory table must stay free of RLS. The protected-write journal, governance and
   delegation tables, the hierarchy bootstrap source, and fresh managed deletes and moves refuse RLS
   in SQL; the others are not checked on every read or write.
+- Better Auth's `user` and `member` tables, the authoritative identity tables Sharing fences on,
+  must stay free of RLS: Rolebook's pool and Better Auth's ORM could otherwise see different rows.
+  The Drizzle and Prisma kits refuse RLS enabled or forced on them at construction and before
+  migration DDL, whichever roles would bypass it (`IDENTITY_SCHEMA_MISMATCH`); on Better Auth's
+  built-in Kysely database both use the same pool and role, and the kit does not check.
 - Supported with a matching tenant: adapter initialization, reads, mutations, lifecycle work in a
   registered transaction (moves only between the same canonical tenant), strict listing pages,
   authorized named queries, managed updates and protected update callbacks.

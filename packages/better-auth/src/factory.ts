@@ -32,6 +32,8 @@ import type { QueryExecutor } from "./directory.js";
 import { kitClosedError, migrationsPendingError, RolebookConfigurationError } from "./errors.js";
 import { createKitIdentity, type KitPageResolver } from "./identity.js";
 import { type KitTeams, loadKitTeams } from "./optional-teams.js";
+import { type OrmBindingInternals, ormBindingInternals } from "./orm-binding.js";
+import { assertNoRelationCollision, migrationRelations, proveOrmStartup } from "./orm-proof.js";
 import {
 	createMemberPageEligibility,
 	createPostgresTeamPageEligibility,
@@ -150,6 +152,15 @@ export interface CreateBetterAuthSharingOptions<
 export interface RolebookMigrationStep {
 	readonly name: string;
 	readonly sql: string;
+	/**
+	 * PostgreSQL: the relations a step whose work runs in code (governance) creates by name,
+	 * schema-qualified, since its `sql` is only a comment; `kind` tells a table from an index.
+	 */
+	readonly relations?: readonly {
+		readonly schema: string;
+		readonly name: string;
+		readonly kind?: "table" | "index";
+	}[];
 }
 
 export interface RolebookRollbackStep extends RolebookMigrationStep {
@@ -189,7 +200,11 @@ export interface BetterAuthSharingKit<
 	readonly sharing:
 		| ResourceSharing<SharingResourcesOf<TResources>>
 		| VersionedResourceSharing<SharingResourcesOf<TResources>>;
-	/** The pool or database object; `rolebook(kit)` requires Better Auth's `database` to be it. */
+	/**
+	 * The pool or database object, or with an ORM binding (Drizzle, Prisma) the binding's adapter;
+	 * `rolebook(kit)` requires
+	 * Better Auth's `database` to be it.
+	 */
 	readonly database: object;
 	readonly core: SharingCore;
 	readonly migrations: RolebookMigrationPlan;
@@ -223,6 +238,14 @@ export interface BetterAuthSharingKit<
 export type AnyBetterAuthSharingKit = BetterAuthSharingKit<any>;
 
 const KITS = new WeakSet<object>();
+
+/** Internal: the ORM binding of each kit built on an ORM storage arm (Drizzle, Prisma). */
+const ORM_KITS = new WeakMap<object, OrmBindingInternals>();
+
+/** Internal (not a package export): the kit's ORM binding, if it was built on one. */
+export function kitOrmBinding(kit: AnyBetterAuthSharingKit): OrmBindingInternals | undefined {
+	return ORM_KITS.get(kit);
+}
 
 /** A kit's private lifecycle state. */
 export type KitState = "pending" | "initializing" | "ready" | "closed";
@@ -376,12 +399,45 @@ function captureListingKey(
 export async function createBetterAuthSharing<const TResources extends BetterAuthSharingResources>(
 	options: CreateBetterAuthSharingOptions<TResources>,
 ): Promise<BetterAuthSharingKit<TResources>> {
+	if (
+		typeof options === "object" &&
+		options !== null &&
+		typeof options.storage === "object" &&
+		options.storage !== null &&
+		"authBinding" in options.storage
+	)
+		invalid(
+			ormBindingInternals((options.storage as { readonly authBinding?: unknown }).authBinding)
+				?.labels.kind === "prisma"
+				? "a Prisma auth binding goes to createPrismaBetterAuthSharing() from @rolebook/better-auth/prisma"
+				: "a Drizzle auth binding goes to createDrizzleBetterAuthSharing() from @rolebook/better-auth/drizzle",
+		);
+	return buildBetterAuthSharing(options, undefined);
+}
+
+/** The ORM arm of a kit: the binding's private state and the pool read once by its factory. */
+export interface OrmArm {
+	readonly internals: OrmBindingInternals;
+	readonly pool: object;
+}
+
+/**
+ * Internal (not a package export): the kit construction behind `createBetterAuthSharing()`,
+ * `createDrizzleBetterAuthSharing()` and `createPrismaBetterAuthSharing()`. With `ormArm`,
+ * `options.storage` is the PostgreSQL storage that factory froze (its captured pool and the
+ * executor it built over that pool).
+ */
+export async function buildBetterAuthSharing<const TResources extends BetterAuthSharingResources>(
+	options: CreateBetterAuthSharingOptions<TResources>,
+	ormArm: OrmArm | undefined,
+): Promise<BetterAuthSharingKit<TResources>> {
 	if (typeof options !== "object" || options === null) invalid("options are required");
 	const storage = options.storage;
 	if (storage?.dialect !== "postgres" && storage?.dialect !== "sqlite")
 		invalid('storage.dialect must be "postgres" or "sqlite"');
-	const database = storage.dialect === "postgres" ? storage.pool : storage.database;
-	if (typeof database !== "object" || database === null)
+	const orm = ormArm?.internals;
+	const storagePool = storage.dialect === "postgres" ? storage.pool : storage.database;
+	if (typeof storagePool !== "object" || storagePool === null)
 		invalid("storage must name the database object passed to betterAuth({ database })");
 	if (
 		storage.dialect === "postgres" &&
@@ -389,7 +445,9 @@ export async function createBetterAuthSharing<const TResources extends BetterAut
 			typeof storage.executor.transaction !== "function")
 	)
 		invalid("storage.executor must be a Rolebook SQL executor over the same pool");
-	const tables = resolveTables(options.betterAuthTables);
+	// With an ORM binding, Better Auth's `database` is the binding's adapter, not the pool.
+	const database: object = orm?.database ?? storagePool;
+	const tables = orm?.tables ?? resolveTables(options.betterAuthTables);
 	if (storage.dialect === "sqlite" && tables.schema !== undefined)
 		invalid("betterAuthTables.schema is PostgreSQL only");
 	if (options.teams !== undefined && options.teams.enabled !== true)
@@ -414,7 +472,9 @@ export async function createBetterAuthSharing<const TResources extends BetterAut
 	// SQLite: verify the raw Better Auth connection's file and policy, then open Rolebook's own
 	// worker connections to that file. Nothing here writes or runs DDL.
 	const sqliteFile = storage.dialect === "sqlite" ? await openSqlite(storage) : undefined;
-	const executor = storage.dialect === "postgres" ? storage.executor : sqliteFile?.executor;
+	const postgresStorage: PostgresStorage | undefined =
+		storage.dialect === "postgres" ? storage : undefined;
+	const executor = postgresStorage?.executor ?? sqliteFile?.executor;
 	// Teams is an optional peer, loaded and validated here only when enabled (a missing or malformed
 	// peer is a construction error, never a silently team-less kit).
 	const kitTeams: KitTeams | undefined = teams
@@ -493,11 +553,11 @@ export async function createBetterAuthSharing<const TResources extends BetterAut
 		return true;
 	};
 	// 3 and 4. Fences and storage adapters for the dialect, each given the page identity.
-	const built =
-		storage.dialect === "postgres"
+	const constructed =
+		postgresStorage !== undefined
 			? await buildPostgres(
 					options as CreateBetterAuthSharingOptions,
-					storage,
+					postgresStorage,
 					tables,
 					kitTeams,
 					pageIdentity,
@@ -511,6 +571,9 @@ export async function createBetterAuthSharing<const TResources extends BetterAut
 					pageIdentity,
 					guardAbsence,
 				);
+	// ORM binding: prove the shared database and the identity schema now, and again before any DDL.
+	const built: Built =
+		orm === undefined ? constructed : await guardOrm(constructed, orm, ormArm?.pool as object);
 	const resources: Record<string, SharingResourceConfiguration> = {};
 	for (const type of resourceTypes) {
 		const configuration = options.definition.resources[type] as BetterAuthSharingResource;
@@ -548,6 +611,7 @@ export async function createBetterAuthSharing<const TResources extends BetterAut
 		// 8. Register.
 		kitRef = kit;
 		KITS.add(kit);
+		if (orm !== undefined) ORM_KITS.set(kit, orm);
 		BINDINGS.set(kit, {
 			sharingIdentity: shared.identity,
 			pageIdentity,
@@ -648,6 +712,7 @@ export async function createBetterAuthSharing<const TResources extends BetterAut
 	// 8. Register.
 	kitRef = kit;
 	KITS.add(kit);
+	if (orm !== undefined) ORM_KITS.set(kit, orm);
 	BINDINGS.set(kit, {
 		sharingIdentity: shared.identity,
 		pageIdentity,
@@ -689,6 +754,30 @@ interface Built {
 	};
 }
 
+/**
+ * An ORM arm's guarantees around a built PostgreSQL kit: no relation the Rolebook migrations create
+ * is named like a relation of the ORM's schema, the same-database proof and the identity-schema
+ * checks now, and both again immediately before `migrations.apply()` runs any DDL, on the same
+ * captured pool the DDL then runs through, all within one startup budget. Nothing here writes.
+ */
+async function guardOrm(built: Built, orm: OrmBindingInternals, pool: object): Promise<Built> {
+	assertNoRelationCollision(migrationRelations(built.migrations.steps), orm);
+	// One startup budget for the same-database proof and every catalog and model check.
+	const prove = (): Promise<void> => proveOrmStartup(pool as never, orm);
+	await prove();
+	const apply = built.migrations.apply;
+	return {
+		...built,
+		migrations: Object.freeze({
+			...built.migrations,
+			apply: async (): Promise<void> => {
+				await prove();
+				await apply();
+			},
+		}),
+	};
+}
+
 /** Better Auth schema entries: every Rolebook table, registered so Better Auth never creates it. */
 function registerTables(names: Iterable<string>): Readonly<Record<string, DisabledModel>> {
 	const schema: Record<string, DisabledModel> = {};
@@ -709,7 +798,13 @@ function plan(
 	rollback: (dropAudit: boolean) => readonly RolebookRollbackStep[],
 ): RolebookMigrationPlan {
 	const frozen = Object.freeze(
-		steps.map((step) => Object.freeze({ name: step.name, sql: step.sql })),
+		steps.map((step) =>
+			Object.freeze({
+				name: step.name,
+				sql: step.sql,
+				...(step.relations === undefined ? {} : { relations: step.relations }),
+			}),
+		),
 	);
 	return Object.freeze({
 		dialect,

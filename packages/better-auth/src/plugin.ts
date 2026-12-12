@@ -14,8 +14,21 @@ import {
 	isStateful,
 } from "better-auth/api";
 import { RolebookConfigurationError } from "./errors.js";
-import { type AnyBetterAuthSharingKit, isKit, kitClosed, kitLifecycle } from "./factory.js";
+import {
+	type AnyBetterAuthSharingKit,
+	isKit,
+	kitClosed,
+	kitLifecycle,
+	kitOrmBinding,
+} from "./factory.js";
 import { MEMBER_REMOVAL_PATHS, removeMemberAccess, removedMember } from "./member-removal.js";
+import {
+	DRIZZLE_LABELS,
+	type OrmBindingInternals,
+	type OrmModelMapping,
+	ormBindingDatabaseKind,
+	PRISMA_LABELS,
+} from "./orm-binding.js";
 
 /** The request header a client may send to refuse a request made for another actor. */
 export const EXPECTED_ACTOR_HEADER = "x-rolebook-actor";
@@ -66,7 +79,10 @@ async function sessionContext(
 ): Promise<{ readonly actor: string; readonly tenant: string | undefined } | undefined> {
 	const result = (await getAuthoritativeSessionFromCtx(ctx)) as
 		| {
-				readonly session?: { readonly activeOrganizationId?: unknown } | null;
+				readonly session?: {
+					readonly userId?: unknown;
+					readonly activeOrganizationId?: unknown;
+				} | null;
 				readonly user?: { readonly id?: unknown } | null;
 		  }
 		| null
@@ -74,6 +90,9 @@ async function sessionContext(
 	const userId = result?.user?.id;
 	if (result?.session == null || typeof userId !== "string" || !SCOPE_LABEL.test(userId))
 		return undefined;
+	// The user may come from a join (Better Auth's `advanced.database.joins`): it must be the very
+	// user the session row names, or the request is unauthenticated.
+	if (result.session.userId !== userId) return undefined;
 	const active = result.session.activeOrganizationId;
 	return {
 		actor: userId,
@@ -330,9 +349,72 @@ function isAdapter(database: unknown): boolean {
 }
 
 /**
- * The Better Auth plugin. It accepts only a kit from `createBetterAuthSharing()`. Its `init` runs no
- * DDL and no I/O: it refuses a different database object, adapter-backed (ORM) databases,
- * stateless sessions, a missing organization plugin and model-name collisions. Unless
+ * ORM kits (Drizzle, Prisma): the model and field names Better Auth resolved (its `ctx.tables`, with
+ * every `modelName` and `fields` rename and the adapter's `usePlural`) must be exactly the model and
+ * field keys (Drizzle schema keys, Prisma client properties and fields) the binding derived
+ * Rolebook's physical tables and columns from.
+ */
+function checkOrmModels(
+	orm: OrmBindingInternals,
+	tables: Readonly<
+		Record<
+			string,
+			| {
+					readonly modelName?: unknown;
+					readonly fields?: Readonly<Record<string, { readonly fieldName?: unknown }>>;
+			  }
+			| undefined
+		>
+	>,
+): void {
+	const labels = orm.labels;
+	const check = (model: "user" | "member", mapping: OrmModelMapping) => {
+		const table = tables[model];
+		const modelName = typeof table?.modelName === "string" ? table.modelName : model;
+		const key = orm.usePlural ? `${modelName}s` : modelName;
+		if (key !== mapping.key)
+			throw new RolebookConfigurationError(
+				"IDENTITY_SCHEMA_MISMATCH",
+				`Better Auth addresses its ${model} model as "${key}" but the ${labels.orm} auth binding mapped "${mapping.key}"; pass the same renames to ${labels.bindingFactory}({ models })`,
+			);
+		for (const [field, columnKey] of Object.entries(mapping.fieldKeys)) {
+			// Better Auth never renames `id`.
+			const fieldName = field === "id" ? "id" : table?.fields?.[field]?.fieldName;
+			const resolved = typeof fieldName === "string" && fieldName.length > 0 ? fieldName : field;
+			if (resolved !== columnKey)
+				throw new RolebookConfigurationError(
+					"IDENTITY_SCHEMA_MISMATCH",
+					`Better Auth addresses ${model}.${field} as "${resolved}" but the ${labels.orm} auth binding mapped "${columnKey}"; pass the same renames to ${labels.bindingFactory}({ models })`,
+				);
+		}
+	};
+	check("user", orm.user);
+	check("member", orm.member);
+	// Every model Better Auth addresses through a Drizzle binding (session, account, organization,
+	// invitation, ... and plugins' models) must be a plain base table: with an alias, a view or a
+	// subquery under the key, Better Auth's adapter selects through one relation and deletes through
+	// another, so a session it deleted could stay readable. A key the schema lacks fails in Better
+	// Auth's adapter itself.
+	if (orm.nonBaseTables !== undefined)
+		for (const [model, table] of Object.entries(tables)) {
+			const modelName = typeof table?.modelName === "string" ? table.modelName : model;
+			const key = orm.usePlural ? `${modelName}s` : modelName;
+			const problem = orm.nonBaseTables.get(key);
+			if (problem !== undefined)
+				throw new RolebookConfigurationError(
+					"IDENTITY_SCHEMA_MISMATCH",
+					`Better Auth addresses its ${model} model as schema.${key} of the Drizzle auth binding, which ${problem}; Better Auth's adapter would read and delete through different relations. Give the base pgTable() itself`,
+				);
+		}
+}
+
+/**
+ * The Better Auth plugin. It accepts only a kit from `createBetterAuthSharing()`,
+ * `createPostgresBetterAuthSharing()`, `createSqliteBetterAuthSharing()`,
+ * `createDrizzleBetterAuthSharing()` or `createPrismaBetterAuthSharing()`. Its `init` runs no
+ * DDL and no I/O: it refuses a different database object, adapter-backed (ORM) databases other than
+ * the kit's own ORM auth binding, stateless sessions, a missing organization plugin, Better Auth
+ * model names that disagree with an ORM binding, and model-name collisions. Unless
  * `options.memberRemoval` is `"retain"`, it revokes a removed member's resource memberships after
  * Better Auth's `/organization/remove-member` and `/organization/leave`.
  */
@@ -343,7 +425,7 @@ export function rolebook<TKit extends AnyBetterAuthSharingKit>(
 	if (!isKit(kit))
 		throw new RolebookConfigurationError(
 			"FOREIGN_KIT",
-			"rolebook(kit) requires a kit from createBetterAuthSharing()",
+			"rolebook(kit) requires a kit from createBetterAuthSharing(), createPostgresBetterAuthSharing(), createSqliteBetterAuthSharing(), createDrizzleBetterAuthSharing() or createPrismaBetterAuthSharing()",
 		);
 	const memberRemoval = options?.memberRemoval ?? "revoke";
 	if (memberRemoval !== "revoke" && memberRemoval !== "retain")
@@ -389,32 +471,86 @@ export function rolebook<TKit extends AnyBetterAuthSharingKit>(
 		],
 		init(ctx) {
 			const database = ctx.options.database as unknown;
-			// Only the full `better-auth` build with its built-in Kysely adapter is supported. An ORM
-			// adapter is a function or adapter object; `better-auth/minimal` has no Kysely adapter (with a
-			// direct database it throws before plugins initialize; with an adapter it reaches here).
-			const unsupported = () =>
+			const orm = kitOrmBinding(kit);
+			const stateless = () =>
 				new RolebookConfigurationError(
-					"ADAPTER_UNSUPPORTED",
-					"Better Auth must be the full 'better-auth' build with its built-in Kysely database (a pg Pool or bun:sqlite Database); ORM adapters and better-auth/minimal are not supported",
-				);
-			if (isAdapter(database)) throw unsupported();
-			if (!isStateful({ context: ctx } as never))
-				throw new RolebookConfigurationError(
 					"STATELESS_SESSIONS_UNSUPPORTED",
 					"sessions must be stored server-side so revocation is authoritative",
 				);
-			if ((ctx.adapter as { readonly id?: unknown } | undefined)?.id !== "kysely")
-				throw unsupported();
-			if (database !== kit.database)
-				throw new RolebookConfigurationError(
-					"DATABASE_MISMATCH",
-					"betterAuth({ database }) must be the same object as the kit's storage pool or database",
-				);
+			if (orm === undefined) {
+				// A kit from createBetterAuthSharing(): only the full `better-auth` build with its
+				// built-in Kysely database. An ORM adapter is a function or adapter object;
+				// `better-auth/minimal` has no Kysely adapter (with a direct database it throws before
+				// plugins initialize; with an adapter it reaches here and is refused as one).
+				const bound = ormBindingDatabaseKind(database);
+				const boundLabels =
+					bound === "drizzle" ? DRIZZLE_LABELS : bound === "prisma" ? PRISMA_LABELS : undefined;
+				const unsupported = () =>
+					new RolebookConfigurationError(
+						"ADAPTER_UNSUPPORTED",
+						boundLabels !== undefined
+							? `betterAuth({ database }) is a ${boundLabels.orm} auth binding's database, but this kit was built by createBetterAuthSharing() for Better Auth's built-in Kysely database; build it with ${boundLabels.kitFactory}({ storage: { pool, authBinding } }) from ${boundLabels.entry}`
+							: "Better Auth must be the full 'better-auth' build with its built-in Kysely database (a pg Pool or bun:sqlite Database); ORM adapters are supported only through @rolebook/better-auth/drizzle (Drizzle on PostgreSQL) and @rolebook/better-auth/prisma (Prisma on PostgreSQL)",
+					);
+				if (isAdapter(database)) throw unsupported();
+				if (!isStateful({ context: ctx } as never)) throw stateless();
+				if ((ctx.adapter as { readonly id?: unknown } | undefined)?.id !== "kysely")
+					throw unsupported();
+				if (database !== kit.database)
+					throw new RolebookConfigurationError(
+						"DATABASE_MISMATCH",
+						"betterAuth({ database }) must be the same object as the kit's storage pool or database",
+					);
+			} else {
+				// An ORM kit accepts exactly the adapter its binding built: not an adapter the
+				// application built itself, not a wrapper around the binding's, not a raw pool.
+				const labels = orm.labels;
+				if (database !== kit.database) {
+					if (isAdapter(database))
+						throw new RolebookConfigurationError(
+							"ADAPTER_UNSUPPORTED",
+							`betterAuth({ database }) must be the ${labels.orm} auth binding's own database (binding.database); an application-built or wrapped adapter is refused`,
+						);
+					throw new RolebookConfigurationError(
+						"DATABASE_MISMATCH",
+						`betterAuth({ database }) must be the ${labels.orm} auth binding's database (binding.database)`,
+					);
+				}
+				if (!isStateful({ context: ctx } as never)) throw stateless();
+				if ((ctx.adapter as { readonly id?: unknown } | undefined)?.id !== labels.adapterId)
+					throw new RolebookConfigurationError(
+						"ADAPTER_UNSUPPORTED",
+						`Better Auth did not build the ${labels.orm} auth binding's adapter`,
+					);
+				// Better Auth's native joins are refused on both ORM arms. On Prisma, its adapter reads a
+				// joined user or member through a Prisma relation field picked by name; the generated
+				// client's data model does not record a relation's fields, referenced fields or
+				// cardinality, so Rolebook cannot prove that the relation is the one Better Auth's schema
+				// means. On Drizzle, its adapter reads a session and its joined user through `db.query`,
+				// keyed by the schema given to `drizzle()`, but writes and deletes sessions through the
+				// binding's schema; the two can map the session model to different tables, so a session
+				// revoked in one table could still be read from the other. Without native joins Better
+				// Auth joins by its own schema's fields, in separate queries. Any truthy value is refused.
+				if (
+					(
+						ctx.options as {
+							readonly advanced?: { readonly database?: { readonly joins?: unknown } };
+						}
+					).advanced?.database?.joins
+				)
+					throw new RolebookConfigurationError(
+						"ADAPTER_UNSUPPORTED",
+						labels.kind === "prisma"
+							? "advanced.database.joins is not supported with the Prisma auth binding: Rolebook cannot verify which Prisma relation Better Auth's native joins follow; leave it unset"
+							: "advanced.database.joins is not supported with the Drizzle auth binding: Better Auth's native joins read sessions through the schema given to drizzle(), which Rolebook cannot prove is the binding's schema for every model; leave it unset",
+					);
+			}
 			if (!(ctx.options.plugins ?? []).some((plugin) => plugin.id === "organization"))
 				throw new RolebookConfigurationError(
 					"ORGANIZATION_PLUGIN_REQUIRED",
 					"the Better Auth organization plugin supplies the tenant",
 				);
+			if (orm !== undefined) checkOrmModels(orm, ctx.tables as never);
 			for (const [key, table] of Object.entries(
 				ctx.tables as Record<string, { modelName?: unknown }>,
 			)) {

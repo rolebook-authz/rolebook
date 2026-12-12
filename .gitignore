@@ -30,5 +30,5 @@ packages/react/playwright-report/
 # Browser automation output
 .playwright-mcp/
 
-# Prisma client generated for the packages/better-auth adapter tests
-packages/better-auth/tests/orm/prisma/generated/
+# Prisma clients generated for the packages/better-auth adapter tests
+packages/better-auth/tests/orm/prisma/variants/

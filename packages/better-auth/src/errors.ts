@@ -17,6 +17,12 @@ export type RolebookConfigurationCode =
 	| "SQLITE_FILE_IDENTITY"
 	| "SQLITE_CONNECTION_POLICY"
 	| "INVALID_OPTIONS"
+	/**
+	 * Drizzle or Prisma on PostgreSQL: the Drizzle schema or the Prisma client's data model and model
+	 * queries, the live catalog, the pool role's privileges or Better Auth's own model and field names
+	 * disagree about the user and member tables Rolebook reads.
+	 */
+	| "IDENTITY_SCHEMA_MISMATCH"
 	/** A versioned kit used before `getRolebookMigrations(auth).apply()` has initialized it. */
 	| "MIGRATIONS_PENDING"
 	/** A versioned kit used after `kit.close()`. */
@@ -27,6 +33,11 @@ export class RolebookConfigurationError extends SharingConfigurationError<Rolebo
 		super(code, message);
 		this.name = "RolebookConfigurationError";
 	}
+}
+
+/** Internal: throw a `RolebookConfigurationError`. */
+export function refuse(code: RolebookConfigurationCode, message: string): never {
+	throw new RolebookConfigurationError(code, message);
 }
 
 /**

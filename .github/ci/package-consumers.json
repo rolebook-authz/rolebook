@@ -9,6 +9,7 @@
 		"@types/express": "5.0.6",
 		"fastify": "5.12.8",
 		"better-auth": "1.7.29",
+		"drizzle-orm": "0.45.4",
 		"@clerk/backend": "3.36.0",
 		"@workos-inc/node": "12.4.2",
 		"@libsql/client": "0.17.4",
@@ -221,6 +222,18 @@
 				"profile": "server",
 				"value": "createSqliteBetterAuthSharing",
 				"type": "SqliteBetterAuthSharingKit",
+				"peers": ["better-auth"]
+			},
+			"./drizzle": {
+				"profile": "server",
+				"value": "createDrizzlePostgresAuthBinding",
+				"type": "DrizzlePostgresAuthBinding",
+				"peers": ["better-auth", "drizzle-orm"]
+			},
+			"./prisma": {
+				"profile": "server",
+				"value": "createPrismaPostgresAuthBinding",
+				"type": "PrismaPostgresAuthBinding",
 				"peers": ["better-auth"]
 			},
 			"./client": {

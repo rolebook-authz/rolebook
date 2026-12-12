@@ -152,3 +152,46 @@ export const pgSchema = {
 		inviterId: text("inviterId").notNull(),
 	}),
 };
+
+/**
+ * The PostgreSQL schema with Better Auth renames and `usePlural`, for the Drizzle Sharing arm: keys
+ * are Better Auth's model names with an `s` (`persons`, `memberships`, ...), the user model is
+ * `person` with `email` renamed to `emailAddress`, the member model is `membership` with
+ * `organizationId` renamed to `orgId`, and the physical tables and columns have other names again
+ * (`app_people`, `email_address`, `app_memberships`, `org_id`). Better Auth's own migration creates
+ * exactly these physical names from `RENAMED_PHYSICAL`.
+ */
+export const RENAMED_MODELS = {
+	user: { modelName: "person", fields: { email: "emailAddress" } },
+	member: { modelName: "membership", fields: { organizationId: "orgId" } },
+} as const;
+
+/** The same renames, spelled with the physical names, for Better Auth's Kysely migration. */
+export const RENAMED_PHYSICAL = {
+	user: { modelName: "app_people", fields: { email: "email_address" } },
+	member: { modelName: "app_memberships", fields: { organizationId: "org_id" } },
+} as const;
+
+export const renamedPgSchema = {
+	persons: pgTable("app_people", {
+		id: text("id").primaryKey(),
+		name: text("name").notNull(),
+		emailAddress: text("email_address").notNull().unique(),
+		emailVerified: boolean("emailVerified").notNull(),
+		image: text("image"),
+		createdAt: pgDate("createdAt").notNull(),
+		updatedAt: pgDate("updatedAt").notNull(),
+	}),
+	sessions: pgSchema.session,
+	accounts: pgSchema.account,
+	verifications: pgSchema.verification,
+	organizations: pgSchema.organization,
+	memberships: pgTable("app_memberships", {
+		id: text("id").primaryKey(),
+		orgId: text("org_id").notNull(),
+		userId: text("userId").notNull(),
+		role: text("role").notNull(),
+		createdAt: pgDate("createdAt").notNull(),
+	}),
+	invitations: pgSchema.invitation,
+};

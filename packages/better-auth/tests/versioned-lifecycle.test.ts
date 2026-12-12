@@ -100,7 +100,31 @@ describe("versioned kit before apply()", () => {
 		const auth = authWith(plugin, SESSION);
 		// The migration plan, with the policy-store steps, is available from the pending kit.
 		const plan = getRolebookMigrations(auth);
+		expect(plan.steps).toBe(kit.migrations.steps);
+		expect(plan.compile()).toBe(kit.migrations.compile());
+		// apply() awaits Better Auth's initialization first: a rejected one runs no SQL.
+		const refused = new RolebookConfigurationError("IDENTITY_SCHEMA_MISMATCH", "init refused");
+		const failing = Promise.reject(refused);
+		failing.catch(() => {});
+		expect(await rejection(getRolebookMigrations({ ...auth, $context: failing }).apply())).toBe(
+			refused,
+		);
+		// A structural instance without $context on a Kysely kit gets the kit's own plan, as in 1.x;
+		// a $context that is not thenable is refused.
 		expect(plan).toBe(kit.migrations);
+		expect(
+			await rejection(getRolebookMigrations({ ...auth, $context: {} as never }).apply()),
+		).toBeInstanceOf(TypeError);
+		// A second Better Auth instance on the same kit awaits its own initialization: it does not
+		// join an apply() of the first that is still waiting on the first's.
+		const waiting = getRolebookMigrations({ ...auth, $context: new Promise<never>(() => {}) });
+		void waiting.apply();
+		const second = new RolebookConfigurationError("ADAPTER_UNSUPPORTED", "second refused");
+		const secondContext = Promise.reject(second);
+		secondContext.catch(() => {});
+		expect(
+			await rejection(getRolebookMigrations({ ...auth, $context: secondContext }).apply()),
+		).toBe(second);
 		expect(plan.compile()).toContain("unit_pol_policy_version");
 		expect(plan.compile()).toContain("unit_rolebook_member");
 		// Sharing, core and the policy label refuse with the typed, exact pending error.
