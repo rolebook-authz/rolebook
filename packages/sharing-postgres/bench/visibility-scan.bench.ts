@@ -1,6 +1,6 @@
 /**
  * Follow sealed cursors all the way through a tenant-wide resource.public grant.
- * ROLEBOOK_POSTGRES_TEST_URL=... bun run bench:visibility [traversals] [limit] [projects]
+ * ROLEBOOK_POSTGRES_TEST_URL=... bun run bench:visibility [traversals] [limit] [projects] [order]
  * The only assignments are the harness's public_reader role. Fail the run on a refused
  * page, a missing/repeated result, a bad continuation or a mismatch with the fixture.
  */
@@ -25,6 +25,8 @@ if (!url) throw new Error("ROLEBOOK_POSTGRES_TEST_URL is required");
 const traversals = Number(process.argv[2] ?? 5);
 const limit = Number(process.argv[3] ?? 20);
 const projects = Number(process.argv[4] ?? 10_000);
+const order = process.argv[5] ?? "forward";
+ok(order === "forward" || order === "reverse", "Expected forward or reverse order");
 ok(Number.isSafeInteger(traversals) && traversals >= 1, "Expected a positive traversal count");
 ok(Number.isInteger(limit) && limit >= 1 && limit <= 100, "Expected limit 1–100");
 ok(
@@ -99,11 +101,14 @@ async function measure(
 	};
 	// Warm the adapter, statement path and runtime before collecting samples.
 	await read();
-	const pagesMs: number[] = [];
+	const initialMs: number[] = [];
+	const resumedMs: number[] = [];
+	let pageCounts: number[] | undefined;
 	const runs = [];
 	for (let i = 0; i < traversals; i++) {
 		const before = sharing.diagnostics().candidateScans[method];
 		const initialStatements = statements;
+		const counts: number[] = [];
 		let cursor: string | undefined;
 		let calls = 0,
 			emptyContinuations = 0,
@@ -113,14 +118,19 @@ async function measure(
 		let firstMatch: { call: number; ms: number } | undefined;
 		let firstLimit: { call: number; ms: number } | undefined;
 		let finalRows = 0;
+		let firstPageMs = 0;
 		for (;;) {
 			const started = performance.now();
 			const page = await read(cursor);
 			const ms = performance.now() - started;
-			pagesMs.push(ms);
+			if (cursor === undefined) {
+				firstPageMs = Number(ms.toFixed(2));
+				initialMs.push(ms);
+			} else resumedMs.push(ms);
 			elapsed += ms;
 			calls++;
 			const count = page.resources.length;
+			counts.push(count);
 			ok(
 				count <= limit && calls <= projects + 1,
 				"Page exceeded its limit or traversal did not terminate",
@@ -143,6 +153,9 @@ async function measure(
 			cursor = page.nextCursor;
 		}
 		const after = sharing.diagnostics().candidateScans[method];
+		// The static fixture must give the same page boundaries on every traversal.
+		if (pageCounts === undefined) pageCounts = counts;
+		else deepStrictEqual(counts, pageCounts);
 		const scanned = after.scanned - before.scanned;
 		ok(
 			scanned >= projects && after.matched - before.matched >= matched,
@@ -158,26 +171,35 @@ async function measure(
 			batches: after.pages - before.pages,
 			scanCaps: after.scans["scan-cap"] - before.scans["scan-cap"],
 			statements: statements - initialStatements,
+			firstPageMs,
 			firstMatch: firstMatch ?? null,
 			firstLimit: firstLimit ?? null,
 			totalMs: Number(elapsed.toFixed(2)),
 		});
 	}
-	return { method, pageMs: timing(pagesMs), runs };
+	return {
+		method,
+		pageCounts,
+		firstPageMs: timing(initialMs),
+		resumedPageMs: timing(resumedMs),
+		runs,
+	};
 }
 
 async function main() {
 	const fixture = await setupProjects(pool, schema, projects);
 	const ids = shuffledIds();
 	const results = [];
-	for (const [layout, perThousand] of [
+	const layouts = [
 		["mixed", 500],
 		["mixed", 100],
 		["mixed", 10],
 		["mixed", 1],
 		["tail", 10],
 		["none", 0],
-	] as const) {
+	] as const;
+	const methods = ["listAccessible", "listAccess"] as const;
+	for (const [layout, perThousand] of order === "reverse" ? [...layouts].reverse() : layouts) {
 		const count = (projects * perThousand) / 1000;
 		const expected = layout === "tail" ? [...ids].sort().slice(-count) : ids.slice(0, count).sort();
 		await pool.query(
@@ -185,7 +207,7 @@ async function main() {
 			[expected],
 		);
 		await pool.query(`VACUUM (ANALYZE) "${schema}".project`);
-		for (const method of ["listAccessible", "listAccess"] as const) {
+		for (const method of order === "reverse" ? [...methods].reverse() : methods) {
 			results.push({
 				layout,
 				publicProjects: count,
@@ -199,7 +221,9 @@ async function main() {
 		cpu: cpus()[0]?.model,
 		server: (await pool.query("SHOW server_version")).rows[0]?.server_version,
 	};
-	console.log(JSON.stringify({ environment, traversals, limit, projects, seed, results }, null, 2));
+	console.log(
+		JSON.stringify({ environment, traversals, limit, projects, seed, order, results }, null, 2),
+	);
 }
 try {
 	await main();

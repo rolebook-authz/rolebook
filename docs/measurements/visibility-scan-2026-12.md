@@ -11,10 +11,14 @@ controls the number of matches returned. Each call still examines at most 2,000 
 
 ## What to do with the result
 
-Keep the existing scan bound. It limits work in a single snapshot. For a directory where
-latency matters, measure calls to the first match and time to collect a screen of results
-on your own distribution. Budget how many pages one request will fetch. If the budget
-runs out, keep the cursor and offer a way to continue, even from an empty page.
+We recommend keeping the existing scan bound. The experiment varied the result limit
+and held the candidate bound at 2,000. It cannot establish an optimal bound. Raising it
+could reduce the number of calls but would allow more work in one snapshot and would
+still require examining the private rows before the first match.
+
+For a directory where latency matters, measure calls to the first match and time to collect
+a screen of results on your own distribution. Budget how many pages one request will fetch.
+If the budget runs out, keep the cursor and offer a way to continue, even from an empty page.
 
 A tenant-wide role can make every project a candidate. The database initially knows only
 that the assignment could apply. Core checks the trusted resource attributes inside each
@@ -27,25 +31,35 @@ that a general visibility filter would be safe.
 ## Results
 
 The table shows `listAccessible({ type: "project", action: "read", limit: 20 })`.
-Each row covers five traversals of a fixed layout. Counts were identical across repetitions.
+Each row covers five traversals of a fixed layout in the forward run. Counts were identical
+across repetitions and in a second run with the layout and method order reversed.
 Empty and short columns count **non-final** pages only. A short page contains 1–19 matches.
-First match is the median time through the first call that returned a result. Page p95
-uses all measured calls for that layout, including the final one.
+First call is the median latency of the initial page. Resumed p95 uses only calls with a
+cursor, including the final one. First match is the median cumulative time through the
+first call that returned a result.
 
-| Public projects | Calls per traversal | Empty | Short | First match (ms) | Page p95 (ms) | SQL statements per traversal |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 5,000 shuffled (50%) | 251 | 0 | 0 | 17.7 | 17.1 | 10,793 |
-| 1,000 shuffled (10%) | 51 | 0 | 0 | 49.5 | 35.1 | 3,447 |
-| 100 shuffled (1%) | 6 | 0 | 2 | 153.4 | 154.3 | 1,380 |
-| 10 shuffled (0.1%) | 5 | 0 | 4 | 150.0 | 150.8 | 1,315 |
-| 100 at the end (1%) | 9 | 4 | 0 | 488.3 | 176.2 | 1,487 |
-| All private | 5 | 4 | 0 | No match | 162.4 | 1,315 |
+| Public projects | Calls per traversal | Empty | Short | First call (ms) | Resumed p95 (ms) | First match (ms) | SQL statements per traversal |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 5,000 shuffled (50%) | 251 | 0 | 0 | 19.44 | 32.96 | 19.44 | 10,793 |
+| 1,000 shuffled (10%) | 51 | 0 | 0 | 52.42 | 40.29 | 52.42 | 3,447 |
+| 100 shuffled (1%) | 6 | 0 | 2 | 161.24 | 75.39 | 161.24 | 1,380 |
+| 10 shuffled (0.1%) | 5 | 0 | 4 | 161.20 | 77.10 | 161.20 | 1,315 |
+| 100 at the end (1%) | 9 | 4 | 0 | 163.68 | 77.16 | 460.57 | 1,487 |
+| All private | 5 | 4 | 0 | 165.01 | 110.87 | No match | 1,315 |
+
+**Timings varied substantially.** At 0.1% public in the table, every call examined 2,000
+candidates. The first call took a median 161 ms, compared with 73 ms for resumed calls.
+Pooling all 25 calls would mix five slower first calls into the tail. The experiment
+does not identify the cause. In the reverse run the median time to the first match at
+1% public rose from 161 to 222 ms for shuffled projects and from 461 to 923 ms for
+clustered projects. Even with identical counts, the median all-private traversal
+at limit 100 took 471 ms in the forward run and 757 ms in the reverse run. Treat the
+timings as local observations. Order, cache state and scheduling can all affect them.
 
 At 50% and 10% the last public ID filled a page and some private IDs remained.
 One additional call confirmed exhaustion. At 1% shuffled it took two calls to collect
-at least 20 matches (median 219.7 ms). At 1% clustered the fifth call delivered all of
-the first 20. The two distributions had similar page p95 values despite very different
-time to first match.
+at least 20 matches (median 235 ms). At 1% clustered the fifth call delivered the
+first 20. A single page's latency cannot tell you how long someone waits for a result.
 
 With `limit: 100`, the shuffled 1% case returned 17, 20, 26, 20 and 17 matches.
 The clustered case returned 0, 0, 0, 0 and 100. Both used 1,205 SQL statements per
@@ -54,16 +68,21 @@ All layouts produced the same page counts and result counts under `listAccess()`
 under `listAccessible()` at the corresponding limit. Only read permission can match
 for this actor.
 
-Across both methods and limits, 120 traversals made 4,090 calls and examined 1,200,000
-candidates. Every traversal examined all 10,000 projects. All 124,200 returned IDs matched
-the expected sets in order. There were 160 empty pages with a continuation. No page was
+Across both methods, limits and run orders, 240 traversals made 8,180 calls and examined
+2,400,000 candidates. Every traversal examined all 10,000 projects. All 248,400 returned IDs
+matched the expected sets in order. There were 320 empty pages with a continuation. No page was
 refused.
 
-[Limit 20 results](visibility-scan-2026-12/limit-20.json) · [Limit 100 results](visibility-scan-2026-12/limit-100.json)
+| Order | Limit 20 | Limit 100 |
+| --- | --- | --- |
+| Forward | [Results](visibility-scan-2026-12/limit-20.json) | [Results](visibility-scan-2026-12/limit-100.json) |
+| Reverse | [Results](visibility-scan-2026-12/limit-20-reverse.json) | [Results](visibility-scan-2026-12/limit-100-reverse.json) |
 
 ## Reproduce
 
-From the repository root with dependencies installed, build the packages. Set
+Use PostgreSQL 18 to reproduce these measurements. The adapter's documented baseline
+is [PostgreSQL 13](../site/sharing-postgres/index.mdx#postgresql-versions). This
+benchmark was only run on 18.7. From the repository root with dependencies installed, set
 `ROLEBOOK_POSTGRES_TEST_URL` to a disposable database where the test user can create
 schemas. The benchmark creates a random schema and drops it on exit.
 
@@ -71,12 +90,16 @@ schemas. The benchmark creates a random schema and drops it on exit.
 bun run build
 bun run --cwd packages/sharing build
 cd packages/sharing-postgres
-bun run bench:visibility 5 20 10000
-bun run bench:visibility 5 100 10000
+bun run bench:visibility 5 20 10000 forward
+bun run bench:visibility 5 100 10000 forward
+bun run bench:visibility 5 100 10000 reverse
+bun run bench:visibility 5 20 10000 reverse
 ```
 
-The arguments are measured traversals per case, page limit, and project count. Defaults
-are 5, 20 and 10,000. Use multiples of 1,000 between 10,000 and 100,000. Each command
+The arguments are measured traversals per case, page limit, project count and order.
+Defaults are 5, 20, 10,000 and `forward`. Use multiples of 1,000 between 10,000 and
+100,000. Each command starts a new process and creates a fresh schema. The `reverse`
+option reverses both layout order and method order while preserving ID order. Each command
 writes one JSON document to standard output. The [benchmark](../../packages/sharing-postgres/bench/visibility-scan.bench.ts)
 uses the same [fixture](../../packages/sharing-postgres/bench/project-fixture.ts) as the
 [single-page measurement](access-page-consistency-2026-11.md).
@@ -96,7 +119,10 @@ uses the same [fixture](../../packages/sharing-postgres/bench/project-fixture.ts
   the last evaluated candidate can be read again on the next page. The driver query
   count includes transaction control and session settings. Each timed interval covers
   one awaited listing call. Cumulative times sum those intervals, excluding test assertions.
-  Percentiles use nearest rank. `firstLimit` measures time through the call that reaches
+  `pageCounts` records the number of results in every page, including empty and final
+  pages. The benchmark checks the sequence against every subsequent traversal. Percentiles
+  use nearest rank separately for `firstPageMs` and `resumedPageMs`.
+  `firstLimit` measures time through the call that reaches
   the requested number of cumulative results. A null value means too few projects matched.
 - These local runs used Bun 1.4.3, PostgreSQL 18.7 and an Apple M1 Max over a Unix socket.
   Timings include local scheduling variation. One seed, small rows and a single reader
