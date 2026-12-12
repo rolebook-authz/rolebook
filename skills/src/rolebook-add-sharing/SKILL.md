@@ -1,6 +1,6 @@
 ---
 name: rolebook-add-sharing
-description: "Makes one resource type shareable with Rolebook Sharing: owners, members with roles, invitations to existing users, access that ends on a date, listing what a user can access, and the database tables and server routes it needs. Use when the user wants to share records, run independently administered groups in one tenant, invite a user, transfer ownership, give access until a date, or list the records a user can access."
+description: "Makes one resource type shareable with Rolebook Sharing: owners, members with roles, invitations to existing users, access that ends on a date, listing what a user can access, and the database tables and server routes it needs. Use when the user wants to share a project, folder, document, or other record, run independently administered groups in one tenant, invite a user, transfer ownership, give access until a date, or list the records a user can access."
 license: Apache-2.0
 compatibility: "TypeScript apps using Rolebook with a supported storage adapter (Node 24+ or Bun 1.4+)."
 ---
