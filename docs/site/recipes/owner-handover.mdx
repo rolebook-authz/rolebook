@@ -1,0 +1,202 @@
+---
+title: Hand over ownership before removing an account
+description: Find owned resources, transfer them with the current owner's authority and check for remaining work before a tenant departure.
+---
+
+A project owner is leaving an organization. Membership removal ends the owner's eligibility.
+Other eligible members keep the access their policy allows, but they cannot take ownership.
+Pending invitations from the departing owner can also stop working. **Complete the handover
+while the owner can still act.**
+
+Disabling sign-in may prevent a handover even when the identity adapter still reports the owner
+as eligible. For an account-wide deletion, repeat the process in every tenant where the account
+has a presence. The application chooses the successor and decides whether unresolved work
+should block departure.
+
+## Find the owner's resources
+
+Run the [stored ownership inventory](/docs/sharing/listing#stored-ownership) in a privileged
+server job. Verify the operator and the tenant before reading anything. Inventory can reveal a
+private project's existence without an access check. A stored owner can already be ineligible,
+and an access listing may miss resources.
+
+With **Better Auth on PostgreSQL or SQLite**, build the reader from the kit's adapters. Call it
+before either removal or voluntary departure. Supply the organization's verified ID and the
+departing user's canonical ID. Use the same configured cursor secret on every worker.
+
+```ts
+import type { AnyBetterAuthSharingKit } from "@rolebook/better-auth";
+import { createOwnerInventory, type OwnerInventoryItem } from "@rolebook/sharing";
+
+async function* ownedBeforeRemoval(
+  kit: AnyBetterAuthSharingKit,
+  listingCursorKey: string,
+  organizationId: string,
+  userId: string,
+): AsyncGenerator<OwnerInventoryItem> {
+  const resources = Object.fromEntries(
+    Object.entries(kit.adapters).map(([type, adapter]) => [type, { adapter }]),
+  );
+  const inventory = createOwnerInventory({ resources, listingCursorKey });
+  for (const type of Object.keys(resources)) {
+    let cursor: string | undefined;
+    for (;;) {
+      const page = await inventory.list({
+        tenantId: organizationId,
+        type,
+        owner: { type: "user", id: userId },
+        limit: 50,
+        ...(cursor === undefined ? {} : { cursor }),
+      });
+      yield* page.items;
+      if (page.exhausted) break;
+      if (!page.nextCursor) throw new Error("Incomplete ownership inventory");
+      cursor = page.nextCursor;
+    }
+  }
+}
+```
+
+Consume the generator to completion. Record the tenant and exact owner alongside each item.
+Treat a thrown error, an unsupported hierarchy or an interrupted traversal as unfinished work.
+
+The kit mapping passes only the adapter. SQL adapters throw `HIERARCHY_UNAVAILABLE` for an
+enrolled tenant (`enrolled`) or for a flat tenant on storage claimed by an inheriting type
+(`not_enrolled`). A reader explicitly configured with `inheritance: "ancestors"` instead refuses
+that type before calling the adapter, with `OWNER_INVENTORY_UNAVAILABLE` and reason
+`unsupported_hierarchy`. This inventory cannot cover enrolled tenants. **Block strict departure**
+on any such refusal, even if other types returned empty pages.
+
+## Stop departure before deletion
+
+The [Rolebook cleanup hook](/docs/better-auth#member-removal) runs after deletion. In Better
+Auth 1.7.14 and 1.7.29, the two organization endpoints have different pre-deletion paths.
+
+- For `/organization/remove-member`, configure `organizationHooks.beforeRemoveMember` on
+  Better Auth's organization plugin. Check the resolved `organization.id` and `member.userId`.
+  Throw `new APIError("FORBIDDEN", { message: "Ownership handover incomplete" })` from
+  `better-auth/api` if the guarded check fails or cannot finish.
+- `/organization/leave` deletes the signed-in member directly, skipping that hook. Block direct
+  HTTP access to this endpoint and expose a server operation that verifies the session and
+  organization membership, runs the guarded check for that user and organization, and only
+  then calls `auth.api.leaveOrganization` with the same session and organization. Route all
+  internal calls through the same operation.
+
+For both paths, keep a [guard against incoming ownership](#confirm-zero-under-a-guard) active
+until the deletion commits. A lock released when a before-hook returns leaves a race.
+A durable departure flag checked by every ownership writer can span the hook and deletion.
+Reconcile an interrupted removal before clearing the flag.
+
+## Transfer with the owner's authority
+
+Choose a different, eligible individual. A group cannot own a resource. For a direct transfer,
+the current owner must still be eligible and have `management.ownership`.
+
+The following example assumes the owner has authenticated and authorized this specific project
+and successor. A background job needs the same specific authority. Knowing the owner's ID and
+observing eligibility does not establish consent. Workload delegation does not confer ownership
+administration. The audit actor is the owner, so record who started the job and the evidence of
+their authority in the application.
+
+```ts prelude=sharing
+import type { OwnerInventoryItem, OwnerRef } from "@rolebook/sharing";
+
+async function transferProject(
+  item: OwnerInventoryItem<"project">,
+  successor: OwnerRef,
+  idempotencyKey: string,
+) {
+  return tenant.execute({
+    kind: "transferOwnership",
+    resource: item.resource,
+    to: successor,
+    expectedSharingRevision: item.sharingRevision,
+    idempotencyKey,
+  });
+}
+```
+
+Persist a unique key for each authorized transfer and reuse it for retries. Omitting
+`formerOwnerRole` leaves no membership for the departing owner. Reconcile `APPLIED` and
+`ALREADY_APPLIED` against current ownership. On `SHARING_REVISION_CHANGED`, read the new state
+and review the transfer again.
+
+Review pending invitations at transfer time. The transfer itself can remove the issuer's
+authority to invite, so acceptance can fail even before the former owner leaves. Have the
+successor reissue invitations that should remain valid.
+
+## When approval is required
+
+This section applies only to a separately configured Sharing stack with governance.
+Neither Better Auth kit attaches governance. In a governed stack, an otherwise valid fresh
+transfer can return `GOVERNANCE_REQUIRED` if a governing rule applies or cannot be read.
+Resolve an unavailable rule before continuing.
+
+An owner request records consent and requires an independent eligible quorum. A request by
+another person needs the current owner as a counted sponsor. Generate the request ID with the
+authenticated requester's context. Persist it with the exact command before submitting the
+request and reuse it on retries.
+
+```ts prelude=sharing
+import {
+  createGovernanceRequestId, type GovernanceCommand, type OwnerInventoryItem, type OwnerRef,
+} from "@rolebook/sharing";
+
+declare const item: OwnerInventoryItem<"project">;
+declare const inventoriedOwner: OwnerRef;
+declare const successor: OwnerRef;
+declare function saveRequest(command: GovernanceCommand): Promise<void>;
+
+const governance = tenant.governance;
+if (!governance) throw new Error("Governance unavailable");
+const requestId = createGovernanceRequestId({ tenantId, actor });
+const command = {
+  kind: "transferOwnership",
+  requestId,
+  resource: { ...item.resource, incarnation: item.incarnationId },
+  prior: {
+    kind: "ownership",
+    owner: inventoriedOwner,
+    ownershipRevision: item.sharingRevision,
+  },
+  target: successor,
+  formerOwner: { mode: "none" },
+} as const;
+await saveRequest(command);
+await governance.request(command);
+```
+
+After the required approvals, call `await governance.apply(requestId)` as an authorized applier.
+`APPROVED` records a decision. Wait for **`APPLIED`** before treating the transfer as complete.
+See [governance](/docs/sharing/commands#governance) for the other outcomes.
+
+Check [hierarchy restrictions](/docs/sharing/inheritance#bounds-and-what-is-not-supported)
+before planning the handover. Direct transfers can return `INHERITED_SCOPE_UNSUPPORTED` at
+an inheriting scope. Governance refuses transfers on types that inherit or pass access to an
+inheriting type.
+
+## Confirm zero under a guard
+
+An owner can acquire a project behind the cursor or after the final page. If departure requires
+zero owned resources, serialize every path that can give the subject ownership with final
+removal, or block incoming ownership while still allowing transfers out. Include creation,
+transfers, governed applications and moves into the tenant.
+
+Keep that guard through the final check and removal. Reconcile conflicts and partial successes,
+then scan every configured type again from the beginning. Proceed only after confirming zero.
+One transfer transaction cannot cover the whole sweep, asynchronous approvals and removal at
+an external identity provider.
+
+## If the owner has already gone
+
+When possible, restore eligibility for the **same canonical subject** and complete the authorized
+transfer. If restoring the account is impossible, an authorized application lifecycle operation
+can delete and recreate the resource. This starts a new incarnation, loses direct memberships
+and invitations, and starts visible history again. In an enrolled hierarchy, managed deletion
+requires a leaf, permission for the protected delete action and the hierarchy checks on the
+resource and its parent or root placement. Recreate it with `structure.create`. Its authorized
+creator becomes the new owner.
+
+On flat SQL adapters, initializing again returns `already_initialized` for the same owner or
+`owner_mismatch` for a different one when the call reaches the existing-owner check. Rolebook
+has no administrative override. Editing the owner table directly is unsupported.

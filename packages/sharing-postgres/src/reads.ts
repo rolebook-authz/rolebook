@@ -23,11 +23,14 @@ import {
 	MAX_CANDIDATE_HINT_SIZE,
 	MAX_GROUP_PRINCIPALS,
 	MAX_OPAQUE_ID_LENGTH,
+	OwnerInventoryUnavailableError,
 	sameRef,
 } from "@rolebook/sharing";
 import type { RoleUsageCount } from "@rolebook/sharing";
 import {
 	attachGraphSnapshotDecision,
+	captureOwnerRead,
+	storedOwnerRows,
 	type AuthorizedKeySelection,
 	governanceCommandKind,
 	type HierarchyEnteredRead,
@@ -90,6 +93,7 @@ import {
 	readIdempotency,
 	resourceRow,
 	validatedSnapshot,
+	canonicalPostgresId,
 	validPostgresId,
 	classifyBeforeClosedKey,
 	validResourceKey,
@@ -1167,6 +1171,63 @@ export async function readMutationIdempotency(
 			},
 			context.options.serializableRetry,
 		),
+	);
+}
+
+/** Read the owner side first. A hidden or missing application row must fail the page. */
+export async function readOwnerInventory(
+	context: PostgresAdapterContext,
+	input: Parameters<NonNullable<SharingAdapter["readOwnerInventory"]>>[0],
+) {
+	const { tenantId, owner, type, limit, after } = captureOwnerRead(input);
+	if (type !== context.descriptor.resourceType || context.groupSubjectTypes.has(owner.type))
+		throw new TypeError("Invalid resource or owner type for owner inventory");
+	if (
+		!validPostgresId(tenantId, context.tenantSqlType) ||
+		canonicalPostgresId(tenantId, context.tenantSqlType) !== tenantId ||
+		(after !== undefined &&
+			(!validCursor(after, context.resourceSqlType) ||
+				canonicalPostgresId(after, context.resourceSqlType) !== after))
+	)
+		throw new TypeError("Owner inventory requires canonical PostgreSQL keys");
+	// Text pages require byte order. A default-collation index may still need a sort
+	// unless its resource_id key also uses COLLATE "C".
+	const order = context.resourceSqlType === "uuid" ? "o.resource_id" : 'o.resource_id COLLATE "C"';
+	const { ownerTable, resourceTable, idColumn, tenantColumn, revisionColumn } = context;
+	return withSerializableRetry(
+		context.sql,
+		async (tx) => {
+			await flatReadProbe(context, tx, tenantId);
+			const encoding = (
+				await tx.query<SqlRow>(
+					"SELECT current_setting('server_encoding') AS encoding, current_setting('client_encoding') AS client_encoding",
+				)
+			).rows[0];
+			if (encoding?.encoding !== "UTF8" || encoding.client_encoding !== "UTF8")
+				throw new OwnerInventoryUnavailableError("invalid_page");
+			const result = await tx.query<SqlRow>(
+				`SELECT o.tenant_id, o.resource_id, o.subject_type, o.subject_id, o.incarnation_id,
+       CAST(r.${revisionColumn} AS TEXT) AS sharing_revision
+FROM ${ownerTable} AS o
+LEFT JOIN ${resourceTable} AS r ON o.tenant_id = r.${tenantColumn} AND o.resource_id = r.${idColumn}
+WHERE o.tenant_id = $1 AND o.subject_type = $2 AND o.subject_id = $3
+  ${after === undefined ? "" : `AND ${order} > $5`}
+ORDER BY ${order} ASC LIMIT $4`,
+				values(tenantId, owner.type, owner.id, limit + 1, ...(after === undefined ? [] : [after])),
+			);
+			const rows = storedOwnerRows(type, result);
+			for (const {
+				resource: { id },
+			} of rows) {
+				if (
+					!validPostgresId(id, context.resourceSqlType) ||
+					canonicalPostgresId(id, context.resourceSqlType) !== id
+				)
+					throw new OwnerInventoryUnavailableError("invalid_page");
+			}
+			return { rows, exhausted: rows.length <= limit };
+		},
+		context.options.serializableRetry,
 	);
 }
 

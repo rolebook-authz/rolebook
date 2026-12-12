@@ -3,6 +3,7 @@ import { getMigrations } from "better-auth/db/migration";
 import pg from "pg";
 import { getRolebookMigrations, removeMemberAccess } from "../src/index.js";
 import { Agent, createOrganization, inviteAndAccept, setActive, signUp } from "./harness.js";
+import { expectOwnerHandover } from "./owner-handover.js";
 import { POSTGRES_URL, type PgSetup, pgSetup } from "./pg.js";
 
 const PROJECT = { type: "project", id: "p1" } as const;
@@ -75,6 +76,15 @@ async function hold(statement: string, values: readonly unknown[]) {
 }
 
 describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL 18: plugin, migrations and fences", () => {
+	test(
+		"PostgreSQL owner handover checks the revision and preserves stored ownership after removal",
+		async () => {
+			await withSetup({ checked: true }, async (setup) =>
+				expectOwnerHandover(setup.kit, await world(setup)),
+			);
+		},
+		TIMEOUT,
+	);
 	test(
 		"schema registration is never planned; readiness is 503 before apply; apply is idempotent; no DDL on requests",
 		async () => {

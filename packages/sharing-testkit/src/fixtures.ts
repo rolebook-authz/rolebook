@@ -53,7 +53,7 @@ export interface SharingAdapterContractFixture {
 	 * `seed` does for `tenant_a`. The audit isolation case seeds `project_1` in `tenant_b` with it
 	 * and writes one event there directly through `applyMutation` (fenced by no subject), so an
 	 * audit listing that drops its tenant predicate is caught. Every fixture should supply it; the
-	 * case skips only the second tenant without it.
+	 * case skips only the second tenant without it. The optional owner inventory contract requires it.
 	 */
 	seedInTenant?(tenantId: string, id: string): Awaitable<void>;
 	/**

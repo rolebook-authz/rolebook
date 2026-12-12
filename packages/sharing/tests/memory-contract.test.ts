@@ -12,6 +12,7 @@ import {
 	policyVersionsContract,
 	type SharingAdapterContractMembership,
 	sharingAdapterContract,
+	sharingOwnerInventoryContract,
 	sharingPreviewContract,
 	type SharingAdapterContractFactory,
 	sharingAdapterContractSubjects,
@@ -309,6 +310,9 @@ describe("memory sharing adapter contract", () => {
 			};
 		},
 	};
+	for (const contract of sharingOwnerInventoryContract(factory)) {
+		test(contract.name, contract.run, 30_000);
+	}
 	for (const contract of sharingAdapterContract(factory)) {
 		test(contract.name, contract.run);
 	}

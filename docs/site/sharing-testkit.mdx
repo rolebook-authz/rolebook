@@ -129,6 +129,18 @@ before any read, a key recorded in one tenant not readable through another, no w
 (including one for a resource or a tenant with no rows), and `not_found` after a record was pruned,
 deleted (standalone or through the lifecycle seam) or moved to another tenant.
 
+### `sharingOwnerInventoryContract`
+
+`sharingOwnerInventoryContract(factory)` checks the optional `readOwnerInventory` capability
+with the same fixture as `sharingAdapterContract`. Supply `seedInTenant` and use a version of
+`@rolebook/sharing` that exports `createOwnerInventory`. The case checks pagination, revision
+and incarnation evidence, tenant and subject isolation, and ownership after eligibility ends.
+Register it separately for adapters supporting flat ownership reads.
+
+```ts api="@rolebook/sharing-testkit"
+function sharingOwnerInventoryContract(factory: SharingAdapterContractFactory): readonly SharingAdapterContractCase[];
+```
+
 ### `sharingListAccessContract`
 
 ```ts api="@rolebook/sharing-testkit"

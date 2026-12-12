@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
 	sharingAdapterContract,
+	sharingOwnerInventoryContract,
 	sharingAdapterContractSubjects,
 	sharingAdapterContractTenants,
 	sharingPreviewContract,
@@ -13,6 +14,58 @@ import { bunExecutor, memoryDatabase } from "./support.js";
 // reads and the canonical scan stay exercised here; the same contract runs strictly on the worker
 // executor (bun-query-compat.integration.test.ts), which is the strict-page evidence.
 describe("SQLite reusable sharing adapter contract", () => {
+	for (const encoding of ["UTF-16le", "UTF-16be"]) {
+		test(`owner inventory refuses ${encoding} even for an empty tenant`, async () => {
+			const db = memoryDatabase();
+			try {
+				db.run(`PRAGMA encoding = '${encoding}'`);
+				const fixture = await sqliteAdapterContractFactory(async () => bunExecutor(db)).create();
+				await expect(
+					fixture.adapter.readOwnerInventory?.({
+						tenantId: sharingAdapterContractTenants.primary,
+						type: "project",
+						owner: sharingAdapterContractSubjects.owner,
+						limit: 1,
+					}),
+				).rejects.toMatchObject({ code: "OWNER_INVENTORY_UNAVAILABLE", reason: "invalid_page" });
+			} finally {
+				db.close();
+			}
+		});
+	}
+	test("owner inventory refuses a missing application row even in the lookahead", async () => {
+		const db = memoryDatabase();
+		try {
+			const fixture = await sqliteAdapterContractFactory(async () => bunExecutor(db)).create();
+			await fixture.seed("a");
+			await fixture.seed("b");
+			db.run(
+				"UPDATE project_rolebook_owner SET incarnation_id='prefix' || char(0) || 'suffix' WHERE resource_id='b'",
+			);
+			await expect(
+				fixture.adapter.readOwnerInventory?.({
+					tenantId: sharingAdapterContractTenants.primary,
+					type: "project",
+					owner: sharingAdapterContractSubjects.owner,
+					limit: 1,
+				}),
+			).rejects.toMatchObject({ reason: "invalid_page" });
+			db.run("UPDATE project_rolebook_owner SET incarnation_id='ok' WHERE resource_id='b'");
+			db.exec("PRAGMA foreign_keys=OFF");
+			// Simulate an orphan without invoking the application's delete-cleanup trigger.
+			db.run("UPDATE project_rolebook_owner SET resource_id='orphan' WHERE resource_id='b'");
+			await expect(
+				fixture.adapter.readOwnerInventory?.({
+					tenantId: sharingAdapterContractTenants.primary,
+					type: "project",
+					owner: sharingAdapterContractSubjects.owner,
+					limit: 1,
+				}),
+			).rejects.toMatchObject({ reason: "invalid_page" });
+		} finally {
+			db.close();
+		}
+	});
 	test("a resource missing at the preview facts read is distinguishable from unavailable evidence", async () => {
 		const db = memoryDatabase();
 		try {
@@ -29,6 +82,11 @@ describe("SQLite reusable sharing adapter contract", () => {
 			db.close();
 		}
 	});
+	for (const contract of sharingOwnerInventoryContract(
+		sqliteAdapterContractFactory(async () => bunExecutor(memoryDatabase())),
+	)) {
+		test(contract.name, contract.run, 30_000);
+	}
 	for (const contract of sharingAdapterContract(
 		sqliteAdapterContractFactory(async () => bunExecutor(memoryDatabase()), {
 			unfencedListing: true,

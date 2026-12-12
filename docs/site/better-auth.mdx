@@ -217,6 +217,16 @@ server only.
 
 ## Member removal
 
+**Hand over ownership before removing the member.** Use the [pre-removal inventory and
+handover recipe](/docs/recipes/owner-handover) with either SQL kit. Complete each authorized
+transfer while the current owner can still act. Neither kit configures Sharing governance.
+For a strict policy, block departure if inventory cannot complete, including for enrolled tenants.
+
+On `/organization/remove-member`, reject unresolved work in the organization plugin's
+`organizationHooks.beforeRemoveMember` by throwing an `APIError`. Voluntary
+`/organization/leave` skips that hook. [Guard both entry points](/docs/recipes/owner-handover#stop-departure-before-deletion)
+and keep incoming ownership blocked through removal.
+
 Every Sharing operation rechecks current organization membership, so a user removed from an
 organization loses access to its resources on their next request, with or without any cleanup. Their
 resource membership rows would otherwise stay, and come back into force if the same user were added to
@@ -228,7 +238,7 @@ Each revocation is an ordinary `revokeMember` command run as the resource's owne
 `expectedSharingRevision` and a non-membership recheck so a delayed cleanup never revokes access
 granted after the user rejoined the organization: it is audited as `member.revoked`, bumps the
 resource's sharing revision, and reaches access-change webhooks like any other revocation.
-Resources the removed user owns are not changed; transfer them. The removal has already committed
+Cleanup leaves ownership unchanged. The removal has already committed
 when the cleanup runs, so refused revocations and per-type failures (including hierarchy-enrolled
 tenants where direct flat adapter enumeration throws `HierarchyUnavailableError`) are reported to
 `onInternalError` without aborting remaining resource types or changing Better Auth's answer. A
@@ -714,8 +724,10 @@ interface MemberAccessRemoval {
 }
 ```
 
-`revoked` counts memberships removed; `owned` counts resources the user owns, which are never changed
-(transfer them with `transferOwnership`); `refused` counts revocations Sharing refused, by result code,
+`owned` counts resources the cleanup found still owned by the removed user. Cleanup leaves
+them unchanged. [Inventory and transfer ownership before removal](/docs/recipes/owner-handover)
+because this count arrives after the member has lost eligibility and can be partial on failure.
+`revoked` counts memberships removed. `refused` counts revocations Sharing refused, by result code,
 for example `NOT_TENANT_MEMBER` when the resource's owner has left the organization too.
 
 ### `RolebookInitializeResourceInput`

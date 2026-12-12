@@ -12,6 +12,7 @@ import {
 	type SharingAdapterContractFactory,
 	type SharingAdapterContractSubject,
 	sharingAdapterContract,
+	sharingOwnerInventoryContract,
 	sharingAdapterContractTenants,
 	sharingPreviewContract,
 } from "../src/index.js";
@@ -28,7 +29,11 @@ const { primary: tenantA } = sharingAdapterContractTenants;
 
 describe("reference memory adapter satisfies the sharing adapter contract", () => {
 	const factory = referenceFactory();
-	for (const contract of [...sharingAdapterContract(factory), ...sharingPreviewContract(factory)]) {
+	for (const contract of [
+		...sharingAdapterContract(factory),
+		...sharingOwnerInventoryContract(factory),
+		...sharingPreviewContract(factory),
+	]) {
 		test(contract.name, contract.run);
 	}
 });
