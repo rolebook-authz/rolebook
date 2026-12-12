@@ -32,6 +32,10 @@ migration and runtime connections' `search_path`. Use these application tables a
 the [identity projection](/docs/sharing-postgres/protected-updates#complete-local-identity-authority).
 
 ```sql
+CREATE TABLE app.profile (
+  tenant_id text NOT NULL, id text NOT NULL, banned boolean NOT NULL DEFAULT false,
+  PRIMARY KEY (tenant_id, id)
+);
 CREATE TABLE app.club (
   tenant_id text NOT NULL, id text NOT NULL, name text NOT NULL,
   version text NOT NULL, PRIMARY KEY (tenant_id, id)
@@ -196,12 +200,23 @@ together. Only the outer result with `ok: true` confirms success. Use a fresh ke
 and reuse it on retry. An exact replay returns `ALREADY_APPLIED` without repeating the
 callback. Send notifications after commit.
 
-For a **reusable join link**, keep its secret digest, expiry, revocation and remaining uses in
-application storage. A link can create a pending request for the signed-in person. If granting
-access consumes a use, check the digest, tenant, club, expiry and revocation and decrement a
-positive balance in the same transaction as the grant. Require exactly one changed row.
-Rate-limit redemptions and bind the link record ID to the replay payload. A Rolebook
-[invitation](/docs/sharing/commands#invitations) targets one recipient.
+### Reusable join links
+
+A Rolebook [invitation](/docs/sharing/commands#invitations) targets one recipient.
+For an application-owned link, the signed-in redeemer is the **subject** of the grant.
+If the link only creates a pending request, the reviewing admin grants access as above.
+
+For immediate admission, record the issuing admin's ID when that admin authorizes the link.
+Load it from the trusted link record and run `grantRole` for `member` with **that admin as
+actor**. The writer checks their current eligibility and grant authority at redemption.
+Never use the service owner or let a redeemer choose the actor. A banned issuer or one
+who lost grant authority cannot admit new members through an old link.
+
+Rate-limit attempts. Bind the link ID, club and applicant to the replay payload and keep
+the raw secret out of it. After `tx.apply()` succeeds, conditionally decrement a positive
+use count in the same transaction. Match the secret digest, tenant, club and issuer
+(`tx.context.actor.id`), require an unrevoked, unexpired link and throw unless exactly one
+row changed. Record the redeemer and link ID for the application's audit trail.
 
 ## Keep an admin when someone leaves
 
@@ -210,9 +225,7 @@ membership. The service owner does not count. The writer locks the club row, app
 the change and lets the application check the resulting roster before commit.
 
 ```ts group=clubs
-async function keepAdmin(tx: PostgresMembershipTransaction) {
-  if (!(await tx.apply()).ok) return;
-  const { clubId } = tx.payload as { clubId: string };
+async function requireAdmin(tx: Pick<PostgresMembershipTransaction, "query">, clubId: string) {
   const admins = await tx.query(
     `SELECT 1 FROM app.club_rolebook_member m
      JOIN app.identity_projection p
@@ -220,9 +233,15 @@ async function keepAdmin(tx: PostgresMembershipTransaction) {
      WHERE m.tenant_id = $1 AND m.resource_id = $2 AND m.subject_type = 'user'
        AND m.role = 'admin' AND m.expires_at IS NULL AND p.eligible AND p.expires_at IS NULL
      LIMIT 1 FOR SHARE OF p`,
-    [tx.context.tenantId, clubId],
+    [tenantId, clubId],
   );
   if (admins.rowCount !== 1) throw new Error("Appoint another admin first");
+}
+
+async function keepAdmin(tx: PostgresMembershipTransaction) {
+  if (!(await tx.apply()).ok) return;
+  const { clubId } = tx.payload as { clubId: string };
+  await requireAdmin(tx, clubId);
 }
 
 async function leave(sessionUserId: string, clubId: string, key: string) {
@@ -239,10 +258,55 @@ Use the same callback and `{ clubId }` payload for `changeRole` and `revokeMembe
 Close any generic command endpoint that could bypass the rule. The query reads the
 membership table generated for prefix `club`. Never edit it directly.
 
-Apply the same invariant to account bans and deletions. Lock affected clubs in a consistent
-order and check the remaining admins in the same serializable transaction as the
-[eligibility update](/docs/sharing-postgres#keep-accounts-in-sync). This example only counts
-nonexpiring accounts and memberships so a passing check cannot lapse with time.
+## Protect clubs during bans and account deletion
+
+The general [account lifecycle example](/docs/sharing-postgres#keep-accounts-in-sync)
+updates one profile and its identity projection. Here a ban or deletion can also remove
+the last eligible admin from several clubs. Authorize the account change on the server
+first. Lock those clubs in ID order, update the account, then check every affected roster
+before committing. Only nonexpiring admin memberships and accounts count.
+
+```ts group=clubs
+async function changeAccount(userId: string, change: "ban" | "unban" | "delete") {
+  if (change !== "ban" && change !== "unban" && change !== "delete") {
+    throw new Error("Unknown account change");
+  }
+  await withSerializableTransaction(executor, async tx => {
+    const clubs = await tx.query<{ id: string }>(
+      `SELECT c.id FROM app.club c
+       JOIN app.club_rolebook_member m
+         ON m.tenant_id = c.tenant_id AND m.resource_id = c.id
+       WHERE c.tenant_id = $1 AND m.subject_type = 'user' AND m.subject_id = $2
+         AND m.role = 'admin' AND m.expires_at IS NULL
+       ORDER BY c.id FOR UPDATE OF c`,
+      [tenantId, userId],
+    );
+    if (change === "delete") {
+      const deleted = await tx.query(
+        "DELETE FROM app.profile WHERE tenant_id = $1 AND id = $2", [tenantId, userId],
+      );
+      if (deleted.rowCount !== 1) throw new Error("Missing profile");
+      if (!(await people.removeInTransaction(tx, user(userId)))) throw new Error("Missing identity");
+    } else {
+      const banned = change === "ban";
+      const updated = await tx.query(
+        "UPDATE app.profile SET banned = $3 WHERE tenant_id = $1 AND id = $2",
+        [tenantId, userId, banned],
+      );
+      if (updated.rowCount !== 1) throw new Error("Missing profile");
+      await people.setEligibilityInTransaction(tx, user(userId), !banned);
+    }
+    if (change !== "unban") {
+      for (const { id } of clubs.rows) await requireAdmin(tx, id);
+    }
+  });
+}
+```
+
+If any club would lose its last admin, the entire account change rolls back. Arrange a
+successor before retrying. Keep the transaction safe to retry when an admin leaves at
+the same time. Account deletion here removes the profile and projection only. Handle
+membership cleanup, invitations and audit retention separately and never reuse user IDs.
 
 ## List the clubs someone joined
 
@@ -274,11 +338,23 @@ Wait for the read to resolve before returning rows. If the read examines more th
 
 ## Rotate the service owner
 
-Provision a distinct eligible replacement service. Stop assigning new clubs to the old
-service and inventory every club it owns. Run the following in an authorized maintenance
-job with the **current owner** as actor and a stable key per handover.
+Provision a distinct eligible replacement service. Stop assigning clubs to the old
+service and pause other ownership changes for the rotation. In an authorized maintenance
+job, enumerate all `app.club` IDs for `tenantId` in ID order. Use the adapter's
+[`readAccess`](/docs/sharing/api-adapters) for each ID. This privileged storage read
+returns the owner independently of membership. Keep it out of user-facing routes.
+An empty joined list cannot prove that the service owns nothing.
 
 ```ts group=clubs
+async function clubOwner(clubId: string) {
+  const snapshot = await adapter.readAccess({
+    tenantId, resourceId: clubId, requiredEligibleSubjects: [service],
+    requestingPrincipals: [service],
+  });
+  if (!snapshot) throw new Error("Cannot verify club ownership");
+  return snapshot.ownership.subject;
+}
+
 async function handOver(clubId: string, key: string) {
   return sharing.forTenant({ tenantId, actor: service }).execute({
     kind: "transferOwnership", resource: club(clubId),
@@ -287,7 +363,9 @@ async function handOver(clubId: string, key: string) {
 }
 ```
 
-Check each result and verify the old service owns no remaining clubs before disabling it.
+Call `handOver` only when both the owner's type and ID match the old service. Use a
+stable key per transfer and check each result. Repeat the inventory from the beginning
+before disabling the old service. Stop on any failed read or remaining old ownership.
 If you disabled it early, restore its eligibility under an authorized recovery procedure
 and retry the transfer. Reinitializing the resource cannot replace its owner.
 See [transfer ownership](/docs/sharing/commands#transfer-ownership).
