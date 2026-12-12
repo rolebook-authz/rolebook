@@ -767,6 +767,12 @@ Its callback runs on the same checked snapshot as the decisions. Scope your quer
 `tx.context.tenantId` and `tx.resourceIds` and keep rows private until the read resolves.
 More than 2,000 candidates, including denials, raise `AuthorizedKeyLimitError` before the callback.
 
+Set `resourceSqlType: "uuid"` for a native UUID resource key. Use a regular B-tree on
+`(tenant_id, id)` for tenant-wide pagination and bind the authorized IDs in application SQL
+with `id = ANY($2::uuid[])`. Both strict listings return canonical lowercase hyphenated IDs.
+A noncanonical UUID from a custom parser invalidates the page, including the lookahead row.
+Text columns keep their own ordering. Named authorized queries still require text keys.
+
 `listAccess()` and `listAccessible()` read every page inside one checked `SERIALIZABLE READ ONLY`
 transaction on the `createPgExecutor` pool (see `@rolebook/sharing`, "One consistent snapshot per
 page"). In order, inside that transaction: `evaluatedAt` = `transaction_timestamp()` truncated to
@@ -791,7 +797,8 @@ A service and a person can share an ID. Email recipients never match. The app ow
 projection row, advances its revision on every authority change and stores the earliest fact expiry.
 Eligibility grants no implicit role. Use `local.projection` for membership transactions.
 
-- **Capability.** Only the checked `createPgExecutor` pool and `text` tenant/resource columns; any
+- **Capability.** Use the checked `createPgExecutor` pool, a text tenant key and a text or native
+  UUID resource ID. Use the default `"text"` descriptor for `text` or `varchar`. Any
   other executor (PGlite, a custom executor) answers `capability_missing`. The page reads its clocks
   as `timestamptz` values, which the pool must decode as finite `Date` objects, as node-postgres does
   by default. A pool whose `timestamptz` type parser returns anything else (a string, say) makes

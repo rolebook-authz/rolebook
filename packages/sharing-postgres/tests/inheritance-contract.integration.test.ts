@@ -159,6 +159,7 @@ async function createFixture(
 		readonly policy?: typeof policy;
 		/** Enroll and activate tenant_a and tenant_b (default true). */
 		readonly enroll?: boolean;
+		readonly uuidDocuments?: boolean;
 		/**
 		 * Serve flat tenants: a generic identity that resolves every subject (no assignments) and an
 		 * enabled inspection, so a flat route that is NOT refused answers instead of throwing.
@@ -169,7 +170,10 @@ async function createFixture(
 	} = {},
 ): Promise<SharingInheritanceContractFixture> {
 	const initialPolicy = options.policy ?? policy;
-	const fixture = await createHierarchyFixture(2, { unqualifiedTables: true });
+	const fixture = await createHierarchyFixture(2, {
+		unqualifiedTables: true,
+		uuidDocuments: options.uuidDocuments === true,
+	});
 	const [sql] = fixture.connections;
 	if (!sql) throw new Error("connection");
 	// Commands and Sharing writes hold one transaction while their fences read on others: a small
@@ -524,6 +528,42 @@ VALUES ($1, $2, $3, $4, $5, now(), 'user', 'operator', NULL)`,
 	});
 	return value;
 }
+
+test.skipIf(!postgresTestUrl)(
+	"strict UUID document hydration checks the native target before applying inherited access",
+	async () => {
+		const fixture = await createFixture({ uuidDocuments: true });
+		const { primary: tenantId } = sharingInheritanceContractTenants;
+		const { operator, alice } = sharingInheritanceContractSubjects;
+		const folder = { type: "folder", id: "r1" };
+		const document = { type: "document", id: "a0b1c2d3-0123-4567-89ab-cdef12345678" } as const;
+		try {
+			await fixture.create(tenantId, folder, null);
+			await fixture.create(tenantId, document, folder);
+			const reader = fixture.sharing.forTenant({ tenantId, actor: alice });
+			const list = () => reader.listAccessible({ type: "document", action: "read", limit: 1 });
+			expect((await list()).resources).toEqual([]);
+			expect(
+				await fixture.sharing.forTenant({ tenantId, actor: operator }).execute({
+					kind: "grantRole",
+					resource: folder,
+					subject: alice,
+					role: "editor",
+					idempotencyKey: "grant-folder",
+				}),
+			).toMatchObject({ ok: true });
+			expect((await list()).resources.map((item) => item.resource)).toEqual([document]);
+			expect(
+				(await reader.listAccess({ type: "document", limit: 1 })).resources.map(
+					(item) => item.resource,
+				),
+			).toEqual([document]);
+		} finally {
+			await fixture.close();
+		}
+	},
+	60_000,
+);
 
 describe.skipIf(!postgresTestUrl)("inherited-access contract on PostgreSQL", () => {
 	for (const contractCase of sharingInheritanceContract({ create: createFixture }))

@@ -7,6 +7,7 @@ import { DatabaseSync as Database } from "node:sqlite";
 import * as pg from "@rolebook/sharing-postgres";
 import * as sqlite from "@rolebook/sharing-sqlite";
 import { Client } from "pg";
+import { postgresKeyMatches } from "../src/commands/sharing-storage.js";
 import { run } from "./harness.js";
 
 const resource = {
@@ -85,18 +86,141 @@ test("SQLite doctor reports persisted state and leaves rows and journal mode alo
 		rmSync(cwd, { recursive: true });
 	}
 });
+
+test("PostgreSQL keys match by name, nullability and declared type", () => {
+	const columns = [
+		{ attname: "id", attnotnull: true, typname: "uuid" },
+		{ attname: "tenant", attnotnull: true, typname: "varchar" },
+		{ attname: "label", attnotnull: true, typname: "text" },
+		{ attname: "number", attnotnull: true, typname: "int8" },
+		{ attname: "optional", attnotnull: false, typname: "uuid" },
+	];
+	expect(postgresKeyMatches(columns, "tenant", "text")).toBe(true);
+	expect(postgresKeyMatches(columns, "label", "text")).toBe(true);
+	expect(postgresKeyMatches(columns, "id", "uuid")).toBe(true);
+	expect(postgresKeyMatches(columns, "tenant", "uuid")).toBe(false);
+	expect(postgresKeyMatches(columns, "id", "text")).toBe(false);
+	expect(postgresKeyMatches(columns, "number", "text")).toBe(false);
+	expect(postgresKeyMatches(columns, "optional", "uuid")).toBe(false);
+	expect(postgresKeyMatches(columns, "missing", "text")).toBe(false);
+});
+
 const url = process.env.ROLEBOOK_POSTGRES_TEST_URL;
+async function postgresFixture() {
+	const schema = `rb_doctor_${randomUUID().replaceAll("-", "")}`;
+	const scoped = new URL(url ?? "");
+	scoped.searchParams.set("options", `-c search_path=${schema}`);
+	const client = new Client({ connectionString: scoped.href });
+	await client.connect();
+	try {
+		await client.query(`CREATE SCHEMA ${schema}`);
+	} catch (error) {
+		await client.end();
+		throw error;
+	}
+	const cwd = mkdtempSync(join(tmpdir(), "rb-storage-"));
+	return {
+		cwd,
+		schema,
+		scoped,
+		client,
+		async close() {
+			try {
+				await client.query(`DROP SCHEMA ${schema} CASCADE`);
+			} finally {
+				rmSync(cwd, { recursive: true });
+				await client.end();
+			}
+		},
+	};
+}
+
+test.skipIf(!url)(
+	"PostgreSQL doctor checks each application key against its own descriptor",
+	async () => {
+		const { cwd, schema, scoped, client, close } = await postgresFixture();
+		try {
+			const tenantId = randomUUID();
+			const check = (descriptor: object) => {
+				write(cwd, { dialect: "postgres", expectedSchema: schema, resources: [descriptor] });
+				return run(["doctor", "--db", "--tenant", tenantId, "--json"], options(cwd, scoped.href));
+			};
+			for (const [name, types, columns] of [
+				[
+					"project",
+					{ tenantSqlType: "uuid" },
+					"id varchar(64) NOT NULL, workspace_id uuid NOT NULL",
+				],
+				["folder", { resourceSqlType: "uuid" }, "id uuid NOT NULL, workspace_id varchar NOT NULL"],
+				[
+					"document",
+					{ tenantSqlType: "uuid", resourceSqlType: "uuid" },
+					"id uuid NOT NULL, workspace_id uuid NOT NULL",
+				],
+			] as const) {
+				await client.query(`CREATE TABLE ${name} (${columns}, version text NOT NULL)`);
+				const d = {
+					...resource,
+					...types,
+					table: [schema, name],
+					resourceType: name,
+					sharingTablePrefix: name,
+				};
+				for (const step of pg.createResourceSharingMigrations(d)) await client.query(step.sql);
+				const healthy = await check(d);
+				expect(healthy.code).toBe(0);
+				expect(JSON.parse(healthy.stdout).checks).toContainEqual(
+					expect.objectContaining({ id: "db.keys", status: "ok" }),
+				);
+			}
+
+			const project = { ...resource, table: [schema, "project"], tenantSqlType: "uuid" };
+			await client.query(`CREATE DOMAIN ${schema}."uuid" AS uuid`);
+			await client.query(
+				`ALTER TABLE project ADD COLUMN other ${schema}."uuid" NOT NULL, ADD COLUMN num integer NOT NULL, ADD COLUMN optional text`,
+			);
+			for (const overrides of [
+				{ tenantSqlType: "text" },
+				{ resourceSqlType: "uuid" },
+				{ tenantColumn: "other" },
+				{ tenantColumn: "num", tenantSqlType: "text" },
+				{ idColumn: "optional" },
+				{ idColumn: "missing" },
+				{ idColumn: "workspace_id", resourceSqlType: "uuid" },
+			]) {
+				const result = await check({ ...project, ...overrides });
+				expect(result.code).toBe(1);
+				expect(JSON.parse(result.stdout).checks).toContainEqual(
+					expect.objectContaining({ id: "db.keys", status: "fail" }),
+				);
+				expect(result.stdout).not.toContain("db.unplaced");
+			}
+			for (const overrides of [
+				{ tenantSqlType: null },
+				{ resourceSqlType: "varchar" },
+				{ resourceSQLType: "uuid" },
+				{ tenantSqlType: "uuid; SELECT 1" },
+				{ idColumn: "id; SELECT 1" },
+			]) {
+				const result = await check({ ...project, ...overrides });
+				expect(result.code).toBe(1);
+				expect(JSON.parse(result.stdout).checks).toContainEqual(
+					expect.objectContaining({ id: "db.catalog", status: "fail" }),
+				);
+				expect(result.stdout).not.toContain("SELECT 1");
+			}
+		} finally {
+			await close();
+		}
+	},
+	30000,
+);
+
 test.skipIf(!url)(
 	"PostgreSQL doctor diagnoses drift and reports only the unplaced count",
 	async () => {
-		const cwd = mkdtempSync(join(tmpdir(), "rb-storage-"));
-		const schema = `rb_doctor_${randomUUID().replaceAll("-", "")}`;
-		const scoped = new URL(url ?? "");
-		scoped.searchParams.set("options", `-c search_path=${schema}`);
-		const client = new Client({ connectionString: scoped.href });
-		await client.connect();
+		const { cwd, schema, scoped, client, close } = await postgresFixture();
 		try {
-			await client.query(`CREATE SCHEMA ${schema}`);
 			expect((await run(["migrate", "apply"], options(cwd))).code).toBe(2);
 			await client.query(app);
 			const d = { ...resource, table: [schema, "project"] };
@@ -147,9 +271,7 @@ test.skipIf(!url)(
 				expect.objectContaining({ id: "db.search_path", status: "fail" }),
 			);
 		} finally {
-			await client.query(`DROP SCHEMA ${schema} CASCADE`);
-			await client.end();
-			rmSync(cwd, { recursive: true });
+			await close();
 		}
 	},
 	30000,

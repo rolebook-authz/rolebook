@@ -25,7 +25,9 @@ export interface AdapterCapabilityAttestation {
 	readonly readEligibleSubjectsCallable: boolean;
 	readonly invitationRecipientFence: boolean;
 	readonly policyFence: boolean;
-	readonly textKeyColumns: boolean;
+	readonly listingKeyColumns: boolean;
+	/** Earlier Sharing versions inspect this field for the original text profile. */
+	readonly textKeyColumns?: boolean;
 	readonly matchesPolicyStoreExecutor: (store: PolicyStore) => boolean;
 }
 
@@ -33,10 +35,17 @@ const attestations = new WeakMap<object, AdapterCapabilityAttestation>();
 
 export function registerAdapterCapabilities(
 	adapter: object,
-	evidence: AdapterCapabilityAttestation,
+	evidence:
+		| AdapterCapabilityAttestation
+		| (Omit<AdapterCapabilityAttestation, "listingKeyColumns"> & {
+				readonly textKeyColumns: boolean;
+		  }),
 ): void {
 	if (attestations.has(adapter)) throw new TypeError("Adapter capabilities already registered");
-	attestations.set(adapter, Object.freeze({ ...evidence }));
+	// Older adapters only attested their original text profile.
+	const listingKeyColumns =
+		"listingKeyColumns" in evidence ? evidence.listingKeyColumns : evidence.textKeyColumns;
+	attestations.set(adapter, Object.freeze({ ...evidence, listingKeyColumns }));
 }
 
 export function readAdapterCapabilities(adapter: object) {
@@ -77,7 +86,7 @@ export function preflightCapabilities(
 					"pageIdentity",
 				);
 				need(evidence.readEligibleSubjectsCallable, "readEligibleSubjects");
-				need(evidence.textKeyColumns, "textKeyColumns");
+				need(evidence.listingKeyColumns, "listingKeyColumns");
 			} else if (capability === "emailInvitations")
 				need(evidence.invitationRecipientFence, "lockInvitationRecipient");
 			else if (capability !== "versioned") missing.push("unknown capability");

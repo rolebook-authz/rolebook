@@ -149,11 +149,12 @@ async function prepare(
 	ancestors: boolean,
 	fence: (tenantId: string, subjects: readonly { type: string; id: string }[]) => boolean,
 	clock?: { now(): Date },
+	resourceSqlType: "text" | "uuid" = "text",
 ) {
 	const database = await open();
-	const resource = descriptor(database.schema, ancestors);
+	const resource = { ...descriptor(database.schema, ancestors), resourceSqlType };
 	await database.executor.query(
-		`CREATE TABLE "${database.schema}".project (workspace_id text NOT NULL, id text NOT NULL, version text NOT NULL, visibility text NOT NULL DEFAULT 'private', PRIMARY KEY (workspace_id, id))`,
+		`CREATE TABLE "${database.schema}".project (workspace_id text NOT NULL, id ${resourceSqlType} NOT NULL, version text NOT NULL, visibility text NOT NULL DEFAULT 'private', PRIMARY KEY (workspace_id, id))`,
 	);
 	for (const migration of createResourceSharingMigrations(resource))
 		await database.exec(migration.sql);
@@ -240,7 +241,10 @@ function unused(name: string): never {
 }
 
 /** The adapter-contract fixture the listAccess contract needs: adapter, clock and seeding. */
-function contractFactory(open: () => Promise<Database>): SharingAdapterContractFactory {
+function contractFactory(
+	open: () => Promise<Database>,
+	resourceSqlType: "text" | "uuid" = "text",
+): SharingAdapterContractFactory {
 	return {
 		async create() {
 			// The time the case runs: strict pages judge expiry by the database clock, so the fixture's
@@ -254,6 +258,7 @@ function contractFactory(open: () => Promise<Database>): SharingAdapterContractF
 					tenantId === "tenant_a" &&
 					subjects.every((subject) => subject.type === "team" || contractIds.has(subject.id)),
 				clock,
+				resourceSqlType,
 			);
 			const sharing: ResourceSharing<SharingResourceConfigurations> = {
 				forTenant: () => unused("the fixture's sharing instance"),
@@ -302,74 +307,77 @@ function scopeFactory(open: () => Promise<Database>): SharingListAccessScopeFact
 // listing contracts run on the real PostgreSQL 18 server below, and PGlite must refuse a strict
 // page as `capability_missing`, never answer a weaker one.
 describe("PGlite strict listing profile", () => {
-	test("listAccess and listAccessible are capability_missing; permissions() is unaffected", async () => {
-		const fixture = await contractFactory(openPglite).create();
-		await fixture.seed("project_1", [
-			{ subject: sharingAdapterContractSubjects.viewer, role: "viewer" },
-		]);
-		const tenant = createSharing({
-			definition: defineSharing({
-				policy: definePolicy({
-					resources: { project: { actions: ["read"] } },
-					roles: {
-						owner: { scope: "project", rules: [{ effect: "allow", permission: "project:read" }] },
-						viewer: { scope: "project", rules: [{ effect: "allow", permission: "project:read" }] },
+	for (const type of ["text", "uuid"] as const)
+		test(`${type} resources refuse both listings and preserve permissions()`, async () => {
+			const fixture = await contractFactory(openPglite, type).create();
+			const id = type === "uuid" ? crypto.randomUUID() : "project_1";
+			await fixture.seed(id, [{ subject: sharingAdapterContractSubjects.viewer, role: "viewer" }]);
+			const tenant = createSharing({
+				definition: defineSharing({
+					policy: definePolicy({
+						resources: { project: { actions: ["read"] } },
+						roles: {
+							owner: { scope: "project", rules: [{ effect: "allow", permission: "project:read" }] },
+							viewer: {
+								scope: "project",
+								rules: [{ effect: "allow", permission: "project:read" }],
+							},
+						},
+					}),
+					resources: {
+						project: {
+							memberRoles: { viewer: "viewer" },
+							ownershipRole: "owner",
+							actions: { read: "project:read" },
+							management: {
+								members: "project:read",
+								invitations: "project:read",
+								ownership: "project:read",
+							},
+							adapter: fixture.adapter,
+						},
 					},
 				}),
-				resources: {
-					project: {
-						memberRoles: { viewer: "viewer" },
-						ownershipRole: "owner",
-						actions: { read: "project:read" },
-						management: {
-							members: "project:read",
-							invitations: "project:read",
-							ownership: "project:read",
-						},
-						adapter: fixture.adapter,
-					},
-				},
-			}),
-			identity: {
-				async resolvePrincipal(input) {
-					return {
-						eligible: true,
-						subject: input.subject,
-						tenantScope: { type: "workspace", id: input.tenantId },
-						assignments: [],
-					};
-				},
-				async resolvePagePrincipal(input) {
-					return {
-						principal: {
+				identity: {
+					async resolvePrincipal(input) {
+						return {
 							eligible: true,
 							subject: input.subject,
 							tenantScope: { type: "workspace", id: input.tenantId },
 							assignments: [],
-						},
-						expiryDependencies: [],
-						epoch: "pglite-profile",
-						revision: "1",
-					};
+						};
+					},
+					async resolvePagePrincipal(input) {
+						return {
+							principal: {
+								eligible: true,
+								subject: input.subject,
+								tenantScope: { type: "workspace", id: input.tenantId },
+								assignments: [],
+							},
+							expiryDependencies: [],
+							epoch: "pglite-profile",
+							revision: "1",
+						};
+					},
+					async matchesInvitationRecipient() {
+						return false;
+					},
 				},
-				async matchesInvitationRecipient() {
-					return false;
-				},
-			},
-			invitationTokens: createHmacInvitationTokens(generateInvitationTokenKey()),
-			clock: { now: () => fixture.now() },
-		}).forTenant({ tenantId: "tenant_a", actor: sharingAdapterContractSubjects.viewer });
-		for (const call of [
-			() => tenant.listAccess({ type: "project", limit: 10 }),
-			() => tenant.listAccessible({ type: "project", action: "read", limit: 10 }),
-		])
-			await expect(call()).rejects.toMatchObject({
-				code: "ACCESS_LISTING_UNAVAILABLE",
-				reason: "capability_missing",
-			});
-		const direct = await tenant.permissions({ resource: { type: "project", id: "project_1" } });
-		expect(direct.ok).toBe(true);
-	}, 60_000);
+				invitationTokens: createHmacInvitationTokens(generateInvitationTokenKey()),
+				clock: { now: () => fixture.now() },
+			}).forTenant({ tenantId: "tenant_a", actor: sharingAdapterContractSubjects.viewer });
+			for (const call of [
+				() => tenant.listAccess({ type: "project", limit: 10 }),
+				() => tenant.listAccessible({ type: "project", action: "read", limit: 10 }),
+			])
+				await expect(call()).rejects.toMatchObject({
+					code: "ACCESS_LISTING_UNAVAILABLE",
+					reason: "capability_missing",
+				});
+			const direct = await tenant.permissions({ resource: { type: "project", id } });
+			expect(direct.ok).toBe(true);
+		}, 60_000);
 });
 
 const server = postgresTestUrl ? describe : describe.skip;

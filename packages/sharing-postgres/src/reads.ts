@@ -23,6 +23,7 @@ import {
 	MAX_CANDIDATE_HINT_SIZE,
 	MAX_GROUP_PRINCIPALS,
 	MAX_OPAQUE_ID_LENGTH,
+	sameRef,
 } from "@rolebook/sharing";
 import type { RoleUsageCount } from "@rolebook/sharing";
 import {
@@ -63,6 +64,7 @@ import {
 	validatePostgresQueryAdmission,
 } from "./hierarchy-reads.js";
 import { storageInheriting } from "./inherited-flat-refusal.js";
+import { pageKey } from "./page-keys.js";
 import {
 	asString,
 	auditEventFrom,
@@ -153,7 +155,7 @@ function validateCursor(
  * rather than skipping its position or returning a continuation the next request cannot use.
  */
 function candidateCursor(value: unknown, resourceSqlType: "text" | "uuid"): string {
-	if (!validCursor(value, resourceSqlType)) {
+	if (!validCursor(value, resourceSqlType) || !pageKey(resourceSqlType).canonical(value)) {
 		throw new TypeError("PostgreSQL candidate resource ID cannot be issued as a cursor");
 	}
 	return value;
@@ -1396,8 +1398,8 @@ export const MAX_QUERY_HYDRATION = 200;
  * requesting principals must decode, or the whole call throws `ConsistencyUnavailableError`, so a
  * candidate is never silently dropped. Memberships are selected live at the page's captured
  * `evaluatedAt` by SQL, then returned without `expiresAt`, so the module's clock cannot re-judge
- * them at a rounded instant. Application-table key comparisons use `COLLATE "C"`, so a column
- * collation can never widen a match.
+ * them at a rounded instant. Text keys compare under `COLLATE "C"` to prevent a wider
+ * match, and native UUID keys stay UUIDs. Driver output must match each requested ID exactly.
  */
 export async function readQueryAccessBatchInTransaction(
 	context: PostgresAdapterContext,
@@ -1414,16 +1416,16 @@ export async function readQueryAccessBatchInTransaction(
 		throw new ConsistencyUnavailableError("dependency_unavailable");
 	};
 	const { descriptor, resourceSelection, resourceTable, tenantColumn, idColumn } = context;
+	const tenantKey = pageKey(context.tenantSqlType);
+	const resourceKey = pageKey(context.resourceSqlType);
 	const ids = input.resourceIds;
 	const principals = captureRequestingPrincipals(input.principals);
 	if (
-		context.tenantSqlType !== "text" ||
-		context.resourceSqlType !== "text" ||
-		!validPostgresId(input.tenantId, "text") ||
+		!tenantKey.canonical(input.tenantId) ||
 		ids.length < 1 ||
 		ids.length > MAX_QUERY_HYDRATION ||
 		new Set(ids).size !== ids.length ||
-		!ids.every((id) => validPostgresId(id, "text")) ||
+		!ids.every(resourceKey.canonical) ||
 		!principals
 	)
 		unavailable();
@@ -1447,7 +1449,7 @@ export async function readQueryAccessBatchInTransaction(
 				async () =>
 					(
 						await transaction.query<SqlRow>(
-							`SELECT 1 AS present FROM ${resourceTable} WHERE ${tenantColumn} COLLATE "C" = CAST($1 AS text) AND ${idColumn} COLLATE "C" = CAST($2 AS text)`,
+							`SELECT 1 AS present FROM ${resourceTable} WHERE ${tenantKey.column(tenantColumn)} = ${tenantKey.scalar(1)} AND ${resourceKey.column(idColumn)} = ${resourceKey.scalar(2)}`,
 							values(input.tenantId, id),
 						)
 					).rows.length > 0,
@@ -1456,11 +1458,11 @@ export async function readQueryAccessBatchInTransaction(
 		}
 	const idsParameter = Object.freeze([...ids]);
 	const resourceRows = await transaction.query<ResourceRow>(
-		`SELECT ${resourceSelection} FROM ${resourceTable} WHERE ${tenantColumn} COLLATE "C" = CAST($1 AS text) AND ${idColumn} COLLATE "C" = ANY(CAST($2 AS text[]))`,
+		`SELECT ${resourceSelection} FROM ${resourceTable} WHERE ${tenantKey.column(tenantColumn)} = ${tenantKey.scalar(1)} AND ${resourceKey.column(idColumn)} = ANY(${resourceKey.array(2)})`,
 		values(input.tenantId, idsParameter),
 	);
 	const ownerRows = await transaction.query<SqlRow>(
-		`SELECT * FROM ${context.ownerTable} WHERE tenant_id = $1 AND resource_id = ANY(CAST($2 AS text[]))`,
+		`SELECT * FROM ${context.ownerTable} WHERE tenant_id = ${tenantKey.scalar(1)} AND resource_id = ANY(${resourceKey.array(2)})`,
 		values(input.tenantId, idsParameter),
 	);
 	const [types, subjectIds] = principalArrays(
@@ -1472,7 +1474,7 @@ export async function readQueryAccessBatchInTransaction(
 		),
 	);
 	const membershipRows = await transaction.query<SqlRow>(
-		`SELECT * FROM ${context.memberTable} AS membership WHERE tenant_id = $1 AND resource_id = ANY(CAST($2 AS text[])) AND ${principalPairSql("membership", "$3", "$4")} AND (membership.expires_at IS NULL OR membership.expires_at > CAST($5 AS timestamptz)) ORDER BY resource_id, subject_type, subject_id`,
+		`SELECT * FROM ${context.memberTable} AS membership WHERE tenant_id = ${tenantKey.scalar(1)} AND resource_id = ANY(${resourceKey.array(2)}) AND ${principalPairSql("membership", "$3", "$4")} AND (membership.expires_at IS NULL OR membership.expires_at > CAST($5 AS timestamptz)) ORDER BY resource_id, subject_type, subject_id`,
 		values(input.tenantId, idsParameter, types, subjectIds, input.evaluatedAt),
 	);
 	const wanted = new Set(ids);
@@ -1517,6 +1519,7 @@ export async function readQueryAccessBatchInTransaction(
 			...evaluation
 		} = membership as SharingMembership;
 		const list = memberships.get(id as string) ?? [];
+		if (list.some((item) => sameRef(item.subject, evaluation.subject))) unavailable();
 		list.push(Object.freeze(evaluation));
 		memberships.set(id as string, list);
 	}

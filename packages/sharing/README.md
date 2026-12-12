@@ -703,7 +703,7 @@ What each first-party adapter provides:
 | Adapter | Strict pages | Identity evidence | Eligibility evidence |
 | --- | --- | --- | --- |
 | Memory | Copy of the tenant's state, policy and identity taken in one synchronous turn (no writer lock: writes proceed once the synchronous capture and evaluation yield) | `capturePagePrincipal` (synchronous), or a bracket | `readEligibleSubjects` when `fenceEligibleSubjects` is configured |
-| PostgreSQL | One `SERIALIZABLE READ ONLY` transaction on the checked `createPgExecutor` pool, `text` tenant/resource columns | `pageIdentity` (complete local projection), or a bracket | first-party fences, or `readEligibleSubjects` |
+| PostgreSQL | One `SERIALIZABLE READ ONLY` transaction on the checked `createPgExecutor` pool, text tenant key and text or native UUID resource ID | `pageIdentity` (complete local projection), or a bracket | first-party fences, or `readEligibleSubjects` |
 | SQLite | A clock-only worker lease, then one read-only data lease, on the worker executor over a file-backed WAL database | `pageIdentity`, or a bracket | first-party fences, or `readEligibleSubjects` |
 
 PGlite, an unchecked PostgreSQL executor, the queued or libSQL SQLite executors and an in-memory
