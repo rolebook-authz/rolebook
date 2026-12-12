@@ -8,7 +8,14 @@
 	"categories": {
 		"correctness": "error"
 	},
-	"ignorePatterns": ["**/dist", "scripts/docs/.snippets", "skills/.snippets", "skills/.release"],
+	"ignorePatterns": [
+		"**/dist",
+		"scripts/docs/.snippets",
+		"skills/.snippets",
+		"skills/.release",
+		"packages/better-auth/tests/orm/prisma/generated",
+		"packages/better-auth/tests/orm/prisma/variants"
+	],
 	"rules": {
 		"eslint/array-callback-return": "error",
 		"eslint/default-case-last": "error",

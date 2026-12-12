@@ -11,7 +11,8 @@ import {
 	type BetterAuthSharingKit,
 	type BetterAuthSharingResources,
 	type CreateBetterAuthSharingOptions,
-	createBetterAuthSharing,
+	captureStorage,
+	createKyselyBetterAuthSharing,
 	type SqliteStorage,
 } from "./factory.js";
 
@@ -36,13 +37,17 @@ export async function createSqliteBetterAuthSharing<
 >(
 	options: CreateSqliteBetterAuthSharingOptions<TResources>,
 ): Promise<SqliteBetterAuthSharingKit<TResources>> {
-	if (typeof options !== "object" || options === null || options.storage?.dialect !== "sqlite")
+	// `storage` and its dialect are read once, here, and the kit is built from what was checked.
+	const captured =
+		typeof options === "object" && options !== null ? captureStorage(options) : undefined;
+	if (captured?.dialect !== "sqlite")
 		throw new RolebookConfigurationError(
 			"INVALID_OPTIONS",
 			'createSqliteBetterAuthSharing() requires storage.dialect "sqlite"',
 		);
-	const kit = await createBetterAuthSharing(
+	const kit = await createKyselyBetterAuthSharing(
 		options as unknown as CreateBetterAuthSharingOptions<TResources>,
+		captured,
 	);
 	// The kit built SQLite adapters (`createSqliteSharingAdapter`) for this storage.
 	return kit as unknown as SqliteBetterAuthSharingKit<TResources>;

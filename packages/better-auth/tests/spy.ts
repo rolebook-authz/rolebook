@@ -103,3 +103,92 @@ export function spyExecutor<T extends SqlExecutorLike>(inner: T): ExecutorSpy<T>
 		},
 	};
 }
+
+interface PoolClientLike {
+	query(sql: unknown, values?: unknown): Promise<unknown>;
+	release(error?: Error | boolean): void;
+	on?(event: "error", listener: (error: Error) => void): unknown;
+	removeListener?(event: "error", listener: (error: Error) => void): unknown;
+}
+
+const CONTROL = /^\s*(BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE)\b/i;
+
+/**
+ * The same recording as `spyExecutor`, one level lower: a pool whose checked-out connections record
+ * every statement. For the Drizzle storage arm, where the kit builds its own executor over the pool.
+ * A statement between a connection's `BEGIN` and its `COMMIT`/`ROLLBACK` has the scope of that
+ * transaction (`tx1`, `tx2`, ...); transaction control statements themselves are not recorded, and
+ * `transactions.count` counts `BEGIN`s.
+ */
+export function spyPool<T extends { connect(): Promise<unknown> }>(
+	inner: T,
+): Omit<ExecutorSpy<never>, "executor"> & { readonly pool: T } {
+	const statements: string[] = [];
+	const trace: TraceEntry[] = [];
+	const transactions = { count: 0 };
+	const spy = { afterNextQuery: undefined as AfterQueryBarrier | undefined };
+	let seq = 0;
+	let opened = 0;
+	const wrapClient = (client: PoolClientLike) => {
+		let scope = "outer";
+		const forward: PoolClientLike = {
+			query(sql: unknown, values?: unknown) {
+				if (typeof sql !== "string") return client.query(sql, values);
+				if (CONTROL.test(sql)) {
+					if (/^\s*BEGIN\b/i.test(sql)) {
+						transactions.count += 1;
+						opened += 1;
+						scope = `tx${opened}`;
+					} else if (/^\s*(COMMIT|ROLLBACK)\s*$/i.test(sql)) scope = "outer";
+					return client.query(sql, values);
+				}
+				const entry: TraceEntry = {
+					seq: ++seq,
+					scope,
+					sql,
+					values: Array.isArray(values) ? [...values] : undefined,
+				};
+				statements.push(sql);
+				trace.push(entry);
+				const barrier = spy.afterNextQuery;
+				if (barrier === undefined || !barrier.match(entry)) return client.query(sql, values);
+				spy.afterNextQuery = undefined;
+				return client.query(sql, values).then(async (result) => {
+					await barrier.run(entry, result);
+					return result;
+				});
+			},
+			release: (error) => client.release(error),
+			...(client.on === undefined
+				? {}
+				: {
+						on: (event: "error", listener: (error: Error) => void) => client.on?.(event, listener),
+						removeListener: (event: "error", listener: (error: Error) => void) =>
+							client.removeListener?.(event, listener),
+					}),
+		};
+		return forward;
+	};
+	// A plain object, not a Proxy: `createPgExecutor` refuses proxies.
+	const pool = {
+		connect: async () => wrapClient((await inner.connect()) as PoolClientLike),
+	} as unknown as T;
+	return {
+		pool,
+		statements,
+		trace,
+		transactions,
+		get afterNextQuery() {
+			return spy.afterNextQuery;
+		},
+		set afterNextQuery(barrier) {
+			spy.afterNextQuery = barrier;
+		},
+		ddl: () => statements.filter((sql) => DDL.test(sql)),
+		reset() {
+			statements.length = 0;
+			trace.length = 0;
+			transactions.count = 0;
+		},
+	};
+}

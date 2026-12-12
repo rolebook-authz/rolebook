@@ -119,6 +119,40 @@ The SQL adapter is `@rolebook/sharing-postgres` with `pg`, or `@rolebook/sharing
 `bun:sqlite` under Bun and a local `@libsql/client` file elsewhere. `--react` adds `@rolebook/client`
 and `@rolebook/react`, and `--adapter-tests` adds `@rolebook/sharing-testkit` as a dev dependency.
 
+A Sharing recipe adds `@rolebook/sharing` `^2.0.0`, whose delegation grant writes are bound to the
+receiving audience, and every other `@rolebook/*` package at the first release whose Sharing peer
+accepts 2.x: `@rolebook/server`, `@rolebook/client`, `@rolebook/react`, `@rolebook/better-auth`,
+`@rolebook/sharing-postgres`, `@rolebook/sharing-sqlite` and `@rolebook/sharing-testkit` at `^1.2.0`,
+`@rolebook/sharing-clerk`, `@rolebook/sharing-workos` and `@rolebook/cli` at `^1.1.0`, and
+`@rolebook/core` at `^1.0.0`.
+
+A package already declared in `package.json`, in `dependencies`, `devDependencies`,
+`optionalDependencies` or `peerDependencies`, is left as it is and never added again. `init`
+also checks every `@rolebook/*` package the project declares, in any of those sections and whether
+or not the recipe adds it, whose Sharing peer only accepts 2.x from a known release: the ones above,
+and `@rolebook/connector` and `@rolebook/sharing-better-auth` from `^1.1.0`, `@rolebook/http` from
+`^1.2.0`, and `@rolebook/teams` from `^1.1.0`. When one of them may be a release before that one
+(its installed version, else the lowest version its declared range allows, is older; or its range
+is one `init` cannot read, such as `latest`; a package declared in more than one section is held to
+every declaration, since npm installs its `optionalDependencies` range over its `dependencies` one:
+the installed version and each range's lowest version must all be at that release), its Sharing
+peer may accept only 1.x. For SQLite without a PostgreSQL adapter, `init` then adds
+`@rolebook/sharing` at `^1.1.0` instead of `^2.0.0` and says so in a note that names each such
+package, for example "@rolebook/sharing is added at ^1.1.0, not ^2.0.0, because
+@rolebook/better-auth@1.1.0 in package.json may only accept Sharing 1.x".
+Update those packages, then `@rolebook/sharing` to `^2.0.0`, for audience-bound delegation grant
+writes. A declared `@rolebook/sharing`, in any section, is never changed; declared in more than one
+section, the plan shows the range npm installs (`optionalDependencies` over `dependencies`).
+
+When the recipe adds `@rolebook/sharing-postgres` or the project already declares it, the
+adapter must match `^1.2.0` and Sharing must match `^1.2.0 || ^2.0.0`. The SQLite fallback
+to Sharing 1.1 cannot satisfy this peer. If `init` cannot verify a compatible plan, it exits
+with status 2 before writing files or running the package manager. For example, with
+`@rolebook/server@1.1.0`, upgrade the server to `^1.2.0` and any other packages named in
+the error to releases that accept Sharing 2. Update an existing Sharing 1.1 declaration to
+`^2.0.0`, then rerun `init --mode sharing --db postgres --auth custom --dry-run` with
+your chosen sign-in provider.
+
 <Callout type="warn" title="Better Auth with SQLite requires Bun">
   Rolebook shares Better Auth's own `bun:sqlite` Database, so `--auth better-auth --db sqlite` runs
   only on Bun. With another package manager, `init` still writes the files and adds a note to the
@@ -162,8 +196,9 @@ npx --no rolebook doctor
 ```
 
 `doctor` checks the Node version, that every `@rolebook/*` dependency, `@rolebook/core` included,
-is installed and that its Rolebook peers are installed at a matching version (a range other than
-`^x.y.z` is reported as unchecked), that the policy passes `definePolicy`, and, when `ROLEBOOK_URL`
+is installed and that its Rolebook peers are installed at a matching version (a caret range
+`^x.y.z` or a union of them such as `^1.0.0 || ^2.0.0`, matched when any arm matches; another range
+is reported as unchecked), that the policy passes `definePolicy`, and, when `ROLEBOOK_URL`
 is set, that your server answers and accepts the configured credentials. A dependency on the
 unscoped `rolebook`, an unrelated npm package, fails the check. It changes nothing in the project.
 To inspect persisted sharing storage instead, see [Sharing storage](#sharing-storage).
@@ -612,7 +647,32 @@ npx --no rolebook migrate plan --config rolebook.storage.json
 ```
 
 `migrate plan` prints every migration step the selected adapter would create, the policy store's
-first when `policyStoreTablePrefix` is set, each as SQL under a `-- <name>` comment. It needs no
+first when `policyStoreTablePrefix` is set, each as SQL under a `-- <name>` comment. On PostgreSQL the
+policy store's tables, indexes and functions are qualified by `expectedSchema`, so applying the plan
+creates them there whatever the applying session's `search_path`; this needs
+`@rolebook/sharing-postgres` 1.2.0 or later. With `policyStoreTablePrefix` set and an older
+`@rolebook/sharing-postgres` installed (1.0.0 and 1.1.0 ignore the schema and name the tables without
+one), `migrate plan` prints nothing and exits 2 with "The installed @rolebook/sharing-postgres does
+not qualify the policy store by expectedSchema". The check reads each step's SQL token by token, as
+PostgreSQL does: comments (a `--` comment ends at a line feed or a carriage return) and string
+literals are not SQL, a dollar-quoted body (a `DO` block's or a function's code) is read as SQL of its
+own, a quoted name is taken as written and an unquoted one in lower case. Each of the policy store's
+eight tables must be the target of a `CREATE TABLE` that begins a top-level statement and is
+qualified by exactly `expectedSchema` (one inside a literal or a body, or after another keyword as in
+`EXPLAIN CREATE TABLE ... AS`, does not count), and every name of one of those tables, in the
+statements and in their bodies, must be qualified by `expectedSchema`, also where it qualifies a
+column (`COMMENT ON COLUMN <table>.<column>` is refused, `<schema>.<table>.<column>` accepted);
+`expectedSchema` followed by a dot is a qualifier, so a schema named like one of the tables is
+accepted. A column name (in `COMMENT ON COLUMN`, `SECURITY LABEL ... ON COLUMN` and a PL/pgSQL
+`%TYPE`) is read as PostgreSQL reads it: two parts are `<table>.<column>`, so a two-part name that
+names one of the tables, or whose first part is spelt like `expectedSchema`, is refused (it names a
+table through the `search_path`), and so is a longer name than `<schema>.<table>.<column>` that
+names either. SQL the check cannot read (an unterminated comment, literal, name or body, or a
+`U&` Unicode escape) is refused the same way, with exit 2, nothing printed and "emitted policy-store
+SQL that rolebook migrate plan cannot check". The plan printed is exactly the one checked. String
+literals are not checked, so a name inside one (such as a `to_regclass('...')` argument) is the
+adapter's to qualify. The resource sharing steps still name the sharing tables
+without a schema, so apply them with a `search_path` that leads to `expectedSchema`. It needs no
 database connection and applies nothing.
 
 ### Inspect a database

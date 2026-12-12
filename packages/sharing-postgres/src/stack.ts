@@ -279,8 +279,15 @@ function buildMigrations(
 					),
 				})
 			: [];
+	// The policy-store DDL names the store's own schema when it has one, as the runtime store and
+	// fence do: apply and rollback never resolve the family through the migrating session's
+	// search_path to a same-prefix family elsewhere.
+	const policyMigrationOptions = {
+		...(policyOptions.tablePrefix === undefined ? {} : { tablePrefix: policyOptions.tablePrefix }),
+		...(policyOptions.schema === undefined ? {} : { schema: policyOptions.schema }),
+	};
 	const steps = [
-		...(versioned ? createPolicyStoreMigrations(policyOptions) : []),
+		...(versioned ? createPolicyStoreMigrations(policyMigrationOptions) : []),
 		...entries.flatMap((d) => createResourceSharingMigrations(d)),
 		...register,
 		...journals.flatMap((tablePrefix) => createProtectedWriteMigrations({ tablePrefix })),
@@ -291,7 +298,9 @@ function buildMigrations(
 		(dropAudit) => [
 			...entries.flatMap((d) => createResourceSharingRollbackMigrations(d, { dropAudit })),
 			// The policy family owns audit history and can only be rolled back as a whole.
-			...(versioned && dropAudit ? createPolicyStoreRollbackMigrations(policyOptions) : []),
+			...(versioned && dropAudit
+				? createPolicyStoreRollbackMigrations(policyMigrationOptions)
+				: []),
 		],
 	);
 }

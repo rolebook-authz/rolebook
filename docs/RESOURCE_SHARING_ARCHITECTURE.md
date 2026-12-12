@@ -725,7 +725,19 @@ workspace invitation flow first and then accept the still-valid resource invitat
 identity.
 
 Better Auth can share the application's PostgreSQL database, allowing its authoritative member and
-user rows to be locked by the sharing transaction. Clerk is normally a remote system and cannot be
+user rows to be locked by the sharing transaction. That holds on Better Auth's built-in Kysely
+database, on Drizzle over PostgreSQL (node-postgres over a `pg.Pool`) through
+`@rolebook/better-auth/drizzle`, and on Prisma ORM 7 over PostgreSQL (`@prisma/adapter-pg`) through
+`@rolebook/better-auth/prisma`: on both ORM arms the sharing
+transaction runs on Rolebook's own `pg` pool (read once by `createDrizzleBetterAuthSharing()` or
+`createPrismaBetterAuthSharing()`), never inside a Better Auth transaction, and the kit proves at
+construction and again on that pool before DDL that the pool and the ORM's database handle reach the
+same primary database (identity plus transaction-scoped advisory locks each side sees the other
+hold), that the pool role can lock the mapped `member` and `user` tables, and that neither has
+row-level security. On Prisma it also proves, through the client's own model queries and the SQL
+Prisma compiles for them, that Better Auth reads the very tables and columns Rolebook checked. Keeping both on the same primary, with fixed routing, afterwards is the application's
+responsibility.
+Other Better Auth adapters are refused for sharing. Clerk is normally a remote system and cannot be
 locked by that transaction. A Clerk API check or webhook-fed projection alone is therefore not an
 atomic mutation fence. PostgreSQL applications using Clerk must provide a database-local identity
 projection whose lifecycle is coordinated with membership removal, and lock it through the

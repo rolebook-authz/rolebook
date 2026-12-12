@@ -1,4 +1,5 @@
 import { CliError } from "./io.js";
+import { SCOPED_PACKAGES } from "./project.js";
 
 type Core = typeof import("@rolebook/core");
 
@@ -22,7 +23,7 @@ export async function loadCore(
 		) {
 			throw new CliError(
 				"MISSING_PEER",
-				'This command needs the @rolebook/core package in your project. Rolebook is not on npm yet. Do not install the npm package named "rolebook": it is unrelated.',
+				`This command needs the @rolebook/core package in your project. ${SCOPED_PACKAGES}`,
 			);
 		}
 		throw new CliError("PEER_FAILED", "The installed @rolebook/core package could not be loaded");

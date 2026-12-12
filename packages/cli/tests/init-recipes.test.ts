@@ -291,3 +291,134 @@ describe("init recipes", () => {
 		}
 	}, 180_000);
 });
+
+/**
+ * The release planner lives outside the package. It runs in its own Bun process, so this package's
+ * coverage measures only the package: `releases()` answers the planned releases, and `covers()`
+ * answers, for each `[range, version]` pair, whether the planner's `rangeCovers` admits it.
+ */
+const PLANNER = join(REPO, ".github/scripts/release-plan.ts");
+function inPlanner<T>(body: string, input: unknown = null): T {
+	const run = Bun.spawnSync(
+		[
+			process.execPath,
+			"-e",
+			`const planner = await import(${JSON.stringify(PLANNER)}); const input = JSON.parse(process.argv.at(-1)); ${body}`,
+			JSON.stringify(input),
+		],
+		{ cwd: REPO, stdout: "pipe", stderr: "pipe", env: process.env },
+	);
+	if (run.exitCode !== 0) throw new Error(`the release planner failed: ${run.stderr.toString()}`);
+	return JSON.parse(run.stdout.toString()) as T;
+}
+interface PlannedRelease {
+	readonly name: string;
+	readonly newVersion: string;
+	readonly peerUpdates: Readonly<Record<string, string>>;
+}
+
+describe("init recipe ranges", () => {
+	test("every recipe's Rolebook packages accept each other at the planned release", async () => {
+		const releases = inPlanner<readonly PlannedRelease[]>(
+			`const { rmSync } = await import("node:fs"); const { document, staging } = await planner.loadReleasePlan(${JSON.stringify(REPO)}); rmSync(staging, { recursive: true, force: true }); console.log(JSON.stringify(document.releases.map(({ name, newVersion, peerUpdates }) => ({ name, newVersion, peerUpdates }))));`,
+		);
+		const planned = new Map(releases.map((release) => [release.name, release]));
+		const inventory = new Map<string, string>(
+			(
+				JSON.parse(readFileSync(join(REPO, ".github/ci/release-inventory.json"), "utf8")) as {
+					packages: { name: string; latestPublished: string }[];
+				}
+			).packages.map((entry) => [entry.name, entry.latestPublished]),
+		);
+		/** Each package's version and published peers once the planned release is out. */
+		const released = new Map<string, { version: string; peers: Record<string, string> }>();
+		for (const entry of readdirSync(join(REPO, "packages"))) {
+			let manifest: {
+				name: string;
+				version: string;
+				peerDependencies?: Record<string, string>;
+				publishConfig?: { peerDependencies?: Record<string, string> };
+			};
+			try {
+				manifest = JSON.parse(readFileSync(join(REPO, "packages", entry, "package.json"), "utf8"));
+			} catch {
+				continue;
+			}
+			const release = planned.get(manifest.name);
+			released.set(manifest.name, {
+				version: release?.newVersion ?? manifest.version,
+				peers: {
+					...manifest.peerDependencies,
+					...manifest.publishConfig?.peerDependencies,
+					...release?.peerUpdates,
+				},
+			});
+		}
+		const core = JSON.parse(readFileSync(join(REPO, "package.json"), "utf8"));
+		released.set("@rolebook/core", {
+			version: planned.get("@rolebook/core")?.newVersion ?? core.version,
+			peers: {},
+		});
+		const problems: string[] = [];
+		// Each check is a [range, version] pair the planner answers, and the problem if it answers
+		// `covers` (false: the range must cover the version; true: it must not).
+		const checks: { pair: readonly [string, string]; covers: boolean; problem: string }[] = [];
+		for (const auth of ["better-auth", "clerk", "workos", "custom"] as const)
+			for (const db of ["postgres", "sqlite"] as const)
+				for (const react of [false, true])
+					for (const adapterTests of [false, true]) {
+						const { dependencies, devDependencies } = recipePackages({
+							mode: "sharing",
+							framework: "hono",
+							packageManager: "npm",
+							auth,
+							db,
+							react,
+							adapterTests,
+						});
+						const names = [...dependencies, ...devDependencies].filter((name) =>
+							name.startsWith("@rolebook/"),
+						);
+						for (const name of names) {
+							const range = PACKAGE_RANGES[name] as string;
+							const target = released.get(name);
+							if (target === undefined) {
+								problems.push(`${name} is not in this repository`);
+								continue;
+							}
+							checks.push({
+								pair: [range, target.version],
+								covers: false,
+								problem: `${name} ${range} does not cover the planned ${target.version}`,
+							});
+							// A version already on npm that is not the planned one predates the release
+							// the recipe is written for, so the range must not resolve to it.
+							const published = inventory.get(name);
+							if (planned.has(name) && published !== undefined)
+								checks.push({
+									pair: [range, published],
+									covers: true,
+									problem: `${name} ${range} still resolves to the published ${published}`,
+								});
+							for (const [peer, peerRange] of Object.entries(target.peers)) {
+								if (!names.includes(peer)) continue;
+								const installed = released.get(peer)?.version as string;
+								checks.push({
+									pair: [peerRange, installed],
+									covers: false,
+									problem: `${name}@${target.version} needs ${peer} ${peerRange}, but the recipe installs ${installed}`,
+								});
+							}
+						}
+					}
+		const answers = inPlanner<readonly boolean[]>(
+			"console.log(JSON.stringify(input.map(([range, version]) => planner.rangeCovers(range, version))));",
+			checks.map((check) => check.pair),
+		);
+		expect(answers.length).toBe(checks.length);
+		checks.forEach((check, index) => {
+			if (answers[index] === check.covers) problems.push(check.problem);
+		});
+		expect([...new Set(problems)]).toEqual([]);
+	});
+});

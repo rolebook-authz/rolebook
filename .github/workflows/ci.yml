@@ -117,6 +117,7 @@ jobs:
         {
           echo "ROLEBOOK_POSTGRES_TEST_URL=postgresql://rolebook_contract:rolebook-contract@127.0.0.1:${POSTGRES_PORT}/rolebook"
           echo "ROLEBOOK_POSTGRES_LEGACY_ROLE_URL=postgresql://rolebook_legacy_writer:rolebook-legacy-contract@127.0.0.1:${POSTGRES_PORT}/rolebook"
+          echo "ROLEBOOK_POSTGRES_SETUP_URL=postgresql://rolebook_fixture_setup:rolebook-fixture-setup@127.0.0.1:${POSTGRES_PORT}/rolebook"
           if [ -n "$POSTGRES_PORT_2" ]; then
             echo "ROLEBOOK_POSTGRES_TEST_URLS=postgresql://rolebook_contract:rolebook-contract@127.0.0.1:${POSTGRES_PORT}/rolebook,postgresql://rolebook_contract:rolebook-contract@127.0.0.1:${POSTGRES_PORT_2}/rolebook"
             echo "ROLEBOOK_POSTGRES_LEGACY_ROLE_URLS=postgresql://rolebook_legacy_writer:rolebook-legacy-contract@127.0.0.1:${POSTGRES_PORT}/rolebook,postgresql://rolebook_legacy_writer:rolebook-legacy-contract@127.0.0.1:${POSTGRES_PORT_2}/rolebook"
@@ -281,6 +282,7 @@ jobs:
         {
           echo "ROLEBOOK_POSTGRES_TEST_URL=postgresql://rolebook_contract:rolebook-contract@127.0.0.1:${POSTGRES_PORT}/rolebook"
           echo "ROLEBOOK_POSTGRES_LEGACY_ROLE_URL=postgresql://rolebook_legacy_writer:rolebook-legacy-contract@127.0.0.1:${POSTGRES_PORT}/rolebook"
+          echo "ROLEBOOK_POSTGRES_SETUP_URL=postgresql://rolebook_fixture_setup:rolebook-fixture-setup@127.0.0.1:${POSTGRES_PORT}/rolebook"
           if [ -n "$POSTGRES_PORT_2" ]; then
             echo "ROLEBOOK_POSTGRES_TEST_URLS=postgresql://rolebook_contract:rolebook-contract@127.0.0.1:${POSTGRES_PORT}/rolebook,postgresql://rolebook_contract:rolebook-contract@127.0.0.1:${POSTGRES_PORT_2}/rolebook"
             echo "ROLEBOOK_POSTGRES_LEGACY_ROLE_URLS=postgresql://rolebook_legacy_writer:rolebook-legacy-contract@127.0.0.1:${POSTGRES_PORT}/rolebook,postgresql://rolebook_legacy_writer:rolebook-legacy-contract@127.0.0.1:${POSTGRES_PORT_2}/rolebook"

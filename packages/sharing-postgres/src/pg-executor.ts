@@ -518,6 +518,7 @@ export function createPgExecutor(
 		}
 	}
 	checkedExecutors.add(executor);
+	executorPools.set(executor, pool);
 	boundedTransactions.set(executor, runTransaction);
 	// BEGIN ISOLATION LEVEL SERIALIZABLE is followed by its own SHOW check on the same client.
 	registerIsolationVerifiedExecutor(executor);
@@ -798,6 +799,20 @@ const checkedExecutors = new WeakSet<ParameterizedSqlExecutor>();
 /** Internal provenance check for the first protected-write implementation. */
 export function isCheckedPgExecutor(executor: ParameterizedSqlExecutor): boolean {
 	return checkedExecutors.has(executor);
+}
+
+/** The pool each original `createPgExecutor` executor was built over. Module-private. */
+const executorPools = new WeakMap<ParameterizedSqlExecutor, object>();
+
+/**
+ * Internal: true only when `executor` is the very object `createPgExecutor(pool)` returned for this
+ * `pool` (the same object, not an equal one). A wrapper, a copy, an executor of another pool or any
+ * non-object is `false`. Never reads a property of either argument.
+ */
+export function isPgExecutorForPool(executor: unknown, pool: unknown): boolean {
+	if (typeof executor !== "object" || executor === null) return false;
+	if (typeof pool !== "object" || pool === null) return false;
+	return executorPools.get(executor as ParameterizedSqlExecutor) === pool;
 }
 
 /** A worker owns its fresh transaction. A caller already holding a pg transaction keeps its isolation. */

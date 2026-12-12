@@ -4,7 +4,7 @@ import {
 	assertPostgresSharingSearchPath,
 	type ParameterizedSqlExecutor,
 	PostgresSearchPathError,
-	policyStoreTables,
+	policyStoreFamilyTables,
 	type SqlResult,
 	type SqlRow,
 	type SqlValue,
@@ -33,7 +33,7 @@ const options = {
 const allTables = [
 	...Object.values(sharingTables(resource as never)),
 	"rolebook_access_delivery_origin",
-	...Object.values(policyStoreTables("rolebook")),
+	...policyStoreFamilyTables("rolebook"),
 	...["receipt_v1", "outbox_v1", "dead_v1", "actions_v1"].map((s) => `app_authorization_${s}`),
 ];
 
@@ -99,6 +99,22 @@ describe("assertPostgresSharingSearchPath", () => {
 			expect(failure.mismatches[0]?.resolvedSchema).toStartWith("pg_temp");
 		} finally {
 			await database.exec(`DROP TABLE pg_temp."rolebook_policy_active"`);
+		}
+	});
+
+	test("checks the policy header and catalog, not only the six data tables", async () => {
+		expect(allTables).toContain("rolebook_policy_header");
+		expect(allTables).toContain("rolebook_policy_catalog");
+		for (const table of ["rolebook_policy_header", "rolebook_policy_catalog"]) {
+			await database.exec(`CREATE TABLE other_role."${table}" (id int)`);
+			try {
+				await database.exec("SET search_path = other_role, rb_sharing");
+				await expect(assertPostgresSharingSearchPath(executor, options)).rejects.toMatchObject({
+					mismatches: [{ table, resolvedSchema: "other_role" }],
+				});
+			} finally {
+				await database.exec(`DROP TABLE other_role."${table}"`);
+			}
 		}
 	});
 

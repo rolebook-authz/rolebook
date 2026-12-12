@@ -23,9 +23,24 @@ The guide also includes raw JSON requests for direct HTTP integrations.
 | `sharing.execute` | `command` | mutation result |
 | `sharing.explain` | `resource`, `action`, `subject`, `field` | `{ ok: true, code: "EXPLAINED", explanation }` |
 | `sharing.executeIfUnchanged` | `command`, `expectedSharingRevision` | mutation result |
+| `sharing.describeInheritedAccess` | `resource` | direct and inherited access, or `{ ok: false, code }` |
+| `sharing.describeAccessDetails` | `resource` | direct and inherited access with `roleUnavailable`, or `{ ok: false, code }` |
+| `sharing.delegated.check` | `dispatch`, `permission`, `resource`, `field` | `{ code: "ALLOWED", witness? }` or `{ code: "REFUSED" \| "UNAVAILABLE" }` |
+| `sharing.delegated.issueRoot` | `delegate`, `audience`, `bounds`, `maxOnwardHops`, `idempotencyKey` | `GrantWriteResult` |
+| `sharing.delegated.issueChild` | `parentGrantId`, `delegate`, `bounds`, `idempotencyKey` | `GrantWriteResult` |
+| `sharing.delegated.narrow` | `grantId`, `expectedRevision`, `bounds`, `maxOnwardHops` | `GrantWriteResult` |
+| `sharing.delegated.revoke` | `grantId` | `GrantWriteResult` |
+| `sharing.delegated.listGrants` | `role`, `includeRevoked`, `includeExpired`, `limit`, `cursor` | `GrantListResult` |
+| `sharing.delegated.resolveOutcome` | `attemptHandle`, `intent` | `AttemptResult` |
 
-Keys not in that list are dropped, except by `sharing.explain`: the server refuses any other key
-there (see [Inspection](#inspection-sharingexplain)). `sharing.execute` and
+That is all 17 operations (`SHARING_OPERATIONS`). The direct operations drop keys not in their list,
+except `sharing.explain`, which refuses any other key (see
+[Inspection](#inspection-sharingexplain)). The seven `sharing.delegated.*` operations validate the
+whole body against their closed request schema first: an undeclared key at any depth (for example
+`tenantId`, `actor`, `onBehalfOf` or `receivingAudience`) is `400 INVALID_REQUEST`. A server
+answers them only when it is given a delegated dispatch, and `404 UNKNOWN_OPERATION` otherwise. They
+check delegated authority, manage grants and recover a sealed attempt; none executes a protected or
+managed resource write. `sharing.execute` and
 `sharing.executeIfUnchanged` revive RFC 3339 `expiresAt` and `membershipExpiresAt` values back into
 `Date`s. Other command values are forwarded unchanged.
 

@@ -4,7 +4,7 @@
  * `search_path` differs could otherwise create one set of sharing, policy and journal tables and
  * read another (or a same-named copy in a schema earlier on the path, or a temporary table).
  */
-import { policyStoreTables } from "./policy-store.js";
+import { policyStoreFamilyTables } from "./policy-catalog.js";
 import {
 	ACCESS_DELIVERY_ORIGIN_TABLE,
 	assertIdentifierPart,
@@ -100,8 +100,9 @@ export async function assertPostgresSharingSearchPath(
 		tables.add(ACCESS_DELIVERY_ORIGIN_TABLE);
 	}
 	if (options.policyStoreTablePrefix !== undefined) {
-		for (const table of Object.values(policyStoreTables(options.policyStoreTablePrefix)))
-			tables.add(table);
+		// All eight policy tables: a header or catalog resolving elsewhere would pass here and then
+		// fail the policy reader (policy_profile_mismatch).
+		for (const table of policyStoreFamilyTables(options.policyStoreTablePrefix)) tables.add(table);
 	}
 	if (options.journalPrefix !== undefined) {
 		for (const table of protectedWriteJournalTables(options.journalPrefix)) tables.add(table);
