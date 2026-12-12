@@ -43,6 +43,7 @@ import { applyPostgresGovernanceMigrations } from "../src/governance-migrations.
 import { openPostgresGovernanceStoreSession } from "../src/governance-store.js";
 import {
 	createPgExecutor,
+	createPostgresAuthorizedKeyReader,
 	createPostgresAuthorizedQueries,
 	createPostgresGovernanceAttachment,
 	createPostgresHierarchyControl,
@@ -52,6 +53,7 @@ import {
 	createPostgresProtectedWriteAdapter,
 	createPostgresSharingAdapter,
 	enablePostgresInheritedReads,
+	type PostgresSharingAdapter,
 	runPostgresHierarchyInventory,
 } from "../src/index.js";
 import { applyPostgresMigrations } from "../src/migrate.js";
@@ -139,7 +141,7 @@ const rawAccess = new WeakMap<
 	{
 		readonly pool: Pool;
 		readonly schema: string;
-		readonly adapters: Record<string, unknown>;
+		readonly adapters: Record<string, PostgresSharingAdapter | undefined>;
 		readonly operator: { readonly type: string; readonly id: string };
 		/** Publishes and activates `policy` in the fixture's policy store. */
 		readonly publish: (policy: ReturnType<typeof definePolicy>) => Promise<void>;
@@ -528,6 +530,66 @@ VALUES ($1, $2, $3, $4, $5, now(), 'user', 'operator', NULL)`,
 describe.skipIf(!postgresTestUrl)("inherited-access contract on PostgreSQL", () => {
 	for (const contractCase of sharingInheritanceContract({ create: createFixture }))
 		test(contractCase.name, () => contractCase.run(), 60_000);
+
+	test("direct membership filters authorized document keys while inherited grants and denies still apply", async () => {
+		const fixture = await createFixture();
+		const { primary: tenantId } = sharingInheritanceContractTenants;
+		const { operator, alice } = sharingInheritanceContractSubjects;
+		const root = { type: "folder", id: "r1" };
+		const blocked = { type: "folder", id: "r2" };
+		try {
+			await fixture.create(tenantId, root, null);
+			await fixture.create(tenantId, blocked, null);
+			const admin = fixture.sharing.forTenant({ tenantId, actor: operator });
+			const grant = async (resource: { type: string; id: string }, role: string) => {
+				expect(
+					await admin.execute({
+						kind: "grantRole",
+						resource,
+						subject: alice,
+						role,
+						idempotencyKey: `grant-${resource.id}`,
+					}),
+				).toMatchObject({ ok: true });
+			};
+			await grant(root, "editor");
+			await grant(blocked, "read_blocked");
+			for (const id of ["direct", "inherited", "denied", "unselected"]) {
+				const document = { type: "document", id };
+				await fixture.create(tenantId, document, id === "denied" ? blocked : root);
+				if (id !== "inherited") await grant(document, "viewer");
+			}
+
+			const adapter = rawAccess.get(fixture)?.adapters.document;
+			if (!adapter) throw new Error("Missing document adapter");
+			const reader = createPostgresAuthorizedKeyReader({
+				sharing: fixture.sharing,
+				adapter,
+			});
+			const input = {
+				context: { tenantId, actor: alice },
+				type: "document",
+				action: "read",
+				resourceIds: ["inherited", "missing", "denied", "direct", "inherited"],
+			} as const;
+			expect(await reader.read(input, async (tx) => tx.resourceIds)).toEqual([
+				"inherited",
+				"direct",
+			]);
+			expect(
+				await reader.read({ ...input, directMembershipOnly: true }, async (tx) => tx.resourceIds),
+			).toEqual(["direct"]);
+			// The direct viewer memberships qualify the documents. Only the folder grants edit.
+			expect(
+				await reader.read(
+					{ context: input.context, type: "document", action: "edit", directMembershipOnly: true },
+					async (tx) => tx.resourceIds,
+				),
+			).toEqual(["direct", "unselected"]);
+		} finally {
+			await fixture.close();
+		}
+	}, 60_000);
 });
 
 /** Waits until some other backend of this database is blocked on a lock. */

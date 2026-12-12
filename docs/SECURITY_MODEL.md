@@ -46,6 +46,12 @@ predicates or restrict what a SQL function reads. A container grant covers only 
 application explicitly protects by that container. Keep keys and rows private until the read
 promise resolves so a failed expiry check, identity recheck or commit cannot disclose them.
 
+Application-selected IDs and direct membership restrict the resources Rolebook checks. Neither
+grants access. Use only the IDs returned in `tx.resourceIds` for the query. Missing and denied
+inputs are both omitted, and reads with caller-selected IDs suppress candidate counts that
+could reveal existence. A direct membership must remain live through the final expiry check
+even when the permission comes from another assignment.
+
 ## Resource provenance
 
 `trustedResource(ref, ancestors, attributes)` makes an immutable caller-attested snapshot
