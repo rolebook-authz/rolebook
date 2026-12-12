@@ -200,11 +200,11 @@ and server-side sessions, on any database adapter (above).
 
 | Area | Support |
 | --- | --- |
-| Better Auth | 1.7.14 (`>=1.7.14 <1.8`), with the organization plugin and server-side sessions |
+| Better Auth | 1.7.14 (`>=1.7.14 <1.8`), with the organization plugin and server-side sessions. Pull requests test the version `bun.lock` pins; a compatibility run, started by hand, also tests 1.7.14, npm's `latest`, a prerelease (`beta` by default) and, for information only, `canary`, without changing this range |
 | Database | PostgreSQL through Better Auth's built-in Kysely database (a `pg` `Pool`), the same pool for Rolebook; PostgreSQL through Better Auth's Drizzle adapter built by `createDrizzlePostgresAuthBinding()`, with a `pg` pool to the same database for Rolebook and the kit from `createDrizzleBetterAuthSharing()` (below); PostgreSQL through Better Auth's Prisma adapter built by `createPrismaPostgresAuthBinding()` over a Prisma ORM 7 client on `@prisma/adapter-pg`, with the kit from `createPrismaBetterAuthSharing()` (below); or SQLite (below) |
 | Teams | Better Auth organization teams, PostgreSQL on the built-in Kysely database only |
 | Delegated operations | Opt-in, per operation; PostgreSQL on the built-in Kysely database only, with `@rolebook/sharing` 2.0.0 or later, a versioned kit with `storage.policyStore.schema`, `storage.executor` the very object `createPgExecutor(pool)` returned for that same `storage.pool` (which needs `@rolebook/sharing-postgres` 1.2.0 or later), the resource type's descriptor `table` schema-qualified (`[schema, table]`), and no teams; the factory refuses any other setup with `INVALID_OPTIONS`. `rolebook(kit)` refuses at init a `betterAuthTables` that does not name the `user` and `member` tables and columns Better Auth resolves from its renames, and with `betterAuthTables.schema` the kit refuses `apply()` (and answers not ready) unless that schema holds the tables the pool's `search_path` resolves (`IDENTITY_SCHEMA_MISMATCH`); each delegated operation and member-removal cleanup rechecks this on its own connection (an operation answers `UNAVAILABLE`, a cleanup revokes nothing and fails). SQLite, Drizzle and Prisma kits refuse the option with `INVALID_OPTIONS` (the Drizzle and Prisma option types also reject it) |
-| Refused at startup | Other ORM/adapter-backed databases (Prisma or Drizzle over SQLite or MySQL, a `drizzleAdapter()` or `prismaAdapter()` you build yourself, MongoDB, memory) and any Better Auth without its built-in Kysely database or a Drizzle or Prisma binding, and Better Auth's native joins (`advanced.database.joins`) with either binding (`ADAPTER_UNSUPPORTED`), stateless sessions (no database), a different database object, a missing organization plugin, a Better Auth model named like a Rolebook table |
+| Refused at startup | Other ORM/adapter-backed databases (Prisma or Drizzle over SQLite or MySQL, a `drizzleAdapter()` or `prismaAdapter()` you build yourself, MongoDB, memory) and any Better Auth without its built-in Kysely database or a Drizzle or Prisma binding, and Better Auth's native joins (`advanced.database.joins`) with either binding (`ADAPTER_UNSUPPORTED`), stateless sessions (no database), a different database object, a missing organization plugin, while member-removal cleanup is on more than one organization plugin or plugins with which Better Auth would not run the organization plugin's own handler for `/organization/remove-member` or `/organization/leave` (`BETTER_AUTH_INCOMPATIBLE`), a Better Auth model named like a Rolebook table |
 | `better-auth/minimal` | Refused for the kits on Better Auth's built-in Kysely database (PostgreSQL and SQLite): given a database object it fails in Better Auth itself ("Direct database connection requires Kysely") before any plugin initializes; given an adapter or only secondary storage, `@rolebook/core` refuses it with `ADAPTER_UNSUPPORTED`. Not refused for a kit on a Drizzle or Prisma binding, since the binding is an adapter |
 | SQLite | One existing database file. Better Auth keeps its raw `bun:sqlite` connection; the kit opens and owns separate Rolebook worker connections to the same file (see [SQLite](#sqlite)). Teams are not available on SQLite |
 | Browser | Cookie sessions; `BroadcastChannel` is used when present |
@@ -608,6 +608,34 @@ failures (including hierarchy-enrolled tenants where direct flat adapter enumera
 changing Better Auth's answer. A member row deleted any other way runs no hook: call
 `removeMemberAccess()` yourself. `rolebook(kit, { memberRemoval: "retain" })` keeps the rows.
 
+The cleanup identifies the removed member from the removal's response, so it works from the
+response visible to Rolebook and cannot establish whether a removal committed. Better Auth runs the
+application's global `hooks.after` first, then each plugin's after-hooks in plugin order; an
+`APIError` thrown by an earlier after-hook becomes the response later hooks see and lets them run,
+and any other exception stops the chain before the cleanup. An `APIError` response (recognized
+before any other field is read) is treated as a refused removal and not reported, even when an
+earlier hook threw it after a committed removal, and a later hook can supersede it again. Any other
+response that names no removed member is reported to `onInternalError` as
+`Member-removal cleanup skipped because the response did not identify a removed member.`, without
+changing the answer; that includes a refused removal whose `APIError` an earlier hook replaced with
+plain JSON, when nothing was removed. A replacement that still looks like a member is not reported:
+the cleanup runs for the organization and user it names. Revocation is attempted once per direct
+resource membership and each attempt is refused for an active member, so a member still in the
+organization keeps every membership and each refused attempt is reported as `MEMBER_ACTIVE`; with no
+direct resource memberships there, a kit without delegated operations reports nothing, while on a kit
+with delegated operations the delegation cleanup checks the membership once, with no delegation
+grants or many, and reports one `MEMBER_ACTIVE` for it. After-hooks are trusted
+code: one that substitutes a member of a different organization, or a different user, makes the
+cleanup act on the organization and user it names (current membership protects that user, an absent
+user's stored grants in that organization are revoked), and the member actually removed keeps their
+grants until you revoke them. A response
+field whose getter throws is reported, never thrown. In setups with such hooks call
+`removeMemberAccess()` yourself with the actual removed organization and user IDs after the removal
+commits, ideally before any re-add. The removed user
+has no access either way, because every operation rechecks membership; what a skip loses is the
+revocation of their stored grants (delegation grants included, on kits that enable them), which
+come back if the same user is re-added, and the `member.revoked` audit events.
+
 On a kit with delegated operations it first revokes, in one transaction holding `SHARE` on Better
 Auth's `member` table, every live delegation grant in the organization whose represented subject,
 issuer or delegate is the user, each as its issuer with its subtree, and reports the count as
@@ -621,6 +649,29 @@ If `onInternalError` reports a cleanup failure, pause rejoining, fix the error a
 for refusals before allowing a rejoin. If the user already rejoined, surviving grants can work
 again and a retry reports `MEMBER_ACTIVE`. Review and revoke unwanted grants individually.
 See [member removal](https://rolebook.dev/docs/better-auth#member-removal).
+
+The hook is matched by the endpoint's path and operation id and runs after an HTTP request and an `auth.api` call
+alike, so with the default `memberRemoval: "revoke"` the plugin's `init` requires exactly one
+organization plugin (two or more, the same instance registered twice included, are refused with
+`BETTER_AUTH_INCOMPATIBLE`; none keeps `ORGANIZATION_PLUGIN_REQUIRED`), then checks that the handler
+Better Auth will run at each path is that organization plugin's own: it finds that
+endpoint and its key on the organization plugin instance, merges the endpoints of the plugin list
+visible at initialization the way Better Auth does (in plugin order, a later plugin replacing an
+endpoint with the same key, then Better Auth's `ok` and `error`), and requires the very same
+function under that key. If the handler is
+missing (a Better Auth release that renamed the path), replaced (a later plugin's endpoint under its
+key, whatever its route) or ambiguous (another endpoint at the same path that could serve `POST`, or
+that Better Auth would dispatch with the genuine handler's operation id), startup is refused with `RolebookConfigurationError` code `BETTER_AUTH_INCOMPATIBLE`,
+naming the path and the reason, instead of the cleanup silently never running. A key renamed with
+the path unchanged is accepted. The hook acts only on calls that Better Auth dispatches with the
+genuine handler's operation id (its `options.operationId`, OpenAPI `operationId` or key, which
+Better Auth sets on every HTTP and `auth.api` dispatch), so an endpoint of your own at the same path
+that serves only other methods (a `GET`, say) is accepted and its calls start no cleanup and report
+nothing. `SERVER_ONLY` and `disabledPaths` are not read: a genuine handler that only `auth.api`
+reaches still runs the cleanup after each call, so startup is not refused. A plugin that rewrites Better Auth's routing options during its own initialization is
+unsupported: the check cannot see it. Nor does the check cover a member removed by another endpoint
+or outside Better Auth. With `memberRemoval: "retain"` nothing is
+checked.
 
 ### Delegated operations
 
@@ -765,8 +816,10 @@ On the server the provider renders `fallback` and reads nothing.
 
 ## Verified behaviour
 
-The package tests run against a real Better Auth server at the version the workspace pins (1.7.29);
-the minimum of the supported range, 1.7.14, is not run separately. The PostgreSQL 18 suites run with
+The package tests run against a real Better Auth server. In an ordinary checkout and on pull
+requests that is the version `bun.lock` pins (1.7.29); the compatibility matrix (docs/MAINTAINING.md)
+runs the same suites against other releases, the range's minimum 1.7.14 among them. The PostgreSQL 18
+suites run with
 `ROLEBOOK_POSTGRES_TEST_URL`.
 
 - `tests/core-adapters.test.ts` runs the `/core` binding against a real Better Auth on the built-in

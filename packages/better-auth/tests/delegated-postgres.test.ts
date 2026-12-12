@@ -10,7 +10,7 @@
  * Every world owns one fresh schema (`pgSetup`), its teardown registered the moment it is
  * acquired, so the file passes under `--randomize`.
  */
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { SharingHttpError } from "@rolebook/client";
 import { createResponseHeaders } from "@rolebook/server/core";
 import {
@@ -58,6 +58,10 @@ import {
 	sqliteKitOptions,
 } from "./harness.js";
 import { migrateBetterAuth, POSTGRES_URL, type PgSetup, pgSetup } from "./pg.js";
+import { releasePrismaClient } from "./prisma.js";
+
+// The Prisma construction refusal generates a client through pgSetup: remove its directory.
+afterAll(releasePrismaClient);
 
 const TIMEOUT = 120_000;
 const AUDIENCE = "rolebook-tests";

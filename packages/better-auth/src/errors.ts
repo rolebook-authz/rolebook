@@ -13,6 +13,12 @@ export type RolebookConfigurationCode =
 	| "STATELESS_SESSIONS_UNSUPPORTED"
 	| "ORGANIZATION_PLUGIN_REQUIRED"
 	| "MODEL_NAME_COLLISION"
+	/**
+	 * Member-removal cleanup is on but cannot be tied to one organization plugin: more than one is
+	 * registered, or Better Auth would not run the organization plugin's own handler for an endpoint
+	 * the cleanup depends on, so the cleanup could never run reliably.
+	 */
+	| "BETTER_AUTH_INCOMPATIBLE"
 	| "TEAMS_REQUIRE_POSTGRES"
 	| "SQLITE_FILE_IDENTITY"
 	| "SQLITE_CONNECTION_POLICY"

@@ -38,6 +38,12 @@ or `@rolebook/sharing-sqlite`), the `/drizzle`
 entry `drizzle-orm` `^0.45.2`, the `/prisma` entry an application-generated Prisma ORM client
 (`@prisma/client` and `@prisma/adapter-pg` `~7.10.1`), and the browser entries `@rolebook/client`, `nanostores` and (React) `@rolebook/react` with `react` `>=18.3 <20`.
 
+Pull requests test the plugin against the `better-auth` version the repository's lockfile pins. A
+compatibility run, started by hand, also tests it against the lower bound of the range (1.7.14), the release
+on npm's `latest` tag, a prerelease (the `beta` tag unless the maintainers choose another), and,
+for information only, the `canary` tag. A result from that run, passing or failing, does not change
+the supported range above.
+
 What each Better Auth database layer supports:
 
 | Better Auth database layer | Core binding (`/core`) | Sharing | Teams | Delegated operations |
@@ -382,8 +388,11 @@ A missing session is still `401`, and no active organization is still `no_active
 Kysely database (`ADAPTER_UNSUPPORTED`; the message names `createDrizzleBetterAuthSharing()` or
 `createPrismaBetterAuthSharing()` when the database is a Drizzle or Prisma binding's), stateless sessions (`STATELESS_SESSIONS_UNSUPPORTED`), a database
 object other than the kit's (`DATABASE_MISMATCH`), a missing organization plugin
-(`ORGANIZATION_PLUGIN_REQUIRED`), and a Better Auth model named like a Rolebook table
-(`MODEL_NAME_COLLISION`). On this Kysely setup `better-auth/minimal` given a database object fails in
+(`ORGANIZATION_PLUGIN_REQUIRED`), while member-removal cleanup is on more than one organization
+plugin or plugins with which Better Auth would not run the organization plugin's own handler for
+`/organization/remove-member` or `/organization/leave` (`BETTER_AUTH_INCOMPATIBLE`, see
+[Member removal](#member-removal)), and a Better Auth model named
+like a Rolebook table (`MODEL_NAME_COLLISION`). On this Kysely setup `better-auth/minimal` given a database object fails in
 Better Auth itself ("Direct database connection requires Kysely") before any plugin initializes; with
 an adapter it is `ADAPTER_UNSUPPORTED`. A kit on a Drizzle or Prisma binding has its own init checks,
 [below](#set-up-on-postgresql-with-drizzle); `better-auth/minimal` is not refused there, since the
@@ -544,7 +553,11 @@ value) are `ADAPTER_UNSUPPORTED`: with joins on, Better Auth's Drizzle adapter r
 user through `db.query`, keyed by the schema given to `drizzle()`, while it writes and deletes
 sessions through the binding's `schema`. If the two map `session` to different tables, a session
 revoked in one could still be read from the other. Leave `joins` unset; Better Auth then joins in
-separate queries through the binding's schema.
+separate queries through the binding's schema. As on every kit, a missing organization plugin is
+`ORGANIZATION_PLUGIN_REQUIRED`, more than one organization plugin or plugins with which Better Auth
+would not run the organization plugin's own member-removal handlers are `BETTER_AUTH_INCOMPATIBLE`
+while member-removal cleanup is on (see [Member removal](#member-removal)), and a Better Auth model
+named like a Rolebook table is `MODEL_NAME_COLLISION`.
 
 ### Transactions
 
@@ -972,6 +985,138 @@ member row deleted any other way (SQL, organization deletion, an import) runs no
 [`removeMemberAccess`](#removememberaccess) yourself. Pass `rolebook(kit, { memberRemoval: "retain" })`
 to keep the rows instead.
 
+The cleanup identifies the removed member from the removal's response: the `member` that
+`/organization/remove-member` answers with, or the member `/organization/leave` answers with.
+Better Auth runs after-hooks in order, the application's global `hooks.after` first and then each
+plugin's in plugin order, and each one sees the response the earlier ones left. An `APIError` thrown
+by an after-hook's handler becomes the response the later hooks see, and they still run; any other
+exception stops the chain, so the cleanup does not run at all. The cleanup therefore works from the
+response visible to Rolebook, which cannot establish whether the removal committed:
+
+- An `APIError` response is treated as a refused removal and not reported (for example `401`
+  without a session). The cleanup recognizes it before reading any other field of the response.
+  That `APIError` may be a later replacement too: an earlier after-hook that throws one after a
+  committed removal leaves the cleanup quiet, and a hook after it can supersede it again.
+- Any other response that names no removed member is reported to `onInternalError` as an `Error`
+  with the message `Member-removal cleanup skipped because the response did not identify a removed
+  member.`, and nothing is revoked. This fires when an earlier after-hook replaced a committed
+  removal's answer, and also when it replaced a **refused** removal's `APIError` with plain JSON, in
+  which case nothing was removed.
+- A response that still looks like a member (`member.organizationId` and `member.userId`, or those
+  fields at the top level) is not reported: the cleanup runs for the organization and user the
+  response names, whether or not that is the member Better Auth removed. Revocation is
+  attempted once per direct resource membership the user holds there, and each attempt is refused
+  for an active member, so a member still in the organization keeps every membership and each
+  refused attempt counts under `MEMBER_ACTIVE` in the summary reported to `onInternalError`. A
+  member with no direct resource memberships there has nothing to attempt: on a kit without
+  delegated operations nothing is reported. On a kit with
+  [delegated operations](#delegated-operations) the delegation cleanup checks the membership once,
+  whether the user holds no delegation grant or many, and an active member adds exactly one
+  `MEMBER_ACTIVE` for it. A user who is not a member of that
+  organization has their stored grants there revoked.
+- After-hooks are trusted application code. One that substitutes a member of a different
+  organization, or a different user, makes the cleanup act on the organization and user it names:
+  current membership protects that user, a user absent from that organization has their stored
+  grants there revoked, and the member actually removed keeps their grants until you call
+  [`removeMemberAccess`](#removememberaccess) for them.
+
+Reading the response never throws out of the hook: a field whose getter throws is reported to
+`onInternalError` like any other cleanup failure, and Better Auth's answer is left as it is. In
+setups with such hooks call [`removeMemberAccess`](#removememberaccess) yourself with the actual
+removed organization and user IDs once the removal has committed, ideally before the same user can
+be added again.
+
+What such a skip puts at risk is limited. The removed user has no access either way, because every
+operation rechecks membership. What is lost is the revocation of their stored grants (resource
+memberships and, on a kit with [delegated operations](#delegated-operations), delegation grants),
+which come back into force if the same user is added to the organization again, and the
+`member.revoked` audit events (and `grant.revoked` for delegation grants) that the revocation would
+have written.
+
+The cleanup is an after-hook matched by the endpoint's path and operation id, so it runs after those two paths only,
+for an HTTP request and for an `auth.api` call alike (Better Auth runs after-hooks for both). With the
+default `memberRemoval: "revoke"`, the plugin's `init` first requires exactly one organization
+plugin: none is refused with `ORGANIZATION_PLUGIN_REQUIRED`, and two or more, counting the same
+instance registered twice, with `BETTER_AUTH_INCOMPATIBLE`. Better Auth's endpoint merge keeps the
+last instance's handler under each key while its plugin lookup finds the first, so there is no
+single organization plugin to check. With `memberRemoval: "retain"` this is not checked. It then
+checks, for each of the two paths, that the
+handler Better Auth will run there is the configured organization plugin's own. It takes the
+organization plugin's endpoint whose `path` is exactly that path, and the key it sits under, from
+the plugin instance you passed to `betterAuth()`. It then merges the endpoints of the plugin list
+visible at initialization the way Better Auth does (in plugin order, a later plugin's endpoint
+replacing an earlier one with the same key, then Better Auth's own `ok` and `error` keys) and
+requires the very same function under that key. Otherwise it refuses startup with
+`RolebookConfigurationError` code `BETTER_AUTH_INCOMPATIBLE`, naming the path and the reason:
+
+- the organization plugin has no handler at that path, which is what a Better Auth release that
+  renamed either endpoint would produce;
+- the organization plugin's handler at that path does not accept `POST`: Better Auth's router would
+  not send a `POST` there, because its `method` names other methods only (such as a `GET` left at
+  `/organization/leave` by a release that moved the removal `POST` to another path), is `"*"` (the
+  router files it as a literal method name, not a wildcard) or is an empty list. Only `"POST"` in
+  any case, a list naming it, or a method the router files under its default entry and so serves
+  for every method (no `method` at all, an empty string `""`, or a list with a hole in it) counts. The cleanup would never run for the moved removal, so this Better Auth
+  version's organization plugin is not supported for `memberRemoval: "revoke"`. An organization
+  plugin that serves both a `GET` and the removal `POST` at the path is accepted: the `POST` is the
+  handler the cleanup follows;
+- a later plugin replaced it: another value under the organization plugin's key, whatever its path,
+  method or route, and even another `organization()` instance's handler carried by a plugin that is
+  not itself an organization plugin;
+- another endpoint declares the same path and could serve `POST` or has the same operation id: a
+  different surviving function under another key, such as an unrelated `POST` answering
+  `{ ok: true }` at `/organization/remove-member`, which competes with the genuine handler for the
+  route (and with the genuine handler moved away removals would run without it). An endpoint whose
+  `method` names `POST` in any case, `*`, or nothing the router can read (no method, an empty
+  method, an empty list or a list with a hole) counts as one that could serve `POST`. This reading
+  is deliberately wider than the router's: the router never sends a `POST` to a `"*"` or an
+  empty-list endpoint, but a competitor declared that way is refused all the same. So does any endpoint whose operation id is one of the
+  genuine handler's (see below). "The same path" is compared the way Better Auth's router matches
+  paths, not as text: its router files a path without its trailing slashes and with a leading
+  slash added, so `/organization/leave/` and `organization/leave` are the same route as
+  `/organization/leave`, and it serves the first endpoint registered there. With
+  `advanced.skipTrailingSlashes: true` a plugin registered before `organization()` that serves
+  `POST /organization/leave/` therefore answers `POST /organization/leave` instead of the genuine
+  handler; without it, it answers the request with the trailing slash. Either way it is refused,
+  whatever `skipTrailingSlashes` says. A path with a dynamic part counts as the same path when the
+  router could match it to a removal path, compared segment by segment as the router (rou3) does: a
+  static segment must be equal, a param such as `:action` takes exactly one segment, `*` takes one
+  segment (or none when it ends the path), `**` takes the rest of the path (also none, unless it is
+  named, `**:rest`), and groups and modifiers (`{...}`, `:x?`, `:x+`, `:x*`) are expanded as the
+  router expands them; then both must end together. So `/organization/:action`, `/organization/*`,
+  `/organization/leave/*`, `/organization/**`, `/**` and `/:a/:b` count as the same path, while
+  `/organization/:orgId/invitations`, `/organization/leave/:x`,
+  `/organization/:orgId/members/:memberId` and `/:a/:b/:c` do not, and are accepted. A segment
+  holding a regular expression or a partial wildcard (`lea*`, `(leave|join)`) is taken to match any
+  single segment, the segments around it still being compared. Matching is case-sensitive, so
+  `/Organization/leave` is another path.
+
+The cleanup hook acts only on the genuine handler's own calls. Better Auth (1.7.14 to
+1.8.0-beta.13) dispatches every endpoint, over HTTP and through `auth.api` alike, with an
+`operationId` it sets itself: the endpoint's `options.operationId`, else its OpenAPI
+`operationId`, else its key in the merged endpoint map (`removeMember` and `leaveOrganization` for
+the organization plugin). `init` records the genuine handler's operation id (one per key it survives
+under), and the hook runs only for a call at the path that carries it (Better Auth gives the hook
+the endpoint's declared path, read the way its router files it, so the genuine handler reached as
+`/organization/leave/` with `skipTrailingSlashes` runs the cleanup). An endpoint at the same path
+that serves only other methods under its own operation id, such as a `GET /organization/leave` of
+your own, is therefore accepted at startup, and its calls start no cleanup and report nothing.
+One `rolebook(kit)` plugin object registered in two `betterAuth()` instances whose genuine handlers
+have different operation ids is refused in the second (`BETTER_AUTH_INCOMPATIBLE`); call
+`rolebook(kit)` once per instance.
+
+The organization plugin's key is read from the instance, so a release that renames the key but keeps
+the path is accepted. The check reads neither `SERVER_ONLY` nor `disabledPaths`: Better Auth runs
+the hook after `auth.api` calls as after HTTP requests, with the same operation id. A genuine handler marked `SERVER_ONLY`, or a removal path listed in
+`disabledPaths`, answers 404 over HTTP, so members can be removed there only through `auth.api` (for
+example `auth.api.removeMember()` or `auth.api.leaveOrganization()`), and the cleanup and its audit
+run after those calls; startup is not refused. A plugin that rewrites Better Auth's routing options
+during its own initialization is unsupported: the check cannot see it (Better Auth routes the
+options it was created with, which are not visible at initialization). Nor does the check cover a
+member removed by another endpoint or outside Better Auth, which runs no hook.
+Without the check, the hook would never run and removed members would keep their resource
+memberships and delegation grants. With `memberRemoval: "retain"` there is no hook and no check.
+
 On a kit with [delegated operations](#delegated-operations), the cleanup first revokes every live
 delegation grant in the organization whose represented subject, issuer or delegate is the removed
 user, whatever audience the grant names. It runs in one transaction that holds `SHARE` on Better Auth's `member` table, so a re-add waits
@@ -1374,7 +1519,7 @@ class RolebookConfigurationError extends SharingConfigurationError<RolebookConfi
 ### `RolebookConfigurationCode`
 
 ```ts api="@rolebook/better-auth"
-type RolebookConfigurationCode = "FOREIGN_KIT" | "DATABASE_MISMATCH" | "ADAPTER_UNSUPPORTED" | "STATELESS_SESSIONS_UNSUPPORTED" | "ORGANIZATION_PLUGIN_REQUIRED" | "MODEL_NAME_COLLISION" | "TEAMS_REQUIRE_POSTGRES" | "SQLITE_FILE_IDENTITY" | "SQLITE_CONNECTION_POLICY" | "INVALID_OPTIONS" | "IDENTITY_SCHEMA_MISMATCH" | "MIGRATIONS_PENDING" | "KIT_CLOSED";
+type RolebookConfigurationCode = "FOREIGN_KIT" | "DATABASE_MISMATCH" | "ADAPTER_UNSUPPORTED" | "STATELESS_SESSIONS_UNSUPPORTED" | "ORGANIZATION_PLUGIN_REQUIRED" | "MODEL_NAME_COLLISION" | "BETTER_AUTH_INCOMPATIBLE" | "TEAMS_REQUIRE_POSTGRES" | "SQLITE_FILE_IDENTITY" | "SQLITE_CONNECTION_POLICY" | "INVALID_OPTIONS" | "IDENTITY_SCHEMA_MISMATCH" | "MIGRATIONS_PENDING" | "KIT_CLOSED";
 ```
 
 `IDENTITY_SCHEMA_MISMATCH` is the Drizzle and Prisma arms': the Drizzle schema or the Prisma client's
@@ -1733,6 +1878,7 @@ function rolebook<TKit extends AnyBetterAuthSharingKit>(kit: TKit, options?: Rol
     after: {
       matcher: (context: {
         readonly path?: string;
+        readonly operationId?: unknown;
       }) => boolean;
       handler: import("better-auth").Middleware<import("better-auth").MiddlewareOptions, (inputContext: import("better-auth").MiddlewareInputContext<import("better-auth").MiddlewareOptions>) => Promise<void>>;
     }[];
