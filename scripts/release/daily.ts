@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { audit, baseline } from "./audit";
 import { read, write } from "./policy";
 
-const dir = dirname(baseline);
+const dir = dirname(baseline());
 const state = join(dir, "audit-status.json");
 mkdirSync(dir, { recursive: true, mode: 0o700 });
 const previous = existsSync(state) ? read<{ error: string }>(state).error : "";

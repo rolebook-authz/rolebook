@@ -1,14 +1,12 @@
-import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import {
 	sha256Hex,
 	verifyReleaseArtifacts,
 	type ReleasePlan,
 	type VerifiedArtifact,
 } from "../../.github/scripts/npm-publish";
-import { api, command, gh, scan } from "./io";
+import { system, api, command, gh, scan } from "./io";
 import { checkRegistry, checkRun, core, read, requireSha, type Run } from "./policy";
 
 export function versions(plan: ReleasePlan) {
@@ -21,7 +19,10 @@ export function digest(plan: ReleasePlan) {
 	return sha256Hex(Buffer.from(versions(plan)));
 }
 export async function fetchJson(url: string) {
-	const response = await fetch(url, { signal: AbortSignal.timeout(20000), redirect: "error" });
+	const response = await system.fetch(url, {
+		signal: AbortSignal.timeout(20000),
+		redirect: "error",
+	});
 	if (!response.ok) throw new Error(`${url} HTTP ${response.status}`);
 	return response.json();
 }
@@ -104,7 +105,7 @@ export function cacheArtifact(state: string, runPath: string) {
 		const part = `${zip}.part`;
 		writeFileSync(
 			part,
-			execFileSync("gh", ["api", `repos/${core}/actions/artifacts/${item.id}/zip`], {
+			system.execFileSync("gh", ["api", `repos/${core}/actions/artifacts/${item.id}/zip`], {
 				maxBuffer: 128 * 1024 * 1024,
 			}),
 		);
@@ -174,9 +175,9 @@ export async function approvedRun(
 	if (!/^[1-9]\d+$/.test(id)) throw new Error("Expected a workflow run ID");
 	const runPath = `repos/${core}/actions/runs/${id}`;
 	const dir = join(tmp, "artifacts");
-	const deadline = Date.now() + 90 * 60 * 1000;
+	const deadline = system.now() + 90 * 60 * 1000;
 	console.log("Checking the GitHub release archive. Wait for verification before approving.");
-	for (;;) {
+	while (system.now() < deadline) {
 		const run = api<Run>(runPath);
 		checkRun(run, sha, true);
 		if (!existsSync(dir) && cacheArtifact(state, runPath)) {
@@ -211,8 +212,7 @@ export async function approvedRun(
 			await verifyRegistry(dir, sha, id);
 			return { dir, date: run.created_at.slice(0, 10) };
 		}
-		if (Date.now() > deadline)
-			throw new Error("Approval or publication still pending. Resume this run later.");
-		await delay(15000);
+		await system.delay(15000);
 	}
+	throw new Error("Approval or publication still pending. Resume this run later.");
 }

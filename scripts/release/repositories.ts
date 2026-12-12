@@ -1,6 +1,5 @@
 import { join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
-import { api, gh, git, head, remote, scan } from "./io";
+import { system, api, gh, git, head, remote, scan } from "./io";
 import { core, inventoryPath, requireSha, website } from "./policy";
 
 export function clone(tmp: string, repo: string, sha: string) {
@@ -203,8 +202,8 @@ export async function propose(
 		);
 	} else url = prior.url;
 	console.log(url);
-	const deadline = Date.now() + 60 * 60 * 1000;
-	while (Date.now() < deadline) {
+	const deadline = system.now() + 60 * 60 * 1000;
+	while (system.now() < deadline) {
 		const pr: Pull = JSON.parse(gh("pr", "view", url, "--json", fields));
 		if (
 			pr.headRefOid !== commit ||
@@ -247,7 +246,7 @@ export async function propose(
 			gh("pr", "merge", url, "--merge", "--match-head-commit", commit);
 			continue;
 		}
-		await delay(20000);
+		await system.delay(20000);
 	}
 	throw new Error(`Review or checks still pending. Resume after resolving ${url}`);
 }

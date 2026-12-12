@@ -7,13 +7,12 @@ import {
 	rmSync,
 	writeFileSync,
 } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import { publishRelease, type ReleasePlan } from "../../.github/scripts/npm-publish";
 import { loadReleasePlan, prepareRelease } from "../../.github/scripts/release-plan";
 import { audit, baseline, checkOutput, docsDigest } from "./audit";
-import { api, gh, git, head, run, scan } from "./io";
+import { system, api, gh, git, head, run, scan } from "./io";
 import {
 	core,
 	checkRun,
@@ -43,9 +42,9 @@ type Snapshot = {
 type Inventory = {
 	packages: { directory: string; name: string; latestPublished: string | null }[];
 };
-const storage = join(homedir(), ".local/state/rolebook-releases");
+export const planner = { loadReleasePlan, prepareRelease, publishRelease };
 async function status(dir: string) {
-	const loaded = await loadReleasePlan(dir);
+	const loaded = await planner.loadReleasePlan(dir);
 	rmSync(loaded.staging, { recursive: true, force: true });
 	return loaded.document;
 }
@@ -191,8 +190,9 @@ async function promoteSite(
 			}. Verified both navigation configurations, links, Markdown and LLM output.`,
 		);
 	deploy = onMain(dir, website, deploy);
-	const deadline = Date.now() + 10 * 60 * 1000;
-	for (;;) {
+	const deadline = system.now() + 10 * 60 * 1000;
+	let lastError: unknown;
+	while (system.now() < deadline) {
 		const result = api<{ statuses: { context: string; state: string }[] }>(
 			`repos/${website}/commits/${deploy}/status`,
 		);
@@ -205,16 +205,16 @@ async function promoteSite(
 				onMain(source, core, record);
 				onMain(join(tmp, "rolebook-skills"), skills, bundle);
 				unchanged(website, deploy);
-				write(baseline, { record, deploy, bundle, fingerprint });
+				write(baseline(), { record, deploy, bundle, fingerprint });
 				return;
 			} catch (error) {
-				if (Date.now() >= deadline) throw error;
+				lastError = error;
 				console.warn(String(error));
 			}
 		}
-		if (Date.now() >= deadline) throw new Error("Production deployment still pending");
-		await delay(20000);
+		await system.delay(20000);
 	}
+	throw lastError ?? new Error("Production deployment still pending");
 }
 
 async function start(
@@ -309,10 +309,10 @@ async function start(
 	run(dir, ["bun", "run", "verify:skills"]);
 	if (kind === "publish") {
 		const out = join(tmp, "preview");
-		const prepared = await prepareRelease(dir, out);
+		const prepared = await planner.prepareRelease(dir, out);
 		if (digest(prepared) !== snapshot.digest) throw new Error("Plan changed");
 		scan(dir, readFileSync(join(out, "release.patch"), "utf8"), "surface");
-		await publishRelease({ releaseDir: out, expectedSha: sha, dryRun: true });
+		await planner.publishRelease({ releaseDir: out, expectedSha: sha, dryRun: true });
 		testInstall(tmp, out, sha);
 		applyRecord(dir, out, new Date().toISOString().slice(0, 10));
 		git(dir, "restore", "--source=HEAD", "--staged", "--worktree", "--", ".");
@@ -346,12 +346,13 @@ async function start(
 }
 
 export async function main(args: string[]) {
+	const storage = join(system.home(), ".local/state/rolebook-releases");
 	const [cmd, raw, option, ...extra] = args;
 	if (cmd === "plan" && args.length === 1) {
 		const daily = join(storage, "audit-status.json");
 		if (existsSync(daily) && read<{ error: string }>(daily).error)
 			console.warn("The latest daily audit failed. Inspect audit-status.json.");
-		if (!existsSync(daily) || Date.now() - read<{ at: number }>(daily).at > 36 * 3600000)
+		if (!existsSync(daily) || system.now() - read<{ at: number }>(daily).at > 36 * 3600000)
 			console.warn("No recent daily audit. Check the scheduled job.");
 		const plan = await status(root);
 		console.log(

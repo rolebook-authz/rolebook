@@ -1,16 +1,18 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
-import { scan } from "./io";
+import { system, scan } from "./io";
 import { core, inventoryPath, read, skills } from "./policy";
 
 const origin = "https://rolebook.dev";
 const raw = "https://raw.githubusercontent.com/";
-export const baseline = join(homedir(), ".local/state/rolebook-releases/verified.json");
+export const baseline = () => join(system.home(), ".local/state/rolebook-releases/verified.json");
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
 async function get(url: string) {
-	const response = await fetch(url, { signal: AbortSignal.timeout(20000), redirect: "error" });
+	const response = await system.fetch(url, {
+		signal: AbortSignal.timeout(20000),
+		redirect: "error",
+	});
 	if (!response.ok) throw new Error(`${url} returned ${response.status}`);
 	return response.text();
 }
@@ -115,8 +117,8 @@ export async function audit(folder?: string) {
 	const fingerprint = hash(JSON.stringify(Object.entries(digests).sort()));
 	if (
 		!folder &&
-		existsSync(baseline) &&
-		read<{ fingerprint: string }>(baseline).fingerprint !== fingerprint
+		existsSync(baseline()) &&
+		read<{ fingerprint: string }>(baseline()).fingerprint !== fingerprint
 	)
 		throw new Error("Live documentation differs from the verified promotion");
 	console.log(

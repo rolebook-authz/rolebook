@@ -1,19 +1,25 @@
 import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { requireSha } from "./policy";
+
+// Keep process, network and clock access together so rehearsals can run entirely offline.
+export const system = { execFileSync, fetch, delay, now: Date.now, home: homedir };
 
 export function command(dir: string, args: string[], input?: string) {
 	const [tool, ...rest] = args;
 	if (!tool) throw new Error("Missing command");
-	return execFileSync(tool, rest, {
-		cwd: dir,
-		input: input ?? "",
-		encoding: "utf8",
-		maxBuffer: 64 * 1024 * 1024,
-		stdio: ["pipe", "pipe", "inherit"],
-		env: { ...process.env, GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0" },
-	}).trimEnd();
+	return system
+		.execFileSync(tool, rest, {
+			cwd: dir,
+			input: input ?? "",
+			encoding: "utf8",
+			maxBuffer: 64 * 1024 * 1024,
+			stdio: ["pipe", "pipe", "inherit"],
+			env: { ...process.env, GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0" },
+		})
+		.trimEnd();
 }
 export const git = (dir: string, ...args: string[]) => command(dir, ["git", ...args]);
 export const gh = (...args: string[]) => command(process.cwd(), ["gh", ...args]);
@@ -42,5 +48,5 @@ export function run(dir: string, args: string[], env: NodeJS.ProcessEnv = {}) {
 		if (!(key in env)) delete config[key];
 	const [tool, ...rest] = args;
 	if (!tool) throw new Error("Missing command");
-	execFileSync(tool, rest, { cwd: dir, stdio: "inherit", env: config });
+	system.execFileSync(tool, rest, { cwd: dir, stdio: "inherit", env: config });
 }
