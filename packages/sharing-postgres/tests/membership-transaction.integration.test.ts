@@ -22,6 +22,7 @@ import {
 	type SerializablePostgresTransaction,
 } from "../src/index.js";
 import { createPostgresJsExecutor } from "../src/postgres-js.js";
+import { replayActorDigest } from "../src/statements.js";
 import {
 	setup,
 	user,
@@ -205,6 +206,23 @@ suite.each(["pg", "postgres.js"] as const)("membership transactions (%s)", (driv
 			await lab.close();
 		}
 	});
+	test("a missing actor migration rolls back the grant and application SQL together", async () => {
+		const { lab, writer, executor, count } = await fixture();
+		try {
+			const prefix = lab.descriptors.workspace.sharingTablePrefix;
+			await executor.query(`ALTER TABLE "${prefix}_rolebook_idempotency" DROP COLUMN actor_digest`);
+			await expect(writer.execute(intent("unmigrated"), effect)).rejects.toThrow("actor_digest");
+			expect(await count()).toBe(0);
+			expect(
+				(
+					await executor.query(`SELECT 1 FROM "${prefix}_rolebook_member"
+				WHERE tenant_id = 't1' AND resource_id = 'w1' AND subject_type = 'user' AND subject_id = 'bob'`)
+				).rowCount,
+			).toBe(0);
+		} finally {
+			await lab.close();
+		}
+	});
 	test("grant, change and revoke share a receipt with SQL on a checked connection", async () => {
 		const { lab, writer, adapter, projection, sharing, executor, count } = await fixture();
 		try {
@@ -312,6 +330,18 @@ suite.each(["pg", "postgres.js"] as const)("membership transactions (%s)", (driv
 				{ user_id: "bob" },
 			]);
 			expect(await events()).toEqual([]);
+			const records = async () =>
+				(
+					await executor.query(
+						`SELECT idempotency_key, actor_digest FROM "${lab.descriptors.workspace.sharingTablePrefix}_rolebook_idempotency"
+				 WHERE tenant_id = 't1' AND resource_id = 'w1' AND idempotency_key IN ('grant', 'leave') ORDER BY idempotency_key`,
+					)
+				).rows;
+			const grantRecord = {
+				idempotency_key: "grant",
+				actor_digest: replayActorDigest("t1", owner),
+			};
+			expect(await records()).toEqual([grantRecord]);
 			await executor.query("INSERT INTO admins VALUES ('t1', 'w1', 'alice')");
 			const applied = await writer.execute(request, removeAdmin);
 			if (!applied.ok) throw new Error(applied.code);
@@ -330,6 +360,10 @@ suite.each(["pg", "postgres.js"] as const)("membership transactions (%s)", (driv
 				...applied,
 				code: "ALREADY_APPLIED",
 			});
+			expect(await records()).toEqual([
+				grantRecord,
+				{ idempotency_key: "leave", actor_digest: replayActorDigest("t1", member) },
+			]);
 			expect(
 				await writer.execute(
 					{ ...request, context: { tenantId: "t1", actor: owner } },

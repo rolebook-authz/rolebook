@@ -92,6 +92,12 @@ its idempotency batch committed; the next call simply continues.
   transfer retried after a transfer back moves ownership again. Keep the retention longer than every
   client's retry window, offline outboxes included. After pruning, one idempotency key can name two commits
   in the audit rows.
+  On PostgreSQL, new mutation records also store a digest of the tenant, actor type and actor ID.
+  The digest identifies who ran the command, even when the command produced no audit event.
+  A grant records the grantor, and a leave records the departing member. Treat the digest as
+  personal data because someone who knows the inputs can recompute it. Pruning removes it with
+  the retry record. A missing digest means the actor is unknown. Never infer the actor from an
+  audit event with the same key.
 - **Invitations.** On `createSharing()`, a retried acceptance replays as `ALREADY_APPLIED` only while both
   its invitation and its idempotency record are kept, and answers `INVITATION_UNAVAILABLE` once either is
   pruned. An expired invitation answers `INVITATION_EXPIRED` while its row is kept and

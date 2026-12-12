@@ -11,7 +11,7 @@ import {
 	type SqlRow,
 	type SqlValue,
 } from "../src/index.js";
-import { createAdapterContext, recordIdempotency } from "../src/statements.js";
+import { createAdapterContext, recordIdempotency, replayActorDigest } from "../src/statements.js";
 
 /* The idempotency created_at upgrade and the adapter-specific edges of pruneSettledRecords. */
 
@@ -126,6 +126,87 @@ async function keys(database: PGlite) {
 	return rows.map((row) => row.key);
 }
 
+describe("mutation replay attribution", () => {
+	test("an upgrade preserves replay without guessing the actor, including during a rolling deploy", async () => {
+		const { adapter, database, migrate } = await fresh();
+		await database.exec("ALTER TABLE project_rolebook_idempotency DROP COLUMN actor_digest");
+		await idempotencyRow(database, "workspace", "legacy", 0);
+		await migrate();
+		await idempotencyRow(database, "workspace", "old-writer", 0);
+		await migrate();
+		expect(
+			(await database.query("SELECT actor_digest FROM project_rolebook_idempotency")).rows,
+		).toEqual([{ actor_digest: null }, { actor_digest: null }]);
+		const request = {
+			tenantId: "workspace",
+			resourceId: "project-a",
+			idempotencyKey: "legacy",
+			idempotencyFingerprint: "fingerprint",
+		};
+		expect(await adapter.readMutationIdempotency(request)).toEqual({
+			status: "already_applied",
+			sharingRevision: "1",
+		});
+		expect(
+			await adapter.readMutationIdempotency({ ...request, idempotencyFingerprint: "other" }),
+		).toEqual({ status: "conflict" });
+	});
+
+	test("refuses drift that could assign an actor to a legacy write", async () => {
+		const { database, migrate } = await fresh();
+		for (const definition of [
+			"text DEFAULT 'invented'",
+			"text NOT NULL",
+			"bytea",
+			"text GENERATED ALWAYS AS (idempotency_key) STORED",
+		]) {
+			await database.exec(
+				`ALTER TABLE project_rolebook_idempotency DROP COLUMN actor_digest, ADD COLUMN actor_digest ${definition}`,
+			);
+			await expect(migrate()).rejects.toThrow("actor_digest");
+		}
+	});
+
+	test("binds the actor type and exact ID to the stored tenant even for a UUID alias and a custom clock", async () => {
+		const { database, migrate } = await fresh("uuid");
+		const tenant = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+		await database.query("INSERT INTO app.project VALUES ($1, 'project-a', '1')", [tenant]);
+		const now = new Date("2026-01-03T00:00:00.000Z");
+		const context = createAdapterContext({
+			executor: executor(database),
+			resource: descriptor("uuid"),
+			lockEligibleSubjects: async () => true,
+			clock: { now: () => now },
+		});
+		const actor = { type: "user", id: "Alice" };
+		await recordIdempotency(
+			context,
+			executor(database),
+			{
+				actor,
+				tenantId: tenant.toUpperCase(),
+				resourceId: "project-a",
+				idempotencyKey: "alias",
+				idempotencyFingerprint: "fingerprint",
+				policyVersion: "v1",
+			} satisfies Partial<ApplyMutationRequest> as ApplyMutationRequest,
+			"2",
+		);
+		const digest = replayActorDigest(tenant, actor);
+		expect(digest).not.toBe(replayActorDigest(tenant, { ...actor, type: "service" }));
+		expect(digest).not.toBe(replayActorDigest(tenant, { ...actor, id: "alice" }));
+		expect(digest).not.toBe(replayActorDigest("other", actor));
+		await migrate();
+		expect(
+			(
+				await database.query(
+					"SELECT actor_digest, policy_version, created_at FROM project_rolebook_idempotency",
+				)
+			).rows,
+		).toEqual([{ actor_digest: digest, policy_version: "v1", created_at: now }]);
+	});
+});
+
 describe("idempotency created_at migration", () => {
 	test("a fresh install records when each idempotency row was written, behind an index", async () => {
 		const { database } = await fresh();
@@ -237,7 +318,7 @@ CREATE INDEX project_rolebook_idempotency_created_idx ON project_rolebook_idempo
 		);
 	});
 
-	test("without a configured clock, an idempotency insert works before the migration has run", async () => {
+	test("without a configured clock, an idempotency insert can omit created_at", async () => {
 		const { database } = await fresh();
 		await database.exec(`DROP INDEX project_rolebook_idempotency_created_idx;
 ALTER TABLE project_rolebook_idempotency DROP COLUMN created_at;
@@ -254,6 +335,7 @@ INSERT INTO app.project VALUES ('workspace', 'project-a', '1');`);
 			{
 				tenantId: "workspace",
 				resourceId: "project-a",
+				actor: { type: "user", id: "alice" },
 				idempotencyKey: "before-migration",
 				idempotencyFingerprint: "fingerprint",
 			} satisfies Partial<ApplyMutationRequest> as ApplyMutationRequest,

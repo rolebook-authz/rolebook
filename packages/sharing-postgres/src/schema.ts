@@ -540,6 +540,15 @@ function upgradeColumns(strict: boolean, columns: readonly SharingColumn[]): Sha
 	return strict ? [...columns] : [];
 }
 
+// Older writers omit this column. A default or generated value could falsely attribute their rows.
+function validateReplayActorSql(table: string): string {
+	return `${existingTextColumnSql(table, "actor_digest", "nullable")}
+${whenSql(
+	hasColumnSql(quoteIdentifier(table), "actor_digest", " AND (atthasdef OR attgenerated <> '')"),
+	"RAISE EXCEPTION 'rolebook idempotency actor_digest must have no default or generation expression';",
+)}`;
+}
+
 function existingSharingSchemaSql(
 	tables: SharingTableNames,
 	tenantSqlType: PostgresResourceSqlType,
@@ -676,6 +685,7 @@ function existingSharingSchemaSql(
 				["resulting_sharing_revision", "bigint", true],
 				...upgradeColumns(strict, [
 					["policy_version", "text", false],
+					["actor_digest", "text", false],
 					["created_at", "timestamp with time zone", true],
 				]),
 			],
@@ -689,6 +699,7 @@ function existingSharingSchemaSql(
 			undefined,
 			allowMissingIndexes,
 		),
+		validateReplayActorSql(tables.idempotency),
 		...(strict ? [idempotencyCreatedAtDefaultSql(tables.idempotency)] : []),
 		existingTableShapeSql(
 			tables.lifecycle,
@@ -1600,6 +1611,11 @@ ${existingTableShapeSql(
 	[["policy_version", "text", false]],
 	["tenant_id", "resource_id", "idempotency_key"],
 )}`,
+		},
+		{
+			name: `${tables.owner}:idempotency-actor`,
+			sql: `${addMissingColumnSql(quoteIdentifier(tables.idempotency), "actor_digest", "text")}
+${validateReplayActorSql(tables.idempotency)}`,
 		},
 		{
 			// When each idempotency record was written, so pruneSettledRecords can expire it. Existing
