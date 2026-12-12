@@ -84,6 +84,8 @@ describe("V6: browser entries import no server module", () => {
 			"./core",
 			"./postgres",
 			"./sqlite",
+			"./drizzle",
+			"./prisma",
 			"./client",
 			"./react",
 		]);
@@ -96,13 +98,78 @@ describe("V6: browser entries import no server module", () => {
 			const imported = specifiers(readFileSync(join(root, "dist", `${entry}.js`), "utf8"));
 			expect(imported).toContain("./factory.js");
 		}
-		// No browser module names either dialect entry.
+		// No browser module names a dialect entry.
 		for (const file of [
 			...sources(join(root, "dist", "client")),
 			...sources(join(root, "dist", "react")),
 		])
 			for (const specifier of specifiers(readFileSync(file, "utf8")))
-				expect(/(^|\/)(postgres|sqlite)(\.js)?$/.test(specifier)).toBe(false);
+				expect(/(^|\/)(postgres|sqlite|drizzle|prisma)(\.js)?$/.test(specifier)).toBe(false);
+	});
+
+	test("the Drizzle entry is server-only, and drizzle-orm is imported by it alone", () => {
+		const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as {
+			exports: Record<string, Record<string, string>>;
+		};
+		expect(manifest.exports["./drizzle"]).toEqual({
+			types: "./dist/drizzle.d.ts",
+			import: "./dist/drizzle.js",
+		});
+		const imported = specifiers(readFileSync(join(root, "dist", "drizzle.js"), "utf8"));
+		expect(imported).toContain("better-auth/adapters/drizzle");
+		expect(imported).toContain("./drizzle-binding.js");
+		// drizzle-orm is an optional peer: no module but the Drizzle entry may name it.
+		for (const file of sources(join(root, "dist"))) {
+			if (relative(join(root, "dist"), file) === "drizzle.js") continue;
+			for (const specifier of specifiers(readFileSync(file, "utf8")))
+				expect({
+					file: relative(root, file),
+					drizzle: /^drizzle-orm(\/|$)/.test(specifier),
+				}).toEqual({ file: relative(root, file), drizzle: false });
+		}
+	});
+
+	test("the Prisma entry is server-only, and no module imports a Prisma package", () => {
+		const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as {
+			exports: Record<string, Record<string, string>>;
+			peerDependenciesMeta: Record<string, { optional?: boolean }>;
+		};
+		expect(manifest.exports["./prisma"]).toEqual({
+			types: "./dist/prisma.d.ts",
+			import: "./dist/prisma.js",
+		});
+		expect(manifest.peerDependenciesMeta["@prisma/client"]).toEqual({ optional: true });
+		expect(manifest.peerDependenciesMeta["@prisma/adapter-pg"]).toEqual({ optional: true });
+		const imported = specifiers(readFileSync(join(root, "dist", "prisma.js"), "utf8"));
+		expect(imported).toContain("better-auth/adapters/prisma");
+		expect(imported).toContain("./orm-binding.js");
+		// The binding reads the application's client; it never loads @prisma/client. Only the Prisma
+		// entry loads @prisma/adapter-pg, lazily (a dynamic import, and its CommonJS build through
+		// createRequire, when a kit is built), to check the client's driver adapter is its PrismaPg.
+		const source = readFileSync(join(root, "dist", "prisma.js"), "utf8");
+		expect(source).toContain('await import("@prisma/adapter-pg")');
+		expect(source).toContain('require("@prisma/adapter-pg")');
+		expect(source).not.toMatch(/\bfrom\s*["']@prisma\//);
+		for (const file of sources(join(root, "dist")))
+			for (const specifier of specifiers(readFileSync(file, "utf8")))
+				expect({
+					file: relative(root, file),
+					prisma:
+						specifier.startsWith("@prisma/") &&
+						!(
+							relative(join(root, "dist"), file) === "prisma.js" &&
+							specifier === "@prisma/adapter-pg"
+						),
+				}).toEqual({ file: relative(root, file), prisma: false });
+		// Only the Prisma entry names Better Auth's Prisma adapter.
+		for (const file of sources(join(root, "dist"))) {
+			if (relative(join(root, "dist"), file) === "prisma.js") continue;
+			for (const specifier of specifiers(readFileSync(file, "utf8")))
+				expect({
+					file: relative(root, file),
+					adapter: specifier === "better-auth/adapters/prisma",
+				}).toEqual({ file: relative(root, file), adapter: false });
+		}
 	});
 
 	test("the browser bundles build for the browser target without Node built-ins", async () => {

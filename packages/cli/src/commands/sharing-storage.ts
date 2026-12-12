@@ -51,21 +51,299 @@ async function loadStorage(dir: string, path: string | undefined): Promise<Stora
 	}
 }
 
+type MigrationStep = { readonly name: string; readonly sql: string };
+
+/** The resource steps after the policy-store steps, which the caller built (and checked) once. */
 function migrationSteps<D>(
-	config: { resources: readonly D[]; policyStoreTablePrefix?: string },
-	dialect: {
-		createResourceSharingMigrations(d: D): readonly { name: string; sql: string }[];
-		createPolicyStoreMigrations(o: {
-			tablePrefix: string;
-		}): readonly { name: string; sql: string }[];
-	},
+	config: { resources: readonly D[] },
+	dialect: { createResourceSharingMigrations(d: D): readonly MigrationStep[] },
+	policySteps: readonly MigrationStep[],
+): readonly MigrationStep[] {
+	return [...policySteps, ...config.resources.flatMap(dialect.createResourceSharingMigrations)];
+}
+
+/** The eight tables of the policy store's family, by their suffix after the table prefix. */
+const POLICY_STORE_TABLES = [
+	"policy_version",
+	"policy_active",
+	"policy_activation",
+	"tenant_role",
+	"tenant_role_revision",
+	"policy_audit",
+	"policy_header",
+	"policy_catalog",
+] as const;
+
+/** One SQL token: an identifier (its PostgreSQL value), a literal, a dollar-quoted body or a mark. */
+type SqlToken =
+	| { readonly kind: "identifier"; readonly value: string; readonly quoted: boolean }
+	| { readonly kind: "literal" }
+	| { readonly kind: "body"; readonly text: string }
+	| { readonly kind: "number" }
+	| { readonly kind: "punct"; readonly value: string };
+
+/** SQL `rolebook migrate plan` cannot read with certainty; the plan is refused, not guessed at. */
+class UncheckableSql extends Error {
+	constructor(what: string) {
+		super(what);
+		this.name = "UncheckableSql";
+	}
+}
+
+const IDENTIFIER_START = /[A-Za-z_\u0080-\uffff]/;
+const IDENTIFIER_PART = /[A-Za-z0-9_$\u0080-\uffff]/;
+const PUNCTUATION = new Set("()[],;:.+-*/<>=~!@#%^&|?");
+
+/**
+ * PostgreSQL's lexical structure, as far as the policy-store check needs it: whitespace, `--` and
+ * nested block comments (dropped), single-quoted literals (`''` inside; `E'...'` also with backslash
+ * escapes), dollar-quoted bodies (`$$...$$`, `$tag$...$tag$`), quoted identifiers (`""` inside,
+ * taken verbatim) and unquoted ones (ASCII letters folded to lower case, as PostgreSQL does), numbers,
+ * positional parameters and punctuation. Anything else, an unterminated comment, literal, identifier
+ * or body, and Unicode-escape (`U&`) forms throw `UncheckableSql`.
+ */
+function tokenizeSql(sql: string): SqlToken[] {
+	const tokens: SqlToken[] = [];
+	let index = 0;
+	const at = (offset = 0) => sql[index + offset] ?? "";
+	/** The end of a quoted run opened at `open` by `quote`, a doubled quote being part of it. */
+	const quotedEnd = (open: number, quote: string, backslashes: boolean): number => {
+		let cursor = open + 1;
+		for (;;) {
+			if (cursor >= sql.length) throw new UncheckableSql(`an unterminated ${quote} quote`);
+			const char = sql[cursor];
+			if (backslashes && char === "\\") cursor += 2;
+			else if (char === quote) {
+				if (sql[cursor + 1] === quote) cursor += 2;
+				else return cursor + 1;
+			} else cursor += 1;
+		}
+	};
+	while (index < sql.length) {
+		const char = at();
+		if (/[ \t\n\r\f\v]/.test(char)) {
+			index += 1;
+		} else if (char === "-" && at(1) === "-") {
+			// A line comment ends at a line feed or a carriage return, as in PostgreSQL's scanner.
+			let end = index + 2;
+			while (end < sql.length && sql[end] !== "\n" && sql[end] !== "\r") end += 1;
+			index = end;
+		} else if (char === "/" && at(1) === "*") {
+			let depth = 1;
+			index += 2;
+			while (depth > 0) {
+				if (index >= sql.length) throw new UncheckableSql("an unterminated block comment");
+				if (at() === "/" && at(1) === "*") {
+					depth += 1;
+					index += 2;
+				} else if (at() === "*" && at(1) === "/") {
+					depth -= 1;
+					index += 2;
+				} else index += 1;
+			}
+		} else if (char === "'") {
+			index = quotedEnd(index, "'", false);
+			tokens.push({ kind: "literal" });
+		} else if (char === '"') {
+			const end = quotedEnd(index, '"', false);
+			const value = sql.slice(index + 1, end - 1).replaceAll('""', '"');
+			if (value === "") throw new UncheckableSql("a zero-length quoted identifier");
+			tokens.push({ kind: "identifier", value, quoted: true });
+			index = end;
+		} else if (char === "$" && /[0-9]/.test(at(1))) {
+			// A positional parameter, $1.
+			index += 1;
+			while (/[0-9]/.test(at())) index += 1;
+			tokens.push({ kind: "punct", value: "$" });
+		} else if (char === "$") {
+			const tag = /^\$(?:[A-Za-z_\u0080-\uffff][A-Za-z0-9_\u0080-\uffff]*)?\$/.exec(
+				sql.slice(index),
+			);
+			if (tag === null) throw new UncheckableSql("a $ that opens no dollar-quoted body");
+			const close = sql.indexOf(tag[0], index + tag[0].length);
+			if (close === -1) throw new UncheckableSql(`an unterminated ${tag[0]} body`);
+			tokens.push({ kind: "body", text: sql.slice(index + tag[0].length, close) });
+			index = close + tag[0].length;
+		} else if (/[0-9]/.test(char) || (char === "." && /[0-9]/.test(at(1)))) {
+			index += 1;
+			while (/[0-9A-Za-z_.]/.test(at())) {
+				// `1.e3`, `0x1F`, `1_000`: one number; a dot followed by a letter ends it.
+				if (at() === "." && /[A-Za-z_]/.test(at(1)) && !/[eE]/.test(at(1))) break;
+				index += 1;
+			}
+			tokens.push({ kind: "number" });
+		} else if (IDENTIFIER_START.test(char)) {
+			let end = index + 1;
+			while (end < sql.length && IDENTIFIER_PART.test(sql[end] as string)) end += 1;
+			const word = sql.slice(index, end);
+			const next = sql[end];
+			if ((word === "U" || word === "u") && next === "&")
+				throw new UncheckableSql("a Unicode-escape (U&) string or identifier");
+			if (next === "'" && /^[EeBbXxNn]$/.test(word)) {
+				// E'...' (backslash escapes), B'...', X'...', N'...': one literal.
+				index = quotedEnd(end, "'", word === "E" || word === "e");
+				tokens.push({ kind: "literal" });
+				continue;
+			}
+			tokens.push({
+				kind: "identifier",
+				value: word.replace(/[A-Z]+/g, (c) => c.toLowerCase()),
+				quoted: false,
+			});
+			index = end;
+		} else if (PUNCTUATION.has(char)) {
+			tokens.push({ kind: "punct", value: char });
+			index += 1;
+		} else throw new UncheckableSql(`the character ${JSON.stringify(char)}`);
+	}
+	return tokens;
+}
+
+const isWord = (token: SqlToken | undefined, word: string) =>
+	token?.kind === "identifier" && !token.quoted && token.value === word;
+const isDot = (token: SqlToken | undefined) => token?.kind === "punct" && token.value === ".";
+const isName = (token: SqlToken | undefined, name: string) =>
+	token?.kind === "identifier" && token.value === name;
+
+/**
+ * Check one statement list's tokens, and recursively the dollar-quoted bodies in it (a `DO` block's
+ * or a function's code): every identifier that names a policy-store table must be qualified by
+ * exactly `schema` (`<schema>.<table>`, nothing before the schema), also where it qualifies a
+ * column (`<schema>.<table>.<column>`). In a column name (`COMMENT ON COLUMN`, `SECURITY LABEL ...
+ * ON COLUMN`, PL/pgSQL `%TYPE`) a two-part name is `<table>.<column>`, so one naming a policy-store
+ * table or spelt like `schema` is refused, as is a longer name naming either. Only `schema` itself, followed by a dot, is taken as a qualifier rather than a
+ * mention (so a schema named like a policy-store table qualifies its names). Returns the tables a `CREATE [UNLOGGED] TABLE [IF NOT EXISTS] <schema>.<table>` creates
+ * at the head of a top-level statement (first, or after a `;`); a CREATE inside a body, a literal or
+ * another statement (`EXPLAIN CREATE TABLE ... AS`) does not count.
+ */
+function checkPolicyTokens(
+	tokens: readonly SqlToken[],
+	schema: string,
+	tables: ReadonlySet<string>,
+	topLevel: boolean,
+): { readonly created: Set<string>; readonly unqualified: boolean } {
+	const created = new Set<string>();
+	let unqualified = false;
+	// Column names: `COMMENT ON COLUMN` and `SECURITY LABEL ... ON COLUMN` take `[schema.]table.column`,
+	// and a PL/pgSQL `name%TYPE` reads `[schema.]table.column` too. There a two-part name is
+	// `table.column`, an unqualified table, even when its first part is spelt like `schema`; so such a
+	// name is checked as a whole here, and its tokens are not read again below.
+	const columnName = new Set<number>();
+	const checkColumnName = (parts: readonly number[]) => {
+		for (const part of parts) columnName.add(part);
+		const names = parts.map((part) => (tokens[part] as { value: string }).value);
+		const involved = names.some((name) => tables.has(name) || name === schema);
+		if (names.length === 3) {
+			if (tables.has(names[1] as string) && names[0] !== schema) unqualified = true;
+		} else if (names.length !== 1 && involved) unqualified = true;
+	};
+	/** The token indices of the dotted name from `start` on (identifiers joined by dots). */
+	const nameFrom = (start: number): number[] => {
+		const parts: number[] = [];
+		let cursor = start;
+		while (tokens[cursor]?.kind === "identifier") {
+			parts.push(cursor);
+			if (!isDot(tokens[cursor + 1])) break;
+			cursor += 2;
+		}
+		return parts;
+	};
+	tokens.forEach((token, index) => {
+		if (isWord(token, "on") && isWord(tokens[index + 1], "column")) {
+			const parts = nameFrom(index + 2);
+			if (parts.length > 0) checkColumnName(parts);
+		}
+		if (
+			token.kind === "punct" &&
+			token.value === "%" &&
+			isWord(tokens[index + 1], "type") &&
+			tokens[index - 1]?.kind === "identifier"
+		) {
+			let start = index - 1;
+			while (isDot(tokens[start - 1]) && tokens[start - 2]?.kind === "identifier") start -= 2;
+			checkColumnName(nameFrom(start));
+		}
+	});
+	tokens.forEach((token, index) => {
+		if (columnName.has(index)) return;
+		if (token.kind === "body") {
+			const inner = checkPolicyTokens(tokenizeSql(token.text), schema, tables, false);
+			if (inner.unqualified) unqualified = true;
+			return;
+		}
+		if (token.kind !== "identifier" || !tables.has(token.value)) return;
+		const qualified =
+			isDot(tokens[index - 1]) && isName(tokens[index - 2], schema) && !isDot(tokens[index - 3]);
+		if (qualified) return;
+		// `schema` itself (should it be named like a policy-store table) qualifying a name.
+		if (token.value === schema && isDot(tokens[index + 1])) return;
+		unqualified = true;
+	});
+	if (topLevel)
+		for (let index = 0; index < tokens.length; index += 1) {
+			if (!isWord(tokens[index], "create")) continue;
+			// Only the head of a statement: `EXPLAIN CREATE TABLE ... AS SELECT` creates nothing.
+			const previous = tokens[index - 1];
+			if (index > 0 && !(previous?.kind === "punct" && previous.value === ";")) continue;
+			let cursor = index + 1;
+			if (isWord(tokens[cursor], "unlogged")) cursor += 1;
+			if (!isWord(tokens[cursor], "table")) continue;
+			cursor += 1;
+			if (
+				isWord(tokens[cursor], "if") &&
+				isWord(tokens[cursor + 1], "not") &&
+				isWord(tokens[cursor + 2], "exists")
+			)
+				cursor += 3;
+			const target = tokens[cursor + 2];
+			if (
+				isName(tokens[cursor], schema) &&
+				isDot(tokens[cursor + 1]) &&
+				target?.kind === "identifier" &&
+				!isDot(tokens[cursor + 3])
+			)
+				created.add(target.value);
+		}
+	return { created, unqualified };
+}
+
+/**
+ * PostgreSQL: refuse a policy-store plan the loaded `@rolebook/sharing-postgres` did not qualify by
+ * `expectedSchema`. Releases before 1.2.0 accept the `schema` option and silently ignore it, so their
+ * SQL names the policy store without a schema and, applied under another search_path, creates it
+ * where `doctor --db` and the runtime do not read it. The check reads the DDL itself (not a version
+ * number or a sibling export), token by token (tokenizeSql): each of the policy store's eight tables
+ * must be the target of a top-level `CREATE TABLE` qualified by exactly `expectedSchema`, and every
+ * identifier naming one of them, in the statements and in their dollar-quoted bodies, must be
+ * qualified by it. Comments and string literals are not read as SQL. SQL the tokenizer cannot read
+ * is refused. The caller prints exactly the steps checked here.
+ */
+function assertPolicyStepsInSchema(
+	steps: readonly MigrationStep[],
+	schema: string,
+	tablePrefix: string,
 ) {
-	return [
-		...(config.policyStoreTablePrefix === undefined
-			? []
-			: dialect.createPolicyStoreMigrations({ tablePrefix: config.policyStoreTablePrefix })),
-		...config.resources.flatMap(dialect.createResourceSharingMigrations),
-	];
+	const tables = new Set(POLICY_STORE_TABLES.map((suffix) => `${tablePrefix}_${suffix}`));
+	const created = new Set<string>();
+	let unqualified = false;
+	try {
+		for (const step of steps) {
+			const result = checkPolicyTokens(tokenizeSql(step.sql), schema, tables, true);
+			for (const table of result.created) created.add(table);
+			if (result.unqualified) unqualified = true;
+		}
+	} catch (error) {
+		if (!(error instanceof UncheckableSql)) throw error;
+		throw new CliError(
+			"PEER_UNSUPPORTED",
+			`The installed @rolebook/sharing-postgres emitted policy-store SQL that rolebook migrate plan cannot check (${error.message}). No plan was printed.`,
+		);
+	}
+	if (steps.length > 0 && !unqualified && [...tables].every((table) => created.has(table))) return;
+	throw new CliError(
+		"PEER_UNSUPPORTED",
+		"The installed @rolebook/sharing-postgres does not qualify the policy store by expectedSchema. Install @rolebook/sharing-postgres 1.2.0 or later; no plan was printed.",
+	);
 }
 const storageName = (value: unknown) =>
 	typeof value === "string" && /^[A-Za-z_][A-Za-z_0-9]*$/.test(value);
@@ -158,10 +436,30 @@ export async function runMigrate(argv: readonly string[], io: CliIo) {
 	const args = parseArgs(argv, { config: "string" });
 	if (args.positionals.join(" ") !== "plan") throw usage(MIGRATE_HELP);
 	const config = await loadStorage(io.cwd, stringFlag(args, "config"));
-	const steps =
-		config.dialect === "sqlite"
-			? migrationSteps(config, await import("@rolebook/sharing-sqlite"))
-			: migrationSteps(config, await import("@rolebook/sharing-postgres"));
+	let steps: readonly MigrationStep[];
+	const tablePrefix = config.policyStoreTablePrefix;
+	if (config.dialect === "sqlite") {
+		const sqlite = await import("@rolebook/sharing-sqlite");
+		steps = migrationSteps(
+			config,
+			sqlite,
+			tablePrefix === undefined ? [] : sqlite.createPolicyStoreMigrations({ tablePrefix }),
+		);
+	} else {
+		const pg = await import("@rolebook/sharing-postgres");
+		// Built once: the steps checked are the steps printed.
+		const policySteps =
+			tablePrefix === undefined
+				? []
+				: Object.freeze(
+						pg
+							.createPolicyStoreMigrations({ tablePrefix, schema: config.expectedSchema })
+							.map((step) => Object.freeze({ name: step.name, sql: step.sql })),
+					);
+		if (tablePrefix !== undefined)
+			assertPolicyStepsInSchema(policySteps, config.expectedSchema, tablePrefix);
+		steps = migrationSteps(config, pg, policySteps);
+	}
 	io.stdout(
 		`${steps
 			.map((step) => `-- ${step.name}\n${step.sql.trim().replace(/;?$/, ";")}`)

@@ -327,25 +327,36 @@ a leaf only (`hierarchy_not_leaf` otherwise), and neither operation reaches the 
 another tenant. Bounded nested teams, below, are not this
 inheritance path.
 
-Delegated workload and AI agent authority is opt-in, fail-closed, and scoped to delegated `check`
-in public v1 through `@rolebook/sharing` together with `@rolebook/sharing-postgres` or
-`@rolebook/sharing-sqlite`
-([delegated authority guide](https://rolebook.dev/docs/sharing/delegated-authority);
-composed delegated write profiles and HTTP/SDK delegated dispatch are not supported in v1). Core (`@rolebook/core`) remains
-unchanged: a caller-supplied `onBehalfOf` value or bearer token is never evidence of authority, and
-an autonomous workload can always be checked as an ordinary subject with its own role assignments.
-When an application opts in to delegated authority (`createDelegationGrantModel()`,
-`createDelegationFactRegistry()`, `createDelegationGrantService()`, and `checkDelegated()`):
+Delegated workload and AI agent authority is opt-in and fail-closed, through `@rolebook/sharing`
+together with `@rolebook/sharing-postgres` or `@rolebook/sharing-sqlite`
+([delegated authority guide](https://rolebook.dev/docs/sharing/delegated-authority)). In process,
+`checkDelegated()` decides a delegated check, and the SQL protected-write adapters' scoped writers
+(`forScope(scope)`) execute the five delegated write profiles: `protected.update`
+(`withAuthorizedTransaction`), `managed.update`, `managed.updates`, `managed.delete` and
+`managed.move`. Over HTTP, `createDelegatedDispatch()` from `@rolebook/server`, passed to
+`createSharingHandler({ delegatedDispatch })` and called through `client.delegated.*` in
+`@rolebook/client` (or the Python, Go and Rust SDKs), serves seven opt-in operations: it can check
+delegated authority (`sharing.delegated.check`), manage grants (`issueRoot`, `issueChild`, `narrow`,
+`revoke`, `listGrants`) and recover a sealed attempt (`resolveOutcome`). No HTTP operation executes a
+protected or managed resource write; that requires an in-process scoped SQL writer. Core
+(`@rolebook/core`) remains unchanged: a caller-supplied `onBehalfOf` value or bearer token is never
+evidence of authority, and an autonomous workload can always be checked as an ordinary subject with
+its own role assignments. When an application opts in to delegated authority
+(`createDelegationGrantModel()`, `createDelegationFactRegistry()`, `createDelegationGrantService()`,
+`checkDelegated()`, and the adapters' delegated write options):
 
 - **Stored tenant-scoped grants only.** Authority comes only from stored rows loaded and locked
   inside the operation's authority transaction (`SERIALIZABLE` on PostgreSQL, `BEGIN IMMEDIATE` on
   SQLite) under the authenticated tenant. Request-supplied grant bodies, `onBehalfOf` claims, or
   bearer tokens are ignored.
-- **Public v1 is `check`-only.** `createDelegationGrantService()` accepts only the `"check"`
-  profile and rejects models configured with write profiles (`protected.update`, `managed.*`).
-  Low-level chain validation and uncomposed write-outcome helpers are kept on an internal subpath
-  (`@rolebook/sharing/internal/delegation`) so callers cannot compose a fail-open delegated write
-  path from root exports.
+- **Closed profiles, composed writes only.** A grant model names exactly the `(profile, permission)`
+  pairs it delegates (`createDelegationGrantModel({ delegableOperations })`): `check` and the five
+  write profiles above are all accepted, and a grant can bound only operations the model lists. A
+  delegated write is executed only inside a protected-write adapter's own transaction, which
+  resolves the chain, records the delegated outcome and commits the protected receipt together.
+  Low-level chain validation (`discoverChain`, `lockChain`) and uncomposed write-outcome helpers
+  are kept on an internal subpath (`@rolebook/sharing/internal/delegation`) so callers cannot
+  compose a fail-open delegated write path from root exports.
 - **Deny-only delegate composition.** The represented subject supplies the only positive `ALLOWED`
   from Core. Every delegate along the chain (root to leaf, ending with the authenticated actor) is
   checked by Core and can only continue (`ALLOWED` or `NOT_GRANTED`) or refuse (`EXPLICIT_DENY`);
@@ -359,7 +370,10 @@ When an application opts in to delegated authority (`createDelegationGrantModel(
   are refused in v1.
 - **Trusted receiving audience and anchor/incarnation provenance.** `createDelegationGrantService()`
   takes `receivingAudience` strictly from trusted service configuration; both the stored grant's
-  audience and the caller's claimed `dispatch.audience` must match it. Issuance (`issueRoot`,
+  audience and the caller's claimed `dispatch.audience` must match it. The four grant writes are
+  bound to it too: `issueRoot` refuses any other requested audience, and `issueChild`, `narrow` and
+  `revoke` answer a grant of another audience as they answer an unknown one, before any row is
+  locked. Issuance (`issueRoot`,
   `issueChild`) and resolution (`checkDelegated`) require a transaction-bound `resolveAnchor`
   callback that verifies tenant ownership and live incarnation for every named anchor on every
   grant in the chain as well as the requested tuple resource and every ancestor, refusing foreign
@@ -387,6 +401,103 @@ When an application opts in to delegated authority (`createDelegationGrantModel(
 - **Diagnostic-only witnesses.** `DelegationWitness` (`rolebook/delegation-witness/v1`) carries
   only chain grant IDs, incarnations, revisions, and expiries (`chainExpiresAt`); it is
   non-authoritative metadata and must never be cached or reused as authorization evidence.
+
+What holds for each delegated operation over HTTP (`createDelegatedDispatch()` on
+`createSharingHandler()` or `@rolebook/server/core`; the SQL adapters' `delegatedDispatchOptions()`):
+
+- **Actor and tenant.** Every operation runs as the authenticated actor in the authenticated tenant,
+  both from the handler's trusted context (`getContext`), never from the body. A server without
+  `delegatedDispatch` answers every `sharing.delegated.*` path `404 UNKNOWN_OPERATION`, after
+  authentication.
+- **Rejected request fields.** The request schemas are closed at every depth, so a body carrying a key
+  the operation does not declare, such as `tenantId`, `actor`, `onBehalfOf` or `receivingAudience`, or
+  a `mode` or `actor` inside `check`'s `dispatch`, is `400 INVALID_REQUEST` and nothing is dispatched.
+  Only `resolveOutcome`'s `intent` is free-form JSON, compared by digest with the sealed attempt.
+- **Domain outcomes are HTTP 200.** In `createDelegatedDispatch()`, a failure is reported to
+  `onInternalError` and answered as the operation's own `UNAVAILABLE` (`{ status: "unavailable" }` for
+  `resolveOutcome`), never as a 500. That holds for the dispatch `createDelegatedDispatch()` returns,
+  not for any `delegatedDispatch`: the handler validates whatever a dispatch answers, and an answer
+  that is not a valid result for the operation, or a dispatch that throws, is `500 INTERNAL`. The answers distinguish refusal from unavailability, an allowed check can carry a chain
+  witness, `listGrants` returns grant summaries and `resolveOutcome` can return a committed receipt.
+  There is no blanket non-disclosure guarantee across these operations. Within `narrow` and `revoke`,
+  an unknown grant ID and a grant the actor neither issued nor is represented by answer the same
+  `REFUSED`; `check` answers an unknown grant ID and a missing resource `REFUSED`.
+
+| Operation | Who may act | Eligibility fenced in the transaction | Audience | Replay and idempotency |
+| --- | --- | --- | --- | --- |
+| `check` | The actor as the chain's leaf delegate, for the represented subject the stored chain names | The represented subject and every delegate, before the chain rows are locked | `dispatch.audience` and the stored grant's audience must both equal `receivingAudience` | Read-only; the strict check commits a decision event with the answer |
+| `issueRoot` | The actor, as issuer and represented subject | The actor and the delegate; the actor again before a keyed replay or conflict is disclosed | The requested `audience` must equal `receivingAudience`; another answers `REFUSED`, and writes no grant or idempotency receipt | `idempotencyKey` per tenant, actor and operation: the same canonical request answers `ALREADY_APPLIED` with the original `grantId`, a different one `CONFLICT` |
+| `issueChild` | The parent grant's delegate | The represented subject, the actor and the new delegate, before the parent chain is locked | Inherited from the root; a parent of another audience answers `REFUSED` like an unknown parent, before any grant row is locked | As `issueRoot` |
+| `narrow` | The target's issuer or represented subject | None | A target of another audience answers `REFUSED` like an unknown grant, whatever `expectedRevision` is, before any grant row is locked | `expectedRevision` is a compare-and-set; a stale revision answers `CONFLICT` |
+| `revoke` | The target's issuer or represented subject | None | As `narrow` | Repeating it answers `APPLIED` again and sweeps any live descendant; the revocation is audited once |
+| `listGrants` | Lists grants whose represented subject or issuer is the actor | None | Only grants whose audience equals `receivingAudience` | The cursor binds the tenant, actor, audience and filters |
+| `resolveOutcome` | The actor and tenant the attempt handle was sealed for | The actor, before either journal is read | Not applicable; the handle binds the restore-epoch authority, tenant and actor | Answers a stored receipt or void; when both journals are empty and the intent matches, it records a terminal void, after which that attempt can never apply its effect |
+
+`listGrants`, `narrow` and `revoke` skip the eligibility check on this path, as the service does in
+process, so a deprovisioned actor can still list, narrow and revoke grants it issued or is represented
+by. A host that bars that must check eligibility before dispatching. `@rolebook/better-auth` does so
+for every operation it serves: with its opt-in `delegated` option (PostgreSQL on Better Auth's built-in
+Kysely database only) it serves six operations, `check`, `issueRoot`, `issueChild`, `narrow`, `revoke`
+and `listGrants`, and answers `resolveOutcome` `404 UNKNOWN_OPERATION`, as a server without it does.
+It locks the actor's Better Auth `member` row in the operation's own transaction before any grant row
+is read, for all six, so a removed member gets `REFUSED` from `listGrants`, `narrow` and `revoke` too,
+and a refused `check` commits no decision event. The plugin serves no delegated resource write and
+seals or opens no attempt: the application supplies no attempt key, restore-epoch authority
+(`createRestoreEpochAuthority()`) or authority epoch, the kit configures inert internal placeholders
+for them, and a hierarchy-enrolled tenant, whose protected admission would need a real one, answers
+`UNAVAILABLE`. These
+operations therefore bind no restore epoch, and the
+[restore epoch coordination](POLICY_RECOVERY_RUNBOOK.md#external-restore-epoch-coordination) in the
+policy recovery runbook has nothing to advance for them. A removal that commits
+first wins; an operation that takes the fence first completes and the removal serializes after it. Its
+member-removal cleanup (the default `memberRemoval: "revoke"`) revokes the removed user's grants as
+represented subject, issuer or delegate, so once that cleanup has committed a re-add does not revive
+them. A re-add that commits before the cleanup takes its lock keeps the grants (the cleanup then
+revokes nothing), and a cleanup that fails, or a member row deleted outside Better Auth's hooks,
+leaves the grants live. Block rejoining until `removeMemberAccess` succeeds while the user is
+absent. After a rejoin, the grants can work again and cleanup reports `MEMBER_ACTIVE`. Review and
+revoke any unwanted grants explicitly.
+
+The cleanup identifies the removed member from the removal's response, as Better Auth's after-hook
+chain leaves it, so what it reports describes the response visible to Rolebook and cannot establish
+whether a removal committed. The application's global `hooks.after` runs before every plugin's
+after-hooks; an `APIError` thrown by an earlier after-hook becomes the response the later hooks see
+and lets them run, and any other thrown exception stops the chain before the cleanup runs. An
+`APIError` response (checked before any other field is read) is treated as a refused removal and not
+reported, even when an earlier hook threw it after a committed removal; a later hook can supersede
+that error again. Any other response that names no removed member is reported through
+`onInternalError` as `Member-removal cleanup skipped because the response did not identify a removed
+member.`; that also happens when an earlier hook replaced a refused removal's `APIError` with plain
+JSON, when nothing was removed. A replacement that still looks like a member is not reported: the
+cleanup runs for the organization and user it names. Revocation is attempted once per direct
+resource membership and each attempt is refused for an active member, so a member still in the
+organization keeps every membership and each refused attempt is reported as `MEMBER_ACTIVE`; a
+member with no direct resource memberships there produces no report on a kit without delegated
+operations, while on a kit with delegated operations the delegation cleanup checks the membership
+once, with no delegation grants or many, and reports one `MEMBER_ACTIVE` for it. A user
+who is not a member has their stored grants in that organization revoked. After-hooks are trusted
+code: one that substitutes a member of a different organization, or a different user, makes the
+cleanup act on the organization and user it names (current membership protects that user, an
+absent user's stored grants in that organization are revoked), and the member actually removed
+keeps their grants until the application revokes them. Reading the response never
+throws out of the hook; a throwing accessor is reported. Applications with such hooks call
+`removeMemberAccess()` themselves with the actual removed organization and user IDs after the
+removal commits, ideally before any re-add. Access is not at risk: every operation rechecks
+membership, so the removed user has none either way. What a skipped cleanup loses is the revocation
+of stored grants (resource memberships, and delegation grants on kits that enable them), which come
+back if the same user is re-added, and the `member.revoked` audit events. Routing rewrites by a
+plugin during Better Auth's initialization are unsupported: the startup check cannot see them.
+
+Each service therefore creates, narrows and revokes only grants for its own `receivingAudience`
+(ROLEBOOK-155). Where several services with different audiences share one tenant's grant store, a
+grant is managed through the service it names, and a session at one service cannot issue for, or
+withdraw authority at, another. A keyed `issueRoot` or `issueChild` retry whose receipt was committed
+before this rule still replays that receipt. `@rolebook/better-auth`'s member-removal cleanup is the
+one first-party path that spans audiences: it revokes the removed user's grants of every audience in
+the organization, as each grant's issuer, through an internal entry point. No delegated operation
+reaches that entry point and no caller chooses the grant it revokes; it runs only once the member row
+is gone. A host without that plugin whose own cleanup must revoke grants of several audiences calls
+`revoke` on a service configured for each.
 
 This is unrelated to the Sharing delegation ceiling below, which bounds what a manager may hand out.
 
@@ -471,6 +582,107 @@ transaction and takes no locks, so it can only re-check rather than hold, and on
 eligible. It is a fixture for the contract kit, not a production adapter. The reusable contract in
 `@rolebook/sharing-testkit` asserts that an adapter acts on the field.
 
+`@rolebook/better-auth` relies on that fence for Better Auth's `member` and `user` rows, so its
+Sharing kit must reach the database Better Auth writes to. On Better Auth's built-in Kysely database
+the kit and Better Auth share one `pg` pool: `rolebook(kit)` requires Better Auth's `database` to be
+the kit's `storage.pool`. A kit that serves delegated operations also requires its
+`storage.executor` to be the executor `createPgExecutor()` built over that very pool, which
+`@rolebook/sharing-postgres` records privately when it builds one (a `WeakMap` from executor to pool,
+read through the internal `@rolebook/sharing-postgres/internal/executor-identity` entry); a genuine
+executor of another pool is refused while the kit is built, so membership fences and grant writes
+cannot run on another database than the one Better Auth authenticates against. On Drizzle over PostgreSQL
+(`@rolebook/better-auth/drizzle`) they do not: Better Auth writes through the application's Drizzle
+`db`, Rolebook through its own `pg` pool, and neither shares a transaction with the other.
+`createDrizzleBetterAuthSharing()` accepts only a binding `createDrizzlePostgresAuthBinding()`
+registered (a private `WeakMap`, so a copy or a hand-made object is refused), reads `storage.pool`
+once, and, when the kit is built and again on that same pool before migration DDL, proves rather than
+assumes the shared database. A pool transaction and a `db` transaction each read the database name,
+OID, server start time (as epoch) and `pg_is_in_recovery()`, and each sees the other's
+transaction-scoped advisory lock on a random key held by the other's backend. A standby on either
+side is refused: advisory locks work on a hot standby, so the recovery check is the guard there.
+Each proof transaction's first statement, before any lock, bounds it on the server: any later
+statement or lock wait longer than the time left until the proof's deadline is cancelled
+(`statement_timeout`, `lock_timeout`), and the session ends if the transaction idles for that time
+plus 4 seconds. Past the deadline the proof rolls back (or destroys) its own pool connection and
+waits up to 2 seconds for its `db` transaction to end, then refuses; a `db` transaction whose
+connection does not answer can stay open until the server's bounds end it, holding at most a
+transaction-scoped advisory lock on a random key. The kit then checks, against
+the live catalog, that the `user` and `member` tables the Drizzle schema names (with Drizzle's
+column casing, and without `customType` value mappers on the columns Rolebook reads) exist as
+tables with accepted base column types and an `id` unique on its own, that
+`db` resolves the same relations, and that the pool role can read them and take the fence's row
+locks and member removal's table lock (`IDENTITY_SCHEMA_MISMATCH`). No relation the Rolebook
+migrations create by name may share a name with a relation the Drizzle schema declares, and no
+table they create may share a name with an enum type there (`MODEL_NAME_COLLISION`); relations
+outside the Drizzle schema are not inspected at construction.
+The binding snapshots the schema's entries once for both Rolebook and Better Auth's adapter, and
+gives each Better Auth instance its own adapter. Better Auth's native joins
+(`advanced.database.joins`), which read through the schema given to `drizzle()` (`db.query`), are
+refused at `rolebook(kit)` init, so Better Auth reads and deletes sessions through the binding's
+schema only; the binding also refuses a `drizzle()` schema holding another user or member table
+under Better Auth's keys. At init every model Better Auth addresses through the binding (session,
+account, organization, invitation, plugins' models) must be a base `pgTable()` under Better Auth's
+resolved model name: an alias, view or subquery would let Better Auth select through one relation and
+delete through another, so a deleted session could stay readable (`IDENTITY_SCHEMA_MISMATCH`). It refuses a Drizzle database with a query cache, which could answer Better Auth's
+session reads after a revocation, a transaction handle, any driver other than node-postgres, and a
+node-postgres database over a single `pg.Client`, on which Drizzle runs every transaction on the one
+connection so that a concurrent request's write could be rolled back with another's transaction. `rolebook(kit)` accepts only the binding's own adapter object and
+Better Auth model names that match the binding's. These checks are point-in-time: the application
+must keep `db` and the pool pointed at the same primary for the life of the process, with fixed
+routing (no replica routing, no connection-string or pooler-target changes), keep the pool role's
+privileges, and keep Rolebook's tables out of its Drizzle migrations (`drizzle-kit push` would
+otherwise drop them; `tablesFilter: ["!*rolebook*"]` covers every Rolebook table except a policy
+store under a custom `tablePrefix`, which needs its own negated pattern). Drizzle over SQLite or MySQL, replica-routing handles, an application-built
+`drizzleAdapter()` or `prismaAdapter()`, and other adapters are refused for Sharing
+(`ADAPTER_UNSUPPORTED`), as are Better Auth teams on the Drizzle and Prisma bindings
+(`INVALID_OPTIONS`).
+
+On Prisma ORM 7 over PostgreSQL (`@rolebook/better-auth/prisma`) the same model holds with the
+application's `PrismaClient` in the place of `db`: `createPrismaBetterAuthSharing()` accepts only a
+binding `createPrismaPostgresAuthBinding()` registered (the same private registry; a Drizzle binding
+is refused, and the Kysely factories refuse both), and runs the same identity, advisory-lock, catalog,
+privilege and collision checks at construction and before DDL, the Prisma side through
+`$queryRawUnsafe` on the client and inside interactive `$transaction`s. Rolebook takes the physical
+user and member tables and columns from the client's generated data model (`@@map`, `@map`,
+`@@schema`, else the `PrismaPg` `schema` option, else `public`; Prisma schema-qualifies every table
+and ignores `search_path`). Because that data model is read from the client rather than from the
+queries Prisma compiles, the kit also proves it through the client's own model queries, independently
+of the rows: in a read-only Prisma transaction, each model's `findFirst` must lock exactly the table
+Rolebook checked, and for each field Rolebook reads, the SQL Prisma compiled for a `findFirst`
+selecting it (read from `pg_stat_activity` through the pool, or through the same client when the
+pool's role may not see it; a possibly truncated statement or one of an unrecognized shape is
+refused) must name exactly the mapped
+schema-qualified table, `id` column and column. The collision check is schema-qualified and covers
+every model's table (`@@ignore` models included), view and enum type (an enum only against
+Rolebook's tables), every implicit many-to-many table (a relation with lists on both sides, `@@ignore`
+models included, in the schema and under the 63-byte names Prisma 7.10 gives it) and its indexes, every `map:` name, and every index, key and sequence name Prisma derives from
+a table and its columns (cut to 63 bytes as Prisma does), against every relation Rolebook's
+migrations create by name, governance's included. The binding refuses anything that could make
+Better Auth read something other than what Rolebook checks: another provider, a driver adapter other
+than `@prisma/adapter-pg`, Prisma Accelerate (which may answer from a cache and whose database cannot
+be proven), any `$extends` extension (query and result extensions can rewrite reads; read replicas
+are an extension), an interactive-transaction client, a global `omit` of a user or member field, a
+`userDefinedTypeParser`, and a field of another Prisma type. Better Auth's native joins
+(`advanced.database.joins`) are refused at init on Prisma: its 7.10 data model does not record which
+fields a relation joins on, so the user a session join returns cannot be verified. On every arm a
+session whose `userId` differs from the id of the user returned with it is unauthenticated. Only
+`@prisma/client` `>=7.10.1 <7.11.0` is accepted, and a missing or reshaped private field the binding
+reads is refused rather than read as unset.
+
+The application process is trusted for the objects it passes. The client's version, tag and private
+fields, and the adapter's name, are structural checks that guard against misconfiguration and
+releases of another layout, not against application code that builds a lookalike: a Prisma client is
+a proxy over plain objects with no checkable provenance. The one provenance check is the driver
+adapter: at kit construction it must be an instance of `PrismaPg` from the `@prisma/adapter-pg`
+(`>=7.10.1 <7.11.0`) that `@rolebook/better-auth/prisma` resolves, in its ES module or CommonJS build. An application that hands Rolebook
+a forged client or pool can make it read other data than Better Auth; that is outside this model,
+like any other code running in the application process. `@prisma/adapter-pg` runs each transaction on its own pool connection and other statements
+through the pool, so a write outside a transaction cannot join one. These checks are point-in-time
+too: the application must not change `PrismaPg`'s options or regenerate the client against another
+database without rebuilding the kit, and must keep Rolebook's tables out of Prisma Migrate (in their
+own PostgreSQL schema, which `prisma migrate` and `db push` otherwise plan to drop) and each resource
+table's revision column in its Prisma model.
+
 Access-change webhooks (`@rolebook/server/webhooks`) treat the endpoint URL as operator
 configuration. The sender requires `https:` (or loopback `http:`), refuses credentials and
 fragments, and never follows redirects, but it does not block private, link-local or loopback
@@ -511,6 +723,11 @@ Operator obligations and boundaries:
   projection or directory table must stay free of RLS. The protected-write journal, governance and
   delegation tables, the hierarchy bootstrap source, and fresh managed deletes and moves refuse RLS
   in SQL; the others are not checked on every read or write.
+- Better Auth's `user` and `member` tables, the authoritative identity tables Sharing fences on,
+  must stay free of RLS: Rolebook's pool and Better Auth's ORM could otherwise see different rows.
+  The Drizzle and Prisma kits refuse RLS enabled or forced on them at construction and before
+  migration DDL, whichever roles would bypass it (`IDENTITY_SCHEMA_MISMATCH`); on Better Auth's
+  built-in Kysely database both use the same pool and role, and the kit does not check.
 - Supported with a matching tenant: adapter initialization, reads, mutations, lifecycle work in a
   registered transaction (moves only between the same canonical tenant), strict listing pages,
   authorized named queries, managed updates and protected update callbacks.

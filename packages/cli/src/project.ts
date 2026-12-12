@@ -7,6 +7,7 @@ export interface Manifest {
 	readonly dependencies?: Readonly<Record<string, string>>;
 	readonly devDependencies?: Readonly<Record<string, string>>;
 	readonly peerDependencies?: Readonly<Record<string, string>>;
+	readonly optionalDependencies?: Readonly<Record<string, string>>;
 	readonly peerDependenciesMeta?: Readonly<Record<string, { readonly optional?: boolean }>>;
 }
 
@@ -27,9 +28,9 @@ export const CORE_PACKAGE = "@rolebook/core";
 /** The unscoped npm name, held by an unrelated project: never a Rolebook package. */
 export const UNRELATED_PACKAGE = "rolebook";
 
-/** The npm name "rolebook" is held by an unrelated project, so nothing here says to install it from npm. */
-export const NOT_PUBLISHED =
-	'Rolebook is not on npm yet. Do not install the npm package named "rolebook": it is unrelated.';
+/** Where Rolebook is on npm: the scoped packages, never the unrelated unscoped "rolebook". */
+export const SCOPED_PACKAGES =
+	'Rolebook packages are on npm under the @rolebook scope: install @rolebook/core (and @rolebook/sharing for Sharing). Do not install the npm package named "rolebook": it is unrelated.';
 
 /** The installed manifest of `name`, looked up the way Node does: node_modules up the tree. */
 export async function installedManifest(
@@ -47,8 +48,56 @@ export async function installedManifest(
 	}
 }
 
+/**
+ * An empty record keyed by package names read from a manifest. It has no prototype, so a package
+ * named `constructor`, `toString`, `hasOwnProperty` or `__proto__` is an entry like any other: never
+ * an inherited member found by a lookup, and never the record's prototype.
+ */
+function byPackageName<T>(): Record<string, T> {
+	return Object.create(null) as Record<string, T>;
+}
+
+/** `devDependencies` then `dependencies` (a name in both keeps its `dependencies` range). */
 export function declaredDependencies(manifest: Manifest): Record<string, string> {
-	return { ...manifest.devDependencies, ...manifest.dependencies };
+	return Object.assign(byPackageName<string>(), manifest.devDependencies, manifest.dependencies);
+}
+
+/**
+ * Every package the manifest declares in any dependency section (`dependencies`,
+ * `devDependencies`, `optionalDependencies` and `peerDependencies`), with its range: a package
+ * declared in any of them is already part of the project and is never planned as a new install.
+ * When two sections name one package, the range shown is the one npm installs:
+ * `optionalDependencies` wins (npm lets it override `dependencies`), then `dependencies`, then
+ * `devDependencies`, then `peerDependencies`. A check that must hold whatever is resolved reads
+ * every range instead (everyDeclaredRange). Only string ranges are taken.
+ */
+export function everyDeclaredDependency(manifest: Manifest): Record<string, string> {
+	const declared = byPackageName<string>();
+	for (const [name, ranges] of Object.entries(everyDeclaredRange(manifest)))
+		declared[name] = ranges[ranges.length - 1] as string;
+	return declared;
+}
+
+/**
+ * Every range the manifest declares for each package, across `peerDependencies`,
+ * `devDependencies`, `dependencies` and `optionalDependencies`, in that order. A package declared
+ * in more than one section has every one of its ranges here: which one the package manager
+ * resolves depends on the manager (npm lets `optionalDependencies` override `dependencies`), so a
+ * check that must hold whatever is resolved considers all of them. Only string ranges are taken.
+ */
+export function everyDeclaredRange(manifest: Manifest): Record<string, readonly string[]> {
+	const declared = byPackageName<string[]>();
+	for (const section of [
+		manifest.peerDependencies,
+		manifest.devDependencies,
+		manifest.dependencies,
+		manifest.optionalDependencies,
+	]) {
+		if (section === null || typeof section !== "object") continue;
+		for (const [name, range] of Object.entries(section))
+			if (typeof range === "string") (declared[name] ??= []).push(range);
+	}
+	return declared;
 }
 
 export type Framework = "next" | "hono" | "express" | "fastify" | "node";
@@ -62,8 +111,23 @@ export function detectFramework(manifest: Manifest): Framework {
 	return "node";
 }
 
-/** Whether `version` satisfies a caret range ("^1.0.0", "^0.1.0"). undefined: not a caret range. */
+/**
+ * Whether `version` satisfies a caret range ("^1.0.0", "^0.1.0") or a union of caret ranges
+ * ("^1.0.0 || ^2.0.0", as Rolebook publishes peers that accept two majors). A union is satisfied
+ * when any arm is; it is false only when every arm is a caret range the version misses.
+ * undefined: not a caret range or union of them.
+ */
 export function satisfiesCaret(version: string, range: string): boolean | undefined {
+	if (range.includes("||")) {
+		const arms = range.split("||").map((arm) => arm.trim());
+		let unknown = false;
+		for (const arm of arms) {
+			const result = arm.includes("||") ? undefined : satisfiesCaret(version, arm);
+			if (result === true) return true;
+			if (result === undefined) unknown = true;
+		}
+		return unknown ? undefined : false;
+	}
 	const parse = (text: string) => {
 		// Build metadata (+sha.1) does not take part in precedence.
 		const match = /^(\d+)\.(\d+)\.(\d+)(?:\+[0-9A-Za-z.-]+)?$/.exec(text);

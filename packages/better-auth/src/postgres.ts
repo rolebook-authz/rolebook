@@ -14,7 +14,8 @@ import {
 	type BetterAuthSharingKit,
 	type BetterAuthSharingResources,
 	type CreateBetterAuthSharingOptions,
-	createBetterAuthSharing,
+	captureStorage,
+	createKyselyBetterAuthSharing,
 	type PostgresStorage,
 } from "./factory.js";
 
@@ -39,13 +40,17 @@ export async function createPostgresBetterAuthSharing<
 >(
 	options: CreatePostgresBetterAuthSharingOptions<TResources>,
 ): Promise<PostgresBetterAuthSharingKit<TResources>> {
-	if (typeof options !== "object" || options === null || options.storage?.dialect !== "postgres")
+	// `storage` and its dialect are read once, here, and the kit is built from what was checked.
+	const captured =
+		typeof options === "object" && options !== null ? captureStorage(options) : undefined;
+	if (captured?.dialect !== "postgres")
 		throw new RolebookConfigurationError(
 			"INVALID_OPTIONS",
 			'createPostgresBetterAuthSharing() requires storage.dialect "postgres"',
 		);
-	const kit = await createBetterAuthSharing(
+	const kit = await createKyselyBetterAuthSharing(
 		options as unknown as CreateBetterAuthSharingOptions<TResources>,
+		captured,
 	);
 	// The kit built PostgreSQL adapters (`createPostgresSharingAdapter`) for this storage.
 	return kit as unknown as PostgresBetterAuthSharingKit<TResources>;

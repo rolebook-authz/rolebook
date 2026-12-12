@@ -43,6 +43,9 @@
 	],
 	"publishConfig": {
 		"access": "public",
-		"provenance": true
+		"provenance": true,
+		"peerDependencies": {
+			"@rolebook/sharing": "^1.1.0 || ^2.0.0"
+		}
 	}
 }

@@ -10,8 +10,8 @@ RFC 8259 JSON over UTF-8 bytes, with:
   bytes.
 
 The package follows the repository's publishable library conventions (`publishConfig` with
-public access and provenance). It has not been published, and nothing in this repository
-publishes it. It is the shared foundation for the later
+public access and provenance) and is published to npm under the `@rolebook` scope. It is the
+shared foundation for the later
 `@rolebook/decision-service` package and for other-language implementations, which consume the same
 exact-byte fixtures in [`fixtures/p1-v1.json`](./fixtures/p1-v1.json). P1 is not I-JSON, and does not
 satisfy the full finite-binary64, exact int64/uint64, or arbitrary-precision decimal numeric profiles.

@@ -28,7 +28,11 @@ import {
 	createPostgresPolicyStore,
 	type CreatePostgresSharingAdapterOptions,
 } from "../src/index.js";
-import { createPgExecutor } from "../src/index.js";
+import {
+	applyPostgresMigrations,
+	createPgExecutor,
+	createPolicyStoreMigrations,
+} from "../src/index.js";
 import { postgresTestUrl } from "./postgres-gate.js";
 const source: TenantIdentityAdapter = {
 	async resolvePrincipal() {
@@ -318,4 +322,90 @@ test.skipIf(!postgresTestUrl)(
 		}
 	},
 	30000,
+);
+test.skipIf(!postgresTestUrl)(
+	"the stack migrates and rolls back its policy store in policyStore.schema, not on the search_path",
+	async () => {
+		const id = crypto.randomUUID().replaceAll("-", "").slice(0, 12);
+		const configured = `rb_stack_policy_${id}`;
+		const elsewhere = `rb_stack_path_${id}`;
+		const tablePrefix = "rbsp";
+		const admin = new Pool({ connectionString: postgresTestUrl, max: 2 });
+		// Every migration connection resolves unqualified names in `elsewhere`.
+		const pool = new Pool({
+			connectionString: postgresTestUrl,
+			options: `-c search_path=${elsewhere}`,
+		});
+		/** The policy family's relations and functions in `schema`. */
+		const family = async (schema: string) =>
+			(
+				await admin.query(
+					`SELECT c.relname::text AS name FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = $1 AND starts_with(c.relname::text, $2)
+UNION ALL SELECT p.proname::text FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+WHERE n.nspname = $1 AND starts_with(p.proname::text, $2) ORDER BY 1`,
+					[schema, `${tablePrefix}_`],
+				)
+			).rows.map((row) => row.name as string);
+		try {
+			await admin.query(`CREATE SCHEMA ${configured}; CREATE SCHEMA ${elsewhere}`);
+			await admin.query(
+				`CREATE TABLE ${configured}.project (workspace_id text NOT NULL, id text NOT NULL, version text NOT NULL, PRIMARY KEY (workspace_id, id))`,
+			);
+			const executor = createPgExecutor(pool);
+			// A decoy policy family with the same prefix on the search_path.
+			await applyPostgresMigrations(executor, createPolicyStoreMigrations({ tablePrefix }));
+			const decoy = await family(elsewhere);
+			expect(decoy).toContain(`${tablePrefix}_policy_version`);
+			const options = {
+				storage: { executor, policyStore: { tablePrefix, schema: configured } },
+				descriptors: { project: { ...resource, table: [configured, "project"] } },
+				features: { versioned: true },
+			};
+			const plan = planPostgresSharingStackMigrations(options);
+			expect(plan.compile()).toContain(`"${configured}"."${tablePrefix}_policy_version"`);
+
+			// Apply creates the family in the configured schema and leaves the decoy as it was.
+			await plan.apply();
+			expect(await family(configured)).toEqual(decoy);
+			expect(await family(elsewhere)).toEqual(decoy);
+
+			// The stack, built on the migrated store, has the same plan.
+			const stack = await createPostgresSharingStack({
+				...options,
+				definition: defineShareableResource({
+					...config,
+					adapter: createPostgresSharingAdapter({
+						executor,
+						resource: options.descriptors.project,
+						pageIdentity: { source, resolver: projection.identity },
+						lockEligibleSubjects: projection.lockEligibleSubjects,
+					}),
+				}),
+				identity: { source, projection: { table: [configured, "subjects"] } },
+				listingCursorKey,
+				features: { versioned: true, listing: true },
+			} as never);
+			expect(stack.migrations.compile()).toBe(plan.compile());
+
+			// Rollback with dropAudit, run on the search_path connection, drops only the configured
+			// family.
+			const rollback = stack.migrations.rollback({ dropAudit: true });
+			expect(rollback.map((step) => step.sql)).toEqual(
+				plan.rollback({ dropAudit: true }).map((step) => step.sql),
+			);
+			for (const step of rollback) await pool.query(step.sql);
+			expect(await family(configured)).toEqual([]);
+			expect(await family(elsewhere)).toEqual(decoy);
+		} finally {
+			await pool.end();
+			try {
+				await admin.query(
+					`DROP SCHEMA IF EXISTS ${configured} CASCADE; DROP SCHEMA IF EXISTS ${elsewhere} CASCADE`,
+				);
+			} finally {
+				await admin.end();
+			}
+		}
+	},
 );
