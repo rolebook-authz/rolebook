@@ -51,6 +51,7 @@ const policy = definePolicy({
 	roles: {
 		owner: { scope: "project", rules: [{ effect: "allow", permission: "project:read" }] },
 		viewer: { scope: "project", rules: [{ effect: "allow", permission: "project:read" }] },
+		blocked: { scope: "project", rules: [{ effect: "deny", permission: "project:read" }] },
 	},
 });
 
@@ -197,7 +198,7 @@ async function prepare(maxConnections = 2) {
 					project: {
 						adapter: counted,
 						ownershipRole: "owner",
-						memberRoles: { viewer: "viewer" },
+						memberRoles: { viewer: "viewer", blocked: "blocked" },
 						actions: { read: "project:read" },
 						management: {
 							members: "project:read",
@@ -266,6 +267,35 @@ async function outcomes(tenant: Tenant) {
 }
 
 describe("SQLite strict pages prove the adapter's eligibility authority", () => {
+	test("a directory team deny also binds an owner with bracketed identity", async () => {
+		const fixture = await prepare();
+		const { tenant } = fixture.tenant({
+			groupGraph: {
+				teamType: "team",
+				identityStability: "registry_incarnation",
+				directory: {
+					async readDirectTeams() {
+						return [{ type: "team", id: "crew" }];
+					},
+					async readEndpoint() {
+						return { present: true as const, incarnation: "1" };
+					},
+				},
+			},
+		});
+		expect((await outcomes(tenant)).listAccessible).toEqual(["p1"]);
+		await fixture.write(
+			`INSERT INTO project_rolebook_member
+  (tenant_id, resource_id, subject_type, subject_id, role, created_at, created_by_type, created_by_id)
+VALUES ('${TENANT}', 'p1', 'team', 'crew', 'blocked', 0, 'user', 'alice')`,
+		);
+		expect(await outcomes(tenant)).toEqual({
+			authorize: false,
+			listAccessible: [],
+			listAccess: [],
+		});
+	});
+
 	test("static bracketed identity: revoking the member row empties both listings, as authorize() denies", async () => {
 		const fixture = await prepare();
 		const { tenant } = fixture.tenant();

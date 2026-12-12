@@ -790,6 +790,15 @@ a malformed input cursor with `InvalidCursorError`, so the in-memory, PostgreSQL
 adapters fail the same way. An adapter output page without a usable advancing cursor throws the distinct
 `InvalidCandidatePageError` (`TypeError`, `INVALID_CANDIDATE_PAGE`).
 
+`createPostgresAuthorizedKeyReader` uses that candidate plan and the same Core decisions in
+one checked `SERIALIZABLE READ ONLY` transaction. It hydrates at most 200 resources per batch
+and requires proof of exhaustion within 2,000 distinct candidates, including denied resources.
+PostgreSQL reads one extra ID to detect overflow. Overflow raises `AuthorizedKeyLimitError`
+before the callback. A successful scan supplies a frozen ID array and a scoped query handle
+on the same connection. The strict page keeps its expiry dependencies through the application
+query. The reader runs the callback at most once and releases its buffered result only after
+the seal, commit and any required identity recheck succeed.
+
 `describeAccess()` is the module's read of who has access to one resource. It reads the complete,
 unprojected membership list with the actor fenced in the same snapshot, decides
 `management.inspect` (default `management.members`) with Rolebook on that state, and adds pending

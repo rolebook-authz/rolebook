@@ -5,6 +5,7 @@ import { auditHistory } from "./audit.js";
 import { preflightCapabilities, type SharingCoreCapability } from "./capabilities.js";
 import { previewCommand, type SharingCommandPreviewResult } from "./command-preview.js";
 import { malformedContext, ownDataRecord, parseRecipientSubject } from "./commands.js";
+import type { ConsistentPage } from "./consistent-page-types.js";
 import { type CursorSealers, createCursorSealers } from "./cursors.js";
 import { defineSharing } from "./define.js";
 import { describeAccess } from "./describe.js";
@@ -29,7 +30,7 @@ import type {
 	InspectionResult,
 } from "./inspection-types.js";
 import { captureInspectionOptions, explainInspection, type InspectionState } from "./inspection.js";
-import { listAccess, listAccessEvidence, listAccessible } from "./listing.js";
+import { listAccess, listAccessEvidence, listAccessible, withAuthorizedKeys } from "./listing.js";
 import {
 	type MutationTransactionHooks,
 	mutationTransactionAdapter,
@@ -51,6 +52,7 @@ import {
 	type SubjectAccessQuery,
 } from "./subject-access.js";
 import { randomIdGenerator, systemClock } from "./tokens.js";
+import { getVersionedTransactionRuntime } from "./transaction-runtime-registry.js";
 import type {
 	AccessDescriptionResult,
 	AccessiblePage,
@@ -63,6 +65,7 @@ import type {
 	ResourceSharing,
 	ResourceType,
 	RoleFor,
+	SharingAdapter,
 	SharingClock,
 	SharingCommand,
 	SharingDecision,
@@ -646,6 +649,31 @@ const staticRuntimes = new WeakMap<object, SharingRuntimeView>();
 /** Internal. Only a fixed-policy instance can supply its runtime without a policy-store read. */
 export function getStaticTransactionRuntime(instance: object): SharingRuntimeView | undefined {
 	return staticRuntimes.get(instance);
+}
+
+/** Driver entry. Only the original sharing instance supplies the catalog, identity and floors. */
+export async function runAuthorizedKeyRead<T>(
+	sharing: object,
+	adapter: SharingAdapter,
+	input: { readonly context: TenantContext; readonly type: string; readonly action: string },
+	operation: (page: ConsistentPage, ids: readonly string[], context: TenantContext) => Promise<T>,
+): Promise<T> {
+	const request = ownDataRecord(input);
+	const captured = captureTenantContext(request?.context as TenantContext);
+	if (malformedContext(captured)) throw new TypeError("Invalid authorized key read context");
+	const fixed = getStaticTransactionRuntime(sharing);
+	const { access, versioned } = fixed
+		? { access: fixed.access, versioned: undefined }
+		: getVersionedTransactionRuntime(sharing).listingRuntime();
+	return withAuthorizedKeys(
+		access,
+		captured,
+		request?.type as string,
+		request?.action as string,
+		adapter,
+		versioned,
+		operation,
+	);
 }
 
 /** Create the deep resource-sharing module. Rolebook remains the only policy evaluator. */

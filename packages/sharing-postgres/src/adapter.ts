@@ -426,7 +426,6 @@ export function getPostgresAdapterAuthority(
 	adapter: PostgresSharingAdapter,
 ): ReturnType<typeof createAdapterContext> {
 	const context = adapterAuthorities.get(adapter);
-	if (!context)
-		throw new TypeError("Protected writes require the original PostgreSQL sharing adapter");
+	if (!context) throw new TypeError("Expected the original PostgreSQL sharing adapter");
 	return context;
 }

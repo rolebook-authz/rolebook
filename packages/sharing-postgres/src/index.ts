@@ -196,6 +196,12 @@ export {
 	createPostgresAuthorizedQueries,
 	type CreatePostgresAuthorizedQueriesOptions,
 } from "./authorized-queries.js";
+export { AuthorizedKeyLimitError } from "@rolebook/sharing";
+export {
+	createPostgresAuthorizedKeyReader,
+	type PostgresAuthorizedKeyReader,
+	type PostgresAuthorizedKeyTransaction,
+} from "./authorized-keys.js";
 export {
 	QueryCloseError,
 	QueryConfigurationError,

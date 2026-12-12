@@ -1,5 +1,5 @@
 import type { AccessListingUnavailableReason } from "./consistent-page-types.js";
-import { MAX_OPAQUE_ID_LENGTH } from "./types.js";
+import { MAX_CANDIDATE_SCAN, MAX_OPAQUE_ID_LENGTH } from "./types.js";
 
 /**
  * Thrown for a listing cursor that cannot be used. Core `listAccessible()` accepts only
@@ -17,6 +17,17 @@ export class InvalidCursorError extends RangeError {
 	) {
 		super(message);
 		this.name = "InvalidCursorError";
+	}
+}
+
+/** The snapshot contains more candidates than a complete authorized key read can examine. */
+export class AuthorizedKeyLimitError extends RangeError {
+	readonly code = "AUTHORIZED_KEY_LIMIT_EXCEEDED" as const;
+	readonly limit = MAX_CANDIDATE_SCAN;
+
+	constructor() {
+		super(`authorized key read exceeds the ${MAX_CANDIDATE_SCAN}-candidate limit`);
+		this.name = "AuthorizedKeyLimitError";
 	}
 }
 

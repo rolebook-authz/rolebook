@@ -95,6 +95,10 @@ export interface PageDeadline {
 }
 
 export interface PageBackendSession {
+	/** Bind driver-specific reads to this exact page. The disposer runs before sealing. */
+	bindPage?(page: ConsistentPage): () => void;
+	/** Replace external team hints with the directory lineage used by this snapshot's SQL. */
+	qualifyBracketedPrincipal?(principal: TenantPrincipal): Promise<TenantPrincipal>;
 	/**
 	 * Open the snapshot. `evaluatedAt` must be a backend-clock instant captured no later than the
 	 * snapshot point. Returns the actor's in-snapshot identity when the plan asked for it, and the
@@ -583,6 +587,14 @@ export function createConsistentPageRunner(
 			}
 			if (opened.actorIneligible === true)
 				principal = Object.freeze({ ...principal, eligible: false });
+			// Compare the original bracket at both ends. Only the decision principal incorporates
+			// the local directory, so team denies, grants and seal dependencies use the same groups.
+			const qualify = session.qualifyBracketedPrincipal;
+			if (first && principal.eligible && qualify) {
+				const qualified = await backendStep(() => qualify.call(session, principal));
+				if (qualified !== principal)
+					principal = validatePrincipal(captureRepresentable(qualified)?.value, captured);
+			}
 			if (captured.policyStore !== undefined && !opened.policyState)
 				pageUnavailable("policy_evidence_missing");
 			const inheritedExpiries = new Set<string>();
@@ -769,10 +781,12 @@ function sessionPage(
 				return snapshots;
 			}),
 	});
+	const unbind = session.bindPage?.(page);
 	return {
 		page,
 		close() {
 			closed = true;
+			unbind?.();
 		},
 	};
 }

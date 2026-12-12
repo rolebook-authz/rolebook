@@ -17,9 +17,56 @@ approval store has its own entry,
 | Commit SQL with a membership change | [Membership transactions](#membership-transactions) · [postgres.js](#rolebooksharing-postgrespostgres-js) |
 | Fence writes and run protected updates | [Fences](#fences) · [Protected application updates](#protected-application-updates) |
 | Query your own tables with authorized paging | [Named authorized queries](#named-authorized-queries) |
+| Join and page content by allowed resource IDs | [Authorized keys](#authorized-keys) |
 | Enable folder inheritance or nested teams | [Inherited access](#inherited-access) · [Nested team commands](#nested-team-commands) |
 | Add delegated workloads or guardrails approval storage | [Delegated authority](#delegated-authority) · [`@rolebook/sharing-postgres/guardrails`](#rolebooksharing-postgresguardrails) |
 | Import an existing role table or coexist with Drizzle/Prisma | [Transactional role-table imports](#transactional-role-table-imports) · [ORM coexistence](#orm-coexistence) |
+
+## Authorized keys
+
+### `createPostgresAuthorizedKeyReader`
+
+```ts api="@rolebook/sharing-postgres"
+function createPostgresAuthorizedKeyReader<TResources extends SharingResourceConfigurations>(options: {
+  readonly sharing: ResourceSharing<TResources>;
+  readonly adapter: PostgresSharingAdapter;
+}): PostgresAuthorizedKeyReader<TResources>;
+```
+
+Pass the original sharing instance and its configured adapter. See the
+[authorized keys guide](/docs/sharing-postgres/authorized-keys) for a tenant-scoped post query.
+
+### `PostgresAuthorizedKeyReader`
+
+```ts api="@rolebook/sharing-postgres"
+interface PostgresAuthorizedKeyReader<TResources extends SharingResourceConfigurations = SharingResourceConfigurations> {
+  read<TType extends ResourceType<TResources>, TResult>(input: {
+    readonly context: TenantContext;
+    readonly type: TType;
+    readonly action: ActionFor<TResources, TType>;
+  }, work: (tx: PostgresAuthorizedKeyTransaction) => Promise<TResult>): Promise<TResult>;
+}
+```
+
+Runs the callback at most once in the strict page transaction. The result is available after
+the seal, commit and any required identity recheck succeed.
+
+### `PostgresAuthorizedKeyTransaction`
+
+```ts api="@rolebook/sharing-postgres"
+interface PostgresAuthorizedKeyTransaction extends Pick<ParameterizedSqlExecutor, "query"> {
+  readonly context: TenantContext;
+  readonly resourceIds: readonly string[];
+  readonly evaluatedAt: string;
+}
+```
+
+Use the captured tenant and complete ID set in every query. An empty set must select zero rows.
+
+### `AuthorizedKeyLimitError`
+
+Re-exported from [`@rolebook/sharing`](/docs/sharing/api-errors#authorizedkeylimiterror).
+More than 2,000 candidates abort the read before application work runs.
 
 ## Membership transactions
 

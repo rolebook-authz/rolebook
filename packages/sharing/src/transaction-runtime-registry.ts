@@ -1,5 +1,6 @@
 /** Internal first-party adapter bridge. No cache reads, refresh, identity I/O or nested transactions. */
 import type { CustomRoleView } from "./custom-roles.js";
+import type { VersionedListing } from "./listing.js";
 import type {
 	ActivePolicyPointer,
 	ExpectedPolicy,
@@ -29,6 +30,11 @@ export interface TransactionRuntimeBuild {
 }
 export interface VersionedTransactionRuntime {
 	readonly policyStore: PolicyStore;
+	/** Use the instance's actual strict listing admission and observation floors. */
+	listingRuntime(): {
+		readonly access: SharingRuntimeView["access"];
+		readonly versioned: VersionedListing;
+	};
 	/**
 	 * The sharing definition's resource catalog, fixed at construction: which adapter and actions
 	 * each resource type configures. Named queries validate their registry against it before

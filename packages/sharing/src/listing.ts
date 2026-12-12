@@ -15,6 +15,7 @@ import type { AccessCursorScope, ListingCursorScope } from "./cursors.js";
 import {
 	AccessibleListingError,
 	AccessListingUnavailableError,
+	AuthorizedKeyLimitError,
 	InvalidCandidatePageError,
 	PolicyUnavailableError,
 } from "./errors.js";
@@ -50,10 +51,9 @@ import type {
 	TenantContext,
 	TenantPrincipal,
 } from "./types.js";
-import { MAX_ACCESS_BATCH_SIZE, MAX_CANDIDATE_HINT_SIZE } from "./types.js";
+import { MAX_ACCESS_BATCH_SIZE, MAX_CANDIDATE_HINT_SIZE, MAX_CANDIDATE_SCAN } from "./types.js";
 
 const MAX_LIST_LIMIT = 100;
-const MAX_CANDIDATE_SCAN = 2_000;
 
 /**
  * Hydrate one candidate batch inside the page's snapshot. Strict: every requested resource must
@@ -146,6 +146,7 @@ interface CandidateScan<TEntry> {
 /** What a scan found, with the raw adapter position the caller seals for its own cursor. */
 interface ScanResult<TEntry> {
 	readonly resources: readonly TEntry[];
+	readonly scanned: number;
 	/** Raw adapter position; never returned to a caller unsealed. */
 	readonly position: string | undefined;
 	readonly exhausted: boolean;
@@ -182,8 +183,8 @@ function captureCandidates(
 /** Capture adapter output once so validation and asynchronous hydration use the same page. */
 function captureCandidatePage(
 	value: unknown,
-	incomingCursor: string | undefined,
 	limit: number,
+	seenCursors: Set<string>,
 ): AccessibleCandidatePage {
 	const page = ownDataRecord(value);
 	const candidates = captureCandidates(page?.candidates, limit);
@@ -192,7 +193,6 @@ function captureCandidatePage(
 	if (!candidates || typeof exhausted !== "boolean") {
 		throw new InvalidCandidatePageError("adapter returned an invalid candidate page");
 	}
-	const seenCursors = new Set(incomingCursor === undefined ? [] : [incomingCursor]);
 	for (const candidate of candidates) {
 		if (seenCursors.has(candidate.cursor)) {
 			throw new InvalidCandidatePageError(
@@ -214,11 +214,30 @@ function captureCandidatePage(
 			"a non-exhausted adapter candidate page must provide an advancing cursor",
 		);
 	}
+	if (nextCursor !== undefined) seenCursors.add(nextCursor);
 	return Object.freeze({
 		candidates,
 		exhausted,
 		...(nextCursor === undefined ? {} : { nextCursor }),
 	});
+}
+
+function listingAction(access: SharingAccess, type: string, action: string) {
+	const configuration = resourceConfiguration(access.resources, type);
+	if (!configuration) {
+		throw new AccessibleListingError(
+			"UNKNOWN_RESOURCE_TYPE",
+			"type must be a resource type configured for sharing",
+		);
+	}
+	const permission = actionPermission(configuration, action);
+	if (!permission) {
+		throw new AccessibleListingError(
+			"UNKNOWN_ACTION",
+			"action must be configured for the requested resource type",
+		);
+	}
+	return { configuration, permission };
 }
 
 function captureListingRequest<TType extends string>(
@@ -244,20 +263,7 @@ function captureListingRequest<TType extends string>(
 			`limit must be between 1 and ${MAX_LIST_LIMIT}`,
 		);
 	}
-	const configuration = resourceConfiguration(access.resources, input.type);
-	if (!configuration) {
-		throw new AccessibleListingError(
-			"UNKNOWN_RESOURCE_TYPE",
-			"type must be a resource type configured for sharing",
-		);
-	}
-	const permission = actionPermission(configuration, input.action);
-	if (!permission) {
-		throw new AccessibleListingError(
-			"UNKNOWN_ACTION",
-			"action must be configured for the requested resource type",
-		);
-	}
+	const { configuration, permission } = listingAction(access, input.type, input.action);
 	const scope: ListingCursorScope = Object.freeze({
 		tenantId: context.tenantId,
 		subject: context.actor,
@@ -357,6 +363,7 @@ async function runCandidateScan<TType extends string, TEntry>(
 	progress: { pages: number },
 ): Promise<ScanResult<TEntry>> {
 	const plan = request.plan(principal);
+	const seenCursors = new Set(scan.cursor === undefined ? [] : [scan.cursor]);
 	// Every candidate rebinds, because each carries its own resource-scoped assignment and
 	// sharing revision, but the principal's own assignments are identical across all of them.
 	// Snapshotting them once lets each bind reuse the validated copy instead of deep-copying the
@@ -405,7 +412,7 @@ async function runCandidateScan<TType extends string, TEntry>(
 			...(scan.cursor !== undefined ? { cursor: scan.cursor } : {}),
 			limit: candidateLimit,
 		});
-		const page = captureCandidatePage(adapterPage, scan.cursor, candidateLimit);
+		const page = captureCandidatePage(adapterPage, candidateLimit, seenCursors);
 		// Inside one snapshot an unaddressable or repeated candidate is corrupt evidence: skipping it
 		// could claim a completeness the snapshot does not have. Refused before anything is hydrated.
 		const offered = new Set<string>();
@@ -441,18 +448,20 @@ async function runCandidateScan<TType extends string, TEntry>(
 
 	return {
 		resources: Object.freeze(scan.resources),
+		scanned: scan.scanned,
 		position: scan.cursor,
 		exhausted: scan.exhausted,
 	};
 }
 
-async function scanAccessiblePages<TType extends string>(
+function scanAllowed<TType extends string, TEntry>(
 	access: SharingAccess,
 	context: TenantContext,
-	request: ListingRequest<TType>,
+	request: Omit<ListingRequest<TType>, "scope">,
 	principal: TenantPrincipal,
-): Promise<AccessiblePage<TType>> {
-	const scan = await scanCandidatePages(
+	project: (resource: ResourceKey<TType>, state: SharingAccessSnapshot) => TEntry,
+): Promise<ScanResult<TEntry>> {
+	return scanCandidatePages(
 		context,
 		{
 			type: request.type,
@@ -479,11 +488,22 @@ async function scanAccessiblePages<TType extends string>(
 				});
 				const outcome = canonicalOutcome(decision);
 				if (outcome === undefined) pageFault(decision);
-				return outcome ? Object.freeze({ resource, snapshot: state.resource }) : undefined;
+				return outcome ? project(resource, state) : undefined;
 			},
 		},
 		principal,
 		access.diagnostics ? { sink: access.diagnostics, listing: "listAccessible" } : undefined,
+	);
+}
+
+async function scanAccessiblePages<TType extends string>(
+	access: SharingAccess,
+	context: TenantContext,
+	request: ListingRequest<TType>,
+	principal: TenantPrincipal,
+): Promise<AccessiblePage<TType>> {
+	const scan = await scanAllowed(access, context, request, principal, (resource, state) =>
+		Object.freeze({ resource, snapshot: state.resource }),
 	);
 	// The raw position is often the ID of the last candidate scanned, which may be one the actor
 	// was denied, so the caller only ever receives it sealed.
@@ -495,6 +515,52 @@ async function scanAccessiblePages<TType extends string>(
 		exhausted: scan.exhausted,
 		...(access.policyVersion === undefined ? {} : { policyVersion: access.policyVersion }),
 	});
+}
+
+/** One complete scan and the driver's application query share the same open, unsealed page. */
+export async function withAuthorizedKeys<T>(
+	access: SharingAccess,
+	context: TenantContext,
+	type: string,
+	action: string,
+	adapter: SharingAdapter,
+	versioned: VersionedListing | undefined,
+	operation: (page: ConsistentPage, ids: readonly string[], context: TenantContext) => Promise<T>,
+): Promise<T> {
+	const configured = listingAction(access, type, action);
+	if (configured.configuration.adapter !== adapter)
+		throw new TypeError("Authorized key read requires the configured resource adapter");
+	return strictPage(
+		access,
+		context,
+		type,
+		versioned,
+		async (runtime, configuration, principal, page) => {
+			if (!page) pageUnavailable("snapshot_unavailable");
+			if (!principal) return operation(page, Object.freeze([]), context);
+			// A full final batch is conclusive only with the driver's same-snapshot lookahead.
+			const scan = await scanAllowed(
+				runtime,
+				context,
+				{
+					type,
+					configuration,
+					permission: configured.permission,
+					limit: MAX_CANDIDATE_SCAN,
+					position: undefined,
+				},
+				principal,
+				(resource) => resource.id,
+			);
+			if (!scan.exhausted) {
+				if (scan.scanned !== MAX_CANDIDATE_SCAN) pageUnavailable("snapshot_unavailable");
+				throw new AuthorizedKeyLimitError();
+			}
+			return operation(page, scan.resources, context);
+		},
+		// Once application code may have run, repeating the callback would be unsafe.
+		1,
+	);
 }
 
 /**
@@ -706,7 +772,9 @@ async function strictPage<T>(
 		runtime: SharingAccess,
 		configuration: SharingResourceConfiguration,
 		principal: TenantPrincipal | undefined,
+		page?: ConsistentPage,
 	) => T | Promise<T>,
+	maxAttempts = MAX_ACCESS_PAGE_ATTEMPTS,
 ): Promise<T> {
 	const configured = resourceConfiguration(access.resources, type) as SharingResourceConfiguration;
 	// A context that cannot name a tenant or actor resolves no principal: an empty page, as before,
@@ -732,7 +800,7 @@ async function strictPage<T>(
 	registerPageInheritance(input, bindingOf(access.resources));
 	let last: AccessListingUnavailableError["reason"] = "changed";
 	let everyUnrepresentable = true;
-	for (let attempt = 0; attempt < MAX_ACCESS_PAGE_ATTEMPTS; attempt += 1) {
+	for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
 		try {
 			const runPage = run as NonNullable<SharingAdapter["runConsistentPage"]>;
 			let observed: ObservedPolicy | undefined;
@@ -787,6 +855,7 @@ async function decidePage<T>(
 		runtime: SharingAccess,
 		configuration: SharingResourceConfiguration,
 		principal: TenantPrincipal | undefined,
+		page?: ConsistentPage,
 	) => T | Promise<T>,
 	observe: (state: ObservedPolicy) => void,
 ): Promise<T> {
@@ -853,7 +922,7 @@ async function decidePage<T>(
 		resources: Object.freeze({ ...runtime.resources, [type]: scoped }),
 		clock: Object.freeze({ now: () => new Date(instant) }),
 	});
-	return operation(pinned, scoped, principal);
+	return operation(pinned, scoped, principal, page);
 }
 
 /**

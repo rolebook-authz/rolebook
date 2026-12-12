@@ -761,6 +761,12 @@ behavior without coupling the runtime adapter to a driver.
 
 ## Strict listing pages
 
+To join, sort and page application content by the complete set of authorized resource IDs, use
+[`createPostgresAuthorizedKeyReader`](https://rolebook.dev/docs/sharing-postgres/authorized-keys).
+Its callback runs on the same checked snapshot as the decisions. Scope your query to both
+`tx.context.tenantId` and `tx.resourceIds` and keep rows private until the read resolves.
+More than 2,000 candidates, including denials, raise `AuthorizedKeyLimitError` before the callback.
+
 `listAccess()` and `listAccessible()` read every page inside one checked `SERIALIZABLE READ ONLY`
 transaction on the `createPgExecutor` pool (see `@rolebook/sharing`, "One consistent snapshot per
 page"). In order, inside that transaction: `evaluatedAt` = `transaction_timestamp()` truncated to

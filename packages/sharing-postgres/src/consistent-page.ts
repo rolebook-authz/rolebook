@@ -25,6 +25,7 @@ import type { ResourceRef } from "@rolebook/core";
  */
 import {
 	ConsistencyUnavailableError,
+	type ConsistentPage,
 	InvalidCursorError,
 	type TenantIdentityAdapter,
 } from "@rolebook/sharing";
@@ -42,7 +43,10 @@ import {
 import { readPostgresAuthorizationClock } from "./authorization-clock.js";
 import { type PostgresEligibilityReader, readOnlyEligibilityOf } from "./eligibility.js";
 import { PolicyStoreRowError, PostgresSharingRowError } from "./errors.js";
-import { qualifyPostgresResolvedPrincipal } from "./group-graph-fence.js";
+import {
+	qualifyPostgresGraphPrincipal,
+	qualifyPostgresResolvedPrincipal,
+} from "./group-graph-fence.js";
 import {
 	postgresHierarchyReadConfiguration,
 	postgresTenantEnrolled,
@@ -58,6 +62,26 @@ import { getPostgresPolicyAuthority, type PostgresPolicyAuthority } from "./poli
 import { listCandidatesInTransaction, readQueryAccessBatchInTransaction } from "./reads.js";
 import type { ParameterizedSqlExecutor, SerializablePostgresTransaction } from "./sql.js";
 import type { PostgresAdapterContext } from "./statements.js";
+
+// Only an original page from this adapter can supply the query used for an authorized key read.
+const pageTransactions = new WeakMap<
+	ConsistentPage,
+	{
+		readonly context: PostgresAdapterContext;
+		readonly query: ParameterizedSqlExecutor["query"];
+		readonly signal: AbortSignal;
+	}
+>();
+
+export function postgresPageQuery(
+	page: ConsistentPage,
+	context: PostgresAdapterContext,
+): { query: ParameterizedSqlExecutor["query"]; signal: AbortSignal } {
+	const binding = pageTransactions.get(page);
+	if (!binding || binding.context !== context) return pageUnavailable("capability_missing");
+	if (binding.signal.aborted) return pageUnavailable("session_expired");
+	return binding;
+}
 
 /**
  * Strict listing identity for a PostgreSQL adapter. `source` is the exact identity adapter object
@@ -195,6 +219,17 @@ export function postgresPageBackend(
 			const principals = new Map<string, ResourceRef>();
 			const tx = () => transaction ?? pageUnavailable("snapshot_unavailable");
 			return {
+				qualifyBracketedPrincipal: (principal) =>
+					qualifyPostgresGraphPrincipal(context, tx(), input.tenantId, principal),
+				bindPage(page) {
+					const current = tx();
+					pageTransactions.set(page, {
+						context,
+						query: current.query.bind(current),
+						signal: deadline.signal,
+					});
+					return () => pageTransactions.delete(page);
+				},
 				async begin() {
 					transaction = await lease.begin();
 					// The first statement after the verified BEGIN, before every authority read:

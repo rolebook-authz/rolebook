@@ -488,6 +488,8 @@ export const MAX_AUDIT_EVENT_ID_LENGTH = 256;
 
 /** Maximum resource IDs accepted by one `readAccessBatch` adapter call. */
 export const MAX_ACCESS_BATCH_SIZE = 200;
+/** Includes denied resources. A complete key read cannot continue in a second snapshot. */
+export const MAX_CANDIDATE_SCAN = 2_000;
 /** Rolebook's global assignment limit; bounds complete direct-resource candidate hints. */
 export const MAX_CANDIDATE_HINT_SIZE = 256;
 

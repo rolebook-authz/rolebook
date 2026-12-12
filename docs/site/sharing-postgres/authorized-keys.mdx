@@ -1,0 +1,96 @@
+---
+title: Query content with authorized keys
+description: Filter, join, and page your own content by the complete set of readable containers in one PostgreSQL snapshot.
+---
+
+To show the newest posts across every project a person can read, filter by project access
+**before** applying the post order and page limit. `createPostgresAuthorizedKeyReader` checks one
+action on one resource type for the authenticated actor. Your callback gets every allowed ID
+and a query handle for the same PostgreSQL snapshot. Rolebook runs the policy in Core. Your SQL
+controls which posts to select and how to order them.
+
+## Read a page of posts
+
+Use the original `createSharing` or `createVersionedSharing` instance and its exact project adapter.
+The adapter needs the [strict page configuration](/docs/sharing/listing#what-a-consistent-page-requires),
+including a checked `createPgExecutor(pool)` and `text` tenant and resource ID columns. A versioned
+policy store must share that executor object. Casting a UUID in the post query cannot change the
+adapter's key descriptors. An app using postgres.js elsewhere can dedicate a checked `pg` pool
+to the whole protected read.
+
+This example assumes a project's read permission grants access to the selected post columns.
+Check any independent permissions on rows, fields or member lists separately.
+
+```ts
+import type { ResourceSharing, SharingResourceConfigurations, TenantContext } from "@rolebook/sharing";
+import {
+  createPostgresAuthorizedKeyReader,
+  type PostgresSharingAdapter,
+} from "@rolebook/sharing-postgres";
+
+declare const sharing: ResourceSharing<SharingResourceConfigurations>;
+declare const adapter: PostgresSharingAdapter;
+declare const context: TenantContext; // From the authenticated server request.
+declare const offset: number; // Validated nonnegative page offset.
+
+const reader = createPostgresAuthorizedKeyReader({ sharing, adapter });
+const posts = await reader.read(
+  { context, type: "project", action: "read" },
+  async (tx) => {
+    const result = await tx.query(
+      `SELECT p.project_id, p.id, p.title, p.created_at
+       FROM posts AS p
+       JOIN projects AS project
+         ON project.tenant_id = p.tenant_id AND project.id = p.project_id
+       WHERE p.tenant_id = $1 AND p.project_id = ANY($2::text[])
+       ORDER BY p.created_at DESC, p.project_id, p.id
+       LIMIT 25 OFFSET $3`,
+      [tx.context.tenantId, tx.resourceIds, offset],
+    );
+    return result.rows;
+  },
+);
+// Only now send the buffered posts to the client.
+```
+
+Keep the tenant and the resource ID together on every join. Always apply both predicates,
+even when the ID array is empty. `ANY` with an empty array selects zero rows. A genuinely
+ineligible actor gets an empty array. Missing identity, eligibility or policy evidence fails the
+read. An applicable deny wins. A false conditional allow grants nothing, and another applicable
+allow can still grant access.
+
+## What counts toward the limit
+
+Each call can examine **2,000 distinct candidates**, including denied ones, in batches of at most
+200. Rolebook checks for another candidate in the same snapshot. Exactly 2,000 can succeed.
+At 2,001, [`AuthorizedKeyLimitError`](/docs/sharing/api-errors#authorizedkeylimiterror)
+rejects the read before the callback runs. Never catch this error and fall back to an
+unfiltered query. Repeated candidates, stalled cursors and missing hydrated rows also fail the
+read. The separate 256-assignment hint bound still applies.
+
+A tenant-wide assignment that can grant the action on whole resources makes **every initialized
+project in that tenant** a candidate. The planner ignores rule conditions when choosing candidates.
+For example, a public-project rule can reach the limit with one public project and 2,000 private
+ones. A SQL `LIMIT 25` on posts has no effect on that count. Each call to
+[`listAccessible`](/docs/sharing/listing) opens a fresh snapshot, so collecting successive
+pages cannot provide the same guarantee.
+
+## Keep results private until the read resolves
+
+Rolebook opens one checked `SERIALIZABLE READ ONLY` transaction. It accepts no caller-supplied
+transaction. The principal, tenant eligibility, versioned policy and custom roles, candidates,
+decisions and application rows share one read point. Use `tx.evaluatedAt` for application time
+comparisons that need Rolebook's evaluation instant. Run all SQL through `tx.query`. A separate
+pool or ORM connection loses the snapshot.
+
+Use trusted server SQL with bound values. The handle accepts one `SELECT` or `WITH` statement
+per call and checks for transaction control and batches. It cannot enforce your tenant predicates
+or sandbox SQL functions. Await each query in sequence. A failed, concurrent or pending query
+aborts the read, even if the callback catches the error. The handle closes with the callback.
+
+The callback runs at most once. Buffer privately and return the result. Streaming rows, sending a
+response or filling a shared cache inside the callback can disclose data even if the read later
+fails. The two-second strict page deadline includes application work. Rolebook checks expiry
+dependencies again after your last query and releases the result only after the final seal,
+successful commit and any required identity recheck. On failure discard all buffered data.
+The next read opens a fresh snapshot. A write needs its own authorization.

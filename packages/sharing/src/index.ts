@@ -33,6 +33,7 @@ export type {
 export {
 	AccessibleListingError,
 	AccessListingUnavailableError,
+	AuthorizedKeyLimitError,
 	AuditHistoryError,
 	InvalidCandidatePageError,
 	InvalidCursorError,
