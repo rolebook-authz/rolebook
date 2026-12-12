@@ -1,6 +1,6 @@
 ---
 title: Testing your integration
-description: Table-driven policy tests, decision suites as JSON, explain-based debugging, sharing with the in-memory adapter, the adapter contracts, and testing providers for the decision service and offline snapshots.
+description: Table-driven policy tests, decision suites as JSON, explain-based debugging, sharing with the in-memory adapter, the adapter contracts, authorized-list comparisons, and testing providers for the decision service and offline snapshots.
 ---
 
 ## Test the policy as a table
@@ -247,6 +247,14 @@ PostgreSQL server, and against a file-backed SQLite database through the worker-
 same for your own adapter: run the contracts on the database and the executor you deploy, and add tests for
 your transactions, locks, and concurrent writers. A green run on a substitute database or a different
 executor does not qualify the production configuration.
+
+## Check an authorized list
+
+If your application has its own list endpoint, such as "the documents this user can read", compare it with
+your point decisions using the [query testkit](/docs/query-testkit). You give it an independent reference
+that enumerates every row of the tenant and loads each row with your point endpoint's loader. It then
+compares the list's keys, order, totals and failures with a Rolebook check on every row. Write the
+reference separately from the list: a fault in a shared query or loader passes on both sides.
 
 ## Test what you supply to the decision service and offline snapshots
 

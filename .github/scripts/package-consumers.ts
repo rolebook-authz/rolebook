@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { satisfies } from "semver";
+import { queryCoreVersion, stageCorePeer } from "./query-consumer";
 import { nonWorkspaceDirectories } from "./selection";
 
 type ExportFixture = {
@@ -488,7 +489,7 @@ export type NormalPeerRecipe = {
 	readonly fixtures: readonly string[];
 	/** Matrix entry fixtures that must fail with `text`, proving the check sees a missing peer. */
 	readonly control?: { readonly entries: readonly EntryRef[]; readonly text: string };
-	readonly types?: readonly string[];
+	readonly compilerOptions?: Readonly<Record<string, unknown>>;
 	/** Packages that must not be anywhere in the installed tree. */
 	readonly absent: readonly string[];
 };
@@ -499,7 +500,7 @@ export type NormalPeerRecipe = {
  * is an `overrides` entry, standing in for the registry, so a transitive dependency resolves to
  * this checkout and a package nothing needs is never installed.
  */
-export const NORMAL_PEER_RECIPES: readonly NormalPeerRecipe[] = (
+const sharingNormalPeerRecipes: readonly NormalPeerRecipe[] = (
 	["postgres", "sqlite"] as const
 ).flatMap((dialect): NormalPeerRecipe[] => {
 	const adapter = `@rolebook/sharing-${dialect}`;
@@ -546,11 +547,56 @@ export const NORMAL_PEER_RECIPES: readonly NormalPeerRecipe[] = (
 			externals: ["better-auth", "bun-types"],
 			entries: [],
 			fixtures: [`better-auth-${dialect}-only.ts`, `better-auth-${dialect}-entry.ts`],
-			types: ["node", "bun-types"],
+			compilerOptions: { types: ["node", "bun-types"] },
 			absent: ["@rolebook/guardrails", ...unused],
 		},
 	];
 });
+
+export const NORMAL_PEER_RECIPES: readonly NormalPeerRecipe[] = [
+	...sharingNormalPeerRecipes,
+	{
+		label: "recipe-core-query-analysis",
+		trigger: "@rolebook/core",
+		packages: ["@rolebook/core"],
+		externals: [],
+		entries: [
+			["@rolebook/core", "."],
+			["@rolebook/core", "./query-analysis"],
+		],
+		fixtures: ["core-query-analysis.ts"],
+		absent: [
+			"@rolebook/query-postgres",
+			"@rolebook/sharing",
+			"@rolebook/guardrails",
+			"@rolebook/teams",
+			...UI_PACKAGES,
+		],
+	},
+	{
+		label: "recipe-query-postgres",
+		trigger: "@rolebook/query-postgres",
+		packages: ["@rolebook/core", "@rolebook/query-postgres"],
+		externals: ["pg"],
+		entries: [["@rolebook/query-postgres", "."]],
+		fixtures: ["query-postgres.ts"],
+		// Re-exported executors must have portable declarations in both resolutions.
+		compilerOptions: {
+			noEmit: false,
+			declaration: true,
+			emitDeclarationOnly: true,
+			outDir: "declarations",
+		},
+		absent: [
+			"@rolebook/query-testkit",
+			"@rolebook/sharing",
+			"@rolebook/sharing-postgres",
+			"@rolebook/guardrails",
+			"@rolebook/teams",
+			...UI_PACKAGES,
+		],
+	},
+];
 
 function typecheck(
 	tsc: string,
@@ -623,6 +669,10 @@ export async function verifyPackageConsumers(options: {
 			selected = chosen.length === 0 ? [] : [...packages];
 			skipped = chosen.length === 0;
 		}
+		const names = new Set(selected.map((pkg) => pkg.name));
+		const candidate = await queryCoreVersion(root, names);
+		const core = byName.get("@rolebook/core");
+		if (candidate && core) core.manifest.version = candidate;
 		if (!skipped) {
 			failures.push(...peerRangeFailures(selected, matrix.externalPeers));
 			failures.push(...dependencyRangeFailures(packages, selected));
@@ -656,14 +706,15 @@ export async function verifyPackageConsumers(options: {
 			}
 		}
 		if (failures.length > 0) throw new Error(failures.join("\n"));
-		const ordered = buildOrder(packages, new Set(selected.map((pkg) => pkg.name)));
+		const ordered = buildOrder(packages, names);
 		for (const pkg of ordered) {
 			const built = spawn(process.execPath, ["run", "build"], join(root, pkg.directory));
 			exitCodes[`build:${pkg.name}`] = built.exitCode;
 			if (built.exitCode !== 0) {
 				throw new Error(`${pkg.name}: build failed\n${built.stderr || built.stdout}`);
 			}
-			const tarball = pack(root, pkg, join(directory, "tarballs"));
+			const archive = pack(root, pkg, join(directory, "tarballs"));
+			const tarball = candidate && pkg === core ? stageCorePeer(archive, candidate) : archive;
 			const packedManifest = JSON.parse(
 				spawn("tar", ["-xOf", tarball, "package/package.json"], root).stdout,
 			) as Manifest;
@@ -975,7 +1026,6 @@ export async function verifyPackageConsumers(options: {
 						{ required: recipe.packages, absent: recipe.absent },
 					),
 				);
-			const compilerOptions = recipe.types ? { types: recipe.types } : undefined;
 			check(
 				recipe.label,
 				consumer,
@@ -989,7 +1039,7 @@ export async function verifyPackageConsumers(options: {
 					})),
 				],
 				false,
-				compilerOptions,
+				recipe.compilerOptions,
 			);
 			if (recipe.control)
 				check(
@@ -997,7 +1047,7 @@ export async function verifyPackageConsumers(options: {
 					consumer,
 					entryFixtures(recipe.control.entries),
 					true,
-					compilerOptions,
+					recipe.compilerOptions,
 					recipe.control.text,
 				);
 		}

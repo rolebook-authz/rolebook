@@ -36,6 +36,7 @@ describe("@rolebook/core/authoring package entry", () => {
 			"./middleware/express",
 			"./middleware/fastify",
 			"./authoring",
+			"./query-analysis",
 		]);
 	});
 

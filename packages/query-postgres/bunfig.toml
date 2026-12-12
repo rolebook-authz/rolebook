@@ -1,0 +1,7 @@
+env = false
+
+[test]
+# The admission paths require the real PostgreSQL contracts.
+coverageThreshold = { lines = 0.98, functions = 1.0 }
+coverageSkipTestFiles = true
+coveragePathIgnorePatterns = ["../../dist/**", "../query-testkit/dist/**", "dist/**", "tests/**"]

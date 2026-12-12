@@ -2,12 +2,14 @@
  * Checks what each publishable package would put on npm. Run it after building every package:
  * a tarball may hold only the manifest, licence files, READMEs, built output in dist/, (for the
  * root) the security policy and the three public docs the README and SECURITY.md link to, and
- * (for packages/http) openapi.json and (for packages/scalars-p1) the public P1 fixture corpus.
+ * (for packages/http) openapi.json, (for packages/scalars-p1) the public P1 fixture corpus and
+ * (for packages/query-testkit) the packaged broken examples under fixtures/broken, which it must
+ * hold in full: the nine examples and application.ts.
  * Source, tests, config, and the internal specs and research
  * notes under docs/ must never ship.
  */
 
-import { publicationFileAllowed } from "./publication-files.ts";
+import { missingPublicationFiles, publicationFileAllowed } from "./publication-files.ts";
 
 type Manifest = {
 	name?: string;
@@ -50,10 +52,8 @@ for (const directory of directories.sort()) {
 		continue;
 	}
 	const files = [...pack.stdout.toString().matchAll(/^packed \S+ (.+)$/gm)].map((line) => line[1]);
-	for (const required of ["LICENSE", "NOTICE", "README.md", "package.json"]) {
-		if (!files.includes(required))
-			failures.push(`${label}: ${required} is missing from the tarball`);
-	}
+	for (const required of missingPublicationFiles(directory, files))
+		failures.push(`${label}: ${required} is missing from the tarball`);
 	if (!files.some((file) => file.startsWith("dist/"))) {
 		failures.push(`${label}: dist/ is missing from the tarball (build first)`);
 	}

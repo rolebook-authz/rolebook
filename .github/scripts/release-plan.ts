@@ -28,7 +28,7 @@ import { readChangesets } from "@changesets/read";
 import type { NewChangeset, PackageJSON, ReleasePlan } from "@changesets/types";
 import { getPackages } from "@manypkg/get-packages";
 import { satisfies } from "semver";
-import { publicationFileAllowed } from "./publication-files.js";
+import { missingPublicationFiles, publicationFileAllowed } from "./publication-files.js";
 
 const DEPENDENCY_FIELDS = [
 	"dependencies",
@@ -495,6 +495,11 @@ export async function loadReleasePlan(source: string): Promise<{
 			throw new Error(`release plan refused: ${(configResult.errors ?? []).join("; ")}`);
 		}
 		const changesets = await readChangesets(staging);
+		// Preparation consumes every changeset, including empty ones. Preserve
+		// explicit deferrals in status and stop before generating any artifacts.
+		const deferred = changesets
+			.filter((c) => c.releases.length === 0 && c.summary.trim().startsWith("defer:"))
+			.map((c) => `${c.id}: ${c.summary.trim()}`);
 		const { bumps, initial } = splitInitialChangesets(changesets);
 		const assembled = assembleReleasePlan(bumps, found, configResult.config, undefined);
 		const manifests = new Map<string, Manifest>();
@@ -503,7 +508,13 @@ export async function loadReleasePlan(source: string): Promise<{
 		reviewReleasePlan(releases, manifests);
 		assertRolebookIsVisible(new Set(found.packages.map((pkg) => pkg.packageJson.name)), entries);
 		return {
-			document: { schemaVersion: 1, staged: !seesRoot, seesRoot, releases },
+			document: {
+				schemaVersion: 1,
+				staged: !seesRoot,
+				seesRoot,
+				releases,
+				...(deferred.length ? { refused: deferred.join("\n") } : {}),
+			},
 			entries,
 			staging,
 			bumps,
@@ -757,6 +768,8 @@ export async function prepareRelease(source: string, out: string): Promise<Relea
 		// the archived `sourceCommit` tree so concurrent edits in `source` never enter artifacts.
 		const loaded = await loadReleasePlan(baseline);
 		loadedStaging = loaded.staging;
+		if (loaded.document.refused)
+			throw new Error(`release plan refused: ${loaded.document.refused}`);
 		if (loaded.document.releases.length === 0) {
 			mkdirSync(output, { recursive: true });
 			const document = { ...loaded.document, sourceCommit };
@@ -837,6 +850,11 @@ export async function prepareRelease(source: string, out: string): Promise<Relea
 				)
 					throw new Error(`release plan refused: ${file} must not be published`);
 			}
+			const contents = files.map((file) => file.slice("package/".length));
+			for (const required of missingPublicationFiles(release.directory, contents))
+				throw new Error(
+					`release plan refused: ${required} is missing from the ${release.name} tarball`,
+				);
 			const listed = spawnSync("tar", ["-xOf", join(packedDir, tarball), "package/package.json"], {
 				encoding: "utf8",
 			});

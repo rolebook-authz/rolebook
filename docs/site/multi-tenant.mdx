@@ -159,6 +159,10 @@ export async function visibleDocuments(tenantId: string, userId: string, candida
 
 Each candidate must itself come from a tenant-scoped loader such as `loadDocument` above.
 
+For PostgreSQL tables your application owns, [Authorized lists](/docs/authorized-lists) shows how
+to load membership, check each row and return a page with an exact total on one snapshot.
+See the [query-postgres API](/docs/api/query-postgres) for the registration and cursor contract.
+
 For listings that must page through large tables, private resources shared per user, and invitations, use
 the [sharing packages](/docs/sharing): they own the storage, candidate queries, and transactional fences.
 

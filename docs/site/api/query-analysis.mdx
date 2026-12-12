@@ -1,0 +1,96 @@
+---
+title: "@rolebook/core/query-analysis"
+description: Inspect the scopes and conditions that can affect whole-resource checks for a list.
+---
+
+This entry point is in the [source build](/docs/installation#build-from-source) for Core 1.1.0.
+Core 1.0.0 does not export it.
+
+Use this optional entry point on the server to find which assignment scopes and policy
+conditions a list may need to account for. The result can contain deny-only scopes, policy
+literals and identifiers. Keep it private. **Only a point check can grant access.** Analysis
+produces no SQL and makes no decision.
+
+## `analyzeListRelevance`
+
+```ts api="@rolebook/core/query-analysis"
+function analyzeListRelevance(policy: RolebookPolicy, binding: BindInput, permission: string): ListRelevance;
+```
+
+Pass a concrete whole-resource permission and the same complete, tenant-scoped binding you use
+for point checks. For example, a team member may read documents they own in a particular folder.
+
+```ts
+import { definePolicy } from "@rolebook/core";
+import { analyzeListRelevance } from "@rolebook/core/query-analysis";
+
+const policy = definePolicy({
+  resources: {
+    folder: { actions: ["read"] },
+    document: { parent: "folder", actions: ["read"] },
+  },
+  roles: {
+    reader: {
+      scope: "folder",
+      rules: [{
+        effect: "allow", permission: "document:read",
+        where: { fact: "subject.id", operator: "equals", value: { fact: "resource.ownerId" } },
+      }],
+    },
+  },
+});
+const team = { type: "team", id: "design" };
+const folder = { type: "folder", id: "drafts" };
+const result = analyzeListRelevance(policy, {
+  subject: { type: "user", id: "alice" },
+  principals: [team],
+  assignments: [{
+    subject: team, role: "reader",
+    scope: { resource: folder, appliesTo: "descendants" },
+  }],
+}, "document:read");
+
+if (!result.valid) throw new Error(result.code);
+// result.scopes contains the drafts folder.
+// result.conditions contains the full comparison, including resource.ownerId.
+```
+
+An invalid policy throws [`PolicyError`](/docs/api#policyerror). Other input failures follow
+bound [`allowedScopes`](/docs/api#allowedscopes) in order. Core checks the binding shape,
+including subject, principals, assignments and context, then the permission, then role names
+and scopes across **all** assignments. An unknown role on another subject still returns
+`{ valid: false, code: "UNKNOWN_ROLE" }`. The other codes are `INVALID_SUBJECT`,
+`INVALID_ASSIGNMENT` and `INVALID_REQUEST`. A wildcard request is invalid.
+
+## `ListRelevance`
+
+```ts api="@rolebook/core/query-analysis"
+type ListRelevance =
+  | { readonly valid: false; readonly code: ScopeFilterInvalidCode }
+  | { readonly valid: true; readonly conditions: readonly PolicyCondition[];
+      readonly scopes: readonly ResourceRef[] };
+```
+
+The result is deeply frozen. The two arrays describe separate sets of observations. Their
+positions do not correspond.
+
+- `scopes` contains each distinct resource reference with a potentially matching rule, even
+  an unconditional rule. Core matches the subject and flat principals by type and ID. Both
+  `self` and `descendants` count at the target type. Only `descendants` counts at a strict
+  ancestor type. A recursive target may itself have same-type ancestors. References sort by
+  type, then ID, in UTF-16 code unit order.
+- `conditions` contains one intact condition tree per distinct conditional rule, sorted by
+  defining rule ID (`role:index`) in UTF-16 code unit order. Inheriting one rule twice adds
+  it once. Two rules with equal conditions contribute two entries. Core includes inherited
+  rules, wildcard actions and field-restricted denies. Field-restricted allows cannot grant a
+  whole-resource request and are excluded.
+
+Core evaluates no conditions here, even when the binding alone determines the answer.
+A matching deny does not hide other rules. The 64-entry explanation limit does not apply.
+Empty conditions can still leave scope-dependent access. Use [`allowedScopes`](/docs/api#allowedscopes)
+to narrow candidate rows and [`check`](/docs/api#check) on each trusted row before disclosure.
+
+The [PostgreSQL database executor](/docs/api/query-postgres#databaseoptions) uses these
+observations to group equivalent resources. It separately proves whole-row validity and
+runs a full Core check on a representative of every class. A condition outside its supported
+profile can appear in analysis and still cause a list to fail with `PLAN_UNSUPPORTED`.

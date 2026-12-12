@@ -252,6 +252,32 @@
         "@rolebook/core": "^1.0.0",
       },
     },
+    "packages/query-postgres": {
+      "name": "@rolebook/query-postgres",
+      "version": "1.0.0",
+      "dependencies": {
+        "@types/pg": "^8.23.1",
+      },
+      "devDependencies": {
+        "@rolebook/query-testkit": "workspace:*",
+        "pg": "^8.23.1",
+      },
+      "peerDependencies": {
+        "@rolebook/core": "^1.1.0",
+        "pg": "^8.23.1",
+      },
+    },
+    "packages/query-testkit": {
+      "name": "@rolebook/query-testkit",
+      "version": "1.0.0",
+      "devDependencies": {
+        "@types/pg": "^8.23.1",
+        "pg": "^8.23.1",
+      },
+      "peerDependencies": {
+        "@rolebook/core": "^1.0.0",
+      },
+    },
     "packages/react": {
       "name": "@rolebook/react",
       "version": "1.2.0",
@@ -764,6 +790,10 @@
     "@rolebook/migrate": ["@rolebook/migrate@workspace:packages/migrate"],
 
     "@rolebook/offline": ["@rolebook/offline@workspace:packages/offline"],
+
+    "@rolebook/query-postgres": ["@rolebook/query-postgres@workspace:packages/query-postgres"],
+
+    "@rolebook/query-testkit": ["@rolebook/query-testkit@workspace:packages/query-testkit"],
 
     "@rolebook/react": ["@rolebook/react@workspace:packages/react"],
 
@@ -1511,27 +1541,11 @@
 
     "@prisma/get-platform/@prisma/debug": ["@prisma/debug@7.2.0", "", {}, "sha512-YSGTiSlBAVJPzX4ONZmMotL+ozJwQjRmZweQNIq/ER0tQJKJynNkRB3kyvt37eOfsbMCXk3gnLF6J9OJ4QWftw=="],
 
-    "@rolebook/cli/@rolebook/core": ["@rolebook/core@root:", {}],
+    "@rolebook/query-postgres/@rolebook/core": ["@rolebook/core@root:", {}],
 
-    "@rolebook/connector/@rolebook/core": ["@rolebook/core@root:", {}],
-
-    "@rolebook/connector-protocol/@rolebook/core": ["@rolebook/core@root:", {}],
-
-    "@rolebook/decision-service/@rolebook/core": ["@rolebook/core@root:", {}],
-
-    "@rolebook/example-sharing-hono-sqlite/@rolebook/core": ["@rolebook/core@root:", {}],
-
-    "@rolebook/migrate/@rolebook/core": ["@rolebook/core@root:", {}],
-
-    "@rolebook/offline/@rolebook/core": ["@rolebook/core@root:", {}],
-
-    "@rolebook/sharing-clerk/@rolebook/core": ["@rolebook/core@root:", {}],
+    "@rolebook/query-testkit/@rolebook/core": ["@rolebook/core@root:", {}],
 
     "@rolebook/sharing-sqlite/@libsql/client": ["@libsql/client@0.17.4", "", { "dependencies": { "@libsql/core": "^0.17.4", "@libsql/hrana-client": "^0.10.0", "js-base64": "^3.7.5", "libsql": "^0.5.28", "promise-limit": "^2.7.0" } }, "sha512-lYayFWasDV78A+TjlEhr6ubb3odBV6OHjb+wdp8VQcyWWAEIjuwbCHaraEUS4m4yWoo0BvZo96It4VdzZRmRWw=="],
-
-    "@rolebook/sharing-workos/@rolebook/core": ["@rolebook/core@root:", {}],
-
-    "@rolebook/skills-bundle/@rolebook/core": ["@rolebook/core@root:", {}],
 
     "@visx/vendor/d3-array": ["d3-array@3.2.1", "", { "dependencies": { "internmap": "1 - 2" } }, "sha512-gUY/qeHq/yNqqoCKNq4vtpFLdoCdvyNpWoC/KNjhGbhDuQpAM9sIQQKkXSNpXa9h5KySs/gzm7R88WkUutgwWQ=="],
 

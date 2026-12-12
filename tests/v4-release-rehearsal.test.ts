@@ -407,7 +407,12 @@ beforeEach(() => {
 	Object.assign(planner, {
 		loadReleasePlan: async () => ({
 			staging: join(host.home, "staging"),
-			document: host.docs ? { ...plan, releases: [] } : plan,
+			document:
+				host.fault === "deferred"
+					? { ...plan, refused: "pending predecessor" }
+					: host.docs
+						? { ...plan, releases: [] }
+						: plan,
 		}),
 		prepareRelease: async (_dir: string, out: string) => {
 			host.release(out);
@@ -461,6 +466,21 @@ test("plan reads only, and docs promotion skips publication", async () => {
 	expect(host.pulls.size).toBe(0);
 	await expect(main(["resume", sha, "10"])).rejects.toThrow(/no workflow/);
 });
+test("a deferred query release stays visible in the plan and cannot start promotion", async () => {
+	host.fault = "deferred";
+	const warn = spyOn(console, "warn").mockImplementation(() => undefined);
+	try {
+		await main(["plan"]);
+		expect(warn).toHaveBeenCalledWith("Release deferred: pending predecessor");
+		for (const kind of ["publish", "docs"]) {
+			await expect(main([kind, sha])).rejects.toThrow("Release deferred: pending predecessor");
+		}
+		expect(host.calls.some((c) => c.startsWith("gh workflow"))).toBe(false);
+	} finally {
+		warn.mockRestore();
+	}
+});
+
 test("resume after dispatch lost the ID, without dispatching a replacement", async () => {
 	host.fault = "dispatch";
 	await expect(main(["publish", sha])).rejects.toThrow(/outcome unknown/);

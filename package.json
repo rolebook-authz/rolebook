@@ -120,6 +120,10 @@
 		"./authoring": {
 			"types": "./dist/authoring.d.ts",
 			"import": "./dist/authoring.js"
+		},
+		"./query-analysis": {
+			"types": "./dist/query-analysis.d.ts",
+			"import": "./dist/query-analysis.js"
 		}
 	},
 	"overrides": {

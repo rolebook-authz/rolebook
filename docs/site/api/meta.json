@@ -1,4 +1,12 @@
 {
 	"title": "Core API",
-	"pages": ["hono", "express", "fastify", "authoring"]
+	"pages": [
+		"hono",
+		"express",
+		"fastify",
+		"authoring",
+		"query-analysis",
+		"query-postgres",
+		"query-testkit"
+	]
 }

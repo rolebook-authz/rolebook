@@ -874,6 +874,22 @@ attested `disclosable`: every subject who may run the query can infer their valu
 Rolebook conditions are deliberately not compiled into a universal SQL predicate. Such a compiler
 would be a second evaluator with different failure semantics.
 
+For registered application tables, SQL may classify rows and select classes already decided by Core. Domain witnesses represent possible observations, and occurring witnesses are real rows in the operation snapshot. Sharing’s candidate queries keep their existing point checks.
+
+An authorized root contributes exactly one row before shape filtering and grouping. Each disclosed dimension joins directly by tenant and a proven unique key. A missing match preserves the root and supplies nulls. Database selects apply authorization and filters inside every limited seek range, then merge by the full order. Search instead materializes the authorized joined columns before matching or ranking. Checked projections preserve the candidate traversal and reconstruct one row per granted key in that same read lease. A mismatch fails the operation. Neither path authorizes an independently protected dimension.
+
+The public query testkit also accepts application-owned lists. Its reference enumeration is independent of Sharing’s candidate queries and of the list under test. A fixture holds authority and data fixed for a comparison.
+
 ### Identity projection lifetimes
 
 The PostgreSQL and SQLite local identity projections attest eligibility, groups, attributes and assignments together. At the row's `expires_at` the adapter stops serving that principal. Its `expiryDependencies` therefore bound every use of the row and must travel in the commit fence. Adapters that attest independent sources can supply a live assignment's exclusive end in the corresponding `assignmentExpiries` entry or a group edge's end on its tagged authorization fact. They must return only live assignments and attest accurate deadlines.
+
+## Application-table lists
+
+Application-table lists use a separate PostgreSQL REPEATABLE READ READ ONLY connection lease. Sharing’s serializable transaction capability remains specific to its existing operations. Checked lists hydrate the point representation and apply the whole-resource Core check. Exact totals cover the complete filtered universe, including the prefix before a continuation.
+
+The [checked executor](site/authorized-lists.mdx) owns each transaction. It resolves authority again on every call, including a resumed page, and exposes results only after commit. Its continuations and read leases are specific to the registered application source.
+
+Registered application relationships use tenant-correlated lookups on that lease. A single endpoint or directed pair, fixed term membership, inclusive start and exclusive expiry define the qualifying rows at the binding instant. The actor type and canonical key codec fix identity. Registration locks and revalidates the edge and any unique tenant readiness table. The application maintains coverage atomically. Missing readiness fails the operation. A boolean existence check yields present false on complete absence. Duplicate matches cannot multiply roots. A scalar lookup requires pinned, immediate uniqueness before filtering on the tenant and endpoints or a nonempty subset. Each lateral left join preserves one row per root, including across multiple lookups. Its hit flag distinguishes an omitted attribute from a qualifying SQL NULL, which supplies present null. The same predicates feed point resources, checked scans, database class discovery and inverse selection before joins and aggregates. Core makes every permission decision.
+
+The internal database projection path validates and classifies the entire root universe before applying joined filters. A dimension joins directly to an authorized root by tenant and key. Proved uniqueness and a LEFT JOIN preserve exactly one row per authorized root before filtering, including a NULL or missing reference. Aliases share a lock on the same qualified table and retain separate column, tenant, policy and identity proofs. Aggregates operate on the filtered result.

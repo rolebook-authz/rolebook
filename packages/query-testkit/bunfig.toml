@@ -1,0 +1,9 @@
+env = false
+
+[test]
+coverageThreshold = { lines = 1.0, functions = 1.0 }
+coverageSkipTestFiles = true
+# Rolebook Core, the tests/ fixtures (reference oracle and candidates) and the packaged broken
+# examples under fixtures/ are not this package's source. The examples are exercised by
+# tests/broken-examples.test.ts, which asserts each one's findings, not by the coverage gate.
+coveragePathIgnorePatterns = ["../../dist/**", "tests/**", "fixtures/**"]

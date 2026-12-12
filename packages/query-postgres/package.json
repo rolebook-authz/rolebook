@@ -1,0 +1,51 @@
+{
+	"name": "@rolebook/query-postgres",
+	"version": "1.0.0",
+	"description": "Tenant-scoped PostgreSQL lists with checked and database modes, plus point decisions over application tables.",
+	"type": "module",
+	"sideEffects": false,
+	"license": "Apache-2.0",
+	"scripts": {
+		"build": "bun run clean && tsc -p tsconfig.json",
+		"clean": "test ! -e dist || find dist -mindepth 1 -depth -delete",
+		"typecheck": "tsc -p tsconfig.json --noEmit",
+		"typecheck:tests": "tsc -p tsconfig.tests.json",
+		"test": "bun test tests --timeout 30000",
+		"test:coverage": "bun ../../.github/scripts/check-bun-version.ts && bun test tests --coverage --timeout 30000 ${ROLEBOOK_POSTGRES_TEST_PARALLEL:+--parallel=$ROLEBOOK_POSTGRES_TEST_PARALLEL}",
+		"test:packed": "bun ../../.github/scripts/verify-query-postgres.ts",
+		"verify": "bun run typecheck && bun run typecheck:tests && bun run build && bun run test:coverage && bun run test:packed"
+	},
+	"peerDependencies": {
+		"@rolebook/core": "^1.1.0",
+		"pg": "^8.23.1"
+	},
+	"devDependencies": {
+		"@rolebook/query-testkit": "workspace:*",
+		"pg": "^8.23.1"
+	},
+	"author": "Amakinto",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/rolebook-authz/rolebook",
+		"directory": "packages/query-postgres"
+	},
+	"dependencies": {
+		"@types/pg": "^8.23.1"
+	},
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js"
+		}
+	},
+	"files": [
+		"dist",
+		"README.md",
+		"LICENSE",
+		"NOTICE"
+	],
+	"publishConfig": {
+		"access": "public",
+		"provenance": true
+	}
+}

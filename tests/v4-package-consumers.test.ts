@@ -727,13 +727,26 @@ describe("packed package consumers", () => {
 		expect(NORMAL_PEER_RECIPES.map((recipe) => recipe.label).sort()).toEqual([
 			"recipe-better-auth-postgres",
 			"recipe-better-auth-sqlite",
+			"recipe-core-query-analysis",
+			"recipe-query-postgres",
 			"recipe-sharing-postgres",
 			"recipe-sharing-postgres-guardrails",
 			"recipe-sharing-sqlite",
 			"recipe-sharing-sqlite-guardrails",
 		]);
 		for (const recipe of NORMAL_PEER_RECIPES) {
-			expect(recipe.packages).toContain("@rolebook/sharing");
+			if (recipe.trigger === "@rolebook/core") {
+				expect(recipe.packages).toEqual(["@rolebook/core"]);
+				expect(recipe.absent).toContain("@rolebook/query-postgres");
+			} else if (recipe.trigger === "@rolebook/query-postgres") {
+				expect(recipe.packages).toEqual(["@rolebook/core", "@rolebook/query-postgres"]);
+				expect(recipe.absent).toContain("@rolebook/sharing");
+				expect(recipe.compilerOptions).toMatchObject({
+					noEmit: false,
+					declaration: true,
+					emitDeclarationOnly: true,
+				});
+			} else expect(recipe.packages).toContain("@rolebook/sharing");
 			expect(recipe.absent).toEqual(
 				expect.arrayContaining(["@rolebook/teams", "@rolebook/client", "@rolebook/react", "react"]),
 			);

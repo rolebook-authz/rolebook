@@ -21,6 +21,27 @@ For a shared folder tree, use [inherited sharing](/docs/sharing/inheritance) for
 ancestor memberships, [teams](/docs/teams) for nested principals, and
 [conditions and fields](/docs/conditions-and-fields) for attribute comparisons.
 
+## Check a local relationship
+
+For [authorized PostgreSQL lists](/docs/authorized-lists#require-an-active-relationship),
+register a single key or a directed pair such as person and project. The server fixes
+the actor type and canonical ID codec. Terms can require an active status and a role
+from a fixed set. Start is inclusive and expiry exclusive at the same database instant
+as membership. A complete table or an atomically maintained tenant readiness marker
+establishes when absence means `false` for a boolean lookup. Incomplete coverage fails the operation.
+
+Core can test this boolean in an allow or deny rule. A reverse edge is a separate
+fact. Multiple matches leave point decisions, ordered roots and exact totals unchanged.
+The lookup does not expand groups or expose the underlying rows.
+
+For a [current role](/docs/authorized-lists#read-a-current-role), add a scalar
+column to a unique person and group lookup. A second lookup can read visibility
+by group ID. Both use the same tenant, canonical identities, snapshot and instant
+as the point decision. Require uniqueness before applying status or time filters
+so each post contributes once to lists and grouped counts. Complete absence
+omits the scalar. A qualifying row with SQL NULL still matches `exists: true`.
+Test visibility explicitly in your policy so a dangling group cannot grant access.
+
 ## When a tuple graph changes the answer
 
 Consider the relation `editor OR (viewer BUT NOT blocked)`. Exclusion applies

@@ -79,8 +79,14 @@
 		"packages/guardrails": {
 			"manifest": "packages/guardrails/package.json"
 		},
+		"packages/query-testkit": {
+			"manifest": "packages/query-testkit/package.json"
+		},
 		"examples/sharing-hono-sqlite": {
 			"manifest": "examples/sharing-hono-sqlite/package.json"
+		},
+		"packages/query-postgres": {
+			"manifest": "packages/query-postgres/package.json"
 		}
 	},
 	"rootPaths": [
@@ -119,7 +125,9 @@
 		"packages/scalars-p1": ["scripts/docs"],
 		"packages/decision-service": ["scripts/docs"],
 		"packages/offline": ["scripts/docs"],
-		"packages/guardrails": ["scripts/docs"]
+		"packages/guardrails": ["scripts/docs"],
+		"packages/query-testkit": ["scripts/docs"],
+		"packages/query-postgres": ["scripts/docs"]
 	},
 	"inputs": {
 		"package.json": [
@@ -145,6 +153,8 @@
 			"packages/decision-service",
 			"packages/offline",
 			"packages/guardrails",
+			"packages/query-testkit",
+			"packages/query-postgres",
 			"packages/react",
 			"packages/better-auth",
 			"examples/sharing-hono-sqlite"
@@ -172,6 +182,8 @@
 			"packages/decision-service",
 			"packages/offline",
 			"packages/guardrails",
+			"packages/query-testkit",
+			"packages/query-postgres",
 			"packages/react",
 			"packages/better-auth",
 			"examples/sharing-hono-sqlite"
@@ -199,6 +211,8 @@
 			"packages/decision-service",
 			"packages/offline",
 			"packages/guardrails",
+			"packages/query-testkit",
+			"packages/query-postgres",
 			"packages/react",
 			"packages/better-auth",
 			"examples/sharing-hono-sqlite"
@@ -226,6 +240,8 @@
 			"packages/decision-service",
 			"packages/offline",
 			"packages/guardrails",
+			"packages/query-testkit",
+			"packages/query-postgres",
 			"packages/react",
 			"packages/better-auth",
 			"examples/sharing-hono-sqlite"
@@ -253,6 +269,8 @@
 			"packages/decision-service",
 			"packages/offline",
 			"packages/guardrails",
+			"packages/query-testkit",
+			"packages/query-postgres",
 			"packages/react",
 			"packages/better-auth",
 			"examples/sharing-hono-sqlite"
@@ -280,6 +298,8 @@
 			"packages/decision-service",
 			"packages/offline",
 			"packages/guardrails",
+			"packages/query-testkit",
+			"packages/query-postgres",
 			"packages/react",
 			"packages/better-auth",
 			"examples/sharing-hono-sqlite"
@@ -307,6 +327,8 @@
 			"packages/decision-service",
 			"packages/offline",
 			"packages/guardrails",
+			"packages/query-testkit",
+			"packages/query-postgres",
 			"packages/react",
 			"packages/better-auth",
 			"examples/sharing-hono-sqlite"
@@ -334,6 +356,8 @@
 			"packages/decision-service",
 			"packages/offline",
 			"packages/guardrails",
+			"packages/query-testkit",
+			"packages/query-postgres",
 			"packages/react",
 			"packages/better-auth",
 			"examples/sharing-hono-sqlite"
@@ -369,6 +393,8 @@
 				"packages/decision-service",
 				"packages/offline",
 				"packages/guardrails",
+				"packages/query-testkit",
+				"packages/query-postgres",
 				"packages/react",
 				"packages/better-auth",
 				"examples/sharing-hono-sqlite"
@@ -441,6 +467,8 @@
 				"packages/decision-service",
 				"packages/offline",
 				"packages/guardrails",
+				"packages/query-testkit",
+				"packages/query-postgres",
 				"packages/react",
 				"packages/better-auth",
 				"examples/sharing-hono-sqlite"
@@ -467,7 +495,9 @@
 				"packages/sharing-postgres",
 				"packages/teams",
 				"packages/better-auth",
-				"packages/connector"
+				"packages/connector",
+				"packages/query-testkit",
+				"packages/query-postgres"
 			]
 		},
 		"g20": {
@@ -508,6 +538,8 @@
 		"packages/decision-service",
 		"packages/offline",
 		"packages/guardrails",
+		"packages/query-testkit",
+		"packages/query-postgres",
 		"packages/react",
 		"packages/better-auth",
 		"examples/sharing-hono-sqlite"

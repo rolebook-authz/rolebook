@@ -18,6 +18,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assertBrowserSafe, bundleForBrowser } from "./browser-bundle";
+import { queryCoreVersion, stageCorePeer } from "./query-consumer";
 
 type Matrix = {
 	bun: string;
@@ -63,6 +64,8 @@ const directories: Record<string, string> = {
 	"@rolebook/sharing-workos": "packages/sharing-workos",
 	"@rolebook/teams": "packages/teams",
 	"@rolebook/sharing-testkit": "packages/sharing-testkit",
+	"@rolebook/query-testkit": "packages/query-testkit",
+	"@rolebook/query-postgres": "packages/query-postgres",
 	"@rolebook/migrate": "packages/migrate",
 	"@rolebook/guardrails": "packages/guardrails",
 	"@rolebook/scalars-p1": "packages/scalars-p1",
@@ -91,6 +94,8 @@ const requiredPeers: Record<string, readonly string[]> = {
 	"@rolebook/sharing-testkit": ["@rolebook/core", "@rolebook/sharing"],
 	"@rolebook/migrate": ["@rolebook/core"],
 	"@rolebook/guardrails": ["@rolebook/core"],
+	"@rolebook/query-testkit": ["@rolebook/core"],
+	"@rolebook/query-postgres": ["@rolebook/core"],
 	"@rolebook/decision-service": ["@rolebook/core", "@rolebook/scalars-p1"],
 	"@rolebook/offline": ["@rolebook/core", "@rolebook/scalars-p1"],
 	// `@rolebook/client` and `@rolebook/sharing` are its peers; its fixtures serve the client from an
@@ -166,6 +171,8 @@ const buildOrder = [
 	"@rolebook/sharing-workos",
 	"@rolebook/teams",
 	"@rolebook/sharing-testkit",
+	"@rolebook/query-testkit",
+	"@rolebook/query-postgres",
 	"@rolebook/migrate",
 	"@rolebook/scalars-p1",
 	"@rolebook/decision-service",
@@ -304,7 +311,7 @@ function sha256(path: string): string {
 	return createHash("sha256").update(readFileSync(path)).digest("hex");
 }
 
-function pack(name: string, destination: string): { file: string; sha256: string } {
+function pack(name: string, destination: string): string {
 	const directory = join(root, directories[name] ?? "");
 	run(process.execPath, ["run", "build"], directory);
 	mkdirSync(destination, { recursive: true });
@@ -313,8 +320,7 @@ function pack(name: string, destination: string): { file: string; sha256: string
 	run(process.execPath, ["pm", "pack", "--destination", packageDir], directory);
 	const file = readdirSync(packageDir).find((entry) => entry.endsWith(".tgz"));
 	if (!file) throw new Error(`runtime check failed: ${name} produced no tarball`);
-	const path = join(packageDir, file);
-	return { file: path, sha256: sha256(path) };
+	return join(packageDir, file);
 }
 
 /** Exact registry versions the selected packages need beside their tarballs. */
@@ -370,9 +376,14 @@ function scenarioEnv(consumer: string): NodeJS.ProcessEnv {
 	return env;
 }
 
-export function runScenario(binary: string, consumer: string, file: string): string {
+export function runScenario(
+	binary: string,
+	consumer: string,
+	file: string,
+	...args: string[]
+): string {
 	const env = scenarioEnv(consumer);
-	const result = spawnSync(binary, [file], { cwd: consumer, encoding: "utf8", env });
+	const result = spawnSync(binary, [file, ...args], { cwd: consumer, encoding: "utf8", env });
 	if (result.status !== 0) {
 		throw new Error(`runtime check failed: ${file}\n${result.stdout}\n${result.stderr}`);
 	}
@@ -470,6 +481,7 @@ export async function verifyRuntimes(options: {
 	nodeBin: string;
 	channel: Channel;
 	packages: readonly string[];
+	queryPostgres?: "smoke" | "required";
 }): Promise<Report> {
 	if (options.packages.length === 0) {
 		return { skipped: true, reason: "empty selection", scenarios: [], artifacts: [] };
@@ -491,6 +503,7 @@ export async function verifyRuntimes(options: {
 	try {
 		const tarballs: Record<string, string> = {};
 		const needed = closure(options.packages);
+		const candidate = await queryCoreVersion(root, needed);
 		const toBuild = new Set(needed);
 		const buildQueue = Array.from(toBuild);
 		while (buildQueue.length > 0) {
@@ -508,9 +521,11 @@ export async function verifyRuntimes(options: {
 				run(process.execPath, ["run", "build"], join(root, directories[name] ?? ""));
 				continue;
 			}
-			const artifact = pack(name, packed);
-			tarballs[name] = artifact.file;
-			report.artifacts.push({ name, sha256: artifact.sha256, installed: "" });
+			const archive = pack(name, packed);
+			const file =
+				candidate && name === "@rolebook/core" ? stageCorePeer(archive, candidate) : archive;
+			tarballs[name] = file;
+			report.artifacts.push({ name, sha256: sha256(file), installed: "" });
 		}
 		installConsumer(consumer, tarballs, externalDependenciesFor(options.packages, readMatrix()));
 		const localFixtures = join(consumer, "fixtures");
@@ -581,10 +596,32 @@ export async function verifyRuntimes(options: {
 			"scalars-p1",
 			"decision-service",
 			"offline",
+			"query-testkit",
 		]) {
 			if (!selected.has(`@rolebook/${name}`)) continue;
 			runScenario(options.nodeBin, consumer, join(localFixtures, `${name}.mjs`));
+			if (name === "query-testkit") {
+				// The broken examples ship as TypeScript, which Node strips only outside node_modules:
+				// copy the corpus from the installed tarball, as the guide says, and run one example's
+				// control and mutant against the installed entry point.
+				cpSync(
+					join(consumer, "node_modules/@rolebook/query-testkit/fixtures/broken"),
+					join(localFixtures, "query-testkit-broken"),
+					{ recursive: true },
+				);
+				runScenario(options.nodeBin, consumer, join(localFixtures, "query-testkit-examples.mjs"));
+			}
 			report.scenarios.push({ name, status: "passed" });
+		}
+		if (selected.has("@rolebook/query-postgres")) {
+			const args = options.queryPostgres ? [`--${options.queryPostgres}`] : [];
+			const detail = runScenario(
+				options.nodeBin,
+				consumer,
+				join(localFixtures, "query-postgres.mjs"),
+				...args,
+			);
+			report.scenarios.push({ name: "query-postgres", status: "passed", detail });
 		}
 		if (selected.has("@rolebook/react")) {
 			// Every entry on Node from the installed tarball, against the real HTTP handler.

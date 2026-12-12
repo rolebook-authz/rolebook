@@ -11,6 +11,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { requiredPublicationFiles } from "../.github/scripts/publication-files";
+import { queryCoreVersion, stageCorePeer } from "../.github/scripts/query-consumer";
 import {
 	assertMappedManifest,
 	assertPublishedRanges,
@@ -43,7 +45,7 @@ function manifest(name: string, version: string, extra: Record<string, unknown> 
 		version,
 		type: "module",
 		license: "Apache-2.0",
-		files: ["dist"],
+		files: ["dist", "NOTICE"],
 		scripts: { build: "mkdir -p dist && printf 'export {}\\n' > dist/index.js" },
 		...extra,
 	};
@@ -86,10 +88,13 @@ function writeFixture(mutate: (root: string) => void): string {
 	return root;
 }
 
+/** Writes a package manifest with the licence files and README every tarball must hold. */
 function put(root: string, directory: string, body: Record<string, unknown>): void {
 	const path = join(root, directory);
 	mkdirSync(path, { recursive: true });
 	writeFileSync(join(path, "package.json"), `${JSON.stringify(body, null, "\t")}\n`);
+	for (const file of ["LICENSE", "NOTICE", "README.md"])
+		writeFileSync(join(path, file), `${file}\n`);
 }
 
 function lockFor(
@@ -215,7 +220,8 @@ describe("Changesets release plan", () => {
 			const found = publishable.find((item) => item.name === pkg.name);
 			expect(found?.directory).toBe(pkg.directory);
 			expect(found?.version).toBe(pkg.intendedVersion);
-			expect(pkg.latestPublished).toBe(pkg.intendedVersion);
+			// An unpublished package records null; a published one records its intended version.
+			if (pkg.latestPublished !== null) expect(pkg.latestPublished).toBe(pkg.intendedVersion);
 		}
 	});
 
@@ -474,6 +480,40 @@ describe("Changesets release plan", () => {
 		}
 	});
 
+	test("a staged tarball without a required publication file is refused", async () => {
+		const corpus = requiredPublicationFiles["packages/query-testkit"] ?? [];
+		expect(corpus).toContain("fixtures/broken/stale-authority.ts");
+		const testkit = manifest("@rolebook/query-testkit", "1.0.0", {
+			files: ["dist", "fixtures", "NOTICE"],
+			peerDependencies: { "@rolebook/core": "^4.0.0" },
+		});
+		const rootManifest = manifest("@rolebook/core", "4.0.0", { workspaces: ["packages/*"] });
+		const root = writeFixture((directory) => {
+			put(directory, ".", rootManifest);
+			put(directory, "packages/query-testkit", testkit);
+			// The corpus without stale-authority.ts: every other file is allowed and present.
+			for (const file of corpus.filter((path) => !path.endsWith("/stale-authority.ts"))) {
+				mkdirSync(join(directory, "packages/query-testkit/fixtures/broken"), { recursive: true });
+				writeFileSync(join(directory, "packages/query-testkit", file), "export {};\n");
+			}
+			writeFileSync(
+				join(directory, "bun.lock"),
+				lockFor(rootManifest, [["packages/query-testkit", testkit]]),
+			);
+			writeFileSync(
+				join(directory, ".changeset/testkit-patch.md"),
+				renderChangeset([{ name: "@rolebook/query-testkit", type: "patch" }], "A fix."),
+			);
+		});
+		try {
+			await expect(prepareRelease(root, join(root, "out"))).rejects.toThrow(
+				"fixtures/broken/stale-authority.ts is missing from the @rolebook/query-testkit tarball",
+			);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	test("prepare builds Core and unreleased dependencies first, against the copy", async () => {
 		// Each stub build fails unless its workspace dependencies' dist exists where Node would
 		// resolve it. Alphabetical order would build client before sharing, never build Core or the
@@ -582,6 +622,92 @@ describe("Changesets release plan", () => {
 			expect(client?.type).toBe("patch");
 			expect(client?.explicit).toBe(false);
 			expect(client?.newVersion).toBe("0.1.1");
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	test("query consumer staging uses the explicit Core bump and leaves the original package alone", async () => {
+		const selected = new Set(["@rolebook/query-postgres"]);
+		const root = writeFixture((dir) => {
+			put(dir, ".", manifest("@rolebook/core", "1.0.0", { workspaces: ["packages/*"] }));
+			put(
+				dir,
+				"packages/query-postgres",
+				manifest("@rolebook/query-postgres", "1.0.0", {
+					peerDependencies: { "@rolebook/core": "^1.1.0" },
+				}),
+			);
+		});
+		try {
+			await expect(queryCoreVersion(root, selected)).rejects.toThrow(/excludes 1.0.0/);
+			// A workspace link alone supplies no concrete peer version for npm.
+			put(
+				root,
+				"packages/query-postgres",
+				manifest("@rolebook/query-postgres", "1.0.0", {
+					peerDependencies: { "@rolebook/core": "workspace:*" },
+				}),
+			);
+			await expect(queryCoreVersion(root, selected)).rejects.toThrow(/Missing planned Core peer/);
+			put(
+				root,
+				"packages/query-postgres",
+				manifest("@rolebook/query-postgres", "1.0.0", {
+					peerDependencies: { "@rolebook/core": "^1.1.0" },
+				}),
+			);
+			writeFileSync(
+				join(root, ".changeset/core.md"),
+				renderChangeset([{ name: "@rolebook/core", type: "minor" }], "Add query analysis."),
+			);
+			expect(await queryCoreVersion(root, selected)).toBe("1.1.0");
+			const archive = join(root, "original.tgz");
+			put(root, "package", manifest("@rolebook/core", "1.0.0"));
+			execFileSync("tar", ["-czf", archive, "-C", root, "package"]);
+			const original = readFileSync(archive);
+			const staged = stageCorePeer(archive, "1.1.0");
+			const packed = JSON.parse(
+				execFileSync("tar", ["-xOf", staged, "package/package.json"], { encoding: "utf8" }),
+			);
+			expect(packed).toEqual(manifest("@rolebook/core", "1.1.0"));
+			expect(readFileSync(archive)).toEqual(original);
+			expect(JSON.parse(readFileSync(join(root, "package.json"), "utf8")).version).toBe("1.0.0");
+			put(root, ".", manifest("@rolebook/core", "1.1.0", { workspaces: ["packages/*"] }));
+			expect(await queryCoreVersion(root, selected)).toBeUndefined();
+			put(root, "package", manifest("@rolebook/query-testkit", "1.0.0"));
+			const other = join(root, "wrong.tgz");
+			execFileSync("tar", ["-czf", other, "-C", root, "package"]);
+			expect(() => stageCorePeer(other, "1.1.0")).toThrow("Expected a Core archive");
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	test("a deferred feature cannot ship in a pending initial release", async () => {
+		const root = writeFixture((directory) => {
+			put(directory, ".", manifest("@rolebook/core", "1.0.0", { workspaces: ["packages/*"] }));
+			put(directory, "packages/query-postgres", manifest("@rolebook/query-postgres", "1.0.0"));
+			writeFileSync(
+				join(directory, ".changeset/initial.md"),
+				renderChangeset(
+					[{ name: "@rolebook/query-postgres", type: "none" }],
+					"initial: checked lists",
+				),
+			);
+			writeFileSync(
+				join(directory, ".changeset/database.md"),
+				renderChangeset([], "defer: database mode requires the checked-only release"),
+			);
+		});
+		try {
+			const loaded = await loadReleasePlan(root);
+			rmSync(loaded.staging, { recursive: true, force: true });
+			expect(loaded.document.refused).toContain("database mode requires the checked-only release");
+			await expect(prepareRelease(root, join(root, "out"))).rejects.toThrow(
+				/database mode requires/,
+			);
+			expect(readdirSync(root)).not.toContain("out");
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}

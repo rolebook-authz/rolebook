@@ -65,6 +65,24 @@ type order. Never treat a client-provided resource identifier, attributes, activ
 selection, or claimed role as authorization proof. A structurally valid resource from another
 tenant is still the wrong input.
 
+A registered list source fixes its tenant column, key codec, permission, point facts and ancestry. The authenticated server supplies tenant and actor and resolves complete authority on the executor’s read-only snapshot at its database instant. The result contains exactly the ordered keys granted by Core within the filtered tenant universe, subject to the stated page boundary. An invalid binding or malformed resource fails the operation. A sealed continuation binds a seek position to the request scope. Each use resolves authority anew.
+
+Database lists require evidence that every mapped row is a valid whole Core resource, including its unread attributes. Scope identity, presence and every relevant observation partition the tenant universe. Core decides each class with the complete binding. A failed proof or class overflow refuses the plan. A cursor binds both requested and resolved strategies. A change of strategy requires a fresh traversal.
+
+An application-owned relationship must be locally authoritative at the same snapshot and instant as the binding. The operator fixes identity namespaces, actor type, direction, terms and time bounds. Canonical IDs and same-tenant correlation are mandatory. Each marker requires unique true readiness, maintained atomically with the data. A stale marker cannot certify a mirror. Incomplete authority fails even for an unused fact, empty universe or missing key. With complete coverage, absence yields present false for a boolean relationship and an omitted attribute for a scalar lookup. A qualifying row with SQL NULL yields present null. Invalid identities and missing evidence always fail closed.
+
+A private scalar lookup requires pinned immediate uniqueness on a nonempty subset of tenant and endpoints before term and time filtering. This preserves one contribution per root across multiple joins. It cannot certify completeness. The same qualified value reaches point checks and list decisions. All filtered roots need validity evidence even for unobserved scalar values and denied prefixes. A point validates only its own scalar values. The lookup grants no disclosure of relationship columns.
+
+The operator attests the mapping and the completeness of authority reads, and approves disclosure through filters, ordering and scan progress. See [Authorized lists](site/authorized-lists.mdx) for deployment, cursor key management and the validity pass.
+
+Selecting or projecting fields requires the operator to approve disclosure of each dimension’s presence, absence and registered values through every authorized referencing row, including filters, search, ordering and aggregates. A dimension that needs its own authorization check is ineligible. Search materializes the authorized tenant-correlated joins before building document vectors or ranks. This can require a full scan and temporary storage. A base-table GIN index cannot serve the outer match.
+
+Checked projection validates the same universe as a checked page and fetches only the granted tenant keys in that snapshot. Missing, extra or duplicate keys invalidate the result. List, projected page and database select tokens are separate. A projected page advances over consumed denials. Select advances on emitted grants and binds its shape, including hidden order, aliases and search. Rank uses native float32 scores promoted exactly to float8. Mutable joins, ranks and ordering can cause omissions or repeats on a live traversal. A successful commit precedes every disclosure.
+
+Search configurations, dictionaries and their files must remain under operator control. The executor checks the reader’s privileges, pins the catalog mapping and admits builtin parsers and only the builtin `simple`, `synonym`, `ispell` and `snowball` dictionary templates. A thesaurus can invoke a second dictionary outside the pinned mapping, so registration rejects it. The operator must also exclude writes by other application roles. Drain operations before changing search behavior, rebuild any affected indexes, bump the source revision and register again. Catalog checks cannot detect a file replacement. A vectorization error on an authorized document can abort the search with `TRANSACTION_FAILED`, even when a shape filter would exclude it.
+
+An authorized-list conformance case enumerates the tenant’s filtered universe independently and checks every resource using the point endpoint’s authority and loader. The case compares keys, order, totals and failures. A passing fixture establishes agreement on its inputs. Shared joins or shared fact loaders can conceal a fault on both sides.
+
 ## Core invariants
 
 For a policy that compiles successfully, Rolebook enforces these evaluation invariants:

@@ -1,4 +1,5 @@
 import type { DecisionObserver } from "../decision-telemetry.js";
+import type { ListRelevance } from "../query-analysis.js";
 import type {
 	AllowedScopesResult,
 	AuthorizationDecision,
@@ -476,7 +477,7 @@ interface PreparedRequest {
 }
 
 function prepareRequest(
-	request: CheckRequest,
+	request: unknown,
 	allowedKeys: ReadonlySet<string> = REQUEST_KEYS,
 ): PreparedRequest {
 	let source: Readonly<Record<string, unknown>> | undefined;
@@ -971,7 +972,9 @@ function malformedDecision(compiled: CompiledPolicy, permission: string): Author
 	);
 }
 
-function invalidScopes(code: ScopeFilterInvalidCode, reason: string): AllowedScopesResult {
+type InvalidScopes = Extract<AllowedScopesResult, { kind: "invalid" }>;
+
+function invalidScopes(code: ScopeFilterInvalidCode, reason: string): InvalidScopes {
 	return Object.freeze({ kind: "invalid", code, reason });
 }
 
@@ -988,7 +991,7 @@ interface ScopeTarget extends RuleTarget {
 
 type ResolvedScopeTarget =
 	| { readonly ok: true; readonly target: ScopeTarget }
-	| { readonly ok: false; readonly result: AllowedScopesResult };
+	| { readonly ok: false; readonly result: InvalidScopes };
 
 /**
  * Validate a scope pre-filter request: its own shape, then its permission against the policy, then
@@ -997,6 +1000,7 @@ type ResolvedScopeTarget =
 function resolveScopeTarget(
 	compiled: CompiledPolicy,
 	request: PreparedRequest,
+	scopeType: unknown = request.source?.scopeType,
 ): ResolvedScopeTarget {
 	if (
 		request.source === undefined ||
@@ -1014,7 +1018,6 @@ function resolveScopeTarget(
 				"The requested permission is not declared by this policy.",
 			),
 		};
-	const scopeType = request.source.scopeType;
 	if (
 		!policyName(scopeType) ||
 		!Object.hasOwn(resources, scopeType) ||
@@ -1116,6 +1119,34 @@ function frozenRef(ref: ResourceRef): ResourceRef {
 	return Object.freeze({ type: ref.type, id: ref.id });
 }
 
+/** Assignment scopes that could occur on some point's chain, before judging any rules. */
+function* possibleAssignments(
+	compiled: CompiledPolicy,
+	input: Readonly<BindInput>,
+	requiredType: string,
+) {
+	const types = new Set<string>();
+	for (
+		let type: string | undefined = requiredType;
+		type !== undefined;
+		type = compiled.policy.resources[type]?.parent
+	)
+		types.add(type);
+	const principals = input.principals ?? [];
+	for (const assignment of input.assignments) {
+		if (
+			!sameRef(assignment.subject, input.subject) &&
+			!principals.some((principal) => sameRef(assignment.subject, principal))
+		)
+			continue;
+		const scope = assignment.scope;
+		const heldAt = scope.resource.type;
+		if (!types.has(heldAt) || (heldAt !== requiredType && scope.appliesTo === "self")) continue;
+
+		yield assignment;
+	}
+}
+
 /**
  * Collect the scopes that can hold an allowed resource. Every assignment of the subject or one of
  * its principals is judged on its own, so the same role held at two scopes contributes both. An
@@ -1132,22 +1163,10 @@ function collectAllowedScopes(
 	const resources = compiled.policy.resources;
 	const { requiredType, scopeType } = target;
 	const judge = judgeRoles(compiled, input, target);
-	const principals = input.principals ?? [];
 	const grants: RoleAssignment["scope"][] = [];
 	const denies = new Map<string, { descendants: boolean }>();
-	for (const assignment of input.assignments) {
-		if (
-			!sameRef(assignment.subject, input.subject) &&
-			!principals.some((principal) => sameRef(assignment.subject, principal))
-		)
-			continue;
+	for (const assignment of possibleAssignments(compiled, input, requiredType)) {
 		const scope = assignment.scope;
-		const heldAt = scope.resource.type;
-		if (
-			!resourceIsWithinScope(requiredType, heldAt, resources) ||
-			(heldAt !== requiredType && scope.appliesTo === "self")
-		)
-			continue;
 		const verdict = judge(assignment.role);
 		if (verdict.mayAllow) grants.push(scope);
 		if (verdict.alwaysDenies) {
@@ -1200,23 +1219,80 @@ function collectAllowedScopes(
  * The scope pre-filter's path, in the same order as `evaluatePreparedRequest`: the binding, then
  * the request, permission, and scope type, then the assignments, then the rules.
  */
-function evaluateScopeRequest(
+function validateScopeRequest(
 	compiled: CompiledPolicy,
 	state: BoundState,
 	binding: SettledBinding | undefined,
 	request: PreparedRequest,
-): AllowedScopesResult {
+	scopeType?: string,
+): InvalidScopes | { kind: "ready"; input: Readonly<BindInput>; target: ScopeTarget } {
 	if (!binding)
 		return invalidScopes(
 			(state.code ?? "INVALID_REQUEST") as ScopeFilterInvalidCode,
 			state.reason ?? "The authorization binding is malformed.",
 		);
-	const resolved = resolveScopeTarget(compiled, request);
+	const resolved = resolveScopeTarget(compiled, request, scopeType);
 	if (!resolved.ok) return resolved.result;
 	const invalidAssignment = binding.assignmentError();
 	if (invalidAssignment)
 		return invalidScopes(invalidAssignment[0] as ScopeFilterInvalidCode, invalidAssignment[1]);
-	return collectAllowedScopes(compiled, binding.input, resolved.target);
+	return { kind: "ready", input: binding.input, target: resolved.target };
+}
+
+function settledInput(compiled: CompiledPolicy, state: BoundState): SettledBinding | undefined {
+	return !Object.hasOwn(state, "input") || state.input === undefined
+		? undefined
+		: settleBinding(compiled, state.input);
+}
+
+/** Keep all potentially matching rules, even behind a deny or a fixed false condition. */
+export function analyzeCompiledList(
+	compiled: CompiledPolicy,
+	value: BindInput,
+	permission: string,
+): ListRelevance {
+	const state = snapshotBinding(value);
+	const request = prepareRequest({ permission }, SCOPE_KEYS);
+	try {
+		const query = validateScopeRequest(
+			compiled,
+			state,
+			settledInput(compiled, state),
+			request,
+			request.permissionParts?.[0],
+		);
+		if (query.kind === "invalid") return Object.freeze({ valid: false, code: query.code });
+		const scopes = new Map<string, ResourceRef>();
+		const conditions = new Map<string, PolicyCondition>();
+		// Visit each role closure once, but retain every distinct scope where it is held.
+		const relevant = new Map<string, boolean>();
+		for (const { role, scope } of possibleAssignments(
+			compiled,
+			query.input,
+			query.target.requiredType,
+		)) {
+			if (!relevant.has(role)) {
+				let matches = false;
+				for (const rule of compiled.roles.get(role) ?? []) {
+					if (ruleMismatch(rule, query.target) !== undefined) continue;
+					matches = true;
+					if (rule.where !== undefined) conditions.set(rule.id, rule.where);
+				}
+				relevant.set(role, matches);
+			}
+			if (relevant.get(role)) scopes.set(refKey(scope.resource), scope.resource);
+		}
+		// Both the canonical condition trees and the binding's refs are deeply frozen.
+		return Object.freeze({
+			valid: true,
+			conditions: Object.freeze(
+				[...conditions].sort(([a], [b]) => byCodeUnit(a, b)).map(([, where]) => where),
+			),
+			scopes: Object.freeze([...scopes.values()].sort(byRef)),
+		});
+	} catch {
+		return Object.freeze({ valid: false, code: "INVALID_REQUEST" });
+	}
 }
 
 function createBoundAuthorizer(
@@ -1227,10 +1303,7 @@ function createBoundAuthorizer(
 	observe?: DecisionObserver,
 	scopeKeys: ReadonlySet<string> = SCOPE_KEYS,
 ) {
-	const binding =
-		!Object.hasOwn(state, "input") || state.input === undefined
-			? undefined
-			: settleBinding(compiled, state.input);
+	const binding = settledInput(compiled, state);
 	function run(request: CheckRequest): AuthorizationDecision;
 	function run(request: CheckRequest, collector: TraceCollector): DecisionExplanation;
 	function run(
@@ -1287,9 +1360,12 @@ function createBoundAuthorizer(
 		// Decision telemetry describes decisions about one resource; a pre-filter is not one, so it
 		// is never observed. Faults are reported and fail closed exactly as a check's do.
 		allowedScopes: (request: ScopeFilterRequest): AllowedScopesResult => {
-			const prepared = prepareRequest(request as unknown as CheckRequest, scopeKeys);
+			const prepared = prepareRequest(request, scopeKeys);
 			try {
-				return evaluateScopeRequest(compiled, state, binding, prepared);
+				const query = validateScopeRequest(compiled, state, binding, prepared);
+				return query.kind === "invalid"
+					? query
+					: collectAllowedScopes(compiled, query.input, query.target);
 			} catch (error) {
 				reportEvaluationFault(onInternalError, error, prepared.permissionName);
 				return MALFORMED_SCOPES;

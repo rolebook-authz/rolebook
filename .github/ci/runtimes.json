@@ -57,6 +57,8 @@
 		"@rolebook/sharing-clerk",
 		"@rolebook/sharing-workos",
 		"@rolebook/sharing-testkit",
+		"@rolebook/query-testkit",
+		"@rolebook/query-postgres",
 		"@rolebook/teams",
 		"@rolebook/migrate",
 		"@rolebook/guardrails",
@@ -67,6 +69,7 @@
 		"@rolebook/better-auth"
 	],
 	"externalDependencies": {
+		"@rolebook/query-postgres": { "pg": "8.23.1" },
 		"@rolebook/sharing-postgres": { "pg": "8.23.1" },
 		"@rolebook/sharing-better-auth": { "better-auth": "1.7.29" },
 		"@rolebook/sharing-workos": { "@workos-inc/node": "12.4.2" },
