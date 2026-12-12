@@ -1,0 +1,333 @@
+---
+title: Query testkit
+description: "@rolebook/query-testkit: compare your application's authorized list with independent point decisions."
+---
+
+`@rolebook/query-testkit` checks a list endpoint you already have, such as "the documents this user can
+read". It compares that list with what your point endpoint decides for every row. It returns a report and
+has no test runner dependency, so you call it from Bun, Vitest, Jest or a plain Node script. It opens no
+database and needs no database URL. Its only peer is `@rolebook/core`.
+
+<InstallNote>
+  `@rolebook/query-testkit` is not on npm yet. The npm package named `rolebook` is an unrelated project, so do not install it.
+</InstallNote>
+
+## Two adapters
+
+A comparison takes two adapters over the same fixed fixture.
+
+- **The oracle** is the independent reference. `keys()` lists **every** row of the fixture tenant that
+  matches the business filter, in your business order with a key tie-break. `load(key)` is the loader
+  your point endpoint uses. `authority()` returns the complete policy, binding and permission.
+- **The candidate** is the list under test. It answers `page(size, after)`, `count()` and
+  `pageWithTotal(size, after)`.
+
+```ts title="documents-list.test.ts" group=documents
+import { expect, test } from "bun:test";
+import { definePolicy, trustedResource, type BindInput, type TrustedResource } from "@rolebook/core";
+import { compareAuthorizedList, type QueryCandidate, type QueryOracle } from "@rolebook/query-testkit";
+
+const policy = definePolicy({
+  resources: {
+    project: { actions: ["read"] },
+    document: { parent: "project", actions: ["read"] },
+  },
+  roles: {
+    reader: { scope: "project", rules: [{ effect: "allow", permission: "document:read" }] },
+  },
+});
+
+const subject = { type: "user", id: "u1" };
+const binding: BindInput = {
+  subject,
+  assignments: [
+    { subject, role: "reader", scope: { resource: { type: "project", id: "p1" }, appliesTo: "descendants" } },
+  ],
+};
+
+// The fixture rows of one tenant: d1 and d3 are in p1, d2 is in p2.
+const rows = [
+  { id: "d1", project: "p1" },
+  { id: "d2", project: "p2" },
+  { id: "d3", project: "p1" },
+];
+const load = async (key: string): Promise<TrustedResource> => {
+  const row = rows.find((item) => item.id === key);
+  if (!row) throw new Error(`no document ${key}`);
+  return trustedResource({ type: "document", id: row.id }, [{ type: "project", id: row.project }]);
+};
+
+const oracle: QueryOracle = {
+  authority: async () => ({ policy, binding, permission: "document:read" }),
+  keys: async () => rows.map((row) => row.id),
+  load,
+};
+
+// Stands in for your list endpoint. It is written from its own data, never from the oracle's
+// rows: the documents in the reader's project p1.
+const listed = ["d1", "d3"];
+const candidate: QueryCandidate = {
+  async page(size, after) {
+    const start = after === null ? 0 : Number(after);
+    const keys = listed.slice(start, start + size);
+    const next = start + keys.length;
+    return next >= listed.length
+      ? { keys, state: "end", cursor: null }
+      : { keys, state: "more", cursor: String(next) };
+  },
+  async count() {
+    return BigInt(listed.length);
+  },
+  async pageWithTotal(size, after) {
+    return { page: await this.page(size, after), total: BigInt(listed.length) };
+  },
+};
+
+test("the documents list agrees with point decisions", async () => {
+  const report = await compareAuthorizedList({ oracle, candidate, size: 2, maxPages: 100 });
+  expect(report.findings).toEqual([]);
+  expect(report.passed).toBe(true);
+});
+```
+
+The testkit computes the expected keys itself. It calls `authority()`, compiles the policy, and
+validates the whole binding with `allowedScopes`, even when the tenant has no rows. Then it runs a
+resource-wide `check` on every loaded row. Only `ALLOWED` rows are expected.
+
+Next it traverses `page` from a `null` cursor, calls `count` once, and traverses `pageWithTotal`
+from a `null` cursor. It compares the membership, order and duplicates of every page, and every
+total as a `bigint`.
+
+## Pages and cursors
+
+Every page has an array of at most `size` string keys, with an own entry at every index. A sparse
+array, or one whose entries come from a prototype, is malformed:
+
+- `end` has a `null` cursor and may be full.
+- `more` has exactly `size` keys and a non-empty cursor.
+- `incomplete` may be short, or even empty, and still has a non-empty cursor. Use it when a scan budget
+  ran out before the page filled.
+
+`pageWithTotal` must be exact and never answers `incomplete`. Its shape follows the reference
+position, not the keys it returned: call `n` (from zero) must hold `min(size, remaining)` keys, where
+`remaining` counts the reference keys from offset `n × size`, and must say `end` exactly when that
+slice reaches the last reference key. A wrong length or state is `PAGE_SHAPE`. The keys themselves
+are compared separately, so a correctly shaped page with a wrong key reports `UNEXPECTED_KEY`, and
+the allowed key it displaced is reported as `MISSING_KEY` at `end`.
+
+The testkit validates the shape before it reads the content. A non-object envelope, a malformed page
+or an `incomplete` page is `PAGE_SHAPE` before its keys or its total are read. The total of a
+structurally valid page is always compared, even when the page then has the wrong length. A page or
+envelope member (`page`, `keys`, `state` or `cursor`) that is a getter, comes from a prototype or
+cannot be read is `PAGE_SHAPE`. A total like that is not a shape error: it counts as a wrong total
+(`TOTAL`), and the traversal continues.
+
+The traversal stops at the first malformed page (`PAGE_SHAPE`) or repeated cursor
+(`CURSOR_PROGRESS`). It also stops after `maxPages` pages without `end` (`TRAVERSAL_LIMIT`), which is
+how a list that returns empty pages forever is caught. Missing keys are reported only after a
+well-formed `end`.
+
+## Adapter results are plain data
+
+Return plain data from both adapters. The testkit awaits each call directly and copies the result
+once into its own frozen snapshot. This capture happens in the testkit's first step after your
+promise settles, and the testkit never reads your object again. Changes you make after capture
+cannot change the comparison. A change made between resolving your promise and that step is still
+seen. When your promise is resolved with the result, before capture, the result's `then` property
+is looked up, as with any `await`.
+
+- Only own data properties are read, and getters are never called. A property inherited from a
+  prototype does not count. Pages, envelopes, the `authority()` result, the case and
+  `expectedRefusals` must hold their members as their own properties.
+- Pages, page-with-total envelopes, the `authority()` result and the case must be plain objects,
+  null-prototype objects or class instances. An array, a function, a typed array, a boxed
+  primitive, an `ArrayBuffer`, `Map`, `Set`, `Date`, `RegExp`, `Promise` or `Error` is not
+  accepted, even with the right properties; a `DOMException` is accepted on every runtime.
+  `expectedRefusals` follows the same rule. The testkit decides this from what the value is and
+  never reads `Symbol.toStringTag`, so a tag neither qualifies nor disqualifies a value.
+- An array, including a frozen array or an `Array` subclass, must have a valid own `length` and an
+  own entry at every index below it.
+- Extra own properties, string or symbol, on pages and envelopes are ignored.
+- A loaded resource is copied deeply. Its `ref`, `ref.type` and `ref.id` are read first, and the
+  identity check uses them even when Core would reject the rest of the resource. Then `ancestors`
+  and `attributes` must be its own data properties, whatever the size of the resource. The
+  identity check and Core's `check` both use the same copy, and each object in the resource is read
+  once, even when it appears more than once. A
+  value Core would reject expects `RESOURCE_INVALID`: for example a class instance, a function, a
+  cycle, a symbol or non-enumerable key, an extra property on a nested array, an `undefined`
+  `ancestors` or `attributes` (never replaced by a default), or a value beyond Core's
+  [limits](/docs/limits). Within those limits every own property of every object and array in the
+  resource is read, string or symbol, enumerable or not, including the properties under a value Core
+  already rejects. Content beyond a limit is not read. A function is not kept in the copy.
+- A failure's code is an own string `code` property on the thrown object or function.
+
+A candidate page or envelope that breaks these rules is `PAGE_SHAPE`; a total that breaks them is
+`TOTAL`, and a thrown value without an own string `code` has no code. An oracle result or a case
+that breaks them rejects the test run. So does a missing, inherited or getter `ancestors` or
+`attributes` at any resource size, or a getter, an unreadable member or a hole in a nested array
+anywhere the copy reads within Core's limits of a loaded resource, even when Core would also reject
+that resource. The adapters
+themselves may be class instances or functions: their methods may come from a prototype and are
+called with the adapter as `this`. The case and `expectedRefusals` are read before the methods are
+looked up.
+
+## Findings
+
+| Code | Meaning |
+| --- | --- |
+| `UNEXPECTED_KEY` | The list returned a key the point endpoint does not allow. |
+| `MISSING_KEY` | An allowed key never appeared before `end`. |
+| `DUPLICATE` | A key appeared twice in one traversal. |
+| `ORDER` | An allowed key came after one that ranks later in your business order. |
+| `TOTAL` | A count or total is not the exact `bigint` number of allowed keys. A `number` of equal size still fails. |
+| `FALSE_SUCCESS` | An operation succeeded when a failure was expected. |
+| `WRONG_FAILURE` | An operation failed with another code, or without one. |
+| `UNEXPECTED_FAILURE` | An operation failed when success was expected. |
+| `PAGE_SHAPE` | A malformed page or envelope, or an inexact page-with-total. |
+| `CURSOR_PROGRESS` | A continuation token repeated. |
+| `TRAVERSAL_LIMIT` | `maxPages` was reached without `end`. |
+
+Each finding names its `operation`: `page`, `count` or `pageWithTotal`. The four key findings also
+carry the `key`. The report is deeply frozen, and `passed` is true only when there are no findings.
+
+## Failures are compared too
+
+A point endpoint can refuse a whole operation. For example, one row fails validation, or an
+assignment names a role the policy does not have. Your list must refuse too, not return a shorter
+list. When the reference fails, every candidate operation must reject with the same `code`.
+
+A fixture marks a known reference failure by throwing `{ code: "AUTHORITY_INVALID" }` or
+`{ code: "RESOURCE_INVALID" }` from the oracle. Any other oracle error rejects the test run instead
+of producing a result. So does a duplicated, sparse or malformed key list, a loaded resource with a
+getter in it, with the wrong id or type, or without its own `ancestors` and `attributes`, or an
+`authority()` result without its own `policy`, `binding` and string `permission`. A present but
+invalid policy or binding is classified by Core as `AUTHORITY_INVALID`. Anything other than Core's
+`PolicyError` thrown while Core prepares the authority rejects the run with a fixed harness error. When several rows
+fail, every loaded row is still validated, `AUTHORITY_INVALID` takes precedence over
+`RESOURCE_INVALID`, and otherwise the first failure wins. A broken reference never passes.
+
+```ts title="documents-list.test.ts (continued)" group=documents
+// The same fixture, but the point endpoint's loader refuses d2 as malformed data.
+const brokenRowOracle: QueryOracle = {
+  ...oracle,
+  load: async (key) => {
+    if (key === "d2") throw Object.assign(new Error("d2 is malformed"), { code: "RESOURCE_INVALID" });
+    return load(key);
+  },
+};
+
+test("the list must refuse when the point endpoint refuses the universe", async () => {
+  const report = await compareAuthorizedList({ oracle: brokenRowOracle, candidate, size: 10, maxPages: 10 });
+  // The list answered while the point endpoint refuses:
+  expect(report.findings).toEqual([
+    { code: "FALSE_SUCCESS", operation: "page" },
+    { code: "FALSE_SUCCESS", operation: "count" },
+    { code: "FALSE_SUCCESS", operation: "pageWithTotal" },
+  ]);
+});
+```
+
+A candidate adapts its native errors to an `Error` with a string `code`. The testkit compares the
+own string `code` property of whatever was thrown; a value without one is `WRONG_FAILURE` when a failure was
+expected and `UNEXPECTED_FAILURE` otherwise. To declare an operational
+refusal the fixture arranges in advance, such as a scan budget, an unsupported plan or an injected
+transaction fault, name it per operation in `expectedRefusals`. That operation is then called once
+and must reject with exactly that code. Never set it from an outcome you observed. When the reference
+itself fails, its failure takes precedence.
+
+Test malformed rows and budget exhaustion in separate fixtures. For example, with two matching
+rows and a checked PostgreSQL `scanBudget` of one, `page` can detect a malformed resource while
+`count` and `pageWithTotal` reject the oversized batch with `BUDGET_EXCEEDED`. If the oracle
+expects `RESOURCE_INVALID`, both exact calls produce `WRONG_FAILURE` even if you declared the
+budget refusals. Give malformed-row cases enough budget for every filtered candidate, including
+denied rows. Use valid resources when testing the budget itself.
+
+## Check your harness with broken lists
+
+A comparison that always passes proves nothing. Before you trust a passing report, check that your
+oracle and your test wiring catch a wrong list. Seed one fault into a copy of your list, run it beside
+the correct list, and require the finding that fault must cause, on the operation it must appear on.
+The correct list must still pass.
+
+```ts title="documents-list.test.ts (continued)" group=documents
+// A seeded fault: the list forgets the last allowed document, as a dropped grant would.
+const forgetsLast: QueryCandidate = {
+  async page(size, after) {
+    const result = await candidate.page(size, after);
+    return result.state === "end" ? { ...result, keys: result.keys.filter((key) => key !== "d3") } : result;
+  },
+  count: async () => BigInt(listed.length - 1),
+  async pageWithTotal(size, after) {
+    return { page: await this.page(size, after), total: await this.count() };
+  },
+};
+
+test("the harness catches a list that drops an allowed document", async () => {
+  const control = await compareAuthorizedList({ oracle, candidate, size: 2, maxPages: 100 });
+  expect(control.passed).toBe(true);
+  const report = await compareAuthorizedList({ oracle, candidate: forgetsLast, size: 2, maxPages: 100 });
+  expect(report.passed).toBe(false);
+  expect(report.findings).toContainEqual({ code: "MISSING_KEY", operation: "page", key: "d3" });
+});
+```
+
+The package ships nine such faults as examples, in TypeScript, under
+`node_modules/@rolebook/query-testkit/fixtures/broken/`. They are not an export of the package: read
+them, or copy them into your test tree. Each file is a small hand-written list over its own literal
+tables, with a correct `control()`, the faulty `broken()` and an `example` record that describes the
+fixture and lists every finding the fault produces. They share the keyset pager in `application.ts`
+and use no database.
+
+When you copy an example, copy `application.ts` with it into the same directory: every example
+imports it as `./application.ts`. Bun runs the copied files as they are. Node 24 or later strips the
+types of files outside `node_modules` (not inside it, so copy them out first), and it must load the
+copies as ES modules: put them under a `package.json` with `"type": "module"`. Under
+`"type": "commonjs"` Node refuses their `import` statements; with no `type` field it reparses them as
+ES modules and prints a `MODULE_TYPELESS_PACKAGE_JSON` warning. Renaming the copies to `.mts` would
+break the `./application.ts` imports. The `.ts` extension in those relative imports also decides how
+TypeScript must be configured:
+
+- To type-check only, set `allowImportingTsExtensions` together with `noEmit`.
+- To compile to JavaScript, set `rewriteRelativeImportExtensions`, which rewrites `./application.ts`
+  to `./application.js` in the output.
+
+With neither option, for example a plain `"module": "NodeNext"` build, the compiler reports
+`TS5097: An import path can only end with a '.ts' extension when 'allowImportingTsExtensions' is
+enabled` and exits with an error. It still emits JavaScript unless `noEmitOnError` is set, but that
+output keeps importing `./application.ts`, which does not exist next to it.
+
+| Example | Seeded fault | The finding it must cause |
+| --- | --- | --- |
+| `drop-tenant` | The query has no tenant predicate; another tenant reuses a key with the opposite owner and has a key of its own. | `UNEXPECTED_KEY` on `page` |
+| `swap-owner-actor` | The actor is compared with the creator column, not the owner column. | `UNEXPECTED_KEY` and `MISSING_KEY` |
+| `collapse-presence` | A missing owner fact and a present `null` owner are treated alike. | `MISSING_KEY` |
+| `drop-field-deny` | A deny restricted to fields is ignored, although it also denies a resource-wide read. | `UNEXPECTED_KEY` |
+| `lost-inheritance` | A role inherited from a base role, held through a team, is not expanded. | `MISSING_KEY` |
+| `ignore-invalid-assignment` | An assignment with an unknown role is skipped instead of refused, so the list answers empty. | `FALSE_SUCCESS` on all three operations |
+| `skip-lookahead` | The cursor holds the row fetched to detect another page, so the next page skips it. | `MISSING_KEY` on `page` |
+| `count-join-duplicates` | A join with a share table counts, and in `broken()` also lists, a document once per matching share. | `TOTAL` on `count` and `pageWithTotal`; also `DUPLICATE` |
+| `stale-authority` | The list caches the authorized rows it computed first; a second comparison runs after the only assignment is revoked. | `UNEXPECTED_KEY` in the second comparison |
+
+To use them, write an oracle for an example's fixture the way you write one for your own data: from
+the fixture described in the file's comment, not from the example's tables. Then run `control()` and
+`broken()` through your harness. The control must pass, and the mutant must report its finding. If
+the mutant passes, your oracle or your wiring has the same blind spot as the seeded fault. The
+package's own tests run every example this way, against references written separately. The same
+patterns apply to your own list: remove the tenant clause from a copy of your query, or swap the
+identity column, and require the finding.
+
+## Keep the oracle independent
+
+The comparison is only as strong as the separation between the two sides.
+
+- Write the oracle's enumeration, filter and ordering independently of the list. Do not reuse the
+  list's query, SQL builder, cursor or loader. A fault shared by both sides passes.
+- Load each row with the loader your point endpoint uses, scoped to the tenant.
+- Hold the data and the authority fixed for the whole comparison, including the counts. Freeze the
+  clock, or choose validity intervals that cover it. Test concurrency separately.
+- Give tenants colliding keys and a key only another tenant has. The comparison sees keys, not
+  rows, so make the colliding rows decide differently.
+
+A passing comparison shows that the two sides agree on that fixture's inputs. It does not prove the
+list correct for other data. See [the security model](/docs/security-model) and the
+[API reference](/docs/api/query-testkit).

@@ -1,0 +1,274 @@
+---
+title: "@rolebook/query-testkit"
+description: Every export of the @rolebook/query-testkit package, with its signature and behaviour.
+---
+
+Use the [source build](/docs/installation#build-from-source) until the first npm release. The package has one entry point and one function. Its
+only peer is `@rolebook/core`. For usage, see [Query testkit](/docs/query-testkit). Signatures on this
+page are checked against the package's built declarations.
+
+## Comparison
+
+### `compareAuthorizedList`
+
+```ts api="@rolebook/query-testkit"
+function compareAuthorizedList(input: QueryCase): Promise<QueryReport>;
+```
+
+Runs one comparison and resolves to a deeply frozen [`QueryReport`](#queryreport). It first validates
+the case:
+
+- `size` must be a safe integer from 1 to 100.
+- `maxPages` must be a safe integer from 1 to 1,000,000.
+- The case must be a plain object, null-prototype object or class instance, not an array, function,
+  typed array, boxed primitive, `ArrayBuffer`, `Map`, `Set`, `Date`, `RegExp`, `Promise` or
+  `Error` (a `DOMException` is accepted on every runtime). Its members must be its own data
+  properties; a getter is not read. The case and `expectedRefusals` are captured before the
+  adapters' methods are looked up.
+- The oracle must have the functions `authority`, `keys` and `load`, and the candidate must have
+  `page`, `count` and `pageWithTotal`. Each adapter may be any object or function, and its methods
+  may be inherited, so class instances work. The methods are looked up once and called with the
+  adapter as `this`.
+- `expectedRefusals`, when present (even as `undefined`), must be an own data property holding a plain object,
+  null-prototype object or class instance, under the same rule as the case: an array, typed array,
+  `Map`, `Date` or other excluded type is a configuration error, even when it is empty. Every own
+  key of that object, string or symbol, enumerable or not, must be an operation name holding a
+  refusal code as an own data property. Only those validated entries declare refusals: an inherited map, or a
+  property inherited from a prototype, declares nothing.
+
+Invalid configuration rejects with an ordinary `Error`. These also reject the run, and are never
+turned into a passing case:
+
+- A rejection from an oracle callback, unless it is a deliberate failure: a thrown object or
+  function whose own data `code` property is exactly `"AUTHORITY_INVALID"` or `"RESOURCE_INVALID"`.
+  Any other rejection is passed on unchanged.
+- A `keys()` result that is not an array, has an invalid `length`, or has a duplicate, a hole (an
+  index without an own entry, even if a prototype supplies one), a getter or a non-string entry.
+- An `authority()` result that is not a plain object, null-prototype object or class instance, lacks
+  an own data `policy`, `binding` or `permission` property, or has a non-string `permission`.
+- Anything other than Core's `PolicyError` thrown while compiling the policy, binding it or running
+  the preflight. It rejects with a fixed harness error; no property of the thrown value is read.
+- A loaded resource without an own data `ref` object holding own data `type` and `id`, whose
+  `ref.id` is not the requested key, or whose `ref.type` is not the permission's resource type. These
+  are read first, so the identity is checked even when Core would reject the rest of the resource
+  (too many keys, a non-enumerable `ref`, `ref.id` or `ref.type`).
+- A loaded resource whose `ancestors` or `attributes` is missing, only inherited, or a getter.
+  These are checked after the identity and before any size limit, so a getter is rejected even on a
+  resource with more own keys than Core allows; its getter is not called.
+- A loaded resource with a getter, an unreadable member, an invalid nested array `length`, or a
+  nested array index without an own data entry, anywhere the copy reads within Core's resource
+  limits. Within those limits the copy reads every own property of every object and array, string
+  or symbol, enumerable or not, including extra properties of a nested array and the properties
+  under a value Core already rejects; only content beyond a limit is left unread. This wins over
+  data Core would reject in the same resource.
+
+The reference expectation is computed with Rolebook Core alone:
+
+1. Call `authority()`, compile the policy with `createAuthorizer`, bind, and call the bound
+   `allowedScopes({ permission, scopeType })`, where `scopeType` is the part of the permission before
+   `:`. All of this happens in the same step that captures the `authority()` result, and nothing of
+   the returned policy or binding is read afterwards. A `PolicyError` or an `invalid` result expects
+   `AUTHORITY_INVALID`, including for a present but invalid policy or binding. Anything else thrown
+   rejects the run, as listed above. This runs even when
+   the universe is empty, and a failure here skips `keys()`.
+2. Call `keys()` once, then `load()` and a resource-wide `check` for every key. Each loaded
+   resource is copied deeply into a snapshot; the identity checks above and Core's `check`, through
+   `trustedResource`, use that one snapshot. Each object is read once per copy, even when it
+   appears more than once, and depth and size are counted per appearance, as Core counts them. A
+   resource Core rejects expects `RESOURCE_INVALID`: a class instance, a function (which is not kept
+   in the snapshot), a cycle, a symbol or non-enumerable key, an own property on a nested array other
+   than its indices and `length`, a present but invalid `ancestors` or `attributes` (including
+   `undefined`, never replaced by a default), or a value beyond Core's resource limits, where the
+   copy stops. `ALLOWED` keeps the
+   key. `EXPLICIT_DENY` and `NOT_GRANTED` skip it. Any other code expects `RESOURCE_INVALID`, and
+   so does a deliberate `RESOURCE_INVALID` from `load`. After a row fails, every remaining row is
+   still loaded, identity-checked and checked, so a later harness error still rejects. When any row
+   fails, the expected keys are discarded. `AUTHORITY_INVALID` takes precedence over
+   `RESOURCE_INVALID`; otherwise the first failure wins.
+
+Then the candidate runs in this order: a page traversal from a `null` cursor, one `count()`, and a
+page-with-total traversal from a `null` cursor.
+
+- **The reference expects a failure.** Each operation is called once. A resolved promise is
+  `FALSE_SUCCESS`, even for an empty page or a zero count. A rejection whose string `code` differs,
+  or that has no own string `code` property, is `WRONG_FAILURE`. `expectedRefusals` is ignored.
+- **An operation is named in `expectedRefusals`.** That operation is called once and compared the
+  same way against the declared code.
+- **Otherwise.** A rejection is `UNEXPECTED_FAILURE` and ends that traversal. Every total is compared
+  as a `bigint` with the exact number of expected keys, with no coercion.
+
+A traversal checks each page's shape and stops at the first `PAGE_SHAPE`, `CURSOR_PROGRESS` or
+`TRAVERSAL_LIMIT`. It records key findings as keys are observed and reports `MISSING_KEY`, in
+reference order, only after a well-formed `end`, including after a correctly shaped page with wrong
+membership. `ORDER` is a decrease in reference rank relative to the previously observed expected
+key.
+
+A page-with-total traversal never answers `incomplete`, and its shape follows the reference
+position: call `n` (from zero) must hold `min(size, remaining)` keys, where `remaining` counts the
+reference keys from offset `n × size`, with `end` exactly when that slice reaches the last
+reference key. A wrong length or state is `PAGE_SHAPE` whichever keys were returned; keys are
+compared separately.
+
+Shape comes before content. The envelope, the state, the cursor and the key array are validated
+before anything else is read: a non-object envelope or an `incomplete` page is `PAGE_SHAPE` before
+its keys or total are read. The total of a structurally valid page is compared even when its length
+is wrong. A page or envelope member (`page`, `keys`, `state` or `cursor`) that is a getter,
+inherited or unreadable is `PAGE_SHAPE`. A total like that is `TOTAL` instead, and the traversal
+continues.
+
+## Adapters
+
+Adapter results are plain data, captured once. Each adapter call is awaited directly, and its
+result, or what it threw, is copied into a private frozen snapshot in the first continuation after
+the call settles. The adapter's object is never read again, so nothing the adapter does after
+capture can change the comparison. A change made between settling the promise and that
+continuation is still seen, and the result's `then` property is looked up when the promise is
+resolved with the result, before capture. Only own data properties are read: getters are never
+invoked and inherited members do not count. Pages, page-with-total envelopes and the `authority()`
+result must be plain objects, null-prototype objects or class instances, not arrays, functions,
+typed arrays, boxed primitives, `ArrayBuffer`, `Map`, `Set`, `Date`, `RegExp`, `Promise` or `Error`
+values; a `DOMException` is accepted on every runtime. This is decided from the value's internal
+type, never from `Symbol.toStringTag`, which is not read. Arrays, including `Array` subclasses, are read through their own
+`length` (a non-negative safe integer) and an own data entry at every index below it. Extra own
+string and symbol properties on pages and envelopes are ignored. A candidate page or envelope that
+breaks these rules is `PAGE_SHAPE` (a total is `TOTAL`), and an oracle result or a case that breaks
+them rejects the run. Proxies are read the same way, with no special detection.
+
+### `QueryOracle`
+
+```ts api="@rolebook/query-testkit"
+interface QueryOracle {
+  authority(): Promise<{ policy: RolebookPolicy; binding: BindInput; permission: string }>;
+  keys(): Promise<readonly string[]>;
+  load(key: string): Promise<TrustedResource>;
+}
+```
+
+The independent reference side:
+
+- `keys` enumerates **every** filtered row for the fixture tenant, in business order with a
+  deterministic key tie-break.
+- `load` is the point endpoint's authoritative loader.
+- `authority` reads the complete policy, assignments, principals and context.
+
+None of them may call the candidate or share its loader, SQL or cursor.
+
+### `QueryCandidate`
+
+```ts api="@rolebook/query-testkit"
+interface QueryCandidate {
+  page(size: number, after: string | null): Promise<QueryPage>;
+  count(): Promise<bigint>;
+  pageWithTotal(size: number, after: string | null): Promise<{ page: QueryPage; total: bigint }>;
+}
+```
+
+The list under test. Adapt native errors to an `Error` with a string `code`. The same instance
+serves all three operations of a comparison.
+
+### `QueryPage`
+
+```ts api="@rolebook/query-testkit"
+type QueryPage =
+  | { readonly keys: readonly string[]; readonly state: "end"; readonly cursor: null }
+  | {
+      readonly keys: readonly string[];
+      readonly state: "more" | "incomplete";
+      readonly cursor: string;
+    };
+```
+
+A well-formed page holds `keys`, `state` and `cursor` as own data properties. `keys` is an array of
+at most `size` strings with an own data entry at every index; a sparse array, or one whose entries
+come from a prototype or a getter, is malformed. Each state has its own
+rules:
+
+- `end` has a `null` cursor and may hold a full page.
+- `more` has exactly `size` keys and a non-empty cursor.
+- `incomplete` may be short or empty and has a non-empty cursor.
+
+Anything else is `PAGE_SHAPE`. A cursor repeated within a traversal is `CURSOR_PROGRESS`.
+
+## Cases and reports
+
+### `QueryCase`
+
+```ts api="@rolebook/query-testkit"
+interface QueryCase {
+  readonly oracle: QueryOracle;
+  readonly candidate: QueryCandidate;
+  readonly size: number;
+  readonly maxPages: number;
+  readonly expectedRefusals?: Readonly<
+    Partial<
+      Record<
+        "page" | "count" | "pageWithTotal",
+        "BUDGET_EXCEEDED" | "PLAN_UNSUPPORTED" | "TRANSACTION_FAILED"
+      >
+    >
+  >;
+}
+```
+
+`maxPages` caps each traversal. Reaching it before `end` is `TRAVERSAL_LIMIT`. `expectedRefusals`
+names an operational failure that the fixture arranges in advance, such as a scan budget, an
+unsupported profile or an injected transaction fault. Never derive it from an observed outcome.
+
+### `QueryFinding`
+
+```ts api="@rolebook/query-testkit"
+interface QueryFinding {
+  readonly code: QueryFindingCode;
+  readonly operation: "page" | "count" | "pageWithTotal";
+  readonly key?: string;
+}
+```
+
+`key` is present only on `UNEXPECTED_KEY`, `MISSING_KEY`, `DUPLICATE` and `ORDER`.
+
+### `QueryFindingCode`
+
+```ts api="@rolebook/query-testkit"
+type QueryFindingCode =
+  | "UNEXPECTED_KEY"
+  | "MISSING_KEY"
+  | "DUPLICATE"
+  | "ORDER"
+  | "TOTAL"
+  | "FALSE_SUCCESS"
+  | "WRONG_FAILURE"
+  | "UNEXPECTED_FAILURE"
+  | "PAGE_SHAPE"
+  | "CURSOR_PROGRESS"
+  | "TRAVERSAL_LIMIT";
+```
+
+| Code | Meaning |
+| --- | --- |
+| `UNEXPECTED_KEY` | An observed key is not in the reference's authorized set. |
+| `MISSING_KEY` | An authorized key was not observed before a well-formed `end`. |
+| `DUPLICATE` | A key was observed again in the same traversal. |
+| `ORDER` | An authorized key ranks lower in reference order than the authorized key observed before it. |
+| `TOTAL` | A count or a page-with-total `total` is not the exact `bigint` number of authorized keys. Reported once per response. |
+| `FALSE_SUCCESS` | The operation resolved when a failure was expected. |
+| `WRONG_FAILURE` | The operation rejected with a different `code`, or without one, when a failure was expected. |
+| `UNEXPECTED_FAILURE` | The operation rejected when success was expected. |
+| `PAGE_SHAPE` | A malformed page, a missing page-with-total envelope, an `incomplete` page with a total, or an exact page of the wrong length or state. |
+| `CURSOR_PROGRESS` | A continuation token was repeated within the traversal. |
+| `TRAVERSAL_LIMIT` | The traversal reached `maxPages` without `end`. |
+
+When one key has several discrepancies, they are reported in the order unexpected, duplicate,
+order.
+
+### `QueryReport`
+
+```ts api="@rolebook/query-testkit"
+interface QueryReport {
+  readonly passed: boolean;
+  readonly findings: readonly QueryFinding[];
+}
+```
+
+`passed` is true exactly when `findings` is empty. Findings are grouped by operation (page, count,
+then page with total) and listed in the order they were observed. The report and every finding are
+frozen.

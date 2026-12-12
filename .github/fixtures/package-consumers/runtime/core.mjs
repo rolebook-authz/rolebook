@@ -1,5 +1,6 @@
 import { check, definePolicy, trustedResource } from "@rolebook/core";
 import { compilePolicy, defineFactSchema, validateFacts } from "@rolebook/core/authoring";
+import { analyzeListRelevance } from "@rolebook/core/query-analysis";
 
 const policy = definePolicy({
 	version: "runtime",
@@ -77,4 +78,22 @@ if (!accepted.ok || accepted.diagnostics.length !== 0) throw new Error(JSON.stri
 if (facts.ok || codes(facts).join() !== "MISSING_REQUIRED_FACT /resource/ownerId") {
 	throw new Error(JSON.stringify(facts));
 }
+const binding = {
+	subject,
+	assignments: [{ subject, role: "owner", scope: { resource: ref, appliesTo: "self" } }],
+};
+const relevance = analyzeListRelevance(
+	definePolicy(conditional("resource.ownerId")),
+	binding,
+	"document:read",
+);
+if (
+	!relevance.valid ||
+	relevance.scopes[0]?.id !== ref.id ||
+	relevance.conditions[0]?.value.fact !== "subject.id" ||
+	!Object.isFrozen(relevance.conditions[0].value)
+)
+	throw new Error(JSON.stringify(relevance));
+const invalid = analyzeListRelevance(policy, binding, "document:read");
+if (invalid.valid || invalid.code !== "UNKNOWN_ROLE") throw new Error(JSON.stringify(invalid));
 console.log(JSON.stringify({ ok: true, rolebook: import.meta.resolve("@rolebook/core") }));

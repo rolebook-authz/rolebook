@@ -227,6 +227,7 @@ async function start(
 ) {
 	unchanged(core, sha);
 	const plan = await status(dir);
+	if (plan.refused) throw new Error(`Release deferred: ${plan.refused}`);
 	if (kind === "publish") {
 		if (
 			!readFileSync(join(dir, ".github/workflows/npm-publish.yml"), "utf8").includes(
@@ -355,6 +356,7 @@ export async function main(args: string[]) {
 		if (!existsSync(daily) || system.now() - read<{ at: number }>(daily).at > 36 * 3600000)
 			console.warn("No recent daily audit. Check the scheduled job.");
 		const plan = await status(root);
+		if (plan.refused) console.warn(`Release deferred: ${plan.refused}`);
 		console.log(
 			"Source",
 			git(root, "rev-parse", "HEAD"),

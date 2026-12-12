@@ -494,7 +494,10 @@ describe("installed runtimes", () => {
 				nodeBin,
 				channel: matrix.floor,
 				packages: matrix.packages,
+				// Root coverage has no database. The PostgreSQL workspace requires the live scenario.
+				queryPostgres: "smoke",
 			});
+			expect(report.scenarios.find((s) => s.name === "query-postgres")?.detail).toBe("smoke");
 			expect(report.skipped).toBeUndefined();
 			expect(report.node).toBe("v24.0.0");
 			expect(report.scenarios.map((scenario) => scenario.status)).not.toContain("failed");
@@ -511,6 +514,8 @@ describe("installed runtimes", () => {
 				"scalars-p1",
 				"decision-service",
 				"offline",
+				"query-testkit",
+				"query-postgres",
 				"react-core",
 				"react",
 				"react-admin",

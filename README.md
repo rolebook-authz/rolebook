@@ -82,6 +82,8 @@ Rolebook is not a relationship-graph (ReBAC) engine. The engine takes a flat lis
 | [`packages/migrate`](packages/migrate) | `@rolebook/migrate`: plans an import from an application role table and compares both systems in shadow. |
 | [`packages/cli`](packages/cli) | `@rolebook/cli`: the `rolebook` command (`init`, `doctor`, `explain`, `access`, `policy diff`, `test`, `what-if`, `schema`, `migrate plan`, `sharing add`) and `rolebook mcp`, an MCP server that runs next to your own Rolebook server. |
 | [`packages/sharing-testkit`](packages/sharing-testkit) | The security contract tests every storage adapter must pass. |
+| [`packages/query-postgres`](packages/query-postgres) | Checked and database-mode PostgreSQL lists over application tables, with live sealed cursors, exact totals and point decisions. See [Authorized lists](docs/site/authorized-lists.mdx). |
+| [`packages/query-testkit`](packages/query-testkit) | `@rolebook/query-testkit`: compares an application's own authorized list with independent point decisions, including order, totals and failures. |
 | [`sdks/`](sdks) | Python, Go and Rust clients for the Sharing HTTP API and the decision service, and the decision service's wire conformance corpus. |
 | [`skills/`](skills) | Skills that teach coding agents to add Rolebook to an application. |
 | [`examples/`](examples) | Example policies and HTTP framework recipes. |
@@ -328,6 +330,11 @@ run `check()` on every row the query returns before disclosing or acting on it. 
 decision telemetry. The one-shot `allowedScopes(policy, request)` takes the binding and the
 request together and throws `PolicyError` for an invalid policy, as `check()` does.
 
+To inspect every scope and conditional rule that could affect a whole-resource list, use
+[`analyzeListRelevance(policy, binding, permission)`](docs/site/api/query-analysis.mdx) from
+`@rolebook/core/query-analysis`. It includes possible denies and leaves conditions unevaluated.
+Keep these observations on the server and check each trusted row before disclosing it.
+
 ## Optional Hono adapter
 
 The optional adapter resolves a bound authorization context and a concrete resource request for each route. It maps authorization denials to 403 responses. Hono sends downstream `AuthorizationError`s to the application error boundary, so `app.onError(middleware.onError)` is required if downstream `enforce()` denials should become 403 responses; without it Hono uses its normal 500 error response. The installed handler preserves Hono `HTTPException` responses and logs unrelated errors before returning a generic 500 response. It always returns a `Promise<Response>`, so code that invokes it directly rather than through `app.onError` must await it. Parameterize `RolebookEnv` with the policy type so handlers retain its concrete permission union.
@@ -398,6 +405,8 @@ private project, folder, document, album, or channel sharing:
 - `@rolebook/sharing-workos` uses WorkOS User Management as the source of users, organizations,
   active organization memberships, and role slugs, and lists a user's Directory Sync groups.
 - `@rolebook/sharing-testkit` runs the reusable adapter security contract.
+- `@rolebook/query-testkit` compares an application-owned authorized list with independent
+  point decisions.
 - `createPostgresSharingStack()` and `createSqliteSharingStack()` build the adapters, the sharing
   instance and the optional features in one call, and refuse to start when a required capability
   has no binding. `rolebook migrate plan`, `rolebook schema` and `rolebook sharing add` print the

@@ -42,6 +42,9 @@ a limit, fails `definePolicy()` with an `Error` instead.
 | Explanation trace entries | 64; `traceTruncated` reports the rest |
 | Condition-tree nodes in a `{ detail: "conditions" }` explanation | 256 shared by the rules that do not decide the request, plus the deciding rule's whole tree (512 at most); `conditionTraceTruncated` reports a tree it shortened |
 
+[List relevance analysis](/docs/api/query-analysis) uses the same policy and binding bounds.
+It includes every relevant conditional rule, even beyond the explanation trace limit.
+
 A request permission that is not a string, or is longer than 257 characters, is reported as an empty
 `permission` on the denial, so decisions never echo unbounded caller input into logs or responses.
 
@@ -58,6 +61,15 @@ That means a database row passed through as attributes can deny for reasons that
 authorization bugs: a key such as `_id`, `$ref`, `first name`, or a non-ASCII name; a `Date` object
 (pass a number or an ISO string); a string over 512 characters, such as a description; more than 64
 keys; or an `undefined` from a nullable column. Map the row to the few facts the policy reads instead.
+
+## PostgreSQL lists
+
+[Database mode](/docs/api/query-postgres#databaseoptions) allows 256 classes including
+denials and 65,535 parameters per statement, with typed slots reused across classes.
+Domain counts the full product. Occurring counts real combinations across all filtered
+tenant rows. Facts omitted from `equalityFacts` can exceed this limit even for `exists`.
+Both refuse overflow with `PLAN_UNSUPPORTED`. Pages hold 1–100 keys. Only checked mode
+uses a candidate budget (1–1,000,000, default 10,000).
 
 ## Sharing packages
 

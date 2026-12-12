@@ -1,0 +1,421 @@
+---
+title: Authorized lists
+description: Page through your own PostgreSQL tables with whole-resource Core checks, sealed continuations and exact authorized totals.
+---
+
+Use `@rolebook/query-postgres` when you own the data and the rules for loading authority.
+Register one source per resource mapping and permission on the server. Each call checks out a
+connection, validates the source, loads current authority and uses Core to decide access. It returns
+only keys for a list. A separate point call returns a decision to trusted server code.
+
+<InstallNote>
+  This guide describes the [source build](/docs/installation#build-from-source).
+  The query package is unpublished and needs the new Core 1.1.0 entry point.
+  The published Core 1.0.0 package cannot run these examples.
+</InstallNote>
+
+To inspect which scopes and conditions can affect a whole-resource list, use
+[Core query analysis](/docs/api/query-analysis). Its output includes possible denies.
+Checked mode calls Core for each candidate. Database mode calls Core once per class of equivalent rows.
+
+## Register a source
+
+Suppose an active organization member can read every document in that organization.
+Here the tenant is also the document's parent. A document number can occur in two tenants.
+The title and creation time are safe for readers to infer.
+
+```sql
+CREATE TABLE app.documents (
+  tenant uuid NOT NULL, doc bigint NOT NULL, title text, created_at timestamptz,
+  PRIMARY KEY (tenant, doc)
+);
+CREATE TABLE app.members (
+  tenant uuid NOT NULL, person text NOT NULL,
+  starts_at timestamptz NOT NULL, ends_at timestamptz,
+  PRIMARY KEY (tenant, person)
+);
+```
+
+Use a dedicated `pg.Pool` with a clean session and a role limited to schema usage and SELECT
+on these tables. Supply 32 random bytes from a dedicated server secret, shared by instances
+that accept the same cursors. Keep it separate from session credentials.
+
+```ts group=checked-postgres-documents
+import type { Pool } from "pg";
+import type { RolebookPolicy } from "@rolebook/core";
+import {
+  registerQuerySource, type ListContext, type QuerySource, type ResolveAuthority,
+} from "@rolebook/query-postgres";
+
+declare const pool: Pool, cursorKey: Uint8Array;
+const tenant = { name: "tenant", codec: "uuid" } as const;
+const source = {
+  schema: "app", table: "documents", name: "documents", revision: "v1",
+  tenant, key: { name: "doc", codec: "int8" },
+  type: "document", permission: "document:read",
+  ancestors: [{ type: "organization", id: tenant }],
+  facts: [],
+  observable: [
+    { name: "title", column: { name: "title", codec: "text" } },
+    { name: "created", column: { name: "created_at", codec: "timestamptz" } },
+  ],
+  orders: [{
+    name: "newest",
+    parts: [{ column: "created", direction: "desc", nulls: "last" }],
+  }],
+} as const satisfies QuerySource;
+
+const policy: RolebookPolicy = {
+  resources: {
+    organization: { actions: ["read"] },
+    document: { parent: "organization", actions: ["read"] },
+  },
+  roles: {
+    reader: { scope: "organization", rules: [{ effect: "allow", permission: "document:read" }] },
+  },
+};
+```
+
+## Load complete authority
+
+Use the supplied lease for every mutable input, including a stored policy, group membership,
+denies and assignments. All reads and row checks share one read-only, repeatable-read
+transaction. The database instant is the start of that transaction in UTC epoch microseconds.
+Use native predicates for inclusive starts and exclusive ends. At equality the membership has
+expired. The example treats a null end as open-ended and an absent membership as no grant.
+
+```ts group=checked-postgres-documents
+const resolve: ResolveAuthority = async (lease) => {
+  const { actor, tenant } = lease.context;
+  if (actor.type !== "person") throw Error("Unexpected principal");
+  const rows = await lease.read("members", [
+    { column: "person", equals: actor.id },
+    { column: "starts_at", op: "lte", at: "instant" },
+    { column: "ends_at", op: "gt", at: "instant", orNull: true },
+  ]);
+  if (rows.length > 1) throw Error("Ambiguous membership");
+  return {
+    policy,
+    binding: {
+      subject: actor,
+      assignments: rows.length === 0 ? [] : [{
+        subject: actor, role: "reader",
+        scope: { resource: { type: "organization", id: tenant }, appliesTo: "descendants" },
+      }],
+    },
+  };
+};
+
+const registration = {
+  pool, cursorKey, source, resolve,
+  authorityTables: [{
+    name: "members", schema: "app", table: "members", tenant,
+    columns: [
+      { name: "person", codec: "text" },
+      { name: "starts_at", codec: "timestamptz" },
+      { name: "ends_at", codec: "timestamptz" },
+    ],
+  }],
+} as const;
+const documents = await registerQuerySource({
+  ...registration, mode: "checked", scanBudget: 10_000,
+});
+```
+
+A lease adds the tenant predicate automatically. It returns every registered column and refuses
+more than 4,096 matching rows per read. Await one read at a time inside the resolver. Overlap,
+unobserved reads and failed reads invalidate the operation even if caught. A delayed await works.
+Delivery to a fulfillment handler counts as observation. A callback can ignore rows and a
+combinator or helper can receive them even when its own promise is discarded. Await the entire
+chain. Never consult another connection, a cache, the host clock or a remote service for mutable
+authority. Reject missing required data and ambiguous records. Core validates the complete
+binding even when the filter matches nothing.
+
+## Require an active relationship
+
+Suppose readers must also watch the document. The application owns a complete
+`app.watchers` table with non-null UUID tenant, text person and bigint document number.
+Each watch has a text status and an optional timestamptz expiry. Keep the membership
+resolver above and make the watch an additional condition on its reader role.
+
+```ts group=checked-postgres-documents
+const watched = await registerQuerySource({
+  ...registration, mode: "checked",
+  source: {
+    ...source, revision: "v2",
+    relationships: [{
+      schema: "app", table: "watchers", tenant, fact: "watching",
+      left: { name: "person", codec: "text" },
+      leftValue: { from: "actor", type: "person" },
+      right: source.key, rightValue: { from: "key" },
+      terms: [{ column: { name: "status", codec: "text" }, values: ["active"] }],
+      expires: { column: { name: "ends_at", codec: "timestamptz" }, nullIsOpen: true },
+      coverage: "authoritative-table",
+    }],
+  },
+  async resolve(lease) {
+    const { binding } = await resolve(lease);
+    return { binding, policy: {
+      ...policy, roles: { reader: { scope: "organization", rules: [{
+        effect: "allow", permission: "document:read",
+        where: { fact: "resource.watching", operator: "equals", value: true },
+      }] } },
+    } };
+  },
+});
+```
+
+A matching watch is a boolean input to Core. Use `equals` to test its value.
+With complete coverage, no qualifying row means present `false`, so a presence
+test alone would also match non-watchers. Duplicate watches count once.
+A start equal to the database instant qualifies. An expiry equal to it does not.
+Point checks, checked pages, database classes, projections and aggregates use the
+same tenant, direction, terms and instant within one operation. Each continuation
+rechecks authority at a fresh instant. Relationship columns stay private.
+
+Only attest complete tables when every committed absence is authoritative. For a
+synchronously maintained projection use, for example,
+`coverage: { schema: "app", table: "watch_state", tenant, ready: "complete" }`.
+Maintain one unique row per tenant and change its non-null boolean atomically
+with coverage. A stale flag cannot establish freshness. Missing or false readiness
+fails even an empty or denied list. A wrong actor type or noncanonical actor ID
+also fails. See [relationship registration](/docs/api/query-postgres#relationshipfact)
+for endpoint checks, including validation costs for text IDs. A tenant and endpoint
+index can speed lookups. Each observed boolean doubles the domain class product.
+
+## Read a current role
+
+Suppose `app.document_roles` has the same tenant, person, document, status and
+expiry columns as the watch example, plus nullable text `role`. Require an
+immediate unique key on the non-null `(tenant, person, doc)` columns. A key
+that also needs status allows multiple rows and fails registration, even when
+only one row is active today. Store history separately from current authority.
+
+```ts group=checked-postgres-documents
+const byRole = await registerQuerySource({
+  ...registration, mode: "database", strategy: "occurring",
+  source: {
+    ...source, revision: "v3",
+    relationships: [{
+      schema: "app", table: "document_roles", tenant, fact: "memberRole",
+      left: { name: "person", codec: "text" },
+      leftValue: { from: "actor", type: "person" },
+      right: source.key, rightValue: { from: "key" },
+      terms: [{ column: { name: "status", codec: "text" }, values: ["active"] }],
+      expires: { column: { name: "ends_at", codec: "timestamptz" }, nullIsOpen: true },
+      scalar: { column: { name: "role", codec: "text" } },
+      coverage: "authoritative-table",
+    }],
+  },
+  async resolve(lease) {
+    const { binding } = await resolve(lease);
+    return { binding, policy: {
+      ...policy, roles: { reader: { scope: "organization", rules: [{
+        effect: "allow", permission: "document:read",
+        where: { fact: "resource.memberRole", operator: "oneOf", value: ["reader", "moderator"] },
+      }] } },
+    } };
+  },
+});
+```
+
+With complete coverage, an absent, inactive or expired row omits `memberRole`.
+An active row with SQL NULL gives Core a present null. Only the latter matches
+`exists: true`. Neither grants this rule. Missing values can trigger conditional
+denies, so test both cases against your point policy. The same role lookup feeds
+`checkKey`, pages and exact totals at each operation's snapshot and instant.
+
+A second lookup can read a group's visibility by group ID alone. Omit both
+right properties and use a required root column as `leftValue`. Each unique
+lookup preserves one contribution per root, including in grouped reads. Only
+registered observable fields can be projected. See the [API](/docs/api/query-postgres#relationshipfact)
+for admitted scalar codecs, class limits and whole-list validation.
+
+## Page and count
+
+Derive the tenant and actor from the authenticated request each time. Use an opaque session
+identifier or nonce and keep bearer credentials out of the context. The first call omits
+`after`. The client may return the opaque cursor for another call with the same scope.
+
+```ts group=checked-postgres-documents
+export async function list(context: ListContext, after?: string) {
+  const page = await documents.page({
+    context, size: 25, order: "newest",
+    where: [{ column: "created", op: "gte", value: "2026-01-01T00:00:00Z" }],
+    ...(after === undefined ? {} : { after }),
+  });
+  return { keys: page.keys, next: page.cursor, incomplete: page.state === "incomplete" };
+}
+
+export async function withTotal(context: ListContext) {
+  const { page, total } = await documents.pageWithTotal({ context, size: 25, order: "newest" });
+  return { page, total: total.toString() }; // JSON has no bigint.
+}
+
+export async function canRead(context: ListContext, id: string) {
+  const decision = await documents.checkKey(context, id);
+  return decision?.allowed === true;
+}
+```
+
+`list` filters out documents created before January 1, 2026 UTC and those with no creation
+time. `withTotal` includes both groups. To get a total for the same filtered list, pass the
+same `where` to `pageWithTotal`.
+
+- **end** has a null cursor. Stop here, even when the page is full.
+- **more** on a checked `page` means unconsumed candidates remain. They might all be denied.
+- **incomplete** means the budget ran out before the page filled. Even an empty page
+  advances past the last checked row. Follow its cursor to continue.
+
+`count({ context, where })` returns the exact authorized bigint count. `pageWithTotal` counts all
+authorized matches, including those before the cursor. It reports `more` only if another grant
+exists in that snapshot. In checked mode both exact calls fail with `BUDGET_EXCEEDED` if the complete filtered
+universe exceeds the budget. They never return partial results. A separate count or point call
+uses its own snapshot and instant. Keep point reasons and the distinction between absent and
+denied on the server. Reauthorize subsequent loads and writes against their own trusted data.
+
+## Live continuations and cost
+
+Both page methods accept each other's tokens for the same source, permission, revision, registry,
+tenant, actor, session, normalized filter and order. The page size and budget may change.
+AES-256-GCM protects a fixed-size padded position including denied sort values. Rotating the
+key invalidates outstanding cursors. Keep tokens out of logs. Resume reloads authority even
+if the cursor later fails verification. Revocations take effect on the next snapshot. Deleting
+a frontier row leaves the seek usable. A change to a sort column can skip or repeat a key between
+pages. Scan progress can disclose the density of denials, and repeated filters and ordering can
+reveal values or nullness. Register only disclosures the application permits.
+
+The checked budget counts candidate decisions, including denials. PostgreSQL can still sort or scan
+many rows. Unless catalog evidence and the current policy prove **every** mapped resource
+structurally valid, a page first validates the entire filtered tenant universe in batches of
+128, even before a cursor and beyond the first grant. Unbounded text point facts, arbitrary JSON
+and dynamic ancestry require this pass. Observable-only titles do not. Exact calls combine
+validation with traversal. If a batch exceeds the remaining budget, `count` and `pageWithTotal`
+reject with `BUDGET_EXCEEDED` before validating the resources in that batch. A malformed resource
+detected earlier fails the operation with `RESOURCE_INVALID`. Neither failure returns partial
+results. [Test these failures separately](/docs/query-testkit#failures-are-compared-too).
+
+## Choose database mode
+
+The organization grant above depends only on the parent identity. The UUID and bigint
+mapping proves that every row fits Core. You can ask PostgreSQL to select the granted
+classes directly, without scanning candidates in the application.
+
+```ts group=checked-postgres-documents
+const byOrganization = await registerQuerySource({
+  ...registration, mode: "database", strategy: "domain",
+});
+export async function newest(context: ListContext) {
+  return byOrganization.pageWithTotal({ context, size: 25, order: "newest" });
+}
+```
+
+- **domain** constructs representatives for all possible observation combinations.
+  It needs static proof for every mapped point value. Eight independent two-way axes
+  already fill the 256-class limit. Scope matches count too.
+- **occurring** discovers classes over the entire filtered tenant, even before a cursor.
+  It checks one actual row per class. It can validate unbounded text in that scan.
+- **auto** chooses domain when eligible and otherwise tries occurring. The choice is
+  made once after loading authority. No strategy falls back to checked execution.
+
+For an owner comparison with `subject.id`, register the scalar fact and pass
+`equalityFacts: ["ownerId"]`. Matching, other, missing and null values remain distinct.
+Without this option, even `exists` can exceed 256 classes on a high-cardinality column.
+A matching B-tree on tenant, owner, then the order columns and key can support a fast
+page. Check the actual plan for your data. Discovery and exact counts can still scan
+many rows. See [DatabaseOptions](/docs/api/query-postgres#databaseoptions) for the proof rules.
+
+Database pages look ahead one grant, never return `incomplete`, and resume after the last
+emitted key. A change to the requested or resolved strategy invalidates a continuation.
+For example, new assignments may make an auto traversal switch to occurring. Start again
+on `CURSOR_INVALID`. A `PLAN_UNSUPPORTED` error, such as a policy using `startsWith`,
+requires changing the plan or explicitly registering a checked executor.
+
+## Return named fields
+
+Use `dimensions: []` for a root-only projection. Keep the registration literal so
+TypeScript can infer aliases and check disclosures. This example uses the same server
+registration for a checked page and a ranked database search.
+
+```ts group=checked-postgres-documents
+const disclosed = {
+  ...registration, dimensions: [],
+  source: { ...source, observable: [
+    { ...source.observable[0], searchConfig: { schema: "pg_catalog", name: "english" } },
+    { ...source.observable[1], aggregates: ["max"] },
+  ] },
+} as const;
+const cards = await registerQuerySource({ ...disclosed, mode: "checked" });
+const catalog = await registerQuerySource({
+  ...disclosed, mode: "database", strategy: "domain",
+});
+export async function titles(context: ListContext, text: string) {
+  const shape = {
+    project: { title: "root.title", score: "rank" },
+    search: { field: "root.title", text },
+    order: [{ field: "rank", direction: "desc", nulls: "last" }],
+    limit: 25,
+  } as const;
+  const first = await catalog.select({ context }, shape);
+  if (first.state === "more") {
+    return [first, await catalog.select({ context }, { ...shape, after: first.cursor })];
+  }
+  return [first];
+}
+export async function summary(context: ListContext) {
+  return catalog.aggregate({ context }, {
+    project: { documents: "count", latest: "max:root.created" }, group: [],
+  });
+}
+export async function cardPage(context: ListContext) {
+  return cards.projectPage({ context, size: 25, order: "newest" }, { title: "root.title" });
+}
+```
+
+Checked projection preserves the ordinary scan budget and advances over denials.
+Follow even an empty `incomplete` page. Database select advances after the last
+emitted row only when another grant exists. Aggregates return `end` or `truncated`
+without a cursor. Counts are bigint, timestamps and exact sums are strings, and
+missing values are null. Each call commits separately. Keep the same operation,
+projection, filters, search and order when resuming. New ranks or joined values can
+move a row across a live cursor in either direction.
+
+To add a label, register a [dimension](/docs/api/query-postgres#dimension) with
+`from` naming a disclosed root foreign key. Its tenant and key identify at most one row.
+Every reader of a referencing root must be allowed to infer the joined row's presence,
+absence and disclosed fields. Missing rows yield null. Keep independently protected data
+out of the registry. A shape filter can remove joined rows but cannot narrow validation
+or class discovery. See the [API](/docs/api/query-postgres#typedselect) for bounds and codecs.
+
+## Search and index costs
+
+Use a qualified built-in or operator-controlled persistent search configuration.
+Only built-in parsers and self-contained `simple`, `synonym`, `ispell` and `snowball`
+templates qualify. Thesaurus can delegate to an unpinned dictionary. It and extension
+templates such as unaccent are unsupported. Keep configuration, dictionaries and files
+outside application write access. Drain operations before changing them, the server
+binary, platform or search behavior. Rebuild affected indexes, bump the source revision
+and register again. Native rank ties depend on unchanged inputs and search behavior.
+
+Every search materializes the authorized tenant-qualified joins before vectorization,
+including aggregates and resumes. This can scan all grants and spill to temporary storage.
+A base-table GIN index cannot serve the outer match. An oversized authorized document
+can fail the whole call with `TRANSACTION_FAILED` even with a shape filter.
+For feeds without search, try a B-tree on tenant, equality predicates, ordered columns
+with matching null placement, then key. A separate dimension index on tenant and key
+with `COLLATE pg_catalog."C"` on each text component can help even when a different
+unique index proves identity. For ascending select orders with proven non-null root
+columns, the executor can compare the whole sort tuple in one range even without a
+named order. Joined fields always allow nulls because a related row may be missing.
+Measure the actual plan, especially for joined orders.
+
+## Deployment
+
+Use UTF-8 PostgreSQL 13–18 and permanent tables. Prove unique non-null identity globally or
+within the tenant. For partitioned tables use parent uniqueness and a complete attached tree.
+Tenant RLS must let the reader see all matching rows, including deny-bearing authority.
+The supported policy forms and storage bounds are in the [API reference](/docs/api/query-postgres).
+Drain operations before changing DDL, roles, grants, policies, partition membership or trusted
+functions. Migrate, bump the revision and register again. Access-share locks alone cannot
+serialize every change. The server attests the meaning of the mapping and the completeness
+of the resolver. Test those assumptions with [independent point loads](/docs/query-testkit).

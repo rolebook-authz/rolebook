@@ -1,0 +1,47 @@
+{
+	"name": "@rolebook/query-testkit",
+	"version": "1.0.0",
+	"description": "Differential conformance tests for an application's authorized lists against Rolebook point decisions.",
+	"type": "module",
+	"sideEffects": false,
+	"license": "Apache-2.0",
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js"
+		}
+	},
+	"scripts": {
+		"build": "bun run clean && tsc -p tsconfig.json",
+		"clean": "test ! -e dist || find dist -mindepth 1 -depth -delete",
+		"typecheck": "tsc -p tsconfig.json --noEmit",
+		"test": "bun test tests",
+		"test:coverage": "bun ../../.github/scripts/check-bun-version.ts && bun test tests --coverage",
+		"typecheck:tests": "tsc -p tsconfig.tests.json",
+		"verify": "bun run typecheck && bun run typecheck:tests && bun run build && bun run test:coverage"
+	},
+	"peerDependencies": {
+		"@rolebook/core": "^1.0.0"
+	},
+	"devDependencies": {
+		"@types/pg": "^8.23.1",
+		"pg": "^8.23.1"
+	},
+	"author": "Amakinto",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/rolebook-authz/rolebook",
+		"directory": "packages/query-testkit"
+	},
+	"files": [
+		"dist",
+		"fixtures",
+		"README.md",
+		"LICENSE",
+		"NOTICE"
+	],
+	"publishConfig": {
+		"access": "public",
+		"provenance": true
+	}
+}

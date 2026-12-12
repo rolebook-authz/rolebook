@@ -8,7 +8,7 @@ Development entry point for the repository. Public product docs stay on
 
 | Package | Purpose | May depend on | Runtime |
 | --- | --- | --- | --- |
-| `@rolebook/core` | Core evaluator, list pre-filter and field projection (`.`), fact-schema checks and introspection (`./authoring`), and optional `./middleware/hono`, `./middleware/express` and `./middleware/fastify` | nothing in the workspace. `hono`, `express` and `fastify` are optional peers, each for its own middleware | any JS runtime that can load the built ESM |
+| `@rolebook/core` | Core evaluator, list pre-filter and field projection (`.`), whole-resource list observations (`./query-analysis`), fact-schema checks and introspection (`./authoring`), and optional `./middleware/hono`, `./middleware/express` and `./middleware/fastify` | nothing in the workspace. `hono`, `express` and `fastify` are optional peers, each for its own middleware | any JS runtime that can load the built ESM |
 | `@rolebook/sharing` | Sharing state and policy | `@rolebook/core` | Node or Bun. The built package imports `node:crypto` |
 | `@rolebook/sharing-postgres`, `@rolebook/sharing-sqlite` | SQL adapters, stack builders, migrations, and the guardrails SQL approval store. SQLite adds `./bun`, `./bun-query` and `./libsql` executors | sharing and core. `@rolebook/guardrails` is an optional peer for the approval store; SQLite's `@libsql/client` is an optional peer for `./libsql` | Node or Bun, plus the database driver |
 | `@rolebook/sharing-better-auth` | Identity adapter | sharing and core, plus `better-auth` | the provider's server SDK |
@@ -20,6 +20,8 @@ Development entry point for the repository. Public product docs stay on
 | `@rolebook/react` | Headless sharing state (`./core`), React components over `@rolebook/client` (`.`), and administration components over injected transports (`./admin`) | nothing at runtime. `react`, `@rolebook/client` and `@rolebook/sharing` are peers; the declarations import the last two | browser; `./core` also server and worker |
 | `@rolebook/better-auth` | Better Auth plugin: session-bound Sharing operations and scope endpoint (`.`), a Sharing-free Core binding (`./core`), dialect-bound kit factories with each backend's adapter type (`./postgres`, `./sqlite`), client plugin and scope controller (`./client`), React bindings (`./react`) | `@rolebook/server` (`./core`), `@rolebook/http` and `@rolebook/sharing-better-auth`. `better-auth` and `@rolebook/core` are peers; `@rolebook/sharing`, the SQL adapters, teams, `@rolebook/client`, `@rolebook/react`, `nanostores` and `react` are optional peers. `./core` loads no `@rolebook/*` module at runtime | `.`, `./core`, `./postgres` and `./sqlite` server; `./client` and `./react` browser |
 | `@rolebook/sharing-testkit` | Contract fixtures | sharing and `@rolebook/core` | tests |
+| `@rolebook/query-postgres` | Checked and database-mode tenant lists and point decisions on application tables, with operation-owned authority and sealed keyset pagination | `@rolebook/core` ^1.1.0 and `pg` peers, `@types/pg` for declarations, query-testkit in tests | Node 24 or Bun, PostgreSQL 13–18 |
+| `@rolebook/query-testkit` | Differential comparison of an application's authorized list with independent point decisions (`compareAuthorizedList`), and nine broken example lists shipped as TypeScript under `fixtures/broken` (no export) | `@rolebook/core` | tests; Node or Bun |
 | `@rolebook/guardrails` | Guardrails that block, hold for approval, or notify on an allowed check, with monitor mode, simulation and the `ApprovalStore` contract | `@rolebook/core` | Node or Bun |
 | `@rolebook/connector` | Outbound Rolebook Console connector that applies signed commands through the application's own Sharing instance, with opt-in inspection and preview commands | `@rolebook/connector-protocol` and `zod`. `@rolebook/core` and `@rolebook/sharing` are peers | server |
 | `@rolebook/connector-protocol` | Connector wire protocol: frames, commands, canonical signing (`.`) and a conformance suite (`./testing`) | `zod`. `@rolebook/core` and `@rolebook/http` are peers | server and tests |
@@ -87,7 +89,10 @@ bun run verify:runtimes -- --node-bin "$(bun .github/scripts/runtime-check-cli.t
   differently.
 - PostgreSQL contract tests skip unless `ROLEBOOK_POSTGRES_TEST_URL` is set. CI sets it, and sets
   `ROLEBOOK_REQUIRE_POSTGRES=1` so a skip fails there. CI uses PostgreSQL 18 and connects as the
-  restricted `rolebook_contract` role that `ci.yml` provisions; do the same locally. Without the
+  restricted `rolebook_contract` role. Required query-postgres runs also need
+  `ROLEBOOK_QUERY_READER_URL` for a separate, restricted reader in the same database and the
+  cloned text search template provisioned by [the CI bootstrap script](../.github/scripts/provision-postgres.sh).
+  Only bootstrap creates the template. Both test connections run without superuser privileges. Without the
   URL, `verify:workspaces` fails anyway: the skipped suites leave
   `@rolebook/sharing-postgres` below its coverage gate. The ROLEBOOK-66 conformance workloads in
   that package refuse any server other than PostgreSQL 18.

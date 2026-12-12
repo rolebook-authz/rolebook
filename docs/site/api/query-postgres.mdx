@@ -1,0 +1,790 @@
+---
+title: "@rolebook/query-postgres"
+description: Register a PostgreSQL source for checked or database lists and use point decisions, live keyset pages and exact totals.
+---
+
+The server-only ESM entry point exports `registerQuerySource`, `ListError` and the types below.
+This [source preview](/docs/installation#build-from-source) targets `@rolebook/core@^1.1.0` and `pg@^8.23.1`. See [Authorized lists](/docs/authorized-lists) for a
+complete membership resolver and pagination example.
+
+## Registration
+
+### `registerQuerySource`
+
+```ts api="@rolebook/query-postgres"
+function registerQuerySource<const O extends SelectOptions & {
+  mode: "database";
+}>(options: O): Promise<TypedSelect<Registry<O>>>;
+function registerQuerySource<const O extends SelectOptions & {
+  mode: "checked";
+}>(options: O): Promise<CheckedProjection<Registry<O>>>;
+function registerQuerySource(options: DatabaseOptions & PlainRegistration & {
+  readonly scanBudget?: never;
+}): Promise<PointExecutor>;
+function registerQuerySource(options: QueryOptions & PlainRegistration & {
+  readonly strategy?: never;
+  readonly equalityFacts?: never;
+}): Promise<PointExecutor>;
+```
+
+The plain overloads use an internal `PlainRegistration` constraint that excludes both
+`dimensions` and `selectCursorBytes`. Pass `dimensions` to opt into typed queries.
+
+Registration returns a frozen executor for one source. It takes a clean pool connection,
+locks the registered relations in one read-only repeatable-read transaction, checks catalog
+evidence and commits. Each operation repeats those checks and resolves authority once before
+reading candidates. A failed operation rolls back and returns no keys, count or cursor.
+Commit must be acknowledged. Failed cleanup or a suspect connection discards the client.
+
+### `QueryOptions`
+
+```ts api="@rolebook/query-postgres"
+interface QueryOptions {
+  readonly pool: Pool;
+  readonly source: QuerySource;
+  readonly authorityTables: readonly AuthorityTable[];
+  readonly resolve: ResolveAuthority;
+  readonly mode: "checked";
+  readonly tenantSetting?: string;
+  readonly cursorKey: Uint8Array;
+  readonly scanBudget?: number;
+}
+```
+
+Use a trusted `pg.Pool` dedicated to a SELECT role. No caller transaction is accepted. Supply
+exactly 32 random server key bytes for cursor encryption. The default `scanBudget` is 10,000,
+with an allowed integer range of 1–1,000,000. Only the pool and resolver are retained by
+reference. Supply plain records and dense arrays of own enumerable data properties.
+Unknown entries, explicit undefined, accessors, symbols, cycles and proxies are invalid in
+configuration data and requests.
+
+The default tenant setting is `app.tenant_id`. Choose a dedicated two-part lowercase
+application setting outside system and extension namespaces. Active RLS on each direct
+relation needs an applicable permissive SELECT or ALL policy with explicit `USING (true)`
+or tenant equality to that setting, for example
+`USING (tenant = current_setting('app.tenant_id')::uuid)`. The two-argument form with
+`true` is supported. Use the matching builtin type for integer or UUID tenants and text
+equality for text or varchar. Every other applicable explicit visibility predicate must
+also have a recognized form. A policy hiding part of the authority table can hide a deny.
+All reads still add an explicit tenant predicate.
+
+### `DatabaseOptions`
+
+```ts api="@rolebook/query-postgres"
+interface DatabaseOptions extends Omit<QueryOptions, "mode" | "scanBudget"> {
+  readonly mode: "database";
+  readonly strategy: "domain" | "occurring" | "auto";
+  readonly equalityFacts?: readonly string[];
+}
+```
+
+The same registration, transaction, tenant predicate, business filters, point mapping
+and authority preflight apply. Supplying a scan budget, duplicate or unknown fact names,
+or incompatible equality codecs fails with `SOURCE_INVALID`. Use logical fact names
+without the `resource.` prefix. The default set is empty.
+
+Database lists require a fixed, complete chain of distinct nonrecursive types and scalar
+point facts. JSONB and dynamic ancestry refuse. Core [analysis](/docs/api/query-analysis)
+collects all relevant scopes and conditions, including inherited rules, group denies and
+right-hand fact reads. Each class preserves scope matches at every depth, including direct
+assignments, and missing versus present null. Core decides the representative against the
+whole binding. SQL selects the union of granted classes inside the same tenant and filter.
+
+- Supported leaves are `exists`, `equals`, `notEquals`, `oneOf` and `noneOf` under
+  `all`, `any`, `none` and `not`. Other operators refuse even in fixed-only or
+  short-circuited branches. Reads of `resource.id` and nested reads under mapped scalars
+  refuse. Unmapped attributes are missing. Subject, context and resource type are fixed.
+- `equalityFacts` accepts text, UUID and explicit integer identity facts, including
+  scalar relationship outputs. It groups
+  values by every fixed equality comparison in either direction and membership in
+  fixed lists on the right. Strings match exactly. Uppercase UUIDs, numeric operands and
+  noncanonical decimal strings cannot match canonical identity strings. Unlisted facts
+  are observed exactly even for `exists`. Comparisons between two declared equality
+  facts use their joint equality in occurring mode. Domain needs both exact finite sets.
+  Other row-dependent uses require exact values.
+- `domain` requires static whole-row validity, including unused facts. It enumerates
+  the full product, including impossible correlations. Exact domains include booleans,
+  native enum labels and recognized finite text or varchar checks. Each observed scope
+  has buckets for representable assignment IDs plus a remainder. A compressed fact
+  also has a remainder unless its finite set is exhausted.
+- Finite evidence requires a validated, enforced, nondeferrable single-column table
+  check on direct deterministic text or varchar at the root and every storage leaf.
+  The entire PostgreSQL deparse must be simple equality to a typed string or the
+  recognized typed array form of a multi-label `IN` list. For example,
+  `CHECK (status IN ('open', 'closed'))` can qualify. Singleton `IN` deparses as
+  equality. A singleton `ARRAY` with `ANY`, a NULL list element, array constant,
+  collation override or extra OR supplies no finite evidence. All labels must fit
+  Core bounds or have separate length evidence. Nullability is independent.
+- `occurring` discovers actual tuples before any seek or limit. Missing text length
+  or nonempty ID proof requires a full validity scan of the filtered tenant snapshot,
+  including unread attributes and denied rows. False presence masks the stored value.
+  Invalid rows fail with `RESOURCE_INVALID` even beyond class 256. The executor verifies
+  each witness against its SQL observations before using its decision.
+- `auto` chooses domain when its proof and product fit, otherwise occurring. Neither
+  execution errors nor overflow trigger a retry. Each strategy admits at most 256
+  classes including denials. Loss of credited catalog evidence is `SOURCE_CHANGED`.
+
+### `QuerySource`
+
+```ts api="@rolebook/query-postgres"
+interface QuerySource extends QueryTable {
+  readonly relationships?: readonly RelationshipFact[];
+  readonly name: string;
+  readonly revision: string;
+  readonly key: QueryColumn;
+  readonly type: string;
+  readonly permission: string;
+  readonly ancestors: readonly {
+    readonly type: string;
+    readonly id: QueryColumn;
+  }[] | {
+    readonly jsonb: string;
+  };
+  readonly orders?: readonly SortOrder[];
+  readonly facts: readonly FactColumn[];
+  readonly observable: readonly ObservableColumn[];
+}
+```
+
+Use a concrete `type:action` permission. Supply the entire chain from immediate parent to root
+(up to 16 static key columns), or a JSONB column containing the ordered Core refs. Static
+ancestor columns must be non-null. The current policy must admit the declared chain and
+permission, even on an empty list. Register at most 64 facts, 32 observables and 16 named orders.
+Use a nonempty revision up to 128 UTF-16 units. Change it when mapping or resolver semantics
+change. Coordinate schema, grant, role, policy and partition changes with draining and
+re-registration. The database administrator, pool and builtin conversions are trusted.
+
+### `QueryTable`
+
+```ts api="@rolebook/query-postgres"
+interface QueryTable {
+  readonly schema: string;
+  readonly table: string;
+  readonly tenant: QueryColumn;
+}
+```
+
+Use permanent UTF-8 PostgreSQL 13–18 tables or declarative partition roots with a verified
+attached tree. Supply actual schema and table names, without SQL quoting. Physical identifiers
+are at most 63 UTF-8 bytes and cannot contain NUL. System and temporary schemas, views, foreign
+leaves and traditional inheritance are unsupported. Each table needs a non-null tenant.
+The distinct resource key must be non-null and unique globally or paired with tenant in
+either order. Use an immediate, validated, enforced, nonpartial B-tree identity. Additional
+sort indexes affect cost. Text needs deterministic collation. Domains use supported base types.
+Domain constraints alone cannot certify column bounds or non-nullability.
+
+### `QueryColumn`
+
+```ts api="@rolebook/query-postgres"
+interface QueryColumn {
+  readonly name: string;
+  readonly codec: ColumnCodec;
+}
+```
+
+Maps one physical column. Use the same codec wherever that column recurs. Logical source,
+authority, observable and order names start with a lowercase ASCII letter, then lowercase
+letters, digits or underscores, up to 63 characters. Reserve system and unsafe names.
+Type and fact names permit uppercase and exclude dots. Names must be unique in their namespace.
+
+### `KeyCodec`
+
+```ts api="@rolebook/query-postgres"
+type KeyCodec = "text" | "uuid" | "int4" | "int8";
+```
+
+Keys and tenant values are strings. Text is well-formed Unicode without NUL, 1–128 UTF-16
+units. UUIDs use lowercase hex and standard hyphens. Integers use signed base ten in the native
+range with no plus sign, leading zeroes or negative zero. Identity never folds case or rounds
+through a JavaScript number.
+
+### `ColumnCodec`
+
+```ts api="@rolebook/query-postgres"
+type ColumnCodec = KeyCodec | "boolean" | "jsonb" | "enum" | "numeric" | "date" | "timestamptz";
+```
+
+Text includes varchar. Enum labels are strings. Booleans are JavaScript booleans. SQL NULL
+is null. JSONB is decoded as JSON for authority data and point facts only. Exact numeric
+values stay strings with scale preserved. Decimal literals use canonical integer digits, an
+optional minus and optional fractional digits, within PostgreSQL limits. NaN is accepted,
+and numeric infinities require PostgreSQL 14 or newer.
+
+Dates and timestamps use PostgreSQL ISO YMD output in UTC, including BC and infinities.
+Timestamp literals also accept RFC 3339 UTC with a four-digit year, `T`, up to six fractional
+digits and `Z`. No local offsets, relative dates or JavaScript Date conversion.
+
+### `FactColumn`
+
+```ts api="@rolebook/query-postgres"
+interface FactColumn {
+  readonly fact: string;
+  readonly value: QueryColumn;
+  readonly present?: string;
+  readonly as?: "id";
+}
+```
+
+Maps one own Core attribute other than `id` or `type`. A false non-null boolean presence
+flag omits the attribute. Otherwise null is present. Use text, UUID, boolean, enum or JSONB.
+Integer facts require `as: "id"` and become opaque decimal strings. The server attests the
+provenance of each value.
+
+Static validity requires the full policy chain without repeated types and evidence for
+every point column. A recognized text ID check bounds octet length from 1 through 128.
+A text fact can use a validated upper bound of 512 bytes. A varchar bound of 256 characters
+suffices for a fact, or 64 with a positive length check for an ID. The executor checks
+evidence on every storage leaf. When proof is unavailable a checked page validates every filtered
+tenant row before returning, including any denied prefix.
+
+### `RelationshipFact`
+
+```ts api="@rolebook/query-postgres"
+interface RelationshipFact extends QueryTable {
+  readonly fact: string;
+  readonly left: QueryColumn;
+  readonly leftValue: EdgeEndpoint;
+  readonly right?: QueryColumn;
+  readonly rightValue?: EdgeEndpoint;
+  readonly terms?: readonly EdgeTerm[];
+  readonly starts?: EdgeTime;
+  readonly expires?: EdgeTime;
+  readonly scalar?: { readonly column: QueryColumn; readonly as?: "id" };
+  readonly coverage: "authoritative-table" | (QueryTable & { readonly ready: string });
+}
+```
+
+Register up to 16 relationships. Together with ordinary facts they must have at most 64
+distinct safe names, excluding `id` and `type`. A single endpoint needs `left` and
+`leftValue`. For a directed pair also provide both right properties. Tenant and endpoint
+columns must be distinct, non-null and use key codecs. Use the root tenant codec throughout.
+A physical table shared with a relationship or marker must have one tenant mapping.
+
+With `"authoritative-table"` the application guarantees complete local authority.
+Otherwise register a table with an immediate, validated, whole-table unique B-tree on
+tenant alone and a non-null boolean `ready` column. Each operation requires one true
+row per distinct marker for the authenticated tenant. Missing or false readiness raises
+`AUTHORITY_INVALID` even for unused facts, empty lists and missing keys. Keep readiness
+and data changes atomic. The same partition, deterministic collation and tenant RLS proofs
+apply to both relations. Lost evidence raises `SOURCE_CHANGED`.
+
+Without `scalar`, a qualifying row supplies `true` and complete absence supplies
+`false`. Both satisfy Core's `exists: true`. Duplicate matches count once.
+
+With `scalar`, the qualifying row supplies its column value at the same instant as
+the binding. A matched SQL NULL supplies present null. No qualifying row omits
+the property, including when a term or time test fails. Use `exists` to test
+presence. Admit boolean, enum, deterministic text/varchar and UUID, or int4/int8
+with `as: "id"` for a canonical decimal string. Other conversions fail registration.
+
+Prove at most one row before filtering. The key slots of a valid immediate,
+nonpartial, plain unique B-tree must be the tenant and endpoint columns in any
+order or a nonempty subset. Equality must be compatible. INCLUDE payload is
+ignored. Partitions require the parent index and its complete attached tree.
+A deferred constraint, partial active index or extra status key alone raises
+`SOURCE_INVALID`. Replacing the pinned proof raises `SOURCE_CHANGED`.
+
+Each lookup preserves one root across point mapping, lists, joins and aggregates.
+These private facts register no selectable, sortable or filterable fields.
+Domain includes a missing bucket even on required columns, plus null for nullable
+storage and the ordinary value buckets. Occurring validates every uncertified
+text value across the filtered universe, including unused outputs and denied
+prefixes. Checked lists also require whole-universe validity. A point validates
+scalar values only for the requested root.
+
+### `EdgeEndpoint`
+
+```ts api="@rolebook/query-postgres"
+type EdgeEndpoint =
+  | { readonly from: "actor"; readonly type: string }
+  | { readonly from: "key" }
+  | { readonly from: "column"; readonly column: QueryColumn };
+```
+
+The actor is the bound subject. Declare its exact type, identical on both actor endpoints.
+A different type or an ID outside the endpoint codec raises `AUTHORITY_INVALID` before
+reading markers. Use canonical lowercase UUIDs and in-range decimal integer strings.
+A key or non-null root column must share the endpoint codec and identify the intended
+namespace. Text IDs require 1–128 UTF-16 units. Malformed stored IDs raise
+`RESOURCE_INVALID`. Domain requires static proof for root IDs. Occurring and checked
+can validate all filtered roots. Text edge IDs require a tenant-wide validity read.
+The executor batches readiness and text edge checks into one statement per operation.
+Missing readiness takes precedence over malformed edge data.
+
+### `EdgeTerm`
+
+```ts api="@rolebook/query-postgres"
+interface EdgeTerm {
+  readonly column: QueryColumn;
+  readonly values: readonly Exclude<Scalar, null>[];
+}
+```
+
+All fixed terms must match. Use up to 16 distinct physical columns with 1–128 distinct,
+non-null observable scalar literals each. Registration checks native types, range and
+distinctness even on empty tables. JSON is unsupported. A single operand tests equality,
+multiple operands test membership. Text uses binary C comparisons. SQL NULL never matches.
+
+### `EdgeTime`
+
+```ts api="@rolebook/query-postgres"
+interface EdgeTime {
+  readonly column: QueryColumn;
+  readonly nullIsOpen?: true;
+}
+```
+
+Use a timestamptz column for each boundary. Start is inclusive and expiry exclusive at
+the transaction instant, with microsecond precision. A NULL boundary qualifies only
+with its own `nullIsOpen: true`. All mappings and literals participate in cursor scope.
+
+### `ObservableColumn`
+
+```ts api="@rolebook/query-postgres"
+interface ObservableColumn {
+  readonly searchConfig?: {
+    readonly schema: string;
+    readonly name: string;
+  };
+  readonly aggregates?: readonly ("sum" | "min" | "max")[];
+  readonly name: string;
+  readonly column: QueryColumn;
+}
+```
+
+Registers a non-JSON scalar for filtering or sorting. This is a disclosure decision.
+Relative order, nullness and repeated filters can reveal the underlying value. Registration
+does not add the column to Core facts.
+
+### `SortOrder`
+
+```ts api="@rolebook/query-postgres"
+interface SortOrder {
+  readonly name: string;
+  readonly parts: readonly SortPart[];
+  readonly cursorBytes?: 1024 | 2048 | 8192 | 65536;
+}
+```
+
+Specify 1–8 distinct physical columns through observable names. Exclude the key, which is
+always appended ascending. The reserved default `key_asc` has only the key. Its padded
+plaintext occupies 1,024 bytes. Named orders default to 2,048. Choose a larger envelope for
+long sort values. A required tuple that cannot fit fails the operation. Terminal pages and
+counts need no seal.
+
+### `SortPart`
+
+```ts api="@rolebook/query-postgres"
+interface SortPart {
+  readonly column: string;
+  readonly direction: "asc" | "desc";
+  readonly nulls: "first" | "last";
+}
+```
+
+Specify direction and null placement for every part. Text and enum labels use binary UTF-8
+order. Other types use native PostgreSQL comparisons, including numeric scale ties and
+timestamp microseconds.
+
+## Projections and aggregates
+
+### `SelectOptions`
+
+```ts api="@rolebook/query-postgres"
+type SelectOptions = (DatabaseSelect & {
+  readonly scanBudget?: never;
+}) | (CheckedSelect & {
+  readonly strategy?: never;
+  readonly equalityFacts?: never;
+});
+```
+
+The two internal helpers `DatabaseSelect` and `CheckedSelect` add required `dimensions`
+and optional `selectCursorBytes` to `DatabaseOptions` and `QueryOptions`, respectively.
+Use an empty array for root fields alone. Use
+`as const satisfies SelectOptions` to retain literal names, codecs, search configurations
+and aggregate permissions. Widening names can admit unknown references in TypeScript.
+Widening columns can erase their disclosures. The executor checks every operand at runtime,
+including hidden filters, group keys and sort fields. Invalid shapes fail with `REQUEST_INVALID`.
+Checked mode excludes strategy and equality facts. Database mode excludes scan budgets.
+
+### `Dimension`
+
+```ts api="@rolebook/query-postgres"
+interface Dimension extends QueryTable {
+  readonly name: string;
+  readonly key: QueryColumn;
+  readonly from: string;
+  readonly observable: readonly ObservableColumn[];
+}
+```
+
+Register up to 16 distinct names other than `root`, each with up to 32 observable columns.
+`from` names a root observable with the dimension key codec. The tenant codecs must match.
+Each dimension needs the same table, identity, lock, visibility and drift evidence as a root.
+Attest that every authorized referencing row can disclose presence, absence and named values.
+A directory with independent access rules is ineligible. Up to four referenced dimensions
+join directly to the root by tenant and key. Each LEFT JOIN preserves one row per authorized
+root. Null and dangling references yield null fields, even with a NOT NULL dimension column.
+
+### `Registry`
+
+```ts api="@rolebook/query-postgres"
+type Registry<O extends SelectOptions> = Entry<"root", O["source"]["observable"][number]> | DimEntry<O["dimensions"][number]>;
+```
+
+Use `Registry<typeof options>` to name the fields inferred from your registration.
+For example, a function can accept `TypedSelect<Registry<typeof options>>` for a database
+source or `CheckedProjection<Registry<typeof options>>` for a checked source.
+Each internal `ColEntry` pairs a qualified field name with its observable column.
+`Entry` supplies the root fields and `DimEntry` supplies the dimension fields.
+
+### `TypedSelect`
+
+```ts api="@rolebook/query-postgres"
+interface TypedSelect<R extends ColEntry> extends PointExecutor {
+  select<const P extends Readonly<Record<string, R["field"] | "rank">>>(q: RootQuery<R>, shape: Shape<R, P, R["field"] | "rank"> & {
+    readonly after?: string;
+    readonly group?: never;
+  }): Promise<SelectPage<SelectRow<R, P>>>;
+  aggregate<const P extends Readonly<Record<string, Exclude<Expr<R>, "rank">>>>(q: RootQuery<R>, shape: Shape<R, P, Exclude<Expr<R>, "rank">> & {
+    readonly group: readonly R["field"][];
+    readonly after?: never;
+  }): Promise<AggregateResult<SelectRow<R, P>>>;
+}
+```
+
+TypeScript infers the internal argument types from the registration and call.
+`RootQuery` takes authenticated context and optional unqualified root `where` terms.
+Those terms define the universe for validation and class discovery. `Shape` describes
+the authorized joined rows. `Expr` includes the registered fields, rank, count and
+the aggregate expressions permitted by the registration.
+
+- `project` maps 1–16 distinct safe logical aliases to `root.name` or `dimension.name`,
+  or to an expression allowed below. Aliases start with a lowercase ASCII letter and
+  continue with lowercase letters, digits or underscores, up to 63 characters. Reserved
+  and unsafe names are rejected. Rows are frozen null-prototype objects in a frozen array.
+  Ordinary fields follow [ColumnCodec](#columncodec), with nullable boolean or string output.
+- Shape `where` adds up to 16 AND terms after authorization. Use a qualified `column`
+  with `equals` (including null), `op` of `isNull` or `isNotNull`, or a range operator
+  with a string `value` on an ordered nonboolean column. Text `prefix` and `substring`
+  take 1–512 UTF-16 units. C-collated ILIKE folds ASCII case and treats `!`, `%`, `_`
+  and backslash literally. Repeated field/operator pairs fail, including `equals: null`
+  together with `isNull`. Native filter casts are checked even on empty input.
+- `order` accepts up to eight distinct expressions as `{ field, direction, nulls }`,
+  with `asc` or `desc` and `first` or `last`. `limit` defaults to 100 and accepts 1–100.
+  Select appends the root key ascending. Only a further granted row produces `more`
+  and a cursor for the last emitted tuple. Otherwise expect `end` and a null cursor.
+- `search: { field, text }` uses one configured text field, native document collation and
+  PostgreSQL plain-text search with 1–256 UTF-16 units. No lexemes means no matches.
+  Select may project or explicitly order by `rank`. The number is native `ts_rank`
+  float32 widened exactly to float8, with no display rounding in the seek.
+- Aggregate takes 0–8 distinct ordinary `group` fields. Group every ordinary projection
+  or order operand. Remaining group keys break ties ascending, nulls last.
+  Use `count` for bigint row count. Opt in per observable to `sum`, `min` or `max`,
+  for example `sum:root.amount`. All three accept int4, int8 and numeric.
+  Min and max also accept date and timestamptz. Results are exact strings, ignoring
+  null inputs and returning null when no values remain. Numeric group keys, sums and
+  decimal extrema omit trailing fractional zeros. Overflow fails with `TRANSACTION_FAILED`.
+  Empty global input gives one row with count `0n` if requested. An empty grouped result
+  has no rows. The state is `truncated` only if another group exists, otherwise `end`.
+  Aggregates have no rank or continuation.
+
+### `CheckedProjection`
+
+```ts api="@rolebook/query-postgres"
+interface CheckedProjection<R extends ColEntry> extends PointExecutor {
+  projectPage<const P extends Readonly<Record<string, R["field"]>>>(q: Omit<ListPageQuery, "where"> & RootQuery<R>, project: P): Promise<ProjectedPage<SelectRow<R, P>>>;
+}
+```
+
+`projectPage` takes the ordinary page query and a projection of qualified fields.
+It retains the registered list order, cursor size, whole-universe validity checks and
+candidate budget. Search, joined filters, grouping and dimension ordering are unavailable.
+Only granted keys enter a typed, tenant-restricted batch in the same snapshot. Missing,
+extra or duplicate keys fail with `RESOURCE_INVALID`. Results keep traversal order.
+Even an empty `incomplete` page resumes after the last consumed candidate, including denials.
+
+List, projected page and select tokens are separate. Resumes bind the registry, context,
+root terms, strategy and normalized shape including aliases, search and order. Alias
+declaration order and page size can change. Select uses `selectCursorBytes` of 1024, 2048
+(default), 8192 or 65536. A necessary oversized tuple fails with `PLAN_UNSUPPORTED`.
+Each call resolves authority again. Changes to values, ranks or joins can cause skips or
+repeats. See [search deployment and costs](/docs/authorized-lists#search-and-index-costs).
+
+### `SelectRow`
+
+```ts api="@rolebook/query-postgres"
+type SelectRow<R extends ColEntry, P> = {
+  readonly [K in keyof P]: Result<R, P[K]>;
+};
+```
+
+For a literal projection named `project`, use
+`SelectRow<Registry<typeof options>, typeof project>` to name one row.
+The internal `Result` type maps each alias to its field or expression value.
+Fields can be null, count is a bigint, rank is a number and aggregate values other
+than count are strings or null.
+
+### `SelectPage`
+
+```ts api="@rolebook/query-postgres"
+type SelectPage<T> = {
+  readonly rows: readonly T[];
+} & ({
+  readonly state: "end";
+  readonly cursor: null;
+} | {
+  readonly state: "more";
+  readonly cursor: string;
+});
+```
+
+Use `SelectPage<T>` for database selections. The cursor follows the last returned row.
+
+### `ProjectedPage`
+
+```ts api="@rolebook/query-postgres"
+type ProjectedPage<T> = {
+  readonly rows: readonly T[];
+} & ({
+  readonly state: "end";
+  readonly cursor: null;
+} | {
+  readonly state: "more" | "incomplete";
+  readonly cursor: string;
+});
+```
+
+Use `ProjectedPage<T>` for checked projections. An incomplete page can have zero rows.
+
+### `AggregateResult`
+
+```ts api="@rolebook/query-postgres"
+type AggregateResult<T> = {
+  readonly rows: readonly T[];
+  readonly state: "end" | "truncated";
+};
+```
+
+Use `AggregateResult<T>` for grouped or global results. A truncated group list has no cursor.
+
+## Authority
+
+### `ListContext`
+
+```ts api="@rolebook/query-postgres"
+interface ListContext {
+  readonly tenant: string;
+  readonly actor: {
+    readonly type: string;
+    readonly id: string;
+  };
+  readonly session: string;
+}
+```
+
+Supply the authenticated tenant, exact actor and a nonempty session identifier or random nonce
+of at most 128 UTF-16 units. Use a Core subject type and a text key for the actor ID.
+Never supply a bearer credential. Authenticate each request independently of its cursor.
+
+### `ResolveAuthority`
+
+```ts api="@rolebook/query-postgres"
+type ResolveAuthority = (lease: QueryLease) => Promise<{
+  readonly policy: RolebookPolicy;
+  readonly binding: BindInput;
+}>;
+```
+
+Return the complete Core policy and binding for the tenant at the lease instant. The subject
+must match the actor by type and ID. Include current principals and all applicable assignment
+sources. Core preflights the entire binding before any page, count or point result, even if a
+cursor later fails scope verification. Load mutable data exclusively through the lease.
+
+### `QueryLease`
+
+```ts api="@rolebook/query-postgres"
+interface QueryLease {
+  readonly context: ListContext;
+  readonly instantMicros: bigint;
+  read(table: string, where: readonly AuthorityTerm[]): Promise<readonly Readonly<Record<string, unknown>>[]>;
+}
+```
+
+The frozen lease exists only during resolution. Its bigint clock is transaction start in Unix
+microseconds. Read by registered table name and physical column names. Reads return frozen
+records with all registered columns in unspecified row order. More than 4,096 matches fails.
+Await each read before starting another. Overlap, an unobserved result or a swallowed failure
+invalidates resolution. A fulfillment handler can ignore the result, including one attached
+by a combinator. Keep and await all work inside the resolver.
+
+### `AuthorityTable`
+
+```ts api="@rolebook/query-postgres"
+interface AuthorityTable extends QueryTable {
+  readonly name: string;
+  readonly columns: readonly QueryColumn[];
+}
+```
+
+Register up to 16 named tables with up to 32 columns each. The executor always applies
+the authenticated tenant with the table's codec. Reject missing or ambiguous required
+records in the resolver.
+
+### `AuthorityTerm`
+
+```ts api="@rolebook/query-postgres"
+type AuthorityTerm = Term | {
+  readonly column: string;
+  readonly op: "gt" | "gte" | "lt" | "lte";
+  readonly at: "instant";
+  readonly orNull?: true;
+};
+```
+
+In addition to ordinary terms, compare a timestamptz to transaction start with `at: "instant"`.
+Use `lte` for inclusive starts and `gt` for exclusive ends. Add `orNull: true` only if a null
+endpoint is open. The null alternative stays inside the tenant and other predicates.
+
+## Operations
+
+### `PointExecutor`
+
+```ts api="@rolebook/query-postgres"
+interface PointExecutor extends QueryExecutor {
+  checkKey(context: ListContext, key: string): Promise<AuthorizationDecision | null>;
+}
+```
+
+`checkKey` reads one key in the authenticated tenant and returns the frozen whole-resource
+Core decision or null for a missing row. A malformed mapped resource rejects. The lookup
+has no filter, budget, cursor or all-row validation pass. Keep existence and reasons private.
+
+### `QueryExecutor`
+
+```ts api="@rolebook/query-postgres"
+interface QueryExecutor {
+  page(q: ListPageQuery): Promise<ListPage>;
+  count(q: ListQuery): Promise<bigint>;
+  pageWithTotal(q: ListPageQuery): Promise<{
+    readonly page: ListPage;
+    readonly total: bigint;
+  }>;
+}
+```
+
+List-only adapters can implement these three methods. A checked `page` spends one unit per candidate,
+including denials. `count` counts all granted keys. `pageWithTotal` finds the requested page
+and counts the entire filtered authorized set in the same snapshot, including the prefix.
+In checked mode both exact calls check the size of each batch against the remaining budget
+before evaluating its rows. They can reject with `BUDGET_EXCEEDED` before reaching a malformed
+resource that `page` detects during validation. Separate calls always have independent snapshots
+and instants.
+
+### `ListQuery`
+
+```ts api="@rolebook/query-postgres"
+interface ListQuery {
+  readonly context: ListContext;
+  readonly where?: readonly Term[];
+}
+```
+
+Omit the filter to consider every tenant row. A filter addresses registered observable aliases.
+The tenant condition is mandatory and outside the filter.
+
+### `ListPageQuery`
+
+```ts api="@rolebook/query-postgres"
+interface ListPageQuery extends ListQuery {
+  readonly size: number;
+  readonly after?: string;
+  readonly order?: string;
+}
+```
+
+Size is an integer from 1 through 100. Omit `after` initially. Resume either page method with
+a cursor from either method. The encrypted position binds the source registry, revision,
+permission, tenant setting, mode, tenant, actor, session, normalized terms and resolved order.
+Database cursors also bind the sorted equality names and both requested and resolved strategies.
+Restart after `CURSOR_INVALID` if auto chooses a different strategy. Size and budget can change. Rotating the key invalidates old cursors. Every call loads fresh
+authority. Changed sort values can move a key across the frontier between snapshots.
+
+### `ListPage`
+
+```ts api="@rolebook/query-postgres"
+type ListPage = {
+  readonly keys: readonly string[];
+  readonly state: "end";
+  readonly cursor: null;
+} | {
+  readonly keys: readonly string[];
+  readonly state: "more" | "incomplete";
+  readonly cursor: string;
+};
+```
+
+The page and keys are frozen. Only `end` has a null cursor. A plain checked page advances past the
+last checked row, including denials. `more` can precede a denied-only tail. `incomplete`
+means the budget stopped an underfull page, which can be empty. Database pages and exact checked pages advance past
+the last emitted grant and report `more` only with a further grant in that snapshot.
+
+### `Term`
+
+```ts api="@rolebook/query-postgres"
+type Term = {
+  readonly column: string;
+  readonly equals: Scalar;
+} | {
+  readonly column: string;
+  readonly op: "gt" | "gte" | "lt" | "lte";
+  readonly value: Exclude<Scalar, null>;
+};
+```
+
+AND up to 16 terms. Duplicate column/operator pairs are invalid. A lower and upper bound
+may coexist. Equality to null tests SQL NULL. Ranges exclude null, booleans and JSONB.
+Reordering equivalent terms preserves cursor scope.
+
+### `Scalar`
+
+```ts api="@rolebook/query-postgres"
+type Scalar = string | boolean | null;
+```
+
+Use the registered wire representation. Text and enum request literals are limited to
+512 UTF-16 units. Exact numeric strings and stored cursor values have their own bounds.
+
+## Failures
+
+### `ListError`
+
+```ts api="@rolebook/query-postgres"
+class ListError extends Error {
+  readonly code: ListErrorCode;
+  constructor(code: ListErrorCode);
+}
+```
+
+The message equals the code. No partial data accompanies a failure. Keep the token, SQL,
+row data and internal error details out of public responses and logs.
+
+### `ListErrorCode`
+
+```ts api="@rolebook/query-postgres"
+type ListErrorCode = "SOURCE_INVALID" | "SOURCE_CHANGED" | "REQUEST_INVALID" | "CURSOR_INVALID" | "AUTHORITY_INVALID" | "RESOURCE_INVALID" | "LEASE_CLOSED" | "BUDGET_EXCEEDED" | "TRANSACTION_FAILED" | "PLAN_UNSUPPORTED";
+```
+
+| Code | Meaning |
+| --- | --- |
+| `SOURCE_INVALID` | Invalid registration or insufficient database evidence. |
+| `SOURCE_CHANGED` | The registered database evidence changed. Drain, investigate and register again. |
+| `REQUEST_INVALID` | Malformed request, key, order or filter. |
+| `CURSOR_INVALID` | Unusable encoding, authentication, position or scope. Start again. |
+| `AUTHORITY_INVALID` | Incomplete, invalid or failed authority resolution. |
+| `RESOURCE_INVALID` | Invalid point snapshot or inability to reconstruct exactly the granted keys. |
+| `LEASE_CLOSED` | A read was attempted after resolution. |
+| `BUDGET_EXCEEDED` | An exact operation needs more candidate decisions. |
+| `TRANSACTION_FAILED` | Connection, wire, query, cleanup or commit failure. |
+| `PLAN_UNSUPPORTED` | Unsupported proof or operator, more than 256 classes or 65,535 statement parameters, or a required continuation exceeds its fixed envelope. |

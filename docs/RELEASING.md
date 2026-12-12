@@ -115,6 +115,29 @@ when the package has no pending bump, record the initial publication with:
 bun run changeset -- --package @rolebook/core --type none --initial --summary "Publish the selected 1.0.0"
 ```
 
+If a local branch contains work that must follow a pending release, an empty changeset
+whose summary starts with `defer:` records the prerequisite. `release:status` lists the
+proposed versions and reports the reason in `refused`. Because preparation consumes all
+changesets together, `release:prepare` stops before building any artifacts from that branch.
+The publish workflow accepts only the current `main` commit. A deferral on `main` blocks the
+entire npm plan and documentation promotion, including unrelated changes.
+
+The query stack has four deferrals. To preserve the staged release order, first merge a reviewed
+PR that limits `main` to the testkit, checked-only PostgreSQL package and Core 1.1.0 with
+`@rolebook/core/query-analysis`. Set aside the later source, docs, tests and corresponding
+changesets together. Publish and record the prerequisites from that `main` revision. Restore
+database mode, typed selects, boolean relationships and scalar relationships in order through
+reviewed PRs, replacing each deferral with a minor changeset as its prerequisite is recorded.
+Publish and record each stage before restoring the next.
+
+A combined first release needs a separate maintainer decision and a reviewed PR updating
+the initial release scope, versions, preview guidance and deferrals. Do not publish the
+combined source under the checked-only release description.
+
+When the query package requires a newer Core than the checkout records, packed consumer CI
+uses the explicit Core changeset to version a temporary copy of the Core tarball. It still checks
+ordinary npm peer resolution. This test leaves the source versions and release artifacts alone.
+
 ## Commands
 
 ```bash
