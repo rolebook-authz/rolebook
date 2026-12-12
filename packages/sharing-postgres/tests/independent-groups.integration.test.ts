@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	generateInvitationTokenKey,
@@ -66,7 +65,9 @@ async function loadRecipe(pool: Pool, schema: string): Promise<Recipe> {
 			"declare const pool: Pool, invitationKey: string, listingCursorKey: string;",
 			"export function setup(pool: Pool, invitationKey: string, listingCursorKey: string) {",
 		);
-	const dir = await mkdtemp(join(tmpdir(), "rolebook-clubs-"));
+	// Keep generated test modules alongside the other fixtures. Bun counts
+	// modules under the system temp directory as additional production files.
+	const dir = await mkdtemp(join(import.meta.dir, "rolebook-clubs-"));
 	try {
 		const file = join(dir, "clubs.ts");
 		await writeFile(
