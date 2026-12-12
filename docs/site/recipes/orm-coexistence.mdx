@@ -183,7 +183,20 @@ expires after the SQL runs and before the final check, Rolebook rolls back the r
 
 With the PostgreSQL Better Auth kit, pass the same original `pg.Pool` directly to Better Auth
 in built-in Kysely mode and to Rolebook. For the SQLite kit, use the same supported SQLite database
-handle. Drizzle or Prisma can own application queries in either setup. An ORM-backed Better Auth
-adapter receives `ADAPTER_UNSUPPORTED`, and a different database object receives `DATABASE_MISMATCH`.
+handle. Drizzle or Prisma can own application queries in either setup. When Better Auth itself runs
+on Drizzle over PostgreSQL, build its adapter with `createDrizzlePostgresAuthBinding()` from
+`@rolebook/better-auth/drizzle` and build the kit with `createDrizzleBetterAuthSharing()` from the same
+entry, with the binding and a `pg` pool to the same database: the kit proves at startup that both
+reach the same database (see
+[Set up on PostgreSQL with Drizzle](/docs/better-auth#set-up-on-postgresql-with-drizzle)). When
+Better Auth runs on Prisma ORM 7 over PostgreSQL (`@prisma/adapter-pg`), do the same with
+`createPrismaPostgresAuthBinding()` and `createPrismaBetterAuthSharing()` from
+`@rolebook/better-auth/prisma` (see
+[Set up on PostgreSQL with Prisma](/docs/better-auth#set-up-on-postgresql-with-prisma)). With that
+binding, keep Rolebook's tables in their own PostgreSQL schema instead of the `tables.external` and
+`@@ignore` set-up above: the binding refuses a Prisma schema that names a Rolebook relation
+(`MODEL_NAME_COLLISION`). Any other ORM-backed Better Auth adapter, including one you build with
+`drizzleAdapter()` or `prismaAdapter()`, receives `ADAPTER_UNSUPPORTED`, and a different database
+object receives `DATABASE_MISMATCH`.
 Teams that need an ORM-backed authentication adapter can use standalone sharing with a local
 identity projection maintained from their identity source.

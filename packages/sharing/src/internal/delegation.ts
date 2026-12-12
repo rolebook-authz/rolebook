@@ -68,6 +68,7 @@ export {
 } from "../delegation-fact-registry.js";
 export {
 	createInternalDelegationGrantService,
+	revokeDelegationGrantOfAnyAudience,
 	type DelegatedChainSelection,
 	type DelegationAnchorResolver,
 	type DelegationAuditEvent,

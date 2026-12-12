@@ -1,8 +1,16 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runCli } from "../src/cli.js";
+import type { PlannedPackage } from "../src/commands/init.js";
 import type { CliIo } from "../src/io.js";
+import {
+	declaredDependencies,
+	everyDeclaredDependency,
+	everyDeclaredRange,
+	type Manifest,
+} from "../src/project.js";
+import { PACKAGE_RANGES, SHARING_2_FLOORS } from "../src/recipes.js";
 import {
 	detectAuth,
 	detectDatabase,
@@ -159,21 +167,21 @@ describe("stack detection", () => {
 
 	test("install commands for each package manager, quoted for a shell when shown", () => {
 		const deps = ["@rolebook/core@^1.0.0"];
-		const dev = ["@rolebook/cli@^1.0.0"];
+		const dev = ["@rolebook/cli@^1.1.0"];
 		expect(installCommands("bun", deps, dev, false).map(displayCommand)).toEqual([
 			"bun add @rolebook/core@^1.0.0",
-			"bun add --dev @rolebook/cli@^1.0.0",
+			"bun add --dev @rolebook/cli@^1.1.0",
 		]);
 		expect(installCommands("pnpm", deps, dev, false).map(displayCommand)).toEqual([
 			"pnpm add @rolebook/core@^1.0.0",
-			"pnpm add --save-dev @rolebook/cli@^1.0.0",
+			"pnpm add --save-dev @rolebook/cli@^1.1.0",
 		]);
 		expect(installCommands("npm", deps, dev, false).map(displayCommand)).toEqual([
 			"npm install @rolebook/core@^1.0.0",
-			"npm install --save-dev @rolebook/cli@^1.0.0",
+			"npm install --save-dev @rolebook/cli@^1.1.0",
 		]);
 		expect(installCommands("yarn", [], dev, false).map(displayCommand)).toEqual([
-			"yarn add --dev @rolebook/cli@^1.0.0",
+			"yarn add --dev @rolebook/cli@^1.1.0",
 		]);
 		expect(installCommands("npm", [], [], true)).toEqual([{ command: "npm", args: ["install"] }]);
 		expect(installCommands("npm", [], [], false)).toEqual([]);
@@ -200,12 +208,12 @@ describe("init plans", () => {
 				packageManager: { value: "bun", source: "detected", evidence: ["bun.lock"] },
 			},
 			dependencies: [{ name: "@rolebook/core", range: "^1.0.0", status: "add" }],
-			devDependencies: [{ name: "@rolebook/cli", range: "^1.0.0", status: "add" }],
+			devDependencies: [{ name: "@rolebook/cli", range: "^1.1.0", status: "add" }],
 			install: {
 				status: "skipped",
 				commands: [
 					{ command: "bun", args: ["add", "@rolebook/core@^1.0.0"] },
-					{ command: "bun", args: ["add", "--dev", "@rolebook/cli@^1.0.0"] },
+					{ command: "bun", args: ["add", "--dev", "@rolebook/cli@^1.1.0"] },
 				],
 			},
 			files: [
@@ -216,7 +224,7 @@ describe("init plans", () => {
 		});
 		expect(plan.choices.db).toBeUndefined();
 		expect(plan.nextSteps).toContain(
-			"Install the packages: bun add @rolebook/core@^1.0.0 && bun add --dev @rolebook/cli@^1.0.0 (or run init again with --install)",
+			"Install the packages: bun add @rolebook/core@^1.0.0 && bun add --dev @rolebook/cli@^1.1.0 (or run init again with --install)",
 		);
 		expect(result.ran).toEqual([]);
 	});
@@ -251,6 +259,285 @@ describe("init plans", () => {
 		const refused = await init(["--mode", "core", "--db", "sqlite"], { cwd: dir });
 		expect(refused.code).toBe(2);
 		expect(refused.stderr).toContain("--db is a resource sharing option: use --mode sharing");
+	});
+
+	test("PostgreSQL refuses incompatible peer plans before writing files or installing", async () => {
+		const args = ["--json", "--mode", "sharing", "--db", "postgres", "--auth", "custom"];
+		for (const [manifest, pin] of [
+			[{ dependencies: { "@rolebook/server": "1.1.0" } }, "@rolebook/server@1.1.0"],
+			[{ devDependencies: { "@rolebook/cli": "~1.0.0" } }, "@rolebook/cli@~1.0.0"],
+			[
+				{ dependencies: { "@rolebook/server": "1.1.0", "@rolebook/sharing": "^2.0.0" } },
+				"@rolebook/server@1.1.0",
+			],
+			[{ dependencies: { "@rolebook/sharing": "1.1.0" } }, "@rolebook/sharing@1.1.0"],
+			[{ peerDependencies: { "@rolebook/sharing": "~1.1.0" } }, "@rolebook/sharing@~1.1.0"],
+			[
+				{ dependencies: { "@rolebook/sharing-postgres": "1.1.0" } },
+				"@rolebook/sharing-postgres@1.1.0",
+			],
+			[
+				{
+					dependencies: { "@rolebook/sharing": "^2.0.0" },
+					optionalDependencies: { "@rolebook/sharing": "1.1.0" },
+				},
+				"@rolebook/sharing@1.1.0",
+			],
+		] as const) {
+			const cwd = project({ "package.json": manifest });
+			for (const flag of ["--dry-run", "--install"]) {
+				const result = await init([...args, flag], { cwd });
+				expect(result.code).toBe(2);
+				expect(result.stderr).toContain(pin);
+				expect(result.stderr).toContain("^1.2.0");
+				expect(result.ran).toEqual([]);
+				expect(existsSync(join(cwd, "lib", "authz"))).toBe(false);
+			}
+		}
+		const withAdapter = await init(
+			["--json", "--dry-run", "--mode", "sharing", "--db", "sqlite", "--auth", "custom"],
+			{
+				cwd: project({
+					"package.json": {
+						dependencies: { "@rolebook/server": "1.1.0", "@rolebook/sharing-postgres": "^1.2.0" },
+					},
+				}),
+			},
+		);
+		expect(withAdapter.stderr).toContain("@rolebook/server@1.1.0");
+		const installed = await init([...args, "--dry-run"], {
+			cwd: project({
+				"package.json": { dependencies: { "@rolebook/sharing": "^1.0.0" } },
+				"node_modules/@rolebook/sharing/package.json": {
+					name: "@rolebook/sharing",
+					version: "1.1.0",
+				},
+			}),
+		});
+		expect(installed.stderr).toContain("@rolebook/sharing@1.1.0");
+		for (const dependencies of [
+			{},
+			{ "@rolebook/sharing": "^2.0.0" },
+			{ "@rolebook/sharing": "1.2.0", "@rolebook/server": "1.1.0" },
+		]) {
+			const result = await init([...args, "--dry-run"], {
+				cwd: project({ "package.json": { dependencies } }),
+			});
+			expect(result.code).toBe(0);
+			expect(result.json().install.commands[0].args).toContain("@rolebook/sharing-postgres@^1.2.0");
+		}
+	});
+
+	test("SQLite: Sharing is added at ^2.0.0 for a new project, at 1.x beside a declared companion that predates Sharing 2", async () => {
+		const sharing = (plan: { dependencies: PlannedPackage[] }) =>
+			plan.dependencies.find((pkg) => pkg.name === "@rolebook/sharing");
+		const plan = async (files: Record<string, string | object>) =>
+			(
+				await init(
+					["--json", "--dry-run", "--mode", "sharing", "--db", "sqlite", "--auth", "custom"],
+					{
+						cwd: project(files),
+					},
+				)
+			).json();
+		// A new project: Sharing 2 and every companion at its first release that accepts it.
+		const fresh = await plan({ "package.json": { dependencies: {} } });
+		expect(sharing(fresh)).toEqual({ name: "@rolebook/sharing", range: "^2.0.0", status: "add" });
+		expect(fresh.notes.some((note: string) => note.includes("@rolebook/sharing is added"))).toBe(
+			false,
+		);
+		// A companion pinned at 1.1.0 (installed), and one whose declared range starts there.
+		for (const files of [
+			{
+				"package.json": { dependencies: { "@rolebook/server": "1.1.0" } },
+				"node_modules/@rolebook/server/package.json": {
+					name: "@rolebook/server",
+					version: "1.1.0",
+				},
+			},
+			{ "package.json": { dependencies: { "@rolebook/server": "~1.1.0" } } },
+			// A range init cannot read counts as one that may predate Sharing 2.
+			{ "package.json": { dependencies: { "@rolebook/server": "latest" } } },
+		]) {
+			const pinned = await plan(files);
+			expect(sharing(pinned)).toEqual({
+				name: "@rolebook/sharing",
+				range: "^1.1.0",
+				status: "add",
+			});
+			const note = pinned.notes.find((text: string) => text.includes("@rolebook/sharing is added"));
+			expect(note).toContain(
+				"@rolebook/sharing is added at ^1.1.0, not ^2.0.0, because @rolebook/server@",
+			);
+			expect(pinned.install.commands[0].args).toContain("@rolebook/sharing@^1.1.0");
+		}
+		// The CLI as a dev dependency below its floor counts too.
+		const cli = await plan({ "package.json": { devDependencies: { "@rolebook/cli": "^1.0.0" } } });
+		expect(sharing(cli)?.range).toBe("^1.1.0");
+		// Companions on a release that accepts Sharing 2 (installed, declared, or a later major).
+		for (const files of [
+			{
+				"package.json": { dependencies: { "@rolebook/server": "^1.1.0" } },
+				"node_modules/@rolebook/server/package.json": {
+					name: "@rolebook/server",
+					version: "1.2.0",
+				},
+			},
+			{ "package.json": { dependencies: { "@rolebook/sharing-postgres": "^1.3.0" } } },
+			{ "package.json": { dependencies: { "@rolebook/server": "2.0.0" } } },
+		]) {
+			expect(sharing(await plan(files))?.range).toBe("^2.0.0");
+		}
+		// Sharing already declared is left as it is, whatever the companions.
+		const declared = await plan({
+			"package.json": {
+				dependencies: { "@rolebook/sharing": "^1.0.0", "@rolebook/server": "1.0.0" },
+			},
+		});
+		expect(sharing(declared)).toEqual({
+			name: "@rolebook/sharing",
+			range: "^1.0.0",
+			status: "not-installed",
+		});
+		// Declared in an optional or peer dependency section, Sharing is the project's own too: no
+		// ^2.0.0 install is planned beside it.
+		for (const section of ["optionalDependencies", "peerDependencies"]) {
+			const elsewhere = await plan({
+				"package.json": { [section]: { "@rolebook/sharing": "^1.1.0" } },
+			});
+			expect({ section, sharing: sharing(elsewhere) }).toEqual({
+				section,
+				sharing: { name: "@rolebook/sharing", range: "^1.1.0", status: "not-installed" },
+			});
+			expect(JSON.stringify(elsewhere.install.commands)).not.toContain("@rolebook/sharing@");
+		}
+		// Declared in two sections, in either order, Sharing is never planned again, and the range
+		// shown is the one npm installs (optionalDependencies over dependencies).
+		for (const [manifest, range] of [
+			[
+				{
+					dependencies: { "@rolebook/sharing": "^2.0.0" },
+					optionalDependencies: { "@rolebook/sharing": "^1.1.0" },
+				},
+				"^1.1.0",
+			],
+			[
+				{
+					optionalDependencies: { "@rolebook/sharing": "^2.0.0" },
+					dependencies: { "@rolebook/sharing": "^1.1.0" },
+				},
+				"^2.0.0",
+			],
+		] as const) {
+			const both = await plan({ "package.json": manifest });
+			expect(sharing(both)).toEqual({ name: "@rolebook/sharing", range, status: "not-installed" });
+			expect(JSON.stringify(both.install.commands)).not.toContain("@rolebook/sharing@");
+		}
+	});
+
+	test("every declared @rolebook/* package with a Sharing peer is checked against its floor, whatever the recipe and dependency section", async () => {
+		const sharing = (plan: { dependencies: PlannedPackage[] }) =>
+			plan.dependencies.find((pkg) => pkg.name === "@rolebook/sharing");
+		const plan = async (files: Record<string, string | object>) =>
+			(
+				await init(
+					["--json", "--dry-run", "--mode", "sharing", "--db", "sqlite", "--auth", "custom"],
+					{ cwd: project(files) },
+				)
+			).json();
+		// Better Auth is outside the custom-auth recipe, yet its declared 1.1.0 only accepts Sharing
+		// 1.x; so do companions no recipe adds (@rolebook/teams, @rolebook/http), in any section.
+		for (const [manifest, pin] of [
+			[{ dependencies: { "@rolebook/better-auth": "1.1.0" } }, "@rolebook/better-auth@1.1.0"],
+			[{ dependencies: { "@rolebook/teams": "^1.0.0" } }, "@rolebook/teams@^1.0.0"],
+			[{ optionalDependencies: { "@rolebook/http": "~1.1.0" } }, "@rolebook/http@~1.1.0"],
+			[{ peerDependencies: { "@rolebook/connector": "1.0.1" } }, "@rolebook/connector@1.0.1"],
+		] as const) {
+			const pinned = await plan({ "package.json": manifest });
+			expect({ pin, sharing: sharing(pinned) }).toEqual({
+				pin,
+				sharing: { name: "@rolebook/sharing", range: "^1.1.0", status: "add" },
+			});
+			const note = pinned.notes.find((text: string) => text.includes("@rolebook/sharing is added"));
+			expect(note).toContain(`because ${pin} in package.json may only accept Sharing 1.x`);
+		}
+		// At or past their floors they accept Sharing 2.
+		for (const manifest of [
+			{ dependencies: { "@rolebook/better-auth": "^1.2.0" } },
+			{ dependencies: { "@rolebook/teams": "^1.1.0" } },
+			{ peerDependencies: { "@rolebook/connector": "^1.1.0" } },
+		]) {
+			expect(sharing(await plan({ "package.json": manifest }))?.range).toBe("^2.0.0");
+		}
+		// Declared in two sections, a companion is held to both declarations, in either order: npm
+		// resolves the optionalDependencies entry over the dependencies one, so a range below the
+		// floor in either section holds Sharing at ^1.1.0.
+		for (const [manifest, pin] of [
+			[
+				{
+					dependencies: { "@rolebook/http": "1.2.0" },
+					optionalDependencies: { "@rolebook/http": "1.1.0" },
+				},
+				"@rolebook/http@1.1.0",
+			],
+			[
+				{
+					dependencies: { "@rolebook/http": "1.1.0" },
+					optionalDependencies: { "@rolebook/http": "1.2.0" },
+				},
+				"@rolebook/http@1.1.0",
+			],
+			[
+				{
+					devDependencies: { "@rolebook/teams": "^1.1.0" },
+					peerDependencies: { "@rolebook/teams": "^1.0.0" },
+				},
+				"@rolebook/teams@^1.0.0",
+			],
+		] as const) {
+			const pinned = await plan({ "package.json": manifest });
+			expect({ pin, sharing: sharing(pinned)?.range }).toEqual({ pin, sharing: "^1.1.0" });
+			const note = pinned.notes.find((text: string) => text.includes("@rolebook/sharing is added"));
+			expect(note).toContain(`because ${pin} in package.json may only accept Sharing 1.x`);
+		}
+		// Both declarations at or past the floor: Sharing 2.
+		expect(
+			sharing(
+				await plan({
+					"package.json": {
+						dependencies: { "@rolebook/http": "1.2.0" },
+						optionalDependencies: { "@rolebook/http": "^1.2.0" },
+					},
+				}),
+			)?.range,
+		).toBe("^2.0.0");
+		// A package without a Sharing peer is not a reason to hold Sharing back.
+		expect(
+			sharing(await plan({ "package.json": { dependencies: { "@rolebook/guardrails": "1.0.0" } } }))
+				?.range,
+		).toBe("^2.0.0");
+		// Every workspace package with a Sharing peer has a floor.
+		const packagesDir = join(import.meta.dir, "..", "..");
+		for (const directory of readdirSync(packagesDir)) {
+			const path = join(packagesDir, directory, "package.json");
+			if (!existsSync(path)) continue;
+			const manifest = JSON.parse(readFileSync(path, "utf8")) as {
+				name: string;
+				peerDependencies?: Record<string, string>;
+			};
+			if (manifest.peerDependencies?.["@rolebook/sharing"] !== undefined)
+				expect({
+					name: manifest.name,
+					floor: Object.hasOwn(SHARING_2_FLOORS, manifest.name),
+				}).toEqual({
+					name: manifest.name,
+					floor: true,
+				});
+		}
+		// The floors agree with the ranges a recipe adds.
+		for (const [name, floor] of Object.entries(SHARING_2_FLOORS))
+			if (Object.hasOwn(PACKAGE_RANGES, name))
+				expect({ name, floor }).toEqual({ name, floor: PACKAGE_RANGES[name] as string });
 	});
 
 	test("Better Auth notes its requirements, and --adapter-tests adds the testkit", async () => {
@@ -374,7 +661,7 @@ describe("init plans", () => {
 			{ command: "pnpm", args: ["add", "@rolebook/core@^1.0.0"], cwd: dir, stdoutToStderr: true },
 			{
 				command: "pnpm",
-				args: ["add", "--save-dev", "@rolebook/cli@^1.0.0"],
+				args: ["add", "--save-dev", "@rolebook/cli@^1.1.0"],
 				cwd: dir,
 				stdoutToStderr: true,
 			},
@@ -459,6 +746,75 @@ describe("init plans", () => {
 			"Found yarn.lock and package-lock.json. Which package manager? (yarn, npm): ",
 		);
 		expect(asked.stdout).toContain("Package manager: npm (chosen)");
+	});
+});
+
+describe("package names that are Object.prototype members", () => {
+	// JSON text, not an object literal: `{ "__proto__": ... }` in a literal would set a prototype.
+	const NAMES = ["constructor", "__proto__", "toString", "hasOwnProperty"] as const;
+	const manifestText = (sections: readonly string[], name: string, extra = "") =>
+		`{${sections.map((section) => `"${section}": {"${name}": "1.0.0"${extra}}`).join(", ")}}`;
+	const SECTIONS = [
+		["dependencies"],
+		["devDependencies"],
+		["peerDependencies"],
+		["optionalDependencies"],
+		["dependencies", "optionalDependencies"],
+		["devDependencies", "peerDependencies"],
+	] as const;
+
+	test("are ordinary entries: every range read, never an inherited member or the record's prototype", () => {
+		for (const name of NAMES)
+			for (const sections of SECTIONS) {
+				const manifest = JSON.parse(manifestText(sections, name)) as Manifest;
+				const ranges = everyDeclaredRange(manifest);
+				expect({ name, sections, keys: Object.keys(ranges), ranges: ranges[name] }).toEqual({
+					name,
+					sections,
+					keys: [name],
+					ranges: sections.map(() => "1.0.0"),
+				});
+				const declared = everyDeclaredDependency(manifest);
+				expect({ name, keys: Object.keys(declared), range: declared[name] }).toEqual({
+					name,
+					keys: [name],
+					range: "1.0.0",
+				});
+				const direct = declaredDependencies(manifest);
+				const directly = sections.some(
+					(section) => section === "dependencies" || section === "devDependencies",
+				);
+				expect({ name, keys: Object.keys(direct) }).toEqual({ name, keys: directly ? [name] : [] });
+			}
+		// A name not declared is not found through the prototype either.
+		const empty = everyDeclaredRange({ dependencies: { "@rolebook/core": "^1.0.0" } });
+		for (const name of NAMES)
+			expect(Object.hasOwn(empty, name) || empty[name] !== undefined).toBe(false);
+	});
+
+	test("rolebook init plans for a project that declares them, in one section or two", async () => {
+		for (const name of NAMES)
+			for (const sections of SECTIONS) {
+				const result = await init(
+					["--json", "--dry-run", "--mode", "sharing", "--db", "sqlite", "--auth", "custom"],
+					{
+						cwd: project({
+							"package.json": manifestText(sections, name, ', "@rolebook/better-auth": "1.1.0"'),
+						}),
+					},
+				);
+				expect({ name, sections, code: result.code, stderr: result.stderr }).toEqual({
+					name,
+					sections,
+					code: 0,
+					stderr: "",
+				});
+				// The project's own declarations are still read: Better Auth 1.1.0 holds Sharing back.
+				const sharing = (result.json().dependencies as PlannedPackage[]).find(
+					(pkg) => pkg.name === "@rolebook/sharing",
+				);
+				expect(sharing?.range).toBe("^1.1.0");
+			}
 	});
 });
 

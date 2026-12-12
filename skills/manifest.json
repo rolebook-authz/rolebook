@@ -1,7 +1,7 @@
 {
 	"bundle": {
 		"name": "rolebook",
-		"version": "1.0.0",
+		"version": "1.1.0",
 		"description": "Skills that teach your coding agent to add Rolebook authorization and sharing to an app the right way.",
 		"homepage": "https://rolebook.dev/docs/agents/skills",
 		"repository": "https://github.com/rolebook-authz/rolebook-skills",
@@ -17,7 +17,7 @@
 		},
 		"sharing": {
 			"package": "@rolebook/sharing",
-			"range": ">=1.0.0 <2.0.0",
+			"range": ">=1.0.0 <3.0.0",
 			"label": "Sharing",
 			"words": ["Rolebook Sharing"]
 		},
@@ -32,6 +32,12 @@
 			"range": ">=1.0.0 <2.0.0",
 			"label": "SQLite storage",
 			"words": ["SQLite", "libSQL", "bun:sqlite"]
+		},
+		"better-auth": {
+			"package": "@rolebook/better-auth",
+			"range": ">=1.1.0 <2.0.0",
+			"label": "Better Auth session binding or plugin",
+			"words": []
 		},
 		"sharing-better-auth": {
 			"package": "@rolebook/sharing-better-auth",

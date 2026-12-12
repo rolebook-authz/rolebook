@@ -45,6 +45,7 @@ import {
 	assertIdentifierPart,
 	createMissingIndexSql,
 	existingTableShapeSql,
+	type QualifiedIdentifier,
 	quoteIdentifier,
 	type ResourceSharingMigration,
 	type ResourceSharingRollbackMigration,
@@ -91,7 +92,7 @@ export function policyStoreTables(tablePrefix = "rolebook"): PolicyStoreTableNam
 }
 
 function shape(
-	table: string,
+	table: QualifiedIdentifier,
 	columns: readonly (readonly [string, string, boolean])[],
 	primaryKey: readonly string[],
 	indexes: readonly (readonly [string, readonly string[], readonly string[]])[] = [],
@@ -99,16 +100,34 @@ function shape(
 	return existingTableShapeSql(table, columns, primaryKey, indexes, undefined, false);
 }
 
+/**
+ * The relation `name` of a policy family: qualified by `schema` when one is given, otherwise
+ * unqualified (resolved through `search_path`).
+ */
+function policyRelation(schema: string | undefined, name: string): QualifiedIdentifier {
+	return schema === undefined ? name : [schema, name];
+}
+
+/**
+ * The policy store's migration steps. With `schema`, every relation, index and function they create
+ * or check is qualified by it, so they land in that schema whatever the migrating session's
+ * `search_path` is: pass the same `schema` as `createPostgresPolicyStore()`. Without it the SQL is
+ * unqualified, as before.
+ */
 export function createPolicyStoreMigrations(options?: {
 	readonly tablePrefix?: string;
+	readonly schema?: string;
 }): readonly ResourceSharingMigration[] {
 	const tables = policyStoreTables(options?.tablePrefix);
-	const version = quoteIdentifier(tables.version);
-	const active = quoteIdentifier(tables.active);
-	const activation = quoteIdentifier(tables.activation);
-	const tenantRole = quoteIdentifier(tables.tenantRole);
-	const revision = quoteIdentifier(tables.tenantRoleRevision);
-	const audit = quoteIdentifier(tables.audit);
+	const schema = options?.schema;
+	if (schema !== undefined) assertIdentifierPart(schema);
+	const rel = (name: string) => policyRelation(schema, name);
+	const version = quoteIdentifier(rel(tables.version));
+	const active = quoteIdentifier(rel(tables.active));
+	const activation = quoteIdentifier(rel(tables.activation));
+	const tenantRole = quoteIdentifier(rel(tables.tenantRole));
+	const revision = quoteIdentifier(rel(tables.tenantRoleRevision));
+	const audit = quoteIdentifier(rel(tables.audit));
 	return Object.freeze([
 		{
 			name: `policy-store:${tables.version}`,
@@ -122,7 +141,7 @@ export function createPolicyStoreMigrations(options?: {
 );
 ${createMissingIndexSql(version, `${tables.version}_created_idx`, "(created_at DESC, digest)")}
 ${shape(
-	tables.version,
+	rel(tables.version),
 	[
 		["digest", "text", true],
 		["document", "text", true],
@@ -146,7 +165,7 @@ ${shape(
 );
 INSERT INTO ${active} (singleton, generation, digest) VALUES (true, 0, NULL) ON CONFLICT (singleton) DO NOTHING;
 ${shape(
-	tables.active,
+	rel(tables.active),
 	[
 		["singleton", "boolean", true],
 		["generation", "bigint", true],
@@ -166,7 +185,7 @@ ${shape(
   activated_by_id text NOT NULL
 );
 ${shape(
-	tables.activation,
+	rel(tables.activation),
 	[
 		["generation", "bigint", true],
 		["digest", "text", true],
@@ -184,7 +203,7 @@ ${shape(
   revision bigint NOT NULL CHECK (revision >= 0)
 );
 ${shape(
-	tables.tenantRoleRevision,
+	rel(tables.tenantRoleRevision),
 	[
 		["tenant_id", "text", true],
 		["revision", "bigint", true],
@@ -207,7 +226,7 @@ ${shape(
   PRIMARY KEY (tenant_id, resource_type, name)
 );
 ${shape(
-	tables.tenantRole,
+	rel(tables.tenantRole),
 	[
 		["tenant_id", "text", true],
 		["resource_type", "text", true],
@@ -238,7 +257,7 @@ ${shape(
 );
 ${createMissingIndexSql(audit, `${tables.audit}_tenant_idx`, "(tenant_id, occurred_at DESC)")}
 ${shape(
-	tables.audit,
+	rel(tables.audit),
 	[
 		["event_id", "text", true],
 		["tenant_id", "text", false],
@@ -259,22 +278,30 @@ ${shape(
 			// v3 §3: the policy-owned permanent header and append-only hierarchy catalog, created
 			// beside the six relations. An empty catalog is the verified complete flat state.
 			name: `policy-store:${tables.active.slice(0, -"_policy_active".length)}_policy_header`,
-			sql: policyCatalogMigrationSql(tables.active.slice(0, -"_policy_active".length)),
+			sql: policyCatalogMigrationSql(tables.active.slice(0, -"_policy_active".length), schema),
 		},
 	]);
 }
 
+/**
+ * The policy store's rollback step. With `schema` it drops the family in that schema (qualified, as
+ * `createPolicyStoreMigrations({ schema })` created it); without it the SQL is unqualified, as
+ * before.
+ */
 export function createPolicyStoreRollbackMigrations(options?: {
 	readonly tablePrefix?: string;
+	readonly schema?: string;
 }): readonly ResourceSharingRollbackMigration[] {
 	const tablePrefix = options?.tablePrefix ?? "rolebook";
 	policyStoreTables(tablePrefix);
+	const schema = options?.schema;
+	if (schema !== undefined) assertIdentifierPart(schema);
 	// ONE step, one transaction: its first statement refuses while the hierarchy catalog holds any
 	// entry (v3 §3); only then are header, catalog and the six policy relations dropped.
 	return Object.freeze([
 		{
 			name: `policy-store:${tablePrefix}:rollback`,
-			sql: policyRollbackSql(tablePrefix),
+			sql: policyRollbackSql(tablePrefix, schema),
 			dataLoss:
 				"policy and custom-role audit history, every tenant's custom roles (memberships naming them then fail closed) and custom-role revision counters, the policy activation history, the active policy pointer, every stored policy version, and the policy header and empty hierarchy catalog; refused while the catalog holds any registered descriptor",
 		},

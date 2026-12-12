@@ -5,7 +5,7 @@ and changes access through your own Rolebook server, compares policies, reports 
 would do, and runs a Model Context Protocol (MCP) server for your coding agent next to your Rolebook
 server.
 
-`@rolebook/cli` is not on npm yet, and the npm package named `rolebook` is unrelated. `--no` makes
+`@rolebook/cli` is on npm under the `@rolebook` scope, and the npm package named `rolebook` is unrelated. `--no` makes
 `npx` run only an installed copy and never download one.
 
 ```sh
@@ -25,7 +25,7 @@ npx --no rolebook --help
 
 ## Set up a project: `init`
 
-Once `@rolebook/cli` is published, the first run in a project is `npx @rolebook/cli init`. Never
+The first run in a project is `npx @rolebook/cli init`, which downloads the scoped package. Never
 `npx rolebook`: the unscoped npm package `rolebook` is unrelated and has a `rolebook` command of its
 own. After `init` adds `@rolebook/cli` as a dev dependency, `npx --no rolebook <command>` runs that
 local copy.

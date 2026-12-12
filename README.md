@@ -71,7 +71,7 @@ Rolebook is not a relationship-graph (ReBAC) engine. The engine takes a flat lis
 | [`packages/sharing-postgres`](packages/sharing-postgres), [`packages/sharing-sqlite`](packages/sharing-sqlite) | Storage adapters and migration helpers. |
 | [`packages/sharing-better-auth`](packages/sharing-better-auth), [`packages/sharing-clerk`](packages/sharing-clerk), [`packages/sharing-workos`](packages/sharing-workos) | Identity adapters that read users and organizations from a sign-in provider. The Clerk and WorkOS packages also ship PostgreSQL and SQLite local identity projection kits. |
 | [`packages/teams`](packages/teams) | `@rolebook/teams`: bounded team principals, with optional nested team lineage. |
-| [`packages/better-auth`](packages/better-auth) | `@rolebook/better-auth`: a Better Auth plugin that adds session-bound Sharing operations, a client plugin and React bindings, and a Sharing-free engine binding (`@rolebook/better-auth/core`). |
+| [`packages/better-auth`](packages/better-auth) | `@rolebook/better-auth`: a Sharing-free engine binding (`@rolebook/better-auth/core`) for typed RBAC/ABAC with explanations on any Better Auth database adapter (tested with the built-in Kysely database, Drizzle and Prisma), and a Better Auth plugin that adds session-bound Sharing operations (on Better Auth's built-in Kysely database, on Drizzle over PostgreSQL through `@rolebook/better-auth/drizzle`, or on Prisma over PostgreSQL through `@rolebook/better-auth/prisma`), a client plugin and React bindings. |
 | [`packages/react`](packages/react) | `@rolebook/react`: headless sharing state and accessible React components for the Sharing HTTP API, and administration components (`@rolebook/react/admin`). |
 | [`packages/http`](packages/http), [`packages/server`](packages/server), [`packages/client`](packages/client) | The Sharing HTTP API: wire contract and OpenAPI, a mountable fetch handler, a tenant-admin router, and a typed client. |
 | [`packages/decision-service`](packages/decision-service), [`packages/scalars-p1`](packages/scalars-p1) | `@rolebook/decision-service`: a fetch handler that answers engine checks for other services, with an optional hardened listener and container image, JWKS and mTLS verifiers and Sharing authority providers; and the strict JSON number profile it uses. |
@@ -372,9 +372,12 @@ They share the trusted binding contract with Hono and use their frameworks' nati
 
 Applications in other languages can use the [Python SDK](sdks/python/README.md),
 [Go SDK](sdks/go/README.md), or [Rust SDK](sdks/rust/README.md) through the [Sharing HTTP API](packages/http/README.md).
-These clients cover all eight sharing operations (`sharing.authorize`, `sharing.permissions`,
-`sharing.describeAccess`, `sharing.listAccessible`, `sharing.auditHistory`, `sharing.execute`,
-`sharing.executeIfUnchanged`, and `sharing.explain`). Authorization stays on the server. SDKs are distributed through [GitHub Releases](sdks/RELEASING.md). See the [SDK examples and direct HTTP requests](docs/HTTP_API_EXAMPLES.md), and
+These clients cover nine of the ten direct sharing operations (`sharing.authorize`, `sharing.permissions`,
+`sharing.describeAccess`, `sharing.describeAccessDetails`, `sharing.listAccessible`,
+`sharing.auditHistory`, `sharing.execute`, `sharing.executeIfUnchanged`, and `sharing.explain`; for
+`sharing.describeInheritedAccess`, call `sharing.describeAccessDetails`, which returns the same
+inherited rows) and the seven delegated operations (`sharing.delegated.check`, `.issueRoot`,
+`.issueChild`, `.narrow`, `.revoke`, `.listGrants`, and `.resolveOutcome`). Authorization stays on the server. SDKs are distributed through [GitHub Releases](sdks/RELEASING.md). See the [SDK examples and direct HTTP requests](docs/HTTP_API_EXAMPLES.md), and
 [tested FastAPI, Go net/http, and Rust/Axum recipes](examples/http/FRAMEWORK_RECIPES.md).
 
 The repository also contains a first-party companion-package family for applications that need
@@ -450,12 +453,13 @@ objects, so map database rows to exactly the documented fields rather than sprea
 
 The core engine checks an autonomous workload as an ordinary subject with its own role assignments;
 a caller-supplied `onBehalfOf` value or bearer token is never evidence of authority. Opt-in
-delegated `check` authority for workloads and AI agents is available in v1 through
+delegated authority for workloads and AI agents (delegated checks, and the delegated write profiles
+through protected writers) is available in v1 through
 `@rolebook/sharing` (`createDelegationGrantModel`, `createDelegationFactRegistry`,
 `createDelegationGrantService`, `checkDelegated`), `@rolebook/sharing-postgres`, and
 `@rolebook/sharing-sqlite` over stored, tenant-scoped grants with deny-only delegate composition,
 a max chain depth of 2, trusted `receivingAudience` and anchor/incarnation verification, live
-eligibility fencing, and static fail-closed fact-class gating. Protected writers compose delegated authority inside the adapter transaction. The Sharing HTTP server and clients support delegated checks, grant management, and sealed outcome recovery. [Delegated authority](https://rolebook.dev/docs/sharing/delegated-authority)
+eligibility fencing, and static fail-closed fact-class gating. Protected writers compose delegated authority inside the adapter transaction, so a delegate can execute the delegated write profiles (`protected.update`, `managed.update`, `managed.updates`, `managed.delete`, `managed.move`) in process. The Sharing HTTP server and clients support delegated checks, grant management, and sealed outcome recovery; no HTTP operation executes a delegated write. The Better Auth plugin serves six of the seven delegated HTTP operations, not `resolveOutcome`. [Delegated authority](https://rolebook.dev/docs/sharing/delegated-authority)
 
 The Rolebook engine deliberately does not provide assignment storage, persistence, invitations, authentication connections, audit delivery, billing, telemetry, cloud services, or a user interface.
 
@@ -555,4 +559,4 @@ Rolebook is licensed under the [Apache License 2.0](./LICENSE). See [LICENSING.m
 how the libraries, the server, the documentation, the `rolebook.dev` site, and Rolebook Console are licensed, and [CONTRIBUTING.md](./CONTRIBUTING.md)
 for how to report bugs and security issues.
 
-For [Drizzle and Prisma coexistence](./docs/site/recipes/orm-coexistence.mdx), Rolebook owns mutation transactions on PostgreSQL and SQLite. With the Better Auth PostgreSQL kit, pass the same original `pg.Pool` directly to Better Auth in Kysely mode and to Rolebook. Use the ORM for application tables. An ORM-backed Better Auth adapter can instead supply identity to standalone sharing through a local projection.
+For [Drizzle and Prisma coexistence](./docs/site/recipes/orm-coexistence.mdx), Rolebook owns mutation transactions on PostgreSQL and SQLite. With the Better Auth PostgreSQL kit, pass the same original `pg.Pool` directly to Better Auth in Kysely mode and to Rolebook. When Better Auth runs on Drizzle over PostgreSQL, build its adapter with `createDrizzlePostgresAuthBinding()` from `@rolebook/better-auth/drizzle` and build the kit with `createDrizzleBetterAuthSharing()` from that entry, with the binding and a pool to the same database; the kit proves at startup that both reach the same database. On Prisma ORM 7 over PostgreSQL, do the same with `createPrismaPostgresAuthBinding()` and `createPrismaBetterAuthSharing()` from `@rolebook/better-auth/prisma`, and keep Rolebook's tables in their own PostgreSQL schema, out of Prisma Migrate. Use the ORM for application tables. An ORM-backed Better Auth adapter can instead supply identity to standalone sharing through a local projection.

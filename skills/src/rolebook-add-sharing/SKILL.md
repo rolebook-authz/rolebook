@@ -27,6 +27,14 @@ For independently administered groups with local accounts on PostgreSQL, read `r
 
 <!-- /rolebook:requires -->
 
+<!-- rolebook:requires better-auth sharing-better-auth -->
+
+## Choose who serves Better Auth routes
+
+If Better Auth supplies organization membership, choose who owns the endpoints first. For app-owned routes, continue below with the standalone `@rolebook/sharing-better-auth` identity adapter. For routes served by Better Auth itself, follow `references/better-auth-plugin.md` and skip the standalone module and route wiring.
+
+<!-- /rolebook:requires -->
+
 ## Pick the storage
 
 <!-- rolebook:requires sharing-postgres -->

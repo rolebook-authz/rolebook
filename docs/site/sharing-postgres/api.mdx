@@ -1147,10 +1147,18 @@ interface ResourceSharingMigration {
   readonly name: string;
   readonly sql: string;
   readonly apply?: (executor: Pick<ParameterizedSqlExecutor, "query">) => Promise<void>;
+  readonly relations?: readonly {
+    readonly schema: string;
+    readonly name: string;
+    readonly kind?: "table" | "index";
+  }[];
 }
 ```
 
-One named migration step.
+One named migration step. A step with `apply` (governance) runs that instead of `sql`, and
+`relations` lists every table and index the callback creates by name, schema-qualified, with its
+`kind`: `"table"`, or `"index"` for an index (a constraint's index included). A relation without a
+`kind` is a table.
 
 ### `ResourceSharingRollbackMigration`
 
@@ -1289,7 +1297,9 @@ interface PostgresSearchPathCheckOptions {
 ```
 
 Names the schema the tables must resolve to and which table sets to check: the sharing tables of
-each resource, the policy store tables, and the protected-write journal tables.
+each resource, all eight policy store tables (those of
+[`policyStoreFamilyTables`](#policystorefamilytables), the policy header and catalog included), and
+the protected-write journal tables.
 
 ### `PostgresSearchPathResolution`
 
@@ -1371,21 +1381,26 @@ Reads the active generation and tenant-role revision through the mutation's own 
 ```ts api="@rolebook/sharing-postgres"
 function createPolicyStoreMigrations(options?: {
   readonly tablePrefix?: string;
+  readonly schema?: string;
 }): readonly ResourceSharingMigration[];
 ```
 
-Migration steps for the policy-store tables.
+Migration steps for the policy-store tables. With `schema`, every table, index and function the steps
+create or check is qualified by it, whatever the migrating session's `search_path`; pass the same
+`schema` as `createPostgresPolicyStore()`. Without it the SQL is unqualified.
 
 ### `createPolicyStoreRollbackMigrations`
 
 ```ts api="@rolebook/sharing-postgres"
 function createPolicyStoreRollbackMigrations(options?: {
   readonly tablePrefix?: string;
+  readonly schema?: string;
 }): readonly ResourceSharingRollbackMigration[];
 ```
 
 Rollback for the policy-store tables: one step whose first statement refuses while the hierarchy
 policy catalog is not empty, then drops the header, catalog and policy tables in one transaction.
+With `schema` it drops them in that schema; without it the names are unqualified.
 
 ### `policyStoreTables`
 
@@ -1394,6 +1409,16 @@ function policyStoreTables(tablePrefix?: string): PolicyStoreTableNames;
 ```
 
 The policy-store table names for a prefix.
+
+### `policyStoreFamilyTables`
+
+```ts api="@rolebook/sharing-postgres"
+function policyStoreFamilyTables(tablePrefix?: string): readonly string[];
+```
+
+Every table a policy store with that prefix needs, unqualified: the six `policyStoreTables()` names,
+then `<prefix>_policy_header` and `<prefix>_policy_catalog`. The store and the policy fence refuse
+unless all eight exist in one schema, so a readiness probe should check this list.
 
 ### `PolicyStoreTableNames`
 

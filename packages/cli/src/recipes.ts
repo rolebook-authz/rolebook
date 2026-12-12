@@ -21,20 +21,24 @@ export interface RecipeChoices {
 	readonly adapterTests?: boolean;
 }
 
-/** The version range each package is added with, so the plan is the same on every machine. */
+/**
+ * The version range each package is added with, so the plan is the same on every machine. A new
+ * project gets Sharing 2 (audience-bound delegation grant writes); every package added beside it
+ * starts at its first release whose `@rolebook/sharing` peer accepts Sharing 2.
+ */
 export const PACKAGE_RANGES: Readonly<Record<string, string>> = {
 	"@rolebook/core": "^1.0.0",
-	"@rolebook/cli": "^1.0.0",
-	"@rolebook/sharing": "^1.0.0",
-	"@rolebook/server": "^1.0.0",
-	"@rolebook/client": "^1.0.0",
-	"@rolebook/react": "^1.0.0",
-	"@rolebook/better-auth": "^1.0.0",
-	"@rolebook/sharing-clerk": "^1.0.0",
-	"@rolebook/sharing-workos": "^1.0.0",
-	"@rolebook/sharing-postgres": "^1.0.0",
-	"@rolebook/sharing-sqlite": "^1.0.0",
-	"@rolebook/sharing-testkit": "^1.0.0",
+	"@rolebook/cli": "^1.1.0",
+	"@rolebook/sharing": "^2.0.0",
+	"@rolebook/server": "^1.2.0",
+	"@rolebook/client": "^1.2.0",
+	"@rolebook/react": "^1.2.0",
+	"@rolebook/better-auth": "^1.2.0",
+	"@rolebook/sharing-clerk": "^1.1.0",
+	"@rolebook/sharing-workos": "^1.1.0",
+	"@rolebook/sharing-postgres": "^1.2.0",
+	"@rolebook/sharing-sqlite": "^1.2.0",
+	"@rolebook/sharing-testkit": "^1.2.0",
 	"better-auth": "~1.7.14",
 	"@clerk/backend": "^3.17.0",
 	"@workos-inc/node": "^12.4.2",
@@ -43,6 +47,35 @@ export const PACKAGE_RANGES: Readonly<Record<string, string>> = {
 	"@libsql/client": "^0.17.0",
 	nanostores: "^1.3.0",
 };
+
+/**
+ * Every `@rolebook/*` package with a `@rolebook/sharing` peer, at the first release whose Sharing peer
+ * accepts Sharing 2.x: an earlier release declared in a project accepts only Sharing 1.x. These
+ * match `PACKAGE_RANGES` for the packages a recipe adds.
+ */
+export const SHARING_2_FLOORS: Readonly<Record<string, string>> = Object.freeze({
+	"@rolebook/better-auth": "^1.2.0",
+	"@rolebook/cli": "^1.1.0",
+	"@rolebook/client": "^1.2.0",
+	"@rolebook/connector": "^1.1.0",
+	"@rolebook/http": "^1.2.0",
+	"@rolebook/react": "^1.2.0",
+	"@rolebook/server": "^1.2.0",
+	"@rolebook/sharing-better-auth": "^1.1.0",
+	"@rolebook/sharing-clerk": "^1.1.0",
+	"@rolebook/sharing-postgres": "^1.2.0",
+	"@rolebook/sharing-sqlite": "^1.2.0",
+	"@rolebook/sharing-testkit": "^1.2.0",
+	"@rolebook/sharing-workos": "^1.1.0",
+	"@rolebook/teams": "^1.1.0",
+});
+
+/**
+ * The `@rolebook/sharing` range added beside an `@rolebook/*` package the project already declares
+ * at a release whose Sharing peer is 1.x only. SQLite accepts this fallback. PostgreSQL requires
+ * Sharing ^1.2.0 or ^2.0.0, so that recipe reports the required upgrade instead.
+ */
+export const SHARING_1_RANGE = "^1.1.0";
 
 export interface RecipePackages {
 	readonly dependencies: readonly string[];

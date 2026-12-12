@@ -17,6 +17,7 @@ import { DelegatedExpiry } from "../src/delegated-expiry.js";
 import {
 	createDelegationGrantService,
 	createInternalDelegationGrantService,
+	revokeDelegationGrantOfAnyAudience,
 	type DelegationAnchorResolver,
 	type DelegationAuditEvent,
 	type DelegationGrantSession,
@@ -647,6 +648,112 @@ describe("grant service", () => {
 			grantId: chain.leaf.id,
 		});
 		expect(corrupt.ok ? "" : `${corrupt.code}:${corrupt.reason}`).toBe("UNAVAILABLE:corrupt_chain");
+	});
+	test("the four grant writes are bound to receivingAudience; trusted cleanup is not", async () => {
+		const elsewhere = createInternalDelegationGrantService({
+			model,
+			registry,
+			receivingAudience: "elsewhere",
+		});
+		const session = new MemorySession();
+		const { top, leaf } = await issueChain(session);
+		const answer = (result: {
+			readonly ok: boolean;
+			readonly code?: string;
+			readonly reason?: string;
+		}) => (result.ok ? "ok" : `${result.code}:${result.reason}`);
+		const snapshot = () => JSON.stringify([[...session.rows], session.audit, session.locks]);
+		const before = snapshot();
+		// A root for another audience is refused, and nothing is stored.
+		const foreignRoot = { delegate: bob, audience: "aud", bounds: bounds(), maxOnwardHops: 1 };
+		const issue = { session, tenantId: "t1", trustedActor: alice, dispatch: direct, policy };
+		const facts = { eligible: eligibleAll, resolveAnchor: resolveDefaultAnchor };
+		expect(answer(await elsewhere.issueRoot({ ...issue, ...facts, request: foreignRoot }))).toBe(
+			"REFUSED:audience",
+		);
+		// The related parties, at a service for another audience, are answered like strangers,
+		// before any row lock: the delegate issuing a child, the issuer narrowing and revoking.
+		expect(
+			answer(
+				await elsewhere.issueChild({
+					...issue,
+					...facts,
+					trustedActor: bob,
+					parentId: top.id,
+					request: { delegate: carol, bounds: bounds() },
+				}),
+			),
+		).toBe("REFUSED:unknown");
+		expect(
+			answer(
+				await elsewhere.narrow({
+					...issue,
+					grantId: top.id,
+					// A stale revision too: no CONFLICT discloses that the grant exists.
+					expectedRevision: 7,
+					request: { maxOnwardHops: 0 },
+				}),
+			),
+		).toBe("REFUSED:unknown");
+		for (const grantId of [top.id, leaf.id])
+			expect(answer(await elsewhere.revoke({ ...issue, grantId }))).toBe("REFUSED:unknown");
+		expect(snapshot()).toBe(before);
+		// An audience that differs only once the rows are locked is corrupt evidence.
+		const read = session.readGrant.bind(session);
+		session.readGrant = async (tenantId, id) => {
+			const row = await read(tenantId, id);
+			return row ? { ...row, audience: "elsewhere" } : row;
+		};
+		expect(answer(await elsewhere.revoke({ ...issue, grantId: top.id }))).toBe(
+			"UNAVAILABLE:corrupt_chain",
+		);
+		expect(
+			answer(
+				await elsewhere.issueChild({
+					...issue,
+					...facts,
+					trustedActor: bob,
+					parentId: top.id,
+					request: { delegate: carol, bounds: bounds() },
+				}),
+			),
+		).toBe("UNAVAILABLE:corrupt_chain");
+		session.readGrant = read;
+		// Trusted host cleanup revokes across audiences, with revoke's relation check and audit.
+		const stranger = await revokeDelegationGrantOfAnyAudience(elsewhere, {
+			...issue,
+			trustedActor: carol,
+			grantId: top.id,
+		});
+		expect(answer(stranger)).toBe("REFUSED:unknown");
+		const cleaned = await revokeDelegationGrantOfAnyAudience(elsewhere, {
+			...issue,
+			grantId: top.id,
+		});
+		expect(cleaned.ok && cleaned.revoked).toBe(2);
+		expect(session.audit.filter((event) => event.kind === "grant.revoked")).toHaveLength(1);
+		await expect(
+			revokeDelegationGrantOfAnyAudience({} as never, { ...issue, grantId: top.id }),
+		).rejects.toThrow(TypeError);
+		// The same through the public factory, the service an application builds.
+		const publicElsewhere = createDelegationGrantService({
+			model,
+			registry,
+			receivingAudience: "elsewhere",
+			listingCursorKey: sharingRoot.generateListingCursorKey(),
+		});
+		const other = new MemorySession();
+		const chain = await issueChain(other);
+		const otherIssue = { ...issue, session: other };
+		expect(answer(await publicElsewhere.revoke({ ...otherIssue, grantId: chain.top.id }))).toBe(
+			"REFUSED:unknown",
+		);
+		const publicCleaned = await revokeDelegationGrantOfAnyAudience(publicElsewhere, {
+			...otherIssue,
+			grantId: chain.top.id,
+		});
+		expect(publicCleaned.ok && publicCleaned.revoked).toBe(2);
+		expect(other.rows.get(`t1/${chain.leaf.id}`)?.revokedAt).toBe(other.now);
 	});
 	describe("chain discovery and locking", () => {
 		const dispatch = (grantId: string, overrides: Record<string, unknown> = {}) => ({
@@ -3146,6 +3253,7 @@ describe("I-4 and I-2: trusted receivingAudience and checkDelegated", () => {
 			// ...and does NOT export partial-validation or uncomposed write-outcome building blocks.
 			const rootKeys = new Set(Object.keys(sharingRoot));
 			for (const internalOnly of [
+				"revokeDelegationGrantOfAnyAudience",
 				"validateChain",
 				"checkLeafSelection",
 				"structuralFault",

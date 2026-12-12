@@ -183,8 +183,9 @@ const decision = await session.authorize({ resource: { type: "project", id: "pro
 `createSharing()` returns a [`ResourceSharingWithDiagnostics`](/docs/sharing/api-setup#resourcesharingwithdiagnostics):
 `{ forTenant(context), inspectionEnabled, diagnostics() }`. `diagnostics()` is a synchronous,
 frozen snapshot of this instance in this process; with `diagnostics` omitted it reports
-`enabled: false` and zero counts. Diagnostics are implemented but not yet released and not
-production-qualified. A `TenantContext` is
+`enabled: false` and zero counts. Diagnostics are part of `@rolebook/sharing` since 1.0.0
+(`createSharing({ diagnostics })` and `diagnostics()`), and are not yet production-qualified. A
+`TenantContext` is
 `{ tenantId, actor }`: the explicit tenant and the authenticated actor reference. The returned
 [`TenantSharing`](/docs/sharing/api-setup#tenantsharing) has `authorize`, `execute`, `listAccessible`,
 `describeAccess`, `permissions`, `listAccess`, `auditHistory`, and `explain`.

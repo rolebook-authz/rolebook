@@ -104,3 +104,35 @@ export async function dialectEntries(
 	const wrong: import("@rolebook/sharing-sqlite").SqliteSharingAdapter = pg.adapters.project;
 	void wrong;
 }
+
+/**
+ * The ORM factories take no `delegated` option: construction refuses it (`INVALID_OPTIONS`), and
+ * the option types say so, whether the value is an object literal or a variable.
+ */
+export async function ormFactoriesRefuseDelegated(
+	drizzleOptions: import("../src/drizzle.js").CreateDrizzleBetterAuthSharingOptions<
+		typeof import("./harness.js").resources
+	>,
+	prismaOptions: import("../src/prisma.js").CreatePrismaBetterAuthSharingOptions<
+		typeof import("./harness.js").resources
+	>,
+	delegated: import("../src/index.js").BetterAuthDelegatedOptions<
+		typeof import("./harness.js").resources
+	>,
+) {
+	const { createDrizzleBetterAuthSharing } = await import("../src/drizzle.js");
+	const { createPrismaBetterAuthSharing } = await import("../src/prisma.js");
+	// Without it both accept their options.
+	void createDrizzleBetterAuthSharing(drizzleOptions);
+	void createPrismaBetterAuthSharing(prismaOptions);
+	// @ts-expect-error a Drizzle kit has no delegated operations
+	void createDrizzleBetterAuthSharing({ ...drizzleOptions, delegated });
+	// @ts-expect-error a Prisma kit has no delegated operations
+	void createPrismaBetterAuthSharing({ ...prismaOptions, delegated });
+	const withDelegated = { ...drizzleOptions, delegated };
+	// @ts-expect-error not only as an object literal: a variable carrying it is refused too
+	void createDrizzleBetterAuthSharing(withDelegated);
+	const prismaWithDelegated = { ...prismaOptions, delegated };
+	// @ts-expect-error not only as an object literal: a variable carrying it is refused too
+	void createPrismaBetterAuthSharing(prismaWithDelegated);
+}

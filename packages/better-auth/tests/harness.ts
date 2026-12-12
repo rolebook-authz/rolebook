@@ -209,6 +209,7 @@ export interface BetterAuthOptionsOverride {
 	readonly secondaryStorage?: unknown;
 	readonly session?: Record<string, unknown>;
 	readonly databaseHooks?: Record<string, unknown>;
+	readonly disabledPaths?: readonly string[];
 }
 
 /** A real Better Auth instance with email/password, the organization plugin and `rolebook(kit)`. */
@@ -229,6 +230,7 @@ export function createAuth(
 		...(override.secondaryStorage ? { secondaryStorage: override.secondaryStorage as never } : {}),
 		...(override.session ? { session: override.session as never } : {}),
 		...(override.databaseHooks ? { databaseHooks: override.databaseHooks as never } : {}),
+		...(override.disabledPaths ? { disabledPaths: [...override.disabledPaths] } : {}),
 		plugins: (override.plugins ?? [organization(), rolebook(kit)]) as never,
 	});
 }

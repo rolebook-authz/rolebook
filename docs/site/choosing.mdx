@@ -54,9 +54,12 @@ the transaction that performs it, and deliver signed [access-change webhooks](/d
 when memberships change.
 
 If your app already uses Better Auth, [`@rolebook/better-auth`](/docs/better-auth) wires up the
-Sharing server endpoints, client, and React bindings as a single plugin. Its
-[`/core` entry](/docs/better-auth#core-binding-without-sharing) binds a Better Auth session to the
-embedded engine alone, without Sharing.
+Sharing server endpoints, client, and React bindings as a single plugin on Better Auth's built-in
+Kysely database, on [Drizzle over PostgreSQL](/docs/better-auth#set-up-on-postgresql-with-drizzle)
+through its `/drizzle` entry, or on [Prisma over PostgreSQL](/docs/better-auth#set-up-on-postgresql-with-prisma)
+through its `/prisma` entry. Its [`/core` entry](/docs/better-auth#core-binding-without-sharing) binds a Better
+Auth session to the embedded engine alone, without Sharing, and does not depend on Better Auth's
+database adapter: it is tested with the built-in Kysely database, Drizzle and Prisma.
 
 The module is a library in your server process. It is the only path with transactional guarantees: a
 sharing change commits with its audit event, and a protected write commits with its decision.
@@ -128,7 +131,7 @@ API in five ways:
 | Caller | An end user's session | An authenticated service credential with a grant |
 | Subject of the check | The session's actor; `sharing.explain`, when enabled, takes a named subject | Any subject the grant allows: one bound subject, or any in the scope |
 | Facts come from | The Sharing module's adapters | Your authority provider, for any Core policy |
-| Operations | 16 Sharing operations: authorize, permissions, describe, list, audit, execute, explain, and delegated grants | Check and batch check only |
+| Operations | 17 Sharing operations: authorize, permissions, describe, list, audit, execute, explain, and seven opt-in delegated operations (check, grant management, attempt recovery) | Check and batch check only |
 | A failure to load facts | A domain code or an error response, as the Sharing module reports it | A typed **no-decision**, distinct from every denial |
 
 The default entry point is a `fetch` handler that you mount in your own server; an optional

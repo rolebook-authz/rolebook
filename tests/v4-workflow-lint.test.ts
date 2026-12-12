@@ -137,20 +137,45 @@ describe("pinned actionlint", () => {
 		await expect(lintWorkflows(root, installed)).resolves.toMatchObject({ version: "1.7.12" });
 	});
 
-	test("every workflow uses the configurable runner expression defaulting to ubuntu-24.04", async () => {
+	test("each workflow uses its designated runners", async () => {
 		const root = join(import.meta.dir, "..");
 		expect(existsSync(join(root, ".github/actionlint.yaml"))).toBe(false);
 		const expected = "$" + "{{ fromJSON(vars.CI_RUNNER || '\"ubuntu-24.04\"') }}";
-		// npm OIDC trusted publishing and provenance require GitHub-hosted runners and must never
-		// accept a self-hosted runner override via vars.CI_RUNNER.
-		const hostedOnly = new Set([".github/workflows/npm-publish.yml"]);
+		// npm provenance requires hosted runners. The manual compatibility matrix needs a
+		// separate, disposable self-hosted runner for each job.
+		const overrides = new Map([
+			[".github/workflows/npm-publish.yml", "ubuntu-24.04"],
+			[
+				".github/workflows/better-auth-compat.yml",
+				'[self-hosted, linux, "$' + '{{ vars.BETTER_AUTH_COMPAT_RUNNER_LABEL }}"]',
+			],
+		]);
 		for (const file of await workflowFiles(root)) {
 			const text = readFileSync(join(root, file), "utf8");
-			const requiredRunner = hostedOnly.has(file) ? "ubuntu-24.04" : expected;
+			const requiredRunner = overrides.get(file) ?? expected;
 			for (const match of text.matchAll(/runs-on:\s*(.+)/g)) {
 				expect(`${file}: ${match[1]?.trim()}`).toBe(`${file}: ${requiredRunner}`);
 			}
 		}
+	});
+
+	test("every workflow that tests as rolebook_contract also sets the fixture-setup URL", async () => {
+		// The Drizzle and Prisma suites fail at load in required mode without a role that may create
+		// their scratch databases and roles (docs/MAINTAINING.md).
+		const root = join(import.meta.dir, "..");
+		const contract = /ROLEBOOK_POSTGRES_TEST_URL=postgresql:\/\/rolebook_contract:/g;
+		const setup =
+			/ROLEBOOK_POSTGRES_SETUP_URL=postgresql:\/\/rolebook_fixture_setup:rolebook-fixture-setup@/g;
+		const found: string[] = [];
+		for (const file of await workflowFiles(root)) {
+			const text = readFileSync(join(root, file), "utf8");
+			const tests = [...text.matchAll(contract)].length;
+			if (tests === 0) continue;
+			found.push(file);
+			expect(`${file}: ${[...text.matchAll(setup)].length}`).toBe(`${file}: ${tests}`);
+			expect(`${file}: ${text.includes("provision-postgres.sh")}`).toBe(`${file}: true`);
+		}
+		expect(found).toContain(".github/workflows/better-auth-compat.yml");
 	});
 
 	test("download and extract failures stay in the installer", async () => {

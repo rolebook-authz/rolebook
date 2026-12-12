@@ -11,6 +11,7 @@ import { loadCore } from "./core.js";
 import { CliError } from "./io.js";
 import { JsonRefusal, NOT_AN_OBJECT, parseStrictDocument, readBoundedFile } from "./json-file.js";
 import { POLICY_CODES } from "./policy-codes.js";
+import { SCOPED_PACKAGES } from "./project.js";
 
 export const MODULE_EXTENSIONS: ReadonlySet<string> = new Set([".js", ".mjs", ".ts", ".mts"]);
 const MAX_BYTES = 4 * 1024 * 1024;
@@ -229,7 +230,7 @@ function answerOf(
 	if (value?.code === "MISSING_PEER") {
 		throw new CliError(
 			"MISSING_PEER",
-			`${path} needs @rolebook/core, which is not installed. Rolebook is not on npm yet. Do not install the npm package named "rolebook": it is unrelated.`,
+			`${path} needs @rolebook/core, which is not installed. ${SCOPED_PACKAGES}`,
 		);
 	}
 	if (status === "timeout") throw invalid(`${path} did not finish within ${timeoutMs} ms`);

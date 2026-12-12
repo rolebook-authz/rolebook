@@ -72,6 +72,14 @@ export const policy = definePolicy({
 
 ## Load assignments
 
+<!-- rolebook:requires better-auth -->
+
+If Better Auth supplies organization roles, use `createBetterAuthCoreBinding` from `@rolebook/better-auth/core` with the existing server `auth` and an explicit `roleMap`. This works with the existing database adapter, including Drizzle and Prisma. Keep the organization plugin and server-side sessions. Confirm the role mapping, call the returned loader with the request, return 401 for an undefined binding and pass a successful result to `authorizer.bind`. Continue at Load trusted resources.
+
+Check workspace access before fetching a row by workspace and id. Test a removed member and a valid member requesting a different tenant's record. A decision covers the loaded snapshot. Recheck mutable facts in the write transaction when the write depends on them. See the [Better Auth guide](https://rolebook.dev/docs/better-auth).
+
+<!-- /rolebook:requires -->
+
 1. If the app stores role assignments, map the rows with `references/assignments.md`.
 2. If roles come from the sign-in provider's organization roles, map them to workspace-scoped assignments only after the user confirms the mapping.
 3. If that provider stores several roles in one comma-separated string, split the string. Never match a role by equality or by substring.

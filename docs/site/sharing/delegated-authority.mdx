@@ -46,7 +46,12 @@ Delegated authority is fail-closed by default and enforces strict boundaries on 
   narrowing a parent immediately invalidates wider children.
 - **Trusted receiving audience.** `createDelegationGrantService()` takes `receivingAudience`
   strictly from trusted service configuration. Both the stored grant's audience and the caller's
-  claimed `dispatch.audience` must match it, preventing cross-service replay.
+  claimed `dispatch.audience` must match it, preventing cross-service replay. Grant writes are
+  bound to it as well: a new `issueRoot()` answers `REFUSED` for a requested `audience` other than
+  `receivingAudience`, and `issueChild()`, `narrow()` and `revoke()` answer `REFUSED` for a grant of
+  another audience, as for an unknown one. A keyed retry whose `idempotencyKey` is already recorded
+  is answered from that receipt first. When several services with
+  different audiences share a grant store, issue and manage each grant through the service it names.
 - **Trusted anchor provenance and live incarnations.** Both grant issuance (`issueRoot`,
   `issueChild`) and resolution (`checkDelegated`) require a transaction-bound `resolveAnchor`
   callback that verifies tenant ownership and live incarnation for every anchor named on every
@@ -73,6 +78,32 @@ Delegated authority is fail-closed by default and enforces strict boundaries on 
   returned `DelegationWitness` (`rolebook/delegation-witness/v1`) carries only chain grant IDs,
   incarnations, revisions, and expiries (`chainExpiresAt`) as diagnostic metadata and must never be
   cached or reused as authorization evidence.
+
+### Upgrading to Sharing 2.0.0
+
+Sharing 2.0.0 binds the grant writes to `receivingAudience`, as described above. Before 2.0.0 a
+service stored a root for any requested `audience` and ran `issueChild()`, `narrow()` and
+`revoke()` on a grant of any audience. In a deployment where several services share one grant
+store:
+
+- send each `issueChild()`, `narrow()` and `revoke()` to the service whose `receivingAudience` is
+  the grant's audience;
+- have each service call `issueRoot()` only for its own `receivingAudience`.
+
+A fresh write that still goes to another service is answered `REFUSED`: reason `audience` from
+`issueRoot()`, reason `unknown` from the others, before any grant row is locked (an eligibility
+fence, such as the Better Auth plugin's membership fence, can run first). Grants already stored are
+not changed. A keyed `issueRoot()` or `issueChild()` whose receipt was committed before the upgrade
+still replays that receipt at the service that recorded it; retried at another service, the same
+`idempotencyKey` answers `CONFLICT`, since the recorded intent names the recording service's
+audience.
+
+If you stay on Sharing 1.x, use at least 1.2.0 with `@rolebook/sharing-postgres` for membership
+transactions and at least 1.1.0 with `@rolebook/sharing-testkit`. Both packages also accept Sharing 2.x.
+
+`@rolebook/better-auth` accepts Sharing 1.x and 2.x. Its delegated operations require Sharing 2.0.0
+or later. On Sharing 1.x, passing the `delegated` option makes the factory refuse with
+`INVALID_OPTIONS` while building the kit.
 
 ## Storage setup
 
@@ -130,7 +161,8 @@ manage the delegation tables outside a resource descriptor.
 
 ## Issuing grants and checking delegated requests
 
-Configure a closed `DelegationGrantModel` (using `"check"` operations in v1), a
+Configure a closed `DelegationGrantModel` (listing the `check` and write-profile operations you
+delegate), a
 `DelegationFactRegistry`, and a `DelegationGrantService` bound to your service's trusted
 `receivingAudience`, then run grant writes and `checkDelegated()` inside your adapter's authority
 transaction with transaction-bound loaders for eligibility, anchor incarnations, durable context,
@@ -345,4 +377,14 @@ Call `writer.forScope(scope).resolveOutcome(handle)` when the caller needs a fin
 
 Pass an `idempotencyKey` beside `request` to `issueRoot` or `issueChild`. A successful keyed issue returns `{ ok: true, code: "APPLIED", grantId }`. Each retry checks that the authenticated actor is currently eligible. Repeating the same grant bounds, in any array order, under the same tenant, actor and operation returns `ALREADY_APPLIED` with that ID. A different intent returns `CONFLICT`. The receipt, grant and lifecycle audit event commit together.
 
-For a role-specific page, set `request.role` to `issuer` or `representedSubject` and choose a limit from 1 to 200. The independent flags `includeRevoked` and `includeExpired` default to false. Scheduled grants appear on role-specific pages. Keep the same filters when passing the returned cursor. The [Sharing HTTP API](/docs/http-api) exposes these operations alongside delegated checks and sealed outcome recovery.
+For a role-specific page, set `request.role` to `issuer` or `representedSubject` and choose a limit from 1 to 200. The independent flags `includeRevoked` and `includeExpired` default to false. Scheduled grants appear on role-specific pages. Keep the same filters when passing the returned cursor. The [Sharing HTTP API](/docs/http-api#delegated-operations) exposes these operations alongside delegated checks and sealed outcome recovery.
+
+## Over HTTP
+
+Over HTTP, `createDelegatedDispatch()` lets a server check delegated authority, manage grants (issue
+a root or child grant, narrow, revoke, list) and recover a sealed attempt (`resolveOutcome`). No HTTP
+operation executes a protected or managed resource write: a delegated write needs an in-process
+scoped SQL writer, which supports the five write profiles in the table above. Each operation runs as
+the authenticated actor in the authenticated tenant, and its request schema is closed, so a body
+naming a tenant, actor, represented-subject claim or receiving audience the operation does not
+declare is refused with `400 INVALID_REQUEST`. See [delegated operations](/docs/http-api#delegated-operations).

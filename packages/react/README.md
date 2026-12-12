@@ -17,7 +17,7 @@ storage, atomic admission, retry horizon).
 
 ## Install
 
-`@rolebook/react`, `@rolebook/client` and `@rolebook/sharing` are not on npm yet.
+`@rolebook/react`, `@rolebook/client` and `@rolebook/sharing` are on npm under the `@rolebook` scope.
 
 `react` (18.3 or 19), `@rolebook/client` and `@rolebook/sharing` are peer dependencies. The
 package has no runtime dependency and adds nothing to the server-side packages.
