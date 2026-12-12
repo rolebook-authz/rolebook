@@ -514,6 +514,10 @@ Operator obligations and boundaries:
 - Supported with a matching tenant: adapter initialization, reads, mutations, lifecycle work in a
   registered transaction (moves only between the same canonical tenant), strict listing pages,
   authorized named queries, managed updates and protected update callbacks.
+- Strict PostgreSQL listings and the authorized key reader require a canonical UUID tenant key
+  when the tenant column is a UUID. An equivalent spelling in the database setting cannot
+  change which tenant Rolebook uses for identity, policy, routing or cursor verification.
+  Named queries still require text keys.
 - Only `initializeResourceInTransaction` accepts a caller-opened transaction branded with
   `asSerializablePostgresTransaction()`. The caller must open it at `SERIALIZABLE` and issue the
   matching `SET LOCAL` on that same transaction first. `resourceDeletedInTransaction` and

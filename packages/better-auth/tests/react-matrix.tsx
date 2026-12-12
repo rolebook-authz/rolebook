@@ -472,6 +472,11 @@ export function defineReactMatrix(cell: string, expectedMajor: number): void {
 			const seen = observer();
 			const view = await mount(world, seen);
 			try {
+				await settleUntil(
+					() => seen.can?.status === "ready",
+					() => describeObserved(world, seen),
+					"initial permission read before failed refresh",
+				);
 				expect(seen.can?.hint).toBe("allowed");
 				world.browser.intercept((request) =>
 					request.url.endsWith("/sharing.permissions")

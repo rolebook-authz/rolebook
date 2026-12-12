@@ -790,6 +790,12 @@ a malformed input cursor with `InvalidCursorError`, so the in-memory, PostgreSQL
 adapters fail the same way. An adapter output page without a usable advancing cursor throws the distinct
 `InvalidCandidatePageError` (`TypeError`, `INVALID_CANDIDATE_PAGE`).
 
+PostgreSQL strict listing chooses native scalar and array binds independently for the tenant
+and resource columns. A UUID tenant must be canonical before any identity bracket or storage
+probe. The page rejects a noncanonical UUID from the driver, including a lookahead ID.
+Ordinary text traversal retains the application column's ordering. Hydration matches exact IDs,
+and the final expiry check covers the same typed tenant and examined resource keys.
+
 `createPostgresAuthorizedKeyReader` defaults to that candidate plan and uses the same Core decisions in
 one checked `SERIALIZABLE READ ONLY` transaction. It hydrates at most 200 resources per batch
 and requires proof of exhaustion within 2,000 distinct candidates, including denied resources.

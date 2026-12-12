@@ -196,8 +196,9 @@ production-qualified. A `TenantContext` is
 point, so the adapters you pass here must be able to supply one. Check three things when you assemble the
 instance:
 
-- **The storage adapter's executor.** PostgreSQL needs the checked `createPgExecutor(pool)` executor and
-  `text` tenant and resource ID columns. SQLite needs the worker-backed `createBunSqliteQueryExecutor()`
+- **The storage adapter's executor.** PostgreSQL needs the checked `createPgExecutor(pool)` executor.
+  Set `tenantSqlType` and `resourceSqlType` independently to `"uuid"` for native UUID columns.
+  Use canonical UUIDs and keep the default type for `text` or `varchar`. SQLite needs the worker-backed `createBunSqliteQueryExecutor()`
   executor; the executors from `@rolebook/sharing-sqlite/bun` and `/libsql` do not supply the page snapshot.
   The executor is recognized by provenance, so a wrapped or hand-built one does not qualify. The in-memory
   adapter needs nothing further.

@@ -271,6 +271,7 @@ export async function createHierarchyFixture(
 		 * `hierarchyControl` profile in the fixture schema, as named queries require.
 		 */
 		readonly unqualifiedTables?: boolean;
+		readonly uuidDocuments?: boolean;
 	} = {},
 ): Promise<HierarchyFixture> {
 	if (!postgresTestUrl) throw new Error("PostgreSQL URL required");
@@ -288,7 +289,7 @@ export async function createHierarchyFixture(
 		await connection.unsafe(`SET search_path TO ${sqlIdentifier(schema)}, pg_catalog`);
 	await primary.unsafe(`CREATE TABLE project (
   workspace_id text NOT NULL,
-  id text NOT NULL,
+  id ${options.uuidDocuments ? "uuid" : "text"} NOT NULL,
   version text NOT NULL,
   PRIMARY KEY (workspace_id, id)
 )`);
@@ -306,6 +307,7 @@ export async function createHierarchyFixture(
 )`);
 	const resource = {
 		resourceType: RESOURCE_TYPE,
+		...(options.uuidDocuments && { resourceSqlType: "uuid" as const }),
 		...(options.unqualifiedTables
 			? { table: ["project"] as const, hierarchyControl: { schema } }
 			: { table: [schema, "project"] as const }),

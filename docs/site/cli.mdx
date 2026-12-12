@@ -625,10 +625,20 @@ npx --no rolebook doctor --db --config rolebook.storage.json
 inside one read-only transaction. On SQLite it opens `filename` read-only and checks the main file,
 WAL journal mode, and that every table, trigger and index the migrations create exists. On
 PostgreSQL it connects to `ROLEBOOK_DATABASE_URL` and checks that the sharing and policy tables
-resolve in `expectedSchema` on the search path, the catalog columns and their types, text tenant
-and resource keys, the sharing foreign keys with `ON UPDATE RESTRICT`, and the hierarchy tables;
-with `--tenant <id>`, PostgreSQL also counts that tenant's resources not yet placed in the
-hierarchy.
+resolve in `expectedSchema` on the search path. It also checks catalog columns and their types,
+the application table's keys, the sharing foreign keys with `ON UPDATE RESTRICT`, and the hierarchy
+tables.
+
+The PostgreSQL `db.keys` check requires two distinct `NOT NULL` columns. It checks `tenantColumn`
+against `tenantSqlType` and `idColumn` against `resourceSqlType`. Each setting defaults independently
+to `"text"`, which accepts PostgreSQL `text` and `varchar` columns. Use `"uuid"` for a native `uuid`
+column. For example, if the tenant key is `uuid` and the resource ID is `varchar(64)`, set
+`"tenantSqlType": "uuid"` and omit `resourceSqlType`. A missing, nullable, unsupported or mismatched
+key fails the check. Unknown descriptor fields or SQL type settings other than `"text"` and
+`"uuid"` fail inspection with `db.catalog`.
+
+With `--tenant <id>`, the CLI counts that tenant's resources still missing from the hierarchy
+only when the keys pass and the hierarchy tables exist.
 
 ### Scaffold a shareable resource
 

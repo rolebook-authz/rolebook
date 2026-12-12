@@ -386,6 +386,9 @@ export function createSqliteSharingAdapter(
 			);
 		});
 	}
+	// SQLite migrations verify TEXT keys and their collation. Older Sharing versions
+	// inspect textKeyColumns, so supply the same evidence under both field names.
+	const listingKeyColumns = context.tenantColumn.toLowerCase() !== context.idColumn.toLowerCase();
 	registerAdapterCapabilities(adapter, {
 		checkedQueryExecutor: isBunSqliteQueryExecutor(context.sql),
 		pageIdentitySource: pageIdentity?.source,
@@ -396,8 +399,8 @@ export function createSqliteSharingAdapter(
 			) === "function",
 		invitationRecipientFence: typeof context.options.lockInvitationRecipient === "function",
 		policyFence: typeof context.options.fencePolicy === "function",
-		// SQLite descriptors require TEXT keys. Migrations verify their persisted types and collation.
-		textKeyColumns: context.tenantColumn.toLowerCase() !== context.idColumn.toLowerCase(),
+		listingKeyColumns,
+		textKeyColumns: listingKeyColumns,
 		matchesPolicyStoreExecutor(store) {
 			try {
 				return getSqlitePolicyAuthority(store)?.executor === context.sql;

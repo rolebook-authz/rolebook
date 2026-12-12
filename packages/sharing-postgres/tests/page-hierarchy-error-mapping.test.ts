@@ -17,7 +17,12 @@ import { createPgExecutor, type PgPoolConnection } from "../src/pg-executor.js";
 
 // Classification reads nothing from the adapter context beyond construction.
 const backend = postgresPageBackend(
-	{ options: { lockEligibleSubjects: async () => true }, memberTable: "m" } as never,
+	{
+		options: { lockEligibleSubjects: async () => true },
+		memberTable: "m",
+		tenantSqlType: "text",
+		resourceSqlType: "text",
+	} as never,
 	undefined,
 );
 const classify = (error: unknown) => backend.classify?.(error);
@@ -131,6 +136,8 @@ describe("PostgreSQL strict page: hierarchy and driver error classification", ()
 				sql,
 				options: { lockEligibleSubjects: async () => true },
 				memberTable: "m",
+				tenantSqlType: "text",
+				resourceSqlType: "text",
 			} as never,
 			undefined,
 		);
