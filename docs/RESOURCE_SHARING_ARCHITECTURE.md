@@ -790,14 +790,25 @@ a malformed input cursor with `InvalidCursorError`, so the in-memory, PostgreSQL
 adapters fail the same way. An adapter output page without a usable advancing cursor throws the distinct
 `InvalidCandidatePageError` (`TypeError`, `INVALID_CANDIDATE_PAGE`).
 
-`createPostgresAuthorizedKeyReader` uses that candidate plan and the same Core decisions in
+`createPostgresAuthorizedKeyReader` defaults to that candidate plan and uses the same Core decisions in
 one checked `SERIALIZABLE READ ONLY` transaction. It hydrates at most 200 resources per batch
 and requires proof of exhaustion within 2,000 distinct candidates, including denied resources.
-PostgreSQL reads one extra ID to detect overflow. Overflow raises `AuthorizedKeyLimitError`
+PostgreSQL reads one extra ID to detect overflow and checks that any following batch begins
+with that ID. Overflow raises `AuthorizedKeyLimitError`
 before the callback. A successful scan supplies a frozen ID array and a scoped query handle
 on the same connection. The strict page keeps its expiry dependencies through the application
 query. The reader runs the callback at most once and releases its buffered result only after
 the seal, commit and any required identity recheck succeed.
+
+The reader can restrict candidates before the scan budget. `directMembershipOnly` reads the
+subject index for the exact tenant and actor and selects target memberships live at the page's
+evaluation instant. Ownership alone does not qualify. No role filter applies. Strict hydration
+must find the direct membership, and its expiry stays in the seal even if another assignment
+grants the action. `resourceIds` restricts either source to at most 200 supplied IDs before
+deduplication. Missing inputs and denials are both omitted. Once selected by the database,
+each candidate must hydrate completely in the same snapshot. Each projected membership must
+match an exact subject type and ID in the expanded principal set. The application receives
+allowed IDs in first-occurrence order when it supplies the selection.
 
 `describeAccess()` is the module's read of who has access to one resource. It reads the complete,
 unprojected membership list with the actor fenced in the same snapshot, decides

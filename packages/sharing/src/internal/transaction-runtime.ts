@@ -430,6 +430,7 @@ export { isStructuralGraphFault, structuralGraphCorrupt } from "../hierarchy-str
 
 export {
 	CONSISTENT_PAGE_LIMITS,
+	type AuthorizedKeySelection,
 	type CapturedPageInput,
 	createConsistentPageRunner,
 	exactInstant,

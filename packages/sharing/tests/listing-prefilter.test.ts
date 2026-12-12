@@ -6,6 +6,7 @@ import {
 	type Subject,
 	trustedResource,
 } from "@rolebook/core";
+import { createConsistentPageRunner } from "../src/consistent-page.js";
 import { createCursorSealers } from "../src/cursors.js";
 import {
 	AuthorizedKeyLimitError,
@@ -336,6 +337,106 @@ async function allowedIds(
 
 describe("complete authorized keys", () => {
 	const context = { tenantId, actor: alice };
+
+	test("a selection cannot fall back to the general candidate scan", async () => {
+		const { sharing, configuration } = await createHarness();
+		const read = (selection: object) =>
+			runAuthorizedKeyRead(
+				sharing,
+				configuration.adapter,
+				{ context, type: "project", action: "read", ...selection },
+				async (_page, keys) => keys,
+			);
+		await expect(read({ directMembershipOnly: true })).rejects.toMatchObject({
+			reason: "capability_missing",
+		});
+		await expect(read({ resourceIds: [] })).rejects.toMatchObject({ reason: "capability_missing" });
+		await expect(read({ resourceIDs: [] })).rejects.toThrow(TypeError);
+		await expect(read({ directMembershipOnly: undefined })).rejects.toThrow(TypeError);
+		await expect(read({ resourceIds: ["\ud800"] })).rejects.toThrow(RangeError);
+	});
+
+	test("selected keys may be absent, but every candidate must have matching evidence", async () => {
+		const memory = createMemorySharingAdapter();
+		seedThirty(memory);
+		const principal = principalFor(scenarios.S3);
+		let offered = ["r00", "r01", "r03"];
+		let foreign = false;
+		const adapter: SharingAdapter = {
+			...memory,
+			runConsistentPage: createConsistentPageRunner({
+				microsecondInstants: false,
+				prepare: () => ({ identityInSnapshot: true }),
+				open: () => ({
+					begin: async () => ({
+						evaluatedAt: start.toISOString(),
+						identity: { kind: "capture" as const, snapshot: { principal, expiryDependencies: [] } },
+					}),
+					listCandidates: async () => {
+						throw new Error("unexpected general scan");
+					},
+					listKeyCandidates: async (_request, selection) => {
+						expect(selection?.resourceIds).toEqual(["r03", "missing", "r01", "r00", "r05"]);
+						return {
+							candidates: offered.map((resourceId) => ({ resourceId, cursor: resourceId })),
+							exhausted: true,
+						};
+					},
+					hydrate: async ({ resourceIds, principals }) => {
+						const states = await memory.readAccessBatch({
+							tenantId,
+							resourceIds,
+							requestingPrincipals: principals,
+							requiredEligibleSubjects: [alice],
+						});
+						return foreign ? states.map((state) => ({ ...state, tenantId: "another" })) : states;
+					},
+					seal: async () => "sealed" as const,
+					commit: async () => undefined,
+					abort: () => undefined,
+					settled: Promise.resolve(),
+				}),
+			}),
+		};
+		const sharing = createSharing({
+			definition: defineSharing({ policy, resources: { project: projectConfiguration(adapter) } }),
+			identity: inProcessIdentity(() => principal),
+			diagnostics: {},
+			invitationTokens: createHmacInvitationTokens(generateInvitationTokenKey()),
+			listingCursorKey: generateListingCursorKey(),
+		});
+		let calls = 0;
+		const read = () =>
+			runAuthorizedKeyRead(
+				sharing,
+				adapter,
+				{
+					context,
+					type: "project",
+					action: "update",
+					directMembershipOnly: true,
+					resourceIds: ["r03", "missing", "r01", "r00", "r05", "r03"],
+				},
+				async (_page, keys) => {
+					calls += 1;
+					return keys;
+				},
+			);
+		const before = sharing.diagnostics().candidateScans;
+		const keys = await read();
+		expect(keys).toEqual(["r03", "r01"]);
+		expect(Object.isFrozen(keys)).toBe(true);
+		// Respectively outside the selection, missing on hydration, and owner without membership.
+		for (const bad of ["r02", "missing", "r05"]) {
+			offered = ["r01", bad];
+			await expect(read()).rejects.toMatchObject({ reason: "snapshot_unavailable" });
+		}
+		offered = ["r01"];
+		foreign = true;
+		await expect(read()).rejects.toMatchObject({ reason: "snapshot_unavailable" });
+		expect(calls).toBe(1);
+		expect(sharing.diagnostics().candidateScans).toEqual(before);
+	});
 
 	test("Core decides conditional grants, independent allows and applicable denies", async () => {
 		const { sharing, configuration, assignmentsFor, batchSizes } = await createHarness();

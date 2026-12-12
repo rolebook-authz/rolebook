@@ -766,6 +766,11 @@ To join, sort and page application content by the complete set of authorized res
 Its callback runs on the same checked snapshot as the decisions. Scope your query to both
 `tx.context.tenantId` and `tx.resourceIds` and keep rows private until the read resolves.
 More than 2,000 candidates, including denials, raise `AuthorizedKeyLimitError` before the callback.
+Pass `directMembershipOnly: true` to `reader.read` for a joined list. Only live direct memberships
+on the target count toward that limit. Ownership alone does not qualify. Pass `resourceIds` to
+check up to `MAX_AUTHORIZED_KEY_INPUT` (200) IDs before deduplication, with or without the direct
+filter. Allowed IDs appear once in input order. Missing and denied IDs are both omitted.
+Core evaluates the full policy in either mode, including team and ancestor denies.
 
 `listAccess()` and `listAccessible()` read every page inside one checked `SERIALIZABLE READ ONLY`
 transaction on the `createPgExecutor` pool (see `@rolebook/sharing`, "One consistent snapshot per

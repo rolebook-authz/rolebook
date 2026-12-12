@@ -31,6 +31,9 @@ the same guarantee, bounds, and errors; this page describes them together and th
 To order posts across all readable projects, use [PostgreSQL authorized keys](/docs/sharing-postgres/authorized-keys).
 The reader checks the complete candidate set and runs your content query in one snapshot.
 It rejects the read if the set exceeds 2,000 candidates.
+For a [joined projects list](/docs/sharing-postgres/authorized-keys#list-projects-the-actor-joined),
+pass `directMembershipOnly: true` to the PostgreSQL reader. It checks the actor's live direct
+memberships before counting candidates. You can also check [up to 200 IDs you choose](/docs/sharing-postgres/authorized-keys#check-ids-your-application-selected).
 
 ## Pages can be empty and not exhausted
 

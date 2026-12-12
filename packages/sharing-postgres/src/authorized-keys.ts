@@ -13,6 +13,9 @@ import { DetachedPostgresTransactionError } from "./pg-executor.js";
 import type { ParameterizedSqlExecutor, SqlRow, SqlValue } from "./sql.js";
 import type { PostgresAdapterContext } from "./statements.js";
 
+/** Counts supplied IDs before deduplication. */
+export { MAX_ACCESS_BATCH_SIZE as MAX_AUTHORIZED_KEY_INPUT } from "@rolebook/sharing";
+
 export interface PostgresAuthorizedKeyTransaction extends Pick<ParameterizedSqlExecutor, "query"> {
 	readonly context: TenantContext;
 	readonly resourceIds: readonly string[];
@@ -28,6 +31,10 @@ export interface PostgresAuthorizedKeyReader<
 			readonly context: TenantContext;
 			readonly type: TType;
 			readonly action: ActionFor<TResources, TType>;
+			/** Require the actor's own live membership on the target, alongside full authorization. */
+			readonly directMembershipOnly?: boolean;
+			/** Check up to MAX_AUTHORIZED_KEY_INPUT (200) IDs. Returns distinct allowed IDs in input order. */
+			readonly resourceIds?: readonly string[];
 		},
 		work: (tx: PostgresAuthorizedKeyTransaction) => Promise<TResult>,
 	): Promise<TResult>;
