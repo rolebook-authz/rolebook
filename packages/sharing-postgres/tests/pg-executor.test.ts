@@ -330,3 +330,26 @@ describe("pg executor transaction boundary", () => {
 		expect(f.statements.at(-1)).toBe("ROLLBACK");
 	});
 });
+
+describe("executor-to-pool identity (internal entry point)", () => {
+	test("true only for the executor createPgExecutor built over exactly that pool", async () => {
+		const { isPgExecutorForPool } = await import("../src/internal/executor-identity.js");
+		const pool = { connect: async () => fixture().executor as never };
+		const other = { connect: pool.connect };
+		const executor = createPgExecutor(pool);
+		const sibling = createPgExecutor(other);
+		expect(isPgExecutorForPool(executor, pool)).toBe(true);
+		expect(isPgExecutorForPool(sibling, other)).toBe(true);
+		// A genuine executor of another pool, a copy, a wrapper, or a non-object is not.
+		expect(isPgExecutorForPool(sibling, pool)).toBe(false);
+		expect(isPgExecutorForPool(executor, other)).toBe(false);
+		expect(isPgExecutorForPool({ ...executor }, pool)).toBe(false);
+		expect(
+			isPgExecutorForPool({ query: executor.query, transaction: executor.transaction }, pool),
+		).toBe(false);
+		expect(isPgExecutorForPool(executor, { ...pool })).toBe(false);
+		expect(isPgExecutorForPool(undefined, pool)).toBe(false);
+		expect(isPgExecutorForPool(executor, null)).toBe(false);
+		expect(isPgExecutorForPool("executor", "pool")).toBe(false);
+	});
+});

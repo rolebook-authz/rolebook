@@ -156,6 +156,17 @@ test("everything published ships every skill", async () => {
 	const { result, assertions } = await scenario("all", ALL);
 	expect(result.shipped).toEqual(manifest.skills.map((skill) => skill.name));
 	expect(result.shipped).toHaveLength(10);
+	const guidance = textOf(result);
+	for (const expected of [
+		"createBetterAuthCoreBinding",
+		"createDrizzleBetterAuthSharing",
+		"createPrismaBetterAuthSharing",
+		"receivingAudience",
+		"BETTER_AUTH_INCOMPATIBLE",
+		"scoped npm package",
+	])
+		expect(guidance).toContain(expected);
+	expect(guidance).not.toContain("not on npm yet");
 	expect(assertions).toContain('["resourceMovedInTransaction"]');
 	expect(assertions).toContain('PolicyAdministration["publish"]');
 	expect(assertions).toContain('CustomRoleAdministration["define"]');
@@ -188,6 +199,7 @@ test("core only ships the four core skills and no Sharing text", async () => {
 	]);
 	const body = textOf(result);
 	expect(body.includes("Rolebook Sharing")).toBe(false);
+	expect(body).not.toContain("createBetterAuthCoreBinding");
 	expect(body.includes("@rolebook/sharing")).toBe(false);
 	expect(body.includes("@rolebook/server")).toBe(false);
 	expect(body.includes("@rolebook/client")).toBe(false);
@@ -278,6 +290,9 @@ test("everything except sharing-sqlite omits SQLite files", async () => {
 
 test("everything except sharing-postgres keeps the SQLite teams stop and launch item 14", async () => {
 	const { result } = await scenario("no-postgres", without(ALL, "sharing-postgres"));
+	expect(textOf(result)).toContain("createBetterAuthCoreBinding");
+	expect(textOf(result)).not.toContain("createDrizzleBetterAuthSharing");
+	expect(textOf(result)).not.toContain("receivingAudience");
 	expect(result.files.some((file) => file.path.endsWith("/teams-better-auth.md"))).toBe(false);
 	expect(result.files.some((file) => file.path.endsWith("/teams-sql.md"))).toBe(false);
 	const sharing = joinSegments(

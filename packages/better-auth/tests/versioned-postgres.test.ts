@@ -6,10 +6,37 @@
  */
 import { describe, expect, test } from "bun:test";
 import { definePolicy } from "@rolebook/core";
-import { POLICY_DIGEST, type VersionedResourceSharing } from "@rolebook/sharing";
+import {
+	createHmacInvitationTokens,
+	POLICY_DIGEST,
+	type VersionedResourceSharing,
+} from "@rolebook/sharing";
+import {
+	applyPostgresMigrations,
+	createPgExecutor,
+	createPolicyStoreMigrations,
+} from "@rolebook/sharing-postgres";
+import pg from "pg";
 import { useReadyProbeHook } from "../src/factory.js";
-import { getRolebook, getRolebookMigrations, RolebookConfigurationError } from "../src/index.js";
-import { Agent, createOrganization, inviteAndAccept, setActive, signUp } from "./harness.js";
+import {
+	createBetterAuthSharing,
+	getRolebook,
+	getRolebookMigrations,
+	RolebookConfigurationError,
+} from "../src/index.js";
+import {
+	Agent,
+	createAuth,
+	createOrganization,
+	INVITATION_KEY,
+	inviteAndAccept,
+	LISTING_KEY,
+	policy,
+	postgresDescriptor,
+	resources,
+	setActive,
+	signUp,
+} from "./harness.js";
 import { POSTGRES_URL, type PgSetup, pgSetup } from "./pg.js";
 
 const TIMEOUT = 60_000;
@@ -511,3 +538,124 @@ describe.skipIf(POSTGRES_URL === undefined)("PostgreSQL 18: versioned kit bootst
 		TIMEOUT,
 	);
 });
+
+describe.skipIf(POSTGRES_URL === undefined)(
+	"PostgreSQL: a policy store schema other than the search_path",
+	() => {
+		test(
+			"migration, readiness and rollback use storage.policyStore.schema, and put no policy-store relation or function on the search_path",
+			async () => {
+				const id = crypto.randomUUID().replaceAll("-", "").slice(0, 12);
+				const configured = `rbps_${id}`;
+				const elsewhere = `rbpe_${id}`;
+				const prefix = `rbpp_${id}`;
+				const pol = `${prefix}_pol`;
+				const admin = new pg.Pool({ connectionString: POSTGRES_URL, max: 2 });
+				// Every Rolebook and Better Auth connection resolves unqualified names in `elsewhere`.
+				const pool = new pg.Pool({
+					connectionString: POSTGRES_URL,
+					max: 8,
+					options: `-c search_path=${elsewhere}`,
+				});
+				/** The policy family's relations and functions in `schema`. */
+				const family = async (schema: string) =>
+					(
+						await admin.query(
+							`SELECT c.relname::text AS name FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = $1 AND starts_with(c.relname::text, $2)
+UNION ALL SELECT p.proname::text FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+WHERE n.nspname = $1 AND starts_with(p.proname::text, $2) ORDER BY 1`,
+							[schema, `${pol}_`],
+						)
+					).rows.map((row) => row.name as string);
+				try {
+					await admin.query(`CREATE SCHEMA "${configured}"; CREATE SCHEMA "${elsewhere}"`);
+					const kit = await createBetterAuthSharing({
+						storage: {
+							dialect: "postgres",
+							pool,
+							executor: createPgExecutor(pool),
+							policyStore: { tablePrefix: pol, schema: configured },
+						},
+						definition: { policy, resources },
+						descriptors: { project: postgresDescriptor(configured, prefix) },
+						invitationTokens: createHmacInvitationTokens(INVITATION_KEY),
+						listingCursorKey: LISTING_KEY,
+					});
+					const auth = createAuth(kit, pool);
+					await (await auth.$context).runMigrations();
+					await admin.query(
+						`CREATE TABLE "${configured}".project (workspace_id text NOT NULL, id text NOT NULL, version text NOT NULL, PRIMARY KEY (workspace_id, id))`,
+					);
+					expect(kit.migrations.compile()).toContain(`"${configured}"."${pol}_policy_version"`);
+
+					// Migration: the policy family is created in the configured schema only, and the
+					// store built on it initializes there.
+					await getRolebookMigrations(auth).apply();
+					const created = await family(configured);
+					for (const table of [
+						"policy_version",
+						"policy_active",
+						"policy_activation",
+						"tenant_role",
+						"tenant_role_revision",
+						"policy_audit",
+						"policy_header",
+						"policy_catalog",
+						"policy_header_guard",
+						"policy_catalog_guard",
+					])
+						expect(created).toContain(`${pol}_${table}`);
+					expect(await family(elsewhere)).toEqual([]);
+					expect(await kit.ready()).toBe(true);
+
+					// A same-named policy family on the search_path, which no step may touch.
+					const decoy = createPgExecutor(admin);
+					await applyPostgresMigrations(
+						decoy,
+						createPolicyStoreMigrations({ tablePrefix: pol, schema: elsewhere }),
+					);
+					const decoyFamily = await family(elsewhere);
+					expect(decoyFamily).toContain(`${pol}_policy_audit`);
+					// Readiness probes the whole family in the configured schema: any one table missing
+					// there is not ready, even with a same-named table on the search_path.
+					for (const table of ["policy_audit", "policy_header", "policy_catalog"]) {
+						await admin.query(
+							`ALTER TABLE "${configured}"."${pol}_${table}" RENAME TO "${pol}_${table}_moved"`,
+						);
+						expect({ table, ready: await kit.ready() }).toEqual({ table, ready: false });
+						await admin.query(
+							`ALTER TABLE "${configured}"."${pol}_${table}_moved" RENAME TO "${pol}_${table}"`,
+						);
+						expect(await kit.ready()).toBe(true);
+					}
+
+					// The default rollback keeps the policy family, which holds the audit history, in
+					// both schemas.
+					const kept = kit.migrations.rollback();
+					expect(kept.some((step) => step.name.startsWith("policy-store:"))).toBe(false);
+					for (const step of kept) await pool.query(step.sql);
+					expect(await family(configured)).toEqual(created);
+					expect(await family(elsewhere)).toEqual(decoyFamily);
+					// Rollback with dropAudit, run on the search_path connection, drops the configured
+					// family and leaves the same-named family on the search_path alone.
+					for (const step of kit.migrations.rollback({ dropAudit: true }))
+						await pool.query(step.sql);
+					expect(await family(configured)).toEqual([]);
+					expect(await family(elsewhere)).toEqual(decoyFamily);
+					expect(await kit.ready()).toBe(false);
+				} finally {
+					await pool.end();
+					try {
+						await admin.query(
+							`DROP SCHEMA IF EXISTS "${configured}" CASCADE; DROP SCHEMA IF EXISTS "${elsewhere}" CASCADE`,
+						);
+					} finally {
+						await admin.end();
+					}
+				}
+			},
+			TIMEOUT,
+		);
+	},
+);

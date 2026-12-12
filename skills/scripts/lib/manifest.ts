@@ -37,6 +37,7 @@ export const PACKAGE_DIRS: Readonly<Record<string, string>> = {
 	"@rolebook/sharing": "../packages/sharing",
 	"@rolebook/sharing-postgres": "../packages/sharing-postgres",
 	"@rolebook/sharing-sqlite": "../packages/sharing-sqlite",
+	"@rolebook/better-auth": "../packages/better-auth",
 	"@rolebook/sharing-better-auth": "../packages/sharing-better-auth",
 	"@rolebook/sharing-clerk": "../packages/sharing-clerk",
 	"@rolebook/sharing-workos": "../packages/sharing-workos",

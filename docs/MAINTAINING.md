@@ -91,6 +91,15 @@ bun run verify:runtimes -- --node-bin "$(bun .github/scripts/runtime-check-cli.t
   URL, `verify:workspaces` fails anyway: the skipped suites leave
   `@rolebook/sharing-postgres` below its coverage gate. The ROLEBOOK-66 conformance workloads in
   that package refuse any server other than PostgreSQL 18.
+- The Better Auth Drizzle and Prisma suites (`packages/better-auth/tests/drizzle-postgres.test.ts`
+  and `prisma-postgres.test.ts`) also need a scratch database and a scratch role, which
+  `rolebook_contract` (NOCREATEDB NOCREATEROLE) may not create. Their fixture setup alone connects
+  with `ROLEBOOK_POSTGRES_SETUP_URL`, as the `rolebook_fixture_setup` role (CREATEDB CREATEROLE,
+  not a superuser) that `.github/scripts/provision-postgres.sh` provisions and `ci.yml` and
+  `better-auth-compat.yml` pass; every assertion still runs as `rolebook_contract`, and no other
+  suite reads the variable. Without it, setup uses the test URL, which works only when that role is a superuser. With
+  `ROLEBOOK_REQUIRE_POSTGRES=1` each suite fails at load when setup lacks CREATEDB or CREATEROLE or
+  the server lacks citext.
 - `verify:packages` refuses an npm other than the pinned 10.9.9 in
   `.github/ci/package-consumers.json`. CI installs that npm first.
 - The full run also runs `verify:runtimes` on the current Node patch
@@ -145,6 +154,148 @@ The root task inside the runner is `verify:core`, never `verify`, so the runner 
   `--selection-file`, installs the packed tarballs and runs the runtime fixtures. See
   [RUNTIME_SUPPORT.md](./RUNTIME_SUPPORT.md).
 - `bun run lint:workflows` runs the pinned, hash-checked actionlint over `.github/workflows`.
+
+### Better Auth compatibility matrix
+
+The matrix is governed by `@rolebook/better-auth`'s peer range, `better-auth >=1.7.14 <1.8`: it
+defines `floor` and what "inside the peer range" means. `@rolebook/sharing-better-auth` declares the
+wider `>=1.7.7 <2` and is checked in every lane too, but its range does not set the lanes.
+Development uses the version in `bun.lock`. `bun run compat:better-auth -- run <spec>` runs the
+checks of `packages/better-auth` and `packages/sharing-better-auth` against one other Better Auth
+release. `<spec>` is an exact version, a dist-tag (`latest`, `beta`, `canary`), `floor` (the lower
+bound of the peer range) or `pinned` (the `bun.lock` version); ranges are refused, and a dist-tag
+must resolve to an exact version. It needs PostgreSQL:
+
+```bash
+bun ci
+bun run build && bun run build:packages
+export ROLEBOOK_POSTGRES_TEST_URL=postgresql://rolebook_contract:rolebook-contract@127.0.0.1:<port>/rolebook
+export ROLEBOOK_POSTGRES_SETUP_URL=postgresql://rolebook_fixture_setup:rolebook-fixture-setup@127.0.0.1:<port>/rolebook
+bun run compat:better-auth -- run floor
+bun run compat:better-auth -- run latest
+```
+
+What one run does:
+
+1. Refuses to start when the links are not in their installed state, when a workspace lacks one of
+   the required scripts (`typecheck`, `typecheck:tests`, `test`), or when a required script runs the
+   wrong kind of check: `test` may expand only to `bun test` cells and must run at least one,
+   `typecheck` and `typecheck:tests` only to `tsc` cells. Only `bun test …`, `tsc …` and
+   `bun run <script>` joined by `&&` are understood. A `tsc` flag that skips or replaces checking
+   (`--noCheck`, `--listFilesOnly`, `--showConfig`, `--build`, `--watch` and the like) is refused,
+   and every `tsc` gets `--noCheck false`, which overrides a `noCheck` inherited from a tsconfig. A
+   `bun test` flag that narrows the tests or runs a subset of the files (`-t`,
+   `--test-name-pattern`, `--only`, `--shard`, `--changed`, `--path-ignore-patterns`) is refused.
+2. Resolves the work directory base, the system temporary directory or `--work-dir <dir>`, to its
+   real absolute path and refuses it inside the checkout or under any directory whose
+   `package.json` declares `workspaces`, so the install can never join a workspace.
+3. Takes the marker `node_modules/.rolebook-better-auth-compat.json` as an exclusive lock: it is
+   created atomically, recording this process's PID and the original links, and a run refuses to
+   start while one exists. Nothing is downloaded before that.
+4. Resolves `<spec>` against one registry (`--registry <url>`, else `https://registry.npmjs.org`),
+   which the tarball download and `bun install` use too, and prints the exact version, whether it is
+   inside the peer range, and whether it is below the floor.
+5. Installs exactly that version with `bun install --ignore-scripts` into a fresh private directory
+   under the base (`--keep` keeps it) and refuses an install whose `better-auth` version or recorded
+   integrity differs from what the registry published. It then downloads the published tarball,
+   checks its SHA-512 against the published integrity, and compares the installed `better-auth`
+   directory with the tarball's files byte for byte: no missing, extra or changed file, and no entry
+   that is not a regular file or directory (a symlink is refused, not followed). The comparison is
+   against the installed bytes, so it holds even when Bun filled the directory from a warm cache.
+   Bun does not install Better Auth's optional peers for it, and Better Auth's modules resolve
+   their imports from the install, so `drizzle-orm`, which Better Auth's Drizzle adapter imports when it loads, is
+   then linked into the install's `node_modules` from the workspace. The linked copy is the one the
+   workspaces resolve, from the workspace's own `node_modules`, so the suites load one `drizzle-orm`
+   at the locked version. The run refuses to start when the workspaces resolve no copy or more than
+   one. Before linking it walks every directory of the install, reads each package
+   installed in a `node_modules` there, and refuses an install that already holds a `drizzle-orm`, under its own name or an alias (recognised by the manifest's name); one where
+   an installed package declares a `drizzle-orm` peer range that excludes the workspace's version
+   by npm's range rules; and one where an entry is a link out of the install, as Bun's isolated
+   linker makes with a global virtual store outside it (`BUN_INSTALL_GLOBAL_STORE=1`), whose
+   modules would not find the linked copy; and one with a package or folder it could not read. That lane fails instead of reporting a `drizzle-orm`
+   pairing Better Auth does not support. The check covers `drizzle-orm` only: another optional
+   peer a future release loads is not linked and not checked.
+6. Points `packages/better-auth/node_modules/better-auth` and
+   `packages/sharing-better-auth/node_modules/better-auth` at the install and runs each package's
+   cells with `ROLEBOOK_REQUIRE_POSTGRES=1` and plain output (`NO_COLOR=1`, `FORCE_COLOR=0`; colour
+   codes are stripped before the totals are read anyway). No manifest and no `bun.lock` is edited;
+   their hashes are compared before and after.
+7. Checks what each cell checked. Each `bun test` process gets the preload
+   `.github/scripts/better-auth-compat-probe.ts`, which writes one report into a directory private
+   to that invocation with its PID and every `better-auth` package root in its module cache (found
+   by its `package.json` name, wherever it lives); each `tsc` gets `--listFiles`. A cell fails, even
+   when it exits 0, if it executed no test, printed no pass/fail summary, left no report or a report
+   from another PID, loaded a root other than the install or a version other than the requested one,
+   or (`tsc`) read no Better Auth declarations. Every `packages/better-auth` test cell must load
+   Better Auth at runtime. `packages/sharing-better-auth` imports Better Auth types only, so its
+   runtime suite loads none and its check is the type check.
+
+Every end of a run after the marker is taken (success, failure, an error, or SIGINT, SIGTERM or
+SIGHUP) goes through the same cleanup. On the first signal the registry requests are cancelled and
+the running child gets SIGTERM, then SIGKILL if it has not exited after 10 seconds; the run waits
+for it to exit and starts no further step. Later signals are ignored so they cannot cut the cleanup
+short. The cleanup restores the links, verifies that each one points at exactly its saved target
+and resolves inside the workspace's own `node_modules` at the locked version, compares the manifest
+and lockfile hashes, then removes the marker (only when all of that verified, and only if it still
+records this run's PID), and removes the run directory. Each stage runs even when an earlier one
+throws, and every problem is reported. The process then exits 129 (SIGHUP), 130 (SIGINT) or 143
+(SIGTERM).
+
+The exit status is 0 only when every cell passed and was verified and the workspace was restored.
+The run ends with a Markdown table (also appended to `--summary-file` or `$GITHUB_STEP_SUMMARY`)
+with each cell's exit code, pass and fail counts, failed test names and the Better Auth version it
+loaded. A run that stops with an error, invalid arguments included, writes the error there too,
+with "Workspace restored: yes", "Workspace restored: NO" and the problems, or "Workspace: links not
+moved by this run" when it stopped before moving them.
+
+SIGKILL cannot be handled. A run killed that way leaves the marker and possibly moved links. The
+next run refuses to start because the marker exists, and a link that resolves outside the
+workspace's `node_modules` or to another version is refused too, even when the temporary copy has
+the locked version. `bun run compat:better-auth -- recover` then:
+
+- refuses while the process the marker records is still running;
+- removes the marker without touching any link when the links already verify;
+- otherwise validates the whole record before writing anything: it must name exactly the
+  checkout's link paths (derived from the checkout, never taken from the marker), each with a
+  target that resolves inside the workspace's `node_modules` at the locked version. It then
+  restores and verifies the links and removes the marker. If the record does not validate, it
+  changes nothing and keeps the marker; run `bun ci` to repair the links, then `recover` again,
+  which finds them verified and removes the marker.
+
+`.github/workflows/better-auth-compat.yml` runs only on manual dispatch (Actions, **Better Auth
+compatibility**, **Run workflow**): never on a schedule and never on pull requests, so it is not part
+of the required gate. The lanes install unlocked registry code. Before dispatching, verify that a
+self-hosted Linux runner registered for Rolebook has a dedicated project label, supports Docker
+services and is replaced after each job. Set the repository variable
+`BETTER_AUTH_COMPAT_RUNNER_LABEL` to that label. Both jobs require `self-hosted`, `linux` and
+the configured label. When the variable is empty, the run is named **Skipped** and no job starts.
+There is no hosted fallback. Without a disposable runner, run
+`bun run compat:better-auth -- run <spec>` locally.
+
+Its **Resolve
+Better Auth versions** job turns each lane into an exact version and lists them in the run summary;
+each lane then runs as its own job, named after the lane and the resolved version, with its own
+PostgreSQL 18 service:
+
+| Lane | Version | Fails the workflow |
+| --- | --- | --- |
+| `floor` | lower bound of the peer range | yes |
+| `pinned` | the `bun.lock` version | yes |
+| `latest` | npm `latest` tag | yes |
+| `next` | the `BETTER_AUTH_COMPAT_NEXT` repository variable (a dist-tag or exact version), `beta` when unset; must resolve to a prerelease | yes |
+| `canary` | npm `canary` tag | no: advisory |
+
+Lanes run with `fail-fast: false`. Each lane resolves on its own: a lane that cannot be resolved (a
+missing dist-tag, an unpublished version, a registry error) becomes its own failing job, labelled
+"unresolved", with the reason in its summary and an error annotation (the spec shown on one
+bounded, escaped line), and no PostgreSQL service is started for it; the other lanes still run; an unresolved `canary`
+stays advisory. A `next` label ending in "stale prerelease, older than latest" means the tag points
+below `latest` (the note is left out when `latest` is not a valid version); set `BETTER_AUTH_COMPAT_NEXT` to a current prerelease. A label ending in "outside
+peer range" is information for a future widening, not a supported version. When the `canary` tag
+points below the floor its label says "below floor …, expected incompatible"; the lane runs with
+`continue-on-error`, so it reports its result without failing the run, and a red `canary` job with a
+green run is that advisory result. A passing lane does not change the peer range; widening it is a
+separate, reviewed change.
 
 ### Releases
 

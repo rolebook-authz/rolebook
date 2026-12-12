@@ -2,7 +2,9 @@
 
 For versioned GitHub releases and private installation, see [SDK distribution](../RELEASING.md).
 
-A synchronous, typed client for the eight operations of the Rolebook Sharing HTTP API. Runtime uses
+A synchronous, typed client for the Rolebook Sharing HTTP API: nine of its ten direct operations
+(every one but `sharing.describeInheritedAccess`, whose inherited rows `describe_access_details`
+returns) and its seven `sharing.delegated.*` operations. Runtime uses
 only Python's standard library. Python 3.9 or later is required. Tested in CI on Python 3.13.9;
 the declared floor 3.9 is not exercised in CI (lint and type checks target 3.9 syntax). This
 checkout is not a claim that the package has been published to PyPI.

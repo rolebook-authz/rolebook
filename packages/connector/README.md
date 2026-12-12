@@ -70,6 +70,11 @@ atomic `customRoles.set` call. The guide lists what remains outside the connecto
 
 Every other command answers `UNSUPPORTED_COMMAND`.
 
+`access.previewChange` answers with the application's own Sharing `previewCommand()`, so its answers
+follow the installed `@rolebook/sharing` version, which may be 1.x or 2.x. For example, Sharing 1.0
+did not preview a missing or already-revoked invitation as `INVITATION_UNAVAILABLE`; 1.1.0 and later
+do, as `@rolebook/sharing-testkit`'s `sharingPreviewContract()` requires.
+
 ## Decision events
 
 Set `enableDecisionEvents: true` to advertise `decision.events`. Once a primary

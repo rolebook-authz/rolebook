@@ -245,7 +245,8 @@ Opt-in [delegated workload and AI agent authority](/docs/sharing/delegated-autho
 available in v1 through `@rolebook/sharing`, `@rolebook/sharing-postgres`, and
 `@rolebook/sharing-sqlite` over stored, tenant-scoped grants (max chain depth 2, deny-only delegate
 composition where only the represented subject supplies a positive allow, trusted
-`receivingAudience` from service configuration, transaction-bound anchor/incarnation verification,
+`receivingAudience` from service configuration that also bounds which grants a service may issue,
+narrow or revoke, transaction-bound anchor/incarnation verification,
 live party eligibility fencing before chain locking, and static fail-closed fact-class gating
 before Core evaluation). The in-process SQL adapters support protected updates and managed updates, batches, deletes and moves.
 

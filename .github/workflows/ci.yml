@@ -1,6 +1,8 @@
 # Hand-maintained: no generator in this repository writes this file. Edit it directly and keep
 # step conditions in their simplest form.
 # Automatic affected checks run on pull requests; full CI is manual.
+# Leave ROLEBOOK_SQLITE_TEST_PARALLEL unset. Bun 1.4.3 can crash a parallel coverage
+# worker in the native SQLite suites. Keep the workspace shards parallel.
 # Jobs run on GitHub-hosted ubuntu-24.04 by default (or the optional CI_RUNNER repository variable).
 name: CI
 'on':
@@ -82,7 +84,6 @@ jobs:
         - 5432
     env:
       ROLEBOOK_REQUIRE_POSTGRES: '1'
-      ROLEBOOK_SQLITE_TEST_PARALLEL: '3'
       CI_PATHS: ${{ needs.affected.outputs.paths }}
       CI_SELECTED: ${{ needs.affected.outputs.selected }}
     steps:
@@ -116,6 +117,7 @@ jobs:
         {
           echo "ROLEBOOK_POSTGRES_TEST_URL=postgresql://rolebook_contract:rolebook-contract@127.0.0.1:${POSTGRES_PORT}/rolebook"
           echo "ROLEBOOK_POSTGRES_LEGACY_ROLE_URL=postgresql://rolebook_legacy_writer:rolebook-legacy-contract@127.0.0.1:${POSTGRES_PORT}/rolebook"
+          echo "ROLEBOOK_POSTGRES_SETUP_URL=postgresql://rolebook_fixture_setup:rolebook-fixture-setup@127.0.0.1:${POSTGRES_PORT}/rolebook"
           if [ -n "$POSTGRES_PORT_2" ]; then
             echo "ROLEBOOK_POSTGRES_TEST_URLS=postgresql://rolebook_contract:rolebook-contract@127.0.0.1:${POSTGRES_PORT}/rolebook,postgresql://rolebook_contract:rolebook-contract@127.0.0.1:${POSTGRES_PORT_2}/rolebook"
             echo "ROLEBOOK_POSTGRES_LEGACY_ROLE_URLS=postgresql://rolebook_legacy_writer:rolebook-legacy-contract@127.0.0.1:${POSTGRES_PORT}/rolebook,postgresql://rolebook_legacy_writer:rolebook-legacy-contract@127.0.0.1:${POSTGRES_PORT_2}/rolebook"
@@ -280,6 +282,7 @@ jobs:
         {
           echo "ROLEBOOK_POSTGRES_TEST_URL=postgresql://rolebook_contract:rolebook-contract@127.0.0.1:${POSTGRES_PORT}/rolebook"
           echo "ROLEBOOK_POSTGRES_LEGACY_ROLE_URL=postgresql://rolebook_legacy_writer:rolebook-legacy-contract@127.0.0.1:${POSTGRES_PORT}/rolebook"
+          echo "ROLEBOOK_POSTGRES_SETUP_URL=postgresql://rolebook_fixture_setup:rolebook-fixture-setup@127.0.0.1:${POSTGRES_PORT}/rolebook"
           if [ -n "$POSTGRES_PORT_2" ]; then
             echo "ROLEBOOK_POSTGRES_TEST_URLS=postgresql://rolebook_contract:rolebook-contract@127.0.0.1:${POSTGRES_PORT}/rolebook,postgresql://rolebook_contract:rolebook-contract@127.0.0.1:${POSTGRES_PORT_2}/rolebook"
             echo "ROLEBOOK_POSTGRES_LEGACY_ROLE_URLS=postgresql://rolebook_legacy_writer:rolebook-legacy-contract@127.0.0.1:${POSTGRES_PORT}/rolebook,postgresql://rolebook_legacy_writer:rolebook-legacy-contract@127.0.0.1:${POSTGRES_PORT_2}/rolebook"
@@ -316,7 +319,6 @@ jobs:
       # Fail-closed guard: any test here that unexpectedly requires PostgreSQL fails loudly instead
       # of skipping silently.
       ROLEBOOK_REQUIRE_POSTGRES: '1'
-      ROLEBOOK_SQLITE_TEST_PARALLEL: '3'
     steps:
     - name: Check out source
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -105,6 +105,29 @@ test("PostgreSQL keys match by name, nullability and declared type", () => {
 	expect(postgresKeyMatches(columns, "missing", "text")).toBe(false);
 });
 
+test("PostgreSQL migrate plan creates the policy store in expectedSchema, whatever the search_path", async () => {
+	const cwd = mkdtempSync(join(tmpdir(), "rb-storage-"));
+	try {
+		write(cwd, {
+			dialect: "postgres",
+			expectedSchema: "rb_app",
+			resources: [{ ...resource, table: ["rb_app", "project"] }],
+			policyStoreTablePrefix: "policy",
+		});
+		const plan = await run(["migrate", "plan"], options(cwd));
+		expect(plan.stderr).toBe("");
+		expect(plan.code).toBe(0);
+		const policy = pg.createPolicyStoreMigrations({ tablePrefix: "policy", schema: "rb_app" });
+		for (const step of policy)
+			expect(plan.stdout).toContain(`-- ${step.name}\n${step.sql.trim().replace(/;?$/, ";")}`);
+		expect(plan.stdout).toContain('"rb_app"."policy_policy_version"');
+		expect(plan.stdout).toContain('"rb_app"."policy_policy_catalog"');
+		expect(plan.stdout).not.toMatch(/CREATE TABLE IF NOT EXISTS "?policy_policy_version/);
+	} finally {
+		rmSync(cwd, { recursive: true });
+	}
+});
+
 const url = process.env.ROLEBOOK_POSTGRES_TEST_URL;
 async function postgresFixture() {
 	const schema = `rb_doctor_${randomUUID().replaceAll("-", "")}`;

@@ -752,6 +752,10 @@ VALUES (?, ?, ?, 1, 1, ?, '[]', '{}', NULL)`,
 		present,
 		empty,
 		mismatched,
+		async waitForFreeConnection() {
+			// Ordinary queries queue for a connection and release it before returning.
+			await executor.query("SELECT 1");
+		},
 		/** The definition's document adapter, for its direct entry points. */
 		documentAdapter: documentAdapter as unknown as {
 			readMutationIdempotency(input: unknown): Promise<unknown>;
@@ -1021,6 +1025,10 @@ describe("the flat route refuses opted-in types alike (SQLite)", () => {
 				const f = await flatRouteFixture(state);
 				const { operator, alice } = sharingInheritanceContractSubjects;
 				const outcome = async (run: () => Promise<unknown>) => {
+					// A refused page can still be rolling back when its caller gets the error.
+					// The next lease fails fast on a full pool. Compare refusals with capacity
+					// available on both sides, keeping setup failures outside the comparison.
+					await f.waitForFreeConnection();
 					try {
 						return { answered: await run() };
 					} catch (error) {

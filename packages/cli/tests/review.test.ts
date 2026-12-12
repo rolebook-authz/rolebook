@@ -407,7 +407,7 @@ describe("round 1 addendum", () => {
 		).rejects.toMatchObject({
 			code: "MISSING_PEER",
 			message: expect.stringContaining(
-				'Rolebook is not on npm yet. Do not install the npm package named "rolebook": it is unrelated.',
+				'Rolebook packages are on npm under the @rolebook scope: install @rolebook/core (and @rolebook/sharing for Sharing). Do not install the npm package named "rolebook": it is unrelated.',
 			),
 		});
 		// A broken install is not reported as a missing one.

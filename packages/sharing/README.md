@@ -195,11 +195,14 @@ still applies. A successful leave records `member.left` and preserves other sour
 
 The delegation ceiling below limits what a manager may hand out to members; it is separate from
 opt-in **delegated workload and AI agent authority** (`createDelegationGrantModel`,
-`createDelegationGrantService`, `createDelegationFactRegistry`, `checkDelegated`), which ships
-delegated `check` authorization in v1 using stored, tenant-scoped grants with deny-only delegate
-composition, trusted `receivingAudience` and anchor/incarnation verification, live eligibility
-fencing, and static fail-closed fact-class gating (composed delegated write profiles are deferred
-and refused on the public v1 service). See the
+`createDelegationGrantService`, `createDelegationFactRegistry`, `checkDelegated`). It uses stored,
+tenant-scoped grants with deny-only delegate composition, trusted `receivingAudience` and
+anchor/incarnation verification, live eligibility fencing, and static fail-closed fact-class gating.
+A grant model can delegate `check` and the five write profiles (`protected.update`,
+`managed.update`, `managed.updates`, `managed.delete`, `managed.move`). Delegated writes run only
+in process, inside the PostgreSQL or SQLite protected-write adapter's transaction. Over HTTP,
+`@rolebook/server` can check delegated authority, manage grants and recover a sealed attempt; no HTTP
+operation executes a protected or managed write. See the
 [delegated authority guide](https://rolebook.dev/docs/sharing/delegated-authority).
 
 Sharing grants are made by actors less trusted than the resource's owner: anyone the policy

@@ -21,7 +21,9 @@
 		"packages/offline/tests/fixtures/offline-v1/**",
 		"scripts/docs/.snippets",
 		"skills/.snippets",
-		"skills/.release"
+		"skills/.release",
+		"packages/better-auth/tests/orm/prisma/generated",
+		"packages/better-auth/tests/orm/prisma/variants"
 	],
 	"sortImports": {
 		"newlinesBetween": false,

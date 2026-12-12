@@ -131,6 +131,7 @@ export {
 export { createHierarchyControlMigrations } from "./hierarchy-store.js";
 export {
 	createPolicyCatalogRegistrationMigrations,
+	policyStoreFamilyTables,
 	type QualifiedPolicyStoreConfig,
 } from "./policy-catalog.js";
 export { createProtectedWriteMigrations } from "./protected-write-migrations.js";

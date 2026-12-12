@@ -82,7 +82,8 @@ are the exception below: they are always schema-qualified by the descriptor's co
 (`hierarchyControl: { schema, prefix? }`, or the schema of a qualified `table`) and are never
 resolved through `search_path`; an unqualified `table` without `hierarchyControl` is refused. Every
 other table the package owns is created and queried without a schema: the sharing tables (`<prefix>_rolebook_*` and `rolebook_sharing_descriptor_binding`), the
-policy-store tables, and the protected-write journal (`<journalPrefix>_receipt_v1`, `_outbox_v1`,
+policy-store tables (unless `createPolicyStoreMigrations({ schema })` and
+`createPolicyStoreRollbackMigrations({ schema })` qualify them), and the protected-write journal (`<journalPrefix>_receipt_v1`, `_outbox_v1`,
 `_dead_v1`, `_actions_v1`). PostgreSQL resolves those names through each session's `search_path`
 (after any temporary table of the same name). The migration role and every application role
 must therefore resolve them to the same schema. If they do not, migrations create the tables in
@@ -958,8 +959,9 @@ owned `rb_rf_*` schema, and drops only that schema. It does not connect as the b
 
 `createPolicyStoreMigrations()` and `createPolicyStoreRollbackMigrations()` add the policy-version,
 activation, active-pointer, tenant-role, tenant-role revision, and policy-audit tables.
-`policyStoreTables(tablePrefix)` names them. The default prefix is `rolebook`, which is independent
-of a resource's `sharingTablePrefix`. Apply them with `applyPostgresMigrations()` on every deploy,
+`policyStoreTables(tablePrefix)` names them; `policyStoreFamilyTables(tablePrefix)` lists those six
+plus the policy header and catalog, all eight tables the store needs. The default prefix is
+`rolebook`, which is independent of a resource's `sharingTablePrefix`. Apply them with `applyPostgresMigrations()` on every deploy,
 as with the sharing migrations. The sharing idempotency table gains a nullable `policy_version` column in the same
 upgrade pass, so a committed command can be replayed with the version it evaluated.
 
