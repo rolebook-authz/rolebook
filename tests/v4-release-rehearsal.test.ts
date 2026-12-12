@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { sha256Hex, sriSha512 } from "../.github/scripts/npm-publish";
+import { NPM_REGISTRY_URL, sha256Hex, sriSha512 } from "../.github/scripts/npm-publish";
 import { audit, baseline, checkOutput } from "../scripts/release/audit";
 import { remote, system } from "../scripts/release/io";
 import {
@@ -127,10 +127,10 @@ class Rehearsal {
 		});
 	}
 	response(url: string) {
-		const path = new URL(url).pathname;
+		const { origin, pathname: path } = new URL(url);
 		const json = (value: unknown) => Response.json(value);
 		if (this.fault === "offline") return new Response("", { status: 503 });
-		if (url.includes("registry.npmjs.org")) {
+		if (origin === NPM_REGISTRY_URL) {
 			if (path === "/proof") {
 				const proof = {
 					subject: [
@@ -188,12 +188,16 @@ class Rehearsal {
 				},
 			});
 		}
-		if (path.endsWith(inventoryPath))
-			return json({ packages: [{ name: pkg, latestPublished: version }] });
-		if (path.endsWith("skills/manifest.json")) return json(manifest);
-		if (path.endsWith("plugin.json"))
-			return json({ version: this.fault === "plugin" ? "old" : version });
-		if (path.endsWith("REQUIREMENTS.json")) return json({ bundle: version });
+		if (origin === "https://raw.githubusercontent.com") {
+			if (path.endsWith(inventoryPath))
+				return json({ packages: [{ name: pkg, latestPublished: version }] });
+			if (path.endsWith("skills/manifest.json")) return json(manifest);
+			if (path.endsWith("plugin.json"))
+				return json({ version: this.fault === "plugin" ? "old" : version });
+			if (path.endsWith("REQUIREMENTS.json")) return json({ bundle: version });
+			throw new Error("Unexpected rehearsal file");
+		}
+		if (origin !== "https://rolebook.dev") throw new Error("Unexpected rehearsal origin");
 		if (path in siteText)
 			return new Response(
 				this.fault === "markdown" && path.endsWith(".md") ? "stale" : siteText[path],
@@ -419,6 +423,21 @@ afterEach(() => {
 	Object.assign(system, originalSystem);
 	Object.assign(planner, originalPlanner);
 	rmSync(host.home, { recursive: true, force: true });
+});
+
+test("the rehearsal serves npm metadata only from the HTTPS registry origin", async () => {
+	const path = `/${encodeURIComponent(pkg)}/latest`;
+	expect(await host.response(`https://registry.npmjs.org${path}`).json()).toMatchObject({
+		name: pkg,
+	});
+	for (const origin of [
+		"https://registry.npmjs.org.example.test",
+		"https://example.test/registry.npmjs.org",
+		"http://registry.npmjs.org",
+		"https://registry.npmjs.org:9443",
+	]) {
+		expect(() => host.response(origin + path)).toThrow("Unexpected rehearsal origin");
+	}
 });
 
 test("rehearse a full release from the protected workflow through the production audit", async () => {
