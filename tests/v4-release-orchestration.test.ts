@@ -17,7 +17,7 @@ import {
 	validatePaths,
 } from "../scripts/release/policy";
 import { main } from "../scripts/release/promote";
-import { digest, provenance } from "../scripts/release/registry";
+import { digest, provenance, recoverRun, archiveMembers } from "../scripts/release/registry";
 import { ready, reviewed } from "../scripts/release/repositories";
 
 const sha = "a".repeat(40);
@@ -219,7 +219,7 @@ case "$1" in
  rev-parse) if [ "$2" = HEAD ]; then echo ${tip}; else echo tree; fi ;;
  remote) echo https://github.com/${core}.git ;;
  show) echo ${sha} ;;
- ls-remote|cat-file|diff|fetch|commit|push) ;;
+ ls-remote|cat-file|diff|fetch|commit|push|merge-base) ;;
  *) exit 20 ;;
 esac`,
 		);
@@ -240,7 +240,7 @@ case "$1 $2" in
  "pr checks") echo '[{"name":"CI Gate","bucket":"pass"},{"name":"Affected checks","bucket":"pass"}]' ;;
  "pr merge") echo merged > "$DONE" ;;
  "api graphql") echo '${JSON.stringify({ data: { repository: { pullRequest: discussion } } })}' ;;
- "api repos/${core}/commits/main") if [ -f "$DONE" ]; then echo '{"sha":"${merged}"}'; else echo '{"sha":"${sha}"}'; fi ;;
+ "api repos/${core}/commits/main") if [ -f "$DONE" ]; then echo '{"sha":"${"d".repeat(40)}"}'; else echo '{"sha":"${sha}"}'; fi ;;
  *) exit 21 ;;
 esac`,
 		);
@@ -268,8 +268,82 @@ esac`,
 		for (const mutation of ["git push", "gh pr create", "gh pr merge"])
 			expect(calls.split(mutation)).toHaveLength(2);
 		expect(calls).toContain(`--match-head-commit ${tip}`);
+		expect(calls).toContain(`git merge-base --is-ancestor ${merged}`);
 		expect(calls.indexOf("checker surface")).toBeLessThan(calls.indexOf("git push"));
 		expect(calls).not.toMatch(/--admin|--auto|--force|--no-verify|pending_deployments/);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("recover exactly one live dispatch and never guess from an unrelated or ambiguous run", () => {
+	const candidate = { ...run, id: 10, conclusion: null };
+	const dry = { ...candidate, display_title: run.display_title.replace("false", "true") };
+	expect(recoverRun([dry, candidate], sha)).toBe("10");
+	expect(() => recoverRun([dry, { ...candidate, head_sha: "b".repeat(40) }], sha)).toThrow(
+		/No matching/,
+	);
+	expect(() => recoverRun([candidate, { ...candidate, id: 11 }], sha)).toThrow(/Ambiguous/);
+	checkRun(candidate, sha, true);
+	expect(() => checkRun(candidate, sha)).toThrow();
+});
+
+test("reject ambiguous release archives and never prompt for approval after a digest failure", () => {
+	const entries = ["release-plan.json", "release.patch", "tarballs/example.tgz"];
+	archiveMembers(entries);
+	for (const unexpected of ["release.patch", "../escape", "tarballs/../other.tgz"])
+		expect(() => archiveMembers([...entries, unexpected])).toThrow();
+	const dir = mkdtempSync(join(tmpdir(), "release-approval-"));
+	try {
+		writeFileSync(
+			join(dir, "gh"),
+			`#!/bin/sh\necho '${JSON.stringify({ ...run, conclusion: null })}'\n`,
+			{ mode: 0o700 },
+		);
+		writeFileSync(join(dir, "release.zip"), "different bytes");
+		writeFileSync(join(dir, "digest"), "sha256:incorrect");
+		const file = join(import.meta.dir, "../scripts/release/registry.ts");
+		const result = Bun.spawnSync(
+			[
+				process.execPath,
+				"-e",
+				`import {approvedRun} from ${JSON.stringify(file)};await approvedRun(".", ".", "10","${sha}","unused")`,
+			],
+			{ cwd: dir, env: { PATH: dir }, timeout: 5000 },
+		);
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr.toString()).toContain("Cached release digest mismatch");
+		expect(result.stdout.toString()).not.toContain("https://github.com");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("an older skills tag is reusable only for identical content, without moving the tag", () => {
+	const dir = mkdtempSync(join(tmpdir(), "release-tag-"));
+	try {
+		writeFileSync(
+			join(dir, "git"),
+			`#!/bin/sh
+case "$1" in
+remote) echo https://github.com/${core}-skills.git ;;
+ls-remote) echo "${"b".repeat(40)} refs/tags/v1.0.0" ;;
+fetch) ;;
+rev-parse) if [ "$2" = "FETCH_HEAD^{tree}" ]; then echo "$TAG_TREE"; else echo tree; fi ;;
+*) exit 12 ;;
+esac`,
+			{ mode: 0o700 },
+		);
+		const file = join(import.meta.dir, "../scripts/release/repositories.ts");
+		const code = `import {tag} from ${JSON.stringify(file)};tag(".","${core}-skills","v1.0.0","${sha}","${sha}",true)`;
+		const check = (tree: string) =>
+			Bun.spawnSync([process.execPath, "-e", code], {
+				cwd: dir,
+				env: { PATH: dir, TAG_TREE: tree },
+				timeout: 5000,
+			});
+		expect(check("tree").exitCode).toBe(0);
+		expect(check("different").stderr.toString()).toContain("Conflicting tag");
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

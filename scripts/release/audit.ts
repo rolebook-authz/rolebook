@@ -43,6 +43,14 @@ export function checkOutput(dir: string, record: string) {
 	return folder;
 }
 
+export function docsDigest(folder: string) {
+	const files = readdirSync(folder, { recursive: true, encoding: "utf8" })
+		.filter((path) => path.endsWith(".md") || /^llms?(-full)?\.txt$/.test(path))
+		.sort();
+	return hash(
+		JSON.stringify(files.map((file) => [file, hash(readFileSync(join(folder, file), "utf8"))])),
+	);
+}
 export async function audit(folder?: string) {
 	const [index, alias, full, inventory, manifest, plugin, requirements] = await Promise.all([
 		get(`${origin}/llms.txt`),

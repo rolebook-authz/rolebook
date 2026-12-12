@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { api, gh, git, head, remote, scan } from "./io";
-import { core, requireSha } from "./policy";
+import { core, inventoryPath, requireSha, website } from "./policy";
 
 export function clone(tmp: string, repo: string, sha: string) {
 	const dir = join(tmp, repo.slice(repo.indexOf("/") + 1));
@@ -18,16 +18,44 @@ export function unchanged(repo: string, sha: string) {
 		throw new Error(`${repo} main moved. Review the new base before continuing.`);
 }
 
-export function tag(dir: string, repo: string, name: string, sha: string) {
+// A completed stage may have newer, unrelated descendants. Never rewrite a base for a pending PR.
+export function onMain(dir: string, repo: string, commit: string) {
+	const current = head(repo);
+	if (current === commit) return current;
+	git(dir, "fetch", "--quiet", "origin", current);
+	git(dir, "merge-base", "--is-ancestor", requireSha(commit), current);
+	const paths =
+		repo === core
+			? [inventoryPath]
+			: repo === website
+				? ["rolebook-source.json"]
+				: ["skills", ".plugin", "REQUIREMENTS.json"];
+	if (git(dir, "diff", "--name-only", commit, current, "--", ...paths))
+		throw new Error(`A newer promotion supersedes ${commit}`);
+	return current;
+}
+export function tag(
+	dir: string,
+	repo: string,
+	name: string,
+	sha: string,
+	expectedMain = sha,
+	allowSameTree = false,
+) {
 	if (git(dir, "remote", "get-url", "--push", "--all", "origin") !== remote(repo))
 		throw new Error("Unexpected tag destination");
 	const ref = `refs/tags/${name}`;
 	const current = git(dir, "ls-remote", "origin", ref, `${ref}^{}`);
 	if (current) {
-		if (!current.split("\n").some((line) => line.startsWith(`${sha}\t`)))
-			throw new Error(`Conflicting tag ${name}`);
-		return;
+		if (current.split("\n").some((line) => line.startsWith(`${sha}\t`))) return;
+		if (allowSameTree) {
+			git(dir, "fetch", "--quiet", "origin", ref);
+			if (git(dir, "rev-parse", "FETCH_HEAD^{tree}") === git(dir, "rev-parse", `${sha}^{tree}`))
+				return;
+		}
+		throw new Error(`Conflicting tag ${name}`);
 	}
+	unchanged(repo, expectedMain);
 	scan(dir, `${ref}\nRolebook ${name}\n${requireSha(sha)}`);
 	git(dir, "tag", "-a", name, sha, "-m", `Rolebook ${name}`);
 	git(dir, "push", "origin", ref);
@@ -193,7 +221,7 @@ export async function propose(
 			git(dir, "fetch", "--quiet", "origin", merged);
 			if (git(dir, "rev-parse", `${merged}^{tree}`) !== tree)
 				throw new Error("Unexpected merged content");
-			unchanged(repo, merged);
+			onMain(dir, repo, merged);
 			return merged;
 		}
 		if (

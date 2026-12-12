@@ -23,9 +23,10 @@ temporary source and website installs. It uses disposable clones and leaves the 
    Marketing copy and new API examples still need an author and review.
 3. For npm, run `bun run release:orchestrate publish <full-main-sha>`. A breaking release also
    requires `--major`. This command performs local checks, prepares the release in isolation,
-   tests a strict install, performs a dry run and requests the protected publish workflow. Check the package list, patch and
-   hashes in the GitHub run before approving **Release**. Keep the command running. It never
-   approves an environment or a review.
+   tests a strict install, performs a dry run and requests the protected publish workflow. Wait for **Verified and cached release artifact**
+   in the terminal before approving **Release**. GitHub may show its approval button sooner.
+   Review the package list, patch and hashes at the link the command prints after scanning
+   the GitHub build. Keep the command running. It never approves an environment or a review.
 4. For a documentation-only promotion, use `bun run release:orchestrate docs <full-main-sha>`.
    This is an explicit production promotion. It skips npm and refuses pending package releases
    and changes to runtime code or the inventory since the previous pin.
@@ -46,15 +47,20 @@ installation table. It proposes signed-off commits through pull requests in depe
 
 Generated PRs use the repository's review requirements. The command checks the proposed tree,
 base and head, required checks and unresolved review discussions. It merges with an exact head
-match. Stop concurrent merges during promotion. If a base moves or someone edits a generated
-PR, reconcile the change by hand. The command will not overwrite it.
+match. Stop concurrent merges during promotion. A completed PR can be replayed after unrelated merges if
+the release data remains unchanged. If a pending PR's base moves, a new tag would need to be
+created on a moved branch, or someone edits a generated PR, reconcile by hand. The coordinator
+does not rebase an approved release onto unreviewed content.
 
 ### Recovery
 
-Run `bun run release:orchestrate resume <original-sha>` after an interruption. If dispatch
-succeeded but the CLI did not receive the run URL, append the numeric run ID once. Inspect
-the Actions history before doing this. Never dispatch a replacement for a partially published
-release. Fix the cause and rerun failed jobs in the original run. An already published version
+Run `bun run release:orchestrate resume <original-sha>` after an interruption. If the workflow ID
+was lost, resume looks for a unique matching live run. With multiple results, inspect Actions
+and append the original numeric run ID once. No match stops recovery. If dispatch never happened,
+verify there is no matching, pending or running workflow, no cached artifact and no publication
+on npm. Only then move the candidate directory aside for diagnosis and start a fresh reviewed
+promotion. A wrong-commit run must have failed before publication. Never dispatch a replacement
+for a partially published release. Fix the cause and rerun failed jobs in the original run. An already published version
 must match the original integrity. A mismatch needs investigation and potentially a corrective
 release. Never retag or roll back automatically.
 
@@ -77,6 +83,7 @@ Run `bun run release:audit` for the live, read-only consistency check. On the ma
 `bash scripts/release/install-audit.sh` installs a self-contained snapshot for the current
 user, runs it once and schedules it at 09:15 local time. Reinstall after changing the checker
 code. The job uses the default checker path, no GitHub credentials and no package install.
+Use an absolute interpreter path for the checker. The job only has `/usr/bin:/bin` on PATH.
 It sends a local notification on failure or recovery. Inspect `audit-status.json` and
 `audit.log` in the state directory. Use `bash scripts/release/install-audit.sh --remove`
 to stop it. No scheduled job publishes or repairs anything.

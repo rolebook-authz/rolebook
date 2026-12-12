@@ -131,7 +131,9 @@ export function validatePaths(files: string[], dirs: string[]) {
 	]);
 	if (
 		!files.length ||
-		files.some((file) => !allowed.has(file) && !/^\.changeset\/[a-z0-9-]+\.md$/.test(file))
+		files.some(
+			(file) => !allowed.has(file) && !/^\.changeset\/(?!README\.md$)[^/]+\.md$/i.test(file),
+		)
 	)
 		throw new Error("Unexpected release patch paths");
 }

@@ -8,8 +8,8 @@ import {
 	type ReleasePlan,
 	type VerifiedArtifact,
 } from "../../.github/scripts/npm-publish";
-import { api, command, scan } from "./io";
-import { checkRegistry, checkRun, core, read, type Run } from "./policy";
+import { api, command, gh, scan } from "./io";
+import { checkRegistry, checkRun, core, read, requireSha, type Run } from "./policy";
 
 export function versions(plan: ReleasePlan) {
 	return plan.releases
@@ -118,6 +118,52 @@ export function cacheArtifact(state: string, runPath: string) {
 	return true;
 }
 
+export function recoverRun(runs: (Run & { id: number })[], sha: string) {
+	const matches = runs.filter(
+		(run) =>
+			run.repository.full_name === core &&
+			run.head_sha === requireSha(sha) &&
+			run.head_branch === "main" &&
+			run.event === "workflow_dispatch" &&
+			run.path === ".github/workflows/npm-publish.yml" &&
+			run.display_title === `Publish npm ${sha} (dry run false)`,
+	);
+	if (matches.length > 1)
+		throw new Error(
+			"Ambiguous dispatch. Inspect the matching runs and specify the original run ID.",
+		);
+	const match = matches[0];
+	if (!match)
+		throw new Error(
+			"No matching dispatch found. Verify Actions and npm before archiving the candidate as described in docs/RELEASING.md.",
+		);
+	return String(match.id);
+}
+export function lookupRun(sha: string) {
+	const pages: { workflow_runs: (Run & { id: number })[] }[] = JSON.parse(
+		gh(
+			"api",
+			"--paginate",
+			"--slurp",
+			`repos/${core}/actions/workflows/npm-publish.yml/runs?head_sha=${requireSha(sha)}&event=workflow_dispatch&per_page=100`,
+		),
+	);
+	return recoverRun(
+		pages.flatMap((page) => page.workflow_runs),
+		sha,
+	);
+}
+export function archiveMembers(entries: string[]) {
+	if (
+		new Set(entries).size !== entries.length ||
+		!entries.includes("release-plan.json") ||
+		!entries.includes("release.patch") ||
+		entries.some(
+			(path) => !/^(release-plan\.json|release\.patch|tarballs\/(?:[\w.-]+\.tgz)?)$/.test(path),
+		)
+	)
+		throw new Error("Missing, duplicate or unexpected archive member");
+}
 export async function approvedRun(
 	state: string,
 	tmp: string,
@@ -129,11 +175,7 @@ export async function approvedRun(
 	const runPath = `repos/${core}/actions/runs/${id}`;
 	const dir = join(tmp, "artifacts");
 	const deadline = Date.now() + 90 * 60 * 1000;
-	console.log(
-		`Review the release artifact and approve in GitHub when ready: https://github.com/${
-			core
-		}/actions/runs/${id}`,
-	);
+	console.log("Checking the GitHub release archive. Wait for verification before approving.");
 	for (;;) {
 		const run = api<Run>(runPath);
 		checkRun(run, sha, true);
@@ -141,18 +183,17 @@ export async function approvedRun(
 			mkdirSync(dir);
 			const zip = join(state, "release.zip");
 			const entries = command(dir, ["unzip", "-Z1", zip]).split("\n");
-			if (
-				entries.some(
-					(path) => !/^(release-plan\.json|release\.patch|tarballs\/(?:[\w.-]+\.tgz)?)$/.test(path),
-				)
-			)
-				throw new Error("Unexpected archive member");
+			archiveMembers(entries);
 			command(dir, ["unzip", "-q", zip]);
 			inspectTarballs(dir, sha);
 			const plan = read<ReleasePlan>(join(dir, "release-plan.json"));
 			if (digest(plan) !== expected) throw new Error("Release package list changed");
 			scan(dir, readFileSync(join(dir, "release.patch"), "utf8"), "surface");
 			console.log("Verified and cached release artifact at", zip);
+			if (!run.conclusion)
+				console.log(
+					`Review the verified release and approve in GitHub when ready: https://github.com/${core}/actions/runs/${id}`,
+				);
 		}
 		if (run.conclusion) {
 			checkRun(run, sha);

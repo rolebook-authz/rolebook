@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { publishRelease, type ReleasePlan } from "../../.github/scripts/npm-publish";
 import { loadReleasePlan, prepareRelease } from "../../.github/scripts/release-plan";
-import { audit, baseline, checkOutput } from "./audit";
+import { audit, baseline, checkOutput, docsDigest } from "./audit";
 import { api, gh, git, head, run, scan } from "./io";
 import {
 	core,
@@ -28,8 +28,8 @@ import {
 	write,
 	validatePaths,
 } from "./policy";
-import { approvedRun, digest, fetchJson, inspectTarballs, versions } from "./registry";
-import { assertReviewed, clone, propose, tag, unchanged } from "./repositories";
+import { approvedRun, digest, fetchJson, inspectTarballs, lookupRun, versions } from "./registry";
+import { assertReviewed, clone, onMain, propose, tag, unchanged } from "./repositories";
 
 const root = join(import.meta.dir, "../..");
 type Snapshot = {
@@ -105,7 +105,11 @@ export function applyRecord(dir: string, artifacts: string, date: string) {
 		);
 		git(dir, "add", "--", file);
 	}
-	if (readdirSync(join(dir, ".changeset")).some((f) => f.endsWith(".md") && f !== "README.md"))
+	if (
+		readdirSync(join(dir, ".changeset")).some(
+			(f) => f.endsWith(".md") && f.toLowerCase() !== "readme.md",
+		)
+	)
 		throw new Error("Unconsumed changesets");
 	recordRelease(dir, plan, date);
 	git(dir, "add", "--", inventoryPath, installPath);
@@ -140,8 +144,8 @@ async function promoteSkills(tmp: string, source: string, snapshot: Snapshot) {
 				"HEAD",
 			)}.`,
 		);
-	} else unchanged(skills, commit);
-	tag(dir, skills, name, commit);
+	} else onMain(dir, skills, commit);
+	tag(dir, skills, name, commit, commit, commit === snapshot.bundle);
 	return commit;
 }
 
@@ -161,7 +165,7 @@ async function promoteSite(
 	const ci = { CI: "true" };
 	run(dir, ["bun", "ci"], ci);
 	for (const script of ["check", "test", "build"]) run(dir, ["bun", "run", script], ci);
-	checkOutput(dir, record);
+	const defaultDigest = docsDigest(checkOutput(dir, record));
 	run(dir, ["bun", "run", "build"], {
 		...ci,
 		LOCAL_PAGES: "products,cloud",
@@ -169,8 +173,10 @@ async function promoteSite(
 		LOCAL_LINKS: "github",
 	});
 	const output = checkOutput(dir, record);
-	unchanged(core, record);
-	unchanged(skills, bundle);
+	if (defaultDigest !== docsDigest(output))
+		throw new Error("Navigation flags changed the generated Markdown or LLM documents");
+	onMain(source, core, record);
+	onMain(join(tmp, "rolebook-skills"), skills, bundle);
 	git(dir, "add", "--", "rolebook-source.json");
 	let deploy = snapshot.site;
 	if (config.ref !== record)
@@ -184,7 +190,7 @@ async function promoteSite(
 				record
 			}. Verified both navigation configurations, links, Markdown and LLM output.`,
 		);
-	unchanged(website, deploy);
+	deploy = onMain(dir, website, deploy);
 	const deadline = Date.now() + 10 * 60 * 1000;
 	for (;;) {
 		const result = api<{ statuses: { context: string; state: string }[] }>(
@@ -196,8 +202,8 @@ async function promoteSite(
 			try {
 				const fingerprint = await audit(output);
 				run(source, ["bun", "run", "verify:release-content"]);
-				unchanged(core, record);
-				unchanged(skills, bundle);
+				onMain(source, core, record);
+				onMain(join(tmp, "rolebook-skills"), skills, bundle);
 				unchanged(website, deploy);
 				write(baseline, { record, deploy, bundle, fingerprint });
 				return;
@@ -331,9 +337,8 @@ async function start(
 			"-f",
 			"dry_run=false",
 		);
-		console.log(url);
 		const id = /\/actions\/runs\/(\d+)/.exec(url)?.[1];
-		if (!id) throw new Error("Dispatch outcome unknown. Find the exact run ID, then resume.");
+		if (!id) throw new Error("Dispatch outcome unknown. Use resume to look up this candidate.");
 		snapshot.run = id;
 		write(join(state, "candidate.json"), snapshot);
 	}
@@ -398,11 +403,14 @@ export async function main(args: string[]) {
 					);
 		if (snapshot.sha !== sha || !["docs", "publish"].includes(snapshot.kind))
 			throw new Error("Wrong candidate");
+		if (snapshot.kind === "docs" && option)
+			throw new Error("A documentation promotion has no workflow run ID");
 		let record = sha;
 		if (snapshot.kind === "publish") {
-			if (!snapshot.run && cmd === "resume" && option) {
-				checkRun(api<Run>(`repos/${core}/actions/runs/${option}`), sha, true);
-				snapshot.run = option;
+			if (!snapshot.run && cmd === "resume") {
+				const id = option ?? lookupRun(sha);
+				checkRun(api<Run>(`repos/${core}/actions/runs/${id}`), sha, true);
+				snapshot.run = id;
 				write(file, snapshot);
 			}
 			if (!snapshot.run || (cmd === "resume" && option && option !== snapshot.run))
@@ -426,10 +434,10 @@ export async function main(args: string[]) {
 					snapshot.run
 				}) and update the [installation table](docs/site/installation.mdx).`,
 			);
-			tag(dir, core, `npm-${date}-${sha.slice(0, 12)}`, sha);
+			tag(dir, core, `npm-${date}-${sha.slice(0, 12)}`, sha, record);
 			git(dir, "checkout", "--quiet", "--detach", record);
 		}
-		unchanged(core, record);
+		onMain(dir, core, record);
 		const bundle = await promoteSkills(tmp, dir, snapshot);
 		await promoteSite(tmp, dir, snapshot, record, bundle);
 		console.log("Promotion verified", record, bundle);
