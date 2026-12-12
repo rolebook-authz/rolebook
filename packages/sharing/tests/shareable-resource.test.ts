@@ -93,6 +93,7 @@ test("custom adapters cannot satisfy startup preflight structurally", () => {
 		matchesPolicyStoreExecutor: () => false,
 	};
 	registerAdapterCapabilities(adapter, evidence);
+	expect(readAdapterCapabilities(adapter)?.listingKeyColumns).toBe(true);
 	expect(readAdapterCapabilities(adapter)?.matchesPolicyStoreExecutor({} as never)).toBe(false);
 	expect(() => registerAdapterCapabilities(adapter, evidence)).toThrow();
 	expect(() =>

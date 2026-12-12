@@ -2,7 +2,10 @@ import { existsSync } from "node:fs";
 import { open, readFile, mkdir, rmdir, unlink, realpath } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import type { PostgresResourceDescriptor } from "@rolebook/sharing-postgres";
+import type {
+	PostgresResourceDescriptor,
+	PostgresResourceSqlType,
+} from "@rolebook/sharing-postgres";
 import type { SqliteResourceDescriptor } from "@rolebook/sharing-sqlite";
 import { parseArgs, stringFlag, usage } from "../args.js";
 import { CliError, type CliIo, EXIT } from "../io.js";
@@ -77,6 +80,45 @@ function validateOptions(value: unknown, keys: readonly string[], required?: str
 	)
 		throw new TypeError("Invalid storage options");
 }
+
+function validateStorageResources(config: StorageConfig) {
+	for (const resource of config.resources) {
+		const allowed = [
+			"resourceType",
+			"table",
+			"tenantColumn",
+			"idColumn",
+			"resourceVersionColumn",
+			"sharingRevisionColumn",
+			"sharingTablePrefix",
+			"resourceColumns",
+			"hierarchyControl",
+			"delegation",
+			"governance",
+		];
+		if (config.dialect === "postgres") allowed.push("tenantSqlType", "resourceSqlType");
+		if (Object.keys(resource).some((key) => !allowed.includes(key))) throw new TypeError();
+		validateOptions(
+			resource.hierarchyControl,
+			config.dialect === "postgres" ? ["schema", "prefix"] : ["prefix"],
+		);
+		validateOptions(resource.governance, ["tablePrefix"], "tablePrefix");
+		validateOptions(
+			resource.delegation,
+			config.dialect === "postgres" ? ["schema", "tablePrefix"] : ["tablePrefix"],
+			"tablePrefix",
+		);
+		if (
+			resource.sharingRevisionColumn === null ||
+			(resource.resourceColumns !== undefined &&
+				(!Array.isArray(resource.resourceColumns) ||
+					resource.resourceColumns.some((c) => !storageName(c)) ||
+					new Set(resource.resourceColumns).size !== resource.resourceColumns.length))
+		)
+			throw new TypeError();
+	}
+}
+
 export const SCHEMA_HELP =
 	"Usage: rolebook schema (--drizzle | --prisma) [--config rolebook.storage.json]";
 export async function runSchema(argv: readonly string[], io: CliIo) {
@@ -98,41 +140,7 @@ export async function runSchema(argv: readonly string[], io: CliIo) {
 			config.dialect === "sqlite" ? "filename" : "expectedSchema",
 		];
 		if (Object.keys(config).some((key) => !keys.includes(key))) throw new TypeError();
-		for (const resource of config.resources) {
-			const allowed = [
-				"resourceType",
-				"table",
-				"tenantColumn",
-				"idColumn",
-				"resourceVersionColumn",
-				"sharingRevisionColumn",
-				"sharingTablePrefix",
-				"resourceColumns",
-				"hierarchyControl",
-				"delegation",
-				"governance",
-			];
-			if (config.dialect === "postgres") allowed.push("tenantSqlType", "resourceSqlType");
-			if (Object.keys(resource).some((key) => !allowed.includes(key))) throw new TypeError();
-			validateOptions(
-				resource.hierarchyControl,
-				config.dialect === "postgres" ? ["schema", "prefix"] : ["prefix"],
-			);
-			validateOptions(resource.governance, ["tablePrefix"], "tablePrefix");
-			validateOptions(
-				resource.delegation,
-				config.dialect === "postgres" ? ["schema", "tablePrefix"] : ["tablePrefix"],
-				"tablePrefix",
-			);
-			if (
-				resource.sharingRevisionColumn === null ||
-				(resource.resourceColumns !== undefined &&
-					(!Array.isArray(resource.resourceColumns) ||
-						resource.resourceColumns.some((c) => !storageName(c)) ||
-						new Set(resource.resourceColumns).size !== resource.resourceColumns.length))
-			)
-				throw new TypeError();
-		}
+		validateStorageResources(config);
 		const output =
 			config.dialect === "postgres"
 				? (await import("@rolebook/sharing-postgres")).emitPostgresSchema(format, config)
@@ -339,12 +347,32 @@ function catalogColumns(steps: readonly { sql: string }[], schema: string) {
 	return [...columns.values()];
 }
 
+interface PostgresKeyColumn {
+	attname: string;
+	attnotnull: boolean;
+	typname: string;
+}
+
+export function postgresKeyMatches(
+	columns: readonly PostgresKeyColumn[],
+	name: string,
+	expected: PostgresResourceSqlType,
+): boolean {
+	const column = columns.find((c) => c.attname === name);
+	return (
+		column?.attnotnull === true &&
+		((expected === "uuid" && column.typname === "uuid") ||
+			(expected === "text" && (column.typname === "text" || column.typname === "varchar")))
+	);
+}
+
 async function postgresChecks(
 	config: Extract<StorageConfig, { dialect: "postgres" }>,
 	url: string | undefined,
 	tenant: string | undefined,
 ): Promise<DoctorCheck[]> {
 	if (!url) throw new CliError("CONFIG", "Set ROLEBOOK_DATABASE_URL for PostgreSQL inspection");
+	validateStorageResources(config);
 	const pg = await import("@rolebook/sharing-postgres");
 	const { Client } = await import("pg");
 	const client = new Client({
@@ -406,15 +434,23 @@ async function postgresChecks(
 					`${missingColumns.rows[0].n} missing or incorrectly typed catalog columns`,
 				),
 			);
-			const keyTypes = await client.query(
-				"SELECT attname, atttypid = 'pg_catalog.text'::regtype AS text FROM pg_attribute WHERE attrelid=to_regclass($1) AND attname=ANY($2) AND NOT attisdropped",
+			const { tenantSqlType, resourceSqlType } = pg.normalizePostgresResourceSqlTypes(d);
+			const keyTypes = await client.query<PostgresKeyColumn>(
+				`SELECT a.attname, a.attnotnull, t.typname
+FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+WHERE a.attrelid = pg_catalog.to_regclass($1) AND a.attname = ANY($2)
+  AND a.attnum > 0 AND NOT a.attisdropped AND t.typnamespace = 'pg_catalog'::pg_catalog.regnamespace`,
 				[table, [d.tenantColumn, d.idColumn]],
 			);
+			const keysMatch =
+				keyTypes.rows.length === 2 &&
+				postgresKeyMatches(keyTypes.rows, d.tenantColumn, tenantSqlType) &&
+				postgresKeyMatches(keyTypes.rows, d.idColumn, resourceSqlType);
 			checks.push(
 				check(
 					"db.keys",
-					keyTypes.rowCount === 2 && keyTypes.rows.every((r) => r.text === true),
-					"Strict listing requires text tenant and resource keys",
+					keysMatch,
+					`Tenant and resource keys must be NOT NULL and match tenantSqlType (${tenantSqlType}) and resourceSqlType (${resourceSqlType})`,
 				),
 			);
 			const names = pg.sharingTables(d);
@@ -449,7 +485,7 @@ AND ARRAY(SELECT attname::text FROM unnest(conkey) WITH ORDINALITY k(a,i) JOIN p
 			checks.push(
 				check("db.hierarchy", missing.rows[0].n === 0, "Required hierarchy tables exist"),
 			);
-			if (tenant !== undefined && missing.rows[0].n === 0) {
+			if (tenant !== undefined && keysMatch && missing.rows[0].n === 0) {
 				const result = await client.query(
 					`SELECT count(*)::text AS n FROM ${table} r WHERE r.${pg.quoteIdentifier([d.tenantColumn])}=$1 AND NOT EXISTS (SELECT 1 FROM ${pg.quoteIdentifier(profile.link)} h WHERE h.tenant_id=r.${pg.quoteIdentifier([d.tenantColumn])}::text AND h.resource_type=$2 AND h.resource_id=r.${pg.quoteIdentifier([d.idColumn])}::text)`,
 					[tenant, d.resourceType],

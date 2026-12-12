@@ -104,18 +104,35 @@ that cannot provide them is refused with a reason; it does not degrade.
 | Adapter | A page is | Requires |
 | --- | --- | --- |
 | In-memory | A copy of the tenant's resources taken in one synchronous turn, with the adapter clock | Nothing further for storage. See the identity and eligibility notes below. |
-| PostgreSQL | One `SERIALIZABLE READ ONLY` transaction on one connection | The adapter is built on the checked [`createPgExecutor(pool)`](/docs/sharing-postgres/api#createpgexecutor) executor, and the tenant and resource ID columns are `text`. |
+| PostgreSQL | One `SERIALIZABLE READ ONLY` transaction on one connection | The checked [`createPgExecutor(pool)`](/docs/sharing-postgres/api#createpgexecutor) executor, a text tenant key and a text or native UUID resource ID. |
 | SQLite | A read-only transaction on one worker connection over a file-backed WAL database | The adapter is built on the worker-backed [`createBunSqliteQueryExecutor()`](/docs/sharing-sqlite/api#createbunsqlitequeryexecutor) executor (Bun only). |
 
 These executors are recognized by provenance: the adapter checks that its executor is the object the named
 factory returned, not that it has the right shape. Any other executor answers `capability_missing`,
 including an executor you built yourself or wrapped, and the executors from `@rolebook/sharing-sqlite/bun`
-and `/libsql`, which do not supply the page snapshot. A PostgreSQL adapter with non-`text` tenant or
-resource ID columns answers the same. A custom [`SharingAdapter`](/docs/sharing/api-adapters#sharingadapter) provides
+and `/libsql`, which do not supply the page snapshot. A custom [`SharingAdapter`](/docs/sharing/api-adapters#sharingadapter) provides
 pages by implementing the optional `runConsistentPage`; without it every listing answers
 `capability_missing`. These are the requirements of listing only. Other operations have their own documented
 executor and configuration requirements; [named authorized queries](/docs/sharing/authorized-queries) and
 [protected writes](/docs/sharing-postgres/protected-updates), for example, also require specific executors.
+
+### PostgreSQL UUID resource IDs
+
+Set `resourceSqlType: "uuid"` on the [resource descriptor](/docs/sharing-postgres#2-a-resource-descriptor)
+when the resource ID column is a native PostgreSQL `uuid`. Leave `tenantSqlType` at its default
+for a `text` or `varchar` tenant column. A native UUID tenant is still outside this listing profile.
+Both listing methods and the [authorized key reader](/docs/sharing-postgres/authorized-keys) use
+the same descriptor. You can require `"listing"` at startup with this configuration.
+
+Use canonical lowercase, hyphenated UUID strings in policy assignments and resource references.
+PostgreSQL may locate a row from an alternate spelling in a candidate hint. Core still compares
+the assignment to the exact resource ID. A driver that returns a noncanonical UUID invalidates
+the page, including when the value is the extra row used to detect another page. Text keys keep
+their original spelling and column ordering, even if they look like UUIDs.
+
+For tenant-wide scans, a B-tree on `(tenant_id, id)` supports both the first page and the native
+UUID seek on later pages. Keep the key's original type in the index. The sharing migrations
+already create the subject index used for direct membership lookups.
 
 ### Tenant eligibility
 

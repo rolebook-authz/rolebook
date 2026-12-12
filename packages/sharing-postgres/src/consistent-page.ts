@@ -20,8 +20,8 @@ import type { ResourceRef } from "@rolebook/core";
  *    in SQL, every identity expiry and the expiry of every live membership projected for the
  *    requesting principals on every examined resource, allow and deny alike.
  *
- * Capability bounds: the checked executor and `text` tenant/resource columns only (the
- * named-query bound); anything else is `capability_missing`.
+ * Capability bounds: the checked executor and supported listing columns. Named queries
+ * have their own narrower construction checks.
  */
 import {
 	ConsistencyUnavailableError,
@@ -53,6 +53,7 @@ import {
 	resolvePostgresLocalIdentityOnce,
 	validatePostgresPageAdmission,
 } from "./hierarchy-reads.js";
+import { pageKey, supportsListingKeys } from "./page-keys.js";
 import {
 	isCheckedPgExecutor,
 	openPgReadPageLease,
@@ -128,7 +129,13 @@ export function capturePostgresPageIdentity(value: unknown): CapturedPageIdentit
  * One statement, one advancing database clock reading (`clock_timestamp()`, materialized once):
  * lifetime, then every live dependency, compared at microsecond precision in SQL.
  */
-function sealStatement(memberTable: string): string {
+function sealStatement({
+	memberTable,
+	tenantSqlType,
+	resourceSqlType,
+}: PostgresAdapterContext): string {
+	const tenant = pageKey(tenantSqlType);
+	const resource = pageKey(resourceSqlType);
 	return `WITH seal AS MATERIALIZED (SELECT clock_timestamp() AS at)
 SELECT seal.at AS sealed_at,
  seal.at >= CAST($1 AS timestamptz)
@@ -139,7 +146,7 @@ SELECT seal.at AS sealed_at,
  AND NOT EXISTS (SELECT 1 FROM unnest(CAST($4 AS text[])) AS dependency(at)
   WHERE CAST(dependency.at AS timestamptz) <= seal.at)
  AND NOT EXISTS (SELECT 1 FROM ${memberTable} AS membership
-  WHERE membership.tenant_id = $5 AND membership.resource_id = ANY(CAST($6 AS text[]))
+  WHERE membership.tenant_id = ${tenant.scalar(5)} AND membership.resource_id = ANY(${resource.array(6)})
    AND (membership.subject_type, membership.subject_id) IN (
     SELECT principal.subject_type, principal.subject_id
     FROM unnest(CAST($7 AS text[]), CAST($8 AS text[])) AS principal(subject_type, subject_id))
@@ -165,7 +172,7 @@ export function postgresPageBackend(
 ): PageBackend {
 	// Strict pages judge expiry by the database clock only (spec §4). An adapter `clock` option,
 	// a test seam for ordinary reads, never selects live memberships for a strict page.
-	const seal = sealStatement(context.memberTable);
+	const seal = sealStatement(context);
 	// Every ordinary read fences the actor through `lockEligibleSubjects`; a strict page must prove
 	// the same authority in its snapshot. `FOR SHARE` cannot run READ ONLY, so it reads the
 	// read-only equivalent: configured explicitly, or carried by a first-party fence. Without one
@@ -188,11 +195,7 @@ export function postgresPageBackend(
 	return Object.freeze({
 		microsecondInstants: true,
 		prepare(input: CapturedPageInput) {
-			if (
-				!isCheckedPgExecutor(context.sql) ||
-				context.tenantSqlType !== "text" ||
-				context.resourceSqlType !== "text"
-			)
+			if (!isCheckedPgExecutor(context.sql) || !supportsListingKeys(context))
 				pageUnavailable("capability_missing");
 			if (typeof eligibility !== "function") pageUnavailable("identity_evidence_missing");
 			policyAuthority(input);

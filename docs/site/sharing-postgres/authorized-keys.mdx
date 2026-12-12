@@ -13,9 +13,8 @@ controls which posts to select and how to order them.
 
 Use the original `createSharing` or `createVersionedSharing` instance and its exact project adapter.
 The adapter needs the [strict page configuration](/docs/sharing/listing#what-a-consistent-page-requires),
-including a checked `createPgExecutor(pool)` and `text` tenant and resource ID columns. A versioned
-policy store must share that executor object. Casting a UUID in the post query cannot change the
-adapter's key descriptors. An app using postgres.js elsewhere can dedicate a checked `pg` pool
+including a checked `createPgExecutor(pool)` and a text tenant key. A versioned policy store must
+share that executor object. An app using postgres.js elsewhere can dedicate a checked `pg` pool
 to the whole protected read.
 
 This example assumes a project's read permission grants access to the selected post columns.
@@ -52,6 +51,10 @@ const posts = await reader.read(
 );
 // Only now send the buffered posts to the client.
 ```
+
+For native UUID project IDs, set `resourceSqlType: "uuid"` and use
+`p.project_id = ANY($2::uuid[])` in the callback. The IDs in `tx.resourceIds` are canonical
+lowercase, hyphenated strings. Binding the array as `uuid[]` keeps the column index usable.
 
 Keep the tenant and the resource ID together on every join. Always apply both predicates,
 even when the ID array is empty. `ANY` with an empty array selects zero rows. A genuinely
@@ -98,6 +101,10 @@ withholds the result even when a different assignment grants the action.
 Pass `resourceIds` to check a bounded set, such as a user's pinned projects. Combine it with
 `directMembershipOnly: true` to keep only pins the user has joined. Omit the flag to include
 all allowed pins.
+
+Selected keys match exactly. For a native UUID column only canonical lowercase, hyphenated
+IDs can match. Alternate spellings and strings that cannot identify a UUID are omitted.
+A text column keeps case-sensitive IDs distinct.
 
 ```ts
 import type { TenantContext } from "@rolebook/sharing";

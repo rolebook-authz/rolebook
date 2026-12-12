@@ -171,9 +171,10 @@ which read each page in one `SERIALIZABLE READ ONLY` transaction:
   `resolvePagePrincipal`, or listings answer `identity_evidence_missing`. A malformed value throws a
   `TypeError` when the adapter is created.
 
-Listing also requires `executor` to be the executor [`createPgExecutor(pool)`](#createpgexecutor) returned,
-recognized by provenance and not by shape, and `text` tenant and resource ID columns. Any other executor or
-column type answers `capability_missing`. The page reads its clocks as `timestamptz` values, which the pool
+Listing requires the original [`createPgExecutor(pool)`](#createpgexecutor) executor and distinct key
+columns. Use a text tenant key and set `resourceSqlType: "uuid"` for a native UUID resource ID.
+The default `"text"` descriptor accepts `text` and `varchar`. Unsupported executors or key profiles
+answer `capability_missing`. The page reads its clocks as `timestamptz` values, which the pool
 must decode as finite `Date` objects (the node-postgres default); a custom `timestamptz` type parser that
 returns anything else makes every page `snapshot_unavailable`. An adapter `clock` does not apply to listing
 pages: they judge expiry by the database clock. With [versioned sharing](/docs/sharing/versioned), the policy store must be the

@@ -44,6 +44,7 @@ import {
 } from "./lifecycle.js";
 import { registerPostgresMutationTransactions } from "./mutation-transaction.js";
 import { applyMutation, enteredMutation } from "./mutations.js";
+import { supportsListingKeys } from "./page-keys.js";
 import { isCheckedPgExecutor } from "./pg-executor.js";
 import { getPostgresPolicyAuthority } from "./policy-store.js";
 import type { PostgresPolicyFence } from "./policy-store.js";
@@ -384,6 +385,8 @@ export function createPostgresSharingAdapter(
 			) === "function",
 		invitationRecipientFence: typeof context.options.lockInvitationRecipient === "function",
 		policyFence: typeof context.options.fencePolicy === "function",
+		listingKeyColumns: supportsListingKeys(context),
+		// Older Sharing versions only recognize the original text profile.
 		textKeyColumns: context.tenantSqlType === "text" && context.resourceSqlType === "text",
 		matchesPolicyStoreExecutor(store) {
 			try {
