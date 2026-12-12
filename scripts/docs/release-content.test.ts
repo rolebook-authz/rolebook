@@ -1,0 +1,150 @@
+import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import inventory from "../../.github/ci/release-inventory.json";
+import manifest from "../../skills/manifest.json";
+import {
+	guideProblems,
+	installationProblems,
+	liveProblems,
+	pluginProblems,
+	pluginPaths,
+	skillsProblems,
+	sourceProblems,
+} from "./release-content";
+
+test("the release inventory, installation docs and generated skill guides agree", () => {
+	expect(sourceProblems()).toEqual([]);
+});
+
+test("reject stale, missing, repeated and unexpected rows without confusing peers for versions", () => {
+	const releases = [{ name: "@rolebook/core", latestPublished: "1.1.0" }];
+	const row = "| `@rolebook/core` | 1.1.0 | `^1.0.0` |";
+	expect(installationProblems(row, releases)).toEqual([]);
+	expect(installationProblems(row.replace("1.1.0", "1.0.0"), releases)).toHaveLength(1);
+	expect(installationProblems("", releases)).toHaveLength(1);
+	expect(installationProblems(`${row}\n${row}`, releases)).toHaveLength(1);
+	expect(installationProblems(row, [])).toHaveLength(1);
+	expect(installationProblems(row, [...releases, ...releases])).toHaveLength(1);
+});
+
+test("stale plugin versions, homepages and missing guides are reported", () => {
+	expect(pluginProblems({ ...manifest.bundle, version: "0.0.1", homepage: "/" })).toHaveLength(2);
+	expect(guideProblems("")).toContain("Missing Better Auth entry: @rolebook/better-auth/core");
+	expect(skillsProblems("")).toHaveLength(2 + Object.keys(manifest.skills).length);
+});
+
+function html(url: string, heading: string, content: string) {
+	return `<html><head><link href="${url}" rel="canonical"></head>
+		<body><main><h1 class="title">${heading}</h1><p>${content}</p></main></body></html>`;
+}
+
+function publicSite() {
+	const docs = (file: string) =>
+		readFileSync(join(import.meta.dir, "../../docs/site", file), "utf8");
+	const pages = `${docs("installation.mdx")}\n${docs("agents/skills/index.mdx")}\n${docs("better-auth.mdx")}`;
+	const render = (url: string) => {
+		if (url.endsWith("plugin.json")) return JSON.stringify(manifest.bundle);
+		if (url.endsWith("/latest")) {
+			expect(new URL(url).pathname.split("/")).toHaveLength(3);
+			const pkg = inventory.packages.find(({ name }) =>
+				decodeURIComponent(url).endsWith(`/${name}/latest`),
+			);
+			return JSON.stringify({ name: pkg?.name, version: pkg?.latestPublished });
+		}
+		if (url.endsWith(".md") || url.endsWith(".txt")) return pages;
+		const path = new URL(url).pathname;
+		if (path === "/")
+			return html(
+				url,
+				"<span>Your app&#39;s permissions,</span> Allow Wisely.",
+				"Rolebook decides what they can do.",
+			);
+		if (path === "/agents")
+			return html(
+				url,
+				"Set up Rolebook with your coding agent",
+				"npx plugins add rolebook-authz/rolebook-skills",
+			);
+		if (path === "/docs/installation")
+			return html(url, "Installation", "<code>@rolebook/core</code>");
+		if (path === "/docs/better-auth")
+			return html(url, "Better Auth plugin", "@rolebook/better-auth/core");
+		if (path === "/docs/agents/skills")
+			return html(url, "Skills", "rolebook-authz/rolebook-skills");
+		for (const [name, skill] of Object.entries(manifest.skills)) {
+			if (path === `/docs/agents/skills/${name}`)
+				return html(url, skill.title, `The ${name} agent skill.`);
+		}
+		throw new Error(`Unexpected fixture URL ${url}`);
+	};
+	return async (url: string) => ({ url, body: render(url) });
+}
+
+test("live verification exercises every public source and reports independent failures", async () => {
+	const read = publicSite();
+	const paths = [".plugin/plugin.json", ".other/plugin.json"];
+	expect(() => pluginPaths(import.meta.dir)).toThrow(/No plugin manifests/);
+	expect(await liveProblems(paths, read)).toEqual([]);
+	const errors = await liveProblems(paths, async (url) => {
+		if (url.endsWith("/.other/plugin.json")) return { url, body: "{}" };
+		if (url.endsWith("/agents")) throw new Error("HTTP 404");
+		if (url.endsWith("llms-full.txt")) return { url, body: "" };
+		if (url.endsWith("core/latest")) return { url, body: "{}" };
+		if (url.endsWith("/docs/better-auth")) return { url, body: "" };
+		return read(url);
+	});
+	for (const text of [
+		"HTTP 404",
+		".other/plugin.json",
+		"llms-full.txt",
+		"core/latest",
+		"Missing page heading",
+	])
+		expect(errors.some((error) => error.includes(text))).toBe(true);
+});
+
+test("a successful homepage response cannot stand in for any guide or the agents page", async () => {
+	const read = publicSite();
+	const home = await read("https://rolebook.dev/");
+	const errors = await liveProblems([], async (url) => {
+		const page = await read(url);
+		return page.body.startsWith("<html>") ? { url, body: home.body } : page;
+	});
+	const wrong = errors.filter((error) => error.includes("Expected page heading"));
+	expect(wrong).toHaveLength(4 + Object.keys(manifest.skills).length);
+	expect(wrong.some((error) => error.includes("/docs/agents/skills/rolebook-setup:"))).toBe(true);
+});
+
+test("HTML checks reject stale content, incorrect canonicals and unexpected redirects independently", async () => {
+	const read = publicSite();
+	const errors = await liveProblems([], async (url) => {
+		if (url.endsWith("/docs/installation"))
+			return { url, body: html(url, "Installation", "Coming soon") };
+		if (url.endsWith("/docs/better-auth"))
+			return {
+				url,
+				body: html("https://rolebook.dev/", "Better Auth plugin", "@rolebook/better-auth/core"),
+			};
+		if (url.endsWith("/agents")) return read("https://rolebook.dev/");
+		if (url.endsWith("/rolebook-setup"))
+			return { ...(await read(url)), url: "https://example.com/docs/agents/skills/rolebook-setup" };
+		return read(url);
+	});
+	expect(errors).toHaveLength(4);
+	expect(errors).toContain(
+		"https://rolebook.dev/docs/installation: Missing page content: @rolebook/core",
+	);
+	expect(errors).toContain(
+		"https://rolebook.dev/docs/better-auth: Expected one canonical link to https://rolebook.dev/docs/better-auth",
+	);
+	expect(errors.filter((error) => error.includes("Unexpected redirect"))).toHaveLength(2);
+});
+
+test("the legacy agents URL can redirect to the skills index", async () => {
+	const read = publicSite();
+	const errors = await liveProblems([], (url) =>
+		read(url.endsWith("/agents") ? "https://rolebook.dev/docs/agents/skills" : url),
+	);
+	expect(errors).toEqual([]);
+});
