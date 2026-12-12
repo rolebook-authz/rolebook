@@ -1,0 +1,218 @@
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+	sha256Hex,
+	verifyReleaseArtifacts,
+	type ReleasePlan,
+	type VerifiedArtifact,
+} from "../../.github/scripts/npm-publish";
+import { system, api, command, gh, scan } from "./io";
+import { checkRegistry, checkRun, core, read, requireSha, type Run } from "./policy";
+
+export function versions(plan: ReleasePlan) {
+	return plan.releases
+		.map((r) => `${r.name}@${r.newVersion}`)
+		.sort()
+		.join("\n");
+}
+export function digest(plan: ReleasePlan) {
+	return sha256Hex(Buffer.from(versions(plan)));
+}
+export async function fetchJson(url: string) {
+	const response = await system.fetch(url, {
+		signal: AbortSignal.timeout(20000),
+		redirect: "error",
+	});
+	if (!response.ok) throw new Error(`${url} HTTP ${response.status}`);
+	return response.json();
+}
+type Statement = {
+	subject: { digest: { sha512: string } }[];
+	predicate: {
+		buildDefinition: { resolvedDependencies: { uri: string; digest: { gitCommit: string } }[] };
+		runDetails: { metadata: { invocationId: string } };
+	};
+};
+export function provenance(
+	statement: Statement,
+	artifact: VerifiedArtifact,
+	sha: string,
+	run: string,
+) {
+	const git = `https://github.com/${core}`;
+	const invocation = statement.predicate.runDetails.metadata.invocationId;
+	return (
+		invocation.startsWith(`${git}/actions/runs/${run}/attempts/`) &&
+		statement.subject.some(
+			(subject) =>
+				`sha512-${Buffer.from(subject.digest.sha512, "hex").toString("base64")}` ===
+				artifact.integrity,
+		) &&
+		statement.predicate.buildDefinition.resolvedDependencies.some(
+			(d) => d.uri === `git+${git}@refs/heads/main` && d.digest.gitCommit === sha,
+		)
+	);
+}
+export function inspectTarballs(dir: string, sha: string) {
+	const files = verifyReleaseArtifacts(dir, sha);
+	for (const { tarballPath } of files) {
+		const listing = command(dir, ["tar", "-tzf", tarballPath]);
+		const text = command(dir, ["tar", "-xzOf", tarballPath]);
+		scan(dir, [listing, text].join("\n"), "surface");
+	}
+	return files;
+}
+export async function verifyRegistry(dir: string, sha: string, id: string) {
+	const files = verifyReleaseArtifacts(dir, sha);
+	for (const file of files) {
+		const latest = await fetchJson(
+			`https://registry.npmjs.org/${encodeURIComponent(file.name)}/latest`,
+		);
+		checkRegistry(file, latest);
+		const endpoint = new URL(latest.dist.attestations.url);
+		if (endpoint.origin !== "https://registry.npmjs.org") throw new Error("Unexpected registry");
+		const proof = await fetchJson(endpoint.href);
+		const entries: { predicateType: string; bundle: { dsseEnvelope: { payload: string } } }[] =
+			proof.attestations;
+		if (
+			!entries.some(
+				(entry) =>
+					entry.predicateType === "https://slsa.dev/provenance/v1" &&
+					provenance(
+						JSON.parse(Buffer.from(entry.bundle.dsseEnvelope.payload, "base64").toString()),
+						file,
+						sha,
+						id,
+					),
+			)
+		)
+			throw new Error(`Unexpected provenance for ${file.name}`);
+	}
+}
+
+export function cacheArtifact(state: string, runPath: string) {
+	const zip = join(state, "release.zip");
+	const receipt = join(state, "digest");
+	if (!existsSync(zip)) {
+		const { artifacts } = api<{
+			artifacts: { id: number; name: string; digest: string; expired: boolean }[];
+		}>(`${runPath}/artifacts`);
+		const found = artifacts.filter((a) => a.name === "npm-release-prep");
+		if (!found.length) return false;
+		const item = found[0];
+		if (!item || found.length !== 1 || item.expired || !item.digest.startsWith("sha256:"))
+			throw new Error("Missing or ambiguous release artifact. Reconcile manually.");
+		const part = `${zip}.part`;
+		writeFileSync(
+			part,
+			system.execFileSync("gh", ["api", `repos/${core}/actions/artifacts/${item.id}/zip`], {
+				maxBuffer: 128 * 1024 * 1024,
+			}),
+		);
+		if (`sha256:${sha256Hex(readFileSync(part))}` !== item.digest)
+			throw new Error("Artifact download digest mismatch");
+		writeFileSync(receipt, item.digest);
+		renameSync(part, zip);
+	}
+	if (`sha256:${sha256Hex(readFileSync(zip))}` !== readFileSync(receipt, "utf8"))
+		throw new Error("Cached release digest mismatch");
+	return true;
+}
+
+export function recoverRun(runs: (Run & { id: number })[], sha: string) {
+	const matches = runs.filter(
+		(run) =>
+			run.repository.full_name === core &&
+			run.head_sha === requireSha(sha) &&
+			run.head_branch === "main" &&
+			run.event === "workflow_dispatch" &&
+			run.path === ".github/workflows/npm-publish.yml" &&
+			run.display_title === `Publish npm ${sha} (dry run false)`,
+	);
+	if (matches.length > 1)
+		throw new Error(
+			"Ambiguous dispatch. Inspect the matching runs and specify the original run ID.",
+		);
+	const match = matches[0];
+	if (!match)
+		throw new Error(
+			"No matching dispatch found. Verify Actions and npm before archiving the candidate as described in docs/RELEASING.md.",
+		);
+	return String(match.id);
+}
+export function lookupRun(sha: string) {
+	const pages: { workflow_runs: (Run & { id: number })[] }[] = JSON.parse(
+		gh(
+			"api",
+			"--paginate",
+			"--slurp",
+			`repos/${core}/actions/workflows/npm-publish.yml/runs?head_sha=${requireSha(sha)}&event=workflow_dispatch&per_page=100`,
+		),
+	);
+	return recoverRun(
+		pages.flatMap((page) => page.workflow_runs),
+		sha,
+	);
+}
+export function archiveMembers(entries: string[]) {
+	if (
+		new Set(entries).size !== entries.length ||
+		!entries.includes("release-plan.json") ||
+		!entries.includes("release.patch") ||
+		entries.some(
+			(path) => !/^(release-plan\.json|release\.patch|tarballs\/(?:[\w.-]+\.tgz)?)$/.test(path),
+		)
+	)
+		throw new Error("Missing, duplicate or unexpected archive member");
+}
+export async function approvedRun(
+	state: string,
+	tmp: string,
+	id: string,
+	sha: string,
+	expected: string,
+) {
+	if (!/^[1-9]\d+$/.test(id)) throw new Error("Expected a workflow run ID");
+	const runPath = `repos/${core}/actions/runs/${id}`;
+	const dir = join(tmp, "artifacts");
+	const deadline = system.now() + 90 * 60 * 1000;
+	console.log("Checking the GitHub release archive. Wait for verification before approving.");
+	while (system.now() < deadline) {
+		const run = api<Run>(runPath);
+		checkRun(run, sha, true);
+		if (!existsSync(dir) && cacheArtifact(state, runPath)) {
+			mkdirSync(dir);
+			const zip = join(state, "release.zip");
+			const entries = command(dir, ["unzip", "-Z1", zip]).split("\n");
+			archiveMembers(entries);
+			command(dir, ["unzip", "-q", zip]);
+			inspectTarballs(dir, sha);
+			const plan = read<ReleasePlan>(join(dir, "release-plan.json"));
+			if (digest(plan) !== expected) throw new Error("Release package list changed");
+			scan(dir, readFileSync(join(dir, "release.patch"), "utf8"), "surface");
+			console.log("Verified and cached release artifact at", zip);
+			if (!run.conclusion)
+				console.log(
+					`Review the verified release and approve in GitHub when ready: https://github.com/${core}/actions/runs/${id}`,
+				);
+		}
+		if (run.conclusion) {
+			checkRun(run, sha);
+			if (!existsSync(dir))
+				throw new Error("Missing release archive. Check the original run and artifact retention.");
+			const approvals = api<{ state: string; environments: { name: string }[] }[]>(
+				`${runPath}/approvals`,
+			);
+			if (
+				!approvals.some(
+					(a) => a.state === "approved" && a.environments.some((e) => e.name === "Release"),
+				)
+			)
+				throw new Error("Missing Release approval");
+			await verifyRegistry(dir, sha, id);
+			return { dir, date: run.created_at.slice(0, 10) };
+		}
+		await system.delay(15000);
+	}
+	throw new Error("Approval or publication still pending. Resume this run later.");
+}

@@ -1,4 +1,5 @@
 name: Publish npm packages
+run-name: Publish npm ${{ inputs.expected_sha }} (dry run ${{ inputs.dry_run }})
 'on':
   workflow_dispatch:
     inputs:

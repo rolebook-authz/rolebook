@@ -1,5 +1,6 @@
-import { rmSync } from "node:fs";
+import { appendFileSync, rmSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
+import { approvalSummary } from "../../scripts/release/policy";
 import { authorChangeset, loadReleasePlan, prepareRelease } from "./release-plan.ts";
 
 const repoRoot = join(import.meta.dir, "../..");
@@ -41,7 +42,10 @@ if (command === "add") {
 		throw new Error("release plan refused: --out must not be the checkout root");
 	}
 	rmSync(out, { recursive: true, force: true });
-	console.log(JSON.stringify(await prepareRelease(repoRoot, out), null, 2));
+	const plan = await prepareRelease(repoRoot, out);
+	if (process.env.GITHUB_STEP_SUMMARY && plan.releases.length)
+		appendFileSync(process.env.GITHUB_STEP_SUMMARY, approvalSummary(plan));
+	console.log(JSON.stringify(plan, null, 2));
 } else {
 	throw new Error("Usage: release-plan.ts add|status|prepare");
 }

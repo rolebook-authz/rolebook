@@ -1,12 +1,100 @@
 # Releasing
 
-Public packages use independent versions on their own 1.x lines. A shared compatibility release is
-one reviewed plan with a changeset for each package that has to move. It is not a forced shared
-version. `fixed` and `linked` in [`.changeset/config.json`](../.changeset/config.json) are empty.
+Public packages use independent semantic versions. A shared compatibility release is
+one reviewed plan with a changeset for each package that has to move. Versions may differ between packages. `fixed` and `linked` in [`.changeset/config.json`](../.changeset/config.json) are empty.
 
-Nothing here publishes to npm automatically. See [Publication](#publication) for the publication
-gate and provenance requirement. [`.github/ci/release-inventory.json`](../.github/ci/release-inventory.json)
+Publishing starts with an explicit maintainer command and requires approval in GitHub.
+See [Publication](#publication) for the gate and provenance requirement. [`.github/ci/release-inventory.json`](../.github/ci/release-inventory.json)
 records the selected version of each public package.
+
+## Coordinate a release
+
+Use the maintainer command from a reviewed checkout with Bun 1.4.3, Node 24, npm 11.17.0,
+Git, GitHub CLI and unzip. Authenticate GitHub CLI for the source, skills and website
+repositories. Keep npm tokens out of the environment. The command needs enough space for
+temporary source and website installs. It uses disposable clones and leaves the working tree alone.
+
+1. Run `bun run release:orchestrate plan`. This reads local changesets and checks published versions
+   against npm. A registry mismatch can indicate an interrupted release. Reconcile it before starting
+   another one. If there are no pending releases, skip npm.
+2. Review the merged source, migration guidance, package ranges, skill requirements and marketing
+   claims. Prepare new installation rows with `unpublished` in the version column. Bump the bundle
+   version in `skills/manifest.json` and update the skills guide when shipped guidance changes.
+   Marketing copy and new API examples still need an author and review.
+3. For npm, run `bun run release:orchestrate publish <full-main-sha>`. A breaking release also
+   requires `--major`. This command performs local checks, prepares the release in isolation,
+   tests a strict install, performs a dry run and requests the protected publish workflow. Wait for **Verified and cached release artifact**
+   in the terminal before approving **Release**. GitHub may show its approval button sooner.
+   Review the package list, patch and hashes at the link the command prints after scanning
+   the GitHub build. Keep the command running. It never approves an environment or a review.
+4. For a documentation-only promotion, use `bun run release:orchestrate docs <full-main-sha>`.
+   This is an explicit production promotion. It skips npm and refuses pending package releases
+   and changes to runtime code or the inventory since the previous pin.
+
+The command verifies the workflow identity, approval history, artifact digest and package list.
+For each tarball it checks the registry version, integrity and the provenance statement's
+source, run and subject digest. This compares attestations without independently verifying
+their signatures. Only then can it apply the release patch and update the inventory and
+installation table. It proposes signed-off commits through pull requests in dependency order.
+
+- The source PR records the release. The npm tag names the workflow source, with the date and
+  short commit ID to distinguish releases on the same day.
+- The skills check installs the published ranges and builds a receipt. A changed bundle gets a PR
+  and a version tag on the verified merge. An identical bundle needs no PR.
+- The website builds against the exact release record, checks both navigation configurations
+  and links, then proposes just the revision pin. After deployment, the command compares live
+  Markdown and LLM files to the build and runs `bun run verify:release-content`.
+
+Generated PRs use the repository's review requirements. The command checks the proposed tree,
+base and head, required checks and unresolved review discussions. It merges with an exact head
+match. Stop concurrent merges during promotion. A completed PR can be replayed after unrelated merges if
+the release data remains unchanged. If a pending PR's base moves, a new tag would need to be
+created on a moved branch, or someone edits a generated PR, reconcile by hand. The coordinator
+does not rebase an approved release onto unreviewed content.
+
+### Recovery
+
+Run `bun run release:orchestrate resume <original-sha>` after an interruption. If the workflow ID
+was lost, resume looks for a unique matching live run. With multiple results, inspect Actions
+and append the original numeric run ID once. No match stops recovery. If dispatch never happened,
+verify there is no matching, pending or running workflow, no cached artifact and no publication
+on npm. Only then move the candidate directory aside for diagnosis and start a fresh reviewed
+promotion. A wrong-commit run must have failed before publication. Never dispatch a replacement
+for a partially published release. Fix the cause and rerun failed jobs in the original run. An already published version
+must match the original integrity. A mismatch needs investigation and potentially a corrective
+release. Never retag or roll back automatically.
+
+The private local directory `~/.local/state/rolebook-releases` holds the candidate, workflow ID,
+verified archive and digest, and last successful site fingerprint. Preserve these files.
+GitHub retains the archive for seven days. If both copies are gone, reconcile manually.
+The `active` directory prevents simultaneous promotion on the same machine. If a process was
+killed, confirm it exited before removing the empty lock directory. A timeout is resumable.
+
+### Public content and daily checks
+
+Keep private rules outside Git. Set `ROLEBOOK_PUBLIC_CHECK` to an absolute executable path
+or install it at `~/.local/bin/rolebook-public-check`. The checker reads UTF-8 on stdin and
+must exit nonzero on a violation. Mode `pr` checks outgoing refs, commit metadata, titles
+and descriptions. Mode `surface` checks diffs, generated pages and public text, including
+case-insensitive private names, links and ticket identifiers. Missing checks block promotion.
+Never include the private patterns or matching strings in a public failure report.
+
+Run `bun run release:audit` for the live, read-only consistency check. On the maintainer Mac,
+`bash scripts/release/install-audit.sh` installs a self-contained snapshot for the current
+user, runs it once and schedules it at 09:15 local time. Reinstall after changing the checker
+code. The job uses the default checker path, no GitHub credentials and no package install.
+Use an absolute interpreter path for the checker. The job only has `/usr/bin:/bin` on PATH.
+It sends a local notification on failure or recovery. Inspect `audit-status.json` and
+`audit.log` in the state directory. Use `bash scripts/release/install-audit.sh --remove`
+to stop it. No scheduled job publishes or repairs anything.
+
+### Pull request coverage
+
+The existing PR changeset check also checks runtime source changes for documentation and
+skills updates. For an unaffected surface, include a specific rationale on its own line in
+the changeset. For example, `Docs unchanged: the existing example already covers this error`
+and `Skills unchanged: setup and troubleshooting steps are identical`. Use a public explanation,
+since changeset text may appear in changelogs. Tests and internal tooling alone are exempt.
 
 ## Versions
 
@@ -64,7 +152,9 @@ GitHub-hosted `ubuntu-24.04` runners (never self-hosted runners), prepares tarba
 required reviewer approval, `id-token: write`, and no npm auth tokens). A hand publication from a
 maintainer machine cannot satisfy `publishConfig.provenance: true`.
 
-Execute a reviewed release plan as follows:
+The [coordinated command](#coordinate-a-release) uses a local dry run before dispatching
+the protected workflow once. For a manual release without the coordinator, use the following
+procedure. Never mix manual dispatches with an active coordinated release.
 
 1. Confirm the `@rolebook` npm org and per-package OIDC trusted-publisher configuration for
    `rolebook-authz/rolebook` (`npm-publish.yml`, environment `Release`).
