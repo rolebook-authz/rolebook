@@ -227,9 +227,11 @@ resource types and actions.
 
 **Before removal or voluntary departure**, use the [ownership handover recipe](https://rolebook.dev/docs/recipes/owner-handover)
 for PostgreSQL or SQLite. Page through the user's stored ownership with `createOwnerInventory`
-and the kit's adapters. Complete authorized transfers while the owner can still act, applying
-any required governance approvals. For a strict departure policy, prevent incoming ownership
-through the final inventory and removal.
+and the kit's adapters. Complete authorized transfers while the owner can still act. Neither kit
+configures Sharing governance. For a strict policy, block departure on incomplete inventory
+(including enrolled tenants) and prevent incoming ownership through the final check and removal.
+Throw an `APIError` in `organizationHooks.beforeRemoveMember` to stop `/organization/remove-member`.
+Guard `/organization/leave` separately before deletion because it skips that hook.
 
 Every operation rechecks current organization membership, so a removed user loses access at once.
 Their resource membership rows would otherwise stay and apply again if the same user were added back.

@@ -219,8 +219,13 @@ server only.
 
 **Hand over ownership before removing the member.** Use the [pre-removal inventory and
 handover recipe](/docs/recipes/owner-handover) with either SQL kit. Complete each authorized
-transfer while the current owner can still act, including any required governance application.
-The same check applies before someone leaves voluntarily.
+transfer while the current owner can still act. Neither kit configures Sharing governance.
+For a strict policy, block departure if inventory cannot complete, including for enrolled tenants.
+
+On `/organization/remove-member`, reject unresolved work in the organization plugin's
+`organizationHooks.beforeRemoveMember` by throwing an `APIError`. Voluntary
+`/organization/leave` skips that hook. [Guard both entry points](/docs/recipes/owner-handover#stop-departure-before-deletion)
+and keep incoming ownership blocked through removal.
 
 Every Sharing operation rechecks current organization membership, so a user removed from an
 organization loses access to its resources on their next request, with or without any cleanup. Their

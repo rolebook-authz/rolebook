@@ -59,7 +59,33 @@ async function* ownedBeforeRemoval(
 
 Consume the generator to completion. Record the tenant and exact owner alongside each item.
 Treat a thrown error, an unsupported hierarchy or an interrupted traversal as unfinished work.
-The [after-removal hook](/docs/better-auth#member-removal) runs too late to do this check.
+
+The kit mapping passes only the adapter. SQL adapters throw `HIERARCHY_UNAVAILABLE` for an
+enrolled tenant (`enrolled`) or for a flat tenant on storage claimed by an inheriting type
+(`not_enrolled`). A reader explicitly configured with `inheritance: "ancestors"` instead refuses
+that type before calling the adapter, with `OWNER_INVENTORY_UNAVAILABLE` and reason
+`unsupported_hierarchy`. This inventory cannot cover enrolled tenants. **Block strict departure**
+on any such refusal, even if other types returned empty pages.
+
+## Stop departure before deletion
+
+The [Rolebook cleanup hook](/docs/better-auth#member-removal) runs after deletion. In Better
+Auth 1.7.14 and 1.7.29, the two organization endpoints have different pre-deletion paths.
+
+- For `/organization/remove-member`, configure `organizationHooks.beforeRemoveMember` on
+  Better Auth's organization plugin. Check the resolved `organization.id` and `member.userId`.
+  Throw `new APIError("FORBIDDEN", { message: "Ownership handover incomplete" })` from
+  `better-auth/api` if the guarded check fails or cannot finish.
+- `/organization/leave` deletes the signed-in member directly, skipping that hook. Block direct
+  HTTP access to this endpoint and expose a server operation that verifies the session and
+  organization membership, runs the guarded check for that user and organization, and only
+  then calls `auth.api.leaveOrganization` with the same session and organization. Route all
+  internal calls through the same operation.
+
+For both paths, keep a [guard against incoming ownership](#confirm-zero-under-a-guard) active
+until the deletion commits. A lock released when a before-hook returns leaves a race.
+A durable departure flag checked by every ownership writer can span the hook and deletion.
+Reconcile an interrupted removal before clearing the flag.
 
 ## Transfer with the owner's authority
 
@@ -93,11 +119,18 @@ async function transferProject(
 Persist a unique key for each authorized transfer and reuse it for retries. Omitting
 `formerOwnerRole` leaves no membership for the departing owner. Reconcile `APPLIED` and
 `ALREADY_APPLIED` against current ownership. On `SHARING_REVISION_CHANGED`, read the new state
-and review the transfer again. An otherwise valid fresh transfer can return
-`GOVERNANCE_REQUIRED` if a governing rule applies or cannot be read. Resolve an unavailable
-rule before continuing.
+and review the transfer again.
+
+Review pending invitations at transfer time. The transfer itself can remove the issuer's
+authority to invite, so acceptance can fail even before the former owner leaves. Have the
+successor reissue invitations that should remain valid.
 
 ## When approval is required
+
+This section applies only to a separately configured Sharing stack with governance.
+Neither Better Auth kit attaches governance. In a governed stack, an otherwise valid fresh
+transfer can return `GOVERNANCE_REQUIRED` if a governing rule applies or cannot be read.
+Resolve an unavailable rule before continuing.
 
 An owner request records consent and requires an independent eligible quorum. A request by
 another person needs the current owner as a counted sponsor. Generate the request ID with the

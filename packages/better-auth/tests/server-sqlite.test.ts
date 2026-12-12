@@ -34,6 +34,7 @@ import {
 	sqliteKitOptions,
 	sqliteSetup,
 } from "./harness.js";
+import { expectOwnerHandover } from "./owner-handover.js";
 
 function schemaFingerprint(database: Database): string {
 	return JSON.stringify(
@@ -321,6 +322,11 @@ describe("schema registration and the explicit migration bridge", () => {
 		expect(dropAudit.some((step) => /project_rolebook_audit/.test(step.sql))).toBe(true);
 	});
 });
+
+test("SQLite owner handover checks the revision and preserves stored ownership after removal", async () => {
+	const w = await world();
+	await expectOwnerHandover(w.kit, w);
+}, 60_000);
 
 describe("admission", () => {
 	test("the share/authorize/revoke flow answers through the plugin routes", async () => {
