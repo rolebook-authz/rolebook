@@ -108,8 +108,11 @@ process memory and vanish on restart.
 ## Pruning is not erasure
 
 Pruning reduces what is kept for settled sharing records. It does not erase a person from the
-system, and Rolebook offers no erasure operation. Places a deletion request may need to reach
-include (not an exhaustive list):
+system. For flat PostgreSQL Sharing with a fixed policy and pinned local accounts, use
+[`erasePostgresLocalUser`](site/sharing-postgres/index.mdx#erase-a-local-users-sharing-data)
+after ownership handover and permanent disablement, before removing the identity row.
+This operation covers only the supplied catalog. It pseudonymizes typed references in sharing
+audit history and leaves queued copies alone. Coordinate the remaining stores separately.
 
 - **Invitation rows**: hold recipient email addresses until the invitation settles and its
   retention passes. Revoke a pending one and prune after the retention to remove it sooner; the
@@ -161,8 +164,8 @@ as a different event under the same ID.
   records are exempt and why.
 
 Still open in Rolebook itself: a retention contract for the protected-write journal (receipts,
-outbox, quarantine, operator history), any erasure mechanism, and retention for policy-store
-history. None of these is designed yet; this document does not propose one.
+outbox, quarantine, operator history), cross-store erasure, and retention for policy-store
+history.
 
 ## Source anchors
 

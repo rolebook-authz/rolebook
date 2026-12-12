@@ -110,6 +110,11 @@ its retention passes (revoke it and prune to remove it sooner), the `issueInvita
 holds a keyed digest of the command including the email and follows the idempotency retention, and audit
 rows keep actor and subject identifiers and are never pruned.
 
+For fixed-policy PostgreSQL installations with local accounts, a separate
+[permanent deletion job](/docs/sharing-postgres#erase-a-local-users-sharing-data) removes
+attributable mutation retries and pseudonymizes the user's references in sharing audit rows.
+It leaves queued events and external copies untouched.
+
 ## For adapter authors
 
 `capturePruneSettledRecordsInput` (returns a `PruneSettledRecordsRequest`), `pruneCutoffs`, `pruneResult`,

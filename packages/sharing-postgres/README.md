@@ -513,6 +513,18 @@ A legacy row's `NULL` means unknown. A pruned key can appear again for another a
 transfer to the current owner writes a retry record without an audit event. Neither case permits
 a reliable backfill from history.
 
+### Permanent local user deletion
+
+For a fixed-policy, flat catalog using `createPostgresLocalIdentityAdapter`, transfer ownership
+first and commit the user's permanent disablement. A trusted server job can then call
+`await erasePostgresLocalUser({ sharing, tenantId, userId })` before removing the identity row.
+Supply all resource types in the original Sharing instance. The operation removes direct
+memberships, sent, received and consumed invitations, and the user's mutation retries.
+It pseudonymizes retained sharing references, including audit history, in the same transaction.
+Unattributed retries block the entire operation. Never reactivate the ID. See
+[scope, prerequisites and recovery](https://rolebook.dev/docs/sharing-postgres#erase-a-local-users-sharing-data)
+for supported adapters and copies that need separate handling.
+
 ### Pruning settled records
 
 `pruneSettledRecords()` implements the contract described in the `@rolebook/sharing` README. Each

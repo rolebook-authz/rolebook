@@ -135,7 +135,7 @@ const UNPAIRED_SURROGATE = /[\uD800-\uDFFF]/u;
 const MAX_TENANT_ID_LENGTH = 128;
 
 /** Own enumerable data properties of a plain object, limited to `allowed`; `undefined` otherwise. */
-function captureOwnData(
+export function captureOwnData(
 	value: unknown,
 	allowed: readonly string[],
 ): Record<string, unknown> | undefined {

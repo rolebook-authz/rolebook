@@ -13,7 +13,7 @@ const KEY = `(tenant_id, subject_type, id) = ($1, $2, $3)
  AND (tenant_id COLLATE "C", subject_type COLLATE "C", id COLLATE "C") = ($1, $2, $3)`;
 
 // Reject IDs the driver cannot encode as PostgreSQL text without losing identity.
-function validId(value: unknown): value is string {
+export function validLocalIdentityId(value: unknown): value is string {
 	return validOpaqueId(value) && !value.includes("\0") && !/[\uD800-\uDFFF]/u.test(value);
 }
 
@@ -37,12 +37,12 @@ export function createPostgresLocalIdentityLifecycle(options: {
 	readonly tenantId: string;
 }) {
 	const { tenantId } = options;
-	if (!validId(tenantId)) throw new TypeError("Invalid local identity tenant ID");
+	if (!validLocalIdentityId(tenantId)) throw new TypeError("Invalid local identity tenant ID");
 	const table = quoteIdentifier(options.table);
 
 	function key(subject: ResourceRef) {
 		const { type, id } = trustedResource(subject).ref;
-		if (!validId(id)) throw new TypeError("Invalid local identity subject ID");
+		if (!validLocalIdentityId(id)) throw new TypeError("Invalid local identity subject ID");
 		return [tenantId, type, id] as const;
 	}
 
