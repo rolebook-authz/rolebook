@@ -13,7 +13,7 @@ controls which posts to select and how to order them.
 
 Use the original `createSharing` or `createVersionedSharing` instance and its exact project adapter.
 The adapter needs the [strict page configuration](/docs/sharing/listing#what-a-consistent-page-requires),
-including a checked `createPgExecutor(pool)` and a text tenant key. A versioned policy store must
+including a checked `createPgExecutor(pool)`. A versioned policy store must
 share that executor object. An app using postgres.js elsewhere can dedicate a checked `pg` pool
 to the whole protected read.
 
@@ -52,6 +52,8 @@ const posts = await reader.read(
 // Only now send the buffered posts to the client.
 ```
 
+For a native UUID tenant key, set `tenantSqlType: "uuid"` and pass the canonical lowercase,
+hyphenated tenant ID in `context`. An alias fails before the callback.
 For native UUID project IDs, set `resourceSqlType: "uuid"` and use
 `p.project_id = ANY($2::uuid[])` in the callback. The IDs in `tx.resourceIds` are canonical
 lowercase, hyphenated strings. Binding the array as `uuid[]` keeps the column index usable.

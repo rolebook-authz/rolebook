@@ -95,16 +95,19 @@ test("construction evidence follows the actual page, fence and policy bindings",
 			invitationTokens,
 			requireCapabilities: ["listing"] as const,
 		};
-		expect(createSharing(build())).toBeDefined();
-		const uuidResource = { ...resource, resourceSqlType: "uuid" as const };
-		expect(createSharing(build({ resource: uuidResource }))).toBeDefined();
+		for (const tenantSqlType of ["text", "uuid"] as const) {
+			for (const resourceSqlType of ["text", "uuid"] as const) {
+				const descriptor = { ...resource, tenantSqlType, resourceSqlType };
+				expect(createSharing(build({ resource: descriptor }))).toBeDefined();
+				expect(() =>
+					createSharing(build({ executor: new Proxy(executor, {}), resource: descriptor })),
+				).toThrow(RolebookConfigurationError);
+			}
+		}
 		for (const override of [
-			{ executor: new Proxy(executor, {}) },
-			{ executor: new Proxy(executor, {}), resource: uuidResource },
 			{ lockEligibleSubjects: undefined as never },
 			{ lockEligibleSubjects: async () => true },
 			{ pageIdentity: { source: { ...source }, resolver: projection.identity } },
-			{ resource: { ...resource, tenantSqlType: "uuid" as const } },
 		])
 			expect(() => createSharing(build(override))).toThrow(RolebookConfigurationError);
 		expect(

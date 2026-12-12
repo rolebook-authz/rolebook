@@ -314,7 +314,7 @@ function listingCases(
 		}
 	}, 30_000);
 
-	function fixture() {
+	function fixture(inspect?: (rows: Record<string, unknown>[]) => void) {
 		const candidates: Statement[] = [];
 		const identityReads: string[] = [];
 		const executor = createPgExecutor({
@@ -327,7 +327,9 @@ function listingCases(
 					async query(sql, values = []) {
 						if (/\bAS (candidate|hinted)\b/.test(sql)) candidates.push({ sql, values });
 						if (sql.includes("identity_projection")) identityReads.push(sql);
-						return client.query(sql, values);
+						const result = await client.query(sql, values);
+						inspect?.(result.rows);
+						return result;
 					},
 				};
 			},
@@ -561,5 +563,61 @@ suite("PostgreSQL listing with text tenants", () => {
 	for (const key of ["text", "uuid"] as const)
 		describe(`${key} resources`, () => {
 			listingCases("text", key);
+		});
+});
+
+suite("PostgreSQL listing with UUID tenants", () => {
+	for (const key of ["text", "uuid"] as const)
+		describe(`${key} resources`, () => {
+			const fixture = listingCases("uuid", key);
+			for (const marker of ["assignments", "is_public", "incarnation_id", "role"]) {
+				test(`noncanonical UUID tenant in ${marker} evidence fails the entire page`, async () => {
+					let changed = false;
+					const { tenant } = fixture((rows) => {
+						const row = rows.find(
+							(item) => item.tenant_id === primary && Object.hasOwn(item, marker),
+						);
+						if (row) {
+							row.tenant_id = primary.toUpperCase();
+							changed = true;
+						}
+					});
+					await expect(
+						tenant(primary).listAccessible({ ...read, limit: 10 }),
+					).rejects.toMatchObject({
+						code: "ACCESS_LISTING_UNAVAILABLE",
+						reason: marker === "assignments" ? "identity_evidence_missing" : "snapshot_unavailable",
+					});
+					expect(changed).toBe(true);
+				});
+			}
+			test("noncanonical UUID tenants cannot list or invoke application SQL", async () => {
+				const { tenant, reader, candidates, identityReads } = fixture();
+				for (const tenantId of [
+					primary.toUpperCase(),
+					`{${primary}}`,
+					primary.replaceAll("-", ""),
+					"malformed-uuid",
+				]) {
+					const bound = tenant(tenantId);
+					const refusal = {
+						code: "HIERARCHY_UNAVAILABLE",
+						reason: "profile_mismatch",
+					};
+					await expect(bound.listAccessible({ ...read, limit: 1 })).rejects.toMatchObject(refusal);
+					await expect(bound.listAccess({ type: "project", limit: 1 })).rejects.toMatchObject(
+						refusal,
+					);
+					let called = false;
+					await expect(
+						reader.read({ ...read, context: { tenantId, actor } }, async () => {
+							called = true;
+						}),
+					).rejects.toMatchObject(refusal);
+					expect(called).toBe(false);
+				}
+				expect(candidates).toHaveLength(0);
+				expect(identityReads).toHaveLength(0);
+			});
 		});
 });

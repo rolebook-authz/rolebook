@@ -104,7 +104,7 @@ that cannot provide them is refused with a reason; it does not degrade.
 | Adapter | A page is | Requires |
 | --- | --- | --- |
 | In-memory | A copy of the tenant's resources taken in one synchronous turn, with the adapter clock | Nothing further for storage. See the identity and eligibility notes below. |
-| PostgreSQL | One `SERIALIZABLE READ ONLY` transaction on one connection | The checked [`createPgExecutor(pool)`](/docs/sharing-postgres/api#createpgexecutor) executor, a text tenant key and a text or native UUID resource ID. |
+| PostgreSQL | One `SERIALIZABLE READ ONLY` transaction on one connection | The checked [`createPgExecutor(pool)`](/docs/sharing-postgres/api#createpgexecutor) executor with each key column independently declared as text or native UUID. |
 | SQLite | A read-only transaction on one worker connection over a file-backed WAL database | The adapter is built on the worker-backed [`createBunSqliteQueryExecutor()`](/docs/sharing-sqlite/api#createbunsqlitequeryexecutor) executor (Bun only). |
 
 These executors are recognized by provenance: the adapter checks that its executor is the object the named
@@ -116,13 +116,18 @@ pages by implementing the optional `runConsistentPage`; without it every listing
 executor and configuration requirements; [named authorized queries](/docs/sharing/authorized-queries) and
 [protected writes](/docs/sharing-postgres/protected-updates), for example, also require specific executors.
 
-### PostgreSQL UUID resource IDs
+### PostgreSQL UUID keys
 
-Set `resourceSqlType: "uuid"` on the [resource descriptor](/docs/sharing-postgres#2-a-resource-descriptor)
-when the resource ID column is a native PostgreSQL `uuid`. Leave `tenantSqlType` at its default
-for a `text` or `varchar` tenant column. A native UUID tenant is still outside this listing profile.
+Choose each key type independently on the [resource descriptor](/docs/sharing-postgres#2-a-resource-descriptor).
+For a native PostgreSQL `uuid` column, set `tenantSqlType: "uuid"` for the tenant key or
+`resourceSqlType: "uuid"` for the resource ID. Set both when both columns are UUIDs.
+Leave the setting at its default for a `text` or `varchar` column.
 Both listing methods and the [authorized key reader](/docs/sharing-postgres/authorized-keys) use
 the same descriptor. You can require `"listing"` at startup with this configuration.
+
+Pass a native UUID tenant ID in lowercase, hyphenated form. A noncanonical tenant ID fails with
+`HIERARCHY_UNAVAILABLE` and reason `profile_mismatch` before Rolebook reads identity or tenant
+data, even on a flat tenant. This keeps policy, identity, cursor and storage keys identical.
 
 Use canonical lowercase, hyphenated UUID strings in policy assignments and resource references.
 PostgreSQL may locate a row from an alternate spelling in a candidate hint. Core still compares

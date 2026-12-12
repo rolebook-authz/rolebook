@@ -87,8 +87,10 @@ These run with tenant-only RLS on the application table when the transaction com
   `applyMutation`, and `withLifecycleTransaction` wrapping `initializeResourceInTransaction`,
   `resourceDeletedInTransaction`, or a `resourceMovedInTransaction` whose source and destination
   are the same canonical tenant (including equivalent UUID spellings).
-- Strict listing pages and the authorized key reader with a text tenant key and a text or
-  native UUID resource ID. Set `resourceSqlType: "uuid"` for the latter.
+- Strict listing pages and the authorized key reader with any combination of text and UUID keys.
+  Set `tenantSqlType: "uuid"` or `resourceSqlType: "uuid"` for each native UUID column.
+  Pass a UUID tenant ID to Rolebook in canonical lowercase, hyphenated form. The UUID policy
+  casts the RLS setting to `uuid`, so that setting can use an equivalent spelling.
 - `createPostgresAuthorizedQueries`, only over text tenant and resource ID columns. The
   factory refuses any other adapter.
 - Protected writes: `withManagedUpdate`, `withManagedUpdates` and the `withAuthorizedTransaction`

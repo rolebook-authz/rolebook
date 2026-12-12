@@ -246,8 +246,8 @@ the listed ones; an unlisted column arrives as `undefined`.
   A `uuid` column accepts PostgreSQL's input forms (case variants, braces, missing hyphens) on the
   adapter's direct methods and returns the canonical lowercase hyphenated form. The sharing module
   compares resource IDs exactly as given, so always pass it the canonical form.
-  [Strict listings](/docs/sharing/listing#postgresql-uuid-resource-ids) support a UUID resource
-  column with a text or varchar tenant column. Set `resourceSqlType: "uuid"` in the descriptor.
+  [Strict listings](/docs/sharing/listing#postgresql-uuid-keys) support either or both keys as
+  native UUIDs. A UUID tenant ID must be canonical even for tenants without a hierarchy.
 </Callout>
 
 ## 3. Fences and the adapter

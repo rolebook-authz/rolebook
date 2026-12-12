@@ -3,7 +3,7 @@ import { canonicalPostgresId, type PostgresAdapterContext, validPostgresId } fro
 
 /** Construction and the strict page runner must admit the same descriptors. */
 export function supportsListingKeys(context: PostgresAdapterContext): boolean {
-	return context.tenantSqlType === "text" && context.tenantColumn !== context.idColumn;
+	return context.tenantColumn !== context.idColumn;
 }
 
 /**

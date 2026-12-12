@@ -63,6 +63,7 @@ import { getPostgresPolicyAuthority, type PostgresPolicyAuthority } from "./poli
 import { listCandidatesInTransaction, readQueryAccessBatchInTransaction } from "./reads.js";
 import type { ParameterizedSqlExecutor, SerializablePostgresTransaction } from "./sql.js";
 import type { PostgresAdapterContext } from "./statements.js";
+import { requireTenantKey } from "./tenant-key-codec.js";
 
 // Only an original page from this adapter can supply the query used for an authorized key read.
 const pageTransactions = new WeakMap<
@@ -197,6 +198,9 @@ export function postgresPageBackend(
 		prepare(input: CapturedPageInput) {
 			if (!isCheckedPgExecutor(context.sql) || !supportsListingKeys(context))
 				pageUnavailable("capability_missing");
+			// A UUID alias must never address canonical storage under a different identity,
+			// policy, hierarchy or cursor key. Check before opening the identity bracket.
+			if (context.tenantSqlType === "uuid") requireTenantKey(input.tenantId, "uuid");
 			if (typeof eligibility !== "function") pageUnavailable("identity_evidence_missing");
 			policyAuthority(input);
 			return {
