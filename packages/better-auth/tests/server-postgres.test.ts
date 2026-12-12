@@ -75,10 +75,7 @@ async function hold(statement: string, values: readonly unknown[]) {
 	};
 }
 
-// Every test runs on both storage arms: Better Auth's built-in Kysely database on the pool, and Better
-// Auth on Drizzle through `createDrizzlePostgresAuthBinding()` with the kit on `{ pool, authBinding }`.
-// Teams and a custom executor exist on the Kysely arm only (the Drizzle arm refuses teams and builds
-// its own executor).
+// Run shared tests on Kysely, Drizzle and Prisma. Only Kysely supports teams and a custom executor.
 const eachArm = describe.skipIf(POSTGRES_URL === undefined).each(ARMS);
 
 eachArm("PostgreSQL 18 (%s): plugin, migrations and fences", (arm) => {
@@ -86,7 +83,7 @@ eachArm("PostgreSQL 18 (%s): plugin, migrations and fences", (arm) => {
 	test(
 		"PostgreSQL owner handover checks the revision and preserves stored ownership after removal",
 		async () => {
-			await withSetup({ checked: true }, async (setup) =>
+			await withSetup({ arm, checked: true }, async (setup) =>
 				expectOwnerHandover(setup.kit, await world(setup)),
 			);
 		},

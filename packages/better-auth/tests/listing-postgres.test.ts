@@ -99,8 +99,7 @@ async function world(setup: PgSetup) {
 	return { alice, bob, carol, dave, aliceUser, bobUser, carolUser, daveUser, acme, beta, grant };
 }
 
-// The first test runs on both storage arms (Better Auth's built-in database, and Better Auth on
-// Drizzle with the kit on `{ pool, authBinding }`); teams exist on the Kysely arm only.
+// The first test runs on Kysely, Drizzle and Prisma. Only Kysely supports teams.
 describe.skipIf(POSTGRES_URL === undefined).each(ARMS)(
 	"PostgreSQL 18 (%s): strict listing through the plugin",
 	(arm) => {
