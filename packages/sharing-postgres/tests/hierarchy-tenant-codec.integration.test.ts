@@ -215,6 +215,7 @@ async function codecFixture(label = "codec") {
 		executor,
 		resource: descriptor,
 		lockEligibleSubjects: async () => true,
+		readEligibleSubjects: async () => ({ eligible: true, expiryDependencies: [] }),
 	});
 	const store = createPostgresHierarchyStore({ executor, profile, policyStore });
 	const enroll = (tenantId: string) =>
@@ -489,7 +490,7 @@ postgresTest(
 );
 
 postgresTest(
-	"C0-1: enrolled alias and repair_required header — execute raises the exact HierarchyUnavailableError(profile_mismatch) before any generic identity, resource, planner, token or callback work (uuid page is static capability_missing)",
+	"C0-1: UUID pages and commands refuse enrolled aliases and a damaged codec header before generic identity or resource reads",
 	async () => {
 		const fx = await codecFixture();
 		try {
@@ -515,17 +516,11 @@ postgresTest(
 			const check = async (tenantId: string) => {
 				fx.calls.length = 0;
 				fx.trace.length = 0;
-				// PG strict pages serve text tenant/resource columns only: for this uuid-tenant family a
-				// page is the STATIC capability_missing refusal (no I/O, no identity), so an enrolled
-				// uuid alias can never reach page routing. The text-tenant repair_required page case is
-				// in hierarchy-public-reads.integration.test.ts.
-				const page = await refusal(fx.listAccessible(tenantId));
-				expect(page).toMatchObject({
-					code: "ACCESS_LISTING_UNAVAILABLE",
-					reason: "capability_missing",
-				});
-				expect(fx.trace).toEqual([]);
-				for (const attempt of [() => fx.grant(tenantId), () => accept(tenantId)]) {
+				for (const attempt of [
+					() => fx.listAccessible(tenantId),
+					() => fx.grant(tenantId),
+					() => accept(tenantId),
+				]) {
 					const outcome = await refusal(attempt());
 					// The original typed tenant refusal: never ACCESS_LISTING_UNAVAILABLE /
 					// snapshot_unavailable, never a 200-style mutation result.
@@ -540,6 +535,23 @@ postgresTest(
 				expect(pastTenantBoundary()).toEqual([]);
 				expect(await fx.members()).toBe(membersBefore);
 			};
+			// A canonical flat tenant can use bracketed identity on the same adapter.
+			fx.calls.length = 0;
+			const page = await fx.listAccessible(FLAT);
+			expect(page.resources.map((item) => item.resource.id)).toEqual([DOC]);
+			expect(fx.calls).toEqual([`page:${FLAT}:owner`, `page:${FLAT}:owner`]);
+			fx.calls.length = 0;
+			// Strict pages require a canonical UUID even on flat storage. An enrolled
+			// tenant cannot fall back to this adapter's generic identity either.
+			for (const tenantId of [FLAT_UPPER, "malformed-uuid", ENR]) {
+				const error = await refusal(fx.listAccessible(tenantId));
+				expect(error).toBeInstanceOf(HierarchyUnavailableError);
+				expect(error).toMatchObject({
+					code: "HIERARCHY_UNAVAILABLE",
+					reason: tenantId === ENR ? "enrolled" : "profile_mismatch",
+				});
+			}
+			expect(fx.calls).toEqual([]);
 			// 1. Enrolled canonical tenant addressed by an uppercase alias.
 			await check(ENR_UPPER);
 			// 2. TEST-ONLY tamper: header repair_required (profile-wide) — also for a flat tenant.

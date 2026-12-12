@@ -172,8 +172,10 @@ which read each page in one `SERIALIZABLE READ ONLY` transaction:
   `TypeError` when the adapter is created.
 
 Listing requires the original [`createPgExecutor(pool)`](#createpgexecutor) executor and distinct key
-columns. Use a text tenant key and set `resourceSqlType: "uuid"` for a native UUID resource ID.
-The default `"text"` descriptor accepts `text` and `varchar`. Unsupported executors or key profiles
+columns. Set `tenantSqlType` and `resourceSqlType` independently to `"uuid"` for native UUID keys.
+The default `"text"` descriptor accepts `text` and `varchar`. A noncanonical UUID tenant key
+fails with `HIERARCHY_UNAVAILABLE` (`profile_mismatch`) before identity resolution.
+[Named queries](#named-authorized-queries) still require text keys. Unsupported executors or key profiles
 answer `capability_missing`. The page reads its clocks as `timestamptz` values, which the pool
 must decode as finite `Date` objects (the node-postgres default); a custom `timestamptz` type parser that
 returns anything else makes every page `snapshot_unavailable`. An adapter `clock` does not apply to listing

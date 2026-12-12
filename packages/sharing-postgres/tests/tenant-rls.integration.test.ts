@@ -319,14 +319,14 @@ suite("tenant-only PostgreSQL RLS coexistence", () => {
 			lockEligibleSubjects: projection.lockEligibleSubjects,
 			revalidateAuthorizationFacts: projection.revalidateAuthorizationFacts,
 		};
-		docAdapter = createPostgresSharingAdapter({
+		const listing = {
 			...common,
-			resource: docDescriptor,
 			pageIdentity: { source: identity, resolver: projection.identity },
 			readEligibleSubjects: projection.readEligibleSubjects,
-		});
+		};
+		docAdapter = createPostgresSharingAdapter({ ...listing, resource: docDescriptor });
 		qdocAdapter = createPostgresSharingAdapter({ ...common, resource: qdocDescriptor });
-		udocAdapter = createPostgresSharingAdapter({ ...common, resource: udocDescriptor });
+		udocAdapter = createPostgresSharingAdapter({ ...listing, resource: udocDescriptor });
 		mdocAdapter = createPostgresSharingAdapter({ ...common, resource: mdocDescriptor });
 		sharing = await createVersionedSharing({
 			definition: defineSharing({
@@ -1437,6 +1437,25 @@ ORDER BY 1`,
 		const cross = crypto.randomUUID();
 		await seedUuid(same);
 		await seedUuid(cross);
+		const bound = facade(UUID_TENANT, owner);
+		const listings = [
+			() => bound.listAccessible({ type: "udoc", action: "read", limit: 50 }),
+			() => bound.listAccess({ type: "udoc", limit: 50 }),
+		];
+		// The authority key stays canonical. Only the RLS setting is cast by the UUID policy.
+		for (const list of listings) {
+			for (const setting of [UUID_TENANT, UUID_TENANT_ALIAS]) {
+				const page = await as(setting, async () =>
+					(await list()).resources.map((item) => item.resource.id),
+				);
+				expect(page.sort()).toEqual([same, cross].sort());
+			}
+			for (const setting of [undefined, UUID_OTHER_TENANT])
+				await expect(as(setting, async () => await list())).rejects.toMatchObject({
+					code: "ACCESS_LISTING_UNAVAILABLE",
+					reason: "snapshot_unavailable",
+				});
+		}
 		// The UUID policy casts the setting, so an equivalent spelling in the context is the same tenant.
 		expect(
 			await as(UUID_TENANT_ALIAS, () =>
