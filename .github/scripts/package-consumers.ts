@@ -672,6 +672,7 @@ export async function verifyPackageConsumers(options: {
 		const names = new Set(selected.map((pkg) => pkg.name));
 		const candidate = await queryCoreVersion(root, names);
 		const core = byName.get("@rolebook/core");
+		// Check the same Core version that the disposable consumer tarball will contain.
 		if (candidate && core) core.manifest.version = candidate;
 		if (!skipped) {
 			failures.push(...peerRangeFailures(selected, matrix.externalPeers));

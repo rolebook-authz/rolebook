@@ -66,6 +66,8 @@ function checkImports(files: Map<string, string>, dependencies: readonly string[
 		for (const specifier of specifiers(contents)) {
 			if (specifier.startsWith(".") || /^(node|bun):/.test(specifier)) continue;
 			const { name, subpath } = packageOf(specifier);
+			// Generated projects support Core 1.0, which predates the query analysis entry.
+			expect(specifier).not.toBe("@rolebook/core/query-analysis");
 			if (name.startsWith("@rolebook/"))
 				expect({ specifier, exported: EXPORTS.get(name)?.includes(subpath) }).toEqual({
 					specifier,
@@ -294,8 +296,8 @@ describe("init recipes", () => {
 
 /**
  * The release planner lives outside the package. It runs in its own Bun process, so this package's
- * coverage measures only the package: `releases()` answers the planned releases, and `covers()`
- * answers, for each `[range, version]` pair, whether the planner's `rangeCovers` admits it.
+ * coverage measures only the package. Run the semver checks there too, using the planner's
+ * range semantics and the repository's semver dependency.
  */
 const PLANNER = join(REPO, ".github/scripts/release-plan.ts");
 function inPlanner<T>(body: string, input: unknown = null): T {
@@ -323,12 +325,19 @@ describe("init recipe ranges", () => {
 			`const { rmSync } = await import("node:fs"); const { document, staging } = await planner.loadReleasePlan(${JSON.stringify(REPO)}); rmSync(staging, { recursive: true, force: true }); console.log(JSON.stringify(document.releases.map(({ name, newVersion, peerUpdates }) => ({ name, newVersion, peerUpdates }))));`,
 		);
 		const planned = new Map(releases.map((release) => [release.name, release]));
-		const inventory = new Map<string, string>(
-			(
-				JSON.parse(readFileSync(join(REPO, ".github/ci/release-inventory.json"), "utf8")) as {
-					packages: { name: string; latestPublished: string }[];
-				}
-			).packages.map((entry) => [entry.name, entry.latestPublished]),
+		// An unrelated compatible release need not change init. A recipe can resolve to its
+		// minimum or a compatible published version as well as the planned version.
+		const candidates = inPlanner<Record<string, string[]>>(
+			`const { minVersion } = await import("semver");
+			const { packages } = await Bun.file(".github/ci/release-inventory.json").json();
+			const published = new Map(packages.map(p => [p.name, p.latestPublished]));
+			console.log(JSON.stringify(Object.fromEntries(Object.entries(input).map(([name, range]) => {
+				const versions = [minVersion(range).version];
+				const latest = published.get(name);
+				if (latest && planner.rangeCovers(range, latest)) versions.push(latest);
+				return [name, versions];
+			}))));`,
+			PACKAGE_RANGES,
 		);
 		/** Each package's version and published peers once the planned release is out. */
 		const released = new Map<string, { version: string; peers: Record<string, string> }>();
@@ -360,9 +369,7 @@ describe("init recipe ranges", () => {
 			peers: {},
 		});
 		const problems: string[] = [];
-		// Each check is a [range, version] pair the planner answers, and the problem if it answers
-		// `covers` (false: the range must cover the version; true: it must not).
-		const checks: { pair: readonly [string, string]; covers: boolean; problem: string }[] = [];
+		const checks: { pair: readonly [string, string]; problem: string }[] = [];
 		for (const auth of ["better-auth", "clerk", "workos", "custom"] as const)
 			for (const db of ["postgres", "sqlite"] as const)
 				for (const react of [false, true])
@@ -388,26 +395,16 @@ describe("init recipe ranges", () => {
 							}
 							checks.push({
 								pair: [range, target.version],
-								covers: false,
 								problem: `${name} ${range} does not cover the planned ${target.version}`,
 							});
-							// A version already on npm that is not the planned one predates the release
-							// the recipe is written for, so the range must not resolve to it.
-							const published = inventory.get(name);
-							if (planned.has(name) && published !== undefined)
-								checks.push({
-									pair: [range, published],
-									covers: true,
-									problem: `${name} ${range} still resolves to the published ${published}`,
-								});
 							for (const [peer, peerRange] of Object.entries(target.peers)) {
 								if (!names.includes(peer)) continue;
 								const installed = released.get(peer)?.version as string;
-								checks.push({
-									pair: [peerRange, installed],
-									covers: false,
-									problem: `${name}@${target.version} needs ${peer} ${peerRange}, but the recipe installs ${installed}`,
-								});
+								for (const version of new Set([installed, ...(candidates[peer] ?? [])]))
+									checks.push({
+										pair: [peerRange, version],
+										problem: `${name}@${target.version} needs ${peer} ${peerRange}, but the recipe allows ${version}`,
+									});
 							}
 						}
 					}
@@ -417,7 +414,7 @@ describe("init recipe ranges", () => {
 		);
 		expect(answers.length).toBe(checks.length);
 		checks.forEach((check, index) => {
-			if (answers[index] === check.covers) problems.push(check.problem);
+			if (!answers[index]) problems.push(check.problem);
 		});
 		expect([...new Set(problems)]).toEqual([]);
 	});
