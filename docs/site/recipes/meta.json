@@ -1,4 +1,4 @@
 {
 	"title": "Recipes",
-	"pages": ["acl", "independent-groups", "http-authorization", "orm-coexistence"]
+	"pages": ["acl", "independent-groups", "owner-handover", "http-authorization", "orm-coexistence"]
 }

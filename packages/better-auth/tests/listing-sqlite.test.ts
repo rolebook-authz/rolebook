@@ -17,6 +17,7 @@ import {
 	signUp,
 	sqliteSetup,
 } from "./harness.js";
+import { expectOwnedBeforeRemoval } from "./owner-handover.js";
 
 afterAll(cleanupAll);
 
@@ -79,6 +80,7 @@ test(
 		await seed(acme.id, "p1", aliceUser.id);
 		await seed(acme.id, "p2", aliceUser.id);
 		await seed(beta.id, "q1", carolUser.id);
+		await expectOwnedBeforeRemoval(setup.kit, acme.id, aliceUser.id, beta.id);
 
 		// The page identity is the very identity Sharing resolves with.
 		const binding = kitIdentityBinding(setup.kit);

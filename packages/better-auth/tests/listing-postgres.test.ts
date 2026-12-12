@@ -9,6 +9,7 @@ import { describe, expect, test } from "bun:test";
 import { kitIdentityBinding } from "../src/factory.js";
 import { type IdentityReadPath, observeIdentityReads } from "../src/identity.js";
 import { Agent, createOrganization, inviteAndAccept, setActive, signUp } from "./harness.js";
+import { expectOwnedBeforeRemoval } from "./owner-handover.js";
 import { POSTGRES_URL, type PgSetup, pgSetup } from "./pg.js";
 
 const TIMEOUT = 60_000;
@@ -106,6 +107,7 @@ describe.skipIf(POSTGRES_URL === undefined)(
 			async () => {
 				await withSetup({ checked: true }, async (setup) => {
 					const w = await world(setup);
+					await expectOwnedBeforeRemoval(setup.kit, w.acme.id, w.aliceUser.id, w.beta.id);
 					const binding = kitIdentityBinding(setup.kit);
 					expect(binding?.pageSource).toBe(binding?.sharingIdentity as object);
 					// Every identity read of a page goes through the page transaction, none through the kit's

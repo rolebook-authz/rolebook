@@ -225,14 +225,22 @@ resource types and actions.
 
 ### Member removal
 
+**Before removal or voluntary departure**, use the [ownership handover recipe](https://rolebook.dev/docs/recipes/owner-handover)
+for PostgreSQL or SQLite. Page through the user's stored ownership with `createOwnerInventory`
+and the kit's adapters. Complete authorized transfers while the owner can still act. Neither kit
+configures Sharing governance. For a strict policy, block departure on incomplete inventory
+(including enrolled tenants) and prevent incoming ownership through the final check and removal.
+Throw an `APIError` in `organizationHooks.beforeRemoveMember` to stop `/organization/remove-member`.
+Guard `/organization/leave` separately before deletion because it skips that hook.
+
 Every operation rechecks current organization membership, so a removed user loses access at once.
 Their resource membership rows would otherwise stay and apply again if the same user were added back.
 By default the plugin revokes them after Better Auth's `/organization/remove-member` and
 `/organization/leave` (HTTP or `auth.api`), with `removeMemberAccess(kit, { organizationId, userId })`:
 one ordinary `revokeMember` per resource, run as the resource's owner, guarded by
 `expectedSharingRevision` and a non-membership recheck so delayed cleanup never revokes a rejoined
-member's access, and audited as `member.revoked`. Resources the user owns are counted and left
-alone; transfer them. The removal has already committed, so refused revocations and per-type
+member's access, and audited as `member.revoked`. The `owned` count reports resources still owned
+by the user. Cleanup leaves ownership unchanged. Removal has already committed, so refused revocations and per-type
 failures (including hierarchy-enrolled tenants where direct flat adapter enumeration throws
 `HierarchyUnavailableError`) go to `onInternalError` without aborting remaining resource types or
 changing Better Auth's answer. A member row deleted any other way runs no hook: call
