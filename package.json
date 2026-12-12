@@ -68,6 +68,8 @@
 		"lint:workflows": "bun .github/scripts/workflow-lint-cli.ts",
 		"changeset": "bun .github/scripts/release-plan-cli.ts add",
 		"changeset:check": "bun .github/scripts/changeset-check-cli.ts",
+		"release:orchestrate": "bun scripts/release/promote.ts",
+		"release:audit": "bun scripts/release/audit.ts",
 		"release:status": "bun .github/scripts/release-plan-cli.ts status",
 		"release:prepare": "bun .github/scripts/release-plan-cli.ts prepare"
 	},

@@ -11,6 +11,8 @@
 
 <!-- For developer-visible changes, link the affected docs/site/ pages. If a fix restores the documented behavior, link the existing section and explain why it still applies. -->
 
+<!-- Runtime changes need docs/site and skills updates or a rationale for each unaffected surface in the changeset. See docs/RELEASING.md#pull-request-coverage. -->
+
 ## Verification
 
 <!-- List the commands you ran (for example `bun run check`, `bun run typecheck`, `bun run build`, package tests). -->

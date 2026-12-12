@@ -1,0 +1,441 @@
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	readdirSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { publishRelease, type ReleasePlan } from "../../.github/scripts/npm-publish";
+import { loadReleasePlan, prepareRelease } from "../../.github/scripts/release-plan";
+import { audit, baseline, checkOutput } from "./audit";
+import { api, gh, git, head, run, scan } from "./io";
+import {
+	core,
+	checkRun,
+	type Run,
+	website,
+	skills,
+	inventoryPath,
+	installPath,
+	recordRelease,
+	requireSha,
+	read,
+	write,
+	validatePaths,
+} from "./policy";
+import { approvedRun, digest, fetchJson, inspectTarballs, versions } from "./registry";
+import { assertReviewed, clone, propose, tag, unchanged } from "./repositories";
+
+const root = join(import.meta.dir, "../..");
+type Snapshot = {
+	sha: string;
+	site: string;
+	bundle: string;
+	digest: string;
+	kind: "docs" | "publish";
+	run?: string;
+};
+type Inventory = {
+	packages: { directory: string; name: string; latestPublished: string | null }[];
+};
+const storage = join(homedir(), ".local/state/rolebook-releases");
+async function status(dir: string) {
+	const loaded = await loadReleasePlan(dir);
+	rmSync(loaded.staging, { recursive: true, force: true });
+	return loaded.document;
+}
+async function registryBaseline(dir: string) {
+	for (const row of read<Inventory>(join(dir, inventoryPath)).packages) {
+		if (row.latestPublished === null) continue;
+		const latest = await fetchJson(
+			`https://registry.npmjs.org/${encodeURIComponent(row.name)}/latest`,
+		);
+		if (latest.name !== row.name || latest.version !== row.latestPublished)
+			throw new Error(
+				`${
+					row.name
+				} differs from the release inventory. Reconcile or resume the previous release first.`,
+			);
+	}
+}
+export function testInstall(tmp: string, out: string, sha: string) {
+	const tarballs = inspectTarballs(out, sha);
+	const consumer = join(tmp, "install");
+	mkdirSync(consumer);
+	try {
+		write(join(consumer, "package.json"), { private: true });
+		run(consumer, [
+			"npm",
+			"install",
+			"--no-audit",
+			"--no-fund",
+			"--ignore-scripts",
+			"--strict-peer-deps",
+			"--registry=https://registry.npmjs.org",
+			...tarballs.map((t) => t.tarballPath),
+		]);
+		for (const t of tarballs) {
+			const pkg = read<{ version: string }>(join(consumer, "node_modules", t.name, "package.json"));
+			if (pkg.version !== t.version) throw new Error(`Wrong installed version for ${t.name}`);
+		}
+	} finally {
+		rmSync(consumer, { recursive: true, force: true });
+	}
+}
+export function applyRecord(dir: string, artifacts: string, date: string) {
+	const plan = read<ReleasePlan>(join(artifacts, "release-plan.json"));
+	git(dir, "apply", "--index", "--whitespace=nowarn", join(artifacts, "release.patch"));
+	const files = git(dir, "diff", "--cached", "--name-only", "--no-renames", "-z")
+		.split("\0")
+		.filter(Boolean);
+	const dirs = read<Inventory>(join(dir, inventoryPath)).packages.map((p) => p.directory);
+	validatePaths(files, dirs);
+	for (const file of files.filter((f) => f.endsWith("CHANGELOG.md"))) {
+		const path = join(dir, file);
+		writeFileSync(
+			path,
+			`${readFileSync(path, "utf8")
+				.replace(/[ \t]+$/gm, "")
+				.trimEnd()}\n`,
+		);
+		git(dir, "add", "--", file);
+	}
+	if (readdirSync(join(dir, ".changeset")).some((f) => f.endsWith(".md") && f !== "README.md"))
+		throw new Error("Unconsumed changesets");
+	recordRelease(dir, plan, date);
+	git(dir, "add", "--", inventoryPath, installPath);
+	git(dir, "diff", "--cached", "--check");
+	run(dir, ["bun", ".github/scripts/check-manifest-lock.ts"]);
+}
+
+async function promoteSkills(tmp: string, source: string, snapshot: Snapshot) {
+	const dir = clone(tmp, skills, snapshot.bundle);
+	run(source, ["bun", "run", "--cwd", "skills", "release-check"]);
+	run(source, ["bun", "skills/scripts/publish.ts", dir]);
+	git(dir, "add", "-A");
+	const version = read<{ bundleVersion: string }>(
+		join(source, "skills/.release/receipt.json"),
+	).bundleVersion;
+	if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error("Invalid skills version");
+	const current = JSON.parse(git(dir, "show", "HEAD:.plugin/plugin.json")).version;
+	const name = `v${version}`;
+	let commit = snapshot.bundle;
+	if (git(dir, "diff", "--cached", "--name-only")) {
+		if (Bun.semver.order(version, current) <= 0)
+			throw new Error("Bump skills/manifest.json and the skills guide before release");
+		commit = await propose(
+			dir,
+			skills,
+			snapshot.bundle,
+			`release/${name}`,
+			`Release Rolebook skills ${name}`,
+			`Verified the [agent skills](https://rolebook.dev/docs/agents/skills) against the published npm packages. Source ${git(
+				source,
+				"rev-parse",
+				"HEAD",
+			)}.`,
+		);
+	} else unchanged(skills, commit);
+	tag(dir, skills, name, commit);
+	return commit;
+}
+
+async function promoteSite(
+	tmp: string,
+	source: string,
+	snapshot: Snapshot,
+	record: string,
+	bundle: string,
+) {
+	const dir = clone(tmp, website, snapshot.site);
+	const pin = join(dir, "rolebook-source.json");
+	const config = read<{ repository: string; ref: string }>(pin);
+	if (config.repository !== core) throw new Error("Unexpected website source");
+	requireSha(config.ref);
+	write(pin, { ...config, ref: record });
+	const ci = { CI: "true" };
+	run(dir, ["bun", "ci"], ci);
+	for (const script of ["check", "test", "build"]) run(dir, ["bun", "run", script], ci);
+	checkOutput(dir, record);
+	run(dir, ["bun", "run", "build"], {
+		...ci,
+		LOCAL_PAGES: "products,cloud",
+		LOCAL_BUTTONS: "",
+		LOCAL_LINKS: "github",
+	});
+	const output = checkOutput(dir, record);
+	unchanged(core, record);
+	unchanged(skills, bundle);
+	git(dir, "add", "--", "rolebook-source.json");
+	let deploy = snapshot.site;
+	if (config.ref !== record)
+		deploy = await propose(
+			dir,
+			website,
+			snapshot.site,
+			`release/docs-${record}`,
+			`Promote Rolebook documentation ${record.slice(0, 12)}`,
+			`Pin the [documentation](https://rolebook.dev/docs) and generated agent guides to ${
+				record
+			}. Verified both navigation configurations, links, Markdown and LLM output.`,
+		);
+	unchanged(website, deploy);
+	const deadline = Date.now() + 10 * 60 * 1000;
+	for (;;) {
+		const result = api<{ statuses: { context: string; state: string }[] }>(
+			`repos/${website}/commits/${deploy}/status`,
+		);
+		const state = result.statuses.find((s) => s.context === "Vercel")?.state;
+		if (state === "failure" || state === "error") throw new Error("Production deployment failed");
+		if (state === "success") {
+			try {
+				const fingerprint = await audit(output);
+				run(source, ["bun", "run", "verify:release-content"]);
+				unchanged(core, record);
+				unchanged(skills, bundle);
+				unchanged(website, deploy);
+				write(baseline, { record, deploy, bundle, fingerprint });
+				return;
+			} catch (error) {
+				if (Date.now() >= deadline) throw error;
+				console.warn(String(error));
+			}
+		}
+		if (Date.now() >= deadline) throw new Error("Production deployment still pending");
+		await delay(20000);
+	}
+}
+
+async function start(
+	dir: string,
+	tmp: string,
+	kind: Snapshot["kind"],
+	sha: string,
+	major: boolean,
+	state: string,
+) {
+	unchanged(core, sha);
+	const plan = await status(dir);
+	if (kind === "publish") {
+		if (
+			!readFileSync(join(dir, ".github/workflows/npm-publish.yml"), "utf8").includes(
+				`run-name: Publish npm \${{ inputs.expected_sha }} (dry run \${{ inputs.dry_run }})`,
+			)
+		)
+			throw new Error("The selected source does not label live and dry runs");
+		const runs = api<{
+			workflow_runs: { status: string; head_sha: string; display_title: string }[];
+		}>(`repos/${core}/actions/workflows/npm-publish.yml/runs?branch=main&per_page=100`);
+		if (
+			runs.workflow_runs.some(
+				(r) =>
+					r.status !== "completed" ||
+					(r.head_sha === sha && r.display_title === `Publish npm ${sha} (dry run false)`),
+			)
+		)
+			throw new Error("Release already dispatched. Reconcile or resume it.");
+		const env = api<{ protection_rules: { type: string }[] }>(`repos/${core}/environments/Release`);
+		if (!env.protection_rules.some((r) => r.type === "required_reviewers"))
+			throw new Error("Missing Release reviewer gate");
+	}
+
+	if (kind === "docs" && plan.releases.length)
+		throw new Error(
+			"Pending npm changes. Promote a documentation-only revision without pending releases.",
+		);
+	if (kind === "publish" && !plan.releases.length) throw new Error("No package release planned");
+	if (plan.releases.some((r) => r.type === "major") && !major)
+		throw new Error("Review migration guidance and explicitly pass --major");
+	const snapshot: Snapshot = {
+		sha,
+		kind,
+		site: head(website),
+		bundle: head(skills),
+		digest: digest(plan),
+	};
+	await registryBaseline(dir);
+	unchanged(core, sha);
+	const pin = JSON.parse(
+		gh(
+			"api",
+			`repos/${website}/contents/rolebook-source.json?ref=${snapshot.site}`,
+			"-H",
+			"Accept: application/vnd.github.raw+json",
+		),
+	);
+	if (pin.repository !== core) throw new Error("Unexpected website source");
+	const from = requireSha(pin.ref);
+	git(dir, "merge-base", "--is-ancestor", from, sha);
+	scan(dir, git(dir, "log", "--format=%B", "-p", `${from}..${sha}`), "surface");
+	const changed = git(dir, "diff", "--name-only", from, sha).split("\n");
+	if (
+		kind === "docs" &&
+		changed.some((path) =>
+			/^(src\/|packages\/[^/]+\/(src\/|package\.json)|\.github\/ci\/release-inventory\.json)/.test(
+				path,
+			),
+		)
+	)
+		throw new Error(
+			"Runtime or inventory changed since the website pin. Review the release before promoting.",
+		);
+	const version = read<{ bundle: { version: string } }>(join(dir, "skills/manifest.json")).bundle
+		.version;
+	const current = JSON.parse(
+		gh(
+			"api",
+			`repos/${skills}/contents/.plugin/plugin.json?ref=${snapshot.bundle}`,
+			"-H",
+			"Accept: application/vnd.github.raw+json",
+		),
+	).version;
+	if (
+		changed.some((path) => /^skills\/(src\/|manifest\.json|public\/|shared\/)/.test(path)) &&
+		Bun.semver.order(version, current) <= 0
+	)
+		throw new Error("Skill inputs changed. Bump the bundle version and update the skills guide.");
+	run(dir, ["bun", "run", "verify:docs"]);
+	run(dir, ["bun", "run", "verify:skills"]);
+	if (kind === "publish") {
+		const out = join(tmp, "preview");
+		const prepared = await prepareRelease(dir, out);
+		if (digest(prepared) !== snapshot.digest) throw new Error("Plan changed");
+		scan(dir, readFileSync(join(out, "release.patch"), "utf8"), "surface");
+		await publishRelease({ releaseDir: out, expectedSha: sha, dryRun: true });
+		testInstall(tmp, out, sha);
+		applyRecord(dir, out, new Date().toISOString().slice(0, 10));
+		git(dir, "restore", "--source=HEAD", "--staged", "--worktree", "--", ".");
+	}
+	console.log("Candidate", snapshot, versions(plan));
+	unchanged(core, sha);
+	unchanged(website, snapshot.site);
+	unchanged(skills, snapshot.bundle);
+	mkdirSync(state);
+	write(join(state, "candidate.json"), snapshot);
+	if (kind === "publish") {
+		const url = gh(
+			"workflow",
+			"run",
+			"npm-publish.yml",
+			"-R",
+			core,
+			"--ref",
+			"main",
+			"-f",
+			`expected_sha=${sha}`,
+			"-f",
+			"dry_run=false",
+		);
+		console.log(url);
+		const id = /\/actions\/runs\/(\d+)/.exec(url)?.[1];
+		if (!id) throw new Error("Dispatch outcome unknown. Find the exact run ID, then resume.");
+		snapshot.run = id;
+		write(join(state, "candidate.json"), snapshot);
+	}
+	return snapshot;
+}
+
+export async function main(args: string[]) {
+	const [cmd, raw, option, ...extra] = args;
+	if (cmd === "plan" && args.length === 1) {
+		const daily = join(storage, "audit-status.json");
+		if (existsSync(daily) && read<{ error: string }>(daily).error)
+			console.warn("The latest daily audit failed. Inspect audit-status.json.");
+		if (!existsSync(daily) || Date.now() - read<{ at: number }>(daily).at > 36 * 3600000)
+			console.warn("No recent daily audit. Check the scheduled job.");
+		const plan = await status(root);
+		console.log(
+			"Source",
+			git(root, "rev-parse", "HEAD"),
+			`\n${versions(plan) || "No pending package releases."}`,
+			"\nPlan digest",
+			digest(plan),
+		);
+		await registryBaseline(root);
+		console.log("Published inventory matches npm.");
+		return;
+	}
+	if (
+		!cmd ||
+		!["docs", "publish", "resume"].includes(cmd) ||
+		!raw ||
+		extra.length ||
+		(option !== undefined &&
+			!(cmd === "publish" && option === "--major") &&
+			!(cmd === "resume" && /^\d+$/.test(option)))
+	)
+		throw new Error("Usage: plan | publish SHA [--major] | docs SHA | resume SHA [run-id]");
+	const sha = requireSha(raw);
+	const state = join(storage, sha);
+	mkdirSync(storage, { recursive: true, mode: 0o700 });
+	const lock = join(storage, "active");
+	mkdirSync(lock);
+	let tmp: string | undefined;
+	try {
+		tmp = mkdtempSync(join(tmpdir(), "rolebook-promotion-"));
+		const file = join(state, "candidate.json");
+		if (cmd !== "resume" && existsSync(state))
+			throw new Error(`Already started. Use resume ${sha}`);
+		assertReviewed(sha);
+		const dir = clone(tmp, core, sha);
+		git(dir, "merge-base", "--is-ancestor", sha, "origin/main");
+		run(dir, ["bun", "ci"]);
+		const snapshot =
+			cmd === "resume"
+				? read<Snapshot>(file)
+				: await start(
+						dir,
+						tmp,
+						cmd === "publish" ? "publish" : "docs",
+						sha,
+						option === "--major",
+						state,
+					);
+		if (snapshot.sha !== sha || !["docs", "publish"].includes(snapshot.kind))
+			throw new Error("Wrong candidate");
+		let record = sha;
+		if (snapshot.kind === "publish") {
+			if (!snapshot.run && cmd === "resume" && option) {
+				checkRun(api<Run>(`repos/${core}/actions/runs/${option}`), sha, true);
+				snapshot.run = option;
+				write(file, snapshot);
+			}
+			if (!snapshot.run || (cmd === "resume" && option && option !== snapshot.run))
+				throw new Error("Expected the original run ID");
+			const { dir: artifacts, date } = await approvedRun(
+				state,
+				tmp,
+				snapshot.run,
+				sha,
+				snapshot.digest,
+			);
+			applyRecord(dir, artifacts, date);
+			run(dir, ["bun", "run", "verify:docs"]);
+			record = await propose(
+				dir,
+				core,
+				sha,
+				`release/npm-${sha}`,
+				`Record npm release ${sha.slice(0, 12)}`,
+				`Record the [verified packages](https://github.com/${core}/actions/runs/${
+					snapshot.run
+				}) and update the [installation table](docs/site/installation.mdx).`,
+			);
+			tag(dir, core, `npm-${date}-${sha.slice(0, 12)}`, sha);
+			git(dir, "checkout", "--quiet", "--detach", record);
+		}
+		unchanged(core, record);
+		const bundle = await promoteSkills(tmp, dir, snapshot);
+		await promoteSite(tmp, dir, snapshot, record, bundle);
+		console.log("Promotion verified", record, bundle);
+	} finally {
+		rmSync(lock, { recursive: true, force: true });
+		if (tmp) rmSync(tmp, { recursive: true, force: true });
+	}
+}
+if (import.meta.main) await main(process.argv.slice(2));
