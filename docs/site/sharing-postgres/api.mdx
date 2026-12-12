@@ -44,12 +44,25 @@ interface PostgresAuthorizedKeyReader<TResources extends SharingResourceConfigur
     readonly context: TenantContext;
     readonly type: TType;
     readonly action: ActionFor<TResources, TType>;
+    readonly directMembershipOnly?: boolean;
+    readonly resourceIds?: readonly string[];
   }, work: (tx: PostgresAuthorizedKeyTransaction) => Promise<TResult>): Promise<TResult>;
 }
 ```
 
 Runs the callback at most once in the strict page transaction. The result is available after
 the seal, commit and any required identity recheck succeed.
+
+`directMembershipOnly: true` requires a live membership for this actor on the target.
+Ownership alone does not qualify. `resourceIds` selects specific IDs and can be combined with
+the membership filter. Both narrow the candidate set before the scan limit. Every candidate
+still needs the requested permission. See [joined projects](/docs/sharing-postgres/authorized-keys#list-projects-the-actor-joined).
+
+### `MAX_AUTHORIZED_KEY_INPUT`
+
+The maximum length of `resourceIds` is 200, counting duplicates. Invalid or oversized arrays
+raise `RangeError`. Allowed IDs appear once in input order. Missing and denied IDs are omitted.
+An empty array selects nothing.
 
 ### `PostgresAuthorizedKeyTransaction`
 

@@ -220,7 +220,21 @@ export function postgresPageBackend(
 			let evaluatedAt: string | undefined;
 			const examined = new Set<string>();
 			const principals = new Map<string, ResourceRef>();
+			const keyProgress: { expectedFirst?: string } = {};
 			const tx = () => transaction ?? pageUnavailable("snapshot_unavailable");
+			const candidates = async (
+				request: Parameters<PageBackendSession["listCandidates"]>[0],
+				keys?: Parameters<typeof listCandidatesInTransaction>[2],
+			) => {
+				try {
+					return await listCandidatesInTransaction({ ...context, sql: tx() }, request, keys);
+				} catch (error) {
+					// A stored candidate ID that cannot be issued as a cursor is corrupt examined data.
+					if (error instanceof Error && error.constructor === TypeError)
+						throw new ConsistencyUnavailableError("dependency_unavailable");
+					throw error;
+				}
+			};
 			return {
 				qualifyBracketedPrincipal: (principal) =>
 					qualifyPostgresGraphPrincipal(context, tx(), input.tenantId, principal),
@@ -332,17 +346,13 @@ export function postgresPageBackend(
 						...(policyState ? { policyState } : {}),
 					};
 				},
-				async listCandidates(request) {
-					// The adapter's own candidate SQL and cursor discipline, through the page transaction.
-					try {
-						return await listCandidatesInTransaction({ ...context, sql: tx() }, request);
-					} catch (error) {
-						// A stored candidate ID that cannot be issued as a cursor is corrupt examined data.
-						if (error instanceof Error && error.constructor === TypeError)
-							throw new ConsistencyUnavailableError("dependency_unavailable");
-						throw error;
-					}
-				},
+				listCandidates: (request) => candidates(request),
+				listKeyCandidates: (request, selection) =>
+					candidates(request, {
+						selection,
+						progress: keyProgress,
+						evaluatedAt: evaluatedAt ?? pageUnavailable("snapshot_unavailable"),
+					}),
 				async hydrate(request) {
 					const snapshots = await readQueryAccessBatchInTransaction(context, tx(), request);
 					for (const id of request.resourceIds) examined.add(id);

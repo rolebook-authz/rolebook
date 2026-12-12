@@ -6,6 +6,7 @@ import { preflightCapabilities, type SharingCoreCapability } from "./capabilitie
 import { previewCommand, type SharingCommandPreviewResult } from "./command-preview.js";
 import { malformedContext, ownDataRecord, parseRecipientSubject } from "./commands.js";
 import type { ConsistentPage } from "./consistent-page-types.js";
+import { captureKeySelection } from "./consistent-page.js";
 import { type CursorSealers, createCursorSealers } from "./cursors.js";
 import { defineSharing } from "./define.js";
 import { describeAccess } from "./describe.js";
@@ -655,12 +656,26 @@ export function getStaticTransactionRuntime(instance: object): SharingRuntimeVie
 export async function runAuthorizedKeyRead<T>(
 	sharing: object,
 	adapter: SharingAdapter,
-	input: { readonly context: TenantContext; readonly type: string; readonly action: string },
+	input: {
+		readonly context: TenantContext;
+		readonly type: string;
+		readonly action: string;
+		readonly directMembershipOnly?: boolean;
+		readonly resourceIds?: readonly string[];
+	},
 	operation: (page: ConsistentPage, ids: readonly string[], context: TenantContext) => Promise<T>,
 ): Promise<T> {
 	const request = ownDataRecord(input);
-	const captured = captureTenantContext(request?.context as TenantContext);
+	if (
+		!request ||
+		Object.keys(request).some(
+			(key) => !["context", "type", "action", "directMembershipOnly", "resourceIds"].includes(key),
+		)
+	)
+		throw new TypeError("Invalid authorized key read request");
+	const captured = captureTenantContext(request.context as TenantContext);
 	if (malformedContext(captured)) throw new TypeError("Invalid authorized key read context");
+	const selection = captureKeySelection(request);
 	const fixed = getStaticTransactionRuntime(sharing);
 	const { access, versioned } = fixed
 		? { access: fixed.access, versioned: undefined }
@@ -668,11 +683,12 @@ export async function runAuthorizedKeyRead<T>(
 	return withAuthorizedKeys(
 		access,
 		captured,
-		request?.type as string,
-		request?.action as string,
+		request.type as string,
+		request.action as string,
 		adapter,
 		versioned,
 		operation,
+		selection,
 	);
 }
 
