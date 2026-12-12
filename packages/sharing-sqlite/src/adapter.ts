@@ -54,6 +54,7 @@ import {
 	previewEnrolled,
 	listAuditEvents,
 	listCandidates,
+	readOwnerInventory,
 	listPendingInvitations,
 	lookupMutationIdempotency,
 	countRoleUsage,
@@ -341,6 +342,7 @@ export function createSqliteSharingAdapter(
 		lookupMutationIdempotency: (input) => lookupMutationIdempotency(context, input),
 		readCommandPreviewFacts: (input) => readCommandPreviewFacts(context, input),
 		applyMutation: (input) => applyMutation(context, input),
+		readOwnerInventory: (input) => readOwnerInventory(context, input),
 		listCandidates: (input) => listCandidates(context, input),
 		withLifecycleTransaction: (operation) => withLifecycleTransaction(context, operation),
 		resourceDeletedInTransaction: (transaction, input) =>

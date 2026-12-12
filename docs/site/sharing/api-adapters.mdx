@@ -15,6 +15,10 @@ What a storage adapter implements and exchanges with the module. See [storage ad
 
 ```ts api="@rolebook/sharing"
 interface SharingAdapter {
+  readOwnerInventory?(input: OwnerInventoryRead): Promise<{
+    readonly rows: readonly OwnerInventoryRow[];
+    readonly exhausted: boolean;
+  }>;
   runConsistentPage?<T>(input: ConsistentPageInput, operation: (page: ConsistentPage) => Promise<T>): Promise<T>;
   readonly policyFence?: "enforced";
   readonly governanceGate?: GovernanceDirectGate;
@@ -529,6 +533,99 @@ interface InvitationRecipientFenceInput {
 
 The exact recipient assertion an adapter checks while consuming an invitation, bound to the
 invitation, digest, tenant, resource, and accepting subject.
+
+## Owner inventory
+
+Use this [privileged server read](/docs/sharing/listing#stored-ownership) with the resource map
+from your sharing definition. It reads private resource identifiers without an actor permission
+check. Keep it out of user-facing handlers.
+
+### `createOwnerInventory`
+
+```ts api="@rolebook/sharing"
+function createOwnerInventory<const R extends OwnerInventoryResources>(options: {
+  readonly resources: R;
+  readonly listingCursorKey?: CreateSharingOptions["listingCursorKey"];
+}): Readonly<{
+  list<T extends keyof R & string>(input: OwnerInventoryQuery<T>): Promise<OwnerInventoryPage<T>>;
+}>;
+```
+
+### `OwnerInventoryItem`
+
+```ts api="@rolebook/sharing"
+interface OwnerInventoryItem<T extends string = string> {
+  readonly resource: ResourceKey<T>;
+  readonly incarnationId: string;
+  readonly sharingRevision: string;
+}
+```
+
+### `OwnerInventoryPage`
+
+```ts api="@rolebook/sharing"
+interface OwnerInventoryPage<T extends string = string> {
+  readonly items: readonly OwnerInventoryItem<T>[];
+  readonly nextCursor?: string;
+  readonly exhausted: boolean;
+}
+```
+
+### `OwnerInventoryQuery`
+
+```ts api="@rolebook/sharing"
+interface OwnerInventoryQuery<T extends string = string> {
+  readonly tenantId: string;
+  readonly type: T;
+  readonly owner: OwnerRef;
+  readonly limit: number;
+  readonly cursor?: string;
+}
+```
+
+### `OwnerInventoryRead`
+
+Implement `SharingAdapter.readOwnerInventory` only if the adapter can prove the complete page in
+one snapshot. Select by tenant, type and exact owner. Read up to `limit + 1` rows in ascending
+UTF-8 byte order of resource ID, strictly after `after` when supplied. Return the extra row and
+set `exhausted: false` only when that row exists. Otherwise return all remaining rows and
+`exhausted: true`. Throw if evidence is unavailable, including for the extra row. The operator
+reader validates the rows, removes the extra one and seals the last returned ID.
+
+
+```ts api="@rolebook/sharing"
+interface OwnerInventoryRead extends Omit<OwnerInventoryQuery, "cursor"> {
+  readonly after?: string;
+}
+```
+
+### `OwnerInventoryResources`
+
+```ts api="@rolebook/sharing"
+type OwnerInventoryResources = Readonly<Record<string, {
+  readonly adapter: SharingAdapter;
+  readonly inheritance?: "ancestors";
+}>>;
+```
+
+### `OwnerInventoryRow`
+
+```ts api="@rolebook/sharing"
+interface OwnerInventoryRow extends OwnerInventoryItem {
+  readonly tenantId: string;
+  readonly owner: OwnerRef;
+}
+```
+
+### `OwnerInventoryUnavailableError`
+
+```ts api="@rolebook/sharing"
+class OwnerInventoryUnavailableError extends Error {
+  readonly reason: "capability_missing" | "unsupported_hierarchy" | "invalid_page";
+  readonly code = "OWNER_INVENTORY_UNAVAILABLE";
+  constructor(reason: "capability_missing" | "unsupported_hierarchy" | "invalid_page");
+}
+```
 
 ## Adapter helpers
 

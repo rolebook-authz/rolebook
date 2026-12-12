@@ -17,6 +17,7 @@ import type {
 import type { GovernanceBinding, GovernanceDirectGate, GovernedSharing } from "./governance.js";
 import type { HierarchyReadRuntime } from "./hierarchy-runtime.js";
 import type { InspectionResult } from "./inspection-types.js";
+import type { OwnerInventoryRead, OwnerInventoryRow } from "./owner-inventory.js";
 import type { CustomRoleLabel, ExpectedPolicy } from "./policy-store.js";
 
 /** Maximum opaque resource ID accepted by sharing adapters and cursors. */
@@ -558,6 +559,15 @@ export interface SharingCommandPreviewFacts {
 }
 
 export interface SharingAdapter {
+	/**
+	 * Privileged stored ownership in one snapshot, independent of eligibility or permissions.
+	 * Return up to limit + 1 exact matches after the exclusive ID, in ascending UTF-8 byte
+	 * order. Include the lookahead row iff exhausted is false. Throw on incomplete evidence.
+	 */
+	readOwnerInventory?(input: OwnerInventoryRead): Promise<{
+		readonly rows: readonly OwnerInventoryRow[];
+		readonly exhausted: boolean;
+	}>;
 	/**
 	 * Read one strict `listAccess()`/`listAccessible()` page at one coherent point: open one
 	 * snapshot (or equivalent sealed evidence), call `operation` exactly once with a session whose

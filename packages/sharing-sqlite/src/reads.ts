@@ -23,11 +23,14 @@ import {
 	MAX_CANDIDATE_HINT_SIZE,
 	MAX_GROUP_PRINCIPALS,
 	MAX_OPAQUE_ID_LENGTH,
+	OwnerInventoryUnavailableError,
 	validOpaqueId,
 } from "@rolebook/sharing";
 import type { RoleUsageCount } from "@rolebook/sharing";
 import {
 	attachGraphSnapshotDecision,
+	captureOwnerRead,
+	storedOwnerRows,
 	governanceCommandKind,
 	type HierarchyEnteredRead,
 	type HierarchyReadEntry,
@@ -61,7 +64,7 @@ import {
 	validateSqliteQueryAdmission,
 } from "./hierarchy-reads.js";
 import { flatReadProbe } from "./hierarchy-store.js";
-import { storageInheriting } from "./inherited-flat-refusal.js";
+import { assertFlatRouteServed, storageInheriting } from "./inherited-flat-refusal.js";
 import {
 	asString,
 	auditEventFrom,
@@ -934,6 +937,57 @@ ORDER BY occurred_at DESC, event_id COLLATE BINARY DESC LIMIT ?`,
 		...(nextCursor === undefined ? {} : { nextCursor }),
 		exhausted,
 	});
+}
+
+/** Read the owner side first. A hidden or missing application row must fail the page. */
+export async function readOwnerInventory(
+	context: SqliteAdapterContext,
+	input: Parameters<NonNullable<SharingAdapter["readOwnerInventory"]>>[0],
+) {
+	const { tenantId, owner, type, limit, after } = captureOwnerRead(input);
+	if (type !== context.descriptor.resourceType || context.groupSubjectTypes.has(owner.type))
+		throw new TypeError("Invalid resource or owner type for owner inventory");
+	const { ownerTable, resourceTable, idColumn, tenantColumn, revisionColumn } = context;
+	return withDeferredRetry(
+		context.sql,
+		async (tx) => {
+			await flatReadProbe(context, tx, tenantId);
+			assertFlatRouteServed(context.options);
+			const result = await tx.query<SqlRow>(
+				`SELECT o.tenant_id, o.resource_id, o.subject_type, o.subject_id, o.incarnation_id,
+       hex(o.resource_id) AS key_bytes, hex(o.incarnation_id) AS incarnation_bytes,
+       (SELECT encoding FROM pragma_encoding) AS encoding,
+       CASE WHEN typeof(r.${revisionColumn}) = 'integer' THEN CAST(r.${revisionColumn} AS TEXT) END AS sharing_revision
+FROM ${ownerTable} AS o
+LEFT JOIN ${resourceTable} AS r ON o.tenant_id = r.${tenantColumn} AND o.resource_id = r.${idColumn}
+WHERE o.tenant_id = ? AND o.subject_type = ? AND o.subject_id = ?
+  ${after === undefined ? "" : "AND o.resource_id COLLATE BINARY > ?"}
+ORDER BY o.resource_id COLLATE BINARY ASC LIMIT ?`,
+				values(tenantId, owner.type, owner.id, ...(after === undefined ? [] : [after]), limit + 1),
+			);
+			const rows = storedOwnerRows(type, result);
+			// A native driver can truncate at a NUL or replace invalid text. A different ID
+			// would resume at the wrong position or identify a different incarnation.
+			for (const row of result.rows) {
+				if (typeof row.encoding !== "string")
+					throw new OwnerInventoryUnavailableError("invalid_page");
+				const decoder = new TextDecoder(row.encoding, { fatal: true, ignoreBOM: true });
+				for (const [value, bytes] of [
+					[row.resource_id, row.key_bytes],
+					[row.incarnation_id, row.incarnation_bytes],
+				]) {
+					if (
+						typeof bytes !== "string" ||
+						!/^(?:[0-9A-F]{2})+$/.test(bytes) ||
+						decoder.decode(Buffer.from(bytes, "hex")) !== value
+					)
+						throw new OwnerInventoryUnavailableError("invalid_page");
+				}
+			}
+			return { rows, exhausted: rows.length <= limit };
+		},
+		context.options.busyRetry,
+	);
 }
 
 /**

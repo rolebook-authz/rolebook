@@ -25,6 +25,7 @@ import {
 	sharingAdapterContractTenants,
 } from "@rolebook/sharing-testkit";
 import { unfencedPages } from "../../sharing-testkit/prototypes/access-page-consistency/harness.js";
+import { ownerInventoryContract } from "../../sharing/tests/owner-inventory-contract.js";
 import {
 	asSerializablePostgresTransaction,
 	createPgExecutor,
@@ -5198,6 +5199,11 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
 };
 
 describe("PostgreSQL reusable sharing adapter contract", () => {
+	test(
+		"owner inventory isolates tenants and subjects after loss of eligibility",
+		ownerInventoryContract(postgresContractFactory),
+		30_000,
+	);
 	for (const contract of sharingAdapterContract(postgresContractFactory)) {
 		// Contracts include fresh WASM database initialization, sometimes for two fixtures.
 		// Allow startup headroom on loaded workers while retaining a bounded test deadline.

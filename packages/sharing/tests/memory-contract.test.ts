@@ -41,6 +41,7 @@ import {
 	type PagePrincipalSnapshot,
 	type TenantPrincipal,
 } from "../src/index.js";
+import { ownerInventoryContract } from "./owner-inventory-contract.js";
 import { staticPageIdentity, withPageReads } from "./page-hooks.js";
 import {
 	coverAuthorizationFacts,
@@ -309,6 +310,11 @@ describe("memory sharing adapter contract", () => {
 			};
 		},
 	};
+	test(
+		"owner inventory isolates tenants and subjects after loss of eligibility",
+		ownerInventoryContract(factory),
+		30_000,
+	);
 	for (const contract of sharingAdapterContract(factory)) {
 		test(contract.name, contract.run);
 	}

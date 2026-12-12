@@ -5,6 +5,7 @@ import {
 	sharingAdapterContractTenants,
 	sharingPreviewContract,
 } from "@rolebook/sharing-testkit";
+import { ownerInventoryContract } from "../../sharing/tests/owner-inventory-contract.js";
 import { sqliteAdapterContractFactory } from "./adapter-contract-fixture.js";
 import { bunExecutor, memoryDatabase } from "./support.js";
 
@@ -13,6 +14,39 @@ import { bunExecutor, memoryDatabase } from "./support.js";
 // reads and the canonical scan stay exercised here; the same contract runs strictly on the worker
 // executor (bun-query-compat.integration.test.ts), which is the strict-page evidence.
 describe("SQLite reusable sharing adapter contract", () => {
+	test("owner inventory refuses a missing application row even in the lookahead", async () => {
+		const db = memoryDatabase();
+		try {
+			const fixture = await sqliteAdapterContractFactory(async () => bunExecutor(db)).create();
+			await fixture.seed("a");
+			await fixture.seed("b");
+			db.run(
+				"UPDATE project_rolebook_owner SET incarnation_id='prefix' || char(0) || 'suffix' WHERE resource_id='b'",
+			);
+			await expect(
+				fixture.adapter.readOwnerInventory?.({
+					tenantId: sharingAdapterContractTenants.primary,
+					type: "project",
+					owner: sharingAdapterContractSubjects.owner,
+					limit: 1,
+				}),
+			).rejects.toMatchObject({ reason: "invalid_page" });
+			db.run("UPDATE project_rolebook_owner SET incarnation_id='ok' WHERE resource_id='b'");
+			db.exec("PRAGMA foreign_keys=OFF");
+			// Simulate an orphan without invoking the application's delete-cleanup trigger.
+			db.run("UPDATE project_rolebook_owner SET resource_id='orphan' WHERE resource_id='b'");
+			await expect(
+				fixture.adapter.readOwnerInventory?.({
+					tenantId: sharingAdapterContractTenants.primary,
+					type: "project",
+					owner: sharingAdapterContractSubjects.owner,
+					limit: 1,
+				}),
+			).rejects.toMatchObject({ reason: "invalid_page" });
+		} finally {
+			db.close();
+		}
+	});
 	test("a resource missing at the preview facts read is distinguishable from unavailable evidence", async () => {
 		const db = memoryDatabase();
 		try {
@@ -29,6 +63,11 @@ describe("SQLite reusable sharing adapter contract", () => {
 			db.close();
 		}
 	});
+	test(
+		"owner inventory isolates tenants and subjects after loss of eligibility",
+		ownerInventoryContract(sqliteAdapterContractFactory(async () => bunExecutor(memoryDatabase()))),
+		30_000,
+	);
 	for (const contract of sharingAdapterContract(
 		sqliteAdapterContractFactory(async () => bunExecutor(memoryDatabase()), {
 			unfencedListing: true,

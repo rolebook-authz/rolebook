@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { trustedResource, type ResourceRef, type RoleAssignment } from "@rolebook/core";
 import {
 	createHmacInvitationTokens,
+	createOwnerInventory,
 	createSharing,
 	generateInvitationTokenKey,
 	generateListingCursorKey,
@@ -379,6 +380,35 @@ function listingCases(
 			},
 		};
 	}
+
+	test("owner inventory returns exact native keys and refuses inconsistent evidence", async () => {
+		const { stack, identityReads } = fixture();
+		const inventory = createOwnerInventory({ resources: stack.definition.resources });
+		const input = { type: "project", tenantId: primary, owner: actor, limit: 1 } as const;
+		const first = await inventory.list(input);
+		expect(first.items.map((item) => item.resource.id)).toEqual([overlap]);
+		const second = await inventory.list({ ...input, cursor: continuation(first) });
+		expect(second.items.map((item) => item.resource.id)).toEqual([owned]);
+		expect(second.exhausted).toBe(true);
+		expect((await inventory.list({ ...input, tenantId: other })).items).toEqual([]);
+		expect(identityReads).toEqual([]);
+		if (tenantSqlType === "uuid")
+			await expect(inventory.list({ ...input, tenantId: primary.toUpperCase() })).rejects.toThrow();
+		if (resourceSqlType === "uuid") {
+			const alias = fixture((rows) => {
+				for (const row of rows) if (row.resource_id === owned) row.resource_id = `{${owned}}`;
+			});
+			await expect(
+				createOwnerInventory({ resources: alias.stack.definition.resources }).list(input),
+			).rejects.toMatchObject({ reason: "invalid_page" });
+		}
+		const broken = fixture((rows) => {
+			for (const row of rows) if (row.resource_id === owned) row.sharing_revision = null;
+		});
+		await expect(
+			createOwnerInventory({ resources: broken.stack.definition.resources }).list(input),
+		).rejects.toMatchObject({ code: "OWNER_INVENTORY_UNAVAILABLE", reason: "invalid_page" });
+	});
 
 	test("the checked stack can require listing and serve a page", async () => {
 		const { sharing } = await createPostgresSharingStack(fixture().stack);
