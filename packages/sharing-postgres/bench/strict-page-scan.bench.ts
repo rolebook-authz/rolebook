@@ -16,27 +16,18 @@
  * Results go to stdout as one JSON document; hardware-sensitive evidence, not a pass/fail test.
  */
 import { cpus, loadavg, platform, release } from "node:os";
-import { trustedResource } from "@rolebook/core";
 import {
 	AccessListingUnavailableError,
 	generateListingCursorKey,
 	type SharingAdapter,
-	type TenantIdentityAdapter,
 } from "@rolebook/sharing";
 import { Pool, type PoolClient } from "pg";
 import {
-	ACTOR_ASSIGNMENTS,
 	createStrictSharing,
 	PROTOTYPE_ACTOR,
 	PROTOTYPE_TENANT,
 } from "../../sharing-testkit/prototypes/access-page-consistency/harness.js";
-import {
-	createPostgresSharingAdapter,
-	createResourceSharingMigrations,
-	type PostgresResourceDescriptor,
-} from "../src/index.js";
-import { createPostgresLocalIdentityProjection } from "../src/local-identity-projection.js";
-import { createPgExecutor } from "../src/pg-executor.js";
+import { setupProjects } from "./project-fixture.js";
 
 const url = process.env.ROLEBOOK_POSTGRES_TEST_URL;
 if (!url) throw new Error("ROLEBOOK_POSTGRES_TEST_URL is required");
@@ -74,71 +65,6 @@ pool.on("release", (_error: unknown, client: PoolClient) => {
 	const at = acquiredAt.get(client);
 	if (at !== undefined) occupancy.holds.push(performance.now() - at);
 });
-const executor = createPgExecutor(pool);
-
-async function setup() {
-	await pool.query(`CREATE SCHEMA ${schema}`);
-	const resource: PostgresResourceDescriptor = {
-		resourceType: "project",
-		table: [schema, "project"],
-		tenantColumn: "workspace_id",
-		idColumn: "id",
-		resourceVersionColumn: "version",
-		sharingTablePrefix: "project",
-		resourceFromRow: (row: Readonly<Record<string, unknown>>) =>
-			trustedResource(
-				{ type: "project", id: String(row.id) },
-				[{ type: "workspace", id: String(row.workspace_id) }],
-				{ public: row.visibility === "public" },
-			),
-	};
-	await pool.query(
-		`CREATE TABLE "${schema}".project (workspace_id text NOT NULL, id text NOT NULL, version text NOT NULL, visibility text NOT NULL DEFAULT 'private', PRIMARY KEY (workspace_id, id))`,
-	);
-	for (const migration of createResourceSharingMigrations(resource))
-		await pool.query(migration.sql);
-	await pool.query(
-		`CREATE TABLE "${schema}".identity_projection (
-  tenant_id text NOT NULL, subject_type text NOT NULL, id text NOT NULL,
-  eligible boolean NOT NULL, revision bigint NOT NULL,
-  assignments jsonb NOT NULL, groups jsonb NOT NULL, attributes jsonb NOT NULL,
-  expires_at timestamptz, PRIMARY KEY (tenant_id, subject_type, id))`,
-	);
-	await pool.query(
-		`INSERT INTO "${schema}".identity_projection VALUES ($1, 'user', 'alice', true, 1, $2::jsonb, '[]', '{}', NULL), ($1, 'user', 'owner', true, 1, '[]', '[]', '{}', NULL)`,
-		[PROTOTYPE_TENANT, JSON.stringify(ACTOR_ASSIGNMENTS)],
-	);
-	// 2,000 initialized resources, written in bulk (owner rows directly, as initialization would).
-	await pool.query(
-		`INSERT INTO "${schema}".project SELECT $1, 'r' || lpad(n::text, 4, '0'), '1', 'private' FROM generate_series(1, $2) AS n`,
-		[PROTOTYPE_TENANT, RESOURCES],
-	);
-	await pool.query(
-		`INSERT INTO "${schema}".project_rolebook_owner (tenant_id, resource_id, subject_type, subject_id, created_at, created_by_type, created_by_id)
-SELECT $1, id, 'user', 'owner', clock_timestamp(), 'user', 'owner' FROM "${schema}".project`,
-		[PROTOTYPE_TENANT],
-	);
-	const projection = createPostgresLocalIdentityProjection({
-		table: [schema, "identity_projection"],
-	});
-	const identity: TenantIdentityAdapter = {
-		async resolvePrincipal(input) {
-			return (await projection.identity.resolvePrincipalInTransaction({ executor, ...input }))
-				.principal;
-		},
-		async matchesInvitationRecipient() {
-			return false;
-		},
-	};
-	const adapter = createPostgresSharingAdapter({
-		executor,
-		resource,
-		lockEligibleSubjects: projection.lockEligibleSubjects,
-		pageIdentity: { source: identity, resolver: projection.identity },
-	});
-	return { adapter, identity };
-}
-
 type Outcome =
 	| {
 			readonly ok: true;
@@ -214,7 +140,7 @@ async function main() {
 		resources: RESOURCES,
 		samples: SAMPLES,
 	};
-	const { adapter, identity } = await setup();
+	const { adapter, identity } = await setupProjects(pool, schema, RESOURCES);
 	const key = generateListingCursorKey();
 	const results: unknown[] = [];
 	for (const world of ["all-denied", "mostly-denied"] as const) {

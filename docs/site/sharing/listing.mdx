@@ -47,6 +47,15 @@ A bounded scan can therefore produce an **empty, non-exhausted** page when it re
 candidates. Continue with `nextCursor` until `exhausted` is `true`; only then does an empty result mean no
 more accessible resources remain.
 
+For example, consider 10,000 projects and a workspace role that grants read access only to public
+projects. If the last 100 projects in ID order are public, the first four calls each examine
+2,000 private projects and return an empty page with a cursor. The fifth call reaches the first
+public project. Raising `limit` cannot skip those four pages.
+
+For an interactive directory, bound the number of calls per request and preserve the continuation
+when you stop early. Show a way to continue even if the current screen has no results. Measure
+the number of calls to the first match as well as [individual page cost](#bounds).
+
 `limit` is an integer from 1 to 100. Each `listAccessible()` item carries the resource key and the trusted
 snapshot Rolebook decided on. On a [versioned instance](/docs/sharing/versioned) the page also carries the
 `policyVersion` it was decided under.
