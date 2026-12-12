@@ -277,4 +277,61 @@ export const policy = ${JSON.stringify({ ...POLICY, version: "PLACEHOLDER" }).re
 		expect(satisfiesCaret("1.0.0", ">=1")).toBeUndefined();
 		expect(satisfiesCaret("1.0.0", "^latest")).toBeUndefined();
 	});
+
+	test("a union of caret ranges is satisfied by any arm", () => {
+		const union = "^1.0.0 || ^2.0.0";
+		expect(satisfiesCaret("1.0.0", union)).toBe(true);
+		expect(satisfiesCaret("1.4.2", union)).toBe(true);
+		expect(satisfiesCaret("2.0.0", union)).toBe(true);
+		expect(satisfiesCaret("3.0.0", union)).toBe(false);
+		expect(satisfiesCaret("0.9.0", union)).toBe(false);
+		expect(satisfiesCaret("2.0.0-beta.1", union)).toBe(false);
+		expect(satisfiesCaret("1.1.0", "^1.1.0||^2.0.0")).toBe(true);
+		expect(satisfiesCaret("1.0.0", "^1.1.0 || ^2.0.0")).toBe(false);
+		// A single caret range is unchanged.
+		expect(satisfiesCaret("2.0.0", "^2.0.0")).toBe(true);
+		expect(satisfiesCaret("3.0.0", "^2.0.0")).toBe(false);
+		// An arm that is not a caret range leaves a miss unchecked, but a match still counts.
+		expect(satisfiesCaret("3.0.0", "^1.0.0 || >=3")).toBeUndefined();
+		expect(satisfiesCaret("1.2.0", "^1.0.0 || >=3")).toBe(true);
+		expect(satisfiesCaret("1.0.0", "^1.0.0 || ")).toBe(true);
+		expect(satisfiesCaret("3.0.0", "^1.0.0 || ")).toBeUndefined();
+	});
+
+	test("doctor fails a package whose union peer range excludes the installed version", async () => {
+		const union = "^1.0.0 || ^2.0.0";
+		const check = async (sharing: string) => {
+			const dir = project({
+				"package.json": {
+					name: "app",
+					dependencies: {
+						"@rolebook/core": "^1.0.0",
+						"@rolebook/sharing": `^${sharing}`,
+						"@rolebook/server": "^1.0.0",
+					},
+				},
+				...installed("@rolebook/core", "1.0.0"),
+				...installed("@rolebook/sharing", sharing, { "@rolebook/core": "^1.0.0" }),
+				...installed("@rolebook/server", "1.2.0", {
+					"@rolebook/core": "^1.0.0",
+					"@rolebook/sharing": union,
+				}),
+			});
+			const result = await run(["doctor", "--json"], { cwd: dir });
+			return {
+				code: result.code,
+				server: (JSON.parse(result.stdout).checks as { id: string }[]).find(
+					(entry) => entry.id === "@rolebook/server",
+				),
+			};
+		};
+		for (const version of ["1.0.0", "2.0.0"])
+			expect((await check(version)).server).toMatchObject({ status: "ok" });
+		const incompatible = await check("3.0.0");
+		expect(incompatible.server).toMatchObject({
+			status: "fail",
+			detail: `@rolebook/server 1.2.0: needs @rolebook/sharing ${union}, found 3.0.0`,
+		});
+		expect(incompatible.code).not.toBe(0);
+	});
 });

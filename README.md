@@ -372,9 +372,12 @@ They share the trusted binding contract with Hono and use their frameworks' nati
 
 Applications in other languages can use the [Python SDK](sdks/python/README.md),
 [Go SDK](sdks/go/README.md), or [Rust SDK](sdks/rust/README.md) through the [Sharing HTTP API](packages/http/README.md).
-These clients cover all eight sharing operations (`sharing.authorize`, `sharing.permissions`,
-`sharing.describeAccess`, `sharing.listAccessible`, `sharing.auditHistory`, `sharing.execute`,
-`sharing.executeIfUnchanged`, and `sharing.explain`). Authorization stays on the server. SDKs are distributed through [GitHub Releases](sdks/RELEASING.md). See the [SDK examples and direct HTTP requests](docs/HTTP_API_EXAMPLES.md), and
+These clients cover nine of the ten direct sharing operations (`sharing.authorize`, `sharing.permissions`,
+`sharing.describeAccess`, `sharing.describeAccessDetails`, `sharing.listAccessible`,
+`sharing.auditHistory`, `sharing.execute`, `sharing.executeIfUnchanged`, and `sharing.explain`; for
+`sharing.describeInheritedAccess`, call `sharing.describeAccessDetails`, which returns the same
+inherited rows) and the seven delegated operations (`sharing.delegated.check`, `.issueRoot`,
+`.issueChild`, `.narrow`, `.revoke`, `.listGrants`, and `.resolveOutcome`). Authorization stays on the server. SDKs are distributed through [GitHub Releases](sdks/RELEASING.md). See the [SDK examples and direct HTTP requests](docs/HTTP_API_EXAMPLES.md), and
 [tested FastAPI, Go net/http, and Rust/Axum recipes](examples/http/FRAMEWORK_RECIPES.md).
 
 The repository also contains a first-party companion-package family for applications that need
@@ -450,12 +453,13 @@ objects, so map database rows to exactly the documented fields rather than sprea
 
 The core engine checks an autonomous workload as an ordinary subject with its own role assignments;
 a caller-supplied `onBehalfOf` value or bearer token is never evidence of authority. Opt-in
-delegated `check` authority for workloads and AI agents is available in v1 through
+delegated authority for workloads and AI agents (delegated checks, and the delegated write profiles
+through protected writers) is available in v1 through
 `@rolebook/sharing` (`createDelegationGrantModel`, `createDelegationFactRegistry`,
 `createDelegationGrantService`, `checkDelegated`), `@rolebook/sharing-postgres`, and
 `@rolebook/sharing-sqlite` over stored, tenant-scoped grants with deny-only delegate composition,
 a max chain depth of 2, trusted `receivingAudience` and anchor/incarnation verification, live
-eligibility fencing, and static fail-closed fact-class gating. Protected writers compose delegated authority inside the adapter transaction. The Sharing HTTP server and clients support delegated checks, grant management, and sealed outcome recovery. [Delegated authority](https://rolebook.dev/docs/sharing/delegated-authority)
+eligibility fencing, and static fail-closed fact-class gating. Protected writers compose delegated authority inside the adapter transaction, so a delegate can execute the delegated write profiles (`protected.update`, `managed.update`, `managed.updates`, `managed.delete`, `managed.move`) in process. The Sharing HTTP server and clients support delegated checks, grant management, and sealed outcome recovery; no HTTP operation executes a delegated write. The Better Auth plugin serves six of the seven delegated HTTP operations, not `resolveOutcome`. [Delegated authority](https://rolebook.dev/docs/sharing/delegated-authority)
 
 The Rolebook engine deliberately does not provide assignment storage, persistence, invitations, authentication connections, audit delivery, billing, telemetry, cloud services, or a user interface.
 

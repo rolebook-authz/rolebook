@@ -187,6 +187,10 @@ export const UNDOCUMENTED_EXPORTS: ReadonlyMap<string, string> = new Map([
 		"@rolebook/sharing/internal/delegation",
 		"internal delegation building blocks and uncomposed write-outcome helpers, not public application API",
 	],
+	[
+		"@rolebook/sharing-postgres/internal/executor-identity",
+		"internal executor-to-pool check for @rolebook/better-auth, not application API",
+	],
 ]);
 
 /**

@@ -25,16 +25,33 @@ nothing in a request body, a client-side scope or a `customSession` projection s
 | `@rolebook/better-auth/react` | Browser: `RolebookSharingProvider`, `useRolebookScope`, `useCan` |
 
 <InstallNote>
-  The `@rolebook/*` packages are not on npm yet. The npm package named `rolebook` is an unrelated project, so do not install it.
+  `@rolebook/better-auth` and the other `@rolebook/*` packages are on npm. The npm package named `rolebook` is an unrelated project, so do not install it.
 </InstallNote>
 
 Every entry needs `better-auth` `>=1.7.14 <1.8` with the organization plugin and server-side
 sessions, and `@rolebook/core`. The `/core` entry needs nothing else. The Sharing entries also need
 the mandatory `@rolebook/sharing` peer and the SQL adapter the application uses
-(`@rolebook/sharing-postgres` `^1.2.0`, whose migrations declare the relations the Drizzle and Prisma
-kits check for collisions, or `@rolebook/sharing-sqlite`), the `/drizzle`
+(`@rolebook/sharing-postgres` `^1.2.0`, the first release whose policy-store migrations take a schema,
+which lists the eight policy-store tables, whose migrations declare the relations the Drizzle and
+Prisma kits check for collisions, and which can prove a delegated kit's executor belongs to its pool;
+or `@rolebook/sharing-sqlite`), the `/drizzle`
 entry `drizzle-orm` `^0.45.2`, the `/prisma` entry an application-generated Prisma ORM client
 (`@prisma/client` and `@prisma/adapter-pg` `~7.10.1`), and the browser entries `@rolebook/client`, `nanostores` and (React) `@rolebook/react` with `react` `>=18.3 <20`.
+
+What each Better Auth database layer supports:
+
+| Better Auth database layer | Core binding (`/core`) | Sharing | Teams | Delegated operations |
+| --- | --- | --- | --- | --- |
+| Built-in Kysely on PostgreSQL (a `pg` `Pool`) | Yes | Yes: `createBetterAuthSharing()` or `/postgres` | Yes | Yes, opt-in: a versioned kit with `storage.policyStore.schema`, `storage.executor` the very object `createPgExecutor(pool)` returned for that same `storage.pool`, the resource type's descriptor `table` schema-qualified (`[schema, table]`), no teams, `@rolebook/sharing` 2.0.0 or later and `@rolebook/sharing-postgres` 1.2.0 or later |
+| Built-in Kysely on SQLite (`bun:sqlite`) | Yes | Yes: `createBetterAuthSharing()` or `/sqlite` | No: `TEAMS_REQUIRE_POSTGRES` | No: `INVALID_OPTIONS` |
+| Drizzle on PostgreSQL (node-postgres) | Yes | Yes: `/drizzle` | No: `INVALID_OPTIONS` | No: `INVALID_OPTIONS`, and a type error |
+| Prisma on PostgreSQL (`@prisma/adapter-pg`) | Yes | Yes: `/prisma` | No: `INVALID_OPTIONS` | No: `INVALID_OPTIONS`, and a type error |
+
+Delegated operations need Better Auth's built-in Kysely database on PostgreSQL. With any other
+database layer (Drizzle or Prisma over SQLite or MySQL, MongoDB, memory) only the Core binding is
+available, and the Sharing plugin refuses it at startup (`ADAPTER_UNSUPPORTED`);
+[Core binding without Sharing](#core-binding-without-sharing) lists the adapters the Core binding is
+tested on.
 
 ## Core binding without Sharing
 
@@ -955,10 +972,315 @@ member row deleted any other way (SQL, organization deletion, an import) runs no
 [`removeMemberAccess`](#removememberaccess) yourself. Pass `rolebook(kit, { memberRemoval: "retain" })`
 to keep the rows instead.
 
+On a kit with [delegated operations](#delegated-operations), the cleanup first revokes every live
+delegation grant in the organization whose represented subject, issuer or delegate is the removed
+user, whatever audience the grant names. It runs in one transaction that holds `SHARE` on Better Auth's `member` table, so a re-add waits
+for it, and it revokes nothing when the user is a member again (`refused.MEMBER_ACTIVE`). Once the
+cleanup has committed, a later re-add does not bring the grants back. The `SHARE` lock covers the
+whole `member` table, across organizations, so member inserts, updates and deletes wait while a
+removal's cleanup runs; its length grows with the number of grants it revokes. With `"retain"` the grants stay; the membership fence still
+refuses the user's delegated operations while they are not a member.
+
+<Callout type="warn" title="Retry failed cleanup before the user rejoins">
+  A successful removal response does not confirm grant cleanup. If `onInternalError` reports a
+  cleanup failure, pause re-invitations and other ways to rejoin. Fix the underlying error, then
+  call [`removeMemberAccess(kit, { organizationId, userId })`](#removememberaccess) while the
+  user is absent. Check that the call succeeds and inspect `refused` before allowing a rejoin.
+  If they already rejoined, previously live grants can work again. A retry returns
+  `refused.MEMBER_ACTIVE` and leaves grants intact. Review the surviving grants and explicitly
+  revoke any that should no longer apply.
+</Callout>
+
+The cleanup revokes the shallowest such grant as that grant's issuer, then the next, until none is
+left. Each grant it revokes itself gets one `grant.revoked` audit event whose actor is that grant's
+issuer, not the administrator who removed the member: when Alice removes Bob, a child grant from Carol
+to Bob is recorded as revoked by Carol. Descendants revoked with a grant's subtree get no event of
+their own. Nothing in the delegation audit names the member removal.
+
+## Delegated operations
+
+The `delegated` option serves [delegated operations](/docs/http-api#delegated-operations) from the
+plugin: `check`, `issueRoot`, `issueChild`, `narrow`, `revoke` and `listGrants`, each enabled on its
+own in `operations`. It is off by default; without it no `sharing.delegated.*` path is routed (Better
+Auth's `404` with an empty body). With it, all seven `POST /rolebook/v1/sharing.delegated.<operation>`
+paths are routed, and one that `operations` leaves out answers, after authentication,
+`404 UNKNOWN_OPERATION` with the standard error body, as a server without delegated dispatch does.
+Like every Rolebook route, these paths first pass the readiness check: before `apply()`, or after the
+kit is closed, they answer `503 SHARING_SCHEMA_UNAVAILABLE` instead.
+`resolveOutcome` is always one of those: it is not available through the plugin yet, since nothing in
+a Better Auth deployment seals an attempt the kit could recover. Listing it in `operations` is
+`INVALID_OPTIONS`.
+
+```ts
+import { createBetterAuthSharing, rolebook } from "@rolebook/better-auth";
+import { definePolicy, trustedResource } from "@rolebook/core";
+import {
+  createDelegationFactRegistry,
+  createDelegationGrantModel,
+  createHmacInvitationTokens,
+} from "@rolebook/sharing";
+import { createPgExecutor } from "@rolebook/sharing-postgres";
+import { betterAuth } from "better-auth";
+import { organization } from "better-auth/plugins";
+import pg from "pg";
+
+const policy = definePolicy({
+  version: "1",
+  resources: {
+    workspace: { actions: ["read"] },
+    project: { parent: "workspace", actions: ["read", "update", "share"] },
+  },
+  roles: {
+    project_owner: { scope: "project", rules: [{ effect: "allow", permission: "project:*" }] },
+    project_editor: {
+      scope: "project",
+      rules: [
+        { effect: "allow", permission: "project:read" },
+        { effect: "allow", permission: "project:update" },
+      ],
+    },
+  },
+});
+
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+
+export const kit = await createBetterAuthSharing({
+  storage: {
+    dialect: "postgres",
+    pool,
+    executor: createPgExecutor(pool),
+    policyStore: { schema: "app" }, // a versioned kit whose policy store names its schema
+  },
+  definition: {
+    policy,
+    resources: {
+      project: {
+        memberRoles: { editor: "project_editor" },
+        ownershipRole: "project_owner",
+        actions: { read: "project:read", update: "project:update", share: "project:share" },
+        management: { members: "project:share", invitations: "project:share", ownership: "project:share" },
+      },
+    },
+  },
+  descriptors: {
+    project: {
+      resourceType: "project",
+      table: ["app", "project"], // schema-qualified
+      tenantColumn: "workspace_id",
+      idColumn: "id",
+      resourceVersionColumn: "version",
+      sharingTablePrefix: "project",
+      resourceFromRow: (row) =>
+        trustedResource({ type: "project", id: String(row.id) }, [
+          { type: "workspace", id: String(row.workspace_id) },
+        ]),
+    },
+  },
+  invitationTokens: createHmacInvitationTokens(process.env.ROLEBOOK_INVITATION_KEY ?? ""),
+  listingCursorKey: process.env.ROLEBOOK_LISTING_CURSOR_KEY ?? "",
+  delegated: {
+    operations: ["check", "issueRoot", "issueChild", "narrow", "revoke", "listGrants"],
+    resourceType: "project",
+    model: createDelegationGrantModel({
+      delegableOperations: [{ profile: "check", permission: "project:read" }],
+    }),
+    registry: createDelegationFactRegistry({ version: "v1", entries: [] }),
+    receivingAudience: "app-api",
+    // `workspace` has no descriptor here: read the organization in the operation's transaction.
+    resolveAnchor: async ({ executor, tenantId, resource }) => {
+      if (resource.type !== "workspace" || resource.id !== tenantId) return undefined;
+      const { rows } = await executor.query<{ readonly id: string }>(
+        'SELECT id FROM "organization" WHERE id = $1',
+        [tenantId],
+      );
+      return rows[0] === undefined ? undefined : { incarnationId: rows[0].id };
+    },
+  },
+});
+
+export const auth = betterAuth({
+  database: pool,
+  plugins: [organization(), rolebook(kit)],
+});
+```
+
+Delegated operations are PostgreSQL only for now, on Better Auth's built-in Kysely database with
+`createBetterAuthSharing()`. The factory refuses with `INVALID_OPTIONS` while building the kit,
+before any SQL:
+
+- an installed `@rolebook/sharing` before 2.0.0, which has no audience-bound grant service ("need
+  @rolebook/sharing 2.0.0 or later"); without `delegated` the plugin works on Sharing 1.x and 2.x;
+- SQLite, `createDrizzleBetterAuthSharing()` and `createPrismaBetterAuthSharing()` ("PostgreSQL-only
+  for now"); the Drizzle and Prisma factories refuse `delegated` before they read any other option,
+  examine the binding, load a driver or check the installed Sharing version, whether it is an own
+  property (enumerable or not), a getter (never called) or inherited;
+- a kit without `storage.policyStore.schema`, or with teams;
+- a `storage.executor` other than the very object `createPgExecutor(pool)` returned for the same
+  `storage.pool` (a wrapper, a copy, or a genuine executor built over another pool), or an installed
+  `@rolebook/sharing-postgres` before 1.2.0, which cannot prove that pairing ("need
+  @rolebook/sharing-postgres 1.2.0 or later"); the pool is the one `rolebook(kit)` then requires to be
+  Better Auth's `database`;
+- a key other than `operations`, `resourceType`, `model`, `registry`, `receivingAudience` and
+  `resolveAnchor`;
+- an empty `operations`, an unknown or repeated operation name, or `resolveOutcome`;
+- a `resourceType` that is not one of the kit's resources, or whose descriptor's `table` is not
+  `[schema, table]`, or whose `sharingTablePrefix` is too long for the delegated tables;
+- a `resourceType` whose descriptor (the `descriptors` entry itself, any of its fields, an entry of
+  its `table` or `resourceColumns`, or a field of its `hierarchyControl`, `governance` or
+  `delegation`) is a getter or inherited rather than an own data property (it is refused without
+  being called);
+- any descriptor of the kit (the selected one or another) that is a getter or inherited, or has a
+  field, `table` or `resourceColumns` entry, or nested field that is, rather than an own data
+  property (refused without being called);
+- a descriptor with a `hierarchyControl`, `governance` or `delegation` that is present but not a
+  plain object (an array, `null`, or an object whose prototype is neither `Object.prototype` nor
+  `null`), or that has a symbol key, a non-enumerable field, a key other than its own fields
+  (`hierarchyControl`: `schema`, `prefix`; `governance`: `tablePrefix`; `delegation`: `tablePrefix`,
+  `schema`; an own `__proto__` key included), a field that is not a string, or no `schema`
+  (`hierarchyControl`) or `tablePrefix` (`governance`, `delegation`); or a `resourceColumns` that is
+  not a list;
+- a `listingCursorKey` list entry that is a getter or a hole, a `sharingOptions` key other than the
+  six its type names, or a `sharingOptions` or `storage.policyStore` field that is a getter or
+  inherited (each refused without being called; without `delegated` they are read as before, see
+  [`CreateBetterAuthSharingOptions`](#createbetterauthsharingoptions));
+- a missing `receivingAudience`, or one longer than 128 characters; a model or registry Sharing refuses;
+- no `resolveAnchor` while the policy gives `resourceType` an ancestor type without a descriptor.
+- a `delegated` option, or any of its fields or `operations` entries, that is a getter or inherited
+  rather than an own data property (it is refused without being called), or an `operations` list
+  with a hole;
+- with `delegated`, a `definition.resources` map, a resource configuration, or its `management`,
+  `actions` or `memberRoles`, that is not a plain object or has a field that is a getter (refused
+  without being called; `management` itself as a getter included);
+- with `delegated`, an options object, `storage`, `definition`, `descriptors`, `teams` or
+  `betterAuthTables` (or its `fields`) that is not a plain object or has a getter or an inherited
+  field: `delegated` itself is read from its own property descriptor first (a getter there is
+  refused unread), then the options object and `storage` are copied before any other option is
+  read, and the kit reads every option, each `betterAuthTables` name included, once from those
+  copies.
+
+With `delegated`, every caller-supplied record the factory copies (the options object itself,
+`storage`, `definition`, `descriptors`, `teams`, `betterAuthTables` and its `fields`, the `delegated`
+option, each descriptor and its `hierarchyControl`, `governance` and `delegation`,
+`definition.resources` and each resource configuration with its `management`, `actions` and
+`memberRoles`, `sharingOptions` and `storage.policyStore`) is copied under one rule. It must be a plain object: not an array or `null`,
+and with `Object.prototype` or `null` as its prototype, so a class instance is refused. Every own key
+must be a string naming an enumerable data property, read once through its property descriptor, so
+a getter is refused without being called. The keys `__proto__`, `constructor` and `prototype` are
+refused (`<where>.__proto__ is a reserved key`). The copy has a `null` prototype. Each refusal is
+`INVALID_OPTIONS`. Without `delegated`, these records are read as in 1.1.0.
+
+Whether `delegated` is given is decided once, by that first read of its own property descriptor,
+for the whole construction. A getter that runs afterwards (without `delegated`, a getter on
+`storage` runs as in 1.1.0) and adds `delegated` to the options object is never seen: the kit is
+built without delegated operations, exactly as a 1.1.0 kit. A change that removes `delegated` after
+that read cannot turn a delegated kit into a plain one: the kit is built from the copy, which holds
+the value of the first read. Copying the options object reuses that read for `delegated`: its keys
+are listed once and every other key's property descriptor is read once, so no top-level option is
+read twice from your object. An error thrown while the options object or `storage` is read (by a
+Proxy trap, for example) is refused with `INVALID_OPTIONS` (`options could not be read: ...`, the
+original error as its `cause`). `createDrizzleBetterAuthSharing()` and
+`createPrismaBetterAuthSharing()` decide once too, and build their kit without delegated operations.
+
+What the copy holds differs by kind of option. Configuration is copied once, while the kit is
+built: the records listed above, `delegated` with its `operations` list, and `listingCursorKey`;
+changing them afterwards changes nothing. Trusted providers are not copied: `inspection`,
+`invitationTokens`, `mapWorkspaceAssignments`, `delegated.model`, `delegated.registry` and
+`delegated.resolveAnchor` are taken from the copied options object once, while the kit is built,
+and the kit holds those objects and functions by reference, exactly as 1.1.0 did, so a provider may
+be a class instance whose methods live on its prototype. When each provider's methods are read
+differs:
+
+- `inspection`: Sharing reads `audit.append` and `limiter.acquire` once, when the Sharing instance
+  is created (while the kit is built, or, with `storage.policyStore`, when `kit.migrations.apply()` runs), and
+  calls those captured functions on the original `audit` and `limiter` objects. Replacing either
+  method, or `audit` or `limiter` themselves, after that changes nothing; the state those objects
+  hold is still read on each call.
+- `invitationTokens`: `issue` and `digest` are looked up on the provider object each time a token is
+  issued or digested, so replacing them changes what later calls run.
+- `mapWorkspaceAssignments` and `delegated.resolveAnchor` are functions, read once while the kit is
+  built and called on each use.
+- `delegated.model` and `delegated.registry` are read once while the kit is built and must be the
+  frozen objects `createDelegationGrantModel()` and `createDelegationFactRegistry()` return; their
+  members are read on use, but cannot change.
+
+Do not mutate or replace a provider or its members after the kit is built: depending on the
+provider, the change either takes effect on later calls or is ignored.
+
+The factory reads `delegated`, a copy of its `operations` and each of its fields once, before it
+awaits anything, and builds the kit from that copy: changing the object afterwards changes nothing.
+It copies the descriptor `resourceType` selects the same way, and validates it, builds its storage
+adapter, names the delegated tables and plans their migrations and rollback from that one copy, so
+they always name the same schema. The `descriptors` map's other entries are each copied the same way
+before anything is awaited, and the selected entry is not read again; each nested record is copied
+into a new record holding only its named fields, so a caller's key can never give the copy another
+prototype. Every resource configuration in `definition.resources` is copied once before anything
+is awaited too (with `delegated`, its `management`, `actions` and `memberRoles` records as well), so changing a descriptor or a configuration after the factory is called cannot
+redirect an adapter, the migrations or the rollback plan. The policy is validated and frozen once
+too, and the anchor requirement is checked against the same policy Sharing is defined with.
+
+At init, `rolebook(kit)` refuses a kit with `delegated` whose `betterAuthTables` do not name the
+tables and columns Better Auth itself uses (`IDENTITY_SCHEMA_MISMATCH`): the `user` and `member`
+table names must be the models' resolved `modelName` (`betterAuth({ user: { modelName } })`,
+`organization({ schema: { member: { modelName } } })`) and each mapped column the field's resolved
+name (`fields`), for `user` (`email`, `emailVerified`, `name`) and `member` (`organizationId`,
+`userId`, `role`); `id` is never renamed. Without this check, an application that renamed `member`
+while the old table still existed would leave the membership fence reading the old table, where a
+removed member's row would still satisfy it. With `betterAuthTables.schema`, the kit also requires
+that schema's `user` and `member` to be the very tables the unqualified names resolve to through the
+pool's `search_path`, where Better Auth's queries reach them (`to_regclass`). Init stays free of
+I/O, so this is checked by the kit: `migrations.apply()` refuses before any DDL
+(`IDENTITY_SCHEMA_MISMATCH`), and every readiness probe answers not ready while the two differ (for
+example after a same-named table appears earlier on the `search_path`). Each delegated operation,
+the member-removal grant cleanup and each direct resource membership revocation of a member-removal
+cleanup check it again on their own connection, inside their own transaction, before reading any
+member or grant row: an operation whose connection resolves other tables answers `UNAVAILABLE`
+(reported to `onInternalError`). A member-removal cleanup runs the grant cleanup first, as one
+transaction, then each direct resource membership revocation as a transaction of its own; a
+transaction that finds other tables revokes nothing, and the cleanup stops there, because the user
+may still be a member in the table Better Auth writes, and fails once (the `rolebook(kit)` hook
+reports the failure to `onInternalError` once; `removeMemberAccess()` throws an error whose `cause`
+is the mismatch and whose `result` counts what was revoked before it). Tables that differ when the
+cleanup starts are found by its first transaction, the grant cleanup, so nothing at all is revoked
+(`result` counts zero). Tables that first differ partway, between two transactions, stop the cleanup
+at the next transaction: revocations already committed by earlier transactions stay, and `result`
+counts them. A kit without `delegated` is not checked this way: it relies on `betterAuthTables` matching Better Auth's renames, as before.
+
+`receivingAudience` and the kit's `listingCursorKey` must be the same on every instance and across
+restarts. After a restart with the same values, grants are honored and a listing cursor still opens;
+with another `receivingAudience`, grants issued for the old one are neither honored nor listed, and
+cannot be narrowed, revoked or extended with a child grant here; member-removal cleanup still revokes
+them. A new `issueRoot` answers `REFUSED` for an `audience` other than `receivingAudience`. There
+is no attempt sealing, restore epoch or authority epoch to configure: the plugin serves no operation
+that uses one.
+
+The actor and the organization come from the authoritative session, as for every other operation;
+request bodies are closed, so a `tenantId`, `actor` or `receivingAudience` field is
+`400 INVALID_REQUEST`. On top of what [the HTTP API](/docs/http-api#delegated-operations) checks, the
+kit fences each of the six operations on the actor's Better Auth `member` row (`FOR SHARE`) in the
+operation's own transaction, before any grant row is read: in `check` before the evaluator looks up the
+grant, in the others before the grant session opens. A user who is not a member of the active
+organization gets `{ code: "REFUSED" }` from `check` and `{ ok: false, code: "REFUSED" }` from the
+others, a keyed replay of `issueRoot` or `issueChild` and a continued `listGrants` page included. The
+refused operation reads no grant, idempotency or audit row and records nothing: unlike other refused
+checks, it commits no decision event. A removal that commits first wins: the removed user's operation
+is refused. An operation that takes the fence first completes, and the removal waits for it. The fence
+does not rely on the session's `activeOrganizationId`: Better Auth clears it only on the session that
+called `/organization/remove-member` or `/organization/leave`, so a removed user's other sessions keep
+it.
+
+`kit.delegated.operations` lists the enabled operations.
+
+The migration plan adds the delegation tables (`<sharingTablePrefix>_rolebook_*`: grants, attempt
+outcomes, which this kit leaves empty, write idempotency, the delegation audit and decision events) in
+the resource table's schema; readiness checks them all. `migrations.rollback()` drops the grant,
+outcome and idempotency tables; with `dropAudit: true` it also drops the audit and the decision events.
+
 ## Endpoints
 
-The plugin adds `POST /rolebook/v1/sharing.<operation>` for the seven Sharing operations and
-`sharing.executeIfUnchanged`, the conditional form of `sharing.execute`, with the existing wire format, and `GET /rolebook/scope`. They are not Better Auth actions, so they add
+The plugin adds `POST /rolebook/v1/sharing.<operation>` for the ten direct Sharing operations
+(`sharing.executeIfUnchanged`, the conditional form of `sharing.execute`, among them) with the
+existing wire format, `GET /rolebook/scope`, and, with [delegated operations](#delegated-operations),
+the seven `POST /rolebook/v1/sharing.delegated.<operation>` paths. They are not Better Auth actions, so they add
 nothing to `auth.api` or to path-inferred client methods. For each operation: Rolebook CSRF
 (same-origin, or an exact `trustedOrigins` origin, whatever Better Auth's own origin settings),
 `application/json`, an authoritative session with an active organization (`401 UNAUTHENTICATED`
@@ -1085,6 +1407,46 @@ interface BetterAuthSharingKit<TResources extends BetterAuthSharingResources = B
   readonly ready: () => Promise<boolean>;
   readonly close: () => Promise<void>;
   readonly onInternalError: (error: unknown, request: Request) => void;
+  readonly delegated?: BetterAuthDelegatedKit;
+}
+```
+
+`delegated` is present only when the kit was built with the `delegated` option.
+
+### `BetterAuthDelegatedOperation`
+
+```ts api="@rolebook/better-auth"
+type BetterAuthDelegatedOperation = "check" | "issueRoot" | "issueChild" | "narrow" | "revoke" | "listGrants";
+```
+
+### `BetterAuthDelegatedOptions`
+
+```ts api="@rolebook/better-auth"
+interface BetterAuthDelegatedOptions<TResources extends BetterAuthSharingResources = BetterAuthSharingResources> {
+  readonly operations: readonly BetterAuthDelegatedOperation[];
+  readonly resourceType: keyof TResources & string;
+  readonly model: DelegationGrantModel;
+  readonly registry: DelegationFactRegistry;
+  readonly receivingAudience: string;
+  readonly resolveAnchor?: (input: {
+    readonly executor: PostgresSqlExecutor;
+    readonly tenantId: string;
+    readonly resource: ResourceRef;
+  }) => Promise<{
+    readonly incarnationId: string;
+  } | undefined>;
+}
+```
+
+See [Delegated operations](#delegated-operations). `resolveAnchor` answers the live incarnation of an
+ancestor whose type has no descriptor in the kit, read through `executor`, the operation's own
+transaction; `undefined` answers the operation's `UNAVAILABLE`.
+
+### `BetterAuthDelegatedKit`
+
+```ts api="@rolebook/better-auth"
+interface BetterAuthDelegatedKit {
+  readonly operations: readonly BetterAuthDelegatedOperation[];
 }
 ```
 
@@ -1152,11 +1514,33 @@ interface CreateBetterAuthSharingOptions<TResources extends BetterAuthSharingRes
   };
   readonly mapWorkspaceAssignments?: BetterAuthIdentityAdapterOptions["mapWorkspaceAssignments"];
   readonly inspection?: CreateSharingOptions["inspection"];
+  readonly delegated?: BetterAuthDelegatedOptions<TResources>;
   readonly maxBodyBytes?: number;
   readonly onInternalError?: (error: unknown, request: Request) => void;
   readonly sharingOptions?: Pick<CreateSharingOptions, "clock" | "ids" | "mutationRetries" | "mutationBackoffMs" | "mutationWait" | "maxInvitationTtlMs">;
 }
 ```
+
+`listingCursorKey` is read once and copied: a `Uint8Array` (or a subclass) as a copy of its bytes,
+taken without consulting the subclass or any Proxy trap (a Proxy is refused), a list as a copy of its
+entries (a hole is refused). `sharingOptions` is read once and copied: each own enumerable property,
+an enumerable getter run once and its value used, and passed to Sharing as before (without
+`delegated` any value is spread as 1.1.0 spread it, so an array, `null` or a number still builds a
+kit); a `definition`, `identity` or `listingCursorKey` key there is refused rather than spread over
+what the kit built and checked. That refusal applies to every kit and is new: a kit that passed one
+of those keys in `sharingOptions` with 1.1.0 is refused while it is built. With `delegated`, stricter rules apply: each `listingCursorKey` list entry and
+each `sharingOptions` field must be an own data property (a getter is refused without being called),
+and `sharingOptions` passes only the six fields its type names (any other key is refused). Every
+refusal here is `INVALID_OPTIONS`.
+
+`maxBodyBytes` must be an integer from 1 to 1048576, as the server core requires; outside that
+range the factory throws the core's `TypeError` ("maxBodyBytes must be an integer from 1 to
+1048576") while it builds the kit, before anything is opened or written. Before, a versioned kit
+accepted it and `migrations.apply()` ran the DDL and seeded the policy store before the core
+refused it.
+
+`options.storage` and its `dialect` are read once, by `createPostgresBetterAuthSharing()` and
+`createSqliteBetterAuthSharing()` too, and the kit is built from the storage they checked.
 
 ### `createBetterAuthSharing`
 
@@ -1190,6 +1574,26 @@ interface PostgresStorage {
   };
 }
 ```
+
+`policyStore.schema` names the schema of the policy store's tables (`<tablePrefix>_policy_version`
+and the rest, `rolebook_*` by default). The migration plan creates them in that schema, the
+readiness probe checks them there and `migrations.rollback({ dropAudit: true })` drops them there,
+whatever the pool's `search_path`, which is where the store reads them. Without it they are unqualified and resolve
+through the pool's `search_path`. The readiness probe checks all eight tables of the family,
+including `<tablePrefix>_policy_header` and `<tablePrefix>_policy_catalog`. The per-resource sharing
+tables still resolve through the `search_path`.
+
+The policy store's tables hold the policy and custom-role audit history and are rolled back only as
+a whole, so `migrations.rollback()` keeps all eight of them; `migrations.rollback({ dropAudit: true })`
+adds the one step that drops them (refused while the hierarchy catalog holds an entry), as
+`createPostgresSharingStack()` does. Before, the default rollback plan dropped them too.
+
+Each kit factory (`createBetterAuthSharing()`, `createPostgresBetterAuthSharing()`,
+`createDrizzleBetterAuthSharing()` and `createPrismaBetterAuthSharing()`) reads `storage.policyStore`
+and each of its fields once (a getter runs once and its value is used) and builds the store, the
+policy fence, the migrations, the rollback and the readiness probe from those values. With
+`delegated`, `storage.policyStore` and its fields must be own data properties: a getter or an
+inherited property is refused with `INVALID_OPTIONS` without being called.
 
 ### `RolebookMigrationPlan`
 
@@ -1369,7 +1773,8 @@ function removeMemberAccess(kit: AnyBetterAuthSharingKit, event: {
 }): Promise<MemberAccessRemoval>;
 ```
 
-Revokes every direct resource membership the user holds in the organization. `rolebook(kit)` calls it
+Revokes every direct resource membership the user holds in the organization, and, on a kit with
+delegated operations, the delegation grants they take part in there. `rolebook(kit)` calls it
 after a removal; call it yourself when a member row is deleted another way, such as a direct SQL delete
 or an administrative import. Malformed or empty IDs reject before any read. It throws on a storage or
 hierarchy failure, after the revocations that already committed, so it is safe to call again.
@@ -1381,6 +1786,7 @@ interface MemberAccessRemoval {
   readonly revoked: number;
   readonly owned: number;
   readonly refused: Readonly<Record<string, number>>;
+  readonly delegationGrantsRevoked?: number;
 }
 ```
 
@@ -1389,6 +1795,10 @@ them unchanged. [Inventory and transfer ownership before removal](/docs/recipes/
 because this count arrives after the member has lost eligibility and can be partial on failure.
 `revoked` counts memberships removed. `refused` counts revocations Sharing refused, by result code,
 for example `NOT_TENANT_MEMBER` when the resource's owner has left the organization too.
+`delegationGrantsRevoked`, present only on a kit with [delegated operations](#delegated-operations),
+counts the live delegation grants revoked, subtrees included; when the user is a member again it
+revokes none and `refused.MEMBER_ACTIVE` counts one more. What the delegation audit records is in
+[Member removal](#member-removal).
 
 ### `RolebookInitializeResourceInput`
 
@@ -1739,13 +2149,18 @@ pool before any DDL. `rolebook(kit)` accepts the kit.
 ### `CreateDrizzleBetterAuthSharingOptions`
 
 ```ts api="@rolebook/better-auth/drizzle"
-type CreateDrizzleBetterAuthSharingOptions<TResources extends BetterAuthSharingResources = BetterAuthSharingResources> = Omit<CreateBetterAuthSharingOptions<TResources>, "storage" | "descriptors" | "betterAuthTables" | "teams"> & {
+type CreateDrizzleBetterAuthSharingOptions<TResources extends BetterAuthSharingResources = BetterAuthSharingResources> = Omit<CreateBetterAuthSharingOptions<TResources>, "storage" | "descriptors" | "betterAuthTables" | "teams" | "delegated"> & {
   readonly storage: DrizzlePostgresStorage;
   readonly descriptors: {
     readonly [K in keyof TResources]: PostgresResourceDescriptor;
   };
+  readonly delegated?: never;
 };
 ```
+
+`delegated` is typed `never`: a Drizzle kit has no [delegated operations](#delegated-operations), and
+a value passed anyway (own, non-enumerable, a getter or inherited) is `INVALID_OPTIONS` at
+construction.
 
 ### `DrizzlePostgresStorage`
 
@@ -1827,13 +2242,18 @@ again on the same pool before any DDL. `rolebook(kit)` accepts the kit.
 ### `CreatePrismaBetterAuthSharingOptions`
 
 ```ts api="@rolebook/better-auth/prisma"
-type CreatePrismaBetterAuthSharingOptions<TResources extends BetterAuthSharingResources = BetterAuthSharingResources> = Omit<CreateBetterAuthSharingOptions<TResources>, "storage" | "descriptors" | "betterAuthTables" | "teams"> & {
+type CreatePrismaBetterAuthSharingOptions<TResources extends BetterAuthSharingResources = BetterAuthSharingResources> = Omit<CreateBetterAuthSharingOptions<TResources>, "storage" | "descriptors" | "betterAuthTables" | "teams" | "delegated"> & {
   readonly storage: PrismaPostgresStorage;
   readonly descriptors: {
     readonly [K in keyof TResources]: PostgresResourceDescriptor;
   };
+  readonly delegated?: never;
 };
 ```
+
+`delegated` is typed `never`: a Prisma kit has no [delegated operations](#delegated-operations), and
+a value passed anyway (own, non-enumerable, a getter or inherited) is `INVALID_OPTIONS` at
+construction.
 
 ### `PrismaPostgresStorage`
 

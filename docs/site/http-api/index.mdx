@@ -244,3 +244,18 @@ The server takes the actor and tenant from the authenticated session. It checks 
 | `resolveOutcome` | `attemptHandle` and original `intent` | `receipt`, `void`, `conflict`, `unknown` or `unavailable` |
 
 Grant timestamps use epoch milliseconds. Issue, narrow, revoke and list operations run as the authenticated actor. A missing delegated dispatch configuration returns HTTP 404 with `UNKNOWN_OPERATION`. Clients surface this error without retrying as a direct operation.
+
+None of the seven executes a protected or managed resource write; a delegated write runs only in
+process, through a SQL protected-write adapter's scoped writer. `check`, `issueRoot`, `issueChild` and
+`resolveOutcome` check the actor's current tenant eligibility inside their transaction; `listGrants`,
+`narrow` and `revoke` do not, so a host that bars deprovisioned users from them must check eligibility
+before dispatching. The [Better Auth plugin](/docs/better-auth#delegated-operations) does: it serves six of these
+operations, not `resolveOutcome`, and fences each on the actor's organization membership in the
+operation's own transaction. The six grant operations are bound to the configured receiving
+audience: `check` and `listGrants` honor and list only its grants, a new `issueRoot` answers `REFUSED`
+for any other `audience`, and `issueChild`, `narrow` and `revoke` answer `REFUSED` for a grant of
+another audience, exactly as for an unknown grant ID. An `idempotencyKey` already used is answered
+first, as a replay or `CONFLICT`. `resolveOutcome` names no grant. Answers are
+domain outcomes with HTTP 200: they tell a refusal from an unavailability, and can carry a chain
+witness, grant summaries or a committed receipt. A `resolveOutcome` call for an attempt with no
+recorded outcome records a terminal void.

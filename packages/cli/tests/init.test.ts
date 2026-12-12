@@ -39,7 +39,7 @@ describe("init", () => {
 			expect(result.stdout).toContain(`Framework: ${framework} (detected)`);
 			expect(result.stdout).toContain(`src/authz/${wiring}  created`);
 			expect(result.stdout).toContain(
-				'Rolebook is not on npm yet. Do not install the npm package named "rolebook": it is unrelated.',
+				'Rolebook packages are on npm under the @rolebook scope: install @rolebook/core (and @rolebook/sharing for Sharing). Do not install the npm package named "rolebook": it is unrelated.',
 			);
 			const contents = readFileSync(join(dir, "src/authz", wiring), "utf8");
 			expect(contents).toContain(framework === "next" ? 'from "./policy"' : 'from "./policy.js"');
@@ -64,7 +64,7 @@ describe("init", () => {
 			],
 		});
 		// Declared but not installed: the next install would fetch from npm, so the warning stays.
-		expect(json.nextSteps[0]).toContain("Rolebook is not on npm yet.");
+		expect(json.nextSteps[0]).toContain("Rolebook packages are on npm under the @rolebook scope");
 		expect(json.nextSteps[1]).toContain("Rename the resources");
 	});
 
@@ -94,7 +94,7 @@ describe("init", () => {
 		expect(result.stdout).toContain("src/authz/policy.ts  exists, left unchanged");
 		expect(result.stdout).toContain("src/authz/authorizer.ts  would create");
 		expect(result.stdout).toContain("Dry run: nothing was written.");
-		expect(result.stdout).toContain("Rolebook is not on npm yet.");
+		expect(result.stdout).toContain("Rolebook packages are on npm under the @rolebook scope");
 		expect(existsSync(join(dir, "src/authz/authorizer.ts"))).toBe(false);
 		// The plan names exact commands, and none would fetch the unrelated unscoped package.
 		expect(result.stdout).toContain("pnpm add @rolebook/core@^1.0.0");

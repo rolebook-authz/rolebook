@@ -169,6 +169,16 @@ const METHODS = [
 	"explain",
 ] as const;
 
+const DELEGATED_METHODS = [
+	"check",
+	"issueRoot",
+	"issueChild",
+	"narrow",
+	"revoke",
+	"listGrants",
+	"resolveOutcome",
+] as const;
+
 export function sharingClientFor(
 	server: ServerScope,
 	sharingBase: string,
@@ -181,27 +191,39 @@ export function sharingClientFor(
 		...(customFetch === undefined ? {} : { fetch: customFetch }),
 		headers: { "x-rolebook-actor": server.actor, "x-rolebook-tenant": server.tenant },
 	});
-	const wrapped: Record<string, unknown> = {};
-	for (const method of METHODS) {
-		// Forward only the methods the underlying client actually offers (an older client has no
-		// inherited or details description); an absent method stays absent on the wrapper.
-		const candidate: unknown = inner[method];
-		if (typeof candidate !== "function") continue;
-		const call = candidate as (input: unknown) => Promise<unknown>;
-		wrapped[method] = async (input: unknown) => {
-			try {
-				return await call(input);
-			} catch (error) {
-				if (error instanceof SharingHttpError && error.status === 401) {
-					try {
-						onUnauthenticated();
-					} catch {
-						// A listener's failure never replaces the original error.
+	/**
+	 * Forward only the methods `source` actually offers (an older client has no inherited or
+	 * details description, or no delegated namespace); an absent method stays absent.
+	 */
+	const wrap = (source: object, methods: readonly string[]): Record<string, unknown> => {
+		const wrapped: Record<string, unknown> = {};
+		for (const method of methods) {
+			const candidate: unknown = (source as Record<string, unknown>)[method];
+			if (typeof candidate !== "function") continue;
+			const call = candidate as (input: unknown) => Promise<unknown>;
+			wrapped[method] = async (input: unknown) => {
+				try {
+					return await call(input);
+				} catch (error) {
+					if (error instanceof SharingHttpError && error.status === 401) {
+						try {
+							onUnauthenticated();
+						} catch {
+							// A listener's failure never replaces the original error.
+						}
 					}
+					throw error;
 				}
-				throw error;
-			}
-		};
-	}
+			};
+		}
+		return wrapped;
+	};
+	const wrapped = wrap(inner, METHODS);
+	// The delegated operations go only to this server's plugin routes. One the server does not serve
+	// answers 404: `UNKNOWN_OPERATION` from a kit with delegated operations, an empty 404 without
+	// them. Either is the client's ordinary error, never retried elsewhere.
+	const delegated: unknown = inner.delegated;
+	if (typeof delegated === "object" && delegated !== null)
+		wrapped.delegated = Object.freeze(wrap(delegated, DELEGATED_METHODS));
 	return Object.freeze(wrapped) as unknown as RolebookSharingClient;
 }

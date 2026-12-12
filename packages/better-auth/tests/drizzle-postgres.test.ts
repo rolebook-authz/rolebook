@@ -752,6 +752,28 @@ describe("Drizzle binding and kit: refusals before any I/O", () => {
 		});
 	});
 
+	test("whether delegated is given is decided once: a getter that sets it after the check builds the kit without delegated operations", async () => {
+		const authBinding = createDrizzlePostgresAuthBinding({ db: offlineDb(), schema: pgSchema });
+		const { storage, ...rest } = kitOptions({ pool: offlinePool, authBinding }, "proj");
+		// `delegated: undefined` (no delegation) after a `storage` getter that sets it: the spread of
+		// the options reads the getter first, then the new value.
+		const options: Record<string, unknown> = Object.defineProperty({}, "storage", {
+			get() {
+				options.delegated = { operations: ["check"], resourceType: "project" };
+				return storage;
+			},
+			enumerable: true,
+		});
+		Object.assign(options, rest, { delegated: undefined });
+		const error = await refusal(createDrizzleBetterAuthSharing(options as never));
+		// Not the delegated refusal: construction went on, as for any Drizzle kit, to the proof
+		// (refused here on the offline pool).
+		expect({ code: error.code, delegated: options.delegated !== undefined }).toEqual({
+			code: "DATABASE_MISMATCH",
+			delegated: true,
+		});
+	});
+
 	test("the identity comparison refuses a standby on either side first, then any differing name, OID or start time", () => {
 		const fails = (pool: Identity, other: Identity) => {
 			try {

@@ -11,7 +11,7 @@ import {
 	CORE_PACKAGE,
 	declaredDependencies,
 	installedManifest,
-	NOT_PUBLISHED,
+	SCOPED_PACKAGES,
 	readManifest,
 	satisfiesCaret,
 	UNRELATED_PACKAGE,
@@ -108,7 +108,7 @@ async function packageChecks(dir: string): Promise<DoctorCheck[]> {
 			checks.push({
 				id: name,
 				status: "fail",
-				detail: `${name} is declared but not installed. ${NOT_PUBLISHED}`,
+				detail: `${name} is declared but not installed. ${SCOPED_PACKAGES}`,
 			});
 			continue;
 		}
@@ -119,7 +119,14 @@ async function packageChecks(dir: string): Promise<DoctorCheck[]> {
 		for (const [peer, range] of Object.entries(installed.manifest.peerDependencies ?? {})) {
 			if (!peer.startsWith("@rolebook/")) continue;
 			if (!PACKAGE_NAME.test(peer)) continue;
-			if (installed.manifest.peerDependenciesMeta?.[peer]?.optional === true) continue;
+			const meta = installed.manifest.peerDependenciesMeta;
+			if (
+				typeof meta === "object" &&
+				meta !== null &&
+				Object.hasOwn(meta, peer) &&
+				meta[peer]?.optional === true
+			)
+				continue;
 			const peerInstalled = await installedManifest(packageDir, peer);
 			if (peerInstalled === undefined) {
 				problems.push(`needs ${peer} ${range}, which is not installed`);

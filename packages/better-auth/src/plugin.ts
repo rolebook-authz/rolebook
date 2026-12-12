@@ -16,9 +16,11 @@ import {
 import { RolebookConfigurationError } from "./errors.js";
 import {
 	type AnyBetterAuthSharingKit,
+	type BetterAuthDelegatedOperation,
 	isKit,
 	kitClosed,
 	kitLifecycle,
+	kitBetterAuthTables,
 	kitOrmBinding,
 } from "./factory.js";
 import { MEMBER_REMOVAL_PATHS, removeMemberAccess, removedMember } from "./member-removal.js";
@@ -68,6 +70,23 @@ const OPERATION_KEYS: Readonly<
 	"sharing.executeIfUnchanged": "rolebookExecuteIfUnchanged",
 	"sharing.explain": "rolebookExplain",
 });
+
+/**
+ * The endpoint key of each delegated operation. Registered, all seven, only for a kit with the
+ * `delegated` option: one the kit's `delegated.operations` leaves out (always `resolveOutcome`)
+ * answers `404 UNKNOWN_OPERATION` from the core after admission. Without that option no
+ * `sharing.delegated.*` path exists, and Better Auth answers it 404 as before.
+ */
+const DELEGATED_KEYS: Readonly<Record<BetterAuthDelegatedOperation | "resolveOutcome", string>> =
+	Object.freeze({
+		check: "rolebookDelegatedCheck",
+		issueRoot: "rolebookDelegatedIssueRoot",
+		issueChild: "rolebookDelegatedIssueChild",
+		narrow: "rolebookDelegatedNarrow",
+		revoke: "rolebookDelegatedRevoke",
+		listGrants: "rolebookDelegatedListGrants",
+		resolveOutcome: "rolebookDelegatedResolveOutcome",
+	});
 
 /**
  * The authenticated actor and organization of one request, read from Better Auth's authoritative
@@ -348,6 +367,73 @@ function isAdapter(database: unknown): boolean {
 	);
 }
 
+/** Better Auth's resolved tables (`ctx.tables`): each model's `modelName` and its fields' names. */
+type ResolvedAuthTables = Readonly<
+	Record<
+		string,
+		| {
+				readonly modelName?: unknown;
+				readonly fields?: Readonly<Record<string, { readonly fieldName?: unknown }>>;
+		  }
+		| undefined
+	>
+>;
+
+/**
+ * A Kysely kit with delegated operations: the tables and columns its membership fence and identity
+ * read (`betterAuthTables`) must be the ones Better Auth itself reads and writes. On the built-in
+ * Kysely database Better Auth names each table by its model's resolved `modelName` (no plural
+ * form) and each column by its field's resolved `fieldName`, from `betterAuth({ user })` and the
+ * organization plugin's `schema.member`. Otherwise, with the old table left in place, the fence
+ * would read a member row Better Auth no longer has. `id` is never renamed. I/O-free; the schema
+ * a qualified `betterAuthTables.schema` resolves to is checked against the pool's resolution by
+ * the kit itself, before `migrations.apply()` and on every readiness probe.
+ */
+function checkDelegatedModels(
+	kitTables: ReturnType<typeof kitBetterAuthTables>,
+	tables: ResolvedAuthTables,
+): void {
+	const models = {
+		user: {
+			table: kitTables.user,
+			fields: {
+				id: kitTables.userId,
+				email: kitTables.userEmail,
+				emailVerified: kitTables.userEmailVerified,
+				name: kitTables.userName,
+			},
+		},
+		member: {
+			table: kitTables.member,
+			fields: {
+				id: kitTables.memberId,
+				organizationId: kitTables.memberOrganizationId,
+				userId: kitTables.memberUserId,
+				role: kitTables.memberRole,
+			},
+		},
+	} as const;
+	for (const model of ["user", "member"] as const) {
+		const table = tables[model];
+		const modelName = typeof table?.modelName === "string" ? table.modelName : model;
+		const expected = models[model];
+		if (modelName !== expected.table)
+			throw new RolebookConfigurationError(
+				"IDENTITY_SCHEMA_MISMATCH",
+				`Better Auth stores its ${model} model in "${modelName}" but the kit's betterAuthTables name "${expected.table}"; delegated operations require betterAuthTables to match Better Auth's model and field names`,
+			);
+		for (const [field, column] of Object.entries(expected.fields)) {
+			const fieldName = field === "id" ? "id" : table?.fields?.[field]?.fieldName;
+			const resolved = typeof fieldName === "string" && fieldName.length > 0 ? fieldName : field;
+			if (resolved !== column)
+				throw new RolebookConfigurationError(
+					"IDENTITY_SCHEMA_MISMATCH",
+					`Better Auth stores ${model}.${field} in "${resolved}" but the kit's betterAuthTables name "${column}"; delegated operations require betterAuthTables to match Better Auth's model and field names`,
+				);
+		}
+	}
+}
+
 /**
  * ORM kits (Drizzle, Prisma): the model and field names Better Auth resolved (its `ctx.tables`, with
  * every `modelName` and `fields` rename and the adapter's `usePlural`) must be exactly the model and
@@ -415,8 +501,12 @@ function checkOrmModels(
  * DDL and no I/O: it refuses a different database object, adapter-backed (ORM) databases other than
  * the kit's own ORM auth binding, stateless sessions, a missing organization plugin, Better Auth
  * model names that disagree with an ORM binding, and model-name collisions. Unless
- * `options.memberRemoval` is `"retain"`, it revokes a removed member's resource memberships after
- * Better Auth's `/organization/remove-member` and `/organization/leave`.
+ * `options.memberRemoval` is `"retain"`, it revokes a removed member's resource memberships (and,
+ * with delegated operations, their delegation grants) after Better Auth's
+ * `/organization/remove-member` and `/organization/leave`. It serves the ten direct operations
+ * and, for a kit with delegated operations, the seven `sharing.delegated.*` routes, of which those
+ * `delegated.operations` leaves out answer `404 UNKNOWN_OPERATION`; those routes are HTTP-only
+ * (not typed on `auth.api`).
  */
 export function rolebook<TKit extends AnyBetterAuthSharingKit>(
 	kit: TKit,
@@ -448,6 +538,13 @@ export function rolebook<TKit extends AnyBetterAuthSharingKit>(
 	const endpoints = {} as Record<string, unknown>;
 	for (const operation of Object.keys(OPERATION_KEYS) as (keyof typeof OPERATION_KEYS)[])
 		endpoints[OPERATION_KEYS[operation]] = operationEndpoint(kit, operation, readiness);
+	if (kit.delegated !== undefined)
+		for (const operation of Object.keys(DELEGATED_KEYS) as (keyof typeof DELEGATED_KEYS)[])
+			endpoints[DELEGATED_KEYS[operation]] = operationEndpoint(
+				kit,
+				`sharing.delegated.${operation}`,
+				readiness,
+			);
 	endpoints.rolebookScope = scopeEndpoint(kit, readiness);
 	endpoints.rolebookSession = sessionEndpoint();
 	const ownModels = new Set(Object.values(kit.schema).map((model) => model.modelName));
@@ -551,6 +648,8 @@ export function rolebook<TKit extends AnyBetterAuthSharingKit>(
 					"the Better Auth organization plugin supplies the tenant",
 				);
 			if (orm !== undefined) checkOrmModels(orm, ctx.tables as never);
+			else if (kit.delegated !== undefined)
+				checkDelegatedModels(kitBetterAuthTables(kit), ctx.tables as ResolvedAuthTables);
 			for (const [key, table] of Object.entries(
 				ctx.tables as Record<string, { modelName?: unknown }>,
 			)) {

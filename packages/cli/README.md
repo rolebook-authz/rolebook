@@ -5,7 +5,7 @@ and changes access through your own Rolebook server, compares policies, reports 
 would do, and runs a Model Context Protocol (MCP) server for your coding agent next to your Rolebook
 server.
 
-`@rolebook/cli` is not on npm yet, and the npm package named `rolebook` is unrelated. `--no` makes
+`@rolebook/cli` is on npm under the `@rolebook` scope, and the npm package named `rolebook` is unrelated. `--no` makes
 `npx` run only an installed copy and never download one.
 
 ```sh

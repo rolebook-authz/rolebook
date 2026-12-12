@@ -99,7 +99,13 @@ export interface PgSetupOptions {
 	 */
 	readonly checked?: boolean;
 	/** Build a versioned kit over a policy store in this schema, table prefix `<prefix>_pol`. */
-	readonly policyStore?: { readonly seed?: "activate-if-empty" | "require-active" };
+	readonly policyStore?: {
+		readonly seed?: "activate-if-empty" | "require-active";
+		/** Name this schema as the policy store's explicit schema. */
+		readonly qualified?: boolean;
+	};
+	/** The schema's suffix (`rb17_<id>`), so options can name the schema; random by default. */
+	readonly id?: string;
 	/** Maximum connections on the test pool. Defaults to 12. */
 	readonly poolMax?: number;
 	/** Optional wrapper around the executor passed to `createBetterAuthSharing`. */
@@ -112,7 +118,7 @@ export interface PgSetupOptions {
 
 export async function pgSetup(options: PgSetupOptions = {}) {
 	if (POSTGRES_URL === undefined) throw new Error("ROLEBOOK_POSTGRES_TEST_URL is not set");
-	const id = suffix();
+	const id = options.id ?? suffix();
 	const schema = `rb17_${id}`;
 	const prefix = `rb17p_${id}`;
 	const admin = new pg.Pool({ connectionString: POSTGRES_URL, max: 2 });
@@ -146,7 +152,13 @@ export async function pgSetup(options: PgSetupOptions = {}) {
 		const policyStore =
 			options.policyStore === undefined
 				? {}
-				: { policyStore: { tablePrefix: `${prefix}_pol`, ...options.policyStore } };
+				: {
+						policyStore: {
+							tablePrefix: `${prefix}_pol`,
+							...(options.policyStore.seed === undefined ? {} : { seed: options.policyStore.seed }),
+							...(options.policyStore.qualified === true ? { schema } : {}),
+						},
+					};
 		if (drizzleArm) {
 			if (options.wrapExecutor !== undefined || options.teams)
 				throw new Error("the Drizzle arm takes no executor wrapper and no teams");

@@ -155,9 +155,14 @@ seen, never missed.
 
 ## Policy-store tables
 
-`createPolicyStoreMigrations({ tablePrefix? })` and `createPolicyStoreRollbackMigrations({ tablePrefix? })`
-create and drop the policy-version, activation, active-pointer, tenant-role, tenant-role revision, and
-policy-audit tables; `policyStoreTables(prefix)` names them. The default prefix is `rolebook`. Apply them
+`createPolicyStoreMigrations({ tablePrefix?, schema? })` and
+`createPolicyStoreRollbackMigrations({ tablePrefix?, schema? })` create and drop the policy-version,
+activation, active-pointer, tenant-role, tenant-role revision, and policy-audit tables;
+`policyStoreTables(prefix)` names them. The default prefix is `rolebook`. Without `schema` the names
+are unqualified and resolve through the migrating session's `search_path`; with it they are qualified
+by that schema, which should be the `schema` the store is built with. `createPostgresSharingStack()`
+and `planPostgresSharingStackMigrations()` pass `policyStore.schema` to both, so with it the stack
+creates and drops its policy store in that schema. Apply them
 with `applyPostgresMigrations()` on every deploy, in the same database as the sharing tables. See
 [policy fence](/docs/sharing-postgres/fences#policy-fence).
 

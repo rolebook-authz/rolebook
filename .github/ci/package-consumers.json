@@ -175,6 +175,11 @@
 				"value": "createPostgresJsExecutor",
 				"type": "PostgresJsClient",
 				"optionalPeers": ["postgres"]
+			},
+			"./internal/executor-identity": {
+				"profile": "server",
+				"value": "isPgExecutorForPool",
+				"type": "PgExecutorPoolPredicate"
 			}
 		},
 		"@rolebook/teams": {

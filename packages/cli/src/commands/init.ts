@@ -7,12 +7,14 @@ import { CliError, type CliIo, EXIT } from "../io.js";
 import { emit } from "../output.js";
 import {
 	CORE_PACKAGE,
-	declaredDependencies,
+	everyDeclaredDependency,
+	everyDeclaredRange,
 	type Framework,
 	installedManifest,
 	type Manifest,
-	NOT_PUBLISHED,
+	SCOPED_PACKAGES,
 	readManifest,
+	satisfiesCaret,
 } from "../project.js";
 import {
 	type Mode,
@@ -20,6 +22,8 @@ import {
 	type RecipeChoices,
 	recipeFiles,
 	recipePackages,
+	SHARING_1_RANGE,
+	SHARING_2_FLOORS,
 } from "../recipes.js";
 import { safeText } from "../safe.js";
 import {
@@ -425,7 +429,9 @@ async function planPackages(
 	manifest: Manifest,
 	names: readonly string[],
 ): Promise<PlannedPackage[]> {
-	const declared = declaredDependencies(manifest);
+	// A package declared in any dependency section (an optional or peer one included) is the
+	// project's own declaration: it is reported as declared, never planned as a new install.
+	const declared = everyDeclaredDependency(manifest);
 	return Promise.all(
 		names.map(async (name) => {
 			const range = PACKAGE_RANGES[name] as string;
@@ -438,6 +444,85 @@ async function planPackages(
 			};
 		}),
 	);
+}
+
+async function versionCandidates(root: string, name: string, ranges: readonly string[]) {
+	const installed = (await installedManifest(root, name))?.manifest.version;
+	const lowest = (range: string) => /^[\^~=]?v?(\d+\.\d+\.\d+)$/.exec(range.trim())?.[1];
+	// Declared once: the installed version when there is one, else the range's lowest version.
+	// Declared in several sections: the installed version and every range's lowest version.
+	const candidates: readonly (readonly [label: string, version: string | undefined])[] = [
+		...(installed === undefined ? [] : [[installed, installed] as const]),
+		...(installed === undefined || ranges.length > 1
+			? ranges.map((range) => [range, lowest(range)] as const)
+			: []),
+	];
+	return candidates;
+}
+
+/**
+ * Every `@rolebook/*` package the project declares, in any dependency section and whatever the
+ * recipe, that has a Sharing peer (`SHARING_2_FLOORS`) and may be a release before its first one
+ * whose Sharing peer accepts Sharing 2: the installed version when there is one, else the lowest
+ * version the declared range allows. A package declared in more than one section is held to every
+ * declaration (a package manager may resolve any of them: npm lets `optionalDependencies` override
+ * `dependencies`): the installed version and the lowest version of each range must all accept
+ * Sharing 2. A range this cannot read (`*`, a union, a tag)
+ * counts as such a release. Each is named as `name@version-or-range` (the first that may not
+ * accept Sharing 2), in name order.
+ */
+async function sharing1Pins(root: string, manifest: Manifest): Promise<readonly string[]> {
+	const pins: string[] = [];
+	const declared = everyDeclaredRange(manifest);
+	for (const name of Object.keys(declared).sort()) {
+		if (!Object.hasOwn(SHARING_2_FLOORS, name)) continue;
+		const floor = SHARING_2_FLOORS[name] as string;
+		const accepts = (version: string | undefined) =>
+			version !== undefined &&
+			(satisfiesCaret(version, floor) === true ||
+				Number(version.split(".")[0]) > Number(floor.slice(1).split(".")[0]));
+		const candidates = await versionCandidates(root, name, declared[name] as readonly string[]);
+		const pin = candidates.find(([, version]) => !accepts(version));
+		if (pin !== undefined) pins.push(`${name}@${pin[0]}`);
+	}
+	return pins;
+}
+
+// The PostgreSQL adapter's Sharing 1.x floor is above the last 1.x release in the
+// release plan. Never invent a 1.2.x install to work around an older companion.
+async function checkPostgresPeers(root: string, manifest: Manifest, pins: readonly string[]) {
+	const postgres = "@rolebook/sharing-postgres";
+	const sharing = "@rolebook/sharing";
+	const declared = everyDeclaredRange(manifest);
+	const adapterRange = PACKAGE_RANGES[postgres] as string;
+	const peer = "^1.2.0 || ^2.0.0";
+	let requiresSharing2 = !declared[sharing];
+	for (const [name, required] of [
+		[postgres, adapterRange],
+		[sharing, peer],
+	] as const) {
+		const ranges = declared[name];
+		if (!ranges) continue;
+		const candidates = await versionCandidates(root, name, ranges);
+		if (name === sharing) {
+			requiresSharing2 = candidates.some(([, version]) => version?.startsWith("2."));
+		}
+		const incompatible = candidates.find(
+			([, version]) => version === undefined || satisfiesCaret(version, required) !== true,
+		);
+		if (incompatible) {
+			throw new CliError(
+				"INCOMPATIBLE_SHARING_PEERS",
+				`Cannot plan PostgreSQL with ${name}@${incompatible[0]}. Update ${name} to a version matching ${required} before running init.`,
+			);
+		}
+	}
+	if (requiresSharing2 && pins.length > 0) {
+		throw new CliError(
+			"INCOMPATIBLE_SHARING_PEERS",
+			`${postgres}@${adapterRange} requires ${sharing} ${peer}. Update ${pins.join(", ")} to support Sharing 2 before running init.`,
+		);
+	}
 }
 
 const SOURCE_LABEL: Readonly<Record<Source, string>> = {
@@ -596,8 +681,25 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 	const conflicts = files.filter((file) => file.status === "exists").map((file) => file.path);
 
 	const packages = recipePackages(recipe);
-	const dependencies = await planPackages(root, manifest, packages.dependencies);
+	let dependencies = await planPackages(root, manifest, packages.dependencies);
 	const devDependencies = await planPackages(root, manifest, packages.devDependencies);
+	const notes = [...choices.notes];
+	const sharing = dependencies.find((pkg) => pkg.name === "@rolebook/sharing");
+	const postgres =
+		sharing !== undefined &&
+		(packages.dependencies.includes("@rolebook/sharing-postgres") ||
+			Object.hasOwn(everyDeclaredDependency(manifest), "@rolebook/sharing-postgres"));
+	const pins = postgres || sharing?.status === "add" ? await sharing1Pins(root, manifest) : [];
+	if (postgres) {
+		await checkPostgresPeers(root, manifest, pins);
+	} else if (pins.length > 0) {
+		dependencies = dependencies.map((pkg) =>
+			pkg.name === "@rolebook/sharing" ? { ...pkg, range: SHARING_1_RANGE } : pkg,
+		);
+		notes.push(
+			`@rolebook/sharing is added at ${SHARING_1_RANGE}, not ${PACKAGE_RANGES["@rolebook/sharing"]}, because ${pins.join(", ")} in package.json may only accept Sharing 1.x. Update ${pins.length === 1 ? "it" : "them"} to the release init adds for a new project, then @rolebook/sharing to ${PACKAGE_RANGES["@rolebook/sharing"]}, for audience-bound delegation grant writes.`,
+		);
+	}
 	const spec = (pkg: PlannedPackage) => `${pkg.name}@${pkg.range}`;
 	const commands: InstallCommand[] = installCommands(
 		choices.packageManager.value,
@@ -627,7 +729,7 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 					`Install commands (in ${root}):`,
 					...commands.map((command) => `  ${displayCommand(command)}`),
 				]),
-		...(choices.notes.length === 0 ? [] : ["Notes:", ...choices.notes.map((note) => `  ${note}`)]),
+		...(notes.length === 0 ? [] : ["Notes:", ...notes.map((note) => `  ${note}`)]),
 	]);
 
 	let write = !dryRun;
@@ -676,12 +778,12 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 
 	const policyPath = posix.join(authz, "policy.ts");
 	const nextSteps: string[] = [];
-	// A declared but missing dependency still needs the warning: installing it would fetch from npm.
+	// A declared but missing dependency still needs the note: it names the scoped packages to install.
 	if (
-		!Object.hasOwn(declaredDependencies(manifest), CORE_PACKAGE) ||
+		!Object.hasOwn(everyDeclaredDependency(manifest), CORE_PACKAGE) ||
 		(await installedManifest(root, CORE_PACKAGE)) === undefined
 	)
-		nextSteps.push(NOT_PUBLISHED);
+		nextSteps.push(SCOPED_PACKAGES);
 	if (choices.mode.value === "core") {
 		nextSteps.push(`Rename the resources and roles in ${policyPath} to your model`);
 		const wiring = files.find((file) => file.path !== policyPath);
@@ -737,7 +839,7 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 			},
 			files,
 			conflicts,
-			notes: choices.notes,
+			notes,
 			nextSteps,
 		},
 		() => [

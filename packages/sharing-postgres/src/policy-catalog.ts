@@ -76,6 +76,16 @@ const FAMILY_KEYS = [
 	"catalog",
 ] as const;
 
+/**
+ * Every table a policy store with `tablePrefix` needs, unqualified: the six `policyStoreTables()`
+ * names, then the header and the hierarchy catalog. The store and the policy fence refuse unless
+ * all of them exist in one schema.
+ */
+export function policyStoreFamilyTables(tablePrefix = "rolebook"): readonly string[] {
+	const names = policyFamilyNames(tablePrefix);
+	return Object.freeze(FAMILY_KEYS.map((key) => names[key]));
+}
+
 export function policyFamilyNames(tablePrefix: string): PolicyFamilyNames {
 	assertIdentifierPart(tablePrefix);
 	const names: PolicyFamilyNames = {
@@ -113,17 +123,18 @@ function sqlJsonArray(expressions: readonly string[]): string {
 }
 
 /**
- * The header and catalog migration step (part of `createPolicyStoreMigrations`). Unqualified like
- * the other policy relations, so they are created in the same namespace. Triggers are created only
- * when missing (a rerun takes no table lock beyond the shape checks).
+ * The header and catalog migration step (part of `createPolicyStoreMigrations`). Qualified by
+ * `schema` exactly when the other policy relations are, so they are created in the same namespace.
+ * Triggers are created only when missing (a rerun takes no table lock beyond the shape checks).
  */
-export function policyCatalogMigrationSql(tablePrefix: string): string {
+export function policyCatalogMigrationSql(tablePrefix: string, schema?: string): string {
 	const names = policyFamilyNames(tablePrefix);
-	const header = quoteIdentifier(names.header);
-	const catalog = quoteIdentifier(names.catalog);
-	const headerGuard = quoteIdentifier(`${names.header}_guard`);
-	const catalogGuard = quoteIdentifier(`${names.catalog}_guard`);
-	const refuse = quoteIdentifier(`${names.catalog}_refuse_change`);
+	const rel = (name: string) => (schema === undefined ? name : [schema, name]);
+	const header = quoteIdentifier(rel(names.header));
+	const catalog = quoteIdentifier(rel(names.catalog));
+	const headerGuard = quoteIdentifier(rel(`${names.header}_guard`));
+	const catalogGuard = quoteIdentifier(rel(`${names.catalog}_guard`));
+	const refuse = quoteIdentifier(rel(`${names.catalog}_refuse_change`));
 	const trigger = (
 		relation: string,
 		name: string,
@@ -224,7 +235,7 @@ FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamesp
 WHERE c.oid = to_regclass(${literal(header)})
 ON CONFLICT (singleton) DO NOTHING;
 ${existingTableShapeSql(
-	names.header,
+	rel(names.header),
 	[
 		["singleton", "boolean", true],
 		["protocol_version", "integer", true],
@@ -237,7 +248,7 @@ ${existingTableShapeSql(
 	false,
 )}
 ${existingTableShapeSql(
-	names.catalog,
+	rel(names.catalog),
 	[
 		["entry_index", "integer", true],
 		["sharing_table_prefix", "text", true],
@@ -261,9 +272,10 @@ ${existingTableShapeSql(
  * entry (issuer/counter reuse), and only then are header, catalog and the six relations dropped, in
  * one implicit transaction.
  */
-export function policyRollbackSql(tablePrefix: string): string {
+export function policyRollbackSql(tablePrefix: string, schema?: string): string {
 	const names = policyFamilyNames(tablePrefix);
-	const catalog = quoteIdentifier(names.catalog);
+	const q = (name: string) => quoteIdentifier(schema === undefined ? name : [schema, name]);
+	const catalog = q(names.catalog);
 	return `DO $$
 BEGIN
   IF to_regclass(${literal(catalog)}) IS NOT NULL THEN
@@ -275,16 +287,16 @@ BEGIN
 END
 $$;
 DROP TABLE IF EXISTS ${catalog};
-DROP TABLE IF EXISTS ${quoteIdentifier(names.header)};
-DROP FUNCTION IF EXISTS ${quoteIdentifier(`${names.catalog}_guard`)}();
-DROP FUNCTION IF EXISTS ${quoteIdentifier(`${names.catalog}_refuse_change`)}();
-DROP FUNCTION IF EXISTS ${quoteIdentifier(`${names.header}_guard`)}();
-DROP TABLE IF EXISTS ${quoteIdentifier(names.audit)};
-DROP TABLE IF EXISTS ${quoteIdentifier(names.tenantRole)};
-DROP TABLE IF EXISTS ${quoteIdentifier(names.tenantRoleRevision)};
-DROP TABLE IF EXISTS ${quoteIdentifier(names.activation)};
-DROP TABLE IF EXISTS ${quoteIdentifier(names.active)};
-DROP TABLE IF EXISTS ${quoteIdentifier(names.version)};`;
+DROP TABLE IF EXISTS ${q(names.header)};
+DROP FUNCTION IF EXISTS ${q(`${names.catalog}_guard`)}();
+DROP FUNCTION IF EXISTS ${q(`${names.catalog}_refuse_change`)}();
+DROP FUNCTION IF EXISTS ${q(`${names.header}_guard`)}();
+DROP TABLE IF EXISTS ${q(names.audit)};
+DROP TABLE IF EXISTS ${q(names.tenantRole)};
+DROP TABLE IF EXISTS ${q(names.tenantRoleRevision)};
+DROP TABLE IF EXISTS ${q(names.activation)};
+DROP TABLE IF EXISTS ${q(names.active)};
+DROP TABLE IF EXISTS ${q(names.version)};`;
 }
 
 /** The policy family captured in one checked transaction; every name is schema-qualified. */

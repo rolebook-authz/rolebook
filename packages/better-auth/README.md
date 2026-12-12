@@ -4,9 +4,11 @@ Rolebook for [Better Auth](https://www.better-auth.com) 1.7.14. The `/core` entr
 RBAC/ABAC with explanations on any Better Auth database adapter (tested with Kysely, Drizzle and
 Prisma): it binds the Better Auth session to
 the Rolebook Core engine, without Sharing (see [Core binding without Sharing](#core-binding-without-sharing)).
-The root entry is a Better Auth plugin for Rolebook Sharing. It serves the seven Sharing operations,
-and `sharing.executeIfUnchanged`, the conditional form of `sharing.execute`, from the Better Auth
-session, adds a session-scope endpoint, and ships a Better Auth client plugin and React bindings for
+The root entry is a Better Auth plugin for Rolebook Sharing. It serves the ten direct Sharing
+operations (`sharing.executeIfUnchanged`, the conditional form of `sharing.execute`, among them) from
+the Better Auth session, serves six of the seven delegated operations (`sharing.delegated.*`, all
+but `resolveOutcome`) when the kit enables them (PostgreSQL only, see [Delegated operations](#delegated-operations)), adds a
+session-scope endpoint, and ships a Better Auth client plugin and React bindings for
 `@rolebook/react`.
 
 The actor and the tenant always come from Better Auth's authoritative session: the signed-in user
@@ -26,12 +28,14 @@ owns admission only.
 | `@rolebook/better-auth/client` | `rolebookClient`, `createScopeController` | browser |
 | `@rolebook/better-auth/react` | `RolebookSharingProvider`, `useRolebookScope`, `useCan` | browser |
 
-Rolebook is not on npm yet, and the npm package named `rolebook` is an unrelated project, so do
-not install it. The application provides the peers: `better-auth >=1.7.14 <1.8`, `rolebook ^4` and
+Rolebook's packages are on npm under the `@rolebook` scope, and the npm package named `rolebook` is
+an unrelated project, so do not install it. The application provides the peers: `better-auth >=1.7.14 <1.8`, `@rolebook/core ^1.0.0` and
 `@rolebook/sharing` (required by every entry except `/core`: the plugin, the SQL adapters and
 `@rolebook/server/core` must share one Sharing module instance, so it is a peer, marked optional only
 for the Sharing-free `/core` entry); for the server, the SQL adapter you use (`@rolebook/sharing-postgres`
-`^1.2.0`, whose migrations declare the relations the Drizzle and Prisma kits check for collisions, or
+`^1.2.0`, the first release whose policy-store migrations take a schema, which lists the eight
+policy-store tables, whose migrations declare the relations the Drizzle and Prisma kits check for
+collisions, and which can prove a delegated kit's executor belongs to its pool; or
 `@rolebook/sharing-sqlite`) and optionally `@rolebook/teams`; for the browser entries,
 `@rolebook/client`, `nanostores`, and for React, `@rolebook/react` and `react >=18.3 <20`.
 `@rolebook/server`, `@rolebook/http` and `@rolebook/sharing-better-auth` are dependencies. The root
@@ -199,6 +203,7 @@ and server-side sessions, on any database adapter (above).
 | Better Auth | 1.7.14 (`>=1.7.14 <1.8`), with the organization plugin and server-side sessions |
 | Database | PostgreSQL through Better Auth's built-in Kysely database (a `pg` `Pool`), the same pool for Rolebook; PostgreSQL through Better Auth's Drizzle adapter built by `createDrizzlePostgresAuthBinding()`, with a `pg` pool to the same database for Rolebook and the kit from `createDrizzleBetterAuthSharing()` (below); PostgreSQL through Better Auth's Prisma adapter built by `createPrismaPostgresAuthBinding()` over a Prisma ORM 7 client on `@prisma/adapter-pg`, with the kit from `createPrismaBetterAuthSharing()` (below); or SQLite (below) |
 | Teams | Better Auth organization teams, PostgreSQL on the built-in Kysely database only |
+| Delegated operations | Opt-in, per operation; PostgreSQL on the built-in Kysely database only, with `@rolebook/sharing` 2.0.0 or later, a versioned kit with `storage.policyStore.schema`, `storage.executor` the very object `createPgExecutor(pool)` returned for that same `storage.pool` (which needs `@rolebook/sharing-postgres` 1.2.0 or later), the resource type's descriptor `table` schema-qualified (`[schema, table]`), and no teams; the factory refuses any other setup with `INVALID_OPTIONS`. `rolebook(kit)` refuses at init a `betterAuthTables` that does not name the `user` and `member` tables and columns Better Auth resolves from its renames, and with `betterAuthTables.schema` the kit refuses `apply()` (and answers not ready) unless that schema holds the tables the pool's `search_path` resolves (`IDENTITY_SCHEMA_MISMATCH`); each delegated operation and member-removal cleanup rechecks this on its own connection (an operation answers `UNAVAILABLE`, a cleanup revokes nothing and fails). SQLite, Drizzle and Prisma kits refuse the option with `INVALID_OPTIONS` (the Drizzle and Prisma option types also reject it) |
 | Refused at startup | Other ORM/adapter-backed databases (Prisma or Drizzle over SQLite or MySQL, a `drizzleAdapter()` or `prismaAdapter()` you build yourself, MongoDB, memory) and any Better Auth without its built-in Kysely database or a Drizzle or Prisma binding, and Better Auth's native joins (`advanced.database.joins`) with either binding (`ADAPTER_UNSUPPORTED`), stateless sessions (no database), a different database object, a missing organization plugin, a Better Auth model named like a Rolebook table |
 | `better-auth/minimal` | Refused for the kits on Better Auth's built-in Kysely database (PostgreSQL and SQLite): given a database object it fails in Better Auth itself ("Direct database connection requires Kysely") before any plugin initializes; given an adapter or only secondary storage, `@rolebook/core` refuses it with `ADAPTER_UNSUPPORTED`. Not refused for a kit on a Drizzle or Prisma binding, since the binding is an adapter |
 | SQLite | One existing database file. Better Auth keeps its raw `bun:sqlite` connection; the kit opens and owns separate Rolebook worker connections to the same file (see [SQLite](#sqlite)). Teams are not available on SQLite |
@@ -525,7 +530,8 @@ time. It returns the same kit `createBetterAuthSharing()` builds, typed with
 
 | Method and path | Purpose |
 | --- | --- |
-| `POST /rolebook/v1/sharing.authorize`, `.permissions`, `.describeAccess`, `.listAccessible`, `.auditHistory`, `.execute`, `.explain` | The existing Sharing wire, unchanged: `@rolebook/client` and the Python, Go and Rust SDKs work with `baseUrl` `<Better Auth base URL>/rolebook` |
+| `POST /rolebook/v1/sharing.authorize`, `.permissions`, `.describeAccess`, `.describeInheritedAccess`, `.describeAccessDetails`, `.listAccessible`, `.auditHistory`, `.execute`, `.executeIfUnchanged`, `.explain` | The ten direct operations on the existing Sharing wire, unchanged: `@rolebook/client` and the Python, Go and Rust SDKs work with `baseUrl` `<Better Auth base URL>/rolebook` |
+| `POST /rolebook/v1/sharing.delegated.check`, `.issueRoot`, `.issueChild`, `.narrow`, `.revoke`, `.listGrants`, `.resolveOutcome` | Routed only on a kit with `delegated` ([Delegated operations](#delegated-operations)): the operations in `delegated.operations` are served, any other (always `resolveOutcome`) answers `404 UNKNOWN_OPERATION` after authentication (`503 SHARING_SCHEMA_UNAVAILABLE` before `apply()` or after `close()`, like every Rolebook route). Without `delegated` none is routed (Better Auth's empty `404`) |
 | `GET /rolebook/scope` | `{ status: "ready", scope: { actor, tenant, policy } }`, `{ status: "no_active_organization" }`, or `401 UNAUTHENTICATED` |
 
 They are not Better Auth actions: they add nothing to `auth.api` or to path-inferred client
@@ -602,6 +608,35 @@ failures (including hierarchy-enrolled tenants where direct flat adapter enumera
 changing Better Auth's answer. A member row deleted any other way runs no hook: call
 `removeMemberAccess()` yourself. `rolebook(kit, { memberRemoval: "retain" })` keeps the rows.
 
+On a kit with delegated operations it first revokes, in one transaction holding `SHARE` on Better
+Auth's `member` table, every live delegation grant in the organization whose represented subject,
+issuer or delegate is the user, each as its issuer with its subtree, and reports the count as
+`delegationGrantsRevoked`. Each grant it revokes itself is audited once as `grant.revoked` with that
+grant's issuer as the actor, not the remover; descendants revoked with a subtree get no event, and
+nothing in the delegation audit names the member removal. A user who is a member again keeps every grant
+(`MEMBER_ACTIVE`), and a later re-add does not revive revoked ones. `"retain"` keeps the grants too.
+
+If `onInternalError` reports a cleanup failure, pause rejoining, fix the error and retry
+`removeMemberAccess(kit, { organizationId, userId })` while the user is absent. Check the result
+for refusals before allowing a rejoin. If the user already rejoined, surviving grants can work
+again and a retry reports `MEMBER_ACTIVE`. Review and revoke unwanted grants individually.
+See [member removal](https://rolebook.dev/docs/better-auth#member-removal).
+
+### Delegated operations
+
+`createBetterAuthSharing({ ..., delegated: { operations, resourceType, model, registry,
+receivingAudience, resolveAnchor } })` serves the listed `sharing.delegated.*` operations, any of
+`check`, `issueRoot`, `issueChild`, `narrow`, `revoke` and `listGrants`, with the actor and
+organization from the authoritative session. `resolveOutcome` is not available through the plugin yet:
+listing it is `INVALID_OPTIONS`, and its path answers `404 UNKNOWN_OPERATION`. The kit fences each of
+the six on the actor's Better Auth `member` row inside the operation's own transaction, before any
+grant row is read: a non-member gets `REFUSED`, and the refused operation reads no grant, idempotency
+or audit row and records no decision event. A removal that commits first wins; an operation that takes
+the fence first completes and the removal waits for it. The migration plan adds the delegation tables.
+`receivingAudience` and the kit's `listingCursorKey` must be the same on every instance and across
+restarts. See [Delegated operations](https://rolebook.dev/docs/better-auth#delegated-operations) for
+the options and refusals.
+
 ## Migrations
 
 Better Auth 1.7.14 runs no plugin migrations, and its schema model cannot express Rolebook's
@@ -619,7 +654,9 @@ await getRolebookMigrations(auth).apply();
 ```
 
 The plan has `steps` and `compile()` for review, `apply()`, and `rollback({ dropAudit })`, which
-keeps audit tables unless asked and reports `dataLoss`. `apply()` first awaits `auth.$context`, so
+keeps audit tables unless asked and reports `dataLoss`. With a versioned policy store that includes
+the whole policy-store family, which holds the policy and custom-role audit history: only
+`rollback({ dropAudit: true })` drops it. `apply()` first awaits `auth.$context`, so
 `rolebook(kit)`'s init checks pass before any DDL; a Drizzle or Prisma kit requires it (without it
 `apply()` is a `TypeError`), while a structural object without `$context` on a Kysely kit gets the
 kit's own `migrations`, as in 1.x. Every step is idempotent. No DDL runs at
@@ -825,6 +862,21 @@ the minimum of the supported range, 1.7.14, is not run separately. The PostgreSQ
     Prisma transactions, a one-connection Prisma pool, the removal fences (including the stock
     `/organization/remove-member`, synchronized on `pg_blocking_pids()`), tenant isolation and a
     versioned kit.
+- `tests/delegated-postgres.test.ts` covers delegated operations on the built-in Kysely database:
+  - off by default and the per-operation allowlist (an unlisted operation, `resolveOutcome` always,
+    answers `404 UNKNOWN_OPERATION` through the plugin, the core and the client wrapper);
+  - the six operations through the plugin routes and through the client wrapper (401 handling, 404
+    as the client's error), closed request bodies, and tenant isolation;
+  - the member-removal race for each of the six in both orders, synchronized on
+    `pg_blocking_pids()`: removal first refuses, the operation first completes;
+  - a removed member's six operations, keyed replays and a continued listing page included, refused
+    with no statement on a delegation table, asserted on the SQL executed;
+  - grant cleanup under `memberRemoval` `"revoke"` and `"retain"`, its audit attribution, a re-add,
+    `MEMBER_ACTIVE`, `removeMemberAccess()` called directly, and the cleanup racing a re-add in both
+    orders, synchronized on `pg_blocking_pids()`;
+  - restarts with the same and with another receiving audience;
+  - the migration plan, readiness and rollback, and construction refusals, SQLite, Drizzle and
+    Prisma included (those that need no database run without one).
 - `tests/listing-postgres.test.ts` covers strict `sharing.listAccessible` pages on
   `createPgExecutor(pool)` itself:
   - pages and cursor continuation, a forged cursor, and tenant isolation;

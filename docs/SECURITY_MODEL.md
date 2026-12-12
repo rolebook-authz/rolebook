@@ -327,25 +327,36 @@ a leaf only (`hierarchy_not_leaf` otherwise), and neither operation reaches the 
 another tenant. Bounded nested teams, below, are not this
 inheritance path.
 
-Delegated workload and AI agent authority is opt-in, fail-closed, and scoped to delegated `check`
-in public v1 through `@rolebook/sharing` together with `@rolebook/sharing-postgres` or
-`@rolebook/sharing-sqlite`
-([delegated authority guide](https://rolebook.dev/docs/sharing/delegated-authority);
-composed delegated write profiles and HTTP/SDK delegated dispatch are not supported in v1). Core (`@rolebook/core`) remains
-unchanged: a caller-supplied `onBehalfOf` value or bearer token is never evidence of authority, and
-an autonomous workload can always be checked as an ordinary subject with its own role assignments.
-When an application opts in to delegated authority (`createDelegationGrantModel()`,
-`createDelegationFactRegistry()`, `createDelegationGrantService()`, and `checkDelegated()`):
+Delegated workload and AI agent authority is opt-in and fail-closed, through `@rolebook/sharing`
+together with `@rolebook/sharing-postgres` or `@rolebook/sharing-sqlite`
+([delegated authority guide](https://rolebook.dev/docs/sharing/delegated-authority)). In process,
+`checkDelegated()` decides a delegated check, and the SQL protected-write adapters' scoped writers
+(`forScope(scope)`) execute the five delegated write profiles: `protected.update`
+(`withAuthorizedTransaction`), `managed.update`, `managed.updates`, `managed.delete` and
+`managed.move`. Over HTTP, `createDelegatedDispatch()` from `@rolebook/server`, passed to
+`createSharingHandler({ delegatedDispatch })` and called through `client.delegated.*` in
+`@rolebook/client` (or the Python, Go and Rust SDKs), serves seven opt-in operations: it can check
+delegated authority (`sharing.delegated.check`), manage grants (`issueRoot`, `issueChild`, `narrow`,
+`revoke`, `listGrants`) and recover a sealed attempt (`resolveOutcome`). No HTTP operation executes a
+protected or managed resource write; that requires an in-process scoped SQL writer. Core
+(`@rolebook/core`) remains unchanged: a caller-supplied `onBehalfOf` value or bearer token is never
+evidence of authority, and an autonomous workload can always be checked as an ordinary subject with
+its own role assignments. When an application opts in to delegated authority
+(`createDelegationGrantModel()`, `createDelegationFactRegistry()`, `createDelegationGrantService()`,
+`checkDelegated()`, and the adapters' delegated write options):
 
 - **Stored tenant-scoped grants only.** Authority comes only from stored rows loaded and locked
   inside the operation's authority transaction (`SERIALIZABLE` on PostgreSQL, `BEGIN IMMEDIATE` on
   SQLite) under the authenticated tenant. Request-supplied grant bodies, `onBehalfOf` claims, or
   bearer tokens are ignored.
-- **Public v1 is `check`-only.** `createDelegationGrantService()` accepts only the `"check"`
-  profile and rejects models configured with write profiles (`protected.update`, `managed.*`).
-  Low-level chain validation and uncomposed write-outcome helpers are kept on an internal subpath
-  (`@rolebook/sharing/internal/delegation`) so callers cannot compose a fail-open delegated write
-  path from root exports.
+- **Closed profiles, composed writes only.** A grant model names exactly the `(profile, permission)`
+  pairs it delegates (`createDelegationGrantModel({ delegableOperations })`): `check` and the five
+  write profiles above are all accepted, and a grant can bound only operations the model lists. A
+  delegated write is executed only inside a protected-write adapter's own transaction, which
+  resolves the chain, records the delegated outcome and commits the protected receipt together.
+  Low-level chain validation (`discoverChain`, `lockChain`) and uncomposed write-outcome helpers
+  are kept on an internal subpath (`@rolebook/sharing/internal/delegation`) so callers cannot
+  compose a fail-open delegated write path from root exports.
 - **Deny-only delegate composition.** The represented subject supplies the only positive `ALLOWED`
   from Core. Every delegate along the chain (root to leaf, ending with the authenticated actor) is
   checked by Core and can only continue (`ALLOWED` or `NOT_GRANTED`) or refuse (`EXPLICIT_DENY`);
@@ -359,7 +370,10 @@ When an application opts in to delegated authority (`createDelegationGrantModel(
   are refused in v1.
 - **Trusted receiving audience and anchor/incarnation provenance.** `createDelegationGrantService()`
   takes `receivingAudience` strictly from trusted service configuration; both the stored grant's
-  audience and the caller's claimed `dispatch.audience` must match it. Issuance (`issueRoot`,
+  audience and the caller's claimed `dispatch.audience` must match it. The four grant writes are
+  bound to it too: `issueRoot` refuses any other requested audience, and `issueChild`, `narrow` and
+  `revoke` answer a grant of another audience as they answer an unknown one, before any row is
+  locked. Issuance (`issueRoot`,
   `issueChild`) and resolution (`checkDelegated`) require a transaction-bound `resolveAnchor`
   callback that verifies tenant ownership and live incarnation for every named anchor on every
   grant in the chain as well as the requested tuple resource and every ancestor, refusing foreign
@@ -387,6 +401,73 @@ When an application opts in to delegated authority (`createDelegationGrantModel(
 - **Diagnostic-only witnesses.** `DelegationWitness` (`rolebook/delegation-witness/v1`) carries
   only chain grant IDs, incarnations, revisions, and expiries (`chainExpiresAt`); it is
   non-authoritative metadata and must never be cached or reused as authorization evidence.
+
+What holds for each delegated operation over HTTP (`createDelegatedDispatch()` on
+`createSharingHandler()` or `@rolebook/server/core`; the SQL adapters' `delegatedDispatchOptions()`):
+
+- **Actor and tenant.** Every operation runs as the authenticated actor in the authenticated tenant,
+  both from the handler's trusted context (`getContext`), never from the body. A server without
+  `delegatedDispatch` answers every `sharing.delegated.*` path `404 UNKNOWN_OPERATION`, after
+  authentication.
+- **Rejected request fields.** The request schemas are closed at every depth, so a body carrying a key
+  the operation does not declare, such as `tenantId`, `actor`, `onBehalfOf` or `receivingAudience`, or
+  a `mode` or `actor` inside `check`'s `dispatch`, is `400 INVALID_REQUEST` and nothing is dispatched.
+  Only `resolveOutcome`'s `intent` is free-form JSON, compared by digest with the sealed attempt.
+- **Domain outcomes are HTTP 200.** In `createDelegatedDispatch()`, a failure is reported to
+  `onInternalError` and answered as the operation's own `UNAVAILABLE` (`{ status: "unavailable" }` for
+  `resolveOutcome`), never as a 500. That holds for the dispatch `createDelegatedDispatch()` returns,
+  not for any `delegatedDispatch`: the handler validates whatever a dispatch answers, and an answer
+  that is not a valid result for the operation, or a dispatch that throws, is `500 INTERNAL`. The answers distinguish refusal from unavailability, an allowed check can carry a chain
+  witness, `listGrants` returns grant summaries and `resolveOutcome` can return a committed receipt.
+  There is no blanket non-disclosure guarantee across these operations. Within `narrow` and `revoke`,
+  an unknown grant ID and a grant the actor neither issued nor is represented by answer the same
+  `REFUSED`; `check` answers an unknown grant ID and a missing resource `REFUSED`.
+
+| Operation | Who may act | Eligibility fenced in the transaction | Audience | Replay and idempotency |
+| --- | --- | --- | --- | --- |
+| `check` | The actor as the chain's leaf delegate, for the represented subject the stored chain names | The represented subject and every delegate, before the chain rows are locked | `dispatch.audience` and the stored grant's audience must both equal `receivingAudience` | Read-only; the strict check commits a decision event with the answer |
+| `issueRoot` | The actor, as issuer and represented subject | The actor and the delegate; the actor again before a keyed replay or conflict is disclosed | The requested `audience` must equal `receivingAudience`; another answers `REFUSED`, and writes no grant or idempotency receipt | `idempotencyKey` per tenant, actor and operation: the same canonical request answers `ALREADY_APPLIED` with the original `grantId`, a different one `CONFLICT` |
+| `issueChild` | The parent grant's delegate | The represented subject, the actor and the new delegate, before the parent chain is locked | Inherited from the root; a parent of another audience answers `REFUSED` like an unknown parent, before any grant row is locked | As `issueRoot` |
+| `narrow` | The target's issuer or represented subject | None | A target of another audience answers `REFUSED` like an unknown grant, whatever `expectedRevision` is, before any grant row is locked | `expectedRevision` is a compare-and-set; a stale revision answers `CONFLICT` |
+| `revoke` | The target's issuer or represented subject | None | As `narrow` | Repeating it answers `APPLIED` again and sweeps any live descendant; the revocation is audited once |
+| `listGrants` | Lists grants whose represented subject or issuer is the actor | None | Only grants whose audience equals `receivingAudience` | The cursor binds the tenant, actor, audience and filters |
+| `resolveOutcome` | The actor and tenant the attempt handle was sealed for | The actor, before either journal is read | Not applicable; the handle binds the restore-epoch authority, tenant and actor | Answers a stored receipt or void; when both journals are empty and the intent matches, it records a terminal void, after which that attempt can never apply its effect |
+
+`listGrants`, `narrow` and `revoke` skip the eligibility check on this path, as the service does in
+process, so a deprovisioned actor can still list, narrow and revoke grants it issued or is represented
+by. A host that bars that must check eligibility before dispatching. `@rolebook/better-auth` does so
+for every operation it serves: with its opt-in `delegated` option (PostgreSQL on Better Auth's built-in
+Kysely database only) it serves six operations, `check`, `issueRoot`, `issueChild`, `narrow`, `revoke`
+and `listGrants`, and answers `resolveOutcome` `404 UNKNOWN_OPERATION`, as a server without it does.
+It locks the actor's Better Auth `member` row in the operation's own transaction before any grant row
+is read, for all six, so a removed member gets `REFUSED` from `listGrants`, `narrow` and `revoke` too,
+and a refused `check` commits no decision event. The plugin serves no delegated resource write and
+seals or opens no attempt: the application supplies no attempt key, restore-epoch authority
+(`createRestoreEpochAuthority()`) or authority epoch, the kit configures inert internal placeholders
+for them, and a hierarchy-enrolled tenant, whose protected admission would need a real one, answers
+`UNAVAILABLE`. These
+operations therefore bind no restore epoch, and the
+[restore epoch coordination](POLICY_RECOVERY_RUNBOOK.md#external-restore-epoch-coordination) in the
+policy recovery runbook has nothing to advance for them. A removal that commits
+first wins; an operation that takes the fence first completes and the removal serializes after it. Its
+member-removal cleanup (the default `memberRemoval: "revoke"`) revokes the removed user's grants as
+represented subject, issuer or delegate, so once that cleanup has committed a re-add does not revive
+them. A re-add that commits before the cleanup takes its lock keeps the grants (the cleanup then
+revokes nothing), and a cleanup that fails, or a member row deleted outside Better Auth's hooks,
+leaves the grants live. Block rejoining until `removeMemberAccess` succeeds while the user is
+absent. After a rejoin, the grants can work again and cleanup reports `MEMBER_ACTIVE`. Review and
+revoke any unwanted grants explicitly.
+
+Each service therefore creates, narrows and revokes only grants for its own `receivingAudience`
+(ROLEBOOK-155). Where several services with different audiences share one tenant's grant store, a
+grant is managed through the service it names, and a session at one service cannot issue for, or
+withdraw authority at, another. A keyed `issueRoot` or `issueChild` retry whose receipt was committed
+before this rule still replays that receipt. `@rolebook/better-auth`'s member-removal cleanup is the
+one first-party path that spans audiences: it revokes the removed user's grants of every audience in
+the organization, as each grant's issuer, through an internal entry point. No delegated operation
+reaches that entry point and no caller chooses the grant it revokes; it runs only once the member row
+is gone. A host without that plugin whose own cleanup must revoke grants of several audiences calls
+`revoke` on a service configured for each.
 
 This is unrelated to the Sharing delegation ceiling below, which bounds what a manager may hand out.
 
@@ -473,7 +554,13 @@ eligible. It is a fixture for the contract kit, not a production adapter. The re
 
 `@rolebook/better-auth` relies on that fence for Better Auth's `member` and `user` rows, so its
 Sharing kit must reach the database Better Auth writes to. On Better Auth's built-in Kysely database
-the kit and Better Auth share one `pg` pool. On Drizzle over PostgreSQL
+the kit and Better Auth share one `pg` pool: `rolebook(kit)` requires Better Auth's `database` to be
+the kit's `storage.pool`. A kit that serves delegated operations also requires its
+`storage.executor` to be the executor `createPgExecutor()` built over that very pool, which
+`@rolebook/sharing-postgres` records privately when it builds one (a `WeakMap` from executor to pool,
+read through the internal `@rolebook/sharing-postgres/internal/executor-identity` entry); a genuine
+executor of another pool is refused while the kit is built, so membership fences and grant writes
+cannot run on another database than the one Better Auth authenticates against. On Drizzle over PostgreSQL
 (`@rolebook/better-auth/drizzle`) they do not: Better Auth writes through the application's Drizzle
 `db`, Rolebook through its own `pg` pool, and neither shares a transaction with the other.
 `createDrizzleBetterAuthSharing()` accepts only a binding `createDrizzlePostgresAuthBinding()`

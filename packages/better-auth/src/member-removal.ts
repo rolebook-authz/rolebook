@@ -3,7 +3,9 @@ import { createBetterAuthMemberRemovedHandler } from "@rolebook/sharing-better-a
 import { RolebookConfigurationError } from "./errors.js";
 import {
 	type AnyBetterAuthSharingKit,
+	BetterAuthRelationMismatchError,
 	isKit,
+	kitDelegationCleanup,
 	kitHasOrganizationMember,
 	runWithMemberRemovalAbsenceGuard,
 } from "./factory.js";
@@ -30,6 +32,14 @@ export interface MemberAccessRemoval {
 	 * code. The membership is still there.
 	 */
 	readonly refused: Readonly<Record<string, number>>;
+	/**
+	 * Present only for a kit with delegated operations: the live delegation grants revoked because
+	 * the user was their represented subject, issuer or delegate in the organization, subtrees
+	 * included. The cleanup revokes the shallowest such grant as that grant's issuer, again until
+	 * none is left: each grant it revokes itself gets one `grant.revoked` audit event attributed to
+	 * its issuer (not to whoever removed the member); descendants revoked with a subtree get none.
+	 */
+	readonly delegationGrantsRevoked?: number;
 }
 
 function sameRef(left: ResourceRef, right: ResourceRef): boolean {
@@ -49,11 +59,29 @@ function sameRef(left: ResourceRef, right: ResourceRef): boolean {
  * audited (`member.revoked`), bumps the sharing revision, and is fenced and delivered like any
  * other revocation. Owned resources are counted, not changed.
  *
+ * With delegated operations enabled, it first revokes every live delegation grant in the
+ * organization whose represented subject, issuer or delegate is the user, in one transaction that
+ * holds `SHARE` on Better Auth's member table (a re-add waits for it) and skips the cleanup
+ * (`MEMBER_ACTIVE`) when the user is a member again. Each grant is revoked as its issuer, the
+ * shallowest first, so the audit names that issuer; descendants swept with a subtree get no event
+ * of their own. Until then the membership fence already refuses the user's delegated operations;
+ * the cleanup keeps a later re-add from reviving the grants.
+ *
  * A failure on one resource or resource type (for example a transient storage error, or a
  * hierarchy-enrolled tenant where direct flat adapter enumeration throws
  * `HierarchyUnavailableError`) does not abort remaining resources or resource types; after all
  * types have been processed, the function throws an `Error` carrying the underlying failure(s) as
  * `cause` and the partial `MemberAccessRemoval` summary as `result`.
+ *
+ * A delegated kit with `betterAuthTables.schema` checks, in each of its transactions before any
+ * membership read, that the connection resolves Better Auth's `user` and `member` to that schema's
+ * relations. The delegation-grant cleanup is the first transaction and commits before the direct
+ * revocations start, each of which is a transaction of its own. A transaction that sees a mismatch
+ * revokes nothing, and the cleanup stops there, because the user may still be a member in the table
+ * Better Auth writes: it throws an `Error` whose `cause` is the mismatch and whose `result` counts
+ * what earlier transactions revoked. A mismatch present when the cleanup starts is seen by the
+ * grant cleanup, so nothing is revoked; one that first appears partway leaves the revocations
+ * already committed in place, and `result` reports them.
  *
  * `rolebook(kit)` calls this after Better Auth's `/organization/remove-member` and
  * `/organization/leave`; call it yourself when a member row is deleted any other way.
@@ -81,9 +109,44 @@ export async function removeMemberAccess(
 	let owned = 0;
 	const refused: Record<string, number> = {};
 	const failures: unknown[] = [];
+	const summarize = (): MemberAccessRemoval =>
+		Object.freeze({
+			revoked,
+			owned,
+			refused: Object.freeze({ ...refused }),
+			...(delegationGrantsRevoked === undefined ? {} : { delegationGrantsRevoked }),
+		});
+	// Better Auth's tables resolved to other relations than the kit names: the kit cannot tell who
+	// is still a member, so the cleanup stops here, reported once, with nothing more revoked. What
+	// earlier transactions committed stays, and `result` counts it.
+	const stop = (mismatch: BetterAuthRelationMismatchError): never => {
+		const error = new Error(
+			`Member access removal stopped for ${userId} in ${tenantId}: ${mismatch.message}`,
+			{ cause: mismatch },
+		) as Error & { readonly result: MemberAccessRemoval };
+		Object.defineProperty(error, "result", { value: summarize(), enumerable: true });
+		throw error;
+	};
 	const recordRefusal = (code: string) => {
 		refused[code] = (refused[code] ?? 0) + 1;
 	};
+	// Delegation grants first, in one transaction that holds SHARE on Better Auth's member table:
+	// a re-add waits for it, and a user who is a member again keeps every grant. Its relation check
+	// is the cleanup's first: a mismatch present from the start stops everything before anything is
+	// revoked (every delegated kit has this cleanup, and only delegated kits check relations).
+	const cleanup = kitDelegationCleanup(kit);
+	let delegationGrantsRevoked: number | undefined;
+	if (cleanup !== undefined) {
+		delegationGrantsRevoked = 0;
+		try {
+			const outcome = await cleanup(tenantId, userId);
+			if (outcome.memberActive) recordRefusal("MEMBER_ACTIVE");
+			else delegationGrantsRevoked = outcome.revoked;
+		} catch (error) {
+			if (error instanceof BetterAuthRelationMismatchError) stop(error);
+			failures.push(error);
+		}
+	}
 	for (const [type, adapter] of Object.entries(kit.adapters)) {
 		try {
 			let cursor: string | undefined;
@@ -159,6 +222,7 @@ export async function removeMemberAccess(
 						else if (memberActive) recordRefusal("MEMBER_ACTIVE");
 						else recordRefusal(result.code);
 					} catch (error) {
+						if (error instanceof BetterAuthRelationMismatchError) throw error;
 						failures.push(error);
 					}
 				}
@@ -166,14 +230,11 @@ export async function removeMemberAccess(
 				cursor = page.nextCursor;
 			}
 		} catch (error) {
+			if (error instanceof BetterAuthRelationMismatchError) stop(error);
 			failures.push(error);
 		}
 	}
-	const summary: MemberAccessRemoval = Object.freeze({
-		revoked,
-		owned,
-		refused: Object.freeze(refused),
-	});
+	const summary = summarize();
 	if (failures.length > 0) {
 		const cause =
 			failures.length === 1

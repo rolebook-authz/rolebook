@@ -1180,11 +1180,17 @@ export type CreatePrismaBetterAuthSharingOptions<
 	TResources extends BetterAuthSharingResources = BetterAuthSharingResources,
 > = Omit<
 	CreateBetterAuthSharingOptions<TResources>,
-	"storage" | "descriptors" | "betterAuthTables" | "teams"
+	"storage" | "descriptors" | "betterAuthTables" | "teams" | "delegated"
 > & {
 	readonly storage: PrismaPostgresStorage;
 	/** One `@rolebook/sharing-postgres` table descriptor per resource type. */
 	readonly descriptors: { readonly [K in keyof TResources]: PostgresResourceDescriptor };
+	/**
+	 * Not available on a Prisma kit: delegated operations need `createBetterAuthSharing()` over Better
+	 * Auth's built-in Kysely database on PostgreSQL. A value is also refused at runtime
+	 * (`INVALID_OPTIONS`).
+	 */
+	readonly delegated?: never;
 };
 
 /**
