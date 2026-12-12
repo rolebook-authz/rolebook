@@ -425,6 +425,39 @@ function listingCases(
 		}, 30_000);
 	}
 
+	test("direct memberships and selected IDs are exact, tenant-scoped and in the requested order", async () => {
+		const { reader } = fixture();
+		const input = { ...read, context: { tenantId: primary, actor } };
+		const selected = [last, hint, member, last, numbered(1), blocked, owned, overlap];
+		const direct = { ...input, directMembershipOnly: true };
+		expect(await reader.read(direct, async (tx) => tx.resourceIds)).toEqual([
+			overlap,
+			member,
+			last,
+		]);
+		expect(
+			await reader.read({ ...direct, resourceIds: selected }, async (tx) => tx.resourceIds),
+		).toEqual([last, member, overlap]);
+		expect(
+			await reader.read({ ...input, resourceIds: selected }, async (tx) => tx.resourceIds),
+		).toEqual([last, hint, member, owned, overlap]);
+		// The alias of a live membership must never select the canonical UUID. A
+		// text descriptor can address the independent, case-sensitive text row.
+		const aliases = [
+			member.toUpperCase(),
+			`{${member}}`,
+			member.replaceAll("-", ""),
+			uppercase,
+			"2b-not-a-uuid",
+		];
+		expect(
+			await reader.read({ ...input, resourceIds: aliases }, async (tx) => tx.resourceIds),
+		).toEqual(textIds);
+		expect(
+			await reader.read({ ...direct, resourceIds: aliases }, async (tx) => tx.resourceIds),
+		).toEqual([]);
+	});
+
 	test("hint lookahead resumes after the last returned key, preserving UUID aliases only on UUID columns", async () => {
 		const { adapter } = fixture();
 		const request = {

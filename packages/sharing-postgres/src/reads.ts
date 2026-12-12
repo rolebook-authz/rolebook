@@ -1255,8 +1255,7 @@ export async function listCandidatesInTransaction(
 	// graph validation above, and all membership and ancestor evidence in strict hydration.
 	if (keys?.selection) {
 		const actor = capturedPrincipals[0];
-		if (!actor || resourceSqlType !== "text" || context.tenantSqlType !== "text")
-			throw new ConsistencyUnavailableError("dependency_unavailable");
+		if (!actor) throw new ConsistencyUnavailableError("dependency_unavailable");
 		return selectedKeyCandidates(context, input, actor, keys, inherited);
 	}
 	const includeAll = input.includeAllTenantResources || inherited;
@@ -1310,7 +1309,13 @@ async function selectedKeyCandidates(
 	inherited: boolean,
 ): Promise<AccessibleCandidatePage> {
 	const { sql, memberTable, ownerTable, resourceTable, tenantColumn, idColumn } = context;
-	const { resourceIds, directMembershipOnly } = selection ?? {};
+	const tenantKey = pageKey(context.tenantSqlType);
+	const resourceKey = pageKey(context.resourceSqlType);
+	const target = resourceKey.column(`r.${idColumn}`);
+	const directMembershipOnly = selection?.directMembershipOnly;
+	// Selected IDs are exact application references. Never expand a UUID alias to
+	// a different string, or cast invalid input. An empty selection stays empty.
+	const resourceIds = selection?.resourceIds?.filter(resourceKey.canonical);
 	const { tenantId, cursor, limit } = input;
 	if (!directMembershipOnly && !resourceIds)
 		throw new ConsistencyUnavailableError("dependency_unavailable");
@@ -1320,10 +1325,10 @@ async function selectedKeyCandidates(
 	const result = directMembershipOnly
 		? await sql.query(
 				`SELECT tenant_id, subject_type, subject_id, resource_id FROM ${memberTable}
-			 WHERE tenant_id = $1 AND subject_type = $2 AND subject_id = $3
+			 WHERE tenant_id = ${tenantKey.scalar(1)} AND subject_type = $2 AND subject_id = $3
 			   AND (expires_at IS NULL OR expires_at > $4::timestamptz)
-			   AND ($5::text[] IS NULL OR resource_id = ANY($5::text[]))
-			   AND ($6::text IS NULL OR resource_id > $6)
+			   AND (${resourceKey.array(5)} IS NULL OR resource_id = ANY(${resourceKey.array(5)}))
+			   AND (${resourceKey.scalar(6)} IS NULL OR resource_id > ${resourceKey.scalar(6)})
 			 ORDER BY resource_id LIMIT $7`,
 				values(
 					tenantId,
@@ -1338,11 +1343,11 @@ async function selectedKeyCandidates(
 		: await sql.query(
 				`SELECT r.${tenantColumn} AS tenant_id, r.${idColumn} AS resource_id
 			 FROM ${resourceTable} AS r
-			 WHERE r.${tenantColumn} COLLATE "C" = $1 AND r.${idColumn} COLLATE "C" = ANY($2::text[])
+			 WHERE ${tenantKey.column(`r.${tenantColumn}`)} = ${tenantKey.scalar(1)} AND ${target} = ANY(${resourceKey.array(2)})
 			   AND ($3::boolean
-			     OR EXISTS (SELECT 1 FROM ${ownerTable} o WHERE o.tenant_id = $1 AND o.resource_id = r.${idColumn} COLLATE "C")
-			     OR EXISTS (SELECT 1 FROM ${memberTable} m WHERE m.tenant_id = $1 AND m.resource_id = r.${idColumn} COLLATE "C"))
-			 ORDER BY r.${idColumn} COLLATE "C" LIMIT $4`,
+			     OR EXISTS (SELECT 1 FROM ${ownerTable} o WHERE o.tenant_id = ${tenantKey.scalar(1)} AND o.resource_id = ${target})
+			     OR EXISTS (SELECT 1 FROM ${memberTable} m WHERE m.tenant_id = ${tenantKey.scalar(1)} AND m.resource_id = ${target}))
+			 ORDER BY ${target} LIMIT $4`,
 				values(tenantId, resourceIds ?? [], inherited, limit + 1),
 			);
 	// Validate the lookahead too. A supplied selection always fits in one full batch.
@@ -1355,7 +1360,7 @@ async function selectedKeyCandidates(
 		)
 			throw new ConsistencyUnavailableError("dependency_unavailable");
 	}
-	return candidatePage(result.rows, limit, "text", progress);
+	return candidatePage(result.rows, limit, context.resourceSqlType, progress);
 }
 
 function candidatePage(

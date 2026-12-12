@@ -102,6 +102,10 @@ Pass `resourceIds` to check a bounded set, such as a user's pinned projects. Com
 `directMembershipOnly: true` to keep only pins the user has joined. Omit the flag to include
 all allowed pins.
 
+Selected keys match exactly. For a native UUID column only canonical lowercase, hyphenated
+IDs can match. Alternate spellings and strings that cannot identify a UUID are omitted.
+A text column keeps case-sensitive IDs distinct.
+
 ```ts
 import type { TenantContext } from "@rolebook/sharing";
 import type { PostgresAuthorizedKeyReader } from "@rolebook/sharing-postgres";
