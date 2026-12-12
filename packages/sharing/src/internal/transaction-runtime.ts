@@ -3,6 +3,7 @@
  * SQL adapters; not part of the public package root). It includes the construction-time
  * registrations those adapters make: read/mutation entries and the qualified policy issuer.
  */
+export { captureOwnerRead, storedOwnerRows } from "../owner-inventory.js";
 export {
 	getVersionedTransactionRuntime,
 	type TransactionRuntimeBuild,

@@ -145,6 +145,20 @@ test("public default worker host: flat writers, then exact enrolled refusal with
 			error: { code: "HIERARCHY_UNAVAILABLE", reason: "enrolled" },
 		});
 		expect(members()).toBe(before);
+		if (!adapter.readOwnerInventory) throw new Error("Missing inventory capability");
+		expect(
+			await settled(
+				adapter.readOwnerInventory({
+					tenantId: "w",
+					type: resource.resourceType,
+					owner: actor,
+					limit: 1,
+				}),
+			),
+		).toMatchObject({
+			status: "rejected",
+			error: { code: "HIERARCHY_UNAVAILABLE", reason: "enrolled" },
+		});
 		// Flat decision reads refuse the enrolled tenant (an ancestor deny must never be skipped).
 		expect(
 			await settled(

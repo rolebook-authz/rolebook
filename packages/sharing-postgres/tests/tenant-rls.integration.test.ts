@@ -11,6 +11,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { definePolicy, trustedResource } from "@rolebook/core";
 import {
 	createHmacInvitationTokens,
+	createOwnerInventory,
 	createVersionedSharing,
 	defineSharing,
 	generateListingCursorKey,
@@ -1605,5 +1606,29 @@ ORDER BY 1`,
 				)
 			).rows,
 		).toEqual([{ isolation: "serializable", tenant: A }]);
+	});
+
+	test("owner inventory rejects a lookahead hidden by application RLS", async () => {
+		await seedDoc(A, "!inventory-a");
+		await seedDoc(A, "!inventory-b");
+		const inventory = createOwnerInventory({ resources: { doc: { adapter: docAdapter } } });
+		const read = () => as(A, () => inventory.list({ tenantId: A, type: "doc", owner, limit: 1 }));
+		expect((await read()).items[0]?.resource.id).toBe("!inventory-a");
+		await maintenance.query(
+			`CREATE POLICY hide_lookahead ON doc AS RESTRICTIVE FOR SELECT USING (id <> '!inventory-b')`,
+		);
+		try {
+			expect(
+				(await visible(A))
+					.filter((row) => String(row.id).startsWith("!inventory"))
+					.map((row) => row.id),
+			).toEqual(["!inventory-a"]);
+			await expect(read()).rejects.toMatchObject({
+				code: "OWNER_INVENTORY_UNAVAILABLE",
+				reason: "invalid_page",
+			});
+		} finally {
+			await maintenance.query("DROP POLICY hide_lookahead ON doc");
+		}
 	});
 });

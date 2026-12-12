@@ -19,6 +19,7 @@ import {
 	type SharingAdapterContractFactory,
 	type SharingAdapterContractMembership,
 	sharingAdapterContract,
+	sharingOwnerInventoryContract,
 	sharingAdapterContractSubjects,
 	sharingListAccessContract,
 	sharingPreviewContract,
@@ -5198,6 +5199,9 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
 };
 
 describe("PostgreSQL reusable sharing adapter contract", () => {
+	for (const contract of sharingOwnerInventoryContract(postgresContractFactory)) {
+		test(contract.name, contract.run, 30_000);
+	}
 	for (const contract of sharingAdapterContract(postgresContractFactory)) {
 		// Contracts include fresh WASM database initialization, sometimes for two fixtures.
 		// Allow startup headroom on loaded workers while retaining a bounded test deadline.

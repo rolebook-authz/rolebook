@@ -94,6 +94,16 @@ export type {
 	MemorySharingAdapter,
 	MemorySharingSeed,
 } from "./memory.js";
+export {
+	createOwnerInventory,
+	type OwnerInventoryItem,
+	type OwnerInventoryPage,
+	type OwnerInventoryQuery,
+	type OwnerInventoryRead,
+	type OwnerInventoryResources,
+	type OwnerInventoryRow,
+	OwnerInventoryUnavailableError,
+} from "./owner-inventory.js";
 export { createMemorySharingAdapter } from "./memory.js";
 export type { MemoryPolicyStore } from "./memory-policy-store.js";
 export { createMemoryPolicyStore } from "./memory-policy-store.js";

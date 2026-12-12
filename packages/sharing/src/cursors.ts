@@ -324,6 +324,24 @@ const ACCESS_FORMAT: CursorFormat<AccessCursorScope> = Object.freeze({
 	invalidCursor: INVALID_SEALED_ACCESS_CURSOR,
 });
 
+export function createOwnerCursorSealer(value: unknown): AccessCursorSealer {
+	return createCursorSealer<AccessCursorScope>(
+		{
+			...ACCESS_FORMAT,
+			label: "rolebook/sharing/owner-inventory-cursor/v1",
+			scope: ({ tenantId, subject, type }) => [
+				tenantId,
+				subject.type,
+				subject.id,
+				type,
+				"ownerInventory",
+			],
+			invalidCursor: "cursor must belong to this tenant, owner and inventory type",
+		},
+		captureCursorSecrets(value),
+	);
+}
+
 const SUBJECT_ACCESS_FORMAT: CursorFormat<SubjectAccessCursorScope> = Object.freeze({
 	label: "rolebook/sharing/subject-access-cursor/v1",
 	units: MAX_OPAQUE_ID_LENGTH,

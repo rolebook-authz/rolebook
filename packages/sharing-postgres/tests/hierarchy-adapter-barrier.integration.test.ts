@@ -159,6 +159,14 @@ postgresTest(
 					)[0]?.n,
 				),
 			).toBe(0);
+			await expect(
+				adapter.readOwnerInventory?.({
+					tenantId: "w1",
+					type: fixture.resource.resourceType,
+					owner: actor,
+					limit: 1,
+				}),
+			).rejects.toMatchObject({ code: "HIERARCHY_UNAVAILABLE", reason: "enrolled" });
 			// Flat decision reads refuse the enrolled tenant too (an ancestor deny must never be skipped).
 			await expect(
 				adapter.readAccess({

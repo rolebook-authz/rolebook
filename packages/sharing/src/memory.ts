@@ -22,10 +22,12 @@ import {
 	type GovernanceDirectGate,
 } from "./governance.js";
 import { memoryPolicyStateReader, memoryPolicyWrites } from "./memory-policy-store.js";
+import { captureOwnerRead, compareOwnerIds } from "./owner-inventory.js";
 import type { ExpectedPolicy, PolicyFenceResult } from "./policy-store.js";
 import {
 	captureMemberRoleHint,
 	captureRequestingPrincipals,
+	sameRef,
 	missingFactFenceMessage,
 } from "./refs.js";
 import {
@@ -1479,6 +1481,29 @@ export function createMemorySharingAdapter(
 				applyStateMutation(mutationContext, state, input, now) ??
 				commitMutation(state, input, audit, now)
 			);
+		},
+
+		async readOwnerInventory(input) {
+			const { tenantId, type, owner, after, limit } = captureOwnerRead(input);
+			if (groupSubjectTypes.has(owner.type)) throw new TypeError("Groups cannot own resources");
+			const rows = [...states.values()]
+				.filter(
+					(state) =>
+						state.tenantId === tenantId &&
+						state.resource.ref.type === type &&
+						sameRef(state.ownership.subject, owner) &&
+						(after === undefined || compareOwnerIds(state.resourceId, after) > 0),
+				)
+				.sort((a, b) => compareOwnerIds(a.resourceId, b.resourceId))
+				.slice(0, limit + 1)
+				.map(({ resourceId, incarnationId, sharingRevision }) => ({
+					tenantId,
+					resource: { type, id: resourceId },
+					owner,
+					incarnationId,
+					sharingRevision,
+				}));
+			return { rows, exhausted: rows.length <= limit };
 		},
 
 		async listCandidates(input): Promise<AccessibleCandidatePage> {

@@ -473,3 +473,64 @@ decided under.
 built by hand, such as a wrapper or a test double, must add it and decide what it does, normally forwarding to
 the same bound tenant: `listAccess: (input) => tenant.listAccess(input)`. A wrapper that should not expose it
 must make it fail, never answer it for another tenant or actor.
+
+## Stored ownership
+
+Before removing a person, a trusted operator can use
+[`createOwnerInventory`](/docs/sharing/api-adapters#owner-inventory) to find exactly what they
+own in one tenant. The reader includes owners who have already lost eligibility. It skips
+ordinary memberships and never expands teams or descendants. Groups cannot own resources.
+
+**Keep this reader on the server.** Authorize the operator and derive the tenant from trusted
+configuration or an authenticated administrative context. Even a count can reveal private
+resources. PostgreSQL application-table row-level security does not protect the Rolebook owner
+table. Use a connection that can read the application rows for this tenant. A hidden or missing
+application row makes the page fail.
+
+```ts
+import { createOwnerInventory, type OwnerInventoryItem, type SharingDefinition } from "@rolebook/sharing";
+
+declare const definition: SharingDefinition;
+declare const listingCursorKey: string;
+declare function recordForHandover(item: OwnerInventoryItem): Promise<void>;
+
+const inventory = createOwnerInventory({ resources: definition.resources, listingCursorKey });
+
+async function inventoryProjects(tenantId: string, userId: string) {
+  let cursor: string | undefined;
+  for (;;) {
+    const page = await inventory.list({
+      tenantId,
+      type: "project",
+      owner: { type: "user", id: userId },
+      limit: 50,
+      ...(cursor === undefined ? {} : { cursor }),
+    });
+    for (const item of page.items) await recordForHandover(item);
+    if (page.exhausted) return;
+    if (!page.nextCursor) throw new Error("Incomplete owner inventory");
+    cursor = page.nextCursor;
+  }
+}
+```
+
+Each item carries `resource`, `incarnationId` and `sharingRevision` from the same page snapshot.
+The limit is 1–100. The sealed cursor works only for this operation, tenant, resource type and
+exact owner type and ID. Configure a shared [cursor key](#sealed-cursors) to resume across
+processes. PostgreSQL UUID tenant IDs must use lowercase, hyphenated canonical spelling.
+
+Memory and flat PostgreSQL and SQLite adapters support this read. Inventory requires UTF-8
+database encoding and, on PostgreSQL, UTF-8 client encoding. Other encodings fail with
+`invalid_page` even for an empty result. PostgreSQL orders text IDs with `COLLATE "C"`.
+An index using a different collation may require an extra sort.
+
+An adapter without the optional
+capability raises `OwnerInventoryUnavailableError` with reason `capability_missing`. A configured
+inheriting type raises `unsupported_hierarchy`. SQL adapters reject enrolled tenants with
+`HIERARCHY_UNAVAILABLE`. Invalid or inconsistent page evidence raises `invalid_page`. Treat
+any error as an unfinished inventory.
+
+Ownership can change between pages. For a strict departure check, block incoming ownership
+while allowing transfers out, or serialize every way ownership can arrive with the removal.
+Under that guard, drain every configured type in each affected tenant, reconcile conflicts and
+partial transfers, then confirm zero before removal. Reading a row grants no transfer authority.
