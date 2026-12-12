@@ -30,6 +30,7 @@ test("public exports include the names the skills teach", () => {
 	expect(sharing.has("TenantSharing")).toBe(true);
 	expect(names("@rolebook/sharing-postgres").has("createPostgresSharingAdapter")).toBe(true);
 	expect(names("@rolebook/sharing-sqlite").has("createBunSqliteExecutor")).toBe(true);
+	expect(names("@rolebook/better-auth").has("createBetterAuthCoreBinding")).toBe(true);
 	const teams = names("@rolebook/teams");
 	expect(teams.has("withTeams")).toBe(true);
 	expect(teams.has("createBetterAuthTeamFences")).toBe(true);
@@ -96,6 +97,7 @@ test("every requirement is in the all scenario", () => {
 			"sharing",
 			"sharing-postgres",
 			"sharing-sqlite",
+			"better-auth",
 			"sharing-better-auth",
 			"sharing-clerk",
 			"sharing-workos",

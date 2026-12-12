@@ -18,6 +18,7 @@
 		"release-check": "bun scripts/release-check.ts"
 	},
 	"devDependencies": {
+		"@rolebook/better-auth": "workspace:*",
 		"@rolebook/core": "workspace:*",
 		"@rolebook/sharing": "workspace:*",
 		"@rolebook/sharing-postgres": "workspace:*",
