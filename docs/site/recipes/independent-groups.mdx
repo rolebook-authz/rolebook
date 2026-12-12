@@ -267,6 +267,8 @@ async function joined(sessionUserId: string) {
 ```
 
 Ownership alone does not count. Keep both predicates even for an empty ID array.
+If the club ID column is a [native UUID](/docs/sharing/listing#postgresql-uuid-keys),
+set `resourceSqlType: "uuid"` on the descriptor and use `id = ANY($2::uuid[])` in the query.
 Wait for the read to resolve before returning rows. If the read examines more than
 2,000 candidates, it throws `AuthorizedKeyLimitError`. Never present a partial list as complete.
 

@@ -148,7 +148,9 @@ Add the list route (`listProjects`) only when the app already has a configuratio
 
 <!-- rolebook:requires sharing-postgres -->
 
-On PostgreSQL that executor is the checked `createPgExecutor` pool, with `text` tenant and id columns. For local accounts, `local.adapterOptions` supplies both the eligibility and page identity evidence.
+On PostgreSQL use the checked executor from `createPgExecutor(pool)`. For local accounts, `local.adapterOptions` supplies both the eligibility and page identity evidence.
+
+Match `tenantSqlType` and `resourceSqlType` independently to the columns. Use `"text"` for `text` or `varchar` and `"uuid"` for native UUIDs. [Listing with UUID keys](https://rolebook.dev/docs/sharing/listing#postgresql-uuid-keys) requires `@rolebook/sharing` and `@rolebook/sharing-postgres` 1.2.0 or later within the supported ranges. Pass canonical lowercase, hyphenated UUIDs.
 
 <!-- /rolebook:requires -->
 
