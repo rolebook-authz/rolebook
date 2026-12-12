@@ -12,6 +12,7 @@ import { definePolicy, trustedResource } from "@rolebook/core";
 import {
 	createHmacInvitationTokens,
 	createOwnerInventory,
+	createSharing,
 	createVersionedSharing,
 	defineSharing,
 	generateListingCursorKey,
@@ -24,7 +25,9 @@ import {
 	createPgExecutor,
 	createPolicyStoreMigrations,
 	createPostgresAuthorizedQueries,
+	createPostgresLocalIdentityAdapter,
 	createPostgresLocalIdentityProjection,
+	erasePostgresLocalUser,
 	createPostgresPolicyFence,
 	createPostgresPolicyStore,
 	createPostgresProtectedWriteAdapter,
@@ -1606,6 +1609,48 @@ ORDER BY 1`,
 				)
 			).rows,
 		).toEqual([{ isolation: "serializable", tenant: A }]);
+	});
+
+	test("local user erasure refuses policy-filtered storage even with the correct tenant set", async () => {
+		const local = createPostgresLocalIdentityAdapter({
+			executor,
+			table: "identity_projection",
+			tenantId: A,
+		});
+		const adapter = createPostgresSharingAdapter({
+			...local.adapterOptions,
+			resource: docDescriptor,
+		});
+		const fixed = createSharing({
+			definition: defineSharing({
+				policy,
+				resources: {
+					doc: {
+						adapter,
+						ownershipRole: "doc_owner",
+						memberRoles: { viewer: "doc_viewer" },
+						actions: { read: "doc:read" },
+						management: {
+							members: "doc:manage",
+							invitations: "doc:invite",
+							ownership: "doc:manage",
+						},
+					},
+				},
+			}),
+			identity: local.source,
+			invitationTokens: createHmacInvitationTokens(
+				"rbk1_oe1wXmjxvTfwXThy1jzXH4M-w6LAmTl_QE0iYPS8QfcezDSml",
+			),
+		});
+		await maintenance.query(
+			"INSERT INTO identity_projection VALUES ($1,'user','inactive',false,1,'[]','[]','{}',NULL)",
+			[A],
+		);
+		await expect(
+			as(A, () => erasePostgresLocalUser({ sharing: fixed, tenantId: A, userId: "inactive" })),
+		).rejects.toMatchObject({ code: "42501" });
+		expect((await maintenance.query("SHOW row_security")).rows[0]?.row_security).toBe("on");
 	});
 
 	test("owner inventory rejects a lookahead hidden by application RLS", async () => {

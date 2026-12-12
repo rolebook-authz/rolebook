@@ -122,9 +122,60 @@ Changes to eligibility or tenant roles advance the row's revision. If you also m
 groups or expiring grants, update the complete row and its revision when those facts change. Keep
 `expires_at` at the earliest expiry of all represented facts, or null when none expire.
 
-Removing an account deletes its identity row. Handle ownership, memberships, invitations and audit
-retention separately. Keep subject IDs unique across account lifetimes so old records cannot attach to
-a new account.
+### Erase a local user's sharing data
+
+For permanent account deletion, run [`erasePostgresLocalUser`](/docs/sharing-postgres/api#erasepostgreslocaluser)
+from an authorized server job. The job can remove access and rewrite audit identifiers without
+a signed-in actor. Never expose it as a membership command or use it for temporary bans.
+
+1. [Transfer ownership](/docs/recipes/owner-handover) while the user is still eligible. Resolve
+   any application rules such as appointing another administrator. Stop new writes for this
+   account, including queued retries and new invitations.
+2. Disable the account with `setEligibilityInTransaction` and commit. Keep the disabled projection
+   row in place until the erasure job succeeds.
+3. Pass the original `createSharing` instance that includes **every resource type** to clean up.
+   The job only visits the adapters in that instance. Include any other catalogs in your deletion plan.
+
+```ts title="erase-local-user.ts"
+import type { ResourceSharing, SharingResourceConfigurations } from "@rolebook/sharing";
+import { erasePostgresLocalUser } from "@rolebook/sharing-postgres";
+
+declare const sharing: ResourceSharing<SharingResourceConfigurations>;
+declare const userId: string; // From the authorized deletion job
+await erasePostgresLocalUser({ sharing, tenantId: "app-production", userId });
+```
+
+After success, delete the profile and call `people.removeInTransaction` in the same application
+transaction. Never reactivate this account or reuse its ID. If the job throws or the connection
+drops, keep the account disabled. You can retry with the same inputs while the disabled row exists.
+
+**What changes.** One `SERIALIZABLE` transaction removes the user's direct memberships, including
+expired ones, invitations they created, received as a subject or consumed, and mutation retry
+records they authored. It preserves grants to other people and other actors' retry records.
+One random `erased` subject replaces the user in audit actor and subject fields, including
+history of deleted resources, and in surviving creator and revoker fields. Reserve the subject
+type `erased` for these pseudonyms. Each resource whose live sharing rows change advances its
+revision and revision floor once. Repeating a completed cleanup leaves them unchanged.
+
+**When it stops.** Use the [local account adapter](#local-accounts), its original fences and
+one checked `pg` or `postgres.js` executor. The tenant must match the configured tenant exactly.
+Only flat, fixed-policy resources with subject invitations are supported. Enrolled hierarchies,
+nested groups, governance, delegation, custom mutation setup and row-level policies that filter
+the maintenance role are unsupported. The operation never transfers ownership. A remaining
+owner, a missing or eligible user, or an incomplete update aborts the transaction.
+
+Apply the [resource migrations](/docs/sharing-postgres/migrations) and retire older writers first.
+Even one unattributed or malformed mutation retry record in the tenant blocks cleanup. Email
+invitations also block it unless the user created or consumed them. Let these records settle and
+[prune them](/docs/sharing/retention) after their retention periods. Do not shorten retry windows
+or infer actors from reused audit keys.
+
+**What remains.** This job scans tenant data and may lock many rows. Schedule large cleanups
+off-peak. It emits no new sharing event. Record completion in your job log and reconcile caches,
+webhook queues and external copies separately. Existing event IDs, idempotency keys, resource
+IDs and delivery positions stay unchanged. Keep personal information out of those values.
+The job does not search arbitrary payloads, lifecycle or import receipts, policy history,
+protected-write journals, backups or other stores.
 
 ## PostgreSQL versions
 

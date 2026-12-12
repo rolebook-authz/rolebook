@@ -504,6 +504,12 @@ This is unrelated to the Sharing delegation ceiling below, which bounds what a m
 Applications that need those capabilities must own the corresponding data, transaction, and
 integration boundaries outside the evaluator.
 
+The PostgreSQL [local user erasure job](site/sharing-postgres/index.mdx#erase-a-local-users-sharing-data)
+is a privileged maintenance operation. The application authorizes permanent deletion and supplies
+the complete Sharing catalog. The job locks the disabled account, refuses remaining ownership
+and rewrites sharing audit identifiers. The application must prevent reactivation and ID reuse,
+stop competing writes for the account and handle its own logs, queues and external copies.
+
 The first-party `@rolebook/sharing` companion packages are one such integration layer. They do not
 change this core trust boundary: a sharing adapter must establish tenant-scoped resource provenance,
 current identity eligibility, membership, ownership, and ancestry before it creates a Rolebook

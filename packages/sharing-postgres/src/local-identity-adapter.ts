@@ -9,6 +9,20 @@ import { createPostgresLocalIdentityProjection } from "./local-identity-projecti
 import type { QualifiedIdentifier } from "./schema.js";
 import type { ParameterizedSqlExecutor } from "./sql.js";
 
+const authorities = new WeakMap<
+	TenantIdentityAdapter,
+	{
+		readonly executor: ParameterizedSqlExecutor;
+		readonly tenantId: string;
+		readonly projection: ReturnType<typeof createPostgresLocalIdentityProjection>;
+	}
+>();
+
+/** Internal. Only the original source proves the pinned account authority. */
+export function localAccountAuthority(source: TenantIdentityAdapter) {
+	return authorities.get(source);
+}
+
 /**
  * Accounts in an application's authoritative local table. The authenticated principal's
  * subject type distinguishes e.g. a user from a non-login service with the same ID.
@@ -76,5 +90,6 @@ export function createPostgresLocalIdentityAdapter(options: {
 		revalidateAuthorizationFacts: projection.revalidateAuthorizationFacts,
 		pageIdentity: Object.freeze({ source, resolver: projection.identity }),
 	});
+	authorities.set(source, Object.freeze({ executor, tenantId: pinned, projection }));
 	return Object.freeze({ source, projection, adapterOptions });
 }
