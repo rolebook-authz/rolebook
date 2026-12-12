@@ -392,6 +392,17 @@ function listingCases(
 		expect(second.exhausted).toBe(true);
 		expect((await inventory.list({ ...input, tenantId: other })).items).toEqual([]);
 		expect(identityReads).toEqual([]);
+		for (const setting of ["encoding", "client_encoding"]) {
+			const unsupported = fixture((rows) => {
+				for (const row of rows) if ("client_encoding" in row) row[setting] = "LATIN1";
+			});
+			await expect(
+				createOwnerInventory({ resources: unsupported.stack.definition.resources }).list({
+					...input,
+					tenantId: other,
+				}),
+			).rejects.toMatchObject({ code: "OWNER_INVENTORY_UNAVAILABLE", reason: "invalid_page" });
+		}
 		if (tenantSqlType === "uuid")
 			await expect(inventory.list({ ...input, tenantId: primary.toUpperCase() })).rejects.toThrow();
 		if (resourceSqlType === "uuid") {

@@ -64,7 +64,7 @@ import {
 	validateSqliteQueryAdmission,
 } from "./hierarchy-reads.js";
 import { flatReadProbe } from "./hierarchy-store.js";
-import { assertFlatRouteServed, storageInheriting } from "./inherited-flat-refusal.js";
+import { storageInheriting } from "./inherited-flat-refusal.js";
 import {
 	asString,
 	auditEventFrom,
@@ -952,15 +952,15 @@ export async function readOwnerInventory(
 		context.sql,
 		async (tx) => {
 			await flatReadProbe(context, tx, tenantId);
-			assertFlatRouteServed(context.options);
+			const encoding = (await tx.query<SqlRow>("SELECT encoding FROM pragma_encoding")).rows[0];
+			if (encoding?.encoding !== "UTF-8") throw new OwnerInventoryUnavailableError("invalid_page");
 			const result = await tx.query<SqlRow>(
 				`SELECT o.tenant_id, o.resource_id, o.subject_type, o.subject_id, o.incarnation_id,
        hex(o.resource_id) AS key_bytes, hex(o.incarnation_id) AS incarnation_bytes,
-       (SELECT encoding FROM pragma_encoding) AS encoding,
        CASE WHEN typeof(r.${revisionColumn}) = 'integer' THEN CAST(r.${revisionColumn} AS TEXT) END AS sharing_revision
 FROM ${ownerTable} AS o
-LEFT JOIN ${resourceTable} AS r ON o.tenant_id = r.${tenantColumn} AND o.resource_id = r.${idColumn}
-WHERE o.tenant_id = ? AND o.subject_type = ? AND o.subject_id = ?
+LEFT JOIN ${resourceTable} AS r ON o.tenant_id COLLATE BINARY = r.${tenantColumn} AND o.resource_id COLLATE BINARY = r.${idColumn}
+WHERE o.tenant_id COLLATE BINARY = ? AND o.subject_type COLLATE BINARY = ? AND o.subject_id COLLATE BINARY = ?
   ${after === undefined ? "" : "AND o.resource_id COLLATE BINARY > ?"}
 ORDER BY o.resource_id COLLATE BINARY ASC LIMIT ?`,
 				values(tenantId, owner.type, owner.id, ...(after === undefined ? [] : [after]), limit + 1),
@@ -969,17 +969,14 @@ ORDER BY o.resource_id COLLATE BINARY ASC LIMIT ?`,
 			// A native driver can truncate at a NUL or replace invalid text. A different ID
 			// would resume at the wrong position or identify a different incarnation.
 			for (const row of result.rows) {
-				if (typeof row.encoding !== "string")
-					throw new OwnerInventoryUnavailableError("invalid_page");
-				const decoder = new TextDecoder(row.encoding, { fatal: true, ignoreBOM: true });
 				for (const [value, bytes] of [
 					[row.resource_id, row.key_bytes],
 					[row.incarnation_id, row.incarnation_bytes],
 				]) {
 					if (
 						typeof bytes !== "string" ||
-						!/^(?:[0-9A-F]{2})+$/.test(bytes) ||
-						decoder.decode(Buffer.from(bytes, "hex")) !== value
+						typeof value !== "string" ||
+						Buffer.from(value).toString("hex").toUpperCase() !== bytes
 					)
 						throw new OwnerInventoryUnavailableError("invalid_page");
 				}

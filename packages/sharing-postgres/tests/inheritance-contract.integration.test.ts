@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { canonicalPolicyJson, definePolicy } from "@rolebook/core";
 import {
 	createHmacInvitationTokens,
+	createOwnerInventory,
 	createSharing,
 	createVersionedSharing,
 	defineSharing,
@@ -2012,6 +2013,10 @@ describe.skipIf(!postgresTestUrl)(
 			const { operator } = sharingInheritanceContractSubjects;
 			try {
 				const second = f.secondDocumentAdapter();
+				const inventory = createOwnerInventory({ resources: { document: { adapter: second } } });
+				await expect(
+					inventory.list({ tenantId: f.present, type: "document", owner: operator, limit: 1 }),
+				).rejects.toMatchObject({ code: "HIERARCHY_UNAVAILABLE", reason: "not_enrolled" });
 				const entry = hierarchyReadEntry(second);
 				if (!entry) throw new Error("no read entry");
 				let routed: unknown;

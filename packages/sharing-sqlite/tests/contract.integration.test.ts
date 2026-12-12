@@ -1,11 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import {
 	sharingAdapterContract,
+	sharingOwnerInventoryContract,
 	sharingAdapterContractSubjects,
 	sharingAdapterContractTenants,
 	sharingPreviewContract,
 } from "@rolebook/sharing-testkit";
-import { ownerInventoryContract } from "../../sharing/tests/owner-inventory-contract.js";
 import { sqliteAdapterContractFactory } from "./adapter-contract-fixture.js";
 import { bunExecutor, memoryDatabase } from "./support.js";
 
@@ -14,6 +14,25 @@ import { bunExecutor, memoryDatabase } from "./support.js";
 // reads and the canonical scan stay exercised here; the same contract runs strictly on the worker
 // executor (bun-query-compat.integration.test.ts), which is the strict-page evidence.
 describe("SQLite reusable sharing adapter contract", () => {
+	for (const encoding of ["UTF-16le", "UTF-16be"]) {
+		test(`owner inventory refuses ${encoding} even for an empty tenant`, async () => {
+			const db = memoryDatabase();
+			try {
+				db.run(`PRAGMA encoding = '${encoding}'`);
+				const fixture = await sqliteAdapterContractFactory(async () => bunExecutor(db)).create();
+				await expect(
+					fixture.adapter.readOwnerInventory?.({
+						tenantId: sharingAdapterContractTenants.primary,
+						type: "project",
+						owner: sharingAdapterContractSubjects.owner,
+						limit: 1,
+					}),
+				).rejects.toMatchObject({ code: "OWNER_INVENTORY_UNAVAILABLE", reason: "invalid_page" });
+			} finally {
+				db.close();
+			}
+		});
+	}
 	test("owner inventory refuses a missing application row even in the lookahead", async () => {
 		const db = memoryDatabase();
 		try {
@@ -63,11 +82,11 @@ describe("SQLite reusable sharing adapter contract", () => {
 			db.close();
 		}
 	});
-	test(
-		"owner inventory isolates tenants and subjects after loss of eligibility",
-		ownerInventoryContract(sqliteAdapterContractFactory(async () => bunExecutor(memoryDatabase()))),
-		30_000,
-	);
+	for (const contract of sharingOwnerInventoryContract(
+		sqliteAdapterContractFactory(async () => bunExecutor(memoryDatabase())),
+	)) {
+		test(contract.name, contract.run, 30_000);
+	}
 	for (const contract of sharingAdapterContract(
 		sqliteAdapterContractFactory(async () => bunExecutor(memoryDatabase()), {
 			unfencedListing: true,

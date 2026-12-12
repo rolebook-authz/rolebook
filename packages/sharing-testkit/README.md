@@ -188,6 +188,14 @@ the team's behalf, and complete, deduplicated pagination across principals. A te
 listing equals `authorize()` for every resource across direct, team and blocking roles. It is a separate
 suite, so adapters without team support keep running `sharingAdapterContract` unchanged.
 
+## Owner inventory contract
+
+`sharingOwnerInventoryContract(factory)` checks the optional `readOwnerInventory` capability
+with the same fixture as `sharingAdapterContract`. Supply `seedInTenant` and use a version of
+`@rolebook/sharing` that exports `createOwnerInventory`. The case checks pagination, revision
+and incarnation evidence, tenant and subject isolation, and ownership after eligibility ends.
+Register it separately for adapters supporting flat ownership reads.
+
 ## listAccess contract
 
 `sharingListAccessContract(factory)` takes the same factory as `sharingAdapterContract` and checks
