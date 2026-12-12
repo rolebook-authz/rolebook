@@ -1,6 +1,6 @@
 {
 	"name": "@rolebook/connector-protocol",
-	"version": "1.0.0",
+	"version": "1.1.0",
 	"description": "Wire protocol between a Rolebook connector and Rolebook Console: frames, commands, canonical signing and a conformance suite.",
 	"type": "module",
 	"sideEffects": false,

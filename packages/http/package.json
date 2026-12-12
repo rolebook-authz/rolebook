@@ -1,6 +1,6 @@
 {
 	"name": "@rolebook/http",
-	"version": "1.1.0",
+	"version": "1.2.0",
 	"description": "Wire contract for the Rolebook Sharing HTTP API: operations, codecs and OpenAPI.",
 	"type": "module",
 	"sideEffects": false,
@@ -28,7 +28,7 @@
 		"verify": "bun run typecheck && bun run typecheck:tests && bun run build && bun run spec:check && bun run test:coverage"
 	},
 	"peerDependencies": {
-		"@rolebook/sharing": "^1.0.0"
+		"@rolebook/sharing": "^1.0.0 || ^2.0.0"
 	},
 	"devDependencies": {
 		"@rolebook/sharing": "workspace:*"
@@ -48,9 +48,6 @@
 	],
 	"publishConfig": {
 		"access": "public",
-		"provenance": true,
-		"peerDependencies": {
-			"@rolebook/sharing": "^1.0.0 || ^2.0.0"
-		}
+		"provenance": true
 	}
 }

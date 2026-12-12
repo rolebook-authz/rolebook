@@ -1,6 +1,6 @@
 {
 	"name": "@rolebook/better-auth",
-	"version": "1.1.0",
+	"version": "1.2.0",
 	"description": "Better Auth plugin for Rolebook Sharing: session-bound Sharing operations, the scope endpoint, a client plugin and React bindings.",
 	"type": "module",
 	"sideEffects": false,
@@ -57,8 +57,8 @@
 	"peerDependencies": {
 		"@rolebook/client": "^1.0.0",
 		"@rolebook/react": "^1.0.0",
-		"@rolebook/sharing": "^1.0.0",
-		"@rolebook/sharing-postgres": "^1.0.0",
+		"@rolebook/sharing": "^1.0.0 || ^2.0.0",
+		"@rolebook/sharing-postgres": "^1.2.0",
 		"@rolebook/sharing-sqlite": "^1.0.0",
 		"@rolebook/teams": "^1.0.0",
 		"better-auth": ">=1.7.14 <1.8",
@@ -142,10 +142,6 @@
 	],
 	"publishConfig": {
 		"access": "public",
-		"provenance": true,
-		"peerDependencies": {
-			"@rolebook/sharing": "^1.0.0 || ^2.0.0",
-			"@rolebook/sharing-postgres": "^1.2.0"
-		}
+		"provenance": true
 	}
 }

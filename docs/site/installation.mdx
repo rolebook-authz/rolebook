@@ -52,10 +52,20 @@ bun run demo
 
 ## Choose the packages you need
 
-Add the sharing packages only when you need [resource sharing](/docs/sharing): the module itself, one
-storage adapter, and the identity adapter for your provider. For example, sharing on PostgreSQL with
-Better Auth uses `@rolebook/core`, `@rolebook/sharing`, `@rolebook/sharing-postgres` and
-`@rolebook/sharing-better-auth`.
+For [resource sharing](/docs/sharing), install the Sharing module, a storage adapter and the
+identity integration that fits your app. For PostgreSQL, start with this combination.
+
+```sh
+npm install @rolebook/core@1 @rolebook/sharing@2 @rolebook/sharing-postgres@1.2
+```
+
+- **Better Auth serves the endpoints.** Add `@rolebook/better-auth@1.2` and choose the
+  [Kysely, Drizzle or Prisma setup](/docs/better-auth). For session checks alone, use
+  `@rolebook/better-auth/core` with Core and Better Auth. You can skip the Sharing packages.
+- **Your app serves the endpoints.** Use the [Better Auth identity adapter](/docs/sharing-better-auth)
+  or [local PostgreSQL accounts](/docs/sharing-postgres#local-accounts).
+- **Upgrading from Sharing 1.x.** Review [grant audience changes](/docs/sharing/delegated-authority#upgrading-to-sharing-200)
+  before upgrading. PostgreSQL adapter 1.2.0 requires Sharing 2.0.0 with the versions published here.
 
 To layer organization-wide block, approval, or notify rules on top of core decisions, add
 [`@rolebook/guardrails`](/docs/guardrails). To answer checks for other services, or on a device without
@@ -75,23 +85,23 @@ on npm.
 | Package | Version | Entry points | Peer dependencies |
 | --- | --- | --- | --- |
 | `@rolebook/core` | 1.0.0 | `@rolebook/core`, `/authoring`, `/middleware/hono`, `/middleware/express`, `/middleware/fastify` | All optional, each only for its own middleware: `hono` `>=4.12.34 <5`, `express` `>=5.1.0 <6`, `fastify` `>=5.0.0 <6` |
-| `@rolebook/sharing` | 1.1.0 | `@rolebook/sharing`, `/checkpoints` | `@rolebook/core` `^1.0.0` |
-| `@rolebook/sharing-postgres` | 1.1.0 | `@rolebook/sharing-postgres`, `/guardrails` | `@rolebook/sharing` `^1.0.0`, `@rolebook/core` `^1.0.0`; `@rolebook/guardrails` `^1.0.0`, optional (only for `/guardrails`) |
-| `@rolebook/sharing-sqlite` | 1.1.0 | `@rolebook/sharing-sqlite`, `/bun`, `/bun-query` (Bun only), `/libsql`, `/guardrails` | `@rolebook/sharing` `^1.0.0`, `@rolebook/core` `^1.0.0`; `@libsql/client` `>=0.17.0 <0.18.0`, optional (only for `/libsql`); `@rolebook/guardrails` `^1.0.0`, optional (only for `/guardrails`) |
-| `@rolebook/teams` | 1.0.0 | `@rolebook/teams`, `/sql`, `/better-auth`, `/sqlite` | `@rolebook/sharing` `^1.0.0`, `@rolebook/core` `^1.0.0`; `@rolebook/sharing-postgres` `^1.0.0` and `@rolebook/sharing-sqlite` `^1.0.0`, each optional |
-| `@rolebook/sharing-better-auth` | 1.0.0 | `@rolebook/sharing-better-auth` | `@rolebook/sharing` `^1.0.0`, `@rolebook/core` `^1.0.0`, `better-auth` `>=1.7.7 <2` |
-| `@rolebook/better-auth` | 1.1.0 | `@rolebook/better-auth`, `/core`, `/postgres`, `/sqlite`, `/client`, `/react` | `@rolebook/core` `^1.0.0`, `better-auth` `>=1.7.14 <1.8`; optional peers per entry: `@rolebook/sharing` (every entry except `/core`), `@rolebook/sharing-postgres`, `@rolebook/sharing-sqlite`, `@rolebook/teams`, `@rolebook/client`, `@rolebook/react`, `nanostores`, `react` |
-| `@rolebook/sharing-clerk` | 1.0.0 | `@rolebook/sharing-clerk`, `/postgres`, `/sqlite` | `@rolebook/sharing` `^1.0.0`, `@rolebook/core` `^1.0.0`, `@clerk/backend` `>=3.17.0 <4`; `@rolebook/sharing-postgres` `^1.0.0` and `@rolebook/sharing-sqlite` `^1.0.0`, each optional (only for its projection kit) |
-| `@rolebook/sharing-workos` | 1.0.0 | `@rolebook/sharing-workos`, `/postgres`, `/sqlite` | `@rolebook/sharing` `^1.0.0`, `@rolebook/core` `^1.0.0`, `@workos-inc/node` `>=11.0.0 <13`; `@rolebook/sharing-postgres` `^1.0.0` and `@rolebook/sharing-sqlite` `^1.0.0`, each optional (only for its projection kit) |
-| `@rolebook/sharing-testkit` | 1.1.0 | `@rolebook/sharing-testkit` | `@rolebook/sharing` `^1.0.0`, `@rolebook/core` `^1.0.0` |
-| `@rolebook/http` | 1.1.0 | `@rolebook/http`, `/webhooks`, `@rolebook/http/openapi.json` | `@rolebook/sharing` `^1.0.0` |
-| `@rolebook/server` | 1.1.0 | `@rolebook/server`, `/webhooks`, `/hono`, `/next`, `/core` | `@rolebook/sharing` `^1.0.0`; `hono` `>=4.12.34 <5`, optional (only for `/hono`) |
-| `@rolebook/client` | 1.1.0 | `@rolebook/client` | `@rolebook/sharing` `^1.0.0` |
-| `@rolebook/react` | 1.1.1 | `@rolebook/react`, `/core`, `/admin` | `@rolebook/client` `^1.0.0`, `@rolebook/sharing` `^1.0.0`, `react` `>=18.3.0 <20` |
-| `@rolebook/cli` | 1.0.2 | `@rolebook/cli` (`rolebook` binary) | `@rolebook/core` `^1.0.0`, `@rolebook/sharing` `^1.0.0`; optional, each only for the commands that use it: `@rolebook/sharing-postgres`, `@rolebook/sharing-sqlite`, `@rolebook/guardrails`, `@rolebook/migrate` (all `^1.0.0`) |
+| `@rolebook/sharing` | 2.0.0 | `@rolebook/sharing`, `/checkpoints` | `@rolebook/core` `^1.0.0` |
+| `@rolebook/sharing-postgres` | 1.2.0 | `@rolebook/sharing-postgres`, `/guardrails`, `/postgres-js` | `@rolebook/sharing` `^1.2.0 \|\| ^2.0.0`, `@rolebook/core` `^1.0.0`; `@rolebook/guardrails` `^1.0.0`, optional for `/guardrails`, and `postgres` `^3.4.9`, optional for `/postgres-js` |
+| `@rolebook/sharing-sqlite` | 1.2.0 | `@rolebook/sharing-sqlite`, `/bun`, `/bun-query` (Bun only), `/libsql`, `/guardrails` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`, `@rolebook/core` `^1.0.0`; `@libsql/client` `>=0.17.0 <0.18.0`, optional (only for `/libsql`); `@rolebook/guardrails` `^1.0.0`, optional (only for `/guardrails`) |
+| `@rolebook/teams` | 1.1.0 | `@rolebook/teams`, `/sql`, `/better-auth`, `/sqlite` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`, `@rolebook/core` `^1.0.0`; `@rolebook/sharing-postgres` `^1.0.0` and `@rolebook/sharing-sqlite` `^1.0.0`, each optional |
+| `@rolebook/sharing-better-auth` | 1.1.0 | `@rolebook/sharing-better-auth` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`, `@rolebook/core` `^1.0.0`, `better-auth` `>=1.7.7 <2` |
+| `@rolebook/better-auth` | 1.2.0 | `@rolebook/better-auth`, `/core`, `/postgres`, `/sqlite`, `/drizzle`, `/prisma`, `/client`, `/react` | `@rolebook/core` `^1.0.0`, `better-auth` `>=1.7.14 <1.8`; optional peers per entry: `@rolebook/sharing` (every entry except `/core`), `@rolebook/sharing-postgres` `^1.2.0`, `drizzle-orm` `^0.45.2` for Drizzle, `@prisma/client` and `@prisma/adapter-pg` `~7.10.1` for Prisma, `@rolebook/sharing-sqlite`, `@rolebook/teams`, `@rolebook/client`, `@rolebook/react`, `nanostores`, `react` |
+| `@rolebook/sharing-clerk` | 1.1.0 | `@rolebook/sharing-clerk`, `/postgres`, `/sqlite` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`, `@rolebook/core` `^1.0.0`, `@clerk/backend` `>=3.17.0 <4`; `@rolebook/sharing-postgres` `^1.0.0` and `@rolebook/sharing-sqlite` `^1.0.0`, each optional (only for its projection kit) |
+| `@rolebook/sharing-workos` | 1.1.0 | `@rolebook/sharing-workos`, `/postgres`, `/sqlite` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`, `@rolebook/core` `^1.0.0`, `@workos-inc/node` `>=11.0.0 <13`; `@rolebook/sharing-postgres` `^1.0.0` and `@rolebook/sharing-sqlite` `^1.0.0`, each optional (only for its projection kit) |
+| `@rolebook/sharing-testkit` | 1.2.0 | `@rolebook/sharing-testkit` | `@rolebook/sharing` `^1.1.0 \|\| ^2.0.0`, `@rolebook/core` `^1.0.0` |
+| `@rolebook/http` | 1.2.0 | `@rolebook/http`, `/webhooks`, `@rolebook/http/openapi.json` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0` |
+| `@rolebook/server` | 1.2.0 | `@rolebook/server`, `/webhooks`, `/hono`, `/next`, `/core` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`; `hono` `>=4.12.34 <5`, optional (only for `/hono`) |
+| `@rolebook/client` | 1.2.0 | `@rolebook/client` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0` |
+| `@rolebook/react` | 1.2.0 | `@rolebook/react`, `/core`, `/admin` | `@rolebook/client` `^1.0.0`, `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`, `react` `>=18.3.0 <20` |
+| `@rolebook/cli` | 1.1.0 | `@rolebook/cli` (`rolebook` binary) | `@rolebook/core` `^1.0.0`, `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`; optional, each only for the commands that use it: `@rolebook/sharing-postgres` `^1.2.0`, `@rolebook/sharing-sqlite`, `@rolebook/guardrails`, `@rolebook/migrate` (last three `^1.0.0`) |
 | `@rolebook/guardrails` | 1.0.0 | `@rolebook/guardrails` | `@rolebook/core` `^1.0.0` |
-| `@rolebook/connector` | 1.0.1 | `@rolebook/connector` | `@rolebook/sharing` `^1.0.0`, `@rolebook/core` `^1.0.0` |
-| `@rolebook/connector-protocol` | 1.0.0 | `@rolebook/connector-protocol`, `/testing` | `@rolebook/http` `^1.0.0`, `@rolebook/core` `^1.0.0` |
+| `@rolebook/connector` | 1.1.0 | `@rolebook/connector` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`, `@rolebook/core` `^1.0.0` |
+| `@rolebook/connector-protocol` | 1.1.0 | `@rolebook/connector-protocol`, `/testing` | `@rolebook/http` `^1.0.0`, `@rolebook/core` `^1.0.0`, `@rolebook/http` `^1.0.0` |
 | `@rolebook/decision-service` | 1.0.0 | `@rolebook/decision-service`, `/server`, `/jwks`, `/mtls`, `/sharing-postgres`, `/sharing-sqlite` | `@rolebook/core` `^1.0.0` |
 | `@rolebook/offline` | 1.0.0 | `@rolebook/offline` | `@rolebook/core` `^1.0.0` |
 | `@rolebook/scalars-p1` | 1.0.0 | `@rolebook/scalars-p1`, `@rolebook/scalars-p1/fixtures/p1-v1.json` | None |
