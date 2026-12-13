@@ -37,7 +37,9 @@ source, run and subject digest. This compares attestations without independently
 their signatures. Only then can it apply the release patch and update the inventory and
 installation table. It proposes signed-off commits through pull requests in dependency order.
 
-- The source PR records the release. The npm tag names the workflow source, with the date and
+- The source PR records the release. For Core version changes it updates only the version in the
+  decision-contract manifest and checks the full corpus. Review any source digest or expectation
+  changes separately before publishing. The npm tag names the workflow source, with the date and
   short commit ID to distinguish releases on the same day.
 - The skills check installs the published ranges and builds a receipt. A changed bundle gets a PR
   and a version tag on the verified merge. An identical bundle needs no PR.

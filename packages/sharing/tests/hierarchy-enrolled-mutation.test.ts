@@ -38,6 +38,7 @@ import {
 
 const tenantId = "t1";
 const NOW = "2026-11-13T12:00:00.000Z";
+const clock = { now: () => new Date(NOW) };
 const DIGEST = `sha256:${"e".repeat(64)}`;
 const alice = { type: "user", id: "alice" } as const;
 const bob = { type: "user", id: "bob" } as const;
@@ -215,7 +216,7 @@ async function fixture(
 	const store = createMemoryPolicyStore();
 	const adapter = createMemorySharingAdapter({
 		...(options.guarded && { governanceGate: { beforeMutation: () => "clear" as const } }),
-		clock: { now: () => new Date(NOW) },
+		clock,
 		...(options.versioned
 			? {
 					fencePolicy: (input: Parameters<typeof store.fence>[0]) => store.fence(input),
@@ -342,6 +343,7 @@ async function fixture(
 		},
 	});
 	const sharingOptions = {
+		clock,
 		definition: defineSharing({
 			policy,
 			resources: {
@@ -607,7 +609,7 @@ describe("enrolled membership writers through execute", () => {
 					resource: { ...f1, id: missing ? "missing" : f1.id },
 					recipient: { type: "subject", subject: gina },
 					role: "viewer",
-					expiresAt: new Date(Date.now() + 3600000),
+					expiresAt: new Date(Date.parse(NOW) + 3_600_000),
 					idempotencyKey: "guarded",
 				} as never),
 			).toMatchObject({ ok: false, code });
@@ -621,8 +623,7 @@ describe("enrolled membership writers through execute", () => {
 				resource: f1,
 				recipient: { type: "subject", subject: gina },
 				role: "viewer",
-				// Within the invitation lifetime bound of the ordinary planner (real clock).
-				expiresAt: new Date(Date.now() + 3_600_000),
+				expiresAt: new Date(Date.parse(NOW) + 3_600_000),
 				idempotencyKey: "i2",
 			} as never),
 		).toMatchObject({ ok: true });
@@ -720,7 +721,7 @@ describe("enrolled membership writers through execute", () => {
 			recipient: { type: "subject", subject: team },
 			role: "viewer",
 			tokenDigest: tokens.digest(secret),
-			expiresAt: new Date(Date.now() + 3_600_000),
+			expiresAt: new Date(Date.parse(NOW) + 3_600_000),
 			createdAt: new Date(NOW),
 			createdBy: bob,
 		};
@@ -823,7 +824,7 @@ describe("enrolled membership writers through execute", () => {
 			recipient: { type: "subject", subject: alice },
 			role: "viewer",
 			tokenDigest: tokens.digest(secret),
-			expiresAt: new Date(Date.now() + 3_600_000),
+			expiresAt: new Date(Date.parse(NOW) + 3_600_000),
 			createdAt: new Date(NOW),
 			createdBy: bob,
 			consumedAt: new Date(NOW),
@@ -898,7 +899,7 @@ describe("enrolled membership writers through execute", () => {
 			recipient: { type: "subject", subject: alice },
 			role: "viewer",
 			tokenDigest: tokens.digest(secret),
-			expiresAt: new Date(Date.now() + 3_600_000),
+			expiresAt: new Date(Date.parse(NOW) + 3_600_000),
 			createdAt: new Date(NOW),
 			createdBy: bob,
 		};

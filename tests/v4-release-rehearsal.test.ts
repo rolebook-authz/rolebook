@@ -17,7 +17,7 @@ import {
 	read,
 	recordRelease,
 } from "../scripts/release/policy";
-import { main, planner, applyRecord } from "../scripts/release/promote";
+import { main, planner, applyRecord, contractManifest } from "../scripts/release/promote";
 import { approvedRun, cacheArtifact, digest, verifyRegistry } from "../scripts/release/registry";
 import {
 	clone,
@@ -74,6 +74,9 @@ function put(dir: string, path: string, value: unknown) {
 	else write(file, value);
 }
 function source(dir: string) {
+	put(dir, contractManifest, {
+		core: { package: pkg, version: "1.0.0", sourceDigest: "unchanged" },
+	});
 	put(dir, inventoryPath, { packages: [{ directory: ".", name: pkg, latestPublished: "1.0.0" }] });
 	put(dir, installPath, `| \`${pkg}\` | 1.0.0 | subpaths |\n`);
 	put(
@@ -95,6 +98,8 @@ function site(dir: string, ref: string) {
 
 // Only the tar reader uses the real operating system. All release writes stay in the fixture.
 class Rehearsal {
+	// Plan reads the working checkout. Promotion reads the inventory in its simulated clone.
+	registryRoot = join(import.meta.dir, "..");
 	home = mkdtempSync(join(tmpdir(), "rolebook-rehearsal-"));
 	state = join(this.home, ".local/state/rolebook-releases", sha);
 	calls: string[] = [];
@@ -171,7 +176,7 @@ class Rehearsal {
 				});
 			}
 			const local = read<{ packages: { name: string; latestPublished: string }[] }>(
-				join(import.meta.dir, "..", inventoryPath),
+				join(this.registryRoot, inventoryPath),
 			);
 			const name = decodeURIComponent(path.slice(1, -7));
 			return json({
@@ -333,8 +338,10 @@ class Rehearsal {
 		if (tool === "git") {
 			if (verb === "clone") {
 				const target = args.at(-1) ?? "";
-				if (target.endsWith("/rolebook")) source(target);
-				else if (target.endsWith("website")) put(target, "rolebook-source.json", pin);
+				if (target.endsWith("/rolebook")) {
+					this.registryRoot = target;
+					source(target);
+				} else if (target.endsWith("website")) put(target, "rolebook-source.json", pin);
 				else mkdirSync(target);
 			}
 			if (verb === "remote") return this.fault === "remote" ? "unknown" : remote(repo);
@@ -443,6 +450,23 @@ test("the rehearsal serves npm metadata only from the HTTPS registry origin", as
 	]) {
 		expect(() => host.response(origin + path)).toThrow("Unexpected rehearsal origin");
 	}
+});
+
+test("record a Core version bump without refreshing decision evidence", () => {
+	const dir = join(host.home, "rolebook");
+	source(dir);
+	host.release(dir);
+	applyRecord(dir, dir, "2026-01-10");
+	expect(read(join(dir, contractManifest))).toEqual({
+		core: { package: pkg, version, sourceDigest: "unchanged" },
+	});
+	expect(host.calls).toContain(
+		"bun packages/sharing-testkit/prototypes/decision-contract/cli/generate-fixtures.ts --check",
+	);
+	expect(host.calls).toContain(`git add -- ${contractManifest}`);
+	source(dir);
+	put(dir, contractManifest, { core: { package: pkg, version: "0.9.0" } });
+	expect(() => applyRecord(dir, dir, "2026-01-10")).toThrow(/Stale decision-contract/);
 });
 
 test("rehearse a full release from the protected workflow through the production audit", async () => {
