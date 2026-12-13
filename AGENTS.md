@@ -6,6 +6,27 @@ Trusted inputs stay fail-closed, and tenant data stays isolated. Command details
 [docs/SECURITY_MODEL.md](./docs/SECURITY_MODEL.md) and
 [docs/RESOURCE_SHARING_ARCHITECTURE.md](./docs/RESOURCE_SHARING_ARCHITECTURE.md).
 
+## External documentation
+
+Every agent, including delegates, must use Context7 MCP (`$context7-mcp`) when a
+decision depends on a library, framework, database, API, SDK, CLI or cloud service.
+Check the relevant behavior before designing or implementing it. Reviewers must
+independently check external claims. When judging a finding, verify any disputed
+external behavior. Use Rolebook's specifications, code and tests for internal logic.
+
+1. Resolve the library with `resolve-library-id` unless an exact library ID is given.
+   Prefer the official source. Query `query-docs` separately for each concept, with
+   the project's pinned version where available. Keep queries generic and omit
+   credentials, private code, local paths and downstream identifiers.
+2. If Context7 is unavailable or lacks the relevant version or detail, consult the
+   official documentation directly. Report the limitation and verify version-sensitive
+   behavior against the installed dependency when possible.
+3. Include the library, version, source links and any fallback in the work report.
+   If no external behavior was involved, say so briefly.
+
+Include this requirement in every delegated assignment. Check the returned evidence
+before accepting the work, including when a delegate uses a different tool provider.
+
 ## GitHub CI and integration
 
 Automatic CI runs on pull requests; full CI is manual. Do not publish or deploy unless explicitly requested.
