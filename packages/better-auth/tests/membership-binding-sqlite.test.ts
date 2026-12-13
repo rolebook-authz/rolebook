@@ -853,6 +853,29 @@ CREATE TEMP TABLE rb_binding AS SELECT * FROM rb_binding_rows;`);
 		expect(ran).toBe(false);
 	});
 
+	test("an unrelated table named pragma_table_list in main, temp or an attached database changes nothing", async () => {
+		for (const where of ["main", "temp", "aux"]) {
+			const world = membershipWorld();
+			if (where === "aux") world.db.exec("ATTACH DATABASE ':memory:' AS aux");
+			world.db.exec(`CREATE TABLE ${where}.pragma_table_list (schema TEXT, type TEXT)`);
+			world.db.exec(`INSERT INTO ${where}.pragma_table_list VALUES ('main', 'table')`);
+			const v = verifier();
+			const result = await withSqliteBindingWrite(world.db, v, (lease) => write(v, lease, "w1"));
+			expect([where, outcome(result)]).toEqual([where, "verified"]);
+			expect(world.db.inTransaction).toBe(false);
+			// The bindings ledger missing from main is still refused, before the operation runs.
+			world.db.exec("DROP TABLE main.rb_binding");
+			let ran = false;
+			await expect(
+				withSqliteBindingWrite(world.db, v, async () => {
+					ran = true;
+				}),
+			).rejects.toMatchObject({ reason: "dependency_unavailable" });
+			expect([where, ran, world.db.inTransaction]).toEqual([where, false, false]);
+			world.db.close();
+		}
+	});
+
 	test("the module's only lease authority is a write verification", async () => {
 		const binding: Record<string, unknown> = await import("../src/membership-binding.js");
 		// Every binding module there is (the former split write module exported the lease's query
@@ -920,7 +943,7 @@ CREATE TEMP TABLE rb_binding AS SELECT * FROM rb_binding_rows;`);
 		expect(statements.slice(0, 4)).toEqual([
 			"BEGIN IMMEDIATE",
 			"PRAGMA query_only",
-			"SELECT schema, type FROM pragma_table_list(?1) WHERE schema = 'main'",
+			"PRAGMA main.table_list('rb_binding')",
 			'DELETE FROM main."rb_binding" WHERE 0',
 		]);
 		expect(statements[4]).toStartWith("SELECT ");
