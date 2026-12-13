@@ -483,11 +483,13 @@ function integer(value: unknown): number | undefined {
 async function conclude(
 	mode: LedgerMigrationMode,
 	found: LedgerMigrationValidation,
-	create: () => Promise<LedgerMigrationValidation>,
+	create?: () => Promise<LedgerMigrationValidation>,
 ): Promise<LedgerMigrationValidation | LedgerMigrationResult> {
 	if (mode === "validate") return found;
 	if (found.status === "migrated") return ALREADY_MIGRATED;
 	if (found.status !== "absent") throw new MembershipLedgerMigrationError(found);
+	// Callers that already found a present layout pass no `create`: absent there is refused.
+	if (create === undefined) throw new ConsistencyUnavailableError("dependency_unavailable");
 	const created = await create();
 	if (created.status === "migrated") return CREATED;
 	// What it just created is not the migration's layout: refused, rolled back by the owner.
@@ -948,9 +950,7 @@ async function migratePostgres(
 		if (locked.tables.get(role)?.oid !== inventory.tables.get(role)?.oid)
 			throw new ConsistencyUnavailableError("dependency_unavailable");
 	const found = classify(locked) ?? (await check(locked));
-	return conclude(mode, found, () => {
-		throw new ConsistencyUnavailableError("dependency_unavailable");
-	});
+	return conclude(mode, found);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1175,9 +1175,7 @@ async function migrateSqlite(
 	const found = await check(inventory);
 	// A present layout is reported only from a connection that can write `main`.
 	if (found.status === "migrated") await sqliteWritable(query);
-	return conclude(mode, found, () => {
-		throw new ConsistencyUnavailableError("dependency_unavailable");
-	});
+	return conclude(mode, found);
 }
 
 /**
