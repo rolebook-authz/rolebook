@@ -8,6 +8,10 @@ duplicates, exact `bigint` totals, page shapes, cursor progress and failures. Th
 runner dependency, opens no database and needs no database URL. Its only peer is
 `@rolebook/core`.
 
+```sh
+npm install --save-dev @rolebook/query-testkit@1
+```
+
 ```ts
 import { compareAuthorizedList } from "@rolebook/query-testkit";
 

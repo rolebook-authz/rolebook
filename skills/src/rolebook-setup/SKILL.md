@@ -96,6 +96,14 @@ Write one loader per protected type. Follow `references/resources.md`.
 3. No session answers 401.
 4. A missing record and a denied record answer the same 404.
 
+## Authorize list endpoints
+
+For lists over application-owned tables, check database support in the [authorized lists guide](https://rolebook.dev/docs/authorized-lists). The optional query executor needs Core 1.1.0 or later in the 1.x line. Keep the mapping, authority loader and cursor key on the server. Derive the tenant and actor from the verified session on every page.
+
+Start with checked mode. Follow the continuation even when a page is empty and incomplete. Use database mode only when the policy and schema meet its proof requirements. Only expose fields approved for filtering, ordering, search and display.
+
+Compare keys, order and totals against independent point checks with the [query testkit](https://rolebook.dev/docs/query-testkit). Include a revoked grant, a denied row and the same resource ID in two tenants. Test malformed data separately from budget exhaustion.
+
 ## Test it
 
 1. Add the policy table test from `rolebook-write-roles`.

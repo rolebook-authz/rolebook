@@ -80,14 +80,13 @@ Not sure which packages you need? [Choose how decisions run](/docs/choosing) com
 
 Every package is ECMAScript modules only (`"type": "module"`, `import` exports) and ships its own
 TypeScript declarations. There is no CommonJS build. The version is each package's latest release
-on npm. Entries marked `unpublished` are available in the [source build](#build-from-source).
-The [PostgreSQL query package](/docs/authorized-lists) uses the
-[query analysis entry point](/docs/api/query-analysis) planned for Core 1.1.0.
+on npm. The [PostgreSQL query package](/docs/authorized-lists) requires the
+[query analysis entry point](/docs/api/query-analysis) introduced in Core 1.1.0.
 The [query testkit](/docs/query-testkit) also works with Core 1.0.0.
 
 | Package | Version | Entry points | Peer dependencies |
 | --- | --- | --- | --- |
-| `@rolebook/core` | 1.0.0 | `@rolebook/core`, `/authoring`, `/middleware/hono`, `/middleware/express`, `/middleware/fastify` | All optional, each only for its own middleware: `hono` `>=4.12.34 <5`, `express` `>=5.1.0 <6`, `fastify` `>=5.0.0 <6` |
+| `@rolebook/core` | 1.0.0 | `@rolebook/core`, `/authoring`, `/query-analysis`, `/middleware/hono`, `/middleware/express`, `/middleware/fastify` | All optional, each only for its own middleware: `hono` `>=4.12.34 <5`, `express` `>=5.1.0 <6`, `fastify` `>=5.0.0 <6` |
 | `@rolebook/query-postgres` | unpublished | `@rolebook/query-postgres` | `@rolebook/core` `^1.1.0`, `pg` `^8.23.1` |
 | `@rolebook/query-testkit` | unpublished | `@rolebook/query-testkit` | `@rolebook/core` `^1.0.0` |
 | `@rolebook/sharing` | 2.0.0 | `@rolebook/sharing`, `/checkpoints` | `@rolebook/core` `^1.0.0` |

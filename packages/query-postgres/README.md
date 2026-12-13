@@ -4,8 +4,11 @@ Use `registerQuerySource` on your server to page through PostgreSQL rows your ap
 The executor returns keys granted by whole-resource Core checks. It also offers a point lookup,
 an exact bigint count and a page with an exact total on the same snapshot.
 
-This source preview requires the query analysis entry point planned for Core 1.1.0 and `pg@^8.23.1`.
-Build from the repository root with `bun ci`, `bun run build` and `bun run build:packages`.
+```sh
+npm install @rolebook/core@^1.1.0 @rolebook/query-postgres@1 pg@^8.23.1
+```
+
+Core 1.1.0 adds the query analysis entry point used by this package.
 
 [Registration and pagination guide](https://rolebook.dev/docs/authorized-lists) ·
 [API reference](https://rolebook.dev/docs/api/query-postgres)
