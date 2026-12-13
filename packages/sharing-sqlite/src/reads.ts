@@ -23,14 +23,14 @@ import {
 	MAX_CANDIDATE_HINT_SIZE,
 	MAX_GROUP_PRINCIPALS,
 	MAX_OPAQUE_ID_LENGTH,
-	OwnerInventoryUnavailableError,
 	validOpaqueId,
 } from "@rolebook/sharing";
+// Namespace imports: an absent export is an absent property, not a link error that would stop
+// the whole adapter loading under an older Sharing peer.
+import * as sharingExports from "@rolebook/sharing";
 import type { RoleUsageCount } from "@rolebook/sharing";
 import {
 	attachGraphSnapshotDecision,
-	captureOwnerRead,
-	storedOwnerRows,
 	governanceCommandKind,
 	type HierarchyEnteredRead,
 	type HierarchyReadEntry,
@@ -43,6 +43,7 @@ import {
 	type MembershipReadTarget,
 	membershipReadTarget,
 } from "@rolebook/sharing/internal/transaction-runtime";
+import * as sharingRuntimeExports from "@rolebook/sharing/internal/transaction-runtime";
 import {
 	InvalidSqliteAuditCursorError,
 	InvalidSqliteCursorError,
@@ -939,11 +940,37 @@ ORDER BY occurred_at DESC, event_id COLLATE BINARY DESC LIMIT ?`,
 	});
 }
 
+/**
+ * Owner inventory needs `@rolebook/sharing` 2.0 or later. Under an older peer these exports are
+ * absent, so the adapter leaves `readOwnerInventory` out rather than answer for a contract that
+ * peer does not have. All three must be present; a partial set counts as absent.
+ */
+const ownerInventoryRuntime = (() => {
+	const { OwnerInventoryUnavailableError } = sharingExports as Partial<typeof sharingExports>;
+	const { captureOwnerRead, storedOwnerRows } = sharingRuntimeExports as Partial<
+		typeof sharingRuntimeExports
+	>;
+	if (
+		typeof OwnerInventoryUnavailableError !== "function" ||
+		typeof captureOwnerRead !== "function" ||
+		typeof storedOwnerRows !== "function"
+	)
+		return undefined;
+	return Object.freeze({ OwnerInventoryUnavailableError, captureOwnerRead, storedOwnerRows });
+})();
+
+/** Whether the installed `@rolebook/sharing` peer has the owner inventory contract. */
+export const ownerInventorySupported: boolean = ownerInventoryRuntime !== undefined;
+
 /** Read the owner side first. A hidden or missing application row must fail the page. */
 export async function readOwnerInventory(
 	context: SqliteAdapterContext,
 	input: Parameters<NonNullable<SharingAdapter["readOwnerInventory"]>>[0],
 ) {
+	if (!ownerInventoryRuntime)
+		throw new TypeError("owner inventory requires @rolebook/sharing 2.0 or later");
+	const { OwnerInventoryUnavailableError, captureOwnerRead, storedOwnerRows } =
+		ownerInventoryRuntime;
 	const { tenantId, owner, type, limit, after } = captureOwnerRead(input);
 	if (type !== context.descriptor.resourceType || context.groupSubjectTypes.has(owner.type))
 		throw new TypeError("Invalid resource or owner type for owner inventory");
