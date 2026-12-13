@@ -772,8 +772,15 @@ function triggerTarget(
  * explicitly and that schema is an attached or temporary database, never `main`. An unqualified
  * target can be reattached to `main` by a later schema change (SQLite's CREATE TRIGGER, section
  * 7), so it is refused, as is any header the scanner cannot read with certainty.
+ *
+ * Shared with the 1B.2b ledger migration's validation (`membership-ledger-migration-plan.ts`), which
+ * applies the same rule to the ledgers it creates. Like the other checks it only consumes the
+ * statement function its caller's owner supplies.
  */
-async function ledgerTriggered(query: InspectionQuery, spec: RelationSpec): Promise<boolean> {
+export async function ledgerTriggered(
+	query: InspectionQuery,
+	spec: { readonly name: string },
+): Promise<boolean> {
 	const permanent = await query(
 		"SELECT 1 AS found FROM main.sqlite_schema WHERE type = 'trigger' AND tbl_name = ?1 COLLATE NOCASE LIMIT 1",
 		[spec.name],

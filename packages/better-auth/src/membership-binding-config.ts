@@ -4,6 +4,8 @@ import { canonicalValueJson } from "@rolebook/core";
  * validated once. Moved unchanged out of `membership-binding.ts` so that the binding verifier and
  * the 1B.2a schema inspection (`membership-inspection.ts`) read one physical configuration through
  * the same code, defaults and quoting, without adding a runtime export to `membership-binding.ts`.
+ * The 1B.2b ledger migration (`membership-ledger-migration-plan.ts`) names its three relations
+ * through the same ledger capture (`ledgerRelations`).
  */
 import {
 	capture,
@@ -71,6 +73,45 @@ export interface LedgerRelation {
 	readonly sql: string;
 }
 
+/** The three ledger relations, each named once in the configuration. */
+export interface LedgerRelations {
+	readonly deployment: LedgerRelation;
+	readonly families: LedgerRelation;
+	readonly bindings: LedgerRelation;
+}
+
+/**
+ * The three ledger relations of a captured `ledger` option, in the verifier's own order, names and
+ * quoting: each a validated SQL name (1 to 63 ASCII letters, digits or `_`), qualified by
+ * `main` on SQLite and by `schema` (when given) on PostgreSQL, and the three distinct as the
+ * dialect compares names (SQLite folds ASCII case). Shared by the binding verifier and the 1B.2b
+ * ledger migration, so both name one physical layout through the same code.
+ */
+export function ledgerRelations(
+	ledger: Readonly<Record<string, unknown>>,
+	schema: string | undefined,
+	dialect: Dialect,
+	where: string,
+): LedgerRelations {
+	const relation = (key: "deployment" | "families" | "bindings"): LedgerRelation => {
+		const name = columnName(ledger[key], `${where}.${key}`);
+		// SQLite: only the durable `main` relation, never a temporary or attached one of that name.
+		const sql =
+			dialect === "sqlite"
+				? `main.${quote(name)}`
+				: schema === undefined
+					? quote(name)
+					: `${quote(schema)}.${quote(name)}`;
+		return Object.freeze({ name, sql });
+	};
+	const deployment = relation("deployment");
+	const families = relation("families");
+	const bindings = relation("bindings");
+	const names = new Set([deployment, families, bindings].map(({ name }) => nameKey(name, dialect)));
+	if (names.size !== 3) invalid(`${where} must name three distinct relations`);
+	return Object.freeze({ deployment, families, bindings });
+}
+
 /**
  * Module-internal: the binding configuration, captured and validated once, exactly as the verifier
  * uses it. Shared with the schema inspector so both read one physical configuration.
@@ -113,24 +154,11 @@ export function captureBinding(
 			: columnName(ledger.schema, "binding.ledger.schema");
 	if (dialect === "sqlite" && schema !== undefined)
 		invalid("binding.ledger.schema is PostgreSQL only");
-	const relation = (key: "deployment" | "families" | "bindings"): LedgerRelation => {
-		const name = columnName(ledger[key], `binding.ledger.${key}`);
-		// SQLite: only the durable `main` relation, never a temporary or attached one of that name.
-		const sql =
-			dialect === "sqlite"
-				? `main.${quote(name)}`
-				: schema === undefined
-					? quote(name)
-					: `${quote(schema)}.${quote(name)}`;
-		return Object.freeze({ name, sql });
-	};
-	const deployment = relation("deployment");
-	const familyRelation = relation("families");
-	const bindings = relation("bindings");
-	const names = new Set(
-		[deployment, familyRelation, bindings].map(({ name }) => nameKey(name, dialect)),
-	);
-	if (names.size !== 3) invalid("binding.ledger must name three distinct relations");
+	const {
+		deployment,
+		families: familyRelation,
+		bindings,
+	} = ledgerRelations(ledger, schema, dialect, "binding.ledger");
 	const catalog = captureFamilies(root.families, dialect);
 	const expectedSource = canonicalValueJson(source.configuration);
 	const expectedCatalog = canonicalValueJson(

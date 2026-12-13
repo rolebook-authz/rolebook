@@ -1081,21 +1081,40 @@ describe("internal module surfaces", () => {
 			"BindingWriteLeaseError",
 			"MAX_BINDING_SUBJECTS",
 			"createMembershipBindingVerifier",
+			"createMembershipLedgerMigrator",
 			"createMembershipSchemaInspector",
 			"withPostgresBindingWrite",
 			"withSqliteBindingWrite",
 		]);
-		expect(await surface("membership-inspection-checks")).toEqual(["planSchemaInspection"]);
+		expect(await surface("membership-inspection-checks")).toEqual([
+			"ledgerTriggered",
+			"planSchemaInspection",
+		]);
 		expect(await surface("membership-binding-config")).toEqual([
 			"MAX_BINDING_FAMILIES",
 			"captureBinding",
 			"elements",
+			"ledgerRelations",
+		]);
+		expect(await surface("membership-ledger-migration")).toEqual([
+			"MembershipLedgerMigrationError",
+			"createMembershipLedgerMigrator",
+		]);
+		expect(await surface("membership-ledger-migration-plan")).toEqual([
+			"MembershipLedgerMigrationError",
+			"planLedgerMigration",
 		]);
 		// No generic owner module, and the façades re-export the runtime's own values.
 		await expect(import(`../src/${"membership-transaction"}.js`)).rejects.toThrow();
 		const binding = await import("../src/membership-binding.js");
 		const runtime = await import("../src/membership-runtime.js");
 		const inspection = await import("../src/membership-inspection.js");
+		const migration = await import("../src/membership-ledger-migration.js");
+		const migrationPlan = await import("../src/membership-ledger-migration-plan.js");
+		expect(migration.createMembershipLedgerMigrator).toBe(runtime.createMembershipLedgerMigrator);
+		expect(migration.MembershipLedgerMigrationError).toBe(
+			migrationPlan.MembershipLedgerMigrationError,
+		);
 		expect(binding.BindingWriteLeaseError).toBe(runtime.BindingWriteLeaseError);
 		expect(binding.withSqliteBindingWrite).toBe(runtime.withSqliteBindingWrite);
 		expect(inspection.createMembershipSchemaInspector).toBe(
@@ -1141,6 +1160,8 @@ describe("internal module surfaces", () => {
 const MODULES = [
 	"membership-inspection",
 	"membership-inspection-checks",
+	"membership-ledger-migration",
+	"membership-ledger-migration-plan",
 	"membership-runtime",
 	"membership-binding",
 	"membership-binding-config",

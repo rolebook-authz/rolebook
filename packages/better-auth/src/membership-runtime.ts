@@ -3,16 +3,17 @@ import { ConsistencyUnavailableError } from "@rolebook/sharing";
 import type { QueryExecutor } from "./directory.js";
 /**
  * Internal (no package export): the one runtime behind `membership-binding.ts` (the 1B.1 binding
- * verifier and its write runners) and `membership-inspection.ts` (the 1B.2a schema inspector).
- * Those two modules re-export its fixed entry points and nothing else; their contracts are
- * documented there.
+ * verifier and its write runners), `membership-inspection.ts` (the 1B.2a schema inspector) and
+ * `membership-ledger-migration.ts` (the 1B.2b ledger migrator). Those modules re-export its fixed
+ * entry points and nothing else; their contracts are documented there.
  *
  * Everything that can run a statement in an owned transaction is module-private: the two generic
- * transaction owners (`ownedPostgres`, `ownedSqlite`) and their finish selection, the pools'
- * announced checkouts, the claimed clients and the discarded SQLite connections, the write leases
- * and the code that runs statements through one. The only callers of the owners are the fixed
- * operations below: the two write runners, which commit only when their operation succeeded, and
- * the schema inspector, whose transaction is always rolled back. Each owner hands its statement
+ * transaction owners (`ownedPostgres`, `ownedSqlite`), their isolation and finish selection, the
+ * pools' announced checkouts, the claimed clients and the discarded SQLite connections, the write
+ * leases and the code that runs statements through one. The only callers of the owners are the
+ * fixed operations below: the two write runners, which commit only when their operation
+ * succeeded, the schema inspector, whose transaction is always rolled back, and the ledger
+ * migrator, which commits only the ledgers it created. Each owner hands its statement
  * function to that fixed operation alone and revokes it when the operation settles, so a
  * reference kept past it reaches nothing. No export takes or returns a statement function, a
  * callback over one, a transaction control or a connection.
@@ -50,6 +51,12 @@ import type {
 	MembershipSchemaInspector,
 	SchemaInspection,
 } from "./membership-inspection.js";
+import {
+	type LedgerMigrationResult,
+	type LedgerMigrationValidation,
+	planLedgerMigration,
+} from "./membership-ledger-migration-plan.js";
+import type { MembershipLedgerMigrator } from "./membership-ledger-migration.js";
 import { quote, type ResolvedBetterAuthTables } from "./tables.js";
 
 /** The most subjects one verification reads. */
@@ -745,6 +752,17 @@ function requireOperation(operation: unknown): void {
 // them, each with its own fixed operation and finish.
 // ---------------------------------------------------------------------------------------------
 
+/**
+ * How an owned transaction ends once its body returned: always the same, or chosen from the value
+ * the body returned (the ledger migration commits only what it created). Any failure rolls back
+ * whatever this says. Module-private, like the owners.
+ */
+type Finish<T> = "commit" | "rollback" | ((value: T) => "commit" | "rollback");
+
+function ending<T>(finish: Finish<T>, value: T): "commit" | "rollback" {
+	return typeof finish === "function" ? finish(value) : finish;
+}
+
 /** How long a checkout may take to answer the empty synchronizing query before it is discarded. */
 const PG_SYNC_TIMEOUT_MS = 2_000;
 
@@ -814,18 +832,22 @@ function requirePool(pool: BindingPgPool, what: string): void {
  * The owned PostgreSQL transaction shared by the binding write runner and the schema inspection:
  * the checkout, ownership, statement and cleanup rules documented on `withPostgresBindingWrite`.
  * `body` gets the guarded statement function once the transaction is owned and confirmed
- * SERIALIZABLE READ WRITE. With `"commit"` the transaction commits only when `body` returned;
- * with `"rollback"` it is always rolled back, and a `body` that returned after a statement failed
- * (the status then `E`) is rolled back the same way. A rollback the server did not confirm discards
- * the client and is a `dependency_unavailable` failure. The statement function goes to `body`
- * alone and stops working when `body` settles. Module-private: called only by
- * `withPostgresBindingWrite` (`"commit"`) and the schema inspector (`"rollback"`).
+ * SERIALIZABLE READ WRITE (or, for the ledger migration alone, READ COMMITTED READ WRITE). With
+ * `"commit"` the transaction commits only when `body` returned; with `"rollback"` it is always
+ * rolled back, and a `body` that returned after a statement failed (the status then `E`) is rolled
+ * back the same way; a function chooses one of the two from the value `body` returned. A rollback
+ * the server did not confirm discards the client and is a `dependency_unavailable` failure. The
+ * statement function goes to `body` alone and stops working when `body` settles. Module-private:
+ * called only by `withPostgresBindingWrite` (`"commit"`), the schema inspector (`"rollback"`), both
+ * SERIALIZABLE, and the ledger migrator (READ COMMITTED; `"rollback"` to validate, and to apply a
+ * commit only of what it created).
  */
 async function ownedPostgres<T>(
 	pool: BindingPgPool,
 	what: string,
 	body: (raw: RawQuery, healthy: () => void) => Promise<T>,
-	finish: "commit" | "rollback",
+	finish: Finish<T>,
+	isolation: "serializable" | "read committed" = "serializable",
 ): Promise<T> {
 	const checkedOut = checkoutsOf(pool);
 	const client = await pool.connect();
@@ -875,16 +897,20 @@ async function ownedPostgres<T>(
 		await synchronize(client, uncertain);
 		healthy();
 		if (status() !== "I") uncertain();
-		const begun = await client.query("BEGIN ISOLATION LEVEL SERIALIZABLE, READ WRITE");
+		const begun = await client.query(
+			isolation === "serializable"
+				? "BEGIN ISOLATION LEVEL SERIALIZABLE, READ WRITE"
+				: "BEGIN ISOLATION LEVEL READ COMMITTED, READ WRITE",
+		);
 		healthy();
 		if (begun.command !== "BEGIN" || status() !== "T") uncertain();
 		owned = true;
-		const isolation = await client.query("SHOW transaction_isolation");
+		const confirmed = await client.query("SHOW transaction_isolation");
 		const readOnly = await client.query("SHOW transaction_read_only");
 		healthy();
 		if (status() !== "T") uncertain();
 		if (
-			settingOf(isolation, "transaction_isolation") !== "serializable" ||
+			settingOf(confirmed, "transaction_isolation") !== isolation ||
 			settingOf(readOnly, "transaction_read_only") !== "off"
 		)
 			throw new ConsistencyUnavailableError("unsupported_isolation");
@@ -907,7 +933,7 @@ async function ownedPostgres<T>(
 			active = false;
 		}
 		healthy();
-		if (finish === "rollback") {
+		if (ending(finish, value) === "rollback") {
 			// Rollback only: the transaction is never committed, whatever `body` returned.
 			const ended = status();
 			if (ended !== "T" && ended !== "E") uncertain();
@@ -1004,10 +1030,12 @@ function discardSqlite(database: OwnedSqliteConnection): void {
  * `body` with a statement function over `run` and `ours` (whether the transaction is still this
  * runner's; once it is not, the state is uncertain). The statement function stops working when
  * `body` settles. With `"commit"` the transaction commits only when `body` returned; with
- * `"rollback"` it is always rolled back. Any failure rolls back; an uncertain state or a failed
- * rollback discards the connection for good, the original error still the one thrown.
- * Module-private: called only by `withSqliteBindingWrite` (`"commit"`) and the schema inspector
- * (`"rollback"`), each with its own `run`.
+ * `"rollback"` it is always rolled back; a function chooses one of the two from the value `body`
+ * returned. Any failure rolls back; an uncertain state or a failed rollback discards the connection
+ * for good, the original error still the one thrown. Module-private: called only by
+ * `withSqliteBindingWrite` (`"commit"`), the schema inspector (`"rollback"`) and the ledger
+ * migrator (`"rollback"` to validate, and to apply a commit only of what it created), each with its
+ * own `run`.
  */
 async function ownedSqlite<T>(
 	database: OwnedSqliteConnection,
@@ -1016,7 +1044,7 @@ async function ownedSqlite<T>(
 		statement: (sql: string, values?: readonly string[]) => unknown[],
 		ours: () => boolean,
 	) => Promise<T>,
-	finish: "commit" | "rollback",
+	finish: Finish<T>,
 ): Promise<T> {
 	if (discardedSqlite.has(database))
 		throw new ConsistencyUnavailableError("dependency_unavailable");
@@ -1055,7 +1083,7 @@ async function ownedSqlite<T>(
 			active = false;
 		}
 		if (!ours()) throw new ConsistencyUnavailableError("dependency_unavailable");
-		run(finish === "commit" ? "COMMIT" : "ROLLBACK");
+		run(ending(finish, value) === "commit" ? "COMMIT" : "ROLLBACK");
 		if (database.inTransaction !== false) {
 			uncertain = true;
 			throw new ConsistencyUnavailableError("dependency_unavailable");
@@ -1206,6 +1234,41 @@ function answerRows(answer: Answer | undefined): readonly Row[] {
 }
 
 /**
+ * The trusted SQLite connection's statement function for the inspector and the ledger migrator:
+ * one fresh statement per call, finalized after its one use (a failure keeps its own error), so
+ * nothing cached survives the schema changes they make or roll back.
+ */
+function freshStatements(
+	database: InspectionSqliteDatabase,
+	what: string,
+): (sql: string, values?: readonly string[]) => unknown[] {
+	if (
+		typeof database !== "object" ||
+		database === null ||
+		types.isProxy(database) ||
+		typeof database.prepare !== "function" ||
+		typeof database.close !== "function"
+	)
+		throw new TypeError(`${what} requires the trusted database connection`);
+	return (sql, values = []) => {
+		const statement = database.prepare(sql);
+		let rows: unknown[];
+		try {
+			rows = statement.all(...(values as never[]));
+		} catch (error) {
+			try {
+				statement.finalize();
+			} catch {
+				// The statement's own failure is the one reported.
+			}
+			throw error;
+		}
+		statement.finalize();
+		return rows;
+	};
+}
+
+/**
  * Build the offline schema inspector for one binding configuration. `options` are the binding
  * verifier's own, captured once by the same code, with the same defaults and quoting; the
  * inspection additionally requires a resolved PostgreSQL schema for every relation and five
@@ -1243,31 +1306,7 @@ export function createMembershipSchemaInspector(
 				);
 			}
 			const database = connection as InspectionSqliteDatabase;
-			if (
-				typeof database !== "object" ||
-				database === null ||
-				types.isProxy(database) ||
-				typeof database.prepare !== "function" ||
-				typeof database.close !== "function"
-			)
-				throw new TypeError("a SQLite schema inspection requires the trusted database connection");
-			/** One fresh statement, finalized after its one use; a failure keeps its own error. */
-			const run = (sql: string, values: readonly string[] = []): unknown[] => {
-				const statement = database.prepare(sql);
-				let rows: unknown[];
-				try {
-					rows = statement.all(...(values as never[]));
-				} catch (error) {
-					try {
-						statement.finalize();
-					} catch {
-						// The statement's own failure is the one reported.
-					}
-					throw error;
-				}
-				statement.finalize();
-				return rows;
-			};
+			const run = freshStatements(database, "a SQLite schema inspection");
 			return ownedSqlite(
 				database,
 				run,
@@ -1280,6 +1319,78 @@ export function createMembershipSchemaInspector(
 					}),
 				"rollback",
 			);
+		},
+	});
+}
+
+// ---------------------------------------------------------------------------------------------
+// The ledger migrator: the fixed plan of `membership-ledger-migration-plan.ts` in an owned
+// READ COMMITTED (PostgreSQL) or `BEGIN IMMEDIATE` (SQLite) transaction, committed only when it
+// created the ledgers. It never touches a write lease.
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * Build the offline ledger migrator for one ledger configuration (see
+ * `membership-ledger-migration.ts`). `options` are captured once; a configuration error is a
+ * `RolebookConfigurationError` here, before any connection is touched. Each `validate` or `apply`
+ * call runs the fixed plan in a fresh transaction this migrator owns: on PostgreSQL the pool's own
+ * checkout in READ COMMITTED READ WRITE, on SQLite `BEGIN IMMEDIATE` (refused when `query_only` or
+ * when a transaction is open). `validate` always rolls back; `apply` commits only when it created
+ * the three ledgers and rolls back every other path, the successful no-op included. Nothing
+ * retries.
+ */
+export function createMembershipLedgerMigrator(options: unknown): MembershipLedgerMigrator {
+	const plan = planLedgerMigration(options);
+	const { dialect } = plan;
+	const run = (
+		connection: BindingPgPool | InspectionSqliteDatabase,
+		mode: "validate" | "apply",
+	): Promise<LedgerMigrationValidation | LedgerMigrationResult> => {
+		const finish = (value: LedgerMigrationValidation | LedgerMigrationResult) =>
+			mode === "apply" && value.status === "created" ? "commit" : "rollback";
+		if (dialect === "postgres") {
+			const what = `a PostgreSQL ledger ${mode === "apply" ? "migration" : "validation"}`;
+			const pool = connection as BindingPgPool;
+			requirePool(pool, what);
+			requireUnpipelined(pool, what);
+			return ownedPostgres(
+				pool,
+				what,
+				(raw) => plan.postgres(async (sql, values) => answerRows(await raw(sql, values)), mode),
+				finish,
+				"read committed",
+			);
+		}
+		const database = connection as InspectionSqliteDatabase;
+		const statement = freshStatements(
+			database,
+			`a SQLite ledger ${mode === "apply" ? "migration" : "validation"}`,
+		);
+		return ownedSqlite(
+			database,
+			statement,
+			(owned, ours) =>
+				plan.sqlite(async (sql, values) => {
+					if (!ours()) throw new ConsistencyUnavailableError("dependency_unavailable");
+					const rows = owned(sql, values);
+					if (!ours()) throw new ConsistencyUnavailableError("dependency_unavailable");
+					return answerRows({ rows });
+				}, mode),
+			finish,
+		);
+	};
+	return Object.freeze({
+		dialect,
+		statements: () => plan.statements,
+		async validate(
+			connection: BindingPgPool | InspectionSqliteDatabase,
+		): Promise<LedgerMigrationValidation> {
+			return (await run(connection, "validate")) as LedgerMigrationValidation;
+		},
+		async apply(
+			connection: BindingPgPool | InspectionSqliteDatabase,
+		): Promise<LedgerMigrationResult> {
+			return (await run(connection, "apply")) as LedgerMigrationResult;
 		},
 	});
 }

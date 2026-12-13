@@ -10,8 +10,10 @@ import type { QueryExecutor } from "./directory.js";
  * each binding's generation, or a refusal. It is never an authorization result, and it creates,
  * retires or advances nothing: no statement it runs writes.
  *
- * The durable facts are read from three ledger relations, named by the configuration (no
- * migration creates them yet; tests create fixtures). On SQLite every relation the verifier reads,
+ * The durable facts are read from three ledger relations, named by the configuration. Nothing
+ * creates them automatically: the internal offline ledger migration of increment 1B.2b
+ * (`membership-ledger-migration.ts`) creates them empty when explicitly applied, and tests create
+ * fixtures. No migration enrolls a deployment or writes a row. On SQLite every relation the verifier reads,
  * the three ledger relations and the source's user and membership tables alike, is named in the
  * durable `main` schema, on reads and writes: a temporary or attached relation of the same name is
  * never read, and a relation missing from `main` is a database error (the 1A source's own rule).
