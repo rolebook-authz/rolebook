@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { OwnerInventoryUnavailableError } from "@rolebook/sharing";
 import {
 	sharingAdapterContract,
 	sharingOwnerInventoryContract,
@@ -33,6 +34,29 @@ describe("SQLite reusable sharing adapter contract", () => {
 			}
 		});
 	}
+	test("with a Sharing peer that has owner inventory, the adapter offers it and throws Sharing's own error", async () => {
+		const db = memoryDatabase();
+		try {
+			db.run("PRAGMA encoding = 'UTF-16le'");
+			const fixture = await sqliteAdapterContractFactory(async () => bunExecutor(db)).create();
+			const read = fixture.adapter.readOwnerInventory;
+			expect(typeof read).toBe("function");
+			const failure = await read
+				?.call(fixture.adapter, {
+					tenantId: sharingAdapterContractTenants.primary,
+					type: "project",
+					owner: sharingAdapterContractSubjects.owner,
+					limit: 1,
+				})
+				.then(
+					() => undefined,
+					(error: unknown) => error,
+				);
+			expect(failure).toBeInstanceOf(OwnerInventoryUnavailableError);
+		} finally {
+			db.close();
+		}
+	});
 	test("owner inventory refuses a missing application row even in the lookahead", async () => {
 		const db = memoryDatabase();
 		try {

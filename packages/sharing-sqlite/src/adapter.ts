@@ -54,6 +54,7 @@ import {
 	previewEnrolled,
 	listAuditEvents,
 	listCandidates,
+	ownerInventorySupported,
 	readOwnerInventory,
 	listPendingInvitations,
 	lookupMutationIdempotency,
@@ -342,7 +343,14 @@ export function createSqliteSharingAdapter(
 		lookupMutationIdempotency: (input) => lookupMutationIdempotency(context, input),
 		readCommandPreviewFacts: (input) => readCommandPreviewFacts(context, input),
 		applyMutation: (input) => applyMutation(context, input),
-		readOwnerInventory: (input) => readOwnerInventory(context, input),
+		// Omitted under a Sharing peer without owner inventory, which then reports the
+		// capability as missing instead of this adapter answering.
+		...(ownerInventorySupported
+			? {
+					readOwnerInventory: (input: Parameters<typeof readOwnerInventory>[1]) =>
+						readOwnerInventory(context, input),
+				}
+			: {}),
 		listCandidates: (input) => listCandidates(context, input),
 		withLifecycleTransaction: (operation) => withLifecycleTransaction(context, operation),
 		resourceDeletedInTransaction: (transaction, input) =>

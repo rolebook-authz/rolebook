@@ -20,6 +20,10 @@ function createSqliteSharingAdapter(
 
 Creates the adapter for one application table. Validates the descriptor and `resourceColumns` before any SQL runs.
 
+The package accepts `@rolebook/sharing` 1.x or 2.x as its peer. With 2.x the adapter implements
+`readOwnerInventory`, the read behind [`createOwnerInventory()`](/docs/sharing/api-adapters#owner-inventory).
+Sharing 1.x has no owner inventory, so the adapter omits that method when you use a 1.x peer.
+
 ### `CreateSqliteSharingAdapterOptions`
 
 ```ts api="@rolebook/sharing-sqlite"
