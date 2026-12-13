@@ -86,6 +86,33 @@ export function testInstall(tmp: string, out: string, sha: string) {
 		rmSync(consumer, { recursive: true, force: true });
 	}
 }
+export const contractManifest =
+	"packages/sharing-testkit/fixtures/decision-contract-v1/manifest.json";
+
+function recordCoreVersion(dir: string, plan: ReleasePlan) {
+	const core = plan.releases.find((release) => release.name === "@rolebook/core");
+	if (!core || core.oldVersion === core.newVersion) return;
+	const path = join(dir, contractManifest);
+	const source = readFileSync(path, "utf8");
+	const pin = JSON.parse(source).core;
+	if (pin.package !== core.name || pin.version !== core.oldVersion)
+		throw new Error("Stale decision-contract Core version");
+	// Keep the formatter's output intact. Never refresh source hashes or decision expectations.
+	const changed = source.replace(
+		/("core"\s*:\s*\{\s*"package"\s*:\s*"@rolebook\/core"\s*,\s*"version"\s*:\s*)"[^"]+"/,
+		(_, prefix) => prefix + JSON.stringify(core.newVersion),
+	);
+	if (JSON.parse(changed).core.version !== core.newVersion)
+		throw new Error("Unexpected decision-contract Core pin format");
+	writeFileSync(path, changed);
+	run(dir, [
+		"bun",
+		"packages/sharing-testkit/prototypes/decision-contract/cli/generate-fixtures.ts",
+		"--check",
+	]);
+	git(dir, "add", "--", contractManifest);
+}
+
 export function applyRecord(dir: string, artifacts: string, date: string) {
 	const plan = read<ReleasePlan>(join(artifacts, "release-plan.json"));
 	git(dir, "apply", "--index", "--whitespace=nowarn", join(artifacts, "release.patch"));
@@ -111,6 +138,7 @@ export function applyRecord(dir: string, artifacts: string, date: string) {
 	)
 		throw new Error("Unconsumed changesets");
 	recordRelease(dir, plan, date);
+	recordCoreVersion(dir, plan);
 	git(dir, "add", "--", inventoryPath, installPath);
 	git(dir, "diff", "--cached", "--check");
 	run(dir, ["bun", ".github/scripts/check-manifest-lock.ts"]);

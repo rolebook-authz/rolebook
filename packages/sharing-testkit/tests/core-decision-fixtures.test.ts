@@ -889,7 +889,7 @@ describe("ROLEBOOK-11 / ROLEBOOK-66 Core decision-fixture runner v1", () => {
 
 		const { repoRoot } = deriveScriptPaths();
 		expect(readAndVerifyRootManifest(repoRoot, "1.4.3")).toEqual({
-			coreVersion: "1.0.0",
+			coreVersion: JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8")).version,
 			pinnedBunVersion: "1.4.3",
 		});
 		expect(() => readAndVerifyRootManifest(repoRoot, "1.4.4")).toThrow(/Unsupported Bun/);
