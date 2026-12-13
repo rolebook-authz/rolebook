@@ -449,7 +449,7 @@ describe("single mode", () => {
 			},
 		);
 		expect(await read(reader, world.executor, "acme", "alice")).toMatchObject({ userId: "alice" });
-		expect(world.calls[0]?.sql).toContain('FROM "account_user" AS u');
+		expect(world.calls[0]?.sql).toContain('FROM main."account_user" AS u');
 	});
 });
 
@@ -628,6 +628,138 @@ describe("membership-table mode", () => {
 			expect(parameters(call.sql)).toBe(3);
 			expect(call.values.every((value) => typeof value === "string")).toBe(true);
 		}
+	});
+});
+
+describe("durable source selection", () => {
+	/**
+	 * Per source table, a change that leaves alice without evidence, and the modes it applies to.
+	 * The user change empties the account incarnation, so it refuses in both modes.
+	 */
+	const CHANGES = [
+		["workspace_member", "UPDATE {} SET status = 'suspended'", ["membership-table"]],
+		['"user"', "UPDATE {} SET incarnation = ''", ["single", "membership-table"]],
+	] as const;
+	const MODES = [
+		{
+			mode: "single",
+			tenantId: "acme",
+			options: { mode: "single", tenantId: "acme", user: { incarnation: "incarnation" } },
+			evidence: { mode: "single", tenantId: "acme", userId: "alice", userIncarnation: "u-1" },
+		},
+		{
+			mode: "membership-table",
+			tenantId: "w1",
+			options: { ...membershipOptions(), user: { incarnation: "incarnation" } },
+			evidence: {
+				mode: "membership-table",
+				tenantId: "w1",
+				userId: "alice",
+				membershipIncarnation: "t-1",
+				userIncarnation: "u-1",
+			},
+		},
+	] as const;
+
+	/** Alice in the main tables: account u-1, member of w1 with tenure t-1. */
+	function world() {
+		const opened = open(USER_TABLE + MEMBERSHIP_TABLE);
+		opened.db.run(`INSERT INTO "user" (id, incarnation) VALUES ('alice', 'u-1')`);
+		opened.db.run(`INSERT INTO workspace_member VALUES ('w1', 'alice', 't-1', 'active')`);
+		return opened;
+	}
+
+	/** A copy of both source tables in `schema` (`temp` or an attached one), same declarations. */
+	function copy(db: Database, schema: string) {
+		for (const [table, statement] of [
+			['"user"', USER_TABLE],
+			["workspace_member", MEMBERSHIP_TABLE],
+		] as const) {
+			db.exec(statement.replace(`CREATE TABLE ${table}`, `CREATE TABLE ${schema}.${table}`));
+			db.exec(`INSERT INTO ${schema}.${table} SELECT * FROM main.${table}`);
+		}
+	}
+
+	const contents = (db: Database) =>
+		["main", "temp"].flatMap((schema) =>
+			['"user"', "workspace_member"].map((table) =>
+				db.query(`SELECT * FROM ${schema}.${table} ORDER BY rowid`).values(),
+			),
+		);
+
+	/** The evidence of a page read and of a write read (inside the caller's write transaction). */
+	async function both(
+		opened: ReturnType<typeof world>,
+		options: unknown,
+		tenantId: string,
+	): Promise<unknown[]> {
+		const reader = createMembershipEvidenceReader(options, sqlite);
+		const before = contents(opened.db);
+		const calls = opened.calls.length;
+		const page = await read(reader, opened.executor, tenantId, "alice");
+		opened.db.run("BEGIN IMMEDIATE");
+		const written = await read(reader, opened.executor, tenantId, "alice", "write");
+		opened.db.run("ROLLBACK");
+		// One statement each, naming only main tables; nothing in either schema changed.
+		expect(opened.calls.length - calls).toBe(2);
+		for (const call of opened.calls.slice(calls))
+			expect(call.sql.match(/\b(?:FROM|JOIN) (?!main\.)/g)).toBeNull();
+		expect(contents(opened.db)).toEqual(before);
+		return [page, written];
+	}
+
+	test("each source table is read from main, never from a temporary copy, in both modes", async () => {
+		for (const mode of MODES)
+			for (const [table, change, modes] of CHANGES) {
+				if (!(modes as readonly string[]).includes(mode.mode)) continue;
+				// The main table refuses; its temporary copy, found first by a bare name, would admit.
+				const durable = world();
+				copy(durable.db, "temp");
+				durable.db.exec(change.replace("{}", `main.${table}`));
+				expect(await both(durable, mode.options, mode.tenantId)).toEqual([undefined, undefined]);
+				// The main table admits; its temporary copy would refuse or carry other values.
+				const temporary = world();
+				copy(temporary.db, "temp");
+				temporary.db.exec(change.replace("{}", `temp.${table}`));
+				expect(await both(temporary, mode.options, mode.tenantId)).toEqual([
+					mode.evidence,
+					mode.evidence,
+				]);
+			}
+	});
+
+	test("temporary values never stand in for the main ones", async () => {
+		for (const mode of MODES) {
+			const opened = world();
+			copy(opened.db, "temp");
+			opened.db.exec(`UPDATE temp."user" SET incarnation = 'u-9'`);
+			opened.db.exec(`UPDATE temp.workspace_member SET tenure = 't-9'`);
+			expect(await both(opened, mode.options, mode.tenantId)).toEqual([
+				mode.evidence,
+				mode.evidence,
+			]);
+		}
+	});
+
+	test("a source table missing from main is a database error, even when temp or an attached database has it", async () => {
+		for (const mode of MODES)
+			for (const [table, , modes] of CHANGES) {
+				if (!(modes as readonly string[]).includes(mode.mode)) continue;
+				for (const elsewhere of ["temp", "aux"]) {
+					const opened = world();
+					if (elsewhere === "aux") opened.db.exec("ATTACH DATABASE ':memory:' AS aux");
+					copy(opened.db, elsewhere);
+					opened.db.exec(`DROP TABLE main.${table}`);
+					const reader = createMembershipEvidenceReader(mode.options, sqlite);
+					const missing = new RegExp(`no such table: main\\.${table.replaceAll('"', "")}`);
+					await expect(read(reader, opened.executor, mode.tenantId, "alice")).rejects.toThrow(
+						missing,
+					);
+					await expect(
+						read(reader, opened.executor, mode.tenantId, "alice", "write"),
+					).rejects.toThrow(missing);
+				}
+			}
 	});
 });
 

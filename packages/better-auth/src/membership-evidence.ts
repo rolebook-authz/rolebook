@@ -21,6 +21,11 @@ import type { QueryExecutor } from "./directory.js";
  * exact eligibility check on each participating row (text or boolean equality, time independent).
  * No role column is read.
  *
+ * The sources are the configured application tables of the database itself: on SQLite each is read
+ * from the `main` schema, so a temporary or attached table of the same name is never a source (an
+ * unqualified name would find a temporary one first, or an attached one when `main` has none), and
+ * a table missing from `main` is a database error. The captured SQLite schema stays `null`.
+ *
  * Fail closed: every candidate row is read before any eligibility check, so a duplicate, including
  * a second row that only a case-insensitive or otherwise non-exact collation matched, admits
  * nobody. Every value is compared exactly in application code, and only when the database reports
@@ -153,16 +158,27 @@ export interface MembershipEvidenceReader {
 	readEvidence(input: MembershipEvidenceInput): Promise<MembershipEvidence | undefined>;
 }
 
-type Dialect = "postgres" | "sqlite";
+export type Dialect = "postgres" | "sqlite";
 
 interface Check {
 	readonly column: string;
 	readonly equals: string | boolean;
 }
 
-type Row = Readonly<Record<string, unknown>>;
+export type Row = Readonly<Record<string, unknown>>;
 
-function invalid(message: string): never {
+/** One projected value: an SQL expression and the alias it is read back by. */
+export interface Column {
+	readonly sql: string;
+	readonly alias: string;
+}
+
+/** A select list: each column as `<sql> AS <alias>`, comma separated. */
+export function render(columns: readonly Column[]): string {
+	return columns.map((column) => `${column.sql} AS ${column.alias}`).join(", ");
+}
+
+export function invalid(message: string): never {
 	throw new RolebookConfigurationError("INVALID_OPTIONS", message);
 }
 
@@ -170,7 +186,7 @@ function invalid(message: string): never {
  * A frozen null-prototype copy of a plain object's own enumerable data properties, each read once.
  * Unknown keys, accessors, symbols and non-plain objects are refused.
  */
-function capture(
+export function capture(
 	value: unknown,
 	where: string,
 	allowed: readonly string[],
@@ -193,7 +209,7 @@ function capture(
 	return Object.freeze(copy);
 }
 
-function columnName(value: unknown, where: string): string {
+export function columnName(value: unknown, where: string): string {
 	try {
 		return sqlName(value, where);
 	} catch (error) {
@@ -210,11 +226,11 @@ function wellFormedText(value: unknown): value is string {
 }
 
 /** A non-empty well-formed string: the only identifier text read. */
-function wellFormed(value: unknown): value is string {
+export function wellFormed(value: unknown): value is string {
 	return wellFormedText(value) && value.length > 0;
 }
 
-function identifierText(value: unknown, where: string): string {
+export function identifierText(value: unknown, where: string): string {
 	if (!wellFormed(value)) invalid(`${where} must be a non-empty, well-formed string`);
 	return value;
 }
@@ -234,7 +250,7 @@ function captureCheck(value: unknown, where: string): Check | undefined {
  * The SQL name as the database compares it: SQLite folds ASCII case, a quoted PostgreSQL name is
  * exact (`"id"` and `"ID"` are two columns).
  */
-function nameKey(name: string, dialect: Dialect): string {
+export function nameKey(name: string, dialect: Dialect): string {
 	return dialect === "sqlite" ? name.toLowerCase() : name;
 }
 
@@ -254,21 +270,13 @@ interface CapturedUser {
 	readonly eligibility: Check | undefined;
 }
 
-function captureUser(
-	value: unknown,
-	tables: ResolvedBetterAuthTables,
-	dialect: Dialect,
-): CapturedUser {
+function captureUser(value: unknown, userId: string, dialect: Dialect): CapturedUser {
 	if (value === undefined) return { incarnation: undefined, eligibility: undefined };
 	const user = capture(value, "user", ["incarnation", "eligibility"]);
 	const incarnation =
 		user.incarnation === undefined ? undefined : columnName(user.incarnation, "user.incarnation");
 	const eligibility = captureCheck(user.eligibility, "user.eligibility");
-	distinct(
-		[tables.userId, incarnation, eligibility?.column],
-		"user (with the user ID column)",
-		dialect,
-	);
+	distinct([userId, incarnation, eligibility?.column], "user (with the user ID column)", dialect);
 	return { incarnation, eligibility };
 }
 
@@ -318,8 +326,8 @@ function sqliteText(hex: unknown, encoding: unknown): string | undefined {
 }
 
 /** The database encoding, read in the same statement as the SQLite text it decodes. */
-const SQLITE_ENCODING = "rb_encoding";
-const SQLITE_ENCODING_PROBE = `hex(CAST('A' AS BLOB)) AS ${SQLITE_ENCODING}`;
+export const SQLITE_ENCODING = "rb_encoding";
+const SQLITE_ENCODING_PROBE = "hex(CAST('A' AS BLOB))";
 
 /** The fixed ASCII prefix of every bound SQLite lookup string. */
 const SQLITE_PREFIX = "x";
@@ -338,14 +346,14 @@ const SQLITE_PREFIX = "x";
  *   and could convert the other operand. The left column stays bare, so its collation and its
  *   index still decide the match and a collation-equal duplicate is still a candidate.
  */
-const SQLITE_LOOKUP = `CASE WHEN 1 THEN CAST(substr(CAST(? AS BLOB), length(CAST('${SQLITE_PREFIX}' AS BLOB)) + 1) AS TEXT) END`;
+export const SQLITE_LOOKUP = `CASE WHEN 1 THEN CAST(substr(CAST(? AS BLOB), length(CAST('${SQLITE_PREFIX}' AS BLOB)) + 1) AS TEXT) END`;
 
 /** The one string bound for a SQLite lookup of `value` (see `SQLITE_LOOKUP`). */
-function sqliteLookup(value: string): string {
+export function sqliteLookup(value: string): string {
 	return `${SQLITE_PREFIX}${value}`;
 }
 
-const POSTGRES_ISOLATION = "rb_isolation";
+export const POSTGRES_ISOLATION = "rb_isolation";
 /** The PostgreSQL server and client encodings, read in the same statement as the evidence. */
 const POSTGRES_SERVER_ENCODING = "rb_server_encoding";
 const POSTGRES_CLIENT_ENCODING = "rb_client_encoding";
@@ -359,39 +367,53 @@ const POSTGRES_CLIENT_ENCODING = "rb_client_encoding";
  * - `text`: an incarnation or text eligibility value; PostgreSQL requires `text` or `varchar`.
  * - `boolean`: PostgreSQL `bool`; SQLite the `integer` 0 or 1.
  */
-type ValueKind = "identifier" | "text" | "boolean";
+export type ValueKind = "identifier" | "text" | "boolean";
 
-function projection(
+export function projection(
 	dialect: Dialect,
 	kind: ValueKind,
 	expression: string,
 	alias: string,
-): string[] {
+): Column[] {
 	if (dialect === "sqlite") {
 		if (kind === "boolean")
 			return [
-				`CASE WHEN typeof(${expression}) = 'integer' AND ${expression} IN (0, 1) THEN ${expression} END AS ${alias}`,
+				{
+					sql: `CASE WHEN typeof(${expression}) = 'integer' AND ${expression} IN (0, 1) THEN ${expression} END`,
+					alias,
+				},
 			];
 		return [
-			`CASE typeof(${expression}) WHEN 'text' THEN hex(CAST(${expression} AS BLOB)) END AS ${alias}`,
+			{
+				sql: `CASE typeof(${expression}) WHEN 'text' THEN hex(CAST(${expression} AS BLOB)) END`,
+				alias,
+			},
 		];
 	}
 	const typeOf = `pg_catalog.pg_typeof(${expression})`;
 	if (kind === "boolean")
 		return [
-			`${expression} AS ${alias}`,
-			`${typeOf} = 'pg_catalog.bool'::pg_catalog.regtype AS ${alias}_typed`,
+			{ sql: expression, alias },
+			{ sql: `${typeOf} = 'pg_catalog.bool'::pg_catalog.regtype`, alias: `${alias}_typed` },
 		];
-	const value = `${expression}::pg_catalog.text AS ${alias}`;
+	const value = { sql: `${expression}::pg_catalog.text`, alias };
 	if (kind === "identifier") return [value];
 	return [
 		value,
-		`${typeOf} IN ('pg_catalog.text'::pg_catalog.regtype, 'pg_catalog.varchar'::pg_catalog.regtype) AS ${alias}_typed`,
+		{
+			sql: `${typeOf} IN ('pg_catalog.text'::pg_catalog.regtype, 'pg_catalog.varchar'::pg_catalog.regtype)`,
+			alias: `${alias}_typed`,
+		},
 	];
 }
 
 /** The exact string a text value holds, or `undefined` when it is not text of the expected type. */
-function readText(row: Row, dialect: Dialect, kind: ValueKind, alias: string): string | undefined {
+export function readText(
+	row: Row,
+	dialect: Dialect,
+	kind: ValueKind,
+	alias: string,
+): string | undefined {
 	if (dialect === "sqlite") return sqliteText(row[alias], row[SQLITE_ENCODING]);
 	if (kind === "text" && row[`${alias}_typed`] !== true) return undefined;
 	const value = row[alias];
@@ -407,7 +429,12 @@ function readBoolean(row: Row, dialect: Dialect, alias: string): boolean | undef
 	return undefined;
 }
 
-function checkProjection(dialect: Dialect, check: Check, expression: string, alias: string) {
+function checkProjection(
+	dialect: Dialect,
+	check: Check,
+	expression: string,
+	alias: string,
+): Column[] {
 	return projection(
 		dialect,
 		typeof check.equals === "boolean" ? "boolean" : "text",
@@ -475,7 +502,7 @@ function captureInput(value: unknown): CapturedInput {
 
 const ISOLATION_SQL = `SELECT pg_catalog.current_setting('transaction_isolation') AS ${POSTGRES_ISOLATION}`;
 
-function requireSerializable(isolation: unknown): void {
+export function requireSerializable(isolation: unknown): void {
 	if (isolation !== "serializable") throw new ConsistencyUnavailableError("unsupported_isolation");
 }
 
@@ -485,7 +512,7 @@ function requireSerializable(isolation: unknown): void {
  * the database's encoding name, and `pg_client_encoding()` names the client encoding `UTF8`
  * however it was spelled when set (`UNICODE`, `utf-8`).
  */
-function requireUtf8(row: Row): void {
+export function requireUtf8(row: Row): void {
 	if (row[POSTGRES_SERVER_ENCODING] !== "UTF8" || row[POSTGRES_CLIENT_ENCODING] !== "UTF8")
 		throw new ConsistencyUnavailableError("dependency_unavailable");
 }
@@ -523,43 +550,177 @@ async function soleRow(
 }
 
 /**
- * Build the membership evidence reader. `options` is captured once and validated against the
- * resolved Better Auth tables; the reader holds no executor and reads only the one supplied per
- * call.
+ * The statement-level columns: the SQLite text encoding, or the PostgreSQL server and client
+ * encodings and, for a write, the isolation.
  */
-export function createMembershipEvidenceReader(
-	options: unknown,
-	context: { readonly tables: ResolvedBetterAuthTables; readonly dialect: Dialect },
-): MembershipEvidenceReader {
-	const { tables, dialect } = context;
+export function statementColumns(dialect: Dialect, locking: boolean): Column[] {
+	if (dialect === "sqlite") return [{ sql: SQLITE_ENCODING_PROBE, alias: SQLITE_ENCODING }];
+	return [
+		{ sql: "pg_catalog.current_setting('server_encoding')", alias: POSTGRES_SERVER_ENCODING },
+		{ sql: "pg_catalog.pg_client_encoding()::pg_catalog.text", alias: POSTGRES_CLIENT_ENCODING },
+		...(locking
+			? [{ sql: "pg_catalog.current_setting('transaction_isolation')", alias: POSTGRES_ISOLATION }]
+			: []),
+	];
+}
+
+/**
+ * Lookup parameters in statement order: each `param` call binds one value (as given on PostgreSQL,
+ * prefixed on SQLite) and returns its placeholder (PostgreSQL's next numbered parameter, or one
+ * SQLite `SQLITE_LOOKUP`).
+ */
+export function binder(dialect: Dialect): {
+	readonly values: readonly string[];
+	param(value: string): string;
+} {
+	const values: string[] = [];
+	return {
+		values,
+		param(value) {
+			if (dialect === "postgres") {
+				values.push(value);
+				return `$${values.length}`;
+			}
+			values.push(sqliteLookup(value));
+			return SQLITE_LOOKUP;
+		},
+	};
+}
+
+/** An eligibility check as captured configuration data. */
+export interface EligibilityConfiguration {
+	readonly column: string;
+	readonly equals: string | boolean;
+}
+
+/**
+ * The captured source configuration as plain frozen data: everything that decides which rows are
+ * evidence. Optional parts are `null`, never absent.
+ */
+export interface SourceConfiguration {
+	readonly dialect: Dialect;
+	readonly mode: "single" | "membership-table";
+	readonly tenantId: string | null;
+	readonly user: {
+		readonly schema: string | null;
+		readonly table: string;
+		readonly id: string;
+		readonly incarnation: string | null;
+		readonly eligibility: EligibilityConfiguration | null;
+	};
+	readonly membership: {
+		readonly schema: string | null;
+		readonly table: string;
+		readonly tenant: string;
+		readonly subject: string;
+		readonly tenure: string;
+		readonly eligibility: EligibilityConfiguration | null;
+	} | null;
+}
+
+/**
+ * Internal: the evidence source behind the reader, for a caller that composes the candidate
+ * statement into a larger one (the binding verifier). `candidates` is exactly the reader's own
+ * statement for one tenant and user, with its statement-level columns; `interpret` is exactly the
+ * reader's check of the one candidate row (encodings and isolation are the caller's to check).
+ */
+export interface MembershipEvidenceSource {
+	readonly dialect: Dialect;
+	readonly mode: "single" | "membership-table";
+	/** The pinned tenant of single mode. */
+	readonly pinnedTenantId: string | undefined;
+	readonly configuration: SourceConfiguration;
+	/**
+	 * The source relations as captured: each table as quoted SQL and its key columns as names, for a
+	 * caller that locks their rows in its own order.
+	 */
+	readonly relations: {
+		readonly user: { readonly table: string; readonly id: string };
+		readonly membership:
+			| { readonly table: string; readonly tenant: string; readonly subject: string }
+			| undefined;
+	};
+	candidates(
+		tenantId: string,
+		userId: string,
+		param: (value: string) => string,
+		locking: boolean,
+	): { readonly sql: string; readonly columns: readonly Column[] };
+	interpret(row: Row, tenantId: string, userId: string): MembershipEvidence | undefined;
+}
+
+/** The only parts of the resolved Better Auth tables the evidence reads, captured once. */
+interface UserMapping {
+	readonly schema: string | undefined;
+	readonly user: string;
+	readonly userId: string;
+}
+
+/**
+ * The dialect and the user mapping, each an own data property read exactly once and validated.
+ * Every later use (SQL, collision checks, canonical configuration, ledger defaults) reads this
+ * capture, never the caller's objects again, so a later change to them changes nothing.
+ */
+function captureContext(context: unknown): {
+	readonly dialect: Dialect;
+	readonly tables: UserMapping;
+} {
+	const read = (value: unknown, key: string, where: string): unknown => {
+		if (typeof value !== "object" || value === null) invalid(`${where} must be an object`);
+		const descriptor = Object.getOwnPropertyDescriptor(value, key);
+		if (descriptor === undefined || !("value" in descriptor))
+			invalid(`${where}.${key} must be an own data property`);
+		return descriptor.value;
+	};
+	const dialect = read(context, "dialect", "membership evidence context");
 	if (dialect !== "postgres" && dialect !== "sqlite")
 		invalid('membership evidence dialect must be "postgres" or "sqlite"');
-	if (dialect === "sqlite" && tables.schema !== undefined)
+	const resolved = read(context, "tables", "membership evidence context");
+	const schemaValue = read(resolved, "schema", "betterAuthTables");
+	const schema =
+		schemaValue === undefined ? undefined : columnName(schemaValue, "betterAuthTables.schema");
+	if (dialect === "sqlite" && schema !== undefined)
 		invalid("betterAuthTables.schema is PostgreSQL only");
+	const tables = Object.freeze({
+		schema,
+		user: columnName(read(resolved, "user", "betterAuthTables"), "betterAuthTables.user"),
+		userId: columnName(read(resolved, "userId", "betterAuthTables"), "betterAuthTables.userId"),
+	});
+	return { dialect, tables };
+}
+
+const frozenSource = (source: MembershipEvidenceSource): MembershipEvidenceSource =>
+	Object.freeze(source);
+
+const eligibilityData = (check: Check | undefined): EligibilityConfiguration | null =>
+	check === undefined ? null : Object.freeze({ column: check.column, equals: check.equals });
+
+/**
+ * Capture and validate the evidence source configuration once, against the resolved Better Auth
+ * tables. The source holds no executor.
+ */
+export function createMembershipEvidenceSource(
+	options: unknown,
+	context: { readonly tables: ResolvedBetterAuthTables; readonly dialect: Dialect },
+): MembershipEvidenceSource {
+	const { tables, dialect } = captureContext(context);
 	const root = capture(options, "tenancy", ["mode", "tenantId", "membership", "user"]);
-	const user = captureUser(root.user, tables, dialect);
-	/** The lookup placeholder: PostgreSQL's numbered parameter, or one SQLite `SQLITE_LOOKUP`. */
-	const p = (index: number) => (dialect === "postgres" ? `$${index}` : SQLITE_LOOKUP);
-	/** The bound lookup values: as given on PostgreSQL, prefixed on SQLite. */
-	const bind = (values: readonly string[]) =>
-		dialect === "postgres" ? values : values.map(sqliteLookup);
-	const table = (schema: string | undefined, name: string) =>
-		schema === undefined ? quote(name) : `${quote(schema)}.${quote(name)}`;
-	const u = (column: string) => `u.${quote(column)}`;
+	const user = captureUser(root.user, tables.userId, dialect);
 	/**
-	 * The statement-level columns: the SQLite text encoding, or the PostgreSQL server and client
-	 * encodings and, for a write, the isolation.
+	 * A source relation. PostgreSQL: in its captured schema, or unqualified. SQLite: always in the
+	 * database's own `main` schema (the captured schema stays `null`), never a temporary or attached
+	 * relation of the same name, which an unqualified name would find first (temp) or instead (an
+	 * attached one, when `main` has none).
 	 */
-	const statementColumns = (locking: boolean) =>
+	const table = (schema: string | undefined, name: string) =>
 		dialect === "sqlite"
-			? [SQLITE_ENCODING_PROBE]
-			: [
-					`pg_catalog.current_setting('server_encoding') AS ${POSTGRES_SERVER_ENCODING}`,
-					`pg_catalog.pg_client_encoding()::pg_catalog.text AS ${POSTGRES_CLIENT_ENCODING}`,
-					...(locking
-						? [`pg_catalog.current_setting('transaction_isolation') AS ${POSTGRES_ISOLATION}`]
-						: []),
-				];
+			? `main.${quote(name)}`
+			: schema === undefined
+				? quote(name)
+				: `${quote(schema)}.${quote(name)}`;
+	const u = (column: string) => `u.${quote(column)}`;
+	/** SQLite takes no row locks: a write relies on the caller's write transaction. */
+	const locks = (locking: boolean) => locking && dialect === "postgres";
 	const userColumns = [
 		...projection(dialect, "identifier", u(tables.userId), "u_id"),
 		...(user.incarnation === undefined
@@ -569,6 +730,17 @@ export function createMembershipEvidenceReader(
 			? []
 			: checkProjection(dialect, user.eligibility, u(user.eligibility.column), "u_eligible")),
 	];
+	const userRelation = Object.freeze({
+		table: table(tables.schema, tables.user),
+		id: tables.userId,
+	});
+	const userData = Object.freeze({
+		schema: tables.schema ?? null,
+		table: tables.user,
+		id: tables.userId,
+		incarnation: user.incarnation ?? null,
+		eligibility: eligibilityData(user.eligibility),
+	});
 
 	/** The user row's part of the evidence, or `undefined` when it cannot admit. */
 	const readUser = (
@@ -585,32 +757,37 @@ export function createMembershipEvidenceReader(
 	if (root.mode === "single") {
 		if (root.membership !== undefined) invalid("tenancy.membership is not used in single mode");
 		const pinned = identifierText(root.tenantId, "tenancy.tenantId");
-		const statement = (
-			locking: boolean,
-		) => `SELECT ${[...userColumns, ...statementColumns(locking)].join(", ")}
+		return frozenSource({
+			dialect,
+			mode: "single",
+			pinnedTenantId: pinned,
+			relations: Object.freeze({ user: userRelation, membership: undefined }),
+			configuration: Object.freeze({
+				dialect,
+				mode: "single" as const,
+				tenantId: pinned,
+				user: userData,
+				membership: null,
+			}),
+			candidates(_tenantId, userId, param, locking) {
+				const locked = locks(locking);
+				const columns = [...userColumns, ...statementColumns(dialect, locked)];
+				return {
+					columns,
+					sql: `SELECT ${render(columns)}
 FROM ${table(tables.schema, tables.user)} AS u
-WHERE ${u(tables.userId)} = ${p(1)}
-LIMIT 2${locking ? " FOR SHARE OF u" : ""}`;
-		const base = statement(false);
-		const locked = dialect === "postgres" ? statement(true) : base;
-		return Object.freeze({
-			mode: "single" as const,
-			async readEvidence(value: MembershipEvidenceInput): Promise<MembershipEvidence | undefined> {
-				const input = captureInput(value);
-				// The pinned tenant is checked before any read: a foreign tenant has no members.
-				if (input.tenantId !== pinned) return undefined;
-				const row = await soleRow(
-					input,
-					dialect,
-					input.purpose === "write" ? locked : base,
-					bind([input.userId]),
-				);
-				const found = row === undefined ? undefined : readUser(row, input.userId);
+WHERE ${u(tables.userId)} = ${param(userId)}
+LIMIT 2${locked ? " FOR SHARE OF u" : ""}`,
+				};
+			},
+			interpret(row, tenantId, userId) {
+				if (tenantId !== pinned) return undefined;
+				const found = readUser(row, userId);
 				if (found === undefined) return undefined;
 				return Object.freeze({
 					mode: "single" as const,
 					tenantId: pinned,
-					userId: input.userId,
+					userId,
 					...found,
 				});
 			},
@@ -655,46 +832,89 @@ LIMIT 2${locking ? " FOR SHARE OF u" : ""}`;
 			? []
 			: checkProjection(dialect, eligibility, m(eligibility.column), "m_eligible")),
 	];
-	// Every membership row of (tenant, user) times every user row of that ID: exactly one result
-	// row only when each side has exactly one candidate. No eligibility condition filters here.
-	const statement = (locking: boolean) => `SELECT ${[
-		...membershipColumns,
-		...userColumns,
-		...statementColumns(locking),
-	].join(", ")}
+	return frozenSource({
+		dialect,
+		mode: "membership-table",
+		pinnedTenantId: undefined,
+		relations: Object.freeze({
+			user: userRelation,
+			membership: Object.freeze({ table: table(schema, membershipTable), tenant, subject }),
+		}),
+		configuration: Object.freeze({
+			dialect,
+			mode: "membership-table" as const,
+			tenantId: null,
+			user: userData,
+			membership: Object.freeze({
+				schema: schema ?? null,
+				table: membershipTable,
+				tenant,
+				subject,
+				tenure,
+				eligibility: eligibilityData(eligibility),
+			}),
+		}),
+		// Every membership row of (tenant, user) times every user row of that ID: exactly one result
+		// row only when each side has exactly one candidate. No eligibility condition filters here.
+		candidates(tenantId, userId, param, locking) {
+			const locked = locks(locking);
+			const columns = [...membershipColumns, ...userColumns, ...statementColumns(dialect, locked)];
+			return {
+				columns,
+				sql: `SELECT ${render(columns)}
 FROM ${table(schema, membershipTable)} AS m CROSS JOIN ${table(tables.schema, tables.user)} AS u
-WHERE ${m(tenant)} = ${p(1)} AND ${m(subject)} = ${p(2)} AND ${u(tables.userId)} = ${p(3)}
-LIMIT 2${locking ? " FOR SHARE OF m, u" : ""}`;
-	const base = statement(false);
-	const locked = dialect === "postgres" ? statement(true) : base;
-	return Object.freeze({
-		mode: "membership-table" as const,
-		async readEvidence(value: MembershipEvidenceInput): Promise<MembershipEvidence | undefined> {
-			const input = captureInput(value);
-			const row = await soleRow(
-				input,
-				dialect,
-				input.purpose === "write" ? locked : base,
-				bind([input.tenantId, input.userId, input.userId]),
-			);
-			if (row === undefined) return undefined;
+WHERE ${m(tenant)} = ${param(tenantId)} AND ${m(subject)} = ${param(userId)} AND ${u(tables.userId)} = ${param(userId)}
+LIMIT 2${locked ? " FOR SHARE OF m, u" : ""}`,
+			};
+		},
+		interpret(row, tenantId, userId) {
 			if (
-				readText(row, dialect, "identifier", "m_tenant") !== input.tenantId ||
-				readText(row, dialect, "identifier", "m_subject") !== input.userId
+				readText(row, dialect, "identifier", "m_tenant") !== tenantId ||
+				readText(row, dialect, "identifier", "m_subject") !== userId
 			)
 				return undefined;
 			if (!satisfies(eligibility, row, dialect, "m_eligible")) return undefined;
 			const membershipIncarnation = incarnationText(row, dialect, "m_tenure");
 			if (membershipIncarnation === undefined) return undefined;
-			const found = readUser(row, input.userId);
+			const found = readUser(row, userId);
 			if (found === undefined) return undefined;
 			return Object.freeze({
 				mode: "membership-table" as const,
-				tenantId: input.tenantId,
-				userId: input.userId,
+				tenantId,
+				userId,
 				membershipIncarnation,
 				...found,
 			});
+		},
+	});
+}
+
+/**
+ * Build the membership evidence reader. `options` is captured once and validated against the
+ * resolved Better Auth tables; the reader holds no executor and reads only the one supplied per
+ * call.
+ */
+export function createMembershipEvidenceReader(
+	options: unknown,
+	context: { readonly tables: ResolvedBetterAuthTables; readonly dialect: Dialect },
+): MembershipEvidenceReader {
+	const source = createMembershipEvidenceSource(options, context);
+	const { dialect } = source;
+	return Object.freeze({
+		mode: source.mode,
+		async readEvidence(value: MembershipEvidenceInput): Promise<MembershipEvidence | undefined> {
+			const input = captureInput(value);
+			// The pinned tenant is checked before any read: a foreign tenant has no members.
+			if (source.mode === "single" && input.tenantId !== source.pinnedTenantId) return undefined;
+			const { param, values } = binder(dialect);
+			const { sql } = source.candidates(
+				input.tenantId,
+				input.userId,
+				param,
+				input.purpose === "write",
+			);
+			const row = await soleRow(input, dialect, sql, values);
+			return row === undefined ? undefined : source.interpret(row, input.tenantId, input.userId);
 		},
 	});
 }
