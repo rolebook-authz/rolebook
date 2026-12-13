@@ -90,6 +90,8 @@ every rule it checked.
 | Package | What it does |
 | --- | --- |
 | [`@rolebook/core`](/docs/api) | The core engine (`definePolicy`, `check`, `enforce`, `explain`), the `allowedScopes` list pre-filter, [list relevance analysis](/docs/api/query-analysis), `permittedFieldsOf` / `projectAllowedFields` [read projection](/docs/conditions-and-fields#projecting-allowed-fields), optional `@rolebook/core/authoring` [fact-schema checks](/docs/fact-schemas) with resource- and action-scoped facts, and [Hono](/docs/hono), [Express 5](/docs/express), and [Fastify 5](/docs/fastify) middleware. |
+| [`@rolebook/query-postgres`](/docs/authorized-lists) | List authorized rows in application-owned PostgreSQL tables, select fields, search and aggregate with tenant-scoped permissions. |
+| [`@rolebook/query-testkit`](/docs/query-testkit) | Compare a list endpoint with independent point decisions over a fixed fixture. |
 | [`@rolebook/guardrails`](/docs/guardrails) | Organization-wide guardrails that block, require time-bound approval for, or notify on allowed actions, with monitor mode and simulation. SQL approval stores ship in the PostgreSQL and SQLite adapters. |
 
 ### Resource sharing & identity

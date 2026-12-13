@@ -8,9 +8,12 @@ read". It compares that list with what your point endpoint decides for every row
 has no test runner dependency, so you call it from Bun, Vitest, Jest or a plain Node script. It opens no
 database and needs no database URL. Its only peer is `@rolebook/core`.
 
-<InstallNote>
-  `@rolebook/query-testkit` is not on npm yet. The npm package named `rolebook` is an unrelated project, so do not install it.
-</InstallNote>
+Install the testkit as a development dependency alongside Core 1.x.
+
+```sh
+npm install @rolebook/core@1
+npm install --save-dev @rolebook/query-testkit@1
+```
 
 ## Two adapters
 

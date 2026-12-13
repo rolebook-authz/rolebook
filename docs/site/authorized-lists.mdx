@@ -8,11 +8,12 @@ Register one source per resource mapping and permission on the server. Each call
 connection, validates the source, loads current authority and uses Core to decide access. It returns
 only keys for a list. A separate point call returns a decision to trusted server code.
 
-<InstallNote>
-  This guide describes the [source build](/docs/installation#build-from-source).
-  The query package is unpublished and needs the new Core 1.1.0 entry point.
-  The published Core 1.0.0 package cannot run these examples.
-</InstallNote>
+```sh
+npm install @rolebook/core@^1.1.0 @rolebook/query-postgres@1 pg@^8.23.1
+```
+
+Use Core 1.1.0 or a compatible 1.x version. The query package imports the
+`@rolebook/core/query-analysis` entry point introduced in that release.
 
 To inspect which scopes and conditions can affect a whole-resource list, use
 [Core query analysis](/docs/api/query-analysis). Its output includes possible denies.
