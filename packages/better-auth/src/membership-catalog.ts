@@ -34,8 +34,16 @@ import { canonicalValueJson } from "@rolebook/core";
  * resource tables and one tenant SQL type. Names, grammars and limits follow the installed
  * `@rolebook/sharing-postgres` and `@rolebook/sharing-sqlite` (`schema.ts`, `hierarchy-profile.ts`,
  * `hierarchy-store.ts`); `tests/membership-catalog.test.ts` checks them against both generators.
+ *
+ * The binding capture (`membership-binding-config.ts`) is this module's only runtime importer.
+ * Both the verifier and the schema inspector use that capture, which plans the caller's `catalog`
+ * once per construction. The verifier compares `expectedCatalog` and each family's
+ * `expectedStorage` as exact text. The inspector validates the configuration at construction
+ * and checks only the source and ledger tables in the database.
+ *
+ * This module defines the family limit and accepts ledger relations through a structural type
+ * so it can remain independent of the binding capture.
  */
-import { type LedgerRelation, MAX_BINDING_FAMILIES } from "./membership-binding-config.js";
 import {
 	capture,
 	columnName,
@@ -75,6 +83,9 @@ export const MAX_SHARING_TABLE_PREFIX = 30;
 export const MAX_POSTGRES_CONTROL_PREFIX = 23;
 /** SQLite: `_hierarchy_admission_issuer_immutable` (37 bytes) must fit. */
 export const MAX_SQLITE_CONTROL_PREFIX = 26;
+
+/** The most families a catalog names (re-exported unchanged by the binding capture). */
+export const MAX_BINDING_FAMILIES = 64;
 
 const DESCRIPTOR_BINDING_TABLE = "rolebook_sharing_descriptor_binding";
 const ACCESS_DELIVERY_ORIGIN_TABLE = "rolebook_access_delivery_origin";
@@ -315,15 +326,24 @@ export interface MembershipCatalogOptions {
 	readonly sharingSchema?: string;
 }
 
+/**
+ * One already captured ledger relation, structurally: only its `name` is read. Its quoted SQL, when
+ * present (the binding capture's `LedgerRelation`), never defines identity.
+ */
+export interface CatalogLedgerRelation {
+	readonly name: string;
+	readonly sql?: string;
+}
+
 /** The already captured source and resolved ledger names (`CapturedBinding` parts). */
 export interface MembershipCatalogContext {
 	readonly source: SourceConfiguration;
 	readonly ledger: {
 		/** PostgreSQL: the explicit ledger schema. SQLite: `undefined`. */
 		readonly schema: string | undefined;
-		readonly deployment: LedgerRelation;
-		readonly families: LedgerRelation;
-		readonly bindings: LedgerRelation;
+		readonly deployment: CatalogLedgerRelation;
+		readonly families: CatalogLedgerRelation;
+		readonly bindings: CatalogLedgerRelation;
 	};
 }
 

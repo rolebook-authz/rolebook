@@ -31,7 +31,24 @@ const STATEMENT_TIMEOUT_MS = 5_000;
 const id = () => crypto.randomUUID().replaceAll("-", "").slice(0, 12);
 
 const LEDGER = { deployment: "rb_deployment", families: "rb_family", bindings: "rb_binding" };
-const FAMILIES = [{ family: "project", tablePrefix: "rb_project", resourceTable: "project" }];
+/**
+ * The planner's catalog option: one family whose resource (`app`) and Sharing (`rolebook`)
+ * schemas are distinct from each run's schema, planned once at construction.
+ */
+const CATALOG = {
+	resourceTypes: ["project"],
+	descriptors: {
+		project: {
+			resourceType: "project",
+			table: ["app", "projects"],
+			tenantColumn: "tenant_id",
+			idColumn: "id",
+			resourceVersionColumn: "version",
+			sharingTablePrefix: "rb_project",
+		},
+	},
+	sharingSchema: "rolebook",
+};
 const MEMBERSHIP = {
 	mode: "membership-table",
 	membership: {
@@ -116,7 +133,7 @@ function inspector(
 	ledger: Record<string, string> = {},
 ) {
 	return createMembershipSchemaInspector(
-		{ tenancy, deploymentId: "dep", ledger: { ...LEDGER, ...ledger }, families: FAMILIES },
+		{ tenancy, deploymentId: "dep", ledger: { ...LEDGER, ...ledger }, catalog: CATALOG },
 		{ tables: resolveTables({ schema }), dialect: "postgres" },
 	);
 }
@@ -804,7 +821,7 @@ describePg("configuration, encodings and ownership", () => {
 			tenancy,
 			deploymentId: "dep",
 			ledger: { ...LEDGER, ...ledger },
-			families: FAMILIES,
+			catalog: CATALOG,
 		});
 		expect(() => createMembershipSchemaInspector(options(MEMBERSHIP), unresolved)).toThrow(
 			RolebookConfigurationError,
@@ -818,14 +835,20 @@ describePg("configuration, encodings and ownership", () => {
 				),
 				unresolved,
 			),
-		).toThrow(/resolved PostgreSQL schema for the user relation/);
+		).toThrow(
+			// Now refused by the catalog planner in the shared capture, before the inspection's check.
+			/catalog context\.source\.user\.schema is required on PostgreSQL \(an explicit resolved schema\)/,
+		);
 		const resolved = { tables: resolveTables({ schema: "app" }), dialect: "postgres" as const };
 		expect(() =>
 			createMembershipSchemaInspector(
 				options(MEMBERSHIP, { families: "workspace_member" }),
 				resolved,
 			),
-		).toThrow(/families and membership relations must be distinct/);
+		).toThrow(
+			// Now refused by the catalog planner in the shared capture, before the inspection's check.
+			/ledger_families table "app"\."workspace_member" collides with the source_membership table/,
+		);
 		// The same name in another schema is another table.
 		expect(() =>
 			createMembershipSchemaInspector(
@@ -833,6 +856,35 @@ describePg("configuration, encodings and ownership", () => {
 				resolved,
 			),
 		).not.toThrow();
+		// The catalog option: the earlier families option, a missing Sharing schema, a system
+		// schema and a resource overlapping a source are refused at construction.
+		const legacy = [{ family: "project", tablePrefix: "rb_project", resourceTable: "project" }];
+		const { catalog: _, ...rest } = options(MEMBERSHIP);
+		expect(() => createMembershipSchemaInspector({ ...rest, families: legacy }, resolved)).toThrow(
+			"binding.families is not a known option",
+		);
+		const { sharingSchema: __, ...noSharing } = CATALOG;
+		expect(() =>
+			createMembershipSchemaInspector({ ...rest, catalog: noSharing }, resolved),
+		).toThrow(/catalog\.sharingSchema is required on PostgreSQL/);
+		expect(() =>
+			createMembershipSchemaInspector(options(MEMBERSHIP, { schema: "pg_temp" }), resolved),
+		).toThrow(/catalog context\.ledger\.schema must not be a system or temporary schema/);
+		const project = CATALOG.descriptors.project;
+		expect(() =>
+			createMembershipSchemaInspector(
+				{
+					...rest,
+					catalog: {
+						...CATALOG,
+						descriptors: { project: { ...project, table: ["app", "workspace_member"] } },
+					},
+				},
+				resolved,
+			),
+		).toThrow(
+			/resource table of project "app"\."workspace_member" collides with the source_membership table/,
+		);
 	});
 
 	test("UTF8 server and client encodings are required", async () => {

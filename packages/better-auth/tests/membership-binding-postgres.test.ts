@@ -8,8 +8,12 @@
  * `FOR SHARE` on every participating row, lock order observed through a real wait
  * (`pg_blocking_pids`, `NOWAIT` probes), serialization failures (40001) reaching the caller even
  * when the operation catches them, rollback, expired, overlapping and unawaited leases, the user
- * mapping captured once, UTF8 checks and database errors. Each run owns one fresh schema and drops
- * it. Runs only with `ROLEBOOK_POSTGRES_TEST_URL`.
+ * mapping captured once, UTF8 checks and database errors. The family catalog is the planner's
+ * `catalog` option over resource schemas (`app`, `docs`) and a Sharing schema (`rolebook`) distinct
+ * from the run's schema; its version 1 envelope and storage texts are written out literally,
+ * independently of the planner, and the earlier `families` option and stored texts are refused.
+ * Each run owns one fresh schema and drops it. The verifying tests run only with
+ * `ROLEBOOK_POSTGRES_TEST_URL`; construction refusals need no database.
  */
 import {
 	afterAll,
@@ -30,6 +34,7 @@ import {
 	type MembershipBindingVerifier,
 	withPostgresBindingWrite,
 } from "../src/membership-binding.js";
+import { createMembershipSchemaInspector } from "../src/membership-inspection.js";
 import { resolveTables } from "../src/tables.js";
 import { POSTGRES_URL } from "./pg.js";
 
@@ -41,13 +46,63 @@ const CLEANUP_MS = 4_000;
 setDefaultTimeout(20_000);
 
 const LEDGER = { deployment: "rb_deployment", families: "rb_family", bindings: "rb_binding" };
-const FAMILIES = [
+
+let callbackCalls = 0;
+/** A kit descriptor's nonphysical callback: present, never called by the capture. */
+const resourceFromRow = () => {
+	callbackCalls++;
+	throw new Error("resourceFromRow must never be invoked");
+};
+/**
+ * Two families in distinct resource schemas, one Sharing schema and one control profile (in
+ * `app`): `project` with every default, `document` named as `"schema.table"` with a uuid resource
+ * key and an explicit control schema.
+ */
+const PROJECT_DESCRIPTOR = {
+	resourceType: "project",
+	table: ["app", "project"],
+	tenantColumn: "tenant_id",
+	idColumn: "id",
+	resourceVersionColumn: "version",
+	sharingTablePrefix: "rb_project",
+	resourceFromRow,
+};
+const DOCUMENT_DESCRIPTOR = {
+	resourceType: "document",
+	table: "docs.document",
+	tenantColumn: "tenant_id",
+	idColumn: "id",
+	resourceSqlType: "uuid",
+	resourceVersionColumn: "version",
+	sharingTablePrefix: "rb_document",
+	hierarchyControl: { schema: "app" },
+	resourceFromRow,
+};
+const FAMILY_CATALOG = {
+	resourceTypes: ["project", "document"],
+	descriptors: { project: PROJECT_DESCRIPTOR, document: DOCUMENT_DESCRIPTOR },
+	sharingSchema: "rolebook",
+};
+const PROJECT =
+	'{"descriptorBinding":"project|app.project|tenant_id|id|text|text|version|rolebook_sharing_revision","hierarchyControl":{"prefix":"rolebook_control","profileId":"[\\"app\\",\\"rolebook_control\\"]","schema":"app"},"idColumn":"id","resourceSchema":"app","resourceSqlType":"text","resourceTable":"project","resourceVersionColumn":"version","sharingRevisionColumn":"rolebook_sharing_revision","sharingSchema":"rolebook","sharingTablePrefix":"rb_project","tenantColumn":"tenant_id","tenantSqlType":"text"}';
+const DOCUMENT =
+	'{"descriptorBinding":"document|docs.document|tenant_id|id|text|uuid|version|rolebook_sharing_revision","hierarchyControl":{"prefix":"rolebook_control","profileId":"[\\"app\\",\\"rolebook_control\\"]","schema":"app"},"idColumn":"id","resourceSchema":"docs","resourceSqlType":"uuid","resourceTable":"document","resourceVersionColumn":"version","sharingRevisionColumn":"rolebook_sharing_revision","sharingSchema":"rolebook","sharingTablePrefix":"rb_document","tenantColumn":"tenant_id","tenantSqlType":"text"}';
+const EXTENSIONS =
+	'{"accessChangeDelivery":null,"approvals":null,"delegation":null,"governance":null,"policyStore":null,"protectedWrites":null,"teams":null}';
+const CATALOG = `{"dialect":"postgres","extensions":${EXTENSIONS},"families":{"document":${DOCUMENT},"project":${PROJECT}},"sharingSchema":"rolebook","version":1}`;
+/** The earlier, unversioned 1B.1 texts: never accepted. */
+const LEGACY_PROJECT = '{"resourceTable":"project","schema":null,"tablePrefix":"rb_project"}';
+const LEGACY_DOCUMENT = '{"resourceTable":"document","schema":null,"tablePrefix":"rb_document"}';
+const LEGACY_CATALOG = `{"document":${LEGACY_DOCUMENT},"project":${LEGACY_PROJECT}}`;
+const LEGACY_FAMILIES = [
 	{ family: "project", tablePrefix: "rb_project", resourceTable: "project" },
 	{ family: "document", tablePrefix: "rb_document", resourceTable: "document" },
 ];
-const PROJECT = '{"resourceTable":"project","schema":null,"tablePrefix":"rb_project"}';
-const DOCUMENT = '{"resourceTable":"document","schema":null,"tablePrefix":"rb_document"}';
-const CATALOG = `{"document":${DOCUMENT},"project":${PROJECT}}`;
+/** A valid SQLite configuration, for verifiers of the other dialect. */
+const SQLITE_CATALOG = {
+	resourceTypes: ["project"],
+	descriptors: { project: { ...PROJECT_DESCRIPTOR, table: "project" } },
+};
 const MEMBERSHIP = {
 	mode: "membership-table",
 	membership: {
@@ -73,9 +128,13 @@ const POOL_OPTIONS = {
 
 const sql = (text: string, values: unknown[] = []) => pool.query(text, values);
 
-function verifier(tenancy: unknown = MEMBERSHIP, ledger: Record<string, string> = {}) {
+function verifier(
+	tenancy: unknown = MEMBERSHIP,
+	ledger: Record<string, string> = {},
+	catalog: unknown = FAMILY_CATALOG,
+) {
 	return createMembershipBindingVerifier(
-		{ tenancy, deploymentId: "dep", ledger: { ...LEDGER, ...ledger }, families: FAMILIES },
+		{ tenancy, deploymentId: "dep", ledger: { ...LEDGER, ...ledger }, catalog },
 		postgres,
 	);
 }
@@ -320,6 +379,142 @@ async function paused(pid: number): Promise<void> {
 	throw new Error("the reader was not observed in the pause");
 }
 
+describe("PostgreSQL configuration (no database)", () => {
+	const base = {
+		tenancy: MEMBERSHIP,
+		deploymentId: "dep",
+		ledger: LEDGER,
+		catalog: FAMILY_CATALOG,
+	};
+	const descriptors = (extra: Record<string, unknown>) => ({
+		...base,
+		catalog: { ...FAMILY_CATALOG, descriptors: { ...FAMILY_CATALOG.descriptors, ...extra } },
+	});
+	function refused(options: unknown, message: RegExp, context: unknown = postgres) {
+		// Both constructors capture through the same code: the same refusal, before any database.
+		for (const create of [createMembershipBindingVerifier, createMembershipSchemaInspector]) {
+			let error: unknown;
+			try {
+				create(options, context as typeof postgres);
+			} catch (caught) {
+				error = caught;
+			}
+			expect((error as { code?: unknown }).code).toBe("INVALID_OPTIONS");
+			expect((error as Error).message).toMatch(message);
+		}
+	}
+
+	test("the earlier families option and a missing catalog are refused", () => {
+		const { catalog: _, ...rest } = base;
+		refused({ ...rest, families: LEGACY_FAMILIES }, /binding\.families is not a known option/);
+		refused({ ...base, families: LEGACY_FAMILIES }, /binding\.families is not a known option/);
+		refused(rest, /catalog must be a plain object/);
+		refused({ ...base, catalog: CATALOG }, /catalog must be a plain object/);
+	});
+
+	test("the PostgreSQL subset: one explicit Sharing schema, qualified resources, resolved schemas", () => {
+		const { sharingSchema: _, ...noSharing } = FAMILY_CATALOG;
+		refused({ ...base, catalog: noSharing }, /catalog\.sharingSchema is required on PostgreSQL/);
+		refused(
+			{ ...base, catalog: { ...FAMILY_CATALOG, sharingSchema: "pg_catalog" } },
+			/catalog\.sharingSchema must not be a system or temporary schema/,
+		);
+		refused(
+			descriptors({ project: { ...PROJECT_DESCRIPTOR, table: "project" } }),
+			/descriptors\.project\.table must be schema-qualified/,
+		);
+		refused(
+			descriptors({ project: { ...PROJECT_DESCRIPTOR, table: ["information_schema", "project"] } }),
+			/descriptors\.project\.table schema must not be a system or temporary schema/,
+		);
+		refused(
+			descriptors({ project: { ...PROJECT_DESCRIPTOR, tenantSqlType: "uuid" } }),
+			/tenantSqlType differs/,
+		);
+		refused(
+			descriptors({ project: { ...PROJECT_DESCRIPTOR, hierarchyControl: { schema: "docs" } } }),
+			/another hierarchy control profile/,
+		);
+		// Unresolved Better Auth schema: no ledger default and no explicit source schema.
+		refused(base, /catalog context\.source\.user\.schema is required on PostgreSQL/, {
+			tables: resolveTables(undefined),
+			dialect: "postgres",
+		});
+		refused(
+			{ ...base, ledger: { ...LEDGER, schema: "pg_toast" } },
+			/catalog context\.ledger\.schema must not be a system or temporary schema/,
+		);
+		// Single mode with a uuid tenant type pins a canonical lowercase UUID tenant.
+		const uuid = {
+			...FAMILY_CATALOG,
+			descriptors: {
+				project: { ...PROJECT_DESCRIPTOR, tenantSqlType: "uuid" },
+				document: { ...DOCUMENT_DESCRIPTOR, tenantSqlType: "uuid" },
+			},
+		};
+		refused(
+			{ ...base, tenancy: SINGLE, catalog: uuid },
+			/pinned single-mode tenantId must be a canonical lowercase UUID/,
+		);
+		const tenantId = "0f8fad5b-d9cb-469f-a165-70867728950e";
+		expect(
+			createMembershipBindingVerifier(
+				{ ...base, tenancy: { ...SINGLE, tenantId }, catalog: uuid },
+				postgres,
+			).mode,
+		).toBe("single");
+	});
+
+	test("a table overlapping a source, ledger or Sharing table is refused", () => {
+		refused(
+			descriptors({
+				project: {
+					...PROJECT_DESCRIPTOR,
+					table: [S, "workspace_member"],
+					hierarchyControl: { schema: "app" },
+				},
+			}),
+			/collides with the source_membership table/,
+		);
+		refused(
+			{ ...base, ledger: { ...LEDGER, families: "workspace_member" } },
+			/ledger_families table "[^"]+"\."workspace_member" collides with the source_membership table/,
+		);
+		refused(
+			descriptors({
+				project: {
+					...PROJECT_DESCRIPTOR,
+					table: [S, "rb_binding"],
+					hierarchyControl: { schema: "app" },
+				},
+			}),
+			/collides with the ledger_bindings table/,
+		);
+		refused(
+			descriptors({
+				project: {
+					...PROJECT_DESCRIPTOR,
+					table: ["rolebook", "rb_document_rolebook_owner"],
+					hierarchyControl: { schema: "app" },
+				},
+			}),
+			/collides with the sharing_owner table of document/,
+		);
+	});
+
+	test("no callback runs and later changes change nothing", () => {
+		const project = { ...PROJECT_DESCRIPTOR };
+		const options = {
+			...base,
+			catalog: { ...FAMILY_CATALOG, descriptors: { ...FAMILY_CATALOG.descriptors, project } },
+		};
+		createMembershipBindingVerifier(options, postgres);
+		createMembershipSchemaInspector(options, postgres);
+		project.table = ["app", "other"];
+		expect(callbackCalls).toBe(0);
+	});
+});
+
 describe.skipIf(POSTGRES_URL === undefined)("binding verifier on PostgreSQL", () => {
 	beforeAll(async () => {
 		pool = new pg.Pool({ ...POOL_OPTIONS, max: 6 });
@@ -473,6 +668,137 @@ BEGIN PERFORM pg_catalog.pg_sleep(0.6); RETURN true; END $$;`);
 		});
 	});
 
+	describe("deployment and catalog", () => {
+		const readAndWrite = async (v: MembershipBindingVerifier, tenantId = "w1") => [
+			await reason(v, poolExecutor(), tenantId),
+			await outcome(withPostgresBindingWrite(pool, (lease) => write(v, lease, tenantId))),
+		];
+
+		test("both modes verify the version 1 catalog, read and leased", async () => {
+			await membershipWorld();
+			expect(await readAndWrite(verifier())).toEqual(["verified", "verified"]);
+			await sql('TRUNCATE "user", workspace_member, rb_deployment, rb_family, rb_binding');
+			await singleWorld();
+			expect(await readAndWrite(verifier(SINGLE), "acme")).toEqual(["verified", "verified"]);
+			// Zero subjects still check the deployment and catalog.
+			expect(await reason(verifier(SINGLE), poolExecutor(), "acme", "read", [])).toBe("verified");
+			await sql("UPDATE rb_family SET storage = $1 WHERE family = 'project'", [LEGACY_PROJECT]);
+			expect(await reason(verifier(SINGLE), poolExecutor(), "acme", "read", [])).toBe(
+				"catalog_mismatch",
+			);
+		});
+
+		test("equivalent spellings, order and later changes do not change the meaning", async () => {
+			await membershipWorld();
+			const project = { ...PROJECT_DESCRIPTOR };
+			const resourceTypes = ["document", "project"];
+			const options = {
+				sharingSchema: "rolebook",
+				descriptors: {
+					document: {
+						...DOCUMENT_DESCRIPTOR,
+						table: ["docs", "document"],
+						tenantSqlType: "text",
+						sharingRevisionColumn: "rolebook_sharing_revision",
+						hierarchyControl: { schema: "app", prefix: "rolebook_control" },
+					},
+					project,
+				},
+				resourceTypes,
+			};
+			const v = verifier(MEMBERSHIP, {}, options);
+			project.table = ["app", "other"];
+			resourceTypes.pop();
+			options.sharingSchema = "other";
+			expect(await readAndWrite(v)).toEqual(["verified", "verified"]);
+			expect(callbackCalls).toBe(0);
+		});
+
+		test("the recorded catalog must be exactly the version 1 envelope", async () => {
+			const v = verifier();
+			const variants = [
+				LEGACY_CATALOG,
+				`{"document":${DOCUMENT},"project":${PROJECT}}`,
+				CATALOG.replace('"version":1', '"version":2'),
+				CATALOG.replace('"dialect":"postgres"', '"dialect":"sqlite"'),
+				CATALOG.replace(
+					'"sharingSchema":"rolebook","version"',
+					'"sharingSchema":"public","version"',
+				),
+				CATALOG.replace('"governance":null', '"governance":{}'),
+				` ${CATALOG}`,
+				CATALOG.replace('"resourceSqlType":"uuid"', '"resourceSqlType":"text"'),
+				CATALOG.replace(`"document":${DOCUMENT},`, `"document":${LEGACY_DOCUMENT},`),
+			];
+			for (const text of variants) {
+				await sql('TRUNCATE "user", workspace_member, rb_deployment, rb_family, rb_binding');
+				await membershipWorld();
+				await sql("UPDATE rb_deployment SET catalog = $1", [text]);
+				expect({ text, reasons: await readAndWrite(v) }).toEqual({
+					text,
+					reasons: ["deployment_mismatch", "deployment_mismatch"],
+				});
+			}
+			// A changed physical mapping, or a partial configuration, against the recorded catalog.
+			await sql('TRUNCATE "user", workspace_member, rb_deployment, rb_family, rb_binding');
+			await membershipWorld();
+			const moved = verifier(
+				MEMBERSHIP,
+				{},
+				{
+					...FAMILY_CATALOG,
+					descriptors: {
+						...FAMILY_CATALOG.descriptors,
+						document: { ...DOCUMENT_DESCRIPTOR, table: "app.document" },
+					},
+				},
+			);
+			expect(await reason(moved, poolExecutor(), "w1")).toBe("deployment_mismatch");
+			const partial = verifier(
+				MEMBERSHIP,
+				{},
+				{
+					...FAMILY_CATALOG,
+					resourceTypes: ["project"],
+					descriptors: { project: PROJECT_DESCRIPTOR },
+				},
+			);
+			await sql("DELETE FROM rb_family WHERE family = 'document'");
+			expect(await reason(partial, poolExecutor(), "w1")).toBe("deployment_mismatch");
+			// An empty deployment relation is missing, before any catalog comparison.
+			await sql("DELETE FROM rb_deployment");
+			expect(await readAndWrite(v)).toEqual(["deployment_missing", "deployment_missing"]);
+		});
+
+		test("under the exact envelope, each family's storage must be exactly its canonical text", async () => {
+			const v = verifier();
+			const variants = [
+				LEGACY_DOCUMENT,
+				`${DOCUMENT} `,
+				DOCUMENT.replace('"resourceSchema":"docs"', '"resourceSchema":"app"'),
+				DOCUMENT.replace('"resourceSqlType":"uuid"', '"resourceSqlType":"text"'),
+				DOCUMENT.replace('"tenantSqlType":"text"', '"tenantSqlType":"uuid"'),
+				DOCUMENT.replace('"sharingSchema":"rolebook"', '"sharingSchema":null'),
+				DOCUMENT.replace('"schema":"app"}', '"schema":"docs"}'),
+				DOCUMENT.replace("document|docs.document|", "document|app.document|"),
+				PROJECT,
+			];
+			for (const text of variants) {
+				await sql('TRUNCATE "user", workspace_member, rb_deployment, rb_family, rb_binding');
+				await membershipWorld();
+				await sql("UPDATE rb_family SET storage = $1 WHERE family = 'document'", [text]);
+				expect({ text, reasons: await readAndWrite(v) }).toEqual({
+					text,
+					reasons: ["catalog_mismatch", "catalog_mismatch"],
+				});
+			}
+			await sql('TRUNCATE "user", workspace_member, rb_deployment, rb_family, rb_binding');
+			await membershipWorld();
+			await sql("UPDATE rb_family SET status = 'pending' WHERE family = 'document'");
+			expect(await readAndWrite(v)).toEqual(["catalog_pending", "catalog_pending"]);
+		});
+	});
+
 	describe("writes", () => {
 		test("only a runner's lease: executors, pools and caller-managed transactions are refused", async () => {
 			await membershipWorld();
@@ -498,7 +824,7 @@ BEGIN PERFORM pg_catalog.pg_sleep(0.6); RETURN true; END $$;`);
 			await expect(asWrite({ executor: poolExecutor() })).rejects.toBeInstanceOf(TypeError);
 			// A lease is refused by a verifier of the other dialect, and exposes nothing.
 			const sqlite = createMembershipBindingVerifier(
-				{ tenancy: MEMBERSHIP, deploymentId: "dep", ledger: LEDGER, families: FAMILIES },
+				{ tenancy: MEMBERSHIP, deploymentId: "dep", ledger: LEDGER, catalog: SQLITE_CATALOG },
 				{ tables: resolveTables(undefined), dialect: "sqlite" },
 			);
 			await withPostgresBindingWrite(pool, async (lease) => {
@@ -1456,7 +1782,7 @@ FROM unnest($1::text[]) WITH ORDINALITY AS t(id, n)`,
 			await membershipWorld();
 			const tables = { ...resolveTables({ schema: S }) };
 			const v = createMembershipBindingVerifier(
-				{ tenancy: MEMBERSHIP, deploymentId: "dep", ledger: LEDGER, families: FAMILIES },
+				{ tenancy: MEMBERSHIP, deploymentId: "dep", ledger: LEDGER, catalog: FAMILY_CATALOG },
 				{ tables, dialect: "postgres" },
 			);
 			(tables as { schema: string }).schema = "public";

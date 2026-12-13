@@ -1,3 +1,4 @@
+import { types } from "node:util";
 import { canonicalValueJson } from "@rolebook/core";
 /**
  * Internal (no package export): the binding configuration of increment 1B.1, captured and
@@ -6,7 +7,19 @@ import { canonicalValueJson } from "@rolebook/core";
  * the same code, defaults and quoting, without adding a runtime export to `membership-binding.ts`.
  * The 1B.2b ledger migration (`membership-ledger-migration-plan.ts`) names its three relations
  * through the same ledger capture (`ledgerRelations`).
+ *
+ * The family catalog (1B.2c) is the `catalog` option, planned once per capture by the physical
+ * catalog planner (`membership-catalog.ts`) from the caller's option as given, the captured
+ * source configuration and the resolved ledger. The frozen plan is the binding's one catalog
+ * representation: its versioned `expectedCatalog` envelope and each family's `expectedStorage`
+ * are the exact texts the verifier compares. The earlier top-level `families` option and its
+ * three-field storage are refused, never translated.
  */
+import {
+	MAX_BINDING_FAMILIES,
+	type MembershipPhysicalCatalogPlan,
+	planMembershipPhysicalCatalog,
+} from "./membership-catalog.js";
 import {
 	capture,
 	columnName,
@@ -19,8 +32,16 @@ import {
 } from "./membership-evidence.js";
 import { quote, type ResolvedBetterAuthTables } from "./tables.js";
 
-/** The most families a catalog names. */
-export const MAX_BINDING_FAMILIES = 64;
+/** The most families a catalog names: the planner's own limit, re-exported unchanged. */
+export { MAX_BINDING_FAMILIES };
+
+/**
+ * Refuse any Proxy, callable or revoked ones included, before reflecting on `value`: its own-key
+ * and descriptor reads would run traps. `types.isProxy` runs no trap and never throws.
+ */
+function notProxy(value: unknown, where: string): void {
+	if (types.isProxy(value)) invalid(`${where} must be a plain object`);
+}
 
 /** A dense array's elements, each an own data property read once, else `undefined`. */
 export function elements(value: unknown, max: number): unknown[] | undefined {
@@ -34,37 +55,6 @@ export function elements(value: unknown, max: number): unknown[] | undefined {
 		items.push(descriptor.value);
 	}
 	return items;
-}
-
-/** One captured catalog family: its key and the canonical JSON of its storage. */
-export interface Family {
-	readonly family: string;
-	readonly storage: string;
-}
-
-function captureFamilies(value: unknown, dialect: Dialect): readonly Family[] {
-	const items = elements(value, MAX_BINDING_FAMILIES);
-	if (items === undefined || items.length === 0)
-		invalid(`families must be a non-empty array of at most ${MAX_BINDING_FAMILIES} families`);
-	const seen = new Set<string>();
-	return Object.freeze(
-		items.map((item, index) => {
-			const where = `families[${index}]`;
-			const entry = capture(item, where, ["family", "schema", "tablePrefix", "resourceTable"]);
-			const family = identifierText(entry.family, `${where}.family`);
-			if (seen.has(family)) invalid(`${where}.family "${family}" is named more than once`);
-			seen.add(family);
-			const schema =
-				entry.schema === undefined ? null : columnName(entry.schema, `${where}.schema`);
-			if (dialect === "sqlite" && schema !== null) invalid(`${where}.schema is PostgreSQL only`);
-			const storage = canonicalValueJson({
-				schema,
-				tablePrefix: columnName(entry.tablePrefix, `${where}.tablePrefix`),
-				resourceTable: columnName(entry.resourceTable, `${where}.resourceTable`),
-			});
-			return Object.freeze({ family, storage });
-		}),
-	);
 }
 
 /** One ledger relation as configured: its name and its quoted SQL. */
@@ -127,8 +117,10 @@ export interface CapturedBinding {
 		readonly families: LedgerRelation;
 		readonly bindings: LedgerRelation;
 	};
-	readonly catalog: readonly Family[];
+	/** The one frozen physical catalog plan, planned once from the `catalog` option. */
+	readonly catalog: MembershipPhysicalCatalogPlan;
 	readonly expectedSource: string;
+	/** Exactly `catalog.expectedCatalog`: the versioned envelope, never recomputed. */
 	readonly expectedCatalog: string;
 }
 
@@ -137,10 +129,14 @@ export function captureBinding(
 	options: unknown,
 	context: { readonly tables: ResolvedBetterAuthTables; readonly dialect: Dialect },
 ): CapturedBinding {
-	const root = capture(options, "binding", ["tenancy", "deploymentId", "ledger", "families"]);
+	notProxy(options, "binding");
+	const root = capture(options, "binding", ["tenancy", "deploymentId", "ledger", "catalog"]);
+	notProxy(context, "binding context");
+	notProxy(root.tenancy, "tenancy");
 	const source: MembershipEvidenceSource = createMembershipEvidenceSource(root.tenancy, context);
 	const { dialect } = source;
 	const deploymentId = identifierText(root.deploymentId, "binding.deploymentId");
+	notProxy(root.ledger, "binding.ledger");
 	const ledger = capture(root.ledger, "binding.ledger", [
 		"schema",
 		"deployment",
@@ -159,18 +155,21 @@ export function captureBinding(
 		families: familyRelation,
 		bindings,
 	} = ledgerRelations(ledger, schema, dialect, "binding.ledger");
-	const catalog = captureFamilies(root.families, dialect);
+	const resolvedLedger = Object.freeze({ schema, deployment, families: familyRelation, bindings });
+	// Once, from the caller's option as given: the planner captures it itself, refuses any Proxy,
+	// accessor or unknown field, and never calls or retains a callback.
+	const catalog = planMembershipPhysicalCatalog(root.catalog, {
+		source: source.configuration,
+		ledger: resolvedLedger,
+	});
 	const expectedSource = canonicalValueJson(source.configuration);
-	const expectedCatalog = canonicalValueJson(
-		Object.fromEntries(catalog.map(({ family, storage }) => [family, JSON.parse(storage)])),
-	);
 	return Object.freeze({
 		source,
 		dialect,
 		deploymentId,
-		ledger: Object.freeze({ schema, deployment, families: familyRelation, bindings }),
+		ledger: resolvedLedger,
 		catalog,
 		expectedSource,
-		expectedCatalog,
+		expectedCatalog: catalog.expectedCatalog,
 	});
 }

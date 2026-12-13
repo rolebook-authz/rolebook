@@ -50,7 +50,20 @@ const BASE: Tables = {
 };
 
 const LEDGER = { deployment: "rb_deployment", families: "rb_family", bindings: "rb_binding" };
-const FAMILIES = [{ family: "project", tablePrefix: "rb_project", resourceTable: "project" }];
+/** The planner's catalog option: one SQLite family, planned once at construction. */
+const CATALOG = {
+	resourceTypes: ["project"],
+	descriptors: {
+		project: {
+			resourceType: "project",
+			table: "project",
+			tenantColumn: "tenant_id",
+			idColumn: "id",
+			resourceVersionColumn: "version",
+			sharingTablePrefix: "rb_project",
+		},
+	},
+};
 const MEMBERSHIP = {
 	mode: "membership-table",
 	membership: {
@@ -65,7 +78,7 @@ const MEMBERSHIP = {
 const SINGLE = { mode: "single", tenantId: "acme", user: { incarnation: "incarnation" } };
 
 function options(tenancy: unknown = MEMBERSHIP, ledger: Record<string, string> = {}) {
-	return { tenancy, deploymentId: "dep", ledger: { ...LEDGER, ...ledger }, families: FAMILIES };
+	return { tenancy, deploymentId: "dep", ledger: { ...LEDGER, ...ledger }, catalog: CATALOG };
 }
 
 function inspector(tenancy: unknown = MEMBERSHIP, ledger: Record<string, string> = {}) {
@@ -634,6 +647,56 @@ describe("configuration", () => {
 			RolebookConfigurationError,
 		);
 	});
+
+	test("the family catalog is the planner's option, planned once at construction", async () => {
+		const { catalog: _, ...rest } = options();
+		const legacy = [{ family: "project", tablePrefix: "rb_project", resourceTable: "project" }];
+		expect(() => createMembershipSchemaInspector({ ...rest, families: legacy }, sqlite)).toThrow(
+			"binding.families is not a known option",
+		);
+		expect(() =>
+			createMembershipSchemaInspector({ ...options(), families: legacy }, sqlite),
+		).toThrow("binding.families is not a known option");
+		expect(() => createMembershipSchemaInspector(rest, sqlite)).toThrow(
+			"catalog must be a plain object",
+		);
+		const project = CATALOG.descriptors.project;
+		const resource = (table: string) => ({
+			...options(),
+			catalog: { ...CATALOG, descriptors: { project: { ...project, table } } },
+		});
+		// Caught by the planner, before the inspection's own distinct-relation check.
+		expect(() => createMembershipSchemaInspector(resource("RB_BINDING"), sqlite)).toThrow(
+			/resource table of project "main"\."RB_BINDING" collides with the ledger_bindings table/,
+		);
+		expect(() =>
+			createMembershipSchemaInspector(
+				options(MEMBERSHIP, { bindings: "Workspace_Member" }),
+				sqlite,
+			),
+		).toThrow(
+			/ledger_bindings table "main"\."Workspace_Member" collides with the source_membership table/,
+		);
+		// A callback is never called, and the inspection still reads only the five relations.
+		let calls = 0;
+		const withCallback = {
+			...options(),
+			catalog: {
+				...CATALOG,
+				descriptors: {
+					project: {
+						...project,
+						resourceFromRow: () => {
+							calls++;
+						},
+					},
+				},
+			},
+		};
+		const result = await createMembershipSchemaInspector(withCallback, sqlite).inspect(world());
+		expect(result).toEqual({ compatible: true });
+		expect(calls).toBe(0);
+	});
 });
 
 describe("transaction ownership and cleanup", () => {
@@ -1096,6 +1159,15 @@ describe("internal module surfaces", () => {
 			"elements",
 			"ledgerRelations",
 		]);
+		expect(await surface("membership-catalog")).toEqual([
+			"DEFAULT_CONTROL_PREFIX",
+			"DEFAULT_SHARING_REVISION_COLUMN",
+			"MAX_BINDING_FAMILIES",
+			"MAX_POSTGRES_CONTROL_PREFIX",
+			"MAX_SHARING_TABLE_PREFIX",
+			"MAX_SQLITE_CONTROL_PREFIX",
+			"planMembershipPhysicalCatalog",
+		]);
 		expect(await surface("membership-ledger-migration")).toEqual([
 			"MembershipLedgerMigrationError",
 			"createMembershipLedgerMigrator",
@@ -1107,6 +1179,8 @@ describe("internal module surfaces", () => {
 		// No generic owner module, and the façades re-export the runtime's own values.
 		await expect(import(`../src/${"membership-transaction"}.js`)).rejects.toThrow();
 		const binding = await import("../src/membership-binding.js");
+		const config = await import("../src/membership-binding-config.js");
+		const planner = await import("../src/membership-catalog.js");
 		const runtime = await import("../src/membership-runtime.js");
 		const inspection = await import("../src/membership-inspection.js");
 		const migration = await import("../src/membership-ledger-migration.js");
@@ -1116,6 +1190,10 @@ describe("internal module surfaces", () => {
 			migrationPlan.MembershipLedgerMigrationError,
 		);
 		expect(binding.BindingWriteLeaseError).toBe(runtime.BindingWriteLeaseError);
+		// One family limit, defined by the planner and re-exported unchanged.
+		expect(planner.MAX_BINDING_FAMILIES).toBe(64);
+		expect(config.MAX_BINDING_FAMILIES).toBe(planner.MAX_BINDING_FAMILIES);
+		expect(binding.MAX_BINDING_FAMILIES).toBe(planner.MAX_BINDING_FAMILIES);
 		expect(binding.withSqliteBindingWrite).toBe(runtime.withSqliteBindingWrite);
 		expect(inspection.createMembershipSchemaInspector).toBe(
 			runtime.createMembershipSchemaInspector,
@@ -1165,6 +1243,7 @@ const MODULES = [
 	"membership-runtime",
 	"membership-binding",
 	"membership-binding-config",
+	"membership-catalog",
 	"membership-evidence",
 ];
 

@@ -947,7 +947,7 @@ describePg("restricted roles", () => {
 	);
 
 	test.skipIf(SKIP)(
-		"the 1B.2a inspector accepts the generated ledgers under a runtime role; 1B.1 reports deployment_missing",
+		"the 1B.2a inspector accepts the generated ledgers under a runtime role; 1B.1 reports deployment_missing, then verifies fixture-owned version 1 rows",
 		async () => {
 			const { name } = await migrated([
 				`CREATE TABLE $s."user" (id text PRIMARY KEY, banned boolean, incarnation text)`,
@@ -973,10 +973,32 @@ describePg("restricted roles", () => {
 				user: { incarnation: "incarnation", eligibility: { column: "banned", equals: false } },
 			};
 			const SINGLE = { mode: "single", tenantId: "acme", user: { incarnation: "incarnation" } };
-			const families = [{ family: "project", tablePrefix: "rb_project", resourceTable: "project" }];
+			/** The planner's catalog option: resource and Sharing schemas apart from the ledger's. */
+			const catalog = {
+				resourceTypes: ["project"],
+				descriptors: {
+					project: {
+						resourceType: "project",
+						table: ["app", "projects"],
+						tenantColumn: "tenant_id",
+						idColumn: "id",
+						resourceVersionColumn: "version",
+						sharingTablePrefix: "rb_project",
+					},
+				},
+				sharingSchema: "rolebook",
+			};
+			// The version 1 texts and the sources, written out independently of the planner.
+			const project =
+				'{"descriptorBinding":"project|app.projects|tenant_id|id|text|text|version|rolebook_sharing_revision","hierarchyControl":{"prefix":"rolebook_control","profileId":"[\\"app\\",\\"rolebook_control\\"]","schema":"app"},"idColumn":"id","resourceSchema":"app","resourceSqlType":"text","resourceTable":"projects","resourceVersionColumn":"version","sharingRevisionColumn":"rolebook_sharing_revision","sharingSchema":"rolebook","sharingTablePrefix":"rb_project","tenantColumn":"tenant_id","tenantSqlType":"text"}';
+			const envelope = `{"dialect":"postgres","extensions":{"accessChangeDelivery":null,"approvals":null,"delegation":null,"governance":null,"policyStore":null,"protectedWrites":null,"teams":null},"families":{"project":${project}},"sharingSchema":"rolebook","version":1}`;
+			const sources: Record<string, string> = {
+				"membership-table": `{"dialect":"postgres","membership":{"eligibility":{"column":"status","equals":"active"},"schema":"${name}","subject":"user_id","table":"workspace_member","tenant":"workspace_id","tenure":"tenure"},"mode":"membership-table","tenantId":null,"user":{"eligibility":{"column":"banned","equals":false},"id":"id","incarnation":"incarnation","schema":"${name}","table":"user"}}`,
+				single: `{"dialect":"postgres","membership":null,"mode":"single","tenantId":"acme","user":{"eligibility":null,"id":"id","incarnation":"incarnation","schema":"${name}","table":"user"}}`,
+			};
 			const context = { tables: resolveTables({ schema: name }), dialect: "postgres" as const };
 			for (const tenancy of [MEMBERSHIP, SINGLE]) {
-				const options = { tenancy, deploymentId: "dep", ledger: LEDGER, families };
+				const options = { tenancy, deploymentId: "dep", ledger: LEDGER, catalog };
 				expect(
 					await createMembershipSchemaInspector(options, context).inspect(asPool(runtime.pool)),
 				).toEqual({ compatible: true });
@@ -997,6 +1019,41 @@ describePg("restricted roles", () => {
 						verifier.verify({ purpose: "write", lease, tenantId, subjects: [] }),
 					),
 				).toEqual({ verified: false, reason: "deployment_missing" });
+				// Setup-owned rows (no runtime enrollment exists): the generated ledgers' JSON checks
+				// accept the version 1 texts, which verify for the runtime role, read and leased.
+				await admin.query(
+					`INSERT INTO "${name}".rb_deployment (deployment_id, status, source, catalog) VALUES ('dep', 'enrolled', $1, $2)`,
+					[sources[tenancy.mode], envelope],
+				);
+				await admin.query(
+					`INSERT INTO "${name}".rb_family (deployment_id, family, storage, status) VALUES ('dep', 'project', $1, 'enrolled')`,
+					[project],
+				);
+				const verified = {
+					verified: true as const,
+					evidence: {
+						deploymentId: "dep",
+						mode: tenancy.mode as "single" | "membership-table",
+						tenantId,
+						subjects: [],
+					},
+				};
+				expect(
+					await verifier.verify({ purpose: "read", executor, tenantId, subjects: [] }),
+				).toEqual(verified);
+				expect(
+					await withPostgresBindingWrite(asPool(runtime.pool), (lease) =>
+						verifier.verify({ purpose: "write", lease, tenantId, subjects: [] }),
+					),
+				).toEqual(verified);
+				expect(
+					await createMembershipSchemaInspector(options, context).inspect(asPool(runtime.pool)),
+				).toEqual({ compatible: true });
+				// Replay stays a no-op over the populated ledgers.
+				expect(await migrator(name).apply(asPool(admin))).toEqual({ status: "already_migrated" });
+				// Clean for the next mode.
+				await admin.query(`DELETE FROM "${name}".rb_family`);
+				await admin.query(`DELETE FROM "${name}".rb_deployment`);
 			}
 		},
 	);

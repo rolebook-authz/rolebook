@@ -1,4 +1,5 @@
 import type { QueryExecutor } from "./directory.js";
+import type { MembershipCatalogOptions } from "./membership-catalog.js";
 /**
  * Internal (no package export, no caller yet): the same-snapshot binding verifier of increment
  * 1B.1.
@@ -20,12 +21,17 @@ import type { QueryExecutor } from "./directory.js";
  *
  * - deployment `(deployment_id, status, source, catalog)`: one row per deployment. `status` must
  *   be `enrolled`. `source` and `catalog` hold canonical JSON (keys sorted, no whitespace) of the
- *   evidence source configuration and of the complete family catalog, compared as exact text. The
- *   deployment identity is configured explicitly, independent of any table prefix.
+ *   evidence source configuration and of the complete family catalog, compared as exact text.
+ *   `catalog` is the physical catalog planner's versioned envelope (`membership-catalog.ts`,
+ *   `version` 1: dialect, Sharing schema, every family's storage and the null extension slots),
+ *   so any other text, including the earlier unversioned family map, is `deployment_mismatch`.
+ *   The deployment identity is configured explicitly, independent of any table prefix.
  * - families `(deployment_id, family, storage, status)`: one `enrolled` row per family, `storage`
- *   the canonical JSON of its physical mapping. The rows must be exactly the configured catalog,
- *   which must also be exactly the deployment's recorded catalog: a partial configuration over a
- *   partial enrollment still fails against the recorded catalog.
+ *   the planner's canonical JSON of its physical mapping (`expectedStorage`). The rows must be
+ *   exactly the configured catalog, which must also be exactly the deployment's recorded catalog:
+ *   a partial configuration over a partial enrollment still fails against the recorded catalog.
+ *   Under a matching envelope, a row whose storage differs, the earlier three-field storage
+ *   included, is `catalog_mismatch`.
  * - bindings `(deployment_id, tenant_id, subject_type, subject_id, mode, generation, state,
  *   membership_incarnation, user_incarnation)`: the current binding of one subject in one tenant.
  *   `state` must be `active`, `mode` the configured mode, `generation` a positive `bigint`
@@ -122,18 +128,9 @@ import type { QueryExecutor } from "./directory.js";
  * inspection reaches the owners only through its own fixed, always rolled back entry point and
  * never touches a lease. "This module" above means this module with that runtime: no other module
  * runs a statement in a runner's transaction. The configuration capture is shared too
- * (`membership-binding-config.ts`).
+ * (`membership-binding-config.ts`), and it plans the family catalog once through the physical
+ * catalog planner (`membership-catalog.ts`), which this module imports for its types only.
  */
-
-/** The physical mapping of one resource family. */
-export interface BindingFamilyOptions {
-	/** The stable family key (the resource type). */
-	readonly family: string;
-	/** PostgreSQL only. */
-	readonly schema?: string;
-	readonly tablePrefix: string;
-	readonly resourceTable: string;
-}
 
 export interface BindingVerifierOptions {
 	/** The 1A evidence source options (`single` or `membership-table`). */
@@ -147,8 +144,12 @@ export interface BindingVerifierOptions {
 		readonly families: string;
 		readonly bindings: string;
 	};
-	/** The complete family catalog. */
-	readonly families: readonly BindingFamilyOptions[];
+	/**
+	 * The complete family catalog: the physical catalog planner's input (resource types, their
+	 * descriptor projections and, on PostgreSQL, the one Sharing schema), planned once at
+	 * construction. Callbacks in a descriptor are never called or retained.
+	 */
+	readonly catalog: MembershipCatalogOptions;
 }
 
 export interface BindingSubject {

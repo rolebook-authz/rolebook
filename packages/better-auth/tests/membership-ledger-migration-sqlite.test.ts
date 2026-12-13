@@ -806,7 +806,30 @@ describe("ownership", () => {
 
 describe("the generated ledgers with the 1B.2a inspector and the 1B.1 verifier", () => {
 	const sqlite = { tables: resolveTables(undefined), dialect: "sqlite" as const };
-	const FAMILIES = [{ family: "project", tablePrefix: "rb_project", resourceTable: "project" }];
+	/** The planner's catalog option: one family, resource table `project` in main. */
+	const CATALOG = {
+		resourceTypes: ["project"],
+		descriptors: {
+			project: {
+				resourceType: "project",
+				table: "project",
+				tenantColumn: "tenant_id",
+				idColumn: "id",
+				resourceVersionColumn: "version",
+				sharingTablePrefix: "rb_project",
+			},
+		},
+	};
+	// The version 1 texts, written out independently of the planner.
+	const PROJECT =
+		'{"descriptorBinding":"project|project|tenant_id|id|version|rolebook_sharing_revision","hierarchyControl":{"prefix":"rolebook_control","profileId":"[\\"main\\",\\"rolebook_control\\"]","schema":null},"idColumn":"id","resourceSchema":null,"resourceSqlType":null,"resourceTable":"project","resourceVersionColumn":"version","sharingRevisionColumn":"rolebook_sharing_revision","sharingSchema":null,"sharingTablePrefix":"rb_project","tenantColumn":"tenant_id","tenantSqlType":null}';
+	const ENVELOPE = `{"dialect":"sqlite","extensions":{"accessChangeDelivery":null,"approvals":null,"delegation":null,"governance":null,"policyStore":null,"protectedWrites":null,"teams":null},"families":{"project":${PROJECT}},"sharingSchema":null,"version":1}`;
+	const SOURCES: Record<string, string> = {
+		"membership-table":
+			'{"dialect":"sqlite","membership":{"eligibility":null,"schema":null,"subject":"user_id","table":"workspace_member","tenant":"workspace_id","tenure":"tenure"},"mode":"membership-table","tenantId":null,"user":{"eligibility":null,"id":"id","incarnation":"incarnation","schema":null,"table":"user"}}',
+		single:
+			'{"dialect":"sqlite","membership":null,"mode":"single","tenantId":"acme","user":{"eligibility":null,"id":"id","incarnation":"incarnation","schema":null,"table":"user"}}',
+	};
 	const MEMBERSHIP = {
 		mode: "membership-table",
 		membership: {
@@ -820,14 +843,14 @@ describe("the generated ledgers with the 1B.2a inspector and the 1B.1 verifier",
 	const SINGLE = { mode: "single", tenantId: "acme", user: { incarnation: "incarnation" } };
 
 	for (const tenancy of [MEMBERSHIP, SINGLE])
-		test(`${tenancy.mode}: compatible, and still deployment_missing with no subjects`, async () => {
+		test(`${tenancy.mode}: compatible, deployment_missing with no subjects, then fixture version 1 rows verify`, async () => {
 			const db = open();
 			db.exec(`CREATE TABLE "user" (id TEXT NOT NULL PRIMARY KEY, incarnation TEXT)`);
 			db.exec(
 				`CREATE TABLE workspace_member (workspace_id TEXT NOT NULL, user_id TEXT NOT NULL, tenure TEXT, UNIQUE (workspace_id, user_id))`,
 			);
 			expect(await migrator().apply(db)).toEqual({ status: "created" });
-			const options = { tenancy, deploymentId: "dep", ledger: LEDGER, families: FAMILIES };
+			const options = { tenancy, deploymentId: "dep", ledger: LEDGER, catalog: CATALOG };
 			expect(await createMembershipSchemaInspector(options, sqlite).inspect(db)).toEqual({
 				compatible: true,
 			});
@@ -847,5 +870,42 @@ describe("the generated ledgers with the 1B.2a inspector and the 1B.1 verifier",
 				),
 			).toEqual({ verified: false, reason: "deployment_missing" });
 			expect(await migrator().apply(db)).toEqual({ status: "already_migrated" });
+			// Fixture-owned rows (no runtime enrollment exists): the generated ledgers' JSON checks
+			// accept the version 1 texts, which verify on a read and through a lease.
+			const read = () => verifier.verify({ purpose: "read", executor, tenantId, subjects: [] });
+			const leased = () =>
+				withSqliteBindingWrite(db, verifier, (lease) =>
+					verifier.verify({ purpose: "write", lease, tenantId, subjects: [] }),
+				);
+			db.prepare(
+				'INSERT INTO "rb_deployment" ("deployment_id", "status", "source", "catalog") VALUES (?, ?, ?, ?)',
+			).run("dep", "enrolled", SOURCES[tenancy.mode] as string, ENVELOPE);
+			db.prepare(
+				'INSERT INTO "rb_family" ("deployment_id", "family", "storage", "status") VALUES (?, ?, ?, ?)',
+			).run("dep", "project", PROJECT, "enrolled");
+			const verified = {
+				verified: true as const,
+				evidence: {
+					deploymentId: "dep",
+					mode: tenancy.mode as "single" | "membership-table",
+					tenantId,
+					subjects: [],
+				},
+			};
+			expect(await read()).toEqual(verified);
+			expect(await leased()).toEqual(verified);
+			// The earlier unversioned storage is refused under the version 1 envelope.
+			db.prepare('UPDATE "rb_family" SET "storage" = ?').run(
+				'{"resourceTable":"project","schema":null,"tablePrefix":"rb_project"}',
+			);
+			expect(await read()).toEqual({ verified: false, reason: "catalog_mismatch" });
+			db.prepare('UPDATE "rb_family" SET "storage" = ?').run(PROJECT);
+			expect(await createMembershipSchemaInspector(options, sqlite).inspect(db)).toEqual({
+				compatible: true,
+			});
+			// Replay stays a no-op over the populated ledgers.
+			expect(await migrator().apply(db)).toEqual({ status: "already_migrated" });
+			expect(await leased()).toEqual(verified);
+			db.close();
 		});
 });

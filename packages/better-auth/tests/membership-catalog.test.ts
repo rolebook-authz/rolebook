@@ -17,12 +17,14 @@ import * as sharingSqlite from "@rolebook/sharing-sqlite";
 import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
 import ts from "typescript-v6";
 import { RolebookConfigurationError } from "../src/errors.js";
-import { captureBinding } from "../src/membership-binding-config.js";
+import * as bindingConfigModule from "../src/membership-binding-config.js";
+import { ledgerRelations } from "../src/membership-binding-config.js";
 import * as catalogModule from "../src/membership-catalog.js";
 import {
 	type MembershipPhysicalCatalogPlan,
 	planMembershipPhysicalCatalog,
 } from "../src/membership-catalog.js";
+import { createMembershipEvidenceSource } from "../src/membership-evidence.js";
 import { resolveTables } from "../src/tables.js";
 
 type Dialect = "postgres" | "sqlite";
@@ -35,10 +37,14 @@ const resourceFromRow = () => {
 	throw new Error("resourceFromRow must never be invoked by the planner");
 };
 
-const OLD_FAMILIES = [{ family: "legacy", tablePrefix: "legacy", resourceTable: "legacy" }];
 const LEDGER = { deployment: "rb_deployment", families: "rb_family", bindings: "rb_binding" };
 
-/** A genuine context: exactly what `captureBinding` (1B.1) captured. */
+/**
+ * A genuine context, built from the real captures independently of the planner: the 1A source
+ * (`createMembershipEvidenceSource`) and the ledger relations (`ledgerRelations`), with the
+ * binding capture's own default (the Better Auth schema). Unresolved or system schemas are passed
+ * through unchanged, so the planner's own refusals stay under test.
+ */
 function context(
 	dialect: Dialect,
 	mode: "single" | "membership-table" = "single",
@@ -58,18 +64,16 @@ function context(
 					},
 				};
 	const ledgerSchema = options.ledgerSchema === undefined ? "ledger" : options.ledgerSchema;
-	const ledger =
-		dialect === "postgres" && ledgerSchema !== null ? { schema: ledgerSchema, ...LEDGER } : LEDGER;
-	const captured = captureBinding(
-		{ tenancy, deploymentId: "dep", ledger, families: OLD_FAMILIES },
-		{
-			tables: resolveTables(
-				dialect === "postgres" ? { schema: options.authSchema ?? "auth" } : undefined,
-			),
-			dialect,
-		},
-	);
-	return { source: captured.source.configuration, ledger: captured.ledger };
+	const source = createMembershipEvidenceSource(tenancy, {
+		tables: resolveTables(
+			dialect === "postgres" ? { schema: options.authSchema ?? "auth" } : undefined,
+		),
+		dialect,
+	}).configuration;
+	const schema =
+		dialect === "postgres" ? (ledgerSchema ?? source.user.schema ?? undefined) : undefined;
+	const relations = ledgerRelations(LEDGER, schema, dialect, "binding.ledger");
+	return { source, ledger: Object.freeze({ schema, ...relations }) };
 }
 
 function pg(type: string, extra: Descriptor = {}): Descriptor {
@@ -185,19 +189,33 @@ function allInlineTypes(list: ts.NamedImports | ts.NamedExports): boolean {
  * `import type` or `export type`, or has only a named list of inline `{ type T }` entries and no
  * default import. Mixed, default-plus-inline-type, namespace, side-effect and empty `{}` lists stay
  * edges. A type such as `import("x").T` or `typeof import("x")` parses as an import type, not a
- * call. Every dynamic loader call, and `import x = require(…)`, is reported with its line.
+ * call. Every dynamic loader call, and `import x = require(…)`, is reported with its line. A
+ * loader whose first argument is a string or plain template literal, through any parentheses, also
+ * records that literal as a target; any other loader is also recorded as computed. A `.tsx`
+ * module is parsed as TSX, so loaders inside JSX are seen.
  */
-function scanRuntimeModule(file: string, text: string): { edges: string[]; loaders: string[] } {
-	const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+function scanRuntimeModule(
+	file: string,
+	text: string,
+): { edges: string[]; loaders: string[]; targets: string[]; computed: string[] } {
+	const kind = file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+	const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, kind);
 	const edges: string[] = [];
 	const loaders: string[] = [];
-	const report = (node: ts.Node) => {
+	const targets: string[] = [];
+	const computed: string[] = [];
+	const report = (node: ts.Node, argument: ts.Expression | undefined) => {
 		const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
-		loaders.push(`${file}:${line}: ${node.getText(source)}`);
+		const site = `${file}:${line}: ${node.getText(source)}`;
+		loaders.push(site);
+		let target = argument;
+		while (target !== undefined && ts.isParenthesizedExpression(target)) target = target.expression;
+		if (target !== undefined && ts.isStringLiteralLike(target)) targets.push(target.text);
+		else computed.push(site);
 	};
 	const edge = (node: ts.Node, specifier: ts.Expression) => {
 		if (ts.isStringLiteral(specifier)) edges.push(specifier.text);
-		else report(node);
+		else report(node, undefined);
 	};
 	const visit = (node: ts.Node): void => {
 		if (ts.isImportDeclaration(node)) {
@@ -220,14 +238,16 @@ function scanRuntimeModule(file: string, text: string): { edges: string[]; loade
 			return;
 		}
 		if (ts.isImportEqualsDeclaration(node)) {
-			if (!node.isTypeOnly && ts.isExternalModuleReference(node.moduleReference)) report(node);
+			const reference = node.moduleReference;
+			if (!node.isTypeOnly && ts.isExternalModuleReference(reference))
+				report(node, reference.expression);
 			return;
 		}
-		if (ts.isCallExpression(node) && isLoaderCall(node)) report(node);
+		if (ts.isCallExpression(node) && isLoaderCall(node)) report(node, node.arguments[0]);
 		ts.forEachChild(node, visit);
 	};
 	visit(source);
-	return { edges, loaders };
+	return { edges, loaders, targets, computed };
 }
 
 /** Follows local runtime edges from `entry`, reading each module through `read`. */
@@ -264,11 +284,38 @@ function walkFixture(files: Record<string, string>, entry = "entry.ts") {
 	});
 }
 
+/** The catalog with `.js`, `.ts` or no extension, and any membership module, as before. */
+const CATALOG_SPECIFIER = /\/membership-catalog(?:\.[jt]s)?$/;
+const MEMBERSHIP_SPECIFIER = /\/membership-/;
+
+/**
+ * Who loads the catalog, and which non-membership module loads any membership module, by a static
+ * edge or a literal loader target, plus every computed loader site. Each module is scanned alone:
+ * no resolution, and no value is followed into a computed call.
+ */
+function scanInbound(files: readonly string[], read: (file: string) => string) {
+	const importers: string[] = [];
+	const outsideMembership: string[] = [];
+	const computed: string[] = [];
+	for (const file of files) {
+		if (!/\.tsx?$/.test(file) || file === "membership-catalog.ts") continue;
+		const scanned = scanRuntimeModule(file, read(file));
+		const paths = [...scanned.edges, ...scanned.targets];
+		if (paths.some((path) => CATALOG_SPECIFIER.test(path))) importers.push(file);
+		// Only membership modules load membership modules, so no public entry reaches one.
+		if (!file.startsWith("membership-") && paths.some((path) => MEMBERSHIP_SPECIFIER.test(path)))
+			outsideMembership.push(file);
+		computed.push(...scanned.computed);
+	}
+	return { importers: importers.sort(), outsideMembership: outsideMembership.sort(), computed };
+}
+
 describe("module surface", () => {
 	test("exports exactly the planner and its constants", () => {
 		expect(Object.keys(catalogModule).sort()).toEqual([
 			"DEFAULT_CONTROL_PREFIX",
 			"DEFAULT_SHARING_REVISION_COLUMN",
+			"MAX_BINDING_FAMILIES",
 			"MAX_POSTGRES_CONTROL_PREFIX",
 			"MAX_SHARING_TABLE_PREFIX",
 			"MAX_SQLITE_CONTROL_PREFIX",
@@ -279,16 +326,37 @@ describe("module surface", () => {
 		expect(catalogModule.MAX_SHARING_TABLE_PREFIX).toBe(30);
 		expect(catalogModule.MAX_POSTGRES_CONTROL_PREFIX).toBe(23);
 		expect(catalogModule.MAX_SQLITE_CONTROL_PREFIX).toBe(26);
+		// The family limit is defined here once; the binding capture re-exports the same binding.
+		expect(catalogModule.MAX_BINDING_FAMILIES).toBe(64);
+		expect(bindingConfigModule.MAX_BINDING_FAMILIES).toBe(catalogModule.MAX_BINDING_FAMILIES);
+		expect(Object.keys(bindingConfigModule).sort()).toEqual([
+			"MAX_BINDING_FAMILIES",
+			"captureBinding",
+			"elements",
+			"ledgerRelations",
+		]);
 	});
 
-	test("is internal and unwired", () => {
+	test("is internal, with the binding capture as its one runtime importer", () => {
 		const src = join(import.meta.dir, "..", "src");
-		for (const file of readdirSync(src, { recursive: true }) as string[]) {
-			if (!/\.tsx?$/.test(file) || file === "membership-catalog.ts") continue;
-			expect(readFileSync(join(src, file), "utf8")).not.toContain("membership-catalog");
-		}
+		const { importers, outsideMembership, computed } = scanInbound(
+			readdirSync(src, { recursive: true }) as string[],
+			(file) => readFileSync(join(src, file), "utf8"),
+		);
+		expect(importers).toEqual(["membership-binding-config.ts"]);
+		expect(outsideMembership).toEqual([]);
+		// The one computed loader keeps the Teams peer optional; a new one must be looked at here.
+		expect(computed.map((site) => site.replace(/:\d+:/, ":"))).toEqual([
+			"optional-teams.ts: import(specifier)",
+		]);
+		// The binding facade names the planner's option type only: an edge the build elides.
+		const facade = readFileSync(join(src, "membership-binding.ts"), "utf8");
+		expect(facade).toContain(
+			'import type { MembershipCatalogOptions } from "./membership-catalog.js";',
+		);
 		const manifest = JSON.parse(readFileSync(join(src, "..", "package.json"), "utf8"));
 		expect(JSON.stringify(manifest.exports)).not.toContain("catalog");
+		expect(JSON.stringify(manifest.exports)).not.toContain("membership");
 	});
 
 	test("its transitive runtime graph loads only @rolebook/core, top-level @rolebook/sharing and two builtins", () => {
@@ -298,13 +366,14 @@ describe("module surface", () => {
 		);
 		// No dynamic import or require anywhere in the graph: every load is a static edge above.
 		expect(loaders).toEqual([]);
+		// No edge back to the binding capture, which imports this module.
 		expect([...visited].sort()).toEqual([
 			"errors.ts",
-			"membership-binding-config.ts",
 			"membership-catalog.ts",
 			"membership-evidence.ts",
 			"tables.ts",
 		]);
+		expect(visited.has("membership-binding-config.ts")).toBe(false);
 		expect([...external.keys()].sort()).toEqual([
 			"@rolebook/core",
 			"@rolebook/sharing",
@@ -458,6 +527,124 @@ describe("the runtime graph helper on in-memory modules", () => {
 			expect([...visited].sort()).toEqual(["deep/loader.ts", "entry.ts", "helper.ts"]);
 			expect(loaders).toEqual([`deep/loader.ts:1: ${call}`]);
 		}
+	});
+
+	const inbound = (files: Record<string, string>) =>
+		scanInbound(Object.keys(files), (file) => files[file] as string);
+	const CONFIG = 'import { planMembershipPhysicalCatalog } from "./membership-catalog.js";\n';
+
+	test("a public entry that imports the catalog dynamically is an importer from outside", () => {
+		expect(
+			inbound({
+				"membership-binding-config.ts": CONFIG,
+				"index.ts": 'export const load = () => import("./membership-catalog.js");\n',
+			}),
+		).toEqual({
+			importers: ["index.ts", "membership-binding-config.ts"],
+			outsideMembership: ["index.ts"],
+			computed: [],
+		});
+	});
+
+	test("sees every literal loader target, and records every computed loader without a target", () => {
+		const targets = [
+			'"./membership-catalog.js"',
+			"'./membership-catalog'",
+			"`./membership-catalog.ts`",
+			'("./membership-catalog.js")',
+			'(/* c */ ("../membership-catalog"))',
+		];
+		for (const call of CALLS) {
+			for (const gap of GAPS) {
+				for (const target of targets) {
+					const text = `export const load = () => ${call}${gap}(${target});\n`;
+					expect({ text, ...inbound({ "index.ts": text }) }).toEqual({
+						text,
+						importers: ["index.ts"],
+						outsideMembership: ["index.ts"],
+						computed: [],
+					});
+				}
+				const computedArguments = [
+					"name",
+					"(name)",
+					`\`./membership-\${name}.js\``,
+					'"./membership-" + name',
+				];
+				for (const argument of computedArguments) {
+					const loader = `${call}${gap}(${argument})`;
+					const text = `export const load = (name: string) => ${loader};\n`;
+					expect({ text, ...inbound({ "index.ts": text }) }).toEqual({
+						text,
+						importers: [],
+						outsideMembership: [],
+						computed: [`index.ts:1: ${loader}`],
+					});
+				}
+			}
+		}
+		for (const target of ['"./membership-catalog.js"', '"./membership-catalog"']) {
+			const text = `import catalog = require(${target});\nvoid catalog;\n`;
+			expect({ text, ...inbound({ "index.ts": text }) }).toEqual({
+				text,
+				importers: ["index.ts"],
+				outsideMembership: ["index.ts"],
+				computed: [],
+			});
+		}
+	});
+
+	test("another membership module may load the catalog; no other module may load any membership module", () => {
+		expect(
+			inbound({
+				"membership-binding-config.ts": CONFIG,
+				"membership-runtime.ts": 'export const plan = () => import("./membership-catalog.js");\n',
+				"index.ts": 'export const bind = () => require("./membership-binding");\n',
+				"lib/helper.ts": 'import "../membership-evidence.ts";\n',
+			}),
+		).toEqual({
+			importers: ["membership-binding-config.ts", "membership-runtime.ts"],
+			outsideMembership: ["index.ts", "lib/helper.ts"],
+			computed: [],
+		});
+	});
+
+	test("a .tsx module is parsed as TSX, so loaders inside JSX count", () => {
+		const text = [
+			'export const Panel = () => <div>{import("../membership-catalog.js")}</div>;',
+			'export const Bound = () => <Provider value={require("../membership-runtime.js")} />;',
+			"export const Lazy = (name: string) => <Suspense>{import(name)}</Suspense>;",
+		].join("\n");
+		expect(inbound({ "react/panel.tsx": text })).toEqual({
+			importers: ["react/panel.tsx"],
+			outsideMembership: ["react/panel.tsx"],
+			computed: ["react/panel.tsx:3: import(name)"],
+		});
+	});
+
+	test("types, comments, strings, other require members and unrelated literal loaders are ignored", () => {
+		const text = [
+			'import type { MembershipCatalogOptions } from "./membership-catalog.js";',
+			'export type { MembershipBindingOptions } from "./membership-binding.js";',
+			'import type Legacy = require("./membership-catalog.js");',
+			'type Inline = import("./membership-catalog.js").MembershipCatalogOptions;',
+			'type Whole = typeof import("./membership-runtime.js");',
+			'// import("./membership-catalog.js"), require("./membership-binding.js")',
+			'/* require.resolve("./membership-catalog") */',
+			'export const strings = ["./membership-catalog.js", `./membership-binding.js`, "import(\'./membership-catalog.js\')"];',
+			'export const member = (box: { require(name: string): string }) => box.require("./membership-catalog.js");',
+			'export const peers = () => [import("@rolebook/sharing-postgres"), require.resolve("@prisma/adapter-pg"), import("./directory.js")];',
+			"export type Unused = [MembershipCatalogOptions, Legacy.Options, Inline, Whole];",
+		].join("\n");
+		const teams = [
+			'export const load = () => import("@rolebook/teams");',
+			"export const importOptional = (specifier: string) => import(specifier);",
+		].join("\n");
+		expect(inbound({ "index.ts": text, "optional-teams.ts": teams })).toEqual({
+			importers: [],
+			outsideMembership: [],
+			computed: ["optional-teams.ts:2: import(specifier)"],
+		});
 	});
 });
 

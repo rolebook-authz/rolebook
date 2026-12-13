@@ -380,8 +380,10 @@ export function createMembershipBindingVerifier(
 	const captured = captureBinding(options, context);
 	const { source, dialect, deploymentId, expectedSource, expectedCatalog } = captured;
 	const { deployment, families: familyRelation, bindings } = captured.ledger;
-	const families = captured.catalog;
-	const storageOf = new Map(families.map(({ family, storage }) => [family, storage]));
+	const families = captured.catalog.families;
+	const storageOf = new Map(
+		families.map(({ family, expectedStorage }) => [family, expectedStorage]),
+	);
 
 	const text = (expression: string, alias: string) =>
 		projection(dialect, "text", expression, alias);
@@ -1270,9 +1272,11 @@ function freshStatements(
 
 /**
  * Build the offline schema inspector for one binding configuration. `options` are the binding
- * verifier's own, captured once by the same code, with the same defaults and quoting; the
- * inspection additionally requires a resolved PostgreSQL schema for every relation and five
- * distinct relations (a `RolebookConfigurationError` here otherwise).
+ * verifier's own, captured once by the same code, with the same defaults and quoting, the family
+ * catalog planned by the same single planner call (whose resolved-schema and namespace checks
+ * therefore apply here too); the inspection additionally requires a resolved PostgreSQL schema
+ * for every relation and five distinct relations (a `RolebookConfigurationError` here
+ * otherwise). It still inspects only the source and ledger relations, never a catalog table.
  *
  * Each `inspect` call runs the fixed checks in a fresh owned transaction and rolls it back: on
  * PostgreSQL the pool's own checkout in SERIALIZABLE READ WRITE, on SQLite `BEGIN IMMEDIATE`
