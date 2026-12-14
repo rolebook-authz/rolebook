@@ -1,0 +1,592 @@
+import type { Row } from "./membership-evidence.js";
+import { fingerprint, type Mandate, type Phase } from "./membership-reconciliation-intent.js";
+import {
+	bytes,
+	decimal,
+	max,
+	one,
+	opaque,
+	requireFact,
+	type Session,
+} from "./membership-reconciliation-layout.js";
+import { evidence } from "./membership-reconciliation-plan.js";
+import { quote } from "./tables.js";
+
+const key = "tenant_id=? AND subject_id=?";
+const bindingKey = `deployment_id=? AND subject_type='user' AND ${key}`;
+function claim(value: unknown) {
+	requireFact(value === null || (typeof value === "string" && value.length > 0));
+	return value;
+}
+type Pair = { m: string | null; u: string | null };
+interface Subject extends Pair {
+	readonly id: string;
+	readonly g: bigint;
+	readonly state: unknown;
+	readonly head: Row;
+	readonly live: Pair | undefined;
+}
+
+async function participants(s: Session, m: Mandate, write: boolean) {
+	const { q, rec, c } = s;
+	const { tenantId: t, subjectId: id, actor } = m;
+	const ids = [...new Set([id, actor])].sort(bytes);
+	requireFact(actor !== id, "authorization_required");
+	const counter = one(
+		await q(
+			`SELECT CAST(revision AS text) AS n FROM ${rec.tenant_counter} r WHERE tenant_id=?${write ? s.update : s.share}`,
+			[t],
+		),
+	);
+	const revision = decimal(counter.n, true);
+	if (write) requireFact(revision < max, "exhausted");
+	const heads = new Map<string, Row>();
+	for (const user of ids) {
+		const head = one(
+			await q(
+				`SELECT current_u,proposed_u,state,CAST(revision AS text) AS n FROM ${rec.account_head} r WHERE subject_id=?${write && user === id ? s.update : s.share}`,
+				[user],
+			),
+		);
+		decimal(head.n, true);
+		heads.set(user, head);
+	}
+	const { membership, user } = c.source.relations;
+	if (membership)
+		for (const uid of ids)
+			requireFact(
+				(
+					await q(
+						`SELECT 1 FROM ${membership.table} r WHERE ${quote(membership.tenant)}=? AND ${quote(membership.subject)}=? LIMIT 2${s.share}`,
+						[t, uid],
+					)
+				).length <= 1,
+			);
+	for (const uid of ids)
+		requireFact(
+			(await q(`SELECT 1 FROM ${user.table} r WHERE ${quote(user.id)}=? LIMIT 2${s.share}`, [uid]))
+				.length <= 1,
+		);
+	const subjects = new Map<string, Subject>();
+	for (const uid of ids) {
+		const b = one(
+			await q(
+				`SELECT *,CAST(generation AS text) AS g FROM ${c.ledger.bindings.sql} r WHERE ${bindingKey} LIMIT 2${write && uid === id ? s.update : s.share}`,
+				[c.deploymentId, t, uid],
+			),
+		);
+		requireFact(
+			b.mode === c.source.mode &&
+				b.subject_id === uid &&
+				b.tenant_id === t &&
+				b.deployment_id === c.deploymentId &&
+				b.subject_type === "user",
+		);
+		const head = heads.get(uid) as Row;
+		const subject = {
+			id: uid,
+			g: decimal(b.g),
+			state: b.state,
+			m: claim(b.membership_incarnation),
+			u: claim(b.user_incarnation),
+			live: await evidence(
+				s,
+				t,
+				uid,
+				uid === id && m.intent === "remove" ? { m: m.oldM, u: m.oldU } : undefined,
+			),
+			head,
+		};
+		if (uid === actor)
+			requireFact(
+				subject.g === m.actorGeneration &&
+					subject.state === "active" &&
+					head.state === "active" &&
+					head.current_u === subject.u &&
+					subject.live &&
+					subject.live.m === subject.m &&
+					subject.live.u === subject.u,
+				"authorization_required",
+			);
+		subjects.set(uid, subject);
+	}
+	// History and claims are append-only under immutable triggers. Read without row locks.
+	// Their only new keys are reserved in history → tenure → account order below.
+	for (const v of subjects.values()) {
+		const history = one(
+			await q(
+				`SELECT tenure,account,CAST(generation AS text) AS g FROM ${rec.history} r WHERE ${key} AND phase='admit' ORDER BY r.generation DESC LIMIT 1`,
+				[t, v.id],
+			),
+		);
+		requireFact(history.g === String(v.g) && history.tenure === v.m && history.account === v.u);
+	}
+	for (const v of subjects.values())
+		if (v.m !== null) {
+			const row = one(
+				await q(
+					`SELECT CAST(generation AS text) AS g FROM ${rec.tenure_claim} r WHERE ${key} AND tenure=?`,
+					[t, v.id, v.m],
+				),
+			);
+			requireFact(row.g === String(v.g));
+		}
+	for (const v of subjects.values())
+		if (v.u !== null)
+			one(
+				await q(`SELECT subject_id FROM ${rec.account_claim} r WHERE subject_id=? AND account=?`, [
+					v.id,
+					v.u,
+				]),
+			);
+	return { target: subjects.get(id) as Subject, revision };
+}
+
+export async function inspectJob(s: Session, m: Mandate, phase: Phase) {
+	const { target: v, revision } = await participants(s, m, phase !== "step");
+	const { q, rec } = s;
+	const { tenantId: t, subjectId: id, operationId: op, expectedGeneration: g, intent } = m;
+	// Check the immutable successor keys. The target binding
+	// and account head exclude any second writer until this attempt ends.
+	const proposal = intent === "remove" ? undefined : v.live;
+	if (intent !== "remove") {
+		requireFact(proposal, "conflict");
+		requireFact(proposal.m === m.nextM && proposal.u === m.nextU, "conflict");
+	}
+	// Start and finish hold exclusive B. This is a nonlocking probe, followed
+	// by a unique insert or direct write lock on the job at its final rank.
+	const stored = await q(
+		`SELECT *,CAST(old_generation AS text) AS g,CAST(revision AS text) AS rev FROM ${rec.job} r WHERE tenant_id=? AND operation_id=? LIMIT 2${phase === "step" ? s.share : ""}`,
+		[t, op],
+	);
+	const job = stored[0];
+	requireFact(job?.state !== "superseded", "conflict");
+	const origin = intent === "rejoin" ? "retired" : "active";
+	let prior: string | undefined;
+	for (const user of [id, m.actor]) {
+		const pending = await q(
+			`SELECT operation_id,origin,intent,next_m,next_u,old_m,old_u,CAST(old_generation AS text) AS g,CAST(revision AS text) AS rev
+ FROM ${rec.job} WHERE ${key} AND state='pending' LIMIT 2`,
+			[t, user],
+		);
+		if (user === id && job?.state === "pending") requireFact(one(pending).operation_id === op);
+		else if (user === id && !job && phase === "start" && v.state === "reconciling") {
+			const previous = one(pending, "conflict");
+			opaque(previous.operation_id);
+			requireFact(
+				previous.g === String(g) &&
+					previous.rev === "1" &&
+					previous.operation_id !== op &&
+					previous.old_m === v.m &&
+					previous.old_u === v.u &&
+					previous.origin === origin &&
+					(previous.intent !== intent ||
+						previous.next_m !== m.nextM ||
+						previous.next_u !== m.nextU),
+				"conflict",
+			);
+			prior = previous.operation_id;
+		} else requireFact(pending.length === 0, "conflict");
+	}
+	if (job) {
+		requireFact(
+			stored.length === 1 &&
+				job.fingerprint === fingerprint(m) &&
+				job.subject_id === id &&
+				job.g === String(g) &&
+				job.old_m === m.oldM &&
+				job.old_u === m.oldU &&
+				job.next_m === m.nextM &&
+				job.next_u === m.nextU &&
+				job.intent === intent &&
+				job.proof === m.proof,
+			"conflict",
+		);
+		if (job.state !== "pending") {
+			requireFact(
+				job.rev === "2" &&
+					((job.state === "retired" && v.state === "retired" && v.g === g) ||
+						(job.state === "rebound" &&
+							v.state === "active" &&
+							v.g === g + 1n &&
+							v.m === job.next_m &&
+							v.u === job.next_u)),
+				"conflict",
+			);
+			return { done: true } as const;
+		}
+		requireFact(v.state === "reconciling" && job.rev === "1");
+	} else requireFact(phase === "start" && (prior || v.state === origin), "conflict");
+	if (intent === "rejoin") {
+		one(
+			await q(
+				`SELECT 1 FROM ${rec.job} WHERE ${key} AND old_generation=? AND intent='remove' AND state='retired' AND revision=2`,
+				[t, id, String(g)],
+			),
+		);
+		one(
+			await q(`SELECT 1 FROM ${rec.history} WHERE ${key} AND generation=? AND phase='retire'`, [
+				t,
+				id,
+				String(g),
+			]),
+		);
+	}
+	requireFact(v.g === g && v.m === m.oldM && v.u === m.oldU, "conflict");
+	if (!job && proposal) {
+		if (proposal.m)
+			requireFact(
+				!(
+					await q(`SELECT 1 FROM ${rec.tenure_claim} WHERE ${key} AND tenure=?`, [
+						t,
+						id,
+						proposal.m,
+					])
+				).length,
+				"conflict",
+			);
+		if (proposal.u && proposal.u !== v.head.current_u && v.head.state === "active")
+			requireFact(
+				!(
+					await q(`SELECT 1 FROM ${rec.account_claim} WHERE subject_id=? AND account=?`, [
+						id,
+						proposal.u,
+					])
+				).length,
+				"conflict",
+			);
+	}
+	const next = { m: m.nextM, u: m.nextU };
+	if (intent !== "remove") {
+		requireFact(g < max, "exhausted");
+		requireFact(
+			s.c.source.mode === "single"
+				? next.u !== null && next.u !== v.u
+				: next.m !== null && next.m !== v.m,
+			"conflict",
+		);
+	} else if (v.live) requireFact(v.live.m === v.m && v.live.u === v.u, "conflict");
+	const replacing = intent !== "remove" && next.u !== v.head.current_u;
+	// A new rejoin needs an active head. Resuming or superseding a rejoin
+	// may retain its existing freeze, but cannot redirect it.
+	const frozen = v.head.state === "frozen" && replacing && v.head.proposed_u === next.u;
+	requireFact(
+		intent === "rejoin"
+			? v.head.state === "active" || ((job || prior) && frozen)
+			: v.head.current_u === v.u &&
+					(v.head.state === "active" ||
+						frozen ||
+						(v.head.state === "frozen" && intent === "remove")),
+		"conflict",
+	);
+	if (replacing) requireFact(m.sessionsInvalidated && next.u !== null, "invalid_authority");
+	// Freezing would strand another tenant's pending admission on the current account.
+	if (!job && replacing && v.head.state === "active") {
+		const pending = await q(
+			`SELECT 1 FROM ${rec.job} WHERE subject_id=? AND state='pending' AND intent<>'remove'
+ ${prior ? "AND NOT (tenant_id=? AND operation_id=?)" : ""} LIMIT 1`,
+			prior ? [id, t, prior] : [id],
+		);
+		requireFact(!pending.length, "conflict");
+	}
+	if (job) {
+		requireFact(
+			job.next_m === next.m && job.next_u === next.u && (!replacing || v.head.state === "frozen"),
+			"conflict",
+		);
+		if (next.m)
+			one(
+				await q(
+					`SELECT 1 FROM ${rec.tenure_claim} WHERE ${key} AND tenure=? AND generation=? AND operation_id=?`,
+					[t, id, next.m, String(g + 1n), op],
+				),
+			);
+		if (replacing)
+			one(
+				await q(`SELECT 1 FROM ${rec.account_claim} WHERE subject_id=? AND account=?`, [
+					id,
+					String(next.u),
+				]),
+			);
+	}
+	return { done: false, v, revision, next, replacing, origin, prior, pending: !!job } as const;
+}
+type Pending = Extract<Awaited<ReturnType<typeof inspectJob>>, { done: false }>;
+
+async function transition(s: Session, m: Mandate, p: Pending, finish: boolean) {
+	const { q, c, rec } = s;
+	const { v, next, revision } = p;
+	const { tenantId: t, subjectId: id, operationId: op, intent, expectedGeneration: g } = m;
+	const admit = finish && intent !== "remove";
+	const generation = admit ? g + 1n : g;
+	const tuple = admit ? next : v;
+	const state = finish ? (admit ? "active" : "retired") : "reconciling";
+	if (p.prior) {
+		// participants locked the exact reconciling tuple. Leave it untouched and
+		// recheck it in confirm, keeping both the old proposal and its claims.
+		one(
+			await q(
+				`UPDATE ${rec.job} SET state='superseded',revision=2
+ WHERE ${key} AND old_generation=? AND origin=? AND operation_id=? AND state='pending' AND revision=1 RETURNING operation_id`,
+				[t, id, String(g), p.origin, p.prior],
+			),
+			"conflict",
+		);
+	} else {
+		const old = finish ? "reconciling" : p.origin;
+		const row = one(
+			await q(
+				`UPDATE ${c.ledger.bindings.sql} SET state=?,generation=CAST(? AS bigint),membership_incarnation=NULLIF(?,''),user_incarnation=NULLIF(?,'')
+ WHERE ${bindingKey} AND mode=? AND generation=? AND state=? AND COALESCE(membership_incarnation,'')=? AND COALESCE(user_incarnation,'')=?
+ RETURNING state,CAST(generation AS text) AS g,membership_incarnation AS tenure,user_incarnation AS account`,
+				[
+					state,
+					String(generation),
+					tuple.m ?? "",
+					tuple.u ?? "",
+					c.deploymentId,
+					t,
+					id,
+					c.source.mode,
+					String(g),
+					old,
+					v.m ?? "",
+					v.u ?? "",
+				],
+			),
+			"conflict",
+		);
+		requireFact(
+			row.state === state &&
+				row.g === String(generation) &&
+				row.tenure === tuple.m &&
+				row.account === tuple.u,
+		);
+	}
+	one(
+		await q(
+			`INSERT INTO ${rec.history} VALUES (?,?,CAST(? AS bigint),?,NULLIF(?,''),NULLIF(?,''),?,?,?,CAST(? AS bigint),${s.now}) RETURNING operation_id`,
+			[
+				t,
+				id,
+				String(generation),
+				admit ? "admit" : finish ? "retire" : intent === "rejoin" ? "rejoin" : "block",
+				tuple.m ?? "",
+				tuple.u ?? "",
+				op,
+				m.proof,
+				m.actor,
+				String(m.actorGeneration),
+			],
+		),
+	);
+	const counter = one(
+		await q(
+			`UPDATE ${rec.tenant_counter} SET revision=revision+1 WHERE tenant_id=? AND revision=? RETURNING CAST(revision AS text) AS n`,
+			[t, String(revision)],
+		),
+	);
+	requireFact(counter.n === String(revision + 1n));
+}
+
+// Read back the committed shape before handing control to the transaction owner.
+// These are nonlocking reads of keys already owned by this attempt.
+async function confirm(
+	s: Session,
+	m: Mandate,
+	p: Pending,
+	outcome: "pending" | "retired" | "rebound",
+) {
+	const { tenantId: t, subjectId: id, operationId: op, expectedGeneration: g } = m;
+	const pending = outcome === "pending";
+	const next = outcome === "rebound";
+	const generation = String(next ? g + 1n : g);
+	const tuple = next ? p.next : p.v;
+	const phase = pending ? (m.intent === "rejoin" ? "rejoin" : "block") : next ? "admit" : "retire";
+	one(
+		await s.q(
+			`SELECT 1 FROM ${s.c.ledger.bindings.sql} b
+ JOIN ${s.rec.history} h ON h.tenant_id=b.tenant_id AND h.subject_id=b.subject_id AND h.generation=b.generation
+ JOIN ${s.rec.job} j ON j.tenant_id=h.tenant_id AND j.subject_id=h.subject_id AND j.operation_id=h.operation_id
+ JOIN ${s.rec.tenant_counter} t ON t.tenant_id=b.tenant_id
+ WHERE b.deployment_id=? AND b.tenant_id=? AND b.subject_type='user' AND b.subject_id=? AND b.mode=? AND b.generation=? AND b.state=?
+ AND COALESCE(b.membership_incarnation,'')=? AND COALESCE(b.user_incarnation,'')=?
+ AND COALESCE(h.tenure,'')=? AND COALESCE(h.account,'')=? AND h.phase=? AND h.actor=? AND h.actor_generation=? AND h.proof=?
+ AND j.operation_id=? AND j.old_generation=? AND j.fingerprint=? AND j.state=? AND j.revision=? AND t.revision=?`,
+			[
+				s.c.deploymentId,
+				t,
+				id,
+				s.c.source.mode,
+				generation,
+				pending ? "reconciling" : next ? "active" : "retired",
+				tuple.m ?? "",
+				tuple.u ?? "",
+				tuple.m ?? "",
+				tuple.u ?? "",
+				phase,
+				m.actor,
+				String(m.actorGeneration),
+				m.proof,
+				op,
+				String(g),
+				fingerprint(m),
+				outcome,
+				pending ? "1" : "2",
+				String(p.revision + 1n),
+			],
+		),
+	);
+}
+
+export async function block(s: Session, m: Mandate, p: Pending) {
+	const { q, rec } = s;
+	const { v, next, replacing } = p;
+	const { tenantId: t, subjectId: id, operationId: op, intent, expectedGeneration: g } = m;
+	if (p.pending) return;
+	await transition(s, m, p, false);
+	if (next.m)
+		one(
+			await q(
+				`INSERT INTO ${rec.tenure_claim} VALUES (?,?,?,CAST(? AS bigint),?) ON CONFLICT DO NOTHING RETURNING operation_id`,
+				[t, id, next.m, String(g + 1n), op],
+			),
+			"conflict",
+		);
+	if (replacing && v.head.state === "active") {
+		requireFact(decimal(v.head.n, true) < max - 1n, "exhausted");
+		one(
+			await q(
+				`INSERT INTO ${rec.account_claim} VALUES (?,?,?) ON CONFLICT DO NOTHING RETURNING operation_id`,
+				[id, String(next.u), op],
+			),
+			"conflict",
+		);
+		one(
+			await q(
+				`UPDATE ${rec.account_head} SET state='frozen',proposed_u=?,revision=revision+1 WHERE subject_id=? AND state='active' AND revision=? RETURNING subject_id`,
+				[String(next.u), id, String(v.head.n)],
+			),
+		);
+	}
+	one(
+		await q(
+			`INSERT INTO ${rec.job} VALUES (?,?,CAST(? AS bigint),?,?,?,?,NULLIF(?,''),NULLIF(?,''),NULLIF(?,''),NULLIF(?,''),?,?,CAST(? AS bigint),'pending',1,${s.now}) ON CONFLICT DO NOTHING RETURNING operation_id`,
+			[
+				t,
+				id,
+				String(g),
+				p.origin,
+				op,
+				fingerprint(m),
+				intent,
+				v.m ?? "",
+				v.u ?? "",
+				next.m ?? "",
+				next.u ?? "",
+				m.proof,
+				m.actor,
+				String(m.actorGeneration),
+			],
+		),
+		"conflict",
+	);
+	await confirm(s, m, p, "pending");
+}
+
+export async function publish(s: Session, m: Mandate, p: Pending) {
+	const { q, rec, c } = s;
+	const { tenantId: t, subjectId: id, operationId: op, intent, expectedGeneration: g } = m;
+	const state = intent === "remove" ? "retired" : "rebound";
+	await transition(s, m, p, true);
+	one(
+		await q(
+			`SELECT 1 FROM ${rec.job} r WHERE ${key} AND old_generation=? AND operation_id=? AND fingerprint=? AND state='pending' AND revision=1${s.update}`,
+			[t, id, String(g), op, fingerprint(m)],
+		),
+		"conflict",
+	);
+	one(
+		await q(
+			`UPDATE ${rec.job} SET state=?,revision=2 WHERE ${key} AND old_generation=? AND operation_id=? AND fingerprint=? AND state='pending' AND revision=1 RETURNING operation_id`,
+			[state, t, id, String(g), op, fingerprint(m)],
+		),
+		"conflict",
+	);
+	// Two tenants can start while the head is frozen. Only the last publisher may
+	// attempt activation, once all of the subject's pending jobs have terminated.
+	if (
+		p.v.head.state === "frozen" &&
+		!(await q(`SELECT 1 FROM ${rec.job} WHERE subject_id=? AND state='pending' LIMIT 1`, [id]))
+			.length
+	) {
+		const proposed = claim(p.v.head.proposed_u);
+		requireFact(proposed);
+		// The account head was frozen in a prior commit. No new B locks here. Every old tenant
+		// needs its own authorized job. Until the last one finishes even published rows are inert.
+		const rows = await q(
+			`SELECT tenant_id,membership_incarnation,user_incarnation,state,CAST(generation AS text) AS g FROM ${c.ledger.bindings.sql} WHERE deployment_id=? AND subject_type='user' AND subject_id=? LIMIT 100001`,
+			[c.deploymentId, id],
+		);
+		requireFact(rows.length && rows.length <= 100000);
+		const active = [];
+		for (const row of rows) {
+			opaque(row.tenant_id);
+			if (row.state === "active") {
+				active.push(row);
+				continue;
+			}
+			requireFact(row.state === "retired", "conflict");
+			one(
+				await q(
+					`SELECT 1 FROM ${rec.history} h JOIN ${rec.job} j
+ ON j.tenant_id=h.tenant_id AND j.subject_id=h.subject_id AND j.old_generation=h.generation AND j.operation_id=h.operation_id
+ WHERE h.tenant_id=? AND h.subject_id=? AND h.generation=? AND h.phase='retire'
+ AND COALESCE(h.tenure,'')=? AND COALESCE(h.account,'')=?
+ AND j.intent='remove' AND j.state='retired' AND j.revision=2 AND j.proof=h.proof`,
+					[
+						row.tenant_id,
+						id,
+						String(decimal(row.g)),
+						claim(row.membership_incarnation) ?? "",
+						claim(row.user_incarnation) ?? "",
+					],
+				),
+			);
+			requireFact(!(await evidence(s, row.tenant_id, id)), "conflict");
+		}
+		const membership = c.source.relations.membership;
+		if (membership) {
+			const source = await q(
+				`SELECT CAST(${quote(membership.tenant)} AS text) AS tenant FROM ${membership.table} WHERE ${quote(membership.subject)}=? LIMIT 100001`,
+				[id],
+			);
+			const tenants = new Set(rows.map((r) => r.tenant_id));
+			// A new membership must wait for separate admission. No tenant is
+			// silently added to a replacement when the shared head is frozen.
+			requireFact(
+				source.length <= 100000 && source.every((r) => tenants.has(r.tenant)),
+				"conflict",
+			);
+		}
+		if (active.every((r) => r.user_incarnation === proposed)) {
+			// Recheck the whole frozen set in this fresh snapshot. A reversal in a
+			// previously processed tenant keeps the account fenced.
+			for (const row of active) {
+				const live = await evidence(s, String(row.tenant_id), id);
+				requireFact(
+					live && live.u === proposed && live.m === row.membership_incarnation,
+					"conflict",
+				);
+			}
+			one(
+				await q(
+					`UPDATE ${rec.account_head} SET state='active',current_u=proposed_u,proposed_u=NULL,revision=revision+1 WHERE subject_id=? AND state='frozen' AND proposed_u=? AND revision=? AND revision<9223372036854775807 RETURNING subject_id`,
+					[id, proposed, String(p.v.head.n)],
+				),
+			);
+		}
+	}
+	await confirm(s, m, p, state);
+	return state;
+}
