@@ -3,18 +3,19 @@ import { ConsistencyUnavailableError } from "@rolebook/sharing";
 import type { QueryExecutor } from "./directory.js";
 /**
  * Internal (no package export): the one runtime behind `membership-binding.ts` (the 1B.1 binding
- * verifier and its write runners), `membership-inspection.ts` (the 1B.2a schema inspector) and
- * `membership-ledger-migration.ts` (the 1B.2b ledger migrator). Those modules re-export its fixed
- * entry points and nothing else; their contracts are documented there.
+ * verifier and its write runners), `membership-inspection.ts` (the 1B.2a schema inspector),
+ * `membership-ledger-migration.ts` (the 1B.2b ledger migrator) and
+ * `membership-registration-inspection.ts` (the 1B.2d.1 registration inspector). Those modules
+ * re-export its fixed entry points and nothing else; their contracts are documented there.
  *
  * Everything that can run a statement in an owned transaction is module-private: the two generic
  * transaction owners (`ownedPostgres`, `ownedSqlite`), their isolation and finish selection, the
  * pools' announced checkouts, the claimed clients and the discarded SQLite connections, the write
  * leases and the code that runs statements through one. The only callers of the owners are the
  * fixed operations below: the two write runners, which commit only when their operation
- * succeeded, the schema inspector, whose transaction is always rolled back, and the ledger
- * migrator, which commits only the ledgers it created. Each owner hands its statement
- * function to that fixed operation alone and revokes it when the operation settles, so a
+ * succeeded, the schema and registration inspectors, whose transactions are always rolled back,
+ * and the ledger migrator, which commits only the ledgers it created. Each owner hands its
+ * statement function to that fixed operation alone and revokes it when the operation settles, so a
  * reference kept past it reaches nothing. No export takes or returns a statement function, a
  * callback over one, a transaction control or a connection.
  */
@@ -57,6 +58,11 @@ import {
 	planLedgerMigration,
 } from "./membership-ledger-migration-plan.js";
 import type { MembershipLedgerMigrator } from "./membership-ledger-migration.js";
+import {
+	planRegistrationInspection,
+	type RegistrationInspection,
+} from "./membership-registration-inspection-checks.js";
+import type { MembershipRegistrationInspector } from "./membership-registration-inspection.js";
 import { quote, type ResolvedBetterAuthTables } from "./tables.js";
 
 /** The most subjects one verification reads. */
@@ -750,8 +756,8 @@ function requireOperation(operation: unknown): void {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The owned transactions. Module-private: only the write runners and the inspector below call
-// them, each with its own fixed operation and finish.
+// The owned transactions. Module-private: only the write runners, the inspectors and the ledger
+// migrator below call them, each with its own fixed operation and finish.
 // ---------------------------------------------------------------------------------------------
 
 /**
@@ -840,9 +846,9 @@ function requirePool(pool: BindingPgPool, what: string): void {
  * back the same way; a function chooses one of the two from the value `body` returned. A rollback
  * the server did not confirm discards the client and is a `dependency_unavailable` failure. The
  * statement function goes to `body` alone and stops working when `body` settles. Module-private:
- * called only by `withPostgresBindingWrite` (`"commit"`), the schema inspector (`"rollback"`), both
- * SERIALIZABLE, and the ledger migrator (READ COMMITTED; `"rollback"` to validate, and to apply a
- * commit only of what it created).
+ * called only by `withPostgresBindingWrite` (`"commit"`), the schema and registration inspectors
+ * (`"rollback"`), all SERIALIZABLE, and the ledger migrator (READ COMMITTED; `"rollback"` to
+ * validate, and to apply a commit only of what it created).
  */
 async function ownedPostgres<T>(
 	pool: BindingPgPool,
@@ -1035,9 +1041,9 @@ function discardSqlite(database: OwnedSqliteConnection): void {
  * `"rollback"` it is always rolled back; a function chooses one of the two from the value `body`
  * returned. Any failure rolls back; an uncertain state or a failed rollback discards the connection
  * for good, the original error still the one thrown. Module-private: called only by
- * `withSqliteBindingWrite` (`"commit"`), the schema inspector (`"rollback"`) and the ledger
- * migrator (`"rollback"` to validate, and to apply a commit only of what it created), each with its
- * own `run`.
+ * `withSqliteBindingWrite` (`"commit"`), the schema and registration inspectors (`"rollback"`)
+ * and the ledger migrator (`"rollback"` to validate, and to apply a commit only of what it
+ * created), each with its own `run`.
  */
 async function ownedSqlite<T>(
 	database: OwnedSqliteConnection,
@@ -1311,6 +1317,60 @@ export function createMembershipSchemaInspector(
 			}
 			const database = connection as InspectionSqliteDatabase;
 			const run = freshStatements(database, "a SQLite schema inspection");
+			return ownedSqlite(
+				database,
+				run,
+				(statement, ours) =>
+					plan.sqlite(async (sql, values) => {
+						if (!ours()) throw new ConsistencyUnavailableError("dependency_unavailable");
+						const rows = statement(sql, values);
+						if (!ours()) throw new ConsistencyUnavailableError("dependency_unavailable");
+						return answerRows({ rows });
+					}),
+				"rollback",
+			);
+		},
+	});
+}
+
+/**
+ * Build the offline registration inspector for one binding configuration (see
+ * `membership-registration-inspection.ts`). `options` and `context` are the binding verifier's own,
+ * captured once by the same code; the plan's registries and registrations are fixed here, and a
+ * configuration error is a `RolebookConfigurationError` before any connection is touched. Each
+ * `inspect` call runs the fixed checks in a fresh owned transaction and rolls it back, exactly as
+ * the schema inspector does: on PostgreSQL the pool's own unpipelined checkout in SERIALIZABLE
+ * READ WRITE, on SQLite `BEGIN IMMEDIATE` (refused when `query_only` or when a transaction is
+ * open) with fresh finalized statements. A rollback the database does not confirm discards the
+ * connection and throws; an earlier failure stays the one thrown.
+ */
+export function createMembershipRegistrationInspector(
+	options: unknown,
+	context: { readonly tables: ResolvedBetterAuthTables; readonly dialect: Dialect },
+): MembershipRegistrationInspector {
+	const captured = captureBinding(options, context);
+	const plan = planRegistrationInspection(captured);
+	const { dialect } = captured;
+	return Object.freeze({
+		dialect,
+		mode: captured.source.mode,
+		async inspect(
+			connection: BindingPgPool | InspectionSqliteDatabase,
+		): Promise<RegistrationInspection> {
+			if (dialect === "postgres") {
+				const what = "a PostgreSQL registration inspection";
+				const pool = connection as BindingPgPool;
+				requirePool(pool, what);
+				requireUnpipelined(pool, what);
+				return ownedPostgres(
+					pool,
+					what,
+					(raw) => plan.postgres(async (sql, values) => answerRows(await raw(sql, values))),
+					"rollback",
+				);
+			}
+			const database = connection as InspectionSqliteDatabase;
+			const run = freshStatements(database, "a SQLite registration inspection");
 			return ownedSqlite(
 				database,
 				run,

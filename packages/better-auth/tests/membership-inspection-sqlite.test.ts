@@ -1145,9 +1145,16 @@ describe("internal module surfaces", () => {
 			"MAX_BINDING_SUBJECTS",
 			"createMembershipBindingVerifier",
 			"createMembershipLedgerMigrator",
+			"createMembershipRegistrationInspector",
 			"createMembershipSchemaInspector",
 			"withPostgresBindingWrite",
 			"withSqliteBindingWrite",
+		]);
+		expect(await surface("membership-registration-inspection")).toEqual([
+			"createMembershipRegistrationInspector",
+		]);
+		expect(await surface("membership-registration-inspection-checks")).toEqual([
+			"planRegistrationInspection",
 		]);
 		expect(await surface("membership-inspection-checks")).toEqual([
 			"ledgerTriggered",
@@ -1185,6 +1192,10 @@ describe("internal module surfaces", () => {
 		const inspection = await import("../src/membership-inspection.js");
 		const migration = await import("../src/membership-ledger-migration.js");
 		const migrationPlan = await import("../src/membership-ledger-migration-plan.js");
+		const registration = await import("../src/membership-registration-inspection.js");
+		expect(registration.createMembershipRegistrationInspector).toBe(
+			runtime.createMembershipRegistrationInspector,
+		);
 		expect(migration.createMembershipLedgerMigrator).toBe(runtime.createMembershipLedgerMigrator);
 		expect(migration.MembershipLedgerMigrationError).toBe(
 			migrationPlan.MembershipLedgerMigrationError,
@@ -1238,6 +1249,8 @@ describe("internal module surfaces", () => {
 const MODULES = [
 	"membership-inspection",
 	"membership-inspection-checks",
+	"membership-registration-inspection",
+	"membership-registration-inspection-checks",
 	"membership-ledger-migration",
 	"membership-ledger-migration-plan",
 	"membership-runtime",
