@@ -22,6 +22,12 @@ import type { QueryExecutor } from "./directory.js";
  * callback over one, a transaction control or a connection.
  */
 import { captureBinding, elements } from "./membership-binding-config.js";
+import { planDeploymentAnchor } from "./membership-deployment-anchor-plan.js";
+import type {
+	AnchorInspection,
+	MembershipDeploymentAnchorInspector,
+} from "./membership-deployment-anchor.js";
+
 import type {
 	BindingPgClient,
 	BindingPgPool,
@@ -1290,6 +1296,48 @@ function freshStatements(
 		statement.finalize();
 		return rows;
 	};
+}
+
+/** Observe the durable seal and its enrolled header in one rollback-only transaction. */
+export function createMembershipDeploymentAnchorInspector(
+	options: unknown,
+	context: { readonly tables: ResolvedBetterAuthTables; readonly dialect: Dialect },
+): MembershipDeploymentAnchorInspector {
+	const captured = captureBinding(options, context);
+	const plan = planDeploymentAnchor(captured);
+	const { dialect } = captured;
+	return Object.freeze({
+		dialect,
+		mode: captured.source.mode,
+		async inspect(connection: BindingPgPool | InspectionSqliteDatabase): Promise<AnchorInspection> {
+			if (dialect === "postgres") {
+				const what = "a PostgreSQL deployment anchor inspection";
+				const pool = connection as BindingPgPool;
+				requirePool(pool, what);
+				requireUnpipelined(pool, what);
+				return ownedPostgres(
+					pool,
+					what,
+					(raw) => plan.postgres(async (sql, values) => answerRows(await raw(sql, values))),
+					"rollback",
+				);
+			}
+			const database = connection as InspectionSqliteDatabase;
+			const run = freshStatements(database, "a SQLite deployment anchor inspection");
+			return ownedSqlite(
+				database,
+				run,
+				(statement, ours) =>
+					plan.sqlite(async (sql, values) => {
+						if (!ours()) throw new ConsistencyUnavailableError("dependency_unavailable");
+						const rows = statement(sql, values);
+						if (!ours()) throw new ConsistencyUnavailableError("dependency_unavailable");
+						return answerRows({ rows });
+					}),
+				"rollback",
+			);
+		},
+	});
 }
 
 /**

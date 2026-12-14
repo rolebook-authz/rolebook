@@ -1145,6 +1145,7 @@ describe("internal module surfaces", () => {
 			"MAX_BINDING_SUBJECTS",
 			"createMembershipBindingVerifier",
 			"createMembershipCatalogInspector",
+			"createMembershipDeploymentAnchorInspector",
 			"createMembershipLedgerMigrator",
 			"createMembershipRegistrationInspector",
 			"createMembershipSchemaInspector",
@@ -1337,6 +1338,10 @@ describe("internal module surfaces", () => {
 });
 
 const MODULES = [
+	"membership-deployment-anchor",
+	"membership-deployment-anchor-plan",
+	"membership-deployment-anchor-postgres",
+	"membership-deployment-anchor-sqlite",
 	"membership-inspection",
 	"membership-inspection-checks",
 	"membership-registration-inspection",
