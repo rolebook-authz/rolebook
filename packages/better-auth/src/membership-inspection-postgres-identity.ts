@@ -31,13 +31,20 @@ export const PG_OWN_ACCESS_SHARE_LOCKS = `l.pid OPERATOR(pg_catalog.=) pg_catalo
 	AND l.mode OPERATOR(pg_catalog.=) 'AccessShareLock'::pg_catalog.text
 	AND l.granted`;
 
+/** Only initdb catalog storage: later initdb objects in pg_catalog are views. */
+export const PG_INITDB_CATALOG = `c.relnamespace OPERATOR(pg_catalog.=) 'pg_catalog'::pg_catalog.regnamespace::pg_catalog.oid
+	AND c.relowner OPERATOR(pg_catalog.=) 10::pg_catalog.oid
+	AND (c.oid OPERATOR(pg_catalog.<) 12000::pg_catalog.oid
+		OR (c.oid OPERATOR(pg_catalog.<) 16384::pg_catalog.oid AND c.relkind OPERATOR(pg_catalog.=) 'v'::pg_catalog."char"))`;
+
 /**
  * The lock `l` is not on a system catalog, its TOAST table or that table's indexes. An exclusion
  * only (`NOT EXISTS`), never a join to `pg_class`: a relation created after this transaction's
  * snapshot is invisible in its catalog rows, yet its lock must still be reported.
  */
 export const PG_NOT_CATALOG_RELATION_LOCK = `NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class c
-		WHERE c.relnamespace OPERATOR(pg_catalog.=) 'pg_catalog'::pg_catalog.regnamespace::pg_catalog.oid
+		WHERE ${PG_INITDB_CATALOG}
+			AND l.relation OPERATOR(pg_catalog.<) 16384::pg_catalog.oid
 			AND (c.oid OPERATOR(pg_catalog.=) l.relation
 				OR (c.reltoastrelid OPERATOR(pg_catalog.<>) 0::pg_catalog.oid
 					AND (c.reltoastrelid OPERATOR(pg_catalog.=) l.relation

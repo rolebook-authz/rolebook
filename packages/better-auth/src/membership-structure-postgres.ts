@@ -96,12 +96,19 @@ const LOCKED: StructureInspection = Object.freeze({ structureMatches: true });
 /**
  * Step 1: the lock timeout, then every planned relation locked in total order. The first refused
  * lock is that relation's refusal; nothing has read a snapshot yet.
+ *
+ * `"timeout_already_set"` (the 1B.2d.3 combined inspection only, whose transaction already set the
+ * same transaction-local timeout before its own earlier locks): skips the `SET` and runs the
+ * identical lock loop. No other mode exists.
  */
 export async function lockPostgresStructure(
 	query: InspectionQuery,
 	specs: readonly StructureSpec[],
+	mode?: "timeout_already_set",
 ): Promise<StructureInspection> {
-	await query(PG_LOCK_TIMEOUT, []);
+	if (mode === undefined) await query(PG_LOCK_TIMEOUT, []);
+	else if (mode !== "timeout_already_set")
+		throw new ConsistencyUnavailableError("dependency_unavailable");
 	for (const spec of specs) {
 		try {
 			await query(pgLockStatement(spec.sql), []);
