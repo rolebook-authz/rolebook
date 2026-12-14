@@ -1147,6 +1147,7 @@ describe("internal module surfaces", () => {
 			"createMembershipLedgerMigrator",
 			"createMembershipRegistrationInspector",
 			"createMembershipSchemaInspector",
+			"createMembershipStructureInspector",
 			"withPostgresBindingWrite",
 			"withSqliteBindingWrite",
 		]);
@@ -1159,6 +1160,63 @@ describe("internal module surfaces", () => {
 		expect(await surface("membership-inspection-checks")).toEqual([
 			"ledgerTriggered",
 			"planSchemaInspection",
+		]);
+		expect(await surface("membership-inspection-sqlite-metadata")).toEqual([
+			"errorCode",
+			"fold",
+			"integer",
+			"keyParts",
+			"mainPragma",
+			"pragmaArgument",
+			"temporaryTriggerTargetsMain",
+			"triggerTarget",
+		]);
+		expect(await surface("membership-inspection-postgres-identity")).toEqual([
+			"PG_CURRENT_DATABASE",
+			"PG_HELD_RELATION_LOCKS",
+			"PG_LOCK_TIMEOUT",
+			"PG_NON_CATALOG_ACCESS_SHARE_LOCKS",
+			"PG_NOT_CATALOG_RELATION_LOCK",
+			"PG_OWN_ACCESS_SHARE_LOCKS",
+			"distinctLockedOids",
+			"isOid",
+			"lockedOids",
+			"oidArray",
+			"parseIntegerArray",
+			"parseVector",
+			"pgErrorCode",
+			"pgLockRefusal",
+			"pgLockStatement",
+			"requireExactLocks",
+			"requireOid",
+		]);
+		expect(await surface("membership-structure-control")).toEqual([
+			"controlSpecs",
+			"pgColumn",
+			"pgText",
+			"sqliteText",
+		]);
+		expect(await surface("membership-structure-specs")).toEqual(["structureSpecs"]);
+		expect(await surface("membership-structure-sqlite-ddl")).toEqual([
+			"DDL_LIMITS",
+			"foldAscii",
+			"sqliteTemplateColumns",
+			"tableDdlDifference",
+			"tokenizeSqlite",
+			"triggerDdlMatches",
+			"withinByteBudget",
+		]);
+		expect(await surface("membership-structure-postgres")).toEqual([
+			"lockPostgresStructure",
+			"normalizePgExpression",
+			"verifyPostgresStructure",
+		]);
+		expect(await surface("membership-structure-sqlite")).toEqual(["verifySqliteStructure"]);
+		expect(await surface("membership-structure-inspection-checks")).toEqual([
+			"planStructureInspection",
+		]);
+		expect(await surface("membership-structure-inspection")).toEqual([
+			"createMembershipStructureInspector",
 		]);
 		expect(await surface("membership-binding-config")).toEqual([
 			"MAX_BINDING_FAMILIES",
@@ -1193,8 +1251,12 @@ describe("internal module surfaces", () => {
 		const migration = await import("../src/membership-ledger-migration.js");
 		const migrationPlan = await import("../src/membership-ledger-migration-plan.js");
 		const registration = await import("../src/membership-registration-inspection.js");
+		const structure = await import("../src/membership-structure-inspection.js");
 		expect(registration.createMembershipRegistrationInspector).toBe(
 			runtime.createMembershipRegistrationInspector,
+		);
+		expect(structure.createMembershipStructureInspector).toBe(
+			runtime.createMembershipStructureInspector,
 		);
 		expect(migration.createMembershipLedgerMigrator).toBe(runtime.createMembershipLedgerMigrator);
 		expect(migration.MembershipLedgerMigrationError).toBe(
@@ -1258,6 +1320,15 @@ const MODULES = [
 	"membership-binding-config",
 	"membership-catalog",
 	"membership-evidence",
+	"membership-inspection-sqlite-metadata",
+	"membership-inspection-postgres-identity",
+	"membership-structure-control",
+	"membership-structure-specs",
+	"membership-structure-sqlite-ddl",
+	"membership-structure-postgres",
+	"membership-structure-sqlite",
+	"membership-structure-inspection-checks",
+	"membership-structure-inspection",
 ];
 
 test("no export of the shared modules turns a live write lease into a query method", async () => {

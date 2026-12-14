@@ -20,6 +20,22 @@ import {
 	requireUtf8,
 	statementColumns,
 } from "./membership-evidence.js";
+import {
+	lockedOids,
+	PG_HELD_RELATION_LOCKS,
+	PG_LOCK_TIMEOUT,
+	PG_NON_CATALOG_ACCESS_SHARE_LOCKS,
+	PG_NOT_CATALOG_RELATION_LOCK,
+	PG_OWN_ACCESS_SHARE_LOCKS,
+	pgErrorCode,
+	pgLockRefusal,
+} from "./membership-inspection-postgres-identity.js";
+import {
+	fold,
+	type InspectionQuery,
+	integer,
+	pragmaArgument,
+} from "./membership-inspection-sqlite-metadata.js";
 import { quote } from "./tables.js";
 
 /** The registries inspected, named by their planned catalog role, in inspection order. */
@@ -47,9 +63,6 @@ export type RegistrationInspection =
 			readonly relation: RegistrationRelationRole;
 			readonly reason: RegistrationRefusal;
 	  };
-
-/** Rows of one statement. Supplied by the owner of the transaction, never by this module. */
-type InspectionQuery = (sql: string, values: readonly string[]) => Promise<readonly Row[]>;
 
 /** The checks for one captured configuration. Neither method opens or ends a transaction. */
 interface RegistrationInspectionPlan {
@@ -289,66 +302,16 @@ function registrationsEqual(
 	return consumed.size === spec.expected.length;
 }
 
-function errorCode(error: unknown): unknown {
-	return typeof error === "object" && error !== null
-		? (error as { readonly code?: unknown }).code
-		: undefined;
-}
-
-/** A SQLite integer as read with or without `safeIntegers`; anything else is `undefined`. */
-function integer(value: unknown): number | undefined {
-	if (typeof value === "number" && Number.isInteger(value)) return value;
-	if (typeof value === "bigint") return Number(value);
-	return undefined;
-}
-
-/** SQLite compares identifiers folding ASCII case only. */
-function fold(name: string): string {
-	return name.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
-}
-
 // ---------------------------------------------------------------------------------------------
 // PostgreSQL
 // ---------------------------------------------------------------------------------------------
 
-/** Transaction-local; applies to each lock wait separately. */
-const PG_LOCK_TIMEOUT = "SET LOCAL lock_timeout = '5s'";
-
 /*
  * Every comparison below names its built-in operator (`OPERATOR(pg_catalog.<op>)`) on operands of
  * explicit `pg_catalog` types, and compares names in the "C" collation: the caller's own
- * `search_path`, which is never changed, cannot substitute an operator of another schema.
+ * `search_path`, which is never changed, cannot substitute an operator of another schema. The lock
+ * primitives are shared with the structure inspection (`membership-inspection-postgres-identity.ts`).
  */
-
-/** This backend's current database. */
-const PG_CURRENT_DATABASE = `(SELECT d.oid FROM pg_catalog.pg_database d
-		WHERE d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database())`;
-
-/**
- * The granted relation-level ACCESS SHARE locks this backend holds in the current database: the
- * mode `LOCK TABLE ... IN ACCESS SHARE MODE` and every plain read take. Predicate (`SIReadLock`)
- * entries are not counted: a SERIALIZABLE transaction's predicate locks can outlive it, still
- * listed under the pid of the connection it ran on.
- */
-const PG_OWN_ACCESS_SHARE_LOCKS = `l.pid OPERATOR(pg_catalog.=) pg_catalog.pg_backend_pid()
-	AND l.database OPERATOR(pg_catalog.=) ${PG_CURRENT_DATABASE}
-	AND l.locktype OPERATOR(pg_catalog.=) 'relation'::pg_catalog.text
-	AND l.mode OPERATOR(pg_catalog.=) 'AccessShareLock'::pg_catalog.text
-	AND l.granted`;
-
-/**
- * The lock `l` is not on a system catalog, its TOAST table or that table's indexes. An exclusion
- * only (`NOT EXISTS`), never a join to `pg_class`: a relation created after this transaction's
- * snapshot is invisible in its catalog rows, yet its lock must still be reported.
- */
-const PG_NOT_CATALOG_RELATION_LOCK = `NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class c
-		WHERE c.relnamespace OPERATOR(pg_catalog.=) 'pg_catalog'::pg_catalog.regnamespace::pg_catalog.oid
-			AND (c.oid OPERATOR(pg_catalog.=) l.relation
-				OR (c.reltoastrelid OPERATOR(pg_catalog.<>) 0::pg_catalog.oid
-					AND (c.reltoastrelid OPERATOR(pg_catalog.=) l.relation
-						OR EXISTS (SELECT 1 FROM pg_catalog.pg_index i
-							WHERE i.indrelid OPERATOR(pg_catalog.=) c.reltoastrelid
-								AND i.indexrelid OPERATOR(pg_catalog.=) l.relation)))))`;
 
 /**
  * The relation in its exact schema, with the statement's encodings. `locked`: this backend holds
@@ -395,22 +358,6 @@ const PG_RESOLUTION =
 	"SELECT pg_catalog.to_regclass($1::pg_catalog.text)::pg_catalog.oid::pg_catalog.text AS resolved";
 
 /**
- * The ACCESS SHARE locks this backend holds on relations other than the system catalogs (with their
- * TOAST storage). Once every registry is verified, exactly the verified registries: `LOCK TABLE`
- * on a view also locks every relation its query reads, so anything more means some locked name
- * denoted another relation than the one verified under it.
- */
-const PG_NON_CATALOG_ACCESS_SHARE_LOCKS = `SELECT l.relation::pg_catalog.text AS oid
-FROM pg_catalog.pg_locks l
-WHERE ${PG_OWN_ACCESS_SHARE_LOCKS}
-	AND ${PG_NOT_CATALOG_RELATION_LOCK}`;
-
-/** Every ACCESS SHARE relation lock this backend holds in the current database. */
-const PG_HELD_RELATION_LOCKS = `SELECT l.relation::pg_catalog.text AS oid
-FROM pg_catalog.pg_locks l
-WHERE ${PG_OWN_ACCESS_SHARE_LOCKS}`;
-
-/**
  * The ACCESS SHARE relation locks of this backend in the current database other than those on the
  * verified relation `$1`, its indexes, its TOAST table and that table's indexes, and the system
  * catalogs with their TOAST tables and indexes. Exclusions only (`NOT`, `NOT EXISTS`), never a join
@@ -434,20 +381,7 @@ WHERE ${PG_OWN_ACCESS_SHARE_LOCKS}
 	AND ${PG_NOT_CATALOG_RELATION_LOCK}`;
 
 /** A refused lock or read as a refusal; anything else (timeouts included) is thrown. */
-function pgRefusal(error: unknown): RegistrationRefusal | undefined {
-	switch (errorCode(error)) {
-		case "42P01": // undefined_table
-		case "3F000": // invalid_schema_name
-			return "relation_missing";
-		case "42501": // insufficient_privilege
-			return "privilege_missing";
-		case "42809": // wrong_object_type
-		case "0A000": // feature_not_supported
-			return "relation_incompatible";
-		default:
-			return undefined;
-	}
-}
+const pgRefusal: (error: unknown) => RegistrationRefusal | undefined = pgLockRefusal;
 
 /** A qualifying registry's verified, locked relation, or the refusal it gives. */
 type PgRelationCheck =
@@ -520,17 +454,6 @@ async function inspectPgRelation(
 	return { ok: true, oid };
 }
 
-/** The relation OIDs a lock listing names; anything else is a thrown failure. */
-function lockedOids(rows: readonly Row[]): Set<string> {
-	const oids = new Set<string>();
-	for (const row of rows) {
-		if (typeof row.oid !== "string")
-			throw new ConsistencyUnavailableError("dependency_unavailable");
-		oids.add(row.oid);
-	}
-	return oids;
-}
-
 /** Each projected row's own relation (`tableoid`). */
 const PG_ROW_RELATION = "rb_tableoid";
 
@@ -595,7 +518,7 @@ async function inspectPostgres(
 		try {
 			rows = await query(pgRows(spec), []);
 		} catch (error) {
-			const code = errorCode(error);
+			const code = pgErrorCode(error);
 			if (code === "42501") return refuse(spec.role, "privilege_missing");
 			if (PG_SWAPPED.has(code)) throw new ConsistencyUnavailableError("dependency_unavailable");
 			throw error;
@@ -622,17 +545,6 @@ async function inspectPostgres(
 // ---------------------------------------------------------------------------------------------
 // SQLite
 // ---------------------------------------------------------------------------------------------
-
-/**
- * The literal argument of a native `PRAGMA main.<name>(...)`, as a single-quoted SQL string.
- * Native PRAGMAs take no bound parameters, and the `pragma_*` table-valued functions, which do,
- * are shadowed by any ordinary table of that name in any schema. A name holding NUL cannot be
- * passed faithfully: a dependency failure, never a guess.
- */
-function pragmaArgument(value: string): string {
-	if (value.includes("\0")) throw new ConsistencyUnavailableError("dependency_unavailable");
-	return `'${value.replaceAll("'", "''")}'`;
-}
 
 async function inspectSqliteRelation(
 	query: InspectionQuery,
