@@ -76,9 +76,10 @@ const definitions = {
 	account_head: "subject_id current_u? proposed_u? state revision# | subject_id",
 	history:
 		"tenant_id subject_id generation+ phase tenure? account? operation_id proof actor actor_generation+ recorded_at | tenant_id subject_id generation phase operation_id",
+	// Only fixed-size digests enter the claim keys. Keep the full values for exact comparisons.
 	tenure_claim:
-		"tenant_id subject_id tenure generation+ operation_id | tenant_id subject_id tenure",
-	account_claim: "subject_id account operation_id | subject_id account",
+		"tenant_id subject_id tenure_digest tenure generation+ operation_id | tenant_id subject_id tenure_digest",
+	account_claim: "subject_id account_digest account operation_id | subject_id account_digest",
 	job: "tenant_id subject_id old_generation+ origin operation_id fingerprint intent old_m? old_u? next_m? next_u? proof actor actor_generation+ state revision+ started_at | tenant_id operation_id",
 	action:
 		"tenant_id family resource_id namespace native_key operation_id digest actor actor_generation+ subject_id subject_generation+ incarnation version expected_revision# kind target state result_revision event_id native_fingerprint | tenant_id family resource_id namespace native_key | tenant_id operation_id family resource_id incarnation kind target expected_revision",
@@ -117,6 +118,7 @@ export function session(c: CapturedBinding, driver: InspectionQuery): Session {
 export function layout(s: Session) {
 	const statements: string[] = [];
 	const eq = s.pg ? " OPERATOR(pg_catalog.=) " : "=";
+	const length = s.pg ? "pg_catalog.length" : "length";
 	const ne = s.pg ? " OPERATOR(pg_catalog.<>) " : " <> ";
 	if (s.pg)
 		statements.push(
@@ -139,12 +141,12 @@ export function layout(s: Session) {
 		});
 		for (const [i, key] of keys.entries())
 			columns.push(`${i ? "UNIQUE" : "PRIMARY KEY"} (${key.replaceAll(" ", ",")})`);
-		if (name === "arming") {
-			const length = s.pg ? "pg_catalog.length" : "length";
+		if (name === "arming")
 			columns.push(
 				`CHECK (singleton${eq}1 AND format_version${eq}1 AND ${length}(sha256_digest)${eq}64 AND ${length}(layout_digest)${eq}64)`,
 			);
-		}
+		if (name === "tenure_claim") columns.push(`CHECK (${length}(tenure_digest)${eq}64)`);
+		if (name === "account_claim") columns.push(`CHECK (${length}(account_digest)${eq}64)`);
 		if (name === "account_head")
 			columns.push(
 				`CHECK ((state${eq}'active' AND proposed_u IS NULL) OR (state${eq}'frozen' AND proposed_u IS NOT NULL))`,

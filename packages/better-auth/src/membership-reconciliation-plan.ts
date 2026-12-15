@@ -430,8 +430,8 @@ export function planReconciliation(c: CapturedBinding, epoch: string) {
 						if (u)
 							one(
 								await q(
-									`INSERT INTO ${rec.account_claim} VALUES (?,?,'initial') RETURNING subject_id`,
-									[id, u],
+									`INSERT INTO ${rec.account_claim} VALUES (?,?,?,'initial') RETURNING subject_id`,
+									[id, digest("account-claim", [u]), u],
 								),
 							);
 					}
@@ -446,8 +446,8 @@ export function planReconciliation(c: CapturedBinding, epoch: string) {
 						if (row.tenure)
 							one(
 								await q(
-									`INSERT INTO ${rec.tenure_claim} VALUES (?,?,?,1,'initial') RETURNING subject_id`,
-									[...key, String(row.tenure)],
+									`INSERT INTO ${rec.tenure_claim} VALUES (?,?,?,?,1,'initial') RETURNING subject_id`,
+									[...key, digest("tenure-claim", [String(row.tenure)]), String(row.tenure)],
 								),
 							);
 					}

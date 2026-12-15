@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { fixture } from "./membership-reconciliation-fixtures.js";
+import { digest } from "../src/membership-reconciliation-layout.js";
+import { fixture, type Fixture } from "./membership-reconciliation-fixtures.js";
 import { SETUP_CAPS } from "./pg-setup.js";
 for (const kind of ["grantRole", "issueInvitation"] as const)
 	test(`Sharing subtraction ${kind}`, async () => {
@@ -43,24 +44,6 @@ test("expired grants are physical work, an unauthorized operator cannot lift a b
 			),
 		).toEqual([{ result_revision: "2", actor: "boss", subject_id: "alice" }]);
 		expect(await gate.finish(request("finish"))).toEqual({ status: "retired" });
-	} finally {
-		await w.close();
-	}
-});
-
-test("a live owner blocks across families without transfer or grant changes", async () => {
-	const w = await fixture("sqlite", { families: 2 });
-	try {
-		await w.initialize("owned", "item1", "t", "alice");
-		await w.gate.start(w.request("start"));
-		for (const phase of ["step", "finish"] as const)
-			expect(await w.gate[phase](w.request(phase))).toMatchObject({ reason: "owned" });
-		expect(await w.query("SELECT subject_id FROM rb_item1_rolebook_owner")).toEqual([
-			{ subject_id: "alice" },
-		]);
-		expect(await w.query("SELECT state FROM rb_binding WHERE subject_id='alice'")).toEqual([
-			{ state: "reconciling" },
-		]);
 	} finally {
 		await w.close();
 	}
@@ -185,8 +168,519 @@ test("a grant without matching creator or incarnation provenance stays fenced", 
 	}
 });
 
+// Use SQL expressions so even malformed text reaches every copy of the identifier
+// unchanged. Keep the child, audit, admission and action evidence consistent.
+async function laterResource({ query, pool }: Fixture, id: string, owner: string, inc: string) {
+	const now = pool ? "CURRENT_TIMESTAMP" : "1";
+	await query(`INSERT INTO ${pool ? "res." : ""}item1s VALUES ('t',${id},'v1',1)`);
+	await query(`INSERT INTO rb_item1_rolebook_revision_floor VALUES ('t',${id},1)`);
+	await query(
+		`INSERT INTO rb_item1_rolebook_owner VALUES ('t',${id},'user',${owner},${now},'user','boss',${inc})`,
+	);
+}
+
+// A later admission keeps the sealed generation-one enrollment intact.
+async function admitLater(w: Fixture, actor: string) {
+	const { query, rec } = w;
+	await query(
+		`INSERT INTO ${w.app}rb_binding VALUES ('dep','t','user',${actor},'membership-table',2,'retired','tenure',NULL)`,
+	);
+	await query(`INSERT INTO ${rec}tenure_claim VALUES ('t',${actor},?,'tenure',2,'seed')`, [
+		digest("tenure-claim", ["tenure"]),
+	]);
+	await query(`INSERT INTO ${rec}account_head VALUES (${actor},NULL,NULL,'active',0)`);
+	await query(
+		`INSERT INTO ${rec}history VALUES ('t',${actor},2,'admit','tenure',NULL,'seed','proof','offline',1,'then')`,
+	);
+}
+
+async function laterGrant(
+	w: Fixture,
+	{ id = "'later'", owner = "'boss'", inc = "'inc'", actor = "'boss'" } = {},
+) {
+	const { query, rec, pool } = w;
+	const now = pool ? "CURRENT_TIMESTAMP" : "1";
+	await laterResource(w, id, owner, inc);
+	await query(
+		`INSERT INTO rb_item1_rolebook_member VALUES ('t',${id},'user','alice','viewer',${now},'user',${actor},NULL)`,
+	);
+	const generation = actor === "'boss'" ? 1 : 2;
+	if (generation === 2) await admitLater(w, actor);
+	await query(`INSERT INTO rb_item1_rolebook_audit
+ (event_id,tenant_id,resource_id,actor_type,actor_id,action,subject_type,subject_id,occurred_at,idempotency_key,incarnation_id)
+ VALUES ('event','t',${id},'user',${actor},'member.granted','user','alice',${now},'grant',${inc})`);
+	await query(`INSERT INTO ${rec}action VALUES ('t','item1',${id},'mutation','grant','seed','digest',${actor},${generation},
+ 'alice',1,${inc},'v1',0,'grantRole','alice','committed','1','event','fingerprint')`);
+}
+
+async function expectUntouched({ gate, request, query, rec }: Fixture) {
+	const finish = await gate.finish(request("finish"));
+	const step = await gate.step(request("step"));
+	const refused = { status: "refused", reason: "unproven" } as const;
+	expect({
+		step,
+		finish,
+		members: await query("SELECT subject_id FROM rb_item_rolebook_member"),
+		revocations: await query("SELECT 1 FROM rb_item_rolebook_audit WHERE action='member.revoked'"),
+		invitations: await query(
+			"SELECT 1 FROM rb_item1_rolebook_invitation WHERE revoked_at IS NOT NULL",
+		),
+		actions: await query(`SELECT 1 FROM ${rec}action WHERE operation_id='op'`),
+	}).toEqual({
+		step: refused,
+		finish: refused,
+		members: [{ subject_id: "alice" }],
+		revocations: [],
+		invitations: [],
+		actions: [],
+	});
+}
+
+for (const kind of ["grantRole", "issueInvitation"] as const)
+	for (const column of ["rolebook_sharing_revision", "version"])
+		test(`SQLite rejects a later ${kind} with BLOB ${column} before cleanup`, async () => {
+			const w = await fixture("sqlite", { families: 2 });
+			try {
+				await w.initialize();
+				await w.seed("grantRole");
+				await w.initialize("later", "item1");
+				await w.seed(kind, "later", "item1");
+				await w.query(`UPDATE item1s SET ${column}=CAST(CAST(${column} AS TEXT) AS BLOB)`);
+				expect(await w.gate.start(w.request("start"))).toEqual({ status: "blocked" });
+				await expectUntouched(w);
+			} finally {
+				await w.close();
+			}
+		});
+
+const malformed = [
+	["42 surrogate encodings", "EDA080".repeat(42)],
+	["43 surrogate encodings", "EDA080".repeat(43)],
+	["invalid lead byte", "FF61"],
+	["lone continuation byte", "80"],
+	["incomplete BOM", "EFBB61"],
+	["out-of-range scalar", "F4908080"],
+] as const;
+
+const replacement = "'\uFFFDa'";
+const invalidText = "CAST(X'FF61' AS TEXT)";
+
+async function laterInvitation(
+	w: Fixture,
+	{
+		id = "'later'",
+		owner = "'boss'",
+		inc = "'inc'",
+		invitation = "'invite'",
+		issuer = "'boss'",
+		recipient = "'alice'",
+		key = "'issue'",
+		malformedLink = "",
+	} = {},
+) {
+	const { query, rec, pool } = w;
+	const now = pool ? "CURRENT_TIMESTAMP" : "1";
+	const expires = pool ? "CURRENT_TIMESTAMP + interval '1 day'" : "2";
+	const ig = issuer === replacement ? 2 : 1;
+	const rg = recipient === replacement ? 2 : 1;
+	await laterResource(w, id, owner, inc);
+	await query(`INSERT INTO rb_item1_rolebook_invitation
+ (tenant_id,resource_id,invitation_id,recipient_subject_type,recipient_subject_id,role,token_digest,expires_at,created_at,created_by_type,created_by_id)
+ VALUES ('t',${id},${invitation},'user',${recipient},'viewer','digest',${expires},${now},'user',${issuer})`);
+	await query(`INSERT INTO rb_item1_rolebook_audit
+ (event_id,tenant_id,resource_id,actor_type,actor_id,action,invitation_id,occurred_at,idempotency_key,incarnation_id)
+ VALUES ('event','t',${id},'user',${issuer},'invitation.issued',${invitation},${now},${key},${inc})`);
+	await query(`INSERT INTO ${rec}action VALUES ('t','item1',${id},'mutation',${key},'seed','digest',${issuer},${ig},
+ ${recipient},${rg},${inc},'v1',0,'issueInvitation',${recipient},'committed','1','event','fingerprint')`);
+	const linkIssuer = malformedLink === "issuer" ? invalidText : issuer;
+	const linkRecipient = malformedLink === "recipient" ? invalidText : recipient;
+	const linkKey = malformedLink === "issue_key" ? invalidText : key;
+	await query(
+		`INSERT INTO ${rec}invitation VALUES ('t','item1',${id},${inc},${invitation},${linkIssuer},${ig},${linkRecipient},${rg},${linkKey},NULL)`,
+	);
+}
+
+for (const [field, issuer, recipient] of [
+	["created_by_id", replacement, "'alice'"],
+	["recipient_subject_id", "'boss'", replacement],
+	["created_by_id", replacement, "'ben'"],
+	["issuer", replacement, "'alice'"],
+	["recipient", "'boss'", replacement],
+	["issue_key", replacement, "'alice'"],
+] as const)
+	test(`SQLite refuses lossy invitation ${field} for ${recipient} before cleanup`, async () => {
+		const w = await fixture("sqlite", { families: 2 });
+		try {
+			await w.initialize();
+			await w.seed("grantRole");
+			await admitLater(w, replacement);
+			await laterInvitation(w, {
+				issuer,
+				recipient,
+				key: replacement,
+				malformedLink: field,
+			});
+			if (field === "created_by_id" || field === "recipient_subject_id")
+				await w.query(`UPDATE rb_item1_rolebook_invitation SET ${field}=${invalidText}`);
+			expect(await w.gate.start(w.request("start"))).toEqual({ status: "blocked" });
+			await expectUntouched(w);
+			// Even when no work remains for Alice, unrelated malformed evidence blocks retirement.
+			if (recipient !== "'alice'") {
+				await w.query("DELETE FROM rb_item_rolebook_member");
+				expect(await w.gate.finish(w.request("finish"))).toEqual({
+					status: "refused",
+					reason: "unproven",
+				});
+			}
+		} finally {
+			await w.close();
+		}
+	});
+
+for (const child of ["member", "invitation"] as const)
+	test(`SQLite refuses a lossy ${child} creator changed after discovery`, async () => {
+		let changed = false;
+		const w = await fixture("sqlite", {
+			families: 2,
+			// Sharing resolves its principal after planning and before the mutation lock.
+			async beforeResolve(q) {
+				if (changed) return;
+				await q(`UPDATE rb_item1_rolebook_${child} SET created_by_id=${invalidText}`, []);
+				changed = true;
+			},
+		});
+		try {
+			if (child === "member") await laterGrant(w, { actor: replacement });
+			else {
+				await admitLater(w, replacement);
+				await laterInvitation(w, { issuer: replacement });
+			}
+			expect(await w.gate.start(w.request("start"))).toEqual({ status: "blocked" });
+			expect(changed).toBe(false);
+			const step = await w.gate.step(w.request("step"));
+			expect(changed).toBe(true);
+			expect(step).toEqual({ status: "refused", reason: "unproven" });
+			expect(
+				await w.query("SELECT action FROM rb_item1_rolebook_audit WHERE action LIKE '%.revoked'"),
+			).toEqual([]);
+			expect(await w.query(`SELECT 1 FROM ${w.rec}action WHERE operation_id='op'`)).toEqual([]);
+			expect(
+				await w.query(
+					`SELECT hex(created_by_id) AS actor FROM rb_item1_rolebook_${child} WHERE ${child === "member" ? "subject_id='alice'" : "revoked_at IS NULL"}`,
+				),
+			).toEqual([{ actor: "FF61" }]);
+		} finally {
+			await w.close();
+		}
+	});
+
+for (const field of ["id", "invitation", "owner", "inc"] as const)
+	for (const [label, hex] of malformed)
+		test(`SQLite rejects later invitation field ${field} with ${label} before cleanup`, async () => {
+			const w = await fixture("sqlite", { families: 2 });
+			try {
+				await w.initialize();
+				await w.seed("grantRole");
+				await laterInvitation(w, { [field]: `CAST(X'${hex}' AS TEXT)` });
+				expect(await w.gate.start(w.request("start"))).toEqual({ status: "blocked" });
+				await expectUntouched(w);
+			} finally {
+				await w.close();
+			}
+		});
+
+test("SQLite retires an invitation containing valid replacement characters", async () => {
+	const w = await fixture("sqlite", { families: 2 });
+	try {
+		const value = "'\uFFFD'";
+		await laterInvitation(w, { id: value, invitation: value, inc: value });
+		expect(await w.gate.start(w.request("start"))).toEqual({ status: "blocked" });
+		expect(await w.gate.step(w.request("step"))).toEqual({ status: "progress" });
+		expect(await w.gate.finish(w.request("finish"))).toEqual({ status: "retired" });
+	} finally {
+		await w.close();
+	}
+});
+
+test("SQLite checks Unicode grants beyond the first page before cleanup", async () => {
+	const w = await fixture("sqlite", { families: 2 });
+	try {
+		await w.initialize();
+		await w.seed("grantRole");
+		await w.query("BEGIN");
+		for (let i = 0; i < 257; i++) await laterGrant(w, { id: `'é${String(i).padStart(3, "0")}'` });
+		await w.query("COMMIT");
+		expect(await w.gate.start(w.request("start"))).toEqual({ status: "blocked" });
+		await w.query("UPDATE rb_item1_rolebook_owner SET subject_id=? WHERE resource_id='é256'", [
+			"😀".repeat(65),
+		]);
+		await expectUntouched(w);
+		await w.query("UPDATE rb_item1_rolebook_owner SET subject_id='boss' WHERE resource_id='é256'");
+		expect(await w.gate.step(w.request("step"))).toEqual({ status: "progress" });
+	} finally {
+		await w.close();
+	}
+});
+
 for (const dialect of ["sqlite", "postgres"] as const) {
 	const run = test.skipIf(dialect === "postgres" && !SETUP_CAPS.createdb);
+	run(
+		`${dialect} retires valid replacement characters in grants and invitations`,
+		async () => {
+			const w = await fixture(dialect, { families: 2 });
+			try {
+				await laterGrant(w, { id: "'grant'", actor: replacement });
+				await laterInvitation(w, { issuer: replacement, key: replacement });
+				await laterInvitation(w, {
+					id: "'long'",
+					invitation: "'second'",
+					issuer: replacement,
+					key: `'${"k".repeat(129)}'`,
+				});
+				expect(await w.gate.start(w.request("start"))).toEqual({ status: "blocked" });
+				for (let i = 0; i < 3; i++)
+					expect(await w.gate.step(w.request("step"))).toEqual({ status: "progress" });
+				expect(await w.gate.finish(w.request("finish"))).toEqual({ status: "retired" });
+			} finally {
+				await w.close();
+			}
+		},
+		15000,
+	);
+
+	run(
+		`${dialect} keeps email invitations unsupported before reading subject bytes`,
+		async () => {
+			const w = await fixture(dialect);
+			try {
+				await w.initialize();
+				await w.seed("issueInvitation");
+				await w.query(
+					"UPDATE rb_item_rolebook_invitation SET recipient_subject_type=NULL,recipient_subject_id=NULL,recipient_email='pending@example.test'",
+				);
+				expect(await w.gate.start(w.request("start"))).toEqual({ status: "blocked" });
+				for (const phase of ["step", "finish"] as const)
+					expect(await w.gate[phase](w.request(phase))).toEqual({
+						status: "refused",
+						reason: "unsupported",
+					});
+			} finally {
+				await w.close();
+			}
+		},
+		15000,
+	);
+
+	const invalid = [
+		["65 astral characters", `'${"😀".repeat(65)}'`],
+		["129 mixed units", `'${"a".repeat(127)}😀'`],
+		["leading BOM", dialect === "postgres" ? "chr(65279) || 'a'" : "char(65279) || 'a'"],
+		...(dialect === "sqlite"
+			? ([
+					["embedded NUL", "'a' || char(0) || 'b'"],
+					...malformed.map(([label, hex]) => [label, `CAST(X'${hex}' AS TEXT)`] as const),
+				] as const)
+			: []),
+	] as const;
+	for (const field of ["id", "owner", "inc", "actor"] as const)
+		for (const [label, value] of invalid)
+			run(
+				`${dialect} rejects later grant ${field} with ${label} before cleanup`,
+				async () => {
+					const w = await fixture(dialect, { families: 2 });
+					try {
+						await w.initialize();
+						await w.seed("grantRole");
+						await laterGrant(w, { [field]: value });
+						expect(await w.gate.start(w.request("start"))).toEqual({ status: "blocked" });
+						await expectUntouched(w);
+					} finally {
+						await w.close();
+					}
+				},
+				15000,
+			);
+
+	run(
+		`${dialect} retires Unicode grants at the UTF-16 boundary`,
+		async () => {
+			const w = await fixture(dialect, { families: 2 });
+			try {
+				await w.initialize();
+				await w.seed("grantRole");
+				const valid = [
+					"😀".repeat(64),
+					`${"a".repeat(126)}😀`,
+					"é".repeat(128),
+					"€".repeat(128),
+					"a\uFEFFb",
+				];
+				for (const value of valid) {
+					const expr = `'${value}'`;
+					await laterGrant(w, { id: expr, inc: expr, actor: expr });
+				}
+				expect(await w.gate.start(w.request("start"))).toEqual({ status: "blocked" });
+				for (let i = 0; i <= valid.length; i++)
+					expect(await w.gate.step(w.request("step"))).toEqual({ status: "progress" });
+				expect(await w.gate.finish(w.request("finish"))).toEqual({ status: "retired" });
+			} finally {
+				await w.close();
+			}
+		},
+		20000,
+	);
+
+	for (const damage of [
+		"restored invitation",
+		"unwitnessed grant",
+		"stale revision floor",
+	] as const)
+		run(
+			`${dialect} a later family's ${damage} blocks all earlier cleanup`,
+			async () => {
+				const w = await fixture(dialect, { families: 2 });
+				try {
+					const { gate, request, query, rec } = w;
+					if (damage === "restored invitation") {
+						await w.initialize("managed", "item1");
+						await w.seed("grantRole", "managed", "item1", "t", false, "manager");
+						await w.seed("issueInvitation", "managed", "item1", "t", true);
+						const ben = { subjectId: "ben", oldM: "m-ben", operationId: "ben-leaving" };
+						expect(await gate.start(request("start", ben))).toEqual({ status: "blocked" });
+						expect(await gate.step(request("step", ben))).toEqual({ status: "progress" });
+						expect(await gate.finish(request("finish", ben))).toEqual({ status: "retired" });
+						expect(
+							await query(
+								`SELECT recipient FROM ${rec}invitation WHERE family='item1' AND settlement IS NOT NULL`,
+							),
+						).toEqual([{ recipient: "ben" }]);
+					} else {
+						// A valid first member in this family cannot stand in for all its grants.
+						await w.initialize("first", "item1");
+						await w.seed("grantRole", "first", "item1");
+					}
+					await w.initialize("grant");
+					await w.seed("grantRole", "grant");
+					await w.initialize("invite");
+					await w.seed("issueInvitation", "invite");
+					await w.initialize("later", "item1");
+					await w.seed("grantRole", "later", "item1");
+					if (damage === "unwitnessed grant")
+						await query(
+							"UPDATE rb_item1_rolebook_member SET created_by_id='ben' WHERE resource_id='later'",
+						);
+					if (damage === "stale revision floor")
+						await query(
+							"UPDATE rb_item1_rolebook_revision_floor SET sharing_revision=10 WHERE resource_id='later'",
+						);
+					expect(await gate.start(request("start"))).toEqual({ status: "blocked" });
+					if (damage === "restored invitation")
+						await query(
+							"UPDATE rb_item1_rolebook_invitation SET revoked_at=NULL,revoked_by_type=NULL,revoked_by_id=NULL",
+						);
+
+					for (const phase of ["finish", "step"] as const)
+						expect(await gate[phase](request(phase))).toEqual({
+							status: "refused",
+							reason: "unproven",
+						});
+					expect(await query(`SELECT 1 FROM ${rec}action WHERE operation_id='op'`)).toEqual([]);
+					expect(
+						await query("SELECT resource_id FROM rb_item_rolebook_member WHERE subject_id='alice'"),
+					).toEqual([{ resource_id: "grant" }]);
+					expect(
+						await query(
+							"SELECT resource_id FROM rb_item1_rolebook_member WHERE subject_id='alice' ORDER BY resource_id",
+						),
+					).toEqual(
+						damage === "restored invitation"
+							? [{ resource_id: "later" }, { resource_id: "managed" }]
+							: [{ resource_id: "first" }, { resource_id: "later" }],
+					);
+					expect(
+						await query(
+							"SELECT recipient_subject_id FROM rb_item_rolebook_invitation WHERE revoked_at IS NULL AND consumed_at IS NULL",
+						),
+					).toEqual([{ recipient_subject_id: "alice" }]);
+					if (damage === "restored invitation")
+						expect(
+							await query(
+								"SELECT recipient_subject_id FROM rb_item1_rolebook_invitation WHERE revoked_at IS NULL AND consumed_at IS NULL",
+							),
+						).toEqual([{ recipient_subject_id: "ben" }]);
+				} finally {
+					await w.close();
+				}
+			},
+			15000,
+		);
+
+	run(
+		`${dialect} validates invitations after the first actionable invitation in a family`,
+		async () => {
+			const w = await fixture(dialect);
+			try {
+				const { gate, request, query, rec } = w;
+				for (const id of ["first", "last"]) {
+					await w.initialize(id);
+					await w.seed("issueInvitation", id);
+				}
+				expect(await gate.start(request("start"))).toEqual({ status: "blocked" });
+				await query(
+					"UPDATE rb_item_rolebook_invitation SET created_by_id='ben' WHERE resource_id='last'",
+				);
+				for (const phase of ["finish", "step"] as const)
+					expect(await gate[phase](request(phase))).toEqual({
+						status: "refused",
+						reason: "unproven",
+					});
+				expect(await query(`SELECT 1 FROM ${rec}action WHERE operation_id='op'`)).toEqual([]);
+				expect(
+					await query(
+						"SELECT 1 FROM rb_item_rolebook_invitation WHERE revoked_at IS NULL AND consumed_at IS NULL",
+					),
+				).toHaveLength(2);
+			} finally {
+				await w.close();
+			}
+		},
+		15000,
+	);
+
+	run(
+		`${dialect} a live owner blocks across families without transfer or grant changes`,
+		async () => {
+			const w = await fixture(dialect, { families: 2 });
+			try {
+				await w.initialize("grant", "item");
+				await w.seed("grantRole", "grant", "item");
+				await w.initialize("owned", "item1", "t", "alice");
+				expect(await w.gate.start(w.request("start"))).toEqual({ status: "blocked" });
+				for (const phase of ["step", "finish"] as const)
+					expect(await w.gate[phase](w.request(phase))).toEqual({
+						status: "refused",
+						reason: "owned",
+					});
+				expect(await w.query("SELECT subject_id FROM rb_item_rolebook_member")).toEqual([
+					{ subject_id: "alice" },
+				]);
+				expect(await w.query(`SELECT 1 FROM ${w.rec}action WHERE operation_id='op'`)).toEqual([]);
+				expect(await w.query(`SELECT operation_id,kind FROM ${w.rec}action`)).toEqual([
+					{ operation_id: "seed", kind: "grantRole" },
+				]);
+				expect(await w.query("SELECT subject_id FROM rb_item1_rolebook_owner")).toEqual([
+					{ subject_id: "alice" },
+				]);
+				expect(
+					await w.query(`SELECT state FROM ${w.app}rb_binding WHERE subject_id='alice'`),
+				).toEqual([{ state: "reconciling" }]);
+			} finally {
+				await w.close();
+			}
+		},
+		15000,
+	);
+
 	run(
 		`${dialect} a returned mutation fence refusal leaves no action reservation`,
 		async () => {
@@ -245,6 +739,16 @@ for (const dialect of ["sqlite", "postgres"] as const) {
 				await w.seed("issueInvitation");
 				await w.seed("issueInvitation", "other", "item1");
 				expect(await gate.start(request("start"))).toEqual({ status: "blocked" });
+				await query(
+					"UPDATE rb_item1_rolebook_invitation SET recipient_subject_type=NULL, recipient_subject_id=NULL,recipient_email='pending@example.test'",
+				);
+				expect(await gate.step(request("step"))).toEqual({
+					status: "refused",
+					reason: "unsupported",
+				});
+				await query(
+					"UPDATE rb_item1_rolebook_invitation SET recipient_subject_type='user', recipient_subject_id='alice',recipient_email=NULL",
+				);
 				await query(`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<1023)
  INSERT INTO rb_item1_rolebook_invitation
  SELECT tenant_id,resource_id,'copy'||n,recipient_subject_type,recipient_subject_id,recipient_email,role,
@@ -255,6 +759,9 @@ for (const dialect of ["sqlite", "postgres"] as const) {
 					reason: "unsupported",
 				});
 				await query("DELETE FROM rb_item1_rolebook_invitation WHERE invitation_id='copy1023'");
+				// Exactly 1024 fits the budget, but the copies have no issuance evidence.
+				expect(await gate.step(request("step"))).toEqual({ status: "refused", reason: "unproven" });
+				await query("DELETE FROM rb_item1_rolebook_invitation WHERE invitation_id LIKE 'copy%'");
 				expect(await gate.step(request("step"))).toEqual({ status: "progress" });
 			} finally {
 				await w.close();

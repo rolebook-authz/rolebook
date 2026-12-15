@@ -3,6 +3,7 @@ import { fingerprint, type Mandate, type Phase } from "./membership-reconciliati
 import {
 	bytes,
 	decimal,
+	digest,
 	max,
 	one,
 	opaque,
@@ -125,8 +126,8 @@ async function participants(s: Session, m: Mandate, write: boolean) {
 		if (v.m !== null) {
 			const row = one(
 				await q(
-					`SELECT CAST(generation AS text) AS g FROM ${rec.tenure_claim} r WHERE ${key} AND tenure=?`,
-					[t, v.id, v.m],
+					`SELECT CAST(generation AS text) AS g FROM ${rec.tenure_claim} r WHERE ${key} AND tenure_digest=? AND tenure=?`,
+					[t, v.id, digest("tenure-claim", [v.m]), v.m],
 				),
 			);
 			requireFact(row.g === String(v.g));
@@ -134,10 +135,10 @@ async function participants(s: Session, m: Mandate, write: boolean) {
 	for (const v of subjects.values())
 		if (v.u !== null)
 			one(
-				await q(`SELECT subject_id FROM ${rec.account_claim} r WHERE subject_id=? AND account=?`, [
-					v.id,
-					v.u,
-				]),
+				await q(
+					`SELECT subject_id FROM ${rec.account_claim} r WHERE subject_id=? AND account_digest=? AND account=?`,
+					[v.id, digest("account-claim", [v.u]), v.u],
+				),
 			);
 	return { target: subjects.get(id) as Subject, revision };
 }
@@ -233,25 +234,25 @@ export async function inspectJob(s: Session, m: Mandate, phase: Phase) {
 		);
 	}
 	requireFact(v.g === g && v.m === m.oldM && v.u === m.oldU, "conflict");
+	// Either a reused value or a colliding digest rules out a fresh claim.
 	if (!job && proposal) {
 		if (proposal.m)
 			requireFact(
 				!(
-					await q(`SELECT 1 FROM ${rec.tenure_claim} WHERE ${key} AND tenure=?`, [
-						t,
-						id,
-						proposal.m,
-					])
+					await q(
+						`SELECT 1 FROM ${rec.tenure_claim} WHERE ${key} AND (tenure_digest=? OR tenure=?)`,
+						[t, id, digest("tenure-claim", [proposal.m]), proposal.m],
+					)
 				).length,
 				"conflict",
 			);
 		if (proposal.u && proposal.u !== v.head.current_u && v.head.state === "active")
 			requireFact(
 				!(
-					await q(`SELECT 1 FROM ${rec.account_claim} WHERE subject_id=? AND account=?`, [
-						id,
-						proposal.u,
-					])
+					await q(
+						`SELECT 1 FROM ${rec.account_claim} WHERE subject_id=? AND (account_digest=? OR account=?)`,
+						[id, digest("account-claim", [proposal.u]), proposal.u],
+					)
 				).length,
 				"conflict",
 			);
@@ -297,16 +298,16 @@ export async function inspectJob(s: Session, m: Mandate, phase: Phase) {
 		if (next.m)
 			one(
 				await q(
-					`SELECT 1 FROM ${rec.tenure_claim} WHERE ${key} AND tenure=? AND generation=? AND operation_id=?`,
-					[t, id, next.m, String(g + 1n), op],
+					`SELECT 1 FROM ${rec.tenure_claim} WHERE ${key} AND tenure_digest=? AND tenure=? AND generation=? AND operation_id=?`,
+					[t, id, digest("tenure-claim", [next.m]), next.m, String(g + 1n), op],
 				),
 			);
 		if (replacing)
 			one(
-				await q(`SELECT 1 FROM ${rec.account_claim} WHERE subject_id=? AND account=?`, [
-					id,
-					String(next.u),
-				]),
+				await q(
+					`SELECT 1 FROM ${rec.account_claim} WHERE subject_id=? AND account_digest=? AND account=?`,
+					[id, digest("account-claim", [String(next.u)]), String(next.u)],
+				),
 			);
 	}
 	return { done: false, v, revision, next, replacing, origin, prior, pending: !!job } as const;
@@ -448,8 +449,8 @@ export async function block(s: Session, m: Mandate, p: Pending) {
 	if (next.m)
 		one(
 			await q(
-				`INSERT INTO ${rec.tenure_claim} VALUES (?,?,?,CAST(? AS bigint),?) ON CONFLICT DO NOTHING RETURNING operation_id`,
-				[t, id, next.m, String(g + 1n), op],
+				`INSERT INTO ${rec.tenure_claim} VALUES (?,?,?,?,CAST(? AS bigint),?) ON CONFLICT DO NOTHING RETURNING operation_id`,
+				[t, id, digest("tenure-claim", [next.m]), next.m, String(g + 1n), op],
 			),
 			"conflict",
 		);
@@ -457,8 +458,8 @@ export async function block(s: Session, m: Mandate, p: Pending) {
 		requireFact(decimal(v.head.n, true) < max - 1n, "exhausted");
 		one(
 			await q(
-				`INSERT INTO ${rec.account_claim} VALUES (?,?,?) ON CONFLICT DO NOTHING RETURNING operation_id`,
-				[id, String(next.u), op],
+				`INSERT INTO ${rec.account_claim} VALUES (?,?,?,?) ON CONFLICT DO NOTHING RETURNING operation_id`,
+				[id, digest("account-claim", [String(next.u)]), String(next.u), op],
 			),
 			"conflict",
 		);

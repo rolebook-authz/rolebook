@@ -48,6 +48,23 @@ const ledger = { deployment: "rb_deployment", families: "rb_family", bindings: "
 const names = [ledger.deployment, ledger.families, ledger.bindings] as const;
 const owner = { type: "user", id: "boss" } as const;
 const target = { type: "user", id: "alice" } as const;
+
+// The setup role cannot terminate a contract backend still exiting after pool.end().
+export async function dropScratchDatabase(scratch: { drop(): Promise<void> }) {
+	const deadline = performance.now() + 5000;
+	for (;;) {
+		try {
+			await scratch.drop();
+			return;
+		} catch (error) {
+			const code = (error as { code?: unknown } | null)?.code;
+			if ((code !== "42501" && code !== "55006") || performance.now() >= deadline) throw error;
+			await Bun.sleep(25);
+			if (performance.now() >= deadline) throw error;
+		}
+	}
+}
+
 export type Fixture = Awaited<ReturnType<typeof fixture>>;
 export async function fixture(
 	dialect: Dialect = "sqlite",
@@ -57,6 +74,7 @@ export async function fixture(
 		families?: number;
 		twoTenants?: boolean;
 		eligible?: () => boolean;
+		beforeResolve?: (q: InspectionQuery) => Promise<void>;
 		wait?: (delay: number) => Promise<void>;
 		beforeArm?: (q: InspectionQuery) => Promise<void>;
 	} = {},
@@ -151,11 +169,14 @@ export async function fixture(
 	const users = ["alice", "boss", "ben"];
 	let worker: ReturnType<typeof createBunSqliteQueryExecutor> | undefined;
 	async function close() {
-		await worker?.close();
-		db?.close();
-		await pool?.end();
-		await scratch?.drop();
-		rmSync(dir, { recursive: true, force: true });
+		try {
+			await worker?.close();
+			db?.close();
+			await pool?.end();
+			if (scratch) await dropScratchDatabase(scratch);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	}
 	try {
 		if (pool)
@@ -358,6 +379,7 @@ export async function fixture(
 			}),
 			identity: {
 				async resolvePrincipal(input) {
+					await options.beforeResolve?.(raw);
 					return {
 						eligible: true,
 						subject: input.subject,

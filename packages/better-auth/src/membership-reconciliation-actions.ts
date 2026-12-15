@@ -126,8 +126,11 @@ export function bindReconciliation(
 			authorize();
 			if ("status" in result) return Object.freeze(result);
 
-			// The planning transaction has ended. The adapter opens an independent attempt for
-			// every retry. Its enter callback precedes both the native replay and the adapter's R.
+			// discover() proves all tenant families in one planning snapshot before choosing one
+			// cleanup item. On each mutation attempt, enter() rechecks the deployment anchor,
+			// pending job and target action under the resource lock before native replay and R,
+			// avoiding a tenant-wide scan under that lock. step() never retires a binding.
+			// finish() re-proves all families in the publishing transaction under the tenant barrier.
 			const work = result;
 			const tenant = (sharing as Sharing).forTenant({
 				tenantId: r.tenantId,
