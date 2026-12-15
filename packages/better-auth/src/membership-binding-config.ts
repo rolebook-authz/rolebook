@@ -45,6 +45,7 @@ function notProxy(value: unknown, where: string): void {
 
 /** A dense array's elements, each an own data property read once, else `undefined`. */
 export function elements(value: unknown, max: number): unknown[] | undefined {
+	if (types.isProxy(value)) return undefined;
 	if (!Array.isArray(value)) return undefined;
 	const length = value.length;
 	if (length > max) return undefined;

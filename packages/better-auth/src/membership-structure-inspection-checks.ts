@@ -35,7 +35,14 @@ export interface StructureInspectionPlan {
 	postgres(query: InspectionQuery): Promise<StructureInspection>;
 	sqlite(query: InspectionQuery): Promise<StructureInspection>;
 	readonly compose: {
-		lockPostgres(query: InspectionQuery): Promise<StructureInspection>;
+		/**
+		 * `"timeout_already_set"`: the composing transaction already set the fixed lock timeout;
+		 * only the `SET` is skipped, the lock loop is identical.
+		 */
+		lockPostgres(
+			query: InspectionQuery,
+			mode?: "timeout_already_set",
+		): Promise<StructureInspection>;
 		verifyPostgres(
 			query: InspectionQuery,
 			preLockedOids: Iterable<string>,
@@ -54,7 +61,8 @@ const standalone = (result: ComposedStructureInspection): StructureInspection =>
 export function planStructureInspection(captured: CapturedBinding): StructureInspectionPlan {
 	const specs = structureSpecs(captured);
 	const compose = Object.freeze({
-		lockPostgres: (query: InspectionQuery) => lockPostgresStructure(query, specs),
+		lockPostgres: (query: InspectionQuery, mode?: "timeout_already_set") =>
+			lockPostgresStructure(query, specs, mode),
 		verifyPostgres: (query: InspectionQuery, preLockedOids: Iterable<string>) =>
 			verifyPostgresStructure(query, specs, new Set(preLockedOids)),
 		verifySqlite: (query: InspectionQuery) => verifySqliteStructure(query, specs),

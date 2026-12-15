@@ -404,6 +404,63 @@ describe("module surface", () => {
 	});
 });
 
+describe("the combined catalog inspection's runtime graph", () => {
+	const NEW = [
+		"membership-catalog-inspection-checks.ts",
+		"membership-catalog-inspection.ts",
+		"membership-catalog-inventory.ts",
+		"membership-catalog-seeds.ts",
+		"membership-catalog-state.ts",
+		"membership-inspection-postgres-reads.ts",
+	];
+
+	test("reaches every new module statically, loads no optional peer, and names the catalog only through the binding capture", () => {
+		const src = join(import.meta.dir, "..", "src");
+		const read = (file: string) => readFileSync(join(src, file), "utf8");
+		const { external, loaders, visited } = walkRuntimeGraph(
+			"membership-catalog-inspection.ts",
+			read,
+		);
+		// The façade's graph is the runtime's: every new module, each through static edges only.
+		expect(loaders).toEqual([]);
+		for (const file of NEW) expect([file, visited.has(file)]).toEqual([file, true]);
+		expect(visited.has("membership-runtime.ts")).toBe(true);
+		expect(visited.has("membership-inspection-postgres-identity.ts")).toBe(true);
+		const runtime = walkRuntimeGraph("membership-runtime.ts", read);
+		// The runtime names the façade for its interface type alone.
+		expect(runtime.visited.has("membership-catalog-inspection.ts")).toBe(false);
+		expect([...visited].sort()).toEqual(
+			[...runtime.visited, "membership-catalog-inspection.ts"].sort(),
+		);
+		// The planner is reached, but only from the binding capture: the new modules name it for
+		// types alone, an edge the build elides.
+		expect(visited.has("membership-catalog.ts")).toBe(true);
+		const { importers } = scanInbound([...visited], read);
+		expect(importers).toEqual(["membership-binding-config.ts"]);
+		for (const file of NEW) {
+			const { edges, targets } = scanRuntimeModule(file, read(file));
+			for (const path of [...edges, ...targets]) {
+				expect([file, CATALOG_SPECIFIER.test(path)]).toEqual([file, false]);
+				expect([file, path.startsWith("@rolebook/sharing-")]).toEqual([file, false]);
+			}
+		}
+		// Only the error identity of top-level Sharing among the optional peers.
+		const manifest = JSON.parse(readFileSync(join(src, "..", "package.json"), "utf8"));
+		const optional = Object.keys(manifest.peerDependenciesMeta).filter(
+			(name) => manifest.peerDependenciesMeta[name].optional === true,
+		);
+		for (const path of external.keys()) {
+			expect(path.startsWith("@rolebook/sharing/")).toBe(false);
+			if (path !== "@rolebook/sharing")
+				expect([path, optional.includes(path)]).toEqual([path, false]);
+		}
+		for (const file of NEW) {
+			const importers = [...(external.get("@rolebook/sharing") ?? [])];
+			if (read(file).includes('from "@rolebook/sharing"')) expect(importers).toContain(file);
+		}
+	});
+});
+
 describe("the runtime graph helper on in-memory modules", () => {
 	const PEER = '"@rolebook/sharing-postgres"';
 	const GAPS = ["", " ", "/* lazy */", " // lazy\n ", "/* a */ // b\n"];
