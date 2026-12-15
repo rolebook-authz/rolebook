@@ -3,9 +3,29 @@ import { finiteLabels } from "../src/database-proof.js";
 import { registerDatabase } from "../src/lease.js";
 import { simple, options, col } from "./fixtures.js";
 import { context, authority } from "./lease-fixtures.js";
+import { parentAuthority } from "./occurring-fixtures.js";
 import { postgres } from "./postgres.js";
 
 test("finite grammar consumes exactly one whole template", () => {
+	expect(finiteLabels("(x = 'it''s'::text)", "x", false)).toEqual(new Set(["it's"]));
+	expect(finiteLabels("(x = ANY (ARRAY[''::text, 'a, b'::text]))", "x", false)).toEqual(
+		new Set(["", "a, b"]),
+	);
+	expect(finiteLabels("((x)::text = 'a'::text)", "x", true)).toEqual(new Set(["a"]));
+	expect(
+		finiteLabels(
+			"((x)::text = ANY ((ARRAY['a'::character varying, 'b'::character varying])::text[]))",
+			"x",
+			true,
+		),
+	).toEqual(new Set(["a", "b"]));
+	for (const bad of [
+		"((x)::text = 'a'::character varying)",
+		"((x)::text = ANY ((ARRAY['a'::text, 'b'::text])::text[]))",
+		"((x)::text = ANY ((ARRAY['a'::character varying, 'b'::character varying])))",
+		"((x)::text = ANY ((ARRAY['a'::character varying, NULL::character varying])::text[]))",
+	])
+		expect(finiteLabels(bad, "x", true)).toBeUndefined();
 	for (const bad of [
 		"(x = 'a'::text)\n",
 		"(x = E'a'::text)",
@@ -49,7 +69,8 @@ postgres(
 			resolve: async () => authority(),
 		} as const;
 		const run = await registerDatabase(input);
-		const proof = await run(context, async (s) => s.admission.database);
+		const { database: proof, storageCertified } = await run(context, async (s) => s.admission);
+		expect(storageCertified).toBe(false);
 		expect(proof?.domains).toEqual({
 			doc: ["a"],
 			"literal Key": ["", "a, b", "a\\b", "it's"],
@@ -126,5 +147,104 @@ postgres(
 		expect(proof?.dynamic).toEqual(["doc"]);
 		await admin.query("alter table documents drop constraint length_only");
 		await expect(run(context, async () => true)).rejects.toThrow("SOURCE_CHANGED");
+	},
+);
+
+postgres(
+	"finite labels on keys and ancestors keep the ID bound even when also mapped as facts",
+	async ({ schema, pool, admin }) => {
+		const boundary = "😀".repeat(64);
+		const source = {
+			...simple(schema),
+			ancestors: [{ type: "project", id: col("parent") }],
+			facts: [
+				{ fact: "documentKey", value: col("doc") },
+				{ fact: "projectKey", value: col("parent") },
+			],
+		};
+		for (const [doc, parent, dynamic] of [
+			[boundary, boundary, []],
+			["", boundary, ["doc"]],
+			[`${boundary}x`, boundary, ["doc"]],
+			[boundary, "", ["parent"]],
+			[boundary, `${boundary}x`, ["parent"]],
+		] as const) {
+			await admin.query(`create table documents(tenant text not null,
+ doc text primary key check(doc in ('d','${doc}')),
+ parent text not null check(parent in ('p','${parent}')))`);
+			const run = await registerDatabase({
+				...options(source),
+				pool,
+				mode: "database",
+				strategy: "occurring",
+				resolve: async () => parentAuthority({ fact: "resource.documentKey", operator: "exists" }),
+			});
+			const admission = await run(context, async (s) => s.admission);
+			expect(admission.database?.dynamic).toEqual(dynamic);
+			expect(admission.storageCertified).toBe(dynamic.length === 0);
+			await admin.query("drop table documents");
+		}
+	},
+);
+
+postgres(
+	"only validated non-null fact columns can omit the null bucket",
+	async ({ schema, pool, admin, major }) => {
+		await admin.query(`create table documents(tenant text not null,doc int primary key,
+ required boolean not null,optional boolean,pending boolean);
+ insert into documents values('a',1,true,null,null)`);
+		if (major === 18)
+			await admin.query("alter table documents add constraint future not null pending not valid");
+		const run = await registerDatabase({
+			...options({
+				...simple(schema),
+				key: col("doc", "int4"),
+				facts: ["required", "optional", "pending"].map((fact) => ({
+					fact,
+					value: col(fact, "boolean"),
+				})),
+			}),
+			mode: "database",
+			strategy: "domain",
+			pool,
+			resolve: async () => authority(),
+		});
+		expect(await run(context, async (s) => s.admission.nonNull)).toEqual(["required"]);
+	},
+);
+
+postgres(
+	"finite checks use the attached leaf's column numbers and reject later tree changes",
+	async ({ schema, pool, admin }) => {
+		await admin.query(`create table documents(tenant text not null,doc bigint not null,state text,
+ constraint labels check(state in ('a','b','c')),primary key(tenant,doc)) partition by list(tenant);
+ create table sub partition of documents for values in ('a') partition by range(doc);
+ create table leaf(unused int,state text not null,tenant text not null,doc bigint not null,
+ constraint labels check(state in ('a','b','c')),constraint local_labels check(state in ('a','b')));
+ alter table leaf drop column unused;
+ alter table sub attach partition leaf default;
+ alter table leaf add constraint unvalidated check(state='a') not valid`);
+		const config = {
+			...options({
+				...simple(schema),
+				key: col("doc", "int8"),
+				facts: [{ fact: "state", value: col("state") }],
+			}),
+			mode: "database",
+			strategy: "domain",
+			pool,
+			resolve: async () => authority(),
+		} as const;
+		const run = await registerDatabase(config);
+		const admission = await run(context, async (s) => s.admission);
+		expect(admission.storageCertified).toBe(true);
+		expect(admission.nonNull).not.toContain("state");
+		await admin.query("alter table leaf drop constraint unvalidated");
+		expect(await run(context, async (s) => s.admission.storageCertified)).toBe(true);
+		await admin.query("alter table leaf drop constraint local_labels");
+		await expect(run(context, async () => true)).rejects.toThrow("SOURCE_CHANGED");
+		const next = await registerDatabase(config);
+		await admin.query("create table rest partition of documents default");
+		await expect(next(context, async () => true)).rejects.toThrow("SOURCE_CHANGED");
 	},
 );
