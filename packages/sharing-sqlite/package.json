@@ -1,7 +1,18 @@
 {
 	"name": "@rolebook/sharing-sqlite",
 	"version": "1.2.0",
-	"description": "SQLite adapters and migration helpers for Rolebook Sharing.",
+	"description": "Store Rolebook memberships, invitations and audit history in SQLite with transactional adapters and migrations for local-first apps.",
+	"keywords": [
+		"rolebook",
+		"sqlite",
+		"local-first",
+		"resource-sharing",
+		"authorization",
+		"access-control",
+		"multi-tenant",
+		"audit-log",
+		"migrations"
+	],
 	"type": "module",
 	"sideEffects": false,
 	"license": "Apache-2.0",

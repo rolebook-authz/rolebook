@@ -1,7 +1,15 @@
 {
 	"name": "@rolebook/scalars-p1",
 	"version": "1.0.0",
-	"description": "Byte-level rolebook/scalars-p1/v1 JSON scalar profile: strict UTF-8 JSON with exact number admission and correctly rounded binary64 conversion.",
+	"description": "Parse strict UTF-8 JSON with the Rolebook P1 scalar profile. Reject duplicate keys and validate numeric values before conversion.",
+	"keywords": [
+		"rolebook",
+		"json",
+		"json-parser",
+		"utf-8",
+		"binary64",
+		"validation"
+	],
 	"type": "module",
 	"sideEffects": false,
 	"license": "Apache-2.0",

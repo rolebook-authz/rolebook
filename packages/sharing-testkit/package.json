@@ -1,7 +1,15 @@
 {
 	"name": "@rolebook/sharing-testkit",
 	"version": "1.2.0",
-	"description": "Security contract tests for Rolebook Sharing adapters.",
+	"description": "Run contract tests for custom Rolebook Sharing adapters, covering tenant isolation, membership changes and invitation handling.",
+	"keywords": [
+		"rolebook",
+		"resource-sharing",
+		"authorization",
+		"contract-testing",
+		"testing",
+		"multi-tenant"
+	],
 	"type": "module",
 	"sideEffects": false,
 	"license": "Apache-2.0",

@@ -24,7 +24,22 @@
 		"type": "git",
 		"url": "https://github.com/rolebook-authz/rolebook"
 	},
-	"description": "An authorization library for TypeScript that supports RBAC, ABAC, field-level permissions, and resource sharing.",
+	"description": "TypeScript authorization library for RBAC, ABAC and field-level permissions. Check access in memory and get a reason for every decision.",
+	"keywords": [
+		"rolebook",
+		"authorization",
+		"authz",
+		"access-control",
+		"typescript",
+		"permissions",
+		"rbac",
+		"abac",
+		"policy-engine",
+		"field-level-permissions",
+		"multi-tenant",
+		"role-based-access-control",
+		"attribute-based-access-control"
+	],
 	"workspaces": [
 		"packages/*",
 		"skills",

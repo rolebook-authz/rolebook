@@ -1,7 +1,18 @@
 {
 	"name": "@rolebook/query-postgres",
 	"version": "1.0.0",
-	"description": "Tenant-scoped PostgreSQL lists with checked and database modes, plus point decisions over application tables.",
+	"description": "Paginate PostgreSQL rows a user can access and get an exact count from the same database snapshot using Rolebook policies.",
+	"keywords": [
+		"rolebook",
+		"postgres",
+		"postgresql",
+		"authorization",
+		"access-control",
+		"permissions",
+		"pagination",
+		"query-filtering",
+		"multi-tenant"
+	],
 	"type": "module",
 	"sideEffects": false,
 	"license": "Apache-2.0",

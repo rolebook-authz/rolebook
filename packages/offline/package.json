@@ -1,7 +1,16 @@
 {
 	"name": "@rolebook/offline",
 	"version": "1.0.0",
-	"description": "Signed offline Core snapshot bundles for Rolebook: a strict Ed25519 JWS issuer and verifier with root-signed trust leases and durable anti-rollback state.",
+	"description": "Sign and verify snapshots of individual Rolebook authorization checks for offline use with Ed25519 and JWS.",
+	"keywords": [
+		"rolebook",
+		"authorization",
+		"offline",
+		"access-control",
+		"ed25519",
+		"jws",
+		"signed-snapshots"
+	],
 	"type": "module",
 	"sideEffects": false,
 	"license": "Apache-2.0",

@@ -1,7 +1,19 @@
 {
 	"name": "@rolebook/better-auth",
 	"version": "1.2.0",
-	"description": "Better Auth plugin for Rolebook Sharing: session-bound Sharing operations, the scope endpoint, a client plugin and React bindings.",
+	"description": "Add RBAC and ABAC to Better Auth sessions with Rolebook. Use the sharing plugin for per-resource permissions and invitations.",
+	"keywords": [
+		"rolebook",
+		"better-auth",
+		"better-auth-plugin",
+		"authorization",
+		"permissions",
+		"rbac",
+		"abac",
+		"resource-sharing",
+		"access-control",
+		"typescript"
+	],
 	"type": "module",
 	"sideEffects": false,
 	"license": "Apache-2.0",

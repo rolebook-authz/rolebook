@@ -1,7 +1,19 @@
 {
 	"name": "@rolebook/cli",
 	"version": "1.1.0",
-	"description": "The rolebook command: set up Rolebook, check a setup, explain decisions, read and change access on your own Rolebook server, and run a local MCP server.",
+	"description": "Set up Rolebook, test authorization policies, preview permission changes and run a local MCP server for coding agents.",
+	"keywords": [
+		"rolebook",
+		"cli",
+		"authorization",
+		"permissions",
+		"policy-testing",
+		"rbac",
+		"access-control",
+		"mcp",
+		"mcp-server",
+		"model-context-protocol"
+	],
 	"type": "module",
 	"sideEffects": false,
 	"license": "Apache-2.0",

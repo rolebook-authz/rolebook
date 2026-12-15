@@ -1,7 +1,16 @@
 {
 	"name": "@rolebook/sharing-better-auth",
 	"version": "1.1.0",
-	"description": "Better Auth identity and organization adapter for Rolebook Sharing.",
+	"description": "Look up Better Auth users and organization memberships for Rolebook Sharing with a tenant-scoped identity adapter.",
+	"keywords": [
+		"rolebook",
+		"better-auth",
+		"identity-adapter",
+		"organizations",
+		"multi-tenant",
+		"resource-sharing",
+		"authorization"
+	],
 	"type": "module",
 	"sideEffects": false,
 	"license": "Apache-2.0",

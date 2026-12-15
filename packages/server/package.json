@@ -1,7 +1,18 @@
 {
 	"name": "@rolebook/server",
 	"version": "1.2.0",
-	"description": "Mountable fetch handler for the Rolebook Sharing HTTP API, with Hono and Next.js adapters.",
+	"description": "Serve the Rolebook Sharing HTTP API in your application with a Fetch handler or adapters for Hono and Next.js.",
+	"keywords": [
+		"rolebook",
+		"authorization",
+		"resource-sharing",
+		"access-control",
+		"http-api",
+		"hono",
+		"nextjs",
+		"fetch",
+		"typescript"
+	],
 	"type": "module",
 	"sideEffects": false,
 	"license": "Apache-2.0",

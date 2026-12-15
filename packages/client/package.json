@@ -1,7 +1,16 @@
 {
 	"name": "@rolebook/client",
 	"version": "1.2.0",
-	"description": "Typed fetch client for the Rolebook Sharing HTTP API.",
+	"description": "Typed TypeScript client for the Rolebook Sharing HTTP API. Check access and manage memberships and invitations with fetch.",
+	"keywords": [
+		"rolebook",
+		"typescript",
+		"http-client",
+		"fetch",
+		"resource-sharing",
+		"permissions",
+		"access-control"
+	],
 	"type": "module",
 	"sideEffects": false,
 	"license": "Apache-2.0",

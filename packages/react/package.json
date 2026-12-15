@@ -1,7 +1,18 @@
 {
 	"name": "@rolebook/react",
 	"version": "1.2.0",
-	"description": "Headless sharing state and accessible React components for the Rolebook Sharing HTTP API.",
+	"description": "React hooks and accessible components for sharing resources, inviting members, transferring ownership and viewing Rolebook audit history.",
+	"keywords": [
+		"rolebook",
+		"react",
+		"react-hooks",
+		"react-components",
+		"resource-sharing",
+		"permissions",
+		"invitations",
+		"audit-log",
+		"accessibility"
+	],
 	"type": "module",
 	"sideEffects": false,
 	"license": "Apache-2.0",
