@@ -21,12 +21,24 @@ import {
 	inheritedEvidence,
 } from "./hierarchy-runtime.js";
 import { HierarchyUnavailableError } from "./hierarchy-structure.js";
+import {
+	clearAuditScope,
+	cursorBinding,
+	invocationScope,
+	isBoundAccess,
+	MembershipBridgeError,
+	readAuditScope,
+	releaseVeto,
+	sameScope,
+	scopeFor,
+} from "./membership-bridge.js";
 import type {
 	AuditHistoryEvent,
 	AuditHistoryResult,
 	ResourceKey,
 	SharingAccessSnapshot,
 	SharingAuditEvent,
+	SharingResourceConfiguration,
 	TenantContext,
 } from "./types.js";
 import { MAX_AUDIT_CURSOR_LENGTH, MAX_AUDIT_PAGE_LIMIT } from "./types.js";
@@ -203,12 +215,67 @@ function captureAuditPage(
  * `InvalidCandidatePageError`. Everything else the actor may not see, including a malformed or
  * deleted resource, is the single `NOT_FOUND_OR_DENIED`. The adapter's raw position reaches the
  * caller only sealed to this tenant, actor, and resource.
+ *
+ * A membership-bound runtime checks only the cursor's structure up front. It takes the flat route
+ * only, pins the actor's verified scope and the live resource incarnation at the authorized
+ * preflight, authenticates the cursor under exactly that scope before the page query, and seals the
+ * next position under the same scope, with no reread. Missing bound evidence fails closed.
  */
 export async function auditHistory(
 	access: SharingAccess,
 	context: TenantContext,
 	input: { readonly resource: ResourceKey; readonly limit: number; readonly cursor?: string },
 ): Promise<AuditHistoryResult> {
+	const request = captureAuditRequest(access, context, input);
+	if (!request) return DENIED;
+	if (isBoundAccess(access)) return boundAuditEntry(access, request)();
+	const { limit, cursor, resource, scope, configuration } = request;
+	context = request.context;
+	// The caller's cursor is opened before any callback; one that does not open throws
+	// InvalidCursorError, so nothing derived from a foreign or tampered cursor reaches the adapter.
+	const position = cursor === undefined ? undefined : access.auditCursors.unseal(cursor, scope);
+	if (!resource) return DENIED;
+	return organizationAuditHistory(access, context, configuration, resource, limit, position, scope);
+}
+
+/**
+ * Membership-bound entry: the request shape and the cursor's structure are checked now,
+ * synchronously, before the invocation starts; the returned call reads the captured request only.
+ */
+export function prepareAuditHistory(access: SharingAccess, context: TenantContext, input: unknown) {
+	const request = captureAuditRequest(access, context, input);
+	if (!request) return { result: DENIED };
+	const run = boundAuditEntry(access, request);
+	return request.resource ? { run, metadata: { resource: request.resource } } : { result: DENIED };
+}
+
+interface AuditRequest {
+	readonly context: TenantContext;
+	readonly configuration: SharingResourceConfiguration;
+	readonly resource: ResourceRef | undefined;
+	readonly limit: number;
+	readonly cursor: unknown;
+	readonly scope: AuditCursorScope;
+}
+
+function boundAuditEntry(access: SharingAccess, request: AuditRequest) {
+	const { context, resource, limit, cursor, scope } = request;
+	if (cursor !== undefined) access.auditCursors.precheck(cursor);
+	return (): Promise<AuditHistoryResult> =>
+		resource
+			? boundAuditHistory(access, context, resource, limit, cursor, scope)
+			: Promise.resolve(DENIED);
+}
+
+/**
+ * The request-shape checks, in order (limit, resource type), then the tenant and actor. A context
+ * that cannot name a tenant or actor is the uniform denial (`undefined`).
+ */
+function captureAuditRequest(
+	access: SharingAccess,
+	context: TenantContext,
+	input: unknown,
+): AuditRequest | undefined {
 	const captured = ownDataRecord(input);
 	const limit = captured?.limit;
 	const cursor = captured?.cursor;
@@ -233,19 +300,27 @@ export async function auditHistory(
 	}
 	const tenantId = context.tenantId;
 	const actor = parseRecipientSubject(context.actor);
-	if (!actor || !validOpaqueId(tenantId)) return DENIED;
-	context = Object.freeze({ tenantId, actor });
+	if (!actor || !validOpaqueId(tenantId)) return undefined;
+	const bound: TenantContext = Object.freeze({ tenantId, actor });
 	const resource = parseRecipientSubject(requested);
 	const scope: AuditCursorScope = Object.freeze({
-		tenantId: context.tenantId,
-		subject: context.actor,
+		tenantId,
+		subject: actor,
 		// A malformed resource ID never had a cursor issued for it, so its cursor cannot open.
 		resource: Object.freeze({ type: requested?.type as string, id: resource?.id ?? "" }),
 	});
-	// The caller's cursor is opened before any callback; one that does not open throws
-	// InvalidCursorError, so nothing derived from a foreign or tampered cursor reaches the adapter.
-	const position = cursor === undefined ? undefined : access.auditCursors.unseal(cursor, scope);
-	if (!resource) return DENIED;
+	return Object.freeze({ context: bound, configuration, resource, limit, cursor, scope });
+}
+
+async function organizationAuditHistory(
+	access: SharingAccess,
+	context: TenantContext,
+	configuration: SharingResourceConfiguration,
+	resource: ResourceRef,
+	limit: number,
+	position: string | undefined,
+	scope: AuditCursorScope,
+): Promise<AuditHistoryResult> {
 	const inspect = configuration.management.inspect;
 	const authorized = (state: SharingAccessSnapshot, principal: Parameters<typeof evaluate>[3]) =>
 		inspect !== undefined &&
@@ -297,4 +372,77 @@ export async function auditHistory(
 			exhausted: page.exhausted,
 		}),
 	});
+}
+
+/** `auditHistory` of a membership-bound runtime: flat only, under the scope actually used. */
+async function boundAuditHistory(
+	access: SharingAccess,
+	context: TenantContext,
+	resource: ResourceRef,
+	limit: number,
+	cursor: unknown,
+	scope: AuditCursorScope,
+): Promise<AuditHistoryResult> {
+	const configuration = resourceConfiguration(access.resources, resource.type);
+	const inspect = configuration?.management.inspect;
+	const resolved = await principalFor(access, context);
+	if (!configuration || !resolved || inspect === undefined) return DENIED;
+	const state = await readState(context, resource, configuration, resolved);
+	const principal = state && qualifySnapshotPrincipal(resolved, state);
+	if (
+		!state ||
+		!principal ||
+		evaluate(access, configuration, state, principal, inspect)?.allowed !== true
+	)
+		return DENIED;
+	// The pinned actor scope from this invocation's verified preflight, and the live incarnation.
+	const actorScope = invocationScope(context.actor);
+	const incarnationId: unknown = state.incarnationId;
+	if (
+		!actorScope ||
+		!scopeFor(actorScope, context.tenantId, context.actor) ||
+		!validOpaqueId(incarnationId)
+	)
+		throw new MembershipBridgeError("EVIDENCE_MISSING", "audit scope");
+	const binding = cursorBinding("audit", actorScope, { incarnationId });
+	const position =
+		cursor === undefined ? undefined : access.auditCursors.unseal(cursor, scope, binding);
+	const listed = await configuration.adapter.listAuditEvents({
+		tenantId: context.tenantId,
+		resourceId: resource.id,
+		limit,
+		...(position === undefined ? {} : { cursor: position }),
+		incarnationId,
+	});
+	if (listed === undefined) {
+		// Even a denial is released only after the veto-only check of the actor's scope.
+		await releaseVeto(actorScope);
+		return DENIED;
+	}
+	try {
+		// The adapter read the page under exactly the actor's pinned scope and this incarnation.
+		const evidence = readAuditScope(listed as object);
+		if (
+			!evidence ||
+			!sameScope(actorScope, evidence.scope) ||
+			evidence.incarnationId !== incarnationId
+		)
+			throw new MembershipBridgeError("EVIDENCE_MISSING", "audit scope");
+		const page = captureAuditPage(listed, context, resource, limit, position);
+		await releaseVeto(evidence.scope);
+		return Object.freeze({
+			ok: true,
+			code: "LISTED",
+			page: Object.freeze({
+				resource,
+				events: page.events,
+				...(page.nextCursor === undefined
+					? {}
+					: { nextCursor: access.auditCursors.seal(page.nextCursor, scope, binding) }),
+				exhausted: page.exhausted,
+			}),
+		});
+	} finally {
+		clearAuditScope(listed as object);
+	}
 }

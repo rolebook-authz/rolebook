@@ -22,6 +22,7 @@
  * adapters reach it through `@rolebook/sharing/internal/transaction-runtime`.
  */
 import { prepareAssignments, type ResourceRef } from "@rolebook/core";
+import { assertFlatBoundSnapshot } from "./access.js";
 import { ownDataRecord, validOpaqueId } from "./commands.js";
 import type {
 	AccessListingUnavailableReason,
@@ -40,6 +41,13 @@ import {
 } from "./hierarchy-runtime.js";
 import { isHierarchyUnavailableError } from "./hierarchy-structure.js";
 import { synchronizedProjectionSources } from "./internal/projection-sources.js";
+import {
+	bindPageScope,
+	clearPageScope,
+	MembershipBridgeError,
+	type MembershipScope,
+	scopeFor,
+} from "./membership-bridge.js";
 import { strictId } from "./named-query-registry.js";
 import type { PolicyStore } from "./policy-store.js";
 import { captureRef, captureRequestingPrincipals, sameRef } from "./refs.js";
@@ -142,6 +150,12 @@ export interface PageBackendSession {
 		 * evidence is `identity_evidence_missing`.
 		 */
 		readonly eligibility?: unknown;
+		/**
+		 * Membership-bound backends: the verified scope (deployment, restore epoch, tenant counter and
+		 * the actor's generation) the kit's page resolver recorded in this snapshot for exactly this
+		 * tenant and actor. Bound to the page object privately; never page data.
+		 */
+		readonly boundScope?: unknown;
 	}>;
 	listCandidates(
 		input: Parameters<SharingAdapter["listCandidates"]>[0],
@@ -464,6 +478,7 @@ function reasonFor(
 	error: unknown,
 	expired: boolean,
 ): AccessListingUnavailableReason | undefined {
+	if (error instanceof MembershipBridgeError) return undefined;
 	if (error instanceof AccessListingUnavailableError) return error.reason;
 	// A closed TENANT hierarchy refusal (enrolled, identity_unavailable, quarantined,
 	// budget_exhausted, profile_mismatch, ...) is the whole page's answer with its exact reason, as
@@ -637,6 +652,10 @@ export function createConsistentPageRunner(
 			if (captured.policyStore !== undefined && !opened.policyState)
 				pageUnavailable("policy_evidence_missing");
 			const inheritedExpiries = new Set<string>();
+			// Only an eligible actor's scope is bound; an ineligible actor's page reads nothing.
+			const boundScope = principal.eligible ? opened.boundScope : undefined;
+			if (boundScope !== undefined && !scopeFor(boundScope, captured.tenantId, captured.subject))
+				pageUnavailable("identity_evidence_missing");
 			const page = sessionPage(
 				captured,
 				session,
@@ -647,6 +666,7 @@ export function createConsistentPageRunner(
 				classified,
 				inheritedExpiries,
 			);
+			if (boundScope !== undefined) bindPageScope(page.page, boundScope as MembershipScope);
 			let value: T;
 			try {
 				value = await operation(page.page);
@@ -654,6 +674,9 @@ export function createConsistentPageRunner(
 				page.close();
 			}
 			if (overdue()) pageUnavailable("session_expired");
+			// The bound scope must still be live evidence before the page is sealed.
+			if (boundScope !== undefined && !scopeFor(boundScope, captured.tenantId, captured.subject))
+				pageUnavailable("changed");
 			if (bracket && first) {
 				const resolved = await bracket();
 				if (overdue()) pageUnavailable("session_expired");
@@ -808,6 +831,7 @@ function sessionPage(
 					...(hierarchy === undefined ? {} : { hierarchy }),
 				});
 				for (const snapshot of snapshots) {
+					assertFlatBoundSnapshot(snapshot);
 					const evidence = inheritedEvidence(snapshot);
 					if (!evidence) continue;
 					// One read point: the inherited read must be the page's own snapshot instant and
@@ -837,6 +861,7 @@ function sessionPage(
 		close() {
 			closed = true;
 			keySources.delete(page);
+			clearPageScope(page);
 			unbind?.();
 		},
 	};

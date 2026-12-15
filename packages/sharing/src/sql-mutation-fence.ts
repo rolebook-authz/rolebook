@@ -11,6 +11,11 @@ import { validEpochMs } from "./epoch.js";
 import { governedEnrolledEffectSeeds } from "./governance-effect.js";
 import type { EnrolledMutationIO } from "./hierarchy-mutation-runner.js";
 import { HierarchyUnavailableError } from "./hierarchy-structure.js";
+import {
+	boundInvocationActive,
+	boundSubsetVerified,
+	MembershipBridgeError,
+} from "./membership-bridge.js";
 import type {
 	ApplyMutationRequest,
 	ApplyMutationResult,
@@ -40,6 +45,11 @@ export interface SharingMutationFences {
 	readonly warnMissingFactFence: (facts: readonly TransactionalAuthorizationFact[]) => void;
 	/** Runs after the eligibility fence and before the fact fence (graph subject locks). */
 	readonly beforeFacts?: () => Promise<void>;
+	/**
+	 * Membership-bound backends only: the registered adapter and the scoped transaction whose write
+	 * verification ran the ordered eligibility locks. Organization adapters omit it.
+	 */
+	readonly boundWrite?: { readonly adapter: object; readonly scopedTransaction: object };
 }
 
 /**
@@ -54,18 +64,32 @@ export async function fenceSharingMutation(
 	fences: SharingMutationFences,
 ): Promise<ApplyMutationResult | "conflict" | undefined> {
 	const mutation = input.mutation;
+	// The bound backend already locked the sealed plan on this scoped transaction. Missing,
+	// unverified or incomplete write proof raises MembershipBridgeError("EVIDENCE_MISSING")
+	// before any further fence runs. A poisoned transaction rethrows its first failure.
+	const bound = boundInvocationActive();
+	if (bound) {
+		const subjects =
+			mutation.kind === "transferOwnership"
+				? [...input.requiredEligibleSubjects, mutation.to]
+				: input.requiredEligibleSubjects;
+		if (!fences.boundWrite || !boundSubsetVerified(subjects, fences.boundWrite))
+			throw new MembershipBridgeError("EVIDENCE_MISSING", "mutation fence");
+	}
 	// The cheaper first layer: a configured group type never owns, before any fence runs. The
 	// eligibility fence's ownerCandidates check is the second layer when this list is incomplete.
 	if (mutation.kind === "transferOwnership" && fences.groupSubjectTypes.has(mutation.to.type)) {
 		return { status: "invalid", reason: "group_owner" };
 	}
-	const identitiesCurrent = await fences.lockEligibleSubjects({
-		subjects: input.requiredEligibleSubjects,
-		...(mutation.kind === "transferOwnership"
-			? { ownerCandidates: Object.freeze([mutation.to]) }
-			: {}),
-	});
-	if (identitiesCurrent !== true) return { status: "invalid", reason: "identity_ineligible" };
+	if (!bound) {
+		const identitiesCurrent = await fences.lockEligibleSubjects({
+			subjects: input.requiredEligibleSubjects,
+			...(mutation.kind === "transferOwnership"
+				? { ownerCandidates: Object.freeze([mutation.to]) }
+				: {}),
+		});
+		if (identitiesCurrent !== true) return { status: "invalid", reason: "identity_ineligible" };
+	}
 	if (fences.beforeFacts) await fences.beforeFacts();
 	const authorizationFacts = (input.requiredAuthorizationFacts ?? []).filter(
 		(fact) => !fences.isGraphFact(fact),

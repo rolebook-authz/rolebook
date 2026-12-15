@@ -6,6 +6,11 @@ import {
 	validOpaqueId,
 } from "./commands.js";
 import { contributingDirectEncoding, GROUP_LINEAGE_FACT_TYPE } from "./group-graph-facts.js";
+import {
+	boundInvocationActive,
+	MembershipBridgeError,
+	type MembershipParticipant,
+} from "./membership-bridge.js";
 import { sameRef } from "./refs.js";
 import {
 	assertTokenSafeInvitationId,
@@ -34,6 +39,11 @@ type CommandOf<TKind extends CapturedSharingCommand["kind"]> = Extract<
 >;
 type InvalidMutation = Extract<SharingMutationResult, { readonly ok: false }>;
 
+/** Local to one execution. Never retain the attempt's authorization or mutable dates. */
+export interface InvitationCandidate {
+	credentials?: { readonly id: string; readonly token: string; readonly digest: string };
+}
+
 export interface PreparedMutation {
 	readonly ok: true;
 	readonly mutation: AdapterMutation;
@@ -50,6 +60,16 @@ export interface PreparedMutation {
 		readonly createdBy: ResourceRef;
 		readonly role: string;
 		readonly membershipEnd: number;
+	};
+	/**
+	 * Membership-bound runtimes only: the stored parties a prepared invitation effect depends on.
+	 * The creator of a consumed invitation (a negative witness once consumed), and the issuer and
+	 * recipient of a revoked one (negative witnesses).
+	 */
+	readonly boundParties?: {
+		readonly creator?: { readonly subject: ResourceRef; readonly positive: boolean };
+		readonly issuer?: ResourceRef;
+		readonly recipient?: ResourceRef;
 	};
 }
 
@@ -196,7 +216,7 @@ function prepareDirectMutation(
 	command: CommandOf<"revokeMember" | "revokeInvitation">,
 	principal: TenantPrincipal,
 	now: Date,
-): PreparationResult {
+): PreparedMutation {
 	if (command.kind === "revokeMember") {
 		return { ok: true, now, mutation: { kind: "revokeMember", subject: command.subject } };
 	}
@@ -254,6 +274,8 @@ export function createMutationPreparation(options: MutationPreparationOptions) {
 		}
 		const recipient = parseInvitationRecipient(invitation.recipient);
 		if (!recipient) return invalidMutation("INVITATION_UNAVAILABLE");
+		if (boundInvocationActive() && recipient.type === "email")
+			throw new MembershipBridgeError("UNSUPPORTED_ROUTE", "emailInvitation");
 		if (sameRef(invitation.createdBy, principal.subject)) return invalidMutation("SELF_PROMOTION");
 		// The already-consumed fast path compares consumedBy with principal.subject only, on purpose.
 		// An invitation accepted on a team's behalf records the team as consumedBy, so a retry never
@@ -313,9 +335,13 @@ export function createMutationPreparation(options: MutationPreparationOptions) {
 		now: Date,
 	): PreparationResult {
 		// A first consumption carries its creator, whose authority execution rechecks. The creator
-		// was validated with the invitation, so a missing one here only fails closed.
+		// was validated with the invitation, so a missing one here only fails closed. A bound runtime
+		// always carries the creator: a positive participant on first consumption, an exact inactive
+		// witness of an already consumed invitation.
 		const createdBy = parseRecipientSubject(invitation.createdBy);
-		if (!invitation.consumedAt && !createdBy) return invalidMutation("INVITATION_UNAVAILABLE");
+		const bound = boundInvocationActive();
+		if ((bound || !invitation.consumedAt) && !createdBy)
+			return invalidMutation("INVITATION_UNAVAILABLE");
 		return {
 			ok: true,
 			now,
@@ -327,6 +353,13 @@ export function createMutationPreparation(options: MutationPreparationOptions) {
 				subject,
 				consumedAt: now,
 			},
+			...(bound && createdBy
+				? {
+						boundParties: Object.freeze({
+							creator: Object.freeze({ subject: createdBy, positive: !invitation.consumedAt }),
+						}),
+					}
+				: {}),
 			...(invitation.consumedAt || !createdBy
 				? {}
 				: {
@@ -392,6 +425,7 @@ export function createMutationPreparation(options: MutationPreparationOptions) {
 		principal: TenantPrincipal,
 		now: Date,
 		preview = false,
+		candidate: InvitationCandidate = {},
 	): PreparationResult {
 		const recipient = command.recipient;
 		if (recipient.type === "subject" && sameRef(recipient.subject, principal.subject)) {
@@ -429,14 +463,22 @@ export function createMutationPreparation(options: MutationPreparationOptions) {
 			});
 			return { ok: true, now, mutation: { kind: "issueInvitation", invitation: placeholder } };
 		}
-		const token = options.invitationTokens.issue();
-		const id = options.ids.next();
-		assertTokenSafeInvitationId(id);
+		if (!candidate.credentials) {
+			const { secret, digest } = options.invitationTokens.issue();
+			const id = options.ids.next();
+			assertTokenSafeInvitationId(id);
+			candidate.credentials = Object.freeze({
+				id,
+				token: formatInvitationToken(id, secret),
+				digest,
+			});
+		}
+		const { id, token, digest } = candidate.credentials;
 		const invitation: SharingInvitation = Object.freeze({
 			id,
 			recipient,
 			role: command.role,
-			tokenDigest: token.digest,
+			tokenDigest: digest,
 			expiresAt: new Date(expiresAt),
 			createdAt: now,
 			createdBy: principal.subject,
@@ -448,7 +490,35 @@ export function createMutationPreparation(options: MutationPreparationOptions) {
 			ok: true,
 			now,
 			mutation: { kind: "issueInvitation", invitation },
-			invitation: Object.freeze({ id, token: formatInvitationToken(id, token.secret) }),
+			invitation: Object.freeze({ id, token }),
+		};
+	}
+
+	/**
+	 * A membership-bound revocation carries the stored invitation's immutable parties, read under
+	 * the attempt: its issuer and subject recipient as exact inactive witnesses. An email recipient
+	 * is refused; a stored row without a well-formed creator fails closed. A missing invitation
+	 * keeps the ordinary outcome, with the invitation ID still pinned.
+	 */
+	async function boundRevokeInvitation(
+		command: CommandOf<"revokeInvitation">,
+		context: TenantContext,
+		principal: TenantPrincipal,
+		configuration: SharingResourceConfiguration,
+		now: Date,
+		ports: PreparationPorts,
+	): Promise<PreparationResult> {
+		const prepared = prepareDirectMutation(command, principal, now);
+		const invitation = await ports.readInvitation({
+			configuration,
+			tenantId: context.tenantId,
+			resourceId: command.resource.id,
+			invitationId: command.invitationId,
+		});
+		if (invitation === undefined) return prepared;
+		return {
+			...prepared,
+			boundParties: boundInvitationParties(invitation, command.invitationId),
 		};
 	}
 
@@ -463,6 +533,7 @@ export function createMutationPreparation(options: MutationPreparationOptions) {
 		checkRevision: RevisionCheck,
 		/** Preview only: validate an `issueInvitation` without allocating its token or ID. */
 		preview = false,
+		candidate?: InvitationCandidate,
 	): Promise<PreparationResult | SharingMutationResult> {
 		const ports = bound ?? generic;
 		switch (command.kind) {
@@ -482,12 +553,15 @@ export function createMutationPreparation(options: MutationPreparationOptions) {
 			case "transferOwnership":
 				return targetMutations.transferOwnership(command, context, now, ports);
 			case "issueInvitation":
-				return issueInvitation(command, principal, now, preview);
+				return issueInvitation(command, principal, now, preview, candidate);
 			case "leave":
 				// Keep the storage operation (including its governance gate) a member removal.
 				return { ok: true, now, mutation: { kind: "revokeMember", subject: context.actor } };
-			case "revokeMember":
 			case "revokeInvitation":
+				if (!preview && boundInvocationActive())
+					return boundRevokeInvitation(command, context, principal, configuration, now, ports);
+				return prepareDirectMutation(command, principal, now);
+			case "revokeMember":
 				return prepareDirectMutation(command, principal, now);
 		}
 	};
@@ -578,4 +652,186 @@ export function mutationAuditEvent(
 		...(lineageDirect === undefined ? {} : { lineageDirect }),
 		...(lineageWitness === undefined ? {} : { lineageWitness }),
 	});
+}
+
+/** A membership-bound participant vector, or the uniform refusal of an unsupported shape. */
+export type BoundMutationPlan =
+	| {
+			readonly participants: readonly MembershipParticipant[];
+			readonly invitationId?: string;
+	  }
+	| "refused";
+
+function participant(
+	role: MembershipParticipant["role"],
+	subject: ResourceRef,
+	positive = true,
+): MembershipParticipant {
+	return Object.freeze({
+		role,
+		subject: Object.freeze({ type: subject.type, id: subject.id }),
+		positive,
+	});
+}
+
+/** Capture the same stored revocation witnesses for execution and both preview brackets. */
+export function boundInvitationParties(invitation: SharingInvitation, invitationId: string) {
+	const issuer = parseRecipientSubject(invitation.createdBy);
+	const recipient = parseInvitationRecipient(invitation.recipient);
+	if (!issuer || !recipient || invitation.id !== invitationId)
+		throw new MembershipBridgeError("EVIDENCE_MISSING", "invitation parties");
+	if (recipient.type !== "subject")
+		throw new MembershipBridgeError("UNSUPPORTED_ROUTE", "emailInvitation");
+	return Object.freeze({ issuer, recipient: recipient.subject });
+}
+
+/**
+ * The complete role-labelled participant vector of one prepared mutation on a membership-bound
+ * runtime: the actor always, plus every party the effect depends on. `mutationSubject()` misses the
+ * nested issue recipient and the old owner, so this is a separate extractor. Positive participants
+ * must be currently eligible; a removed member is an exact inactive witness only. Email recipients,
+ * a prepared subject that differs from the command, self-issue and a foreign creator are refused.
+ */
+export function boundMutationPlan(input: {
+	readonly command: CapturedSharingCommand;
+	readonly actor: ResourceRef;
+	readonly owner: ResourceRef;
+	readonly mutation: AdapterMutation;
+	/** The stored creator of a consumed invitation; positive on first acceptance. */
+	readonly creator?: ResourceRef | undefined;
+	/** Whether the creator is a positive participant (first acceptance); default `true`. */
+	readonly creatorPositive?: boolean | undefined;
+	/** A revoked invitation's stored issuer and subject recipient: inactive witnesses. */
+	readonly invitationParties?:
+		| { readonly issuer?: ResourceRef; readonly recipient?: ResourceRef }
+		| undefined;
+}): BoundMutationPlan {
+	const { command, actor, owner, mutation } = input;
+	const parties: MembershipParticipant[] = [participant("actor", actor)];
+	switch (mutation.kind) {
+		case "grantRole":
+		case "changeRole":
+			if (command.kind !== mutation.kind || !sameRef(command.subject, mutation.subject))
+				return "refused";
+			parties.push(participant("target", mutation.subject));
+			break;
+		case "revokeMember":
+			if (
+				command.kind === "leave"
+					? !sameRef(mutation.subject, actor)
+					: command.kind !== "revokeMember" || !sameRef(command.subject, mutation.subject)
+			)
+				return "refused";
+			parties.push(participant("removedMember", mutation.subject, false));
+			break;
+		case "transferOwnership":
+			parties.push(participant("formerOwner", owner), participant("destination", mutation.to));
+			break;
+		case "issueInvitation": {
+			const recipient = mutation.invitation.recipient;
+			if (
+				command.kind !== "issueInvitation" ||
+				recipient.type !== "subject" ||
+				command.recipient.type !== "subject" ||
+				!sameRef(recipient.subject, command.recipient.subject) ||
+				sameRef(recipient.subject, actor) ||
+				!sameRef(mutation.invitation.createdBy, actor)
+			)
+				return "refused";
+			parties.push(participant("issuer", actor), participant("recipient", recipient.subject));
+			return Object.freeze({
+				participants: Object.freeze(parties),
+				invitationId: mutation.invitation.id,
+			});
+		}
+		case "consumeInvitation": {
+			const recipient = mutation.recipient;
+			if (
+				recipient.type !== "subject" ||
+				!sameRef(recipient.subject, actor) ||
+				!sameRef(mutation.subject, actor)
+			)
+				return "refused";
+			parties.push(participant("acceptor", actor), participant("recipient", recipient.subject));
+			if (input.creator) {
+				if (sameRef(input.creator, actor)) return "refused";
+				parties.push(participant("creator", input.creator, input.creatorPositive !== false));
+			}
+			return Object.freeze({
+				participants: Object.freeze(parties),
+				invitationId: mutation.invitationId,
+			});
+		}
+		case "revokeInvitation": {
+			if (command.kind !== "revokeInvitation" || command.invitationId !== mutation.invitationId)
+				return "refused";
+			const stored = input.invitationParties;
+			if (stored?.issuer) parties.push(participant("issuer", stored.issuer, false));
+			if (stored?.recipient) parties.push(participant("recipient", stored.recipient, false));
+			return Object.freeze({
+				participants: Object.freeze(parties),
+				invitationId: mutation.invitationId,
+			});
+		}
+	}
+	return Object.freeze({ participants: Object.freeze(parties) });
+}
+
+/**
+ * The participants a captured command names before anything is read: the actor and the command's
+ * own subject, destination or subject recipient. Sealed at the start of every attempt (replay and
+ * preflight routes), then replaced by `boundMutationPlan` once the prepared effect is known.
+ */
+export function boundCommandParticipants(
+	command: CapturedSharingCommand,
+	actor: ResourceRef,
+): readonly MembershipParticipant[] {
+	const parties: MembershipParticipant[] = [participant("actor", actor)];
+	if (command.kind === "grantRole" || command.kind === "changeRole")
+		parties.push(participant("target", command.subject));
+	else if (command.kind === "revokeMember")
+		parties.push(participant("removedMember", command.subject, false));
+	else if (command.kind === "leave") parties.push(participant("removedMember", actor, false));
+	else if (command.kind === "transferOwnership")
+		parties.push(participant("destination", command.to));
+	else if (command.kind === "issueInvitation" && command.recipient.type === "subject")
+		parties.push(participant("recipient", command.recipient.subject));
+	return Object.freeze(parties);
+}
+
+/**
+ * The opening plan of a captured command: its participants and, for an invitation revocation, the
+ * invitation ID, pinned from the first bracket on.
+ */
+export function boundCommandPlan(
+	command: CapturedSharingCommand,
+	actor: ResourceRef,
+): {
+	readonly participants: readonly MembershipParticipant[];
+	readonly invitationId?: string;
+	readonly resource: ResourceRef;
+	readonly idempotencyKey: string;
+} {
+	return Object.freeze({
+		resource: command.resource,
+		idempotencyKey: command.idempotencyKey,
+		participants: boundCommandParticipants(command, actor),
+		...(command.kind === "revokeInvitation" ? { invitationId: command.invitationId } : {}),
+	});
+}
+
+/**
+ * The participant vector of a controlled lifecycle operation (initialization, deletion, move): the
+ * actor and the owner, even when equal, plus every other required subject, all positive.
+ */
+export function boundLifecycleParticipants(input: {
+	readonly actor: ResourceRef;
+	readonly owner: ResourceRef;
+	readonly required?: readonly ResourceRef[];
+}): readonly MembershipParticipant[] {
+	return Object.freeze([
+		participant("actor", input.actor),
+		participant("owner", input.owner),
+		...(input.required ?? []).map((subject) => participant("subject", subject)),
+	]);
 }

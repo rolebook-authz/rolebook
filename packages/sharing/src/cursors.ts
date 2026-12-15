@@ -1,6 +1,13 @@
 import { createCipheriv, createDecipheriv, createHmac, hkdfSync, randomBytes } from "node:crypto";
 import { validOpaqueId } from "./commands.js";
 import { InvalidCursorError } from "./errors.js";
+import {
+	boundInvocationActive,
+	cursorBindingTail,
+	MembershipBridgeError,
+	type MembershipCursorBinding,
+	type MembershipCursorKind,
+} from "./membership-bridge.js";
 import { captureSecretKey, generateSecretKey } from "./tokens.js";
 import { MAX_AUDIT_CURSOR_LENGTH, MAX_OPAQUE_ID_LENGTH } from "./types.js";
 
@@ -48,6 +55,17 @@ import { MAX_AUDIT_CURSOR_LENGTH, MAX_OPAQUE_ID_LENGTH } from "./types.js";
  * to 145 UTF-16 units (332 sealed bytes, 443 base64url characters) and its associated data binds
  * the tenant, the bound actor and the normalized status and resource filters, so a cursor never
  * opens for another tenant, actor or filter set, and an expired one is refused.
+ *
+ * Membership-bound runtimes (the private membership bridge) bind the listing, access,
+ * subject-access and audit cursors additionally to verified bound evidence. Their associated data
+ * appends, as separate array elements after the existing scope, the literal
+ * `rolebook/sharing/membership-cursor/v1`, the deployment ID, the restore epoch, the canonical
+ * decimal tenant counter and the actor's canonical decimal generation; subject-access then appends
+ * the target's generation and audit the live resource incarnation. Organization associated data is
+ * exactly as before, with nothing appended. Inside a bound invocation a cursor without that evidence
+ * neither seals nor opens (there is no retry with the organization bytes), and every other cursor
+ * kind (grants, owner inventory, readmission, governance requests, named queries, delegated
+ * attempts) is unavailable. Formats, keys, lengths and padding are unchanged.
  */
 
 /** The longest client cursor `listAccessible()` will try to open; longer input is rejected unread. */
@@ -87,10 +105,12 @@ export interface ListingCursorScope {
 }
 
 export interface ListingCursorSealer {
+	/** The shared structural check, without opening; throws `InvalidCursorError`. */
+	precheck(cursor: unknown): void;
 	/** Seal an adapter position for the caller. The position must be a valid opaque ID. */
-	seal(position: string, scope: ListingCursorScope): string;
+	seal(position: string, scope: ListingCursorScope, binding?: MembershipCursorBinding): string;
 	/** Open a caller's cursor, or throw `InvalidCursorError` without revealing why. */
-	unseal(cursor: unknown, scope: ListingCursorScope): string;
+	unseal(cursor: unknown, scope: ListingCursorScope, binding?: MembershipCursorBinding): string;
 }
 
 /** Everything a sealed audit cursor is bound to besides its key: one actor reading one resource. */
@@ -101,13 +121,15 @@ export interface AuditCursorScope {
 }
 
 export interface AuditCursorSealer {
+	/** The shared structural check, without opening; throws `InvalidCursorError`. */
+	precheck(cursor: unknown): void;
 	/**
 	 * Seal an adapter audit position for the caller. The position must be a non-empty string of at
 	 * most `MAX_AUDIT_CURSOR_LENGTH` UTF-16 units.
 	 */
-	seal(position: string, scope: AuditCursorScope): string;
+	seal(position: string, scope: AuditCursorScope, binding?: MembershipCursorBinding): string;
 	/** Open a caller's cursor, or throw `InvalidCursorError` without revealing why. */
-	unseal(cursor: unknown, scope: AuditCursorScope): string;
+	unseal(cursor: unknown, scope: AuditCursorScope, binding?: MembershipCursorBinding): string;
 }
 
 /** Everything a sealed `listAccess()` cursor is bound to besides its key. */
@@ -118,10 +140,12 @@ export interface AccessCursorScope {
 }
 
 export interface AccessCursorSealer {
+	/** The shared structural check, without opening; throws `InvalidCursorError`. */
+	precheck(cursor: unknown): void;
 	/** Seal an adapter position for the caller. The position must be a valid opaque ID. */
-	seal(position: string, scope: AccessCursorScope): string;
+	seal(position: string, scope: AccessCursorScope, binding?: MembershipCursorBinding): string;
 	/** Open a caller's cursor, or throw `InvalidCursorError` without revealing why. */
-	unseal(cursor: unknown, scope: AccessCursorScope): string;
+	unseal(cursor: unknown, scope: AccessCursorScope, binding?: MembershipCursorBinding): string;
 }
 
 /**
@@ -172,9 +196,19 @@ export interface SubjectAccessCursorScope {
 }
 
 export interface SubjectAccessCursorSealer {
-	seal(position: string, scope: SubjectAccessCursorScope): string;
+	/** The shared structural check, without opening; throws `InvalidCursorError`. */
+	precheck(cursor: unknown): void;
+	seal(
+		position: string,
+		scope: SubjectAccessCursorScope,
+		binding?: MembershipCursorBinding,
+	): string;
 	/** Open a caller's cursor, or throw `InvalidCursorError` without revealing why. */
-	unseal(cursor: unknown, scope: SubjectAccessCursorScope): string;
+	unseal(
+		cursor: unknown,
+		scope: SubjectAccessCursorScope,
+		binding?: MembershipCursorBinding,
+	): string;
 }
 
 /**
@@ -223,12 +257,35 @@ interface CursorFormat<TScope> {
 	readonly scope: (scope: TScope) => readonly string[];
 	readonly invalidPosition: string;
 	readonly invalidCursor: string;
+	/**
+	 * Bindable formats only: the membership cursor kind and the tenant, actor and optional target
+	 * its bound evidence must name. Every other format is unavailable inside a bound invocation.
+	 */
+	readonly bound?:
+		| {
+				readonly kind: MembershipCursorKind;
+				readonly parties: (scope: TScope) => {
+					readonly tenantId: string;
+					readonly actor: { readonly type: string; readonly id: string };
+					readonly target?: { readonly type: string; readonly id: string };
+				};
+		  }
+		| undefined;
 }
 
 interface CursorSealer<TScope> {
-	seal(position: string, scope: TScope): string;
-	unseal(cursor: unknown, scope: TScope): string;
+	seal(position: string, scope: TScope, binding?: MembershipCursorBinding): string;
+	unseal(cursor: unknown, scope: TScope, binding?: MembershipCursorBinding): string;
 }
+
+/** A bindable format's sealer: also the shared structural check. */
+type BindableCursorSealer<TScope> = CursorSealer<TScope> & {
+	/**
+	 * The shared structural check, without opening: bounded base64url, exact sealed length, version
+	 * byte 1 and canonical spelling. Throws `InvalidCursorError` before any evidence I/O.
+	 */
+	precheck(cursor: unknown): void;
+};
 
 const LISTING_FORMAT: CursorFormat<ListingCursorScope> = Object.freeze({
 	label: KEY_INFO,
@@ -246,6 +303,10 @@ const LISTING_FORMAT: CursorFormat<ListingCursorScope> = Object.freeze({
 	],
 	invalidPosition: "listing positions must be opaque IDs",
 	invalidCursor: INVALID_SEALED_CURSOR,
+	bound: Object.freeze({
+		kind: "accessible" as const,
+		parties: (scope: ListingCursorScope) => ({ tenantId: scope.tenantId, actor: scope.subject }),
+	}),
 });
 
 interface GrantCursorScope {
@@ -263,6 +324,7 @@ export function createGrantCursorSealer(value: unknown): CursorSealer<GrantCurso
 	return createCursorSealer<GrantCursorScope>(
 		{
 			...LISTING_FORMAT,
+			bound: undefined,
 			label: "rolebook/sharing/grants-cursor/v1",
 			scope: ({
 				tenantId,
@@ -305,6 +367,10 @@ const AUDIT_FORMAT: CursorFormat<AuditCursorScope> = Object.freeze({
 	],
 	invalidPosition: `audit positions must be non-empty strings of at most ${MAX_AUDIT_CURSOR_LENGTH} characters`,
 	invalidCursor: INVALID_SEALED_AUDIT_CURSOR,
+	bound: Object.freeze({
+		kind: "audit" as const,
+		parties: (scope: AuditCursorScope) => ({ tenantId: scope.tenantId, actor: scope.subject }),
+	}),
 });
 
 const ACCESS_FORMAT: CursorFormat<AccessCursorScope> = Object.freeze({
@@ -322,12 +388,17 @@ const ACCESS_FORMAT: CursorFormat<AccessCursorScope> = Object.freeze({
 	],
 	invalidPosition: "listAccess positions must be opaque IDs",
 	invalidCursor: INVALID_SEALED_ACCESS_CURSOR,
+	bound: Object.freeze({
+		kind: "access" as const,
+		parties: (scope: AccessCursorScope) => ({ tenantId: scope.tenantId, actor: scope.subject }),
+	}),
 });
 
 export function createOwnerCursorSealer(value: unknown): AccessCursorSealer {
 	return createCursorSealer<AccessCursorScope>(
 		{
 			...ACCESS_FORMAT,
+			bound: undefined,
 			label: "rolebook/sharing/owner-inventory-cursor/v1",
 			scope: ({ tenantId, subject, type }) => [
 				tenantId,
@@ -360,6 +431,14 @@ const SUBJECT_ACCESS_FORMAT: CursorFormat<SubjectAccessCursorScope> = Object.fre
 	invalidPosition: "listSubjectAccess positions must be opaque IDs",
 	invalidCursor:
 		"cursor must be a listSubjectAccess cursor issued for this tenant, actor, subject and type",
+	bound: Object.freeze({
+		kind: "subject-access" as const,
+		parties: (scope: SubjectAccessCursorScope) => ({
+			tenantId: scope.tenantId,
+			actor: scope.actor,
+			target: scope.subject,
+		}),
+	}),
 });
 
 /** HKDF info and associated-data label of `governance.listRequests()` cursors. */
@@ -493,6 +572,7 @@ export function createAttemptCursorSealer(value: unknown): CursorSealer<AttemptS
 	return createCursorSealer<AttemptScope>(
 		{
 			...NAMED_QUERY_FORMAT,
+			bound: undefined,
 			units: 8192,
 			maxCursorLength: 22000,
 			validPosition: (position) =>
@@ -518,18 +598,30 @@ function cursorSubkey(cursorKey: Buffer, nonce: Buffer): Buffer {
 function createCursorSealer<TScope>(
 	format: CursorFormat<TScope>,
 	secrets: readonly Uint8Array[],
-): CursorSealer<TScope> {
+): BindableCursorSealer<TScope> {
 	const keys = Object.freeze(secrets.map((secret) => deriveCursorKey(secret, format.label)));
 	const sealingKey = keys[0] as Buffer;
 	const plaintextBytes = format.lengthBytes + format.units * 2;
 	const sealedBytes = 1 + NONCE_BYTES + plaintextBytes + TAG_BYTES;
 
-	function associatedData(scope: TScope): Buffer {
-		// JSON string encoding is injective, so no two scopes share associated data.
+	function associatedData(scope: TScope, tail: readonly string[]): Buffer {
+		// JSON string encoding is injective, so no two scopes share associated data. Organization
+		// cursors have an empty tail: their bytes are exactly the original format's.
 		return Buffer.from(
-			JSON.stringify([format.label, FORMAT_VERSION, ...format.scope(scope)]),
+			JSON.stringify([format.label, FORMAT_VERSION, ...format.scope(scope), ...tail]),
 			"utf8",
 		);
+	}
+
+	/**
+	 * The bound tail for this call: empty for an organization call, the verified evidence for a
+	 * bound one, `undefined` when it must fail closed (a bound invocation without evidence, foreign
+	 * evidence, or a format no bound caller may use).
+	 */
+	function boundTail(scope: TScope, binding: unknown): readonly string[] | undefined {
+		const bound = format.bound;
+		if (binding === undefined) return boundInvocationActive() ? undefined : [];
+		return bound && cursorBindingTail(binding, bound.kind, bound.parties(scope));
 	}
 
 	/** Decode a well-formed version-1 cursor of this format, or return `undefined` for anything else. */
@@ -578,8 +670,10 @@ function createCursorSealer<TScope>(
 	}
 
 	return Object.freeze({
-		seal(position: string, scope: TScope): string {
+		seal(position: string, scope: TScope, binding?: MembershipCursorBinding): string {
 			if (!format.validPosition(position)) throw new RangeError(format.invalidPosition);
+			const tail = boundTail(scope, binding);
+			if (tail === undefined) throw new MembershipBridgeError("EVIDENCE_MISSING", "cursor scope");
 			const plaintext = Buffer.alloc(plaintextBytes);
 			plaintext.writeUIntBE(position.length, 0, format.lengthBytes);
 			plaintext.write(position, format.lengthBytes, "utf16le");
@@ -590,7 +684,7 @@ function createCursorSealer<TScope>(
 				nonce.subarray(SUBKEY_SELECTOR_BYTES),
 				{ authTagLength: TAG_BYTES },
 			);
-			cipher.setAAD(associatedData(scope));
+			cipher.setAAD(associatedData(scope, tail));
 			const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
 			return Buffer.concat([
 				Buffer.of(FORMAT_VERSION),
@@ -599,16 +693,20 @@ function createCursorSealer<TScope>(
 				cipher.getAuthTag(),
 			]).toString("base64url");
 		},
-		unseal(cursor: unknown, scope: TScope): string {
+		unseal(cursor: unknown, scope: TScope, binding?: MembershipCursorBinding): string {
 			const sealed = decodeSealedCursor(cursor);
-			if (sealed) {
-				const aad = associatedData(scope);
+			const tail = sealed && boundTail(scope, binding);
+			if (sealed && tail) {
+				const aad = associatedData(scope, tail);
 				for (const key of keys) {
 					const position = openSealedCursor(key, sealed, aad);
 					if (position !== undefined) return position;
 				}
 			}
 			throw new InvalidCursorError(format.invalidCursor);
+		},
+		precheck(cursor: unknown): void {
+			if (!decodeSealedCursor(cursor)) throw new InvalidCursorError(format.invalidCursor);
 		},
 	});
 }
@@ -636,6 +734,7 @@ export function createCursorSealers(value: unknown): CursorSealers {
 		readmission: createCursorSealer<string>(
 			{
 				...AUDIT_FORMAT,
+				bound: undefined,
 				label: "rolebook/sharing/readmission/v1",
 				units: 4096,
 				maxCursorLength: 12000,
