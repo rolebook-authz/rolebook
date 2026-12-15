@@ -1,7 +1,15 @@
 {
 	"name": "@rolebook/query-testkit",
 	"version": "1.0.0",
-	"description": "Differential conformance tests for an application's authorized lists against Rolebook point decisions.",
+	"description": "Test that authorized lists, pagination and counts match Rolebook permission checks on individual records.",
+	"keywords": [
+		"rolebook",
+		"authorization",
+		"access-control",
+		"pagination",
+		"testing",
+		"conformance-testing"
+	],
 	"type": "module",
 	"sideEffects": false,
 	"license": "Apache-2.0",
