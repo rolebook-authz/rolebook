@@ -31,6 +31,17 @@ import {
 import { runEnrolledSqliteMutation } from "./hierarchy-mutations.js";
 import { classifySqliteWriterTenant, flatWriterBarrier } from "./hierarchy-store.js";
 import {
+	assertBoundFlatGraph,
+	confirmBoundSameOwnerNoop,
+	isBoundAdapter,
+	mutationCompletionPlan,
+	requireBoundOwner,
+	requireBoundInvocation,
+	refuseUnsupportedBoundRoute,
+	verifyBoundReplay,
+	verifyBoundTransaction,
+} from "./membership-bridge.js";
+import {
 	DATABASE_NOW_MS,
 	type HookedTransaction,
 	withHookedImmediateRetry,
@@ -38,9 +49,11 @@ import {
 import { asDate, asString, epochMilliseconds, first, subjectValues, values } from "./rows.js";
 import {
 	isRetryableBusyError,
+	markRecoverableRollbackOutcome,
 	type ParameterizedSqliteExecutor,
 	type SqlRow,
 	withImmediateRetry,
+	withReceiptRetry,
 } from "./sql.js";
 import {
 	appendAudit,
@@ -57,14 +70,14 @@ import {
 } from "./statements.js";
 
 /**
- * Carries a result other than `applied` out of the mutation transaction once a handler may have
- * written. Returning it would commit that partial write with no revision increment, idempotency
- * record, or audit event, so it is thrown to roll the transaction back and returned outside.
+ * Even a replay or an early refusal can follow a write by the entry hook. Throw the result
+ * through the transaction boundary so those writes roll back before the caller receives it.
  */
 class StoppedMutationError extends Error {
 	constructor(readonly result: ApplyMutationResult) {
 		super(`Sharing mutation stopped with status ${result.status}`);
 		this.name = "StoppedMutationError";
+		markRecoverableRollbackOutcome(this);
 	}
 }
 
@@ -386,7 +399,11 @@ async function fenceMutation(
 ): Promise<ApplyMutationResult | undefined> {
 	const { options } = context;
 	const { tenantId } = input;
+	const registration = requireBoundInvocation(context);
 	const fenced = await fenceSharingMutation(input, {
+		...(registration
+			? { boundWrite: { adapter: registration.adapter, scopedTransaction: transaction } }
+			: {}),
 		groupSubjectTypes: context.groupSubjectTypes,
 		lockEligibleSubjects: (subjects) =>
 			options.lockEligibleSubjects({ executor: transaction, tenantId, ...subjects }),
@@ -420,7 +437,8 @@ async function commitSqlMutation(
 	context: SqliteAdapterContext,
 	transaction: ParameterizedSqliteExecutor,
 	input: ApplyMutationRequest,
-): Promise<ApplyMutationResult> {
+	boundIncarnation?: string,
+): Promise<Extract<ApplyMutationResult, { status: "applied" }>> {
 	const revision = await bumpSharingRevision(
 		context,
 		transaction,
@@ -436,7 +454,8 @@ async function commitSqlMutation(
 		context,
 		transaction,
 		input.audit,
-		await ownerIncarnation(context, transaction, input.tenantId, input.resourceId),
+		boundIncarnation ??
+			(await ownerIncarnation(context, transaction, input.tenantId, input.resourceId)),
 	);
 	return { status: "applied", sharingRevision: revision };
 }
@@ -472,15 +491,19 @@ async function applyMutationInTransaction(
 	await assertWritableConnection(transaction);
 	// R6: the writer barrier and admission probe precede every other read of the mutation.
 	await flatWriterBarrier(context, transaction, [input.tenantId]);
+	await assertBoundFlatGraph(context, transaction, input.tenantId);
 	const gate = await admitSqliteGroupGraph(context, transaction, input.tenantId);
+	if (gate.kind !== "flat") refuseUnsupportedBoundRoute(context, "groupGraph");
 	// A hooked caller's admission, before any effect; a throw rolls the transaction back.
 	if (hooked) await hooked.hooks.enter(hooked.tx);
 	// A stored key is answered after the current route and before lineage comparison.
 	const authorized = governedEffectGrant(grant, input.mutation.kind);
 	const replay = await readIdempotency(context, transaction, input);
 	if (replay.status !== "missing") {
-		if (authorized && replay.status === "already_applied") return { status: "conflict" };
-		return replay;
+		await verifyBoundReplay(context, transaction, input, replay, input.mutation);
+		throw new StoppedMutationError(
+			authorized && replay.status === "already_applied" ? { status: "conflict" } : replay,
+		);
 	}
 	if (!authorized) {
 		const governed = await refuseGovernedDirectMutation(
@@ -498,8 +521,7 @@ async function applyMutationInTransaction(
 		// The revision column is read back as text, so compare the expected revision as text.
 		expectedSharingRevision: String(input.expectedSharingRevision),
 	});
-	if (checked === "not_found") return { status: "not_found" };
-	if (checked === "conflict") return { status: "conflict" };
+	if (checked !== "ok") throw new StoppedMutationError({ status: checked });
 	if (
 		gate.kind === "flat" &&
 		(input.requiredAuthorizationFacts ?? []).some((fact) => isGraphFact(fact))
@@ -512,7 +534,8 @@ async function applyMutationInTransaction(
 	const lineageSubjects = invitationCreator ? [invitationCreator] : [];
 	const fencePolicy = context.options.fencePolicy;
 	if (fencePolicy) {
-		if (!input.expectedPolicy) return { status: "invalid", reason: "policy_unfenced" };
+		if (!input.expectedPolicy)
+			throw new StoppedMutationError({ status: "invalid", reason: "policy_unfenced" });
 		const refused = policyFenceRefusal(
 			await fencePolicy({
 				executor: transaction,
@@ -520,8 +543,9 @@ async function applyMutationInTransaction(
 				expectedPolicy: input.expectedPolicy,
 			}),
 		);
-		if (refused) return refused;
+		if (refused) throw new StoppedMutationError(refused);
 	}
+	await verifyBoundTransaction(context, transaction, "write");
 	const fenced = await fenceMutation(context, transaction, input, async () => {
 		if (gate.kind !== "nested") return;
 		await lockSqliteGraphSubjects(context, transaction, gate, {
@@ -530,7 +554,7 @@ async function applyMutationInTransaction(
 			subjects: lineageSubjects,
 		});
 	});
-	if (fenced) return fenced;
+	if (fenced) throw new StoppedMutationError(fenced);
 	if (gate.kind === "nested") {
 		const lineage = await compareSqliteGroupLineage(context, transaction, gate, {
 			tenantId: input.tenantId,
@@ -541,21 +565,36 @@ async function applyMutationInTransaction(
 		});
 		if (lineage === "conflict") throw new StoppedMutationError({ status: "conflict" });
 	}
+	// A bound handler must not write (even a receipt) before its owner evidence is known.
+	const boundOwner = isBoundAdapter(context)
+		? await requireBoundOwner(context, transaction, input.tenantId, input.resourceId)
+		: undefined;
 	const stopped = await applySqlMutation(context, transaction, input);
-	// A transfer to the current owner deliberately commits only its idempotency record. That record
-	// is a fresh write, so a hooked caller completes with it.
-	if (stopped?.status === "already_applied") {
-		if (hooked) await hooked.hooks.beforeCommit(hooked.tx, String(stopped.sharingRevision));
-		return stopped;
-	}
-	if (stopped) throw new StoppedMutationError(stopped);
-	const committed = await commitSqlMutation(context, transaction, input);
-	// The revision is known; the hooked caller's completion precedes the final seal.
-	if (hooked && committed.status === "applied")
-		await hooked.hooks.beforeCommit(hooked.tx, String(committed.sharingRevision));
-	if (input.reliedAuthorityExpiries?.length) {
+	if (stopped && stopped.status !== "already_applied") throw new StoppedMutationError(stopped);
+	// A same-owner transfer commits only its receipt, with no revision increment or event.
+	if (stopped) confirmBoundSameOwnerNoop(context, transaction);
+	const outcome =
+		stopped ?? (await commitSqlMutation(context, transaction, input, boundOwner?.incarnationId));
+	if (hooked) await hooked.hooks.beforeCommit(hooked.tx, String(outcome.sharingRevision));
+	if (boundOwner)
+		await verifyBoundTransaction(
+			context,
+			transaction,
+			"completion",
+			await mutationCompletionPlan(context, transaction, input, boundOwner, outcome),
+		);
+	await sealMutationExpiries(context, transaction, input.reliedAuthorityExpiries);
+	return outcome;
+}
+
+async function sealMutationExpiries(
+	context: SqliteAdapterContext,
+	transaction: ParameterizedSqliteExecutor,
+	expiries: ApplyMutationRequest["reliedAuthorityExpiries"],
+): Promise<void> {
+	if (expiries?.length) {
 		let deadline = Infinity;
-		for (const at of input.reliedAuthorityExpiries) {
+		for (const at of expiries) {
 			if (!validEpochMs(at)) throw new StoppedMutationError({ status: "conflict" });
 			deadline = Math.min(deadline, at);
 		}
@@ -567,7 +606,6 @@ async function applyMutationInTransaction(
 		);
 		if (row?.live !== 1 && row?.live !== 1n) throw new StoppedMutationError({ status: "conflict" });
 	}
-	return committed;
 }
 
 const FLAT_MUTATION: HierarchyEnteredMutation = Object.freeze({ kind: "flat" });
@@ -583,12 +621,27 @@ export async function enteredMutation(
 	context: SqliteAdapterContext,
 	input: Parameters<HierarchyMutationEntry["mutate"]>[0],
 ): Promise<HierarchyEnteredMutation> {
+	requireBoundInvocation(context);
+	refuseUnsupportedBoundRoute(context, "enteredMutation");
+	return routeMutation(context, input);
+}
+
+/** Bound calls share the rollback-only routing probe, never the enrolled writer. */
+export async function routeMutation(
+	context: SqliteAdapterContext,
+	input: Parameters<HierarchyMutationEntry["mutate"]>[0],
+): Promise<HierarchyEnteredMutation> {
+	const bound = requireBoundInvocation(context);
 	const route = async (
 		transaction: ParameterizedSqliteExecutor,
 		hooked?: HookedTransaction,
 	): Promise<HierarchyEnteredMutation> => {
 		await assertWritableConnection(transaction);
 		const route = await classifySqliteWriterTenant(context, transaction, input.tenantId);
+		if (bound) {
+			if (route.kind !== "flat") refuseUnsupportedBoundRoute(context, "enrolled");
+			await assertBoundFlatGraph(context, transaction, input.tenantId);
+		}
 		// Proved flat: the routing answer needs nothing this transaction wrote. Roll it back so
 		// a barrier row first inserted here does not outlive a mutation that is then refused
 		// (an actor who is not a tenant member). The writer takes its own barrier later.
@@ -660,6 +713,7 @@ class RouteOutcome extends Error {
 	constructor(readonly route: HierarchyEnteredMutation) {
 		super("Routing transaction rolled back");
 		this.name = "RouteOutcome";
+		markRecoverableRollbackOutcome(this);
 	}
 }
 
@@ -668,6 +722,7 @@ class EnrolledOutcome extends Error {
 	constructor(readonly result: SharingMutationResult) {
 		super("Enrolled mutation rolled back");
 		this.name = "EnrolledOutcome";
+		markRecoverableRollbackOutcome(this);
 	}
 }
 
@@ -698,16 +753,23 @@ export async function readGatedIdempotency(
 	context: SqliteAdapterContext,
 	input: Parameters<typeof readIdempotency>[2],
 ): Promise<Awaited<ReturnType<typeof readIdempotency>>> {
+	const bound = requireBoundInvocation(context) !== undefined;
 	try {
-		return await withImmediateRetry(
+		return await withReceiptRetry(
 			context.sql,
+			"immediate",
 			async (transaction) => {
 				await assertWritableConnection(transaction);
 				await flatWriterBarrier(context, transaction, [input.tenantId]);
-				await admitSqliteGroupGraph(context, transaction, input.tenantId);
-				return readIdempotency(context, transaction, input);
+				await assertBoundFlatGraph(context, transaction, input.tenantId);
+				const gate = await admitSqliteGroupGraph(context, transaction, input.tenantId);
+				if (gate.kind !== "flat") refuseUnsupportedBoundRoute(context, "groupGraph");
+				const replay = await readIdempotency(context, transaction, input);
+				await verifyBoundReplay(context, transaction, input, replay, "probe");
+				return replay;
 			},
 			context.options.busyRetry,
+			bound,
 		);
 	} catch (error) {
 		await confirmAfterGraphCorruption(context.options, error);
@@ -749,6 +811,8 @@ export async function applySqliteGovernedEffect(
 	grant: GovernedEffectGrant,
 	hierarchy?: HierarchyReadRuntime,
 ): Promise<ApplyMutationResult> {
+	requireBoundInvocation(context);
+	refuseUnsupportedBoundRoute(context, "applySqliteGovernedEffect");
 	if (!governedEffectGrant(grant, input.mutation.kind))
 		throw new TypeError("Governed effect grant does not match the command");
 	try {
@@ -794,6 +858,7 @@ export async function applyMutation(
 	context: SqliteAdapterContext,
 	input: ApplyMutationRequest,
 ): Promise<ApplyMutationResult> {
+	requireBoundInvocation(context);
 	if (isGovernedExecutionKey(input.idempotencyKey) || isGovernedExecutionKey(input.audit.id))
 		return { status: "not_found" };
 	const { options, sql } = context;

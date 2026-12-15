@@ -67,6 +67,16 @@ import {
 import { flatReadProbe } from "./hierarchy-store.js";
 import { storageInheriting } from "./inherited-flat-refusal.js";
 import {
+	assertBoundFlatGraph,
+	bindBoundAuditScope,
+	isBoundAdapter,
+	readAndClearBoundScope,
+	refuseUnsupportedBoundRoute,
+	requireBoundInvocation,
+	verifyBoundReplay,
+	verifyBoundTransaction,
+} from "./membership-bridge.js";
+import {
 	asString,
 	auditEventFrom,
 	first,
@@ -78,7 +88,12 @@ import {
 	values,
 } from "./rows.js";
 import { sharingColumnList, sharingTables } from "./schema.js";
-import { type ParameterizedSqliteExecutor, type SqlRow, withDeferredRetry } from "./sql.js";
+import {
+	type ParameterizedSqliteExecutor,
+	type SqlRow,
+	withDeferredRetry,
+	withReceiptRetry,
+} from "./sql.js";
 import {
 	expiryNow,
 	jsonArray,
@@ -109,7 +124,32 @@ async function confirmedOuterRead<T>(
 		throw error;
 	}
 }
-export function previewEnrolled(context: SqliteAdapterContext, tenantId: string): Promise<boolean> {
+async function verifyFlatRead(
+	context: SqliteAdapterContext,
+	tx: ParameterizedSqliteExecutor,
+	tenantId: string,
+) {
+	if (!isBoundAdapter(context)) return;
+	await flatReadProbe(context, tx, tenantId);
+	await assertBoundFlatGraph(context, tx, tenantId);
+	await verifyBoundTransaction(context, tx, "read");
+}
+
+async function verifyEmptyRead(context: SqliteAdapterContext, tenantId: string) {
+	if (isBoundAdapter(context))
+		await withDeferredRetry(
+			context.sql,
+			(tx) => verifyFlatRead(context, tx, tenantId),
+			context.options.busyRetry,
+		);
+}
+
+export async function previewEnrolled(
+	context: SqliteAdapterContext,
+	tenantId: string,
+): Promise<boolean> {
+	requireBoundInvocation(context);
+	refuseUnsupportedBoundRoute(context, "previewEnrolled");
 	return confirmedOuterRead(context, () =>
 		withDeferredRetry(
 			context.sql,
@@ -198,9 +238,13 @@ export async function readAccess(
 	context: SqliteAdapterContext,
 	input: ReadAccessInput,
 ): Promise<SharingAccessSnapshot | undefined> {
+	requireBoundInvocation(context);
 	const { options, sql } = context;
 	const requestingPrincipals = captureRequestingPrincipals(input.requestingPrincipals);
-	if (requestingPrincipals === null) return undefined;
+	if (requestingPrincipals === null) {
+		await verifyEmptyRead(context, input.tenantId);
+		return undefined;
+	}
 	const member = requestedReadTarget(input, requestingPrincipals);
 	// A deferred transaction reads one snapshot; writers are serialized by BEGIN IMMEDIATE, so the
 	// fence, resource, owner, and memberships are observed at a single commit point.
@@ -246,6 +290,8 @@ export async function enteredDecisionRead(
 	context: SqliteAdapterContext,
 	input: Parameters<HierarchyReadEntry["read"]>[0],
 ): Promise<HierarchyEnteredRead> {
+	requireBoundInvocation(context);
+	refuseUnsupportedBoundRoute(context, "enteredDecisionRead");
 	return confirmedOuterRead(context, () =>
 		withDeferredRetry(
 			context.sql,
@@ -338,6 +384,7 @@ export async function readAccessInTransaction(
 		inspect?: MembershipReadTarget | undefined;
 	} = {},
 ): Promise<SharingAccessSnapshot | undefined> {
+	requireBoundInvocation(context);
 	const { options, ownerTable, memberTable } = context;
 	const { resourceOverride, inspect } = selection;
 	let requestingPrincipals =
@@ -350,6 +397,7 @@ export async function readAccessInTransaction(
 	// R6: a flat read never serves a tenant whose hierarchy enrollment has started; an enrolled one
 	// is served from the registered hierarchy at this read point (decision reads with the runtime).
 	const mode = await sqliteReadMode(context, transaction, input.tenantId, input.hierarchy);
+	if (mode.kind !== "flat") refuseUnsupportedBoundRoute(context, "inherited");
 	const read =
 		mode.kind === "inherited"
 			? await sqliteInheritedTargetRead(
@@ -394,6 +442,9 @@ export async function readAccessInTransaction(
 				principals.push({ type: enrolledMember.type, id: enrolledMember.id });
 			requestingPrincipals = Object.freeze(principals);
 		}
+	} else if (isBoundAdapter(context)) {
+		await assertBoundFlatGraph(context, transaction, input.tenantId);
+		await verifyBoundTransaction(context, transaction, "read");
 	} else if (
 		(await options.lockEligibleSubjects({
 			executor: transaction,
@@ -535,6 +586,11 @@ async function readAccessBatchInTransaction(
 	// R6: an enrolled tenant is served from the registered hierarchy, every requested resource at
 	// this one read point, or the whole batch is unavailable.
 	const mode = await sqliteReadMode(context, transaction, input.tenantId, input.hierarchy);
+	if (mode.kind !== "flat") refuseUnsupportedBoundRoute(context, "inherited");
+	if (isBoundAdapter(context)) {
+		await assertBoundFlatGraph(context, transaction, input.tenantId);
+		await verifyBoundTransaction(context, transaction, "read");
+	}
 	const instant = new Date(expiryNow(context)).toISOString();
 	// B2: physical existence first. A physically absent id (after tenant health and identity) is left
 	// out exactly as a flat batch leaves it out; an extant id with an absent link is `corrupt`.
@@ -561,6 +617,7 @@ async function readAccessBatchInTransaction(
 	// complete local projection alone (never the generic callback).
 	if (
 		mode.kind === "flat" &&
+		!isBoundAdapter(context) &&
 		(await options.lockEligibleSubjects({
 			executor: transaction,
 			tenantId: input.tenantId,
@@ -645,14 +702,17 @@ export async function readAccessBatch(
 	context: SqliteAdapterContext,
 	input: ReadAccessBatchInput,
 ): Promise<readonly SharingAccessSnapshot[]> {
+	requireBoundInvocation(context);
 	const { options, sql } = context;
 	if (input.resourceIds.length > MAX_ACCESS_BATCH_SIZE) {
 		throw new RangeError(`resourceIds must contain at most ${MAX_ACCESS_BATCH_SIZE} entries`);
 	}
 	const requestingPrincipals = captureRequestingPrincipals(input.requestingPrincipals);
-	if (requestingPrincipals === null) return Object.freeze([]);
 	const resourceIds = [...new Set(input.resourceIds)];
-	if (resourceIds.length === 0) return Object.freeze([]);
+	if (requestingPrincipals === null || resourceIds.length === 0) {
+		await verifyEmptyRead(context, input.tenantId);
+		return Object.freeze([]);
+	}
 	return confirmedOuterRead(context, () =>
 		withDeferredRetry(
 			sql,
@@ -675,6 +735,8 @@ export async function readInvitationInTransaction(
 	transaction: ParameterizedSqliteExecutor,
 	input: ReadInvitationInput,
 ): Promise<SharingInvitation | undefined> {
+	requireBoundInvocation(context);
+	await verifyFlatRead(context, transaction, input.tenantId);
 	const row = first(
 		await transaction.query<SqlRow>(
 			`SELECT ${sharingColumnList("invitation")} FROM ${context.invitationTable} WHERE tenant_id = ? AND resource_id = ? AND invitation_id = ?`,
@@ -688,6 +750,13 @@ export async function readInvitation(
 	context: SqliteAdapterContext,
 	input: ReadInvitationInput,
 ): Promise<SharingInvitation | undefined> {
+	requireBoundInvocation(context);
+	if (isBoundAdapter(context))
+		return withDeferredRetry(
+			context.sql,
+			(tx) => readInvitationInTransaction(context, tx, input),
+			context.options.busyRetry,
+		);
 	const { sql, invitationTable } = context;
 	const row = first(
 		await sql.query<SqlRow>(
@@ -712,10 +781,12 @@ export async function listPendingInvitations(
 	context: SqliteAdapterContext,
 	input: ListPendingInvitationsInput,
 ): Promise<readonly SharingInvitation[] | undefined> {
+	requireBoundInvocation(context);
 	const { options, sql, invitationTable } = context;
 	const rows = await withDeferredRetry(
 		sql,
 		async (transaction) => {
+			await verifyFlatRead(context, transaction, input.tenantId);
 			if (
 				input.incarnationId !== undefined &&
 				(await liveIncarnation(context, transaction, input.tenantId, input.resourceId)) !==
@@ -859,7 +930,10 @@ export async function listAuditEvents(
 	input: ListAuditEventsInput,
 	existingTransaction?: ParameterizedSqliteExecutor,
 ): Promise<AuditEventPage | undefined> {
+	requireBoundInvocation(context);
 	const { options, sql, auditTable, descriptor } = context;
+	let scope: ReturnType<typeof readAndClearBoundScope>;
+	let liveIncarnationId: string | undefined;
 	const { limit } = input;
 	if (!Number.isInteger(limit) || limit < 1 || limit > MAX_AUDIT_PAGE_LIMIT) {
 		throw new RangeError(`limit must be an integer from 1 to ${MAX_AUDIT_PAGE_LIMIT}`);
@@ -872,12 +946,17 @@ export async function listAuditEvents(
 	const query = async (
 		transaction: ParameterizedSqliteExecutor,
 	): Promise<readonly SqlRow[] | "no_incarnation" | "unnamed" | "other_incarnation"> => {
+		if (isBoundAdapter(context)) {
+			await verifyFlatRead(context, transaction, input.tenantId);
+			scope = readAndClearBoundScope(transaction);
+		}
 		const incarnationId = await liveIncarnation(
 			context,
 			transaction,
 			input.tenantId,
 			input.resourceId,
 		);
+		liveIncarnationId = incarnationId;
 		if (input.incarnationId !== undefined && incarnationId !== input.incarnationId)
 			return "other_incarnation";
 		if (incarnationId === undefined) return position ? "unnamed" : "no_incarnation";
@@ -917,7 +996,7 @@ ORDER BY occurred_at DESC, event_id COLLATE BINARY DESC LIMIT ?`,
 		? await query(existingTransaction)
 		: await withDeferredRetry(sql, query, options.busyRetry);
 	if (rows === "other_incarnation") return undefined;
-	if (rows === "no_incarnation") return EMPTY_AUDIT_PAGE;
+	if (rows === "no_incarnation") return isBoundAdapter(context) ? undefined : EMPTY_AUDIT_PAGE;
 	if (rows === "unnamed")
 		throw new InvalidSqliteAuditCursorError(
 			"audit cursor does not name an event of this resource's current incarnation",
@@ -933,11 +1012,13 @@ ORDER BY occurred_at DESC, event_id COLLATE BINARY DESC LIMIT ?`,
 			tables.audit,
 			`an audit row cannot be issued as a cursor of at most ${MAX_AUDIT_CURSOR_LENGTH} characters`,
 		);
-	return Object.freeze({
+	const page = Object.freeze({
 		events: Object.freeze(events as SharingAuditEvent[]),
 		...(nextCursor === undefined ? {} : { nextCursor }),
 		exhausted,
 	});
+	if (isBoundAdapter(context)) bindBoundAuditScope(page, scope, liveIncarnationId);
+	return page;
 }
 
 /**
@@ -967,6 +1048,8 @@ export async function readOwnerInventory(
 	context: SqliteAdapterContext,
 	input: Parameters<NonNullable<SharingAdapter["readOwnerInventory"]>>[0],
 ) {
+	requireBoundInvocation(context);
+	refuseUnsupportedBoundRoute(context, "readOwnerInventory");
 	if (!ownerInventoryRuntime)
 		throw new TypeError("owner inventory requires @rolebook/sharing 2.0 or later");
 	const { OwnerInventoryUnavailableError, captureOwnerRead, storedOwnerRows } =
@@ -1023,10 +1106,11 @@ export async function listCandidates(
 	context: SqliteAdapterContext,
 	input: ListCandidatesInput,
 ): Promise<AccessibleCandidatePage> {
+	requireBoundInvocation(context);
 	return confirmedOuterRead(context, () =>
 		withDeferredRetry(
 			context.sql,
-			(transaction) => listCandidatesInTransaction({ ...context, sql: transaction }, input),
+			(transaction) => listCandidatesInTransaction(context, input, transaction),
 			context.options.busyRetry,
 		),
 	);
@@ -1035,8 +1119,12 @@ export async function listCandidates(
 export async function listCandidatesInTransaction(
 	context: SqliteAdapterContext,
 	input: ListCandidatesInput,
+	sql: ParameterizedSqliteExecutor = context.sql,
+	source?: "strict-page",
 ): Promise<AccessibleCandidatePage> {
-	const { sql, resourceTable, tenantColumn, idColumn, ownerTable, memberTable } = context;
+	requireBoundInvocation(context);
+	if (source !== "strict-page") await verifyFlatRead(context, sql, input.tenantId);
+	const { resourceTable, tenantColumn, idColumn, ownerTable, memberTable } = context;
 	if (input.resourceIds.length > MAX_CANDIDATE_HINT_SIZE) {
 		throw new RangeError(`resourceIds must contain at most ${MAX_CANDIDATE_HINT_SIZE} entries`);
 	}
@@ -1156,6 +1244,8 @@ export async function readAuthorizationAccessInTransaction(
 	at: number,
 	resourceOverride?: SqlRow,
 ) {
+	requireBoundInvocation(context);
+	refuseUnsupportedBoundRoute(context, "readAuthorizationAccessInTransaction");
 	const expiries = (
 		await transaction.query(
 			`SELECT expires_at, typeof(expires_at) AS expiry_type FROM ${context.memberTable} WHERE tenant_id = ? AND resource_id = ?`,
@@ -1191,6 +1281,8 @@ export async function readLockedProtectedEvidence(
 	managedRow?: SqlRow,
 	lockedAncestors?: readonly SqlRow[],
 ) {
+	requireBoundInvocation(context);
+	refuseUnsupportedBoundRoute(context, "readLockedProtectedEvidence");
 	if (!lockedTarget || typeof lockedTarget !== "object")
 		throw new HierarchyUnavailableError("corrupt");
 	if (input.hierarchy === undefined) throw new HierarchyUnavailableError("enrolled");
@@ -1238,6 +1330,7 @@ export async function readQueryAccessBatchInTransaction(
 		readonly readPointLabel?: string;
 	},
 ): Promise<readonly SharingAccessSnapshot[]> {
+	requireBoundInvocation(context);
 	const unavailable = (): never => {
 		throw new ConsistencyUnavailableError("dependency_unavailable");
 	};
@@ -1260,6 +1353,7 @@ export async function readQueryAccessBatchInTransaction(
 	// R6: a flat page/query never serves an enrolled tenant; with the evaluating runtime it is served
 	// from the hierarchy at the page's own instant, every requested resource or nothing.
 	const mode = await sqliteReadMode(context, transaction, input.tenantId, input.hierarchy);
+	if (mode.kind !== "flat") refuseUnsupportedBoundRoute(context, "inherited");
 	const inherited = new Map<string, InheritedRead>();
 	if (mode.kind === "inherited")
 		for (const id of ids) {
@@ -1391,14 +1485,20 @@ export async function lookupMutationIdempotency(
 	context: SqliteAdapterContext,
 	input: Parameters<SharingAdapter["readMutationIdempotency"]>[0],
 ): Promise<Awaited<ReturnType<SharingAdapter["readMutationIdempotency"]>>> {
+	const bound = requireBoundInvocation(context) !== undefined;
 	return confirmedOuterRead(context, () =>
-		withDeferredRetry(
+		withReceiptRetry(
 			context.sql,
+			"deferred",
 			async (transaction) => {
 				await flatReadProbe(context, transaction, input.tenantId);
-				return readIdempotency(context, transaction, input);
+				await assertBoundFlatGraph(context, transaction, input.tenantId);
+				const replay = await readIdempotency(context, transaction, input);
+				await verifyBoundReplay(context, transaction, input, replay, "lookup");
+				return replay;
 			},
 			context.options.busyRetry,
+			bound,
 		),
 	);
 }
@@ -1415,6 +1515,7 @@ export async function readCommandPreviewFacts(
 	context: SqliteAdapterContext,
 	input: SharingCommandPreviewFactsInput,
 ): Promise<SharingCommandPreviewFacts | null | undefined> {
+	requireBoundInvocation(context);
 	if (context.options.governanceGate && governanceCommandKind(input.mutationKind) !== undefined)
 		return undefined;
 	const { ownerTable, memberTable, invitationTable, resourceTable, tenantColumn, idColumn } =
@@ -1424,6 +1525,8 @@ export async function readCommandPreviewFacts(
 			context.sql,
 			async (transaction) => {
 				await flatReadProbe(context, transaction, input.tenantId);
+				await assertBoundFlatGraph(context, transaction, input.tenantId);
+				await verifyBoundTransaction(context, transaction, "read");
 				// Preview only: the shared `resourceRow` read takes the first row, but preview
 				// evidence must fail closed on a duplicate application resource row (a table
 				// whose key the application did not constrain), exactly as the PostgreSQL
@@ -1526,6 +1629,8 @@ export async function countRoleUsage(
 	context: SqliteAdapterContext,
 	input: { readonly tenantId: string; readonly roles: readonly string[] },
 ): Promise<readonly RoleUsageCount[]> {
+	requireBoundInvocation(context);
+	refuseUnsupportedBoundRoute(context, "countRoleUsage");
 	const roles = [...new Set(input.roles)];
 	if (roles.length === 0) return Object.freeze([]);
 	const { memberTable, invitationTable } = context;
