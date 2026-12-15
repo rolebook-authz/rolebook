@@ -1,0 +1,22 @@
+{
+	"$schema": "https://context7.com/schema/context7.json",
+	"projectTitle": "Rolebook",
+	"description": "Open-source TypeScript authorization with scoped roles, conditions, field permissions and explainable decisions. Optional sharing stores memberships, invitations and audit history in your database.",
+	"folders": ["docs", "skills/src", "examples/sharing-hono-sqlite"],
+	"excludeFolders": ["docs/assets", "docs/conformance", "docs/measurements", "docs/postmortems"],
+	"excludeFiles": [
+		"MAINTAINING.md",
+		"OUTBOX_DELIVERY_RUNBOOK.md",
+		"POLICY_RECOVERY_RUNBOOK.md",
+		"RELEASING.md",
+		"RETENTION_OPERATIONS.md"
+	],
+	"rules": [
+		"Install @rolebook/core for in-process checks and @rolebook/cli for the CLI. The unscoped rolebook package is unrelated.",
+		"Authenticate the caller and load tenant-scoped assignments, resources and ancestry on the server. Never trust roles supplied by a client.",
+		"Enforce the result on the server. Use explain() for diagnostics and keep decision traces out of client responses.",
+		"Use Sharing for stored memberships and invitations. For an agent acting on behalf of a user, use scoped delegated authority and check the stored grant on each request."
+	],
+	"url": "https://context7.com/rolebook-authz/rolebook",
+	"public_key": "pk_mvdlxeSxGanbBYKi1rI1i"
+}
