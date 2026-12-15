@@ -38,7 +38,8 @@ export interface ResolvedBetterAuthTables {
 
 const NAME = /^[A-Za-z_][A-Za-z0-9_]{0,62}$/;
 
-function name(value: unknown, what: string): string {
+/** `value` as a validated SQL name (1 to 63 ASCII letters, digits or "_"), else a `TypeError`. */
+export function sqlName(value: unknown, what: string): string {
 	if (typeof value !== "string" || !NAME.test(value)) {
 		throw new TypeError(`${what} must be a SQL identifier of 1 to 63 letters, digits or "_"`);
 	}
@@ -49,23 +50,23 @@ export function resolveTables(tables: BetterAuthTables | undefined): ResolvedBet
 	const t = tables ?? {};
 	const f = t.fields ?? {};
 	return Object.freeze({
-		schema: t.schema === undefined ? undefined : name(t.schema, "betterAuthTables.schema"),
-		user: name(t.user ?? "user", "betterAuthTables.user"),
-		member: name(t.member ?? "member", "betterAuthTables.member"),
-		memberId: name(f.memberId ?? "id", "betterAuthTables.fields.memberId"),
-		memberOrganizationId: name(
+		schema: t.schema === undefined ? undefined : sqlName(t.schema, "betterAuthTables.schema"),
+		user: sqlName(t.user ?? "user", "betterAuthTables.user"),
+		member: sqlName(t.member ?? "member", "betterAuthTables.member"),
+		memberId: sqlName(f.memberId ?? "id", "betterAuthTables.fields.memberId"),
+		memberOrganizationId: sqlName(
 			f.memberOrganizationId ?? "organizationId",
 			"betterAuthTables.fields.memberOrganizationId",
 		),
-		memberUserId: name(f.memberUserId ?? "userId", "betterAuthTables.fields.memberUserId"),
-		memberRole: name(f.memberRole ?? "role", "betterAuthTables.fields.memberRole"),
-		userId: name(f.userId ?? "id", "betterAuthTables.fields.userId"),
-		userEmail: name(f.userEmail ?? "email", "betterAuthTables.fields.userEmail"),
-		userEmailVerified: name(
+		memberUserId: sqlName(f.memberUserId ?? "userId", "betterAuthTables.fields.memberUserId"),
+		memberRole: sqlName(f.memberRole ?? "role", "betterAuthTables.fields.memberRole"),
+		userId: sqlName(f.userId ?? "id", "betterAuthTables.fields.userId"),
+		userEmail: sqlName(f.userEmail ?? "email", "betterAuthTables.fields.userEmail"),
+		userEmailVerified: sqlName(
 			f.userEmailVerified ?? "emailVerified",
 			"betterAuthTables.fields.userEmailVerified",
 		),
-		userName: name(f.userName ?? "name", "betterAuthTables.fields.userName"),
+		userName: sqlName(f.userName ?? "name", "betterAuthTables.fields.userName"),
 	});
 }
 
