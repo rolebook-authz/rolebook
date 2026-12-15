@@ -51,12 +51,37 @@ export const SCOPE_TIMEOUT_MS = 10_000;
 const CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
 const SCOPE_PATH = "/rolebook/scope";
 
-function exactKeys(value: unknown, keys: readonly string[]): value is Record<string, unknown> {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-	if (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null)
-		return false;
+/**
+ * The values of exactly `keys`, when `value` is a plain object whose own enumerable keys are
+ * exactly those and each is an own, enumerable data property; otherwise `undefined`. A
+ * non-enumerable expected key cannot stand in for an extra enumerable one, and an enumerable
+ * symbol key is extra too. Values are read from the property descriptors, so an accessor is
+ * refused without ever being called.
+ */
+function exactValues(value: unknown, keys: readonly string[]): Record<string, unknown> | undefined {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+	const prototype = Object.getPrototypeOf(value);
+	if (prototype !== Object.prototype && prototype !== null) return undefined;
 	const own = Object.keys(value);
-	return own.length === keys.length && keys.every((key) => Object.hasOwn(value, key));
+	if (own.length !== keys.length) return undefined;
+	if (
+		Object.getOwnPropertySymbols(value).some((symbol) =>
+			Object.prototype.propertyIsEnumerable.call(value, symbol),
+		)
+	)
+		return undefined;
+	const values: Record<string, unknown> = {};
+	for (const key of keys) {
+		const descriptor = Object.getOwnPropertyDescriptor(value, key);
+		if (
+			descriptor === undefined ||
+			descriptor.enumerable !== true ||
+			!Object.hasOwn(descriptor, "value")
+		)
+			return undefined;
+		values[key] = descriptor.value;
+	}
+	return values;
 }
 
 function label(value: unknown, max: number): value is string {
@@ -70,17 +95,16 @@ export function decodeScope(
 	| { readonly kind: "ready"; readonly scope: ServerScope }
 	| { readonly kind: "no_active_organization" }
 	| undefined {
-	if (exactKeys(body, ["status"]) && body.status === "no_active_organization")
+	const terminal = exactValues(body, ["status"]);
+	if (terminal !== undefined && terminal.status === "no_active_organization")
 		return { kind: "no_active_organization" };
-	if (!exactKeys(body, ["status", "scope"]) || body.status !== "ready") return undefined;
-	const scope = body.scope;
-	if (!exactKeys(scope, ["actor", "tenant", "policy"])) return undefined;
-	if (!label(scope.actor, 128) || !label(scope.tenant, 128) || !label(scope.policy, 512))
-		return undefined;
-	return {
-		kind: "ready",
-		scope: Object.freeze({ actor: scope.actor, tenant: scope.tenant, policy: scope.policy }),
-	};
+	const ready = exactValues(body, ["status", "scope"]);
+	if (ready === undefined || ready.status !== "ready") return undefined;
+	const scope = exactValues(ready.scope, ["actor", "tenant", "policy"]);
+	if (scope === undefined) return undefined;
+	const { actor, tenant, policy } = scope;
+	if (!label(actor, 128) || !label(tenant, 128) || !label(policy, 512)) return undefined;
+	return { kind: "ready", scope: Object.freeze({ actor, tenant, policy }) };
 }
 
 function errorDetails(error: unknown): {
