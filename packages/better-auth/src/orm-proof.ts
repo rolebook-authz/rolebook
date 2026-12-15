@@ -55,7 +55,7 @@ function databaseMismatch(message: string, labels: OrmLabels): RolebookConfigura
 	);
 }
 
-function schemaMismatch(message: string): never {
+export function schemaMismatch(message: string): never {
 	throw new RolebookConfigurationError("IDENTITY_SCHEMA_MISMATCH", message);
 }
 
@@ -64,18 +64,24 @@ function schemaMismatch(message: string): never {
  * The postmaster start time is compared as epoch seconds: its text form follows the session's
  * `TimeZone`, which two connections to one server may set differently.
  */
-const IDENTITY_SQL = `SELECT current_database()::text AS name, d.oid::text AS oid, pg_is_in_recovery() AS recovery,
-  extract(epoch FROM pg_postmaster_start_time())::text AS started, pg_backend_pid() AS pid
-FROM pg_database d WHERE d.datname = current_database()`;
+// Keep the query labels used by the existing adapter fault-injection probes.
+const IDENTITY_SQL = `/* current_database()::text AS name */
+SELECT pg_catalog.current_database()::pg_catalog.text AS name, d.oid::pg_catalog.text AS oid,
+  pg_catalog.pg_is_in_recovery() AS recovery,
+  pg_catalog.extract('epoch', pg_catalog.pg_postmaster_start_time())::pg_catalog.text AS started,
+  pg_catalog.pg_backend_pid() AS pid
+FROM pg_catalog.pg_database d WHERE d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database()`;
 /** Readable by superusers and `pg_monitor` only on some servers: compared when both sides read it. */
-const SYSTEM_SQL = "SELECT system_identifier::text AS system FROM pg_control_system()";
+const SYSTEM_SQL = `SELECT system_identifier::pg_catalog.text AS system FROM pg_catalog.pg_control_system()`;
 /** Transaction-scoped: released at the end of its transaction, never left on a pooled connection. */
-const TRY_XACT_LOCK_SQL = "SELECT pg_try_advisory_xact_lock($1::int4, $2::int4) AS acquired";
+const TRY_XACT_LOCK_SQL = `SELECT pg_catalog.pg_try_advisory_xact_lock($1::pg_catalog.int4, $2::pg_catalog.int4) AS acquired`;
 /** The holders of the two-key advisory lock in the current database. */
-const HOLDERS_SQL = `SELECT l.pid FROM pg_locks l
-WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 2
-  AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
-  AND l.classid = ($1::int4)::oid AND l.objid = ($2::int4)::oid`;
+const HOLDERS_SQL = `/* FROM pg_locks */
+SELECT l.pid FROM pg_catalog.pg_locks l
+WHERE l.locktype OPERATOR(pg_catalog.=) 'advisory' AND l.granted AND l.objsubid OPERATOR(pg_catalog.=) 2
+  AND l.database OPERATOR(pg_catalog.=) (SELECT oid FROM pg_catalog.pg_database WHERE datname OPERATOR(pg_catalog.=) pg_catalog.current_database())
+  AND l.classid OPERATOR(pg_catalog.=) ($1::pg_catalog.int4)::pg_catalog.oid
+  AND l.objid OPERATOR(pg_catalog.=) ($2::pg_catalog.int4)::pg_catalog.oid`;
 
 /** The parts of a connection's identity the proof compares. */
 export interface Identity {
@@ -191,7 +197,9 @@ export function boundSql(ms: number): string {
 	const bound = Math.max(1, Math.ceil(ms));
 	const idle = bound + ROLLBACK_GRACE_MS * 2;
 	// Distinct column names: an ORM that returns rows as objects (Prisma) keeps each.
-	return `SELECT set_config('statement_timeout', '${bound}', true) AS statement_timeout, set_config('lock_timeout', '${bound}', true) AS lock_timeout, set_config('idle_in_transaction_session_timeout', '${idle}', true) AS idle_timeout`;
+	return `SELECT pg_catalog.set_config('statement_timeout', '${bound}', true) AS statement_timeout,
+  pg_catalog.set_config('lock_timeout', '${bound}', true) AS lock_timeout,
+  pg_catalog.set_config('idle_in_transaction_session_timeout', '${idle}', true) AS idle_timeout`;
 }
 
 /** What the startup checks run with: the pool transaction and the guarded ORM handle. */
@@ -228,9 +236,9 @@ interface Session {
  * Settles at most `2 * ROLLBACK_GRACE_MS` after the deadline. Needs two connections at once: one
  * from `pool`, one through the ORM handle.
  */
-async function withinBudget(
+export async function withinBudget(
 	pool: ProofPool,
-	internals: OrmBindingInternals,
+	internals: Pick<OrmBindingInternals, "labels" | "probe">,
 	body: (session: Session) => Promise<void>,
 ): Promise<void> {
 	const labels = internals.labels;
@@ -393,7 +401,7 @@ async function withinBudget(
  * A lock is visible to another session only inside the same database of the same server, so a
  * coincidental holder of a key elsewhere cannot satisfy step 3.
  */
-async function sameDatabase(session: Session, labels: OrmLabels): Promise<void> {
+export async function sameDatabase(session: Session, labels: OrmLabels): Promise<void> {
 	const { onPool, ormQuery } = session;
 	const mismatch = (message: string) => databaseMismatch(message, labels);
 	// Without the privilege the read fails, which would abort the transaction: a savepoint keeps it.
@@ -573,20 +581,23 @@ function expectations(tables: ResolvedBetterAuthTables): readonly Expected[] {
 	];
 }
 
-const RELATION_SQL = `SELECT c.oid::text AS oid, c.relkind::text AS kind, n.oid::text AS namespace,
+const RELATION_SQL = `SELECT c.oid::pg_catalog.text AS oid, c.relkind::pg_catalog.text AS kind, n.oid::pg_catalog.text AS namespace,
   c.relrowsecurity AS rls, c.relforcerowsecurity AS force_rls,
-  has_schema_privilege(n.oid, 'USAGE') AS usage, has_any_column_privilege(c.oid, 'UPDATE') AS row_lock,
-  (has_table_privilege(c.oid, 'UPDATE') OR has_table_privilege(c.oid, 'DELETE') OR has_table_privilege(c.oid, 'TRUNCATE')) AS table_lock
-FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = to_regclass($1::text)`;
-const COLUMNS_SQL = `SELECT a.attname::text AS name, a.attnum::int AS num, t.typname::text AS type,
-  t.typtype::text AS kind, has_column_privilege(a.attrelid, a.attnum, 'SELECT') AS readable
-FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid
-WHERE a.attrelid = $1::oid AND a.attnum > 0 AND NOT a.attisdropped`;
+  pg_catalog.has_schema_privilege(n.oid, 'USAGE') AS usage, pg_catalog.has_any_column_privilege(c.oid, 'UPDATE') AS row_lock,
+  (pg_catalog.has_table_privilege(c.oid, 'UPDATE')
+   OR pg_catalog.has_table_privilege(c.oid, 'DELETE')
+   OR pg_catalog.has_table_privilege(c.oid, 'TRUNCATE')) AS table_lock
+FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1::pg_catalog.text)`;
+const COLUMNS_SQL = `SELECT a.attname::pg_catalog.text AS name, a.attnum::pg_catalog.int4 AS num, t.typname::pg_catalog.text AS type,
+  t.typtype::pg_catalog.text AS kind, pg_catalog.has_column_privilege(a.attrelid, a.attnum, 'SELECT') AS readable
+FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) a.atttypid
+WHERE a.attrelid OPERATOR(pg_catalog.=) $1::pg_catalog.oid AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped`;
 /** A valid, non-partial unique index on exactly that column (primary keys and unique constraints have one). */
-const KEY_SQL = `SELECT 1 AS present FROM pg_index
-WHERE indrelid = $1::oid AND indisunique AND indisvalid AND indpred IS NULL AND indexprs IS NULL
-  AND indnkeyatts = 1 AND indkey[0] = $2::int2`;
-const REGCLASS_SQL = "SELECT to_regclass($1::text)::oid::text AS oid";
+const KEY_SQL = `SELECT 1 AS present FROM pg_catalog.pg_index
+WHERE indrelid OPERATOR(pg_catalog.=) $1::pg_catalog.oid AND indisunique AND indisvalid AND indpred IS NULL AND indexprs IS NULL
+  AND indnkeyatts OPERATOR(pg_catalog.=) 1 AND indkey[0] OPERATOR(pg_catalog.=) $2::pg_catalog.int2`;
+export const REGCLASS_SQL = `SELECT pg_catalog.to_regclass($1::pg_catalog.text)::pg_catalog.oid::pg_catalog.text AS oid`;
 
 /**
  * Check, through the pool's own role and `search_path` (in the pool transaction), that Better Auth's
@@ -851,7 +862,7 @@ function joinsColumns(
  */
 export function assertNoRelationCollision(
 	created: readonly CreatedRelation[],
-	internals: OrmBindingInternals,
+	internals: Pick<OrmBindingInternals, "labels" | "relations">,
 ): void {
 	const labels = internals.labels;
 	// PostgreSQL stores each name clipped to 63 bytes (whole characters), so names are compared as
