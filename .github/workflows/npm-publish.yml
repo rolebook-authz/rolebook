@@ -131,3 +131,26 @@ jobs:
           else
             node .github/scripts/npm-publish-cli.ts --release-dir release-prep --expected-sha "$EXPECTED_SHA" --publish
           fi
+      - name: Request a Context7 documentation refresh
+        if: ${{ success() && !inputs.dry_run }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          CONTEXT7_API_KEY: ${{ secrets.CONTEXT7_API_KEY }}
+        run: |
+          node --input-type=module <<'JS'
+          const key = process.env.CONTEXT7_API_KEY;
+          if (!key) {
+            console.log("::notice::Context7 refresh skipped. Set CONTEXT7_API_KEY in Release to enable it.");
+            process.exit(0);
+          }
+          const response = await fetch("https://context7.com/api/v1/refresh", {
+            method: "POST",
+            headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
+            body: JSON.stringify({ libraryName: "/rolebook-authz/rolebook" }),
+            redirect: "error",
+            signal: AbortSignal.timeout(15000),
+          });
+          if (!response.ok) throw new Error("Context7 refresh returned HTTP " + response.status);
+          console.log("Context7 accepted the refresh request for /rolebook-authz/rolebook.");
+          JS

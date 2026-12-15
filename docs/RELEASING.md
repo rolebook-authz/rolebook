@@ -172,6 +172,17 @@ GitHub-hosted `ubuntu-24.04` runners (never self-hosted runners), prepares tarba
 required reviewer approval, `id-token: write`, and no npm auth tokens). A hand publication from a
 maintainer machine cannot satisfy `publishConfig.provenance: true`.
 
+After a successful npm publication, the workflow requests an asynchronous
+[Context7 refresh](https://context7.com/docs/api-reference/refresh/refresh-a-library)
+for [Rolebook](https://context7.com/rolebook-authz/rolebook). Register the public repository first
+and set the optional `CONTEXT7_API_KEY` secret in the `Release` environment. Use a dedicated key
+with permission to refresh this library. Dry runs skip this step. A missing key or failed refresh
+does not invalidate a release. Retry indexing from Context7 without republishing packages.
+
+The root `context7.json` selects the guides, architecture and security model, skill sources and
+sharing example. Check the indexed results for a scoped permission check and a sharing example
+after processing finishes. Context7 indexes the default branch, which can advance past the release.
+
 The [coordinated command](#coordinate-a-release) uses a local dry run before dispatching
 the protected workflow once. For a manual release without the coordinator, use the following
 procedure. Never mix manual dispatches with an active coordinated release.
