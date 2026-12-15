@@ -8,6 +8,7 @@ import {
 	type SharingAuditEvent,
 	validAuditEventId,
 } from "@rolebook/sharing";
+import type { MutationTransactionHooks } from "@rolebook/sharing/internal/transaction-runtime";
 import {
 	type HierarchyAdmissionRow,
 	HierarchyUnavailableError,
@@ -15,6 +16,7 @@ import {
 	isHierarchyUnavailableError,
 } from "@rolebook/sharing/internal/transaction-runtime";
 import type { CreatePostgresSharingAdapterOptions } from "./adapter.js";
+import { postgresGroupGraphPresent } from "./group-graph-sql.js";
 import {
 	postgresHierarchySession,
 	assertPostgresFlatRead,
@@ -27,6 +29,14 @@ import {
 	hierarchyControlTables,
 } from "./hierarchy-store.js";
 import { assertFlatRouteServed, storageInheriting } from "./inherited-flat-refusal.js";
+import {
+	boundAdapter,
+	checkedOwnerIncarnation,
+	refuseUnsupportedBoundRoute,
+	requireBoundInvocation,
+	withBoundSerializableRetry,
+	withBoundHookedSerializableRetry,
+} from "./membership-bridge.js";
 import {
 	asString,
 	first,
@@ -48,6 +58,7 @@ import {
 import {
 	isSerializableTransactionRegistered,
 	markSerializableTransactionRollbackOnly,
+	safeInstanceOf,
 	type SerializablePostgresTransaction,
 	withSerializableRetry,
 } from "./sql.js";
@@ -296,6 +307,15 @@ async function boundProfile(
  * `profile_mismatch` refusal (cause `tenant_key_noncanonical`), decided here — before R/G/T/E/I and
  * never by passing an alias into raw-keyed core state. Flat tenants keep their raw bytes.
  */
+/** A hierarchy refusal's reason; a value that cannot be inspected is no refusal. */
+function hierarchyReason(error: unknown): string | undefined {
+	try {
+		return isHierarchyUnavailableError(error) ? error.reason : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 function enrolledAliasRefusal(
 	context: PostgresAdapterContext,
 	tenantId: string,
@@ -304,10 +324,10 @@ function enrolledAliasRefusal(
 	if (canonicalPostgresId(tenantId, context.tenantSqlType) === tenantId) return error;
 	// Only the B/A outcomes that mean "enrollment started" (A present or a sticky mark); profile,
 	// header and storage refusals keep their own reason.
+	const reason = hierarchyReason(error);
 	const enrolled =
-		error instanceof InheritedScopeUnsupportedError ||
-		(isHierarchyUnavailableError(error) &&
-			["enrolled", "building", "quarantined", "corrupt"].includes(error.reason));
+		safeInstanceOf(error, InheritedScopeUnsupportedError) ||
+		(reason !== undefined && ["enrolled", "building", "quarantined", "corrupt"].includes(reason));
 	return enrolled ? noncanonicalTenantKey() : error;
 }
 
@@ -325,13 +345,56 @@ export async function flatReadProbe(
 			canonicalPostgresId(tenantId, context.tenantSqlType),
 		);
 	} catch (error) {
+		const enrolled = hierarchyReason(error) === "enrolled";
+		if (enrolled) refuseUnsupportedBoundRoute(context);
 		// Enrolled (or sticky) canonical tenant + alias spelling: refused, never an inherited read.
-		throw isHierarchyUnavailableError(error) && error.reason === "enrolled"
-			? enrolledAliasRefusal(context, tenantId, error)
-			: error;
+		throw enrolled ? enrolledAliasRefusal(context, tenantId, error) : error;
 	}
 	// Proved flat: an inheriting recursive-reaching type is never served flat (by type, no lookup).
 	assertFlatRouteServed(context.options);
+}
+
+export async function assertBoundGraphAbsent(
+	context: PostgresAdapterContext,
+	tx: ParameterizedSqlExecutor,
+	tenantId: string,
+): Promise<void> {
+	if (
+		boundAdapter(context) &&
+		context.writerBarrier &&
+		(await postgresGroupGraphPresent(tx, context.writerBarrier, tenantId))
+	)
+		refuseUnsupportedBoundRoute(context);
+}
+
+// Sharing calls the hierarchy sentinels even for static flat tenants. Prove the route without
+// entering an enrolled handler or resolving identity. A writer probe leaves no barrier behind.
+export async function boundFlatRoute(
+	context: PostgresAdapterContext,
+	tenantId: string,
+	writer: boolean,
+	hooks?: MutationTransactionHooks,
+): Promise<{ readonly kind: "flat" }> {
+	requireBoundInvocation(context);
+	if (!validPostgresId(tenantId, context.tenantSqlType)) refuseUnsupportedBoundRoute(context);
+	const flat = { kind: "flat" } as const;
+	const probe = async (tx: SerializablePostgresTransaction) => {
+		if (writer) {
+			if ((await classifyWriterTenant(context, tx, tenantId)).kind !== "flat")
+				refuseUnsupportedBoundRoute(context);
+		} else await flatReadProbe(context, tx, tenantId);
+		await assertBoundGraphAbsent(context, tx, tenantId);
+		if (writer) throw flat;
+		return flat;
+	};
+	try {
+		return await (hooks
+			? withBoundHookedSerializableRetry(context, hooks, probe, context.options.serializableRetry)
+			: withBoundSerializableRetry(context, probe));
+	} catch (error) {
+		if (error === flat) return flat;
+		throw error;
+	}
 }
 
 /**
@@ -362,6 +425,7 @@ export async function flatWriterBarrier(
 			context.tenantSqlType,
 		);
 	} catch (error) {
+		if (hierarchyReason(error) === "enrolled") refuseUnsupportedBoundRoute(context);
 		// An enrolled tenant named by an alias spelling: the closed noncanonical refusal.
 		const alias = tenantIds.find(
 			(tenantId) => canonicalPostgresId(tenantId, context.tenantSqlType) !== tenantId,
@@ -565,20 +629,40 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, ${incarnationSql
 	);
 }
 
+export function ownerRows(
+	context: PostgresAdapterContext,
+	executor: ParameterizedSqlExecutor,
+	tenantId: string,
+	resourceId: string,
+): Promise<SqlResult<SqlRow>> {
+	return executor.query<SqlRow>(
+		`SELECT incarnation_id FROM ${context.ownerTable} WHERE tenant_id = $1 AND resource_id = $2`,
+		values(tenantId, resourceId),
+	);
+}
+
 /** The incarnation identifier of the key's owner row, or `null` when the key has none. */
 export async function ownerIncarnation(
 	context: PostgresAdapterContext,
 	executor: ParameterizedSqlExecutor,
 	tenantId: string,
 	resourceId: string,
+	backfill = false,
 ): Promise<string | null> {
-	const row = first(
-		await executor.query<SqlRow>(
-			`SELECT incarnation_id FROM ${context.ownerTable} WHERE tenant_id = $1 AND resource_id = $2`,
-			values(tenantId, resourceId),
+	const row = first(await ownerRows(context, executor, tenantId, resourceId));
+	const incarnation = asString(row?.incarnation_id);
+	// A legacy, nullable owner column may survive until the migration completes.
+	// Only unbound writers may repair it. Read-only callers never allocate an ID.
+	if (!backfill || !row || incarnation) return incarnation ?? null;
+	const repaired = single(
+		await executor.query(
+			`UPDATE ${context.ownerTable} SET incarnation_id = gen_random_uuid()::text
+WHERE tenant_id = $1 AND resource_id = $2 AND (incarnation_id IS NULL OR incarnation_id = '')
+RETURNING incarnation_id`,
+			[tenantId, resourceId],
 		),
 	);
-	return asString(row?.incarnation_id) ?? null;
+	return asString(repaired?.incarnation_id) ?? null;
 }
 
 /**
@@ -642,6 +726,7 @@ export async function lockOwner(
 ): Promise<ResourceRef | undefined> {
 	// Exactly one owner row, like readAccess: two rows mean corrupted state, never a transferable owner.
 	const row = single(await lockOwnerRows(context, executor, tenantId, resourceId));
+	if (row && boundAdapter(context)) checkedOwnerIncarnation(executor, row);
 	return row ? refFrom(row, "subject_type", "subject_id") : undefined;
 }
 
@@ -835,7 +920,7 @@ ON CONFLICT (tenant_id, resource_id) DO UPDATE SET sharing_revision = GREATEST(r
 }
 
 /** The largest value a PostgreSQL `bigint` holds; a floor there leaves no revision to start at. */
-const MAX_POSTGRES_BIGINT = "9223372036854775807";
+export const MAX_POSTGRES_BIGINT = "9223372036854775807";
 
 /**
  * On initialization, lift a re-created resource's revision past every revision an earlier
@@ -898,6 +983,21 @@ export async function revisionFloorExists(
 			),
 		) !== undefined
 	);
+}
+
+export async function revisionFloorExceeds(
+	context: PostgresAdapterContext,
+	executor: ParameterizedSqlExecutor,
+	tenantId: string,
+	resourceId: string,
+	expected: string,
+): Promise<boolean> {
+	const result = await executor.query(
+		`SELECT 1 FROM ${context.revisionFloorTable}
+WHERE tenant_id = $1 AND resource_id = $2 AND sharing_revision > $3::bigint`,
+		values(tenantId, resourceId, expected),
+	);
+	return result.rowCount !== 0;
 }
 
 /**

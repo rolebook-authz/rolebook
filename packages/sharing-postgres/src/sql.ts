@@ -1,13 +1,25 @@
-/**
- * The deliberately small SQL boundary used by this package.  Drivers/ORMs adapt
- * their query API here; the sharing package never imports a PostgreSQL driver.
- */
+import { types } from "node:util";
 import { ConsistencyUnavailableError } from "@rolebook/sharing";
 import {
 	type MutationDeadline,
 	remainingMutationBudget,
 	waitWithinMutationBudget,
 } from "@rolebook/sharing/internal/transaction-runtime";
+import * as runtime from "@rolebook/sharing/internal/transaction-runtime";
+/**
+ * The deliberately small SQL boundary used by this package.  Drivers/ORMs adapt
+ * their query API here; the sharing package never imports a PostgreSQL driver.
+ */
+import { StoppedMutationError } from "./errors.js";
+import {
+	attestedPgBoundTransaction,
+	openPgBoundTransaction,
+	poisonPgBoundTransaction,
+} from "./pg-executor.js";
+
+const BridgeError = Reflect.get(runtime, "MembershipBridgeError") as
+	| typeof runtime.MembershipBridgeError
+	| undefined;
 
 /** A parameter may also be a text array for bounded PostgreSQL `ANY` lookups. */
 export type SqlValue = string | number | boolean | Date | null | readonly string[];
@@ -44,6 +56,38 @@ declare const serializableTransaction: unique symbol;
 export type SerializablePostgresTransaction = ParameterizedSqlExecutor & {
 	readonly [serializableTransaction]: true;
 };
+
+/**
+ * `instanceof` without letting the inspected value replace itself: a Proxy, or an object whose
+ * prototype chain reaches one, may throw from `getPrototypeOf`. Such a value is no instance.
+ */
+export function safeInstanceOf<T>(
+	value: unknown,
+	constructor: abstract new (...args: never[]) => T,
+): value is T {
+	try {
+		return value instanceof constructor;
+	} catch {
+		return false;
+	}
+}
+
+const rollbackOutcomes = new WeakSet<object>();
+
+// Recovered only by the caller that requested this particular rollback.
+export class RollbackOutcome<T> {
+	constructor(readonly value: T) {
+		rollbackOutcomes.add(this);
+	}
+}
+
+/** Recognised by identity, so inspecting a caller's thrown value never runs its traps. */
+export function isRollbackOutcome(error: unknown): boolean {
+	if (!error || typeof error !== "object") return false;
+	if (rollbackOutcomes.has(error)) return true;
+	if (types.isProxy(error)) return false;
+	return safeInstanceOf(error, StoppedMutationError);
+}
 
 interface TransactionState {
 	rollbackOnly?: { readonly error: unknown };
@@ -136,13 +180,19 @@ const MAX_CAUSE_DEPTH = 8;
 export function isRetryableSerializationError(error: unknown): boolean {
 	const seen = new Set<object>();
 	let current: unknown = error;
-	for (let depth = 0; depth <= MAX_CAUSE_DEPTH; depth += 1) {
-		if (!current || typeof current !== "object" || seen.has(current)) return false;
-		seen.add(current);
-		const { code, cause } = current as { readonly code?: unknown; readonly cause?: unknown };
-		if (code === "COMMIT_OUTCOME_UNKNOWN") return false;
-		if (code === "40001" || code === "40P01") return true;
-		current = cause;
+	// A throwing prototype, `code` or `cause` is not retryable; the caller keeps its own value.
+	try {
+		for (let depth = 0; depth <= MAX_CAUSE_DEPTH; depth += 1) {
+			if (!current || typeof current !== "object" || seen.has(current)) return false;
+			if (BridgeError && current instanceof BridgeError) return false;
+			seen.add(current);
+			const { code, cause } = current as { readonly code?: unknown; readonly cause?: unknown };
+			if (code === "COMMIT_OUTCOME_UNKNOWN") return false;
+			if (code === "40001" || code === "40P01") return true;
+			current = cause;
+		}
+	} catch {
+		return false;
 	}
 	return false;
 }
@@ -207,12 +257,34 @@ export async function withSerializableRetry<T>(
 	return serializableRetry(executor, (transaction) => operation(transaction), options);
 }
 
+const scopedOwners = new WeakMap<object, SerializablePostgresTransaction>();
+
+export function attestedScopedPgTransaction(
+	executor: ParameterizedSqlExecutor,
+	scoped: object,
+): boolean {
+	const raw = scopedOwners.get(scoped);
+	return raw !== undefined && attestedPgBoundTransaction(executor, raw);
+}
+
+export function poisonScopedPgTransaction(scoped: ParameterizedSqlExecutor, error: unknown): void {
+	const state = transactionStates.get(scoped);
+	if (state) state.rollbackOnly ??= { error };
+	const raw = scopedOwners.get(scoped);
+	if (raw) poisonPgBoundTransaction(raw, error);
+}
+
 /** How a bounded retry opens each attempt; `bounded` reports a native transaction timeout. */
 export interface BoundedRetry {
-	readonly deadline: MutationDeadline;
+	readonly deadline?: MutationDeadline;
+	/** A caller-supplied lifecycle callback cannot re-open a pinned invocation on retry. */
+	readonly lifecycle?: { pinned: boolean };
+	/** Optional peer seam. Keep new Sharing types out of the public declaration graph. */
+	readonly bridge?: { poisoned(tx: object): { readonly error: unknown } | undefined };
 	readonly open: <T>(
 		executor: ParameterizedSqlExecutor,
 		operation: (transaction: SerializablePostgresTransaction, bounded: boolean) => Promise<T>,
+		deadline?: MutationDeadline,
 	) => Promise<T>;
 }
 
@@ -241,35 +313,69 @@ export async function serializableRetry<T>(
 	for (let attempt = 0; attempt < attempts; attempt += 1) {
 		remainingMutationBudget(bounded?.deadline);
 		try {
-			return await open(executor, async (transaction, boundedAttempt = false) => {
-				const state: TransactionState = {};
-				// Drivers may reuse one executor object for concurrent transactions. Give
-				// each attempt its own forwarding identity so rollback-only state cannot
-				// leak between them.
-				const assertOpen = () => {
-					if (!transactionStates.has(scoped)) throw new Error("Transaction is closed");
-				};
-				const scoped: ParameterizedSqlExecutor = Object.freeze<ParameterizedSqlExecutor>({
-					async query<TRow extends SqlRow>(sql: string, values?: readonly SqlValue[]) {
-						assertOpen();
-						return transaction.query<TRow>(sql, values);
-					},
-					async transaction(options, run) {
-						assertOpen();
-						return transaction.transaction(options, run);
-					},
-				}) as ParameterizedSqlExecutor;
-				transactionStates.set(scoped, state);
-				try {
-					const result = await operation(asSerializablePostgresTransaction(scoped), boundedAttempt);
-					if (state.rollbackOnly !== undefined) throw state.rollbackOnly.error;
-					return result;
-				} finally {
-					transactionStates.delete(scoped);
-				}
-			});
+			return await open(
+				executor,
+				async (transaction, boundedAttempt = false) => {
+					const state: TransactionState = {};
+					// Drivers may reuse one executor object for concurrent transactions. Give
+					// each attempt its own forwarding identity so rollback-only state cannot
+					// leak between them.
+					const assertOpen = () => {
+						if (!transactionStates.has(scoped)) throw new Error("Transaction is closed");
+						if (scopedOwners.has(scoped)) {
+							const poisoned = bounded?.bridge?.poisoned(scoped);
+							if (poisoned) poisonScopedPgTransaction(scoped, poisoned.error);
+							if (state.rollbackOnly) throw state.rollbackOnly.error;
+						}
+					};
+					const scoped: ParameterizedSqlExecutor = Object.freeze<ParameterizedSqlExecutor>({
+						async query<TRow extends SqlRow>(sql: string, values?: readonly SqlValue[]) {
+							assertOpen();
+							return transaction.query<TRow>(sql, values);
+						},
+						async transaction(options, run) {
+							assertOpen();
+							return transaction.transaction(options, run);
+						},
+					}) as ParameterizedSqlExecutor;
+					transactionStates.set(scoped, state);
+					try {
+						if (
+							open === openPgBoundTransaction &&
+							attestedPgBoundTransaction(executor, transaction)
+						)
+							scopedOwners.set(scoped, transaction);
+						const assertComplete = () => {
+							assertOpen();
+							if (scopedOwners.has(scoped)) attestedPgBoundTransaction(executor, transaction);
+							if (state.rollbackOnly !== undefined) throw state.rollbackOnly.error;
+						};
+						try {
+							const result = await operation(
+								asSerializablePostgresTransaction(scoped),
+								boundedAttempt,
+							);
+							assertComplete();
+							return result;
+						} catch (error) {
+							if (isRollbackOutcome(error)) assertComplete();
+							throw error;
+						}
+					} finally {
+						scopedOwners.delete(scoped);
+						transactionStates.delete(scoped);
+					}
+				},
+				bounded?.deadline,
+			);
 		} catch (error) {
-			if (!isRetryableSerializationError(error) || attempt === attempts - 1) throw error;
+			if (
+				isRollbackOutcome(error) ||
+				bounded?.lifecycle?.pinned ||
+				!isRetryableSerializationError(error) ||
+				attempt === attempts - 1
+			)
+				throw error;
 			const delay = backoffMs(attempt + 1);
 			if (!Number.isFinite(delay) || delay < 0 || delay > MAX_RETRY_BACKOFF_MS) {
 				throw new RangeError(
@@ -277,7 +383,7 @@ export async function serializableRetry<T>(
 					{ cause: error },
 				);
 			}
-			if (bounded) await waitWithinMutationBudget(bounded.deadline, delay, wait);
+			if (bounded?.deadline) await waitWithinMutationBudget(bounded.deadline, delay, wait);
 			else if (delay > 0) await wait(delay);
 		}
 	}

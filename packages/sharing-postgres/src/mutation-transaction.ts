@@ -13,6 +13,7 @@ import {
 	type MutationTransactionHooks,
 	registerMutationTransactionAdapter,
 } from "@rolebook/sharing/internal/transaction-runtime";
+import { boundAdapter, withBoundHookedSerializableRetry } from "./membership-bridge.js";
 import {
 	isCheckedPgExecutor,
 	openPgBoundedMutationTransaction,
@@ -84,22 +85,19 @@ export function withHookedSerializableRetry<T>(
 	) => Promise<T>,
 	options: SerializableRetryOptions | undefined,
 ): Promise<T> {
-	return serializableRetry(
-		context.sql,
-		(transaction, bounded) =>
-			operation(transaction, {
-				hooks,
-				tx: postgresMutationSql(context, transaction, bounded),
-			}),
-		options,
-		{
-			deadline: hooks.deadline,
-			open: (executor, run) =>
-				openPgBoundedMutationTransaction(executor, hooks.deadline, (transaction, info) =>
-					run(transaction, info.bounded),
-				) ?? openSerializableTransaction(executor, (transaction) => run(transaction, false)),
-		},
-	);
+	const run = (transaction: SerializablePostgresTransaction, bounded: boolean) =>
+		operation(transaction, {
+			hooks,
+			tx: postgresMutationSql(context, transaction, bounded),
+		});
+	if (boundAdapter(context)) return withBoundHookedSerializableRetry(context, hooks, run, options);
+	return serializableRetry(context.sql, run, options, {
+		deadline: hooks.deadline,
+		open: (executor, run) =>
+			openPgBoundedMutationTransaction(executor, hooks.deadline, (transaction, info) =>
+				run(transaction, info.bounded),
+			) ?? openSerializableTransaction(executor, (transaction) => run(transaction, false)),
+	});
 }
 
 /** Proof of absence on a verified PostgreSQL 17 or 18 primary, or `undefined`. */
