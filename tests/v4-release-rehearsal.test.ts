@@ -357,6 +357,8 @@ class Rehearsal {
 				else mkdirSync(target);
 			}
 			if (verb === "checkout") this.heads.set(`commit:${repo}`, args.at(-1) ?? sha);
+			if (verb === "merge-base" && third === "f".repeat(40) && this.fault === "ancestor")
+				throw new Error("Not an ancestor");
 			if (verb === "remote") return this.fault === "remote" ? "unknown" : remote(repo);
 			if (verb === "rev-parse") {
 				if (next === "HEAD") return this.heads.get(`commit:${repo}`) ?? this.heads.get(repo) ?? sha;
@@ -736,4 +738,78 @@ test("routes only the root homepage to homepage mode and keeps other content in 
 		'<link href="https://rolebook.dev/how-it-works"><h1>Guide</h1>',
 	);
 	expect(liveSurface?.input).not.toContain('<link href="https://rolebook.dev/"><h1>Guide</h1>');
+});
+
+test("resume reuses a merged skills PR when main advances and rejects non-ancestor or tampered skill sources", async () => {
+	const followup = "d".repeat(40);
+	const mergedSkills = "e".repeat(40);
+	const branch = `release/v${version}`;
+	put(host.state, "candidate.json", {
+		sha,
+		kind: "publish",
+		site: sha,
+		bundle: sha,
+		digest: digest(plan),
+		run: "10",
+	});
+	host.pulls.set(core, {
+		url: `https://github.com/${core}/pull/1`,
+		headRefOid: tip,
+		baseRefOid: sha,
+		headRefName: `release/npm-${sha}`,
+		baseRefName: "main",
+		headRepositoryOwner: { login: "rolebook-authz" },
+		state: "MERGED",
+		mergeCommit: { oid: merged },
+		isDraft: false,
+		mergeStateStatus: "CLEAN",
+		reviewDecision: "",
+		title: `Record npm release ${sha.slice(0, 12)}`,
+		body: `Record the [verified packages](https://github.com/${core}/actions/runs/10) and update the [installation table](docs/site/installation.mdx).`,
+	});
+	const skillsPull = {
+		url: `https://github.com/${skills}/pull/4`,
+		headRefOid: tip,
+		baseRefOid: sha,
+		headRefName: branch,
+		baseRefName: "main",
+		headRepositoryOwner: { login: "rolebook-authz" },
+		state: "MERGED",
+		mergeCommit: { oid: mergedSkills },
+		isDraft: false,
+		mergeStateStatus: "CLEAN",
+		reviewDecision: "",
+		title: `Release Rolebook skills v${version}`,
+		body: `Verified the [agent skills](https://rolebook.dev/docs/agents/skills) against the published npm packages. Source ${merged}.`,
+	};
+	host.pulls.set(skills, { ...skillsPull });
+	host.tags.set(`refs/tags/npm-2026-01-10-${sha.slice(0, 12)}`, sha);
+	host.tags.set(`refs/tags/v${version}`, mergedSkills);
+	host.heads.set(core, followup);
+	host.heads.set(skills, mergedSkills);
+
+	host.pulls.set(skills, {
+		...skillsPull,
+		body: `Verified the [agent skills](https://rolebook.dev/docs/agents/skills) against the published npm packages. Source ${"f".repeat(40)}.`,
+	});
+	host.fault = "ancestor";
+	host.checks = 1;
+	await expect(main(["resume", sha])).rejects.toThrow(/Promotion PR changed/);
+
+	host.pulls.set(skills, { ...skillsPull, body: "Unexpected skills PR body" });
+	host.fault = "";
+	host.checks = 1;
+	await expect(main(["resume", sha])).rejects.toThrow(/Promotion PR changed/);
+
+	host.pulls.set(skills, { ...skillsPull });
+	host.checks = 1;
+	host.calls.length = 0;
+	await main(["resume", sha]);
+	expect(read<{ record: string; bundle: string }>(baseline())).toMatchObject({
+		record: followup,
+		bundle: mergedSkills,
+	});
+	expect(host.calls).not.toContain(
+		`gh pr create -R ${skills} --head ${branch} --base main --title Release Rolebook skills v${version} --body ${skillsPull.body}`,
+	);
 });
