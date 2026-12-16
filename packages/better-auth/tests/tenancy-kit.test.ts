@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, mock, test } from "bun:test";
 /**
  * The Phase 1C pure leaves: the browser-safe wire contract (`src/tenancy-wire.ts`), its frozen
  * fixtures (`tests/tenancy-wire-cases.ts`) and the private tenancy input capture
@@ -7,7 +7,7 @@ import { describe, expect, test } from "bun:test";
  * the kit builder will call it.
  */
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { definePolicy } from "@rolebook/core";
@@ -3123,5 +3123,519 @@ describe("tenancy-options: types", () => {
 			_postgres,
 			_sqlite,
 		]).toHaveLength(13);
+	});
+});
+
+// ---------------------------------------------------------------------------------------------
+// Freeze B: kit construction and the public-entry guards.
+// ---------------------------------------------------------------------------------------------
+
+describe("bound kits: public entries and registries", () => {
+	const boundShapes = () => [
+		sqOptions("single"),
+		sqOptions("membership-table"),
+		pgOptions("single"),
+	];
+
+	test("bound options through every public factory are refused before any other check", async () => {
+		const { createBetterAuthSharing } = await import("../src/index.js");
+		const { createSqliteBetterAuthSharing } = await import("../src/sqlite.js");
+		const { createPostgresBetterAuthSharing } = await import("../src/postgres.js");
+		for (const options of boundShapes())
+			for (const factory of [
+				createBetterAuthSharing,
+				createSqliteBetterAuthSharing,
+				createPostgresBetterAuthSharing,
+			] as ((options: never) => Promise<unknown>)[]) {
+				const before = callbackCalls;
+				const error = await factory(options as never).then(
+					() => undefined,
+					(caught: unknown) => caught,
+				);
+				expect(error).toBeInstanceOf(RolebookConfigurationError);
+				expect((error as RolebookConfigurationError).code).toBe("INVALID_OPTIONS");
+				expect(callbackCalls).toBe(before);
+			}
+	});
+
+	test("an orphaned bound-only field on the organization arm is refused by the ORM entries", async () => {
+		const { createDrizzleBetterAuthSharing } = await import("../src/drizzle.js");
+		for (const extra of [
+			{ deploymentId: "d" },
+			{ ledger: {} },
+			{ catalog: {} },
+			{ tenancy: { mode: "single" } },
+		]) {
+			const error = await createDrizzleBetterAuthSharing({
+				...organizationOptions(),
+				...extra,
+			} as never).then(
+				() => undefined,
+				(caught: unknown) => caught,
+			);
+			expect((error as RolebookConfigurationError).code).toBe("INVALID_OPTIONS");
+		}
+	});
+
+	test("a bound or revoked top-level Proxy is refused by the ORM entries before storage is read", async () => {
+		const { createDrizzleBetterAuthSharing } = await import("../src/drizzle.js");
+		const { createPrismaBetterAuthSharing } = await import("../src/prisma.js");
+		const outcome = (pending: Promise<unknown>) =>
+			pending.then(
+				() => undefined,
+				(caught: unknown) => caught as RolebookConfigurationError,
+			);
+		for (const factory of [createDrizzleBetterAuthSharing, createPrismaBetterAuthSharing] as ((
+			options: never,
+		) => Promise<unknown>)[]) {
+			let storageReads = 0;
+			const target = {
+				...organizationOptions(),
+				tenancy: { mode: "single", tenantId: "acme" },
+				storage: {},
+			};
+			const proxy = new Proxy(target, {
+				get(object, key, receiver) {
+					if (key === "storage") storageReads++;
+					return Reflect.get(object, key, receiver);
+				},
+			});
+			const bound = await outcome(factory(proxy as never));
+			expect(bound).toBeInstanceOf(RolebookConfigurationError);
+			expect(bound?.code).toBe("INVALID_OPTIONS");
+			expect(bound?.message).toContain("is not available through this entry point");
+			expect(storageReads).toBe(0);
+			// An accessor among the reserved keys is refused unread.
+			let tenancyReads = 0;
+			const accessor = new Proxy(
+				Object.defineProperty({ ...organizationOptions() }, "tenancy", {
+					enumerable: true,
+					get: () => {
+						tenancyReads++;
+						return { mode: "organization" };
+					},
+				}),
+				{},
+			);
+			const refusedAccessor = await outcome(factory(accessor as never));
+			expect(refusedAccessor?.code).toBe("INVALID_OPTIONS");
+			expect(refusedAccessor?.message).toContain("options.tenancy must be a data property");
+			expect(tenancyReads).toBe(0);
+			const revocable = Proxy.revocable({ ...organizationOptions() }, {});
+			revocable.revoke();
+			const revoked = await outcome(factory(revocable.proxy as never));
+			expect(revoked).toBeInstanceOf(RolebookConfigurationError);
+			expect(revoked?.code).toBe("INVALID_OPTIONS");
+			expect(revoked?.cause).toBeInstanceOf(TypeError);
+		}
+	});
+
+	test("a bound tenancy ORM binding is ADAPTER_UNSUPPORTED through the organization ORM entries", async () => {
+		const { DRIZZLE_LABELS } = await import("../src/orm-binding.js");
+		const { registerTenancyOrm } = await import("../src/tenancy-orm.js");
+		const { createDrizzleBetterAuthSharing } = await import("../src/drizzle.js");
+		const { Database } = await import("bun:sqlite");
+		const raw = new Database(":memory:");
+		try {
+			const field = (key: string, column: string, scalar: string) => ({ key, column, scalar });
+			const database = (() => {
+				throw new Error("never constructed");
+			}) as never;
+			const namespace = { schema: "main" } as const;
+			const authBinding = Object.freeze({ database });
+			registerTenancyOrm(authBinding, {
+				labels: { ...DRIZZLE_LABELS, kind: "drizzle" },
+				dialect: "sqlite",
+				raw,
+				database,
+				usePlural: false,
+				relations: [{ schema: "main", name: "documents" }],
+				models: {
+					mode: "single",
+					user: {
+						key: "user",
+						namespace,
+						table: "user",
+						fields: {
+							id: field("id", "id", "text"),
+							email: field("email", "email", "text"),
+							emailVerified: field("emailVerified", "emailVerified", "boolean"),
+							name: field("name", "name", "text"),
+						},
+					},
+				},
+				verifyModels: () => undefined,
+			} as never);
+			const options = {
+				...organizationOptions(),
+				teams: undefined,
+				mapWorkspaceAssignments: undefined,
+				storage: { pool: { connect() {} }, authBinding },
+			};
+			const error = await createDrizzleBetterAuthSharing(options as never).then(
+				() => undefined,
+				(caught: unknown) => caught,
+			);
+			expect((error as RolebookConfigurationError).code).toBe("ADAPTER_UNSUPPORTED");
+			expect((error as Error).message).toContain("bound tenancy bindings are not available");
+			const { createBetterAuthSharing } = await import("../src/index.js");
+			const kysely = await createBetterAuthSharing({
+				...organizationOptions(),
+				teams: undefined,
+				mapWorkspaceAssignments: undefined,
+				storage: { dialect: "postgres", pool, executor, authBinding },
+			} as never).then(
+				() => undefined,
+				(caught: unknown) => caught,
+			);
+			expect((kysely as RolebookConfigurationError).code).toBe("ADAPTER_UNSUPPORTED");
+		} finally {
+			raw.close();
+		}
+	});
+
+	test("kitMode and the registries refuse what they did not register", async () => {
+		const { kitMode, registerBoundKit, admit } = await import("../src/tenancy-kit.js");
+		for (const value of [undefined, null, {}, Object.freeze({})]) {
+			expect(() => kitMode(value)).toThrow(RolebookConfigurationError);
+			expect(
+				await admit(value as never, { actor: "u" }, { kind: "session" }).then(
+					() => "admitted",
+					(caught: { code?: string }) => caught.code,
+				),
+			).toBe("FOREIGN_KIT");
+		}
+		expect(() => registerBoundKit({}, {} as never)).toThrow(RolebookConfigurationError);
+		expect(() => registerBoundKit({}, Object.freeze({ mode: "single" }) as never)).toThrow(
+			RolebookConfigurationError,
+		);
+	});
+
+	test("an organization kit admits from the session's active organization, unchanged", async () => {
+		const { Database } = await import("bun:sqlite");
+		const { createSqliteBetterAuthSharing } = await import("../src/sqlite.js");
+		const tenancyKit = await import("../src/tenancy-kit.js");
+		const fixture = await import("./tenancy-fixture.js");
+		const dir = mkdtempSync(join(realpathSync(tmpdir()), "rb-org-kit-"));
+		const db = new Database(join(dir, "main.db"));
+		db.exec(
+			"PRAGMA busy_timeout=0; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; CREATE TABLE documents(tenant_id TEXT NOT NULL, id TEXT NOT NULL, version INTEGER NOT NULL, PRIMARY KEY(tenant_id, id))",
+		);
+		const kit = await createSqliteBetterAuthSharing({
+			storage: { dialect: "sqlite", database: db },
+			definition: {
+				policy: fixture.rawPolicy(),
+				resources: { document: fixture.resourceConfiguration() },
+			},
+			descriptors: { document: fixture.sqliteDescriptor() },
+			invitationTokens: fixture.invitationTokens,
+			listingCursorKey: generatedKey(4),
+		} as never);
+		try {
+			expect(tenancyKit.kitMode(kit)).toBe("organization");
+			expect(tenancyKit.tenancyOrmRunnerOf(kit)).toBeUndefined();
+			expect(tenancyKit.assertAuthModels(kit, resolveTables(undefined))).toBeUndefined();
+			const none = await tenancyKit.admit(kit, { actor: "u-1" }, { kind: "session" });
+			expect(none.status).toBe("no_active_organization");
+			const admission = await tenancyKit.admit(
+				kit,
+				{ actor: "u-1", activeOrganizationId: "org-1" },
+				{ kind: "session" },
+			);
+			if (admission.status !== "ready") throw new Error("not admitted");
+			expect([admission.actor, admission.tenant]).toEqual(["u-1", "org-1"]);
+			expect(await tenancyKit.runAdmitted(kit, admission.ticket, async () => "ran")).toBe("ran");
+			expect(tenancyKit.scopePolicy(kit, admission.ticket)).toBe(kit.policyLabel());
+			expect(typeof tenancyKit.tenantForAdmission(kit, admission.ticket).authorize).toBe(
+				"function",
+			);
+			await kit.close();
+			for (const run of [
+				() =>
+					tenancyKit.admit(
+						kit,
+						{ actor: "u-1", activeOrganizationId: "org-1" },
+						{ kind: "session" },
+					),
+				() => tenancyKit.runAdmitted(kit, admission.ticket, async () => "ran"),
+			])
+				expect(
+					await run().then(
+						() => "ran",
+						(caught: { code?: string }) => caught.code,
+					),
+				).toBe("KIT_CLOSED");
+		} finally {
+			await kit.close();
+			db.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("the bound builder refuses organization options", async () => {
+		const { buildTenancyKit } = await import("../src/tenancy-runtime.js");
+		const error = await buildTenancyKit(organizationOptions()).then(
+			() => undefined,
+			(caught: unknown) => caught,
+		);
+		expect((error as RolebookConfigurationError).code).toBe("INVALID_OPTIONS");
+	});
+
+	test("no built public declaration names the tenancy runtime or a membership module", () => {
+		const dist = join(import.meta.dir, "..", "dist");
+		const manifest = JSON.parse(readFileSync(join(import.meta.dir, "..", "package.json"), "utf8"));
+		const exported = JSON.stringify(manifest.exports);
+		expect(exported).not.toContain("tenancy");
+		expect(exported).not.toContain("membership");
+		const seen = new Set<string>();
+		const pending = [
+			"index.d.ts",
+			"postgres.d.ts",
+			"sqlite.d.ts",
+			"drizzle.d.ts",
+			"prisma.d.ts",
+			"core.d.ts",
+		];
+		while (pending.length > 0) {
+			const file = pending.pop() as string;
+			if (seen.has(file)) continue;
+			seen.add(file);
+			let text: string;
+			try {
+				text = readFileSync(join(dist, file), "utf8");
+			} catch {
+				continue;
+			}
+			for (const match of text.matchAll(/from\s+"(\.[^"]+)"/g))
+				pending.push(join(dirname(file), (match[1] as string).replace(/\.js$/, ".d.ts")));
+		}
+		const reached = [...seen];
+		expect(reached).toContain("index.d.ts");
+		expect(reached.filter((file) => /tenancy-runtime|membership-/.test(file))).toEqual([]);
+	});
+});
+
+describe("bound runtime: collaborator seams", () => {
+	const BRIDGE = "@rolebook/sharing/internal/transaction-runtime";
+	const ORM = "../src/tenancy-orm.js";
+	const outcome = (promise: Promise<unknown>) =>
+		promise.then(
+			() => undefined,
+			(caught: unknown) => caught as RolebookConfigurationError,
+		);
+
+	test("the membership bridge is checked by protocol, capabilities and members", async () => {
+		const { loadMembershipBridge } = await import("../src/tenancy-runtime.js");
+		const real = await loadMembershipBridge();
+		expect(real.membershipBridgeV1.protocol).toBe("rolebook/sharing/membership-bridge/1");
+		const missing = await outcome(loadMembershipBridge(() => Promise.reject(new Error("gone"))));
+		expect(missing?.code).toBe("INVALID_OPTIONS");
+		expect(missing?.message).toContain("has no membership bridge");
+		expect((missing as { cause?: Error } | undefined)?.cause?.message).toBe("gone");
+		const bridge = real.membershipBridgeV1;
+		for (const runtime of [
+			{},
+			{ ...real, MembershipBridgeError: undefined },
+			{
+				...real,
+				membershipBridgeV1: { ...bridge, protocol: "rolebook/sharing/membership-bridge/0" },
+			},
+			{ ...real, membershipBridgeV1: { ...bridge, capabilities: undefined } },
+			{ ...real, membershipBridgeV1: { ...bridge, capabilities: ["read"] } },
+			{ ...real, membershipBridgeV1: { ...bridge, pinnedGeneration: undefined } },
+		]) {
+			const error = await outcome(loadMembershipBridge(async () => runtime));
+			expect(error?.code).toBe("INVALID_OPTIONS");
+			expect(error?.message).toContain("membership bridge protocol 1");
+		}
+	});
+
+	test("D2: only the locked former owner's own transfer passes the kit's fence", async () => {
+		const { thirdPartyTransfer } = await import("../src/tenancy-runtime.js");
+		const party = (role: string, id: string) => ({ role, subject: { type: "user", id } });
+		const transfer = (former?: string) => ({
+			operation: "transferOwnership",
+			participants: [
+				party("actor", "a"),
+				...(former === undefined ? [] : [party("formerOwner", former)]),
+			],
+		});
+		expect(
+			thirdPartyTransfer(
+				{ operation: "grantRole", participants: [party("formerOwner", "o")] },
+				"a",
+			),
+		).toBe(false);
+		expect(thirdPartyTransfer(transfer(), "a")).toBe(false);
+		expect(thirdPartyTransfer(transfer("a"), "a")).toBe(false);
+		expect(thirdPartyTransfer(transfer("o"), "a")).toBe(true);
+	});
+
+	test("an attachment refusal is INVALID_OPTIONS with its cause; a configuration error passes", async () => {
+		// A snapshot: mocking patches the live namespace itself.
+		const original = { ...(await import(BRIDGE)) };
+		const { buildTenancyKit } = await import("../src/tenancy-runtime.js");
+		const fixture = await import("./tenancy-fixture.js");
+		const { Database } = await import("bun:sqlite");
+		const dir = mkdtempSync(join(realpathSync(tmpdir()), "rb-attach-"));
+		const db = new Database(join(dir, "main.db"));
+		db.exec(`${fixture.SETTINGS};${fixture.schemaOf("single")}`);
+		const attempt = async (attachAdapter: () => never) => {
+			mock.module(BRIDGE, () => ({
+				...original,
+				membershipBridgeV1: { ...original.membershipBridgeV1, attachAdapter },
+			}));
+			try {
+				return await outcome(buildTenancyKit(fixture.sqliteOptions(db, "single")));
+			} finally {
+				mock.module(BRIDGE, () => original);
+			}
+		};
+		try {
+			const wrapped = await attempt(() => {
+				throw new TypeError("adapter refused");
+			});
+			expect(wrapped?.code).toBe("INVALID_OPTIONS");
+			expect(wrapped?.message).toContain(
+				"could not attach to the membership bridge: adapter refused",
+			);
+			expect((wrapped as { cause?: unknown } | undefined)?.cause).toBeInstanceOf(TypeError);
+			const plain = await attempt(() => {
+				throw "refused";
+			});
+			expect(plain?.message).toContain("could not attach to the membership bridge: refused");
+			const configured = new RolebookConfigurationError("ADAPTER_UNSUPPORTED", "not here");
+			expect(
+				await attempt(() => {
+					throw configured;
+				}),
+			).toBe(configured);
+			const kit = await buildTenancyKit(fixture.sqliteOptions(db, "single"));
+			await kit.close();
+		} finally {
+			db.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("a bound ORM kit composes on its registered binding, PostgreSQL only", async () => {
+		const original = { ...(await import(ORM)) };
+		const { buildTenancyOrmKit } = await import("../src/tenancy-runtime.js");
+		const { assertAuthDatabase, kitMode, tenancyOrmRunnerOf } =
+			await import("../src/tenancy-kit.js");
+		const fixture = await import("./tenancy-fixture.js");
+		const { createPgExecutor } = await import("@rolebook/sharing-postgres");
+		const pg = (await import("pg")).default;
+		const pool = new pg.Pool({
+			connectionString: "postgres://nobody@127.0.0.1:1/none",
+			max: 1,
+			connectionTimeoutMillis: 200,
+		});
+		const binding = Object.freeze({ registered: true });
+		const otherBinding = Object.freeze({ registered: true });
+		const database = Object.freeze({ adapter: "orm" });
+		const other = Object.freeze({ adapter: "other" });
+		let proofs = 0;
+		mock.module(ORM, () => ({
+			...original,
+			tenancyOrmDatabaseOf: (value: unknown) =>
+				value === database
+					? binding
+					: value === other
+						? otherBinding
+						: original.tenancyOrmDatabaseOf(value),
+			composeTenancyOrmKit: async (
+				options: unknown,
+				kind: string,
+				capture: (options: unknown, kind: string) => unknown,
+				build: (...args: unknown[]) => Promise<unknown>,
+			) =>
+				build(capture(options, kind), binding, createPgExecutor(pool), async () => {
+					proofs++;
+				}),
+		}));
+		try {
+			const options = fixture.pgOptions(pool, createPgExecutor(pool), "single");
+			const tenancy = captureTenancyOptions(options);
+			const capture = (value: object) => () =>
+				({
+					storage: { dialect: "postgres", pool, authBinding: {} },
+					source: undefined,
+					ownedRelations: [],
+					tenancy: value,
+				}) as never;
+			const kit = await buildTenancyOrmKit(options, "drizzle", capture(tenancy));
+			try {
+				expect(kitMode(kit)).toBe("single");
+				const runner = tenancyOrmRunnerOf(kit);
+				expect(runner?.kind).toBe("drizzle");
+				await runner?.prove();
+				expect(proofs).toBe(1);
+				// The ORM proof runs before any DDL: the offline pool then refuses the DDL itself.
+				expect(await outcome(kit.migrations.apply())).toBeDefined();
+				expect(proofs).toBe(2);
+				expect(kit.migrations.rollback().length).toBeGreaterThan(0);
+				const code = (input: object) => {
+					try {
+						assertAuthDatabase(kit, input as never);
+						return "accepted";
+					} catch (error) {
+						return (error as RolebookConfigurationError).code;
+					}
+				};
+				expect(code({ database, adapterId: "drizzle" })).toBe("accepted");
+				expect(code({ database: other, adapterId: "drizzle" })).toBe("DATABASE_MISMATCH");
+				expect(code({ database, adapterId: "prisma" })).toBe("ADAPTER_UNSUPPORTED");
+				expect(code({ database: {}, adapterId: "drizzle" })).toBe("ADAPTER_UNSUPPORTED");
+				expect(code({ database: pool, adapterId: "kysely" })).toBe("ADAPTER_UNSUPPORTED");
+			} finally {
+				await kit.close();
+			}
+			const db = { query() {} };
+			const sqlite = captureTenancyOptions(fixture.sqliteOptions(db as never, "single"));
+			const refused = await outcome(buildTenancyOrmKit(options, "prisma", capture(sqlite)));
+			expect(refused?.code).toBe("INVALID_OPTIONS");
+			expect(refused?.message).toContain("PostgreSQL only");
+		} finally {
+			mock.module(ORM, () => original);
+			await pool.end();
+		}
+	});
+	test("a top-level Proxy is guarded over one reserved snapshot", async () => {
+		const { captureStorage } = await import("../src/factory.js");
+		const storage = { dialect: "postgres" };
+		const code = (options: object) => {
+			try {
+				captureStorage(options);
+				return "accepted";
+			} catch (error) {
+				return (error as RolebookConfigurationError).code;
+			}
+		};
+		expect(code(new Proxy({ storage }, {}))).toBe("accepted");
+		expect(code(new Proxy({ storage, tenancy: { mode: "single" } }, {}))).not.toBe("accepted");
+		expect(code(new Proxy({ storage, ledger: undefined }, {}))).not.toBe("accepted");
+		const accessor = Object.defineProperty({ storage }, "deploymentId", {
+			enumerable: true,
+			get: () => "d",
+		});
+		expect(code(new Proxy(accessor, {}))).toBe("INVALID_OPTIONS");
+		const trap = new Proxy(
+			{ storage },
+			{
+				ownKeys: () => {
+					throw new Error("trap");
+				},
+			},
+		);
+		expect(code(trap)).toBe("INVALID_OPTIONS");
+		const vanishing = new Proxy(
+			{ storage, families: [] },
+			{
+				getOwnPropertyDescriptor: (target, key) =>
+					key === "families" ? undefined : Reflect.getOwnPropertyDescriptor(target, key),
+			},
+		);
+		expect(code(vanishing)).toBe("accepted");
 	});
 });

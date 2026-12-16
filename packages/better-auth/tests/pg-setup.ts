@@ -127,9 +127,20 @@ export async function createScratchDatabase(
 ): Promise<{ readonly url: string; drop(): Promise<void> }> {
 	const role = testRole();
 	await onSetup(undefined, (client) => client.query(`CREATE DATABASE ${quote(name)}`));
+	// A backend still exiting from a terminated session may briefly refuse FORCE with 42501; the drop
+	// is retried a bounded number of times before the error surfaces.
 	const drop = () =>
 		onSetup(undefined, async (client) => {
-			await client.query(`DROP DATABASE IF EXISTS ${quote(name)} WITH (FORCE)`);
+			for (let attempt = 1; ; attempt += 1) {
+				try {
+					await client.query(`DROP DATABASE IF EXISTS ${quote(name)} WITH (FORCE)`);
+					return;
+				} catch (error) {
+					const code = (error as { readonly code?: unknown } | null)?.code;
+					if (code !== "42501" || attempt >= 5) throw error;
+					await new Promise((resolve) => setTimeout(resolve, 50 * attempt));
+				}
+			}
 		});
 	try {
 		await onSetup(name, async (client) => {
