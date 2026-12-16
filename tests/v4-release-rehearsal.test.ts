@@ -92,6 +92,7 @@ function source(dir: string) {
 function site(dir: string, ref: string) {
 	put(dir, ".rolebook/version.json", { ref });
 	const out = join(dir, ".vercel/output/static");
+	put(out, "index.html", "<html><body>Rolebook home</body></html>");
 	for (const [path, value] of Object.entries(siteText)) put(out, path, value);
 	return out;
 }
@@ -103,6 +104,7 @@ class Rehearsal {
 	home = mkdtempSync(join(tmpdir(), "rolebook-rehearsal-"));
 	state = join(this.home, ".local/state/rolebook-releases", sha);
 	calls: string[] = [];
+	scans: { mode: string; input: string }[] = [];
 	time = 0;
 	fault = "";
 	docs = false;
@@ -331,7 +333,11 @@ class Rehearsal {
 			return { statuses: [{ context: "Vercel", state: this.deploys++ ? "success" : "pending" }] };
 		throw new Error(path);
 	}
-	execute = (tool: string, args: string[], options: { cwd?: string; env?: NodeJS.ProcessEnv }) => {
+	execute = (
+		tool: string,
+		args: string[],
+		options: { cwd?: string; env?: NodeJS.ProcessEnv; input?: string },
+	) => {
 		const dir = options.cwd ?? this.home;
 		const repo = `rolebook-authz/${basename(dir)}`;
 		const [verb = "", next = "", third = ""] = args;
@@ -402,7 +408,10 @@ class Rehearsal {
 			this.release(dir);
 			return "";
 		}
-		if (["surface", "pr"].includes(verb)) return "";
+		if (["surface", "homepage", "pr"].includes(verb)) {
+			this.scans.push({ mode: verb, input: options.input ?? "" });
+			return "";
+		}
 		throw new Error(tool);
 	};
 }
@@ -698,4 +707,33 @@ test("reject a stale live site, bad guide or build from another commit", async (
 	await expect(audit(output)).rejects.toThrow(/content mismatch/);
 	put(dirname(baseline()), "verified.json", { fingerprint: "old" });
 	await expect(audit()).rejects.toThrow(/verified promotion/);
+});
+
+test("routes only the root homepage to homepage mode and keeps other content in surface mode", async () => {
+	host.published = true;
+	const dir = host.home;
+	const output = site(dir, sha);
+	put(output, "docs/index.html", "<html><body>Nested docs index</body></html>");
+	put(output, "how-it-works/index.html", "<html><body>How it works</body></html>");
+
+	checkOutput(dir, sha);
+	expect(host.scans.map((scanResult) => scanResult.mode)).toEqual(["homepage", "surface"]);
+	const [builtHome, builtSurface] = host.scans;
+	expect(builtHome?.input).toContain("index.html\n<html><body>Rolebook home</body></html>");
+	expect(builtHome?.input).not.toContain("Nested docs index");
+	expect(builtHome?.input).not.toContain("How it works");
+	expect(builtSurface?.input).not.toContain("Rolebook home");
+	expect(builtSurface?.input).toContain("Nested docs index");
+	expect(builtSurface?.input).toContain("How it works");
+	expect(builtSurface?.input).toContain("llms.txt");
+
+	host.scans = [];
+	await audit(output);
+	expect(host.scans.map((scanResult) => scanResult.mode)).toEqual(["homepage", "surface"]);
+	const [liveHome, liveSurface] = host.scans;
+	expect(liveHome?.input).toBe('<link href="https://rolebook.dev/"><h1>Guide</h1>');
+	expect(liveSurface?.input).toContain(
+		'<link href="https://rolebook.dev/how-it-works"><h1>Guide</h1>',
+	);
+	expect(liveSurface?.input).not.toContain('<link href="https://rolebook.dev/"><h1>Guide</h1>');
 });
