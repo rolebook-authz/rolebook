@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
-import { fixture } from "./membership-reconciliation-fixtures.js";
+import { session } from "../src/membership-reconciliation-layout.js";
+import { profile, verifyDeployment } from "../src/membership-reconciliation-plan.js";
+import { sqliteLayout } from "../src/membership-reconciliation-sqlite.js";
+import { fixture, type Fixture } from "./membership-reconciliation-fixtures.js";
 test("SQLite retirement and rejoin retain the tombstone and burn the old tenure", async () => {
 	const w = await fixture();
 	try {
@@ -261,6 +264,260 @@ test("a suspended replacement tuple cannot satisfy the old permanent removal rec
 		await w.query("UPDATE member SET status='off',tenure='replacement' WHERE uid='alice'");
 		expect(await w.gate.start(w.request("start"))).toMatchObject({ reason: "conflict" });
 		expect(await w.query("SELECT * FROM rblm_rec_job")).toEqual([]);
+	} finally {
+		await w.close();
+	}
+});
+
+const replacement = "\uFFFDa";
+const malformed = "CAST(X'FF61' AS TEXT)";
+const unproven = { status: "refused", reason: "unproven" } as const;
+
+// Simulate a restored row with the original immutable guard still in place.
+async function restore(w: Fixture, guard: string, sql: string) {
+	const [trigger] = await w.query("SELECT sql FROM sqlite_schema WHERE name=?", [guard]);
+	await w.query(`DROP TRIGGER ${guard}`);
+	await w.query(sql);
+	await w.query(String(trigger?.sql));
+}
+
+for (const [table, guard] of [
+	["rblm_deployment_anchor", "rblm_anchor_no_update"],
+	["rb_deployment", ""],
+	["rb_family", ""],
+	["rblm_rec_arming", "rblm_rec_arming_no_update"],
+] as const)
+	test(`SQLite checks sealed deployment_id bytes in ${table}`, async () => {
+		const w = await fixture("sqlite", { deploymentId: replacement });
+		try {
+			const change = async (value: string) => {
+				await w.query("PRAGMA foreign_keys=OFF");
+				const sql = `UPDATE ${table} SET deployment_id=${value}`;
+				if (guard) await restore(w, guard, sql);
+				else await w.query(sql);
+				await w.query("PRAGMA foreign_keys=ON");
+			};
+			await change(malformed);
+			expect(await w.gate.start(w.request("start"))).toEqual(unproven);
+			await change(`'${replacement}'`);
+			expect(await w.gate.start(w.request("start"))).toEqual({ status: "blocked" });
+		} finally {
+			await w.close();
+		}
+	});
+
+for (const [field, sealKey] of [
+	["sha256_digest", "witness"],
+	["layout_digest", "layout"],
+] as const)
+	test(`SQLite checks sealed ${field} bytes before reading the layout`, async () => {
+		const w = await fixture();
+		try {
+			// A real hash cannot contain U+FFFD. Supply the matching decoded seal
+			// and stop at the next read so a later hash mismatch cannot mask this check.
+			const pad = "a".repeat(62);
+			await restore(
+				w,
+				"rblm_rec_arming_no_update",
+				`UPDATE rblm_rec_arming SET ${field}=${malformed} || '${pad}'`,
+			);
+			const s = session(w.c, async (sql, values) => {
+				if (sql === "PRAGMA database_list") throw Error("unchecked digest reached layout");
+				return w.raw(sql, values);
+			});
+			await expect(
+				verifyDeployment(s, { ...w.seal, [sealKey]: replacement + pad }),
+			).rejects.toMatchObject({ reason: "unproven" });
+		} finally {
+			await w.close();
+		}
+	});
+
+for (const field of ["tenure", "account"])
+	test(`SQLite checks sealed generation-one ${field} bytes with a matching claim`, async () => {
+		const w = await fixture("sqlite", { account: true, otherUser: replacement });
+		try {
+			const value = `'${field === "tenure" ? "m" : "a"}-' || ${malformed}`;
+			for (const table of ["history", `${field}_claim`])
+				await restore(
+					w,
+					`rblm_rec_${table}_no_update`,
+					`UPDATE rblm_rec_${table} SET ${field}=${value} WHERE subject_id='${replacement}'`,
+				);
+			expect(await w.gate.start(w.request("start"))).toEqual(unproven);
+		} finally {
+			await w.close();
+		}
+	});
+
+for (const field of ["deployment_id", "subject_id", "membership_incarnation", "user_incarnation"])
+	test(`SQLite checks offline binding ${field} bytes before copying enrollment`, async () => {
+		// Isolate the binding scan. Restore the original bytes before any
+		// subsequent foreign-key, claim or source lookup can detect the change.
+		let scanned = false;
+		const attempt = fixture("sqlite", {
+			deploymentId: replacement,
+			otherUser: replacement,
+			account: true,
+			armDriver(q) {
+				return async (sql, values) => {
+					if (!sql.includes('FROM main."rb_binding" ORDER BY')) return q(sql, values);
+					scanned = true;
+					await q("SAVEPOINT damage", []);
+					await q("PRAGMA defer_foreign_keys=ON", []);
+					const prefix =
+						field === "membership_incarnation" ? "m-" : field === "user_incarnation" ? "a-" : "";
+					await q(`UPDATE rb_binding SET ${field}='${prefix}' || ${malformed} WHERE subject_id=?`, [
+						replacement,
+					]);
+					const rows = await q(sql, values);
+					await q("ROLLBACK TO damage", []);
+					await q("RELEASE damage", []);
+					await q("PRAGMA defer_foreign_keys=OFF", []);
+					return rows;
+				};
+			},
+		});
+		await expect(attempt.then((w) => w.close())).rejects.toMatchObject({ reason: "unproven" });
+		expect(scanned).toBe(true);
+	});
+
+for (const [field, sql] of [
+	["tenant", `INSERT INTO member VALUES (${malformed},'alice','other','off')`],
+	["subject", `INSERT INTO member VALUES ('t',${malformed},'other','off')`],
+	["single user", `INSERT INTO "user" VALUES (${malformed},'other')`],
+] as const)
+	test(`SQLite checks offline source ${field} bytes even outside the eligible set`, async () => {
+		const attempt = fixture("sqlite", {
+			single: field === "single user",
+			otherUser: replacement,
+			async beforeArm(q) {
+				await q(sql, []);
+			},
+		});
+		await expect(attempt.then((w) => w.close())).rejects.toMatchObject({ reason: "unproven" });
+	});
+
+for (const field of ["type", "name", "tbl_name", "sql"])
+	test(`SQLite checks schema ${field} bytes before hashing`, async () => {
+		const w = await fixture();
+		try {
+			// Exercise the real projection without editing sqlite_schema. Include
+			// the NULL SQL of an automatic index in the same snapshot.
+			const read = (value: string) =>
+				sqliteLayout(
+					session(w.c, (sql, values) => {
+						const row = ["type", "name", "tbl_name", "sql"].map((name) =>
+							name === field ? value : "'rblm_rec_extra'",
+						);
+						return w.raw(
+							sql.replace(
+								"FROM main.sqlite_schema",
+								`FROM (SELECT type,name,tbl_name,sql FROM main.sqlite_schema UNION ALL SELECT ${row.join(",")})`,
+							),
+							values,
+						);
+					}),
+				);
+			expect(await read(`'${replacement}'`)).toHaveLength(64);
+			await expect(read(malformed)).rejects.toMatchObject({ reason: "unproven" });
+		} finally {
+			await w.close();
+		}
+	});
+
+for (const [role, field] of [
+	["control_descriptorProfile", "profile_id"],
+	["descriptor_hierarchy_binding", "profile_id"],
+	["sharing_descriptor_binding", "descriptor_binding"],
+	["control_tenantKeyCodec", "profile_id"],
+] as const)
+	test(`SQLite checks profile bytes for ${role}`, async () => {
+		const w = await fixture();
+		try {
+			// Isolate each registration, including the codec seed normally
+			// supplied only by PostgreSQL, with a matching decoded expectation.
+			const { catalog } = w.c;
+			const relation = catalog.relations.find((r) => r.role === "control_descriptorProfile");
+			if (!relation) throw Error();
+			const c = {
+				...w.c,
+				catalog: {
+					...catalog,
+					relations: [{ ...relation, role }],
+					control: { ...catalog.control, profileId: replacement },
+					families: catalog.families.map((f) => ({
+						...f,
+						storage: { ...f.storage, descriptorBinding: replacement },
+					})),
+				},
+			};
+			const read = (value: string) =>
+				profile(
+					session(c, (sql, values) =>
+						w.raw(
+							sql.replace(
+								/ FROM .+ LIMIT/,
+								` FROM (SELECT ${field === "profile_id" ? value : "NULL"} AS profile_id,${field === "descriptor_binding" ? value : `'${replacement}'`} AS descriptor_binding,'item' AS resource_type,'rb_item' AS sharing_table_prefix,1 AS version,'unbound' AS state,NULL AS codec) LIMIT`,
+							),
+							values,
+						),
+					),
+				);
+			await read(`'${replacement}'`);
+			await expect(read(malformed)).rejects.toMatchObject({ reason: "unproven" });
+		} finally {
+			await w.close();
+		}
+	});
+
+test("SQLite checks frozen cross-tenant bytes and the sealed restore_epoch before activation", async () => {
+	const w = await fixture("sqlite", { account: true, twoTenants: true, epoch: replacement });
+	try {
+		const { gate, request, query } = w;
+		const change = { intent: "replace", nextM: replacement, nextU: "new" } as const;
+		await query(`UPDATE "user" SET account='new' WHERE id='alice'`);
+		await query("UPDATE member SET tenure=? WHERE uid='alice'", [replacement]);
+		for (const tenantId of ["t", "u"])
+			expect(await gate.start(request("start", { ...change, tenantId }))).toEqual({
+				status: "blocked",
+			});
+		expect(await gate.finish(request("finish", change))).toEqual({ status: "rebound" });
+		const finish = () => gate.finish(request("finish", { ...change, tenantId: "u" }));
+		const frozen = async () => {
+			expect(await finish()).toEqual(unproven);
+			expect(
+				await query("SELECT state,current_u FROM rblm_rec_account_head WHERE subject_id='alice'"),
+			).toEqual([{ state: "frozen", current_u: "a-alice" }]);
+			expect(
+				await query(
+					"SELECT state,generation FROM rb_binding WHERE subject_id='alice' AND tenant_id='u'",
+				),
+			).toEqual([{ state: "reconciling", generation: 1 }]);
+		};
+		await query(
+			`UPDATE rb_binding SET membership_incarnation=${malformed} WHERE tenant_id='t' AND subject_id='alice'`,
+		);
+		await frozen();
+		await query(
+			"UPDATE rb_binding SET membership_incarnation=? WHERE tenant_id='t' AND subject_id='alice'",
+			[replacement],
+		);
+		await query(`INSERT INTO member VALUES (${malformed},'alice','other','on')`);
+		await frozen();
+		await query(`DELETE FROM member WHERE tenant=${malformed}`);
+		await restore(
+			w,
+			"rblm_rec_arming_no_update",
+			`UPDATE rblm_rec_arming SET restore_epoch=${malformed}`,
+		);
+		await frozen();
+		await restore(
+			w,
+			"rblm_rec_arming_no_update",
+			`UPDATE rblm_rec_arming SET restore_epoch='${replacement}'`,
+		);
+		expect(await finish()).toEqual({ status: "rebound" });
 	} finally {
 		await w.close();
 	}

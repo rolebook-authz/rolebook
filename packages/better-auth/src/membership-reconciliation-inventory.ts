@@ -1,13 +1,14 @@
+import { MAX_AUDIT_EVENT_ID_LENGTH } from "@rolebook/sharing";
 import type { PlannedFamily } from "./membership-catalog.js";
 import type { Row } from "./membership-evidence.js";
 import { intentDigest, type Mandate } from "./membership-reconciliation-intent.js";
 import {
+	bytes,
 	decimal,
 	digest,
 	max,
 	one,
 	opaque,
-	Refusal,
 	requireFact,
 	table,
 	type Session,
@@ -27,68 +28,38 @@ export interface Work {
 	readonly digest: string;
 }
 
-const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-
-// SQLite may return replacement characters for malformed TEXT. Check the
-// original bytes before trusting an identifier or binding it back to SQL.
-function strictSqliteText(hex: unknown, actual: unknown): string {
-	requireFact(
-		typeof hex === "string" && typeof actual === "string" && hex.length > 0 && hex.length % 2 === 0,
-	);
-	let decoded: string;
-	try {
-		decoded = utf8.decode(Buffer.from(hex, "hex"));
-	} catch {
-		throw new Refusal("unproven");
-	}
-	requireFact(decoded === actual);
-	return decoded;
-}
-
-function strictSqliteOpaque(hex: unknown, actual: unknown): string {
-	const decoded = strictSqliteText(hex, actual);
-	opaque(decoded);
-	return decoded;
-}
-
-function readText(s: Session, actual: unknown, hex: unknown): string {
-	if (!s.pg) return strictSqliteText(hex, actual);
-	requireFact(typeof actual === "string" && actual.length > 0);
-	return actual;
-}
-
-function readOpaque(s: Session, actual: unknown, hex: unknown): string {
-	const value = readText(s, actual, hex);
-	opaque(value);
-	return value;
-}
-
 async function resource(s: Session, f: PlannedFamily, t: string, id: string, lock: boolean) {
 	const d = f.storage;
 	const suffix = lock ? s.update : "";
 	const types = s.pg
 		? ""
 		: `, typeof(${quote(d.sharingRevisionColumn)}) AS rev_type, typeof(${quote(d.resourceVersionColumn)}) AS version_type`;
-	const ownerBytes = s.pg ? "" : ", hex(incarnation_id) AS inc_hex, hex(subject_id) AS owner_hex";
+	const fields = s.textColumns(["version", "id", "tenant"], [], {
+		version: `CAST(${quote(d.resourceVersionColumn)} AS text)`,
+		id: `CAST(${quote(d.idColumn)} AS text)`,
+		tenant: `CAST(${quote(d.tenantColumn)} AS text)`,
+	});
 	const row = one(
-		await s.q(
-			`SELECT CAST(${quote(d.resourceVersionColumn)} AS text) AS version,CAST(${quote(d.sharingRevisionColumn)} AS text) AS rev, CAST(${quote(d.idColumn)} AS text) AS id, CAST(${quote(d.tenantColumn)} AS text) AS tenant${types} FROM ${table(f.resource)} r WHERE ${quote(d.tenantColumn)}=? AND ${quote(d.idColumn)}=? LIMIT 2${suffix}`,
+		await fields.query(
+			`SELECT ${fields.sql},CAST(${quote(d.sharingRevisionColumn)} AS text) AS rev${types} FROM ${table(f.resource)} r WHERE ${quote(d.tenantColumn)}=? AND ${quote(d.idColumn)}=? LIMIT 2${suffix}`,
 			[t, id],
 		),
 		"conflict",
 	);
 	if (!s.pg) requireFact(row.rev_type === "integer" && row.version_type !== "blob");
-	requireFact(
-		row.tenant === t && row.id === id && typeof row.version === "string" && row.version.length > 0,
-	);
+	requireFact(row.tenant === t && row.id === id);
+	const version = row.version;
+	requireFact(typeof version === "string" && version.length > 0);
+	const ownerFields = s.textColumns(["subject_id", "subject_type", "incarnation_id"]);
 	const owner = one(
-		await s.q(
-			`SELECT subject_id,subject_type,incarnation_id${ownerBytes} FROM ${table(f.sharing.owner)} r WHERE ${resourceKey} LIMIT 2${suffix}`,
+		await ownerFields.query(
+			`SELECT ${ownerFields.sql} FROM ${table(f.sharing.owner)} r WHERE ${resourceKey} LIMIT 2${suffix}`,
 			[t, id],
 		),
 	);
-	const incarnation = readOpaque(s, owner.incarnation_id, owner.inc_hex);
-	const subject = readOpaque(s, owner.subject_id, owner.owner_hex);
+	const { incarnation_id: incarnation, subject_id: subject } = owner;
+	opaque(incarnation);
+	opaque(subject);
 	requireFact(owner.subject_type === "user");
 	const floor = one(
 		await s.q(
@@ -101,7 +72,7 @@ async function resource(s: Session, f: PlannedFamily, t: string, id: string, loc
 	const revision = decimal(row.rev, true).toString();
 	return {
 		id,
-		version: row.version,
+		version,
 		revision,
 		incarnation,
 		owner: subject,
@@ -109,13 +80,40 @@ async function resource(s: Session, f: PlannedFamily, t: string, id: string, loc
 }
 
 function requireSupportedInvitation(row: Row): asserts row is Row & { invitation_id: string } {
-	opaque(row.invitation_id);
+	opaque(row.invitation_id, "invitation");
+	requireFact(
+		row.revoked_by_type === null &&
+			row.revoked_by_id === null &&
+			row.consumed_by_type === null &&
+			row.consumed_by_id === null,
+	);
 	requireFact(
 		row.recipient_email === null &&
 			row.created_by_type === "user" &&
 			row.recipient_subject_type === "user",
 		"unsupported",
 	);
+}
+
+const canonicalUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+// Cast only the outer key. The inner relation must remain searchable by its
+// native composite index, including families with just one UUID column.
+function probeNative(f: PlannedFamily, alias: string) {
+	const tenant =
+		f.storage.tenantSqlType === "uuid" ? "CAST(x.tenant_id AS pg_catalog.uuid)" : "x.tenant_id";
+	const resource =
+		f.storage.resourceSqlType === "uuid"
+			? "CAST(x.resource_id AS pg_catalog.uuid)"
+			: "x.resource_id";
+	return `${alias}.tenant_id=${tenant} AND ${alias}.resource_id=${resource}`;
+}
+
+function probeJournal(f: PlannedFamily, alias: string) {
+	const tenant = `${alias}.tenant_id`;
+	const resource = `${alias}.resource_id`;
+	return `x.tenant_id=${f.storage.tenantSqlType === "uuid" ? `CAST(${tenant} AS text)` : tenant}
+ AND x.resource_id=${f.storage.resourceSqlType === "uuid" ? `CAST(${resource} AS text)` : resource}`;
 }
 
 async function invitation(
@@ -128,25 +126,31 @@ async function invitation(
 	lock = false,
 ) {
 	requireSupportedInvitation(row);
-	const invitationId = readOpaque(s, row.invitation_id, row.inv_hex);
-	const createdById = readOpaque(s, row.created_by_id, row.actor_hex);
-	const recipientId = readOpaque(s, row.recipient_subject_id, row.recipient_hex);
+	const {
+		invitation_id: invitationId,
+		created_by_id: createdById,
+		recipient_subject_id: recipientId,
+	} = row;
+	opaque(createdById);
+	opaque(recipientId);
+	const fields = s.textColumns(["issuer", "recipient", "issue_key"], ["settlement"]);
 	const link = one(
-		await s.q(
-			`SELECT *,CAST(issuer_generation AS text) AS ig,CAST(recipient_generation AS text) AS rg${s.pg ? "" : ", hex(issuer) AS issuer_hex, hex(recipient) AS recipient_hex, hex(issue_key) AS issue_key_hex"} FROM ${s.rec.invitation} r WHERE tenant_id=? AND family=? AND resource_id=? AND incarnation=? AND invitation_id=?${lock ? s.update : ""}`,
+		await fields.query(
+			`SELECT ${fields.sql},CAST(issuer_generation AS text) AS ig,CAST(recipient_generation AS text) AS rg FROM ${s.rec.invitation} r WHERE tenant_id=? AND family=? AND resource_id=? AND incarnation=? AND invitation_id=?${lock ? s.update : ""}`,
 			[m.tenantId, f.family, id, incarnation, invitationId],
 		),
 	);
-	const issuer = readOpaque(s, link.issuer, link.issuer_hex);
-	const recipient = readOpaque(s, link.recipient, link.recipient_hex);
-	const issueKey = readText(s, link.issue_key, link.issue_key_hex);
+	const { issuer, recipient, issue_key: issueKey } = link;
+	opaque(issuer);
+	opaque(recipient);
+	requireFact(typeof issueKey === "string" && issueKey.length > 0);
 	requireFact(issuer === createdById && recipient === recipientId);
 	// The issuance action pins both ends. A restored string ID cannot authenticate
 	// an old invitation, and a settlement must be attributable to this exact token.
 	one(
 		await s.q(
 			`SELECT 1 FROM ${s.rec.action} x JOIN ${table(f.sharing.audit)} a
- ON a.event_id=x.event_id AND CAST(a.tenant_id AS text)=x.tenant_id AND CAST(a.resource_id AS text)=x.resource_id AND a.incarnation_id=x.incarnation
+ ON a.event_id=x.event_id AND ${probeNative(f, "a")} AND a.incarnation_id=x.incarnation
  WHERE x.tenant_id=? AND x.family=? AND x.resource_id=? AND x.namespace='mutation' AND x.native_key=? AND x.incarnation=? AND x.kind='issueInvitation' AND x.state='committed'
  AND x.actor=? AND x.actor_generation=? AND x.subject_id=? AND x.subject_generation=? AND a.action='invitation.issued' AND a.invitation_id=?`,
 			[
@@ -172,13 +176,18 @@ async function invitation(
 // A matching stable ID alone cannot establish that this grant belongs to the
 // generation being retired. Require the creating actor and a committed event
 // for this incarnation, including a grant created by invitation consumption.
-function grantEvidence(s: Session, f: PlannedFamily) {
+function grantEvidence(s: Session, f: PlannedFamily, member: boolean) {
+	const creator = member ? "r.created_by_id" : "?";
+	const subject = member ? "r.subject_id" : "?";
+	// Ownership transfer records the new owner as subject. The grant left
+	// behind belongs to the transferring actor and that actor's generation.
 	return `SELECT 1 FROM ${s.rec.action} x JOIN ${table(f.sharing.audit)} a
- ON a.event_id=x.event_id AND CAST(a.tenant_id AS text)=x.tenant_id AND CAST(a.resource_id AS text)=x.resource_id AND a.incarnation_id=x.incarnation
- WHERE x.family=? AND x.subject_generation=? AND x.state='committed' AND x.namespace='mutation'
+ ON a.event_id=x.event_id AND ${probeNative(f, "a")} AND a.incarnation_id=x.incarnation
+ WHERE x.family=? AND x.state='committed' AND x.namespace='mutation' AND x.actor=${creator}
  AND a.actor_type='user' AND a.actor_id=x.actor AND a.idempotency_key=x.native_key
- AND ((a.subject_type='user' AND a.subject_id=x.subject_id AND a.action IN ('member.granted','invitation.consumed'))
- OR (a.action='ownership.transferred' AND a.actor_id=x.subject_id))`;
+ AND a.subject_type='user' AND a.subject_id=x.subject_id
+ AND ((a.action IN ('member.granted','invitation.consumed') AND x.subject_id=${subject} AND x.subject_generation=?)
+ OR (x.kind='transferOwnership' AND a.action='ownership.transferred' AND x.actor=${subject} AND x.actor_generation=?))`;
 }
 
 async function grantWitness(
@@ -190,11 +199,22 @@ async function grantWitness(
 	child: Row,
 ) {
 	requireFact(child.created_by_type === "user");
-	const actor = readOpaque(s, child.created_by_id, child.actor_hex);
+	const actor = child.created_by_id;
+	opaque(actor);
 	one(
 		await s.q(
-			`${grantEvidence(s, f)} AND x.tenant_id=? AND x.resource_id=? AND x.incarnation=? AND x.actor=? AND x.subject_id=? LIMIT 1`,
-			[f.family, String(m.expectedGeneration), m.tenantId, id, incarnation, actor, m.subjectId],
+			`${grantEvidence(s, f, false)} AND x.tenant_id=? AND x.resource_id=? AND x.incarnation=? LIMIT 1`,
+			[
+				f.family,
+				actor,
+				m.subjectId,
+				String(m.expectedGeneration),
+				m.subjectId,
+				String(m.expectedGeneration),
+				m.tenantId,
+				id,
+				incarnation,
+			],
 		),
 	);
 }
@@ -203,10 +223,10 @@ const grantId = "CAST(r.resource_id AS text)";
 
 // A UTF-16 unit occupies at most three UTF-8 bytes. SQLite can store malformed
 // text, so its SQL bounds are followed by a check of the actual decoded values.
-function opaqueSql(s: Session, expr: string, requireText = true): string {
+function opaqueSql(s: Session, expr: string, requireText = true, maxLength = 128): string {
 	if (!s.pg)
-		return `${requireText ? `typeof(${expr})='text' AND ` : ""}octet_length(${expr}) BETWEEN 1 AND 384
- AND length(${expr}) BETWEEN 1 AND 128 AND instr(${expr}, char(0)) = 0 AND substr(${expr}, 1, 1) <> char(65279)`;
+		return `${requireText ? `typeof(${expr})='text' AND ` : ""}octet_length(${expr}) BETWEEN 1 AND ${3 * maxLength}
+ AND length(${expr}) BETWEEN 1 AND ${maxLength} AND instr(${expr}, char(0)) = 0 AND substr(${expr}, 1, 1) <> char(65279)`;
 
 	// PostgreSQL UTF-8 excludes NUL and surrogates. Count one unit per lead
 	// byte and a second for each four-byte sequence, as in sharing-postgres.
@@ -215,66 +235,396 @@ function opaqueSql(s: Session, expr: string, requireText = true): string {
 	const hexPairs = `pg_catalog.regexp_replace(pg_catalog.encode(${bytes}, 'hex') COLLATE pg_catalog."C", '(..)', E'\\\\1,', 'g')`;
 	const pairsMatching = (pattern: string) =>
 		`(pg_catalog.length(${hexPairs}) - pg_catalog.length(pg_catalog.regexp_replace(${hexPairs}, '${pattern}', '', 'g'))) / 3`;
-	return `${size} BETWEEN 1 AND 384
- AND (${size} <= 128 OR (${size} - ${pairsMatching("[89ab].,")} + ${pairsMatching("f[0-7],")}) <= 128)
+	return `${size} BETWEEN 1 AND ${3 * maxLength}
+ AND (${size} <= ${maxLength} OR (${size} - ${pairsMatching("[89ab].,")} + ${pairsMatching("f[0-7],")}) <= ${maxLength})
  AND pg_catalog.substr(${bytes}, 1, 3) <> pg_catalog.decode('efbbbf', 'hex')`;
 }
 
-// The set scan already excludes NUL. A lone invalid byte can count as one
+// GLOB stops at NUL. A lone invalid byte can count as one
 // character, so comparing byte and character lengths would miss it.
 function nonAscii(expr: string) {
 	return `${expr} GLOB ('*[^' || char(1) || '-' || char(127) || ']*')`;
 }
 
 async function checkSqliteGrantIds(s: Session, f: PlannedFamily, tenant: string, subject: string) {
-	// Use the original bytes for pagination. Distinct malformed IDs can decode
-	// to the same replacement characters, and cannot be bound back as text.
-	const key = `hex(${grantId}) COLLATE BINARY`;
+	const d = f.storage;
+	// Unlike opaque IDs, versions can contain NUL. Check those bytes too.
+	const version = `CAST(v.${quote(d.resourceVersionColumn)} AS text)`;
+	// Only rebind IDs after validating their original bytes below.
 	const pageSize = 256;
 	let cursor = "";
 	for (;;) {
 		const rows = await s.q(
-			`SELECT ${key} AS id_hex, ${grantId} AS id, o.subject_id AS owner, o.incarnation_id AS inc, r.created_by_id AS actor,
- hex(o.subject_id) AS owner_hex, hex(o.incarnation_id) AS inc_hex, hex(r.created_by_id) AS actor_hex
+			`SELECT hex(r.resource_id) AS id_hex, ${grantId} AS id, o.subject_id AS owner, o.incarnation_id AS inc, r.created_by_id AS actor,
+ hex(o.subject_id) AS owner_hex, hex(o.incarnation_id) AS inc_hex, hex(r.created_by_id) AS actor_hex,
+ ${version} AS ver, hex(${version}) AS ver_hex
  FROM ${table(f.sharing.member)} r
  JOIN ${table(f.sharing.owner)} o ON o.tenant_id=r.tenant_id AND o.resource_id=r.resource_id
- WHERE r.tenant_id=? AND r.subject_type='user' AND r.subject_id=? AND ${key} > ?
+ JOIN ${table(f.resource)} v ON v.${quote(d.tenantColumn)}=o.tenant_id AND v.${quote(d.idColumn)}=o.resource_id
+ WHERE r.tenant_id=? AND r.subject_type='user' AND r.subject_id=? AND r.resource_id > ?
  AND (${nonAscii(grantId)} OR ${nonAscii("o.subject_id")}
- OR ${nonAscii("o.incarnation_id")} OR ${nonAscii("r.created_by_id")})
- ORDER BY ${key} LIMIT ${pageSize}`,
+ OR ${nonAscii("o.incarnation_id")} OR ${nonAscii("r.created_by_id")}
+ OR ${nonAscii(version)} OR instr(${version}, char(0))>0)
+ ORDER BY r.resource_id LIMIT ${pageSize}`,
 			[tenant, subject, cursor],
 		);
 		for (const row of rows) {
-			strictSqliteOpaque(row.id_hex, row.id);
-			strictSqliteOpaque(row.owner_hex, row.owner);
-			strictSqliteOpaque(row.inc_hex, row.inc);
-			strictSqliteOpaque(row.actor_hex, row.actor);
+			opaque(s.strictSqliteText(row.id_hex, row.id));
+			opaque(s.strictSqliteText(row.owner_hex, row.owner));
+			opaque(s.strictSqliteText(row.inc_hex, row.inc));
+			opaque(s.strictSqliteText(row.actor_hex, row.actor));
+			s.strictSqliteText(row.ver_hex, row.ver);
 		}
-		if (rows.length < pageSize) return;
-		const next = rows.at(-1)?.id_hex;
-		requireFact(typeof next === "string" && next > cursor);
+		if (rows.length < pageSize) break;
+		const next = rows.at(-1)?.id;
+		requireFact(typeof next === "string" && bytes(next, cursor) > 0);
 		cursor = next;
 	}
 }
 
-const invitationFields =
-	"invitation_id,recipient_email,created_by_type,created_by_id,recipient_subject_type,recipient_subject_id,revoked_at,consumed_at";
+// The equality prefix fixes the tenant and (for actions) family. Seek on the
+// rest of the primary key. textColumns verifies the original bytes of every
+// key before rebinding it, and bytes() follows SQLite BINARY order, even when
+// JavaScript's UTF-16 ordering differs.
+async function sqlitePages(
+	fields: ReturnType<Session["textColumns"]>,
+	source: string,
+	scope: string[],
+	keys: string[],
+	validate: (row: Row) => void,
+) {
+	const order = keys.join(",");
+	const seek = ` AND (${order}) > (${keys.map(() => "?").join(",")})`;
+	let cursor: string[] = [];
+	for (;;) {
+		const rows = await fields.query(
+			`SELECT ${fields.sql} FROM ${source}${cursor.length ? seek : ""} ORDER BY ${order} LIMIT 256`,
+			[...scope, ...cursor],
+		);
+		for (const row of rows) validate(row);
+		if (rows.length < 256) break;
+		const last = rows.at(-1);
+		let comparison = 0;
+		const next = keys.map((key, index) => {
+			const value = last?.[key];
+			requireFact(typeof value === "string");
+			const previous = cursor[index];
+			if (previous !== undefined && comparison === 0) comparison = bytes(value, previous);
+			return value;
+		});
+		requireFact(!cursor.length || comparison > 0);
+		cursor = next;
+	}
+}
 
-const invitationBytes =
-	", hex(invitation_id) AS inv_hex, hex(created_by_id) AS actor_hex, hex(recipient_subject_id) AS recipient_hex";
+async function checkSqliteCompletions(s: Session, f: PlannedFamily, scoped: [string, string]) {
+	const actionKey = ["resource_id", "namespace", "native_key"];
+	const fields = s.textColumns(
+		[
+			...actionKey,
+			"native_fingerprint",
+			"actor",
+			"subject_id",
+			"incarnation",
+			"version",
+			"operation_id",
+			"digest",
+			"target",
+			"kind",
+		],
+		["event_id"],
+	);
+	await sqlitePages(
+		fields,
+		`${s.rec.action} WHERE tenant_id=? AND family=? AND state='committed'`,
+		scoped,
+		actionKey,
+		(row) => {
+			opaque(row.resource_id);
+			opaque(row.incarnation);
+			opaque(row.actor);
+			opaque(row.subject_id);
+			opaque(row.operation_id);
+			opaque(row.target);
+			if (row.event_id !== null) opaque(row.event_id, MAX_AUDIT_EVENT_ID_LENGTH);
+		},
+	);
+
+	const auditKey = ["resource_id", "event_id"];
+	const audit = s.textColumns(
+		[...auditKey, "idempotency_key", "actor_type", "actor_id", "action"],
+		[
+			"incarnation_id",
+			"subject_type",
+			"subject_id",
+			"invitation_id",
+			"from_tenant_id",
+			"to_tenant_id",
+			"source",
+			"plan_digest",
+			"lineage_direct",
+			"lineage_witness",
+		],
+	);
+	await sqlitePages(
+		audit,
+		`${table(f.sharing.audit)} WHERE tenant_id=?`,
+		[scoped[0]],
+		auditKey,
+		(row) => {
+			opaque(row.event_id, MAX_AUDIT_EVENT_ID_LENGTH);
+			opaque(row.resource_id);
+			if (row.incarnation_id !== null) opaque(row.incarnation_id);
+			if (row.invitation_id !== null) opaque(row.invitation_id, "invitation");
+		},
+	);
+	const invitationKey = ["resource_id", "incarnation", "invitation_id"];
+	await sqlitePages(
+		s.textColumns([...invitationKey, "issuer", "recipient", "issue_key"], ["settlement"]),
+		`${s.rec.invitation} WHERE tenant_id=? AND family=?`,
+		scoped,
+		invitationKey,
+		(row) => {
+			opaque(row.resource_id);
+			opaque(row.incarnation);
+			opaque(row.invitation_id, "invitation");
+			opaque(row.issuer);
+			opaque(row.recipient);
+			// issue_key is a native replay key. textColumns checks its non-empty bytes.
+			if (row.settlement !== null) opaque(row.settlement, MAX_AUDIT_EVENT_ID_LENGTH);
+		},
+	);
+}
+
+async function actionEvidence(s: Session, f: PlannedFamily, scoped: [string, string]) {
+	const { q, rec } = s;
+	const a = f.sharing;
+	const audit = table(a.audit);
+	const lifecycle = table(a.lifecycle);
+	const mutation = table(a.idempotency);
+	const nativeKey = `${probeNative(f, "n")} AND n.idempotency_key=x.native_key`;
+	const eventKey = `${probeNative(f, "e")} AND e.idempotency_key=x.native_key`;
+	// Match Sharing's mutationAuditEvent, including fields it omits.
+	const noSubject = "e.subject_type IS NULL AND e.subject_id IS NULL";
+	const noMove = "e.from_tenant_id IS NULL AND e.to_tenant_id IS NULL";
+	const event = `e.idempotency_key=x.native_key AND e.event_id=x.event_id AND e.incarnation_id=x.incarnation AND e.actor_type='user' AND e.actor_id=x.actor
+ ${s.pg ? "" : "AND (e.invitation_id IS NULL OR instr(e.invitation_id, '.')=0)"}
+ AND ((x.namespace='mutation' AND ${noMove} AND (
+ (e.subject_type='user' AND e.invitation_id IS NULL AND (
+ (x.kind='grantRole' AND e.action='member.granted' AND e.subject_id=x.subject_id)
+ OR (x.kind='changeRole' AND e.action='member.role_changed' AND e.subject_id=x.subject_id)
+ OR (x.kind='revokeMember' AND e.action='member.revoked' AND e.subject_id=x.target)
+ OR (x.kind='leave' AND e.action='member.left' AND e.subject_id=x.actor AND e.subject_id=x.subject_id)
+ OR (x.kind='transferOwnership' AND e.action='ownership.transferred' AND e.subject_id=x.subject_id)))
+ OR (x.kind='issueInvitation' AND e.action='invitation.issued' AND ${noSubject} AND e.invitation_id IS NOT NULL)
+ OR (x.kind IN ('consumeInvitation','acceptInvitation') AND e.action='invitation.consumed'
+ AND e.subject_type='user' AND e.subject_id=x.subject_id AND e.invitation_id IS NOT NULL)
+ OR (x.kind='revokeInvitation' AND e.action='invitation.revoked' AND ${noSubject} AND e.invitation_id=x.target)))
+ OR (${noSubject} AND e.invitation_id IS NULL AND (
+ (x.namespace='lifecycle:delete' AND e.action='resource.deleted' AND ${noMove})
+ OR (x.namespace='lifecycle:move' AND e.action='resource.moved'
+ AND e.from_tenant_id=x.tenant_id AND e.to_tenant_id=x.tenant_id))))`;
+	const receipt = `n.idempotency_key=x.native_key AND x.namespace='mutation' AND x.native_fingerprint=n.idempotency_fingerprint
+ AND x.result_revision=CAST(n.resulting_sharing_revision AS text)`;
+	// Guard the addition itself, even if a forged move claims the largest int64.
+	const lifecycleReceipt = `n.idempotency_key=x.native_key AND x.namespace='lifecycle:' || n.operation AND x.kind=n.operation
+ AND x.native_fingerprint=n.idempotency_fingerprint AND x.event_id IS NOT NULL
+ AND n.expected_sharing_revision>=0 AND x.expected_revision=n.expected_sharing_revision
+ ${s.pg ? "" : "AND typeof(n.expected_sharing_revision)='integer'"}
+ AND x.result_revision=CASE WHEN n.operation='delete' THEN CAST(x.expected_revision AS text)
+ WHEN x.expected_revision<${max} THEN CAST(x.expected_revision+1 AS text) END`;
+
+	// Validate text in a separate statement. SQL may evaluate a cast before its
+	// WHERE guards, and SQLite accepts numeric prefixes and clamps overflow.
+	const invalidDigits = s.pg
+		? "result_revision !~ '^[0-9]+$'"
+		: "typeof(result_revision)<>'text' OR length(result_revision)<>octet_length(result_revision) OR result_revision GLOB '*[^0-9]*'";
+	requireFact(
+		!(
+			await q(
+				`SELECT 1 FROM ${rec.action} WHERE tenant_id=? AND family=? AND state='committed'
+ AND (result_revision IS NULL OR ${invalidDigits} OR length(result_revision) NOT BETWEEN 1 AND 19
+ OR result_revision LIKE '0_%' OR (length(result_revision)=19 AND result_revision>'${max}')) LIMIT 1`,
+				scoped,
+			)
+		).length,
+	);
+
+	// SQLite checks the original bytes below. PostgreSQL also needs to check
+	// initialization events, which have no corresponding journal entry.
+	if (s.pg) {
+		// Include void actions too. Their keys are probed for unexpected receipts.
+		if (f.storage.resourceSqlType === "uuid")
+			for (const relation of [rec.action, rec.invitation])
+				requireFact(
+					!(
+						await q(
+							`SELECT 1 FROM ${relation} WHERE tenant_id=? AND family=?
+ AND resource_id !~ '${canonicalUuid.source}' LIMIT 1`,
+							scoped,
+						)
+					).length,
+				);
+		const eventId = opaqueSql(s, "event_id", true, MAX_AUDIT_EVENT_ID_LENGTH);
+		const tokenId = `${opaqueSql(s, "invitation_id")} AND pg_catalog.strpos(invitation_id, '.')=0`;
+		const invalidLink = ["resource_id", "incarnation", "issuer", "recipient"]
+			.map((column) => `NOT (${opaqueSql(s, column)})`)
+			.join(" OR ");
+		requireFact(
+			!(
+				await q(
+					`SELECT 1 FROM ${rec.invitation} WHERE tenant_id=? AND family=?
+ AND (${invalidLink} OR NOT (${tokenId})
+ OR (settlement IS NOT NULL AND NOT (${opaqueSql(s, "settlement", true, MAX_AUDIT_EVENT_ID_LENGTH)}))) LIMIT 1`,
+					scoped,
+				)
+			).length,
+		);
+		requireFact(
+			!(
+				await q(
+					`SELECT 1 FROM ${audit} WHERE tenant_id=? AND (NOT (${eventId})
+ OR (invitation_id IS NOT NULL AND NOT (${tokenId}))
+ OR NOT (${opaqueSql(s, "CAST(resource_id AS text)")})
+ OR (incarnation_id IS NOT NULL AND NOT (${opaqueSql(s, "incarnation_id")}))) LIMIT 1`,
+					[scoped[0]],
+				)
+			).length,
+		);
+		const invalid = ["resource_id", "incarnation", "operation_id", "actor", "subject_id", "target"]
+			.map((column) => `NOT (${opaqueSql(s, column)})`)
+			.join(" OR ");
+		requireFact(
+			!(
+				await q(
+					`SELECT 1 FROM ${rec.action} WHERE tenant_id=? AND family=? AND state='committed'
+ AND (${invalid} OR (event_id IS NOT NULL AND NOT (${eventId}))) LIMIT 1`,
+					scoped,
+				)
+			).length,
+		);
+	}
+
+	// Prove native records in both directions. An event-backed mutation may
+	// outlive its replay receipt, while lifecycle receipts survive deletion.
+	for (const [relation, match] of [
+		[mutation, receipt],
+		[lifecycle, lifecycleReceipt],
+	] as const)
+		requireFact(
+			!(
+				await q(
+					`SELECT 1 FROM ${relation} n WHERE n.tenant_id=? AND NOT EXISTS
+ (SELECT 1 FROM ${rec.action} x WHERE x.tenant_id=? AND x.family=? AND x.state='committed' AND ${probeJournal(f, "n")} AND ${match}) LIMIT 1`,
+					[scoped[0], ...scoped],
+				)
+			).length,
+		);
+	requireFact(
+		!(
+			await q(
+				`SELECT 1 FROM ${audit} e WHERE e.tenant_id=? AND e.action<>'resource.initialized' AND NOT EXISTS
+ (SELECT 1 FROM ${rec.action} x WHERE x.tenant_id=? AND x.family=? AND x.state='committed'
+ AND x.namespace=CASE e.action WHEN 'resource.deleted' THEN 'lifecycle:delete' WHEN 'resource.moved' THEN 'lifecycle:move' ELSE 'mutation' END
+ AND ${probeJournal(f, "e")} AND ${event}) LIMIT 1`,
+				[scoped[0], ...scoped],
+			)
+		).length,
+	);
+	requireFact(
+		!(
+			await q(
+				`SELECT 1 FROM ${rec.action} x WHERE x.tenant_id=? AND x.family=? AND x.state='committed' AND x.event_id IS NOT NULL
+ AND NOT EXISTS (SELECT 1 FROM ${audit} e WHERE e.tenant_id=? AND ${probeNative(f, "e")} AND ${event}) LIMIT 1`,
+				[...scoped, scoped[0]],
+			)
+		).length,
+	);
+	requireFact(
+		!(
+			await q(
+				`SELECT 1 FROM ${rec.action} x WHERE x.tenant_id=? AND x.family=? AND x.state='committed' AND x.event_id IS NOT NULL
+ AND x.namespace<>'mutation' AND NOT EXISTS (SELECT 1 FROM ${lifecycle} n WHERE n.tenant_id=? AND ${probeNative(f, "n")} AND ${lifecycleReceipt}) LIMIT 1`,
+				[...scoped, scoped[0]],
+			)
+		).length,
+	);
+
+	// Restrict casts to this tenant and family. The latest transfer at or before
+	// the claim determines ownership. MIN requires every witness at that revision
+	// to agree. Only a missing transfer group permits the initialization fallback.
+	const int = s.pg ? "pg_catalog.int8" : "INTEGER";
+	requireFact(
+		!(
+			await q(
+				`WITH transfers AS MATERIALIZED (
+ SELECT resource_id,incarnation,subject_id AS owner_id,expected_revision,CAST(result_revision AS ${int}) AS revision
+ FROM ${rec.action} WHERE tenant_id=? AND family=? AND state='committed'
+ AND namespace='mutation' AND kind='transferOwnership' AND event_id IS NOT NULL)
+ SELECT 1 FROM transfers WHERE revision<=expected_revision
+ UNION ALL
+ SELECT 1 FROM ${rec.action} x WHERE x.tenant_id=? AND x.family=? AND x.state='committed' AND x.event_id IS NULL
+ AND (x.namespace<>'mutation' OR x.kind<>'transferOwnership' OR x.result_revision<>CAST(x.expected_revision AS text)
+ OR EXISTS (SELECT 1 FROM ${audit} e WHERE ${eventKey})
+ OR COALESCE(
+ (SELECT MIN(CASE WHEN t.owner_id=x.subject_id THEN 1 ELSE 0 END) FROM transfers t
+ WHERE t.resource_id=x.resource_id AND t.incarnation=x.incarnation AND t.revision<=x.expected_revision
+ GROUP BY t.revision ORDER BY t.revision DESC LIMIT 1),
+ (SELECT MIN(CASE WHEN e.subject_type='user' AND e.subject_id=x.subject_id THEN 1 ELSE 0 END)
+ FROM ${audit} e WHERE ${probeNative(f, "e")}
+ AND e.incarnation_id=x.incarnation AND e.action='resource.initialized'),0)<>1
+ OR (NOT EXISTS (SELECT 1 FROM ${mutation} n WHERE ${probeNative(f, "n")} AND ${receipt})
+ AND NOT EXISTS (SELECT 1 FROM ${rec.action} d WHERE d.tenant_id=x.tenant_id AND d.family=x.family AND d.resource_id=x.resource_id
+ AND d.incarnation=x.incarnation AND d.expected_revision>=x.expected_revision AND d.namespace='lifecycle:delete' AND d.state='committed'))) LIMIT 1`,
+				[...scoped, ...scoped],
+			)
+		).length,
+	);
+	requireFact(
+		!(
+			await q(
+				`SELECT 1 FROM ${rec.action} x WHERE x.tenant_id=? AND x.family=? AND x.state='void'
+ AND (EXISTS (SELECT 1 FROM ${audit} e WHERE ${eventKey})
+ OR EXISTS (SELECT 1 FROM ${mutation} n WHERE ${nativeKey})
+ OR EXISTS (SELECT 1 FROM ${lifecycle} n WHERE ${nativeKey})) LIMIT 1`,
+				scoped,
+			)
+		).length,
+	);
+	if (!s.pg) await checkSqliteCompletions(s, f, scoped);
+}
+
+const invitationFields = ["invitation_id", "created_by_type", "created_by_id"];
+const nullableInvitationFields = [
+	"recipient_email",
+	"recipient_subject_type",
+	"recipient_subject_id",
+	"revoked_by_type",
+	"revoked_by_id",
+	"consumed_by_type",
+	"consumed_by_id",
+];
 
 // Deliberately bounded. A lookahead is a refusal, never evidence of a complete scan.
 export async function discover(s: Session, m: Mandate): Promise<Work | undefined> {
 	const { q, rec } = s;
 	const { tenantId: t, subjectId: id } = m;
+	if (s.pg && s.c.catalog.tenantSqlType === "uuid") requireFact(canonicalUuid.test(t));
+	requireFact(
+		!(await q(`SELECT 1 FROM ${rec.action} WHERE tenant_id=? AND state='pending' LIMIT 1`, [t]))
+			.length,
+		"conflict",
+	);
 	// Check the whole tenant before returning even the first actionable member.
 	const inventory = new Map<PlannedFamily, readonly Row[]>();
 	const col = s.pg ? ' COLLATE pg_catalog."C"' : " COLLATE BINARY";
-	const inviteBytes = s.pg ? "" : `, hex(CAST(resource_id AS text)) AS id_hex${invitationBytes}`;
+	const invite = s.textColumns(["id", ...invitationFields], nullableInvitationFields, {
+		id: "CAST(resource_id AS text)",
+	});
 	let remaining = 1024;
 	for (const f of s.c.catalog.families) {
-		const invites = await q(
-			`SELECT CAST(resource_id AS text) AS id,${invitationFields}${inviteBytes} FROM ${table(f.sharing.invitation)} r WHERE tenant_id=? AND revoked_at IS NULL AND consumed_at IS NULL ORDER BY CAST(resource_id AS text)${col},invitation_id${s.order} LIMIT ${remaining + 1}`,
+		const invites = await invite.query(
+			`SELECT ${invite.sql},revoked_at,consumed_at FROM ${table(f.sharing.invitation)} r WHERE tenant_id=? AND revoked_at IS NULL AND consumed_at IS NULL ORDER BY CAST(resource_id AS text)${col},invitation_id${s.order} LIMIT ${remaining + 1}`,
 			[t],
 		);
 		requireFact(invites.length <= remaining, "unsupported");
@@ -283,12 +633,17 @@ export async function discover(s: Session, m: Mandate): Promise<Work | undefined
 	}
 	for (const [f, invites] of inventory) {
 		const a = f.sharing;
-		const scoped = [t, f.family];
-		for (const r of [a.importReceipt, a.lifecycle])
-			requireFact(
-				!(await q(`SELECT 1 FROM ${table(r)} WHERE tenant_id=? LIMIT 1`, [t])).length,
-				"unsupported",
-			);
+		const scoped: [string, string] = [t, f.family];
+		requireFact(
+			!(await q(`SELECT 1 FROM ${table(a.importReceipt)} WHERE tenant_id=? LIMIT 1`, [t])).length &&
+				!(
+					await q(
+						`SELECT 1 FROM ${table(a.lifecycle)} WHERE tenant_id=? AND operation NOT IN ('delete','move') LIMIT 1`,
+						[t],
+					)
+				).length,
+			"unsupported",
+		);
 		requireFact(
 			!(
 				await q(
@@ -299,7 +654,6 @@ export async function discover(s: Session, m: Mandate): Promise<Work | undefined
 			"owned",
 		);
 		for (const row of invites) {
-			if (!s.pg) strictSqliteOpaque(row.inv_hex, row.invitation_id);
 			requireSupportedInvitation(row);
 		}
 		// Retained records remain inert only when their original generation proof survives.
@@ -313,37 +667,41 @@ export async function discover(s: Session, m: Mandate): Promise<Work | undefined
 				)
 			).length,
 		);
+		await actionEvidence(s, f, scoped);
+		// Resource deletion cascades native invitations, but both journal links
+		// must still identify the exact invitation in the retained audit trail.
 		requireFact(
 			!(
 				await q(
-					`SELECT 1 FROM ${table(a.audit)} e WHERE e.tenant_id=? AND e.action<>'resource.initialized'
- AND NOT EXISTS (SELECT 1 FROM ${rec.action} x WHERE x.tenant_id=CAST(e.tenant_id AS text) AND x.family=? AND x.resource_id=CAST(e.resource_id AS text) AND x.state='committed' AND x.event_id=e.event_id AND x.incarnation=e.incarnation_id AND x.actor=e.actor_id AND x.native_key=e.idempotency_key) LIMIT 1`,
+					`SELECT 1 FROM ${rec.invitation} x WHERE x.tenant_id=? AND x.family=?
+ AND (NOT EXISTS (SELECT 1 FROM ${rec.action} issued
+ JOIN ${table(a.audit)} origin ON ${probeNative(f, "origin")} AND origin.event_id=issued.event_id
+ AND origin.incarnation_id=x.incarnation AND origin.action='invitation.issued' AND origin.invitation_id=x.invitation_id
+ WHERE issued.tenant_id=x.tenant_id AND issued.family=x.family AND issued.resource_id=x.resource_id
+ AND issued.namespace='mutation' AND issued.native_key=x.issue_key AND issued.kind='issueInvitation'
+ AND issued.incarnation=x.incarnation AND issued.state='committed'
+ AND issued.actor=x.issuer AND issued.actor_generation=x.issuer_generation
+ AND issued.subject_id=x.recipient AND issued.subject_generation=x.recipient_generation)
+ OR (x.settlement IS NOT NULL AND NOT EXISTS (SELECT 1 FROM ${rec.action} settled
+ JOIN ${table(a.audit)} e ON ${probeNative(f, "e")} AND e.event_id=settled.event_id
+ AND e.idempotency_key=settled.native_key AND e.incarnation_id=x.incarnation AND e.invitation_id=x.invitation_id
+ WHERE settled.tenant_id=x.tenant_id AND settled.family=x.family AND settled.resource_id=x.resource_id
+ AND settled.namespace='mutation' AND settled.state='committed' AND settled.incarnation=x.incarnation
+ AND settled.event_id=x.settlement AND e.actor_type='user' AND e.actor_id=settled.actor
+ AND ((settled.kind='revokeInvitation' AND e.action='invitation.revoked' AND settled.target=x.invitation_id
+ AND e.subject_type IS NULL AND e.subject_id IS NULL)
+ OR (settled.kind IN ('consumeInvitation','acceptInvitation') AND e.action='invitation.consumed'
+ AND settled.subject_id=x.recipient AND settled.subject_generation=x.recipient_generation
+ AND settled.actor=x.recipient AND settled.actor_generation=x.recipient_generation
+ AND e.subject_type='user' AND e.subject_id=settled.subject_id))))) LIMIT 1`,
 					scoped,
 				)
 			).length,
 		);
-		// Original native keys must already have been fenced by their issuing transaction.
 		requireFact(
 			!(
 				await q(
-					`SELECT 1 FROM ${table(a.idempotency)} n WHERE n.tenant_id=? AND NOT EXISTS
- (SELECT 1 FROM ${rec.action} x WHERE x.tenant_id=CAST(n.tenant_id AS text) AND x.family=? AND x.resource_id=CAST(n.resource_id AS text) AND x.namespace='mutation' AND x.native_key=n.idempotency_key AND x.native_fingerprint=n.idempotency_fingerprint AND x.state='committed' AND x.result_revision=CAST(n.resulting_sharing_revision AS text)) LIMIT 1`,
-					scoped,
-				)
-			).length,
-		);
-		requireFact(
-			!(
-				await q(
-					`SELECT 1 FROM ${rec.action} x WHERE tenant_id=? AND family=? AND (state<>'committed' OR NOT EXISTS (SELECT 1 FROM ${table(a.audit)} e WHERE CAST(e.tenant_id AS text)=x.tenant_id AND CAST(e.resource_id AS text)=x.resource_id AND e.event_id=x.event_id AND e.incarnation_id=x.incarnation AND e.actor_id=x.actor AND e.idempotency_key=x.native_key)) LIMIT 1`,
-					scoped,
-				)
-			).length,
-		);
-		requireFact(
-			!(
-				await q(
-					`SELECT 1 FROM ${rec.invitation} x WHERE tenant_id=? AND family=? AND settlement IS NULL AND NOT EXISTS (SELECT 1 FROM ${table(a.invitation)} i WHERE CAST(i.tenant_id AS text)=x.tenant_id AND CAST(i.resource_id AS text)=x.resource_id AND i.invitation_id=x.invitation_id AND i.revoked_at IS NULL AND i.consumed_at IS NULL) LIMIT 1`,
+					`SELECT 1 FROM ${rec.invitation} x WHERE tenant_id=? AND family=? AND settlement IS NULL AND NOT EXISTS (SELECT 1 FROM ${table(a.invitation)} i WHERE ${probeNative(f, "i")} AND i.invitation_id=x.invitation_id AND i.revoked_at IS NULL AND i.consumed_at IS NULL) LIMIT 1`,
 					scoped,
 				)
 			).length,
@@ -352,7 +710,7 @@ export async function discover(s: Session, m: Mandate): Promise<Work | undefined
 			!(
 				await q(
 					`SELECT 1 FROM ${rec.invitation} x JOIN ${table(a.invitation)} i
- ON CAST(i.tenant_id AS text)=x.tenant_id AND CAST(i.resource_id AS text)=x.resource_id
+ ON ${probeNative(f, "i")}
  AND i.invitation_id=x.invitation_id AND i.revoked_at IS NULL AND i.consumed_at IS NULL
  WHERE x.tenant_id=? AND x.family=? AND x.settlement IS NOT NULL LIMIT 1`,
 					scoped,
@@ -366,20 +724,19 @@ export async function discover(s: Session, m: Mandate): Promise<Work | undefined
 				await q(
 					`SELECT 1 FROM ${table(a.invitation)} i
  WHERE i.tenant_id=? AND (i.revoked_at IS NOT NULL OR i.consumed_at IS NOT NULL)
- AND (i.recipient_email IS NOT NULL OR (i.revoked_at IS NOT NULL AND i.consumed_at IS NOT NULL)
- OR NOT EXISTS (SELECT 1 FROM ${rec.invitation} x
+ AND (i.recipient_email IS NOT NULL OR NOT EXISTS (SELECT 1 FROM ${rec.invitation} x
  JOIN ${table(a.owner)} o ON o.tenant_id=i.tenant_id AND o.resource_id=i.resource_id AND o.incarnation_id=x.incarnation
- JOIN ${rec.action} issued ON issued.tenant_id=x.tenant_id AND issued.family=x.family AND issued.resource_id=x.resource_id
- AND issued.namespace='mutation' AND issued.native_key=x.issue_key AND issued.kind='issueInvitation' AND issued.incarnation=x.incarnation
- AND issued.actor=x.issuer AND issued.actor_generation=x.issuer_generation AND issued.subject_id=x.recipient AND issued.subject_generation=x.recipient_generation
- JOIN ${table(a.audit)} origin ON origin.tenant_id=i.tenant_id AND origin.resource_id=i.resource_id AND origin.event_id=issued.event_id
- AND origin.invitation_id=i.invitation_id AND origin.action='invitation.issued'
  JOIN ${table(a.audit)} e ON e.tenant_id=i.tenant_id AND e.resource_id=i.resource_id AND e.event_id=x.settlement
  AND e.incarnation_id=x.incarnation AND e.invitation_id=i.invitation_id
- WHERE x.tenant_id=CAST(i.tenant_id AS text) AND x.family=? AND x.resource_id=CAST(i.resource_id AS text)
+ WHERE ${probeJournal(f, "i")} AND x.family=?
  AND x.invitation_id=i.invitation_id AND i.created_by_type='user' AND i.recipient_subject_type='user'
  AND x.issuer=i.created_by_id AND x.recipient=i.recipient_subject_id
- AND e.action=CASE WHEN i.revoked_at IS NULL THEN 'invitation.consumed' ELSE 'invitation.revoked' END)) LIMIT 1`,
+ AND ((i.revoked_at IS NOT NULL AND i.consumed_at IS NULL AND e.action='invitation.revoked'
+ AND i.revoked_by_type='user' AND i.revoked_by_id=e.actor_id
+ AND i.consumed_by_type IS NULL AND i.consumed_by_id IS NULL)
+ OR (i.consumed_at IS NOT NULL AND i.revoked_at IS NULL AND e.action='invitation.consumed'
+ AND i.consumed_by_type='user' AND i.consumed_by_id=e.subject_id AND i.consumed_by_id=x.recipient
+ AND i.revoked_by_type IS NULL AND i.revoked_by_id IS NULL)))) LIMIT 1`,
 					scoped,
 				)
 			).length,
@@ -413,16 +770,17 @@ export async function discover(s: Session, m: Mandate): Promise<Work | undefined
  AND ${opaqueSql(s, grantId, false)}
  AND ${opaqueSql(s, "o.subject_id")} AND ${opaqueSql(s, "o.incarnation_id")}
  AND r.created_by_type='user' AND ${opaqueSql(s, "r.created_by_id")}
- AND EXISTS (${grantEvidence(s, f)}
- AND x.tenant_id=CAST(r.tenant_id AS text) AND x.resource_id=CAST(r.resource_id AS text)
- AND x.incarnation=o.incarnation_id AND x.actor=r.created_by_id AND x.subject_id=r.subject_id)) LIMIT 1`,
-					[t, id, f.family, String(m.expectedGeneration)],
+ AND EXISTS (${grantEvidence(s, f, true)}
+ AND x.tenant_id=? AND ${probeNative(f, "r")} AND a.tenant_id=r.tenant_id AND a.resource_id=r.resource_id
+ AND x.incarnation=o.incarnation_id)) LIMIT 1`,
+					[t, id, f.family, String(m.expectedGeneration), String(m.expectedGeneration), t],
 				)
 			).length,
 		);
 		if (!s.pg) await checkSqliteGrantIds(s, f, t, id);
 		for (const row of invites) {
-			const resourceId = readOpaque(s, row.id, row.id_hex);
+			const resourceId = row.id;
+			opaque(resourceId);
 			const snapshot = await resource(s, f, t, resourceId, false);
 			if (
 				(await invitation(s, f, m, resourceId, snapshot.incarnation, row)) &&
@@ -434,13 +792,17 @@ export async function discover(s: Session, m: Mandate): Promise<Work | undefined
 
 	// Preserve family order and prefer a member within each family.
 	for (const [f] of inventory) {
-		const [member] = await q(
-			`SELECT CAST(resource_id AS text) AS id,created_by_type,created_by_id${s.pg ? "" : ", hex(CAST(resource_id AS text)) AS id_hex, hex(created_by_id) AS actor_hex"} FROM ${table(f.sharing.member)} r WHERE tenant_id=? AND subject_type='user' AND subject_id=? ORDER BY CAST(resource_id AS text)${s.order} LIMIT 1`,
+		const fields = s.textColumns(["id", "created_by_type", "created_by_id"], [], {
+			id: "CAST(resource_id AS text)",
+		});
+		const [member] = await fields.query(
+			`SELECT ${fields.sql} FROM ${table(f.sharing.member)} r WHERE tenant_id=? AND subject_type='user' AND subject_id=? ORDER BY CAST(resource_id AS text)${s.order} LIMIT 1`,
 			[t, id],
 		);
 		let planned = plannedInvites.get(f);
 		if (member) {
-			const memberId = readOpaque(s, member.id, member.id_hex);
+			const memberId = member.id;
+			opaque(memberId);
 			planned = { snapshot: await resource(s, f, t, memberId, false), target: id };
 		}
 		if (planned) {
@@ -492,14 +854,15 @@ export async function lockResource(s: Session, m: Mandate, w: Work) {
 	);
 	const where =
 		w.kind === "revokeMember" ? "subject_type='user' AND subject_id=?" : "invitation_id=?";
-	const columns =
+	const fields =
 		w.kind === "revokeMember"
-			? `subject_id,created_by_type,created_by_id${s.pg ? "" : ", hex(created_by_id) AS actor_hex"}`
-			: `${invitationFields}${s.pg ? "" : invitationBytes}`;
+			? s.textColumns(["created_by_type", "created_by_id"])
+			: s.textColumns(invitationFields, nullableInvitationFields);
+	const dates = w.kind === "revokeMember" ? "" : ",revoked_at,consumed_at";
 	const rel = w.kind === "revokeMember" ? w.family.sharing.member : w.family.sharing.invitation;
 	return one(
-		await s.q(
-			`SELECT ${columns} FROM ${table(rel)} r WHERE ${resourceKey} AND ${where} LIMIT 2${s.update}`,
+		await fields.query(
+			`SELECT ${fields.sql}${dates} FROM ${table(rel)} r WHERE ${resourceKey} AND ${where} LIMIT 2${s.update}`,
 			[m.tenantId, w.id, w.target],
 		),
 		"conflict",
@@ -546,9 +909,10 @@ export async function complete(s: Session, m: Mandate, w: Work, revision: string
 			after.incarnation === w.incarnation,
 	);
 	const key = [m.tenantId, w.id, w.key];
+	const receiptFields = s.textColumns(["idempotency_fingerprint"]);
 	const receipt = one(
-		await q(
-			`SELECT CAST(resulting_sharing_revision AS text) AS rev,idempotency_fingerprint FROM ${table(a.idempotency)} WHERE ${resourceKey} AND idempotency_key=?`,
+		await receiptFields.query(
+			`SELECT CAST(resulting_sharing_revision AS text) AS rev,${receiptFields.sql} FROM ${table(a.idempotency)} WHERE ${resourceKey} AND idempotency_key=?`,
 			key,
 		),
 	);
@@ -557,17 +921,25 @@ export async function complete(s: Session, m: Mandate, w: Work, revision: string
 			typeof receipt.idempotency_fingerprint === "string" &&
 			receipt.idempotency_fingerprint.length > 0,
 	);
+	const eventFields = s.textColumns(
+		["event_id", "incarnation_id", "actor_id", "actor_type", "action"],
+		["subject_id", "subject_type", "invitation_id", "from_tenant_id", "to_tenant_id"],
+	);
 	const event = one(
-		await q(
-			`SELECT event_id,incarnation_id,actor_id,actor_type,subject_id,subject_type,invitation_id,action,${s.pg ? "CAST(delivery_xid AS text)" : "delivery_seq"} AS position${s.pg ? "" : ", hex(event_id) AS event_hex"} FROM ${table(a.audit)} WHERE ${resourceKey} AND idempotency_key=? LIMIT 2`,
+		await eventFields.query(
+			`SELECT ${eventFields.sql},${s.pg ? "CAST(delivery_xid AS text)" : "delivery_seq"} AS position FROM ${table(a.audit)} WHERE ${resourceKey} AND idempotency_key=? LIMIT 2`,
 			key,
 		),
 	);
-	const eventId = readOpaque(s, event.event_id, event.event_hex);
+	if (event.invitation_id !== null) opaque(event.invitation_id, "invitation");
+	const eventId = event.event_id;
+	opaque(eventId, MAX_AUDIT_EVENT_ID_LENGTH);
 	requireFact(
 		event.actor_type === "user" &&
 			event.actor_id === m.actor &&
 			event.incarnation_id === w.incarnation &&
+			event.from_tenant_id === null &&
+			event.to_tenant_id === null &&
 			(s.pg ? event.position !== null : event.position === null),
 	);
 	const target = [m.tenantId, w.id, w.target];
@@ -587,23 +959,28 @@ export async function complete(s: Session, m: Mandate, w: Work, revision: string
 			).length,
 		);
 	} else {
-		requireFact(event.action === "invitation.revoked" && event.invitation_id === w.target);
+		requireFact(
+			event.action === "invitation.revoked" &&
+				event.subject_type === null &&
+				event.subject_id === null &&
+				event.invitation_id === w.target,
+		);
 		one(
 			await q(
-				`SELECT 1 FROM ${table(a.invitation)} WHERE ${resourceKey} AND invitation_id=? AND consumed_at IS NULL AND revoked_at IS NOT NULL AND revoked_by_type='user' AND revoked_by_id=?`,
+				`SELECT 1 FROM ${table(a.invitation)} WHERE ${resourceKey} AND invitation_id=? AND consumed_at IS NULL AND consumed_by_type IS NULL AND consumed_by_id IS NULL AND revoked_at IS NOT NULL AND revoked_by_type='user' AND revoked_by_id=?`,
 				[...target, m.actor],
 			),
 		);
 		one(
 			await q(
-				`UPDATE ${rec.invitation} SET settlement=? WHERE tenant_id=? AND family=? AND resource_id=? AND incarnation=? AND invitation_id=? AND settlement IS NULL RETURNING invitation_id`,
+				`UPDATE ${rec.invitation} SET settlement=? WHERE tenant_id=? AND family=? AND resource_id=? AND incarnation=? AND invitation_id=? AND settlement IS NULL RETURNING 1`,
 				[eventId, m.tenantId, f.family, w.id, w.incarnation, w.target],
 			),
 		);
 	}
 	one(
 		await q(
-			`INSERT INTO ${rec.action} VALUES (?,?,?,'mutation',?,?,?,?,CAST(? AS bigint),?,CAST(? AS bigint),?,?,CAST(? AS bigint),?,?,'committed',?,?,?) ON CONFLICT DO NOTHING RETURNING native_key`,
+			`INSERT INTO ${rec.action} VALUES (?,?,?,'mutation',?,?,?,?,CAST(? AS bigint),?,CAST(? AS bigint),?,?,CAST(? AS bigint),?,?,'committed',?,?,?) ON CONFLICT DO NOTHING RETURNING 1`,
 			[
 				m.tenantId,
 				f.family,

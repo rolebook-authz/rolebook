@@ -26,14 +26,37 @@ export function decimal(value: unknown, zero = false): bigint {
 	requireFact(n <= max && (zero || n > 0n));
 	return n;
 }
-export function opaque(value: unknown): asserts value is string {
+export function opaque(
+	value: unknown,
+	bound: number | "invitation" = 128,
+): asserts value is string {
 	requireFact(
 		wellFormed(value) &&
-			value.length <= 128 &&
+			value.length <= (bound === "invitation" ? 128 : bound) &&
+			(bound !== "invitation" || !value.includes(".")) &&
 			!value.includes("\0") &&
 			!value.startsWith("\uFEFF"),
 	);
 }
+
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+// SQLite may return replacement characters for malformed TEXT. Check the
+// original bytes before trusting a value or binding it back to SQL.
+function strictSqliteText(hex: unknown, actual: unknown): string {
+	requireFact(
+		typeof hex === "string" && typeof actual === "string" && hex.length > 0 && hex.length % 2 === 0,
+	);
+	let decoded: string;
+	try {
+		decoded = utf8.decode(Buffer.from(hex, "hex"));
+	} catch {
+		throw new Refusal("unproven");
+	}
+	requireFact(decoded === actual);
+	return decoded;
+}
+
 export function bytes(a: string, b: string) {
 	return Buffer.compare(Buffer.from(a), Buffer.from(b));
 }
@@ -61,6 +84,12 @@ export interface Session {
 	readonly q: InspectionQuery;
 	readonly rec: Record<Relation, string>;
 	readonly pg: boolean;
+	readonly strictSqliteText: typeof strictSqliteText;
+	readonly textColumns: (
+		required: readonly string[],
+		nullable?: readonly string[],
+		expressions?: Readonly<Record<string, string>>,
+	) => { readonly sql: string; readonly query: InspectionQuery };
 	readonly share: string;
 	readonly update: string;
 	readonly order: string;
@@ -82,7 +111,7 @@ const definitions = {
 	account_claim: "subject_id account_digest account operation_id | subject_id account_digest",
 	job: "tenant_id subject_id old_generation+ origin operation_id fingerprint intent old_m? old_u? next_m? next_u? proof actor actor_generation+ state revision+ started_at | tenant_id operation_id",
 	action:
-		"tenant_id family resource_id namespace native_key operation_id digest actor actor_generation+ subject_id subject_generation+ incarnation version expected_revision# kind target state result_revision event_id native_fingerprint | tenant_id family resource_id namespace native_key | tenant_id operation_id family resource_id incarnation kind target expected_revision",
+		"tenant_id family resource_id namespace native_key operation_id digest actor actor_generation+ subject_id subject_generation+ incarnation version expected_revision# kind target state result_revision? event_id? native_fingerprint? | tenant_id family resource_id namespace native_key | tenant_id operation_id family resource_id incarnation kind target expected_revision",
 	invitation:
 		"tenant_id family resource_id incarnation invitation_id issuer issuer_generation+ recipient recipient_generation+ issue_key settlement? | tenant_id family resource_id incarnation invitation_id",
 } as const;
@@ -97,21 +126,46 @@ export function session(c: CapturedBinding, driver: InspectionQuery): Session {
 			schema: pg ? "rolebook_reconciliation" : "main",
 			name: `rblm_rec_${role}`,
 		});
+	const q: InspectionQuery = async (sql, values) => {
+		let index = 0;
+		const text = pg ? sql.replaceAll("?", () => `$${++index}`) : sql;
+		const rows = await driver(text, values);
+		requireFact(Array.isArray(rows));
+		return rows;
+	};
+	// Keep the projection and byte checks together. Only SQL NULL in a nullable
+	// column may bypass decoding. Expressions are internal SQL, including casts
+	// whose exact result must also be the input to hex().
+	const textColumns: Session["textColumns"] = (required, nullable = [], expressions = {}) => {
+		const names = [...required, ...nullable];
+		const fields = names.map((name) =>
+			expressions[name] ? `${expressions[name]} AS ${name}` : name,
+		);
+		if (!pg)
+			for (const name of names) fields.push(`hex(${expressions[name] ?? name}) AS ${name}_hex`);
+		const query: InspectionQuery = async (statement, values) => {
+			const rows = await q(statement, values);
+			if (!pg)
+				for (const row of rows)
+					for (const name of names) {
+						if (row[name] === null && nullable.includes(name)) continue;
+						strictSqliteText(row[`${name}_hex`], row[name]);
+					}
+			return rows;
+		};
+		return { sql: fields.join(","), query };
+	};
 	return Object.freeze({
 		c,
 		pg,
+		strictSqliteText,
 		rec: Object.freeze(rec),
 		share: pg ? " FOR SHARE OF r" : "",
 		update: pg ? " FOR UPDATE OF r" : "",
 		order: pg ? ' COLLATE pg_catalog."C", r.ctid' : " COLLATE BINARY",
 		now: pg ? "CAST(pg_catalog.clock_timestamp() AS text)" : "strftime('%Y-%m-%dT%H:%M:%fZ','now')",
-		q: async (sql: string, values: readonly string[]) => {
-			let index = 0;
-			const text = pg ? sql.replaceAll("?", () => `$${++index}`) : sql;
-			const rows = await driver(text, values);
-			requireFact(Array.isArray(rows));
-			return rows;
-		},
+		q,
+		textColumns,
 	});
 }
 
@@ -155,17 +209,27 @@ export function layout(s: Session) {
 			columns.push(
 				`CHECK (origin IN ('active','retired') AND intent IN ('replace','remove','rejoin') AND ((state${eq}'pending' AND revision${eq}1) OR (state IN ('retired','rebound','superseded') AND revision${eq}2)))`,
 			);
-		if (name === "action") columns.push(`CHECK (state${eq}'committed')`);
+		if (name === "action")
+			columns.push(
+				`CHECK ((namespace${eq}'mutation' AND kind NOT IN ('delete','move'))
+ OR (namespace${eq}'lifecycle:delete' AND kind${eq}'delete')
+ OR (namespace${eq}'lifecycle:move' AND kind${eq}'move'))`,
+				`CHECK ((state IN ('pending','void') AND result_revision IS NULL AND event_id IS NULL AND native_fingerprint IS NULL)
+ OR (state${eq}'committed' AND result_revision IS NOT NULL AND native_fingerprint IS NOT NULL
+ AND result_revision${ne}'' AND native_fingerprint${ne}''
+ AND ((event_id IS NOT NULL AND event_id${ne}'') OR (event_id IS NULL AND namespace${eq}'mutation'
+ AND kind${eq}'transferOwnership' AND result_revision${eq}CAST(expected_revision AS ${s.pg ? "pg_catalog.text" : "text"})))))`,
+			);
 		if (name === "history") columns.push("CHECK (phase IN ('admit','retire','block','rejoin'))");
 		const target = s.rec[name];
-		statements.push(`CREATE TABLE ${target} (${columns.join(", ")})${s.pg ? "" : " STRICT"}`);
+		statements.push(
+			`CREATE TABLE ${target} (${columns.join(", ")})${s.pg ? "" : " STRICT, WITHOUT ROWID"}`,
+		);
 		if (name === "job")
 			statements.push(
 				`CREATE UNIQUE INDEX ${s.pg ? "" : "main."}rblm_rec_job_one_pending ON ${s.pg ? target : "rblm_rec_job"} (tenant_id,subject_id) WHERE ${s.pg ? "state OPERATOR(pg_catalog.=) 'pending'::pg_catalog.text" : "state='pending'"}`,
 			);
-		const immutable = ["arming", "history", "tenure_claim", "account_claim", "action"].includes(
-			name,
-		);
+		const immutable = ["arming", "history", "tenure_claim", "account_claim"].includes(name);
 		const events = immutable ? ["DELETE", "UPDATE"] : ["DELETE"];
 		if (s.pg)
 			statements.push(
@@ -183,15 +247,19 @@ export function layout(s: Session) {
 					? ["current_u", "proposed_u", "state", "revision"]
 					: name === "job"
 						? ["state", "revision"]
-						: name === "invitation"
-							? ["settlement"]
-							: ["revision"];
+						: name === "action"
+							? ["state", "result_revision", "event_id", "native_fingerprint"]
+							: name === "invitation"
+								? ["settlement"]
+								: ["revision"];
 			const fixed = (fields as string)
 				.replaceAll(/[+#?]/g, "")
 				.split(" ")
 				.filter((field) => !mutable.includes(field));
 			const changed = fixed.map((field) => `OLD.${field} IS DISTINCT FROM NEW.${field}`);
 			if (name === "job") changed.push(`OLD.state${ne}'pending' OR NEW.state${eq}'pending'`);
+			if (name === "action")
+				changed.push(`OLD.state${ne}'pending' OR NEW.state NOT IN ('committed','void')`);
 			if (name === "invitation")
 				changed.push("OLD.settlement IS NOT NULL OR NEW.settlement IS NULL");
 			if (name === "tenant_counter" || name === "account_head" || name === "job")

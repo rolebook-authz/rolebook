@@ -69,7 +69,25 @@ export async function profile(s: Session) {
 	const { control, families } = catalog;
 	for (const rel of catalog.relations) {
 		if (rel.content !== "exact_registration" && rel.content !== "migration_seed") continue;
-		const rows = await s.q(`SELECT * FROM ${table(rel)} LIMIT ${families.length + 1}`, []);
+		const fields = s.pg
+			? { sql: "*", query: s.q }
+			: rel.role === "control_tenantKeyCodec"
+				? s.textColumns(["profile_id", "state"], ["codec"])
+				: rel.role === "control_descriptorProfile"
+					? s.textColumns([
+							"descriptor_binding",
+							"resource_type",
+							"profile_id",
+							"sharing_table_prefix",
+						])
+					: rel.role === "descriptor_hierarchy_binding"
+						? s.textColumns(["profile_id", "sharing_table_prefix"])
+						: s.textColumns(["descriptor_binding", "sharing_table_prefix"]);
+		const version = !s.pg && rel.role === "control_tenantKeyCodec" ? ",version" : "";
+		const rows = await fields.query(
+			`SELECT ${fields.sql}${version} FROM ${table(rel)} LIMIT ${families.length + 1}`,
+			[],
+		);
 		if (rel.role === "control_tenantKeyCodec") {
 			const row = one(rows);
 			requireFact(
@@ -137,7 +155,8 @@ export async function barrier(s: Session, tenant: string, exclusive: boolean) {
 	await q(`INSERT INTO ${b} (tenant_id,revision) VALUES (?,0) ON CONFLICT (tenant_id) DO NOTHING`, [
 		tenant,
 	]);
-	const fields = "CAST(revision AS text) AS rev,enrollment_lifecycle";
+	const fields =
+		"CAST(revision AS text) AS rev,CASE WHEN enrollment_lifecycle IS NULL THEN 1 ELSE 0 END AS idle";
 	const row = one(
 		await q(
 			exclusive
@@ -148,7 +167,7 @@ export async function barrier(s: Session, tenant: string, exclusive: boolean) {
 		"exhausted",
 	);
 	decimal(row.rev, true);
-	requireFact(row.enrollment_lifecycle === null, "unsupported");
+	requireFact(String(row.idle) === "1", "unsupported");
 	for (const rel of [tables.admission, tables.groupGraph])
 		requireFact(
 			!(await q(`SELECT 1 FROM ${table(rel)} r WHERE tenant_id=? LIMIT 1${s.share}`, [tenant]))
@@ -160,8 +179,21 @@ export async function barrier(s: Session, tenant: string, exclusive: boolean) {
 async function anchor(s: Session) {
 	const { q, c } = s;
 	const { ledger: l } = c;
+	const fields = s.textColumns([
+		"deployment_id",
+		"ledger_schema",
+		"deployment_table",
+		"families_table",
+		"bindings_table",
+		"source",
+		"catalog",
+	]);
+	const oids = s.pg ? ",deployment_oid,families_oid,bindings_oid" : "";
 	const row = one(
-		await q(`SELECT * FROM ${namespace(c.dialect)}."rblm_deployment_anchor" LIMIT 2`, []),
+		await fields.query(
+			`SELECT singleton,format_version,${fields.sql}${oids} FROM ${namespace(c.dialect)}."rblm_deployment_anchor" LIMIT 2`,
+			[],
+		),
 	);
 	requireFact(
 		String(row.singleton) === "1" &&
@@ -183,8 +215,11 @@ async function anchor(s: Session) {
 		}
 }
 async function deployment(s: Session, lock: string) {
-	const { q, c } = s;
-	const d = one(await q(`SELECT * FROM ${c.ledger.deployment.sql} r LIMIT 2${lock}`, []));
+	const { c } = s;
+	const header = s.textColumns(["deployment_id", "status", "source", "catalog"]);
+	const d = one(
+		await header.query(`SELECT ${header.sql} FROM ${c.ledger.deployment.sql} r LIMIT 2${lock}`, []),
+	);
 	requireFact(
 		d.deployment_id === c.deploymentId &&
 			d.status === "enrolled" &&
@@ -192,8 +227,9 @@ async function deployment(s: Session, lock: string) {
 			d.catalog === c.expectedCatalog,
 	);
 	const families = c.catalog.families;
-	const rows = await q(
-		`SELECT * FROM ${c.ledger.families.sql} r ORDER BY family${s.order} LIMIT ${families.length + 1}${lock}`,
+	const fields = s.textColumns(["deployment_id", "family", "status", "storage"]);
+	const rows = await fields.query(
+		`SELECT ${fields.sql} FROM ${c.ledger.families.sql} r ORDER BY family${s.order} LIMIT ${families.length + 1}${lock}`,
 		[],
 	);
 	requireFact(rows.length === families.length);
@@ -267,8 +303,17 @@ function captureWitness(value: EnrollmentWitness): EnrollmentWitness {
 }
 export async function verifyDeployment(s: Session, seal: Seal, offline = false) {
 	await anchor(s);
+	const arming = s.textColumns([
+		"deployment_id",
+		"restore_epoch",
+		"sha256_digest",
+		"layout_digest",
+	]);
 	const row = one(
-		await s.q(`SELECT *,CAST(initial_count AS text) AS n FROM ${s.rec.arming} LIMIT 2`, []),
+		await arming.query(
+			`SELECT singleton,format_version,${arming.sql},CAST(initial_count AS text) AS n FROM ${s.rec.arming} LIMIT 2`,
+			[],
+		),
 	);
 	requireFact(
 		row.restore_epoch === seal.epoch &&
@@ -297,8 +342,9 @@ export async function verifyDeployment(s: Session, seal: Seal, offline = false) 
 			)
 		).length,
 	);
-	const rows = await s.q(
-		`SELECT tenant_id,subject_id,tenure,account FROM ${s.rec.history} WHERE generation=1 AND phase='admit' ORDER BY tenant_id,subject_id LIMIT 100001`,
+	const history = s.textColumns(["tenant_id", "subject_id"], ["tenure", "account"]);
+	const rows = await history.query(
+		`SELECT ${history.sql} FROM ${s.rec.history} WHERE generation=1 AND phase='admit' ORDER BY tenant_id,subject_id LIMIT 100001`,
 		[],
 	);
 	requireFact(
@@ -364,8 +410,13 @@ export function planReconciliation(c: CapturedBinding, epoch: string) {
 						) {
 							requireFact(!(await q(`SELECT 1 FROM ${table(r)} LIMIT 1`, [])).length);
 						}
-					const rows = await q(
-						`SELECT *,CAST(generation AS text) AS g,membership_incarnation AS tenure,user_incarnation AS account FROM ${c.ledger.bindings.sql} ORDER BY tenant_id,subject_id LIMIT 100001`,
+					const bindings = s.textColumns(
+						["deployment_id", "tenant_id", "subject_id", "subject_type", "mode", "state"],
+						["tenure", "account"],
+						{ tenure: "membership_incarnation", account: "user_incarnation" },
+					);
+					const rows = await bindings.query(
+						`SELECT ${bindings.sql},CAST(generation AS text) AS g FROM ${c.ledger.bindings.sql} ORDER BY tenant_id,subject_id LIMIT 100001`,
 						[],
 					);
 					requireFact(rows.length <= 100000);
@@ -401,10 +452,12 @@ export function planReconciliation(c: CapturedBinding, epoch: string) {
 						keys.add(JSON.stringify([t, id]));
 					}
 					const { user, membership: m } = c.source.relations;
-					const sourceRows = await q(
-						m
-							? `SELECT CAST(${quote(m.tenant)} AS text) AS t, CAST(${quote(m.subject)} AS text) AS id FROM ${m.table} LIMIT 100001`
-							: `SELECT CAST(${quote(user.id)} AS text) AS id FROM ${user.table} LIMIT 100001`,
+					const source = s.textColumns(m ? ["t", "id"] : ["id"], [], {
+						...(m ? { t: `CAST(${quote(m.tenant)} AS text)` } : {}),
+						id: `CAST(${quote(m ? m.subject : user.id)} AS text)`,
+					});
+					const sourceRows = await source.query(
+						`SELECT ${source.sql} FROM ${m ? m.table : user.table} LIMIT 100001`,
 						[],
 					);
 					requireFact(sourceRows.length <= 100000);
@@ -418,35 +471,36 @@ export function planReconciliation(c: CapturedBinding, epoch: string) {
 					if (c.source.pinnedTenantId) tenants.add(c.source.pinnedTenantId);
 					for (const sql of layout(s)) await q(sql, []);
 					for (const t of [...tenants].sort(bytes))
-						one(await q(`INSERT INTO ${rec.tenant_counter} VALUES (?,0) RETURNING tenant_id`, [t]));
+						one(await q(`INSERT INTO ${rec.tenant_counter} VALUES (?,0) RETURNING 1`, [t]));
 					for (const id of [...accounts.keys()].sort(bytes)) {
 						const u = accounts.get(id);
 						one(
 							await q(
-								`INSERT INTO ${rec.account_head} VALUES (?,NULLIF(?,''),NULL,'active',0) RETURNING subject_id`,
+								`INSERT INTO ${rec.account_head} VALUES (?,NULLIF(?,''),NULL,'active',0) RETURNING 1`,
 								[id, u ?? ""],
 							),
 						);
 						if (u)
 							one(
-								await q(
-									`INSERT INTO ${rec.account_claim} VALUES (?,?,?,'initial') RETURNING subject_id`,
-									[id, digest("account-claim", [u]), u],
-								),
+								await q(`INSERT INTO ${rec.account_claim} VALUES (?,?,?,'initial') RETURNING 1`, [
+									id,
+									digest("account-claim", [u]),
+									u,
+								]),
 							);
 					}
 					for (const row of rows) {
 						const key = [row.tenant_id as string, row.subject_id as string];
 						one(
 							await q(
-								`INSERT INTO ${rec.history} VALUES (?,?,1,'admit',NULLIF(?,''),NULLIF(?,''),'initial',?,'offline',1,${s.now}) RETURNING subject_id`,
+								`INSERT INTO ${rec.history} VALUES (?,?,1,'admit',NULLIF(?,''),NULLIF(?,''),'initial',?,'offline',1,${s.now}) RETURNING 1`,
 								[...key, String(row.tenure ?? ""), String(row.account ?? ""), initial],
 							),
 						);
 						if (row.tenure)
 							one(
 								await q(
-									`INSERT INTO ${rec.tenure_claim} VALUES (?,?,?,?,1,'initial') RETURNING subject_id`,
+									`INSERT INTO ${rec.tenure_claim} VALUES (?,?,?,?,1,'initial') RETURNING 1`,
 									[...key, digest("tenure-claim", [String(row.tenure)]), String(row.tenure)],
 								),
 							);

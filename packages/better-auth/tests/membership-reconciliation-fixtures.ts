@@ -70,6 +70,7 @@ export async function fixture(
 	dialect: Dialect = "sqlite",
 	options: {
 		single?: boolean;
+		uuidTenant?: string;
 		account?: boolean;
 		families?: number;
 		twoTenants?: boolean;
@@ -77,9 +78,17 @@ export async function fixture(
 		beforeResolve?: (q: InspectionQuery) => Promise<void>;
 		wait?: (delay: number) => Promise<void>;
 		beforeArm?: (q: InspectionQuery) => Promise<void>;
+		armDriver?: (q: InspectionQuery) => InspectionQuery;
+		deploymentId?: string;
+		epoch?: string;
+		otherUser?: string;
 	} = {},
 ) {
 	const postgres = dialect === "postgres";
+	const keyType = options.uuidTenant ? "uuid" : "text";
+	const defaultTenant = options.uuidTenant ?? "t";
+	const deploymentId = options.deploymentId ?? "dep";
+	const epoch = options.epoch ?? "epoch";
 	const scratch = postgres
 		? await createScratchDatabase(`rbrec_${crypto.randomUUID().replaceAll("-", "")}`)
 		: undefined;
@@ -128,8 +137,8 @@ export async function fixture(
 		sharingTablePrefix: `rb_${type}`,
 		...(postgres
 			? {
-					tenantSqlType: "text",
-					resourceSqlType: "text",
+					tenantSqlType: keyType,
+					resourceSqlType: keyType,
 					hierarchyControl: { schema: "ctl", prefix: "ctl" },
 				}
 			: {}),
@@ -138,7 +147,7 @@ export async function fixture(
 	const descriptors = Object.fromEntries(types.map((type) => [type, descriptor(type)]));
 	const c = captureBinding(
 		{
-			deploymentId: "dep",
+			deploymentId,
 			ledger,
 			tenancy: {
 				...(options.single
@@ -164,9 +173,9 @@ export async function fixture(
 		{ dialect, tables: resolveTables(postgres ? { schema: "app" } : undefined) },
 	);
 	const anchor = planDeploymentAnchor(c).compose;
-	const arm = planReconciliation(c, "epoch");
-	const tenants = options.twoTenants ? ["t", "u"] : ["t"];
-	const users = ["alice", "boss", "ben"];
+	const arm = planReconciliation(c, epoch);
+	const tenants = options.twoTenants ? [defaultTenant, "u"] : [defaultTenant];
+	const users = ["alice", "boss", options.otherUser ?? "ben"];
 	let worker: ReturnType<typeof createBunSqliteQueryExecutor> | undefined;
 	async function close() {
 		try {
@@ -189,7 +198,7 @@ export async function fixture(
 		await query(`CREATE TABLE ${app}"user" (id TEXT NOT NULL PRIMARY KEY,account TEXT NOT NULL)`);
 		if (!options.single)
 			await query(
-				`CREATE TABLE ${app}member (tenant TEXT NOT NULL,uid TEXT NOT NULL,tenure TEXT NOT NULL,status TEXT NOT NULL,PRIMARY KEY(tenant,uid))`,
+				`CREATE TABLE ${app}member (tenant ${keyType} NOT NULL,uid TEXT NOT NULL,tenure TEXT NOT NULL,status TEXT NOT NULL,PRIMARY KEY(tenant,uid))`,
 			);
 		for (const id of users) {
 			await query(`INSERT INTO ${app}"user" VALUES (?,?)`, [id, `a-${id}`]);
@@ -204,7 +213,7 @@ export async function fixture(
 			);
 		for (const type of types) {
 			await query(
-				`CREATE TABLE ${resource}${type}s (tenant_id TEXT NOT NULL,id TEXT NOT NULL,version TEXT NOT NULL,PRIMARY KEY(tenant_id,id))`,
+				`CREATE TABLE ${resource}${type}s (tenant_id ${keyType} NOT NULL,id ${keyType} NOT NULL,version TEXT NOT NULL,PRIMARY KEY(tenant_id,id))`,
 			);
 			if (db)
 				await applyResourceSharingMigrations(
@@ -248,7 +257,7 @@ export async function fixture(
 				}
 			await q(
 				`INSERT INTO ${app}rb_deployment VALUES (${postgres ? "$1,'enrolled',$2,$3" : "?,'enrolled',?,?"})`,
-				["dep", c.expectedSource, c.expectedCatalog],
+				[deploymentId, c.expectedSource, c.expectedCatalog],
 			);
 			if (postgres) {
 				const ids = oids as [string, string, string];
@@ -256,14 +265,15 @@ export async function fixture(
 			} else await anchor.bindSqlite(q, names);
 			for (const f of c.catalog.families)
 				await q(
-					`INSERT INTO ${app}rb_family VALUES ('dep',${postgres ? "$1,$2" : "?,?"},'enrolled')`,
-					[f.family, f.expectedStorage],
+					`INSERT INTO ${app}rb_family VALUES (${postgres ? "$1,$2,$3" : "?,?,?"},'enrolled')`,
+					[deploymentId, f.family, f.expectedStorage],
 				);
 			for (const t of tenants)
 				for (const id of users) {
 					await q(
-						`INSERT INTO ${app}rb_binding VALUES ('dep',${postgres ? "$1,'user',$2,$3,1,'active',NULLIF($4,''),NULLIF($5,'')" : "?,'user',?,?,1,'active',NULLIF(?,''),NULLIF(?,'')"})`,
+						`INSERT INTO ${app}rb_binding VALUES (${postgres ? "$1,$2,'user',$3,$4,1,'active',NULLIF($5,''),NULLIF($6,'')" : "?,?,'user',?,?,1,'active',NULLIF(?,''),NULLIF(?,'')"})`,
 						[
+							deploymentId,
 							t,
 							id,
 							c.source.mode,
@@ -286,7 +296,7 @@ export async function fixture(
 		);
 		const seal = await offline(async (q) => {
 			await options.beforeArm?.(q);
-			return arm.arm(q, pinned);
+			return arm.arm(options.armDriver?.(q) ?? q, pinned);
 		});
 		if (db) worker = createBunSqliteQueryExecutor({ filename, maxConnections: 1 });
 		const executor = sql ?? worker;
@@ -387,19 +397,24 @@ export async function fixture(
 						assignments: [],
 					};
 				},
-				async matchesInvitationRecipient() {
-					return false;
+				async matchesInvitationRecipient({ principal, recipient }) {
+					return (
+						recipient.type === "subject" &&
+						recipient.subject.type === "user" &&
+						principal.subject.type === "user" &&
+						principal.subject.id === recipient.subject.id
+					);
 				},
 			},
 			invitationTokens: createHmacInvitationTokens(
 				"rbk1_nnp4djeOc3My1vODidzdtgClbzPdLw1rj9vAlrAg7PE1GnqQb",
 			),
 		});
-		const issuer = removalIssuer("dep", "epoch");
+		const issuer = removalIssuer(deploymentId, epoch);
 		const gate = createMembershipReconciler(c, seal, issuer, sharing, executor);
 		const request = (phase: Phase, extra: Partial<Mandate> = {}): ReconcileRequest => {
 			const mandate: Mandate = {
-				tenantId: "t",
+				tenantId: defaultTenant,
 				subjectId: "alice",
 				operationId: "op",
 				expectedGeneration: 1n,
@@ -431,7 +446,7 @@ export async function fixture(
 		const initialize = async (
 			id = "r",
 			type = "item",
-			tenantId = "t",
+			tenantId = defaultTenant,
 			actor = owner.id as string,
 		) => {
 			await query(`INSERT INTO ${resource}${type}s(tenant_id,id,version) VALUES (?,?,'v1')`, [
@@ -453,7 +468,7 @@ export async function fixture(
 			kind: "grantRole" | "issueInvitation",
 			id = "r",
 			type = "item",
-			tenantId = "t",
+			tenantId = defaultTenant,
 			asIssuer = false,
 			role = "viewer",
 		) => {
@@ -517,6 +532,7 @@ export async function fixture(
 					recipient.id,
 					key,
 				]);
+			return answer.ok ? answer.invitation?.token : undefined;
 		};
 		return {
 			gate,

@@ -15,6 +15,9 @@ import { quote } from "./tables.js";
 
 const key = "tenant_id=? AND subject_id=?";
 const bindingKey = `deployment_id=? AND subject_type='user' AND ${key}`;
+
+const incarnations = ["membership_incarnation", "user_incarnation"];
+
 function claim(value: unknown) {
 	requireFact(value === null || (typeof value === "string" && value.length > 0));
 	return value;
@@ -42,10 +45,11 @@ async function participants(s: Session, m: Mandate, write: boolean) {
 	const revision = decimal(counter.n, true);
 	if (write) requireFact(revision < max, "exhausted");
 	const heads = new Map<string, Row>();
+	const headFields = s.textColumns(["state"], ["current_u", "proposed_u"]);
 	for (const user of ids) {
 		const head = one(
-			await q(
-				`SELECT current_u,proposed_u,state,CAST(revision AS text) AS n FROM ${rec.account_head} r WHERE subject_id=?${write && user === id ? s.update : s.share}`,
+			await headFields.query(
+				`SELECT ${headFields.sql},CAST(revision AS text) AS n FROM ${rec.account_head} r WHERE subject_id=?${write && user === id ? s.update : s.share}`,
 				[user],
 			),
 		);
@@ -69,10 +73,14 @@ async function participants(s: Session, m: Mandate, write: boolean) {
 				.length <= 1,
 		);
 	const subjects = new Map<string, Subject>();
+	const binding = s.textColumns(
+		["mode", "subject_id", "tenant_id", "deployment_id", "subject_type", "state"],
+		incarnations,
+	);
 	for (const uid of ids) {
 		const b = one(
-			await q(
-				`SELECT *,CAST(generation AS text) AS g FROM ${c.ledger.bindings.sql} r WHERE ${bindingKey} LIMIT 2${write && uid === id ? s.update : s.share}`,
+			await binding.query(
+				`SELECT ${binding.sql},CAST(generation AS text) AS g FROM ${c.ledger.bindings.sql} r WHERE ${bindingKey} LIMIT 2${write && uid === id ? s.update : s.share}`,
 				[c.deploymentId, t, uid],
 			),
 		);
@@ -113,10 +121,11 @@ async function participants(s: Session, m: Mandate, write: boolean) {
 	}
 	// History and claims are append-only under immutable triggers. Read without row locks.
 	// Their only new keys are reserved in history → tenure → account order below.
+	const admission = s.textColumns([], ["tenure", "account"]);
 	for (const v of subjects.values()) {
 		const history = one(
-			await q(
-				`SELECT tenure,account,CAST(generation AS text) AS g FROM ${rec.history} r WHERE ${key} AND phase='admit' ORDER BY r.generation DESC LIMIT 1`,
+			await admission.query(
+				`SELECT ${admission.sql},CAST(generation AS text) AS g FROM ${rec.history} r WHERE ${key} AND phase='admit' ORDER BY r.generation DESC LIMIT 1`,
 				[t, v.id],
 			),
 		);
@@ -136,7 +145,7 @@ async function participants(s: Session, m: Mandate, write: boolean) {
 		if (v.u !== null)
 			one(
 				await q(
-					`SELECT subject_id FROM ${rec.account_claim} r WHERE subject_id=? AND account_digest=? AND account=?`,
+					`SELECT 1 FROM ${rec.account_claim} r WHERE subject_id=? AND account_digest=? AND account=?`,
 					[v.id, digest("account-claim", [v.u]), v.u],
 				),
 			);
@@ -156,8 +165,12 @@ export async function inspectJob(s: Session, m: Mandate, phase: Phase) {
 	}
 	// Start and finish hold exclusive B. This is a nonlocking probe, followed
 	// by a unique insert or direct write lock on the job at its final rank.
-	const stored = await q(
-		`SELECT *,CAST(old_generation AS text) AS g,CAST(revision AS text) AS rev FROM ${rec.job} r WHERE tenant_id=? AND operation_id=? LIMIT 2${phase === "step" ? s.share : ""}`,
+	const jobFields = s.textColumns(
+		["operation_id", "fingerprint", "subject_id", "proof", "origin", "intent", "state"],
+		["old_m", "old_u", "next_m", "next_u"],
+	);
+	const stored = await jobFields.query(
+		`SELECT ${jobFields.sql},CAST(old_generation AS text) AS g,CAST(revision AS text) AS rev FROM ${rec.job} r WHERE tenant_id=? AND operation_id=? LIMIT 2${phase === "step" ? s.share : ""}`,
 		[t, op],
 	);
 	const job = stored[0];
@@ -165,8 +178,8 @@ export async function inspectJob(s: Session, m: Mandate, phase: Phase) {
 	const origin = intent === "rejoin" ? "retired" : "active";
 	let prior: string | undefined;
 	for (const user of [id, m.actor]) {
-		const pending = await q(
-			`SELECT operation_id,origin,intent,next_m,next_u,old_m,old_u,CAST(old_generation AS text) AS g,CAST(revision AS text) AS rev
+		const pending = await jobFields.query(
+			`SELECT ${jobFields.sql},CAST(old_generation AS text) AS g,CAST(revision AS text) AS rev
  FROM ${rec.job} WHERE ${key} AND state='pending' LIMIT 2`,
 			[t, user],
 		);
@@ -328,18 +341,19 @@ async function transition(s: Session, m: Mandate, p: Pending, finish: boolean) {
 		one(
 			await q(
 				`UPDATE ${rec.job} SET state='superseded',revision=2
- WHERE ${key} AND old_generation=? AND origin=? AND operation_id=? AND state='pending' AND revision=1 RETURNING operation_id`,
+ WHERE ${key} AND old_generation=? AND origin=? AND operation_id=? AND state='pending' AND revision=1 RETURNING 1`,
 				[t, id, String(g), p.origin, p.prior],
 			),
 			"conflict",
 		);
 	} else {
 		const old = finish ? "reconciling" : p.origin;
+		const updated = s.textColumns(["state"], incarnations);
 		const row = one(
-			await q(
+			await updated.query(
 				`UPDATE ${c.ledger.bindings.sql} SET state=?,generation=CAST(? AS bigint),membership_incarnation=NULLIF(?,''),user_incarnation=NULLIF(?,'')
  WHERE ${bindingKey} AND mode=? AND generation=? AND state=? AND COALESCE(membership_incarnation,'')=? AND COALESCE(user_incarnation,'')=?
- RETURNING state,CAST(generation AS text) AS g,membership_incarnation AS tenure,user_incarnation AS account`,
+ RETURNING ${updated.sql},CAST(generation AS text) AS g`,
 				[
 					state,
 					String(generation),
@@ -360,13 +374,13 @@ async function transition(s: Session, m: Mandate, p: Pending, finish: boolean) {
 		requireFact(
 			row.state === state &&
 				row.g === String(generation) &&
-				row.tenure === tuple.m &&
-				row.account === tuple.u,
+				row.membership_incarnation === tuple.m &&
+				row.user_incarnation === tuple.u,
 		);
 	}
 	one(
 		await q(
-			`INSERT INTO ${rec.history} VALUES (?,?,CAST(? AS bigint),?,NULLIF(?,''),NULLIF(?,''),?,?,?,CAST(? AS bigint),${s.now}) RETURNING operation_id`,
+			`INSERT INTO ${rec.history} VALUES (?,?,CAST(? AS bigint),?,NULLIF(?,''),NULLIF(?,''),?,?,?,CAST(? AS bigint),${s.now}) RETURNING 1`,
 			[
 				t,
 				id,
@@ -449,7 +463,7 @@ export async function block(s: Session, m: Mandate, p: Pending) {
 	if (next.m)
 		one(
 			await q(
-				`INSERT INTO ${rec.tenure_claim} VALUES (?,?,?,?,CAST(? AS bigint),?) ON CONFLICT DO NOTHING RETURNING operation_id`,
+				`INSERT INTO ${rec.tenure_claim} VALUES (?,?,?,?,CAST(? AS bigint),?) ON CONFLICT DO NOTHING RETURNING 1`,
 				[t, id, digest("tenure-claim", [next.m]), next.m, String(g + 1n), op],
 			),
 			"conflict",
@@ -458,21 +472,21 @@ export async function block(s: Session, m: Mandate, p: Pending) {
 		requireFact(decimal(v.head.n, true) < max - 1n, "exhausted");
 		one(
 			await q(
-				`INSERT INTO ${rec.account_claim} VALUES (?,?,?,?) ON CONFLICT DO NOTHING RETURNING operation_id`,
+				`INSERT INTO ${rec.account_claim} VALUES (?,?,?,?) ON CONFLICT DO NOTHING RETURNING 1`,
 				[id, digest("account-claim", [String(next.u)]), String(next.u), op],
 			),
 			"conflict",
 		);
 		one(
 			await q(
-				`UPDATE ${rec.account_head} SET state='frozen',proposed_u=?,revision=revision+1 WHERE subject_id=? AND state='active' AND revision=? RETURNING subject_id`,
+				`UPDATE ${rec.account_head} SET state='frozen',proposed_u=?,revision=revision+1 WHERE subject_id=? AND state='active' AND revision=? RETURNING 1`,
 				[String(next.u), id, String(v.head.n)],
 			),
 		);
 	}
 	one(
 		await q(
-			`INSERT INTO ${rec.job} VALUES (?,?,CAST(? AS bigint),?,?,?,?,NULLIF(?,''),NULLIF(?,''),NULLIF(?,''),NULLIF(?,''),?,?,CAST(? AS bigint),'pending',1,${s.now}) ON CONFLICT DO NOTHING RETURNING operation_id`,
+			`INSERT INTO ${rec.job} VALUES (?,?,CAST(? AS bigint),?,?,?,?,NULLIF(?,''),NULLIF(?,''),NULLIF(?,''),NULLIF(?,''),?,?,CAST(? AS bigint),'pending',1,${s.now}) ON CONFLICT DO NOTHING RETURNING 1`,
 			[
 				t,
 				id,
@@ -509,7 +523,7 @@ export async function publish(s: Session, m: Mandate, p: Pending) {
 	);
 	one(
 		await q(
-			`UPDATE ${rec.job} SET state=?,revision=2 WHERE ${key} AND old_generation=? AND operation_id=? AND fingerprint=? AND state='pending' AND revision=1 RETURNING operation_id`,
+			`UPDATE ${rec.job} SET state=?,revision=2 WHERE ${key} AND old_generation=? AND operation_id=? AND fingerprint=? AND state='pending' AND revision=1 RETURNING 1`,
 			[state, t, id, String(g), op, fingerprint(m)],
 		),
 		"conflict",
@@ -525,8 +539,9 @@ export async function publish(s: Session, m: Mandate, p: Pending) {
 		requireFact(proposed);
 		// The account head was frozen in a prior commit. No new B locks here. Every old tenant
 		// needs its own authorized job. Until the last one finishes even published rows are inert.
-		const rows = await q(
-			`SELECT tenant_id,membership_incarnation,user_incarnation,state,CAST(generation AS text) AS g FROM ${c.ledger.bindings.sql} WHERE deployment_id=? AND subject_type='user' AND subject_id=? LIMIT 100001`,
+		const bindings = s.textColumns(["tenant_id", "state"], incarnations);
+		const rows = await bindings.query(
+			`SELECT ${bindings.sql},CAST(generation AS text) AS g FROM ${c.ledger.bindings.sql} WHERE deployment_id=? AND subject_type='user' AND subject_id=? LIMIT 100001`,
 			[c.deploymentId, id],
 		);
 		requireFact(rows.length && rows.length <= 100000);
@@ -558,8 +573,11 @@ export async function publish(s: Session, m: Mandate, p: Pending) {
 		}
 		const membership = c.source.relations.membership;
 		if (membership) {
-			const source = await q(
-				`SELECT CAST(${quote(membership.tenant)} AS text) AS tenant FROM ${membership.table} WHERE ${quote(membership.subject)}=? LIMIT 100001`,
+			const fields = s.textColumns(["tenant"], [], {
+				tenant: `CAST(${quote(membership.tenant)} AS text)`,
+			});
+			const source = await fields.query(
+				`SELECT ${fields.sql} FROM ${membership.table} WHERE ${quote(membership.subject)}=? LIMIT 100001`,
 				[id],
 			);
 			const tenants = new Set(rows.map((r) => r.tenant_id));
@@ -582,7 +600,7 @@ export async function publish(s: Session, m: Mandate, p: Pending) {
 			}
 			one(
 				await q(
-					`UPDATE ${rec.account_head} SET state='active',current_u=proposed_u,proposed_u=NULL,revision=revision+1 WHERE subject_id=? AND state='frozen' AND proposed_u=? AND revision=? AND revision<9223372036854775807 RETURNING subject_id`,
+					`UPDATE ${rec.account_head} SET state='active',current_u=proposed_u,proposed_u=NULL,revision=revision+1 WHERE subject_id=? AND state='frozen' AND proposed_u=? AND revision=? AND revision<9223372036854775807 RETURNING 1`,
 					[id, proposed, String(p.v.head.n)],
 				),
 			);

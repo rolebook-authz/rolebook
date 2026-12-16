@@ -477,9 +477,55 @@ real(
 	},
 );
 
-// With existing ledgers the maintenance window must exclude schema owners through commit.
-real("pending ledger CREATE blocks a concurrent schema owner rename until commit", async () => {
+async function expectRenameRefusal(w: Awaited<ReturnType<typeof world>>) {
+	let anchorResolved = false;
+	let renamed = false;
+	const run = traced(w.url, async (sql, stage, rows) => {
+		if (!sql.includes("json_to_recordset") || !sql.includes("AS bare")) return;
+		// The newly bound anchor resolves alone, then all pinned targets resolve together.
+		if (stage === "after" && rows.length === 1) anchorResolved = true;
+		if (stage !== "before" || !anchorResolved || renamed) return;
+		const other = await w.pool.connect();
+		try {
+			await other.query("SET lock_timeout='250ms'");
+			await other.query("ALTER SCHEMA app RENAME TO displaced");
+			renamed = true;
+		} finally {
+			other.release(true);
+		}
+	});
+	await expect(w.owner.enroll(run.db)).rejects.toMatchObject({ reason: "dependency_unavailable" });
+	expect(renamed).toBe(true);
+	expect(
+		(
+			await w.pool.query(
+				"SELECT to_regclass('rolebook_membership.rblm_deployment_anchor') AS anchor",
+			)
+		).rows,
+	).toEqual([{ anchor: null }]);
+}
+
+real("existing ledgers detect a schema owner rename at final resolution", async () => {
 	const w = await world(single);
+	await w.migration.apply(w.db);
+	await expectRenameRefusal(w);
+	expect((await w.pool.query("SELECT * FROM displaced.rb_deployment")).rows).toEqual([]);
+});
+
+// PostgreSQL 18.7 added a conflicting lock to RENAME. The maintenance window still excludes DDL through commit.
+real("pending ledger CREATE and a concurrent schema owner rename", async () => {
+	const w = await world(single);
+	const version = await w.pool.query("SHOW server_version_num");
+	if (Number(version.rows[0].server_version_num) < 180007) {
+		await expectRenameRefusal(w);
+		expect(
+			(
+				await w.pool.query(`SELECT to_regclass('displaced.rb_deployment') AS deployment,
+ to_regclass('displaced.rb_family') AS family, to_regclass('displaced.rb_binding') AS binding`)
+			).rows,
+		).toEqual([{ deployment: null, family: null, binding: null }]);
+		return;
+	}
 	let attempted = false;
 	const run = traced(w.url, async (sql, stage) => {
 		if (sql !== "COMMIT" || stage !== "before") return;
