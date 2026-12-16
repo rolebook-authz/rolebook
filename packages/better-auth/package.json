@@ -1,6 +1,6 @@
 {
 	"name": "@rolebook/better-auth",
-	"version": "1.2.0",
+	"version": "1.2.1",
 	"description": "Add RBAC and ABAC to Better Auth sessions with Rolebook. Use the sharing plugin for per-resource permissions and invitations.",
 	"keywords": [
 		"rolebook",

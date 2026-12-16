@@ -58,7 +58,7 @@
     },
     "packages/better-auth": {
       "name": "@rolebook/better-auth",
-      "version": "1.2.0",
+      "version": "1.2.1",
       "dependencies": {
         "@rolebook/http": "workspace:*",
         "@rolebook/server": "workspace:*",
@@ -400,7 +400,7 @@
     },
     "packages/sharing-sqlite": {
       "name": "@rolebook/sharing-sqlite",
-      "version": "1.2.0",
+      "version": "1.2.1",
       "devDependencies": {
         "@libsql/client": "^0.17.0",
         "@prisma/client-runtime-utils": "7.10.1",
