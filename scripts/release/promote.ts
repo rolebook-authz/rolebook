@@ -28,7 +28,7 @@ import {
 	validatePaths,
 } from "./policy";
 import { approvedRun, digest, fetchJson, inspectTarballs, lookupRun, versions } from "./registry";
-import { assertReviewed, clone, onMain, propose, tag, unchanged } from "./repositories";
+import { assertReviewed, clone, findPull, onMain, propose, tag, unchanged } from "./repositories";
 
 const root = join(import.meta.dir, "../..");
 type Snapshot = {
@@ -160,17 +160,32 @@ async function promoteSkills(tmp: string, source: string, snapshot: Snapshot) {
 	if (git(dir, "diff", "--cached", "--name-only")) {
 		if (Bun.semver.order(version, current) <= 0)
 			throw new Error("Bump skills/manifest.json and the skills guide before release");
+		const branch = `release/${name}`;
+		const headSha = git(source, "rev-parse", "HEAD");
+		let body = `Verified the [agent skills](https://rolebook.dev/docs/agents/skills) against the published npm packages. Source ${headSha}.`;
+		const prior = findPull(skills, branch);
+		const match =
+			prior?.state === "MERGED" && prior.mergeCommit
+				? /^Verified the \[agent skills\]\(https:\/\/rolebook\.dev\/docs\/agents\/skills\) against the published npm packages\. Source ([0-9a-f]{40})\.$/.exec(
+						prior.body.trim(),
+					)
+				: null;
+		if (prior && match?.[1]) {
+			const priorSource = requireSha(match[1]);
+			try {
+				git(source, "merge-base", "--is-ancestor", priorSource, headSha);
+				body = prior.body.trim();
+			} catch {
+				// Keep body anchored to headSha so propose() rejects an unrelated Source SHA.
+			}
+		}
 		commit = await propose(
 			dir,
 			skills,
 			snapshot.bundle,
-			`release/${name}`,
+			branch,
 			`Release Rolebook skills ${name}`,
-			`Verified the [agent skills](https://rolebook.dev/docs/agents/skills) against the published npm packages. Source ${git(
-				source,
-				"rev-parse",
-				"HEAD",
-			)}.`,
+			body,
 		);
 	} else onMain(dir, skills, commit);
 	tag(dir, skills, name, commit, commit, commit === snapshot.bundle);
