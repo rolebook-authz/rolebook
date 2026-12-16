@@ -30,12 +30,14 @@ import {
 	pgErrorCode,
 	pgLockRefusal,
 } from "./membership-inspection-postgres-identity.js";
+import type { PgReadGuard } from "./membership-inspection-postgres-reads.js";
 import {
 	fold,
 	type InspectionQuery,
 	integer,
 	pragmaArgument,
 } from "./membership-inspection-sqlite-metadata.js";
+import type { VerifiedRelation } from "./membership-structure-specs.js";
 import { quote } from "./tables.js";
 
 /** The registries inspected, named by their planned catalog role, in inspection order. */
@@ -71,6 +73,24 @@ interface RegistrationInspectionPlan {
 	postgres(query: InspectionQuery): Promise<RegistrationInspection>;
 	/** Inside the owner's `BEGIN IMMEDIATE` transaction. */
 	sqlite(query: InspectionQuery): Promise<RegistrationInspection>;
+	/**
+	 * Row-only stages for the combined catalog inspection (1B.2d.3): the registries were already
+	 * locked and verified by the structure phase of the same transaction (`verified`), so neither
+	 * stage takes a lock, sets a timeout or checks a shape. Each required registry is resolved
+	 * exactly once from `verified` by role (no family index), schema and name; anything else
+	 * throws `dependency_unavailable`. PostgreSQL reads go through the transaction's read guard.
+	 */
+	readonly compose: {
+		readPostgres(
+			query: InspectionQuery,
+			verified: readonly VerifiedRelation[],
+			guard: PgReadGuard,
+		): Promise<RegistrationInspection>;
+		readSqlite(
+			query: InspectionQuery,
+			verified: readonly VerifiedRelation[],
+		): Promise<RegistrationInspection>;
+	};
 }
 
 /** Deterministic inspection (and PostgreSQL lock) order. */
@@ -465,12 +485,17 @@ const PG_ROW_RELATION = "rb_tableoid";
  */
 const PG_SWAPPED = new Set<unknown>(["3F000", "42P01", "42809", "0A000"]);
 
-/** The bounded projection of one registry, at most one row more than expected. */
-function pgRows(spec: RegistrySpec): string {
-	const columns: Column[] = spec.fields.map((field) => ({
+/** Each projected field of one registry, only when within its byte limit. */
+function pgFields(spec: RegistrySpec): Column[] {
+	return spec.fields.map((field) => ({
 		sql: `CASE WHEN pg_catalog.octet_length(r.${quote(field.name)}::pg_catalog.text) OPERATOR(pg_catalog.<=) ${field.limit}::pg_catalog.int4 THEN r.${quote(field.name)}::pg_catalog.text END`,
 		alias: field.alias,
 	}));
+}
+
+/** The bounded projection of one registry, at most one row more than expected. */
+function pgRows(spec: RegistrySpec): string {
+	const columns = pgFields(spec);
 	const identity: Column = { sql: "r.tableoid::pg_catalog.text", alias: PG_ROW_RELATION };
 	return `SELECT ${render([...columns, identity, ...statementColumns("postgres", false)])}
 FROM ONLY ${spec.sql} AS r
@@ -532,12 +557,55 @@ async function inspectPostgres(
 			if (row[PG_ROW_RELATION] !== oid)
 				throw new ConsistencyUnavailableError("dependency_unavailable");
 		}
-		if (
-			!registrationsEqual(spec, rows, (row, alias) =>
-				readText(row, "postgres", "identifier", alias),
-			)
-		)
-			return refuse(spec.role, "registration_mismatch");
+		if (!pgRegistrationsEqual(spec, rows)) return refuse(spec.role, "registration_mismatch");
+	}
+	return MATCH;
+}
+
+const pgRegistrationsEqual = (spec: RegistrySpec, rows: readonly Row[]) =>
+	registrationsEqual(spec, rows, (row, alias) => readText(row, "postgres", "identifier", alias));
+
+/** The one verified relation of a registry: by role, no family, the planned schema and name. */
+function verifiedRegistry(
+	spec: RegistrySpec,
+	verified: readonly VerifiedRelation[],
+): VerifiedRelation {
+	const matches = verified.filter(
+		(relation) => relation.relation === spec.role && relation.familyIndex === null,
+	);
+	const relation = matches[0];
+	if (
+		matches.length !== 1 ||
+		relation === undefined ||
+		relation.schema !== spec.schema ||
+		relation.name !== spec.name
+	)
+		throw new ConsistencyUnavailableError("dependency_unavailable");
+	return relation;
+}
+
+/** Composed PostgreSQL rows: each registry once, through the transaction's read guard. */
+async function readPostgres(
+	query: InspectionQuery,
+	specs: readonly RegistrySpec[],
+	verified: readonly VerifiedRelation[],
+	guard: PgReadGuard,
+): Promise<RegistrationInspection> {
+	const targets = specs.map((spec) => {
+		const relation = verifiedRegistry(spec, verified);
+		if (relation.oid === null || relation.sql !== spec.sql)
+			throw new ConsistencyUnavailableError("dependency_unavailable");
+		return { oid: relation.oid, sql: spec.sql };
+	});
+	for (const [index, spec] of specs.entries()) {
+		const read = await guard.read(
+			query,
+			targets[index] as { oid: string; sql: string },
+			pgFields(spec),
+			spec.expected.length + 1,
+		);
+		if (read.refused) return refuse(spec.role, "privilege_missing");
+		if (!pgRegistrationsEqual(spec, read.rows)) return refuse(spec.role, "registration_mismatch");
 	}
 	return MATCH;
 }
@@ -587,7 +655,7 @@ async function inspectSqliteRelation(
  * of its stored bytes only when it is text of at most the field's byte limit in the database
  * encoding, else NULL; the encoding probe of `membership-evidence.ts` in the same row.
  */
-function sqliteRows(spec: RegistrySpec): string {
+function sqliteRows(spec: RegistrySpec, relation: string = spec.sql): string {
 	const columns: Column[] = spec.fields.map((field) => {
 		const value = `r.${quote(field.name)}`;
 		return {
@@ -596,8 +664,33 @@ function sqliteRows(spec: RegistrySpec): string {
 		};
 	});
 	return `SELECT ${render([...columns, ...statementColumns("sqlite", false)])}
-FROM ${spec.sql} AS r
+FROM ${relation} AS r
 LIMIT ${spec.expected.length + 1}`;
+}
+
+const sqliteRegistrationsEqual = (spec: RegistrySpec, rows: readonly Row[]) =>
+	registrationsEqual(spec, rows, (row, alias) => readText(row, "sqlite", "text", alias));
+
+/**
+ * Composed SQLite rows: each registry once, from the verified `main` identity, the relation name
+ * quoted again here (the structure phase's SQLite `sql` is a bare quoted name, never used on a
+ * data path).
+ */
+async function readSqlite(
+	query: InspectionQuery,
+	specs: readonly RegistrySpec[],
+	verified: readonly VerifiedRelation[],
+): Promise<RegistrationInspection> {
+	const relations = specs.map((spec) => {
+		const relation = verifiedRegistry(spec, verified);
+		if (relation.schema !== "main") throw new ConsistencyUnavailableError("dependency_unavailable");
+		return `main.${quote(relation.name)}`;
+	});
+	for (const [index, spec] of specs.entries()) {
+		const rows = await query(sqliteRows(spec, relations[index]), []);
+		if (!sqliteRegistrationsEqual(spec, rows)) return refuse(spec.role, "registration_mismatch");
+	}
+	return MATCH;
 }
 
 async function inspectSqlite(
@@ -610,8 +703,7 @@ async function inspectSqlite(
 	}
 	for (const spec of specs) {
 		const rows = await query(sqliteRows(spec), []);
-		if (!registrationsEqual(spec, rows, (row, alias) => readText(row, "sqlite", "text", alias)))
-			return refuse(spec.role, "registration_mismatch");
+		if (!sqliteRegistrationsEqual(spec, rows)) return refuse(spec.role, "registration_mismatch");
 	}
 	return MATCH;
 }
@@ -627,5 +719,14 @@ export function planRegistrationInspection(captured: CapturedBinding): Registrat
 		dialect: captured.dialect,
 		postgres: (query: InspectionQuery) => inspectPostgres(query, specs),
 		sqlite: (query: InspectionQuery) => inspectSqlite(query, specs),
+		compose: Object.freeze({
+			readPostgres: (
+				query: InspectionQuery,
+				verified: readonly VerifiedRelation[],
+				guard: PgReadGuard,
+			) => readPostgres(query, specs, verified, guard),
+			readSqlite: (query: InspectionQuery, verified: readonly VerifiedRelation[]) =>
+				readSqlite(query, specs, verified),
+		}),
 	});
 }

@@ -1,7 +1,16 @@
 {
 	"name": "@rolebook/migrate",
 	"version": "1.0.0",
-	"description": "Strict role-table import planning, plan diffs, rollback, and read-only shadow comparison for Rolebook.",
+	"description": "Plan a migration from role tables to Rolebook. Compare access decisions before switching policies and review rollback plans.",
+	"keywords": [
+		"rolebook",
+		"authorization",
+		"access-control",
+		"rbac",
+		"migration",
+		"shadow-testing",
+		"permissions"
+	],
 	"type": "module",
 	"sideEffects": false,
 	"license": "Apache-2.0",

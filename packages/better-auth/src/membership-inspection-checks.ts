@@ -16,6 +16,11 @@ import {
 	statementColumns,
 } from "./membership-evidence.js";
 import {
+	PG_OWN_ACCESS_SHARE_LOCKS,
+	requireOid,
+} from "./membership-inspection-postgres-identity.js";
+import type { PgReadGuard } from "./membership-inspection-postgres-reads.js";
+import {
 	errorCode,
 	fold,
 	type InspectionQuery,
@@ -67,6 +72,35 @@ interface SchemaInspectionPlan {
 	postgres(query: InspectionQuery): Promise<SchemaInspection>;
 	/** Inside the owner's `BEGIN IMMEDIATE` transaction on `main`, before any lease. */
 	sqlite(query: InspectionQuery): Promise<SchemaInspection>;
+	/**
+	 * The stages of the PostgreSQL checks for the combined catalog inspection (1B.2d.3), inside one
+	 * owned transaction whose lock timeout is already set. The standalone `postgres` keeps its own
+	 * statement sequence and result. No stage opens, ends or hands on the transaction.
+	 */
+	readonly compose: {
+		/** The relations in lock order: role, exact schema (`main` on SQLite), name, quoted SQL. */
+		readonly relations: readonly SchemaRelation[];
+		lockPostgres(query: InspectionQuery): Promise<SchemaInspection>;
+		identifyPostgres(query: InspectionQuery): Promise<readonly SchemaHeader[]>;
+		/** The metadata checks against the identified headers; the tenant column's native type. */
+		verifyPostgres(
+			query: InspectionQuery,
+			headers: readonly SchemaHeader[],
+		): Promise<SchemaRefusal | { readonly tenantType: string | undefined }>;
+		probePostgres(
+			query: InspectionQuery,
+			headers: readonly SchemaHeader[],
+			guard: PgReadGuard,
+		): Promise<SchemaInspection>;
+	};
+}
+
+/** One inspected relation's identity, for a composed inspection's accounting. */
+export interface SchemaRelation {
+	readonly role: SchemaRelationRole;
+	readonly schema: string;
+	readonly name: string;
+	readonly sql: string;
 }
 
 type ColumnKind = "identifier" | "text" | "boolean" | "ledger_text" | "generation";
@@ -100,11 +134,13 @@ interface RelationSpec {
 
 const COMPATIBLE: SchemaInspection = Object.freeze({ compatible: true });
 
+type SchemaRefusal = Extract<SchemaInspection, { readonly compatible: false }>;
+
 function refuse(
 	relation: SchemaRelationRole,
 	reason: SchemaIncompatibility,
 	column?: string,
-): SchemaInspection {
+): SchemaRefusal {
 	return Object.freeze({
 		compatible: false,
 		relation,
@@ -249,45 +285,71 @@ function relationSpecs(captured: CapturedBinding): readonly RelationSpec[] {
 // PostgreSQL
 // ---------------------------------------------------------------------------------------------
 
-const PG_TYPE = (expression: string) =>
-	`CASE ${expression}
-	WHEN 'pg_catalog.text'::pg_catalog.regtype::pg_catalog.oid THEN 'text'
-	WHEN 'pg_catalog.varchar'::pg_catalog.regtype::pg_catalog.oid THEN 'varchar'
-	WHEN 'pg_catalog.uuid'::pg_catalog.regtype::pg_catalog.oid THEN 'uuid'
-	WHEN 'pg_catalog.bool'::pg_catalog.regtype::pg_catalog.oid THEN 'bool'
-	WHEN 'pg_catalog.int8'::pg_catalog.regtype::pg_catalog.oid THEN 'int8'
-	ELSE 'other' END`;
+/*
+ * Every comparison below names its built-in operator (`OPERATOR(pg_catalog.<op>)`) on operands of
+ * explicit `pg_catalog` types, uses searched `CASE WHEN`, and compares names in the "C"
+ * collation: the caller's own `search_path`, which is never changed, cannot substitute an operator.
+ */
+const EQ = "OPERATOR(pg_catalog.=)";
 
-/** The relation in its exact schema, with the statement's encodings. */
+const PG_TYPE = (expression: string) => {
+	const is = (type: string) =>
+		`${expression} ${EQ} 'pg_catalog.${type}'::pg_catalog.regtype::pg_catalog.oid`;
+	return `CASE WHEN ${is("text")} THEN 'text'
+	WHEN ${is("varchar")} THEN 'varchar'
+	WHEN ${is("uuid")} THEN 'uuid'
+	WHEN ${is("bool")} THEN 'bool'
+	WHEN ${is("int8")} THEN 'int8'
+	ELSE 'other' END`;
+};
+
+/**
+ * The relation in its exact schema, with the statement's encodings. `can_select_tableoid`: the
+ * combined inspection's row reads project the `tableoid` system column (checked for ledgers there).
+ */
 const PG_RELATION = `SELECT c.oid::pg_catalog.text AS oid, c.relkind::pg_catalog.text AS kind,
 	c.relpersistence::pg_catalog.text AS persistence, c.relispartition AS partition,
 	c.relrowsecurity AS row_security, c.relforcerowsecurity AS forced_row_security,
-	EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhrelid = c.oid OR i.inhparent = c.oid) AS inherits,
-	EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite r WHERE r.ev_class = c.oid) AS rules,
-	EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t WHERE t.tgrelid = c.oid AND NOT t.tgisinternal) AS triggers,
-	pg_catalog.has_schema_privilege(n.oid, 'USAGE') AS can_use_schema,
-	pg_catalog.has_any_column_privilege(c.oid, 'UPDATE') AS can_update,
+	EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i
+		WHERE i.inhrelid ${EQ} c.oid OR i.inhparent ${EQ} c.oid) AS inherits,
+	EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite r WHERE r.ev_class ${EQ} c.oid) AS rules,
+	EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t WHERE t.tgrelid ${EQ} c.oid AND NOT t.tgisinternal) AS triggers,
+	pg_catalog.has_schema_privilege(n.oid, 'USAGE'::pg_catalog.text) AS can_use_schema,
+	pg_catalog.has_any_column_privilege(c.oid, 'UPDATE'::pg_catalog.text) AS can_update,
+	CASE WHEN c.relkind ${EQ} 'r'::pg_catalog."char"
+		THEN pg_catalog.has_column_privilege(c.oid, 'tableoid'::pg_catalog.text, 'SELECT'::pg_catalog.text)
+		ELSE false
+	END AS can_select_tableoid,
 	${render(statementColumns("postgres", false))}
-FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-WHERE n.nspname = $1 AND c.relname = $2`;
+FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid ${EQ} c.relnamespace
+WHERE n.nspname ${EQ} $1::pg_catalog.text COLLATE pg_catalog."C"
+	AND c.relname ${EQ} $2::pg_catalog.text COLLATE pg_catalog."C"`;
 
 /**
- * Every live user column. `notnull_invalid`: a NOT NULL constraint stored NOT VALID (PostgreSQL 18
- * stores them in `pg_constraint`; PostgreSQL 17 has no such row, and none can be NOT VALID).
+ * Every live user column. `notnull_invalid`: a NOT NULL constraint stored NOT VALID or (PostgreSQL
+ * 18) NOT ENFORCED. PostgreSQL 18 stores NOT NULL in `pg_constraint`; PostgreSQL 17 has no such
+ * row, and none can be NOT VALID. The enforcement flag is read through the row's JSON form so the
+ * one statement parses on both versions (`conenforced` is new in 18).
  */
 const PG_COLUMNS = `SELECT a.attnum::pg_catalog.int4 AS attnum, a.attname::pg_catalog.text AS name,
 	${PG_TYPE("a.atttypid")} AS type,
 	a.attnotnull AS notnull,
-	EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k WHERE k.conrelid = a.attrelid AND k.contype = 'n'
-		AND a.attnum = ANY (k.conkey) AND NOT k.convalidated) AS notnull_invalid,
+	EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k WHERE k.conrelid ${EQ} a.attrelid
+		AND k.contype ${EQ} 'n'::pg_catalog."char"
+		AND a.attnum ${EQ} ANY (k.conkey)
+		AND (NOT k.convalidated
+			OR (pg_catalog.to_jsonb(k) OPERATOR(pg_catalog.->>) 'conenforced'::pg_catalog.text)
+				${EQ} 'false'::pg_catalog.text)) AS notnull_invalid,
 	a.atthasdef AS has_default, a.attidentity::pg_catalog.text AS identity,
 	a.attgenerated::pg_catalog.text AS generated,
 	a.attcollation::pg_catalog.text AS collation,
 	co.collisdeterministic AS deterministic,
-	(co.collname = 'C' AND co.collnamespace = 'pg_catalog'::pg_catalog.regnamespace::pg_catalog.oid) AS c_collation,
-	pg_catalog.has_column_privilege(a.attrelid, a.attnum, 'SELECT') AS can_select
-FROM pg_catalog.pg_attribute a LEFT JOIN pg_catalog.pg_collation co ON co.oid = a.attcollation
-WHERE a.attrelid = $1::pg_catalog.oid AND a.attnum > 0 AND NOT a.attisdropped
+	(co.collname ${EQ} 'C'::pg_catalog.name
+		AND co.collnamespace ${EQ} 'pg_catalog'::pg_catalog.regnamespace::pg_catalog.oid) AS c_collation,
+	pg_catalog.has_column_privilege(a.attrelid, a.attnum, 'SELECT'::pg_catalog.text) AS can_select
+FROM pg_catalog.pg_attribute a LEFT JOIN pg_catalog.pg_collation co ON co.oid ${EQ} a.attcollation
+WHERE a.attrelid ${EQ} $1::pg_catalog.oid AND a.attnum OPERATOR(pg_catalog.>) 0::pg_catalog.int2
+	AND NOT a.attisdropped
 ORDER BY a.attnum`;
 
 /** Every key part (of `indnkeyatts`) of every unique index, INCLUDE columns left out. */
@@ -298,14 +360,15 @@ const PG_UNIQUE_KEYS = `SELECT i.indexrelid::pg_catalog.text AS index, i.indnkey
 	i.indkey[k.position]::pg_catalog.int4 AS attnum,
 	i.indcollation[k.position]::pg_catalog.text AS collation,
 	opc.opcdefault AS default_opclass,
-	(opc.opcnamespace = 'pg_catalog'::pg_catalog.regnamespace::pg_catalog.oid) AS builtin_opclass,
+	(opc.opcnamespace ${EQ} 'pg_catalog'::pg_catalog.regnamespace::pg_catalog.oid) AS builtin_opclass,
 	${PG_TYPE("opc.opcintype")} AS opclass_type
 FROM pg_catalog.pg_index i
-JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
-JOIN pg_catalog.pg_am am ON am.oid = ic.relam
-CROSS JOIN LATERAL pg_catalog.generate_series(0, i.indnkeyatts - 1) AS k(position)
-LEFT JOIN pg_catalog.pg_opclass opc ON opc.oid = i.indclass[k.position]
-WHERE i.indrelid = $1::pg_catalog.oid AND i.indisunique
+JOIN pg_catalog.pg_class ic ON ic.oid ${EQ} i.indexrelid
+JOIN pg_catalog.pg_am am ON am.oid ${EQ} ic.relam
+CROSS JOIN LATERAL pg_catalog.generate_series(0::pg_catalog.int4,
+	i.indnkeyatts::pg_catalog.int4 OPERATOR(pg_catalog.-) 1::pg_catalog.int4) AS k(position)
+LEFT JOIN pg_catalog.pg_opclass opc ON opc.oid ${EQ} i.indclass[k.position]
+WHERE i.indrelid ${EQ} $1::pg_catalog.oid AND i.indisunique
 ORDER BY i.indexrelid, k.position`;
 
 const PG_TYPES: Readonly<Record<ColumnKind, readonly string[]>> = {
@@ -316,15 +379,18 @@ const PG_TYPES: Readonly<Record<ColumnKind, readonly string[]>> = {
 	generation: ["int8"],
 };
 
-/** The `FOR SHARE` statement shaped like 1B.1's lock of this relation, matching no row. */
-function pgLockProbe(spec: RelationSpec): string {
+/**
+ * The `FOR SHARE` statement shaped like 1B.1's lock of this relation, matching no row. Composed
+ * (1B.2d.3): `FROM ONLY`, so the probe reads the verified relation alone.
+ */
+function pgLockProbe(spec: RelationSpec, only = false): string {
 	const { alias, where, order } = spec.lock;
 	const columns = where.map((column) => `${alias}.${quote(column)} IS NOT NULL`).join(" AND ");
 	const byKey =
 		order === undefined
 			? ""
 			: `(${alias}.${quote(order)})::pg_catalog.text COLLATE pg_catalog."C", `;
-	return `SELECT 1 AS rb_locked FROM ${spec.sql} AS ${alias}
+	return `SELECT 1 AS rb_locked FROM ${only ? "ONLY " : ""}${spec.sql} AS ${alias}
 WHERE false AND ${columns}
 ORDER BY ${byKey}${alias}.ctid
 LIMIT 1 FOR SHARE OF ${alias}`;
@@ -381,14 +447,23 @@ function pgProvesKey(parts: readonly Row[], key: readonly PgColumn[]): boolean {
 	return seen.size === key.length;
 }
 
+/**
+ * One relation's metadata checks. `header` (composed only): the OID the combined inspection's
+ * identity batch verified under its lock; the relation found by name must be that very relation
+ * (else `dependency_unavailable`), and a ledger must grant SELECT on `tableoid` for the guarded
+ * row reads.
+ */
 async function inspectPgRelation(
 	query: InspectionQuery,
 	spec: RelationSpec,
 	found: Map<SchemaRelationRole, ReadonlyMap<string, PgColumn>>,
-): Promise<SchemaInspection | undefined> {
+	header?: SchemaHeader,
+): Promise<SchemaRefusal | undefined> {
 	const relations = await query(PG_RELATION, [spec.schema as string, spec.name]);
 	const relation = relations.length === 1 ? relations[0] : undefined;
 	if (relations.length > 1) throw new ConsistencyUnavailableError("dependency_unavailable");
+	if (header !== undefined && relation?.oid !== header.oid)
+		throw new ConsistencyUnavailableError("dependency_unavailable");
 	if (relation === undefined) return refuse(spec.role, "relation_missing");
 	requireUtf8(relation);
 	if (relation.kind !== "r" || relation.persistence !== "p" || relation.partition !== false)
@@ -444,17 +519,23 @@ async function inspectPgRelation(
 		if (byName.get(column.name)?.can_select !== true)
 			return refuse(spec.role, "privilege_missing", column.name);
 	if (relation.can_update !== true) return refuse(spec.role, "privilege_missing");
+	if (header !== undefined && spec.ledger && relation.can_select_tableoid !== true)
+		return refuse(spec.role, "privilege_missing");
 	found.set(spec.role, columns);
 	return undefined;
 }
 
-async function inspectPostgres(
+interface Subjects {
+	readonly user: string;
+	readonly membership: string | undefined;
+	readonly tenant: string | undefined;
+}
+
+/** Each relation locked in lock order; a refused lock ends the inspection. */
+async function lockPgRelations(
 	query: InspectionQuery,
 	specs: readonly RelationSpec[],
-	subjects: { readonly user: string; readonly membership: string | undefined },
 ): Promise<SchemaInspection> {
-	// Before any statement that takes a snapshot: each relation locked in lock order. A refused
-	// lock ends the inspection (the transaction is then failed and only rolled back).
 	for (const spec of specs) {
 		try {
 			await query(`LOCK TABLE ONLY ${spec.sql} IN ACCESS SHARE MODE`, []);
@@ -464,9 +545,22 @@ async function inspectPostgres(
 			return refuse(spec.role, reason);
 		}
 	}
+	return COMPATIBLE;
+}
+
+/**
+ * Every relation's metadata checks in lock order, then subject compatibility. Returns the verified
+ * native type of the membership tenant column (`undefined` in single mode).
+ */
+async function checkPgRelations(
+	query: InspectionQuery,
+	specs: readonly RelationSpec[],
+	subjects: Subjects,
+	headers?: readonly SchemaHeader[],
+): Promise<SchemaRefusal | { readonly tenantType: string | undefined }> {
 	const found = new Map<SchemaRelationRole, ReadonlyMap<string, PgColumn>>();
-	for (const spec of specs) {
-		const refusal = await inspectPgRelation(query, spec, found);
+	for (const [index, spec] of specs.entries()) {
+		const refusal = await inspectPgRelation(query, spec, found, headers?.[index]);
 		if (refusal !== undefined) return refusal;
 	}
 	// The membership subject holds user IDs: both native `uuid`, or both text.
@@ -476,6 +570,22 @@ async function inspectPostgres(
 		if ((subject?.type === "uuid") !== (user?.type === "uuid"))
 			return refuse("membership", "column_type", subjects.membership);
 	}
+	const tenant =
+		subjects.tenant === undefined ? undefined : found.get("membership")?.get(subjects.tenant);
+	return { tenantType: tenant?.type };
+}
+
+async function inspectPostgres(
+	query: InspectionQuery,
+	specs: readonly RelationSpec[],
+	subjects: Subjects,
+): Promise<SchemaInspection> {
+	// Before any statement that takes a snapshot: each relation locked in lock order. A refused
+	// lock ends the inspection (the transaction is then failed and only rolled back).
+	const locked = await lockPgRelations(query, specs);
+	if (!locked.compatible) return locked;
+	const checked = await checkPgRelations(query, specs, subjects);
+	if ("compatible" in checked) return checked;
 	// Last, the real row-lock statements under the actual role.
 	for (const spec of specs) {
 		try {
@@ -485,6 +595,108 @@ async function inspectPostgres(
 			if (reason === undefined) throw error;
 			return refuse(spec.role, reason);
 		}
+	}
+	return COMPATIBLE;
+}
+
+// ---------------------------------------------------------------------------------------------
+// PostgreSQL composition (1B.2d.3): the same checks split at the lock, identity, metadata and
+// privilege-probe stages, for the combined catalog inspection's one owned transaction.
+// ---------------------------------------------------------------------------------------------
+
+/** One source or ledger relation, as verified under the composing transaction's lock. */
+export interface SchemaHeader {
+	readonly role: SchemaRelationRole;
+	readonly schema: string;
+	readonly name: string;
+	/** The quoted qualified relation. */
+	readonly sql: string;
+	readonly oid: string;
+}
+
+/**
+ * The first snapshot statement of the composed schedule: every relation by exact schema and name
+ * (`$1` a JSON array of `{o, s, n, q}`), whether this backend holds its ACCESS SHARE lock, the
+ * session's qualified resolution, and the encodings.
+ */
+const PG_IDENTITY = `SELECT r.o::pg_catalog.text AS ordinal, c.oid::pg_catalog.text AS oid,
+	EXISTS (SELECT 1 FROM pg_catalog.pg_locks l WHERE ${PG_OWN_ACCESS_SHARE_LOCKS}
+		AND l.relation ${EQ} c.oid) AS locked,
+	pg_catalog.to_regclass(r.q)::pg_catalog.oid::pg_catalog.text AS qualified,
+	${render(statementColumns("postgres", false))}
+FROM pg_catalog.json_to_recordset($1::pg_catalog.json)
+	AS r(o pg_catalog.int4, s pg_catalog.text, n pg_catalog.text, q pg_catalog.text)
+LEFT JOIN pg_catalog.pg_namespace n ON n.nspname ${EQ} r.s COLLATE pg_catalog."C"
+LEFT JOIN pg_catalog.pg_class c ON c.relnamespace ${EQ} n.oid
+	AND c.relname ${EQ} r.n COLLATE pg_catalog."C"`;
+
+function fail(): never {
+	throw new ConsistencyUnavailableError("dependency_unavailable");
+}
+
+/**
+ * The identity of every relation after its lock: present in the snapshot, still locked, its
+ * qualified name resolving to it, canonical distinct OIDs, UTF8 encodings. Anything else throws.
+ */
+async function identifyPgRelations(
+	query: InspectionQuery,
+	specs: readonly RelationSpec[],
+): Promise<readonly SchemaHeader[]> {
+	const rows = await query(PG_IDENTITY, [
+		JSON.stringify(
+			specs.map((spec, ordinal) => ({ o: ordinal, s: spec.schema, n: spec.name, q: spec.sql })),
+		),
+	]);
+	if (rows.length !== specs.length) fail();
+	const headers: (SchemaHeader | undefined)[] = specs.map(() => undefined);
+	const oids = new Set<string>();
+	for (const row of rows) {
+		requireUtf8(row);
+		const ordinal = typeof row.ordinal === "string" ? Number(row.ordinal) : Number.NaN;
+		const spec = specs[ordinal];
+		if (spec === undefined || headers[ordinal] !== undefined) fail();
+		const oid = requireOid(row.oid);
+		if (row.locked !== true || row.qualified !== oid || oids.has(oid)) fail();
+		oids.add(oid);
+		headers[ordinal] = Object.freeze({
+			role: spec.role,
+			schema: spec.schema as string,
+			name: spec.name,
+			sql: spec.sql,
+			oid,
+		});
+	}
+	return Object.freeze(headers as SchemaHeader[]);
+}
+
+/**
+ * The composed privilege probes: each relation's `FOR SHARE` statement (`FROM ONLY`) in lock
+ * order, matching no row, bracketed by the read guard's exact ACCESS SHARE accounting (only the
+ * target's own indexes and TOAST storage may be added). After each, this backend's ROW SHARE locks
+ * must be the targets probed so far and their own indexes and TOAST storage, nothing else.
+ */
+async function probePgRelations(
+	query: InspectionQuery,
+	specs: readonly RelationSpec[],
+	headers: readonly SchemaHeader[],
+	guard: PgReadGuard,
+): Promise<SchemaInspection> {
+	for (const [index, spec] of specs.entries()) {
+		const header = headers[index];
+		if (header === undefined || header.role !== spec.role) fail();
+		await guard.expectExact(query);
+		try {
+			const rows = await query(pgLockProbe(spec, true), []);
+			if (rows.length !== 0) fail();
+		} catch (error) {
+			const reason = pgRefusal(error);
+			// The relation was already locked and identified before this zero-row probe.
+			if (reason === "relation_missing" || reason === "relation_kind") fail();
+			if (reason === undefined) throw error;
+			return refuse(spec.role, reason);
+		}
+		await guard.acceptDelta(query, header.oid);
+		await guard.acceptRowShare(query, header.oid);
 	}
 	return COMPATIBLE;
 }
@@ -673,10 +885,35 @@ export function planSchemaInspection(captured: CapturedBinding): SchemaInspectio
 	const subjects = Object.freeze({
 		user: configuration.user.id,
 		membership: configuration.membership?.subject,
+		tenant: configuration.membership?.tenant,
 	});
+	const relations = Object.freeze(
+		specs.map((spec) =>
+			Object.freeze({
+				role: spec.role,
+				schema: spec.schema ?? "main",
+				name: spec.name,
+				sql: spec.sql,
+			}),
+		),
+	);
 	return Object.freeze({
 		dialect: captured.dialect,
 		postgres: (query: InspectionQuery) => inspectPostgres(query, specs, subjects),
 		sqlite: (query: InspectionQuery) => inspectSqlite(query, specs),
+		compose: Object.freeze({
+			relations,
+			lockPostgres: (query: InspectionQuery) => lockPgRelations(query, specs),
+			identifyPostgres: (query: InspectionQuery) => identifyPgRelations(query, specs),
+			verifyPostgres: (query: InspectionQuery, headers: readonly SchemaHeader[]) => {
+				if (headers.length !== specs.length) fail();
+				return checkPgRelations(query, specs, subjects, headers);
+			},
+			probePostgres: (
+				query: InspectionQuery,
+				headers: readonly SchemaHeader[],
+				guard: PgReadGuard,
+			) => probePgRelations(query, specs, headers, guard),
+		}),
 	});
 }

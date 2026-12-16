@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { types } from "node:util";
 import { ConsistencyUnavailableError } from "@rolebook/sharing";
 import type { QueryExecutor } from "./directory.js";
 /**
@@ -191,7 +192,7 @@ export function capture(
 	where: string,
 	allowed: readonly string[],
 ): Readonly<Record<string, unknown>> {
-	if (typeof value !== "object" || value === null || Array.isArray(value))
+	if (types.isProxy(value) || typeof value !== "object" || value === null || Array.isArray(value))
 		invalid(`${where} must be a plain object`);
 	const prototype = Object.getPrototypeOf(value);
 	if (prototype !== Object.prototype && prototype !== null)
@@ -666,7 +667,8 @@ function captureContext(context: unknown): {
 	readonly tables: UserMapping;
 } {
 	const read = (value: unknown, key: string, where: string): unknown => {
-		if (typeof value !== "object" || value === null) invalid(`${where} must be an object`);
+		if (types.isProxy(value) || typeof value !== "object" || value === null)
+			invalid(`${where} must be an object`);
 		const descriptor = Object.getOwnPropertyDescriptor(value, key);
 		if (descriptor === undefined || !("value" in descriptor))
 			invalid(`${where}.${key} must be an own data property`);

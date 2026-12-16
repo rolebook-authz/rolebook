@@ -1144,6 +1144,8 @@ describe("internal module surfaces", () => {
 			"BindingWriteLeaseError",
 			"MAX_BINDING_SUBJECTS",
 			"createMembershipBindingVerifier",
+			"createMembershipCatalogInspector",
+			"createMembershipDeploymentAnchorInspector",
 			"createMembershipLedgerMigrator",
 			"createMembershipRegistrationInspector",
 			"createMembershipSchemaInspector",
@@ -1174,6 +1176,7 @@ describe("internal module surfaces", () => {
 		expect(await surface("membership-inspection-postgres-identity")).toEqual([
 			"PG_CURRENT_DATABASE",
 			"PG_HELD_RELATION_LOCKS",
+			"PG_INITDB_CATALOG",
 			"PG_LOCK_TIMEOUT",
 			"PG_NON_CATALOG_ACCESS_SHARE_LOCKS",
 			"PG_NOT_CATALOG_RELATION_LOCK",
@@ -1218,6 +1221,28 @@ describe("internal module surfaces", () => {
 		expect(await surface("membership-structure-inspection")).toEqual([
 			"createMembershipStructureInspector",
 		]);
+		expect(await surface("membership-catalog-inspection")).toEqual([
+			"createMembershipCatalogInspector",
+		]);
+		expect(await surface("membership-catalog-inspection-checks")).toEqual([
+			"planCatalogInspection",
+		]);
+		expect(await surface("membership-inspection-postgres-reads")).toEqual([
+			"PgReadGuard",
+			"pgFinalResolution",
+		]);
+		expect(await surface("membership-catalog-seeds")).toEqual([
+			"checkPostgresSeeds",
+			"checkSqliteCaches",
+			"sqliteCacheSpecs",
+		]);
+		expect(await surface("membership-catalog-state")).toEqual(["observeState", "planState"]);
+		expect(await surface("membership-catalog-inventory")).toEqual([
+			"INVENTORY_BUDGET",
+			"classifyInventory",
+			"inventoryPostgres",
+			"inventorySqlite",
+		]);
 		expect(await surface("membership-binding-config")).toEqual([
 			"MAX_BINDING_FAMILIES",
 			"captureBinding",
@@ -1252,11 +1277,15 @@ describe("internal module surfaces", () => {
 		const migrationPlan = await import("../src/membership-ledger-migration-plan.js");
 		const registration = await import("../src/membership-registration-inspection.js");
 		const structure = await import("../src/membership-structure-inspection.js");
+		const catalogInspection = await import("../src/membership-catalog-inspection.js");
 		expect(registration.createMembershipRegistrationInspector).toBe(
 			runtime.createMembershipRegistrationInspector,
 		);
 		expect(structure.createMembershipStructureInspector).toBe(
 			runtime.createMembershipStructureInspector,
+		);
+		expect(catalogInspection.createMembershipCatalogInspector).toBe(
+			runtime.createMembershipCatalogInspector,
 		);
 		expect(migration.createMembershipLedgerMigrator).toBe(runtime.createMembershipLedgerMigrator);
 		expect(migration.MembershipLedgerMigrationError).toBe(
@@ -1309,6 +1338,10 @@ describe("internal module surfaces", () => {
 });
 
 const MODULES = [
+	"membership-deployment-anchor",
+	"membership-deployment-anchor-plan",
+	"membership-deployment-anchor-postgres",
+	"membership-deployment-anchor-sqlite",
 	"membership-inspection",
 	"membership-inspection-checks",
 	"membership-registration-inspection",
@@ -1329,6 +1362,12 @@ const MODULES = [
 	"membership-structure-sqlite",
 	"membership-structure-inspection-checks",
 	"membership-structure-inspection",
+	"membership-inspection-postgres-reads",
+	"membership-catalog-seeds",
+	"membership-catalog-state",
+	"membership-catalog-inventory",
+	"membership-catalog-inspection-checks",
+	"membership-catalog-inspection",
 ];
 
 test("no export of the shared modules turns a live write lease into a query method", async () => {
