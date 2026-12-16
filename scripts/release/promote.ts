@@ -115,6 +115,7 @@ function recordCoreVersion(dir: string, plan: ReleasePlan) {
 
 export function applyRecord(dir: string, artifacts: string, date: string) {
 	const plan = read<ReleasePlan>(join(artifacts, "release-plan.json"));
+	git(dir, "update-index", "--refresh");
 	git(dir, "apply", "--index", "--whitespace=nowarn", join(artifacts, "release.patch"));
 	const files = git(dir, "diff", "--cached", "--name-only", "--no-renames", "-z")
 		.split("\0")
@@ -466,9 +467,31 @@ export async function main(args: string[]) {
 				}) and update the [installation table](docs/site/installation.mdx).`,
 			);
 			tag(dir, core, `npm-${date}-${sha.slice(0, 12)}`, sha, record);
+			git(dir, "restore", "--source=HEAD", "--staged", "--worktree", "--", ".");
 			git(dir, "checkout", "--quiet", "--detach", record);
 		}
-		onMain(dir, core, record);
+		const latest = onMain(dir, core, record);
+		if (cmd === "resume" && latest !== record) {
+			assertReviewed(latest);
+			scan(dir, git(dir, "log", "--format=%B", "-p", `${record}..${latest}`), "surface");
+			const changed = git(dir, "diff", "--name-only", record, latest).split("\n").filter(Boolean);
+			if (
+				changed.some((path) =>
+					/^(src\/|packages\/[^/]+\/(src\/|package\.json)|\.github\/ci\/release-inventory\.json|\.changeset\/(?!README\.md$)[^/]+\.md$)/.test(
+						path,
+					),
+				)
+			)
+				throw new Error(
+					"Runtime, changesets or inventory changed after the release record. Review before continuing.",
+				);
+			git(dir, "checkout", "--quiet", "--detach", latest);
+			if (git(dir, "rev-parse", "HEAD") !== latest) throw new Error("Wrong checkout");
+			if (changed.some((path) => path === "bun.lock" || path.endsWith("package.json")))
+				run(dir, ["bun", "ci"]);
+			run(dir, ["bun", "run", "verify:docs"]);
+			record = latest;
+		}
 		const bundle = await promoteSkills(tmp, dir, snapshot);
 		await promoteSite(tmp, dir, snapshot, record, bundle);
 		console.log("Promotion verified", record, bundle);
