@@ -1,4 +1,10 @@
-import type { RolebookActions, RolebookSharingClient, ServerScope } from "./transport.js";
+import { actionsIdentity } from "./tenancy-client.js";
+import type {
+	RolebookActions,
+	RolebookSharingClient,
+	ScopeRead,
+	ServerScope,
+} from "./transport.js";
 
 export interface ReadyScope {
 	readonly status: "ready";
@@ -73,18 +79,61 @@ function sameScope(a: ServerScope, b: ServerScope): boolean {
 }
 
 /**
+ * What a ready scope's Sharing client was built from, kept off the public snapshot. A client is
+ * reused only for the same server scope, the same resolved Sharing base URL and the same actions
+ * object (one auth client): never across base URLs or auth clients.
+ */
+interface Transport {
+	readonly sharingBase: string;
+	/** `actionsIdentity` of the auth client actions that built the client. */
+	readonly client: object;
+}
+
+const transports = new WeakMap<ReadyScope, Transport>();
+
+function reusable(
+	previous: ReadyScope,
+	scope: ServerScope,
+	sharingBase: string,
+	client: object,
+): boolean {
+	const transport = transports.get(previous);
+	return (
+		transport !== undefined &&
+		transport.sharingBase === sharingBase &&
+		transport.client === client &&
+		sameScope(previous.server, scope)
+	);
+}
+
+/**
  * The non-React scope controller. The constructor reads no global and does no I/O. Every
  * trigger publishes `verifying` synchronously, before it starts the read; a result from an older
  * epoch is discarded; a failure never restores the previous scope; terminal states do not retry on
  * their own.
+ *
+ * Cross-tab signalling separates origins. A local change (`localChange()`: this auth client's own
+ * session or organization calls, `refreshScope()`, a Sharing 401) is announced exactly once, when
+ * the read it caused settles, however many triggers it coalesced with. Any other read (start,
+ * focus, visibility, a received message, retry) never forwards what it received: it posts only
+ * when the server's answer replaced a ready scope this controller had shown with another scope,
+ * `signed_out` or `no_active_organization`. A transient failure (`unavailable`) is never such a
+ * change, so tabs whose reads fail alternately do not keep each other reading. With an unchanging
+ * server every tab posts at most once per change and the exchange always ends. The read timeout
+ * settles the attempt by itself, even when the transport ignores its abort signal.
  */
 export function createScopeController(options: ScopeControllerOptions): ScopeController {
 	const rolebook = options.rolebook;
+	const identity = actionsIdentity(rolebook);
 	const channelName = options.channelName ?? "rolebook.scope.v1";
 	const timeoutMs = options.timeoutMs ?? 10_000;
 	let state: ScopeState = INERT;
 	let epoch = 0;
 	let started = false;
+	/** Incremented by every `start()`: a settlement from an earlier run never carries into this one. */
+	let run = 0;
+	/** A local change is waiting for its read to settle, to be announced once. */
+	let announce = false;
 	let inflight: AbortController | undefined;
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let channel: ChannelLike | undefined;
@@ -94,7 +143,15 @@ export function createScopeController(options: ScopeControllerOptions): ScopeCon
 
 	function publish(next: ScopeState): void {
 		state = next;
-		for (const listener of Array.from(listeners)) listener();
+		for (const listener of Array.from(listeners)) {
+			// A throwing subscriber neither skips the others nor aborts the transition that published:
+			// `beginVerify()` still arms its timeout and starts its read, `settle()` and `stop()` finish.
+			try {
+				listener();
+			} catch {
+				// The subscriber's own failure is its own; the controller's state is already published.
+			}
+		}
 	}
 
 	function post(): void {
@@ -118,8 +175,9 @@ export function createScopeController(options: ScopeControllerOptions): ScopeCon
 		timer = undefined;
 	}
 
-	function beginVerify(): void {
+	function beginVerify(local = false): void {
 		if (!started) return;
+		if (local) announce = true;
 		cancel();
 		const mine = ++epoch;
 		const previous = previousOf(state);
@@ -130,64 +188,95 @@ export function createScopeController(options: ScopeControllerOptions): ScopeCon
 					: { status: "verifying" as const, previous, epoch: mine },
 			),
 		);
+		// A subscriber may have stopped the controller or started a newer read synchronously: this
+		// attempt is then obsolete and must not open a timer or a request of its own.
+		if (!started || mine !== epoch) return;
 		const abort = new AbortController();
 		inflight = abort;
-		timer = setTimeout(() => abort.abort(), timeoutMs);
-		let read: ReturnType<RolebookActions["fetchScope"]>;
+		/** This attempt settles once: the timeout, an answer or a failure, whichever is first. */
+		let attemptSettled = false;
+		const finish = (result: ScopeRead): void => {
+			if (attemptSettled) return;
+			attemptSettled = true;
+			settle(mine, previous, result);
+		};
+		// The timeout settles the attempt itself, so a transport that ignores the abort signal
+		// cannot hold `verifying` open; whatever it answers later is discarded.
+		timer = setTimeout(() => {
+			abort.abort();
+			finish({ kind: "unavailable", code: "NETWORK" });
+		}, timeoutMs);
+		let read: Promise<ScopeRead>;
 		try {
 			read = rolebook.fetchScope(abort.signal);
 		} catch {
 			read = Promise.resolve({ kind: "unavailable", code: "NETWORK" });
 		}
-		read.then(
-			(result) => settle(mine, previous, result),
-			() => settle(mine, previous, { kind: "unavailable", code: "NETWORK" }),
-		);
+		read.then(finish, () => finish({ kind: "unavailable", code: "NETWORK" }));
 	}
 
-	function settle(
-		mine: number,
-		previous: ReadyScope | undefined,
-		result: Awaited<ReturnType<RolebookActions["fetchScope"]>>,
-	): void {
+	/**
+	 * Publish the result of the current attempt. The pending local announcement is taken before
+	 * publishing, so a subscriber that triggers a newer read synchronously starts from a clean
+	 * slate; if this attempt is superseded that way, its announcement is handed to the newer read
+	 * instead of being posted for a scope nobody shows. An operational failure (`unavailable`,
+	 * including a client that cannot be built) is posted only to announce a local change: the
+	 * server did not tell this tab anything new, so it never tells the others.
+	 */
+	function settle(mine: number, previous: ReadyScope | undefined, result: ScopeRead): void {
 		if (!started || mine !== epoch) return;
+		const myRun = run;
 		if (timer !== undefined) clearTimeout(timer);
 		timer = undefined;
 		inflight = undefined;
+		const shouldAnnounce = announce;
+		announce = false;
+		let next: ScopeState;
+		let transition = false;
 		if (result.kind === "ready") {
-			if (previous !== undefined && sameScope(previous.server, result.scope)) {
-				publish(
-					Object.freeze({
-						status: "ready",
-						server: previous.server,
-						client: previous.client,
-						epoch: mine,
-					}),
-				);
-				return;
+			if (
+				previous !== undefined &&
+				reusable(previous, result.scope, result.sharingBase, identity)
+			) {
+				next = Object.freeze({
+					status: "ready",
+					server: previous.server,
+					client: previous.client,
+					epoch: mine,
+				});
+				transports.set(next, { sharingBase: result.sharingBase, client: identity });
+			} else {
+				let client: RolebookSharingClient | undefined;
+				try {
+					client = rolebook.sharingClientFor(result.scope, result.sharingBase, () =>
+						controller.localChange(),
+					);
+				} catch {
+					client = undefined;
+				}
+				if (client === undefined) {
+					next = Object.freeze({ status: "unavailable", code: "CLIENT_UNAVAILABLE" });
+				} else {
+					next = Object.freeze({ status: "ready", server: result.scope, client, epoch: mine });
+					transports.set(next, { sharingBase: result.sharingBase, client: identity });
+					// The same scope through a new transport (another base URL) is not a scope change.
+					transition = previous !== undefined && !sameScope(previous.server, result.scope);
+				}
 			}
-			let client: RolebookSharingClient;
-			try {
-				client = rolebook.sharingClientFor(result.scope, result.sharingBase, () =>
-					controller.localChange(),
-				);
-			} catch {
-				publish(Object.freeze({ status: "unavailable", code: "CLIENT_UNAVAILABLE" }));
-				if (previous !== undefined) post();
-				return;
-			}
-			publish(Object.freeze({ status: "ready", server: result.scope, client, epoch: mine }));
-			if (previous !== undefined) post();
+		} else if (result.kind === "unavailable") {
+			next = Object.freeze({ status: "unavailable", code: result.code });
+		} else {
+			next = Object.freeze({ status: result.kind });
+			transition = previous !== undefined;
+		}
+		publish(next);
+		if (!started || mine !== epoch) {
+			// Hand the announcement to the newer read only within this run: a subscriber that
+			// called `stop(); start()` began a new run that owes nobody this local change.
+			if (shouldAnnounce && started && myRun === run) announce = true;
 			return;
 		}
-		publish(
-			Object.freeze(
-				result.kind === "unavailable"
-					? { status: "unavailable" as const, code: result.code }
-					: { status: result.kind },
-			),
-		);
-		if (previous !== undefined) post();
+		if (shouldAnnounce || transition) post();
 	}
 
 	const controller: ScopeController = {
@@ -201,6 +290,7 @@ export function createScopeController(options: ScopeControllerOptions): ScopeCon
 		start() {
 			if (started) return;
 			started = true;
+			run += 1;
 			const env = options.env ?? (globalThis as unknown as ScopeEnvironment);
 			const onFocus = () => beginVerify();
 			const onVisibility = () => {
@@ -228,6 +318,7 @@ export function createScopeController(options: ScopeControllerOptions): ScopeCon
 		stop() {
 			if (!started) return;
 			started = false;
+			announce = false;
 			epoch += 1;
 			cancel();
 			detach?.();
@@ -244,7 +335,7 @@ export function createScopeController(options: ScopeControllerOptions): ScopeCon
 			unregister?.();
 			unregister = undefined;
 		},
-		localChange: () => beginVerify(),
+		localChange: () => beginVerify(true),
 		retry: () => beginVerify(),
 	};
 	return controller;

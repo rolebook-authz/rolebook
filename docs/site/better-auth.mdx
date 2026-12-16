@@ -2473,15 +2473,11 @@ type ScopeState = {
 function rolebookClient(): {
   id: "rolebook";
   $InferServerPlugin: RolebookPlugin;
+  readonly fetchPlugins: FetchPlugin[];
   getAtoms: () => {
     $rolebookScopeSignal: import("nanostores").PreinitializedWritableAtom<boolean> & object;
   };
-  atomListeners: {
-    signal: "$rolebookScopeSignal";
-    matcher: typeof changesScope;
-    callback: () => void;
-  }[];
-  getActions: ($fetch: unknown, _store: unknown, options: unknown) => {
+  getActions: ($fetch: unknown, $store: unknown, options: unknown) => {
     rolebook: RolebookActions;
   };
 };
