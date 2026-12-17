@@ -2,7 +2,7 @@
 
 # SQLite
 
-WAL is required. The bun executor turns foreign keys on. `createLibsqlExecutor()` from `@rolebook/sharing-sqlite/libsql` takes `file:` URLs only. `sharingTablePrefix` is lowercase and unique. Change a resource key only through `resourceMovedInTransaction()`.
+WAL is required. The bun executor turns foreign keys on. Give the executor a connection of its own, as below, and open a second `new Database(path)` for the application's own statements. `createLibsqlExecutor()` from `@rolebook/sharing-sqlite/libsql` takes `file:` URLs only. `sharingTablePrefix` is lowercase and unique. Change a resource key only through `resourceMovedInTransaction()`.
 
 Create the row and its owner in one transaction with `initializeResourceInTransaction()` inside `withImmediateTransaction()`. Backfill existing records with a one-off script that calls `initializeResource()` per record with its current owner, and run that script only after the user confirms. Route deletes and moves through `withLifecycleTransaction()` with `resourceDeletedInTransaction()` or `resourceMovedInTransaction()`.
 
@@ -16,9 +16,12 @@ import {
 import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
 import { trustedResource } from "@rolebook/core";
 
-const database = new Database(process.env.DATABASE_PATH ?? "app.db");
-database.run("PRAGMA journal_mode = WAL");
-export const sqliteExecutor = createBunSqliteExecutor(database); // also turns foreign keys on
+// The executor gets a connection of its own. Never run application statements on it: they
+// would join an open sharing transaction and be lost when it rolls back.
+export const sqliteExecutor = createBunSqliteExecutor(
+	() => new Database(process.env.DATABASE_PATH ?? "app.db"),
+); // also turns foreign keys on
+await sqliteExecutor.query("PRAGMA journal_mode = WAL");
 
 const projectResource = {
 	resourceType: "project",

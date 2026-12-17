@@ -939,6 +939,16 @@ database.close();
   that admission may wait while a Better Auth transaction is open, so endpoint requests have no
   promise of an immediate HTTP `503`, cancellation or latency bound. Nothing retries a failed request
   for the caller.
+- Better Auth runs some of its own work, sign-up for one, in a transaction on the connection you
+  give it. A statement your application runs directly on that same `Database` object in the
+  meantime joins that transaction: it returns normally and is discarded if Better Auth rolls back,
+  for example when a database hook throws. This is Better Auth's behavior (observed on 1.7.29) and
+  does not involve Rolebook's worker connections. Use that connection for setup, as above, and open
+  a second `new Database(path)` for your application's requests, with `PRAGMA foreign_keys = ON`
+  and `busy_timeout = 0` on it too. Nothing is lost silently there, but the connections contend: a
+  write of yours that commits while a sign-up is in progress can make that sign-up fail
+  (`422 FAILED_TO_CREATE_USER`), and a write that meets Better Auth's or Rolebook's write lock
+  fails with `SQLITE_BUSY`. Retry either one in your application.
 - `kit.close()` closes only the kit's worker connections (idempotent). After that, every Rolebook
   operation request is refused at admission with `503 SHARING_SCHEMA_UNAVAILABLE`, before the core
   runs, including on a server that has already answered requests. Teams are PostgreSQL only.

@@ -35,9 +35,10 @@ import {
 } from "@rolebook/sharing-sqlite";
 import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
 
-const database = new Database("app.db");
-database.run("PRAGMA journal_mode = WAL");
-const executor = createBunSqliteExecutor(database); // also runs PRAGMA foreign_keys = ON
+// A connection of the executor's own; it also runs PRAGMA foreign_keys = ON on it.
+// Open a second `new Database("app.db")` for your application's own statements.
+const executor = createBunSqliteExecutor(() => new Database("app.db"));
+await executor.query("PRAGMA journal_mode = WAL");
 
 const projectTable = {
   resourceType: "project",
@@ -153,8 +154,21 @@ node:sqlite, wrap `DatabaseSync` the same way with `statement.columns()` and `da
 
 Pass `() => new Database("app.db")` to give the Bun executor its own connection. At shutdown,
 `await executor.close()` drains queued work and closes that connection. Passing an existing
-`Database` keeps the caller responsible for closing it. Reserve that connection for sharing, since
-direct application statements join any transaction open on it.
+`Database` keeps the caller responsible for closing it.
+
+**Never run your own statements on the executor's connection.** The executor queues only what goes
+through it, and the adapter awaits inside its transactions. A statement your application runs
+directly on the same `Database` object in the meantime joins the open transaction:
+
+- It returns normally, and is discarded if that transaction rolls back. Any failure rolls back, a
+  failed read included. A rollback also happens without one: a Sharing command on a tenant that is
+  not enrolled in a hierarchy rolls back one transaction as part of its normal work, even when it
+  answers `APPLIED`.
+- A `COMMIT` of yours commits half of a Sharing change.
+
+Open a second `new Database(path)` for your own queries, with `PRAGMA foreign_keys = ON` and
+`busy_timeout = 0` on it too. A write on that connection that meets an open Sharing write
+transaction fails with `SQLITE_BUSY`, so your application is told and nothing is lost.
 
 One synchronous `Database` is one connection: open one connection (and executor) per concurrent writer.
 With several connections to one file in one process, keep `PRAGMA busy_timeout` at 0, because a
