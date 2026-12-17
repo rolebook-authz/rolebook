@@ -54,6 +54,14 @@ the release data remains unchanged. If a pending PR's base moves, a new tag woul
 created on a moved branch, or someone edits a generated PR, reconcile by hand. The coordinator
 does not rebase an approved release onto unreviewed content.
 
+Before the website pin PR exists, the command proposes it from the current website `main` if that
+commit descends from the website commit saved at the start and leaves `rolebook-source.json`
+unchanged. Otherwise it stops. It saves that base before proposing, and an open or merged pin PR
+keeps it. When a skills PR merges, the command saves the merge commit. A later skills version
+for the same candidate is proposed from that commit, so skills `main` must still be there. If the
+merge was never saved, for example after an interruption or with an older candidate file, the
+command reuses the merged PR for the same version and stops for a newer one.
+
 ### Recovery
 
 Run `bun run release:orchestrate resume <original-sha>` after an interruption. If the workflow ID
@@ -67,7 +75,7 @@ must match the original integrity. A mismatch needs investigation and potentiall
 release. Never retag or roll back automatically.
 
 The private local directory `~/.local/state/rolebook-releases` holds the candidate, workflow ID,
-verified archive and digest, and last successful site fingerprint. Preserve these files.
+website and skills bases, verified archive and digest, and last successful site fingerprint. Preserve these files.
 GitHub retains the archive for seven days. If both copies are gone, reconcile manually.
 The `active` directory prevents simultaneous promotion on the same machine. If a process was
 killed, confirm it exited before removing the empty lock directory. A timeout is resumable.
