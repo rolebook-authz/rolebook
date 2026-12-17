@@ -30,10 +30,13 @@ export async function withPinnedSearchPath<T>(
 			);
 			requireFact(resolved.actual && resolved.actual === resolved.expected);
 		}
+	// The function form, not SET LOCAL: a bound transaction admits only plain statements.
+	// Both are transaction-local and revert at COMMIT or ROLLBACK.
+	const pin = "SELECT pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true) AS pinned";
 	const restore = "SELECT pg_catalog.set_config('search_path', ?, true) AS restored";
-	await q("SET LOCAL search_path = pg_catalog, pg_temp", []);
 	pinned.add(s);
 	try {
+		requireFact(one(await q(pin, [])).pinned === "pg_catalog, pg_temp");
 		const result = await work();
 		requireFact(one(await q(restore, [original])).restored === original);
 		return result;

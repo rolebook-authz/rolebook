@@ -38,6 +38,7 @@ import {
 import { session } from "../src/membership-reconciliation-layout.js";
 import { planReconciliation, verifyDeployment } from "../src/membership-reconciliation-plan.js";
 import {
+	createMembershipAdmitter,
 	createMembershipReconciler,
 	enrollmentWitness,
 	type ReconcileRequest,
@@ -45,7 +46,7 @@ import {
 import { resolveTables } from "../src/tables.js";
 import { createScratchDatabase, requireSetupCapabilities, SETUP_CAPS } from "./pg-setup.js";
 
-import { created, ledger, MiB } from "./membership-enrollment-fixtures.js";
+import { created, ledger, MiB, replay } from "./membership-enrollment-fixtures.js";
 import { dropScratchDatabase } from "./membership-reconciliation-fixtures.js";
 
 requireSetupCapabilities("membership enrollment and reconciliation");
@@ -420,7 +421,29 @@ async function enrolled(
 				executor,
 			});
 		const checkDeployment = () => offline((q) => verifyDeployment(session(c, q), seal, true));
-		return { gate, request, query, verify, seed, close, app, rec, checkDeployment };
+		const admitter = createMembershipAdmitter(c, seal, connection, executor);
+		const enroll = () => createMembershipEnroller(config, context).enroll(connection);
+		const verifySubject = (tenantId: string, id: string, expectedGeneration: bigint) =>
+			verifier.verify({
+				purpose: "read",
+				tenantId,
+				subjects: [{ type: "user", id, expectedGeneration }],
+				executor,
+			});
+		return {
+			gate,
+			request,
+			query,
+			verify,
+			seed,
+			close,
+			app,
+			rec,
+			checkDeployment,
+			admitter,
+			enroll,
+			verifySubject,
+		};
 	} catch (error) {
 		await close();
 		throw error;
@@ -599,6 +622,83 @@ for (const dialect of ["sqlite", "postgres"] as const) {
 						`SELECT tenure FROM ${rec}tenure_claim WHERE tenant_id='t' AND subject_id='alice' ORDER BY tenure`,
 					),
 				).toEqual([{ tenure: "m-alice" }, { tenure: "m3" }]);
+			} finally {
+				await w.close();
+			}
+		},
+		30000,
+	);
+
+	test.skipIf(dialect === "postgres" && !SETUP_CAPS.createdb)(
+		`${dialect} first admission composes with enrollment replay and reconciliation`,
+		async () => {
+			const w = await enrolled(dialect, ["t"]);
+			try {
+				const { admitter, enroll, verifySubject, query, app, rec, gate, request } = w;
+				// Arming already ends the enrollment replay window; admission never reopens it.
+				const armed = await enroll();
+				expect(armed).toMatchObject({ enrolled: false });
+				await query(`INSERT INTO ${app}"user" VALUES ('carol','a-carol')`);
+				await query(`INSERT INTO ${app}member VALUES ('t','carol','m-carol','on')`);
+				expect(await verifySubject("t", "carol", 2n)).toMatchObject({ verified: false });
+				expect(await admitter.admit({ tenantId: "t", subjectId: "carol" })).toEqual({
+					status: "admitted",
+					generation: 2n,
+				});
+				expect(await verifySubject("t", "carol", 2n)).toMatchObject({ verified: true });
+				await w.checkDeployment();
+				// A12: the one-time enrollment proof no longer replays once admission added a binding.
+				expect(await enroll()).toEqual(armed);
+				expect(await enroll()).not.toEqual(replay);
+				expect(await admitter.admit({ tenantId: "t", subjectId: "carol" })).toEqual({
+					status: "already_admitted",
+					generation: 2n,
+				});
+				// A13: the admitted generation-2 binding reconciles like an enrolled one.
+				const remove = {
+					subjectId: "carol",
+					expectedGeneration: 2n,
+					oldM: "m-carol",
+					oldU: "a-carol",
+				} as const;
+				await query(`DELETE FROM ${app}member WHERE uid='carol'`);
+				expect(await gate.start(request("start", remove))).toEqual({ status: "blocked" });
+				expect(await gate.finish(request("finish", remove))).toEqual({ status: "retired" });
+				expect(await admitter.admit({ tenantId: "t", subjectId: "carol" })).toEqual({
+					status: "refused",
+					reason: "not_found",
+				});
+				await query(`INSERT INTO ${app}member VALUES ('t','carol','m-carol2','on')`);
+				expect(await admitter.admit({ tenantId: "t", subjectId: "carol" })).toEqual({
+					status: "refused",
+					reason: "bound",
+				});
+				const rejoin = {
+					subjectId: "carol",
+					operationId: "back",
+					expectedGeneration: 2n,
+					intent: "rejoin",
+					oldM: "m-carol",
+					oldU: "a-carol",
+					nextM: "m-carol2",
+					nextU: "a-carol",
+					sessionsInvalidated: false,
+				} as const;
+				expect(await gate.start(request("start", rejoin))).toEqual({ status: "blocked" });
+				expect(await gate.finish(request("finish", rejoin))).toEqual({ status: "rebound" });
+				expect(await verifySubject("t", "carol", 3n)).toMatchObject({ verified: true });
+				expect(
+					await query(
+						`SELECT CAST(generation AS text) AS g,phase FROM ${rec}history WHERE subject_id='carol' ORDER BY generation,phase`,
+					),
+				).toEqual([
+					{ g: "2", phase: "admit" },
+					{ g: "2", phase: "block" },
+					{ g: "2", phase: "rejoin" },
+					{ g: "2", phase: "retire" },
+					{ g: "3", phase: "admit" },
+				]);
+				await w.checkDeployment();
 			} finally {
 				await w.close();
 			}
