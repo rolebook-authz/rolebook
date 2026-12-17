@@ -1,3 +1,4 @@
+import { rolebookOwned, unplannedIncomingSqlite } from "./membership-catalog-inventory.js";
 import { baseline, fail, refuse, type EnrollmentPlan } from "./membership-enrollment-plan.js";
 import { enrollmentRows } from "./membership-enrollment-rows.js";
 import { projectionsFit, scanSource, type Encoding } from "./membership-enrollment-source.js";
@@ -78,6 +79,9 @@ async function enrollSqlite(
 	);
 	const reason = baseline(observed, replay);
 	if (reason) return refuse(reason);
+	// Only Rolebook's own relations may reference Rolebook-owned ones.
+	const owned = plan.c.catalog.relations.filter((r) => rolebookOwned(r.role)).map((r) => r.name);
+	if (await unplannedIncomingSqlite(q, owned)) return refuse("boundary_unproven");
 	if (token && !(await anchor.readSqlite(q, token, names)).anchorMatches)
 		return refuse("anchor_mismatch");
 	const source = await scanSource(plan.c, q, undefined, encoding);

@@ -528,20 +528,40 @@ describe("phase refusals and precedence", () => {
 					reason: "unsupported_extension",
 				},
 			]);
+			// The rest of a group stays a partial group; a lone table without its characteristic
+			// column is an ordinary application table.
 			const drift = `ALTER TABLE ext_${table} RENAME COLUMN ${column} TO unrelated`;
 			db.exec(drift);
-			expect(await label(db, inspector(1))).toBe("inventory:-:-:boundary_unproven");
+			expect([table, await label(db, inspector(1))]).toEqual([
+				table,
+				table === "approval_request" ? "match" : "inventory:-:-:boundary_unproven",
+			]);
 			db.close();
 		}
 	});
 
 	test("inventory: unknown objects, extra families and controls, extensions, TEMP and attached", async () => {
+		// Ordinary application tables and views are allowed.
 		const unknown = await world(1);
 		unknown.exec("CREATE TABLE session (id TEXT PRIMARY KEY)");
-		expect(await label(unknown, inspector(1))).toBe("inventory:-:-:boundary_unproven");
+		expect(await label(unknown, inspector(1))).toBe("match");
 		const view = await world(1);
 		view.exec("CREATE VIEW v AS SELECT 1 AS one");
-		expect(await label(view, inspector(1))).toBe("inventory:-:-:boundary_unproven");
+		expect(await label(view, inspector(1))).toBe("match");
+		// Reserved names of any kind are not.
+		for (const ddl of [
+			"CREATE VIEW x_rolebook_owner AS SELECT 1 AS one",
+			"CREATE TABLE rblm_notes (id TEXT)",
+			"CREATE TABLE rb_f00_rolebook_extra (id TEXT)",
+			"CREATE TABLE rolebook_control_other (id TEXT)",
+		]) {
+			const reserved = await world(1);
+			reserved.exec(ddl);
+			expect([ddl, await label(reserved, inspector(1))]).toEqual([
+				ddl,
+				"inventory:-:-:boundary_unproven",
+			]);
+		}
 		const temp = await world(1);
 		temp.exec("CREATE TEMP TABLE scratch (id TEXT)");
 		expect(await label(temp, inspector(1))).toBe("inventory:-:-:boundary_unproven");
@@ -582,10 +602,15 @@ describe("phase refusals and precedence", () => {
 		const legacy = await world(1);
 		legacy.exec("CREATE TABLE rolebook_hierarchy_admission (tenant_id TEXT)");
 		expect(await label(legacy, inspector(1))).toBe("inventory:-:-:extra_control");
-		// A partial group stays unproven.
+		// A partial group stays unproven once a table carries its characteristic columns; a
+		// lookalike name alone is an application table.
 		const partial = await world(1);
 		partial.exec(
 			"CREATE TABLE other_descriptor_profile (sharing_table_prefix TEXT, profile_id TEXT)",
+		);
+		expect(await label(partial, inspector(1))).toBe("match");
+		partial.exec(
+			"ALTER TABLE other_descriptor_profile ADD COLUMN resource_type TEXT; ALTER TABLE other_descriptor_profile ADD COLUMN descriptor_binding TEXT",
 		);
 		expect(await label(partial, inspector(1))).toBe("inventory:-:-:boundary_unproven");
 		// An extension group under an arbitrary prefix.
@@ -593,7 +618,11 @@ describe("phase refusals and precedence", () => {
 		approval.exec(
 			"CREATE TABLE app_approval_request (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT, tenant TEXT, request_key TEXT, status TEXT, policy_id TEXT, document TEXT); CREATE INDEX app_approval_request_tenant_idx ON app_approval_request (tenant, seq DESC); CREATE INDEX app_approval_request_key_idx ON app_approval_request (request_key)",
 		);
-		expect(await label(approval, inspector(1))).toBe("inventory:-:-:boundary_unproven");
+		expect(await label(approval, inspector(1))).toBe("match");
+		approval.exec(
+			"ALTER TABLE app_approval_request ADD COLUMN subject_type TEXT; ALTER TABLE app_approval_request ADD COLUMN subject_id TEXT; ALTER TABLE app_approval_request ADD COLUMN expires_at_ms INTEGER; ALTER TABLE app_approval_request ADD COLUMN grant_expires_at_ms INTEGER",
+		);
+		expect(await label(approval, inspector(1))).toBe("inventory:-:-:unsupported_extension");
 		approval.exec("DROP INDEX app_approval_request_key_idx");
 		expect(await label(approval, inspector(1))).toBe("inventory:-:-:boundary_unproven");
 	});
@@ -615,10 +644,12 @@ describe("phase refusals and precedence", () => {
 		expect(await label(db, inspector(1))).toBe("match");
 	});
 
-	test("state comes last: an unknown table wins over a populated resource", async () => {
+	test("state comes last: a reserved table wins over a populated resource", async () => {
 		const db = await world(1);
 		db.exec(`INSERT INTO f00s (tenant_id, id, version) VALUES ('w1', 'r1', 1)`);
 		db.exec("CREATE TABLE notes (id TEXT)");
+		expect(await label(db, inspector(1))).toBe("state:resource:0:resource_rows_present:true");
+		db.exec("CREATE TABLE notes_rolebook_owner (id TEXT)");
 		expect(await label(db, inspector(1))).toBe("inventory:-:-:boundary_unproven");
 	});
 });
@@ -741,7 +772,7 @@ describe("ownership, composition and configuration", () => {
 			"inherited",
 		]) {
 			const db = await world(1);
-			if (mode === "refusal") db.exec("CREATE TABLE outside(id TEXT)");
+			if (mode === "refusal") db.exec("CREATE TABLE outside_rolebook_owner(id TEXT)");
 			let prepared = 0,
 				finalized = 0,
 				closed = 0,

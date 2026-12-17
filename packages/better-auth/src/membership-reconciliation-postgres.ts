@@ -1,4 +1,19 @@
-import { digest, one, requireFact, type Session } from "./membership-reconciliation-layout.js";
+import {
+	digest,
+	one,
+	requireFact,
+	sealedRelations,
+	type Session,
+} from "./membership-reconciliation-layout.js";
+
+/** The parent-side referential actions PostgreSQL attaches to a referenced table. */
+const PARENT_RI = ["cascade", "noaction", "restrict", "setdefault", "setnull"].flatMap((action) => [
+	`RI_FKey_${action}_del`,
+	`RI_FKey_${action}_upd`,
+]);
+
+/** The child-side referential checks PostgreSQL attaches to a referencing table. */
+const CHILD_RI = ["RI_FKey_check_ins", "RI_FKey_check_upd"];
 
 // Snapshot only non-volatile catalog fields. The offline owner excludes DDL. Online comparison
 // includes physical identities, indexes, trigger enablement and the bodies of guard functions.
@@ -51,6 +66,9 @@ export async function withPinnedSearchPath<T>(
 	}
 }
 
+/** A fixed name list as a PostgreSQL `name[]` literal (internal names only). */
+const pgNames = (names: readonly string[]) => `'{${names.join(",")}}'::pg_catalog.name[]`;
+
 async function pinnedLayout(s: Session, offline: boolean) {
 	const { q } = s;
 	const settings = one(
@@ -70,21 +88,36 @@ async function pinnedLayout(s: Session, offline: boolean) {
 			settings.recovery === false,
 	);
 	// The verified catalog includes the configured source and all three ledger tables.
-	const { catalog } = s.c;
 	// Only track cross-table attachments for non-catalog functions. Unrelated FKs share RI functions.
-	const scope = catalog.relations.map(({ schema, name }) => [schema, name]);
+	// Rolebook-owned relations are sealed whole. An application relation (`m.mapped`, its mapped
+	// column numbers) omits only its unmapped columns and what touches nothing else, foreign keys
+	// from tables outside the plan and their parent-side referential triggers.
+	const scope = sealedRelations(s.c).map(({ schema, name, columns }) => [schema, name, columns]);
 	const rows = await q(
-		`SELECT pg_catalog.json_build_array(n.oid,n.nspname,n.nspowner,n.nspacl,c.oid,c.relname,c.relkind,c.relpersistence,c.relrowsecurity,c.relforcerowsecurity,c.relispartition,c.relowner,c.relacl,c.relhasrules,c.reloftype,c.relam,c.relreplident,
+		`WITH scope AS (SELECT (r->>0)::name AS s,(r->>1)::name AS r,
+ CASE WHEN pg_catalog.jsonb_typeof(r->2)='array' THEN ARRAY(SELECT pg_catalog.jsonb_array_elements_text(r->2))::name[] END AS cols
+ FROM pg_catalog.jsonb_array_elements(?::jsonb) r),
+ planned AS (SELECT c.oid FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+ WHERE n.nspname IN ('rolebook_reconciliation','rolebook_membership') OR (n.nspname,c.relname) IN (SELECT s,r FROM scope))
+ SELECT pg_catalog.json_build_array(n.oid,n.nspname,n.nspowner,n.nspacl,c.oid,c.relname,c.relkind,c.relpersistence,c.relrowsecurity,c.relforcerowsecurity,c.relispartition,c.relowner,c.relacl,c.relhasrules,c.reloftype,c.relam,c.relreplident,
  (SELECT pg_catalog.json_agg(pg_catalog.json_build_array(d.defaclrole,d.defaclnamespace,d.defaclobjtype,d.defaclacl) ORDER BY d.oid)
  FROM pg_catalog.pg_default_acl d WHERE n.nspname IN ('rolebook_reconciliation','rolebook_membership')
  AND d.defaclrole=n.nspowner AND d.defaclnamespace IN (0,n.oid)),
  (SELECT pg_catalog.json_agg(pg_catalog.json_build_array(r.oid,r.rulename,r.ev_type,r.ev_enabled,r.is_instead,pg_catalog.pg_get_ruledef(r.oid)) ORDER BY r.oid) FROM pg_catalog.pg_rewrite r WHERE r.ev_class=c.oid),
  (SELECT pg_catalog.json_agg(pg_catalog.json_build_array(p.oid,p.polname,p.polcmd,p.polpermissive,p.polroles,pg_catalog.pg_get_expr(p.polqual,p.polrelid),pg_catalog.pg_get_expr(p.polwithcheck,p.polrelid)) ORDER BY p.oid) FROM pg_catalog.pg_policy p WHERE p.polrelid=c.oid),
  (SELECT pg_catalog.json_agg(pg_catalog.json_build_array(h.inhrelid,h.inhparent,h.inhseqno) ORDER BY h.inhparent,h.inhseqno,h.inhrelid) FROM pg_catalog.pg_inherits h WHERE h.inhparent=c.oid OR h.inhrelid=c.oid),
- (SELECT pg_catalog.json_agg(pg_catalog.json_build_array(a.attname,a.atttypid,a.attcollation,a.attnotnull,a.attgenerated,a.attisdropped,a.attacl,a.attidentity,a.atttypmod,a.attndims,a.attislocal,a.attinhcount,a.atthasmissing,pg_catalog.pg_get_expr(d.adbin,d.adrelid)) ORDER BY a.attnum)
- FROM pg_catalog.pg_attribute a LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid=c.oid AND a.attnum>0),
- (SELECT pg_catalog.json_agg(pg_catalog.json_build_array(k.oid,k.conname,k.conrelid,k.confrelid,k.contype,k.convalidated,k.conenforced,k.conislocal,pg_catalog.pg_get_constraintdef(k.oid)) ORDER BY k.oid) FROM pg_catalog.pg_constraint k WHERE k.conrelid=c.oid OR k.confrelid=c.oid),
- (SELECT pg_catalog.json_agg(pg_catalog.json_build_array(i.indexrelid,i.indisvalid,i.indisready,i.indislive,pg_catalog.pg_get_indexdef(i.indexrelid)) ORDER BY i.indexrelid) FROM pg_catalog.pg_index i WHERE i.indrelid=c.oid),
+ (SELECT pg_catalog.json_agg(pg_catalog.json_build_array(a.attnum,a.attname,a.atttypid,a.attcollation,a.attnotnull,a.attgenerated,a.attisdropped,a.attacl,a.attidentity,a.atttypmod,a.attndims,a.attislocal,a.attinhcount,pg_catalog.pg_get_expr(d.adbin,d.adrelid)) ORDER BY a.attnum)
+ FROM pg_catalog.pg_attribute a LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
+ WHERE a.attrelid=c.oid AND a.attnum>0 AND (m.mapped IS NULL OR a.attnum=ANY(m.mapped))),
+ (SELECT pg_catalog.json_agg(pg_catalog.json_build_array(k.oid,k.conname,k.conrelid,k.confrelid,k.contype,k.convalidated,k.conenforced,k.conislocal,pg_catalog.pg_get_constraintdef(k.oid)) ORDER BY k.oid) FROM pg_catalog.pg_constraint k
+ WHERE (k.conrelid=c.oid OR k.confrelid=c.oid) AND (m.mapped IS NULL
+ OR (k.conrelid=c.oid AND (k.conkey IS NULL OR pg_catalog.cardinality(k.conkey)=0
+  OR 0=ANY(k.conkey) OR k.conkey OPERATOR(pg_catalog.&&) m.mapped
+  OR k.confrelid IN (SELECT oid FROM planned)))
+ OR (k.confrelid=c.oid AND k.conrelid IN (SELECT oid FROM planned)))),
+ (SELECT pg_catalog.json_agg(pg_catalog.json_build_array(i.indexrelid,i.indisvalid,i.indisready,i.indislive,pg_catalog.pg_get_indexdef(i.indexrelid)) ORDER BY i.indexrelid) FROM pg_catalog.pg_index i
+ WHERE i.indrelid=c.oid AND (m.mapped IS NULL OR i.indexprs IS NOT NULL OR i.indpred IS NOT NULL
+ OR i.indkey::pg_catalog.int2[] OPERATOR(pg_catalog.&&) m.mapped OR 0=ANY(i.indkey::pg_catalog.int2[]))),
  (SELECT pg_catalog.json_agg(pg_catalog.json_build_array(t.oid,t.tgname,t.tgenabled,pg_catalog.pg_get_triggerdef(t.oid),
  t.tgisinternal,t.tgconstraint,t.tgconstrrelid,t.tgconstrindid,t.tgdeferrable,t.tginitdeferred,
  p.oid,p.proname,p.prokind,p.prorettype,p.pronargs,p.provariadic,p.prosupport,p.pronargdefaults,p.proargdefaults,p.proallargtypes,
@@ -93,11 +126,26 @@ async function pinnedLayout(s: Session, offline: boolean) {
  (SELECT pg_catalog.json_agg(pg_catalog.json_build_array(other.oid,other.tgrelid,other.tgname) ORDER BY other.oid)
  FROM pg_catalog.pg_trigger other WHERE other.tgfoid=p.oid
  AND p.pronamespace<>'pg_catalog'::pg_catalog.regnamespace)) ORDER BY t.oid)
- FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_proc p ON p.oid=t.tgfoid JOIN pg_catalog.pg_language l ON l.oid=p.prolang WHERE t.tgrelid=c.oid))::text AS signature
+ FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_proc p ON p.oid=t.tgfoid JOIN pg_catalog.pg_language l ON l.oid=p.prolang
+ WHERE t.tgrelid=c.oid AND NOT (m.mapped IS NOT NULL AND t.tgisinternal
+ AND p.pronamespace='pg_catalog'::pg_catalog.regnamespace AND (
+  (p.proname=ANY(${pgNames(PARENT_RI)})
+   AND EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k WHERE k.oid=t.tgconstraint AND k.contype='f'
+    AND k.confrelid=c.oid AND k.conrelid<>c.oid AND k.conrelid=t.tgconstrrelid
+    AND k.conrelid NOT IN (SELECT oid FROM planned)))
+  OR (p.proname=ANY(${pgNames(CHILD_RI)})
+   AND EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k WHERE k.oid=t.tgconstraint AND k.contype='f'
+    AND k.conrelid=c.oid AND k.confrelid<>c.oid AND k.confrelid=t.tgconstrrelid
+    AND k.conkey IS NOT NULL AND pg_catalog.cardinality(k.conkey)>0
+    AND NOT (0=ANY(k.conkey)) AND NOT (k.conkey OPERATOR(pg_catalog.&&) m.mapped)
+    AND k.confrelid NOT IN (SELECT oid FROM planned)))))))::text AS signature
  FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+ LEFT JOIN scope sc ON sc.s=n.nspname AND sc.r=c.relname
+ CROSS JOIN LATERAL (SELECT CASE WHEN sc.cols IS NOT NULL AND n.nspname NOT IN ('rolebook_reconciliation','rolebook_membership')
+ THEN ARRAY(SELECT a.attnum FROM pg_catalog.pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
+ AND a.attname=ANY(sc.cols) ORDER BY a.attnum) END AS mapped) m
  WHERE c.relpersistence<>'t' AND c.relkind NOT IN ('i','I') AND
- (n.nspname IN ('rolebook_reconciliation','rolebook_membership') OR (n.nspname,c.relname) IN
- (SELECT (r->>0)::name,(r->>1)::name FROM pg_catalog.jsonb_array_elements(?::jsonb) r))
+ (n.nspname IN ('rolebook_reconciliation','rolebook_membership') OR sc.s IS NOT NULL)
  ORDER BY c.oid LIMIT 4097`,
 		[JSON.stringify(scope)],
 	);

@@ -402,13 +402,13 @@ test("partial, incompatible, occupied and unanchored ledger sets never become fr
 	}
 });
 
-test("unknown store, changed registration cache and missing family registry withhold enrollment", async () => {
+test("reserved store, changed registration cache and missing family registry withhold enrollment", async () => {
 	const w = await sqliteWorld();
 	try {
-		w.db.exec("CREATE TABLE old_store(id TEXT)");
+		w.db.exec("CREATE TABLE old_rolebook_owner(id TEXT)");
 		expect(await w.owner.enroll(w.db)).toEqual(denied("boundary_unproven"));
 		w.db.exec(
-			"DROP TABLE old_store;UPDATE rolebook_sharing_descriptor_binding SET collation_validation='{}'",
+			"DROP TABLE old_rolebook_owner;UPDATE rolebook_sharing_descriptor_binding SET collation_validation='{}'",
 		);
 		expect(await w.owner.enroll(w.db)).toEqual(denied("catalog_mismatch"));
 		w.db.exec("DELETE FROM rolebook_sharing_descriptor_binding");

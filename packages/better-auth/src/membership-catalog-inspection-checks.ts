@@ -15,7 +15,11 @@ import { ConsistencyUnavailableError } from "@rolebook/sharing";
  * result. No stage takes a raw allowlist, a callback or a precomputed success.
  */
 import type { CapturedBinding } from "./membership-binding-config.js";
-import { inventoryPostgres, inventorySqlite } from "./membership-catalog-inventory.js";
+import {
+	inventoryPostgres,
+	inventoryScope,
+	inventorySqlite,
+} from "./membership-catalog-inventory.js";
 import type { InventoryFinding, InventoryIdentity } from "./membership-catalog-inventory.js";
 import {
 	checkPostgresSeeds,
@@ -382,6 +386,7 @@ const key = (relation: string, familyIndex: number | null) => `${relation}\0${fa
 export function planCatalogInspection(captured: CapturedBinding): CatalogInspectionPlan {
 	const { dialect } = captured;
 	const plan = captured.catalog;
+	const scope = inventoryScope(plan);
 	const schema = planSchemaInspection(captured);
 	const structure = planStructureInspection(captured);
 	const registration = planRegistrationInspection(captured);
@@ -539,10 +544,11 @@ export function planCatalogInspection(captured: CapturedBinding): CatalogInspect
 		};
 		const seeds = await checkPostgresSeeds(query, seedSpec, guard);
 		if (!seeds.ok) return refused(seedRefusal(seeds));
-		const finding = await inventoryPostgres(query, [
-			...prior,
-			...verified.map((relation): InventoryIdentity => relation),
-		]);
+		const finding = await inventoryPostgres(
+			query,
+			[...prior, ...verified.map((relation): InventoryIdentity => relation)],
+			scope,
+		);
 		if (finding !== undefined) return refused(inventoryRefusal(finding));
 		const observed = await observeState(
 			query,
@@ -626,7 +632,7 @@ export function planCatalogInspection(captured: CapturedBinding): CatalogInspect
 			caches,
 		);
 		if (!seeds.ok) return refused(seedRefusal(seeds));
-		const finding = await inventorySqlite(query, [...prior, ...verified]);
+		const finding = await inventorySqlite(query, [...prior, ...verified], scope);
 		if (finding !== undefined) return refused(inventoryRefusal(finding));
 		const observed = await observeState(
 			query,

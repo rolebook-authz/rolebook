@@ -222,7 +222,9 @@ async function enrolled(
 				})),
 			),
 		);
-		const seal = await offline((q) => planReconciliation(c, "epoch").arm(q, pinned));
+		const seal = await offline((q) =>
+			planReconciliation(c, "epoch", { bareUser: false }).arm(q, pinned),
+		);
 		expect(seal).toMatchObject({
 			count: String(tenants.length * users.length),
 			witness: pinned.sha256,

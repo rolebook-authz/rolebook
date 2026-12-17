@@ -309,11 +309,12 @@ function clauseClass(first: DdlToken | undefined): DdlDifference {
 }
 
 /**
- * The clauses of one column definition after its name: the declared type (class `column`), then
- * each constraint. A clause ends at the next depth-0 clause keyword, except within REFERENCES
- * (`NOT DEFERRABLE`, `SET NULL`, `SET DEFAULT`) and directly after DEFAULT (its value).
+ * Split one column definition after its name into depth-0 clauses: the declared type, then each
+ * constraint. A clause ends at the next depth-0 clause keyword, except within REFERENCES
+ * (`NOT DEFERRABLE`, `SET NULL`, `SET DEFAULT`) and directly after `DEFAULT <value>` (never after
+ * `ON DELETE/UPDATE SET DEFAULT`).
  */
-function columnClauses(tokens: readonly DdlToken[]): (readonly [DdlDifference, string])[] {
+function splitColumnClauses(tokens: readonly DdlToken[]): DdlToken[][] {
 	const clauses: DdlToken[][] = [[]];
 	let depth = 0;
 	let inReferences = false;
@@ -328,7 +329,7 @@ function columnClauses(tokens: readonly DdlToken[]): (readonly [DdlDifference, s
 			// `NOT NULL` starts a clause; `NOT DEFERRABLE` continues REFERENCES.
 			!(inReferences && isWord(token, "not") && isWord(tokens[at + 1], "deferrable")) &&
 			!(inReferences && isWord(previous, "set")) &&
-			!isWord(previous, "default") &&
+			!(isWord(previous, "default") && !isWord(tokens[at - 2], "set")) &&
 			// The name after CONSTRAINT and the null after NOT belong to their clause.
 			!isWord(previous, "constraint") &&
 			!(isWord(token, "null") && isWord(previous, "not"));
@@ -341,17 +342,20 @@ function columnClauses(tokens: readonly DdlToken[]): (readonly [DdlDifference, s
 		if (token.kind === "punct" && token.text === ")") depth--;
 		(clauses[clauses.length - 1] as DdlToken[]).push(token);
 	}
-	return clauses
-		.filter((clause) => clause.length > 0)
-		.map((clause, index) => {
-			const body = isWord(clause[0], "constraint") ? clause.slice(2) : clause;
-			// The first clause is the declared type (possibly empty), unless it is a constraint.
-			const kind =
-				index === 0 && !COLUMN_CLAUSES.includes(foldAscii(clause[0]?.text ?? ""))
-					? "column"
-					: clauseClass(body[0]);
-			return [kind, key(clause)] as const;
-		});
+	return clauses.filter((clause) => clause.length > 0);
+}
+
+/** Tagged clause keys of one column definition. */
+function columnClauses(tokens: readonly DdlToken[]): (readonly [DdlDifference, string])[] {
+	return splitColumnClauses(tokens).map((clause, index) => {
+		const body = isWord(clause[0], "constraint") ? clause.slice(2) : clause;
+		// The first clause is the declared type (possibly empty), unless it is a constraint.
+		const kind =
+			index === 0 && !COLUMN_CLAUSES.includes(foldAscii(clause[0]?.text ?? ""))
+				? "column"
+				: clauseClass(body[0]);
+		return [kind, key(clause)] as const;
+	});
 }
 
 /** The outline of a `CREATE TABLE` declaration, or `undefined` when it is not one. */
@@ -457,6 +461,47 @@ export function tableDdlDifference(
 		if (!sameClass(found.constraints, wanted.constraints, kind)) return kind;
 	}
 	return undefined;
+}
+
+/**
+ * The declared facts of chosen columns of a stored `CREATE TABLE`, or `undefined` when it cannot be
+ * read with certainty: each chosen column's definition key (its folded name, declared type,
+ * COLLATE, DEFAULT, constraint and REFERENCES clauses as tokens), the keys of every table CHECK and
+ * of the other table constraints that name a chosen column, and the table options. Declarations of other columns
+ * are ignored, so adding one changes nothing here.
+ */
+export function declaredColumns(
+	sql: unknown,
+	columns: ReadonlySet<string>,
+): readonly string[] | undefined {
+	const found = outline(sql);
+	if (found === undefined) return undefined;
+	const facts: string[] = [];
+	for (const name of [...columns].sort()) {
+		const definition = found.definitions.get(name);
+		if (definition === undefined) return undefined;
+		facts.push(JSON.stringify(["column", name, key(definition)]));
+	}
+	const named = (token: DdlToken) =>
+		(token.kind === "word" || token.kind === "quoted") && columns.has(foldAscii(token.text));
+	const constraints = found.constraintTokens
+		.filter((tokens) => isWord(tokens[0], "check") || tokens.some(named))
+		.map((tokens) => JSON.stringify(["constraint", key(tokens)]));
+	// Unmapped column CHECKs that name a mapped column or name no column (constant check).
+	for (const [column, definition] of found.definitions) {
+		if (columns.has(column)) continue;
+		const own = (token: DdlToken) =>
+			(token.kind === "word" || token.kind === "quoted") && foldAscii(token.text) === column;
+		for (const clause of splitColumnClauses(definition)) {
+			const body = isWord(clause[0], "constraint") ? clause.slice(2) : clause;
+			if (!isWord(body[0], "check")) continue;
+			const expr = body.slice(1);
+			if (expr.some(named) || !expr.some(own))
+				constraints.push(JSON.stringify(["column-check", key(body)]));
+		}
+	}
+	constraints.sort();
+	return [...facts, ...constraints, JSON.stringify(["options", found.options])];
 }
 
 /**

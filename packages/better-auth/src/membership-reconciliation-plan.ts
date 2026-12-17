@@ -1,6 +1,11 @@
 import { types } from "node:util";
 import type { CapturedBinding } from "./membership-binding-config.js";
 import { planCatalogInspection } from "./membership-catalog-inspection-checks.js";
+import {
+	rolebookOwned,
+	unplannedIncomingPostgres,
+	unplannedIncomingSqlite,
+} from "./membership-catalog-inventory.js";
 import { planDeploymentAnchor } from "./membership-deployment-anchor-plan.js";
 import { binder, readText, requireUtf8, wellFormed, type Row } from "./membership-evidence.js";
 import type { InspectionQuery } from "./membership-inspection-sqlite-metadata.js";
@@ -352,11 +357,24 @@ export async function verifyDeployment(s: Session, seal: Seal, offline = false) 
 	);
 }
 
+/**
+ * Whether the bare user table name resolves, through the caller's own `search_path` (a TEMP shadow
+ * included), to the qualified one. `$1` the quoted bare name, `$2` the qualified name.
+ */
+export const LIVE_USER_SQL =
+	"SELECT COALESCE(pg_catalog.to_regclass($1::pg_catalog.text) = pg_catalog.to_regclass($2::pg_catalog.text), false) AS same";
+
 // Called only inside the independent offline owner's already proven, clean enrollment fence.
 // A returned seal is usable only after that owner confirms COMMIT and pins it out of band.
-export function planReconciliation(c: CapturedBinding, epoch: string) {
+// `bareUser`: a built-in PostgreSQL kit, whose Better Auth names the user table bare.
+export function planReconciliation(
+	c: CapturedBinding,
+	epoch: string,
+	options: { readonly bareUser: boolean },
+) {
 	opaque(epoch);
 	opaque(c.deploymentId);
+	requireFact(typeof options?.bareUser === "boolean");
 	for (const r of [...c.catalog.relations, ...c.catalog.indexes, ...c.catalog.triggers])
 		requireFact(
 			r.schema !== "rolebook_reconciliation" && !r.name.toLowerCase().startsWith("rblm_rec_"),
@@ -369,6 +387,12 @@ export function planReconciliation(c: CapturedBinding, epoch: string) {
 			// Re-run the base inspections before adding the reserved relations. In particular a
 			// fingerprint of an unverified physical installation must never become its baseline.
 			if (c.dialect === "postgres") {
+				if (options.bareUser === true) {
+					const user = c.catalog.relations.find((r) => r.role === "source_user");
+					requireFact(user);
+					const rows = await driver(LIVE_USER_SQL, [quote(user.name), table(user)]);
+					requireFact(one(rows).same === true);
+				}
 				requireFact("locked" in (await base.lockPostgres(driver)));
 				const token = await base.verifyPostgres(driver, []);
 				requireFact(!("reason" in token));
@@ -377,6 +401,12 @@ export function planReconciliation(c: CapturedBinding, epoch: string) {
 					{ schema: "rolebook_membership", name: "rblm_deployment_anchor", oid: token.oid },
 				]);
 				requireFact(result.observed && result.firstNonLedgerState === null && !result.resourceRows);
+				// Only Rolebook's own relations may reference Rolebook-owned ones.
+				const owned = [
+					token.oid,
+					...result.verified.filter((r) => rolebookOwned(r.relation)).map((r) => r.oid as string),
+				];
+				requireFact(!(await unplannedIncomingPostgres(driver, owned)));
 			} else {
 				const token = await base.verifySqlite(driver);
 				requireFact(!("reason" in token));
@@ -384,6 +414,8 @@ export function planReconciliation(c: CapturedBinding, epoch: string) {
 					{ schema: "main", name: token.table, oid: null },
 				]);
 				requireFact(result.observed && result.firstNonLedgerState === null && !result.resourceRows);
+				const owned = c.catalog.relations.filter((r) => rolebookOwned(r.role)).map((r) => r.name);
+				requireFact(!(await unplannedIncomingSqlite(driver, owned)));
 			}
 			const s = session(c, driver);
 			return withPinnedSearchPath(

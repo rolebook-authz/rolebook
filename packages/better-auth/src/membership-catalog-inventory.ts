@@ -4,35 +4,45 @@ import { ConsistencyUnavailableError } from "@rolebook/sharing";
  * inspection. Pure: no connection or transaction; the census consumes only the statement function
  * the owner of the one rollback-only transaction supplies.
  *
- * For an empty observation every durable table-like object of the inspected database must be
- * accounted for by a verified planned identity. Anything else blocks it: this deliberately returns
- * `boundary_unproven` in an ordinary shared database holding other application tables, rather than
- * declaring them unrelated, and no caller-supplied ignore list exists.
+ * A shared database may hold ordinary application tables and Better Auth's own tables (`session`,
+ * `account`, `verification`, plugin tables): they are neither read nor refused. The census reads,
+ * filtered in SQL, only the planned identities and the objects whose names or placement could
+ * belong to Rolebook, so the object budget counts those, never the unrelated application tables.
+ * No caller-supplied ignore list exists.
  *
  * - PostgreSQL: one catalog-only census of `pg_class` in the current database (every schema,
  *   including those outside `search_path` or without USAGE) for relkinds r, p, f, v, m and S,
  *   unlogged tables and this session's TEMP objects included; only initdb catalog and
  *   information schema relations and other sessions' temporary namespaces are excluded.
  *   Planned identities are matched by OID, exact schema and name.
- * - SQLite: `main.sqlite_schema` and `temp.sqlite_schema` tables and views (virtual tables and
+ * - SQLite: `main.sqlite_schema` and every `temp.sqlite_schema` table and view (virtual tables and
  *   their shadow tables included) with names as bounded stored bytes (512), exempting only SQLite's
  *   own bookkeeping (`sqlite_sequence`, `sqlite_stat1` to `sqlite_stat4`). Any attached database
  *   leaves the boundary unproven. Names compare with ASCII case folded.
- * - Budgets: 4,096 table-like objects in all (each scope fetches at most the remaining budget plus
+ * - Budgets: 4,096 census objects in all (each scope fetches at most the remaining budget plus
  *   one), signatures for at most 128 candidate tables and 8,192 metadata rows; exceeding any is
  *   `boundary_unproven`, never a truncated inventory. A planned identity missing from the census,
  *   represented twice or under another name throws `dependency_unavailable`.
  *
  * Classification describes patterns, never legal ownership, and only from catalog metadata (column
  * names; for the approval store also its two companion index names and columns): no row of an
- * unknown store is read, no view or virtual table is queried, no DDL is deparsed. After a complete census the first
- * finding in this order is reported: `extra_family` (a complete unplanned eight-table Sharing
- * suffix set under one prefix in one namespace, owner and member corroborated by their tenant,
- * resource and subject columns), `extra_control` (another control profile: descriptor profile,
- * writer barrier and hierarchy admission under one prefix with their profile and tenant columns,
- * consuming every control suffix of that prefix; or the legacy `rolebook_hierarchy_admission`),
- * `unsupported_extension` (a complete adapter extension migration group under any prefix with its
- * characteristic column signature), then `boundary_unproven` for anything left unclassified.
+ * unknown store is read, no view or virtual table is queried, no DDL is deparsed. After a complete
+ * census the first finding in this order is reported: `extra_family` (a complete unplanned
+ * eight-table Sharing suffix set under one prefix in one namespace, owner and member corroborated
+ * by their tenant, resource and subject columns), `extra_control` (another control profile:
+ * descriptor profile, writer barrier and hierarchy admission under one prefix with their profile and
+ * tenant columns; or the legacy `rolebook_hierarchy_admission`), `unsupported_extension` (a
+ * complete adapter extension migration group under any prefix with its characteristic column
+ * signature), then `boundary_unproven` for a reserved object or a partial group. Reserved: any
+ * object, of any kind, named like a Sharing table (`*_rolebook_<suffix>`), a shared registry
+ * (`rolebook_hierarchy_admission`, `rolebook_sharing_descriptor_binding`,
+ * `rolebook_descriptor_hierarchy_binding`, `rolebook_access_delivery_origin`) or `rblm_*`; any
+ * object under a planned Sharing (`<prefix>_rolebook_`) or control (`<prefix>_`) prefix; any object
+ * sharing the bare name of a planned Sharing, control or ledger relation in another schema; anything
+ * in `rolebook_membership` or `rolebook_reconciliation`, in a system schema, in this session's TEMP
+ * schema or in an attached database; and any unreadable name. A partial group is any table whose
+ * name ends in a control or extension suffix and that carries that suffix's characteristic columns:
+ * a generic suffix alone (`_group_node`, `_tenant_role`, `_outbox_v1`) never refuses.
  */
 import { type Row, readText, render, statementColumns } from "./membership-evidence.js";
 import {
@@ -77,6 +87,37 @@ export interface InventoryEntry {
 	readonly columns: ReadonlySet<string> | null;
 	/** Index names and ordered columns (SQLite: folded), or `null` when not read. */
 	readonly indexes: ReadonlyMap<string, readonly (string | null)[]> | null;
+	/** Reserved by name or placement: refused unless a recognized group consumes it. */
+	readonly reserved?: boolean;
+}
+
+/** The planned names that reserve unplanned objects beyond the fixed reserved names. */
+export interface InventoryScope {
+	/** Bare names of the planned Rolebook-owned relations: Sharing, control and ledger. */
+	readonly names: readonly string[];
+	/** `<sharing prefix>_rolebook_` and `<control prefix>_` of the planned catalog. */
+	readonly prefixes: readonly string[];
+}
+
+const NO_SCOPE: InventoryScope = Object.freeze({ names: [], prefixes: [] });
+
+/** The scope of a planned catalog: its Rolebook-owned bare names and its planned prefixes. */
+export function inventoryScope(plan: {
+	readonly relations: readonly { readonly name: string; readonly content: string }[];
+	readonly families: readonly { readonly storage: { readonly sharingTablePrefix: string } }[];
+	readonly control: { readonly prefix: string };
+}): InventoryScope {
+	return Object.freeze({
+		names: Object.freeze(
+			plan.relations
+				.filter((relation) => relation.content !== "application_data")
+				.map((relation) => relation.name),
+		),
+		prefixes: Object.freeze([
+			...plan.families.map((family) => `${family.storage.sharingTablePrefix}_rolebook_`),
+			`${plan.control.prefix}_`,
+		]),
+	});
 }
 
 /** The fixed budgets. */
@@ -101,6 +142,9 @@ const FAMILY_SUFFIXES = [
 ] as const;
 const FAMILY_SUBJECT = ["tenant_id", "resource_id", "subject_type", "subject_id"];
 
+/** Every table in a group must corroborate its suffix with the adapter's columns. */
+type Extension = Readonly<Record<string, readonly string[]>>;
+
 const CONTROL_COMMON = [
 	"_tenant_writer_barrier",
 	"_hierarchy_admission",
@@ -124,10 +168,82 @@ const CONTROL_SUFFIXES: Readonly<Record<Dialect, readonly string[]>> = {
 };
 /** The legacy admission table both migrations check for. */
 const LEGACY_ADMISSION = "rolebook_hierarchy_admission";
+/** Fixed shared names no application object may take. */
+const RESERVED_NAMES = [
+	LEGACY_ADMISSION,
+	"rolebook_sharing_descriptor_binding",
+	"rolebook_descriptor_hierarchy_binding",
+	"rolebook_access_delivery_origin",
+];
+const RESERVED_SCHEMAS = ["rolebook_membership", "rolebook_reconciliation"];
+const RESERVED_PREFIX = "rblm_";
 
-/** Every table in a group must corroborate its suffix with the adapter's columns. */
-type Extension = Readonly<Record<string, readonly string[]>>;
-const APPROVAL_SEQUENCE = "_seq_seq";
+/** Characteristic columns per control suffix: a partial profile is refused only on these. */
+const CONTROL_COMMON_SIGNATURES: Readonly<Record<string, readonly string[]>> = {
+	_tenant_writer_barrier: ["tenant_id", "revision", "enrollment_lifecycle"],
+	_hierarchy_admission: [
+		"tenant_id",
+		"state",
+		"lifecycle_generation",
+		"authority_epoch",
+		"protocol_floor",
+	],
+	_hierarchy_tenant: ["tenant_id", "revision"],
+	_hierarchy_link:
+		"tenant_id resource_type resource_id parent_type parent_id subtree_height link_revision".split(
+			" ",
+		),
+	_hierarchy_authority_semantics_v1: [
+		"tenant_id",
+		"lifecycle_generation",
+		"receipt_digest",
+		"semantics_digest",
+	],
+	_hierarchy_inventory: [
+		"tenant_id",
+		"lifecycle_generation",
+		"scope_digest",
+		"relation_index",
+		"rows_scanned",
+	],
+	_principal_generation: ["tenant_id", "subject_type", "subject_id", "generation"],
+	_descriptor_profile: [
+		"sharing_table_prefix",
+		"resource_type",
+		"descriptor_binding",
+		"profile_id",
+	],
+	_policy_issuer: ["control_profile_id", "policy_store_id"],
+	_control_receipt: ["tenant_id", "idempotency_key", "operation", "actor_digest", "request_digest"],
+	_hierarchy_verifier_progress: [
+		"tenant_id",
+		"authority_epoch",
+		"pass",
+		"cursor_resource_type",
+		"h_revision",
+	],
+	_group_graph: ["tenant_id", "profile_id", "team_type", "structural_allocator"],
+	_group_node: [
+		"tenant_id",
+		"group_type",
+		"group_id",
+		"parent_set_revision",
+		"registry_incarnation",
+	],
+	_group_edge: ["tenant_id", "child_type", "child_id", "parent_type", "parent_id", "child_down"],
+	_group_repair: ["tenant_id", "structural_allocator", "phase", "cursor_json", "finding_json"],
+};
+const CONTROL_SIGNATURES: Readonly<Record<Dialect, Extension>> = {
+	postgres: {
+		...CONTROL_COMMON_SIGNATURES,
+		_tenant_key_codec: ["profile_id", "state", "codec", "version"],
+	},
+	sqlite: {
+		...CONTROL_COMMON_SIGNATURES,
+		_admission_bootstrap: ["tenant_id", "bootstrap_descriptor_digest", "receipt_bootstrap_digest"],
+	},
+};
+
 const ACCESS: Record<Dialect, Extension> = {
 	postgres: {
 		_access_subscription_v1: "environment_id subscription_id tenant_id halted".split(" "),
@@ -245,6 +361,27 @@ function candidate(name: string, dialect: Dialect): boolean {
 	);
 }
 
+/** Whether an unplanned object's name (SQLite: folded) reserves it, wherever it lives. */
+function reservedName(name: string, scope: InventoryScope): boolean {
+	return (
+		name.startsWith(RESERVED_PREFIX) ||
+		RESERVED_NAMES.includes(name) ||
+		RESERVED_SCHEMAS.includes(name) ||
+		scope.names.includes(name) ||
+		scope.prefixes.some((prefix) => name.startsWith(prefix)) ||
+		FAMILY_SUFFIXES.some((suffix) => name.endsWith(suffix))
+	);
+}
+
+/** The census name filter: planned, reserved and candidate names, for the SQL. */
+function censusNames(dialect: Dialect, scope: InventoryScope, planned: readonly string[]) {
+	return {
+		names: [...new Set([...planned, ...RESERVED_NAMES, ...RESERVED_SCHEMAS, ...scope.names])],
+		prefixes: [RESERVED_PREFIX, ...scope.prefixes],
+		suffixes: recognizedSuffixes(dialect),
+	};
+}
+
 const hasColumns = (entry: InventoryEntry | undefined, columns: readonly string[]) =>
 	entry !== undefined &&
 	entry.kind === "table" &&
@@ -274,8 +411,8 @@ function groups(
 }
 
 /**
- * The first finding among the unplanned `entries`, in precedence order, or `undefined` when there
- * are none. Pure: classification never reads anything.
+ * The first finding among the unplanned `entries`, in precedence order, or `undefined` when none
+ * is reserved or part of a group. Pure: classification never reads anything.
  */
 export function classifyInventory(
 	entries: readonly InventoryEntry[],
@@ -314,7 +451,20 @@ export function classifyInventory(
 			if (approval === undefined || approvalIndexes(approval)) return "unsupported_extension";
 		}
 	}
-	return "boundary_unproven";
+	if (entries.some((entry) => entry.reserved === true || reservedName(entry.name, NO_SCOPE)))
+		return "boundary_unproven";
+	// A partial group: one table corroborating its suffix is enough; a lookalike name is not.
+	const signatures = [CONTROL_SIGNATURES[dialect], ACCESS[dialect], ...COMMON_EXTENSIONS];
+	for (const entry of entries)
+		for (const signature of signatures)
+			for (const [suffix, columns] of Object.entries(signature))
+				if (
+					entry.name.length > suffix.length &&
+					entry.name.endsWith(suffix) &&
+					hasColumns(entry, columns)
+				)
+					return "boundary_unproven";
+	return undefined;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -325,11 +475,28 @@ const EQ = "OPERATOR(pg_catalog.=)";
 const NE = "OPERATOR(pg_catalog.<>)";
 const kind = (value: string) => `c.relkind ${EQ} '${value}'::pg_catalog."char"`;
 
-/** The census: `$1` the row limit. Catalog only; nothing discovered is ever executed. */
+/**
+ * The census: `$1` the row limit, `$2` the planned OIDs, `$3` the reserved and planned bare names,
+ * `$4` the reserved prefixes, `$5` the recognized suffixes. Only those objects, and every object
+ * in a reserved, system or this session's TEMP schema, count. Catalog only; nothing discovered is
+ * ever executed.
+ */
 const PG_CENSUS = `SELECT c.oid::pg_catalog.text AS oid, n.nspname::pg_catalog.text AS schema,
-	c.relname::pg_catalog.text AS name, c.relkind::pg_catalog.text AS kind
+	c.relname::pg_catalog.text AS name, c.relkind::pg_catalog.text AS kind,
+	(n.oid ${EQ} pg_catalog.pg_my_temp_schema()) AS temp
 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid ${EQ} c.relnamespace
 WHERE (${["r", "p", "f", "v", "m", "S"].map(kind).join(" OR ")})
+	AND (c.oid ${EQ} ANY ($2::pg_catalog.oid[])
+		OR n.nspname ${EQ} ANY ('{${RESERVED_SCHEMAS.join(",")}}'::pg_catalog.name[])
+		OR n.oid ${EQ} pg_catalog.pg_my_temp_schema()
+		OR pg_catalog.starts_with(n.nspname::pg_catalog.text, 'pg_'::pg_catalog.text)
+		OR n.nspname ${EQ} 'information_schema'::pg_catalog.name
+		OR c.relname::pg_catalog.text ${EQ} ANY ($3::pg_catalog.text[])
+		OR EXISTS (SELECT 1 FROM pg_catalog.unnest($4::pg_catalog.text[]) AS p(v)
+			WHERE pg_catalog.starts_with(c.relname::pg_catalog.text, p.v))
+		OR EXISTS (SELECT 1 FROM pg_catalog.unnest($5::pg_catalog.text[]) AS x(v)
+			WHERE pg_catalog.length(c.relname::pg_catalog.text) OPERATOR(pg_catalog.>=) pg_catalog.length(x.v)
+				AND pg_catalog."right"(c.relname::pg_catalog.text, pg_catalog.length(x.v)) ${EQ} x.v))
 	AND NOT (${PG_INITDB_CATALOG})
 	AND NOT (n.nspname ${EQ} 'information_schema'::pg_catalog.name
 		AND n.oid OPERATOR(pg_catalog.<) 16384::pg_catalog.oid AND n.nspowner ${EQ} 10::pg_catalog.oid
@@ -382,10 +549,16 @@ function inventoryQuery(driver: InspectionQuery): InspectionQuery {
 	};
 }
 
+/** Text arrays as PostgreSQL array literals, every element quoted. */
+function textArray(values: readonly string[]): string {
+	return `{${values.map((value) => `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`).join(",")}}`;
+}
+
 /** The PostgreSQL inventory of the current database. */
 export async function inventoryPostgres(
 	driver: InspectionQuery,
 	identities: readonly InventoryIdentity[],
+	scope: InventoryScope = NO_SCOPE,
 ): Promise<InventoryFinding | undefined> {
 	const query = inventoryQuery(driver);
 	const planned = new Map<string, InventoryIdentity>();
@@ -394,10 +567,18 @@ export async function inventoryPostgres(
 		if (planned.has(oid)) fail();
 		planned.set(oid, identity);
 	}
-	const rows = await query(PG_CENSUS, [String(INVENTORY_BUDGET.objects + 1)]);
+	const filter = censusNames("postgres", scope, []);
+	const rows = await query(PG_CENSUS, [
+		String(INVENTORY_BUDGET.objects + 1),
+		oidArray(planned.keys()),
+		textArray(filter.names),
+		textArray(filter.prefixes),
+		textArray(filter.suffixes),
+	]);
 	if (rows.length > INVENTORY_BUDGET.objects) return "boundary_unproven";
 	const seen = new Set<string>();
-	const unknown: { oid: string; schema: string; name: string; kind: string }[] = [];
+	const unknown: { oid: string; schema: string; name: string; kind: string; reserved: boolean }[] =
+		[];
 	for (const row of rows) {
 		const oid = requireOid(row.oid);
 		const schema = text(row.schema);
@@ -410,12 +591,18 @@ export async function inventoryPostgres(
 			if (identity.schema !== schema || identity.name !== name || relkind !== "r") fail();
 			continue;
 		}
-		unknown.push({ oid, schema, name, kind: relkind });
+		const reserved =
+			row.temp === true ||
+			RESERVED_SCHEMAS.includes(schema) ||
+			schema.startsWith("pg_") ||
+			schema === "information_schema" ||
+			reservedName(name, scope);
+		unknown.push({ oid, schema, name, kind: relkind, reserved });
 	}
 	for (const oid of planned.keys()) if (!seen.has(oid)) fail();
 	if (unknown.length === 0) return undefined;
 	const candidates = unknown.filter(
-		(entry) => entry.kind === "r" && candidate(entry.name, "postgres"),
+		(entry) => (entry.kind === "r" || entry.kind === "p") && candidate(entry.name, "postgres"),
 	);
 	if (candidates.length > INVENTORY_BUDGET.candidates) return "boundary_unproven";
 	let columns = new Map<string, Set<string>>();
@@ -444,20 +631,19 @@ export async function inventoryPostgres(
 			indexes.set(oid, byIndex);
 		}
 	}
-	// The approval store's identity sequence belongs to its table.
-	const owned = new Set<string>();
-	for (const entry of unknown)
-		if (entry.kind === "r" && entry.name.endsWith("_approval_request"))
-			owned.add(`${entry.schema}\0${entry.name}${APPROVAL_SEQUENCE}`);
-	const entries: InventoryEntry[] = unknown
-		.filter((entry) => !(entry.kind === "S" && owned.has(`${entry.schema}\0${entry.name}`)))
-		.map((entry) => ({
-			schema: entry.schema,
-			name: entry.name,
-			kind: entry.kind === "r" ? "table" : entry.kind === "S" ? "sequence" : "other",
-			columns: columns.get(entry.oid) ?? null,
-			indexes: indexes.get(entry.oid) ?? null,
-		}));
+	const entries: InventoryEntry[] = unknown.map((entry) => ({
+		schema: entry.schema,
+		name: entry.name,
+		kind:
+			entry.kind === "r" || entry.kind === "p"
+				? "table"
+				: entry.kind === "S"
+					? "sequence"
+					: "other",
+		columns: columns.get(entry.oid) ?? null,
+		indexes: indexes.get(entry.oid) ?? null,
+		reserved: entry.reserved,
+	}));
 	return classifyInventory(entries, "postgres");
 }
 
@@ -474,11 +660,23 @@ const SQLITE_BOOKKEEPING = new Set([
 	"sqlite_stat4",
 ]);
 
+/**
+ * One census scope. `main` keeps only unreadable names and the names `?1` (exact), `?2` (prefixes)
+ * and `?3` (suffixes) select, each folded; every TEMP table and view counts.
+ */
 const sqliteCensus = (schema: "main" | "temp", limit: number) =>
 	`SELECT type, CASE WHEN typeof(name) = 'text' AND octet_length(name) <= ${INVENTORY_BUDGET.sqliteNameBytes} THEN hex(CAST(name AS BLOB)) END AS rb_name,
 	(typeof(sql) = 'text' AND upper(substr(sql, 1, 14)) = 'CREATE VIRTUAL') AS rb_virtual,
 	${render(statementColumns("sqlite", false))}
-FROM ${schema}.sqlite_schema WHERE type IN ('table', 'view') LIMIT ${limit}`;
+FROM ${schema}.sqlite_schema WHERE type IN ('table', 'view')${
+		schema === "temp"
+			? ""
+			: ` AND (typeof(name) <> 'text' OR octet_length(name) > ${INVENTORY_BUDGET.sqliteNameBytes}
+	OR lower(name) IN (SELECT value FROM json_each(?1))
+	OR EXISTS (SELECT 1 FROM json_each(?2) AS p WHERE substr(lower(name), 1, length(p.value)) = p.value)
+	OR EXISTS (SELECT 1 FROM json_each(?3) AS x WHERE length(name) >= length(x.value)
+		AND substr(lower(name), -length(x.value)) = x.value))`
+	} LIMIT ${limit}`;
 
 interface SqliteObject {
 	readonly schema: "main" | "temp";
@@ -494,8 +692,9 @@ async function sqliteScope(
 	query: InspectionQuery,
 	schema: "main" | "temp",
 	remaining: number,
+	filter: readonly string[],
 ): Promise<SqliteObject[] | undefined> {
-	const rows = await query(sqliteCensus(schema, remaining + 1), []);
+	const rows = await query(sqliteCensus(schema, remaining + 1), schema === "temp" ? [] : filter);
 	if (rows.length > remaining) return undefined;
 	const objects: SqliteObject[] = [];
 	for (const row of rows) {
@@ -513,7 +712,12 @@ async function sqliteScope(
 export async function inventorySqlite(
 	driver: InspectionQuery,
 	identities: readonly InventoryIdentity[],
+	given: InventoryScope = NO_SCOPE,
 ): Promise<InventoryFinding | undefined> {
+	const scope: InventoryScope = {
+		names: given.names.map(fold),
+		prefixes: given.prefixes.map(fold),
+	};
 	const query = inventoryQuery(driver);
 	const planned = new Set<string>();
 	for (const identity of identities) {
@@ -545,9 +749,13 @@ export async function inventorySqlite(
 		else if (seq !== 1 || name !== "temp") attached = true;
 	}
 	if (!mainPresent) fail();
-	const main = await sqliteScope(query, "main", INVENTORY_BUDGET.objects);
+	const census = censusNames("sqlite", scope, [...planned]);
+	const filter = [census.names, census.prefixes, census.suffixes].map((list) =>
+		JSON.stringify(list),
+	);
+	const main = await sqliteScope(query, "main", INVENTORY_BUDGET.objects, filter);
 	if (main === undefined) return "boundary_unproven";
-	const temp = await sqliteScope(query, "temp", INVENTORY_BUDGET.objects - main.length);
+	const temp = await sqliteScope(query, "temp", INVENTORY_BUDGET.objects - main.length, filter);
 	if (temp === undefined) return "boundary_unproven";
 	const seen = new Set<string>();
 	const unknown: SqliteObject[] = [];
@@ -621,14 +829,102 @@ FROM main.sqlite_schema WHERE type = 'index' AND tbl_name = ?1 COLLATE NOCASE LI
 		}
 		entries.push({
 			schema: object.schema,
-			// An unreadable name can never match a group: it stays unknown.
+			// An unreadable name can never match a group: it stays reserved.
 			name: object.name ?? "",
 			kind: object.table ? "table" : "other",
 			columns,
 			indexes,
+			reserved:
+				object.schema === "temp" || object.name === undefined || reservedName(object.name, scope),
 		});
 	}
-	// An attached database is outside this census: an unknown object of its own.
-	if (attached) entries.push({ schema: "", name: "", kind: "other", columns: null, indexes: null });
+	// An attached database is outside this census: a reserved object of its own.
+	if (attached)
+		entries.push({
+			schema: "",
+			name: "",
+			kind: "other",
+			columns: null,
+			indexes: null,
+			reserved: true,
+		});
 	return classifyInventory(entries, "sqlite");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Incoming foreign keys into Rolebook-owned relations
+// ---------------------------------------------------------------------------------------------
+
+/** The catalog roles whose rows belong to the application; every other planned role is Rolebook's. */
+const APPLICATION_ROLES = new Set(["source_user", "source_membership", "resource"]);
+
+/** Whether a planned relation role is Rolebook-owned (not application data). */
+export function rolebookOwned(role: string): boolean {
+	return !APPLICATION_ROLES.has(role);
+}
+
+/**
+ * `$1` the Rolebook-owned OIDs. A foreign key into one of them, or into a reserved schema, held by
+ * any table that is neither one of them nor in a reserved schema.
+ */
+const PG_INCOMING = `SELECT 1 AS found FROM pg_catalog.pg_constraint k
+JOIN pg_catalog.pg_class f ON f.oid ${EQ} k.confrelid JOIN pg_catalog.pg_namespace fn ON fn.oid ${EQ} f.relnamespace
+JOIN pg_catalog.pg_class r ON r.oid ${EQ} k.conrelid JOIN pg_catalog.pg_namespace rn ON rn.oid ${EQ} r.relnamespace
+WHERE k.contype ${EQ} 'f'::pg_catalog."char"
+	AND (k.confrelid ${EQ} ANY ($1::pg_catalog.oid[])
+		OR fn.nspname ${EQ} ANY ('{${RESERVED_SCHEMAS.join(",")}}'::pg_catalog.name[]))
+	AND NOT (k.conrelid ${EQ} ANY ($1::pg_catalog.oid[])
+		OR rn.nspname ${EQ} ANY ('{${RESERVED_SCHEMAS.join(",")}}'::pg_catalog.name[]))
+LIMIT 1`;
+
+/**
+ * PostgreSQL: whether an unplanned table holds a foreign key referencing a Rolebook-owned (`owned`)
+ * or reserved relation. Catalog only.
+ */
+export async function unplannedIncomingPostgres(
+	driver: InspectionQuery,
+	owned: Iterable<string>,
+): Promise<boolean> {
+	return (await inventoryQuery(driver)(PG_INCOMING, [oidArray(owned)])).length !== 0;
+}
+
+/**
+ * SQLite: whether a table in `main` other than the Rolebook-owned ones (`owned`, folded, and every
+ * `rblm_*`) holds a foreign key into one of them. A foreign key names its parent in the child's
+ * stored DDL, so only tables whose DDL mentions an owned name are read, each with a native
+ * `PRAGMA main.foreign_key_list`; an unreadable name or DDL, more than 4,096 such tables or 8,192
+ * foreign key rows all fail closed (`true`).
+ */
+export async function unplannedIncomingSqlite(
+	driver: InspectionQuery,
+	given: readonly string[],
+): Promise<boolean> {
+	const query = inventoryQuery(driver);
+	const owned = new Set(given.map(fold));
+	const isOwnedTarget = (name: string) => owned.has(name) || name.startsWith(RESERVED_PREFIX);
+	const isOwnedChild = (name: string) =>
+		owned.has(name) || name === "rblm_deployment_anchor" || name.startsWith("rblm_rec_");
+	const limit = INVENTORY_BUDGET.objects;
+	const rows = await query(
+		`SELECT CASE WHEN typeof(name) = 'text' AND octet_length(name) <= ${INVENTORY_BUDGET.sqliteNameBytes} THEN hex(CAST(name AS BLOB)) END AS rb_name,
+	${render(statementColumns("sqlite", false))}
+FROM main.sqlite_schema WHERE type = 'table'
+	AND NOT (typeof(sql) = 'text' AND upper(substr(sql, 1, 14)) = 'CREATE VIRTUAL')
+	AND (typeof(sql) <> 'text' OR instr(lower(sql), '${RESERVED_PREFIX}') > 0
+		OR EXISTS (SELECT 1 FROM json_each(?1) AS o WHERE instr(lower(sql), o.value) > 0))
+LIMIT ${limit + 1}`,
+		[JSON.stringify([...owned])],
+	);
+	if (rows.length > limit) return true;
+	let metadata = 0;
+	for (const row of rows) {
+		const stored = readText(row, "sqlite", "text", "rb_name");
+		if (stored === undefined) return true;
+		if (isOwnedChild(fold(stored))) continue;
+		const keys = await mainPragma(query, "foreign_key_list", stored);
+		metadata += keys.length;
+		if (metadata > INVENTORY_BUDGET.metadataRows) return true;
+		for (const key of keys) if (isOwnedTarget(fold(text(key.table)))) return true;
+	}
+	return false;
 }

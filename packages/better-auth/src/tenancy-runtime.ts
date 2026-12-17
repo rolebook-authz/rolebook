@@ -35,6 +35,7 @@ import { kitClosedError, RolebookConfigurationError, refuse } from "./errors.js"
 import {
 	type BetterAuthSharingResources,
 	type BoundArm,
+	type BoundRelations,
 	buildBetterAuthSharing,
 	type CapturedStorage,
 	type CreateBetterAuthSharingOptions,
@@ -65,7 +66,7 @@ import {
 } from "./membership-reconciliation.js";
 import { createSharingBindingRuntime } from "./membership-runtime.js";
 import { createBoundPageEligibility } from "./page-eligibility.js";
-import type { ResolvedBetterAuthTables } from "./tables.js";
+import { quote, type ResolvedBetterAuthTables } from "./tables.js";
 import {
 	type BoundKit,
 	type BoundModeOf,
@@ -401,6 +402,37 @@ function captureSeal(value: unknown): ReconciliationSeal {
 		layout: own("layout")?.value as string,
 		count: own("count")?.value as string,
 		witness: own("witness")?.value as string,
+	});
+}
+
+/**
+ * The relations a bound kit checks beyond Sharing: the three ledger tables and, for a built-in
+ * PostgreSQL kit, Better Auth's user table as its bare queries reach it and as the kit qualifies it.
+ */
+function boundRelations(
+	binding: CapturedBinding,
+	tables: ResolvedBetterAuthTables,
+	builtIn: boolean,
+): BoundRelations {
+	const { ledger } = binding;
+	const relations = [ledger.deployment, ledger.families, ledger.bindings];
+	if (binding.dialect === "sqlite")
+		return Object.freeze({
+			user: undefined,
+			ledger: Object.freeze(relations.map((relation) => relation.name)),
+			shadowed: Object.freeze([tables.user, ...relations.map((relation) => relation.name)]),
+		});
+	const user = binding.catalog.relations.find((relation) => relation.role === "source_user");
+	return Object.freeze({
+		user:
+			builtIn && user !== undefined
+				? Object.freeze({
+						bare: quote(user.name),
+						qualified: `${quote(user.schema)}.${quote(user.name)}`,
+					})
+				: undefined,
+		ledger: Object.freeze(relations.map((relation) => relation.sql)),
+		shadowed: Object.freeze([]),
 	});
 }
 
@@ -888,9 +920,11 @@ async function composeBound(
 	const operator: BoundOperator = Object.freeze({
 		async enroll() {
 			operatorCall();
-			return createMembershipEnroller(captured.verifier.options, captured.verifier.context).enroll(
-				hostConnection,
-			);
+			return createMembershipEnroller(
+				captured.verifier.options,
+				captured.verifier.context,
+				ormRunner === undefined,
+			).enroll(hostConnection);
 		},
 		arm(value: ReconciliationSeal) {
 			operatorCall();
@@ -1022,9 +1056,9 @@ async function composeBound(
 			},
 			assertAuthModels(resolved: ResolvedBetterAuthTables) {
 				const own = captured.tables;
+				// The schema is resolved live (`search_path`), before DDL and on every readiness probe.
 				if (
-					resolved?.schema !== own.schema ||
-					resolved.user !== own.user ||
+					resolved?.user !== own.user ||
 					resolved.userId !== own.userId ||
 					resolved.userEmail !== own.userEmail ||
 					resolved.userEmailVerified !== own.userEmailVerified ||
@@ -1064,6 +1098,7 @@ async function composeBound(
 				activeAuthorities.clear();
 			},
 			beforeApply: ormRunner === undefined ? undefined : () => ormRunner.prove(),
+			relations: boundRelations(binding, captured.tables, ormRunner === undefined),
 		}) satisfies BoundArm,
 	);
 	const capturedStorage: CapturedStorage = Object.freeze({

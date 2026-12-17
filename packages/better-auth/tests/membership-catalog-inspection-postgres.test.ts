@@ -633,13 +633,18 @@ describePg("phase refusals and precedence", () => {
 					reason: "unsupported_extension",
 				},
 			]);
+			// The rest of a group stays a partial group; a lone table without its characteristic
+			// column is an ordinary application table.
 			const drift = `ALTER TABLE ext_${table} RENAME COLUMN ${column} TO unrelated`;
 			await w.pool.query(drift);
-			expect(await label(w)).toBe("inventory:-:-:boundary_unproven");
+			expect([table, await label(w)]).toEqual([
+				table,
+				table === "approval_request" ? "match" : "inventory:-:-:boundary_unproven",
+			]);
 		}
 	});
 
-	test("ordinary tables in system namespaces stay in the census and both lock lists", async () => {
+	test("tables in system namespaces stay in the census and both lock lists; public ones pass", async () => {
 		const w = await world();
 		const url = new URL(SETUP_URL as string);
 		url.pathname = `/${w.name}`;
@@ -649,9 +654,9 @@ describePg("phase refusals and precedence", () => {
 			"SELECT has_schema_privilege('pg_catalog','CREATE') AND has_schema_privilege('information_schema','CREATE') AS allowed",
 		);
 		if (!rows[0].allowed) {
-			// Standard restricted setups cannot relocate into pg_catalog. Still exercise a user-owned table.
+			// Standard restricted setups cannot relocate into pg_catalog. An ordinary table passes.
 			await w.pool.query("CREATE TABLE public.rogue(id text)");
-			expect(await label(w)).toBe("inventory:-:-:boundary_unproven");
+			expect(await label(w)).toBe("match");
 			return;
 		}
 		await setup.query(
@@ -680,10 +685,36 @@ describePg("phase refusals and precedence", () => {
 
 	test("inventory: unknown tables, views, sequences, anchor-like names and extensions", async () => {
 		const cases: [string, string][] = [
-			["CREATE TABLE public.session (id text)", "inventory:-:-:boundary_unproven"],
-			["CREATE VIEW public.v AS SELECT 1 AS one", "inventory:-:-:boundary_unproven"],
-			["CREATE SEQUENCE public.s", "inventory:-:-:boundary_unproven"],
+			// Ordinary application objects pass.
+			["CREATE TABLE public.session (id text)", "match"],
+			["CREATE VIEW public.v AS SELECT 1 AS one", "match"],
+			["CREATE SEQUENCE public.s", "match"],
 			["CREATE SCHEMA rolebook_membership", "match"],
+			// Reserved names of any kind, anywhere, and planned bare names in another schema do not.
+			[
+				"CREATE VIEW public.notes_rolebook_owner AS SELECT 1 AS one",
+				"inventory:-:-:boundary_unproven",
+			],
+			["CREATE SEQUENCE public.rblm_s", "inventory:-:-:boundary_unproven"],
+			[
+				"CREATE TABLE public.rolebook_access_delivery_origin (id text)",
+				"inventory:-:-:boundary_unproven",
+			],
+			["CREATE TABLE public.ctl_notes (id text)", "inventory:-:-:boundary_unproven"],
+			["CREATE TABLE public.rb_f00_rolebook_notes (id text)", "inventory:-:-:boundary_unproven"],
+			// Application data (the source user included) may share a bare name across schemas.
+			[`CREATE TABLE public."user" (id text)`, "match"],
+			["CREATE TABLE public.f00s (id text)", "match"],
+			[
+				"CREATE SCHEMA rolebook_reconciliation; CREATE VIEW rolebook_reconciliation.anything AS SELECT 1 AS one",
+				"inventory:-:-:boundary_unproven",
+			],
+			// A partial control profile on its characteristic columns.
+			[
+				"CREATE TABLE public.other_tenant_writer_barrier (tenant_id text, revision bigint, enrollment_lifecycle text)",
+				"inventory:-:-:boundary_unproven",
+			],
+			["CREATE TABLE public.other_tenant_writer_barrier (tenant_id text)", "match"],
 			[
 				"CREATE SCHEMA rolebook_membership; CREATE TABLE rolebook_membership.rblm_deployment_anchor (id text)",
 				"inventory:-:-:boundary_unproven",
@@ -707,6 +738,18 @@ describePg("phase refusals and precedence", () => {
 			await w.pool.query(ddl);
 			expect([ddl, await label(w)]).toEqual([ddl, expected]);
 		}
+	});
+
+	test("budget: unrelated tables beyond it are filtered in SQL; candidates beyond theirs refuse", async () => {
+		const w = await world();
+		await w.pool.query(
+			"DO $$ BEGIN FOR i IN 0..4096 LOOP EXECUTE pg_catalog.format('CREATE TABLE public.app_%s (id text)', i); END LOOP; END $$",
+		);
+		expect(await label(w)).toBe("match");
+		await w.pool.query(
+			"DO $$ BEGIN FOR i IN 0..128 LOOP EXECUTE pg_catalog.format('CREATE TABLE public.p%s_tenant_role_revision (id text)', i); END LOOP; END $$",
+		);
+		expect(await label(w)).toBe("inventory:-:-:boundary_unproven");
 	});
 
 	test("TEMP objects: another session's are invisible, the inspecting session's own count", async () => {
@@ -756,11 +799,13 @@ describePg("phase refusals and precedence", () => {
 		expect(await label(w)).toBe("inventory:-:-:extra_family");
 	});
 
-	test("state comes last: an unknown table wins over a populated resource", async () => {
+	test("state comes last: a reserved table wins over a populated resource", async () => {
 		const w = await world();
 		await w.pool.query(
 			`INSERT INTO res.f00s VALUES ('${TENANT}', 'r', '1'); CREATE TABLE public.notes (id text)`,
 		);
+		expect(await label(w)).toBe("state:resource:0:resource_rows_present:true");
+		await w.pool.query("CREATE TABLE public.notes_rolebook_audit (id text)");
 		expect(await label(w)).toBe("inventory:-:-:boundary_unproven");
 	});
 });

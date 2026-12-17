@@ -18,6 +18,8 @@ export type EnrollmentPlan = ReturnType<typeof planEnrollment>;
 export function planEnrollment(
 	c: CapturedBinding,
 	verifier: (pins?: ReadonlyMap<string, string>) => MembershipBindingVerifier,
+	/** PostgreSQL built-in kits: Better Auth names the user table bare, through `search_path`. */
+	bareUser = false,
 ) {
 	const { catalog, ledger, dialect } = c;
 	for (const item of [...catalog.relations, ...catalog.indexes, ...catalog.triggers]) {
@@ -37,6 +39,7 @@ export function planEnrollment(
 	return Object.freeze({
 		c,
 		verifier,
+		bareUser: bareUser && dialect === "postgres",
 		names,
 		migration,
 		anchor: planDeploymentAnchor(c).compose,

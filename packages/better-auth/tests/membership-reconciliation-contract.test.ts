@@ -42,10 +42,12 @@ const surface = {
 		"opaque",
 		"relations",
 		"requireFact",
+		"sealedRelations",
 		"session",
 		"table",
 	],
 	"-plan": [
+		"LIVE_USER_SQL",
 		"barrier",
 		"enrollmentWitness",
 		"evidence",
@@ -207,7 +209,8 @@ for (const dialect of ["sqlite", "postgres"] as const) {
 	run(
 		`${dialect} ignores unrelated DDL while protecting every class of scoped relation`,
 		async () => {
-			const w = await fixture(dialect);
+			// The user's incarnation column (`account`) is mapped: an index on it is drift.
+			const w = await fixture(dialect, { account: true });
 			const other = await w.pool?.connect();
 			try {
 				const { query, gate, request } = w;
