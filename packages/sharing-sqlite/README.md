@@ -118,12 +118,12 @@ the transaction in progress, and fails fast instead of deadlocking when code ins
 calls the outer executor. It can only queue what goes through the executor. Give it a `Database`
 of its own: the adapter awaits inside its transactions, and a statement your application runs
 directly on the same `Database` object in the meantime joins that open transaction, so a sharing
-rollback silently discards it, and a `COMMIT` of yours would commit half of a sharing change. A
-rollback does not need a failure: every sharing command rolls back one transaction as part of its
-normal work, including a command that answers `APPLIED`, and a failed read rolls back its read
-transaction. Open a second `new Database(path)` for your own queries, with
-`PRAGMA foreign_keys = ON` on it too; a write there that meets an open sharing write transaction
-fails with `SQLITE_BUSY` instead of being lost. It prepares a new statement for every call with `database.prepare()` and
+rollback silently discards it, and a `COMMIT` of yours would commit half of a sharing change. Any
+failure rolls back, a failed read included. A rollback also happens without one: a sharing command
+on a tenant that is not enrolled in a hierarchy rolls back one transaction as part of its normal
+work, even when it answers `APPLIED`. Open a second `new Database(path)` for your own queries,
+with `PRAGMA foreign_keys = ON` and `busy_timeout = 0` on it too; a write there that meets an open
+sharing write transaction fails with `SQLITE_BUSY` instead of being lost. It prepares a new statement for every call with `database.prepare()` and
 finalizes it after its one run. It never uses bun's `Database.query()` cache: a cached statement
 keeps the column names it read on its first run, so after an `ALTER TABLE` on any connection,
 SQLite re-prepares it against the new columns while bun still labels the values with the old names.
@@ -207,7 +207,7 @@ its `reconnect()` closes active pooled transactions.
 
 Passing an existing `Database` to `createBunSqliteExecutor(database)` leaves ownership with
 the caller. Reserve that connection for executor calls. A direct database call during an
-awaited sharing transaction joins the transaction and rolls back with it, which also happens
+awaited sharing transaction joins the transaction and rolls back with it, which can also happen
 during a command that succeeds. The factory overload opens one dedicated connection and enables
 foreign keys with the same options; prefer it.
 

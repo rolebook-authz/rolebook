@@ -160,9 +160,10 @@ Pass `() => new Database("app.db")` to give the Bun executor its own connection.
 through it, and the adapter awaits inside its transactions. A statement your application runs
 directly on the same `Database` object in the meantime joins the open transaction:
 
-- It returns normally, and is discarded if that transaction rolls back. A rollback does not need a
-  failure: every Sharing command rolls back one transaction as part of its normal work, including a
-  command that answers `APPLIED`, and a failed read rolls back its read transaction.
+- It returns normally, and is discarded if that transaction rolls back. Any failure rolls back, a
+  failed read included. A rollback also happens without one: a Sharing command on a tenant that is
+  not enrolled in a hierarchy rolls back one transaction as part of its normal work, even when it
+  answers `APPLIED`.
 - A `COMMIT` of yours commits half of a Sharing change.
 
 Open a second `new Database(path)` for your own queries, with `PRAGMA foreign_keys = ON` and

@@ -1306,7 +1306,8 @@ function createBunSqliteExecutor(
 
 Passing a factory such as `createBunSqliteExecutor(() => new Database(path))` gives the executor
 ownership of the new connection. Its asynchronous `close()` drains queued operations and closes
-the database. Passing an existing handle leaves ownership with the caller.
+the database. Passing an existing handle leaves ownership with the caller, who must not run
+statements of their own on it: see [Executors](/docs/sharing-sqlite#executors).
 
 An executor over one bun:sqlite `Database` (or any synchronous driver of the same shape). It queues
 every statement and transaction on the connection, fails fast instead of deadlocking when code inside a
