@@ -4,6 +4,7 @@ import {
 	mkdtempSync,
 	readFileSync,
 	readdirSync,
+	renameSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
@@ -38,7 +39,21 @@ type Snapshot = {
 	digest: string;
 	kind: "docs" | "publish";
 	run?: string;
+	// The website commit the pin PR for `siteRecord` is proposed from.
+	siteBase?: string;
+	siteRecord?: string;
+	// The verified merge of this candidate's latest pin PR.
+	siteMerge?: string;
+	// The verified merge of this candidate's latest skills promotion.
+	skillsBase?: string;
 };
+type Save = () => void;
+const recovery = "See Moved release bases in docs/RELEASING.md.";
+// Replace the candidate in one step, so an interruption leaves the old or the new file.
+function persist(file: string, snapshot: Snapshot) {
+	write(`${file}.tmp`, snapshot);
+	renameSync(`${file}.tmp`, file);
+}
 type Inventory = {
 	packages: { directory: string; name: string; latestPublished: string | null }[];
 };
@@ -145,8 +160,10 @@ export function applyRecord(dir: string, artifacts: string, date: string) {
 	run(dir, ["bun", ".github/scripts/check-manifest-lock.ts"]);
 }
 
-async function promoteSkills(tmp: string, source: string, snapshot: Snapshot) {
-	const dir = clone(tmp, skills, snapshot.bundle);
+async function promoteSkills(tmp: string, source: string, snapshot: Snapshot, save: Save) {
+	// A later skills version of the same candidate builds on its own verified merge.
+	const base = snapshot.skillsBase ?? snapshot.bundle;
+	const dir = clone(tmp, skills, base);
 	run(source, ["bun", "run", "--cwd", "skills", "release-check"]);
 	run(source, ["bun", "skills/scripts/publish.ts", dir]);
 	git(dir, "add", "-A");
@@ -156,7 +173,7 @@ async function promoteSkills(tmp: string, source: string, snapshot: Snapshot) {
 	if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error("Invalid skills version");
 	const current = JSON.parse(git(dir, "show", "HEAD:.plugin/plugin.json")).version;
 	const name = `v${version}`;
-	let commit = snapshot.bundle;
+	let commit = base;
 	if (git(dir, "diff", "--cached", "--name-only")) {
 		if (Bun.semver.order(version, current) <= 0)
 			throw new Error("Bump skills/manifest.json and the skills guide before release");
@@ -164,6 +181,13 @@ async function promoteSkills(tmp: string, source: string, snapshot: Snapshot) {
 		const headSha = git(source, "rev-parse", "HEAD");
 		let body = `Verified the [agent skills](https://rolebook.dev/docs/agents/skills) against the published npm packages. Source ${headSha}.`;
 		const prior = findPull(skills, branch);
+		if (!prior && head(skills) !== base)
+			throw new Error(`${skills} main moved from the saved skills base ${base}. ${recovery}`);
+		if (snapshot.skillsBase) {
+			// Tag this candidate's earlier merge before building on it.
+			if (!/^\d+\.\d+\.\d+$/.test(current)) throw new Error("Invalid skills version");
+			tag(dir, skills, `v${current}`, base);
+		}
 		const match =
 			prior?.state === "MERGED" && prior.mergeCommit
 				? /^Verified the \[agent skills\]\(https:\/\/rolebook\.dev\/docs\/agents\/skills\) against the published npm packages\. Source ([0-9a-f]{40})\.$/.exec(
@@ -179,17 +203,44 @@ async function promoteSkills(tmp: string, source: string, snapshot: Snapshot) {
 				// Keep body anchored to headSha so propose() rejects an unrelated Source SHA.
 			}
 		}
-		commit = await propose(
-			dir,
-			skills,
-			snapshot.bundle,
-			branch,
-			`Release Rolebook skills ${name}`,
-			body,
-		);
+		commit = await propose(dir, skills, base, branch, `Release Rolebook skills ${name}`, body);
+		snapshot.skillsBase = commit;
+		save();
 	} else onMain(dir, skills, commit);
 	tag(dir, skills, name, commit, commit, commit === snapshot.bundle);
 	return commit;
+}
+
+// A pin PR or branch keeps the base saved for its record. Until one exists, a newer website main
+// is adopted only if it descends from this candidate's last pin merge, or its starting website
+// commit, with the same pin.
+function siteBase(dir: string, snapshot: Snapshot, record: string, branch: string, save: Save) {
+	if (findPull(website, branch) || git(dir, "ls-remote", "origin", `refs/heads/${branch}`)) {
+		// Candidate files from before saved bases proposed every pin PR from `site`.
+		if (snapshot.siteBase === undefined) return snapshot.site;
+		if (snapshot.siteRecord === record) return snapshot.siteBase;
+		throw new Error(`${branch} exists, but its website base was not saved. ${recovery}`);
+	}
+	const anchor = snapshot.siteMerge ?? snapshot.site;
+	const current = head(website);
+	if (current !== anchor) {
+		git(dir, "fetch", "--quiet", "origin", current);
+		try {
+			git(dir, "merge-base", "--is-ancestor", anchor, current);
+		} catch {
+			throw new Error(`${website} main no longer descends from ${anchor}. ${recovery}`);
+		}
+		if (git(dir, "diff", "--name-only", anchor, current, "--", "rolebook-source.json"))
+			throw new Error(
+				`The website pin changed after ${anchor}. If this candidate's own pin PR merged, record its merge as siteMerge. ${recovery}`,
+			);
+	}
+	if (snapshot.siteBase !== current || snapshot.siteRecord !== record) {
+		snapshot.siteBase = current;
+		snapshot.siteRecord = record;
+		save();
+	}
+	return current;
 }
 
 async function promoteSite(
@@ -198,8 +249,16 @@ async function promoteSite(
 	snapshot: Snapshot,
 	record: string,
 	bundle: string,
+	save: Save,
 ) {
 	const dir = clone(tmp, website, snapshot.site);
+	const branch = `release/docs-${record}`;
+	const base = siteBase(dir, snapshot, record, branch, save);
+	if (git(dir, "rev-parse", "HEAD") !== base) {
+		git(dir, "fetch", "--quiet", "origin", base);
+		git(dir, "checkout", "--quiet", "--detach", base);
+		if (git(dir, "rev-parse", "HEAD") !== base) throw new Error("Wrong checkout");
+	}
 	const pin = join(dir, "rolebook-source.json");
 	const config = read<{ repository: string; ref: string }>(pin);
 	if (config.repository !== core) throw new Error("Unexpected website source");
@@ -221,18 +280,21 @@ async function promoteSite(
 	onMain(source, core, record);
 	onMain(join(tmp, "rolebook-skills"), skills, bundle);
 	git(dir, "add", "--", "rolebook-source.json");
-	let deploy = snapshot.site;
-	if (config.ref !== record)
+	let deploy = base;
+	if (config.ref !== record) {
 		deploy = await propose(
 			dir,
 			website,
-			snapshot.site,
-			`release/docs-${record}`,
+			base,
+			branch,
 			`Promote Rolebook documentation ${record.slice(0, 12)}`,
 			`Pin the [documentation](https://rolebook.dev/docs) and generated agent guides to ${
 				record
 			}. Verified both navigation configurations, links, Markdown and LLM output.`,
 		);
+		snapshot.siteMerge = deploy;
+		save();
+	}
 	deploy = onMain(dir, website, deploy);
 	const deadline = system.now() + 10 * 60 * 1000;
 	let lastError: unknown;
@@ -367,7 +429,7 @@ async function start(
 	unchanged(website, snapshot.site);
 	unchanged(skills, snapshot.bundle);
 	mkdirSync(state);
-	write(join(state, "candidate.json"), snapshot);
+	persist(join(state, "candidate.json"), snapshot);
 	if (kind === "publish") {
 		const url = gh(
 			"workflow",
@@ -385,7 +447,7 @@ async function start(
 		const id = /\/actions\/runs\/(\d+)/.exec(url)?.[1];
 		if (!id) throw new Error("Dispatch outcome unknown. Use resume to look up this candidate.");
 		snapshot.run = id;
-		write(join(state, "candidate.json"), snapshot);
+		persist(join(state, "candidate.json"), snapshot);
 	}
 	return snapshot;
 }
@@ -437,6 +499,7 @@ export async function main(args: string[]) {
 		const dir = clone(tmp, core, sha);
 		git(dir, "merge-base", "--is-ancestor", sha, "origin/main");
 		run(dir, ["bun", "ci"]);
+		const save = () => persist(file, snapshot);
 		const snapshot =
 			cmd === "resume"
 				? read<Snapshot>(file)
@@ -450,6 +513,14 @@ export async function main(args: string[]) {
 					);
 		if (snapshot.sha !== sha || !["docs", "publish"].includes(snapshot.kind))
 			throw new Error("Wrong candidate");
+		for (const saved of [
+			snapshot.siteBase,
+			snapshot.siteRecord,
+			snapshot.siteMerge,
+			snapshot.skillsBase,
+		])
+			if (saved !== undefined && !/^[0-9a-f]{40}$/.test(saved))
+				throw new Error(`Invalid saved commit in ${file}`);
 		if (snapshot.kind === "docs" && option)
 			throw new Error("A documentation promotion has no workflow run ID");
 		let record = sha;
@@ -458,7 +529,7 @@ export async function main(args: string[]) {
 				const id = option ?? lookupRun(sha);
 				checkRun(api<Run>(`repos/${core}/actions/runs/${id}`), sha, true);
 				snapshot.run = id;
-				write(file, snapshot);
+				save();
 			}
 			if (!snapshot.run || (cmd === "resume" && option && option !== snapshot.run))
 				throw new Error("Expected the original run ID");
@@ -507,8 +578,8 @@ export async function main(args: string[]) {
 			run(dir, ["bun", "run", "verify:docs"]);
 			record = latest;
 		}
-		const bundle = await promoteSkills(tmp, dir, snapshot);
-		await promoteSite(tmp, dir, snapshot, record, bundle);
+		const bundle = await promoteSkills(tmp, dir, snapshot, save);
+		await promoteSite(tmp, dir, snapshot, record, bundle, save);
 		console.log("Promotion verified", record, bundle);
 	} finally {
 		rmSync(lock, { recursive: true, force: true });

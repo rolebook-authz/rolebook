@@ -113,8 +113,22 @@ class Rehearsal {
 	deploys = 0;
 	tar: Buffer;
 	pulls = new Map<string, Record<string, unknown>>();
+	// Earlier PRs of a repository that a newer promotion replaced in `pulls`.
+	older: Record<string, unknown>[] = [];
 	heads = new Map<string, string>();
 	tags = new Map<string, string>();
+	// Merge commits that the next `gh pr merge` of a repository creates.
+	merges = new Map<string, string>();
+	// Commits that are not ancestors of any other commit.
+	unrelated = new Set<string>();
+	// Skills plugin versions by commit. Other commits report 1.0.0. A base that already carries
+	// the generated version needs no skills PR.
+	plugins = new Map<string, string>();
+	bundleVersion = version;
+	// Website pin refs by commit. Other commits pin `sha`. A pin PR's merge pins its record.
+	pins = new Map<string, string>();
+	// Trees by commit. Other commits share one tree.
+	trees = new Map<string, string>();
 	constructor() {
 		put(this.home, "package/package.json", {
 			name: pkg,
@@ -226,14 +240,19 @@ class Rehearsal {
 			if (path === "list")
 				return this.fault === "ambiguous"
 					? [{}, {}]
-					: this.pulls.has(repo)
-						? [this.pulls.get(repo)]
-						: [];
+					: [this.pulls.get(repo), ...this.older].filter(
+							(pr) =>
+								pr &&
+								String(pr.url).startsWith(`https://github.com/${repo}/`) &&
+								pr.headRefName === option("--head"),
+						);
 			if (path === "create") {
+				const prior = this.pulls.get(repo);
+				if (prior) this.older.push(prior);
 				this.pulls.set(repo, {
 					url: issue,
 					headRefOid: tip,
-					baseRefOid: sha,
+					baseRefOid: this.heads.get(repo) ?? sha,
 					headRefName: option("--head"),
 					baseRefName: "main",
 					headRepositoryOwner: { login: "rolebook-authz" },
@@ -261,11 +280,17 @@ class Rehearsal {
 						];
 			if (path === "merge") {
 				expect(option("--match-head-commit")).toBe(tip);
-				this.heads.set(repo, merged);
+				const commit = this.merges.get(repo) ?? merged;
+				this.heads.set(repo, commit);
+				if (repo === skills) this.plugins.set(commit, this.bundleVersion);
+				const docs = /^release\/docs-([0-9a-f]{40})$/.exec(
+					String(this.pulls.get(repo)?.headRefName),
+				);
+				if (repo === website && docs?.[1]) this.pins.set(commit, docs[1]);
 				this.pulls.set(repo, {
 					...this.pulls.get(repo),
 					state: "MERGED",
-					mergeCommit: { oid: merged },
+					mergeCommit: { oid: commit },
 				});
 				return "";
 			}
@@ -356,17 +381,33 @@ class Rehearsal {
 				} else if (target.endsWith("website")) put(target, "rolebook-source.json", pin);
 				else mkdirSync(target);
 			}
-			if (verb === "checkout") this.heads.set(`commit:${repo}`, args.at(-1) ?? sha);
+			if (verb === "checkout") {
+				const commit = args.at(-1) ?? sha;
+				this.heads.set(`commit:${repo}`, commit);
+				if (repo === website)
+					put(dir, "rolebook-source.json", { ...pin, ref: this.pins.get(commit) ?? sha });
+			}
 			if (verb === "merge-base" && third === "f".repeat(40) && this.fault === "ancestor")
+				throw new Error("Not an ancestor");
+			if (verb === "merge-base" && args.slice(2).some((c) => this.unrelated.has(c)))
 				throw new Error("Not an ancestor");
 			if (verb === "remote") return this.fault === "remote" ? "unknown" : remote(repo);
 			if (verb === "rev-parse") {
 				if (next === "HEAD") return this.heads.get(`commit:${repo}`) ?? this.heads.get(repo) ?? sha;
 				if (next.startsWith(merged) && this.fault === "merge-tree") return "different";
+				const tree = this.trees.get(next.replace(/\^\{tree\}$/, ""));
+				if (tree) return tree;
 				return this.fault === "tree" ? "different" : "tree";
 			}
-			if (verb === "commit") this.heads.set(`commit:${repo}`, tip);
-			if (verb === "show") return next.startsWith("HEAD:") ? '{"version":"1.0.0"}' : sha;
+			if (verb === "commit") {
+				this.heads.set(`parent:${repo}`, this.heads.get(`commit:${repo}`) ?? sha);
+				this.heads.set(`commit:${repo}`, tip);
+			}
+			if (verb === "show" && next.startsWith("HEAD:"))
+				return JSON.stringify({
+					version: this.plugins.get(this.heads.get(`commit:${repo}`) ?? sha) ?? "1.0.0",
+				});
+			if (verb === "show") return this.heads.get(`parent:${repo}`) ?? sha;
 			if (verb === "write-tree") return "tree";
 			if (verb === "restore") source(dir);
 			if (verb === "tag") this.tags.set(`refs/tags/${third}`, args[3] ?? "");
@@ -376,7 +417,24 @@ class Rehearsal {
 			}
 			if (verb === "diff") {
 				if (next === "--cached" && args.includes("-z")) return "package.json\0CHANGELOG.md\0";
-				if (next === "--cached" && repo === skills && !this.docs) return "skills/setup";
+				if (
+					next === "--cached" &&
+					repo === skills &&
+					!this.docs &&
+					this.plugins.get(this.heads.get(`commit:${repo}`) ?? sha) !== this.bundleVersion
+				)
+					return "skills/setup";
+				if (
+					next === "--name-only" &&
+					args.includes("--") &&
+					repo === website &&
+					this.fault !== "superseded"
+				) {
+					const [from = "", to = ""] = args.slice(2, 4);
+					return (this.pins.get(from) ?? sha) === (this.pins.get(to) ?? sha)
+						? ""
+						: "rolebook-source.json";
+				}
 				if (next === "--name-only" && args.includes("--") && this.fault !== "superseded") return "";
 				if (next === "--name-only")
 					return this.fault === "runtime"
@@ -392,7 +450,7 @@ class Rehearsal {
 		if (tool === "bun") {
 			if (args.includes("release-check")) this.published = true;
 			if (args.includes("release-check"))
-				put(dir, "skills/.release/receipt.json", { bundleVersion: version });
+				put(dir, "skills/.release/receipt.json", { bundleVersion: this.bundleVersion });
 			if (repo === website && next === "build") {
 				const out = site(dir, read<{ ref: string }>(join(dir, "rolebook-source.json")).ref);
 				if (options.env?.LOCAL_PAGES && this.fault === "navigation")
@@ -812,4 +870,451 @@ test("resume reuses a merged skills PR when main advances and rejects non-ancest
 	expect(host.calls).not.toContain(
 		`gh pr create -R ${skills} --head ${branch} --base main --title Release Rolebook skills v${version} --body ${skillsPull.body}`,
 	);
+});
+
+const followup = "d".repeat(40);
+const movedSite = "9".repeat(40);
+const laterSite = "8".repeat(40);
+const outside = "7".repeat(40);
+const siteMerge1 = "1".repeat(40);
+const siteMerge2 = "2".repeat(40);
+const mergedSkills = "e".repeat(40);
+const nextSkills = "6".repeat(40);
+const recordPull = {
+	url: `https://github.com/${core}/pull/1`,
+	headRefOid: tip,
+	baseRefOid: sha,
+	headRefName: `release/npm-${sha}`,
+	baseRefName: "main",
+	headRepositoryOwner: { login: "rolebook-authz" },
+	state: "MERGED",
+	mergeCommit: { oid: merged },
+	isDraft: false,
+	mergeStateStatus: "CLEAN",
+	reviewDecision: "",
+	title: `Record npm release ${sha.slice(0, 12)}`,
+	body: `Record the [verified packages](https://github.com/${core}/actions/runs/10) and update the [installation table](docs/site/installation.mdx).`,
+};
+// A merged pin PR for `record`, proposed from `base`.
+function pinPull(record: string, base: string, mergeCommit: string) {
+	host.pins.set(mergeCommit, record);
+	return {
+		...recordPull,
+		url: `https://github.com/${website}/pull/3`,
+		baseRefOid: base,
+		headRefName: `release/docs-${record}`,
+		mergeCommit: { oid: mergeCommit },
+		title: `Promote Rolebook documentation ${record.slice(0, 12)}`,
+		body: `Pin the [documentation](https://rolebook.dev/docs) and generated agent guides to ${record}. Verified both navigation configurations, links, Markdown and LLM output.`,
+	};
+}
+type Candidate = {
+	siteBase?: string;
+	siteRecord?: string;
+	siteMerge?: string;
+	skillsBase?: string;
+};
+const candidate = () => read<Candidate>(join(host.state, "candidate.json"));
+function edit(state: Candidate) {
+	put(host.state, "candidate.json", { ...candidate(), ...state });
+}
+// Published and recorded: resume continues with the skills and website promotions.
+function recorded(state: Candidate = {}) {
+	put(host.state, "candidate.json", {
+		sha,
+		kind: "publish",
+		site: sha,
+		bundle: sha,
+		digest: digest(plan),
+		run: "10",
+		...state,
+	});
+	host.pulls.set(core, { ...recordPull });
+	host.tags.set(`refs/tags/npm-2026-01-10-${sha.slice(0, 12)}`, sha);
+	host.heads.set(core, merged);
+	host.merges.set(skills, mergedSkills);
+	host.merges.set(website, siteMerge1);
+	host.checks = 1;
+}
+// The skills v1.1.0 promotion of this candidate merged and was saved and tagged.
+function skillsDone() {
+	host.plugins.set(mergedSkills, version);
+	host.heads.set(skills, mergedSkills);
+	host.tags.set(`refs/tags/v${version}`, mergedSkills);
+}
+async function resume() {
+	host.time = 0;
+	host.deploys = 0;
+	await main(["resume", sha]);
+}
+const created = (repo: string) => host.calls.some((c) => c.startsWith(`gh pr create -R ${repo}`));
+
+test("resume proposes the website pin on a newer website main that keeps the pin", async () => {
+	recorded();
+	host.heads.set(website, movedSite);
+	await resume();
+	expect(host.pulls.get(website)).toMatchObject({
+		baseRefOid: movedSite,
+		headRefName: `release/docs-${merged}`,
+		state: "MERGED",
+	});
+	expect(host.calls).toContain(`git merge-base --is-ancestor ${sha} ${movedSite}`);
+	expect(host.calls).toContain(`git diff --name-only ${sha} ${movedSite} -- rolebook-source.json`);
+	expect(host.calls).toContain(`git checkout --quiet --detach ${movedSite}`);
+	expect(candidate()).toMatchObject({
+		siteBase: movedSite,
+		siteRecord: merged,
+		siteMerge: siteMerge1,
+	});
+	expect(read<{ record: string; deploy: string }>(baseline())).toMatchObject({
+		record: merged,
+		deploy: siteMerge1,
+	});
+});
+
+test("resume refuses a website main that left the release base or changed the pin", async () => {
+	recorded();
+	host.heads.set(website, movedSite);
+	host.unrelated.add(movedSite);
+	await expect(resume()).rejects.toThrow(/no longer descends/);
+	host.unrelated.clear();
+	host.pins.set(movedSite, outside);
+	await expect(resume()).rejects.toThrow(/pin changed/);
+	expect(created(website)).toBe(false);
+	expect(candidate().siteBase).toBeUndefined();
+	expect(host.calls.some((c) => c.startsWith("git push origin") && c.includes("docs-"))).toBe(
+		false,
+	);
+});
+
+test("ancestry and pin checks start from the candidate's website commit, not a stale saved base", async () => {
+	// A base saved for this record before an interruption, no longer on website main.
+	recorded({ siteBase: laterSite, siteRecord: merged });
+	host.unrelated.add(laterSite);
+	host.heads.set(website, movedSite);
+	await resume();
+	expect(host.calls).toContain(`git merge-base --is-ancestor ${sha} ${movedSite}`);
+	expect(host.calls).toContain(`git diff --name-only ${sha} ${movedSite} -- rolebook-source.json`);
+	expect(host.pulls.get(website)?.baseRefOid).toBe(movedSite);
+	expect(candidate().siteBase).toBe(movedSite);
+});
+
+test("a pushed pin branch without a PR keeps its base until the branch is deleted", async () => {
+	recorded();
+	// A crash between pushing the pin branch and opening its PR.
+	host.tags.set(`refs/heads/release/docs-${merged}`, tip);
+	host.heads.set(website, movedSite);
+	await expect(resume()).rejects.toThrow(/rolebook-website main moved/);
+	expect(candidate().siteBase).toBeUndefined();
+	expect(created(website)).toBe(false);
+	host.tags.delete(`refs/heads/release/docs-${merged}`);
+	await resume();
+	expect(host.pulls.get(website)?.baseRefOid).toBe(movedSite);
+});
+
+test("a base saved for one record is never applied to another record's pin branch", async () => {
+	recorded({ siteBase: laterSite, siteRecord: merged });
+	skillsDone();
+	edit({ skillsBase: mergedSkills });
+	host.heads.set(core, followup);
+	host.tags.set(`refs/heads/release/docs-${followup}`, tip);
+	await expect(resume()).rejects.toThrow(/exists, but its website base was not saved/);
+	expect(created(website)).toBe(false);
+	expect(candidate()).toMatchObject({ siteBase: laterSite, siteRecord: merged });
+});
+
+test("a pin PR keeps its base through review, and a hand merge on a moved main refuses", async () => {
+	recorded();
+	host.heads.set(website, movedSite);
+	// Crash after saving the base and before proposing.
+	host.fault = "navigation";
+	await expect(resume()).rejects.toThrow(/Navigation flags/);
+	expect(candidate().siteBase).toBe(movedSite);
+	expect(created(website)).toBe(false);
+
+	host.heads.set(website, laterSite);
+	host.fault = "wait";
+	await expect(resume()).rejects.toThrow(/still pending/);
+	expect(candidate().siteBase).toBe(laterSite);
+	expect(host.pulls.get(website)).toMatchObject({ baseRefOid: laterSite, state: "OPEN" });
+
+	// Main moves while the reviewed PR is open: never rebase it.
+	host.fault = "";
+	host.heads.set(website, movedSite);
+	await expect(resume()).rejects.toThrow(/main moved/);
+	expect(candidate().siteBase).toBe(laterSite);
+	expect(host.calls.some((c) => c.startsWith(`gh pr merge https://github.com/${website}/`))).toBe(
+		false,
+	);
+
+	// A hand merge onto the moved main brings in other content.
+	const hand = "3".repeat(40);
+	host.trees.set(hand, "other");
+	host.pulls.set(website, {
+		...host.pulls.get(website),
+		state: "MERGED",
+		mergeCommit: { oid: hand },
+	});
+	host.heads.set(website, hand);
+	await expect(resume()).rejects.toThrow(/Unexpected merged content/);
+	expect(candidate().siteMerge).toBeUndefined();
+});
+
+test("close a stranded pin PR and land a source commit to promote on the current website main", async () => {
+	recorded({ skillsBase: mergedSkills });
+	skillsDone();
+	host.fault = "wait";
+	await expect(resume()).rejects.toThrow(/still pending/);
+	expect(host.pulls.get(website)).toMatchObject({ baseRefOid: sha, state: "OPEN" });
+	host.fault = "";
+	host.heads.set(website, movedSite);
+	host.pulls.set(website, { ...host.pulls.get(website), state: "CLOSED" });
+	await expect(resume()).rejects.toThrow(/Review required/);
+
+	// A reviewed documentation commit gives a new record and pin branch.
+	host.heads.set(core, followup);
+	host.merges.set(website, siteMerge2);
+	await resume();
+	expect(host.pulls.get(website)).toMatchObject({
+		headRefName: `release/docs-${followup}`,
+		baseRefOid: movedSite,
+		state: "MERGED",
+	});
+	expect(candidate()).toMatchObject({
+		siteBase: movedSite,
+		siteRecord: followup,
+		siteMerge: siteMerge2,
+	});
+	expect(read<{ record: string; deploy: string }>(baseline())).toMatchObject({
+		record: followup,
+		deploy: siteMerge2,
+	});
+});
+
+test("after its own pin merge, a newer record proposes from that merge", async () => {
+	recorded();
+	// The pin PR for the record merges, then the live audit fails.
+	host.fault = "html";
+	await expect(resume()).rejects.toThrow(/Unexpected guide/);
+	expect(candidate()).toMatchObject({ siteBase: sha, siteRecord: merged, siteMerge: siteMerge1 });
+
+	// A documentation fix lands on source main.
+	host.fault = "";
+	host.heads.set(core, followup);
+	host.merges.set(website, siteMerge2);
+	await resume();
+	expect(host.pulls.get(website)).toMatchObject({
+		headRefName: `release/docs-${followup}`,
+		baseRefOid: siteMerge1,
+		state: "MERGED",
+	});
+	expect(candidate()).toMatchObject({
+		siteBase: siteMerge1,
+		siteRecord: followup,
+		siteMerge: siteMerge2,
+	});
+	expect(read<{ record: string; deploy: string }>(baseline())).toMatchObject({
+		record: followup,
+		deploy: siteMerge2,
+	});
+});
+
+test("after its own pin merge, an outside pin change still refuses", async () => {
+	recorded({ siteBase: sha, siteRecord: merged, siteMerge: siteMerge1, skillsBase: mergedSkills });
+	skillsDone();
+	host.pins.set(siteMerge1, merged);
+	host.pins.set(outside, "5".repeat(40));
+	host.heads.set(website, outside);
+	host.heads.set(core, followup);
+	await expect(resume()).rejects.toThrow(`The website pin changed after ${siteMerge1}`);
+	expect(created(website)).toBe(false);
+});
+
+test("an unsaved pin merge is saved on replay, and refuses for a newer record until set", async () => {
+	// Interrupted between the pin merge and saving it.
+	recorded({ siteBase: sha, siteRecord: merged, skillsBase: mergedSkills });
+	skillsDone();
+	host.pulls.set(website, pinPull(merged, sha, siteMerge1));
+	host.heads.set(website, siteMerge1);
+	host.heads.set(core, followup);
+	await expect(resume()).rejects.toThrow(/record its merge as siteMerge/);
+	expect(created(website)).toBe(false);
+
+	// The operator verifies the merged pin PR and records its merge.
+	edit({ siteMerge: siteMerge1 });
+	host.merges.set(website, siteMerge2);
+	await resume();
+	expect(host.pulls.get(website)).toMatchObject({
+		headRefName: `release/docs-${followup}`,
+		baseRefOid: siteMerge1,
+	});
+	expect(candidate().siteMerge).toBe(siteMerge2);
+});
+
+test("an unsaved pin merge for the current record is replayed and saved", async () => {
+	recorded({ siteBase: sha, siteRecord: merged });
+	host.pulls.set(website, pinPull(merged, sha, siteMerge1));
+	host.heads.set(website, siteMerge1);
+	await resume();
+	expect(created(website)).toBe(false);
+	expect(candidate().siteMerge).toBe(siteMerge1);
+});
+
+test("state without a saved website base reuses a merged pin PR on the original base", async () => {
+	recorded();
+	host.pulls.set(website, pinPull(merged, sha, merged));
+	host.pins.set(movedSite, merged);
+	host.heads.set(website, movedSite);
+	await resume();
+	expect(created(website)).toBe(false);
+	expect(candidate()).toMatchObject({ siteMerge: merged });
+	expect(candidate().siteBase).toBeUndefined();
+	expect(read<{ deploy: string }>(baseline()).deploy).toBe(movedSite);
+	// The merged PR's content changed: refuse.
+	host.fault = "merge-tree";
+	await expect(resume()).rejects.toThrow(/Unexpected merged content/);
+});
+
+test("resume proposes a newer skills version from the saved merged skills commit", async () => {
+	recorded();
+	host.fault = "navigation";
+	await expect(resume()).rejects.toThrow(/Navigation flags/);
+	expect(host.tags.get(`refs/tags/v${version}`)).toBe(mergedSkills);
+	expect(candidate().skillsBase).toBe(mergedSkills);
+
+	// A second resume with the same source finds the bundle already on skills main.
+	host.fault = "navigation";
+	await expect(resume()).rejects.toThrow(/Navigation flags/);
+	expect(host.pulls.get(skills)?.headRefName).toBe(`release/v${version}`);
+
+	host.fault = "";
+	host.heads.set(core, followup);
+	host.bundleVersion = "1.2.0";
+	host.merges.set(skills, nextSkills);
+	await resume();
+	expect(host.pulls.get(skills)).toMatchObject({
+		headRefName: "release/v1.2.0",
+		baseRefOid: mergedSkills,
+		state: "MERGED",
+	});
+	expect(host.pulls.get(skills)?.body).toContain(`Source ${followup}.`);
+	expect(host.tags.get("refs/tags/v1.2.0")).toBe(nextSkills);
+	expect(candidate().skillsBase).toBe(nextSkills);
+	expect(read<{ record: string; bundle: string }>(baseline())).toMatchObject({
+		record: followup,
+		bundle: nextSkills,
+	});
+});
+
+test("a skills merge is saved before tagging, so a failure there keeps it", async () => {
+	recorded();
+	host.tags.set(`refs/tags/v${version}`, "4".repeat(40));
+	await expect(resume()).rejects.toThrow(`Conflicting tag v${version}`);
+	expect(host.pulls.get(skills)?.state).toBe("MERGED");
+	expect(candidate().skillsBase).toBe(mergedSkills);
+	expect(candidate().siteBase).toBeUndefined();
+});
+
+test("a saved skills merge is tagged with its own version before the next one", async () => {
+	// Interrupted after saving the v1.1.0 merge and before tagging it.
+	recorded({ skillsBase: mergedSkills });
+	skillsDone();
+	host.tags.delete(`refs/tags/v${version}`);
+	host.heads.set(core, followup);
+	host.bundleVersion = "1.2.0";
+	host.merges.set(skills, nextSkills);
+	await resume();
+	expect(host.tags.get(`refs/tags/v${version}`)).toBe(mergedSkills);
+	expect(host.tags.get("refs/tags/v1.2.0")).toBe(nextSkills);
+	expect(host.calls.indexOf(`git push origin refs/tags/v${version}`)).toBeLessThan(
+		host.calls.findIndex((c) => c.startsWith(`gh pr create -R ${skills}`)),
+	);
+
+	// The version tag on another commit, even with the same tree, refuses.
+	recorded({ skillsBase: mergedSkills });
+	skillsDone();
+	host.tags.set(`refs/tags/v${version}`, "4".repeat(40));
+	host.pulls.delete(skills);
+	host.older = [];
+	await expect(resume()).rejects.toThrow(`Conflicting tag v${version}`);
+	expect(host.pulls.has(skills)).toBe(false);
+});
+
+test("a skills promotion refuses skills main other than the saved base or its own merge", async () => {
+	recorded({ skillsBase: mergedSkills });
+	skillsDone();
+	host.heads.set(skills, "5".repeat(40));
+	host.heads.set(core, followup);
+	host.bundleVersion = "1.2.0";
+	await expect(resume()).rejects.toThrow(
+		`rolebook-authz/rolebook-skills main moved from the saved skills base ${mergedSkills}`,
+	);
+	expect(host.pulls.has(skills)).toBe(false);
+	expect(candidate().skillsBase).toBe(mergedSkills);
+});
+
+test("saved bases must be commit SHAs", async () => {
+	for (const field of ["siteBase", "siteRecord", "siteMerge", "skillsBase"]) {
+		recorded({ [field]: "main" });
+		host.calls.length = 0;
+		await expect(resume()).rejects.toThrow("Invalid saved commit in");
+		expect(host.calls.some((c) => c.includes("release-check"))).toBe(false);
+	}
+});
+
+test("an unsaved skills merge refuses a newer version until the operator records it", async () => {
+	recorded();
+	host.pulls.set(skills, {
+		...recordPull,
+		url: `https://github.com/${skills}/pull/4`,
+		headRefName: `release/v${version}`,
+		mergeCommit: { oid: mergedSkills },
+		title: `Release Rolebook skills v${version}`,
+		body: `Verified the [agent skills](https://rolebook.dev/docs/agents/skills) against the published npm packages. Source ${merged}.`,
+	});
+	skillsDone();
+	host.heads.set(core, followup);
+	host.bundleVersion = "1.2.0";
+	host.merges.set(skills, nextSkills);
+	// Interrupted between the merge and saving it, or an older candidate file.
+	await expect(resume()).rejects.toThrow(/main moved from the saved skills base/);
+	expect(host.pulls.get(skills)?.headRefName).toBe(`release/v${version}`);
+	expect(candidate().skillsBase).toBeUndefined();
+
+	// The operator verifies the merged PR and records its merge as skillsBase.
+	edit({ skillsBase: mergedSkills });
+	await resume();
+	expect(host.pulls.get(skills)).toMatchObject({
+		headRefName: "release/v1.2.0",
+		baseRefOid: mergedSkills,
+	});
+	expect(candidate().skillsBase).toBe(nextSkills);
+});
+
+test("an unsaved skills merge for the current version is reused and saved", async () => {
+	recorded();
+	host.pulls.set(skills, {
+		...recordPull,
+		url: `https://github.com/${skills}/pull/4`,
+		headRefName: `release/v${version}`,
+		mergeCommit: { oid: mergedSkills },
+		title: `Release Rolebook skills v${version}`,
+		body: `Verified the [agent skills](https://rolebook.dev/docs/agents/skills) against the published npm packages. Source ${merged}.`,
+	});
+	host.heads.set(skills, mergedSkills);
+	host.tags.set(`refs/tags/v${version}`, mergedSkills);
+	host.fault = "navigation";
+	await expect(resume()).rejects.toThrow(/Navigation flags/);
+	expect(candidate().skillsBase).toBe(mergedSkills);
+});
+
+test("propose rejects an existing promotion on another parent or PR base", async () => {
+	const dir = join(host.home, "rolebook");
+	const submit = () => propose(dir, core, sha, "release/test", "Record", "Guide");
+	expect(await submit()).toBe(merged);
+	host.heads.set(`parent:${core}`, outside);
+	await expect(submit()).rejects.toThrow(/Existing promotion differs/);
+	host.heads.set(`parent:${core}`, sha);
+	host.pulls.set(core, { ...host.pulls.get(core), baseRefOid: outside });
+	await expect(submit()).rejects.toThrow(/Promotion PR changed/);
 });
