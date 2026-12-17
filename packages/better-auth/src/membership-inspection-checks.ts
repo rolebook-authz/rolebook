@@ -80,6 +80,8 @@ interface SchemaInspectionPlan {
 	readonly compose: {
 		/** The relations in lock order: role, exact schema (`main` on SQLite), name, quoted SQL. */
 		readonly relations: readonly SchemaRelation[];
+		/** Writer fence order is identical to the schema lock order. */
+		readonly writerTargets: readonly (SchemaRelation & { readonly ledger: boolean })[];
 		lockPostgres(query: InspectionQuery): Promise<SchemaInspection>;
 		identifyPostgres(query: InspectionQuery): Promise<readonly SchemaHeader[]>;
 		/** The metadata checks against the identified headers; the tenant column's native type. */
@@ -903,6 +905,11 @@ export function planSchemaInspection(captured: CapturedBinding): SchemaInspectio
 		sqlite: (query: InspectionQuery) => inspectSqlite(query, specs),
 		compose: Object.freeze({
 			relations,
+			writerTargets: Object.freeze(
+				relations.map((relation, i) =>
+					Object.freeze({ ...relation, ledger: (specs[i] as RelationSpec).ledger }),
+				),
+			),
 			lockPostgres: (query: InspectionQuery) => lockPgRelations(query, specs),
 			identifyPostgres: (query: InspectionQuery) => identifyPgRelations(query, specs),
 			verifyPostgres: (query: InspectionQuery, headers: readonly SchemaHeader[]) => {

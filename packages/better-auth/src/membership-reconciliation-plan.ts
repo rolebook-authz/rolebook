@@ -1,0 +1,547 @@
+import { types } from "node:util";
+import type { CapturedBinding } from "./membership-binding-config.js";
+import { planCatalogInspection } from "./membership-catalog-inspection-checks.js";
+import { planDeploymentAnchor } from "./membership-deployment-anchor-plan.js";
+import { binder, readText, requireUtf8, wellFormed, type Row } from "./membership-evidence.js";
+import type { InspectionQuery } from "./membership-inspection-sqlite-metadata.js";
+import {
+	bytes,
+	decimal,
+	digest,
+	layout,
+	namespace,
+	one,
+	opaque,
+	requireFact,
+	session,
+	table,
+	type Seal,
+	type Session,
+} from "./membership-reconciliation-layout.js";
+import { postgresLayout, withPinnedSearchPath } from "./membership-reconciliation-postgres.js";
+import { sqliteLayout } from "./membership-reconciliation-sqlite.js";
+import { quote } from "./tables.js";
+
+export async function evidence(
+	{ q, c }: Session,
+	tenant: string,
+	id: string,
+	departing?: { m: string | null; u: string | null },
+) {
+	requireFact(!c.source.pinnedTenantId || c.source.pinnedTenantId === tenant);
+	const b = binder(c.dialect);
+	const rows = await q(c.source.candidates(tenant, id, b.param, false).sql, b.values);
+	requireFact(rows.length <= 1);
+	const row = rows[0];
+	if (!row) return;
+	if (c.dialect === "postgres") requireUtf8(row);
+	// Suspension can hide an otherwise different tuple. A departure receipt is
+	// authoritative only for its original, exact incarnations.
+	if (departing) {
+		if (c.source.relations.membership)
+			requireFact(readText(row, c.dialect, "text", "m_tenure") === departing.m, "conflict");
+		if (c.source.configuration.user.incarnation)
+			requireFact(readText(row, c.dialect, "text", "u_incarnation") === departing.u, "conflict");
+	}
+	const found = c.source.interpret(row, tenant, id);
+	if (!found) return;
+	const m = found.mode === "single" ? null : found.membershipIncarnation;
+	const u = found.userIncarnation ?? null;
+	for (const value of [m, u])
+		if (value !== null)
+			requireFact(
+				wellFormed(value) &&
+					!value.includes("\0") &&
+					!value.startsWith("\uFEFF") &&
+					Buffer.byteLength(value) <= 4096,
+			);
+	return { m, u };
+}
+
+async function physical(s: Session, offline = false) {
+	return s.pg ? postgresLayout(s, offline) : sqliteLayout(s);
+}
+
+// Validate all static profile records before requesting B. Neither the issuer nor a request
+// can select a descriptor, prefix, alternate control profile, schema or SQL fragment.
+export async function profile(s: Session) {
+	const { catalog } = s.c;
+	const { control, families } = catalog;
+	for (const rel of catalog.relations) {
+		if (rel.content !== "exact_registration" && rel.content !== "migration_seed") continue;
+		const fields = s.pg
+			? { sql: "*", query: s.q }
+			: rel.role === "control_tenantKeyCodec"
+				? s.textColumns(["profile_id", "state"], ["codec"])
+				: rel.role === "control_descriptorProfile"
+					? s.textColumns([
+							"descriptor_binding",
+							"resource_type",
+							"profile_id",
+							"sharing_table_prefix",
+						])
+					: rel.role === "descriptor_hierarchy_binding"
+						? s.textColumns(["profile_id", "sharing_table_prefix"])
+						: s.textColumns(["descriptor_binding", "sharing_table_prefix"]);
+		const version = !s.pg && rel.role === "control_tenantKeyCodec" ? ",version" : "";
+		const rows = await fields.query(
+			`SELECT ${fields.sql}${version} FROM ${table(rel)} LIMIT ${families.length + 1}`,
+			[],
+		);
+		if (rel.role === "control_tenantKeyCodec") {
+			const row = one(rows);
+			requireFact(
+				row.profile_id === control.profileId &&
+					String(row.version) === "1" &&
+					row.codec === null &&
+					row.state === "unbound",
+			);
+			continue;
+		}
+		requireFact(rows.length === families.length);
+		for (const { family, storage, sharing } of families) {
+			const row = rows.find((r) =>
+				rel.role === "access_delivery_origin"
+					? r.audit_table === sharing.audit.name
+					: r.sharing_table_prefix === storage.sharingTablePrefix,
+			);
+			requireFact(row);
+			switch (rel.role) {
+				case "access_delivery_origin":
+					requireFact(
+						String(row.epoch) === "1" &&
+							row.cluster_id ===
+								one(
+									await s.q(
+										"SELECT system_identifier::text AS cluster FROM pg_catalog.pg_control_system()",
+										[],
+									),
+								).cluster,
+					);
+					break;
+				case "control_descriptorProfile":
+					requireFact(
+						row.descriptor_binding === storage.descriptorBinding &&
+							row.resource_type === family &&
+							row.profile_id === control.profileId &&
+							(!s.pg ||
+								(row.resource_schema === storage.resourceSchema &&
+									row.sharing_schema === storage.sharingSchema)),
+					);
+					break;
+				case "descriptor_hierarchy_binding":
+					requireFact(row.profile_id === control.profileId);
+					break;
+				default:
+					requireFact(
+						row.descriptor_binding === storage.descriptorBinding &&
+							(!s.pg ||
+								(row.hierarchy_control_schema === control.schema &&
+									row.hierarchy_control_prefix === control.prefix &&
+									row.hierarchy_control_profile_id === control.profileId)),
+					);
+			}
+		}
+	}
+}
+
+export async function barrier(s: Session, tenant: string, exclusive: boolean) {
+	const { q, c } = s;
+	const { tables } = c.catalog.control;
+	requireFact(tables.barrier && tables.admission && tables.groupGraph);
+	if (c.catalog.tenantSqlType === "uuid")
+		requireFact(/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(tenant));
+	const b = table(tables.barrier);
+	await q(`INSERT INTO ${b} (tenant_id,revision) VALUES (?,0) ON CONFLICT (tenant_id) DO NOTHING`, [
+		tenant,
+	]);
+	const fields =
+		"CAST(revision AS text) AS rev,CASE WHEN enrollment_lifecycle IS NULL THEN 1 ELSE 0 END AS idle";
+	const row = one(
+		await q(
+			exclusive
+				? `UPDATE ${b} SET revision=revision+1 WHERE tenant_id=? AND revision<9223372036854775807 RETURNING ${fields}`
+				: `SELECT ${fields} FROM ${b} r WHERE tenant_id=?${s.share}`,
+			[tenant],
+		),
+		"exhausted",
+	);
+	decimal(row.rev, true);
+	requireFact(String(row.idle) === "1", "unsupported");
+	for (const rel of [tables.admission, tables.groupGraph])
+		requireFact(
+			!(await q(`SELECT 1 FROM ${table(rel)} r WHERE tenant_id=? LIMIT 1${s.share}`, [tenant]))
+				.length,
+			"unsupported",
+		);
+}
+
+async function anchor(s: Session) {
+	const { q, c } = s;
+	const { ledger: l } = c;
+	const fields = s.textColumns([
+		"deployment_id",
+		"ledger_schema",
+		"deployment_table",
+		"families_table",
+		"bindings_table",
+		"source",
+		"catalog",
+	]);
+	const oids = s.pg ? ",deployment_oid,families_oid,bindings_oid" : "";
+	const row = one(
+		await fields.query(
+			`SELECT singleton,format_version,${fields.sql}${oids} FROM ${namespace(c.dialect)}."rblm_deployment_anchor" LIMIT 2`,
+			[],
+		),
+	);
+	requireFact(
+		String(row.singleton) === "1" &&
+			String(row.format_version) === "1" &&
+			row.deployment_id === c.deploymentId &&
+			row.ledger_schema === (l.schema ?? "main") &&
+			row.deployment_table === l.deployment.name &&
+			row.families_table === l.families.name &&
+			row.bindings_table === l.bindings.name &&
+			row.source === c.expectedSource &&
+			row.catalog === c.expectedCatalog,
+	);
+	if (s.pg)
+		for (const key of ["deployment", "families", "bindings"] as const) {
+			requireFact(
+				String(row[`${key}_oid`]) ===
+					one(await q("SELECT pg_catalog.to_regclass(?)::oid::text AS id", [l[key].sql])).id,
+			);
+		}
+}
+async function deployment(s: Session, lock: string) {
+	const { c } = s;
+	const header = s.textColumns(["deployment_id", "status", "source", "catalog"]);
+	const d = one(
+		await header.query(`SELECT ${header.sql} FROM ${c.ledger.deployment.sql} r LIMIT 2${lock}`, []),
+	);
+	requireFact(
+		d.deployment_id === c.deploymentId &&
+			d.status === "enrolled" &&
+			d.source === c.expectedSource &&
+			d.catalog === c.expectedCatalog,
+	);
+	const families = c.catalog.families;
+	const fields = s.textColumns(["deployment_id", "family", "status", "storage"]);
+	const rows = await fields.query(
+		`SELECT ${fields.sql} FROM ${c.ledger.families.sql} r ORDER BY family${s.order} LIMIT ${families.length + 1}${lock}`,
+		[],
+	);
+	requireFact(rows.length === families.length);
+	for (const f of families)
+		requireFact(
+			rows.some(
+				(r) =>
+					r.deployment_id === c.deploymentId &&
+					r.family === f.family &&
+					r.status === "enrolled" &&
+					r.storage === f.expectedStorage,
+			),
+		);
+}
+export type EnrollmentWitness = Readonly<{ count: number; sha256: string }>;
+
+// Enrollment supplies its generation-one tuples independently of the later arming snapshot.
+// Canonical byte order makes the same witness reproducible without a database connection.
+export function enrollmentWitness(c: CapturedBinding, rows: readonly Row[]): EnrollmentWitness {
+	requireFact(Array.isArray(rows) && rows.length <= 100000);
+	const ordered = rows.map((row: Row) => {
+		opaque(row.tenant_id);
+		opaque(row.subject_id);
+		requireFact(
+			(row.tenure === null || wellFormed(row.tenure)) &&
+				(row.account === null || wellFormed(row.account)),
+		);
+		return {
+			tenant_id: row.tenant_id,
+			subject_id: row.subject_id,
+			tenure: row.tenure,
+			account: row.account,
+		};
+	});
+	ordered.sort((a, b) => bytes(a.tenant_id, b.tenant_id) || bytes(a.subject_id, b.subject_id));
+	const fields = [c.deploymentId, c.expectedSource, c.expectedCatalog] as (string | null)[];
+	for (const row of ordered) {
+		fields.push(
+			row.tenant_id,
+			"user",
+			row.subject_id,
+			c.source.mode,
+			"1",
+			"active",
+			row.tenure,
+			row.account,
+		);
+	}
+	return Object.freeze({ count: rows.length, sha256: digest("enrollment", fields) });
+}
+
+function captureWitness(value: EnrollmentWitness): EnrollmentWitness {
+	requireFact(
+		value &&
+			typeof value === "object" &&
+			!types.isProxy(value) &&
+			(Object.getPrototypeOf(value) === Object.prototype ||
+				Object.getPrototypeOf(value) === null) &&
+			Reflect.ownKeys(value).length === 2,
+	);
+	const count = Object.getOwnPropertyDescriptor(value, "count")?.value;
+	const sha256 = Object.getOwnPropertyDescriptor(value, "sha256")?.value;
+	requireFact(
+		Number.isSafeInteger(count) &&
+			count >= 0 &&
+			count <= 100000 &&
+			typeof sha256 === "string" &&
+			/^[0-9a-f]{64}$/.test(sha256),
+	);
+	return { count, sha256 };
+}
+export async function verifyDeployment(s: Session, seal: Seal, offline = false) {
+	await anchor(s);
+	const arming = s.textColumns([
+		"deployment_id",
+		"restore_epoch",
+		"sha256_digest",
+		"layout_digest",
+	]);
+	const row = one(
+		await arming.query(
+			`SELECT singleton,format_version,${arming.sql},CAST(initial_count AS text) AS n FROM ${s.rec.arming} LIMIT 2`,
+			[],
+		),
+	);
+	requireFact(
+		row.restore_epoch === seal.epoch &&
+			row.deployment_id === s.c.deploymentId &&
+			String(row.format_version) === "1" &&
+			String(row.singleton) === "1" &&
+			row.n === seal.count &&
+			row.sha256_digest === seal.witness &&
+			row.layout_digest === seal.layout &&
+			(await physical(s, offline)) === seal.layout,
+	);
+	await deployment(s, offline ? "" : s.share);
+	// Claims are permanent, including those from previous generations. Losing one is
+	// corruption, never permission to allocate the same identity a second time.
+	const { rec } = s;
+	requireFact(
+		!(
+			await s.q(
+				`SELECT 1 FROM ${rec.history} h WHERE h.phase='admit' AND (
+ NOT EXISTS (SELECT 1 FROM ${rec.tenant_counter} t WHERE t.tenant_id=h.tenant_id)
+ OR NOT EXISTS (SELECT 1 FROM ${rec.account_head} a WHERE a.subject_id=h.subject_id)
+ OR NOT EXISTS (SELECT 1 FROM ${s.c.ledger.bindings.sql} b WHERE b.deployment_id=? AND b.tenant_id=h.tenant_id AND b.subject_type='user' AND b.subject_id=h.subject_id AND b.generation>=h.generation)
+ OR (h.tenure IS NOT NULL AND NOT EXISTS (SELECT 1 FROM ${rec.tenure_claim} k WHERE k.tenant_id=h.tenant_id AND k.subject_id=h.subject_id AND k.tenure=h.tenure AND k.generation=h.generation AND k.operation_id=h.operation_id))
+ OR (h.account IS NOT NULL AND NOT EXISTS (SELECT 1 FROM ${rec.account_claim} u WHERE u.subject_id=h.subject_id AND u.account=h.account))) LIMIT 1`,
+				[s.c.deploymentId],
+			)
+		).length,
+	);
+	const history = s.textColumns(["tenant_id", "subject_id"], ["tenure", "account"]);
+	const rows = await history.query(
+		`SELECT ${history.sql} FROM ${s.rec.history} WHERE generation=1 AND phase='admit' ORDER BY tenant_id,subject_id LIMIT 100001`,
+		[],
+	);
+	requireFact(
+		String(rows.length) === seal.count && enrollmentWitness(s.c, rows).sha256 === seal.witness,
+	);
+}
+
+// Called only inside the independent offline owner's already proven, clean enrollment fence.
+// A returned seal is usable only after that owner confirms COMMIT and pins it out of band.
+export function planReconciliation(c: CapturedBinding, epoch: string) {
+	opaque(epoch);
+	opaque(c.deploymentId);
+	for (const r of [...c.catalog.relations, ...c.catalog.indexes, ...c.catalog.triggers])
+		requireFact(
+			r.schema !== "rolebook_reconciliation" && !r.name.toLowerCase().startsWith("rblm_rec_"),
+		);
+	const catalog = planCatalogInspection(c).compose;
+	const base = planDeploymentAnchor(c).compose;
+	return Object.freeze({
+		async arm(driver: InspectionQuery, expectedWitness: EnrollmentWitness): Promise<Seal> {
+			const pinned = captureWitness(expectedWitness);
+			// Re-run the base inspections before adding the reserved relations. In particular a
+			// fingerprint of an unverified physical installation must never become its baseline.
+			if (c.dialect === "postgres") {
+				requireFact("locked" in (await base.lockPostgres(driver)));
+				const token = await base.verifyPostgres(driver, []);
+				requireFact(!("reason" in token));
+				requireFact(!(await catalog.lockPostgres(driver)));
+				const result = await catalog.verifyPostgres(driver, [
+					{ schema: "rolebook_membership", name: "rblm_deployment_anchor", oid: token.oid },
+				]);
+				requireFact(result.observed && result.firstNonLedgerState === null && !result.resourceRows);
+			} else {
+				const token = await base.verifySqlite(driver);
+				requireFact(!("reason" in token));
+				const result = await catalog.verifySqlite(driver, [
+					{ schema: "main", name: token.table, oid: null },
+				]);
+				requireFact(result.observed && result.firstNonLedgerState === null && !result.resourceRows);
+			}
+			const s = session(c, driver);
+			return withPinnedSearchPath(
+				s,
+				async () => {
+					const { q, rec } = s;
+					await anchor(s);
+					await deployment(s, "");
+					await profile(s);
+					requireFact(
+						!(
+							await q(
+								s.pg
+									? "SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname='rolebook_reconciliation'"
+									: "SELECT 1 FROM main.sqlite_schema WHERE lower(name) GLOB 'rblm_rec_*' LIMIT 1",
+								[],
+							)
+						).length,
+					);
+					for (const r of c.catalog.relations)
+						if (
+							r.role === "resource" ||
+							["authority_state", "retry_state", "history"].includes(r.content)
+						) {
+							requireFact(!(await q(`SELECT 1 FROM ${table(r)} LIMIT 1`, [])).length);
+						}
+					const bindings = s.textColumns(
+						["deployment_id", "tenant_id", "subject_id", "subject_type", "mode", "state"],
+						["tenure", "account"],
+						{ tenure: "membership_incarnation", account: "user_incarnation" },
+					);
+					const rows = await bindings.query(
+						`SELECT ${bindings.sql},CAST(generation AS text) AS g FROM ${c.ledger.bindings.sql} ORDER BY tenant_id,subject_id LIMIT 100001`,
+						[],
+					);
+					requireFact(rows.length <= 100000);
+					const initial = enrollmentWitness(c, rows).sha256;
+					requireFact(pinned.count === rows.length && pinned.sha256 === initial);
+					let size = 0;
+					const accounts = new Map<string, string | null>();
+					const tenants = new Set<string>();
+					const keys = new Set<string>();
+					for (const row of rows) {
+						const t = row.tenant_id as string,
+							id = row.subject_id as string;
+						const live = await evidence(s, t, id);
+						requireFact(
+							row.deployment_id === c.deploymentId &&
+								row.subject_type === "user" &&
+								row.mode === c.source.mode &&
+								row.state === "active" &&
+								row.g === "1" &&
+								live &&
+								live.m === row.tenure &&
+								live.u === row.account &&
+								(!accounts.has(id) || accounts.get(id) === live.u),
+						);
+						size +=
+							Buffer.byteLength(t) +
+							Buffer.byteLength(id) +
+							Buffer.byteLength(live.m ?? "") +
+							Buffer.byteLength(live.u ?? "");
+						requireFact(size <= 64 * 1024 * 1024);
+						accounts.set(id, live.u);
+						tenants.add(t);
+						keys.add(JSON.stringify([t, id]));
+					}
+					const { user, membership: m } = c.source.relations;
+					const source = s.textColumns(m ? ["t", "id"] : ["id"], [], {
+						...(m ? { t: `CAST(${quote(m.tenant)} AS text)` } : {}),
+						id: `CAST(${quote(m ? m.subject : user.id)} AS text)`,
+					});
+					const sourceRows = await source.query(
+						`SELECT ${source.sql} FROM ${m ? m.table : user.table} LIMIT 100001`,
+						[],
+					);
+					requireFact(sourceRows.length <= 100000);
+					for (const row of sourceRows) {
+						const t = c.source.pinnedTenantId ?? row.t;
+						opaque(t);
+						opaque(row.id);
+						if (!keys.has(JSON.stringify([t, row.id])))
+							requireFact(!(await evidence(s, t, row.id)));
+					}
+					if (c.source.pinnedTenantId) tenants.add(c.source.pinnedTenantId);
+					for (const sql of layout(s)) await q(sql, []);
+					for (const t of [...tenants].sort(bytes))
+						one(await q(`INSERT INTO ${rec.tenant_counter} VALUES (?,0) RETURNING 1`, [t]));
+					for (const id of [...accounts.keys()].sort(bytes)) {
+						const u = accounts.get(id);
+						one(
+							await q(
+								`INSERT INTO ${rec.account_head} VALUES (?,NULLIF(?,''),NULL,'active',0) RETURNING 1`,
+								[id, u ?? ""],
+							),
+						);
+						if (u)
+							one(
+								await q(`INSERT INTO ${rec.account_claim} VALUES (?,?,?,'initial') RETURNING 1`, [
+									id,
+									digest("account-claim", [u]),
+									u,
+								]),
+							);
+					}
+					for (const row of rows) {
+						const key = [row.tenant_id as string, row.subject_id as string];
+						one(
+							await q(
+								`INSERT INTO ${rec.history} VALUES (?,?,1,'admit',NULLIF(?,''),NULLIF(?,''),'initial',?,'offline',1,${s.now}) RETURNING 1`,
+								[...key, String(row.tenure ?? ""), String(row.account ?? ""), initial],
+							),
+						);
+						if (row.tenure)
+							one(
+								await q(
+									`INSERT INTO ${rec.tenure_claim} VALUES (?,?,?,?,1,'initial') RETURNING 1`,
+									[...key, digest("tenure-claim", [String(row.tenure)]), String(row.tenure)],
+								),
+							);
+					}
+					const seal = Object.freeze({
+						epoch,
+						count: String(rows.length),
+						witness: initial,
+						layout: await physical(s, true),
+					});
+					one(
+						await q(
+							`INSERT INTO ${rec.arming} VALUES (1,1,?,?,CAST(? AS bigint),?,?) RETURNING singleton`,
+							[c.deploymentId, epoch, seal.count, initial, seal.layout],
+						),
+					);
+					await verifyDeployment(s, seal, true);
+					const expected = {
+						arming: 1,
+						tenant_counter: tenants.size,
+						account_head: accounts.size,
+						history: rows.length,
+						tenure_claim: m ? rows.length : 0,
+						account_claim: c.source.configuration.user.incarnation ? accounts.size : 0,
+						job: 0,
+						action: 0,
+						invitation: 0,
+					};
+					for (const [role, count] of Object.entries(expected)) {
+						const stored = one(
+							await q(
+								`SELECT CAST(${s.pg ? "pg_catalog.count" : "count"}(*) AS text) AS n FROM ${rec[role as keyof typeof rec]}`,
+								[],
+							),
+						);
+						requireFact(stored.n === String(count));
+					}
+					return seal;
+				},
+				true,
+			);
+		},
+	});
+}

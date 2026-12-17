@@ -108,6 +108,14 @@ export type LedgerMigrationMode = "validate" | "apply";
 
 /** The captured plan for one configuration. Neither method opens or ends a transaction. */
 export interface LedgerMigrationPlan {
+	/** Offline composition only. Caller already owns the advisory locks and restricted path. */
+	readonly compose: {
+		readonly advisoryKeys: readonly string[];
+		inspectPostgres(
+			query: LedgerMigrationQuery,
+			phase: "inventory" | "fenced",
+		): Promise<LedgerMigrationValidation>;
+	};
 	readonly dialect: Dialect;
 	/** The fresh DDL, in dependency order: deployment, its singleton index, families, bindings. */
 	readonly statements: readonly string[];
@@ -894,6 +902,14 @@ async function migratePostgres(
 	await query(PG_SETTINGS, [`${plan.lockTimeoutMs}ms`]);
 	for (const key of plan.advisoryKeys)
 		await query("SELECT pg_catalog.pg_advisory_xact_lock($1::pg_catalog.int8) AS rb_locked", [key]);
+	return inspectLayout(query, plan, mode);
+}
+
+async function inspectLayout(
+	query: LedgerMigrationQuery,
+	plan: CapturedMigration,
+	mode: LedgerMigrationMode | "inventory" | "fenced",
+): Promise<LedgerMigrationValidation | LedgerMigrationResult> {
 	const headers = await query(PG_HEADER, [plan.schema as string]);
 	const header = headers.length === 1 ? (headers[0] as Row) : undefined;
 	if (header === undefined) throw new ConsistencyUnavailableError("dependency_unavailable");
@@ -906,7 +922,7 @@ async function migratePostgres(
 	const schemaOid = header.schema;
 	if (schemaOid === null) {
 		const missing = incompatible("schema_missing");
-		if (mode === "validate") return missing;
+		if (mode !== "apply") return missing;
 		throw new MembershipLedgerMigrationError(missing);
 	}
 	if (typeof schemaOid !== "string")
@@ -935,6 +951,8 @@ async function migratePostgres(
 
 	const inventory = await pgTake(query, plan, schemaOid);
 	const early = classify(inventory);
+	if (mode === "inventory") return early ?? MIGRATED;
+	if (mode === "fenced") return early ?? check(inventory);
 	if (early !== undefined)
 		return conclude(mode, early, async () => {
 			for (const statement of plan.statements) await query(statement, []);
@@ -1186,6 +1204,11 @@ export function planLedgerMigration(options: unknown): LedgerMigrationPlan {
 	const plan = captureMigration(options);
 	return Object.freeze({
 		dialect: plan.dialect,
+		compose: Object.freeze({
+			advisoryKeys: plan.advisoryKeys,
+			inspectPostgres: (query: LedgerMigrationQuery, phase: "inventory" | "fenced") =>
+				inspectLayout(query, plan, phase) as Promise<LedgerMigrationValidation>,
+		}),
 		statements: plan.statements,
 		postgres: (query: LedgerMigrationQuery, mode: LedgerMigrationMode) =>
 			migratePostgres(query, plan, mode),
