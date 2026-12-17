@@ -6,7 +6,10 @@ import {
 	scopeKey,
 	useSharingContext,
 } from "@rolebook/react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { ScopeState } from "../client/controller.js";
+import { useRolebookScope } from "./provider.js";
+import { ViewClosedError } from "./scoped-sharing.js";
 
 export interface UseCanOptions {
 	/** How long an answer is shown before it is read again. Default 30 000 ms. */
@@ -28,6 +31,7 @@ interface Answer {
 	readonly code?: string;
 }
 
+const useIsomorphicLayoutEffect = typeof document === "undefined" ? useEffect : useLayoutEffect;
 const DEFAULT_FRESH_FOR_MS = 30_000;
 
 /**
@@ -36,6 +40,10 @@ const DEFAULT_FRESH_FOR_MS = 30_000;
  * (actor, organization, policy, application context), the resource and the action: an answer read
  * under any other identity is discarded, and every re-read starts from `no_hint`. It is never
  * optimistic.
+ *
+ * A read the view refused because its scope was being verified (a freshness re-read, a
+ * `reload()` or a resource change during `verifying`) is read again automatically once the
+ * provider shows a ready scope again; a real failure (`NETWORK`, `INTERNAL`, ...) is not retried.
  */
 export function useCan(
 	resource: SharingResource,
@@ -52,9 +60,28 @@ export function useCan(
 	const key = `${resourceKey}\u0000${action}`;
 	const [answer, setAnswer] = useState<Answer>({ key, hint: "no_hint", status: "loading" });
 	const generation = useRef(0);
+	// The identity this hook currently shows, as last committed. A `reload` retained from an
+	// earlier render belongs to its own key: once the hook moved on, calling it reads nothing and
+	// replaces nothing. Written in the commit phase only, so a render React discards (a suspended
+	// transition) never moves it.
+	const activeKey = useRef(key);
+	useIsomorphicLayoutEffect(() => {
+		activeKey.current = key;
+	}, [key]);
+	// The provider's scope state, and the state a read refused by a closed (verifying) view started
+	// under: such a read is repeated once another, ready state is shown.
+	const scopeState = useRolebookScope();
+	const shownScope = useRef<ScopeState>(scopeState);
+	useIsomorphicLayoutEffect(() => {
+		shownScope.current = scopeState;
+	}, [scopeState]);
+	const interrupted = useRef<ScopeState | undefined>(undefined);
 
 	const read = useCallback(() => {
+		if (activeKey.current !== key) return;
 		const mine = ++generation.current;
+		const startedUnder = shownScope.current;
+		interrupted.current = undefined;
 		setAnswer({ key, hint: "no_hint", status: "loading" });
 		let pending: ReturnType<typeof client.permissions>;
 		try {
@@ -71,6 +98,7 @@ export function useCan(
 			},
 			(error: unknown) => {
 				if (generation.current !== mine) return;
+				if (error instanceof ViewClosedError) interrupted.current = startedUnder;
 				setAnswer({ key, hint: "no_hint", status: "unavailable", code: errorCode(error) });
 			},
 		);
@@ -88,6 +116,15 @@ export function useCan(
 			unsubscribe();
 		};
 	}, [read, access, resourceKey]);
+
+	// Verification settled back to a ready scope this view still serves: read what it refused.
+	useEffect(() => {
+		const refusedUnder = interrupted.current;
+		if (refusedUnder === undefined || scopeState.status !== "ready" || scopeState === refusedUnder)
+			return;
+		interrupted.current = undefined;
+		read();
+	}, [scopeState, answer, read]);
 
 	useEffect(() => {
 		if (answer.key !== key || answer.status !== "ready") return;

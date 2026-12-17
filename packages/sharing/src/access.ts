@@ -29,6 +29,11 @@ import {
 } from "./hierarchy-runtime.js";
 import { projectInheritedResource } from "./hierarchy-snapshot.js";
 import { HierarchyUnavailableError } from "./hierarchy-structure.js";
+import {
+	boundInvocationActive,
+	MembershipBridgeError,
+	refuseBoundRoute,
+} from "./membership-bridge.js";
 import { captureRef, dedupeRefs, sameRef } from "./refs.js";
 import type { SharingDiagnosticsSink } from "./sharing-diagnostics.js";
 import type {
@@ -351,6 +356,8 @@ export async function enterDecisionRead(
 		...(members === "all" ? { members } : {}),
 	});
 	if (entered.kind === "inherited") {
+		// A membership-bound invocation never takes the inherited identity route.
+		refuseBoundRoute("inherited");
 		const state = entered.state;
 		if (!state || !matchesResource(context, resource, state)) return undefined;
 		// Served inherited: the ONLY principal is the local one the read attached at its read point.
@@ -382,6 +389,15 @@ export async function enterDecisionRead(
 	return { principal, state };
 }
 
+/** A bound flat profile refuses graph snapshots before any listing or point decision. */
+export function assertFlatBoundSnapshot(state: SharingAccessSnapshot): void {
+	if (
+		boundInvocationActive() &&
+		(graphSnapshotDecision(state) !== undefined || isUnqualifiedGraphSnapshot(state))
+	)
+		throw new MembershipBridgeError("UNSUPPORTED_ROUTE", "groupGraph");
+}
+
 /**
  * Apply this snapshot's graph decision to `principal`. A snapshot from a `groupGraph` adapter
  * that did not qualify an actor (for example, a forwarding wrapper that dropped Sharing's `"all"`
@@ -391,6 +407,7 @@ export function qualifySnapshotPrincipal(
 	principal: TenantPrincipal,
 	state: SharingAccessSnapshot,
 ): TenantPrincipal {
+	assertFlatBoundSnapshot(state);
 	const decision = graphSnapshotDecision(state);
 	if (!decision) {
 		if (isUnqualifiedGraphSnapshot(state)) throw new HierarchyUnavailableError("lineage_invalid");

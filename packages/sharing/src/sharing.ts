@@ -1,10 +1,28 @@
+import { types } from "node:util";
 import type { RolebookPolicy } from "@rolebook/core";
 import { createAuthorizer } from "@rolebook/core";
-import { authorize, principalFor, type SharingAccess } from "./access.js";
-import { auditHistory } from "./audit.js";
+import {
+	actionPermission,
+	authorize,
+	resourceConfiguration,
+	principalFor,
+	type SharingAccess,
+} from "./access.js";
+import { auditHistory, prepareAuditHistory } from "./audit.js";
 import { preflightCapabilities, type SharingCoreCapability } from "./capabilities.js";
-import { previewCommand, type SharingCommandPreviewResult } from "./command-preview.js";
-import { malformedContext, ownDataRecord, parseRecipientSubject } from "./commands.js";
+import {
+	capturePreviewCommand,
+	previewCapturedCommand,
+	previewCommand,
+	type SharingCommandPreviewResult,
+} from "./command-preview.js";
+import {
+	type CapturedSharingCommand,
+	captureSharingCommand,
+	malformedContext,
+	ownDataRecord,
+	parseRecipientSubject,
+} from "./commands.js";
 import type { ConsistentPage } from "./consistent-page-types.js";
 import { captureKeySelection } from "./consistent-page.js";
 import { type CursorSealers, createCursorSealers } from "./cursors.js";
@@ -12,10 +30,14 @@ import { defineSharing } from "./define.js";
 import { describeAccess } from "./describe.js";
 import {
 	execute,
+	executeCaptured,
 	jitteredMutationBackoffMs,
+	lookupCaptured,
 	lookupExecution,
+	lookupRefused,
 	type MutationExecution,
 	timerWait,
+	validateMutationCommand,
 } from "./execution.js";
 import { inheritedInvitationOptIn } from "./governance-invitations.js";
 import {
@@ -25,19 +47,37 @@ import {
 	type GovernedSharing,
 } from "./governance.js";
 import { claimDefinitionStorage } from "./hierarchy-runtime.js";
+import { captureInspectionInput } from "./inspection-capture.js";
 import type {
 	InspectionAuditSink,
 	InspectionLimiter,
 	InspectionResult,
 } from "./inspection-types.js";
 import { captureInspectionOptions, explainInspection, type InspectionState } from "./inspection.js";
-import { listAccess, listAccessEvidence, listAccessible, withAuthorizedKeys } from "./listing.js";
+import {
+	listAccess,
+	listAccessEvidence,
+	listAccessible,
+	listAccessScope,
+	listingAction,
+	prepareListAccess,
+	prepareListAccessible,
+	withAuthorizedKeys,
+} from "./listing.js";
+import {
+	assertBoundHooks,
+	validBoundSharingRevision,
+	isBoundAccess,
+	MembershipBridgeError,
+	runBound,
+	runOutsideBound,
+} from "./membership-bridge.js";
 import {
 	type MutationTransactionHooks,
 	mutationTransactionAdapter,
 	registerMutationTransactionPort,
 } from "./mutation-transaction.js";
-import { createMutationPreparation } from "./mutations.js";
+import { boundCommandPlan, createMutationPreparation, invalidMutation } from "./mutations.js";
 import { permissions } from "./permissions.js";
 import {
 	createSharingDiagnosticsRecorder,
@@ -49,6 +89,7 @@ import {
 } from "./sharing-diagnostics.js";
 import {
 	listSubjectAccess,
+	prepareSubjectAccess,
 	type SubjectAccessPage,
 	type SubjectAccessQuery,
 } from "./subject-access.js";
@@ -231,6 +272,31 @@ export function snapshotDefinitionInput(input: unknown): {
 		resources[type] = Object.freeze(copy);
 	}
 	return Object.freeze({ policy, resources: Object.freeze(resources) });
+}
+
+/** Inspect only data descriptors. Even a nested proxy must never reach command capture. */
+function captureBoundCommand(
+	value: unknown,
+	preview = false,
+): ReturnType<typeof captureSharingCommand> {
+	const pending = new Set([value]);
+	for (const item of pending) {
+		if (types.isProxy(item) || typeof item === "function")
+			return invalidMutation("NOT_FOUND_OR_DENIED");
+		if (item === null || typeof item !== "object") continue;
+		for (const key of Reflect.ownKeys(item)) {
+			const field = Object.getOwnPropertyDescriptor(item, key);
+			if (!field || !("value" in field)) return invalidMutation("NOT_FOUND_OR_DENIED");
+			if (
+				item === value &&
+				key === "expectedSharingRevision" &&
+				!validBoundSharingRevision(field.value)
+			)
+				return invalidMutation("NOT_FOUND_OR_DENIED");
+			pending.add(field.value);
+		}
+	}
+	return preview ? capturePreviewCommand(value) : captureSharingCommand(value);
 }
 
 /** Validate and capture `CreateSharingOptions` the way `createSharing` always has. */
@@ -430,21 +496,24 @@ export function tenantSharingFrom<TResources extends SharingResourceConfiguratio
 	source: TenantOperations,
 	diagnostics?: SharingDiagnosticsRecorder,
 	governance?: GovernedSharing,
+	boundFacade = false,
 ): TenantSharing<TResources> {
 	// The one public boundary of both constructors: each call is observed exactly once, after any
 	// versioned conversion, and without a recorder the operations are exactly the originals.
 	const operations = diagnostics ? observedOperations(source, diagnostics) : source;
+	// Include policy-store reads and diagnostic callbacks in the organization scope.
+	const invoke = <T>(call: () => T) => (boundFacade ? call() : runOutsideBound(call));
+	const { lookupExecution } = operations;
+	const { previewCommand, listSubjectAccess } = source;
 	const tenant: TenantSharing<TResources> = {
-		authorize: (input) => operations.authorize(input),
+		authorize: (input) => invoke(() => operations.authorize(input)),
 		execute: (command) =>
-			operations.execute(command as SharingCommand<SharingResourceConfigurations>),
+			invoke(() => operations.execute(command as SharingCommand<SharingResourceConfigurations>)),
 		conditionalExecution: true,
-		...(operations.lookupExecution
+		...(lookupExecution
 			? {
 					lookupExecution: (command: SharingCommand<TResources>) =>
-						(operations.lookupExecution as NonNullable<TenantOperations["lookupExecution"]>)(
-							command as SharingCommand<SharingResourceConfigurations>,
-						),
+						invoke(() => lookupExecution(command as SharingCommand<SharingResourceConfigurations>)),
 				}
 			: {}),
 		listAccessible: <TType extends ResourceType<TResources>>(input: {
@@ -452,38 +521,39 @@ export function tenantSharingFrom<TResources extends SharingResourceConfiguratio
 			readonly action: ActionFor<TResources, TType>;
 			readonly limit: number;
 			readonly cursor?: string;
-		}) => operations.listAccessible(input) as Promise<AccessiblePage<TType>>,
+		}) => invoke(() => operations.listAccessible(input)) as Promise<AccessiblePage<TType>>,
 		listAccess: <TType extends ResourceType<TResources>>(input: {
 			readonly type: TType;
 			readonly limit: number;
 			readonly cursor?: string;
-		}) => operations.listAccess(input) as Promise<AccessPage<ActionFor<TResources, TType>, TType>>,
+		}) =>
+			invoke(() => operations.listAccess(input)) as Promise<
+				AccessPage<ActionFor<TResources, TType>, TType>
+			>,
 		describeAccess: <TType extends ResourceType<TResources>>(input: {
 			readonly resource: ResourceKey<TType>;
 		}) =>
-			operations.describeAccess(input) as Promise<
+			invoke(() => operations.describeAccess(input)) as Promise<
 				AccessDescriptionResult<RoleFor<TResources, TType>, TType>
 			>,
 		permissions: <TType extends ResourceType<TResources>>(input: {
 			readonly resource: ResourceKey<TType>;
 		}) =>
-			operations.permissions(input) as Promise<
+			invoke(() => operations.permissions(input)) as Promise<
 				ResourcePermissionsResult<ActionFor<TResources, TType>, TType>
 			>,
 		auditHistory: <TType extends ResourceType<TResources>>(input: {
 			readonly resource: ResourceKey<TType>;
 			readonly limit: number;
 			readonly cursor?: string;
-		}) => operations.auditHistory(input) as Promise<AuditHistoryResult<TType>>,
-		explain: (input) => operations.explain(input),
-		...(source.previewCommand
-			? {
-					previewCommand: source.previewCommand as NonNullable<
-						TenantSharing<TResources>["previewCommand"]
-					>,
-				}
+		}) => invoke(() => operations.auditHistory(input)) as Promise<AuditHistoryResult<TType>>,
+		explain: (input) => invoke(() => operations.explain(input)),
+		...(previewCommand
+			? { previewCommand: (command: unknown) => invoke(() => previewCommand(command)) }
 			: {}),
-		...(source.listSubjectAccess ? { listSubjectAccess: source.listSubjectAccess } : {}),
+		...(listSubjectAccess
+			? { listSubjectAccess: (input: SubjectAccessQuery) => invoke(() => listSubjectAccess(input)) }
+			: {}),
 		...(governance ? { governance } : {}),
 	};
 	const frozen = Object.freeze(tenant);
@@ -497,7 +567,7 @@ export function tenantSharingFrom<TResources extends SharingResourceConfiguratio
 					? mutationTransactionAdapter(catalog[resourceType]?.adapter)
 					: undefined;
 			},
-			execute: (command, hooks) => executeWithHooks(command, hooks),
+			execute: (command, hooks) => invoke(() => executeWithHooks(command, hooks)),
 		});
 	return frozen;
 }
@@ -552,67 +622,262 @@ export function tenantFacade<TResources extends SharingResourceConfigurations>(
 ): TenantSharing<TResources> {
 	const captured = captureTenantContext(context);
 	const runtime = () => resolve(captured.tenantId);
+	// One invocation per direct operation of a membership-bound runtime (the private bridge); an
+	// organization runtime calls the operation exactly as before.
+	const scoped = <T>(operation: string, call: () => Promise<T>): Promise<T> =>
+		runBound(runtime().access, operation, captured, call);
+	/**
+	 * A membership-bound entry: `prepare` captures immutable copies of the input and runs every
+	 * structural precheck synchronously, before the kit's dispatch sees the invocation. A refusal
+	 * there rejects without opening one.
+	 */
+	const bound = <T>(
+		operation: string,
+		prepare: () =>
+			| { readonly run: () => Promise<T>; readonly metadata?: Parameters<typeof runBound>[4] }
+			| { readonly result: T },
+	): Promise<T> => {
+		let prepared: ReturnType<typeof prepare>;
+		try {
+			prepared = prepare();
+		} catch (error) {
+			return Promise.reject(error);
+		}
+		if ("result" in prepared) return Promise.resolve(prepared.result);
+		if (malformedContext(captured))
+			return Promise.reject(new MembershipBridgeError("EVIDENCE_MISSING", "tenant context"));
+		return runBound(runtime().access, operation, captured, prepared.run, prepared.metadata);
+	};
+	const boundAccess = () => isBoundAccess(runtime().access);
+	/** A command captured once, email invitations refused, before the invocation starts. */
+	const boundCommand = (command: CapturedSharingCommand) => {
+		if (command.kind === "issueInvitation" && command.recipient.type === "email")
+			throw new MembershipBridgeError("UNSUPPORTED_ROUTE", "emailInvitation");
+		return {
+			resource: command.resource,
+			commandKind: command.kind,
+			idempotencyKey: command.idempotencyKey,
+			...(command.expectedSharingRevision === undefined
+				? {}
+				: { expectedSharingRevision: command.expectedSharingRevision }),
+			participants: boundCommandPlan(command, captured.actor).participants,
+		};
+	};
+	const commandCheck = (command: CapturedSharingCommand) => {
+		const configuration = resourceConfiguration(runtime().access.resources, command.resource.type);
+		if (!configuration) return invalidMutation("NOT_FOUND_OR_DENIED");
+		if (malformedContext(captured)) return invalidMutation("NOT_TENANT_MEMBER");
+		return validateMutationCommand(command, configuration, captured.actor);
+	};
+	const pointResource = (value: unknown) => {
+		const resource = parseRecipientSubject(ownDataRecord(value)?.resource);
+		return resource && resourceConfiguration(runtime().access.resources, resource.type)
+			? resource
+			: undefined;
+	};
+	const executeBound = (
+		command: unknown,
+		hooked: boolean,
+		hooks: MutationTransactionHooks | undefined,
+	) =>
+		bound<SharingMutationResult>("execute", () => {
+			const capturedCommand = captureBoundCommand(command);
+			if (!capturedCommand.ok) return { result: capturedCommand };
+			const metadata = boundCommand(capturedCommand.command);
+			// A bound runtime admits only hooks its own kit approved.
+			const approved = hooked ? assertBoundHooks(runtime().access, hooks) : hooks;
+			const invalid = commandCheck(capturedCommand.command);
+			if (invalid) return { result: invalid };
+			return {
+				run: () =>
+					executeCaptured(runtime().execution, captured, capturedCommand.command, approved),
+				metadata,
+			};
+		});
 	return tenantSharingFrom<TResources>(
 		{
-			authorize: (input) => {
-				const access = runtime().access;
-				if (!access.decisionAudit || malformedContext(captured))
-					return authorize(access, captured, input);
-				const source = ownDataRecord(input);
-				const resource = parseRecipientSubject(source?.resource);
-				const action = source?.action;
-				return auditedAuthorization(
-					access.decisionAudit,
-					access.clock,
-					captured,
-					resource,
-					action,
-					(evidence) => authorize(access, captured, { resource, action } as typeof input, evidence),
-					() => access,
-				);
-			},
-			execute: (command) => execute(runtime().execution, captured, command),
-			executeWithHooks: (command, hooks) => execute(runtime().execution, captured, command, hooks),
+			authorize: (input) =>
+				boundAccess()
+					? bound<SharingDecision>("authorize", () => {
+							const source = ownDataRecord(input);
+							const resource = parseRecipientSubject(source?.resource);
+							const action = source?.action;
+							if (
+								!resource ||
+								typeof action !== "string" ||
+								!actionPermission(
+									resourceConfiguration(runtime().access.resources, resource.type),
+									action,
+								)
+							)
+								return { result: Object.freeze({ allowed: false, code: "NOT_FOUND_OR_DENIED" }) };
+							const snapshot = Object.freeze({ resource, action });
+							return { run: () => authorizeOnce(snapshot), metadata: { resource } };
+						})
+					: scoped("authorize", () => authorizeOnce(input)),
+			execute: (command) =>
+				boundAccess()
+					? executeBound(command, false, undefined)
+					: scoped("execute", () => execute(runtime().execution, captured, command)),
+			executeWithHooks: (command, hooks) =>
+				boundAccess()
+					? executeBound(command, true, hooks)
+					: scoped("execute", () => execute(runtime().execution, captured, command, hooks)),
 			resources: () => runtime().access.resources,
 			...(executionLookupSupported(runtime().access.resources)
 				? {
 						lookupExecution: (command: SharingCommand<SharingResourceConfigurations>) =>
-							lookupExecution(runtime().execution, captured, command, async (resource) => {
-								const visible = await permissions(runtime().access, captured, { resource });
-								return visible.ok;
-							}),
+							boundAccess()
+								? bound("lookupExecution", () => {
+										const capturedCommand = captureBoundCommand(command);
+										if (!capturedCommand.ok) return { result: lookupRefused(capturedCommand.code) };
+										const resolved = capturedCommand.command;
+										if (!resourceConfiguration(runtime().access.resources, resolved.resource.type))
+											return { result: lookupRefused("NOT_FOUND_OR_DENIED") };
+										if (malformedContext(captured))
+											return { result: lookupRefused("NOT_TENANT_MEMBER") };
+										return {
+											run: () =>
+												lookupCaptured(runtime().execution, captured, resolved, async () => {
+													const visible = await permissions(runtime().access, captured, {
+														resource: resolved.resource,
+													});
+													return visible.ok;
+												}),
+											metadata: boundCommand(resolved),
+										};
+									})
+								: scoped("lookupExecution", () =>
+										lookupExecution(runtime().execution, captured, command, async (resource) => {
+											const visible = await permissions(runtime().access, captured, { resource });
+											return visible.ok;
+										}),
+									),
 					}
 				: {}),
-			listAccessible: (input) => listAccessible(runtime().access, captured, input),
-			listAccess: (input) => listAccess(runtime().access, captured, input),
-			describeAccess: (input) => describeAccess(runtime().access, captured, input),
-			previewCommand: (command) => previewCommand(runtime(), captured, command),
+			listAccessible: (input) =>
+				boundAccess()
+					? bound("listAccessible", () => ({
+							run: prepareListAccessible(runtime().access, captured, input),
+						}))
+					: scoped("listAccessible", () => listAccessible(runtime().access, captured, input)),
+			listAccess: (input) =>
+				boundAccess()
+					? bound("listAccess", () => ({
+							run: prepareListAccess(runtime().access, captured, input),
+						}))
+					: scoped("listAccess", () => listAccess(runtime().access, captured, input)),
+			describeAccess: (input) =>
+				boundAccess()
+					? bound<AccessDescriptionResult>("describeAccess", () => {
+							const resource = pointResource(input);
+							if (!resource)
+								return { result: Object.freeze({ ok: false, code: "NOT_FOUND_OR_DENIED" }) };
+							const snapshot = Object.freeze({ resource });
+							return {
+								run: () => describeAccess(runtime().access, captured, snapshot),
+								metadata: { resource },
+							};
+						})
+					: scoped("describeAccess", () => describeAccess(runtime().access, captured, input)),
+			previewCommand: (command) =>
+				boundAccess()
+					? bound<SharingCommandPreviewResult>("previewCommand", () => {
+							const capturedCommand = captureBoundCommand(command, true);
+							if (!capturedCommand.ok) return { result: capturedCommand };
+							const resolved = capturedCommand.command;
+							const metadata = boundCommand(resolved);
+							if (resolved.kind === "acceptInvitation")
+								return { result: Object.freeze({ ok: false, code: "INVALID_COMMAND" }) };
+							const invalid = commandCheck(resolved);
+							if (invalid && !invalid.ok) return { result: invalid };
+							return {
+								run: () => previewCapturedCommand(runtime(), captured, resolved),
+								metadata,
+							};
+						})
+					: scoped("previewCommand", () => previewCommand(runtime(), captured, command)),
 			...(cursors
 				? {
 						listSubjectAccess: (input: SubjectAccessQuery) =>
-							listSubjectAccess(
-								{
-									list: (context, query) => listAccessEvidence(runtime().access, context, query),
-									describe: (context, query) => describeAccess(runtime().access, context, query),
-								},
-								cursors,
-								captured,
-								input,
-							),
+							boundAccess()
+								? bound("listSubjectAccess", () => ({
+										run: prepareSubjectAccess(
+											{
+												list: (context, query) =>
+													listAccessEvidence(runtime().access, context, query),
+												describe: (context, query) =>
+													describeAccess(runtime().access, context, query),
+												preflight: (context: TenantContext, type: string) =>
+													listAccessScope(runtime().access, context, type),
+											},
+											cursors,
+											captured,
+											input,
+											runtime().access.resources,
+										),
+									}))
+								: scoped("listSubjectAccess", () =>
+										listSubjectAccess(
+											{
+												list: (context, query) =>
+													listAccessEvidence(runtime().access, context, query),
+												describe: (context, query) =>
+													describeAccess(runtime().access, context, query),
+											},
+											cursors,
+											captured,
+											input,
+										),
+									),
 					}
 				: {}),
-			permissions: (input) => permissions(runtime().access, captured, input),
-			auditHistory: (input) => auditHistory(runtime().access, captured, input),
-			explain: (input) =>
-				explainInspection(
-					{
-						inspection,
-						catalog: runtime().access.resources,
-						pin: () => runtime().access,
-					},
-					captured,
-					input,
-				),
+			permissions: (input) =>
+				boundAccess()
+					? bound<ResourcePermissionsResult>("permissions", () => {
+							const resource = pointResource(input);
+							if (!resource)
+								return { result: Object.freeze({ ok: false, code: "NOT_FOUND_OR_DENIED" }) };
+							const snapshot = Object.freeze({ resource });
+							return {
+								run: () => permissions(runtime().access, captured, snapshot),
+								metadata: { resource },
+							};
+						})
+					: scoped("permissions", () => permissions(runtime().access, captured, input)),
+			auditHistory: (input) =>
+				boundAccess()
+					? bound<AuditHistoryResult>("auditHistory", () =>
+							prepareAuditHistory(runtime().access, captured, input),
+						)
+					: scoped("auditHistory", () => auditHistory(runtime().access, captured, input)),
+			explain: (input) => {
+				const inspect = (value: typeof input) =>
+					explainInspection(
+						{
+							inspection,
+							catalog: runtime().access.resources,
+							pin: () => runtime().access,
+						},
+						captured,
+						value,
+					);
+				if (!boundAccess()) return scoped("explain", () => inspect(input));
+				return bound<InspectionResult>("explain", () => {
+					if (!inspection)
+						return { result: Object.freeze({ ok: false, code: "INSPECTION_DISABLED" }) };
+					const request = captureInspectionInput(input, runtime().access.resources, captured.actor);
+					if (!request) return { result: Object.freeze({ ok: false, code: "INVALID_REQUEST" }) };
+					const { resource, action, target, field } = request;
+					const snapshot = Object.freeze({
+						resource,
+						action,
+						...(target === captured.actor ? {} : { subject: target }),
+						...(field === undefined ? {} : { field }),
+					});
+					return { run: () => inspect(snapshot), metadata: { resource } };
+				});
+			},
 		},
 		diagnostics,
 		governance && cursors
@@ -622,7 +887,26 @@ export function tenantFacade<TResources extends SharingResourceConfigurations>(
 						governanceInspectPermission(runtime().access.resources, type),
 				})
 			: undefined,
+		boundAccess(),
 	);
+
+	function authorizeOnce(input: Parameters<TenantOperations["authorize"]>[0]) {
+		const access = runtime().access;
+		if (!access.decisionAudit || malformedContext(captured))
+			return authorize(access, captured, input);
+		const source = ownDataRecord(input);
+		const resource = parseRecipientSubject(source?.resource);
+		const action = source?.action;
+		return auditedAuthorization(
+			access.decisionAudit,
+			access.clock,
+			captured,
+			resource,
+			action,
+			(evidence) => authorize(access, captured, { resource, action } as typeof input, evidence),
+			() => access,
+		);
+	}
 }
 
 /**
@@ -646,10 +930,16 @@ export function governanceInspectFor(
 }
 
 const staticRuntimes = new WeakMap<object, SharingRuntimeView>();
+const staticShared = new WeakMap<object, SharingShared>();
 
 /** Internal. Only a fixed-policy instance can supply its runtime without a policy-store read. */
 export function getStaticTransactionRuntime(instance: object): SharingRuntimeView | undefined {
 	return staticRuntimes.get(instance);
+}
+
+/** Internal (membership bridge): the options a fixed-policy instance captured, e.g. governance. */
+export function getStaticSharingShared(instance: object): SharingShared | undefined {
+	return staticShared.get(instance);
 }
 
 /** Driver entry. Only the original sharing instance supplies the catalog, identity and floors. */
@@ -680,15 +970,27 @@ export async function runAuthorizedKeyRead<T>(
 	const { access, versioned } = fixed
 		? { access: fixed.access, versioned: undefined }
 		: getVersionedTransactionRuntime(sharing).listingRuntime();
-	return withAuthorizedKeys(
-		access,
-		captured,
-		request.type as string,
-		request.action as string,
-		adapter,
-		versioned,
-		operation,
-		selection,
+	if (isBoundAccess(access)) {
+		let configured: ReturnType<typeof listingAction>;
+		try {
+			configured = listingAction(access, request.type as string, request.action as string);
+		} catch (cause) {
+			throw new TypeError("Invalid authorized key read type or action", { cause });
+		}
+		if (configured.configuration.adapter !== adapter)
+			throw new TypeError("Authorized key read requires the configured resource adapter");
+	}
+	return runBound(access, "authorizedKeyRead", captured, () =>
+		withAuthorizedKeys(
+			access,
+			captured,
+			request.type as string,
+			request.action as string,
+			adapter,
+			versioned,
+			operation,
+			selection,
+		),
 	);
 }
 
@@ -728,6 +1030,7 @@ export function createSharing<TResources extends SharingResourceConfigurations>(
 		diagnostics: () => shared.diagnostics?.snapshot() ?? disabledSharingDiagnostics(),
 	});
 	staticRuntimes.set(instance, runtime);
+	staticShared.set(instance, shared);
 	return instance;
 }
 

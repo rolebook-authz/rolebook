@@ -92,6 +92,7 @@ function source(dir: string) {
 function site(dir: string, ref: string) {
 	put(dir, ".rolebook/version.json", { ref });
 	const out = join(dir, ".vercel/output/static");
+	put(out, "index.html", "<html><body>Rolebook home</body></html>");
 	for (const [path, value] of Object.entries(siteText)) put(out, path, value);
 	return out;
 }
@@ -103,6 +104,7 @@ class Rehearsal {
 	home = mkdtempSync(join(tmpdir(), "rolebook-rehearsal-"));
 	state = join(this.home, ".local/state/rolebook-releases", sha);
 	calls: string[] = [];
+	scans: { mode: string; input: string }[] = [];
 	time = 0;
 	fault = "";
 	docs = false;
@@ -289,7 +291,13 @@ class Rehearsal {
 		if (path.endsWith("/pulls"))
 			return this.fault === "unreviewed"
 				? []
-				: [{ merged_at: "today", base: { ref: "main" }, merge_commit_sha: sha }];
+				: [
+						{
+							merged_at: "today",
+							base: { ref: "main" },
+							merge_commit_sha: path.split("/").at(-2) ?? sha,
+						},
+					];
 		if (path.includes("?branch=main"))
 			return { workflow_runs: [{ status: this.fault === "busy" ? "waiting" : "completed" }] };
 		if (path.endsWith("/environments/Release"))
@@ -325,7 +333,11 @@ class Rehearsal {
 			return { statuses: [{ context: "Vercel", state: this.deploys++ ? "success" : "pending" }] };
 		throw new Error(path);
 	}
-	execute = (tool: string, args: string[], options: { cwd?: string; env?: NodeJS.ProcessEnv }) => {
+	execute = (
+		tool: string,
+		args: string[],
+		options: { cwd?: string; env?: NodeJS.ProcessEnv; input?: string },
+	) => {
 		const dir = options.cwd ?? this.home;
 		const repo = `rolebook-authz/${basename(dir)}`;
 		const [verb = "", next = "", third = ""] = args;
@@ -344,6 +356,9 @@ class Rehearsal {
 				} else if (target.endsWith("website")) put(target, "rolebook-source.json", pin);
 				else mkdirSync(target);
 			}
+			if (verb === "checkout") this.heads.set(`commit:${repo}`, args.at(-1) ?? sha);
+			if (verb === "merge-base" && third === "f".repeat(40) && this.fault === "ancestor")
+				throw new Error("Not an ancestor");
 			if (verb === "remote") return this.fault === "remote" ? "unknown" : remote(repo);
 			if (verb === "rev-parse") {
 				if (next === "HEAD") return this.heads.get(`commit:${repo}`) ?? this.heads.get(repo) ?? sha;
@@ -366,9 +381,11 @@ class Rehearsal {
 				if (next === "--name-only")
 					return this.fault === "runtime"
 						? "src/index.ts"
-						: this.fault === "superseded"
-							? "rolebook-source.json"
-							: "skills/src/setup";
+						: this.fault === "changeset"
+							? ".changeset/pending.md"
+							: this.fault === "superseded"
+								? "rolebook-source.json"
+								: "skills/src/setup";
 			}
 			return "";
 		}
@@ -393,7 +410,10 @@ class Rehearsal {
 			this.release(dir);
 			return "";
 		}
-		if (["surface", "pr"].includes(verb)) return "";
+		if (["surface", "homepage", "pr"].includes(verb)) {
+			this.scans.push({ mode: verb, input: options.input ?? "" });
+			return "";
+		}
 		throw new Error(tool);
 	};
 }
@@ -457,6 +477,10 @@ test("record a Core version bump without refreshing decision evidence", () => {
 	source(dir);
 	host.release(dir);
 	applyRecord(dir, dir, "2026-01-10");
+	expect(host.calls.indexOf("git update-index --refresh")).toBeGreaterThanOrEqual(0);
+	expect(host.calls.indexOf("git update-index --refresh")).toBeLessThan(
+		host.calls.findIndex((c) => c.startsWith("git apply --index")),
+	);
 	expect(read(join(dir, contractManifest))).toEqual({
 		core: { package: pkg, version, sourceDigest: "unchanged" },
 	});
@@ -467,6 +491,56 @@ test("record a Core version bump without refreshing decision evidence", () => {
 	source(dir);
 	put(dir, contractManifest, { core: { package: pkg, version: "0.9.0" } });
 	expect(() => applyRecord(dir, dir, "2026-01-10")).toThrow(/Stale decision-contract/);
+});
+
+test("resume advances to a reviewed post-record main commit and rejects runtime or changeset drift", async () => {
+	const followup = "d".repeat(40);
+	put(host.state, "candidate.json", {
+		sha,
+		kind: "publish",
+		site: sha,
+		bundle: sha,
+		digest: digest(plan),
+		run: "10",
+	});
+	host.pulls.set(core, {
+		url: `https://github.com/${core}/pull/1`,
+		headRefOid: tip,
+		baseRefOid: sha,
+		headRefName: `release/npm-${sha}`,
+		baseRefName: "main",
+		headRepositoryOwner: { login: "rolebook-authz" },
+		state: "MERGED",
+		mergeCommit: { oid: merged },
+		isDraft: false,
+		mergeStateStatus: "CLEAN",
+		reviewDecision: "",
+		title: `Record npm release ${sha.slice(0, 12)}`,
+		body: `Record the [verified packages](https://github.com/${core}/actions/runs/10) and update the [installation table](docs/site/installation.mdx).`,
+	});
+	host.tags.set(`refs/tags/npm-2026-01-10-${sha.slice(0, 12)}`, sha);
+	host.heads.set(core, followup);
+	for (const fault of ["runtime", "changeset"] as const) {
+		host.fault = fault;
+		host.checks = 1;
+		await expect(main(["resume", sha])).rejects.toThrow(/Runtime, changesets or inventory/);
+		expect(host.pulls.has(skills)).toBe(false);
+	}
+	host.fault = "";
+	host.checks = 1;
+	host.calls.length = 0;
+	await main(["resume", sha]);
+	expect(
+		host.calls.indexOf("git restore --source=HEAD --staged --worktree -- ."),
+	).toBeGreaterThanOrEqual(0);
+	expect(host.calls.indexOf("git restore --source=HEAD --staged --worktree -- .")).toBeLessThan(
+		host.calls.indexOf(`git checkout --quiet --detach ${merged}`),
+	);
+	expect(host.calls).toContain(`gh api repos/${core}/commits/${followup}/pulls`);
+	expect(host.calls).toContain(`git checkout --quiet --detach ${followup}`);
+	expect(read<{ record: string }>(baseline()).record).toBe(followup);
+	expect(host.pulls.get(skills)?.body).toContain(`Source ${followup}.`);
+	expect(host.pulls.get(website)?.headRefName).toBe(`release/docs-${followup}`);
 });
 
 test("rehearse a full release from the protected workflow through the production audit", async () => {
@@ -635,4 +709,107 @@ test("reject a stale live site, bad guide or build from another commit", async (
 	await expect(audit(output)).rejects.toThrow(/content mismatch/);
 	put(dirname(baseline()), "verified.json", { fingerprint: "old" });
 	await expect(audit()).rejects.toThrow(/verified promotion/);
+});
+
+test("routes only the root homepage to homepage mode and keeps other content in surface mode", async () => {
+	host.published = true;
+	const dir = host.home;
+	const output = site(dir, sha);
+	put(output, "docs/index.html", "<html><body>Nested docs index</body></html>");
+	put(output, "how-it-works/index.html", "<html><body>How it works</body></html>");
+
+	checkOutput(dir, sha);
+	expect(host.scans.map((scanResult) => scanResult.mode)).toEqual(["homepage", "surface"]);
+	const [builtHome, builtSurface] = host.scans;
+	expect(builtHome?.input).toContain("index.html\n<html><body>Rolebook home</body></html>");
+	expect(builtHome?.input).not.toContain("Nested docs index");
+	expect(builtHome?.input).not.toContain("How it works");
+	expect(builtSurface?.input).not.toContain("Rolebook home");
+	expect(builtSurface?.input).toContain("Nested docs index");
+	expect(builtSurface?.input).toContain("How it works");
+	expect(builtSurface?.input).toContain("llms.txt");
+
+	host.scans = [];
+	await audit(output);
+	expect(host.scans.map((scanResult) => scanResult.mode)).toEqual(["homepage", "surface"]);
+	const [liveHome, liveSurface] = host.scans;
+	expect(liveHome?.input).toBe('<link href="https://rolebook.dev/"><h1>Guide</h1>');
+	expect(liveSurface?.input).toContain(
+		'<link href="https://rolebook.dev/how-it-works"><h1>Guide</h1>',
+	);
+	expect(liveSurface?.input).not.toContain('<link href="https://rolebook.dev/"><h1>Guide</h1>');
+});
+
+test("resume reuses a merged skills PR when main advances and rejects non-ancestor or tampered skill sources", async () => {
+	const followup = "d".repeat(40);
+	const mergedSkills = "e".repeat(40);
+	const branch = `release/v${version}`;
+	put(host.state, "candidate.json", {
+		sha,
+		kind: "publish",
+		site: sha,
+		bundle: sha,
+		digest: digest(plan),
+		run: "10",
+	});
+	host.pulls.set(core, {
+		url: `https://github.com/${core}/pull/1`,
+		headRefOid: tip,
+		baseRefOid: sha,
+		headRefName: `release/npm-${sha}`,
+		baseRefName: "main",
+		headRepositoryOwner: { login: "rolebook-authz" },
+		state: "MERGED",
+		mergeCommit: { oid: merged },
+		isDraft: false,
+		mergeStateStatus: "CLEAN",
+		reviewDecision: "",
+		title: `Record npm release ${sha.slice(0, 12)}`,
+		body: `Record the [verified packages](https://github.com/${core}/actions/runs/10) and update the [installation table](docs/site/installation.mdx).`,
+	});
+	const skillsPull = {
+		url: `https://github.com/${skills}/pull/4`,
+		headRefOid: tip,
+		baseRefOid: sha,
+		headRefName: branch,
+		baseRefName: "main",
+		headRepositoryOwner: { login: "rolebook-authz" },
+		state: "MERGED",
+		mergeCommit: { oid: mergedSkills },
+		isDraft: false,
+		mergeStateStatus: "CLEAN",
+		reviewDecision: "",
+		title: `Release Rolebook skills v${version}`,
+		body: `Verified the [agent skills](https://rolebook.dev/docs/agents/skills) against the published npm packages. Source ${merged}.`,
+	};
+	host.pulls.set(skills, { ...skillsPull });
+	host.tags.set(`refs/tags/npm-2026-01-10-${sha.slice(0, 12)}`, sha);
+	host.tags.set(`refs/tags/v${version}`, mergedSkills);
+	host.heads.set(core, followup);
+	host.heads.set(skills, mergedSkills);
+
+	host.pulls.set(skills, {
+		...skillsPull,
+		body: `Verified the [agent skills](https://rolebook.dev/docs/agents/skills) against the published npm packages. Source ${"f".repeat(40)}.`,
+	});
+	host.fault = "ancestor";
+	host.checks = 1;
+	await expect(main(["resume", sha])).rejects.toThrow(/Promotion PR changed/);
+
+	host.pulls.set(skills, { ...skillsPull, body: "Unexpected skills PR body" });
+	host.fault = "";
+	host.checks = 1;
+	await expect(main(["resume", sha])).rejects.toThrow(/Promotion PR changed/);
+
+	host.pulls.set(skills, { ...skillsPull });
+	host.checks = 1;
+	host.calls.length = 0;
+	await main(["resume", sha]);
+	expect(read<{ record: string; bundle: string }>(baseline())).toMatchObject({
+		record: followup,
+		bundle: mergedSkills,
+	});
+	expect(host.calls).not.toContain(
+		`gh pr create -R ${skills} --head ${branch} --base main --title Release Rolebook skills v${version} --body ${skillsPull.body}`,
+	);
 });

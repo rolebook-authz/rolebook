@@ -41,7 +41,11 @@ export function checkOutput(dir: string, record: string) {
 	const files = readdirSync(folder, { recursive: true, encoding: "utf8" }).filter((f) =>
 		/\.(html|md|txt)$/.test(f),
 	);
-	scan(dir, files.map((f) => `${f}\n${text(f)}`).join("\n"), "surface");
+	const isHomepage = (file: string) => file.replaceAll("\\", "/") === "index.html";
+	const homepage = files.filter(isHomepage);
+	const surface = files.filter((file) => !isHomepage(file));
+	if (homepage.length) scan(dir, homepage.map((f) => `${f}\n${text(f)}`).join("\n"), "homepage");
+	scan(dir, surface.map((f) => `${f}\n${text(f)}`).join("\n"), "surface");
 	return folder;
 }
 
@@ -100,7 +104,9 @@ export async function audit(folder?: string) {
 			}
 		}),
 	);
-	responses.push(await get(`${origin}/`), await get(`${origin}/how-it-works`));
+	const home = await get(`${origin}/`);
+	responses.push(await get(`${origin}/how-it-works`));
+	scan(process.cwd(), home, "homepage");
 	scan(process.cwd(), responses.join("\n"), "surface");
 	for (const { name, latestPublished } of packages) {
 		if (!latestPublished) continue;

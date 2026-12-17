@@ -88,3 +88,35 @@ WHERE ${organization} = ? AND ${user} = ?`;
 		return { eligible: true, expiryDependencies: [] };
 	};
 }
+
+/** The read verifier a bound page reads through (structural: no membership module loads here). */
+export interface BoundPageVerifier {
+	verify(input: {
+		readonly purpose: "read";
+		readonly executor: QueryExecutor;
+		readonly tenantId: string;
+		readonly subjects: readonly { readonly type: string; readonly id: string }[];
+	}): Promise<{ readonly verified: boolean }>;
+}
+
+/**
+ * A bound kit's strict-page eligibility: the binding read verifier, through the page's own
+ * executor only. No pool fallback, row locking clause, DDL, writability probe or enrollment. Any
+ * subject other than a `user` is ineligible before a read; bindings depend on no time, so the
+ * evidence has no expiry dependency.
+ */
+export function createBoundPageEligibility(verifier: BoundPageVerifier): PageEligibilityReader {
+	return async (input) => {
+		if (typeof input.executor?.query !== "function")
+			throw new TypeError("a page transaction executor is required");
+		if (input.subjects.some((subject) => subject.type !== "user"))
+			return { eligible: false, expiryDependencies: [] };
+		const answer = await verifier.verify({
+			purpose: "read",
+			executor: input.executor,
+			tenantId: input.tenantId,
+			subjects: input.subjects.map((subject) => ({ type: "user", id: subject.id })),
+		});
+		return { eligible: answer.verified === true, expiryDependencies: [] };
+	};
+}

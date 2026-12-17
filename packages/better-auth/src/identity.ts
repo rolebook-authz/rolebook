@@ -207,3 +207,170 @@ export function createKitIdentity(options: {
 	});
 	return Object.freeze({ identity, resolver });
 }
+
+/** The binding evidence one bound read verified: the subject's generation and incarnations. */
+export interface BoundIdentityEvidence {
+	readonly generation: bigint;
+	readonly membershipIncarnation?: string;
+	readonly userIncarnation?: string;
+}
+
+/** The read verifier a bound identity reads through (structural: no membership module loads here). */
+export interface BoundIdentityVerifier {
+	verify(input: {
+		readonly purpose: "read";
+		readonly executor: QueryExecutor;
+		readonly tenantId: string;
+		readonly subjects: readonly { readonly type: string; readonly id: string }[];
+	}): Promise<
+		| {
+				readonly verified: true;
+				readonly evidence: { readonly subjects: readonly BoundIdentityEvidence[] };
+		  }
+		| { readonly verified: false; readonly reason: string }
+	>;
+}
+
+const BOUND_PROJECTION_DOMAIN = "rolebook/tenancy/bound-identity-projection/v1";
+
+/** A deep-frozen principal: the requested subject, the tenant scope, no assignment or fact. */
+function boundPrincipal(
+	eligible: boolean,
+	subject: ResourceRef,
+	tenantId: string,
+): TenantPrincipal {
+	return Object.freeze({
+		eligible,
+		subject: Object.freeze({ type: subject.type, id: subject.id }),
+		tenantScope: Object.freeze({ type: "workspace", id: tenantId }),
+		assignments: Object.freeze([]),
+	});
+}
+
+/**
+ * The bound kit's identity: one verified binding read per resolution, never Better Auth's member
+ * rows, workspace roles, groups or mutable attributes. An eligible principal carries no assignment;
+ * every permission comes from Sharing's own grants. A refusal is an ineligible principal with the
+ * requested subject and the actual tenant scope; a driver failure propagates.
+ *
+ * Operations read through the kit's executor; a strict page reads through its own transaction only
+ * and answers a complete local projection whose one `identityProjection` revision is a
+ * domain-separated SHA-256 over the deployment, the source and catalog identity, the mode, the
+ * tenant, the subject, the decimal generation and both incarnations with explicit absence.
+ * Incarnations appear only inside that digest: never in the principal or its diagnostics.
+ * `onPageEvidence`, when given, sees each verified page answer before it is returned (the kit binds
+ * its scope there). In `single` mode a different tenant is ineligible before any read.
+ */
+export function createBoundKitIdentity(options: {
+	readonly verifier: BoundIdentityVerifier;
+	readonly executor: QueryExecutor;
+	readonly deploymentId: string;
+	readonly mode: "single" | "membership-table";
+	readonly tenantId?: string;
+	readonly sourceIdentity: string;
+	readonly catalogIdentity: string;
+	readonly onPageEvidence?: (
+		answer: KitPageResolution,
+		input: {
+			readonly executor: QueryExecutor;
+			readonly tenantId: string;
+			readonly subject: ResourceRef;
+		},
+		evidence: BoundIdentityEvidence,
+	) => void | Promise<void>;
+}): KitIdentity {
+	const { verifier, deploymentId, mode, tenantId: pinned } = options;
+	const read = async (
+		executor: QueryExecutor,
+		tenantId: string,
+		subject: ResourceRef,
+	): Promise<BoundIdentityEvidence | undefined> => {
+		if (subject.type !== "user" || (pinned !== undefined && tenantId !== pinned)) return undefined;
+		const answer = await verifier.verify({
+			purpose: "read",
+			executor,
+			tenantId,
+			subjects: [{ type: "user", id: subject.id }],
+		});
+		return answer.verified ? answer.evidence.subjects[0] : undefined;
+	};
+	const identity: TenantIdentityAdapter = Object.freeze({
+		async resolvePrincipal(input: {
+			readonly tenantId: string;
+			readonly subject: ResourceRef;
+		}): Promise<TenantPrincipal> {
+			const evidence = await read(observed(options.executor, "kit"), input.tenantId, input.subject);
+			return boundPrincipal(evidence !== undefined, input.subject, input.tenantId);
+		},
+		async matchesInvitationRecipient(input: {
+			readonly tenantId: string;
+			readonly principal: TenantPrincipal;
+			readonly recipient: import("@rolebook/sharing").InvitationRecipient;
+		}): Promise<boolean> {
+			// Subject invitations only: an email recipient never matches a bound principal.
+			const { principal, recipient } = input;
+			return (
+				principal.eligible === true &&
+				recipient.type === "subject" &&
+				recipient.subject.type === principal.subject.type &&
+				recipient.subject.id === principal.subject.id
+			);
+		},
+	});
+	const resolver: KitPageResolver = Object.freeze({
+		async resolveQueryPrincipalInTransaction(input: {
+			readonly executor: QueryExecutor;
+			readonly tenantId: string;
+			readonly subject: ResourceRef;
+			readonly evaluatedAt: string;
+		}): Promise<KitPageResolution> {
+			if (typeof input.evaluatedAt !== "string" || input.evaluatedAt.length === 0)
+				throw new TypeError("evaluatedAt is required");
+			if (typeof input.executor?.query !== "function")
+				throw new TypeError("a page transaction executor is required");
+			// Only the page transaction: the kit's executor is not reachable from here.
+			const evidence = await read(observed(input.executor, "page"), input.tenantId, input.subject);
+			const principal = boundPrincipal(evidence !== undefined, input.subject, input.tenantId);
+			const revisions: AuthorityRevision[] =
+				evidence === undefined
+					? []
+					: [
+							Object.freeze({
+								domain: "identityProjection" as const,
+								scope: JSON.stringify([
+									"better-auth-bound",
+									input.tenantId,
+									input.subject.type,
+									input.subject.id,
+								]),
+								revision: createHash("sha256")
+									.update(
+										JSON.stringify([
+											BOUND_PROJECTION_DOMAIN,
+											deploymentId,
+											options.sourceIdentity,
+											options.catalogIdentity,
+											mode,
+											input.tenantId,
+											input.subject.type,
+											input.subject.id,
+											evidence.generation.toString(),
+											evidence.membershipIncarnation ?? null,
+											evidence.userIncarnation ?? null,
+										]),
+									)
+									.digest("hex"),
+							}),
+						];
+			const answer: KitPageResolution = Object.freeze({
+				principal,
+				authority: "complete-local-projection" as const,
+				expiryDependencies: Object.freeze([]),
+				revisions: Object.freeze(revisions),
+			});
+			if (evidence !== undefined) await options.onPageEvidence?.(answer, input, evidence);
+			return answer;
+		},
+	});
+	return Object.freeze({ identity, resolver });
+}

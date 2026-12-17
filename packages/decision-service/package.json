@@ -1,7 +1,18 @@
 {
 	"name": "@rolebook/decision-service",
 	"version": "1.0.0",
-	"description": "Framework-neutral Fetch handler and hardened HTTP/TLS sidecar for the rolebook/decision-service/v1 Core check protocol, with JWKS and mTLS credential verifiers, Sharing authority providers and P1 byte admission.",
+	"description": "Serve Rolebook authorization checks over HTTP from a Fetch handler or a standalone sidecar so services can share a TypeScript policy.",
+	"keywords": [
+		"rolebook",
+		"authorization",
+		"authz",
+		"access-control",
+		"policy-engine",
+		"policy-decision-point",
+		"http",
+		"sidecar",
+		"typescript"
+	],
 	"type": "module",
 	"sideEffects": false,
 	"license": "Apache-2.0",

@@ -10,7 +10,7 @@ import { describe, expect, test } from "bun:test";
  * unknown fields, sparse or duplicate lists), collisions, unsupported features, and that no
  * callback runs. Every database here is in memory.
  */
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as sharingPostgres from "@rolebook/sharing-postgres";
 import * as sharingSqlite from "@rolebook/sharing-sqlite";
@@ -310,6 +310,45 @@ function scanInbound(files: readonly string[], read: (file: string) => string) {
 	return { importers: importers.sort(), outsideMembership: outsideMembership.sort(), computed };
 }
 
+describe("public entry reachability", () => {
+	const src = join(import.meta.dir, "..", "src");
+	// The walker maps `.js` to `.ts`; a React module may be `.tsx` on disk.
+	const read = (file: string) => {
+		const tsx = file.replace(/\.ts$/, ".tsx");
+		return readFileSync(join(src, existsSync(join(src, file)) ? file : tsx), "utf8");
+	};
+	const PUBLIC_ENTRIES = [
+		"index.ts",
+		"postgres.ts",
+		"sqlite.ts",
+		"drizzle.ts",
+		"prisma.ts",
+		"core.ts",
+		"client/index.ts",
+		"react/index.ts",
+	];
+
+	test.each(PUBLIC_ENTRIES)("%s reaches no tenancy runtime and no membership module", (entry) => {
+		const { visited } = walkRuntimeGraph(entry, read);
+		const reached = [...visited];
+		expect(reached).not.toContain("tenancy-runtime.ts");
+		expect(reached.filter((file) => /(^|\/)membership-/.test(file))).toEqual([]);
+	});
+
+	test("the bound kit registry and its contract load no membership module", () => {
+		for (const entry of ["tenancy-kit.ts", "tenancy-contract.ts"]) {
+			const { visited } = walkRuntimeGraph(entry, read);
+			expect([...visited].filter((file) => /(^|\/)membership-/.test(file))).toEqual([]);
+			expect([...visited]).not.toContain("tenancy-runtime.ts");
+		}
+	});
+
+	test("the composition root does reach the membership runtime", () => {
+		const { visited } = walkRuntimeGraph("tenancy-runtime.ts", read);
+		expect([...visited]).toContain("membership-runtime.ts");
+	});
+});
+
 describe("module surface", () => {
 	test("exports exactly the planner and its constants", () => {
 		expect(Object.keys(catalogModule).sort()).toEqual([
@@ -344,7 +383,8 @@ describe("module surface", () => {
 			(file) => readFileSync(join(src, file), "utf8"),
 		);
 		expect(importers).toEqual(["membership-binding-config.ts"]);
-		expect(outsideMembership).toEqual([]);
+		// The bound tenancy composition root is the one non-membership module that loads them.
+		expect(outsideMembership).toEqual(["tenancy-runtime.ts"]);
 		// The one computed loader keeps the Teams peer optional; a new one must be looked at here.
 		expect(computed.map((site) => site.replace(/:\d+:/, ":"))).toEqual([
 			"optional-teams.ts: import(specifier)",

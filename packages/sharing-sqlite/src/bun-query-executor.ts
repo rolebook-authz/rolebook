@@ -24,12 +24,12 @@ import { SqliteCommitOutcomeUnknownError } from "./bun.js";
 import { QueryUnavailableError } from "./query-errors.js";
 import {
 	assertNotTransactionControl,
-	leadingKeywordPattern,
+	isRecoverableRollbackOutcome,
+	TRANSACTION_CONTROL,
 	type ParameterizedSqliteExecutor,
 	type SqlResult,
 	type SqlRow,
 	type SqlValue,
-	TRANSACTION_CONTROL_KEYWORDS,
 } from "./sql.js";
 
 /*
@@ -82,6 +82,7 @@ interface Pending {
 }
 
 interface Slot {
+	readonly incarnation: object;
 	state: SlotState;
 	handle: QueryWorkerHandle | undefined;
 	nextId: number;
@@ -105,6 +106,7 @@ interface WriterWaiter {
 }
 
 interface ExecutorState {
+	readonly realWorkerHost: boolean;
 	readonly filename: string;
 	readonly maxConnections: number;
 	readonly host: QueryWorkerHost;
@@ -122,7 +124,48 @@ interface ExecutorState {
 
 const executorStates = new WeakMap<object, ExecutorState>();
 const openTransaction = new AsyncLocalStorage<ReadonlySet<ExecutorState>>();
-const TRANSACTION_CONTROL = leadingKeywordPattern(TRANSACTION_CONTROL_KEYWORDS);
+type OrdinaryBehavior = "immediate" | "deferred";
+type TransactionOrigin = "ordinary" | "lease" | "protected" | "protected-read";
+
+interface WorkerAttempt {
+	readonly executor: object;
+	readonly state: ExecutorState;
+	readonly slot: Slot;
+	readonly incarnation: object;
+	readonly token: string;
+	readonly behavior: OrdinaryBehavior;
+	readonly origin: "ordinary";
+	poison(error: unknown): void;
+	poisoned(): { readonly error: unknown } | undefined;
+	healthy(): boolean;
+}
+
+const workerAttempts = new WeakMap<object, WorkerAttempt>();
+
+export function isRealBunSqliteQueryExecutor(value: unknown): value is SqliteQueryExecutor {
+	if (!isBunSqliteQueryExecutor(value)) return false;
+	const state = executorStates.get(value);
+	return state?.realWorkerHost === true && !state.closing;
+}
+
+export function workerExecutorFilename(executor: unknown): string | undefined {
+	return isRealBunSqliteQueryExecutor(executor)
+		? executorStates.get(executor)?.filename
+		: undefined;
+}
+
+export function attestedWorkerTransaction(
+	executor: object,
+	rawTransaction: object,
+	requiredBehavior: OrdinaryBehavior,
+): Pick<WorkerAttempt, "healthy" | "poison" | "poisoned"> | undefined {
+	const attempt = workerAttempts.get(rawTransaction);
+	return attempt?.executor === executor &&
+		attempt.behavior === requiredBehavior &&
+		attempt.healthy()
+		? attempt
+		: undefined;
+}
 
 function defaultNow(): number {
 	return performance.now();
@@ -222,6 +265,7 @@ function spawn(state: ExecutorState): Slot {
 	});
 	ready.then(ignoreSettlement, ignoreSettlement);
 	const slot: Slot = {
+		incarnation: Object.freeze(Object.create(null)),
 		state: "starting",
 		handle: undefined,
 		nextId: 0,
@@ -409,6 +453,8 @@ function assertStatement(sql: unknown, values: unknown): asserts sql is string {
 
 /** The executor handed to a callback for the transaction `token` holds on `slot`. */
 interface TransactionHandle {
+	healthy(): boolean;
+	poison(error: unknown): void;
 	readonly transaction: ParameterizedSqliteExecutor;
 	/** The first failure of any statement or nested-transaction attempt. */
 	readonly failure: { readonly error: unknown } | undefined;
@@ -427,17 +473,38 @@ interface TransactionHandle {
  * without being sent.
  */
 function openTransactionHandle(
+	state: ExecutorState,
 	slot: Slot,
 	token: string,
+	origin: TransactionOrigin,
 	expired: () => boolean,
 ): TransactionHandle {
+	const { incarnation } = slot;
 	let active = true;
+	let accepting = true;
 	let failure: { readonly error: unknown } | undefined;
 	let chain: Promise<unknown> = Promise.resolve();
-	const statement = (sql: string, values: readonly SqlValue[]) => async (): Promise<SqlResult> => {
+	const liveSlot = () =>
+		active &&
+		slot.state === "busy" &&
+		slot.incarnation === incarnation &&
+		state.slots.has(slot) &&
+		!state.closing;
+	const healthy = () => liveSlot() && !failure && !expired();
+	const check = (answered = false) => {
 		if (failure) throw failure.error;
+		if (!liveSlot()) throw new QueryUnavailableError();
+		if (expired()) {
+			const error = new QueryUnavailableError();
+			// The protected writer drains an already running statement before reporting
+			// its timeout. Preserve that reply, but refuse further SQL and any commit.
+			if (answered && origin === "protected") failure = { error };
+			else throw error;
+		}
+	};
+	const statement = (sql: string, values: readonly SqlValue[]) => async (): Promise<SqlResult> => {
 		try {
-			if (expired()) throw new QueryUnavailableError();
+			check();
 			assertStatement(sql, values);
 			assertNotTransactionControl(sql);
 			const response = await request(slot, {
@@ -447,13 +514,14 @@ function openTransactionHandle(
 				sql,
 				values,
 			});
+			check(true);
 			if (response.ok) return { rows: response.rows, rowCount: response.rowCount };
 			if (response.error.type === "sql") throw new SqliteWorkerStatementError(response.error);
 			if (response.error.type !== "too_large") discard(slot);
 			throw new QueryUnavailableError();
 		} catch (error) {
 			failure ??= { error };
-			throw error;
+			throw failure.error;
 		}
 	};
 	const transaction: ParameterizedSqliteExecutor = Object.freeze({
@@ -461,7 +529,8 @@ function openTransactionHandle(
 			sql: string,
 			values: readonly SqlValue[] = [],
 		): Promise<SqlResult<TRow>> {
-			if (!active) return Promise.reject(new Error("The SQLite transaction has already finished"));
+			if (!accepting)
+				return Promise.reject(new Error("The SQLite transaction has already finished"));
 			const result = chain.then(statement(sql, values));
 			chain = result.then(ignoreSettlement, ignoreSettlement);
 			return result as Promise<SqlResult<TRow>>;
@@ -474,13 +543,18 @@ function openTransactionHandle(
 	});
 	return {
 		transaction,
+		healthy,
+		poison(error) {
+			failure ??= { error };
+		},
 		get failure() {
 			return failure;
 		},
 		async finish() {
-			active = false;
+			accepting = false;
 			// Statements the callback started but did not await still belong to this transaction.
 			await chain;
+			active = false;
 		},
 	};
 }
@@ -523,20 +597,41 @@ async function commitTransaction<T>(
  * end it (a lease, which is read-only and never commits).
  */
 async function runOnTransaction<T>(
+	executor: object,
 	state: ExecutorState,
 	slot: Slot,
 	token: string,
-	lease: boolean,
+	behavior: QueryTransactionMode,
+	origin: TransactionOrigin,
 	expired: () => boolean,
 	operation: (transaction: ParameterizedSqliteExecutor) => Promise<T>,
 ): Promise<T> {
-	const handle = openTransactionHandle(slot, token, expired);
+	const handle = openTransactionHandle(state, slot, token, origin, expired);
+	if (state.realWorkerHost && origin === "ordinary" && behavior !== "lease" && handle.healthy()) {
+		workerAttempts.set(handle.transaction, {
+			executor,
+			state,
+			slot,
+			incarnation: slot.incarnation,
+			token,
+			behavior,
+			origin,
+			poison: handle.poison,
+			poisoned: () => handle.failure,
+			healthy: handle.healthy,
+		});
+	}
 	let result: T;
 	try {
-		result = await runInsideTransaction(state, () => operation(handle.transaction));
+		try {
+			result = await runInsideTransaction(state, () => operation(handle.transaction));
+		} finally {
+			workerAttempts.delete(handle.transaction);
+		}
 	} catch (error) {
 		await handle.finish();
 		await abandon(state, slot, token);
+		if (isRecoverableRollbackOutcome(error) && handle.failure) throw handle.failure.error;
 		throw error;
 	}
 	await handle.finish();
@@ -544,7 +639,7 @@ async function runOnTransaction<T>(
 		await abandon(state, slot, token);
 		throw handle.failure.error;
 	}
-	if (lease) {
+	if (behavior === "lease") {
 		const response = await request(slot, { id: nextId(slot), op: "rollback", token });
 		if (!response.ok) {
 			discard(slot);
@@ -597,7 +692,7 @@ async function runProtectedOnTransaction<T>(
 	};
 	timer = setTimeout(expire, lifetime.milliseconds);
 	state.armed.add(expire);
-	const handle = openTransactionHandle(slot, token, () => expired);
+	const handle = openTransactionHandle(state, slot, token, "protected", () => expired);
 	const timedOut = async (): Promise<never> => {
 		await handle.finish();
 		await abandon(state, slot, token);
@@ -713,6 +808,7 @@ export function createBunSqliteQueryExecutorWithHost(
 ): SqliteQueryExecutor {
 	const { filename, maxConnections } = captureOptions(options);
 	const state: ExecutorState = {
+		realWorkerHost: host === bunQueryWorkerHost,
 		filename,
 		maxConnections,
 		host,
@@ -763,9 +859,22 @@ export function createBunSqliteQueryExecutorWithHost(
 			try {
 				slot = await acquire(state);
 				if (releaseTurn) slot.onConfirmedExit = releaseTurn;
+				// Check the pinned slot before BEGIN can block in SQLite's busy handler.
+				// Injected hosts may model a blocking driver and can never attest a transaction.
+				if (behavior === "immediate" && state.realWorkerHost)
+					await assertTransactionSettings(state, slot);
 				const token = newToken();
 				await begin(state, slot, token, behavior);
-				return await runOnTransaction(state, slot, token, false, () => false, operation);
+				return await runOnTransaction(
+					executor,
+					state,
+					slot,
+					token,
+					behavior,
+					"ordinary",
+					() => false,
+					operation,
+				);
 			} finally {
 				if (slot && releaseTurn && slot.onConfirmedExit === releaseTurn) {
 					slot.onConfirmedExit = undefined;
@@ -904,7 +1013,16 @@ export function startSqliteQueryLease<T>(
 			if (expired) throw new QueryLeaseExpiredError();
 			const token = newToken();
 			await begin(state, slot, token, "lease");
-			return runOnTransaction(state, slot, token, true, () => expired, operation);
+			return runOnTransaction(
+				executor as object,
+				state,
+				slot,
+				token,
+				"lease",
+				"lease",
+				() => expired,
+				operation,
+			);
 		})()
 			.then(
 				(value) => settle(() => resolve(value)),
@@ -964,27 +1082,27 @@ export interface ProtectedTransactionLifetime {
 	refused(): unknown;
 }
 
-const PROTECTED_SETTINGS_SQL =
+const TRANSACTION_SETTINGS_SQL =
 	"SELECT (SELECT synchronous FROM pragma_synchronous) AS synchronous, (SELECT timeout FROM pragma_busy_timeout) AS busy";
 
 /**
  * Before `BEGIN IMMEDIATE`, read the settings of the connection `slot` owns, the one that will run
- * the transaction: `synchronous` must be FULL (2) and `busy_timeout` 0. Neither can change inside a
- * transaction. Otherwise the worker goes back to the pool and the run fails with `refused()`
- * without opening a transaction. No transaction is open here, so a lost worker means nothing of
+ * the transaction: `synchronous` must be FULL (2) and `busy_timeout` 0. Ordinary writes retire a
+ * drifted worker. Protected callers supply their own refusal and retain their existing policy
+ * of releasing it. No transaction is open here, so a lost worker means nothing of
  * the run happened (`QueryUnavailableError`, never an unknown outcome).
  */
-async function assertProtectedSettings(
+async function assertTransactionSettings(
 	state: ExecutorState,
 	slot: Slot,
-	refused: () => unknown,
+	refused?: () => unknown,
 ): Promise<void> {
 	let response: QueryWorkerResponse;
 	try {
 		response = await request(slot, {
 			id: nextId(slot),
 			op: "query",
-			sql: PROTECTED_SETTINGS_SQL,
+			sql: TRANSACTION_SETTINGS_SQL,
 			values: [],
 		});
 	} catch {
@@ -1001,6 +1119,10 @@ async function assertProtectedSettings(
 	}
 	const [settings] = response.rows;
 	if (response.rows.length !== 1 || settings?.synchronous !== 2 || settings.busy !== 0) {
+		if (!refused) {
+			discard(slot);
+			throw new QueryUnavailableError();
+		}
 		release(state, slot);
 		throw refused();
 	}
@@ -1041,7 +1163,7 @@ export async function runSqliteProtectedTransaction<T>(
 		throw new TypeError("Invalid protected transaction lifetime");
 	assertOutsideTransaction(state);
 	const slot = await acquire(state);
-	await assertProtectedSettings(state, slot, lifetime.refused);
+	await assertTransactionSettings(state, slot, lifetime.refused);
 	const token = newToken();
 	await begin(state, slot, token, "immediate");
 	return runProtectedOnTransaction(state, slot, token, lifetime, operation);
@@ -1073,10 +1195,19 @@ export async function runSqliteProtectedReadTransaction<T>(
 	if (typeof refused !== "function") throw new TypeError("Invalid protected read refusal");
 	assertOutsideTransaction(state);
 	const slot = await acquire(state);
-	await assertProtectedSettings(state, slot, refused);
+	await assertTransactionSettings(state, slot, refused);
 	const token = newToken();
 	await begin(state, slot, token, "deferred");
-	return runOnTransaction(state, slot, token, false, () => false, operation);
+	return runOnTransaction(
+		executor as object,
+		state,
+		slot,
+		token,
+		"deferred",
+		"protected-read",
+		() => false,
+		operation,
+	);
 }
 
 /**

@@ -1,7 +1,16 @@
 {
 	"name": "@rolebook/guardrails",
 	"version": "1.0.0",
-	"description": "Access guardrails for Rolebook: block or require human approval on top of role decisions, with monitor mode and impact previews.",
+	"description": "Add approval requirements and organization-wide restrictions to Rolebook access decisions. Preview the impact in monitor mode.",
+	"keywords": [
+		"rolebook",
+		"authorization",
+		"access-control",
+		"permissions",
+		"guardrails",
+		"approvals",
+		"policy-testing"
+	],
 	"type": "module",
 	"sideEffects": false,
 	"license": "Apache-2.0",

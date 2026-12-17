@@ -1,6 +1,16 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { types } from "node:util";
 import { ConsistencyUnavailableError } from "@rolebook/sharing";
 import type { QueryExecutor } from "./directory.js";
+import { type CapturedBinding, captureBinding, elements } from "./membership-binding-config.js";
+import { planDeploymentAnchor } from "./membership-deployment-anchor-plan.js";
+import type {
+	AnchorInspection,
+	MembershipDeploymentAnchorInspector,
+} from "./membership-deployment-anchor.js";
+import { planEnrollment } from "./membership-enrollment-plan.js";
+import { postgresEnrollment } from "./membership-enrollment-postgres.js";
+import { sqliteEnrollment } from "./membership-enrollment-sqlite.js";
 /**
  * Internal (no package export): the one runtime behind `membership-binding.ts` (the 1B.1 binding
  * verifier and its write runners), `membership-inspection.ts` (the 1B.2a schema inspector),
@@ -16,17 +26,15 @@ import type { QueryExecutor } from "./directory.js";
  * leases and the code that runs statements through one. The only callers of the owners are the
  * fixed operations below: the two write runners, which commit only when their operation
  * succeeded, the schema, registration, structure and catalog inspectors, whose transactions are always
- * rolled back, and the ledger migrator, which commits only the ledgers it created. Each owner
+ * rolled back, the ledger migrator and enroller, which commit only creation, and the membership
+ * reconciliation owner, whose planning phases and first admissions run SERIALIZABLE (PostgreSQL) or
+ * under `BEGIN IMMEDIATE` (SQLite) and commit whenever their fixed body returns. Each owner
  * hands its statement function to that fixed operation alone and revokes it when the operation
- * settles, so a reference kept past it reaches nothing. No export takes or returns a statement function, a
- * callback over one, a transaction control or a connection.
+ * settles, so a reference kept past it reaches nothing. No export takes or returns a statement
+ * function, a callback over one or a transaction control: the reconciliation owner takes a
+ * trusted connection at construction, then only tickets and requests.
  */
-import { captureBinding, elements } from "./membership-binding-config.js";
-import { planDeploymentAnchor } from "./membership-deployment-anchor-plan.js";
-import type {
-	AnchorInspection,
-	MembershipDeploymentAnchorInspector,
-} from "./membership-deployment-anchor.js";
+import type { MembershipEnroller, MembershipEnrollment } from "./membership-enrollment.js";
 
 import type {
 	BindingPgClient,
@@ -34,6 +42,7 @@ import type {
 	BindingSqliteDatabase,
 	BindingVerification,
 	BindingVerificationInput,
+	BindingVerifierOptions,
 	BindingRefusal,
 	BindingWriteLease,
 	BindingWriteLeaseErrorCode,
@@ -42,6 +51,7 @@ import type {
 } from "./membership-binding.js";
 import {
 	binder,
+	invalid,
 	type Column,
 	type Dialect,
 	POSTGRES_ISOLATION,
@@ -82,6 +92,16 @@ import {
 	planCatalogInspection,
 } from "./membership-catalog-inspection-checks.js";
 import type { MembershipCatalogInspector } from "./membership-catalog-inspection.js";
+import { admitFirst } from "./membership-reconciliation-admission.js";
+import type { Work } from "./membership-reconciliation-inventory.js";
+import { Refusal, type Seal } from "./membership-reconciliation-layout.js";
+import { checked, planPhase, type PhaseTicket } from "./membership-reconciliation-phase.js";
+import { withPinnedSearchPath } from "./membership-reconciliation-postgres.js";
+import type {
+	AdmissionRequest,
+	AdmissionResult,
+	ReconcileResult,
+} from "./membership-reconciliation.js";
 import { quote, type ResolvedBetterAuthTables } from "./tables.js";
 
 /** The most subjects one verification reads. */
@@ -402,7 +422,13 @@ export function createMembershipBindingVerifier(
 	options: unknown,
 	context: { readonly tables: ResolvedBetterAuthTables; readonly dialect: Dialect },
 ): MembershipBindingVerifier {
-	const captured = captureBinding(options, context);
+	return verifierFor(captureBinding(options, context));
+}
+
+function verifierFor(
+	captured: CapturedBinding,
+	pins?: ReadonlyMap<string, string>,
+): MembershipBindingVerifier {
 	const { source, dialect, deploymentId, expectedSource, expectedCatalog } = captured;
 	const { deployment, families: familyRelation, bindings } = captured.ledger;
 	const families = captured.catalog.families;
@@ -467,18 +493,22 @@ export function createMembershipBindingVerifier(
 		const { param, values } = binder(dialect);
 		const meta = statementColumns(dialect, false);
 		const branches: string[] = [];
+		const only = pins ? "ONLY " : "";
+		const identity = (alias: string): Column[] =>
+			pins ? [{ sql: `${alias}.tableoid::pg_catalog.text`, alias: `rb_${alias}_oid` }] : [];
 		{
 			const columns = [
 				...text(d("deployment_id"), "d_id"),
 				...text(d("status"), "d_status"),
 				...text(d("source"), "d_source"),
 				...text(d("catalog"), "d_catalog"),
+				...identity("d"),
 				...meta,
 			];
 			branches.push(
 				aggregate(
 					`SELECT ${render(columns)}
-FROM ${deployment.sql} AS d
+FROM ${only}${deployment.sql} AS d
 WHERE ${d("deployment_id")} = ${param(deploymentId)}
 LIMIT 2`,
 					columns,
@@ -492,12 +522,13 @@ LIMIT 2`,
 				...text(f("family"), "f_family"),
 				...text(f("storage"), "f_storage"),
 				...text(f("status"), "f_status"),
+				...identity("f"),
 				...meta,
 			];
 			branches.push(
 				aggregate(
 					`SELECT ${render(columns)}
-FROM ${familyRelation.sql} AS f
+FROM ${only}${familyRelation.sql} AS f
 WHERE ${f("deployment_id")} = ${param(deploymentId)}
 LIMIT ${families.length + 1}`,
 					columns,
@@ -506,8 +537,31 @@ LIMIT ${families.length + 1}`,
 			);
 		}
 		input.subjects.forEach((subject, index) => {
-			const candidates = source.candidates(input.tenantId, subject.id, param, false);
-			branches.push(aggregate(candidates.sql, candidates.columns, `rb_source_${index}`));
+			if (pins) {
+				// Reuse the evidence projection, but read only the fenced base relations.
+				const { user, membership } = source.relations;
+				const candidate = source.candidates(input.tenantId, subject.id, () => "NULL", false);
+				const projected = [...candidate.columns, ...identity("u")];
+				const id = `u.${quote(user.id)}`;
+				let from = `ONLY ${user.table} AS u`;
+				let where: string;
+				if (membership) {
+					projected.push(...identity("m"));
+					const key = `m.${quote(membership.subject)}`;
+					from = `ONLY ${membership.table} AS m LEFT JOIN ${from} ON ${key} = ${id}`;
+					where = `m.${quote(membership.tenant)} = ${param(input.tenantId)} AND ${key} = ${param(subject.id)}`;
+				} else where = `${id} = ${param(subject.id)}`;
+				branches.push(
+					aggregate(
+						`SELECT ${render(projected)} FROM ${from} WHERE ${where} LIMIT 2`,
+						projected,
+						`rb_source_${index}`,
+					),
+				);
+			} else {
+				const candidates = source.candidates(input.tenantId, subject.id, param, false);
+				branches.push(aggregate(candidates.sql, candidates.columns, `rb_source_${index}`));
+			}
 			const columns = [
 				...text(b("deployment_id"), "b_deployment"),
 				...text(b("tenant_id"), "b_tenant"),
@@ -518,12 +572,13 @@ LIMIT ${families.length + 1}`,
 				...text(b("state"), "b_state"),
 				...optionalText(b("membership_incarnation"), "b_membership"),
 				...optionalText(b("user_incarnation"), "b_user"),
+				...identity("b"),
 				...meta,
 			];
 			branches.push(
 				aggregate(
 					`SELECT ${render(columns)}
-FROM ${bindings.sql} AS b
+FROM ${only}${bindings.sql} AS b
 WHERE ${b("deployment_id")} = ${param(deploymentId)} AND ${b("tenant_id")} = ${param(input.tenantId)} AND ${b("subject_type")} = ${param(subject.type)} AND ${b("subject_id")} = ${param(subject.id)}
 LIMIT 2`,
 					columns,
@@ -708,16 +763,27 @@ LIMIT ${limit} FOR SHARE OF ${alias}`,
 		const header = soleRow(await run(sql, values));
 		if (dialect === "postgres") requireUtf8(header);
 		if (serializable) requireSerializable(header[POSTGRES_ISOLATION]);
-		const read = (alias: string) => {
+		const read = (alias: string, relation: string, prefix: string) => {
 			const candidates = rowsOf(header[alias]);
-			if (dialect === "postgres") for (const row of candidates) requireUtf8(row);
+			if (dialect === "postgres")
+				for (const row of candidates) {
+					requireUtf8(row);
+					if (!pins) continue;
+					const joined = prefix === "u" && source.mode === "membership-table";
+					const absent = joined && row.rb_u_oid === null && row.u_id === null;
+					if (
+						(!absent && row[`rb_${prefix}_oid`] !== pins.get(relation)) ||
+						(joined && row.rb_m_oid !== pins.get("source_membership"))
+					)
+						throw new ConsistencyUnavailableError("dependency_unavailable");
+				}
 			return candidates;
 		};
-		const deploymentRows = read("rb_deployment");
-		const familyRows = read("rb_families");
+		const deploymentRows = read("rb_deployment", "ledger_deployment", "d");
+		const familyRows = read("rb_families", "ledger_families", "f");
 		const subjectRows = input.subjects.map((_, index) => ({
-			source: read(`rb_source_${index}`),
-			binding: read(`rb_binding_${index}`),
+			source: read(`rb_source_${index}`, "source_user", "u"),
+			binding: read(`rb_binding_${index}`, "ledger_bindings", "b"),
 		}));
 		const refusal = checkDeployment(deploymentRows) ?? checkFamilies(familyRows);
 		if (refusal !== undefined) return refuse(refusal);
@@ -767,6 +833,107 @@ LIMIT ${limit} FOR SHARE OF ${alias}`,
 	});
 	if (dialect === "sqlite") sqliteProbes.set(verifier, bindings.name);
 	return verifier;
+}
+
+/** Per-call synchronous liveness check for `createMembershipReconciliationOwner().admit`. */
+const admissionGuards = new AsyncLocalStorage<() => void>();
+
+/** The live scoped statement runner of one kit-owned Sharing transaction. */
+export interface SharingTransactionOwner {
+	/**
+	 * The statement runner of the transaction `txHandle` stands for, while it is live, with its
+	 * synchronous health check (false once its connection failed or the transaction ended).
+	 */
+	live(txHandle: object): { readonly raw: RawQuery; healthy(): boolean } | undefined;
+}
+
+/** The bound kit's verifier and its one in-transaction write verification. */
+export interface SharingBindingRuntime {
+	readonly verifier: MembershipBindingVerifier;
+	verifySharingWrite(
+		txHandle: object,
+		target: {
+			readonly tenantId: string;
+			readonly subjects: readonly {
+				readonly type: string;
+				readonly id: string;
+				readonly expectedGeneration?: bigint;
+			}[];
+		},
+	): Promise<BindingVerification>;
+	/**
+	 * Run one first-admission call under a synchronous liveness guard checked around every SQL
+	 * statement and before COMMIT by `createMembershipReconciliationOwner().admit`.
+	 */
+	guardAdmission<T>(guard: () => void, work: () => Promise<T>): Promise<T>;
+}
+
+/**
+ * The bound tenancy kit's binding runtime over one `captureBinding` result: the read verifier and
+ * the write verification inside a Sharing writer's own transaction.
+ *
+ * `verifySharingWrite` mints, consumes and revokes one private lease (`leased`, `useLease`) over
+ * the transaction `owner` reports live for `txHandle`, forwarding only the verifier's own fixed
+ * statements. Liveness is checked before dispatch and after every await; a handle is used once
+ * (repeated or concurrent use is `LEASE_EXPIRED`, never a second verification). On SQLite the
+ * writer probe (`PRAGMA main.table_list`, `DELETE ... WHERE 0`) runs on that same immediate
+ * transaction before any evidence is trusted. Nothing here opens, commits or rolls back a
+ * transaction, and nothing returned takes or returns a statement function.
+ */
+export function createSharingBindingRuntime(
+	captured: CapturedBinding,
+	owner: SharingTransactionOwner,
+): SharingBindingRuntime {
+	if (typeof owner?.live !== "function")
+		throw new TypeError("a Sharing binding runtime requires its transaction owner");
+	const verifier = verifierFor(captured);
+	const { dialect } = captured;
+	const probe = dialect === "sqlite" ? captured.ledger.bindings.name : undefined;
+	const used = new WeakSet<object>();
+	const runtime: SharingBindingRuntime = {
+		verifier,
+		async verifySharingWrite(txHandle, target): Promise<BindingVerification> {
+			if (typeof txHandle !== "object" || txHandle === null)
+				throw new TypeError("a Sharing write verification requires its transaction handle");
+			if (used.has(txHandle)) throw new BindingWriteLeaseError("LEASE_EXPIRED");
+			used.add(txHandle);
+			const live = owner.live(txHandle);
+			if (live === undefined || !live.healthy()) throw new BindingWriteLeaseError("LEASE_EXPIRED");
+			const health = (): void => {
+				if (owner.live(txHandle) !== live || !live.healthy())
+					throw new BindingWriteLeaseError("LEASE_EXPIRED");
+			};
+			const raw: RawQuery = async (sql, values) => {
+				health();
+				const answer = await live.raw(sql, values);
+				health();
+				return answer;
+			};
+			if (probe !== undefined) {
+				const kinds = answerRows(await raw(probeKind(probe), []));
+				const kind = kinds.length === 1 ? kinds[0] : undefined;
+				if (kind?.schema !== "main" || kind.type !== "table")
+					throw new ConsistencyUnavailableError("dependency_unavailable");
+				await raw(`DELETE FROM main.${quote(probe)} WHERE 0`, []);
+			}
+			return leased(
+				dialect,
+				raw,
+				(lease) =>
+					verifier.verify({
+						purpose: "write",
+						lease,
+						tenantId: target.tenantId,
+						subjects: target.subjects,
+					}),
+				health,
+			);
+		},
+		guardAdmission<T>(guard: () => void, work: () => Promise<T>): Promise<T> {
+			return admissionGuards.run(guard, work);
+		},
+	};
+	return Object.freeze(runtime);
 }
 
 function requireOperation(operation: unknown): void {
@@ -859,7 +1026,7 @@ function requirePool(pool: BindingPgPool, what: string): void {
  * The owned PostgreSQL transaction shared by the binding write runner and the schema inspection:
  * the checkout, ownership, statement and cleanup rules documented on `withPostgresBindingWrite`.
  * `body` gets the guarded statement function once the transaction is owned and confirmed
- * SERIALIZABLE READ WRITE (or, for the ledger migration alone, READ COMMITTED READ WRITE). With
+ * SERIALIZABLE READ WRITE (or, for ledger migration and enrollment, READ COMMITTED READ WRITE). With
  * `"commit"` the transaction commits only when `body` returned; with `"rollback"` it is always
  * rolled back, and a `body` that returned after a statement failed (the status then `E`) is rolled
  * back the same way; a function chooses one of the two from the value `body` returned. A rollback
@@ -867,12 +1034,13 @@ function requirePool(pool: BindingPgPool, what: string): void {
  * statement function goes to `body` alone and stops working when `body` settles. Module-private:
  * called only by `withPostgresBindingWrite` (`"commit"`), the schema and registration inspectors
  * (`"rollback"`), all SERIALIZABLE, and the ledger migrator (READ COMMITTED; `"rollback"` to
- * validate, and to apply a commit only of what it created).
+ * validate, and to apply a commit only of what it created) and enrollment (READ COMMITTED,
+ * commit only on creation).
  */
 async function ownedPostgres<T>(
 	pool: BindingPgPool,
 	what: string,
-	body: (raw: RawQuery, healthy: () => void) => Promise<T>,
+	body: (raw: RawQuery, healthy: () => void, taint: () => void) => Promise<T>,
 	finish: Finish<T>,
 	isolation: "serializable" | "read committed" = "serializable",
 ): Promise<T> {
@@ -882,6 +1050,7 @@ async function ownedPostgres<T>(
 	if (
 		typeof client !== "object" ||
 		client === null ||
+		types.isProxy(client) ||
 		!checkedOut.has(client) ||
 		pgClaimed.has(client) ||
 		typeof client.query !== "function" ||
@@ -947,15 +1116,21 @@ async function ownedPostgres<T>(
 		let active = true;
 		let value: T;
 		try {
-			value = await body(async (sql, values) => {
-				if (!active) throw new ConsistencyUnavailableError("dependency_unavailable");
-				healthy();
-				if (status() !== "T") uncertain();
-				const answer = await client.query(sql, [...values]);
-				healthy();
-				if (status() !== "T") uncertain();
-				return answer;
-			}, healthy);
+			value = await body(
+				async (sql, values) => {
+					if (!active) throw new ConsistencyUnavailableError("dependency_unavailable");
+					healthy();
+					if (status() !== "T") uncertain();
+					const answer = await client.query(sql, [...values]);
+					healthy();
+					if (status() !== "T") uncertain();
+					return answer;
+				},
+				healthy,
+				() => {
+					discard = true;
+				},
+			);
 		} finally {
 			active = false;
 		}
@@ -1630,5 +1805,233 @@ export function createMembershipLedgerMigrator(options: unknown): MembershipLedg
 		): Promise<LedgerMigrationResult> {
 			return (await run(connection, "apply")) as LedgerMigrationResult;
 		},
+	});
+}
+
+/** A single captured configuration, a private facts reader and exactly one owner per attempt. */
+export function createMembershipEnroller(
+	options: BindingVerifierOptions,
+	context: Readonly<{ tables: ResolvedBetterAuthTables; dialect: Dialect }>,
+): MembershipEnroller {
+	const captured = captureBinding(options, context);
+	if (Reflect.ownKeys(context).some((key) => key !== "dialect" && key !== "tables"))
+		invalid("Unknown membership enrollment context option");
+	const plan = planEnrollment(captured, (pins) => verifierFor(captured, pins));
+	const { dialect } = captured;
+	const pgEnroll = postgresEnrollment(plan);
+	const sqliteEnroll = sqliteEnrollment(plan);
+	const finish = (result: MembershipEnrollment) =>
+		result.enrolled && result.status === "created" ? "commit" : "rollback";
+	return Object.freeze({
+		dialect,
+		mode: captured.source.mode,
+		async enroll(
+			connection: BindingPgPool | InspectionSqliteDatabase,
+		): Promise<MembershipEnrollment> {
+			const what = "membership enrollment";
+			if (dialect === "postgres") {
+				const pool = connection as BindingPgPool;
+				requirePool(pool, what);
+				requireUnpipelined(pool, what);
+				return ownedPostgres(
+					pool,
+					what,
+					(raw, _healthy, taint) =>
+						pgEnroll(async (sql, values) => answerRows(await raw(sql, values)), taint),
+					finish,
+					"read committed",
+				);
+			}
+			const db = connection as InspectionSqliteDatabase;
+			const run = freshStatements(db, what);
+			return ownedSqlite(
+				db,
+				run,
+				(statement, ours) =>
+					sqliteEnroll(async (sql, values) => {
+						if (!ours()) throw new ConsistencyUnavailableError("dependency_unavailable");
+						const rows = statement(sql, values);
+						if (!ours()) throw new ConsistencyUnavailableError("dependency_unavailable");
+						return answerRows({ rows });
+					}),
+				finish,
+			);
+		},
+	});
+}
+
+// ---------------------------------------------------------------------------------------------
+// The membership reconciliation owner: start, finish and step planning, and first admissions,
+// in Wave 2's own transactions on a trusted connection. Both take the same writer barrier as the
+// Sharing adapters (SQLite: the database write lock; PostgreSQL: B first), so no new lock order.
+// ---------------------------------------------------------------------------------------------
+
+/** Only a serialization failure or a deadlock, on the error or its causes. */
+function retryablePostgres(error: unknown): boolean {
+	const seen = new Set<unknown>();
+	let current = error;
+	for (let depth = 0; depth <= 8; depth++) {
+		if (typeof current !== "object" || current === null || seen.has(current)) return false;
+		seen.add(current);
+		const code = (current as { readonly code?: unknown }).code;
+		if (code === "40001" || code === "40P01") return true;
+		current = (current as { readonly cause?: unknown }).cause;
+	}
+	return false;
+}
+
+/** A busy `BEGIN IMMEDIATE`: nothing ran and no transaction is open. */
+function busySqlite(error: unknown): boolean {
+	if (typeof error !== "object" || error === null) return false;
+	const { code, errno } = error as { readonly code?: unknown; readonly errno?: unknown };
+	if (typeof code === "string") return /^SQLITE_BUSY(_[A-Z]+)?$/.test(code);
+	const n = typeof errno === "number" ? errno : code;
+	return typeof n === "number" && (n & 0xff) === 5;
+}
+
+/**
+ * Bounded retry within the caller's budget: PostgreSQL `40001`/`40P01` (three attempts), SQLite
+ * busy (a hundred attempts, jittered exponential pauses never past the deadline). No attempt starts
+ * without budget. Anything else, or an exhausted budget, rethrows the last error unchanged.
+ */
+async function retrying<T>(
+	dialect: Dialect,
+	remainingMs: () => number,
+	attempt: () => Promise<T>,
+): Promise<T> {
+	const limit = dialect === "postgres" ? 3 : 100;
+	let last: { readonly error: unknown } | undefined;
+	for (let n = 1; n <= limit; n++) {
+		if (last && dialect === "sqlite") {
+			const pause = Math.floor(Math.random() * (Math.min(100, 5 * 2 ** (n - 2)) + 1));
+			const ms = Math.max(0, Math.min(pause, remainingMs()));
+			await new Promise((resolve) => setTimeout(resolve, ms));
+		}
+		if (!(remainingMs() > 0)) {
+			if (last) throw last.error;
+			throw new Refusal("unproven");
+		}
+		try {
+			return await attempt();
+		} catch (error) {
+			if (!(dialect === "postgres" ? retryablePostgres(error) : busySqlite(error))) throw error;
+			last = { error };
+		}
+	}
+	throw (last as { readonly error: unknown }).error;
+}
+
+/** The one `main` file of a `PRAGMA database_list` answer; anything else is not one database. */
+function mainFile(rows: readonly unknown[]): string {
+	let file: unknown;
+	for (const row of rows) {
+		const { name, file: path } = (row ?? {}) as {
+			readonly name?: unknown;
+			readonly file?: unknown;
+		};
+		if (name === "main" && file === undefined) file = path;
+		else if (name !== "temp") file = null;
+	}
+	if (typeof file !== "string" || file.length === 0)
+		throw new ConsistencyUnavailableError("dependency_unavailable");
+	return file;
+}
+
+export type ReconciliationOwner = Readonly<{
+	dialect: Dialect;
+	phase(ticket: PhaseTicket): Promise<ReconcileResult | Work>;
+	admit(request: AdmissionRequest, remainingMs: () => number): Promise<AdmissionResult>;
+	/** SQLite: the database file the last owned attempt proved both connections share. */
+	file(): string | undefined;
+}>;
+
+/**
+ * Wave 2's own transaction owner for reconciliation: never a general transaction bridge. The
+ * connection is checked at construction. On SQLite each attempt first proves the host connection
+ * and the Sharing executor open the same database file.
+ */
+export function createMembershipReconciliationOwner(
+	captured: CapturedBinding,
+	seal: Seal,
+	connection: BindingPgPool | InspectionSqliteDatabase,
+	executor: object,
+): ReconciliationOwner {
+	const what = "membership reconciliation";
+	const { dialect } = captured;
+	type Body<T> = (writer: {
+		query(text: string, values: readonly string[]): Promise<{ readonly rows: readonly Row[] }>;
+	}) => Promise<T>;
+	let owned: <T>(remainingMs: () => number, body: Body<T>) => Promise<T>;
+	let file: string | undefined;
+	if (dialect === "postgres") {
+		const pool = connection as BindingPgPool;
+		requirePool(pool, what);
+		requireUnpipelined(pool, what);
+		owned = (remainingMs, body) =>
+			retrying(dialect, remainingMs, () =>
+				ownedPostgres(
+					pool,
+					what,
+					(raw) =>
+						body({
+							query: async (text, values) => ({ rows: answerRows(await raw(text, values)) }),
+						}),
+					"commit",
+					"serializable",
+				),
+			);
+	} else {
+		const db = connection as InspectionSqliteDatabase;
+		const run = freshStatements(db, what);
+		const sharing = executor as {
+			query?(sql: string, values: readonly string[]): Promise<{ readonly rows?: unknown }>;
+		};
+		if (types.isProxy(executor) || typeof sharing.query !== "function")
+			throw new TypeError(`${what} requires the Sharing executor`);
+		const sameFile = async () => {
+			file = undefined;
+			const theirs = (await (sharing.query as NonNullable<typeof sharing.query>)(
+				"PRAGMA database_list",
+				[],
+			)) as Answer;
+			const expected = mainFile(answerRows(theirs));
+			if (mainFile(run("PRAGMA database_list")) !== expected)
+				throw new ConsistencyUnavailableError("dependency_unavailable");
+			file = expected;
+		};
+		owned = (remainingMs, body) =>
+			retrying(dialect, remainingMs, async () => {
+				await sameFile();
+				return ownedSqlite(
+					db,
+					run,
+					(statement, ours) =>
+						body({
+							async query(text, values) {
+								if (!ours()) throw new ConsistencyUnavailableError("dependency_unavailable");
+								const rows = statement(text, values);
+								if (!ours()) throw new ConsistencyUnavailableError("dependency_unavailable");
+								return { rows: answerRows({ rows }) };
+							},
+						}),
+					"commit",
+				);
+			});
+	}
+	return Object.freeze({
+		dialect,
+		phase: (ticket: PhaseTicket) =>
+			owned(ticket.remainingMs, (writer) => planPhase(captured, seal, ticket, writer)),
+		admit: (request: AdmissionRequest, remainingMs: () => number) => {
+			const authorize = admissionGuards.getStore() ?? (() => {});
+			return owned(remainingMs, async (writer) => {
+				authorize();
+				const { s } = checked(captured, writer, { authorize, remainingMs }, true);
+				const result = await withPinnedSearchPath(s, () => admitFirst(s, seal, request), true);
+				authorize();
+				return result;
+			});
+		},
+		file: () => file,
 	});
 }

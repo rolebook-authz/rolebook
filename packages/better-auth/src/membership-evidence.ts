@@ -281,7 +281,15 @@ function captureUser(value: unknown, userId: string, dialect: Dialect): Captured
 	return { incarnation, eligibility };
 }
 
-const HEX = /^(?:[0-9A-F]{2})*$/;
+// Scan byte pairs without relying on the regex engine's repetition limit for large blobs.
+function isUpperHex(value: string): boolean {
+	if ((value.length & 1) !== 0) return false;
+	for (let i = 0; i < value.length; i++) {
+		const code = value.charCodeAt(i);
+		if ((code < 0x30 || code > 0x39) && (code < 0x41 || code > 0x46)) return false;
+	}
+	return true;
+}
 
 /**
  * `hex(CAST('A' AS BLOB))` in each SQLite text encoding, and the WHATWG label of that encoding.
@@ -316,7 +324,7 @@ function sqliteDecoder(encoding: unknown): TextDecoder | undefined {
  * else, including invalid UTF.
  */
 function sqliteText(hex: unknown, encoding: unknown): string | undefined {
-	if (typeof hex !== "string" || !HEX.test(hex)) return undefined;
+	if (typeof hex !== "string" || !isUpperHex(hex)) return undefined;
 	const decoder = sqliteDecoder(encoding);
 	if (decoder === undefined) return undefined;
 	try {

@@ -137,6 +137,13 @@ import {
 } from "./fact-expiry-seal.js";
 import { inheritedEvidence } from "./hierarchy-runtime.js";
 import { HierarchyUnavailableError } from "./hierarchy-structure.js";
+import {
+	boundInvocationActive,
+	type MembershipParticipant,
+	refuseBoundRoute,
+	sealBoundPlan,
+} from "./membership-bridge.js";
+import { boundCommandPlan, boundInvitationParties } from "./mutations.js";
 import { sameRef } from "./refs.js";
 import type { SharingRuntimeView } from "./sharing.js";
 import type {
@@ -227,7 +234,7 @@ export function decidePreviewTransition(input: {
 }
 
 /** Capture a command for preview. A command without an idempotency key is given a fixed one. */
-function capturePreviewCommand(value: unknown): ReturnType<typeof captureSharingCommand> {
+export function capturePreviewCommand(value: unknown): ReturnType<typeof captureSharingCommand> {
 	// Capture before supplying a key so spreading cannot erase a non-enumerable subject or
 	// run accessors on the caller's command.
 	const source = ownDataRecord(value);
@@ -1033,11 +1040,71 @@ export async function previewCommand(
 			captured.command,
 		);
 	} catch (error) {
-		// An enrolled tenant has no flat preview route: report unavailable, never simulate flat.
-		if (error instanceof HierarchyUnavailableError && error.reason === "enrolled")
-			return Object.freeze({ ok: false as const, code: "PREVIEW_UNAVAILABLE" });
-		throw error;
+		return previewFailure(error);
 	}
+}
+
+/** An enrolled tenant has no flat preview route: report unavailable, never simulate flat. */
+function previewFailure(error: unknown): SharingCommandPreviewResult {
+	if (error instanceof HierarchyUnavailableError && error.reason === "enrolled")
+		return Object.freeze({ ok: false as const, code: "PREVIEW_UNAVAILABLE" });
+	throw error;
+}
+
+/** `previewCommand` for a command already captured by `capturePreviewCommand` (bound entry). */
+export async function previewCapturedCommand(
+	runtime: SharingRuntimeView,
+	context: TenantContext,
+	command: CapturedSharingCommand,
+): Promise<SharingCommandPreviewResult> {
+	try {
+		return await previewCaptured(runtime, context, command);
+	} catch (error) {
+		return previewFailure(error);
+	}
+}
+
+/**
+ * The preview's bound participant vector once the gate authorized: the command's own vector, the
+ * observed former owner of a transfer, and a revoked invitation's stored issuer and subject
+ * recipient (inactive witnesses). Email recipients are refused; a stored row without well-formed
+ * parties fails closed.
+ */
+async function boundPreviewPlan(
+	configuration: SharingResourceConfiguration,
+	context: TenantContext,
+	command: CapturedSharingCommand,
+	owner: ResourceRef,
+): Promise<{
+	readonly operation: string;
+	readonly participants: readonly MembershipParticipant[];
+	readonly invitationId?: string;
+}> {
+	const opening = boundCommandPlan(command, context.actor);
+	const participants: MembershipParticipant[] = [...opening.participants];
+	const party = (role: MembershipParticipant["role"], subject: ResourceRef, positive: boolean) =>
+		Object.freeze({
+			role,
+			subject: Object.freeze({ type: subject.type, id: subject.id }),
+			positive,
+		});
+	if (command.kind === "transferOwnership") participants.push(party("formerOwner", owner, true));
+	if (command.kind === "revokeInvitation") {
+		const invitation = await configuration.adapter.readInvitation({
+			tenantId: context.tenantId,
+			resourceId: command.resource.id,
+			invitationId: command.invitationId,
+		});
+		if (invitation !== undefined) {
+			const { issuer, recipient } = boundInvitationParties(invitation, command.invitationId);
+			participants.push(party("issuer", issuer, false), party("recipient", recipient, false));
+		}
+	}
+	return Object.freeze({
+		...opening,
+		operation: "previewCommand",
+		participants: Object.freeze(participants),
+	});
 }
 
 async function previewCaptured(
@@ -1050,6 +1117,11 @@ async function previewCaptured(
 		Object.freeze({ ok: false as const, code });
 	const configuration = resourceConfiguration(access.resources, command.resource.type);
 	if (!configuration) return refused("NOT_FOUND_OR_DENIED");
+	// Membership-bound runtimes: the command-specific vector the read-only gates verify, and email
+	// invitations stay closed. Nothing is reserved, written or minted.
+	if (command.kind === "issueInvitation" && command.recipient.type === "email")
+		refuseBoundRoute("emailInvitation");
+	sealBoundPlan({ operation: "previewCommand", ...boundCommandPlan(command, context.actor) });
 	const gate = await previewMutationAuthorization(
 		access,
 		context,
@@ -1069,6 +1141,11 @@ async function previewCaptured(
 	// evidence the closing bracket compares against, and the actor's gate-live
 	// ends on this gate's evaluator basis all come from the capture alone.
 	const gateCapture = gate.capture;
+	// Membership-bound: the parties the authorized gate observed are sealed before any facts read,
+	// and sealed again at the closing bracket, where a rebound party is a terminal pin mismatch.
+	const bound = boundInvocationActive();
+	if (bound)
+		sealBoundPlan(await boundPreviewPlan(configuration, context, command, gateCapture.owner));
 	const now = new Date(gateCapture.instant);
 	const member = memberSubjectOf(command, context.actor);
 	const subject = command.kind === "transferOwnership" ? command.to : (member ?? null);
@@ -1115,7 +1192,10 @@ async function previewCaptured(
 		// actor end shortened (still live) since the opening gate, crossed during
 		// the closing preparation or the remaining reads, is caught by the final
 		// check from this entry alone.
-		if (!closing.authorized || !sameGateCaptures(gateCapture, closing.capture)) return undefined;
+		if (!closing.authorized) return undefined;
+		if (bound)
+			sealBoundPlan(await boundPreviewPlan(configuration, context, command, closing.capture.owner));
+		if (!sameGateCaptures(gateCapture, closing.capture)) return undefined;
 		return gateCaptureLiveEntry(closing.capture);
 	};
 	/**

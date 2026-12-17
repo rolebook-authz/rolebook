@@ -45,7 +45,11 @@ import type { QueryExecutor } from "./directory.js";
 import { kitClosedError, migrationsPendingError, RolebookConfigurationError } from "./errors.js";
 import { createKitIdentity, type KitPageResolver } from "./identity.js";
 import { type KitTeams, loadKitTeams } from "./optional-teams.js";
-import { type OrmBindingInternals, ormBindingInternals } from "./orm-binding.js";
+import {
+	type OrmBindingInternals,
+	ormBindingDatabaseKind,
+	ormBindingInternals,
+} from "./orm-binding.js";
 import { assertNoRelationCollision, migrationRelations, proveOrmStartup } from "./orm-proof.js";
 import {
 	createMemberPageEligibility,
@@ -71,6 +75,11 @@ import {
 	type ResolvedBetterAuthTables,
 	resolveTables,
 } from "./tables.js";
+import {
+	assertOrganizationOnlyOptions,
+	assertOrganizationOnlySnapshot,
+} from "./tenancy-options.js";
+import { tenancyOrmDatabaseOf, tenancyOrmOf } from "./tenancy-orm.js";
 
 /** A sharing resource configuration without its storage adapter: the kit builds the adapter. */
 export type BetterAuthSharingResource<
@@ -452,6 +461,27 @@ export async function kitHasOrganizationMember(
 			"kit was not created by createBetterAuthSharing()",
 		);
 	return binding.hasOrganizationMember(tenantId, userId);
+}
+
+/**
+ * Internal (not a package export): the one registered-auth classifier, shared by the factory guards
+ * and the bound kit's Better Auth database check (`tenancy-kit.ts`). `"organization"` names an
+ * organization ORM auth binding or its database, `"tenancy"` a bound tenancy ORM binding or its
+ * database (an organization registration wins, so a binding is never both), `"adapter"` any other
+ * Better Auth adapter (a function or an adapter object), and `"direct"` everything else: a pool or a
+ * raw database for Better Auth's built-in Kysely adapter. I/O-free; nothing is called or enumerated.
+ */
+export function classifyRegisteredAuth(
+	value: unknown,
+): "organization" | "tenancy" | "adapter" | "direct" {
+	if (ormBindingInternals(value) !== undefined || ormBindingDatabaseKind(value) !== undefined)
+		return "organization";
+	if (tenancyOrmOf(value) !== undefined || tenancyOrmDatabaseOf(value) !== undefined)
+		return "tenancy";
+	return typeof value === "function" ||
+		(typeof value === "object" && value !== null && "updateMany" in value)
+		? "adapter"
+		: "direct";
 }
 
 /** True only for a kit `createBetterAuthSharing()` produced in this module instance. */
@@ -1129,6 +1159,10 @@ export type CapturedStorage =
  * seen, and the kit is built without delegated operations.
  */
 export function captureStorage(options: unknown): CapturedStorage {
+	// The organization-only guard, first: a bound or unknown tenancy, or an orphaned bound-only
+	// field, is refused before any getter, spread or await. A top-level Proxy is left unread here
+	// ("deferred") and checked below over this capture's own single descriptor pass.
+	const checked = assertOrganizationOnlyOptions(options);
 	if (typeof options !== "object" || options === null) invalid("options are required");
 	// The one read of `delegated`'s descriptor: it decides the path and, with `delegated`, is the
 	// descriptor the capture of the options uses for that key (never read a second time).
@@ -1146,6 +1180,7 @@ export function captureStorage(options: unknown): CapturedStorage {
 		// while reading them (a Proxy trap) is INVALID_OPTIONS, never the trap's own error.
 		return readingOptions(() => {
 			const own = captureOwnData(options, "options", new Map([["delegated", first]]));
+			if (checked === "deferred") assertOrganizationOnlySnapshot(own);
 			const given = field(own, "storage");
 			if (given === undefined) invalid("storage is required");
 			const storage = captureOwnData(given, "storage");
@@ -1161,12 +1196,36 @@ export function captureStorage(options: unknown): CapturedStorage {
 			});
 		});
 	}
+	if (checked === "deferred") assertOrganizationOnlySnapshot(reservedSnapshot(options));
 	const storage: unknown = (options as { readonly storage?: unknown }).storage;
 	const dialect: unknown =
 		typeof storage === "object" && storage !== null
 			? (storage as { readonly dialect?: unknown }).dialect
 			: undefined;
 	return Object.freeze({ delegated: false, storage, dialect });
+}
+
+/** The bound-only and discriminant keys the organization guard reads. */
+const TENANCY_KEYS = ["tenancy", "deploymentId", "ledger", "catalog", "families"] as const;
+
+/**
+ * A top-level Proxy's reserved keys, read once: one `Reflect.ownKeys` and one descriptor per
+ * reserved key present, inside `readingOptions` (a trap's error is `INVALID_OPTIONS`). An accessor
+ * among them is refused unread. Every other legacy read stays exactly as 1.1.0 made it.
+ */
+function reservedSnapshot(options: object): Readonly<Record<string, unknown>> {
+	return readingOptions(() => {
+		const keys = Reflect.ownKeys(options);
+		const copy: Record<string, unknown> = Object.create(null);
+		for (const key of TENANCY_KEYS) {
+			if (!keys.includes(key)) continue;
+			const descriptor = Object.getOwnPropertyDescriptor(options, key);
+			if (descriptor === undefined) continue;
+			if (!("value" in descriptor)) invalid(`options.${key} must be a data property`);
+			copy[key] = descriptor.value;
+		}
+		return Object.freeze(copy);
+	});
 }
 
 /**
@@ -1194,7 +1253,21 @@ export async function createKyselyBetterAuthSharing<
 	options: CreateBetterAuthSharingOptions<TResources>,
 	captured: CapturedStorage,
 ): Promise<BetterAuthSharingKit<TResources>> {
+	// The same guard as the capture, before any read of `options`. A top-level Proxy was checked
+	// over the capture's own snapshot already.
+	assertOrganizationOnlyOptions(options);
 	const storage = captured.storage;
+	if (
+		typeof storage === "object" &&
+		storage !== null &&
+		"authBinding" in storage &&
+		classifyRegisteredAuth((storage as { readonly authBinding?: unknown }).authBinding) ===
+			"tenancy"
+	)
+		throw new RolebookConfigurationError(
+			"ADAPTER_UNSUPPORTED",
+			"bound tenancy bindings are not available through this entry point",
+		);
 	if (typeof storage === "object" && storage !== null && "authBinding" in storage)
 		invalid(
 			ormBindingInternals((storage as { readonly authBinding?: unknown }).authBinding)?.labels
@@ -1214,6 +1287,49 @@ export interface OrmArm {
 }
 
 /**
+ * Internal (not a package export): the private bound arm of a kit. Only the tenancy composition
+ * root (`tenancy-runtime.ts`) builds one and seals it (`sealBoundArm`); a structurally equal object
+ * is refused. It carries everything the bound adapters are built with, by identity, and the two
+ * steps that run before any reference to the kit escapes: attachment and registration.
+ */
+export interface BoundArm {
+	/** The bound identity (`createBoundKitIdentity`) Sharing resolves principals through. */
+	readonly identity: TenantIdentityAdapter;
+	/**
+	 * The one frozen page identity every bound adapter is built and attached with (the kit's
+	 * `PageIdentity`, opaque here so the declarations reach no internal module).
+	 */
+	readonly pageIdentity: object;
+	/** One fresh fence closure per adapter, handed to the backend as its eligibility callback. */
+	fenceFor(resourceType: string): (...args: never[]) => Promise<unknown>;
+	/** The bound strict-page reader (`createBoundPageEligibility`), handed to the backend as is. */
+	readonly readEligibleSubjects: (...args: never[]) => Promise<unknown>;
+	/** Attach every adapter and the Sharing runtime; runs before any reference escapes. */
+	attach(built: {
+		readonly adapters: Readonly<Record<string, object>>;
+		readonly sharing: object;
+		readonly executor: object;
+	}): void | Promise<void>;
+	/** Register the built kit with the tenancy registry (never `KITS`). */
+	register(kit: object): void;
+	/** Called once when the kit closes, before its workers are released. */
+	onClose(): void;
+	/** An ORM proof to repeat immediately before migration DDL, if any. */
+	readonly beforeApply: (() => Promise<void>) | undefined;
+}
+
+/** Bound arms sealed by the composition root, by identity. */
+const BOUND_ARMS = new WeakSet<object>();
+
+/** Internal: seal a frozen bound arm so `buildBetterAuthSharing` accepts it. */
+export function sealBoundArm<T extends BoundArm>(arm: T): T {
+	if (typeof arm !== "object" || arm === null || !Object.isFrozen(arm) || BOUND_ARMS.has(arm))
+		invalid("a bound arm is a frozen record, sealed once");
+	BOUND_ARMS.add(arm);
+	return arm;
+}
+
+/**
  * Internal (not a package export): the kit construction behind `createBetterAuthSharing()`,
  * `createDrizzleBetterAuthSharing()` and `createPrismaBetterAuthSharing()`. With `ormArm`,
  * `options.storage` is the PostgreSQL storage that factory froze (its captured pool and the
@@ -1223,8 +1339,11 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 	options: CreateBetterAuthSharingOptions<TResources>,
 	ormArm: OrmArm | undefined,
 	capturedStorage: CapturedStorage,
+	boundArm?: BoundArm,
 ): Promise<BetterAuthSharingKit<TResources>> {
 	if (typeof options !== "object" || options === null) invalid("options are required");
+	if (boundArm !== undefined && !BOUND_ARMS.has(boundArm))
+		invalid("the bound arm was not sealed by the tenancy runtime");
 	// `options.storage` and its dialect, read once by the entry point (captureStorage, or the ORM
 	// factory), with its one answer to whether `delegated` is given. With `delegated`, every option
 	// below is read from the captured copy, never from the caller's object; without it, `delegated`
@@ -1289,6 +1408,15 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 	)
 		invalid("teams must be { enabled: true } or omitted");
 	const teams = teamsOption !== undefined;
+	if (
+		boundArm !== undefined &&
+		(teams ||
+			capturedStorage.delegated ||
+			ormArm !== undefined ||
+			source.mapWorkspaceAssignments !== undefined ||
+			(pgStorage as { readonly policyStore?: unknown } | undefined)?.policyStore !== undefined)
+	)
+		invalid("a bound kit takes no teams, delegation, ORM arm, workspace mapping or policy store");
 	if (teams && dialect !== "postgres")
 		throw new RolebookConfigurationError(
 			"TEAMS_REQUIRE_POSTGRES",
@@ -1418,6 +1546,9 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 	// the executor has to be the one `createPgExecutor()` built over this very pool, which the plugin
 	// then requires to be Better Auth's `database` (`kit.database`). Checked before anything opens.
 	if (delegated !== undefined) await assertExecutorOfPool(pgExecutor, storagePool);
+	// A bound PostgreSQL kit verifies membership through the same executor: it must be the pool's.
+	else if (boundArm !== undefined && pgExecutor !== undefined)
+		await assertExecutorOfPool(pgExecutor, storagePool);
 	if (typeof reporter !== "function") invalid("onInternalError must be a function");
 	// The server core's own range check, made here, before anything is opened or written: a
 	// versioned kit builds its core only after `migrations.apply()` has run the DDL and seeded the
@@ -1443,18 +1574,26 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 	// 1 and 2. Directory and identity over Better Auth's member and user rows (and, with teams, its
 	// team rows), through the kit's executor. Every member lookup names the organization and the
 	// user. The same resolution, bound to a strict page's transaction, is the page identity.
-	const kitIdentity = createKitIdentity({
-		executor: executor as unknown as QueryExecutor,
-		tables,
-		dialect,
-		...(mapWorkspaceAssignments === undefined ? {} : { mapWorkspaceAssignments }),
-		...(kitTeams === undefined ? {} : { teams: kitTeams }),
-	});
-	const identity: TenantIdentityAdapter = kitIdentity.identity;
-	const pageIdentity: PageIdentity = Object.freeze({
-		source: identity,
-		resolver: kitIdentity.resolver,
-	});
+	// A bound kit brings its own identity and page identity, by identity, and never reads
+	// Better Auth's member rows.
+	const kitIdentity =
+		boundArm === undefined
+			? createKitIdentity({
+					executor: executor as unknown as QueryExecutor,
+					tables,
+					dialect,
+					...(mapWorkspaceAssignments === undefined ? {} : { mapWorkspaceAssignments }),
+					...(kitTeams === undefined ? {} : { teams: kitTeams }),
+				})
+			: undefined;
+	const identity: TenantIdentityAdapter = kitIdentity?.identity ?? (boundArm as BoundArm).identity;
+	const pageIdentity: PageIdentity =
+		kitIdentity === undefined
+			? ((boundArm as BoundArm).pageIdentity as PageIdentity)
+			: Object.freeze({
+					source: identity,
+					resolver: kitIdentity.resolver,
+				});
 	let kitRef: object | undefined;
 	const memberCheckSql =
 		dialect === "postgres"
@@ -1526,22 +1665,26 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 		teamTable: betterAuthTables?.team,
 	});
 	const constructed =
-		pgExecutor !== undefined
-			? await buildPostgres(
-					pgExecutor as unknown as ParameterizedSqlExecutor,
-					tables,
-					kitTeams,
-					pageIdentity,
-					guardAbsence,
-					beforeMutationSnapshot,
-					delegated,
-					policyStore,
-					captured,
-				)
-			: await buildSqlite(sqliteFile as SqliteFile, tables, pageIdentity, guardAbsence, captured);
+		boundArm !== undefined
+			? await buildBound(boundArm, dialect, pgExecutor, sqliteFile, descriptorEntries)
+			: pgExecutor !== undefined
+				? await buildPostgres(
+						pgExecutor as unknown as ParameterizedSqlExecutor,
+						tables,
+						kitTeams,
+						pageIdentity,
+						guardAbsence,
+						beforeMutationSnapshot,
+						delegated,
+						policyStore,
+						captured,
+					)
+				: await buildSqlite(sqliteFile as SqliteFile, tables, pageIdentity, guardAbsence, captured);
 	// ORM binding: prove the shared database and the identity schema now, and again before any DDL.
-	const built: Built =
+	const guarded: Built =
 		orm === undefined ? constructed : await guardOrm(constructed, orm, ormArm?.pool as object);
+	// A bound kit: its ORM proof again before DDL, and its close notifies the tenancy runtime.
+	const built: Built = boundArm === undefined ? guarded : boundBuilt(guarded, boundArm);
 	const resources: Record<string, SharingResourceConfiguration> = {};
 	for (const type of resourceTypes) {
 		const configuration = resourceConfigurations.get(type) as BetterAuthSharingResource;
@@ -1561,6 +1704,16 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 	if (built.policyStore === undefined) {
 		const sharing = createSharing(shared);
 		const version = policy.version;
+		if (boundArm !== undefined) {
+			// Attachment runs before any reference to Sharing or an adapter escapes; a refusal closes
+			// the kit-owned workers.
+			try {
+				await boundArm.attach({ adapters: built.adapters, sharing, executor: executor as object });
+			} catch (error) {
+				await built.close();
+				throw error;
+			}
+		}
 		const kit: BetterAuthSharingKit<TResources> = Object.freeze({
 			dialect,
 			sharing,
@@ -1576,8 +1729,12 @@ export async function buildBetterAuthSharing<const TResources extends BetterAuth
 			close: built.close,
 			onInternalError: reporter,
 		});
-		// 8. Register.
+		// 8. Register. A bound kit only with the tenancy registry, never as an organization kit.
 		kitRef = kit;
+		if (boundArm !== undefined) {
+			boundArm.register(kit);
+			return kit;
+		}
 		KITS.add(kit);
 		if (orm !== undefined) ORM_KITS.set(kit, orm);
 		BINDINGS.set(kit, {
@@ -2090,6 +2247,9 @@ function plan(
 	});
 }
 
+/** A PostgreSQL kit owns no connection: it is never closed. */
+const neverClosed = (): boolean => false;
+
 async function buildPostgres(
 	executor: ParameterizedSqlExecutor,
 	tables: ResolvedBetterAuthTables,
@@ -2330,7 +2490,7 @@ async function buildPostgres(
 		schema: registerTables(names),
 		ready,
 		close: async () => {},
-		closed: () => false,
+		closed: neverClosed,
 		...(store === undefined ? {} : { policyStore: store }),
 		...(delegated === undefined || naming === undefined
 			? {}
@@ -2547,14 +2707,7 @@ async function buildSqlite(
 ): Promise<Built> {
 	const sqlite = await import("@rolebook/sharing-sqlite");
 	const executor: ParameterizedSqliteExecutor = sqliteFile.executor;
-	let closed: Promise<void> | undefined;
-	const close = (): Promise<void> => {
-		closed ??= sqliteFile.executor.close();
-		return closed;
-	};
-	/** The Rolebook connections are open and still open the verified file. */
-	const sameFile = async (): Promise<boolean> =>
-		closed === undefined && (await workerMainFile(sqliteFile.executor)) === sqliteFile.file;
+	const { close, closed, sameFile } = sqliteLifetime(sqliteFile);
 	const eligibility = sqlite.createSqliteMembershipEligibilityFence({
 		table: tables.member,
 		tenantColumn: tables.memberOrganizationId,
@@ -2656,6 +2809,180 @@ async function buildSqlite(
 		schema: registerTables(names),
 		ready,
 		close,
-		closed: () => closed !== undefined,
+		closed,
+	};
+}
+
+/**
+ * One SQLite kit's worker lifetime: `close` closes the Rolebook connections once (later calls share
+ * the first close), and `sameFile` is true only while they are open and still open the verified file.
+ */
+function sqliteLifetime(file: SqliteFile): {
+	readonly close: () => Promise<void>;
+	readonly closed: () => boolean;
+	readonly sameFile: () => Promise<boolean>;
+} {
+	let closing: Promise<void> | undefined;
+	return {
+		close: () => {
+			closing ??= file.executor.close();
+			return closing;
+		},
+		closed: () => closing !== undefined,
+		sameFile: async () =>
+			closing === undefined && (await workerMainFile(file.executor)) === file.file,
+	};
+}
+
+/** A bound kit's proof before DDL and its close notification around the built parts. */
+function boundBuilt(built: Built, arm: BoundArm): Built {
+	const apply = built.migrations.apply;
+	const before = arm.beforeApply;
+	const close = built.close;
+	return {
+		...built,
+		migrations:
+			before === undefined
+				? built.migrations
+				: Object.freeze({
+						...built.migrations,
+						apply: async (): Promise<void> => {
+							await before();
+							await apply();
+						},
+					}),
+		close: async (): Promise<void> => {
+			arm.onClose();
+			await close();
+		},
+	};
+}
+
+/**
+ * The bound split, taken before any member SQL: no member eligibility fence, workspace-role fact
+ * fence, email recipient fence, member page eligibility, absence guard or Teams. Each adapter gets
+ * exactly the kit's executor, the caller's captured descriptor object itself, a fresh fence closure,
+ * the bound page reader and the one frozen page identity, and nothing else (no recipient fence,
+ * fact revalidation, group graph, policy fence, governance, `beforeMutationSnapshot` or
+ * delegation), so the backend registers it with the membership bridge. Migrations, schema
+ * registration and readiness are the organization kit's for the same descriptors.
+ */
+async function buildBound(
+	arm: BoundArm,
+	dialect: "postgres" | "sqlite",
+	pgExecutor: PostgresSqlExecutor | undefined,
+	sqliteFile: SqliteFile | undefined,
+	descriptors: ReadonlyMap<string, unknown>,
+): Promise<Built> {
+	const adapters: Record<string, StorageAdapter> = {};
+	const names = new Set<string>();
+	if (dialect === "postgres") {
+		const pg = await import("@rolebook/sharing-postgres");
+		const executor = pgExecutor as unknown as ParameterizedSqlExecutor;
+		const given = [...descriptors] as [string, PostgresResourceDescriptor][];
+		for (const [type, descriptor] of given) {
+			adapters[type] = pg.createPostgresSharingAdapter({
+				executor,
+				resource: descriptor,
+				lockEligibleSubjects: arm.fenceFor(type) as never,
+				readEligibleSubjects: arm.readEligibleSubjects as never,
+				pageIdentity: arm.pageIdentity as never,
+			});
+			for (const name of Object.values(pg.sharingTables(descriptor))) names.add(name);
+		}
+		const steps = given.flatMap(([, descriptor]) => pg.createResourceSharingMigrations(descriptor));
+		const tableList = [...names].map((name) => quote(name));
+		return {
+			adapters,
+			migrations: plan(
+				"postgres",
+				steps,
+				() => pg.applyPostgresMigrations(executor, steps),
+				(dropAudit) =>
+					given.flatMap(([, descriptor]) =>
+						pg.createResourceSharingRollbackMigrations(descriptor, { dropAudit }),
+					),
+			),
+			schema: registerTables(names),
+			ready: async (): Promise<boolean> => {
+				for (const name of tableList) {
+					const { rows } = await executor.query<{ readonly present?: unknown }>(
+						"SELECT to_regclass($1::text) IS NOT NULL AS present",
+						[name],
+					);
+					if (rows[0]?.present !== true) return false;
+				}
+				return true;
+			},
+			close: async () => {},
+			closed: neverClosed,
+		};
+	}
+	const file = sqliteFile as SqliteFile;
+	const sqlite = await import("@rolebook/sharing-sqlite");
+	const executor: ParameterizedSqliteExecutor = file.executor;
+	const { close, closed, sameFile } = sqliteLifetime(file);
+	const given = [...descriptors] as [string, SqliteResourceDescriptor][];
+	const guards: [string, string][] = [];
+	for (const [type, descriptor] of given) {
+		adapters[type] = sqlite.createSqliteSharingAdapter({
+			executor,
+			resource: descriptor,
+			lockEligibleSubjects: arm.fenceFor(type) as never,
+			readEligibleSubjects: arm.readEligibleSubjects as never,
+			pageIdentity: arm.pageIdentity as never,
+		});
+		for (const name of Object.values(sqlite.sharingTables(descriptor))) names.add(name);
+		guards.push(
+			[`${descriptor.sharingTablePrefix}_rolebook_key_guard`, descriptor.table],
+			[`${descriptor.sharingTablePrefix}_rolebook_delete_cleanup`, descriptor.table],
+		);
+	}
+	const steps = given.flatMap(([, descriptor]) =>
+		sqlite.createResourceSharingMigrations(descriptor),
+	);
+	const tableList = [...names];
+	return {
+		adapters,
+		migrations: plan(
+			"sqlite",
+			steps,
+			async () => {
+				verifySqliteFile(file.raw);
+				verifySqliteConnectionPolicy(file.raw);
+				if (!(await sameFile()))
+					throw new RolebookConfigurationError(
+						"SQLITE_FILE_IDENTITY",
+						"the Rolebook connections do not open the verified database file",
+					);
+				for (const [, descriptor] of given)
+					await sqlite.applyResourceSharingMigrations(executor, descriptor);
+			},
+			(dropAudit) =>
+				given.flatMap(([, descriptor]) =>
+					sqlite.createResourceSharingRollbackMigrations(descriptor, { dropAudit }),
+				),
+		),
+		schema: registerTables(names),
+		ready: async (): Promise<boolean> => {
+			if (!(await sameFile())) return false;
+			for (const name of tableList) {
+				const { rows } = await executor.query(
+					"SELECT 1 AS present FROM main.sqlite_master WHERE type = 'table' AND name = ?",
+					[name],
+				);
+				if (rows.length !== 1) return false;
+			}
+			for (const [name, table] of guards) {
+				const { rows } = await executor.query(
+					"SELECT 1 AS present FROM main.sqlite_master WHERE type = 'trigger' AND name = ? AND tbl_name = ?",
+					[name, table],
+				);
+				if (rows.length !== 1) return false;
+			}
+			return true;
+		},
+		close,
+		closed,
 	};
 }

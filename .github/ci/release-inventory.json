@@ -2,7 +2,7 @@
 	"registry": "https://registry.npmjs.org",
 	"repository": "https://github.com/rolebook-authz/rolebook",
 	"defaultBranch": "main",
-	"checkedOn": "2026-12-13",
+	"checkedOn": "2026-12-16",
 	"publication": "npm-oidc",
 	"notes": "Each @rolebook/* package listed below with a latestPublished version is published to npm at that version via GitHub Actions OIDC trusted publishing with Sigstore provenance. A package whose latestPublished is null has not been published; listing it authorizes no publication. The root Core package is scoped as @rolebook/core because the unscoped npm package name rolebook belongs to an unrelated project. This file tracks intended package versions and latest published versions; it does not publish anything.",
 	"packages": [
@@ -27,8 +27,8 @@
 		{
 			"name": "@rolebook/sharing-sqlite",
 			"directory": "packages/sharing-sqlite",
-			"intendedVersion": "1.2.0",
-			"latestPublished": "1.2.0"
+			"intendedVersion": "1.2.1",
+			"latestPublished": "1.2.1"
 		},
 		{
 			"name": "@rolebook/sharing-better-auth",
@@ -99,8 +99,8 @@
 		{
 			"name": "@rolebook/better-auth",
 			"directory": "packages/better-auth",
-			"intendedVersion": "1.2.0",
-			"latestPublished": "1.2.0"
+			"intendedVersion": "1.2.1",
+			"latestPublished": "1.2.1"
 		},
 		{
 			"name": "@rolebook/teams",

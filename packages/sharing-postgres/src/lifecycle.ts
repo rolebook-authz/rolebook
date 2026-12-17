@@ -1,6 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { ResourceRef } from "@rolebook/core";
-import { dedupeRefs, MAX_OPAQUE_ID_LENGTH, sameRef, validAuditEventId } from "@rolebook/sharing";
+import {
+	dedupeRefs,
+	MAX_OPAQUE_ID_LENGTH,
+	sameRef,
+	validOpaqueId,
+	validAuditEventId,
+} from "@rolebook/sharing";
+import type { MembershipPlan } from "@rolebook/sharing/internal/transaction-runtime";
 import type {
 	DeletePostgresResourceInTransactionInput,
 	InitializePostgresSharingResourceInput,
@@ -10,7 +17,31 @@ import type {
 } from "./adapter.js";
 import { PostgresLifecycleConflictError } from "./errors.js";
 import { refusePostgresGraphLifecycle } from "./group-graph-fence.js";
-import { asString, first, refFrom, single, subjectValues, values } from "./rows.js";
+import {
+	boundAdapter,
+	markLifecycleRollbackNonApplied,
+	markLifecycleApplied,
+	checkedOwnerIncarnation,
+	requireBoundOwnerIncarnation,
+	ownerBeforeAudit,
+	writeOwnerIncarnation,
+	refuseUnsupportedBoundRoute,
+	runBoundLifecycle,
+	samePostgresTenant,
+	verifyBoundTransaction,
+	runBoundInitialization,
+	withBoundLifecycleTransaction,
+	refuse,
+} from "./membership-bridge.js";
+import {
+	SHARING_REVISION_PATTERN,
+	asString,
+	first,
+	refFrom,
+	single,
+	subjectValues,
+	values,
+} from "./rows.js";
 import {
 	assertSerializableTransactionRegistered,
 	isSerializableTransactionRegistered,
@@ -18,9 +49,8 @@ import {
 	type ParameterizedSqlExecutor,
 	type SerializablePostgresTransaction,
 	type SqlRow,
-	withSerializableRetry,
-	withSerializableTransaction,
 } from "./sql.js";
+import { assertBoundGraphAbsent } from "./statements.js";
 import {
 	appendAudit,
 	bumpSharingRevision,
@@ -30,12 +60,14 @@ import {
 	lockOwner,
 	lockOwnerRows,
 	lockResourceRow,
-	ownerIncarnation,
+	ownerRows,
 	type PostgresAdapterContext,
 	recordRevisionFloor,
 	resourceRow,
 	resourceVersionFrom,
 	revisionFloorExists,
+	revisionFloorExceeds,
+	MAX_POSTGRES_BIGINT,
 	seedSharingRevision,
 	sharingRevisionFrom,
 	validPostgresId,
@@ -69,13 +101,161 @@ export function lifecycleEventId(
 	return `${prefix}:${createHash("sha256").update(idempotencyKey, "utf8").digest("hex")}`;
 }
 
-function initializedOwnerResult(
-	current: ResourceRef | undefined,
-	owner: ResourceRef,
-): "already_initialized" | "owner_mismatch" {
-	return current !== undefined && sameRef(current, owner)
-		? "already_initialized"
-		: "owner_mismatch";
+// Verification, retries and writes must all see the values supplied at entry. Freezing the
+// caller's object would still leave its getters, nested references and Date under caller control.
+function snapshotRef(ref: ResourceRef): ResourceRef {
+	return Object.freeze({ type: ref.type, id: ref.id });
+}
+
+function snapshotDate(date: Date): Date {
+	return date instanceof Date ? new Date(date.getTime()) : date;
+}
+
+function snapshotInitializeInput(
+	input: InitializePostgresSharingResourceInput,
+): InitializePostgresSharingResourceInput {
+	return Object.freeze({
+		tenantId: input.tenantId,
+		resourceId: input.resourceId,
+		owner: snapshotRef(input.owner),
+		actor: snapshotRef(input.actor),
+		occurredAt: snapshotDate(input.occurredAt),
+	});
+}
+
+function snapshotLifecycleFields(input: LifecycleInput) {
+	return {
+		resourceId: input.resourceId,
+		actor: snapshotRef(input.actor),
+		requiredEligibleSubjects: Object.freeze(
+			Array.from(input.requiredEligibleSubjects, snapshotRef),
+		),
+		idempotencyKey: input.idempotencyKey,
+		idempotencyFingerprint: input.idempotencyFingerprint,
+		occurredAt: snapshotDate(input.occurredAt),
+		expectedResourceVersion: input.expectedResourceVersion,
+		expectedSharingRevision: input.expectedSharingRevision,
+	};
+}
+
+function snapshotDeleteInput(
+	input: DeletePostgresResourceInTransactionInput,
+): DeletePostgresResourceInTransactionInput {
+	return Object.freeze({
+		tenantId: input.tenantId,
+		...snapshotLifecycleFields(input),
+		deleteResource: input.deleteResource,
+	});
+}
+
+function snapshotMoveInput(
+	input: MovePostgresResourceInTransactionInput,
+): MovePostgresResourceInTransactionInput {
+	return Object.freeze({
+		fromTenantId: input.fromTenantId,
+		toTenantId: input.toTenantId,
+		...snapshotLifecycleFields(input),
+		resultingResourceVersion: input.resultingResourceVersion,
+		moveResource: input.moveResource,
+	});
+}
+
+type LifecycleInput =
+	| DeletePostgresResourceInTransactionInput
+	| MovePostgresResourceInTransactionInput;
+
+interface BoundLifecycle {
+	readonly operation: "delete" | "move";
+	readonly tenantId: string;
+	readonly receipt: Awaited<ReturnType<typeof lifecycleIdempotency>>;
+	readonly owner: ResourceRef;
+}
+
+function lifecycleJournal(context: PostgresAdapterContext, input: LifecycleInput) {
+	return {
+		resource: { type: context.descriptor.resourceType, id: input.resourceId },
+		idempotencyKey: input.idempotencyKey,
+		idempotencyFingerprint: input.idempotencyFingerprint,
+		expectedResourceVersion: String(input.expectedResourceVersion),
+		expectedSharingRevision: String(input.expectedSharingRevision),
+	};
+}
+
+function lifecyclePlan(
+	context: PostgresAdapterContext,
+	input: LifecycleInput,
+	{ operation, tenantId, owner }: BoundLifecycle,
+	{ incarnationId, eventId }: { incarnationId: string | null; eventId: string },
+): MembershipPlan {
+	if (!incarnationId) refuse("EVIDENCE_MISSING", "owner incarnation");
+	return {
+		...lifecycleJournal(context, input),
+		operation,
+		lifecycleOperation: operation,
+		tenantId,
+		participants: [
+			{ role: "actor", subject: input.actor, positive: true },
+			{ role: "owner", subject: owner, positive: true },
+			...input.requiredEligibleSubjects.map((subject) => ({
+				role: "subject" as const,
+				subject,
+				positive: true,
+			})),
+		],
+		resultingSharingRevision:
+			operation === "delete"
+				? String(input.expectedSharingRevision)
+				: String(BigInt(input.expectedSharingRevision) + 1n),
+		incarnationId,
+		eventId,
+	};
+}
+
+async function nonApplied<
+	T extends Exclude<PostgresLifecycleResult | InitializePostgresSharingResourceResult, "applied">,
+>(
+	context: PostgresAdapterContext,
+	tx: ParameterizedSqlExecutor,
+	result: T,
+	replayPlan?: MembershipPlan,
+): Promise<T> {
+	markLifecycleRollbackNonApplied(context, tx);
+	if (result === "already_applied" && boundAdapter(context)) {
+		if (!replayPlan) refuse("EVIDENCE_MISSING", "lifecycle receipt");
+		await verifyBoundTransaction(context, tx, "replay", replayPlan);
+	} else await verifyBoundTransaction(context, tx, "read");
+	return result;
+}
+
+async function initializedOwnerResult(
+	context: PostgresAdapterContext,
+	tx: ParameterizedSqlExecutor,
+	input: InitializePostgresSharingResourceInput,
+	row: SqlRow | undefined,
+): Promise<"already_initialized" | "owner_mismatch"> {
+	markLifecycleRollbackNonApplied(context, tx);
+	const current = row && refFrom(row, "subject_type", "subject_id");
+	if (!current || !sameRef(current, input.owner)) return "owner_mismatch";
+	if (boundAdapter(context)) {
+		const incarnation = row?.incarnation_id;
+		if (!validOpaqueId(incarnation)) refuse("EVIDENCE_MISSING");
+		const event = single(
+			await tx.query(
+				`SELECT subject_type, subject_id, actor_type, actor_id FROM ${context.auditTable}
+WHERE tenant_id = $1 AND resource_id = $2 AND incarnation_id = $3 AND action = 'resource.initialized' LIMIT 2`,
+				[input.tenantId, input.resourceId, incarnation],
+			),
+		);
+		if (
+			!event ||
+			event.subject_type !== input.owner.type ||
+			event.subject_id !== input.owner.id ||
+			!validOpaqueId(event.actor_type) ||
+			!validOpaqueId(event.actor_id)
+		)
+			refuse("EVIDENCE_MISSING");
+	}
+	return "already_initialized";
 }
 
 /**
@@ -88,36 +268,69 @@ function lifecycleEligibleSubjects(
 	return dedupeRefs([input.actor, ...input.requiredEligibleSubjects]);
 }
 
+function initializationRequest(
+	context: PostgresAdapterContext,
+	input: InitializePostgresSharingResourceInput,
+) {
+	return {
+		operation: "initialize" as const,
+		tenantId: input.tenantId,
+		actor: input.actor,
+		owner: input.owner,
+		resource: { type: context.descriptor.resourceType, id: input.resourceId },
+	};
+}
+
 export async function initializeResourceInTransaction(
+	context: PostgresAdapterContext,
+	transaction: SerializablePostgresTransaction,
+	input: InitializePostgresSharingResourceInput,
+): Promise<InitializePostgresSharingResourceResult> {
+	return runBoundLifecycle(
+		context,
+		transaction,
+		() => snapshotInitializeInput(input),
+		async (snapshot) => initializationRequest(context, snapshot),
+		(snapshot) => initializeInScope(context, transaction, snapshot),
+	);
+}
+
+async function initializeInScope(
 	context: PostgresAdapterContext,
 	transaction: SerializablePostgresTransaction,
 	input: InitializePostgresSharingResourceInput,
 ): Promise<InitializePostgresSharingResourceResult> {
 	const { options, descriptor, resourceTable, tenantColumn, idColumn, ownerTable } = context;
 	// Checked before any lock or write: a group principal never owns a resource.
-	if (context.groupSubjectTypes.has(input.owner.type)) return "group_owner";
-	if (!validResourceKey(context, input.tenantId, input.resourceId)) return "not_found";
+	if (context.groupSubjectTypes.has(input.owner.type))
+		return nonApplied(context, transaction, "group_owner");
+	if (!validResourceKey(context, input.tenantId, input.resourceId))
+		return nonApplied(context, transaction, "not_found");
 	// R6 legacy caller-owned exemption: the application may already hold its own row locks here.
 	await flatWriterBarrier(context, transaction, [input.tenantId], "lifecycle");
+	await assertBoundGraphAbsent(context, transaction, input.tenantId);
 	await refusePostgresGraphLifecycle(context, transaction, [input.tenantId]);
 	const resource = await transaction.query(
 		`SELECT 1 FROM ${resourceTable} WHERE ${tenantColumn} = $1 AND ${idColumn} = $2 FOR UPDATE`,
 		values(input.tenantId, input.resourceId),
 	);
-	if (resource.rowCount !== 1) return "not_found";
-	const identitiesCurrent =
-		(await options.lockEligibleSubjects({
-			executor: transaction,
-			tenantId: input.tenantId,
-			subjects: Object.freeze([input.actor, input.owner]),
-			ownerCandidates: Object.freeze([input.owner]),
-		})) === true;
-	if (!identitiesCurrent) return "identity_ineligible";
+	if (resource.rowCount !== 1) return nonApplied(context, transaction, "not_found");
+	if (!boundAdapter(context)) {
+		const identitiesCurrent =
+			(await options.lockEligibleSubjects({
+				executor: transaction,
+				tenantId: input.tenantId,
+				subjects: Object.freeze([input.actor, input.owner]),
+				ownerCandidates: Object.freeze([input.owner]),
+			})) === true;
+		if (!identitiesCurrent) return nonApplied(context, transaction, "identity_ineligible");
+	}
 	const existing = first(
 		await lockOwnerRows(context, transaction, input.tenantId, input.resourceId),
 	);
+	await verifyBoundTransaction(context, transaction, "lifecycle");
 	if (existing) {
-		return initializedOwnerResult(refFrom(existing, "subject_type", "subject_id"), input.owner);
+		return initializedOwnerResult(context, transaction, input, existing);
 	}
 	// A resource re-created under a reused ID starts past every revision the old one held. The
 	// revision is seeded before the owner row is written: a key whose floor has reached the largest
@@ -158,11 +371,14 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, gen_random_uuid()::text) ON CONFLICT (tenant
 			},
 			"live owner",
 		);
+		markLifecycleApplied(context, transaction);
 		return "applied";
 	}
 	return initializedOwnerResult(
-		await lockOwner(context, transaction, input.tenantId, input.resourceId),
-		input.owner,
+		context,
+		transaction,
+		input,
+		single(await lockOwnerRows(context, transaction, input.tenantId, input.resourceId)),
 	);
 }
 
@@ -170,11 +386,11 @@ export async function initializeResource(
 	context: PostgresAdapterContext,
 	input: InitializePostgresSharingResourceInput,
 ): Promise<InitializePostgresSharingResourceResult> {
-	const { options, sql } = context;
-	return withSerializableRetry(
-		sql,
-		(transaction) => initializeResourceInTransaction(context, transaction, input),
-		options.serializableRetry,
+	return runBoundInitialization(
+		context,
+		() => snapshotInitializeInput(input),
+		(snapshot) => initializationRequest(context, snapshot),
+		(tx, snapshot) => initializeInScope(context, tx, snapshot),
 	);
 }
 
@@ -182,8 +398,7 @@ export function withLifecycleTransaction<T>(
 	context: PostgresAdapterContext,
 	operation: (transaction: SerializablePostgresTransaction) => Promise<T>,
 ): Promise<T> {
-	const { options, sql } = context;
-	return withSerializableTransaction(sql, operation, options.serializableRetry);
+	return withBoundLifecycleTransaction(context, operation);
 }
 
 /** The lifecycle command a record is matched against: its key, digest, and authorized revision. */
@@ -227,6 +442,7 @@ WHERE tenant_id = $1 AND resource_id = $2 AND operation = $3 AND idempotency_key
 		return "conflict";
 	const recorded = existing.expected_sharing_revision;
 	if (recorded === null || recorded === undefined) {
+		if (boundAdapter(context)) return "conflict";
 		// A fingerprint alone cannot tell a re-created resource from the one this record's command
 		// removed, so the record vouches for a replay only while the operation's postcondition
 		// still holds: no row under the source key, as after an applied delete or cross-tenant
@@ -238,7 +454,15 @@ WHERE tenant_id = $1 AND resource_id = $2 AND operation = $3 AND idempotency_key
 	}
 	// Compared as text, like every revision this adapter reads back; anything that is not a
 	// revision cannot be the one the command was authorized against.
-	return asString(recorded) === input.expectedSharingRevision ? "already_applied" : "conflict";
+	if (asString(recorded) !== input.expectedSharingRevision) return "conflict";
+	if (
+		boundAdapter(context) &&
+		input.operation === "delete" &&
+		((await resourceRow(context, transaction, input.tenantId, input.resourceId)) !== undefined ||
+			first(await ownerRows(context, transaction, input.tenantId, input.resourceId)) !== undefined)
+	)
+		return "conflict";
+	return "already_applied";
 }
 
 export async function recordLifecycle(
@@ -394,50 +618,147 @@ async function withLifecycleRollback<T>(
 	}
 }
 
+/** A reused key may have a new live owner. Recover the one named by the deletion's incarnation. */
+async function deletedOwner(
+	context: PostgresAdapterContext,
+	tx: ParameterizedSqlExecutor,
+	input: DeletePostgresResourceInTransactionInput,
+) {
+	const { tenantId, resourceId, idempotencyKey, actor } = input;
+	const event = single(
+		await tx.query(
+			`SELECT actor_type, actor_id, incarnation_id, event_id FROM ${context.auditTable}
+WHERE tenant_id = $1 AND resource_id = $2 AND action = 'resource.deleted' AND idempotency_key = $3 LIMIT 2`,
+			[tenantId, resourceId, idempotencyKey],
+		),
+	);
+	if (
+		!event ||
+		event.event_id !== lifecycleEventId("resource.deleted", input.idempotencyKey) ||
+		event.actor_type !== actor.type ||
+		event.actor_id !== actor.id ||
+		!validOpaqueId(event.incarnation_id)
+	)
+		refuse("EVIDENCE_MISSING");
+	return {
+		owner: await ownerBeforeAudit(context, tx, tenantId, resourceId, event),
+		incarnationId: event.incarnation_id,
+		eventId: event.event_id,
+	};
+}
+
 export async function resourceDeletedInTransaction(
 	context: PostgresAdapterContext,
 	transaction: SerializablePostgresTransaction,
 	input: DeletePostgresResourceInTransactionInput,
 ): Promise<PostgresLifecycleResult> {
+	let bound: BoundLifecycle | undefined;
+	return runBoundLifecycle(
+		context,
+		transaction,
+		() => snapshotDeleteInput(input),
+		async (snapshot) => {
+			const tenantId = snapshot.tenantId;
+			let owner: ResourceRef | undefined;
+			let receipt: BoundLifecycle["receipt"] | undefined;
+			if (validResourceKey(context, tenantId, snapshot.resourceId)) {
+				await flatWriterBarrier(context, transaction, [tenantId], "lifecycle");
+				await assertBoundGraphAbsent(context, transaction, tenantId);
+				receipt = await lifecycleIdempotency(context, transaction, {
+					...snapshot,
+					operation: "delete",
+				});
+				if (
+					receipt !== "already_applied" &&
+					(await lockResourceRow(context, transaction, tenantId, snapshot.resourceId))
+				)
+					owner = await lockOwner(context, transaction, tenantId, snapshot.resourceId);
+				owner ??= (await deletedOwner(context, transaction, snapshot)).owner;
+			}
+			if (!owner || !receipt) refuse("EVIDENCE_MISSING");
+			bound = { operation: "delete", tenantId, receipt, owner };
+			return {
+				...lifecycleJournal(context, snapshot),
+				operation: "delete",
+				tenantId,
+				actor: snapshot.actor,
+				owner,
+				required: snapshot.requiredEligibleSubjects,
+			};
+		},
+		(snapshot) => deleteInScope(context, transaction, snapshot, bound),
+	);
+}
+
+async function deleteInScope(
+	context: PostgresAdapterContext,
+	transaction: SerializablePostgresTransaction,
+	input: DeletePostgresResourceInTransactionInput,
+	bound: BoundLifecycle | undefined,
+): Promise<PostgresLifecycleResult> {
 	const { options, descriptor } = context;
 	assertSerializableTransactionRegistered(transaction);
-	if (!validResourceKey(context, input.tenantId, input.resourceId)) return "not_found";
-	await flatWriterBarrier(context, transaction, [input.tenantId], "lifecycle");
-	await refusePostgresGraphLifecycle(context, transaction, [input.tenantId]);
-	const idempotency = await lifecycleIdempotency(context, transaction, {
-		tenantId: input.tenantId,
-		resourceId: input.resourceId,
-		operation: "delete",
-		idempotencyKey: input.idempotencyKey,
-		idempotencyFingerprint: input.idempotencyFingerprint,
-		expectedSharingRevision: input.expectedSharingRevision,
-	});
-	if (idempotency !== "new") return idempotency;
+	if (!validResourceKey(context, input.tenantId, input.resourceId))
+		return nonApplied(context, transaction, "not_found");
+	if (!boundAdapter(context)) {
+		await flatWriterBarrier(context, transaction, [input.tenantId], "lifecycle");
+		await refusePostgresGraphLifecycle(context, transaction, [input.tenantId]);
+	}
+	const idempotency =
+		bound?.receipt ??
+		(await lifecycleIdempotency(context, transaction, {
+			tenantId: input.tenantId,
+			resourceId: input.resourceId,
+			operation: "delete",
+			idempotencyKey: input.idempotencyKey,
+			idempotencyFingerprint: input.idempotencyFingerprint,
+			expectedSharingRevision: input.expectedSharingRevision,
+		}));
+	if (idempotency === "already_applied" && bound) {
+		const audit = await deletedOwner(context, transaction, input);
+		if (!sameRef(audit.owner, bound.owner)) refuse("EVIDENCE_MISSING");
+		return nonApplied(
+			context,
+			transaction,
+			idempotency,
+			lifecyclePlan(context, input, bound, audit),
+		);
+	}
+	if (idempotency !== "new") return nonApplied(context, transaction, idempotency);
 	const locked = await lockExpectedResource(context, transaction, input);
-	if (locked !== "ok") return locked;
+	if (locked !== "ok") return nonApplied(context, transaction, locked);
 	// The expected version and revision are also what a re-created row nobody has initialized yet
 	// carries, so a deletion authorized against the earlier generation would otherwise pass.
 	if (await uninitializedLaterGeneration(context, transaction, input.tenantId, input.resourceId))
-		return "conflict";
-	const identitiesCurrent =
-		(await options.lockEligibleSubjects({
-			executor: transaction,
-			tenantId: input.tenantId,
-			subjects: lifecycleEligibleSubjects(input),
-		})) === true;
-	if (!identitiesCurrent) return "identity_ineligible";
+		return nonApplied(context, transaction, "conflict");
+	if (!boundAdapter(context)) {
+		const identitiesCurrent =
+			(await options.lockEligibleSubjects({
+				executor: transaction,
+				tenantId: input.tenantId,
+				subjects: lifecycleEligibleSubjects(input),
+			})) === true;
+		if (!identitiesCurrent) return "identity_ineligible";
+	}
+	if (
+		boundAdapter(context) &&
+		!(await lockOwner(context, transaction, input.tenantId, input.resourceId))
+	)
+		return nonApplied(context, transaction, "conflict");
+	await verifyBoundTransaction(context, transaction, "lifecycle");
 	return withLifecycleRollback(transaction, async () => {
 		const otherTenants = (await keyChangesCascade(context, transaction))
 			? await otherTenantsSharingId(context, transaction, input)
 			: undefined;
 		// The callback removes the owner row, so the deletion event's incarnation is read first.
-		const incarnationId = await ownerIncarnation(
+		const incarnationId = await writeOwnerIncarnation(
 			context,
 			transaction,
 			input.tenantId,
 			input.resourceId,
 		);
-		const application = await input.deleteResource(transaction);
+		const { deleteResource } = input;
+		const application = await deleteResource(transaction);
 		if (application !== "applied")
 			abortLifecycle(
 				transaction,
@@ -470,11 +791,12 @@ export async function resourceDeletedInTransaction(
 			expectedSharingRevision: input.expectedSharingRevision,
 			occurredAt: input.occurredAt,
 		});
+		const eventId = lifecycleEventId("resource.deleted", input.idempotencyKey);
 		await appendAudit(
 			context,
 			transaction,
 			{
-				id: lifecycleEventId("resource.deleted", input.idempotencyKey),
+				id: eventId,
 				tenantId: input.tenantId,
 				resourceType: descriptor.resourceType,
 				resourceId: input.resourceId,
@@ -485,6 +807,15 @@ export async function resourceDeletedInTransaction(
 			},
 			{ incarnationId },
 		);
+		if (bound) {
+			await verifyBoundTransaction(
+				context,
+				transaction,
+				"completion",
+				lifecyclePlan(context, input, bound, { incarnationId, eventId }),
+			);
+			markLifecycleApplied(context, transaction);
+		}
 		return "applied" as const;
 	});
 }
@@ -522,19 +853,25 @@ async function lockMoveSource(
 			"Resource already sits in the destination tenant; it was moved outside the lifecycle seam",
 		);
 	if (locked !== "ok") return locked;
-	const identitiesCurrent =
-		(await options.lockEligibleSubjects({
-			executor: transaction,
-			tenantId: input.fromTenantId,
-			subjects: lifecycleEligibleSubjects(input),
-		})) === true;
-	if (!identitiesCurrent) return "identity_ineligible";
+	if (!boundAdapter(context)) {
+		const identitiesCurrent =
+			(await options.lockEligibleSubjects({
+				executor: transaction,
+				tenantId: input.fromTenantId,
+				subjects: lifecycleEligibleSubjects(input),
+			})) === true;
+		if (!identitiesCurrent) return "identity_ineligible";
+	}
 	const owner = await lockOwner(context, transaction, input.fromTenantId, input.resourceId);
 	if (!owner) return "not_found";
 	// A group never owns. Check the configured group types first, then pass the retained owner as an
 	// owner candidate for every move, intra-tenant included, so a team-aware fence refuses it too
 	// before any application work runs. The destination tenant is the source tenant when unchanged.
 	if (context.groupSubjectTypes.has(owner.type)) return "identity_ineligible";
+	if (boundAdapter(context)) {
+		await verifyBoundTransaction(context, transaction, "lifecycle");
+		return owner;
+	}
 	const ownerEligible = await options.lockEligibleSubjects({
 		executor: transaction,
 		tenantId: input.toTenantId,
@@ -682,22 +1019,125 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (tenant_id, resource_id) DO 
 	) {
 		abortLifecycle(transaction, "Resource move callback did not preserve the retained owner");
 	}
-	const ownerStillEligible =
-		(await options.lockEligibleSubjects({
-			executor: transaction,
-			tenantId: input.toTenantId,
-			subjects: [owner],
-			ownerCandidates: [owner],
-		})) === true;
-	if (!ownerStillEligible)
-		abortLifecycle(transaction, "Retained owner is no longer eligible in the destination tenant");
+	if (boundAdapter(context)) await verifyBoundTransaction(context, transaction, "lifecycle");
+	else {
+		const ownerStillEligible =
+			(await options.lockEligibleSubjects({
+				executor: transaction,
+				tenantId: input.toTenantId,
+				subjects: [owner],
+				ownerCandidates: [owner],
+			})) === true;
+		if (!ownerStillEligible)
+			abortLifecycle(transaction, "Retained owner is no longer eligible in the destination tenant");
+	}
 	if (retained) await assertDestinationHoldsOnlyOwner(context, transaction, input);
+}
+
+async function verifyMoveReceipt(
+	context: PostgresAdapterContext,
+	tx: ParameterizedSqlExecutor,
+	input: MovePostgresResourceInTransactionInput,
+	ownerRow: SqlRow | undefined,
+) {
+	const event = single(
+		await tx.query(
+			`SELECT event_id, actor_type, actor_id, from_tenant_id, to_tenant_id, incarnation_id
+FROM ${context.auditTable}
+WHERE tenant_id = $1 AND resource_id = $2 AND action = 'resource.moved' AND idempotency_key = $3
+LIMIT 2`,
+			[input.fromTenantId, input.resourceId, input.idempotencyKey],
+		),
+	);
+	if (
+		!event ||
+		event.event_id !== lifecycleEventId("resource.moved", input.idempotencyKey) ||
+		event.actor_type !== input.actor.type ||
+		event.actor_id !== input.actor.id ||
+		!samePostgresTenant(context, event.from_tenant_id, input.fromTenantId) ||
+		!samePostgresTenant(context, event.to_tenant_id, input.toTenantId) ||
+		!validOpaqueId(event.incarnation_id) ||
+		event.incarnation_id !== ownerRow?.incarnation_id
+	)
+		refuse("EVIDENCE_MISSING");
+	const live = await resourceRow(context, tx, input.toTenantId, input.resourceId);
+	const revision = live && sharingRevisionFrom(context, live);
+	if (
+		!revision ||
+		!SHARING_REVISION_PATTERN.test(revision) ||
+		BigInt(revision) <= BigInt(input.expectedSharingRevision)
+	)
+		refuse("EVIDENCE_MISSING", "move revision");
+	return {
+		owner: await ownerBeforeAudit(context, tx, input.fromTenantId, input.resourceId, event),
+		incarnationId: event.incarnation_id,
+		eventId: event.event_id,
+	};
 }
 
 export async function resourceMovedInTransaction(
 	context: PostgresAdapterContext,
 	transaction: SerializablePostgresTransaction,
 	input: MovePostgresResourceInTransactionInput,
+): Promise<PostgresLifecycleResult> {
+	let bound: BoundLifecycle | undefined;
+	return runBoundLifecycle(
+		context,
+		transaction,
+		() => snapshotMoveInput(input),
+		async (snapshot) => {
+			const tenantId = snapshot.fromTenantId;
+			let owner: ResourceRef | undefined;
+			let receipt: BoundLifecycle["receipt"] | undefined;
+			if (
+				validResourceKey(context, tenantId, snapshot.resourceId) &&
+				validPostgresId(snapshot.toTenantId, context.tenantSqlType)
+			) {
+				if (!samePostgresTenant(context, snapshot.toTenantId, tenantId))
+					refuseUnsupportedBoundRoute(context);
+				await flatWriterBarrier(context, transaction, [tenantId], "lifecycle");
+				await assertBoundGraphAbsent(context, transaction, tenantId);
+				receipt = await lifecycleIdempotency(context, transaction, {
+					...snapshot,
+					tenantId,
+					operation: "move",
+				});
+				const ownerRow = (await lockResourceRow(
+					context,
+					transaction,
+					tenantId,
+					snapshot.resourceId,
+				))
+					? single(await lockOwnerRows(context, transaction, tenantId, snapshot.resourceId))
+					: undefined;
+				if (ownerRow) checkedOwnerIncarnation(transaction, ownerRow);
+				owner =
+					receipt === "already_applied"
+						? (await verifyMoveReceipt(context, transaction, snapshot, ownerRow)).owner
+						: ownerRow && refFrom(ownerRow, "subject_type", "subject_id");
+			}
+			if (!owner || !receipt) refuse("EVIDENCE_MISSING");
+			bound = { operation: "move", tenantId, receipt, owner };
+			return {
+				...lifecycleJournal(context, snapshot),
+				operation: "move",
+				tenantId,
+				actor: snapshot.actor,
+				owner,
+				required: snapshot.requiredEligibleSubjects,
+				// Sharing compares opaque tenant IDs literally. Both keys proved the same tenant above.
+				destinationTenantId: tenantId,
+			};
+		},
+		(snapshot) => moveInScope(context, transaction, snapshot, bound),
+	);
+}
+
+async function moveInScope(
+	context: PostgresAdapterContext,
+	transaction: SerializablePostgresTransaction,
+	input: MovePostgresResourceInTransactionInput,
+	bound: BoundLifecycle | undefined,
 ): Promise<PostgresLifecycleResult> {
 	const { descriptor } = context;
 	assertSerializableTransactionRegistered(transaction);
@@ -708,24 +1148,44 @@ export async function resourceMovedInTransaction(
 		!validResourceKey(context, input.fromTenantId, input.resourceId) ||
 		!validPostgresId(input.toTenantId, context.tenantSqlType)
 	)
-		return "not_found";
+		return nonApplied(context, transaction, "not_found");
 	// A cross-tenant move probes both tenants' barriers and admission in canonical tenant order.
-	await flatWriterBarrier(
-		context,
-		transaction,
-		[input.fromTenantId, input.toTenantId],
-		"lifecycle",
-	);
-	await refusePostgresGraphLifecycle(context, transaction, [input.fromTenantId, input.toTenantId]);
-	const idempotency = await lifecycleIdempotency(context, transaction, {
-		tenantId: input.fromTenantId,
-		resourceId: input.resourceId,
-		operation: "move",
-		idempotencyKey: input.idempotencyKey,
-		idempotencyFingerprint: input.idempotencyFingerprint,
-		expectedSharingRevision: input.expectedSharingRevision,
-	});
-	if (idempotency !== "new") return idempotency;
+	if (!boundAdapter(context)) {
+		await flatWriterBarrier(
+			context,
+			transaction,
+			[input.fromTenantId, input.toTenantId],
+			"lifecycle",
+		);
+		await refusePostgresGraphLifecycle(context, transaction, [
+			input.fromTenantId,
+			input.toTenantId,
+		]);
+	}
+	const idempotency =
+		bound?.receipt ??
+		(await lifecycleIdempotency(context, transaction, {
+			tenantId: input.fromTenantId,
+			resourceId: input.resourceId,
+			operation: "move",
+			idempotencyKey: input.idempotencyKey,
+			idempotencyFingerprint: input.idempotencyFingerprint,
+			expectedSharingRevision: input.expectedSharingRevision,
+		}));
+	if (idempotency === "already_applied" && bound) {
+		const ownerRow = single(
+			await lockOwnerRows(context, transaction, input.fromTenantId, input.resourceId),
+		);
+		const audit = await verifyMoveReceipt(context, transaction, input, ownerRow);
+		if (!sameRef(audit.owner, bound.owner)) refuse("EVIDENCE_MISSING");
+		return nonApplied(
+			context,
+			transaction,
+			idempotency,
+			lifecyclePlan(context, input, bound, audit),
+		);
+	}
+	if (idempotency !== "new") return nonApplied(context, transaction, idempotency);
 	// Whether the move changes tenant is decided once, on the form PostgreSQL stores: two spellings
 	// of one uuid tenant (case, braces, hyphens) name the same tenant, and a same-tenant move taken
 	// for a cross-tenant one would detach the source's sharing rows and then fail on the source row
@@ -735,18 +1195,53 @@ export async function resourceMovedInTransaction(
 		canonicalPostgresId(input.fromTenantId, context.tenantSqlType) !==
 		canonicalPostgresId(input.toTenantId, context.tenantSqlType);
 	const owner = await lockMoveSource(context, transaction, input, crossTenant);
-	if (typeof owner === "string") return owner;
+	if (typeof owner === "string") return nonApplied(context, transaction, owner);
 	return withLifecycleRollback(transaction, async () => {
 		const retained = crossTenant
 			? await detachSourceSharing(context, transaction, input, owner)
 			: undefined;
-		const application = await input.moveResource(transaction);
+		const boundIncarnation = boundAdapter(context)
+			? await requireBoundOwnerIncarnation(
+					context,
+					transaction,
+					input.fromTenantId,
+					input.resourceId,
+				)
+			: undefined;
+		const { moveResource } = input;
+		const application = await moveResource(transaction);
 		if (application !== "applied")
 			abortLifecycle(
 				transaction,
 				"Resource move callback did not report a completed conditional update",
 			);
 		await verifyMoveDestination(context, transaction, input, owner, retained, crossTenant);
+		if (
+			boundIncarnation !== undefined &&
+			boundIncarnation !==
+				(await requireBoundOwnerIncarnation(
+					context,
+					transaction,
+					input.toTenantId,
+					input.resourceId,
+				))
+		)
+			refuse("EVIDENCE_MISSING");
+		// Check before arithmetic so an exhausted bigint cannot abort the transaction
+		// before we distinguish a floor ahead of the request from genuine exhaustion.
+		if (
+			bound &&
+			(await revisionFloorExceeds(
+				context,
+				transaction,
+				input.toTenantId,
+				input.resourceId,
+				input.expectedSharingRevision,
+			))
+		)
+			refuse("EVIDENCE_MISSING", "move revision");
+		if (bound && input.expectedSharingRevision === MAX_POSTGRES_BIGINT)
+			abortLifecycle(transaction, "Resource move sharing-revision compare-and-swap failed");
 		const revised = await bumpSharingRevision(
 			context,
 			transaction,
@@ -756,6 +1251,8 @@ export async function resourceMovedInTransaction(
 		);
 		if (!revised)
 			abortLifecycle(transaction, "Resource move sharing-revision compare-and-swap failed");
+		if (bound && revised !== String(BigInt(input.expectedSharingRevision) + 1n))
+			refuse("EVIDENCE_MISSING", "move revision");
 		// The source key's floor outlives it, so a resource re-created there cannot repeat a revision.
 		if (crossTenant)
 			await recordRevisionFloor(
@@ -774,11 +1271,16 @@ export async function resourceMovedInTransaction(
 			expectedSharingRevision: input.expectedSharingRevision,
 			occurredAt: input.occurredAt,
 		});
+		const incarnationId =
+			retained?.incarnationId ??
+			boundIncarnation ??
+			(await writeOwnerIncarnation(context, transaction, input.toTenantId, input.resourceId));
+		const eventId = lifecycleEventId("resource.moved", input.idempotencyKey);
 		await appendAudit(
 			context,
 			transaction,
 			{
-				id: lifecycleEventId("resource.moved", input.idempotencyKey),
+				id: eventId,
 				tenantId: input.fromTenantId,
 				resourceType: descriptor.resourceType,
 				resourceId: input.resourceId,
@@ -791,8 +1293,17 @@ export async function resourceMovedInTransaction(
 				// A cross-tenant move has re-keyed the owner row; the event stays under the source key
 				// with the moved owner's identifier. A same-tenant move leaves the owner row in place.
 			},
-			retained ? { incarnationId: retained.incarnationId } : "live owner",
+			{ incarnationId },
 		);
+		if (bound) {
+			await verifyBoundTransaction(
+				context,
+				transaction,
+				"completion",
+				lifecyclePlan(context, input, bound, { incarnationId, eventId }),
+			);
+			markLifecycleApplied(context, transaction);
+		}
 		return "applied" as const;
 	});
 }

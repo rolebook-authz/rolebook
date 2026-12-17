@@ -67,14 +67,26 @@ import {
 	InheritedScopeUnsupportedError,
 } from "./hierarchy-structure.js";
 import {
+	beginBoundAttempt,
+	boundInvocationActive,
+	clearBoundProof,
+	MembershipBridgeError,
+	refuseBoundRoute,
+	requireBoundProof,
+	sealBoundPlan,
+} from "./membership-bridge.js";
+import {
 	bindMutationHooks,
 	type MutationTransactionHooks,
 	remainingMutationBudget,
 	waitWithinMutationBudget,
 } from "./mutation-transaction.js";
 import {
+	boundCommandPlan,
+	boundMutationPlan,
 	type createMutationPreparation,
 	type PreparationPorts,
+	type InvitationCandidate,
 	invalidMutation,
 	mutationAuditEvent,
 	mutationSubject,
@@ -130,6 +142,32 @@ export function jitteredMutationBackoffMs(retry: number): number {
 
 export function timerWait(milliseconds: number): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+// Read only the fields of the observed variant. Verification and publication must use
+// the same values even when an adapter returns accessors.
+function captureSuccess<S extends "applied" | "already_applied">(
+	status: S,
+	result: { readonly sharingRevision: string; readonly policyVersion?: string },
+) {
+	const { sharingRevision, policyVersion } = result;
+	return Object.freeze({
+		status,
+		sharingRevision,
+		...(policyVersion === undefined ? {} : { policyVersion }),
+	});
+}
+
+function captureApplyResult(result: ApplyMutationResult): ApplyMutationResult {
+	const { status } = result;
+	if (status === "applied" || status === "already_applied") return captureSuccess(status, result);
+	if (status === "invalid") return Object.freeze({ status, reason: result.reason });
+	return Object.freeze({ status });
+}
+
+function captureReplayResult(result: ReadMutationIdempotencyResult): ReadMutationIdempotencyResult {
+	const { status } = result;
+	return status === "already_applied" ? captureSuccess(status, result) : Object.freeze({ status });
 }
 
 function successfulMutation(
@@ -504,19 +542,38 @@ export function validateMutationCommand(
 	return undefined;
 }
 
-function readIdempotencyReplay(
+/** Every replay port, including transaction-bound ports, must attest this exact read. */
+async function readIdempotencyReplay(
 	configuration: SharingResourceConfiguration,
 	context: TenantContext,
 	command: CapturedSharingCommand,
 	idempotencyFingerprint: string,
-) {
-	return configuration.adapter.readMutationIdempotency({
+	ports?: MutationPorts,
+): Promise<ReadMutationIdempotencyResult> {
+	const bound = boundInvocationActive();
+	if (bound) clearBoundProof(configuration.adapter);
+	const replay = captureReplayResult(
+		ports
+			? await ports.readReplay(configuration, context, command, idempotencyFingerprint)
+			: await readAdapterReplay(configuration, context, command, idempotencyFingerprint),
+	);
+	if (bound && replay.status === "already_applied")
+		requireBoundProof(configuration.adapter, ["replay"], replay.sharingRevision);
+	return replay;
+}
+
+const readAdapterReplay: MutationPorts["readReplay"] = (
+	configuration,
+	context,
+	command,
+	idempotencyFingerprint,
+) =>
+	configuration.adapter.readMutationIdempotency({
 		tenantId: context.tenantId,
 		resourceId: command.resource.id,
 		idempotencyKey: command.idempotencyKey,
 		idempotencyFingerprint,
 	});
-}
 
 /**
  * The read that produced `state` already expanded this snapshot's team closure. Apply that
@@ -537,6 +594,8 @@ function qualifyGraphPrincipal(
 	member: ResourceRef | undefined,
 ): TenantPrincipal {
 	const decision = graphSnapshotDecision(state);
+	if (boundInvocationActive() && (decision !== undefined || isUnqualifiedGraphSnapshot(state)))
+		throw new MembershipBridgeError("UNSUPPORTED_ROUTE", "groupGraph");
 	if (!decision) {
 		if (isUnqualifiedGraphSnapshot(state)) throw new HierarchyUnavailableError("lineage_invalid");
 		return principal;
@@ -1202,7 +1261,19 @@ async function applyPreparedMutation(
 		...(access.expectedPolicy ? { expectedPolicy: access.expectedPolicy } : {}),
 		...(access.policyVersion === undefined ? {} : { policyVersion: access.policyVersion }),
 	};
-	const applied = await ports.apply(configuration, bindMutationHooks(request, hooks));
+	const bound = boundInvocationActive();
+	if (bound) clearBoundProof(configuration.adapter);
+	const applied = captureApplyResult(
+		await ports.apply(configuration, bindMutationHooks(request, hooks)),
+	);
+	if (bound && applied.status === "applied")
+		requireBoundProof(configuration.adapter, ["write"], applied.sharingRevision);
+	if (bound && applied.status === "already_applied")
+		requireBoundProof(
+			configuration.adapter,
+			prepared.mutation.kind === "transferOwnership" ? ["replay", "noop"] : ["replay"],
+			applied.sharingRevision,
+		);
 	if (applied.status === "applied" || applied.status === "already_applied") {
 		return successfulMutation(applied, prepared.invitation, access.policyVersion);
 	}
@@ -1210,7 +1281,13 @@ async function applyPreparedMutation(
 		// Adapters also report an idempotency key already recorded under another fingerprint as a
 		// conflict, and that one is permanent: retrying would replay the whole attempt only to reach
 		// the same answer. Tell it apart from a revision race before the caller retries.
-		const replay = await ports.readReplay(configuration, context, command, idempotencyFingerprint);
+		const replay = await readIdempotencyReplay(
+			configuration,
+			context,
+			command,
+			idempotencyFingerprint,
+			ports,
+		);
 		if (replay.status === "conflict") return invalidMutation("CONFLICT");
 		if (replay.status === "already_applied") return successfulMutation(replay);
 		return undefined;
@@ -1266,7 +1343,7 @@ export function genericMutationPorts(access: SharingAccess): MutationPorts {
 			principal: TenantPrincipal,
 			member?: ResourceRef,
 		) => readState(context, resource, configuration, principal, member),
-		readReplay: readIdempotencyReplay,
+		readReplay: readAdapterReplay,
 		apply: (configuration: SharingResourceConfiguration, request: ApplyMutationRequest) =>
 			configuration.adapter.applyMutation(request),
 		preparation: undefined,
@@ -1312,7 +1389,7 @@ async function revisionPrecondition(
 ): Promise<SharingMutationResult | undefined> {
 	const expected = command.expectedSharingRevision;
 	if (expected === undefined || expected === authorizedSharingRevision) return undefined;
-	const replay = await ports.readReplay(configuration, context, command, fingerprint);
+	const replay = await readIdempotencyReplay(configuration, context, command, fingerprint, ports);
 	if (replay.status === "already_applied") return successfulMutation(replay);
 	if (replay.status === "conflict") return invalidMutation("CONFLICT");
 	return invalidMutation("SHARING_REVISION_CHANGED");
@@ -1327,7 +1404,17 @@ export async function attemptMutation(
 	fingerprint: string,
 	ports: MutationPorts = genericMutationPorts(execution.access),
 	hooks?: MutationTransactionHooks,
+	candidate?: InvitationCandidate,
 ): Promise<SharingMutationResult | undefined> {
+	// Each attempt starts with the command's own vector; replay and preflight routes verify it.
+	sealBoundPlan(
+		{
+			operation: command.kind,
+			...boundCommandPlan(command, context.actor),
+			idempotencyFingerprint: fingerprint,
+		},
+		{ openingCommand: true },
+	);
 	const resolved = await ports.principal(context, context.actor, "actor");
 	if (!resolved) return invalidMutation("NOT_TENANT_MEMBER");
 	const member = command.kind === "grantRole" ? undefined : memberSubjectOf(command, context.actor);
@@ -1386,7 +1473,7 @@ export async function attemptMutation(
 	);
 	if (authorization.kind === "replay") {
 		return authorization.finish(
-			await ports.readReplay(configuration, context, command, fingerprint),
+			await readIdempotencyReplay(configuration, context, command, fingerprint, ports),
 		);
 	}
 	if (authorization.result) return authorization.result;
@@ -1416,7 +1503,7 @@ export async function attemptMutation(
 	);
 	if (ceiling) {
 		// Older versions could commit a longer term. The actor-bound fingerprint proves this exact write.
-		const replay = await ports.readReplay(configuration, context, command, fingerprint);
+		const replay = await readIdempotencyReplay(configuration, context, command, fingerprint, ports);
 		return replay.status === "already_applied" ? successfulMutation(replay) : ceiling;
 	}
 	// Still the same turn: seal everything the post-preparation judgments use —
@@ -1471,6 +1558,8 @@ export async function attemptMutation(
 		new Date(instant),
 		ports.preparation,
 		checkRevision,
+		false,
+		candidate,
 	);
 	if ("code" in prepared && prepared.ok) return prepared;
 	if (!prepared.ok) {
@@ -1483,11 +1572,40 @@ export async function attemptMutation(
 			((command.kind === "grantRole" || command.kind === "changeRole") &&
 				prepared.code === "MEMBERSHIP_EXPIRY_INVALID")
 		) {
-			const replay = await ports.readReplay(configuration, context, command, fingerprint);
+			const replay = await readIdempotencyReplay(
+				configuration,
+				context,
+				command,
+				fingerprint,
+				ports,
+			);
 			if (replay.status === "already_applied") return successfulMutation(replay);
 			if (replay.status === "conflict") return invalidMutation("CONFLICT");
 		}
 		return prepared;
+	}
+	// Pin discovered parties before creator authority or a revision conflict can retry this attempt.
+	if (boundInvocationActive()) {
+		const stored = prepared.boundParties;
+		const plan = boundMutationPlan({
+			command,
+			actor: actorRef,
+			owner: ownerRef,
+			mutation: prepared.mutation,
+			creator: stored?.creator?.subject,
+			creatorPositive: stored?.creator?.positive ?? true,
+			invitationParties: stored,
+		});
+		if (plan === "refused") throw new MembershipBridgeError("UNSUPPORTED_ROUTE", "participants");
+		sealBoundPlan({
+			operation: command.kind,
+			...plan,
+			resource: command.resource,
+			idempotencyKey: command.idempotencyKey,
+			idempotencyFingerprint: fingerprint,
+			expectedResourceVersion: authorized.resourceVersion,
+			expectedSharingRevision: String(authorized.sharingRevision),
+		});
 	}
 	// The write and its audit event refer to the authorization instant, never
 	// to a `Date` preparation or its callbacks could have moved.
@@ -1606,9 +1724,11 @@ async function executeCapturedOnce(
 			hierarchy: hierarchyReadRuntime(access),
 			...(hooks ? { hooks } : {}),
 			// The ordinary planner bound to this command; the adapter runs it inside its writer
-			// transaction after the enrolled prefix, with transaction-bound ports only.
-			run: (io) =>
-				runEnrolledMutation(
+			// transaction after the enrolled prefix, with transaction-bound ports only. A
+			// membership-bound invocation refuses this alternate identity route before planning.
+			run: (io) => {
+				refuseBoundRoute("enrolled");
+				return runEnrolledMutation(
 					{
 						access,
 						context,
@@ -1626,17 +1746,23 @@ async function executeCapturedOnce(
 								ports,
 								hooks,
 							),
-						success: (replay) => successfulMutation(replay),
+						// The enrolled runner has already read and narrowed the replay status.
+						success: (replay) => successfulMutation(captureSuccess("already_applied", replay)),
 					},
 					io,
-				),
+				);
+			},
 		});
-		if (entered.kind === "enrolled") return entered.result;
-		if (entered.kind === "closed")
+		const { kind } = entered;
+		if (kind === "enrolled") {
+			refuseBoundRoute("enrolled");
+			return entered.result;
+		}
+		if (kind === "closed")
 			return invalidMutation(
 				command.kind === "acceptInvitation" ? "INVITATION_UNAVAILABLE" : "NOT_FOUND_OR_DENIED",
 			);
-		if (entered.kind !== "flat") throw new HierarchyUnavailableError("corrupt");
+		if (kind !== "flat") throw new HierarchyUnavailableError("corrupt");
 	}
 	let fingerprint: string | undefined;
 	if (access.expectedPolicy) {
@@ -1654,13 +1780,21 @@ async function executeCapturedOnce(
 	}
 	const invalid = validateMutationCommand(command, configuration, context.actor);
 	if (invalid) return invalid;
+	// Bound v1 keeps email invitations closed: refused before any token or secret exists.
+	if (command.kind === "issueInvitation" && command.recipient.type === "email")
+		refuseBoundRoute("emailInvitation");
 	if (fingerprint === undefined) {
 		fingerprint = access.callbacks.invitationTokens.digest(
 			commandFingerprintPayload(context, command),
 		);
 	}
+	// Retain only the candidate credentials. Authorization, timestamps and audit IDs are fresh.
+	const candidate: InvitationCandidate | undefined =
+		command.kind === "issueInvitation" ? {} : undefined;
 	for (let attempt = 0; attempt <= execution.retries; attempt += 1) {
 		remainingMutationBudget(hooks?.deadline);
+		// Fresh attempt state; the invocation's pins carry over unchanged and are never refreshed.
+		beginBoundAttempt();
 		const result = await attemptMutation(
 			execution,
 			context,
@@ -1669,6 +1803,7 @@ async function executeCapturedOnce(
 			fingerprint,
 			undefined,
 			hooks,
+			candidate,
 		);
 		if (result) return result;
 		// Only a revision conflict reaches here. Pause between attempts, never after the last.
@@ -1727,22 +1862,38 @@ export async function lookupCaptured(
 			!validOpaqueId(context.actor.id)
 		)
 			return lookupRefused("NOT_TENANT_MEMBER");
+		// Bound v1 keeps email invitations closed, also for a lookup.
+		if (command.kind === "issueInvitation" && command.recipient.type === "email")
+			refuseBoundRoute("emailInvitation");
+		const opening = { operation: command.kind, ...boundCommandPlan(command, context.actor) };
+		const options = {
+			openingCommand: true,
+			requireReceiptInvitation: command.kind === "issueInvitation",
+		};
+		sealBoundPlan(opening, options);
 		const principal = await principalFor(access, context);
 		if (!principal) return lookupRefused("NOT_TENANT_MEMBER");
 		const fingerprint = access.callbacks.invitationTokens.digest(
 			commandFingerprintPayload(context, command),
 		);
+		sealBoundPlan({ ...opening, idempotencyFingerprint: fingerprint }, options);
 		const adapter = configuration.adapter;
 		const read = adapter.lookupMutationIdempotency;
 		// The facade offers the lookup only when every resource adapter implements the pure read.
 		if (typeof read !== "function") throw new AdapterContractError();
-		const record = await read.call(adapter, {
-			tenantId: context.tenantId,
-			resourceId: command.resource.id,
-			idempotencyKey: command.idempotencyKey,
-			idempotencyFingerprint: fingerprint,
-		});
+		const bound = boundInvocationActive();
+		if (bound) clearBoundProof(adapter);
+		const record = captureReplayResult(
+			await read.call(adapter, {
+				tenantId: context.tenantId,
+				resourceId: command.resource.id,
+				idempotencyKey: command.idempotencyKey,
+				idempotencyFingerprint: fingerprint,
+			}),
+		);
 		if (record.status === "already_applied") {
+			// A bound committed answer needs the adapter's attested replay pass during this lookup.
+			if (bound) requireBoundProof(adapter, ["replay"], record.sharingRevision);
 			const replayed = successfulMutation(record);
 			if (!replayed.ok || replayed.code !== "ALREADY_APPLIED") throw new AdapterContractError();
 			return Object.freeze({
@@ -1760,7 +1911,15 @@ export async function lookupCaptured(
 		// An actor without access must get the same answer for another command's record as for an
 		// unused key, also when the access check itself cannot run (a read-only connection refusing
 		// its row locks, say): a check that fails answers as one that denies.
-		if (record.status === "conflict" && (await visible().catch(() => false)))
+		// A bridge refusal is never a denial: it propagates. A bound lookup propagates every failure
+		// of the check (operational, driver or bridge); only a completed check answers.
+		if (
+			record.status === "conflict" &&
+			(await visible().catch((error: unknown) => {
+				if (bound || error instanceof MembershipBridgeError) throw error;
+				return false;
+			}))
+		)
 			return Object.freeze({ status: "different_command" as const });
 		return Object.freeze({ status: "not_found" as const });
 	} catch (error) {
@@ -1777,7 +1936,7 @@ export async function lookupCaptured(
 	}
 }
 
-function lookupRefused(
+export function lookupRefused(
 	code: Extract<SharingMutationResult, { ok: false }>["code"],
 ): SharingExecutionLookupResult {
 	return Object.freeze({ status: "refused" as const, code });

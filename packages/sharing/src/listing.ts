@@ -1,6 +1,7 @@
 import { type AuthorizationDecision, prepareAssignments } from "@rolebook/core";
 import {
 	actionPermission,
+	assertFlatBoundSnapshot,
 	bindPrincipal,
 	canonicalOutcome,
 	captureResolvedPrincipal,
@@ -32,6 +33,16 @@ import {
 	bindingOf,
 	registerPageInheritance,
 } from "./hierarchy-runtime.js";
+import {
+	cursorBinding,
+	isBoundAccess,
+	MembershipBridgeError,
+	type MembershipCursorBinding,
+	type MembershipScope,
+	readPageScope,
+	releaseVeto,
+	scopeFor,
+} from "./membership-bridge.js";
 import { classifyEveryAction } from "./permissions.js";
 import {
 	anyActionCandidatePlan,
@@ -90,6 +101,7 @@ async function readCandidateStates(
 		...(hierarchy === undefined ? {} : { hierarchy }),
 	});
 	for (const state of snapshots) {
+		assertFlatBoundSnapshot(state);
 		if (
 			!requested.has(state.resourceId) ||
 			states.has(state.resourceId) ||
@@ -109,6 +121,13 @@ interface ListingRequest<TType extends string> {
 	readonly limit: number;
 	/** The adapter position opened from the caller's sealed cursor; `undefined` for a first page. */
 	readonly position: string | undefined;
+	/**
+	 * Membership-bound runtimes only: the caller's structurally checked cursor, opened inside the
+	 * page once its verified scope is known. Absent for organization runtimes, which opened it above.
+	 */
+	readonly cursor?: string | undefined;
+	/** The bound tail this page seals and opens under; absent for organization runtimes. */
+	readonly binding?: MembershipCursorBinding | undefined;
 	/** What the caller's cursor was, and the next cursor will be, sealed to. */
 	readonly scope: ListingCursorScope;
 	readonly configuration: SharingResourceConfiguration;
@@ -233,7 +252,7 @@ function captureCandidatePage(
 	});
 }
 
-function listingAction(access: SharingAccess, type: string, action: string) {
+export function listingAction(access: SharingAccess, type: string, action: string) {
 	const configuration = resourceConfiguration(access.resources, type);
 	if (!configuration) {
 		throw new AccessibleListingError(
@@ -284,10 +303,44 @@ function captureListingRequest<TType extends string>(
 	});
 	// A client cursor is a sealed adapter position bound to this tenant, actor, type, and action.
 	// It is opened here, before any callback; one that does not open throws InvalidCursorError,
-	// so nothing derived from a malformed, tampered, or foreign cursor reaches the adapter.
+	// so nothing derived from a malformed, tampered, or foreign cursor reaches the adapter. A bound
+	// runtime checks its structure here and authenticates it inside the page, under the verified
+	// generations, before any candidate read.
+	if (isBoundAccess(access)) {
+		if (input.cursor !== undefined) access.cursors.precheck(input.cursor);
+		return {
+			type: input.type,
+			limit: input.limit,
+			position: undefined,
+			cursor: input.cursor,
+			scope,
+			configuration,
+			permission,
+		};
+	}
 	const position =
 		input.cursor === undefined ? undefined : access.cursors.unseal(input.cursor, scope);
 	return { type: input.type, limit: input.limit, position, scope, configuration, permission };
+}
+
+/**
+ * Inside a bound page: the cursor binding from the page's verified scope, and the caller's cursor
+ * opened under it. Organization requests pass through with the position they opened earlier.
+ */
+function boundRequest<TRequest extends ListingRequest<string> | AccessRequest<string>>(
+	access: SharingAccess,
+	request: TRequest,
+	kind: "accessible" | "access",
+	page: ConsistentPage | undefined,
+	sealer: { unseal(cursor: unknown, scope: never, binding?: MembershipCursorBinding): string },
+): TRequest {
+	if (!page || !isBoundAccess(access)) return request;
+	const binding = cursorBinding(kind, readPageScope(page) as MembershipScope);
+	const position =
+		request.cursor === undefined
+			? undefined
+			: sealer.unseal(request.cursor, request.scope as never, binding);
+	return { ...request, position, binding };
 }
 
 /**
@@ -547,7 +600,7 @@ async function scanAccessiblePages<TType extends string>(
 		resources: scan.resources,
 		...(scan.exhausted || scan.position === undefined
 			? {}
-			: { nextCursor: access.cursors.seal(scan.position, request.scope) }),
+			: { nextCursor: access.cursors.seal(scan.position, request.scope, request.binding) }),
 		exhausted: scan.exhausted,
 		...(access.policyVersion === undefined ? {} : { policyVersion: access.policyVersion }),
 	});
@@ -626,15 +679,56 @@ export async function listAccessible<TType extends string>(
 	},
 	versioned?: VersionedListing,
 ): Promise<AccessiblePage<TType>> {
-	const request = captureListingRequest<TType>(access, context, value);
-	return strictPage(access, context, request.type, versioned, (runtime, configuration, principal) =>
-		principal
-			? scanAccessiblePages(runtime, context, { ...request, configuration }, principal)
-			: Object.freeze({
-					resources: Object.freeze([]),
-					exhausted: true,
-					...(runtime.policyVersion === undefined ? {} : { policyVersion: runtime.policyVersion }),
-				}),
+	return listAccessibleCaptured(
+		access,
+		context,
+		captureListingRequest<TType>(access, context, value),
+		versioned,
+	);
+}
+
+/**
+ * Membership-bound entry: every request-shape check and the cursor's structural check run now,
+ * synchronously, before the invocation starts; the returned call reads the captured request only.
+ */
+export function prepareListAccessible<TType extends string>(
+	access: SharingAccess,
+	context: TenantContext,
+	value: unknown,
+): () => Promise<AccessiblePage<TType>> {
+	const request = Object.freeze(captureListingRequest<TType>(access, context, value));
+	return () => listAccessibleCaptured(access, context, request, undefined);
+}
+
+function listAccessibleCaptured<TType extends string>(
+	access: SharingAccess,
+	context: TenantContext,
+	request: ListingRequest<TType>,
+	versioned: VersionedListing | undefined,
+): Promise<AccessiblePage<TType>> {
+	return strictPage(
+		access,
+		context,
+		request.type,
+		versioned,
+		(runtime, configuration, principal, page) =>
+			principal
+				? scanAccessiblePages(
+						runtime,
+						context,
+						{
+							...boundRequest(access, request, "accessible", page, access.cursors),
+							configuration,
+						},
+						principal,
+					)
+				: Object.freeze({
+						resources: Object.freeze([]),
+						exhausted: true,
+						...(runtime.policyVersion === undefined
+							? {}
+							: { policyVersion: runtime.policyVersion }),
+					}),
 	);
 }
 
@@ -642,6 +736,9 @@ interface AccessRequest<TType extends string> {
 	readonly type: TType;
 	readonly limit: number;
 	readonly position: string | undefined;
+	/** As `ListingRequest.cursor`: bound runtimes open it inside the page. */
+	readonly cursor?: string | undefined;
+	readonly binding?: MembershipCursorBinding | undefined;
 	readonly scope: AccessCursorScope;
 	readonly configuration: SharingResourceConfiguration;
 }
@@ -678,7 +775,12 @@ function captureAccessRequest<TType extends string>(
 		type,
 	});
 	// Sealed under its own label and bound to this tenant, actor, and type: a cursor that does not
-	// open, including any listAccessible() or audit cursor, throws InvalidCursorError here.
+	// open, including any listAccessible() or audit cursor, throws InvalidCursorError here. A bound
+	// runtime checks only its structure here and opens it inside the page.
+	if (isBoundAccess(access)) {
+		if (cursor !== undefined) access.accessCursors.precheck(cursor);
+		return { type, limit, position: undefined, cursor, scope, configuration };
+	}
 	const position = cursor === undefined ? undefined : access.accessCursors.unseal(cursor, scope);
 	return { type, limit, position, scope, configuration };
 }
@@ -718,23 +820,89 @@ export async function listAccessEvidence<TType extends string>(
 		readonly cursor?: string;
 	},
 	versioned?: VersionedListing,
-): Promise<{ readonly eligible: boolean; readonly page: AccessPage<string, TType> }> {
-	const request = captureAccessRequest<TType>(access, context, value);
+): Promise<{
+	readonly eligible: boolean;
+	readonly page: AccessPage<string, TType>;
+	/** Bound runtimes: the page's verified scope of the listed subject, when eligible. */
+	readonly scope?: MembershipScope;
+}> {
+	return accessEvidenceCaptured(
+		access,
+		context,
+		captureAccessRequest<TType>(access, context, value),
+		versioned,
+	);
+}
+
+/**
+ * Membership-bound `listAccess()` entry: request-shape and cursor structural checks run now,
+ * synchronously, before the invocation starts.
+ */
+export function prepareListAccess<TType extends string>(
+	access: SharingAccess,
+	context: TenantContext,
+	value: unknown,
+): () => Promise<AccessPage<string, TType>> {
+	const request = Object.freeze(captureAccessRequest<TType>(access, context, value));
+	return async () => (await accessEvidenceCaptured(access, context, request, undefined)).page;
+}
+
+function accessEvidenceCaptured<TType extends string>(
+	access: SharingAccess,
+	context: TenantContext,
+	request: AccessRequest<TType>,
+	versioned: VersionedListing | undefined,
+): Promise<{
+	readonly eligible: boolean;
+	readonly page: AccessPage<string, TType>;
+	readonly scope?: MembershipScope;
+}> {
 	return strictPage(
 		access,
 		context,
 		request.type,
 		versioned,
-		async (runtime, configuration, principal) =>
-			principal
-				? {
-						eligible: true,
-						page: await readAccessPage(runtime, context, { ...request, configuration }, principal),
-					}
-				: {
-						eligible: false,
-						page: Object.freeze({ resources: Object.freeze([]), exhausted: true }),
-					},
+		async (runtime, configuration, principal, page) => {
+			if (!principal)
+				return {
+					eligible: false,
+					page: Object.freeze({ resources: Object.freeze([]), exhausted: true }),
+				};
+			const bound = boundRequest(access, request, "access", page, access.accessCursors);
+			const scope = page && readPageScope(page);
+			return {
+				eligible: true,
+				page: await readAccessPage(runtime, context, { ...bound, configuration }, principal),
+				...(scope === undefined ? {} : { scope }),
+			};
+		},
+	);
+}
+
+/**
+ * Bound runtimes only: an identity-only strict page for `context.actor`, reading no candidate, so
+ * `listSubjectAccess` can authenticate a continuation under the subject's verified generation
+ * before it scans anything of the subject.
+ */
+export function listAccessScope(
+	access: SharingAccess,
+	context: TenantContext,
+	type: string,
+): Promise<{ readonly eligible: boolean; readonly scope?: MembershipScope }> {
+	if (!resourceConfiguration(access.resources, type))
+		throw new AccessibleListingError(
+			"UNKNOWN_RESOURCE_TYPE",
+			"type must be a resource type configured for sharing",
+		);
+	return strictPage(
+		access,
+		context,
+		type,
+		undefined,
+		(_runtime, _configuration, principal, page) => {
+			const scope = principal && page ? readPageScope(page) : undefined;
+			return scope === undefined ? { eligible: false } : { eligible: true, scope };
+		},
 	);
 }
 
@@ -847,26 +1015,49 @@ async function strictPage<T>(
 	let last: AccessListingUnavailableError["reason"] = "changed";
 	let everyUnrepresentable = true;
 	for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+		let observed: ObservedPolicy | undefined;
+		let scope: MembershipScope | undefined;
+		let value: T;
 		try {
 			const runPage = run as NonNullable<SharingAdapter["runConsistentPage"]>;
-			let observed: ObservedPolicy | undefined;
-			const value = await runPage.call<SharingAdapter, Parameters<typeof runPage<T>>, Promise<T>>(
+			value = await runPage.call<SharingAdapter, Parameters<typeof runPage<T>>, Promise<T>>(
 				adapter,
 				input,
 				(page: ConsistentPage) =>
-					decidePage(access, context, type, adapter, versioned, floor, page, operation, (seen) => {
-						observed = seen;
-					}),
+					decidePage(
+						access,
+						context,
+						type,
+						adapter,
+						versioned,
+						floor,
+						page,
+						operation,
+						(seen) => {
+							observed = seen;
+						},
+						(bound) => {
+							scope = bound;
+						},
+					),
 			);
-			// Only a sealed, returned page raises the floors.
-			if (versioned && observed) versioned.observe(context.tenantId, observed);
-			return value;
 		} catch (error) {
+			// A pin that changed within one bound invocation is terminal, never retried.
+			if (error instanceof MembershipBridgeError && error.code === "PIN_MISMATCH")
+				throw new AccessListingUnavailableError("changed");
 			if (!(error instanceof AccessListingUnavailableError)) throw error;
 			if (TERMINAL_REASONS.has(error.reason)) throw new AccessListingUnavailableError(error.reason);
 			last = error.reason;
 			everyUnrepresentable &&= error.reason === "unrepresentable_identity";
+			continue;
 		}
+		// Outside the page and its lease, and outside the retry: the veto-only release check of a
+		// bound page. It sees no page data; a veto or failure discards the whole page and ends the
+		// invocation, never a second page.
+		if (scope !== undefined) await releaseVeto(scope);
+		// Only a sealed, returned page raises the floors.
+		if (versioned && observed) versioned.observe(context.tenantId, observed);
+		return value;
 	}
 	throw new AccessListingUnavailableError(
 		everyUnrepresentable
@@ -904,6 +1095,7 @@ async function decidePage<T>(
 		page?: ConsistentPage,
 	) => T | Promise<T>,
 	observe: (state: ObservedPolicy) => void,
+	bind: (scope: MembershipScope | undefined) => void,
 ): Promise<T> {
 	const evaluatedAt = page.evaluatedAt;
 	if (!exactInstant(evaluatedAt)) pageUnavailable("snapshot_unavailable");
@@ -953,6 +1145,14 @@ async function decidePage<T>(
 		pageUnavailable("identity_evidence_missing");
 	// Whatever its eligibility: a valid ineligible principal is an empty page, a corrupt one is not.
 	validatePrincipalAgainstPolicy(runtime, page.principal);
+	// A bound runtime needs the page's verified scope for exactly this tenant and actor before any
+	// candidate read; an ineligible actor's empty page needs none.
+	if (isBoundAccess(access)) {
+		const scope = readPageScope(page);
+		if (principal && !scopeFor(scope, context.tenantId, context.actor))
+			pageUnavailable("identity_evidence_missing");
+		bind(principal ? scope : undefined);
+	}
 	const instant = Date.parse(evaluatedAt);
 	const scoped: SharingResourceConfiguration = Object.freeze({
 		...configuration,
@@ -1063,7 +1263,7 @@ async function readAccessPage<TType extends string>(
 		resources: scan.resources,
 		...(scan.exhausted || scan.position === undefined
 			? {}
-			: { nextCursor: access.accessCursors.seal(scan.position, request.scope) }),
+			: { nextCursor: access.accessCursors.seal(scan.position, request.scope, request.binding) }),
 		exhausted: scan.exhausted,
 	});
 }

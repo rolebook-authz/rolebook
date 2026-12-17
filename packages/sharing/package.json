@@ -1,7 +1,19 @@
 {
 	"name": "@rolebook/sharing",
 	"version": "2.0.0",
-	"description": "Tenant-scoped resource sharing built on Rolebook v4.",
+	"description": "Share individual resources with users and teams. Manage invitations, expiring access, ownership transfers and audit history with Rolebook.",
+	"keywords": [
+		"rolebook",
+		"authorization",
+		"access-control",
+		"resource-sharing",
+		"permissions",
+		"acl",
+		"multi-tenant",
+		"invitations",
+		"audit-log",
+		"typescript"
+	],
 	"type": "module",
 	"sideEffects": false,
 	"license": "Apache-2.0",

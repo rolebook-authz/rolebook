@@ -28,7 +28,7 @@ import {
 	validatePaths,
 } from "./policy";
 import { approvedRun, digest, fetchJson, inspectTarballs, lookupRun, versions } from "./registry";
-import { assertReviewed, clone, onMain, propose, tag, unchanged } from "./repositories";
+import { assertReviewed, clone, findPull, onMain, propose, tag, unchanged } from "./repositories";
 
 const root = join(import.meta.dir, "../..");
 type Snapshot = {
@@ -115,6 +115,7 @@ function recordCoreVersion(dir: string, plan: ReleasePlan) {
 
 export function applyRecord(dir: string, artifacts: string, date: string) {
 	const plan = read<ReleasePlan>(join(artifacts, "release-plan.json"));
+	git(dir, "update-index", "--refresh");
 	git(dir, "apply", "--index", "--whitespace=nowarn", join(artifacts, "release.patch"));
 	const files = git(dir, "diff", "--cached", "--name-only", "--no-renames", "-z")
 		.split("\0")
@@ -159,17 +160,32 @@ async function promoteSkills(tmp: string, source: string, snapshot: Snapshot) {
 	if (git(dir, "diff", "--cached", "--name-only")) {
 		if (Bun.semver.order(version, current) <= 0)
 			throw new Error("Bump skills/manifest.json and the skills guide before release");
+		const branch = `release/${name}`;
+		const headSha = git(source, "rev-parse", "HEAD");
+		let body = `Verified the [agent skills](https://rolebook.dev/docs/agents/skills) against the published npm packages. Source ${headSha}.`;
+		const prior = findPull(skills, branch);
+		const match =
+			prior?.state === "MERGED" && prior.mergeCommit
+				? /^Verified the \[agent skills\]\(https:\/\/rolebook\.dev\/docs\/agents\/skills\) against the published npm packages\. Source ([0-9a-f]{40})\.$/.exec(
+						prior.body.trim(),
+					)
+				: null;
+		if (prior && match?.[1]) {
+			const priorSource = requireSha(match[1]);
+			try {
+				git(source, "merge-base", "--is-ancestor", priorSource, headSha);
+				body = prior.body.trim();
+			} catch {
+				// Keep body anchored to headSha so propose() rejects an unrelated Source SHA.
+			}
+		}
 		commit = await propose(
 			dir,
 			skills,
 			snapshot.bundle,
-			`release/${name}`,
+			branch,
 			`Release Rolebook skills ${name}`,
-			`Verified the [agent skills](https://rolebook.dev/docs/agents/skills) against the published npm packages. Source ${git(
-				source,
-				"rev-parse",
-				"HEAD",
-			)}.`,
+			body,
 		);
 	} else onMain(dir, skills, commit);
 	tag(dir, skills, name, commit, commit, commit === snapshot.bundle);
@@ -466,9 +482,31 @@ export async function main(args: string[]) {
 				}) and update the [installation table](docs/site/installation.mdx).`,
 			);
 			tag(dir, core, `npm-${date}-${sha.slice(0, 12)}`, sha, record);
+			git(dir, "restore", "--source=HEAD", "--staged", "--worktree", "--", ".");
 			git(dir, "checkout", "--quiet", "--detach", record);
 		}
-		onMain(dir, core, record);
+		const latest = onMain(dir, core, record);
+		if (cmd === "resume" && latest !== record) {
+			assertReviewed(latest);
+			scan(dir, git(dir, "log", "--format=%B", "-p", `${record}..${latest}`), "surface");
+			const changed = git(dir, "diff", "--name-only", record, latest).split("\n").filter(Boolean);
+			if (
+				changed.some((path) =>
+					/^(src\/|packages\/[^/]+\/(src\/|package\.json)|\.github\/ci\/release-inventory\.json|\.changeset\/(?!README\.md$)[^/]+\.md$)/.test(
+						path,
+					),
+				)
+			)
+				throw new Error(
+					"Runtime, changesets or inventory changed after the release record. Review before continuing.",
+				);
+			git(dir, "checkout", "--quiet", "--detach", latest);
+			if (git(dir, "rev-parse", "HEAD") !== latest) throw new Error("Wrong checkout");
+			if (changed.some((path) => path === "bun.lock" || path.endsWith("package.json")))
+				run(dir, ["bun", "ci"]);
+			run(dir, ["bun", "run", "verify:docs"]);
+			record = latest;
+		}
 		const bundle = await promoteSkills(tmp, dir, snapshot);
 		await promoteSite(tmp, dir, snapshot, record, bundle);
 		console.log("Promotion verified", record, bundle);
