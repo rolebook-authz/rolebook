@@ -742,9 +742,12 @@ describePg("phase refusals and precedence", () => {
 
 	test("budget: unrelated tables beyond it are filtered in SQL; candidates beyond theirs refuse", async () => {
 		const w = await world();
-		await w.pool.query(
-			"DO $$ BEGIN FOR i IN 0..4096 LOOP EXECUTE pg_catalog.format('CREATE TABLE public.app_%s (id text)', i); END LOOP; END $$",
-		);
+		for (let start = 0; start <= 4096; start += 512) {
+			const end = Math.min(start + 511, 4096);
+			await w.pool.query(
+				`DO $$ BEGIN FOR i IN ${start}..${end} LOOP EXECUTE pg_catalog.format('CREATE TABLE public.app_%s (id text)', i); END LOOP; END $$`,
+			);
+		}
 		expect(await label(w)).toBe("match");
 		await w.pool.query(
 			"DO $$ BEGIN FOR i IN 0..128 LOOP EXECUTE pg_catalog.format('CREATE TABLE public.p%s_tenant_role_revision (id text)', i); END LOOP; END $$",
