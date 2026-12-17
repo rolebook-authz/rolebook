@@ -39,6 +39,28 @@ import {
 	ormBindingDatabaseKind,
 	PRISMA_LABELS,
 } from "./orm-binding.js";
+import {
+	bindPlugin,
+	boundClosed,
+	boundInit,
+	boundModeOf,
+	boundOperation,
+	boundScope,
+	boundSession,
+	checkModelCollisions,
+	createBinding,
+	isKitClosedError,
+	jsonResponse,
+	type KitModeOf,
+	type ModeCarrier,
+	type Mode,
+	type ResolvedAuthTables,
+	refuseBoundOnlyKeys,
+	report,
+	type ServerBinding,
+	type TenancyPluginOptions,
+	trustedOrigins,
+} from "./tenancy-server.js";
 
 /** The request header a client may send to refuse a request made for another actor. */
 export const EXPECTED_ACTOR_HEADER = "x-rolebook-actor";
@@ -127,21 +149,6 @@ async function sessionContext(
 	};
 }
 
-function trustedOrigins(ctx: EndpointContext): ReadonlySet<string> {
-	const origins = (ctx.context as { readonly trustedOrigins?: unknown }).trustedOrigins;
-	return new Set(
-		Array.isArray(origins) ? origins.filter((origin) => typeof origin === "string") : [],
-	);
-}
-
-function report(kit: AnyBetterAuthSharingKit, error: unknown, request: Request): void {
-	try {
-		void Promise.resolve(kit.onInternalError(error, request)).catch(() => {});
-	} catch {
-		// Diagnostics never replace the response.
-	}
-}
-
 /**
  * One Sharing operation, admitted here and answered by the shared core. Admission order: request
  * present, Rolebook CSRF, JSON content type, authoritative session with an active organization,
@@ -153,11 +160,14 @@ function operationEndpoint(
 	kit: AnyBetterAuthSharingKit,
 	operation: SharingOperation,
 	readiness: () => Promise<boolean>,
+	binding?: ServerBinding,
 ) {
 	return createAuthEndpoint(
 		`/rolebook/v1/${operation}`,
 		{ method: "POST", disableBody: true, metadata: { isAction: false } },
 		async (ctx): Promise<Response> => {
+			// A single or membership-table kit: the bound pipeline (`tenancy-server.ts`).
+			if (binding !== undefined) return boundOperation(binding, operation as never, ctx);
 			const headers = createResponseHeaders();
 			const request = ctx.request;
 			if (!(request instanceof Request))
@@ -215,11 +225,6 @@ function operationEndpoint(
 	);
 }
 
-/** A `KIT_CLOSED` refusal from a kit getter (`core`, `sharing`, `policyLabel()`). */
-function isKitClosedError(error: unknown): boolean {
-	return error instanceof RolebookConfigurationError && error.code === "KIT_CLOSED";
-}
-
 /** The exact schema-unavailable refusal, reported through the kit's internal-error hook. */
 function unavailable(kit: AnyBetterAuthSharingKit, request: Request, headers: Headers): Response {
 	report(kit, unavailableReason(kit), request);
@@ -238,12 +243,6 @@ function unavailableReason(kit: AnyBetterAuthSharingKit): Error {
 	return new Error("Rolebook sharing tables are missing; run getRolebookMigrations(auth).apply()");
 }
 
-function jsonResponse(status: number, body: unknown): Response {
-	const headers = createResponseHeaders();
-	headers.set("content-type", "application/json; charset=utf-8");
-	return new Response(JSON.stringify(body), { status, headers });
-}
-
 /**
  * `GET /rolebook/scope`: who the authoritative session is, in which organization, under which
  * policy. It ignores the expected-scope headers, so a client holding a stale scope can always
@@ -252,11 +251,16 @@ function jsonResponse(status: number, body: unknown): Response {
  * versioned kit that is not initialized, is closed, or whose readiness probe fails or rejects
  * answers `503 SHARING_SCHEMA_UNAVAILABLE`.
  */
-function scopeEndpoint(kit: AnyBetterAuthSharingKit, readiness: () => Promise<boolean>) {
+function scopeEndpoint(
+	kit: AnyBetterAuthSharingKit,
+	readiness: () => Promise<boolean>,
+	binding?: ServerBinding,
+) {
 	return createAuthEndpoint(
 		"/rolebook/scope",
 		{ method: "GET", disableBody: true, metadata: { isAction: false } },
 		async (ctx): Promise<Response> => {
+			if (binding !== undefined) return boundScope(binding, ctx);
 			const headers = createResponseHeaders();
 			const request = ctx.request;
 			if (!(request instanceof Request))
@@ -311,11 +315,15 @@ function scopeEndpoint(kit: AnyBetterAuthSharingKit, readiness: () => Promise<bo
  * for `getRolebook(auth).forRequest()`. It is this plugin's own endpoint, so no other plugin's
  * replacement of `getSession` (a `customSession` projection) can choose the actor or the tenant.
  */
-function sessionEndpoint() {
+function sessionEndpoint(binding?: ServerBinding) {
 	return createAuthEndpoint(
 		"/rolebook/session",
 		{ method: "GET", metadata: { SERVER_ONLY: true, isAction: false } },
-		async (ctx) => (await sessionContext(ctx)) ?? null,
+		async (ctx) => {
+			// A bound kit answers a sealed `{ actor }` that only its own helper can open once.
+			if (binding !== undefined) return boundSession(binding, ctx) as Promise<never>;
+			return (await sessionContext(ctx)) ?? null;
+		},
 	);
 }
 
@@ -416,18 +424,6 @@ function isAdapter(database: unknown): boolean {
 		(typeof database === "object" && database !== null && "updateMany" in database)
 	);
 }
-
-/** Better Auth's resolved tables (`ctx.tables`): each model's `modelName` and its fields' names. */
-type ResolvedAuthTables = Readonly<
-	Record<
-		string,
-		| {
-				readonly modelName?: unknown;
-				readonly fields?: Readonly<Record<string, { readonly fieldName?: unknown }>>;
-		  }
-		| undefined
-	>
->;
 
 /**
  * A Kysely kit with delegated operations: the tables and columns its membership fence and identity
@@ -574,20 +570,25 @@ export function rolebook<TKit extends AnyBetterAuthSharingKit>(
 	kit: TKit,
 	options: RolebookPluginOptions = {},
 ) {
-	if (!isKit(kit))
+	// A single or membership-table kit is registered only in the tenancy registry (private).
+	const boundMode = boundModeOf(kit);
+	if (!isKit(kit) && boundMode === undefined)
 		throw new RolebookConfigurationError(
 			"FOREIGN_KIT",
 			"rolebook(kit) requires a kit from createBetterAuthSharing(), createPostgresBetterAuthSharing(), createSqliteBetterAuthSharing(), createDrizzleBetterAuthSharing() or createPrismaBetterAuthSharing()",
 		);
-	const memberRemoval = options?.memberRemoval ?? "revoke";
+	if (boundMode === undefined) refuseBoundOnlyKeys(options);
+	const memberRemoval = boundMode === undefined ? (options?.memberRemoval ?? "revoke") : "retain";
 	if (memberRemoval !== "revoke" && memberRemoval !== "retain")
 		throw new TypeError('options.memberRemoval must be "revoke" or "retain"');
+	const closed =
+		boundMode === undefined ? (): boolean => kitClosed(kit) : (): boolean => boundClosed(kit);
 	// Readiness is checked on every admission. Only a probe still in flight is shared (concurrent
 	// requests await the same answer); no answer, positive or negative, outlives it, so a kit that
 	// closes or loses its tables after serving requests is refused from then on.
 	let probing: Promise<boolean> | undefined;
 	const readiness = (): Promise<boolean> => {
-		if (kitClosed(kit)) return Promise.resolve(false);
+		if (closed()) return Promise.resolve(false);
 		if (probing !== undefined) return probing;
 		const attempt = Promise.resolve()
 			.then(() => kit.ready())
@@ -597,27 +598,33 @@ export function rolebook<TKit extends AnyBetterAuthSharingKit>(
 		probing = attempt;
 		return attempt;
 	};
+	// The options of a bound kit, captured once into this plugin object's frozen binding.
+	const binding =
+		boundMode === undefined ? undefined : createBinding(kit, boundMode, options, readiness);
 	const endpoints = {} as Record<string, unknown>;
 	for (const operation of Object.keys(OPERATION_KEYS) as (keyof typeof OPERATION_KEYS)[])
-		endpoints[OPERATION_KEYS[operation]] = operationEndpoint(kit, operation, readiness);
-	if (kit.delegated !== undefined)
+		endpoints[OPERATION_KEYS[operation]] = operationEndpoint(kit, operation, readiness, binding);
+	if (binding === undefined && kit.delegated !== undefined)
 		for (const operation of Object.keys(DELEGATED_KEYS) as (keyof typeof DELEGATED_KEYS)[])
 			endpoints[DELEGATED_KEYS[operation]] = operationEndpoint(
 				kit,
 				`sharing.delegated.${operation}`,
 				readiness,
 			);
-	endpoints.rolebookScope = scopeEndpoint(kit, readiness);
-	endpoints.rolebookSession = sessionEndpoint();
+	endpoints.rolebookScope = scopeEndpoint(kit, readiness, binding);
+	endpoints.rolebookSession = sessionEndpoint(binding);
 	const ownModels = new Set(Object.values(kit.schema).map((model) => model.modelName));
 	// Each member-removal path's genuine operation ids, recorded by `init` for the hook.
 	const removalOperations = new Map<string, ReadonlySet<unknown>>();
-	return {
+	const plugin = {
 		id: PLUGIN_ID,
 		schema: kit.schema,
 		endpoints: endpoints as RolebookEndpoints,
 		hooks: {
-			after: memberRemoval === "revoke" ? [memberRemovalHook(kit, removalOperations)] : [],
+			after:
+				binding === undefined && memberRemoval === "revoke"
+					? [memberRemovalHook(kit, removalOperations)]
+					: [],
 		},
 		options: { kit } as { readonly kit: TKit },
 		rateLimit: [
@@ -633,6 +640,10 @@ export function rolebook<TKit extends AnyBetterAuthSharingKit>(
 			},
 		],
 		init(ctx) {
+			if (binding !== undefined) {
+				boundInit(binding, ctx as never, ownModels);
+				return;
+			}
 			const database = ctx.options.database as unknown;
 			const orm = kitOrmBinding(kit);
 			const stateless = () =>
@@ -756,18 +767,11 @@ export function rolebook<TKit extends AnyBetterAuthSharingKit>(
 			if (orm !== undefined) checkOrmModels(orm, ctx.tables as never);
 			else if (kit.delegated !== undefined)
 				checkDelegatedModels(kitBetterAuthTables(kit), ctx.tables as ResolvedAuthTables);
-			for (const [key, table] of Object.entries(
-				ctx.tables as Record<string, { modelName?: unknown }>,
-			)) {
-				if (key in kit.schema) continue;
-				if (typeof table.modelName === "string" && ownModels.has(table.modelName))
-					throw new RolebookConfigurationError(
-						"MODEL_NAME_COLLISION",
-						`Better Auth model "${key}" uses the Rolebook table name "${table.modelName}"`,
-					);
-			}
+			checkModelCollisions(kit.schema, ownModels, ctx.tables as ResolvedAuthTables);
 		},
 	} satisfies BetterAuthPlugin;
+	if (binding !== undefined) bindPlugin(plugin, binding);
+	return plugin;
 }
 
 /**
@@ -776,3 +780,17 @@ export function rolebook<TKit extends AnyBetterAuthSharingKit>(
  */
 export type RolebookPlugin<TKit extends AnyBetterAuthSharingKit = AnyBetterAuthSharingKit> =
 	ReturnType<typeof rolebook<TKit>>;
+
+/**
+ * Internal (no package export): `rolebook` under its private tenancy type. The options are derived
+ * from the kit's mode alone: `memberRemoval` for an organization kit, `authorizeReconciliation` for
+ * a bound kit, and `resolveTenant` only for a `membership-table` kit. The same runtime function.
+ */
+export const rolebookTenancy = rolebook as <K extends AnyBetterAuthSharingKit>(
+	kit: K,
+	...options: [] | [TenancyPluginOptions<KitModeOf<K>>]
+) => TenancyPlugin<K, KitModeOf<K>>;
+
+/** Internal: a plugin typed with its kit's tenancy mode (a declaration-only marker). */
+export type TenancyPlugin<K extends AnyBetterAuthSharingKit, M extends Mode> = RolebookPlugin<K> &
+	ModeCarrier<M>;

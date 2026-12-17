@@ -21,6 +21,16 @@ import {
 	type RolebookMigrationPlan,
 } from "./factory.js";
 import { BETTER_AUTH_SUBJECT_TYPE } from "./plugin.js";
+import {
+	bindingOf,
+	boundForRequest,
+	boundInitialized,
+	boundModeOf,
+	type ModeOf,
+	ROUTE_ONLY_MEMBERSHIP_TABLE,
+	type ServerBinding,
+	type TenancyForRequest,
+} from "./tenancy-server.js";
 
 /** The parts of a Better Auth instance the helpers read. */
 export interface RolebookAuthLike {
@@ -71,7 +81,14 @@ export type ExtractBetterAuthResources<TAuth> = TAuth extends {
 			: SharingResourceConfigurations
 	: SharingResourceConfigurations;
 
-function kitOf(auth: RolebookAuthLike): AnyBetterAuthSharingKit {
+/**
+ * The `rolebook()` plugin entry's kit and, for a single or membership-table kit, the binding of
+ * that very plugin object (a hand-built entry carrying a bound kit is foreign).
+ */
+function pluginOf(auth: RolebookAuthLike): {
+	readonly kit: AnyBetterAuthSharingKit;
+	readonly binding: ServerBinding | undefined;
+} {
 	const plugin = (auth?.options?.plugins ?? []).find(
 		(candidate): candidate is { id: string; options: { kit: AnyBetterAuthSharingKit } } =>
 			typeof candidate === "object" &&
@@ -79,12 +96,14 @@ function kitOf(auth: RolebookAuthLike): AnyBetterAuthSharingKit {
 			(candidate as { id?: unknown }).id === "rolebook",
 	);
 	if (plugin === undefined) throw new TypeError("auth has no rolebook() plugin");
-	if (!isKit(plugin.options?.kit))
+	const kit = plugin.options?.kit;
+	const binding = boundModeOf(kit) === undefined ? undefined : bindingOf(plugin);
+	if (!isKit(kit) && (binding === undefined || binding.kit !== kit))
 		throw new RolebookConfigurationError(
 			"FOREIGN_KIT",
 			"the rolebook() plugin does not carry a kit from createBetterAuthSharing()",
 		);
-	return plugin.options.kit;
+	return { kit, binding };
 }
 
 /**
@@ -97,12 +116,14 @@ function kitOf(auth: RolebookAuthLike): AnyBetterAuthSharingKit {
  * with a `TypeError` when it is a Drizzle or Prisma kit.
  */
 export function getRolebookMigrations(auth: RolebookAuthLike): RolebookMigrationPlan {
-	const kit = kitOf(auth);
+	const { kit, binding } = pluginOf(auth);
 	const migrations = kit.migrations;
 	const context = (auth as { readonly $context?: unknown }).$context;
 	// A structural instance without `$context` on a Kysely kit: the kit's own plan, as in 1.x. The
-	// Drizzle and Prisma kits' init checks gate their DDL, so they need it (`run` refuses below).
-	if (context === undefined && kitOrmBinding(kit) === undefined) return migrations;
+	// Drizzle and Prisma kits' init checks gate their DDL, so they need it (`run` refuses below), and
+	// so does a single or membership-table kit: its DDL waits for its own successful bound init.
+	if (context === undefined && kitOrmBinding(kit) === undefined && binding === undefined)
+		return migrations;
 	const run = async (): Promise<void> => {
 		if (
 			(typeof context !== "object" && typeof context !== "function") ||
@@ -115,6 +136,10 @@ export function getRolebookMigrations(auth: RolebookAuthLike): RolebookMigration
 		// This instance's own initialization first: another Better Auth instance on the same kit
 		// that is already applying never stands in for it.
 		await context;
+		if (binding !== undefined && !boundInitialized(binding))
+			throw new TypeError(
+				"rolebook(kit) has not initialized on this Better Auth instance; no Rolebook DDL runs",
+			);
 		let shared = APPLYING.get(migrations);
 		if (shared === undefined) {
 			shared = migrations.apply().finally(() => APPLYING.delete(migrations));
@@ -166,47 +191,70 @@ export function getRolebook<TAuth extends RolebookAuthLike>(
 ): {
 	forRequest(headers: Headers): Promise<RolebookRequestScope<ExtractBetterAuthResources<TAuth>>>;
 } {
-	const kit = kitOf(auth);
+	const { kit, binding } = pluginOf(auth);
 	return Object.freeze({
-		async forRequest(
+		forRequest(
 			headers: Headers,
+			...route: unknown[]
 		): Promise<RolebookRequestScope<ExtractBetterAuthResources<TAuth>>> {
-			// Not `auth.api.getSession`: a `customSession` plugin replaces that endpoint, and its
-			// projection must not choose the actor or the tenant.
-			const read = (auth.api as { readonly rolebookSession?: unknown }).rolebookSession;
-			if (typeof read !== "function") throw new TypeError("auth has no rolebook() plugin");
-			const result = (await (read as (input: { headers: Headers }) => Promise<unknown>)({
-				headers,
-			})) as { readonly actor?: unknown; readonly tenant?: unknown } | null | undefined;
-			const actor = result?.actor;
-			const tenant = result?.tenant;
-			if (
-				typeof actor !== "string" ||
-				actor.length === 0 ||
-				typeof tenant !== "string" ||
-				tenant.length === 0
-			)
-				throw new RolebookUnauthenticatedError();
-			// A versioned kit serves Sharing only once `apply()` has initialized it, and never after
-			// close: refuse with the typed configuration error before any Rolebook call.
-			const lifecycle = kitLifecycle(kit);
-			if (lifecycle.versioned && lifecycle.state !== "ready")
-				throw lifecycle.state === "closed" ? kitClosedError() : migrationsPendingError();
-			const context: TenantContext = Object.freeze({
-				tenantId: tenant,
-				actor: Object.freeze({ type: BETTER_AUTH_SUBJECT_TYPE, id: actor }),
-			});
-			const tenantSharing = () =>
-				kit.sharing.forTenant(context) as TenantSharing<ExtractBetterAuthResources<TAuth>>;
-			return Object.freeze({
-				actor,
-				tenant,
-				async can(resource: ResourceKey, action: string): Promise<boolean> {
-					const decision = await tenantSharing().authorize({ resource, action } as never);
-					return (decision as { readonly allowed?: unknown }).allowed === true;
-				},
-				forTenant: tenantSharing,
-			});
+			// A single or membership-table kit: the bound helper (`tenancy-server.ts`).
+			if (binding !== undefined) return boundForRequest(auth, binding, headers, route) as never;
+			// The second argument selects a tenant only on a membership-table kit.
+			if (route.length > 0) return Promise.reject(new TypeError(ROUTE_ONLY_MEMBERSHIP_TABLE));
+			return organizationForRequest(headers);
 		},
 	});
+	async function organizationForRequest(
+		headers: Headers,
+	): Promise<RolebookRequestScope<ExtractBetterAuthResources<TAuth>>> {
+		// Not `auth.api.getSession`: a `customSession` plugin replaces that endpoint, and its
+		// projection must not choose the actor or the tenant.
+		const read = (auth.api as { readonly rolebookSession?: unknown }).rolebookSession;
+		if (typeof read !== "function") throw new TypeError("auth has no rolebook() plugin");
+		const result = (await (read as (input: { headers: Headers }) => Promise<unknown>)({
+			headers,
+		})) as { readonly actor?: unknown; readonly tenant?: unknown } | null | undefined;
+		const actor = result?.actor;
+		const tenant = result?.tenant;
+		if (
+			typeof actor !== "string" ||
+			actor.length === 0 ||
+			typeof tenant !== "string" ||
+			tenant.length === 0
+		)
+			throw new RolebookUnauthenticatedError();
+		// A versioned kit serves Sharing only once `apply()` has initialized it, and never after
+		// close: refuse with the typed configuration error before any Rolebook call.
+		const lifecycle = kitLifecycle(kit);
+		if (lifecycle.versioned && lifecycle.state !== "ready")
+			throw lifecycle.state === "closed" ? kitClosedError() : migrationsPendingError();
+		const context: TenantContext = Object.freeze({
+			tenantId: tenant,
+			actor: Object.freeze({ type: BETTER_AUTH_SUBJECT_TYPE, id: actor }),
+		});
+		const tenantSharing = () =>
+			kit.sharing.forTenant(context) as TenantSharing<ExtractBetterAuthResources<TAuth>>;
+		return Object.freeze({
+			actor,
+			tenant,
+			async can(resource: ResourceKey, action: string): Promise<boolean> {
+				const decision = await tenantSharing().authorize({ resource, action } as never);
+				return (decision as { readonly allowed?: unknown }).allowed === true;
+			},
+			forTenant: tenantSharing,
+		});
+	}
 }
+
+/**
+ * Internal (no package export): `getRolebook` under its private tenancy type. `forRequest(headers,
+ * { tenantId })` type-checks only for a `membership-table` plugin; the same runtime function.
+ */
+export const getRolebookTenancy = getRolebook as <TAuth extends RolebookAuthLike>(
+	auth: TAuth,
+) => {
+	readonly forRequest: TenancyForRequest<
+		ModeOf<TAuth>,
+		Promise<RolebookRequestScope<ExtractBetterAuthResources<TAuth>>>
+	>;
+};
