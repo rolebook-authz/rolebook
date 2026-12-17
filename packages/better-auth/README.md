@@ -490,6 +490,13 @@ const auth = betterAuth({ database, plugins: [organization(), rolebook(kit)] });
   worker connections (`@rolebook/sharing-sqlite/bun-query`); no Better Auth statement can join a
   Rolebook transaction or the reverse. Readiness also checks that those connections open the
   verified file.
+- **Your own statements.** Better Auth runs some of its own work, sign-up for one, in a transaction
+  on the connection you give it. A statement your application runs directly on that same `Database`
+  object in the meantime joins that transaction: it returns normally and is discarded if Better
+  Auth rolls back, for example when a database hook throws. This is Better Auth's behavior
+  (observed on 1.7.29) and does not involve Rolebook's worker connections. Open a second
+  `new Database(path)` for your application's requests, with `PRAGMA foreign_keys = ON` and
+  `busy_timeout = 0` on it too.
 - **Contention.** With `busy_timeout = 0`, a write that meets the other connection's open write
   transaction fails instead of waiting on the lock. Better Auth reports its own write error (for
   example `422 FAILED_TO_CREATE_USER` on sign-up). A conflicting Rolebook core-storage operation fails

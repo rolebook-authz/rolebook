@@ -21,9 +21,12 @@ import {
 import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
 import { trustedResource } from "@rolebook/core";
 
-const database = new Database(process.env.DATABASE_PATH ?? "app.db");
-database.run("PRAGMA journal_mode = WAL");
-export const sqliteExecutor = createBunSqliteExecutor(database);
+// The executor gets a connection of its own. Never run application statements on it: they
+// would join an open sharing transaction and be lost when it rolls back.
+export const sqliteExecutor = createBunSqliteExecutor(
+	() => new Database(process.env.DATABASE_PATH ?? "app.db"),
+);
+await sqliteExecutor.query("PRAGMA journal_mode = WAL");
 
 const projectResource = {
 	resourceType: "project",
