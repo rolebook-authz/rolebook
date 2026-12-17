@@ -1316,6 +1316,35 @@ export interface BoundArm {
 	onClose(): void;
 	/** An ORM proof to repeat immediately before migration DDL, if any. */
 	readonly beforeApply: (() => Promise<void>) | undefined;
+	/** The relations outside Sharing that migrations and readiness check. */
+	readonly relations: BoundRelations;
+}
+
+/** The bound kit's own relations beyond its Sharing tables, as readiness and migrations see them. */
+export interface BoundRelations {
+	/**
+	 * PostgreSQL built-in kits: Better Auth's user table as its queries name it (bare, through the
+	 * pool's `search_path`) and as the kit qualifies it; the two must be one relation. `undefined`
+	 * on SQLite and for ORM kits, which qualify every table.
+	 */
+	readonly user: { readonly bare: string; readonly qualified: string } | undefined;
+	/** The three ledger tables: PostgreSQL qualified SQL, SQLite `main` names. */
+	readonly ledger: readonly string[];
+	/** SQLite: the names no TEMP table or view may shadow (the user and ledger tables). */
+	readonly shadowed: readonly string[];
+}
+
+/** Whether `user.bare` resolves, through this connection's `search_path`, to `user.qualified`. */
+async function liveUserMatches(
+	executor: Pick<ParameterizedSqlExecutor, "query">,
+	user: BoundRelations["user"],
+): Promise<boolean> {
+	if (user === undefined) return true;
+	const { rows } = await executor.query<{ readonly same?: unknown }>(
+		"SELECT COALESCE(pg_catalog.to_regclass($1::pg_catalog.text) = pg_catalog.to_regclass($2::pg_catalog.text), false) AS same",
+		[user.bare, user.qualified],
+	);
+	return rows[0]?.same === true;
 }
 
 /** Bound arms sealed by the composition root, by identity. */
@@ -2892,12 +2921,21 @@ async function buildBound(
 		}
 		const steps = given.flatMap(([, descriptor]) => pg.createResourceSharingMigrations(descriptor));
 		const tableList = [...names].map((name) => quote(name));
+		const { user, ledger } = arm.relations;
 		return {
 			adapters,
 			migrations: plan(
 				"postgres",
 				steps,
-				() => pg.applyPostgresMigrations(executor, steps),
+				async () => {
+					// Better Auth's own queries name the user table bare: it must be the kit's one.
+					if (!(await liveUserMatches(executor, user)))
+						throw new RolebookConfigurationError(
+							"IDENTITY_SCHEMA_MISMATCH",
+							`Better Auth's user table ${user?.bare}, resolved through the pool's search_path, is not ${user?.qualified}; the kit would read other users than Better Auth writes`,
+						);
+					await pg.applyPostgresMigrations(executor, steps);
+				},
 				(dropAudit) =>
 					given.flatMap(([, descriptor]) =>
 						pg.createResourceSharingRollbackMigrations(descriptor, { dropAudit }),
@@ -2912,7 +2950,14 @@ async function buildBound(
 					);
 					if (rows[0]?.present !== true) return false;
 				}
-				return true;
+				for (const name of ledger) {
+					const { rows } = await executor.query<{ readonly present?: unknown }>(
+						"SELECT pg_catalog.to_regclass($1::pg_catalog.text) IS NOT NULL AS present",
+						[name],
+					);
+					if (rows[0]?.present !== true) return false;
+				}
+				return liveUserMatches(executor, user);
 			},
 			close: async () => {},
 			closed: neverClosed,
@@ -2980,7 +3025,21 @@ async function buildBound(
 				);
 				if (rows.length !== 1) return false;
 			}
-			return true;
+			const { ledger, shadowed } = arm.relations;
+			for (const name of ledger) {
+				const { rows } = await executor.query(
+					"SELECT 1 AS present FROM main.sqlite_master WHERE type = 'table' AND name = ?",
+					[name],
+				);
+				if (rows.length !== 1) return false;
+			}
+			// TEMP objects are per connection: Better Auth's raw connection and the kit's own.
+			const shadow =
+				"SELECT 1 AS present FROM temp.sqlite_master WHERE type IN ('table', 'view') AND name COLLATE NOCASE IN (SELECT value FROM json_each(?)) LIMIT 1";
+			const list = JSON.stringify(shadowed);
+			const { rows } = await executor.query(shadow, [list]);
+			if (rows.length !== 0) return false;
+			return file.raw.query(shadow).get(list as never) == null;
 		},
 		close,
 		closed,

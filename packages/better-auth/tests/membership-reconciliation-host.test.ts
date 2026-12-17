@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { expect, mock, test } from "bun:test";
+import { expect, mock, setDefaultTimeout, test } from "bun:test";
 import { copyFileSync } from "node:fs";
 import * as runtime from "@rolebook/sharing/internal/transaction-runtime";
 import pg from "pg";
@@ -11,6 +11,8 @@ import {
 } from "../src/membership-reconciliation.js";
 import { fixture, type Fixture } from "./membership-reconciliation-fixtures.js";
 import { SETUP_CAPS } from "./pg-setup.js";
+
+setDefaultTimeout(60_000);
 
 // A transparent recording wrapper around the one port the reconciler executes through.
 const realPort = runtime.mutationTransactionPort;

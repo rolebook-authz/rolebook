@@ -73,6 +73,48 @@ export function digest(domain: string, fields: Iterable<string | null>) {
 export function table(r: Pick<CatalogRelation, "schema" | "name">) {
 	return `${quote(r.schema)}.${quote(r.name)}`;
 }
+/**
+ * One sealed relation: Rolebook-owned (`columns` `null`, every column and attachment sealed) or
+ * application-owned (`content === "application_data"`), sealed through exactly the columns
+ * Rolebook reads: the source user's ID, incarnation and eligibility column; the membership's
+ * tenant, subject, tenure and eligibility column; a resource's tenant, ID, resource-version and
+ * sharing-revision columns.
+ */
+export interface SealedRelation {
+	readonly schema: string;
+	readonly name: string;
+	readonly columns: readonly string[] | null;
+}
+
+export function sealedRelations(c: CapturedBinding): readonly SealedRelation[] {
+	const { user, membership } = c.source.configuration;
+	return c.catalog.relations.map((r) => {
+		if (r.content !== "application_data") return { schema: r.schema, name: r.name, columns: null };
+		let columns: (string | null | undefined)[];
+		if (r.role === "source_user") columns = [user.id, user.incarnation, user.eligibility?.column];
+		else if (r.role === "source_membership" && membership)
+			columns = [
+				membership.tenant,
+				membership.subject,
+				membership.tenure,
+				membership.eligibility?.column,
+			];
+		else {
+			const family = c.catalog.families.find((f) => f.family === r.family);
+			requireFact(r.role === "resource" && family);
+			const { storage } = family;
+			columns = [
+				storage.tenantColumn,
+				storage.idColumn,
+				storage.resourceVersionColumn,
+				storage.sharingRevisionColumn,
+			];
+		}
+		const names = [...new Set(columns.filter((n): n is string => typeof n === "string"))];
+		return { schema: r.schema, name: r.name, columns: names };
+	});
+}
+
 export interface Seal {
 	readonly epoch: string;
 	readonly layout: string;

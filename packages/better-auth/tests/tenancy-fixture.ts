@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { type ResourceRef, trustedResource } from "@rolebook/core";
 import type { TenantSharing } from "@rolebook/sharing";
 import { createPgExecutor } from "@rolebook/sharing-postgres";
+import { getMigrations } from "better-auth/db/migration";
 import pg from "pg";
 import { captureBinding } from "../src/membership-binding-config.js";
 import type { Row } from "../src/membership-evidence.js";
@@ -315,6 +316,36 @@ export interface WorldInput {
 	readonly options?: Record<string, unknown>;
 	/** Arm before `run` (default true). */
 	readonly armed?: boolean;
+	/**
+	 * Create the user table, with `session`, `account` and `verification`, through Better Auth's own
+	 * unmodified migrations instead of the fixture's minimal user table.
+	 */
+	readonly betterAuth?: boolean;
+	/** Extra application DDL after the application schema, before the kit is built. */
+	readonly prelude?: string;
+	/** PostgreSQL: the schema of Better Auth's tables (default `auth`). */
+	readonly authSchema?: string;
+	/** PostgreSQL: the kit's pool over the scratch database (default: `search_path` in `options`). */
+	readonly pool?: (url: string) => pg.Pool;
+	/** PostgreSQL: runs on the scratch database's URL before the kit's pool exists. */
+	readonly setup?: (url: string) => Promise<void>;
+	/** Runs after the seeds, immediately before enrollment, on the world's own connection. */
+	readonly beforeEnroll?: (query: Engine["query"]) => Promise<void>;
+}
+
+/** Better Auth's user fields the worlds bind: the incarnation and the eligibility column. */
+const BETTER_AUTH_FIELDS = {
+	user: {
+		additionalFields: {
+			incarnation: { type: "string", required: false },
+			active: { type: "boolean", required: false },
+		},
+	},
+} as const;
+
+/** Run Better Auth's own migrations for its core tables over `database`. */
+export async function betterAuthMigrations(database: unknown): Promise<void> {
+	await (await getMigrations({ database, ...BETTER_AUTH_FIELDS } as never)).runMigrations();
 }
 
 /** The selection a world uses by default for `tenant`. */
@@ -328,6 +359,8 @@ interface Engine {
 	readonly connection: unknown;
 	readonly options: Record<string, unknown>;
 	query(sql: string, values?: readonly unknown[]): Promise<Row[]>;
+	/** Better Auth's own user table: its required columns take values on insert. */
+	readonly betterAuth: boolean;
 	/** One owned offline transaction, as the operator's independent owner runs it. */
 	offline<T>(work: (q: InspectionQuery) => Promise<T>): Promise<T>;
 	version(): Promise<string>;
@@ -353,12 +386,16 @@ async function runWorld(
 		kit = await buildTenancyKit(engine.options, input.seams);
 		await kit.migrations.apply();
 		await engine.migrateLedger();
-		for (const [name, id] of Object.entries(USERS)) {
-			const active = mode === "single" ? name !== "outsider" : true;
-			await engine.query(
-				`INSERT INTO ${tables.user}(id, email, name, incarnation, active) VALUES (?, ?, ?, ?, ${active ? "TRUE" : "FALSE"})`,
+		const addUser = (id: string, name: string, active: boolean) =>
+			engine.query(
+				engine.betterAuth
+					? `INSERT INTO ${tables.user}(id, email, name, incarnation, active, "emailVerified", "createdAt", "updatedAt") VALUES (?, ?, ?, ?, ${active ? "TRUE" : "FALSE"}, FALSE, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`
+					: `INSERT INTO ${tables.user}(id, email, name, incarnation, active) VALUES (?, ?, ?, ?, ${active ? "TRUE" : "FALSE"})`,
 				[id, `${id}@example.test`, name, `inc-${id}`],
 			);
+		for (const [name, id] of Object.entries(USERS)) {
+			const active = mode === "single" ? name !== "outsider" : true;
+			await addUser(id, name, active);
 			if (mode === "membership-table" && name !== "outsider") {
 				const member = `INSERT INTO ${tables.membership}(tenant_id, user_id, tenure, status) VALUES (?, ?, ?, 'active')`;
 				await engine.query(member, [TENANT, id, `tenure-${id}`]);
@@ -367,6 +404,7 @@ async function runWorld(
 		}
 		const built = kit;
 		const operator = boundOperator(built);
+		await input.beforeEnroll?.((sql, values) => engine.query(sql, values));
 		const enrolled = await operator.enroll();
 		if (!enrolled.enrolled) throw new Error(`enrollment refused: ${enrolled.reason}`);
 		const captured = captureTenancyOptions(engine.options);
@@ -378,7 +416,12 @@ async function runWorld(
 				`SELECT tenant_id, subject_id, membership_incarnation AS tenure, user_incarnation AS account FROM ${tables.bindings}`,
 			);
 			const witness = enrollmentWitness(binding, rows);
-			const seal = await engine.offline((q) => planReconciliation(binding, EPOCH).arm(q, witness));
+			const seal = await engine.offline((q) =>
+				planReconciliation(binding, EPOCH, { bareUser: engine.dialect === "postgres" }).arm(
+					q,
+					witness,
+				),
+			);
 			const pinned = { ...seal };
 			operator.arm(pinned);
 			return pinned;
@@ -455,11 +498,7 @@ async function runWorld(
 						`INSERT INTO ${tables.membership}(tenant_id, user_id, tenure, status) VALUES (?, ?, ?, 'active')`,
 						[tenant, user, tenure],
 					),
-				addUser: (user) =>
-					membership(
-						`INSERT INTO ${tables.user}(id, email, name, incarnation, active) VALUES (?, ?, ?, ?, TRUE)`,
-						[user, `${user}@example.test`, user, `inc-${user}`],
-					),
+				addUser: (user) => addUser(user, user, true).then(() => undefined),
 				async deleteUser(user) {
 					if (mode === "membership-table")
 						await membership(`DELETE FROM ${tables.membership} WHERE user_id = ?`, [user]);
@@ -487,7 +526,12 @@ export async function withSqliteWorld(
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "rb-tenancy-")));
 	const path = join(dir, "main.db");
 	const db = new Database(path);
-	db.exec(`${SETTINGS};${schemaOf(input.mode)}`);
+	db.exec(SETTINGS);
+	if (input.betterAuth === true) {
+		await betterAuthMigrations(db);
+		db.exec(schemaOf(input.mode).split(";").slice(1).join(";"));
+	} else db.exec(schemaOf(input.mode));
+	if (input.prelude !== undefined) db.exec(input.prelude);
 	const all = async (sql: string, values: readonly unknown[] = []) => {
 		const statement = db.prepare(sql);
 		try {
@@ -508,6 +552,7 @@ export async function withSqliteWorld(
 					rec: "main.rblm_rec_",
 				},
 				connection: db,
+				betterAuth: input.betterAuth === true,
 				options: sqliteOptions(db, input.mode, input.options),
 				query: all,
 				async offline(work) {
@@ -543,12 +588,22 @@ export async function withPostgresWorld(
 	const { createScratchDatabase } = await import("./pg-setup.js");
 	const { dropScratchDatabase } = await import("./membership-reconciliation-fixtures.js");
 	const scratch = await createScratchDatabase(`tenancy_${crypto.randomUUID().replaceAll("-", "")}`);
-	// Sharing's own relations live in the catalog's sharing schema (`rolebook`), first on the path.
-	const pool = new pg.Pool({
-		connectionString: scratch.url,
-		max: 6,
-		options: "-c search_path=rolebook,pg_catalog",
-	});
+	const auth = input.authSchema ?? "auth";
+	try {
+		await input.setup?.(scratch.url);
+	} catch (error) {
+		await dropScratchDatabase(scratch);
+		throw error;
+	}
+	// Sharing's own relations live in the catalog's sharing schema (`rolebook`), first on the path;
+	// Better Auth's queries reach its bare user table through `auth`, as the kit checks live.
+	const pool =
+		input.pool?.(scratch.url) ??
+		new pg.Pool({
+			connectionString: scratch.url,
+			max: 6,
+			options: `-c search_path=rolebook,${auth},pg_catalog`,
+		});
 	const query = async (text: string, values: readonly unknown[] = []) => {
 		let index = 0;
 		return (
@@ -559,21 +614,41 @@ export async function withPostgresWorld(
 		).rows as Row[];
 	};
 	try {
+		const application = schemaOf(input.mode, "postgres").replace("auth.", `${auth}.`);
 		await pool.query(
-			`CREATE SCHEMA auth; CREATE SCHEMA app; CREATE SCHEMA org; CREATE SCHEMA ledger; CREATE SCHEMA rolebook; CREATE SCHEMA rolebook_membership; ${schemaOf(input.mode, "postgres")}`,
+			`${auth === "public" ? "" : `CREATE SCHEMA ${auth}; `}CREATE SCHEMA app; CREATE SCHEMA org; CREATE SCHEMA ledger; CREATE SCHEMA rolebook; CREATE SCHEMA rolebook_membership`,
 		);
+		if (input.betterAuth === true) {
+			// Better Auth migrates into the first schema of its connection's search_path.
+			const migrator = new pg.Pool({
+				connectionString: scratch.url,
+				max: 1,
+				options: `-c search_path=${auth}`,
+			});
+			try {
+				await betterAuthMigrations(migrator);
+			} finally {
+				await migrator.end();
+			}
+			await pool.query(application.split(";").slice(1).join(";"));
+		} else await pool.query(application);
+		if (input.prelude !== undefined) await pool.query(input.prelude);
 		await runWorld(
 			{
 				dialect: "postgres",
 				tables: {
-					user: `auth."user"`,
+					user: `${auth}."user"`,
 					membership: "org.membership",
 					documents: "app.documents",
 					bindings: `ledger.${LEDGER.bindings}`,
 					rec: "rolebook_reconciliation.rblm_rec_",
 				},
 				connection: pool,
-				options: pgOptions(pool, createPgExecutor(pool), input.mode, input.options),
+				betterAuth: input.betterAuth === true,
+				options: pgOptions(pool, createPgExecutor(pool), input.mode, {
+					...(auth === "auth" ? {} : { betterAuthTables: { schema: auth, user: "user" } }),
+					...input.options,
+				}),
 				query,
 				async offline(work) {
 					const client = await pool.connect();

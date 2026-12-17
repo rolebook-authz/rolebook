@@ -127,7 +127,8 @@ for (const mode of ["single", "membership-table"]) {
 			const verify = async (plan = anchor, fault?: "extra" | "ledger") => {
 				db.exec("BEGIN IMMEDIATE");
 				try {
-					if (fault === "extra") db.exec("CREATE TABLE unexpected(id TEXT)");
+					// A reserved Sharing name, unlike an ordinary application table, blocks the census.
+					if (fault === "extra") db.exec("CREATE TABLE unexpected_rolebook_owner(id TEXT)");
 					expect(await plan.inventorySqlite(q)).toEqual({ state: "present" });
 					const token = await plan.verifySqlite(q);
 					if ("reason" in token) throw Error(token.reason);

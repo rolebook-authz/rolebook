@@ -14,7 +14,11 @@ import {
 	INVENTORY_BUDGET,
 	type InventoryEntry,
 	inventoryPostgres,
+	inventoryScope,
 	inventorySqlite,
+	rolebookOwned,
+	unplannedIncomingPostgres,
+	unplannedIncomingSqlite,
 } from "../src/membership-catalog-inventory.js";
 import type { Row } from "../src/membership-evidence.js";
 
@@ -122,6 +126,25 @@ const lookalikes = [
 	],
 ];
 
+describe("scope", () => {
+	test("reserves non-application names, every family prefix and the control prefix", () => {
+		const scope = inventoryScope({
+			relations: [
+				{ name: "user", content: "source_user" },
+				{ name: "documents", content: "application_data" },
+				{ name: "rb_docs_rolebook_owner", content: "sharing_owner" },
+			],
+			families: [{ storage: { sharingTablePrefix: "rb_docs" } }],
+			control: { prefix: "rolebook" },
+		});
+		expect(scope).toEqual({
+			names: ["user", "rb_docs_rolebook_owner"],
+			prefixes: ["rb_docs_rolebook_", "rolebook_"],
+		});
+		expect(Object.isFrozen(scope.names) && Object.isFrozen(scope.prefixes)).toBe(true);
+	});
+});
+
 describe("classification", () => {
 	test("nothing unplanned: no finding", () => {
 		for (const dialect of ["postgres", "sqlite"] as const)
@@ -143,8 +166,19 @@ describe("classification", () => {
 			// Split across schemas: two partial groups.
 			const split = [...family("rb_other").slice(0, 4), ...family("rb_other", "t").slice(4)];
 			expect(classifyInventory(split, dialect)).toBe("boundary_unproven");
-			// A bare suffix (no prefix) belongs to no group.
+			// A bare suffix (no prefix) belongs to no group but is still reserved.
 			expect(classifyInventory([table("_rolebook_owner", SUBJECT)], dialect)).toBe(
+				"boundary_unproven",
+			);
+			// One reserved name of any kind is enough.
+			for (const name of ["x_rolebook_audit", "rblm_notes", "rolebook_membership"])
+				expect(
+					classifyInventory(
+						[{ schema: "s", name, kind: "other", columns: null, indexes: null }],
+						dialect,
+					),
+				).toBe("boundary_unproven");
+			expect(classifyInventory([{ ...table("anything"), reserved: true }], dialect)).toBe(
 				"boundary_unproven",
 			);
 		}
@@ -153,7 +187,27 @@ describe("classification", () => {
 	test("another control profile, or the legacy admission, is an extra control", () => {
 		for (const dialect of ["postgres", "sqlite"] as const) {
 			expect(classifyInventory(control("other"), dialect)).toBe("extra_control");
-			expect(classifyInventory(control("other").slice(0, 2), dialect)).toBe("boundary_unproven");
+			// A partial profile is refused on its characteristic columns, never on its name alone.
+			expect(classifyInventory(control("other").slice(0, 2), dialect)).toBeUndefined();
+			expect(
+				classifyInventory(
+					[
+						table("other_descriptor_profile", [
+							"sharing_table_prefix",
+							"resource_type",
+							"descriptor_binding",
+							"profile_id",
+						]),
+					],
+					dialect,
+				),
+			).toBe("boundary_unproven");
+			expect(
+				classifyInventory(
+					[table("other_tenant_writer_barrier", ["tenant_id", "revision", "enrollment_lifecycle"])],
+					dialect,
+				),
+			).toBe("boundary_unproven");
 			expect(
 				classifyInventory([table("rolebook_hierarchy_admission", ["tenant_id"])], dialect),
 			).toBe("extra_control");
@@ -166,14 +220,37 @@ describe("classification", () => {
 		}
 	});
 
-	test("incomplete extension signatures and wrong index keys stay unproven", () => {
+	test("partial extension groups are refused on a table's signature; lookalike names are not", () => {
 		for (const dialect of ["postgres", "sqlite"] as const) {
 			for (const [i, entries] of lookalikes.entries()) {
 				const group =
 					i === 0 && dialect === "sqlite" ? [...entries, table("x_access_position_v1")] : entries;
-				expect(classifyInventory(group, dialect)).toBe("boundary_unproven");
-				expect(classifyInventory(group.slice(1), dialect)).toBe("boundary_unproven");
+				// Only SQLite's subscription signature is complete among the lookalikes.
+				expect([i, classifyInventory(group, dialect)]).toEqual([
+					i,
+					i === 0 && dialect === "sqlite" ? "boundary_unproven" : undefined,
+				]);
+				expect(classifyInventory(group.slice(1), dialect)).toBeUndefined();
 			}
+			for (const signed of [
+				table("x_policy_active", ["singleton", "generation", "digest", "activated_at"]),
+				table("x_tenant_role_revision", ["tenant_id", "revision"]),
+				table("x_dead_v1", [
+					"environment_id",
+					"event_id",
+					"generation",
+					"reason",
+					"quarantined_at",
+				]),
+			])
+				expect([signed.name, classifyInventory([signed], dialect)]).toEqual([
+					signed.name,
+					"boundary_unproven",
+				]);
+			// A bare suffix is not a group member.
+			expect(
+				classifyInventory([table("_tenant_role_revision", ["tenant_id", "revision"])], dialect),
+			).toBeUndefined();
 			expect(classifyInventory([approval], dialect)).toBe("unsupported_extension");
 			for (const indexes of [
 				null,
@@ -191,11 +268,11 @@ describe("classification", () => {
 						[{ ...approval, columns: new Set(APPROVAL_COLUMNS.filter((name) => name !== column)) }],
 						dialect,
 					),
-				).toBe("boundary_unproven");
+				).toBeUndefined();
 		}
 	});
 
-	test("precedence: family, then control, then extension; one unknown object blocks nothing else", () => {
+	test("precedence: family, then control, then extension, then reserved; ordinary objects pass", () => {
 		const extension = [approval];
 		expect(classifyInventory([...extension, ...control("o"), ...family("rb_o")], "postgres")).toBe(
 			"extra_family",
@@ -209,7 +286,13 @@ describe("classification", () => {
 				[{ schema: "s", name: "v", kind: "other", columns: null, indexes: null }],
 				"postgres",
 			),
-		).toBe("boundary_unproven");
+		).toBeUndefined();
+		expect(classifyInventory([...extension, { ...table("v"), reserved: true }], "postgres")).toBe(
+			"unsupported_extension",
+		);
+		expect(
+			classifyInventory([table("session", ["id"]), table("account", null)], "sqlite"),
+		).toBeUndefined();
 	});
 });
 
@@ -236,7 +319,7 @@ const censusRow = (oid: number, name: string, kind = "r", schema = "s"): Row => 
 describe("the PostgreSQL reader", () => {
 	const planned = [{ schema: "s", name: "planned", oid: "1" }];
 
-	test("only planned objects: no finding; unknown objects classified from their metadata", async () => {
+	test("only planned objects: no finding; ordinary objects pass, candidates classified from their metadata", async () => {
 		expect(await inventoryPostgres(pgAnswers({ census: [censusRow(1, "planned")] }), planned)).toBe(
 			undefined,
 		);
@@ -245,7 +328,24 @@ describe("the PostgreSQL reader", () => {
 				pgAnswers({ census: [censusRow(1, "planned"), censusRow(2, "notes")] }),
 				planned,
 			),
-		).toBe("boundary_unproven");
+		).toBeUndefined();
+		// A reserved name, a planned bare name in another schema, a planned prefix, TEMP.
+		const scope = { names: ["planned"], prefixes: ["rb_x_rolebook_"] };
+		for (const row of [
+			censusRow(2, "rblm_notes", "v"),
+			censusRow(2, "planned", "r", "other"),
+			censusRow(2, "rb_x_rolebook_anything", "S"),
+			censusRow(2, "anything", "r", "rolebook_membership"),
+			{ ...censusRow(2, "scratch"), temp: true },
+		])
+			expect([
+				row,
+				await inventoryPostgres(
+					pgAnswers({ census: [censusRow(1, "planned"), row] }),
+					planned,
+					scope,
+				),
+			]).toEqual([row, "boundary_unproven"]);
 		const census = [
 			censusRow(1, "planned"),
 			censusRow(2, "x_approval_request"),
@@ -266,11 +366,9 @@ describe("the PostgreSQL reader", () => {
 				expected,
 			);
 		}
-		// The sequence of another table is not consumed.
+		// A sequence named after a group member is an ordinary object.
 		const stray = [censusRow(1, "planned"), censusRow(4, "y_approval_request_seq_seq", "S")];
-		expect(await inventoryPostgres(pgAnswers({ census: stray }), planned)).toBe(
-			"boundary_unproven",
-		);
+		expect(await inventoryPostgres(pgAnswers({ census: stray }), planned)).toBeUndefined();
 	});
 
 	test("budgets: objects, candidates and metadata rows", async () => {
@@ -404,7 +502,7 @@ describe("the SQLite reader", () => {
 		db.close();
 	});
 
-	test("planned only; bookkeeping exempt; unknown, TEMP, attached and folded names", async () => {
+	test("planned only; bookkeeping exempt; ordinary objects pass; reserved, TEMP, attached and folded names", async () => {
 		const db = fresh();
 		expect(await inventorySqlite(sqliteQuery(db), planned)).toBeUndefined();
 		db.exec(
@@ -417,8 +515,27 @@ describe("the SQLite reader", () => {
 			]),
 		).toBeUndefined();
 		const unknown = fresh();
-		unknown.exec("CREATE VIEW v AS SELECT 1");
-		expect(await inventorySqlite(sqliteQuery(unknown), planned)).toBe("boundary_unproven");
+		unknown.exec("CREATE VIEW v AS SELECT 1; CREATE TABLE session (id TEXT)");
+		expect(await inventorySqlite(sqliteQuery(unknown), planned)).toBeUndefined();
+		for (const ddl of [
+			"CREATE VIEW RBLM_V AS SELECT 1",
+			"CREATE TABLE Planned_Elsewhere_Rolebook_Owner (id TEXT)",
+			"CREATE TABLE _rolebook_owner (id TEXT)",
+			"CREATE TABLE rolebook_reconciliation (id TEXT)",
+			"CREATE TABLE app_x (id TEXT)",
+			"CREATE TABLE Rb_P_anything (id TEXT)",
+		]) {
+			const reserved = fresh();
+			reserved.exec(ddl);
+			expect([
+				ddl,
+				await inventorySqlite(sqliteQuery(reserved), planned, {
+					names: ["App_X"],
+					prefixes: ["rb_p_"],
+				}),
+			]).toEqual([ddl, "boundary_unproven"]);
+			reserved.close();
+		}
 		const temp = fresh();
 		temp.exec("CREATE TEMP TABLE t (id TEXT)");
 		expect(await inventorySqlite(sqliteQuery(temp), planned)).toBe("boundary_unproven");
@@ -488,17 +605,33 @@ describe("the SQLite reader", () => {
 		expect(await inventorySqlite(sqliteQuery(long), planned)).toBe("boundary_unproven");
 	});
 
-	test("the object budget, across main and TEMP", async () => {
+	test("the object budget counts only filtered names in main, and all of TEMP", async () => {
+		// More unrelated application objects than the budget: filtered out in SQL, never counted.
+		const unrelated = fresh();
+		unrelated.exec("BEGIN");
+		for (let index = 0; index <= INVENTORY_BUDGET.objects; index++)
+			unrelated.exec(`CREATE TABLE app_${index} (id TEXT)`);
+		unrelated.exec("COMMIT");
+		const seen: number[] = [];
+		const query = sqliteQuery(unrelated);
+		expect(
+			await inventorySqlite(async (sql, values) => {
+				const rows = await query(sql, values);
+				if (sql.includes("main.sqlite_schema WHERE type IN")) seen.push(rows.length);
+				return rows;
+			}, planned),
+		).toBeUndefined();
+		expect(seen).toEqual([1]);
 		const main = fresh();
 		main.exec("BEGIN");
 		for (let index = 0; index < INVENTORY_BUDGET.objects; index++)
-			main.exec(`CREATE VIEW v${index} AS SELECT 1`);
+			main.exec(`CREATE VIEW rblm_v${index} AS SELECT 1`);
 		main.exec("COMMIT");
 		expect(await inventorySqlite(sqliteQuery(main), planned)).toBe("boundary_unproven");
 		const temp = fresh();
 		temp.exec("BEGIN");
 		for (let index = 0; index < INVENTORY_BUDGET.objects - 1; index++)
-			temp.exec(`CREATE VIEW v${index} AS SELECT 1`);
+			temp.exec(`CREATE VIEW rblm_v${index} AS SELECT 1`);
 		temp.exec("COMMIT");
 		temp.exec("CREATE TEMP VIEW t1 AS SELECT 1; CREATE TEMP VIEW t2 AS SELECT 1");
 		expect(await inventorySqlite(sqliteQuery(temp), planned)).toBe("boundary_unproven");
@@ -523,5 +656,75 @@ describe("the SQLite reader", () => {
 				? [{ ...(await query(sql, values))[0], type: "index" }]
 				: query(sql, values);
 		await expect(inventorySqlite(forged, planned)).rejects.toThrow(ConsistencyUnavailableError);
+	});
+});
+
+describe("incoming foreign keys", () => {
+	test("application roles are not Rolebook-owned; every other role is", () => {
+		for (const role of ["source_user", "source_membership", "resource"])
+			expect(rolebookOwned(role)).toBe(false);
+		for (const role of ["ledger_bindings", "sharing_owner", "control_barrier"])
+			expect(rolebookOwned(role)).toBe(true);
+	});
+
+	test("PostgreSQL: any returned row is an incoming key; the owned OIDs are bound", async () => {
+		const seen: (readonly string[])[] = [];
+		expect(
+			await unplannedIncomingPostgres(
+				async (_sql, values) => {
+					seen.push(values);
+					return [];
+				},
+				["12", "13"],
+			),
+		).toBe(false);
+		expect(seen).toEqual([["{12,13}"]]);
+		expect(await unplannedIncomingPostgres(async () => [{ found: 1 }], ["12"])).toBe(true);
+	});
+
+	test("SQLite: application children pass; children of owned or rblm_ tables refuse", async () => {
+		const db = new Database(":memory:");
+		db.exec(
+			`CREATE TABLE "user" (id TEXT PRIMARY KEY); CREATE TABLE Rb_Binding (id TEXT PRIMARY KEY); CREATE TABLE rblm_anchor (id TEXT PRIMARY KEY); CREATE TABLE owned_child (id TEXT REFERENCES rb_binding(id)); CREATE TABLE session (id TEXT, user_id TEXT REFERENCES "user"(id)); CREATE TABLE mention (note TEXT DEFAULT 'rb_binding'); CREATE VIRTUAL TABLE search USING fts5(rb_binding)`,
+		);
+		const query = sqliteQuery(db);
+		expect(await unplannedIncomingSqlite(query, ["rb_binding", "OWNED_CHILD"])).toBe(false);
+		db.exec("CREATE TABLE note (binding TEXT REFERENCES RB_BINDING(id))");
+		expect(await unplannedIncomingSqlite(query, ["rb_binding", "owned_child"])).toBe(true);
+		db.exec("DROP TABLE note; CREATE TABLE note (anchor TEXT REFERENCES rblm_anchor(id))");
+		expect(await unplannedIncomingSqlite(query, ["rb_binding", "owned_child"])).toBe(true);
+		db.exec("DROP TABLE note; CREATE TABLE rblm_note (binding TEXT REFERENCES rb_binding(id))");
+		expect(await unplannedIncomingSqlite(query, ["rb_binding", "owned_child"])).toBe(true);
+		db.exec("DROP TABLE rblm_note");
+		expect(await unplannedIncomingSqlite(query, ["rb_binding", "owned_child"])).toBe(false);
+		db.close();
+	});
+
+	test("SQLite: budgets and unreadable names fail closed", async () => {
+		const many = new Database(":memory:");
+		many.exec("CREATE TABLE rb_binding (id TEXT PRIMARY KEY); BEGIN");
+		for (let index = 0; index <= INVENTORY_BUDGET.objects; index++)
+			many.exec(`CREATE TABLE m${index} (note TEXT DEFAULT 'rb_binding')`);
+		many.exec("COMMIT");
+		expect(await unplannedIncomingSqlite(sqliteQuery(many), ["rb_binding"])).toBe(true);
+		many.close();
+		const wide = new Database(":memory:");
+		const keys = Array.from(
+			{ length: 1_100 },
+			(_, index) => `c${index} TEXT REFERENCES other(id)`,
+		).join(", ");
+		wide.exec("CREATE TABLE rb_binding (id TEXT PRIMARY KEY)");
+		for (let index = 0; index < 8; index++)
+			wide.exec(`CREATE TABLE w${index} (note TEXT DEFAULT 'rb_binding', ${keys})`);
+		expect(await unplannedIncomingSqlite(sqliteQuery(wide), ["rb_binding"])).toBe(true);
+		const query = sqliteQuery(wide);
+		expect(
+			await unplannedIncomingSqlite(
+				async (sql, values) =>
+					sql.includes("main.sqlite_schema") ? [{ rb_name: null }] : query(sql, values),
+				["rb_binding"],
+			),
+		).toBe(true);
+		wide.close();
 	});
 });

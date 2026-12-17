@@ -1812,11 +1812,13 @@ export function createMembershipLedgerMigrator(options: unknown): MembershipLedg
 export function createMembershipEnroller(
 	options: BindingVerifierOptions,
 	context: Readonly<{ tables: ResolvedBetterAuthTables; dialect: Dialect }>,
+	/** Internal: a built-in kit, whose Better Auth names the user table bare (PostgreSQL). */
+	bareUser = false,
 ): MembershipEnroller {
 	const captured = captureBinding(options, context);
 	if (Reflect.ownKeys(context).some((key) => key !== "dialect" && key !== "tables"))
 		invalid("Unknown membership enrollment context option");
-	const plan = planEnrollment(captured, (pins) => verifierFor(captured, pins));
+	const plan = planEnrollment(captured, (pins) => verifierFor(captured, pins), bareUser === true);
 	const { dialect } = captured;
 	const pgEnroll = postgresEnrollment(plan);
 	const sqliteEnroll = sqliteEnrollment(plan);

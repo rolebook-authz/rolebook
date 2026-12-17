@@ -1205,6 +1205,7 @@ describe("internal module surfaces", () => {
 		expect(await surface("membership-structure-specs")).toEqual(["structureSpecs"]);
 		expect(await surface("membership-structure-sqlite-ddl")).toEqual([
 			"DDL_LIMITS",
+			"declaredColumns",
 			"foldAscii",
 			"sqliteTemplateColumns",
 			"tableDdlDifference",
@@ -1244,7 +1245,11 @@ describe("internal module surfaces", () => {
 			"INVENTORY_BUDGET",
 			"classifyInventory",
 			"inventoryPostgres",
+			"inventoryScope",
 			"inventorySqlite",
+			"rolebookOwned",
+			"unplannedIncomingPostgres",
+			"unplannedIncomingSqlite",
 		]);
 		expect(await surface("membership-binding-config")).toEqual([
 			"MAX_BINDING_FAMILIES",

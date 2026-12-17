@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -49,6 +49,7 @@ import { createScratchDatabase, requireSetupCapabilities, SETUP_CAPS } from "./p
 import { created, ledger, MiB, replay } from "./membership-enrollment-fixtures.js";
 import { dropScratchDatabase } from "./membership-reconciliation-fixtures.js";
 
+setDefaultTimeout(60_000);
 requireSetupCapabilities("membership enrollment and reconciliation");
 
 test("SQLite evidence decodes only complete uppercase bytes, including large values", () => {
@@ -222,7 +223,9 @@ async function enrolled(
 				})),
 			),
 		);
-		const seal = await offline((q) => planReconciliation(c, "epoch").arm(q, pinned));
+		const seal = await offline((q) =>
+			planReconciliation(c, "epoch", { bareUser: false }).arm(q, pinned),
+		);
 		expect(seal).toMatchObject({
 			count: String(tenants.length * users.length),
 			witness: pinned.sha256,

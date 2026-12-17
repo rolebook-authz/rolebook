@@ -1,4 +1,9 @@
-import { inventoryPostgres } from "./membership-catalog-inventory.js";
+import {
+	inventoryPostgres,
+	inventoryScope,
+	rolebookOwned,
+	unplannedIncomingPostgres,
+} from "./membership-catalog-inventory.js";
 import type { LedgerTuple } from "./membership-deployment-anchor-plan.js";
 import { baseline, fail, refuse, type EnrollmentPlan } from "./membership-enrollment-plan.js";
 import { enrollmentRows } from "./membership-enrollment-rows.js";
@@ -176,7 +181,11 @@ async function attempt(
 	if (layout.status === "incompatible") return refuse("ledger_incompatible");
 	const created = layout.status === "absent";
 	if (created && replay) return refuse("anchor_mismatch");
-	const targets = [...(replay ? [seal] : []), ...schema.writerTargets, ...plan.structure];
+	// Built-in kits: Better Auth names its user table bare, through this same search_path.
+	const writers = schema.writerTargets.map((t) =>
+		plan.bareUser && t.role === "user" ? { ...t, bare: quote(t.name) } : t,
+	);
+	const targets = [...(replay ? [seal] : []), ...writers, ...plan.structure];
 	const existing = targets.filter((t) => !(created && "ledger" in t && t.ledger));
 	const initial = await resolve(q, existing);
 	if (!initial) return refuse("schema_incompatible");
@@ -215,6 +224,12 @@ async function attempt(
 	const reason = baseline(observed, replay);
 	if (reason) return refuse(reason);
 	if (!observed.observed) fail();
+	// Only Rolebook's own relations may reference Rolebook-owned ones.
+	const owned = () => [
+		...observed.verified.filter((t) => rolebookOwned(t.relation)).map((t) => requireOid(t.oid)),
+		...(pinned.has(seal.sql) ? [requireOid(pinned.get(seal.sql)?.oid)] : []),
+	];
+	if (await unplannedIncomingPostgres(q, owned())) return refuse("boundary_unproven");
 	const oids = new Map<string, string>();
 	for (const t of observed.verified) {
 		const oid = requireOid(t.oid);
@@ -315,10 +330,12 @@ async function attempt(
 	for (const id of written) if (!allowed.has(id)) fail();
 	if (await reserved(q)) fail();
 	if (
-		await inventoryPostgres(q, [
-			...observed.verified,
-			{ ...seal, oid: requireOid(pinned.get(seal.sql)?.oid) },
-		])
+		(await inventoryPostgres(
+			q,
+			[...observed.verified, { ...seal, oid: requireOid(pinned.get(seal.sql)?.oid) }],
+			inventoryScope(plan.c.catalog),
+		)) ||
+		(await unplannedIncomingPostgres(q, owned()))
 	)
 		fail();
 	if ((await anchor.inventoryPostgres(q)).state !== "present") fail();

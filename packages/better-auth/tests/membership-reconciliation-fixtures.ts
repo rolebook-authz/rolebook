@@ -183,7 +183,7 @@ export async function fixture(
 		{ dialect, tables: resolveTables(postgres ? { schema: "app" } : undefined) },
 	);
 	const anchor = planDeploymentAnchor(c).compose;
-	const arm = planReconciliation(c, epoch);
+	const arm = planReconciliation(c, epoch, { bareUser: false });
 	const tenants = options.twoTenants ? [defaultTenant, "u"] : [defaultTenant];
 	const users = ["alice", "boss", options.otherUser ?? "ben"];
 	let worker: ReturnType<typeof createBunSqliteQueryExecutor> | undefined;
