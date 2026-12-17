@@ -1,0 +1,25 @@
+---
+title: Use Rolebook with Cursor
+description: Install the Rolebook skills for Cursor and trace a protected route in a local TypeScript application.
+---
+
+Use Cursor to trace a protected route in the [document sharing reference app](/docs/agents/reference-app). Run the demo first so you have its output to compare with the answer.
+
+## Set up Cursor
+
+From the repository root, preview the [published bundle](https://github.com/rolebook-authz/rolebook-skills) and install it for Cursor:
+
+```sh
+npx plugins@1.3.6 discover rolebook-authz/rolebook-skills
+npx plugins@1.3.6 add rolebook-authz/rolebook-skills --target cursor
+```
+
+Start a new Cursor session in the project. If the skill is missing, check the [installation instructions](/docs/agents/skills) and confirm the installer targeted Cursor.
+
+## Try this prompt
+
+> Use `rolebook-setup` in examples/sharing-hono-sqlite. Starting from bob.readDocument in scripts/demo.ts, follow the call to the server route. Show where the app gets the user, selects the organization and loads the document. Identify the access check and cite each file.
+
+Open the files Cursor names and compare them with the cross-tenant test in tests/smoke.test.ts. The organization selected on a request still needs a membership check. Ask Cursor to point to that check before reusing the route.
+
+For a smaller context, give Cursor [this guide as Markdown](/docs/agents/cursor.md) or the [documentation index](/llms.txt). The [local MCP server](/docs/agents/mcp) is optional and requires a configured Sharing API. This exercise only needs the checkout.

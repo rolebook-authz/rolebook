@@ -1,0 +1,35 @@
+{
+	"$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+	"name": "io.github.rolebook-authz/rolebook",
+	"title": "Rolebook",
+	"description": "Inspect access and preview sharing changes against your own Rolebook Sharing HTTP API.",
+	"repository": {
+		"url": "https://github.com/rolebook-authz/rolebook",
+		"source": "github",
+		"subfolder": "packages/cli"
+	},
+	"websiteUrl": "https://rolebook.dev/docs/agents/mcp",
+	"version": "1.1.0",
+	"packages": [
+		{
+			"registryType": "npm",
+			"identifier": "@rolebook/cli",
+			"version": "1.1.0",
+			"transport": { "type": "stdio" },
+			"packageArguments": [{ "type": "positional", "value": "mcp" }],
+			"environmentVariables": [
+				{
+					"name": "ROLEBOOK_URL",
+					"description": "Base URL of your Rolebook Sharing HTTP API",
+					"isRequired": true
+				},
+				{
+					"name": "ROLEBOOK_TOKEN",
+					"description": "Token for the configured user on your own server",
+					"isRequired": true,
+					"isSecret": true
+				}
+			]
+		}
+	]
+}

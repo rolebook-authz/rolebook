@@ -1,0 +1,34 @@
+---
+title: Run the document sharing reference app
+description: Test a grant and a revocation with two users, Hono, Better Auth and a temporary SQLite database.
+---
+
+Alice owns a document. Bob belongs to the same organization. Should that let him read it? In [this application](https://github.com/rolebook-authz/rolebook/tree/main/examples/sharing-hono-sqlite), Alice must share it first.
+
+## Run the example
+
+From a clean checkout of [Rolebook](https://github.com/rolebook-authz/rolebook) with the repository's pinned Bun version, run:
+
+```sh
+bun ci
+bun run build
+bun run build:packages
+cd examples/sharing-hono-sqlite
+bun run demo:ephemeral
+```
+
+The demo starts a loopback server and signs both users in. It creates its own temporary database and secret. No MCP connection or application credentials are needed.
+
+| Bob requests the Acme roadmap | HTTP response |
+| --- | --- |
+| Before Alice shares it | 404 |
+| After Alice grants the viewer role | 200 with the document title |
+| After Alice revokes the role | 404 |
+
+The route hides the existence of inaccessible documents. After revocation the demo also checks that the authorization result is denied. A successful run ends with `demo passed`.
+
+## Give a coding assistant a task
+
+> Read scripts/demo.ts and tests/smoke.test.ts in examples/sharing-hono-sqlite. Trace Bob's read before and after the grant. Identify where the app checks access and where it chooses the HTTP response. Run the tests and report the evidence for each step.
+
+From the example directory, run `bun run test` to check the application without a listening port. Compare the [policy check](/docs/authorization-decisions) with [stored sharing permissions](/docs/adding-sharing) before adapting the example to your app.

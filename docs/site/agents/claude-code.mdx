@@ -1,0 +1,25 @@
+---
+title: Use Rolebook with Claude Code
+description: Install the Rolebook skills for Claude Code and explain a denied read in a local TypeScript application.
+---
+
+Use Claude Code to explain a denied read in the [document sharing reference app](/docs/agents/reference-app). Run the demo first so you have its output to compare with the answer.
+
+## Set up Claude Code
+
+From the repository root, preview the [published bundle](https://github.com/rolebook-authz/rolebook-skills) and install it for Claude Code:
+
+```sh
+npx plugins@1.3.6 discover rolebook-authz/rolebook-skills
+npx plugins@1.3.6 add rolebook-authz/rolebook-skills --target claude-code
+```
+
+Start a new Claude Code session in the project. If the skill is missing, check the [installation instructions](/docs/agents/skills) and confirm the installer targeted Claude Code.
+
+## Try this prompt
+
+> Use `rolebook-debug-denial` in examples/sharing-hono-sqlite. Follow Bob’s request for the Acme roadmap before Alice shares it. Why does the route return 404 even though Bob has signed in? Cite the route and the check. Leave the policy unchanged.
+
+Check that the answer separates signing in from document membership. The 404 is a response chosen by this app. A failed read alone does not establish that an explicit deny rule matched.
+
+For a smaller context, give Claude Code [this guide as Markdown](/docs/agents/claude-code.md) or the [documentation index](/llms.txt). The [local MCP server](/docs/agents/mcp) is optional and requires a configured Sharing API. This exercise only needs the checkout.
