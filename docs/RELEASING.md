@@ -54,13 +54,13 @@ the release data remains unchanged. If a pending PR's base moves, a new tag woul
 created on a moved branch, or someone edits a generated PR, reconcile by hand. The coordinator
 does not rebase an approved release onto unreviewed content.
 
-Before the website pin PR exists, the command proposes it from the current website `main` if that
-commit descends from the website commit saved at the start and leaves `rolebook-source.json`
-unchanged. Otherwise it stops. It saves that base before proposing, and an open or merged pin PR
-keeps it. When a skills PR merges, the command saves the merge commit. A later skills version
-for the same candidate is proposed from that commit, so skills `main` must still be there. If the
-merge was never saved, for example after an interruption or with an older candidate file, the
-command reuses the merged PR for the same version and stops for a newer one.
+Before a pin PR exists for the current record, the command proposes it from the current website
+`main` if that commit descends from the candidate's last merged pin PR, or from the website commit
+saved at the start, and leaves `rolebook-source.json` unchanged. Otherwise it stops. It saves
+that base with its record before proposing, and an open or merged pin PR, or a pushed pin branch,
+keeps it. The command also saves each merged pin PR and each merged skills PR. A later skills
+version for the same candidate is proposed from the saved skills merge after tagging that merge
+with its own version, so skills `main` must still be there.
 
 ### Recovery
 
@@ -75,10 +75,39 @@ must match the original integrity. A mismatch needs investigation and potentiall
 release. Never retag or roll back automatically.
 
 The private local directory `~/.local/state/rolebook-releases` holds the candidate, workflow ID,
-website and skills bases, verified archive and digest, and last successful site fingerprint. Preserve these files.
+website and skills bases and merges, verified archive and digest, and last successful site fingerprint. Preserve these files.
 GitHub retains the archive for seven days. If both copies are gone, reconcile manually.
 The `active` directory prevents simultaneous promotion on the same machine. If a process was
 killed, confirm it exited before removing the empty lock directory. A timeout is resumable.
+
+#### Moved release bases
+
+Resume refuses a base it cannot verify. Fix the cause, then resume again.
+
+- **Pin PR open while website `main` moved.** Resume will not rebase it, and a hand merge
+  fails the content check. Close the PR. Merge a reviewed source commit that changes no runtime
+  code, changesets or inventory, such as a documentation fix. Resume then proposes a new pin
+  branch from the current website `main`.
+- **Pin branch without a PR.** A pushed `release/docs-<record>` branch keeps the base saved
+  with it. If resume reports that website `main` moved, confirm no PR uses the branch, delete it
+  and resume.
+- **Merge not saved.** If the process stopped right after a pin or skills PR merged, resuming
+  with the same record or skills version saves the merge. After the record or skills version
+  changes, resume stops. Edit `candidate.json` in the state directory only after you verify the
+  following on GitHub:
+  1. The merged PR is the unique PR from `rolebook-authz:release/docs-<earlier record>` for a pin
+     or from `rolebook-authz:release/v<version>` for skills, where `<version>` is the one in
+     `.plugin/plugin.json` on skills `main`. Its base must be `main`.
+  2. Its title and body match what the command writes: `Promote Rolebook documentation <first 12
+     characters of the record>` or `Release Rolebook skills v<version>`. A skills body names a
+     source commit, which must be an ancestor of current source `main`.
+  3. The parent of its head commit is the saved base: `siteBase` when `siteRecord` names that
+     record, otherwise `site`, and `skillsBase`, otherwise `bundle`.
+  4. The merge commit's tree equals the head commit's tree. For skills, the merge commit is
+     skills `main`. For a pin, it is website `main` or an ancestor of it, and the pin in
+     `rolebook-source.json` has not changed since.
+  5. Then set `siteMerge` or `skillsBase` to the full merge commit SHA, keep the other fields
+     and resume. If any check fails, reconcile by hand.
 
 ### Public content and daily checks
 
