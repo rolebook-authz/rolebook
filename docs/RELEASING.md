@@ -239,6 +239,10 @@ The root `context7.json` selects the guides, architecture and security model, sk
 sharing example. Check the indexed results for a scoped permission check and a sharing example
 after processing finishes. Context7 indexes the default branch, which can advance past the release.
 
+`packages/cli/server.json` describes the CLI's MCP server for the MCP Registry. No release command
+updates or submits it. Before submitting a listing, set its `version` and the npm package's
+`version` to a published `@rolebook/cli` release whose manifest contains the matching `mcpName`.
+
 The [coordinated command](#coordinate-a-release) uses a local dry run before dispatching
 the protected workflow once. For a manual release without the coordinator, use the following
 procedure. Never mix manual dispatches with an active coordinated release.
