@@ -1152,6 +1152,7 @@ describe("internal module surfaces", () => {
 			"createMembershipRegistrationInspector",
 			"createMembershipSchemaInspector",
 			"createMembershipStructureInspector",
+			"createSharingBindingRuntime",
 			"withPostgresBindingWrite",
 			"withSqliteBindingWrite",
 		]);

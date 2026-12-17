@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { types } from "node:util";
 import { ConsistencyUnavailableError } from "@rolebook/sharing";
 import type { QueryExecutor } from "./directory.js";
@@ -832,6 +833,107 @@ LIMIT ${limit} FOR SHARE OF ${alias}`,
 	});
 	if (dialect === "sqlite") sqliteProbes.set(verifier, bindings.name);
 	return verifier;
+}
+
+/** Per-call synchronous liveness check for `createMembershipReconciliationOwner().admit`. */
+const admissionGuards = new AsyncLocalStorage<() => void>();
+
+/** The live scoped statement runner of one kit-owned Sharing transaction. */
+export interface SharingTransactionOwner {
+	/**
+	 * The statement runner of the transaction `txHandle` stands for, while it is live, with its
+	 * synchronous health check (false once its connection failed or the transaction ended).
+	 */
+	live(txHandle: object): { readonly raw: RawQuery; healthy(): boolean } | undefined;
+}
+
+/** The bound kit's verifier and its one in-transaction write verification. */
+export interface SharingBindingRuntime {
+	readonly verifier: MembershipBindingVerifier;
+	verifySharingWrite(
+		txHandle: object,
+		target: {
+			readonly tenantId: string;
+			readonly subjects: readonly {
+				readonly type: string;
+				readonly id: string;
+				readonly expectedGeneration?: bigint;
+			}[];
+		},
+	): Promise<BindingVerification>;
+	/**
+	 * Run one first-admission call under a synchronous liveness guard checked around every SQL
+	 * statement and before COMMIT by `createMembershipReconciliationOwner().admit`.
+	 */
+	guardAdmission<T>(guard: () => void, work: () => Promise<T>): Promise<T>;
+}
+
+/**
+ * The bound tenancy kit's binding runtime over one `captureBinding` result: the read verifier and
+ * the write verification inside a Sharing writer's own transaction.
+ *
+ * `verifySharingWrite` mints, consumes and revokes one private lease (`leased`, `useLease`) over
+ * the transaction `owner` reports live for `txHandle`, forwarding only the verifier's own fixed
+ * statements. Liveness is checked before dispatch and after every await; a handle is used once
+ * (repeated or concurrent use is `LEASE_EXPIRED`, never a second verification). On SQLite the
+ * writer probe (`PRAGMA main.table_list`, `DELETE ... WHERE 0`) runs on that same immediate
+ * transaction before any evidence is trusted. Nothing here opens, commits or rolls back a
+ * transaction, and nothing returned takes or returns a statement function.
+ */
+export function createSharingBindingRuntime(
+	captured: CapturedBinding,
+	owner: SharingTransactionOwner,
+): SharingBindingRuntime {
+	if (typeof owner?.live !== "function")
+		throw new TypeError("a Sharing binding runtime requires its transaction owner");
+	const verifier = verifierFor(captured);
+	const { dialect } = captured;
+	const probe = dialect === "sqlite" ? captured.ledger.bindings.name : undefined;
+	const used = new WeakSet<object>();
+	const runtime: SharingBindingRuntime = {
+		verifier,
+		async verifySharingWrite(txHandle, target): Promise<BindingVerification> {
+			if (typeof txHandle !== "object" || txHandle === null)
+				throw new TypeError("a Sharing write verification requires its transaction handle");
+			if (used.has(txHandle)) throw new BindingWriteLeaseError("LEASE_EXPIRED");
+			used.add(txHandle);
+			const live = owner.live(txHandle);
+			if (live === undefined || !live.healthy()) throw new BindingWriteLeaseError("LEASE_EXPIRED");
+			const health = (): void => {
+				if (owner.live(txHandle) !== live || !live.healthy())
+					throw new BindingWriteLeaseError("LEASE_EXPIRED");
+			};
+			const raw: RawQuery = async (sql, values) => {
+				health();
+				const answer = await live.raw(sql, values);
+				health();
+				return answer;
+			};
+			if (probe !== undefined) {
+				const kinds = answerRows(await raw(probeKind(probe), []));
+				const kind = kinds.length === 1 ? kinds[0] : undefined;
+				if (kind?.schema !== "main" || kind.type !== "table")
+					throw new ConsistencyUnavailableError("dependency_unavailable");
+				await raw(`DELETE FROM main.${quote(probe)} WHERE 0`, []);
+			}
+			return leased(
+				dialect,
+				raw,
+				(lease) =>
+					verifier.verify({
+						purpose: "write",
+						lease,
+						tenantId: target.tenantId,
+						subjects: target.subjects,
+					}),
+				health,
+			);
+		},
+		guardAdmission<T>(guard: () => void, work: () => Promise<T>): Promise<T> {
+			return admissionGuards.run(guard, work);
+		},
+	};
+	return Object.freeze(runtime);
 }
 
 function requireOperation(operation: unknown): void {
@@ -1920,11 +2022,16 @@ export function createMembershipReconciliationOwner(
 		dialect,
 		phase: (ticket: PhaseTicket) =>
 			owned(ticket.remainingMs, (writer) => planPhase(captured, seal, ticket, writer)),
-		admit: (request: AdmissionRequest, remainingMs: () => number) =>
-			owned(remainingMs, (writer) => {
-				const { s } = checked(captured, writer, { authorize() {}, remainingMs }, true);
-				return withPinnedSearchPath(s, () => admitFirst(s, seal, request), true);
-			}),
+		admit: (request: AdmissionRequest, remainingMs: () => number) => {
+			const authorize = admissionGuards.getStore() ?? (() => {});
+			return owned(remainingMs, async (writer) => {
+				authorize();
+				const { s } = checked(captured, writer, { authorize, remainingMs }, true);
+				const result = await withPinnedSearchPath(s, () => admitFirst(s, seal, request), true);
+				authorize();
+				return result;
+			});
+		},
 		file: () => file,
 	});
 }

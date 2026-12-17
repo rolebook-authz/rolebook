@@ -4,38 +4,89 @@
  * accepts only a binding of its own ORM, builds `createPgExecutor(pool)` and hands the PostgreSQL
  * kit construction (with the startup proofs) to `buildBetterAuthSharing()`.
  */
-import { refuse } from "./errors.js";
+import { RolebookConfigurationError, refuse } from "./errors.js";
 import {
 	type BetterAuthSharingResources,
 	buildBetterAuthSharing,
 	type CreateBetterAuthSharingOptions,
 	capturePolicyStore,
+	classifyRegisteredAuth,
 	type PostgresStorage,
 } from "./factory.js";
 import { type OrmLabels, ormBindingInternals } from "./orm-binding.js";
 import type { PostgresBetterAuthSharingKit } from "./postgres.js";
 import type { PostgresSqlExecutor } from "./storage-types.js";
+import {
+	assertOrganizationOnlyOptions,
+	assertOrganizationOnlySnapshot,
+} from "./tenancy-options.js";
+
+/** The bound-only and discriminant keys the organization guard reads. */
+const TENANCY_KEYS = ["tenancy", "deploymentId", "ledger", "catalog", "families"] as const;
+
+/** Run `read` over the caller's options: a trap's or a revoked Proxy's error is `INVALID_OPTIONS`. */
+function readingOptions<T>(read: () => T): T {
+	try {
+		return read();
+	} catch (cause) {
+		if (cause instanceof RolebookConfigurationError) throw cause;
+		const error = new RolebookConfigurationError(
+			"INVALID_OPTIONS",
+			`options could not be read: ${cause instanceof Error ? cause.message : String(cause)}`,
+		);
+		(error as { cause?: unknown }).cause = cause;
+		throw error;
+	}
+}
+
+/**
+ * A top-level Proxy's reserved keys, read once: one `Reflect.ownKeys` and one descriptor per
+ * reserved key present. An accessor among them is refused unread.
+ */
+function reservedSnapshot(options: object): Readonly<Record<string, unknown>> {
+	const keys = Reflect.ownKeys(options);
+	const copy: Record<string, unknown> = Object.create(null);
+	for (const key of TENANCY_KEYS) {
+		if (!keys.includes(key)) continue;
+		const descriptor = Object.getOwnPropertyDescriptor(options, key);
+		if (descriptor === undefined) continue;
+		if (!("value" in descriptor))
+			refuse("INVALID_OPTIONS", `options.${key} must be a data property`);
+		copy[key] = descriptor.value;
+	}
+	return Object.freeze(copy);
+}
 
 export async function createOrmBetterAuthSharing<
 	const TResources extends BetterAuthSharingResources,
 >(options: unknown, labels: OrmLabels): Promise<PostgresBetterAuthSharingKit<TResources>> {
+	// The organization-only guard, first: a bound or unknown tenancy, or an orphaned bound-only
+	// field, is refused before the `delegated` refusal, the spread and any getter. A top-level Proxy
+	// (revoked or not) is checked over its reserved keys alone, before any other read.
+	const checked = assertOrganizationOnlyOptions(options);
 	if (typeof options !== "object" || options === null)
 		refuse("INVALID_OPTIONS", "options are required");
-	// Delegated operations cannot run on an ORM binding whatever else is installed, so this refusal
-	// comes first: before the options are spread (a spread drops an inherited or non-enumerable
-	// `delegated` and invokes a getter), before storage or the binding is examined, before Prisma's
-	// admission loads its driver, before an executor is built and before the Sharing version is
-	// probed, so a caller is never told to upgrade a package for an operation that would still be
-	// refused afterwards. Read from the caller's own object without invoking a getter: an own
-	// accessor, an own data value other than `undefined`, or an inherited one is refused.
-	const own = Object.getOwnPropertyDescriptor(options, "delegated");
-	if (own !== undefined ? !("value" in own) || own.value !== undefined : "delegated" in options)
-		refuse(
-			"INVALID_OPTIONS",
-			`delegated operations are PostgreSQL-only for now, on Better Auth's built-in Kysely database: build the kit with createBetterAuthSharing(), not with a ${labels.orm} auth binding`,
-		);
-	// One read of every option: what is validated is what the kit is built from.
-	const given = { ...options };
+	const given = readingOptions(() => {
+		if (checked === "deferred") assertOrganizationOnlySnapshot(reservedSnapshot(options));
+		// Delegated operations cannot run on an ORM binding whatever else is installed, so this refusal
+		// comes first: before the options are spread (a spread drops an inherited or non-enumerable
+		// `delegated` and invokes a getter), before storage or the binding is examined, before Prisma's
+		// admission loads its driver, before an executor is built and before the Sharing version is
+		// probed, so a caller is never told to upgrade a package for an operation that would still be
+		// refused afterwards. Read from the caller's own object without invoking a getter: an own
+		// accessor, an own data value other than `undefined`, or an inherited one is refused.
+		const own = Object.getOwnPropertyDescriptor(options, "delegated");
+		if (own !== undefined ? !("value" in own) || own.value !== undefined : "delegated" in options)
+			refuse(
+				"INVALID_OPTIONS",
+				`delegated operations are PostgreSQL-only for now, on Better Auth's built-in Kysely database: build the kit with createBetterAuthSharing(), not with a ${labels.orm} auth binding`,
+			);
+		// One read of every option: what is validated is what the kit is built from.
+		return { ...options };
+	});
+	// A top-level Proxy is checked again over this one copy, which is what the kit is built from.
+	if (checked === "deferred")
+		assertOrganizationOnlySnapshot(Object.assign(Object.create(null), given));
 	const storage = (given as { readonly storage?: unknown }).storage;
 	if (typeof storage !== "object" || storage === null)
 		refuse("INVALID_OPTIONS", "storage is required: { pool, authBinding }");
@@ -49,6 +100,12 @@ export async function createOrmBetterAuthSharing<
 	};
 	const policyStore = capturePolicyStore(storage, false);
 	const found = ormBindingInternals(authBinding);
+	// A bound tenancy binding never falls through to an organization kit.
+	if (classifyRegisteredAuth(authBinding) === "tenancy")
+		refuse(
+			"ADAPTER_UNSUPPORTED",
+			"bound tenancy bindings are not available through this entry point",
+		);
 	if (found === undefined || found.labels.kind !== labels.kind) {
 		const other = found?.labels;
 		refuse(
