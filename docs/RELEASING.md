@@ -84,8 +84,9 @@ killed, confirm it exited before removing the empty lock directory. A timeout is
 
 Resume refuses a base it cannot verify. Fix the cause, then resume again.
 
-- **Pin PR open while website `main` moved.** Resume will not rebase it, and a hand merge
-  fails the content check. Close the PR. Merge a reviewed source commit that changes no runtime
+- **Pin PR open while website `main` moved.** Resume reports that website `main` moved, or
+  `Review required` once the PR is closed. It will not rebase the PR, and a hand merge fails the
+  content check. Close the PR. Merge a reviewed source commit that changes no runtime
   code, changesets or inventory, such as a documentation fix. Resume then proposes a new pin
   branch from the current website `main`.
 - **Pin branch without a PR.** A pushed `release/docs-<record>` branch keeps the base saved
@@ -101,13 +102,31 @@ Resume refuses a base it cannot verify. Fix the cause, then resume again.
   2. Its title and body match what the command writes: `Promote Rolebook documentation <first 12
      characters of the record>` or `Release Rolebook skills v<version>`. A skills body names a
      source commit, which must be an ancestor of current source `main`.
-  3. The parent of its head commit is the saved base: `siteBase` when `siteRecord` names that
-     record, otherwise `site`, and `skillsBase`, otherwise `bundle`.
+  3. Its head commit has one parent. For skills, that is `skillsBase`, or `bundle` if it is not
+     set. For a pin, it is `siteMerge`, or `site` if it is not set, or a later commit on website
+     `main` that descends from it with the same `rolebook-source.json`.
   4. The merge commit's tree equals the head commit's tree. For skills, the merge commit is
      skills `main`. For a pin, it is website `main` or an ancestor of it, and the pin in
      `rolebook-source.json` has not changed since.
-  5. Then set `siteMerge` or `skillsBase` to the full merge commit SHA, keep the other fields
+  5. The content is what the command would have proposed. Matching trees in step 4 only show a
+     clean merge. For a pin, the head commit changes only `ref` in `rolebook-source.json`, to the
+     full earlier record SHA. For skills, rebuild the bundle and compare it as shown below.
+  6. Then set `siteMerge` or `skillsBase` to the full merge commit SHA, keep the other fields
      and resume. If any check fails, reconcile by hand.
+
+To rebuild a skills bundle, use two new clones. Check out the source commit named in the PR body
+in `source` and the parent from step 3 in `rolebook-skills`. Then run this from `source`:
+
+```sh
+bun ci && bun run build && bun run build:packages &&
+  bun run --cwd skills release-check &&
+  bun skills/scripts/publish.ts ../rolebook-skills &&
+  git -C ../rolebook-skills add -A &&
+  git -C ../rolebook-skills write-tree
+git -C ../rolebook-skills rev-parse '<merge-commit>^{tree}'
+```
+
+Both tree IDs must be identical. Ignore the commit and tag commands that `publish.ts` prints.
 
 ### Public content and daily checks
 

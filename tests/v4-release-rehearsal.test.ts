@@ -1206,6 +1206,15 @@ test("resume proposes a newer skills version from the saved merged skills commit
 	});
 });
 
+test("a skills merge is saved before tagging, so a failure there keeps it", async () => {
+	recorded();
+	host.tags.set(`refs/tags/v${version}`, "4".repeat(40));
+	await expect(resume()).rejects.toThrow(`Conflicting tag v${version}`);
+	expect(host.pulls.get(skills)?.state).toBe("MERGED");
+	expect(candidate().skillsBase).toBe(mergedSkills);
+	expect(candidate().siteBase).toBeUndefined();
+});
+
 test("a saved skills merge is tagged with its own version before the next one", async () => {
 	// Interrupted after saving the v1.1.0 merge and before tagging it.
 	recorded({ skillsBase: mergedSkills });
