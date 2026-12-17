@@ -2,6 +2,7 @@ import { MAX_AUDIT_EVENT_ID_LENGTH } from "@rolebook/sharing";
 import type { PlannedFamily } from "./membership-catalog.js";
 import type { Row } from "./membership-evidence.js";
 import { intentDigest, type Mandate } from "./membership-reconciliation-intent.js";
+import type { InvitationSettlement, JournalEntry } from "./membership-reconciliation-journal.js";
 import {
 	bytes,
 	decimal,
@@ -317,7 +318,16 @@ async function sqlitePages(
 	}
 }
 
-async function checkSqliteCompletions(s: Session, f: PlannedFamily, scoped: [string, string]) {
+async function checkSqliteCompletions(
+	s: Session,
+	f: PlannedFamily,
+	scoped: [string, string],
+	row?: ActionRow,
+) {
+	const onlyAction = row ? " AND resource_id=? AND native_key=?" : "";
+	const onlyNative = row ? " AND resource_id=? AND idempotency_key=?" : "";
+	const onlyLink = row ? " AND resource_id=?" : "";
+	const key = row ? [row.resourceId, row.nativeKey] : [];
 	const actionKey = ["resource_id", "namespace", "native_key"];
 	const fields = s.textColumns(
 		[
@@ -336,8 +346,8 @@ async function checkSqliteCompletions(s: Session, f: PlannedFamily, scoped: [str
 	);
 	await sqlitePages(
 		fields,
-		`${s.rec.action} WHERE tenant_id=? AND family=? AND state='committed'`,
-		scoped,
+		`${s.rec.action} WHERE tenant_id=? AND family=? AND state='committed'${onlyAction}`,
+		[...scoped, ...key],
 		actionKey,
 		(row) => {
 			opaque(row.resource_id);
@@ -368,8 +378,8 @@ async function checkSqliteCompletions(s: Session, f: PlannedFamily, scoped: [str
 	);
 	await sqlitePages(
 		audit,
-		`${table(f.sharing.audit)} WHERE tenant_id=?`,
-		[scoped[0]],
+		`${table(f.sharing.audit)} WHERE tenant_id=?${onlyNative}`,
+		[scoped[0], ...key],
 		auditKey,
 		(row) => {
 			opaque(row.event_id, MAX_AUDIT_EVENT_ID_LENGTH);
@@ -381,8 +391,8 @@ async function checkSqliteCompletions(s: Session, f: PlannedFamily, scoped: [str
 	const invitationKey = ["resource_id", "incarnation", "invitation_id"];
 	await sqlitePages(
 		s.textColumns([...invitationKey, "issuer", "recipient", "issue_key"], ["settlement"]),
-		`${s.rec.invitation} WHERE tenant_id=? AND family=?`,
-		scoped,
+		`${s.rec.invitation} WHERE tenant_id=? AND family=?${onlyLink}`,
+		[...scoped, ...key.slice(0, 1)],
 		invitationKey,
 		(row) => {
 			opaque(row.resource_id);
@@ -396,8 +406,25 @@ async function checkSqliteCompletions(s: Session, f: PlannedFamily, scoped: [str
 	);
 }
 
-async function actionEvidence(s: Session, f: PlannedFamily, scoped: [string, string]) {
+export type ActionRow = Readonly<{ resourceId: string; nativeKey: string }>;
+export type LinkRow = Readonly<{ resourceId: string; incarnation: string; invitationId: string }>;
+
+// Prove every committed action and native record of one tenant family in both directions.
+// With `row`, only that action and the native records of its key are proved.
+export async function actionEvidence(
+	s: Session,
+	f: PlannedFamily,
+	scoped: [string, string],
+	row?: ActionRow,
+) {
 	const { q, rec } = s;
+	const key = row ? [row.resourceId, row.nativeKey] : [];
+	const only = (alias = "") =>
+		row ? ` AND ${alias && `${alias}.`}resource_id=? AND ${alias && `${alias}.`}native_key=?` : "";
+	const native = (alias = "") =>
+		row
+			? ` AND CAST(${alias && `${alias}.`}resource_id AS text)=? AND ${alias && `${alias}.`}idempotency_key=?`
+			: "";
 	const a = f.sharing;
 	const audit = table(a.audit);
 	const lifecycle = table(a.lifecycle);
@@ -442,10 +469,10 @@ async function actionEvidence(s: Session, f: PlannedFamily, scoped: [string, str
 	requireFact(
 		!(
 			await q(
-				`SELECT 1 FROM ${rec.action} WHERE tenant_id=? AND family=? AND state='committed'
+				`SELECT 1 FROM ${rec.action} WHERE tenant_id=? AND family=? AND state='committed'${only()}
  AND (result_revision IS NULL OR ${invalidDigits} OR length(result_revision) NOT BETWEEN 1 AND 19
  OR result_revision LIKE '0_%' OR (length(result_revision)=19 AND result_revision>'${max}')) LIMIT 1`,
-				scoped,
+				[...scoped, ...key],
 			)
 		).length,
 	);
@@ -459,9 +486,9 @@ async function actionEvidence(s: Session, f: PlannedFamily, scoped: [string, str
 				requireFact(
 					!(
 						await q(
-							`SELECT 1 FROM ${relation} WHERE tenant_id=? AND family=?
+							`SELECT 1 FROM ${relation} WHERE tenant_id=? AND family=?${relation === rec.action ? only() : row ? " AND resource_id=?" : ""}
  AND resource_id !~ '${canonicalUuid.source}' LIMIT 1`,
-							scoped,
+							[...scoped, ...(relation === rec.action ? key : key.slice(0, 1))],
 						)
 					).length,
 				);
@@ -473,21 +500,21 @@ async function actionEvidence(s: Session, f: PlannedFamily, scoped: [string, str
 		requireFact(
 			!(
 				await q(
-					`SELECT 1 FROM ${rec.invitation} WHERE tenant_id=? AND family=?
+					`SELECT 1 FROM ${rec.invitation} WHERE tenant_id=? AND family=?${row ? " AND resource_id=?" : ""}
  AND (${invalidLink} OR NOT (${tokenId})
  OR (settlement IS NOT NULL AND NOT (${opaqueSql(s, "settlement", true, MAX_AUDIT_EVENT_ID_LENGTH)}))) LIMIT 1`,
-					scoped,
+					[...scoped, ...key.slice(0, 1)],
 				)
 			).length,
 		);
 		requireFact(
 			!(
 				await q(
-					`SELECT 1 FROM ${audit} WHERE tenant_id=? AND (NOT (${eventId})
+					`SELECT 1 FROM ${audit} WHERE tenant_id=?${native()} AND (NOT (${eventId})
  OR (invitation_id IS NOT NULL AND NOT (${tokenId}))
  OR NOT (${opaqueSql(s, "CAST(resource_id AS text)")})
  OR (incarnation_id IS NOT NULL AND NOT (${opaqueSql(s, "incarnation_id")}))) LIMIT 1`,
-					[scoped[0]],
+					[scoped[0], ...key],
 				)
 			).length,
 		);
@@ -497,9 +524,9 @@ async function actionEvidence(s: Session, f: PlannedFamily, scoped: [string, str
 		requireFact(
 			!(
 				await q(
-					`SELECT 1 FROM ${rec.action} WHERE tenant_id=? AND family=? AND state='committed'
+					`SELECT 1 FROM ${rec.action} WHERE tenant_id=? AND family=? AND state='committed'${only()}
  AND (${invalid} OR (event_id IS NOT NULL AND NOT (${eventId}))) LIMIT 1`,
-					scoped,
+					[...scoped, ...key],
 				)
 			).length,
 		);
@@ -514,38 +541,38 @@ async function actionEvidence(s: Session, f: PlannedFamily, scoped: [string, str
 		requireFact(
 			!(
 				await q(
-					`SELECT 1 FROM ${relation} n WHERE n.tenant_id=? AND NOT EXISTS
+					`SELECT 1 FROM ${relation} n WHERE n.tenant_id=?${native("n")} AND NOT EXISTS
  (SELECT 1 FROM ${rec.action} x WHERE x.tenant_id=? AND x.family=? AND x.state='committed' AND ${probeJournal(f, "n")} AND ${match}) LIMIT 1`,
-					[scoped[0], ...scoped],
+					[scoped[0], ...key, ...scoped],
 				)
 			).length,
 		);
 	requireFact(
 		!(
 			await q(
-				`SELECT 1 FROM ${audit} e WHERE e.tenant_id=? AND e.action<>'resource.initialized' AND NOT EXISTS
+				`SELECT 1 FROM ${audit} e WHERE e.tenant_id=? AND e.action<>'resource.initialized'${native("e")} AND NOT EXISTS
  (SELECT 1 FROM ${rec.action} x WHERE x.tenant_id=? AND x.family=? AND x.state='committed'
  AND x.namespace=CASE e.action WHEN 'resource.deleted' THEN 'lifecycle:delete' WHEN 'resource.moved' THEN 'lifecycle:move' ELSE 'mutation' END
  AND ${probeJournal(f, "e")} AND ${event}) LIMIT 1`,
-				[scoped[0], ...scoped],
+				[scoped[0], ...key, ...scoped],
 			)
 		).length,
 	);
 	requireFact(
 		!(
 			await q(
-				`SELECT 1 FROM ${rec.action} x WHERE x.tenant_id=? AND x.family=? AND x.state='committed' AND x.event_id IS NOT NULL
+				`SELECT 1 FROM ${rec.action} x WHERE x.tenant_id=? AND x.family=? AND x.state='committed' AND x.event_id IS NOT NULL${only("x")}
  AND NOT EXISTS (SELECT 1 FROM ${audit} e WHERE e.tenant_id=? AND ${probeNative(f, "e")} AND ${event}) LIMIT 1`,
-				[...scoped, scoped[0]],
+				[...scoped, ...key, scoped[0]],
 			)
 		).length,
 	);
 	requireFact(
 		!(
 			await q(
-				`SELECT 1 FROM ${rec.action} x WHERE x.tenant_id=? AND x.family=? AND x.state='committed' AND x.event_id IS NOT NULL
+				`SELECT 1 FROM ${rec.action} x WHERE x.tenant_id=? AND x.family=? AND x.state='committed' AND x.event_id IS NOT NULL${only("x")}
  AND x.namespace<>'mutation' AND NOT EXISTS (SELECT 1 FROM ${lifecycle} n WHERE n.tenant_id=? AND ${probeNative(f, "n")} AND ${lifecycleReceipt}) LIMIT 1`,
-				[...scoped, scoped[0]],
+				[...scoped, ...key, scoped[0]],
 			)
 		).length,
 	);
@@ -563,7 +590,7 @@ async function actionEvidence(s: Session, f: PlannedFamily, scoped: [string, str
  AND namespace='mutation' AND kind='transferOwnership' AND event_id IS NOT NULL)
  SELECT 1 FROM transfers WHERE revision<=expected_revision
  UNION ALL
- SELECT 1 FROM ${rec.action} x WHERE x.tenant_id=? AND x.family=? AND x.state='committed' AND x.event_id IS NULL
+ SELECT 1 FROM ${rec.action} x WHERE x.tenant_id=? AND x.family=? AND x.state='committed' AND x.event_id IS NULL${only("x")}
  AND (x.namespace<>'mutation' OR x.kind<>'transferOwnership' OR x.result_revision<>CAST(x.expected_revision AS text)
  OR EXISTS (SELECT 1 FROM ${audit} e WHERE ${eventKey})
  OR COALESCE(
@@ -576,22 +603,22 @@ async function actionEvidence(s: Session, f: PlannedFamily, scoped: [string, str
  OR (NOT EXISTS (SELECT 1 FROM ${mutation} n WHERE ${probeNative(f, "n")} AND ${receipt})
  AND NOT EXISTS (SELECT 1 FROM ${rec.action} d WHERE d.tenant_id=x.tenant_id AND d.family=x.family AND d.resource_id=x.resource_id
  AND d.incarnation=x.incarnation AND d.expected_revision>=x.expected_revision AND d.namespace='lifecycle:delete' AND d.state='committed'))) LIMIT 1`,
-				[...scoped, ...scoped],
+				[...scoped, ...scoped, ...key],
 			)
 		).length,
 	);
 	requireFact(
 		!(
 			await q(
-				`SELECT 1 FROM ${rec.action} x WHERE x.tenant_id=? AND x.family=? AND x.state='void'
+				`SELECT 1 FROM ${rec.action} x WHERE x.tenant_id=? AND x.family=? AND x.state='void'${only("x")}
  AND (EXISTS (SELECT 1 FROM ${audit} e WHERE ${eventKey})
  OR EXISTS (SELECT 1 FROM ${mutation} n WHERE ${nativeKey})
  OR EXISTS (SELECT 1 FROM ${lifecycle} n WHERE ${nativeKey})) LIMIT 1`,
-				scoped,
+				[...scoped, ...key],
 			)
 		).length,
 	);
-	if (!s.pg) await checkSqliteCompletions(s, f, scoped);
+	if (!s.pg) await checkSqliteCompletions(s, f, scoped, row);
 }
 
 const invitationFields = ["invitation_id", "created_by_type", "created_by_id"];
@@ -604,6 +631,99 @@ const nullableInvitationFields = [
 	"consumed_by_type",
 	"consumed_by_id",
 ];
+
+// Prove every invitation link of one tenant family against its issuance, settlement and native
+// row. With `row`, only that link and the native rows of its invitation are proved.
+export async function invitationEvidence(
+	s: Session,
+	f: PlannedFamily,
+	scoped: [string, string],
+	row?: LinkRow,
+) {
+	const { q, rec } = s;
+	const a = f.sharing;
+	const link = row ? " AND x.resource_id=? AND x.incarnation=? AND x.invitation_id=?" : "";
+	const linkKey = row ? [row.resourceId, row.incarnation, row.invitationId] : [];
+	// Resource deletion cascades native invitations, but both journal links
+	// must still identify the exact invitation in the retained audit trail.
+	requireFact(
+		!(
+			await q(
+				`SELECT 1 FROM ${rec.invitation} x WHERE x.tenant_id=? AND x.family=?${link}
+ AND (NOT EXISTS (SELECT 1 FROM ${rec.action} issued
+ JOIN ${table(a.audit)} origin ON ${probeNative(f, "origin")} AND origin.event_id=issued.event_id
+ AND origin.incarnation_id=x.incarnation AND origin.action='invitation.issued' AND origin.invitation_id=x.invitation_id
+ WHERE issued.tenant_id=x.tenant_id AND issued.family=x.family AND issued.resource_id=x.resource_id
+ AND issued.namespace='mutation' AND issued.native_key=x.issue_key AND issued.kind='issueInvitation'
+ AND issued.incarnation=x.incarnation AND issued.state='committed'
+ AND issued.actor=x.issuer AND issued.actor_generation=x.issuer_generation
+ AND issued.subject_id=x.recipient AND issued.subject_generation=x.recipient_generation)
+ OR (x.settlement IS NOT NULL AND NOT EXISTS (SELECT 1 FROM ${rec.action} settled
+ JOIN ${table(a.audit)} e ON ${probeNative(f, "e")} AND e.event_id=settled.event_id
+ AND e.idempotency_key=settled.native_key AND e.incarnation_id=x.incarnation AND e.invitation_id=x.invitation_id
+ WHERE settled.tenant_id=x.tenant_id AND settled.family=x.family AND settled.resource_id=x.resource_id
+ AND settled.namespace='mutation' AND settled.state='committed' AND settled.incarnation=x.incarnation
+ AND settled.event_id=x.settlement AND e.actor_type='user' AND e.actor_id=settled.actor
+ AND ((settled.kind='revokeInvitation' AND e.action='invitation.revoked' AND settled.target=x.invitation_id
+ AND e.subject_type IS NULL AND e.subject_id IS NULL)
+ OR (settled.kind IN ('consumeInvitation','acceptInvitation') AND e.action='invitation.consumed'
+ AND settled.subject_id=x.recipient AND settled.subject_generation=x.recipient_generation
+ AND settled.actor=x.recipient AND settled.actor_generation=x.recipient_generation
+ AND e.subject_type='user' AND e.subject_id=settled.subject_id))))) LIMIT 1`,
+				[...scoped, ...linkKey],
+			)
+		).length,
+	);
+	// An unsettled link needs its active native invitation, unless a committed deletion of
+	// that exact incarnation removed every native row of the invitation with the resource.
+	requireFact(
+		!(
+			await q(
+				`SELECT 1 FROM ${rec.invitation} x WHERE x.tenant_id=? AND x.family=? AND x.settlement IS NULL${link}
+ AND NOT EXISTS (SELECT 1 FROM ${table(a.invitation)} i WHERE ${probeNative(f, "i")} AND i.invitation_id=x.invitation_id AND i.revoked_at IS NULL AND i.consumed_at IS NULL)
+ AND NOT (EXISTS (SELECT 1 FROM ${rec.action} d WHERE d.tenant_id=x.tenant_id AND d.family=x.family AND d.resource_id=x.resource_id
+ AND d.incarnation=x.incarnation AND d.namespace='lifecycle:delete' AND d.kind='delete' AND d.state='committed')
+ AND NOT EXISTS (SELECT 1 FROM ${table(a.invitation)} i WHERE ${probeNative(f, "i")} AND i.invitation_id=x.invitation_id)) LIMIT 1`,
+				[...scoped, ...linkKey],
+			)
+		).length,
+	);
+	requireFact(
+		!(
+			await q(
+				`SELECT 1 FROM ${rec.invitation} x JOIN ${table(a.invitation)} i
+ ON ${probeNative(f, "i")}
+ AND i.invitation_id=x.invitation_id AND i.revoked_at IS NULL AND i.consumed_at IS NULL
+ WHERE x.tenant_id=? AND x.family=? AND x.settlement IS NOT NULL${link} LIMIT 1`,
+				[...scoped, ...linkKey],
+			)
+		).length,
+	);
+	// Check retained settlements as a set. They do not consume the bounded work queue,
+	// but a forged settlement must never make a live invitation disappear from it.
+	requireFact(
+		!(
+			await q(
+				`SELECT 1 FROM ${table(a.invitation)} i
+ WHERE i.tenant_id=?${row ? " AND CAST(i.resource_id AS text)=? AND i.invitation_id=?" : ""} AND (i.revoked_at IS NOT NULL OR i.consumed_at IS NOT NULL)
+ AND (i.recipient_email IS NOT NULL OR NOT EXISTS (SELECT 1 FROM ${rec.invitation} x
+ JOIN ${table(a.owner)} o ON o.tenant_id=i.tenant_id AND o.resource_id=i.resource_id AND o.incarnation_id=x.incarnation
+ JOIN ${table(a.audit)} e ON e.tenant_id=i.tenant_id AND e.resource_id=i.resource_id AND e.event_id=x.settlement
+ AND e.incarnation_id=x.incarnation AND e.invitation_id=i.invitation_id
+ WHERE ${probeJournal(f, "i")} AND x.family=?
+ AND x.invitation_id=i.invitation_id AND i.created_by_type='user' AND i.recipient_subject_type='user'
+ AND x.issuer=i.created_by_id AND x.recipient=i.recipient_subject_id
+ AND ((i.revoked_at IS NOT NULL AND i.consumed_at IS NULL AND e.action='invitation.revoked'
+ AND i.revoked_by_type='user' AND i.revoked_by_id=e.actor_id
+ AND i.consumed_by_type IS NULL AND i.consumed_by_id IS NULL)
+ OR (i.consumed_at IS NOT NULL AND i.revoked_at IS NULL AND e.action='invitation.consumed'
+ AND i.consumed_by_type='user' AND i.consumed_by_id=e.subject_id AND i.consumed_by_id=x.recipient
+ AND i.revoked_by_type IS NULL AND i.revoked_by_id IS NULL)))) LIMIT 1`,
+				[scoped[0], ...(row ? [row.resourceId, row.invitationId] : []), scoped[1]],
+			)
+		).length,
+	);
+}
 
 // Deliberately bounded. A lookahead is a refusal, never evidence of a complete scan.
 export async function discover(s: Session, m: Mandate): Promise<Work | undefined> {
@@ -668,79 +788,7 @@ export async function discover(s: Session, m: Mandate): Promise<Work | undefined
 			).length,
 		);
 		await actionEvidence(s, f, scoped);
-		// Resource deletion cascades native invitations, but both journal links
-		// must still identify the exact invitation in the retained audit trail.
-		requireFact(
-			!(
-				await q(
-					`SELECT 1 FROM ${rec.invitation} x WHERE x.tenant_id=? AND x.family=?
- AND (NOT EXISTS (SELECT 1 FROM ${rec.action} issued
- JOIN ${table(a.audit)} origin ON ${probeNative(f, "origin")} AND origin.event_id=issued.event_id
- AND origin.incarnation_id=x.incarnation AND origin.action='invitation.issued' AND origin.invitation_id=x.invitation_id
- WHERE issued.tenant_id=x.tenant_id AND issued.family=x.family AND issued.resource_id=x.resource_id
- AND issued.namespace='mutation' AND issued.native_key=x.issue_key AND issued.kind='issueInvitation'
- AND issued.incarnation=x.incarnation AND issued.state='committed'
- AND issued.actor=x.issuer AND issued.actor_generation=x.issuer_generation
- AND issued.subject_id=x.recipient AND issued.subject_generation=x.recipient_generation)
- OR (x.settlement IS NOT NULL AND NOT EXISTS (SELECT 1 FROM ${rec.action} settled
- JOIN ${table(a.audit)} e ON ${probeNative(f, "e")} AND e.event_id=settled.event_id
- AND e.idempotency_key=settled.native_key AND e.incarnation_id=x.incarnation AND e.invitation_id=x.invitation_id
- WHERE settled.tenant_id=x.tenant_id AND settled.family=x.family AND settled.resource_id=x.resource_id
- AND settled.namespace='mutation' AND settled.state='committed' AND settled.incarnation=x.incarnation
- AND settled.event_id=x.settlement AND e.actor_type='user' AND e.actor_id=settled.actor
- AND ((settled.kind='revokeInvitation' AND e.action='invitation.revoked' AND settled.target=x.invitation_id
- AND e.subject_type IS NULL AND e.subject_id IS NULL)
- OR (settled.kind IN ('consumeInvitation','acceptInvitation') AND e.action='invitation.consumed'
- AND settled.subject_id=x.recipient AND settled.subject_generation=x.recipient_generation
- AND settled.actor=x.recipient AND settled.actor_generation=x.recipient_generation
- AND e.subject_type='user' AND e.subject_id=settled.subject_id))))) LIMIT 1`,
-					scoped,
-				)
-			).length,
-		);
-		requireFact(
-			!(
-				await q(
-					`SELECT 1 FROM ${rec.invitation} x WHERE tenant_id=? AND family=? AND settlement IS NULL AND NOT EXISTS (SELECT 1 FROM ${table(a.invitation)} i WHERE ${probeNative(f, "i")} AND i.invitation_id=x.invitation_id AND i.revoked_at IS NULL AND i.consumed_at IS NULL) LIMIT 1`,
-					scoped,
-				)
-			).length,
-		);
-		requireFact(
-			!(
-				await q(
-					`SELECT 1 FROM ${rec.invitation} x JOIN ${table(a.invitation)} i
- ON ${probeNative(f, "i")}
- AND i.invitation_id=x.invitation_id AND i.revoked_at IS NULL AND i.consumed_at IS NULL
- WHERE x.tenant_id=? AND x.family=? AND x.settlement IS NOT NULL LIMIT 1`,
-					scoped,
-				)
-			).length,
-		);
-		// Check retained settlements as a set. They do not consume the bounded work queue,
-		// but a forged settlement must never make a live invitation disappear from it.
-		requireFact(
-			!(
-				await q(
-					`SELECT 1 FROM ${table(a.invitation)} i
- WHERE i.tenant_id=? AND (i.revoked_at IS NOT NULL OR i.consumed_at IS NOT NULL)
- AND (i.recipient_email IS NOT NULL OR NOT EXISTS (SELECT 1 FROM ${rec.invitation} x
- JOIN ${table(a.owner)} o ON o.tenant_id=i.tenant_id AND o.resource_id=i.resource_id AND o.incarnation_id=x.incarnation
- JOIN ${table(a.audit)} e ON e.tenant_id=i.tenant_id AND e.resource_id=i.resource_id AND e.event_id=x.settlement
- AND e.incarnation_id=x.incarnation AND e.invitation_id=i.invitation_id
- WHERE ${probeJournal(f, "i")} AND x.family=?
- AND x.invitation_id=i.invitation_id AND i.created_by_type='user' AND i.recipient_subject_type='user'
- AND x.issuer=i.created_by_id AND x.recipient=i.recipient_subject_id
- AND ((i.revoked_at IS NOT NULL AND i.consumed_at IS NULL AND e.action='invitation.revoked'
- AND i.revoked_by_type='user' AND i.revoked_by_id=e.actor_id
- AND i.consumed_by_type IS NULL AND i.consumed_by_id IS NULL)
- OR (i.consumed_at IS NOT NULL AND i.revoked_at IS NULL AND e.action='invitation.consumed'
- AND i.consumed_by_type='user' AND i.consumed_by_id=e.subject_id AND i.consumed_by_id=x.recipient
- AND i.revoked_by_type IS NULL AND i.revoked_by_id IS NULL)))) LIMIT 1`,
-					scoped,
-				)
-			).length,
-		);
+		await invitationEvidence(s, f, scoped);
 	}
 	// Prove every grant as a set and every bounded invitation individually. Keep only
 	// the first candidate per family, without allowing it to short-circuit validation.
@@ -897,8 +945,14 @@ export async function verifyAction(s: Session, m: Mandate, w: Work, child: Row) 
 		requireFact(await invitation(s, w.family, m, w.id, w.incarnation, child, true), "conflict");
 }
 
-export async function complete(s: Session, m: Mandate, w: Work, revision: string) {
-	const { q, rec } = s;
+// Read and check the committed cleanup effect. The journal writes its action and settlement.
+export async function completion(
+	s: Session,
+	m: Mandate,
+	w: Work,
+	revision: string,
+): Promise<Readonly<{ entry: JournalEntry; settlement?: InvitationSettlement }>> {
+	const { q } = s;
 	const f = w.family;
 	const a = f.sharing;
 	const after = await resource(s, f, m.tenantId, w.id, false);
@@ -916,10 +970,9 @@ export async function complete(s: Session, m: Mandate, w: Work, revision: string
 			key,
 		),
 	);
+	const fingerprint = receipt.idempotency_fingerprint;
 	requireFact(
-		receipt.rev === revision &&
-			typeof receipt.idempotency_fingerprint === "string" &&
-			receipt.idempotency_fingerprint.length > 0,
+		receipt.rev === revision && typeof fingerprint === "string" && fingerprint.length > 0,
 	);
 	const eventFields = s.textColumns(
 		["event_id", "incarnation_id", "actor_id", "actor_type", "action"],
@@ -943,6 +996,7 @@ export async function complete(s: Session, m: Mandate, w: Work, revision: string
 			(s.pg ? event.position !== null : event.position === null),
 	);
 	const target = [m.tenantId, w.id, w.target];
+	let settlement: InvitationSettlement | undefined;
 	if (w.kind === "revokeMember") {
 		requireFact(
 			event.action === "member.revoked" &&
@@ -971,37 +1025,42 @@ export async function complete(s: Session, m: Mandate, w: Work, revision: string
 				[...target, m.actor],
 			),
 		);
-		one(
-			await q(
-				`UPDATE ${rec.invitation} SET settlement=? WHERE tenant_id=? AND family=? AND resource_id=? AND incarnation=? AND invitation_id=? AND settlement IS NULL RETURNING 1`,
-				[eventId, m.tenantId, f.family, w.id, w.incarnation, w.target],
-			),
-		);
+		settlement = Object.freeze({
+			tenantId: m.tenantId,
+			family: f.family,
+			resourceId: w.id,
+			incarnation: w.incarnation,
+			invitationId: w.target,
+			settledBy: eventId,
+		});
 	}
-	one(
-		await q(
-			`INSERT INTO ${rec.action} VALUES (?,?,?,'mutation',?,?,?,?,CAST(? AS bigint),?,CAST(? AS bigint),?,?,CAST(? AS bigint),?,?,'committed',?,?,?) ON CONFLICT DO NOTHING RETURNING 1`,
-			[
-				m.tenantId,
-				f.family,
-				w.id,
-				w.key,
-				m.operationId,
-				w.digest,
-				m.actor,
-				String(m.actorGeneration),
-				m.subjectId,
-				String(m.expectedGeneration),
-				w.incarnation,
-				w.version,
-				w.revision,
-				w.kind,
-				w.target,
-				revision,
-				eventId,
-				receipt.idempotency_fingerprint,
-			],
-		),
-		"conflict",
-	);
+	const entry: JournalEntry = Object.freeze({
+		tenantId: m.tenantId,
+		family: f.family,
+		resourceId: w.id,
+		namespace: "mutation",
+		kind: w.kind,
+		nativeKey: w.key,
+		nativeFingerprint: fingerprint,
+		incarnation: w.incarnation,
+		version: w.version,
+		expectedRevision: w.revision,
+		resultRevision: revision,
+		eventId,
+		actor: m.actor,
+		actorGeneration: m.actorGeneration,
+		subject: m.subjectId,
+		subjectGeneration: m.expectedGeneration,
+		target: w.target,
+		participants: Object.freeze([
+			Object.freeze({ role: "actor", subject: m.actor, generation: m.actorGeneration }),
+			Object.freeze({
+				role: "removedMember",
+				subject: m.subjectId,
+				generation: m.expectedGeneration,
+			}),
+		]),
+		attribution: Object.freeze({ operationId: m.operationId, digest: w.digest }),
+	});
+	return Object.freeze(settlement ? { entry, settlement } : { entry });
 }

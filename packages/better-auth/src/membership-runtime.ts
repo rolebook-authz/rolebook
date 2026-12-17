@@ -25,10 +25,13 @@ import { sqliteEnrollment } from "./membership-enrollment-sqlite.js";
  * leases and the code that runs statements through one. The only callers of the owners are the
  * fixed operations below: the two write runners, which commit only when their operation
  * succeeded, the schema, registration, structure and catalog inspectors, whose transactions are always
- * rolled back, and the ledger migrator and enroller, which commit only creation. Each owner
+ * rolled back, the ledger migrator and enroller, which commit only creation, and the membership
+ * reconciliation owner, whose planning phases and first admissions run SERIALIZABLE (PostgreSQL) or
+ * under `BEGIN IMMEDIATE` (SQLite) and commit whenever their fixed body returns. Each owner
  * hands its statement function to that fixed operation alone and revokes it when the operation
- * settles, so a reference kept past it reaches nothing. No export takes or returns a statement function, a
- * callback over one, a transaction control or a connection.
+ * settles, so a reference kept past it reaches nothing. No export takes or returns a statement
+ * function, a callback over one or a transaction control: the reconciliation owner takes a
+ * trusted connection at construction, then only tickets and requests.
  */
 import type { MembershipEnroller, MembershipEnrollment } from "./membership-enrollment.js";
 
@@ -88,6 +91,16 @@ import {
 	planCatalogInspection,
 } from "./membership-catalog-inspection-checks.js";
 import type { MembershipCatalogInspector } from "./membership-catalog-inspection.js";
+import { admitFirst } from "./membership-reconciliation-admission.js";
+import type { Work } from "./membership-reconciliation-inventory.js";
+import { Refusal, type Seal } from "./membership-reconciliation-layout.js";
+import { checked, planPhase, type PhaseTicket } from "./membership-reconciliation-phase.js";
+import { withPinnedSearchPath } from "./membership-reconciliation-postgres.js";
+import type {
+	AdmissionRequest,
+	AdmissionResult,
+	ReconcileResult,
+} from "./membership-reconciliation.js";
 import { quote, type ResolvedBetterAuthTables } from "./tables.js";
 
 /** The most subjects one verification reads. */
@@ -1742,5 +1755,176 @@ export function createMembershipEnroller(
 				finish,
 			);
 		},
+	});
+}
+
+// ---------------------------------------------------------------------------------------------
+// The membership reconciliation owner: start, finish and step planning, and first admissions,
+// in Wave 2's own transactions on a trusted connection. Both take the same writer barrier as the
+// Sharing adapters (SQLite: the database write lock; PostgreSQL: B first), so no new lock order.
+// ---------------------------------------------------------------------------------------------
+
+/** Only a serialization failure or a deadlock, on the error or its causes. */
+function retryablePostgres(error: unknown): boolean {
+	const seen = new Set<unknown>();
+	let current = error;
+	for (let depth = 0; depth <= 8; depth++) {
+		if (typeof current !== "object" || current === null || seen.has(current)) return false;
+		seen.add(current);
+		const code = (current as { readonly code?: unknown }).code;
+		if (code === "40001" || code === "40P01") return true;
+		current = (current as { readonly cause?: unknown }).cause;
+	}
+	return false;
+}
+
+/** A busy `BEGIN IMMEDIATE`: nothing ran and no transaction is open. */
+function busySqlite(error: unknown): boolean {
+	if (typeof error !== "object" || error === null) return false;
+	const { code, errno } = error as { readonly code?: unknown; readonly errno?: unknown };
+	if (typeof code === "string") return /^SQLITE_BUSY(_[A-Z]+)?$/.test(code);
+	const n = typeof errno === "number" ? errno : code;
+	return typeof n === "number" && (n & 0xff) === 5;
+}
+
+/**
+ * Bounded retry within the caller's budget: PostgreSQL `40001`/`40P01` (three attempts), SQLite
+ * busy (a hundred attempts, jittered exponential pauses never past the deadline). No attempt starts
+ * without budget. Anything else, or an exhausted budget, rethrows the last error unchanged.
+ */
+async function retrying<T>(
+	dialect: Dialect,
+	remainingMs: () => number,
+	attempt: () => Promise<T>,
+): Promise<T> {
+	const limit = dialect === "postgres" ? 3 : 100;
+	let last: { readonly error: unknown } | undefined;
+	for (let n = 1; n <= limit; n++) {
+		if (last && dialect === "sqlite") {
+			const pause = Math.floor(Math.random() * (Math.min(100, 5 * 2 ** (n - 2)) + 1));
+			const ms = Math.max(0, Math.min(pause, remainingMs()));
+			await new Promise((resolve) => setTimeout(resolve, ms));
+		}
+		if (!(remainingMs() > 0)) {
+			if (last) throw last.error;
+			throw new Refusal("unproven");
+		}
+		try {
+			return await attempt();
+		} catch (error) {
+			if (!(dialect === "postgres" ? retryablePostgres(error) : busySqlite(error))) throw error;
+			last = { error };
+		}
+	}
+	throw (last as { readonly error: unknown }).error;
+}
+
+/** The one `main` file of a `PRAGMA database_list` answer; anything else is not one database. */
+function mainFile(rows: readonly unknown[]): string {
+	let file: unknown;
+	for (const row of rows) {
+		const { name, file: path } = (row ?? {}) as {
+			readonly name?: unknown;
+			readonly file?: unknown;
+		};
+		if (name === "main" && file === undefined) file = path;
+		else if (name !== "temp") file = null;
+	}
+	if (typeof file !== "string" || file.length === 0)
+		throw new ConsistencyUnavailableError("dependency_unavailable");
+	return file;
+}
+
+export type ReconciliationOwner = Readonly<{
+	dialect: Dialect;
+	phase(ticket: PhaseTicket): Promise<ReconcileResult | Work>;
+	admit(request: AdmissionRequest, remainingMs: () => number): Promise<AdmissionResult>;
+	/** SQLite: the database file the last owned attempt proved both connections share. */
+	file(): string | undefined;
+}>;
+
+/**
+ * Wave 2's own transaction owner for reconciliation: never a general transaction bridge. The
+ * connection is checked at construction. On SQLite each attempt first proves the host connection
+ * and the Sharing executor open the same database file.
+ */
+export function createMembershipReconciliationOwner(
+	captured: CapturedBinding,
+	seal: Seal,
+	connection: BindingPgPool | InspectionSqliteDatabase,
+	executor: object,
+): ReconciliationOwner {
+	const what = "membership reconciliation";
+	const { dialect } = captured;
+	type Body<T> = (writer: {
+		query(text: string, values: readonly string[]): Promise<{ readonly rows: readonly Row[] }>;
+	}) => Promise<T>;
+	let owned: <T>(remainingMs: () => number, body: Body<T>) => Promise<T>;
+	let file: string | undefined;
+	if (dialect === "postgres") {
+		const pool = connection as BindingPgPool;
+		requirePool(pool, what);
+		requireUnpipelined(pool, what);
+		owned = (remainingMs, body) =>
+			retrying(dialect, remainingMs, () =>
+				ownedPostgres(
+					pool,
+					what,
+					(raw) =>
+						body({
+							query: async (text, values) => ({ rows: answerRows(await raw(text, values)) }),
+						}),
+					"commit",
+					"serializable",
+				),
+			);
+	} else {
+		const db = connection as InspectionSqliteDatabase;
+		const run = freshStatements(db, what);
+		const sharing = executor as {
+			query?(sql: string, values: readonly string[]): Promise<{ readonly rows?: unknown }>;
+		};
+		if (types.isProxy(executor) || typeof sharing.query !== "function")
+			throw new TypeError(`${what} requires the Sharing executor`);
+		const sameFile = async () => {
+			file = undefined;
+			const theirs = (await (sharing.query as NonNullable<typeof sharing.query>)(
+				"PRAGMA database_list",
+				[],
+			)) as Answer;
+			const expected = mainFile(answerRows(theirs));
+			if (mainFile(run("PRAGMA database_list")) !== expected)
+				throw new ConsistencyUnavailableError("dependency_unavailable");
+			file = expected;
+		};
+		owned = (remainingMs, body) =>
+			retrying(dialect, remainingMs, async () => {
+				await sameFile();
+				return ownedSqlite(
+					db,
+					run,
+					(statement, ours) =>
+						body({
+							async query(text, values) {
+								if (!ours()) throw new ConsistencyUnavailableError("dependency_unavailable");
+								const rows = statement(text, values);
+								if (!ours()) throw new ConsistencyUnavailableError("dependency_unavailable");
+								return { rows: answerRows({ rows }) };
+							},
+						}),
+					"commit",
+				);
+			});
+	}
+	return Object.freeze({
+		dialect,
+		phase: (ticket: PhaseTicket) =>
+			owned(ticket.remainingMs, (writer) => planPhase(captured, seal, ticket, writer)),
+		admit: (request: AdmissionRequest, remainingMs: () => number) =>
+			owned(remainingMs, (writer) => {
+				const { s } = checked(captured, writer, { authorize() {}, remainingMs }, true);
+				return withPinnedSearchPath(s, () => admitFirst(s, seal, request), true);
+			}),
+		file: () => file,
 	});
 }

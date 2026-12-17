@@ -40,6 +40,8 @@ import {
 	createMembershipReconciler,
 	enrollmentWitness,
 	type ReconcileRequest,
+	type ReconcilerHooks,
+	type ReconcilerHost,
 } from "../src/membership-reconciliation.js";
 import { resolveTables } from "../src/tables.js";
 import { createScratchDatabase } from "./pg-setup.js";
@@ -75,6 +77,8 @@ export async function fixture(
 		families?: number;
 		twoTenants?: boolean;
 		eligible?: () => boolean;
+		/** Awaited inside every adapter mutation transaction, before its eligibility locks. */
+		pause?: (subjects: readonly { type: string; id: string }[]) => Promise<void>;
 		beforeResolve?: (q: InspectionQuery) => Promise<void>;
 		wait?: (delay: number) => Promise<void>;
 		beforeArm?: (q: InspectionQuery) => Promise<void>;
@@ -82,6 +86,12 @@ export async function fixture(
 		deploymentId?: string;
 		epoch?: string;
 		otherUser?: string;
+		/** Run planning in Wave 2's own transactions on a host connection, approving every hooks object. */
+		hosted?: boolean;
+		/** Called with each hooks object before execute, when hosted. */
+		approve?: (hooks: ReconcilerHooks) => void;
+		/** Let members leave every family. */
+		allowLeave?: boolean;
 	} = {},
 ) {
 	const postgres = dialect === "postgres";
@@ -177,9 +187,11 @@ export async function fixture(
 	const tenants = options.twoTenants ? [defaultTenant, "u"] : [defaultTenant];
 	const users = ["alice", "boss", options.otherUser ?? "ben"];
 	let worker: ReturnType<typeof createBunSqliteQueryExecutor> | undefined;
+	let hostDb: Database | undefined;
 	async function close() {
 		try {
 			await worker?.close();
+			hostDb?.close();
 			db?.close();
 			await pool?.end();
 			if (scratch) await dropScratchDatabase(scratch);
@@ -323,6 +335,7 @@ export async function fixture(
 					subjects: readonly { type: string; id: string }[];
 					executor: { query(text: string, values: string[]): Promise<{ rows: readonly Row[] }> };
 				}) {
+					await options.pause?.(input.subjects);
 					if (options.eligible && !options.eligible()) return false;
 					for (const subject of input.subjects) {
 						if (subject.type !== "user") return false;
@@ -371,6 +384,7 @@ export async function fixture(
 					...(types.length < 64 ? { manager: `${type}_manager` } : {}),
 				},
 				ownershipRole: `${type}_owner`,
+				...(options.allowLeave ? { allowLeave: true } : {}),
 				actions: Object.fromEntries(
 					actions.map((action) => [action, `${type}:${action}` as const]),
 				),
@@ -411,7 +425,25 @@ export async function fixture(
 			),
 		});
 		const issuer = removalIssuer(deploymentId, epoch);
-		const gate = createMembershipReconciler(c, seal, issuer, sharing, executor);
+		const approved: ReconcilerHooks[] = [];
+		const openHost = () => {
+			const database = new Database(filename);
+			database.exec(
+				"PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;PRAGMA foreign_keys=ON;PRAGMA busy_timeout=0",
+			);
+			return database;
+		};
+		if (options.hosted && !pool) hostDb = openHost();
+		const host: ReconcilerHost | undefined = options.hosted
+			? {
+					approve(hooks) {
+						approved.push(hooks);
+						options.approve?.(hooks);
+					},
+					connection: (pool ?? hostDb) as ReconcilerHost["connection"],
+				}
+			: undefined;
+		const gate = createMembershipReconciler(c, seal, issuer, sharing, executor, host);
 		const request = (phase: Phase, extra: Partial<Mandate> = {}): ReconcileRequest => {
 			const mandate: Mandate = {
 				tenantId: defaultTenant,
@@ -555,6 +587,13 @@ export async function fixture(
 			rec,
 			app,
 			adapters,
+			host,
+			hostDb,
+			approved,
+			filename,
+			openHost,
+			deploymentId,
+			epoch,
 		};
 	} catch (error) {
 		await close();

@@ -1148,6 +1148,7 @@ describe("internal module surfaces", () => {
 			"createMembershipDeploymentAnchorInspector",
 			"createMembershipEnroller",
 			"createMembershipLedgerMigrator",
+			"createMembershipReconciliationOwner",
 			"createMembershipRegistrationInspector",
 			"createMembershipSchemaInspector",
 			"createMembershipStructureInspector",

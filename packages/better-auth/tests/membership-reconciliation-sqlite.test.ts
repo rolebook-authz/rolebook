@@ -1,4 +1,6 @@
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
+import { bindReconciliation } from "../src/membership-reconciliation-actions.js";
 import { session } from "../src/membership-reconciliation-layout.js";
 import { profile, verifyDeployment } from "../src/membership-reconciliation-plan.js";
 import { sqliteLayout } from "../src/membership-reconciliation-sqlite.js";
@@ -519,6 +521,30 @@ test("SQLite checks frozen cross-tenant bytes and the sealed restore_epoch befor
 		);
 		expect(await finish()).toEqual({ status: "rebound" });
 	} finally {
+		await w.close();
+	}
+});
+
+test("T5: hosted planning retries a busy BEGIN IMMEDIATE within its budget only", async () => {
+	const w = await fixture("sqlite", { hosted: true });
+	const other = new Database(w.filename);
+	try {
+		other.exec("PRAGMA busy_timeout=0");
+		other.exec("BEGIN IMMEDIATE");
+		setTimeout(() => other.exec("ROLLBACK"), 200);
+		const started = performance.now();
+		expect(await w.gate.start(w.request("start"))).toEqual({ status: "blocked" });
+		expect(performance.now() - started).toBeGreaterThanOrEqual(150);
+		const short = bindReconciliation(w.c, w.seal, w.issuer, w.sharing, w.executor, 250, w.host);
+		other.exec("BEGIN IMMEDIATE");
+		const error = await short.finish(w.request("finish")).catch((e: Error) => e);
+		expect(error).toMatchObject({ code: "SQLITE_BUSY" });
+		other.exec("ROLLBACK");
+		expect(await w.query("SELECT state FROM rblm_rec_job")).toEqual([{ state: "pending" }]);
+		expect((w.hostDb as Database).inTransaction).toBe(false);
+		expect(await w.gate.finish(w.request("finish"))).toEqual({ status: "retired" });
+	} finally {
+		other.close();
 		await w.close();
 	}
 });

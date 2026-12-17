@@ -15,12 +15,21 @@ import { fixture } from "./membership-reconciliation-fixtures.js";
 import { SETUP_CAPS } from "./pg-setup.js";
 
 const surface = {
-	"": ["createMembershipReconciler", "enrollmentWitness"],
+	"": ["createMembershipAdmitter", "createMembershipReconciler", "enrollmentWitness"],
 	"-actions": ["bindReconciliation"],
+	"-admission": ["FIRST_ADMISSION_GENERATION", "admitFirst"],
 	"-continuation": ["pinContinuation"],
 	"-history": ["block", "inspectJob", "publish"],
 	"-intent": ["authenticate", "captureRequest", "fingerprint", "intentDigest", "removalIssuer"],
-	"-inventory": ["complete", "discover", "lockResource", "verifyAction"],
+	"-inventory": [
+		"actionEvidence",
+		"completion",
+		"discover",
+		"invitationEvidence",
+		"lockResource",
+		"verifyAction",
+	],
+	"-journal": ["createActionJournal"],
 	"-layout": [
 		"Refusal",
 		"bytes",
@@ -44,6 +53,7 @@ const surface = {
 		"profile",
 		"verifyDeployment",
 	],
+	"-phase": ["checked", "planPhase"],
 	"-postgres": ["postgresLayout", "withPinnedSearchPath"],
 	"-sqlite": ["sqliteLayout"],
 };
@@ -70,9 +80,34 @@ test("closed module and dependency surface, with one Sharing transaction leaf", 
 			/(?:import\s*\(|require\s*\(|from ["'](?:pg|bun:sqlite|@rolebook\/sharing-|drizzle|@prisma))/,
 		);
 	}
-	for (const file of readdirSync(src).filter((f) => f.endsWith(".ts") && !f.startsWith(prefix)))
-		expect(readFileSync(join(src, file), "utf8")).not.toContain(`./${prefix}`);
+	// Only the runtime owner (and the later private kit composition) may import the prefix.
+	const importers = readdirSync(src)
+		.filter((f) => f.endsWith(".ts") && !f.startsWith(prefix))
+		.filter((file) => readFileSync(join(src, file), "utf8").includes(`./${prefix}`));
+	expect(importers).toContain("membership-runtime.ts");
+	for (const file of importers)
+		expect(["membership-runtime.ts", "tenancy-runtime.ts"]).toContain(file);
 	expect(readFileSync(join(src, "../package.json"), "utf8")).not.toContain(prefix);
+});
+
+test("the journal is the single writer of reconciliation actions and invitation links", () => {
+	const writers = readdirSync(src)
+		.filter((file) => file.endsWith(".ts"))
+		.filter((file) =>
+			/(?:INSERT\s+INTO|UPDATE)\s+\$\{(?:s\.)?rec\.(?:action|invitation)\}/.test(
+				readFileSync(join(src, file), "utf8"),
+			),
+		);
+	expect(writers).toEqual(["membership-reconciliation-journal.ts"]);
+	const journal = readFileSync(join(src, "membership-reconciliation-journal.ts"), "utf8");
+	expect(journal).toContain(["INSERT INTO $", "{rec.action}"].join(""));
+	expect(journal).toContain(["INSERT INTO $", "{s.rec.invitation}"].join(""));
+	expect(journal).toContain(["UPDATE $", "{s.rec.invitation}"].join(""));
+	for (const file of readdirSync(src).filter((f) => f.endsWith(".ts")))
+		if (file !== "membership-reconciliation-journal.ts")
+			expect(readFileSync(join(src, file), "utf8")).not.toMatch(
+				/(?:INSERT\s+INTO|UPDATE)\s+\$\{[^}]*rec\.(?:action|invitation)\}/,
+			);
 });
 
 test("foreign handles, live write leases, callback injections and copies confer no authority", async () => {

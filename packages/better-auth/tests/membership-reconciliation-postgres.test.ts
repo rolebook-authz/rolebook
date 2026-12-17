@@ -1,8 +1,15 @@
 import { expect, test } from "bun:test";
+import { mutationTransactionPort } from "@rolebook/sharing/internal/transaction-runtime";
 import pg from "pg";
+import type { InspectionQuery } from "../src/membership-inspection-sqlite-metadata.js";
 import { bindReconciliation } from "../src/membership-reconciliation-actions.js";
-import { session } from "../src/membership-reconciliation-layout.js";
-import { postgresLayout } from "../src/membership-reconciliation-postgres.js";
+import {
+	createActionJournal,
+	type JournalEntry,
+	type JournalStatement,
+} from "../src/membership-reconciliation-journal.js";
+import { one, Refusal, session } from "../src/membership-reconciliation-layout.js";
+import { postgresLayout, withPinnedSearchPath } from "../src/membership-reconciliation-postgres.js";
 import { fixture } from "./membership-reconciliation-fixtures.js";
 import { requireSetupCapabilities, SETUP_CAPS } from "./pg-setup.js";
 requireSetupCapabilities("membership reconciliation");
@@ -487,7 +494,7 @@ test.skipIf(!SETUP_CAPS.createdb)(
 						session(w.c, async (text, values) => {
 							if (text.includes("pg_catalog.json_build_array"))
 								return q("DO $$ BEGIN RAISE EXCEPTION 'retry' USING ERRCODE='40001'; END $$", []);
-							if (text.includes("pg_catalog.set_config")) attemptedRestore = true;
+							if (text.includes("AS restored")) attemptedRestore = true;
 							return q(text, values);
 						}),
 						true,
@@ -495,6 +502,228 @@ test.skipIf(!SETUP_CAPS.createdb)(
 				),
 			).rejects.toMatchObject({ code: "40001" });
 			expect(attemptedRestore).toBe(true);
+		} finally {
+			await w.close();
+		}
+	},
+);
+
+// Mirrors the bound transaction's statement admission: no transaction control, session
+// configuration or embedded statement separator.
+function boundStatement(text: string) {
+	let i = 0;
+	for (;;) {
+		while (i < text.length && (/\s/.test(text[i] as string) || text[i] === ";")) i++;
+		if (text.startsWith("--", i)) {
+			const end = text.indexOf("\n", i);
+			i = end < 0 ? text.length : end + 1;
+		} else if (text.startsWith("/*", i)) {
+			let depth = 0;
+			do {
+				if (text.startsWith("/*", i)) {
+					depth++;
+					i += 2;
+				} else if (text.startsWith("*/", i)) {
+					depth--;
+					i += 2;
+				} else if (i >= text.length) return false;
+				else i++;
+			} while (depth > 0);
+		} else break;
+	}
+	const rest = text.slice(i);
+	return (
+		!/^(?:begin|start|commit|end|rollback|abort|savepoint|release|prepare|set|reset|discard)\b/i.test(
+			rest,
+		) && !rest.includes(";")
+	);
+}
+
+test("the bound-statement mirror rejects control and configuration statements", () => {
+	for (const text of [
+		"SET LOCAL search_path = pg_catalog, pg_temp",
+		"  ; -- note\n /* a /* nested */ b */ reset all",
+		"Begin",
+		"SELECT 1; SELECT 2",
+		"/* unterminated",
+	])
+		expect([text, boundStatement(text)]).toEqual([text, false]);
+	for (const text of [
+		"SELECT pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true) AS pinned",
+		"-- c\n/* x */ SELECT settings FROM t",
+		";",
+	])
+		expect([text, boundStatement(text)]).toEqual([text, true]);
+});
+
+test.skipIf(!SETUP_CAPS.createdb)(
+	"PostgreSQL pins and restores search_path with bound statements only",
+	async () => {
+		const w = await fixture("postgres", { hosted: true });
+		const pool = w.pool;
+		if (!pool) throw Error();
+		try {
+			const rejected: string[] = [];
+			const show = async (q: InspectionQuery) =>
+				String(one(await q("SHOW search_path", [])).search_path);
+			// Direct calls in a transaction whose caller chose its own path.
+			await w.offline(async (q) => {
+				const guarded: typeof q = async (text, values) => {
+					if (!boundStatement(text)) rejected.push(text);
+					return q(text, values);
+				};
+				await q("SET LOCAL search_path = rolebook, app, pg_catalog", []);
+				const s = session(w.c, guarded);
+				expect(await withPinnedSearchPath(s, () => show(q))).toBe("pg_catalog, pg_temp");
+				expect(await show(q)).toBe("rolebook, app, pg_catalog");
+				let inside = "";
+				const failed = await withPinnedSearchPath(s, async () => {
+					inside = await show(q);
+					throw new Refusal("conflict");
+				}).catch((error: unknown) => error);
+				expect(failed).toBeInstanceOf(Refusal);
+				expect(inside).toBe("pg_catalog, pg_temp");
+				expect(await show(q)).toBe("rolebook, app, pg_catalog");
+				expect(await postgresLayout(session(w.c, guarded), true)).toBe(w.seal.layout);
+				expect(await show(q)).toBe("rolebook, app, pg_catalog");
+			});
+			expect(await w.query("SHOW search_path")).toEqual([{ search_path: "rolebook,pg_catalog" }]);
+
+			// Every statement of Sharing's bound transactions: the journal's writes and the
+			// reconciler's enter and beforeCommit hooks.
+			const windows: { depth: number; inside: string; after?: string }[] = [];
+			const seen = new WeakSet<object>();
+			pool.on("acquire", (client) => {
+				if (seen.has(client)) return;
+				seen.add(client);
+				const run = client.query.bind(client) as (...args: unknown[]) => Promise<pg.QueryResult>;
+				let bound = false;
+				const open: { depth: number; inside: string; after?: string }[] = [];
+				const path = async () => String((await run("SHOW search_path")).rows[0]?.search_path);
+				client.query = (async (...args: unknown[]) => {
+					const text =
+						typeof args[0] === "string" ? args[0] : String((args[0] as { text: string }).text);
+					if (text === "BEGIN ISOLATION LEVEL SERIALIZABLE") bound = true;
+					else if (/^(COMMIT|ROLLBACK)\b/.test(text)) bound = false;
+					else if (bound && !boundStatement(text)) rejected.push(text);
+					const result = await Reflect.apply(run, client, args);
+					if (bound && (text.includes("AS pinned") || text.includes("SET LOCAL search_path"))) {
+						const window = { depth: open.length, inside: await path() };
+						open.push(window);
+						windows.push(window);
+					} else if (bound && text.includes("AS restored")) {
+						const window = open.pop();
+						if (window) window.after = await path();
+					}
+					return result;
+				}) as typeof client.query;
+			});
+			await w.initialize();
+			const journal = createActionJournal(w.c, w.seal);
+			const tenant = w.sharing.forTenant({ tenantId: "t", actor: { type: "user", id: "boss" } });
+			const port = mutationTransactionPort(tenant);
+			if (!port) throw Error();
+			let entry: JournalEntry | undefined;
+			const answer = await port.execute(
+				{
+					resource: { type: "item", id: "r" },
+					kind: "grantRole",
+					subject: { type: "user", id: "alice" },
+					role: "viewer",
+					idempotencyKey: "k-bound",
+				} as never,
+				{
+					deadline: { remainingMs: () => 10000 },
+					async enter() {},
+					async beforeCommit(tx: { query: JournalStatement }) {
+						const run: JournalStatement = async (sql, values) =>
+							(await (tx.query(sql, values) as unknown as Promise<{ rows: [] }>)).rows;
+						const [receipt] = await run(
+							"SELECT idempotency_fingerprint AS f,CAST(resulting_sharing_revision AS text) AS rev FROM rb_item_rolebook_idempotency WHERE tenant_id=$1 AND idempotency_key=$2",
+							["t", "k-bound"],
+						);
+						const [event] = await run(
+							"SELECT event_id,incarnation_id FROM rb_item_rolebook_audit WHERE tenant_id=$1 AND idempotency_key=$2",
+							["t", "k-bound"],
+						);
+						const revision = String(receipt?.rev);
+						entry = {
+							tenantId: "t",
+							family: "item",
+							resourceId: "r",
+							namespace: "mutation",
+							kind: "grantRole",
+							nativeKey: "k-bound",
+							nativeFingerprint: String(receipt?.f),
+							incarnation: String(event?.incarnation_id),
+							version: "v1",
+							expectedRevision: String(BigInt(revision) - 1n),
+							resultRevision: revision,
+							eventId: String(event?.event_id),
+							actor: "boss",
+							actorGeneration: 1n,
+							subject: "alice",
+							subjectGeneration: 1n,
+							target: "alice",
+							participants: [
+								{ role: "actor", subject: "boss", generation: 1n },
+								{ role: "subject", subject: "alice", generation: 1n },
+							],
+						};
+						await journal.complete(run, entry);
+						await journal.verify(run, entry);
+					},
+				} as never,
+			);
+			expect(answer).toMatchObject({ ok: true, code: "APPLIED" });
+			const journaled = windows.length;
+			expect(journaled).toBe(2);
+			await w.seed("issueInvitation");
+			expect(await w.gate.start(w.request("start"))).toEqual({ status: "blocked" });
+			for (let i = 0; i < 2; i++)
+				expect(await w.gate.step(w.request("step"))).toEqual({ status: "progress" });
+			expect(await w.gate.step(w.request("step"))).toEqual({ status: "blocked" });
+			expect(await w.gate.finish(w.request("finish"))).toEqual({ status: "retired" });
+			expect(
+				await w.query(`SELECT kind FROM ${w.rec}action WHERE operation_id='op' ORDER BY kind`),
+			).toEqual([{ kind: "revokeInvitation" }, { kind: "revokeMember" }]);
+			expect(
+				await w.query(`SELECT settlement IS NOT NULL AS settled FROM ${w.rec}invitation`),
+			).toEqual([{ settled: true }]);
+			// Each step: enter, beforeCommit, and inside it complete; revokeInvitation also settles.
+			expect(windows.length - journaled).toBe(7);
+			for (const window of windows) {
+				expect(window.inside).toBe("pg_catalog, pg_temp");
+				expect(window.after).toBe(window.depth ? "pg_catalog, pg_temp" : "rolebook,pg_catalog");
+			}
+			expect(rejected).toEqual([]);
+		} finally {
+			await w.close();
+		}
+	},
+	30000,
+);
+
+test.skipIf(!SETUP_CAPS.createdb)(
+	"PostgreSQL refuses a search_path pin that did not take effect",
+	async () => {
+		const w = await fixture("postgres");
+		try {
+			await w.offline(async (q) => {
+				let worked = false;
+				const failed = await withPinnedSearchPath(
+					session(w.c, async (text, values) =>
+						text.includes("AS pinned") ? [{ pinned: "public" }] : q(text, values),
+					),
+					async () => {
+						worked = true;
+					},
+				).catch((error: unknown) => error);
+				expect(failed).toMatchObject({ reason: "unproven" });
+				expect(failed).toBeInstanceOf(Refusal);
+				expect(worked).toBe(false);
+				expect(await q("SHOW search_path", [])).toEqual([{ search_path: "rolebook,pg_catalog" }]);
+			});
 		} finally {
 			await w.close();
 		}
@@ -592,3 +821,73 @@ for (const mutation of [
 		}
 	});
 }
+
+test.skipIf(!SETUP_CAPS.createdb)(
+	"postgres T4: hosted planning retries 40001 and 40P01 within three attempts and budget",
+	async () => {
+		const w = await fixture("postgres", { hosted: true });
+		try {
+			const pool = w.pool;
+			if (!pool) throw Error();
+			const inject: unknown[] = [];
+			let begins = 0;
+			let delay = 0;
+			const seen = new WeakSet<object>();
+			pool.on("acquire", (client) => {
+				if (seen.has(client)) return;
+				seen.add(client);
+				const query = client.query.bind(client);
+				client.query = (async (...args: unknown[]) => {
+					const sql = typeof args[0] === "string" ? args[0] : "";
+					if (sql.startsWith("BEGIN ISOLATION LEVEL SERIALIZABLE")) begins++;
+					if (
+						sql.startsWith("UPDATE") &&
+						sql.includes("ctl_tenant_writer_barrier") &&
+						inject.length
+					) {
+						if (delay) await Bun.sleep(delay);
+						throw inject.shift();
+					}
+					return Reflect.apply(query, client, args);
+				}) as typeof client.query;
+			});
+			const failure = (code: string, message = code) => Object.assign(new Error(message), { code });
+			// A serialization failure, then a deadlock found on the cause chain: retried.
+			inject.push(failure("40001"), new Error("wrapped", { cause: failure("40P01") }));
+			expect(await w.gate.start(w.request("start"))).toEqual({ status: "blocked" });
+			expect(begins).toBe(3);
+			expect(inject).toEqual([]);
+			// A fourth forced failure: three attempts, then the last error itself.
+			const last = failure("40001", "third");
+			inject.push(failure("40001"), failure("40P01"), last, failure("40001"));
+			begins = 0;
+			expect(await w.gate.finish(w.request("finish")).catch((error: Error) => error)).toBe(last);
+			expect(begins).toBe(3);
+			inject.length = 0;
+			// Anything else, including a cyclic cause, is never retried.
+			const cyclic: Error & { cause?: unknown } = new Error("cyclic");
+			cyclic.cause = cyclic;
+			for (const error of [failure("23505"), cyclic]) {
+				inject.push(error);
+				begins = 0;
+				expect(await w.gate.finish(w.request("finish")).catch((e: Error) => e)).toBe(error);
+				expect(begins).toBe(1);
+			}
+			// Without budget left no further attempt starts.
+			const short = bindReconciliation(w.c, w.seal, w.issuer, w.sharing, w.executor, 250, w.host);
+			const slow = failure("40001", "slow");
+			inject.push(slow, failure("40001"));
+			delay = 300;
+			begins = 0;
+			expect(await short.finish(w.request("finish")).catch((e: Error) => e)).toBe(slow);
+			expect(begins).toBe(1);
+			inject.length = 0;
+			delay = 0;
+			expect(await w.query(`SELECT state FROM ${w.rec}job`)).toEqual([{ state: "pending" }]);
+			expect(await w.gate.finish(w.request("finish"))).toEqual({ status: "retired" });
+		} finally {
+			await w.close();
+		}
+	},
+	20000,
+);
