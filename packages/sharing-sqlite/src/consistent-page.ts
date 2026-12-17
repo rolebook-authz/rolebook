@@ -34,6 +34,7 @@ import {
 	pageInheritance,
 } from "@rolebook/sharing/internal/transaction-runtime";
 import { readSqliteAuthorizationClock, SQLITE_CLOCK_MS } from "./authorization-clock.js";
+import { isRealBunSqliteQueryExecutor } from "./bun-query-executor.js";
 import {
 	isBunSqliteQueryExecutor,
 	QueryLeaseExpiredError,
@@ -51,6 +52,13 @@ import {
 	sqliteTenantEnrolled,
 	validateSqlitePageAdmission,
 } from "./hierarchy-reads.js";
+import {
+	assertBoundFlatGraph,
+	isBoundAdapter,
+	requireBoundInvocation,
+	refuseUnsupportedBoundRoute,
+	readAndClearBoundScope,
+} from "./membership-bridge.js";
 import { getSqlitePolicyAuthority } from "./policy-store.js";
 import { QueryUnavailableError } from "./query-errors.js";
 import { listCandidatesInTransaction, readQueryAccessBatchInTransaction } from "./reads.js";
@@ -160,9 +168,21 @@ export function sqlitePageBackend(
 			pageUnavailable("policy_evidence_missing");
 		return authority;
 	};
+	const assertPage = (input: CapturedPageInput) => {
+		if (
+			requireBoundInvocation(context) &&
+			(!isRealBunSqliteQueryExecutor(context.sql) ||
+				!pageIdentity ||
+				pageIdentity.source !== input.identity ||
+				typeof eligibility !== "function" ||
+				input.policyStore !== undefined)
+		)
+			refuseUnsupportedBoundRoute(context, "strictPage");
+	};
 	return Object.freeze({
 		microsecondInstants: false,
 		prepare(input: CapturedPageInput) {
+			assertPage(input);
 			if (!isBunSqliteQueryExecutor(context.sql)) pageUnavailable("capability_missing");
 			if (typeof eligibility !== "function") pageUnavailable("identity_evidence_missing");
 			policyAuthority(input);
@@ -175,6 +195,7 @@ export function sqlitePageBackend(
 			};
 		},
 		open(input: CapturedPageInput, deadline: PageDeadline): PageBackendSession {
+			assertPage(input);
 			const policy = policyAuthority(input);
 			// The page-owned read-point label: every inherited item this page hydrates shares it
 			// (opaque provenance, distinct per page session; never a SQLite checkpoint).
@@ -206,6 +227,7 @@ export function sqlitePageBackend(
 				qualifyBracketedPrincipal: (principal) =>
 					qualifySqliteGraphPrincipal(context, tx(), input.tenantId, principal),
 				async begin() {
+					assertPage(input);
 					if (ended || running) pageUnavailable("snapshot_unavailable");
 					// The clock lease ends before the data lease opens its snapshot.
 					const clockLease = startSqliteQueryLease(
@@ -255,6 +277,8 @@ export function sqlitePageBackend(
 					// Every first-party page routes first; an enrolled tenant is validated (configuration,
 					// admission, receipt, policy fences) BEFORE any identity is resolved.
 					const enrolled = await sqliteTenantEnrolled(context, tx(), input.tenantId);
+					if (enrolled) refuseUnsupportedBoundRoute(context, "enrolled");
+					await assertBoundFlatGraph(context, tx(), input.tenantId);
 					// The documented page contract (adapters enabled through `enable…InheritedReads`): an enrolled
 					// page is served only to the Sharing instance whose
 					// identity adapter is this adapter's `pageIdentity.source` (the local projection alone would
@@ -304,6 +328,10 @@ export function sqlitePageBackend(
 									throw error;
 								})
 						: undefined;
+					const bound = isBoundAdapter(context);
+					const boundScope = bound && resolution ? readAndClearBoundScope(resolution) : undefined;
+					if (bound && resolution?.principal?.eligible === true && boundScope === undefined)
+						pageUnavailable("identity_evidence_missing");
 					// The adapter's own tenant eligibility authority, in the same snapshot, judged at
 					// evaluatedAt; the lease holds `PRAGMA query_only`, so the reader cannot write. The
 					// runner validates the evidence and seals its expiries: `eligible: false` is a valid
@@ -336,6 +364,7 @@ export function sqlitePageBackend(
 					);
 					return {
 						evaluatedAt,
+						...(boundScope === undefined ? {} : { boundScope }),
 						...(enrolled ? {} : { eligibility: evidence }),
 						...(identity
 							? { identity: { kind: "projection" as const, resolution: qualified } }
@@ -346,7 +375,7 @@ export function sqlitePageBackend(
 				async listCandidates(request) {
 					// The adapter's own candidate SQL and cursor discipline, through the page transaction.
 					try {
-						return await listCandidatesInTransaction({ ...context, sql: tx() }, request);
+						return await listCandidatesInTransaction(context, request, tx(), "strict-page");
 					} catch (error) {
 						// A stored candidate ID that cannot be issued as a cursor is corrupt examined data.
 						if (error instanceof Error && error.constructor === TypeError)

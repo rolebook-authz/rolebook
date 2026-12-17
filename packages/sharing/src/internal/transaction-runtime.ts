@@ -669,3 +669,41 @@ export {
 export { captureSharingCommand, malformedContext } from "../commands.js";
 export { readState } from "../access.js";
 export { attemptMutation, validateMutationCommand, type MutationPorts } from "../execution.js";
+
+// The private membership bridge (protocol `rolebook/sharing/membership-bridge/1`): backends register
+// their actual adapters, the tenancy kit attaches once, and only the frozen entry point crosses the
+// package boundary. Writers use its confirmSameOwnerNoop after verifying a fresh no-op transfer.
+// Invocation scopes, pins, plans and cursor bindings stay private to Sharing.
+export {
+	MAX_BOUND_PARTICIPANTS,
+	MEMBERSHIP_BRIDGE_CAPABILITIES,
+	MEMBERSHIP_BRIDGE_PROTOCOL,
+	MEMBERSHIP_CURSOR_DOMAIN,
+	type MembershipAdapterRegistration,
+	type MembershipAttached,
+	type MembershipAttachment,
+	type MembershipBackendHandle,
+	MembershipBridgeError,
+	type MembershipBridgeErrorCode,
+	type MembershipDialect,
+	type MembershipDispatch,
+	type MembershipDispatchRequest,
+	type MembershipLifecycleRequest,
+	type MembershipVerificationFrame,
+	type MembershipFence,
+	type MembershipInvocation,
+	type MembershipKitToken,
+	type MembershipParticipant,
+	type MembershipPhase,
+	type MembershipPlan,
+	type MembershipRole,
+	type MembershipScope,
+	type MembershipScopeInput,
+	membershipBridgeV1,
+} from "../membership-bridge.js";
+export {
+	boundCommandParticipants,
+	boundLifecycleParticipants,
+	boundMutationPlan,
+	type BoundMutationPlan,
+} from "../mutations.js";

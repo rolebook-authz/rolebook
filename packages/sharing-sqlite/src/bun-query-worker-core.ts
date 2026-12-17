@@ -127,22 +127,17 @@ function sleepSync(milliseconds: number): void {
 }
 
 /**
- * The provisioning reads. Each is a read or this connection's own setting; none writes the file.
- * `synchronous` is set explicitly: it is per connection, not stored in the file, and its build
- * default differs between SQLite builds (`NORMAL` on some), while protected writes require `FULL`.
- * Set explicitly, SQLite also keeps it when the connection later finds the file in WAL mode.
- * `busy_timeout` is left at its default of 0 and verified.
+ * Inspect live connection settings without repairing drift. The executor checks the busy
+ * timeout separately on the pinned worker before a write can wait for the lock.
  */
-function verified(database: QueryWorkerDatabase): boolean {
-	run(database, "PRAGMA foreign_keys = ON");
-	run(database, "PRAGMA synchronous = FULL");
+function verifiedSettings(database: QueryWorkerDatabase): boolean {
 	const main = readSetting(database, "SELECT file FROM pragma_database_list WHERE name = 'main'");
 	return (
 		readSetting(database, "PRAGMA encoding") === "UTF-8" &&
 		readSetting(database, "PRAGMA journal_mode") === "wal" &&
 		readSetting(database, "PRAGMA foreign_keys") === 1 &&
 		readSetting(database, "PRAGMA synchronous") === 2 &&
-		readSetting(database, "PRAGMA busy_timeout") === 0 &&
+		readSetting(database, "PRAGMA main.query_only") === 0 &&
 		typeof main === "string" &&
 		main.length > 0
 	);
@@ -170,7 +165,11 @@ function provision(
 	}
 	for (let retry = 0; ; retry += 1) {
 		try {
-			if (verified(database)) return { database };
+			// Set these only at provisioning. Some SQLite builds default to NORMAL.
+			run(database, "PRAGMA foreign_keys = ON");
+			run(database, "PRAGMA synchronous = FULL");
+			if (verifiedSettings(database) && readSetting(database, "PRAGMA busy_timeout") === 0)
+				return { database };
 			database.close();
 			return { failure: undefined };
 		} catch (error) {
@@ -251,21 +250,29 @@ export function createQueryWorkerSession(
 			}
 		}
 		try {
+			if (mode === "immediate" && !verifiedSettings(database)) return fail(id, STATE_ERROR);
 			run(database, mode === "immediate" ? "BEGIN IMMEDIATE" : "BEGIN DEFERRED");
 		} catch (error) {
 			return !lease || endLease() ? fail(id, workerError(error)) : fail(id, STATE_ERROR);
 		}
 		try {
+			if (!database.inTransaction) throw STATE_ERROR;
 			// The first statement of every transaction: it opens the file snapshot before anything
 			// else reads, and reloads a schema another connection changed.
 			run(database, SCHEMA_SNAPSHOT_SQL);
+			// The production executor already checked the timeout before BEGIN. Recheck
+			// here as well so even a custom host cannot expose a drifted transaction.
+			if (mode === "immediate" && readSetting(database, "PRAGMA busy_timeout") !== 0)
+				throw STATE_ERROR;
+			if (!database.inTransaction) throw STATE_ERROR;
 		} catch (error) {
 			try {
 				if (database.inTransaction) run(database, "ROLLBACK");
 			} catch {
 				// Reported through inTransaction below.
 			}
-			return !lease || endLease() ? fail(id, workerError(error)) : fail(id, STATE_ERROR);
+			if (lease && !endLease()) return fail(id, STATE_ERROR);
+			return fail(id, error === STATE_ERROR ? STATE_ERROR : workerError(error));
 		}
 		active = { token, lease };
 		return respond(id, EMPTY_RESULT);
@@ -286,7 +293,12 @@ export function createQueryWorkerSession(
 		} catch (error) {
 			return fail(id, workerError(error));
 		}
-		if (active.lease && !leaseStillReadOnly()) return fail(id, STATE_ERROR);
+		if (
+			active?.token !== token ||
+			!database.inTransaction ||
+			(active.lease && !leaseStillReadOnly())
+		)
+			return fail(id, STATE_ERROR);
 		return respond(id, result);
 	};
 
@@ -295,6 +307,7 @@ export function createQueryWorkerSession(
 		if (active.lease || !database.inTransaction) return fail(id, STATE_ERROR);
 		try {
 			run(database, "COMMIT");
+			if (database.inTransaction) return fail(id, STATE_ERROR);
 		} catch (error) {
 			if (!database.inTransaction) active = undefined;
 			return fail(id, workerError(error));

@@ -8,6 +8,9 @@ import {
 	remainingMutationBudget,
 	waitWithinMutationBudget,
 } from "@rolebook/sharing/internal/transaction-runtime";
+import * as runtimeExports from "@rolebook/sharing/internal/transaction-runtime";
+import { attestedWorkerTransaction } from "./bun-query-executor.js";
+
 export type SqlValue = string | number | bigint | null | Uint8Array;
 export type SqlRow = Readonly<Record<string, unknown>>;
 
@@ -60,6 +63,96 @@ export type ImmediateSqliteTransaction = ParameterizedSqliteExecutor & {
 
 interface TransactionState {
 	rollbackOnly?: { readonly error: unknown };
+}
+
+// Shared only by the retries of one bound withLifecycleTransaction call. Once a
+// lifecycle invocation starts, retrying its caller would discard that invocation's pins.
+interface LifecycleScope {
+	readonly context: object;
+	entered: boolean;
+}
+
+interface ScopedAttempt extends TransactionState {
+	readonly executor: ParameterizedSqliteExecutor;
+	readonly raw: ParameterizedSqliteExecutor;
+	readonly behavior: SqliteTransactionOptions["behavior"];
+	readonly owner: ReturnType<typeof attestedWorkerTransaction>;
+	// Keep public SQL declarations usable with a peer predating the private protocol.
+	bridge?: { poisoned(transaction: object): { readonly error: unknown } | undefined };
+	readonly lifecycle?: LifecycleScope;
+	verifiedLifecycle?: boolean;
+	appliedLifecycle?: boolean;
+	rollbackNonApplied?: boolean;
+	pending: number;
+}
+
+// Only internal results recovered after rollback may yield to a queued statement failure.
+// Track exact identities so ordinary application and verification errors stay untouched.
+const recoverableOutcomes = new WeakSet<object>();
+
+export function markRecoverableRollbackOutcome(outcome: object): void {
+	recoverableOutcomes.add(outcome);
+}
+
+export function isRecoverableRollbackOutcome(error: unknown): boolean {
+	return typeof error === "object" && error !== null && recoverableOutcomes.has(error);
+}
+
+/** The executor must roll back before the caller can receive this result. */
+export class LifecycleRollbackOutcome {
+	constructor(
+		readonly lifecycle: LifecycleScope,
+		readonly value: unknown,
+	) {
+		markRecoverableRollbackOutcome(this);
+	}
+}
+
+export function markLifecycleApplied(
+	executor: ParameterizedSqliteExecutor,
+	tx: ImmediateSqliteTransaction,
+): void {
+	const attempt = attestedScopedTransaction(executor, tx, "immediate");
+	if (attempt?.lifecycle) attempt.appliedLifecycle = true;
+}
+
+/** A recoverable rollback must never discard an earlier applied result. */
+export function markLifecycleRollbackNonApplied(
+	executor: ParameterizedSqliteExecutor,
+	tx: ImmediateSqliteTransaction,
+): boolean {
+	const attempt = attestedScopedTransaction(executor, tx, "immediate");
+	if (!attempt?.lifecycle) return false;
+	attempt.verifiedLifecycle = false;
+	attempt.rollbackNonApplied = true;
+	return attempt.appliedLifecycle === true;
+}
+
+const scopes = new WeakMap<object, ScopedAttempt>();
+
+/** Only the retry driver links a wrapper to its exact, still live worker attempt. */
+export function attestedScopedTransaction(
+	executor: ParameterizedSqliteExecutor,
+	scoped: object,
+	behavior: SqliteTransactionOptions["behavior"],
+) {
+	const attempt = scopes.get(scoped);
+	if (
+		!attempt?.owner ||
+		attempt.executor !== executor ||
+		attempt.behavior !== behavior ||
+		attempt.rollbackOnly ||
+		attempt.owner !== attestedWorkerTransaction(executor, attempt.raw, behavior)
+	)
+		return undefined;
+	return attempt;
+}
+
+export function poisonScopedTransaction(scoped: object, error: unknown): void {
+	const attempt = scopes.get(scoped);
+	const state = attempt ?? transactionStates.get(scoped as ParameterizedSqliteExecutor);
+	if (state) state.rollbackOnly ??= { error };
+	attempt?.owner?.poison(error);
 }
 
 const transactionStates = new WeakMap<ParameterizedSqliteExecutor, TransactionState>();
@@ -183,6 +276,8 @@ export function isRetryableBusyError(error: unknown): boolean {
 	for (let depth = 0; depth <= MAX_CAUSE_DEPTH; depth += 1) {
 		if (!current || typeof current !== "object" || seen.has(current)) return false;
 		seen.add(current);
+		const { MembershipBridgeError } = runtimeExports as Partial<typeof runtimeExports>;
+		if (MembershipBridgeError && current instanceof MembershipBridgeError) return false;
 		if ("code" in current && current.code === "COMMIT_OUTCOME_UNKNOWN") return false;
 		if (busyErrorShape(current)) return true;
 		current = (current as { readonly cause?: unknown }).cause;
@@ -234,7 +329,7 @@ export const TRANSACTION_CONTROL_KEYWORDS = [
  * not run one: a callback that caught a lifecycle conflict could otherwise `COMMIT` the partial
  * state that rollback-only marking exists to discard.
  */
-const TRANSACTION_CONTROL = leadingKeywordPattern(TRANSACTION_CONTROL_KEYWORDS);
+export const TRANSACTION_CONTROL = leadingKeywordPattern(TRANSACTION_CONTROL_KEYWORDS);
 
 export function assertNotTransactionControl(sql: string): void {
 	if (TRANSACTION_CONTROL.test(sql)) {
@@ -282,23 +377,6 @@ function guardedTransaction(
 }
 
 /**
- * Runs `attempt` in a fresh transaction per attempt and retries the whole unit of work when the
- * database is busy.
- */
-async function retryTransactions<T>(
-	executor: ParameterizedSqliteExecutor,
-	behavior: SqliteTransactionOptions["behavior"],
-	attempt: (transaction: ParameterizedSqliteExecutor) => Promise<T>,
-	options: ImmediateRetryOptions,
-): Promise<T> {
-	return retryBusy(
-		() =>
-			executor.transaction({ behavior }, (transaction) => attempt(guardedTransaction(transaction))),
-		options,
-	);
-}
-
-/**
  * Runs `run` again while it fails with a retryable busy error, under the validated retry policy
  * (attempts, backoff, wait) every SQLite retry uses. Internal: the transaction helpers and the
  * protected writer's worker-executor attempts.
@@ -307,6 +385,7 @@ export async function retryBusy<T>(
 	run: () => Promise<T>,
 	options: ImmediateRetryOptions,
 	deadline?: MutationDeadline,
+	lifecycle?: LifecycleScope,
 ): Promise<T> {
 	const { attempts, backoffMs, wait } = retrySettings(options);
 	for (let attemptIndex = 0; attemptIndex < attempts; attemptIndex += 1) {
@@ -315,7 +394,13 @@ export async function retryBusy<T>(
 		try {
 			return await run();
 		} catch (error) {
-			if (!isRetryableBusyError(error) || attemptIndex === attempts - 1) throw error;
+			if (
+				isRecoverableRollbackOutcome(error) ||
+				lifecycle?.entered ||
+				!isRetryableBusyError(error) ||
+				attemptIndex === attempts - 1
+			)
+				throw error;
 			const delay = backoffMs(attemptIndex + 1);
 			if (!Number.isFinite(delay) || delay < 0 || delay > MAX_RETRY_BACKOFF_MS) {
 				throw new RangeError(
@@ -330,30 +415,107 @@ export async function retryBusy<T>(
 	throw new Error("Unreachable SQLite busy retry state");
 }
 
-/** Read snapshots: a retried `BEGIN DEFERRED` transaction. It carries no rollback-only state. */
+/** Only this attempt's caller may recover the verified receipt after rollback. */
+export class ReceiptRollbackOutcome<T> {
+	constructor(readonly value: T) {
+		markRecoverableRollbackOutcome(this);
+	}
+}
+
+export async function withReceiptRetry<T>(
+	executor: ParameterizedSqliteExecutor,
+	behavior: SqliteTransactionOptions["behavior"],
+	operation: (transaction: ParameterizedSqliteExecutor) => Promise<T>,
+	options: ImmediateRetryOptions = {},
+	bound: boolean,
+): Promise<T> {
+	let outcome: ReceiptRollbackOutcome<T> | undefined;
+	try {
+		return await retryBusy(
+			() =>
+				executor.transaction({ behavior }, async (raw) => {
+					// Check sticky errors and unfinished verification before requesting rollback.
+					const result = await withRollbackOnlyState(raw, operation, executor, behavior);
+					if (!bound) return result;
+					outcome = new ReceiptRollbackOutcome(result);
+					throw outcome;
+				}),
+			options,
+		);
+	} catch (error) {
+		if (outcome && error === outcome) return outcome.value;
+		throw error;
+	}
+}
+
+/** Read snapshots: a retried `BEGIN DEFERRED` transaction. They never register as immediate transactions. */
 export function withDeferredRetry<T>(
 	executor: ParameterizedSqliteExecutor,
 	operation: (transaction: ParameterizedSqliteExecutor) => Promise<T>,
 	options: ImmediateRetryOptions = {},
 ): Promise<T> {
-	return retryTransactions(executor, "deferred", operation, options);
+	return retryBusy(
+		() =>
+			executor.transaction({ behavior: "deferred" }, (raw) =>
+				withRollbackOnlyState(raw, operation, executor, "deferred"),
+			),
+		options,
+	);
 }
 
 /** Runs `operation` on an already guarded transaction with rollback-only state registered on it. */
 async function withRollbackOnlyState<T>(
 	transaction: ParameterizedSqliteExecutor,
 	operation: (transaction: ImmediateSqliteTransaction) => Promise<T>,
+	executor?: ParameterizedSqliteExecutor,
+	behavior: SqliteTransactionOptions["behavior"] = "immediate",
+	lifecycle?: LifecycleScope,
 ): Promise<T> {
-	const state: TransactionState = {};
-	const scoped = guardedTransaction(transaction, () => {
-		if (!transactionStates.has(scoped)) throw new Error("Transaction is closed");
-	});
-	transactionStates.set(scoped, state);
+	const scoped = guardedTransaction(
+		transaction,
+		behavior === "immediate"
+			? () => {
+					if (!transactionStates.has(scoped)) throw new Error("Transaction is closed");
+				}
+			: undefined,
+	);
+	const attempt: ScopedAttempt | undefined = executor && {
+		executor,
+		raw: transaction,
+		behavior,
+		pending: 0,
+		...(lifecycle ? { lifecycle } : {}),
+		owner: attestedWorkerTransaction(executor, transaction, behavior),
+	};
+	const state: TransactionState = attempt ?? {};
+	if (attempt) scopes.set(scoped, attempt);
+	if (behavior === "immediate") transactionStates.set(scoped, state);
+	const assertComplete = () => {
+		const failure =
+			state.rollbackOnly ?? attempt?.bridge?.poisoned(scoped) ?? attempt?.owner?.poisoned();
+		if (failure) throw failure.error;
+		if (attempt?.pending) throw new Error("Unfinished membership verification");
+	};
 	try {
-		const result = await operation(asImmediateSqliteTransaction(scoped));
-		if (state.rollbackOnly !== undefined) throw state.rollbackOnly.error;
+		let result: T;
+		try {
+			result = await operation(asImmediateSqliteTransaction(scoped));
+		} catch (error) {
+			if (isRecoverableRollbackOutcome(error)) assertComplete();
+			throw error;
+		}
+		assertComplete();
+		if (attempt?.lifecycle && !attempt.verifiedLifecycle) {
+			if (attempt.rollbackNonApplied) throw new LifecycleRollbackOutcome(attempt.lifecycle, result);
+			const { MembershipBridgeError } = runtimeExports as Partial<typeof runtimeExports>;
+			if (!MembershipBridgeError) throw new TypeError("Membership bridge unavailable");
+			throw new MembershipBridgeError("EVIDENCE_MISSING", "unverified lifecycle transaction");
+		}
 		return result;
 	} finally {
+		if (attempt?.bridge)
+			(runtimeExports as Partial<typeof runtimeExports>).membershipBridgeV1?.clearPageScope(scoped);
+		scopes.delete(scoped);
 		transactionStates.delete(scoped);
 	}
 }
@@ -379,12 +541,16 @@ export function withImmediateRetryWithin<T>(
 	operation: (transaction: ImmediateSqliteTransaction) => Promise<T>,
 	options: ImmediateRetryOptions,
 	deadline: MutationDeadline | undefined,
+	lifecycle?: LifecycleScope,
 ): Promise<T> {
 	return retryBusy(
 		() =>
-			executor.transaction({ behavior: "immediate" }, (tx) => withRollbackOnlyState(tx, operation)),
+			executor.transaction({ behavior: "immediate" }, (tx) =>
+				withRollbackOnlyState(tx, operation, executor, "immediate", lifecycle),
+			),
 		options,
 		deadline,
+		lifecycle,
 	);
 }
 

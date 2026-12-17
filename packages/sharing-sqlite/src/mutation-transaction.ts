@@ -10,7 +10,9 @@ import {
 	type MutationSqlValue,
 	type MutationTransactionHooks,
 	registerMutationTransactionAdapter,
+	remainingMutationBudget,
 } from "@rolebook/sharing/internal/transaction-runtime";
+import { isBoundAdapter } from "./membership-bridge.js";
 import { first } from "./rows.js";
 import type { ImmediateSqliteTransaction, ParameterizedSqliteExecutor, SqlRow } from "./sql.js";
 import { withImmediateRetryWithin } from "./sql.js";
@@ -59,7 +61,17 @@ export function withHookedImmediateRetry<T>(
 ): Promise<T> {
 	return withImmediateRetryWithin(
 		context.sql,
-		(transaction) => operation(transaction, { hooks, tx: sqliteMutationSql(context, transaction) }),
+		async (transaction) => {
+			// The hook facade never acquires the backend scope's worker attestation.
+			const bound = isBoundAdapter(context);
+			if (bound) remainingMutationBudget(hooks.deadline);
+			const result = await operation(transaction, {
+				hooks,
+				tx: sqliteMutationSql(context, transaction),
+			});
+			if (bound) remainingMutationBudget(hooks.deadline);
+			return result;
+		},
 		context.options.busyRetry ?? {},
 		hooks.deadline,
 	);

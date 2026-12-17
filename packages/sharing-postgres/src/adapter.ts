@@ -42,6 +42,12 @@ import {
 	resourceMovedInTransaction,
 	withLifecycleTransaction,
 } from "./lifecycle.js";
+import {
+	boundAdapter,
+	capturePostgresMembership,
+	registerPostgresMembership,
+	refuseUnsupportedBoundRoute,
+} from "./membership-bridge.js";
 import { registerPostgresMutationTransactions } from "./mutation-transaction.js";
 import { applyMutation, enteredMutation } from "./mutations.js";
 import { supportsListingKeys } from "./page-keys.js";
@@ -70,7 +76,7 @@ import type {
 	SerializablePostgresTransaction,
 	SerializableRetryOptions,
 } from "./sql.js";
-import { createAdapterContext } from "./statements.js";
+import { boundFlatRoute, createAdapterContext } from "./statements.js";
 
 export {
 	InvalidPostgresAuditCursorError,
@@ -298,6 +304,7 @@ export interface PostgresSharingAdapter extends SharingAdapter, SettledRecordPru
 export function createPostgresSharingAdapter(
 	options: CreatePostgresSharingAdapterOptions,
 ): PostgresSharingAdapter {
+	const captured = capturePostgresMembership(options);
 	const pageIdentity = capturePostgresPageIdentity(options.pageIdentity);
 	const context = createAdapterContext(options);
 	const delegation = options.resource.delegation
@@ -351,7 +358,10 @@ export function createPostgresSharingAdapter(
 		initializeResource: (input) => initializeResource(context, input),
 		initializeResourceInTransaction: (transaction, input) =>
 			initializeResourceInTransaction(context, transaction, input),
-		pruneSettledRecords: (input) => pruneSettledRecords(context, input),
+		async pruneSettledRecords(input) {
+			refuseUnsupportedBoundRoute(context);
+			return pruneSettledRecords(context, input);
+		},
 		...(options.fencePolicy ? { policyFence: "enforced" as const } : {}),
 		...(options.governanceGate ? { governanceGate: options.governanceGate } : {}),
 		...(options.governanceBinding ? { governanceBinding: options.governanceBinding } : {}),
@@ -407,8 +417,15 @@ export function createPostgresSharingAdapter(
 	// an enrolled tenant is HIERARCHY_UNAVAILABLE before generic identity even without the internal
 	// inherited-read configuration.
 	registerHierarchyReadEntry(adapter, {
-		read: (input) => enteredDecisionRead(context, input),
-		previewEnrolled: (tenantId) => previewEnrolled(context, tenantId),
+		read: (input) =>
+			boundAdapter(context)
+				? boundFlatRoute(context, input.tenantId, false)
+				: enteredDecisionRead(context, input),
+		async previewEnrolled(tenantId) {
+			if (!boundAdapter(context)) return previewEnrolled(context, tenantId);
+			await boundFlatRoute(context, tenantId, false);
+			return false;
+		},
 		// sharing.inheritance/1: a Sharing instance claims this storage as inheriting or flat.
 		storageClaimable: (kind) => storageClaimable(context.options, kind),
 		claimStorage: (kind) => claimStorage(context.options, kind),
@@ -417,9 +434,14 @@ export function createPostgresSharingAdapter(
 	// W3: the unconditional first-party mutation sentinel (raw actor, before any generic gate).
 	registerPostgresMutationTransactions(adapter, context);
 	registerHierarchyMutationEntry(adapter, {
-		mutate: (input) => enteredMutation(context, input),
+		mutate: (input) =>
+			boundAdapter(context)
+				? boundFlatRoute(context, input.tenantId, true, input.hooks)
+				: enteredMutation(context, input),
 	});
-	return Object.freeze(adapter);
+	Object.freeze(adapter);
+	registerPostgresMembership(adapter, context, captured);
+	return adapter;
 }
 
 const adapterAuthorities = new WeakMap<

@@ -6,7 +6,7 @@ import type {
 	ReadMutationIdempotencyResult,
 	SharingAuditEvent,
 } from "@rolebook/sharing";
-import { MAX_AUDIT_EVENT_ID_LENGTH, validAuditEventId } from "@rolebook/sharing";
+import { MAX_AUDIT_EVENT_ID_LENGTH, validAuditEventId, validOpaqueId } from "@rolebook/sharing";
 import type { CreateSqliteSharingAdapterOptions } from "./adapter.js";
 import {
 	descriptorControlPrefix,
@@ -436,10 +436,16 @@ export function ownerRows(
 	executor: ParameterizedSqliteExecutor,
 	tenantId: string,
 	resourceId: string,
+	projection: "identity" | "provenance" = "identity",
 ): Promise<SqlResult<SqlRow>> {
 	const { ownerTable } = context;
+	// Only receipt verification needs the creation evidence. Keep ordinary owner reads narrow.
+	const columns =
+		projection === "provenance"
+			? "subject_type, subject_id, created_at, created_by_type, created_by_id, incarnation_id"
+			: "subject_type, subject_id, incarnation_id";
 	return executor.query<SqlRow>(
-		`SELECT subject_type, subject_id, incarnation_id FROM ${ownerTable} WHERE tenant_id = ? AND resource_id = ?`,
+		`SELECT ${columns} FROM ${ownerTable} WHERE tenant_id = ? AND resource_id = ?`,
 		values(tenantId, resourceId),
 	);
 }
@@ -541,6 +547,24 @@ RETURNING 1`,
 			...(onConflict === "replaceExpired" ? values(expiryNow(context)) : []),
 		),
 	);
+}
+
+/** Mutation and lifecycle receipts have separate key namespaces. */
+export async function receiptAudit(
+	context: SqliteAdapterContext,
+	tx: ParameterizedSqliteExecutor,
+	input: ReadMutationIdempotencyRequest,
+	incarnationId: string,
+) {
+	const { tenantId, resourceId, idempotencyKey } = input;
+	const { rows } = await tx.query(
+		`SELECT rowid, event_id, action, invitation_id, actor_type, actor_id, subject_type, subject_id, incarnation_id FROM ${context.auditTable}
+WHERE tenant_id = ? AND resource_id = ? AND idempotency_key = ? AND incarnation_id = ?
+AND action NOT IN ('resource.initialized', 'resource.deleted', 'resource.moved') LIMIT 2`,
+		[tenantId, resourceId, idempotencyKey, incarnationId],
+	);
+	const eventId = rows[0]?.event_id;
+	return { rows, eventId: validOpaqueId(eventId) ? eventId : undefined };
 }
 
 export async function readIdempotency(
@@ -692,6 +716,28 @@ export async function revisionFloorExists(
 				values(tenantId, resourceId),
 			),
 		) !== undefined
+	);
+}
+
+/** Distinguish a floor ahead of the move precondition from exhaustion at that revision. */
+export async function revisionFloorExceeds(
+	context: SqliteAdapterContext,
+	executor: ParameterizedSqliteExecutor,
+	tenantId: string,
+	resourceId: string,
+	expectedSharingRevision: string,
+): Promise<boolean> {
+	const row = first(
+		await executor.query<SqlRow>(
+			`SELECT CAST(${floorSql(context)} AS TEXT) AS sharing_revision`,
+			values(tenantId, resourceId),
+		),
+	);
+	const floor = row?.sharing_revision;
+	return (
+		typeof floor === "string" &&
+		SHARING_REVISION_PATTERN.test(floor) &&
+		BigInt(floor) > BigInt(expectedSharingRevision)
 	);
 }
 

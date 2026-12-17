@@ -15,7 +15,9 @@ import type {
 } from "./sql.js";
 import {
 	asSerializablePostgresTransaction,
+	isRollbackOutcome,
 	registerIsolationVerifiedExecutor,
+	safeInstanceOf,
 	TRANSACTION_ISOLATION_SQL,
 } from "./sql.js";
 
@@ -61,26 +63,36 @@ function captureValues(values: readonly SqlValue[]): unknown[] {
 	);
 }
 
+const commitOutcomeUnknownErrors = new WeakSet<object>();
+
 /** A failed COMMIT acknowledgement cannot be safely interpreted as a rollback. */
 export class PostgresCommitOutcomeUnknownError extends Error {
 	readonly code = "COMMIT_OUTCOME_UNKNOWN" as const;
 	constructor(cause: unknown) {
 		super("Commit outcome is unknown; reconcile a durable receipt before retrying", { cause });
 		this.name = "PostgresCommitOutcomeUnknownError";
+		commitOutcomeUnknownErrors.add(this);
 	}
 }
 
-/** Server-reported transaction rejection, as opposed to a lost acknowledgement. */
+/**
+ * Server-reported transaction rejection, as opposed to a lost acknowledgement. An error whose
+ * `code` cannot be read reports no rejection, so its outcome stays unknown.
+ */
 export function commitWasRejected(error: unknown): boolean {
-	const code = (error as { code?: unknown } | null)?.code;
-	return (
-		typeof code === "string" &&
-		(code === "40001" ||
-			code === "40P01" ||
-			code === "55P03" ||
-			code === "57014" ||
-			/^23[0-9A-Z]{3}$/.test(code))
-	);
+	try {
+		const code = (error as { code?: unknown } | null)?.code;
+		return (
+			typeof code === "string" &&
+			(code === "40001" ||
+				code === "40P01" ||
+				code === "55P03" ||
+				code === "57014" ||
+				/^23[0-9A-Z]{3}$/.test(code))
+		);
+	} catch {
+		return false;
+	}
 }
 
 /** Observe server/session failures which arrive while no query promise is pending. */
@@ -272,10 +284,10 @@ function clamp(existing: number, bound: number): number {
  * A connection within the budget. One that arrives after the budget ran out is discarded, never
  * used and never returned clean.
  */
-async function acquireWithin(
-	pool: PgPoolSource,
+async function acquireWithin<T extends { release(discard: boolean): void }>(
+	pool: { connect(): Promise<T> },
 	deadline: MutationDeadline,
-): Promise<PgPoolConnection> {
+): Promise<T> {
 	const remaining = remainingMutationBudget(deadline, MIN_BOUNDED_BUDGET_MS);
 	const pending = Promise.resolve().then(() => pool.connect());
 	let timer: ReturnType<typeof setTimeout> | undefined;
@@ -295,6 +307,183 @@ async function acquireWithin(
 				() => {},
 			);
 		throw error;
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+type BoundClient = PgPoolConnection & {
+	readonly pipeline?: unknown;
+	getTransactionStatus?(): string | null;
+};
+
+type ObservedPool = PgPoolSource & {
+	readonly options?: { readonly pipeline?: unknown };
+	on?(event: string, listener: (...args: object[]) => void): unknown;
+	removeListener?(event: string, listener: (...args: object[]) => void): unknown;
+};
+
+const claimed = new WeakSet<object>();
+// A release followed by a new acquire of the same object is a different checkout.
+const announcements = new WeakMap<object, { current: WeakMap<object, number>; serial: number }>();
+
+function unsupported(): never {
+	throw new ConsistencyUnavailableError("unsupported_isolation");
+}
+
+function observeCheckouts(pool: ObservedPool) {
+	if (pool.options?.pipeline) unsupported();
+	if (typeof pool.on !== "function" || typeof pool.removeListener !== "function") unsupported();
+	const existing = announcements.get(pool);
+	if (existing) return existing;
+	const observed = { current: new WeakMap<object, number>(), serial: 0 };
+	const acquire = (client: object) => {
+		if (client && typeof client === "object") observed.current.set(client, ++observed.serial);
+	};
+	pool.on("acquire", acquire);
+	try {
+		pool.on("release", (_error, client) => {
+			observed.current.delete(client);
+		});
+	} catch (error) {
+		pool.removeListener("acquire", acquire);
+		throw error;
+	}
+	announcements.set(pool, observed);
+	return observed;
+}
+
+async function claimCheckout(pool: PgPoolSource) {
+	const observation = observeCheckouts(pool);
+	const initial = observation.serial;
+	const current = observation.current;
+	const client: BoundClient = await pool.connect();
+	const ticket = current.get(client);
+	if (
+		!client ||
+		typeof client !== "object" ||
+		types.isProxy(client) ||
+		claimed.has(client) ||
+		!ticket ||
+		ticket <= initial ||
+		typeof client.release !== "function"
+	)
+		unsupported();
+	claimed.add(client);
+	const owns = () => current.get(client) === ticket;
+	// Only the freshly announced checkout is ours to discard, including on a failed probe.
+	try {
+		if (
+			typeof client.query !== "function" ||
+			client.pipeline !== false ||
+			typeof client.getTransactionStatus !== "function" ||
+			client.getTransactionStatus() !== "I"
+		)
+			unsupported();
+	} catch (error) {
+		claimed.delete(client);
+		if (owns()) client.release(true);
+		throw error;
+	}
+	return {
+		client,
+		owns,
+		release(discard: boolean) {
+			claimed.delete(client);
+			if (owns()) client.release(discard);
+		},
+	};
+}
+
+type BoundOperation<T> = (
+	transaction: SerializablePostgresTransaction,
+	bounded: boolean,
+) => Promise<T>;
+const boundOpeners = new WeakMap<
+	ParameterizedSqlExecutor,
+	<T>(operation: BoundOperation<T>, deadline?: MutationDeadline) => Promise<T>
+>();
+const boundOwners = new WeakMap<
+	object,
+	{
+		readonly executor: ParameterizedSqlExecutor;
+		readonly healthy: () => void;
+		readonly poison: (error: unknown) => void;
+	}
+>();
+
+export function openPgBoundTransaction<T>(
+	executor: ParameterizedSqlExecutor,
+	operation: BoundOperation<T>,
+	deadline?: MutationDeadline,
+): Promise<T> {
+	const open = boundOpeners.get(executor);
+	if (!open) unsupported();
+	return open(operation, deadline);
+}
+
+export function attestedPgBoundTransaction(
+	executor: ParameterizedSqlExecutor,
+	raw: object,
+): boolean {
+	const owner = boundOwners.get(raw);
+	if (!owner || owner.executor !== executor) return false;
+	owner.healthy();
+	return true;
+}
+
+export function poisonPgBoundTransaction(raw: object, error: unknown): void {
+	boundOwners.get(raw)?.poison(error);
+}
+
+// Only fixed, single statements enter this port. Skip empty statements and nested PostgreSQL
+// comments in one pass. Session settings and PREPARE are reserved entirely to the owner.
+function assertBoundStatement(sql: string): void {
+	let i = 0;
+	while (i < sql.length) {
+		if (/[\s;]/.test(sql.charAt(i))) i++;
+		else if (sql.startsWith("--", i)) {
+			i += 2;
+			while (i < sql.length && sql[i] !== "\n" && sql[i] !== "\r") i++;
+		} else if (sql.startsWith("/*", i)) {
+			i += 2;
+			let depth = 1;
+			while (depth && i < sql.length) {
+				if (sql.startsWith("/*", i)) {
+					depth++;
+					i += 2;
+				} else if (sql.startsWith("*/", i)) {
+					depth--;
+					i += 2;
+				} else i++;
+			}
+			if (depth) unsupported();
+		} else break;
+	}
+	const statement = sql.slice(i).trimEnd();
+	if (
+		/^(?:begin|start|commit|end|rollback|abort|savepoint|release|prepare|set|reset|discard)\b/i.test(
+			statement,
+		) ||
+		statement.slice(0, -1).includes(";")
+	)
+		unsupported();
+}
+
+function assertTimeout(ms: number): void {
+	if (!Number.isSafeInteger(ms) || ms < 1) unsupported();
+}
+
+async function synchronize(client: BoundClient, deadline?: MutationDeadline) {
+	const limit = Math.min(2000, remainingMutationBudget(deadline));
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		await Promise.race([
+			client.query(""),
+			new Promise<never>((_, reject) => {
+				timer = setTimeout(() => reject(new MutationDeadlineExceededError()), limit);
+			}),
+		]);
 	} finally {
 		clearTimeout(timer);
 	}
@@ -489,7 +678,7 @@ export function createPgExecutor(
 					await client.query("ROLLBACK");
 				} catch (rollbackError) {
 					discard = true;
-					if (error instanceof StoppedMutationError) throw rollbackError;
+					if (safeInstanceOf(error, StoppedMutationError)) throw rollbackError;
 				}
 			} else {
 				discard = true;
@@ -517,6 +706,213 @@ export function createPgExecutor(
 			}
 		}
 	}
+	// Membership verification has a separate owner. No general transaction or page lease is
+	// upgraded, even when it happens to have exactly the same isolation and executor.
+	async function runBound<T>(
+		operation: BoundOperation<T>,
+		deadline?: MutationDeadline,
+	): Promise<T> {
+		if (!isPgExecutorForPool(executor, pool)) unsupported();
+		const checkout = deadline
+			? await acquireWithin({ connect: () => claimCheckout(pool) }, deadline)
+			: await claimCheckout(pool);
+		const { client, owns } = checkout;
+		let active = false;
+		let started = false;
+		let committing = false;
+		let discard = false;
+		let restore: string | undefined;
+		let stop: (() => void) | undefined;
+		let failed: { error: unknown } | undefined;
+		let scopedFailure: { error: unknown } | undefined;
+		const poison = (error: unknown) => {
+			failed ??= { error };
+		};
+		const status = (expected: "T" | "I") => {
+			if (
+				!owns() ||
+				client.pipeline !== false ||
+				typeof client.getTransactionStatus !== "function" ||
+				client.getTransactionStatus() !== expected
+			) {
+				discard = true;
+				unsupported();
+			}
+		};
+		const check = (expected: "T" | "I") => {
+			if (failed) throw failed.error;
+			status(expected);
+			remainingMutationBudget(deadline);
+		};
+		const healthy = () => {
+			if (!active) throw new DetachedPostgresTransactionError();
+			check("T");
+		};
+		const statement = async (sql: string, parameters?: unknown[]) => {
+			check("T");
+			const answer = await client.query(sql, parameters);
+			check("T");
+			return answer;
+		};
+		const inFlight = new Set<Promise<unknown>>();
+		const tx = asSerializablePostgresTransaction(
+			Object.freeze({
+				query<TRow extends SqlRow = SqlRow>(sql: string, values: readonly SqlValue[] = []) {
+					const busy = inFlight.size !== 0;
+					const run = Promise.resolve().then(async () => {
+						healthy();
+						if (busy) throw new TypeError("Bound queries must be sequential");
+						assertBoundStatement(sql);
+						const answer = await statement(sql, captureValues(values));
+						healthy();
+						return result<TRow>(answer);
+					});
+					inFlight.add(run);
+					void run.then(
+						() => inFlight.delete(run),
+						(error) => {
+							poison(error);
+							inFlight.delete(run);
+						},
+					);
+					return run;
+				},
+				async transaction(): Promise<never> {
+					healthy();
+					const error = new TypeError("Nested transactions are unsupported");
+					poison(error);
+					throw error;
+				},
+			}),
+		);
+		try {
+			stop = observeClientErrors(client, (error) => {
+				discard = true;
+				poison(error);
+			});
+			check("I");
+			await synchronize(client, deadline);
+			check("I");
+			let bounds: SessionBounds | undefined;
+			let ceiling = 0;
+			if (deadline) {
+				bounds = await readSessionBounds(client);
+				check("I");
+				if (!bounds.proven) unsupported();
+				ceiling = clamp(
+					bounds.transactionMs,
+					remainingMutationBudget(deadline, MIN_BOUNDED_BUDGET_MS),
+				);
+				assertTimeout(ceiling);
+				restore = bounds.transaction;
+				await client.query(SESSION_TRANSACTION_TIMEOUT_SQL, [`${ceiling}ms`]);
+				check("I");
+			}
+			const begin = await client.query("BEGIN ISOLATION LEVEL SERIALIZABLE, READ WRITE");
+			if (begin.command !== "BEGIN") unsupported();
+			status("T");
+			started = true;
+			const isolation = await statement(TRANSACTION_ISOLATION_SQL);
+			const mode = await statement("SHOW transaction_read_only");
+			if (
+				isolation.rows.length !== 1 ||
+				isolation.rows[0]?.transaction_isolation !== "serializable" ||
+				mode.rows.length !== 1 ||
+				mode.rows[0]?.transaction_read_only !== "off"
+			)
+				unsupported();
+			if (bounds) {
+				const transactionMs = Math.min(
+					ceiling,
+					remainingMutationBudget(deadline, MIN_BOUNDED_BUDGET_MS),
+				);
+				const statementMs = clamp(bounds.statementMs, transactionMs - 1);
+				const lockMs = clamp(bounds.lockMs, statementMs - 1);
+				// Utility SET LOCAL does not select the serializable snapshot before admission.
+				for (const [name, ms] of [
+					["transaction", transactionMs],
+					["statement", statementMs],
+					["lock", lockMs],
+				] as const) {
+					assertTimeout(ms);
+					await statement(`SET LOCAL ${name}_timeout = '${ms}ms'`);
+				}
+			}
+			if (tenantSql) await statement(tenantSql());
+			active = true;
+			healthy();
+			boundOwners.set(tx, {
+				executor,
+				healthy,
+				poison(error) {
+					scopedFailure ??= { error };
+					poison(error);
+				},
+			});
+			const value = await operation(tx, deadline !== undefined);
+			healthy();
+			active = false;
+			if (inFlight.size) throw new TypeError("Transaction queries must be awaited");
+			committing = true;
+			const completion = await client.query("COMMIT");
+			if (failed) throw new PostgresCommitOutcomeUnknownError(failed.error);
+			status("I");
+			if (completion.command === "ROLLBACK") {
+				committing = false;
+				started = false;
+				throw new PostgresTransactionRolledBackError();
+			}
+			if (completion.command !== "COMMIT") unsupported();
+			return value;
+		} catch (error) {
+			active = false;
+			await Promise.allSettled(inFlight);
+			if (committing && !commitWasRejected(error)) {
+				discard = true;
+				// Identity, not instanceof: an application's thrown Proxy cannot run a trap here.
+				if (typeof error === "object" && error !== null && commitOutcomeUnknownErrors.has(error))
+					throw error;
+				throw new PostgresCommitOutcomeUnknownError(error);
+			}
+			if (started && owns()) {
+				try {
+					const state = client.getTransactionStatus?.();
+					if (state !== "T" && state !== "E") unsupported();
+					const rolledBack = await client.query("ROLLBACK");
+					if (rolledBack.command !== "ROLLBACK") unsupported();
+					status("I");
+				} catch (rollbackError) {
+					discard = true;
+					if (isRollbackOutcome(error)) throw rollbackError;
+				}
+			} else {
+				discard = true;
+				if (isRollbackOutcome(error)) unsupported();
+			}
+			// A queued query can invalidate a recoverable result. Preserve genuine callback
+			// exceptions, including non-Error values, when draining or rolling back fails.
+			if (scopedFailure) throw scopedFailure.error;
+			if (failed && isRollbackOutcome(error)) throw failed.error;
+			throw error;
+		} finally {
+			active = false;
+			boundOwners.delete(tx);
+			if (restore !== undefined && !discard && owns()) {
+				try {
+					await client.query(SESSION_TRANSACTION_TIMEOUT_SQL, [restore]);
+					status("I");
+				} catch {
+					discard = true;
+				}
+			}
+			try {
+				checkout.release(discard);
+			} finally {
+				stop?.();
+			}
+		}
+	}
+	boundOpeners.set(executor, runBound);
 	checkedExecutors.add(executor);
 	executorPools.set(executor, pool);
 	boundedTransactions.set(executor, runTransaction);

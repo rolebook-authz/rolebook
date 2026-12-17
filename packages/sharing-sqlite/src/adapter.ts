@@ -32,6 +32,7 @@ import type {
 import { bindSqliteGovernanceEffect } from "./governance-effect-binding.js";
 import { confirmSqliteGroupGraphIntegrity } from "./group-graph-commands.js";
 import { registerGraphCorruptionConfirmation } from "./group-graph-fence.js";
+import { sqliteTenantEnrolled } from "./hierarchy-reads.js";
 import {
 	claimStorage,
 	registerStorageClaim,
@@ -45,8 +46,21 @@ import {
 	resourceMovedInTransaction,
 	withLifecycleTransaction,
 } from "./lifecycle.js";
+import {
+	captureSqliteBridgeInputs,
+	registerSqliteMembershipBridge,
+	refuseUnsupportedBoundRoute,
+	isBoundAdapter,
+	requireBoundInvocation,
+	assertBoundFlatGraph,
+} from "./membership-bridge.js";
 import { registerSqliteMutationTransactions } from "./mutation-transaction.js";
-import { applyMutation, enteredMutation, readGatedIdempotency } from "./mutations.js";
+import {
+	applyMutation,
+	enteredMutation,
+	readGatedIdempotency,
+	routeMutation,
+} from "./mutations.js";
 import { getSqlitePolicyAuthority } from "./policy-store.js";
 import type { SqlitePolicyFence } from "./policy-store.js";
 import {
@@ -66,6 +80,7 @@ import {
 } from "./reads.js";
 import { pruneSettledRecords } from "./retention.js";
 import type { SqliteResourceDescriptor } from "./schema.js";
+import { withDeferredRetry } from "./sql.js";
 import type {
 	ImmediateRetryOptions,
 	ImmediateSqliteTransaction,
@@ -313,6 +328,7 @@ export interface SqliteSharingAdapter extends SharingAdapter, SettledRecordPrune
 export function createSqliteSharingAdapter(
 	options: CreateSqliteSharingAdapterOptions,
 ): SqliteSharingAdapter {
+	const captured = captureSqliteBridgeInputs(options);
 	const pageIdentity = captureSqlitePageIdentity(options.pageIdentity);
 	const context = createAdapterContext(options);
 	const delegation = options.resource.delegation
@@ -373,7 +389,10 @@ export function createSqliteSharingAdapter(
 		initializeResource: (input) => initializeResource(context, input),
 		initializeResourceInTransaction: (transaction, input) =>
 			initializeResourceInTransaction(context, transaction, input),
-		pruneSettledRecords: (input) => pruneSettledRecords(context, input),
+		pruneSettledRecords: async (input) => {
+			refuseUnsupportedBoundRoute(context, "pruneSettledRecords");
+			return pruneSettledRecords(context, input);
+		},
 		...(options.fencePolicy ? { policyFence: "enforced" as const } : {}),
 		...(options.governanceGate ? { governanceGate: options.governanceGate } : {}),
 		...(options.governanceBinding ? { governanceBinding: options.governanceBinding } : {}),
@@ -426,9 +445,29 @@ export function createSqliteSharingAdapter(
 	});
 	// Unconditional routing capability (see the PostgreSQL twin): an enrolled tenant is
 	// HIERARCHY_UNAVAILABLE before generic identity even without the internal read configuration.
+	// Sharing calls these routing sentinels even for flat runtimes. Bound calls prove
+	// absence in a short snapshot, then repeat admission in the owning transaction.
+	const flatRoute = async (tenantId: string) => {
+		requireBoundInvocation(context);
+		await withDeferredRetry(
+			context.sql,
+			async (tx) => {
+				if (await sqliteTenantEnrolled(context, tx, tenantId))
+					refuseUnsupportedBoundRoute(context, "enrolled");
+				await assertBoundFlatGraph(context, tx, tenantId);
+			},
+			context.options.busyRetry,
+		);
+		return { kind: "flat" as const };
+	};
 	registerHierarchyReadEntry(adapter, {
-		read: (input) => enteredDecisionRead(context, input),
-		previewEnrolled: (tenantId) => previewEnrolled(context, tenantId),
+		read: (input) =>
+			isBoundAdapter(context) ? flatRoute(input.tenantId) : enteredDecisionRead(context, input),
+		previewEnrolled: async (tenantId) => {
+			if (!isBoundAdapter(context)) return previewEnrolled(context, tenantId);
+			await flatRoute(tenantId);
+			return false;
+		},
 		// sharing.inheritance/1: a Sharing instance claims this storage as inheriting or flat.
 		storageClaimable: (kind) => storageClaimable(context.options, kind),
 		claimStorage: (kind) => claimStorage(context.options, kind),
@@ -437,9 +476,12 @@ export function createSqliteSharingAdapter(
 	registerSqliteMutationTransactions(adapter, context);
 	// W3: the unconditional first-party mutation sentinel (raw actor, before any generic gate).
 	registerHierarchyMutationEntry(adapter, {
-		mutate: (input) => enteredMutation(context, input),
+		mutate: (input) =>
+			isBoundAdapter(context) ? routeMutation(context, input) : enteredMutation(context, input),
 	});
-	return Object.freeze(adapter);
+	Object.freeze(adapter);
+	registerSqliteMembershipBridge(adapter, context, captured);
+	return adapter;
 }
 
 const adapterAuthorities = new WeakMap<SqliteSharingAdapter, SqliteAdapterContext>();

@@ -53,6 +53,12 @@ import {
 	resolvePostgresLocalIdentityOnce,
 	validatePostgresPageAdmission,
 } from "./hierarchy-reads.js";
+import {
+	boundAdapter,
+	requireBoundInvocation,
+	refuseUnsupportedBoundRoute,
+	readAndClearBoundScope,
+} from "./membership-bridge.js";
 import { pageKey, supportsListingKeys } from "./page-keys.js";
 import {
 	isCheckedPgExecutor,
@@ -61,7 +67,12 @@ import {
 } from "./pg-executor.js";
 import { getPostgresPolicyAuthority, type PostgresPolicyAuthority } from "./policy-store.js";
 import { listCandidatesInTransaction, readQueryAccessBatchInTransaction } from "./reads.js";
-import type { ParameterizedSqlExecutor, SerializablePostgresTransaction } from "./sql.js";
+import {
+	type ParameterizedSqlExecutor,
+	safeInstanceOf,
+	type SerializablePostgresTransaction,
+} from "./sql.js";
+import { assertBoundGraphAbsent } from "./statements.js";
 import type { PostgresAdapterContext } from "./statements.js";
 import { requireTenantKey } from "./tenant-key-codec.js";
 
@@ -167,6 +178,20 @@ function sqlState(error: unknown): string | undefined {
 	return undefined;
 }
 
+/** Exactly a `TypeError`, not a subclass; a value that cannot be inspected is not one. */
+function exactTypeError(error: unknown): boolean {
+	try {
+		return error instanceof Error && error.constructor === TypeError;
+	} catch {
+		return false;
+	}
+}
+
+/** Whether a caller's or hook's failure is evidence the page may answer as unavailable. */
+function evidenceFailure(error: unknown): boolean {
+	return safeInstanceOf(error, ConsistencyUnavailableError) || safeInstanceOf(error, TypeError);
+}
+
 export function postgresPageBackend(
 	context: PostgresAdapterContext,
 	pageIdentity: CapturedPageIdentity | undefined,
@@ -196,6 +221,15 @@ export function postgresPageBackend(
 	return Object.freeze({
 		microsecondInstants: true,
 		prepare(input: CapturedPageInput) {
+			requireBoundInvocation(context);
+			if (
+				boundAdapter(context) &&
+				(!pageIdentity ||
+					pageIdentity.source !== input.identity ||
+					typeof eligibility !== "function" ||
+					!isCheckedPgExecutor(context.sql))
+			)
+				refuseUnsupportedBoundRoute(context);
 			if (!isCheckedPgExecutor(context.sql) || !supportsListingKeys(context))
 				pageUnavailable("capability_missing");
 			// A UUID alias must never address canonical storage under a different identity,
@@ -212,6 +246,7 @@ export function postgresPageBackend(
 			};
 		},
 		open(input: CapturedPageInput, deadline: PageDeadline): PageBackendSession {
+			requireBoundInvocation(context);
 			const lease = openPgReadPageLease(context.sql, { remainingMs: deadline.remainingMs });
 			if (!lease) return pageUnavailable("capability_missing");
 			const policy = policyAuthority(input);
@@ -231,10 +266,10 @@ export function postgresPageBackend(
 				keys?: Parameters<typeof listCandidatesInTransaction>[2],
 			) => {
 				try {
-					return await listCandidatesInTransaction({ ...context, sql: tx() }, request, keys);
+					return await listCandidatesInTransaction({ ...context, sql: tx() }, request, keys, true);
 				} catch (error) {
 					// A stored candidate ID that cannot be issued as a cursor is corrupt examined data.
-					if (error instanceof Error && error.constructor === TypeError)
+					if (exactTypeError(error))
 						throw new ConsistencyUnavailableError("dependency_unavailable");
 					throw error;
 				}
@@ -265,6 +300,8 @@ export function postgresPageBackend(
 					// Every first-party page routes first; an enrolled tenant is validated (configuration,
 					// admission, receipt, policy fences) BEFORE any identity is resolved.
 					const enrolled = await postgresTenantEnrolled(context, transaction, input.tenantId);
+					if (enrolled) refuseUnsupportedBoundRoute(context);
+					await assertBoundGraphAbsent(context, transaction, input.tenantId);
 					// The documented page contract (adapters enabled through `enable…InheritedReads`): an enrolled
 					// page is served only to the Sharing instance whose
 					// identity adapter is this adapter's `pageIdentity.source` (the local projection alone would
@@ -307,11 +344,18 @@ export function postgresPageBackend(
 									evaluatedAt,
 								})
 								.catch((error: unknown) => {
-									if (error instanceof ConsistencyUnavailableError || error instanceof TypeError)
-										pageUnavailable("identity_evidence_missing");
+									if (evidenceFailure(error)) pageUnavailable("identity_evidence_missing");
 									throw error;
 								})
 						: undefined;
+					const boundScope =
+						boundAdapter(context) && resolution ? readAndClearBoundScope(resolution) : undefined;
+					if (
+						boundAdapter(context) &&
+						resolution?.principal?.eligible === true &&
+						boundScope === undefined
+					)
+						pageUnavailable("identity_evidence_missing");
 					// The adapter's eligibility authority, in the same snapshot, judged at evaluatedAt.
 					// The runner validates the evidence and seals its expiries: `eligible: false` is a
 					// valid ineligible actor (an empty page), `true` eligible, and a missing or
@@ -328,8 +372,7 @@ export function postgresPageBackend(
 							}).catch((error: unknown) => {
 								// A row the authority cannot decode is missing eligibility evidence; a database
 								// failure while reading it is the snapshot's (classified below).
-								if (error instanceof ConsistencyUnavailableError || error instanceof TypeError)
-									pageUnavailable("identity_evidence_missing");
+								if (evidenceFailure(error)) pageUnavailable("identity_evidence_missing");
 								throw error;
 							});
 					const policyState = policy
@@ -343,6 +386,7 @@ export function postgresPageBackend(
 					);
 					return {
 						evaluatedAt,
+						...(boundScope === undefined ? {} : { boundScope }),
 						...(enrolled ? {} : { eligibility: evidence }),
 						...(identity
 							? { identity: { kind: "projection" as const, resolution: qualified } }
@@ -400,6 +444,7 @@ export function postgresPageBackend(
 			// statement gets the current remaining timeout, and slot release waits for `lease.settled`.
 			if (deadline.signal.aborted || deadline.remainingMs() <= 0)
 				pageUnavailable("session_expired");
+			requireBoundInvocation(context);
 			const lease = openPgReadPageLease(context.sql, { remainingMs: deadline.remainingMs });
 			if (!lease) pageUnavailable("capability_missing");
 			const onAbort = () => lease.abort();
@@ -408,6 +453,8 @@ export function postgresPageBackend(
 				try {
 					const transaction = await lease.begin();
 					const enrolled = await postgresTenantEnrolled(context, transaction, input.tenantId);
+					if (enrolled) refuseUnsupportedBoundRoute(context);
+					await assertBoundGraphAbsent(context, transaction, input.tenantId);
 					await lease.commit();
 					if (enrolled) throw new HierarchyUnavailableError("enrolled");
 				} catch (error) {
@@ -420,28 +467,37 @@ export function postgresPageBackend(
 			return { result, settled: lease.settled };
 		},
 		classify(error: unknown) {
-			if (isHierarchyUnavailableError(error)) {
-				// Only storage-level reasons reach here (tenant reasons pass through unchanged).
-				if (error.reason === "serialization_conflict") return "changed";
+			// An error that cannot be inspected is any other failure of the page's own work.
+			try {
+				return classifyPageError(error);
+			} catch {
 				return "snapshot_unavailable";
 			}
-			if (
-				error instanceof PostgresTransactionRolledBackError ||
-				error instanceof PostgresSharingRowError
-			)
-				return "snapshot_unavailable";
-			if (error instanceof PolicyStoreRowError) return "policy_evidence_missing";
-			const code = sqlState(error);
-			// A read-only SERIALIZABLE page can still be chosen as a serialization victim; a fresh
-			// attempt reads a new snapshot.
-			if (code === "40001" || code === "40P01") return "changed";
-			// The lease bounds every statement by the page's remaining time.
-			if (code === "57014") return "session_expired";
-			// A malformed caller cursor keeps its own error, as every listing answers it.
-			if (error instanceof InvalidCursorError) return undefined;
-			// Every other failure of the page's own database work (pool acquisition, a dropped or
-			// refused connection, a statement error) means the snapshot could not be opened or held.
-			return "snapshot_unavailable";
 		},
 	});
+}
+
+function classifyPageError(error: unknown) {
+	if (isHierarchyUnavailableError(error)) {
+		// Only storage-level reasons reach here (tenant reasons pass through unchanged).
+		if (error.reason === "serialization_conflict") return "changed";
+		return "snapshot_unavailable";
+	}
+	if (
+		error instanceof PostgresTransactionRolledBackError ||
+		error instanceof PostgresSharingRowError
+	)
+		return "snapshot_unavailable";
+	if (error instanceof PolicyStoreRowError) return "policy_evidence_missing";
+	const code = sqlState(error);
+	// A read-only SERIALIZABLE page can still be chosen as a serialization victim; a fresh
+	// attempt reads a new snapshot.
+	if (code === "40001" || code === "40P01") return "changed";
+	// The lease bounds every statement by the page's remaining time.
+	if (code === "57014") return "session_expired";
+	// A malformed caller cursor keeps its own error, as every listing answers it.
+	if (error instanceof InvalidCursorError) return undefined;
+	// Every other failure of the page's own database work (pool acquisition, a dropped or
+	// refused connection, a statement error) means the snapshot could not be opened or held.
+	return "snapshot_unavailable";
 }

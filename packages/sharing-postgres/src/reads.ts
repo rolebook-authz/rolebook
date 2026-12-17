@@ -68,6 +68,17 @@ import {
 	validatePostgresQueryAdmission,
 } from "./hierarchy-reads.js";
 import { storageInheriting } from "./inherited-flat-refusal.js";
+import {
+	boundAdapter,
+	requireBoundInvocation,
+	refuseUnsupportedBoundRoute,
+	withBoundSerializableRetry,
+	withReceiptRetry,
+	verifyBoundReplay,
+	verifyBoundTransaction,
+	readAndClearBoundScope,
+	bindBoundAuditScope,
+} from "./membership-bridge.js";
 import { pageKey } from "./page-keys.js";
 import {
 	asString,
@@ -83,6 +94,7 @@ import {
 } from "./rows.js";
 import { sharingTables } from "./schema.js";
 import { type ParameterizedSqlExecutor, type SqlRow, withSerializableRetry } from "./sql.js";
+import { assertBoundGraphAbsent } from "./statements.js";
 import {
 	expiryClock,
 	expiryNowSql,
@@ -122,6 +134,8 @@ export function previewEnrolled(
 	context: PostgresAdapterContext,
 	tenantId: string,
 ): Promise<boolean> {
+	requireBoundInvocation(context);
+	refuseUnsupportedBoundRoute(context);
 	if (!validPostgresId(tenantId, context.tenantSqlType)) return Promise.resolve(false);
 	return confirmedOuterRead(context, () =>
 		withSerializableRetry(
@@ -231,16 +245,22 @@ export async function readAccess(
 	context: PostgresAdapterContext,
 	input: ReadAccessInput,
 ): Promise<SharingAccessSnapshot | undefined> {
+	requireBoundInvocation(context);
 	// Retain pre-transaction validation and the existing read retry contract.
 	if (!validResourceKey(context, input.tenantId, input.resourceId)) return undefined;
 	const requestingPrincipals = captureRequestingPrincipals(input.requestingPrincipals);
-	if (requestingPrincipals === null) return undefined;
+	if (requestingPrincipals === null)
+		return readSnapshot(context, input.tenantId, async () => undefined);
 	const capturedInput = { ...input, ...(requestingPrincipals ? { requestingPrincipals } : {}) };
 	const member = requestedReadTarget(input, requestingPrincipals);
 	return confirmedOuterRead(context, () =>
-		withSerializableRetry(
-			context.sql,
+		withBoundSerializableRetry(
+			context,
 			async (transaction) => {
+				if (boundAdapter(context)) {
+					await verifyRead(context, transaction, input.tenantId);
+					return readAccessRows(context, transaction, capturedInput, undefined, undefined, member);
+				}
 				// An enrolled tenant served inherited validates admission/policy/receipt and resolves its
 				// local identity BEFORE any eligibility fence (in readAccessRows): no local pre-admission
 				// denial. Flat reads keep the fence first, unchanged.
@@ -294,6 +314,8 @@ export async function enteredDecisionRead(
 	context: PostgresAdapterContext,
 	input: Parameters<HierarchyReadEntry["read"]>[0],
 ): Promise<HierarchyEnteredRead> {
+	requireBoundInvocation(context);
+	refuseUnsupportedBoundRoute(context);
 	// A key the column cannot hold names no row. On storage claimed as inheriting the tenant is
 	// classified first (a flat tenant refuses by type, as it would for any well-formed key); then, on
 	// a publicly enabled adapter, an enrolled tenant gets the ordinary closed denial; otherwise the
@@ -492,6 +514,7 @@ async function readAccessRows(
 	// served only from the registered hierarchy at this read point, and only for a decision read
 	// that passed the evaluating runtime; tenant-level unavailability precedes the resource lookup.
 	const mode = await postgresReadMode(context, transaction, input.tenantId, input.hierarchy);
+	if (mode.kind !== "flat") refuseUnsupportedBoundRoute(context);
 	const read =
 		mode.kind === "inherited"
 			? await postgresInheritedTargetRead(
@@ -730,6 +753,7 @@ async function readAccessBatchInTransaction(
 	// is served from the registered hierarchy, every requested resource at this one read point or
 	// the whole batch is unavailable (no silently shorter page).
 	const mode = await postgresReadMode(context, transaction, input.tenantId, input.hierarchy);
+	if (mode.kind !== "flat") refuseUnsupportedBoundRoute(context);
 	// B2: physical existence first. A physically absent id (after tenant health and identity) is
 	// left out exactly as a flat batch leaves it out (the listing decides what a vanished candidate
 	// means); an extant id with an absent link is `corrupt` and fails the whole batch.
@@ -753,7 +777,10 @@ async function readAccessBatchInTransaction(
 	if (ineligible) return Object.freeze([]);
 	// Flat batches keep the adapter's eligibility fence; an inherited batch is decided by the
 	// complete local projection alone (never the generic callback).
-	if (
+	if (boundAdapter(context)) {
+		await assertBoundGraphAbsent(context, transaction, input.tenantId);
+		await verifyBoundTransaction(context, transaction, "read");
+	} else if (
 		mode.kind === "flat" &&
 		(await options.lockEligibleSubjects({
 			executor: transaction,
@@ -849,21 +876,24 @@ export async function readAccessBatch(
 	context: PostgresAdapterContext,
 	input: ReadAccessBatchInput,
 ): Promise<readonly SharingAccessSnapshot[]> {
-	const { options, sql } = context;
+	requireBoundInvocation(context);
+	const { options } = context;
 	if (input.resourceIds.length > MAX_ACCESS_BATCH_SIZE) {
 		throw new RangeError(`resourceIds must contain at most ${MAX_ACCESS_BATCH_SIZE} entries`);
 	}
 	const requestingPrincipals = captureRequestingPrincipals(input.requestingPrincipals);
-	if (requestingPrincipals === null) return Object.freeze([]);
+	if (requestingPrincipals === null)
+		return readSnapshot(context, input.tenantId, async () => Object.freeze([]));
 	if (!validPostgresId(input.tenantId, context.tenantSqlType)) return Object.freeze([]);
 	// An ID its column rejects names no resource, so it is left out like any other absent one.
 	const resourceIds = [...new Set(input.resourceIds)].filter((resourceId) =>
 		validPostgresId(resourceId, context.resourceSqlType),
 	);
-	if (resourceIds.length === 0) return Object.freeze([]);
+	if (resourceIds.length === 0)
+		return readSnapshot(context, input.tenantId, async () => Object.freeze([]));
 	return confirmedOuterRead(context, () =>
-		withSerializableRetry(
-			sql,
+		withBoundSerializableRetry(
+			context,
 			(transaction) =>
 				readAccessBatchInTransaction(
 					context,
@@ -877,19 +907,37 @@ export async function readAccessBatch(
 	);
 }
 
+async function verifyRead(
+	context: PostgresAdapterContext,
+	tx: ParameterizedSqlExecutor,
+	tenantId: string,
+): Promise<void> {
+	await postgresReadMode(context, tx, tenantId, undefined);
+	await assertBoundGraphAbsent(context, tx, tenantId);
+	await verifyBoundTransaction(context, tx, "read");
+}
+
+function readSnapshot<T>(
+	context: PostgresAdapterContext,
+	tenantId: string,
+	operation: (tx: ParameterizedSqlExecutor) => Promise<T>,
+): Promise<T> {
+	if (!boundAdapter(context)) return operation(context.sql);
+	return withBoundSerializableRetry(context, async (tx) => {
+		await verifyRead(context, tx, tenantId);
+		return operation(tx);
+	});
+}
+
 export async function readInvitation(
 	context: PostgresAdapterContext,
 	input: ReadInvitationInput,
 ): Promise<SharingInvitation | undefined> {
-	const { sql, invitationTable } = context;
+	requireBoundInvocation(context);
 	if (!validResourceKey(context, input.tenantId, input.resourceId)) return undefined;
-	const row = first(
-		await sql.query<SqlRow>(
-			`SELECT * FROM ${invitationTable} WHERE tenant_id = $1 AND resource_id = $2 AND invitation_id = $3`,
-			values(input.tenantId, input.resourceId, input.invitationId),
-		),
+	return readSnapshot(context, input.tenantId, (tx) =>
+		readInvitationInTransaction(context, tx, input),
 	);
-	return row ? invitationFrom(row) : undefined;
 }
 
 /**
@@ -907,38 +955,41 @@ export async function listPendingInvitations(
 	context: PostgresAdapterContext,
 	input: ListPendingInvitationsInput,
 ): Promise<readonly SharingInvitation[] | undefined> {
-	const { sql, invitationTable, ownerTable } = context;
+	requireBoundInvocation(context);
+	const { invitationTable, ownerTable } = context;
 	if (!validResourceKey(context, input.tenantId, input.resourceId))
 		return input.incarnationId === undefined ? Object.freeze([]) : undefined;
-	// One row per pending invitation, or a single filler row (no `invitation_id`) when none is
-	// pending, each carrying the live owner's identifier.
-	const result = await sql.query<SqlRow>(
-		`SELECT live.incarnation_id AS live_incarnation_id, invitation.*
+	return readSnapshot(context, input.tenantId, async (sql) => {
+		// One row per pending invitation, or a single filler row (no `invitation_id`) when none is
+		// pending, each carrying the live owner's identifier.
+		const result = await sql.query<SqlRow>(
+			`SELECT live.incarnation_id AS live_incarnation_id, invitation.*
 FROM (SELECT (SELECT incarnation_id FROM ${ownerTable} WHERE tenant_id = $1 AND resource_id = $2) AS incarnation_id) AS live
 LEFT JOIN ${invitationTable} AS invitation
   ON invitation.tenant_id = $1 AND invitation.resource_id = $2
   AND invitation.consumed_at IS NULL AND invitation.revoked_at IS NULL
 ORDER BY invitation.created_at, invitation.invitation_id${input.bounded ? ` LIMIT ${MAX_PENDING_INVITATIONS + 1}` : ""}`,
-		values(input.tenantId, input.resourceId),
-	);
-	if (
-		input.incarnationId !== undefined &&
-		first(result)?.live_incarnation_id !== input.incarnationId
-	)
-		return undefined;
-	if (input.bounded && result.rows.length > MAX_PENDING_INVITATIONS) return undefined;
-	const invitations = result.rows
-		.filter((row) => isPresent(row.invitation_id))
-		.map((row) => {
-			const invitation = invitationFrom(row);
-			if (!invitation)
-				throw new PostgresSharingRowError(
-					sharingTables(context.descriptor).invitation,
-					"a pending invitation row does not decode",
-				);
-			return invitation;
-		});
-	return Object.freeze(invitations);
+			values(input.tenantId, input.resourceId),
+		);
+		if (
+			input.incarnationId !== undefined &&
+			first(result)?.live_incarnation_id !== input.incarnationId
+		)
+			return undefined;
+		if (input.bounded && result.rows.length > MAX_PENDING_INVITATIONS) return undefined;
+		const invitations = result.rows
+			.filter((row) => isPresent(row.invitation_id))
+			.map((row) => {
+				const invitation = invitationFrom(row);
+				if (!invitation)
+					throw new PostgresSharingRowError(
+						sharingTables(context.descriptor).invitation,
+						"a pending invitation row does not decode",
+					);
+				return invitation;
+			});
+		return Object.freeze(invitations);
+	});
 }
 
 /**
@@ -1065,7 +1116,8 @@ export async function listAuditEvents(
 	context: PostgresAdapterContext,
 	input: ListAuditEventsInput,
 ): Promise<AuditEventPage | undefined> {
-	const { sql, auditTable, ownerTable, descriptor } = context;
+	requireBoundInvocation(context);
+	const { auditTable, ownerTable, descriptor } = context;
 	const limit = input.limit;
 	if (!Number.isInteger(limit) || limit < 1 || limit > MAX_AUDIT_PAGE_LIMIT) {
 		throw new RangeError(`limit must be an integer from 1 to ${MAX_AUDIT_PAGE_LIMIT}`);
@@ -1076,16 +1128,17 @@ export async function listAuditEvents(
 		// live there and no cursor can name an event.
 		if (input.incarnationId !== undefined) return undefined;
 		if (position) throw new InvalidPostgresAuditCursorError(UNANCHORED_AUDIT_CURSOR);
-		return EMPTY_AUDIT_PAGE;
+		return boundAdapter(context) ? undefined : EMPTY_AUDIT_PAGE;
 	}
-	// One row for the owner's identifier and the anchor check (`anchored` is NULL when the cursor
-	// names no event of the current incarnation), joined to the page's rows; `listed` marks the rows
-	// that are events. Each reference to the live identifier is a scalar subquery, so the planner
-	// can probe `(tenant_id, resource_id, incarnation_id, occurred_at DESC)` with it, and the range
-	// bound `occurred_at <= $3` in front of the exact keyset predicate bounds the index scan. No
-	// owner row makes the identifier NULL, so nothing is listed and no cursor is anchored.
-	const result = await sql.query<SqlRow>(
-		`WITH anchor AS (
+	return readSnapshot(context, input.tenantId, async (sql) => {
+		// One row for the owner's identifier and the anchor check (`anchored` is NULL when the cursor
+		// names no event of the current incarnation), joined to the page's rows; `listed` marks the rows
+		// that are events. Each reference to the live identifier is a scalar subquery, so the planner
+		// can probe `(tenant_id, resource_id, incarnation_id, occurred_at DESC)` with it, and the range
+		// bound `occurred_at <= $3` in front of the exact keyset predicate bounds the index scan. No
+		// owner row makes the identifier NULL, so nothing is listed and no cursor is anchored.
+		const result = await sql.query<SqlRow>(
+			`WITH anchor AS (
   SELECT (SELECT incarnation_id FROM ${ownerTable} WHERE tenant_id = $1 AND resource_id = $2) AS live_incarnation_id,
     CASE WHEN $3::timestamptz IS NULL OR EXISTS (
       SELECT 1 FROM ${auditTable} AS audit
@@ -1111,42 +1164,46 @@ SELECT anchor.live_incarnation_id, anchor.anchored, page.* FROM anchor LEFT JOIN
   LIMIT $5
 ) AS page ON true
 ORDER BY page.occurred_at DESC, page.event_id COLLATE "C" DESC`,
-		values(
-			input.tenantId,
-			input.resourceId,
-			position?.occurredAt ?? null,
-			position?.eventId ?? null,
-			limit + 1,
-		),
-	);
-	const head = first(result);
-	// The caller's incarnation is checked first: a stale snapshot is denied, not told its cursor
-	// is invalid. A cursor into another incarnation than the live one is still refused below.
-	if (input.incarnationId !== undefined && head?.live_incarnation_id !== input.incarnationId)
-		return undefined;
-	if (!isPresent(head?.anchored))
-		throw new InvalidPostgresAuditCursorError(UNANCHORED_AUDIT_CURSOR);
-	const listed = result.rows.filter((row) => isPresent(row.listed));
-	const rows = listed.slice(0, limit);
-	const table = sharingTables(descriptor).audit;
-	const key = { tenantId: input.tenantId, resourceId: input.resourceId };
-	const events = rows.map((row) => {
-		const event = auditEventFrom(row, descriptor.resourceType, key);
-		if (!event) throw new PostgresSharingRowError(table, "an audit row does not decode");
-		return event;
-	});
-	const exhausted = listed.length <= limit;
-	// A page that is not exhausted holds `limit` rows, so its last row is the position after it.
-	const nextCursor = exhausted ? undefined : auditCursor(rows[limit - 1] as SqlRow);
-	if (!exhausted && !nextCursor)
-		throw new PostgresSharingRowError(
-			table,
-			`the position after the page's last event cannot be issued as a cursor of at most ${MAX_AUDIT_CURSOR_LENGTH} characters`,
+			values(
+				input.tenantId,
+				input.resourceId,
+				position?.occurredAt ?? null,
+				position?.eventId ?? null,
+				limit + 1,
+			),
 		);
-	return Object.freeze({
-		events: Object.freeze(events),
-		...(nextCursor ? { nextCursor } : {}),
-		exhausted,
+		const head = first(result);
+		// The caller's incarnation is checked first: a stale snapshot is denied, not told its cursor
+		// is invalid. A cursor into another incarnation than the live one is still refused below.
+		if (input.incarnationId !== undefined && head?.live_incarnation_id !== input.incarnationId)
+			return undefined;
+		if (!isPresent(head?.anchored))
+			throw new InvalidPostgresAuditCursorError(UNANCHORED_AUDIT_CURSOR);
+		const listed = result.rows.filter((row) => isPresent(row.listed));
+		const rows = listed.slice(0, limit);
+		const table = sharingTables(descriptor).audit;
+		const key = { tenantId: input.tenantId, resourceId: input.resourceId };
+		const events = rows.map((row) => {
+			const event = auditEventFrom(row, descriptor.resourceType, key);
+			if (!event) throw new PostgresSharingRowError(table, "an audit row does not decode");
+			return event;
+		});
+		const exhausted = listed.length <= limit;
+		// A page that is not exhausted holds `limit` rows, so its last row is the position after it.
+		const nextCursor = exhausted ? undefined : auditCursor(rows[limit - 1] as SqlRow);
+		if (!exhausted && !nextCursor)
+			throw new PostgresSharingRowError(
+				table,
+				`the position after the page's last event cannot be issued as a cursor of at most ${MAX_AUDIT_CURSOR_LENGTH} characters`,
+			);
+		const page = Object.freeze({
+			events: Object.freeze(events),
+			...(nextCursor ? { nextCursor } : {}),
+			exhausted,
+		});
+		if (boundAdapter(context))
+			bindBoundAuditScope(page, readAndClearBoundScope(sql), head?.live_incarnation_id);
+		return page;
 	});
 }
 
@@ -1154,6 +1211,7 @@ export async function readMutationIdempotency(
 	context: PostgresAdapterContext,
 	input: ReadMutationIdempotencyInput,
 ): Promise<ReadMutationIdempotencyResult> {
+	requireBoundInvocation(context);
 	if (!validResourceKey(context, input.tenantId, input.resourceId)) {
 		// Storage claimed as inheriting classifies the tenant first, as for any other key.
 		await classifyBeforeClosedKey(context, input.tenantId);
@@ -1162,15 +1220,15 @@ export async function readMutationIdempotency(
 	// Current B, then graph admission or proved absence, before the idempotency row. A stored
 	// success is not returned from a snapshot that has not classified the route.
 	return confirmedOuterRead(context, () =>
-		withSerializableRetry(
-			context.sql,
-			async (transaction) => {
-				await flatWriterBarrier(context, transaction, [input.tenantId]);
-				await admitPostgresGroupGraph(context, transaction, input.tenantId);
-				return readIdempotency(context, transaction, input);
-			},
-			context.options.serializableRetry,
-		),
+		withReceiptRetry(context, async (transaction) => {
+			await flatWriterBarrier(context, transaction, [input.tenantId]);
+			await assertBoundGraphAbsent(context, transaction, input.tenantId);
+			const gate = await admitPostgresGroupGraph(context, transaction, input.tenantId);
+			if (gate.kind !== "flat") refuseUnsupportedBoundRoute(context);
+			const replay = await readIdempotency(context, transaction, input);
+			await verifyBoundReplay(context, transaction, input, replay);
+			return replay;
+		}),
 	);
 }
 
@@ -1179,6 +1237,8 @@ export async function readOwnerInventory(
 	context: PostgresAdapterContext,
 	input: Parameters<NonNullable<SharingAdapter["readOwnerInventory"]>>[0],
 ) {
+	requireBoundInvocation(context);
+	refuseUnsupportedBoundRoute(context);
 	const { tenantId, owner, type, limit, after } = captureOwnerRead(input);
 	if (type !== context.descriptor.resourceType || context.groupSubjectTypes.has(owner.type))
 		throw new TypeError("Invalid resource or owner type for owner inventory");
@@ -1241,10 +1301,11 @@ export async function listCandidates(
 	context: PostgresAdapterContext,
 	input: ListCandidatesInput,
 ): Promise<AccessibleCandidatePage> {
+	requireBoundInvocation(context);
 	return confirmedOuterRead(context, () =>
-		withSerializableRetry(
-			context.sql,
-			(transaction) => listCandidatesInTransaction({ ...context, sql: transaction }, input),
+		withBoundSerializableRetry(
+			context,
+			(transaction) => listCandidatesInTransaction(context, input, undefined, false, transaction),
 			context.options.serializableRetry,
 		),
 	);
@@ -1260,8 +1321,10 @@ export async function listCandidatesInTransaction(
 	context: PostgresAdapterContext,
 	input: ListCandidatesInput,
 	keys?: KeyScan,
+	strictPage = false,
+	sql = context.sql,
 ): Promise<AccessibleCandidatePage> {
-	const { sql, resourceSqlType, resourceTable, tenantColumn, idColumn, ownerTable, memberTable } =
+	const { resourceSqlType, resourceTable, tenantColumn, idColumn, ownerTable, memberTable } =
 		context;
 	if (input.resourceIds.length > MAX_CANDIDATE_HINT_SIZE) {
 		throw new RangeError(`resourceIds must contain at most ${MAX_CANDIDATE_HINT_SIZE} entries`);
@@ -1287,6 +1350,7 @@ export async function listCandidatesInTransaction(
 			throw new HierarchyUnavailableError("not_enrolled");
 		return Object.freeze({ candidates: Object.freeze([]), exhausted: true });
 	}
+	if (!strictPage && boundAdapter(context)) await verifyRead(context, sql, input.tenantId);
 	const principals = await expandPostgresLineagePrincipals(
 		context,
 		sql,
@@ -1308,8 +1372,10 @@ export async function listCandidatesInTransaction(
 			(await postgresReadMode(context, sql, input.tenantId, input.hierarchy)).kind === "inherited";
 		if (!inherited && (input.refuseFlat || storageInheriting(context.options)))
 			throw new HierarchyUnavailableError("not_enrolled");
-		if (inherited)
+		if (inherited) {
+			refuseUnsupportedBoundRoute(context);
 			await validatePostgresQueryAdmission(context, sql, input.tenantId, input.hierarchy);
+		}
 	} else if (storageInheriting(context.options))
 		await postgresTenantEnrolled(context, sql, input.tenantId);
 	// A complete read may narrow the source even for an enrolled tenant. Keep admission and
@@ -1590,6 +1656,7 @@ export async function readQueryAccessBatchInTransaction(
 	// enrolled one (page path with the evaluating runtime) is served from the hierarchy, every
 	// requested resource at this read point, or the whole page is unavailable.
 	const mode = await postgresReadMode(context, transaction, input.tenantId, input.hierarchy);
+	if (mode.kind !== "flat") refuseUnsupportedBoundRoute(context);
 	const inherited = new Map<string, InheritedRead>();
 	if (mode.kind === "inherited")
 		for (const id of ids) {
@@ -1783,18 +1850,18 @@ export async function lookupMutationIdempotency(
 	context: PostgresAdapterContext,
 	input: ReadMutationIdempotencyInput,
 ): Promise<ReadMutationIdempotencyResult> {
+	requireBoundInvocation(context);
 	if (!validPostgresId(input.tenantId, context.tenantSqlType)) return { status: "missing" };
 	const resourceValid = validPostgresId(input.resourceId, context.resourceSqlType);
 	return confirmedOuterRead(context, () =>
-		withSerializableRetry(
-			context.sql,
-			async (transaction) => {
-				await flatReadProbe(context, transaction, input.tenantId);
-				if (!resourceValid) return { status: "missing" as const };
-				return readIdempotency(context, transaction, input);
-			},
-			context.options.serializableRetry,
-		),
+		withReceiptRetry(context, async (transaction) => {
+			await flatReadProbe(context, transaction, input.tenantId);
+			await assertBoundGraphAbsent(context, transaction, input.tenantId);
+			if (!resourceValid) return { status: "missing" as const };
+			const replay = await readIdempotency(context, transaction, input);
+			await verifyBoundReplay(context, transaction, input, replay);
+			return replay;
+		}),
 	);
 }
 
@@ -1810,6 +1877,7 @@ export async function readCommandPreviewFacts(
 	context: PostgresAdapterContext,
 	input: SharingCommandPreviewFactsInput,
 ): Promise<SharingCommandPreviewFacts | null | undefined> {
+	requireBoundInvocation(context);
 	if (context.options.governanceGate && governanceCommandKind(input.mutationKind) !== undefined)
 		return undefined;
 	if (
@@ -1827,10 +1895,10 @@ export async function readCommandPreviewFacts(
 		idColumn,
 	} = context;
 	return confirmedOuterRead(context, () =>
-		withSerializableRetry(
-			context.sql,
+		withBoundSerializableRetry(
+			context,
 			async (transaction) => {
-				await flatReadProbe(context, transaction, input.tenantId);
+				await verifyRead(context, transaction, input.tenantId);
 				// The resource row is evidence like every other row here: a result whose
 				// `rowCount` disagrees with its rows, or that carries more than the one
 				// resource, cannot be established (`undefined`), never a usable row taken
@@ -1950,6 +2018,8 @@ export async function countRoleUsage(
 	context: PostgresAdapterContext,
 	input: { readonly tenantId: string; readonly roles: readonly string[] },
 ): Promise<readonly RoleUsageCount[]> {
+	requireBoundInvocation(context);
+	refuseUnsupportedBoundRoute(context);
 	const roles = [...new Set(input.roles)];
 	const empty = () =>
 		Object.freeze(roles.map((role) => Object.freeze({ role, memberships: 0, invitations: 0 })));

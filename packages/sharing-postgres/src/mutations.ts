@@ -1,3 +1,4 @@
+import type { ResourceRef } from "@rolebook/core";
 import type {
 	AdapterMutation,
 	ApplyMutationRequest,
@@ -31,14 +32,30 @@ import {
 import { runEnrolledPostgresMutation } from "./hierarchy-mutations.js";
 import { postgresHierarchyReadConfiguration } from "./hierarchy-reads.js";
 import { storageInheriting } from "./inherited-flat-refusal.js";
+import {
+	boundAdapter,
+	requireBoundInvocation,
+	requireBoundTransaction,
+	refuseUnsupportedBoundRoute,
+	withBoundSerializableRetry,
+	verifyBoundReplay,
+	verifyBoundTransaction,
+	confirmBoundSameOwnerNoop,
+	mutationCompletionPlan,
+	requireBoundOwnerIncarnation,
+	writeOwnerIncarnation,
+	refuse,
+} from "./membership-bridge.js";
 import { type HookedTransaction, withHookedSerializableRetry } from "./mutation-transaction.js";
 import { asString, first, optionalDateFrom, subjectValues, values } from "./rows.js";
 import {
 	isRetryableSerializationError,
 	type ParameterizedSqlExecutor,
+	safeInstanceOf,
 	type SqlRow,
 	withSerializableRetry,
 } from "./sql.js";
+import { assertBoundGraphAbsent } from "./statements.js";
 import {
 	appendAudit,
 	bumpSharingRevision,
@@ -158,9 +175,11 @@ async function transferOwnership(
 	executor: ParameterizedSqlExecutor,
 	input: ApplyMutationRequest,
 	mutation: MutationOf<"transferOwnership">,
+	lockedOwner?: ResourceRef,
 ): Promise<ApplyMutationResult | undefined> {
 	const { ownerTable } = context;
-	const oldOwner = await lockOwner(context, executor, input.tenantId, input.resourceId);
+	const oldOwner =
+		lockedOwner ?? (await lockOwner(context, executor, input.tenantId, input.resourceId));
 	if (!oldOwner) return { status: "not_found" };
 	if (oldOwner.type === mutation.to.type && oldOwner.id === mutation.to.id) {
 		await recordIdempotency(context, executor, input, input.expectedSharingRevision);
@@ -318,10 +337,50 @@ WHERE tenant_id = $1 AND resource_id = $2 AND invitation_id = $3 AND consumed_at
 		: { status: "invalid", reason: "invitation_unavailable" };
 }
 
+/** Complete the rank-one prefix under the resource lock before the membership fence. */
+async function lockBoundChildren(
+	context: PostgresAdapterContext,
+	tx: ParameterizedSqlExecutor,
+	{ tenantId, resourceId, mutation }: ApplyMutationRequest,
+): Promise<ResourceRef> {
+	const owner = await lockOwner(context, tx, tenantId, resourceId);
+	if (!owner) refuse("EVIDENCE_MISSING");
+	const target =
+		mutation.kind === "transferOwnership"
+			? mutation.to
+			: "subject" in mutation
+				? mutation.subject
+				: undefined;
+	if (target) {
+		const former =
+			mutation.kind === "transferOwnership" && mutation.formerOwnerRole ? owner : target;
+		await tx.query(
+			`SELECT 1 FROM ${context.memberTable} WHERE tenant_id = $1 AND resource_id = $2
+AND (subject_type, subject_id) IN (($3, $4), ($5, $6))
+ORDER BY subject_type COLLATE "C", subject_id COLLATE "C" FOR UPDATE`,
+			[tenantId, resourceId, ...subjectValues(target), ...subjectValues(former)],
+		);
+	}
+	const invitationId =
+		mutation.kind === "issueInvitation"
+			? mutation.invitation.id
+			: "invitationId" in mutation
+				? mutation.invitationId
+				: undefined;
+	if (invitationId !== undefined)
+		await tx.query(
+			`SELECT 1 FROM ${context.invitationTable}
+WHERE tenant_id = $1 AND resource_id = $2 AND invitation_id = $3 FOR UPDATE`,
+			[tenantId, resourceId, invitationId],
+		);
+	return owner;
+}
+
 async function applySqlMutation(
 	context: PostgresAdapterContext,
 	executor: ParameterizedSqlExecutor,
 	input: ApplyMutationRequest,
+	lockedOwner?: ResourceRef,
 ): Promise<ApplyMutationResult | undefined> {
 	const { mutation } = input;
 	switch (mutation.kind) {
@@ -332,7 +391,7 @@ async function applySqlMutation(
 		case "revokeMember":
 			return revokeMember(context, executor, input, mutation);
 		case "transferOwnership":
-			return transferOwnership(context, executor, input, mutation);
+			return transferOwnership(context, executor, input, mutation, lockedOwner);
 		case "issueInvitation":
 			return issueInvitation(context, executor, input, mutation);
 		case "consumeInvitation":
@@ -355,7 +414,9 @@ async function fenceMutation(
 ): Promise<ApplyMutationResult | undefined> {
 	const { options } = context;
 	const { tenantId } = input;
+	const adapter = boundAdapter(context);
 	const fenced = await fenceSharingMutation(input, {
+		...(adapter ? { boundWrite: { adapter, scopedTransaction: transaction } } : {}),
 		groupSubjectTypes: context.groupSubjectTypes,
 		lockEligibleSubjects: (subjects) =>
 			options.lockEligibleSubjects({ executor: transaction, tenantId, ...subjects }),
@@ -386,7 +447,8 @@ async function commitSqlMutation(
 	context: PostgresAdapterContext,
 	transaction: ParameterizedSqlExecutor,
 	input: ApplyMutationRequest,
-): Promise<ApplyMutationResult> {
+	boundIncarnation?: string,
+): Promise<Extract<ApplyMutationResult, { status: "applied" }>> {
 	const revision = await bumpSharingRevision(
 		context,
 		transaction,
@@ -398,7 +460,11 @@ async function commitSqlMutation(
 	// re-created row that has no owner yet, must not commit that write.
 	if (!revision) throw new StoppedMutationError({ status: "conflict" });
 	await recordIdempotency(context, transaction, input, revision);
-	await appendAudit(context, transaction, input.audit, "live owner");
+	await appendAudit(context, transaction, input.audit, {
+		incarnationId:
+			boundIncarnation ??
+			(await writeOwnerIncarnation(context, transaction, input.tenantId, input.resourceId)),
+	});
 	return { status: "applied", sharingRevision: revision };
 }
 
@@ -431,19 +497,30 @@ export async function applyMutationInTransaction(
 	grant?: GovernedEffectGrant,
 	hooked?: HookedTransaction,
 ): Promise<ApplyMutationResult> {
+	requireBoundInvocation(context);
+	requireBoundTransaction(context, transaction);
 	// R6: the writer barrier and admission probe precede every other snapshot-taking statement.
 	await flatWriterBarrier(context, transaction, [input.tenantId]);
 	// Gg share and graph state before the resource lock. Registry and membership stay at E.
+	await assertBoundGraphAbsent(context, transaction, input.tenantId);
 	const gate = await admitPostgresGroupGraph(context, transaction, input.tenantId);
+	if (gate.kind !== "flat") refuseUnsupportedBoundRoute(context);
 	// A hooked caller's admission, before any effect; a throw rolls the transaction back.
 	if (hooked) await hooked.hooks.enter(hooked.tx);
+	// Admission may have written application rows. Return its outcome only after rollback.
+	const nonApplied = (result: ApplyMutationResult) => {
+		if (hooked || boundAdapter(context)) throw new StoppedMutationError(result);
+		return result;
+	};
 	// A stored key is answered after the current route and before lineage comparison. The effect
 	// will not run, so it does not need a fresh fact set. A missing key continues.
 	const authorized = governedEffectGrant(grant, input.mutation.kind);
 	const replay = await readIdempotency(context, transaction, input);
+	await verifyBoundReplay(context, transaction, input, replay, input.mutation);
 	if (replay.status !== "missing") {
-		if (authorized && replay.status === "already_applied") return { status: "conflict" };
-		return replay;
+		return nonApplied(
+			authorized && replay.status === "already_applied" ? { status: "conflict" } : replay,
+		);
 	}
 	if (!authorized) {
 		const governed = await refuseGovernedDirectMutation(
@@ -461,8 +538,7 @@ export async function applyMutationInTransaction(
 		// The revision column is read back as text, so compare the expected revision as text.
 		expectedSharingRevision: String(input.expectedSharingRevision),
 	});
-	if (checked === "not_found") return { status: "not_found" };
-	if (checked === "conflict") return { status: "conflict" };
+	if (checked !== "ok") return nonApplied({ status: checked });
 	if (
 		gate.kind === "flat" &&
 		(input.requiredAuthorizationFacts ?? []).some((fact) => isGraphFact(fact))
@@ -475,7 +551,7 @@ export async function applyMutationInTransaction(
 	const lineageSubjects = invitationCreator ? [invitationCreator] : [];
 	const fencePolicy = context.options.fencePolicy;
 	if (fencePolicy) {
-		if (!input.expectedPolicy) return { status: "invalid", reason: "policy_unfenced" };
+		if (!input.expectedPolicy) return nonApplied({ status: "invalid", reason: "policy_unfenced" });
 		const refused = policyFenceRefusal(
 			await fencePolicy({
 				executor: transaction,
@@ -483,8 +559,12 @@ export async function applyMutationInTransaction(
 				expectedPolicy: input.expectedPolicy,
 			}),
 		);
-		if (refused) return refused;
+		if (refused) return nonApplied(refused);
 	}
+	const owner = boundAdapter(context)
+		? await lockBoundChildren(context, transaction, input)
+		: undefined;
+	await verifyBoundTransaction(context, transaction, "write");
 	const fenced = await fenceMutation(context, transaction, input, async () => {
 		if (gate.kind !== "nested") return;
 		await lockPostgresGraphSubjects(context, transaction, gate, {
@@ -493,7 +573,7 @@ export async function applyMutationInTransaction(
 			subjects: lineageSubjects,
 		});
 	});
-	if (fenced) return fenced;
+	if (fenced) return nonApplied(fenced);
 	if (gate.kind === "nested") {
 		const lineage = await comparePostgresGroupLineage(context, transaction, gate, {
 			tenantId: input.tenantId,
@@ -504,20 +584,26 @@ export async function applyMutationInTransaction(
 		});
 		if (lineage === "conflict") throw new StoppedMutationError({ status: "conflict" });
 	}
-	const stopped = await applySqlMutation(context, transaction, input);
-	// A transfer to the current owner deliberately commits only its idempotency record. That record
-	// is a fresh write, so a hooked caller completes with it.
-	if (stopped?.status === "already_applied") {
-		if (hooked) await hooked.hooks.beforeCommit(hooked.tx, String(stopped.sharingRevision));
-		return stopped;
-	}
-	if (stopped) throw new StoppedMutationError(stopped);
-	const committed = await commitSqlMutation(context, transaction, input);
-	// The revision is known; the hooked caller's completion precedes the final seal.
-	if (hooked && committed.status === "applied")
-		await hooked.hooks.beforeCommit(hooked.tx, String(committed.sharingRevision));
-	await sealMutationExpiries(context, transaction, input.reliedAuthorityExpiries);
-	return committed;
+	const boundIncarnation = boundAdapter(context)
+		? await requireBoundOwnerIncarnation(context, transaction, input.tenantId, input.resourceId)
+		: undefined;
+	const stopped = await applySqlMutation(context, transaction, input, owner);
+	if (stopped && stopped.status !== "already_applied") throw new StoppedMutationError(stopped);
+	// A same-owner transfer writes a new receipt without advancing the revision.
+	if (stopped) confirmBoundSameOwnerNoop(context, transaction);
+	const outcome =
+		stopped ?? (await commitSqlMutation(context, transaction, input, boundIncarnation));
+	if (hooked) await hooked.hooks.beforeCommit(hooked.tx, String(outcome.sharingRevision));
+	if (boundIncarnation && owner)
+		await verifyBoundTransaction(
+			context,
+			transaction,
+			"completion",
+			await mutationCompletionPlan(context, transaction, input, owner, boundIncarnation, outcome),
+		);
+	if (!stopped || boundIncarnation)
+		await sealMutationExpiries(context, transaction, input.reliedAuthorityExpiries);
+	return outcome;
 }
 
 export async function sealMutationExpiries(
@@ -554,18 +640,29 @@ export async function sealMutationExpiries(
  */
 function routeOutcome(error: unknown): HierarchyEnteredMutation | undefined {
 	let current: unknown = error;
-	for (let depth = 0; depth < 8 && current instanceof Error; depth += 1) {
-		if (current instanceof RouteOutcome) return current.route;
-		current = current.cause;
+	// A link whose prototype or `cause` throws ends the chain; the caller keeps its own error.
+	try {
+		for (let depth = 0; depth < 8 && safeInstanceOf(current, Error); depth += 1) {
+			const route = routeOutcomes.get(current);
+			if (route !== undefined) return route;
+			current = current.cause;
+		}
+	} catch {
+		return undefined;
 	}
 	return undefined;
 }
+
+// Outcomes are recognised by identity, so a caller's thrown value is never asked for its class.
+const routeOutcomes = new WeakMap<object, HierarchyEnteredMutation>();
+const enrolledOutcomes = new WeakMap<object, SharingMutationResult>();
 
 /** A routing answer, thrown to roll the routing-only transaction back. */
 class RouteOutcome extends Error {
 	constructor(readonly route: HierarchyEnteredMutation) {
 		super("Routing transaction rolled back");
 		this.name = "RouteOutcome";
+		routeOutcomes.set(this, route);
 	}
 }
 
@@ -574,6 +671,7 @@ class EnrolledOutcome extends Error {
 	constructor(readonly result: SharingMutationResult) {
 		super("Enrolled mutation rolled back");
 		this.name = "EnrolledOutcome";
+		enrolledOutcomes.set(this, result);
 	}
 }
 
@@ -595,7 +693,7 @@ export async function applyEnrolledSqlMutation(
 		await beforeJ();
 		return await commitSqlMutation(context, transaction, input);
 	} catch (error) {
-		if (error instanceof StoppedMutationError) return error.result;
+		if (safeInstanceOf(error, StoppedMutationError)) return error.result;
 		throw error;
 	}
 }
@@ -619,6 +717,8 @@ export async function enteredMutation(
 	context: PostgresAdapterContext,
 	input: Parameters<HierarchyMutationEntry["mutate"]>[0],
 ): Promise<HierarchyEnteredMutation> {
+	requireBoundInvocation(context);
+	refuseUnsupportedBoundRoute(context);
 	// Only a statically impossible TENANT closes before SQL (no proof, no generic route). A malformed
 	// resource id still classifies the tenant through B/A: enrolled refuses, proved flat keeps the
 	// generic route's ordinary not-found.
@@ -676,8 +776,9 @@ export async function enteredMutation(
 			warnFreshEmailIssue(context, input.command.recipient.type);
 		return entered;
 	} catch (error) {
-		if (error instanceof EnrolledOutcome)
-			return Object.freeze({ kind: "enrolled", result: error.result });
+		const enrolled =
+			typeof error === "object" && error !== null ? enrolledOutcomes.get(error) : undefined;
+		if (enrolled !== undefined) return Object.freeze({ kind: "enrolled", result: enrolled });
 		const routed = routeOutcome(error);
 		if (routed !== undefined) return routed;
 		await confirmAfterGraphCorruption(context.options, error);
@@ -721,6 +822,8 @@ export async function applyPostgresGovernedEffect(
 	grant: GovernedEffectGrant,
 	hierarchy?: HierarchyReadRuntime,
 ): Promise<ApplyMutationResult> {
+	requireBoundInvocation(context);
+	refuseUnsupportedBoundRoute(context);
 	if (!governedEffectGrant(grant, input.mutation.kind))
 		throw new TypeError("Governed effect grant does not match the command");
 	try {
@@ -736,7 +839,7 @@ export async function applyPostgresGovernedEffect(
 			);
 		return await applyMutationInTransaction(context, transaction, input, grant);
 	} catch (error) {
-		if (error instanceof StoppedMutationError) return error.result;
+		if (safeInstanceOf(error, StoppedMutationError)) return error.result;
 		throw error;
 	}
 }
@@ -766,9 +869,10 @@ export async function applyMutation(
 	context: PostgresAdapterContext,
 	input: ApplyMutationRequest,
 ): Promise<ApplyMutationResult> {
+	requireBoundInvocation(context);
 	if (isGovernedExecutionKey(input.idempotencyKey) || isGovernedExecutionKey(input.audit.id))
 		return { status: "not_found" };
-	const { options, sql } = context;
+	const { options } = context;
 	// No row can have a key its column type rejects; never send PostgreSQL a raw cast error. On
 	// storage claimed as inheriting the tenant is classified first, as for any other key.
 	if (!validResourceKey(context, input.tenantId, input.resourceId)) {
@@ -793,12 +897,16 @@ export async function applyMutation(
 					(transaction, hooked) => write(transaction, hooked),
 					options.serializableRetry,
 				)
-			: withSerializableRetry(sql, (transaction) => write(transaction), options.serializableRetry));
+			: withBoundSerializableRetry(
+					context,
+					(transaction) => write(transaction),
+					options.serializableRetry,
+				));
 		if (result.status === "applied" && input.mutation.kind === "issueInvitation")
 			warnFreshEmailIssue(context, input.mutation.invitation.recipient.type);
 		return result;
 	} catch (error) {
-		if (error instanceof StoppedMutationError) return error.result;
+		if (safeInstanceOf(error, StoppedMutationError)) return error.result;
 		await confirmAfterGraphCorruption(context.options, error);
 		throw error;
 	}
