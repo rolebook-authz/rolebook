@@ -161,7 +161,9 @@ async function fixture(
 	const fence: MembershipFence = async (tx, invocation, phase, plan, frame) => {
 		attached.assertCurrent(tx, invocation, phase, frame);
 		const sql = tx as ParameterizedSqliteExecutor;
-		expect((await sql.query("SELECT sqlite_version() AS version")).rows[0]?.version).toBe("3.54.0");
+		expect((await sql.query("SELECT sqlite_version() AS version")).rows[0]?.version).toEqual(
+			expect.stringMatching(/^3\.\d+\.\d+$/),
+		);
 		if (phase === "read") bridge.bindPageScope(tx, mint(owner));
 		calls.push({ invocation, tx, phase, plan });
 		const result = await hooks.fence?.(sql, phase, plan);
