@@ -1,4 +1,4 @@
 {
 	"title": "AI and agents",
-	"pages": ["index", "skills", "mcp"]
+	"pages": ["index", "claude-code", "codex", "cursor", "reference-app", "skills", "mcp"]
 }

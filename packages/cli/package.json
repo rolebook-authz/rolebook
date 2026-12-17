@@ -1,5 +1,6 @@
 {
 	"name": "@rolebook/cli",
+	"mcpName": "io.github.rolebook-authz/rolebook",
 	"version": "1.1.0",
 	"description": "Set up Rolebook, test authorization policies, preview permission changes and run a local MCP server for coding agents.",
 	"keywords": [

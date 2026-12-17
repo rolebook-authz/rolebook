@@ -82,6 +82,16 @@ await runCli(async () => {
 				read,
 			);
 
+			const active = await bob.sharing<{ allowed: boolean }>("sharing.authorize", acme, {
+				resource,
+				action: "read",
+			});
+			check(
+				"sharing.authorize allows the active viewer",
+				active.status === 200 && active.body.allowed === true,
+				active,
+			);
+
 			const revoked = await alice.sharing<{ ok: boolean; code: string }>("sharing.execute", acme, {
 				command: {
 					kind: "revokeMember",

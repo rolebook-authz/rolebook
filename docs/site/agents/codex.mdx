@@ -1,0 +1,27 @@
+---
+title: Use Rolebook with Codex
+description: Install the Rolebook skills for Codex and test a permission change in a local TypeScript application.
+---
+
+Use Codex to test a permission change in the [document sharing reference app](/docs/agents/reference-app). Run the demo first so you have its output to compare with the answer.
+
+## Set up Codex
+
+From the repository root, preview the [published bundle](https://github.com/rolebook-authz/rolebook-skills) and install it for Codex:
+
+```sh
+npx plugins@1.3.6 discover rolebook-authz/rolebook-skills
+npx plugins@1.3.6 add rolebook-authz/rolebook-skills --target codex
+```
+
+This installs the skills for your user account, not only for this project.
+
+Start a new Codex session in the project. If the skill is missing, check the [installation instructions](/docs/agents/skills) and confirm the installer targeted Codex.
+
+## Try this prompt
+
+> Use `rolebook-write-roles` in examples/sharing-hono-sqlite. Review the viewer rule in the sharing example. Find the test that covers a grant, then propose a test for revocation in the same session. Run the example tests and report the file and assertions. Do not edit the policy.
+
+Look for a successful read while the grant is active and a denied read after revocation with the same signed-in user. Ask Codex to show the test output before accepting any proposed change.
+
+For a smaller context, give Codex [this guide as Markdown](/docs/agents/codex.md) or the [documentation index](/llms.txt). The [local MCP server](/docs/agents/mcp) is optional and requires a configured Sharing API. This exercise only needs the checkout.

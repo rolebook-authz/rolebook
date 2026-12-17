@@ -1,0 +1,52 @@
+{
+	"$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+	"name": "io.github.rolebook-authz/rolebook",
+	"title": "Rolebook",
+	"description": "Inspect access and preview or apply sharing changes through your own Rolebook Sharing HTTP API.",
+	"repository": {
+		"url": "https://github.com/rolebook-authz/rolebook",
+		"source": "github",
+		"subfolder": "packages/cli"
+	},
+	"websiteUrl": "https://rolebook.dev/docs/agents/mcp",
+	"version": "1.1.0",
+	"packages": [
+		{
+			"registryType": "npm",
+			"identifier": "@rolebook/cli",
+			"version": "1.1.0",
+			"transport": {
+				"type": "stdio"
+			},
+			"packageArguments": [
+				{
+					"type": "positional",
+					"value": "mcp"
+				}
+			],
+			"environmentVariables": [
+				{
+					"name": "ROLEBOOK_URL",
+					"description": "URL of the Sharing HTTP API on your own server, including its mount path",
+					"placeholder": "https://app.example.com/api/sharing",
+					"isRequired": true
+				},
+				{
+					"name": "ROLEBOOK_TOKEN",
+					"description": "Sent as a Bearer token for the person the agent acts as. Set at least one of ROLEBOOK_TOKEN, ROLEBOOK_COOKIE and ROLEBOOK_HEADERS.",
+					"isSecret": true
+				},
+				{
+					"name": "ROLEBOOK_COOKIE",
+					"description": "Sent as the Cookie header for the person the agent acts as. Set at least one of ROLEBOOK_TOKEN, ROLEBOOK_COOKIE and ROLEBOOK_HEADERS.",
+					"isSecret": true
+				},
+				{
+					"name": "ROLEBOOK_HEADERS",
+					"description": "A JSON object of further headers your server needs to identify that person. Set at least one of ROLEBOOK_TOKEN, ROLEBOOK_COOKIE and ROLEBOOK_HEADERS.",
+					"isSecret": true
+				}
+			]
+		}
+	]
+}
