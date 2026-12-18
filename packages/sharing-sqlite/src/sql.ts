@@ -270,6 +270,12 @@ const MAX_CAUSE_DEPTH = 8;
  * `cause`, so the `cause` chain is walked too: at most `MAX_CAUSE_DEPTH` links, and never twice
  * through one object, so a cyclic chain ends like any other.
  */
+const NEVER_RETRIED_CODES: ReadonlySet<unknown> = new Set([
+	"COMMIT_OUTCOME_UNKNOWN",
+	"SQLITE_TRANSACTION_ENDED",
+	"SQLITE_SHARED_CONNECTION_GUARD",
+]);
+
 export function isRetryableBusyError(error: unknown): boolean {
 	const seen = new Set<object>();
 	let current: unknown = error;
@@ -278,7 +284,9 @@ export function isRetryableBusyError(error: unknown): boolean {
 		seen.add(current);
 		const { MembershipBridgeError } = runtimeExports as Partial<typeof runtimeExports>;
 		if (MembershipBridgeError && current instanceof MembershipBridgeError) return false;
-		if ("code" in current && current.code === "COMMIT_OUTCOME_UNKNOWN") return false;
+		// An unknown commit outcome, a transaction ended outside the executor and a failed
+		// shared-connection guard may each have left work saved or the connection read-only.
+		if ("code" in current && NEVER_RETRIED_CODES.has(current.code)) return false;
 		if (busyErrorShape(current)) return true;
 		current = (current as { readonly cause?: unknown }).cause;
 	}

@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { registerCheckedLocalExecutor } from "./executor-capability.js";
 import {
 	assertNotTransactionControl,
+	leadingKeywordPattern,
 	type ParameterizedSqliteExecutor,
 	SCHEMA_SNAPSHOT_SQL,
 	type SqlResult,
@@ -45,6 +46,21 @@ export interface BunSqliteExecutorOptions {
 	 * one connection per worker process.
 	 */
 	readonly allowBusyTimeout?: boolean;
+	/**
+	 * Refuse the application's own writes on this connection while one of the executor's
+	 * transactions is open. Defaults to true when you pass a connection
+	 * (`createBunSqliteExecutor(database)`), and to false when you pass a function that opens one
+	 * only the executor holds.
+	 *
+	 * While the transaction is open the executor keeps `PRAGMA query_only` on, switching it off only
+	 * around its own writes, synchronously, and leaving it off when the transaction ends. A write made
+	 * on the same connection in that time (an insert, update, delete or schema change, including one
+	 * through a statement prepared earlier and one inside a lifecycle callback that bypasses the
+	 * transaction object it receives) fails with `SQLITE_READONLY` before anything is written,
+	 * instead of joining a transaction Rolebook may roll back. Reads still work. A transaction does
+	 * not start when `query_only` is already on. Set it to false to restore the unguarded behavior.
+	 */
+	readonly guardSharedConnection?: boolean;
 }
 
 type ConnectionQueue = <T>(operation: () => Promise<T>) => Promise<T>;
@@ -88,6 +104,52 @@ function execute<TRow extends SqlRow>(
 	}
 }
 
+/*
+ * The shared-connection guard. `PRAGMA query_only` is per connection; while it is on, SQLite
+ * refuses every statement that would write (SQLITE_READONLY) but still runs reads, COMMIT and
+ * ROLLBACK. SQLite applies a flag pragma when the statement is prepared, and running a kept copy
+ * again does not reliably re-apply it, so every switch prepares, runs and releases its own
+ * statement. The guard never trusts a switch it has not read back where a wrong state would leave
+ * the connection writable inside the transaction.
+ */
+const QUERY_ONLY_ON = "PRAGMA query_only = ON";
+const QUERY_ONLY_OFF = "PRAGMA query_only = OFF";
+
+/**
+ * A statement whose first keyword is SELECT makes no direct change to the database, so it runs
+ * with `query_only` still on and costs no switch. If one writes anyway (through an application SQL
+ * function), SQLite refuses it: a wrong guess fails closed and never opens a window.
+ */
+let readStatement: RegExp | undefined;
+function isReadStatement(sql: string): boolean {
+	// Built on first use: sql.ts imports this module through the worker executor, so its helpers
+	// are not initialized yet while this module loads.
+	readStatement ??= leadingKeywordPattern(["SELECT"]);
+	return readStatement.test(sql);
+}
+
+function queryOnly(database: BunSqliteDatabaseLike): boolean {
+	const [setting] = execute<{ query_only?: unknown }>(database, "PRAGMA query_only", []).rows;
+	// A missing or unreadable answer counts as on, the state that refuses to start.
+	return Number(setting?.query_only) !== 0;
+}
+
+function switchQueryOnly(database: BunSqliteDatabaseLike, on: boolean): void {
+	execute(database, on ? QUERY_ONLY_ON : QUERY_ONLY_OFF, []);
+}
+
+/** SQLITE_READONLY in the shapes bun:sqlite, better-sqlite3 and node:sqlite report it. */
+function isReadonlyError(error: unknown): boolean {
+	if (!error || typeof error !== "object") return false;
+	const { code, errno, errcode } = error as {
+		readonly code?: unknown;
+		readonly errno?: unknown;
+		readonly errcode?: unknown;
+	};
+	if (typeof code === "string" && code.startsWith("SQLITE_READONLY")) return true;
+	return [errno, errcode].some((value) => typeof value === "number" && (value & 0xff) === 8);
+}
+
 export type OwnedDatabase = BunSqliteDatabaseLike & { close(): void };
 export type OwnedExecutor = ParameterizedSqliteExecutor & { close(): Promise<void> };
 
@@ -98,6 +160,9 @@ export type OwnedExecutor = ParameterizedSqliteExecutor & { close(): Promise<voi
  * `Database` (and executor) per concurrent writer you want; with several connections to one file,
  * leave `PRAGMA busy_timeout` at 0 in a single process, because a synchronous busy wait blocks the
  * event loop that the lock holder needs to finish. The adapter's busy retry waits asynchronously.
+ *
+ * Pass a function that opens a connection only the executor holds. A connection you also use
+ * yourself is guarded by default: see `guardSharedConnection`.
  */
 export function createBunSqliteExecutor(
 	open: () => OwnedDatabase,
@@ -111,10 +176,13 @@ export function createBunSqliteExecutor(
 	source: BunSqliteDatabaseLike | (() => OwnedDatabase),
 	options: BunSqliteExecutorOptions = {},
 ): ParameterizedSqliteExecutor {
-	if (typeof source !== "function") return connectionExecutor(source, options);
+	if (typeof source !== "function")
+		return connectionExecutor(source, options, options.guardSharedConnection ?? true);
 	const owned = source();
 	try {
-		return connectionExecutor(owned, options, () => owned.close());
+		return connectionExecutor(owned, options, options.guardSharedConnection ?? false, () =>
+			owned.close(),
+		);
 	} catch (error) {
 		owned.close();
 		throw error;
@@ -124,6 +192,7 @@ export function createBunSqliteExecutor(
 function connectionExecutor(
 	database: BunSqliteDatabaseLike,
 	options: BunSqliteExecutorOptions,
+	guard: boolean,
 	close?: () => void,
 ): ParameterizedSqliteExecutor {
 	let queue = queues.get(database);
@@ -169,17 +238,57 @@ function connectionExecutor(
 			return connection(async () => {
 				if (database.inTransaction)
 					throw new TypeError("SQLite connection already has a transaction");
+				// Never override a setting the application chose; it would be switched off at the end.
+				if (guard && queryOnly(database))
+					throw new SqliteSharedConnectionGuardError(QUERY_ONLY_SET);
 				execute(database, begin, []);
 				let active = true;
 				let committing = false;
 				let failure: { error: unknown } | undefined;
+				/**
+				 * Called synchronously, before any other code can run, when `query_only` may be off
+				 * inside the open transaction: switch it on again, or else roll the transaction back,
+				 * so an application write can never join it.
+				 */
+				const reengage = () => {
+					try {
+						switchQueryOnly(database, true);
+					} catch (error) {
+						try {
+							if (database.inTransaction) execute(database, "ROLLBACK", []);
+						} catch {
+							// The guard error below says what happened; nothing else can be done here.
+						}
+						throw new SqliteSharedConnectionGuardError(
+							database.inTransaction ? GUARD_LOST_OPEN : GUARD_LOST,
+							{ cause: error },
+						);
+					}
+				};
+				/** One of the executor's own statements, inside the transaction. */
+				const own = <TRow extends SqlRow>(sql: string, values: readonly SqlValue[]) => {
+					// SQLite may end a transaction on its own after some errors, and anyone holding the
+					// connection can COMMIT or ROLLBACK it; never run on in autocommit.
+					if (!database.inTransaction) throw new SqliteTransactionEndedError();
+					if (!guard || isReadStatement(sql)) return execute<TRow>(database, sql, values);
+					let result: SqlResult<TRow>;
+					try {
+						switchQueryOnly(database, false);
+						result = execute<TRow>(database, sql, values);
+					} catch (error) {
+						reengage();
+						throw error;
+					}
+					reengage();
+					return result;
+				};
 				const transaction: ParameterizedSqliteExecutor = {
 					async query<TRow extends SqlRow = SqlRow>(sql: string, values: readonly SqlValue[] = []) {
 						if (!active) throw new Error("The SQLite transaction has already finished");
 						if (failure) throw failure.error;
 						try {
 							assertNotTransactionControl(sql);
-							return execute<TRow>(database, sql, values);
+							return own<TRow>(sql, values);
 						} catch (error) {
 							failure ??= { error };
 							throw error;
@@ -192,12 +301,21 @@ function connectionExecutor(
 					},
 				};
 				try {
+					if (guard) {
+						switchQueryOnly(database, true);
+						if (!queryOnly(database)) throw new SqliteSharedConnectionGuardError(GUARD_NOT_APPLIED);
+					}
 					// bun names columns after the first step and needs no snapshot read; node:sqlite,
 					// wrapped through this executor, counts them before it.
-					execute(database, SCHEMA_SNAPSHOT_SQL, []);
+					own(SCHEMA_SNAPSHOT_SQL, []);
 					const result = await openTransaction.run(database, () => operation(transaction));
 					active = false;
 					if (failure) throw failure.error;
+					if (!database.inTransaction) throw new SqliteTransactionEndedError();
+					if (guard) {
+						switchQueryOnly(database, false);
+						if (queryOnly(database)) throw new SqliteSharedConnectionGuardError(GUARD_NOT_RELEASED);
+					}
 					committing = true;
 					execute(database, "COMMIT", []);
 					return result;
@@ -205,13 +323,40 @@ function connectionExecutor(
 					active = false;
 					if (committing && !database.inTransaction)
 						throw new SqliteCommitOutcomeUnknownError(error);
-					// A failed COMMIT (for example SQLITE_BUSY) leaves the transaction open. A failing
-					// cleanup ROLLBACK must never replace the error that caused it.
-					try {
-						if (database.inTransaction) execute(database, "ROLLBACK", []);
-					} catch {
-						// The original error below is the one the caller needs.
+					// A failed COMMIT (for example SQLITE_BUSY) leaves the transaction open. Roll back
+					// with `query_only` on, so the connection is never writable inside a transaction
+					// nobody will finish. A failing cleanup ROLLBACK must never replace the error that
+					// caused it; the connection then stays read-only and in its transaction.
+					if (database.inTransaction) {
+						try {
+							if (guard) switchQueryOnly(database, true);
+						} catch {
+							// ROLLBACK below still runs; it is allowed whichever way the switch went.
+						}
+						try {
+							execute(database, "ROLLBACK", []);
+						} catch {
+							// The original error below is the one the caller needs.
+						}
 					}
+					if (guard && !database.inTransaction) {
+						let released = false;
+						try {
+							switchQueryOnly(database, false);
+							released = !queryOnly(database);
+						} catch {
+							// Reported below.
+						}
+						if (!released)
+							throw new SqliteSharedConnectionGuardError(GUARD_STUCK, { cause: error });
+					}
+					// An application write on this connection that the guard refused, made inside the
+					// operation (for example a lifecycle callback writing on the connection instead
+					// of the transaction object it was given): say what to do instead.
+					if (guard && failure?.error !== error && isReadonlyError(error))
+						throw new SqliteSharedConnectionGuardError(APPLICATION_WRITE_REFUSED, {
+							cause: error,
+						});
 					throw error;
 				} finally {
 					active = false;
@@ -238,5 +383,53 @@ export class SqliteCommitOutcomeUnknownError extends Error {
 			cause,
 		});
 		this.name = "SqliteCommitOutcomeUnknownError";
+	}
+}
+
+/**
+ * Thrown when the executor's transaction is no longer open before one of its own statements or
+ * its COMMIT: something else ran COMMIT or ROLLBACK on the connection, or SQLite rolled the
+ * transaction back on its own after an error. The executor runs nothing further. Statements it
+ * ran before a foreign COMMIT stay saved; after a ROLLBACK nothing of the transaction is.
+ */
+export class SqliteTransactionEndedError extends Error {
+	readonly code = "SQLITE_TRANSACTION_ENDED" as const;
+
+	constructor() {
+		super(
+			"The SQLite transaction was ended outside Rolebook (a COMMIT or ROLLBACK on the same connection, or an automatic rollback); Rolebook ran no further statements, and work before a foreign COMMIT may already be saved",
+		);
+		this.name = "SqliteTransactionEndedError";
+	}
+}
+
+const QUERY_ONLY_SET =
+	"PRAGMA query_only is already on for this connection; Rolebook does not start a transaction that would change it. Switch it off, or create the executor with guardSharedConnection: false";
+const GUARD_NOT_APPLIED =
+	"PRAGMA query_only did not take effect on this connection; the driver's prepare() must compile a new statement on every call";
+const GUARD_NOT_RELEASED =
+	"PRAGMA query_only could not be switched off before COMMIT; the transaction was rolled back";
+const GUARD_LOST =
+	"PRAGMA query_only could not be switched back on inside the transaction; the transaction was rolled back";
+const GUARD_LOST_OPEN =
+	"PRAGMA query_only could not be switched back on inside the transaction, and ROLLBACK failed too; the connection is still in the transaction and may accept writes until it is rolled back";
+const GUARD_STUCK =
+	"PRAGMA query_only could not be switched off after the transaction ended; the connection stays read-only until the application runs PRAGMA query_only = OFF";
+const APPLICATION_WRITE_REFUSED =
+	"A write on the shared SQLite connection was refused while a Rolebook transaction was open, and the transaction was rolled back. Inside a callback, write through the transaction object it receives; elsewhere, wait for the Rolebook operation or use another connection";
+
+/**
+ * Thrown by the shared-connection guard (`guardSharedConnection`): `PRAGMA query_only` was already
+ * on when a transaction was to start; the guard could not switch it as needed (the transaction is
+ * rolled back, and if the setting could not be switched off afterwards the connection stays
+ * read-only and the message says so); or the operation failed because a write on the connection
+ * itself, not on the transaction object, was refused (`cause` holds SQLite's error).
+ */
+export class SqliteSharedConnectionGuardError extends Error {
+	readonly code = "SQLITE_SHARED_CONNECTION_GUARD" as const;
+
+	constructor(message: string, options?: { readonly cause?: unknown }) {
+		super(message, options);
+		this.name = "SqliteSharedConnectionGuardError";
 	}
 }

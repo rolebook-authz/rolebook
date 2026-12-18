@@ -130,7 +130,11 @@ export type {
 	ManagedUpdateIntent,
 	ManagedUpdateBatchIntent,
 } from "./managed-write.js";
-export { SqliteCommitOutcomeUnknownError } from "./bun.js";
+export {
+	SqliteCommitOutcomeUnknownError,
+	SqliteSharedConnectionGuardError,
+	SqliteTransactionEndedError,
+} from "./bun.js";
 
 export { createSqliteProtectedWriteReceipts } from "./protected-write-receipts.js";
 
