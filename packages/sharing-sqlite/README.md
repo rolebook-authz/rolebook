@@ -165,7 +165,7 @@ for a passed connection, `false` for the factory form):
   included) gets three extra statements, a check and a switch off and on, and each transaction gets
   six. Each switch makes statements the application keeps prepared on the connection recompile on
   their next use. In local benchmarks on a WAL file (`bun run bench:shared-connection`) a
-  `grantRole` took about 5% to 9% longer and an `authorize()` about 4% to 11% longer.
+  `grantRole` took about 2% to 9% longer and an `authorize()` about 4% to 12% longer.
 
 Known limits of the guard, each pinned by a test in `tests/shared-connection-drivers.test.ts` or
 `tests/shared-connection-guard.test.ts`:

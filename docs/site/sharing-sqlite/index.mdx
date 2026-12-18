@@ -195,8 +195,8 @@ transaction is open. The executor guards such a connection by default (`guardSha
 - Cost: every statement that does not start with `SELECT`, including `WITH` queries and pragma reads,
   gets three extra statements (a check and a switch off and back on), and each transaction gets six.
   Each switch changes a connection setting, so statements you keep prepared on that connection are
-  recompiled on their next use. In local benchmarks on a WAL file a `grantRole` took about 5% to 9%
-  longer and an `authorize()` about 4% to 11% longer.
+  recompiled on their next use. In local benchmarks on a WAL file a `grantRole` took about 2% to 9%
+  longer and an `authorize()` about 4% to 12% longer.
 
 **What the guard cannot catch.** It refuses writes; it cannot see everything else your code does on
 the connection while a Rolebook transaction is open:
