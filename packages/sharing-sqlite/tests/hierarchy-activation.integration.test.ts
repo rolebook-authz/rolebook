@@ -138,7 +138,9 @@ function open(driver: "bun" | "libsql", path: string) {
 		return { executor, close: () => executor.close() };
 	}
 	const client = createClient({ url: `file:${path}` });
-	return { executor: createLibsqlExecutor(client), close: async () => client.close() };
+	// The executor owns the client from here on; nothing else uses it.
+	const libsql = createLibsqlExecutor(() => client);
+	return { executor: libsql, close: () => libsql.close() };
 }
 
 function member(

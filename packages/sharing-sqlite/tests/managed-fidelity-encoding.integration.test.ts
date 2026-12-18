@@ -39,7 +39,7 @@ describe.each([
 	);
 	const client = createClient({ url: `file:${path}` });
 	const bun = driver === "bun" ? createBunSqliteExecutor(path) : undefined;
-	const executor = bun ?? createLibsqlExecutor(client);
+	const executor = bun ?? createLibsqlExecutor(() => client);
 	const actor = { type: "user", id: "actor" };
 	const owner = { type: "user", id: "owner" };
 	const scope = { tenantId: "tenant", actor };

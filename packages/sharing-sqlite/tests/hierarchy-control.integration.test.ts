@@ -382,7 +382,9 @@ function open(driver: Driver, path: string, trace?: SqlTrace) {
 			return tx;
 		};
 	}
-	return { executor: createLibsqlExecutor(client), close: async () => client.close() };
+	// The executor owns the client from here on; nothing else uses it.
+	const libsql = createLibsqlExecutor(() => client);
+	return { executor: libsql, close: () => libsql.close() };
 }
 
 async function expectRefusal(promise: Promise<unknown>, reason: string): Promise<void> {

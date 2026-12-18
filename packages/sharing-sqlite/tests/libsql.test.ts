@@ -27,7 +27,7 @@ describe("createLibsqlExecutor on @libsql/client 0.17", () => {
 	test("SQLITE_BUSY on BEGIN retires the idle handle without closing a direct sibling transaction on the same client", async () => {
 		const { client } = openTempFileClient();
 		try {
-			const executor = createLibsqlExecutor(client);
+			const executor = createLibsqlExecutor(() => client);
 			await executor.query("PRAGMA journal_mode = WAL");
 			await executor.query("PRAGMA busy_timeout = 0");
 			await executor.query("CREATE TABLE items (id TEXT PRIMARY KEY)");
@@ -62,7 +62,7 @@ describe("createLibsqlExecutor on @libsql/client 0.17", () => {
 	test("concurrent Rolebook write transactions on one client serialize via busy retry without closing siblings", async () => {
 		const { client } = openTempFileClient();
 		try {
-			const executor = createLibsqlExecutor(client);
+			const executor = createLibsqlExecutor(() => client);
 			await executor.query("PRAGMA journal_mode = WAL");
 			await executor.query("PRAGMA busy_timeout = 0");
 			await executor.query("CREATE TABLE items (id TEXT PRIMARY KEY)");
@@ -115,7 +115,7 @@ describe("createLibsqlExecutor on @libsql/client 0.17", () => {
 		const { client, path } = openTempFileClient();
 		const holderClient = createClient({ url: `file:${path}` });
 		try {
-			const executor = createLibsqlExecutor(client);
+			const executor = createLibsqlExecutor(() => client);
 			await executor.query("PRAGMA journal_mode = WAL");
 			await executor.query("PRAGMA busy_timeout = 0");
 			await executor.query("CREATE TABLE items (id TEXT PRIMARY KEY)");
@@ -153,7 +153,7 @@ describe("createLibsqlExecutor on @libsql/client 0.17", () => {
 	test("top-level query() rejects standalone transaction-control SQL before reaching the driver", async () => {
 		const { client } = openTempFileClient();
 		try {
-			const executor = createLibsqlExecutor(client);
+			const executor = createLibsqlExecutor(() => client);
 			for (const sql of [
 				"BEGIN",
 				"BEGIN IMMEDIATE",
@@ -172,7 +172,7 @@ describe("createLibsqlExecutor on @libsql/client 0.17", () => {
 	test("deferred constraint failure at COMMIT surfaces the SQLite error instead of COMMIT_OUTCOME_UNKNOWN", async () => {
 		const { client } = openTempFileClient();
 		try {
-			const executor = createLibsqlExecutor(client);
+			const executor = createLibsqlExecutor(() => client);
 			await executor.query("PRAGMA foreign_keys = ON");
 			await executor.query("CREATE TABLE parent (id TEXT PRIMARY KEY)");
 			await executor.query(
@@ -229,7 +229,7 @@ describe("createLibsqlExecutor on @libsql/client 0.17", () => {
 					},
 				});
 
-				const executor = createLibsqlExecutor(wrapped);
+				const executor = createLibsqlExecutor(() => wrapped);
 				const error = await executor
 					.transaction({ behavior: "immediate" }, async (tx) => {
 						await tx.query("SELECT 1");

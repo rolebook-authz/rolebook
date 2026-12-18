@@ -1684,7 +1684,7 @@ describe("SQLite expiry and history through libSQL", () => {
 		const directory = temporaryDirectory();
 		const client = createClient({ url: `file:${join(directory.path, "libsql.db")}` });
 		try {
-			const executor = createLibsqlExecutor(client);
+			const executor = createLibsqlExecutor(() => client);
 			await executor.query("PRAGMA journal_mode = WAL");
 			const clock = new Clock(T0);
 			const adapter = await prepare(executor, clock);

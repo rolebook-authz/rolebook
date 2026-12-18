@@ -207,7 +207,7 @@ export async function openHarness(
 	let bun: OwnedExecutor | undefined;
 	const driver = options.driver ?? "bun";
 	const executor: ParameterizedSqliteExecutor = libsql
-		? createLibsqlExecutor(libsql)
+		? createLibsqlExecutor(() => libsql)
 		: (bun =
 				driver === "bun"
 					? createBunSqliteExecutor(path)

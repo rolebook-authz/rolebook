@@ -180,7 +180,7 @@ describe.each(["bun", "libsql", "worker"] as const)("managed %s same-tenant move
 			? bunExecutor
 			: driver === "worker"
 				? workerExecutor
-				: createLibsqlExecutor(wrappedClient);
+				: createLibsqlExecutor(() => wrappedClient);
 
 	const actor = { type: "user", id: "actor" } as const,
 		owner = { type: "user", id: "owner" } as const;

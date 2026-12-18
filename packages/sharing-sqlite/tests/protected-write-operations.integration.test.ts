@@ -62,7 +62,7 @@ describe.each(DRIVERS)("receipt/outbox operations SQLite %s", (driver) => {
 					{ filename: path, maxConnections: 1 },
 					portWorkerHost(),
 				)
-			: createLibsqlExecutor(client));
+			: createLibsqlExecutor(() => client));
 	const prefix = "ops";
 	const journal = createMutationJournal(prefix);
 	const tx = <T>(work: Parameters<typeof executor.transaction<T>>[1]) =>

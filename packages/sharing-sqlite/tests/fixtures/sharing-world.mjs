@@ -88,8 +88,14 @@ export async function openSharingWorld(options) {
 		definePolicy,
 		trustedResource,
 	} = modules;
-	const control = instrumented(connection);
-	const executor = createBunSqliteExecutor(() => control.handle);
+	// `executorFor(control)`, when given, makes the executor (another driver's, instrumented by the
+	// caller through `control`); otherwise the bun:sqlite factory form runs on `connection`.
+	const control = options.executorFor
+		? { statements: [], before: undefined, after: undefined }
+		: instrumented(connection);
+	const executor = options.executorFor
+		? options.executorFor(control)
+		: createBunSqliteExecutor(() => control.handle);
 	// Setup through the executor itself, as an application with only the factory form does.
 	for (const sql of [
 		"PRAGMA journal_mode = WAL",

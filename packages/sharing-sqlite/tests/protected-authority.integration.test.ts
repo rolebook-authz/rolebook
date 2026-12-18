@@ -250,8 +250,8 @@ describe.each(["bun", "libsql", "worker"] as const)("protected %s", (driver) => 
 			? bunExecutor
 			: driver === "worker"
 				? workerExecutor
-				: createLibsqlExecutor(wrappedClient);
-	const other = driver === "libsql" ? createLibsqlExecutor(secondClient) : secondBun;
+				: createLibsqlExecutor(() => wrappedClient);
+	const other = driver === "libsql" ? createLibsqlExecutor(() => secondClient) : secondBun;
 	const actor = { type: "user", id: "actor" };
 	const owner = { type: "user", id: "owner" };
 	const scope = { tenantId: "tenant", actor };
@@ -3509,7 +3509,7 @@ test("Protected local libSQL rejects in-memory databases before business work wh
 	const client = createClient({ url: ":memory:" });
 	const bun = createBunSqliteExecutor(":memory:");
 	try {
-		const libsql = createLibsqlExecutor(client);
+		const libsql = createLibsqlExecutor(() => client);
 		let calls = 0;
 		await expect(
 			libsql.transaction({ behavior: "immediate" }, async (tx) => {
@@ -3968,7 +3968,7 @@ function c2Open(driver: C2Driver, path: string, trace: C2Trace) {
 		return tx;
 	};
 	return {
-		executor: createLibsqlExecutor(client) as ParameterizedSqliteExecutor,
+		executor: createLibsqlExecutor(() => client) as ParameterizedSqliteExecutor,
 		close: async () => client.close(),
 	};
 }

@@ -13,6 +13,7 @@ import {
 	type OwnedExecutor,
 	SqliteCleanupFailedError,
 	SqliteExecutorRetiredError,
+	SqliteExecutorSourceError,
 } from "../src/bun.js";
 import {
 	applyResourceSharingMigrations,
@@ -27,6 +28,7 @@ import {
 	SqliteJournalModeError,
 	SqliteLifecycleConflictError,
 	type SqliteSharingAdapter,
+	isRetryableBusyError,
 	withImmediateTransaction,
 } from "../src/index.js";
 import { createLibsqlExecutor } from "../src/libsql.js";
@@ -2663,11 +2665,15 @@ ALTER TABLE item_new RENAME TO item`);
 		await expectOutsideTransaction(executor);
 	});
 
-	test("the libSQL executor rethrows the operation's error when rollback also fails", async () => {
+	test("the libSQL executor reports a failed ROLLBACK as SqliteCleanupFailedError, sends nothing more and retires (6d)", async () => {
 		const original = new Error("operation failed");
 		let closed = false;
 		const client = {
 			protocol: "file",
+			// The client's own connection keeps a transaction across execute() calls, as in 0.17.
+			async execute() {
+				return { columns: [], rows: [], rowsAffected: 0 };
+			},
 			async transaction() {
 				return {
 					get closed() {
@@ -2687,21 +2693,38 @@ ALTER TABLE item_new RENAME TO item`);
 				};
 			},
 		};
-		const executor = createLibsqlExecutor(client as never);
-		await expect(
-			executor.transaction({ behavior: "immediate" }, async () => {
+		// FAULT INJECTION: a stand-in client whose ROLLBACK fails.
+		const executor = createLibsqlExecutor(() => client as never);
+		const error = await executor
+			.transaction({ behavior: "immediate" }, async () => {
 				throw original;
-			}),
-		).rejects.toBe(original);
-		expect(closed).toBe(true);
+			})
+			.then(
+				() => undefined,
+				(caught: unknown) => caught,
+			);
+		expect(error).toBeInstanceOf(SqliteCleanupFailedError);
+		expect((error as SqliteCleanupFailedError).originalError).toBe(original);
+		expect(((error as SqliteCleanupFailedError).rollbackError as Error).message).toBe(
+			"rollback failed",
+		);
+		expect((error as { cause?: unknown }).cause).toBeUndefined();
+		expect(isRetryableBusyError(error)).toBe(false);
+		// The transaction is unconfirmed: close() would ROLLBACK again, so it is not called.
+		expect(closed).toBe(false);
+		await expect(executor.query("SELECT 1")).rejects.toBeInstanceOf(SqliteExecutorRetiredError);
 	});
 
-	test("the libSQL executor rethrows the operation's error when close() rolls back again and fails", async () => {
+	test("the libSQL executor never lets a failed ROLLBACK pass as the operation's busy error", async () => {
 		// A busy error the retry must still recognize once the executor is done with it.
 		const original = Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
 		const cleanup: string[] = [];
 		const client = {
 			protocol: "file",
+			// The client's own connection keeps a transaction across execute() calls, as in 0.17.
+			async execute() {
+				return { columns: [], rows: [], rowsAffected: 0 };
+			},
 			async transaction() {
 				return {
 					// The failed ROLLBACK leaves the connection in its transaction, so libSQL's close()
@@ -2722,13 +2745,21 @@ ALTER TABLE item_new RENAME TO item`);
 				};
 			},
 		};
-		const executor = createLibsqlExecutor(client as never);
-		await expect(
-			executor.transaction({ behavior: "immediate" }, async () => {
+		// FAULT INJECTION: a stand-in client whose ROLLBACK fails.
+		const executor = createLibsqlExecutor(() => client as never);
+		const error = await executor
+			.transaction({ behavior: "immediate" }, async () => {
 				throw original;
-			}),
-		).rejects.toBe(original);
-		expect(cleanup).toEqual(["rollback", "close"]);
+			})
+			.then(
+				() => undefined,
+				(caught: unknown) => caught,
+			);
+		expect(error).toBeInstanceOf(SqliteCleanupFailedError);
+		expect((error as SqliteCleanupFailedError).originalError).toBe(original);
+		// The busy error is kept for diagnosis only: the retry must not take it for a busy failure.
+		expect(isRetryableBusyError(error)).toBe(false);
+		expect(cleanup).toEqual(["rollback"]);
 	});
 
 	test("requires busy_timeout 0 unless the connection is alone in its process", async () => {
@@ -2782,7 +2813,7 @@ describe("libSQL executor", () => {
 		const directory = temporaryDirectory();
 		const client = createClient({ url: `file:${join(directory.path, "libsql.db")}` });
 		try {
-			const executor = createLibsqlExecutor(client);
+			const executor = createLibsqlExecutor(() => client);
 			await executor.query("PRAGMA journal_mode = WAL");
 			for (const statement of APPLICATION_SCHEMA) await executor.query(statement);
 			await applyResourceSharingMigrations(executor, resource);
@@ -2860,7 +2891,7 @@ describe("libSQL executor", () => {
 	test("guards transaction scope and behavior", async () => {
 		const client = createClient({ url: ":memory:" });
 		try {
-			const executor = createLibsqlExecutor(client);
+			const executor = createLibsqlExecutor(() => client);
 			let leaked: ParameterizedSqliteExecutor | undefined;
 			await expect(
 				executor.transaction({ behavior: "immediate" }, async (inner) => {
@@ -2871,7 +2902,7 @@ describe("libSQL executor", () => {
 				}),
 			).rejects.toThrow("Nested SQLite transactions are not supported");
 			await executor.transaction({ behavior: "immediate" }, async () => {
-				const secondWrapper = createLibsqlExecutor(client);
+				const secondWrapper = createLibsqlExecutor(() => client);
 				await expect(secondWrapper.query("SELECT 1")).rejects.toThrow(
 					"callback transaction executor",
 				);
@@ -2899,20 +2930,22 @@ describe("libSQL executor", () => {
 		// An HTTP client connects lazily, so creating one sends nothing.
 		const remote = createClient({ url: "http://127.0.0.1:9" });
 		try {
-			expect(() => createLibsqlExecutor(remote)).toThrow(
+			expect(() => createLibsqlExecutor(() => remote)).toThrow(
 				'createLibsqlExecutor requires a local libSQL client (protocol "file"); remote libSQL (protocol "http") is not supported',
 			);
 		} finally {
 			remote.close();
 		}
 		for (const protocol of ["ws", "wss", "https", "libsql", undefined]) {
-			expect(() => createLibsqlExecutor({ protocol } as never)).toThrow(
+			expect(() => createLibsqlExecutor(() => ({ protocol }) as never)).toThrow(
 				"createLibsqlExecutor requires a local libSQL client",
 			);
 		}
 		const local = createClient({ url: ":memory:" });
 		try {
-			expect(() => createLibsqlExecutor(local)).not.toThrow();
+			// A client object is refused: the executor must create its own.
+			expect(() => createLibsqlExecutor(local as never)).toThrow(SqliteExecutorSourceError);
+			expect(() => createLibsqlExecutor(() => local)).not.toThrow();
 		} finally {
 			local.close();
 		}
@@ -2939,7 +2972,7 @@ describe("libSQL executor", () => {
 			}
 		};
 		try {
-			const executor = createLibsqlExecutor(client);
+			const executor = createLibsqlExecutor(() => client);
 			await executor.query("PRAGMA journal_mode = WAL");
 			await executor.query("CREATE TABLE item (id TEXT, c0 TEXT, visibility TEXT)");
 			await executor.query("INSERT INTO item VALUES ('a', 'old', 'restricted')");
@@ -2973,7 +3006,7 @@ describe("libSQL executor", () => {
 		const second = createClient({ url: `file:${path}` });
 		try {
 			await first.execute("PRAGMA journal_mode = WAL");
-			const firstExecutor = createLibsqlExecutor(first);
+			const firstExecutor = createLibsqlExecutor(() => first);
 			for (const statement of APPLICATION_SCHEMA) await firstExecutor.query(statement);
 			await applyResourceSharingMigrations(firstExecutor, resource);
 			await firstExecutor.query(
@@ -2981,7 +3014,7 @@ describe("libSQL executor", () => {
 			);
 			const adapters = [first, second].map((client) =>
 				createSqliteSharingAdapter({
-					executor: createLibsqlExecutor(client),
+					executor: createLibsqlExecutor(() => client),
 					resource,
 					lockEligibleSubjects: membershipFence,
 					busyRetry: { attempts: 100, backoffMs: () => 2 },

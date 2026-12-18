@@ -93,7 +93,9 @@ async function open(
 	}
 	const client = createClient({ url: `file:${path}` });
 	for (const statement of setup) await client.execute(statement);
-	return { executor: createLibsqlExecutor(client), close: async () => client.close() };
+	// The executor owns the client from here on; nothing else uses it.
+	const libsql = createLibsqlExecutor(() => client);
+	return { executor: libsql, close: () => libsql.close() };
 }
 
 const owners = (admin: Database) =>

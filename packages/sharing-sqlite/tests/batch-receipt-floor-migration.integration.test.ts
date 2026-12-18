@@ -30,7 +30,7 @@ describe.each(["bun", "libsql", "worker"] as const)(
 							{ filename: path, maxConnections: 1 },
 							portWorkerHost(),
 						)
-					: createLibsqlExecutor(client);
+					: createLibsqlExecutor(() => client);
 		const table = "old_hierarchy_admission";
 		afterAll(async () => {
 			if (isBunSqliteQueryExecutor(executor) || driver === "bun")

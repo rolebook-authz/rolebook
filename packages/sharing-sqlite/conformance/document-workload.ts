@@ -71,7 +71,9 @@ export async function runDocumentWorkload(driver: "bun" | "libsql" = "bun"): Pro
 			"PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=0",
 		);
 		owned = client ? undefined : createBunSqliteExecutor(path);
-		const executor = client ? createLibsqlExecutor(client) : (owned as NonNullable<typeof owned>);
+		const executor = client
+			? createLibsqlExecutor(() => client)
+			: (owned as NonNullable<typeof owned>);
 		await executor.query("PRAGMA foreign_keys=ON");
 		await executor.query("PRAGMA synchronous=FULL");
 		await executor.query("PRAGMA busy_timeout=0");

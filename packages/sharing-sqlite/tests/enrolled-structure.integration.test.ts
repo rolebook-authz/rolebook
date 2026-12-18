@@ -304,7 +304,7 @@ ON CONFLICT (tenant_id, subject_type, id) DO UPDATE SET revision = revision + 1,
 				return typeof item === "function" ? item.bind(target) : item;
 			},
 		});
-		executor = createLibsqlExecutor(wrapped);
+		executor = createLibsqlExecutor(() => wrapped);
 		close = async () => client.close();
 	} else {
 		executor = createBunSqliteQueryExecutorWithHost(

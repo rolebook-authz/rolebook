@@ -642,7 +642,7 @@ INSERT INTO identity SELECT 'w', 'user', 'u' || (i % 2), 'viewer', 'project', 'f
 		for (const [name, executor] of [
 			["bun", direct],
 			["worker", worker],
-			["libsql", createLibsqlExecutor(client)],
+			["libsql", createLibsqlExecutor(() => client)],
 		] as const) {
 			let widest = 0;
 			const counted = {

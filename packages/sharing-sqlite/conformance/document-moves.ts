@@ -32,6 +32,7 @@ import {
 	applyResourceSharingMigrations,
 	applyPolicyStoreMigrations,
 	applyProtectedWriteMigrations,
+	type ParameterizedSqliteExecutor,
 } from "../src/index.js";
 import { runDocumentWorkload, rejectUnmodeledInvitation } from "./document-workload.js";
 async function runDocumentMoveVariant(driver: "bun" | "libsql", initialGeneration: string) {
@@ -41,7 +42,9 @@ async function runDocumentMoveVariant(driver: "bun" | "libsql", initialGeneratio
 	db.exec("PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;PRAGMA foreign_keys=ON");
 	const client = driver === "libsql" ? createClient({ url: `file:${path}` }) : undefined;
 	const owned = client ? undefined : createBunSqliteExecutor(path);
-	const executor = client ? createLibsqlExecutor(client) : (owned as NonNullable<typeof owned>);
+	const executor: ParameterizedSqliteExecutor = client
+		? createLibsqlExecutor(() => client)
+		: (owned as NonNullable<typeof owned>);
 	try {
 		await executor.query("PRAGMA foreign_keys=ON");
 		await executor.query("PRAGMA synchronous=FULL");

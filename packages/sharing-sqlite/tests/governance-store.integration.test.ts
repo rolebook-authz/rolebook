@@ -227,7 +227,7 @@ describe.each(DRIVERS)("governance SQL store on SQLite %s", (driver) => {
 					{ filename: path, maxConnections: 1 },
 					portWorkerHost(),
 				)
-			: createLibsqlExecutor(client));
+			: createLibsqlExecutor(() => client));
 	const tablePrefix = "g";
 	let clockValue = 1_000;
 	const clock = () => clockValue;

@@ -1757,7 +1757,7 @@ describe("named authorized queries on SQLite", () => {
 				});
 				try {
 					const synchronous = await stackOn(synchronousExecutor);
-					const libsql = await stackOn(createLibsqlExecutor(client));
+					const libsql = await stackOn(createLibsqlExecutor(() => client));
 					const arbitrary = await stackOn({
 						query: fixture.executor.query,
 						transaction: fixture.executor.transaction,

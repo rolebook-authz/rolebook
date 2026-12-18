@@ -174,7 +174,9 @@ function open(
 	}
 	if (driver === "libsql") {
 		const client = createClient({ url: `file:${path}` });
-		return { executor: createLibsqlExecutor(client), close: async () => client.close() };
+		// The executor owns the client from here on; nothing else uses it.
+		const libsql = createLibsqlExecutor(() => client);
+		return { executor: libsql, close: () => libsql.close() };
 	}
 	// This existing test host runs real SQLite in a worker with alternate message delivery.
 	// It is supplemental executor/protocol evidence, not qualification of the public default

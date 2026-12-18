@@ -141,7 +141,7 @@ describe.each(["bun", "libsql", "worker"] as const)(
 						{ filename: path, maxConnections: 1 },
 						portWorkerHost(),
 					)
-				: createLibsqlExecutor(client));
+				: createLibsqlExecutor(() => client));
 		const prefix = "c2j";
 		const journal = createMutationJournal(prefix);
 		const tx = <T>(work: Parameters<typeof executor.transaction<T>>[1]) =>

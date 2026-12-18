@@ -111,7 +111,7 @@ function open(driver: "bun" | "libsql", path: string) {
 	}
 	const client = createClient({ url: `file:${path}` });
 	return {
-		executor: createLibsqlExecutor(client),
+		executor: createLibsqlExecutor(() => client),
 		database: undefined,
 		close: async () => client.close(),
 	};
