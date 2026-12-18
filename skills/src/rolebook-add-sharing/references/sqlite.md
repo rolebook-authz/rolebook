@@ -2,7 +2,7 @@
 
 # SQLite
 
-WAL is required. The bun executor turns foreign keys on. Give the executor a connection of its own, as below, and open a second `new Database(path)` for the application's own statements. `createLibsqlExecutor()` from `@rolebook/sharing-sqlite/libsql` takes `file:` URLs only. `sharingTablePrefix` is lowercase and unique. Change a resource key only through `resourceMovedInTransaction()`.
+WAL is required. The bun executor turns foreign keys on. Give the executor a connection of its own, as below, and open a second `new Database(path)` for the application's own statements. A connection passed in directly (`createBunSqliteExecutor(database)`, for example an in-memory database in tests) is guarded: while a Rolebook transaction is open on it, the application's writes on it fail with `SQLITE_READONLY`, and a lifecycle callback must write through the transaction object it receives. `createLibsqlExecutor()` from `@rolebook/sharing-sqlite/libsql` takes `file:` URLs only. `sharingTablePrefix` is lowercase and unique. Change a resource key only through `resourceMovedInTransaction()`.
 
 Create the row and its owner in one transaction with `initializeResourceInTransaction()` inside `withImmediateTransaction()`. Backfill existing records with a one-off script that calls `initializeResource()` per record with its current owner, and run that script only after the user confirms. Route deletes and moves through `withLifecycleTransaction()` with `resourceDeletedInTransaction()` or `resourceMovedInTransaction()`.
 

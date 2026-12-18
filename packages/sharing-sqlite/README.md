@@ -116,14 +116,51 @@ whose effect it checks has a `RETURNING` clause. `RETURNING` needs SQLite 3.35; 
 `createBunSqliteExecutor(database)` queues every statement and transaction on one `Database` behind
 the transaction in progress, and fails fast instead of deadlocking when code inside a transaction
 calls the outer executor. It can only queue what goes through the executor. Give it a `Database`
-of its own: the adapter awaits inside its transactions, and a statement your application runs
-directly on the same `Database` object in the meantime joins that open transaction, so a sharing
-rollback silently discards it, and a `COMMIT` of yours would commit half of a sharing change. Any
-failure rolls back, a failed read included. A rollback also happens without one: a sharing command
-on a tenant that is not enrolled in a hierarchy rolls back one transaction as part of its normal
-work, even when it answers `APPLIED`. Open a second `new Database(path)` for your own queries,
-with `PRAGMA foreign_keys = ON` and `busy_timeout = 0` on it too; a write there that meets an open
-sharing write transaction fails with `SQLITE_BUSY` instead of being lost. It prepares a new statement for every call with `database.prepare()` and
+of its own, preferably through the factory form: the adapter awaits inside its transactions, and
+without protection a statement your application runs directly on the same `Database` object in the
+meantime would join that open transaction and be discarded by a sharing rollback. Open a second
+`new Database(path)` for your own queries, with `PRAGMA foreign_keys = ON` and `busy_timeout = 0`
+on it too; a write there that meets an open sharing write transaction fails with `SQLITE_BUSY`
+instead of being lost.
+
+When you pass a connection you also use yourself (`createBunSqliteExecutor(database)`, for example
+an in-memory database in tests), the executor guards it by default (`guardSharedConnection`, `true`
+for a passed connection, `false` for the factory form):
+
+- While its transaction is open it keeps `PRAGMA query_only` on and switches it off only around its
+  own writes, synchronously, so no application code can run while the connection is writable. A
+  write of yours on the connection in that time (insert, update, delete or schema change, through a
+  statement prepared earlier, or inside the driver's `transaction()` helper) fails with
+  `SQLITE_READONLY` before anything is written. Reads still work and see the uncommitted rows. The
+  executor's own reads (statements starting with `SELECT`) run with `query_only` still on; one that
+  writes anyway, through an application SQL function, is refused too.
+- A lifecycle callback that writes on the connection instead of the transaction object it receives
+  makes the operation fail with `SqliteSharedConnectionGuardError` (`cause`: SQLite's error); the
+  transaction is rolled back and nothing is saved.
+- `COMMIT` and `ROLLBACK` cannot be refused. Before each of its own statements and before `COMMIT`
+  the executor checks that its transaction is still open, in both forms, and otherwise throws
+  `SqliteTransactionEndedError` and runs nothing more. Work before a foreign `COMMIT` stays saved, and
+  a rerun does not always repair it: a `grantRole` interrupted that way can keep the member without
+  its audit event, idempotency record or revision, and the rerun answers `MEMBER_ALREADY_EXISTS`.
+  `applyResourceSharingMigrations` interrupted that way completes when rerun. An application
+  `ROLLBACK` followed by its own `BEGIN` between two Rolebook statements is not detected.
+- A transaction does not start when `query_only` is already on
+  (`SqliteSharedConnectionGuardError`); the setting is left as it is. Every switch prepares, runs and
+  releases a statement of its own, because SQLite applies a flag pragma when the statement is
+  prepared, and the switches at the start and end of a transaction are read back. If one cannot be
+  made, the transaction is rolled back with `query_only` on. If `query_only` cannot be switched off
+  after the transaction, the connection stays read-only and the error says so. If `ROLLBACK` fails,
+  the connection stays in its transaction and read-only.
+- Cost: two extra statements around each write and five per transaction. In a local benchmark on a
+  WAL file (`bun run bench:shared-connection`) a `grantRole` took about 8% longer and an
+  `authorize()` about 4% longer.
+
+`guardSharedConnection: false` restores the behavior of 1.2.1: a direct write joins the open
+transaction and a sharing rollback silently discards it. Any failure rolls back, a failed read
+included, and a sharing command on a tenant that is not enrolled in a hierarchy rolls back one
+transaction as part of its normal work, even when it answers `APPLIED`.
+
+It prepares a new statement for every call with `database.prepare()` and
 finalizes it after its one run. It never uses bun's `Database.query()` cache: a cached statement
 keeps the column names it read on its first run, so after an `ALTER TABLE` on any connection,
 SQLite re-prepares it against the new columns while bun still labels the values with the old names.
@@ -206,8 +243,9 @@ connections to the idle pool with an unfinalized native statement, breaking subs
 its `reconnect()` closes active pooled transactions.
 
 Passing an existing `Database` to `createBunSqliteExecutor(database)` leaves ownership with
-the caller. Reserve that connection for executor calls. A direct database call during an
-awaited sharing transaction joins the transaction and rolls back with it, which can also happen
+the caller. Reserve that connection for executor calls. A direct write during an awaited sharing
+transaction fails with `SQLITE_READONLY` while the shared-connection guard is on, and with
+`guardSharedConnection: false` joins the transaction and rolls back with it, which can also happen
 during a command that succeeds. The factory overload opens one dedicated connection and enables
 foreign keys with the same options; prefer it.
 
