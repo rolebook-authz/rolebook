@@ -9,10 +9,11 @@ import {
 import type { ParameterizedSqliteExecutor } from "../src/index.js";
 
 /*
- * Failure injection at every step of the shared-connection guard. The rule the guard keeps: the
- * connection is never writable while a Rolebook transaction is open and application code can run,
- * and it never ends inside a transaction. When `query_only` cannot be switched off afterwards the
- * connection stays read-only and the error says so.
+ * Failure injection at every step of the shared-connection guard. The rule the guard aims for: the
+ * connection is not writable while a Rolebook transaction is open and application code can run, and
+ * it is not left inside a transaction without the caller being told. When `query_only` cannot be
+ * switched off afterwards the connection stays read-only and the error says so. The one case where
+ * it may be writable (switching back on and ROLLBACK both fail) is pinned below as a known limitation.
  *
  * Each step fails in up to three ways: prepare() throws (nothing compiled), the statement compiles
  * and then run() throws (SQLite applies a flag pragma when it compiles one, so the switch has
@@ -327,7 +328,14 @@ describe("shared connection guard: failure injection", () => {
 		world.database.close();
 	});
 
-	test("ROLLBACK fails: the error is the operation's, and the connection stays read-only inside its transaction", async () => {
+	/*
+	 * A failed cleanup ROLLBACK leaves the connection inside the transaction, which blocks every later
+	 * transaction on it. The caller gets a guard error saying so and how to recover, with the
+	 * operation's error as `cause`: replacing it would hide what failed, and returning it alone would
+	 * hide the stuck connection. The guard error is never retried (sql.ts), which is right: a retry
+	 * on a connection still inside a transaction cannot start.
+	 */
+	test("ROLLBACK fails: a guard error says the connection is stuck read-only in its transaction, the operation's error as cause", async () => {
 		const world = open();
 		world.fail("ROLLBACK", "prepare");
 		const original = new Error("operation failed");
@@ -337,7 +345,11 @@ describe("shared connection guard: failure injection", () => {
 				throw original;
 			}),
 		);
-		expect("error" in result && result.error).toBe(original);
+		expect("error" in result && result.error).toBeInstanceOf(SqliteSharedConnectionGuardError);
+		expect("error" in result && result.error.message).toContain(
+			"still inside the transaction and read-only",
+		);
+		expect("error" in result && result.error.cause).toBe(original);
 		// Never writable inside a transaction nobody will finish.
 		expect(world.database.inTransaction).toBe(true);
 		expect(world.queryOnly()).toBe(1);
@@ -353,6 +365,32 @@ describe("shared connection guard: failure injection", () => {
 		expect(await world.executor.transaction({ behavior: "immediate" }, async () => "ok")).toBe(
 			"ok",
 		);
+		world.database.close();
+	});
+
+	test("ROLLBACK fails and query_only cannot be switched on first: the guard error says the connection may accept writes", async () => {
+		const world = open();
+		const original = new Error("operation failed");
+		const on = world.fail(ON, "prepare", { armed: false });
+		world.fail("ROLLBACK", "prepare");
+		const result = await settle(
+			world.executor.transaction({ behavior: "immediate" }, async (tx) => {
+				await tx.query("INSERT INTO item VALUES ('a')");
+				// The next ON is the cleanup's, before its ROLLBACK. Switched off here to show the
+				// worst case: the connection writable inside the transaction nobody finished.
+				on.armed = true;
+				world.database.run(OFF);
+				throw original;
+			}),
+		);
+		expect("error" in result && result.error).toBeInstanceOf(SqliteSharedConnectionGuardError);
+		expect("error" in result && result.error.message).toContain("may accept writes");
+		expect("error" in result && result.error.cause).toBe(original);
+		expect(world.database.inTransaction).toBe(true);
+		expect(world.applicationWrite()).toBe("accepted");
+		world.database.run("ROLLBACK");
+		expectClean(world);
+		expect(world.count("app_note")).toBe(0);
 		world.database.close();
 	});
 

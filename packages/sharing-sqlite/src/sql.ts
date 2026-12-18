@@ -259,6 +259,13 @@ function busyErrorShape(error: object): boolean {
 /** How many `cause` links past the thrown error are inspected for a driver error. */
 const MAX_CAUSE_DEPTH = 8;
 
+/** Error codes whose operation may have left work saved or the connection read-only. */
+const NEVER_RETRIED_CODES: ReadonlySet<unknown> = new Set([
+	"COMMIT_OUTCOME_UNKNOWN",
+	"SQLITE_TRANSACTION_ENDED",
+	"SQLITE_SHARED_CONNECTION_GUARD",
+]);
+
 /**
  * Whether a driver error means another connection holds the write lock (`SQLITE_BUSY` and its
  * extended codes) or a shared-cache table lock (`SQLITE_LOCKED_SHAREDCACHE`). Safe to retry only
@@ -270,12 +277,6 @@ const MAX_CAUSE_DEPTH = 8;
  * `cause`, so the `cause` chain is walked too: at most `MAX_CAUSE_DEPTH` links, and never twice
  * through one object, so a cyclic chain ends like any other.
  */
-const NEVER_RETRIED_CODES: ReadonlySet<unknown> = new Set([
-	"COMMIT_OUTCOME_UNKNOWN",
-	"SQLITE_TRANSACTION_ENDED",
-	"SQLITE_SHARED_CONNECTION_GUARD",
-]);
-
 export function isRetryableBusyError(error: unknown): boolean {
 	const seen = new Set<object>();
 	let current: unknown = error;

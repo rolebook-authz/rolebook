@@ -36,4 +36,62 @@ export function driverConnection(
 	handle: BunSqliteDatabaseLike,
 	extra?: { transaction?(body: () => void): void },
 ): DriverConnection;
-export function keptPragmaSteps(database: unknown): number[];
+export function keptPragmaSteps(database: unknown): {
+	readonly preparedOnly: number[];
+	readonly afterRun: number[];
+};
+
+type CreateExecutor = (
+	handle: BunSqliteDatabaseLike,
+	options?: { readonly guardSharedConnection?: boolean },
+) => unknown;
+
+export interface StepsResult {
+	readonly application: string[];
+	readonly rolebook: unknown;
+	readonly appRows: number;
+	readonly rolebookRows: number;
+	readonly inTransaction: boolean;
+	readonly queryOnly: number;
+}
+export function transactionWithApplicationSteps(input: {
+	readonly connection: DriverConnection;
+	readonly createBunSqliteExecutor: CreateExecutor;
+	readonly options?: { readonly guardSharedConnection?: boolean };
+	readonly between?: (connection: DriverConnection) => void;
+	readonly end?: (connection: DriverConnection) => void;
+	readonly fail?: boolean;
+}): Promise<StepsResult>;
+export function rawWriteInsideOperation(input: {
+	readonly connection: DriverConnection;
+	readonly createBunSqliteExecutor: CreateExecutor;
+}): Promise<{
+	readonly rolebook: unknown;
+	readonly driverError: unknown;
+	readonly appRows: number;
+	readonly rolebookRows: number;
+}>;
+export function movedDatabaseErrorInsideOperation(input: {
+	readonly connection: DriverConnection;
+	readonly openFile: (file: string) => { exec(sql: string): unknown; close(): void };
+	readonly createBunSqliteExecutor: CreateExecutor;
+}): Promise<{
+	readonly rolebook: unknown;
+	readonly driverError: unknown;
+	readonly rolebookRows: number;
+}>;
+export function sideWriteFunctionCases(input: {
+	readonly open: () => DriverConnection;
+	readonly register: (connection: DriverConnection, name: string, fn: () => number) => void;
+	readonly createBunSqliteExecutor: CreateExecutor;
+}): Promise<
+	{
+		readonly sql: string;
+		readonly fail: boolean;
+		readonly outcome: string;
+		readonly appRows: number;
+		readonly rolebookRows: number;
+		readonly inTransaction: boolean;
+		readonly queryOnly: number;
+	}[]
+>;

@@ -1,3 +1,7 @@
+import { mkdtempSync, renameSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 // The shared-connection guard against each application action, on one driver. Plain JavaScript,
 // so the same table runs under bun:test (shared-connection-drivers.test.ts) and under Node
 // (shared-connection-guard.node.mjs, for Node's own node:sqlite).
@@ -182,8 +186,11 @@ export function driverConnection(name, database, handle, extra = {}) {
 }
 
 /**
- * SQLite applies `PRAGMA query_only = ...` when the statement is prepared; running a kept
- * statement again does not re-apply it. Returns the setting after each step.
+ * SQLite applies `PRAGMA query_only = ...` when the statement is prepared, so running a kept
+ * statement again does not reliably re-apply it. Returns the setting after each step of two
+ * sequences: `preparedOnly`, where the setting was last changed by preparing another pragma
+ * statement (the kept ON then does nothing: [1, 0, 0]), and `afterRun`, where it was changed by
+ * running one (the kept ON is then recompiled and applies: [1, 0, 1]).
  */
 export function keptPragmaSteps(database) {
 	const read = () => {
@@ -192,12 +199,194 @@ export function keptPragmaSteps(database) {
 		statement.finalize?.();
 		return value;
 	};
-	const steps = [];
-	const on = database.prepare("PRAGMA query_only = ON");
-	steps.push(read());
-	database.prepare("PRAGMA query_only = OFF");
-	steps.push(read());
-	on.run();
-	steps.push(read());
-	return steps;
+	const sequence = (runOff) => {
+		const steps = [];
+		const on = database.prepare("PRAGMA query_only = ON");
+		steps.push(read());
+		const off = database.prepare("PRAGMA query_only = OFF");
+		if (runOff) off.run();
+		steps.push(read());
+		on.run();
+		steps.push(read());
+		on.finalize?.();
+		off.finalize?.();
+		database.exec("PRAGMA query_only = OFF");
+		return steps;
+	};
+	return { preparedOnly: sequence(false), afterRun: sequence(true) };
+}
+
+const pause = (act) =>
+	new Promise((resolve) =>
+		setTimeout(() => {
+			resolve(act());
+		}, 1),
+	);
+
+/** Runs `act`, reporting how SQLite answered it. */
+function attempt(act, connection) {
+	try {
+		act(connection);
+		return "accepted";
+	} catch (error) {
+		return isReadonly(error) ? "refused" : `failed: ${error?.message}`;
+	}
+}
+
+/**
+ * One Rolebook transaction that inserts into `rb` twice. Application code on the same connection
+ * runs from a timer while the operation awaits: `between` after the first insert, `end` after the
+ * second, before COMMIT. With `fail`, the operation then throws. Returns what each side saw and
+ * what is saved; `rolebook` is "committed" or the error the transaction rejected with.
+ */
+export async function transactionWithApplicationSteps({
+	connection,
+	createBunSqliteExecutor,
+	options = {},
+	between,
+	end,
+	fail = false,
+}) {
+	connection.exec("CREATE TABLE IF NOT EXISTS app (id TEXT)");
+	connection.exec("CREATE TABLE IF NOT EXISTS rb (id TEXT)");
+	const executor = createBunSqliteExecutor(connection.handle, options);
+	const application = [];
+	const step = (act) => (act ? pause(() => application.push(attempt(act, connection))) : undefined);
+	const rolebook = await executor
+		.transaction({ behavior: "immediate" }, async (tx) => {
+			await tx.query("INSERT INTO rb VALUES ('1')");
+			await step(between);
+			await tx.query("INSERT INTO rb VALUES ('2')");
+			await step(end);
+			if (fail) throw new Error("operation failed");
+			return "committed";
+		})
+		.catch((error) => error);
+	return {
+		application,
+		rolebook,
+		appRows: connection.count("SELECT count(*) FROM app"),
+		rolebookRows: connection.count("SELECT count(*) FROM rb"),
+		inTransaction: connection.inTransaction(),
+		queryOnly: connection.queryOnly(),
+	};
+}
+
+/**
+ * The operation itself writes on the raw connection instead of through `tx` (as a lifecycle
+ * callback that bypasses its transaction object would). Returns the error the transaction
+ * rejected with and the driver's own error from the refused write.
+ */
+export async function rawWriteInsideOperation({ connection, createBunSqliteExecutor }) {
+	connection.exec("CREATE TABLE IF NOT EXISTS app (id TEXT)");
+	connection.exec("CREATE TABLE IF NOT EXISTS rb (id TEXT)");
+	const executor = createBunSqliteExecutor(connection.handle);
+	let driverError;
+	const rolebook = await executor
+		.transaction({ behavior: "immediate" }, async (tx) => {
+			await tx.query("INSERT INTO rb VALUES ('1')");
+			try {
+				connection.exec("INSERT INTO app VALUES ('raw')");
+			} catch (error) {
+				driverError = error;
+				throw error;
+			}
+		})
+		.catch((error) => error);
+	return {
+		rolebook,
+		driverError,
+		appRows: connection.count("SELECT count(*) FROM app"),
+		rolebookRows: connection.count("SELECT count(*) FROM rb"),
+	};
+}
+
+/**
+ * The operation writes to a second database whose file was moved away after it was opened
+ * (SQLITE_READONLY_DBMOVED, or an I/O error on some builds) and rethrows that error. Returns the
+ * error the transaction rejected with and the driver's own error.
+ */
+export async function movedDatabaseErrorInsideOperation({
+	connection,
+	openFile,
+	createBunSqliteExecutor,
+}) {
+	const directory = mkdtempSync(join(tmpdir(), "rolebook-moved-"));
+	try {
+		const file = join(directory, "other.db");
+		const other = openFile(file);
+		other.exec("CREATE TABLE t (x)");
+		renameSync(file, `${file}.moved`);
+		connection.exec("CREATE TABLE IF NOT EXISTS rb (id TEXT)");
+		const executor = createBunSqliteExecutor(connection.handle);
+		let driverError;
+		const rolebook = await executor
+			.transaction({ behavior: "immediate" }, async (tx) => {
+				await tx.query("INSERT INTO rb VALUES ('1')");
+				try {
+					other.exec("INSERT INTO t VALUES (1)");
+				} catch (error) {
+					driverError = error;
+					throw error;
+				}
+			})
+			.catch((error) => error);
+		other.close();
+		return { rolebook, driverError, rolebookRows: connection.count("SELECT count(*) FROM rb") };
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+}
+
+/**
+ * Rolebook statements that call an application SQL function `side_write()`, which inserts into
+ * `app` on the same connection. `register(name, fn)` adds the function to the driver's connection.
+ * Returns one row per statement: whether the statement succeeded, and what was saved.
+ */
+export async function sideWriteFunctionCases({ open, register, createBunSqliteExecutor }) {
+	const statements = [
+		"SELECT side_write() AS written",
+		"INSERT INTO rb VALUES (side_write())",
+		"WITH v AS (SELECT side_write() AS w) SELECT w FROM v",
+	];
+	const rows = [];
+	for (const sql of statements)
+		for (const fail of [false, true]) {
+			const connection = open();
+			try {
+				connection.exec("CREATE TABLE app (id TEXT)");
+				connection.exec("CREATE TABLE rb (id TEXT)");
+				register(connection, "side_write", () => {
+					connection.exec("INSERT INTO app VALUES ('side')");
+					return 1;
+				});
+				const executor = createBunSqliteExecutor(connection.handle);
+				const outcome = await executor
+					.transaction({ behavior: "immediate" }, async (tx) => {
+						await tx.query(sql);
+						if (fail) throw new Error("operation failed");
+					})
+					.then(
+						() => "committed",
+						(error) =>
+							error?.message === "operation failed"
+								? "operation failed"
+								: isReadonly(error)
+									? "refused"
+									: `failed: ${error?.message}`,
+					);
+				rows.push({
+					sql,
+					fail,
+					outcome,
+					appRows: connection.count("SELECT count(*) FROM app"),
+					rolebookRows: connection.count("SELECT count(*) FROM rb"),
+					inTransaction: connection.inTransaction(),
+					queryOnly: connection.queryOnly(),
+				});
+			} finally {
+				connection.close();
+			}
+		}
+	return rows;
 }

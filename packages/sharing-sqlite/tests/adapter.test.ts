@@ -7,7 +7,11 @@ import {
 	MAX_CANDIDATE_HINT_SIZE,
 	MAX_OPAQUE_ID_LENGTH,
 } from "@rolebook/sharing";
-import { SqliteCommitOutcomeUnknownError } from "../src/bun.js";
+import {
+	SqliteCommitOutcomeUnknownError,
+	SqliteSharedConnectionGuardError,
+	SqliteTransactionEndedError,
+} from "../src/bun.js";
 import type {
 	ImmediateSqliteTransaction,
 	ParameterizedSqliteExecutor,
@@ -2472,6 +2476,36 @@ test("uncertain COMMIT wrapping SQLITE_BUSY runs the transaction only once", asy
 	await expect(withImmediateRetry(executor, async () => "done")).rejects.toBe(failure);
 	expect(executor.transactions).toHaveLength(1);
 });
+test("a shared-connection guard error wrapping SQLITE_BUSY runs the transaction only once", async () => {
+	const busy = { code: "SQLITE_BUSY" };
+	expect(isRetryableBusyError(busy)).toBe(true);
+	const failure = new SqliteSharedConnectionGuardError("guard failed", { cause: busy });
+	expect(isRetryableBusyError(failure)).toBe(false);
+	const executor = new RecordingExecutor();
+	const transaction = executor.transaction.bind(executor);
+	executor.transaction = async (options, work) => {
+		await transaction(options, work);
+		throw failure;
+	};
+	await expect(withImmediateRetry(executor, async () => "done")).rejects.toBe(failure);
+	expect(executor.transactions).toHaveLength(1);
+});
+
+test("a transaction ended outside Rolebook runs the transaction only once", async () => {
+	const failure = new SqliteTransactionEndedError();
+	expect(isRetryableBusyError(failure)).toBe(false);
+	// An ORM-style wrapper around it is not retried either.
+	expect(isRetryableBusyError({ message: "wrapped", cause: failure })).toBe(false);
+	const executor = new RecordingExecutor();
+	const transaction = executor.transaction.bind(executor);
+	executor.transaction = async (options, work) => {
+		await transaction(options, work);
+		throw failure;
+	};
+	await expect(withImmediateRetry(executor, async () => "done")).rejects.toBe(failure);
+	expect(executor.transactions).toHaveLength(1);
+});
+
 test("busy helper retries only SQLite busy and locked failures", async () => {
 	let calls = 0;
 	const value = await withImmediateRetry(

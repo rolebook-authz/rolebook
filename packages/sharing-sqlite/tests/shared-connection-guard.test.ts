@@ -27,7 +27,8 @@ import {
  * The shared-connection guard of the bun:sqlite executor (`guardSharedConnection`). An application
  * that hands its own connection to Rolebook and keeps writing on it must never be told a write
  * succeeded that a Rolebook rollback then discards: while a Rolebook transaction is open such a
- * write is refused with SQLITE_READONLY, before anything is written. Driver wrappers for
+ * write, made between Rolebook's statements, is refused with SQLITE_READONLY and not saved. What the
+ * guard cannot catch is pinned in shared-connection-drivers.test.ts and below. Driver wrappers for
  * better-sqlite3 and node:sqlite are in shared-connection-drivers.test.ts, failure injection at
  * every step of the guard in shared-connection-guard-failures.test.ts.
  */
@@ -421,6 +422,49 @@ describe("shared connection guard: settings", () => {
 		database.close();
 	});
 
+	test("a read-only operation such as authorize() on a connection the application keeps read-only throws by default; guardSharedConnection: false restores it", async () => {
+		const outcomes: unknown[] = [];
+		for (const options of [{}, { guardSharedConnection: false }]) {
+			const world = openWorld(options);
+			try {
+				await withProject(world);
+				world.raw.run("PRAGMA query_only = ON");
+				outcomes.push(
+					await world
+						.tenant()
+						.authorize({ resource: { type: "project", id: "p1" }, action: "read" })
+						.then(
+							(decision: { allowed?: boolean }) => ({ allowed: decision.allowed }),
+							(error: unknown) => error,
+						),
+				);
+				expect(world.queryOnly()).toBe(1);
+			} finally {
+				world.dispose();
+			}
+		}
+		expect(outcomes[0]).toBeInstanceOf(SqliteSharedConnectionGuardError);
+		expect(errorOf(outcomes[0]).message).toContain("query_only is already on");
+		expect(outcomes[1]).toEqual({ allowed: true });
+	});
+
+	test("refuses a connection that does not report inTransaction as a boolean, before running anything on it", () => {
+		const database = new Database(":memory:");
+		const prepared: string[] = [];
+		const handle = {
+			prepare: (sql: string) => {
+				prepared.push(sql);
+				return database.prepare(sql);
+			},
+		};
+		for (const options of [{}, { guardSharedConnection: false }])
+			expect(() => createBunSqliteExecutor(handle as never, options)).toThrow(
+				"must report inTransaction as a boolean",
+			);
+		expect(prepared).toEqual([]);
+		database.close();
+	});
+
 	test("refuses to start while the application has its own transaction open", async () => {
 		const database = new Database(":memory:");
 		const executor = createBunSqliteExecutor(database);
@@ -460,13 +504,15 @@ describe("shared connection guard: settings", () => {
 			"PRAGMA query_only",
 			"PRAGMA query_only = ON",
 			"PRAGMA query_only",
+			// Still on before COMMIT: nobody switched it off.
+			"PRAGMA query_only",
 			"PRAGMA query_only = OFF",
 			"PRAGMA query_only",
 		]);
 		await guardedOwned.close();
 	});
 
-	test("reads run with query_only on; each write switches it off and on around itself", async () => {
+	test("reads run with query_only on; each other statement checks it is still on, then switches it off and on around itself", async () => {
 		const database = new Database(":memory:");
 		database.run("CREATE TABLE item (value TEXT)");
 		const prepared: string[] = [];
@@ -494,12 +540,16 @@ describe("shared connection guard: settings", () => {
 			"SELECT 1 FROM main.sqlite_schema LIMIT 1",
 			"SELECT count(*) FROM item",
 			"/* read */ select 1",
+			"PRAGMA query_only",
 			"PRAGMA query_only = OFF",
 			"INSERT INTO item VALUES ('a')",
 			"PRAGMA query_only = ON",
+			// A statement that does not start with SELECT is switched for, reads in WITH included.
+			"PRAGMA query_only",
 			"PRAGMA query_only = OFF",
 			"WITH v AS (SELECT 'b') INSERT INTO item SELECT * FROM v",
 			"PRAGMA query_only = ON",
+			"PRAGMA query_only",
 			"PRAGMA query_only = OFF",
 			"PRAGMA query_only",
 			"COMMIT",
@@ -508,8 +558,8 @@ describe("shared connection guard: settings", () => {
 		database.close();
 	});
 
-	test("SQLite applies a flag pragma when it is prepared, so a kept statement cannot be reused to switch it", () => {
-		// Why every switch prepares its own statement (see bun.ts). Same result on node:sqlite and
+	test("SQLite applies a flag pragma when it is prepared, so running a kept statement again does not reliably re-apply it", () => {
+		// Why every switch prepares its own statement (see bun.ts). Same results on node:sqlite and
 		// better-sqlite3 in shared-connection-drivers.test.ts.
 		const database = new Database(":memory:");
 		const read = () => {
@@ -520,12 +570,18 @@ describe("shared connection guard: settings", () => {
 				statement.finalize();
 			}
 		};
+		// Switched off by preparing (never running) another pragma statement: the kept ON does nothing.
 		const on = database.prepare("PRAGMA query_only = ON");
 		expect(read()).toBe(1);
 		const off = database.prepare("PRAGMA query_only = OFF");
 		expect(read()).toBe(0);
 		on.run();
 		expect(read()).toBe(0);
+		// Switched off by running the other statement: now the kept ON is recompiled and applies.
+		off.run();
+		expect(read()).toBe(0);
+		on.run();
+		expect(read()).toBe(1);
 		on.finalize();
 		off.finalize();
 		database.close();
