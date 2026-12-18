@@ -1479,13 +1479,29 @@ returns keeps its connection slot and `close()` keeps rejecting.
 ### `createLibsqlExecutor`
 
 ```ts api="@rolebook/sharing-sqlite/libsql"
-function createLibsqlExecutor(client: Client): ParameterizedSqliteExecutor;
+function createLibsqlExecutor(open: () => Client): OwnedLibsqlExecutor;
 ```
 
-An executor over a **local** `@libsql/client` (`file:` URL or `:memory:`). Throws a `TypeError` for a
-remote client. Binds integral numbers as integers, runs each query behind a schema read so result
-columns are named from the current schema, and refuses top-level transaction-control statements in
-`query()` (use `transaction()` instead).
+An executor over a **local** `@libsql/client` (`file:` URL or `:memory:`) that only it uses: `open`
+is called once and must return a newly created client that nothing else holds. Passing a client
+object, or a function that returns something other than an object, throws
+`SqliteExecutorSourceError`; a client whose executor was retired throws `SqliteExecutorRetiredError`;
+a remote client is closed and throws a `TypeError`. Binds integral numbers as integers and booleans
+as `1` or `0`, refuses other values with `SqliteStatementInputError`, runs each query behind a schema
+read so result columns are named from the current schema, and refuses transaction-control statements
+in `query()` and inside `transaction()`. It throws the same ownership errors as
+`createBunSqliteExecutor`; [the executor on libSQL](/docs/sharing-sqlite#the-executor-on-libsql)
+describes which checks it makes and which it cannot.
+
+### `OwnedLibsqlExecutor`
+
+```ts api="@rolebook/sharing-sqlite/libsql"
+type OwnedLibsqlExecutor = ParameterizedSqliteExecutor & {
+  close(): Promise<void>;
+};
+```
+
+`close()` waits for the executor's queued work and closes the client. Calls after it reject.
 
 ## Protected application updates
 

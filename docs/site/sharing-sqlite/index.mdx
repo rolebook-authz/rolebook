@@ -98,10 +98,18 @@ no acceptance can ever recheck the recipient.
 import { createClient } from "@libsql/client";
 import { createLibsqlExecutor } from "@rolebook/sharing-sqlite/libsql";
 
-const client = createClient({ url: "file:app.db" });
-await client.execute("PRAGMA journal_mode = WAL");
-const executor = createLibsqlExecutor(client);
+// The function creates a client that only the executor uses; Rolebook calls it once.
+const executor = createLibsqlExecutor(() => createClient({ url: "file:app.db" }));
+await executor.query("PRAGMA journal_mode = WAL");
+
+// At shutdown: drains queued work and closes the client.
+await executor.close();
 ```
+
+Your application creates its own client for its own statements. Passing a client object
+(`createLibsqlExecutor(client)`) throws `SqliteExecutorSourceError`: see
+[the executor on libSQL](#the-executor-on-libsql) and
+[moving from a shared connection](#moving-from-a-shared-connection).
 
 Remote libSQL (Turso, sqld) is **not supported**: `createLibsqlExecutor()` throws a `TypeError` for any
 client whose protocol is not `"file"`, before any statement runs. An embedded replica (a `file:` URL with
@@ -296,6 +304,55 @@ still:
 - wrap the connection and run code inside its `prepare()` or `inTransaction`, between a check and
   the statement it guards.
 
+### The executor on libSQL
+
+`createLibsqlExecutor(open)` takes a function that creates a new local `@libsql/client` client that
+nothing else holds; Rolebook calls it once, when the executor is created, and `close()` closes the
+client. The rule is the same: your application never runs a statement on that client, and keeps a
+client of its own. Values and transaction-control SQL follow [the same rules](#statements-and-values).
+
+libSQL runs a transaction on a connection it detaches from the client, and the executor's checks
+use what the SDK exposes:
+
+- **`transaction()`** begins with `client.transaction()`. Inside it, the transaction's `closed` is the
+  state the executor reads before each of its statements and before its `COMMIT`, with the rules
+  and errors of [the table above](#what-the-executor-checks): another `COMMIT` or `ROLLBACK` on that
+  transaction is `SqliteTransactionEndedError`, a failing `ROLLBACK` is `SqliteCleanupFailedError`,
+  SQLite's own rollback after a failed statement leaves the executor usable, and a `closed` that
+  cannot be read, or is not a boolean, is handled as an unreadable state.
+- **A bare `query()`** runs `BEGIN DEFERRED`, the statement and `COMMIT` on the client's own
+  connection. The executor runs these one call at a time with its other `BEGIN`s.
+- **A `BEGIN` refused because a transaction is already open** on the client's connection (one the
+  executor did not begin) throws `SqliteForeignTransactionError` and retires the executor; nothing is
+  rolled back. A `BEGIN` refused for another reason, such as `SQLITE_BUSY` from another writer, is
+  thrown as it is and can be retried.
+- **A client that does not keep a transaction across `execute()` calls**, such as a pooled
+  @libsql/client 0.18 client, is found before the executor's first statement (a `BEGIN DEFERRED`
+  whose `COMMIT` finds no transaction). The first call throws a `TypeError` naming the supported
+  range `>=0.17.0 <0.18.0`, and the executor is retired.
+
+`createLibsqlExecutor()` no longer uses `client.batch()`: when its `BEGIN` is refused, libSQL's batch
+runs `ROLLBACK` on the client's connection, which ends a transaction the application opened there.
+
+**What the executor on libSQL cannot check**, in addition to [the limits above](#what-the-executor-checks):
+
+- The client's own connection exposes no transaction state. A bare `query()` reads none: it relies on
+  SQLite's answers to its `BEGIN`, `ROLLBACK` and `COMMIT`. A `ROLLBACK` after a failed statement
+  that finds no transaction is taken as SQLite's own rollback; any other `ROLLBACK` failure is
+  `SqliteCleanupFailedError`. A `COMMIT` that finds no transaction after every statement succeeded
+  shows that other code ended it: `SqliteTransactionEndedError`, and the executor is retired, but
+  the statement has already run outside the transaction and may be saved. Code that runs
+  `ROLLBACK` then `BEGIN` on the client between the executor's statements is not seen.
+- `PRAGMA`, `VACUUM`, `ATTACH` and `DETACH` run with `client.execute()` and no check: they cannot run
+  inside a transaction.
+- There is no transaction state to read when the executor is created. A client already in a
+  transaction is found at the first `BEGIN`.
+- A `ROLLBACK` then `BEGIN` on Rolebook's transaction cannot happen through the SDK: after a
+  `ROLLBACK` the transaction object refuses every further statement.
+- Connection state such as a `TEMP` table lasts only until the next `transaction()`: libSQL detaches
+  the client's connection for that transaction and opens a new one for the client afterwards. Keep
+  `TEMP` objects inside one transaction.
+
 ### Connections, workers and busy timeouts
 
 One synchronous connection is one connection: open one executor per concurrent writer. With several
@@ -331,6 +388,9 @@ const executor = createBunSqliteExecutor("app.db");
 - Tests that read Rolebook's rows from the application's `":memory:"` connection move to a temporary
   file opened by both, or read through `executor.query()`.
 - A driver other than bun:sqlite moves to the factory form, with `close()` on the wrapper.
+- On libSQL, `createLibsqlExecutor(client)` becomes `createLibsqlExecutor(() => createClient({ url }))`,
+  and the application keeps its own client: `await executor.query("PRAGMA journal_mode = WAL")`
+  replaces the same statement on the shared client, and `executor.close()` closes Rolebook's client.
 - Changes made while the connection was shared may be incomplete: reconcile actual access against
   the Sharing receipts and audit history.
 

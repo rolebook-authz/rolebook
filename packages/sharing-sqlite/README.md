@@ -58,10 +58,13 @@ With libSQL, build the executor from a local-file client instead:
 import { createClient } from "@libsql/client";
 import { createLibsqlExecutor } from "@rolebook/sharing-sqlite/libsql";
 
-const client = createClient({ url: "file:app.db" });
-await client.execute("PRAGMA journal_mode = WAL");
-const executor = createLibsqlExecutor(client);
+// The function creates a client that only the executor uses; Rolebook calls it once.
+const executor = createLibsqlExecutor(() => createClient({ url: "file:app.db" }));
+await executor.query("PRAGMA journal_mode = WAL");
 ```
+
+Your application creates its own client for its own statements. Passing a client object throws
+`SqliteExecutorSourceError`. `close()` drains the executor's work and closes its client.
 
 Remote libSQL (Turso, sqld) is **not supported**: `createLibsqlExecutor()` throws a `TypeError`
 when the client's `protocol` is anything but `"file"` (an `http:`, `https:`, `ws:`, `wss:`, or
@@ -234,21 +237,28 @@ Transactions handed to a callback refuse transaction-control statements (`BEGIN`
 passes to lifecycle callbacks, so a callback that catches a lifecycle conflict cannot commit the
 partial state rollback-only marking exists to discard.
 
-`createLibsqlExecutor(client)` requires `@libsql/client >=0.17.0 <0.18.0` and maps `immediate` to
+`createLibsqlExecutor(() => client)` requires `@libsql/client >=0.17.0 <0.18.0` and maps `immediate` to
 libSQL's `transaction("write")` (`BEGIN IMMEDIATE`) and `deferred` to `transaction("deferred")`.
 Each libSQL transaction gets its own connection, so concurrent transactions from one client contend
 through the write lock rather than queueing in JavaScript. Integral numbers are bound as integers
 (libSQL otherwise binds every number as REAL). The libSQL client prepares each statement against the
 connection's cached schema and names the result columns before the first step, so after another
 connection changes a table its first `SELECT *` would carry the old names. Besides the schema read
-that starts each transaction, `query()` therefore runs every statement as a one-statement deferred
-batch behind the same schema read, at about 10 to 20 µs per call. `PRAGMA`, `VACUUM`, `ATTACH`, and
-`DETACH` run as they are: they cannot run inside a transaction, and none returns rows named after a
-table's columns. Top-level `query()` refuses transaction-control statements (`BEGIN`, `COMMIT`,
+that starts each transaction, `query()` therefore runs every statement between `BEGIN DEFERRED` and
+`COMMIT` on the client's own connection, behind the same schema read, one call at a time with the
+executor's other `BEGIN`s. It no longer uses `client.batch()`, whose cleanup runs `ROLLBACK` when its
+`BEGIN` is refused and so ends a transaction other code opened on that connection. A `BEGIN`
+refused because a transaction is already open throws `SqliteForeignTransactionError` and retires the
+executor; inside `transaction()` the SDK's `closed` is the state read of every ownership check. The
+documentation's "The executor on libSQL" section lists the checks the SDK leaves no way to make.
+`PRAGMA`, `VACUUM`, `ATTACH`, and `DETACH` run as they are: they cannot run inside a transaction,
+and none returns rows named after a table's columns. Top-level `query()` refuses transaction-control statements (`BEGIN`, `COMMIT`,
 `END`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`); use `transaction()` instead. `@libsql/client` 0.18.0 is
 currently excluded because its local connection pool returns `SQLITE_BUSY`-failed `BEGIN`
 connections to the idle pool with an unfinalized native statement, breaking subsequent commits, and
-its `reconnect()` closes active pooled transactions.
+its `reconnect()` closes active pooled transactions. Its pooled client also gives every `execute()`
+call its own connection, so a bare `query()`'s `BEGIN` would not hold: the executor checks this
+before its first statement and refuses such a client with a `TypeError`.
 
 ## Worker-backed executor (`@rolebook/sharing-sqlite/bun-query`)
 
