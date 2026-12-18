@@ -1,10 +1,10 @@
 ---
-"@rolebook/sharing-sqlite": minor
+"@rolebook/sharing-sqlite": major
 ---
 
 The bun:sqlite executor (`createBunSqliteExecutor`) now runs only on a connection of its own, and stops instead of carrying on when it finds its transaction is not its own.
 
-**This is an intentional behavior change.** Code that worked on 1.2.1 can now throw:
+**Breaking.** Code that worked on 1.2.1 can now throw:
 
 - **A connection object is no longer accepted.** `createBunSqliteExecutor(database)` throws the new `SqliteExecutorSourceError` (`code: "SQLITE_EXECUTOR_SOURCE"`) before running anything. Pass a path, `createBunSqliteExecutor("app.db")`, and Rolebook opens the file with bun:sqlite itself (WAL for a file, `synchronous = FULL`, foreign keys on), or pass a function that opens a new connection nothing else holds, `createBunSqliteExecutor(() => open())`, which better-sqlite3 and node:sqlite use through a small wrapper. Both return an executor with `close()`.
 - **The path form** accepts only a string with no leading or trailing whitespace; only the exact `":memory:"` opens an in-memory database. Empty and whitespace-only names, control characters, URIs (including `file::memory:`), network paths and other names starting with `:` throw the new `SqliteDatabasePathError` (`code: "SQLITE_DATABASE_PATH"`). Where bun:sqlite cannot be loaded it throws the new `BunSqliteUnavailableError`.
