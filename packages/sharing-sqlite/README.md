@@ -63,7 +63,8 @@ const executor = createLibsqlExecutor(() => createClient({ url: "file:app.db" })
 await executor.query("PRAGMA journal_mode = WAL");
 ```
 
-Your application creates its own client for its own statements. Passing a client object throws
+Your application creates its own client for its own statements. Passing a client object (accepted
+before 2.0.0) throws
 `SqliteExecutorSourceError`. `close()` drains the executor's work and closes its client.
 
 Remote libSQL (Turso, sqld) is **not supported**: `createLibsqlExecutor()` throws a `TypeError`

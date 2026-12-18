@@ -168,7 +168,7 @@ export type OwnedLibsqlExecutor = ParameterizedSqliteExecutor & { close(): Promi
 export function createLibsqlExecutor(open: () => Client): OwnedLibsqlExecutor {
 	if (typeof open !== "function") {
 		throw new SqliteExecutorSourceError(
-			'createLibsqlExecutor no longer accepts a client object. Pass a function that creates a client only the executor uses: createLibsqlExecutor(() => createClient({ url: "file:app.db" })). A client shared with your application lets libSQL roll back your transaction when a Rolebook statement cannot begin; a function that returns a client your application also keeps breaks that rule and cannot be detected. Run your own statements on a second client, or through executor.query() and transaction().',
+			'createLibsqlExecutor no longer accepts a client object (removed in @rolebook/sharing-sqlite 2.0.0). Pass a function that creates a client only the executor uses: createLibsqlExecutor(() => createClient({ url: "file:app.db" })). A client shared with your application lets libSQL roll back your transaction when a Rolebook statement cannot begin; a function that returns a client your application also keeps breaks that rule and cannot be detected. Run your own statements on a second client, or through executor.query() and transaction().',
 		);
 	}
 	const client: unknown = open();

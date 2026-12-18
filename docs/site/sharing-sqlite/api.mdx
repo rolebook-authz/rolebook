@@ -1484,7 +1484,7 @@ function createLibsqlExecutor(open: () => Client): OwnedLibsqlExecutor;
 
 An executor over a **local** `@libsql/client` (`file:` URL or `:memory:`) that only it uses: `open`
 is called once and must return a newly created client that nothing else holds. Passing a client
-object, or a function that returns something other than an object, throws
+object (the form accepted before 2.0.0), or a function that returns something other than an object, throws
 `SqliteExecutorSourceError`; a client whose executor was retired throws `SqliteExecutorRetiredError`;
 a remote client is closed and throws a `TypeError`. Binds integral numbers as integers and booleans
 as `1` or `0`, refuses other values with `SqliteStatementInputError`, runs each query behind a schema

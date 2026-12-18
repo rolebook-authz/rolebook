@@ -107,7 +107,7 @@ await executor.close();
 ```
 
 Your application creates its own client for its own statements. Passing a client object
-(`createLibsqlExecutor(client)`) throws `SqliteExecutorSourceError`: see
+(`createLibsqlExecutor(client)`, accepted before 2.0.0) throws `SqliteExecutorSourceError`: see
 [the executor on libSQL](#the-executor-on-libsql) and
 [moving from a shared connection](#moving-from-a-shared-connection).
 

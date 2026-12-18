@@ -1,10 +1,10 @@
 ---
-"@rolebook/sharing-sqlite": minor
+"@rolebook/sharing-sqlite": major
 ---
 
 The libSQL executor (`createLibsqlExecutor` from `@rolebook/sharing-sqlite/libsql`) now runs only on a client of its own, and no longer rolls back a transaction it did not begin.
 
-**This is an intentional behavior change.** Code that worked on 1.2.1 can now throw:
+**Breaking.** Code that worked on 1.2.1 can now throw:
 
 - **A client object is no longer accepted.** `createLibsqlExecutor(client)` throws `SqliteExecutorSourceError` (`code: "SQLITE_EXECUTOR_SOURCE"`) before running anything. Pass a function that creates a client nothing else holds, `createLibsqlExecutor(() => createClient({ url: "file:app.db" }))`; Rolebook calls it once. The executor now has `close()`, which drains its work and closes the client, and its type is the new `OwnedLibsqlExecutor`. A function that returns something other than an object throws `SqliteExecutorSourceError`; a remote client is still refused with a `TypeError`, and is now closed first.
 - **Bare `query()` no longer uses `client.batch()`.** libSQL's batch runs `ROLLBACK` whenever its `BEGIN` is refused, which ended a transaction the application had opened on the same client. `query()` now runs `BEGIN DEFERRED`, the schema read, the statement and `COMMIT` on the client's connection, one call at a time with the executor's other `BEGIN`s, and rolls back nothing it did not begin.
