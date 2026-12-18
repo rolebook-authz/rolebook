@@ -786,7 +786,7 @@ export class SqliteExecutorSourceError extends TypeError {
 	readonly code = "SQLITE_EXECUTOR_SOURCE" as const;
 
 	constructor(
-		message = 'createBunSqliteExecutor no longer accepts a connection object. Pass a file path for bun:sqlite (createBunSqliteExecutor("app.db")) or a function that opens a new connection only the executor holds (createBunSqliteExecutor(() => open())). Only Rolebook\'s executor may run statements on its connection; a factory that returns a handle your application also keeps breaks that rule and cannot be detected. Run your own statements through executor.query() or transaction(), or on a second connection.',
+		message = 'createBunSqliteExecutor no longer accepts a connection object (removed in @rolebook/sharing-sqlite 2.0.0). Pass a file path for bun:sqlite (createBunSqliteExecutor("app.db")) or a function that opens a new connection only the executor holds (createBunSqliteExecutor(() => open())). Only Rolebook\'s executor may run statements on its connection; a factory that returns a handle your application also keeps breaks that rule and cannot be detected. Run your own statements through executor.query() or transaction(), or on a second connection.',
 	) {
 		super(message);
 		this.name = "SqliteExecutorSourceError";

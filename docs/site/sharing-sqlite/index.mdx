@@ -303,7 +303,7 @@ libSQL): a closing connection of one copy can delete the WAL files the other sti
 
 ### Moving from a shared connection
 
-Earlier versions accepted the application's own connection object. That form is removed: it throws
+Versions before 2.0.0 accepted the application's own connection object. That form is removed in 2.0.0: it throws
 `SqliteExecutorSourceError` when the executor is created, and nothing runs.
 
 ```ts no-check

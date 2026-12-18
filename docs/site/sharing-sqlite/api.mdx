@@ -1315,7 +1315,7 @@ calls the function once, and the function must return a newly opened connection 
 holds. Its asynchronous `close()` drains queued operations and closes the connection.
 
 It throws, before running anything: `SqliteExecutorSourceError` for a connection object (the form that
-accepted the application's connection is removed) or a factory result without `close()`;
+accepted the application's connection is removed in 2.0.0) or a factory result without `close()`;
 `SqliteDatabasePathError` for a refused path; `SqliteExecutorOptionsError` for an option outside the
 form's list; `BunSqliteUnavailableError` for the path form where bun:sqlite cannot be loaded; and a
 `TypeError` for a connection whose `inTransaction` is not a boolean (on node:sqlite, map it from
