@@ -1,8 +1,11 @@
 /**
- * Runs .github/fixtures/published-connector/check.mjs in a throwaway consumer: the PUBLISHED
- * `@rolebook/connector` (the npm `latest`, or the version given as the first argument) installed
- * from npm, beside this checkout's `@rolebook/sharing-sqlite`, packed from its build. The published
- * `@rolebook/sharing-sqlite` is installed too, as `published-sharing-sqlite`, for the control.
+ * Runs the checks in .github/fixtures/published-connector/ in a throwaway consumer: the PUBLISHED
+ * `@rolebook/connector` (the npm `latest`, or the version given as the first argument) and
+ * `@rolebook/sharing` installed from npm, beside this checkout's `@rolebook/sharing-sqlite`, packed
+ * from its build. The published `@rolebook/sharing-sqlite` is installed too, as
+ * `published-sharing-sqlite`, for the control. check.mjs reads how the connector decodes each
+ * error; command.mjs sends a real command and reads the receipt it records; sharing.mjs runs the
+ * published Sharing's retry classifier and strict delegated check on the build's errors.
  *
  * Usage, from the repository root after `bun run build`:
  *   bun .github/scripts/published-connector.ts [connector-version]
@@ -45,6 +48,7 @@ try {
 			type: "module",
 			dependencies: {
 				"@rolebook/connector": connector,
+				"@rolebook/connector-protocol": exact(npmVersion("@rolebook/connector-protocol")),
 				"@rolebook/core": exact(npmVersion("@rolebook/core")),
 				"@rolebook/sharing": exact(npmVersion("@rolebook/sharing")),
 				"@rolebook/sharing-sqlite": `file:../${tarball}`,
@@ -57,11 +61,10 @@ try {
 		["install", "--no-audit", "--no-fund", "--ignore-scripts", "--legacy-peer-deps"],
 		consumer,
 	);
-	copyFileSync(
-		join(root, ".github/fixtures/published-connector/check.mjs"),
-		join(consumer, "check.mjs"),
-	);
-	console.log(run("bun", ["check.mjs"], consumer));
+	for (const check of ["check.mjs", "command.mjs", "sharing.mjs"]) {
+		copyFileSync(join(root, ".github/fixtures/published-connector", check), join(consumer, check));
+		console.log(run("bun", [check], consumer));
+	}
 } finally {
 	rmSync(directory, { recursive: true, force: true });
 }

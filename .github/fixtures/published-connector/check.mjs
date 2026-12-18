@@ -37,6 +37,10 @@ function recorded(error, outcome) {
 	return "unknown";
 }
 
+/**
+ * FAULT INJECTION ONLY: the factory returns a handle this check keeps, which breaks the
+ * one-connection rule on purpose so the faults can be applied from outside. Never copy this.
+ */
 function open(failRollback) {
 	const database = new Database(":memory:");
 	database.exec("CREATE TABLE receipt (id INTEGER PRIMARY KEY)");

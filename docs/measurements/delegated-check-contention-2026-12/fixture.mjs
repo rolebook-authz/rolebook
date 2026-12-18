@@ -1,4 +1,3 @@
-import { Database } from "bun:sqlite";
 import { createRequire } from "node:module";
 import { definePolicy, trustedResource } from "../../../dist/index.js";
 import {
@@ -63,9 +62,8 @@ export function connection({ backend, path, schema }) {
 				application_name: schema,
 			})
 		: undefined;
-	const db = pg ? undefined : new Database(path);
-	db?.run("PRAGMA busy_timeout = 0");
-	const executor = pg ? createPgExecutor(pool) : createBunSqliteExecutor(db);
+	// SQLite: the path form opens the executor's own connection (WAL, busy_timeout 0).
+	const executor = pg ? createPgExecutor(pool) : createBunSqliteExecutor(path);
 	const store = pg ? createPostgresDelegationStore(options) : createSqliteDelegationStore(options);
 	const retry = pg ? withSerializableRetry : withImmediateRetry;
 	return {
@@ -75,9 +73,8 @@ export function connection({ backend, path, schema }) {
 				await applyPostgresMigrations(executor, createPostgresDelegationMigrations(options));
 				return (await pool.query("SHOW server_version")).rows[0].server_version;
 			}
-			db.run("PRAGMA journal_mode = WAL");
 			await applySqliteDelegationMigrations(executor, options);
-			return db.query("SELECT sqlite_version() AS version").get().version;
+			return (await executor.query("SELECT sqlite_version() AS version")).rows[0].version;
 		},
 		async sampleLocks() {
 			const { rows } = await pool.query(
@@ -93,7 +90,7 @@ export function connection({ backend, path, schema }) {
 		},
 		async close() {
 			if (pg) await pool.end();
-			else db.close();
+			else await executor.close();
 		},
 		async run(kind, id) {
 			const started = performance.now();
