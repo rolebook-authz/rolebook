@@ -10,6 +10,7 @@ import {
 } from "@rolebook/sharing/internal/transaction-runtime";
 import * as runtimeExports from "@rolebook/sharing/internal/transaction-runtime";
 import { attestedWorkerTransaction } from "./bun-query-executor.js";
+import { isRetiringError } from "./retiring-errors.js";
 
 export type SqlValue = string | number | bigint | null | Uint8Array;
 export type SqlRow = Readonly<Record<string, unknown>>;
@@ -259,11 +260,16 @@ function busyErrorShape(error: object): boolean {
 /** How many `cause` links past the thrown error are inspected for a driver error. */
 const MAX_CAUSE_DEPTH = 8;
 
-/** Error codes whose operation may have left work saved or the connection read-only. */
+/**
+ * Error codes whose operation may have left work saved, or whose executor refuses to run anything
+ * further: retrying could only repeat saved work or fail again.
+ */
 const NEVER_RETRIED_CODES: ReadonlySet<unknown> = new Set([
 	"COMMIT_OUTCOME_UNKNOWN",
 	"SQLITE_TRANSACTION_ENDED",
-	"SQLITE_SHARED_CONNECTION_GUARD",
+	"SQLITE_CLEANUP_FAILED",
+	"SQLITE_EXECUTOR_RETIRED",
+	"SQLITE_FOREIGN_TRANSACTION",
 ]);
 
 /**
@@ -285,9 +291,11 @@ export function isRetryableBusyError(error: unknown): boolean {
 		seen.add(current);
 		const { MembershipBridgeError } = runtimeExports as Partial<typeof runtimeExports>;
 		if (MembershipBridgeError && current instanceof MembershipBridgeError) return false;
-		// An unknown commit outcome, a transaction ended outside the executor and a failed
-		// shared-connection guard may each have left work saved or the connection read-only.
+		// An unknown commit outcome, a transaction ended outside the executor, a failed cleanup and
+		// a retired executor; and SQLite's own error (busy codes included) when SQLite rolled the
+		// transaction back by itself after it, which retired the executor too.
 		if ("code" in current && NEVER_RETRIED_CODES.has(current.code)) return false;
+		if (isRetiringError(current)) return false;
 		if (busyErrorShape(current)) return true;
 		current = (current as { readonly cause?: unknown }).cause;
 	}

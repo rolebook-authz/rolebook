@@ -1633,16 +1633,12 @@ VALUES (?, 'user', 'mallory', 1, 1, '[]', '{"x":1}', '{}', NULL)`,
 	},
 );
 
-/**
- * Every SQL text the bun executor prepares on its own Database (real statements, incl. BEGIN),
- * except the shared-connection guard's `PRAGMA query_only` switches and reads.
- */
+/** Every SQL text the bun executor prepares on its own Database (real statements, incl. BEGIN). */
 function traceBun(database: Database) {
 	const statements: string[] = [];
 	let hook: ((sql: string) => void) | undefined;
 	const prepare = database.prepare.bind(database);
 	(database as unknown as { prepare: (sql: string) => unknown }).prepare = (sql: string) => {
-		if (/^PRAGMA query_only\b/.test(sql)) return prepare(sql);
 		statements.push(sql);
 		hook?.(sql);
 		return prepare(sql);

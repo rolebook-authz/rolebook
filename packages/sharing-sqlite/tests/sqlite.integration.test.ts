@@ -8,7 +8,11 @@ import {
 	MAX_OPAQUE_ID_LENGTH,
 	type TransactionalAuthorizationFact,
 } from "@rolebook/sharing";
-import { createBunSqliteExecutor, SqliteSharedConnectionGuardError } from "../src/bun.js";
+import {
+	createBunSqliteExecutor,
+	SqliteCleanupFailedError,
+	SqliteExecutorRetiredError,
+} from "../src/bun.js";
 import {
 	applyResourceSharingMigrations,
 	asImmediateSqliteTransaction,
@@ -2502,39 +2506,39 @@ describe("bun:sqlite executor", () => {
 		});
 	});
 
-	test("keeps the operation's error when the cleanup ROLLBACK also fails", async () => {
-		for (const guardSharedConnection of [false, true]) {
-			const database = memoryDatabase();
-			let failRollback = true;
-			// A database whose ROLLBACK fails, wrapping a real connection for everything else.
-			const flaky = {
-				get inTransaction() {
-					return database.inTransaction;
-				},
-				prepare(sql: string) {
-					if (sql === "ROLLBACK" && failRollback) throw new Error("rollback failed");
-					return database.prepare(sql);
-				},
-			};
-			const executor = createBunSqliteExecutor(flaky, { guardSharedConnection });
-			const original = new Error("operation failed");
-			const failure = executor.transaction({ behavior: "immediate" }, async () => {
+	test("a cleanup ROLLBACK that fails retires the executor and keeps the operation's error as originalError, not cause", async () => {
+		const database = memoryDatabase();
+		let failRollback = true;
+		// A database whose ROLLBACK fails, wrapping a real connection for everything else.
+		const flaky = {
+			get inTransaction() {
+				return database.inTransaction;
+			},
+			prepare(sql: string) {
+				if (sql === "ROLLBACK" && failRollback) throw new Error("rollback failed");
+				return database.prepare(sql);
+			},
+		};
+		const executor = createBunSqliteExecutor(flaky);
+		const original = new Error("operation failed");
+		const error = await executor
+			.transaction({ behavior: "immediate" }, async () => {
 				throw original;
-			});
-			if (guardSharedConnection) {
-				// Guarded: the operation's error is the cause of a guard error that says the
-				// connection is still inside the transaction; the rollback's own error never replaces it.
-				const error = await failure.catch((caught: unknown) => caught);
-				expect(error).toBeInstanceOf(SqliteSharedConnectionGuardError);
-				expect((error as Error).cause).toBe(original);
-				expect((error as Error).message).toContain("still inside the transaction");
-			} else {
-				// Unguarded, as in 1.2.1: the operation's error itself.
-				await expect(failure).rejects.toBe(original);
-			}
-			failRollback = false;
-			if (database.inTransaction) database.run("ROLLBACK");
-		}
+			})
+			.catch((caught: unknown) => caught);
+		expect(error).toBeInstanceOf(SqliteCleanupFailedError);
+		expect((error as SqliteCleanupFailedError).originalError).toBe(original);
+		expect((error as SqliteCleanupFailedError).cause).toBeUndefined();
+		expect(((error as SqliteCleanupFailedError).rollbackError as Error).message).toBe(
+			"rollback failed",
+		);
+		// The connection is left as the failed ROLLBACK left it, and the executor runs nothing more.
+		expect(database.inTransaction).toBe(true);
+		const retired = await executor.query("SELECT 1").catch((caught: unknown) => caught);
+		expect(retired).toBeInstanceOf(SqliteExecutorRetiredError);
+		expect((retired as Error).cause).toBe(error);
+		failRollback = false;
+		if (database.inTransaction) database.run("ROLLBACK");
 	});
 
 	test("keys rows by the current columns after the table changes, inside and outside transactions", async () => {

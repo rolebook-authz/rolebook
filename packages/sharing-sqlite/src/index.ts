@@ -131,8 +131,10 @@ export type {
 	ManagedUpdateBatchIntent,
 } from "./managed-write.js";
 export {
+	SqliteCleanupFailedError,
 	SqliteCommitOutcomeUnknownError,
-	SqliteSharedConnectionGuardError,
+	SqliteExecutorRetiredError,
+	SqliteForeignTransactionError,
 	SqliteTransactionEndedError,
 } from "./bun.js";
 

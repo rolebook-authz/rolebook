@@ -8,8 +8,10 @@ import {
 	MAX_OPAQUE_ID_LENGTH,
 } from "@rolebook/sharing";
 import {
+	SqliteCleanupFailedError,
 	SqliteCommitOutcomeUnknownError,
-	SqliteSharedConnectionGuardError,
+	SqliteExecutorRetiredError,
+	SqliteForeignTransactionError,
 	SqliteTransactionEndedError,
 } from "../src/bun.js";
 import type {
@@ -36,6 +38,7 @@ import {
 	sharingTables,
 	withImmediateRetry,
 } from "../src/index.js";
+import { markRetiringError } from "../src/retiring-errors.js";
 import { resourceKeyGuard, resourceDeleteCleanup } from "../src/schema.js";
 
 /** Makes the recorder answer the connection-settings read with no row at all. */
@@ -2476,34 +2479,36 @@ test("uncertain COMMIT wrapping SQLITE_BUSY runs the transaction only once", asy
 	await expect(withImmediateRetry(executor, async () => "done")).rejects.toBe(failure);
 	expect(executor.transactions).toHaveLength(1);
 });
-test("a shared-connection guard error wrapping SQLITE_BUSY runs the transaction only once", async () => {
+for (const [name, make] of [
+	["a transaction ended outside Rolebook", () => new SqliteTransactionEndedError()],
+	["a failed cleanup", () => new SqliteCleanupFailedError({ code: "SQLITE_BUSY" })],
+	["a retired executor", () => new SqliteExecutorRetiredError({ code: "SQLITE_BUSY" })],
+	["a foreign transaction", () => new SqliteForeignTransactionError()],
+] as const) {
+	test(`${name} is never retried, even when it carries SQLITE_BUSY or is wrapped`, async () => {
+		const failure = make();
+		expect(isRetryableBusyError(failure)).toBe(false);
+		// An ORM-style wrapper around it is not retried either.
+		expect(isRetryableBusyError({ message: "wrapped", cause: failure })).toBe(false);
+		const executor = new RecordingExecutor();
+		const transaction = executor.transaction.bind(executor);
+		executor.transaction = async (options, work) => {
+			await transaction(options, work);
+			throw failure;
+		};
+		await expect(withImmediateRetry(executor, async () => "done")).rejects.toBe(failure);
+		expect(executor.transactions).toHaveLength(1);
+	});
+}
+
+test("SQLite's own busy error that rolled the transaction back and retired the executor is not retried", async () => {
 	const busy = { code: "SQLITE_BUSY" };
 	expect(isRetryableBusyError(busy)).toBe(true);
-	const failure = new SqliteSharedConnectionGuardError("guard failed", { cause: busy });
-	expect(isRetryableBusyError(failure)).toBe(false);
-	const executor = new RecordingExecutor();
-	const transaction = executor.transaction.bind(executor);
-	executor.transaction = async (options, work) => {
-		await transaction(options, work);
-		throw failure;
-	};
-	await expect(withImmediateRetry(executor, async () => "done")).rejects.toBe(failure);
-	expect(executor.transactions).toHaveLength(1);
-});
-
-test("a transaction ended outside Rolebook runs the transaction only once", async () => {
-	const failure = new SqliteTransactionEndedError();
-	expect(isRetryableBusyError(failure)).toBe(false);
-	// An ORM-style wrapper around it is not retried either.
-	expect(isRetryableBusyError({ message: "wrapped", cause: failure })).toBe(false);
-	const executor = new RecordingExecutor();
-	const transaction = executor.transaction.bind(executor);
-	executor.transaction = async (options, work) => {
-		await transaction(options, work);
-		throw failure;
-	};
-	await expect(withImmediateRetry(executor, async () => "done")).rejects.toBe(failure);
-	expect(executor.transactions).toHaveLength(1);
+	markRetiringError(busy);
+	expect(isRetryableBusyError(busy)).toBe(false);
+	expect(isRetryableBusyError({ message: "wrapped", cause: busy })).toBe(false);
+	// Another busy error of the same shape still is.
+	expect(isRetryableBusyError({ code: "SQLITE_BUSY" })).toBe(true);
 });
 
 test("busy helper retries only SQLite busy and locked failures", async () => {

@@ -503,16 +503,13 @@ test("100k unrelated rows stay out of a governed seal, under the worker IPC cap"
 
 type Noted = { readonly sql: string; readonly params: readonly unknown[]; readonly rows: number };
 
-/**
- * Record each statement's text, parameters and returned row count on one in-process database,
- * except the shared-connection guard's `PRAGMA query_only` switches and reads.
- */
+/** Record each statement's text, parameters and returned row count on one in-process database. */
 function instrument(database: Database, noted: Noted[]): void {
 	const wrapped = new WeakSet<object>();
 	const nativePrepare = database.prepare.bind(database);
 	const nativeQuery = database.query.bind(database);
 	function note<R, P extends SQLQueryBindings[]>(statement: Statement<R, P>, sql: string) {
-		if (wrapped.has(statement) || /^PRAGMA query_only\b/.test(sql)) return statement;
+		if (wrapped.has(statement)) return statement;
 		wrapped.add(statement);
 		const all = statement.all;
 		const run = statement.run;
