@@ -1308,15 +1308,16 @@ Passing a factory such as `createBunSqliteExecutor(() => new Database(path))` gi
 ownership of the new connection. Its asynchronous `close()` drains queued operations and closes
 the database. Passing an existing handle leaves ownership with the caller. By default the executor
 then guards that connection: while one of its transactions is open, a write the caller makes on
-the connection fails with `SQLITE_READONLY` instead of joining the transaction. See
-[Executors](/docs/sharing-sqlite#executors).
+the connection between the executor's statements fails with `SQLITE_READONLY` instead of joining the
+transaction. The guard has limits, listed under [Executors](/docs/sharing-sqlite#executors).
 
 An executor over one bun:sqlite `Database` (or any synchronous driver of the same shape). It queues
 every statement and transaction on the connection, fails fast instead of deadlocking when code inside a
 transaction calls the outer executor, prepares a fresh statement for every call, enables foreign keys, and
-throws unless `busy_timeout` is 0. Before each of its own statements in a transaction, and before
-`COMMIT`, it checks that the transaction is still open and otherwise throws
-`SqliteTransactionEndedError`.
+throws unless `busy_timeout` is 0. It throws a `TypeError` when the connection's `inTransaction` is not a
+boolean (node:sqlite has `isTransaction` from Node 22.16.0 and 24.0.0). Before each of its own
+statements in a transaction, and before `COMMIT`, it checks that the transaction is still open and
+otherwise throws `SqliteTransactionEndedError`.
 
 ### `OwnedDatabase`
 
@@ -1340,12 +1341,18 @@ interface BunSqliteExecutorOptions {
 
 `guardSharedConnection` defaults to `true` when you pass a connection and to `false` when you pass a
 factory. While a transaction is open, the executor keeps `PRAGMA query_only` on and switches it off
-only around its own writes; it leaves the setting off when the transaction ends. Another write on the
-connection in that time (an insert, update, delete or schema change, also through a statement
-prepared earlier) fails with SQLite's `SQLITE_READONLY` before anything is written. Reads, `COMMIT` and
-`ROLLBACK` are not refused. A transaction does not start while `query_only` is already on
-(`SqliteSharedConnectionGuardError`). `false` restores the behavior of 1.2.1, in which such a write
-joins the transaction and is discarded if it rolls back.
+only around its own statements that do not start with `SELECT`; it leaves the setting off when the
+transaction ends. Another write on the connection made between its statements (an insert, update,
+delete or schema change, also through a statement prepared earlier) fails with SQLite's
+`SQLITE_READONLY` and is not saved. Reads, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO` and
+`RELEASE` are not refused. Before each of its own writes and before `COMMIT` the executor checks that
+`query_only` is still on, and fails the operation with `SqliteSharedConnectionGuardError` if other code
+switched it off. A transaction does not start while `query_only` is already on
+(`SqliteSharedConnectionGuardError`), read-only operations such as `authorize()` included. `false`
+restores the behavior of 1.2.1, in which such a write joins the transaction and is discarded if it
+rolls back. What the guard cannot catch (a `ROLLBACK` then `BEGIN`, savepoints, a writing statement
+still being stepped, `query_only` switched off and on again around a write, and triggers or functions
+run by Rolebook's own writes) is listed under [Executors](/docs/sharing-sqlite#executors).
 
 ### `BunSqliteDatabaseLike`
 
@@ -1859,9 +1866,15 @@ applies:
 - The operation failed because a write made on the connection itself, not on the transaction object
   (for example inside a lifecycle callback), was refused. `cause` is SQLite's `SQLITE_READONLY` error;
   the transaction was rolled back.
+- `query_only` was off before one of the executor's writes or its `COMMIT`: other code switched it
+  off, and writes it made since may have joined the transaction. The transaction was rolled back,
+  those writes included.
 - The guard could not switch `query_only` as it needed to. The transaction was rolled back. If the
   setting could not be switched off afterwards, the connection stays read-only until you run
   `PRAGMA query_only = OFF`, and `cause` is the operation's own error.
+- The operation failed and its cleanup `ROLLBACK` failed too. The connection is still inside the
+  transaction, read-only or, if the message says so, possibly writable; run `ROLLBACK` and then
+  `PRAGMA query_only = OFF`. `cause` is the operation's own error.
 
 Never retried as a busy error.
 
