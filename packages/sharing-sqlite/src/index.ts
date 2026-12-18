@@ -131,11 +131,17 @@ export type {
 	ManagedUpdateBatchIntent,
 } from "./managed-write.js";
 export {
+	BunSqliteUnavailableError,
 	SqliteCleanupFailedError,
 	SqliteCommitOutcomeUnknownError,
+	SqliteDatabasePathError,
+	SqliteExecutorOptionsError,
 	SqliteExecutorRetiredError,
+	SqliteExecutorSourceError,
 	SqliteForeignTransactionError,
+	SqliteStatementInputError,
 	SqliteTransactionEndedError,
+	SqliteTransactionStateUnknownError,
 } from "./bun.js";
 
 export { createSqliteProtectedWriteReceipts } from "./protected-write-receipts.js";

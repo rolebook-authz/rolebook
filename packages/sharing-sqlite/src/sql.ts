@@ -10,9 +10,8 @@ import {
 } from "@rolebook/sharing/internal/transaction-runtime";
 import * as runtimeExports from "@rolebook/sharing/internal/transaction-runtime";
 import { attestedWorkerTransaction } from "./bun-query-executor.js";
-import { isRetiringError } from "./retiring-errors.js";
 
-export type SqlValue = string | number | bigint | null | Uint8Array;
+export type SqlValue = string | number | bigint | boolean | null | Uint8Array;
 export type SqlRow = Readonly<Record<string, unknown>>;
 
 export interface SqlResult<TRow extends SqlRow = SqlRow> {
@@ -270,6 +269,7 @@ const NEVER_RETRIED_CODES: ReadonlySet<unknown> = new Set([
 	"SQLITE_CLEANUP_FAILED",
 	"SQLITE_EXECUTOR_RETIRED",
 	"SQLITE_FOREIGN_TRANSACTION",
+	"SQLITE_TRANSACTION_STATE_UNKNOWN",
 ]);
 
 /**
@@ -280,25 +280,35 @@ const NEVER_RETRIED_CODES: ReadonlySet<unknown> = new Set([
  * reads), which waiting cannot resolve. Recognizes bun:sqlite, better-sqlite3, and libSQL (`code:
  * "SQLITE_BUSY"`), node:sqlite (`code: "ERR_SQLITE_ERROR"` with numeric `errcode`), and numeric
  * `rawCode`/`extendedCode` result codes. An executor built on an ORM may wrap the driver error as
- * `cause`, so the `cause` chain is walked too: at most `MAX_CAUSE_DEPTH` links, and never twice
- * through one object, so a cyclic chain ends like any other.
+ * `cause`, so the `cause` chain is walked too, to its end: the answer is "retryable" only when the
+ * walk reaches the end within `MAX_CAUSE_DEPTH` causes with a busy error and no terminal one on
+ * the way. A busy error wrapped around a terminal one, or the other way round, is not retried, and
+ * neither is a chain the bound cuts short or a cyclic chain: a terminal error past the walk
+ * cannot be ruled out.
  */
 export function isRetryableBusyError(error: unknown): boolean {
 	const seen = new Set<object>();
 	let current: unknown = error;
+	let busy = false;
 	for (let depth = 0; depth <= MAX_CAUSE_DEPTH; depth += 1) {
-		if (!current || typeof current !== "object" || seen.has(current)) return false;
+		// The end of the chain, reached within the bound with no terminal error: the answer stands.
+		if (!current || typeof current !== "object") return busy;
+		// A cycle has no end, so a terminal error further on cannot be ruled out: never retried.
+		if (seen.has(current)) return false;
 		seen.add(current);
 		const { MembershipBridgeError } = runtimeExports as Partial<typeof runtimeExports>;
 		if (MembershipBridgeError && current instanceof MembershipBridgeError) return false;
-		// An unknown commit outcome, a transaction ended outside the executor, a failed cleanup and
-		// a retired executor; and SQLite's own error (busy codes included) when SQLite rolled the
-		// transaction back by itself after it, which retired the executor too.
+		// An unknown commit outcome, a transaction ended outside the executor, a failed cleanup, a
+		// retired executor and an unreadable transaction state. SQLite's own error after it rolled
+		// the transaction back by itself is classified as usual: the executor stays usable and a
+		// retry begins a new transaction.
 		if ("code" in current && NEVER_RETRIED_CODES.has(current.code)) return false;
-		if (isRetiringError(current)) return false;
-		if (busyErrorShape(current)) return true;
+		if (busyErrorShape(current)) busy = true;
 		current = (current as { readonly cause?: unknown }).cause;
 	}
+	if (!current || typeof current !== "object") return busy;
+	// The bound cut the chain short: a terminal error further down cannot be ruled out, so it is
+	// never retried, busy or not.
 	return false;
 }
 
