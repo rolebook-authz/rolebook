@@ -219,7 +219,8 @@ import { requiredEnv } from "${imp("env")}";
 
 // Better Auth and Rolebook share this one database file. It must be an absolute, canonical path to
 // an existing file; Rolebook opens its own worker connections to the same file and checks these
-// settings, it never changes them.
+// settings, it never changes them. Rolebook's transactions run on those worker connections, never
+// on this one, so statements your application or Better Auth run here never join one of them.
 export const database = new Database(requiredEnv("SQLITE_PATH"));
 database.exec("PRAGMA journal_mode = WAL");
 database.exec("PRAGMA foreign_keys = ON");
