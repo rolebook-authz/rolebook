@@ -253,8 +253,10 @@ import type { SqliteResourceDescriptor } from "@rolebook/sharing-sqlite";
 import { createLibsqlExecutor } from "@rolebook/sharing-sqlite/libsql";
 import { requiredEnv } from "${imp("env")}";
 
-// A local database file only, for example file:/srv/app/data/app.db.
-export const executor = createLibsqlExecutor(createClient({ url: requiredEnv("SQLITE_URL") }));
+// A local database file only, for example file:/srv/app/data/app.db. Rolebook's executor creates
+// its own client and is the only code that runs statements on it; your application creates its own
+// client to the same file, and writes together with Rolebook through executor.transaction().
+export const executor = createLibsqlExecutor(() => createClient({ url: requiredEnv("SQLITE_URL") }));
 await executor.query("PRAGMA journal_mode = WAL");
 
 ${descriptor}`;

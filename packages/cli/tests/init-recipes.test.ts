@@ -228,7 +228,9 @@ describe("init recipes", () => {
 			"workos.userManagement.loadSealedSession({ sessionData, cookiePassword })",
 		);
 		expect(workos.files.get("lib/authz/sharing-route.ts")).toContain("createSharingHonoHandler");
-		expect(workos.files.get("lib/authz/database.ts")).toContain("createLibsqlExecutor");
+		expect(workos.files.get("lib/authz/database.ts")).toContain(
+			'createLibsqlExecutor(() => createClient({ url: requiredEnv("SQLITE_URL") }))',
+		);
 		expect(workos.plan.nextSteps).toContain(
 			'Mount sharingRoute from lib/authz/sharing-route.ts: app.all("/api/sharing/*", sharingRoute)',
 		);

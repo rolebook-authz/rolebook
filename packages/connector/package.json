@@ -38,7 +38,7 @@
 	},
 	"devDependencies": {
 		"@electric-sql/pglite": "^0.5.8",
-		"@libsql/client": "^0.18.0",
+		"@libsql/client": "^0.17.0",
 		"@rolebook/guardrails": "workspace:*",
 		"@rolebook/sharing": "workspace:*",
 		"@rolebook/sharing-sqlite": "workspace:*",
