@@ -1306,18 +1306,33 @@ function createBunSqliteExecutor(
 
 Passing a factory such as `createBunSqliteExecutor(() => new Database(path))` gives the executor
 ownership of the new connection. Its asynchronous `close()` drains queued operations and closes
-the database. Passing an existing handle leaves ownership with the caller. By default the executor
-then guards that connection: while one of its transactions is open, a write the caller makes on
-the connection between the executor's statements fails with `SQLITE_READONLY` instead of joining the
-transaction. The guard has limits, listed under [Executors](/docs/sharing-sqlite#executors).
+the database. Passing an existing handle leaves ownership with the caller, who must not run
+statements of their own on it: see [Executors](/docs/sharing-sqlite#executors).
 
 An executor over one bun:sqlite `Database` (or any synchronous driver of the same shape). It queues
 every statement and transaction on the connection, fails fast instead of deadlocking when code inside a
 transaction calls the outer executor, prepares a fresh statement for every call, enables foreign keys, and
-throws unless `busy_timeout` is 0. It throws a `TypeError` when the connection's `inTransaction` is not a
-boolean (node:sqlite has `isTransaction` from Node 22.16.0 and 24.0.0). Before each of its own
-statements in a transaction, and before `COMMIT`, it checks that the transaction is still open and
-otherwise throws `SqliteTransactionEndedError`.
+throws unless `busy_timeout` is 0.
+
+It throws a `TypeError` when created on a connection whose `inTransaction` is not a boolean (on
+node:sqlite, map it from `isTransaction`). `query()` refuses transaction-control SQL (`BEGIN`,
+`COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`) and, like `transaction()`, throws
+`SqliteForeignTransactionError` while the connection is inside a transaction the executor did not
+begin. Inside its transaction the executor checks before each statement and before `COMMIT` that the
+transaction is still open:
+
+- Found ended (a `COMMIT` or `ROLLBACK` run by other code): the operation throws
+  `SqliteTransactionEndedError`, the executor runs nothing more for that transaction (no `ROLLBACK`,
+  even if the connection is in a transaction again) and is retired.
+- One of its statements failed and SQLite rolled the transaction back by itself: SQLite's error is
+  thrown unchanged, never retried as a busy error, and the executor is retired.
+- Any other failure is rolled back and rethrown. If that `ROLLBACK` fails or leaves the connection in a
+  transaction, the operation throws `SqliteCleanupFailedError` and the executor is retired.
+
+A retired executor, every other executor on the same connection object, and all work queued on it
+reject with `SqliteExecutorRetiredError`. `close()` of the factory form still closes the connection.
+A `COMMIT` that throws and leaves no transaction still throws `SqliteCommitOutcomeUnknownError`
+without retiring the executor, so the caller can reconcile through it.
 
 ### `OwnedDatabase`
 
@@ -1333,26 +1348,10 @@ A `ParameterizedSqliteExecutor` with an asynchronous `close(): Promise<void>` me
 interface BunSqliteExecutorOptions {
   readonly enableForeignKeys?: boolean;
   readonly allowBusyTimeout?: boolean;
-  readonly guardSharedConnection?: boolean;
 }
 ```
 
 `enableForeignKeys` (default `true`) and `allowBusyTimeout` (default `false`).
-
-`guardSharedConnection` defaults to `true` when you pass a connection and to `false` when you pass a
-factory. While a transaction is open, the executor keeps `PRAGMA query_only` on and switches it off
-only around its own statements that do not start with `SELECT`; it leaves the setting off when the
-transaction ends. Another write on the connection made between its statements (an insert, update,
-delete or schema change, also through a statement prepared earlier) fails with SQLite's
-`SQLITE_READONLY` and is not saved. Reads, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO` and
-`RELEASE` are not refused. Before each of its own writes and before `COMMIT` the executor checks that
-`query_only` is still on, and fails the operation with `SqliteSharedConnectionGuardError` if other code
-switched it off. A transaction does not start while `query_only` is already on
-(`SqliteSharedConnectionGuardError`), read-only operations such as `authorize()` included. `false`
-restores the behavior of 1.2.1, in which such a write joins the transaction and is discarded if it
-rolls back. What the guard cannot catch (a `ROLLBACK` then `BEGIN`, savepoints, a writing statement
-still being stepped, `query_only` switched off and on again around a write, and triggers or functions
-run by Rolebook's own writes) is listed under [Executors](/docs/sharing-sqlite#executors).
 
 ### `BunSqliteDatabaseLike`
 
@@ -1842,41 +1841,50 @@ class SqliteTransactionEndedError extends Error {
 }
 ```
 
-Thrown by `createBunSqliteExecutor()` when its transaction is no longer open before one of its own
-statements or its `COMMIT`: other code ran `COMMIT` or `ROLLBACK` on the connection, or SQLite rolled
-the transaction back by itself after an error. The executor runs nothing further. Statements it ran
-before a foreign `COMMIT` stay saved, and rerunning the operation does not always repair them; after a
-`ROLLBACK` nothing of the transaction is saved. Never retried as a busy error.
+The bun:sqlite executor found its transaction ended by a `COMMIT` or `ROLLBACK` it did not run. Work
+before a foreign `COMMIT` may be saved; after a `ROLLBACK` none is. Terminal: never retried, and it has
+no `cause`, so no error the operation threw (a routing answer or another value thrown to roll back) can
+be read from it. The executor is retired.
 
-### `SqliteSharedConnectionGuardError`
+### `SqliteCleanupFailedError`
 
 ```ts api="@rolebook/sharing-sqlite"
-class SqliteSharedConnectionGuardError extends Error {
-  readonly code: "SQLITE_SHARED_CONNECTION_GUARD";
-  constructor(message: string, options?: {
-    readonly cause?: unknown;
-  });
+class SqliteCleanupFailedError extends Error {
+  readonly code: "SQLITE_CLEANUP_FAILED";
+  readonly originalError: unknown;
+  readonly rollbackError: unknown;
+  constructor(originalError: unknown, rollbackError?: unknown);
 }
 ```
 
-Thrown by the shared-connection guard of `createBunSqliteExecutor()`. Its message says which case
-applies:
+The bun:sqlite executor's `ROLLBACK` after a failed operation threw (`rollbackError`) or left the
+connection in a transaction. `originalError` is the operation's own error, for diagnosis only: the
+rollback it asked for did not happen as asked, so do not act on it. Both properties are not
+enumerable, and there is no `cause`. Terminal: never retried. The executor is retired.
 
-- `PRAGMA query_only` was already on, so the transaction did not start and the setting is unchanged.
-- The operation failed because a write made on the connection itself, not on the transaction object
-  (for example inside a lifecycle callback), was refused. `cause` is SQLite's `SQLITE_READONLY` error;
-  the transaction was rolled back.
-- `query_only` was off before one of the executor's writes or its `COMMIT`: other code switched it
-  off, and writes it made since may have joined the transaction. The transaction was rolled back,
-  those writes included.
-- The guard could not switch `query_only` as it needed to. The transaction was rolled back. If the
-  setting could not be switched off afterwards, the connection stays read-only until you run
-  `PRAGMA query_only = OFF`, and `cause` is the operation's own error.
-- The operation failed and its cleanup `ROLLBACK` failed too. The connection is still inside the
-  transaction, read-only or, if the message says so, possibly writable; run `ROLLBACK` and then
-  `PRAGMA query_only = OFF`. `cause` is the operation's own error.
+### `SqliteExecutorRetiredError`
 
-Never retried as a busy error.
+```ts api="@rolebook/sharing-sqlite"
+class SqliteExecutorRetiredError extends Error {
+  readonly code: "SQLITE_EXECUTOR_RETIRED";
+  constructor(cause: unknown);
+}
+```
+
+Every call to a retired bun:sqlite executor, and work queued on it, rejects with this error. `cause`
+is the error that retired it. Create a new executor on a new connection.
+
+### `SqliteForeignTransactionError`
+
+```ts api="@rolebook/sharing-sqlite"
+class SqliteForeignTransactionError extends TypeError {
+  readonly code: "SQLITE_FOREIGN_TRANSACTION";
+  constructor();
+}
+```
+
+The connection is inside a transaction the bun:sqlite executor did not begin: `query()` and
+`transaction()` run nothing on it. The executor is not retired.
 
 
 
