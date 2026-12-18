@@ -534,10 +534,15 @@ describe("init plans", () => {
 					floor: true,
 				});
 		}
-		// The floors agree with the ranges a recipe adds.
+		// The floors agree with the ranges a recipe adds; only sharing-sqlite is added at a later
+		// major (2.0.0, whose executor forms the scaffold generates), which also accepts Sharing 2.
 		for (const [name, floor] of Object.entries(SHARING_2_FLOORS))
 			if (Object.hasOwn(PACKAGE_RANGES, name))
-				expect({ name, floor }).toEqual({ name, floor: PACKAGE_RANGES[name] as string });
+				expect({ name, floor }).toEqual({
+					name,
+					floor: name === "@rolebook/sharing-sqlite" ? "^1.2.0" : (PACKAGE_RANGES[name] as string),
+				});
+		expect(PACKAGE_RANGES["@rolebook/sharing-sqlite"]).toBe("^2.0.0");
 	});
 
 	test("Better Auth notes its requirements, and --adapter-tests adds the testkit", async () => {

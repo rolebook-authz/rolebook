@@ -37,7 +37,8 @@ export const PACKAGE_RANGES: Readonly<Record<string, string>> = {
 	"@rolebook/sharing-clerk": "^1.1.0",
 	"@rolebook/sharing-workos": "^1.1.0",
 	"@rolebook/sharing-postgres": "^1.2.0",
-	"@rolebook/sharing-sqlite": "^1.2.0",
+	// The scaffold creates the executor in the 2.0.0 forms (a path, or a function that creates the client).
+	"@rolebook/sharing-sqlite": "^2.0.0",
 	"@rolebook/sharing-testkit": "^1.2.0",
 	"better-auth": "~1.7.14",
 	"@clerk/backend": "^3.17.0",
@@ -50,8 +51,8 @@ export const PACKAGE_RANGES: Readonly<Record<string, string>> = {
 
 /**
  * Every `@rolebook/*` package with a `@rolebook/sharing` peer, at the first release whose Sharing peer
- * accepts Sharing 2.x: an earlier release declared in a project accepts only Sharing 1.x. These
- * match `PACKAGE_RANGES` for the packages a recipe adds.
+ * accepts Sharing 2.x: an earlier release declared in a project accepts only Sharing 1.x. A recipe
+ * adds each at this floor or, as `@rolebook/sharing-sqlite` (`^2.0.0`), at a later release.
  */
 export const SHARING_2_FLOORS: Readonly<Record<string, string>> = Object.freeze({
 	"@rolebook/better-auth": "^1.2.0",
