@@ -1,12 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { RetentionSchemaError } from "@rolebook/sharing";
+import type { OwnedExecutor } from "../src/bun.js";
 import { applyResourceSharingMigrations, createSqliteSharingAdapter } from "../src/index.js";
 import {
 	APPLICATION_SCHEMA,
 	applyStatements,
-	bunExecutor,
-	memoryDatabase,
+	memoryExecutor,
 	resource,
+	sqlAll,
+	sqlRun,
 } from "./support.js";
 
 /* The idempotency created_at upgrade and the adapter-specific edges of pruneSettledRecords. */
@@ -14,9 +16,9 @@ import {
 const DAY = 86_400_000;
 
 async function migrated(clockAt?: number) {
-	const database = memoryDatabase();
-	applyStatements(database, APPLICATION_SCHEMA);
-	const executor = bunExecutor(database);
+	const database = memoryExecutor();
+	await applyStatements(database, APPLICATION_SCHEMA);
+	const executor = database;
 	await applyResourceSharingMigrations(executor, resource);
 	const adapter = createSqliteSharingAdapter({
 		executor,
@@ -27,45 +29,40 @@ async function migrated(clockAt?: number) {
 	return { database, executor, adapter };
 }
 
-function insertIdempotency(
-	database: ReturnType<typeof memoryDatabase>,
-	key: string,
-	createdAt: number | null,
-) {
-	database.run(
+async function insertIdempotency(database: OwnedExecutor, key: string, createdAt: number | null) {
+	await sqlRun(
+		database,
 		`INSERT OR IGNORE INTO project (workspace_id, id, version, visibility) VALUES ('workspace-a', 'project-a', '1', 'private')`,
 	);
-	database.run(
+	await sqlRun(
+		database,
 		`INSERT INTO project_rolebook_idempotency (tenant_id, resource_id, idempotency_key, idempotency_fingerprint, resulting_sharing_revision, created_at)
 VALUES ('workspace-a', 'project-a', ?, 'fingerprint', 1, ?)`,
 		[key, createdAt],
 	);
 }
 
-function keys(database: ReturnType<typeof memoryDatabase>) {
-	return database
-		.query<{ key: string; created_at: number | null }, []>(
-			"SELECT idempotency_key AS key, created_at FROM project_rolebook_idempotency ORDER BY idempotency_key",
-		)
-		.all();
+async function keys(database: OwnedExecutor) {
+	return await sqlAll<{ key: string; created_at: number | null }>(
+		database,
+		"SELECT idempotency_key AS key, created_at FROM project_rolebook_idempotency ORDER BY idempotency_key",
+	);
 }
 
 describe("idempotency created_at migration", () => {
 	test("a fresh install has a nullable INTEGER created_at behind both prune indexes", async () => {
 		const { database } = await migrated();
 		expect(
-			database
-				.query(
-					"SELECT type, \"notnull\" AS not_null FROM pragma_table_info('project_rolebook_idempotency') WHERE name = 'created_at'",
-				)
-				.all(),
+			await sqlAll(
+				database,
+				"SELECT type, \"notnull\" AS not_null FROM pragma_table_info('project_rolebook_idempotency') WHERE name = 'created_at'",
+			),
 		).toEqual([{ type: "INTEGER", not_null: 0 }]);
 		expect(
-			database
-				.query(
-					"SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'project_rolebook_idempotency' AND name LIKE '%_idx' ORDER BY name",
-				)
-				.all(),
+			await sqlAll(
+				database,
+				"SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'project_rolebook_idempotency' AND name LIKE '%_idx' ORDER BY name",
+			),
 		).toEqual([
 			{ name: "project_rolebook_idempotency_created_idx" },
 			{ name: "project_rolebook_idempotency_tenant_idx" },
@@ -74,33 +71,35 @@ describe("idempotency created_at migration", () => {
 
 	test("an upgrade adds the column and stamps existing rows with the migration instant", async () => {
 		const { database, executor } = await migrated();
-		database.run("DROP INDEX project_rolebook_idempotency_created_idx");
-		database.run("DROP INDEX project_rolebook_idempotency_tenant_idx");
-		database.run("ALTER TABLE project_rolebook_idempotency DROP COLUMN created_at");
-		database.run(
+		await sqlRun(database, "DROP INDEX project_rolebook_idempotency_created_idx");
+		await sqlRun(database, "DROP INDEX project_rolebook_idempotency_tenant_idx");
+		await sqlRun(database, "ALTER TABLE project_rolebook_idempotency DROP COLUMN created_at");
+		await sqlRun(
+			database,
 			`INSERT INTO project (workspace_id, id, version, visibility) VALUES ('workspace-a', 'project-a', '1', 'private')`,
 		);
-		database.run(
+		await sqlRun(
+			database,
 			`INSERT INTO project_rolebook_idempotency (tenant_id, resource_id, idempotency_key, idempotency_fingerprint, resulting_sharing_revision)
 VALUES ('workspace-a', 'project-a', 'legacy', 'fingerprint', 1)`,
 		);
 		const before = Date.now();
 		await applyResourceSharingMigrations(executor, resource);
 		const after = Date.now();
-		const [legacy] = keys(database);
+		const [legacy] = await keys(database);
 		expect(legacy?.created_at).toBeGreaterThanOrEqual(before);
 		expect(legacy?.created_at).toBeLessThanOrEqual(after);
 		// A rerun keeps the stamp and stamps a row an older instance wrote without one.
-		insertIdempotency(database, "rolling", null);
+		await insertIdempotency(database, "rolling", null);
 		await applyResourceSharingMigrations(executor, resource);
-		const rows = keys(database);
+		const rows = await keys(database);
 		expect(rows.find((row) => row.key === "legacy")?.created_at).toBe(legacy?.created_at ?? -1);
 		expect(rows.find((row) => row.key === "rolling")?.created_at).toEqual(expect.any(Number));
 	});
 
 	test("a stamped row is safe by the process clock, but not from a test clock set ahead of it", async () => {
 		const { database, executor } = await migrated();
-		insertIdempotency(database, "stamped", null);
+		await insertIdempotency(database, "stamped", null);
 		await applyResourceSharingMigrations(executor, resource);
 		const request = {
 			scope: { allTenants: true },
@@ -128,9 +127,9 @@ describe("SQLite pruneSettledRecords", () => {
 	test("never prunes an idempotency row that has no created_at yet", async () => {
 		const now = Date.UTC(2030, 0, 1);
 		const { database, adapter } = await migrated(now);
-		insertIdempotency(database, "old", now - 10 * DAY);
-		insertIdempotency(database, "unstamped", null);
-		insertIdempotency(database, "young", now - DAY / 2);
+		await insertIdempotency(database, "old", now - 10 * DAY);
+		await insertIdempotency(database, "unstamped", null);
+		await insertIdempotency(database, "young", now - DAY / 2);
 		const result = await adapter.pruneSettledRecords({
 			scope: { tenantId: "workspace-a" },
 			kinds: ["idempotency"],
@@ -142,7 +141,7 @@ describe("SQLite pruneSettledRecords", () => {
 			exhausted: true,
 			cutoffs: { idempotency: new Date(now - DAY) },
 		});
-		expect(keys(database).map((row) => row.key)).toEqual(["unstamped", "young"]);
+		expect((await keys(database)).map((row) => row.key)).toEqual(["unstamped", "young"]);
 	});
 
 	test("refuses idempotency pruning when created_at is declared TEXT, before deleting a zero-age row", async () => {
@@ -151,25 +150,26 @@ describe("SQLite pruneSettledRecords", () => {
 		// lexicographically against the 12-digit integer cutoff TEXT affinity makes of it.
 		const now = 1_000_000_000_000;
 		const { database, adapter } = await migrated(now);
-		database.run("DROP INDEX project_rolebook_idempotency_created_idx");
-		database.run("DROP INDEX project_rolebook_idempotency_tenant_idx");
-		database.run("ALTER TABLE project_rolebook_idempotency DROP COLUMN created_at");
-		database.run("ALTER TABLE project_rolebook_idempotency ADD COLUMN created_at TEXT");
-		database.run(
+		await sqlRun(database, "DROP INDEX project_rolebook_idempotency_created_idx");
+		await sqlRun(database, "DROP INDEX project_rolebook_idempotency_tenant_idx");
+		await sqlRun(database, "ALTER TABLE project_rolebook_idempotency DROP COLUMN created_at");
+		await sqlRun(database, "ALTER TABLE project_rolebook_idempotency ADD COLUMN created_at TEXT");
+		await sqlRun(
+			database,
 			"CREATE INDEX project_rolebook_idempotency_created_idx ON project_rolebook_idempotency (created_at)",
 		);
-		database.run(
+		await sqlRun(
+			database,
 			"CREATE INDEX project_rolebook_idempotency_tenant_idx ON project_rolebook_idempotency (tenant_id, created_at)",
 		);
 		expect(
-			database
-				.query(
-					"SELECT type FROM pragma_table_info('project_rolebook_idempotency') WHERE name = 'created_at'",
-				)
-				.all(),
+			await sqlAll(
+				database,
+				"SELECT type FROM pragma_table_info('project_rolebook_idempotency') WHERE name = 'created_at'",
+			),
 		).toEqual([{ type: "TEXT" }]);
-		insertIdempotency(database, "fresh", now);
-		insertIdempotency(database, "unstamped", null);
+		await insertIdempotency(database, "fresh", now);
+		await insertIdempotency(database, "unstamped", null);
 		const refused = adapter.pruneSettledRecords({
 			scope: { allTenants: true },
 			kinds: ["idempotency"],
@@ -178,16 +178,16 @@ describe("SQLite pruneSettledRecords", () => {
 		});
 		await expect(refused).rejects.toBeInstanceOf(RetentionSchemaError);
 		await expect(refused).rejects.toMatchObject({ code: "SCHEMA_NOT_UPGRADED" });
-		expect(keys(database).map((row) => row.key)).toEqual(["fresh", "unstamped"]);
+		expect((await keys(database)).map((row) => row.key)).toEqual(["fresh", "unstamped"]);
 	});
 
 	test("deletes oldest first within the limit", async () => {
 		const now = Date.UTC(2030, 0, 1);
 		const { database, adapter } = await migrated(now);
 		// Key order is the reverse of age, so ordering by key instead of created_at fails.
-		insertIdempotency(database, "a", now - 3 * DAY);
-		insertIdempotency(database, "c", now - 5 * DAY);
-		insertIdempotency(database, "b", now - 4 * DAY);
+		await insertIdempotency(database, "a", now - 3 * DAY);
+		await insertIdempotency(database, "c", now - 5 * DAY);
+		await insertIdempotency(database, "b", now - 4 * DAY);
 		const request = {
 			scope: { allTenants: true },
 			kinds: ["idempotency"],
@@ -198,7 +198,7 @@ describe("SQLite pruneSettledRecords", () => {
 			deleted: { idempotency: 2 },
 			exhausted: false,
 		});
-		expect(keys(database).map((row) => row.key)).toEqual(["a"]);
+		expect((await keys(database)).map((row) => row.key)).toEqual(["a"]);
 		expect(await adapter.pruneSettledRecords(request)).toMatchObject({
 			deleted: { idempotency: 1 },
 			exhausted: true,
@@ -208,7 +208,8 @@ describe("SQLite pruneSettledRecords", () => {
 	test("deletes the oldest invitations first within the limit", async () => {
 		const now = Date.UTC(2030, 0, 1);
 		const { database, adapter } = await migrated(now);
-		database.run(
+		await sqlRun(
+			database,
 			`INSERT INTO project (workspace_id, id, version, visibility) VALUES ('workspace-a', 'project-a', '1', 'private')`,
 		);
 		// All lapsed; key order is the reverse of creation order.
@@ -217,7 +218,8 @@ describe("SQLite pruneSettledRecords", () => {
 			["c", 5],
 			["b", 4],
 		] as const) {
-			database.run(
+			await sqlRun(
+				database,
 				`INSERT INTO project_rolebook_invitation (tenant_id, resource_id, invitation_id, recipient_email, role, token_digest, expires_at, created_at, created_by_type, created_by_id)
 VALUES ('workspace-a', 'project-a', ?, 'invitee@example.test', 'viewer', 'digest', ?, ?, 'user', 'owner')`,
 				[id, now - 2 * DAY, now - createdDaysAgo * DAY],
@@ -232,23 +234,27 @@ VALUES ('workspace-a', 'project-a', ?, 'invitee@example.test', 'viewer', 'digest
 			}),
 		).toMatchObject({ deleted: { idempotency: 0, invitations: 2 }, exhausted: false });
 		expect(
-			database
-				.query<{ id: string }, []>("SELECT invitation_id AS id FROM project_rolebook_invitation")
-				.all()
-				.map((row) => row.id),
+			(
+				await sqlAll<{ id: string }>(
+					database,
+					"SELECT invitation_id AS id FROM project_rolebook_invitation",
+				)
+			).map((row) => row.id),
 		).toEqual(["a"]);
 	});
 
 	test("refuses idempotency pruning on a schema without created_at, before deleting anything", async () => {
 		const now = Date.UTC(2030, 0, 1);
 		const { database, adapter } = await migrated(now);
-		database.run("DROP INDEX project_rolebook_idempotency_created_idx");
-		database.run("DROP INDEX project_rolebook_idempotency_tenant_idx");
-		database.run("ALTER TABLE project_rolebook_idempotency DROP COLUMN created_at");
-		database.run(
+		await sqlRun(database, "DROP INDEX project_rolebook_idempotency_created_idx");
+		await sqlRun(database, "DROP INDEX project_rolebook_idempotency_tenant_idx");
+		await sqlRun(database, "ALTER TABLE project_rolebook_idempotency DROP COLUMN created_at");
+		await sqlRun(
+			database,
 			`INSERT INTO project (workspace_id, id, version, visibility) VALUES ('workspace-a', 'project-a', '1', 'private')`,
 		);
-		database.run(
+		await sqlRun(
+			database,
 			`INSERT INTO project_rolebook_invitation (tenant_id, resource_id, invitation_id, recipient_email, role, token_digest, expires_at, created_at, created_by_type, created_by_id)
 VALUES ('workspace-a', 'project-a', 'lapsed', 'invitee@example.test', 'viewer', 'digest', ?, ?, 'user', 'owner')`,
 			[now - 10 * DAY, now - 11 * DAY],
@@ -285,10 +291,11 @@ VALUES ('workspace-a', 'project-a', 'lapsed', 'invitee@example.test', 'viewer', 
 		const now = Date.UTC(2030, 0, 1);
 		const { database, adapter } = await migrated(now);
 		// Validation accepts extra columns; one named rowid shadows SQLite's rowid in every query.
-		database.run('ALTER TABLE project_rolebook_idempotency ADD COLUMN "rowid" INTEGER');
-		database.run('ALTER TABLE project_rolebook_invitation ADD COLUMN "rowid" INTEGER');
+		await sqlRun(database, 'ALTER TABLE project_rolebook_idempotency ADD COLUMN "rowid" INTEGER');
+		await sqlRun(database, 'ALTER TABLE project_rolebook_invitation ADD COLUMN "rowid" INTEGER');
 		for (const tenant of ["workspace-a", "workspace-b"]) {
-			database.run(
+			await sqlRun(
+				database,
 				`INSERT INTO project (workspace_id, id, version, visibility) VALUES (?, 'project-a', '1', 'private')`,
 				[tenant],
 			);
@@ -297,12 +304,14 @@ VALUES ('workspace-a', 'project-a', 'lapsed', 'invitee@example.test', 'viewer', 
 				["older", 6],
 				["oldest", 7],
 			] as const) {
-				database.run(
+				await sqlRun(
+					database,
 					`INSERT INTO project_rolebook_idempotency (tenant_id, resource_id, idempotency_key, idempotency_fingerprint, resulting_sharing_revision, created_at, "rowid")
 VALUES (?, 'project-a', ?, 'fingerprint', 1, ?, 1)`,
 					[tenant, key, now - daysAgo * DAY],
 				);
-				database.run(
+				await sqlRun(
+					database,
 					`INSERT INTO project_rolebook_invitation (tenant_id, resource_id, invitation_id, recipient_email, role, token_digest, expires_at, created_at, created_by_type, created_by_id, "rowid")
 VALUES (?, 'project-a', ?, 'invitee@example.test', 'viewer', 'digest', ?, ?, 'user', 'owner', 1)`,
 					[tenant, key, now - 2 * DAY, now - daysAgo * DAY],
@@ -318,21 +327,21 @@ VALUES (?, 'project-a', ?, 'invitee@example.test', 'viewer', 'digest', ?, ?, 'us
 				limit: 2,
 			}),
 		).toMatchObject({ deleted: { idempotency: 2, invitations: 2 }, exhausted: false });
-		const left = (table: string, key: string) =>
-			database
-				.query<{ row: string }, []>(
+		const left = async (table: string, key: string) =>
+			(
+				await sqlAll<{ row: string }>(
+					database,
 					`SELECT tenant_id || '/' || ${key} AS row FROM ${table} ORDER BY tenant_id, ${key}`,
 				)
-				.all()
-				.map((row) => row.row);
+			).map((row) => row.row);
 		const expected = [
 			"workspace-a/old",
 			"workspace-b/old",
 			"workspace-b/older",
 			"workspace-b/oldest",
 		];
-		expect(left("project_rolebook_idempotency", "idempotency_key")).toEqual(expected);
-		expect(left("project_rolebook_invitation", "invitation_id")).toEqual(expected);
+		expect(await left("project_rolebook_idempotency", "idempotency_key")).toEqual(expected);
+		expect(await left("project_rolebook_invitation", "invitation_id")).toEqual(expected);
 	});
 
 	for (const [label, tenantFilter, index] of [
@@ -346,13 +355,14 @@ VALUES (?, 'project-a', ?, 'invitee@example.test', 'viewer', 'digest', ?, ?, 'us
 		test(`${label} idempotency batch walks its index without sorting`, async () => {
 			const { database } = await migrated();
 			for (const analyzed of [false, true]) {
-				if (analyzed) database.run("ANALYZE");
-				const plan = database
-					.query<{ detail: string }, []>(
+				if (analyzed) await sqlRun(database, "ANALYZE");
+				const plan = (
+					await sqlAll<{ detail: string }>(
+						database,
 						`EXPLAIN QUERY PLAN SELECT tenant_id, resource_id, idempotency_key FROM project_rolebook_idempotency
 WHERE (created_at < 0)${tenantFilter} ORDER BY created_at LIMIT 10`,
 					)
-					.all()
+				)
 					.map((row) => row.detail)
 					.join("\n");
 				expect(plan).toContain(`USING INDEX ${index} `);
@@ -368,22 +378,25 @@ WHERE (created_at < 0)${tenantFilter} ORDER BY created_at LIMIT 10`,
 		test(`refuses idempotency pruning while ${index} is missing or misshapen`, async () => {
 			const now = Date.UTC(2030, 0, 1);
 			const { database, adapter } = await migrated(now);
-			insertIdempotency(database, "old", now - 10 * DAY);
+			await insertIdempotency(database, "old", now - 10 * DAY);
 			const request = {
 				scope: { allTenants: true },
 				kinds: ["idempotency"],
 				idempotencyRetentionMs: DAY,
 				limit: 10,
 			} as const;
-			database.run(`DROP INDEX ${index}`);
+			await sqlRun(database, `DROP INDEX ${index}`);
 			await expect(adapter.pruneSettledRecords(request)).rejects.toBeInstanceOf(
 				RetentionSchemaError,
 			);
-			database.run(`CREATE INDEX ${index} ON project_rolebook_idempotency (idempotency_key)`);
+			await sqlRun(
+				database,
+				`CREATE INDEX ${index} ON project_rolebook_idempotency (idempotency_key)`,
+			);
 			await expect(adapter.pruneSettledRecords(request)).rejects.toBeInstanceOf(
 				RetentionSchemaError,
 			);
-			expect(keys(database).map((row) => row.key)).toEqual(["old"]);
+			expect((await keys(database)).map((row) => row.key)).toEqual(["old"]);
 		});
 	}
 

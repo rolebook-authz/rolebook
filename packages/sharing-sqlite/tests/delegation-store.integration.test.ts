@@ -45,6 +45,7 @@ import {
 	type SqlRow,
 	type SqlValue,
 } from "../src/sql.js";
+import { sqlExec } from "./support.js";
 
 describe("delegated authority store SQLite", () => {
 	const directory = realpathSync(mkdtempSync(join(tmpdir(), "rolebook-delegation-")));
@@ -53,16 +54,22 @@ describe("delegated authority store SQLite", () => {
 	const store = createSqliteDelegationStore({ tablePrefix: prefix });
 	const t = store.tables;
 	const connections: Database[] = [];
-	const connection = (foreignKeys = true) => {
+	/** A new connection to the file; an executor's is opened by its factory and held by it alone. */
+	const open = (foreignKeys = true) => {
 		const database = new Database(path);
 		database.run("PRAGMA busy_timeout = 0");
 		database.run("PRAGMA synchronous = OFF");
 		if (foreignKeys) database.run("PRAGMA foreign_keys = ON");
+		return database;
+	};
+	/** The test's own connection, for setup and observation: never an executor's. */
+	const connection = (foreignKeys = true) => {
+		const database = open(foreignKeys);
 		connections.push(database);
 		return database;
 	};
 	const admin = connection();
-	const adminExecutor = createBunSqliteExecutor(admin);
+	const adminExecutor = createBunSqliteExecutor(() => open());
 	const migrate = () => applySqliteDelegationMigrations(adminExecutor, { tablePrefix: prefix });
 	let tenantCounter = 0;
 
@@ -71,7 +78,8 @@ describe("delegated authority store SQLite", () => {
 		await migrate();
 		admin.run(`CREATE TABLE ${prefix}_effect (key TEXT NOT NULL) STRICT`);
 	});
-	afterAll(() => {
+	afterAll(async () => {
+		await adminExecutor.close();
 		for (const database of connections) database.close();
 		rmSync(directory, { recursive: true, force: true });
 	});
@@ -145,16 +153,14 @@ describe("delegated authority store SQLite", () => {
 		transaction: (options, operation) => inner.transaction(options, (tx) => operation(faultTx(tx))),
 	});
 	const run = async <T>(attempts: number, work: (s: StoreSessions) => Promise<T>) => {
-		const database = connection();
+		const executor = createBunSqliteExecutor(() => open());
 		try {
-			return await withImmediateRetry(
-				faulting(createBunSqliteExecutor(database)),
-				async (tx) => work(await sessions(tx)),
-				{ attempts, backoffMs: () => 2 },
-			);
+			return await withImmediateRetry(faulting(executor), async (tx) => work(await sessions(tx)), {
+				attempts,
+				backoffMs: () => 2,
+			});
 		} finally {
-			database.close();
-			connections.splice(connections.indexOf(database), 1);
+			await executor.close();
 		}
 	};
 	const all = (sql: string, ...values: (string | number)[]) =>
@@ -206,12 +212,9 @@ describe("delegated authority store SQLite", () => {
 			await expect(store.grantSession(unregistered)).rejects.toThrow(TypeError);
 			await expect(store.outcomeSession(unregistered)).rejects.toThrow(TypeError);
 		});
-		const noForeignKeys = connection(false);
+		const noForeignKeys = createBunSqliteExecutor(() => open(false), { enableForeignKeys: false });
 		await expect(
-			withImmediateRetry(
-				createBunSqliteExecutor(noForeignKeys, { enableForeignKeys: false }),
-				(tx) => store.grantSession(tx),
-			),
+			withImmediateRetry(noForeignKeys, (tx) => store.grantSession(tx)),
 		).rejects.toThrow();
 	});
 
@@ -513,16 +516,16 @@ describe("delegated authority store SQLite", () => {
 	describe("per-transaction TEMP shadow and trigger admission (NOCASE)", () => {
 		/** Runs one store transaction on a connection that first executed `prepare`. */
 		const onConnection = async (prepare: string) => {
-			const database = connection();
+			// TEMP objects belong to one connection: create them through the executor, on its own.
+			const executor = createBunSqliteExecutor(() => open());
 			try {
-				database.run(prepare);
-				return await withImmediateRetry(createBunSqliteExecutor(database), async (tx) => {
+				await sqlExec(executor, prepare);
+				return await withImmediateRetry(executor, async (tx) => {
 					await store.grantSession(tx);
 					return "admitted";
 				}).catch((error: unknown) => (error as Error).name);
 			} finally {
-				database.close();
-				connections.splice(connections.indexOf(database), 1);
+				await executor.close();
 			}
 		};
 		test("TEMP shadow tables (any case) and TEMP triggers on main tables are unavailable", async () => {
@@ -546,9 +549,9 @@ describe("delegated authority store SQLite", () => {
 		const captured = createSqliteDelegationStore(options);
 		// `dz` is never migrated: admitting it would fail closed.
 		options.tablePrefix = "dz";
-		const database = connection();
+		const executor = createBunSqliteExecutor(() => open());
 		const result = await withImmediateRetry(
-			createBunSqliteExecutor(database),
+			executor,
 			async (tx) => {
 				await captured.grantSession(tx);
 				await captured.outcomeSession(tx);
@@ -562,11 +565,11 @@ describe("delegated authority store SQLite", () => {
 	describe("N1: admission is per table family (prefix) within one transaction", () => {
 		const other = createSqliteDelegationStore({ tablePrefix: "dh" });
 		const both = async (prepare = "") => {
-			const database = connection();
+			const executor = createBunSqliteExecutor(() => open());
 			try {
-				if (prepare) database.run(prepare);
+				if (prepare) await sqlExec(executor, prepare);
 				return await withImmediateRetry(
-					createBunSqliteExecutor(database),
+					executor,
 					async (tx) => {
 						// Store `dg` admits first on this exact registered attempt ...
 						await store.grantSession(tx);
@@ -580,8 +583,7 @@ describe("delegated authority store SQLite", () => {
 					{ attempts: 1 },
 				);
 			} finally {
-				database.close();
-				connections.splice(connections.indexOf(database), 1);
+				await executor.close();
 			}
 		};
 		test("a drifted second prefix is refused on the same attempt the first prefix admitted", async () => {
@@ -611,13 +613,13 @@ describe("delegated authority store SQLite", () => {
 			const dir = realpathSync(mkdtempSync(join(tmpdir(), "rolebook-deleg-owner-")));
 			const dbPath = join(dir, "owner.db");
 			const db = new Database(dbPath);
+			const executor = createBunSqliteExecutor(dbPath);
 			try {
 				db.run("PRAGMA journal_mode = WAL");
 				db.run("PRAGMA foreign_keys = ON");
 				db.run(
 					"CREATE TABLE documents (tenant_id TEXT NOT NULL, id TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (tenant_id, id)) STRICT",
 				);
-				const executor = createBunSqliteExecutor(db);
 				const baseDescriptor: SqliteResourceDescriptor = {
 					resourceType: "document",
 					table: "documents",
@@ -762,6 +764,7 @@ describe("delegated authority store SQLite", () => {
 				expect(decision.allowed).toBe(true);
 				expect(decision.code).toBe("ALLOWED");
 			} finally {
+				await executor.close();
 				db.close();
 				rmSync(dir, { recursive: true, force: true });
 			}

@@ -4,11 +4,21 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { definePolicy, trustedResource } from "@rolebook/core";
-import { createHmacInvitationTokens, createSharing, defineSharing } from "@rolebook/sharing";
-import * as bun from "../src/bun.js";
 import {
+	createGovernanceRequestId,
+	createHmacInvitationTokens,
+	createSharing,
+	defineSharing,
+} from "@rolebook/sharing";
+import * as bun from "../src/bun.js";
+import { createSqliteGovernanceAttachment } from "../src/governance-attachment.js";
+import { applySqliteGovernanceMigrations } from "../src/governance-migrations.js";
+import {
+	applyPolicyStoreMigrations,
 	applyResourceSharingMigrations,
 	createSqliteMembershipEligibilityFence,
+	createSqlitePolicyFence,
+	createSqlitePolicyStore,
 	createSqliteSharingAdapter,
 } from "../src/index.js";
 import {
@@ -42,6 +52,14 @@ const modules = {
 	createHmacInvitationTokens,
 	definePolicy,
 	trustedResource,
+	governanceModules: {
+		applyPolicyStoreMigrations,
+		applySqliteGovernanceMigrations,
+		createSqliteGovernanceAttachment,
+		createSqlitePolicyFence,
+		createSqlitePolicyStore,
+		createGovernanceRequestId,
+	},
 };
 
 const DRIVERS = [

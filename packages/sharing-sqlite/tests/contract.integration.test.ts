@@ -8,7 +8,7 @@ import {
 	sharingPreviewContract,
 } from "@rolebook/sharing-testkit";
 import { sqliteAdapterContractFactory } from "./adapter-contract-fixture.js";
-import { bunExecutor, memoryDatabase } from "./support.js";
+import { memoryExecutor, sqlExec, sqlRun } from "./support.js";
 
 // An in-memory bun:sqlite database cannot hold a strict listing snapshot on a connection apart
 // from its writers. Its listings run through the TEST-ONLY unfenced stub, so the adapter's own
@@ -17,10 +17,10 @@ import { bunExecutor, memoryDatabase } from "./support.js";
 describe("SQLite reusable sharing adapter contract", () => {
 	for (const encoding of ["UTF-16le", "UTF-16be"]) {
 		test(`owner inventory refuses ${encoding} even for an empty tenant`, async () => {
-			const db = memoryDatabase();
+			const db = memoryExecutor();
 			try {
-				db.run(`PRAGMA encoding = '${encoding}'`);
-				const fixture = await sqliteAdapterContractFactory(async () => bunExecutor(db)).create();
+				await sqlRun(db, `PRAGMA encoding = '${encoding}'`);
+				const fixture = await sqliteAdapterContractFactory(async () => db).create();
 				await expect(
 					fixture.adapter.readOwnerInventory?.({
 						tenantId: sharingAdapterContractTenants.primary,
@@ -30,15 +30,15 @@ describe("SQLite reusable sharing adapter contract", () => {
 					}),
 				).rejects.toMatchObject({ code: "OWNER_INVENTORY_UNAVAILABLE", reason: "invalid_page" });
 			} finally {
-				db.close();
+				await db.close();
 			}
 		});
 	}
 	test("with a Sharing peer that has owner inventory, the adapter offers it and throws Sharing's own error", async () => {
-		const db = memoryDatabase();
+		const db = memoryExecutor();
 		try {
-			db.run("PRAGMA encoding = 'UTF-16le'");
-			const fixture = await sqliteAdapterContractFactory(async () => bunExecutor(db)).create();
+			await sqlRun(db, "PRAGMA encoding = 'UTF-16le'");
+			const fixture = await sqliteAdapterContractFactory(async () => db).create();
 			const read = fixture.adapter.readOwnerInventory;
 			expect(typeof read).toBe("function");
 			const failure = await read
@@ -54,16 +54,17 @@ describe("SQLite reusable sharing adapter contract", () => {
 				);
 			expect(failure).toBeInstanceOf(OwnerInventoryUnavailableError);
 		} finally {
-			db.close();
+			await db.close();
 		}
 	});
 	test("owner inventory refuses a missing application row even in the lookahead", async () => {
-		const db = memoryDatabase();
+		const db = memoryExecutor();
 		try {
-			const fixture = await sqliteAdapterContractFactory(async () => bunExecutor(db)).create();
+			const fixture = await sqliteAdapterContractFactory(async () => db).create();
 			await fixture.seed("a");
 			await fixture.seed("b");
-			db.run(
+			await sqlRun(
+				db,
 				"UPDATE project_rolebook_owner SET incarnation_id='prefix' || char(0) || 'suffix' WHERE resource_id='b'",
 			);
 			await expect(
@@ -74,10 +75,16 @@ describe("SQLite reusable sharing adapter contract", () => {
 					limit: 1,
 				}),
 			).rejects.toMatchObject({ reason: "invalid_page" });
-			db.run("UPDATE project_rolebook_owner SET incarnation_id='ok' WHERE resource_id='b'");
-			db.exec("PRAGMA foreign_keys=OFF");
+			await sqlRun(
+				db,
+				"UPDATE project_rolebook_owner SET incarnation_id='ok' WHERE resource_id='b'",
+			);
+			await sqlExec(db, "PRAGMA foreign_keys=OFF");
 			// Simulate an orphan without invoking the application's delete-cleanup trigger.
-			db.run("UPDATE project_rolebook_owner SET resource_id='orphan' WHERE resource_id='b'");
+			await sqlRun(
+				db,
+				"UPDATE project_rolebook_owner SET resource_id='orphan' WHERE resource_id='b'",
+			);
 			await expect(
 				fixture.adapter.readOwnerInventory?.({
 					tenantId: sharingAdapterContractTenants.primary,
@@ -87,13 +94,13 @@ describe("SQLite reusable sharing adapter contract", () => {
 				}),
 			).rejects.toMatchObject({ reason: "invalid_page" });
 		} finally {
-			db.close();
+			await db.close();
 		}
 	});
 	test("a resource missing at the preview facts read is distinguishable from unavailable evidence", async () => {
-		const db = memoryDatabase();
+		const db = memoryExecutor();
 		try {
-			const fixture = await sqliteAdapterContractFactory(async () => bunExecutor(db)).create();
+			const fixture = await sqliteAdapterContractFactory(async () => db).create();
 			const facts = await fixture.adapter.readCommandPreviewFacts?.({
 				tenantId: sharingAdapterContractTenants.primary,
 				resourceId: "gone",
@@ -103,23 +110,23 @@ describe("SQLite reusable sharing adapter contract", () => {
 			});
 			expect(facts).toBeNull();
 		} finally {
-			db.close();
+			await db.close();
 		}
 	});
 	for (const contract of sharingOwnerInventoryContract(
-		sqliteAdapterContractFactory(async () => bunExecutor(memoryDatabase())),
+		sqliteAdapterContractFactory(async () => memoryExecutor()),
 	)) {
 		test(contract.name, contract.run, 30_000);
 	}
 	for (const contract of sharingAdapterContract(
-		sqliteAdapterContractFactory(async () => bunExecutor(memoryDatabase()), {
+		sqliteAdapterContractFactory(async () => memoryExecutor(), {
 			unfencedListing: true,
 		}),
 	)) {
 		test(contract.name, contract.run, 30_000);
 	}
 	for (const contract of sharingPreviewContract(
-		sqliteAdapterContractFactory(async () => bunExecutor(memoryDatabase()), {
+		sqliteAdapterContractFactory(async () => memoryExecutor(), {
 			unfencedListing: true,
 		}),
 	)) {
@@ -129,9 +136,7 @@ describe("SQLite reusable sharing adapter contract", () => {
 
 describe("SQLite in-memory strict listing profile", () => {
 	test("listAccess and listAccessible are capability_missing; authorize() is unaffected", async () => {
-		const fixture = await sqliteAdapterContractFactory(async () =>
-			bunExecutor(memoryDatabase()),
-		).create();
+		const fixture = await sqliteAdapterContractFactory(async () => memoryExecutor()).create();
 		await fixture.seed("project_1");
 		const tenant = fixture.sharing.forTenant({
 			tenantId: sharingAdapterContractTenants.primary,

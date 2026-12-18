@@ -1,4 +1,3 @@
-import type { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
@@ -13,7 +12,7 @@ import {
 	MAX_OPAQUE_ID_LENGTH,
 } from "@rolebook/sharing";
 import { sharingAdapterContractSubjects } from "@rolebook/sharing-testkit";
-import { createBunSqliteExecutor } from "../src/bun.js";
+import type { OwnedExecutor } from "../src/bun.js";
 import {
 	applyResourceSharingMigrations,
 	createSqliteMembershipEligibilityFence,
@@ -33,8 +32,10 @@ import {
 	ContractClock,
 	contractSharing,
 	contractTenant,
-	memoryDatabase,
+	memoryExecutor,
 	resource,
+	sqlAll,
+	sqlGet,
 	temporaryDirectory,
 } from "./support.js";
 
@@ -69,7 +70,7 @@ class Clock {
 }
 
 interface Setup {
-	readonly database: Database;
+	readonly database: OwnedExecutor;
 	readonly executor: ParameterizedSqliteExecutor;
 	readonly adapter: SqliteSharingAdapter;
 }
@@ -97,8 +98,8 @@ async function prepare(
 }
 
 async function setup(clock?: Clock): Promise<Setup> {
-	const database = memoryDatabase();
-	const executor = createBunSqliteExecutor(database);
+	const database = memoryExecutor();
+	const executor = database;
 	const adapter = await prepare(executor, clock);
 	return { database, executor, adapter };
 }
@@ -260,11 +261,10 @@ describe("SQLite membership expiry", () => {
 			),
 		).toEqual({ status: "applied", sharingRevision: expect.any(String) });
 		expect(
-			database
-				.query(
-					"SELECT role, created_at, created_by_type, created_by_id, expires_at FROM project_rolebook_member",
-				)
-				.all(),
+			await sqlAll(
+				database,
+				"SELECT role, created_at, created_by_type, created_by_id, expires_at FROM project_rolebook_member",
+			),
 		).toEqual([
 			{
 				role: "editor",
@@ -319,9 +319,11 @@ describe("SQLite membership expiry", () => {
 			status: "applied",
 			sharingRevision: expect.any(String),
 		});
-		expect(database.query("SELECT count(*) AS count FROM project_rolebook_member").get()).toEqual({
-			count: 0,
-		});
+		expect(await sqlGet(database, "SELECT count(*) AS count FROM project_rolebook_member")).toEqual(
+			{
+				count: 0,
+			},
+		);
 		// Drift: the owner also holds an expiring member row. The transfer's upsert replaces its
 		// role and clears its expiry, so the former owner's membership is permanent.
 		await insertMember(executor, owner, "viewer", T0 + 3 * HOUR);
@@ -329,11 +331,10 @@ describe("SQLite membership expiry", () => {
 			await apply(adapter, { kind: "transferOwnership", to: invitee, formerOwnerRole: "editor" }),
 		).toEqual({ status: "applied", sharingRevision: expect.any(String) });
 		expect(
-			database
-				.query(
-					"SELECT subject_id, role, expires_at FROM project_rolebook_member ORDER BY subject_id",
-				)
-				.all(),
+			await sqlAll(
+				database,
+				"SELECT subject_id, role, expires_at FROM project_rolebook_member ORDER BY subject_id",
+			),
 		).toEqual([{ subject_id: "owner", role: "editor", expires_at: null }]);
 	});
 
@@ -372,11 +373,10 @@ describe("SQLite membership expiry", () => {
 		});
 		await apply(adapter, { kind: "issueInvitation", invitation: invitation("permanent") });
 		expect(
-			database
-				.query(
-					"SELECT invitation_id, membership_expires_at FROM project_rolebook_invitation ORDER BY invitation_id",
-				)
-				.all(),
+			await sqlAll(
+				database,
+				"SELECT invitation_id, membership_expires_at FROM project_rolebook_invitation ORDER BY invitation_id",
+			),
 		).toEqual([
 			{ invitation_id: "permanent", membership_expires_at: null },
 			{ invitation_id: "timed", membership_expires_at: T0 + 2 * HOUR },
@@ -433,7 +433,7 @@ VALUES ('tenant-a', 'project-a', 'broken', 'user', 'invitee', 'editor', 'digest-
 			),
 		).toEqual({ status: "invalid", reason: "invitation_unavailable" });
 		// The consumption rolled back with everything else.
-		expect(database.query("SELECT consumed_at FROM project_rolebook_invitation").all()).toEqual([
+		expect(await sqlAll(database, "SELECT consumed_at FROM project_rolebook_invitation")).toEqual([
 			{ consumed_at: null },
 		]);
 		expect(await members(adapter)).toEqual([]);
@@ -904,8 +904,8 @@ VALUES ('moved', 'tenant-a', 'project-a', 'user', 'owner', 'resource.moved', 'te
 	});
 
 	test("issues exact cursors from a driver that returns integers as bigints", async () => {
-		const database = memoryDatabase();
-		const executor = bigintExecutor(createBunSqliteExecutor(database));
+		const database = memoryExecutor();
+		const executor = bigintExecutor(database);
 		const adapter = await prepare(executor, new Clock(T0));
 		await insertAudit(executor, { id: "e1", at: T0 });
 		await insertAudit(executor, { id: "e2", at: T0 + 1 });
@@ -1287,8 +1287,8 @@ describe("SQLite audit history incarnations", () => {
 	});
 
 	test("hides the earlier incarnation from the adapter and the module after a delete and re-creation", async () => {
-		const database = memoryDatabase();
-		const executor = createBunSqliteExecutor(database);
+		const database = memoryExecutor();
+		const executor = database;
 		for (const statement of APPLICATION_SCHEMA) await executor.query(statement);
 		await applyResourceSharingMigrations(executor, resource);
 		const { owner: contractOwner, editor, viewer: contractViewer } = sharingAdapterContractSubjects;
@@ -1428,8 +1428,8 @@ describe("SQLite incarnation snapshots and index-served pages", () => {
 	});
 
 	test("bounds the page scan by the incarnation index", async () => {
-		const database = memoryDatabase();
-		const recorded = recordingExecutor(createBunSqliteExecutor(database));
+		const database = memoryExecutor();
+		const recorded = recordingExecutor(database);
 		const adapter = await prepare(recorded.executor, new Clock(T0));
 		await insertAudit(recorded.executor, { id: "e1", at: T0 });
 		await insertAudit(recorded.executor, { id: "e2", at: T0 + 1 });
@@ -1450,10 +1450,12 @@ describe("SQLite incarnation snapshots and index-served pages", () => {
 		expect(page.sql).toContain(
 			"AND occurred_at <= ? AND (occurred_at < ? OR (occurred_at = ? AND event_id < ? COLLATE BINARY))",
 		);
-		const plan = database
-			.query<{ readonly detail: string }, SqlValue[]>(`EXPLAIN QUERY PLAN ${page.sql}`)
-			.all(...(page.values as SqlValue[]))
-			.map((row) => row.detail);
+		const plan = (
+			await database.query<{ readonly detail: string }>(
+				`EXPLAIN QUERY PLAN ${page.sql}`,
+				page.values as SqlValue[],
+			)
+		).rows.map((row) => row.detail);
 		expect(plan[0]).toBe(
 			"SEARCH main.project_rolebook_audit USING INDEX project_rolebook_audit_incarnation_idx (tenant_id=? AND resource_id=? AND incarnation_id=? AND occurred_at<?)",
 		);

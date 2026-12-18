@@ -101,10 +101,8 @@ const subjects = [
 		name: "bun:sqlite executor",
 		serializes: true,
 		open(filename: string) {
-			const { Database: Driver } = require("bun:sqlite") as typeof import("bun:sqlite");
-			const database = new Driver(filename);
-			const executor = createBunSqliteExecutor(database);
-			contractExecutors.set(executor, async () => database.close());
+			const executor = createBunSqliteExecutor(filename);
+			contractExecutors.set(executor, () => executor.close());
 			return executor;
 		},
 	},

@@ -39,6 +39,7 @@ import {
 	type SqliteQueryExecutor,
 } from "../src/bun-query-executor.js";
 import { bunQueryWorkerHost, type QueryWorkerHost } from "../src/bun-query-host.js";
+import { createBunSqliteExecutor } from "../src/bun.js";
 import {
 	applyPolicyStoreMigrations,
 	applyResourceSharingMigrations,
@@ -50,7 +51,7 @@ import {
 	withImmediateTransaction,
 } from "../src/index.js";
 import { createSqliteLocalIdentityProjection } from "../src/local-identity-projection.js";
-import { APPLICATION_SCHEMA, bunExecutor, temporaryDirectory } from "./support.js";
+import { APPLICATION_SCHEMA, temporaryDirectory } from "./support.js";
 
 /*
  * ROLEBOOK-33 strict listing pages on SQLite through the public `listAccess()`/`listAccessible()`
@@ -127,11 +128,10 @@ async function prepare(host?: QueryWorkerHost, maxConnections = 4): Promise<Fixt
 	const executor = host
 		? createBunSqliteQueryExecutorWithHost({ filename, maxConnections }, host)
 		: createBunSqliteQueryExecutor({ filename, maxConnections });
-	const writerDatabase = new Database(filename);
-	const writer = bunExecutor(writerDatabase);
+	const writer = createBunSqliteExecutor(filename);
 	disposers.push(async () => {
 		await executor.close();
-		writerDatabase.close();
+		await writer.close();
 		directory.dispose();
 	});
 	for (const statement of APPLICATION_SCHEMA) await executor.query(statement);

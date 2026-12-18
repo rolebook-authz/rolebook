@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { type ResourceRef, trustedResource } from "@rolebook/core";
 import type { AccessChangeDeadLetterToken, OutboxDeliveryToken } from "@rolebook/sharing";
 import { sharingAdapterContractSubjects } from "@rolebook/sharing-testkit";
+import type { OwnedExecutor } from "../src/bun.js";
 import { createBunSqliteExecutor } from "../src/bun.js";
 import {
 	AccessChangeDeliveryError,
@@ -22,9 +23,11 @@ import {
 	ContractClock,
 	contractSharing,
 	contractTenant,
-	memoryDatabase,
 	resource,
 	temporaryDirectory,
+	sqlAll,
+	sqlGet,
+	sqlRun,
 } from "./support.js";
 
 const { owner, editor, viewer } = sharingAdapterContractSubjects;
@@ -72,11 +75,8 @@ VALUES (?, ?, ?, 'user', 'owner', ?, 'user', ?, 1735689600000, ?)`,
 	);
 }
 
-async function setup(
-	database: Database = memoryDatabase(),
-	options: { readonly delivery?: boolean } = {},
-) {
-	const executor = createBunSqliteExecutor(database);
+async function setup(path = ":memory:", options: { readonly delivery?: boolean } = {}) {
+	const executor = createBunSqliteExecutor(path);
 	for (const statement of APPLICATION_SCHEMA) await executor.query(statement);
 	await executor.query(
 		"CREATE TABLE document (workspace_id TEXT NOT NULL, id TEXT NOT NULL, version TEXT NOT NULL, PRIMARY KEY (workspace_id, id))",
@@ -110,7 +110,7 @@ async function setup(
 	});
 	let keys = 0;
 	return {
-		database,
+		database: executor,
 		executor,
 		clock,
 		store,
@@ -150,17 +150,19 @@ async function drainAll(store: Harness["store"], subscriptionId = "s1") {
 	return store.drain({ subscriptionId, tenantId: contractTenant, limit: 100 });
 }
 
-function cursorPosition(database: Database, subscriptionId = "s1") {
+async function cursorPosition(database: OwnedExecutor, subscriptionId = "s1") {
 	return (
-		database
-			.query("SELECT position_seq FROM hooks_access_cursor_v1 WHERE subscription_id = ?")
-			.get(subscriptionId) as { position_seq: number } | null
+		(await sqlGet(
+			database,
+			"SELECT position_seq FROM hooks_access_cursor_v1 WHERE subscription_id = ?",
+			subscriptionId,
+		)) as { position_seq: number } | null
 	)?.position_seq;
 }
 
 describe("SQLite access-change delivery store", () => {
 	test("migrations are repeatable and refuse a drifted definition", async () => {
-		const h = await setup(memoryDatabase(), { delivery: false });
+		const h = await setup(":memory:", { delivery: false });
 		await applyAccessChangeDeliveryMigrations(h.executor, deliveryOptions);
 		await applyAccessChangeDeliveryMigrations(h.executor, deliveryOptions);
 		expect(createAccessChangeDeliveryMigrations(deliveryOptions).map((step) => step.name)).toEqual([
@@ -174,8 +176,8 @@ describe("SQLite access-change delivery store", () => {
 			"access-change-delivery:project_rolebook_audit_delivery_position",
 			"access-change-delivery:document_rolebook_audit_delivery_position",
 		]);
-		h.database.run("DROP INDEX hooks_access_delivery_dead_idx");
-		h.database.run(`CREATE INDEX hooks_access_delivery_dead_idx ON ${QUEUE} (event_id)`);
+		await sqlRun(h.database, "DROP INDEX hooks_access_delivery_dead_idx");
+		await sqlRun(h.database, `CREATE INDEX hooks_access_delivery_dead_idx ON ${QUEUE} (event_id)`);
 		await expect(applyAccessChangeDeliveryMigrations(h.executor, deliveryOptions)).rejects.toThrow(
 			"Incompatible access-change delivery schema",
 		);
@@ -197,19 +199,20 @@ describe("SQLite access-change delivery store", () => {
 		const h = await setup();
 		await h.initialize("p1");
 		await h.grant("p1", editor);
-		const positions = h.database
-			.query(`SELECT action, delivery_seq FROM ${AUDIT} ORDER BY delivery_seq`)
-			.all();
+		const positions = await sqlAll(
+			h.database,
+			`SELECT action, delivery_seq FROM ${AUDIT} ORDER BY delivery_seq`,
+		);
 		expect(positions).toEqual([
 			{ action: "resource.initialized", delivery_seq: 1 },
 			{ action: "member.granted", delivery_seq: 2 },
 		]);
-		h.database.run(`UPDATE ${AUDIT} SET delivery_seq = NULL`);
+		await sqlRun(h.database, `UPDATE ${AUDIT} SET delivery_seq = NULL`);
 		expect((await drainAll(h.store)).enqueued).toBe(0);
 	});
 
 	test("rows written before the delivery migration are not delivered; rows after it are", async () => {
-		const h = await setup(memoryDatabase(), { delivery: false });
+		const h = await setup(":memory:", { delivery: false });
 		await h.initialize("p1");
 		await h.grant("p1", editor);
 		await applyAccessChangeDeliveryMigrations(h.executor, deliveryOptions);
@@ -219,15 +222,15 @@ describe("SQLite access-change delivery store", () => {
 	});
 
 	test("an upgrade adds the column to an existing audit table and keeps old rows undelivered", async () => {
-		const database = memoryDatabase();
-		const h = await setup(database, { delivery: false });
+		const h = await setup(":memory:", { delivery: false });
+		const database = h.database;
 		await h.initialize("p1");
 		await h.grant("p1", editor);
 		// The audit table as an earlier release created it: no delivery_seq column.
-		database.run(`DROP INDEX ${AUDIT}_delivery_idx`);
-		database.run(`ALTER TABLE ${AUDIT} DROP COLUMN delivery_seq`);
+		await sqlRun(database, `DROP INDEX ${AUDIT}_delivery_idx`);
+		await sqlRun(database, `ALTER TABLE ${AUDIT} DROP COLUMN delivery_seq`);
 		await applyResourceSharingMigrations(h.executor, resource);
-		const columns = database.query(`SELECT name FROM pragma_table_info('${AUDIT}')`).all();
+		const columns = await sqlAll(database, `SELECT name FROM pragma_table_info('${AUDIT}')`);
 		expect(columns).toContainEqual({ name: "delivery_seq" });
 		await applyAccessChangeDeliveryMigrations(h.executor, deliveryOptions);
 		expect((await drainAll(h.store)).enqueued).toBe(0);
@@ -239,9 +242,10 @@ describe("SQLite access-change delivery store", () => {
 		const h = await setup();
 		await h.initialize("p1");
 		await insertAudit(h.executor, { id: "old-writer" });
-		const row = h.database
-			.query(`SELECT delivery_seq FROM ${AUDIT} WHERE event_id = 'old-writer'`)
-			.get() as { delivery_seq: number | null };
+		const row = (await sqlGet(
+			h.database,
+			`SELECT delivery_seq FROM ${AUDIT} WHERE event_id = 'old-writer'`,
+		)) as { delivery_seq: number | null };
 		expect(row.delivery_seq).toBe(2);
 		expect((await drainAll(h.store)).enqueued).toBe(1);
 		const [claim] = await h.port().claim({ limit: 5, leaseMs: 60_000 });
@@ -254,13 +258,14 @@ describe("SQLite access-change delivery store", () => {
 		await h.grant("p1", editor);
 		await h.grant("p1", viewer);
 		expect((await drainAll(h.store)).enqueued).toBe(2);
-		expect(cursorPosition(h.database)).toBe(3);
+		expect(await cursorPosition(h.database)).toBe(3);
 		// External retention removes every audit row the cursor has passed.
-		h.database.run(`DELETE FROM ${AUDIT}`);
+		await sqlRun(h.database, `DELETE FROM ${AUDIT}`);
 		await insertAudit(h.executor, { id: "after-retention", subject: "viewer" });
-		const row = h.database
-			.query(`SELECT delivery_seq FROM ${AUDIT} WHERE event_id = 'after-retention'`)
-			.get() as { delivery_seq: number };
+		const row = (await sqlGet(
+			h.database,
+			`SELECT delivery_seq FROM ${AUDIT} WHERE event_id = 'after-retention'`,
+		)) as { delivery_seq: number };
 		expect(row.delivery_seq).toBe(4);
 		expect((await drainAll(h.store)).enqueued).toBe(1);
 	});
@@ -269,9 +274,7 @@ describe("SQLite access-change delivery store", () => {
 		const directory = temporaryDirectory();
 		try {
 			const path = join(directory.path, "delivery.sqlite");
-			const file = new Database(path);
-			file.run("PRAGMA journal_mode = WAL");
-			const h = await setup(file);
+			const h = await setup(path);
 			await h.initialize("p1");
 			await drainAll(h.store);
 			const writer = new Database(path);
@@ -282,13 +285,13 @@ describe("SQLite access-change delivery store", () => {
 VALUES ('held', ?, 'p1', 'user', 'owner', 'member.granted', 'user', 'editor', 0, 'held')`,
 				[contractTenant],
 			);
-			h.database.run("PRAGMA busy_timeout = 0");
+			await sqlRun(h.database, "PRAGMA busy_timeout = 0");
 			// The uncommitted row is invisible to the drain, which reads without the write lock.
 			expect((await drainAll(h.store)).enqueued).toBe(0);
 			writer.run("COMMIT");
 			writer.close();
 			expect((await drainAll(h.store)).enqueued).toBe(1);
-			h.database.close();
+			await h.database.close();
 		} finally {
 			directory.dispose();
 		}
@@ -300,10 +303,12 @@ VALUES ('held', ?, 'p1', 'user', 'owner', 'member.granted', 'user', 'editor', 0,
 		await h.grant("p1", editor);
 		await h.grant("p1", viewer);
 		expect(await drainAll(h.store)).toEqual({ enqueued: 2, caughtUp: true });
-		h.database.run("UPDATE hooks_access_cursor_v1 SET position_seq = 0");
+		await sqlRun(h.database, "UPDATE hooks_access_cursor_v1 SET position_seq = 0");
 		expect(await drainAll(h.store)).toEqual({ enqueued: 0, caughtUp: true });
-		expect(h.database.query(`SELECT count(*) AS count FROM ${QUEUE}`).get()).toEqual({ count: 2 });
-		h.database.run("UPDATE hooks_access_cursor_v1 SET position_seq = 0");
+		expect(await sqlGet(h.database, `SELECT count(*) AS count FROM ${QUEUE}`)).toEqual({
+			count: 2,
+		});
+		await sqlRun(h.database, "UPDATE hooks_access_cursor_v1 SET position_seq = 0");
 		expect(
 			await h.store.drain({ subscriptionId: "s1", tenantId: contractTenant, limit: 1 }),
 		).toEqual({ enqueued: 0, caughtUp: false });
@@ -315,14 +320,14 @@ VALUES ('held', ?, 'p1', 'user', 'owner', 'member.granted', 'user', 'editor', 0,
 			await insertAudit(h.executor, { id: `deleted-${index}`, action: "resource.deleted" });
 		const drain = () => h.store.drain({ subscriptionId: "s1", tenantId: contractTenant, limit: 2 });
 		expect(await drain()).toEqual({ enqueued: 0, caughtUp: false });
-		expect(cursorPosition(h.database)).toBe(2);
+		expect(await cursorPosition(h.database)).toBe(2);
 		expect(await drain()).toEqual({ enqueued: 0, caughtUp: false });
 		expect(await drain()).toEqual({ enqueued: 0, caughtUp: true });
-		expect(cursorPosition(h.database)).toBe(5);
+		expect(await cursorPosition(h.database)).toBe(5);
 		// Another tenant's rows are never read for this subscription.
 		await insertAudit(h.executor, { id: "foreign", tenantId: OTHER_TENANT });
 		expect(await drain()).toEqual({ enqueued: 0, caughtUp: true });
-		expect(cursorPosition(h.database)).toBe(5);
+		expect(await cursorPosition(h.database)).toBe(5);
 	});
 
 	test("claim, retry, dead-letter and requeue are fenced by the exact generation", async () => {
@@ -395,7 +400,7 @@ VALUES ('held', ?, 'p1', 'user', 'owner', 'member.granted', 'user', 'editor', 0,
 		const port = h.port();
 		const [claim] = await port.claim({ limit: 5, leaseMs: 60_000 });
 		if (!claim) throw new Error("expected a claim");
-		h.database.run(`UPDATE ${QUEUE} SET lease_until = 0`);
+		await sqlRun(h.database, `UPDATE ${QUEUE} SET lease_until = 0`);
 		expect(await port.acknowledge(claim.deliveryToken)).toBe(false);
 		expect(await port.retry(claim.deliveryToken, { delayMs: 0 })).toBe(false);
 		expect(await port.quarantine(claim.deliveryToken, { reason: "late" })).toBeUndefined();
@@ -409,13 +414,13 @@ VALUES ('held', ?, 'p1', 'user', 'owner', 'member.granted', 'user', 'editor', 0,
 		await h.initialize("p1");
 		await h.grant("p1", editor);
 		await drainAll(h.store);
-		const { event_id: eventId } = h.database.query(`SELECT event_id FROM ${QUEUE}`).get() as {
+		const { event_id: eventId } = (await sqlGet(h.database, `SELECT event_id FROM ${QUEUE}`)) as {
 			event_id: string;
 		};
 		const token = { environmentId: "env-test", eventId: `s1/${eventId}`, generation: "0" };
 		await expect(h.port().acknowledge(token)).rejects.toThrow(TypeError);
 		await expect(h.port().quarantine(token, { reason: "x" })).rejects.toThrow(TypeError);
-		expect(h.database.query(`SELECT delivered_at, dead_at FROM ${QUEUE}`).get()).toEqual({
+		expect(await sqlGet(h.database, `SELECT delivered_at, dead_at FROM ${QUEUE}`)).toEqual({
 			delivered_at: null,
 			dead_at: null,
 		});
@@ -434,9 +439,10 @@ VALUES ('held', ?, 'p1', 'user', 'owner', 'member.granted', 'user', 'editor', 0,
 		expect(one.deliveryToken.generation).toBe(two.deliveryToken.generation);
 		expect(await h.port("s2").acknowledge(one.deliveryToken)).toBe(false);
 		expect(await h.port("s2").retry(one.deliveryToken, { delayMs: 0 })).toBe(false);
-		const delivered = h.database
-			.query(`SELECT subscription_id FROM ${QUEUE} WHERE delivered_at IS NOT NULL`)
-			.all();
+		const delivered = await sqlAll(
+			h.database,
+			`SELECT subscription_id FROM ${QUEUE} WHERE delivered_at IS NOT NULL`,
+		);
 		expect(delivered).toEqual([]);
 		expect(await h.port("s2").acknowledge(two.deliveryToken)).toBe(true);
 	});
@@ -470,11 +476,10 @@ VALUES ('held', ?, 'p1', 'user', 'owner', 'member.granted', 'user', 'editor', 0,
 				.claim({ limit: 10, leaseMs: 60_000 }),
 		).toEqual([]);
 		expect(
-			h.database
-				.query(
-					"SELECT count(*) AS count FROM hooks_access_cursor_v1 WHERE resource_type = 'document'",
-				)
-				.get(),
+			await sqlGet(
+				h.database,
+				"SELECT count(*) AS count FROM hooks_access_cursor_v1 WHERE resource_type = 'document'",
+			),
 		).toEqual({ count: 0 });
 		// Its own tenant still gets it.
 		const [claim] = await h.port("crm").claim({ limit: 10, leaseMs: 60_000 });
@@ -532,7 +537,9 @@ VALUES ('held', ?, 'p1', 'user', 'owner', 'member.granted', 'user', 'editor', 0,
 		expect(await prune(0)).toBe(1);
 		expect(await prune(0)).toBe(0);
 		// The undelivered entry stays, and the drain never queues the pruned ones again.
-		expect(h.database.query(`SELECT count(*) AS count FROM ${QUEUE}`).get()).toEqual({ count: 1 });
+		expect(await sqlGet(h.database, `SELECT count(*) AS count FROM ${QUEUE}`)).toEqual({
+			count: 1,
+		});
 		expect((await drainAll(h.store)).enqueued).toBe(0);
 		const [next] = await port.claim({ limit: 5, leaseMs: 60_000 });
 		expect(next?.payload.resourceId).toBe("p1");
@@ -547,7 +554,7 @@ VALUES ('held', ?, 'p1', 'user', 'owner', 'member.granted', 'user', 'editor', 0,
 		const [claim] = await port.claim({ limit: 5, leaseMs: 60_000 });
 		expect(await port.retry(claim?.deliveryToken as never, { delayMs: 300_000 })).toBe(true);
 		expect(await port.claim({ limit: 5, leaseMs: 60_000 })).toEqual([]);
-		h.database.run(`UPDATE ${QUEUE} SET next_attempt_at = 0`);
+		await sqlRun(h.database, `UPDATE ${QUEUE} SET next_attempt_at = 0`);
 		expect((await port.claim({ limit: 5, leaseMs: 60_000 })).length).toBe(1);
 	});
 
@@ -617,14 +624,14 @@ VALUES ('held', ?, 'p1', 'user', 'owner', 'member.granted', 'user', 'editor', 0,
 		await h.initialize("p1");
 		await h.grant("p1", editor);
 		await drainAll(h.store);
-		h.database.run(`UPDATE ${QUEUE} SET dead_at = 1, dead_reason = ''`);
+		await sqlRun(h.database, `UPDATE ${QUEUE} SET dead_at = 1, dead_reason = ''`);
 		await expect(
 			h.store.inspectDeadLetters({ subscriptionId: "s1", tenantId: contractTenant, limit: 5 }),
 		).rejects.toBeInstanceOf(AccessChangeDeliveryError);
 
-		h.database.run(`UPDATE ${AUDIT} SET actor_id = '' WHERE action = 'member.granted'`);
+		await sqlRun(h.database, `UPDATE ${AUDIT} SET actor_id = '' WHERE action = 'member.granted'`);
 		await expect(drainAll(h.store, "s2")).rejects.toMatchObject({ code: "invalid-row" });
-		h.database.run("UPDATE hooks_access_subscription_v1 SET tenant_id = ''");
+		await sqlRun(h.database, "UPDATE hooks_access_subscription_v1 SET tenant_id = ''");
 		await expect(drainAll(h.store)).rejects.toMatchObject({ code: "invalid-row" });
 	});
 
@@ -635,11 +642,13 @@ VALUES ('held', ?, 'p1', 'user', 'owner', 'member.granted', 'user', 'editor', 0,
 		await h.grant("p2", editor);
 		await h.grant("p3", editor);
 		await drainAll(h.store);
-		const queued = h.database
-			.query(`SELECT event_id, resource_id FROM ${QUEUE} ORDER BY resource_id`)
-			.all() as { event_id: string; resource_id: string }[];
-		h.database.run(`UPDATE ${QUEUE} SET payload = '{"id":"x"}' WHERE resource_id = 'p1'`);
-		h.database.run(
+		const queued = (await sqlAll(
+			h.database,
+			`SELECT event_id, resource_id FROM ${QUEUE} ORDER BY resource_id`,
+		)) as { event_id: string; resource_id: string }[];
+		await sqlRun(h.database, `UPDATE ${QUEUE} SET payload = '{"id":"x"}' WHERE resource_id = 'p1'`);
+		await sqlRun(
+			h.database,
 			`UPDATE ${QUEUE} SET payload = replace(payload, ?, 'tenant-other') WHERE resource_id = 'p2'`,
 			[contractTenant],
 		);
@@ -655,7 +664,7 @@ VALUES ('held', ?, 'p1', 'user', 'owner', 'member.granted', 'user', 'editor', 0,
 			["p1", "dead-lettered: the stored entry does not decode", "member.granted"],
 			["p2", "dead-lettered: the stored entry does not decode", "member.granted"],
 		]);
-		h.database.run(`UPDATE ${QUEUE} SET kind = 'unknown' WHERE resource_id = 'p1'`);
+		await sqlRun(h.database, `UPDATE ${QUEUE} SET kind = 'unknown' WHERE resource_id = 'p1'`);
 		const listed = await h.store.inspectDeadLetters({
 			subscriptionId: "s1",
 			tenantId: contractTenant,
@@ -663,7 +672,7 @@ VALUES ('held', ?, 'p1', 'user', 'owner', 'member.granted', 'user', 'editor', 0,
 		});
 		expect(listed.find((entry) => entry.resourceId === "p1")?.kind).toBeUndefined();
 		// After every lease expires only the healthy entry comes back; the bad ones stay set aside.
-		h.database.run(`UPDATE ${QUEUE} SET lease_until = 0 WHERE delivered_at IS NULL`);
+		await sqlRun(h.database, `UPDATE ${QUEUE} SET lease_until = 0 WHERE delivered_at IS NULL`);
 		const again = await h.port().claim({ limit: 5, leaseMs: 60_000 });
 		expect(again.map((claim) => claim.payload.resourceId)).toEqual(["p3"]);
 		expect(queued.length).toBe(3);
@@ -674,9 +683,10 @@ VALUES ('held', ?, 'p1', 'user', 'owner', 'member.granted', 'user', 'editor', 0,
 		for (const id of ["p1", "p2", "p3"]) await h.initialize(id);
 		for (const id of ["p1", "p2", "p3"]) await h.grant(id, editor);
 		await drainAll(h.store);
-		h.database.run(`UPDATE ${QUEUE} SET event_id = '' WHERE resource_id = 'p1'`);
+		await sqlRun(h.database, `UPDATE ${QUEUE} SET event_id = '' WHERE resource_id = 'p1'`);
 		// A payload copied from another resource of the same tenant.
-		h.database.run(
+		await sqlRun(
+			h.database,
 			`UPDATE ${QUEUE} SET payload = replace(payload, '"resourceId":"p2"', '"resourceId":"p9"') WHERE resource_id = 'p2'`,
 		);
 		const port = h.port();
@@ -701,17 +711,17 @@ VALUES ('held', ?, 'p1', 'user', 'owner', 'member.granted', 'user', 'editor', 0,
 		await h.grant("p1", editor);
 		await h.grant("p2", editor);
 		await drainAll(h.store);
-		h.database.run(
+		await sqlRun(
+			h.database,
 			`UPDATE ${QUEUE} SET payload = '{"id":"x"}', claim_generation = 9223372036854775806 WHERE resource_id = 'p1'`,
 		);
 		const claims = await h.port().claim({ limit: 5, leaseMs: 60_000 });
 		expect(claims.map((claim) => claim.payload.resourceId)).toEqual(["p2"]);
 		expect(
-			h.database
-				.query(
-					`SELECT dead_at, CAST(claim_generation AS TEXT) AS generation FROM ${QUEUE} WHERE resource_id = 'p1'`,
-				)
-				.get(),
+			await sqlGet(
+				h.database,
+				`SELECT dead_at, CAST(claim_generation AS TEXT) AS generation FROM ${QUEUE} WHERE resource_id = 'p1'`,
+			),
 		).toEqual({ dead_at: null, generation: "9223372036854775807" });
 	});
 
@@ -741,9 +751,12 @@ VALUES ('held', ?, 'p1', 'user', 'owner', 'member.granted', 'user', 'editor', 0,
 		).toBe(false);
 		expect(await h.store.discardDeadLetter({ ...dead.token, tenantId: OTHER_TENANT })).toBe(false);
 		expect(await h.store.requeue({ ...dead.token, tenantId: OTHER_TENANT })).toBe(false);
-		h.database.run(`UPDATE ${QUEUE} SET lease_until = 9999999999999 WHERE dead_at IS NOT NULL`);
+		await sqlRun(
+			h.database,
+			`UPDATE ${QUEUE} SET lease_until = 9999999999999 WHERE dead_at IS NOT NULL`,
+		);
 		expect(await h.store.discardDeadLetter(dead.token)).toBe(false);
-		h.database.run(`UPDATE ${QUEUE} SET lease_until = NULL WHERE dead_at IS NOT NULL`);
+		await sqlRun(h.database, `UPDATE ${QUEUE} SET lease_until = NULL WHERE dead_at IS NOT NULL`);
 		expect(await h.store.discardDeadLetter(dead.token)).toBe(true);
 	});
 
@@ -753,15 +766,16 @@ VALUES ('held', ?, 'p1', 'user', 'owner', 'member.granted', 'user', 'editor', 0,
 		await h.grant("p1", editor);
 		await h.grant("p1", viewer);
 		await drainAll(h.store);
-		expect(cursorPosition(h.database)).toBe(3);
+		expect(await cursorPosition(h.database)).toBe(3);
 		// Retention removed the drained rows, then the counter row was lost.
-		h.database.run(`DELETE FROM ${AUDIT}`);
-		h.database.run("DELETE FROM hooks_access_position_v1");
+		await sqlRun(h.database, `DELETE FROM ${AUDIT}`);
+		await sqlRun(h.database, "DELETE FROM hooks_access_position_v1");
 		await applyAccessChangeDeliveryMigrations(h.executor, deliveryOptions);
 		await insertAudit(h.executor, { id: "after-repair", subject: "viewer" });
-		const row = h.database
-			.query(`SELECT delivery_seq FROM ${AUDIT} WHERE event_id = 'after-repair'`)
-			.get() as { delivery_seq: number };
+		const row = (await sqlGet(
+			h.database,
+			`SELECT delivery_seq FROM ${AUDIT} WHERE event_id = 'after-repair'`,
+		)) as { delivery_seq: number };
 		expect(row.delivery_seq).toBe(4);
 		expect((await drainAll(h.store)).enqueued).toBe(1);
 	});
@@ -787,12 +801,14 @@ VALUES ('held', ?, 'p1', 'user', 'owner', 'member.granted', 'user', 'editor', 0,
 		await h.initialize("p1");
 		await h.grant("p1", editor);
 		// Bound, but no project cursor yet.
-		h.database.run(
+		await sqlRun(
+			h.database,
 			"INSERT INTO hooks_access_subscription_v1 (environment_id, subscription_id, tenant_id) VALUES ('env-test', 's1', ?)",
 			[contractTenant],
 		);
-		let hook: (() => unknown) | undefined = () =>
-			h.database.run(
+		let hook: (() => unknown) | undefined = async () =>
+			await sqlRun(
+				h.database,
 				"INSERT INTO hooks_access_cursor_v1 (environment_id, subscription_id, resource_type, position_seq, audit_table, next_ordinal) VALUES ('env-test', 's1', 'project', 0, 'document_rolebook_audit', 1)",
 			);
 		const hooked: ParameterizedSqliteExecutor = {
@@ -881,23 +897,25 @@ VALUES ('held', ?, 'p1', 'user', 'owner', 'member.granted', 'user', 'editor', 0,
 
 	test("the position trigger reads the counter by key and updates the new row by its primary key", async () => {
 		const h = await setup();
-		const trigger = h.database
-			.query("SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = ?")
-			.get(`${AUDIT}_delivery_position`) as { sql: string };
+		const trigger = (await sqlGet(
+			h.database,
+			"SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = ?",
+			`${AUDIT}_delivery_position`,
+		)) as { sql: string };
 		// No aggregate over the audit table: the cost of an insert does not grow with history.
 		expect(trigger.sql).not.toMatch(/MAX\s*\(|COUNT\s*\(/i);
 		expect(trigger.sql).not.toMatch(/WHEN NEW\.delivery_seq IS NULL/i);
-		const plan = (sql: string) =>
-			(h.database.query(`EXPLAIN QUERY PLAN ${sql}`).all() as { detail: string }[])
+		const plan = async (sql: string) =>
+			((await sqlAll(h.database, `EXPLAIN QUERY PLAN ${sql}`)) as { detail: string }[])
 				.map((row) => row.detail)
 				.join("; ");
 		expect(
-			plan(
+			await plan(
 				`UPDATE ${AUDIT} SET delivery_seq = 1 WHERE tenant_id = 't' AND resource_id = 'r' AND event_id = 'e'`,
 			),
 		).toMatch(/USING (PRIMARY KEY|INDEX sqlite_autoindex)/);
 		expect(
-			plan(
+			await plan(
 				`UPDATE hooks_access_position_v1 SET last_seq = last_seq + 1 WHERE audit_table = '${AUDIT}'`,
 			),
 		).toMatch(/USING (PRIMARY KEY|INDEX sqlite_autoindex)/);
@@ -908,22 +926,23 @@ VALUES ('held', ?, 'p1', 'user', 'owner', 'member.granted', 'user', 'editor', 0,
 		await h.initialize("p1");
 		await h.grant("p1", editor);
 		await drainAll(h.store);
-		expect(cursorPosition(h.database)).toBe(2);
+		expect(await cursorPosition(h.database)).toBe(2);
 		await h.executor.query(
 			`INSERT INTO ${AUDIT} (event_id, tenant_id, resource_id, actor_type, actor_id, action, subject_type, subject_id, occurred_at, idempotency_key, delivery_seq)
 VALUES ('own', ?, 'p1', 'user', 'owner', 'member.granted', 'user', 'viewer', 0, 'own', 1)`,
 			[contractTenant],
 		);
-		const row = h.database
-			.query(`SELECT delivery_seq FROM ${AUDIT} WHERE event_id = 'own'`)
-			.get() as { delivery_seq: number };
+		const row = (await sqlGet(
+			h.database,
+			`SELECT delivery_seq FROM ${AUDIT} WHERE event_id = 'own'`,
+		)) as { delivery_seq: number };
 		expect(row.delivery_seq).toBe(3);
 		expect((await drainAll(h.store)).enqueued).toBe(1);
 	});
 
 	test("an insert fails rather than going unpositioned when its counter row is missing", async () => {
 		const h = await setup();
-		h.database.run("DELETE FROM hooks_access_position_v1");
+		await sqlRun(h.database, "DELETE FROM hooks_access_position_v1");
 		await expect(insertAudit(h.executor, { id: "lost" })).rejects.toThrow("position counter");
 	});
 
@@ -931,14 +950,12 @@ VALUES ('own', ?, 'p1', 'user', 'owner', 'member.granted', 'user', 'viewer', 0, 
 		const directory = temporaryDirectory();
 		try {
 			const path = join(directory.path, "busy.sqlite");
-			const file = new Database(path);
-			file.run("PRAGMA journal_mode = WAL");
-			const h = await setup(file);
+			const h = await setup(path);
 			await h.initialize("p1");
 			// Bind the subscription first: binding retries too, and would otherwise absorb the wait.
 			await drainAll(h.store, "busy");
 			await h.grant("p1", editor);
-			h.database.run("PRAGMA busy_timeout = 0");
+			await sqlRun(h.database, "PRAGMA busy_timeout = 0");
 			const writer = new Database(path);
 			writer.run("BEGIN IMMEDIATE");
 			setTimeout(() => {
@@ -948,7 +965,7 @@ VALUES ('own', ?, 'p1', 'user', 'owner', 'member.granted', 'user', 'viewer', 0, 
 			// The read finds the row without the lock; the queue write meets the held lock, retries,
 			// and commits once it is released.
 			expect((await drainAll(h.store, "busy")).enqueued).toBe(1);
-			h.database.close();
+			await h.database.close();
 		} finally {
 			directory.dispose();
 		}

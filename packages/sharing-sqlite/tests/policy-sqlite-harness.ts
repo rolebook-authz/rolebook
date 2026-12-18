@@ -42,19 +42,23 @@ const busyRetry = Object.freeze({ attempts: 80, backoffMs: () => 15 });
 export const policyResource = resource;
 
 export interface PolicyDatabase {
-	readonly database: Database;
+	/**
+	 * A connection of the test's own to the same file, never the executor's (file databases
+	 * only): an in-memory database is private to its executor.
+	 */
+	readonly database?: Database;
 	readonly executor: ParameterizedSqliteExecutor;
 	readonly resource: SqliteResourceDescriptor;
 	readonly projectTable: string;
 	readonly memberTable: string;
 	readonly auditTable: string;
-	dispose(): void;
+	dispose(): Promise<void>;
 }
 
 export interface PolicyFile {
 	readonly primary: PolicyDatabase;
 	readonly secondary: PolicyDatabase;
-	dispose(): void;
+	dispose(): Promise<void>;
 }
 
 function subjectEligible(
@@ -65,61 +69,63 @@ function subjectEligible(
 	return subject.type === "team" || eligibleIds.has(subject.id);
 }
 
-async function migrate(database: Database): Promise<ParameterizedSqliteExecutor> {
-	const executor = createBunSqliteExecutor(database);
+async function migrate(executor: ParameterizedSqliteExecutor): Promise<void> {
 	for (const statement of APPLICATION_SCHEMA) await executor.query(statement);
 	for (const migration of createResourceSharingMigrations(policyResource)) {
 		await executor.query(migration.sql);
 	}
 	await applyPolicyStoreMigrations(executor);
-	return executor;
 }
 
 export async function openMemoryPolicyDatabase(): Promise<PolicyDatabase> {
-	const database = new Database(":memory:");
-	const executor = await migrate(database);
+	const executor = createBunSqliteExecutor(":memory:");
+	await migrate(executor);
 	const tables = sharingTables(policyResource);
 	return {
-		database,
 		executor,
 		resource: policyResource,
 		projectTable: policyResource.table,
 		memberTable: tables.member,
 		auditTable: tables.audit,
-		dispose() {
-			database.close();
-		},
+		dispose: () => executor.close(),
 	};
 }
 
-/** Two connections to one WAL file, so a held write lock surfaces as SQLITE_BUSY. */
+/**
+ * Two executors, each on its own connection to one WAL file, so a held write lock surfaces as
+ * SQLITE_BUSY; and one connection of the test's own (`primary.database`) for its direct edits.
+ */
 export async function openFilePolicyDatabase(): Promise<PolicyFile> {
 	const directory = temporaryDirectory();
 	const path = join(directory.path, "policy.sqlite");
-	const primaryDatabase = new Database(path);
-	const secondaryDatabase = new Database(path);
-	primaryDatabase.run("PRAGMA journal_mode = WAL");
-	secondaryDatabase.run("PRAGMA journal_mode = WAL");
-	const primaryExecutor = await migrate(primaryDatabase);
-	const secondaryExecutor = createBunSqliteExecutor(secondaryDatabase);
+	const primaryExecutor = createBunSqliteExecutor(path);
+	const secondaryExecutor = createBunSqliteExecutor(path);
+	await migrate(primaryExecutor);
+	const own = new Database(path);
 	const tables = sharingTables(policyResource);
-	const view = (database: Database, executor: ParameterizedSqliteExecutor): PolicyDatabase => ({
-		database,
+	const view = (
+		executor: typeof primaryExecutor,
+		database: Database | undefined,
+	): PolicyDatabase => ({
+		...(database ? { database } : {}),
 		executor,
 		resource: policyResource,
 		projectTable: policyResource.table,
 		memberTable: tables.member,
 		auditTable: tables.audit,
-		dispose() {
-			database.close();
+		async dispose() {
+			await executor.close();
+			database?.close();
 		},
 	});
+	const primary = view(primaryExecutor, own);
+	const secondary = view(secondaryExecutor, undefined);
 	return {
-		primary: view(primaryDatabase, primaryExecutor),
-		secondary: view(secondaryDatabase, secondaryExecutor),
-		dispose() {
-			primaryDatabase.close();
-			secondaryDatabase.close();
+		primary,
+		secondary,
+		async dispose() {
+			await primary.dispose();
+			await secondary.dispose();
 			directory.dispose();
 		},
 	};
@@ -162,21 +168,23 @@ function sqlInteger(value: string): string {
 	return value;
 }
 
-function dropDigestEquality(database: Database): void {
-	database.run("PRAGMA foreign_keys = OFF");
-	database.run(`CREATE TABLE rolebook_policy_active_rebuild (
+async function dropDigestEquality(executor: ParameterizedSqliteExecutor): Promise<void> {
+	await executor.query("PRAGMA foreign_keys = OFF");
+	await executor.query(`CREATE TABLE rolebook_policy_active_rebuild (
   singleton INTEGER PRIMARY KEY NOT NULL CHECK (singleton = 1),
   generation INTEGER NOT NULL CHECK (generation >= 0),
   digest TEXT,
   activated_at INTEGER
 ) STRICT`);
-	database.run(
+	await executor.query(
 		`INSERT INTO rolebook_policy_active_rebuild (singleton, generation, digest, activated_at)
 SELECT singleton, generation, digest, activated_at FROM rolebook_policy_active`,
 	);
-	database.run("DROP TABLE rolebook_policy_active");
-	database.run("ALTER TABLE rolebook_policy_active_rebuild RENAME TO rolebook_policy_active");
-	database.run("PRAGMA foreign_keys = ON");
+	await executor.query("DROP TABLE rolebook_policy_active");
+	await executor.query(
+		"ALTER TABLE rolebook_policy_active_rebuild RENAME TO rolebook_policy_active",
+	);
+	await executor.query("PRAGMA foreign_keys = ON");
 }
 
 /** Store, fence, and versioned sharing for the policy contracts. */
@@ -431,15 +439,15 @@ export function policyStoreSqliteFactory(
 					if (input.generation !== undefined) {
 						const pointer = await store.readActivePointer();
 						if (pointer.digest === null && input.generation !== "0") {
-							dropDigestEquality(opened.database);
+							await dropDigestEquality(opened.executor);
 						}
-						opened.database.run(
+						await opened.executor.query(
 							`UPDATE rolebook_policy_active SET generation = ${sqlInteger(input.generation)} WHERE singleton = 1`,
 						);
 					}
 					for (const [tenantId, revision] of Object.entries(input.tenantRevisions ?? {})) {
 						if (!/^[A-Za-z0-9_-]+$/.test(tenantId)) throw new Error("invalid tenant");
-						opened.database.run(
+						await opened.executor.query(
 							`INSERT INTO rolebook_tenant_role_revision (tenant_id, revision) VALUES ('${tenantId}', ${sqlInteger(revision)})
 ON CONFLICT (tenant_id) DO UPDATE SET revision = excluded.revision`,
 						);

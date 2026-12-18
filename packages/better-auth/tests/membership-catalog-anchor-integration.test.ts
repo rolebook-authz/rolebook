@@ -9,7 +9,6 @@ import {
 	createResourceSharingMigrations,
 } from "@rolebook/sharing-postgres";
 import { applyResourceSharingMigrations } from "@rolebook/sharing-sqlite";
-import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
 import pg from "pg";
 import { captureBinding } from "../src/membership-binding-config.js";
 import type { BindingPgPool } from "../src/membership-binding.js";
@@ -27,6 +26,7 @@ import type { InspectionQuery } from "../src/membership-inspection-sqlite-metada
 import { createMembershipLedgerMigrator } from "../src/membership-ledger-migration.js";
 import { resolveTables } from "../src/tables.js";
 import { createScratchDatabase, requireSetupCapabilities, SETUP_CAPS } from "./pg-setup.js";
+import { onRolebookConnection } from "./sqlite-second-connection.js";
 
 requireSetupCapabilities("catalog and deployment anchor composition");
 const ledger = { deployment: "rb_deployment", families: "rb_family", bindings: "rb_binding" };
@@ -107,7 +107,9 @@ for (const mode of ["single", "membership-table"]) {
 			db.exec(
 				"CREATE TABLE items (tenant_id TEXT NOT NULL,id TEXT NOT NULL,version INTEGER NOT NULL,PRIMARY KEY(tenant_id,id))",
 			);
-			await applyResourceSharingMigrations(createBunSqliteExecutor(db), item as never);
+			await onRolebookConnection(db, (executor) =>
+				applyResourceSharingMigrations(executor, item as never),
+			);
 			const { anchor, catalog, header } = plans("sqlite", mode);
 			const q: InspectionQuery = async (sql, values) => {
 				expect(db.inTransaction).toBe(true);

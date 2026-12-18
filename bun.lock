@@ -181,6 +181,7 @@
         "@rolebook/sharing-postgres": "workspace:*",
         "@rolebook/sharing-sqlite": "workspace:*",
         "@types/pg": "^8.23.1",
+        "better-sqlite3": "13.2.0",
         "pg": "^8.23.1",
       },
       "peerDependencies": {

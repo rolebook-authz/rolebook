@@ -215,18 +215,19 @@ const DRIVERS = ["bun", "libsql", "worker"] as const;
 describe.each(DRIVERS)("governance SQL store on SQLite %s", (driver) => {
 	const directory = mkdtempSync(join(tmpdir(), "rolebook-governance-"));
 	const path = join(directory, "governance.sqlite");
+	// The test's own connection for direct edits; the executor opens its own.
 	const db = new Database(path);
 	db.exec("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON");
 	const client = createClient({ url: `file:${path}` });
+	const bun = driver === "bun" ? createBunSqliteExecutor(path) : undefined;
 	const executor: ParameterizedSqliteExecutor =
-		driver === "bun"
-			? createBunSqliteExecutor(db)
-			: driver === "worker"
-				? createBunSqliteQueryExecutorWithHost(
-						{ filename: path, maxConnections: 1 },
-						portWorkerHost(),
-					)
-				: createLibsqlExecutor(client);
+		bun ??
+		(driver === "worker"
+			? createBunSqliteQueryExecutorWithHost(
+					{ filename: path, maxConnections: 1 },
+					portWorkerHost(),
+				)
+			: createLibsqlExecutor(client));
 	const tablePrefix = "g";
 	let clockValue = 1_000;
 	const clock = () => clockValue;
@@ -240,6 +241,7 @@ describe.each(DRIVERS)("governance SQL store on SQLite %s", (driver) => {
 	});
 	afterAll(async () => {
 		if (isBunSqliteQueryExecutor(executor)) await executor.close();
+		await bun?.close();
 		client.close();
 		db.close();
 		rmSync(directory, { recursive: true, force: true });
@@ -940,14 +942,15 @@ describe.each(DRIVERS)("governance SQL store on SQLite %s", (driver) => {
 describe("SQLite governance schema drift and single-writer races", () => {
 	const directory = mkdtempSync(join(tmpdir(), "rolebook-governance-drift-"));
 	const path = join(directory, "drift.sqlite");
+	// The test's own connection for schema drift; each executor opens its own.
 	const db = new Database(path);
 	db.exec("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON");
-	const executor = createBunSqliteExecutor(db);
-	const second = new Database(path);
-	const secondExecutor = createBunSqliteExecutor(second);
-	afterAll(() => {
+	const executor = createBunSqliteExecutor(path);
+	const secondExecutor = createBunSqliteExecutor(path);
+	afterAll(async () => {
+		await executor.close();
+		await secondExecutor.close();
 		db.close();
-		second.close();
 		rmSync(directory, { recursive: true, force: true });
 	});
 	const create = (prefix: string) => {
@@ -1129,14 +1132,16 @@ describe("SQLite governance schema drift and single-writer races", () => {
 			await applySqliteGovernanceMigrations(executor, { tablePrefix: prefix });
 			const names = sqliteGovernanceTableNames(prefix);
 			const statement = drift(names);
-			db.exec(statement);
-			const attached = () =>
-				db
-					.query(
+			// TEMP objects belong to one connection: create the drift on the executor's own.
+			await executor.query(statement);
+			const attached = async () =>
+				(
+					await executor.query(
 						`SELECT name FROM main.sqlite_schema WHERE type IN ('trigger', 'table') AND name LIKE ? COLLATE NOCASE UNION ALL SELECT name FROM temp.sqlite_schema WHERE name LIKE ? COLLATE NOCASE`,
+						[`%${prefix}%_t`, `%${prefix}%`],
 					)
-					.all(`%${prefix}%_t`, `%${prefix}%`).length;
-			const before = attached();
+				).rows.length;
+			const before = await attached();
 			expect(before, label).toBeGreaterThan(0);
 			await expect(
 				assertSqliteGovernanceSchema(executor, { tablePrefix: prefix }),
@@ -1153,7 +1158,7 @@ describe("SQLite governance schema drift and single-writer races", () => {
 				label,
 			).rejects.toBeInstanceOf(SqliteGovernanceSchemaError);
 			// The migration neither dropped the attachment nor recreated anything.
-			expect(attached(), label).toBe(before);
+			expect(await attached(), label).toBe(before);
 		}
 	});
 

@@ -10,11 +10,12 @@ import {
 	HierarchyControlOutcome,
 } from "@rolebook/sharing/internal/transaction-runtime";
 import * as bun from "../dist/bun.js";
-import { isRetryableBusyError } from "../dist/index.js";
+import { isRetryableBusyError, withImmediateRetry } from "../dist/index.js";
 import {
 	isRecoverableRollbackOutcome,
 	LifecycleRollbackOutcome,
 	markRecoverableRollbackOutcome,
+	ReceiptRollbackOutcome,
 } from "../dist/sql.js";
 import {
 	driverConnection,
@@ -33,6 +34,7 @@ const driver = {
 const api = {
 	...bun,
 	isRetryableBusyError,
+	withImmediateRetry,
 	readers: {
 		isRetryableBusyError,
 		isRecoverableRollbackOutcome,
@@ -47,6 +49,7 @@ const SIGNALS = [
 	["HierarchyCommandOutcome", () => new HierarchyCommandOutcome({ status: "conflict" })],
 	["HierarchyControlOutcome", () => new HierarchyControlOutcome({ status: "conflict" })],
 	["GovernanceLockRestart", () => new GovernanceLockRestart("owner:k")],
+	["ReceiptRollbackOutcome", () => new ReceiptRollbackOutcome({ receipt: "verified" })],
 	[
 		"an object marked with markRecoverableRollbackOutcome",
 		() => {

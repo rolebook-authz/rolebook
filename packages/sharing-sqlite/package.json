@@ -44,7 +44,7 @@
 		"typecheck": "tsc -p tsconfig.json --noEmit",
 		"typecheck:tests": "tsc -p tsconfig.tests.json",
 		"test": "bun test tests",
-		"test:node": "node --test tests/executor-ownership.node.mjs tests/executor-factory-drivers.node.mjs",
+		"test:node": "node --test tests/executor-ownership.node.mjs tests/executor-factory-drivers.node.mjs tests/executor-path-form.node.mjs",
 		"bench:listing": "bun bench/listing-prefilter.bench.ts",
 		"test:coverage": "bun ../../.github/scripts/check-bun-version.ts && bun test tests --coverage ${ROLEBOOK_SQLITE_TEST_PARALLEL:+--parallel=$ROLEBOOK_SQLITE_TEST_PARALLEL}",
 		"verify": "bun run typecheck && bun run build && bun run typecheck:tests && bun run test:coverage",

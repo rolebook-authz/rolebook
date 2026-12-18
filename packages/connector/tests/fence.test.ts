@@ -163,174 +163,177 @@ function faultAfterCommit(hooks: MutationTransactionHooks): MutationTransactionH
 	};
 }
 
-describe.each(["bun", "libsql"] as const)("fenced changes on SQLite (%s)", (driver) => {
-	let harness: Harness | undefined;
-	afterEach(() => {
-		harness?.dispose();
-		harness = undefined;
-	});
-	async function open() {
-		harness = await openHarness({ driver });
-		const state = createSqlConnectorStateStore({
-			executor: harness.executor,
-			dialect: "sqlite",
-			environmentId: ENVIRONMENT,
+describe.each(["bun", "libsql", "better-sqlite3", "node:sqlite"] as const)(
+	"fenced changes on SQLite (%s)",
+	(driver) => {
+		let harness: Harness | undefined;
+		afterEach(async () => {
+			await harness?.dispose();
+			harness = undefined;
 		});
-		const options = optionsFor(harness.sharing, state, { clock: harness.clock });
-		const tenant = harness.sharing.forTenant({ tenantId: TENANT, actor: CONSOLE });
-		const plan = await planFence(options, tenant, "project");
-		if (!plan) throw new Error("the store and Sharing share one SQLite executor");
-		const internals = connectorSqlInternals(state);
-		if (!internals) throw new Error("a SQL store has internals");
-		const watermark = async () =>
-			(
-				await harness?.executor.query(
-					`SELECT committed_seq FROM ${internals.tables.watermark} WHERE environment_id = ?`,
-					[ENVIRONMENT],
-				)
-			)?.rows.map((row) => Number(row.committed_seq));
-		return { harness, state, options, plan, watermark };
-	}
+		async function open() {
+			harness = await openHarness({ driver });
+			const state = createSqlConnectorStateStore({
+				executor: harness.executor,
+				dialect: "sqlite",
+				environmentId: ENVIRONMENT,
+			});
+			const options = optionsFor(harness.sharing, state, { clock: harness.clock });
+			const tenant = harness.sharing.forTenant({ tenantId: TENANT, actor: CONSOLE });
+			const plan = await planFence(options, tenant, "project");
+			if (!plan) throw new Error("the store and Sharing share one SQLite executor");
+			const internals = connectorSqlInternals(state);
+			if (!internals) throw new Error("a SQL store has internals");
+			const watermark = async () =>
+				(
+					await harness?.executor.query(
+						`SELECT committed_seq FROM ${internals.tables.watermark} WHERE environment_id = ?`,
+						[ENVIRONMENT],
+					)
+				)?.rows.map((row) => Number(row.committed_seq));
+			return { harness, state, options, plan, watermark };
+		}
 
-	test("a change commits its receipt and the watermark in Sharing's own transaction", async () => {
-		const { harness, state, plan, watermark } = await open();
-		expect(plan.proof).toBe(false);
-		expect(plan.adapter.dialect).toBe("sqlite");
-		const admitted = await started(state, 1, harness.clock().getTime() + 60_000);
-		const seen = outcome();
-		const result = await plan.port.execute(
-			grant(DANA, "viewer", "fenced-1"),
-			fenceHooks(plan, admitted, budget, seen),
-		);
-		expect(result).toMatchObject({ ok: true, code: "APPLIED" });
-		const revision = (result as { sharingRevision: string }).sharingRevision;
-		expect(seen).toEqual({ revision, rejected: undefined });
-		expect(await state.readReceipt(admitted.commandId)).toMatchObject({
-			state: "committed",
-			outcome: revision,
-		});
-		expect(await watermark()).toEqual([1]);
-		expect(await state.highestCommittedSeq()).toBe(1);
-		expect(await harness.membership(DANA)).toBe("viewer");
-	});
-
-	test("a fault after beforeCommit rolls back the change, its receipt and the watermark", async () => {
-		const { harness, state, plan, watermark } = await open();
-		const admitted = await started(state, 1, harness.clock().getTime() + 60_000);
-		const audits = await harness.auditCount();
-		const error = await caught(
-			plan.port.execute(
-				grant(DANA, "viewer", "fault-1"),
-				faultAfterCommit(fenceHooks(plan, admitted, budget, outcome())),
-			),
-		);
-		expect((error as Error).message).toBe("injected fault after beforeCommit");
-		expect((await state.readReceipt(admitted.commandId))?.state).toBe("started");
-		expect(await watermark()).toEqual([]);
-		expect(await harness.membership(DANA)).toBeUndefined();
-		expect(await harness.auditCount()).toBe(audits);
-	});
-
-	test("a lower sequence that runs after a higher one committed rolls back stale", async () => {
-		const { harness, state, plan, watermark } = await open();
-		const expiresAt = harness.clock().getTime() + 60_000;
-		const lower = await started(state, 1, expiresAt);
-		const higher = await started(state, 2, expiresAt);
-		// The lower writer was paused before its transaction; the higher one commits first.
-		expect(
-			await plan.port.execute(
-				grant(DANA, "viewer", "higher"),
-				fenceHooks(plan, higher, budget, outcome()),
-			),
-		).toMatchObject({ ok: true });
-		const seen = outcome();
-		const error = await caught(
-			plan.port.execute(
-				changeRole(PRIYA, "viewer", "lower"),
-				fenceHooks(plan, lower, budget, seen),
-			),
-		);
-		expect(fenceRejection(error, seen)?.reason).toBe("stale");
-		expect(seen.revision).toBeUndefined();
-		expect(await harness.membership(PRIYA)).toBe("editor");
-		expect((await state.readReceipt(lower.commandId))?.state).toBe("started");
-		expect(await watermark()).toEqual([2]);
-	});
-
-	test("each hook refusal rolls the change back and is recognized as the fence's own", async () => {
-		const { harness, state, plan } = await open();
-		const now = harness.clock().getTime();
-		const refuse = async (
-			hooksPlan: FencePlan,
-			admitted: Admitted,
-			reason: FenceRejectedError["reason"],
-			subject = DANA,
-		) => {
+		test("a change commits its receipt and the watermark in Sharing's own transaction", async () => {
+			const { harness, state, plan, watermark } = await open();
+			expect(plan.proof).toBe(false);
+			expect(plan.adapter.dialect).toBe("sqlite");
+			const admitted = await started(state, 1, harness.clock().getTime() + 60_000);
 			const seen = outcome();
+			const result = await plan.port.execute(
+				grant(DANA, "viewer", "fenced-1"),
+				fenceHooks(plan, admitted, budget, seen),
+			);
+			expect(result).toMatchObject({ ok: true, code: "APPLIED" });
+			const revision = (result as { sharingRevision: string }).sharingRevision;
+			expect(seen).toEqual({ revision, rejected: undefined });
+			expect(await state.readReceipt(admitted.commandId)).toMatchObject({
+				state: "committed",
+				outcome: revision,
+			});
+			expect(await watermark()).toEqual([1]);
+			expect(await state.highestCommittedSeq()).toBe(1);
+			expect(await harness.membership(DANA)).toBe("viewer");
+		});
+
+		test("a fault after beforeCommit rolls back the change, its receipt and the watermark", async () => {
+			const { harness, state, plan, watermark } = await open();
+			const admitted = await started(state, 1, harness.clock().getTime() + 60_000);
+			const audits = await harness.auditCount();
 			const error = await caught(
-				hooksPlan.port.execute(
-					grant(subject, "viewer", `refused-${admitted.commandId}-${reason}`),
-					fenceHooks(hooksPlan, admitted, budget, seen),
+				plan.port.execute(
+					grant(DANA, "viewer", "fault-1"),
+					faultAfterCommit(fenceHooks(plan, admitted, budget, outcome())),
 				),
 			);
-			expect(error).toBeInstanceOf(FenceRejectedError);
-			expect(fenceRejection(error, seen)?.reason).toBe(reason);
-			expect(await harness.membership(subject)).toBeUndefined();
-		};
-		const live = await started(state, 1, now + 60_000);
-		// Not this admission: another payload hash, or a receipt that was never started.
-		await refuse(plan, { ...live, payloadHash: hash(999_999) }, "admission");
-		await refuse(plan, await started(state, 2, now + 60_000, "none"), "admission");
-		// Past the signed expiry plus the transaction deadline, by the writer's own clock.
-		await refuse(plan, await started(state, 3, now - MUTATION_TX_DEADLINE_MS - 1), "expired");
-		// Not the store's database, or a start recorded bounded that runs unbounded.
-		await refuse(
-			{ ...plan, store: { ...plan.store, executor: { query: plan.store.executor.query } } },
-			live,
-			"database",
-		);
-		await refuse({ ...plan, proof: true }, live, "database");
-	});
+			expect((error as Error).message).toBe("injected fault after beforeCommit");
+			expect((await state.readReceipt(admitted.commandId))?.state).toBe("started");
+			expect(await watermark()).toEqual([]);
+			expect(await harness.membership(DANA)).toBeUndefined();
+			expect(await harness.auditCount()).toBe(audits);
+		});
 
-	test("no proof of absence on SQLite, and no plan without a shared SQL store", async () => {
-		const { harness, state, options } = await open();
-		const params = {
-			commandId: "never_received",
-			tenantId: TENANT,
-			resource: PROJECT,
-			executeExpiresAt: new Date(
-				harness.clock().getTime() - LOOKUP_PROOF_DELAY_MS - 1,
-			).toISOString(),
-		};
-		expect(await proveAbsence(options, params, true)).toEqual({
-			found: false,
-			definitive: false,
+		test("a lower sequence that runs after a higher one committed rolls back stale", async () => {
+			const { harness, state, plan, watermark } = await open();
+			const expiresAt = harness.clock().getTime() + 60_000;
+			const lower = await started(state, 1, expiresAt);
+			const higher = await started(state, 2, expiresAt);
+			// The lower writer was paused before its transaction; the higher one commits first.
+			expect(
+				await plan.port.execute(
+					grant(DANA, "viewer", "higher"),
+					fenceHooks(plan, higher, budget, outcome()),
+				),
+			).toMatchObject({ ok: true });
+			const seen = outcome();
+			const error = await caught(
+				plan.port.execute(
+					changeRole(PRIYA, "viewer", "lower"),
+					fenceHooks(plan, lower, budget, seen),
+				),
+			);
+			expect(fenceRejection(error, seen)?.reason).toBe("stale");
+			expect(seen.revision).toBeUndefined();
+			expect(await harness.membership(PRIYA)).toBe("editor");
+			expect((await state.readReceipt(lower.commandId))?.state).toBe("started");
+			expect(await watermark()).toEqual([2]);
 		});
-		const memory = optionsFor(
-			harness.sharing,
-			createMemoryConnectorStateStore({ environmentId: ENVIRONMENT }),
-		);
-		expect(memory.stateSql).toBeUndefined();
-		expect(await proveAbsence(memory, params, true)).toEqual({
-			found: false,
-			definitive: false,
+
+		test("each hook refusal rolls the change back and is recognized as the fence's own", async () => {
+			const { harness, state, plan } = await open();
+			const now = harness.clock().getTime();
+			const refuse = async (
+				hooksPlan: FencePlan,
+				admitted: Admitted,
+				reason: FenceRejectedError["reason"],
+				subject = DANA,
+			) => {
+				const seen = outcome();
+				const error = await caught(
+					hooksPlan.port.execute(
+						grant(subject, "viewer", `refused-${admitted.commandId}-${reason}`),
+						fenceHooks(hooksPlan, admitted, budget, seen),
+					),
+				);
+				expect(error).toBeInstanceOf(FenceRejectedError);
+				expect(fenceRejection(error, seen)?.reason).toBe(reason);
+				expect(await harness.membership(subject)).toBeUndefined();
+			};
+			const live = await started(state, 1, now + 60_000);
+			// Not this admission: another payload hash, or a receipt that was never started.
+			await refuse(plan, { ...live, payloadHash: hash(999_999) }, "admission");
+			await refuse(plan, await started(state, 2, now + 60_000, "none"), "admission");
+			// Past the signed expiry plus the transaction deadline, by the writer's own clock.
+			await refuse(plan, await started(state, 3, now - MUTATION_TX_DEADLINE_MS - 1), "expired");
+			// Not the store's database, or a start recorded bounded that runs unbounded.
+			await refuse(
+				{ ...plan, store: { ...plan.store, executor: { query: plan.store.executor.query } } },
+				live,
+				"database",
+			);
+			await refuse({ ...plan, proof: true }, live, "database");
 		});
-		const tenant = harness.sharing.forTenant({ tenantId: TENANT, actor: CONSOLE });
-		expect(await planFence(memory, tenant, "project")).toBeUndefined();
-		// A tenant without the port, a type Sharing does not manage, or a store on another executor.
-		expect(await planFence(options, {}, "project")).toBeUndefined();
-		expect(await planFence(options, tenant, "invoice")).toBeUndefined();
-		const elsewhere = createSqlConnectorStateStore({
-			executor: { query: (sql, values) => harness.executor.query(sql, values) },
-			dialect: "sqlite",
-			environmentId: ENVIRONMENT,
+
+		test("no proof of absence on SQLite, and no plan without a shared SQL store", async () => {
+			const { harness, state, options } = await open();
+			const params = {
+				commandId: "never_received",
+				tenantId: TENANT,
+				resource: PROJECT,
+				executeExpiresAt: new Date(
+					harness.clock().getTime() - LOOKUP_PROOF_DELAY_MS - 1,
+				).toISOString(),
+			};
+			expect(await proveAbsence(options, params, true)).toEqual({
+				found: false,
+				definitive: false,
+			});
+			const memory = optionsFor(
+				harness.sharing,
+				createMemoryConnectorStateStore({ environmentId: ENVIRONMENT }),
+			);
+			expect(memory.stateSql).toBeUndefined();
+			expect(await proveAbsence(memory, params, true)).toEqual({
+				found: false,
+				definitive: false,
+			});
+			const tenant = harness.sharing.forTenant({ tenantId: TENANT, actor: CONSOLE });
+			expect(await planFence(memory, tenant, "project")).toBeUndefined();
+			// A tenant without the port, a type Sharing does not manage, or a store on another executor.
+			expect(await planFence(options, {}, "project")).toBeUndefined();
+			expect(await planFence(options, tenant, "invoice")).toBeUndefined();
+			const elsewhere = createSqlConnectorStateStore({
+				executor: { query: (sql, values) => harness.executor.query(sql, values) },
+				dialect: "sqlite",
+				environmentId: ENVIRONMENT,
+			});
+			expect(await planFence(optionsFor(harness.sharing, elsewhere), tenant, "project")).toBe(
+				undefined,
+			);
+			expect(state).toBeDefined();
 		});
-		expect(await planFence(optionsFor(harness.sharing, elsewhere), tenant, "project")).toBe(
-			undefined,
-		);
-		expect(state).toBeDefined();
-	});
-});
+	},
+);
 
 describe("fence rejections", () => {
 	test("only the rejection the hooks threw is the fence's own", () => {

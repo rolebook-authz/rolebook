@@ -38,7 +38,8 @@ describe.each([
 		`PRAGMA encoding="${encoding}"; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE encoding_anchor(value INTEGER)`,
 	);
 	const client = createClient({ url: `file:${path}` });
-	const executor = driver === "bun" ? createBunSqliteExecutor(db) : createLibsqlExecutor(client);
+	const bun = driver === "bun" ? createBunSqliteExecutor(path) : undefined;
+	const executor = bun ?? createLibsqlExecutor(client);
 	const actor = { type: "user", id: "actor" };
 	const owner = { type: "user", id: "owner" };
 	const scope = { tenantId: "tenant", actor };
@@ -204,7 +205,8 @@ describe.each([
 			managed: managedDescriptor,
 		});
 	});
-	afterAll(() => {
+	afterAll(async () => {
+		await bun?.close();
 		client.close();
 		db.close();
 		rmSync(directory, { recursive: true, force: true });

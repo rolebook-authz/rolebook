@@ -22,7 +22,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConsistencyUnavailableError } from "@rolebook/sharing";
 import { applyResourceSharingMigrations } from "@rolebook/sharing-sqlite";
-import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
 import { captureBinding } from "../src/membership-binding-config.js";
 import type { InspectionSqliteDatabase } from "../src/membership-inspection.js";
 import { planStructureInspection } from "../src/membership-structure-inspection-checks.js";
@@ -31,6 +30,7 @@ import {
 	type StructureInspection,
 } from "../src/membership-structure-inspection.js";
 import { resolveTables } from "../src/tables.js";
+import { onRolebookConnection, temporaryDatabasePath } from "./sqlite-second-connection.js";
 
 setDefaultTimeout(60_000);
 
@@ -101,17 +101,18 @@ const RESOURCE = (type: string) =>
 
 /** Real adapter migrations of `count` families (no source or ledger table anywhere). */
 async function migrated(count = 2, settings: Open = {}): Promise<Database> {
-	const db = new Database(settings.path ?? ":memory:", {
+	// A file, so Rolebook's executor can open its own connection to it.
+	const db = new Database(settings.path ?? temporaryDatabasePath(), {
 		safeIntegers: settings.safeIntegers ?? false,
 	});
 	db.exec("PRAGMA busy_timeout = 0");
 	if (settings.encoding !== undefined) db.exec(`PRAGMA encoding = '${settings.encoding}'`);
 	if (settings.path !== undefined) db.exec("PRAGMA journal_mode = WAL");
-	const executor = createBunSqliteExecutor(db);
-	for (const type of types(count)) {
-		db.exec((settings.resource ?? RESOURCE)(type));
-		await applyResourceSharingMigrations(executor, descriptor(type) as never);
-	}
+	for (const type of types(count)) db.exec((settings.resource ?? RESOURCE)(type));
+	await onRolebookConnection(db, async (executor) => {
+		for (const type of types(count))
+			await applyResourceSharingMigrations(executor, descriptor(type) as never);
+	});
 	return db;
 }
 

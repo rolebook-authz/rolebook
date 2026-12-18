@@ -1,4 +1,3 @@
-import { Database } from "bun:sqlite";
 import { afterAll, describe, expect, test } from "bun:test";
 import { definePolicy, type ResourceRef, trustedResource } from "@rolebook/core";
 import {
@@ -17,6 +16,7 @@ import { createGate } from "../../sharing-testkit/prototypes/access-page-consist
 import { observePages } from "../../sharing-testkit/prototypes/access-page-consistency/harness.js";
 import { SQLITE_CLOCK_MS } from "../src/authorization-clock.js";
 import { createBunSqliteQueryExecutor } from "../src/bun-query-executor.js";
+import { createBunSqliteExecutor } from "../src/bun.js";
 import {
 	applyResourceSharingMigrations,
 	type CreateSqliteSharingAdapterOptions,
@@ -27,7 +27,6 @@ import {
 } from "../src/index.js";
 import { createSqliteLocalIdentityProjection } from "../src/local-identity-projection.js";
 import { walFile } from "./bun-query-support.js";
-import { bunExecutor } from "./support.js";
 
 /*
  * ROLEBOOK-33 on a file-backed WAL database through the worker executor: a strict listing page
@@ -107,8 +106,7 @@ async function prepare(maxConnections = 2) {
 		`INSERT INTO member VALUES ('${TENANT}', 'alice')`,
 	]);
 	const executor = createBunSqliteQueryExecutor({ filename: file.filename, maxConnections });
-	const writerDatabase = new Database(file.filename);
-	const writer = bunExecutor(writerDatabase);
+	const writer = createBunSqliteExecutor(file.filename);
 	// Idempotent: a manual dispose removes its own afterAll entry, so nothing is closed twice.
 	let disposal: Promise<void> | undefined;
 	const dispose = (): Promise<void> => {
@@ -116,7 +114,7 @@ async function prepare(maxConnections = 2) {
 			const index = disposers.indexOf(dispose);
 			if (index >= 0) disposers.splice(index, 1);
 			await executor.close();
-			writerDatabase.close();
+			await writer.close();
 			file.dispose();
 		})();
 		return disposal;

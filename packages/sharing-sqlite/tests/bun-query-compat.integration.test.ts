@@ -71,7 +71,7 @@ async function openWorkerPolicyDatabase(): Promise<PolicyDatabase> {
 		projectTable: policyResource.table,
 		memberTable: tables.member,
 		auditTable: tables.audit,
-		dispose() {},
+		async dispose() {},
 	};
 }
 

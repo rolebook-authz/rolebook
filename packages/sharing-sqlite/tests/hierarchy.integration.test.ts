@@ -169,12 +169,8 @@ function open(
 	path: string,
 ): { executor: ParameterizedSqliteExecutor; close(): Promise<void> } {
 	if (driver === "bun") {
-		const database = new Database(path);
-		database.exec("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=0");
-		return {
-			executor: createBunSqliteExecutor(database),
-			close: async () => database.close(),
-		};
+		const executor = createBunSqliteExecutor(path);
+		return { executor, close: () => executor.close() };
 	}
 	if (driver === "libsql") {
 		const client = createClient({ url: `file:${path}` });

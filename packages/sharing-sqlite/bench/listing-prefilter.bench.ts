@@ -1,4 +1,3 @@
-import { Database } from "bun:sqlite";
 import { definePolicy, trustedResource } from "@rolebook/core";
 import {
 	createHmacInvitationTokens,
@@ -21,9 +20,8 @@ const benchResource = {
 		}),
 };
 
-const database = new Database(":memory:");
-for (const statement of APPLICATION_SCHEMA) database.run(statement);
-const executor = createBunSqliteExecutor(database);
+const executor = createBunSqliteExecutor(":memory:");
+for (const statement of APPLICATION_SCHEMA) await executor.query(statement);
 await applyResourceSharingMigrations(executor, benchResource);
 
 const counts = { listCandidatesCalls: 0, hydrated: 0 };
@@ -114,25 +112,21 @@ const sharing = createSharing({
 	invitationTokens: createHmacInvitationTokens(generateInvitationTokenKey()),
 });
 
-const insertProject = database.prepare(
-	"INSERT INTO project (workspace_id, id, version, visibility) VALUES ('bench', ?, '1', 'private')",
-);
-const insertOwner = database.prepare(
-	`INSERT INTO "project_rolebook_owner" (tenant_id, resource_id, subject_type, subject_id, created_at, created_by_type, created_by_id, incarnation_id) VALUES ('bench', ?, 'user', 'owner', 0, 'user', 'owner', ?)`,
-);
-const insertMember = database.prepare(
-	`INSERT INTO "project_rolebook_member" (tenant_id, resource_id, subject_type, subject_id, role, created_at, created_by_type, created_by_id, expires_at) VALUES ('bench', ?, 'user', 'heavy', ?, 0, 'user', 'owner', NULL)`,
-);
+const insertProject =
+	"INSERT INTO project (workspace_id, id, version, visibility) VALUES ('bench', ?, '1', 'private')";
+const insertOwner = `INSERT INTO "project_rolebook_owner" (tenant_id, resource_id, subject_type, subject_id, created_at, created_by_type, created_by_id, incarnation_id) VALUES ('bench', ?, 'user', 'owner', 0, 'user', 'owner', ?)`;
+const insertMember = `INSERT INTO "project_rolebook_member" (tenant_id, resource_id, subject_type, subject_id, role, created_at, created_by_type, created_by_id, expires_at) VALUES ('bench', ?, 'user', 'heavy', ?, 0, 'user', 'owner', NULL)`;
 
 const seedStarted = performance.now();
-database.transaction(() => {
+await executor.transaction({ behavior: "immediate" }, async (transaction) => {
 	for (let index = 0; index < N; index += 1) {
 		const id = `r${String(index).padStart(6, "0")}`;
-		insertProject.run(id);
-		insertOwner.run(id, `inc-${id}`);
-		if (index < 50_000) insertMember.run(id, index % 500 === 0 ? "editor" : "viewer");
+		await transaction.query(insertProject, [id]);
+		await transaction.query(insertOwner, [id, `inc-${id}`]);
+		if (index < 50_000)
+			await transaction.query(insertMember, [id, index % 500 === 0 ? "editor" : "viewer"]);
 	}
-})();
+});
 console.log(JSON.stringify({ scenario: "seed", totalMs: performance.now() - seedStarted }));
 
 function percentile(samples: readonly number[], percent: number): number {

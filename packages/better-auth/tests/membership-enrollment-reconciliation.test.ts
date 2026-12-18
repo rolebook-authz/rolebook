@@ -21,7 +21,6 @@ import {
 	applyResourceSharingMigrations,
 	createSqliteSharingAdapter,
 } from "@rolebook/sharing-sqlite";
-import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
 import { createBunSqliteQueryExecutor } from "@rolebook/sharing-sqlite/bun-query";
 import pg from "pg";
 import { captureBinding } from "../src/membership-binding-config.js";
@@ -48,6 +47,7 @@ import { createScratchDatabase, requireSetupCapabilities, SETUP_CAPS } from "./p
 
 import { created, ledger, MiB, replay } from "./membership-enrollment-fixtures.js";
 import { dropScratchDatabase } from "./membership-reconciliation-fixtures.js";
+import { onRolebookConnection } from "./sqlite-second-connection.js";
 
 setDefaultTimeout(60_000);
 requireSetupCapabilities("membership enrollment and reconciliation");
@@ -188,7 +188,10 @@ async function enrolled(
 		await query(
 			`CREATE TABLE ${resource}${type}s (tenant_id TEXT NOT NULL,id TEXT NOT NULL,version TEXT NOT NULL,PRIMARY KEY(tenant_id,id))`,
 		);
-		if (db) await applyResourceSharingMigrations(createBunSqliteExecutor(db), descriptor as never);
+		if (db)
+			await onRolebookConnection(db, (executor) =>
+				applyResourceSharingMigrations(executor, descriptor as never),
+			);
 		if (sql)
 			await applyPostgresMigrations(sql, createResourceSharingMigrations(descriptor as never), {
 				attempts: 1,

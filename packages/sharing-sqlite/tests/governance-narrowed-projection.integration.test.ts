@@ -33,6 +33,7 @@ import {
 	type ParameterizedSqliteExecutor,
 	type SqliteEligibilityFence,
 } from "../src/index.js";
+import { retainedHandleForFaultInjection } from "./fixtures/retained-handle.mjs";
 
 const at = new Date("2026-11-16T12:00:00.000Z");
 const owner = { type: "user", id: "owner" } as const;
@@ -555,7 +556,10 @@ test("every projection read and lock names the plan, and malformed rows elsewher
 	database.exec("PRAGMA busy_timeout=0");
 	const noted: Noted[] = [];
 	instrument(database, noted);
-	const executor = createBunSqliteExecutor(database);
+	const executor = createBunSqliteExecutor(
+		// Fault injection: the test keeps the handle (see retained-handle.mjs).
+		() => retainedHandleForFaultInjection(database),
+	);
 	try {
 		const fixture = await governedFixture(executor);
 		seedUnrelated(path, 5_000);
@@ -644,7 +648,10 @@ test("a plan that grows after the lock restarts with the union locked first, wit
 	database.exec("PRAGMA busy_timeout=0");
 	const noted: Noted[] = [];
 	instrument(database, noted);
-	const executor = createBunSqliteExecutor(database);
+	const executor = createBunSqliteExecutor(
+		// Fault injection: the test keeps the handle (see retained-handle.mjs).
+		() => retainedHandleForFaultInjection(database),
+	);
 	try {
 		const fixture = await governedFixture(executor);
 		const attempts = () => noted.filter((item) => /^\s*begin/i.test(item.sql)).length;

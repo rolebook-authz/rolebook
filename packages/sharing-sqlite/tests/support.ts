@@ -1,4 +1,3 @@
-import { Database } from "bun:sqlite";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -22,6 +21,8 @@ import { createSqliteHierarchyStore, HIERARCHY_CONTROL_PREFIX } from "../src/hie
 import {
 	applyPolicyStoreMigrations,
 	type ParameterizedSqliteExecutor,
+	type SqlRow,
+	type SqlValue,
 	type SqliteResourceDescriptor,
 } from "../src/index.js";
 import { applyPolicyCatalogRegistration } from "../src/policy-catalog.js";
@@ -80,12 +81,128 @@ export function hierarchyFamily(type: string, hierarchyControl?: { readonly pref
 	};
 }
 
-export function memoryDatabase(): Database {
-	return new Database(":memory:");
+/** A private in-memory database, reached only through the returned executor. */
+export function memoryExecutor() {
+	return createBunSqliteExecutor(":memory:");
 }
 
-export function applyStatements(database: Database, statements: readonly string[]): void {
-	for (const statement of statements) database.run(statement);
+export async function applyStatements(
+	executor: ParameterizedSqliteExecutor,
+	statements: readonly string[],
+): Promise<void> {
+	for (const statement of statements) await executor.query(statement);
+}
+
+type Bound = SqlValue | readonly SqlValue[];
+const bound = (values: readonly Bound[]): SqlValue[] =>
+	values.length === 1 && Array.isArray(values[0])
+		? [...(values[0] as readonly SqlValue[])]
+		: (values as SqlValue[]);
+
+/**
+ * Through the executor, as bun's `Database.run(sql, ...values)` would run it: without values every
+ * statement of a script runs, one at a time; with values, the one statement.
+ */
+export async function sqlRun(
+	executor: ParameterizedSqliteExecutor,
+	sql: string,
+	...values: Bound[]
+): Promise<{ readonly changes: number }> {
+	const parameters = bound(values);
+	if (parameters.length > 0) return { changes: (await executor.query(sql, parameters)).rowCount };
+	let changes = 0;
+	for (const statement of splitStatements(sql))
+		changes = (await executor.query(statement)).rowCount;
+	return { changes };
+}
+
+/** Every row, as bun's `query(sql).all(...values)` would return them. */
+export async function sqlAll<T = SqlRow>(
+	executor: ParameterizedSqliteExecutor,
+	sql: string,
+	...values: Bound[]
+): Promise<T[]> {
+	return (await executor.query(sql, bound(values))).rows as T[];
+}
+
+/** The first row or null, as bun's `query(sql).get(...values)` would return it. */
+export async function sqlGet<T = SqlRow>(
+	executor: ParameterizedSqliteExecutor,
+	sql: string,
+	...values: Bound[]
+): Promise<T | null> {
+	return ((await executor.query(sql, bound(values))).rows[0] as T | undefined) ?? null;
+}
+
+/**
+ * Every statement of a script, one at a time: a prepared statement runs only the first statement
+ * of its SQL, so the executor never runs a script whole. A chunk ending in `;` that is not yet a
+ * complete statement (a trigger body) is joined with the next one.
+ */
+export async function sqlExec(
+	executor: ParameterizedSqliteExecutor,
+	script: string,
+): Promise<void> {
+	for (const statement of splitStatements(script)) await executor.query(statement);
+}
+
+/**
+ * Splits a script at the semicolons that end a statement, lexically, as `sqlite3_complete()`
+ * reads it: semicolons inside quotes, identifiers in brackets or comments do not end one, and in
+ * `CREATE [TEMP] TRIGGER` only a semicolon after `END` does.
+ */
+export function splitStatements(script: string): string[] {
+	const statements: string[] = [];
+	let start = 0;
+	let words: string[] = [];
+	let i = 0;
+	const push = (end: number) => {
+		const statement = script.slice(start, end).trim();
+		if (statement !== "") statements.push(statement);
+		start = end + 1;
+		words = [];
+	};
+	const trigger = () => {
+		const [first, second, third] = words;
+		return (
+			first === "CREATE" &&
+			(second === "TRIGGER" ||
+				((second === "TEMP" || second === "TEMPORARY") && third === "TRIGGER"))
+		);
+	};
+	while (i < script.length) {
+		const c = script[i] as string;
+		if (c === "'" || c === '"' || c === "`") {
+			const close = script.indexOf(c, i + 1);
+			i = close < 0 ? script.length : close + 1;
+			// A doubled quote continues the same literal; the loop sees it as a new one.
+			words.push("");
+		} else if (c === "[") {
+			const close = script.indexOf("]", i + 1);
+			i = close < 0 ? script.length : close + 1;
+			words.push("");
+		} else if (c === "-" && script[i + 1] === "-") {
+			const close = script.indexOf("\n", i);
+			i = close < 0 ? script.length : close + 1;
+		} else if (c === "/" && script[i + 1] === "*") {
+			const close = script.indexOf("*/", i + 2);
+			i = close < 0 ? script.length : close + 2;
+		} else if (c === ";") {
+			if (!trigger() || words.at(-1) === "END") push(i);
+			else words.push(";");
+			i += 1;
+		} else if (/[A-Za-z_]/.test(c)) {
+			let j = i;
+			while (j < script.length && /[A-Za-z0-9_$]/.test(script[j] as string)) j += 1;
+			words.push(script.slice(i, j).toUpperCase());
+			i = j;
+		} else {
+			if (!/\s/.test(c)) words.push(c);
+			i += 1;
+		}
+	}
+	push(script.length);
+	return statements;
 }
 
 /**
@@ -100,10 +217,6 @@ export function temporaryDirectory(): { readonly path: string; dispose(): void }
 		path,
 		dispose: () => rmSync(path, { recursive: true, force: true }),
 	};
-}
-
-export function bunExecutor(database: Database) {
-	return createBunSqliteExecutor(database);
 }
 
 export class ContractClock implements SharingClock {

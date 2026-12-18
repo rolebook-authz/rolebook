@@ -184,13 +184,11 @@ VALUES (?, 'user', 'ada', 1, 1, ?, '[]', '{}', NULL)`,
 	);
 	adminDb.close();
 
-	const inProcessDatabase = options.inProcess ? new Database(path) : undefined;
-	const queryExecutor = inProcessDatabase
+	const inProcessExecutor = options.inProcess ? createBunSqliteExecutor(path) : undefined;
+	const queryExecutor = inProcessExecutor
 		? undefined
 		: createBunSqliteQueryExecutor({ filename: path, maxConnections: 1 });
-	const executor =
-		queryExecutor ??
-		createBunSqliteExecutor(inProcessDatabase as Database, { allowBusyTimeout: true });
+	const executor = queryExecutor ?? (inProcessExecutor as NonNullable<typeof inProcessExecutor>);
 	await applyPolicyCatalogRegistration(executor, {
 		policyStore: { tablePrefix: "rolebook" },
 		controlPrefixes: [tables.prefix],
@@ -320,7 +318,7 @@ VALUES (?, 'user', 'ada', 1, 1, ?, '[]', '{}', NULL)`,
 		facadeFor,
 		async close() {
 			if (queryExecutor) await queryExecutor.close();
-			else inProcessDatabase?.close();
+			else await inProcessExecutor?.close();
 		},
 	};
 }

@@ -55,6 +55,7 @@ import {
 	type ProtectedUpdateGuard,
 	ProtectedWriteDeniedError,
 } from "../src/index.js";
+import { retainedHandleForFaultInjection } from "./fixtures/retained-handle.mjs";
 import { hierarchyFamily } from "./support.js";
 
 const directories: string[] = [];
@@ -1441,7 +1442,10 @@ test("a flat managed batch proves the writer barrier and graph absence before th
 			return database.inTransaction;
 		},
 	};
-	const executor = createBunSqliteExecutor(traced);
+	const executor = createBunSqliteExecutor(
+		// Fault injection: the test keeps the handle (see retained-handle.mjs).
+		() => retainedHandleForFaultInjection(traced),
+	);
 	const flatPolicy = definePolicy({
 		resources: {
 			tenant_admin: { actions: [...graphActions] },

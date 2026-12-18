@@ -61,7 +61,7 @@ export async function scenario(
 		async dispose() {
 			await state.connector.stop();
 			await state.cloud.stop();
-			harness.dispose();
+			await harness.dispose();
 		},
 	};
 	state.connector = watch(connectorFor(harness, state.cloud.url, [key], options.overrides));

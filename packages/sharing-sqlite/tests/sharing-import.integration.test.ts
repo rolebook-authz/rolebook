@@ -7,11 +7,12 @@ import {
 	importSharingResourcesInTransaction,
 	rollbackSharingImportInTransaction,
 } from "../src/index.js";
-import { bunExecutor, memoryDatabase } from "./support.js";
+import { memoryExecutor, sqlAll, sqlExec, sqlRun } from "./support.js";
 test("reviewed import and rollback use one immediate transaction per resource", async () => {
-	using db = memoryDatabase();
-	const executor = bunExecutor(db);
-	db.exec(
+	const db = memoryExecutor();
+	const executor = db;
+	await sqlExec(
+		db,
 		"CREATE TABLE document(tenant TEXT NOT NULL,id TEXT NOT NULL,version TEXT NOT NULL,PRIMARY KEY(tenant,id)); INSERT INTO document VALUES ('org','book','1'),('org','other','1')",
 	);
 	const resource = {
@@ -40,14 +41,13 @@ test("reviewed import and rollback use one immediate transaction per resource", 
 		(cmd, fence) => importSharingResourcesInTransaction(adapter, cmd, fence),
 		(cmd, fence) => rollbackSharingImportInTransaction(adapter, cmd, fence),
 		async (n) => {
-			db.query("UPDATE document SET rolebook_sharing_revision=?").run(n);
+			await sqlRun(db, "UPDATE document SET rolebook_sharing_revision=?", n);
 		},
 	);
-	const events = db
-		.query(
-			"SELECT action,subject_id,source,actor_id,plan_digest FROM doc_rolebook_audit WHERE resource_id='book' ORDER BY action",
-		)
-		.all();
+	const events = await sqlAll(
+		db,
+		"SELECT action,subject_id,source,actor_id,plan_digest FROM doc_rolebook_audit WHERE resource_id='book' ORDER BY action",
+	);
 	expect(events).toEqual([
 		{
 			action: "member.granted",
@@ -78,6 +78,6 @@ test("reviewed import and rollback use one immediate transaction per resource", 
 			plan_digest: expect.stringMatching(/^[0-9a-f]{64}$/),
 		},
 	]);
-	db.exec("ALTER TABLE doc_rolebook_import_receipt RENAME COLUMN digest TO broken");
+	await sqlExec(db, "ALTER TABLE doc_rolebook_import_receipt RENAME COLUMN digest TO broken");
 	await expect(applyResourceSharingMigrations(executor, resource)).rejects.toThrow();
 });

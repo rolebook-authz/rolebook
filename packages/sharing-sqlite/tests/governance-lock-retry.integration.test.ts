@@ -23,6 +23,7 @@ import {
 	createSqlitePolicyStore,
 	createSqliteSharingAdapter,
 } from "../src/index.js";
+import { retainedHandleForFaultInjection } from "./fixtures/retained-handle.mjs";
 import { governanceRequestIds } from "./governance-request-fixture.js";
 import { APPLICATION_SCHEMA, hierarchyFamily, resource } from "./support.js";
 
@@ -217,7 +218,10 @@ async function run(mode: "once" | "always") {
 	for (const statement of APPLICATION_SCHEMA) database.run(statement);
 	database.run(dossier.schema);
 	const shifts = instrument(database, noted, mode);
-	const executor = createBunSqliteExecutor(database);
+	const executor = createBunSqliteExecutor(
+		// Fault injection: the test keeps the handle (see retained-handle.mjs).
+		() => retainedHandleForFaultInjection(database),
+	);
 	try {
 		for (const migration of createResourceSharingMigrations(resource))
 			await executor.query(migration.sql);
@@ -491,7 +495,10 @@ async function runPhysical() {
 		"CREATE TABLE document (workspace_id TEXT NOT NULL, id TEXT NOT NULL, version TEXT NOT NULL, visibility TEXT NOT NULL, PRIMARY KEY (workspace_id, id))",
 	);
 	const state = instrument(database, noted, "once");
-	const executor = createBunSqliteExecutor(database);
+	const executor = createBunSqliteExecutor(
+		// Fault injection: the test keeps the handle (see retained-handle.mjs).
+		() => retainedHandleForFaultInjection(database),
+	);
 	const projectAllows = [
 		{ effect: "allow" as const, permission: "project:read" },
 		{ effect: "allow" as const, permission: "project:manage_members" },

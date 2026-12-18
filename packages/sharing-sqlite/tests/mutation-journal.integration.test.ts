@@ -133,15 +133,15 @@ describe.each(["bun", "libsql", "worker"] as const)(
 		const db = new Database(path);
 		db.exec("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON");
 		const client = createClient({ url: `file:${path}` });
+		const bun = driver === "bun" ? createBunSqliteExecutor(path) : undefined;
 		const executor =
-			driver === "bun"
-				? createBunSqliteExecutor(db)
-				: driver === "worker"
-					? createBunSqliteQueryExecutorWithHost(
-							{ filename: path, maxConnections: 1 },
-							portWorkerHost(),
-						)
-					: createLibsqlExecutor(client);
+			bun ??
+			(driver === "worker"
+				? createBunSqliteQueryExecutorWithHost(
+						{ filename: path, maxConnections: 1 },
+						portWorkerHost(),
+					)
+				: createLibsqlExecutor(client));
 		const prefix = "c2j";
 		const journal = createMutationJournal(prefix);
 		const tx = <T>(work: Parameters<typeof executor.transaction<T>>[1]) =>
@@ -152,6 +152,7 @@ describe.each(["bun", "libsql", "worker"] as const)(
 		});
 		afterAll(async () => {
 			if (isBunSqliteQueryExecutor(executor)) await executor.close();
+			await bun?.close();
 			client.close();
 			db.close();
 			rmSync(directory, { recursive: true, force: true });

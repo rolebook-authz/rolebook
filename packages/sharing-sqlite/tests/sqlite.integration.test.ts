@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { createClient } from "@libsql/client";
@@ -10,6 +10,7 @@ import {
 } from "@rolebook/sharing";
 import {
 	createBunSqliteExecutor,
+	type OwnedExecutor,
 	SqliteCleanupFailedError,
 	SqliteExecutorRetiredError,
 } from "../src/bun.js";
@@ -30,11 +31,15 @@ import {
 } from "../src/index.js";
 import { createLibsqlExecutor } from "../src/libsql.js";
 import { utf16UnitCountSql } from "../src/reads.js";
+import { retainedHandleForFaultInjection } from "./fixtures/retained-handle.mjs";
 import {
 	APPLICATION_SCHEMA,
 	applyStatements,
-	memoryDatabase,
+	memoryExecutor,
 	resource,
+	sqlAll,
+	sqlGet,
+	sqlRun,
 	temporaryDirectory,
 } from "./support.js";
 
@@ -50,21 +55,19 @@ const membershipFence = createSqliteMembershipEligibilityFence({
 });
 
 interface Setup {
-	readonly database: Database;
-	readonly executor: ParameterizedSqliteExecutor;
+	readonly executor: OwnedExecutor;
 	readonly adapter: SqliteSharingAdapter;
 }
 
 async function setup(
-	options: { readonly database?: Database; readonly clock?: { now(): Date } } = {},
+	options: { readonly executor?: OwnedExecutor; readonly clock?: { now(): Date } } = {},
 ): Promise<Setup> {
-	const database = options.database ?? memoryDatabase();
-	applyStatements(database, APPLICATION_SCHEMA);
-	const executor = createBunSqliteExecutor(database);
+	const executor = options.executor ?? memoryExecutor();
+	await applyStatements(executor, APPLICATION_SCHEMA);
 	await applyResourceSharingMigrations(executor, resource);
 	for (const tenant of ["tenant-a", "tenant-b"]) {
 		for (const subject of [owner, viewer, invitee]) {
-			database.run("INSERT INTO member (organization_id, user_id) VALUES (?, ?)", [
+			await executor.query("INSERT INTO member (organization_id, user_id) VALUES (?, ?)", [
 				tenant,
 				subject.id,
 			]);
@@ -76,7 +79,7 @@ async function setup(
 		lockEligibleSubjects: membershipFence,
 		...(options.clock ? { clock: options.clock } : {}),
 	});
-	return { database, executor, adapter };
+	return { executor, adapter };
 }
 
 async function seed(
@@ -130,15 +133,23 @@ function request(
 	};
 }
 
-function count(database: Database, sql: string): number {
-	return Number((database.query(sql).get() as { count: number }).count);
+async function count(executor: ParameterizedSqliteExecutor, sql: string): Promise<number> {
+	return Number((await sqlGet<{ count: number }>(executor, sql))?.count);
+}
+
+/**
+ * The connection is outside any transaction: a bare query is refused inside a transaction the
+ * executor did not begin (5d), so one that succeeds shows that none is open.
+ */
+async function expectOutsideTransaction(executor: ParameterizedSqliteExecutor): Promise<void> {
+	expect(await sqlGet(executor, "SELECT 1 AS outside")).toEqual({ outside: 1 });
 }
 
 describe("SQLite integration", () => {
 	test("flat gate SQL failure rolls back its writes and returns governance_required", async () => {
 		const sqlite = await setup();
 		await seed(sqlite);
-		sqlite.database.run("CREATE TABLE gate_probe (n INTEGER)");
+		await sqlRun(sqlite.executor, "CREATE TABLE gate_probe (n INTEGER)");
 		const guarded = createSqliteSharingAdapter({
 			resource,
 			executor: sqlite.executor,
@@ -161,7 +172,7 @@ describe("SQLite integration", () => {
 				}),
 			),
 		).toEqual({ status: "invalid", reason: "governance_required" });
-		expect(count(sqlite.database, "SELECT count(*) AS count FROM gate_probe")).toBe(0);
+		expect(await count(sqlite.executor, "SELECT count(*) AS count FROM gate_probe")).toBe(0);
 	});
 	test("checks invitation expiry with the database clock at consumption instead of a client timestamp", async () => {
 		const sqlite = await setup();
@@ -220,9 +231,10 @@ describe("SQLite integration", () => {
 		});
 		// Only token digests are stored; the invitation rows hold no raw secret.
 		expect(
-			sqlite.database
-				.query("SELECT token_digest FROM project_rolebook_invitation ORDER BY invitation_id")
-				.all(),
+			await sqlAll(
+				sqlite.executor,
+				"SELECT token_digest FROM project_rolebook_invitation ORDER BY invitation_id",
+			),
 		).toEqual([{ token_digest: "digest-current" }, { token_digest: "digest-expired" }]);
 	});
 
@@ -255,7 +267,7 @@ describe("SQLite integration", () => {
 			reason: "invitation_unavailable",
 		});
 		expect(
-			sqlite.database.query("SELECT token_digest FROM project_rolebook_invitation").all(),
+			await sqlAll(sqlite.executor, "SELECT token_digest FROM project_rolebook_invitation"),
 		).toEqual([{ token_digest: "first" }]);
 	});
 
@@ -306,10 +318,14 @@ describe("SQLite integration", () => {
 
 	test("checks database-local email recipients under the write lock", async () => {
 		const sqlite = await setup();
-		sqlite.database.run(
+		await sqlRun(
+			sqlite.executor,
 			"CREATE TABLE user (id TEXT PRIMARY KEY, email TEXT NOT NULL, email_verified INTEGER NOT NULL)",
 		);
-		sqlite.database.run("INSERT INTO user VALUES ('invitee', ' Invitee@Example.test ', 1)");
+		await sqlRun(
+			sqlite.executor,
+			"INSERT INTO user VALUES ('invitee', ' Invitee@Example.test ', 1)",
+		);
 		const adapter = createSqliteSharingAdapter({
 			executor: sqlite.executor,
 			resource,
@@ -362,12 +378,12 @@ describe("SQLite integration", () => {
 					},
 				}),
 			);
-		sqlite.database.run("UPDATE user SET email_verified = 0");
+		await sqlRun(sqlite.executor, "UPDATE user SET email_verified = 0");
 		await expect(consume("unverified")).resolves.toEqual({
 			status: "invalid",
 			reason: "invitation_recipient_mismatch",
 		});
-		sqlite.database.run("UPDATE user SET email_verified = 1");
+		await sqlRun(sqlite.executor, "UPDATE user SET email_verified = 1");
 		await expect(consume("verified")).resolves.toEqual({ status: "applied", sharingRevision: "2" });
 		await expect(
 			adapter.readAccess({
@@ -382,7 +398,10 @@ describe("SQLite integration", () => {
 	test("keeps sharing revisions exact beyond 2^53 and refuses to overflow the INTEGER range", async () => {
 		const sqlite = await setup();
 		await seed(sqlite);
-		sqlite.database.run("UPDATE project SET rolebook_sharing_revision = 9007199254740993");
+		await sqlRun(
+			sqlite.executor,
+			"UPDATE project SET rolebook_sharing_revision = 9007199254740993",
+		);
 		const snapshot = await sqlite.adapter.readAccess({
 			tenantId: "tenant-a",
 			resourceId: "project-a",
@@ -407,7 +426,10 @@ describe("SQLite integration", () => {
 				idempotencyFingerprint: "fingerprint-grant",
 			}),
 		).resolves.toEqual({ status: "already_applied", sharingRevision: "9007199254740994" });
-		sqlite.database.run("UPDATE project SET rolebook_sharing_revision = 9223372036854775807");
+		await sqlRun(
+			sqlite.executor,
+			"UPDATE project SET rolebook_sharing_revision = 9223372036854775807",
+		);
 		await expect(
 			sqlite.adapter.applyMutation(
 				request({
@@ -418,14 +440,14 @@ describe("SQLite integration", () => {
 				}),
 			),
 		).resolves.toEqual({ status: "conflict" });
-		expect(sqlite.database.query("SELECT role FROM project_rolebook_member").get()).toEqual({
+		expect(await sqlGet(sqlite.executor, "SELECT role FROM project_rolebook_member")).toEqual({
 			role: "viewer",
 		});
 	});
 
 	test("compares INTEGER resource versions beyond 2^53 exactly", async () => {
-		const database = memoryDatabase();
-		applyStatements(database, [
+		const database = memoryExecutor();
+		await applyStatements(database, [
 			APPLICATION_SCHEMA[0],
 			`CREATE TABLE project (
   workspace_id TEXT NOT NULL,
@@ -437,7 +459,7 @@ describe("SQLite integration", () => {
 			"INSERT INTO member VALUES ('tenant-a', 'owner'), ('tenant-a', 'viewer')",
 			"INSERT INTO project VALUES ('tenant-a', 'project-a', 9007199254740992, 'public')",
 		]);
-		const executor = createBunSqliteExecutor(database);
+		const executor = database;
 		await applyResourceSharingMigrations(executor, resource);
 		const adapter = createSqliteSharingAdapter({
 			executor,
@@ -461,7 +483,7 @@ describe("SQLite integration", () => {
 		expect(authorized?.resourceVersion).toBe("9007199254740992");
 		// The application changes an authorization fact and bumps the version by one, which a
 		// JavaScript number cannot represent.
-		database.run("UPDATE project SET visibility = 'private', version = version + 1");
+		await sqlRun(database, "UPDATE project SET visibility = 'private', version = version + 1");
 		await expect(
 			adapter.applyMutation({
 				...request({
@@ -473,7 +495,7 @@ describe("SQLite integration", () => {
 				expectedResourceVersion: "9007199254740992",
 			}),
 		).resolves.toEqual({ status: "conflict" });
-		expect(count(database, "SELECT count(*) AS count FROM project_rolebook_member")).toBe(0);
+		expect(await count(database, "SELECT count(*) AS count FROM project_rolebook_member")).toBe(0);
 		await expect(read()).resolves.toMatchObject({ resourceVersion: "9007199254740993" });
 		await expect(
 			adapter.applyMutation({
@@ -499,7 +521,7 @@ describe("SQLite integration", () => {
 		const keyGuard = createResourceSharingMigrations(resource).find((step) =>
 			step.name.endsWith(":key-guard"),
 		);
-		applyStatements(sqlite.database, [
+		await applyStatements(sqlite.executor, [
 			"DROP TRIGGER project_rolebook_delete_cleanup",
 			"DROP TRIGGER project_rolebook_key_guard",
 			`CREATE TABLE member_copy (tenant_id TEXT NOT NULL, resource_id TEXT NOT NULL, subject_type TEXT NOT NULL, subject_id TEXT NOT NULL, role TEXT NOT NULL, created_at INTEGER NOT NULL, created_by_type TEXT NOT NULL, created_by_id TEXT NOT NULL, expires_at INTEGER,
@@ -521,19 +543,38 @@ describe("SQLite integration", () => {
 					request({ expectedSharingRevision: "0", idempotencyKey: key, mutation }),
 				),
 			).resolves.toEqual({ status: "not_found" });
-			expect(sqlite.database.query("SELECT role FROM project_rolebook_member").all()).toEqual([
+			expect(await sqlAll(sqlite.executor, "SELECT role FROM project_rolebook_member")).toEqual([
 				{ role: "editor" },
 				{ role: "editor" },
 			]);
 		}
-		expect(sqlite.database.query("SELECT rolebook_sharing_revision FROM project").get()).toEqual({
+		expect(await sqlGet(sqlite.executor, "SELECT rolebook_sharing_revision FROM project")).toEqual({
 			rolebook_sharing_revision: 0,
 		});
 	});
 
 	test("keys application rows by name even through a driver that caches column names", async () => {
-		const database = memoryDatabase();
-		applyStatements(database, [
+		// A structural driver over bun's statement cache. `Database.query()` keeps the column names
+		// of a statement's first run, so after an ALTER TABLE it labels a cached `SELECT *` with the
+		// old names; the adapter must not depend on any driver getting this right.
+		const database = createBunSqliteExecutor(() => {
+			const connection = new Database(":memory:");
+			return {
+				prepare(sql: string) {
+					const statement = connection.query(sql);
+					return {
+						columnNames: statement.columnNames,
+						all: (...values: SQLQueryBindings[]) => statement.all(...values),
+						run: (...values: SQLQueryBindings[]) => statement.run(...values),
+					};
+				},
+				get inTransaction() {
+					return connection.inTransaction;
+				},
+				close: () => connection.close(),
+			};
+		});
+		await applyStatements(database, [
 			APPLICATION_SCHEMA[0],
 			// `legacy` sits before `visibility`, so dropping it shifts every later column.
 			`CREATE TABLE project (
@@ -547,22 +588,7 @@ describe("SQLite integration", () => {
 			"INSERT INTO member VALUES ('tenant-a', 'owner')",
 			"INSERT INTO project VALUES ('tenant-a', 'project-a', 'v1', 'old', 'restricted')",
 		]);
-		// A structural driver over bun's statement cache. `Database.query()` keeps the column names
-		// of a statement's first run, so after an ALTER TABLE it labels a cached `SELECT *` with the
-		// old names; the adapter must not depend on any driver getting this right.
-		const executor = createBunSqliteExecutor({
-			prepare(sql) {
-				const statement = database.query(sql);
-				return {
-					columnNames: statement.columnNames,
-					all: (...values) => statement.all(...values),
-					run: (...values) => statement.run(...values),
-				};
-			},
-			get inTransaction() {
-				return database.inTransaction;
-			},
-		});
+		const executor = database;
 		await applyResourceSharingMigrations(executor, resource);
 		const adapter = createSqliteSharingAdapter({
 			executor,
@@ -584,8 +610,8 @@ describe("SQLite integration", () => {
 			});
 		const before = { resource: { attributes: { visibility: "restricted" } }, sharingRevision: "0" };
 		await expect(read()).resolves.toMatchObject(before);
-		database.run("ALTER TABLE project DROP COLUMN legacy");
-		database.run("ALTER TABLE project ADD COLUMN archived TEXT NOT NULL DEFAULT 'no'");
+		await sqlRun(database, "ALTER TABLE project DROP COLUMN legacy");
+		await sqlRun(database, "ALTER TABLE project ADD COLUMN archived TEXT NOT NULL DEFAULT 'no'");
 		await expect(read()).resolves.toMatchObject({ ...before, resourceVersion: "v1" });
 	});
 
@@ -597,10 +623,9 @@ describe("SQLite integration", () => {
 		async (_label, migrator) => {
 			const directory = temporaryDirectory();
 			const path = join(directory.path, "online-migration.db");
-			const database = new Database(path);
+			const database = createBunSqliteExecutor(path);
 			try {
-				database.run("PRAGMA journal_mode = WAL");
-				applyStatements(database, [
+				await applyStatements(database, [
 					APPLICATION_SCHEMA[0],
 					// `legacy` sits before `visibility`, so dropping it shifts every later column.
 					`CREATE TABLE project (
@@ -614,7 +639,7 @@ describe("SQLite integration", () => {
 					"INSERT INTO member VALUES ('tenant-a', 'owner')",
 					"INSERT INTO project VALUES ('tenant-a', 'project-a', 'v1', 'old', 'restricted')",
 				]);
-				const executor = createBunSqliteExecutor(database);
+				const executor = database;
 				await applyResourceSharingMigrations(executor, resource);
 				const adapter = createSqliteSharingAdapter({
 					executor,
@@ -638,10 +663,15 @@ describe("SQLite integration", () => {
 					resource: { attributes: { visibility: "restricted" } },
 					sharingRevision: "0",
 				});
-				const alter = migrator === "another" ? new Database(path) : database;
-				alter.run("ALTER TABLE project DROP COLUMN legacy");
-				alter.run("ALTER TABLE project ADD COLUMN archived TEXT NOT NULL DEFAULT 'no'");
-				if (alter !== database) alter.close();
+				const alter = [
+					"ALTER TABLE project DROP COLUMN legacy",
+					"ALTER TABLE project ADD COLUMN archived TEXT NOT NULL DEFAULT 'no'",
+				];
+				if (migrator === "another") {
+					const another = new Database(path);
+					for (const statement of alter) another.run(statement);
+					another.close();
+				} else await applyStatements(executor, alter);
 				// A statement cached before the change would label the revision column `visibility`.
 				await expect(read()).resolves.toMatchObject({
 					resource: { attributes: { visibility: "restricted" } },
@@ -649,7 +679,7 @@ describe("SQLite integration", () => {
 					sharingRevision: "0",
 				});
 			} finally {
-				database.close();
+				await database.close();
 				directory.dispose();
 			}
 		},
@@ -657,22 +687,27 @@ describe("SQLite integration", () => {
 
 	test("refuses a file database outside WAL mode, in migrations and in writes", async () => {
 		const directory = temporaryDirectory();
-		const database = new Database(join(directory.path, "rollback-journal.db"));
+		// The factory form leaves the file in SQLite's default rollback journal; the path form would
+		// switch it to WAL.
+		const database = createBunSqliteExecutor(
+			() => new Database(join(directory.path, "rollback-journal.db")),
+		);
 		try {
-			expect(database.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: "delete" });
-			applyStatements(database, APPLICATION_SCHEMA);
-			const executor = createBunSqliteExecutor(database);
+			expect(await sqlGet(database, "PRAGMA journal_mode")).toEqual({ journal_mode: "delete" });
+			await applyStatements(database, APPLICATION_SCHEMA);
+			const executor = database;
 			await expect(applyResourceSharingMigrations(executor, resource)).rejects.toBeInstanceOf(
 				SqliteJournalModeError,
 			);
 			expect(
-				database
-					.query("SELECT count(*) AS count FROM sqlite_master WHERE name LIKE 'project_rolebook_%'")
-					.get(),
+				await sqlGet(
+					database,
+					"SELECT count(*) AS count FROM sqlite_master WHERE name LIKE 'project_rolebook_%'",
+				),
 			).toEqual({ count: 0 });
-			database.run("PRAGMA journal_mode = WAL");
+			await sqlRun(database, "PRAGMA journal_mode = WAL");
 			await applyResourceSharingMigrations(executor, resource);
-			database.run("PRAGMA journal_mode = DELETE");
+			await sqlRun(database, "PRAGMA journal_mode = DELETE");
 			const adapter = createSqliteSharingAdapter({
 				executor,
 				resource,
@@ -688,7 +723,7 @@ describe("SQLite integration", () => {
 				}),
 			).rejects.toMatchObject({ code: "SQLITE_JOURNAL_MODE_UNSUPPORTED" });
 		} finally {
-			database.close();
+			await database.close();
 			directory.dispose();
 		}
 	});
@@ -696,8 +731,9 @@ describe("SQLite integration", () => {
 	test("refuses to write on a real connection without foreign-key enforcement", async () => {
 		const sqlite = await setup();
 		await seed(sqlite);
-		const unenforced = new Database(":memory:");
-		const executor = createBunSqliteExecutor(unenforced, { enableForeignKeys: false });
+		const executor = createBunSqliteExecutor(() => new Database(":memory:"), {
+			enableForeignKeys: false,
+		});
 		const adapter = createSqliteSharingAdapter({
 			executor,
 			resource,
@@ -738,21 +774,26 @@ describe("SQLite integration", () => {
 		}
 
 		test("deleting with foreign keys disabled clears live authority before ID reuse", async () => {
-			const { database, adapter } = await shared();
-			database.run(
+			const { executor: database, adapter } = await shared();
+			await sqlRun(
+				database,
 				"INSERT INTO project_rolebook_invitation (tenant_id, resource_id, invitation_id, recipient_email, role, token_digest, expires_at, created_at, created_by_type, created_by_id) VALUES ('tenant-a','project-a','i','u@example.test','viewer','digest',1,0,'user','owner')",
 			);
-			database.run("PRAGMA foreign_keys = OFF");
-			database.run("DELETE FROM project WHERE workspace_id = 'tenant-a' AND id = 'project-a'");
-			database.run(
+			await sqlRun(database, "PRAGMA foreign_keys = OFF");
+			await sqlRun(
+				database,
+				"DELETE FROM project WHERE workspace_id = 'tenant-a' AND id = 'project-a'",
+			);
+			await sqlRun(
+				database,
 				"INSERT INTO project (workspace_id, id, version, visibility) VALUES ('tenant-a','project-a','v1','private')",
 			);
 			for (const table of ["owner", "member", "invitation", "idempotency"]) {
-				expect(database.query(`SELECT count(*) AS n FROM project_rolebook_${table}`).get()).toEqual(
-					{ n: 0 },
-				);
+				expect(
+					await sqlGet(database, `SELECT count(*) AS n FROM project_rolebook_${table}`),
+				).toEqual({ n: 0 });
 			}
-			database.run("PRAGMA foreign_keys = ON");
+			await sqlRun(database, "PRAGMA foreign_keys = ON");
 			expect(
 				await adapter.readAccess({
 					tenantId: "tenant-a",
@@ -799,15 +840,15 @@ describe("SQLite integration", () => {
 			await expect(run(deletion)).resolves.toBe("applied");
 			for (const table of ["owner", "member", "invitation", "idempotency"]) {
 				expect(
-					count(sqlite.database, `SELECT count(*) AS count FROM project_rolebook_${table}`),
+					await count(sqlite.executor, `SELECT count(*) AS count FROM project_rolebook_${table}`),
 				).toBe(0);
 			}
 			expect(
-				count(sqlite.database, "SELECT count(*) AS count FROM project_rolebook_lifecycle"),
+				await count(sqlite.executor, "SELECT count(*) AS count FROM project_rolebook_lifecycle"),
 			).toBe(1);
 			expect(
-				count(
-					sqlite.database,
+				await count(
+					sqlite.executor,
 					"SELECT count(*) AS count FROM project_rolebook_audit WHERE action = 'resource.deleted'",
 				),
 			).toBe(1);
@@ -892,11 +933,11 @@ describe("SQLite integration", () => {
 				expect(caught).toBeInstanceOf(SqliteLifecycleConflictError);
 				expect((caught as Error).message).toContain(message);
 				// The swallowed failure still rolled back the application's own write.
-				expect(sqlite.database.query("SELECT visibility FROM project").get()).toEqual({
+				expect(await sqlGet(sqlite.executor, "SELECT visibility FROM project")).toEqual({
 					visibility: "private",
 				});
 				expect(
-					count(sqlite.database, "SELECT count(*) AS count FROM project_rolebook_lifecycle"),
+					await count(sqlite.executor, "SELECT count(*) AS count FROM project_rolebook_lifecycle"),
 				).toBe(0);
 			},
 		);
@@ -926,8 +967,8 @@ describe("SQLite integration", () => {
 				})
 				.catch(() => undefined);
 			expect((commit as Error).message).toContain("Transaction-control statements cannot run");
-			expect(sqlite.database.inTransaction).toBe(false);
-			expect(sqlite.database.query("SELECT visibility FROM project").get()).toEqual({
+			await expectOutsideTransaction(sqlite.executor);
+			expect(await sqlGet(sqlite.executor, "SELECT visibility FROM project")).toEqual({
 				visibility: "private",
 			});
 		});
@@ -957,8 +998,8 @@ describe("SQLite integration", () => {
 					})
 					.catch(() => undefined);
 				expect((commit as Error).message).toContain("Transaction-control statements cannot run");
-				expect(sqlite.database.inTransaction).toBe(false);
-				expect(sqlite.database.query("SELECT visibility FROM project").get()).toEqual({
+				await expectOutsideTransaction(sqlite.executor);
+				expect(await sqlGet(sqlite.executor, "SELECT visibility FROM project")).toEqual({
 					visibility: "private",
 				});
 			}
@@ -984,10 +1025,10 @@ describe("SQLite integration", () => {
 					return "swallowed";
 				}),
 			).rejects.toBe("application failure");
-			expect(count(sqlite.database, "SELECT count(*) AS count FROM project")).toBe(1);
-			expect(count(sqlite.database, "SELECT count(*) AS count FROM project_rolebook_member")).toBe(
-				1,
-			);
+			expect(await count(sqlite.executor, "SELECT count(*) AS count FROM project")).toBe(1);
+			expect(
+				await count(sqlite.executor, "SELECT count(*) AS count FROM project_rolebook_member"),
+			).toBe(1);
 		});
 
 		test("moves across tenants, re-attaching only the eligible owner", async () => {
@@ -1034,7 +1075,7 @@ describe("SQLite integration", () => {
 				}),
 			).resolves.toBeUndefined();
 			expect(
-				count(sqlite.database, "SELECT count(*) AS count FROM project_rolebook_idempotency"),
+				await count(sqlite.executor, "SELECT count(*) AS count FROM project_rolebook_idempotency"),
 			).toBe(0);
 			await expect(
 				sqlite.adapter.withLifecycleTransaction((transaction) =>
@@ -1045,7 +1086,8 @@ describe("SQLite integration", () => {
 
 		test("rejects a move whose owner is not eligible in the destination before the callback runs", async () => {
 			const sqlite = await shared();
-			sqlite.database.run(
+			await sqlRun(
+				sqlite.executor,
 				"DELETE FROM member WHERE organization_id = 'tenant-b' AND user_id = 'owner'",
 			);
 			let called = false;
@@ -1134,12 +1176,12 @@ describe("SQLite integration", () => {
 						}),
 					),
 				).rejects.toThrow(message);
-				expect(sqlite.database.query("SELECT workspace_id, version FROM project").all()).toEqual([
+				expect(await sqlAll(sqlite.executor, "SELECT workspace_id, version FROM project")).toEqual([
 					{ workspace_id: "tenant-a", version: "v1" },
 				]);
-				expect(count(sqlite.database, "SELECT count(*) AS count FROM member")).toBe(6);
+				expect(await count(sqlite.executor, "SELECT count(*) AS count FROM member")).toBe(6);
 				expect(
-					count(sqlite.database, "SELECT count(*) AS count FROM project_rolebook_member"),
+					await count(sqlite.executor, "SELECT count(*) AS count FROM project_rolebook_member"),
 				).toBe(1);
 			},
 		);
@@ -1152,24 +1194,35 @@ describe("SQLite integration", () => {
 				"UPDATE project SET id = 'project-b' WHERE id = 'project-a'",
 				"INSERT INTO project (workspace_id, id, version, visibility) VALUES ('tenant-a', 'project-a', 'v9', 'public') ON CONFLICT (workspace_id, id) DO UPDATE SET workspace_id = 'tenant-b'",
 			]) {
-				expect(() => sqlite.database.run(statement)).toThrow(refused);
+				expect(async () => await sqlRun(sqlite.executor, statement)).toThrow(refused);
 			}
 			// A trigger fires on every connection, also one that never enabled foreign keys.
-			sqlite.database.run("PRAGMA foreign_keys = OFF");
-			expect(() =>
-				sqlite.database.run("UPDATE project SET workspace_id = 'tenant-b' WHERE id = 'project-a'"),
-			).toThrow(refused);
-			sqlite.database.run("PRAGMA foreign_keys = ON");
-			// Rewriting the same key, or any other column, still works.
-			sqlite.database.run("UPDATE project SET workspace_id = 'tenant-a', visibility = 'public'");
+			await sqlRun(sqlite.executor, "PRAGMA foreign_keys = OFF");
 			expect(
-				sqlite.database.query("SELECT tenant_id, subject_id FROM project_rolebook_member").all(),
+				async () =>
+					await sqlRun(
+						sqlite.executor,
+						"UPDATE project SET workspace_id = 'tenant-b' WHERE id = 'project-a'",
+					),
+			).toThrow(refused);
+			await sqlRun(sqlite.executor, "PRAGMA foreign_keys = ON");
+			// Rewriting the same key, or any other column, still works.
+			await sqlRun(
+				sqlite.executor,
+				"UPDATE project SET workspace_id = 'tenant-a', visibility = 'public'",
+			);
+			expect(
+				await sqlAll(sqlite.executor, "SELECT tenant_id, subject_id FROM project_rolebook_member"),
 			).toEqual([{ tenant_id: "tenant-a", subject_id: "viewer" }]);
 			// A resource with no sharing state changes key freely.
-			sqlite.database.run(
+			await sqlRun(
+				sqlite.executor,
 				"INSERT INTO project (workspace_id, id, version, visibility) VALUES ('tenant-a', 'draft', 'v1', 'private')",
 			);
-			sqlite.database.run("UPDATE project SET workspace_id = 'tenant-b' WHERE id = 'draft'");
+			await sqlRun(
+				sqlite.executor,
+				"UPDATE project SET workspace_id = 'tenant-b' WHERE id = 'draft'",
+			);
 		});
 
 		test("rolls back a deletion whose callback re-keys the row instead of deleting it", async () => {
@@ -1191,14 +1244,14 @@ describe("SQLite integration", () => {
 					}),
 				),
 			).rejects.toThrow("changes only through resourceMovedInTransaction");
-			expect(sqlite.database.query("SELECT workspace_id FROM project").all()).toEqual([
+			expect(await sqlAll(sqlite.executor, "SELECT workspace_id FROM project")).toEqual([
 				{ workspace_id: "tenant-a" },
 			]);
-			expect(sqlite.database.query("SELECT tenant_id FROM project_rolebook_member").all()).toEqual([
-				{ tenant_id: "tenant-a" },
-			]);
 			expect(
-				count(sqlite.database, "SELECT count(*) AS count FROM project_rolebook_lifecycle"),
+				await sqlAll(sqlite.executor, "SELECT tenant_id FROM project_rolebook_member"),
+			).toEqual([{ tenant_id: "tenant-a" }]);
+			expect(
+				await count(sqlite.executor, "SELECT count(*) AS count FROM project_rolebook_lifecycle"),
 			).toBe(0);
 		});
 
@@ -1211,7 +1264,7 @@ describe("SQLite integration", () => {
 			],
 		])("fails a deletion closed before its callback with a %s", async (_label, drift) => {
 			const sqlite = await shared();
-			sqlite.database.run(drift);
+			await sqlRun(sqlite.executor, drift);
 			let called = false;
 			await expect(
 				sqlite.adapter.withLifecycleTransaction((transaction) =>
@@ -1235,7 +1288,7 @@ describe("SQLite integration", () => {
 			const sqlite = await shared();
 			// Without the guard (an install whose migrations have not been rerun), the early UPDATE
 			// carries the grants to tenant-b through the cascading foreign keys.
-			sqlite.database.run("DROP TRIGGER IF EXISTS project_rolebook_key_guard");
+			await sqlRun(sqlite.executor, "DROP TRIGGER IF EXISTS project_rolebook_key_guard");
 			await expect(
 				sqlite.adapter.withLifecycleTransaction(async (transaction) => {
 					await transaction.query(
@@ -1253,12 +1306,12 @@ describe("SQLite integration", () => {
 					});
 				}),
 			).rejects.toThrow("it was moved outside the lifecycle seam");
-			expect(sqlite.database.query("SELECT workspace_id, version FROM project").all()).toEqual([
+			expect(await sqlAll(sqlite.executor, "SELECT workspace_id, version FROM project")).toEqual([
 				{ workspace_id: "tenant-a", version: "v1" },
 			]);
-			expect(sqlite.database.query("SELECT tenant_id FROM project_rolebook_member").all()).toEqual([
-				{ tenant_id: "tenant-a" },
-			]);
+			expect(
+				await sqlAll(sqlite.executor, "SELECT tenant_id FROM project_rolebook_member"),
+			).toEqual([{ tenant_id: "tenant-a" }]);
 		});
 
 		test("never lets a stale mutation apply to a resource re-created under a deleted or moved resource's ID", async () => {
@@ -1308,7 +1361,8 @@ describe("SQLite integration", () => {
 					);
 					expect(removed).toBe("applied");
 					// The application re-creates a resource under the same key and version.
-					sqlite.database.run(
+					await sqlRun(
+						sqlite.executor,
 						"INSERT INTO project (workspace_id, id, version, visibility) VALUES ('tenant-a', 'project-a', 'v1', 'private')",
 					);
 					const initialize = () =>
@@ -1372,16 +1426,17 @@ describe("SQLite integration", () => {
 						},
 					}),
 				);
-			const create = (resourceId: string) =>
-				sqlite.database.run(
+			const create = async (resourceId: string) =>
+				await sqlRun(
+					sqlite.executor,
 					"INSERT INTO project (workspace_id, id, version, visibility) VALUES ('tenant-a', ?, 'v1', 'private')",
 					[resourceId],
 				);
-			const live = (resourceId: string) =>
-				count(
-					sqlite.database,
+			const live = async (resourceId: string) =>
+				(await count(
+					sqlite.executor,
 					`SELECT count(*) AS count FROM project WHERE workspace_id = 'tenant-a' AND id = '${resourceId}'`,
-				) === 1;
+				)) === 1;
 			const initialize = (resourceId: string, subject: ResourceRef) =>
 				sqlite.adapter.initializeResource({
 					tenantId: "tenant-a",
@@ -1399,16 +1454,16 @@ describe("SQLite integration", () => {
 			// row sits at the column-default revision with no owner: exactly what the delayed
 			// deletion, under its own fresh key, was authorized against. It conflicts before its
 			// callback, and the replacement stays.
-			create("project-a");
+			await create("project-a");
 			await expect(remove("project-a", "delayed")).resolves.toBe("conflict");
 			expect(callbacks).toBe(1);
-			expect(live("project-a")).toBe(true);
-			expect(count(sqlite.database, "SELECT count(*) AS count FROM project_rolebook_owner")).toBe(
-				0,
-			);
+			expect(await live("project-a")).toBe(true);
 			expect(
-				count(
-					sqlite.database,
+				await count(sqlite.executor, "SELECT count(*) AS count FROM project_rolebook_owner"),
+			).toBe(0);
+			expect(
+				await count(
+					sqlite.executor,
 					"SELECT count(*) AS count FROM project_rolebook_lifecycle WHERE idempotency_key = 'delayed'",
 				),
 			).toBe(0);
@@ -1418,16 +1473,16 @@ describe("SQLite integration", () => {
 			await expect(remove("project-a", "delayed-again")).resolves.toBe("conflict");
 			await expect(remove("project-a", "current", "1")).resolves.toBe("applied");
 			expect(callbacks).toBe(2);
-			expect(live("project-a")).toBe(false);
+			expect(await live("project-a")).toBe(false);
 			// A first generation nobody initialized has no floor row and may still be deleted here;
 			// that deletion records a floor, so a resource re-created under the key is a later
 			// generation and its uninitialized row is protected like any other.
-			create("project-b");
+			await create("project-b");
 			await expect(remove("project-b", "uninitialized")).resolves.toBe("applied");
-			expect(live("project-b")).toBe(false);
-			create("project-b");
+			expect(await live("project-b")).toBe(false);
+			await create("project-b");
 			await expect(remove("project-b", "uninitialized-again")).resolves.toBe("conflict");
-			expect(live("project-b")).toBe(true);
+			expect(await live("project-b")).toBe(true);
 			expect(callbacks).toBe(3);
 		});
 
@@ -1462,19 +1517,22 @@ describe("SQLite integration", () => {
 				);
 			// The resource reaches SQLite's largest INTEGER revision and is deleted there, so the
 			// key's floor has no successor.
-			sqlite.database.run("UPDATE project SET rolebook_sharing_revision = 9223372036854775807");
+			await sqlRun(
+				sqlite.executor,
+				"UPDATE project SET rolebook_sharing_revision = 9223372036854775807",
+			);
 			await expect(remove("delete", "9223372036854775807")).resolves.toBe("applied");
 			expect(
-				sqlite.database
-					.query(
-						"SELECT CAST(sharing_revision AS TEXT) AS revision FROM project_rolebook_revision_floor",
-					)
-					.all(),
+				await sqlAll(
+					sqlite.executor,
+					"SELECT CAST(sharing_revision AS TEXT) AS revision FROM project_rolebook_revision_floor",
+				),
 			).toEqual([{ revision: "9223372036854775807" }]);
 			// The application re-creates the key. No revision past the floor is representable, so
 			// the new generation cannot be initialized, and nothing of the attempt commits: in the
 			// adapter's own transaction...
-			sqlite.database.run(
+			await sqlRun(
+				sqlite.executor,
 				"INSERT INTO project (workspace_id, id, version, visibility) VALUES ('tenant-a', 'project-a', 'v1', 'private')",
 			);
 			await expect(sqlite.adapter.initializeResource(initialization)).rejects.toBeInstanceOf(
@@ -1496,7 +1554,7 @@ describe("SQLite integration", () => {
 					expect(error).toBe(caught);
 				});
 			expect(caught).toBeInstanceOf(SqliteLifecycleConflictError);
-			expect(sqlite.database.query("SELECT visibility FROM project").get()).toEqual({
+			expect(await sqlGet(sqlite.executor, "SELECT visibility FROM project")).toEqual({
 				visibility: "private",
 			});
 			// ...and in a transaction the application opened itself, which the error ends.
@@ -1508,24 +1566,25 @@ describe("SQLite integration", () => {
 					),
 				),
 			).rejects.toBeInstanceOf(SqliteLifecycleConflictError);
-			expect(count(sqlite.database, "SELECT count(*) AS count FROM project_rolebook_owner")).toBe(
-				0,
-			);
 			expect(
-				count(
-					sqlite.database,
+				await count(sqlite.executor, "SELECT count(*) AS count FROM project_rolebook_owner"),
+			).toBe(0);
+			expect(
+				await count(
+					sqlite.executor,
 					"SELECT count(*) AS count FROM project_rolebook_audit WHERE action = 'resource.initialized'",
 				),
 			).toBe(1);
 			expect(
-				sqlite.database
-					.query("SELECT CAST(rolebook_sharing_revision AS TEXT) AS revision FROM project")
-					.get(),
+				await sqlGet(
+					sqlite.executor,
+					"SELECT CAST(rolebook_sharing_revision AS TEXT) AS revision FROM project",
+				),
 			).toEqual({ revision: "0" });
 			// The uninitialized replacement is a later generation under the key, so a deletion
 			// authorized at the column-default revision conflicts rather than removing it.
 			await expect(remove("stale", "0")).resolves.toBe("conflict");
-			expect(count(sqlite.database, "SELECT count(*) AS count FROM project")).toBe(1);
+			expect(await count(sqlite.executor, "SELECT count(*) AS count FROM project")).toBe(1);
 		});
 
 		test("moves within a tenant and keeps its grants", async () => {
@@ -1547,9 +1606,9 @@ describe("SQLite integration", () => {
 					}),
 				),
 			).resolves.toBe("applied");
-			expect(count(sqlite.database, "SELECT count(*) AS count FROM project_rolebook_member")).toBe(
-				1,
-			);
+			expect(
+				await count(sqlite.executor, "SELECT count(*) AS count FROM project_rolebook_member"),
+			).toBe(1);
 		});
 
 		test("binds a lifecycle record to the revision it was authorized against, so a same-key retry against a re-created resource conflicts", async () => {
@@ -1601,7 +1660,8 @@ describe("SQLite integration", () => {
 				// A genuine retry, authorized against the resource that is gone, replays as applied.
 				await expect(remove("0")).resolves.toBe("already_applied");
 				// The application re-creates the resource under the same key and version and shares it.
-				sqlite.database.run(
+				await sqlRun(
+					sqlite.executor,
 					"INSERT INTO project (workspace_id, id, version, visibility) VALUES ('tenant-a', 'project-a', 'v1', 'private')",
 				);
 				await expect(
@@ -1642,18 +1702,16 @@ describe("SQLite integration", () => {
 				await expect(remove("0")).resolves.toBe("already_applied");
 				await expect(read()).resolves.toEqual(current);
 				expect(
-					sqlite.database
-						.query(
-							"SELECT version FROM project WHERE workspace_id = 'tenant-a' AND id = 'project-a'",
-						)
-						.all(),
+					await sqlAll(
+						sqlite.executor,
+						"SELECT version FROM project WHERE workspace_id = 'tenant-a' AND id = 'project-a'",
+					),
 				).toEqual([{ version: "v1" }]);
 				expect(
-					sqlite.database
-						.query(
-							"SELECT operation, CAST(expected_sharing_revision AS TEXT) AS revision FROM project_rolebook_lifecycle",
-						)
-						.all(),
+					await sqlAll(
+						sqlite.executor,
+						"SELECT operation, CAST(expected_sharing_revision AS TEXT) AS revision FROM project_rolebook_lifecycle",
+					),
 				).toEqual([{ operation: removal, revision: "0" }]);
 			}
 		});
@@ -1662,7 +1720,8 @@ describe("SQLite integration", () => {
 			const sqlite = await shared();
 			// 2^53 + 1: as a JavaScript number it equals 2^53, so a rounded record would replay a
 			// command authorized against the neighbouring revision.
-			sqlite.database.run(
+			await sqlRun(
+				sqlite.executor,
 				"UPDATE project SET rolebook_sharing_revision = 9007199254740993 WHERE id = 'project-a'",
 			);
 			const remove = (expectedSharingRevision: string) =>
@@ -1682,11 +1741,10 @@ describe("SQLite integration", () => {
 				);
 			await expect(remove("9007199254740993")).resolves.toBe("applied");
 			expect(
-				sqlite.database
-					.query(
-						"SELECT CAST(expected_sharing_revision AS TEXT) AS revision FROM project_rolebook_lifecycle",
-					)
-					.get(),
+				await sqlGet(
+					sqlite.executor,
+					"SELECT CAST(expected_sharing_revision AS TEXT) AS revision FROM project_rolebook_lifecycle",
+				),
 			).toEqual({ revision: "9007199254740993" });
 			await expect(remove("9007199254740993")).resolves.toBe("already_applied");
 			await expect(remove("9007199254740992")).resolves.toBe("conflict");
@@ -1720,20 +1778,23 @@ describe("SQLite integration", () => {
 			expect(callbacks).toBe(1);
 			// An install that deleted before the revision was recorded and upgraded afterwards: the
 			// record comes through the migration with NULL.
-			sqlite.database.run(
+			await sqlRun(
+				sqlite.executor,
 				"ALTER TABLE project_rolebook_lifecycle DROP COLUMN expected_sharing_revision",
 			);
 			await applyResourceSharingMigrations(sqlite.executor, resource);
 			expect(
-				sqlite.database
-					.query("SELECT expected_sharing_revision FROM project_rolebook_lifecycle")
-					.all(),
+				await sqlAll(
+					sqlite.executor,
+					"SELECT expected_sharing_revision FROM project_rolebook_lifecycle",
+				),
 			).toEqual([{ expected_sharing_revision: null }]);
 			// While the row is gone the record still replays, whatever revision the retry names.
 			await expect(remove("1")).resolves.toBe("already_applied");
 			await expect(remove("9")).resolves.toBe("already_applied");
 			// The application re-creates the resource under the same key and version and shares it.
-			sqlite.database.run(
+			await sqlRun(
+				sqlite.executor,
 				"INSERT INTO project (workspace_id, id, version, visibility) VALUES ('tenant-a', 'project-a', 'v1', 'private')",
 			);
 			await expect(
@@ -1774,16 +1835,17 @@ describe("SQLite integration", () => {
 			await expect(remove("3")).resolves.toBe("conflict");
 			expect(callbacks).toBe(1);
 			await expect(read()).resolves.toEqual(current);
-			expect(count(sqlite.database, "SELECT count(*) AS count FROM project")).toBe(1);
-			expect(count(sqlite.database, "SELECT count(*) AS count FROM project_rolebook_member")).toBe(
-				1,
-			);
+			expect(await count(sqlite.executor, "SELECT count(*) AS count FROM project")).toBe(1);
+			expect(
+				await count(sqlite.executor, "SELECT count(*) AS count FROM project_rolebook_member"),
+			).toBe(1);
 		});
 
 		test("replays a legacy lifecycle record without a recorded revision by fingerprint alone while its row is gone", async () => {
 			const sqlite = await setup();
 			// Records from before the revision was stored: the upgrade leaves them NULL.
-			sqlite.database.run(
+			await sqlRun(
+				sqlite.executor,
 				"INSERT INTO project_rolebook_lifecycle (tenant_id, resource_id, operation, idempotency_key, idempotency_fingerprint, expected_sharing_revision, occurred_at) VALUES ('tenant-a', 'gone', 'delete', 'legacy', 'legacy:gone', NULL, 0), ('tenant-a', 'gone', 'move', 'legacy', 'legacy:gone', NULL, 0)",
 			);
 			let called = false;
@@ -1827,7 +1889,8 @@ describe("SQLite integration", () => {
 			// The resource the records name comes back under the same key: they can no longer vouch
 			// for a replay, so the same key and fingerprint conflict for a delete, a cross-tenant
 			// move, and a same-tenant move alike, and the new generation stays untouched.
-			sqlite.database.run(
+			await sqlRun(
+				sqlite.executor,
 				"INSERT INTO project (workspace_id, id, version, visibility) VALUES ('tenant-a', 'gone', 'v1', 'private')",
 			);
 			await expect(
@@ -1890,15 +1953,14 @@ describe("case-insensitive identity columns", () => {
 	 * the database.
 	 */
 	async function nocaseFixture(): Promise<Setup> {
-		const database = memoryDatabase();
-		applyStatements(database, [
+		const executor = memoryExecutor();
+		await applyStatements(executor, [
 			"CREATE TABLE member (id TEXT PRIMARY KEY, organization_id TEXT NOT NULL, user_id TEXT COLLATE NOCASE NOT NULL, role TEXT NOT NULL)",
 			"CREATE TABLE user (id TEXT COLLATE NOCASE PRIMARY KEY, email TEXT COLLATE NOCASE NOT NULL, email_verified INTEGER NOT NULL)",
 			"INSERT INTO member VALUES ('m0', 'tenant-a', 'owner', 'admin'), ('m1', 'tenant-a', 'bob', 'admin'), ('m2', 'tenant-a', 'carol', 'member')",
 			"INSERT INTO user VALUES ('owner', 'owner@example.test', 1), ('bob', 'bob@example.test', 1), ('carol', 'Carol@Example.test', 1)",
 			APPLICATION_SCHEMA[1],
 		]);
-		const executor = createBunSqliteExecutor(database);
 		await applyResourceSharingMigrations(executor, resource);
 		const adapter = createSqliteSharingAdapter({
 			executor,
@@ -1907,7 +1969,7 @@ describe("case-insensitive identity columns", () => {
 			revalidateAuthorizationFacts: roleFence,
 			lockInvitationRecipient: recipientFence,
 		});
-		const sqlite = { database, executor, adapter };
+		const sqlite = { executor, adapter };
 		await seed(sqlite);
 		return sqlite;
 	}
@@ -1953,7 +2015,7 @@ describe("case-insensitive identity columns", () => {
 		).resolves.toEqual({ status: "applied", sharingRevision: "1" });
 		// Membership m1 is reassigned to the distinct subject BOB after bob's preflight read. The
 		// NOCASE column still matches `bob` in SQL; the fences compare the row's text exactly.
-		sqlite.database.run("UPDATE member SET user_id = 'BOB' WHERE id = 'm1'");
+		await sqlRun(sqlite.executor, "UPDATE member SET user_id = 'BOB' WHERE id = 'm1'");
 		await expect(sqlite.adapter.applyMutation(changeRole("change", "1"))).resolves.toEqual({
 			status: "invalid",
 			reason: "identity_ineligible",
@@ -2065,12 +2127,12 @@ describe("case-insensitive identity columns", () => {
 		});
 		// Membership m2 is reassigned to the distinct subject CAROL after carol's preflight read.
 		// The NOCASE column still matches `carol` in SQL; the fence compares the row's text.
-		sqlite.database.run("UPDATE member SET user_id = 'CAROL' WHERE id = 'm2'");
+		await sqlRun(sqlite.executor, "UPDATE member SET user_id = 'CAROL' WHERE id = 'm2'");
 		await expect(consume("stored", "Carol@Example.test", "2", "reassigned")).resolves.toEqual({
 			status: "invalid",
 			reason: "invitation_recipient_mismatch",
 		});
-		sqlite.database.run("UPDATE member SET user_id = 'carol' WHERE id = 'm2'");
+		await sqlRun(sqlite.executor, "UPDATE member SET user_id = 'carol' WHERE id = 'm2'");
 		await expect(consume("stored", "Carol@Example.test", "2")).resolves.toEqual({
 			status: "applied",
 			sharingRevision: "3",
@@ -2135,7 +2197,9 @@ describe("fence results must be exactly true", () => {
 				}),
 			),
 		).resolves.toEqual({ status: "invalid", reason: "identity_ineligible" });
-		expect(count(sqlite.database, "SELECT count(*) AS count FROM project_rolebook_member")).toBe(1);
+		expect(
+			await count(sqlite.executor, "SELECT count(*) AS count FROM project_rolebook_member"),
+		).toBe(1);
 	});
 
 	test("a truthy non-boolean authorization-fact answer rejects a mutation", async () => {
@@ -2161,13 +2225,15 @@ describe("fence results must be exactly true", () => {
 				],
 			}),
 		).resolves.toEqual({ status: "invalid", reason: "identity_ineligible" });
-		expect(count(sqlite.database, "SELECT count(*) AS count FROM project_rolebook_member")).toBe(1);
+		expect(
+			await count(sqlite.executor, "SELECT count(*) AS count FROM project_rolebook_member"),
+		).toBe(1);
 	});
 
 	test("a conflict from the authorization-fact fence rolls the mutation back and returns conflict", async () => {
 		const sqlite = await setup();
 		await seed(sqlite);
-		sqlite.database.run("CREATE TABLE fence_log (n INTEGER)");
+		await sqlRun(sqlite.executor, "CREATE TABLE fence_log (n INTEGER)");
 		let answer: unknown = "conflict";
 		const adapter = createSqliteSharingAdapter({
 			executor: sqlite.executor,
@@ -2190,26 +2256,31 @@ describe("fence results must be exactly true", () => {
 				{ type: "app.team-set", tenantId: "tenant-a", subject: owner, values: {} },
 			],
 		};
-		const written = () =>
-			[
-				"SELECT count(*) AS count FROM project_rolebook_member",
-				"SELECT count(*) AS count FROM project_rolebook_idempotency",
-				"SELECT count(*) AS count FROM fence_log",
-			].map((sql) => count(sqlite.database, sql));
+		const written = async () =>
+			await Promise.all(
+				[
+					"SELECT count(*) AS count FROM project_rolebook_member",
+					"SELECT count(*) AS count FROM project_rolebook_idempotency",
+					"SELECT count(*) AS count FROM fence_log",
+				].map(async (sql) => await count(sqlite.executor, sql)),
+			);
 		await expect(adapter.applyMutation(grant)).resolves.toEqual({ status: "conflict" });
-		expect(written()).toEqual([0, 0, 0]);
+		expect(await written()).toEqual([0, 0, 0]);
 		// Only `true` applies; the same key is no replay, since the conflict recorded nothing.
 		answer = true;
 		await expect(adapter.applyMutation(grant)).resolves.toEqual({
 			status: "applied",
 			sharingRevision: "1",
 		});
-		expect(written()).toEqual([1, 1, 1]);
+		expect(await written()).toEqual([1, 1, 1]);
 	});
 
 	test("a truthy non-boolean eligibility answer rejects initialization", async () => {
 		const { sqlite, adapter } = await fenced(always);
-		sqlite.database.run("INSERT INTO project VALUES ('tenant-a', 'project-b', 'v1', 'private', 0)");
+		await sqlRun(
+			sqlite.executor,
+			"INSERT INTO project VALUES ('tenant-a', 'project-b', 'v1', 'private', 0)",
+		);
 		await expect(
 			adapter.initializeResource({
 				tenantId: "tenant-a",
@@ -2219,7 +2290,9 @@ describe("fence results must be exactly true", () => {
 				occurredAt,
 			}),
 		).resolves.toBe("identity_ineligible");
-		expect(count(sqlite.database, "SELECT count(*) AS count FROM project_rolebook_owner")).toBe(1);
+		expect(
+			await count(sqlite.executor, "SELECT count(*) AS count FROM project_rolebook_owner"),
+		).toBe(1);
 	});
 
 	test("a truthy non-boolean eligibility answer fails reads closed", async () => {
@@ -2259,7 +2332,7 @@ describe("fence results must be exactly true", () => {
 			),
 		).resolves.toBe("identity_ineligible");
 		expect(called).toBe(false);
-		expect(count(sqlite.database, "SELECT count(*) AS count FROM project")).toBe(1);
+		expect(await count(sqlite.executor, "SELECT count(*) AS count FROM project")).toBe(1);
 	});
 
 	const move = (moveResource: () => Promise<"applied">) => ({
@@ -2299,7 +2372,7 @@ describe("fence results must be exactly true", () => {
 				),
 			).resolves.toBe("identity_ineligible");
 			expect(called).toBe(false);
-			expect(sqlite.database.query("SELECT workspace_id FROM project").get()).toEqual({
+			expect(await sqlGet(sqlite.executor, "SELECT workspace_id FROM project")).toEqual({
 				workspace_id: "tenant-a",
 			});
 		},
@@ -2322,7 +2395,7 @@ describe("fence results must be exactly true", () => {
 				),
 			),
 		).rejects.toThrow("no longer eligible in the destination tenant");
-		expect(sqlite.database.query("SELECT workspace_id, version FROM project").get()).toEqual({
+		expect(await sqlGet(sqlite.executor, "SELECT workspace_id, version FROM project")).toEqual({
 			workspace_id: "tenant-a",
 			version: "v1",
 		});
@@ -2358,15 +2431,15 @@ describe("UTF-16 candidate filtering", () => {
 		);
 	}
 
-	test("the SQL unit count matches JavaScript string length", () => {
-		const database = memoryDatabase();
+	test("the SQL unit count matches JavaScript string length", async () => {
+		const database = memoryExecutor();
 		for (const [label, id] of candidates) {
-			const row = database
-				.query(
-					`WITH RECURSIVE rolebook_byte(position) AS (SELECT 1 UNION ALL SELECT position + 1 FROM rolebook_byte WHERE position < 512)
+			const row = (await sqlGet(
+				database,
+				`WITH RECURSIVE rolebook_byte(position) AS (SELECT 1 UNION ALL SELECT position + 1 FROM rolebook_byte WHERE position < 512)
 SELECT ${utf16UnitCountSql("value")} AS units FROM (SELECT ? AS value)`,
-				)
-				.get(id) as { units: number };
+				id,
+			)) as { units: number };
 			expect({ label, units: row.units }).toEqual({ label, units: id.length });
 		}
 	});
@@ -2390,42 +2463,45 @@ SELECT ${utf16UnitCountSql("value")} AS units FROM (SELECT ? AS value)`,
 		throw new Error("pagination did not terminate");
 	}
 
-	async function filteredDatabase(database: Database) {
-		const sqlite = await setup({ database });
-		sqlite.database.run("PRAGMA foreign_keys = OFF");
+	async function filteredDatabase(executor: OwnedExecutor) {
+		const sqlite = await setup({ executor });
+		await sqlRun(sqlite.executor, "PRAGMA foreign_keys = OFF");
 		for (const [, id] of candidates) {
-			sqlite.database.run(
+			await sqlRun(
+				sqlite.executor,
 				"INSERT INTO project (workspace_id, id, version, visibility) VALUES ('tenant-a', ?, 'v1', 'private')",
 				[id],
 			);
 			for (const table of ["owner", "member"]) {
-				sqlite.database.run(
+				await sqlRun(
+					sqlite.executor,
 					`INSERT INTO project_rolebook_${table} (tenant_id, resource_id, subject_type, subject_id, ${table === "member" ? "role, " : ""}created_at, created_by_type, created_by_id) VALUES ('tenant-a', ?, 'user', ?, ${table === "member" ? "'viewer', " : ""}0, 'user', 'owner')`,
 					[id, table === "owner" ? "owner" : "viewer"],
 				);
 			}
 		}
 		// A non-STRICT application table can hold a blob in its TEXT column; it is never a cursor.
-		sqlite.database.run(
+		await sqlRun(
+			sqlite.executor,
 			"INSERT INTO project (workspace_id, id, version, visibility) VALUES ('tenant-a', X'00ff', 'v1', 'private')",
 		);
-		sqlite.database.run("PRAGMA foreign_keys = ON");
+		await sqlRun(sqlite.executor, "PRAGMA foreign_keys = ON");
 		return sqlite;
 	}
 
 	test.each(["tenant", "subject", "hints"] as const)(
 		"skips unrepresentable IDs, including the lookahead row, on the %s path",
 		async (mode) => {
-			const sqlite = await filteredDatabase(memoryDatabase());
+			const sqlite = await filteredDatabase(memoryExecutor());
 			await expect(pageThrough(sqlite.adapter, mode)).resolves.toEqual(binaryOrder(representable));
 		},
 	);
 
 	test("counts units the same way in a UTF-16 database", async () => {
-		const database = memoryDatabase();
-		database.run("PRAGMA encoding = 'UTF-16le'");
+		const database = memoryExecutor();
+		await sqlRun(database, "PRAGMA encoding = 'UTF-16le'");
 		const sqlite = await filteredDatabase(database);
-		expect(sqlite.database.query("SELECT encoding FROM pragma_encoding").get()).toEqual({
+		expect(await sqlGet(sqlite.executor, "SELECT encoding FROM pragma_encoding")).toEqual({
 			encoding: "UTF-16le",
 		});
 		await expect(pageThrough(sqlite.adapter, "tenant")).resolves.toEqual(
@@ -2436,9 +2512,8 @@ SELECT ${utf16UnitCountSql("value")} AS units FROM (SELECT ? AS value)`,
 
 describe("bun:sqlite executor", () => {
 	test("queues statements behind an open transaction on the same connection", async () => {
-		const database = memoryDatabase();
-		database.run("CREATE TABLE item (value TEXT)");
-		const executor = createBunSqliteExecutor(database);
+		const executor = memoryExecutor();
+		await executor.query("CREATE TABLE item (value TEXT)");
 		const order: string[] = [];
 		let release: () => void = () => undefined;
 		const held = new Promise<void>((resolve) => {
@@ -2465,7 +2540,7 @@ describe("bun:sqlite executor", () => {
 	});
 
 	test("fails fast when code inside a transaction uses the outer executor", async () => {
-		const executor = createBunSqliteExecutor(memoryDatabase());
+		const executor = memoryExecutor();
 		await expect(
 			executor.transaction({ behavior: "immediate" }, () => executor.query("SELECT 1")),
 		).rejects.toThrow("use the transaction executor passed to the callback");
@@ -2485,9 +2560,8 @@ describe("bun:sqlite executor", () => {
 	});
 
 	test("rejects statements on a finished transaction and rolls back a failed one", async () => {
-		const database = memoryDatabase();
-		database.run("CREATE TABLE item (value TEXT)");
-		const executor = createBunSqliteExecutor(database);
+		const executor = memoryExecutor();
+		await executor.query("CREATE TABLE item (value TEXT)");
 		let leaked: ParameterizedSqliteExecutor | undefined;
 		await executor.transaction({ behavior: "deferred" }, async (inner) => {
 			leaked = inner;
@@ -2499,7 +2573,7 @@ describe("bun:sqlite executor", () => {
 				throw new Error("application failure");
 			}),
 		).rejects.toThrow("application failure");
-		expect(database.inTransaction).toBe(false);
+		await expectOutsideTransaction(executor);
 		await expect(executor.query("SELECT count(*) AS count FROM item")).resolves.toEqual({
 			rows: [{ count: 0 }],
 			rowCount: 1,
@@ -2507,19 +2581,18 @@ describe("bun:sqlite executor", () => {
 	});
 
 	test("a cleanup ROLLBACK that fails retires the executor and keeps the operation's error as originalError, not cause", async () => {
-		const database = memoryDatabase();
+		const database = new Database(":memory:");
 		let failRollback = true;
-		// A database whose ROLLBACK fails, wrapping a real connection for everything else.
-		const flaky = {
-			get inTransaction() {
-				return database.inTransaction;
-			},
-			prepare(sql: string) {
-				if (sql === "ROLLBACK" && failRollback) throw new Error("rollback failed");
-				return database.prepare(sql);
-			},
-		};
-		const executor = createBunSqliteExecutor(flaky);
+		// Fault injection: a connection whose ROLLBACK fails, kept by the test to see what the
+		// failed ROLLBACK left (see retained-handle.mjs).
+		const executor = createBunSqliteExecutor(() =>
+			retainedHandleForFaultInjection(database, {
+				prepare(sql) {
+					if (sql === "ROLLBACK" && failRollback) throw new Error("rollback failed");
+					return undefined;
+				},
+			}),
+		);
 		const original = new Error("operation failed");
 		const error = await executor
 			.transaction({ behavior: "immediate" }, async () => {
@@ -2536,20 +2609,20 @@ describe("bun:sqlite executor", () => {
 		expect(database.inTransaction).toBe(true);
 		const retired = await executor.query("SELECT 1").catch((caught: unknown) => caught);
 		expect(retired).toBeInstanceOf(SqliteExecutorRetiredError);
-		expect((retired as Error).cause).toBe(error);
+		expect((retired as SqliteExecutorRetiredError).retiredBy).toBe(error);
+		expect((retired as Error).cause).toBeUndefined();
 		failRollback = false;
 		if (database.inTransaction) database.run("ROLLBACK");
+		await executor.close();
 	});
 
 	test("keys rows by the current columns after the table changes, inside and outside transactions", async () => {
 		const directory = temporaryDirectory();
 		const path = join(directory.path, "columns.db");
-		const database = new Database(path);
+		const executor = createBunSqliteExecutor(path);
 		try {
-			database.run("PRAGMA journal_mode = WAL");
-			database.run("CREATE TABLE item (id TEXT, secret TEXT, visibility TEXT)");
-			database.run("INSERT INTO item VALUES ('a', 'S3CRET', 'private')");
-			const executor = createBunSqliteExecutor(database);
+			await executor.query("CREATE TABLE item (id TEXT, secret TEXT, visibility TEXT)");
+			await executor.query("INSERT INTO item VALUES ('a', 'S3CRET', 'private')");
 			const sql = "SELECT * FROM item WHERE id = ?";
 			const outside = () => executor.query(sql, ["a"]);
 			const inside = () =>
@@ -2567,7 +2640,7 @@ ALTER TABLE item_new RENAME TO item`);
 			const reordered = { id: "a", visibility: "public", secret: "S3CRET" };
 			await expect(outside()).resolves.toEqual({ rows: [reordered], rowCount: 1 });
 			await expect(inside()).resolves.toEqual({ rows: [reordered], rowCount: 1 });
-			database.run("ALTER TABLE item ADD COLUMN extra TEXT DEFAULT 'x'");
+			await executor.query("ALTER TABLE item ADD COLUMN extra TEXT DEFAULT 'x'");
 			for (const read of [outside, inside]) {
 				await expect(read()).resolves.toEqual({
 					rows: [{ ...reordered, extra: "x" }],
@@ -2575,20 +2648,19 @@ ALTER TABLE item_new RENAME TO item`);
 				});
 			}
 		} finally {
-			database.close();
+			await executor.close();
 			directory.dispose();
 		}
 	});
 
 	test("rejects transaction-control statements inside its transactions", async () => {
-		const database = memoryDatabase();
-		const executor = createBunSqliteExecutor(database);
+		const executor = memoryExecutor();
 		for (const sql of ["COMMIT", "ROLLBACK", "BEGIN", "SAVEPOINT s"]) {
 			await expect(
 				executor.transaction({ behavior: "immediate" }, (inner) => inner.query(sql)),
 			).rejects.toThrow("Transaction-control statements cannot run");
 		}
-		expect(database.inTransaction).toBe(false);
+		await expectOutsideTransaction(executor);
 	});
 
 	test("the libSQL executor rethrows the operation's error when rollback also fails", async () => {
@@ -2659,35 +2731,41 @@ ALTER TABLE item_new RENAME TO item`);
 		expect(cleanup).toEqual(["rollback", "close"]);
 	});
 
-	test("requires busy_timeout 0 unless the connection is alone in its process", () => {
-		const database = memoryDatabase();
-		database.run("PRAGMA busy_timeout = 5000");
-		expect(() => createBunSqliteExecutor(database)).toThrow("busy_timeout must be 0");
-		expect(() => createBunSqliteExecutor(database, { allowBusyTimeout: true })).not.toThrow();
+	test("requires busy_timeout 0 unless the connection is alone in its process", async () => {
+		const opened: Database[] = [];
+		const open = () => {
+			const database = new Database(":memory:");
+			database.run("PRAGMA busy_timeout = 5000");
+			opened.push(database);
+			return database;
+		};
+		expect(() => createBunSqliteExecutor(open)).toThrow("busy_timeout must be 0");
+		// The refused connection was closed by the executor, not left to the caller.
+		expect(() => opened[0]?.query("SELECT 1").get()).toThrow();
+		const executor = createBunSqliteExecutor(open, { allowBusyTimeout: true });
+		await executor.close();
 	});
 
 	test("rolls back when COMMIT itself fails", async () => {
-		const database = memoryDatabase();
-		database.run("CREATE TABLE parent (id TEXT PRIMARY KEY)");
-		database.run(
+		const executor = memoryExecutor();
+		await executor.query("CREATE TABLE parent (id TEXT PRIMARY KEY)");
+		await executor.query(
 			"CREATE TABLE child (parent_id TEXT REFERENCES parent (id) DEFERRABLE INITIALLY DEFERRED)",
 		);
-		const executor = createBunSqliteExecutor(database);
 		await expect(
 			executor.transaction({ behavior: "immediate" }, async (inner) => {
 				await inner.query("INSERT INTO child VALUES ('missing')");
 			}),
 		).rejects.toThrow("FOREIGN KEY constraint failed");
-		expect(database.inTransaction).toBe(false);
+		await expectOutsideTransaction(executor);
 		await expect(executor.query("SELECT count(*) AS count FROM child")).resolves.toMatchObject({
 			rows: [{ count: 0 }],
 		});
 	});
 
 	test("reports changed rows for statements without results", async () => {
-		const database = memoryDatabase();
-		database.run("CREATE TABLE item (value TEXT)");
-		const executor = createBunSqliteExecutor(database);
+		const executor = memoryExecutor();
+		await executor.query("CREATE TABLE item (value TEXT)");
 		await expect(executor.query("INSERT INTO item VALUES (?), (?)", ["a", "b"])).resolves.toEqual({
 			rows: [],
 			rowCount: 2,

@@ -14,7 +14,6 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as sharingPostgres from "@rolebook/sharing-postgres";
 import * as sharingSqlite from "@rolebook/sharing-sqlite";
-import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
 import ts from "typescript-v6";
 import { RolebookConfigurationError } from "../src/errors.js";
 import * as bindingConfigModule from "../src/membership-binding-config.js";
@@ -26,6 +25,7 @@ import {
 } from "../src/membership-catalog.js";
 import { createMembershipEvidenceSource } from "../src/membership-evidence.js";
 import { resolveTables } from "../src/tables.js";
+import { onRolebookConnection, temporaryDatabasePath } from "./sqlite-second-connection.js";
 
 type Dialect = "postgres" | "sqlite";
 type Descriptor = Record<string, unknown>;
@@ -1004,15 +1004,17 @@ describe("PostgreSQL parity with the installed generator", () => {
 
 describe("SQLite parity with real migrations applied in memory", () => {
 	async function applied(descriptors: Record<string, Descriptor>) {
-		const db = new Database(":memory:");
+		// A file, so Rolebook's executor can open its own connection to it.
+		const db = new Database(temporaryDatabasePath());
 		db.exec("PRAGMA foreign_keys = ON");
 		for (const descriptor of Object.values(descriptors))
 			db.exec(
 				`CREATE TABLE "${descriptor.table}" ("${descriptor.tenantColumn}" TEXT NOT NULL, "${descriptor.idColumn}" TEXT NOT NULL, "${descriptor.resourceVersionColumn}" INTEGER NOT NULL)`,
 			);
-		const executor = createBunSqliteExecutor(db);
-		for (const descriptor of Object.values(descriptors))
-			await sharingSqlite.applyResourceSharingMigrations(executor, descriptor as never);
+		await onRolebookConnection(db, async (executor) => {
+			for (const descriptor of Object.values(descriptors))
+				await sharingSqlite.applyResourceSharingMigrations(executor, descriptor as never);
+		});
 		return db;
 	}
 

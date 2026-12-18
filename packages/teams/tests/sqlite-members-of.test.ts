@@ -1,10 +1,9 @@
-import { Database } from "bun:sqlite";
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ParameterizedSqliteExecutor, SqlValue } from "@rolebook/sharing-sqlite";
-import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
+import { createBunSqliteExecutor, type OwnedExecutor } from "@rolebook/sharing-sqlite/bun";
 import { createBunSqliteQueryExecutor } from "@rolebook/sharing-sqlite/bun-query";
 import { MAX_TEAMS_PER_SUBJECT, TeamDirectoryError } from "../src/index.js";
 import {
@@ -18,22 +17,23 @@ import {
 	seededMemberships,
 	traverseMembers,
 } from "./members-of-world.js";
+import { sqlAll, sqlGet, sqlRun } from "./sqlite-statements.js";
 import { tenantA, tenantB } from "./support.js";
 
 const design = { type: "team", id: "design" } as const;
-const openDatabases: Database[] = [];
+const openDatabases: OwnedExecutor[] = [];
 const tempDirs: string[] = [];
 
 async function cleanupResources(): Promise<void> {
-	for (const db of openDatabases.splice(0)) db.close();
+	for (const db of openDatabases.splice(0)) await db.close();
 	await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 }
 
 afterEach(cleanupResources);
 afterAll(cleanupResources);
 
-function openMemoryDb(): Database {
-	const db = new Database(":memory:");
+function openMemoryDb(): OwnedExecutor {
+	const db = createBunSqliteExecutor(":memory:");
 	openDatabases.push(db);
 	return db;
 }
@@ -49,17 +49,23 @@ function tablesFor(mode: SqliteStoreMode): SqliteTeamDirectoryTables | undefined
 	};
 }
 
-function createSeededDb(mode: SqliteStoreMode, db: Database = openMemoryDb()): Database {
-	db.run(
+async function createSeededDb(
+	mode: SqliteStoreMode,
+	db: OwnedExecutor = openMemoryDb(),
+): Promise<OwnedExecutor> {
+	await sqlRun(
+		db,
 		"CREATE TABLE team (tenant_id TEXT NOT NULL, id TEXT PRIMARY KEY, UNIQUE (tenant_id, id))",
 	);
 	if (mode === "tenant-column") {
 		// Omit UNIQUE (team_id, user_id) so duplicate membership rows can be tested directly.
-		db.run(
+		await sqlRun(
+			db,
 			"CREATE TABLE team_member (tenant_id TEXT NOT NULL, team_id TEXT NOT NULL, user_id TEXT, FOREIGN KEY (tenant_id, team_id) REFERENCES team (tenant_id, id) ON DELETE CASCADE)",
 		);
 	} else {
-		db.run(
+		await sqlRun(
+			db,
 			"CREATE TABLE team_member (team_id TEXT NOT NULL, user_id TEXT, FOREIGN KEY (team_id) REFERENCES team (id) ON DELETE CASCADE)",
 		);
 	}
@@ -69,28 +75,34 @@ function createSeededDb(mode: SqliteStoreMode, db: Database = openMemoryDb()): D
 		[tenantA, "empty_team"],
 		[tenantB, "research"],
 	] as const) {
-		db.run("INSERT INTO team (tenant_id, id) VALUES (?, ?)", [tenantId, teamId]);
+		await sqlRun(db, "INSERT INTO team (tenant_id, id) VALUES (?, ?)", [tenantId, teamId]);
 	}
 	for (const [tenantId, teamId, userId] of seededMemberships()) {
 		if (mode === "tenant-column") {
-			db.run("INSERT INTO team_member (tenant_id, team_id, user_id) VALUES (?, ?, ?)", [
+			await sqlRun(db, "INSERT INTO team_member (tenant_id, team_id, user_id) VALUES (?, ?, ?)", [
 				tenantId,
 				teamId,
 				userId,
 			]);
 		} else {
-			db.run("INSERT INTO team_member (team_id, user_id) VALUES (?, ?)", [teamId, userId]);
+			await sqlRun(db, "INSERT INTO team_member (team_id, user_id) VALUES (?, ?)", [
+				teamId,
+				userId,
+			]);
 		}
 	}
 	// Duplicate pair must be deduplicated before limit.
 	if (mode === "tenant-column") {
-		db.run("INSERT INTO team_member (tenant_id, team_id, user_id) VALUES (?, ?, ?)", [
+		await sqlRun(db, "INSERT INTO team_member (tenant_id, team_id, user_id) VALUES (?, ?, ?)", [
 			tenantA,
 			"design",
 			"alice",
 		]);
 	} else {
-		db.run("INSERT INTO team_member (team_id, user_id) VALUES (?, ?)", ["design", "alice"]);
+		await sqlRun(db, "INSERT INTO team_member (team_id, user_id) VALUES (?, ?)", [
+			"design",
+			"alice",
+		]);
 	}
 	return db;
 }
@@ -123,8 +135,8 @@ async function rejectsWith(call: Promise<unknown>, code: string): Promise<void> 
 for (const mode of ["tenant-column", "globally-unique"] as const) {
 	describe(`SQLite membersOf (${mode})`, () => {
 		test("pages direct members in binary order, exactly once, consistent with teamsOf (A9, A10)", async () => {
-			const db = createSeededDb(mode);
-			const directory = directoryFor(createBunSqliteExecutor(db), mode);
+			const db = await createSeededDb(mode);
+			const directory = directoryFor(db, mode);
 			await expectMembersConsistentWithTeamsOf(directory);
 			const { ids, pages } = await traverseMembers(directory, tenantA, design, 5);
 			expect(pages.map((page) => [page.members.length, page.exhausted])).toEqual([
@@ -149,9 +161,9 @@ for (const mode of ["tenant-column", "globally-unique"] as const) {
 
 		test("answers an empty exhausted page for an empty, missing, cross-tenant, or malformed team/tenant", async () => {
 			const queries: string[] = [];
-			const db = createSeededDb(mode);
+			const db = await createSeededDb(mode);
 			const directory = directoryFor(
-				trackingExecutor(createBunSqliteExecutor(db), (sql) => queries.push(sql)),
+				trackingExecutor(db, (sql) => queries.push(sql)),
 				mode,
 			);
 			const empty = { members: [], exhausted: true };
@@ -184,9 +196,9 @@ for (const mode of ["tenant-column", "globally-unique"] as const) {
 
 		test("rejects an invalid limit and an invalid cursor before any query", async () => {
 			const queries: string[] = [];
-			const db = createSeededDb(mode);
+			const db = await createSeededDb(mode);
 			const directory = directoryFor(
-				trackingExecutor(createBunSqliteExecutor(db), (sql) => queries.push(sql)),
+				trackingExecutor(db, (sql) => queries.push(sql)),
 				mode,
 			);
 			for (const limit of [0, 101, 1.5, -1, Number.NaN, Number.POSITIVE_INFINITY, "10" as never])
@@ -203,8 +215,8 @@ for (const mode of ["tenant-column", "globally-unique"] as const) {
 		});
 
 		test("treats quotes and SQL fragments in tenants, teams and cursors as data (A11)", async () => {
-			const db = createSeededDb(mode);
-			const directory = directoryFor(createBunSqliteExecutor(db), mode);
+			const db = await createSeededDb(mode);
+			const directory = directoryFor(db, mode);
 			for (const [tenantId, id] of [
 				[`${tenantA}' OR '1'='1`, "design"],
 				[tenantA, "design' OR '1'='1"],
@@ -226,31 +238,35 @@ for (const mode of ["tenant-column", "globally-unique"] as const) {
 					all.filter((id) => Buffer.compare(Buffer.from(id), Buffer.from(cursor)) > 0),
 				);
 			}
-			const count = db.query<{ n: number }, []>("SELECT count(*) AS n FROM team_member").get();
+			const count = await sqlGet<{ n: number }>(db, "SELECT count(*) AS n FROM team_member");
 			expect(count?.n).toBeGreaterThan(0);
 		});
 
 		test("fails the whole call on malformed member rows (empty, oversized, NULL, BLOB)", async () => {
-			const db = createSeededDb(mode);
-			const directory = directoryFor(createBunSqliteExecutor(db), mode);
-			const insertBad = (value: SqlValue) => {
+			const db = await createSeededDb(mode);
+			const directory = directoryFor(db, mode);
+			const insertBad = async (value: SqlValue) => {
 				if (mode === "tenant-column") {
-					db.run("INSERT INTO team_member (tenant_id, team_id, user_id) VALUES (?, 'design', ?)", [
-						tenantA,
+					await sqlRun(
+						db,
+						"INSERT INTO team_member (tenant_id, team_id, user_id) VALUES (?, 'design', ?)",
+						[tenantA, value],
+					);
+				} else {
+					await sqlRun(db, "INSERT INTO team_member (team_id, user_id) VALUES ('design', ?)", [
 						value,
 					]);
-				} else {
-					db.run("INSERT INTO team_member (team_id, user_id) VALUES ('design', ?)", [value]);
 				}
 			};
-			const deleteBad = (value: SqlValue) => {
+			const deleteBad = async (value: SqlValue) => {
 				if (value === null) {
-					db.run("DELETE FROM team_member WHERE user_id IS NULL");
+					await sqlRun(db, "DELETE FROM team_member WHERE user_id IS NULL");
 				} else {
-					db.run("DELETE FROM team_member WHERE user_id = ? AND typeof(user_id) = typeof(?)", [
-						value,
-						value,
-					]);
+					await sqlRun(
+						db,
+						"DELETE FROM team_member WHERE user_id = ? AND typeof(user_id) = typeof(?)",
+						[value, value],
+					);
 				}
 			};
 			for (const bad of [
@@ -260,12 +276,12 @@ for (const mode of ["tenant-column", "globally-unique"] as const) {
 				// ASCII bytes in a BLOB must never be coerced into a valid string ID.
 				new TextEncoder().encode("alice"),
 			] as const) {
-				insertBad(bad);
+				await insertBad(bad);
 				await rejectsWith(
 					directory.membersOf({ tenantId: tenantA, group: design, limit: 100 }),
 					"TEAM_RECORD_INVALID",
 				);
-				deleteBad(bad);
+				await deleteBad(bad);
 			}
 			// After cleanup, paging resumes normally.
 			await expect(
@@ -278,17 +294,18 @@ for (const mode of ["tenant-column", "globally-unique"] as const) {
 describe("SQLite membersOf canonical identities, collation, and tenant isolation", () => {
 	test("integer and text IDs: one canonical text identity for teams and members, rejecting aliases", async () => {
 		const db = openMemoryDb();
-		const executor = createBunSqliteExecutor(db);
+		const executor = db;
 		const empty = { members: [], exhausted: true };
 
 		// Integer IDs: canonical spelling has no leading zeros or sign.
-		db.run("CREATE TABLE int_team (tenant_id TEXT NOT NULL, id INTEGER PRIMARY KEY)");
-		db.run(
+		await sqlRun(db, "CREATE TABLE int_team (tenant_id TEXT NOT NULL, id INTEGER PRIMARY KEY)");
+		await sqlRun(
+			db,
 			"CREATE TABLE int_member (tenant_id TEXT NOT NULL, team_id INTEGER NOT NULL, user_id INTEGER NOT NULL)",
 		);
-		db.run("INSERT INTO int_team VALUES (?, 7)", [tenantA]);
+		await sqlRun(db, "INSERT INTO int_team VALUES (?, 7)", [tenantA]);
 		for (const user of [7, 42, 10, 42, 7]) {
-			db.run("INSERT INTO int_member VALUES (?, 7, ?)", [tenantA, user]);
+			await sqlRun(db, "INSERT INTO int_member VALUES (?, 7, ?)", [tenantA, user]);
 		}
 		const intDir = createSqliteTeamDirectory({
 			executor,
@@ -335,15 +352,19 @@ describe("SQLite membersOf canonical identities, collation, and tenant isolation
 		).toEqual([]);
 
 		// Text IDs: case and Unicode normalization forms stay distinct.
-		db.run("CREATE TABLE text_team (tenant_id TEXT NOT NULL, id TEXT PRIMARY KEY)");
-		db.run(
+		await sqlRun(db, "CREATE TABLE text_team (tenant_id TEXT NOT NULL, id TEXT PRIMARY KEY)");
+		await sqlRun(
+			db,
 			"CREATE TABLE text_member (tenant_id TEXT NOT NULL, team_id TEXT NOT NULL, user_id TEXT NOT NULL)",
 		);
-		db.run("INSERT INTO text_team VALUES (?, 'Design'), (?, 'design')", [tenantA, tenantA]);
+		await sqlRun(db, "INSERT INTO text_team VALUES (?, 'Design'), (?, 'design')", [
+			tenantA,
+			tenantA,
+		]);
 		for (const user of ["bob", "Bob", "é", "e\u0301", "bob", "Design"]) {
-			db.run("INSERT INTO text_member VALUES (?, 'Design', ?)", [tenantA, user]);
+			await sqlRun(db, "INSERT INTO text_member VALUES (?, 'Design', ?)", [tenantA, user]);
 		}
-		db.run("INSERT INTO text_member VALUES (?, 'design', 'other')", [tenantA]);
+		await sqlRun(db, "INSERT INTO text_member VALUES (?, 'design', 'other')", [tenantA]);
 		const textDir = createSqliteTeamDirectory({
 			executor,
 			tables: {
@@ -372,10 +393,10 @@ describe("SQLite membersOf canonical identities, collation, and tenant isolation
 		).toEqual(["other"]);
 
 		// REAL storage class in an untyped/numeric column fails closed instead of coercing to text.
-		db.run("CREATE TABLE dyn_team (tenant_id TEXT NOT NULL, id)");
-		db.run("CREATE TABLE dyn_member (tenant_id TEXT NOT NULL, team_id, user_id)");
-		db.run("INSERT INTO dyn_team VALUES (?, 'design'), (?, 1.5)", [tenantA, tenantA]);
-		db.run("INSERT INTO dyn_member VALUES (?, 'design', 1.5), (?, 1.5, 'alice')", [
+		await sqlRun(db, "CREATE TABLE dyn_team (tenant_id TEXT NOT NULL, id)");
+		await sqlRun(db, "CREATE TABLE dyn_member (tenant_id TEXT NOT NULL, team_id, user_id)");
+		await sqlRun(db, "INSERT INTO dyn_team VALUES (?, 'design'), (?, 1.5)", [tenantA, tenantA]);
+		await sqlRun(db, "INSERT INTO dyn_member VALUES (?, 'design', 1.5), (?, 1.5, 'alice')", [
 			tenantA,
 			tenantA,
 		]);
@@ -405,18 +426,21 @@ describe("SQLite membersOf canonical identities, collation, and tenant isolation
 
 	test("COLLATE NOCASE columns still enforce exact binary team, member, and tenant matching", async () => {
 		const db = openMemoryDb();
-		db.run(
+		await sqlRun(
+			db,
 			"CREATE TABLE team (tenant_id TEXT COLLATE NOCASE NOT NULL, id TEXT COLLATE NOCASE PRIMARY KEY)",
 		);
-		db.run(
+		await sqlRun(
+			db,
 			"CREATE TABLE team_member (tenant_id TEXT COLLATE NOCASE NOT NULL, team_id TEXT COLLATE NOCASE NOT NULL, user_id TEXT COLLATE NOCASE NOT NULL)",
 		);
-		db.run("INSERT INTO team VALUES (?, 'Design')", [tenantA]);
-		db.run(
+		await sqlRun(db, "INSERT INTO team VALUES (?, 'Design')", [tenantA]);
+		await sqlRun(
+			db,
 			"INSERT INTO team_member VALUES (?, 'Design', 'Zed'), (?, 'Design', 'amy'), (?, 'Design', 'Amy'), (?, 'Design', 'intruder')",
 			[tenantA, tenantA, tenantA, tenantA.toUpperCase()],
 		);
-		const directory = createSqliteTeamDirectory({ executor: createBunSqliteExecutor(db) });
+		const directory = createSqliteTeamDirectory({ executor: db });
 		// Wrong team case and wrong tenant case both return empty.
 		await expect(
 			directory.membersOf({
@@ -445,19 +469,22 @@ describe("SQLite membersOf canonical identities, collation, and tenant isolation
 
 	test("tenants sharing a team ID never see each other's members (A9)", async () => {
 		const db = openMemoryDb();
-		db.run(
+		await sqlRun(
+			db,
 			"CREATE TABLE team (tenant_id TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (tenant_id, id))",
 		);
-		db.run(
+		await sqlRun(
+			db,
 			"CREATE TABLE team_member (tenant_id TEXT NOT NULL, team_id TEXT NOT NULL, user_id TEXT NOT NULL, PRIMARY KEY (tenant_id, team_id, user_id))",
 		);
-		db.run("INSERT INTO team VALUES (?, 'eng'), (?, 'eng')", [tenantA, tenantB]);
-		db.run(
+		await sqlRun(db, "INSERT INTO team VALUES (?, 'eng'), (?, 'eng')", [tenantA, tenantB]);
+		await sqlRun(
+			db,
 			"INSERT INTO team_member VALUES (?, 'eng', 'ann'), (?, 'eng', 'ben'), (?, 'eng', 'cat'), (?, 'eng', 'dan')",
 			[tenantA, tenantB, tenantB, "tenant_c"],
 		);
 		const directory = createSqliteTeamDirectory({
-			executor: createBunSqliteExecutor(db),
+			executor: db,
 			tables: DEFAULT_SQLITE_TEAM_TABLES,
 		});
 		const eng = { type: "team", id: "eng" } as const;
@@ -480,7 +507,7 @@ describe("SQLite membersOf canonical identities, collation, and tenant isolation
 
 	test("validates configuration, supports custom types, and enforces teamsOf bounds", async () => {
 		const db = openMemoryDb();
-		const executor = createBunSqliteExecutor(db);
+		const executor = db;
 		expect(() =>
 			createSqliteTeamDirectory({
 				executor,
@@ -497,8 +524,12 @@ describe("SQLite membersOf canonical identities, collation, and tenant isolation
 			}),
 		).toThrow(TypeError);
 
-		db.run("CREATE TABLE squad (org_id TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (org_id, id))");
-		db.run(
+		await sqlRun(
+			db,
+			"CREATE TABLE squad (org_id TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (org_id, id))",
+		);
+		await sqlRun(
+			db,
 			"CREATE TABLE squad_member (org_id TEXT NOT NULL, squad_id TEXT NOT NULL, member_id TEXT NOT NULL)",
 		);
 		const custom = createSqliteTeamDirectory({
@@ -515,8 +546,8 @@ describe("SQLite membersOf canonical identities, collation, and tenant isolation
 				teamType: "squad",
 			},
 		});
-		db.run("INSERT INTO squad VALUES (?, 'alpha')", [tenantA]);
-		db.run("INSERT INTO squad_member VALUES (?, 'alpha', 'm1')", [tenantA]);
+		await sqlRun(db, "INSERT INTO squad VALUES (?, 'alpha')", [tenantA]);
+		await sqlRun(db, "INSERT INTO squad_member VALUES (?, 'alpha', 'm1')", [tenantA]);
 
 		// Team subject has no teams; unsupported subject type throws.
 		expect(
@@ -546,14 +577,14 @@ describe("SQLite membersOf canonical identities, collation, and tenant isolation
 		// 64 teams succeed; 65th throws TOO_MANY_TEAMS.
 		for (let i = 0; i < MAX_TEAMS_PER_SUBJECT; i += 1) {
 			const id = `s${String(i).padStart(2, "0")}`;
-			db.run("INSERT INTO squad VALUES (?, ?)", [tenantA, id]);
-			db.run("INSERT INTO squad_member VALUES (?, ?, 'busy')", [tenantA, id]);
+			await sqlRun(db, "INSERT INTO squad VALUES (?, ?)", [tenantA, id]);
+			await sqlRun(db, "INSERT INTO squad_member VALUES (?, ?, 'busy')", [tenantA, id]);
 		}
 		expect(
 			await custom.teamsOf({ tenantId: tenantA, subject: { type: "member", id: "busy" } }),
 		).toHaveLength(MAX_TEAMS_PER_SUBJECT);
-		db.run("INSERT INTO squad VALUES (?, 's64')", [tenantA]);
-		db.run("INSERT INTO squad_member VALUES (?, 's64', 'busy')", [tenantA]);
+		await sqlRun(db, "INSERT INTO squad VALUES (?, 's64')", [tenantA]);
+		await sqlRun(db, "INSERT INTO squad_member VALUES (?, 's64', 'busy')", [tenantA]);
 		await rejectsWith(
 			custom.teamsOf({ tenantId: tenantA, subject: { type: "member", id: "busy" } }),
 			"TOO_MANY_TEAMS",
@@ -563,24 +594,27 @@ describe("SQLite membersOf canonical identities, collation, and tenant isolation
 	test("rejects mismatched stored membership team keys (COLLATE NOCASE & INTEGER/TEXT aliases) in both modes", async () => {
 		for (const mode of ["tenant-column", "globally-unique"] as const) {
 			const db = openMemoryDb();
-			const executor = createBunSqliteExecutor(db);
-			db.run(
+			const executor = db;
+			await sqlRun(
+				db,
 				"CREATE TABLE team (tenant_id TEXT COLLATE NOCASE NOT NULL, id TEXT COLLATE NOCASE PRIMARY KEY)",
 			);
 			if (mode === "tenant-column") {
-				db.run(
+				await sqlRun(
+					db,
 					"CREATE TABLE team_member (tenant_id TEXT COLLATE NOCASE NOT NULL, team_id TEXT COLLATE NOCASE NOT NULL, user_id TEXT NOT NULL)",
 				);
-				db.run("INSERT INTO team VALUES (?, 'Design')", [tenantA]);
-				db.run("INSERT INTO team_member VALUES (?, 'Design', 'exact')", [tenantA]);
-				db.run("INSERT INTO team_member VALUES (?, 'design', 'wrong_case')", [tenantA]);
+				await sqlRun(db, "INSERT INTO team VALUES (?, 'Design')", [tenantA]);
+				await sqlRun(db, "INSERT INTO team_member VALUES (?, 'Design', 'exact')", [tenantA]);
+				await sqlRun(db, "INSERT INTO team_member VALUES (?, 'design', 'wrong_case')", [tenantA]);
 			} else {
-				db.run(
+				await sqlRun(
+					db,
 					"CREATE TABLE team_member (team_id TEXT COLLATE NOCASE NOT NULL, user_id TEXT NOT NULL)",
 				);
-				db.run("INSERT INTO team VALUES (?, 'Design')", [tenantA]);
-				db.run("INSERT INTO team_member VALUES ('Design', 'exact')");
-				db.run("INSERT INTO team_member VALUES ('design', 'wrong_case')");
+				await sqlRun(db, "INSERT INTO team VALUES (?, 'Design')", [tenantA]);
+				await sqlRun(db, "INSERT INTO team_member VALUES ('Design', 'exact')");
+				await sqlRun(db, "INSERT INTO team_member VALUES ('design', 'wrong_case')");
 			}
 			const directory = directoryFor(executor, mode);
 			const page = await directory.membersOf({
@@ -600,20 +634,24 @@ describe("SQLite membersOf canonical identities, collation, and tenant isolation
 
 			// INTEGER team key with TEXT membership key storing alias "007" vs canonical "7".
 			const numDb = openMemoryDb();
-			const numExec = createBunSqliteExecutor(numDb);
-			numDb.run("CREATE TABLE team (tenant_id TEXT NOT NULL, id INTEGER PRIMARY KEY)");
+			const numExec = numDb;
+			await sqlRun(numDb, "CREATE TABLE team (tenant_id TEXT NOT NULL, id INTEGER PRIMARY KEY)");
 			if (mode === "tenant-column") {
-				numDb.run(
+				await sqlRun(
+					numDb,
 					"CREATE TABLE team_member (tenant_id TEXT NOT NULL, team_id TEXT NOT NULL, user_id TEXT NOT NULL)",
 				);
-				numDb.run("INSERT INTO team VALUES (?, 7)", [tenantA]);
-				numDb.run("INSERT INTO team_member VALUES (?, '7', 'canonical')", [tenantA]);
-				numDb.run("INSERT INTO team_member VALUES (?, '007', 'alias')", [tenantA]);
+				await sqlRun(numDb, "INSERT INTO team VALUES (?, 7)", [tenantA]);
+				await sqlRun(numDb, "INSERT INTO team_member VALUES (?, '7', 'canonical')", [tenantA]);
+				await sqlRun(numDb, "INSERT INTO team_member VALUES (?, '007', 'alias')", [tenantA]);
 			} else {
-				numDb.run("CREATE TABLE team_member (team_id TEXT NOT NULL, user_id TEXT NOT NULL)");
-				numDb.run("INSERT INTO team VALUES (?, 7)", [tenantA]);
-				numDb.run("INSERT INTO team_member VALUES ('7', 'canonical')");
-				numDb.run("INSERT INTO team_member VALUES ('007', 'alias')");
+				await sqlRun(
+					numDb,
+					"CREATE TABLE team_member (team_id TEXT NOT NULL, user_id TEXT NOT NULL)",
+				);
+				await sqlRun(numDb, "INSERT INTO team VALUES (?, 7)", [tenantA]);
+				await sqlRun(numDb, "INSERT INTO team_member VALUES ('7', 'canonical')");
+				await sqlRun(numDb, "INSERT INTO team_member VALUES ('007', 'alias')");
 			}
 			const numDir = directoryFor(numExec, mode);
 			expect(
@@ -638,14 +676,15 @@ describe("SQLite membersOf canonical identities, collation, and tenant isolation
 
 	test("rejects numeric tenant aliases on INTEGER team and TEXT membership tenant columns", async () => {
 		const db = openMemoryDb();
-		const executor = createBunSqliteExecutor(db);
-		db.run("CREATE TABLE team (tenant_id INTEGER NOT NULL, id TEXT NOT NULL)");
-		db.run(
+		const executor = db;
+		await sqlRun(db, "CREATE TABLE team (tenant_id INTEGER NOT NULL, id TEXT NOT NULL)");
+		await sqlRun(
+			db,
 			"CREATE TABLE team_member (tenant_id TEXT NOT NULL, team_id TEXT NOT NULL, user_id TEXT NOT NULL)",
 		);
-		db.run("INSERT INTO team VALUES (7, 'design')");
-		db.run("INSERT INTO team_member VALUES ('7', 'design', 'alice')");
-		db.run("INSERT INTO team_member VALUES ('007', 'design', 'alias_tenant_member')");
+		await sqlRun(db, "INSERT INTO team VALUES (7, 'design')");
+		await sqlRun(db, "INSERT INTO team_member VALUES ('7', 'design', 'alice')");
+		await sqlRun(db, "INSERT INTO team_member VALUES ('007', 'design', 'alias_tenant_member')");
 		const directory = createSqliteTeamDirectory({ executor });
 
 		// Canonical tenant "7" matches team 7 and canonical member '7', never member '007'.
@@ -675,12 +714,15 @@ describe("SQLite membersOf canonical identities, collation, and tenant isolation
 
 	test("fails closed on continuation pages when a malformed membership (NULL, REAL, BLOB, empty, oversized) exists", async () => {
 		const db = openMemoryDb();
-		const executor = createBunSqliteExecutor(db);
-		db.run("CREATE TABLE team (tenant_id TEXT NOT NULL, id TEXT NOT NULL)");
-		db.run("CREATE TABLE team_member (tenant_id TEXT NOT NULL, team_id TEXT NOT NULL, user_id)");
-		db.run("INSERT INTO team VALUES (?, 'design')", [tenantA]);
-		db.run("INSERT INTO team_member VALUES (?, 'design', 'alice')", [tenantA]);
-		db.run("INSERT INTO team_member VALUES (?, 'design', 'bob')", [tenantA]);
+		const executor = db;
+		await sqlRun(db, "CREATE TABLE team (tenant_id TEXT NOT NULL, id TEXT NOT NULL)");
+		await sqlRun(
+			db,
+			"CREATE TABLE team_member (tenant_id TEXT NOT NULL, team_id TEXT NOT NULL, user_id)",
+		);
+		await sqlRun(db, "INSERT INTO team VALUES (?, 'design')", [tenantA]);
+		await sqlRun(db, "INSERT INTO team_member VALUES (?, 'design', 'alice')", [tenantA]);
+		await sqlRun(db, "INSERT INTO team_member VALUES (?, 'design', 'bob')", [tenantA]);
 		const directory = createSqliteTeamDirectory({ executor });
 
 		const page1 = await directory.membersOf({ tenantId: tenantA, group: design, limit: 1 });
@@ -700,7 +742,7 @@ describe("SQLite membersOf canonical identities, collation, and tenant isolation
 			// Embedded NUL truncates SQLite's text length(), but UTF-16 length is 129 (> 128).
 			`a\u0000${"b".repeat(127)}`,
 		] as const) {
-			db.run("INSERT INTO team_member VALUES (?, 'design', ?)", [tenantA, bad]);
+			await sqlRun(db, "INSERT INTO team_member VALUES (?, 'design', ?)", [tenantA, bad]);
 			await rejectsWith(
 				directory.membersOf({
 					tenantId: tenantA,
@@ -711,19 +753,20 @@ describe("SQLite membersOf canonical identities, collation, and tenant isolation
 				"TEAM_RECORD_INVALID",
 			);
 			if (bad === null) {
-				db.run("DELETE FROM team_member WHERE user_id IS NULL");
+				await sqlRun(db, "DELETE FROM team_member WHERE user_id IS NULL");
 			} else {
-				db.run("DELETE FROM team_member WHERE user_id = ? AND typeof(user_id) = typeof(?)", [
-					bad,
-					bad,
-				]);
+				await sqlRun(
+					db,
+					"DELETE FROM team_member WHERE user_id = ? AND typeof(user_id) = typeof(?)",
+					[bad, bad],
+				);
 			}
 		}
 
 		// A valid 100-character multi-byte BMP ID (>128 UTF-8 bytes, 100 UTF-16 units) stays valid
 		// and sorts in exact COLLATE BINARY order.
 		const validBmp = "あ".repeat(100);
-		db.run("INSERT INTO team_member VALUES (?, 'design', ?)", [tenantA, validBmp]);
+		await sqlRun(db, "INSERT INTO team_member VALUES (?, 'design', ?)", [tenantA, validBmp]);
 		const pageWithBmp = await directory.membersOf({
 			tenantId: tenantA,
 			group: design,
@@ -737,7 +780,7 @@ describe("SQLite membersOf canonical identities, collation, and tenant isolation
 			],
 			exhausted: true,
 		});
-		db.run("DELETE FROM team_member WHERE user_id = ?", [validBmp]);
+		await sqlRun(db, "DELETE FROM team_member WHERE user_id = ?", [validBmp]);
 
 		// After removing malformed rows, continuation succeeds normally.
 		const page2 = await directory.membersOf({
@@ -751,14 +794,17 @@ describe("SQLite membersOf canonical identities, collation, and tenant isolation
 
 	test("unrelated physical subject_id column cannot perturb membersOf ordering or skip members", async () => {
 		const db = openMemoryDb();
-		const executor = createBunSqliteExecutor(db);
-		db.run("CREATE TABLE team (tenant_id TEXT NOT NULL, id TEXT NOT NULL)");
-		db.run(
+		const executor = db;
+		await sqlRun(db, "CREATE TABLE team (tenant_id TEXT NOT NULL, id TEXT NOT NULL)");
+		await sqlRun(
+			db,
 			"CREATE TABLE team_member (tenant_id TEXT NOT NULL, team_id TEXT NOT NULL, user_id TEXT NOT NULL, subject_id TEXT)",
 		);
-		db.run("INSERT INTO team VALUES (?, 'design')", [tenantA]);
-		db.run("INSERT INTO team_member VALUES (?, 'design', 'alice', 'non-null')", [tenantA]);
-		db.run("INSERT INTO team_member VALUES (?, 'design', 'zoe', NULL)", [tenantA]);
+		await sqlRun(db, "INSERT INTO team VALUES (?, 'design')", [tenantA]);
+		await sqlRun(db, "INSERT INTO team_member VALUES (?, 'design', 'alice', 'non-null')", [
+			tenantA,
+		]);
+		await sqlRun(db, "INSERT INTO team_member VALUES (?, 'design', 'zoe', NULL)", [tenantA]);
 		const directory = createSqliteTeamDirectory({ executor });
 		const page1 = await directory.membersOf({ tenantId: tenantA, group: design, limit: 1 });
 		expect(page1).toEqual({
@@ -781,28 +827,33 @@ describe("SQLite membersOf canonical identities, collation, and tenant isolation
 	test("uses indexes instead of scanning team or team_member tables on hot lookups", async () => {
 		for (const mode of ["tenant-column", "globally-unique"] as const) {
 			const db = openMemoryDb();
-			db.run(
+			await sqlRun(
+				db,
 				"CREATE TABLE team (tenant_id TEXT NOT NULL, id TEXT PRIMARY KEY, UNIQUE (tenant_id, id))",
 			);
 			if (mode === "tenant-column") {
-				db.run(
+				await sqlRun(
+					db,
 					"CREATE TABLE team_member (tenant_id TEXT NOT NULL, team_id TEXT NOT NULL, user_id TEXT NOT NULL, PRIMARY KEY (team_id, user_id))",
 				);
-				db.run("CREATE INDEX team_member_user_idx ON team_member (tenant_id, user_id)");
+				await sqlRun(db, "CREATE INDEX team_member_user_idx ON team_member (tenant_id, user_id)");
 			} else {
-				db.run(
+				await sqlRun(
+					db,
 					"CREATE TABLE team_member (team_id TEXT NOT NULL, user_id TEXT NOT NULL, PRIMARY KEY (team_id, user_id))",
 				);
-				db.run("CREATE INDEX team_member_user_idx ON team_member (user_id)");
+				await sqlRun(db, "CREATE INDEX team_member_user_idx ON team_member (user_id)");
 			}
 			const plans: string[] = [];
-			const base = createBunSqliteExecutor(db);
+			const base = db;
 			const directory = directoryFor(
 				{
-					query(sql, values) {
-						const rows = db
-							.query<{ detail: string }, SqlValue[]>(`EXPLAIN QUERY PLAN ${sql}`)
-							.all(...(values ?? []));
+					async query(sql, values) {
+						const rows = await sqlAll<{ detail: string }>(
+							db,
+							`EXPLAIN QUERY PLAN ${sql}`,
+							...(values ?? []),
+						);
 						plans.push(rows.map((row) => row.detail).join(" | "));
 						return base.query(sql, values);
 					},
@@ -827,14 +878,15 @@ describe("SQLite membersOf canonical identities, collation, and tenant isolation
 	test("supports unqualified team_members or colliding CTE table names and bigint-returning executors", async () => {
 		for (const tableName of ["team_members", "rolebook_members_cte"] as const) {
 			const db = openMemoryDb();
-			const base = createBunSqliteExecutor(db);
-			db.run("CREATE TABLE team (tenant_id TEXT NOT NULL, id TEXT NOT NULL)");
-			db.run(
+			const base = db;
+			await sqlRun(db, "CREATE TABLE team (tenant_id TEXT NOT NULL, id TEXT NOT NULL)");
+			await sqlRun(
+				db,
 				`CREATE TABLE "${tableName}" (tenant_id TEXT NOT NULL, team_id TEXT NOT NULL, user_id TEXT NOT NULL)`,
 			);
-			db.run("INSERT INTO team VALUES (?, 'design')", [tenantA]);
-			db.run(`INSERT INTO "${tableName}" VALUES (?, 'design', 'alice')`, [tenantA]);
-			db.run(`INSERT INTO "${tableName}" VALUES (?, 'design', 'bob')`, [tenantA]);
+			await sqlRun(db, "INSERT INTO team VALUES (?, 'design')", [tenantA]);
+			await sqlRun(db, `INSERT INTO "${tableName}" VALUES (?, 'design', 'alice')`, [tenantA]);
+			await sqlRun(db, `INSERT INTO "${tableName}" VALUES (?, 'design', 'bob')`, [tenantA]);
 			const bigintExecutor: ParameterizedSqliteExecutor = {
 				async query(sql, values) {
 					const res = await base.query<Record<string, unknown>>(sql, values);
@@ -878,12 +930,11 @@ describe("SQLite membersOf canonical identities, collation, and tenant isolation
 		const dir = await mkdtemp(join(tmpdir(), "rolebook-teams-sqlite-"));
 		tempDirs.push(dir);
 		const filename = join(dir, "teams.db");
-		const seedDb = new Database(filename);
+		const seedDb = createBunSqliteExecutor(filename);
 		try {
-			seedDb.run("PRAGMA journal_mode = WAL");
-			createSeededDb("tenant-column", seedDb);
+			await createSeededDb("tenant-column", seedDb);
 		} finally {
-			seedDb.close();
+			await seedDb.close();
 		}
 		const executor = createBunSqliteQueryExecutor({ filename });
 		try {

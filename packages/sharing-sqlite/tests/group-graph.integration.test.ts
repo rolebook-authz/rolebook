@@ -1,4 +1,3 @@
-import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import type { ResourceRef } from "@rolebook/core";
 import { type ApplyMutationRequest, HierarchyUnavailableError } from "@rolebook/sharing";
@@ -30,6 +29,7 @@ import {
 } from "../src/hierarchy-store.js";
 import { createResourceSharingMigrations, createSqliteSharingAdapter } from "../src/index.js";
 import { quoteIdentifier } from "../src/schema.js";
+import { sqlExec, sqlRun } from "./support.js";
 
 const TENANT = "tenantgraph";
 const ACTOR: ResourceRef = { type: "user", id: "ada" };
@@ -49,10 +49,11 @@ const CONTROL = {
 
 describe("sqlite nested team graph", () => {
 	test("stores a link, fences lineage, and quarantines a bad height", async () => {
-		const database = new Database(":memory:");
+		const database = createBunSqliteExecutor(":memory:");
 		const tables = hierarchyControlTables();
-		for (const migration of createHierarchyControlMigrations()) database.run(migration.sql);
-		const executor = createBunSqliteExecutor(database);
+		for (const migration of createHierarchyControlMigrations())
+			await sqlRun(database, migration.sql);
+		const executor = database;
 		const directory = {
 			async readDirectTeams(input: { readonly subject: ResourceRef }) {
 				return input.subject.id === "ada" ? [CHILD] : [];
@@ -190,16 +191,20 @@ describe("sqlite nested team graph", () => {
 			expect(repair.status).toBe("applied");
 			await alignEnrolledGraphProtocol(tx, tables, TENANT, DESCRIPTOR);
 		});
-		database.close();
+		await database.close();
 		expect(() => assertGraphDescriptor("not-a-digest")).toThrow(HierarchyUnavailableError);
 	});
 
 	test("a nested grant recomputes absent lineage for the actor and the other subject", async () => {
-		const database = new Database(":memory:");
-		database.exec(`CREATE TABLE project (
+		const database = createBunSqliteExecutor(":memory:");
+		await sqlExec(
+			database,
+			`CREATE TABLE project (
   workspace_id TEXT NOT NULL, id TEXT NOT NULL, version TEXT NOT NULL, visibility TEXT NOT NULL,
-  PRIMARY KEY (workspace_id, id))`);
-		database.run(
+  PRIMARY KEY (workspace_id, id))`,
+		);
+		await sqlRun(
+			database,
 			"INSERT INTO project (workspace_id, id, version, visibility) VALUES (?, ?, 'v1', 'private')",
 			[TENANT, "project-a"],
 		);
@@ -214,9 +219,10 @@ describe("sqlite nested team graph", () => {
 				throw new Error("unused");
 			},
 		} as const;
-		for (const migration of createResourceSharingMigrations(project)) database.run(migration.sql);
+		for (const migration of createResourceSharingMigrations(project))
+			await sqlRun(database, migration.sql);
 		const tables = hierarchyControlTables();
-		const executor = createBunSqliteExecutor(database);
+		const executor = database;
 		const directory = {
 			async readDirectTeams() {
 				return [];
@@ -394,14 +400,15 @@ describe("sqlite nested team graph", () => {
 		expect(issued?.lineageWitness).toBe(lineage.values.lineage);
 		expect(granted?.lineageDirect).toBeUndefined();
 		expect(granted?.lineageWitness).toBeUndefined();
-		database.close();
+		await database.close();
 	});
 
 	test("a stored height outside the safe integer domain is a typed refusal, not a missing node", async () => {
-		const database = new Database(":memory:");
+		const database = createBunSqliteExecutor(":memory:");
 		const tables = hierarchyControlTables();
-		for (const migration of createHierarchyControlMigrations()) database.run(migration.sql);
-		const executor = createBunSqliteExecutor(database);
+		for (const migration of createHierarchyControlMigrations())
+			await sqlRun(database, migration.sql);
+		const executor = database;
 		const profile = {
 			tenantId: TENANT,
 			profileId: tables.profileId,
@@ -459,6 +466,6 @@ VALUES (?, '1', '1', 'reset_nodes', 0, '{', NULL)`,
 			]);
 			expect(await store.readRepair()).toBeNull();
 		});
-		database.close();
+		await database.close();
 	});
 });

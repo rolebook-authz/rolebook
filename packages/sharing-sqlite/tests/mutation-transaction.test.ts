@@ -1,4 +1,3 @@
-import { Database } from "bun:sqlite";
 /**
  * The mutation-transaction port on a flat SQLite tenant: the hooks run inside the `BEGIN IMMEDIATE`
  * transaction, before any effect and after the revision is known, a hook fault rolls the whole
@@ -14,9 +13,10 @@ import {
 	mutationTransactionAdapter,
 	mutationTransactionPort,
 } from "@rolebook/sharing/internal/transaction-runtime";
+import { createBunSqliteExecutor } from "../src/bun.js";
 import { retryBusy } from "../src/sql.js";
 import { sqliteAdapterContractFactory } from "./adapter-contract-fixture.js";
-import { bunExecutor, contractTenant, temporaryDirectory } from "./support.js";
+import { contractTenant, temporaryDirectory } from "./support.js";
 
 const { owner, viewer } = sharingAdapterContractSubjects;
 const project = { type: "project", id: "project_1" } as const;
@@ -29,10 +29,8 @@ afterEach(() => {
 async function open() {
 	const directory = temporaryDirectory();
 	cleanup.push(() => directory.dispose());
-	const database = new Database(join(directory.path, "sharing.sqlite"));
-	cleanup.push(() => database.close());
-	database.exec("PRAGMA journal_mode = WAL");
-	const executor = bunExecutor(database);
+	const executor = createBunSqliteExecutor(join(directory.path, "sharing.sqlite"));
+	cleanup.push(() => executor.close());
 	const fixture = await sqliteAdapterContractFactory(async () => executor).create();
 	await fixture.seed();
 	const port = mutationTransactionPort(

@@ -68,6 +68,7 @@ import {
 import { createLibsqlExecutor } from "../src/libsql.js";
 import { sharingTables } from "../src/schema.js";
 import { withImmediateRetry, type ImmediateSqliteTransaction } from "../src/sql.js";
+import { retainedHandleForFaultInjection } from "./fixtures/retained-handle.mjs";
 import { hierarchyFamily } from "./support.js";
 
 type Driver = "bun" | "libsql" | "worker";
@@ -255,19 +256,19 @@ ON CONFLICT (tenant_id, subject_type, id) DO UPDATE SET revision = revision + 1,
 		db.exec(
 			"PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=0; PRAGMA synchronous=FULL",
 		);
-		executor = createBunSqliteExecutor({
-			get inTransaction() {
-				return db.inTransaction;
-			},
-			prepare(sql) {
-				const seam = take(sql);
-				if (seam) {
-					seam.sync();
-					if (seam.fail) throw seam.fail();
-				}
-				return db.prepare(sql);
-			},
-		});
+		executor = createBunSqliteExecutor(() =>
+			// Fault injection: the test keeps the handle (see retained-handle.mjs).
+			retainedHandleForFaultInjection(db, {
+				prepare(sql: string) {
+					const seam = take(sql);
+					if (seam) {
+						seam.sync();
+						if (seam.fail) throw seam.fail();
+					}
+					return db.prepare(sql);
+				},
+			}),
+		);
 		close = async () => db.close();
 	} else if (driver === "libsql") {
 		const client = createClient({ url: `file:${path}` });

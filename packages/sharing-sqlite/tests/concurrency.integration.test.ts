@@ -3,7 +3,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import type { ResourceRef } from "@rolebook/core";
 import type { ApplyMutationRequest } from "@rolebook/sharing";
-import { createBunSqliteExecutor } from "../src/bun.js";
+import { createBunSqliteExecutor, type OwnedExecutor } from "../src/bun.js";
 import {
 	applyResourceSharingMigrations,
 	createSqliteMembershipEligibilityFence,
@@ -144,22 +144,33 @@ async function createHarness(): Promise<Harness> {
 	const directory = temporaryDirectory();
 	const path = join(directory.path, "sharing.db");
 	const connections: Database[] = [];
-	const connection = () => {
+	const executors: OwnedExecutor[] = [];
+	/** A new connection to the file; the executors below each open their own and hold it alone. */
+	const open = () => {
 		const database = new Database(path);
 		database.run("PRAGMA busy_timeout = 0");
 		database.run("PRAGMA synchronous = OFF");
+		return database;
+	};
+	const connection = () => {
+		const database = open();
 		connections.push(database);
 		return database;
+	};
+	const ownExecutor = () => {
+		const executor = createBunSqliteExecutor(open);
+		executors.push(executor);
+		return executor;
 	};
 	const setup = connection();
 	expect(setup.query("PRAGMA journal_mode = WAL").get()).toEqual({ journal_mode: "wal" });
 	for (const statement of APPLICATION_SCHEMA) setup.run(statement);
-	const setupExecutor = createBunSqliteExecutor(setup);
+	const setupExecutor = ownExecutor();
 	await applyResourceSharingMigrations(setupExecutor, resource);
 	const harness: Harness = {
 		path,
 		connection,
-		executor: () => observeBusy(createBunSqliteExecutor(connection())),
+		executor: () => observeBusy(ownExecutor()),
 		adapter: (executor, fence = baseFence) =>
 			createSqliteSharingAdapter({
 				executor,
@@ -195,6 +206,7 @@ async function createHarness(): Promise<Harness> {
 			});
 		},
 		dispose() {
+			for (const executor of executors.splice(0)) void executor.close();
 			for (const database of connections.splice(0)) database.close();
 			directory.dispose();
 		},

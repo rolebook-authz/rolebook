@@ -82,6 +82,7 @@ import { exactSqliteCellSql } from "../src/protected-snapshot.js";
 import { withImmediateRetry } from "../src/sql.js";
 import type { ParameterizedSqliteExecutor } from "../src/sql.js";
 import { portWorkerHost } from "./bun-query-support.js";
+import { retainedHandleForFaultInjection } from "./fixtures/retained-handle.mjs";
 import { testDoubleEnrollmentPolicy } from "./policy-identity-test-double.js";
 
 function present<T>(value: T | undefined): T {
@@ -94,8 +95,8 @@ describe.each(["bun", "libsql", "worker"] as const)("protected %s", (driver) => 
 	const path = join(directory, "test.sqlite");
 	const db = new Database(path);
 	db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL");
-	const secondDb = new Database(path);
-	secondDb.exec("PRAGMA synchronous=FULL");
+	// A second executor on its own connection; the path form sets synchronous=FULL.
+	const secondBun = createBunSqliteExecutor(path);
 	/** Loses the acknowledgement of the next protected WRITE COMMIT (the journal-recording one). */
 	let loseCommitAcknowledgement = false;
 	/** F1: loses the acknowledgement of the next PRELIMINARY read COMMIT (route probe, no journal). */
@@ -139,34 +140,34 @@ describe.each(["bun", "libsql", "worker"] as const)("protected %s", (driver) => 
 		};
 	};
 	const bunPhase = commitPhase();
-	const bunExecutor = createBunSqliteExecutor({
-		get inTransaction() {
-			return db.inTransaction;
-		},
-		prepare(sql) {
-			const statement = db.prepare(sql);
-			if (sql.startsWith("BEGIN")) bunPhase.begin();
-			else if (sql !== "COMMIT") bunPhase.statement(sql);
-			if (sql === "COMMIT" && bunPhase.commit()) {
-				return {
-					get columnNames() {
-						return statement.columnNames;
-					},
-					all(...values) {
-						return statement.all(...values);
-					},
-					run(...values) {
-						statement.run(...values);
-						throw new Error("Lost COMMIT acknowledgement");
-					},
-					finalize() {
-						statement.finalize();
-					},
-				};
-			}
-			return statement;
-		},
-	});
+	const bunExecutor = createBunSqliteExecutor(() =>
+		// Fault injection: the test keeps the handle (see retained-handle.mjs).
+		retainedHandleForFaultInjection(db, {
+			prepare(sql: string) {
+				const statement = db.prepare(sql);
+				if (sql.startsWith("BEGIN")) bunPhase.begin();
+				else if (sql !== "COMMIT") bunPhase.statement(sql);
+				if (sql === "COMMIT" && bunPhase.commit()) {
+					return {
+						get columnNames() {
+							return statement.columnNames;
+						},
+						all(...values) {
+							return statement.all(...values);
+						},
+						run(...values) {
+							statement.run(...values);
+							throw new Error("Lost COMMIT acknowledgement");
+						},
+						finalize() {
+							statement.finalize();
+						},
+					};
+				}
+				return statement;
+			},
+		}),
+	);
 	const client = createClient({ url: `file:${path}` });
 	const secondClient = createClient({ url: `file:${path}` });
 	let injectDeleteTempTrigger = false;
@@ -250,8 +251,7 @@ describe.each(["bun", "libsql", "worker"] as const)("protected %s", (driver) => 
 			: driver === "worker"
 				? workerExecutor
 				: createLibsqlExecutor(wrappedClient);
-	const other =
-		driver === "libsql" ? createLibsqlExecutor(secondClient) : createBunSqliteExecutor(secondDb);
+	const other = driver === "libsql" ? createLibsqlExecutor(secondClient) : secondBun;
 	const actor = { type: "user", id: "actor" };
 	const owner = { type: "user", id: "owner" };
 	const scope = { tenantId: "tenant", actor };
@@ -451,7 +451,7 @@ describe.each(["bun", "libsql", "worker"] as const)("protected %s", (driver) => 
 		await workerExecutor.close();
 		secondClient.close();
 		client.close();
-		secondDb.close();
+		await secondBun.close();
 		db.close();
 		rmSync(directory, { recursive: true, force: true });
 	});
@@ -3507,10 +3507,9 @@ describe.each(["bun", "libsql", "worker"] as const)("protected %s", (driver) => 
 
 test("Protected local libSQL rejects in-memory databases before business work while Bun permits them", async () => {
 	const client = createClient({ url: ":memory:" });
-	const memory = new Database(":memory:");
+	const bun = createBunSqliteExecutor(":memory:");
 	try {
 		const libsql = createLibsqlExecutor(client);
-		const bun = createBunSqliteExecutor(memory);
 		let calls = 0;
 		await expect(
 			libsql.transaction({ behavior: "immediate" }, async (tx) => {
@@ -3533,7 +3532,7 @@ test("Protected local libSQL rejects in-memory databases before business work wh
 		expect((await bun.query("SELECT value FROM retained")).rows).toEqual([{ value: 1 }]);
 	} finally {
 		client.close();
-		memory.close();
+		await bun.close();
 	}
 });
 
@@ -3878,6 +3877,8 @@ function c2Open(driver: C2Driver, path: string, trace: C2Trace) {
 		};
 	}
 	if (driver === "bun") {
+		// Fault injection: the trace records and rewrites statements through a handle the test
+		// keeps (see retained-handle.mjs).
 		const database = new Database(path);
 		const prepare = database.prepare.bind(database);
 		(database as unknown as { prepare: (sql: string) => unknown }).prepare = (sql: string) => {
@@ -3901,7 +3902,9 @@ function c2Open(driver: C2Driver, path: string, trace: C2Trace) {
 			};
 		};
 		return {
-			executor: createBunSqliteExecutor(database) as ParameterizedSqliteExecutor,
+			executor: createBunSqliteExecutor(() =>
+				retainedHandleForFaultInjection(database),
+			) as ParameterizedSqliteExecutor,
 			close: async () => database.close(),
 		};
 	}

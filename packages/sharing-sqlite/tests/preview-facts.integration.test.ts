@@ -6,13 +6,7 @@ import {
 	withImmediateTransaction,
 	type SqliteSharingAdapter,
 } from "../src/index.js";
-import {
-	APPLICATION_SCHEMA,
-	bunExecutor,
-	ContractClock,
-	memoryDatabase,
-	resource,
-} from "./support.js";
+import { APPLICATION_SCHEMA, ContractClock, memoryExecutor, resource, sqlRun } from "./support.js";
 
 /**
  * `readCommandPreviewFacts` answers three different things: the stored-state facts, `null`
@@ -27,8 +21,8 @@ const viewer = { type: "user", id: "viewer" } as const;
 const projectId = "project_1";
 
 async function setup() {
-	const database = memoryDatabase();
-	const executor = bunExecutor(database);
+	const database = memoryExecutor();
+	const executor = database;
 	for (const statement of APPLICATION_SCHEMA) await executor.query(statement);
 	await applyResourceSharingMigrations(executor, resource);
 	await executor.query("INSERT INTO member (organization_id, user_id) VALUES (?, ?)", [
@@ -117,11 +111,11 @@ describe("SQLite readCommandPreviewFacts evidence classes", () => {
 		// The application schema's primary key forbids duplicates; rebuild the table without
 		// it to prove preview evidence still fails closed on a damaged database. Ordinary
 		// reads keep their first-row behavior: this refusal is preview-only.
-		database.run("PRAGMA foreign_keys=OFF");
-		database.run("PRAGMA legacy_alter_table=ON");
-		database.run("ALTER TABLE project RENAME TO project_pk");
-		database.run("CREATE TABLE project AS SELECT * FROM project_pk");
-		database.run("INSERT INTO project SELECT * FROM project_pk");
+		await sqlRun(database, "PRAGMA foreign_keys=OFF");
+		await sqlRun(database, "PRAGMA legacy_alter_table=ON");
+		await sqlRun(database, "ALTER TABLE project RENAME TO project_pk");
+		await sqlRun(database, "CREATE TABLE project AS SELECT * FROM project_pk");
+		await sqlRun(database, "INSERT INTO project SELECT * FROM project_pk");
 		await expect(facts()).resolves.toBeUndefined();
 	});
 
@@ -129,9 +123,18 @@ describe("SQLite readCommandPreviewFacts evidence classes", () => {
 		const { database, facts } = await setup();
 		// The shipped schema's primary key forbids duplicates; rebuild the table without it
 		// to prove the read still refuses duplicate evidence on a damaged database.
-		database.run("ALTER TABLE project_rolebook_owner RENAME TO project_rolebook_owner_pk");
-		database.run("CREATE TABLE project_rolebook_owner AS SELECT * FROM project_rolebook_owner_pk");
-		database.run("INSERT INTO project_rolebook_owner SELECT * FROM project_rolebook_owner_pk");
+		await sqlRun(
+			database,
+			"ALTER TABLE project_rolebook_owner RENAME TO project_rolebook_owner_pk",
+		);
+		await sqlRun(
+			database,
+			"CREATE TABLE project_rolebook_owner AS SELECT * FROM project_rolebook_owner_pk",
+		);
+		await sqlRun(
+			database,
+			"INSERT INTO project_rolebook_owner SELECT * FROM project_rolebook_owner_pk",
+		);
 		await expect(facts()).resolves.toBeUndefined();
 	});
 

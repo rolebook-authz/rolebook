@@ -1,7 +1,7 @@
-import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import type { ResourceRef } from "@rolebook/core";
 import { isStructuralGraphFault } from "@rolebook/sharing/internal/transaction-runtime";
+import type { OwnedExecutor } from "../src/bun.js";
 import { createBunSqliteExecutor } from "../src/bun.js";
 import {
 	alignEnrolledGraphProtocol,
@@ -15,6 +15,7 @@ import { hierarchyControlTables } from "../src/hierarchy-profile.js";
 import { createHierarchyControlMigrations } from "../src/hierarchy-store.js";
 import { quoteIdentifier } from "../src/schema.js";
 import type { ParameterizedSqliteExecutor } from "../src/sql.js";
+import { sqlRun } from "./support.js";
 
 const TENANT = "tenantsql";
 const DIGEST = `sha256:${"ab".repeat(32)}`;
@@ -29,13 +30,13 @@ function profile() {
 	return captured;
 }
 
-function executorFor(database: Database) {
-	return createBunSqliteExecutor(database);
+function executorFor(database: OwnedExecutor) {
+	return database;
 }
 
 describe("sqlite group graph sql coverage", () => {
 	test("a missing graph relation is absence, and a broken relation is not", async () => {
-		const missing = () => executorFor(new Database(":memory:"));
+		const missing = () => executorFor(createBunSqliteExecutor(":memory:"));
 		await expect(
 			missing().transaction({ behavior: "immediate" }, (tx) =>
 				lockSqliteGroupGraph(tx, tables, profile()),
@@ -67,57 +68,68 @@ describe("sqlite group graph sql coverage", () => {
 		).rejects.toThrow("no such table");
 		expect(aligned).toBe(true);
 
-		const broken = () => {
-			const database = new Database(":memory:");
-			database.run(`CREATE TABLE "${tables.groupGraph}" (other TEXT)`);
+		const broken = async () => {
+			const database = createBunSqliteExecutor(":memory:");
+			await sqlRun(database, `CREATE TABLE "${tables.groupGraph}" (other TEXT)`);
 			return executorFor(database);
 		};
 		await expect(
-			broken().transaction({ behavior: "immediate" }, (tx) =>
+			(await broken()).transaction({ behavior: "immediate" }, (tx) =>
 				lockSqliteGroupGraph(tx, tables, profile()),
 			),
 		).rejects.toThrow("no such column");
 		await expect(
-			broken().transaction({ behavior: "immediate" }, (tx) =>
+			(await broken()).transaction({ behavior: "immediate" }, (tx) =>
 				sqliteGroupGraphPresent(tx, tables, TENANT),
 			),
 		).rejects.toThrow("no such column");
 		await expect(
-			broken().transaction({ behavior: "immediate" }, (tx) =>
+			(await broken()).transaction({ behavior: "immediate" }, (tx) =>
 				readSqliteGraphTeamType(tx, tables, TENANT),
 			),
 		).rejects.toThrow("no such column");
 		await expect(
-			broken().transaction({ behavior: "immediate" }, (tx) =>
+			(await broken()).transaction({ behavior: "immediate" }, (tx) =>
 				alignEnrolledGraphProtocol(tx, tables, TENANT, DIGEST),
 			),
 		).rejects.toThrow("no such column");
 	});
 
 	test("numeric and oversized text counters decode, and an empty team type is corrupt", async () => {
-		const database = new Database(":memory:");
-		database.run(`CREATE TABLE "${tables.groupGraph}" (
+		const database = createBunSqliteExecutor(":memory:");
+		await sqlRun(
+			database,
+			`CREATE TABLE "${tables.groupGraph}" (
 			tenant_id, profile_id, team_type, state, lifecycle_generation, lock_token,
 			structural_allocator, bootstrap_descriptor, bootstrap_type, bootstrap_id,
 			bootstrap_incarnation, policy_store_id, control_binding_id, normal_binding_id,
 			control_configuration, identity_stability
-		)`);
-		database.run(`CREATE TABLE "${tables.groupNode}" (
+		)`,
+		);
+		await sqlRun(
+			database,
+			`CREATE TABLE "${tables.groupNode}" (
 			tenant_id, group_type, group_id, down, parent_set_revision, registry_incarnation
-		)`);
+		)`,
+		);
 		const captured = profile();
-		database.run(
+		await sqlRun(
+			database,
 			`INSERT INTO "${tables.groupGraph}" VALUES (?, ?, 'team', 'active', ?, '1', '0', ?, 'tenant_admin', 'admin', '1', 'store', 'control-binding', 'graph-binding', ?, 'registry_incarnation')`,
 			[TENANT, captured.profileId, 7, DIGEST, DIGEST],
 		);
-		database.run(`INSERT INTO "${tables.groupNode}" VALUES (?, 'team', 'safe', '4', '1', NULL)`, [
-			TENANT,
-		]);
-		database.run(
+		await sqlRun(
+			database,
+			`INSERT INTO "${tables.groupNode}" VALUES (?, 'team', 'safe', '4', '1', NULL)`,
+			[TENANT],
+		);
+		await sqlRun(
+			database,
 			`INSERT INTO "${tables.groupNode}" VALUES (?, 'team', 'wide', '9007199254740993', '1', 5)`,
 			[TENANT],
 		);
-		database.run(
+		await sqlRun(
+			database,
 			`INSERT INTO "${tables.groupGraph}" VALUES ('other', ?, '', 'active', '1', '1', '0', ?, 'tenant_admin', 'admin', '1', 'store', 'control-binding', 'graph-binding', ?, 'registry_incarnation')`,
 			[captured.profileId, DIGEST, DIGEST],
 		);
@@ -145,10 +157,12 @@ describe("sqlite group graph sql coverage", () => {
 	});
 
 	test("a matching descriptor raises the admission floor and a node patch writes its incarnation", async () => {
-		const database = new Database(":memory:");
-		for (const migration of createHierarchyControlMigrations()) database.run(migration.sql);
+		const database = createBunSqliteExecutor(":memory:");
+		for (const migration of createHierarchyControlMigrations())
+			await sqlRun(database, migration.sql);
 		const captured = profile();
-		database.run(
+		await sqlRun(
+			database,
 			`INSERT INTO ${graph} (
 				tenant_id, profile_id, team_type, state, lifecycle_generation, lock_token,
 				structural_allocator, bootstrap_descriptor, bootstrap_type, bootstrap_id,
@@ -157,11 +171,13 @@ describe("sqlite group graph sql coverage", () => {
 			) VALUES (?, ?, 'team', 'active', '1', '1', '0', ?, 'tenant_admin', 'admin', '1', 'store', 'control-binding', 'graph-binding', ?, 'registry_incarnation')`,
 			[TENANT, captured.profileId, DIGEST, DIGEST],
 		);
-		database.run(
+		await sqlRun(
+			database,
 			`INSERT INTO ${quoteIdentifier(["main", tables.barrier])} (tenant_id) VALUES (?)`,
 			[TENANT],
 		);
-		database.run(
+		await sqlRun(
+			database,
 			`INSERT INTO ${admission} (
 				tenant_id, state, lifecycle_generation, authority_epoch, protocol_floor,
 				configuration_generation, policy_generation, tenant_roles_revision, enrolled_types,
@@ -209,10 +225,12 @@ describe("sqlite group graph sql coverage", () => {
 	});
 
 	test("a different configured group type or stability is profile_mismatch and a malformed admission stays corrupt", async () => {
-		const database = new Database(":memory:");
-		for (const migration of createHierarchyControlMigrations()) database.run(migration.sql);
+		const database = createBunSqliteExecutor(":memory:");
+		for (const migration of createHierarchyControlMigrations())
+			await sqlRun(database, migration.sql);
 		const captured = profile();
-		database.run(
+		await sqlRun(
+			database,
 			`INSERT INTO ${graph} (
 				tenant_id, profile_id, team_type, state, lifecycle_generation, lock_token,
 				structural_allocator, bootstrap_descriptor, bootstrap_type, bootstrap_id,

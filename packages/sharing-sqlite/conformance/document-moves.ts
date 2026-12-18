@@ -40,7 +40,8 @@ async function runDocumentMoveVariant(driver: "bun" | "libsql", initialGeneratio
 		db = new Database(path);
 	db.exec("PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;PRAGMA foreign_keys=ON");
 	const client = driver === "libsql" ? createClient({ url: `file:${path}` }) : undefined;
-	const executor = client ? createLibsqlExecutor(client) : createBunSqliteExecutor(db);
+	const owned = client ? undefined : createBunSqliteExecutor(path);
+	const executor = client ? createLibsqlExecutor(client) : (owned as NonNullable<typeof owned>);
 	try {
 		await executor.query("PRAGMA foreign_keys=ON");
 		await executor.query("PRAGMA synchronous=FULL");
@@ -398,6 +399,7 @@ async function runDocumentMoveVariant(driver: "bun" | "libsql", initialGeneratio
 		};
 	} finally {
 		client?.close();
+		await owned?.close();
 		db.close();
 		rmSync(directory, { recursive: true, force: true });
 	}

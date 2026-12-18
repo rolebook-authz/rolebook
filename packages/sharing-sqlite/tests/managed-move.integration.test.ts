@@ -44,6 +44,7 @@ import { createLibsqlExecutor } from "../src/libsql.js";
 import { withImmediateRetry, type ImmediateSqliteTransaction } from "../src/sql.js";
 import type { ParameterizedSqliteExecutor } from "../src/sql.js";
 import { portWorkerHost } from "./bun-query-support.js";
+import { retainedHandleForFaultInjection } from "./fixtures/retained-handle.mjs";
 describe.each(["bun", "libsql", "worker"] as const)("managed %s same-tenant moves", (driver) => {
 	const directory = mkdtempSync(join(tmpdir(), "rolebook-managed-move-")),
 		path = join(directory, "db.sqlite");
@@ -87,34 +88,34 @@ describe.each(["bun", "libsql", "worker"] as const)("managed %s same-tenant move
 		};
 	};
 	const bunPhase = commitPhase();
-	const bunExecutor = createBunSqliteExecutor({
-		get inTransaction() {
-			return db.inTransaction;
-		},
-		prepare(sql) {
-			const statement = db.prepare(sql);
-			if (sql.startsWith("BEGIN")) bunPhase.begin();
-			else if (sql === "ROLLBACK") bunPhase.rollback();
-			else if (sql !== "COMMIT") bunPhase.statement(sql);
-			if (sql === "COMMIT" && bunPhase.commit())
-				return {
-					get columnNames() {
-						return statement.columnNames;
-					},
-					all(...values) {
-						return statement.all(...values);
-					},
-					run(...values) {
-						statement.run(...values);
-						throw new Error("Lost move commit acknowledgement");
-					},
-					finalize() {
-						statement.finalize();
-					},
-				};
-			return statement;
-		},
-	});
+	const bunExecutor = createBunSqliteExecutor(() =>
+		// Fault injection: the test keeps the handle (see retained-handle.mjs).
+		retainedHandleForFaultInjection(db, {
+			prepare(sql: string) {
+				const statement = db.prepare(sql);
+				if (sql.startsWith("BEGIN")) bunPhase.begin();
+				else if (sql === "ROLLBACK") bunPhase.rollback();
+				else if (sql !== "COMMIT") bunPhase.statement(sql);
+				if (sql === "COMMIT" && bunPhase.commit())
+					return {
+						get columnNames() {
+							return statement.columnNames;
+						},
+						all(...values) {
+							return statement.all(...values);
+						},
+						run(...values) {
+							statement.run(...values);
+							throw new Error("Lost move commit acknowledgement");
+						},
+						finalize() {
+							statement.finalize();
+						},
+					};
+				return statement;
+			},
+		}),
+	);
 	const wrappedClient = new Proxy(client, {
 		get(target, key) {
 			if (key === "transaction")

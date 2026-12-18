@@ -3,7 +3,6 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applyResourceSharingMigrations } from "@rolebook/sharing-sqlite";
-import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
 import { captureBinding } from "../src/membership-binding-config.js";
 import {
 	createMembershipBindingVerifier,
@@ -12,6 +11,7 @@ import {
 import { planEnrollment } from "../src/membership-enrollment-plan.js";
 import { createMembershipEnroller, type EnrollmentRefusal } from "../src/membership-enrollment.js";
 import { resolveTables } from "../src/tables.js";
+import { onRolebookConnection } from "./sqlite-second-connection.js";
 
 export const ledger = {
 	deployment: "rb_deployment",
@@ -98,7 +98,9 @@ export async function sqliteWorld(
 		db.exec(
 			`CREATE TABLE "${d.table}"(tenant_id TEXT NOT NULL,id TEXT NOT NULL,version INTEGER NOT NULL,PRIMARY KEY(tenant_id,id))`,
 		);
-		await applyResourceSharingMigrations(createBunSqliteExecutor(db), d as never);
+		await onRolebookConnection(db, (executor) =>
+			applyResourceSharingMigrations(executor, d as never),
+		);
 	}
 	const observer = new Database(path);
 	const owner = createMembershipEnroller(config, sqlite);

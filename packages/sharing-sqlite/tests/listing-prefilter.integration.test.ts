@@ -1,23 +1,17 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { applyResourceSharingMigrations, createSqliteSharingAdapter } from "../src/index.js";
-import {
-	APPLICATION_SCHEMA,
-	applyStatements,
-	bunExecutor,
-	memoryDatabase,
-	resource,
-} from "./support.js";
+import { APPLICATION_SCHEMA, applyStatements, memoryExecutor, resource } from "./support.js";
 
-const database = memoryDatabase();
-const executor = bunExecutor(database);
+const executor = memoryExecutor();
+const database = executor;
 const adapter = createSqliteSharingAdapter({
 	executor,
 	resource,
 	lockEligibleSubjects: async () => true,
 });
 
-afterAll(() => {
-	database.close();
+afterAll(async () => {
+	await database.close();
 });
 
 async function candidateIds(input: {
@@ -41,9 +35,9 @@ async function candidateIds(input: {
 
 describe("SQLite listing pre-filter", () => {
 	beforeAll(async () => {
-		applyStatements(database, APPLICATION_SCHEMA);
+		await applyStatements(database, APPLICATION_SCHEMA);
 		await applyResourceSharingMigrations(executor, resource);
-		applyStatements(database, [
+		await applyStatements(database, [
 			`INSERT INTO project (workspace_id, id, version, visibility) VALUES
   ('workspace-a','p1','1','private'), ('workspace-a','p2','1','private'),
   ('workspace-a','p3','1','private'), ('workspace-a','p4','1','private'),

@@ -8,11 +8,12 @@ import {
 	HierarchyControlOutcome,
 } from "@rolebook/sharing/internal/transaction-runtime";
 import * as bun from "../src/bun.js";
-import { isRetryableBusyError } from "../src/index.js";
+import { isRetryableBusyError, withImmediateRetry } from "../src/index.js";
 import {
 	isRecoverableRollbackOutcome,
 	LifecycleRollbackOutcome,
 	markRecoverableRollbackOutcome,
+	ReceiptRollbackOutcome,
 } from "../src/sql.js";
 import {
 	betterSqliteHandle,
@@ -72,6 +73,7 @@ const DRIVERS = [
 const api = {
 	...bun,
 	isRetryableBusyError,
+	withImmediateRetry,
 	readers: {
 		isRetryableBusyError,
 		isRecoverableRollbackOutcome,
@@ -95,6 +97,7 @@ const SIGNALS = [
 	["HierarchyCommandOutcome", () => new HierarchyCommandOutcome({ status: "conflict" } as never)],
 	["HierarchyControlOutcome", () => new HierarchyControlOutcome({ status: "conflict" } as never)],
 	["GovernanceLockRestart", () => new GovernanceLockRestart("owner:k")],
+	["ReceiptRollbackOutcome", () => new ReceiptRollbackOutcome({ receipt: "verified" })],
 	[
 		"an object marked with markRecoverableRollbackOutcome",
 		() => {
