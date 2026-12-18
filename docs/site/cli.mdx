@@ -154,8 +154,8 @@ the error to releases that accept Sharing 2. Update an existing Sharing 1.1 decl
 your chosen sign-in provider.
 
 <Callout type="warn" title="Better Auth with SQLite requires Bun">
-  Rolebook shares Better Auth's own `bun:sqlite` Database, so `--auth better-auth --db sqlite` runs
-  only on Bun. With another package manager, `init` still writes the files and adds a note to the
+  Rolebook checks Better Auth's own `bun:sqlite` Database and opens its own connections to the same
+  file, so `--auth better-auth --db sqlite` runs only on Bun. With another package manager, `init` still writes the files and adds a note to the
   plan; run the app under Bun, or choose `--db postgres`.
 </Callout>
 

@@ -1147,8 +1147,11 @@ type SqlRow = Readonly<Record<string, unknown>>;
 ### `SqlValue`
 
 ```ts api="@rolebook/sharing-sqlite"
-type SqlValue = string | number | bigint | null | Uint8Array;
+type SqlValue = string | number | bigint | boolean | null | Uint8Array;
 ```
+
+The bun:sqlite executor binds a boolean as the INTEGER `1` or `0`, and refuses any other value with
+`SqliteStatementInputError` before anything runs.
 
 ### `asImmediateSqliteTransaction`
 
@@ -1203,6 +1206,10 @@ function isRetryableBusyError(error: unknown): boolean;
 ```
 
 True for `SQLITE_BUSY` and its extended codes and `SQLITE_LOCKED_SHAREDCACHE`, across drivers and `cause` chains.
+The answer is true only when the walk reaches the end of the `cause` chain within eight causes and
+finds no terminal error on the way (an unknown commit outcome, a transaction ended outside the
+executor, a failed cleanup, a retired executor, an unreadable transaction state). A chain the bound
+cuts short, or a cyclic one, is never retried, even with a busy error at its top.
 
 ## Errors
 
@@ -1294,45 +1301,54 @@ A policy-store row that does not decode. `isPolicyStoreRowError` recognizes it.
 type OwnedDatabase = BunSqliteDatabaseLike & { close(): void };
 type OwnedExecutor = ParameterizedSqliteExecutor & { close(): Promise<void> };
 
+function createBunSqliteExecutor(path: string, options?: BunSqlitePathOptions): OwnedExecutor;
 function createBunSqliteExecutor(
   open: () => OwnedDatabase,
   options?: BunSqliteExecutorOptions,
 ): OwnedExecutor;
-function createBunSqliteExecutor(
-  database: BunSqliteDatabaseLike,
-  options?: BunSqliteExecutorOptions,
-): ParameterizedSqliteExecutor;
 ```
 
-Passing a factory such as `createBunSqliteExecutor(() => new Database(path))` gives the executor
-ownership of the new connection. Its asynchronous `close()` drains queued operations and closes
-the database. Passing an existing handle leaves ownership with the caller, who must not run
-statements of their own on it: see [Executors](/docs/sharing-sqlite#executors).
+Creates the executor on a connection that only it uses: see [Executors](/docs/sharing-sqlite#executors).
+With a path, Rolebook opens the file with bun:sqlite itself (WAL for a file, `synchronous = FULL`,
+foreign keys on); only the exact string `":memory:"` opens an in-memory database. With a function, it
+calls the function once, and the function must return a newly opened connection that nothing else
+holds. Its asynchronous `close()` drains queued operations and closes the connection.
 
-An executor over one bun:sqlite `Database` (or any synchronous driver of the same shape). It queues
-every statement and transaction on the connection, fails fast instead of deadlocking when code inside a
-transaction calls the outer executor, prepares a fresh statement for every call, enables foreign keys, and
-throws unless `busy_timeout` is 0.
+It throws, before running anything: `SqliteExecutorSourceError` for a connection object (the form that
+accepted the application's connection is removed) or a factory result without `close()`;
+`SqliteDatabasePathError` for a refused path; `SqliteExecutorOptionsError` for an option outside the
+form's list; `BunSqliteUnavailableError` for the path form where bun:sqlite cannot be loaded; and a
+`TypeError` for a connection whose `inTransaction` is not a boolean (on node:sqlite, map it from
+`isTransaction`). On a connection object that is already retired it throws
+`SqliteExecutorRetiredError` without running a statement.
 
-It throws a `TypeError` when created on a connection whose `inTransaction` is not a boolean (on
-node:sqlite, map it from `isTransaction`). `query()` refuses transaction-control SQL (`BEGIN`,
-`COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`) and, like `transaction()`, throws
-`SqliteForeignTransactionError` while the connection is inside a transaction the executor did not
-begin. Inside its transaction the executor checks before each statement and before `COMMIT` that the
-transaction is still open:
+The executor queues every statement and transaction on the connection, fails fast instead of
+deadlocking when code inside a transaction calls the outer executor, prepares a fresh statement for
+every call, enables foreign keys, and throws unless `busy_timeout` is 0 (`allowBusyTimeout` lifts that).
+Values are read once into its own copy before any check: see [`SqlValue`](#sqlvalue). `query()` refuses
+transaction-control SQL (`BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`).
 
-- Found ended (a `COMMIT` or `ROLLBACK` run by other code): the operation throws
-  `SqliteTransactionEndedError`, the executor runs nothing more for that transaction (no `ROLLBACK`,
-  even if the connection is in a transaction again) and is retired.
-- One of its statements failed and SQLite rolled the transaction back by itself: SQLite's error is
-  thrown unchanged, never retried as a busy error, and the executor is retired.
-- Any other failure is rolled back and rethrown. If that `ROLLBACK` fails or leaves the connection in a
-  transaction, the operation throws `SqliteCleanupFailedError` and the executor is retired.
+It reads the connection's transaction state when a call starts, before each of its statements inside
+a transaction and before `COMMIT`:
+
+- In a transaction it did not begin, when a call starts: `SqliteForeignTransactionError`; retired.
+- Its transaction found ended (a `COMMIT` or `ROLLBACK` run by other code):
+  `SqliteTransactionEndedError`; it runs nothing more for that transaction, no `ROLLBACK` either, even
+  if the connection is in a transaction again; retired.
+- One of its statements failed and SQLite rolled the transaction back by itself: SQLite's error,
+  unchanged; the transaction is dead and the executor stays usable, so a retry begins a new transaction.
+- Any other failure is rolled back and rethrown. If that `ROLLBACK` throws or leaves the connection in
+  a transaction: `SqliteCleanupFailedError`; retired.
+- Its `COMMIT` throws and leaves no transaction: `SqliteCommitOutcomeUnknownError`; it stays usable,
+  so the caller can reconcile through it.
+- The state cannot be read: nothing more is sent, the executor is retired, and the error is
+  `SqliteTransactionStateUnknownError` (when a call starts, before a statement or before `COMMIT`),
+  `SqliteCleanupFailedError` (after a failing statement or during cleanup) or
+  `SqliteCommitOutcomeUnknownError` (after its `COMMIT` threw), each with the read's error in
+  `readError`.
 
 A retired executor, every other executor on the same connection object, and all work queued on it
-reject with `SqliteExecutorRetiredError`. `close()` of the factory form still closes the connection.
-A `COMMIT` that throws and leaves no transaction still throws `SqliteCommitOutcomeUnknownError`
-without retiring the executor, so the caller can reconcile through it.
+reject with `SqliteExecutorRetiredError`. `close()` still closes the connection.
 
 ### `OwnedDatabase`
 
@@ -1341,6 +1357,17 @@ A `BunSqliteDatabaseLike` handle with a synchronous `close()` method, returned b
 ### `OwnedExecutor`
 
 A `ParameterizedSqliteExecutor` with an asynchronous `close(): Promise<void>` method that drains in-flight work and closes its private database connection.
+
+### `BunSqlitePathOptions`
+
+```ts api="@rolebook/sharing-sqlite/bun"
+interface BunSqlitePathOptions {
+  readonly create?: boolean;
+}
+```
+
+The path form's options, a closed list. `create` (default `true`): create the file when it does not
+exist; with `false` a missing file fails. Ignored for `":memory:"`.
 
 ### `BunSqliteExecutorOptions`
 
@@ -1351,7 +1378,8 @@ interface BunSqliteExecutorOptions {
 }
 ```
 
-`enableForeignKeys` (default `true`) and `allowBusyTimeout` (default `false`).
+The factory form's options, a closed list: `enableForeignKeys` (default `true`) and `allowBusyTimeout`
+(default `false`).
 
 ### `BunSqliteDatabaseLike`
 
@@ -1828,23 +1856,32 @@ interface ManagedUpdateIntent extends Omit<ProtectedUpdateIntent, "payload"> {
 ```ts api="@rolebook/sharing-sqlite"
 class SqliteCommitOutcomeUnknownError extends Error {
   readonly code = "COMMIT_OUTCOME_UNKNOWN";
-  constructor(cause: unknown);
+  readonly readError: unknown;
+  constructor(cause: unknown, readError?: unknown);
 }
 ```
+
+The executor's own `COMMIT` threw and the connection is no longer in the transaction: whether it was
+saved is unknown. `cause` is the `COMMIT`'s error. Never retried automatically: reconcile through the
+durable receipt first. The executor stays usable for that, except when the transaction state could not
+be read after the `COMMIT` threw: then `readError` (not enumerable) holds that read's error, the
+executor is retired, and the receipt is reconciled through an executor on a new connection.
 
 ### `SqliteTransactionEndedError`
 
 ```ts api="@rolebook/sharing-sqlite"
 class SqliteTransactionEndedError extends Error {
   readonly code: "SQLITE_TRANSACTION_ENDED";
-  constructor();
+  readonly originalError: unknown;
+  constructor(originalError?: unknown);
 }
 ```
 
 The bun:sqlite executor found its transaction ended by a `COMMIT` or `ROLLBACK` it did not run. Work
 before a foreign `COMMIT` may be saved; after a `ROLLBACK` none is. Terminal: never retried, and it has
-no `cause`, so no error the operation threw (a routing answer or another value thrown to roll back) can
-be read from it. The executor is retired.
+no `cause`. The operation's error, when there was one, is in the non-enumerable `originalError`, for
+diagnosis only: a routing answer or another value thrown to roll back asked for a rollback that did
+not happen as asked. The executor is retired.
 
 ### `SqliteCleanupFailedError`
 
@@ -1853,26 +1890,46 @@ class SqliteCleanupFailedError extends Error {
   readonly code: "SQLITE_CLEANUP_FAILED";
   readonly originalError: unknown;
   readonly rollbackError: unknown;
-  constructor(originalError: unknown, rollbackError?: unknown);
+  readonly readError: unknown;
+  constructor(originalError: unknown, rollbackError?: unknown, readError?: unknown);
 }
 ```
 
-The bun:sqlite executor's `ROLLBACK` after a failed operation threw (`rollbackError`) or left the
-connection in a transaction. `originalError` is the operation's own error, for diagnosis only: the
-rollback it asked for did not happen as asked, so do not act on it. Both properties are not
-enumerable, and there is no `cause`. Terminal: never retried. The executor is retired.
+The bun:sqlite executor could not confirm its cleanup: its `ROLLBACK` after a failed operation threw
+(`rollbackError`) or left the connection in a transaction, or the transaction state could not be read
+after one of its statements failed, during cleanup, or after the `ROLLBACK` (`readError`).
+`originalError` is the statement's or operation's own error, for diagnosis only: the rollback it asked
+for did not happen as asked, so do not act on it. All three properties are not enumerable, and there
+is no `cause`. Terminal: never retried. The executor is retired.
+
+### `SqliteTransactionStateUnknownError`
+
+```ts api="@rolebook/sharing-sqlite"
+class SqliteTransactionStateUnknownError extends Error {
+  readonly code: "SQLITE_TRANSACTION_STATE_UNKNOWN";
+  readonly readError: unknown;
+  constructor(readError: unknown);
+}
+```
+
+Reading the connection's transaction state threw (a closed connection, a faulty wrapper) when the
+executor was created, when a call started, before one of its statements, or before its `COMMIT`.
+Nothing more was sent, no `ROLLBACK` or `COMMIT` either. `readError` (not enumerable) is the read's
+error; there is no `cause`. Terminal: never retried. The executor is retired.
 
 ### `SqliteExecutorRetiredError`
 
 ```ts api="@rolebook/sharing-sqlite"
 class SqliteExecutorRetiredError extends Error {
   readonly code: "SQLITE_EXECUTOR_RETIRED";
-  constructor(cause: unknown);
+  readonly retiredBy: unknown;
+  constructor(retiredBy: unknown);
 }
 ```
 
-Every call to a retired bun:sqlite executor, and work queued on it, rejects with this error. `cause`
-is the error that retired it. Create a new executor on a new connection.
+Every call to a retired bun:sqlite executor, any new executor on the same connection object, and work
+queued on it reject with this error. `retiredBy` (not enumerable) is the error that retired it; there is
+no `cause`. Terminal: never retried. Create a new executor on a new connection.
 
 ### `SqliteForeignTransactionError`
 
@@ -1884,9 +1941,69 @@ class SqliteForeignTransactionError extends TypeError {
 ```
 
 The connection is inside a transaction the bun:sqlite executor did not begin: `query()` and
-`transaction()` run nothing on it. The executor is not retired.
+`transaction()` run nothing on it. Other code ran transaction control on the connection, so the
+executor is retired.
 
+### `SqliteStatementInputError`
 
+```ts api="@rolebook/sharing-sqlite"
+class SqliteStatementInputError extends TypeError {
+  readonly code: "SQLITE_STATEMENT_INPUT";
+  constructor(message: string);
+}
+```
+
+A statement's SQL is not a string, or its values are not an array of strings, numbers, bigints,
+booleans, `null`s and `Uint8Array`s held as plain elements (no holes, no getters). Nothing ran. Inside a
+transaction it fails the transaction like any failed statement.
+
+### `SqliteExecutorSourceError`
+
+```ts api="@rolebook/sharing-sqlite"
+class SqliteExecutorSourceError extends TypeError {
+  readonly code: "SQLITE_EXECUTOR_SOURCE";
+  constructor(message?: string);
+}
+```
+
+`createBunSqliteExecutor` was given a connection object (pass a path or a function that opens a new
+connection), or its factory returned something without `close()`. Nothing ran.
+
+### `SqliteDatabasePathError`
+
+```ts api="@rolebook/sharing-sqlite"
+class SqliteDatabasePathError extends TypeError {
+  readonly code: "SQLITE_DATABASE_PATH";
+  constructor(message: string);
+}
+```
+
+The path form's path was refused: not a string, empty or whitespace only, with leading or trailing
+whitespace or a control character, a URI, a network path, or a name starting with `:` other than the
+exact `":memory:"`. Nothing was opened.
+
+### `SqliteExecutorOptionsError`
+
+```ts api="@rolebook/sharing-sqlite"
+class SqliteExecutorOptionsError extends TypeError {
+  readonly code: "SQLITE_EXECUTOR_OPTIONS";
+  constructor(message: string);
+}
+```
+
+An option outside the form's closed list, an accessor, or a value that is not a boolean. Nothing ran.
+
+### `BunSqliteUnavailableError`
+
+```ts api="@rolebook/sharing-sqlite"
+class BunSqliteUnavailableError extends Error {
+  readonly code: "BUN_SQLITE_UNAVAILABLE";
+  constructor(cause: unknown);
+}
+```
+
+The path form could not load bun:sqlite (for example, outside Bun). Use the factory form with another
+driver.
 
 ### `ManagedUpdateBatchIntent`
 

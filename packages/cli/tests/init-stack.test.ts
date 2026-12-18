@@ -548,7 +548,7 @@ describe("init plans", () => {
 		expect(plan.notes).toEqual([
 			expect.stringContaining("ORM adapters such as Prisma and Drizzle are refused at startup"),
 			"Found prisma: give Better Auth the database connection itself, not an ORM adapter, or Rolebook refuses to start.",
-			"Better Auth on SQLite runs on Bun: Rolebook shares its bun:sqlite Database.",
+			"Better Auth on SQLite runs on Bun: Rolebook checks Better Auth's bun:sqlite Database and opens its own connections to the same file.",
 		]);
 		expect(plan.devDependencies.at(-1)).toMatchObject({ name: "@rolebook/sharing-testkit" });
 		expect(plan.nextSteps).toContain(

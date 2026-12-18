@@ -386,7 +386,9 @@ async function decide(
 				`Found ${detection.database.orms.join(", ")}: give Better Auth the database connection itself, not an ORM adapter, or Rolebook refuses to start.`,
 			);
 		if (db.value === "sqlite" && packageManager.value !== "bun")
-			notes.push("Better Auth on SQLite runs on Bun: Rolebook shares its bun:sqlite Database.");
+			notes.push(
+				"Better Auth on SQLite runs on Bun: Rolebook checks Better Auth's bun:sqlite Database and opens its own connections to the same file.",
+			);
 	}
 	if (auth.value === "clerk" || auth.value === "workos") {
 		const name = auth.value === "clerk" ? "Clerk" : "WorkOS";

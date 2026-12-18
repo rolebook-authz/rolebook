@@ -19,7 +19,9 @@ the lock. The adapter retries the whole unit of work: `busyRetry.attempts` (defa
 including the first) with capped, fully jittered backoff of 0 to `min(100, 5 x 2^(retry - 1))` ms;
 `backoffMs(retry)` (0 to 1,000 ms) and `wait(ms)` replace the schedule and the timer.
 `isRetryableBusyError()` recognizes bun:sqlite, better-sqlite3, libSQL, and node:sqlite error shapes, also
-wrapped in a `cause`. Retries are safe because every mutation is idempotent.
+wrapped in a `cause`: it answers true only when it reaches the end of the `cause` chain within eight
+causes with no terminal executor error on the way, so a chain cut short by that bound is not retried.
+Retries are safe because every mutation is idempotent.
 
 Limits of the model:
 

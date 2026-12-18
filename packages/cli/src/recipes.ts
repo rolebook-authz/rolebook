@@ -231,14 +231,15 @@ ${descriptor}`;
 	}
 	if (sqliteDriver(choices) === "bun") {
 		return `${SERVER_ONLY}
-import { Database } from "bun:sqlite";
 import { trustedResource } from "@rolebook/core";
 import type { SqliteResourceDescriptor } from "@rolebook/sharing-sqlite";
 import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
 import { requiredEnv } from "${imp("env")}";
 
-export const executor = createBunSqliteExecutor(() => new Database(requiredEnv("SQLITE_PATH")));
-await executor.query("PRAGMA journal_mode = WAL");
+// Rolebook's executor opens its own connection to the file (WAL, foreign keys on, synchronous
+// FULL) and is the only code that runs statements on it. Your application keeps its own
+// connection; write together with Rolebook through executor.transaction().
+export const executor = createBunSqliteExecutor(requiredEnv("SQLITE_PATH"));
 
 ${descriptor}`;
 	}

@@ -9,7 +9,6 @@ The policy store and its fence live in the same database file as the sharing tab
 This is the adapter from `rolebook-add-sharing` with `fencePolicy` added, plus the store.
 
 ```ts file=authz/storage-sqlite.ts
-import { Database } from "bun:sqlite";
 import {
 	applyPolicyStoreMigrations,
 	applyResourceSharingMigrations,
@@ -21,12 +20,9 @@ import {
 import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
 import { trustedResource } from "@rolebook/core";
 
-// The executor gets a connection of its own. Never run application statements on it: they
-// would join an open sharing transaction and be lost when it rolls back.
-export const sqliteExecutor = createBunSqliteExecutor(
-	() => new Database(process.env.DATABASE_PATH ?? "app.db"),
-);
-await sqliteExecutor.query("PRAGMA journal_mode = WAL");
+// Rolebook opens the file itself, on a connection only it uses (WAL, foreign keys on). Never
+// share a connection with it: the application opens its own for its own statements.
+export const sqliteExecutor = createBunSqliteExecutor(process.env.DATABASE_PATH ?? "app.db");
 
 const projectResource = {
 	resourceType: "project",
