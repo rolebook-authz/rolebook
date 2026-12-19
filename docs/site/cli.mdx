@@ -123,13 +123,18 @@ The SQL adapter is `@rolebook/sharing-postgres` with `pg`, or `@rolebook/sharing
 `bun:sqlite` under Bun and a local `@libsql/client` file elsewhere. `--react` adds `@rolebook/client`
 and `@rolebook/react`, and `--adapter-tests` adds `@rolebook/sharing-testkit` as a dev dependency.
 
-A Sharing recipe adds `@rolebook/sharing` `^2.0.0`, whose delegation grant writes are bound to the
-receiving audience, and every other `@rolebook/*` package at the first release whose Sharing peer
-accepts 2.x: `@rolebook/server`, `@rolebook/client`, `@rolebook/react`, `@rolebook/better-auth`,
-`@rolebook/sharing-postgres` and `@rolebook/sharing-testkit` at `^1.2.0`,
-`@rolebook/sharing-clerk`, `@rolebook/sharing-workos` and `@rolebook/cli` at `^1.1.0`, and
-`@rolebook/core` at `^1.0.0`. A SQLite recipe adds `@rolebook/sharing-sqlite` at `^2.0.0`.
-It uses a database path on Bun or a function that creates a local libSQL client.
+A new Sharing project gets `@rolebook/sharing` at `^2.0.0`, whose delegation grant writes are
+bound to the receiving audience. The recipe adds `@rolebook/core` at `^1.0.0` and uses
+`^1.2.0` for `@rolebook/server`, `@rolebook/client`, `@rolebook/react` and
+`@rolebook/sharing-testkit` when selected. The other package ranges depend on the database.
+
+| Package when added | SQLite | PostgreSQL |
+| --- | --- | --- |
+| SQL adapter | `@rolebook/sharing-sqlite` `^2.0.0` | `@rolebook/sharing-postgres` `^1.2.0` |
+| `@rolebook/better-auth` | `^1.3.0` | `^1.2.0` |
+| `@rolebook/sharing-clerk`, `@rolebook/sharing-workos`, `@rolebook/cli` | `^1.2.0` | `^1.1.0` |
+
+The SQLite recipe uses a database path on Bun or a function that creates a local libSQL client.
 The Better Auth recipe uses separate worker connections.
 
 Before writing files or running the package manager, `init --db sqlite` checks the adapter.
@@ -146,27 +151,39 @@ Before writing files or running the package manager, `init --db sqlite` checks t
   The installed copy decides. If there is none, `init` keeps the declaration and adds a note
   to check that it resolves to 2.x.
 
-If a check fails, `init` exits with status 2. Update `@rolebook/sharing-sqlite` to `^2.0.0`,
-check for an older or broken copy at the reported path, install dependencies and run `init`
-again. The checks also apply to `--dry-run` and `--no-install`.
+`init` also checks every declared SQLite companion, even if the recipe skips that package.
+This includes the four packages in the last two rows and `@rolebook/teams` at `^1.2.0`.
+Each declared range must allow a stable version in the SQLite column. The installed copy
+in the project or a parent workspace must also match. For example, `@rolebook/better-auth`
+at `^1.2.1` allows 1.3.0, but a lockfile can keep 1.2.1 installed. That release only accepts
+the 1.x adapter. If a companion has no installed copy, a compatible range or an opaque
+reference such as `workspace:*` is kept with a note to verify the resolved version.
+The CLI does not parse lockfiles.
 
-A package already declared in `package.json`, in `dependencies`, `devDependencies`,
-`optionalDependencies` or `peerDependencies`, is left as it is and never added again. `init`
-also checks every `@rolebook/*` package the project declares, in any of those sections and whether
-or not the recipe adds it, whose Sharing peer only accepts 2.x from a known release: the ones above,
-and `@rolebook/connector` and `@rolebook/sharing-better-auth` from `^1.1.0`, `@rolebook/http` from
-`^1.2.0`, and `@rolebook/teams` from `^1.1.0`. When one of them may be a release before that one
-(its installed version, else the lowest version its declared range allows, is older; or its range
-is one `init` cannot read, such as `latest`; a package declared in more than one section is held to
-every declaration, since npm installs its `optionalDependencies` range over its `dependencies` one:
-the installed version and each range's lowest version must all be at that release), its Sharing
-peer may accept only 1.x. For SQLite without a PostgreSQL adapter, `init` then adds
-`@rolebook/sharing` at `^1.1.0` instead of `^2.0.0` and says so in a note that names each such
-package, for example "@rolebook/sharing is added at ^1.1.0, not ^2.0.0, because
-@rolebook/better-auth@1.1.0 in package.json may only accept Sharing 1.x".
-Update those packages, then `@rolebook/sharing` to `^2.0.0`, for audience-bound delegation grant
-writes. A declared `@rolebook/sharing`, in any section, is never changed; declared in more than one
-section, the plan shows the range npm installs (`optionalDependencies` over `dependencies`).
+If a check fails, `init` exits with status 2. Update the named packages to the suggested
+ranges, refresh the installed copies and lockfile, then run `init` again. The checks
+also apply to `--dry-run` and `--no-install`.
+
+### Existing Sharing dependencies
+
+`init` keeps packages declared in `dependencies`, `devDependencies`, `optionalDependencies`
+or `peerDependencies`. It checks every declaration. If a package appears in more than one
+section, the plan shows the range npm installs, with `optionalDependencies` taking
+precedence over `dependencies`.
+
+The Sharing peer check is separate. The first releases that accept Sharing 2 are the
+PostgreSQL column above for the four companions, `^1.1.0` for `@rolebook/connector`,
+`@rolebook/sharing-better-auth` and `@rolebook/teams`, and `^1.2.0` for the other packages
+with a Sharing peer, including both database adapters. The check uses the installed
+version when available, otherwise the lowest version of a simple declared range. It
+also checks each range when a package appears in several sections. A range it cannot
+verify counts as potentially requiring Sharing 1.x.
+
+For SQLite without a PostgreSQL adapter, if a package may require Sharing 1.x,
+`init` adds `@rolebook/sharing` at `^1.1.0` and names the packages in a note. For example,
+`@rolebook/server@1.1.0` requires Sharing 1.x. Update those packages and then
+`@rolebook/sharing` to `^2.0.0` for audience-bound delegation grant writes.
+An existing Sharing declaration is always preserved.
 
 When the recipe adds `@rolebook/sharing-postgres` or the project already declares it, the
 adapter must match `^1.2.0` and Sharing must match `^1.2.0 || ^2.0.0`. The SQLite fallback

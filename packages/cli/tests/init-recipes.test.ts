@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { PACKAGE_RANGES, recipePackages } from "../src/recipes.js";
+import { PACKAGE_RANGES, recipePackages, SQLITE_PACKAGE_RANGES } from "../src/recipes.js";
 import { run } from "./harness.js";
 import { linkBuiltPackages, typecheck } from "./scaffold-check.js";
 import { project } from "./temp.js";
@@ -331,8 +331,9 @@ describe("init recipe ranges", () => {
 		const planned = new Map(releases.map((release) => [release.name, release]));
 		// An unrelated compatible release need not change init. A recipe can resolve to its
 		// minimum or a compatible published version as well as the planned version.
-		const candidates = inPlanner<Record<string, string[]>>(
-			`const { minVersion } = await import("semver");
+		const candidatesFor = (ranges: Readonly<Record<string, string>>) =>
+			inPlanner<Record<string, string[]>>(
+				`const { minVersion } = await import("semver");
 			const { packages } = await Bun.file(".github/ci/release-inventory.json").json();
 			const published = new Map(packages.map(p => [p.name, p.latestPublished]));
 			console.log(JSON.stringify(Object.fromEntries(Object.entries(input).map(([name, range]) => {
@@ -341,8 +342,12 @@ describe("init recipe ranges", () => {
 				if (latest && planner.rangeCovers(range, latest)) versions.push(latest);
 				return [name, versions];
 			}))));`,
-			PACKAGE_RANGES,
-		);
+				ranges,
+			);
+		const candidates = {
+			sqlite: candidatesFor(SQLITE_PACKAGE_RANGES),
+			postgres: candidatesFor(PACKAGE_RANGES),
+		};
 		/** Each package's version and published peers once the planned release is out. */
 		const released = new Map<string, { version: string; peers: Record<string, string> }>();
 		for (const entry of readdirSync(join(REPO, "packages"))) {
@@ -391,7 +396,9 @@ describe("init recipe ranges", () => {
 							name.startsWith("@rolebook/"),
 						);
 						for (const name of names) {
-							const range = PACKAGE_RANGES[name] as string;
+							const range = (db === "sqlite" ? SQLITE_PACKAGE_RANGES : PACKAGE_RANGES)[
+								name
+							] as string;
 							const target = released.get(name);
 							if (target === undefined) {
 								problems.push(`${name} is not in this repository`);
@@ -404,7 +411,7 @@ describe("init recipe ranges", () => {
 							for (const [peer, peerRange] of Object.entries(target.peers)) {
 								if (!names.includes(peer)) continue;
 								const installed = released.get(peer)?.version as string;
-								for (const version of new Set([installed, ...(candidates[peer] ?? [])]))
+								for (const version of new Set([installed, ...(candidates[db][peer] ?? [])]))
 									checks.push({
 										pair: [peerRange, version],
 										problem: `${name}@${target.version} needs ${peer} ${peerRange}, but the recipe allows ${version}`,
