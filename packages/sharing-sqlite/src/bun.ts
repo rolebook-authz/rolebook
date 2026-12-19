@@ -203,7 +203,20 @@ export function createBunSqliteExecutor(source: unknown, options?: unknown): Own
 			FACTORY_OPTIONS,
 			"createBunSqliteExecutor(factory)",
 		);
-		const owned: unknown = source();
+		// A class, such as bun:sqlite's Database, opens nothing when called: it needs `new`, so name
+		// that mistake instead of letting the engine's "class constructor" TypeError through.
+		const text = Function.prototype.toString.call(source);
+		if (/^class\b/.test(text)) throw new SqliteExecutorSourceError(constructorMessage(source));
+		let owned: unknown;
+		try {
+			owned = source();
+		} catch (error) {
+			// A native constructor (node:sqlite's DatabaseSync) does not read as a class; only its own
+			// refusal to run without `new` is named. Any other error of the factory is its own.
+			if (text.includes("[native code]") && isConstructorCallError(error))
+				throw new SqliteExecutorSourceError(constructorMessage(source));
+			throw error;
+		}
 		if (
 			typeof owned !== "object" ||
 			owned === null ||
@@ -215,13 +228,27 @@ export function createBunSqliteExecutor(source: unknown, options?: unknown): Own
 		const database = owned as OwnedDatabase;
 		return ownedExecutor(database, checked);
 	}
-	if (typeof source === "string" || source === undefined || source === null)
+	if (typeof source === "string")
 		return pathExecutor(
 			source,
 			checkedOptions<BunSqlitePathOptions>(options, PATH_OPTIONS, "createBunSqliteExecutor(path)"),
 		);
-	if (typeof source === "object") throw new SqliteExecutorSourceError();
-	throw new SqliteDatabasePathError("The database path must be a string");
+	if (typeof source === "object" && source !== null) throw new SqliteExecutorSourceError();
+	throw new SqliteExecutorSourceError(
+		`createBunSqliteExecutor needs a file path or a function that opens a new connection, not ${source === null ? "null" : typeof source}. Pass a file path for bun:sqlite (createBunSqliteExecutor("app.db")) or a function that opens a new connection only the executor holds (createBunSqliteExecutor(() => open())).`,
+	);
+}
+
+function constructorMessage(source: { readonly name?: unknown }): string {
+	const name = typeof source.name === "string" && source.name ? source.name : "a class";
+	return `createBunSqliteExecutor received ${name === "a class" ? name : `the class ${name}`}, which opens nothing without new. Pass a function that opens a new connection only the executor holds, for example createBunSqliteExecutor(() => new Database("app.db")), or a file path for bun:sqlite (createBunSqliteExecutor("app.db")).`;
+}
+
+/** The engine's refusal to call a constructor without `new` (V8, JavaScriptCore and Node's own). */
+function isConstructorCallError(error: unknown): boolean {
+	if (!(error instanceof TypeError)) return false;
+	if ((error as { code?: unknown }).code === "ERR_CONSTRUCT_CALL_REQUIRED") return true;
+	return /class constructor|without (?:\|new\||'new'|`new`)/i.test(error.message);
 }
 
 function ownedExecutor(database: OwnedDatabase, options: BunSqliteExecutorOptions): OwnedExecutor {
@@ -264,7 +291,7 @@ function checkedPath(path: unknown): string {
 		throw new SqliteDatabasePathError("The database path must not contain control characters");
 	if (URI_SCHEME.test(path))
 		throw new SqliteDatabasePathError(
-			"The database path must be a local file path, not a URI such as file:",
+			"The database path must be a local file path, not a URI such as file:. Prefix a relative file name that contains a colon with ./ (for example ./db:prod.sqlite)",
 		);
 	if (path.startsWith("//") || path.startsWith("\\\\"))
 		throw new SqliteDatabasePathError(
@@ -468,8 +495,8 @@ function connectionExecutor(
 						if ("readError" in after)
 							throw end(new SqliteCleanupFailedError(error, undefined, after.readError));
 						// The statement failed and SQLite rolled the transaction back by itself (for
-						// example after SQLITE_FULL, SQLITE_IOERR, SQLITE_NOMEM, SQLITE_BUSY,
-						// SQLITE_INTERRUPT or a constraint with ON CONFLICT ROLLBACK): it was in a
+						// example after SQLITE_FULL, SQLITE_IOERR, SQLITE_NOMEM or SQLITE_INTERRUPT,
+						// which may roll it back, or a constraint with ON CONFLICT ROLLBACK): it was in a
 						// transaction just before, nothing was awaited in between, and no other code ran.
 						// The transaction is dead and the caller gets SQLite's error; the executor stays
 						// usable.

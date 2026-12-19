@@ -47,6 +47,15 @@ test(`Node ${process.version}: the path form needs bun:sqlite and opens nothing`
 			() => createBunSqliteExecutor(new DatabaseSync(":memory:")),
 			SqliteExecutorSourceError,
 		);
+		// node:sqlite's DatabaseSync is a native constructor that does not read as a class: its own
+		// refusal to run without new is named too.
+		assert.throws(
+			() => createBunSqliteExecutor(DatabaseSync),
+			(error) =>
+				error instanceof SqliteExecutorSourceError &&
+				error.message.includes("the class DatabaseSync"),
+		);
+		assert.throws(() => createBunSqliteExecutor(undefined), SqliteExecutorSourceError);
 	} finally {
 		rmSync(directory, { recursive: true, force: true });
 	}

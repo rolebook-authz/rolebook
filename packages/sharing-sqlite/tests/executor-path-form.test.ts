@@ -102,10 +102,76 @@ describe("path form: what is refused", () => {
 		["null", null],
 		["a number", 42],
 		["a boolean", true],
-	])("%s is not a path", (_name, path) => {
-		expect(thrown(() => createBunSqliteExecutor(path as never))).toBeInstanceOf(
-			SqliteDatabasePathError,
+		["a bigint", 1n],
+		["a symbol", Symbol("app.db")],
+	])("%s is neither a path nor a factory: refused with guidance", (_name, source) => {
+		const error = thrown(() => createBunSqliteExecutor(source as never));
+		expect(error).toBeInstanceOf(SqliteExecutorSourceError);
+		expect((error as SqliteExecutorSourceError).code).toBe("SQLITE_EXECUTOR_SOURCE");
+		expect((error as Error).message).toContain('createBunSqliteExecutor("app.db")');
+		expect((error as Error).message).toContain("createBunSqliteExecutor(() => open())");
+	});
+
+	test("a class passed as the source is named, never called; nothing is opened", () => {
+		const cwd = scratch();
+		const before = process.cwd();
+		process.chdir(cwd);
+		let constructed = 0;
+		class Counting extends Database {
+			constructor() {
+				super("counted.db");
+				constructed += 1;
+			}
+		}
+		try {
+			for (const [source, name] of [
+				[Database, "the class Database"],
+				[Counting, "the class Counting"],
+			] as const) {
+				const error = thrown(() => createBunSqliteExecutor(source as never));
+				expect(error).toBeInstanceOf(SqliteExecutorSourceError);
+				expect((error as Error).message).toContain(name);
+				expect((error as Error).message).toContain("() => new Database(");
+			}
+			expect(constructed).toBe(0);
+			expect(readdirSync(cwd)).toEqual([]);
+		} finally {
+			process.chdir(before);
+		}
+	});
+
+	test("a factory that throws keeps its own error, a class-constructor TypeError included", () => {
+		const own = new Error("cannot open");
+		expect(
+			thrown(() =>
+				createBunSqliteExecutor(() => {
+					throw own;
+				}),
+			),
+		).toBe(own);
+		// A factory's own bug that calls a class without new is the factory's error, not a class source.
+		const inner = thrown(() =>
+			createBunSqliteExecutor(() => (Database as unknown as () => Database)()),
 		);
+		expect(inner).toBeInstanceOf(TypeError);
+		expect(inner).not.toBeInstanceOf(SqliteExecutorSourceError);
+	});
+
+	test("a scheme-like name says to prefix a relative file name with ./, and ./ opens it", () => {
+		const cwd = scratch();
+		const before = process.cwd();
+		process.chdir(cwd);
+		try {
+			const error = thrown(() => createBunSqliteExecutor("db:prod.sqlite"));
+			expect(error).toBeInstanceOf(SqliteDatabasePathError);
+			expect((error as Error).message).toContain("./");
+			expect(readdirSync(cwd)).toEqual([]);
+			const executor = open("./db:prod.sqlite");
+			expect(executor).toBeDefined();
+			expect(existsSync(join(cwd, "db:prod.sqlite"))).toBe(true);
+		} finally {
+			process.chdir(before);
+		}
 	});
 
 	test("a connection object is refused with migration guidance; nothing is closed or run", () => {
