@@ -636,11 +636,11 @@ function connectionExecutor(
 }
 
 /**
- * The executor's own COMMIT failed and the connection is no longer in the transaction: whether it
- * was saved is unknown. Reconcile through the durable receipt before retrying; it is never retried
- * automatically. `cause` is the COMMIT's error. The executor stays usable, except when the
- * transaction state could not be read after the COMMIT failed: then `readError` (not enumerable)
- * holds that read's error and the executor is retired, so reconcile on a new connection.
+ * The write may have committed. Check its durable receipt or verify its effect before retrying.
+ * A failed COMMIT leaves its error in `cause`. If the transaction has ended, the executor stays
+ * usable. If reading the state failed, `readError` holds that failure and the executor retires.
+ * When a worker disappears during COMMIT or a standalone query, or reports an unexpected open
+ * transaction after COMMIT returns, the pool discards it and `cause` is a QueryUnavailableError.
  */
 export class SqliteCommitOutcomeUnknownError extends Error {
 	readonly code = "COMMIT_OUTCOME_UNKNOWN";

@@ -282,7 +282,9 @@ them even when a busy error wraps them or appears in their cause chain.
 
 - `SqliteCleanupFailedError` and `SqliteTransactionEndedError` keep the operation's error,
   when available, in the non-enumerable `originalError` property.
-- `SqliteCommitOutcomeUnknownError` keeps the failed commit's error in `cause`.
+- `SqliteCommitOutcomeUnknownError` keeps the failed commit's error in `cause`. The
+  [worker executor can also report an unknown outcome](/docs/sharing-sqlite/api#sqlitecommitoutcomeunknownerror)
+  with `QueryUnavailableError` as its cause.
 - `SqliteTransactionStateUnknownError` keeps the failed read in `readError` and has
   neither `originalError` nor `cause`.
 

@@ -1894,11 +1894,17 @@ class SqliteCommitOutcomeUnknownError extends Error {
 }
 ```
 
-The executor's own `COMMIT` threw and the connection is no longer in the transaction: whether it was
-saved is unknown. `cause` is the `COMMIT`'s error. Never retried automatically: reconcile through the
-durable receipt first. The executor stays usable for that, except when the transaction state could not
-be read after the `COMMIT` threw: then `readError` (not enumerable) holds that read's error, the
-executor is retired, and the receipt is reconciled through an executor on a new connection.
+The write may have committed. Rolebook never retries it automatically. Check the durable receipt
+or verify the effect of a standalone write before repeating it.
+
+- If `COMMIT` fails and the transaction has ended, `cause` holds the commit error.
+  The executor stays usable for reconciliation.
+- If the executor cannot read the transaction state after `COMMIT` fails, `cause` holds the
+  commit error and the non-enumerable `readError` holds the state read failure. The executor
+  retires. Reconcile through an executor on a new connection.
+- If the worker disappears with a `COMMIT` or public standalone query in flight, or reports an
+  unexpected open transaction after `COMMIT` returns, `cause` is a `QueryUnavailableError`.
+  The pool discards that worker.
 
 ### `SqliteTransactionEndedError`
 
