@@ -295,6 +295,24 @@ patch, the plan, and the digests without publishing.
   commissioned independent review with tracked findings and dispositions. See
   [SECURITY.md](../SECURITY.md) and [SECURITY_MODEL.md](./SECURITY_MODEL.md).
 
+### One-time deprecation notice exception for `@rolebook/sharing-sqlite` 2.0.0
+
+On 19 December 2026, the release owner approved removing two call forms in 2.0.0
+without the usual minor release of advance deprecation notice. The exception covers only
+the forms that accept an existing connection or client.
+
+- With `createBunSqliteExecutor(database)`, an application write could join a Rolebook
+  transaction and disappear on rollback even after the application saw it succeed.
+- With `createLibsqlExecutor(client)`, a Rolebook query could roll back a transaction
+  the application had already opened on the same client.
+
+Keeping these forms for another minor release would prolong the risk of lost writes,
+including access revocations. The [migration guide](site/sharing-sqlite/index.mdx#moving-from-a-shared-connection)
+explains how to give Rolebook its own connection and reconcile existing access.
+
+The major-version requirement and all other release rules still apply. Publication
+requires separate approval.
+
 ## Verify release content
 
 Keep the installation table in [the installation guide](site/installation.mdx) in sync with
