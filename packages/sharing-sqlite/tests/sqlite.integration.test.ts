@@ -2811,9 +2811,10 @@ ALTER TABLE item_new RENAME TO item`);
 describe("libSQL executor", () => {
 	test("runs migrations, mutations, reads, and listing against a libSQL file database", async () => {
 		const directory = temporaryDirectory();
-		const client = createClient({ url: `file:${join(directory.path, "libsql.db")}` });
+		const executor = createLibsqlExecutor(() =>
+			createClient({ url: `file:${join(directory.path, "libsql.db")}` }),
+		);
 		try {
-			const executor = createLibsqlExecutor(() => client);
 			await executor.query("PRAGMA journal_mode = WAL");
 			for (const statement of APPLICATION_SCHEMA) await executor.query(statement);
 			await applyResourceSharingMigrations(executor, resource);
@@ -2883,15 +2884,17 @@ describe("libSQL executor", () => {
 				rowCount: 1,
 			});
 		} finally {
-			client.close();
+			await executor.close();
 			directory.dispose();
 		}
 	});
 
 	test("guards transaction scope and behavior", async () => {
+		// FAULT INJECTION: the test keeps the client to hand it to a second executor inside a
+		// transaction, which an application must not do.
 		const client = createClient({ url: ":memory:" });
+		const executor = createLibsqlExecutor(() => client);
 		try {
-			const executor = createLibsqlExecutor(() => client);
 			let leaked: ParameterizedSqliteExecutor | undefined;
 			await expect(
 				executor.transaction({ behavior: "immediate" }, async (inner) => {
@@ -2922,7 +2925,7 @@ describe("libSQL executor", () => {
 				executor.query("SELECT typeof(?) AS whole, typeof(?) AS fraction", [3, 0.5]),
 			).resolves.toEqual({ rows: [{ whole: "integer", fraction: "real" }], rowCount: 1 });
 		} finally {
-			client.close();
+			await executor.close();
 		}
 	});
 
@@ -2954,7 +2957,7 @@ describe("libSQL executor", () => {
 	test("keys rows by the current columns after another connection changes the table", async () => {
 		const directory = temporaryDirectory();
 		const path = join(directory.path, "columns.db");
-		const client = createClient({ url: `file:${path}` });
+		const executor = createLibsqlExecutor(() => createClient({ url: `file:${path}` }));
 		let version = 0;
 		// Each change drops the column before `visibility` and appends a new one, so a statement
 		// labeled with the previous schema puts every later value under the wrong name. The other
@@ -2972,7 +2975,6 @@ describe("libSQL executor", () => {
 			}
 		};
 		try {
-			const executor = createLibsqlExecutor(() => client);
 			await executor.query("PRAGMA journal_mode = WAL");
 			await executor.query("CREATE TABLE item (id TEXT, c0 TEXT, visibility TEXT)");
 			await executor.query("INSERT INTO item VALUES ('a', 'old', 'restricted')");
@@ -2994,7 +2996,7 @@ describe("libSQL executor", () => {
 				await expect(read()).resolves.toEqual(current());
 			}
 		} finally {
-			client.close();
+			await executor.close();
 			directory.dispose();
 		}
 	});
@@ -3002,19 +3004,18 @@ describe("libSQL executor", () => {
 	test("retries busy writers across two libSQL clients on one WAL file", async () => {
 		const directory = temporaryDirectory();
 		const path = join(directory.path, "contended.db");
-		const first = createClient({ url: `file:${path}` });
-		const second = createClient({ url: `file:${path}` });
+		const firstExecutor = createLibsqlExecutor(() => createClient({ url: `file:${path}` }));
+		const secondExecutor = createLibsqlExecutor(() => createClient({ url: `file:${path}` }));
 		try {
-			await first.execute("PRAGMA journal_mode = WAL");
-			const firstExecutor = createLibsqlExecutor(() => first);
+			await firstExecutor.query("PRAGMA journal_mode = WAL");
 			for (const statement of APPLICATION_SCHEMA) await firstExecutor.query(statement);
 			await applyResourceSharingMigrations(firstExecutor, resource);
 			await firstExecutor.query(
 				"INSERT INTO member VALUES ('tenant-a', 'owner'), ('tenant-a', 'viewer')",
 			);
-			const adapters = [first, second].map((client) =>
+			const adapters = [firstExecutor, secondExecutor].map((executor) =>
 				createSqliteSharingAdapter({
-					executor: createLibsqlExecutor(() => client),
+					executor,
 					resource,
 					lockEligibleSubjects: membershipFence,
 					busyRetry: { attempts: 100, backoffMs: () => 2 },
@@ -3044,8 +3045,8 @@ describe("libSQL executor", () => {
 			expect(results.filter((result) => result.status === "applied")).toHaveLength(1);
 			expect(results.filter((result) => result.status === "already_applied")).toHaveLength(3);
 		} finally {
-			first.close();
-			second.close();
+			await firstExecutor.close();
+			await secondExecutor.close();
 			directory.dispose();
 		}
 	});

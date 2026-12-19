@@ -109,12 +109,8 @@ function open(driver: "bun" | "libsql", path: string) {
 		const executor = createBunSqliteExecutor(path);
 		return { executor, close: () => executor.close() };
 	}
-	const client = createClient({ url: `file:${path}` });
-	return {
-		executor: createLibsqlExecutor(() => client),
-		database: undefined,
-		close: async () => client.close(),
-	};
+	const executor = createLibsqlExecutor(() => createClient({ url: `file:${path}` }));
+	return { executor, database: undefined, close: () => executor.close() };
 }
 
 const register = (executor: ParameterizedSqliteExecutor) =>

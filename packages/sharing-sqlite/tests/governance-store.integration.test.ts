@@ -218,16 +218,15 @@ describe.each(DRIVERS)("governance SQL store on SQLite %s", (driver) => {
 	// The test's own connection for direct edits; the executor opens its own.
 	const db = new Database(path);
 	db.exec("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON");
-	const client = createClient({ url: `file:${path}` });
 	const bun = driver === "bun" ? createBunSqliteExecutor(path) : undefined;
+	const libsql =
+		driver === "bun" || driver === "worker"
+			? undefined
+			: createLibsqlExecutor(() => createClient({ url: `file:${path}` }));
 	const executor: ParameterizedSqliteExecutor =
 		bun ??
-		(driver === "worker"
-			? createBunSqliteQueryExecutorWithHost(
-					{ filename: path, maxConnections: 1 },
-					portWorkerHost(),
-				)
-			: createLibsqlExecutor(() => client));
+		libsql ??
+		createBunSqliteQueryExecutorWithHost({ filename: path, maxConnections: 1 }, portWorkerHost());
 	const tablePrefix = "g";
 	let clockValue = 1_000;
 	const clock = () => clockValue;
@@ -242,7 +241,7 @@ describe.each(DRIVERS)("governance SQL store on SQLite %s", (driver) => {
 	afterAll(async () => {
 		if (isBunSqliteQueryExecutor(executor)) await executor.close();
 		await bun?.close();
-		client.close();
+		await libsql?.close();
 		db.close();
 		rmSync(directory, { recursive: true, force: true });
 	});

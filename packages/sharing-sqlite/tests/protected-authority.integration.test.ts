@@ -169,7 +169,6 @@ describe.each(["bun", "libsql", "worker"] as const)("protected %s", (driver) => 
 		}),
 	);
 	const client = createClient({ url: `file:${path}` });
-	const secondClient = createClient({ url: `file:${path}` });
 	let injectDeleteTempTrigger = false;
 	let injectDeleteTempShadow = false;
 	/**
@@ -245,13 +244,15 @@ describe.each(["bun", "libsql", "worker"] as const)("protected %s", (driver) => 
 			};
 		},
 	);
+	// The executor owns the wrapped client; the wrapper only injects faults into its transactions.
+	const libsqlExecutor = createLibsqlExecutor(() => wrappedClient);
+	const libsqlOther =
+		driver === "libsql"
+			? createLibsqlExecutor(() => createClient({ url: `file:${path}` }))
+			: undefined;
 	const executor =
-		driver === "bun"
-			? bunExecutor
-			: driver === "worker"
-				? workerExecutor
-				: createLibsqlExecutor(() => wrappedClient);
-	const other = driver === "libsql" ? createLibsqlExecutor(() => secondClient) : secondBun;
+		driver === "bun" ? bunExecutor : driver === "worker" ? workerExecutor : libsqlExecutor;
+	const other = libsqlOther ?? secondBun;
 	const actor = { type: "user", id: "actor" };
 	const owner = { type: "user", id: "owner" };
 	const scope = { tenantId: "tenant", actor };
@@ -449,8 +450,8 @@ describe.each(["bun", "libsql", "worker"] as const)("protected %s", (driver) => 
 	});
 	afterAll(async () => {
 		await workerExecutor.close();
-		secondClient.close();
-		client.close();
+		await libsqlOther?.close();
+		await libsqlExecutor.close();
 		await secondBun.close();
 		db.close();
 		rmSync(directory, { recursive: true, force: true });
@@ -3506,10 +3507,9 @@ describe.each(["bun", "libsql", "worker"] as const)("protected %s", (driver) => 
 });
 
 test("Protected local libSQL rejects in-memory databases before business work while Bun permits them", async () => {
-	const client = createClient({ url: ":memory:" });
+	const libsql = createLibsqlExecutor(() => createClient({ url: ":memory:" }));
 	const bun = createBunSqliteExecutor(":memory:");
 	try {
-		const libsql = createLibsqlExecutor(() => client);
 		let calls = 0;
 		await expect(
 			libsql.transaction({ behavior: "immediate" }, async (tx) => {
@@ -3531,7 +3531,7 @@ test("Protected local libSQL rejects in-memory databases before business work wh
 		});
 		expect((await bun.query("SELECT value FROM retained")).rows).toEqual([{ value: 1 }]);
 	} finally {
-		client.close();
+		await libsql.close();
 		await bun.close();
 	}
 });
@@ -3967,9 +3967,10 @@ function c2Open(driver: C2Driver, path: string, trace: C2Trace) {
 		});
 		return tx;
 	};
+	const executor = createLibsqlExecutor(() => client);
 	return {
-		executor: createLibsqlExecutor(() => client) as ParameterizedSqliteExecutor,
-		close: async () => client.close(),
+		executor: executor as ParameterizedSqliteExecutor,
+		close: () => executor.close(),
 	};
 }
 
