@@ -292,7 +292,9 @@ await executor.close();
   writes bypass this queue and can receive a retryable SQLite busy error. `query()` refuses
   transaction-control statements. Connection settings, `ATTACH` and temporary tables apply to one
   pooled connection only, so do not rely on them.
-- An ordinary transaction whose rollback cannot be confirmed throws `SqliteCleanupFailedError`.
+- If a failed operation needs a rollback and the worker cannot confirm it, the executor throws
+  `SqliteCleanupFailedError`. This includes snapshot setup after `BEGIN`, ordinary transactions,
+  protected reads and writes, and read-only leases.
   The pool discards that worker and can replace it after exit. The callback's error is available
   for diagnosis in `originalError`. A failed transaction state read stops the worker immediately.
 - One message is capped at 2 MiB of UTF-8 in each direction. An oversized request is refused
@@ -1449,8 +1451,8 @@ transaction never commits. A SQLite statement already running in the worker cann
 interrupted: the run waits for it to return, then rolls the transaction back, and only then
 rejects with `ProtectedWriteTimeoutError`. That error can therefore arrive later than
 `maxLifetimeMs` by the length of the running statement. The worker returns to the pool only after
-the rollback is confirmed; if it cannot be confirmed the worker is retired, which drops its
-connection and the transaction with it.
+the rollback is confirmed. Otherwise the caller receives `SqliteCleanupFailedError` with the
+timeout in `originalError`. The retiring worker may hold a lock until it exits.
 
 **`COMMIT`.** Once `COMMIT` has been sent the lifetime no longer applies, and the run reports only
 what the database confirmed:
@@ -1484,8 +1486,10 @@ connection (`maxConnections: 1`) the lookup waits for the run holding that conne
 
 **Other failures.** A request or a response over the 2 MiB message cap inside a run fails the run
 with `code: "QUERY_UNAVAILABLE"` and rolls the transaction back, so a write whose result could not
-be returned never commits. If the `ROLLBACK` fails or the worker dies before or during it, the
-caller receives the original error, the worker is retired and nothing commits. `close()` during a
+be returned never commits. A worker lost during a statement also reports `QUERY_UNAVAILABLE`.
+If `ROLLBACK` fails or the worker dies during it, the pool retires that worker and the caller
+receives `SqliteCleanupFailedError`. The original error is kept for diagnosis only. A rollback
+request cannot yield a denial, refusal or replayed receipt in this case. `close()` during a
 run fails a run whose `COMMIT` was not sent, which then never commits, and reports
 `SqliteCommitOutcomeUnknownError` for a run whose `COMMIT` was in flight.
 

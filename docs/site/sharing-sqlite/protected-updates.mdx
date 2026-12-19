@@ -153,9 +153,9 @@ can elapse while a statement is running. When it elapses before `COMMIT` has bee
 `guard.signal` aborts, no further statement of the run is sent, and the transaction never commits.
 A running SQLite statement cannot be interrupted: the run waits for it to return, rolls the
 transaction back and only then rejects with `ProtectedWriteTimeoutError`, so that error can arrive
-later than `maxLifetimeMs` by the length of the running statement. The worker returns to the pool
-only once the rollback is confirmed; otherwise it is retired, which drops its connection and the
-transaction with it.
+later than `maxLifetimeMs` by the length of the running statement. Only a confirmed rollback
+returns the worker to the pool. If confirmation fails, the caller receives `SqliteCleanupFailedError`
+with the timeout in `originalError`. The retiring worker may hold a lock until it exits.
 
 **`COMMIT`.** Once `COMMIT` has been sent the lifetime no longer applies:
 
@@ -183,8 +183,12 @@ writes the receipt has finished. With `maxConnections: 1` it waits for the run h
 connection, its `COMMIT` included.
 
 **Other failures.** A request or response over the executor's 2 MiB message cap inside a run fails
-the run with `QUERY_UNAVAILABLE` and rolls it back. If `ROLLBACK` fails or the worker dies before or
-during it, the caller receives the original error, the worker is retired and nothing commits.
+the run with `QUERY_UNAVAILABLE` after rollback. A worker lost during a statement also reports
+`QUERY_UNAVAILABLE`. If rollback fails or the worker disappears during rollback, the caller gets
+`SqliteCleanupFailedError` and the pool discards that worker. This also applies to the preliminary
+protected read and to a failure opening the snapshot after `BEGIN`. Use `originalError` only for
+diagnosis. A busy error there cannot trigger an automatic retry, and a request to roll back
+cannot produce a denial, refusal or replayed receipt.
 `executor.close()` during a run fails a run whose `COMMIT` was not sent, which never commits, and
 reports `SqliteCommitOutcomeUnknownError` for a run whose `COMMIT` was in flight.
 

@@ -13,7 +13,7 @@ import {
 	type QueryWorkerDatabaseConstructor,
 } from "../src/bun-query-worker-core.js";
 import { createBunSqliteQueryExecutor } from "../src/bun-query.js";
-import { SqliteCommitOutcomeUnknownError } from "../src/bun.js";
+import { SqliteCleanupFailedError, SqliteCommitOutcomeUnknownError } from "../src/bun.js";
 import {
 	createSqliteAuthorizedQueries,
 	createSqliteProtectedWriteReceipts,
@@ -940,7 +940,7 @@ describe("A5 worker loss", () => {
 	);
 
 	test(
-		"during ROLLBACK: the caller receives the original error, the worker is retired, nothing commits",
+		"during ROLLBACK: cleanup fails, the worker is retired, nothing commits",
 		async () => {
 			for (const loss of LOSSES) {
 				const { fake, rule, host } = holdingHost();
@@ -961,7 +961,12 @@ describe("A5 worker loss", () => {
 					);
 					await reach("its held ROLLBACK", () => (fake.workers[0]?.held.length ?? 0) > 0, run);
 					lose(fake.workers[0] as never, loss);
-					expect(await rejectionOf(run)).toBe(original);
+					const error = await rejectionOf(run);
+					expect(error).toBeInstanceOf(SqliteCleanupFailedError);
+					expect((error as SqliteCleanupFailedError).originalError).toBe(original);
+					expect((error as SqliteCleanupFailedError).rollbackError).toBeInstanceOf(
+						QueryUnavailableError,
+					);
 					expect(fake.workers[0]?.terminated).toBe(true);
 					await eventually(() => fake.workers[0]?.exited === true);
 					expect(world.outcome(intent)).toEqual(ABSENT);
@@ -1024,7 +1029,7 @@ describe("A5 worker loss", () => {
 
 describe("A6 rollback failure", () => {
 	test(
-		"a refused or failing ROLLBACK reports the original error, retires the worker and commits nothing",
+		"a refused or failing ROLLBACK overrides an application error or timeout and commits nothing",
 		async () => {
 			const refusals = [
 				{ type: "state" },
@@ -1058,8 +1063,15 @@ describe("A6 rollback failure", () => {
 						expire(world.executor);
 					}
 					const error = await rejectionOf(run);
-					if (cause === "error") expect(error).toBe(original);
-					else expect(error).toBeInstanceOf(ProtectedWriteTimeoutError);
+					expect(error).toBeInstanceOf(SqliteCleanupFailedError);
+					const cleanup = error as SqliteCleanupFailedError;
+					if (cause === "error") expect(cleanup.originalError).toBe(original);
+					else expect(cleanup.originalError).toBeInstanceOf(ProtectedWriteTimeoutError);
+					if (refusal.type === "sql")
+						expect(cleanup.rollbackError).toMatchObject({ code: "SQLITE_ERROR" });
+					else expect(cleanup.rollbackError).toBeInstanceOf(QueryUnavailableError);
+					expect(cleanup.cause).toBeUndefined();
+					expect(isRetryableBusyError(cleanup)).toBe(false);
 					expect(fake.workers[0]?.terminated).toBe(true);
 					await eventually(() => fake.workers[0]?.exited === true);
 					expect(world.outcome(intent)).toEqual(ABSENT);
@@ -1481,12 +1493,14 @@ describe("A10 close() during a protected run", () => {
 	);
 
 	test(
-		"a run whose ROLLBACK is in flight reports its original error and commits nothing",
+		"a run whose ROLLBACK is in flight reports cleanup failure and commits nothing",
 		async () => {
 			const { world, intent, work, run, original } = await closing("rollback");
 			try {
 				const closed = world.executor.close();
-				expect(await rejectionOf(run)).toBe(original);
+				const error = await rejectionOf(run);
+				expect(error).toBeInstanceOf(SqliteCleanupFailedError);
+				expect((error as SqliteCleanupFailedError).originalError).toBe(original);
 				await closed;
 				expect(world.outcome(intent)).toEqual(ABSENT);
 				writeLockFree(world);

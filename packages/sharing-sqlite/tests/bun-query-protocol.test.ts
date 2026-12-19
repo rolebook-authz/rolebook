@@ -211,6 +211,28 @@ describe("SQLite query worker protocol", () => {
 		);
 		const failure = decodeWorkerResponse(encodeFailure(4, sql, true));
 		expect(failure).toEqual({ id: 4, ok: false, error: sql, inTransaction: true });
+		const cleanup = {
+			type: "cleanup",
+			original: sql,
+			rollback: captureSqlError(new Error("failed")),
+		} as const;
+		expect(decodeWorkerResponse(encodeFailure(4, cleanup, false))).toEqual({
+			id: 4,
+			ok: false,
+			error: cleanup,
+			inTransaction: false,
+		});
+		for (const error of [
+			{ ...cleanup, original: null },
+			{ ...cleanup, rollback: { type: "state" } },
+			{ ...cleanup, rollback: { ...sql, stack: "private" } },
+			{ ...cleanup, original: cleanup },
+			{ ...cleanup, extra: true },
+		]) {
+			expect(
+				decodeWorkerResponse(JSON.stringify({ id: 4, ok: false, error, inTransaction: true })),
+			).toBeUndefined();
+		}
 		for (const type of ["too_large", "token", "state", "protocol"] as const) {
 			expect(decodeWorkerResponse(encodeFailure(5, { type }, false))).toEqual({
 				id: 5,
