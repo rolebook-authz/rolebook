@@ -562,6 +562,59 @@ describe("init plans", () => {
 		}
 	});
 
+	test("SQLite checks later companion majors against the adapter without recommending a downgrade", async () => {
+		const args = [
+			"--json",
+			"--mode",
+			"sharing",
+			"--db",
+			"sqlite",
+			"--auth",
+			"custom",
+			"--no-install",
+		];
+		const adapter = "@rolebook/sharing-sqlite";
+		for (const name of ["@rolebook/teams", "@rolebook/better-auth"]) {
+			for (const [installed, peer, expected] of [
+				[false, undefined, "note"],
+				[true, undefined, "note"],
+				[true, "^2.0.0 || ^3.0.0", "accept"],
+				[true, "^3.0.0", "refuse"],
+				[true, ">2.0.0 <2.0.1", "refuse"],
+			] as const) {
+				const cwd = project({
+					"package.json": { dependencies: { [name]: "^2.0.0" } },
+					...(installed
+						? {
+								[`node_modules/${name}/package.json`]: {
+									name,
+									version: "2.0.0",
+									peerDependencies: { [adapter]: peer },
+								},
+							}
+						: {}),
+				});
+				const result = await init(args, { cwd });
+				expect({ name, installed, peer, code: result.code }).toEqual({
+					name,
+					installed,
+					peer,
+					code: expected === "refuse" ? 2 : 0,
+				});
+				expect(existsSync(join(cwd, "lib", "authz"))).toBe(expected !== "refuse");
+				if (expected === "refuse") {
+					expect(result.stderr).toContain(`${name}@2.0.0`);
+					expect(result.stderr).toContain(adapter);
+					expect(result.stderr).not.toContain("to ^1.");
+				} else {
+					expect(result.json().notes.some((note: string) => note.includes(name))).toBe(
+						expected === "note",
+					);
+				}
+			}
+		}
+	});
+
 	test("only SQLite recipes raise the install floors for the CLI and sign-in integrations", async () => {
 		for (const [auth, name, sqlite, postgres] of [
 			["better-auth", "@rolebook/better-auth", "^1.3.0", "^1.2.0"],

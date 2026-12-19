@@ -153,8 +153,11 @@ Before writing files or running the package manager, `init --db sqlite` checks t
 
 `init` also checks every declared SQLite companion, even if the recipe skips that package.
 This includes the four packages in the last two rows and `@rolebook/teams` at `^1.2.0`.
-Each declared range must allow a stable version in the SQLite column. The installed copy
-in the project or a parent workspace must also match. For example, `@rolebook/better-auth`
+Each declared range must allow a stable release at or above the minimum in the SQLite column.
+The installed copy in the project or a parent workspace must meet that minimum.
+If it declares an adapter peer, the peer must allow a stable 2.x release. If a later
+major declares no SQLite peer, `init` asks you to verify compatibility.
+For example, `@rolebook/better-auth`
 at `^1.2.1` allows 1.3.0, but a lockfile can keep 1.2.1 installed. That release only accepts
 the 1.x adapter. If a companion has no installed copy, a compatible range or an opaque
 reference such as `workspace:*` is kept with a note to verify the resolved version.
