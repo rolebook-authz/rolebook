@@ -255,8 +255,9 @@ Test the installed `rolebook mcp` command against a local Sharing server and mer
 reviewed manifest through a pull request.
 
 Run **Publish MCP Registry listing** on `main` with the full reviewed merge SHA.
-The [workflow](../.github/workflows/mcp-publish.yml) checks the listing against npm,
-validates it and uses [GitHub OIDC](https://modelcontextprotocol.io/registry/github-actions)
+The [workflow](../.github/workflows/mcp-publish.yml) runs on GitHub-hosted Ubuntu 24.04
+with a pinned Linux x64 publisher. It checks the listing against npm, validates it
+and uses [GitHub OIDC](https://modelcontextprotocol.io/registry/github-actions)
 to submit only the metadata. Check the version and stdio command in the
 [registry entry](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.rolebook-authz%2Frolebook/versions/latest).
 The npm release command does not submit this listing.

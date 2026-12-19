@@ -141,10 +141,11 @@ describe("pinned actionlint", () => {
 		const root = join(import.meta.dir, "..");
 		expect(existsSync(join(root, ".github/actionlint.yaml"))).toBe(false);
 		const expected = "$" + "{{ fromJSON(vars.CI_RUNNER || '\"ubuntu-24.04\"') }}";
-		// npm provenance requires hosted runners. The manual compatibility matrix needs a
-		// separate, disposable self-hosted runner for each job.
+		// Keep OIDC publishing on hosted runners. The MCP publisher also pins a Linux x64
+		// binary. The compatibility matrix needs a disposable self-hosted runner per job.
 		const overrides = new Map([
 			[".github/workflows/npm-publish.yml", "ubuntu-24.04"],
+			[".github/workflows/mcp-publish.yml", "ubuntu-24.04"],
 			[
 				".github/workflows/better-auth-compat.yml",
 				'[self-hosted, linux, "$' + '{{ vars.BETTER_AUTH_COMPAT_RUNNER_LABEL }}"]',
