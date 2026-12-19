@@ -251,7 +251,10 @@ that starts each transaction, `query()` therefore runs every statement between `
 executor's other `BEGIN`s. It no longer uses `client.batch()`, whose cleanup runs `ROLLBACK` when its
 `BEGIN` is refused and so ends a transaction other code opened on that connection. A `BEGIN`
 refused because a transaction is already open throws `SqliteForeignTransactionError` and retires the
-executor; inside `transaction()` the SDK's `closed` is the state read of every ownership check. The
+executor. Inside `transaction()` the executor checks `closed` before and after each statement and
+before `COMMIT`. An unreadable or non-boolean value immediately after a successful statement
+retires the executor with `SqliteTransactionStateUnknownError`. No later statement, `COMMIT`
+or `ROLLBACK` runs for that transaction, so the connection may keep its write lock. The
 documentation's "The executor on libSQL" section lists the checks the SDK leaves no way to make.
 `PRAGMA`, `VACUUM`, `ATTACH`, and `DETACH` run as they are: they cannot run inside a transaction,
 and none returns rows named after a table's columns. Top-level `query()` refuses transaction-control statements (`BEGIN`, `COMMIT`,

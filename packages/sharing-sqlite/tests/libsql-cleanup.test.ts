@@ -268,6 +268,43 @@ describe("libSQL: checks inside transaction()", () => {
 		world.dispose();
 	});
 
+	for (const fault of ["throws", "non-boolean"] as const)
+		for (const next of ["last statement", "next statement", "same-tick sibling"] as const)
+			test(`FAULT INJECTION: unreadable closed right after a successful statement (${fault}, ${next}) stops the transaction`, async () => {
+				const url = await prepared();
+				const world = retainedLibsql(url);
+				const readError = injected("closed cannot be read");
+				try {
+					const error = await rejection(
+						world.executor.transaction({ behavior: "immediate" }, async (tx) => {
+							let reads = 0;
+							world.control.readClosed = (read) => {
+								if (++reads !== 2) return read();
+								if (fault === "throws") throw readError;
+								return "no";
+							};
+							const write = tx.query("INSERT INTO t VALUES (1, 'rb')");
+							const sibling = () => tx.query("INSERT INTO t VALUES (2, 'sibling')");
+							if (next === "same-tick sibling") await Promise.all([write, sibling()]);
+							else {
+								await write;
+								if (next === "next statement") await sibling();
+							}
+						}),
+					);
+					expect(error).toBeInstanceOf(SqliteTransactionStateUnknownError);
+					const reason = (error as SqliteTransactionStateUnknownError).readError;
+					if (fault === "throws") expect(reason).toBe(readError);
+					else expect(reason).toBeInstanceOf(TypeError);
+					expect(world.calls.at(-1)).toBe("tx: INSERT INTO t VALUES (1, 'rb')");
+					expect(world.current()?.closed).toBe(false);
+					await expectRetired(world.executor, error);
+					expect(await ids(url)).toEqual([]);
+				} finally {
+					world.dispose();
+				}
+			});
+
 	test("FAULT INJECTION: a `closed` that is not a boolean is an unreadable state: SqliteTransactionStateUnknownError (6h)", async () => {
 		const url = await prepared();
 		const world = retainedLibsql(url);

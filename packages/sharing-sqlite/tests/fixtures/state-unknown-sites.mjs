@@ -219,13 +219,13 @@ export function libsqlStateUnknownSites(api) {
 			try {
 				const { client, control, executor } = await libsqlClient(api, directory, "site");
 				const readError = unreadable === "throws" ? control.readError : undefined;
-				const arm = () => {
-					control.closed =
-						unreadable === "throws"
-							? () => {
-									throw control.readError;
-								}
-							: () => "no";
+				const arm = (skip = 0) => {
+					control.closed = () => {
+						if (skip-- > 0) return control.transaction.closed;
+						control.closed = undefined;
+						if (unreadable === "throws") throw control.readError;
+						return "no";
+					};
 				};
 				const error = await rejection(
 					executor.transaction({ behavior: "immediate" }, (tx) => operation(tx, arm)),
@@ -266,6 +266,10 @@ export function libsqlStateUnknownSites(api) {
 				await tx.query("INSERT INTO t VALUES (2)");
 			},
 		),
+		site("libSQL after a successful statement", "throws", async (tx, arm) => {
+			arm(1);
+			await tx.query("INSERT INTO t VALUES (1)");
+		}),
 		site("libSQL before COMMIT", "throws", async (tx, arm) => {
 			await tx.query("INSERT INTO t VALUES (1)");
 			arm();

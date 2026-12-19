@@ -196,6 +196,8 @@ async function openLibsql(hooks = {}) {
 				state.transaction = transaction;
 				return new Proxy(transaction, {
 					get(tx, property) {
+						if (property === "closed" && state.readsUntilFault && --state.readsUntilFault === 0)
+							throw new Error("injected: the state cannot be read after a successful statement");
 						if (property === "closed" && state.unreadable)
 							throw new Error("injected: the state cannot be read");
 						if (property === "closed" && state.notBoolean) return "no";
@@ -251,6 +253,18 @@ async function libsqlTerminalErrors() {
 				}),
 			);
 		state.unreadable = false;
+		state.transaction.close();
+		client.close();
+	}
+	{
+		const { client, state, executor } = await openLibsql();
+		errors["libSQL 6h SqliteTransactionStateUnknownError (after a successful statement)"] =
+			await failure(
+				executor.transaction({ behavior: "immediate" }, async (tx) => {
+					state.readsUntilFault = 2;
+					await tx.query("INSERT INTO t VALUES (1)");
+				}),
+			);
 		state.transaction.close();
 		client.close();
 	}
@@ -346,6 +360,8 @@ for (const [label, name] of Object.entries({ ...expected })) expected[`libSQL ${
 expected["libSQL SqliteCleanupFailedError (busy connection not replaced)"] =
 	"SqliteCleanupFailedError";
 expected["libSQL 6h SqliteTransactionStateUnknownError (`closed` not a boolean)"] =
+	"SqliteTransactionStateUnknownError";
+expected["libSQL 6h SqliteTransactionStateUnknownError (after a successful statement)"] =
 	"SqliteTransactionStateUnknownError";
 // Only bun:sqlite reads the state at creation and when a call begins; libSQL reads none there.
 for (const entry of [

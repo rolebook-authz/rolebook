@@ -1942,10 +1942,12 @@ class SqliteTransactionStateUnknownError extends Error {
 }
 ```
 
-Reading the connection's transaction state threw (a closed connection, a faulty wrapper) when the
-executor was created, when a call started, before one of its statements, or before its `COMMIT`.
-Nothing more was sent, no `ROLLBACK` or `COMMIT` either. `readError` (not enumerable) is the read's
-error; there is no `cause`. Terminal: never retried. The executor is retired.
+The executor could not read the transaction state at creation, when a call started, before a
+statement or before `COMMIT`. On libSQL this also covers an unreadable or non-boolean `closed`
+immediately after a successful statement. The executor retires and sends nothing further for that
+transaction, including `ROLLBACK` and `COMMIT`. An open transaction can keep its write lock.
+`readError` holds the read failure in a non-enumerable property. The error has no `cause` and
+is never retried.
 
 ### `SqliteExecutorRetiredError`
 

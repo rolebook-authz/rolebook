@@ -133,7 +133,7 @@ export type OwnedLibsqlExecutor = ParameterizedSqliteExecutor & {
  * another reason (for example `SQLITE_BUSY`) is thrown as it is. After `SQLITE_BUSY` on the idle
  * connection the executor replaces it with `client.reconnect()` before throwing; a replacement that
  * throws is `SqliteCleanupFailedError` and retires the executor. Inside `transaction()` the
- * executor reads the transaction's `closed` before each statement and before COMMIT, with the
+ * executor reads the transaction's `closed` before and after each statement and before COMMIT, with the
  * bun:sqlite executor's rules: a transaction found ended throws `SqliteTransactionEndedError`, a
  * ROLLBACK that fails or leaves it open throws `SqliteCleanupFailedError`, an unreadable state
  * reports the error of the rule in force, and each retires the executor; SQLite's own rollback
@@ -397,10 +397,8 @@ function libsqlExecutor(client: Client): OwnedLibsqlExecutor {
 			}
 		};
 		/**
-		 * Set within the call that ran a statement after which the transaction is gone: SQLite rolled it
-		 * back as that statement failed (6c; transaction control never reaches it). Resolves to the
-		 * statement's error, which a sibling query issued in the same tick reports instead of reading
-		 * the state again and taking SQLite's rollback for other code's (6b).
+		 * Block siblings in the same tick when a statement leaves the transaction gone or its
+		 * state unreadable. They report the same error once the statement's promise settles.
 		 */
 		let dying: Promise<unknown> | undefined;
 		const own = async <TRow extends SqlRow>(sql: string, values: readonly SqlValue[]) => {
@@ -415,7 +413,21 @@ function libsqlExecutor(client: Client): OwnedLibsqlExecutor {
 			// see SQLite's own rollback before this statement does.
 			const executing = transaction.execute(statement(sql, values));
 			const after = readState();
-			if (!("readError" in after) && !after.value)
+			if ("readError" in after) {
+				// Retire before yielding. If the statement itself failed, its error also belongs
+				// in the cleanup failure (6h). Preserve any earlier reason for retirement.
+				const stateError = retire(new SqliteTransactionStateUnknownError(after.readError));
+				dying = executing.then(
+					() => stateError,
+					(error: unknown) => {
+						const cleanup = new SqliteCleanupFailedError(error, undefined, after.readError);
+						if (retired.get(client) === stateError) retired.set(client, cleanup);
+						return cleanup;
+					},
+				);
+				throw die(await dying);
+			}
+			if (!after.value)
 				dying ??= executing.then(
 					() => new Error("The libSQL transaction ended during a statement"),
 					(error: unknown) => error,
@@ -423,8 +435,6 @@ function libsqlExecutor(client: Client): OwnedLibsqlExecutor {
 			try {
 				return result<TRow>(await executing);
 			} catch (error) {
-				if ("readError" in after)
-					throw end(new SqliteCleanupFailedError(error, undefined, after.readError));
 				// The statement failed and SQLite rolled the transaction back by itself: the
 				// transaction's connection is Rolebook's alone, so no other code ended it (6c).
 				if (!after.value) throw die(error);

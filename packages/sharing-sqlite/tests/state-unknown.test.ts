@@ -36,6 +36,7 @@ const EXPECTED: Record<string, readonly [readonly string[], boolean]> = {
 		[
 			"libSQL before one of Rolebook's own statements in transaction()",
 			"libSQL before one of Rolebook's own statements, `closed` not a boolean",
+			"libSQL after a successful statement",
 			"libSQL before COMMIT",
 		].map((name) => [
 			name,
@@ -100,7 +101,7 @@ describe("SqliteTransactionStateUnknownError at every site (bun:sqlite and libSQ
 			expect(routeOutcome(new Error("wrapped", { cause: error }))).toBeUndefined();
 		});
 
-	test("the sites are every place bun.ts and libsql.ts throw it: creation, a call's turn, before a statement, before COMMIT", () => {
+	test("the sites cover creation, a call's turn, both sides of a statement and before COMMIT", () => {
 		expect(SITES.map(([name]) => name).sort()).toEqual(Object.keys(EXPECTED).sort());
 	});
 

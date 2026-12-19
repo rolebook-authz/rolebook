@@ -316,14 +316,17 @@ libSQL runs a transaction on a connection it detaches from the client, and the e
 use what the SDK exposes:
 
 - **`transaction()`** begins with `client.transaction()`. Inside it, the transaction's `closed` is the
-  state the executor reads before each of its statements and before its `COMMIT`, with the rules
+  state the executor reads before and after each statement and before `COMMIT`, with the rules
   and errors of [the table above](#what-the-executor-checks): another `COMMIT` or `ROLLBACK` on that
   transaction is `SqliteTransactionEndedError`, a failing `ROLLBACK` is `SqliteCleanupFailedError`,
   SQLite's own rollback after a failed statement leaves the executor usable (also when another of
   its statements was issued in the same tick), and a `closed` that cannot be read, or is not a
-  boolean, is handled as an unreadable state. After `SqliteCleanupFailedError` the transaction's
-  connection may still hold its write lock, and the SDK offers no way to close it: other writers
-  get `SQLITE_BUSY` until the process frees it, which may take a restart.
+  boolean, is handled as an unreadable state. If that read fails immediately after a successful
+  statement, the executor throws `SqliteTransactionStateUnknownError` and retires. It sends no
+  further statements for that transaction, including queries started in the same JavaScript turn,
+  `COMMIT` and `ROLLBACK`. After this error or `SqliteCleanupFailedError`, the transaction's
+  connection may still hold its write lock. Closing the client does not close that detached
+  connection. Other writers can get `SQLITE_BUSY` until the process frees it, which may take a restart.
 - **A bare `query()`** runs `BEGIN DEFERRED`, the statement and `COMMIT` on the client's own
   connection. The executor runs these one call at a time with its other `BEGIN`s.
 - **A `BEGIN` refused because a transaction is already open** on the client's connection (one the
