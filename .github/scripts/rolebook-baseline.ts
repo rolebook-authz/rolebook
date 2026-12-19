@@ -405,7 +405,7 @@ export const MANIFEST: readonly SuiteSpec[] = [
 		driverWorkspace: "packages/query-postgres",
 		fixtureFiles: ["packages/query-postgres/tests/relationship-oracle.test.ts"],
 		fixtureDigest: "sha256:69b4278387755ed8f3a80ca8d015a0b5503fa225e31cba81b10d80a4b67cfd88",
-		setup: [BUILD, BUILD_PACKAGES],
+		setup: [BUILD],
 		commands: [["bun", "test", "packages/query-postgres/tests/relationship-oracle.test.ts"]],
 		configurations: [
 			...postgresConfigurations(),
@@ -435,8 +435,12 @@ export const MANIFEST: readonly SuiteSpec[] = [
 			"packages/sharing-postgres/tests/baseline/flat.ts",
 			"packages/sharing-postgres/tests/baseline/flat.integration.test.ts",
 		],
-		fixtureDigest: "sha256:28e8e78f3b92239d31e25384834c739d296e0c03657da5781ff0be3c11649ce2",
-		setup: [BUILD, BUILD_PACKAGES],
+		fixtureDigest: "sha256:2e7fb1a1ef836ddf849c226eccc6d10c19072253e30be0796808f855c064a244",
+		setup: [
+			BUILD,
+			["bun", "run", "--cwd", "packages/guardrails", "build"],
+			["bun", "run", "--cwd", "packages/sharing", "build"],
+		],
 		commands: [
 			[
 				"bun",
@@ -490,8 +494,8 @@ export const MANIFEST: readonly SuiteSpec[] = [
 			"packages/query-postgres/tests/wider-compare.ts",
 			"packages/query-postgres/tests/wider-parity.test.ts",
 		],
-		fixtureDigest: "sha256:a8de638fb08881a18bbc800ba59e7056d74ce2ce0261821c5712ea6d6590b084",
-		setup: [BUILD, BUILD_PACKAGES],
+		fixtureDigest: "sha256:9d93d0a517f5157f5c2bb676a41d4e7c1ff396052cddae30151112bbe0901801",
+		setup: [BUILD, ["bun", "run", "--cwd", "packages/query-testkit", "build"]],
 		commands: [
 			["bun", "test", "packages/query-postgres/tests/wider-parity.test.ts", "--timeout", "30000"],
 		],
@@ -528,7 +532,7 @@ export const MANIFEST: readonly SuiteSpec[] = [
 					),
 				),
 			),
-			single("wide/tests", "wide.tests", "point+list", "checked+domain+occurring", tests(10)),
+			single("wide/tests", "wide.tests", "point+list", "checked+domain+occurring", tests(11)),
 		],
 	},
 	{
@@ -539,8 +543,8 @@ export const MANIFEST: readonly SuiteSpec[] = [
 		reader: false,
 		driverWorkspace: null,
 		fixtureFiles: ["packages/sharing-testkit/tests/baseline-resume.test.ts"],
-		fixtureDigest: "sha256:c43061b5270d945991bd3549aa5f0dccff18c37eaf0f70e8c6566753ddf7b239",
-		setup: [BUILD, BUILD_PACKAGES],
+		fixtureDigest: "sha256:3c96ddc38bef00405a3d3cafee6afac86a8b25580e853582300819cc5a5e29e7",
+		setup: [BUILD, ["bun", "run", "--cwd", "packages/sharing", "build"]],
 		commands: [["bun", "test", "packages/sharing-testkit/tests/baseline-resume.test.ts"]],
 		configurations: [
 			{ ...core, name: "memory", backend: "memory" },
@@ -826,6 +830,31 @@ function describeKey(e: { suite: string; configuration: string; fixture: string;
 	return `${e.suite} ${e.configuration} ${e.fixture}#${e.seed}`;
 }
 
+/** The flat suite reports measured totals separately from its hand-written interval. */
+function matchesObservation(spec: CaseSpec, actual: Json): boolean {
+	if (spec.exact) return sameJson(actual, spec.expected);
+	switch (spec.caseId) {
+		case "gs.flat.list-accessible":
+			return sameJson(actual, { grants: 10000, pages: 401, emptyPages: 1 });
+		case "gs.flat.core-parity":
+			return sameJson(actual, { grants: 10000, listingCompared: true });
+		case "gs.flat.no-prefix":
+			return sameJson(actual, { candidates: 10000, firstPage: 25 });
+		case "gs.flat.control.throwing-decoder":
+			return (
+				!!actual &&
+				typeof actual === "object" &&
+				!Array.isArray(actual) &&
+				actual.outcome === spec.expected &&
+				typeof actual.decoderCalls === "number" &&
+				Number.isSafeInteger(actual.decoderCalls) &&
+				actual.decoderCalls > 0
+			);
+		default:
+			return sameJson(actual, spec.expected);
+	}
+}
+
 /** Problems with a passed record's own claims, or null when it is self-consistent. */
 function contradiction(record: BaselineRecord, expected: ExpectedCase): string | null {
 	const { spec, configuration } = expected;
@@ -833,15 +862,35 @@ function contradiction(record: BaselineRecord, expected: ExpectedCase): string |
 	if (record.attempts < 1) return "passed without an executed attempt";
 	if (record.results.failed !== 0 || record.results.unrun !== 0 || record.results.passed < 1)
 		return "passed with failed, unrun or no results";
+	const wanted = spec.expected;
+	const tests =
+		wanted &&
+		typeof wanted === "object" &&
+		!Array.isArray(wanted) &&
+		typeof wanted.tests === "number"
+			? wanted.tests
+			: 1;
+	if (record.results.passed !== tests || record.attempts !== 1)
+		return "passed with inconsistent attempt or result counts";
 	if (spec.expect === "success" && record.refusalCode !== null)
 		return `unexpected refusal ${record.refusalCode}`;
 	if (spec.expect === "refusal" && record.refusalCode !== spec.expectedRefusalCode)
 		return `refusal ${String(record.refusalCode)} instead of ${String(spec.expectedRefusalCode)}`;
-	if (spec.exact && !sameJson(record.actual, spec.expected))
+	if (!matchesObservation(spec, record.actual))
 		return `actual ${canonical(record.actual)} differs from expected ${canonical(spec.expected)}`;
 	if (configuration.db === "postgresql") {
 		if (record.serverVersion === null) return "no detected server version";
-		const isC = /^(C|POSIX)\//.test(record.locale);
+		if (!record.serverVersion.startsWith(`${configuration.major}.`))
+			return "wrong PostgreSQL server version";
+		if (
+			record.encoding !== "UTF8" ||
+			!record.driverVersion ||
+			!/^([cib]):[^/]+\/.+/.test(record.locale)
+		)
+			return "missing or incompatible database metadata";
+		if (record.image !== null && record.image !== configuration.image)
+			return "unexpected database image";
+		const isC = /^[cb]:(C|POSIX)\//.test(record.locale);
 		if (configuration.collation === "C" && !isC) return `C-order reference ran on ${record.locale}`;
 		if (configuration.collation === "database" && isC)
 			return `database-order run observed the C reference collation ${record.locale}`;
@@ -1192,7 +1241,8 @@ function execute(argv: readonly string[], env: Record<string, string | undefined
 	});
 	const output = `${result.stdout?.toString() ?? ""}${result.stderr?.toString() ?? ""}`;
 	console.log(`$ ${argv.join(" ")}`);
-	console.log(redact(output).trimEnd());
+	// Do not forward assertion dumps, connection details or synthetic row values to CI logs.
+	if (result.exitCode !== 0) console.log(`command exited ${result.exitCode}`);
 	return {
 		exitCode: result.exitCode,
 		timedOut: result.exitedDueToTimeout === true,
@@ -1300,7 +1350,7 @@ function judge(
 				refusalCode,
 			},
 		);
-	if (spec.exact && !sameJson(actual, spec.expected))
+	if (!matchesObservation(spec, actual))
 		return outcome(
 			"failed",
 			actual,
@@ -1429,6 +1479,12 @@ function sensitivity(spec: CaseSpec, env: RunContext["env"]): Outcome {
 		writeFileSync(json, `${JSON.stringify(fixture, null, "\t")}\n`);
 		writeFileSync(runner, source.replace(reference, JSON.stringify(`./precedence.${tag}.json`)));
 		const result = execute(["bun", relative(ROOT, runner)], env);
+		if (
+			result.timedOut ||
+			!result.output.includes("AuthorizationError:") ||
+			!result.output.includes("EXPLICIT_DENY")
+		)
+			failure = "sensitivity check did not reach the expected deny";
 		exit = result.exitCode === 0 ? "zero" : "nonzero";
 		completed = parseJsonOutput(result.output) !== null && /"decisions"/.test(result.output);
 	} catch (error) {
@@ -1616,7 +1672,11 @@ const EXECUTORS: Readonly<Record<SuiteName, Executor>> = {
 			}
 			const record = found[0] as Record<string, Json>;
 			if (record.unrun === true) {
-				out.set(c, outcome("unrun", null, "seed not started within the 15000 ms budget"));
+				out.set(c, outcome("unrun", null, "plan not started within the 15000 ms budget"));
+				continue;
+			}
+			if (record.timedOut === true) {
+				out.set(c, outcome("failed", record, "plan exceeded the 15000 ms budget"));
 				continue;
 			}
 			if (name === "budget") {
@@ -1687,22 +1747,28 @@ async function detectDatabase(url: string): Promise<Detected> {
 		const rows = (await sql`select current_setting('server_version') as version,
 			current_setting('server_version_num')::int as num,
 			current_setting('server_encoding') as encoding,
-			datcollate::text as collate, datctype::text as ctype
-			from pg_database where datname = current_database()`) as {
+			datcollate::text as collate, datctype::text as ctype,
+            coalesce(to_jsonb(d)->>'datlocprovider','c') as provider,
+            coalesce(to_jsonb(d)->>'datlocale',to_jsonb(d)->>'daticulocale') as locale
+            from pg_catalog.pg_database d where datname = current_database()`) as {
 			version: string;
 			num: number;
 			encoding: string;
 			collate: string;
 			ctype: string;
+			provider: string;
+			locale: string | null;
 		}[];
 		const row = rows[0];
 		if (!row) throw new Error("no pg_database row for the current database");
+		const locale = row.provider === "c" ? row.collate : row.locale;
+		if (!locale) throw new Error("missing provider locale");
 		return {
 			serverVersion: row.version,
 			major: Math.floor(Number(row.num) / 10000),
 			encoding: row.encoding,
-			locale: `${row.collate}/${row.ctype}`,
-			isC: /^(C|POSIX)$/.test(row.collate),
+			locale: `${row.provider}:${locale}/${row.ctype}`,
+			isC: (row.provider === "c" || row.provider === "b") && /^(C|POSIX)$/.test(locale),
 		};
 	} finally {
 		await sql.close({ timeout: 0 });

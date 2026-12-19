@@ -477,12 +477,19 @@ postgres(
 			const rows = generate(seed);
 			let ok = true;
 			for (const path of paths) {
-				if (Date.now() >= deadline) break;
+				const key = { fixture: "seed", seed, plan: path.name };
+				if (Date.now() >= deadline) {
+					evidence({ ...key, unrun: true });
+					continue;
+				}
 				await seedRows(admin, rows);
-				if (Date.now() >= deadline) break;
+				if (Date.now() >= deadline) {
+					evidence({ ...key, timedOut: true });
+					continue;
+				}
 				use(rows);
 				const outcome = await compareWider(path.probe, rows);
-				evidence({ fixture: "seed", seed, plan: path.name, ...evidenceCodes(outcome) });
+				evidence({ ...key, ...evidenceCodes(outcome), timedOut: Date.now() >= deadline });
 				for (const r of outcome.refusals)
 					refused.push({ seed, scenario: r.scenario, code: r.code });
 				if (outcome.refusals.length) ok = false;

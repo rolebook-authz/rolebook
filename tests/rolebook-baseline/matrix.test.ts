@@ -36,6 +36,17 @@ function passing(e: ExpectedCase, overrides: Partial<BaselineRecord> = {}): Base
 	const { suite, configuration, spec } = e;
 	const database = configuration.db === "postgresql";
 	const pending = spec.pending !== null;
+	const gsActual: Record<string, BaselineRecord["actual"]> = {
+		"gs.flat.list-accessible": { grants: 10000, pages: 401, emptyPages: 1 },
+		"gs.flat.core-parity": { grants: 10000, listingCompared: true },
+		"gs.flat.no-prefix": { candidates: 10000, firstPage: 25 },
+		"gs.flat.control.throwing-decoder": { outcome: spec.expected, decoderCalls: 3 },
+	};
+	const value = spec.expected;
+	const n =
+		value && typeof value === "object" && !Array.isArray(value) && typeof value.tests === "number"
+			? value.tests
+			: 1;
 	return {
 		format: FORMAT,
 		commit,
@@ -58,8 +69,8 @@ function passing(e: ExpectedCase, overrides: Partial<BaselineRecord> = {}): Base
 		encoding: database ? "UTF8" : null,
 		locale: database
 			? configuration.collation === "C"
-				? "C/C"
-				: "en_US.utf8/en_US.utf8"
+				? "c:C/C"
+				: "c:en_US.utf8/en_US.utf8"
 			: "inapplicable",
 		driverVersion: database ? "8.0.0" : null,
 		runtimeRevision: "synthetic",
@@ -69,9 +80,9 @@ function passing(e: ExpectedCase, overrides: Partial<BaselineRecord> = {}): Base
 		expectedRefusalCode: spec.expectedRefusalCode,
 		refusalCode: spec.expect === "refusal" ? spec.expectedRefusalCode : null,
 		expected: spec.expected,
-		actual: pending ? null : spec.expected,
+		actual: pending ? null : (gsActual[spec.caseId] ?? spec.expected),
 		attempts: pending ? 0 : 1,
-		results: pending ? { passed: 0, failed: 0, unrun: 1 } : { passed: 1, failed: 0, unrun: 0 },
+		results: pending ? { passed: 0, failed: 0, unrun: 1 } : { passed: n, failed: 0, unrun: 0 },
 		status: pending ? "unrun" : "passed",
 		reason: pending ? spec.pending : null,
 		...overrides,
@@ -280,7 +291,7 @@ describe("merge", () => {
 		);
 		expect(row(m, "wide", "sqlite", "wide/tests").status).toBe("unsupported");
 		expect(group(m, "GS", "pg18-c").detected).toEqual([
-			"PostgreSQL 18.0, UTF8, C/C, pg 8.0.0, " + `${runtime} (synthetic)`,
+			"PostgreSQL 18.0, UTF8, c:C/C, pg 8.0.0, " + `${runtime} (synthetic)`,
 		]);
 	});
 
@@ -457,20 +468,34 @@ describe("merge", () => {
 
 	test("each database run must keep its collation distinct from the C reference", () => {
 		const m = merge(
-			replace("GS", "pg18-c", "GS/environment", { locale: "en_US.utf8/en_US.utf8" }).map((r) =>
+			replace("GS", "pg18-c", "GS/environment", { locale: "c:en_US.utf8/en_US.utf8" }).map((r) =>
 				r.suite === "GS" && r.configuration === "pg18" && r.fixture === "GS/environment"
-					? { ...r, locale: "C/C" }
+					? { ...r, locale: "c:C/C" }
 					: r,
 			),
 		);
 		expect(row(m, "GS", "pg18-c", "GS/environment").reason).toContain(
-			"C-order reference ran on en_US.utf8",
+			"C-order reference ran on c:en_US.utf8",
 		);
 		expect(row(m, "GS", "pg18", "GS/environment").reason).toContain(
-			"database-order run observed the C reference collation C/C",
+			"database-order run observed the C reference collation c:C/C",
 		);
 	});
 
+	test("a pass cannot claim a different database, driver or observed count", () => {
+		for (const bad of [
+			{ locale: "i:en-US/C" },
+			{ serverVersion: "17.0" },
+			{ encoding: "LATIN1" },
+			{ driverVersion: null },
+			{ image: "other" },
+			{ actual: { grants: 9999, pages: 401, emptyPages: 1 } },
+			{ results: { passed: 999, failed: 0, unrun: 0 } },
+		]) {
+			const m = merge(replace("GS", "pg18-c", "GS/list-accessible", bad));
+			expect(row(m, "GS", "pg18-c", "GS/list-accessible").status).toBe("failed");
+		}
+	});
 	test("a passed record must carry consistent counts", () => {
 		const m = merge(
 			replace("resume", "memory", "resume/tests", { results: { passed: 1, failed: 1, unrun: 0 } }),
