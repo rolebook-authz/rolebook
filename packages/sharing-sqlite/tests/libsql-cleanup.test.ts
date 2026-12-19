@@ -268,9 +268,9 @@ describe("libSQL: checks inside transaction()", () => {
 		world.dispose();
 	});
 
-	for (const fault of ["throws", "non-boolean"] as const)
+	for (const fault of ["throws", "non-boolean", "closed"] as const)
 		for (const next of ["last statement", "next statement", "same-tick sibling"] as const)
-			test(`FAULT INJECTION: unreadable closed right after a successful statement (${fault}, ${next}) stops the transaction`, async () => {
+			test(`FAULT INJECTION: closed check right after a successful statement (${fault}, ${next}) stops the transaction`, async () => {
 				const url = await prepared();
 				const world = retainedLibsql(url);
 				const readError = injected("closed cannot be read");
@@ -281,7 +281,7 @@ describe("libSQL: checks inside transaction()", () => {
 							world.control.readClosed = (read) => {
 								if (++reads !== 2) return read();
 								if (fault === "throws") throw readError;
-								return "no";
+								return fault === "closed" ? true : "no";
 							};
 							const write = tx.query("INSERT INTO t VALUES (1, 'rb')");
 							const sibling = () => tx.query("INSERT INTO t VALUES (2, 'sibling')");
@@ -292,10 +292,13 @@ describe("libSQL: checks inside transaction()", () => {
 							}
 						}),
 					);
-					expect(error).toBeInstanceOf(SqliteTransactionStateUnknownError);
-					const reason = (error as SqliteTransactionStateUnknownError).readError;
-					if (fault === "throws") expect(reason).toBe(readError);
-					else expect(reason).toBeInstanceOf(TypeError);
+					if (fault === "closed") expect(error).toBeInstanceOf(SqliteTransactionEndedError);
+					else {
+						expect(error).toBeInstanceOf(SqliteTransactionStateUnknownError);
+						const reason = (error as SqliteTransactionStateUnknownError).readError;
+						if (fault === "throws") expect(reason).toBe(readError);
+						else expect(reason).toBeInstanceOf(TypeError);
+					}
 					expect(world.calls.at(-1)).toBe("tx: INSERT INTO t VALUES (1, 'rb')");
 					expect(world.current()?.closed).toBe(false);
 					await expectRetired(world.executor, error);

@@ -427,19 +427,16 @@ function libsqlExecutor(client: Client): OwnedLibsqlExecutor {
 				);
 				throw die(await dying);
 			}
-			if (!after.value)
-				dying ??= executing.then(
-					() => new Error("The libSQL transaction ended during a statement"),
-					(error: unknown) => error,
+			if (!after.value) {
+				// Only a failing statement can explain SQLite's own rollback (6c). A successful
+				// statement followed by a closed transaction is a loss even if the next read recovers.
+				dying = executing.then(
+					() => end(new SqliteTransactionEndedError()),
+					(error: unknown) => die(error),
 				);
-			try {
-				return result<TRow>(await executing);
-			} catch (error) {
-				// The statement failed and SQLite rolled the transaction back by itself: the
-				// transaction's connection is Rolebook's alone, so no other code ended it (6c).
-				if (!after.value) throw die(error);
-				throw error;
+				throw await dying;
 			}
+			return result<TRow>(await executing);
 		};
 		const pending = new Set<Promise<unknown>>();
 		const scoped: ParameterizedSqliteExecutor = {
