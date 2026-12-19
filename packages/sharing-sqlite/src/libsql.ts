@@ -352,12 +352,11 @@ function libsqlExecutor(client: Client): OwnedLibsqlExecutor {
 			try {
 				await client.execute("COMMIT");
 			} catch (error) {
+				// COMMIT itself can prove that this transaction was already gone. A later
+				// ROLLBACK could end somebody else's replacement (6a).
+				if (isNoTransaction(error)) throw retire(new SqliteTransactionEndedError(error));
 				// Still open after a failed COMMIT (for example SQLITE_BUSY): rolled back; retryable.
 				if ((await rollbackIdle(error)) === "rolled back") throw error;
-				// Every statement succeeded, so SQLite did not roll back by itself: other code
-				// ended the transaction before this COMMIT (5b), and the statements may have run
-				// outside it.
-				if (isNoTransaction(error)) throw retire(new SqliteTransactionEndedError(error));
 				// The COMMIT ended the transaction: it may or may not be saved (6c), as on bun:sqlite.
 				throw new SqliteCommitOutcomeUnknownError(error);
 			}

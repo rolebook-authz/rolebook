@@ -18,10 +18,10 @@ const directory = temporaryDirectory();
 afterAll(() => directory.dispose());
 let files = 0;
 
-async function prepared() {
+async function prepared(mode: "WAL" | "DELETE" = "WAL") {
 	const url = `file:${join(directory.path, `busy-${++files}.db`)}`;
 	const setup = createClient({ url });
-	await setup.execute("PRAGMA journal_mode = WAL");
+	await setup.execute(`PRAGMA journal_mode = ${mode}`);
 	await setup.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT)");
 	setup.close();
 	return url;
@@ -34,6 +34,35 @@ const settle = (promise: Promise<unknown>) =>
 	);
 
 describe("libSQL: a busy statement on the client's connection", () => {
+	for (const mode of ["WAL", "DELETE"] as const)
+		for (const path of ["bare", "transaction"] as const)
+			test(`a second reader during a ${path} write in ${mode} mode`, async () => {
+				const url = await prepared(mode);
+				const executor = createLibsqlExecutor(() => createClient({ url }));
+				const other = createClient({ url });
+				try {
+					await other.execute("BEGIN DEFERRED");
+					await other.execute("SELECT id FROM t");
+					const insert = "INSERT INTO t VALUES (1, 'rb')";
+					const answer = await settle(
+						path === "bare"
+							? executor.query(insert)
+							: executor.transaction({ behavior: "immediate" }, (tx) => tx.query(insert)),
+					);
+					expect(answer).toBe(mode === "WAL" ? "ok" : "SQLITE_BUSY");
+					await other.execute("ROLLBACK");
+					expect(
+						(await other.execute("SELECT id FROM t")).rows.map((row) => Number(row.id)),
+					).toEqual(mode === "WAL" ? [1] : []);
+					// In DELETE mode a failed COMMIT can retain a lock until native cleanup.
+					// Do not assert when GC will release it. WAL supports another writer immediately.
+					if (mode === "WAL") await other.execute("INSERT INTO t VALUES (2, 'app')");
+				} finally {
+					other.close();
+					await executor.close();
+				}
+			});
+
 	test("an application write on its own client at each microtask offset of one bare Rolebook write: the next bare read succeeds", async () => {
 		const outcomes = new Set<string>();
 		for (let offset = 0; offset <= 11; offset += 1) {

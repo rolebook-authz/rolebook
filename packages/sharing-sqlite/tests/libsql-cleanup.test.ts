@@ -413,6 +413,33 @@ describe("libSQL: checks inside transaction()", () => {
 });
 
 describe("libSQL: the bare query() on the client's connection", () => {
+	test("FAULT INJECTION: a COMMIT reporting no transaction must not roll back a replacement", async () => {
+		const url = await prepared();
+		const world = retainedLibsql(url);
+		try {
+			await world.executor.query("SELECT 1");
+			world.control.execute = async (sql, execute) => {
+				if (sql !== "COMMIT") return execute();
+				await world.client.execute("ROLLBACK");
+				try {
+					return await execute();
+				} catch (error) {
+					await world.client.execute("BEGIN IMMEDIATE");
+					await world.client.execute("INSERT INTO t VALUES (2, 'replacement')");
+					throw error;
+				}
+			};
+			const error = await rejection(world.executor.query("INSERT INTO t VALUES (1, 'rb')"));
+			expect(world.calls.at(-1)).toBe("client: COMMIT");
+			expect(error).toBeInstanceOf(SqliteTransactionEndedError);
+			await expectRetired(world.executor, error);
+			await world.client.execute("COMMIT");
+			expect(await ids(url)).toEqual([2]);
+		} finally {
+			world.dispose();
+		}
+	});
+
 	test("FAULT INJECTION: a failing ROLLBACK after a failed statement is SqliteCleanupFailedError, and retires (6d)", async () => {
 		const url = await prepared();
 		const world = retainedLibsql(url);

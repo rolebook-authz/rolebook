@@ -1503,6 +1503,11 @@ in `query()` and inside `transaction()`. It throws the same ownership errors as
 `createBunSqliteExecutor`; [the executor on libSQL](/docs/sharing-sqlite#the-executor-on-libsql)
 describes which checks it makes and which it cannot.
 
+Use WAL for file databases. In rollback-journal mode a raw executor's `COMMIT` can fail with
+`SQLITE_BUSY` while a second connection is reading. The native driver can retain a lock even
+after rollback and client close. Other writers can remain blocked until the process releases
+the statement, which may require restarting it. Busy recovery is verified in WAL mode.
+
 ### `OwnedLibsqlExecutor`
 
 ```ts api="@rolebook/sharing-sqlite/libsql"

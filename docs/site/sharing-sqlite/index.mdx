@@ -341,6 +341,10 @@ use what the SDK exposes:
   unfinished on that connection, after which every `COMMIT` there would fail, so the executor
   replaces the client's connection first. If that replacement throws, the executor is retired with
   `SqliteCleanupFailedError`.
+- **Use WAL for file databases.** Sharing already requires it for writes. With the raw executor
+  in rollback-journal mode, another reader can block `COMMIT`. After `SQLITE_BUSY`, the native
+  driver can keep a lock that prevents writes from every connection, even after rollback, reconnect
+  and client close. Recovery may require a process restart. Busy recovery was verified in WAL mode.
 - **A client that does not keep a transaction across `execute()` calls**, such as a pooled
   @libsql/client 0.18 client, is found before the executor's first statement (a `BEGIN DEFERRED`
   whose `COMMIT` finds no transaction). The first call throws a `TypeError` naming the supported
@@ -355,8 +359,8 @@ runs `ROLLBACK` on the client's connection, which ends a transaction the applica
   SQLite's answers to its `BEGIN`, `ROLLBACK` and `COMMIT`. A `ROLLBACK` after a failed statement
   that finds no transaction is taken as SQLite's own rollback; any other `ROLLBACK` failure is
   `SqliteCleanupFailedError`. A `COMMIT` that finds no transaction after every statement succeeded
-  shows that other code ended it: `SqliteTransactionEndedError`, and the executor is retired, but
-  the statement has already run outside the transaction and may be saved. A `COMMIT` that throws
+  shows that other code ended it. The executor retires with `SqliteTransactionEndedError` and sends
+  no `ROLLBACK`. Earlier statements may already be saved. A `COMMIT` that throws
   after its transaction is gone is `SqliteCommitOutcomeUnknownError`, as on bun:sqlite.
 - Code that runs `COMMIT` then `BEGIN`, or `ROLLBACK` then `BEGIN`, on the client between a bare
   `query()`'s statements is not seen: the executor's own `COMMIT` or `ROLLBACK` then ends the

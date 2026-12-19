@@ -79,6 +79,11 @@ model.
 
 ## WAL is required
 
+For the raw libSQL executor, recovery after a busy write is verified in WAL mode. In rollback-journal
+mode a reader can block a writer's COMMIT. The native driver can then retain a lock that blocks
+every writer even after rollback and client close, until the driver releases the statement or the
+process restarts.
+
 A file database must be in WAL mode (`PRAGMA journal_mode = WAL`; set it once, it persists in the
 file). In the rollback-journal modes (`delete`, the SQLite default, `truncate`, `persist`), an open
 read transaction on one connection makes another connection's `COMMIT` fail with `SQLITE_BUSY`, so
