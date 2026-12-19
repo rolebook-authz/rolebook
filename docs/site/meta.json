@@ -58,11 +58,15 @@
 		"react-admin",
 		"cli",
 		"guardrails",
-		"---Remote, offline & migration---",
+		"---Remote & offline---",
 		"decision-service",
 		"decision-service-deployment",
 		"offline",
 		"scalars-p1",
-		"migrate"
+		"---Migration---",
+		"migrate",
+		"migrating-from-casl",
+		"migrating-from-casbin",
+		"migrating-from-cerbos"
 	]
 }

@@ -9,6 +9,13 @@ idempotently and rolled back, and compares Rolebook's decisions with your legacy
 is pure: nothing reads files, opens a connection, writes to a store, or switches enforcement. Unsupported input is
 refused with a precise reason, never approximated. Its only package dependency is the Rolebook peer.
 
+If you already use an authorization engine, start with the guide for your current system.
+Each guide shows how to translate one policy by hand and test the resulting decisions before switching.
+
+- [CASL](/docs/migrating-from-casl) covers rule order and field permissions for article edits.
+- [Casbin](/docs/migrating-from-casbin) covers domain-specific role inheritance and report access.
+- [Cerbos](/docs/migrating-from-cerbos) covers derived roles and rolling back an expense policy.
+
 Applying a plan is your application's code, because only it owns the store and its transactions. The
 [tested SQLite recipe](https://github.com/rolebook-authz/rolebook/tree/main/packages/migrate/examples) in the
 package's examples shows one way: it applies a plan atomically and rolls assignments back, and it refuses
