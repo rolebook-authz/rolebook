@@ -234,6 +234,11 @@ export interface QueryWorkerSqlError {
 
 export type QueryWorkerError =
 	| QueryWorkerSqlError
+	| {
+			readonly type: "cleanup";
+			readonly original: QueryWorkerSqlError;
+			readonly rollback: QueryWorkerSqlError;
+	  }
 	| { readonly type: "too_large" | "token" | "state" | "protocol" };
 
 const ERROR_NAMES = new Set(["SQLiteError", "TypeError", "RangeError", "Error"]);
@@ -307,15 +312,25 @@ export type QueryWorkerResponse =
 function decodeError(value: unknown): QueryWorkerError | undefined {
 	if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
 	const error = value as Record<string, unknown>;
-	if (error.type !== "sql") {
-		return exactKeys(error, ["type"]) &&
-			(error.type === "too_large" ||
-				error.type === "token" ||
-				error.type === "state" ||
-				error.type === "protocol")
-			? { type: error.type }
-			: undefined;
+	if (error.type === "sql") return decodeSqlError(error);
+	if (error.type === "cleanup" && exactKeys(error, ["type", "original", "rollback"])) {
+		const original = decodeSqlError(error.original);
+		const rollback = decodeSqlError(error.rollback);
+		return original && rollback ? { type: "cleanup", original, rollback } : undefined;
 	}
+	return exactKeys(error, ["type"]) &&
+		(error.type === "too_large" ||
+			error.type === "token" ||
+			error.type === "state" ||
+			error.type === "protocol")
+		? { type: error.type }
+		: undefined;
+}
+
+function decodeSqlError(value: unknown): QueryWorkerSqlError | undefined {
+	if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+	const error = value as Record<string, unknown>;
+	if (error.type !== "sql") return undefined;
 	const { name, message, code, errno } = error;
 	const keys = ["type", "name", "message"];
 	if (code !== undefined) keys.push("code");

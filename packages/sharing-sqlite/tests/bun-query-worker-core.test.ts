@@ -620,8 +620,68 @@ describe("SQLite query worker transactions and tokens", () => {
 		failRollback = true;
 		expect(send(snapshotFails, { id: 4, op: "begin", token, mode: "immediate" })).toMatchObject({
 			ok: false,
+			error: {
+				type: "cleanup",
+				original: { message: "snapshot failed" },
+				rollback: { message: "rollback failed" },
+			},
 			inTransaction: true,
 		});
+	});
+
+	test("FAULT INJECTION: failed rollback after a snapshot error stays terminal even if it ended the transaction", () => {
+		const sent: string[] = [];
+		const session = ready(
+			database(),
+			faulty({
+				prepare(sql, inner) {
+					sent.push(sql);
+					if (sql.startsWith("SELECT 1 FROM main.sqlite_schema"))
+						return Object.assign(new Error("snapshot busy"), { code: "SQLITE_BUSY" });
+					if (sql === "ROLLBACK") {
+						inner.prepare(sql).run();
+						return Object.assign(new Error("rollback failed"), { code: "SQLITE_IOERR" });
+					}
+				},
+			}),
+		);
+		expect(send(session, { id: 1, op: "begin", token, mode: "lease" })).toMatchObject({
+			ok: false,
+			error: {
+				type: "cleanup",
+				original: { code: "SQLITE_BUSY" },
+				rollback: { code: "SQLITE_IOERR" },
+			},
+			inTransaction: false,
+		});
+		expect(sent.at(-1)).toBe("ROLLBACK");
+	});
+
+	test("FAULT INJECTION: a lost transaction during setup cannot be rolled back after a later positive read", () => {
+		for (const point of ["BEGIN IMMEDIATE", "PRAGMA busy_timeout"]) {
+			const sent: string[] = [];
+			let inject = false;
+			const session = ready(
+				database(),
+				faulty({
+					prepare(sql) {
+						sent.push(sql);
+						if (sql === point && sent.includes("BEGIN IMMEDIATE")) inject = true;
+					},
+					state(value) {
+						if (!inject) return value;
+						inject = false;
+						return false;
+					},
+				}),
+			);
+			expect(send(session, { id: 1, op: "begin", token, mode: "immediate" })).toMatchObject({
+				ok: false,
+				error: { type: "state" },
+				inTransaction: false,
+			});
+			expect(sent.at(-1)).toBe(point);
+		}
 	});
 
 	test("a lease is read-only from BEGIN to its end, then the connection writes again", () => {

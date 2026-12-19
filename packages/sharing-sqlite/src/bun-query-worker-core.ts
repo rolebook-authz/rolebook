@@ -272,7 +272,7 @@ export function createQueryWorkerSession(
 			return !lease || endLease() ? fail(id, workerError(error)) : fail(id, STATE_ERROR);
 		}
 		try {
-			if (!inTransaction()) throw STATE_ERROR;
+			if (!inTransaction()) return encodeFailure(id, STATE_ERROR, false);
 			// The first statement of every transaction: it opens the file snapshot before anything
 			// else reads, and reloads a schema another connection changed.
 			run(database, SCHEMA_SNAPSHOT_SQL);
@@ -280,17 +280,25 @@ export function createQueryWorkerSession(
 			// here as well so even a custom host cannot expose a drifted transaction.
 			if (mode === "immediate" && readSetting(database, "PRAGMA busy_timeout") !== 0)
 				throw STATE_ERROR;
-			if (!inTransaction()) throw STATE_ERROR;
+			if (!inTransaction()) return encodeFailure(id, STATE_ERROR, false);
 		} catch (error) {
 			if (stateLost) throw error;
-			try {
-				if (inTransaction()) run(database, "ROLLBACK");
-			} catch (cleanupError) {
-				if (stateLost) throw cleanupError;
-				// Reported through inTransaction below.
+			if (inTransaction()) {
+				try {
+					run(database, "ROLLBACK");
+				} catch (rollback) {
+					// Even a ROLLBACK that ended the transaction can throw. The parent
+					// must learn of that failure before considering a retry of the snapshot.
+					return fail(id, {
+						type: "cleanup",
+						original: captureSqlError(error),
+						rollback: captureSqlError(rollback),
+					});
+				}
+				if (inTransaction()) return encodeFailure(id, captureSqlError(error), true);
 			}
 			if (lease && !endLease()) return fail(id, STATE_ERROR);
-			return fail(id, error === STATE_ERROR ? STATE_ERROR : workerError(error));
+			return encodeFailure(id, error === STATE_ERROR ? STATE_ERROR : workerError(error), false);
 		}
 		active = { token, lease, rolledBack: false };
 		return respond(id, EMPTY_RESULT);

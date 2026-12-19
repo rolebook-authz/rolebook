@@ -24,6 +24,8 @@ import {
 	recipePackages,
 	SHARING_1_RANGE,
 	SHARING_2_FLOORS,
+	SQLITE_2_FLOORS,
+	SQLITE_PACKAGE_RANGES,
 } from "../recipes.js";
 import { safeText } from "../safe.js";
 import {
@@ -430,13 +432,14 @@ async function planPackages(
 	root: string,
 	manifest: Manifest,
 	names: readonly string[],
+	ranges: Readonly<Record<string, string>>,
 ): Promise<PlannedPackage[]> {
 	// A package declared in any dependency section (an optional or peer one included) is the
 	// project's own declaration: it is reported as declared, never planned as a new install.
 	const declared = everyDeclaredDependency(manifest);
 	return Promise.all(
 		names.map(async (name) => {
-			const range = PACKAGE_RANGES[name] as string;
+			const range = ranges[name] as string;
 			if (!Object.hasOwn(declared, name)) return { name, range, status: "add" as const };
 			const installed = (await installedManifest(root, name)) !== undefined;
 			return {
@@ -527,26 +530,31 @@ async function checkPostgresPeers(root: string, manifest: Manifest, pins: readon
 	}
 }
 
+const SQLITE_ADAPTER = "@rolebook/sharing-sqlite";
+
 /**
- * The SQLite scaffold creates its executor in the 2.x forms (a path, or a function that creates the
- * libSQL client), which no 1.x release of @rolebook/sharing-sqlite accepts. A project that already
- * declares the adapter must allow 2.x in every declaration, and an installed copy must be 2.x.
- * A spec semver cannot read as a range (a dist-tag, a git URL, `workspace:*`, a file path) says
- * nothing init can judge: with a copy installed, that copy decides; with none, init scaffolds and
- * returns a note that the generated code needs a stable 2.x release. init never changes the declaration.
+ * The generated code needs a stable 2.x release of the adapter. Each declared companion
+ * must accept that adapter. Check both the ranges and the installed copy: adding a peer
+ * can leave an older release installed even when its range permits an upgrade.
  */
-async function checkSqliteAdapter(from: string, manifest: Manifest): Promise<string | undefined> {
-	const name = "@rolebook/sharing-sqlite";
-	const required = PACKAGE_RANGES[name] as string;
+async function checkSqlitePackage(
+	from: string,
+	manifest: Manifest,
+	name: string,
+): Promise<string | undefined> {
+	const required = SQLITE_PACKAGE_RANGES[name] as string;
+	let declared = false;
 	const invalid = (problem: string) =>
 		new CliError(
 			"INCOMPATIBLE_SHARING_SQLITE",
 			`Cannot scaffold the SQLite executor. ${problem} Install ${name} ${required} and run init again.`,
 		);
+	const reason =
+		name === SQLITE_ADAPTER ? "" : " The companion must accept @rolebook/sharing-sqlite ^2.0.0.";
 	const refuse = (found: string, path?: string) =>
 		new CliError(
 			"INCOMPATIBLE_SHARING_SQLITE",
-			`Cannot scaffold the SQLite executor with ${name}@${found}${path ? ` installed at ${path}` : ""}. Update ${name} to ${required} in package.json, install it, and run init again.`,
+			`Cannot scaffold the SQLite executor with ${name}@${found}${path ? ` installed at ${path}` : ""}.${reason} Update ${name} to ${required} in package.json, install it, and run init again.`,
 		);
 	const unread: string[] = [];
 	const { default: semver } = await import("semver");
@@ -562,6 +570,7 @@ async function checkSqliteAdapter(from: string, manifest: Manifest): Promise<str
 		if (!entries || typeof entries !== "object" || Array.isArray(entries))
 			throw invalid(`${section} in package.json must be an object.`);
 		if (!Object.hasOwn(entries, name)) continue;
+		declared = true;
 		const spec = entries[name];
 		if (typeof spec !== "string") throw invalid(`${section} must specify ${name} as a string.`);
 		const trimmed = spec.trim();
@@ -585,8 +594,9 @@ async function checkSqliteAdapter(from: string, manifest: Manifest): Promise<str
 		});
 		if (!compatible) throw refuse(spec);
 	}
-	// Resolve from the generated imports, even when the adapter is undeclared. A broken
-	// nearer package shadows any usable copy above it.
+	// The generated imports can resolve an undeclared adapter. Other packages are
+	// checked only when the project declares them, including in a workspace.
+	if (!declared && name !== SQLITE_ADAPTER) return undefined;
 	for (let dir = from; ; dir = dirname(dir)) {
 		const folder = join(dir, "node_modules", name);
 		try {
@@ -604,6 +614,8 @@ async function checkSqliteAdapter(from: string, manifest: Manifest): Promise<str
 		if (!semver.satisfies(installed, required)) throw refuse(installed, folder);
 		return undefined;
 	}
+	if (name !== SQLITE_ADAPTER)
+		return `No copy of ${name} is installed. Check that the resolved version matches ${required} for SQLite 2.x, and update the lockfile if needed.`;
 	if (unread.length === 0) return undefined;
 	return `${unread.map((spec) => `${name}@${spec}`).join(", ")} in package.json is not a version range init can check, and no copy is installed: the generated SQLite code needs a stable 2.x release of ${name} (${required}). Make sure it resolves to such a release.`;
 }
@@ -764,17 +776,31 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 	const conflicts = files.filter((file) => file.status === "exists").map((file) => file.path);
 
 	const packages = recipePackages(recipe);
-	let dependencies = await planPackages(root, manifest, packages.dependencies);
-	const devDependencies = await planPackages(root, manifest, packages.devDependencies);
+	const sqlite = packages.dependencies.includes(SQLITE_ADAPTER);
+	const ranges = sqlite ? SQLITE_PACKAGE_RANGES : PACKAGE_RANGES;
+	let dependencies = await planPackages(root, manifest, packages.dependencies, ranges);
+	const devDependencies = await planPackages(root, manifest, packages.devDependencies, ranges);
 	const notes = [...choices.notes];
 	const sharing = dependencies.find((pkg) => pkg.name === "@rolebook/sharing");
 	const postgres =
 		sharing !== undefined &&
 		(packages.dependencies.includes("@rolebook/sharing-postgres") ||
 			Object.hasOwn(everyDeclaredDependency(manifest), "@rolebook/sharing-postgres"));
-	if (packages.dependencies.includes("@rolebook/sharing-sqlite")) {
-		const unchecked = await checkSqliteAdapter(join(root, ...authzParts), manifest);
+	if (sqlite) {
+		const unchecked = await checkSqlitePackage(join(root, ...authzParts), manifest, SQLITE_ADAPTER);
 		if (unchecked !== undefined) notes.push(unchecked);
+		const upgrades: string[] = [];
+		for (const name of Object.keys(SQLITE_2_FLOORS)) {
+			try {
+				const note = await checkSqlitePackage(root, manifest, name);
+				if (note !== undefined) notes.push(note);
+			} catch (error) {
+				if (!(error instanceof CliError) || error.code !== "INCOMPATIBLE_SHARING_SQLITE")
+					throw error;
+				upgrades.push(error.message);
+			}
+		}
+		if (upgrades.length > 0) throw new CliError("INCOMPATIBLE_SHARING_SQLITE", upgrades.join(" "));
 	}
 	const pins = postgres || sharing?.status === "add" ? await sharing1Pins(root, manifest) : [];
 	if (postgres) {

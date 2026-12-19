@@ -447,7 +447,16 @@ async function begin(
 		throw new SqliteWorkerStatementError(error);
 	}
 	discard(slot);
-	throw error.type === "sql" ? new SqliteWorkerStatementError(error) : new QueryUnavailableError();
+	// A snapshot failure can follow a successful BEGIN. A failed rollback is terminal
+	// even if SQLite subsequently reports that the transaction is no longer open.
+	if (error.type === "cleanup")
+		throw new SqliteCleanupFailedError(
+			new SqliteWorkerStatementError(error.original),
+			new SqliteWorkerStatementError(error.rollback),
+		);
+	if (error.type === "sql")
+		throw new SqliteCleanupFailedError(new SqliteWorkerStatementError(error));
+	throw new QueryUnavailableError();
 }
 
 function assertOutsideTransaction(state: ExecutorState): void {
@@ -610,6 +619,27 @@ async function commitTransaction<T>(
 	throw error;
 }
 
+/** A callback's error can carry a rollback-only answer. Act on it only after confirmation. */
+async function cancelTransaction(
+	state: ExecutorState,
+	slot: Slot,
+	token: string,
+	handle: TransactionHandle,
+	error: unknown,
+): Promise<never> {
+	// If a worker disappeared during a statement, keep that statement's own unavailability.
+	if (
+		slot.state === "terminating" &&
+		handle.failure?.error === error &&
+		error instanceof QueryUnavailableError
+	)
+		throw error;
+	const rollbackError = await abandon(state, slot, token);
+	if (rollbackError) throw new SqliteCleanupFailedError(error, rollbackError);
+	if (isRecoverableRollbackOutcome(error) && handle.failure) throw handle.failure.error;
+	throw error;
+}
+
 /**
  * Run `operation` on the transaction `token` holds on `slot`, then commit it (a transaction) or
  * end it (a lease, which is read-only and never commits).
@@ -640,17 +670,6 @@ async function runOnTransaction<T>(
 		});
 	}
 	let result: T;
-	const cancel = async (error: unknown): Promise<never> => {
-		const rollbackError = await abandon(state, slot, token);
-		// A worker lost during a statement already reported unavailability. Keep that failure
-		// sticky, but never expose a callback's rollback-only signal after an unconfirmed abort.
-		if (rollbackError && origin === "ordinary") {
-			if (handle.failure?.error === error && error instanceof QueryUnavailableError) throw error;
-			throw new SqliteCleanupFailedError(error, rollbackError);
-		}
-		if (isRecoverableRollbackOutcome(error) && handle.failure) throw handle.failure.error;
-		throw error;
-	};
 	try {
 		try {
 			result = await runInsideTransaction(state, () => operation(handle.transaction));
@@ -659,10 +678,10 @@ async function runOnTransaction<T>(
 		}
 	} catch (error) {
 		await handle.finish();
-		return cancel(error);
+		return cancelTransaction(state, slot, token, handle, error);
 	}
 	await handle.finish();
-	if (handle.failure) return cancel(handle.failure.error);
+	if (handle.failure) return cancelTransaction(state, slot, token, handle, handle.failure.error);
 	if (behavior === "lease") {
 		const response = await request(slot, { id: nextId(slot), op: "rollback", token });
 		if (!response.ok) {
@@ -684,8 +703,8 @@ type ProtectedSettlement<T> =
  * `runOnTransaction` for a protected write, with its lifetime enforced up to the COMMIT. The
  * lifetime starts when `operation` starts. While the COMMIT has not been sent, its expiry aborts
  * `signal`, refuses every statement not yet sent (one already running in the worker cannot be
- * interrupted and is waited for), rolls the transaction back (or retires the worker when the
- * rollback is not confirmed) and only then rejects with `timeout()`. `operation` is not waited for
+ * interrupted and is waited for), and rejects with `timeout()` after confirmed rollback or
+ * `SqliteCleanupFailedError` when cleanup is unconfirmed. `operation` is not waited for
  * after an expiry. Once the COMMIT is sent the lifetime no longer applies: the outcome is the
  * COMMIT's, as `commitTransaction` reports it.
  */
@@ -719,8 +738,7 @@ async function runProtectedOnTransaction<T>(
 	const handle = openTransactionHandle(state, slot, token, "protected", () => expired);
 	const timedOut = async (): Promise<never> => {
 		await handle.finish();
-		await abandon(state, slot, token);
-		throw lifetime.timeout();
+		return cancelTransaction(state, slot, token, handle, lifetime.timeout());
 	};
 	try {
 		// The async wrapper turns a synchronous throw into a rejection, so it is handled as one.
@@ -735,8 +753,7 @@ async function runProtectedOnTransaction<T>(
 		if (first.failed) {
 			disarm();
 			await handle.finish();
-			await abandon(state, slot, token);
-			throw first.error;
+			return await cancelTransaction(state, slot, token, handle, first.error);
 		}
 		// Statements the operation started but did not await are still part of the run's lifetime.
 		await handle.finish();
@@ -745,8 +762,7 @@ async function runProtectedOnTransaction<T>(
 		// between; it is disarmed here and no longer expires the run.
 		disarm();
 		if (handle.failure) {
-			await abandon(state, slot, token);
-			throw handle.failure.error;
+			return await cancelTransaction(state, slot, token, handle, handle.failure.error);
 		}
 		return await commitTransaction(state, slot, token, first.value);
 	} finally {
@@ -1163,7 +1179,8 @@ async function assertTransactionSettings(
  * Protected writes bypass the ordinary writer queue, so lock contention can fail fast.
  * During the protected lifetime, `signal` aborts when `lifetime.milliseconds` elapses before
  * the COMMIT has been sent, and the run then rejects with `lifetime.timeout()` once the transaction
- * has been rolled back (or its worker retired); no statement of the run is sent after the expiry.
+ * has been rolled back. Unconfirmed rollback reports cleanup failure and retires the worker.
+ * No statement of the run is sent after the expiry.
  * A COMMIT already sent is never cut short by the lifetime: its outcome is reported as it is,
  * including `SqliteCommitOutcomeUnknownError` when the worker is lost or the executor closes while
  * it is in flight.

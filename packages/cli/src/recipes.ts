@@ -24,7 +24,7 @@ export interface RecipeChoices {
 /**
  * The version range each package is added with, so the plan is the same on every machine. A new
  * project gets Sharing 2 (audience-bound delegation grant writes); every package added beside it
- * starts at its first release whose `@rolebook/sharing` peer accepts Sharing 2.
+ * must accept Sharing 2. SQLite recipes also apply the SQLite peer floors below.
  */
 export const PACKAGE_RANGES: Readonly<Record<string, string>> = {
 	"@rolebook/core": "^1.0.0",
@@ -47,6 +47,20 @@ export const PACKAGE_RANGES: Readonly<Record<string, string>> = {
 	"@types/pg": "^8.23.1",
 	"@libsql/client": "^0.17.0",
 	nanostores: "^1.3.0",
+};
+
+/** First releases whose optional SQLite peer accepts the 2.x adapter. */
+export const SQLITE_2_FLOORS: Readonly<Record<string, string>> = Object.freeze({
+	"@rolebook/better-auth": "^1.3.0",
+	"@rolebook/cli": "^1.2.0",
+	"@rolebook/sharing-clerk": "^1.2.0",
+	"@rolebook/sharing-workos": "^1.2.0",
+	"@rolebook/teams": "^1.2.0",
+});
+
+export const SQLITE_PACKAGE_RANGES: Readonly<Record<string, string>> = {
+	...PACKAGE_RANGES,
+	...SQLITE_2_FLOORS,
 };
 
 /**
