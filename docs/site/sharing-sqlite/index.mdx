@@ -319,14 +319,22 @@ use what the SDK exposes:
   state the executor reads before each of its statements and before its `COMMIT`, with the rules
   and errors of [the table above](#what-the-executor-checks): another `COMMIT` or `ROLLBACK` on that
   transaction is `SqliteTransactionEndedError`, a failing `ROLLBACK` is `SqliteCleanupFailedError`,
-  SQLite's own rollback after a failed statement leaves the executor usable, and a `closed` that
-  cannot be read, or is not a boolean, is handled as an unreadable state.
+  SQLite's own rollback after a failed statement leaves the executor usable (also when another of
+  its statements was issued in the same tick), and a `closed` that cannot be read, or is not a
+  boolean, is handled as an unreadable state. After `SqliteCleanupFailedError` the transaction's
+  connection may still hold its write lock, and the SDK offers no way to close it: other writers
+  get `SQLITE_BUSY` until the process frees it, which may take a restart.
 - **A bare `query()`** runs `BEGIN DEFERRED`, the statement and `COMMIT` on the client's own
   connection. The executor runs these one call at a time with its other `BEGIN`s.
 - **A `BEGIN` refused because a transaction is already open** on the client's connection (one the
   executor did not begin) throws `SqliteForeignTransactionError` and retires the executor; nothing is
   rolled back. A `BEGIN` refused for another reason, such as `SQLITE_BUSY` from another writer, is
   thrown as it is and can be retried.
+- **`SQLITE_BUSY` on the client's connection** (a `BEGIN`, a bare `query()`'s statement or `COMMIT`,
+  or a `PRAGMA`) is thrown as it is and can be retried. libSQL can keep the busy statement
+  unfinished on that connection, after which every `COMMIT` there would fail, so the executor
+  replaces the client's connection first. If that replacement throws, the executor is retired with
+  `SqliteCleanupFailedError`.
 - **A client that does not keep a transaction across `execute()` calls**, such as a pooled
   @libsql/client 0.18 client, is found before the executor's first statement (a `BEGIN DEFERRED`
   whose `COMMIT` finds no transaction). The first call throws a `TypeError` naming the supported
@@ -342,17 +350,30 @@ runs `ROLLBACK` on the client's connection, which ends a transaction the applica
   that finds no transaction is taken as SQLite's own rollback; any other `ROLLBACK` failure is
   `SqliteCleanupFailedError`. A `COMMIT` that finds no transaction after every statement succeeded
   shows that other code ended it: `SqliteTransactionEndedError`, and the executor is retired, but
-  the statement has already run outside the transaction and may be saved. Code that runs
-  `ROLLBACK` then `BEGIN` on the client between the executor's statements is not seen.
+  the statement has already run outside the transaction and may be saved. A `COMMIT` that throws
+  after its transaction is gone is `SqliteCommitOutcomeUnknownError`, as on bun:sqlite.
+- Code that runs `COMMIT` then `BEGIN`, or `ROLLBACK` then `BEGIN`, on the client between a bare
+  `query()`'s statements is not seen: the executor's own `COMMIT` or `ROLLBACK` then ends the
+  application's transaction, and after a `ROLLBACK` then `BEGIN` the `query()` resolves although
+  its write was rolled back. This needs your application to run statements on the executor's
+  client, which rule 1 forbids.
 - `PRAGMA`, `VACUUM`, `ATTACH` and `DETACH` run with `client.execute()` and no check: they cannot run
   inside a transaction.
 - There is no transaction state to read when the executor is created. A client already in a
   transaction is found at the first `BEGIN`.
-- A `ROLLBACK` then `BEGIN` on Rolebook's transaction cannot happen through the SDK: after a
-  `ROLLBACK` the transaction object refuses every further statement.
-- Connection state such as a `TEMP` table lasts only until the next `transaction()`: libSQL detaches
-  the client's connection for that transaction and opens a new one for the client afterwards. Keep
-  `TEMP` objects inside one transaction.
+- A `ROLLBACK` then `BEGIN` on Rolebook's transaction in one call
+  (`transaction.executeMultiple("ROLLBACK; BEGIN")`) is not seen: `closed` stays `false`, what
+  Rolebook wrote before it is gone, and the rest commits as Rolebook's. Two separate calls cannot
+  do it (after a `ROLLBACK` the transaction object refuses every further statement). This needs
+  your application to hold Rolebook's transaction object, which rule 1 forbids.
+- `executor.close()` closes the client, and with it any transaction your application opened on
+  that client (which rule 1 forbids).
+- Connection state set through `executor.query()`, such as a `TEMP` table or a per-connection
+  `PRAGMA` (`foreign_keys`, `busy_timeout`, `synchronous`), lasts only until the next
+  `transaction()`: libSQL detaches the client's connection for that transaction and opens a new one
+  for the client afterwards, with libSQL's defaults. The executor also replaces the client's
+  connection after `SQLITE_BUSY` on it. Keep `TEMP` objects inside one transaction, and set
+  connection settings in each transaction that needs them. This holds with rule 1 kept.
 
 ### Connections, workers and busy timeouts
 

@@ -35,11 +35,12 @@ import { boundStatement } from "./statement-input.js";
  * after a short timeout, and the client's remote error, pragma, and lock behavior is untested.
  *
  * Local @libsql/client 0.17 detaches a connection per open transaction (`this.#db = null`) and
- * keeps a single idle handle on the client for top-level operations and the next BEGIN. When
- * `BEGIN` fails with `SQLITE_BUSY`, native libsql can leave that statement unfinalized on the
- * unused idle handle, causing subsequent commits on it to fail with `SQLITE_BUSY: cannot commit
- * transaction - SQL statements in progress`. Calling `client.reconnect()` retires only that idle
- * handle without touching any detached active transaction (Rolebook's or the host application's).
+ * keeps a single idle handle on the client for top-level operations and the next BEGIN. When a
+ * statement on that handle fails with `SQLITE_BUSY` (a BEGIN, a bare query's statement or COMMIT),
+ * native libsql can leave it unfinalized there, causing subsequent commits on it to fail with
+ * `SQLITE_BUSY: cannot commit transaction - SQL statements in progress`. Calling
+ * `client.reconnect()` replaces only that idle handle without touching any detached active
+ * transaction (Rolebook's or the host application's).
  *
  * The local client prepares each statement against the connection's cached schema and names the
  * result columns before the first step. When another connection has changed a table since, SQLite
@@ -113,7 +114,9 @@ function isBusy(error: unknown): boolean {
 
 type LibsqlTransaction = Awaited<ReturnType<Client["transaction"]>>;
 
-export type OwnedLibsqlExecutor = ParameterizedSqliteExecutor & { close(): Promise<void> };
+export type OwnedLibsqlExecutor = ParameterizedSqliteExecutor & {
+	close(): Promise<void>;
+};
 
 /**
  * Creates the executor on a libSQL client that only it uses. `open` is called once and must return
@@ -127,7 +130,9 @@ export type OwnedLibsqlExecutor = ParameterizedSqliteExecutor & { close(): Promi
  * schema read, the statement and COMMIT on the client's idle connection, one at a time with other
  * BEGINs. A BEGIN refused because the connection is already in a transaction (one the executor did
  * not begin) throws `SqliteForeignTransactionError` and retires the executor; a BEGIN refused for
- * another reason (for example `SQLITE_BUSY`) is thrown as it is. Inside `transaction()` the
+ * another reason (for example `SQLITE_BUSY`) is thrown as it is. After `SQLITE_BUSY` on the idle
+ * connection the executor replaces it with `client.reconnect()` before throwing; a replacement that
+ * throws is `SqliteCleanupFailedError` and retires the executor. Inside `transaction()` the
  * executor reads the transaction's `closed` before each statement and before COMMIT, with the
  * bun:sqlite executor's rules: a transaction found ended throws `SqliteTransactionEndedError`, a
  * ROLLBACK that fails or leaves it open throws `SqliteCleanupFailedError`, an unreadable state
@@ -135,7 +140,8 @@ export type OwnedLibsqlExecutor = ParameterizedSqliteExecutor & { close(): Promi
  * after a failed statement does not. The idle connection exposes no transaction state, so inside a
  * bare `query()` no state is read: a failed ROLLBACK is `SqliteCleanupFailedError` unless SQLite
  * reports that no transaction is active (its own rollback), and a COMMIT that finds no transaction
- * after every statement succeeded throws `SqliteTransactionEndedError` and retires. A client whose
+ * after every statement succeeded throws `SqliteTransactionEndedError` and retires; a COMMIT that
+ * fails otherwise and leaves no transaction throws `SqliteCommitOutcomeUnknownError`. A client whose
  * BEGIN does not hold across `execute()` calls (a pooled 0.18 client) is refused with a TypeError
  * before the first statement, and the executor retired. Statements that cannot run inside a
  * transaction (`PRAGMA`, `VACUUM`, `ATTACH`, `DETACH`) run with `client.execute()` and no check.
@@ -382,7 +388,9 @@ function libsqlExecutor(client: Client): OwnedLibsqlExecutor {
 			try {
 				const closed: unknown = transaction.closed;
 				if (typeof closed !== "boolean")
-					return { readError: new TypeError("libSQL transaction.closed is not a boolean") };
+					return {
+						readError: new TypeError("libSQL transaction.closed is not a boolean"),
+					};
 				return { value: !closed };
 			} catch (readError) {
 				return { readError };

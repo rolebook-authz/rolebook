@@ -239,7 +239,7 @@ Transactions handed to a callback refuse transaction-control statements (`BEGIN`
 passes to lifecycle callbacks, so a callback that catches a lifecycle conflict cannot commit the
 partial state rollback-only marking exists to discard.
 
-`createLibsqlExecutor(() => client)` requires `@libsql/client >=0.17.0 <0.18.0` and maps `immediate` to
+`createLibsqlExecutor(() => createClient({ url }))` requires `@libsql/client >=0.17.0 <0.18.0` and maps `immediate` to
 libSQL's `transaction("write")` (`BEGIN IMMEDIATE`) and `deferred` to `transaction("deferred")`.
 Each libSQL transaction gets its own connection, so concurrent transactions from one client contend
 through the write lock rather than queueing in JavaScript. Integral numbers are bound as integers
@@ -1607,10 +1607,14 @@ Local libSQL (`@libsql/client >=0.17.0 <0.18.0`) takes ownership of its current 
 transaction and opens a new connection for later client work. Connection-local TEMP objects and
 attached databases do not carry over after that transaction. The checks run on the actual
 transaction connection. The executor rejects callback attempts to escape through any executor
-wrapping the same client, drains pending transaction queries, and makes caught query/nested
-failures abort. A failed `BEGIN` reporting `SQLITE_BUSY` retires the unused idle libSQL connection
-via `client.reconnect()` to clear the driver's retained statement state without disturbing detached
-active transactions; this never retries the operation or invokes its callback. Connection-specific
+wrapping the same client, waits for the transaction's pending queries, and makes caught query/nested
+failures abort. After `SQLITE_BUSY` on the client's idle connection (a `BEGIN`, a bare query's
+statement or `COMMIT`, or a `PRAGMA`), the executor replaces that connection with
+`client.reconnect()`, which clears the busy statement libSQL can keep there without disturbing
+detached transactions; it never retries the operation or invokes its callback. A replacement that
+throws retires the executor with `SqliteCleanupFailedError`. Settings made through `executor.query()`
+on the idle connection (`PRAGMA foreign_keys`, `busy_timeout`, `synchronous`, TEMP objects) do not
+outlive the next `transaction()` or a replacement. Connection-specific
 PRAGMAs must satisfy the protected contract on every new connection.
 
 Managed user-column lists cannot contain the internal aliases
