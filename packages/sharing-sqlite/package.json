@@ -44,10 +44,10 @@
 		"typecheck": "tsc -p tsconfig.json --noEmit",
 		"typecheck:tests": "tsc -p tsconfig.tests.json",
 		"test": "bun test tests",
-		"test:node": "node --test tests/executor-ownership.node.mjs tests/executor-factory-drivers.node.mjs tests/executor-path-form.node.mjs",
+		"test:node": "bun ../../.github/scripts/verify-sharing-sqlite-node.ts",
 		"bench:listing": "bun bench/listing-prefilter.bench.ts",
 		"test:coverage": "bun ../../.github/scripts/check-bun-version.ts && bun test tests --coverage ${ROLEBOOK_SQLITE_TEST_PARALLEL:+--parallel=$ROLEBOOK_SQLITE_TEST_PARALLEL}",
-		"verify": "bun run typecheck && bun run build && bun run typecheck:tests && bun run test:coverage",
+		"verify": "bun run typecheck && bun run build && bun run typecheck:tests && bun run test:coverage && bun run test:node",
 		"bench:strict-page": "bun bench/strict-page-scan.bench.ts"
 	},
 	"peerDependencies": {
