@@ -9,12 +9,12 @@
 		"subfolder": "packages/cli"
 	},
 	"websiteUrl": "https://rolebook.dev/docs/agents/mcp",
-	"version": "1.1.0",
+	"version": "1.2.0",
 	"packages": [
 		{
 			"registryType": "npm",
 			"identifier": "@rolebook/cli",
-			"version": "1.1.0",
+			"version": "1.2.0",
 			"transport": {
 				"type": "stdio"
 			},
