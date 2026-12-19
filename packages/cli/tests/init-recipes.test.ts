@@ -122,12 +122,12 @@ for (const auth of ["better-auth", "clerk", "workos", "custom"] as const)
 				db,
 				framework,
 				react: framework === "next" || framework === "hono",
-				// Better Auth on SQLite runs on Bun; the other SQLite recipes use libSQL under npm.
-				manager: db === "sqlite" && auth !== "better-auth" ? "npm" : "bun",
+				// Provider listing on SQLite needs the Bun worker. Custom also supports local libSQL.
+				manager: db === "sqlite" && auth === "custom" ? "npm" : "bun",
 			});
 
 // SQLite under Bun uses bun:sqlite for every sign-in provider.
-RECIPES.push({ auth: "clerk", db: "sqlite", framework: "node", react: false, manager: "bun" });
+RECIPES.push({ auth: "custom", db: "sqlite", framework: "node", react: false, manager: "bun" });
 
 async function scaffold(recipe: Recipe) {
 	// Run init before linking the workspace. Its source manifest still has the previous
@@ -225,20 +225,20 @@ describe("init recipes", () => {
 			db: "sqlite",
 			framework: "hono",
 			react: false,
-			manager: "npm",
+			manager: "bun",
 		});
 		expect(workos.files.get("lib/authz/context.ts")).toContain(
 			"workos.userManagement.loadSealedSession({ sessionData, cookiePassword })",
 		);
 		expect(workos.files.get("lib/authz/sharing-route.ts")).toContain("createSharingHonoHandler");
-		expect(workos.files.get("lib/authz/database.ts")).toContain(
-			'createLibsqlExecutor(() => createClient({ url: requiredEnv("SQLITE_URL") }))',
+		expect(workos.files.get("lib/authz/sqlite-worker.ts")).toContain(
+			"createBunSqliteQueryExecutor({ filename })",
 		);
 		expect(workos.plan.nextSteps).toContain(
 			'Mount sharingRoute from lib/authz/sharing-route.ts: app.all("/api/sharing/*", sharingRoute)',
 		);
 		expect(
-			workos.plan.nextSteps.some((step: string) => step.includes("npx tsx lib/authz/migrate.ts")),
+			workos.plan.nextSteps.some((step: string) => step.includes("bun lib/authz/migrate.ts")),
 		).toBe(true);
 
 		const custom = await scaffold({

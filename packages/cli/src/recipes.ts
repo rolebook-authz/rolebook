@@ -211,7 +211,84 @@ export const projectTable = {
 } as const satisfies PostgresResourceDescriptor;
 `;
 	}
-	const descriptor = `// Your application's table for the "project" resource.
+	if (sqliteDriver(choices) === "libsql") {
+		return `${SERVER_ONLY}
+import { createClient } from "@libsql/client";
+import { createLibsqlExecutor } from "@rolebook/sharing-sqlite/libsql";
+import { requiredEnv } from "${imp("env")}";
+export { projectTable } from "${imp("sqlite-schema")}";
+
+// A local file URL, for example file:/srv/app/data/app.db. Keep the process working directory
+// fixed for the client's lifetime if you use a relative URL. Use only @libsql/client 0.17.x on this file in this process.
+const url = requiredEnv("SQLITE_URL");
+if (!url.startsWith("file:")) throw new Error("SQLITE_URL must name a local file: database");
+const setup = createClient({ url });
+try {
+	const journal = await setup.execute("PRAGMA journal_mode = WAL");
+	if (journal.rows[0]?.journal_mode !== "wal") throw new Error("SQLite requires a local WAL file");
+} finally {
+	setup.close();
+}
+
+// Each Rolebook transaction owns its connection. Application code creates a separate client.
+export const executor = createLibsqlExecutor(() => createClient({ url }));
+`;
+	}
+	const betterAuth = choices.auth === "better-auth";
+	return `${SERVER_ONLY}
+import { Database } from "bun:sqlite";
+import { lstatSync, realpathSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+${betterAuth ? `import { requiredEnv } from "${imp("env")}";` : `import { filename } from "${imp("sqlite-worker")}";`}
+export { projectTable } from "${imp("sqlite-schema")}";
+
+// Use only bun:sqlite on this file in this process. SQLITE_PATH is an absolute canonical filename.
+${betterAuth ? `const filename = requiredEnv("SQLITE_PATH");\n` : ""}if (
+	filename.trim() !== filename ||
+	resolve(filename) !== filename ||
+	/[\\x00-\\x1f\\x7f]/.test(filename) ||
+	filename.startsWith("\\\\\\\\") ||
+	realpathSync(dirname(filename)) !== dirname(filename) ||
+	lstatSync(filename, { throwIfNoEntry: false })?.isSymbolicLink()
+) throw new Error("Set SQLITE_PATH to an absolute canonical local SQLite filename");
+
+function openDatabase() {
+	const db = new Database(filename, { create: true });
+	try {
+		const main = db.query<{ file: string }, []>("SELECT file FROM pragma_database_list WHERE name = 'main'").get();
+		if (main?.file !== filename || realpathSync(filename) !== filename)
+			throw new Error("SQLITE_PATH must name the canonical main database file");
+		if (db.query<{ journal_mode: string }, []>("PRAGMA journal_mode = WAL").get()?.journal_mode !== "wal")
+			throw new Error("SQLite requires WAL journal mode");${
+				betterAuth
+					? `
+		db.exec("PRAGMA foreign_keys = ON");
+		db.exec("PRAGMA synchronous = FULL");
+		db.exec("PRAGMA busy_timeout = 0");`
+					: ""
+			}
+		return db;
+	} catch (error) {
+		db.close();
+		throw error;
+	}
+}
+
+${
+	betterAuth
+		? `// Better Auth keeps this handle. The kit owns separate workers for Rolebook transactions.
+export const database = openDatabase();`
+		: `// The setup connection persists WAL in the file, then the pool opens its own checked connections.
+openDatabase().close();
+export { executor } from "${imp("sqlite-worker")}";`
+}
+`;
+}
+
+const SQLITE_SCHEMA_TEMPLATE = `import { trustedResource } from "@rolebook/core";
+import type { SqliteResourceDescriptor } from "@rolebook/sharing-sqlite";
+
+// Your application's table for the "project" resource.
 export const projectTable = {
 	resourceType: "project",
 	table: "project",
@@ -225,62 +302,6 @@ export const projectTable = {
 		]),
 } as const satisfies SqliteResourceDescriptor;
 `;
-	if (choices.auth === "better-auth") {
-		return `${SERVER_ONLY}
-import { Database } from "bun:sqlite";
-import { trustedResource } from "@rolebook/core";
-import type { SqliteResourceDescriptor } from "@rolebook/sharing-sqlite";
-import { requiredEnv } from "${imp("env")}";
-
-// Use only bun:sqlite for this file in this process. Mixing SQLite libraries can return stale data.
-// Better Auth and Rolebook share this one database file. It must be an absolute, canonical path to
-// an existing file; Rolebook opens its own worker connections to the same file and checks these
-// settings, it never changes them. Rolebook's transactions run on those worker connections, never
-// on this one, so statements your application or Better Auth run here never join one of them.
-export const database = new Database(requiredEnv("SQLITE_PATH"));
-database.exec("PRAGMA journal_mode = WAL");
-database.exec("PRAGMA foreign_keys = ON");
-database.exec("PRAGMA synchronous = FULL");
-database.exec("PRAGMA busy_timeout = 0");
-
-${descriptor}`;
-	}
-	if (sqliteDriver(choices) === "bun") {
-		return `${SERVER_ONLY}
-import { trustedResource } from "@rolebook/core";
-import type { SqliteResourceDescriptor } from "@rolebook/sharing-sqlite";
-import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
-import { requiredEnv } from "${imp("env")}";
-
-// Use only bun:sqlite for this file in this process. Mixing SQLite libraries can return stale data.
-// Rolebook's executor opens its own connection to the file (WAL, foreign keys on, synchronous
-// FULL) and is the only code that runs statements on it. Your application keeps its own
-// connection. To write a row of yours atomically with Rolebook's, run it in the transaction
-// Rolebook hands you: withLifecycleTransaction(), withImmediateTransaction() or a mutation's
-// hooks.beforeCommit.
-export const executor = createBunSqliteExecutor(requiredEnv("SQLITE_PATH"));
-
-${descriptor}`;
-	}
-	return `${SERVER_ONLY}
-import { createClient } from "@libsql/client";
-import { trustedResource } from "@rolebook/core";
-import type { SqliteResourceDescriptor } from "@rolebook/sharing-sqlite";
-import { createLibsqlExecutor } from "@rolebook/sharing-sqlite/libsql";
-import { requiredEnv } from "${imp("env")}";
-
-// Use @libsql/client 0.17.x with a local file. Never mix SQLite library instances
-// on that file in this process, since a connection can then read stale data.
-// A local database file only, for example file:/srv/app/data/app.db. Rolebook's executor creates
-// its own client and is the only code that runs statements on it; your application creates its own
-// client to the same file. To write a row of yours atomically with Rolebook's, run it in the
-// transaction Rolebook hands you: withLifecycleTransaction(), withImmediateTransaction() or a
-// mutation's hooks.beforeCommit.
-export const executor = createLibsqlExecutor(() => createClient({ url: requiredEnv("SQLITE_URL") }));
-await executor.query("PRAGMA journal_mode = WAL");
-
-${descriptor}`;
-}
 
 const PROVIDER_NAMES = { clerk: "Clerk", workos: "WorkOS" } as const;
 
@@ -304,7 +325,7 @@ function identityTemplate(
 	const secret = provider === "clerk" ? "CLERK_WEBHOOK_SECRET" : "WORKOS_WEBHOOK_SECRET";
 	return `${SERVER_ONLY}
 import { ${factory} } from "@rolebook/sharing-${provider}/${db}";
-import { executor } from "${imp("database")}";
+import { executor } from "${imp(db === "sqlite" ? "sqlite-worker" : "database")}";
 import { requiredEnv } from "${imp("env")}";
 
 /**
@@ -523,6 +544,26 @@ export const kit = await createBetterAuthSharing({
 });
 `;
 	}
+	if (db === "sqlite" && sqliteDriver(choices) === "libsql") {
+		return `${SERVER_ONLY}
+import { createHmacInvitationTokens, defineSharing, type TenantIdentityAdapter } from "@rolebook/sharing";
+import { createSqliteMembershipEligibilityFence, createSqliteSharingAdapter } from "@rolebook/sharing-sqlite";
+import { executor } from "${imp("database")}";
+import { requiredEnv } from "${imp("env")}";
+import { policy } from "${imp("policy")}";
+import { sharingResources } from "${imp("resources")}";
+import { projectTable } from "${imp("sqlite-schema")}";
+
+${customIdentityBlock("sqlite")}
+const adapter = createSqliteSharingAdapter({ executor, resource: projectTable, lockEligibleSubjects });
+export const sharingOptions = {
+	definition: defineSharing({ policy, resources: { project: { ...sharingResources.project, adapter } } }),
+	identity: identitySource,
+	invitationTokens: createHmacInvitationTokens(requiredEnv("ROLEBOOK_INVITATION_KEY")),
+	listingCursorKey: requiredEnv("ROLEBOOK_LISTING_CURSOR_KEY"),
+};
+`;
+	}
 	const options = db === "sqlite" ? "SqliteSharingStackOptions" : "PostgresSharingStackOptions";
 	const adapter = db === "sqlite" ? "sharing-sqlite" : "sharing-postgres";
 	const custom = choices.auth !== "clerk" && choices.auth !== "workos";
@@ -537,7 +578,7 @@ import { ${fenceImport}, type ${options} } from "@rolebook/${adapter}";`
 import type { ${options} } from "@rolebook/${adapter}";`;
 	return `${SERVER_ONLY}
 ${imports}
-import { executor, projectTable } from "${imp("database")}";
+import { ${db === "sqlite" ? "executor" : "executor, projectTable"} } from "${imp(db === "sqlite" ? "sqlite-worker" : "database")}";${db === "sqlite" ? `\nimport { projectTable } from "${imp("sqlite-schema")}";` : ""}
 import { requiredEnv } from "${imp("env")}";
 ${custom ? "" : `import { identity } from "${imp("identity")}";\n`}import { policy } from "${imp("policy")}";
 import { sharingResources } from "${imp("resources")}";
@@ -568,6 +609,43 @@ function migrateTemplate(choices: RecipeChoices, imp: (to: string) => string): s
 	const db = choices.db ?? "postgres";
 	const header = `// Run once per deploy, as its own step, never at startup or on a request. With --print it
 // prints the SQL for review and changes nothing. Create your own resource tables first.`;
+	if (db === "sqlite" && (choices.auth === "better-auth" || sqliteDriver(choices) === "libsql")) {
+		const betterAuth = choices.auth === "better-auth";
+		return `${header}
+import { ${betterAuth ? "" : "applyResourceSharingMigrations, "}createResourceSharingMigrations } from "@rolebook/sharing-sqlite";
+import { projectTable } from "${imp("sqlite-schema")}";
+
+if (process.argv.includes("--print")) {
+	for (const step of createResourceSharingMigrations(projectTable))
+		console.log(\`-- \${step.name}\\n\${step.sql.trim().replace(/;?$/, ";")}\`);
+} else {
+${
+	betterAuth
+		? `	const { database } = await import("${imp("database")}");
+	try {
+		const { kit } = await import("${imp("sharing")}");
+		try {
+			const { auth } = await import("${imp("auth")}");
+			const { getRolebookMigrations } = await import("@rolebook/better-auth");
+			await (await auth.$context).runMigrations();
+			await getRolebookMigrations(auth).apply();
+		} finally {
+			await kit.close();
+		}
+	} finally {
+		database.close();
+	}`
+		: `	const { executor } = await import("${imp("database")}");
+	try {
+		await applyResourceSharingMigrations(executor, projectTable);
+	} finally {
+		await executor.close();
+	}`
+}
+}
+`;
+	}
+
 	if (choices.auth === "better-auth") {
 		return `${SERVER_ONLY}
 ${header}
@@ -583,20 +661,31 @@ else {
 }
 `;
 	}
-	const planner =
-		db === "sqlite" ? "planSqliteSharingStackMigrations" : "planPostgresSharingStackMigrations";
-	const adapter = db === "sqlite" ? "sharing-sqlite" : "sharing-postgres";
+	const sqlite = db === "sqlite";
+	const planner = sqlite
+		? "planSqliteSharingStackMigrations"
+		: "planPostgresSharingStackMigrations";
+	const adapter = sqlite ? "sharing-sqlite" : "sharing-postgres";
 	const provider = choices.auth === "clerk" || choices.auth === "workos";
+	const run = `const plan = ${planner}(sharingOptions);
+if (process.argv.includes("--print")) {
+${provider ? "\tconsole.log(identity.migrations.compile());\n" : ""}	console.log(plan.compile());
+} else {
+${sqlite ? `	await import("${imp("database")}");\n` : ""}${provider ? "\tawait identity.migrations.apply();\n" : ""}	await plan.apply();
+}`;
 	return `${SERVER_ONLY}
 ${header}
 import { ${planner} } from "@rolebook/${adapter}";
 ${provider ? `import { identity } from "${imp("identity")}";\n` : ""}import { sharingOptions } from "${imp("sharing-options")}";
-
-const plan = ${planner}(sharingOptions);
-if (process.argv.includes("--print")) {
-${provider ? "\tconsole.log(identity.migrations.compile());\n" : ""}	console.log(plan.compile());
-} else {
-${provider ? "\tawait identity.migrations.apply();\n" : ""}	await plan.apply();
+${sqlite ? `import { executor } from "${imp("sqlite-worker")}";\n` : ""}
+${
+	sqlite
+		? `try {
+	${run.replaceAll("\n", "\n\t")}
+} finally {
+	await executor.close();
+}`
+		: run
 }
 `;
 }
@@ -845,6 +934,19 @@ export function recipeFiles(choices: RecipeChoices, layout: Layout): ScaffoldFil
 	add(inAuthz("resources.ts"), () => RESOURCES_TEMPLATE);
 	add(inAuthz("env.ts"), () => ENV_TEMPLATE);
 	add(inAuthz("database.ts"), (imp) => databaseTemplate(choices, imp));
+	if (db === "sqlite") add(inAuthz("sqlite-schema.ts"), () => SQLITE_SCHEMA_TEMPLATE);
+	if (db === "sqlite" && sqliteDriver(choices) === "bun" && auth !== "better-auth")
+		add(
+			inAuthz("sqlite-worker.ts"),
+			(imp) => `import { createBunSqliteQueryExecutor } from "@rolebook/sharing-sqlite/bun-query";
+import { requiredEnv } from "${imp("env")}";
+
+// Constructing the pool starts no workers. The migration plan can compile offline.
+// database.ts provisions the file before the first live operation.
+export const filename = requiredEnv("SQLITE_PATH");
+export const executor = createBunSqliteQueryExecutor({ filename });
+`,
+		);
 	if (auth === "clerk" || auth === "workos")
 		add(inAuthz("identity.ts"), (imp) => identityTemplate(auth, db, imp));
 	if (auth === "better-auth") {
@@ -880,10 +982,18 @@ export function recipeFiles(choices: RecipeChoices, layout: Layout): ScaffoldFil
 }
 
 function stackTemplate(choices: RecipeChoices, imp: (to: string) => string): string {
+	if (choices.db === "sqlite" && sqliteDriver(choices) === "libsql") {
+		return `${SERVER_ONLY}
+import { createSharing } from "@rolebook/sharing";
+import { sharingOptions } from "${imp("sharing-options")}";
+
+export const sharing = createSharing(sharingOptions);
+`;
+	}
 	const stack = choices.db === "sqlite" ? "createSqliteSharingStack" : "createPostgresSharingStack";
 	const adapter = choices.db === "sqlite" ? "sharing-sqlite" : "sharing-postgres";
 	return `${SERVER_ONLY}
-import { ${stack} } from "@rolebook/${adapter}";
+${choices.db === "sqlite" ? `import "${imp("database")}";\n` : ""}import { ${stack} } from "@rolebook/${adapter}";
 import { sharingOptions } from "${imp("sharing-options")}";
 
 // Building the stack checks its bindings and refuses to start when a required one is missing.
