@@ -368,15 +368,9 @@ export function createQueryWorkerSession(
 		} catch (error) {
 			response = fail(id, workerError(error));
 		}
-		if (!inTransaction()) return response;
-		// The parent refuses transaction control here; a statement that still left a transaction
-		// open is rolled back and reported, and the parent retires this worker.
-		try {
-			run(database, "ROLLBACK");
-		} catch {
-			// Reported through inTransaction.
-		}
-		return fail(id, STATE_ERROR);
+		// A standalone query has no transaction token. We cannot establish ownership
+		// of an unexpected transaction, so leave it alone and let the parent discard us.
+		return inTransaction() ? encodeFailure(id, STATE_ERROR, true) : response;
 	};
 
 	return {

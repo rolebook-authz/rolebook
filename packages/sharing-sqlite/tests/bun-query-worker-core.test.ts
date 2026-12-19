@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { join } from "node:path";
+import { createBunSqliteQueryExecutorWithHost } from "../src/bun-query-executor.js";
 import {
 	decodeWorkerReady,
 	decodeWorkerResponse,
@@ -19,7 +20,9 @@ import {
 } from "../src/bun-query-worker-core.js";
 import {
 	BunDatabase,
+	fakeHost,
 	holdWalRecovery,
+	rejectionOf,
 	type WalFile,
 	walFile,
 	walRecoveryNotInduced,
@@ -820,41 +823,77 @@ describe("SQLite query worker transactions and tokens", () => {
 		});
 	});
 
-	test("a statement outside a transaction never leaves one open", () => {
+	test("a standalone BEGIN that slips past the parent reports the open state and refuses more work", () => {
 		const file = database();
-		const session = ready(file);
-		// The parent refuses transaction control; the worker still rolls back if one slips past.
-		expect(send(session, { id: 1, op: "query", sql: "BEGIN IMMEDIATE", values: [] })).toMatchObject(
-			{
-				ok: false,
-				error: { type: "state" },
-				inTransaction: false,
-			},
-		);
-		expect(file.connect().run("INSERT INTO item VALUES ('lock is free')").changes).toBe(1);
-		let failRollback = false;
+		let handle: QueryWorkerDatabase | undefined;
 		const stuck = ready(
 			file,
 			faulty({
-				prepare: (sql) =>
-					sql === "ROLLBACK" && failRollback ? new Error("rollback failed") : undefined,
+				prepare: (_sql, inner) => {
+					handle = inner;
+				},
 			}),
 		);
-		failRollback = true;
-		expect(send(stuck, { id: 1, op: "query", sql: "BEGIN", values: [] })).toMatchObject({
-			ok: false,
-			error: { type: "state" },
-			inTransaction: true,
+		try {
+			expect(send(stuck, { id: 1, op: "query", sql: "BEGIN IMMEDIATE", values: [] })).toMatchObject(
+				{
+					ok: false,
+					error: { type: "state" },
+					inTransaction: true,
+				},
+			);
+			// While a transaction is open on the connection, nothing runs outside it.
+			expect(send(stuck, { id: 2, op: "query", sql: "SELECT 1", values: [] })).toMatchObject({
+				ok: false,
+				error: { type: "state" },
+			});
+			expect(send(stuck, { id: 3, op: "begin", token, mode: "deferred" })).toMatchObject({
+				ok: false,
+				error: { type: "state" },
+			});
+		} finally {
+			handle?.close();
+		}
+		expect(file.connect().run("INSERT INTO item VALUES ('lock is free')").changes).toBe(1);
+	});
+
+	test("FAULT INJECTION: a standalone query that finds an unexpected transaction discards the worker without sending ROLLBACK", async () => {
+		const file = database();
+		const sent: string[] = [];
+		const fake = fakeHost({
+			Database: faulty({
+				prepare(sql, inner) {
+					sent.push(sql);
+					if (sql !== "SELECT 7") return;
+					for (const text of ["BEGIN IMMEDIATE", "INSERT INTO item VALUES ('injected')"]) {
+						const statement = inner.prepare(text);
+						try {
+							statement.run();
+						} finally {
+							statement.finalize();
+						}
+					}
+				},
+			}),
 		});
-		// While a transaction is open on the connection, nothing runs outside it.
-		expect(send(stuck, { id: 2, op: "query", sql: "SELECT 1", values: [] })).toMatchObject({
-			ok: false,
-			error: { type: "state" },
-		});
-		expect(send(stuck, { id: 3, op: "begin", token, mode: "deferred" })).toMatchObject({
-			ok: false,
-			error: { type: "state" },
-		});
+		const executor = createBunSqliteQueryExecutorWithHost(
+			{ filename: file.filename, maxConnections: 1 },
+			fake.host,
+		);
+		try {
+			expect(await rejectionOf(executor.query("SELECT 7"))).toMatchObject({
+				code: "QUERY_UNAVAILABLE",
+			});
+			expect(sent.at(-1)).toBe("SELECT 7");
+			expect(fake.workers[0]?.terminated).toBe(true);
+			// Only the replacement, after exit, can write on this slot.
+			await executor.query("INSERT INTO item VALUES ('replacement')");
+			expect(fake.workers[0]?.exited).toBe(true);
+			expect(fake.workers).toHaveLength(2);
+			expect(file.connect().query("SELECT v FROM item").all()).toEqual([{ v: "replacement" }]);
+		} finally {
+			await executor.close();
+		}
 	});
 
 	test("reports SQL errors with their driver codes", () => {

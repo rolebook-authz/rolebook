@@ -1480,6 +1480,10 @@ it can send any further SQL. The parent handles this as a lost worker, including
 outcome rule above for an in-flight `COMMIT` or standalone statement. The pool can start a
 replacement after the failed worker exits.
 
+If a standalone statement leaves an unexpected transaction open, the caller receives
+`QUERY_UNAVAILABLE`. The worker sends no explicit `ROLLBACK` and the pool discards it.
+Closing that private connection can still roll back uncommitted changes.
+
 `QueryCloseError` is also exported here; its declaration is under
 [named authorized queries](#querycloseerror).
 
