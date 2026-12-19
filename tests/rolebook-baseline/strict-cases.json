@@ -1,0 +1,105 @@
+{
+	"policies": ["allowUnlessBlocked", "grantWithRestriction", "unconditional"],
+	"inputs": {
+		"absent": { "attributes": {}, "core": ["NOT_GRANTED", "EXPLICIT_DENY", "ALLOWED"] },
+		"null": { "attributes": { "status": null }, "core": ["ALLOWED", "ALLOWED", "ALLOWED"] },
+		"number": { "attributes": { "status": 17 }, "core": ["ALLOWED", "ALLOWED", "ALLOWED"] },
+		"blocked": {
+			"attributes": { "status": "blocked" },
+			"core": ["NOT_GRANTED", "EXPLICIT_DENY", "ALLOWED"]
+		},
+		"active": { "attributes": { "status": "active" }, "core": ["ALLOWED", "ALLOWED", "ALLOWED"] }
+	},
+	"profiles": [
+		{
+			"name": "requiredString",
+			"declaration": { "types": ["string"], "required": true },
+			"validation": {
+				"absent": "MISSING_REQUIRED_FACT",
+				"null": "FACT_TYPE_MISMATCH",
+				"number": "FACT_TYPE_MISMATCH",
+				"blocked": "ok",
+				"active": "ok"
+			},
+			"strict": {
+				"absent": "FACTS_INVALID",
+				"null": "FACTS_INVALID",
+				"number": "FACTS_INVALID",
+				"blocked": "core",
+				"active": "core"
+			}
+		},
+		{
+			"name": "optionalString",
+			"declaration": { "types": ["string"] },
+			"validation": {
+				"absent": "ok",
+				"null": "FACT_TYPE_MISMATCH",
+				"number": "FACT_TYPE_MISMATCH",
+				"blocked": "ok",
+				"active": "ok"
+			},
+			"strict": {
+				"absent": "core",
+				"null": "FACTS_INVALID",
+				"number": "FACTS_INVALID",
+				"blocked": "core",
+				"active": "core"
+			}
+		},
+		{
+			"name": "requiredNullable",
+			"declaration": { "types": ["string", "null"], "required": true },
+			"validation": {
+				"absent": "MISSING_REQUIRED_FACT",
+				"null": "ok",
+				"number": "FACT_TYPE_MISMATCH",
+				"blocked": "ok",
+				"active": "ok"
+			},
+			"strict": {
+				"absent": "FACTS_INVALID",
+				"null": "core",
+				"number": "FACTS_INVALID",
+				"blocked": "core",
+				"active": "core"
+			}
+		},
+		{
+			"name": "optionalNullable",
+			"declaration": { "types": ["string", "null"], "required": false },
+			"validation": {
+				"absent": "ok",
+				"null": "ok",
+				"number": "FACT_TYPE_MISMATCH",
+				"blocked": "ok",
+				"active": "ok"
+			},
+			"strict": {
+				"absent": "core",
+				"null": "core",
+				"number": "FACTS_INVALID",
+				"blocked": "core",
+				"active": "core"
+			}
+		},
+		{
+			"name": "requiredMixed",
+			"declaration": { "types": ["string", "number"], "required": true },
+			"validation": {
+				"absent": "MISSING_REQUIRED_FACT",
+				"null": "FACT_TYPE_MISMATCH",
+				"number": "ok",
+				"blocked": "ok",
+				"active": "ok"
+			},
+			"strict": {
+				"absent": "FACTS_INVALID",
+				"null": "FACTS_INVALID",
+				"number": "core",
+				"blocked": "core",
+				"active": "core"
+			}
+		}
+	]
+}
