@@ -75,15 +75,15 @@ for (const kind of ["transaction", "bare", "direct", "detached"] as const)
 		const world = retainedLibsql(await prepared());
 		const { executor, control, calls } = world;
 		const ready = Promise.withResolvers<() => Promise<unknown>>();
-		const finish = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<undefined>();
 		const first = executor.transaction({ behavior: "deferred" }, async (tx) => {
 			ready.resolve(() => tx.query("SELECT 1"));
 			await finish.promise;
 		});
 		const trigger = await ready.promise;
 		const connection = world.current();
-		const entered = Promise.withResolvers<void>();
-		const resume = Promise.withResolvers<void>();
+		const entered = Promise.withResolvers<undefined>();
+		const resume = Promise.withResolvers<undefined>();
 		let callbacks = 0;
 		const next =
 			kind === "direct"
