@@ -42,6 +42,7 @@ function database(statements: readonly string[] = ["CREATE TABLE item (v TEXT)"]
 type Faults = {
 	open?: boolean;
 	close?: boolean;
+	state?: (value: boolean) => boolean;
 	prepare?: (sql: string, database: QueryWorkerDatabase) => unknown;
 };
 
@@ -52,7 +53,7 @@ function faulty(faults: Faults): QueryWorkerDatabaseConstructor {
 		const inner = new BunDatabase(filename, options);
 		const wrapper: QueryWorkerDatabase = {
 			get inTransaction() {
-				return inner.inTransaction;
+				return faults.state ? faults.state(inner.inTransaction) : inner.inTransaction;
 			},
 			prepare(sql: string) {
 				const error = faults.prepare?.(sql, inner);
@@ -482,6 +483,38 @@ describe("SQLite query worker transactions and tokens", () => {
 			error: { type: "token" },
 		});
 	});
+
+	for (const fault of ["throw", "non-boolean"] as const)
+		test(`FAULT INJECTION: unreadable worker state after BEGIN (${fault}) stops the session before cleanup`, () => {
+			const statements: string[] = [];
+			let connection: QueryWorkerDatabase | undefined;
+			let armed = false;
+			const session = ready(
+				database(),
+				faulty({
+					prepare(sql, inner) {
+						connection = inner;
+						statements.push(sql);
+						if (sql === "BEGIN IMMEDIATE") armed = true;
+					},
+					state(value) {
+						if (!armed) return value;
+						armed = false;
+						if (fault === "throw") throw new Error("unreadable state");
+						return "invalid" as unknown as boolean;
+					},
+				}),
+			);
+			try {
+				expect(() => send(session, { id: 1, op: "begin", token, mode: "immediate" })).toThrow();
+				expect(() => send(session, { id: 2, op: "rollback", token })).toThrow();
+				expect(() => send(session, { id: 3, op: "query", sql: "SELECT 1", values: [] })).toThrow();
+				expect(statements.at(-1)).toBe("BEGIN IMMEDIATE");
+				expect(connection?.inTransaction).toBe(true);
+			} finally {
+				connection?.close();
+			}
+		});
 
 	test("FAULT INJECTION: a ROLLBACK that throws after ending the transaction is unconfirmed", () => {
 		const session = ready(

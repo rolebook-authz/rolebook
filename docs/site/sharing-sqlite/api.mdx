@@ -1473,7 +1473,10 @@ For an ordinary `transaction()`, the executor discards a worker that cannot conf
 The caller receives [`SqliteCleanupFailedError`](#sqlitecleanupfailederror) with the original error
 in `originalError` and the rollback failure in `rollbackError`. A rollback request from the callback
 cannot become an ordinary result in this case. A worker lost during a statement still reports
-`QUERY_UNAVAILABLE`. The pool can start a replacement after the failed worker exits.
+`QUERY_UNAVAILABLE`. A failed or non-boolean transaction state read stops the worker before
+it can send any further SQL. The parent handles this as a lost worker, including the unknown
+outcome rule above for an in-flight `COMMIT` or standalone statement. The pool can start a
+replacement after the failed worker exits.
 
 `QueryCloseError` is also exported here; its declaration is under
 [named authorized queries](#querycloseerror).
