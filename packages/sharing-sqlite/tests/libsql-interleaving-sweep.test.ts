@@ -61,13 +61,34 @@ const INTERFERENCES: readonly Interference[] = [
 const MODES: readonly Mode[] = ["statement", "microtask"];
 const TARGETS: readonly Target[] = ["client", "transaction object"];
 const MAX_POINTS = 1_000;
-const EXECUTOR_ERRORS = new Set([
-	"SqliteTransactionEndedError",
-	"SqliteForeignTransactionError",
-	"SqliteExecutorRetiredError",
-	"SqliteCleanupFailedError",
-	"SqliteTransactionStateUnknownError",
-]);
+/*
+ * The errors each interference may produce on each target, by class name and code: each one is
+ * terminal. On the client, only an "own transaction" is seen: its BEGIN on the client's idle
+ * connection is left open when the application's ROLLBACK finds nothing of its own, and the
+ * executor's next bare query() refuses it (5d). On the transaction object, a "commit", "rollback"
+ * or "replace" ends the executor's transaction, reported at its next check (5b, 5c, 6a); an "own
+ * transaction" does that too, or, while no executor transaction is open, reaches the client and is
+ * refused as foreign. A "write" is never seen (6e). Any other error, a SQLite or SDK error or
+ * another of the executor's named errors included, is a violation.
+ */
+const ENDED = "SqliteTransactionEndedError/SQLITE_TRANSACTION_ENDED";
+const FOREIGN = "SqliteForeignTransactionError/SQLITE_FOREIGN_TRANSACTION";
+const ALLOWED_ERRORS: Record<Target, Record<Interference, ReadonlySet<string>>> = {
+	client: {
+		write: new Set(),
+		"own transaction": new Set([FOREIGN]),
+		commit: new Set(),
+		rollback: new Set(),
+		replace: new Set(),
+	},
+	"transaction object": {
+		write: new Set(),
+		"own transaction": new Set([ENDED, FOREIGN]),
+		commit: new Set([ENDED]),
+		rollback: new Set([ENDED]),
+		replace: new Set([ENDED]),
+	},
+};
 
 const modules = {
 	createSqliteSharingAdapter,
@@ -342,9 +363,13 @@ async function runPoint(
 		if (!fired) return { fired, violations: [], outcome: "" };
 		const violations: string[] = [];
 		const reported = "code" in settled ? settled.code : settled.error.name;
-		const terminal = "error" in settled && EXECUTOR_ERRORS.has(settled.error.name);
-		if ("error" in settled && !terminal && !/SQLITE|sqlite|database/i.test(settled.error.message))
-			violations.push(`unexpected error ${settled.error.name}: ${settled.error.message}`);
+		const kind =
+			"error" in settled
+				? `${settled.error.name}/${String((settled.error as { code?: unknown }).code)}`
+				: undefined;
+		const terminal = kind !== undefined && ALLOWED_ERRORS[target][interference].has(kind);
+		if (kind !== undefined && !terminal)
+			violations.push(`unexpected error ${kind}: ${(settled as { error: Error }).error.message}`);
 		if (terminal) {
 			const after = await sweepWorld.executor.query("SELECT 1").then(
 				() => "usable",

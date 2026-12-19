@@ -397,7 +397,7 @@ describe("libSQL executor: statement text and values (5e, 5g)", () => {
 		await executor.close();
 	});
 
-	test("values are strings, numbers, bigints, booleans (INTEGER 1 and 0), null and Uint8Array; anything else is refused before anything runs", async () => {
+	test("values are strings, numbers, signed 64-bit bigints, booleans (INTEGER 1 and 0), null and Uint8Array; anything else is refused before anything runs", async () => {
 		const url = file();
 		await prepared(url);
 		const executor = createLibsqlExecutor(() => createClient({ url }));
@@ -411,6 +411,8 @@ describe("libSQL executor: statement text and values (5e, 5g)", () => {
 			[6, false, "integer"],
 			[7, null, "null"],
 			[8, new Uint8Array([1, 2]), "blob"],
+			[9, 2n ** 63n - 1n, "integer"],
+			[10, -(2n ** 63n), "integer"],
 		] as const) {
 			await executor.query("INSERT INTO v VALUES (?, ?)", [index, value]);
 			expect(
@@ -421,6 +423,24 @@ describe("libSQL executor: statement text and values (5e, 5g)", () => {
 			{ x: 1 },
 			{ x: 0 },
 		]);
+		expect(
+			(await executor.query("SELECT CAST(x AS TEXT) AS x FROM v WHERE id IN (9, 10) ORDER BY id"))
+				.rows,
+		).toEqual([{ x: "9223372036854775807" }, { x: "-9223372036854775808" }]);
+		// Inside a transaction too: a boolean is the INTEGER 1 or 0.
+		await executor.transaction({ behavior: "immediate" }, async (tx) => {
+			await tx.query("INSERT INTO v VALUES (11, ?), (12, ?)", [true, false]);
+		});
+		expect(
+			(await executor.query("SELECT typeof(x) AS type, x FROM v WHERE id IN (11, 12) ORDER BY id"))
+				.rows,
+		).toEqual([
+			{ type: "integer", x: 1 },
+			{ type: "integer", x: 0 },
+		]);
+		const detached = new ArrayBuffer(2);
+		const view = new Uint8Array(detached);
+		structuredClone(detached, { transfer: [detached] });
 		const sparse: unknown[] = [];
 		sparse[1] = 1;
 		for (const values of [
@@ -431,6 +451,10 @@ describe("libSQL executor: statement text and values (5e, 5g)", () => {
 			[{ a: 1 }],
 			{ a: 1 },
 			sparse,
+			[2n ** 63n],
+			[-(2n ** 63n) - 1n],
+			[2n ** 64n],
+			[view],
 		])
 			for (const run of [
 				() => executor.query("INSERT INTO v VALUES (100, ?)", values as never),
