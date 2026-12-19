@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import inventory from "../../.github/ci/release-inventory.json";
 import manifest from "../../skills/manifest.json";
+import { indexPage, skillPage } from "./generate-skill-pages";
 import {
 	guideProblems,
 	installationProblems,
@@ -147,4 +148,23 @@ test("the legacy agents URL can redirect to the skills index", async () => {
 		read(url.endsWith("/agents") ? "https://rolebook.dev/docs/agents/skills" : url),
 	);
 	expect(errors).toEqual([]);
+});
+
+test("individual skill pages show SQLite floors beside the PostgreSQL ranges", () => {
+	for (const name of [
+		"rolebook-add-sharing",
+		"rolebook-add-screens",
+		"rolebook-custom-roles",
+		"rolebook-mount-api",
+	] as const) {
+		const page = skillPage(manifest, name, manifest.skills[name]);
+		for (const provider of ["clerk", "workos"])
+			expect(page).toContain(
+				`\`@rolebook/sharing-${provider}\` \`>=1.1.0 <2.0.0\` with PostgreSQL, \`>=1.2.0 <2.0.0\` with SQLite`,
+			);
+		expect(page).not.toContain("@rolebook/cli");
+	}
+	const index = indexPage(manifest, Object.keys(manifest.skills));
+	expect(index).toContain("`@rolebook/teams` `>=1.2.0 <2.0.0`");
+	expect(index).toContain("`@rolebook/better-auth` `>=1.3.0 <2.0.0`");
 });

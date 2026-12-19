@@ -203,7 +203,10 @@ bun run release:prepare -- --out release-prep
 checks `bun.lock` with `check-manifest-lock.ts`, builds, packs, and writes `release.patch`,
 `release-plan.json`, and tarball digests under `--out`. It builds Core and every workspace the
 released packages depend on, released or not, in dependency order inside the copy, using the same
-task graph as `bun run workspaces`. Workspace packages resolve to the copy, so no build reads the
+task graph as `bun run workspaces`. The artifact list puts the CLI last so that the packages
+its recipes install, including optional integrations, are available when the CLI becomes
+`latest`. Wait for verification of the full set before announcements, deprecations, skills
+promotion or site updates. Workspace packages resolve to the copy, so no build reads the
 checkout's own `dist`. Third-party modules come from the checkout's install, so run `bun ci`
 first. It does not commit, tag, push, or
 publish. Discard that directory to roll back before publication. A version that has been

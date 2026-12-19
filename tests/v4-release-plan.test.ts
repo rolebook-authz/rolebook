@@ -25,6 +25,7 @@ import {
 	originalDirectory,
 	prepareRelease,
 	releaseBuildOrder,
+	releasePackOrder,
 	preserveWorkspaceRanges,
 	rangeCovers,
 	renderChangeset,
@@ -1098,4 +1099,23 @@ describe("Changesets release plan", () => {
 		expect(next).toContain('"packages/client"');
 		expect(next).toMatch(/"packages\/client": \{[^}]*"version": "0\.1\.0"/s);
 	});
+});
+
+test("each publication prefix containing the new CLI includes its recipe releases", () => {
+	const build = [
+		"sharing-sqlite",
+		"teams",
+		"better-auth",
+		"cli",
+		"sharing-clerk",
+		"sharing-workos",
+	];
+	const releases = build.map((directory) => ({ name: `@rolebook/${directory}`, directory }));
+	const packed = releasePackOrder(releases.reverse(), build).map((item) => item.directory);
+	expect(packed.filter((name) => name !== "cli")).toEqual(build.filter((name) => name !== "cli"));
+	for (let length = 1; length <= packed.length; length++) {
+		const prefix = packed.slice(0, length);
+		if (prefix.includes("cli")) expect(prefix).toEqual(expect.arrayContaining(build));
+	}
+	expect(packed.at(-1)).toBe("cli");
 });
