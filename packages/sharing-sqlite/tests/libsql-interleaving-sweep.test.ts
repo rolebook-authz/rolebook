@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, onTestFinished, test } from "bun:test";
 import { copyFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Client, createClient, type Transaction } from "@libsql/client";
@@ -179,8 +179,6 @@ async function world(retained: Retained, idPrefix: string, prepared = false) {
 	return prepared ? preparedWorld(options) : openSharingWorld(options);
 }
 
-const directory = temporaryDirectory();
-afterAll(() => directory.dispose());
 let runs = 0;
 
 function execute(world: World, command: Command) {
@@ -249,6 +247,9 @@ function notes(file: string): Set<string> {
 
 /** A file with the project initialized (and the member granted, for a revoke), checkpointed. */
 async function prepareTemplate(command: Command) {
+	// Each scenario creates hundreds of databases. Release them before the next scenario starts.
+	const directory = temporaryDirectory();
+	onTestFinished(directory.dispose);
 	const file = join(directory.path, `template-${++runs}.db`);
 	const base = retainedClient(file);
 	const prepared = await world(base, "id", true);
@@ -266,7 +267,7 @@ async function prepareTemplate(command: Command) {
 	const applied = await execute(cleanWorld, command);
 	if (applied.code !== "APPLIED") throw new Error(`clean run: ${applied.code}`);
 	await cleanWorld.executor.close();
-	return { file, before, after: fingerprint(clean) };
+	return { directory: directory.path, file, before, after: fingerprint(clean) };
 }
 
 interface Point {
@@ -337,9 +338,9 @@ async function runPoint(
 	interference: Interference,
 	mode: Mode,
 	point: number,
-	expected: { file: string; before: string; after: string },
+	expected: Awaited<ReturnType<typeof prepareTemplate>>,
 ): Promise<Point> {
-	const file = join(directory.path, `point-${++runs}.db`);
+	const file = join(expected.directory, `point-${++runs}.db`);
 	copyFileSync(expected.file, file);
 	const retained = retainedClient(file);
 	const sweepWorld = await world(retained, `id_r${runs}`);
