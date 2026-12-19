@@ -128,19 +128,27 @@ receiving audience, and every other `@rolebook/*` package at the first release w
 accepts 2.x: `@rolebook/server`, `@rolebook/client`, `@rolebook/react`, `@rolebook/better-auth`,
 `@rolebook/sharing-postgres` and `@rolebook/sharing-testkit` at `^1.2.0`,
 `@rolebook/sharing-clerk`, `@rolebook/sharing-workos` and `@rolebook/cli` at `^1.1.0`, and
-`@rolebook/core` at `^1.0.0`. `@rolebook/sharing-sqlite` is added at `^2.0.0`: the scaffold creates
-its executor with a database path or with a function that creates a libSQL client, and only 2.0.0
-and later accept those forms. A project that already declares `@rolebook/sharing-sqlite` keeps its
-range, but every declaration must allow 2.x (`^2.0.0` and `^1.0.0 || ^2.0.0` do, `^1.2.0` does not),
-and an installed copy must be 2.x. Otherwise `init --db sqlite` exits with status 2 before writing
-files or running the package manager, with an error that names the declared range or installed
-version, for example "Cannot scaffold the SQLite executor with @rolebook/sharing-sqlite@^1.2.0".
-Update `@rolebook/sharing-sqlite` to `^2.0.0` in `package.json`, install it, and run `init` again.
-A spec that is not a version range (a dist-tag such as `latest`, a git URL, `workspace:*`, a file
-path) tells `init` nothing it can check. With a copy installed, that copy decides as above. With
-none, `init` does not refuse, since the spec may well resolve to 2.x: it scaffolds and adds a
-note that the generated code needs `@rolebook/sharing-sqlite` 2.0.0 or later. On 1.x the generated
-executor fails when it is created, before any statement runs.
+`@rolebook/core` at `^1.0.0`. A SQLite recipe adds `@rolebook/sharing-sqlite` at `^2.0.0`.
+It uses a database path on Bun or a function that creates a local libSQL client.
+The Better Auth recipe uses separate worker connections.
+
+Before writing files or running the package manager, `init --db sqlite` checks the adapter.
+
+- Each declaration must be a string. Every version range must allow a stable 2.x release.
+  Both `^2.0.0` and `^1.0.0 || ^2.0.0` work. Neither `^1.2.0` nor
+  `>=2.1.0-rc.1 <2.1.0` qualifies. An alias such as `npm:@rolebook/sharing-sqlite@^1`
+  is checked against its inner range. A malformed comparator such as `^2.0.0 banana`
+  stops the command.
+- Starting at `src/authz` or `lib/authz`, the CLI looks up the nearest installed copy in
+  `node_modules`. This includes nested and hoisted copies, even if the project has no declaration.
+  If a copy exists, its `package.json` must give a readable, stable 2.x version.
+- A tag, Git URL, `workspace:*` or file path alone cannot tell the CLI which version will load.
+  The installed copy decides. If there is none, `init` keeps the declaration and adds a note
+  to check that it resolves to 2.x.
+
+If a check fails, `init` exits with status 2. Update `@rolebook/sharing-sqlite` to `^2.0.0`,
+check for an older or broken copy at the reported path, install dependencies and run `init`
+again. The checks also apply to `--dry-run` and `--no-install`.
 
 A package already declared in `package.json`, in `dependencies`, `devDependencies`,
 `optionalDependencies` or `peerDependencies`, is left as it is and never added again. `init`
