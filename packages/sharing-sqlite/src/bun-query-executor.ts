@@ -88,6 +88,8 @@ interface Slot {
 	handle: QueryWorkerHandle | undefined;
 	nextId: number;
 	pending: Pending | undefined;
+	/** Identifies unavailability caused by losing this worker. */
+	workerLoss?: QueryUnavailableError;
 	readonly ready: Promise<void>;
 	settleReady(error?: unknown): void;
 	/** Releases an active ordinary writer turn if its worker exits while the callback is idle. */
@@ -195,6 +197,7 @@ export function isBunSqliteQueryExecutor(value: unknown): value is SqliteQueryEx
 function discard(slot: Slot, readyError: unknown = new QueryUnavailableError()): void {
 	if (slot.state === "terminating") return;
 	slot.state = "terminating";
+	slot.workerLoss = new QueryUnavailableError();
 	slot.handle?.terminate();
 	slot.handle?.unref();
 	const pending = slot.pending;
@@ -202,8 +205,8 @@ function discard(slot: Slot, readyError: unknown = new QueryUnavailableError()):
 	if (pending) {
 		pending.reject(
 			pending.kind === "commit" || pending.kind === "query"
-				? new SqliteCommitOutcomeUnknownError(new QueryUnavailableError())
-				: new QueryUnavailableError(),
+				? new SqliteCommitOutcomeUnknownError(slot.workerLoss)
+				: slot.workerLoss,
 		);
 	}
 	slot.settleReady(readyError);
@@ -245,6 +248,17 @@ function onMessage(slot: Slot, data: unknown): void {
 	const pending = slot.pending;
 	const response = decodeWorkerResponse(data);
 	if (!pending || response?.id !== pending.id) {
+		discard(slot);
+		return;
+	}
+	if (
+		pending.kind === "tx-query" &&
+		!response.ok &&
+		response.error.type !== "sql" &&
+		response.error.type !== "too_large"
+	) {
+		// A sibling refusal or a timeout may already have canceled the callback. Discard
+		// before waking it so it cannot ask this worker to confirm rollback.
 		discard(slot);
 		return;
 	}
@@ -398,8 +412,8 @@ function request(slot: Slot, input: QueryWorkerRequestInput): Promise<QueryWorke
 			handle.post(message);
 		} catch {
 			slot.pending = undefined;
-			reject(new QueryUnavailableError());
 			discard(slot);
+			reject(slot.workerLoss);
 		}
 	});
 }
@@ -509,7 +523,7 @@ function openTransactionHandle(
 	const healthy = () => liveSlot() && !failure && !expired();
 	const check = (answered = false) => {
 		if (failure) throw failure.error;
-		if (!liveSlot()) throw new QueryUnavailableError();
+		if (!liveSlot()) throw slot.workerLoss ?? new QueryUnavailableError();
 		if (expired()) {
 			const error = new QueryUnavailableError();
 			// The protected writer drains an already running statement before reporting
@@ -536,7 +550,6 @@ function openTransactionHandle(
 				check(true);
 				if (response.ok) return { rows: response.rows, rowCount: response.rowCount };
 				if (response.error.type === "sql") throw new SqliteWorkerStatementError(response.error);
-				if (response.error.type !== "too_large") discard(slot);
 				throw new QueryUnavailableError();
 			} catch (error) {
 				failure ??= { error };
@@ -628,19 +641,15 @@ async function cancelTransaction(
 	state: ExecutorState,
 	slot: Slot,
 	token: string,
-	handle: TransactionHandle,
 	error: unknown,
+	handle?: TransactionHandle,
 ): Promise<never> {
-	// If a worker disappeared during a statement, keep that statement's own unavailability.
-	if (
-		slot.state === "terminating" &&
-		handle.failure?.error === error &&
-		error instanceof QueryUnavailableError
-	)
-		throw error;
+	// Only the statement that found its worker gone can preserve its own unavailability.
+	// An earlier local refusal, a callback error or a timeout still needs confirmed cleanup.
+	if (slot.workerLoss && slot.workerLoss === error && handle?.failure?.error === error) throw error;
 	const rollbackError = await abandon(state, slot, token);
 	if (rollbackError) throw new SqliteCleanupFailedError(error, rollbackError);
-	if (isRecoverableRollbackOutcome(error) && handle.failure) throw handle.failure.error;
+	if (handle?.failure && isRecoverableRollbackOutcome(error)) throw handle.failure.error;
 	throw error;
 }
 
@@ -682,10 +691,10 @@ async function runOnTransaction<T>(
 		}
 	} catch (error) {
 		await handle.finish();
-		return cancelTransaction(state, slot, token, handle, error);
+		return cancelTransaction(state, slot, token, error, handle);
 	}
 	await handle.finish();
-	if (handle.failure) return cancelTransaction(state, slot, token, handle, handle.failure.error);
+	if (handle.failure) return cancelTransaction(state, slot, token, handle.failure.error, handle);
 	if (behavior === "lease") {
 		const response = await request(slot, { id: nextId(slot), op: "rollback", token });
 		if (!response.ok) {
@@ -742,7 +751,7 @@ async function runProtectedOnTransaction<T>(
 	const handle = openTransactionHandle(state, slot, token, "protected", () => expired);
 	const timedOut = async (): Promise<never> => {
 		await handle.finish();
-		return cancelTransaction(state, slot, token, handle, lifetime.timeout());
+		return cancelTransaction(state, slot, token, lifetime.timeout());
 	};
 	try {
 		// The async wrapper turns a synchronous throw into a rejection, so it is handled as one.
@@ -757,7 +766,7 @@ async function runProtectedOnTransaction<T>(
 		if (first.failed) {
 			disarm();
 			await handle.finish();
-			return await cancelTransaction(state, slot, token, handle, first.error);
+			return await cancelTransaction(state, slot, token, first.error, handle);
 		}
 		// Statements the operation started but did not await are still part of the run's lifetime.
 		await handle.finish();
@@ -766,7 +775,7 @@ async function runProtectedOnTransaction<T>(
 		// between; it is disarmed here and no longer expires the run.
 		disarm();
 		if (handle.failure) {
-			return await cancelTransaction(state, slot, token, handle, handle.failure.error);
+			return await cancelTransaction(state, slot, token, handle.failure.error, handle);
 		}
 		return await commitTransaction(state, slot, token, first.value);
 	} finally {
