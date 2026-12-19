@@ -12,6 +12,7 @@ const OUT = join(REPO, "docs", "site", "agents", "skills");
 interface Requirement {
 	readonly package: string;
 	readonly range: string;
+	readonly sqliteRange?: string;
 	readonly label: string;
 }
 
@@ -169,6 +170,14 @@ function indexPage(manifest: Manifest, names: readonly string[]): string {
 		"In Claude Code without either CLI:",
 		"",
 		fences[1] ?? "",
+		"",
+		"## SQLite compatibility",
+		"",
+		`The SQLite examples require ${requirementRow(manifest, "sharing-sqlite")}. Read the [SQLite migration guide](/docs/sharing-sqlite#moving-from-a-shared-connection) before upgrading. For each companion you use with SQLite, check the following range. PostgreSQL-only projects keep the ranges listed in each skill.`,
+		"",
+		...Object.values(manifest.requirements).flatMap((item) =>
+			item.sqliteRange ? [`- \`${item.package}\` \`${item.sqliteRange}\``] : [],
+		),
 		"",
 		"## The skills",
 		"",

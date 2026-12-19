@@ -97,13 +97,32 @@ async function exactVersion(
 	packageName: string,
 	range: string,
 	which: "lowest" | "highest",
+	peerRange?: string,
 ): Promise<string> {
 	const versions = await fetchPublishedVersions(packageName);
 	if (versions === "unpublished") fail(packageName, `${packageName} is unpublished`);
-	const matches = versions.filter((version) => Bun.semver.satisfies(version, range));
+	return selectVersion(packageName, versions, range, which, peerRange);
+}
+
+export function selectVersion(
+	packageName: string,
+	versions: readonly string[],
+	range: string,
+	which: "lowest" | "highest",
+	peerRange?: string,
+): string {
+	const matches = versions.filter(
+		(version) =>
+			Bun.semver.satisfies(version, range) &&
+			(!peerRange || Bun.semver.satisfies(version, peerRange)),
+	);
 	matches.sort((left, right) => Bun.semver.order(left, right));
 	const chosen = which === "lowest" ? matches[0] : matches[matches.length - 1];
-	if (!chosen) fail(packageName, `no published version satisfies ${range}`);
+	if (!chosen)
+		fail(
+			packageName,
+			`no published version satisfies ${range}${peerRange ? ` and ${peerRange}` : ""}`,
+		);
 	return chosen;
 }
 
@@ -129,26 +148,33 @@ async function installExact(
 	requirements: readonly Requirement[],
 	which: "lowest" | "highest",
 ): Promise<string> {
-	const dir = mkdtempSync(resolve(tmpdir(), `rolebook-skills-${label}-`));
 	const dependencies: Record<string, string> = {
 		"bun-types": "1.4.3",
 		typescript: typescriptVersion(),
 	};
+	const sqlite = requirements.some((item) => item.id === "sharing-sqlite");
 	for (const requirement of requirements) {
 		dependencies[requirement.package] = await exactVersion(
 			requirement.package,
 			requirement.range,
 			which,
+			sqlite ? requirement.sqliteRange : undefined,
 		);
 	}
 	dependencies.hono = await exactVersion("hono", HONO_RANGE, which);
-	writeFileSync(
-		resolve(dir, "package.json"),
-		`${JSON.stringify({ name: `rolebook-skills-${label}`, private: true, dependencies }, null, "\t")}\n`,
-	);
-	execFileSync("bun", ["install"], { cwd: dir, stdio: "inherit" });
-	for (const name of Object.keys(dependencies)) resolveInstalled(name, dir);
-	return dir;
+	const dir = mkdtempSync(resolve(tmpdir(), `rolebook-skills-${label}-`));
+	try {
+		writeFileSync(
+			resolve(dir, "package.json"),
+			`${JSON.stringify({ name: `rolebook-skills-${label}`, private: true, dependencies }, null, "\t")}\n`,
+		);
+		execFileSync("bun", ["install"], { cwd: dir, stdio: "inherit" });
+		for (const name of Object.keys(dependencies)) resolveInstalled(name, dir);
+		return dir;
+	} catch (error) {
+		rmSync(dir, { recursive: true, force: true });
+		throw error;
+	}
 }
 
 /** Runtime packages resolve their entrypoint. `bun-types` ships declarations only. */
@@ -242,54 +268,32 @@ export async function releaseCheck(): Promise<void> {
 		manifest: resolve(SKILLS_ROOT, "manifest.json"),
 	});
 	const manifest = loadManifest(resolve(SKILLS_ROOT, "manifest.json"));
-	const used = shippedRequirements(manifest, result.files);
 	const names = shippedSkillNames(result.files);
+	const dist = resolve(SKILLS_ROOT, ".release/dist");
 	for (const which of ["lowest", "highest"] as const) {
-		const dir = await installExact(which, used, which);
+		await checkInstalled(manifest, result.files, dist, which, which);
+	}
+	// The combined install needs SQLite-compatible companions. Also exercise the
+	// older companion versions the same bundle supports without SQLite.
+	if (
+		result.resolutions.get("sharing-sqlite")?.resolved &&
+		result.resolutions.get("sharing-postgres")?.resolved
+	) {
+		const out = resolve(SKILLS_ROOT, ".release/postgres-only");
 		try {
-			const roots = new Map<string, string>();
-			for (const requirement of used) {
-				roots.set(
-					requirement.package,
-					packageRoot(Bun.resolveSync(requirement.package, dir), requirement.package),
-				);
-			}
-			const index = indexFromPackages(used, roots);
-			const publicNames = new Map<string, Set<string>>();
-			for (const requirement of used) {
-				const root = roots.get(requirement.package);
-				if (root) publicNames.set(requirement.id, readPublicNames(root));
-			}
-			for (const file of result.files) {
-				if (!file.path.endsWith(".md") || !file.path.startsWith("skills/")) continue;
-				const skillName = /^skills\/([^/]+)\//.exec(file.path)?.[1];
-				const skill = manifest.skills.find((item) => item.name === skillName);
-				if (!skill) continue;
-				const resolved = resolvedFor(skill, result.files, manifest);
-				assertMentions(file.path, file.segments, skill.requires, resolved, used, index);
-			}
-			const assertions = collectMethodAssertions(result.files, manifest, used, publicNames);
-			extractSnippets(resolve(SKILLS_ROOT, ".release/dist"), resolve(dir, ".snippets"));
-			mkdirSync(resolve(dir, "tests"), { recursive: true });
-			cpSync(
-				resolve(SKILLS_ROOT, "tests/snippet-globals.d.ts"),
-				resolve(dir, "tests/snippet-globals.d.ts"),
-			);
-			for (const name of names) {
-				const file = `${name}.runtime.test.ts`;
-				const from = resolve(SKILLS_ROOT, "tests", file);
-				if (existsSync(from)) cpSync(from, resolve(dir, "tests", file));
-			}
-			compileInstalledProject(dir, assertions);
-			execFileSync("bun", ["test", resolve(dir, "tests")], { cwd: dir, stdio: "inherit" });
-			const snippets = snippetTests(resolve(dir, ".snippets"));
-			if (snippets.length > 0)
-				execFileSync("bun", ["test", ...snippets], { cwd: dir, stdio: "inherit" });
+			const postgres = await build({
+				mode: "release",
+				out,
+				src: resolve(SKILLS_ROOT, "src"),
+				manifest: resolve(SKILLS_ROOT, "manifest.json"),
+				resolver: async ({ id }) =>
+					(id !== "sharing-sqlite" && result.resolutions.get(id)) || { resolved: false },
+			});
+			await checkInstalled(manifest, postgres.files, out, "postgres-only", "lowest");
 		} finally {
-			rmSync(dir, { recursive: true, force: true });
+			rmSync(out, { recursive: true, force: true });
 		}
 	}
-	const dist = resolve(SKILLS_ROOT, ".release/dist");
 	const plugins = commandOutput(["plugins@1.3.6", "discover", dist]);
 	assertOnePlugin(plugins, names, dist);
 	const listed = commandOutput(["skills@1.7.4", "add", dist, "--list"]);
@@ -312,6 +316,60 @@ export async function releaseCheck(): Promise<void> {
 		resolve(SKILLS_ROOT, ".release/receipt.json"),
 		`${JSON.stringify(receipt, null, "\t")}\n`,
 	);
+}
+
+async function checkInstalled(
+	manifest: Manifest,
+	files: readonly WrittenFile[],
+	dist: string,
+	label: string,
+	which: "lowest" | "highest",
+): Promise<void> {
+	const used = shippedRequirements(manifest, files);
+	const names = shippedSkillNames(files);
+	const dir = await installExact(label, used, which);
+	try {
+		const roots = new Map<string, string>();
+		for (const requirement of used) {
+			roots.set(
+				requirement.package,
+				packageRoot(Bun.resolveSync(requirement.package, dir), requirement.package),
+			);
+		}
+		const index = indexFromPackages(used, roots);
+		const publicNames = new Map<string, Set<string>>();
+		for (const requirement of used) {
+			const root = roots.get(requirement.package);
+			if (root) publicNames.set(requirement.id, readPublicNames(root));
+		}
+		for (const file of files) {
+			if (!file.path.endsWith(".md") || !file.path.startsWith("skills/")) continue;
+			const skillName = /^skills\/([^/]+)\//.exec(file.path)?.[1];
+			const skill = manifest.skills.find((item) => item.name === skillName);
+			if (!skill) continue;
+			const resolved = resolvedFor(skill, files, manifest);
+			assertMentions(file.path, file.segments, skill.requires, resolved, used, index);
+		}
+		const assertions = collectMethodAssertions(files, manifest, used, publicNames);
+		extractSnippets(dist, resolve(dir, ".snippets"));
+		mkdirSync(resolve(dir, "tests"), { recursive: true });
+		cpSync(
+			resolve(SKILLS_ROOT, "tests/snippet-globals.d.ts"),
+			resolve(dir, "tests/snippet-globals.d.ts"),
+		);
+		for (const name of names) {
+			const file = `${name}.runtime.test.ts`;
+			const from = resolve(SKILLS_ROOT, "tests", file);
+			if (existsSync(from)) cpSync(from, resolve(dir, "tests", file));
+		}
+		compileInstalledProject(dir, assertions);
+		execFileSync("bun", ["test", resolve(dir, "tests")], { cwd: dir, stdio: "inherit" });
+		const snippets = snippetTests(resolve(dir, ".snippets"));
+		if (snippets.length > 0)
+			execFileSync("bun", ["test", ...snippets], { cwd: dir, stdio: "inherit" });
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 }
 
 function packageRoot(resolvedFile: string, packageName: string): string {

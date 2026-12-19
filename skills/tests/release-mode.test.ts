@@ -281,6 +281,8 @@ test("everything except sharing-sqlite omits SQLite files", async () => {
 			[],
 	);
 	expect(sharing.includes("Teams are not supported")).toBe(false);
+	expect(sharing).not.toContain("When using SQLite");
+	expect(textOf(result)).not.toContain('"sqlitePeers"');
 	const checklist = joinSegments(
 		result.files.find((file) => file.path.endsWith("/checklist.md"))?.segments ?? [],
 	);
@@ -290,6 +292,8 @@ test("everything except sharing-sqlite omits SQLite files", async () => {
 
 test("everything except sharing-postgres keeps the SQLite teams stop and launch item 14", async () => {
 	const { result } = await scenario("no-postgres", without(ALL, "sharing-postgres"));
+	expect(textOf(result)).toContain("When using SQLite");
+	expect(textOf(result)).toContain("`@rolebook/better-auth` `>=1.3.0 <2.0.0`");
 	expect(textOf(result)).toContain("createBetterAuthCoreBinding");
 	expect(textOf(result)).not.toContain("createDrizzleBetterAuthSharing");
 	expect(textOf(result)).not.toContain("receivingAudience");

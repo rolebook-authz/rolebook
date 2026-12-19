@@ -1,7 +1,7 @@
 {
 	"bundle": {
 		"name": "rolebook",
-		"version": "1.2.1",
+		"version": "1.3.0",
 		"description": "Skills that teach your coding agent to add Rolebook authorization and sharing to an app the right way.",
 		"homepage": "https://rolebook.dev/docs/agents/skills",
 		"repository": "https://github.com/rolebook-authz/rolebook-skills",
@@ -32,12 +32,13 @@
 		},
 		"sharing-sqlite": {
 			"package": "@rolebook/sharing-sqlite",
-			"range": ">=1.2.0 <2.0.0",
+			"range": ">=2.0.0 <3.0.0",
 			"label": "SQLite storage",
 			"words": ["SQLite", "libSQL", "bun:sqlite"]
 		},
 		"better-auth": {
 			"package": "@rolebook/better-auth",
+			"sqliteRange": ">=1.3.0 <2.0.0",
 			"range": ">=1.2.0 <2.0.0",
 			"label": "Better Auth session binding or plugin",
 			"words": []
@@ -50,18 +51,21 @@
 		},
 		"sharing-clerk": {
 			"package": "@rolebook/sharing-clerk",
+			"sqliteRange": ">=1.2.0 <2.0.0",
 			"range": ">=1.1.0 <2.0.0",
 			"label": "Clerk identity",
 			"words": []
 		},
 		"sharing-workos": {
 			"package": "@rolebook/sharing-workos",
+			"sqliteRange": ">=1.2.0 <2.0.0",
 			"range": ">=1.1.0 <2.0.0",
 			"label": "WorkOS identity",
 			"words": []
 		},
 		"teams": {
 			"package": "@rolebook/teams",
+			"sqliteRange": ">=1.2.0 <2.0.0",
 			"range": ">=1.1.0 <2.0.0",
 			"label": "Teams",
 			"words": []

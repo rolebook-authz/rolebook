@@ -67,6 +67,13 @@ npm install @rolebook/core@1 @rolebook/sharing@2 @rolebook/sharing-postgres@1.2
 - **Upgrading from Sharing 1.x.** Review [grant audience changes](/docs/sharing/delegated-authority#upgrading-to-sharing-200)
   before upgrading. PostgreSQL adapter 1.2.0 requires Sharing 2.0.0 with the versions published here.
 
+For [SQLite 2.x](/docs/sharing-sqlite#moving-from-a-shared-connection), check any companion
+packages already in the project. SQLite 2.x support starts at `@rolebook/better-auth` 1.3.0 and
+at 1.2.0 for `@rolebook/cli`, `@rolebook/teams`, `@rolebook/sharing-clerk` and
+`@rolebook/sharing-workos`. These releases accept either SQLite adapter major. The
+[agent skills](/docs/agents/skills#sqlite-compatibility) and new CLI scaffolds use 2.x.
+PostgreSQL-only projects can keep their existing versions.
+
 To layer organization-wide block, approval, or notify rules on top of core decisions, add
 [`@rolebook/guardrails`](/docs/guardrails). To answer checks for other services, or on a device without
 a connection, add the [decision service](/docs/decision-service) or [offline snapshots](/docs/offline).
@@ -92,17 +99,17 @@ The [query testkit](/docs/query-testkit) also works with Core 1.0.0.
 | `@rolebook/sharing` | 2.0.0 | `@rolebook/sharing`, `/checkpoints` | `@rolebook/core` `^1.0.0` |
 | `@rolebook/sharing-postgres` | 1.2.0 | `@rolebook/sharing-postgres`, `/guardrails`, `/postgres-js` | `@rolebook/sharing` `^1.2.0 \|\| ^2.0.0`, `@rolebook/core` `^1.0.0`; `@rolebook/guardrails` `^1.0.0`, optional for `/guardrails`, and `postgres` `^3.4.9`, optional for `/postgres-js` |
 | `@rolebook/sharing-sqlite` | 1.2.1 | `@rolebook/sharing-sqlite`, `/bun`, `/bun-query` (Bun only), `/libsql`, `/guardrails` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`, `@rolebook/core` `^1.0.0`; `@libsql/client` `>=0.17.0 <0.18.0`, optional (only for `/libsql`); `@rolebook/guardrails` `^1.0.0`, optional (only for `/guardrails`) |
-| `@rolebook/teams` | 1.1.0 | `@rolebook/teams`, `/sql`, `/better-auth`, `/sqlite` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`, `@rolebook/core` `^1.0.0`; `@rolebook/sharing-postgres` `^1.0.0` and `@rolebook/sharing-sqlite` `^1.0.0`, each optional |
+| `@rolebook/teams` | 1.1.0 | `@rolebook/teams`, `/sql`, `/better-auth`, `/sqlite` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`, `@rolebook/core` `^1.0.0`; `@rolebook/sharing-postgres` `^1.0.0` and `@rolebook/sharing-sqlite` (see SQLite versions above), each optional |
 | `@rolebook/sharing-better-auth` | 1.1.0 | `@rolebook/sharing-better-auth` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`, `@rolebook/core` `^1.0.0`, `better-auth` `>=1.7.7 <2` |
 | `@rolebook/better-auth` | 1.2.1 | `@rolebook/better-auth`, `/core`, `/postgres`, `/sqlite`, `/drizzle`, `/prisma`, `/client`, `/react` | `@rolebook/core` `^1.0.0`, `better-auth` `>=1.7.14 <1.8`; optional peers per entry: `@rolebook/sharing` (every entry except `/core`), `@rolebook/sharing-postgres` `^1.2.0`, `drizzle-orm` `^0.45.2` for Drizzle, `@prisma/client` and `@prisma/adapter-pg` `~7.10.1` for Prisma, `@rolebook/sharing-sqlite`, `@rolebook/teams`, `@rolebook/client`, `@rolebook/react`, `nanostores`, `react` |
-| `@rolebook/sharing-clerk` | 1.1.0 | `@rolebook/sharing-clerk`, `/postgres`, `/sqlite` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`, `@rolebook/core` `^1.0.0`, `@clerk/backend` `>=3.17.0 <4`; `@rolebook/sharing-postgres` `^1.0.0` and `@rolebook/sharing-sqlite` `^1.0.0`, each optional (only for its projection kit) |
-| `@rolebook/sharing-workos` | 1.1.0 | `@rolebook/sharing-workos`, `/postgres`, `/sqlite` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`, `@rolebook/core` `^1.0.0`, `@workos-inc/node` `>=11.0.0 <13`; `@rolebook/sharing-postgres` `^1.0.0` and `@rolebook/sharing-sqlite` `^1.0.0`, each optional (only for its projection kit) |
+| `@rolebook/sharing-clerk` | 1.1.0 | `@rolebook/sharing-clerk`, `/postgres`, `/sqlite` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`, `@rolebook/core` `^1.0.0`, `@clerk/backend` `>=3.17.0 <4`; `@rolebook/sharing-postgres` `^1.0.0` and `@rolebook/sharing-sqlite` (see SQLite versions above), each optional (only for its projection kit) |
+| `@rolebook/sharing-workos` | 1.1.0 | `@rolebook/sharing-workos`, `/postgres`, `/sqlite` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`, `@rolebook/core` `^1.0.0`, `@workos-inc/node` `>=11.0.0 <13`; `@rolebook/sharing-postgres` `^1.0.0` and `@rolebook/sharing-sqlite` (see SQLite versions above), each optional (only for its projection kit) |
 | `@rolebook/sharing-testkit` | 1.2.0 | `@rolebook/sharing-testkit` | `@rolebook/sharing` `^1.1.0 \|\| ^2.0.0`, `@rolebook/core` `^1.0.0` |
 | `@rolebook/http` | 1.2.0 | `@rolebook/http`, `/webhooks`, `@rolebook/http/openapi.json` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0` |
 | `@rolebook/server` | 1.2.0 | `@rolebook/server`, `/webhooks`, `/hono`, `/next`, `/core` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`; `hono` `>=4.12.34 <5`, optional (only for `/hono`) |
 | `@rolebook/client` | 1.2.0 | `@rolebook/client` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0` |
 | `@rolebook/react` | 1.2.0 | `@rolebook/react`, `/core`, `/admin` | `@rolebook/client` `^1.0.0`, `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`, `react` `>=18.3.0 <20` |
-| `@rolebook/cli` | 1.1.0 | `@rolebook/cli` (`rolebook` binary) | `@rolebook/core` `^1.0.0`, `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`; optional, each only for the commands that use it: `@rolebook/sharing-postgres` `^1.2.0`, `@rolebook/sharing-sqlite`, `@rolebook/guardrails`, `@rolebook/migrate` (last three `^1.0.0`) |
+| `@rolebook/cli` | 1.1.0 | `@rolebook/cli` (`rolebook` binary) | `@rolebook/core` `^1.0.0`, `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`; optional, each only for the commands that use it: `@rolebook/sharing-postgres` `^1.2.0`, `@rolebook/sharing-sqlite` (see SQLite versions above), `@rolebook/guardrails` `^1.0.0`, `@rolebook/migrate` `^1.0.0` |
 | `@rolebook/guardrails` | 1.0.0 | `@rolebook/guardrails` | `@rolebook/core` `^1.0.0` |
 | `@rolebook/connector` | 1.1.0 | `@rolebook/connector` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`, `@rolebook/core` `^1.0.0` |
 | `@rolebook/connector-protocol` | 1.1.0 | `@rolebook/connector-protocol`, `/testing` | `@rolebook/http` `^1.0.0`, `@rolebook/core` `^1.0.0`, `@rolebook/http` `^1.0.0` |
