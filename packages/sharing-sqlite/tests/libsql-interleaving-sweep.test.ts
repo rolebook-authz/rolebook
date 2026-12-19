@@ -40,9 +40,13 @@ import { temporaryDirectory } from "./support.js";
  *   transaction is rolled back, as on bun:sqlite.
  * - "commit" on the transaction object between two checks saves what the executor wrote before it:
  *   the command fails with SqliteTransactionEndedError over a partial state, as on bun:sqlite.
- * - "replace" is not reachable through the transaction object: after its ROLLBACK the SDK refuses
- *   every further statement on it (TRANSACTION_CLOSED). On the client it runs on the idle
- *   connection only, where the executor runs bare queries; any state it leaves is counted.
+ * - "replace" through the transaction object (6e): one `executeMultiple("ROLLBACK; BEGIN")` rolls
+ *   back what the executor wrote and begins a new transaction on the same connection, and `closed`
+ *   stays false, so every later check passes: the rest commits as if it were Rolebook's, and the
+ *   command can report APPLIED over a partial state. (Two `execute()` calls cannot do it: after the
+ *   ROLLBACK the SDK refuses every further statement on the object, TRANSACTION_CLOSED.) On the
+ *   client it runs on the idle connection only, where the executor runs bare queries; any state it
+ *   leaves is counted.
  */
 
 type Command = "grantRole" | "revokeMember";
@@ -65,11 +69,11 @@ const MAX_POINTS = 1_000;
  * The errors each interference may produce on each target, by class name and code: each one is
  * terminal. On the client, only an "own transaction" is seen: its BEGIN on the client's idle
  * connection is left open when the application's ROLLBACK finds nothing of its own, and the
- * executor's next bare query() refuses it (5d). On the transaction object, a "commit", "rollback"
- * or "replace" ends the executor's transaction, reported at its next check (5b, 5c, 6a); an "own
- * transaction" does that too, or, while no executor transaction is open, reaches the client and is
- * refused as foreign. A "write" is never seen (6e). Any other error, a SQLite or SDK error or
- * another of the executor's named errors included, is a violation.
+ * executor's next bare query() refuses it (5d). On the transaction object, a "commit" or "rollback"
+ * ends the executor's transaction, reported at its next check (5b, 5c, 6a); an "own transaction"
+ * does that too, or, while no executor transaction is open, reaches the client and is refused as
+ * foreign. A "replace" (6e) and a "write" are never seen. Any other error, a SQLite or SDK error
+ * or another of the executor's named errors included, is a violation.
  */
 const ENDED = "SqliteTransactionEndedError/SQLITE_TRANSACTION_ENDED";
 const FOREIGN = "SqliteForeignTransactionError/SQLITE_FOREIGN_TRANSACTION";
@@ -86,7 +90,7 @@ const ALLOWED_ERRORS: Record<Target, Record<Interference, ReadonlySet<string>>> 
 		"own transaction": new Set([ENDED, FOREIGN]),
 		commit: new Set([ENDED]),
 		rollback: new Set([ENDED]),
-		replace: new Set([ENDED]),
+		replace: new Set(),
 	},
 };
 
@@ -181,13 +185,16 @@ let runs = 0;
 
 function execute(world: World, command: Command) {
 	const target = { resource: { type: "project", id: "p1" }, subject: MEMBER };
-	return world
-		.tenant()
-		.execute(
-			command === "grantRole"
-				? { kind: "grantRole", ...target, role: "viewer", idempotencyKey: "sweep" }
-				: { kind: "revokeMember", ...target, idempotencyKey: "sweep" },
-		);
+	return world.tenant().execute(
+		command === "grantRole"
+			? {
+					kind: "grantRole",
+					...target,
+					role: "viewer",
+					idempotencyKey: "sweep",
+				}
+			: { kind: "revokeMember", ...target, idempotencyKey: "sweep" },
+	);
 }
 
 /** Every sharing table and the resource row, read from the file by an observer connection. */
@@ -229,9 +236,11 @@ function notes(file: string): Set<string> {
 	const database = new Database(file, { readonly: true });
 	try {
 		return new Set(
-			(database.prepare("SELECT id FROM app_note").all() as Array<{ id: string }>).map(
-				(row) => row.id,
-			),
+			(
+				database.prepare("SELECT id FROM app_note").all() as Array<{
+					id: string;
+				}>
+			).map((row) => row.id),
 		);
 	} finally {
 		database.close();
@@ -267,9 +276,16 @@ interface Point {
 	readonly outcome: string;
 }
 
-/** Runs the interference through `on`, one statement after another, as the application would. */
+/**
+ * Runs the interference through `on`, one statement after another, as the application would. On
+ * the transaction object a "replace" is one executeMultiple(), the only way it can run there.
+ */
 async function interfere(
-	on: { execute(sql: string): Promise<unknown> },
+	on: {
+		execute(sql: string): Promise<unknown>;
+		executeMultiple?(sql: string): Promise<unknown>;
+	},
+	onTransactionObject: boolean,
 	interference: Interference,
 	acknowledged: string[],
 ): Promise<string> {
@@ -302,6 +318,10 @@ async function interfere(
 				await on.execute("ROLLBACK");
 				return "rolled back";
 			case "replace":
+				if (onTransactionObject && on.executeMultiple) {
+					await on.executeMultiple("ROLLBACK; BEGIN");
+					return "rolled back and began in one call";
+				}
 				await on.execute("ROLLBACK");
 				await on.execute("BEGIN");
 				return "rolled back and began";
@@ -331,8 +351,10 @@ async function runPoint(
 		fired = true;
 		const open = retained.held.transaction;
 		inRolebookTransaction = open !== undefined && !open.closed;
-		const on = target === "transaction object" && open && !open.closed ? open : retained.client;
-		answer = await interfere(on, interference, acknowledged);
+		const onTransactionObject =
+			target === "transaction object" && open !== undefined && !open.closed;
+		const on = onTransactionObject && open ? open : retained.client;
+		answer = await interfere(on, onTransactionObject, interference, acknowledged);
 	};
 	let statements = 0;
 	if (mode === "statement")
@@ -459,13 +481,16 @@ for (const target of TARGETS)
 								violations.push(`${mode} ${point}: ${violation} (${result.outcome})`);
 							if (result.limit) limits[result.limit] = (limits[result.limit] ?? 0) + 1;
 						}
-					summary[`libsql ${target} ${command} ${interference}`] = { points, limits };
+					summary[`libsql ${target} ${command} ${interference}`] = {
+						points,
+						limits,
+					};
 					expect(violations).toEqual([]);
 					expect(points.statement).toBeGreaterThan(5);
 					expect(points.microtask).toBeGreaterThan(5);
 					// The known limits occur where they are stated, and only there.
 					if (target === "transaction object") {
-						expect(limits.replace).toBeUndefined();
+						if (interference === "replace") expect(limits.replace ?? 0).toBeGreaterThan(0);
 						if (interference === "write")
 							expect(limits["joined write lost"] ?? 0).toBeGreaterThan(0);
 						if (interference === "commit")
