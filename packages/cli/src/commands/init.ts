@@ -2,7 +2,6 @@ import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { link, lstat, mkdir, open, realpath, rm } from "node:fs/promises";
 import { basename, dirname, join, posix, relative, resolve } from "node:path";
-import semver from "semver";
 import { booleanFlag, noPositionals, parseArgs, stringFlag, usage } from "../args.js";
 import { CliError, type CliIo, EXIT } from "../io.js";
 import { emit } from "../output.js";
@@ -541,6 +540,8 @@ async function checkSqliteAdapter(root: string, manifest: Manifest): Promise<str
 	const required = PACKAGE_RANGES[name] as string;
 	const ranges = everyDeclaredRange(manifest)[name];
 	if (!ranges) return undefined;
+	// Loaded only here, as pg is: the CLI starts where only it and its Rolebook packages are installed.
+	const { default: semver } = await import("semver");
 	const refuse = (found: string) =>
 		new CliError(
 			"INCOMPATIBLE_SHARING_SQLITE",
