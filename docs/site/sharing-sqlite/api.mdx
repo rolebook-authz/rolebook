@@ -1150,8 +1150,10 @@ type SqlRow = Readonly<Record<string, unknown>>;
 type SqlValue = string | number | bigint | boolean | null | Uint8Array;
 ```
 
-The bun:sqlite executor binds a boolean as the INTEGER `1` or `0`, and refuses any other value with
-`SqliteStatementInputError` before anything runs.
+The bun:sqlite executor and the worker executor bind a boolean as the INTEGER `1` or `0`. They throw
+`SqliteStatementInputError` before anything runs for any other value, for a bigint outside the signed
+64-bit range SQLite stores (`-9223372036854775808` to `9223372036854775807`), and for a `Uint8Array`
+whose buffer is detached or out of bounds.
 
 ### `asImmediateSqliteTransaction`
 
@@ -1312,10 +1314,14 @@ Creates the executor on a connection that only it uses: see [Executors](/docs/sh
 With a path, Rolebook opens the file with bun:sqlite itself (WAL for a file, `synchronous = FULL`,
 foreign keys on); only the exact string `":memory:"` opens an in-memory database. With a function, it
 calls the function once, and the function must return a newly opened connection that nothing else
-holds. Its asynchronous `close()` drains queued operations and closes the connection.
+holds. It turns foreign keys on (unless `enableForeignKeys: false`) and checks `busy_timeout`, and sets
+nothing else: WAL mode, `synchronous` and other connection settings are the application's job in that
+form. Its asynchronous `close()` lets the call already running finish, rejects every queued and later call with "SQLite executor is closed", and closes the connection.
 
 It throws, before running anything: `SqliteExecutorSourceError` for a connection object (the form that
-accepted the application's connection is removed in 2.0.0) or a factory result without `close()`;
+accepted the application's connection is removed in 2.0.0), any other source that is neither a string
+nor a function, a class passed instead of a function that calls it, or a factory result without
+`close()`;
 `SqliteDatabasePathError` for a refused path; `SqliteExecutorOptionsError` for an option outside the
 form's list; `BunSqliteUnavailableError` for the path form where bun:sqlite cannot be loaded; and a
 `TypeError` for a connection whose `inTransaction` is not a boolean (on node:sqlite, map it from
@@ -1356,7 +1362,7 @@ A `BunSqliteDatabaseLike` handle with a synchronous `close()` method, returned b
 
 ### `OwnedExecutor`
 
-A `ParameterizedSqliteExecutor` with an asynchronous `close(): Promise<void>` method that drains in-flight work and closes its private database connection.
+A `ParameterizedSqliteExecutor` with an asynchronous `close(): Promise<void>` method that lets the call already running finish, rejects every queued and later call with "SQLite executor is closed", and closes its private database connection.
 
 ### `BunSqlitePathOptions`
 
@@ -1434,7 +1440,8 @@ never creates, converts or migrates it, and any other encoding or journal mode f
 `QueryConfigurationError`. Each worker turns `PRAGMA foreign_keys` on and sets `PRAGMA synchronous = FULL`. It keeps the whole
 [`ParameterizedSqliteExecutor`](#parameterizedsqliteexecutor) contract: deferred and immediate
 transactions, sticky rollback after a caught SQL error, nested and finished transactions refused,
-and `SqliteCommitOutcomeUnknownError` for a `COMMIT` whose outcome is unknown. `query()` refuses
+and `SqliteCommitOutcomeUnknownError` for a `COMMIT` whose outcome is unknown. Values follow [`SqlValue`](#sqlvalue): a boolean is bound as the INTEGER `1` or `0`, and
+anything else throws `SqliteStatementInputError`. `query()` refuses
 transaction-control statements, and connection settings, `ATTACH` and temporary tables apply to one
 pooled connection only. One message is capped at 2 MiB of UTF-8 in each direction; an oversized
 request or result fails with `code: "QUERY_UNAVAILABLE"`, and a writing statement outside a
@@ -1954,7 +1961,7 @@ class SqliteStatementInputError extends TypeError {
 ```
 
 A statement's SQL is not a string, or its values are not an array of strings, numbers, bigints,
-booleans, `null`s and `Uint8Array`s held as plain elements (no holes, no getters). Nothing ran. Inside a
+booleans, `null`s and `Uint8Array`s held as plain elements (no holes, no getters), or a value is a bigint outside the signed 64-bit range SQLite stores (from `-9223372036854775808` to `9223372036854775807`), a `Uint8Array` whose buffer is detached or out of bounds. Nothing ran. Inside a
 transaction it fails the transaction like any failed statement.
 
 ### `SqliteExecutorSourceError`
@@ -1966,8 +1973,10 @@ class SqliteExecutorSourceError extends TypeError {
 }
 ```
 
-`createBunSqliteExecutor` was given a connection object (pass a path or a function that opens a new
-connection), or its factory returned something without `close()`. Nothing ran.
+`createBunSqliteExecutor` was given something other than a path (a string) or a function that opens
+a new connection: a connection object, `null`, `undefined`, a number, a boolean, or a class such as
+`Database` itself (pass `() => new Database("app.db")`), or its factory returned something without
+`close()`. The message says which forms to use. A factory that throws keeps its own error. Nothing ran.
 
 ### `SqliteDatabasePathError`
 
@@ -1980,7 +1989,8 @@ class SqliteDatabasePathError extends TypeError {
 
 The path form's path was refused: not a string, empty or whitespace only, with leading or trailing
 whitespace or a control character, a URI, a network path, or a name starting with `:` other than the
-exact `":memory:"`. Nothing was opened.
+exact `":memory:"`. A relative file name with a colon reads as a URI scheme (`db:prod.sqlite`): prefix it
+with `./` (`./db:prod.sqlite`). Nothing was opened.
 
 ### `SqliteExecutorOptionsError`
 

@@ -126,10 +126,13 @@ import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
 const executor = createBunSqliteExecutor("app.db");
 
 // Factory form (any driver with bun:sqlite's shape): the function must open a NEW connection
-// that nothing else holds. Rolebook calls it once, when the executor is created.
+// that nothing else holds. Rolebook calls it once, when the executor is created. It turns
+// foreign keys on and checks busy_timeout, but sets nothing else: WAL mode, synchronous and any
+// other connection setting are the application's job in this form.
 // const executor = createBunSqliteExecutor(() => new Database("app.db"));
 
-// At shutdown: drains queued work and closes the connection.
+// At shutdown: the call already running finishes, queued and later calls are rejected with
+// "SQLite executor is closed", and the connection closes.
 await executor.close();
 ```
 
@@ -241,7 +244,8 @@ copy, before any of its checks: no getter, iterator or other code of the caller 
 checks and the statement. A boolean is bound as the INTEGER `1` or `0` on every driver. Anything else
 throws `SqliteStatementInputError` and nothing runs: `undefined`, a `Date` (pass
 `date.toISOString()` or a number), an `ArrayBuffer`, other typed arrays, an object of named
-parameters, a nested array, an array with holes or getters. Inside a transaction that error fails
+parameters, a nested array, an array with holes or getters, a bigint outside the signed 64-bit range
+SQLite stores, a `Uint8Array` whose buffer is detached. Inside a transaction that error fails
 the transaction like any failed statement.
 
 ### What the executor checks
@@ -306,12 +310,16 @@ libSQL): a closing connection of one copy can delete the WAL files the other sti
 Versions before 2.0.0 accepted the application's own connection object. That form is removed in 2.0.0: it throws
 `SqliteExecutorSourceError` when the executor is created, and nothing runs.
 
+Before, one Database for the application and Rolebook:
+
 ```ts no-check
-// Before: one Database for the application and Rolebook.
 const database = new Database("app.db");
 const executor = createBunSqliteExecutor(database);
+```
 
-// After: Rolebook opens its own connection; the application keeps `database` for itself.
+After, Rolebook opens its own connection and the application keeps `database` for itself:
+
+```ts no-check
 const database = new Database("app.db");
 const executor = createBunSqliteExecutor("app.db");
 ```

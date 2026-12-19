@@ -27,7 +27,8 @@ import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
 // Rolebook opens app.db on a connection only it uses (WAL, foreign keys on). Your application
 // opens its own connection for its own statements.
 const executor = createBunSqliteExecutor("app.db");
-// At shutdown, await executor.close() to drain queued work and close that connection.
+// At shutdown, await executor.close(): the call already running finishes, queued and later calls
+// are rejected with "SQLite executor is closed", and the connection closes.
 
 const resource = {
   resourceType: "project",
@@ -88,7 +89,8 @@ table locks surface as `SQLITE_LOCKED_SHAREDCACHE`, which is retried).
 `ParameterizedSqliteExecutor` has two methods:
 
 - `query(sql, values)` runs one statement with anonymous `?` parameters and returns `{ rows,
-  rowCount }`. Values are strings, numbers, bigints, `null`, or `Uint8Array`. Every statement the
+  rowCount }`. Values are strings, numbers, bigints, booleans (bound as the INTEGER 1 or 0), `null`, or
+  `Uint8Array`. Every statement the
   package sends is a single statement, so drivers whose `prepare()` accepts only one work unchanged.
 - `transaction({ behavior }, operation)` runs `operation` on one connection between `BEGIN
   IMMEDIATE` (for `behavior: "immediate"`) or `BEGIN DEFERRED` (for `"deferred"`) and `COMMIT`,
@@ -124,7 +126,9 @@ memory, and a path that is empty, padded with whitespace, a URI or a network pat
 (`{ create }` for a path; `{ enableForeignKeys, allowBusyTimeout }` for a function) and throw
 `SqliteExecutorOptionsError` for anything else. Passing a connection object throws
 `SqliteExecutorSourceError`: that form, which let the application keep the connection, is removed.
-`close()` drains queued work and closes the connection.
+`close()` lets the call already running finish, rejects every queued and later call with "SQLite executor is closed", and closes the connection. The function form turns foreign keys on (unless
+`enableForeignKeys: false`) and checks `busy_timeout`, but sets nothing else: WAL mode, `synchronous`
+and any other connection setting are the application's job in that form.
 
 A connection of its own has two costs. Your application's writes contend with Rolebook's: a write of
 yours that meets an open sharing write transaction fails with `SQLITE_BUSY` (retry it, for example
@@ -139,7 +143,8 @@ The executor queues every statement and transaction on its connection behind the
 progress, and fails fast instead of deadlocking when code inside a transaction calls the outer
 executor. SQL must be a string and values an array of strings, numbers, bigints, booleans (bound as
 the INTEGER 1 or 0), nulls and `Uint8Array`s; they are copied once before any check, and anything
-else (`undefined`, a `Date`, an object of named parameters, holes, getters) throws
+else (`undefined`, a `Date`, an object of named parameters, holes, getters, a bigint outside the
+signed 64-bit range, a `Uint8Array` over a detached buffer) throws
 `SqliteStatementInputError` before anything runs. It prepares a new statement for every call with `database.prepare()` and
 finalizes it after its one run. It never uses bun's `Database.query()` cache: a cached statement
 keeps the column names it read on its first run, so after an `ALTER TABLE` on any connection,
