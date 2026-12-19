@@ -42,6 +42,8 @@ describe("SQLite query worker protocol", () => {
 			"/var/./app.db",
 			"/var//app.db",
 			"/var/data/",
+			"/var/data/app.db ",
+			"/var/data/app.db\u00a0",
 			"/var/app\u0000.db",
 			"/var/app\n.db",
 			"/var/app\u007f.db",

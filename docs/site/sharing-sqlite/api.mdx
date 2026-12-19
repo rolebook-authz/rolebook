@@ -1321,8 +1321,7 @@ form. Its asynchronous `close()` lets the call already running finish, rejects e
 
 It throws, before running anything: `SqliteExecutorSourceError` for a connection object (the form that
 accepted the application's connection is removed in 2.0.0), any other source that is neither a string
-nor a function, a class passed instead of a function that calls it, or a factory result without
-`close()`;
+nor a function, a class passed instead of a function that calls it, a factory result without `close()`, or a factory that returns a promise;
 `SqliteDatabasePathError` for a refused path; `SqliteExecutorOptionsError` for an option outside the
 form's list; `BunSqliteUnavailableError` for the path form where bun:sqlite cannot be loaded; and a
 `TypeError` for a connection whose `inTransaction` is not a boolean (on node:sqlite, map it from
@@ -1434,10 +1433,10 @@ running a fixed module shipped in this package and receiving only SQL text and b
 synchronous bun:sqlite call cannot be stopped by a timer in the thread that runs it; here a query
 page's deadline answers at once while the page's worker is terminated, which takes effect when its
 SQLite call returns.
-`filename` is an absolute local path in canonical form
+`filename` is an absolute local path in canonical form with no leading or trailing whitespace
 (URIs, `:memory:`, relative paths and `//` or UNC network roots are refused), and `maxConnections` an
 integer from 1 to 32 (default 4). Invalid options throw `QueryConfigurationError`. Construction does
-no I/O; workers start when work needs them.
+no I/O; workers start when work needs them. Each worker verifies that SQLite opened the requested main file. A mismatch raises `QueryConfigurationError`.
 
 The file must already exist with `PRAGMA encoding` UTF-8 and `PRAGMA journal_mode` WAL: a worker
 never creates, converts or migrates it, and any other encoding or journal mode fails with
@@ -1514,7 +1513,9 @@ function createLibsqlExecutor(open: () => Client): OwnedLibsqlExecutor;
 
 An executor over a **local, file-backed** `@libsql/client` that only it uses. On first use, a main
 database without a file (`:memory:` or `file::memory:`) raises a `TypeError` and retires the executor
-before application work. The factory `open`
+before application work. Resolve the file URL once at startup and use the same absolute URL for
+the application client. A relative URL requires a stable working directory throughout both clients’
+lifetimes, including reconnects. The factory `open`
 is called once and must return a newly created client that nothing else holds. Passing a client
 object (the form accepted before 2.0.0), or a function that returns something other than an object, throws
 `SqliteExecutorSourceError`; a client whose executor was retired throws `SqliteExecutorRetiredError`;
@@ -2049,7 +2050,8 @@ class SqliteExecutorSourceError extends TypeError {
 `createBunSqliteExecutor` was given something other than a path (a string) or a function that opens
 a new connection: a connection object, `null`, `undefined`, a number, a boolean, or a class such as
 `Database` itself (pass `() => new Database("app.db")`), or its factory returned something without
-`close()`. The message says which forms to use. A factory that throws keeps its own error. Nothing ran.
+`close()` or returned a promise. Rolebook observes the promise and closes any fresh connection it delivers.
+A synchronous exception from the factory propagates to the caller.
 
 ### `SqliteDatabasePathError`
 

@@ -55,17 +55,25 @@ const adapter = createSqliteSharingAdapter({
 With libSQL, build the executor from a local-file client instead:
 
 ```ts
+import { pathToFileURL } from "node:url";
 import { createClient } from "@libsql/client";
 import { createLibsqlExecutor } from "@rolebook/sharing-sqlite/libsql";
 
-// The function creates a client that only the executor uses; Rolebook calls it once.
-const executor = createLibsqlExecutor(() => createClient({ url: "file:app.db" }));
+// Resolve the filename once at startup. Both clients use the same absolute URL.
+const url = pathToFileURL("app.db").href;
+const applicationClient = createClient({ url });
+const executor = createLibsqlExecutor(() => createClient({ url }));
 await executor.query("PRAGMA journal_mode = WAL");
+
+// At shutdown, close each client through its owner.
+await executor.close();
+applicationClient.close();
 ```
 
 Use `@libsql/client` 0.17.x and a local file. On first use, a main database without a file
 (including `:memory:` or `file::memory:`) raises a `TypeError` and retires the executor. A transaction
 takes over the client's connection, so the next connection would see a new in-memory database.
+If you use a relative file URL, keep the process working directory fixed for the lifetime of both clients. libSQL can reopen the configured path after a transaction or during reconnect.
 Your application creates a separate client using the same SQLite library instance in that process. Passing a client object (accepted
 before 2.0.0) throws
 `SqliteExecutorSourceError`. `close()` lets the calls already running finish, rejects queued and later
@@ -293,10 +301,10 @@ const executor = createBunSqliteQueryExecutor({ filename: "/var/lib/app/app.db",
 await executor.close();
 ```
 
-- `filename` is an absolute local path in canonical form; URIs, `:memory:`, relative paths and
+- `filename` must be an absolute local path in canonical form with no leading or trailing whitespace; URIs, `:memory:`, relative paths and
   `//` or UNC network roots are refused. `maxConnections` is an integer from 1 to 32 (default 4).
   Invalid options throw `QueryConfigurationError` (`code: "QUERY_CONFIGURATION_INVALID"`).
-  Construction does no I/O; workers start when work needs them.
+  Construction does no I/O; workers start when work needs them. Each worker verifies that SQLite opened the requested main file. A mismatch raises `QueryConfigurationError`.
 - The database file must already exist with `PRAGMA encoding` UTF-8 and `PRAGMA journal_mode`
   WAL. A worker never creates, converts or migrates the file; any other encoding or journal mode
   fails with `QueryConfigurationError`. Each worker turns `PRAGMA foreign_keys` on and sets

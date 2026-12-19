@@ -1,7 +1,9 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
 	BunSqliteUnavailableError,
 	type BunSqlitePathOptions,
@@ -26,6 +28,13 @@ const executors: OwnedExecutor[] = [];
 afterEach(async () => {
 	for (const executor of executors.splice(0)) await executor.close();
 	for (const directory of directories.splice(0)) directory.dispose();
+});
+
+test("refuses async factories synchronously and cleans up their settlements under Bun", () => {
+	execFileSync(process.execPath, [
+		fileURLToPath(new URL("./fixtures/async-sqlite-factory.mjs", import.meta.url)),
+		new URL("../src/bun.ts", import.meta.url).href,
+	]);
 });
 
 function scratch() {
@@ -165,6 +174,22 @@ describe("path form: what is refused", () => {
 			throw failure;
 		}).bind(null);
 		expect(thrown(() => createBunSqliteExecutor(bound))).toBe(failure);
+	});
+
+	test("a refused pending factory closes the connection when it eventually arrives", async () => {
+		const pending = Promise.withResolvers<{ close(): Promise<void> }>();
+		expect(() => createBunSqliteExecutor(() => pending.promise as never)).toThrow(
+			SqliteExecutorSourceError,
+		);
+		let closes = 0;
+		pending.resolve({
+			async close() {
+				closes++;
+				throw new Error("close failed");
+			},
+		});
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		expect(closes).toBe(1);
 	});
 
 	test("a scheme-like name says to prefix a relative file name with ./, and ./ opens it", () => {

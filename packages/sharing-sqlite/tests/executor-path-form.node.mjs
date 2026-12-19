@@ -2,11 +2,13 @@
 // works with node:sqlite, and the path form throws BunSqliteUnavailableError before opening
 // anything. Needs a build (`bun run build && bun run test:node`).
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import {
 	BunSqliteUnavailableError,
 	createBunSqliteExecutor,
@@ -14,6 +16,13 @@ import {
 	SqliteExecutorSourceError,
 } from "../dist/bun.js";
 import { nodeSqliteHandle } from "./fixtures/executor-ownership.mjs";
+
+test("refuses async factories synchronously and cleans up their settlements under Node", () => {
+	execFileSync(process.execPath, [
+		fileURLToPath(new URL("./fixtures/async-sqlite-factory.mjs", import.meta.url)),
+		new URL("../dist/bun.js", import.meta.url).href,
+	]);
+});
 
 test(`Node ${process.version}: the factory form works without bun:sqlite`, async () => {
 	const executor = createBunSqliteExecutor(() => nodeSqliteHandle(new DatabaseSync(":memory:")));

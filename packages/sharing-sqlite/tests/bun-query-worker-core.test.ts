@@ -168,6 +168,32 @@ describe("SQLite query worker provisioning", () => {
 		}
 	});
 
+	test("checks the filename before opening and verifies the main file before reporting ready", () => {
+		const requested = database();
+		const other = database();
+		let opens = 0;
+		let closes = 0;
+		class WrongFile extends BunDatabase {
+			constructor() {
+				super(other.filename, { readwrite: true, create: false });
+				opens++;
+			}
+			override close() {
+				closes++;
+				super.close();
+			}
+		}
+		for (const filename of [`${requested.filename} `, requested.filename]) {
+			const session = createQueryWorkerSession(WrongFile, filename);
+			expect(decodeWorkerReady(session.readyMessage)).toEqual({
+				type: "provision_failed",
+				error: undefined,
+			});
+			expect(opens).toBe(filename === requested.filename ? 1 : 0);
+			expect(closes).toBe(opens);
+		}
+	});
+
 	test("reports a busy database as its driver error and closes the connection", () => {
 		const file = database();
 		let closed = 0;

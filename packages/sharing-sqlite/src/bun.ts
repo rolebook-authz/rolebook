@@ -222,6 +222,23 @@ export function createBunSqliteExecutor(source: unknown, options?: unknown): Own
 			throw error;
 		}
 		if (
+			owned !== null &&
+			(typeof owned === "object" || typeof owned === "function") &&
+			typeof (owned as { then?: unknown }).then === "function"
+		) {
+			// A refused factory can still deliver a fresh connection after this call returns.
+			Promise.resolve(owned)
+				.then((resolved: unknown) => {
+					const database = resolved as OwnedDatabase | undefined;
+					if (database && !queues.has(database) && !retired.has(database))
+						return database.close?.();
+				})
+				.catch(() => undefined);
+			throw new SqliteExecutorSourceError(
+				"The factory passed to createBunSqliteExecutor must return the new connection synchronously. Remove async or await from the factory.",
+			);
+		}
+		if (
 			typeof owned !== "object" ||
 			owned === null ||
 			typeof (owned as { close?: unknown }).close !== "function"

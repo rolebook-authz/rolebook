@@ -11,7 +11,8 @@ change, durable receipt and outbox event atomically in the same local database.
 This slice supports local SQLite through `createBunSqliteExecutor()` from
 `@rolebook/sharing-sqlite/bun` and `createLibsqlExecutor()` from
 `@rolebook/sharing-sqlite/libsql` with a local file-backed client created for the executor alone
-(`createLibsqlExecutor(() => createClient({ url: "file:app.db" }))`). libSQL `:memory:` is unsupported because its
+(`createLibsqlExecutor(() => createClient({ url }))`). Use the same absolute file URL for both clients,
+as shown in [the libSQL setup](/docs/sharing-sqlite#with-libsql). libSQL `:memory:` is unsupported because its
 transaction connection lifecycle does not preserve one database across transactions. Remote libSQL transports and caller-owned transactions are not
 accepted as equivalent authority. The worker-backed `createBunSqliteQueryExecutor()` from
 `@rolebook/sharing-sqlite/bun-query`, which [named authorized queries](/docs/sharing/authorized-queries)

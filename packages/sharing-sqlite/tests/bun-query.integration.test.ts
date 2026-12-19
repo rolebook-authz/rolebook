@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, symlinkSync } from "node:fs";
+import { existsSync, renameSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { QueryConfigurationError } from "@rolebook/sharing/internal/transaction-runtime";
 import {
@@ -394,6 +394,30 @@ describe("ordinary immediate writer queue", () => {
 });
 
 describe("worker executor on real worker threads", () => {
+	test("refuses a space-suffixed filename before opening a worker, whether the file exists or not", async () => {
+		const neighbor = file([
+			"CREATE TABLE marker (v TEXT)",
+			"INSERT INTO marker VALUES ('neighbor')",
+		]);
+		const suffixed = `${neighbor.filename} `;
+		expect(existsSync(suffixed)).toBe(false);
+		expect(() => createBunSqliteQueryExecutor({ filename: suffixed })).toThrow(
+			QueryConfigurationError,
+		);
+		const distinct = file([
+			"CREATE TABLE marker (v TEXT)",
+			"INSERT INTO marker VALUES ('distinct')",
+		]);
+		renameSync(distinct.filename, suffixed);
+		expect(() => createBunSqliteQueryExecutor({ filename: suffixed })).toThrow(
+			QueryConfigurationError,
+		);
+		const { executor } = open(neighbor.filename);
+		expect((await executor.query("SELECT v FROM marker")).rows).toEqual([{ v: "neighbor" }]);
+		renameSync(suffixed, distinct.filename);
+		expect(distinct.connect().query("SELECT v FROM marker").get()).toEqual({ v: "distinct" });
+	});
+
 	test(
 		"provisioning refuses a UTF-16, non-WAL or missing database without changing it",
 		async () => {
