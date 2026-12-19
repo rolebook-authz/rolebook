@@ -1502,7 +1502,7 @@ describe("init at a terminal", () => {
 		expect(result.stdout).toContain("lib/authz/identity.ts  would create");
 		expect(result.stdout).toContain("lib/authz/identity.ts  created");
 		expect(result.ran.map((exec) => exec.args[0])).toEqual(["add", "add"]);
-		expect(readFileSync(join(dir, "lib/authz/projection.ts"), "utf8")).toContain(
+		expect(readFileSync(join(dir, "lib/authz/identity.ts"), "utf8")).toContain(
 			"createWorkOSSqliteIdentityProjectionKit",
 		);
 	});
