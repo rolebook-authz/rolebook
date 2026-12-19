@@ -403,53 +403,8 @@ export async function publishRelease(options: PublishOptions): Promise<PublishOu
 		`Verified ${artifacts.length} tarballs against release-plan.json (${options.expectedSha}, dryRun=${String(options.dryRun)}).`,
 	);
 
-	const published: string[] = [];
-	const skipped: string[] = [];
-
-	for (const artifact of artifacts) {
-		const spec = `${artifact.name}@${artifact.version}`;
-		const lookup = classifyRegistryIntegrityLookup(
-			run(
-				npmCommand,
-				["view", spec, "dist.integrity", "--json", "--registry", NPM_REGISTRY_URL],
-				env,
-			),
-			spec,
-		);
-		if (lookup.kind === "present") {
-			if (lookup.integrity !== artifact.integrity) {
-				throw new Error(
-					`npm-publish refused: ${spec} is already on npm with different dist.integrity (registry=${lookup.integrity}, local=${artifact.integrity})`,
-				);
-			}
-			log(`SKIP ${spec} (already published with matching dist.integrity)`);
-			skipped.push(spec);
-			continue;
-		}
-		const publishArgs = [
-			"publish",
-			artifact.tarballPath,
-			"--registry",
-			NPM_REGISTRY_URL,
-			"--tag",
-			"latest",
-			"--access",
-			"public",
-			"--ignore-scripts",
-			...(options.dryRun ? ["--dry-run"] : ["--provenance"]),
-		];
-		const publishResult = run(npmCommand, publishArgs, env);
-		if (publishResult.status !== 0) {
-			throw new Error(
-				`npm-publish failed for ${spec} (exit ${publishResult.status}):\n${publishResult.stdout}\n${publishResult.stderr}`,
-			);
-		}
-		log(`${options.dryRun ? "DRY-RUN OK" : "PUBLISHED"} ${spec}`);
-		published.push(spec);
-	}
-
-	if (!options.dryRun) {
-		const pending = new Set(artifacts);
+	const verifyVisible = async (batch: readonly VerifiedArtifact[]) => {
+		const pending = new Set(batch);
 		const wait = options.wait ?? delay;
 		const view = (spec: string, field: string) =>
 			run(
@@ -473,6 +428,59 @@ export async function publishRelease(options: PublishOptions): Promise<PublishOu
 			throw new Error(
 				`npm-publish verification timed out after ${verificationDelaysMs.length} checks: ${reasons.join("; ")}`,
 			);
+	};
+
+	const published: string[] = [];
+	const skipped: string[] = [];
+
+	for (const [index, artifact] of artifacts.entries()) {
+		const spec = `${artifact.name}@${artifact.version}`;
+		const lookup = classifyRegistryIntegrityLookup(
+			run(
+				npmCommand,
+				["view", spec, "dist.integrity", "--json", "--registry", NPM_REGISTRY_URL],
+				env,
+			),
+			spec,
+		);
+		if (lookup.kind === "present") {
+			if (lookup.integrity !== artifact.integrity) {
+				throw new Error(
+					`npm-publish refused: ${spec} is already on npm with different dist.integrity (registry=${lookup.integrity}, local=${artifact.integrity})`,
+				);
+			}
+			log(`SKIP ${spec} (already published with matching dist.integrity)`);
+			skipped.push(spec);
+			continue;
+		}
+		// A successful upload can precede registry visibility. Before exposing the
+		// CLI, verify its co-released recipe packages, including those skipped on resume.
+		if (!options.dryRun && artifact.name === "@rolebook/cli")
+			await verifyVisible(artifacts.slice(0, index));
+		const publishArgs = [
+			"publish",
+			artifact.tarballPath,
+			"--registry",
+			NPM_REGISTRY_URL,
+			"--tag",
+			"latest",
+			"--access",
+			"public",
+			"--ignore-scripts",
+			...(options.dryRun ? ["--dry-run"] : ["--provenance"]),
+		];
+		const publishResult = run(npmCommand, publishArgs, env);
+		if (publishResult.status !== 0) {
+			throw new Error(
+				`npm-publish failed for ${spec} (exit ${publishResult.status}):\n${publishResult.stdout}\n${publishResult.stderr}`,
+			);
+		}
+		log(`${options.dryRun ? "DRY-RUN OK" : "PUBLISHED"} ${spec}`);
+		published.push(spec);
+	}
+
+	if (!options.dryRun) {
+		await verifyVisible(artifacts);
 		log(`Verified dist.integrity and dist-tags.latest for all ${artifacts.length} packages.`);
 	}
 

@@ -35,13 +35,14 @@ export function withinIpcCap(text: string): boolean {
 /**
  * An absolute local file path in canonical form: no URI, no `:memory:` or empty (temporary)
  * database, no relative path, no `.`/`..` or repeated separators, no UNC or `//` network root, and
- * no control characters.
+ * no control characters or surrounding whitespace (bun:sqlite trims the filename).
  */
 export function isQueryDatabaseFilename(value: unknown): value is string {
 	return (
 		typeof value === "string" &&
 		value.length > 0 &&
 		value.length <= MAX_FILENAME_LENGTH &&
+		value.trim() === value &&
 		!CONTROL_CHARACTER.test(value) &&
 		!/^file:/i.test(value) &&
 		!value.startsWith("//") &&

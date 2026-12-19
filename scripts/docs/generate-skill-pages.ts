@@ -82,7 +82,7 @@ function requirementRow(manifest: Manifest, id: string): string {
 	return `\`${requirement.package}\` \`${requirement.range}\``;
 }
 
-function skillPage(manifest: Manifest, name: string, entry: SkillEntry): string {
+export function skillPage(manifest: Manifest, name: string, entry: SkillEntry): string {
 	const file = join(SKILLS, "src", name, "SKILL.md");
 	if (!existsSync(file))
 		throw new Error(`skills/manifest.json lists ${name}, but ${file} does not exist`);
@@ -96,6 +96,14 @@ function skillPage(manifest: Manifest, name: string, entry: SkillEntry): string 
 			: []),
 		...(existsSync(join(SKILLS, "shared", "security-rules.md")) ? ["security-rules.md"] : []),
 	].sort();
+	const ids = [...entry.requires, ...entry.requiresAny.flat()];
+	const row = (id: string) => {
+		const base = requirementRow(manifest, id);
+		const sqlite = manifest.requirements[id]?.sqliteRange;
+		return sqlite && ids.includes("sharing-sqlite")
+			? `${base} with PostgreSQL, \`${sqlite}\` with SQLite`
+			: base;
+	};
 	const lines = [
 		"---",
 		`title: ${JSON.stringify(entry.title)}`,
@@ -112,10 +120,8 @@ function skillPage(manifest: Manifest, name: string, entry: SkillEntry): string 
 		"",
 		"| Requirement | Package and supported versions |",
 		"| --- | --- |",
-		...entry.requires.map((id) => `| Always | ${requirementRow(manifest, id)} |`),
-		...entry.requiresAny.map(
-			(group) => `| One of | ${group.map((id) => requirementRow(manifest, id)).join(", ")} |`,
-		),
+		...entry.requires.map((id) => `| Always | ${row(id)} |`),
+		...entry.requiresAny.map((group) => `| One of | ${group.map(row).join(", ")} |`),
 		"",
 		"The skill checks the installed versions against these ranges before it uses each part, and stops rather than up- or downgrading without your consent.",
 		"",
@@ -142,7 +148,7 @@ function skillPage(manifest: Manifest, name: string, entry: SkillEntry): string 
 	return `${lines.join("\n")}\n`;
 }
 
-function indexPage(manifest: Manifest, names: readonly string[]): string {
+export function indexPage(manifest: Manifest, names: readonly string[]): string {
 	const repository = manifest.bundle.repository.replace(/^https:\/\/github\.com\//, "");
 	const readme = readFileSync(join(SKILLS, "public", "README.md"), "utf8").replaceAll(
 		"{{repo}}",
@@ -213,4 +219,4 @@ function main(): void {
 	console.log(`Generated ${names.length} skill page(s) in docs/site/agents/skills.`);
 }
 
-main();
+if (import.meta.main) main();

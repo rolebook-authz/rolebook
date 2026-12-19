@@ -203,7 +203,15 @@ bun run release:prepare -- --out release-prep
 checks `bun.lock` with `check-manifest-lock.ts`, builds, packs, and writes `release.patch`,
 `release-plan.json`, and tarball digests under `--out`. It builds Core and every workspace the
 released packages depend on, released or not, in dependency order inside the copy, using the same
-task graph as `bun run workspaces`. Workspace packages resolve to the copy, so no build reads the
+task graph as `bun run workspaces`. For a SQLite major release, the artifact list moves the
+adapter behind consecutive companions that widen their SQLite peer range and still accept
+the previous adapter version. This lets users install those companions before upgrading
+SQLite. The CLI goes last so that the packages
+its recipes install, including optional integrations, can be verified before the CLI becomes
+`latest`. Before uploading the CLI, the publisher checks the integrity and `latest` tag
+of the preceding packages through npm, including those skipped on resume. A failed
+verification stops the upload. Wait for verification of the full set before announcements, deprecations, skills
+promotion or site updates. Workspace packages resolve to the copy, so no build reads the
 checkout's own `dist`. Third-party modules come from the checkout's install, so run `bun ci`
 first. It does not commit, tag, push, or
 publish. Discard that directory to roll back before publication. A version that has been
@@ -259,8 +267,8 @@ procedure. Never mix manual dispatches with an active coordinated release.
    tarball’s SHA-256 against `release-plan.json`, then compute its SHA-512 SRI and compare it with
    `npm view <name>@<version> dist.integrity`. If a version is still missing or its `latest` tag has not updated,
    the verifier repeats registry reads for pending packages only. It makes up to 11 checks with
-   increasing delays capped at one minute (7 minutes 15 seconds of scheduled waiting across the
-   release). A visible version with a different integrity hash fails immediately. After a visibility
+   increasing delays capped at one minute (up to 7 minutes 15 seconds of scheduled waiting
+   per verification phase, before the CLI upload and after the batch). A visible version with a different integrity hash fails immediately. After a visibility
    timeout, rerun the failed job to verify the original artifacts. The job skips versions already
    published with matching integrity.
 5. Tag the reviewed commit only after those versions match. Tags are not created by

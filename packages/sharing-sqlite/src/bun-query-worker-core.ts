@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import {
 	captureSqlError,
 	decodeWorkerRequest,
@@ -130,16 +131,22 @@ function sleepSync(milliseconds: number): void {
  * Inspect live connection settings without repairing drift. The executor checks the busy
  * timeout separately on the pinned worker before a write can wait for the lock.
  */
-function verifiedSettings(database: QueryWorkerDatabase): boolean {
+function verifiedSettings(database: QueryWorkerDatabase, requestedFilename?: string): boolean {
 	const main = readSetting(database, "SELECT file FROM pragma_database_list WHERE name = 'main'");
+	if (typeof main !== "string" || main.length === 0) return false;
+	// SQLite can report the target of a symlink. Compare real paths once at provisioning.
+	if (
+		requestedFilename !== undefined &&
+		main !== requestedFilename &&
+		realpathSync(main) !== realpathSync(requestedFilename)
+	)
+		return false;
 	return (
 		readSetting(database, "PRAGMA encoding") === "UTF-8" &&
 		readSetting(database, "PRAGMA journal_mode") === "wal" &&
 		readSetting(database, "PRAGMA foreign_keys") === 1 &&
 		readSetting(database, "PRAGMA synchronous") === 2 &&
-		readSetting(database, "PRAGMA main.query_only") === 0 &&
-		typeof main === "string" &&
-		main.length > 0
+		readSetting(database, "PRAGMA main.query_only") === 0
 	);
 }
 
@@ -168,7 +175,10 @@ function provision(
 			// Set these only at provisioning. Some SQLite builds default to NORMAL.
 			run(database, "PRAGMA foreign_keys = ON");
 			run(database, "PRAGMA synchronous = FULL");
-			if (verifiedSettings(database) && readSetting(database, "PRAGMA busy_timeout") === 0)
+			if (
+				verifiedSettings(database, filename) &&
+				readSetting(database, "PRAGMA busy_timeout") === 0
+			)
 				return { database };
 			database.close();
 			return { failure: undefined };

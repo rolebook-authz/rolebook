@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { open, readFile, mkdir, rmdir, unlink, realpath } from "node:fs/promises";
 import { resolve, join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import type {
 	PostgresResourceDescriptor,
@@ -546,6 +547,48 @@ const check = (id: string, ok: boolean, detail: string): DoctorCheck => ({
 });
 const SQLITE_MAGIC = "SQLite format 3\0";
 
+function sqliteResourceKeyMatches(
+	db: DatabaseSync,
+	resource: SqliteResourceDescriptor,
+	canonicalName: string,
+	quote: typeof import("@rolebook/sharing-sqlite").quoteIdentifier,
+) {
+	const indexes = db
+		.prepare(`SELECT name, "unique", partial FROM pragma_index_list(?, 'main')`)
+		.all(resource.table);
+	const keyInfo = db.prepare(
+		`SELECT name, coll, "desc" FROM pragma_index_xinfo(?, 'main') WHERE key = 1 ORDER BY seqno`,
+	);
+	const columns = [resource.tenantColumn, resource.idColumn];
+	const matches = (index: (typeof indexes)[number]) => {
+		if (index.unique !== 1 || index.partial !== 0 || typeof index.name !== "string") return false;
+		const keys = keyInfo.all(index.name);
+		return (
+			keys.length === columns.length &&
+			keys.every(
+				(key, i) =>
+					key.name === columns[i] && key.desc === 0 && String(key.coll).toUpperCase() === "BINARY",
+			)
+		);
+	};
+	// As in applyResourceSharingMigrations, a conflicting canonical index takes precedence.
+	const canonical = indexes.find((index) => String(index.name).toLowerCase() === canonicalName);
+	if (!(canonical ? matches(canonical) : indexes.some(matches))) return false;
+
+	// An index may override the declared column collation. UNION inherits the left column's
+	// collation even with no input rows. Of SQLite's built-ins, only BINARY keeps all three
+	// literals distinct. sqliteChecks verifies the connection's built-ins before reading the schema.
+	return columns.every(
+		(column) =>
+			db
+				.prepare(
+					`SELECT r.${quote([column])} FROM main.${quote([resource.table])} AS r WHERE 0
+UNION SELECT 'a' UNION SELECT 'A' UNION SELECT 'a '`,
+				)
+				.all().length === 3,
+	);
+}
+
 async function sqliteChecks(
 	config: Extract<StorageConfig, { dialect: "sqlite" }>,
 	dir: string,
@@ -571,6 +614,17 @@ async function sqliteChecks(
 	const target = cleanWal ? `${pathToFileURL(path).href}?mode=ro&immutable=1` : path;
 	const db = new DatabaseSync(target, { readOnly: true });
 	try {
+		// Once SQLite reads the schema, collation_list can include names declared in the file
+		// even if no implementation is registered. Check the fresh connection instead.
+		if (
+			db
+				.prepare("PRAGMA collation_list")
+				.all()
+				.some(({ name }) => !["BINARY", "NOCASE", "RTRIM"].includes(String(name)))
+		)
+			throw new Error(
+				"Cannot verify resource column collations with additional SQLite collations registered",
+			);
 		db.exec("BEGIN");
 		try {
 			const main = db
@@ -601,12 +655,21 @@ async function sqliteChecks(
 					/\bCREATE\s+(?:UNIQUE\s+)?(TABLE|TRIGGER|INDEX)\s+(?:IF NOT EXISTS\s+)?(?:(?:"main"|main)\.)?"?([a-zA-Z_][\w]*)"?/gi,
 				))
 					expected.add(`${(m[1] as string).toLowerCase()}.${m[2]}`);
+			let invalidKeys = 0;
+			for (const resource of config.resources) {
+				const name = `${sqlite.sharingTables(resource).owner}_resource_key`;
+				expected.delete(`index.${name}`);
+				if (!sqliteResourceKeyMatches(db, resource, name, sqlite.quoteIdentifier)) invalidKeys++;
+			}
 			const missing = [...expected].filter((name) => !objects.has(name));
+			const missingObjects = `${missing.length} required tables, triggers or indexes missing`;
 			checks.push(
 				check(
 					"db.catalog",
-					!missing.length,
-					`${missing.length} required tables, triggers or indexes missing`,
+					!missing.length && !invalidKeys,
+					invalidKeys
+						? `${missingObjects}. Missing or incompatible resource keys (${invalidKeys})`
+						: missingObjects,
 				),
 			);
 			return checks;

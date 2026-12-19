@@ -95,16 +95,20 @@ no acceptance can ever recheck the recipient.
 ## With libSQL
 
 ```ts
+import { pathToFileURL } from "node:url";
 import { createClient } from "@libsql/client";
 import { createLibsqlExecutor } from "@rolebook/sharing-sqlite/libsql";
 
-// The function creates a client that only the executor uses; Rolebook calls it once.
-const executor = createLibsqlExecutor(() => createClient({ url: "file:app.db" }));
+// Resolve the filename once at startup. Both clients use the same absolute URL.
+const url = pathToFileURL("app.db").href;
+const applicationClient = createClient({ url });
+const executor = createLibsqlExecutor(() => createClient({ url }));
 await executor.query("PRAGMA journal_mode = WAL");
 
 // At shutdown: the calls already running finish, queued and later calls are rejected with
 // "libSQL executor is closed", and the client closes.
 await executor.close();
+applicationClient.close();
 ```
 
 Use a **local file** with `@libsql/client` 0.17.x. On first use the executor checks
@@ -112,6 +116,7 @@ Use a **local file** with `@libsql/client` 0.17.x. On first use the executor che
 and `file::memory:`, with a `TypeError`. It retires before running application SQL.
 A local libSQL transaction takes over its connection, so another connection would see
 an empty in-memory database. Use a temporary file for tests.
+If you use a relative file URL, keep the process working directory fixed for the lifetime of both clients. libSQL can reopen the configured path after a transaction or during reconnect.
 
 Your application creates its own client through the same SQLite library instance for its own statements. Passing a client object
 (`createLibsqlExecutor(client)`, accepted before 2.0.0) throws `SqliteExecutorSourceError`: see
@@ -208,7 +213,9 @@ the executor is created.
 bun:sqlite's synchronous shape: `prepare(sql)` returning a **newly prepared** statement on every call
 (never a cached one: a cached statement keeps the column names it first read, so after an
 `ALTER TABLE` it would label values with the wrong columns), `inTransaction`, and `close()`. Options are
-a closed list too (any other key throws `SqliteExecutorOptionsError`):
+a closed list too (any other key throws `SqliteExecutorOptionsError`). A factory that returns a
+promise throws `SqliteExecutorSourceError` immediately. Rolebook handles the rejection or closes
+the fresh connection the promise delivers.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -367,11 +374,13 @@ use what the SDK exposes:
 
 - **`transaction()`** begins with `client.transaction()`. Inside it, the transaction's `closed` is the
   state the executor reads before and after each statement and before `COMMIT`, with the rules
-  and errors of [the table above](#what-the-executor-checks): another `COMMIT` or `ROLLBACK` on that
-  transaction is `SqliteTransactionEndedError`, a failing `ROLLBACK` is `SqliteCleanupFailedError`,
-  SQLite's own rollback after a failed statement leaves the executor usable (also when another of
-  its statements was issued in the same tick), and a `closed` that cannot be read, or is not a
-  boolean, is handled as an unreadable state. Immediately after a successful statement, a
+  and errors of [the table above](#what-the-executor-checks). Another `COMMIT` or `ROLLBACK` on that
+  transaction raises `SqliteTransactionEndedError`. A failing `ROLLBACK` raises `SqliteCleanupFailedError`.
+  SQLite's own rollback after a failed statement leaves the executor usable. A sibling statement
+  already sent can resolve even though its write rolls back. Once the executor observes the rollback,
+  it rejects subsequent siblings with the failing statement's error. The enclosing transaction rejects with that error too.
+  A `closed` value that cannot be read or is not a boolean is handled as an unreadable state.
+  Immediately after a successful statement, a
   `closed` value of `true` means `SqliteTransactionEndedError`. An unreadable value means
   `SqliteTransactionStateUnknownError`. In either case the executor retires and sends no
   further statements for that transaction, including queries started in the same JavaScript turn,

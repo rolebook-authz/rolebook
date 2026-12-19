@@ -2,10 +2,11 @@
 // connection (libsql-busy.test.ts runs the same cases under Bun) and the ownership rules
 // (libsql-ownership.test.ts). Needs a build (`bun run build && bun run test:node`).
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { pathToFileURL } from "node:url";
 import { createClient } from "@libsql/client";
 import {
 	SqliteExecutorRetiredError,
@@ -35,6 +36,63 @@ const settle = (promise) =>
 	);
 
 const count = async (executor) => (await executor.query("SELECT count(*) AS n FROM t")).rows[0]?.n;
+
+// node --test runs this file in a child process. Restore its cwd before the next test.
+test("the documented absolute URL keeps both clients on the chosen file across a cwd change", async () => {
+	const previous = process.cwd();
+	const first = join(directory, "first");
+	const second = join(directory, "second");
+	const filename = "example.db";
+	for (const [location, marker] of [
+		[first, 1],
+		[second, 2],
+	]) {
+		mkdirSync(location);
+		const setup = createClient({ url: pathToFileURL(join(location, filename)).href });
+		try {
+			await setup.execute("PRAGMA journal_mode = WAL");
+			await setup.execute("CREATE TABLE marker (n INTEGER)");
+			await setup.execute({ sql: "INSERT INTO marker VALUES (?)", args: [marker] });
+		} finally {
+			setup.close();
+		}
+	}
+	const sql = "SELECT n FROM marker";
+	try {
+		process.chdir(first);
+		const url = pathToFileURL(filename).href;
+		const application = createClient({ url });
+		const executor = createLibsqlExecutor(() => createClient({ url }));
+		try {
+			assert.deepEqual((await executor.query(sql)).rows, [{ n: 1 }]);
+			process.chdir(second);
+			assert.deepEqual(
+				(await executor.transaction({ behavior: "immediate" }, (tx) => tx.query(sql))).rows,
+				[{ n: 1 }],
+			);
+			// The transaction took the original connection. The next read opens another one.
+			assert.deepEqual((await executor.query(sql)).rows, [{ n: 1 }]);
+			await application.reconnect();
+			assert.equal((await application.execute(sql)).rows[0].n, 1);
+		} finally {
+			await executor.close();
+			application.close();
+		}
+		// Relative URLs remain usable when the process cwd is fixed for the client's lifetime.
+		const relative = createLibsqlExecutor(() => createClient({ url: "file:example.db" }));
+		try {
+			assert.deepEqual(
+				(await relative.transaction({ behavior: "immediate" }, (tx) => tx.query(sql))).rows,
+				[{ n: 2 }],
+			);
+			assert.deepEqual((await relative.query(sql)).rows, [{ n: 2 }]);
+		} finally {
+			await relative.close();
+		}
+	} finally {
+		process.chdir(previous);
+	}
+});
 
 test("an application write on its own client at each microtask offset of one bare Rolebook write: the next bare read succeeds", async () => {
 	const outcomes = new Set();

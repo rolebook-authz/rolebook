@@ -505,17 +505,26 @@ describe("libSQL: checks inside transaction()", () => {
 		const executor = createLibsqlExecutor(() => createClient({ url }));
 		await executor.query("INSERT INTO t VALUES (1, 'first')");
 		for (const order of ["failing first", "failing second"] as const) {
+			let outcomes: unknown[] = [];
 			const error = await rejection(
 				executor.transaction({ behavior: "immediate" }, async (tx) => {
 					await tx.query("INSERT INTO t VALUES (2, 'lost')");
 					const failing = () => tx.query("INSERT OR ROLLBACK INTO t VALUES (1, 'duplicate')");
-					const sibling = () => tx.query("SELECT 1");
-					await Promise.all(
+					const sibling = () => tx.query("INSERT INTO t VALUES (3, 'sibling')");
+					const results = await Promise.allSettled(
 						order === "failing first" ? [failing(), sibling()] : [sibling(), failing()],
+					);
+					outcomes = results.map((r) =>
+						r.status === "fulfilled" ? r.value.rowCount : r.reason.code,
 					);
 				}),
 			);
 			expect([order, (error as { code?: string }).code]).toEqual([order, "SQLITE_CONSTRAINT"]);
+			expect(outcomes).toEqual(
+				order === "failing first"
+					? ["SQLITE_CONSTRAINT", "SQLITE_CONSTRAINT"]
+					: [1, "SQLITE_CONSTRAINT"],
+			);
 			expect(error).not.toBeInstanceOf(SqliteTransactionEndedError);
 			expect(await ids(url)).toEqual([1]);
 		}

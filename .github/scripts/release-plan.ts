@@ -688,6 +688,34 @@ export function releaseBuildOrder(root: string, names: readonly string[]): strin
 	return plan.tasks.filter((task) => task.task === "build").map((task) => task.directory);
 }
 
+/**
+ * The CLI is a leaf whose generated projects also depend on packages outside
+ * its build graph. Publish it after all co-released recipe dependencies, even
+ * optional integrations such as Clerk and WorkOS.
+ */
+export function releasePackOrder<
+	T extends Pick<PlannedRelease, "name" | "directory" | "type" | "oldVersion" | "peerUpdates">,
+>(releases: readonly T[], buildOrder: readonly string[]): T[] {
+	const rank = (release: T) =>
+		release.name === "@rolebook/cli" ? buildOrder.length : buildOrder.indexOf(release.directory);
+	const ordered = releases.slice().sort((left, right) => rank(left) - rank(right));
+	// Publish widened peers while the old adapter is still latest. Never move
+	// the adapter past a package that might already require the new major.
+	const index = ordered.findIndex(
+		(release) => release.name === "@rolebook/sharing-sqlite" && release.type === "major",
+	);
+	const sqlite = ordered[index];
+	if (!sqlite) return ordered;
+	for (const [i, next] of ordered.entries()) {
+		if (i <= index) continue;
+		const peer = next.peerUpdates[sqlite.name];
+		if (next.name === "@rolebook/cli" || !peer || !rangeCovers(peer, sqlite.oldVersion)) break;
+		ordered[i - 1] = next;
+		ordered[i] = sqlite;
+	}
+	return ordered;
+}
+
 /** A diff git apply can use from the repository root. Paths stay relative to that root. */
 export function gitDiff(from: string, to: string, label: string): string {
 	const fromArg = existsSync(from) ? from : "/dev/null";
@@ -827,11 +855,7 @@ export async function prepareRelease(source: string, out: string): Promise<Relea
 		);
 		for (const directory of buildOrder)
 			run(process.execPath, ["run", "build"], join(copy, directory));
-		const packOrder = loaded.document.releases
-			.slice()
-			.sort(
-				(left, right) => buildOrder.indexOf(left.directory) - buildOrder.indexOf(right.directory),
-			);
+		const packOrder = releasePackOrder(loaded.document.releases, buildOrder);
 		for (const release of packOrder) {
 			const directory = join(copy, release.directory);
 			const before = new Set(existsSync(packedDir) ? readdirSync(packedDir) : []);

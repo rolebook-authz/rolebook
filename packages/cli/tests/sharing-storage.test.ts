@@ -1,3 +1,4 @@
+import { Database as BunDatabase } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { readdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -6,6 +7,7 @@ import { join } from "node:path";
 import { DatabaseSync as Database } from "node:sqlite";
 import * as pg from "@rolebook/sharing-postgres";
 import * as sqlite from "@rolebook/sharing-sqlite";
+import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
 import { Client } from "pg";
 import { postgresKeyMatches } from "../src/commands/sharing-storage.js";
 import { run } from "./harness.js";
@@ -28,6 +30,19 @@ const options = (cwd: string, url?: string) => ({ cwd, env: { ROLEBOOK_DATABASE_
 function write(cwd: string, config: object) {
 	writeFileSync(join(cwd, "rolebook.storage.json"), JSON.stringify(config));
 }
+
+const canonicalKey = "project_rolebook_owner_resource_key";
+async function migrateSqlite(cwd: string) {
+	const executor = createBunSqliteExecutor(
+		() => new BunDatabase(join(cwd, "app.db"), { readwrite: true }),
+	);
+	try {
+		await sqlite.applyResourceSharingMigrations(executor, resource);
+	} finally {
+		await executor.close();
+	}
+}
+
 test("SQLite doctor reports persisted state and leaves rows and journal mode alone", async () => {
 	const cwd = mkdtempSync(join(tmpdir(), "rb-storage-"));
 	const db = new Database(join(cwd, "app.db"));
@@ -47,11 +62,13 @@ test("SQLite doctor reports persisted state and leaves rows and journal mode alo
 		expect(plan.stdout).toContain("CREATE TABLE");
 		const check = () => run(["doctor", "--db", "--json"], options(cwd));
 		expect((await check()).code).toBe(1);
-		for (const step of [
-			...sqlite.createPolicyStoreMigrations(),
-			...sqlite.createResourceSharingMigrations(resource),
-		])
-			db.exec(step.sql);
+		db.exec("PRAGMA journal_mode = WAL");
+		await migrateSqlite(cwd);
+		for (const step of sqlite.createPolicyStoreMigrations()) db.exec(step.sql);
+		expect(
+			db.prepare("SELECT name FROM sqlite_schema WHERE name = ?").get(canonicalKey),
+		).toBeUndefined();
+		db.exec("PRAGMA journal_mode = DELETE");
 		const nonWal = await check();
 		expect(nonWal.code).toBe(1);
 		const nonWalChecks = JSON.parse(nonWal.stdout).checks;
@@ -74,7 +91,10 @@ test("SQLite doctor reports persisted state and leaves rows and journal mode alo
 		closed = true;
 		rmSync(join(cwd, "app.db-wal"), { force: true });
 		rmSync(join(cwd, "app.db-shm"), { force: true });
+		const before = readFileSync(join(cwd, "app.db"));
 		expect((await check()).code).toBe(0);
+		expect(readFileSync(join(cwd, "app.db"))).toEqual(before);
+		expect(readdirSync(cwd).sort()).toEqual(["app.db", "rolebook.storage.json"]);
 		await run(["sharing", "add", "project"], options(cwd));
 		expect(readFileSync(join(cwd, "sharing/project/adapter.test.ts"), "utf8")).toContain(
 			"sharingAdapterContract",
@@ -86,6 +106,106 @@ test("SQLite doctor reports persisted state and leaves rows and journal mode alo
 		rmSync(cwd, { recursive: true });
 	}
 });
+
+test("SQLite doctor accepts a migrated equivalent index and rejects incompatible resource keys", async () => {
+	const cwd = mkdtempSync(join(tmpdir(), "rb-storage-"));
+	const db = new Database(join(cwd, "app.db"));
+	try {
+		write(cwd, { dialect: "sqlite", filename: "app.db", resources: [resource] });
+		db.exec("PRAGMA journal_mode = WAL");
+		db.exec(
+			"CREATE TABLE project (workspace_id TEXT NOT NULL, id TEXT NOT NULL, version TEXT NOT NULL)",
+		);
+		db.exec("CREATE UNIQUE INDEX app_key ON project(workspace_id, id)");
+		await migrateSqlite(cwd);
+		const checkKey = async (ok: boolean) => {
+			const result = await run(["doctor", "--db", "--json"], options(cwd));
+			expect(result.code).toBe(ok ? 0 : 1);
+			expect(JSON.parse(result.stdout).checks).toContainEqual(
+				expect.objectContaining({
+					id: "db.catalog",
+					status: ok ? "ok" : "fail",
+					...(ok
+						? {}
+						: { detail: expect.stringContaining("Missing or incompatible resource keys (1)") }),
+				}),
+			);
+		};
+		expect(
+			db.prepare("SELECT name FROM sqlite_schema WHERE name = ?").get(canonicalKey),
+		).toBeUndefined();
+		await checkKey(true);
+
+		// Even with app_key, the runner refuses a conflicting canonical name (case-insensitive).
+		db.exec(`CREATE INDEX ${canonicalKey.toUpperCase()} ON project(workspace_id, id)`);
+		await expect(migrateSqlite(cwd)).rejects.toThrow("canonical resource index name");
+		await checkKey(false);
+		db.exec(`DROP INDEX ${canonicalKey}`);
+		db.exec("DROP INDEX app_key");
+		await checkKey(false);
+		for (const key of [
+			"(id, workspace_id)",
+			"(workspace_id, id DESC)",
+			"(workspace_id COLLATE NOCASE, id)",
+			"(workspace_id, id COLLATE RTRIM)",
+			"(workspace_id, id) WHERE id <> ''",
+			"(workspace_id)",
+			"(workspace_id, id, version)",
+			"(workspace_id, lower(id))",
+		]) {
+			db.exec(`CREATE UNIQUE INDEX ${canonicalKey} ON project${key}`);
+			await checkKey(false);
+			db.exec(`DROP INDEX ${canonicalKey}`);
+		}
+		await migrateSqlite(cwd);
+		expect(
+			db.prepare("SELECT name FROM sqlite_schema WHERE name = ?").get(canonicalKey)?.name,
+		).toBe(canonicalKey);
+		await checkKey(true);
+	} finally {
+		db.close();
+		rmSync(cwd, { recursive: true });
+	}
+});
+
+test.each([
+	["workspace_id", "NOCASE"],
+	["id", "RTRIM"],
+])(
+	"SQLite doctor rejects a BINARY key overriding %s's declared %s collation",
+	async (column, collation) => {
+		const cwd = mkdtempSync(join(tmpdir(), "rb-storage-"));
+		const db = new Database(join(cwd, "app.db"));
+		try {
+			write(cwd, { dialect: "sqlite", filename: "app.db", resources: [resource] });
+			db.exec("PRAGMA journal_mode = WAL");
+			const declared = (name: string) => (name === column ? `COLLATE ${collation}` : "");
+			db.exec(
+				`CREATE TABLE project (workspace_id TEXT NOT NULL ${declared("workspace_id")}, id TEXT NOT NULL ${declared("id")}, version TEXT NOT NULL)`,
+			);
+			db.exec(
+				`CREATE UNIQUE INDEX ${canonicalKey} ON project(workspace_id COLLATE BINARY, id COLLATE BINARY)`,
+			);
+			await expect(migrateSqlite(cwd)).rejects.toThrow("both columns must be declared BINARY");
+			// Install the remaining catalog names so only this key distinguishes the drifted schema.
+			for (const step of sqlite.createResourceSharingMigrations(resource)) {
+				if (!step.name.endsWith(":tenant-resource-key")) db.exec(step.sql);
+			}
+			const result = await run(["doctor", "--db", "--json"], options(cwd));
+			expect(result.code).toBe(1);
+			expect(JSON.parse(result.stdout).checks).toContainEqual(
+				expect.objectContaining({
+					id: "db.catalog",
+					status: "fail",
+					detail: expect.stringContaining("Missing or incompatible resource keys (1)"),
+				}),
+			);
+		} finally {
+			db.close();
+			rmSync(cwd, { recursive: true });
+		}
+	},
+);
 
 test("PostgreSQL keys match by name, nullability and declared type", () => {
 	const columns = [

@@ -16,7 +16,7 @@ Use `@rolebook/better-auth` for session-bound endpoints. If the application owns
 
 ## Drizzle and Prisma
 
-Use PostgreSQL, `@rolebook/better-auth` 1.2.x, `@rolebook/sharing-postgres` 1.2.x and `@rolebook/sharing` 2.x for either path. Check the installed plugin for the named subpath and matching factory first. A working Core binding alone does not establish support for these endpoints.
+Use PostgreSQL, `@rolebook/better-auth` `>=1.2.0 <2.0.0`, `@rolebook/sharing-postgres` 1.2.x and `@rolebook/sharing` 2.x for either path. Check the installed plugin for the named subpath and matching factory first. A working Core binding alone does not establish support for these endpoints.
 
 - With `@rolebook/better-auth/drizzle`, use the node-postgres driver with a pool. Pass `{ db, schema: authSchema }` to `createDrizzlePostgresAuthBinding`, then await `createDrizzleBetterAuthSharing`.
 - With `@rolebook/better-auth/prisma`, use a generated Prisma 7.10 client and matching `@prisma/adapter-pg` (both `~7.10.1`). Pass `{ prisma }` to `createPrismaPostgresAuthBinding`, then await `createPrismaBetterAuthSharing`.
