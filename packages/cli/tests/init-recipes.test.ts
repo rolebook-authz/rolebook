@@ -3,7 +3,8 @@ import { readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { PACKAGE_RANGES, recipePackages } from "../src/recipes.js";
 import { run } from "./harness.js";
-import { scaffoldProject, typecheck } from "./scaffold-check.js";
+import { linkBuiltPackages, typecheck } from "./scaffold-check.js";
+import { project } from "./temp.js";
 
 const REPO = resolve(import.meta.dir, "../../..");
 const scratch: string[] = [];
@@ -129,8 +130,10 @@ for (const auth of ["better-auth", "clerk", "workos", "custom"] as const)
 RECIPES.push({ auth: "clerk", db: "sqlite", framework: "node", react: false, manager: "bun" });
 
 async function scaffold(recipe: Recipe) {
-	const dir = scaffoldProject(`recipe-${recipe.auth}-${recipe.db}-${recipe.framework}`, {
-		packageManager: `${recipe.manager}@1.0.0`,
+	// Run init before linking the workspace. Its source manifest still has the previous
+	// adapter version until release preparation, even when dist contains the new executor.
+	const dir = project({
+		"package.json": { type: "module", packageManager: `${recipe.manager}@1.0.0` },
 	});
 	scratch.push(dir);
 	const argv = [
@@ -288,6 +291,7 @@ describe("init recipes", () => {
 	test("every recipe's files type-check against the built packages", async () => {
 		for (const recipe of RECIPES) {
 			const { dir } = await scaffold(recipe);
+			linkBuiltPackages(dir);
 			expect({ recipe, output: typecheck(dir, { bun: recipe.manager === "bun" }) }).toEqual({
 				recipe,
 				output: "",

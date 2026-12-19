@@ -435,6 +435,80 @@ describe("init plans", () => {
 		}
 	});
 
+	test("SQLite needs a stable adapter version in each declared range", async () => {
+		const args = ["--json", "--mode", "sharing", "--db", "sqlite", "--auth", "custom"];
+		const name = "@rolebook/sharing-sqlite";
+		for (const [range, compatible] of [
+			[">2.0.0 <2.0.1", false],
+			[">=2.1.0-rc.1 <2.1.0", false],
+			["^1 || 2.1.0-rc.1", false],
+			[">2.0.0 <2.0.1 || ^2.2.0", true],
+			[">=2.1.0-rc.1 <=2.1.0", true],
+			["2.0.0 - 2.1.0", true],
+			["*", true],
+			["2.1.0-rc.1", false],
+			["^3", false],
+			["^2.0.0-rc.1", true],
+			["npm:@rolebook/sharing-sqlite@^1.2.0", false],
+			["npm:@rolebook/sharing-sqlite@^2", true],
+		] as const) {
+			const cwd = project({ "package.json": { peerDependencies: { [name]: range } } });
+			const result = await init([...args, "--no-install"], { cwd });
+			expect({ range, code: result.code }).toEqual({ range, code: compatible ? 0 : 2 });
+			expect(existsSync(join(cwd, "lib", "authz"))).toBe(compatible);
+			if (!compatible) expect(result.stderr).toContain(`${name}@${range}`);
+		}
+	});
+
+	test("SQLite checks the installed adapter even when undeclared or hoisted", async () => {
+		const args = ["--json", "--mode", "sharing", "--db", "sqlite", "--auth", "custom"];
+		const name = "@rolebook/sharing-sqlite";
+		const installed = "node_modules/@rolebook/sharing-sqlite/package.json";
+		for (const prefix of ["", "app/", "app/lib/", "app/src/", "app/lib/authz/"]) {
+			const cwd = join(
+				project({
+					"app/package.json": {},
+					...(prefix.startsWith("app/") && prefix !== "app/"
+						? { [`app/${installed}`]: { name, version: "2.0.0" } }
+						: {}),
+					[`${prefix}${installed}`]: { name, version: "1.2.1" },
+				}),
+				"app",
+			);
+			const before = readdirSync(cwd, { recursive: true }).sort();
+			const result = await init([...args, "--no-install"], { cwd });
+			expect({ prefix, code: result.code }).toEqual({ prefix, code: 2 });
+			expect(result.stderr).toContain(`${name}@1.2.1`);
+			expect(readdirSync(cwd, { recursive: true }).sort()).toEqual(before);
+		}
+	});
+
+	test("SQLite refuses invalid declarations and unverifiable installed copies before installing", async () => {
+		const args = ["--json", "--mode", "sharing", "--db", "sqlite", "--auth", "custom"];
+		const name = "@rolebook/sharing-sqlite";
+		const installed = "node_modules/@rolebook/sharing-sqlite/package.json";
+		for (const files of [
+			{ "app/package.json": { dependencies: "invalid" } },
+			{ "app/package.json": { dependencies: { [name]: "^2.0.0 banana" } } },
+			{ "app/package.json": { dependencies: { [name]: 1 } } },
+			{ "app/package.json": { dependencies: { [name]: "latest" } }, [`app/${installed}`]: "{" },
+			{ "app/package.json": {}, [`app/${installed}`]: { name, version: "2.0.0-rc.1" } },
+			...["{", { name }, { name, version: null }, { name, version: 2 }].map((contents) => ({
+				"app/package.json": { dependencies: { [name]: "^2" } },
+				[`app/${installed}`]: contents,
+				[installed]: { name, version: "2.0.0" },
+			})),
+		]) {
+			const cwd = join(project(files), "app");
+			const result = await init([...args, "--install"], { cwd });
+			expect(result.code).toBe(2);
+			expect(result.stderr).toContain(name);
+			expect(result.stderr).toContain("^2.0.0");
+			expect(result.ran).toEqual([]);
+			expect(existsSync(join(cwd, "lib", "authz"))).toBe(false);
+		}
+	});
+
 	test("SQLite refuses a declared @rolebook/sharing-sqlite that excludes 2.x before writing files or installing, and notes a spec it cannot check", async () => {
 		const args = ["--json", "--mode", "sharing", "--db", "sqlite", "--auth", "custom"];
 		const adapter = (plan: { dependencies: PlannedPackage[] }) =>
@@ -515,7 +589,7 @@ describe("init plans", () => {
 		});
 		expect(installed.code).toBe(0);
 		// A spec init cannot judge (a dist-tag, a git URL, a workspace or a file path) and no copy
-		// installed: scaffolded, with a note that the generated code needs 2.0.0 or later.
+		// installed: scaffolded, with a note that the generated code needs a stable 2.x release.
 		for (const spec of [
 			"latest",
 			"github:example/sharing-sqlite#main",
@@ -530,7 +604,7 @@ describe("init plans", () => {
 			expect({ spec, code: result.code }).toEqual({ spec, code: 0 });
 			const notes: string[] = result.json().notes;
 			expect(notes).toContain(
-				`@rolebook/sharing-sqlite@${spec} in package.json is not a version range init can check, and no copy is installed: the generated SQLite code needs @rolebook/sharing-sqlite 2.0.0 or later (^2.0.0). Make sure it resolves to such a release.`,
+				`@rolebook/sharing-sqlite@${spec} in package.json is not a version range init can check, and no copy is installed: the generated SQLite code needs a stable 2.x release of @rolebook/sharing-sqlite (^2.0.0). Make sure it resolves to such a release.`,
 			);
 			expect(adapter(result.json())).toEqual({
 				name: "@rolebook/sharing-sqlite",

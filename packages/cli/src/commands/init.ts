@@ -533,32 +533,79 @@ async function checkPostgresPeers(root: string, manifest: Manifest, pins: readon
  * declares the adapter must allow 2.x in every declaration, and an installed copy must be 2.x.
  * A spec semver cannot read as a range (a dist-tag, a git URL, `workspace:*`, a file path) says
  * nothing init can judge: with a copy installed, that copy decides; with none, init scaffolds and
- * returns a note that the generated code needs 2.0.0 or later. init never changes the declaration.
+ * returns a note that the generated code needs a stable 2.x release. init never changes the declaration.
  */
-async function checkSqliteAdapter(root: string, manifest: Manifest): Promise<string | undefined> {
+async function checkSqliteAdapter(from: string, manifest: Manifest): Promise<string | undefined> {
 	const name = "@rolebook/sharing-sqlite";
 	const required = PACKAGE_RANGES[name] as string;
-	const ranges = everyDeclaredRange(manifest)[name];
-	if (!ranges) return undefined;
-	// Loaded only here, as pg is: the CLI starts where only it and its Rolebook packages are installed.
-	const { default: semver } = await import("semver");
-	const refuse = (found: string) =>
+	const invalid = (problem: string) =>
 		new CliError(
 			"INCOMPATIBLE_SHARING_SQLITE",
-			`Cannot scaffold the SQLite executor with ${name}@${found}: the generated code needs ${name} ${required}, and ${found} does not allow it. Update ${name} to ${required} in package.json, install it, and run init again.`,
+			`Cannot scaffold the SQLite executor. ${problem} Install ${name} ${required} and run init again.`,
+		);
+	const refuse = (found: string, path?: string) =>
+		new CliError(
+			"INCOMPATIBLE_SHARING_SQLITE",
+			`Cannot scaffold the SQLite executor with ${name}@${found}${path ? ` installed at ${path}` : ""}. Update ${name} to ${required} in package.json, install it, and run init again.`,
 		);
 	const unread: string[] = [];
-	for (const range of ranges) {
-		if (semver.validRange(range) === null) unread.push(range);
-		else if (!semver.intersects(range, required)) throw refuse(range);
+	const { default: semver } = await import("semver");
+	const alias = `npm:${name}@`;
+	for (const section of [
+		"dependencies",
+		"devDependencies",
+		"optionalDependencies",
+		"peerDependencies",
+	] as const) {
+		const entries = manifest[section];
+		if (entries === undefined) continue;
+		if (!entries || typeof entries !== "object" || Array.isArray(entries))
+			throw invalid(`${section} in package.json must be an object.`);
+		if (!Object.hasOwn(entries, name)) continue;
+		const spec = entries[name];
+		if (typeof spec !== "string") throw invalid(`${section} must specify ${name} as a string.`);
+		const trimmed = spec.trim();
+		const target = trimmed.startsWith(alias) ? trimmed.slice(alias.length) : trimmed;
+		const range = semver.validRange(target);
+		if (range === null) {
+			// A malformed comparator is not an opaque source such as a tag or Git URL.
+			if (/^[~^<>=]+\s*v?\d/.test(target))
+				throw invalid(`Invalid version range for ${name} in ${section} (${spec}).`);
+			unread.push(spec);
+			continue;
+		}
+		// Intersecting intervals can contain only prereleases or no version at all. Test the
+		// first possible stable release in each normalized alternative (including hyphen ranges).
+		const compatible = range.split("||").some((branch) => {
+			const combined = `${branch} ${required}`;
+			const first = semver.minVersion(combined);
+			return (
+				first !== null && semver.satisfies(`${first.major}.${first.minor}.${first.patch}`, combined)
+			);
+		});
+		if (!compatible) throw refuse(spec);
 	}
-	const installed = (await installedManifest(root, name))?.manifest.version;
-	if (installed !== undefined) {
-		if (!semver.satisfies(installed, required)) throw refuse(installed);
+	// Resolve from the generated imports, even when the adapter is undeclared. A broken
+	// nearer package shadows any usable copy above it.
+	for (let dir = from; ; dir = dirname(dir)) {
+		const folder = join(dir, "node_modules", name);
+		try {
+			await lstat(folder);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT")
+				throw invalid(`Cannot inspect ${folder}.`);
+			if (dirname(dir) === dir) break;
+			continue;
+		}
+		const path = join(folder, "package.json");
+		const installed = (await readManifest(path))?.version;
+		if (typeof installed !== "string" || !semver.valid(installed))
+			throw invalid(`Cannot read a valid version for ${name} from ${path}.`);
+		if (!semver.satisfies(installed, required)) throw refuse(installed, folder);
 		return undefined;
 	}
 	if (unread.length === 0) return undefined;
-	return `${unread.map((spec) => `${name}@${spec}`).join(", ")} in package.json is not a version range init can check, and no copy is installed: the generated SQLite code needs ${name} 2.0.0 or later (${required}). Make sure it resolves to such a release.`;
+	return `${unread.map((spec) => `${name}@${spec}`).join(", ")} in package.json is not a version range init can check, and no copy is installed: the generated SQLite code needs a stable 2.x release of ${name} (${required}). Make sure it resolves to such a release.`;
 }
 
 const SOURCE_LABEL: Readonly<Record<Source, string>> = {
@@ -726,7 +773,7 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 		(packages.dependencies.includes("@rolebook/sharing-postgres") ||
 			Object.hasOwn(everyDeclaredDependency(manifest), "@rolebook/sharing-postgres"));
 	if (packages.dependencies.includes("@rolebook/sharing-sqlite")) {
-		const unchecked = await checkSqliteAdapter(root, manifest);
+		const unchecked = await checkSqliteAdapter(join(root, ...authzParts), manifest);
 		if (unchecked !== undefined) notes.push(unchecked);
 	}
 	const pins = postgres || sharing?.status === "add" ? await sharing1Pins(root, manifest) : [];

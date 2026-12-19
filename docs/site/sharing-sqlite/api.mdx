@@ -1940,12 +1940,14 @@ The executor could not confirm its cleanup: its `ROLLBACK` after a failed operat
 after one of its statements failed, during cleanup, or after the `ROLLBACK` (`readError`). On libSQL
 it is also thrown when replacing the client's connection after `SQLITE_BUSY` fails (`rollbackError`
 holds that error).
-`originalError` is the statement's or operation's own error, for diagnosis only: the rollback it asked
-for did not happen as asked, so do not act on it. All three properties are not enumerable, and there
-is no `cause`. Terminal: never retried. The executor is retired. The connection may still hold the
-transaction and its write lock: on bun:sqlite, `close()` closes it; on libSQL the SDK offers no way
-to close the connection of a dead transaction, and it can keep the lock, so other writers get
-`SQLITE_BUSY`, until the process frees it, which may take a restart.
+`originalError` holds the statement's or operation's error for diagnosis. Do not treat it as a
+confirmed rollback. All three properties are non-enumerable. The error has no `cause` and is
+never retried. The affected connection is retired. On the [worker executor](#sqlitequeryexecutor)
+the pool can replace that worker after exit. A direct executor must be replaced.
+
+The connection can still hold a transaction and its write lock. On bun:sqlite, `close()` closes it.
+On libSQL, closing the client leaves a detached transaction's connection open. Its lock can block
+other writers until the process releases it, which may take a restart.
 
 ### `SqliteTransactionStateUnknownError`
 

@@ -1,7 +1,6 @@
 import {
 	existsSync,
 	mkdirSync,
-	mkdtempSync,
 	readdirSync,
 	readFileSync,
 	symlinkSync,
@@ -10,8 +9,8 @@ import {
 import { dirname, join, resolve } from "node:path";
 
 /**
- * Type-checks generated files the way an application would compile them: a fresh project inside
- * the repository whose node_modules links the built @rolebook/* packages and the third-party
+ * Type-checks generated files the way an application would compile them: a fresh project
+ * whose node_modules links the built @rolebook/* packages and the third-party
  * packages the recipes name, then the repository's tsc over it.
  */
 
@@ -52,8 +51,7 @@ function link(nodeModules: string, name: string, target: string): void {
 	if (!existsSync(path)) symlinkSync(target, path, "dir");
 }
 
-export function scaffoldProject(prefix: string, manifest: object = {}): string {
-	const dir = mkdtempSync(join(import.meta.dir, `.${prefix}-`));
+export function linkBuiltPackages(dir: string): void {
 	const nodeModules = join(dir, "node_modules");
 	link(nodeModules, "@rolebook/core", REPO);
 	for (const entry of readdirSync(join(REPO, "packages"))) {
@@ -63,8 +61,6 @@ export function scaffoldProject(prefix: string, manifest: object = {}): string {
 		if (name.startsWith("@rolebook/")) link(nodeModules, name, join(REPO, "packages", entry));
 	}
 	for (const name of THIRD_PARTY) link(nodeModules, name, storePath(name));
-	writeFileSync(join(dir, "package.json"), JSON.stringify({ type: "module", ...manifest }));
-	return dir;
 }
 
 export function writeFiles(dir: string, files: readonly { path: string; contents: string }[]) {
