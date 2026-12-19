@@ -13,3 +13,5 @@ export function bunStateUnknownSites(
 	api: Record<string, unknown>,
 	options?: { readonly thrown?: unknown },
 ): StateUnknownSites;
+/** Needs `createLibsqlExecutor`, `createClient` and `SqliteExecutorRetiredError` in `api`. */
+export function libsqlStateUnknownSites(api: Record<string, unknown>): StateUnknownSites;

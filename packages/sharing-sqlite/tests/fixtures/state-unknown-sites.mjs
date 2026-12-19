@@ -9,6 +9,9 @@
  * that its state read can throw on cue. Applications must never do this.
  */
 import { Database } from "bun:sqlite";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const readFailure = () => new Error("injected: the transaction state cannot be read");
 
@@ -156,5 +159,117 @@ export function bunStateUnknownSites(api, options = {}) {
 				return result;
 			},
 		],
+	];
+}
+
+/** A libSQL client on a file of its own, whose transactions' `closed` reads throw on cue. */
+async function libsqlClient(api, directory, name) {
+	const url = `file:${join(directory, `${name}.db`)}`;
+	const setup = api.createClient({ url });
+	await setup.execute("CREATE TABLE t (x INTEGER)");
+	setup.close();
+	const client = api.createClient({ url });
+	const control = { closed: undefined, readError: readFailure(), sent: [], transaction: undefined };
+	const bind = (target, key) => {
+		const item = Reflect.get(target, key);
+		return typeof item === "function" ? item.bind(target) : item;
+	};
+	const kept = new Proxy(client, {
+		get(target, key) {
+			if (key === "execute")
+				return (statement) => {
+					control.sent.push(`client: ${typeof statement === "string" ? statement : statement.sql}`);
+					return target.execute(statement);
+				};
+			if (key !== "transaction") return bind(target, key);
+			return async (mode) => {
+				control.sent.push(`client.transaction(${mode})`);
+				const transaction = await target.transaction(mode);
+				control.transaction = transaction;
+				return new Proxy(transaction, {
+					get(tx, property) {
+						if (property === "closed") return control.closed ? control.closed() : tx.closed;
+						if (["execute", "commit", "rollback", "close"].includes(property))
+							return (...args) => {
+								const sql = args[0];
+								control.sent.push(
+									property === "execute"
+										? typeof sql === "string"
+											? sql
+											: sql.sql
+										: property.toUpperCase(),
+								);
+								return tx[property](...args);
+							};
+						return bind(tx, property);
+					},
+				});
+			};
+		},
+	});
+	return { client, control, executor: api.createLibsqlExecutor(() => kept) };
+}
+
+/** The libSQL sites (libsql.ts). Needs `createLibsqlExecutor` and `createClient` in `api`. */
+export function libsqlStateUnknownSites(api) {
+	const site = (name, unreadable, operation) => [
+		name,
+		async () => {
+			const directory = mkdtempSync(join(tmpdir(), "rolebook-state-unknown-"));
+			try {
+				const { client, control, executor } = await libsqlClient(api, directory, "site");
+				const readError = unreadable === "throws" ? control.readError : undefined;
+				const arm = () => {
+					control.closed =
+						unreadable === "throws"
+							? () => {
+									throw control.readError;
+								}
+							: () => "no";
+				};
+				const error = await rejection(
+					executor.transaction({ behavior: "immediate" }, (tx) => operation(tx, arm)),
+				);
+				control.closed = undefined;
+				const open = control.transaction ? !control.transaction.closed : false;
+				const result = {
+					error,
+					readError,
+					sent: [...control.sent],
+					retired: await retired(api, executor),
+					open,
+				};
+				control.transaction?.close();
+				client.close();
+				return result;
+			} finally {
+				rmSync(directory, { recursive: true, force: true });
+			}
+		},
+	];
+	return [
+		site(
+			"libSQL before one of Rolebook's own statements in transaction()",
+			"throws",
+			async (tx, arm) => {
+				await tx.query("INSERT INTO t VALUES (1)");
+				arm();
+				await tx.query("INSERT INTO t VALUES (2)");
+			},
+		),
+		site(
+			"libSQL before one of Rolebook's own statements, `closed` not a boolean",
+			"not a boolean",
+			async (tx, arm) => {
+				await tx.query("INSERT INTO t VALUES (1)");
+				arm();
+				await tx.query("INSERT INTO t VALUES (2)");
+			},
+		),
+		site("libSQL before COMMIT", "throws", async (tx, arm) => {
+			await tx.query("INSERT INTO t VALUES (1)");
+			arm();
+			return "done";
+		}),
 	];
 }
