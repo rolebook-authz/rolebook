@@ -330,10 +330,13 @@ export function createQueryWorkerSession(
 
 	const commit = (id: number, token: string): string => {
 		if (active?.token !== token) return fail(id, TOKEN_ERROR);
-		if (active.lease || active.rolledBack || !inTransaction()) return fail(id, STATE_ERROR);
+		if (active.lease || active.rolledBack) return fail(id, STATE_ERROR);
+		// Preserve the observed flag in the reply. A second read could turn a
+		// pre-COMMIT refusal into an ambiguous outcome or hide one after COMMIT.
+		if (!inTransaction()) return encodeFailure(id, STATE_ERROR, false);
 		try {
 			run(database, "COMMIT");
-			if (inTransaction()) return fail(id, STATE_ERROR);
+			if (inTransaction()) return encodeFailure(id, STATE_ERROR, true);
 		} catch (error) {
 			if (!inTransaction()) active = undefined;
 			return fail(id, workerError(error));
