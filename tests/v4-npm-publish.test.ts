@@ -423,6 +423,50 @@ describe("npm-publish verifier and runner", () => {
 		).toThrow(/ambiguous registry lookup/);
 	});
 
+	test("CLI publication waits for the registry to serve its recipe packages", async () => {
+		const workos = "@rolebook/sharing-workos";
+		const cli = "@rolebook/cli";
+		const { dir, integrities } = makeFixtureRelease(
+			[workos, cli].map((name) => ({ name, version: "1.2.0" })),
+		);
+		try {
+			const uploads: string[] = [];
+			let visible = false;
+			const publish = () =>
+				publishRelease({
+					releaseDir: dir,
+					expectedSha: COMMIT,
+					nodeVersion: "24.0.0",
+					env: {},
+					dryRun: false,
+					wait: async () => {},
+					log: () => {},
+					runCommand: (_command, args) => {
+						const ok = (stdout: string) => ({ status: 0, stdout, stderr: "" });
+						if (args[0] === "--version") return ok("11.17.0");
+						if (args[0] === "publish") {
+							uploads.push(args[1]?.includes("rolebook-cli-") ? cli : workos);
+							return ok("");
+						}
+						if (args[0] !== "view") throw Error("unexpected command");
+						if (args[2] === "dist-tags.latest") return ok('"1.2.0"');
+						const spec = args[1] ?? "";
+						if (!visible || !uploads.some((name) => spec === `${name}@1.2.0`))
+							return { status: 1, stdout: "", stderr: "E404" };
+						return ok(JSON.stringify(integrities.get(spec)));
+					},
+				});
+			await expect(publish()).rejects.toThrow("verification timed out");
+			expect(uploads).toEqual([workos]);
+			visible = true;
+			const resumed = await publish();
+			expect(resumed.skipped).toEqual([`${workos}@1.2.0`]);
+			expect(uploads).toEqual([workos, cli]);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	test("runs dry-run, real publish with resume, and fails closed on runner/publish/verify errors", async () => {
 		const { dir, integrities } = makeFixtureRelease([
 			{ name: "@rolebook/core", version: "1.0.0" },
