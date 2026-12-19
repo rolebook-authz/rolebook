@@ -208,7 +208,8 @@ transaction it did not begin: `SqliteForeignTransactionError`. Its transaction e
 `ROLLBACK` it did not run: `SqliteTransactionEndedError`, and nothing more runs for that transaction,
 no `ROLLBACK` either. Its `ROLLBACK` after a failure throws or leaves the transaction open:
 `SqliteCleanupFailedError`, which keeps the operation's error in `originalError`, not `cause`. The
-state cannot be read: `SqliteTransactionStateUnknownError` (when a call starts, before a statement or
+state is unreadable if a read throws or returns a non-boolean after creation. The executor reports
+`SqliteTransactionStateUnknownError` (when a call starts, before a statement or
 `COMMIT`), `SqliteCleanupFailedError` (after a failing statement or during cleanup) or
 `SqliteCommitOutcomeUnknownError` (after its `COMMIT` threw), with the read's error in `readError`.
 After any of these the executor is retired: it, every other executor on that connection object and

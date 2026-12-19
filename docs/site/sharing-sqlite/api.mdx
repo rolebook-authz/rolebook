@@ -1348,7 +1348,7 @@ a transaction and before `COMMIT`:
   a transaction: `SqliteCleanupFailedError`; retired.
 - Its `COMMIT` throws and leaves no transaction: `SqliteCommitOutcomeUnknownError`; it stays usable,
   so the caller can reconcile through it.
-- The state cannot be read: nothing more is sent, the executor is retired, and the error is
+- If the state read throws or returns a non-boolean after creation, the executor retires and sends nothing further. It reports
   `SqliteTransactionStateUnknownError` (when a call starts, before a statement or before `COMMIT`),
   `SqliteCleanupFailedError` (after a failing statement or during cleanup) or
   `SqliteCommitOutcomeUnknownError` (after its `COMMIT` threw), each with the read's error in
@@ -1469,6 +1469,15 @@ A caller whose `COMMIT`, or statement outside a transaction, was in flight gets
 `SqliteCommitOutcomeUnknownError`: a killed worker may have committed, so reconcile before retrying.
 Terminating a worker stops it only when the SQLite call it is in returns, so a statement that never
 returns keeps its connection slot and `close()` keeps rejecting.
+
+For an ordinary `transaction()`, the executor discards a worker that cannot confirm a rollback.
+The caller receives [`SqliteCleanupFailedError`](#sqlitecleanupfailederror) with the original error
+in `originalError` and the rollback failure in `rollbackError`. A rollback request from the callback
+cannot become an ordinary result in this case. A worker lost during a statement still reports
+`QUERY_UNAVAILABLE`. A failed or non-boolean transaction state read stops the worker before
+it can send any further SQL. The parent handles this as a lost worker, including the unknown
+outcome rule above for an in-flight `COMMIT` or standalone statement. The pool can start a
+replacement after the failed worker exits.
 
 `QueryCloseError` is also exported here; its declaration is under
 [named authorized queries](#querycloseerror).
@@ -1939,16 +1948,18 @@ to close the connection of a dead transaction, and it can keep the lock, so othe
 class SqliteTransactionStateUnknownError extends Error {
   readonly code: "SQLITE_TRANSACTION_STATE_UNKNOWN";
   readonly readError: unknown;
+  readonly closeError?: unknown;
   constructor(readError: unknown);
 }
 ```
 
 The executor could not read the transaction state at creation, when a call started, before a
-statement or before `COMMIT`. On libSQL this also covers an unreadable or non-boolean `closed`
-immediately after a successful statement. The executor retires and sends nothing further for that
-transaction, including `ROLLBACK` and `COMMIT`. An open transaction can keep its write lock.
-`readError` holds the read failure in a non-enumerable property. The error has no `cause` and
-is never retried.
+statement or before `COMMIT`. After creation a non-boolean value also counts as a failed read.
+On libSQL this also covers an unreadable `closed` immediately after a successful statement.
+The executor retires and sends nothing further for that transaction, including `ROLLBACK` and
+`COMMIT`. An open transaction can keep its write lock. The non-enumerable `readError` holds
+the read failure. If the factory's connection also failed to close during initialization,
+`closeError` holds that failure separately. The error has no `cause` and is never retried.
 
 ### `SqliteExecutorRetiredError`
 

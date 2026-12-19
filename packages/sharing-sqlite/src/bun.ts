@@ -256,7 +256,16 @@ function ownedExecutor(database: OwnedDatabase, options: BunSqliteExecutorOption
 		return connectionExecutor(database, options, () => database.close()) as OwnedExecutor;
 	} catch (error) {
 		// A retired connection is still held by the executor that retired; its close() releases it.
-		if (!(error instanceof SqliteExecutorRetiredError)) database.close();
+		if (!(error instanceof SqliteExecutorRetiredError)) {
+			try {
+				database.close();
+			} catch (closeError) {
+				// A busy error from close must never hide an unreadable state or invite a retry.
+				if (retired.get(database) === error && error instanceof Error)
+					Object.defineProperty(error, "closeError", { value: closeError });
+				else throw closeError;
+			}
+		}
 		throw error;
 	}
 }
@@ -347,17 +356,28 @@ function connectionExecutor(
 	options: BunSqliteExecutorOptions,
 	close?: () => void,
 ): ParameterizedSqliteExecutor {
-	// Before anything runs on it, even the setup PRAGMAs: a retired connection runs nothing further.
-	if (retired.has(database)) throw new SqliteExecutorRetiredError(retired.get(database));
 	/**
 	 * Every read of the transaction flag goes through here, read afresh at every check: other code,
 	 * or SQLite itself, may have ended the transaction. A read that throws (a closed connection, a
 	 * faulty wrapper) leaves the state unknown (6h): the caller decides what to report, and the
 	 * executor retires and sends nothing further.
 	 */
-	const readState = (): { readonly value: unknown } | { readonly readError: unknown } => {
+	const readState = ():
+		| { readonly value: boolean }
+		| { readonly readError: unknown; readonly invalid?: boolean } => {
+		// Another executor may have retired this object while the callback was suspended.
+		// Check before initialization, scoped statements, COMMIT and failure cleanup.
+		if (retired.has(database)) throw new SqliteExecutorRetiredError(retired.get(database));
 		try {
-			return { value: database.inTransaction };
+			const value: unknown = database.inTransaction;
+			if (typeof value !== "boolean")
+				return {
+					invalid: true,
+					readError: new TypeError(
+						"The SQLite connection must report inTransaction as a boolean (on node:sqlite, map it from isTransaction, available from Node 22.16.0 and 24.0.0)",
+					),
+				};
+			return { value };
 		} catch (readError) {
 			return { readError };
 		}
@@ -367,14 +387,13 @@ function connectionExecutor(
 	// map) refuse the connection before running anything on it.
 	const initial = readState();
 	if ("readError" in initial) {
-		const error = new SqliteTransactionStateUnknownError(initial.readError);
+		// Keep the factory's TypeError for an unsupported driver (5a).
+		const error = initial.invalid
+			? initial.readError
+			: new SqliteTransactionStateUnknownError(initial.readError);
 		retired.set(database, error);
 		throw error;
 	}
-	if (typeof initial.value !== "boolean")
-		throw new TypeError(
-			"The SQLite connection must report inTransaction as a boolean (on node:sqlite, map it from isTransaction, available from Node 22.16.0 and 24.0.0)",
-		);
 	let queue = queues.get(database);
 	if (!queue) {
 		queue = connectionQueue();
@@ -634,7 +653,7 @@ export class SqliteCommitOutcomeUnknownError extends Error {
 }
 
 /**
- * Reading the connection's transaction state threw (a closed connection, a faulty wrapper) when the
+ * Reading the connection's transaction state failed (a throw, or a non-boolean after creation) when the
  * executor was created, when a call began, before one of its own statements, immediately after a
  * successful libSQL statement, or before its COMMIT,
  * so whether the connection is in a transaction is unknown. The executor sent nothing further, no
@@ -646,6 +665,8 @@ export class SqliteCommitOutcomeUnknownError extends Error {
 export class SqliteTransactionStateUnknownError extends Error {
 	readonly code = "SQLITE_TRANSACTION_STATE_UNKNOWN" as const;
 	declare readonly readError: unknown;
+	/** If creation failed and the attempt to close the connection also failed. */
+	declare readonly closeError?: unknown;
 
 	constructor(readError: unknown) {
 		super(

@@ -20,7 +20,7 @@ import {
 	type QueryWorkerResponse,
 	SqliteWorkerStatementError,
 } from "./bun-query-protocol.js";
-import { SqliteCommitOutcomeUnknownError } from "./bun.js";
+import { SqliteCleanupFailedError, SqliteCommitOutcomeUnknownError } from "./bun.js";
 import { QueryUnavailableError } from "./query-errors.js";
 import {
 	assertNotTransactionControl,
@@ -409,17 +409,28 @@ function nextId(slot: Slot): number {
 	return slot.nextId;
 }
 
-/** End a transaction that will not commit: roll it back and pool the worker, or retire it. */
-async function abandon(state: ExecutorState, slot: Slot, token: string): Promise<void> {
-	if (slot.state !== "busy") return;
+/** Only a positive reply confirms rollback. A discarded worker cannot certify an outcome. */
+async function abandon(
+	state: ExecutorState,
+	slot: Slot,
+	token: string,
+): Promise<Error | undefined> {
+	if (slot.state !== "busy") return new QueryUnavailableError();
 	let response: QueryWorkerResponse;
 	try {
 		response = await request(slot, { id: nextId(slot), op: "rollback", token });
 	} catch {
-		return;
+		discard(slot);
+		return new QueryUnavailableError();
 	}
-	if (response.ok) release(state, slot);
-	else discard(slot);
+	if (response.ok) {
+		release(state, slot);
+		return undefined;
+	}
+	discard(slot);
+	return response.error.type === "sql"
+		? new SqliteWorkerStatementError(response.error)
+		: new QueryUnavailableError();
 }
 
 async function begin(
@@ -594,7 +605,8 @@ async function commitTransaction<T>(
 		release(state, slot);
 		throw new SqliteCommitOutcomeUnknownError(error);
 	}
-	await abandon(state, slot, token);
+	const rollbackError = await abandon(state, slot, token);
+	if (rollbackError) throw new SqliteCleanupFailedError(error, rollbackError);
 	throw error;
 }
 
@@ -628,6 +640,17 @@ async function runOnTransaction<T>(
 		});
 	}
 	let result: T;
+	const cancel = async (error: unknown): Promise<never> => {
+		const rollbackError = await abandon(state, slot, token);
+		// A worker lost during a statement already reported unavailability. Keep that failure
+		// sticky, but never expose a callback's rollback-only signal after an unconfirmed abort.
+		if (rollbackError && origin === "ordinary") {
+			if (handle.failure?.error === error && error instanceof QueryUnavailableError) throw error;
+			throw new SqliteCleanupFailedError(error, rollbackError);
+		}
+		if (isRecoverableRollbackOutcome(error) && handle.failure) throw handle.failure.error;
+		throw error;
+	};
 	try {
 		try {
 			result = await runInsideTransaction(state, () => operation(handle.transaction));
@@ -636,15 +659,10 @@ async function runOnTransaction<T>(
 		}
 	} catch (error) {
 		await handle.finish();
-		await abandon(state, slot, token);
-		if (isRecoverableRollbackOutcome(error) && handle.failure) throw handle.failure.error;
-		throw error;
+		return cancel(error);
 	}
 	await handle.finish();
-	if (handle.failure) {
-		await abandon(state, slot, token);
-		throw handle.failure.error;
-	}
+	if (handle.failure) return cancel(handle.failure.error);
 	if (behavior === "lease") {
 		const response = await request(slot, { id: nextId(slot), op: "rollback", token });
 		if (!response.ok) {

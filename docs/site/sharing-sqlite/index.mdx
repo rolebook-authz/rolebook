@@ -274,10 +274,10 @@ before each of its own statements inside a transaction, and before its `COMMIT`.
 Once its transaction is found gone, the executor runs nothing further for it, not even a
 `ROLLBACK`. Work before another `COMMIT` may already be saved; after another `ROLLBACK` none is.
 
-If reading the transaction state throws, whether a transaction is open is unknown, and the executor
-sends nothing further: at the start of a call, before a statement or before `COMMIT` it throws
-`SqliteTransactionStateUnknownError`; after one of its statements failed or during cleanup,
-`SqliteCleanupFailedError`; after its own `COMMIT` threw, `SqliteCommitOutcomeUnknownError`. Each carries
+If a state read throws or returns a non-boolean after creation, the executor sends nothing further.
+At the start of a call, before a statement or before `COMMIT` it throws `SqliteTransactionStateUnknownError`.
+After a statement fails or during cleanup it throws `SqliteCleanupFailedError`. After its own
+`COMMIT` throws, it reports `SqliteCommitOutcomeUnknownError`. Each carries
 the read's error in `readError`. A `SqliteCommitOutcomeUnknownError` with a `readError` is the one
 case where an unknown commit outcome comes with a retired executor: reconcile the change's receipt
 through an executor on a **new** connection before retrying.
