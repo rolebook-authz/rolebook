@@ -531,25 +531,33 @@ async function checkPostgresPeers(root: string, manifest: Manifest, pins: readon
 /**
  * The SQLite scaffold creates its executor in the 2.x forms (a path, or a function that creates the
  * libSQL client), which no 1.x release of @rolebook/sharing-sqlite accepts. A project that already
- * declares the adapter must allow 2.x in every declaration, and an installed copy must be 2.x;
- * a range semver cannot read is refused. init never changes the declaration itself.
+ * declares the adapter must allow 2.x in every declaration, and an installed copy must be 2.x.
+ * A spec semver cannot read as a range (a dist-tag, a git URL, `workspace:*`, a file path) says
+ * nothing init can judge: with a copy installed, that copy decides; with none, init scaffolds and
+ * returns a note that the generated code needs 2.0.0 or later. init never changes the declaration.
  */
-async function checkSqliteAdapter(root: string, manifest: Manifest) {
+async function checkSqliteAdapter(root: string, manifest: Manifest): Promise<string | undefined> {
 	const name = "@rolebook/sharing-sqlite";
 	const required = PACKAGE_RANGES[name] as string;
 	const ranges = everyDeclaredRange(manifest)[name];
-	if (!ranges) return;
+	if (!ranges) return undefined;
 	const refuse = (found: string) =>
 		new CliError(
 			"INCOMPATIBLE_SHARING_SQLITE",
 			`Cannot scaffold the SQLite executor with ${name}@${found}: the generated code needs ${name} ${required}, and ${found} does not allow it. Update ${name} to ${required} in package.json, install it, and run init again.`,
 		);
+	const unread: string[] = [];
 	for (const range of ranges) {
-		if (semver.validRange(range) === null || !semver.intersects(range, required))
-			throw refuse(range);
+		if (semver.validRange(range) === null) unread.push(range);
+		else if (!semver.intersects(range, required)) throw refuse(range);
 	}
 	const installed = (await installedManifest(root, name))?.manifest.version;
-	if (installed !== undefined && !semver.satisfies(installed, required)) throw refuse(installed);
+	if (installed !== undefined) {
+		if (!semver.satisfies(installed, required)) throw refuse(installed);
+		return undefined;
+	}
+	if (unread.length === 0) return undefined;
+	return `${unread.map((spec) => `${name}@${spec}`).join(", ")} in package.json is not a version range init can check, and no copy is installed: the generated SQLite code needs ${name} 2.0.0 or later (${required}). Make sure it resolves to such a release.`;
 }
 
 const SOURCE_LABEL: Readonly<Record<Source, string>> = {
@@ -716,8 +724,10 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 		sharing !== undefined &&
 		(packages.dependencies.includes("@rolebook/sharing-postgres") ||
 			Object.hasOwn(everyDeclaredDependency(manifest), "@rolebook/sharing-postgres"));
-	if (packages.dependencies.includes("@rolebook/sharing-sqlite"))
-		await checkSqliteAdapter(root, manifest);
+	if (packages.dependencies.includes("@rolebook/sharing-sqlite")) {
+		const unchecked = await checkSqliteAdapter(root, manifest);
+		if (unchecked !== undefined) notes.push(unchecked);
+	}
 	const pins = postgres || sharing?.status === "add" ? await sharing1Pins(root, manifest) : [];
 	if (postgres) {
 		await checkPostgresPeers(root, manifest, pins);

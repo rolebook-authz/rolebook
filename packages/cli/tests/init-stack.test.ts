@@ -435,7 +435,7 @@ describe("init plans", () => {
 		}
 	});
 
-	test("SQLite refuses a declared @rolebook/sharing-sqlite that excludes 2.x before writing files or installing", async () => {
+	test("SQLite refuses a declared @rolebook/sharing-sqlite that excludes 2.x before writing files or installing, and notes a spec it cannot check", async () => {
 		const args = ["--json", "--mode", "sharing", "--db", "sqlite", "--auth", "custom"];
 		const adapter = (plan: { dependencies: PlannedPackage[] }) =>
 			plan.dependencies.find((pkg) => pkg.name === "@rolebook/sharing-sqlite");
@@ -452,8 +452,17 @@ describe("init plans", () => {
 				},
 				"^1.2.0",
 			],
-			// A range semver cannot read is refused.
-			[{ "package.json": { dependencies: { "@rolebook/sharing-sqlite": "latest" } } }, "latest"],
+			// A spec semver cannot read, with a 1.x copy installed: the installed copy decides.
+			[
+				{
+					"package.json": { dependencies: { "@rolebook/sharing-sqlite": "latest" } },
+					"node_modules/@rolebook/sharing-sqlite/package.json": {
+						name: "@rolebook/sharing-sqlite",
+						version: "1.2.1",
+					},
+				},
+				"1.2.1",
+			],
 			// The range allows 2.x, but the installed copy is 1.x.
 			[
 				{
@@ -505,6 +514,48 @@ describe("init plans", () => {
 			}),
 		});
 		expect(installed.code).toBe(0);
+		// A spec init cannot judge (a dist-tag, a git URL, a workspace or a file path) and no copy
+		// installed: scaffolded, with a note that the generated code needs 2.0.0 or later.
+		for (const spec of [
+			"latest",
+			"github:example/sharing-sqlite#main",
+			"git+https://example.com/sharing-sqlite.git",
+			"workspace:*",
+			"file:../sharing-sqlite",
+		]) {
+			const cwd = project({
+				"package.json": { dependencies: { "@rolebook/sharing-sqlite": spec } },
+			});
+			const result = await init([...args, "--yes"], { cwd });
+			expect({ spec, code: result.code }).toEqual({ spec, code: 0 });
+			const notes: string[] = result.json().notes;
+			expect(notes).toContain(
+				`@rolebook/sharing-sqlite@${spec} in package.json is not a version range init can check, and no copy is installed: the generated SQLite code needs @rolebook/sharing-sqlite 2.0.0 or later (^2.0.0). Make sure it resolves to such a release.`,
+			);
+			expect(adapter(result.json())).toEqual({
+				name: "@rolebook/sharing-sqlite",
+				range: spec,
+				status: "not-installed",
+			});
+			expect(existsSync(join(cwd, "lib", "authz"))).toBe(true);
+			expect(JSON.parse(readFileSync(join(cwd, "package.json"), "utf8"))).toEqual({
+				dependencies: { "@rolebook/sharing-sqlite": spec },
+			});
+		}
+		// The same spec with a 2.x copy installed: the installed copy decides, and there is no note.
+		const tagged = await init([...args, "--dry-run"], {
+			cwd: project({
+				"package.json": { dependencies: { "@rolebook/sharing-sqlite": "latest" } },
+				"node_modules/@rolebook/sharing-sqlite/package.json": {
+					name: "@rolebook/sharing-sqlite",
+					version: "2.0.0",
+				},
+			}),
+		});
+		expect(tagged.code).toBe(0);
+		expect(tagged.json().notes.some((note: string) => note.includes("not a version range"))).toBe(
+			false,
+		);
 		const fresh = await init([...args, "--dry-run"], {
 			cwd: project({ "package.json": { dependencies: {} } }),
 		});
