@@ -413,6 +413,28 @@ describe("libSQL: checks inside transaction()", () => {
 });
 
 describe("libSQL: the bare query() on the client's connection", () => {
+	test("FAULT INJECTION: a busy PRAGMA replaces the idle connection without transaction cleanup", async () => {
+		const world = retainedLibsql(await prepared());
+		try {
+			await world.executor.query("CREATE TEMP TABLE marker (id INTEGER)");
+			const busy = injected("busy reading the pragma", "SQLITE_BUSY");
+			world.control.execute = async (sql, execute) => {
+				if (sql === "PRAGMA journal_mode") throw busy;
+				return execute();
+			};
+			const mark = world.calls.length;
+			expect(await rejection(world.executor.query("PRAGMA journal_mode"))).toBe(busy);
+			expect(world.calls.slice(mark)).toEqual(["client: PRAGMA journal_mode"]);
+			// A temporary table belongs only to the original connection.
+			const result = await world.executor.query(
+				"SELECT name FROM sqlite_temp_schema WHERE name = 'marker'",
+			);
+			expect(result.rows).toEqual([]);
+		} finally {
+			world.dispose();
+		}
+	});
+
 	test("FAULT INJECTION: a COMMIT reporting no transaction must not roll back a replacement", async () => {
 		const url = await prepared();
 		const world = retainedLibsql(url);
@@ -577,6 +599,15 @@ describe("libSQL: creating the executor", () => {
 		};
 		expect(() => createLibsqlExecutor(() => remote as never)).toThrow(/remote libSQL/);
 		expect(closed).toBe(1);
+	});
+
+	test("a rejected async factory is refused synchronously and its rejection is handled", async () => {
+		const invalid = async () => {
+			throw new Error("failed to open");
+		};
+		expect(() => createLibsqlExecutor(invalid as never)).toThrow(SqliteExecutorSourceError);
+		// Let the rejected promise settle so an unhandled rejection fails the test run.
+		await new Promise((resolve) => setTimeout(resolve, 0));
 	});
 
 	test("an async factory is refused by name, and the client it resolves to is closed", async () => {
