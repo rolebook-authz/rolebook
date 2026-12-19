@@ -239,7 +239,9 @@ import { requiredEnv } from "${imp("env")}";
 
 // Rolebook's executor opens its own connection to the file (WAL, foreign keys on, synchronous
 // FULL) and is the only code that runs statements on it. Your application keeps its own
-// connection; write together with Rolebook through executor.transaction().
+// connection. To write a row of yours atomically with Rolebook's, run it in the transaction
+// Rolebook hands you: withLifecycleTransaction(), withImmediateTransaction() or a mutation's
+// hooks.beforeCommit.
 export const executor = createBunSqliteExecutor(requiredEnv("SQLITE_PATH"));
 
 ${descriptor}`;
