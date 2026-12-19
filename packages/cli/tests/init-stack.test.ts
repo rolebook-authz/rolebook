@@ -615,6 +615,35 @@ describe("init plans", () => {
 		}
 	});
 
+	test("SQLite checks the companion peer against the adapter the generated files resolve", async () => {
+		const adapter = "@rolebook/sharing-sqlite";
+		const name = "@rolebook/teams";
+		for (const version of ["2.0.0", "2.1.0"]) {
+			const cwd = project({
+				"package.json": { dependencies: { [name]: "^2.0.0", [adapter]: "^2.0.0" } },
+				[`node_modules/${name}/package.json`]: {
+					name,
+					version: "2.0.0",
+					peerDependencies: { [adapter]: "^2.1.0" },
+				},
+				[`node_modules/${adapter}/package.json`]: { name: adapter, version: "2.1.0" },
+				[`lib/node_modules/${adapter}/package.json`]: { name: adapter, version },
+			});
+			const result = await init(
+				["--json", "--mode", "sharing", "--db", "sqlite", "--auth", "custom", "--no-install"],
+				{ cwd },
+			);
+			const compatible = version === "2.1.0";
+			expect(result.code).toBe(compatible ? 0 : 2);
+			expect(existsSync(join(cwd, "lib", "authz"))).toBe(compatible);
+			if (!compatible) {
+				expect(result.stderr).toContain(`${name}@2.0.0`);
+				expect(result.stderr).toContain(`${adapter}@2.0.0`);
+				expect(result.stderr).toContain("^2.1.0");
+			}
+		}
+	});
+
 	test("only SQLite recipes raise the install floors for the CLI and sign-in integrations", async () => {
 		for (const [auth, name, sqlite, postgres] of [
 			["better-auth", "@rolebook/better-auth", "^1.3.0", "^1.2.0"],
