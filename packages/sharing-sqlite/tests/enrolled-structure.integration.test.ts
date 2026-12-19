@@ -248,6 +248,11 @@ ON CONFLICT (tenant_id, subject_type, id) DO UPDATE SET revision = revision + 1,
 		const index = begins.findIndex((seam) => seam.match(started));
 		return index < 0 ? undefined : begins.splice(index, 1)[0];
 	};
+	/** The seam for the next transaction start, taken without counting a start. */
+	const takeBeforeNextBegin = () => {
+		const index = begins.findIndex((seam) => seam.match(started + 1));
+		return index < 0 ? undefined : begins.splice(index, 1)[0];
+	};
 	let executor: Parameters<typeof createSqliteSharingAdapter>[0]["executor"];
 	let close = async () => {};
 	if (driver === "bun") {
@@ -286,13 +291,21 @@ ON CONFLICT (tenant_id, subject_type, id) DO UPDATE SET revision = revision + 1,
 			get(target, key) {
 				if (key === "transaction")
 					return async (...args: Parameters<typeof client.transaction>) => {
-						await takeBegin()?.run();
+						// The executor begins inside its idle-connection turn, where an action that
+						// begins a transaction of its own would wait for this turn to end. The seam for
+						// the next start runs once this transaction commits, before that start.
+						takeBegin();
 						const tx = await target.transaction(...args);
 						return new Proxy(tx, {
 							get(transaction, property) {
 								if (property === "execute")
 									return (statement: never) =>
 										seamed(statement, () => transaction.execute(statement));
+								if (property === "commit")
+									return async () => {
+										await transaction.commit();
+										await takeBeforeNextBegin()?.run();
+									};
 								const item = Reflect.get(transaction, property);
 								return typeof item === "function" ? item.bind(transaction) : item;
 							},
