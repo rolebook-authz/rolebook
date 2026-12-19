@@ -25,6 +25,8 @@ None of these errors is retried as a busy error, and none carries the operation'
 
 When a failed operation needs a rollback and the worker cannot confirm it, the executor throws `SqliteCleanupFailedError`. This includes opening the snapshot after `BEGIN`, ordinary transactions, protected reads and writes, and read-only leases. The pool discards that worker. The original error or timeout remains available in `originalError` for diagnosis only. No automatic retry, denial, refusal or replayed receipt follows from it.
 
+If a worker sees an open transaction after `COMMIT` returns, it is discarded and the caller receives `SqliteCommitOutcomeUnknownError`. Check the receipt before retrying. A standalone write that reports `QUERY_UNAVAILABLE` may also have committed. Check its effect before repeating it.
+
 **Migrating.** Replace `createBunSqliteExecutor(database)` with `createBunSqliteExecutor(path)` and keep `database` for the application's own statements. Move application statements that must commit with Sharing's rows into the transaction Rolebook hands out (`withLifecycleTransaction()`, `withImmediateTransaction()`), and retry application writes that fail with `SQLITE_BUSY`. Reconcile access changed while the connection was shared against the Sharing receipts and audit history.
 
 Docs updated: the SQLite page's executor section (rule, forms, costs, values, checks, limits, migration), the API reference, the operations page's busy retry, the package README, and the SQLite references of the `rolebook-add-sharing` and `rolebook-custom-roles` skills.

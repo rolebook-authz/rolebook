@@ -591,7 +591,8 @@ function openTransactionHandle(
  * whether a COMMIT is sent at all. A rejection is either a COMMIT never sent (the transaction
  * cannot have committed), a COMMIT the worker refused or SQLite failed with the transaction still
  * open (rolled back here), or a COMMIT whose outcome is unknown (`SqliteCommitOutcomeUnknownError`:
- * its worker was lost, or SQLite ended the transaction while COMMIT failed).
+ * its worker was lost, SQLite ended the transaction while COMMIT failed, or the worker saw
+ * an unexpected open transaction after COMMIT returned).
  */
 async function commitTransaction<T>(
 	state: ExecutorState,
@@ -606,6 +607,9 @@ async function commitTransaction<T>(
 	}
 	if (response.error.type !== "sql") {
 		discard(slot);
+		// COMMIT may already have saved the write. Never roll back a possible replacement.
+		if (response.error.type === "state" && response.inTransaction)
+			throw new SqliteCommitOutcomeUnknownError(new QueryUnavailableError());
 		throw new QueryUnavailableError();
 	}
 	const error = new SqliteWorkerStatementError(response.error);

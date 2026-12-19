@@ -159,7 +159,10 @@ with the timeout in `originalError`. The retiring worker may hold a lock until i
 
 **`COMMIT`.** Once `COMMIT` has been sent the lifetime no longer applies:
 
-- `COMMIT` succeeded: the run returns its normal result, even if `maxLifetimeMs` passed meanwhile;
+- When `COMMIT` succeeds and the worker confirms the transaction ended, the run returns its
+  normal result even if `maxLifetimeMs` passed meanwhile.
+- If `COMMIT` returns but the worker sees an open transaction, the pool discards the worker
+  and reports `SqliteCommitOutcomeUnknownError`. The write may already have committed.
 - `COMMIT` failed and the transaction is still open: it is rolled back and the failure is reported;
 - the worker was lost or the executor closed while `COMMIT` was in flight, or SQLite ended the
   transaction while `COMMIT` failed: `SqliteCommitOutcomeUnknownError` (`COMMIT_OUTCOME_UNKNOWN`),

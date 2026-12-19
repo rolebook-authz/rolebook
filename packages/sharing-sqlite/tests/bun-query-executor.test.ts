@@ -503,12 +503,12 @@ describe("worker executor failure handling", () => {
 		});
 	}
 
-	test("a COMMIT or ROLLBACK refused by the worker retires it without claiming a commit", async () => {
+	test("a refusal before COMMIT or during ROLLBACK retires the worker without claiming a commit", async () => {
 		const refuse = { op: "" };
 		const { executor, fake, count } = setup({
 			intercept: (request) =>
 				refuse.op !== "" && request.includes(`"op":"${refuse.op}"`)
-					? refusal(request, { type: "state" }, true)
+					? refusal(request, { type: "state" }, refuse.op === "rollback")
 					: undefined,
 		});
 		refuse.op = "commit";

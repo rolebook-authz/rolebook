@@ -18,6 +18,8 @@ import {
 	type QueryWorkerSession,
 	runQueryWorker,
 } from "../src/bun-query-worker-core.js";
+import { SqliteCommitOutcomeUnknownError } from "../src/bun.js";
+import { withImmediateRetry } from "../src/sql.js";
 import {
 	BunDatabase,
 	fakeHost,
@@ -822,6 +824,57 @@ describe("SQLite query worker transactions and tokens", () => {
 			error: { type: "state" },
 		});
 	});
+
+	for (const fault of ["replacement", "one bad flag"] as const)
+		test(`FAULT INJECTION: unexpected open state after COMMIT (${fault}) requires reconciliation`, async () => {
+			const file = database();
+			const sent: string[] = [];
+			let committing: QueryWorkerDatabase | undefined;
+			const fake = fakeHost({
+				Database: faulty({
+					prepare(sql, inner) {
+						sent.push(sql);
+						if (sql === "COMMIT") committing = inner;
+					},
+					state(open) {
+						if (!committing || open) return open;
+						const db = committing;
+						committing = undefined;
+						if (fault === "one bad flag") return true;
+						const replacement = db.prepare("BEGIN IMMEDIATE");
+						try {
+							replacement.run();
+						} finally {
+							replacement.finalize();
+						}
+						return db.inTransaction;
+					},
+				}),
+			});
+			const executor = createBunSqliteQueryExecutorWithHost(
+				{ filename: file.filename, maxConnections: 1 },
+				fake.host,
+			);
+			try {
+				let attempts = 0;
+				const error = await rejectionOf(
+					withImmediateRetry(executor, async (tx) => {
+						attempts++;
+						await tx.query("INSERT INTO item VALUES ('saved')");
+					}),
+				);
+				expect(error).toBeInstanceOf(SqliteCommitOutcomeUnknownError);
+				expect(attempts).toBe(1);
+				expect(sent.at(-1)).toBe("COMMIT");
+				expect(fake.workers[0]?.terminated).toBe(true);
+				expect(file.connect().query("SELECT v FROM item").all()).toEqual([{ v: "saved" }]);
+				await executor.query("INSERT INTO item VALUES ('next')");
+				expect(fake.workers[0]?.exited).toBe(true);
+				expect(fake.workers).toHaveLength(2);
+			} finally {
+				await executor.close();
+			}
+		});
 
 	test("a standalone BEGIN that slips past the parent reports the open state and refuses more work", () => {
 		const file = database();
