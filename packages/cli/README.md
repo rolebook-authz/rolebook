@@ -78,15 +78,18 @@ declare it:
 | `--auth custom` | `@rolebook/core`, `@rolebook/sharing`, `@rolebook/server`, the SQL adapter |
 
 The SQL adapter is `@rolebook/sharing-postgres` with `pg`, or `@rolebook/sharing-sqlite` with
-`bun:sqlite` under Bun and `@libsql/client` elsewhere. `--react` adds `@rolebook/client` and
+a Bun worker or a local libSQL client for custom sign-in on Node. `--react` adds `@rolebook/client` and
 `@rolebook/react` (and `nanostores` for Better Auth). `@rolebook/cli` is always a dev dependency, and
 `--adapter-tests` adds `@rolebook/sharing-testkit`.
 
 For [SQLite setup and compatible package versions](https://rolebook.dev/docs/cli#set-up-a-project),
 use separate connections through one SQLite library instance per file in each process.
-When using better-sqlite3 or node:sqlite, adapt the generated database module to the matching
-driver before running it. Mixing drivers can produce stale reads. The libSQL recipe requires a
-local file and `@libsql/client` 0.17.x.
+Run other drivers in separate processes to avoid stale reads. Clerk and WorkOS on SQLite
+require `--package-manager bun` and the checked Bun worker. Better Auth runs on Bun with
+any package manager and can keep an existing compatible SQLite 1.2.x worker setup. New
+projects use 2.x. Set `SQLITE_PATH` to the canonical absolute filename on Bun. For custom
+sign-in with another package manager, use `@libsql/client` 0.17.x and an absolute file URL
+in `SQLITE_URL`. SQLite `migrate.ts --print` previews Rolebook SQL without opening the file.
 
 The sharing files go in `src/authz/` (or `lib/authz/`): `policy.ts`, `resources.ts` (the browser-safe
 catalog), `env.ts` (required settings fail closed), `database.ts`, `sharing.ts`, `migrate.ts`, and per

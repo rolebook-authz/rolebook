@@ -531,7 +531,18 @@ describe("init plans", () => {
 	});
 
 	test("SQLite keeps compatible and opaque companion specs and notes unverified installations", async () => {
-		const args = ["--json", "--mode", "sharing", "--db", "sqlite", "--auth", "clerk", "--dry-run"];
+		const args = [
+			"--json",
+			"--mode",
+			"sharing",
+			"--db",
+			"sqlite",
+			"--auth",
+			"clerk",
+			"--package-manager",
+			"bun",
+			"--dry-run",
+		];
 		const name = "@rolebook/sharing-clerk";
 		for (const spec of [
 			"^1.1.0",
@@ -625,7 +636,7 @@ describe("init plans", () => {
 			"--db",
 			"sqlite",
 			"--auth",
-			"clerk",
+			"custom",
 			"--package-manager",
 		];
 		for (const [manager, name, version, files] of [
@@ -647,7 +658,7 @@ describe("init plans", () => {
 				{ "package.json": {}, "node_modules/@libsql/client/package.json": { version: "0.18.0" } },
 			],
 			[
-				"npm",
+				"bun",
 				clerk,
 				"1.1.0",
 				{
@@ -658,7 +669,14 @@ describe("init plans", () => {
 			],
 		] as const) {
 			const cwd = project(files);
-			const result = await init([...args, manager, "--install"], { cwd });
+			const result = await init(
+				[
+					...args.map((arg) => (name === clerk && arg === "custom" ? "clerk" : arg)),
+					manager,
+					"--install",
+				],
+				{ cwd },
+			);
 			expect(result.code).toBe(2);
 			expect(result.stderr).toContain(`${name}@${version}`);
 			expect(result.ran).toEqual([]);
@@ -720,7 +738,18 @@ describe("init plans", () => {
 			for (const db of ["sqlite", "postgres"]) {
 				const cwd = project({ "package.json": {} });
 				const result = await init(
-					["--json", "--dry-run", "--mode", "sharing", "--auth", auth, "--db", db],
+					[
+						"--json",
+						"--dry-run",
+						"--mode",
+						"sharing",
+						"--auth",
+						auth,
+						"--db",
+						db,
+						"--package-manager",
+						"bun",
+					],
 					{ cwd },
 				);
 				expect(result.code).toBe(0);
@@ -738,6 +767,118 @@ describe("init plans", () => {
 				);
 			}
 		}
+	});
+
+	test("SQLite listing providers require Bun before scaffolding or installing", async () => {
+		for (const auth of ["clerk", "workos"])
+			for (const flag of ["--dry-run", "--install"]) {
+				const cwd = project({ "package.json": {} });
+				const result = await init(
+					[
+						"--json",
+						"--mode",
+						"sharing",
+						"--db",
+						"sqlite",
+						"--auth",
+						auth,
+						"--package-manager",
+						"npm",
+						flag,
+					],
+					{ cwd },
+				);
+				expect(result.code).toBe(2);
+				expect(result.stderr).toContain("--package-manager bun");
+				expect(result.stderr).toContain("--db postgres");
+				expect(result.ran).toEqual([]);
+				expect(readdirSync(cwd)).toEqual(["package.json"]);
+			}
+	});
+
+	test("Better Auth preserves an existing 1.2 worker pair, checking the actual peer and client", async () => {
+		const adapter = "@rolebook/sharing-sqlite";
+		const plugin = "@rolebook/better-auth";
+		const args = [
+			"--json",
+			"--mode",
+			"sharing",
+			"--db",
+			"sqlite",
+			"--auth",
+			"better-auth",
+			"--no-install",
+		];
+		for (const [spec, installed, peer, client, ok] of [
+			["^1.2.0", "1.2.1", "^1", "^0.17", true],
+			["1.2.1", undefined, "^1", "^0.17", true],
+			["^1 || ^2", "1.2.1", "^1", "^0.17", true],
+			["^1.2.0", "1.2.1", "^2", "^0.17", false],
+			["^1.2.0", "1.2.1", "^1", "^0.18", false],
+			["^2", "1.2.1", "^1", "^0.17", false],
+			["^1", "1.1.0", "^1", "^0.17", false],
+			["^1.2.0", "2.0.0", "^1", "^0.17", false],
+		] as const) {
+			const cwd = project({
+				"package.json": {
+					dependencies: { [adapter]: spec, [plugin]: "1.2.1", "@libsql/client": client },
+					devDependencies: { "@rolebook/cli": "^1.1.0" },
+				},
+				...(installed ? { [`node_modules/${adapter}/package.json`]: { version: installed } } : {}),
+				[`node_modules/${plugin}/package.json`]: {
+					version: "1.2.1",
+					peerDependencies: { [adapter]: peer },
+				},
+				"node_modules/@rolebook/cli/package.json": {
+					version: "1.1.0",
+					peerDependencies: { [adapter]: "^1" },
+				},
+			});
+			const result = await init(args, { cwd });
+			expect({ spec, installed, peer, client, code: result.code }).toEqual({
+				spec,
+				installed,
+				peer,
+				client,
+				code: ok ? 0 : 2,
+			});
+			expect(existsSync(join(cwd, "lib/authz"))).toBe(ok);
+			if (ok) {
+				expect(result.json().notes.join(" ")).toContain(
+					"upgrade to @rolebook/sharing-sqlite ^2.0.0",
+				);
+				expect(result.json().nextSteps.join(" ")).toContain("bun lib/authz/migrate.ts");
+			}
+		}
+	});
+
+	test("SQLite rejects malformed ranges even with a compatible hoisted installation", async () => {
+		const name = "@rolebook/sharing-sqlite";
+		for (const spec of [
+			"2.0.0 <bad",
+			">=banana",
+			"2.x || not a range",
+			"2.0.0 banana",
+			"not a range || ^2",
+			"npm:@rolebook/sharing-sqlite@>=banana",
+		])
+			for (const installed of [false, true]) {
+				const cwd = join(
+					project({
+						"app/package.json": { dependencies: { [name]: spec } },
+						...(installed ? { [`node_modules/${name}/package.json`]: { version: "2.0.0" } } : {}),
+					}),
+					"app",
+				);
+				const result = await init(
+					["--json", "--mode", "sharing", "--db", "sqlite", "--auth", "custom", "--install"],
+					{ cwd },
+				);
+				expect(result.code).toBe(2);
+				expect(result.stderr).toContain("Invalid version range");
+				expect(result.ran).toEqual([]);
+				expect(readdirSync(cwd)).toEqual(["package.json"]);
+			}
 	});
 
 	test("SQLite needs a stable adapter version in each declared range", async () => {
@@ -1087,9 +1228,12 @@ describe("init plans", () => {
 			"Found @prisma/client, which works with PostgreSQL and SQLite, so the database is not guessed: choose --db postgres or --db sqlite",
 		);
 		const chosen = (
-			await init(["--mode", "sharing", "--db", "sqlite", "--json", "--dry-run"], {
-				cwd: prisma,
-			})
+			await init(
+				["--mode", "sharing", "--db", "sqlite", "--json", "--dry-run", "--package-manager", "bun"],
+				{
+					cwd: prisma,
+				},
+			)
 		).json();
 		expect(chosen.choices.db).toEqual({ value: "sqlite", source: "flag" });
 		expect(chosen.choices.auth.value).toBe("clerk");
@@ -1339,7 +1483,7 @@ describe("package names that are Object.prototype members", () => {
 describe("init at a terminal", () => {
 	test("asks the mode, then what it cannot detect, then confirms the files and the install", async () => {
 		const dir = project({ "package.json": { dependencies: { "@prisma/client": "*", next: "*" } } });
-		const result = await init([], {
+		const result = await init(["--package-manager", "bun"], {
 			cwd: dir,
 			answers: ["sharing", "mysql", "SQLite", "workos", "", "y"],
 		});
@@ -1357,8 +1501,8 @@ describe("init at a terminal", () => {
 		expect(result.stdout).toContain("Sign-in: workos (chosen)");
 		expect(result.stdout).toContain("lib/authz/identity.ts  would create");
 		expect(result.stdout).toContain("lib/authz/identity.ts  created");
-		expect(result.ran.map((exec) => exec.args[0])).toEqual(["install", "install"]);
-		expect(readFileSync(join(dir, "lib/authz/identity.ts"), "utf8")).toContain(
+		expect(result.ran.map((exec) => exec.args[0])).toEqual(["add", "add"]);
+		expect(readFileSync(join(dir, "lib/authz/projection.ts"), "utf8")).toContain(
 			"createWorkOSSqliteIdentityProjectionKit",
 		);
 	});

@@ -394,6 +394,10 @@ async function decide(
 	}
 	if (auth.value === "clerk" || auth.value === "workos") {
 		const name = auth.value === "clerk" ? "Clerk" : "WorkOS";
+		if (db.value === "sqlite" && packageManager.value !== "bun")
+			throw usage(
+				`${name} on SQLite requires the Bun worker for checked listing. Use --package-manager bun and run the application on Bun, or choose --db postgres on Node.`,
+			);
 		notes.push(
 			`${name}: Sharing reads users and memberships from a local projection that verified webhooks keep current, so revocation lags by the webhook delivery time. Roles map explicitly in identity.ts; membership alone grants nothing.`,
 		);
@@ -533,21 +537,33 @@ async function checkPostgresPeers(root: string, manifest: Manifest, pins: readon
 const SQLITE_ADAPTER = "@rolebook/sharing-sqlite";
 const LIBSQL_CLIENT = "@libsql/client";
 
-/**
- * The generated code needs a stable 2.x release of the adapter. Each declared companion
- * must accept that adapter. Check both the ranges and the installed copy: adding a peer
- * can leave an older release installed even when its range permits an upgrade.
- */
+// Better Auth already used the worker in 1.2. Keep that setup when the project
+// selects it. A new install, including an unpinned choice of either major, uses 2.x.
+async function usesExistingWorker(from: string, manifest: Manifest): Promise<boolean> {
+	const spec = everyDeclaredDependency(manifest)[SQLITE_ADAPTER];
+	if (!spec) return false;
+	const { default: semver } = await import("semver");
+	const installed = (await installedManifest(from, SQLITE_ADAPTER))?.manifest.version;
+	if (typeof installed === "string") return semver.satisfies(installed, "^1.2.0");
+	const range = semver.validRange(spec.trim().replace(/^npm:@rolebook\/sharing-sqlite@/, ""));
+	return !!range && semver.intersects(range, "^1.2.0") && !semver.intersects(range, "^2.0.0");
+}
+
+// Adding a peer can leave an older release installed even when its range permits an upgrade.
 async function checkSqlitePackage(
 	from: string,
 	manifest: Manifest,
 	name: string,
+	existingWorker: boolean,
 	adapterVersion?: string,
 	imported = false,
 ): Promise<{ installed?: string; note?: string }> {
-	const required = SQLITE_PACKAGE_RANGES[name] as string;
-	// The adapter API is pinned to 2.x. For companions, the recipe's install range
-	// gives the first compatible release, not an upper bound on existing projects.
+	const required =
+		(existingWorker ? SHARING_2_FLOORS[name] : undefined) ??
+		(SQLITE_PACKAGE_RANGES[name] as string);
+	const adapterRange = existingWorker ? "^1.2.0" : "^2.0.0";
+	const adapterLine = existingWorker ? "1.2 or later in 1.x" : "2.x";
+	// Companion floors are minimums. Check the actual adapter peer separately.
 	const companion = name !== SQLITE_ADAPTER && name !== LIBSQL_CLIENT;
 	const accepted = companion ? required.replace(/^\^/, ">=") : required;
 	let allowsOldAdapter = false;
@@ -558,7 +574,7 @@ async function checkSqlitePackage(
 			`Cannot scaffold the SQLite executor. ${problem} Install ${name} ${required} and run init again.`,
 		);
 	const reason = companion
-		? " The companion must accept @rolebook/sharing-sqlite ^2.0.0."
+		? ` The companion must accept @rolebook/sharing-sqlite ${adapterRange}.`
 		: name === LIBSQL_CLIENT
 			? " The SQLite adapter requires @libsql/client >=0.17.0 <0.18.0 when installed."
 			: "";
@@ -598,8 +614,10 @@ async function checkSqlitePackage(
 		const target = trimmed.startsWith(alias) ? trimmed.slice(alias.length) : trimmed;
 		const range = semver.validRange(target);
 		if (range === null) {
-			// A malformed comparator is not an opaque source such as a tag or Git URL.
-			if (/^[~^<>=]+\s*v?\d/.test(target))
+			// Paths and source URLs may contain spaces or comparator characters.
+			// A dist-tag is a single token, never a comparator or a union.
+			const source = /^(?:[a-z][a-z+.-]*:|[.~]?[\\/]|\.\.[\\/]|git@)/i.test(target);
+			if (!source && (/^[~^<>=]/.test(target) || /[\s|<>]/.test(target)))
 				throw invalid(`Invalid version range for ${name} in ${section} (${spec}).`);
 			unread.push(spec);
 			continue;
@@ -630,10 +648,10 @@ async function checkSqlitePackage(
 			const peer = copy.peerDependencies?.[SQLITE_ADAPTER];
 			if (peer !== undefined) {
 				const range = typeof peer === "string" ? semver.validRange(peer) : null;
-				if (!range || !allowsStable(range, SQLITE_PACKAGE_RANGES[SQLITE_ADAPTER] as string))
+				if (!range || !allowsStable(range, adapterRange))
 					throw new CliError(
 						"INCOMPATIBLE_SHARING_SQLITE",
-						`Cannot scaffold the SQLite executor with ${name}@${installed} installed at ${folder}. Choose a release whose ${SQLITE_ADAPTER} peer accepts stable 2.x and run init again.`,
+						`Cannot scaffold the SQLite executor with ${name}@${installed} installed at ${folder}. Choose a release whose ${SQLITE_ADAPTER} peer accepts stable ${adapterLine} and run init again.`,
 					);
 				if (adapterVersion && !semver.satisfies(adapterVersion, range))
 					throw new CliError(
@@ -642,7 +660,7 @@ async function checkSqlitePackage(
 					);
 			} else if (!semver.satisfies(installed, required)) {
 				return {
-					note: `Check that ${name}@${installed} supports ${SQLITE_ADAPTER} 2.x. It declares no SQLite peer.`,
+					note: `Check that ${name}@${installed} supports ${SQLITE_ADAPTER} ${adapterLine}. It declares no SQLite peer.`,
 				};
 			}
 		}
@@ -655,8 +673,9 @@ async function checkSqlitePackage(
 		};
 	if (name !== SQLITE_ADAPTER)
 		return {
-			note: `No copy of ${name} is installed. Check that the resolved version matches ${required} or a later release compatible with SQLite 2.x, and update the lockfile if needed.`,
+			note: `No copy of ${name} is installed. Check that the resolved version matches ${required} or a later release compatible with SQLite ${adapterLine}, and update the lockfile if needed.`,
 		};
+	if (existingWorker) return {};
 	if (allowsOldAdapter && unread.length === 0)
 		return {
 			note: `The declared ${name} range also allows 1.x. Check that the lockfile resolves to a stable 2.x release before running the generated code.`,
@@ -740,7 +759,7 @@ function sharingSteps(
 				: `Wrap the pages that share in RolebookProvider from ${at("rolebook-provider.tsx")}, passing the scope from the same verified session`,
 		);
 	steps.push(
-		`Create your resource tables, then apply the Rolebook migrations as their own deploy step: ${runScript(choices.packageManager.value, at("migrate.ts"))} (add --print to review the SQL first)`,
+		`Create your resource tables, then apply the Rolebook migrations as their own deploy step: ${runScript(auth === "better-auth" && choices.db?.value === "sqlite" ? "bun" : choices.packageManager.value, at("migrate.ts"))} (add --print to review the SQL first)`,
 	);
 	if (choices.adapterTests)
 		steps.push(
@@ -841,17 +860,29 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 				["better-sqlite3", "sqlite3", "sqlite", LIBSQL_CLIENT].includes(name) && name !== driver,
 		);
 		notes.push(
-			`${other.length ? `Found ${other.join(", ")}. ` : ""}This recipe uses ${driver}. Use separate connections through the same SQLite library instance for one file in a process. Mixing drivers can return stale data. If your app uses another driver, adapt database.ts to that driver before running it or use separate processes.`,
+			`${other.length ? `Found ${other.join(", ")}. ` : ""}This recipe uses ${driver}. Use separate connections through the same SQLite library instance for one file in a process. Mixing drivers can return stale data. If your app uses another driver, keep it in a separate process. The Bun stack requires its checked worker.`,
 		);
-		const adapter = await checkSqlitePackage(from, manifest, SQLITE_ADAPTER);
+		const existingWorker =
+			recipe.auth === "better-auth" && (await usesExistingWorker(from, manifest));
+		if (existingWorker)
+			notes.push(
+				"Keeping the Better Auth worker on @rolebook/sharing-sqlite ^1.2.0. Verify the lockfile and upgrade to @rolebook/sharing-sqlite ^2.0.0 with @rolebook/better-auth ^1.3.0 and @rolebook/cli ^1.2.0. Never pass a shared connection to an executor.",
+			);
+		const adapter = await checkSqlitePackage(from, manifest, SQLITE_ADAPTER, existingWorker);
 		if (adapter.note !== undefined) notes.push(adapter.note);
 		const upgrades: string[] = [];
 		for (const name of [LIBSQL_CLIENT, ...Object.keys(SQLITE_2_FLOORS)]) {
 			try {
 				const imported = packages.dependencies.includes(name);
-				const project = await checkSqlitePackage(root, manifest, name, adapter.installed);
+				const project = await checkSqlitePackage(
+					root,
+					manifest,
+					name,
+					existingWorker,
+					adapter.installed,
+				);
 				const visible = imported
-					? await checkSqlitePackage(from, manifest, name, adapter.installed, true)
+					? await checkSqlitePackage(from, manifest, name, existingWorker, adapter.installed, true)
 					: project;
 				for (const { note } of [project, visible])
 					if (note !== undefined && !notes.includes(note)) notes.push(note);
