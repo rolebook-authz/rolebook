@@ -86,7 +86,20 @@ async function terminalErrors() {
 	}
 	{
 		const { database, state, executor } = open();
-		errors["6h SqliteTransactionStateUnknownError"] = await failure(
+		errors["6h SqliteTransactionStateUnknownError (state unreadable before a statement)"] =
+			await failure(
+				executor.transaction({ behavior: "immediate" }, async (tx) => {
+					await tx.query("INSERT INTO t VALUES (1)");
+					state.unreadable = true;
+					await tx.query("INSERT INTO t VALUES (2)");
+				}),
+			);
+		state.unreadable = false;
+		if (database.inTransaction) database.exec("ROLLBACK");
+	}
+	{
+		const { database, state, executor } = open();
+		errors["6h SqliteCleanupFailedError (state unreadable during cleanup)"] = await failure(
 			executor.transaction({ behavior: "immediate" }, async (tx) => {
 				await tx.query("INSERT INTO t VALUES (1)");
 				state.unreadable = true;
@@ -95,6 +108,44 @@ async function terminalErrors() {
 		);
 		state.unreadable = false;
 		database.exec("ROLLBACK");
+	}
+	{
+		const { state, executor } = open();
+		errors["6h SqliteTransactionStateUnknownError (state unreadable before COMMIT)"] =
+			await failure(
+				executor.transaction({ behavior: "immediate" }, async (tx) => {
+					await tx.query("INSERT INTO t VALUES (1)");
+					state.unreadable = true;
+					return "done";
+				}),
+			);
+		state.unreadable = false;
+	}
+	for (const entry of ["query()", "transaction()"]) {
+		const { state, executor } = open();
+		state.unreadable = true;
+		errors[`6h SqliteTransactionStateUnknownError (state unreadable when a ${entry} call begins)`] =
+			await failure(
+				entry === "query()"
+					? executor.query("SELECT 1")
+					: executor.transaction({ behavior: "immediate" }, async () => "never"),
+			);
+		state.unreadable = false;
+	}
+	{
+		const database = new Database(":memory:");
+		const readError = new Error("injected: the state cannot be read");
+		try {
+			built.createBunSqliteExecutor(() => ({
+				prepare: (sql) => database.prepare(sql),
+				get inTransaction() {
+					throw readError;
+				},
+				close: () => database.close(),
+			}));
+		} catch (error) {
+			errors["6h SqliteTransactionStateUnknownError (state unreadable at creation)"] = error;
+		}
 	}
 	{
 		const { executor } = open();
@@ -112,8 +163,31 @@ async function terminalErrors() {
 }
 
 const errors = await terminalErrors();
+const expected = {
+	"6b SqliteTransactionEndedError": "SqliteTransactionEndedError",
+	"SqliteExecutorRetiredError after 6b": "SqliteExecutorRetiredError",
+	"6d SqliteCleanupFailedError": "SqliteCleanupFailedError",
+	"6h SqliteTransactionStateUnknownError (state unreadable before a statement)":
+		"SqliteTransactionStateUnknownError",
+	"6h SqliteCleanupFailedError (state unreadable during cleanup)": "SqliteCleanupFailedError",
+	"6h SqliteTransactionStateUnknownError (state unreadable before COMMIT)":
+		"SqliteTransactionStateUnknownError",
+	"5g SqliteStatementInputError": "SqliteStatementInputError",
+	"5d SqliteForeignTransactionError": "SqliteForeignTransactionError",
+};
+// Include every call-entry check as well as the reads inside a transaction.
+for (const entry of [
+	"at creation",
+	"when a query() call begins",
+	"when a transaction() call begins",
+])
+	expected[`6h SqliteTransactionStateUnknownError (state unreadable ${entry})`] =
+		"SqliteTransactionStateUnknownError";
+assert.deepEqual(Object.keys(errors).sort(), Object.keys(expected).sort());
 const classified = {};
 for (const [name, error] of Object.entries(errors)) {
+	// Each row's label names the error it reports.
+	assert.equal(error?.name, expected[name], name);
 	assert.ok(error instanceof Error, name);
 	classified[name] = {
 		error: error.name,
