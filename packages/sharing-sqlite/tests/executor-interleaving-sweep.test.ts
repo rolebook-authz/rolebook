@@ -33,12 +33,12 @@ import { temporaryDirectory } from "./support.js";
  *
  * Interferences: a plain write ("write"); a transaction of the application's own ("own
  * transaction": BEGIN IMMEDIATE, a write, COMMIT, rolled back if any step fails); a bare COMMIT; a
- * bare ROLLBACK; and ROLLBACK then BEGIN ("replace").
+ * bare ROLLBACK; ROLLBACK then BEGIN ("replace"); and a bare BEGIN left open ("begin").
  *
  * Asserted at every point, for each command, interference and driver:
  * - a command that reports APPLIED left the sharing tables exactly as after it;
- * - an error is either SQLite's own (from a statement the application's interference broke) or
- *   one of the executor's named errors, and after a terminal one the executor is retired;
+ * - an error is exactly one this interference is allowed to produce (ALLOWED_ERRORS, by class name
+ *   and code), and after it the executor is retired;
  * - a retry with the same idempotency key, on a new executor, ends with the after-state and its
  *   receipt agrees (ALREADY_APPLIED when the change was saved, APPLIED when it was not);
  * - the connection is left outside any transaction.
@@ -55,7 +55,7 @@ import { temporaryDirectory } from "./support.js";
  */
 
 type Command = "grantRole" | "revokeMember";
-type Interference = "write" | "own transaction" | "commit" | "rollback" | "replace";
+type Interference = "write" | "own transaction" | "commit" | "rollback" | "replace" | "begin";
 type Mode = "statement" | "microtask";
 type DriverName = "bun:sqlite" | "better-sqlite3" | "node:sqlite";
 
@@ -66,17 +66,32 @@ const INTERFERENCES: readonly Interference[] = [
 	"commit",
 	"rollback",
 	"replace",
+	"begin",
 ];
 const MODES: readonly Mode[] = ["statement", "microtask"];
 const DRIVERS: readonly DriverName[] = ["bun:sqlite", "better-sqlite3", "node:sqlite"];
 const MAX_POINTS = 1_000;
-const EXECUTOR_ERRORS = new Set([
-	"SqliteTransactionEndedError",
-	"SqliteForeignTransactionError",
-	"SqliteExecutorRetiredError",
-	"SqliteCleanupFailedError",
-	"SqliteTransactionStateUnknownError",
-]);
+/*
+ * The errors each interference may produce, by class name and code, on every driver, command,
+ * mode and point: each one is terminal. The interferences reach Rolebook only through the
+ * transaction-ended checks (5b, 5c, 6a): a "commit", a "rollback" or the ROLLBACK of an "own
+ * transaction" that failed to begin ends Rolebook's transaction, and Rolebook reports it at its
+ * next check. A "begin" left open between two of Rolebook's calls is found when the next one starts
+ * (5d); one just after Rolebook's own ROLLBACK leaves the connection in a transaction, and the check
+ * after the ROLLBACK reports its cleanup as failed (6d). A "write" or "replace" is never seen (6e). Any other error, a SQLite error or another of the
+ * executor's named errors included, is a violation.
+ */
+const ENDED = "SqliteTransactionEndedError/SQLITE_TRANSACTION_ENDED";
+const FOREIGN = "SqliteForeignTransactionError/SQLITE_FOREIGN_TRANSACTION";
+const CLEANUP_FAILED = "SqliteCleanupFailedError/SQLITE_CLEANUP_FAILED";
+const ALLOWED_ERRORS: Record<Interference, ReadonlySet<string>> = {
+	write: new Set(),
+	"own transaction": new Set([ENDED]),
+	commit: new Set([ENDED]),
+	rollback: new Set([ENDED]),
+	replace: new Set(),
+	begin: new Set([FOREIGN, CLEANUP_FAILED]),
+};
 
 const BetterSqlite = createRequire(import.meta.url)("better-sqlite3") as new (path: string) => {
 	readonly open: boolean;
@@ -243,6 +258,10 @@ function interfere(connection: Connection, interference: Interference, acknowled
 				connection.exec("ROLLBACK");
 				connection.exec("BEGIN");
 				return "rolled back and began";
+			case "begin":
+				// A transaction of the application's left open: it fails inside Rolebook's.
+				connection.exec("BEGIN");
+				return "began";
 		}
 	} catch (error) {
 		return `failed: ${(error as Error).message}`;
@@ -306,9 +325,13 @@ async function runPoint(
 		const label =
 			state === expected.before ? "before" : state === expected.after ? "after" : "PARTIAL";
 		const reported = "code" in settled ? settled.code : settled.error.name;
-		const terminal = "error" in settled && EXECUTOR_ERRORS.has(settled.error.name);
-		if ("error" in settled && !terminal && !/SQLITE|sqlite|database/i.test(settled.error.message))
-			violations.push(`unexpected error ${settled.error.name}: ${settled.error.message}`);
+		const kind =
+			"error" in settled
+				? `${settled.error.name}/${String((settled.error as { code?: unknown }).code)}`
+				: undefined;
+		const terminal = kind !== undefined && ALLOWED_ERRORS[interference].has(kind);
+		if (kind !== undefined && !terminal)
+			violations.push(`unexpected error ${kind}: ${(settled as { error: Error }).error.message}`);
 		if (terminal) {
 			const after = await world.executor.query("SELECT 1").then(
 				() => "usable",
