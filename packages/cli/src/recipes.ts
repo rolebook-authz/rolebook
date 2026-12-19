@@ -37,7 +37,7 @@ export const PACKAGE_RANGES: Readonly<Record<string, string>> = {
 	"@rolebook/sharing-clerk": "^1.1.0",
 	"@rolebook/sharing-workos": "^1.1.0",
 	"@rolebook/sharing-postgres": "^1.2.0",
-	// The scaffold creates the executor in the 2.0.0 forms (a path, or a function that creates the client).
+	// New projects use checked Bun workers or a factory that creates a local libSQL client.
 	"@rolebook/sharing-sqlite": "^2.0.0",
 	"@rolebook/sharing-testkit": "^1.2.0",
 	"better-auth": "~1.7.14",
