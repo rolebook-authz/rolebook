@@ -543,6 +543,9 @@ async function checkSqlitePackage(
 	name: string,
 ): Promise<string | undefined> {
 	const required = SQLITE_PACKAGE_RANGES[name] as string;
+	// The adapter API is pinned to 2.x. For companions, the recipe's install range
+	// gives the first compatible release, not an upper bound on existing projects.
+	const accepted = name === SQLITE_ADAPTER ? required : required.replace(/^\^/, ">=");
 	let declared = false;
 	const invalid = (problem: string) =>
 		new CliError(
@@ -558,6 +561,16 @@ async function checkSqlitePackage(
 		);
 	const unread: string[] = [];
 	const { default: semver } = await import("semver");
+	// Intersecting intervals can contain only prereleases or no version at all. Test the
+	// first possible stable release in each normalized alternative (including hyphen ranges).
+	const allowsStable = (range: string, constraint: string) =>
+		range.split("||").some((branch) => {
+			const combined = `${branch} ${constraint}`;
+			const first = semver.minVersion(combined);
+			return (
+				first !== null && semver.satisfies(`${first.major}.${first.minor}.${first.patch}`, combined)
+			);
+		});
 	const alias = `npm:${name}@`;
 	for (const section of [
 		"dependencies",
@@ -583,16 +596,7 @@ async function checkSqlitePackage(
 			unread.push(spec);
 			continue;
 		}
-		// Intersecting intervals can contain only prereleases or no version at all. Test the
-		// first possible stable release in each normalized alternative (including hyphen ranges).
-		const compatible = range.split("||").some((branch) => {
-			const combined = `${branch} ${required}`;
-			const first = semver.minVersion(combined);
-			return (
-				first !== null && semver.satisfies(`${first.major}.${first.minor}.${first.patch}`, combined)
-			);
-		});
-		if (!compatible) throw refuse(spec);
+		if (!allowsStable(range, accepted)) throw refuse(spec);
 	}
 	// The generated imports can resolve an undeclared adapter. Other packages are
 	// checked only when the project declares them, including in a workspace.
@@ -608,14 +612,28 @@ async function checkSqlitePackage(
 			continue;
 		}
 		const path = join(folder, "package.json");
-		const installed = (await readManifest(path))?.version;
-		if (typeof installed !== "string" || !semver.valid(installed))
+		const copy = await readManifest(path);
+		const installed = copy?.version;
+		if (!copy || typeof installed !== "string" || !semver.valid(installed))
 			throw invalid(`Cannot read a valid version for ${name} from ${path}.`);
-		if (!semver.satisfies(installed, required)) throw refuse(installed, folder);
+		if (!semver.satisfies(installed, accepted)) throw refuse(installed, folder);
+		if (name !== SQLITE_ADAPTER) {
+			const peer = copy.peerDependencies?.[SQLITE_ADAPTER];
+			if (peer !== undefined) {
+				const range = typeof peer === "string" ? semver.validRange(peer) : null;
+				if (!range || !allowsStable(range, SQLITE_PACKAGE_RANGES[SQLITE_ADAPTER] as string))
+					throw new CliError(
+						"INCOMPATIBLE_SHARING_SQLITE",
+						`Cannot scaffold the SQLite executor with ${name}@${installed} installed at ${folder}. Choose a release whose ${SQLITE_ADAPTER} peer accepts stable 2.x and run init again.`,
+					);
+			} else if (!semver.satisfies(installed, required)) {
+				return `Check that ${name}@${installed} supports ${SQLITE_ADAPTER} 2.x. It declares no SQLite peer.`;
+			}
+		}
 		return undefined;
 	}
 	if (name !== SQLITE_ADAPTER)
-		return `No copy of ${name} is installed. Check that the resolved version matches ${required} for SQLite 2.x, and update the lockfile if needed.`;
+		return `No copy of ${name} is installed. Check that the resolved version matches ${required} or a later release compatible with SQLite 2.x, and update the lockfile if needed.`;
 	if (unread.length === 0) return undefined;
 	return `${unread.map((spec) => `${name}@${spec}`).join(", ")} in package.json is not a version range init can check, and no copy is installed: the generated SQLite code needs a stable 2.x release of ${name} (${required}). Make sure it resolves to such a release.`;
 }

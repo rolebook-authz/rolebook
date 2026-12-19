@@ -130,6 +130,8 @@ describe("path form: what is refused", () => {
 				// A bound constructor prints as native code, so only the engine can reject
 				// the call without 'new'. The public migration error must still name it.
 				[Counting.bind(null), "the class bound Counting"],
+				[Map, "the class Map"],
+				[URL, "the class URL"],
 			] as const) {
 				const error = thrown(() => createBunSqliteExecutor(source as never));
 				expect(error).toBeInstanceOf(SqliteExecutorSourceError);
@@ -158,6 +160,11 @@ describe("path form: what is refused", () => {
 		);
 		expect(inner).toBeInstanceOf(TypeError);
 		expect(inner).not.toBeInstanceOf(SqliteExecutorSourceError);
+		const failure = new TypeError("factory failed without new settings");
+		const bound = (() => {
+			throw failure;
+		}).bind(null);
+		expect(thrown(() => createBunSqliteExecutor(bound))).toBe(failure);
 	});
 
 	test("a scheme-like name says to prefix a relative file name with ./, and ./ opens it", () => {
