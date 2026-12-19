@@ -127,6 +127,9 @@ describe("path form: what is refused", () => {
 			for (const [source, name] of [
 				[Database, "the class Database"],
 				[Counting, "the class Counting"],
+				// A bound constructor prints as native code, so only the engine can reject
+				// the call without 'new'. The public migration error must still name it.
+				[Counting.bind(null), "the class bound Counting"],
 			] as const) {
 				const error = thrown(() => createBunSqliteExecutor(source as never));
 				expect(error).toBeInstanceOf(SqliteExecutorSourceError);
