@@ -252,7 +252,7 @@ through the write lock rather than queueing in JavaScript. Integral numbers are 
 (libSQL otherwise binds every number as REAL). The libSQL client prepares each statement against the
 connection's cached schema and names the result columns before the first step, so after another
 connection changes a table its first `SELECT *` would carry the old names. Besides the schema read
-that starts each transaction, `query()` therefore runs every statement between `BEGIN DEFERRED` and
+that starts each transaction, a bare `query()` normally runs its statement between `BEGIN DEFERRED` and
 `COMMIT` on the client's own connection, behind the same schema read, one call at a time with the
 executor's other `BEGIN`s. It no longer uses `client.batch()`, whose cleanup runs `ROLLBACK` when its
 `BEGIN` is refused and so ends a transaction other code opened on that connection. A `BEGIN`
@@ -262,8 +262,9 @@ before `COMMIT`. An unreadable or non-boolean value immediately after a successf
 retires the executor with `SqliteTransactionStateUnknownError`. No later statement, `COMMIT`
 or `ROLLBACK` runs for that transaction, so the connection may keep its write lock. The
 documentation's "The executor on libSQL" section lists the checks the SDK leaves no way to make.
-`PRAGMA`, `VACUUM`, `ATTACH`, and `DETACH` run as they are: they cannot run inside a transaction,
-and none returns rows named after a table's columns. Top-level `query()` refuses transaction-control statements (`BEGIN`, `COMMIT`,
+Bare queries starting with `PRAGMA`, `VACUUM`, `ATTACH` or `DETACH` execute directly without
+a transaction. Queries on the callback's executor stay on the transaction.
+Top-level `query()` refuses transaction-control statements (`BEGIN`, `COMMIT`,
 `END`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`); use `transaction()` instead. `@libsql/client` 0.18.0 is
 currently excluded because its local connection pool returns `SQLITE_BUSY`-failed `BEGIN`
 connections to the idle pool with an unfinalized native statement, breaking subsequent commits, and

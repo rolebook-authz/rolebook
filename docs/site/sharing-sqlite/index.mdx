@@ -330,11 +330,14 @@ use what the SDK exposes:
   After a successful `COMMIT`, a failed `COMMIT` that left the transaction closed, or a confirmed
   `ROLLBACK`, the executor sends no further SQL on that detached connection. A failed `COMMIT`
   with a readable, closed state leaves the executor available for receipt reconciliation.
-  After `SqliteCleanupFailedError` or `SqliteTransactionStateUnknownError`, the transaction's
-  connection may still hold its write lock. Closing the client does not close that detached
+  The detached connection can keep a write lock after `SqliteCleanupFailedError`,
+  `SqliteTransactionStateUnknownError` or a failed `COMMIT` whose state could not be read
+  (`SqliteCommitOutcomeUnknownError` with `readError`). Closing the client does not close that detached
   connection. Other writers can get `SQLITE_BUSY` until the process frees it, which may take a restart.
-- **A bare `query()`** runs `BEGIN DEFERRED`, the statement and `COMMIT` on the client's own
-  connection. The executor runs these one call at a time with its other `BEGIN`s.
+- **A bare `query()`** normally runs `BEGIN DEFERRED`, the schema read, the statement and
+  `COMMIT` on the client's own connection. The executor serializes these calls with its other
+  `BEGIN`s. It checks for retirement again before sending the first statement of each call.
+  A transaction already detached on a healthy connection can finish.
 - **A `BEGIN` refused because a transaction is already open** on the client's connection (one the
   executor did not begin) throws `SqliteForeignTransactionError` and retires the executor; nothing is
   rolled back. A `BEGIN` refused for another reason, such as `SQLITE_BUSY` from another writer, is
@@ -370,8 +373,9 @@ runs `ROLLBACK` on the client's connection, which ends a transaction the applica
   application's transaction, and after a `ROLLBACK` then `BEGIN` the `query()` resolves although
   its write was rolled back. This needs your application to run statements on the executor's
   client, which rule 1 forbids.
-- `PRAGMA`, `VACUUM`, `ATTACH` and `DETACH` run with `client.execute()` and no check: they cannot run
-  inside a transaction.
+- A bare `query()` starting with `PRAGMA`, `VACUUM`, `ATTACH` or `DETACH` runs directly through
+  `client.execute()` without a transaction. Queries on a callback's transaction stay inside it.
+  For example, you can read a PRAGMA there. Use a bare query for `VACUUM`.
 - There is no transaction state to read when the executor is created. A client already in a
   transaction is found at the first `BEGIN`.
 - A `ROLLBACK` then `BEGIN` on Rolebook's transaction in one call

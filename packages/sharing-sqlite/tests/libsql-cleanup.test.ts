@@ -70,6 +70,67 @@ function injected(message: string, code?: string) {
 	return Object.assign(new Error(`injected: ${message}`), code ? { code } : {});
 }
 
+for (const kind of ["transaction", "bare", "direct", "detached"] as const)
+	test(`FAULT INJECTION: retirement during the cached client check (${kind})`, async () => {
+		const world = retainedLibsql(await prepared());
+		const { executor, control, calls } = world;
+		const ready = Promise.withResolvers<() => Promise<unknown>>();
+		const finish = Promise.withResolvers<void>();
+		const first = executor.transaction({ behavior: "deferred" }, async (tx) => {
+			ready.resolve(() => tx.query("SELECT 1"));
+			await finish.promise;
+		});
+		const trigger = await ready.promise;
+		const connection = world.current();
+		const entered = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		let callbacks = 0;
+		const next =
+			kind === "direct"
+				? executor.query("PRAGMA user_version = 7")
+				: kind === "bare"
+					? executor.query("INSERT INTO t VALUES (2, 'bare')")
+					: executor.transaction({ behavior: "immediate" }, async (tx) => {
+							callbacks++;
+							entered.resolve();
+							await resume.promise;
+							await tx.query("INSERT INTO t VALUES (2, 'transaction')");
+						});
+		// The idle turn starts before this continuation. Even a cached verification yields.
+		if (kind === "detached") await entered.promise;
+		else await Promise.resolve();
+		const start = calls.length;
+		control.readClosed = () => {
+			throw injected("unreadable");
+		};
+		const fault = trigger();
+		control.readClosed = undefined;
+		finish.resolve();
+		resume.resolve();
+		try {
+			const [error, original, outcome] = await Promise.all([
+				rejection(fault),
+				rejection(first),
+				next.catch((reason: unknown) => reason),
+			]);
+			expect(error).toBeInstanceOf(SqliteTransactionStateUnknownError);
+			expect(original).toBe(error);
+			if (kind === "detached") {
+				expect(outcome).toBeUndefined();
+				expect(callbacks).toBe(1);
+				expect(calls.at(-1)).toBe("tx.commit");
+			} else {
+				expect(calls.slice(start)).toEqual([]);
+				expect(callbacks).toBe(0);
+				expect(outcome).toBeInstanceOf(SqliteExecutorRetiredError);
+				expect((outcome as SqliteExecutorRetiredError).retiredBy).toBe(error);
+			}
+		} finally {
+			connection?.close();
+			world.dispose();
+		}
+	});
+
 describe("libSQL 6f: each rollback-only signal, under a failing ROLLBACK and a lost transaction", () => {
 	for (const [name, make] of SIGNALS)
 		for (const fault of ["rollback fails", "application ROLLBACK", "application COMMIT"] as const)

@@ -50,9 +50,9 @@ import { boundStatement } from "./statement-input.js";
  */
 
 /**
- * Statements `query()` runs outside a transaction: they cannot run inside one (`VACUUM`,
- * `ATTACH`, `DETACH`, and pragmas such as `journal_mode`), and none returns rows named after a
- * table's columns. Transaction control (`BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`) is rejected
+ * Bare query() sends these statements directly, without a snapshot transaction.
+ * Some, such as VACUUM, require autocommit. A scoped query stays on its transaction.
+ * Transaction control (`BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`) is rejected
  * before reaching the driver; callers must use `executor.transaction()`.
  */
 const RUNS_OUTSIDE_TRANSACTION = leadingKeywordPattern(["PRAGMA", "VACUUM", "ATTACH", "DETACH"]);
@@ -143,8 +143,8 @@ export type OwnedLibsqlExecutor = ParameterizedSqliteExecutor & {
  * after every statement succeeded throws `SqliteTransactionEndedError` and retires; a COMMIT that
  * fails otherwise and leaves no transaction throws `SqliteCommitOutcomeUnknownError`. A client whose
  * BEGIN does not hold across `execute()` calls (a pooled 0.18 client) is refused with a TypeError
- * before the first statement, and the executor retired. Statements that cannot run inside a
- * transaction (`PRAGMA`, `VACUUM`, `ATTACH`, `DETACH`) run with `client.execute()` and no check.
+ * before the first statement, and the executor retired. Bare queries starting with
+ * `PRAGMA`, `VACUUM`, `ATTACH` or `DETACH` use `client.execute()` without a transaction.
  * Values follow the same rules as bun:sqlite (`SqliteStatementInputError`).
  */
 export function createLibsqlExecutor(open: () => Client): OwnedLibsqlExecutor {
@@ -205,9 +205,12 @@ function libsqlExecutor(client: Client): OwnedLibsqlExecutor {
 	};
 	let closing: Promise<void> | undefined;
 	const running = new Set<Promise<unknown>>();
+	const assertNotRetired = () => {
+		if (retired.has(client)) throw new SqliteExecutorRetiredError(retired.get(client));
+	};
 	const assertUsable = () => {
 		if (closing) throw new Error("libSQL executor is closed");
-		if (retired.has(client)) throw new SqliteExecutorRetiredError(retired.get(client));
+		assertNotRetired();
 	};
 	/**
 	 * The client's idle connection runs the bare query()'s BEGIN to COMMIT across awaits, and every
@@ -215,7 +218,15 @@ function libsqlExecutor(client: Client): OwnedLibsqlExecutor {
 	 */
 	let idle: Promise<unknown> = Promise.resolve();
 	const onIdleConnection = <T>(work: () => Promise<T>): Promise<T> => {
-		const next = idle.then(work, work);
+		const dispatch = async () => {
+			assertUsable();
+			await verifyClient();
+			// Even a cached check yields. A detached transaction can retire the client
+			// in that gap. Normal close still drains work that has entered its turn.
+			assertNotRetired();
+			return work();
+		};
+		const next = idle.then(dispatch, dispatch);
 		idle = next.then(
 			() => undefined,
 			() => undefined,
@@ -315,8 +326,6 @@ function libsqlExecutor(client: Client): OwnedLibsqlExecutor {
 	 */
 	const begin = (mode: "write" | "deferred"): Promise<LibsqlTransaction> =>
 		onIdleConnection(async () => {
-			assertUsable();
-			await verifyClient();
 			try {
 				return await client.transaction(mode);
 			} catch (error) {
@@ -332,8 +341,6 @@ function libsqlExecutor(client: Client): OwnedLibsqlExecutor {
 	 */
 	const bareQuery = <TRow extends SqlRow>(sql: string, values: readonly SqlValue[]) =>
 		onIdleConnection(async () => {
-			assertUsable();
-			await verifyClient();
 			try {
 				await client.execute("BEGIN DEFERRED");
 			} catch (error) {
@@ -558,8 +565,6 @@ function libsqlExecutor(client: Client): OwnedLibsqlExecutor {
 			if (RUNS_OUTSIDE_TRANSACTION.test(sql)) {
 				return track(
 					onIdleConnection(async () => {
-						assertUsable();
-						await verifyClient();
 						try {
 							return result<TRow>(await client.execute(statement(sql, bound)));
 						} catch (error) {
