@@ -30,6 +30,20 @@ Subjects do not carry roles directly. Applications load authoritative scoped ass
 
 The full documentation, for core and every first-party package, is at [rolebook.dev/docs](https://rolebook.dev/docs). Its source is in [`docs/site`](docs/site). Runnable recipes for [ACL checks](docs/site/recipes/acl.mdx) and [HTTP authorization](docs/site/recipes/http-authorization.mdx) live in that docs tree; from a checkout, run `bun examples/acl.ts` and `bun examples/http-hono.ts`.
 
+### Get started
+
+Install the engine to [define a policy](#define-a-policy) and check access inside your app.
+
+```sh
+npm install @rolebook/core
+```
+
+For guided setup, run `npx @rolebook/cli init`. The unscoped npm package `rolebook` is a different project.
+
+- Check the [published package versions](https://rolebook.dev/docs/installation) before using examples from `main`, which can be ahead of npm.
+- See [SQLite 2.x](#sqlite-2x) for connection changes and which packages to upgrade together.
+- Give your coding agent step-by-step guides for setup, sharing and policy tests with the [Rolebook skills bundle](https://github.com/rolebook-authz/rolebook-skills). See the [installation options](https://rolebook.dev/docs/agents/skills).
+
 ### Supported models
 
 1. **[RBAC (Role-Based Access Control)](https://en.wikipedia.org/wiki/Role-based_access_control)**: roles made of allow and deny rules, such as Admin, Editor and Viewer.
@@ -438,6 +452,32 @@ authoritative state, projects it into Rolebook assignments, and asks a Rolebook 
 final decision. Workspace membership does not automatically grant access to private resources.
 See [the resource-sharing architecture](docs/RESOURCE_SHARING_ARCHITECTURE.md) and
 [migration guide](docs/RESOURCE_SHARING_MIGRATION.md).
+
+### SQLite 2.x
+
+With `@rolebook/sharing-sqlite` 2.x, **give Rolebook its own connection**. Keep the application's
+connection separate so its statements cannot commit or roll back Rolebook's work. Within one
+process, open both connections through the same SQLite library instance.
+
+| Driver | How to create the executor in 2.x |
+| --- | --- |
+| `bun:sqlite` | Pass the file path, as in `createBunSqliteExecutor("app.db")`. |
+| `node:sqlite` or `better-sqlite3` | Pass a [factory](docs/site/sharing-sqlite/index.mdx#the-factory-form) that opens a fresh connection. |
+| Local libSQL | Use `createLibsqlExecutor(() => createClient({ url }))` with an absolute file URL. |
+
+If you use 1.x, follow the [migration guide](docs/site/sharing-sqlite/index.mdx#moving-from-a-shared-connection)
+before switching constructors. Check the [companion versions](docs/site/installation.mdx#choose-the-packages-you-need)
+for the packages you use. SQLite 2.x support starts at `@rolebook/better-auth` 1.3.0 and at
+1.2.0 for `@rolebook/cli`, `@rolebook/teams`, `@rolebook/sharing-clerk` and `@rolebook/sharing-workos`.
+
+The [CLI 1.2 SQLite recipes](docs/site/cli.mdx#sqlite-runtimes) use Bun workers for Better Auth,
+Clerk and WorkOS. For custom sign-in on Node, the CLI generates a local libSQL setup.
+
+### Sharing skills
+
+The SQLite examples in [skills bundle 1.3.0](skills/manifest.json) target `@rolebook/sharing-sqlite`
+2.x. Check the [published bundle](https://github.com/rolebook-authz/rolebook-skills) for the version
+available to install.
 
 From a checkout, `bun run verify:skills` executes the sharing skill's module and routes against
 the in-memory adapter and type-checks its PostgreSQL and SQLite code.
