@@ -10,7 +10,7 @@ import {
 } from "../src/bun-query-executor.js";
 import { MAX_QUERY_IPC_BYTES } from "../src/bun-query-protocol.js";
 import { createBunSqliteQueryExecutor, QueryCloseError } from "../src/bun-query.js";
-import { SqliteCommitOutcomeUnknownError } from "../src/bun.js";
+import { SqliteCommitOutcomeUnknownError, SqliteStatementInputError } from "../src/bun.js";
 import { QueryUnavailableError } from "../src/query-errors.js";
 import { withImmediateRetry } from "../src/sql.js";
 import {
@@ -745,8 +745,9 @@ describe("worker executor capacity, leases and close", () => {
 		expect(await rejectionOf(executor.query("SELECT ?", [big]))).toBeInstanceOf(
 			QueryUnavailableError,
 		);
-		expect(await rejectionOf(executor.query("SELECT ?", [true as never]))).toBeInstanceOf(
-			TypeError,
+		// A value the executor does not bind is refused by name before anything is sent (5g).
+		expect(await rejectionOf(executor.query("SELECT ?", [undefined as never]))).toBeInstanceOf(
+			SqliteStatementInputError,
 		);
 		expect(fake.workers[0]?.posted.some((message) => message.includes(big))).toBe(false);
 		expect(

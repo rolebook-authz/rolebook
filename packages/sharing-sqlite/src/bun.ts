@@ -10,6 +10,9 @@ import {
 	type SqlValue,
 	TRANSACTION_CONTROL,
 } from "./sql.js";
+import { boundStatement, SqliteStatementInputError } from "./statement-input.js";
+
+export { SqliteStatementInputError };
 
 /*
  * A thin executor for bun:sqlite. It is typed structurally, so this module never imports
@@ -100,71 +103,6 @@ function execute<TRow extends SqlRow>(
 	} finally {
 		statement.finalize?.();
 	}
-}
-
-/** `%TypedArray%.prototype[Symbol.toStringTag]`: names the typed array an object really is. */
-const typedArrayTag = Object.getOwnPropertyDescriptor(
-	Object.getPrototypeOf(Uint8Array.prototype) as object,
-	Symbol.toStringTag,
-)?.get;
-
-/**
- * The statement's SQL and values, read once into the executor's own array before any check of the
- * transaction runs (5g). Between those checks and the statement no caller-supplied code runs: no
- * getter, iterator, Proxy trap or `toString`. A value is a string, a number, a bigint, a boolean
- * (bound as the INTEGER 1 or 0 on every driver: node:sqlite and better-sqlite3 refuse booleans,
- * bun:sqlite binds them as 1 and 0), null, or a `Uint8Array` (a `Buffer` is one), which is copied.
- * Everything else is refused, including `undefined`, a `Date`, an `ArrayBuffer`, another typed
- * array and any object; a lone object would otherwise be bound as named parameters, or silently
- * as NULL.
- */
-function boundStatement(sql: unknown, values: unknown): readonly SqlValue[] {
-	if (typeof sql !== "string") throw new SqliteStatementInputError("The SQL text must be a string");
-	if (!Array.isArray(values))
-		throw new SqliteStatementInputError("The values must be an array of positional values");
-	const length: unknown = values.length;
-	if (typeof length !== "number" || !Number.isSafeInteger(length) || length < 0)
-		throw new SqliteStatementInputError("The values must be an array of positional values");
-	const bound: SqlValue[] = [];
-	for (let index = 0; index < length; index += 1) {
-		// The descriptor, not values[index]: a getter is refused, never called.
-		const descriptor = Reflect.getOwnPropertyDescriptor(values, String(index));
-		if (!descriptor || !("value" in descriptor))
-			throw new SqliteStatementInputError(
-				`Value ${index + 1} must be a plain array element, not a hole or a getter`,
-			);
-		bound.push(boundValue(descriptor.value as unknown, index));
-	}
-	return bound;
-}
-
-function boundValue(value: unknown, index: number): SqlValue {
-	if (
-		value === null ||
-		typeof value === "string" ||
-		typeof value === "number" ||
-		typeof value === "bigint"
-	)
-		return value;
-	// As a bigint: every driver binds a bigint as an INTEGER (a number 1 may be bound as REAL).
-	if (typeof value === "boolean") return value ? 1n : 0n;
-	if (
-		typeof value === "object" &&
-		ArrayBuffer.isView(value) &&
-		typedArrayTag?.call(value) === "Uint8Array"
-	)
-		return new Uint8Array(value as Uint8Array);
-	throw new SqliteStatementInputError(
-		`Value ${index + 1} must be a string, a number, a bigint, a boolean, null or a Uint8Array; got ${describe(value)}`,
-	);
-}
-
-function describe(value: unknown): string {
-	if (value === undefined) return "undefined";
-	if (typeof value !== "object" && typeof value !== "function") return typeof value;
-	if (Array.isArray(value)) return "an array";
-	if (ArrayBuffer.isView(value)) return typedArrayTag?.call(value) ?? "a DataView";
-	return "an object";
 }
 
 export type OwnedDatabase = BunSqliteDatabaseLike & { close(): void };
@@ -687,20 +625,6 @@ export class SqliteTransactionStateUnknownError extends Error {
 		);
 		this.name = "SqliteTransactionStateUnknownError";
 		Object.defineProperty(this, "readError", { value: readError, enumerable: false });
-	}
-}
-
-/**
- * A statement's SQL is not a string, or its values are not an array of strings, numbers, bigints,
- * booleans, nulls and `Uint8Array`s held as plain elements. Nothing ran. Inside a transaction it fails the
- * transaction like any failed statement.
- */
-export class SqliteStatementInputError extends TypeError {
-	readonly code = "SQLITE_STATEMENT_INPUT" as const;
-
-	constructor(message: string) {
-		super(message);
-		this.name = "SqliteStatementInputError";
 	}
 }
 

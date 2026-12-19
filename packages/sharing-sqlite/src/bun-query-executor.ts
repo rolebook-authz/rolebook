@@ -31,6 +31,7 @@ import {
 	type SqlRow,
 	type SqlValue,
 } from "./sql.js";
+import { boundStatement } from "./statement-input.js";
 
 /*
  * A ParameterizedSqliteExecutor whose connections live in library-owned worker threads, one
@@ -446,11 +447,6 @@ function assertOutsideTransaction(state: ExecutorState): void {
 	}
 }
 
-function assertStatement(sql: unknown, values: unknown): asserts sql is string {
-	if (typeof sql !== "string") throw new TypeError("SQL text must be a string");
-	if (!Array.isArray(values)) throw new TypeError("SQLite values must be an array");
-}
-
 /** The executor handed to a callback for the transaction `token` holds on `slot`. */
 interface TransactionHandle {
 	healthy(): boolean;
@@ -502,36 +498,46 @@ function openTransactionHandle(
 			else throw error;
 		}
 	};
-	const statement = (sql: string, values: readonly SqlValue[]) => async (): Promise<SqlResult> => {
-		try {
-			check();
-			assertStatement(sql, values);
-			assertNotTransactionControl(sql);
-			const response = await request(slot, {
-				id: nextId(slot),
-				op: "tx-query",
-				token,
-				sql,
-				values,
-			});
-			check(true);
-			if (response.ok) return { rows: response.rows, rowCount: response.rowCount };
-			if (response.error.type === "sql") throw new SqliteWorkerStatementError(response.error);
-			if (response.error.type !== "too_large") discard(slot);
-			throw new QueryUnavailableError();
-		} catch (error) {
-			failure ??= { error };
-			throw failure.error;
-		}
-	};
+	const statement =
+		(sql: string, bound: { readonly values: readonly SqlValue[] } | { readonly error: unknown }) =>
+		async (): Promise<SqlResult> => {
+			try {
+				check();
+				if ("error" in bound) throw bound.error;
+				const values = bound.values;
+				assertNotTransactionControl(sql);
+				const response = await request(slot, {
+					id: nextId(slot),
+					op: "tx-query",
+					token,
+					sql,
+					values,
+				});
+				check(true);
+				if (response.ok) return { rows: response.rows, rowCount: response.rowCount };
+				if (response.error.type === "sql") throw new SqliteWorkerStatementError(response.error);
+				if (response.error.type !== "too_large") discard(slot);
+				throw new QueryUnavailableError();
+			} catch (error) {
+				failure ??= { error };
+				throw failure.error;
+			}
+		};
 	const transaction: ParameterizedSqliteExecutor = Object.freeze({
 		query<TRow extends SqlRow = SqlRow>(
 			sql: string,
 			values: readonly SqlValue[] = [],
 		): Promise<SqlResult<TRow>> {
+			// Read once, at call time, into the executor's own array (5g).
+			let bound: { readonly values: readonly SqlValue[] } | { readonly error: unknown };
+			try {
+				bound = { values: boundStatement(sql, values) };
+			} catch (error) {
+				bound = { error };
+			}
 			if (!accepting)
 				return Promise.reject(new Error("The SQLite transaction has already finished"));
-			const result = chain.then(statement(sql, values));
+			const result = chain.then(statement(sql, bound));
 			chain = result.then(ignoreSettlement, ignoreSettlement);
 			return result as Promise<SqlResult<TRow>>;
 		},
@@ -827,13 +833,14 @@ export function createBunSqliteQueryExecutorWithHost(
 			sql: string,
 			values: readonly SqlValue[] = [],
 		): Promise<SqlResult<TRow>> {
+			// Read once, before any check, into the executor's own array (5g).
+			const bound = boundStatement(sql, values);
 			assertOutsideTransaction(state);
-			assertStatement(sql, values);
 			// Transaction control belongs to transaction(); a stray BEGIN would pin a pooled worker.
 			if (TRANSACTION_CONTROL.test(sql)) {
 				throw new Error("Transaction-control statements must use the executor's transaction()");
 			}
-			return runQuery<TRow>(state, sql, values);
+			return runQuery<TRow>(state, sql, bound);
 		},
 		async transaction<T>(
 			options: { readonly behavior: "immediate" | "deferred" },
