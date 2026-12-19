@@ -18,7 +18,7 @@ import {
 	type QueryWorkerSession,
 	runQueryWorker,
 } from "../src/bun-query-worker-core.js";
-import { SqliteCommitOutcomeUnknownError } from "../src/bun.js";
+import { SqliteCleanupFailedError, SqliteCommitOutcomeUnknownError } from "../src/bun.js";
 import { withImmediateRetry } from "../src/sql.js";
 import {
 	BunDatabase,
@@ -442,7 +442,40 @@ describe("SQLite query worker transactions and tokens", () => {
 			error: { type: "state" },
 		});
 		expect(send(session, { id: 6, op: "rollback", token })).toMatchObject({ ok: true });
+		expect(send(session, { id: 7, op: "query", sql: "SELECT 1", values: [] }).ok).toBe(true);
 		expect(file.connect().query("SELECT count(*) AS n FROM item").get()).toEqual({ n: 0 });
+	});
+
+	test("the parent preserves SQLite's own rollback error and reuses the worker", async () => {
+		const file = database(["CREATE TABLE item (v TEXT UNIQUE ON CONFLICT ROLLBACK)"]);
+		const sent: string[] = [];
+		const fake = fakeHost({
+			Database: faulty({
+				prepare(sql) {
+					sent.push(sql);
+				},
+			}),
+		});
+		const executor = createBunSqliteQueryExecutorWithHost(
+			{ filename: file.filename, maxConnections: 1 },
+			fake.host,
+		);
+		try {
+			const error = await rejectionOf(
+				withImmediateRetry(executor, async (tx) => {
+					await tx.query("INSERT INTO item VALUES ('a')");
+					await tx.query("INSERT INTO item VALUES ('a')");
+				}),
+			);
+			expect(error).toMatchObject({ name: "SQLiteError", code: "SQLITE_CONSTRAINT_UNIQUE" });
+			expect(fake.workers[0]?.posted.at(-1)).toContain('"op":"rollback"');
+			expect(sent).not.toContain("ROLLBACK");
+			expect((await executor.query("SELECT COUNT(*) AS n FROM item")).rows).toEqual([{ n: 0 }]);
+			expect(fake.workers).toHaveLength(1);
+			expect(fake.workers[0]?.terminated).toBe(false);
+		} finally {
+			await executor.close();
+		}
 	});
 
 	test("keeps the transaction open when COMMIT fails and reports when SQLite ended it", () => {
@@ -520,6 +553,160 @@ describe("SQLite query worker transactions and tokens", () => {
 				connection?.close();
 			}
 		});
+
+	for (const point of [
+		"before statement",
+		"after statement",
+		"before commit",
+		"before rollback",
+	] as const) {
+		test(`FAULT INJECTION: one false flag ${point} permanently stops the worker session`, () => {
+			const sent: string[] = [];
+			let inject = false;
+			let connection: QueryWorkerDatabase | undefined;
+			const session = ready(
+				database(),
+				faulty({
+					prepare(sql, db) {
+						connection = db;
+						sent.push(sql);
+						if (point === "after statement" && sql === "SELECT 42") inject = true;
+					},
+					state(open) {
+						if (!inject) return open;
+						inject = false;
+						return false;
+					},
+				}),
+			);
+			try {
+				expect(send(session, { id: 1, op: "begin", token, mode: "deferred" }).ok).toBe(true);
+				inject = point !== "after statement";
+				const query = { id: 2, op: "tx-query", token, sql: "SELECT 42", values: [] } as const;
+				const commit = { id: 3, op: "commit", token } as const;
+				const rollback = { id: 4, op: "rollback", token } as const;
+				const first =
+					point === "before commit" ? commit : point === "before rollback" ? rollback : query;
+				const expectedSql = point === "after statement" ? ["SELECT 42"] : [];
+				const start = sent.length;
+				for (const request of [first, rollback, query, commit]) {
+					expect(send(session, request)).toMatchObject({
+						ok: false,
+						error: { type: "state" },
+						inTransaction: false,
+					});
+				}
+				expect(sent.slice(start)).toEqual(expectedSql);
+				expect(connection?.inTransaction).toBe(true);
+			} finally {
+				connection?.close();
+			}
+		});
+	}
+
+	for (const fault of ["one false read", "replacement", "persistent loss"] as const) {
+		for (const sibling of [false, true]) {
+			test(`FAULT INJECTION: held state reply (${fault}, sibling refusal=${sibling}) prevents busy replay`, async () => {
+				const file = database();
+				const held = Promise.withResolvers<() => void>();
+				const sent: string[] = [];
+				let connection: QueryWorkerDatabase | undefined;
+				let inject = false;
+				let holding = false;
+				let heldReply: QueryWorkerResponse | undefined;
+				const fake = fakeHost({
+					Database: faulty({
+						prepare(sql, db) {
+							sent.push(sql);
+							if (sql === "SELECT 42") {
+								connection = db;
+								inject = true;
+								holding = true;
+							}
+						},
+						state(open) {
+							if (!inject || !connection) return open;
+							inject = false;
+							if (fault === "one false read") return false;
+							const rollback = connection.prepare("ROLLBACK");
+							try {
+								rollback.run();
+							} finally {
+								rollback.finalize();
+							}
+							return connection.inTransaction;
+						},
+					}),
+				});
+				const executor = createBunSqliteQueryExecutorWithHost(
+					{ filename: file.filename, maxConnections: 1 },
+					(filename, events) =>
+						fake.host(filename, {
+							...events,
+							message(data) {
+								if (!holding) return events.message(data);
+								holding = false;
+								heldReply = decodeWorkerResponse(data);
+								held.resolve(() => events.message(data));
+							},
+						}),
+				);
+				const busy = Object.assign(new Error("callback busy"), { code: "SQLITE_BUSY" });
+				let attempts = 0;
+				try {
+					const error = await rejectionOf(
+						withImmediateRetry(
+							executor,
+							async (tx) => {
+								if (++attempts > 1) return;
+								const statement = rejectionOf(tx.query("SELECT 42"));
+								const deliver = await held.promise;
+								try {
+									if (fault === "replacement" && connection) {
+										const begin = connection.prepare("BEGIN");
+										try {
+											begin.run();
+										} finally {
+											begin.finalize();
+										}
+									}
+									if (sibling) {
+										const nested = await rejectionOf(
+											tx.transaction({ behavior: "deferred" }, async () => {}),
+										);
+										expect(nested.message).toContain("Nested SQLite transactions");
+									}
+								} finally {
+									deliver();
+								}
+								await statement;
+								throw busy;
+							},
+							{ attempts: 2, backoffMs: () => 0 },
+						),
+					);
+					expect(heldReply).toMatchObject({
+						ok: false,
+						error: { type: "state" },
+						inTransaction: false,
+					});
+					expect(error).toBeInstanceOf(SqliteCleanupFailedError);
+					expect((error as SqliteCleanupFailedError).originalError).toBe(busy);
+					expect(attempts).toBe(1);
+					expect(sent.at(-1)).toBe("SELECT 42");
+					expect(
+						fake.workers[0]?.posted.some((message) => message.includes('"op":"rollback"')),
+					).toBe(false);
+					expect(fake.workers[0]?.terminated).toBe(true);
+					await executor.query("SELECT 99");
+					expect(fake.workers[0]?.exited).toBe(true);
+					expect(fake.workers).toHaveLength(2);
+				} finally {
+					await executor.close();
+				}
+			});
+		}
+	}
 
 	test("FAULT INJECTION: a ROLLBACK that throws after ending the transaction is unconfirmed", () => {
 		const session = ready(
@@ -681,6 +868,11 @@ describe("SQLite query worker transactions and tokens", () => {
 				}),
 			);
 			expect(send(session, { id: 1, op: "begin", token, mode: "immediate" })).toMatchObject({
+				ok: false,
+				error: { type: "state" },
+				inTransaction: false,
+			});
+			expect(send(session, { id: 2, op: "query", sql: "SELECT 1", values: [] })).toMatchObject({
 				ok: false,
 				error: { type: "state" },
 				inTransaction: false,
