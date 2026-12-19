@@ -5,8 +5,8 @@ description: "@rolebook/sharing-sqlite: a driver-neutral SQLite storage adapter 
 
 `@rolebook/sharing-sqlite` gives the same guarantees as the [PostgreSQL adapter](/docs/sharing-postgres)
 on SQLite: tenant-scoped reads, fenced mutations, revision compare-and-increment, idempotency, audit, and
-fail-closed migrations, verified by the same [contract](/docs/sharing-testkit). It never imports a driver;
-thin executors ship for bun:sqlite (`@rolebook/sharing-sqlite/bun`) and local `@libsql/client`
+fail-closed migrations, verified by the same [contract](/docs/sharing-testkit). The path form loads bun:sqlite on demand.
+The package includes executors for bun:sqlite (`@rolebook/sharing-sqlite/bun`) and local `@libsql/client`
 (`@rolebook/sharing-sqlite/libsql`), and better-sqlite3 or node:sqlite need a few lines.
 [Named authorized queries](/docs/sharing/authorized-queries) need the worker-backed Bun executor from
 `@rolebook/sharing-sqlite/bun-query`.
@@ -208,6 +208,7 @@ import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
 const executor = createBunSqliteExecutor(() => {
   const database = new BetterSqlite3("app.db");
   database.pragma("journal_mode = WAL");
+  database.pragma("synchronous = FULL");
   database.pragma("busy_timeout = 0");
   return {
     prepare(sql) {
@@ -226,9 +227,44 @@ const executor = createBunSqliteExecutor(() => {
 });
 ```
 
-This block is not type-checked because better-sqlite3 is not a dependency of any Rolebook package. For
-node:sqlite, wrap `DatabaseSync` the same way with `statement.columns()` and `database.isTransaction`
-(Node 22.16.0 or 24.0.0 and later).
+The better-sqlite3 block uses the driver's own column metadata. For node:sqlite (Node 22.16.0
+or 24.0.0 and later), use `statement.columns()` directly. The executor converts booleans to
+SQLite integers before calling `all` or `run`.
+
+```ts title="node-storage.ts"
+import { DatabaseSync } from "node:sqlite";
+import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
+
+const executor = createBunSqliteExecutor(() => {
+  const database = new DatabaseSync("app.db");
+  try {
+    database.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 0");
+    return {
+      prepare(sql) {
+        const statement = database.prepare(sql);
+        return {
+          columnNames: statement.columns().map((column) => column.name),
+          all: (...values) => statement.all(...values),
+          run: (...values) => statement.run(...values),
+        };
+      },
+      get inTransaction() {
+        return database.isTransaction;
+      },
+      close: () => database.close(),
+    };
+  } catch (error) {
+    database.close();
+    throw error;
+  }
+});
+
+try {
+  await executor.query("SELECT ? AS enabled", [true]);
+} finally {
+  await executor.close();
+}
+```
 
 ### Statements and values
 
@@ -314,6 +350,14 @@ libSQL): a closing connection of one copy can delete the WAL files the other sti
 
 ### Moving from a shared connection
 
+Use one SQLite library instance per database file in each process. Give Rolebook and the
+application separate connections through that same instance. For example, an application
+using node:sqlite should use the [node:sqlite factory](#the-factory-form) for Rolebook too.
+Using a different SQLite library in the same process can leave a reader seeing stale data
+after another connection closes. Run different libraries in separate processes.
+
+Check the [companion versions](/docs/installation#choose-the-packages-you-need) before upgrading.
+
 Versions before 2.0.0 accepted the application's own connection object. That form is removed in 2.0.0: it throws
 `SqliteExecutorSourceError` when the executor is created, and nothing runs.
 
@@ -367,7 +411,7 @@ The migration also installs a key guard trigger, `<prefix>_rolebook_key_guard`, 
     BEGIN IMMEDIATE, busy retries, identity fences, teams, initialization, deletes, and moves.
   </Card>
   <Card title="API reference" href="/docs/sharing-sqlite/api">
-    Every export of the three entry points.
+    Every export of the five entry points.
   </Card>
   <Card title="Reference app" href="/docs/hono#a-runnable-reference-app">
     Hono, Better Auth, and bun:sqlite in one runnable document-sharing server.

@@ -2,6 +2,8 @@
 
 # SQLite
 
+Use the example below when the application also uses bun:sqlite or runs separately. Within one process, always use the same SQLite library instance for one file. Use separate connections through that instance.
+
 The policy store and its fence live in the same database file as the sharing tables. Build both with the same `tablePrefix` (the default is `rolebook`, independent of `sharingTablePrefix`). The fence runs inside each mutation transaction and reads only through that transaction.
 
 `applyPolicyStoreMigrations()` runs every policy-store statement in one `BEGIN IMMEDIATE` transaction and then fails closed if a column or index drifted. Run it with the sharing migrations on every deploy.

@@ -1,6 +1,6 @@
 /**
  * The deliberately small SQL boundary used by this package. Drivers adapt their query API here;
- * the sharing package never imports a SQLite driver. Statements use anonymous `?` parameters, one
+ * the core adapter works with any matching executor. Statements use anonymous `?` parameters, one
  * statement per call, so bun:sqlite, better-sqlite3, node:sqlite, and libSQL all accept them.
  */
 import {
@@ -10,6 +10,7 @@ import {
 } from "@rolebook/sharing/internal/transaction-runtime";
 import * as runtimeExports from "@rolebook/sharing/internal/transaction-runtime";
 import { attestedWorkerTransaction } from "./bun-query-executor.js";
+import { SqliteStatementInputError } from "./statement-input.js";
 
 export type SqlValue = string | number | bigint | boolean | null | Uint8Array;
 export type SqlRow = Readonly<Record<string, unknown>>;
@@ -292,7 +293,7 @@ export function isRetryableBusyError(error: unknown): boolean {
 	let busy = false;
 	for (let depth = 0; depth <= MAX_CAUSE_DEPTH; depth += 1) {
 		// The end of the chain, reached within the bound with no terminal error: the answer stands.
-		if (!current || typeof current !== "object") return busy;
+		if (!current || (typeof current !== "object" && typeof current !== "function")) return busy;
 		// A cycle has no end, so a terminal error further on cannot be ruled out: never retried.
 		if (seen.has(current)) return false;
 		seen.add(current);
@@ -306,7 +307,7 @@ export function isRetryableBusyError(error: unknown): boolean {
 		if (busyErrorShape(current)) busy = true;
 		current = (current as { readonly cause?: unknown }).cause;
 	}
-	if (!current || typeof current !== "object") return busy;
+	if (!current || (typeof current !== "object" && typeof current !== "function")) return busy;
 	// The bound cut the chain short: a terminal error further down cannot be ruled out, so it is
 	// never retried, busy or not.
 	return false;
@@ -359,6 +360,7 @@ export const TRANSACTION_CONTROL_KEYWORDS = [
 export const TRANSACTION_CONTROL = leadingKeywordPattern(TRANSACTION_CONTROL_KEYWORDS);
 
 export function assertNotTransactionControl(sql: string): void {
+	if (typeof sql !== "string") throw new SqliteStatementInputError("The SQL text must be a string");
 	if (TRANSACTION_CONTROL.test(sql)) {
 		throw new Error(
 			"Transaction-control statements cannot run inside a managed SQLite transaction",
@@ -386,11 +388,20 @@ function guardedTransaction(
 	transaction: ParameterizedSqliteExecutor,
 	assertOpen?: () => void,
 ): ParameterizedSqliteExecutor {
-	return Object.freeze({
+	let refusal: { error: unknown } | undefined;
+	const scoped = Object.freeze({
 		// Async, so a refused statement rejects like any other query instead of throwing in place.
 		query: async (sql: string, values?: readonly SqlValue[]) => {
 			assertOpen?.();
-			assertNotTransactionControl(sql);
+			if (refusal) throw refusal.error;
+			try {
+				assertNotTransactionControl(sql);
+			} catch (error) {
+				// This refusal never reaches the driver, so record it on the attempt here.
+				refusal = { error };
+				poisonScopedTransaction(scoped, error);
+				throw error;
+			}
 			return transaction.query(sql, values);
 		},
 		async transaction<T>(
@@ -401,6 +412,7 @@ function guardedTransaction(
 			return transaction.transaction(options, run);
 		},
 	}) as ParameterizedSqliteExecutor;
+	return scoped;
 }
 
 /**

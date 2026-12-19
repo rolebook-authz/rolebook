@@ -1400,11 +1400,14 @@ interface BunSqliteDatabaseLike {
 
 ### `BunSqliteStatementLike`
 
+The internal `BoundSqlValue` type is `Exclude<SqlValue, boolean>`. A query accepts booleans,
+which reach the driver as `1n` or `0n`.
+
 ```ts api="@rolebook/sharing-sqlite/bun"
 interface BunSqliteStatementLike {
   readonly columnNames: readonly string[];
-  all(...values: SqlValue[]): unknown[];
-  run(...values: SqlValue[]): {
+  all(...values: BoundSqlValue[]): unknown[];
+  run(...values: BoundSqlValue[]): {
     readonly changes: number | bigint;
   };
   finalize?(): void;

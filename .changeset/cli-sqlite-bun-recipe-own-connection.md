@@ -9,3 +9,5 @@
 SQLite recipes add `@rolebook/better-auth` at `^1.3.0` and `@rolebook/cli`, `@rolebook/sharing-clerk` and `@rolebook/sharing-workos` at `^1.2.0` when selected. Before writing files, `init` checks declared ranges and installed versions for those packages and `@rolebook/teams` (`^1.2.0`). It reports incompatible packages with upgrade instructions and flags uninstalled declarations for verification.
 
 Docs updated: the Better Auth with SQLite callout and the Sharing recipe packages of `docs/site/cli.mdx`.
+
+The plan identifies the selected SQLite library and warns against mixing drivers for the same file in one process. It checks generated companion imports for shadowing, checks the optional libSQL client against the supported 0.17.x range and flags adapter ranges that a lockfile could resolve to 1.x.

@@ -8,7 +8,7 @@ import {
 	SqliteForeignTransactionError,
 	SqliteTransactionEndedError,
 } from "../src/bun.js";
-import { isRetryableBusyError } from "../src/sql.js";
+import { isRetryableBusyError, withImmediateRetry } from "../src/sql.js";
 import { retainedHandleForFaultInjection } from "./fixtures/retained-handle.mjs";
 
 /*
@@ -120,4 +120,35 @@ test("6c: SQLite's own busy error after it rolled the transaction back keeps its
 	);
 	expect(database.query("SELECT count(*) AS n FROM t").get()).toEqual({ n: 1 });
 	await executor.close();
+});
+
+test("callable causes cannot hide terminal errors, cycles or a truncated chain", async () => {
+	const wrap = (cause: unknown) => Object.assign(() => {}, { cause });
+	const terminal = wrap({ code: "SQLITE_TRANSACTION_STATE_UNKNOWN" });
+	const cycle = wrap(undefined);
+	cycle.cause = cycle;
+	let deep: unknown = undefined;
+	for (let i = 0; i < 9; i++) deep = wrap(deep);
+	expect(isRetryableBusyError(Object.assign(busy(), { cause: wrap(null) }))).toBe(true);
+	const { executor } = setup();
+	try {
+		for (const cause of [terminal, cycle, deep]) {
+			const error = Object.assign(busy(), { cause });
+			expect(isRetryableBusyError(error)).toBe(false);
+			let attempts = 0;
+			await expect(
+				withImmediateRetry(
+					executor,
+					async () => {
+						attempts++;
+						throw error;
+					},
+					{ attempts: 3, backoffMs: () => 0 },
+				),
+			).rejects.toBe(error);
+			expect(attempts).toBe(1);
+		}
+	} finally {
+		await executor.close();
+	}
 });

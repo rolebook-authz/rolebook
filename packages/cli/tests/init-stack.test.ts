@@ -615,6 +615,73 @@ describe("init plans", () => {
 		}
 	});
 
+	test("SQLite checks client declarations, installed optional peers and the imports visible to generated code", async () => {
+		const client = "@libsql/client";
+		const clerk = "@rolebook/sharing-clerk";
+		const args = [
+			"--json",
+			"--mode",
+			"sharing",
+			"--db",
+			"sqlite",
+			"--auth",
+			"clerk",
+			"--package-manager",
+		];
+		for (const [manager, name, version, files] of [
+			["npm", client, "^0.18.0", { "package.json": { dependencies: { [client]: "^0.18.0" } } }],
+			[
+				"npm",
+				client,
+				"0.18.0",
+				{
+					"package.json": { dependencies: { [client]: "^0.17.0" } },
+					"node_modules/@libsql/client/package.json": { version: "0.17.4" },
+					"src/node_modules/@libsql/client/package.json": { version: "0.18.0" },
+				},
+			],
+			[
+				"bun",
+				client,
+				"0.18.0",
+				{ "package.json": {}, "node_modules/@libsql/client/package.json": { version: "0.18.0" } },
+			],
+			[
+				"npm",
+				clerk,
+				"1.1.0",
+				{
+					"package.json": { dependencies: { [clerk]: "^1.2.0" } },
+					"node_modules/@rolebook/sharing-clerk/package.json": { version: "1.2.0" },
+					"src/node_modules/@rolebook/sharing-clerk/package.json": { version: "1.1.0" },
+				},
+			],
+		] as const) {
+			const cwd = project(files);
+			const result = await init([...args, manager, "--install"], { cwd });
+			expect(result.code).toBe(2);
+			expect(result.stderr).toContain(`${name}@${version}`);
+			expect(result.ran).toEqual([]);
+			expect(existsSync(join(cwd, "src/authz")) || existsSync(join(cwd, "lib/authz"))).toBe(false);
+		}
+		const cwd = project({
+			"package.json": {
+				dependencies: {
+					"better-sqlite3": "*",
+					[client]: "^0.17.0",
+					"@rolebook/sharing-sqlite": "^1 || ^2",
+				},
+			},
+			"node_modules/@libsql/client/package.json": { version: "0.17.4" },
+		});
+		const result = await init([...args, "npm", "--dry-run"], { cwd });
+		expect(result.code).toBe(0);
+		const notes = result.json().notes.join(" ");
+		expect(notes).toContain("Found better-sqlite3. This recipe uses @libsql/client");
+		expect(notes).toContain("stale data");
+		expect(notes).toContain("lockfile resolves to a stable 2.x");
+	});
+
 	test("SQLite checks the companion peer against the adapter the generated files resolve", async () => {
 		const adapter = "@rolebook/sharing-sqlite";
 		const name = "@rolebook/teams";
@@ -999,6 +1066,7 @@ describe("init plans", () => {
 			expect.stringContaining("ORM adapters such as Prisma and Drizzle are refused at startup"),
 			"Found prisma: give Better Auth the database connection itself, not an ORM adapter, or Rolebook refuses to start.",
 			"Better Auth on SQLite runs on Bun: Rolebook checks Better Auth's bun:sqlite Database and opens its own connections to the same file.",
+			expect.stringContaining("same SQLite library instance"),
 		]);
 		expect(plan.devDependencies.at(-1)).toMatchObject({ name: "@rolebook/sharing-testkit" });
 		expect(plan.nextSteps).toContain(
