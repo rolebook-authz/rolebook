@@ -9,7 +9,7 @@ const sqlOf = (statement: Statement) => (typeof statement === "string" ? stateme
 /**
  * FAULT INJECTION: a libSQL client whose transaction objects the test keeps, every call recorded in
  * `calls` (client statements as `client: <sql>`, transaction statements as `tx: <sql>`, and
- * `tx.commit` / `tx.rollback`). `control` replaces one behavior: `readClosed` the transaction's
+ * `tx.commit` / `tx.rollback` / `tx.close`). `control` replaces one behavior: `readClosed` the transaction's
  * `closed`, `commit` and `rollback` the transaction's (each given the real one to call or not), and
  * `execute` the client's own execute(). `readClosed` is given the real read. It keeps the executor's client, which breaks rule 1 on
  * purpose; never copy it.
@@ -42,6 +42,11 @@ export function retainedLibsql(url: string) {
 						get(inner, property) {
 							if (property === "closed")
 								return control.readClosed ? control.readClosed(() => inner.closed) : inner.closed;
+							if (property === "close")
+								return () => {
+									calls.push("tx.close");
+									inner.close();
+								};
 							if (property === "execute")
 								return (statement: Statement) => {
 									calls.push(`tx: ${sqlOf(statement)}`);

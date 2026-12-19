@@ -481,6 +481,9 @@ function libsqlExecutor(client: Client): OwnedLibsqlExecutor {
 				throw error;
 			},
 		};
+		// Finish with an explicit COMMIT or a checked ROLLBACK. On the local 0.17 driver,
+		// transaction.close() only conditionally runs ROLLBACK. Once our transaction ended
+		// or we lost track of it, that could roll back a replacement (6a–c).
 		try {
 			// The transaction owns a detached connection, whose cached schema may predate another
 			// connection's change.
@@ -543,17 +546,6 @@ function libsqlExecutor(client: Client): OwnedLibsqlExecutor {
 				);
 			}
 			throw error;
-		} finally {
-			active = false;
-			// close() runs ROLLBACK while the connection is in a transaction: never on a dead one
-			// (6b), whose connection may be in someone else's transaction by now.
-			if (!ended) {
-				try {
-					transaction.close();
-				} catch {
-					// Nothing is left to recover, and the caller's error stands.
-				}
-			}
 		}
 	};
 	const executor: OwnedLibsqlExecutor = {

@@ -115,6 +115,60 @@ describe("libSQL 6f: each rollback-only signal, under a failing ROLLBACK and a l
 });
 
 describe("libSQL: checks inside transaction()", () => {
+	for (const outcome of ["commit", "ambiguous commit", "rollback"] as const)
+		test(`FAULT INJECTION: no SQL-capable close after ${outcome} on a detached connection`, async () => {
+			const url = await prepared();
+			const world = retainedLibsql(url);
+			const failure = injected(outcome);
+			let replacement: Promise<void> | undefined;
+			const replace = () => {
+				const tx = world.current();
+				if (!tx || !tx.closed) throw new Error("expected an ended transaction");
+				// Only the test can reuse the detached connection. Bypass the SDK's closed
+				// check for this one synchronous dispatch, then restore its real getter.
+				Object.defineProperty(tx, "closed", { value: false, configurable: true });
+				try {
+					replacement = tx.executeMultiple("BEGIN IMMEDIATE; INSERT INTO t VALUES (2, 'other')");
+				} finally {
+					Reflect.deleteProperty(tx, "closed");
+				}
+			};
+			world.control.commit = async (commit) => {
+				await commit();
+				if (outcome === "ambiguous commit") throw failure;
+				replace();
+			};
+			world.control.readClosed = (read) => {
+				const closed = read();
+				if (closed && !replacement) replace();
+				return closed;
+			};
+			try {
+				const work = world.executor.transaction({ behavior: "immediate" }, async (tx) => {
+					await tx.query("INSERT INTO t VALUES (1, 'rb')");
+					if (outcome === "rollback") throw failure;
+					return "saved";
+				});
+				if (outcome === "commit") expect(await work).toBe("saved");
+				else if (outcome === "rollback") expect(await rejection(work)).toBe(failure);
+				else {
+					const error = await rejection(work);
+					expect(error).toBeInstanceOf(SqliteCommitOutcomeUnknownError);
+					expect((error as Error).cause).toBe(failure);
+					expect(isRetryableBusyError(error)).toBe(false);
+				}
+				expect(replacement).toBeDefined();
+				await replacement;
+				expect(world.calls).not.toContain("tx.close");
+				expect(world.current()?.closed).toBe(false);
+				await world.current()?.commit();
+				expect(await ids(url)).toEqual(outcome === "rollback" ? [2] : [1, 2]);
+				expect((await world.executor.query("SELECT 1 AS ok")).rows).toEqual([{ ok: 1 }]);
+			} finally {
+				world.dispose();
+			}
+		});
+
 	for (const control of ["ROLLBACK", "COMMIT"] as const)
 		test(`FAULT INJECTION: an application ${control} after the last statement is found before COMMIT (5b): SqliteTransactionEndedError, no COMMIT, retired`, async () => {
 			const url = await prepared();
