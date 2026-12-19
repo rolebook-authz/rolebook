@@ -247,8 +247,11 @@ function constructorMessage(source: { readonly name?: unknown }): string {
 /** The engine's refusal to call a constructor without `new` (V8, JavaScriptCore and Node's own). */
 function isConstructorCallError(error: unknown): boolean {
 	if (!(error instanceof TypeError)) return false;
-	if ((error as { code?: unknown }).code === "ERR_CONSTRUCT_CALL_REQUIRED") return true;
-	return /class constructor|without (?:\|new\||'new'|`new`)/i.test(error.message);
+	const code = (error as { code?: unknown }).code;
+	if (code === "ERR_CONSTRUCT_CALL_REQUIRED" || code === "ERR_ILLEGAL_CONSTRUCTOR") return true;
+	return /class constructor|without (?:\|new\||'new'|`new`)|^calling \S+ constructor without new is invalid$|^constructor \S+ requires 'new'$/i.test(
+		error.message,
+	);
 }
 
 function ownedExecutor(database: OwnedDatabase, options: BunSqliteExecutorOptions): OwnedExecutor {

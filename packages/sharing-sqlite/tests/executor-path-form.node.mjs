@@ -56,6 +56,7 @@ test(`Node ${process.version}: the path form needs bun:sqlite and opens nothing`
 				error.message.includes("the class DatabaseSync"),
 		);
 		assert.throws(() => createBunSqliteExecutor(undefined), SqliteExecutorSourceError);
+		assert.throws(() => createBunSqliteExecutor(Map), SqliteExecutorSourceError);
 	} finally {
 		rmSync(directory, { recursive: true, force: true });
 	}
