@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { link, lstat, mkdir, open, realpath, rm } from "node:fs/promises";
 import { basename, dirname, join, posix, relative, resolve } from "node:path";
+import semver from "semver";
 import { booleanFlag, noPositionals, parseArgs, stringFlag, usage } from "../args.js";
 import { CliError, type CliIo, EXIT } from "../io.js";
 import { emit } from "../output.js";
@@ -527,6 +528,30 @@ async function checkPostgresPeers(root: string, manifest: Manifest, pins: readon
 	}
 }
 
+/**
+ * The SQLite scaffold creates its executor in the 2.x forms (a path, or a function that creates the
+ * libSQL client), which no 1.x release of @rolebook/sharing-sqlite accepts. A project that already
+ * declares the adapter must allow 2.x in every declaration, and an installed copy must be 2.x;
+ * a range semver cannot read is refused. init never changes the declaration itself.
+ */
+async function checkSqliteAdapter(root: string, manifest: Manifest) {
+	const name = "@rolebook/sharing-sqlite";
+	const required = PACKAGE_RANGES[name] as string;
+	const ranges = everyDeclaredRange(manifest)[name];
+	if (!ranges) return;
+	const refuse = (found: string) =>
+		new CliError(
+			"INCOMPATIBLE_SHARING_SQLITE",
+			`Cannot scaffold the SQLite executor with ${name}@${found}: the generated code needs ${name} ${required}, and ${found} does not allow it. Update ${name} to ${required} in package.json, install it, and run init again.`,
+		);
+	for (const range of ranges) {
+		if (semver.validRange(range) === null || !semver.intersects(range, required))
+			throw refuse(range);
+	}
+	const installed = (await installedManifest(root, name))?.manifest.version;
+	if (installed !== undefined && !semver.satisfies(installed, required)) throw refuse(installed);
+}
+
 const SOURCE_LABEL: Readonly<Record<Source, string>> = {
 	flag: "",
 	detected: " (detected)",
@@ -691,6 +716,8 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 		sharing !== undefined &&
 		(packages.dependencies.includes("@rolebook/sharing-postgres") ||
 			Object.hasOwn(everyDeclaredDependency(manifest), "@rolebook/sharing-postgres"));
+	if (packages.dependencies.includes("@rolebook/sharing-sqlite"))
+		await checkSqliteAdapter(root, manifest);
 	const pins = postgres || sharing?.status === "add" ? await sharing1Pins(root, manifest) : [];
 	if (postgres) {
 		await checkPostgresPeers(root, manifest, pins);

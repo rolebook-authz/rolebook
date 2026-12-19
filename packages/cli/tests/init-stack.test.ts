@@ -435,6 +435,88 @@ describe("init plans", () => {
 		}
 	});
 
+	test("SQLite refuses a declared @rolebook/sharing-sqlite that excludes 2.x before writing files or installing", async () => {
+		const args = ["--json", "--mode", "sharing", "--db", "sqlite", "--auth", "custom"];
+		const adapter = (plan: { dependencies: PlannedPackage[] }) =>
+			plan.dependencies.find((pkg) => pkg.name === "@rolebook/sharing-sqlite");
+		for (const [files, found] of [
+			[{ "package.json": { dependencies: { "@rolebook/sharing-sqlite": "^1.2.0" } } }, "^1.2.0"],
+			[{ "package.json": { dependencies: { "@rolebook/sharing-sqlite": "1.2.1" } } }, "1.2.1"],
+			[{ "package.json": { devDependencies: { "@rolebook/sharing-sqlite": "~1.2.0" } } }, "~1.2.0"],
+			[
+				{
+					"package.json": {
+						dependencies: { "@rolebook/sharing-sqlite": "^2.0.0" },
+						optionalDependencies: { "@rolebook/sharing-sqlite": "^1.2.0" },
+					},
+				},
+				"^1.2.0",
+			],
+			// A range semver cannot read is refused.
+			[{ "package.json": { dependencies: { "@rolebook/sharing-sqlite": "latest" } } }, "latest"],
+			// The range allows 2.x, but the installed copy is 1.x.
+			[
+				{
+					"package.json": { dependencies: { "@rolebook/sharing-sqlite": "^1.0.0 || ^2.0.0" } },
+					"node_modules/@rolebook/sharing-sqlite/package.json": {
+						name: "@rolebook/sharing-sqlite",
+						version: "1.2.1",
+					},
+				},
+				"1.2.1",
+			],
+		] as const) {
+			for (const driver of [[], ["--package-manager", "npm"]]) {
+				const cwd = project(files);
+				for (const flag of ["--dry-run", "--install"]) {
+					const result = await init([...args, ...driver, flag], { cwd });
+					expect({ found, code: result.code }).toEqual({ found, code: 2 });
+					expect(result.stderr).toContain(
+						`Cannot scaffold the SQLite executor with @rolebook/sharing-sqlite@${found}`,
+					);
+					expect(result.stderr).toContain("Update @rolebook/sharing-sqlite to ^2.0.0");
+					expect(result.ran).toEqual([]);
+					expect(existsSync(join(cwd, "lib", "authz"))).toBe(false);
+				}
+				expect(JSON.parse(readFileSync(join(cwd, "package.json"), "utf8"))).toEqual(
+					files["package.json"],
+				);
+			}
+		}
+		// A range that allows 2.x is kept as declared; an absent adapter is added at ^2.0.0.
+		for (const range of ["^2.0.0", "^1.0.0 || ^2.0.0"]) {
+			const result = await init([...args, "--dry-run"], {
+				cwd: project({ "package.json": { dependencies: { "@rolebook/sharing-sqlite": range } } }),
+			});
+			expect({ range, code: result.code }).toEqual({ range, code: 0 });
+			expect(adapter(result.json())).toEqual({
+				name: "@rolebook/sharing-sqlite",
+				range,
+				status: "not-installed",
+			});
+		}
+		const installed = await init([...args, "--dry-run"], {
+			cwd: project({
+				"package.json": { dependencies: { "@rolebook/sharing-sqlite": "^1.0.0 || ^2.0.0" } },
+				"node_modules/@rolebook/sharing-sqlite/package.json": {
+					name: "@rolebook/sharing-sqlite",
+					version: "2.0.0",
+				},
+			}),
+		});
+		expect(installed.code).toBe(0);
+		const fresh = await init([...args, "--dry-run"], {
+			cwd: project({ "package.json": { dependencies: {} } }),
+		});
+		expect(fresh.code).toBe(0);
+		expect(adapter(fresh.json())).toEqual({
+			name: "@rolebook/sharing-sqlite",
+			range: "^2.0.0",
+			status: "add",
+		});
+		expect(fresh.json().install.commands[0].args).toContain("@rolebook/sharing-sqlite@^2.0.0");
+	});
+
 	test("every declared @rolebook/* package with a Sharing peer is checked against its floor, whatever the recipe and dependency section", async () => {
 		const sharing = (plan: { dependencies: PlannedPackage[] }) =>
 			plan.dependencies.find((pkg) => pkg.name === "@rolebook/sharing");

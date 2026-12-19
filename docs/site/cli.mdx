@@ -126,7 +126,13 @@ accepts 2.x: `@rolebook/server`, `@rolebook/client`, `@rolebook/react`, `@rolebo
 `@rolebook/sharing-clerk`, `@rolebook/sharing-workos` and `@rolebook/cli` at `^1.1.0`, and
 `@rolebook/core` at `^1.0.0`. `@rolebook/sharing-sqlite` is added at `^2.0.0`: the scaffold creates
 its executor with a database path or with a function that creates a libSQL client, and only 2.0.0
-and later accept those forms.
+and later accept those forms. A project that already declares `@rolebook/sharing-sqlite` keeps its
+range, but every declaration must allow 2.x (`^2.0.0` and `^1.0.0 || ^2.0.0` do, `^1.2.0` does not),
+and an installed copy must be 2.x. Otherwise, or when the range cannot be read (such as `latest`),
+`init --db sqlite` exits with status 2 before writing files or running the package manager, with
+an error that names the declared range or installed version, for example "Cannot scaffold the
+SQLite executor with @rolebook/sharing-sqlite@^1.2.0". Update `@rolebook/sharing-sqlite` to
+`^2.0.0` in `package.json`, install it, and run `init` again.
 
 A package already declared in `package.json`, in `dependencies`, `devDependencies`,
 `optionalDependencies` or `peerDependencies`, is left as it is and never added again. `init`
