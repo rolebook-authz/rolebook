@@ -144,8 +144,9 @@ export type OwnedLibsqlExecutor = ParameterizedSqliteExecutor & { close(): Promi
  * Creates the executor on a libSQL client that only it uses. `open` is called once and must return
  * a newly created local client (`createClient({ url: "file:app.db" })`) that nothing else holds; a
  * function that returns a client the application also keeps breaks that rule, and the executor
- * cannot detect it. Passing a client object throws `SqliteExecutorSourceError`. `close()` drains
- * the executor's work and closes the client.
+ * cannot detect it. Passing a client object throws `SqliteExecutorSourceError`. `close()` lets the
+ * calls already running finish, rejects queued and later calls with "libSQL executor is closed", and
+ * closes the client.
  *
  * `transaction()` begins with `client.transaction()`; a bare `query()` runs BEGIN DEFERRED, the
  * schema read, the statement and COMMIT on the client's idle connection, one at a time with other

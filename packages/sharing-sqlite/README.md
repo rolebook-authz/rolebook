@@ -65,7 +65,8 @@ await executor.query("PRAGMA journal_mode = WAL");
 
 Your application creates its own client for its own statements. Passing a client object (accepted
 before 2.0.0) throws
-`SqliteExecutorSourceError`. `close()` drains the executor's work and closes its client.
+`SqliteExecutorSourceError`. `close()` lets the calls already running finish, rejects queued and later
+calls with "libSQL executor is closed", and closes its client.
 
 Remote libSQL (Turso, sqld) is **not supported**: `createLibsqlExecutor()` throws a `TypeError`
 when the client's `protocol` is anything but `"file"` (an `http:`, `https:`, `ws:`, `wss:`, or

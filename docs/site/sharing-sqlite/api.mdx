@@ -1150,7 +1150,8 @@ type SqlRow = Readonly<Record<string, unknown>>;
 type SqlValue = string | number | bigint | boolean | null | Uint8Array;
 ```
 
-The bun:sqlite executor and the worker executor bind a boolean as the INTEGER `1` or `0`. They throw
+The bun:sqlite executor, the worker executor and the libSQL executor bind a boolean as the INTEGER
+`1` or `0`. They throw
 `SqliteStatementInputError` before anything runs for any other value, for a bigint outside the signed
 64-bit range SQLite stores (`-9223372036854775808` to `9223372036854775807`), and for a `Uint8Array`
 whose buffer is detached or out of bounds.
@@ -1501,7 +1502,8 @@ type OwnedLibsqlExecutor = ParameterizedSqliteExecutor & {
 };
 ```
 
-`close()` waits for the executor's queued work and closes the client. Calls after it reject.
+`close()` waits for the calls already running to finish, rejects queued and later calls with
+"libSQL executor is closed", and closes the client.
 
 ## Protected application updates
 

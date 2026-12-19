@@ -102,7 +102,8 @@ import { createLibsqlExecutor } from "@rolebook/sharing-sqlite/libsql";
 const executor = createLibsqlExecutor(() => createClient({ url: "file:app.db" }));
 await executor.query("PRAGMA journal_mode = WAL");
 
-// At shutdown: drains queued work and closes the client.
+// At shutdown: the calls already running finish, queued and later calls are rejected with
+// "libSQL executor is closed", and the client closes.
 await executor.close();
 ```
 
