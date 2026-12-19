@@ -541,7 +541,8 @@ async function checkSqlitePackage(
 	from: string,
 	manifest: Manifest,
 	name: string,
-): Promise<string | undefined> {
+	adapterVersion?: string,
+): Promise<{ installed?: string; note?: string }> {
 	const required = SQLITE_PACKAGE_RANGES[name] as string;
 	// The adapter API is pinned to 2.x. For companions, the recipe's install range
 	// gives the first compatible release, not an upper bound on existing projects.
@@ -600,7 +601,7 @@ async function checkSqlitePackage(
 	}
 	// The generated imports can resolve an undeclared adapter. Other packages are
 	// checked only when the project declares them, including in a workspace.
-	if (!declared && name !== SQLITE_ADAPTER) return undefined;
+	if (!declared && name !== SQLITE_ADAPTER) return {};
 	for (let dir = from; ; dir = dirname(dir)) {
 		const folder = join(dir, "node_modules", name);
 		try {
@@ -626,16 +627,27 @@ async function checkSqlitePackage(
 						"INCOMPATIBLE_SHARING_SQLITE",
 						`Cannot scaffold the SQLite executor with ${name}@${installed} installed at ${folder}. Choose a release whose ${SQLITE_ADAPTER} peer accepts stable 2.x and run init again.`,
 					);
+				if (adapterVersion && !semver.satisfies(adapterVersion, range))
+					throw new CliError(
+						"INCOMPATIBLE_SHARING_SQLITE",
+						`${name}@${installed} requires ${SQLITE_ADAPTER} ${peer}, but the generated files would load ${SQLITE_ADAPTER}@${adapterVersion}. Install compatible versions and run init again.`,
+					);
 			} else if (!semver.satisfies(installed, required)) {
-				return `Check that ${name}@${installed} supports ${SQLITE_ADAPTER} 2.x. It declares no SQLite peer.`;
+				return {
+					note: `Check that ${name}@${installed} supports ${SQLITE_ADAPTER} 2.x. It declares no SQLite peer.`,
+				};
 			}
 		}
-		return undefined;
+		return { installed };
 	}
 	if (name !== SQLITE_ADAPTER)
-		return `No copy of ${name} is installed. Check that the resolved version matches ${required} or a later release compatible with SQLite 2.x, and update the lockfile if needed.`;
-	if (unread.length === 0) return undefined;
-	return `${unread.map((spec) => `${name}@${spec}`).join(", ")} in package.json is not a version range init can check, and no copy is installed: the generated SQLite code needs a stable 2.x release of ${name} (${required}). Make sure it resolves to such a release.`;
+		return {
+			note: `No copy of ${name} is installed. Check that the resolved version matches ${required} or a later release compatible with SQLite 2.x, and update the lockfile if needed.`,
+		};
+	if (unread.length === 0) return {};
+	return {
+		note: `${unread.map((spec) => `${name}@${spec}`).join(", ")} in package.json is not a version range init can check, and no copy is installed: the generated SQLite code needs a stable 2.x release of ${name} (${required}). Make sure it resolves to such a release.`,
+	};
 }
 
 const SOURCE_LABEL: Readonly<Record<Source, string>> = {
@@ -805,12 +817,12 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 		(packages.dependencies.includes("@rolebook/sharing-postgres") ||
 			Object.hasOwn(everyDeclaredDependency(manifest), "@rolebook/sharing-postgres"));
 	if (sqlite) {
-		const unchecked = await checkSqlitePackage(join(root, ...authzParts), manifest, SQLITE_ADAPTER);
-		if (unchecked !== undefined) notes.push(unchecked);
+		const adapter = await checkSqlitePackage(join(root, ...authzParts), manifest, SQLITE_ADAPTER);
+		if (adapter.note !== undefined) notes.push(adapter.note);
 		const upgrades: string[] = [];
 		for (const name of Object.keys(SQLITE_2_FLOORS)) {
 			try {
-				const note = await checkSqlitePackage(root, manifest, name);
+				const { note } = await checkSqlitePackage(root, manifest, name, adapter.installed);
 				if (note !== undefined) notes.push(note);
 			} catch (error) {
 				if (!(error instanceof CliError) || error.code !== "INCOMPATIBLE_SHARING_SQLITE")

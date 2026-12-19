@@ -286,9 +286,14 @@ A retired executor, every other executor on the same connection object, and all 
 reject with `SqliteExecutorRetiredError`, which keeps the error that retired it in `retiredBy`. Create a
 new executor on a new connection. `close()` still closes the retired connection.
 
-These errors are terminal: `isRetryableBusyError()` and the adapter's retries never retry them, and
-none of them carries the operation's error as `cause` (it is kept, for diagnosis only, in the
-non-enumerable `originalError`). A busy error inside one of them is not retried either.
+The adapter treats these transaction errors as terminal. `isRetryableBusyError()` rejects
+them even when a busy error wraps them or appears in their cause chain.
+
+- `SqliteCleanupFailedError` and `SqliteTransactionEndedError` keep the operation's error,
+  when available, in the non-enumerable `originalError` property.
+- `SqliteCommitOutcomeUnknownError` keeps the failed commit's error in `cause`.
+- `SqliteTransactionStateUnknownError` keeps the failed read in `readError` and has
+  neither `originalError` nor `cause`.
 
 **What the checks cannot see.** They run on the executor's own connection and exist to fail closed
 when the rule above is broken; they do not make breaking it safe. Code that holds the connection can

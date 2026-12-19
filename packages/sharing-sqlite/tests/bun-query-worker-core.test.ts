@@ -825,6 +825,79 @@ describe("SQLite query worker transactions and tokens", () => {
 		});
 	});
 
+	for (const fault of ["ended", "throws", "invalid"] as const)
+		test(`FAULT INJECTION: stop before settings when snapshot state is ${fault}`, () => {
+			const sent: string[] = [];
+			let snapshot = false;
+			let handle: QueryWorkerDatabase | undefined;
+			const session = ready(
+				database(),
+				faulty({
+					prepare(sql, db) {
+						handle = db;
+						if (snapshot) sent.push(sql);
+						if (sql.startsWith("SELECT 1 FROM main.sqlite_schema")) snapshot = true;
+					},
+					state(open) {
+						if (!snapshot) return open;
+						if (fault === "throws") throw new Error("state unavailable");
+						return fault === "ended" ? false : (null as unknown as boolean);
+					},
+				}),
+			);
+			const start = () => send(session, { id: 1, op: "begin", token, mode: "immediate" });
+			try {
+				if (fault === "ended")
+					expect(start()).toMatchObject({
+						ok: false,
+						error: { type: "state" },
+						inTransaction: false,
+					});
+				else expect(start).toThrow();
+				expect(snapshot).toBe(true);
+				expect(sent).toEqual([]);
+			} finally {
+				handle?.close();
+			}
+		});
+
+	for (const open of [false, true])
+		test(`FAULT INJECTION: preserve the first flag after a failed COMMIT (open=${open})`, () => {
+			let committing = false;
+			let reads = 0;
+			const session = ready(
+				database(),
+				faulty({
+					prepare(sql, db) {
+						if (sql !== "COMMIT") return;
+						if (!open) {
+							const commit = db.prepare("COMMIT");
+							try {
+								commit.run();
+							} finally {
+								commit.finalize();
+							}
+						}
+						committing = true;
+						return new Error("commit failed");
+					},
+					state(actual) {
+						return committing && ++reads > 1 ? !actual : actual;
+					},
+				}),
+			);
+			expect(send(session, { id: 1, op: "begin", token, mode: "immediate" }).ok).toBe(true);
+			expect(send(session, { id: 2, op: "commit", token })).toMatchObject({
+				ok: false,
+				error: { type: "sql", message: "commit failed" },
+				inTransaction: open,
+			});
+			committing = false;
+			expect(reads).toBe(1);
+			if (open) expect(send(session, { id: 3, op: "rollback", token }).ok).toBe(true);
+			expect(send(session, { id: 4, op: "query", sql: "SELECT 1", values: [] }).ok).toBe(true);
+		});
+
 	for (const fault of ["replacement", "one bad flag"] as const)
 		test(`FAULT INJECTION: unexpected open state after COMMIT (${fault}) requires reconciliation`, async () => {
 			const file = database();
