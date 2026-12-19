@@ -28,6 +28,16 @@ import {
 } from "./wider-compare.js";
 
 const clean: Outcome = { findings: [], refusals: [] };
+
+// One evidence line per fixture, seed and plan, read by .github/scripts/rolebook-baseline.ts.
+// It holds finding and refusal codes only, never rows, SQL or connection details.
+function evidence(fields: Record<string, unknown>): void {
+	console.info(`WIDE_RECORD ${JSON.stringify(fields)}`);
+}
+const evidenceCodes = (outcome: Outcome) => ({
+	findings: outcome.findings.map((f) => `${f.scenario}:${f.code}`),
+	refusals: outcome.refusals.map((r) => `${r.scenario}:${r.code}`),
+});
 const codes = (outcome: Outcome) => outcome.findings.map((f) => [f.scenario, f.code, f.key]);
 
 /** A correct in-memory executor over one fixture, with optional faults. */
@@ -399,6 +409,7 @@ postgres(
 			use(rows);
 			for (const path of paths) {
 				const outcome = await compareWider(path.probe, rows);
+				evidence({ fixture: name, seed: 0, plan: path.name, ...evidenceCodes(outcome) });
 				expect({ name, path: path.name, ...outcome }).toEqual({ name, path: path.name, ...clean });
 			}
 		}
@@ -425,14 +436,17 @@ postgres(
 			after = page.cursor;
 			if (pages > 4) throw Error("cursor did not reach the end");
 		}
-		expect(pages).toBe(2);
 		const code = (promise: Promise<unknown>) =>
 			promise.then(
 				() => "success",
 				(error) => (error instanceof ListError ? error.code : "other"),
 			);
-		expect(await code(budget.count({ context }))).toBe("BUDGET_EXCEEDED");
-		expect(await code(budget.pageWithTotal({ context, size: 25 }))).toBe("BUDGET_EXCEEDED");
+		const count = await code(budget.count({ context }));
+		const pageWithTotal = await code(budget.pageWithTotal({ context, size: 25 }));
+		evidence({ fixture: "budget", seed: 0, plan: "checked", pages, count, pageWithTotal });
+		expect(pages).toBe(2);
+		expect(count).toBe("BUDGET_EXCEEDED");
+		expect(pageWithTotal).toBe("BUDGET_EXCEEDED");
 	},
 	"reader",
 );
@@ -457,6 +471,7 @@ postgres(
 		for (let seed = 1; seed <= 8; seed++) {
 			if (Date.now() >= deadline) {
 				unrun.push(seed);
+				for (const path of paths) evidence({ fixture: "seed", seed, plan: path.name, unrun: true });
 				continue;
 			}
 			const rows = generate(seed);
@@ -467,6 +482,7 @@ postgres(
 				if (Date.now() >= deadline) break;
 				use(rows);
 				const outcome = await compareWider(path.probe, rows);
+				evidence({ fixture: "seed", seed, plan: path.name, ...evidenceCodes(outcome) });
 				for (const r of outcome.refusals)
 					refused.push({ seed, scenario: r.scenario, code: r.code });
 				if (outcome.refusals.length) ok = false;

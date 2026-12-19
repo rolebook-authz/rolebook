@@ -1,0 +1,553 @@
+import { describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+	type BaselineRecord,
+	C_REFERENCE_INITDB,
+	type ExpectedCase,
+	expectedKeys,
+	FORMAT,
+	fixtureDigest,
+	MANIFEST,
+	type Matrix,
+	mergeDirectory,
+	mergeRows,
+	parseJunit,
+	parseRecord,
+	pinnedRuntime,
+	POSTGRES_IMAGES,
+	type RecordInput,
+	redact,
+	renderJson,
+	renderMarkdown,
+	SUITES,
+} from "../../.github/scripts/rolebook-baseline";
+
+const root = join(import.meta.dir, "../..");
+const commit = "a".repeat(40);
+const runtime = pinnedRuntime();
+/** A GitHub Actions expression, built so that no plain string holds a placeholder. */
+const gha = (expression: string) => `$${"{{"} ${expression} }}`;
+const expected = expectedKeys();
+
+/** A synthetic record that claims exactly what the manifest expects. */
+function passing(e: ExpectedCase, overrides: Partial<BaselineRecord> = {}): BaselineRecord {
+	const { suite, configuration, spec } = e;
+	const database = configuration.db === "postgresql";
+	const pending = spec.pending !== null;
+	return {
+		format: FORMAT,
+		commit,
+		dirty: false,
+		suite: suite.suite,
+		configuration: configuration.name,
+		backend: configuration.backend,
+		driver: configuration.driver,
+		runtime,
+		fixture: spec.fixture,
+		seed: spec.seed,
+		caseId: spec.caseId,
+		package: suite.package,
+		feature: suite.feature,
+		mode: spec.mode,
+		plan: spec.plan,
+		db: configuration.db,
+		major: configuration.major,
+		serverVersion: database ? `${configuration.major}.0` : null,
+		encoding: database ? "UTF8" : null,
+		locale: database
+			? configuration.collation === "C"
+				? "C/C"
+				: "en_US.utf8/en_US.utf8"
+			: "inapplicable",
+		driverVersion: database ? "8.0.0" : null,
+		runtimeRevision: "synthetic",
+		image: configuration.image,
+		fixtureDigest: suite.fixtureDigest,
+		expect: spec.expect,
+		expectedRefusalCode: spec.expectedRefusalCode,
+		refusalCode: spec.expect === "refusal" ? spec.expectedRefusalCode : null,
+		expected: spec.expected,
+		actual: pending ? null : spec.expected,
+		attempts: pending ? 0 : 1,
+		results: pending ? { passed: 0, failed: 0, unrun: 1 } : { passed: 1, failed: 0, unrun: 0 },
+		status: pending ? "unrun" : "passed",
+		reason: pending ? spec.pending : null,
+		...overrides,
+	};
+}
+
+const required = expected.filter((e) => e.configuration.applicability === "required");
+const all = required.map((e) => passing(e));
+const inputs = (records: readonly BaselineRecord[]): RecordInput[] =>
+	records.map((r, i) => ({ origin: `synthetic.jsonl:${i + 1}`, text: JSON.stringify(r) }));
+const merge = (records: readonly BaselineRecord[], extra: readonly RecordInput[] = []) =>
+	mergeRows(expected, [...inputs(records), ...extra], { commit });
+const row = (m: Matrix, suite: string, configuration: string, fixture: string, seed = 0) => {
+	const found = m.rows.find(
+		(r) =>
+			r.suite === suite &&
+			r.configuration === configuration &&
+			r.fixture === fixture &&
+			r.seed === seed,
+	);
+	if (!found) throw new Error(`no row ${suite} ${configuration} ${fixture}#${seed}`);
+	return found;
+};
+const group = (m: Matrix, suite: string, configuration: string) => {
+	const found = m.groups.find((g) => g.suite === suite && g.configuration === configuration);
+	if (!found) throw new Error(`no group ${suite} ${configuration}`);
+	return found;
+};
+const replace = (
+	suite: string,
+	configuration: string,
+	fixture: string,
+	overrides: Partial<BaselineRecord>,
+	seed = 0,
+) =>
+	all.map((r) =>
+		r.suite === suite &&
+		r.configuration === configuration &&
+		r.fixture === fixture &&
+		r.seed === seed
+			? { ...r, ...overrides }
+			: r,
+	);
+
+describe("manifest", () => {
+	test("lists the seven suites with stable case and configuration counts", () => {
+		expect(MANIFEST.map((s) => s.suite)).toEqual([...SUITES]);
+		const counts = Object.fromEntries(
+			MANIFEST.map((s) => [
+				s.suite,
+				{
+					cases: s.cases.length,
+					required: s.configurations
+						.filter((c) => c.applicability === "required")
+						.map((c) => c.name),
+					listed: s.configurations.filter((c) => c.applicability !== "required").map((c) => c.name),
+				},
+			]),
+		);
+		const pg = ["pg13", "pg14", "pg15", "pg16", "pg17", "pg18", "pg18-c"];
+		expect(counts).toEqual({
+			G0: { cases: 4, required: ["default"], listed: [] },
+			GF: { cases: 2, required: ["default"], listed: [] },
+			GN: { cases: 2, required: ["default"], listed: [] },
+			GR: { cases: 5, required: pg, listed: ["sqlite"] },
+			GS: { cases: 8, required: pg, listed: ["sqlite-bun", "sqlite-libsql"] },
+			wide: { cases: 35, required: pg, listed: ["sqlite"] },
+			resume: {
+				cases: 3,
+				required: ["memory"],
+				listed: ["postgresql", "sqlite-bun", "sqlite-libsql"],
+			},
+		});
+		expect(expected).toHaveLength(412);
+		expect(required).toHaveLength(347);
+		expect(new Set(expected.map((e) => e.key)).size).toBe(expected.length);
+		expect(
+			new Set(required.map((e) => `${e.suite.suite} ${e.configuration.name} ${e.spec.caseId}`))
+				.size,
+		).toBe(required.length);
+		const wide = MANIFEST.find((s) => s.suite === "wide");
+		expect(wide?.cases.filter((c) => c.seed > 0).map((c) => `${c.plan}:${c.seed}`)).toEqual(
+			["checked", "domain", "occurring"].flatMap((p) =>
+				[1, 2, 3, 4, 5, 6, 7, 8].map((s) => `${p}:${s}`),
+			),
+		);
+	});
+
+	test("pins the current fixture bytes and the fixed PostgreSQL images", () => {
+		for (const suite of MANIFEST)
+			expect(`${suite.suite} ${fixtureDigest(suite.fixtureFiles)}`).toBe(
+				`${suite.suite} ${suite.fixtureDigest}`,
+			);
+		for (const major of [13, 14, 15, 16, 17, 18]) {
+			const pin = JSON.stringify(POSTGRES_IMAGES[major]);
+			expect(pin).toMatch(new RegExp(`^"postgres:${major}-alpine@sha256:[0-9a-f]{64}"$`));
+		}
+		const strict = MANIFEST.find((s) => s.suite === "GF")?.cases.find((c) => c.pending !== null);
+		expect(strict?.pending).toContain("unexecuted");
+		for (const suite of MANIFEST)
+			for (const c of suite.configurations)
+				if (c.applicability !== "required") expect(c.reason ?? "").not.toBe("");
+	});
+
+	test("the full CI path runs every suite and configuration the manifest requires", () => {
+		const text = readFileSync(join(root, ".github/workflows/ci.yml"), "utf8");
+		const workflow = Bun.YAML.parse(text) as {
+			jobs: Record<
+				string,
+				{
+					if?: string;
+					needs?: string[];
+					"runs-on"?: string;
+					strategy?: {
+						matrix?: {
+							suite?: string[];
+							target?: { configuration: string; image: string; initdb: string }[];
+						};
+					};
+					services?: Record<string, { image?: string; env?: Record<string, string> }>;
+					steps: {
+						name?: string;
+						if?: string;
+						run?: string;
+						uses?: string;
+						with?: Record<string, unknown>;
+					}[];
+				}
+			>;
+		};
+		const full = gha("inputs.full == true && github.event_name != 'pull_request'");
+		const core = workflow.jobs["baseline-core"];
+		const postgres = workflow.jobs["baseline-postgres"];
+		const summary = workflow.jobs["baseline-matrix"];
+		expect(core?.if).toBe(full);
+		expect(postgres?.if).toBe(full);
+		expect(summary?.if).toBe(
+			gha("always() && inputs.full == true && github.event_name != 'pull_request'"),
+		);
+		expect(summary?.needs).toEqual(["baseline-core", "baseline-postgres"]);
+		// The baselines are evidence, not an entry gate: the CI Gate does not wait for them.
+		for (const name of ["baseline-core", "baseline-postgres", "baseline-matrix"])
+			expect(workflow.jobs["ci-ok"]?.needs ?? []).not.toContain(name);
+
+		const database = MANIFEST.filter((s) => s.database).map((s) => s.suite);
+		expect(core?.strategy?.matrix?.suite).toEqual(
+			MANIFEST.filter((s) => !s.database).map((s) => s.suite),
+		);
+		expect(postgres?.strategy?.matrix?.suite).toEqual(database);
+		const targets = postgres?.strategy?.matrix?.target ?? [];
+		for (const suite of MANIFEST.filter((s) => s.database))
+			expect(
+				suite.configurations
+					.filter((c) => c.applicability === "required")
+					.map((c) => ({ configuration: c.name, image: c.image, initdb: c.initdb ?? "" })),
+			).toEqual(targets);
+		expect(targets.find((t) => t.configuration === "pg18-c")?.initdb).toBe(C_REFERENCE_INITDB);
+		expect(postgres?.services?.postgres?.image).toBe(gha("matrix.target.image"));
+		expect(postgres?.services?.postgres?.env?.POSTGRES_INITDB_ARGS).toBe(
+			gha("matrix.target.initdb"),
+		);
+
+		const runs = (job: typeof core) => (job?.steps ?? []).map((s) => s.run ?? "").join("\n");
+		const temp = `$${"{"}RUNNER_TEMP}`;
+		expect(runs(core)).toContain(
+			`bun .github/scripts/rolebook-baseline.ts run "$SUITE" "${temp}/baseline-raw"`,
+		);
+		expect(runs(postgres)).toContain('--configuration "$CONFIGURATION"');
+		expect(runs(postgres)).toContain('sh .github/scripts/provision-postgres.sh "$POSTGRES_PORT"');
+		expect(runs(summary)).toContain("bun test tests/rolebook-baseline/matrix.test.ts");
+		expect(runs(summary)).toContain(
+			`bun .github/scripts/rolebook-baseline.ts merge "${temp}/baseline-raw" "${temp}/baseline-report" --require-complete`,
+		);
+		for (const job of [core, postgres, summary]) {
+			expect(job?.["runs-on"]).toBe(gha(`fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"')`));
+			for (const step of job?.steps ?? []) {
+				if (step.uses) expect(step.uses).toMatch(/^[\w-]+\/[\w-]+@[0-9a-f]{40}$/);
+				if (step.uses?.startsWith("actions/upload-artifact@"))
+					expect(step.if).toBe(gha("always()"));
+			}
+		}
+	});
+});
+
+describe("merge", () => {
+	test("a complete synthetic set merges complete with no problems", () => {
+		const m = merge(all);
+		expect(m.problems).toEqual([]);
+		expect(m.complete).toBe(true);
+		expect(m.counts).toEqual({
+			passed: 346,
+			failed: 0,
+			unrun: 1,
+			"documented-only": 25,
+			unsupported: 40,
+		});
+		expect(row(m, "GF", "default", "GF/strict-executed")).toMatchObject({
+			applicability: "pending",
+			status: "unrun",
+		});
+		expect(row(m, "resume", "postgresql", "resume/staged-change")).toMatchObject({
+			status: "documented-only",
+		});
+		expect(row(m, "resume", "postgresql", "resume/staged-change").reason).toContain(
+			"no SQL resume is claimed",
+		);
+		expect(row(m, "wide", "sqlite", "wide/tests").status).toBe("unsupported");
+		expect(group(m, "GS", "pg18-c").detected).toEqual([
+			"PostgreSQL 18.0, UTF8, C/C, pg 8.0.0, " + `${runtime} (synthetic)`,
+		]);
+	});
+
+	test("deleting one GS result leaves its configuration incomplete while G0 stays usable", () => {
+		const m = merge(
+			all.filter(
+				(r) => !(r.suite === "GS" && r.configuration === "pg16" && r.fixture === "GS/no-prefix"),
+			),
+		);
+		expect(m.problems).toEqual([]);
+		expect(m.complete).toBe(false);
+		expect(group(m, "GS", "pg16")).toMatchObject({ state: "incomplete", unrun: 1, passed: 7 });
+		expect(row(m, "GS", "pg16", "GS/no-prefix")).toMatchObject({
+			status: "unrun",
+			reason: "no record: the job or its artifact is missing",
+		});
+		expect(group(m, "G0", "default")).toMatchObject({ state: "complete", passed: 4 });
+		expect(group(m, "GS", "pg15").state).toBe("complete");
+	});
+
+	test("only G0 records leave every other required case unrun, never passed", () => {
+		const m = merge(all.filter((r) => r.suite === "G0"));
+		expect(m.problems).toEqual([]);
+		expect(group(m, "G0", "default").state).toBe("complete");
+		for (const g of m.groups)
+			if (g.suite !== "G0" && g.applicability === "required") {
+				expect(g.state).toBe("incomplete");
+				expect(g.passed).toBe(0);
+			}
+		expect(m.counts.passed).toBe(4);
+	});
+
+	test("a bad count fails the case", () => {
+		const m = merge(
+			replace("G0", "default", "G0/precedence", {
+				actual: { decisions: 19, projections: 2, getterCalls: 0, traceLimit: 64 },
+			}),
+		);
+		expect(row(m, "G0", "default", "G0/precedence").status).toBe("failed");
+		expect(m.problems.join("\n")).toContain(
+			"G0 default G0/precedence#0: contradictory passed record",
+		);
+		expect(group(m, "G0", "default").state).toBe("failed");
+	});
+
+	test("an unexpected refusal or a different refusal code fails the case", () => {
+		const m = merge(
+			replace("GR", "pg14", "GR/watchers/forward", { refusalCode: "PLAN_UNSUPPORTED" }).map((r) =>
+				r.suite === "GS" && r.configuration === "pg14" && r.fixture === "GS/control.missing-owner"
+					? { ...r, refusalCode: "deadline_exceeded" }
+					: r,
+			),
+		);
+		expect(row(m, "GR", "pg14", "GR/watchers/forward").reason).toContain(
+			"unexpected refusal PLAN_UNSUPPORTED",
+		);
+		expect(row(m, "GS", "pg14", "GS/control.missing-owner").reason).toContain(
+			"refusal deadline_exceeded instead of snapshot_unavailable",
+		);
+	});
+
+	test("duplicate and conflicting rows fail their case", () => {
+		const target = all.find(
+			(r) => r.suite === "wide" && r.configuration === "pg17" && r.seed === 3,
+		) as BaselineRecord;
+		const conflicting = merge([
+			...all,
+			{ ...target, status: "failed", reason: "synthetic finding" },
+		]);
+		expect(row(conflicting, "wide", "pg17", target.fixture, 3)).toMatchObject({
+			status: "failed",
+			reason: "2 conflicting records (failed, passed)",
+		});
+		const duplicate = merge([...all, target]);
+		expect(row(duplicate, "wide", "pg17", target.fixture, 3).reason).toBe(
+			"2 duplicate records (passed)",
+		);
+		expect(duplicate.complete).toBe(false);
+	});
+
+	test("an unrecognized fixture is reported and cannot pass anything", () => {
+		const [first] = all;
+		const m = merge([...all, { ...(first as BaselineRecord), fixture: "G0/invented" }]);
+		expect(m.problems).toEqual([
+			`unknown record G0 default G0/invented#0 (core, none, ${runtime})`,
+		]);
+		expect(m.complete).toBe(false);
+		expect(m.rows.some((r) => r.fixture === "G0/invented")).toBe(false);
+	});
+
+	test("a record for a documented-only or unsupported configuration is a problem", () => {
+		const listed = expected.find(
+			(e) => e.configuration.applicability === "documented-only",
+		) as ExpectedCase;
+		const m = merge([...all, passing(listed)]);
+		expect(m.problems).toEqual([
+			`${listed.suite.suite} ${listed.configuration.name} ${listed.spec.fixture}#0: record for a documented-only configuration`,
+		]);
+		expect(m.rows.filter((r) => r.status === "passed")).toHaveLength(346);
+	});
+
+	test("a wrong revision, a dirty tree or a stale digest is rejected and stays unrun", () => {
+		const m = merge(
+			all.map((r) => {
+				if (r.suite === "GN" && r.fixture === "GN/numeric") return { ...r, commit: "b".repeat(40) };
+				if (r.suite === "GN" && r.fixture === "GN/ordered-swap") return { ...r, dirty: true };
+				if (r.suite === "G0" && r.fixture === "G0/fixtures")
+					return { ...r, fixtureDigest: `sha256:${"0".repeat(64)}` };
+				if (r.suite === "GR" && r.configuration === "pg13" && r.fixture === "GR/tests")
+					return { ...r, expected: { tests: 3, failures: 0, skipped: 0 } };
+				return r;
+			}),
+		);
+		expect(row(m, "GN", "default", "GN/numeric")).toMatchObject({ status: "unrun" });
+		expect(row(m, "GN", "default", "GN/numeric").reason).toContain(
+			`record from revision ${"b".repeat(40)}`,
+		);
+		expect(row(m, "GN", "default", "GN/ordered-swap").reason).toContain(
+			"uncommitted tracked changes",
+		);
+		expect(row(m, "G0", "default", "G0/fixtures").reason).toContain("stale fixture digest");
+		expect(row(m, "GR", "pg13", "GR/tests").reason).toContain("rejected: expected");
+		expect(m.problems).toHaveLength(4);
+		expect(m.counts.passed).toBe(342);
+	});
+
+	test("malformed lines are reported by origin and never become rows", () => {
+		const extra: RecordInput[] = [
+			{ origin: "bad.jsonl:1", text: "{not json" },
+			{ origin: "bad.jsonl:2", text: JSON.stringify({ ...all[0], extra: true }) },
+			{ origin: "bad.jsonl:3", text: JSON.stringify({ ...all[0], status: "skipped" }) },
+			{ origin: "bad.jsonl:4", text: "[]" },
+		];
+		const m = merge(
+			all.filter((r) => r.suite !== "G0" || r.fixture !== "G0/fixtures"),
+			extra,
+		);
+		expect(m.problems).toEqual([
+			"malformed record at bad.jsonl:1: not JSON",
+			'malformed record at bad.jsonl:2: unknown field "extra"',
+			"malformed record at bad.jsonl:3: invalid field status",
+			"malformed record at bad.jsonl:4: not a JSON object",
+		]);
+		expect(row(m, "G0", "default", "G0/fixtures").status).toBe("unrun");
+	});
+
+	test("a skipped required suite stays unrun and the pending strict case cannot pass", () => {
+		const m = merge(
+			replace("GR", "pg15", "GR/contacts/reverse", {
+				status: "unrun",
+				reason: "required test skipped",
+				attempts: 0,
+				results: { passed: 0, failed: 0, unrun: 1 },
+				actual: "skipped",
+			}).map((r) =>
+				r.fixture === "GF/strict-executed"
+					? {
+							...r,
+							status: "passed" as const,
+							reason: null,
+							attempts: 1,
+							results: { passed: 1, failed: 0, unrun: 0 },
+						}
+					: r,
+			),
+		);
+		expect(row(m, "GR", "pg15", "GR/contacts/reverse")).toMatchObject({
+			status: "unrun",
+			reason: "required test skipped",
+		});
+		expect(group(m, "GR", "pg15").state).toBe("incomplete");
+		expect(row(m, "GF", "default", "GF/strict-executed").status).toBe("failed");
+	});
+
+	test("each database run must keep its collation distinct from the C reference", () => {
+		const m = merge(
+			replace("GS", "pg18-c", "GS/environment", { locale: "en_US.utf8/en_US.utf8" }).map((r) =>
+				r.suite === "GS" && r.configuration === "pg18" && r.fixture === "GS/environment"
+					? { ...r, locale: "C/C" }
+					: r,
+			),
+		);
+		expect(row(m, "GS", "pg18-c", "GS/environment").reason).toContain(
+			"C-order reference ran on en_US.utf8",
+		);
+		expect(row(m, "GS", "pg18", "GS/environment").reason).toContain(
+			"database-order run observed the C reference collation C/C",
+		);
+	});
+
+	test("a passed record must carry consistent counts", () => {
+		const m = merge(
+			replace("resume", "memory", "resume/tests", { results: { passed: 1, failed: 1, unrun: 0 } }),
+		);
+		expect(row(m, "resume", "memory", "resume/tests").reason).toContain(
+			"passed with failed, unrun or no results",
+		);
+	});
+
+	test("arrival order never changes the output bytes", () => {
+		const records = [
+			...all.filter(
+				(r) => !(r.suite === "GS" && r.fixture === "GS/tests" && r.configuration === "pg13"),
+			),
+			{ ...(all[10] as BaselineRecord), status: "failed" as const, reason: "x" },
+			{ ...(all[0] as BaselineRecord), commit: "c".repeat(40) },
+		];
+		const forward = merge(records);
+		const backward = merge([...records].reverse());
+		expect(renderJson(backward)).toBe(renderJson(forward));
+		expect(renderMarkdown(backward)).toBe(renderMarkdown(forward));
+		expect(forward.problems.length).toBeGreaterThan(0);
+	});
+
+	test("the directory merge reads nested artifacts and treats a missing directory as no records", () => {
+		const dir = mkdtempSync(join(tmpdir(), "rolebook-baseline-test-"));
+		try {
+			const write = (base: string, reverse: boolean) => {
+				const bySuite = new Map<string, BaselineRecord[]>();
+				for (const r of all) bySuite.set(r.suite, [...(bySuite.get(r.suite) ?? []), r]);
+				const entries = [...bySuite];
+				if (reverse) entries.reverse();
+				for (const [suite, list] of entries) {
+					mkdirSync(join(base, `baseline-${suite}`), { recursive: true });
+					const lines = (reverse ? [...list].reverse() : list).map((r) => JSON.stringify(r));
+					writeFileSync(join(base, `baseline-${suite}`, `${suite}.jsonl`), `${lines.join("\n")}\n`);
+				}
+			};
+			write(join(dir, "a"), false);
+			write(join(dir, "b"), true);
+			const a = mergeDirectory(join(dir, "a"), join(dir, "out-a"), { commit });
+			mergeDirectory(join(dir, "b"), join(dir, "out-b"), { commit });
+			expect(a.complete).toBe(true);
+			for (const file of ["matrix.json", "matrix.md"])
+				expect(readFileSync(join(dir, "out-b", file), "utf8")).toBe(
+					readFileSync(join(dir, "out-a", file), "utf8"),
+				);
+			const empty = mergeDirectory(join(dir, "missing"), join(dir, "out-empty"), { commit });
+			expect(empty.counts.passed).toBe(0);
+			expect(empty.counts.unrun).toBe(347);
+			expect(empty.problems).toEqual([]);
+			expect(readFileSync(join(dir, "out-empty", "matrix.md"), "utf8")).toContain("Complete: no.");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("run helpers", () => {
+	test("JUnit parsing keeps names and outcomes only", () => {
+		const xml = `<testsuites><testsuite name="x" hostname="host">
+<testcase name="a &apos;quoted&apos; &amp; done" classname="" time="0.1" file="f/a.ts" line="1" assertions="2" />
+<testcase name="b" file="f/b.ts"><skipped /></testcase>
+<testcase name="c" file="f/c.ts"><failure message="boom" type="AssertionError" /></testcase>
+</testsuite></testsuites>`;
+		expect(parseJunit(xml)).toEqual([
+			{ name: "a 'quoted' & done", status: "passed" },
+			{ name: "b", status: "skipped" },
+			{ name: "c", status: "failed" },
+		]);
+	});
+
+	test("records never carry connection strings", () => {
+		expect(redact("connect postgresql://user:secret@127.0.0.1:5432/rolebook failed")).toBe(
+			"connect postgresql://[redacted] failed",
+		);
+		const parsed = parseRecord(JSON.stringify(all[0]));
+		expect("record" in parsed).toBe(true);
+	});
+});
