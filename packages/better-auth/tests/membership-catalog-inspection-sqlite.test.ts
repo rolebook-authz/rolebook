@@ -24,7 +24,6 @@ import {
 	createPolicyStoreMigrations,
 	applyResourceSharingMigrations,
 } from "@rolebook/sharing-sqlite";
-import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
 import { createSqliteApprovalStoreMigrations } from "@rolebook/sharing-sqlite/guardrails";
 import { createSqliteGovernanceMigrations } from "../../sharing-sqlite/src/governance-migrations.js";
 import { captureBinding } from "../src/membership-binding-config.js";
@@ -37,6 +36,7 @@ import type { Row } from "../src/membership-evidence.js";
 import type { InspectionSqliteDatabase } from "../src/membership-inspection.js";
 import { createMembershipLedgerMigrator } from "../src/membership-ledger-migration.js";
 import { resolveTables } from "../src/tables.js";
+import { onRolebookConnection, temporaryDatabasePath } from "./sqlite-second-connection.js";
 
 setDefaultTimeout(120_000);
 
@@ -107,7 +107,8 @@ const RESOURCE = (type: string) =>
 
 /** Sources, real ledgers and real adapter migrations of `count` families. */
 async function world(count = 2, settings: Open = {}): Promise<Database> {
-	const db = new Database(settings.path ?? ":memory:", {
+	// A file, so Rolebook's executor can open its own connection to it.
+	const db = new Database(settings.path ?? temporaryDatabasePath(), {
 		safeIntegers: settings.safeIntegers ?? false,
 	});
 	db.exec("PRAGMA busy_timeout = 0");
@@ -119,11 +120,11 @@ async function world(count = 2, settings: Open = {}): Promise<Database> {
 	expect(
 		await createMembershipLedgerMigrator({ dialect: "sqlite", ledger: LEDGER }).apply(db),
 	).toEqual({ status: "created" });
-	const executor = createBunSqliteExecutor(db);
-	for (const type of types(count)) {
-		db.exec(RESOURCE(type));
-		await applyResourceSharingMigrations(executor, descriptor(type) as never);
-	}
+	for (const type of types(count)) db.exec(RESOURCE(type));
+	await onRolebookConnection(db, async (executor) => {
+		for (const type of types(count))
+			await applyResourceSharingMigrations(executor, descriptor(type) as never);
+	});
 	return db;
 }
 

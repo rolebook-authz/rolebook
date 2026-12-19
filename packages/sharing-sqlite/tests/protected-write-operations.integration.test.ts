@@ -54,15 +54,15 @@ describe.each(DRIVERS)("receipt/outbox operations SQLite %s", (driver) => {
 	);
 	const client = createClient({ url: `file:${path}` });
 	// One worker on a real thread; see portWorkerHost.
+	const bun = driver === "bun" ? createBunSqliteExecutor(path) : undefined;
 	const executor =
-		driver === "bun"
-			? createBunSqliteExecutor(db)
-			: driver === "worker"
-				? createBunSqliteQueryExecutorWithHost(
-						{ filename: path, maxConnections: 1 },
-						portWorkerHost(),
-					)
-				: createLibsqlExecutor(client);
+		bun ??
+		(driver === "worker"
+			? createBunSqliteQueryExecutorWithHost(
+					{ filename: path, maxConnections: 1 },
+					portWorkerHost(),
+				)
+			: createLibsqlExecutor(client));
 	const prefix = "ops";
 	const journal = createMutationJournal(prefix);
 	const tx = <T>(work: Parameters<typeof executor.transaction<T>>[1]) =>
@@ -154,6 +154,7 @@ describe.each(DRIVERS)("receipt/outbox operations SQLite %s", (driver) => {
 	});
 	afterAll(async () => {
 		if (isBunSqliteQueryExecutor(executor)) await executor.close();
+		else if (bun) await bun.close();
 		client.close();
 		db.close();
 		rmSync(directory, { recursive: true, force: true });

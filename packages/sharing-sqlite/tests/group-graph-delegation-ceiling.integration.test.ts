@@ -4,7 +4,6 @@
  * Reading that row must never put the target team into the actor's own principal set. The adapter
  * attests the row it read on the snapshot's graph decision, and Sharing fails closed without it.
  */
-import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { definePolicy, type ResourceRef, trustedResource } from "@rolebook/core";
 import {
@@ -18,6 +17,7 @@ import {
 	isUnqualifiedGraphSnapshot,
 	membershipReadTarget,
 } from "@rolebook/sharing/internal/transaction-runtime";
+import type { OwnedExecutor } from "../src/bun.js";
 import { createBunSqliteExecutor } from "../src/bun.js";
 import {
 	createHierarchyControlMigrations,
@@ -25,6 +25,7 @@ import {
 	createSqliteSharingAdapter,
 } from "../src/index.js";
 import type { SqliteResourceDescriptor } from "../src/schema.js";
+import { sqlExec, sqlRun } from "./support.js";
 
 const tenant = "t-ceiling";
 const owner: ResourceRef = { type: "user", id: "owner" };
@@ -92,17 +93,24 @@ const directTeams: Readonly<Record<string, readonly ResourceRef[]>> = {
 	manager: [crew],
 };
 
-function openDatabase(): Database {
-	const database = new Database(":memory:");
-	database.exec("PRAGMA foreign_keys=ON");
-	database.exec(`CREATE TABLE document (
+async function openDatabase(): Promise<OwnedExecutor> {
+	const database = createBunSqliteExecutor(":memory:");
+	await sqlExec(database, "PRAGMA foreign_keys=ON");
+	await sqlExec(
+		database,
+		`CREATE TABLE document (
   workspace_id TEXT NOT NULL, id TEXT NOT NULL, version TEXT NOT NULL,
-  PRIMARY KEY (workspace_id, id))`);
-	database.run(`INSERT INTO document (workspace_id, id, version) VALUES (?, 'doc-1', 'v1')`, [
-		tenant,
-	]);
-	for (const migration of createResourceSharingMigrations(descriptor)) database.exec(migration.sql);
-	for (const migration of createHierarchyControlMigrations()) database.exec(migration.sql);
+  PRIMARY KEY (workspace_id, id))`,
+	);
+	await sqlRun(
+		database,
+		`INSERT INTO document (workspace_id, id, version) VALUES (?, 'doc-1', 'v1')`,
+		[tenant],
+	);
+	for (const migration of createResourceSharingMigrations(descriptor))
+		await sqlExec(database, migration.sql);
+	for (const migration of createHierarchyControlMigrations())
+		await sqlExec(database, migration.sql);
 	return database;
 }
 
@@ -137,8 +145,8 @@ async function setup(options: {
 	 */
 	readonly wrap?: "forward" | "copy-all" | "record";
 }) {
-	const database = openDatabase();
-	const executor = createBunSqliteExecutor(database);
+	const database = await openDatabase();
+	const executor = database;
 	const inputs: ReadInput[] = [];
 	/** Every directory lookup, as `subject@lock`. */
 	const directoryReads: string[] = [];
@@ -326,7 +334,7 @@ test("leave removes only the actor's direct grant and preserves access through t
 			{ actor: manager, subject: manager },
 		]);
 	} finally {
-		database.close();
+		await database.close();
 	}
 });
 
@@ -352,7 +360,7 @@ describe("group graph delegation ceiling (ROLEBOOK-111)", () => {
 				expect(await memberRole(contractors)).toBe("contractor");
 				expect(await memberRole(writers)).toBe("writer");
 			} finally {
-				database.close();
+				await database.close();
 			}
 		});
 
@@ -376,7 +384,7 @@ describe("group graph delegation ceiling (ROLEBOOK-111)", () => {
 				expect(await memberRole(contractors)).toBe("contractor");
 				expect(await memberRole(writers)).toBe("writer");
 			} finally {
-				database.close();
+				await database.close();
 			}
 		});
 
@@ -416,7 +424,7 @@ describe("group graph delegation ceiling (ROLEBOOK-111)", () => {
 				).toMatchObject({ ok: true, code: "APPLIED" });
 				expect(await memberRole(contractors)).toBeUndefined();
 			} finally {
-				database.close();
+				await database.close();
 			}
 		});
 	}
@@ -448,7 +456,7 @@ describe("group graph delegation ceiling (ROLEBOOK-111)", () => {
 				await as(manager).execute({ ...change, expiresAt: end, idempotencyKey: "bounded" }),
 			).toMatchObject({ code: "APPLIED" });
 		} finally {
-			database.close();
+			await database.close();
 		}
 	});
 	test("with groupGraph: the read target never joins the manager's own principals", async () => {
@@ -502,7 +510,7 @@ describe("group graph delegation ceiling (ROLEBOOK-111)", () => {
 			});
 			expect(projected?.memberships.map((member) => member.subject.id).sort()).toEqual(["manager"]);
 		} finally {
-			database.close();
+			await database.close();
 		}
 	});
 	test("with groupGraph: a marked read selects the target's row without making it a group", async () => {
@@ -532,7 +540,7 @@ describe("group graph delegation ceiling (ROLEBOOK-111)", () => {
 			expect(ids(copied)).toEqual(["crew", "manager"]);
 			expect(graphSnapshotDecision(copied as object)).not.toHaveProperty("inspected");
 		} finally {
-			database.close();
+			await database.close();
 		}
 	});
 
@@ -564,7 +572,7 @@ describe("group graph delegation ceiling (ROLEBOOK-111)", () => {
 			expect(await memberRole(writers)).toBe("writer");
 			expect(await memberRole(readers)).toBe("viewer");
 		} finally {
-			database.close();
+			await database.close();
 		}
 		// Without groupGraph the same wrapper has no graph decision: the requested member is read as
 		// given and the ceiling decides exactly as before.
@@ -590,7 +598,7 @@ describe("group graph delegation ceiling (ROLEBOOK-111)", () => {
 			expect(await flat.memberRole(contractors)).toBe("contractor");
 			expect(await flat.memberRole(readers)).toBe("manager");
 		} finally {
-			flat.database.close();
+			await flat.database.close();
 		}
 	});
 
@@ -685,7 +693,7 @@ describe("group graph delegation ceiling (ROLEBOOK-111)", () => {
 			expect(graphSnapshotDecision(plain as object)).toBeUndefined();
 			expect(isUnqualifiedGraphSnapshot(plain as object)).toBe(true);
 		} finally {
-			database.close();
+			await database.close();
 		}
 	});
 
@@ -734,7 +742,7 @@ describe("group graph delegation ceiling (ROLEBOOK-111)", () => {
 			expect(await memberRole(contractors)).toBe("contractor");
 			expect(await memberRole(readers)).toBe("viewer");
 		} finally {
-			database.close();
+			await database.close();
 		}
 	});
 
@@ -790,7 +798,7 @@ describe("group graph delegation ceiling (ROLEBOOK-111)", () => {
 			).toMatchObject({ ok: true, code: "APPLIED" });
 			expect(await memberRole(readers)).toBeUndefined();
 		} finally {
-			database.close();
+			await database.close();
 		}
 	});
 
@@ -833,7 +841,7 @@ describe("group graph delegation ceiling (ROLEBOOK-111)", () => {
 				code: "LISTED",
 			});
 		} finally {
-			database.close();
+			await database.close();
 		}
 		// A forwarding wrapper that drops the `"all"` read mark fails flat `describeAccess` closed.
 		const forwarded = await setup({
@@ -850,7 +858,7 @@ describe("group graph delegation ceiling (ROLEBOOK-111)", () => {
 				forwarded.as(teamManager).describeAccess({ resource: document }),
 			).rejects.toMatchObject(unavailable);
 		} finally {
-			forwarded.database.close();
+			await forwarded.database.close();
 		}
 		// Even a wrapper that shallow-copies BOTH the read input AND the returned snapshot (dropping
 		// every WeakMap attachment) fails closed rather than disclosing memberships via stale hints.
@@ -897,7 +905,7 @@ describe("group graph delegation ceiling (ROLEBOOK-111)", () => {
 			).rejects.toMatchObject(unavailable);
 			expect(await copied.memberRole(contractors)).toBe("contractor");
 		} finally {
-			copied.database.close();
+			await copied.database.close();
 		}
 	});
 
@@ -927,7 +935,7 @@ describe("group graph delegation ceiling (ROLEBOOK-111)", () => {
 				}),
 			).rejects.toMatchObject(cap);
 		} finally {
-			projected.database.close();
+			await projected.database.close();
 		}
 		// Unprojected read: 63 stale team hints + `ops` (64 total) plus distinct target -> unprojected
 		// `"all"` read, then 64 directory teams + `ops` = 65 effective groups -> principal_cap.
@@ -950,7 +958,7 @@ describe("group graph delegation ceiling (ROLEBOOK-111)", () => {
 			).rejects.toMatchObject(cap);
 			expect(await unprojected.memberRole(readers)).toBe("viewer");
 		} finally {
-			unprojected.database.close();
+			await unprojected.database.close();
 		}
 	});
 });

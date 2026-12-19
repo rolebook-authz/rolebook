@@ -3,7 +3,6 @@
  * store drains them, and `createWebhookDelivery` POSTs them to a local loopback receiver that
  * verifies every request with `verifyAccessChangeWebhook`.
  */
-import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { definePolicy, type ResourceRef, type Subject, trustedResource } from "@rolebook/core";
 import {
@@ -146,8 +145,7 @@ function receiver(secret: string) {
 }
 
 async function setup() {
-	const database = new Database(":memory:");
-	const executor = createBunSqliteExecutor(database);
+	const executor = createBunSqliteExecutor(":memory:");
 	await executor.query(
 		"CREATE TABLE member (organization_id TEXT NOT NULL, user_id TEXT NOT NULL, PRIMARY KEY (organization_id, user_id))",
 	);
@@ -239,7 +237,6 @@ async function setup() {
 		expect(result.code).toBe("APPLIED");
 	}
 	return {
-		database,
 		executor,
 		clock,
 		sharing,
@@ -781,16 +778,16 @@ describe("access-change webhooks on SQLite", () => {
 			const resource = { type: "project", id: "p1" } as const;
 			const firstPage = await tenant.auditHistory({ resource, limit: 1 });
 			if (!firstPage.ok || !firstPage.page.nextCursor) throw new Error("expected a cursor");
-			const before = h.database
-				.query("SELECT * FROM project_rolebook_audit ORDER BY event_id")
-				.all();
+			const before = (
+				await h.executor.query("SELECT * FROM project_rolebook_audit ORDER BY event_id")
+			).rows;
 			await passes(
 				deliveryFor(h.store, [{ id: "a", tenantId: TENANT_A, url: a.url, secret: SECRET_A }]),
 				3,
 			);
 			expect(a.unique().length).toBe(2);
 			expect(
-				h.database.query("SELECT * FROM project_rolebook_audit ORDER BY event_id").all(),
+				(await h.executor.query("SELECT * FROM project_rolebook_audit ORDER BY event_id")).rows,
 			).toEqual(before);
 			const secondPage = await tenant.auditHistory({
 				resource,

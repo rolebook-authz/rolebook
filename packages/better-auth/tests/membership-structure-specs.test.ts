@@ -11,11 +11,11 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { applyResourceSharingMigrations } from "@rolebook/sharing-sqlite";
-import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
 import { RolebookConfigurationError } from "../src/errors.js";
 import { captureBinding } from "../src/membership-binding-config.js";
 import { structureSpecs } from "../src/membership-structure-specs.js";
 import { resolveTables } from "../src/tables.js";
+import { onRolebookConnection, temporaryDatabasePath } from "./sqlite-second-connection.js";
 
 const LEDGER = { deployment: "rb_deployment", families: "rb_family", bindings: "rb_binding" };
 const SINGLE = { mode: "single", tenantId: "00000000-0000-4000-8000-000000000001" };
@@ -211,17 +211,17 @@ describe("SQLite template columns against real migrations", () => {
 		"%s: every owned table's derived columns are its live table_xinfo",
 		async (encoding) => {
 			const specs = specsFor("sqlite", 2);
-			const db = new Database(":memory:");
+			// A file, so Rolebook's executor can open its own connection to it.
+			const db = new Database(temporaryDatabasePath());
 			db.exec(`PRAGMA encoding = '${encoding}'`);
-			for (const type of types(2)) {
+			for (const type of types(2))
 				db.exec(
 					`CREATE TABLE "${type}s" (tenant_id TEXT NOT NULL, id TEXT NOT NULL, version INTEGER NOT NULL, PRIMARY KEY (tenant_id, id))`,
 				);
-				await applyResourceSharingMigrations(
-					createBunSqliteExecutor(db),
-					descriptor(type, false) as never,
-				);
-			}
+			await onRolebookConnection(db, async (executor) => {
+				for (const type of types(2))
+					await applyResourceSharingMigrations(executor, descriptor(type, false) as never);
+			});
 			const owned = specs.filter((spec) => spec.owned !== null);
 			expect(owned).toHaveLength(9 * 2 + 18 - 2);
 			for (const spec of owned) {

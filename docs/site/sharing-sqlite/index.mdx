@@ -5,8 +5,8 @@ description: "@rolebook/sharing-sqlite: a driver-neutral SQLite storage adapter 
 
 `@rolebook/sharing-sqlite` gives the same guarantees as the [PostgreSQL adapter](/docs/sharing-postgres)
 on SQLite: tenant-scoped reads, fenced mutations, revision compare-and-increment, idempotency, audit, and
-fail-closed migrations, verified by the same [contract](/docs/sharing-testkit). It never imports a driver;
-thin executors ship for bun:sqlite (`@rolebook/sharing-sqlite/bun`) and local `@libsql/client`
+fail-closed migrations, verified by the same [contract](/docs/sharing-testkit). The path form loads bun:sqlite on demand.
+The package includes executors for bun:sqlite (`@rolebook/sharing-sqlite/bun`) and local `@libsql/client`
 (`@rolebook/sharing-sqlite/libsql`), and better-sqlite3 or node:sqlite need a few lines.
 [Named authorized queries](/docs/sharing/authorized-queries) need the worker-backed Bun executor from
 `@rolebook/sharing-sqlite/bun-query`.
@@ -24,7 +24,6 @@ checkout with Bun and shares documents through the Sharing HTTP API.
 ## Set up with bun:sqlite
 
 ```ts title="sharing.ts"
-import { Database } from "bun:sqlite";
 import { trustedResource } from "@rolebook/core";
 import {
   applyResourceSharingMigrations,
@@ -35,10 +34,9 @@ import {
 } from "@rolebook/sharing-sqlite";
 import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
 
-// A connection of the executor's own; it also runs PRAGMA foreign_keys = ON on it.
-// Open a second `new Database("app.db")` for your application's own statements.
-const executor = createBunSqliteExecutor(() => new Database("app.db"));
-await executor.query("PRAGMA journal_mode = WAL");
+// The executor opens app.db itself, on a connection only it uses, and switches the file to WAL
+// with foreign keys on. Your application opens its own connection for its own statements.
+const executor = createBunSqliteExecutor("app.db");
 
 const projectTable = {
   resourceType: "project",
@@ -112,71 +110,280 @@ reads to the primary, or sync first, when a revocation must take effect immediat
 
 ## Executors
 
-A `ParameterizedSqliteExecutor` has two methods: `query(sql, values)` runs one statement with `?`
-parameters, and `transaction({ behavior }, operation)` runs `operation` on one connection between
-`BEGIN IMMEDIATE` (or `BEGIN DEFERRED`) and `COMMIT`, rolls back on error, keeps other callers off that
-connection, and rejects nested transactions. Values are strings, numbers, bigints, `null`, or
-`Uint8Array`.
+**The executor's connection is the executor's alone.** Only the executor runs statements on it:
+your application never runs a statement, a `BEGIN`, a `COMMIT` or a `ROLLBACK` on it, and never
+holds a reference to it. Your application opens its own connection to the same file for its own
+work. Rolebook does not support sharing one connection between the executor and the application,
+and none of its checks makes that safe.
 
-`createBunSqliteExecutor(database, options?)` accepts any synchronous driver with bun:sqlite's shape:
-`prepare(sql)` returning a **newly prepared** statement each call (never a cached one: a cached statement
-keeps the column names it first read, so after an `ALTER TABLE` it would label values with the wrong
-columns), plus `inTransaction`. For better-sqlite3:
+`createBunSqliteExecutor` has two forms, and both give the executor a connection that nothing else
+holds:
+
+```ts
+import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
+
+// Path form (bun:sqlite): Rolebook opens the file itself and never hands the connection out.
+const executor = createBunSqliteExecutor("app.db");
+
+// Factory form (any driver with bun:sqlite's shape): the function must open a NEW connection
+// that nothing else holds. Rolebook calls it once, when the executor is created. It turns
+// foreign keys on and checks busy_timeout, but sets nothing else: WAL mode, synchronous and any
+// other connection setting are the application's job in this form.
+// const executor = createBunSqliteExecutor(() => new Database("app.db"));
+
+// At shutdown: the call already running finishes, queued and later calls are rejected with
+// "SQLite executor is closed", and the connection closes.
+await executor.close();
+```
+
+Passing an existing connection object (`createBunSqliteExecutor(database)`) throws
+`SqliteExecutorSourceError`: see [Moving from a shared connection](#moving-from-a-shared-connection).
+A factory that returns a connection your application also keeps breaks the rule just as much, and
+the executor cannot tell.
+
+### What a connection of its own costs
+
+- **Write contention.** Your application's connection and the executor's are two connections to one
+  file. A write of yours that meets an open Rolebook write transaction fails with `SQLITE_BUSY`
+  (keep `busy_timeout` at 0 in one process: see below), and a Rolebook write that meets one of yours
+  is retried by the adapter. Retry your own writes the same way: `withImmediateRetry()` runs an
+  idempotent unit of work in a busy-retried `BEGIN IMMEDIATE` transaction on any executor, and
+  `isRetryableBusyError()` tells a busy error from any other.
+- **`:memory:` is private.** An in-memory database exists only on the connection that opened it.
+  The executor's `":memory:"` database is reached only through `executor.query()` and
+  `executor.transaction()`; another connection opening `":memory:"` gets a different, empty database.
+  A test that needs an independent observer uses a temporary file and a second connection.
+
+### Writing application rows and sharing rows together
+
+To commit an application row and Rolebook's rows in one transaction, run your statements through the
+transaction Rolebook hands you, never on a connection of your own:
+
+- `withLifecycleTransaction()` on the adapter, for creating, deleting and moving resources (see
+  [lifecycle](/docs/sharing-sqlite/operations#lifecycle));
+- `withImmediateTransaction(executor, operation)`, for caller-owned application and sharing work in
+  one busy-retried `BEGIN IMMEDIATE` transaction;
+- for integrations that record their own row with a Sharing write (as `@rolebook/connector` and
+  `@rolebook/better-auth` do), the mutation's `hooks.beforeCommit(tx, sharingRevision)`, which runs
+  inside the write's transaction once the write is known to be fresh.
+
+### The path form
+
+`createBunSqliteExecutor(path, options?)` is for bun:sqlite, which only this form loads: elsewhere it
+throws `BunSqliteUnavailableError`, and the factory form keeps working. The connection is opened when
+the executor is created.
+
+- **`path`** is a string with at least one character that is not whitespace, and it must not start or
+  end with whitespace: bun:sqlite trims the name, so `"tenant.db "` would open `tenant.db` and
+  `":memory:\n"` an in-memory database. Only the exact string `":memory:"` opens an in-memory
+  database. Refused, with `SqliteDatabasePathError` and before anything is opened: an empty or
+  whitespace-only name, leading or trailing whitespace, control characters, URIs (`file:` and any
+  other scheme, including `file::memory:`), network paths (`//server/...`, `\\server\...`), and any
+  other name starting with `:` (such as `:MEMORY:` or `:memory:?cache=shared`).
+- **`options`** is a closed list: only `create` (default `true`; with `false` a missing file fails
+  instead of being created; ignored for `":memory:"`). Any other key, or a value that is not a plain
+  boolean, throws `SqliteExecutorOptionsError`.
+- **Settings.** A file database is switched to WAL, and the connection gets `synchronous = FULL` and
+  `foreign_keys = ON`, with `busy_timeout` left at 0.
+
+### The factory form
+
+`createBunSqliteExecutor(open, options?)` takes a function returning a new connection with
+bun:sqlite's synchronous shape: `prepare(sql)` returning a **newly prepared** statement on every call
+(never a cached one: a cached statement keeps the column names it first read, so after an
+`ALTER TABLE` it would label values with the wrong columns), `inTransaction`, and `close()`. Options are
+a closed list too (any other key throws `SqliteExecutorOptionsError`):
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `enableForeignKeys` | `true` | Run `PRAGMA foreign_keys = ON` when the executor is created. |
+| `allowBusyTimeout` | `false` | Accept a connection whose `busy_timeout` is not 0. |
+
+For better-sqlite3, return a wrapper from the factory:
 
 ```ts no-check
 import BetterSqlite3 from "better-sqlite3";
 import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
 
-const database = new BetterSqlite3("app.db");
-database.pragma("busy_timeout = 0");
-const executor = createBunSqliteExecutor({
-  prepare(sql) {
-    const statement = database.prepare(sql);
-    return {
-      columnNames: statement.reader ? statement.columns().map((column) => column.name) : [],
-      all: (...values) => statement.all(...values),
-      run: (...values) => statement.run(...values),
-    };
-  },
-  get inTransaction() {
-    return database.inTransaction;
-  },
+const executor = createBunSqliteExecutor(() => {
+  const database = new BetterSqlite3("app.db");
+  database.pragma("journal_mode = WAL");
+  database.pragma("synchronous = FULL");
+  database.pragma("busy_timeout = 0");
+  return {
+    prepare(sql) {
+      const statement = database.prepare(sql);
+      return {
+        columnNames: statement.reader ? statement.columns().map((column) => column.name) : [],
+        all: (...values) => statement.all(...values),
+        run: (...values) => statement.run(...values),
+      };
+    },
+    get inTransaction() {
+      return database.inTransaction;
+    },
+    close: () => database.close(),
+  };
 });
 ```
 
-This block is not type-checked because better-sqlite3 is not a dependency of any Rolebook package. For
-node:sqlite, wrap `DatabaseSync` the same way with `statement.columns()` and `database.isTransaction`.
+The better-sqlite3 block uses the driver's own column metadata. For node:sqlite (Node 22.16.0
+or 24.0.0 and later), use `statement.columns()` directly. The executor converts booleans to
+SQLite integers before calling `all` or `run`.
 
-| `createBunSqliteExecutor` option | Default | Meaning |
+```ts title="node-storage.ts"
+import { DatabaseSync } from "node:sqlite";
+import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
+
+const executor = createBunSqliteExecutor(() => {
+  const database = new DatabaseSync("app.db");
+  try {
+    database.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 0");
+    return {
+      prepare(sql) {
+        const statement = database.prepare(sql);
+        return {
+          columnNames: statement.columns().map((column) => column.name),
+          all: (...values) => statement.all(...values),
+          run: (...values) => statement.run(...values),
+        };
+      },
+      get inTransaction() {
+        return database.isTransaction;
+      },
+      close: () => database.close(),
+    };
+  } catch (error) {
+    database.close();
+    throw error;
+  }
+});
+
+try {
+  await executor.query("SELECT ? AS enabled", [true]);
+} finally {
+  await executor.close();
+}
+```
+
+### Statements and values
+
+A `ParameterizedSqliteExecutor` has two methods: `query(sql, values)` runs one statement with `?`
+parameters, and `transaction({ behavior }, operation)` runs `operation` on the connection between
+`BEGIN IMMEDIATE` (or `BEGIN DEFERRED`) and `COMMIT`, rolls back on error, keeps other callers off the
+connection, and rejects nested transactions. `query()` refuses transaction-control SQL (`BEGIN`,
+`COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`).
+
+The SQL must be a string, and the values an array whose elements are strings, numbers, bigints,
+booleans, `null` or `Uint8Array`s (a `Buffer` is one). The executor reads them once, into its own
+copy, before any of its checks: no getter, iterator or other code of the caller runs between its
+checks and the statement. A boolean is bound as the INTEGER `1` or `0` on every driver. Anything else
+throws `SqliteStatementInputError` and nothing runs: `undefined`, a `Date` (pass
+`date.toISOString()` or a number), an `ArrayBuffer`, other typed arrays, an object of named
+parameters, a nested array, an array with holes or getters, a bigint outside the signed 64-bit range
+SQLite stores, a `Uint8Array` whose buffer is detached. Inside a transaction that error fails
+the transaction like any failed statement.
+
+### What the executor checks
+
+The executor reads the connection's transaction state afresh at every check: when a call starts,
+before each of its own statements inside a transaction, and before its `COMMIT`.
+
+| Found | Error | Executor |
 | --- | --- | --- |
-| `enableForeignKeys` | `true` | Run `PRAGMA foreign_keys = ON` when the executor is created. |
-| `allowBusyTimeout` | `false` | Accept a connection whose `busy_timeout` is not 0. |
+| A transaction it did not begin, when a call starts | `SqliteForeignTransactionError` | retired |
+| Its transaction ended before one of its statements or its `COMMIT` (another `COMMIT` or `ROLLBACK` ran) | `SqliteTransactionEndedError` | retired |
+| One of its statements failed and SQLite rolled the transaction back by itself | SQLite's own error | stays usable |
+| Its `ROLLBACK` after a failure threw, or left the connection in a transaction | `SqliteCleanupFailedError` | retired |
+| Its `COMMIT` threw and the connection is no longer in the transaction | `SqliteCommitOutcomeUnknownError` | stays usable |
+| The state could not be read (for example, the connection was closed) | see below | retired |
 
-Pass `() => new Database("app.db")` to give the Bun executor its own connection. At shutdown,
-`await executor.close()` drains queued work and closes that connection. Passing an existing
-`Database` keeps the caller responsible for closing it.
+Once its transaction is found gone, the executor runs nothing further for it, not even a
+`ROLLBACK`. Work before another `COMMIT` may already be saved; after another `ROLLBACK` none is.
 
-**Never run your own statements on the executor's connection.** The executor queues only what goes
-through it, and the adapter awaits inside its transactions. A statement your application runs
-directly on the same `Database` object in the meantime joins the open transaction:
+If a state read throws or returns a non-boolean after creation, the executor sends nothing further.
+At the start of a call, before a statement or before `COMMIT` it throws `SqliteTransactionStateUnknownError`.
+After a statement fails or during cleanup it throws `SqliteCleanupFailedError`. After its own
+`COMMIT` throws, it reports `SqliteCommitOutcomeUnknownError`. Each carries
+the read's error in `readError`. A `SqliteCommitOutcomeUnknownError` with a `readError` is the one
+case where an unknown commit outcome comes with a retired executor: reconcile the change's receipt
+through an executor on a **new** connection before retrying.
 
-- It returns normally, and is discarded if that transaction rolls back. Any failure rolls back, a
-  failed read included. A rollback also happens without one: a Sharing command on a tenant that is
-  not enrolled in a hierarchy rolls back one transaction as part of its normal work, even when it
-  answers `APPLIED`.
-- A `COMMIT` of yours commits half of a Sharing change.
+A retired executor, every other executor on the same connection object, and all work queued on it
+reject with `SqliteExecutorRetiredError`, which keeps the error that retired it in `retiredBy`. Create a
+new executor on a new connection. `close()` still closes the retired connection.
 
-Open a second `new Database(path)` for your own queries, with `PRAGMA foreign_keys = ON` and
-`busy_timeout = 0` on it too. A write on that connection that meets an open Sharing write
-transaction fails with `SQLITE_BUSY`, so your application is told and nothing is lost.
+The adapter treats these transaction errors as terminal. `isRetryableBusyError()` rejects
+them even when a busy error wraps them or appears in their cause chain.
 
-One synchronous `Database` is one connection: open one connection (and executor) per concurrent writer.
-With several connections to one file in one process, keep `PRAGMA busy_timeout` at 0, because a
-synchronous busy wait blocks the event loop the lock holder needs; the adapter's busy retry waits
-asynchronously instead. The bun executor throws unless the timeout is 0; set `allowBusyTimeout` only for
-a connection alone in its process. Never open one file through two copies of SQLite in one process (for
-example bun:sqlite and libSQL): a closing connection of one copy can delete the WAL files the other still
-uses.
+- `SqliteCleanupFailedError` and `SqliteTransactionEndedError` keep the operation's error,
+  when available, in the non-enumerable `originalError` property.
+- `SqliteCommitOutcomeUnknownError` keeps the failed commit's error in `cause`. The
+  [worker executor can also report an unknown outcome](/docs/sharing-sqlite/api#sqlitecommitoutcomeunknownerror)
+  with `QueryUnavailableError` as its cause.
+- `SqliteTransactionStateUnknownError` keeps the failed read in `readError` and has
+  neither `originalError` nor `cause`.
+
+**What the checks cannot see.** They run on the executor's own connection and exist to fail closed
+when the rule above is broken; they do not make breaking it safe. Code that holds the connection can
+still:
+
+- run `ROLLBACK` and then `BEGIN` between two of the executor's checks: the new transaction is taken
+  for Rolebook's own, so what Rolebook wrote before is lost and the rest commits with that transaction,
+  and a command can answer `APPLIED` over a partial change;
+- run a statement inside a Rolebook transaction: the statement joins it, returns normally, and is
+  discarded when Rolebook rolls that transaction back, which some Sharing commands do on purpose even
+  when they answer `APPLIED`;
+- run `COMMIT` between two checks: the executor sees it at its next check, but what Rolebook wrote
+  before the `COMMIT` is saved, so the command fails over a partial change;
+- wrap the connection and run code inside its `prepare()` or `inTransaction`, between a check and
+  the statement it guards.
+
+### Connections, workers and busy timeouts
+
+One synchronous connection is one connection: open one executor per concurrent writer. With several
+connections to one file in one process, keep `PRAGMA busy_timeout` at 0, because a synchronous busy wait
+blocks the event loop the lock holder needs; the adapter's busy retry waits asynchronously instead. The
+factory form throws unless the timeout is 0; set `allowBusyTimeout` only for a connection alone in its
+process. Never open one file through two copies of SQLite in one process (for example bun:sqlite and
+libSQL): a closing connection of one copy can delete the WAL files the other still uses.
+
+### Moving from a shared connection
+
+Use one SQLite library instance per database file in each process. Give Rolebook and the
+application separate connections through that same instance. For example, an application
+using node:sqlite should use the [node:sqlite factory](#the-factory-form) for Rolebook too.
+Using a different SQLite library in the same process can leave a reader seeing stale data
+after another connection closes. Run different libraries in separate processes.
+
+Check the [companion versions](/docs/installation#choose-the-packages-you-need) before upgrading.
+
+Versions before 2.0.0 accepted the application's own connection object. That form is removed in 2.0.0: it throws
+`SqliteExecutorSourceError` when the executor is created, and nothing runs.
+
+Before, one Database for the application and Rolebook:
+
+```ts no-check
+const database = new Database("app.db");
+const executor = createBunSqliteExecutor(database);
+```
+
+After, Rolebook opens its own connection and the application keeps `database` for itself:
+
+```ts no-check
+const database = new Database("app.db");
+const executor = createBunSqliteExecutor("app.db");
+```
+
+- Application statements that must commit with Sharing's rows move into the transaction Rolebook
+  hands out (`withLifecycleTransaction()`, `withImmediateTransaction()`, `hooks.beforeCommit`); every other
+  application statement stays on the application's own connection.
+- Expect `SQLITE_BUSY` on the application's connection while a Rolebook write is open, and retry it.
+- Tests that read Rolebook's rows from the application's `":memory:"` connection move to a temporary
+  file opened by both, or read through `executor.query()`.
+- A driver other than bun:sqlite moves to the factory form, with `close()` on the wrapper.
+- Changes made while the connection was shared may be incomplete: reconcile actual access against
+  the Sharing receipts and audit history.
 
 ## WAL and foreign keys are required
 
@@ -204,7 +411,7 @@ The migration also installs a key guard trigger, `<prefix>_rolebook_key_guard`, 
     BEGIN IMMEDIATE, busy retries, identity fences, teams, initialization, deletes, and moves.
   </Card>
   <Card title="API reference" href="/docs/sharing-sqlite/api">
-    Every export of the three entry points.
+    Every export of the five entry points.
   </Card>
   <Card title="Reference app" href="/docs/hono#a-runnable-reference-app">
     Hono, Better Auth, and bun:sqlite in one runnable document-sharing server.

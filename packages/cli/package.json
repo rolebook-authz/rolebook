@@ -42,7 +42,8 @@
 	"dependencies": {
 		"@rolebook/client": "workspace:*",
 		"@rolebook/http": "workspace:*",
-		"pg": "^8.23.1"
+		"pg": "^8.23.1",
+		"semver": "^7.8.6"
 	},
 	"peerDependencies": {
 		"@rolebook/sharing": "^1.0.0 || ^2.0.0",
@@ -75,7 +76,10 @@
 	],
 	"publishConfig": {
 		"access": "public",
-		"provenance": true
+		"provenance": true,
+		"peerDependencies": {
+			"@rolebook/sharing-sqlite": "^1.0.0 || ^2.0.0"
+		}
 	},
 	"peerDependenciesMeta": {
 		"@rolebook/sharing-postgres": {

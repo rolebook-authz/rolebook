@@ -1,4 +1,3 @@
-import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { definePolicy, type ResourceRef, trustedResource } from "@rolebook/core";
 import {
@@ -38,18 +37,6 @@ import {
 	teamRefsFromIds,
 	withTeams,
 } from "../src/index.js";
-
-function memoryDatabase(): Database {
-	return new Database(":memory:");
-}
-
-function applyStatements(database: Database, statements: readonly string[]): void {
-	for (const statement of statements) database.run(statement);
-}
-
-function bunExecutor(database: Database) {
-	return createBunSqliteExecutor(database);
-}
 
 /*
  * The teams contract on SQLite. @rolebook/teams ships PostgreSQL fences only, so the team
@@ -323,10 +310,9 @@ async function sqliteTeamsStack(
 	} = {},
 ) {
 	const teamType = options.teamType ?? TEAM_SUBJECT_TYPE;
-	const database = memoryDatabase();
-	database.run("PRAGMA foreign_keys = ON");
-	applyStatements(database, TEAMS_SCHEMA);
-	const executor = bunExecutor(database);
+	// The executor turns foreign keys on for its connection.
+	const executor = createBunSqliteExecutor(":memory:");
+	for (const statement of TEAMS_SCHEMA) await executor.query(statement);
 	await applyResourceSharingMigrations(executor, descriptor);
 	for (const user of individuals)
 		await executor.query("INSERT INTO member VALUES (?, ?)", [tenantA, user.id]);

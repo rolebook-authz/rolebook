@@ -1,14 +1,13 @@
-import { Database } from "bun:sqlite";
 /**
  * `countRoleUsage` on SQLite: live memberships and open invitations per role label, counted in one
  * tenant only.
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { hierarchyTypeGraph } from "@rolebook/sharing/internal/transaction-runtime";
+import { createBunSqliteExecutor, type OwnedExecutor } from "../src/bun.js";
 import { applyResourceSharingMigrations, createSqliteSharingAdapter } from "../src/index.js";
 import {
 	APPLICATION_SCHEMA,
-	bunExecutor,
 	hierarchyFamily,
 	registeredHierarchyStore,
 	resource,
@@ -16,15 +15,14 @@ import {
 
 const NOW = Date.parse("2025-06-01T00:00:00.000Z");
 const DAY = 24 * 60 * 60 * 1_000;
-const databases: Database[] = [];
-afterEach(() => {
-	for (const database of databases.splice(0)) database.close();
+const executors: OwnedExecutor[] = [];
+afterEach(async () => {
+	for (const executor of executors.splice(0)) await executor.close();
 });
 
 async function usageFixture() {
-	const database = new Database(":memory:");
-	databases.push(database);
-	const executor = bunExecutor(database);
+	const executor = createBunSqliteExecutor(":memory:");
+	executors.push(executor);
 	for (const statement of APPLICATION_SCHEMA) await executor.query(statement);
 	await applyResourceSharingMigrations(executor, resource);
 	for (const [tenant, id] of [
@@ -80,7 +78,7 @@ async function usageFixture() {
 	return { executor, adapter: adapterOf(executor) };
 }
 
-function adapterOf(executor: ReturnType<typeof bunExecutor>) {
+function adapterOf(executor: OwnedExecutor) {
 	return createSqliteSharingAdapter({
 		executor,
 		resource,

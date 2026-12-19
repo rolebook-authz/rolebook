@@ -44,9 +44,10 @@
 		"typecheck": "tsc -p tsconfig.json --noEmit",
 		"typecheck:tests": "tsc -p tsconfig.tests.json",
 		"test": "bun test tests",
+		"test:node": "bun ../../.github/scripts/verify-sharing-sqlite-node.ts",
 		"bench:listing": "bun bench/listing-prefilter.bench.ts",
 		"test:coverage": "bun ../../.github/scripts/check-bun-version.ts && bun test tests --coverage ${ROLEBOOK_SQLITE_TEST_PARALLEL:+--parallel=$ROLEBOOK_SQLITE_TEST_PARALLEL}",
-		"verify": "bun run typecheck && bun run build && bun run typecheck:tests && bun run test:coverage",
+		"verify": "bun run typecheck && bun run build && bun run typecheck:tests && bun run test:coverage && bun run test:node",
 		"bench:strict-page": "bun bench/strict-page-scan.bench.ts"
 	},
 	"peerDependencies": {
@@ -72,6 +73,7 @@
 		"@rolebook/server": "workspace:*",
 		"@rolebook/sharing": "workspace:*",
 		"@rolebook/sharing-testkit": "workspace:*",
+		"better-sqlite3": "13.2.0",
 		"drizzle-orm": "0.45.4"
 	},
 	"author": "Amakinto",

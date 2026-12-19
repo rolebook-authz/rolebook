@@ -24,7 +24,7 @@ describe.each(["bun", "libsql", "worker"] as const)(
 		const client = createClient({ url: `file:${path}` });
 		const executor: ParameterizedSqliteExecutor =
 			driver === "bun"
-				? createBunSqliteExecutor(db)
+				? createBunSqliteExecutor(path)
 				: driver === "worker"
 					? createBunSqliteQueryExecutorWithHost(
 							{ filename: path, maxConnections: 1 },
@@ -33,7 +33,8 @@ describe.each(["bun", "libsql", "worker"] as const)(
 					: createLibsqlExecutor(client);
 		const table = "old_hierarchy_admission";
 		afterAll(async () => {
-			if (isBunSqliteQueryExecutor(executor)) await executor.close();
+			if (isBunSqliteQueryExecutor(executor) || driver === "bun")
+				await (executor as ParameterizedSqliteExecutor & { close(): Promise<void> }).close();
 			client.close();
 			db.close();
 			rmSync(directory, { recursive: true, force: true });

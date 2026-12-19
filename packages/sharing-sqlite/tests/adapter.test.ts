@@ -7,7 +7,14 @@ import {
 	MAX_CANDIDATE_HINT_SIZE,
 	MAX_OPAQUE_ID_LENGTH,
 } from "@rolebook/sharing";
-import { SqliteCommitOutcomeUnknownError } from "../src/bun.js";
+import {
+	SqliteCleanupFailedError,
+	SqliteCommitOutcomeUnknownError,
+	SqliteExecutorRetiredError,
+	SqliteForeignTransactionError,
+	SqliteTransactionStateUnknownError,
+	SqliteTransactionEndedError,
+} from "../src/bun.js";
 import type {
 	ImmediateSqliteTransaction,
 	ParameterizedSqliteExecutor,
@@ -2472,6 +2479,50 @@ test("uncertain COMMIT wrapping SQLITE_BUSY runs the transaction only once", asy
 	await expect(withImmediateRetry(executor, async () => "done")).rejects.toBe(failure);
 	expect(executor.transactions).toHaveLength(1);
 });
+for (const [name, make] of [
+	["a transaction ended outside Rolebook", () => new SqliteTransactionEndedError()],
+	["a failed cleanup", () => new SqliteCleanupFailedError({ code: "SQLITE_BUSY" })],
+	["a retired executor", () => new SqliteExecutorRetiredError({ code: "SQLITE_BUSY" })],
+	["a foreign transaction", () => new SqliteForeignTransactionError()],
+	[
+		"an unreadable transaction state",
+		() =>
+			new SqliteTransactionStateUnknownError(
+				Object.assign(new Error("closed"), { code: "SQLITE_BUSY" }),
+			),
+	],
+	["an unknown commit outcome", () => new SqliteCommitOutcomeUnknownError({ code: "SQLITE_BUSY" })],
+] as const) {
+	test(`${name} is never retried, even when it carries SQLITE_BUSY or is wrapped`, async () => {
+		const failure = make();
+		expect(isRetryableBusyError(failure)).toBe(false);
+		// An ORM-style wrapper around it is not retried either.
+		expect(isRetryableBusyError({ message: "wrapped", cause: failure })).toBe(false);
+		// Nor is a wrapper that itself looks busy: the whole chain is walked before the answer.
+		for (const busy of [
+			{ code: "SQLITE_BUSY" },
+			{ code: "ERR_SQLITE_ERROR", errcode: 5 },
+			{ code: "UNKNOWN", rawCode: 261 },
+		])
+			expect(isRetryableBusyError({ ...busy, message: "busy wrapper", cause: failure })).toBe(
+				false,
+			);
+		expect(
+			isRetryableBusyError(
+				new Error("outer", { cause: { code: "SQLITE_BUSY", cause: { cause: failure } } }),
+			),
+		).toBe(false);
+		const executor = new RecordingExecutor();
+		const transaction = executor.transaction.bind(executor);
+		executor.transaction = async (options, work) => {
+			await transaction(options, work);
+			throw failure;
+		};
+		await expect(withImmediateRetry(executor, async () => "done")).rejects.toBe(failure);
+		expect(executor.transactions).toHaveLength(1);
+	});
+}
+
 test("busy helper retries only SQLite busy and locked failures", async () => {
 	let calls = 0;
 	const value = await withImmediateRetry(
@@ -2519,6 +2570,15 @@ describe("busy error recognition", () => {
 	cyclic.cause = cyclic;
 	const mutual = new Error("mutual");
 	mutual.cause = new Error("partner", { cause: mutual });
+	/** A busy error at the top of a chain the walk cannot finish: `depth` causes below it. */
+	function busyOnTop(depth: number) {
+		let error: unknown = new Error("bottom");
+		for (let level = 1; level < depth; level += 1)
+			error = new Error(`link ${level}`, { cause: error });
+		return Object.assign(new Error("busy on top", { cause: error }), { code: "SQLITE_BUSY" });
+	}
+	const busyCycle = Object.assign(new Error("busy cycle"), { code: "SQLITE_BUSY" });
+	busyCycle.cause = new Error("partner", { cause: busyCycle });
 
 	test.each([
 		["bun:sqlite / better-sqlite3", { code: "SQLITE_BUSY" }],
@@ -2532,6 +2592,7 @@ describe("busy error recognition", () => {
 		["a busy error wrapped once by an ORM", wrapped(1)],
 		["a busy error wrapped by an ORM over a driver wrapper", wrapped(2, { errcode: 5 })],
 		["a busy error eight causes deep", wrapped(8)],
+		["a busy error on top of eight plain causes", busyOnTop(8)],
 	])("recognizes %s", (_label, error) => {
 		expect(isRetryableBusyError(error)).toBe(true);
 	});
@@ -2551,6 +2612,11 @@ describe("busy error recognition", () => {
 		["a wrapped primitive cause", new Error("wrapper", { cause: "SQLITE_BUSY" })],
 		["an error that is its own cause", cyclic],
 		["two errors causing each other", mutual],
+		// The walk must reach the end of the chain: one the bound cuts short is not retried, even
+		// with the busy error at its top, since a terminal error could lie past the bound.
+		["a busy error on top of nine plain causes", busyOnTop(9)],
+		["a busy error on top of a long chain", busyOnTop(50)],
+		["a busy error in a cycle", busyCycle],
 	])("rejects %s", (_label, error) => {
 		expect(isRetryableBusyError(error)).toBe(false);
 	});

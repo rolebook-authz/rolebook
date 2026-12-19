@@ -106,13 +106,8 @@ function databaseFile(options: { readonly families?: boolean } = {}) {
 
 function open(driver: "bun" | "libsql", path: string) {
 	if (driver === "bun") {
-		const database = new Database(path);
-		database.exec("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=0");
-		return {
-			executor: createBunSqliteExecutor(database),
-			database,
-			close: async () => database.close(),
-		};
+		const executor = createBunSqliteExecutor(path);
+		return { executor, close: () => executor.close() };
 	}
 	const client = createClient({ url: `file:${path}` });
 	return {
@@ -173,7 +168,8 @@ describe.each(["bun", "libsql"] as const)("policy catalog on SQLite (%s)", (driv
 				if (driver === "bun") {
 					const shadowed = open("bun", admin.filename);
 					try {
-						shadowed.database?.run("CREATE TEMP TABLE rolebook_policy_active (x INTEGER)");
+						// TEMP objects belong to the connection: create the shadow on the executor's own.
+						await shadowed.executor.query("CREATE TEMP TABLE rolebook_policy_active (x INTEGER)");
 						await expect(
 							createSqlitePolicyStore({ executor: shadowed.executor }).readActivePointer(),
 						).rejects.toMatchObject(mismatch);

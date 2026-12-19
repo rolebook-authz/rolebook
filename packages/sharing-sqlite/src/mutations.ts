@@ -697,9 +697,9 @@ export async function routeMutation(
  * transaction wrote only the idempotent barrier row, and the flat writer re-takes the barrier and
  * re-proves the route in its own transaction, so a failed rollback at worst leaves that row, as
  * before this change. An executor that cannot roll back must not report the callback's error as
- * its cause.
+ * its cause. Exported for tests only (this module is not a package entry point).
  */
-function routeOutcome(error: unknown): HierarchyEnteredMutation | undefined {
+export function routeOutcome(error: unknown): HierarchyEnteredMutation | undefined {
 	let current: unknown = error;
 	for (let depth = 0; depth < 8 && current instanceof Error; depth += 1) {
 		if (current instanceof RouteOutcome) return current.route;
@@ -708,8 +708,8 @@ function routeOutcome(error: unknown): HierarchyEnteredMutation | undefined {
 	return undefined;
 }
 
-/** A routing answer, thrown to roll the routing-only transaction back. */
-class RouteOutcome extends Error {
+/** A routing answer, thrown to roll the routing-only transaction back. Exported for tests only. */
+export class RouteOutcome extends Error {
 	constructor(readonly route: HierarchyEnteredMutation) {
 		super("Routing transaction rolled back");
 		this.name = "RouteOutcome";

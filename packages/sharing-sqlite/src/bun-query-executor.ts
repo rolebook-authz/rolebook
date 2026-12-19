@@ -20,7 +20,7 @@ import {
 	type QueryWorkerResponse,
 	SqliteWorkerStatementError,
 } from "./bun-query-protocol.js";
-import { SqliteCommitOutcomeUnknownError } from "./bun.js";
+import { SqliteCleanupFailedError, SqliteCommitOutcomeUnknownError } from "./bun.js";
 import { QueryUnavailableError } from "./query-errors.js";
 import {
 	assertNotTransactionControl,
@@ -31,6 +31,7 @@ import {
 	type SqlRow,
 	type SqlValue,
 } from "./sql.js";
+import { boundStatement } from "./statement-input.js";
 
 /*
  * A ParameterizedSqliteExecutor whose connections live in library-owned worker threads, one
@@ -87,6 +88,8 @@ interface Slot {
 	handle: QueryWorkerHandle | undefined;
 	nextId: number;
 	pending: Pending | undefined;
+	/** Identifies unavailability caused by losing this worker. */
+	workerLoss?: QueryUnavailableError;
 	readonly ready: Promise<void>;
 	settleReady(error?: unknown): void;
 	/** Releases an active ordinary writer turn if its worker exits while the callback is idle. */
@@ -194,6 +197,7 @@ export function isBunSqliteQueryExecutor(value: unknown): value is SqliteQueryEx
 function discard(slot: Slot, readyError: unknown = new QueryUnavailableError()): void {
 	if (slot.state === "terminating") return;
 	slot.state = "terminating";
+	slot.workerLoss = new QueryUnavailableError();
 	slot.handle?.terminate();
 	slot.handle?.unref();
 	const pending = slot.pending;
@@ -201,8 +205,8 @@ function discard(slot: Slot, readyError: unknown = new QueryUnavailableError()):
 	if (pending) {
 		pending.reject(
 			pending.kind === "commit" || pending.kind === "query"
-				? new SqliteCommitOutcomeUnknownError(new QueryUnavailableError())
-				: new QueryUnavailableError(),
+				? new SqliteCommitOutcomeUnknownError(slot.workerLoss)
+				: slot.workerLoss,
 		);
 	}
 	slot.settleReady(readyError);
@@ -244,6 +248,17 @@ function onMessage(slot: Slot, data: unknown): void {
 	const pending = slot.pending;
 	const response = decodeWorkerResponse(data);
 	if (!pending || response?.id !== pending.id) {
+		discard(slot);
+		return;
+	}
+	if (
+		pending.kind === "tx-query" &&
+		!response.ok &&
+		response.error.type !== "sql" &&
+		response.error.type !== "too_large"
+	) {
+		// A sibling refusal or a timeout may already have canceled the callback. Discard
+		// before waking it so it cannot ask this worker to confirm rollback.
 		discard(slot);
 		return;
 	}
@@ -397,8 +412,8 @@ function request(slot: Slot, input: QueryWorkerRequestInput): Promise<QueryWorke
 			handle.post(message);
 		} catch {
 			slot.pending = undefined;
-			reject(new QueryUnavailableError());
 			discard(slot);
+			reject(slot.workerLoss);
 		}
 	});
 }
@@ -408,17 +423,28 @@ function nextId(slot: Slot): number {
 	return slot.nextId;
 }
 
-/** End a transaction that will not commit: roll it back and pool the worker, or retire it. */
-async function abandon(state: ExecutorState, slot: Slot, token: string): Promise<void> {
-	if (slot.state !== "busy") return;
+/** Only a positive reply confirms rollback. A discarded worker cannot certify an outcome. */
+async function abandon(
+	state: ExecutorState,
+	slot: Slot,
+	token: string,
+): Promise<Error | undefined> {
+	if (slot.state !== "busy") return new QueryUnavailableError();
 	let response: QueryWorkerResponse;
 	try {
 		response = await request(slot, { id: nextId(slot), op: "rollback", token });
 	} catch {
-		return;
+		discard(slot);
+		return new QueryUnavailableError();
 	}
-	if (response.ok) release(state, slot);
-	else discard(slot);
+	if (response.ok) {
+		release(state, slot);
+		return undefined;
+	}
+	discard(slot);
+	return response.error.type === "sql"
+		? new SqliteWorkerStatementError(response.error)
+		: new QueryUnavailableError();
 }
 
 async function begin(
@@ -435,7 +461,16 @@ async function begin(
 		throw new SqliteWorkerStatementError(error);
 	}
 	discard(slot);
-	throw error.type === "sql" ? new SqliteWorkerStatementError(error) : new QueryUnavailableError();
+	// A snapshot failure can follow a successful BEGIN. A failed rollback is terminal
+	// even if SQLite subsequently reports that the transaction is no longer open.
+	if (error.type === "cleanup")
+		throw new SqliteCleanupFailedError(
+			new SqliteWorkerStatementError(error.original),
+			new SqliteWorkerStatementError(error.rollback),
+		);
+	if (error.type === "sql")
+		throw new SqliteCleanupFailedError(new SqliteWorkerStatementError(error));
+	throw new QueryUnavailableError();
 }
 
 function assertOutsideTransaction(state: ExecutorState): void {
@@ -444,11 +479,6 @@ function assertOutsideTransaction(state: ExecutorState): void {
 			"This SQLite query executor has a transaction open; use the transaction executor passed to the callback",
 		);
 	}
-}
-
-function assertStatement(sql: unknown, values: unknown): asserts sql is string {
-	if (typeof sql !== "string") throw new TypeError("SQL text must be a string");
-	if (!Array.isArray(values)) throw new TypeError("SQLite values must be an array");
 }
 
 /** The executor handed to a callback for the transaction `token` holds on `slot`. */
@@ -493,7 +523,7 @@ function openTransactionHandle(
 	const healthy = () => liveSlot() && !failure && !expired();
 	const check = (answered = false) => {
 		if (failure) throw failure.error;
-		if (!liveSlot()) throw new QueryUnavailableError();
+		if (!liveSlot()) throw slot.workerLoss ?? new QueryUnavailableError();
 		if (expired()) {
 			const error = new QueryUnavailableError();
 			// The protected writer drains an already running statement before reporting
@@ -502,36 +532,45 @@ function openTransactionHandle(
 			else throw error;
 		}
 	};
-	const statement = (sql: string, values: readonly SqlValue[]) => async (): Promise<SqlResult> => {
-		try {
-			check();
-			assertStatement(sql, values);
-			assertNotTransactionControl(sql);
-			const response = await request(slot, {
-				id: nextId(slot),
-				op: "tx-query",
-				token,
-				sql,
-				values,
-			});
-			check(true);
-			if (response.ok) return { rows: response.rows, rowCount: response.rowCount };
-			if (response.error.type === "sql") throw new SqliteWorkerStatementError(response.error);
-			if (response.error.type !== "too_large") discard(slot);
-			throw new QueryUnavailableError();
-		} catch (error) {
-			failure ??= { error };
-			throw failure.error;
-		}
-	};
+	const statement =
+		(sql: string, bound: { readonly values: readonly SqlValue[] } | { readonly error: unknown }) =>
+		async (): Promise<SqlResult> => {
+			try {
+				check();
+				if ("error" in bound) throw bound.error;
+				const values = bound.values;
+				assertNotTransactionControl(sql);
+				const response = await request(slot, {
+					id: nextId(slot),
+					op: "tx-query",
+					token,
+					sql,
+					values,
+				});
+				check(true);
+				if (response.ok) return { rows: response.rows, rowCount: response.rowCount };
+				if (response.error.type === "sql") throw new SqliteWorkerStatementError(response.error);
+				throw new QueryUnavailableError();
+			} catch (error) {
+				failure ??= { error };
+				throw failure.error;
+			}
+		};
 	const transaction: ParameterizedSqliteExecutor = Object.freeze({
 		query<TRow extends SqlRow = SqlRow>(
 			sql: string,
 			values: readonly SqlValue[] = [],
 		): Promise<SqlResult<TRow>> {
+			// Read once, at call time, into the executor's own array (5g).
+			let bound: { readonly values: readonly SqlValue[] } | { readonly error: unknown };
+			try {
+				bound = { values: boundStatement(sql, values) };
+			} catch (error) {
+				bound = { error };
+			}
 			if (!accepting)
 				return Promise.reject(new Error("The SQLite transaction has already finished"));
-			const result = chain.then(statement(sql, values));
+			const result = chain.then(statement(sql, bound));
 			chain = result.then(ignoreSettlement, ignoreSettlement);
 			return result as Promise<SqlResult<TRow>>;
 		},
@@ -565,7 +604,8 @@ function openTransactionHandle(
  * whether a COMMIT is sent at all. A rejection is either a COMMIT never sent (the transaction
  * cannot have committed), a COMMIT the worker refused or SQLite failed with the transaction still
  * open (rolled back here), or a COMMIT whose outcome is unknown (`SqliteCommitOutcomeUnknownError`:
- * its worker was lost, or SQLite ended the transaction while COMMIT failed).
+ * its worker was lost, SQLite ended the transaction while COMMIT failed, or the worker saw
+ * an unexpected open transaction after COMMIT returned).
  */
 async function commitTransaction<T>(
 	state: ExecutorState,
@@ -580,6 +620,9 @@ async function commitTransaction<T>(
 	}
 	if (response.error.type !== "sql") {
 		discard(slot);
+		// COMMIT may already have saved the write. Never roll back a possible replacement.
+		if (response.error.type === "state" && response.inTransaction)
+			throw new SqliteCommitOutcomeUnknownError(new QueryUnavailableError());
 		throw new QueryUnavailableError();
 	}
 	const error = new SqliteWorkerStatementError(response.error);
@@ -588,7 +631,25 @@ async function commitTransaction<T>(
 		release(state, slot);
 		throw new SqliteCommitOutcomeUnknownError(error);
 	}
-	await abandon(state, slot, token);
+	const rollbackError = await abandon(state, slot, token);
+	if (rollbackError) throw new SqliteCleanupFailedError(error, rollbackError);
+	throw error;
+}
+
+/** A callback's error can carry a rollback-only answer. Act on it only after confirmation. */
+async function cancelTransaction(
+	state: ExecutorState,
+	slot: Slot,
+	token: string,
+	error: unknown,
+	handle?: TransactionHandle,
+): Promise<never> {
+	// Only the statement that found its worker gone can preserve its own unavailability.
+	// An earlier local refusal, a callback error or a timeout still needs confirmed cleanup.
+	if (slot.workerLoss && slot.workerLoss === error && handle?.failure?.error === error) throw error;
+	const rollbackError = await abandon(state, slot, token);
+	if (rollbackError) throw new SqliteCleanupFailedError(error, rollbackError);
+	if (handle?.failure && isRecoverableRollbackOutcome(error)) throw handle.failure.error;
 	throw error;
 }
 
@@ -630,15 +691,10 @@ async function runOnTransaction<T>(
 		}
 	} catch (error) {
 		await handle.finish();
-		await abandon(state, slot, token);
-		if (isRecoverableRollbackOutcome(error) && handle.failure) throw handle.failure.error;
-		throw error;
+		return cancelTransaction(state, slot, token, error, handle);
 	}
 	await handle.finish();
-	if (handle.failure) {
-		await abandon(state, slot, token);
-		throw handle.failure.error;
-	}
+	if (handle.failure) return cancelTransaction(state, slot, token, handle.failure.error, handle);
 	if (behavior === "lease") {
 		const response = await request(slot, { id: nextId(slot), op: "rollback", token });
 		if (!response.ok) {
@@ -660,8 +716,8 @@ type ProtectedSettlement<T> =
  * `runOnTransaction` for a protected write, with its lifetime enforced up to the COMMIT. The
  * lifetime starts when `operation` starts. While the COMMIT has not been sent, its expiry aborts
  * `signal`, refuses every statement not yet sent (one already running in the worker cannot be
- * interrupted and is waited for), rolls the transaction back (or retires the worker when the
- * rollback is not confirmed) and only then rejects with `timeout()`. `operation` is not waited for
+ * interrupted and is waited for), and rejects with `timeout()` after confirmed rollback or
+ * `SqliteCleanupFailedError` when cleanup is unconfirmed. `operation` is not waited for
  * after an expiry. Once the COMMIT is sent the lifetime no longer applies: the outcome is the
  * COMMIT's, as `commitTransaction` reports it.
  */
@@ -695,8 +751,7 @@ async function runProtectedOnTransaction<T>(
 	const handle = openTransactionHandle(state, slot, token, "protected", () => expired);
 	const timedOut = async (): Promise<never> => {
 		await handle.finish();
-		await abandon(state, slot, token);
-		throw lifetime.timeout();
+		return cancelTransaction(state, slot, token, lifetime.timeout());
 	};
 	try {
 		// The async wrapper turns a synchronous throw into a rejection, so it is handled as one.
@@ -711,8 +766,7 @@ async function runProtectedOnTransaction<T>(
 		if (first.failed) {
 			disarm();
 			await handle.finish();
-			await abandon(state, slot, token);
-			throw first.error;
+			return await cancelTransaction(state, slot, token, first.error, handle);
 		}
 		// Statements the operation started but did not await are still part of the run's lifetime.
 		await handle.finish();
@@ -721,8 +775,7 @@ async function runProtectedOnTransaction<T>(
 		// between; it is disarmed here and no longer expires the run.
 		disarm();
 		if (handle.failure) {
-			await abandon(state, slot, token);
-			throw handle.failure.error;
+			return await cancelTransaction(state, slot, token, handle.failure.error, handle);
 		}
 		return await commitTransaction(state, slot, token, first.value);
 	} finally {
@@ -827,13 +880,14 @@ export function createBunSqliteQueryExecutorWithHost(
 			sql: string,
 			values: readonly SqlValue[] = [],
 		): Promise<SqlResult<TRow>> {
+			// Read once, before any check, into the executor's own array (5g).
+			const bound = boundStatement(sql, values);
 			assertOutsideTransaction(state);
-			assertStatement(sql, values);
 			// Transaction control belongs to transaction(); a stray BEGIN would pin a pooled worker.
 			if (TRANSACTION_CONTROL.test(sql)) {
 				throw new Error("Transaction-control statements must use the executor's transaction()");
 			}
-			return runQuery<TRow>(state, sql, values);
+			return runQuery<TRow>(state, sql, bound);
 		},
 		async transaction<T>(
 			options: { readonly behavior: "immediate" | "deferred" },
@@ -1138,7 +1192,8 @@ async function assertTransactionSettings(
  * Protected writes bypass the ordinary writer queue, so lock contention can fail fast.
  * During the protected lifetime, `signal` aborts when `lifetime.milliseconds` elapses before
  * the COMMIT has been sent, and the run then rejects with `lifetime.timeout()` once the transaction
- * has been rolled back (or its worker retired); no statement of the run is sent after the expiry.
+ * has been rolled back. Unconfirmed rollback reports cleanup failure and retires the worker.
+ * No statement of the run is sent after the expiry.
  * A COMMIT already sent is never cut short by the lifetime: its outcome is reported as it is,
  * including `SqliteCommitOutcomeUnknownError` when the worker is lost or the executor closes while
  * it is in flight.

@@ -24,6 +24,8 @@ import {
 	recipePackages,
 	SHARING_1_RANGE,
 	SHARING_2_FLOORS,
+	SQLITE_2_FLOORS,
+	SQLITE_PACKAGE_RANGES,
 } from "../recipes.js";
 import { safeText } from "../safe.js";
 import {
@@ -386,7 +388,9 @@ async function decide(
 				`Found ${detection.database.orms.join(", ")}: give Better Auth the database connection itself, not an ORM adapter, or Rolebook refuses to start.`,
 			);
 		if (db.value === "sqlite" && packageManager.value !== "bun")
-			notes.push("Better Auth on SQLite runs on Bun: Rolebook shares its bun:sqlite Database.");
+			notes.push(
+				"Better Auth on SQLite runs on Bun: Rolebook checks Better Auth's bun:sqlite Database and opens its own connections to the same file.",
+			);
 	}
 	if (auth.value === "clerk" || auth.value === "workos") {
 		const name = auth.value === "clerk" ? "Clerk" : "WorkOS";
@@ -428,13 +432,14 @@ async function planPackages(
 	root: string,
 	manifest: Manifest,
 	names: readonly string[],
+	ranges: Readonly<Record<string, string>>,
 ): Promise<PlannedPackage[]> {
 	// A package declared in any dependency section (an optional or peer one included) is the
 	// project's own declaration: it is reported as declared, never planned as a new install.
 	const declared = everyDeclaredDependency(manifest);
 	return Promise.all(
 		names.map(async (name) => {
-			const range = PACKAGE_RANGES[name] as string;
+			const range = ranges[name] as string;
 			if (!Object.hasOwn(declared, name)) return { name, range, status: "add" as const };
 			const installed = (await installedManifest(root, name)) !== undefined;
 			return {
@@ -523,6 +528,143 @@ async function checkPostgresPeers(root: string, manifest: Manifest, pins: readon
 			`${postgres}@${adapterRange} requires ${sharing} ${peer}. Update ${pins.join(", ")} to support Sharing 2 before running init.`,
 		);
 	}
+}
+
+const SQLITE_ADAPTER = "@rolebook/sharing-sqlite";
+const LIBSQL_CLIENT = "@libsql/client";
+
+/**
+ * The generated code needs a stable 2.x release of the adapter. Each declared companion
+ * must accept that adapter. Check both the ranges and the installed copy: adding a peer
+ * can leave an older release installed even when its range permits an upgrade.
+ */
+async function checkSqlitePackage(
+	from: string,
+	manifest: Manifest,
+	name: string,
+	adapterVersion?: string,
+	imported = false,
+): Promise<{ installed?: string; note?: string }> {
+	const required = SQLITE_PACKAGE_RANGES[name] as string;
+	// The adapter API is pinned to 2.x. For companions, the recipe's install range
+	// gives the first compatible release, not an upper bound on existing projects.
+	const companion = name !== SQLITE_ADAPTER && name !== LIBSQL_CLIENT;
+	const accepted = companion ? required.replace(/^\^/, ">=") : required;
+	let allowsOldAdapter = false;
+	let declared = false;
+	const invalid = (problem: string) =>
+		new CliError(
+			"INCOMPATIBLE_SHARING_SQLITE",
+			`Cannot scaffold the SQLite executor. ${problem} Install ${name} ${required} and run init again.`,
+		);
+	const reason = companion
+		? " The companion must accept @rolebook/sharing-sqlite ^2.0.0."
+		: name === LIBSQL_CLIENT
+			? " The SQLite adapter requires @libsql/client >=0.17.0 <0.18.0 when installed."
+			: "";
+	const refuse = (found: string, path?: string) =>
+		new CliError(
+			"INCOMPATIBLE_SHARING_SQLITE",
+			`Cannot scaffold the SQLite executor with ${name}@${found}${path ? ` installed at ${path}` : ""}.${reason} Update ${name} to ${required} in package.json, install it, and run init again.`,
+		);
+	const unread: string[] = [];
+	const { default: semver } = await import("semver");
+	// Intersecting intervals can contain only prereleases or no version at all. Test the
+	// first possible stable release in each normalized alternative (including hyphen ranges).
+	const allowsStable = (range: string, constraint: string) =>
+		range.split("||").some((branch) => {
+			const combined = `${branch} ${constraint}`;
+			const first = semver.minVersion(combined);
+			return (
+				first !== null && semver.satisfies(`${first.major}.${first.minor}.${first.patch}`, combined)
+			);
+		});
+	const alias = `npm:${name}@`;
+	for (const section of [
+		"dependencies",
+		"devDependencies",
+		"optionalDependencies",
+		"peerDependencies",
+	] as const) {
+		const entries = manifest[section];
+		if (entries === undefined) continue;
+		if (!entries || typeof entries !== "object" || Array.isArray(entries))
+			throw invalid(`${section} in package.json must be an object.`);
+		if (!Object.hasOwn(entries, name)) continue;
+		declared = true;
+		const spec = entries[name];
+		if (typeof spec !== "string") throw invalid(`${section} must specify ${name} as a string.`);
+		const trimmed = spec.trim();
+		const target = trimmed.startsWith(alias) ? trimmed.slice(alias.length) : trimmed;
+		const range = semver.validRange(target);
+		if (range === null) {
+			// A malformed comparator is not an opaque source such as a tag or Git URL.
+			if (/^[~^<>=]+\s*v?\d/.test(target))
+				throw invalid(`Invalid version range for ${name} in ${section} (${spec}).`);
+			unread.push(spec);
+			continue;
+		}
+		if (!allowsStable(range, accepted)) throw refuse(spec);
+		if (name === SQLITE_ADAPTER && allowsStable(range, "^1.0.0")) allowsOldAdapter = true;
+	}
+	// A generated import can resolve an undeclared copy. The client also matters
+	// as an optional peer when the application uses the Bun recipe.
+	if (!declared && companion && !imported) return {};
+	for (let dir = from; ; dir = dirname(dir)) {
+		const folder = join(dir, "node_modules", name);
+		try {
+			await lstat(folder);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT")
+				throw invalid(`Cannot inspect ${folder}.`);
+			if (dirname(dir) === dir) break;
+			continue;
+		}
+		const path = join(folder, "package.json");
+		const copy = await readManifest(path);
+		const installed = copy?.version;
+		if (!copy || typeof installed !== "string" || !semver.valid(installed))
+			throw invalid(`Cannot read a valid version for ${name} from ${path}.`);
+		if (!semver.satisfies(installed, accepted)) throw refuse(installed, folder);
+		if (companion) {
+			const peer = copy.peerDependencies?.[SQLITE_ADAPTER];
+			if (peer !== undefined) {
+				const range = typeof peer === "string" ? semver.validRange(peer) : null;
+				if (!range || !allowsStable(range, SQLITE_PACKAGE_RANGES[SQLITE_ADAPTER] as string))
+					throw new CliError(
+						"INCOMPATIBLE_SHARING_SQLITE",
+						`Cannot scaffold the SQLite executor with ${name}@${installed} installed at ${folder}. Choose a release whose ${SQLITE_ADAPTER} peer accepts stable 2.x and run init again.`,
+					);
+				if (adapterVersion && !semver.satisfies(adapterVersion, range))
+					throw new CliError(
+						"INCOMPATIBLE_SHARING_SQLITE",
+						`${name}@${installed} requires ${SQLITE_ADAPTER} ${peer}, but the generated files would load ${SQLITE_ADAPTER}@${adapterVersion}. Install compatible versions and run init again.`,
+					);
+			} else if (!semver.satisfies(installed, required)) {
+				return {
+					note: `Check that ${name}@${installed} supports ${SQLITE_ADAPTER} 2.x. It declares no SQLite peer.`,
+				};
+			}
+		}
+		return { installed };
+	}
+	if (!declared) return {};
+	if (name === LIBSQL_CLIENT)
+		return {
+			note: `Verify that the lockfile resolves ${name} to ${required} before running the SQLite code.`,
+		};
+	if (name !== SQLITE_ADAPTER)
+		return {
+			note: `No copy of ${name} is installed. Check that the resolved version matches ${required} or a later release compatible with SQLite 2.x, and update the lockfile if needed.`,
+		};
+	if (allowsOldAdapter && unread.length === 0)
+		return {
+			note: `The declared ${name} range also allows 1.x. Check that the lockfile resolves to a stable 2.x release before running the generated code.`,
+		};
+	if (unread.length === 0) return {};
+	return {
+		note: `${unread.map((spec) => `${name}@${spec}`).join(", ")} in package.json is not a version range init can check, and no copy is installed: the generated SQLite code needs a stable 2.x release of ${name} (${required}). Make sure it resolves to such a release.`,
+	};
 }
 
 const SOURCE_LABEL: Readonly<Record<Source, string>> = {
@@ -681,14 +823,46 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 	const conflicts = files.filter((file) => file.status === "exists").map((file) => file.path);
 
 	const packages = recipePackages(recipe);
-	let dependencies = await planPackages(root, manifest, packages.dependencies);
-	const devDependencies = await planPackages(root, manifest, packages.devDependencies);
+	const sqlite = packages.dependencies.includes(SQLITE_ADAPTER);
+	const ranges = sqlite ? SQLITE_PACKAGE_RANGES : PACKAGE_RANGES;
+	let dependencies = await planPackages(root, manifest, packages.dependencies, ranges);
+	const devDependencies = await planPackages(root, manifest, packages.devDependencies, ranges);
 	const notes = [...choices.notes];
 	const sharing = dependencies.find((pkg) => pkg.name === "@rolebook/sharing");
 	const postgres =
 		sharing !== undefined &&
 		(packages.dependencies.includes("@rolebook/sharing-postgres") ||
 			Object.hasOwn(everyDeclaredDependency(manifest), "@rolebook/sharing-postgres"));
+	if (sqlite) {
+		const from = join(root, ...authzParts);
+		const driver = packages.dependencies.includes(LIBSQL_CLIENT) ? LIBSQL_CLIENT : "bun:sqlite";
+		const other = detection.database.evidence.filter(
+			(name) =>
+				["better-sqlite3", "sqlite3", "sqlite", LIBSQL_CLIENT].includes(name) && name !== driver,
+		);
+		notes.push(
+			`${other.length ? `Found ${other.join(", ")}. ` : ""}This recipe uses ${driver}. Use separate connections through the same SQLite library instance for one file in a process. Mixing drivers can return stale data. If your app uses another driver, adapt database.ts to that driver before running it or use separate processes.`,
+		);
+		const adapter = await checkSqlitePackage(from, manifest, SQLITE_ADAPTER);
+		if (adapter.note !== undefined) notes.push(adapter.note);
+		const upgrades: string[] = [];
+		for (const name of [LIBSQL_CLIENT, ...Object.keys(SQLITE_2_FLOORS)]) {
+			try {
+				const imported = packages.dependencies.includes(name);
+				const project = await checkSqlitePackage(root, manifest, name, adapter.installed);
+				const visible = imported
+					? await checkSqlitePackage(from, manifest, name, adapter.installed, true)
+					: project;
+				for (const { note } of [project, visible])
+					if (note !== undefined && !notes.includes(note)) notes.push(note);
+			} catch (error) {
+				if (!(error instanceof CliError) || error.code !== "INCOMPATIBLE_SHARING_SQLITE")
+					throw error;
+				upgrades.push(error.message);
+			}
+		}
+		if (upgrades.length > 0) throw new CliError("INCOMPATIBLE_SHARING_SQLITE", upgrades.join(" "));
+	}
 	const pins = postgres || sharing?.status === "add" ? await sharing1Pins(root, manifest) : [];
 	if (postgres) {
 		await checkPostgresPeers(root, manifest, pins);

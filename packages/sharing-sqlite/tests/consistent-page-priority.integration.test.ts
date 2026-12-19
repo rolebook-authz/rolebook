@@ -10,6 +10,7 @@ import {
 	PROTOTYPE_TENANT,
 } from "../../sharing-testkit/prototypes/access-page-consistency/harness.js";
 import { createBunSqliteQueryExecutor } from "../src/bun-query-executor.js";
+import { createBunSqliteExecutor } from "../src/bun.js";
 import {
 	applyResourceSharingMigrations,
 	createSqliteSharingAdapter,
@@ -17,7 +18,7 @@ import {
 	withImmediateTransaction,
 } from "../src/index.js";
 import { createSqliteLocalIdentityProjection } from "../src/local-identity-projection.js";
-import { APPLICATION_SCHEMA, bunExecutor, temporaryDirectory } from "./support.js";
+import { APPLICATION_SCHEMA, temporaryDirectory } from "./support.js";
 
 /*
  * ROLEBOOK-33 SQLite strict pages on a file-backed WAL database through the worker executor:
@@ -56,11 +57,10 @@ async function prepare(clock?: SharingClock) {
 	).toBe("wal");
 	setup.close();
 	const executor = createBunSqliteQueryExecutor({ filename, maxConnections: 4 });
-	const writerDatabase = new Database(filename);
-	const writer = bunExecutor(writerDatabase);
+	const writer = createBunSqliteExecutor(filename);
 	disposers.push(async () => {
 		await executor.close();
-		writerDatabase.close();
+		await writer.close();
 		directory.dispose();
 	});
 	for (const statement of APPLICATION_SCHEMA) await executor.query(statement);

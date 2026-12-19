@@ -435,6 +435,518 @@ describe("init plans", () => {
 		}
 	});
 
+	test("SQLite refuses pinned or installed companions before writes, even outside the recipe", async () => {
+		const args = ["--json", "--mode", "sharing", "--db", "sqlite", "--auth", "custom"];
+		for (const [name, old, required, section] of [
+			["@rolebook/better-auth", "1.2.1", "^1.3.0", "dependencies"],
+			["@rolebook/cli", "1.1.0", "^1.2.0", "devDependencies"],
+			["@rolebook/sharing-clerk", "1.1.0", "^1.2.0", "optionalDependencies"],
+			["@rolebook/sharing-workos", "1.1.0", "^1.2.0", "dependencies"],
+			["@rolebook/teams", "1.1.0", "^1.2.0", "peerDependencies"],
+		] as const) {
+			for (const [spec, installed] of [
+				[old, false],
+				[`~${old}`, false],
+				[`^${old}`, true],
+				["workspace:*", true],
+			] as const) {
+				const manifest = { [section]: { [name]: spec } };
+				const cwd = project({
+					"package.json": manifest,
+					...(installed
+						? {
+								"package-lock.json": {
+									lockfileVersion: 3,
+									packages: { [`node_modules/${name}`]: { version: old } },
+								},
+								[`node_modules/${name}/package.json`]: { name, version: old },
+							}
+						: {}),
+				});
+				const before = readdirSync(cwd, { recursive: true }).sort();
+				const result = await init([...args, "--install"], { cwd });
+				expect({ name, spec, code: result.code }).toEqual({ name, spec, code: 2 });
+				expect(result.stderr).toContain(`${name}@${installed ? old : spec}`);
+				expect(result.stderr).toContain(`Update ${name} to ${required}`);
+				expect(result.ran).toEqual([]);
+				expect(readdirSync(cwd, { recursive: true }).sort()).toEqual(before);
+				expect(JSON.parse(readFileSync(join(cwd, "package.json"), "utf8"))).toEqual(manifest);
+			}
+		}
+	});
+
+	test("SQLite checks all companion declarations and the project's hoisted installation", async () => {
+		const args = [
+			"--json",
+			"--mode",
+			"sharing",
+			"--db",
+			"sqlite",
+			"--auth",
+			"custom",
+			"--no-install",
+		];
+		const name = "@rolebook/teams";
+		for (const files of [
+			{
+				"app/package.json": {
+					dependencies: { [name]: "^1.2.0" },
+					peerDependencies: { [name]: "npm:@rolebook/teams@<1.2.0" },
+				},
+			},
+			{ "app/package.json": { dependencies: { [name]: null } } },
+			{
+				"app/package.json": { dependencies: { [name]: "^1.1.0" } },
+				"node_modules/@rolebook/teams/package.json": { name, version: "1.1.0" },
+			},
+			{
+				"app/package.json": { dependencies: { [name]: "latest" } },
+				"node_modules/@rolebook/teams/package.json": { name },
+			},
+		]) {
+			const cwd = join(project(files), "app");
+			const result = await init(args, { cwd });
+			expect(result.code).toBe(2);
+			expect(result.stderr).toContain(name);
+			expect(result.stderr).toContain("^1.2.0");
+			expect(existsSync(join(cwd, "lib"))).toBe(false);
+		}
+	});
+
+	test("SQLite reports all required companion upgrades in one dry run", async () => {
+		const cwd = project({
+			"package.json": {
+				dependencies: { "@rolebook/better-auth": "1.2.1" },
+				devDependencies: { "@rolebook/cli": "1.1.0" },
+			},
+		});
+		const result = await init(
+			["--json", "--dry-run", "--mode", "sharing", "--auth", "better-auth", "--db", "sqlite"],
+			{ cwd },
+		);
+		expect(result.code).toBe(2);
+		expect(result.stderr).toContain("Update @rolebook/better-auth to ^1.3.0");
+		expect(result.stderr).toContain("Update @rolebook/cli to ^1.2.0");
+		expect(result.stderr).toContain("@rolebook/sharing-sqlite ^2.0.0");
+	});
+
+	test("SQLite keeps compatible and opaque companion specs and notes unverified installations", async () => {
+		const args = ["--json", "--mode", "sharing", "--db", "sqlite", "--auth", "clerk", "--dry-run"];
+		const name = "@rolebook/sharing-clerk";
+		for (const spec of [
+			"^1.1.0",
+			"~1.1.0 || ^1.2.0",
+			"latest",
+			"workspace:*",
+			"git+https://example.org/repo.git",
+		]) {
+			for (const installed of [false, true]) {
+				const cwd = project({
+					"package.json": { dependencies: { [name]: spec } },
+					...(installed
+						? { [`node_modules/${name}/package.json`]: { name, version: "1.2.0" } }
+						: {}),
+				});
+				const result = await init(args, { cwd });
+				expect(result.code).toBe(0);
+				const plan = result.json();
+				expect(plan.dependencies).toContainEqual({
+					name,
+					range: spec,
+					status: installed ? "declared" : "not-installed",
+				});
+				expect(
+					plan.notes.some((note: string) => note.includes(name) && note.includes("^1.2.0")),
+				).toBe(!installed);
+			}
+		}
+	});
+
+	test("SQLite checks later companion majors against the adapter without recommending a downgrade", async () => {
+		const args = [
+			"--json",
+			"--mode",
+			"sharing",
+			"--db",
+			"sqlite",
+			"--auth",
+			"custom",
+			"--no-install",
+		];
+		const adapter = "@rolebook/sharing-sqlite";
+		for (const name of ["@rolebook/teams", "@rolebook/better-auth"]) {
+			for (const [installed, peer, expected] of [
+				[false, undefined, "note"],
+				[true, undefined, "note"],
+				[true, "^2.0.0 || ^3.0.0", "accept"],
+				[true, "^3.0.0", "refuse"],
+				[true, ">2.0.0 <2.0.1", "refuse"],
+			] as const) {
+				const cwd = project({
+					"package.json": { dependencies: { [name]: "^2.0.0" } },
+					...(installed
+						? {
+								[`node_modules/${name}/package.json`]: {
+									name,
+									version: "2.0.0",
+									peerDependencies: { [adapter]: peer },
+								},
+							}
+						: {}),
+				});
+				const result = await init(args, { cwd });
+				expect({ name, installed, peer, code: result.code }).toEqual({
+					name,
+					installed,
+					peer,
+					code: expected === "refuse" ? 2 : 0,
+				});
+				expect(existsSync(join(cwd, "lib", "authz"))).toBe(expected !== "refuse");
+				if (expected === "refuse") {
+					expect(result.stderr).toContain(`${name}@2.0.0`);
+					expect(result.stderr).toContain(adapter);
+					expect(result.stderr).not.toContain("to ^1.");
+				} else {
+					expect(result.json().notes.some((note: string) => note.includes(name))).toBe(
+						expected === "note",
+					);
+				}
+			}
+		}
+	});
+
+	test("SQLite checks client declarations, installed optional peers and the imports visible to generated code", async () => {
+		const client = "@libsql/client";
+		const clerk = "@rolebook/sharing-clerk";
+		const args = [
+			"--json",
+			"--mode",
+			"sharing",
+			"--db",
+			"sqlite",
+			"--auth",
+			"clerk",
+			"--package-manager",
+		];
+		for (const [manager, name, version, files] of [
+			["npm", client, "^0.18.0", { "package.json": { dependencies: { [client]: "^0.18.0" } } }],
+			[
+				"npm",
+				client,
+				"0.18.0",
+				{
+					"package.json": { dependencies: { [client]: "^0.17.0" } },
+					"node_modules/@libsql/client/package.json": { version: "0.17.4" },
+					"src/node_modules/@libsql/client/package.json": { version: "0.18.0" },
+				},
+			],
+			[
+				"bun",
+				client,
+				"0.18.0",
+				{ "package.json": {}, "node_modules/@libsql/client/package.json": { version: "0.18.0" } },
+			],
+			[
+				"npm",
+				clerk,
+				"1.1.0",
+				{
+					"package.json": { dependencies: { [clerk]: "^1.2.0" } },
+					"node_modules/@rolebook/sharing-clerk/package.json": { version: "1.2.0" },
+					"src/node_modules/@rolebook/sharing-clerk/package.json": { version: "1.1.0" },
+				},
+			],
+		] as const) {
+			const cwd = project(files);
+			const result = await init([...args, manager, "--install"], { cwd });
+			expect(result.code).toBe(2);
+			expect(result.stderr).toContain(`${name}@${version}`);
+			expect(result.ran).toEqual([]);
+			expect(existsSync(join(cwd, "src/authz")) || existsSync(join(cwd, "lib/authz"))).toBe(false);
+		}
+		const cwd = project({
+			"package.json": {
+				dependencies: {
+					"better-sqlite3": "*",
+					[client]: "^0.17.0",
+					"@rolebook/sharing-sqlite": "^1 || ^2",
+				},
+			},
+			"node_modules/@libsql/client/package.json": { version: "0.17.4" },
+		});
+		const result = await init([...args, "npm", "--dry-run"], { cwd });
+		expect(result.code).toBe(0);
+		const notes = result.json().notes.join(" ");
+		expect(notes).toContain("Found better-sqlite3. This recipe uses @libsql/client");
+		expect(notes).toContain("stale data");
+		expect(notes).toContain("lockfile resolves to a stable 2.x");
+	});
+
+	test("SQLite checks the companion peer against the adapter the generated files resolve", async () => {
+		const adapter = "@rolebook/sharing-sqlite";
+		const name = "@rolebook/teams";
+		for (const version of ["2.0.0", "2.1.0"]) {
+			const cwd = project({
+				"package.json": { dependencies: { [name]: "^2.0.0", [adapter]: "^2.0.0" } },
+				[`node_modules/${name}/package.json`]: {
+					name,
+					version: "2.0.0",
+					peerDependencies: { [adapter]: "^2.1.0" },
+				},
+				[`node_modules/${adapter}/package.json`]: { name: adapter, version: "2.1.0" },
+				[`lib/node_modules/${adapter}/package.json`]: { name: adapter, version },
+			});
+			const result = await init(
+				["--json", "--mode", "sharing", "--db", "sqlite", "--auth", "custom", "--no-install"],
+				{ cwd },
+			);
+			const compatible = version === "2.1.0";
+			expect(result.code).toBe(compatible ? 0 : 2);
+			expect(existsSync(join(cwd, "lib", "authz"))).toBe(compatible);
+			if (!compatible) {
+				expect(result.stderr).toContain(`${name}@2.0.0`);
+				expect(result.stderr).toContain(`${adapter}@2.0.0`);
+				expect(result.stderr).toContain("^2.1.0");
+			}
+		}
+	});
+
+	test("only SQLite recipes raise the install floors for the CLI and sign-in integrations", async () => {
+		for (const [auth, name, sqlite, postgres] of [
+			["better-auth", "@rolebook/better-auth", "^1.3.0", "^1.2.0"],
+			["clerk", "@rolebook/sharing-clerk", "^1.2.0", "^1.1.0"],
+			["workos", "@rolebook/sharing-workos", "^1.2.0", "^1.1.0"],
+		] as const) {
+			for (const db of ["sqlite", "postgres"]) {
+				const cwd = project({ "package.json": {} });
+				const result = await init(
+					["--json", "--dry-run", "--mode", "sharing", "--auth", auth, "--db", db],
+					{ cwd },
+				);
+				expect(result.code).toBe(0);
+				const plan = result.json();
+				expect(plan.dependencies).toContainEqual({
+					name,
+					range: db === "sqlite" ? sqlite : postgres,
+					status: "add",
+				});
+				expect(plan.install.commands[0].args).toContain(
+					`${name}@${db === "sqlite" ? sqlite : postgres}`,
+				);
+				expect(plan.install.commands[1].args).toContain(
+					db === "sqlite" ? "@rolebook/cli@^1.2.0" : "@rolebook/cli@^1.1.0",
+				);
+			}
+		}
+	});
+
+	test("SQLite needs a stable adapter version in each declared range", async () => {
+		const args = ["--json", "--mode", "sharing", "--db", "sqlite", "--auth", "custom"];
+		const name = "@rolebook/sharing-sqlite";
+		for (const [range, compatible] of [
+			[">2.0.0 <2.0.1", false],
+			[">=2.1.0-rc.1 <2.1.0", false],
+			["^1 || 2.1.0-rc.1", false],
+			[">2.0.0 <2.0.1 || ^2.2.0", true],
+			[">=2.1.0-rc.1 <=2.1.0", true],
+			["2.0.0 - 2.1.0", true],
+			["*", true],
+			["2.1.0-rc.1", false],
+			["^3", false],
+			["^2.0.0-rc.1", true],
+			["npm:@rolebook/sharing-sqlite@^1.2.0", false],
+			["npm:@rolebook/sharing-sqlite@^2", true],
+		] as const) {
+			const cwd = project({ "package.json": { peerDependencies: { [name]: range } } });
+			const result = await init([...args, "--no-install"], { cwd });
+			expect({ range, code: result.code }).toEqual({ range, code: compatible ? 0 : 2 });
+			expect(existsSync(join(cwd, "lib", "authz"))).toBe(compatible);
+			if (!compatible) expect(result.stderr).toContain(`${name}@${range}`);
+		}
+	});
+
+	test("SQLite checks the installed adapter even when undeclared or hoisted", async () => {
+		const args = ["--json", "--mode", "sharing", "--db", "sqlite", "--auth", "custom"];
+		const name = "@rolebook/sharing-sqlite";
+		const installed = "node_modules/@rolebook/sharing-sqlite/package.json";
+		for (const prefix of ["", "app/", "app/lib/", "app/src/", "app/lib/authz/"]) {
+			const cwd = join(
+				project({
+					"app/package.json": {},
+					...(prefix.startsWith("app/") && prefix !== "app/"
+						? { [`app/${installed}`]: { name, version: "2.0.0" } }
+						: {}),
+					[`${prefix}${installed}`]: { name, version: "1.2.1" },
+				}),
+				"app",
+			);
+			const before = readdirSync(cwd, { recursive: true }).sort();
+			const result = await init([...args, "--no-install"], { cwd });
+			expect({ prefix, code: result.code }).toEqual({ prefix, code: 2 });
+			expect(result.stderr).toContain(`${name}@1.2.1`);
+			expect(readdirSync(cwd, { recursive: true }).sort()).toEqual(before);
+		}
+	});
+
+	test("SQLite refuses invalid declarations and unverifiable installed copies before installing", async () => {
+		const args = ["--json", "--mode", "sharing", "--db", "sqlite", "--auth", "custom"];
+		const name = "@rolebook/sharing-sqlite";
+		const installed = "node_modules/@rolebook/sharing-sqlite/package.json";
+		for (const files of [
+			{ "app/package.json": { dependencies: "invalid" } },
+			{ "app/package.json": { dependencies: { [name]: "^2.0.0 banana" } } },
+			{ "app/package.json": { dependencies: { [name]: 1 } } },
+			{ "app/package.json": { dependencies: { [name]: "latest" } }, [`app/${installed}`]: "{" },
+			{ "app/package.json": {}, [`app/${installed}`]: { name, version: "2.0.0-rc.1" } },
+			...["{", { name }, { name, version: null }, { name, version: 2 }].map((contents) => ({
+				"app/package.json": { dependencies: { [name]: "^2" } },
+				[`app/${installed}`]: contents,
+				[installed]: { name, version: "2.0.0" },
+			})),
+		]) {
+			const cwd = join(project(files), "app");
+			const result = await init([...args, "--install"], { cwd });
+			expect(result.code).toBe(2);
+			expect(result.stderr).toContain(name);
+			expect(result.stderr).toContain("^2.0.0");
+			expect(result.ran).toEqual([]);
+			expect(existsSync(join(cwd, "lib", "authz"))).toBe(false);
+		}
+	});
+
+	test("SQLite refuses a declared @rolebook/sharing-sqlite that excludes 2.x before writing files or installing, and notes a spec it cannot check", async () => {
+		const args = ["--json", "--mode", "sharing", "--db", "sqlite", "--auth", "custom"];
+		const adapter = (plan: { dependencies: PlannedPackage[] }) =>
+			plan.dependencies.find((pkg) => pkg.name === "@rolebook/sharing-sqlite");
+		for (const [files, found] of [
+			[{ "package.json": { dependencies: { "@rolebook/sharing-sqlite": "^1.2.0" } } }, "^1.2.0"],
+			[{ "package.json": { dependencies: { "@rolebook/sharing-sqlite": "1.2.1" } } }, "1.2.1"],
+			[{ "package.json": { devDependencies: { "@rolebook/sharing-sqlite": "~1.2.0" } } }, "~1.2.0"],
+			[
+				{
+					"package.json": {
+						dependencies: { "@rolebook/sharing-sqlite": "^2.0.0" },
+						optionalDependencies: { "@rolebook/sharing-sqlite": "^1.2.0" },
+					},
+				},
+				"^1.2.0",
+			],
+			// A spec semver cannot read, with a 1.x copy installed: the installed copy decides.
+			[
+				{
+					"package.json": { dependencies: { "@rolebook/sharing-sqlite": "latest" } },
+					"node_modules/@rolebook/sharing-sqlite/package.json": {
+						name: "@rolebook/sharing-sqlite",
+						version: "1.2.1",
+					},
+				},
+				"1.2.1",
+			],
+			// The range allows 2.x, but the installed copy is 1.x.
+			[
+				{
+					"package.json": { dependencies: { "@rolebook/sharing-sqlite": "^1.0.0 || ^2.0.0" } },
+					"node_modules/@rolebook/sharing-sqlite/package.json": {
+						name: "@rolebook/sharing-sqlite",
+						version: "1.2.1",
+					},
+				},
+				"1.2.1",
+			],
+		] as const) {
+			for (const driver of [[], ["--package-manager", "npm"]]) {
+				const cwd = project(files);
+				for (const flag of ["--dry-run", "--install"]) {
+					const result = await init([...args, ...driver, flag], { cwd });
+					expect({ found, code: result.code }).toEqual({ found, code: 2 });
+					expect(result.stderr).toContain(
+						`Cannot scaffold the SQLite executor with @rolebook/sharing-sqlite@${found}`,
+					);
+					expect(result.stderr).toContain("Update @rolebook/sharing-sqlite to ^2.0.0");
+					expect(result.ran).toEqual([]);
+					expect(existsSync(join(cwd, "lib", "authz"))).toBe(false);
+				}
+				expect(JSON.parse(readFileSync(join(cwd, "package.json"), "utf8"))).toEqual(
+					files["package.json"],
+				);
+			}
+		}
+		// A range that allows 2.x is kept as declared; an absent adapter is added at ^2.0.0.
+		for (const range of ["^2.0.0", "^1.0.0 || ^2.0.0"]) {
+			const result = await init([...args, "--dry-run"], {
+				cwd: project({ "package.json": { dependencies: { "@rolebook/sharing-sqlite": range } } }),
+			});
+			expect({ range, code: result.code }).toEqual({ range, code: 0 });
+			expect(adapter(result.json())).toEqual({
+				name: "@rolebook/sharing-sqlite",
+				range,
+				status: "not-installed",
+			});
+		}
+		const installed = await init([...args, "--dry-run"], {
+			cwd: project({
+				"package.json": { dependencies: { "@rolebook/sharing-sqlite": "^1.0.0 || ^2.0.0" } },
+				"node_modules/@rolebook/sharing-sqlite/package.json": {
+					name: "@rolebook/sharing-sqlite",
+					version: "2.0.0",
+				},
+			}),
+		});
+		expect(installed.code).toBe(0);
+		// A spec init cannot judge (a dist-tag, a git URL, a workspace or a file path) and no copy
+		// installed: scaffolded, with a note that the generated code needs a stable 2.x release.
+		for (const spec of [
+			"latest",
+			"github:example/sharing-sqlite#main",
+			"git+https://example.com/sharing-sqlite.git",
+			"workspace:*",
+			"file:../sharing-sqlite",
+		]) {
+			const cwd = project({
+				"package.json": { dependencies: { "@rolebook/sharing-sqlite": spec } },
+			});
+			const result = await init([...args, "--yes"], { cwd });
+			expect({ spec, code: result.code }).toEqual({ spec, code: 0 });
+			const notes: string[] = result.json().notes;
+			expect(notes).toContain(
+				`@rolebook/sharing-sqlite@${spec} in package.json is not a version range init can check, and no copy is installed: the generated SQLite code needs a stable 2.x release of @rolebook/sharing-sqlite (^2.0.0). Make sure it resolves to such a release.`,
+			);
+			expect(adapter(result.json())).toEqual({
+				name: "@rolebook/sharing-sqlite",
+				range: spec,
+				status: "not-installed",
+			});
+			expect(existsSync(join(cwd, "lib", "authz"))).toBe(true);
+			expect(JSON.parse(readFileSync(join(cwd, "package.json"), "utf8"))).toEqual({
+				dependencies: { "@rolebook/sharing-sqlite": spec },
+			});
+		}
+		// The same spec with a 2.x copy installed: the installed copy decides, and there is no note.
+		const tagged = await init([...args, "--dry-run"], {
+			cwd: project({
+				"package.json": { dependencies: { "@rolebook/sharing-sqlite": "latest" } },
+				"node_modules/@rolebook/sharing-sqlite/package.json": {
+					name: "@rolebook/sharing-sqlite",
+					version: "2.0.0",
+				},
+			}),
+		});
+		expect(tagged.code).toBe(0);
+		expect(tagged.json().notes.some((note: string) => note.includes("not a version range"))).toBe(
+			false,
+		);
+		const fresh = await init([...args, "--dry-run"], {
+			cwd: project({ "package.json": { dependencies: {} } }),
+		});
+		expect(fresh.code).toBe(0);
+		expect(adapter(fresh.json())).toEqual({
+			name: "@rolebook/sharing-sqlite",
+			range: "^2.0.0",
+			status: "add",
+		});
+		expect(fresh.json().install.commands[0].args).toContain("@rolebook/sharing-sqlite@^2.0.0");
+	});
+
 	test("every declared @rolebook/* package with a Sharing peer is checked against its floor, whatever the recipe and dependency section", async () => {
 		const sharing = (plan: { dependencies: PlannedPackage[] }) =>
 			plan.dependencies.find((pkg) => pkg.name === "@rolebook/sharing");
@@ -445,10 +957,10 @@ describe("init plans", () => {
 					{ cwd: project(files) },
 				)
 			).json();
-		// Better Auth is outside the custom-auth recipe, yet its declared 1.1.0 only accepts Sharing
-		// 1.x; so do companions no recipe adds (@rolebook/teams, @rolebook/http), in any section.
+		// Server 1.1.0 only accepts Sharing 1.x. Packages outside the recipe can also hold
+		// Sharing back in any section.
 		for (const [manifest, pin] of [
-			[{ dependencies: { "@rolebook/better-auth": "1.1.0" } }, "@rolebook/better-auth@1.1.0"],
+			[{ dependencies: { "@rolebook/server": "1.1.0" } }, "@rolebook/server@1.1.0"],
 			[{ dependencies: { "@rolebook/teams": "^1.0.0" } }, "@rolebook/teams@^1.0.0"],
 			[{ optionalDependencies: { "@rolebook/http": "~1.1.0" } }, "@rolebook/http@~1.1.0"],
 			[{ peerDependencies: { "@rolebook/connector": "1.0.1" } }, "@rolebook/connector@1.0.1"],
@@ -534,10 +1046,15 @@ describe("init plans", () => {
 					floor: true,
 				});
 		}
-		// The floors agree with the ranges a recipe adds.
+		// The floors agree with the ranges a recipe adds; only sharing-sqlite is added at a later
+		// major (2.0.0, whose executor forms the scaffold generates), which also accepts Sharing 2.
 		for (const [name, floor] of Object.entries(SHARING_2_FLOORS))
 			if (Object.hasOwn(PACKAGE_RANGES, name))
-				expect({ name, floor }).toEqual({ name, floor: PACKAGE_RANGES[name] as string });
+				expect({ name, floor }).toEqual({
+					name,
+					floor: name === "@rolebook/sharing-sqlite" ? "^1.2.0" : (PACKAGE_RANGES[name] as string),
+				});
+		expect(PACKAGE_RANGES["@rolebook/sharing-sqlite"]).toBe("^2.0.0");
 	});
 
 	test("Better Auth notes its requirements, and --adapter-tests adds the testkit", async () => {
@@ -548,7 +1065,8 @@ describe("init plans", () => {
 		expect(plan.notes).toEqual([
 			expect.stringContaining("ORM adapters such as Prisma and Drizzle are refused at startup"),
 			"Found prisma: give Better Auth the database connection itself, not an ORM adapter, or Rolebook refuses to start.",
-			"Better Auth on SQLite runs on Bun: Rolebook shares its bun:sqlite Database.",
+			"Better Auth on SQLite runs on Bun: Rolebook checks Better Auth's bun:sqlite Database and opens its own connections to the same file.",
+			expect.stringContaining("same SQLite library instance"),
 		]);
 		expect(plan.devDependencies.at(-1)).toMatchObject({ name: "@rolebook/sharing-testkit" });
 		expect(plan.nextSteps).toContain(
@@ -799,7 +1317,7 @@ describe("package names that are Object.prototype members", () => {
 					["--json", "--dry-run", "--mode", "sharing", "--db", "sqlite", "--auth", "custom"],
 					{
 						cwd: project({
-							"package.json": manifestText(sections, name, ', "@rolebook/better-auth": "1.1.0"'),
+							"package.json": manifestText(sections, name, ', "@rolebook/server": "1.1.0"'),
 						}),
 					},
 				);
@@ -809,7 +1327,7 @@ describe("package names that are Object.prototype members", () => {
 					code: 0,
 					stderr: "",
 				});
-				// The project's own declarations are still read: Better Auth 1.1.0 holds Sharing back.
+				// The project's own declarations are still read: Server 1.1.0 holds Sharing back.
 				const sharing = (result.json().dependencies as PlannedPackage[]).find(
 					(pkg) => pkg.name === "@rolebook/sharing",
 				);

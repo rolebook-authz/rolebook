@@ -62,7 +62,7 @@ runConnectorConformance({
 		return {
 			stop: async () => {
 				await connector.stop();
-				harness.dispose();
+				await harness.dispose();
 			},
 			restart: async () => {
 				await connector.stop();

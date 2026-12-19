@@ -21,7 +21,6 @@ import {
 	applyResourceSharingMigrations,
 	createSqliteSharingAdapter,
 } from "@rolebook/sharing-sqlite";
-import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
 import { createBunSqliteQueryExecutor } from "@rolebook/sharing-sqlite/bun-query";
 import pg from "pg";
 import { captureBinding } from "../src/membership-binding-config.js";
@@ -45,6 +44,7 @@ import {
 } from "../src/membership-reconciliation.js";
 import { resolveTables } from "../src/tables.js";
 import { createScratchDatabase } from "./pg-setup.js";
+import { onRolebookConnection } from "./sqlite-second-connection.js";
 
 const ledger = { deployment: "rb_deployment", families: "rb_family", bindings: "rb_binding" };
 const names = [ledger.deployment, ledger.families, ledger.bindings] as const;
@@ -228,9 +228,8 @@ export async function fixture(
 				`CREATE TABLE ${resource}${type}s (tenant_id ${keyType} NOT NULL,id ${keyType} NOT NULL,version TEXT NOT NULL,PRIMARY KEY(tenant_id,id))`,
 			);
 			if (db)
-				await applyResourceSharingMigrations(
-					createBunSqliteExecutor(db),
-					descriptors[type] as never,
+				await onRolebookConnection(db, (executor) =>
+					applyResourceSharingMigrations(executor, descriptors[type] as never),
 				);
 			if (sql)
 				await applyPostgresMigrations(

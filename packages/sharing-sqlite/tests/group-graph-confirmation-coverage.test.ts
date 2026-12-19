@@ -1,4 +1,3 @@
-import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import type { ResourceRef } from "@rolebook/core";
 import {
@@ -109,7 +108,7 @@ function directory() {
 
 describe("sqlite graph confirmation coverage", () => {
 	test("no control profile and no graph option stays a flat admission", async () => {
-		const executor = createBunSqliteExecutor(new Database(":memory:"));
+		const executor = createBunSqliteExecutor(":memory:");
 		await executor.transaction({ behavior: "immediate" }, async (tx) => {
 			const gate = await admitSqliteGroupGraph(
 				{
@@ -125,10 +124,9 @@ describe("sqlite graph confirmation coverage", () => {
 	});
 
 	test("structural corruption is confirmed once, and a failed confirmation makes no claim", async () => {
-		const database = new Database(":memory:");
+		const executor = createBunSqliteExecutor(":memory:");
 		const tables = hierarchyControlTables();
-		for (const migration of createHierarchyControlMigrations()) database.run(migration.sql);
-		const executor = createBunSqliteExecutor(database);
+		for (const migration of createHierarchyControlMigrations()) await executor.query(migration.sql);
 		const integrity = createSqliteBootstrapIntegrity({
 			controlPrefix: tables.prefix,
 			policyStore: { tablePrefix: "rolebook" },
@@ -288,11 +286,12 @@ describe("sqlite graph confirmation coverage", () => {
 		const authority = getSqliteAdapterAuthority(adapter);
 		if (!authority) throw new Error("adapter authority missing");
 		await confirmAfterGraphCorruption(authority.options, await corrupt(authority));
-		const state = database
-			.query<{ state: string }, [string]>(
+		const [state] = (
+			await executor.query<{ state: string }>(
 				`SELECT state FROM ${quoteIdentifier(["main", tables.groupGraph])} WHERE tenant_id = ?`,
+				[TENANT],
 			)
-			.get(TENANT);
+		).rows;
 		expect(state?.state).toBe("quarantined");
 	});
 
@@ -324,10 +323,9 @@ describe("sqlite graph confirmation coverage", () => {
 	});
 
 	test("expansion selects an inspected member target without treating it as lineage or actor cap", async () => {
-		const database = new Database(":memory:");
+		const executor = createBunSqliteExecutor(":memory:");
 		const tables = hierarchyControlTables();
-		for (const migration of createHierarchyControlMigrations()) database.run(migration.sql);
-		const executor = createBunSqliteExecutor(database);
+		for (const migration of createHierarchyControlMigrations()) await executor.query(migration.sql);
 		const integrity = createSqliteBootstrapIntegrity({
 			controlPrefix: tables.prefix,
 			policyStore: { tablePrefix: "rolebook" },
@@ -456,6 +454,6 @@ describe("sqlite graph confirmation coverage", () => {
 				expandSqliteLineageRead(fullActorContext, tx, TENANT, [ACTOR, ops], kept),
 			).rejects.toMatchObject({ code: "HIERARCHY_UNAVAILABLE", reason: "principal_cap" });
 		});
-		database.close();
+		await executor.close();
 	});
 });

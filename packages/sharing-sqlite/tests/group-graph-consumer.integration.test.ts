@@ -36,6 +36,7 @@ import {
 } from "@rolebook/sharing-sqlite";
 import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
 import { createBunSqliteQueryExecutor } from "@rolebook/sharing-sqlite/bun-query";
+import { sqlExec, sqlRun } from "./support.js";
 
 const tenant = "t-consumer";
 const actor: ResourceRef = { type: "user", id: "ada" };
@@ -123,38 +124,56 @@ async function refused(operation: Promise<unknown>): Promise<unknown> {
 }
 
 test("the public sqlite entry activates a graph facade and binds its configuration digest", async () => {
-	const database = new Database(":memory:");
-	database.exec("PRAGMA foreign_keys=ON");
-	database.exec(`CREATE TABLE project (
+	const database = createBunSqliteExecutor(":memory:");
+	await sqlExec(database, "PRAGMA foreign_keys=ON");
+	await sqlExec(
+		database,
+		`CREATE TABLE project (
   workspace_id TEXT NOT NULL, id TEXT NOT NULL, version TEXT NOT NULL, visibility TEXT NOT NULL,
-  PRIMARY KEY (workspace_id, id))`);
-	database.run(
+  PRIMARY KEY (workspace_id, id))`,
+	);
+	await sqlRun(
+		database,
 		`INSERT INTO project (workspace_id, id, version, visibility) VALUES (?, 'project-a', 'v1', 'private')`,
 		[tenant],
 	);
-	for (const migration of createResourceSharingMigrations(project)) database.exec(migration.sql);
-	for (const migration of createHierarchyControlMigrations()) database.exec(migration.sql);
-	for (const migration of createPolicyStoreMigrations()) database.exec(migration.sql);
-	database.exec(`CREATE TABLE tenant_admin (
+	for (const migration of createResourceSharingMigrations(project))
+		await sqlExec(database, migration.sql);
+	for (const migration of createHierarchyControlMigrations())
+		await sqlExec(database, migration.sql);
+	for (const migration of createPolicyStoreMigrations()) await sqlExec(database, migration.sql);
+	await sqlExec(
+		database,
+		`CREATE TABLE tenant_admin (
   workspace_id TEXT NOT NULL, id TEXT NOT NULL, version TEXT NOT NULL, incarnation TEXT NOT NULL,
-  PRIMARY KEY (workspace_id, id))`);
-	database.run(
+  PRIMARY KEY (workspace_id, id))`,
+	);
+	await sqlRun(
+		database,
 		`INSERT INTO tenant_admin (workspace_id, id, version, incarnation) VALUES (?, 'admin', 'v1', '1')`,
 		[tenant],
 	);
-	database.exec(`CREATE TABLE team (
+	await sqlExec(
+		database,
+		`CREATE TABLE team (
   tenant_id TEXT NOT NULL, id TEXT NOT NULL, incarnation TEXT NOT NULL,
-  PRIMARY KEY (tenant_id, id))`);
-	database.run(
+  PRIMARY KEY (tenant_id, id))`,
+	);
+	await sqlRun(
+		database,
 		`INSERT INTO team (tenant_id, id, incarnation) VALUES (?, 'child', '1'), (?, 'parent', '1'), (?, 'root', '1')`,
 		[tenant, tenant, tenant],
 	);
-	database.exec(`CREATE TABLE identity_projection (
+	await sqlExec(
+		database,
+		`CREATE TABLE identity_projection (
   tenant_id TEXT NOT NULL, subject_type TEXT NOT NULL, id TEXT NOT NULL,
   eligible INTEGER NOT NULL, revision INTEGER NOT NULL,
   assignments TEXT NOT NULL, groups TEXT NOT NULL, attributes TEXT NOT NULL,
-  expires_at INTEGER, PRIMARY KEY (tenant_id, subject_type, id))`);
-	database.run(
+  expires_at INTEGER, PRIMARY KEY (tenant_id, subject_type, id))`,
+	);
+	await sqlRun(
+		database,
 		`INSERT INTO identity_projection (tenant_id, subject_type, id, eligible, revision, assignments, groups, attributes, expires_at)
 VALUES (?, 'user', 'ada', 1, 1, ?, '[]', '{}', NULL)`,
 		[
@@ -168,7 +187,7 @@ VALUES (?, 'user', 'ada', 1, 1, ?, '[]', '{}', NULL)`,
 			]),
 		],
 	);
-	const executor = createBunSqliteExecutor(database);
+	const executor = database;
 	await applyPolicyCatalogRegistration(executor, {
 		policyStore: { tablePrefix: "rolebook" },
 		controlPrefixes: ["rolebook_control"],
@@ -331,7 +350,7 @@ VALUES (?, 'user', 'ada', 1, 1, ?, '[]', '{}', NULL)`,
 		[tenant],
 	);
 	expect(state.rows[0]?.state).toBe("quarantined");
-	database.close();
+	await database.close();
 });
 
 const workerDirectories: string[] = [];

@@ -3,7 +3,6 @@
  * changed (sharing.inheritance/1). No database work happens here: everything is decided at
  * configuration time.
  */
-import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { definePolicy } from "@rolebook/core";
 import {
@@ -63,7 +62,7 @@ function setup(
 		readonly bootstrapTable?: string;
 	} = {},
 ) {
-	const executor = createBunSqliteExecutor(new Database(":memory:"));
+	const executor = createBunSqliteExecutor(":memory:");
 	const projection = createSqliteLocalIdentityProjection({ table: "identity_projection" });
 	const adapter = (type: string) =>
 		createSqliteSharingAdapter({

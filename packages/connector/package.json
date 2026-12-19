@@ -43,6 +43,7 @@
 		"@rolebook/sharing": "workspace:*",
 		"@rolebook/sharing-sqlite": "workspace:*",
 		"@rolebook/sharing-postgres": "workspace:*",
+		"better-sqlite3": "13.2.0",
 		"pg": "^8.23.1",
 		"@types/pg": "^8.23.1"
 	},

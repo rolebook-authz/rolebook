@@ -19,7 +19,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConsistencyUnavailableError } from "@rolebook/sharing";
 import { applyResourceSharingMigrations } from "@rolebook/sharing-sqlite";
-import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
 import { RolebookConfigurationError } from "../src/errors.js";
 import type { InspectionSqliteDatabase } from "../src/membership-inspection.js";
 import {
@@ -27,6 +26,7 @@ import {
 	type RegistrationInspection,
 } from "../src/membership-registration-inspection.js";
 import { resolveTables } from "../src/tables.js";
+import { onRolebookConnection, temporaryDatabasePath } from "./sqlite-second-connection.js";
 
 const sqlite = { tables: resolveTables(undefined), dialect: "sqlite" as const };
 
@@ -142,16 +142,17 @@ function open(settings: Open = {}): Database {
 
 /** Real adapter migrations of `count` families (no source or ledger table anywhere). */
 async function migrated(count = 2, settings: Open = {}): Promise<Database> {
-	const db = open(settings);
-	// The adapter migrates a file database only in WAL mode.
-	if (settings.path !== undefined) db.exec("PRAGMA journal_mode = WAL");
-	const executor = createBunSqliteExecutor(db);
-	for (const type of types(count)) {
+	// A file, so Rolebook's executor can open its own connection to it.
+	const db = open({ ...settings, path: settings.path ?? temporaryDatabasePath() });
+	for (const type of types(count))
 		db.exec(
 			`CREATE TABLE "${type}s" (tenant_id TEXT NOT NULL, id TEXT NOT NULL, version INTEGER NOT NULL, PRIMARY KEY (tenant_id, id))`,
 		);
-		await applyResourceSharingMigrations(executor, descriptor(type) as never);
-	}
+	// The executor puts the file in WAL, which the adapter's migrations require.
+	await onRolebookConnection(db, async (executor) => {
+		for (const type of types(count))
+			await applyResourceSharingMigrations(executor, descriptor(type) as never);
+	});
 	return db;
 }
 
@@ -373,14 +374,15 @@ describe("real adapter migrations", () => {
 			},
 			sqlite,
 		);
-		const db = open();
-		const executor = createBunSqliteExecutor(db);
-		for (const name of names) {
+		const db = open({ path: temporaryDatabasePath() });
+		for (const name of names)
 			db.exec(
 				`CREATE TABLE "${name}s" (tenant_id TEXT NOT NULL, id TEXT NOT NULL, version INTEGER NOT NULL, PRIMARY KEY (tenant_id, id))`,
 			);
-			await applyResourceSharingMigrations(executor, descriptors[name] as never);
-		}
+		await onRolebookConnection(db, async (executor) => {
+			for (const name of names)
+				await applyResourceSharingMigrations(executor, descriptors[name] as never);
+		});
 		expect(await reason(db, inspection)).toBe("match");
 	});
 });

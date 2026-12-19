@@ -65,11 +65,13 @@ export async function runDocumentWorkload(driver: "bun" | "libsql" = "bun"): Pro
 	const path = join(directory, "workload.sqlite");
 	const db = new Database(path);
 	const client = driver === "libsql" ? createClient({ url: `file:${path}` }) : undefined;
+	let owned: ReturnType<typeof createBunSqliteExecutor> | undefined;
 	try {
 		db.exec(
 			"PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=0",
 		);
-		const executor = client ? createLibsqlExecutor(client) : createBunSqliteExecutor(db);
+		owned = client ? undefined : createBunSqliteExecutor(path);
+		const executor = client ? createLibsqlExecutor(client) : (owned as NonNullable<typeof owned>);
 		await executor.query("PRAGMA foreign_keys=ON");
 		await executor.query("PRAGMA synchronous=FULL");
 		await executor.query("PRAGMA busy_timeout=0");
@@ -548,6 +550,7 @@ export async function runDocumentWorkload(driver: "bun" | "libsql" = "bun"): Pro
 		};
 	} finally {
 		client?.close();
+		await owned?.close();
 		db.close();
 		rmSync(directory, { recursive: true, force: true });
 	}

@@ -63,6 +63,7 @@ import {
 } from "../src/local-identity-projection.js";
 import { applyPolicyCatalogRegistration } from "../src/policy-catalog.js";
 import { createSqlitePolicyFence } from "../src/policy-store.js";
+import { retainedHandleForFaultInjection } from "./fixtures/retained-handle.mjs";
 import { governanceExecutionKey, governanceRequestIds } from "./governance-request-fixture.js";
 import { hierarchyFamily } from "./support.js";
 
@@ -296,13 +297,12 @@ function open(driver: "bun" | "libsql" | "worker", path: string) {
 		return { executor, close: async () => executor.close() };
 	}
 	if (driver === "bun") {
+		// Fault injection: tests trace the executor's statements (traceBun) through a handle they
+		// keep (see retained-handle.mjs).
 		const database = new Database(path);
 		database.exec("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=0");
-		return {
-			executor: createBunSqliteExecutor(database),
-			database,
-			close: async () => database.close(),
-		};
+		const executor = createBunSqliteExecutor(() => retainedHandleForFaultInjection(database));
+		return { executor, database, close: () => executor.close() };
 	}
 	const client = createClient({ url: `file:${path}` });
 	return { executor: createLibsqlExecutor(client), close: async () => client.close() };

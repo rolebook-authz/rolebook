@@ -1379,7 +1379,7 @@ describe("the SQL state store", () => {
 			await expect(guardrails.load()).rejects.toThrow("Invalid stored state");
 			expect(() => guardrails.current()).toThrow("Guardrails are not loaded");
 		} finally {
-			harness.dispose();
+			await harness.dispose();
 		}
 	});
 });

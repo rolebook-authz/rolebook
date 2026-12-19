@@ -1,6 +1,6 @@
 /**
  * The deliberately small SQL boundary used by this package. Drivers adapt their query API here;
- * the sharing package never imports a SQLite driver. Statements use anonymous `?` parameters, one
+ * the core adapter works with any matching executor. Statements use anonymous `?` parameters, one
  * statement per call, so bun:sqlite, better-sqlite3, node:sqlite, and libSQL all accept them.
  */
 import {
@@ -10,8 +10,9 @@ import {
 } from "@rolebook/sharing/internal/transaction-runtime";
 import * as runtimeExports from "@rolebook/sharing/internal/transaction-runtime";
 import { attestedWorkerTransaction } from "./bun-query-executor.js";
+import { SqliteStatementInputError } from "./statement-input.js";
 
-export type SqlValue = string | number | bigint | null | Uint8Array;
+export type SqlValue = string | number | bigint | boolean | null | Uint8Array;
 export type SqlRow = Readonly<Record<string, unknown>>;
 
 export interface SqlResult<TRow extends SqlRow = SqlRow> {
@@ -260,6 +261,19 @@ function busyErrorShape(error: object): boolean {
 const MAX_CAUSE_DEPTH = 8;
 
 /**
+ * Error codes whose operation may have left work saved, or whose executor refuses to run anything
+ * further: retrying could only repeat saved work or fail again.
+ */
+const NEVER_RETRIED_CODES: ReadonlySet<unknown> = new Set([
+	"COMMIT_OUTCOME_UNKNOWN",
+	"SQLITE_TRANSACTION_ENDED",
+	"SQLITE_CLEANUP_FAILED",
+	"SQLITE_EXECUTOR_RETIRED",
+	"SQLITE_FOREIGN_TRANSACTION",
+	"SQLITE_TRANSACTION_STATE_UNKNOWN",
+]);
+
+/**
  * Whether a driver error means another connection holds the write lock (`SQLITE_BUSY` and its
  * extended codes) or a shared-cache table lock (`SQLITE_LOCKED_SHAREDCACHE`). Safe to retry only
  * when the operation is idempotent. A plain `SQLITE_LOCKED` is not retried: outside shared cache it
@@ -267,21 +281,35 @@ const MAX_CAUSE_DEPTH = 8;
  * reads), which waiting cannot resolve. Recognizes bun:sqlite, better-sqlite3, and libSQL (`code:
  * "SQLITE_BUSY"`), node:sqlite (`code: "ERR_SQLITE_ERROR"` with numeric `errcode`), and numeric
  * `rawCode`/`extendedCode` result codes. An executor built on an ORM may wrap the driver error as
- * `cause`, so the `cause` chain is walked too: at most `MAX_CAUSE_DEPTH` links, and never twice
- * through one object, so a cyclic chain ends like any other.
+ * `cause`, so the `cause` chain is walked too, to its end: the answer is "retryable" only when the
+ * walk reaches the end within `MAX_CAUSE_DEPTH` causes with a busy error and no terminal one on
+ * the way. A busy error wrapped around a terminal one, or the other way round, is not retried, and
+ * neither is a chain the bound cuts short or a cyclic chain: a terminal error past the walk
+ * cannot be ruled out.
  */
 export function isRetryableBusyError(error: unknown): boolean {
 	const seen = new Set<object>();
 	let current: unknown = error;
+	let busy = false;
 	for (let depth = 0; depth <= MAX_CAUSE_DEPTH; depth += 1) {
-		if (!current || typeof current !== "object" || seen.has(current)) return false;
+		// The end of the chain, reached within the bound with no terminal error: the answer stands.
+		if (!current || (typeof current !== "object" && typeof current !== "function")) return busy;
+		// A cycle has no end, so a terminal error further on cannot be ruled out: never retried.
+		if (seen.has(current)) return false;
 		seen.add(current);
 		const { MembershipBridgeError } = runtimeExports as Partial<typeof runtimeExports>;
 		if (MembershipBridgeError && current instanceof MembershipBridgeError) return false;
-		if ("code" in current && current.code === "COMMIT_OUTCOME_UNKNOWN") return false;
-		if (busyErrorShape(current)) return true;
+		// An unknown commit outcome, a transaction ended outside the executor, a failed cleanup, a
+		// retired executor and an unreadable transaction state. SQLite's own error after it rolled
+		// the transaction back by itself is classified as usual: the executor stays usable and a
+		// retry begins a new transaction.
+		if ("code" in current && NEVER_RETRIED_CODES.has(current.code)) return false;
+		if (busyErrorShape(current)) busy = true;
 		current = (current as { readonly cause?: unknown }).cause;
 	}
+	if (!current || (typeof current !== "object" && typeof current !== "function")) return busy;
+	// The bound cut the chain short: a terminal error further down cannot be ruled out, so it is
+	// never retried, busy or not.
 	return false;
 }
 
@@ -332,6 +360,7 @@ export const TRANSACTION_CONTROL_KEYWORDS = [
 export const TRANSACTION_CONTROL = leadingKeywordPattern(TRANSACTION_CONTROL_KEYWORDS);
 
 export function assertNotTransactionControl(sql: string): void {
+	if (typeof sql !== "string") throw new SqliteStatementInputError("The SQL text must be a string");
 	if (TRANSACTION_CONTROL.test(sql)) {
 		throw new Error(
 			"Transaction-control statements cannot run inside a managed SQLite transaction",
@@ -359,11 +388,20 @@ function guardedTransaction(
 	transaction: ParameterizedSqliteExecutor,
 	assertOpen?: () => void,
 ): ParameterizedSqliteExecutor {
-	return Object.freeze({
+	let refusal: { error: unknown } | undefined;
+	const scoped = Object.freeze({
 		// Async, so a refused statement rejects like any other query instead of throwing in place.
 		query: async (sql: string, values?: readonly SqlValue[]) => {
 			assertOpen?.();
-			assertNotTransactionControl(sql);
+			if (refusal) throw refusal.error;
+			try {
+				assertNotTransactionControl(sql);
+			} catch (error) {
+				// This refusal never reaches the driver, so record it on the attempt here.
+				refusal = { error };
+				poisonScopedTransaction(scoped, error);
+				throw error;
+			}
 			return transaction.query(sql, values);
 		},
 		async transaction<T>(
@@ -374,6 +412,7 @@ function guardedTransaction(
 			return transaction.transaction(options, run);
 		},
 	}) as ParameterizedSqliteExecutor;
+	return scoped;
 }
 
 /**

@@ -1,4 +1,3 @@
-import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import type { ResourceRef } from "@rolebook/core";
 import { createBunSqliteExecutor } from "../src/bun.js";
@@ -49,10 +48,9 @@ function context(source: SqliteGroupDirectory, tables = hierarchyControlTables()
 
 describe("sqlite group graph fence coverage", () => {
 	test("a share lock reads each direct endpoint, and a missing team is unavailable", async () => {
-		const database = new Database(":memory:");
+		const executor = createBunSqliteExecutor(":memory:");
 		const tables = hierarchyControlTables();
-		for (const migration of createHierarchyControlMigrations()) database.run(migration.sql);
-		const executor = createBunSqliteExecutor(database);
+		for (const migration of createHierarchyControlMigrations()) await executor.query(migration.sql);
 		const live = directory(true);
 		const bound = context(live, tables);
 		await executor.transaction({ behavior: "immediate" }, async (tx) => {
@@ -93,6 +91,6 @@ describe("sqlite group graph fence coverage", () => {
 				reason: "profile_unbound",
 			});
 		});
-		database.close();
+		await executor.close();
 	});
 });

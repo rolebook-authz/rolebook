@@ -1,4 +1,3 @@
-import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { PGlite } from "@electric-sql/pglite";
 import type { ResourceRef } from "@rolebook/core";
@@ -16,6 +15,7 @@ import { TeamDirectoryError, resolveTeamLineage, withTeamLineage } from "../src/
 import { nestedTeamRefsFromIds } from "../src/nested-directory.js";
 import { createPostgresTeamLineageDirectory, DEFAULT_SQL_TEAM_TABLES } from "../src/sql.js";
 import { createSqliteTeamLineageDirectory } from "../src/sqlite.js";
+import { sqlRun } from "./sqlite-statements.js";
 import { pgliteExecutor } from "./support.js";
 
 const tenantId = "tenantgraph";
@@ -337,18 +337,18 @@ describe("withTeamLineage", () => {
 
 describe("team lineage directories", () => {
 	test("sqlite and postgres directories read the current row", async () => {
-		const sqlite = new Database(":memory:");
-		sqlite.run("CREATE TABLE team (tenant_id TEXT, id TEXT, incarnation TEXT)");
-		sqlite.run("CREATE TABLE team_member (tenant_id TEXT, team_id TEXT, user_id TEXT)");
-		sqlite.run("INSERT INTO team VALUES ('tenantgraph', 'child', '7')");
-		sqlite.run("INSERT INTO team_member VALUES ('tenantgraph', 'child', 'ada')");
+		const sqlite = createBunSqliteExecutor(":memory:");
+		await sqlRun(sqlite, "CREATE TABLE team (tenant_id TEXT, id TEXT, incarnation TEXT)");
+		await sqlRun(sqlite, "CREATE TABLE team_member (tenant_id TEXT, team_id TEXT, user_id TEXT)");
+		await sqlRun(sqlite, "INSERT INTO team VALUES ('tenantgraph', 'child', '7')");
+		await sqlRun(sqlite, "INSERT INTO team_member VALUES ('tenantgraph', 'child', 'ada')");
 		const sqliteDirectory = createSqliteTeamLineageDirectory({
 			teamTable: "team",
 			memberTable: "team_member",
 			identityStability: "registry_incarnation",
 			incarnationColumn: "incarnation",
 		});
-		const sqliteExecutor = createBunSqliteExecutor(sqlite);
+		const sqliteExecutor = sqlite;
 		expect(
 			(
 				await sqliteDirectory.readDirectTeams({
@@ -408,22 +408,24 @@ describe("team lineage directories", () => {
 			incarnation: "7",
 		});
 		await database.close();
-		sqlite.close();
+		await sqlite.close();
 		const root = await Bun.file(new URL("../src/index.ts", import.meta.url)).text();
 		expect(root.includes("@rolebook/sharing-sqlite")).toBe(false);
 	});
 
 	test("classifies 65 direct teams and malformed registry ids, and leaves driver failures unchanged", async () => {
 		const malformedId = "x".repeat(129);
-		const sqlite = new Database(":memory:");
-		sqlite.run("CREATE TABLE team (tenant_id TEXT, id TEXT, incarnation TEXT)");
-		sqlite.run("CREATE TABLE team_member (tenant_id TEXT, team_id TEXT, user_id TEXT)");
-		const insert = sqlite.prepare("INSERT INTO team VALUES ('tenantgraph', ?, '1')");
-		const member = sqlite.prepare("INSERT INTO team_member VALUES ('tenantgraph', ?, 'ada')");
+		const sqlite = createBunSqliteExecutor(":memory:");
+		await sqlRun(sqlite, "CREATE TABLE team (tenant_id TEXT, id TEXT, incarnation TEXT)");
+		await sqlRun(sqlite, "CREATE TABLE team_member (tenant_id TEXT, team_id TEXT, user_id TEXT)");
+		const insert = (id: string) =>
+			sqlRun(sqlite, "INSERT INTO team VALUES ('tenantgraph', ?, '1')", id);
+		const member = (id: string) =>
+			sqlRun(sqlite, "INSERT INTO team_member VALUES ('tenantgraph', ?, 'ada')", id);
 		for (let index = 0; index < 64; index += 1) {
 			const id = `t${index.toString().padStart(2, "0")}`;
-			insert.run(id);
-			member.run(id);
+			await insert(id);
+			await member(id);
 		}
 		const sqliteDirectory = createSqliteTeamLineageDirectory({
 			teamTable: "team",
@@ -431,19 +433,19 @@ describe("team lineage directories", () => {
 			identityStability: "registry_incarnation",
 			incarnationColumn: "incarnation",
 		});
-		const sqliteExecutor = createBunSqliteExecutor(sqlite);
+		const sqliteExecutor = sqlite;
 		expect(
 			await sqliteDirectory.readDirectTeams({ executor: sqliteExecutor, tenantId, subject: actor }),
 		).toHaveLength(64);
-		insert.run("t64");
-		member.run("t64");
+		await insert("t64");
+		await member("t64");
 		await expect(
 			sqliteDirectory.readDirectTeams({ executor: sqliteExecutor, tenantId, subject: actor }),
 		).rejects.toMatchObject({ code: "HIERARCHY_UNAVAILABLE", reason: "principal_cap" });
-		sqlite.run("DELETE FROM team_member");
-		sqlite.run("DELETE FROM team");
-		insert.run(malformedId);
-		member.run(malformedId);
+		await sqlRun(sqlite, "DELETE FROM team_member");
+		await sqlRun(sqlite, "DELETE FROM team");
+		await insert(malformedId);
+		await member(malformedId);
 		await expect(
 			sqliteDirectory.readDirectTeams({ executor: sqliteExecutor, tenantId, subject: actor }),
 		).rejects.toMatchObject({ code: "HIERARCHY_UNAVAILABLE", reason: "registry_unavailable" });
@@ -512,7 +514,7 @@ describe("team lineage directories", () => {
 			}),
 		).rejects.toBe(postgresDriver);
 		await database.close();
-		sqlite.close();
+		await sqlite.close();
 	});
 
 	test("passes an unrelated team-directory error through without relabeling it", () => {

@@ -6,13 +6,13 @@ import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { HierarchyUnavailableError } from "@rolebook/sharing";
+import { createBunSqliteExecutor } from "../src/bun.js";
 import {
 	createSqliteMembershipEligibilityFence,
 	createSqliteSharingAdapter,
 } from "../src/index.js";
 import { sqliteAdapterContractFactory } from "./adapter-contract-fixture.js";
 import {
-	bunExecutor,
 	ContractClock,
 	contractSharing,
 	contractTenant,
@@ -41,10 +41,8 @@ async function committedOnFile() {
 	const directory = temporaryDirectory();
 	cleanup.push(() => directory.dispose());
 	const path = join(directory.path, "sharing.sqlite");
-	const writer = new Database(path);
-	cleanup.push(() => writer.close());
-	writer.exec("PRAGMA journal_mode = WAL");
-	const executor = bunExecutor(writer);
+	const executor = createBunSqliteExecutor(path);
+	cleanup.push(() => executor.close());
 	const fixture = await sqliteAdapterContractFactory(async () => executor).create();
 	await fixture.seed();
 	const applied = await fixture.sharing
@@ -57,10 +55,11 @@ async function committedOnFile() {
 describe("SQLite execution lookup", () => {
 	test("reads on a read-only connection, where the replay read cannot run", async () => {
 		const { path } = await committedOnFile();
-		const reader = new Database(path, { readonly: true });
+		// A read-only connection is setup the path form does not cover: the factory opens it.
+		const reader = createBunSqliteExecutor(() => new Database(path, { readonly: true }));
 		cleanup.push(() => reader.close());
 		const adapter = createSqliteSharingAdapter({
-			executor: bunExecutor(reader),
+			executor: reader,
 			resource,
 			clock: new ContractClock(),
 			lockEligibleSubjects: async () => true,
@@ -81,10 +80,11 @@ describe("SQLite execution lookup", () => {
 
 	test("answers an actor without access the same for a recorded and an unused key on a read-only connection", async () => {
 		const { path } = await committedOnFile();
-		const reader = new Database(path, { readonly: true });
+		// A read-only connection is setup the path form does not cover: the factory opens it.
+		const reader = createBunSqliteExecutor(() => new Database(path, { readonly: true }));
 		cleanup.push(() => reader.close());
 		const adapter = createSqliteSharingAdapter({
-			executor: bunExecutor(reader),
+			executor: reader,
 			resource,
 			clock: new ContractClock(),
 			lockEligibleSubjects: createSqliteMembershipEligibilityFence({

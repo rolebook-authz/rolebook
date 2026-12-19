@@ -209,12 +209,34 @@ export function createQueryWorkerSession(
 		};
 	}
 	const database = provisioned.database;
-	let active: { readonly token: string; readonly lease: boolean } | undefined;
+	let active: { readonly token: string; readonly lease: boolean; rolledBack: boolean } | undefined;
 
+	// Only the first observation counts. A known mismatch can be reported to the parent;
+	// an unreadable flag has no protocol representation and takes the worker-loss path.
+	let stoppedAt: boolean | "unreadable" | undefined;
+	const inTransaction = (expected?: boolean): boolean => {
+		if (stoppedAt !== undefined) throw new Error("The SQLite worker lost its transaction state");
+		try {
+			const open = database.inTransaction;
+			if (typeof open !== "boolean") throw new TypeError("SQLite inTransaction must be a boolean");
+			if (expected !== undefined && open !== expected) stoppedAt = open;
+			return open;
+		} catch (error) {
+			stoppedAt = "unreadable";
+			throw error;
+		}
+	};
+
+	const fail = (
+		id: number | null,
+		error: QueryWorkerError,
+		expected = active && !active.rolledBack,
+	): string => {
+		const open = inTransaction(expected);
+		return encodeFailure(id, stoppedAt === undefined ? error : STATE_ERROR, open);
+	};
 	const respond = (id: number, result: EncodedQueryResult): string =>
-		encodeSuccess(id, result) ?? encodeFailure(id, { type: "too_large" }, database.inTransaction);
-	const fail = (id: number, error: QueryWorkerError): string =>
-		encodeFailure(id, error, database.inTransaction);
+		encodeSuccess(id, result) ?? fail(id, { type: "too_large" }, active?.rolledBack === false);
 
 	/** Leave read-only mode after a lease. False when the connection could not be reset. */
 	const endLease = (): boolean => {
@@ -235,7 +257,8 @@ export function createQueryWorkerSession(
 	};
 
 	const begin = (id: number, token: string, mode: "immediate" | "deferred" | "lease"): string => {
-		if (active || database.inTransaction) return fail(id, STATE_ERROR);
+		if (active) return fail(id, STATE_ERROR);
+		if (inTransaction(false)) return encodeFailure(id, STATE_ERROR, true);
 		const lease = mode === "lease";
 		// A lease is read-only for its whole life: SQLite refuses every write while query_only is on.
 		if (lease) {
@@ -256,25 +279,39 @@ export function createQueryWorkerSession(
 			return !lease || endLease() ? fail(id, workerError(error)) : fail(id, STATE_ERROR);
 		}
 		try {
-			if (!database.inTransaction) throw STATE_ERROR;
+			if (!inTransaction(true)) return encodeFailure(id, STATE_ERROR, false);
 			// The first statement of every transaction: it opens the file snapshot before anything
 			// else reads, and reloads a schema another connection changed.
 			run(database, SCHEMA_SNAPSHOT_SQL);
+			if (!inTransaction(true)) return encodeFailure(id, STATE_ERROR, false);
 			// The production executor already checked the timeout before BEGIN. Recheck
 			// here as well so even a custom host cannot expose a drifted transaction.
-			if (mode === "immediate" && readSetting(database, "PRAGMA busy_timeout") !== 0)
-				throw STATE_ERROR;
-			if (!database.inTransaction) throw STATE_ERROR;
+			if (mode === "immediate") {
+				if (readSetting(database, "PRAGMA busy_timeout") !== 0) throw STATE_ERROR;
+				if (!inTransaction(true)) return encodeFailure(id, STATE_ERROR, false);
+			}
 		} catch (error) {
-			try {
-				if (database.inTransaction) run(database, "ROLLBACK");
-			} catch {
-				// Reported through inTransaction below.
+			if (stoppedAt === "unreadable") throw error;
+			// A settings mismatch follows a successful read. Only a failed SQL statement
+			// can account for SQLite rolling back the transaction itself.
+			if (inTransaction(error === STATE_ERROR ? true : undefined)) {
+				try {
+					run(database, "ROLLBACK");
+				} catch (rollback) {
+					// Even a ROLLBACK that ended the transaction can throw. The parent
+					// must learn of that failure before considering a retry of the snapshot.
+					return fail(id, {
+						type: "cleanup",
+						original: captureSqlError(error),
+						rollback: captureSqlError(rollback),
+					});
+				}
+				if (inTransaction(false)) return encodeFailure(id, captureSqlError(error), true);
 			}
 			if (lease && !endLease()) return fail(id, STATE_ERROR);
-			return fail(id, error === STATE_ERROR ? STATE_ERROR : workerError(error));
+			return encodeFailure(id, error === STATE_ERROR ? STATE_ERROR : workerError(error), false);
 		}
-		active = { token, lease };
+		active = { token, lease, rolledBack: false };
 		return respond(id, EMPTY_RESULT);
 	};
 
@@ -286,31 +323,37 @@ export function createQueryWorkerSession(
 	): string => {
 		if (active?.token !== token) return fail(id, TOKEN_ERROR);
 		// A transaction SQLite already rolled back must never run a statement in autocommit.
-		if (!database.inTransaction) return fail(id, STATE_ERROR);
+		if (active.rolledBack) return fail(id, STATE_ERROR);
+		if (!inTransaction(true)) return encodeFailure(id, STATE_ERROR, false);
 		let result: EncodedQueryResult;
 		try {
 			result = execute(database, sql, values);
 		} catch (error) {
-			return fail(id, workerError(error));
+			// SQLite can roll the transaction back itself as a statement fails (6c). This is
+			// the only case in which rollback can confirm success without sending ROLLBACK.
+			const open = inTransaction();
+			active.rolledBack = !open;
+			return encodeFailure(id, workerError(error), open);
 		}
-		if (
-			active?.token !== token ||
-			!database.inTransaction ||
-			(active.lease && !leaseStillReadOnly())
-		)
-			return fail(id, STATE_ERROR);
+		if (active?.token !== token) return fail(id, STATE_ERROR);
+		if (!inTransaction(true)) return encodeFailure(id, STATE_ERROR, false);
+		if (active.lease && !leaseStillReadOnly()) return fail(id, STATE_ERROR);
 		return respond(id, result);
 	};
 
 	const commit = (id: number, token: string): string => {
 		if (active?.token !== token) return fail(id, TOKEN_ERROR);
-		if (active.lease || !database.inTransaction) return fail(id, STATE_ERROR);
+		if (active.lease || active.rolledBack) return fail(id, STATE_ERROR);
+		// Preserve the observed flag in the reply. A second read could turn a
+		// pre-COMMIT refusal into an ambiguous outcome or hide one after COMMIT.
+		if (!inTransaction(true)) return encodeFailure(id, STATE_ERROR, false);
 		try {
 			run(database, "COMMIT");
-			if (database.inTransaction) return fail(id, STATE_ERROR);
+			if (inTransaction(false)) return encodeFailure(id, STATE_ERROR, true);
 		} catch (error) {
-			if (!database.inTransaction) active = undefined;
-			return fail(id, workerError(error));
+			const open = inTransaction();
+			if (!open) active = undefined;
+			return encodeFailure(id, workerError(error), open);
 		}
 		active = undefined;
 		return respond(id, EMPTY_RESULT);
@@ -318,16 +361,16 @@ export function createQueryWorkerSession(
 
 	const rollback = (id: number, token: string): string => {
 		if (active?.token !== token) return fail(id, TOKEN_ERROR);
-		let failure: QueryWorkerError = STATE_ERROR;
-		if (database.inTransaction) {
+		if (!active.rolledBack) {
+			if (!inTransaction(true)) return encodeFailure(id, STATE_ERROR, false);
 			try {
 				run(database, "ROLLBACK");
 			} catch (error) {
-				failure = workerError(error);
+				return encodeFailure(id, workerError(error), inTransaction(true));
 			}
 		}
-		if (database.inTransaction) return fail(id, failure);
-		if (active.lease && !endLease()) return fail(id, STATE_ERROR);
+		if (inTransaction(false)) return encodeFailure(id, STATE_ERROR, true);
+		if (active.lease && !endLease()) return fail(id, STATE_ERROR, false);
 		active = undefined;
 		return respond(id, EMPTY_RESULT);
 	};
@@ -335,29 +378,27 @@ export function createQueryWorkerSession(
 	const autocommitQuery = (id: number, sql: string, values: readonly SqlValue[]): string => {
 		// No caller interleaves with a transaction in progress.
 		if (active) return fail(id, TOKEN_ERROR);
-		if (database.inTransaction) return fail(id, STATE_ERROR);
-		let response: string;
+		if (inTransaction(false)) return encodeFailure(id, STATE_ERROR, true);
+		let result: EncodedQueryResult;
 		try {
-			response = respond(id, execute(database, sql, values));
+			result = execute(database, sql, values);
 		} catch (error) {
-			response = fail(id, workerError(error));
+			return fail(id, workerError(error), false);
 		}
-		if (!database.inTransaction) return response;
-		// The parent refuses transaction control here; a statement that still left a transaction
-		// open is rolled back and reported, and the parent retires this worker.
-		try {
-			run(database, "ROLLBACK");
-		} catch {
-			// Reported through inTransaction.
-		}
-		return fail(id, STATE_ERROR);
+		// A standalone query has no transaction token. We cannot establish ownership
+		// of an unexpected transaction, so leave it alone and let the parent discard us.
+		return inTransaction(false) ? encodeFailure(id, STATE_ERROR, true) : respond(id, result);
 	};
 
 	return {
 		readyMessage: encodeReady(),
 		handle(raw: unknown): string {
+			if (stoppedAt === "unreadable")
+				throw new Error("The SQLite worker lost its transaction state");
 			const request = decodeWorkerRequest(raw);
-			if (!request) return encodeFailure(null, PROTOCOL_ERROR, database.inTransaction);
+			if (stoppedAt !== undefined)
+				return encodeFailure(request?.id ?? null, STATE_ERROR, stoppedAt);
+			if (!request) return fail(null, PROTOCOL_ERROR);
 			switch (request.op) {
 				case "query":
 					return autocommitQuery(request.id, request.sql, request.values);

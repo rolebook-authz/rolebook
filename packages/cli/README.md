@@ -82,6 +82,12 @@ The SQL adapter is `@rolebook/sharing-postgres` with `pg`, or `@rolebook/sharing
 `@rolebook/react` (and `nanostores` for Better Auth). `@rolebook/cli` is always a dev dependency, and
 `--adapter-tests` adds `@rolebook/sharing-testkit`.
 
+For [SQLite setup and compatible package versions](https://rolebook.dev/docs/cli#set-up-a-project),
+use separate connections through one SQLite library instance per file in each process.
+When using better-sqlite3 or node:sqlite, adapt the generated database module to the matching
+driver before running it. Mixing drivers can produce stale reads. The libSQL recipe requires a
+local file and `@libsql/client` 0.17.x.
+
 The sharing files go in `src/authz/` (or `lib/authz/`): `policy.ts`, `resources.ts` (the browser-safe
 catalog), `env.ts` (required settings fail closed), `database.ts`, `sharing.ts`, `migrate.ts`, and per
 recipe:

@@ -24,6 +24,7 @@ import {
 	createSqliteSharingAdapter,
 	type ParameterizedSqliteExecutor,
 } from "../src/index.js";
+import { retainedHandleForFaultInjection } from "./fixtures/retained-handle.mjs";
 import { governanceRequestIds } from "./governance-request-fixture.js";
 import { APPLICATION_SCHEMA, resource } from "./support.js";
 
@@ -409,7 +410,10 @@ test("sqlite governed apply acquires R then G then E then request then outcome",
 	};
 	opened.database.prepare = prepare;
 	opened.database.query = query;
-	const executor = createBunSqliteExecutor(opened.database);
+	const executor = createBunSqliteExecutor(
+		// Fault injection: the test keeps the handle (see retained-handle.mjs).
+		() => retainedHandleForFaultInjection(opened.database),
+	);
 	try {
 		const { ownerGovernance, carolGovernance, incarnation, ids } = await harness(executor);
 		const requestId = ids("order");

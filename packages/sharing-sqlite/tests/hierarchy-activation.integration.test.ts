@@ -134,9 +134,8 @@ function databaseFile() {
 
 function open(driver: "bun" | "libsql", path: string) {
 	if (driver === "bun") {
-		const database = new Database(path);
-		database.exec("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=0");
-		return { executor: createBunSqliteExecutor(database), close: async () => database.close() };
+		const executor = createBunSqliteExecutor(path);
+		return { executor, close: () => executor.close() };
 	}
 	const client = createClient({ url: `file:${path}` });
 	return { executor: createLibsqlExecutor(client), close: async () => client.close() };

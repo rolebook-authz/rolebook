@@ -1,5 +1,5 @@
-import type { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import type { OwnedExecutor } from "../src/bun.js";
 import {
 	applyResourceSharingMigrations,
 	createResourceSharingMigrations,
@@ -10,9 +10,12 @@ import {
 import {
 	APPLICATION_SCHEMA,
 	applyStatements,
-	bunExecutor,
-	memoryDatabase,
+	memoryExecutor,
 	resource,
+	sqlAll,
+	sqlExec,
+	sqlGet,
+	sqlRun,
 } from "./support.js";
 
 /*
@@ -21,19 +24,20 @@ import {
  * on a real bun:sqlite database and checks both the error and that nothing was changed.
  */
 
-function migrated(): {
-	readonly database: Database;
-	readonly executor: ReturnType<typeof bunExecutor>;
-} {
-	const database = memoryDatabase();
-	applyStatements(database, APPLICATION_SCHEMA);
-	return { database, executor: bunExecutor(database) };
+async function migrated(): Promise<{
+	readonly database: OwnedExecutor;
+	readonly executor: OwnedExecutor;
+}> {
+	const database = memoryExecutor();
+	await applyStatements(database, APPLICATION_SCHEMA);
+	return { database, executor: database };
 }
 
-function schema(database: Database): readonly unknown[] {
-	return database
-		.query("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name")
-		.all();
+async function schema(database: OwnedExecutor): Promise<readonly unknown[]> {
+	return await sqlAll(
+		database,
+		"SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name",
+	);
 }
 
 /** The generated CREATE TABLE for one sharing table, for building drifted copies. */
@@ -46,21 +50,21 @@ function generatedTable(name: string, descriptor: SqliteResourceDescriptor = res
 }
 
 async function expectRerunRejected(
-	database: Database,
-	executor: ReturnType<typeof bunExecutor>,
+	database: OwnedExecutor,
+	executor: OwnedExecutor,
 	message: string | RegExp,
 	descriptor: SqliteResourceDescriptor = resource,
 ): Promise<void> {
-	const before = schema(database);
+	const before = await schema(database);
 	await expect(applyResourceSharingMigrations(executor, descriptor)).rejects.toThrow(message);
-	expect(schema(database)).toEqual(before);
+	expect(await schema(database)).toEqual(before);
 }
 
 describe("complete migration sequence regressions", () => {
 	test("creates the schema once and reruns without changing it", async () => {
-		const { database, executor } = migrated();
+		const { database, executor } = await migrated();
 		await applyResourceSharingMigrations(executor, resource);
-		const first = schema(database);
+		const first = await schema(database);
 		expect(first.map((row) => (row as { name: string }).name)).toEqual(
 			expect.arrayContaining([
 				"project_rolebook_owner",
@@ -79,13 +83,12 @@ describe("complete migration sequence regressions", () => {
 			]),
 		);
 		await applyResourceSharingMigrations(executor, resource);
-		expect(schema(database)).toEqual(first);
+		expect(await schema(database)).toEqual(first);
 		expect(
-			database
-				.query(
-					"SELECT sharing_table_prefix, descriptor_binding FROM rolebook_sharing_descriptor_binding",
-				)
-				.all(),
+			await sqlAll(
+				database,
+				"SELECT sharing_table_prefix, descriptor_binding FROM rolebook_sharing_descriptor_binding",
+			),
 		).toEqual([
 			{
 				sharing_table_prefix: "project",
@@ -95,28 +98,29 @@ describe("complete migration sequence regressions", () => {
 	});
 
 	test("reuses the application primary key instead of adding a second resource index", async () => {
-		const { database, executor } = migrated();
+		const { database, executor } = await migrated();
 		await applyResourceSharingMigrations(executor, resource);
 		expect(
-			database
-				.query("SELECT name FROM sqlite_master WHERE name = 'project_rolebook_owner_resource_key'")
-				.all(),
+			await sqlAll(
+				database,
+				"SELECT name FROM sqlite_master WHERE name = 'project_rolebook_owner_resource_key'",
+			),
 		).toEqual([]);
 	});
 
 	test("creates the canonical resource key when the application table has no unique key", async () => {
-		const database = memoryDatabase();
-		database.run(
+		const database = memoryExecutor();
+		await sqlRun(
+			database,
 			"CREATE TABLE project (workspace_id TEXT NOT NULL, id TEXT NOT NULL, version TEXT NOT NULL, visibility TEXT NOT NULL)",
 		);
-		const executor = bunExecutor(database);
+		const executor = database;
 		await applyResourceSharingMigrations(executor, resource);
 		expect(
-			database
-				.query(
-					"SELECT * FROM pragma_index_xinfo('project_rolebook_owner_resource_key') WHERE key = 1",
-				)
-				.all(),
+			await sqlAll(
+				database,
+				"SELECT * FROM pragma_index_xinfo('project_rolebook_owner_resource_key') WHERE key = 1",
+			),
 		).toEqual([
 			{ seqno: 0, cid: 0, name: "workspace_id", desc: 0, coll: "BINARY", key: 1 },
 			{ seqno: 1, cid: 1, name: "id", desc: 0, coll: "BINARY", key: 1 },
@@ -124,58 +128,65 @@ describe("complete migration sequence regressions", () => {
 	});
 
 	test("rejects a canonical resource key name with another definition", async () => {
-		const database = memoryDatabase();
-		database.run(
+		const database = memoryExecutor();
+		await sqlRun(
+			database,
 			"CREATE TABLE project (workspace_id TEXT NOT NULL, id TEXT NOT NULL, version TEXT NOT NULL, visibility TEXT NOT NULL)",
 		);
-		database.run("CREATE INDEX project_rolebook_owner_resource_key ON project (workspace_id, id)");
+		await sqlRun(
+			database,
+			"CREATE INDEX project_rolebook_owner_resource_key ON project (workspace_id, id)",
+		);
 		await expectRerunRejected(
 			database,
-			bunExecutor(database),
+			database,
 			"rolebook sharing canonical resource index name has an incompatible definition",
 		);
 	});
 
 	test("rejects a NOCASE tenant column even when a BINARY unique key exists", async () => {
-		const database = memoryDatabase();
-		database.run(
+		const database = memoryExecutor();
+		await sqlRun(
+			database,
 			"CREATE TABLE project (workspace_id TEXT NOT NULL COLLATE NOCASE, id TEXT NOT NULL, version TEXT NOT NULL, visibility TEXT NOT NULL)",
 		);
 		// The index is BINARY, but every adapter lookup compares workspace_id with the column's
 		// NOCASE collation, so TENANT_A would read tenant_a's rows.
-		database.run(
+		await sqlRun(
+			database,
 			"CREATE UNIQUE INDEX project_binary_key ON project (workspace_id COLLATE BINARY, id COLLATE BINARY)",
 		);
-		database.run("INSERT INTO project VALUES ('tenant_a', 'p1', 'v1', 'private')");
+		await sqlRun(database, "INSERT INTO project VALUES ('tenant_a', 'p1', 'v1', 'private')");
 		expect(
-			database.query("SELECT count(*) AS count FROM project WHERE workspace_id = 'TENANT_A'").get(),
+			await sqlGet(
+				database,
+				"SELECT count(*) AS count FROM project WHERE workspace_id = 'TENANT_A'",
+			),
 		).toEqual({ count: 1 });
-		await expectRerunRejected(
-			database,
-			bunExecutor(database),
-			"both columns must be declared BINARY",
-		);
+		await expectRerunRejected(database, database, "both columns must be declared BINARY");
 	});
 
 	test("refuses clearly when the collation probe name is already taken", async () => {
-		const database = memoryDatabase();
-		database.run(
+		const database = memoryExecutor();
+		await sqlRun(
+			database,
 			"CREATE TABLE project (workspace_id TEXT NOT NULL, id TEXT NOT NULL, version TEXT NOT NULL, visibility TEXT NOT NULL)",
 		);
-		database.run("CREATE INDEX project_rolebook_collation_probe ON project (visibility)");
+		await sqlRun(database, "CREATE INDEX project_rolebook_collation_probe ON project (visibility)");
 		await expectRerunRejected(
 			database,
-			bunExecutor(database),
+			database,
 			"rolebook sharing reserves the name project_rolebook_collation_probe for a temporary collation probe, but main already has a index with that name",
 		);
 	});
 
 	test("probes uncached collations with a partial index without inserting index entries", async () => {
-		const database = memoryDatabase();
-		database.run(
+		const database = memoryExecutor();
+		await sqlRun(
+			database,
 			"CREATE TABLE project (workspace_id TEXT NOT NULL, id TEXT NOT NULL, version TEXT NOT NULL, visibility TEXT NOT NULL)",
 		);
-		const executor = bunExecutor(database);
+		const executor = database;
 		const statements: string[] = [];
 		await applyResourceSharingMigrations(
 			{
@@ -201,13 +212,14 @@ describe("complete migration sequence regressions", () => {
 	});
 
 	test("rejects resource IDs that do not use BINARY collation", async () => {
-		const database = memoryDatabase();
-		database.run(
+		const database = memoryExecutor();
+		await sqlRun(
+			database,
 			"CREATE TABLE project (workspace_id TEXT NOT NULL, id TEXT NOT NULL COLLATE NOCASE, version TEXT NOT NULL, visibility TEXT NOT NULL)",
 		);
 		await expectRerunRejected(
 			database,
-			bunExecutor(database),
+			database,
 			"rolebook sharing requires a unique BINARY-collated (workspace_id, id) key on project",
 		);
 	});
@@ -272,9 +284,9 @@ describe("complete migration sequence regressions", () => {
 			"rolebook sharing revision column must have DEFAULT 0",
 		],
 	])("rejects %s", async (_label, statements, message) => {
-		const database = memoryDatabase();
-		applyStatements(database, statements);
-		await expectRerunRejected(database, bunExecutor(database), message);
+		const database = memoryExecutor();
+		await applyStatements(database, statements);
+		await expectRerunRejected(database, database, message);
 	});
 
 	test.each([
@@ -282,15 +294,16 @@ describe("complete migration sequence regressions", () => {
 		["a quoted default", "DEFAULT '0'"],
 		["a parenthesized default", "DEFAULT (0)"],
 	])("accepts an existing revision column with %s", async (_label, defaultClause) => {
-		const database = memoryDatabase();
-		database.run(
+		const database = memoryExecutor();
+		await sqlRun(
+			database,
 			`CREATE TABLE project (workspace_id TEXT NOT NULL, id TEXT NOT NULL, version TEXT NOT NULL, visibility TEXT NOT NULL, rolebook_sharing_revision INTEGER NOT NULL ${defaultClause}, PRIMARY KEY (workspace_id, id))`,
 		);
-		await applyResourceSharingMigrations(bunExecutor(database), resource);
+		await applyResourceSharingMigrations(database, resource);
 	});
 
 	test("recreates missing owner, member, and audit lookup indexes on reruns", async () => {
-		const { database, executor } = migrated();
+		const { database, executor } = await migrated();
 		await applyResourceSharingMigrations(executor, resource);
 		for (const index of [
 			"project_rolebook_owner_subject_idx",
@@ -301,15 +314,14 @@ describe("complete migration sequence regressions", () => {
 			"project_rolebook_idempotency_created_idx",
 			"project_rolebook_idempotency_tenant_idx",
 		]) {
-			database.run(`DROP INDEX ${index}`);
+			await sqlRun(database, `DROP INDEX ${index}`);
 		}
 		await applyResourceSharingMigrations(executor, resource);
 		expect(
-			database
-				.query(
-					"SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'project_rolebook_%_idx' ORDER BY name",
-				)
-				.all(),
+			await sqlAll(
+				database,
+				"SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'project_rolebook_%_idx' ORDER BY name",
+			),
 		).toEqual([
 			{ name: "project_rolebook_audit_delivery_idx" },
 			{ name: "project_rolebook_audit_incarnation_idx" },
@@ -351,10 +363,10 @@ describe("complete migration sequence regressions", () => {
 			"CREATE INDEX project_rolebook_owner_subject_idx ON project_rolebook_owner (tenant_id, subject_type, subject_id, resource_id DESC)",
 		],
 	])("rejects an existing lookup index with %s", async (_label, index) => {
-		const { database, executor } = migrated();
+		const { database, executor } = await migrated();
 		await applyResourceSharingMigrations(executor, resource);
-		database.run("DROP INDEX project_rolebook_owner_subject_idx");
-		database.run(index);
+		await sqlRun(database, "DROP INDEX project_rolebook_owner_subject_idx");
+		await sqlRun(database, index);
 		await expectRerunRejected(
 			database,
 			executor,
@@ -363,10 +375,11 @@ describe("complete migration sequence regressions", () => {
 	});
 
 	test("rejects an audit index without its descending timestamp", async () => {
-		const { database, executor } = migrated();
+		const { database, executor } = await migrated();
 		await applyResourceSharingMigrations(executor, resource);
-		database.run("DROP INDEX project_rolebook_audit_resource_idx");
-		database.run(
+		await sqlRun(database, "DROP INDEX project_rolebook_audit_resource_idx");
+		await sqlRun(
+			database,
 			"CREATE INDEX project_rolebook_audit_resource_idx ON project_rolebook_audit (tenant_id, resource_id, occurred_at)",
 		);
 		await expectRerunRejected(database, executor, "project_rolebook_audit_resource_idx");
@@ -378,13 +391,13 @@ describe("complete migration sequence regressions", () => {
 		edit: (sql: string) => string,
 		message: string,
 	): Promise<void> {
-		const { database, executor } = migrated();
+		const { database, executor } = await migrated();
 		// Bind the descriptor first, so audit and lifecycle tables are not rejected as residue.
 		await applyResourceSharingMigrations(executor, resource);
-		database.run("PRAGMA foreign_keys = OFF");
-		database.run(`DROP TABLE "${table}"`);
-		database.run("PRAGMA foreign_keys = ON");
-		database.run(edit(generatedTable(table)));
+		await sqlRun(database, "PRAGMA foreign_keys = OFF");
+		await sqlRun(database, `DROP TABLE "${table}"`);
+		await sqlRun(database, "PRAGMA foreign_keys = ON");
+		await sqlRun(database, edit(generatedTable(table)));
 		await expectRerunRejected(database, executor, message);
 	}
 
@@ -471,10 +484,11 @@ describe("complete migration sequence regressions", () => {
 	});
 
 	test("accepts a reformatted recipient check read from the stored CREATE TABLE sql", async () => {
-		const { database, executor } = migrated();
+		const { database, executor } = await migrated();
 		await applyResourceSharingMigrations(executor, resource);
-		database.run("DROP TABLE project_rolebook_invitation");
-		database.run(
+		await sqlRun(database, "DROP TABLE project_rolebook_invitation");
+		await sqlRun(
+			database,
 			generatedTable("project_rolebook_invitation")
 				.replace(/\n\s+OR /, "\n  or ")
 				.replaceAll("IS NOT NULL", "is   not  null")
@@ -506,24 +520,26 @@ describe("complete migration sequence regressions", () => {
 	});
 
 	test("leaves the database unchanged when a check fails after DDL would have started", async () => {
-		const database = memoryDatabase();
-		database.run(
+		const database = memoryExecutor();
+		await sqlRun(
+			database,
 			"CREATE TABLE project (workspace_id TEXT NOT NULL, id TEXT NOT NULL, version TEXT NOT NULL, visibility TEXT NOT NULL)",
 		);
 		// The canonical key and revision column are needed, but the owner table has drifted.
-		database.run(generatedTable("project_rolebook_owner").replace(") STRICT", ")"));
-		await expectRerunRejected(database, bunExecutor(database), "must be an ordinary STRICT table");
+		await sqlRun(database, generatedTable("project_rolebook_owner").replace(") STRICT", ")"));
+		await expectRerunRejected(database, database, "must be an ordinary STRICT table");
 		expect(
-			database.query("SELECT name FROM pragma_table_info('project')").all(),
+			await sqlAll(database, "SELECT name FROM pragma_table_info('project')"),
 		).not.toContainEqual({
 			name: "rolebook_sharing_revision",
 		});
 	});
 
 	test("binds the prefix to one concrete descriptor and rejects another table reusing it", async () => {
-		const { database, executor } = migrated();
+		const { database, executor } = await migrated();
 		await applyResourceSharingMigrations(executor, resource);
-		database.run(
+		await sqlRun(
+			database,
 			"CREATE TABLE invoice (workspace_id TEXT NOT NULL, id TEXT NOT NULL, version TEXT NOT NULL, PRIMARY KEY (workspace_id, id))",
 		);
 		await expectRerunRejected(
@@ -546,8 +562,8 @@ describe("complete migration sequence regressions", () => {
 			"project_rolebook_lifecycle",
 			"project_rolebook_revision_floor",
 		]) {
-			const { database, executor } = migrated();
-			database.run(generatedTable(residue));
+			const { database, executor } = await migrated();
+			await sqlRun(database, generatedTable(residue));
 			await expectRerunRejected(
 				database,
 				executor,
@@ -557,52 +573,61 @@ describe("complete migration sequence regressions", () => {
 	});
 
 	test("refuses pre-trigger FK-off delete orphans until repaired", async () => {
-		const { database, executor } = migrated();
+		const { database, executor } = await migrated();
 		await applyResourceSharingMigrations(executor, resource);
-		database.exec(`DROP TRIGGER project_rolebook_delete_cleanup;
+		await sqlExec(
+			database,
+			`DROP TRIGGER project_rolebook_delete_cleanup;
  INSERT INTO project (workspace_id,id,version,visibility) VALUES ('tenant','shared','v1','private'),('other','shared','v1','private');
  INSERT INTO project_rolebook_owner VALUES ('tenant','shared','user','owner',0,'user','owner','old');
  PRAGMA foreign_keys=OFF;
  DELETE FROM project WHERE workspace_id='tenant';
- PRAGMA foreign_keys=ON;`);
+ PRAGMA foreign_keys=ON;`,
+		);
 		await expectRerunRejected(database, executor, /Orphaned.*project_rolebook_owner.*repair/);
-		expect(database.query("SELECT incarnation_id FROM project_rolebook_owner").get()).toEqual({
+		expect(await sqlGet(database, "SELECT incarnation_id FROM project_rolebook_owner")).toEqual({
 			incarnation_id: "old",
 		});
-		database.run("DELETE FROM project_rolebook_owner WHERE incarnation_id='old'");
+		await sqlRun(database, "DELETE FROM project_rolebook_owner WHERE incarnation_id='old'");
 		await applyResourceSharingMigrations(executor, resource);
 	});
 	test("upgrades an existing install with the key guard and revision floors backfilled once", async () => {
-		const { database, executor } = migrated();
+		const { database, executor } = await migrated();
 		await applyResourceSharingMigrations(executor, resource);
-		database.run(
+		await sqlRun(
+			database,
 			"INSERT INTO project (workspace_id, id, version, visibility, rolebook_sharing_revision) VALUES ('tenant', 'shared', 'v1', 'private', 3), ('tenant', 'unshared', 'v1', 'private', 0)",
 		);
-		database.run(
+		await sqlRun(
+			database,
 			"INSERT INTO project_rolebook_owner VALUES ('tenant', 'shared', 'user', 'owner', 0, 'user', 'owner', 'incarnation-shared')",
 		);
 		// An install from before this release had neither object.
-		database.run("DROP TRIGGER project_rolebook_delete_cleanup");
-		database.run("DROP TRIGGER IF EXISTS project_rolebook_key_guard");
-		database.run("DROP TABLE IF EXISTS project_rolebook_revision_floor");
+		await sqlRun(database, "DROP TRIGGER project_rolebook_delete_cleanup");
+		await sqlRun(database, "DROP TRIGGER IF EXISTS project_rolebook_key_guard");
+		await sqlRun(database, "DROP TABLE IF EXISTS project_rolebook_revision_floor");
 		await applyResourceSharingMigrations(executor, resource);
 		// Only initialized resources hold a revision a snapshot can carry.
-		const floors = () =>
-			database
-				.query(
-					"SELECT tenant_id, resource_id, sharing_revision FROM project_rolebook_revision_floor",
-				)
-				.all();
-		expect(floors()).toEqual([{ tenant_id: "tenant", resource_id: "shared", sharing_revision: 3 }]);
-		expect(() =>
-			database.run("UPDATE project SET workspace_id = 'other' WHERE id = 'shared'"),
+		const floors = async () =>
+			await sqlAll(
+				database,
+				"SELECT tenant_id, resource_id, sharing_revision FROM project_rolebook_revision_floor",
+			);
+		expect(await floors()).toEqual([
+			{ tenant_id: "tenant", resource_id: "shared", sharing_revision: 3 },
+		]);
+		expect(
+			async () =>
+				await sqlRun(database, "UPDATE project SET workspace_id = 'other' WHERE id = 'shared'"),
 		).toThrow("changes only through resourceMovedInTransaction");
 		// A rerun finds both and leaves them, without backfilling again.
-		database.run("UPDATE project SET rolebook_sharing_revision = 9 WHERE id = 'shared'");
-		const upgraded = schema(database);
+		await sqlRun(database, "UPDATE project SET rolebook_sharing_revision = 9 WHERE id = 'shared'");
+		const upgraded = await schema(database);
 		await applyResourceSharingMigrations(executor, resource);
-		expect(schema(database)).toEqual(upgraded);
-		expect(floors()).toEqual([{ tenant_id: "tenant", resource_id: "shared", sharing_revision: 3 }]);
+		expect(await schema(database)).toEqual(upgraded);
+		expect(await floors()).toEqual([
+			{ tenant_id: "tenant", resource_id: "shared", sharing_revision: 3 },
+		]);
 	});
 
 	test.each([
@@ -632,46 +657,48 @@ describe("complete migration sequence regressions", () => {
 			"rolebook sharing table project_rolebook_revision_floor is missing its required primary key",
 		],
 	])("rejects %s", async (_label, drift, message) => {
-		const { database, executor } = migrated();
+		const { database, executor } = await migrated();
 		await applyResourceSharingMigrations(executor, resource);
-		database.run(drift);
+		await sqlRun(database, drift);
 		await expectRerunRejected(database, executor, message);
 	});
 
 	test("binds sharing resource types longer than a SQL identifier", async () => {
-		const { database, executor } = migrated();
+		const { database, executor } = await migrated();
 		const resourceType = `project_${"x".repeat(120)}`;
 		await applyResourceSharingMigrations(executor, { ...resource, resourceType });
 		expect(
-			database.query("SELECT descriptor_binding FROM rolebook_sharing_descriptor_binding").get(),
+			await sqlGet(database, "SELECT descriptor_binding FROM rolebook_sharing_descriptor_binding"),
 		).toEqual({
 			descriptor_binding: `${resourceType}|project|workspace_id|id|version|rolebook_sharing_revision`,
 		});
 	});
 
 	test("keeps generated revision defaults and permits distinct audit events at the same time", async () => {
-		const { database, executor } = migrated();
-		database.run("INSERT INTO project VALUES ('tenant', 'existing', 'v1', 'private')");
+		const { database, executor } = await migrated();
+		await sqlRun(database, "INSERT INTO project VALUES ('tenant', 'existing', 'v1', 'private')");
 		await applyResourceSharingMigrations(executor, resource);
-		expect(database.query("SELECT rolebook_sharing_revision FROM project").get()).toEqual({
+		expect(await sqlGet(database, "SELECT rolebook_sharing_revision FROM project")).toEqual({
 			rolebook_sharing_revision: 0,
 		});
 		for (const event of ["a", "b"]) {
-			database.run(
+			await sqlRun(
+				database,
 				`INSERT INTO project_rolebook_audit (event_id, tenant_id, resource_id, actor_type, actor_id, action, occurred_at, idempotency_key) VALUES ('${event}', 'tenant', 'existing', 'user', 'owner', 'member.granted', 0, '${event}')`,
 			);
 		}
-		expect(database.query("SELECT count(*) AS count FROM project_rolebook_audit").get()).toEqual({
+		expect(await sqlGet(database, "SELECT count(*) AS count FROM project_rolebook_audit")).toEqual({
 			count: 2,
 		});
 	});
 
 	test("enforces the recipient check and STRICT types on the generated tables", async () => {
-		const { database, executor } = migrated();
+		const { database, executor } = await migrated();
 		await applyResourceSharingMigrations(executor, resource);
-		database.run("PRAGMA foreign_keys = OFF");
-		const insert = (recipient: string, expiresAt: string) =>
-			database.run(
+		await sqlRun(database, "PRAGMA foreign_keys = OFF");
+		const insert = async (recipient: string, expiresAt: string) =>
+			await sqlRun(
+				database,
 				`INSERT INTO project_rolebook_invitation (tenant_id, resource_id, invitation_id, recipient_subject_type, recipient_subject_id, recipient_email, role, token_digest, expires_at, created_at, created_by_type, created_by_id) VALUES ('t', 'r', 'i', ${recipient}, 'viewer', 'd', ${expiresAt}, 0, 'user', 'owner')`,
 			);
 		expect(() => insert("'user', 'u', 'u@example.test'", "0")).toThrow("CHECK constraint failed");
@@ -679,16 +706,17 @@ describe("complete migration sequence regressions", () => {
 		expect(() => insert("NULL, NULL, 'u@example.test'", "'tomorrow'")).toThrow(
 			"cannot store TEXT value in INTEGER column",
 		);
-		insert("NULL, NULL, 'u@example.test'", "1");
+		await insert("NULL, NULL, 'u@example.test'", "1");
 	});
 
 	test("rejects a member table rebuilt with a NOCASE subject behind a BINARY lookup index", async () => {
-		const { database, executor } = migrated();
+		const { database, executor } = await migrated();
 		await applyResourceSharingMigrations(executor, resource);
-		database.run("PRAGMA foreign_keys = OFF");
-		database.run('DROP TABLE "project_rolebook_member"');
-		database.run("PRAGMA foreign_keys = ON");
-		database.run(
+		await sqlRun(database, "PRAGMA foreign_keys = OFF");
+		await sqlRun(database, 'DROP TABLE "project_rolebook_member"');
+		await sqlRun(database, "PRAGMA foreign_keys = ON");
+		await sqlRun(
+			database,
 			generatedTable("project_rolebook_member").replace(
 				"subject_id TEXT NOT NULL",
 				"subject_id TEXT NOT NULL COLLATE NOCASE",
@@ -696,21 +724,23 @@ describe("complete migration sequence regressions", () => {
 		);
 		// The lookup index is BINARY, so the index check passes, but a comparison the index does
 		// not serve uses the column's NOCASE collation: VIEWER reads viewer's membership.
-		database.run(
+		await sqlRun(
+			database,
 			"CREATE INDEX project_rolebook_member_subject_idx ON project_rolebook_member (tenant_id, subject_type, subject_id COLLATE BINARY, resource_id)",
 		);
-		database.run(
+		await sqlRun(
+			database,
 			"INSERT INTO project (workspace_id, id, version, visibility) VALUES ('tenant', 'p1', 'v1', 'private')",
 		);
-		database.run(
+		await sqlRun(
+			database,
 			"INSERT INTO project_rolebook_member VALUES ('tenant', 'p1', 'user', 'viewer', 'viewer', 0, 'user', 'owner', NULL)",
 		);
 		expect(
-			database
-				.query(
-					"SELECT count(*) AS count FROM project_rolebook_member WHERE tenant_id = 'tenant' AND resource_id = 'p1' AND subject_type = 'user' AND subject_id = 'VIEWER'",
-				)
-				.get(),
+			await sqlGet(
+				database,
+				"SELECT count(*) AS count FROM project_rolebook_member WHERE tenant_id = 'tenant' AND resource_id = 'p1' AND subject_type = 'user' AND subject_id = 'VIEWER'",
+			),
 		).toEqual({ count: 1 });
 		await expectRerunRejected(
 			database,
@@ -735,51 +765,59 @@ describe("complete migration sequence regressions", () => {
 	});
 
 	test("accepts faithfully rebuilt sharing tables once their collations are probed", async () => {
-		const { database, executor } = migrated();
+		const { database, executor } = await migrated();
 		await applyResourceSharingMigrations(executor, resource);
 		for (const table of ["project_rolebook_member", "project_rolebook_invitation"]) {
-			database.run("PRAGMA foreign_keys = OFF");
-			database.run(`DROP TABLE "${table}"`);
-			database.run("PRAGMA foreign_keys = ON");
-			database.run(generatedTable(table));
+			await sqlRun(database, "PRAGMA foreign_keys = OFF");
+			await sqlRun(database, `DROP TABLE "${table}"`);
+			await sqlRun(database, "PRAGMA foreign_keys = ON");
+			await sqlRun(database, generatedTable(table));
 		}
 		// The rebuilt definitions match the cached ones exactly; clear the cache so the probe runs.
-		database.run("UPDATE rolebook_sharing_descriptor_binding SET collation_validation = NULL");
+		await sqlRun(
+			database,
+			"UPDATE rolebook_sharing_descriptor_binding SET collation_validation = NULL",
+		);
 		await applyResourceSharingMigrations(executor, resource);
 		expect(
-			database
-				.query("SELECT name FROM sqlite_master WHERE name = 'project_rolebook_member_subject_idx'")
-				.all(),
+			await sqlAll(
+				database,
+				"SELECT name FROM sqlite_master WHERE name = 'project_rolebook_member_subject_idx'",
+			),
 		).toHaveLength(1);
 		expect(
-			database.query("SELECT name FROM sqlite_master WHERE name LIKE '%collation_probe%'").all(),
+			await sqlAll(database, "SELECT name FROM sqlite_master WHERE name LIKE '%collation_probe%'"),
 		).toEqual([]);
 	});
 
 	test("adds the expected sharing revision to a legacy lifecycle table and keeps its records", async () => {
-		const { database, executor } = migrated();
+		const { database, executor } = await migrated();
 		await applyResourceSharingMigrations(executor, resource);
 		// An install from before the column existed, with a record written then.
-		database.run("ALTER TABLE project_rolebook_lifecycle DROP COLUMN expected_sharing_revision");
-		database.run(
+		await sqlRun(
+			database,
+			"ALTER TABLE project_rolebook_lifecycle DROP COLUMN expected_sharing_revision",
+		);
+		await sqlRun(
+			database,
 			"INSERT INTO project_rolebook_lifecycle (tenant_id, resource_id, operation, idempotency_key, idempotency_fingerprint, occurred_at) VALUES ('tenant', 'gone', 'delete', 'old', 'old', 0)",
 		);
 		await applyResourceSharingMigrations(executor, resource);
 		expect(
-			database
-				.query(
-					"SELECT type, \"notnull\" AS not_null FROM pragma_table_info('project_rolebook_lifecycle') WHERE name = 'expected_sharing_revision'",
-				)
-				.get(),
+			await sqlGet(
+				database,
+				"SELECT type, \"notnull\" AS not_null FROM pragma_table_info('project_rolebook_lifecycle') WHERE name = 'expected_sharing_revision'",
+			),
 		).toEqual({ type: "INTEGER", not_null: 0 });
 		expect(
-			database
-				.query("SELECT idempotency_key, expected_sharing_revision FROM project_rolebook_lifecycle")
-				.all(),
+			await sqlAll(
+				database,
+				"SELECT idempotency_key, expected_sharing_revision FROM project_rolebook_lifecycle",
+			),
 		).toEqual([{ idempotency_key: "old", expected_sharing_revision: null }]);
-		const upgraded = schema(database);
+		const upgraded = await schema(database);
 		await applyResourceSharingMigrations(executor, resource);
-		expect(schema(database)).toEqual(upgraded);
+		expect(await schema(database)).toEqual(upgraded);
 	});
 
 	test.each([
@@ -819,28 +857,28 @@ describe("complete migration sequence regressions", () => {
 	])(
 		"adds the expiry column to a %s table from before it existed and keeps its rows",
 		async (_label, table, column, insert) => {
-			const { database, executor } = migrated();
+			const { database, executor } = await migrated();
 			await applyResourceSharingMigrations(executor, resource);
-			database.run(
+			await sqlRun(
+				database,
 				"INSERT INTO project (workspace_id, id, version, visibility) VALUES ('tenant', 'p1', 'v1', 'private')",
 			);
 			// An install from before the column existed, with a row written then.
-			database.run(`ALTER TABLE ${table} DROP COLUMN ${column}`);
-			database.run(insert);
+			await sqlRun(database, `ALTER TABLE ${table} DROP COLUMN ${column}`);
+			await sqlRun(database, insert);
 			await applyResourceSharingMigrations(executor, resource);
 			expect(
-				database
-					.query(
-						`SELECT type, "notnull" AS not_null FROM pragma_table_info('${table}') WHERE name = '${column}'`,
-					)
-					.get(),
+				await sqlGet(
+					database,
+					`SELECT type, "notnull" AS not_null FROM pragma_table_info('${table}') WHERE name = '${column}'`,
+				),
 			).toEqual({ type: "INTEGER", not_null: 0 });
-			expect(database.query(`SELECT ${column} AS expiry FROM ${table}`).all()).toEqual([
+			expect(await sqlAll(database, `SELECT ${column} AS expiry FROM ${table}`)).toEqual([
 				{ expiry: null },
 			]);
-			const upgraded = schema(database);
+			const upgraded = await schema(database);
 			await applyResourceSharingMigrations(executor, resource);
-			expect(schema(database)).toEqual(upgraded);
+			expect(await schema(database)).toEqual(upgraded);
 		},
 	);
 
@@ -866,16 +904,18 @@ describe("complete migration sequence regressions", () => {
 	);
 
 	test("adds incarnation identifiers to an existing install and attributes its history once", async () => {
-		const { database, executor } = migrated();
+		const { database, executor } = await migrated();
 		await applyResourceSharingMigrations(executor, resource);
-		database.run(
+		await sqlRun(
+			database,
 			"INSERT INTO project (workspace_id, id, version, visibility) VALUES ('tenant', 'live', 'v1', 'private'), ('other', 'live', 'v1', 'private')",
 		);
 		// An install from before the identifiers existed, with rows written then.
-		database.run("DROP INDEX project_rolebook_audit_incarnation_idx");
-		database.run("ALTER TABLE project_rolebook_owner DROP COLUMN incarnation_id");
-		database.run("ALTER TABLE project_rolebook_audit DROP COLUMN incarnation_id");
-		database.run(
+		await sqlRun(database, "DROP INDEX project_rolebook_audit_incarnation_idx");
+		await sqlRun(database, "ALTER TABLE project_rolebook_owner DROP COLUMN incarnation_id");
+		await sqlRun(database, "ALTER TABLE project_rolebook_audit DROP COLUMN incarnation_id");
+		await sqlRun(
+			database,
 			"INSERT INTO project_rolebook_owner VALUES ('tenant', 'live', 'user', 'owner', 0, 'user', 'owner'), ('other', 'live', 'user', 'owner', 0, 'user', 'owner')",
 		);
 		for (const [event, tenant, key] of [
@@ -884,48 +924,49 @@ describe("complete migration sequence regressions", () => {
 			["other-1", "other", "live"],
 			["dead-1", "tenant", "dead"],
 		] as const) {
-			database.run(
+			await sqlRun(
+				database,
 				`INSERT INTO project_rolebook_audit (event_id, tenant_id, resource_id, actor_type, actor_id, action, occurred_at, idempotency_key) VALUES ('${event}', '${tenant}', '${key}', 'user', 'owner', 'member.granted', 0, '${event}')`,
 			);
 		}
 		await applyResourceSharingMigrations(executor, resource);
 		for (const table of ["project_rolebook_owner", "project_rolebook_audit"]) {
 			expect(
-				database
-					.query(
-						`SELECT type, "notnull" AS not_null FROM pragma_table_info('${table}') WHERE name = 'incarnation_id'`,
-					)
-					.get(),
+				await sqlGet(
+					database,
+					`SELECT type, "notnull" AS not_null FROM pragma_table_info('${table}') WHERE name = 'incarnation_id'`,
+				),
 			).toEqual({ type: "TEXT", not_null: 0 });
 		}
-		const owners = database
-			.query("SELECT tenant_id, incarnation_id FROM project_rolebook_owner ORDER BY tenant_id")
-			.all() as { readonly tenant_id: string; readonly incarnation_id: string }[];
+		const owners = (await sqlAll(
+			database,
+			"SELECT tenant_id, incarnation_id FROM project_rolebook_owner ORDER BY tenant_id",
+		)) as { readonly tenant_id: string; readonly incarnation_id: string }[];
 		expect(owners.map((owner) => owner.incarnation_id)).toEqual([
 			expect.stringMatching(/^[0-9a-f]{32}$/),
 			expect.stringMatching(/^[0-9a-f]{32}$/),
 		]);
 		expect(owners[0]?.incarnation_id).not.toBe(owners[1]?.incarnation_id);
 		const [other, tenant] = owners;
-		const attributed = () =>
-			database
-				.query("SELECT event_id, incarnation_id FROM project_rolebook_audit ORDER BY event_id")
-				.all();
+		const attributed = async () =>
+			await sqlAll(
+				database,
+				"SELECT event_id, incarnation_id FROM project_rolebook_audit ORDER BY event_id",
+			);
 		// Pre-upgrade history goes to the resource live under its key; a dead key's stays NULL.
-		expect(attributed()).toEqual([
+		expect(await attributed()).toEqual([
 			{ event_id: "dead-1", incarnation_id: null },
 			{ event_id: "live-1", incarnation_id: tenant?.incarnation_id },
 			{ event_id: "live-2", incarnation_id: tenant?.incarnation_id },
 			{ event_id: "other-1", incarnation_id: other?.incarnation_id },
 		]);
 		expect(
-			database
-				.query(
-					"SELECT name FROM pragma_index_list('project_rolebook_audit') WHERE name = 'project_rolebook_audit_incarnation_idx'",
-				)
-				.all(),
+			await sqlAll(
+				database,
+				"SELECT name FROM pragma_index_list('project_rolebook_audit') WHERE name = 'project_rolebook_audit_incarnation_idx'",
+			),
 		).toHaveLength(1);
-		const upgraded = schema(database);
+		const upgraded = await schema(database);
 		const adapter = createSqliteSharingAdapter({
 			executor,
 			resource,
@@ -950,40 +991,45 @@ describe("complete migration sequence regressions", () => {
 			});
 		});
 		await applyResourceSharingMigrations(executor, resource);
-		expect(schema(database)).toEqual(upgraded);
+		expect(await schema(database)).toEqual(upgraded);
 		expect(
 			(
 				await adapter.listAuditEvents({ tenantId: "tenant", resourceId: "dead", limit: 10 })
 			)?.events.map((event) => event.action),
 		).toEqual(["resource.initialized"]);
 		expect(
-			database
-				.query("SELECT incarnation_id FROM project_rolebook_audit WHERE event_id = 'dead-1'")
-				.get(),
+			await sqlGet(
+				database,
+				"SELECT incarnation_id FROM project_rolebook_audit WHERE event_id = 'dead-1'",
+			),
 		).toEqual({ incarnation_id: null });
 		// An owner row a rolling upgrade's older instance wrote without one gets one on the rerun.
-		database.run(
+		await sqlRun(
+			database,
 			"UPDATE project_rolebook_owner SET incarnation_id = NULL WHERE tenant_id = 'other'",
 		);
 		await applyResourceSharingMigrations(executor, resource);
 		expect(
-			database
-				.query("SELECT incarnation_id FROM project_rolebook_owner WHERE tenant_id = 'other'")
-				.get(),
+			await sqlGet(
+				database,
+				"SELECT incarnation_id FROM project_rolebook_owner WHERE tenant_id = 'other'",
+			),
 		).toEqual({ incarnation_id: expect.stringMatching(/^[0-9a-f]{32}$/) });
 	});
 
 	test("attributes only the live incarnation's pre-upgrade history, as the lifecycle events of the time delimit it", async () => {
-		const { database, executor } = migrated();
+		const { database, executor } = await migrated();
 		await applyResourceSharingMigrations(executor, resource);
-		database.run(
+		await sqlRun(
+			database,
 			"INSERT INTO project (workspace_id, id, version, visibility) VALUES ('tenant', 'recreated', 'v1', 'private'), ('tenant', 'returned', 'v1', 'private'), ('tenant', 'plain', 'v1', 'private')",
 		);
-		database.run("DROP INDEX project_rolebook_audit_incarnation_idx");
-		database.run("ALTER TABLE project_rolebook_owner DROP COLUMN incarnation_id");
-		database.run("ALTER TABLE project_rolebook_audit DROP COLUMN incarnation_id");
+		await sqlRun(database, "DROP INDEX project_rolebook_audit_incarnation_idx");
+		await sqlRun(database, "ALTER TABLE project_rolebook_owner DROP COLUMN incarnation_id");
+		await sqlRun(database, "ALTER TABLE project_rolebook_audit DROP COLUMN incarnation_id");
 		for (const key of ["recreated", "returned", "plain"]) {
-			database.run(
+			await sqlRun(
+				database,
 				`INSERT INTO project_rolebook_owner VALUES ('tenant', '${key}', 'user', 'owner', 0, 'user', 'owner')`,
 			);
 		}
@@ -1004,17 +1050,18 @@ describe("complete migration sequence regressions", () => {
 			// From before lifecycle events were written: no bound applies.
 			["p-grant", "plain", "member.granted", 7],
 		] as const) {
-			database.run(
+			await sqlRun(
+				database,
 				`INSERT INTO project_rolebook_audit (event_id, tenant_id, resource_id, actor_type, actor_id, action, occurred_at, idempotency_key) VALUES ('${event}', 'tenant', '${key}', 'user', 'owner', '${action}', ${at}, '${event}')`,
 			);
 		}
 		await applyResourceSharingMigrations(executor, resource);
-		const stamped = database
-			.query(
+		const stamped = (
+			await sqlAll(
+				database,
 				"SELECT event_id FROM project_rolebook_audit WHERE incarnation_id IS NOT NULL ORDER BY event_id",
 			)
-			.all()
-			.map((row) => (row as { readonly event_id: string }).event_id);
+		).map((row) => (row as { readonly event_id: string }).event_id);
 		expect(stamped).toEqual([
 			"m-grant-2",
 			"m-init-2",

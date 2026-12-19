@@ -17,13 +17,7 @@ import {
 	withImmediateTransaction,
 	type SqliteSharingAdapter,
 } from "../src/index.js";
-import {
-	APPLICATION_SCHEMA,
-	bunExecutor,
-	ContractClock,
-	memoryDatabase,
-	resource,
-} from "./support.js";
+import { APPLICATION_SCHEMA, ContractClock, memoryExecutor, resource } from "./support.js";
 
 /**
  * The missing verified-email fence diagnosis: a fresh email issue without
@@ -86,8 +80,8 @@ function identity(facts: { current: boolean }): TenantIdentityAdapter {
 }
 
 async function setup(options: { readonly emailFence?: boolean } = {}) {
-	const database = memoryDatabase();
-	const executor = bunExecutor(database);
+	const database = memoryExecutor();
+	const executor = database;
 	for (const statement of APPLICATION_SCHEMA) await executor.query(statement);
 	await executor.query(
 		"CREATE TABLE app_user (id TEXT NOT NULL, email TEXT NOT NULL, email_verified INTEGER NOT NULL)",

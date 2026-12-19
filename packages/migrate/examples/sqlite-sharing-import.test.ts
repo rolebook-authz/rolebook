@@ -1,4 +1,3 @@
-import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { trustedResource } from "@rolebook/core";
 import {
@@ -19,19 +18,25 @@ import {
 import { reviewSharingImport, sharingImportApplication } from "./sqlite-sharing-import.js";
 
 test("review legacy decisions, import as the operator, replay, and approve a deny-lifting rollback", async () => {
-	using db = new Database(":memory:");
-	const executor = createBunSqliteExecutor(db);
-	db.exec(`CREATE TABLE document(tenant TEXT NOT NULL,id TEXT NOT NULL,version TEXT NOT NULL,PRIMARY KEY(tenant,id));
-	CREATE TABLE import_authority(tenant TEXT PRIMARY KEY,configuration TEXT,assignments TEXT,approved_plan TEXT,approved_rollback TEXT);
-	CREATE TABLE import_operator(tenant TEXT,subject_type TEXT,subject_id TEXT,role TEXT);
-	CREATE TABLE directory(tenant TEXT,id TEXT,PRIMARY KEY(tenant,id));
-	CREATE TABLE legacy(tenant TEXT,doc TEXT,user TEXT,role TEXT);
-	CREATE TABLE reviewed_owner(tenant TEXT,doc TEXT,user TEXT);
-	INSERT INTO document VALUES ('org','book','1'),('org','other','1');
-	INSERT INTO directory VALUES ('org','operator'),('org','owner'),('org','reader');
-	INSERT INTO reviewed_owner VALUES ('org','book','owner'),('org','other','owner');
-	INSERT INTO legacy VALUES ('org','book','reader','restricted');
-	INSERT INTO import_operator VALUES ('org','user','operator','importer');`);
+	// Rolebook's executor is the only user of its connection: the application's tables and rows
+	// go through it too.
+	const executor = createBunSqliteExecutor(":memory:");
+	for (const statement of [
+		"CREATE TABLE document(tenant TEXT NOT NULL,id TEXT NOT NULL,version TEXT NOT NULL,PRIMARY KEY(tenant,id))",
+		"CREATE TABLE import_authority(tenant TEXT PRIMARY KEY,configuration TEXT,assignments TEXT,approved_plan TEXT,approved_rollback TEXT)",
+		"CREATE TABLE import_operator(tenant TEXT,subject_type TEXT,subject_id TEXT,role TEXT)",
+		"CREATE TABLE directory(tenant TEXT,id TEXT,PRIMARY KEY(tenant,id))",
+		"CREATE TABLE legacy(tenant TEXT,doc TEXT,user TEXT,role TEXT)",
+		"CREATE TABLE reviewed_owner(tenant TEXT,doc TEXT,user TEXT)",
+		"INSERT INTO document VALUES ('org','book','1'),('org','other','1')",
+		"INSERT INTO directory VALUES ('org','operator'),('org','owner'),('org','reader')",
+		"INSERT INTO reviewed_owner VALUES ('org','book','owner'),('org','other','owner')",
+		"INSERT INTO legacy VALUES ('org','book','reader','restricted')",
+		"INSERT INTO import_operator VALUES ('org','user','operator','importer')",
+	])
+		await executor.query(statement);
+	const rows = async <T>(sql: string, values: readonly (string | number)[] = []) =>
+		(await executor.query(sql, values)).rows as T[];
 	const descriptor = {
 		resourceType: "document",
 		table: "document",
@@ -92,23 +97,23 @@ test("review legacy decisions, import as the operator, replay, and approve a den
 		target: { ...configuration, priorMemberships: [], incarnations: {}, unrelatedAssignments: [] },
 		missingExpiry: "permanent",
 		roleMap: { restricted: { label: "reader", rules: [read, deny] } },
-		rows: db
-			.query<{ doc: string; user: string; role: string }, [string]>(
+		rows: (
+			await rows<{ doc: string; user: string; role: string }>(
 				"SELECT doc,user,role FROM legacy WHERE tenant=?",
+				["org"],
 			)
-			.all("org")
-			.map((r) => ({ tenantId: "org", resourceId: r.doc, subject: subject(r.user), role: r.role })),
-		owners: db
-			.query<{ doc: string; user: string; eligible: number }, [string]>(
+		).map((r) => ({ tenantId: "org", resourceId: r.doc, subject: subject(r.user), role: r.role })),
+		owners: (
+			await rows<{ doc: string; user: string; eligible: number }>(
 				"SELECT o.doc,o.user,EXISTS(SELECT 1 FROM directory d WHERE d.tenant=o.tenant AND d.id=o.user) AS eligible FROM reviewed_owner o WHERE o.tenant=?",
+				["org"],
 			)
-			.all("org")
-			.map((r) => ({
-				tenantId: "org",
-				resourceId: r.doc,
-				owner: subject(r.user),
-				eligible: r.eligible === 1,
-			})),
+		).map((r) => ({
+			tenantId: "org",
+			resourceId: r.doc,
+			owner: subject(r.user),
+			eligible: r.eligible === 1,
+		})),
 	};
 	const matrix = (
 		[
@@ -137,12 +142,12 @@ test("review legacy decisions, import as the operator, replay, and approve a den
 		},
 	];
 	const review = reviewSharingImport(source, matrix, at, approvals);
-	db.query("INSERT INTO import_authority VALUES(?,?,?,?,'')").run(
+	await rows("INSERT INTO import_authority VALUES(?,?,?,?,'')", [
 		"org",
 		JSON.stringify(configuration),
 		"[]",
 		review.plan.planDigest,
-	);
+	]);
 	const identity: TenantIdentityAdapter = {
 		async resolvePrincipal({ subject, tenantId }) {
 			return {
@@ -150,7 +155,8 @@ test("review legacy decisions, import as the operator, replay, and approve a den
 				tenantScope: { type: "tenant", id: tenantId },
 				eligible:
 					subject.type === "user" &&
-					!!db.query("SELECT 1 FROM directory WHERE tenant=? AND id=?").get(tenantId, subject.id),
+					(await rows("SELECT 1 FROM directory WHERE tenant=? AND id=?", [tenantId, subject.id]))
+						.length > 0,
 				assignments: [],
 			};
 		},
@@ -180,7 +186,7 @@ test("review legacy decisions, import as the operator, replay, and approve a den
 		at,
 		[],
 	);
-	db.query("UPDATE import_authority SET approved_plan=?").run(changed.plan.planDigest);
+	await rows("UPDATE import_authority SET approved_plan=?", [changed.plan.planDigest]);
 	const conflicting = sharingImportApplication(
 		configuration,
 		identity,
@@ -190,7 +196,7 @@ test("review legacy decisions, import as the operator, replay, and approve a den
 		subject("operator"),
 	);
 	await expect(conflicting.apply(1)).rejects.toThrow("CONFLICT");
-	db.query("UPDATE import_authority SET approved_plan=?").run(review.plan.planDigest);
+	await rows("UPDATE import_authority SET approved_plan=?", [review.plan.planDigest]);
 	expect((await app.apply(1)).replayed).toBe(false);
 	expect((await app.apply(1)).replayed).toBe(true);
 	const history = await app.sharing
@@ -207,7 +213,7 @@ test("review legacy decisions, import as the operator, replay, and approve a den
 		});
 
 	expect((await app.apply(0)).replayed).toBe(true);
-	expect(db.query("SELECT source,actor_id,plan_digest FROM doc_rolebook_audit").get()).toEqual({
+	expect((await rows("SELECT source,actor_id,plan_digest FROM doc_rolebook_audit"))[0]).toEqual({
 		source: "import",
 		actor_id: "operator",
 		plan_digest: review.plan.planDigest,
@@ -220,12 +226,10 @@ test("review legacy decisions, import as the operator, replay, and approve a den
 			expiresAt: null,
 		},
 	];
-	db.query("UPDATE import_authority SET assignments=?").run(JSON.stringify(unrelated));
-	const current = db
-		.query<{ revision: string; incarnation: string }, []>(
-			"SELECT CAST(rolebook_sharing_revision AS TEXT) revision,incarnation_id incarnation FROM document d JOIN doc_rolebook_owner o ON d.id=o.resource_id AND d.tenant=o.tenant_id WHERE d.id='book'",
-		)
-		.get();
+	await rows("UPDATE import_authority SET assignments=?", [JSON.stringify(unrelated)]);
+	const [current] = await rows<{ revision: string; incarnation: string }>(
+		"SELECT CAST(rolebook_sharing_revision AS TEXT) revision,incarnation_id incarnation FROM document d JOIN doc_rolebook_owner o ON d.id=o.resource_id AND d.tenant=o.tenant_id WHERE d.id='book'",
+	);
 	if (!current) throw Error("Missing imported owner");
 	const preview = app.previewRollback(0, applied.commit, {
 		...current,
@@ -235,11 +239,12 @@ test("review legacy decisions, import as the operator, replay, and approve a den
 	});
 	if (!preview.ok) throw Error("Expected rollback preview");
 	expect(preview.plan.body.denyLifting).toEqual(["document:edit"]);
-	db.query("UPDATE import_authority SET approved_rollback=?").run(preview.plan.rollbackDigest);
+	await rows("UPDATE import_authority SET approved_rollback=?", [preview.plan.rollbackDigest]);
 	await expect(app.rollback(0, preview.plan)).rejects.toThrow("ACKNOWLEDGMENT_REQUIRED");
 	await app.rollback(0, preview.plan, preview.plan.rollbackDigest);
 	expect((await app.rollback(0, preview.plan, preview.plan.rollbackDigest)).replayed).toBe(true);
 	expect((await app.apply(0)).replayed).toBe(true);
-	expect(db.query("SELECT 1 FROM doc_rolebook_owner WHERE resource_id='book'").get()).toBeNull();
-	expect(db.query("SELECT 1 FROM doc_rolebook_member").get()).toBeNull();
+	expect(await rows("SELECT 1 FROM doc_rolebook_owner WHERE resource_id='book'")).toEqual([]);
+	expect(await rows("SELECT 1 FROM doc_rolebook_member")).toEqual([]);
+	await executor.close();
 });

@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { join } from "node:path";
+import { createBunSqliteQueryExecutorWithHost } from "../src/bun-query-executor.js";
 import {
 	decodeWorkerReady,
 	decodeWorkerResponse,
@@ -17,9 +18,13 @@ import {
 	type QueryWorkerSession,
 	runQueryWorker,
 } from "../src/bun-query-worker-core.js";
+import { SqliteCleanupFailedError, SqliteCommitOutcomeUnknownError } from "../src/bun.js";
+import { withImmediateRetry } from "../src/sql.js";
 import {
 	BunDatabase,
+	fakeHost,
 	holdWalRecovery,
+	rejectionOf,
 	type WalFile,
 	walFile,
 	walRecoveryNotInduced,
@@ -42,6 +47,7 @@ function database(statements: readonly string[] = ["CREATE TABLE item (v TEXT)"]
 type Faults = {
 	open?: boolean;
 	close?: boolean;
+	state?: (value: boolean) => boolean;
 	prepare?: (sql: string, database: QueryWorkerDatabase) => unknown;
 };
 
@@ -52,7 +58,7 @@ function faulty(faults: Faults): QueryWorkerDatabaseConstructor {
 		const inner = new BunDatabase(filename, options);
 		const wrapper: QueryWorkerDatabase = {
 			get inTransaction() {
-				return inner.inTransaction;
+				return faults.state ? faults.state(inner.inTransaction) : inner.inTransaction;
 			},
 			prepare(sql: string) {
 				const error = faults.prepare?.(sql, inner);
@@ -436,7 +442,40 @@ describe("SQLite query worker transactions and tokens", () => {
 			error: { type: "state" },
 		});
 		expect(send(session, { id: 6, op: "rollback", token })).toMatchObject({ ok: true });
+		expect(send(session, { id: 7, op: "query", sql: "SELECT 1", values: [] }).ok).toBe(true);
 		expect(file.connect().query("SELECT count(*) AS n FROM item").get()).toEqual({ n: 0 });
+	});
+
+	test("the parent preserves SQLite's own rollback error and reuses the worker", async () => {
+		const file = database(["CREATE TABLE item (v TEXT UNIQUE ON CONFLICT ROLLBACK)"]);
+		const sent: string[] = [];
+		const fake = fakeHost({
+			Database: faulty({
+				prepare(sql) {
+					sent.push(sql);
+				},
+			}),
+		});
+		const executor = createBunSqliteQueryExecutorWithHost(
+			{ filename: file.filename, maxConnections: 1 },
+			fake.host,
+		);
+		try {
+			const error = await rejectionOf(
+				withImmediateRetry(executor, async (tx) => {
+					await tx.query("INSERT INTO item VALUES ('a')");
+					await tx.query("INSERT INTO item VALUES ('a')");
+				}),
+			);
+			expect(error).toMatchObject({ name: "SQLiteError", code: "SQLITE_CONSTRAINT_UNIQUE" });
+			expect(fake.workers[0]?.posted.at(-1)).toContain('"op":"rollback"');
+			expect(sent).not.toContain("ROLLBACK");
+			expect((await executor.query("SELECT COUNT(*) AS n FROM item")).rows).toEqual([{ n: 0 }]);
+			expect(fake.workers).toHaveLength(1);
+			expect(fake.workers[0]?.terminated).toBe(false);
+		} finally {
+			await executor.close();
+		}
 	});
 
 	test("keeps the transaction open when COMMIT fails and reports when SQLite ended it", () => {
@@ -480,6 +519,230 @@ describe("SQLite query worker transactions and tokens", () => {
 		});
 		expect(send(failing, { id: 3, op: "rollback", token })).toMatchObject({
 			error: { type: "token" },
+		});
+	});
+
+	for (const fault of ["throw", "non-boolean"] as const)
+		test(`FAULT INJECTION: unreadable worker state after BEGIN (${fault}) stops the session before cleanup`, () => {
+			const statements: string[] = [];
+			let connection: QueryWorkerDatabase | undefined;
+			let armed = false;
+			const session = ready(
+				database(),
+				faulty({
+					prepare(sql, inner) {
+						connection = inner;
+						statements.push(sql);
+						if (sql === "BEGIN IMMEDIATE") armed = true;
+					},
+					state(value) {
+						if (!armed) return value;
+						armed = false;
+						if (fault === "throw") throw new Error("unreadable state");
+						return "invalid" as unknown as boolean;
+					},
+				}),
+			);
+			try {
+				expect(() => send(session, { id: 1, op: "begin", token, mode: "immediate" })).toThrow();
+				expect(() => send(session, { id: 2, op: "rollback", token })).toThrow();
+				expect(() => send(session, { id: 3, op: "query", sql: "SELECT 1", values: [] })).toThrow();
+				expect(statements.at(-1)).toBe("BEGIN IMMEDIATE");
+				expect(connection?.inTransaction).toBe(true);
+			} finally {
+				connection?.close();
+			}
+		});
+
+	for (const point of [
+		"before statement",
+		"after statement",
+		"before commit",
+		"before rollback",
+	] as const) {
+		test(`FAULT INJECTION: one false flag ${point} permanently stops the worker session`, () => {
+			const sent: string[] = [];
+			let inject = false;
+			let connection: QueryWorkerDatabase | undefined;
+			const session = ready(
+				database(),
+				faulty({
+					prepare(sql, db) {
+						connection = db;
+						sent.push(sql);
+						if (point === "after statement" && sql === "SELECT 42") inject = true;
+					},
+					state(open) {
+						if (!inject) return open;
+						inject = false;
+						return false;
+					},
+				}),
+			);
+			try {
+				expect(send(session, { id: 1, op: "begin", token, mode: "deferred" }).ok).toBe(true);
+				inject = point !== "after statement";
+				const query = { id: 2, op: "tx-query", token, sql: "SELECT 42", values: [] } as const;
+				const commit = { id: 3, op: "commit", token } as const;
+				const rollback = { id: 4, op: "rollback", token } as const;
+				const first =
+					point === "before commit" ? commit : point === "before rollback" ? rollback : query;
+				const expectedSql = point === "after statement" ? ["SELECT 42"] : [];
+				const start = sent.length;
+				for (const request of [first, rollback, query, commit]) {
+					expect(send(session, request)).toMatchObject({
+						ok: false,
+						error: { type: "state" },
+						inTransaction: false,
+					});
+				}
+				expect(sent.slice(start)).toEqual(expectedSql);
+				expect(connection?.inTransaction).toBe(true);
+			} finally {
+				connection?.close();
+			}
+		});
+	}
+
+	for (const fault of ["one false read", "replacement", "persistent loss"] as const) {
+		for (const sibling of [false, true]) {
+			test(`FAULT INJECTION: held state reply (${fault}, sibling refusal=${sibling}) prevents busy replay`, async () => {
+				const file = database();
+				const held = Promise.withResolvers<() => void>();
+				const sent: string[] = [];
+				let connection: QueryWorkerDatabase | undefined;
+				let inject = false;
+				let holding = false;
+				let heldReply: QueryWorkerResponse | undefined;
+				const fake = fakeHost({
+					Database: faulty({
+						prepare(sql, db) {
+							sent.push(sql);
+							if (sql === "SELECT 42") {
+								connection = db;
+								inject = true;
+								holding = true;
+							}
+						},
+						state(open) {
+							if (!inject || !connection) return open;
+							inject = false;
+							if (fault === "one false read") return false;
+							const rollback = connection.prepare("ROLLBACK");
+							try {
+								rollback.run();
+							} finally {
+								rollback.finalize();
+							}
+							return connection.inTransaction;
+						},
+					}),
+				});
+				const executor = createBunSqliteQueryExecutorWithHost(
+					{ filename: file.filename, maxConnections: 1 },
+					(filename, events) =>
+						fake.host(filename, {
+							...events,
+							message(data) {
+								if (!holding) return events.message(data);
+								holding = false;
+								heldReply = decodeWorkerResponse(data);
+								held.resolve(() => events.message(data));
+							},
+						}),
+				);
+				const busy = Object.assign(new Error("callback busy"), { code: "SQLITE_BUSY" });
+				let attempts = 0;
+				try {
+					const error = await rejectionOf(
+						withImmediateRetry(
+							executor,
+							async (tx) => {
+								if (++attempts > 1) return;
+								const statement = rejectionOf(tx.query("SELECT 42"));
+								const deliver = await held.promise;
+								try {
+									if (fault === "replacement" && connection) {
+										const begin = connection.prepare("BEGIN");
+										try {
+											begin.run();
+										} finally {
+											begin.finalize();
+										}
+									}
+									if (sibling) {
+										const nested = await rejectionOf(
+											tx.transaction({ behavior: "deferred" }, async () => {}),
+										);
+										expect(nested.message).toContain("Nested SQLite transactions");
+									}
+								} finally {
+									deliver();
+								}
+								await statement;
+								throw busy;
+							},
+							{ attempts: 2, backoffMs: () => 0 },
+						),
+					);
+					expect(heldReply).toMatchObject({
+						ok: false,
+						error: { type: "state" },
+						inTransaction: false,
+					});
+					expect(error).toBeInstanceOf(SqliteCleanupFailedError);
+					expect((error as SqliteCleanupFailedError).originalError).toBe(busy);
+					expect(attempts).toBe(1);
+					expect(sent.at(-1)).toBe("SELECT 42");
+					expect(
+						fake.workers[0]?.posted.some((message) => message.includes('"op":"rollback"')),
+					).toBe(false);
+					expect(fake.workers[0]?.terminated).toBe(true);
+					await executor.query("SELECT 99");
+					expect(fake.workers[0]?.exited).toBe(true);
+					expect(fake.workers).toHaveLength(2);
+				} finally {
+					await executor.close();
+				}
+			});
+		}
+	}
+
+	test("FAULT INJECTION: a ROLLBACK that throws after ending the transaction is unconfirmed", () => {
+		const session = ready(
+			database(),
+			faulty({
+				prepare: (sql, inner) => {
+					if (sql !== "ROLLBACK") return undefined;
+					inner.prepare(sql).run();
+					return new Error("injected rollback failure");
+				},
+			}),
+		);
+		send(session, { id: 1, op: "begin", token, mode: "immediate" });
+		expect(send(session, { id: 2, op: "rollback", token })).toMatchObject({
+			ok: false,
+			error: { type: "sql", message: "injected rollback failure" },
+			inTransaction: false,
+		});
+	});
+
+	test("FAULT INJECTION: a transaction already gone at rollback cannot confirm a callback signal", () => {
+		let handle: QueryWorkerDatabase | undefined;
+		const session = ready(
+			database(),
+			faulty({
+				prepare: (_sql, inner) => {
+					handle = inner;
+				},
+			}),
+		);
+		send(session, { id: 1, op: "begin", token, mode: "immediate" });
+		handle?.prepare("ROLLBACK").run();
+		expect(send(session, { id: 2, op: "rollback", token })).toMatchObject({
+			ok: false,
+			error: { type: "state" },
+			inTransaction: false,
 		});
 	});
 
@@ -549,8 +812,73 @@ describe("SQLite query worker transactions and tokens", () => {
 		failRollback = true;
 		expect(send(snapshotFails, { id: 4, op: "begin", token, mode: "immediate" })).toMatchObject({
 			ok: false,
+			error: {
+				type: "cleanup",
+				original: { message: "snapshot failed" },
+				rollback: { message: "rollback failed" },
+			},
 			inTransaction: true,
 		});
+	});
+
+	test("FAULT INJECTION: failed rollback after a snapshot error stays terminal even if it ended the transaction", () => {
+		const sent: string[] = [];
+		const session = ready(
+			database(),
+			faulty({
+				prepare(sql, inner) {
+					sent.push(sql);
+					if (sql.startsWith("SELECT 1 FROM main.sqlite_schema"))
+						return Object.assign(new Error("snapshot busy"), { code: "SQLITE_BUSY" });
+					if (sql === "ROLLBACK") {
+						inner.prepare(sql).run();
+						return Object.assign(new Error("rollback failed"), { code: "SQLITE_IOERR" });
+					}
+				},
+			}),
+		);
+		expect(send(session, { id: 1, op: "begin", token, mode: "lease" })).toMatchObject({
+			ok: false,
+			error: {
+				type: "cleanup",
+				original: { code: "SQLITE_BUSY" },
+				rollback: { code: "SQLITE_IOERR" },
+			},
+			inTransaction: false,
+		});
+		expect(sent.at(-1)).toBe("ROLLBACK");
+	});
+
+	test("FAULT INJECTION: a lost transaction during setup cannot be rolled back after a later positive read", () => {
+		for (const point of ["BEGIN IMMEDIATE", "PRAGMA busy_timeout"]) {
+			const sent: string[] = [];
+			let inject = false;
+			const session = ready(
+				database(),
+				faulty({
+					prepare(sql) {
+						sent.push(sql);
+						if (sql === point && sent.includes("BEGIN IMMEDIATE")) inject = true;
+					},
+					state(value) {
+						if (!inject) return value;
+						inject = false;
+						return false;
+					},
+				}),
+			);
+			expect(send(session, { id: 1, op: "begin", token, mode: "immediate" })).toMatchObject({
+				ok: false,
+				error: { type: "state" },
+				inTransaction: false,
+			});
+			expect(send(session, { id: 2, op: "query", sql: "SELECT 1", values: [] })).toMatchObject({
+				ok: false,
+				error: { type: "state" },
+				inTransaction: false,
+			});
+			expect(sent.at(-1)).toBe(point);
+		}
 	});
 
 	test("a lease is read-only from BEGIN to its end, then the connection writes again", () => {
@@ -689,41 +1017,201 @@ describe("SQLite query worker transactions and tokens", () => {
 		});
 	});
 
-	test("a statement outside a transaction never leaves one open", () => {
-		const file = database();
-		const session = ready(file);
-		// The parent refuses transaction control; the worker still rolls back if one slips past.
-		expect(send(session, { id: 1, op: "query", sql: "BEGIN IMMEDIATE", values: [] })).toMatchObject(
-			{
+	for (const fault of ["ended", "throws", "invalid"] as const)
+		test(`FAULT INJECTION: stop before settings when snapshot state is ${fault}`, () => {
+			const sent: string[] = [];
+			let snapshot = false;
+			let handle: QueryWorkerDatabase | undefined;
+			const session = ready(
+				database(),
+				faulty({
+					prepare(sql, db) {
+						handle = db;
+						if (snapshot) sent.push(sql);
+						if (sql.startsWith("SELECT 1 FROM main.sqlite_schema")) snapshot = true;
+					},
+					state(open) {
+						if (!snapshot) return open;
+						if (fault === "throws") throw new Error("state unavailable");
+						return fault === "ended" ? false : (null as unknown as boolean);
+					},
+				}),
+			);
+			const start = () => send(session, { id: 1, op: "begin", token, mode: "immediate" });
+			try {
+				if (fault === "ended")
+					expect(start()).toMatchObject({
+						ok: false,
+						error: { type: "state" },
+						inTransaction: false,
+					});
+				else expect(start).toThrow();
+				expect(snapshot).toBe(true);
+				expect(sent).toEqual([]);
+			} finally {
+				handle?.close();
+			}
+		});
+
+	for (const open of [false, true])
+		test(`FAULT INJECTION: preserve the first flag after a failed COMMIT (open=${open})`, () => {
+			let committing = false;
+			let reads = 0;
+			const session = ready(
+				database(),
+				faulty({
+					prepare(sql, db) {
+						if (sql !== "COMMIT") return;
+						if (!open) {
+							const commit = db.prepare("COMMIT");
+							try {
+								commit.run();
+							} finally {
+								commit.finalize();
+							}
+						}
+						committing = true;
+						return new Error("commit failed");
+					},
+					state(actual) {
+						return committing && ++reads > 1 ? !actual : actual;
+					},
+				}),
+			);
+			expect(send(session, { id: 1, op: "begin", token, mode: "immediate" }).ok).toBe(true);
+			expect(send(session, { id: 2, op: "commit", token })).toMatchObject({
 				ok: false,
-				error: { type: "state" },
-				inTransaction: false,
-			},
-		);
-		expect(file.connect().run("INSERT INTO item VALUES ('lock is free')").changes).toBe(1);
-		let failRollback = false;
+				error: { type: "sql", message: "commit failed" },
+				inTransaction: open,
+			});
+			committing = false;
+			expect(reads).toBe(1);
+			if (open) expect(send(session, { id: 3, op: "rollback", token }).ok).toBe(true);
+			expect(send(session, { id: 4, op: "query", sql: "SELECT 1", values: [] }).ok).toBe(true);
+		});
+
+	for (const fault of ["replacement", "one bad flag"] as const)
+		test(`FAULT INJECTION: unexpected open state after COMMIT (${fault}) requires reconciliation`, async () => {
+			const file = database();
+			const sent: string[] = [];
+			let committing: QueryWorkerDatabase | undefined;
+			const fake = fakeHost({
+				Database: faulty({
+					prepare(sql, inner) {
+						sent.push(sql);
+						if (sql === "COMMIT") committing = inner;
+					},
+					state(open) {
+						if (!committing || open) return open;
+						const db = committing;
+						committing = undefined;
+						if (fault === "one bad flag") return true;
+						const replacement = db.prepare("BEGIN IMMEDIATE");
+						try {
+							replacement.run();
+						} finally {
+							replacement.finalize();
+						}
+						return db.inTransaction;
+					},
+				}),
+			});
+			const executor = createBunSqliteQueryExecutorWithHost(
+				{ filename: file.filename, maxConnections: 1 },
+				fake.host,
+			);
+			try {
+				let attempts = 0;
+				const error = await rejectionOf(
+					withImmediateRetry(executor, async (tx) => {
+						attempts++;
+						await tx.query("INSERT INTO item VALUES ('saved')");
+					}),
+				);
+				expect(error).toBeInstanceOf(SqliteCommitOutcomeUnknownError);
+				expect(attempts).toBe(1);
+				expect(sent.at(-1)).toBe("COMMIT");
+				expect(fake.workers[0]?.terminated).toBe(true);
+				expect(file.connect().query("SELECT v FROM item").all()).toEqual([{ v: "saved" }]);
+				await executor.query("INSERT INTO item VALUES ('next')");
+				expect(fake.workers[0]?.exited).toBe(true);
+				expect(fake.workers).toHaveLength(2);
+			} finally {
+				await executor.close();
+			}
+		});
+
+	test("a standalone BEGIN that slips past the parent reports the open state and refuses more work", () => {
+		const file = database();
+		let handle: QueryWorkerDatabase | undefined;
 		const stuck = ready(
 			file,
 			faulty({
-				prepare: (sql) =>
-					sql === "ROLLBACK" && failRollback ? new Error("rollback failed") : undefined,
+				prepare: (_sql, inner) => {
+					handle = inner;
+				},
 			}),
 		);
-		failRollback = true;
-		expect(send(stuck, { id: 1, op: "query", sql: "BEGIN", values: [] })).toMatchObject({
-			ok: false,
-			error: { type: "state" },
-			inTransaction: true,
+		try {
+			expect(send(stuck, { id: 1, op: "query", sql: "BEGIN IMMEDIATE", values: [] })).toMatchObject(
+				{
+					ok: false,
+					error: { type: "state" },
+					inTransaction: true,
+				},
+			);
+			// While a transaction is open on the connection, nothing runs outside it.
+			expect(send(stuck, { id: 2, op: "query", sql: "SELECT 1", values: [] })).toMatchObject({
+				ok: false,
+				error: { type: "state" },
+			});
+			expect(send(stuck, { id: 3, op: "begin", token, mode: "deferred" })).toMatchObject({
+				ok: false,
+				error: { type: "state" },
+			});
+		} finally {
+			handle?.close();
+		}
+		expect(file.connect().run("INSERT INTO item VALUES ('lock is free')").changes).toBe(1);
+	});
+
+	test("FAULT INJECTION: a standalone query that finds an unexpected transaction discards the worker without sending ROLLBACK", async () => {
+		const file = database();
+		const sent: string[] = [];
+		const fake = fakeHost({
+			Database: faulty({
+				prepare(sql, inner) {
+					sent.push(sql);
+					if (sql !== "SELECT 7") return;
+					for (const text of ["BEGIN IMMEDIATE", "INSERT INTO item VALUES ('injected')"]) {
+						const statement = inner.prepare(text);
+						try {
+							statement.run();
+						} finally {
+							statement.finalize();
+						}
+					}
+				},
+			}),
 		});
-		// While a transaction is open on the connection, nothing runs outside it.
-		expect(send(stuck, { id: 2, op: "query", sql: "SELECT 1", values: [] })).toMatchObject({
-			ok: false,
-			error: { type: "state" },
-		});
-		expect(send(stuck, { id: 3, op: "begin", token, mode: "deferred" })).toMatchObject({
-			ok: false,
-			error: { type: "state" },
-		});
+		const executor = createBunSqliteQueryExecutorWithHost(
+			{ filename: file.filename, maxConnections: 1 },
+			fake.host,
+		);
+		try {
+			expect(await rejectionOf(executor.query("SELECT 7"))).toMatchObject({
+				code: "QUERY_UNAVAILABLE",
+			});
+			expect(sent.at(-1)).toBe("SELECT 7");
+			expect(fake.workers[0]?.terminated).toBe(true);
+			// Only the replacement, after exit, can write on this slot.
+			await executor.query("INSERT INTO item VALUES ('replacement')");
+			expect(fake.workers[0]?.exited).toBe(true);
+			expect(fake.workers).toHaveLength(2);
+			expect(file.connect().query("SELECT v FROM item").all()).toEqual([{ v: "replacement" }]);
+		} finally {
+			await executor.close();
+		}
 	});
 
 	test("reports SQL errors with their driver codes", () => {

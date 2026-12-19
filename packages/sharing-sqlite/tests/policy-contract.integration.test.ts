@@ -1,4 +1,3 @@
-import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import {
 	isPolicyStoreRowError,
@@ -19,6 +18,7 @@ import {
 	policyStoreTables,
 } from "../src/index.js";
 import { policyStoreSqliteFactory, policyVersionsSqliteFactory } from "./policy-sqlite-harness.js";
+import { sqlAll, sqlRun } from "./support.js";
 
 const versions = policyVersionsSqliteFactory();
 const stores = policyStoreSqliteFactory();
@@ -58,46 +58,46 @@ describe("SQLite policy contracts: in-memory strict listing profile", () => {
 
 describe("SQLite policy store schema", () => {
 	test("policy store migrations are idempotent and fail closed on drift", async () => {
-		const database = new Database(":memory:");
+		const database = createBunSqliteExecutor(":memory:");
 		try {
-			const executor = createBunSqliteExecutor(database);
+			const executor = database;
 			await applyPolicyStoreMigrations(executor);
 			await applyPolicyStoreMigrations(executor);
-			database.run("ALTER TABLE rolebook_policy_version DROP COLUMN label");
+			await sqlRun(database, "ALTER TABLE rolebook_policy_version DROP COLUMN label");
 			await expect(applyPolicyStoreMigrations(executor)).rejects.toThrow(
 				/incompatible required column label/,
 			);
 		} finally {
-			database.close();
+			await database.close();
 		}
 	});
 
 	test("rollback removes every policy table", async () => {
-		const database = new Database(":memory:");
+		const database = createBunSqliteExecutor(":memory:");
 		try {
-			const executor = createBunSqliteExecutor(database);
+			const executor = database;
 			await applyPolicyStoreMigrations(executor);
 			for (const step of createPolicyStoreRollbackMigrations()) {
 				expect(step.dataLoss?.length).toBeGreaterThan(0);
 				await executor.query(step.sql);
 			}
 			for (const table of Object.values(policyStoreTables())) {
-				const found = database
-					.query<{ name: string }, [string]>(
-						"SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
-					)
-					.all(table);
+				const found = await sqlAll<{ name: string }>(
+					database,
+					"SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+					table,
+				);
 				expect(found).toEqual([]);
 			}
 		} finally {
-			database.close();
+			await database.close();
 		}
 	});
 
 	test("activation history is gap-free and monotonic", async () => {
-		const database = new Database(":memory:");
+		const database = createBunSqliteExecutor(":memory:");
 		try {
-			const executor = createBunSqliteExecutor(database);
+			const executor = database;
 			for (const migration of createPolicyStoreMigrations()) await executor.query(migration.sql);
 			const store = createSqlitePolicyStore({ executor });
 			const actor = { type: "user", id: "owner" };
@@ -145,21 +145,20 @@ describe("SQLite policy store schema", () => {
 			await expect(
 				store.listActivations({ limit: 1, cursor: "not-a-cursor" }),
 			).rejects.toBeInstanceOf(PolicyAdministrationError);
-			const rows = database
-				.query<{ generation: string }, []>(
-					"SELECT CAST(generation AS TEXT) AS generation FROM rolebook_policy_activation ORDER BY generation",
-				)
-				.all();
+			const rows = await sqlAll<{ generation: string }>(
+				database,
+				"SELECT CAST(generation AS TEXT) AS generation FROM rolebook_policy_activation ORDER BY generation",
+			);
 			expect(rows.map((row) => row.generation)).toEqual(["1", "2"]);
 		} finally {
-			database.close();
+			await database.close();
 		}
 	});
 
 	test("the store returns decodable rows as records and only undecodable rows as UndecodableCustomRole", async () => {
-		const database = new Database(":memory:");
+		const database = createBunSqliteExecutor(":memory:");
 		try {
-			const executor = createBunSqliteExecutor(database);
+			const executor = database;
 			await applyPolicyStoreMigrations(executor);
 			const store = createSqlitePolicyStore({ executor });
 			const actor = { type: "user", id: "owner" };
@@ -196,8 +195,9 @@ describe("SQLite policy store schema", () => {
 			).toBe("applied");
 			const decoded = await store.readTenantRoles({ tenantId: "tenant_a" });
 			expect(decoded.roles.every((entry) => !("undecodable" in entry))).toBe(true);
-			database.run("PRAGMA ignore_check_constraints = ON");
-			database.run(
+			await sqlRun(database, "PRAGMA ignore_check_constraints = ON");
+			await sqlRun(
+				database,
 				"UPDATE rolebook_tenant_role SET defined_at_revision = 0 WHERE name = 'custom:broken'",
 			);
 			const mixed = await store.readTenantRoles({ tenantId: "tenant_a" });
@@ -210,10 +210,11 @@ describe("SQLite policy store schema", () => {
 				template: "missing",
 				rules: "{",
 			});
-			database.run(
+			await sqlRun(
+				database,
 				"UPDATE rolebook_tenant_role_revision SET revision = -1 WHERE tenant_id = 'tenant_a'",
 			);
-			database.run("PRAGMA ignore_check_constraints = OFF");
+			await sqlRun(database, "PRAGMA ignore_check_constraints = OFF");
 			let corrupt = false;
 			try {
 				await store.readTenantRoles({ tenantId: "tenant_a" });
@@ -222,13 +223,15 @@ describe("SQLite policy store schema", () => {
 			}
 			expect(corrupt).toBe(true);
 			const at = now.getTime();
-			database.run(
+			await sqlRun(
+				database,
 				`INSERT INTO rolebook_tenant_role (
   tenant_id, resource_type, name, template, rules, defined_at_revision,
   created_at, created_by_type, created_by_id, updated_at, updated_by_type, updated_by_id
 ) VALUES ('tenant_c', 'project', 'custom:other', 'viewer', '[]', 1, ${at}, 'user', 'owner', ${at}, 'user', 'owner')`,
 			);
-			database.run(
+			await sqlRun(
+				database,
 				"INSERT INTO rolebook_tenant_role_revision (tenant_id, revision) VALUES ('tenant_c', 1)",
 			);
 			const tenants = await store.listTenantsWithCustomRoles({ limit: 1 });
@@ -240,14 +243,14 @@ describe("SQLite policy store schema", () => {
 			});
 			expect(rest.tenantIds).toEqual(["tenant_c"]);
 		} finally {
-			database.close();
+			await database.close();
 		}
 	});
 
 	test("corrupt policy rows and cursors fail closed", async () => {
-		const database = new Database(":memory:");
+		const database = createBunSqliteExecutor(":memory:");
 		try {
-			const executor = createBunSqliteExecutor(database);
+			const executor = database;
 			await applyPolicyStoreMigrations(executor);
 			const store = createSqlitePolicyStore({ executor });
 			const actor = { type: "user", id: "owner" };
@@ -321,18 +324,20 @@ describe("SQLite policy store schema", () => {
 				}),
 			).rejects.toMatchObject({ name: "PolicyStoreRowError" });
 			const at = now.getTime();
-			const insert = database.prepare(
-				`INSERT INTO rolebook_tenant_role (
+			for (let index = 0; index < 257; index += 1)
+				await database.query(
+					`INSERT INTO rolebook_tenant_role (
   tenant_id, resource_type, name, template, rules, defined_at_revision,
   created_at, created_by_type, created_by_id, updated_at, updated_by_type, updated_by_id
 ) VALUES ('tenant_z', 'project', ?, 'viewer', '[]', 1, ?, 'user', 'owner', ?, 'user', 'owner')`,
-			);
-			for (let index = 0; index < 257; index += 1) insert.run(`custom:r${index}`, at, at);
+					[`custom:r${index}`, at, at],
+				);
 			await expect(store.readTenantRoles({ tenantId: "tenant_z" })).rejects.toMatchObject({
 				name: "PolicyStoreRowError",
 			});
 			const overlongTenant = "z".repeat(154);
-			database.run(
+			await sqlRun(
+				database,
 				`INSERT INTO rolebook_tenant_role (
   tenant_id, resource_type, name, template, rules, defined_at_revision,
   created_at, created_by_type, created_by_id, updated_at, updated_by_type, updated_by_id
@@ -345,8 +350,9 @@ describe("SQLite policy store schema", () => {
 			await expect(store.readTenantRoles({ tenantId: overlongTenant })).rejects.toMatchObject({
 				name: "PolicyStoreRowError",
 			});
-			database.run("PRAGMA ignore_check_constraints = ON");
-			database.run(
+			await sqlRun(database, "PRAGMA ignore_check_constraints = ON");
+			await sqlRun(
+				database,
 				`INSERT INTO rolebook_policy_version (digest, document, created_at, created_by_type, created_by_id)
 VALUES ('bad', '{}', ?, 'user', 'owner')`,
 				[at],
@@ -354,7 +360,8 @@ VALUES ('bad', '{}', ?, 'user', 'owner')`,
 			await expect(store.readVersion({ digest: "bad" })).rejects.toMatchObject({
 				name: "PolicyStoreRowError",
 			});
-			database.run(
+			await sqlRun(
+				database,
 				`INSERT INTO rolebook_policy_audit (event_id, action, actor_type, actor_id, occurred_at, digest)
 VALUES ('bad-digest', 'policy.version_saved', 'user', 'owner', ?, 'not-a-digest')`,
 				[at],
@@ -362,8 +369,9 @@ VALUES ('bad-digest', 'policy.version_saved', 'user', 'owner', ?, 'not-a-digest'
 			await expect(store.listAudit({ limit: 10 })).rejects.toMatchObject({
 				name: "PolicyStoreRowError",
 			});
-			database.run("DELETE FROM rolebook_policy_audit WHERE event_id = 'bad-digest'");
-			database.run(
+			await sqlRun(database, "DELETE FROM rolebook_policy_audit WHERE event_id = 'bad-digest'");
+			await sqlRun(
+				database,
 				`INSERT INTO rolebook_policy_audit (event_id, action, actor_type, actor_id, occurred_at)
 VALUES ('bad-action', 'nope', 'user', 'owner', ?)`,
 				[at],
@@ -371,26 +379,27 @@ VALUES ('bad-action', 'nope', 'user', 'owner', ?)`,
 			await expect(store.listAudit({ limit: 10 })).rejects.toMatchObject({
 				name: "PolicyStoreRowError",
 			});
-			database.run("DELETE FROM rolebook_policy_audit WHERE event_id = 'bad-action'");
+			await sqlRun(database, "DELETE FROM rolebook_policy_audit WHERE event_id = 'bad-action'");
 		} finally {
-			database.close();
+			await database.close();
 		}
 
-		const loose = new Database(":memory:");
+		const loose = createBunSqliteExecutor(":memory:");
 		try {
-			loose.run(`CREATE TABLE rolebook_policy_version (
+			await sqlRun(
+				loose,
+				`CREATE TABLE rolebook_policy_version (
   digest TEXT PRIMARY KEY NOT NULL,
   document TEXT NOT NULL,
   label TEXT,
   created_at INTEGER NOT NULL,
   created_by_type TEXT NOT NULL,
   created_by_id TEXT NOT NULL
-)`);
-			await expect(applyPolicyStoreMigrations(createBunSqliteExecutor(loose))).rejects.toThrow(
-				/ordinary STRICT table/,
+)`,
 			);
+			await expect(applyPolicyStoreMigrations(loose)).rejects.toThrow(/ordinary STRICT table/);
 		} finally {
-			loose.close();
+			await loose.close();
 		}
 	});
 });

@@ -2,17 +2,24 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { QueryConfigurationError } from "@rolebook/sharing/internal/transaction-runtime";
 import {
 	createBunSqliteQueryExecutorWithHost,
+	expireProtectedTransactions,
 	isBunSqliteQueryExecutor,
 	QueryLeaseExpiredError,
+	runSqliteProtectedReadTransaction,
+	runSqliteProtectedTransaction,
 	runSqliteQueryLease,
 	type SqliteQueryExecutor,
 	startSqliteQueryLease,
 } from "../src/bun-query-executor.js";
 import { MAX_QUERY_IPC_BYTES } from "../src/bun-query-protocol.js";
 import { createBunSqliteQueryExecutor, QueryCloseError } from "../src/bun-query.js";
-import { SqliteCommitOutcomeUnknownError } from "../src/bun.js";
+import {
+	SqliteCleanupFailedError,
+	SqliteCommitOutcomeUnknownError,
+	SqliteStatementInputError,
+} from "../src/bun.js";
 import { QueryUnavailableError } from "../src/query-errors.js";
-import { withImmediateRetry } from "../src/sql.js";
+import { type ParameterizedSqliteExecutor, withImmediateRetry } from "../src/sql.js";
 import {
 	eventually,
 	type FakeHostOptions,
@@ -23,6 +30,7 @@ import {
 	type WalFile,
 	walFile,
 } from "./bun-query-support.js";
+import { READERS, SIGNALS } from "./fixtures/rollback-signals.js";
 
 const files: WalFile[] = [];
 const executors: SqliteQueryExecutor[] = [];
@@ -52,6 +60,29 @@ function setup(options: FakeHostOptions & { readonly maxConnections?: number } =
 function refusal(request: string, error: object, inTransaction = false): string {
 	const { id } = JSON.parse(request) as { id: number };
 	return JSON.stringify({ id, ok: false, error, inTransaction });
+}
+
+const protectedLifetime = {
+	milliseconds: 2000,
+	refused: () => new Error("unexpected settings"),
+	timeout: () => new Error("unexpected timeout"),
+};
+
+function runWorkerTransaction(
+	kind: "ordinary" | "protected" | "protected-read" | "lease",
+	executor: SqliteQueryExecutor,
+	operation: (tx: ParameterizedSqliteExecutor) => Promise<void>,
+) {
+	switch (kind) {
+		case "ordinary":
+			return withImmediateRetry(executor, operation, { backoffMs: () => 0 });
+		case "protected":
+			return runSqliteProtectedTransaction(executor, protectedLifetime, operation);
+		case "protected-read":
+			return runSqliteProtectedReadTransaction(executor, protectedLifetime.refused, operation);
+		case "lease":
+			return runSqliteQueryLease(executor, { remainingMs: 2000 }, operation);
+	}
 }
 
 describe("worker executor configuration", () => {
@@ -371,24 +402,152 @@ describe("worker executor failure handling", () => {
 			await rejectionOf(executor.transaction({ behavior: "deferred" }, async () => 1)),
 		).toBeInstanceOf(QueryUnavailableError);
 		expect(fake.workers[0]?.terminated).toBe(true);
-		const stillOpen = setup({
-			intercept: (request) =>
-				request.includes('"op":"begin"')
-					? refusal(request, { type: "sql", name: "SQLiteError", message: "stuck" }, true)
-					: undefined,
-		});
-		expect(
-			await rejectionOf(stillOpen.executor.transaction({ behavior: "deferred" }, async () => 1)),
-		).toMatchObject({ message: "stuck" });
-		expect(stillOpen.fake.workers[0]?.terminated).toBe(true);
 	});
 
-	test("a COMMIT or ROLLBACK refused by the worker retires it without claiming a commit", async () => {
+	for (const kind of ["ordinary", "protected", "protected-read", "lease"] as const) {
+		test(`FAULT INJECTION: ${kind} local refusal still needs cleanup when its worker subsequently exits`, async () => {
+			const { executor, fake } = setup();
+			let local: Error | undefined;
+			const error = await rejectionOf(
+				runWorkerTransaction(kind, executor, async (tx) => {
+					local = await rejectionOf(tx.query("SELECT ?", ["x".repeat(MAX_QUERY_IPC_BYTES)]));
+					fake.workers[0]?.exit();
+				}),
+			);
+			expect(local).toBeInstanceOf(QueryUnavailableError);
+			expect(error).toBeInstanceOf(SqliteCleanupFailedError);
+			expect((error as SqliteCleanupFailedError).originalError).toBe(local);
+		});
+
+		for (const open of [true, false]) {
+			test(`FAULT INJECTION: ${kind} snapshot busy with failed cleanup, open=${open}, never retries`, async () => {
+				let attempts = 0;
+				const { executor, fake } = setup({
+					intercept: (request) => {
+						if (!request.includes('"op":"begin"')) return;
+						attempts++;
+						const busy = {
+							type: "sql",
+							name: "SQLiteError",
+							code: "SQLITE_BUSY",
+							message: "snapshot busy",
+						};
+						const rollback = {
+							type: "sql",
+							name: "SQLiteError",
+							code: "SQLITE_IOERR",
+							message: "rollback failed",
+						};
+						return refusal(
+							request,
+							open ? busy : { type: "cleanup", original: busy, rollback },
+							open,
+						);
+					},
+				});
+				let entered = false;
+				const error = await rejectionOf(
+					runWorkerTransaction(kind, executor, async () => {
+						entered = true;
+					}),
+				);
+				expect(error).toBeInstanceOf(SqliteCleanupFailedError);
+				const cleanup = error as SqliteCleanupFailedError;
+				expect(cleanup.originalError).toMatchObject({
+					code: "SQLITE_BUSY",
+					message: "snapshot busy",
+				});
+				if (!open) expect(cleanup.rollbackError).toMatchObject({ code: "SQLITE_IOERR" });
+				expect(cleanup.cause).toBeUndefined();
+				for (const read of Object.values(READERS)) expect(read(cleanup)).toBe(false);
+				expect(attempts).toBe(1);
+				expect(entered).toBe(false);
+				expect(fake.workers[0]?.terminated).toBe(true);
+			});
+		}
+
+		if (kind === "ordinary") continue;
+		for (const [name, signal] of SIGNALS) {
+			test(`FAULT INJECTION: ${kind} hides ${name} after rollback failure`, async () => {
+				const { executor, fake } = setup({
+					intercept: (request) =>
+						request.includes('"op":"rollback"')
+							? refusal(request, { type: "state" }, true)
+							: undefined,
+				});
+				const original = signal();
+				const error = await rejectionOf(
+					runWorkerTransaction(kind, executor, async () => {
+						throw original;
+					}),
+				);
+				expect(error).toBeInstanceOf(SqliteCleanupFailedError);
+				expect((error as SqliteCleanupFailedError).originalError).toBe(original);
+				expect(error.cause).toBeUndefined();
+				for (const read of Object.values(READERS)) expect(read(error)).toBe(false);
+				expect(fake.workers[0]?.terminated).toBe(true);
+			});
+		}
+		test(`FAULT INJECTION: ${kind} caught busy followed by failed rollback is terminal`, async () => {
+			const { executor } = setup({
+				intercept: (request) => {
+					if (request.includes('"op":"tx-query"'))
+						return refusal(
+							request,
+							{
+								type: "sql",
+								name: "SQLiteError",
+								code: "SQLITE_BUSY",
+								message: "busy",
+							},
+							true,
+						);
+					if (request.includes('"op":"rollback"')) return refusal(request, { type: "state" }, true);
+				},
+			});
+			const error = await rejectionOf(
+				runWorkerTransaction(kind, executor, async (tx) => {
+					await rejectionOf(tx.query("SELECT 1"));
+				}),
+			);
+			expect(error).toBeInstanceOf(SqliteCleanupFailedError);
+			expect((error as SqliteCleanupFailedError).originalError).toMatchObject({
+				code: "SQLITE_BUSY",
+			});
+			for (const read of Object.values(READERS)) expect(read(error)).toBe(false);
+		});
+	}
+
+	test("FAULT INJECTION: a protected timeout while a state refusal is in flight requires cleanup", async () => {
+		const { executor, fake } = setup({
+			transform(response, request) {
+				if (!request.includes('"op":"tx-query"')) return response;
+				expect(expireProtectedTransactions(executor)).toBe(1);
+				return refusal(request, { type: "state" }, false);
+			},
+		});
+		const timeout = new QueryUnavailableError();
+		const error = await rejectionOf(
+			runSqliteProtectedTransaction(
+				executor,
+				{ ...protectedLifetime, timeout: () => timeout },
+				(tx) => tx.query("SELECT 1"),
+			),
+		);
+		expect(error).toBeInstanceOf(SqliteCleanupFailedError);
+		expect((error as SqliteCleanupFailedError).originalError).toBe(timeout);
+		expect(fake.workers[0]?.posted.some((message) => message.includes('"op":"rollback"'))).toBe(
+			false,
+		);
+		expect(fake.workers[0]?.terminated).toBe(true);
+	});
+
+	test("a refusal before COMMIT or during ROLLBACK retires the worker without claiming a commit", async () => {
 		const refuse = { op: "" };
 		const { executor, fake, count } = setup({
 			intercept: (request) =>
 				refuse.op !== "" && request.includes(`"op":"${refuse.op}"`)
-					? refusal(request, { type: "state" }, true)
+					? refusal(request, { type: "state" }, refuse.op === "rollback")
 					: undefined,
 		});
 		refuse.op = "commit";
@@ -402,16 +561,49 @@ describe("worker executor failure handling", () => {
 		expect(fake.workers[0]?.terminated).toBe(true);
 		refuse.op = "rollback";
 		const original = new Error("application failure");
-		expect(
-			await rejectionOf(
-				executor.transaction({ behavior: "immediate" }, async () => {
-					throw original;
-				}),
-			),
-		).toBe(original);
+		const cleanup = await rejectionOf(
+			executor.transaction({ behavior: "immediate" }, async () => {
+				throw original;
+			}),
+		);
+		expect(cleanup).toBeInstanceOf(SqliteCleanupFailedError);
+		expect((cleanup as SqliteCleanupFailedError).originalError).toBe(original);
+		expect((cleanup as SqliteCleanupFailedError).rollbackError).toBeInstanceOf(
+			QueryUnavailableError,
+		);
 		expect(fake.workers[1]?.terminated).toBe(true);
 		await nextTurn();
 		expect(count()).toBe(0);
+	});
+
+	test("FAULT INJECTION: a busy COMMIT followed by a failed rollback is never retried", async () => {
+		let attempts = 0;
+		const { executor, fake } = setup({
+			intercept: (request) => {
+				if (request.includes('"op":"commit"'))
+					return refusal(
+						request,
+						{ type: "sql", name: "SQLiteError", message: "busy", code: "SQLITE_BUSY", errno: 5 },
+						true,
+					);
+				if (request.includes('"op":"rollback"')) return refusal(request, { type: "state" }, true);
+			},
+		});
+		const error = await rejectionOf(
+			withImmediateRetry(
+				executor,
+				async () => {
+					attempts++;
+				},
+				{ backoffMs: () => 0 },
+			),
+		);
+		expect(error).toBeInstanceOf(SqliteCleanupFailedError);
+		expect((error as SqliteCleanupFailedError).originalError).toMatchObject({
+			code: "SQLITE_BUSY",
+		});
+		expect(attempts).toBe(1);
+		expect(fake.workers[0]?.terminated).toBe(true);
 	});
 
 	test("a failed COMMIT rolls back, unless SQLite already ended the transaction", async () => {
@@ -450,7 +642,47 @@ describe("worker executor failure handling", () => {
 		expect(fake.workers).toHaveLength(1);
 	});
 
-	test("a worker that dies during ROLLBACK still reports the original error", async () => {
+	for (const [name, signal] of SIGNALS)
+		for (const reason of ["failed", "lost"] as const)
+			test(`FAULT INJECTION: ${name} stays hidden when worker rollback is ${reason}`, async () => {
+				const { executor, fake } = setup({
+					intercept: (request) =>
+						request.includes('"op":"rollback"')
+							? refusal(
+									request,
+									reason === "lost"
+										? { type: "state" }
+										: {
+												type: "sql",
+												name: "SQLiteError",
+												message: "busy",
+												code: "SQLITE_BUSY",
+												errno: 5,
+											},
+									reason === "failed",
+								)
+							: undefined,
+				});
+				const original = signal();
+				const error = await rejectionOf(
+					executor.transaction({ behavior: "immediate" }, async () => {
+						throw original;
+					}),
+				);
+				expect(error).toBeInstanceOf(SqliteCleanupFailedError);
+				const cleanup = error as SqliteCleanupFailedError;
+				expect(cleanup.originalError).toBe(original);
+				expect(cleanup.cause).toBeUndefined();
+				if (reason === "failed")
+					expect(cleanup.rollbackError).toMatchObject({ code: "SQLITE_BUSY" });
+				else expect(cleanup.rollbackError).toBeInstanceOf(QueryUnavailableError);
+				for (const read of Object.values(READERS)) expect(read(cleanup)).toBe(false);
+				expect(fake.workers[0]?.terminated).toBe(true);
+				await executor.query("SELECT 1");
+				expect(fake.workers).toHaveLength(2);
+			});
+
+	test("a worker that dies during ROLLBACK keeps the original error for diagnosis only", async () => {
 		const { executor, fake } = setup({
 			onPost: (message, worker) => {
 				if (message.includes('"op":"rollback"')) worker.hold = true;
@@ -466,7 +698,10 @@ describe("worker executor failure handling", () => {
 			);
 			await eventually(() => fake.workers[0]?.held.length === 1 || work.failures.length > 0);
 			fake.workers[0]?.crash();
-			expect(await rejectionOf(transaction)).toBe(original);
+			const error = await rejectionOf(transaction);
+			expect(error).toBeInstanceOf(SqliteCleanupFailedError);
+			expect((error as SqliteCleanupFailedError).originalError).toBe(original);
+			expect(error.cause).toBeUndefined();
 		} finally {
 			await work.drain(executor);
 		}
@@ -745,8 +980,9 @@ describe("worker executor capacity, leases and close", () => {
 		expect(await rejectionOf(executor.query("SELECT ?", [big]))).toBeInstanceOf(
 			QueryUnavailableError,
 		);
-		expect(await rejectionOf(executor.query("SELECT ?", [true as never]))).toBeInstanceOf(
-			TypeError,
+		// A value the executor does not bind is refused by name before anything is sent (5g).
+		expect(await rejectionOf(executor.query("SELECT ?", [undefined as never]))).toBeInstanceOf(
+			SqliteStatementInputError,
 		);
 		expect(fake.workers[0]?.posted.some((message) => message.includes(big))).toBe(false);
 		expect(

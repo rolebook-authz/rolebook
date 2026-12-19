@@ -68,6 +68,7 @@ import {
 import { createLibsqlExecutor } from "../src/libsql.js";
 import { sharingTables } from "../src/schema.js";
 import { withImmediateRetry, type ImmediateSqliteTransaction } from "../src/sql.js";
+import { retainedHandleForFaultInjection } from "./fixtures/retained-handle.mjs";
 import { hierarchyFamily } from "./support.js";
 
 type Driver = "bun" | "libsql" | "worker";
@@ -145,7 +146,11 @@ interface Seam {
  */
 async function createFixture(
 	driver: Driver,
-	options: { readonly unusual?: boolean; guardedOwner?: boolean } = {},
+	options: {
+		readonly unusual?: boolean;
+		guardedOwner?: boolean;
+		refuseRollback?: () => boolean;
+	} = {},
 ): Promise<ProtectedStructureFixture & { readonly raw: Database }> {
 	const directory = mkdtempSync(join(tmpdir(), "rolebook-enrolled-structure-"));
 	directories.push(directory);
@@ -255,19 +260,19 @@ ON CONFLICT (tenant_id, subject_type, id) DO UPDATE SET revision = revision + 1,
 		db.exec(
 			"PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=0; PRAGMA synchronous=FULL",
 		);
-		executor = createBunSqliteExecutor({
-			get inTransaction() {
-				return db.inTransaction;
-			},
-			prepare(sql) {
-				const seam = take(sql);
-				if (seam) {
-					seam.sync();
-					if (seam.fail) throw seam.fail();
-				}
-				return db.prepare(sql);
-			},
-		});
+		executor = createBunSqliteExecutor(() =>
+			// Fault injection: the test keeps the handle (see retained-handle.mjs).
+			retainedHandleForFaultInjection(db, {
+				prepare(sql: string) {
+					const seam = take(sql);
+					if (seam) {
+						seam.sync();
+						if (seam.fail) throw seam.fail();
+					}
+					return db.prepare(sql);
+				},
+			}),
+		);
 		close = async () => db.close();
 	} else if (driver === "libsql") {
 		const client = createClient({ url: `file:${path}` });
@@ -318,6 +323,17 @@ ON CONFLICT (tenant_id, subject_type, id) DO UPDATE SET revision = revision + 1,
 							request = JSON.parse(String(message)) as typeof request;
 						} catch {
 							request = {};
+						}
+						if (request.op === "rollback" && options.refuseRollback?.()) {
+							events.message(
+								JSON.stringify({
+									id: request.id,
+									ok: false,
+									error: { type: "state" },
+									inTransaction: true,
+								}),
+							);
+							return;
 						}
 						if (request.op === "begin") {
 							const before = takeBegin();
@@ -903,6 +919,57 @@ async function chain(f: Awaited<ReturnType<typeof createFixture>>) {
 	await f.create(A, folderRef("f2"), folderRef("r1"));
 	await f.create(A, documentRef("d1"), folderRef("f1"));
 }
+
+test("FAULT INJECTION: unconfirmed worker rollback cannot report an enrolled refusal or replay", async () => {
+	let refuse = false;
+	const f = await createFixture("worker", { refuseRollback: () => refuse });
+	try {
+		await chain(f);
+		const intent = async (resource: Ref) => ({
+			resource,
+			action: "delete",
+			incarnationId: await f.incarnation(A, resource),
+			idempotencyKey: crypto.randomUUID(),
+			expectedVersion: "v1",
+		});
+		const folders = f.writer("folder", A, protectedStructureOperator);
+		const parent = await intent(folderRef("f1"));
+		refuse = true;
+		expect(await outcome(folders.withManagedDelete(parent))).toMatchObject({
+			ok: false,
+			error: { code: "SQLITE_CLEANUP_FAILED", originalError: { name: "HierarchyCommandOutcome" } },
+		});
+		refuse = false;
+		expect(await f.receipts(A)).toBe(0);
+		expect(await outcome(folders.withManagedDelete(parent))).toMatchObject({
+			ok: false,
+			error: { code: "PROTECTED_WRITE_REFUSED", refusal: "hierarchy_not_leaf" },
+		});
+
+		// Commit the same intent between the preliminary read and the write. Only the
+		// second transaction sees the receipt inside the write and needs to roll back.
+		const documents = f.writer("document", A, protectedStructureOperator);
+		const leaf = await intent(documentRef("d1"));
+		let committed = false;
+		const settled = f.beforeNextWrite(async () => {
+			committed = (await documents.withManagedDelete(leaf)).status === "committed";
+			refuse = true;
+		});
+		const second = await outcome(documents.withManagedDelete(leaf));
+		await settled;
+		refuse = false;
+		expect(committed).toBe(true);
+		expect(second).toMatchObject({
+			ok: false,
+			error: { code: "SQLITE_CLEANUP_FAILED", originalError: { name: "EnrolledStructureReplay" } },
+		});
+		expect((await documents.withManagedDelete(leaf)).status).toBe("replayed");
+		expect(await f.receipts(A)).toBe(1);
+		expect(await f.outbox(A)).toHaveLength(1);
+	} finally {
+		await f.close();
+	}
+}, 120_000);
 
 async function moveD1(
 	f: Awaited<ReturnType<typeof createFixture>>,

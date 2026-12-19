@@ -12,6 +12,7 @@ import {
 	policyDatabaseFor,
 	policyVersionsSqliteFactory,
 } from "./policy-sqlite-harness.js";
+import { sqlGet, sqlRun } from "./support.js";
 
 const { owner, editor } = sharingAdapterContractSubjects;
 const actor = { type: owner.type, id: owner.id };
@@ -126,7 +127,7 @@ describe("SQLite policy concurrency", () => {
 				expect(await store.readActivePointer()).toEqual(baseline);
 			});
 		} finally {
-			file.dispose();
+			await file.dispose();
 		}
 	});
 	test("an activation during an open mutation transaction waits for it", async () => {
@@ -221,7 +222,7 @@ describe("SQLite policy concurrency", () => {
 			expect(await activating).toEqual({ status: "activated", generation: "2" });
 		} finally {
 			gate.release.resolve();
-			file.dispose();
+			await file.dispose();
 		}
 	});
 
@@ -255,7 +256,7 @@ describe("SQLite policy concurrency", () => {
 			expect(granted.ok).toBe(true);
 			if (granted.ok) expect(granted.policyVersion?.startsWith("2:")).toBe(true);
 		} finally {
-			database?.dispose();
+			await database?.dispose();
 		}
 	});
 
@@ -299,7 +300,7 @@ describe("SQLite policy concurrency", () => {
 			expect(await deleting).toMatchObject({ status: "conflict" });
 		} finally {
 			held.release();
-			file.dispose();
+			await file.dispose();
 		}
 	});
 
@@ -381,7 +382,7 @@ describe("SQLite policy concurrency", () => {
 			expect(await writing).toEqual({ status: "applied", revision: "1" });
 		} finally {
 			gate.release.resolve();
-			file.dispose();
+			await file.dispose();
 		}
 
 		const fixture = await policyVersionsSqliteFactory().create();
@@ -407,18 +408,22 @@ describe("SQLite policy concurrency", () => {
 				});
 			expect(granted).toMatchObject({ ok: false, code: "TENANT_ROLES_CHANGED" });
 		} finally {
-			database?.dispose();
+			await database?.dispose();
 		}
 	});
 
 	test("a thrown policy fence rolls back", async () => {
 		const fixture = await policyVersionsSqliteFactory().create();
 		const database = policyDatabaseFor(fixture.store);
+		if (!database) throw new Error("the SQLite factory registers its database");
 		try {
 			await fixture.seed();
-			const membersBefore = database?.database
-				.query<{ count: number }, []>("SELECT count(*) AS count FROM project_rolebook_member")
-				.get()?.count;
+			const membersBefore = (
+				await sqlGet<{ count: number }>(
+					database.executor,
+					"SELECT count(*) AS count FROM project_rolebook_member",
+				)
+			)?.count;
 			fixture.throwFromNextFence();
 			await expect(
 				fixture.sharing.forTenant({ tenantId: "tenant_a", actor: owner }).execute({
@@ -429,74 +434,95 @@ describe("SQLite policy concurrency", () => {
 					idempotencyKey: "fence-throws",
 				}),
 			).rejects.toThrow("policy fence failed");
-			const membersAfter = database?.database
-				.query<{ count: number }, []>("SELECT count(*) AS count FROM project_rolebook_member")
-				.get()?.count;
+			const membersAfter = (
+				await sqlGet<{ count: number }>(
+					database.executor,
+					"SELECT count(*) AS count FROM project_rolebook_member",
+				)
+			)?.count;
 			expect(membersAfter).toBe(membersBefore);
-			const idempotency = database?.database
-				.query<{ count: number }, []>("SELECT count(*) AS count FROM project_rolebook_idempotency")
-				.get()?.count;
+			const idempotency = (
+				await sqlGet<{ count: number }>(
+					database.executor,
+					"SELECT count(*) AS count FROM project_rolebook_idempotency",
+				)
+			)?.count;
 			expect(idempotency).toBe(0);
 		} finally {
-			database?.dispose();
+			await database?.dispose();
 		}
 	});
 
 	test("a failing policy audit insert rolls back", async () => {
 		const fixture = await policyVersionsSqliteFactory().create();
 		const database = policyDatabaseFor(fixture.store);
+		if (!database) throw new Error("the SQLite factory registers its database");
 		try {
-			database?.database.run(`CREATE TRIGGER rolebook_policy_audit_fail
+			await sqlRun(
+				database.executor,
+				`CREATE TRIGGER rolebook_policy_audit_fail
 BEFORE INSERT ON rolebook_policy_audit
 BEGIN
   SELECT RAISE(ABORT, 'policy audit append failed');
-END`);
-			const versionsBefore = database?.database
-				.query<{ count: number }, []>("SELECT count(*) AS count FROM rolebook_policy_version")
-				.get()?.count;
+END`,
+			);
+			const versionsBefore = (
+				await sqlGet<{ count: number }>(
+					database.executor,
+					"SELECT count(*) AS count FROM rolebook_policy_version",
+				)
+			)?.count;
 			await expect(
 				fixture.store.saveVersion({
 					version: { digest: digest("ee"), document: "{}", createdAt: now, createdBy: actor },
 					audit: { id: "audit-fails", action: "policy.version_saved", actor, occurredAt: now },
 				}),
 			).rejects.toThrow(/policy audit append failed/);
-			const versionsAfter = database?.database
-				.query<{ count: number }, []>("SELECT count(*) AS count FROM rolebook_policy_version")
-				.get()?.count;
+			const versionsAfter = (
+				await sqlGet<{ count: number }>(
+					database.executor,
+					"SELECT count(*) AS count FROM rolebook_policy_version",
+				)
+			)?.count;
 			expect(versionsAfter).toBe(versionsBefore);
 		} finally {
-			database?.dispose();
+			await database?.dispose();
 		}
 	});
 
 	test("counters are read as text past 2^53", async () => {
 		const fixture = await policyVersionsSqliteFactory().create();
 		const database = policyDatabaseFor(fixture.store);
+		if (!database) throw new Error("the SQLite factory registers its database");
 		try {
-			database?.database.run(
+			await sqlRun(
+				database.executor,
 				"INSERT INTO rolebook_tenant_role_revision (tenant_id, revision) VALUES ('tenant_a', 9007199254740993)",
 			);
 			expect(await fixture.store.readTenantRolesRevision({ tenantId: "tenant_a" })).toBe(
 				"9007199254740993",
 			);
-			database?.database.run(
+			await sqlRun(
+				database.executor,
 				"UPDATE rolebook_policy_active SET generation = 9007199254740993 WHERE singleton = 1",
 			);
 			expect((await fixture.store.readActivePointer()).generation).toBe("9007199254740993");
 		} finally {
-			database?.dispose();
+			await database?.dispose();
 		}
 	});
 
 	test("a row-decoding error from the SQLite store is corruption, not unavailability", async () => {
 		const fixture = await policyVersionsSqliteFactory().create();
 		const database = policyDatabaseFor(fixture.store);
+		if (!database) throw new Error("the SQLite factory registers its database");
 		try {
-			database?.database.run("PRAGMA foreign_keys = OFF");
-			database?.database.run(
+			await sqlRun(database.executor, "PRAGMA foreign_keys = OFF");
+			await sqlRun(
+				database.executor,
 				"UPDATE rolebook_policy_active SET digest = 'not-a-digest' WHERE singleton = 1",
 			);
-			database?.database.run("PRAGMA foreign_keys = ON");
+			await sqlRun(database.executor, "PRAGMA foreign_keys = ON");
 			let corrupt = false;
 			try {
 				await fixture.store.readActivePointer();
@@ -513,7 +539,7 @@ END`);
 				session.authorize({ resource: { type: "project", id: "project_1" }, action: "read" }),
 			).rejects.toMatchObject({ code: "POLICY_UNAVAILABLE", reason: "POINTER_INVALID" });
 		} finally {
-			database?.dispose();
+			await database?.dispose();
 		}
 	});
 });

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import type { OwnedExecutor } from "../src/bun.js";
 import {
 	applyResourceSharingMigrations,
 	applyResourceSharingRollbackMigrations,
@@ -8,9 +9,10 @@ import {
 import {
 	APPLICATION_SCHEMA,
 	applyStatements,
-	bunExecutor,
-	memoryDatabase,
+	memoryExecutor,
 	resource,
+	sqlAll,
+	sqlRun,
 } from "./support.js";
 
 const invoice = {
@@ -20,18 +22,21 @@ const invoice = {
 	sharingTablePrefix: "invoice",
 } as const;
 
-function sharingDatabase() {
-	const database = memoryDatabase();
-	applyStatements(database, [
+async function sharingDatabase() {
+	const database = memoryExecutor();
+	await applyStatements(database, [
 		...APPLICATION_SCHEMA,
 		"CREATE TABLE invoice (workspace_id TEXT NOT NULL, id TEXT NOT NULL, version TEXT NOT NULL, visibility TEXT NOT NULL, PRIMARY KEY (workspace_id, id))",
 	]);
-	return { database, executor: bunExecutor(database) };
+	return { database, executor: database };
 }
 
-function tables(database: ReturnType<typeof memoryDatabase>): readonly string[] {
+async function tables(database: OwnedExecutor): Promise<readonly string[]> {
 	return (
-		database.query("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all() as {
+		(await sqlAll(
+			database,
+			"SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name",
+		)) as {
 			name: string;
 		}[]
 	).map((row) => row.name);
@@ -39,16 +44,16 @@ function tables(database: ReturnType<typeof memoryDatabase>): readonly string[] 
 
 describe("SQLite rollback descriptor ownership", () => {
 	test("rejects a colliding descriptor before dropping another resource's sharing state", async () => {
-		const { database, executor } = sharingDatabase();
+		const { database, executor } = await sharingDatabase();
 		await applyResourceSharingMigrations(executor, resource);
-		const before = tables(database);
+		const before = await tables(database);
 		await expect(
 			applyResourceSharingRollbackMigrations(executor, {
 				...invoice,
 				sharingTablePrefix: "project",
 			}),
 		).rejects.toThrow("rolebook sharing rollback prefix is bound to another concrete descriptor");
-		expect(tables(database)).toEqual(before);
+		expect(await tables(database)).toEqual(before);
 	});
 
 	test.each([
@@ -57,27 +62,28 @@ describe("SQLite rollback descriptor ownership", () => {
 	])(
 		"rejects surviving sharing state when its descriptor %s is missing",
 		async (_missing, statement) => {
-			const { database, executor } = sharingDatabase();
+			const { database, executor } = await sharingDatabase();
 			await applyResourceSharingMigrations(executor, resource);
-			database.run(statement);
-			const before = tables(database);
+			await sqlRun(database, statement);
+			const before = await tables(database);
 			await expect(applyResourceSharingRollbackMigrations(executor, resource)).rejects.toThrow(
 				"rolebook sharing rollback requires its exact descriptor binding",
 			);
-			expect(tables(database)).toEqual(before);
+			expect(await tables(database)).toEqual(before);
 		},
 	);
 
 	test("allows exact-descriptor reruns and reapplication while retaining audit history", async () => {
-		const { database, executor } = sharingDatabase();
+		const { database, executor } = await sharingDatabase();
 		await applyResourceSharingMigrations(executor, resource);
 		await applyResourceSharingMigrations(executor, invoice);
-		database.run(
+		await sqlRun(
+			database,
 			"INSERT INTO project_rolebook_audit (event_id, tenant_id, resource_id, actor_type, actor_id, action, occurred_at, idempotency_key) VALUES ('kept', 't', 'r', 'user', 'owner', 'member.granted', 0, 'k')",
 		);
 		await applyResourceSharingRollbackMigrations(executor, resource);
 		await applyResourceSharingRollbackMigrations(executor, resource);
-		expect(tables(database)).toEqual([
+		expect(await tables(database)).toEqual([
 			"invoice",
 			"invoice_rolebook_audit",
 			"invoice_rolebook_idempotency",
@@ -113,7 +119,7 @@ describe("SQLite rollback descriptor ownership", () => {
 		]);
 		// The guard read the dropped tables, so it goes too; the other descriptor keeps its own.
 		expect(
-			database.query("SELECT name, tbl_name FROM sqlite_master WHERE type = 'trigger'").all(),
+			await sqlAll(database, "SELECT name, tbl_name FROM sqlite_master WHERE type = 'trigger'"),
 		).toEqual([
 			// The hierarchy control's permanence and immutability triggers stay with their tables.
 			{
@@ -179,34 +185,37 @@ describe("SQLite rollback descriptor ownership", () => {
 			{ name: "invoice_rolebook_key_guard", tbl_name: "invoice" },
 			{ name: "invoice_rolebook_delete_cleanup", tbl_name: "invoice" },
 		]);
-		database.run(
+		await sqlRun(
+			database,
 			"INSERT INTO project (workspace_id, id, version, visibility) VALUES ('t', 'r', 'v1', 'private')",
 		);
-		database.run("UPDATE project SET workspace_id = 'u' WHERE id = 'r'");
+		await sqlRun(database, "UPDATE project SET workspace_id = 'u' WHERE id = 'r'");
 		// The application revision column and the canonical key (here the primary key) remain.
-		expect(database.query("SELECT name FROM pragma_table_info('project')").all()).toContainEqual({
+		expect(await sqlAll(database, "SELECT name FROM pragma_table_info('project')")).toContainEqual({
 			name: "rolebook_sharing_revision",
 		});
 		await applyResourceSharingMigrations(executor, resource);
-		expect(database.query("SELECT event_id FROM project_rolebook_audit").all()).toEqual([
+		expect(await sqlAll(database, "SELECT event_id FROM project_rolebook_audit")).toEqual([
 			{ event_id: "kept" },
 		]);
 	});
 
 	test("never drops a canonical resource key the migration created", async () => {
-		const database = memoryDatabase();
-		database.run(
+		const database = memoryExecutor();
+		await sqlRun(
+			database,
 			"CREATE TABLE project (workspace_id TEXT NOT NULL, id TEXT NOT NULL, version TEXT NOT NULL, visibility TEXT NOT NULL)",
 		);
-		const executor = bunExecutor(database);
+		const executor = database;
 		await applyResourceSharingMigrations(executor, resource);
 		await applyResourceSharingRollbackMigrations(executor, resource, { dropAudit: true });
 		expect(
-			database
-				.query("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'project'")
-				.all(),
+			await sqlAll(
+				database,
+				"SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'project'",
+			),
 		).toEqual([{ name: "project_rolebook_owner_resource_key" }]);
-		expect(tables(database)).toEqual([
+		expect(await tables(database)).toEqual([
 			"project",
 			"rolebook_control_admission_bootstrap",
 			"rolebook_control_control_receipt",
@@ -230,24 +239,24 @@ describe("SQLite rollback descriptor ownership", () => {
 	});
 
 	test("drops audit history only when asked", async () => {
-		const { database, executor } = sharingDatabase();
+		const { database, executor } = await sharingDatabase();
 		await applyResourceSharingMigrations(executor, resource);
 		await applyResourceSharingRollbackMigrations(executor, resource, { dropAudit: true });
-		expect(tables(database)).not.toContain("project_rolebook_audit");
+		expect(await tables(database)).not.toContain("project_rolebook_audit");
 		expect(createResourceSharingRollbackMigrations(resource).map((step) => step.sql)).not.toContain(
 			'DROP TABLE IF EXISTS main."project_rolebook_audit"',
 		);
 	});
 
 	test("drops the main sharing tables, never a same-named TEMP table", async () => {
-		const { database, executor } = sharingDatabase();
+		const { database, executor } = await sharingDatabase();
 		await applyResourceSharingMigrations(executor, resource);
 		// An unqualified DROP TABLE resolves to temp first, so it would drop this table instead.
-		database.run("CREATE TEMP TABLE project_rolebook_owner (marker TEXT)");
-		database.run("INSERT INTO temp.project_rolebook_owner VALUES ('kept')");
+		await sqlRun(database, "CREATE TEMP TABLE project_rolebook_owner (marker TEXT)");
+		await sqlRun(database, "INSERT INTO temp.project_rolebook_owner VALUES ('kept')");
 		await applyResourceSharingRollbackMigrations(executor, resource);
-		expect(tables(database)).not.toContain("project_rolebook_owner");
-		expect(database.query("SELECT marker FROM temp.project_rolebook_owner").all()).toEqual([
+		expect(await tables(database)).not.toContain("project_rolebook_owner");
+		expect(await sqlAll(database, "SELECT marker FROM temp.project_rolebook_owner")).toEqual([
 			{ marker: "kept" },
 		]);
 		expect(createResourceSharingRollbackMigrations(resource).map((step) => step.sql)).toContain(
@@ -256,10 +265,10 @@ describe("SQLite rollback descriptor ownership", () => {
 	});
 
 	test("keeps rollback of an absent sharing family idempotent", async () => {
-		const { database, executor } = sharingDatabase();
-		const before = tables(database);
+		const { database, executor } = await sharingDatabase();
+		const before = await tables(database);
 		await applyResourceSharingRollbackMigrations(executor, resource);
-		expect(tables(database)).toEqual(before);
+		expect(await tables(database)).toEqual(before);
 		expect(createResourceSharingMigrations(resource).length).toBeGreaterThan(0);
 	});
 });

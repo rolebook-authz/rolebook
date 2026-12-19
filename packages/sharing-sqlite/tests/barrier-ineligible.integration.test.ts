@@ -1,13 +1,13 @@
+import { afterEach, expect, test } from "bun:test";
+import { join } from "node:path";
 /**
  * A mutation is routed before the actor's tenant eligibility is known. The routing transaction
  * must not leave a writer-barrier row behind for a mutation that is then refused: barrier rows
  * cannot be deleted (ROLEBOOK-96).
  */
-import { Database } from "bun:sqlite";
-import { afterEach, expect, test } from "bun:test";
-import { join } from "node:path";
+import { createBunSqliteExecutor } from "../src/bun.js";
 import { sqliteAdapterContractFactory } from "./adapter-contract-fixture.js";
-import { bunExecutor, contractTenant, temporaryDirectory } from "./support.js";
+import { contractTenant, temporaryDirectory } from "./support.js";
 
 const owner = { type: "user", id: "owner" } as const;
 const viewer = { type: "user", id: "viewer" } as const;
@@ -27,10 +27,8 @@ afterEach(() => {
 test("a refused mutation in an unseen tenant leaves no writer-barrier row", async () => {
 	const directory = temporaryDirectory();
 	cleanup.push(() => directory.dispose());
-	const writer = new Database(join(directory.path, "sharing.sqlite"));
-	cleanup.push(() => writer.close());
-	writer.exec("PRAGMA journal_mode = WAL");
-	const executor = bunExecutor(writer);
+	const executor = createBunSqliteExecutor(join(directory.path, "sharing.sqlite"));
+	cleanup.push(() => executor.close());
 	const fixture = await sqliteAdapterContractFactory(async () => executor).create();
 	await fixture.seed();
 	const barrierRows = async (tenantId: string) =>
@@ -63,10 +61,8 @@ test("a refused mutation in an unseen tenant leaves no writer-barrier row", asyn
 test("an executor that wraps a callback error still routes a flat mutation", async () => {
 	const directory = temporaryDirectory();
 	cleanup.push(() => directory.dispose());
-	const writer = new Database(join(directory.path, "sharing.sqlite"));
-	cleanup.push(() => writer.close());
-	writer.exec("PRAGMA journal_mode = WAL");
-	const inner = bunExecutor(writer);
+	const inner = createBunSqliteExecutor(join(directory.path, "sharing.sqlite"));
+	cleanup.push(() => inner.close());
 	// Rolls back as required, but rethrows its own error with the original as the cause.
 	const wrapping: typeof inner = {
 		...inner,

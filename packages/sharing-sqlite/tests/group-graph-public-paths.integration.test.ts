@@ -2,7 +2,6 @@
  * Public graph-first hierarchy enrollment, and graph-only (no hierarchy admission) Sharing
  * mutations. The enrolled runner is not on these paths.
  */
-import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import {
 	canonicalPolicyJson,
@@ -40,8 +39,10 @@ import {
 	createSqlitePolicyStore,
 	createSqliteSharingAdapter,
 	quoteIdentifier,
+	type ParameterizedSqliteExecutor,
 } from "../src/index.js";
 import type { SqliteResourceDescriptor } from "../src/schema.js";
+import { sqlExec, sqlRun } from "./support.js";
 
 const tenant = "t-public";
 const ada: ResourceRef = { type: "user", id: "ada" };
@@ -205,45 +206,67 @@ async function publish(store: PolicyStore) {
 	});
 }
 
-function openDatabase(seedProject = true) {
-	const database = new Database(":memory:");
-	database.exec("PRAGMA foreign_keys=ON");
-	database.exec(`CREATE TABLE project (
+async function openDatabase(seedProject = true) {
+	const database = createBunSqliteExecutor(":memory:");
+	await sqlExec(database, "PRAGMA foreign_keys=ON");
+	await sqlExec(
+		database,
+		`CREATE TABLE project (
   workspace_id TEXT NOT NULL, id TEXT NOT NULL, version TEXT NOT NULL, visibility TEXT NOT NULL,
-  PRIMARY KEY (workspace_id, id))`);
+  PRIMARY KEY (workspace_id, id))`,
+	);
 	if (seedProject)
-		database.run(
+		await sqlRun(
+			database,
 			`INSERT INTO project (workspace_id, id, version, visibility) VALUES (?, 'project-a', 'v1', 'private')`,
 			[tenant],
 		);
-	for (const migration of createResourceSharingMigrations(project)) database.exec(migration.sql);
-	for (const migration of createHierarchyControlMigrations()) database.exec(migration.sql);
-	for (const migration of createPolicyStoreMigrations()) database.exec(migration.sql);
-	database.exec(`CREATE TABLE tenant_admin (
+	for (const migration of createResourceSharingMigrations(project))
+		await sqlExec(database, migration.sql);
+	for (const migration of createHierarchyControlMigrations())
+		await sqlExec(database, migration.sql);
+	for (const migration of createPolicyStoreMigrations()) await sqlExec(database, migration.sql);
+	await sqlExec(
+		database,
+		`CREATE TABLE tenant_admin (
   workspace_id TEXT NOT NULL, id TEXT NOT NULL, version TEXT NOT NULL, incarnation TEXT NOT NULL,
-  PRIMARY KEY (workspace_id, id))`);
-	database.run(
+  PRIMARY KEY (workspace_id, id))`,
+	);
+	await sqlRun(
+		database,
 		`INSERT INTO tenant_admin (workspace_id, id, version, incarnation) VALUES (?, 'admin', 'v1', '1')`,
 		[tenant],
 	);
-	database.exec(`CREATE TABLE team (
+	await sqlExec(
+		database,
+		`CREATE TABLE team (
   tenant_id TEXT NOT NULL, id TEXT NOT NULL, incarnation TEXT NOT NULL,
-  PRIMARY KEY (tenant_id, id))`);
-	database.run(
+  PRIMARY KEY (tenant_id, id))`,
+	);
+	await sqlRun(
+		database,
 		`INSERT INTO team (tenant_id, id, incarnation) VALUES (?, 'child', '1'), (?, 'parent', '1')`,
 		[tenant, tenant],
 	);
-	database.exec(`CREATE TABLE team_member (
+	await sqlExec(
+		database,
+		`CREATE TABLE team_member (
   tenant_id TEXT NOT NULL, team_id TEXT NOT NULL, user_id TEXT NOT NULL,
-  PRIMARY KEY (tenant_id, team_id, user_id))`);
-	database.run(`INSERT INTO team_member (tenant_id, team_id, user_id) VALUES (?, 'child', 'cy')`, [
-		tenant,
-	]);
-	database.exec(`CREATE TABLE identity_projection (
+  PRIMARY KEY (tenant_id, team_id, user_id))`,
+	);
+	await sqlRun(
+		database,
+		`INSERT INTO team_member (tenant_id, team_id, user_id) VALUES (?, 'child', 'cy')`,
+		[tenant],
+	);
+	await sqlExec(
+		database,
+		`CREATE TABLE identity_projection (
   tenant_id TEXT NOT NULL, subject_type TEXT NOT NULL, id TEXT NOT NULL,
   eligible INTEGER NOT NULL, revision INTEGER NOT NULL,
   assignments TEXT NOT NULL, groups TEXT NOT NULL, attributes TEXT NOT NULL,
-  expires_at INTEGER, PRIMARY KEY (tenant_id, subject_type, id))`);
+  expires_at INTEGER, PRIMARY KEY (tenant_id, subject_type, id))`,
+	);
 	const assignment = JSON.stringify([
 		{ subject: ada, role: "control", scope: { resource: admin, appliesTo: "self" } },
 	]);
@@ -254,7 +277,8 @@ function openDatabase(seedProject = true) {
 		["team", "parent", "[]"],
 		["team", "child", "[]"],
 	] as const)
-		database.run(
+		await sqlRun(
+			database,
 			`INSERT INTO identity_projection (tenant_id, subject_type, id, eligible, revision, assignments, groups, attributes, expires_at)
 VALUES (?, ?, ?, 1, 1, ?, '[]', '{}', NULL)`,
 			[tenant, type, id, assignments],
@@ -263,8 +287,8 @@ VALUES (?, ?, ?, 1, 1, ?, '[]', '{}', NULL)`,
 }
 
 test("graph-first public enroll uses protocol floor 2 and rolls a mismatched digest back", async () => {
-	const database = openDatabase(false);
-	const executor = createBunSqliteExecutor(database);
+	const database = await openDatabase(false);
+	const executor = database;
 	try {
 		await applyPolicyCatalogRegistration(executor, {
 			policyStore: { tablePrefix: "rolebook" },
@@ -434,13 +458,13 @@ test("graph-first public enroll uses protocol floor 2 and rolls a mismatched dig
 			),
 		).toBe(1);
 	} finally {
-		database.close();
+		await database.close();
 	}
 });
 
 test("graph-only public grant and invitation qualify the snapshot, and replay stays behind admission", async () => {
-	const database = openDatabase();
-	const executor = createBunSqliteExecutor(database);
+	const database = await openDatabase();
+	const executor = database;
 	try {
 		await applyPolicyCatalogRegistration(executor, {
 			policyStore: { tablePrefix: "rolebook" },
@@ -463,7 +487,7 @@ test("graph-only public grant and invitation qualify the snapshot, and replay st
 		const projection = createSqliteLocalIdentityProjection({ table: "identity_projection" });
 		const directory = {
 			async readDirectTeams(input: {
-				readonly executor: typeof executor;
+				readonly executor: ParameterizedSqliteExecutor;
 				readonly tenantId: string;
 				readonly subject: ResourceRef;
 			}) {
@@ -474,7 +498,7 @@ test("graph-only public grant and invitation qualify the snapshot, and replay st
 				return result.rows.map((row) => ({ type: "team" as const, id: row.team_id }));
 			},
 			async readEndpoint(input: {
-				readonly executor: typeof executor;
+				readonly executor: ParameterizedSqliteExecutor;
 				readonly tenantId: string;
 				readonly group: ResourceRef;
 			}) {
@@ -688,6 +712,6 @@ test("graph-only public grant and invitation qualify the snapshot, and replay st
 		expect(unprojected?.resourceId).toBe("project-a");
 		expect(unprojected?.memberships.length).toBeGreaterThan(0);
 	} finally {
-		database.close();
+		await database.close();
 	}
 });

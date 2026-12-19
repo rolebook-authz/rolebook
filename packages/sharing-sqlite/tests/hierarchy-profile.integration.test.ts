@@ -87,10 +87,9 @@ async function open(
 	setup: readonly string[] = [],
 ): Promise<{ executor: ParameterizedSqliteExecutor; close(): Promise<void> }> {
 	if (driver === "bun") {
-		const database = new Database(path);
-		database.exec("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=0");
-		for (const statement of setup) database.run(statement);
-		return { executor: createBunSqliteExecutor(database), close: async () => database.close() };
+		const executor = createBunSqliteExecutor(path);
+		for (const statement of setup) await executor.query(statement);
+		return { executor, close: () => executor.close() };
 	}
 	const client = createClient({ url: `file:${path}` });
 	for (const statement of setup) await client.execute(statement);

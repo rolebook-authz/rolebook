@@ -1,7 +1,9 @@
 import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { createClient } from "@libsql/client";
 import type {
 	AppSchema,
@@ -30,7 +32,12 @@ import {
 	type ParameterizedSqliteExecutor,
 	type SqliteSharingAdapter,
 } from "@rolebook/sharing-sqlite";
-import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
+import {
+	type BunSqliteStatementLike,
+	createBunSqliteExecutor,
+	type OwnedDatabase,
+	type OwnedExecutor,
+} from "@rolebook/sharing-sqlite/bun";
 import { createLibsqlExecutor } from "@rolebook/sharing-sqlite/libsql";
 import { sha256 } from "../src/commands.js";
 import {
@@ -132,7 +139,7 @@ export interface Harness {
 	auditCount(action?: string): Promise<number>;
 	seedOutbox(count: number, kind?: string): Promise<void>;
 	toEvent(event: OutboxDeliveryEvent): OutboxEvent | undefined;
-	dispose(): void;
+	dispose(): Promise<void>;
 }
 
 /**
@@ -140,21 +147,73 @@ export interface Harness {
  * store and Sharing share one executor (Bun SQLite by default, or libSQL on the same file), so a
  * change commits its receipt in Sharing's own transaction.
  */
+export type HarnessDriver = "bun" | "libsql" | "better-sqlite3" | "node:sqlite";
+
+interface SyncStatement {
+	readonly reader?: boolean;
+	columns(): ReadonlyArray<{ readonly name: string }>;
+	all(...values: unknown[]): unknown[];
+	run(...values: unknown[]): { readonly changes: number | bigint };
+}
+interface SyncDatabase {
+	exec(sql: string): unknown;
+	prepare(sql: string): SyncStatement;
+	close(): void;
+}
+
+const BetterSqlite = createRequire(import.meta.url)("better-sqlite3") as new (
+	path: string,
+) => SyncDatabase & { readonly inTransaction: boolean };
+
+/**
+ * A new connection to `path` for the factory form, on better-sqlite3 or node:sqlite: WAL, durable
+ * commits and no busy wait, as the path form sets them for bun:sqlite.
+ */
+function openSyncConnection(driver: "better-sqlite3" | "node:sqlite", path: string): OwnedDatabase {
+	const better = driver === "better-sqlite3" ? new BetterSqlite(path) : undefined;
+	const node = better ? undefined : new DatabaseSync(path);
+	const database: SyncDatabase = better ?? (node as unknown as SyncDatabase);
+	database.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 0");
+	return {
+		prepare(sql: string): BunSqliteStatementLike {
+			const statement = database.prepare(sql);
+			const reads = better ? statement.reader === true : statement.columns().length > 0;
+			return {
+				columnNames: reads ? statement.columns().map((column) => column.name) : [],
+				all: (...values) => statement.all(...values),
+				run: (...values) => statement.run(...values),
+			};
+		},
+		get inTransaction() {
+			return better ? better.inTransaction : (node as DatabaseSync).isTransaction;
+		},
+		close: () => database.close(),
+	};
+}
+
 export async function openHarness(
 	options: {
 		readonly inspection?: boolean;
 		readonly path?: string;
-		readonly driver?: "bun" | "libsql";
+		readonly driver?: HarnessDriver;
 	} = {},
 ): Promise<Harness> {
 	const directory = mkdtempSync(join(tmpdir(), "rolebook-connector-"));
 	const path = options.path ?? join(directory, "app.sqlite");
+	// The test's own connection to the file; Rolebook's executor opens its own.
 	const db = new Database(path);
 	db.exec("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=0");
 	const libsql = options.driver === "libsql" ? createClient({ url: `file:${path}` }) : undefined;
+	let bun: OwnedExecutor | undefined;
+	const driver = options.driver ?? "bun";
 	const executor: ParameterizedSqliteExecutor = libsql
 		? createLibsqlExecutor(libsql)
-		: createBunSqliteExecutor(db);
+		: (bun =
+				driver === "bun"
+					? createBunSqliteExecutor(path)
+					: createBunSqliteExecutor(() =>
+							openSyncConnection(driver as "better-sqlite3" | "node:sqlite", path),
+						));
 	const offset = { ms: 0 };
 	const clock = () => new Date(Date.now() + offset.ms);
 	const sharingClock: SharingClock = { now: clock };
@@ -386,7 +445,8 @@ VALUES (?, ?, 'user', 'usr_owner', ?, 'project:update', ?, ?, '{}', '{}', ?)`,
 				occurredAt: payload.at,
 			};
 		},
-		dispose() {
+		async dispose() {
+			await bun?.close();
 			libsql?.close();
 			db.close();
 			rmSync(directory, { recursive: true, force: true });

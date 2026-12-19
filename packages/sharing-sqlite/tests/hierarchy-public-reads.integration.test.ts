@@ -171,9 +171,8 @@ function open(driver: "bun" | "libsql" | "worker", path: string) {
 		return { executor, close: async () => executor.close() };
 	}
 	if (driver === "bun") {
-		const database = new Database(path);
-		database.exec("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=0");
-		return { executor: createBunSqliteExecutor(database), close: async () => database.close() };
+		const executor = createBunSqliteExecutor(path);
+		return { executor, close: () => executor.close() };
 	}
 	const client = createClient({ url: `file:${path}` });
 	return { executor: createLibsqlExecutor(client), close: async () => client.close() };
@@ -721,16 +720,14 @@ VALUES (?, 'f0', 'user', 'gina', 'viewer', 0, 'user', 'owner')`,
 					const authority = getSqlitePolicyAuthority(store);
 					if (!authority) throw new Error("authority");
 					// The evaluating runtime, built on a separate bun connection to the same file.
-					const builderDatabase = new Database(admin.filename);
-					const built = await withImmediateRetry(
-						createBunSqliteExecutor(builderDatabase),
-						async (tx) =>
-							bridge.buildFromStoredState({
-								...(await authority.readInTransaction(tx, TENANT)),
-								tenantId: TENANT,
-								evaluatedAt: new Date().toISOString(),
-							}),
-					).finally(() => builderDatabase.close());
+					const builder = createBunSqliteExecutor(admin.filename);
+					const built = await withImmediateRetry(builder, async (tx) =>
+						bridge.buildFromStoredState({
+							...(await authority.readInTransaction(tx, TENANT)),
+							tenantId: TENANT,
+							evaluatedAt: new Date().toISOString(),
+						}),
+					).finally(() => builder.close());
 					const runtime = hierarchyReadRuntime(built.runtime.access);
 					if (!runtime) throw new Error("runtime");
 					const ids = async (promise: Promise<readonly { readonly resourceId: string }[]>) =>

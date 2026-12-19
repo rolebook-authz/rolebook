@@ -71,6 +71,7 @@ import { createLibsqlExecutor } from "../src/libsql.js";
 import { createSqliteLocalIdentityProjection } from "../src/local-identity-projection.js";
 import { applyPolicyCatalogRegistration } from "../src/policy-catalog.js";
 import { createSqlitePolicyFence } from "../src/policy-store.js";
+import { retainedHandleForFaultInjection } from "./fixtures/retained-handle.mjs";
 import { hierarchyFamily } from "./support.js";
 
 const TENANT = "t1";
@@ -311,17 +312,24 @@ function open(driver: Driver, path: string, trace?: SqlTrace) {
 		return { executor, close: async () => executor.close() };
 	}
 	if (driver === "bun") {
+		if (!trace) {
+			const executor = createBunSqliteExecutor(path);
+			return { executor, close: () => executor.close() };
+		}
+		// Fault injection: the trace records and acts on each statement through a handle the test
+		// keeps (see retained-handle.mjs).
 		const database = new Database(path);
 		database.exec("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=0");
-		if (trace) {
-			const prepare = database.prepare.bind(database);
-			(database as unknown as { prepare: (sql: string) => unknown }).prepare = (sql: string) => {
-				trace.statements.push(sql);
-				trace.hook?.(sql);
-				return prepare(sql);
-			};
-		}
-		return { executor: createBunSqliteExecutor(database), close: async () => database.close() };
+		const executor = createBunSqliteExecutor(() =>
+			retainedHandleForFaultInjection(database, {
+				prepare(sql: string) {
+					trace.statements.push(sql);
+					trace.hook?.(sql);
+					return undefined;
+				},
+			}),
+		);
+		return { executor, close: () => executor.close() };
 	}
 	const client = createClient({ url: `file:${path}` });
 	if (trace) {

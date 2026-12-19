@@ -5,7 +5,6 @@
  * mode it applies one shared command (the same idempotency key in every process) and prints
  * `{ status }`.
  */
-import { Database } from "bun:sqlite";
 import { createBunSqliteExecutor } from "../../src/bun.js";
 import {
 	createSqliteMembershipEligibilityFence,
@@ -20,12 +19,11 @@ if (!path || workerArgument === undefined || countArgument === undefined) {
 }
 const worker = Number(workerArgument);
 const count = Number(countArgument);
-const database = new Database(path);
-database.run("PRAGMA busy_timeout = 0");
+const executor = createBunSqliteExecutor(path);
 // Like the test harness: locking is under test, and an fsync per commit only adds disk latency.
-database.run("PRAGMA synchronous = OFF");
+await executor.query("PRAGMA synchronous = OFF");
 const adapter = createSqliteSharingAdapter({
-	executor: createBunSqliteExecutor(database),
+	executor,
 	resource,
 	lockEligibleSubjects: createSqliteMembershipEligibilityFence({
 		table: "member",
@@ -79,7 +77,7 @@ if (mode === "replay") {
 			idempotencyFingerprint: "shared",
 		}),
 	);
-	database.close();
+	await executor.close();
 	process.stdout.write(JSON.stringify(result));
 	process.exit(0);
 }
@@ -124,5 +122,5 @@ for (let index = 0; index < count; index += 1) {
 		conflicts += 1;
 	}
 }
-database.close();
+await executor.close();
 process.stdout.write(JSON.stringify({ conflicts }));

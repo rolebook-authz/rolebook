@@ -345,7 +345,7 @@ describe("two executors on one database", () => {
 	async function pair() {
 		const s = await start();
 		const second = await openHarness({ path: join(s.harness.db.filename, "") });
-		cleanup.push(() => second.db.close());
+		cleanup.push(() => second.dispose());
 		const otherCloud = new FakeCloud().start({
 			port: 0,
 			environmentId: ENVIRONMENT,
@@ -382,7 +382,7 @@ describe("two executors on one database", () => {
 	test("one executor refusing and one committing never both call Sharing", async () => {
 		const s = await start();
 		const second = await openHarness({ path: join(s.harness.db.filename, "") });
-		cleanup.push(() => second.db.close());
+		cleanup.push(() => second.dispose());
 		const otherCloud = new FakeCloud().start({
 			port: 0,
 			environmentId: ENVIRONMENT,
@@ -1785,7 +1785,7 @@ describe("role sets", () => {
 	test("one executor's refused call never releases another executor's reservation of the same set", async () => {
 		const s = await start();
 		const second = await openHarness({ path: join(s.harness.db.filename, "") });
-		cleanup.push(() => second.db.close());
+		cleanup.push(() => second.dispose());
 		const otherCloud = new FakeCloud().start({
 			port: 0,
 			environmentId: ENVIRONMENT,
@@ -2051,7 +2051,7 @@ describe("role sets", () => {
 	test("two executors applying one set revision change Sharing once", async () => {
 		const s = await start();
 		const second = await openHarness({ path: join(s.harness.db.filename, "") });
-		cleanup.push(() => second.db.close());
+		cleanup.push(() => second.dispose());
 		const otherCloud = new FakeCloud().start({
 			port: 0,
 			environmentId: ENVIRONMENT,

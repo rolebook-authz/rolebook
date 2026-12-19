@@ -2,12 +2,13 @@
 
 # SQLite
 
-WAL is required. The bun executor turns foreign keys on. Give the executor a connection of its own, as below, and open a second `new Database(path)` for the application's own statements. `createLibsqlExecutor()` from `@rolebook/sharing-sqlite/libsql` takes `file:` URLs only. `sharingTablePrefix` is lowercase and unique. Change a resource key only through `resourceMovedInTransaction()`.
+Use a file-backed WAL database. Within one process, open the file through one SQLite library instance only. Mixing libraries can leave reads stale. If the application uses better-sqlite3 or node:sqlite, use the [matching factory](https://rolebook.dev/docs/sharing-sqlite#the-factory-form) on a fresh connection, or run the other library in a separate process.
+
+WAL is required. Give the bun executor a path, as below: Rolebook opens its own connection (WAL, foreign keys on) and only it uses that connection. The application opens a second connection to the same file for its own statements and retries a write that fails with `SQLITE_BUSY`; rows that must commit with sharing rows go through `withImmediateTransaction()` or `withLifecycleTransaction()`. Passing a connection object throws `SqliteExecutorSourceError`. `createLibsqlExecutor()` from `@rolebook/sharing-sqlite/libsql` takes `file:` URLs only. `sharingTablePrefix` is lowercase and unique. Change a resource key only through `resourceMovedInTransaction()`.
 
 Create the row and its owner in one transaction with `initializeResourceInTransaction()` inside `withImmediateTransaction()`. Backfill existing records with a one-off script that calls `initializeResource()` per record with its current owner, and run that script only after the user confirms. Route deletes and moves through `withLifecycleTransaction()` with `resourceDeletedInTransaction()` or `resourceMovedInTransaction()`.
 
 ```ts file=authz/storage-sqlite.ts
-import { Database } from "bun:sqlite";
 import {
 	applyResourceSharingMigrations,
 	createSqliteMembershipEligibilityFence,
@@ -16,12 +17,9 @@ import {
 import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
 import { trustedResource } from "@rolebook/core";
 
-// The executor gets a connection of its own. Never run application statements on it: they
-// would join an open sharing transaction and be lost when it rolls back.
-export const sqliteExecutor = createBunSqliteExecutor(
-	() => new Database(process.env.DATABASE_PATH ?? "app.db"),
-); // also turns foreign keys on
-await sqliteExecutor.query("PRAGMA journal_mode = WAL");
+// Rolebook opens the file itself, on a connection only it uses (WAL, foreign keys on). Never
+// share a connection with it: the application opens its own for its own statements.
+export const sqliteExecutor = createBunSqliteExecutor(process.env.DATABASE_PATH ?? "app.db");
 
 const projectResource = {
 	resourceType: "project",

@@ -24,7 +24,7 @@ export interface RecipeChoices {
 /**
  * The version range each package is added with, so the plan is the same on every machine. A new
  * project gets Sharing 2 (audience-bound delegation grant writes); every package added beside it
- * starts at its first release whose `@rolebook/sharing` peer accepts Sharing 2.
+ * must accept Sharing 2. SQLite recipes also apply the SQLite peer floors below.
  */
 export const PACKAGE_RANGES: Readonly<Record<string, string>> = {
 	"@rolebook/core": "^1.0.0",
@@ -37,7 +37,8 @@ export const PACKAGE_RANGES: Readonly<Record<string, string>> = {
 	"@rolebook/sharing-clerk": "^1.1.0",
 	"@rolebook/sharing-workos": "^1.1.0",
 	"@rolebook/sharing-postgres": "^1.2.0",
-	"@rolebook/sharing-sqlite": "^1.2.0",
+	// The scaffold creates the executor in the 2.0.0 forms (a path, or a function that creates the client).
+	"@rolebook/sharing-sqlite": "^2.0.0",
 	"@rolebook/sharing-testkit": "^1.2.0",
 	"better-auth": "~1.7.14",
 	"@clerk/backend": "^3.17.0",
@@ -48,10 +49,24 @@ export const PACKAGE_RANGES: Readonly<Record<string, string>> = {
 	nanostores: "^1.3.0",
 };
 
+/** First releases whose optional SQLite peer accepts the 2.x adapter. */
+export const SQLITE_2_FLOORS: Readonly<Record<string, string>> = Object.freeze({
+	"@rolebook/better-auth": "^1.3.0",
+	"@rolebook/cli": "^1.2.0",
+	"@rolebook/sharing-clerk": "^1.2.0",
+	"@rolebook/sharing-workos": "^1.2.0",
+	"@rolebook/teams": "^1.2.0",
+});
+
+export const SQLITE_PACKAGE_RANGES: Readonly<Record<string, string>> = {
+	...PACKAGE_RANGES,
+	...SQLITE_2_FLOORS,
+};
+
 /**
  * Every `@rolebook/*` package with a `@rolebook/sharing` peer, at the first release whose Sharing peer
- * accepts Sharing 2.x: an earlier release declared in a project accepts only Sharing 1.x. These
- * match `PACKAGE_RANGES` for the packages a recipe adds.
+ * accepts Sharing 2.x: an earlier release declared in a project accepts only Sharing 1.x. A recipe
+ * adds each at this floor or, as `@rolebook/sharing-sqlite` (`^2.0.0`), at a later release.
  */
 export const SHARING_2_FLOORS: Readonly<Record<string, string>> = Object.freeze({
 	"@rolebook/better-auth": "^1.2.0",
@@ -217,9 +232,11 @@ import { trustedResource } from "@rolebook/core";
 import type { SqliteResourceDescriptor } from "@rolebook/sharing-sqlite";
 import { requiredEnv } from "${imp("env")}";
 
+// Use only bun:sqlite for this file in this process. Mixing SQLite libraries can return stale data.
 // Better Auth and Rolebook share this one database file. It must be an absolute, canonical path to
 // an existing file; Rolebook opens its own worker connections to the same file and checks these
-// settings, it never changes them.
+// settings, it never changes them. Rolebook's transactions run on those worker connections, never
+// on this one, so statements your application or Better Auth run here never join one of them.
 export const database = new Database(requiredEnv("SQLITE_PATH"));
 database.exec("PRAGMA journal_mode = WAL");
 database.exec("PRAGMA foreign_keys = ON");
@@ -230,14 +247,18 @@ ${descriptor}`;
 	}
 	if (sqliteDriver(choices) === "bun") {
 		return `${SERVER_ONLY}
-import { Database } from "bun:sqlite";
 import { trustedResource } from "@rolebook/core";
 import type { SqliteResourceDescriptor } from "@rolebook/sharing-sqlite";
 import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
 import { requiredEnv } from "${imp("env")}";
 
-export const executor = createBunSqliteExecutor(() => new Database(requiredEnv("SQLITE_PATH")));
-await executor.query("PRAGMA journal_mode = WAL");
+// Use only bun:sqlite for this file in this process. Mixing SQLite libraries can return stale data.
+// Rolebook's executor opens its own connection to the file (WAL, foreign keys on, synchronous
+// FULL) and is the only code that runs statements on it. Your application keeps its own
+// connection. To write a row of yours atomically with Rolebook's, run it in the transaction
+// Rolebook hands you: withLifecycleTransaction(), withImmediateTransaction() or a mutation's
+// hooks.beforeCommit.
+export const executor = createBunSqliteExecutor(requiredEnv("SQLITE_PATH"));
 
 ${descriptor}`;
 	}

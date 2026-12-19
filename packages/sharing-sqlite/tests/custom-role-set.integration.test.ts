@@ -20,9 +20,9 @@ const reader = {
 	rules: [{ effect: "allow" as const, permission: "project:read" }],
 };
 
-const cleanup: (() => void)[] = [];
-afterEach(() => {
-	for (const step of cleanup.splice(0).reverse()) step();
+const cleanup: (() => Promise<void>)[] = [];
+afterEach(async () => {
+	for (const step of cleanup.splice(0).reverse()) await step();
 });
 
 function roleSet(expectedRevision: string, expectedGeneration: string): TenantRoleSetWrite {
@@ -179,9 +179,11 @@ describe("SQLite writeTenantRoleSet on two connections", () => {
 		const reading = createSqlitePolicyStore({ executor: file.primary.executor });
 		const pointer = await reading.readActivePointer();
 		const revision = await reading.readTenantRolesRevision({ tenantId: "tenant_a" });
-		// The first connection holds the write lock while it makes its change.
-		file.primary.database.run("BEGIN IMMEDIATE");
-		change((sql) => file.primary.database.run(sql));
+		// Another connection (the test's own) holds the write lock while it makes its change.
+		const other = file.primary.database;
+		if (!other) throw new Error("the file harness opens a connection of the test's own");
+		other.run("BEGIN IMMEDIATE");
+		change((sql) => other.run(sql));
 		const write = writer.writeTenantRoleSet;
 		if (!write) throw new Error("the SQLite store implements writeTenantRoleSet");
 		let settled = false;
@@ -190,7 +192,7 @@ describe("SQLite writeTenantRoleSet on two connections", () => {
 		});
 		await new Promise((resolve) => setTimeout(resolve, 30));
 		expect(settled).toBe(false);
-		file.primary.database.run("COMMIT");
+		other.run("COMMIT");
 		const result = await setting;
 		const roles = await reading.readTenantRoles({ tenantId: "tenant_a" });
 		expect(roles.roles.some((role) => role.name === "custom:raced")).toBe(false);

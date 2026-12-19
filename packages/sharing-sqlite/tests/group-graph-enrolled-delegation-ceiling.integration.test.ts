@@ -201,6 +201,7 @@ afterAll(() => {
 async function setup(options: { readonly managerHints?: readonly ResourceRef[] } = {}) {
 	const directory = mkdtempSync(join(tmpdir(), "rolebook-graph-enrolled-ceiling-"));
 	directories.push(directory);
+	// The test's own admin connection for schema and seed rows; the executor opens its own.
 	const db = new Database(join(directory, "db.sqlite"));
 	db.exec("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=0");
 	const family = hierarchyFamily("workspace");
@@ -216,7 +217,7 @@ async function setup(options: { readonly managerHints?: readonly ResourceRef[] }
   eligible INTEGER NOT NULL, revision INTEGER NOT NULL,
   assignments TEXT NOT NULL, groups TEXT NOT NULL, attributes TEXT NOT NULL,
   expires_at INTEGER, PRIMARY KEY (tenant_id, subject_type, id))`);
-	const executor = createBunSqliteExecutor(db);
+	const executor = createBunSqliteExecutor(join(directory, "db.sqlite"));
 	await applyPolicyStoreMigrations(executor);
 	await applyPolicyCatalogRegistration(executor, {
 		policyStore: { tablePrefix: "rolebook" },
@@ -392,7 +393,17 @@ VALUES (?, ?, ?, 1, 1, '[]', ?, '{}', NULL)`,
 				)
 				.get(TENANT, workspace.id, subject.type, subject.id) as { role: string } | null
 		)?.role;
-	return { db, adapter, as, memberRole };
+	return {
+		db: {
+			async close() {
+				await executor.close();
+				db.close();
+			},
+		},
+		adapter,
+		as,
+		memberRole,
+	};
 }
 
 describe("enrolled group graph delegation ceiling (ROLEBOOK-111)", () => {
@@ -455,7 +466,7 @@ describe("enrolled group graph delegation ceiling (ROLEBOOK-111)", () => {
 					}),
 				).toMatchObject({ ok: false, code: "SELF_PROMOTION" });
 			} finally {
-				db.close();
+				await db.close();
 			}
 		}, 60_000);
 	}
@@ -479,7 +490,7 @@ describe("enrolled group graph delegation ceiling (ROLEBOOK-111)", () => {
 			expect(state).toMatchObject({ code: "HIERARCHY_UNAVAILABLE" });
 			expect(graphSnapshotDecision(state as object)).toBeUndefined();
 		} finally {
-			db.close();
+			await db.close();
 		}
 	});
 });
@@ -511,6 +522,6 @@ test("enrolled upgrades respect the management deadline", async () => {
 			await as(manager).execute({ ...change, expiresAt: end, idempotencyKey: "upgrade-bounded" }),
 		).toMatchObject({ code: "APPLIED" });
 	} finally {
-		db.close();
+		await db.close();
 	}
 });

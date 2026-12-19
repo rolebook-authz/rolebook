@@ -635,12 +635,12 @@ INSERT INTO identity SELECT 'w', 'user', 'u' || (i % 2), 'viewer', 'project', 'f
 		closures: [subjects],
 	});
 	if (plan === "unavailable") throw new Error("plan unavailable");
-	const direct = new Database(filename);
+	const direct = createBunSqliteExecutor(filename);
 	const worker = createBunSqliteQueryExecutor({ filename, maxConnections: 1 });
 	const client = createClient({ url: `file:${filename}` });
 	try {
 		for (const [name, executor] of [
-			["bun", createBunSqliteExecutor(direct)],
+			["bun", direct],
 			["worker", worker],
 			["libsql", createLibsqlExecutor(client)],
 		] as const) {
@@ -682,7 +682,7 @@ INSERT INTO identity SELECT 'w', 'user', 'u' || (i % 2), 'viewer', 'project', 'f
 			expect(GOVERNANCE_PRINCIPAL_ROW_LIMIT).toBe(257);
 		}
 	} finally {
-		direct.close();
+		await direct.close();
 		await worker.close();
 		client.close();
 		rmSync(directory, { recursive: true, force: true });
