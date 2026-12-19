@@ -42,6 +42,11 @@ test("a workspace range can only use a matching planned change", () => {
 	).version;
 	const release = { name: requirement.package, oldVersion, newVersion: "99.0.0" };
 	expect(resolveWorkspace(requirement, SKILLS_ROOT, [release]).lowest).toBe("99.0.0");
+	const companion = { ...requirement, sqliteRange: ">=99.1.0 <100.0.0" };
+	expect(() => resolveWorkspace(companion, SKILLS_ROOT, [release])).toThrow(/SQLite requirement/);
+	expect(
+		resolveWorkspace(companion, SKILLS_ROOT, [{ ...release, newVersion: "99.1.0" }]).lowest,
+	).toBe("99.1.0");
 	expect(() => resolveWorkspace(requirement, SKILLS_ROOT)).toThrow(/does not satisfy/);
 	expect(() =>
 		resolveWorkspace(requirement, SKILLS_ROOT, [{ ...release, name: "unrelated" }]),

@@ -121,6 +121,13 @@ export function resolveWorkspace(
 			`workspace version ${version} does not satisfy ${requirement.range}`,
 		);
 	}
+	// Workspace verification includes the SQLite examples and all companions.
+	if (requirement.sqliteRange && !Bun.semver.satisfies(version, requirement.sqliteRange)) {
+		throw new BuildFailure(
+			file,
+			`workspace version ${version} does not satisfy the SQLite requirement ${requirement.sqliteRange}`,
+		);
+	}
 	return { resolved: true, lowest: version, highest: version };
 }
 
