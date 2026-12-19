@@ -483,6 +483,44 @@ describe("SQLite query worker transactions and tokens", () => {
 		});
 	});
 
+	test("FAULT INJECTION: a ROLLBACK that throws after ending the transaction is unconfirmed", () => {
+		const session = ready(
+			database(),
+			faulty({
+				prepare: (sql, inner) => {
+					if (sql !== "ROLLBACK") return undefined;
+					inner.prepare(sql).run();
+					return new Error("injected rollback failure");
+				},
+			}),
+		);
+		send(session, { id: 1, op: "begin", token, mode: "immediate" });
+		expect(send(session, { id: 2, op: "rollback", token })).toMatchObject({
+			ok: false,
+			error: { type: "sql", message: "injected rollback failure" },
+			inTransaction: false,
+		});
+	});
+
+	test("FAULT INJECTION: a transaction already gone at rollback cannot confirm a callback signal", () => {
+		let handle: QueryWorkerDatabase | undefined;
+		const session = ready(
+			database(),
+			faulty({
+				prepare: (_sql, inner) => {
+					handle = inner;
+				},
+			}),
+		);
+		send(session, { id: 1, op: "begin", token, mode: "immediate" });
+		handle?.prepare("ROLLBACK").run();
+		expect(send(session, { id: 2, op: "rollback", token })).toMatchObject({
+			ok: false,
+			error: { type: "state" },
+			inTransaction: false,
+		});
+	});
+
 	test("reports a ROLLBACK that cannot end the transaction", () => {
 		const file = database();
 		let failRollback = false;

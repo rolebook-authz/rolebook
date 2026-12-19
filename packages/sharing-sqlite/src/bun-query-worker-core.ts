@@ -209,7 +209,7 @@ export function createQueryWorkerSession(
 		};
 	}
 	const database = provisioned.database;
-	let active: { readonly token: string; readonly lease: boolean } | undefined;
+	let active: { readonly token: string; readonly lease: boolean; rolledBack: boolean } | undefined;
 
 	const respond = (id: number, result: EncodedQueryResult): string =>
 		encodeSuccess(id, result) ?? encodeFailure(id, { type: "too_large" }, database.inTransaction);
@@ -274,7 +274,7 @@ export function createQueryWorkerSession(
 			if (lease && !endLease()) return fail(id, STATE_ERROR);
 			return fail(id, error === STATE_ERROR ? STATE_ERROR : workerError(error));
 		}
-		active = { token, lease };
+		active = { token, lease, rolledBack: false };
 		return respond(id, EMPTY_RESULT);
 	};
 
@@ -286,12 +286,16 @@ export function createQueryWorkerSession(
 	): string => {
 		if (active?.token !== token) return fail(id, TOKEN_ERROR);
 		// A transaction SQLite already rolled back must never run a statement in autocommit.
-		if (!database.inTransaction) return fail(id, STATE_ERROR);
+		if (active.rolledBack || !database.inTransaction) return fail(id, STATE_ERROR);
 		let result: EncodedQueryResult;
 		try {
 			result = execute(database, sql, values);
 		} catch (error) {
-			return fail(id, workerError(error));
+			// SQLite can roll the transaction back itself as a statement fails (6c). This is
+			// the only case in which rollback can confirm success without sending ROLLBACK.
+			const open = database.inTransaction;
+			active.rolledBack = !open;
+			return encodeFailure(id, workerError(error), open);
 		}
 		if (
 			active?.token !== token ||
@@ -304,7 +308,7 @@ export function createQueryWorkerSession(
 
 	const commit = (id: number, token: string): string => {
 		if (active?.token !== token) return fail(id, TOKEN_ERROR);
-		if (active.lease || !database.inTransaction) return fail(id, STATE_ERROR);
+		if (active.lease || active.rolledBack || !database.inTransaction) return fail(id, STATE_ERROR);
 		try {
 			run(database, "COMMIT");
 			if (database.inTransaction) return fail(id, STATE_ERROR);
@@ -318,15 +322,15 @@ export function createQueryWorkerSession(
 
 	const rollback = (id: number, token: string): string => {
 		if (active?.token !== token) return fail(id, TOKEN_ERROR);
-		let failure: QueryWorkerError = STATE_ERROR;
-		if (database.inTransaction) {
+		if (!active.rolledBack) {
+			if (!database.inTransaction) return fail(id, STATE_ERROR);
 			try {
 				run(database, "ROLLBACK");
 			} catch (error) {
-				failure = workerError(error);
+				return fail(id, workerError(error));
 			}
 		}
-		if (database.inTransaction) return fail(id, failure);
+		if (database.inTransaction) return fail(id, STATE_ERROR);
 		if (active.lease && !endLease()) return fail(id, STATE_ERROR);
 		active = undefined;
 		return respond(id, EMPTY_RESULT);
