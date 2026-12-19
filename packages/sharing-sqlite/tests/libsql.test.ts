@@ -2,18 +2,17 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type Client, createClient } from "@libsql/client";
+import { createClient } from "@libsql/client";
 import { SqliteCommitOutcomeUnknownError } from "../src/bun.js";
 import { createLibsqlExecutor } from "../src/libsql.js";
 import { withImmediateRetry } from "../src/sql.js";
 
 const tempDirs: string[] = [];
 
-function openTempFileClient(): { client: Client; path: string } {
+function tempFileUrl(): string {
 	const dir = mkdtempSync(join(tmpdir(), "rolebook-libsql-"));
 	tempDirs.push(dir);
-	const path = join(dir, "test.db");
-	return { client: createClient({ url: `file:${path}` }), path };
+	return `file:${join(dir, "test.db")}`;
 }
 
 afterEach(() => {
@@ -24,10 +23,12 @@ afterEach(() => {
 });
 
 describe("createLibsqlExecutor on @libsql/client 0.17", () => {
-	test("SQLITE_BUSY on BEGIN retires the idle handle without closing a direct sibling transaction on the same client", async () => {
-		const { client } = openTempFileClient();
+	test("FAULT INJECTION: SQLITE_BUSY on BEGIN replaces the idle handle without closing a direct sibling transaction on the same client", async () => {
+		// The test keeps the executor's client to open a transaction of its own on it, which an
+		// application must not do: replacing the idle handle must still leave that transaction alive.
+		const client = createClient({ url: tempFileUrl() });
+		const executor = createLibsqlExecutor(() => client);
 		try {
-			const executor = createLibsqlExecutor(client);
 			await executor.query("PRAGMA journal_mode = WAL");
 			await executor.query("PRAGMA busy_timeout = 0");
 			await executor.query("CREATE TABLE items (id TEXT PRIMARY KEY)");
@@ -55,14 +56,13 @@ describe("createLibsqlExecutor on @libsql/client 0.17", () => {
 			const rows = (await executor.query<{ id: string }>("SELECT id FROM items ORDER BY id")).rows;
 			expect(rows.map((row) => row.id)).toEqual(["from-direct", "from-rolebook", "still-open"]);
 		} finally {
-			client.close();
+			await executor.close();
 		}
 	});
 
 	test("concurrent Rolebook write transactions on one client serialize via busy retry without closing siblings", async () => {
-		const { client } = openTempFileClient();
+		const executor = createLibsqlExecutor(() => createClient({ url: tempFileUrl() }));
 		try {
-			const executor = createLibsqlExecutor(client);
 			await executor.query("PRAGMA journal_mode = WAL");
 			await executor.query("PRAGMA busy_timeout = 0");
 			await executor.query("CREATE TABLE items (id TEXT PRIMARY KEY)");
@@ -107,15 +107,15 @@ describe("createLibsqlExecutor on @libsql/client 0.17", () => {
 			const rows = (await executor.query<{ id: string }>("SELECT id FROM items ORDER BY id")).rows;
 			expect(rows.map((row) => row.id)).toEqual(["first", "second"]);
 		} finally {
-			client.close();
+			await executor.close();
 		}
 	});
 
-	test("SQLITE_BUSY on BEGIN from another client retires the idle handle so later commits succeed", async () => {
-		const { client, path } = openTempFileClient();
-		const holderClient = createClient({ url: `file:${path}` });
+	test("SQLITE_BUSY on BEGIN from another client replaces the idle handle so later commits succeed", async () => {
+		const url = tempFileUrl();
+		const executor = createLibsqlExecutor(() => createClient({ url }));
+		const holderClient = createClient({ url });
 		try {
-			const executor = createLibsqlExecutor(client);
 			await executor.query("PRAGMA journal_mode = WAL");
 			await executor.query("PRAGMA busy_timeout = 0");
 			await executor.query("CREATE TABLE items (id TEXT PRIMARY KEY)");
@@ -146,14 +146,13 @@ describe("createLibsqlExecutor on @libsql/client 0.17", () => {
 			).toEqual(["after-busy", "from-holder"]);
 		} finally {
 			holderClient.close();
-			client.close();
+			await executor.close();
 		}
 	});
 
 	test("top-level query() rejects standalone transaction-control SQL before reaching the driver", async () => {
-		const { client } = openTempFileClient();
+		const executor = createLibsqlExecutor(() => createClient({ url: tempFileUrl() }));
 		try {
-			const executor = createLibsqlExecutor(client);
 			for (const sql of [
 				"BEGIN",
 				"BEGIN IMMEDIATE",
@@ -165,14 +164,13 @@ describe("createLibsqlExecutor on @libsql/client 0.17", () => {
 				await expect(executor.query(sql)).rejects.toThrow(/transaction/i);
 			}
 		} finally {
-			client.close();
+			await executor.close();
 		}
 	});
 
 	test("deferred constraint failure at COMMIT surfaces the SQLite error instead of COMMIT_OUTCOME_UNKNOWN", async () => {
-		const { client } = openTempFileClient();
+		const executor = createLibsqlExecutor(() => createClient({ url: tempFileUrl() }));
 		try {
-			const executor = createLibsqlExecutor(client);
 			await executor.query("PRAGMA foreign_keys = ON");
 			await executor.query("CREATE TABLE parent (id TEXT PRIMARY KEY)");
 			await executor.query(
@@ -193,43 +191,44 @@ describe("createLibsqlExecutor on @libsql/client 0.17", () => {
 			expect((error as { code?: string }).code).toMatch(/^SQLITE_CONSTRAINT/);
 			expect((await executor.query("SELECT id FROM child")).rows).toEqual([]);
 		} finally {
-			client.close();
+			await executor.close();
 		}
 	});
 
-	test("ambiguous post-COMMIT failure and SQLITE_IOERR at COMMIT fail closed with SqliteCommitOutcomeUnknownError", async () => {
-		const { client } = openTempFileClient();
-		try {
-			for (const commitFailure of [
-				new Error("Lost COMMIT acknowledgement"),
-				Object.assign(new Error("disk I/O error"), { code: "SQLITE_IOERR", rawCode: 10 }),
-				"non-object failure",
-			]) {
-				const wrapped = new Proxy(client, {
-					get(target, key) {
-						if (key === "transaction") {
-							return async (...args: Parameters<typeof client.transaction>) => {
-								const tx = await target.transaction(...args);
-								return new Proxy(tx, {
-									get(transaction, property) {
-										if (property === "commit") {
-											return async () => {
-												await transaction.commit();
-												throw commitFailure;
-											};
-										}
-										const item = Reflect.get(transaction, property);
-										return typeof item === "function" ? item.bind(transaction) : item;
-									},
-								});
-							};
-						}
-						const item = Reflect.get(target, key);
-						return typeof item === "function" ? item.bind(target) : item;
-					},
-				});
+	test("FAULT INJECTION: ambiguous post-COMMIT failure and SQLITE_IOERR at COMMIT fail closed with SqliteCommitOutcomeUnknownError", async () => {
+		// A wrapped client whose COMMIT throws after committing; the executor owns it.
+		for (const commitFailure of [
+			new Error("Lost COMMIT acknowledgement"),
+			Object.assign(new Error("disk I/O error"), { code: "SQLITE_IOERR", rawCode: 10 }),
+			"non-object failure",
+		]) {
+			const client = createClient({ url: tempFileUrl() });
+			const wrapped = new Proxy(client, {
+				get(target, key) {
+					if (key === "transaction") {
+						return async (...args: Parameters<typeof client.transaction>) => {
+							const tx = await target.transaction(...args);
+							return new Proxy(tx, {
+								get(transaction, property) {
+									if (property === "commit") {
+										return async () => {
+											await transaction.commit();
+											throw commitFailure;
+										};
+									}
+									const item = Reflect.get(transaction, property);
+									return typeof item === "function" ? item.bind(transaction) : item;
+								},
+							});
+						};
+					}
+					const item = Reflect.get(target, key);
+					return typeof item === "function" ? item.bind(target) : item;
+				},
+			});
 
-				const executor = createLibsqlExecutor(wrapped);
+			const executor = createLibsqlExecutor(() => wrapped);
+			try {
 				const error = await executor
 					.transaction({ behavior: "immediate" }, async (tx) => {
 						await tx.query("SELECT 1");
@@ -241,9 +240,9 @@ describe("createLibsqlExecutor on @libsql/client 0.17", () => {
 
 				expect(error).toBeInstanceOf(SqliteCommitOutcomeUnknownError);
 				expect((error as SqliteCommitOutcomeUnknownError).code).toBe("COMMIT_OUTCOME_UNKNOWN");
+			} finally {
+				await executor.close();
 			}
-		} finally {
-			client.close();
 		}
 	});
 });

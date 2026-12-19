@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createClient } from "@libsql/client";
 import {
 	connectorStateMigrations,
 	createConsoleConnector,
@@ -25,6 +26,7 @@ import {
 	createSqliteSharingAdapter,
 } from "@rolebook/sharing-sqlite";
 import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
+import { createLibsqlExecutor } from "@rolebook/sharing-sqlite/libsql";
 
 /*
  * A real command through the PUBLISHED connector, end to end, on the @rolebook/sharing-sqlite build
@@ -34,7 +36,8 @@ import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
  * receipt, so the fence's last check really rejects it ("expired") and Sharing's transaction is
  * rolled back. Under each fault (the ROLLBACK fails, or the application ends the transaction just
  * before the rejection is thrown) this records what the connector answered and the receipt row it
- * actually left in the database, read from the file afterwards.
+ * actually left in the database, read from the file afterwards. The same grant is also sent with no
+ * fault through the libSQL executor, on a client only it uses, and must be applied and recorded.
  *
  * FAULT INJECTION ONLY: the factory returns a handle this check keeps, to fail the ROLLBACK or end
  * the transaction from outside. Applications must never do this.
@@ -193,6 +196,53 @@ async function run(fault) {
 		close() {},
 	};
 	const executor = createBunSqliteExecutor(() => handle);
+	const { cloud, connector } = await serve(executor, clock);
+	try {
+		await connector.start();
+		await cloud.nextFrame("hello", 3000);
+		control.armed = true;
+		const frame = await cloud.signAndSend("sharing.execute", GRANT);
+		const answer = await cloud.nextFrame("command.result", 5000);
+		assert.equal(control.armed, false, "the fence never committed the receipt row");
+		// Read afterwards on the check's own connection: what is durable in the file.
+		if (database.inTransaction) database.exec("ROLLBACK");
+		const reader = new Database(path, { readonly: true });
+		const row = reader.query(RECEIPT).get(ENVIRONMENT, frame.commandId);
+		const member = reader.query(MEMBER).get(TENANT, PROJECT.id, DANA.id);
+		reader.close();
+		const retired = await executor.query("SELECT 1").then(
+			() => false,
+			(error) => error.name === "SqliteExecutorRetiredError",
+		);
+		return {
+			answer: summary(answer),
+			receipt: row ?? null,
+			granted: member?.role ?? null,
+			executorRetired: retired,
+		};
+	} finally {
+		await connector.stop();
+		await cloud.stop();
+		database.close();
+		rmSync(directory, { recursive: true, force: true });
+	}
+}
+
+const GRANT = {
+	tenantId: TENANT,
+	change: { kind: "grantRole", resource: PROJECT, subject: DANA, role: "viewer" },
+};
+const RECEIPT =
+	"SELECT state, outcome FROM rolebook_connector_admission WHERE environment_id = ? AND command_id = ?";
+const MEMBER =
+	"SELECT role FROM project_rolebook_member WHERE tenant_id = ? AND resource_id = ? AND subject_id = ?";
+const summary = (answer) =>
+	answer.ok
+		? { ok: true, mutation: answer.result?.mutation?.code }
+		: { ok: false, code: answer.error?.code, message: answer.error?.message };
+
+/** Sharing on the executor, a fake cloud, and the published connector between them. */
+async function serve(executor, clock) {
 	const sharingClock = { now: clock };
 	await executor.query(
 		"CREATE TABLE project (workspace_id TEXT NOT NULL, id TEXT NOT NULL, version TEXT NOT NULL, PRIMARY KEY (workspace_id, id))",
@@ -285,46 +335,30 @@ async function run(fault) {
 		clock,
 		random: () => 0.01,
 	});
+	return { cloud, connector };
+}
+
+/** The grant through the published connector on the libSQL executor, with no fault. */
+async function runLibsql() {
+	const directory = mkdtempSync(join(tmpdir(), "rolebook-published-command-libsql-"));
+	const executor = createLibsqlExecutor(() =>
+		createClient({ url: `file:${join(directory, "app.db")}` }),
+	);
+	await executor.query("PRAGMA journal_mode = WAL");
+	const { cloud, connector } = await serve(executor, () => new Date());
 	try {
 		await connector.start();
 		await cloud.nextFrame("hello", 3000);
-		control.armed = true;
-		const frame = await cloud.signAndSend("sharing.execute", {
-			tenantId: TENANT,
-			change: { kind: "grantRole", resource: PROJECT, subject: DANA, role: "viewer" },
-		});
+		const frame = await cloud.signAndSend("sharing.execute", GRANT);
 		const answer = await cloud.nextFrame("command.result", 5000);
-		assert.equal(control.armed, false, "the fence never committed the receipt row");
-		// Read afterwards on the check's own connection: what is durable in the file.
-		if (database.inTransaction) database.exec("ROLLBACK");
-		const reader = new Database(path, { readonly: true });
-		const row = reader
-			.query(
-				"SELECT state, outcome FROM rolebook_connector_admission WHERE environment_id = ? AND command_id = ?",
-			)
-			.get(ENVIRONMENT, frame.commandId);
-		const member = reader
-			.query(
-				"SELECT role FROM project_rolebook_member WHERE tenant_id = ? AND resource_id = ? AND subject_id = ?",
-			)
-			.get(TENANT, PROJECT.id, DANA.id);
-		reader.close();
-		const retired = await executor.query("SELECT 1").then(
-			() => false,
-			(error) => error.name === "SqliteExecutorRetiredError",
-		);
-		return {
-			answer: answer.ok
-				? { ok: true, mutation: answer.result?.mutation?.code }
-				: { ok: false, code: answer.error?.code, message: answer.error?.message },
-			receipt: row ?? null,
-			granted: member?.role ?? null,
-			executorRetired: retired,
-		};
+		// Read through the executor: a second SQLite in this process could unlink libSQL's WAL.
+		const row = (await executor.query(RECEIPT, [ENVIRONMENT, frame.commandId])).rows[0];
+		const member = (await executor.query(MEMBER, [TENANT, PROJECT.id, DANA.id])).rows[0];
+		return { answer: summary(answer), receipt: row ?? null, granted: member?.role ?? null };
 	} finally {
 		await connector.stop();
 		await cloud.stop();
-		database.close();
+		await executor.close();
 		rmSync(directory, { recursive: true, force: true });
 	}
 }
@@ -332,7 +366,10 @@ async function run(fault) {
 const results = {};
 for (const fault of ["none", "rollback fails", "application ROLLBACK", "application COMMIT"])
 	results[fault] = await run(fault);
-console.log(JSON.stringify({ connector: connectorVersion, command: results }, null, 2));
+const libsql = await runLibsql();
+console.log(
+	JSON.stringify({ connector: connectorVersion, command: results, libsqlCommand: libsql }, null, 2),
+);
 
 // The fence's own rejection, rolled back: recorded expired, nothing granted.
 assert.equal(results.none.receipt.state, "expired");
@@ -350,4 +387,8 @@ for (const fault of ["rollback fails", "application ROLLBACK", "application COMM
 assert.equal(results["application COMMIT"].receipt.state, "committed");
 assert.equal(results["application COMMIT"].granted, "viewer");
 assert.equal(results["application ROLLBACK"].granted, null);
+// On libSQL the grant is applied, its receipt committed, and the member row saved.
+assert.equal(libsql.answer.ok, true);
+assert.equal(libsql.receipt?.state, "committed");
+assert.equal(libsql.granted, "viewer");
 console.log("ok");

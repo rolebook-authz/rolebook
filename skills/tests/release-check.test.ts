@@ -4,7 +4,26 @@ import { tmpdir } from "node:os";
 import { resolve, sep } from "node:path";
 import { BuildFailure, REPO_ROOT } from "../scripts/lib/manifest.js";
 import { METHOD_RULES, renderApiCheck } from "../scripts/lib/mentions.js";
-import { compileInstalledProject, resolveInstalled } from "../scripts/release-check.js";
+import {
+	compileInstalledProject,
+	resolveInstalled,
+	selectVersion,
+} from "../scripts/release-check.js";
+
+test("the release install intersects the companion range with the SQLite peer constraint only when needed", () => {
+	const versions = ["2.0.0", "1.3.1", "1.2.0", "1.3.0"];
+	const range = ">=1.2.0 <2.0.0";
+	const sqlite = ">=1.3.0 <2.0.0";
+	expect(selectVersion("companion", versions, range, "lowest")).toBe("1.2.0");
+	expect(selectVersion("companion", versions, range, "lowest", sqlite)).toBe("1.3.0");
+	expect(selectVersion("companion", versions, range, "highest", sqlite)).toBe("1.3.1");
+	expect(() => selectVersion("companion", ["1.2.0"], range, "lowest", sqlite)).toThrow(
+		BuildFailure,
+	);
+	expect(() => selectVersion("companion", versions, range, "highest", ">=2.0.0 <3.0.0")).toThrow(
+		BuildFailure,
+	);
+});
 
 test("type-only bun-types resolves inside the install", () => {
 	const dir = mkdtempSync(resolve(tmpdir(), "rolebook-skills-bun-types-"));

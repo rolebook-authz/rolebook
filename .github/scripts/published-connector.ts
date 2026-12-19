@@ -5,7 +5,8 @@
  * from its build. The published `@rolebook/sharing-sqlite` is installed too, as
  * `published-sharing-sqlite`, for the control. check.mjs reads how the connector decodes each
  * error; command.mjs sends a real command and reads the receipt it records; sharing.mjs runs the
- * published Sharing's retry classifier and strict delegated check on the build's errors.
+ * published Sharing's retry classifier and strict delegated check on the build's errors. Both run
+ * the libSQL executor too, on @libsql/client 0.17.
  *
  * Usage, from the repository root after `bun run build`:
  *   bun .github/scripts/published-connector.ts [connector-version]
@@ -53,6 +54,8 @@ try {
 				"@rolebook/sharing": exact(npmVersion("@rolebook/sharing")),
 				"@rolebook/sharing-sqlite": `file:../${tarball}`,
 				"published-sharing-sqlite": `npm:@rolebook/sharing-sqlite@${exact(npmVersion("@rolebook/sharing-sqlite"))}`,
+				// The libSQL executor's supported range.
+				"@libsql/client": exact(npmVersion("@libsql/client", ">=0.17.0 <0.18.0")),
 			},
 		}),
 	);

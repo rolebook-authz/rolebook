@@ -1,6 +1,11 @@
 import { describe, expect, test } from "bun:test";
+import { createClient } from "@libsql/client";
 import * as bun from "@rolebook/sharing-sqlite/bun";
-import { bunStateUnknownSites } from "../../sharing-sqlite/tests/fixtures/state-unknown-sites.mjs";
+import { createLibsqlExecutor } from "@rolebook/sharing-sqlite/libsql";
+import {
+	bunStateUnknownSites,
+	libsqlStateUnknownSites,
+} from "../../sharing-sqlite/tests/fixtures/state-unknown-sites.mjs";
 import { type FenceOutcome, FenceRejectedError, fenceRejection } from "../src/fence.js";
 
 /*
@@ -12,8 +17,11 @@ import { type FenceOutcome, FenceRejectedError, fenceRejection } from "../src/fe
 
 const sites = (thrown?: unknown) => bunStateUnknownSites(bun, { thrown });
 
-describe("fenceRejection on SqliteTransactionStateUnknownError (bun:sqlite)", () => {
-	for (const [name, make] of sites())
+describe("fenceRejection on SqliteTransactionStateUnknownError (bun:sqlite and libSQL)", () => {
+	for (const [name, make] of [
+		...sites(),
+		...libsqlStateUnknownSites({ ...bun, createLibsqlExecutor, createClient }),
+	])
 		test(`${name}: not the fence's rejection, even when the hooks recorded one`, async () => {
 			const { error } = await make();
 			expect(error).toBeInstanceOf(bun.SqliteTransactionStateUnknownError);

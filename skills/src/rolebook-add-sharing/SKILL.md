@@ -93,7 +93,7 @@ If the user asks for teams and those teams live in the app's own tables, follow 
 
 <!-- rolebook:requires teams sharing-sqlite -->
 
-If the user asks for teams with SQLite storage, stop. Teams are not supported on SQLite.
+If the user asks for teams with SQLite storage, stop before wiring membership. SQLite team directories exist, but this skill has no SQLite team fences. The application must supply transaction-local eligibility and fact checks. See the [Teams guide](https://rolebook.dev/docs/teams).
 
 <!-- /rolebook:requires -->
 

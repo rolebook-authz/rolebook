@@ -124,18 +124,25 @@ export function beforeYouStart(
 		readonly packageName: string;
 		readonly range: string;
 		readonly needed: string;
+		readonly sqliteRange?: string;
 	}[],
 ): string {
 	const table = rows
 		.map((row) => `| \`${row.packageName}\` | \`${row.range}\` | ${row.needed} |`)
 		.join("\n");
+	const peers = rows.flatMap((row) =>
+		row.sqliteRange ? [`\`${row.packageName}\` \`${row.sqliteRange}\``] : [],
+	);
+	const sqlite = peers.length
+		? `\n\nWhen using SQLite, also check these ranges for any companions the app uses. Stop if a version is outside its range.\n\n${peers.join(", ")}.`
+		: "";
 	return `## Before you start
 
 This skill is written for these package versions.
 
 | Package | Supported versions | Needed for |
 | --- | --- | --- |
-${table}
+${table}${sqlite}
 
 1. Read the app's \`package.json\` and its lockfile. For each package above that the app uses, find
    the installed version in the lockfile or in \`node_modules/<package>/package.json\`.
@@ -171,7 +178,7 @@ export function requirementRows(
 	manifest: Manifest,
 	ids: readonly string[],
 	requires: readonly string[],
-): { packageName: string; range: string; needed: string }[] {
+): { packageName: string; range: string; needed: string; sqliteRange?: string }[] {
 	const byId = new Map(manifest.requirements.map((requirement) => [requirement.id, requirement]));
 	const required = new Set(requires);
 	return ids.map((id) => {
@@ -180,6 +187,9 @@ export function requirementRows(
 		return {
 			packageName: requirement.package,
 			range: requirement.range,
+			...(ids.includes("sharing-sqlite") && requirement.sqliteRange
+				? { sqliteRange: requirement.sqliteRange }
+				: {}),
 			needed: required.has(id) ? "Always" : requirement.label,
 		};
 	});

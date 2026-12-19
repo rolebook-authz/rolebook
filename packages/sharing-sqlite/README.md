@@ -58,10 +58,18 @@ With libSQL, build the executor from a local-file client instead:
 import { createClient } from "@libsql/client";
 import { createLibsqlExecutor } from "@rolebook/sharing-sqlite/libsql";
 
-const client = createClient({ url: "file:app.db" });
-await client.execute("PRAGMA journal_mode = WAL");
-const executor = createLibsqlExecutor(client);
+// The function creates a client that only the executor uses; Rolebook calls it once.
+const executor = createLibsqlExecutor(() => createClient({ url: "file:app.db" }));
+await executor.query("PRAGMA journal_mode = WAL");
 ```
+
+Use `@libsql/client` 0.17.x and a local file. On first use, a main database without a file
+(including `:memory:` or `file::memory:`) raises a `TypeError` and retires the executor. A transaction
+takes over the client's connection, so the next connection would see a new in-memory database.
+Your application creates a separate client using the same SQLite library instance in that process. Passing a client object (accepted
+before 2.0.0) throws
+`SqliteExecutorSourceError`. `close()` lets the calls already running finish, rejects queued and later
+calls with "libSQL executor is closed", and closes its client.
 
 Remote libSQL (Turso, sqld) is **not supported**: `createLibsqlExecutor()` throws a `TypeError`
 when the client's `protocol` is anything but `"file"` (an `http:`, `https:`, `ws:`, `wss:`, or
@@ -74,13 +82,18 @@ model.
 
 ## WAL is required
 
+For the raw libSQL executor, recovery after a busy write is verified in WAL mode. In rollback-journal
+mode a reader can block a writer's COMMIT. The native driver can then retain a lock that blocks
+every writer even after rollback and client close, until the driver releases the statement or the
+process restarts.
+
 A file database must be in WAL mode (`PRAGMA journal_mode = WAL`; set it once, it persists in the
 file). In the rollback-journal modes (`delete`, the SQLite default, `truncate`, `persist`), an open
 read transaction on one connection makes another connection's `COMMIT` fail with `SQLITE_BUSY`, so
 the adapter's deferred read snapshots and immediate writes would starve one another and surface raw
 busy errors once retries run out. `applyResourceSharingMigrations()` and every write transaction the
 adapter opens read the journal mode and throw `SqliteJournalModeError` (`code:
-"SQLITE_JOURNAL_MODE_UNSUPPORTED"`) unless it is `wal`. In-memory and temporary databases are exempt:
+"SQLITE_JOURNAL_MODE_UNSUPPORTED"`) unless it is `wal`. For synchronous executors, in-memory and temporary databases are exempt:
 no other connection can share them (a shared-cache in-memory database is the one exception, and its
 table locks surface as `SQLITE_LOCKED_SHAREDCACHE`, which is retried).
 
@@ -236,21 +249,32 @@ Transactions handed to a callback refuse transaction-control statements (`BEGIN`
 passes to lifecycle callbacks, so a callback that catches a lifecycle conflict cannot commit the
 partial state rollback-only marking exists to discard.
 
-`createLibsqlExecutor(client)` requires `@libsql/client >=0.17.0 <0.18.0` and maps `immediate` to
+`createLibsqlExecutor(() => createClient({ url }))` requires `@libsql/client >=0.17.0 <0.18.0` and maps `immediate` to
 libSQL's `transaction("write")` (`BEGIN IMMEDIATE`) and `deferred` to `transaction("deferred")`.
 Each libSQL transaction gets its own connection, so concurrent transactions from one client contend
 through the write lock rather than queueing in JavaScript. Integral numbers are bound as integers
 (libSQL otherwise binds every number as REAL). The libSQL client prepares each statement against the
 connection's cached schema and names the result columns before the first step, so after another
 connection changes a table its first `SELECT *` would carry the old names. Besides the schema read
-that starts each transaction, `query()` therefore runs every statement as a one-statement deferred
-batch behind the same schema read, at about 10 to 20 µs per call. `PRAGMA`, `VACUUM`, `ATTACH`, and
-`DETACH` run as they are: they cannot run inside a transaction, and none returns rows named after a
-table's columns. Top-level `query()` refuses transaction-control statements (`BEGIN`, `COMMIT`,
+that starts each transaction, a bare `query()` normally runs its statement between `BEGIN DEFERRED` and
+`COMMIT` on the client's own connection, behind the same schema read, one call at a time with the
+executor's other `BEGIN`s. It no longer uses `client.batch()`, whose cleanup runs `ROLLBACK` when its
+`BEGIN` is refused and so ends a transaction other code opened on that connection. A `BEGIN`
+refused because a transaction is already open throws `SqliteForeignTransactionError` and retires the
+executor. Inside `transaction()` the executor checks `closed` before and after each statement and
+before `COMMIT`. An unreadable or non-boolean value immediately after a successful statement
+retires the executor with `SqliteTransactionStateUnknownError`. No later statement, `COMMIT`
+or `ROLLBACK` runs for that transaction, so the connection may keep its write lock. The
+documentation's "The executor on libSQL" section lists the checks the SDK leaves no way to make.
+Bare queries starting with `PRAGMA`, `VACUUM`, `ATTACH` or `DETACH` execute directly without
+a transaction. Queries on the callback's executor stay on the transaction.
+Top-level `query()` refuses transaction-control statements (`BEGIN`, `COMMIT`,
 `END`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`); use `transaction()` instead. `@libsql/client` 0.18.0 is
 currently excluded because its local connection pool returns `SQLITE_BUSY`-failed `BEGIN`
 connections to the idle pool with an unfinalized native statement, breaking subsequent commits, and
-its `reconnect()` closes active pooled transactions.
+its `reconnect()` closes active pooled transactions. Its pooled client also gives every `execute()`
+call its own connection, so a bare `query()`'s `BEGIN` would not hold: the executor checks this
+before its first statement and refuses such a client with a `TypeError`.
 
 ## Worker-backed executor (`@rolebook/sharing-sqlite/bun-query`)
 
@@ -802,8 +826,8 @@ Limits of this model:
   copy, a backup restore, or a sync engine that rewrites rows outside SQLite's locking is not
   serialized.
 - libSQL embedded replicas read locally and can lag the primary. A lagging replica can still show a
-  revoked membership, so send sharing reads to the primary (or sync first) when revocation must take
-  effect immediately. Writes are forwarded to the primary, which serializes them.
+  revoked membership. For immediate revocation, use an authorization service that reads the
+  authoritative database directly. The executor has no sync operation. Never retain its client.
 - The "database clock" is the clock of the host running SQLite.
 - File databases must be in WAL mode (see above); rollback-journal modes are refused.
 
@@ -1605,10 +1629,14 @@ Local libSQL (`@libsql/client >=0.17.0 <0.18.0`) takes ownership of its current 
 transaction and opens a new connection for later client work. Connection-local TEMP objects and
 attached databases do not carry over after that transaction. The checks run on the actual
 transaction connection. The executor rejects callback attempts to escape through any executor
-wrapping the same client, drains pending transaction queries, and makes caught query/nested
-failures abort. A failed `BEGIN` reporting `SQLITE_BUSY` retires the unused idle libSQL connection
-via `client.reconnect()` to clear the driver's retained statement state without disturbing detached
-active transactions; this never retries the operation or invokes its callback. Connection-specific
+wrapping the same client, waits for the transaction's pending queries, and makes caught query/nested
+failures abort. After `SQLITE_BUSY` on the client's idle connection (a `BEGIN`, a bare query's
+statement or `COMMIT`, or a `PRAGMA`), the executor replaces that connection with
+`client.reconnect()`, which clears the busy statement libSQL can keep there without disturbing
+detached transactions; it never retries the operation or invokes its callback. A replacement that
+throws retires the executor with `SqliteCleanupFailedError`. Settings made through `executor.query()`
+on the idle connection (`PRAGMA foreign_keys`, `busy_timeout`, `synchronous`, TEMP objects) do not
+outlive the next `transaction()` or a replacement. Connection-specific
 PRAGMAs must satisfy the protected contract on every new connection.
 
 Managed user-column lists cannot contain the internal aliases

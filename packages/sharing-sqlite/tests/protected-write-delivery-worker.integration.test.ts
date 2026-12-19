@@ -55,17 +55,16 @@ describe.each(["bun", "libsql", "worker"] as const)("run-once delivery SQLite %s
 	db.exec(
 		"PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA busy_timeout=0",
 	);
-	const client = createClient({ url: `file:${path}` });
 	// One worker on a real thread; see portWorkerHost.
 	const bun = driver === "bun" ? createBunSqliteExecutor(path) : undefined;
+	const libsql =
+		driver === "bun" || driver === "worker"
+			? undefined
+			: createLibsqlExecutor(() => createClient({ url: `file:${path}` }));
 	const executor =
 		bun ??
-		(driver === "worker"
-			? createBunSqliteQueryExecutorWithHost(
-					{ filename: path, maxConnections: 1 },
-					portWorkerHost(),
-				)
-			: createLibsqlExecutor(client));
+		libsql ??
+		createBunSqliteQueryExecutorWithHost({ filename: path, maxConnections: 1 }, portWorkerHost());
 	const prefix = "ops";
 	const journal = createMutationJournal(prefix);
 	const tx = <T>(work: Parameters<typeof executor.transaction<T>>[1]) =>
@@ -157,7 +156,7 @@ describe.each(["bun", "libsql", "worker"] as const)("run-once delivery SQLite %s
 	afterAll(async () => {
 		if (isBunSqliteQueryExecutor(executor)) await executor.close();
 		else if (bun) await bun.close();
-		client.close();
+		await libsql?.close();
 		db.close();
 		rmSync(directory, { recursive: true, force: true });
 	});

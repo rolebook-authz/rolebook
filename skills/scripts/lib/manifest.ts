@@ -62,6 +62,8 @@ export interface Requirement {
 	readonly id: string;
 	readonly package: string;
 	readonly range: string;
+	/** Additional peer constraint when installing this package alongside SQLite. */
+	readonly sqliteRange?: string;
 	readonly label: string;
 	readonly words: readonly string[];
 }
@@ -97,6 +99,7 @@ const REPOSITORY = /^https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/;
 interface RawRequirement {
 	readonly package?: unknown;
 	readonly range?: unknown;
+	readonly sqliteRange?: unknown;
 	readonly label?: unknown;
 	readonly words?: unknown;
 }
@@ -185,11 +188,19 @@ export function loadManifest(file: string): Manifest {
 		) {
 			fail(file, `requirement ${id} label must be 1-40 characters`);
 		}
+		const { sqliteRange } = requirement;
+		if (
+			sqliteRange !== undefined &&
+			(typeof sqliteRange !== "string" || !validRange(sqliteRange))
+		) {
+			fail(file, `requirement ${id} sqliteRange must use explicit bounds`);
+		}
 		const words = stringList(requirement.words, file, `requirement ${id} words`);
 		requirements.push({
 			id,
 			package: requirement.package,
 			range: requirement.range,
+			...(sqliteRange === undefined ? {} : { sqliteRange }),
 			label: requirement.label,
 			words,
 		});

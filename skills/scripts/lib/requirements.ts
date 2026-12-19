@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { resolve } from "node:path";
 import {
 	BuildFailure,
@@ -81,7 +81,26 @@ function satisfying(versions: readonly string[], range: string): Resolution {
 	return { resolved: true, lowest, highest };
 }
 
-export function resolveWorkspace(requirement: Requirement, skillsRoot: string): Resolution {
+type WorkspaceRelease = { name: string; oldVersion: string; newVersion: string };
+
+// The release record updates package.json only after publication. Check the code
+// in this checkout against the same candidate versions used for the tarballs.
+async function workspaceReleases(skillsRoot: string): Promise<WorkspaceRelease[]> {
+	const { loadReleasePlan } = await import("../../../.github/scripts/release-plan.js");
+	const { document, staging } = await loadReleasePlan(resolve(skillsRoot, ".."));
+	try {
+		// A deferred publication still has proposed versions for local verification.
+		return document.releases;
+	} finally {
+		rmSync(staging, { recursive: true, force: true });
+	}
+}
+
+export function resolveWorkspace(
+	requirement: Requirement,
+	skillsRoot: string,
+	releases: readonly WorkspaceRelease[] = [],
+): Resolution {
 	const relative = PACKAGE_DIRS[requirement.package];
 	if (!relative) {
 		throw new BuildFailure(requirement.package, "no workspace package directory");
@@ -91,13 +110,25 @@ export function resolveWorkspace(requirement: Requirement, skillsRoot: string): 
 	if (typeof parsed.version !== "string") {
 		throw new BuildFailure(file, "workspace package has no version");
 	}
-	if (!Bun.semver.satisfies(parsed.version, requirement.range)) {
+	const planned = releases.find((item) => item.name === requirement.package);
+	if (planned && planned.oldVersion !== parsed.version) {
+		throw new BuildFailure(file, "release plan does not match the workspace version");
+	}
+	const version = planned?.newVersion ?? parsed.version;
+	if (!Bun.semver.satisfies(version, requirement.range)) {
 		throw new BuildFailure(
 			file,
-			`workspace version ${parsed.version} does not satisfy ${requirement.range}`,
+			`workspace version ${version} does not satisfy ${requirement.range}`,
 		);
 	}
-	return { resolved: true, lowest: parsed.version, highest: parsed.version };
+	// Workspace verification includes the SQLite examples and all companions.
+	if (requirement.sqliteRange && !Bun.semver.satisfies(version, requirement.sqliteRange)) {
+		throw new BuildFailure(
+			file,
+			`workspace version ${version} does not satisfy the SQLite requirement ${requirement.sqliteRange}`,
+		);
+	}
+	return { resolved: true, lowest: version, highest: version };
 }
 
 export async function resolveRelease(requirement: Requirement): Promise<Resolution> {
@@ -113,11 +144,12 @@ export async function resolveAll(
 	resolver?: Resolver,
 ): Promise<Map<string, Resolution>> {
 	const resolutions = new Map<string, Resolution>();
+	const releases = mode === "workspace" && !resolver ? await workspaceReleases(skillsRoot) : [];
 	for (const requirement of manifest.requirements) {
 		const resolution = resolver
 			? await resolver(requirement)
 			: mode === "workspace"
-				? resolveWorkspace(requirement, skillsRoot)
+				? resolveWorkspace(requirement, skillsRoot, releases)
 				: await resolveRelease(requirement);
 		resolutions.set(requirement.id, resolution);
 	}

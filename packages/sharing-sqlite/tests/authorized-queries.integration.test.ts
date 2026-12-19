@@ -1750,14 +1750,16 @@ describe("named authorized queries on SQLite", () => {
 				};
 				// The synchronous Bun executor, libSQL and an arbitrary executor on the same file.
 				const synchronousExecutor = createBunSqliteExecutor(fixture.filename);
-				const client = createClient({ url: `file:${fixture.filename}` });
+				const libsqlExecutor = createLibsqlExecutor(() =>
+					createClient({ url: `file:${fixture.filename}` }),
+				);
 				const other = createBunSqliteQueryExecutor({
 					filename: fixture.filename,
 					maxConnections: 1,
 				});
 				try {
 					const synchronous = await stackOn(synchronousExecutor);
-					const libsql = await stackOn(createLibsqlExecutor(client));
+					const libsql = await stackOn(libsqlExecutor);
 					const arbitrary = await stackOn({
 						query: fixture.executor.query,
 						transaction: fixture.executor.transaction,
@@ -1872,7 +1874,7 @@ describe("named authorized queries on SQLite", () => {
 					).toBeNull();
 				} finally {
 					await other.close();
-					client.close();
+					await libsqlExecutor.close();
 					await synchronousExecutor.close();
 				}
 			},

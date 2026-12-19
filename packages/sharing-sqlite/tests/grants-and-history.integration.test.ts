@@ -1682,9 +1682,10 @@ describe("SQLite lifecycle audit event IDs", () => {
 describe("SQLite expiry and history through libSQL", () => {
 	test("replaces an expired row, keeps a live one, and pages audit history", async () => {
 		const directory = temporaryDirectory();
-		const client = createClient({ url: `file:${join(directory.path, "libsql.db")}` });
+		const executor = createLibsqlExecutor(() =>
+			createClient({ url: `file:${join(directory.path, "libsql.db")}` }),
+		);
 		try {
-			const executor = createLibsqlExecutor(client);
 			await executor.query("PRAGMA journal_mode = WAL");
 			const clock = new Clock(T0);
 			const adapter = await prepare(executor, clock);
@@ -1719,7 +1720,7 @@ describe("SQLite expiry and history through libSQL", () => {
 			expect(pages.map((page) => page.ids.length)).toEqual([1, 1, 1]);
 			expect(pages.at(-1)?.exhausted).toBe(true);
 		} finally {
-			client.close();
+			await executor.close();
 			directory.dispose();
 		}
 	});

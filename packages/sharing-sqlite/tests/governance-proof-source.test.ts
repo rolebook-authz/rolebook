@@ -637,12 +637,12 @@ INSERT INTO identity SELECT 'w', 'user', 'u' || (i % 2), 'viewer', 'project', 'f
 	if (plan === "unavailable") throw new Error("plan unavailable");
 	const direct = createBunSqliteExecutor(filename);
 	const worker = createBunSqliteQueryExecutor({ filename, maxConnections: 1 });
-	const client = createClient({ url: `file:${filename}` });
+	const libsql = createLibsqlExecutor(() => createClient({ url: `file:${filename}` }));
 	try {
 		for (const [name, executor] of [
 			["bun", direct],
 			["worker", worker],
-			["libsql", createLibsqlExecutor(client)],
+			["libsql", libsql],
 		] as const) {
 			let widest = 0;
 			const counted = {
@@ -684,7 +684,7 @@ INSERT INTO identity SELECT 'w', 'user', 'u' || (i % 2), 'viewer', 'project', 'f
 	} finally {
 		await direct.close();
 		await worker.close();
-		client.close();
+		await libsql.close();
 		rmSync(directory, { recursive: true, force: true });
 	}
 }, 60_000);

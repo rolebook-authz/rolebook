@@ -311,10 +311,16 @@ export async function build(options: BuildOptions): Promise<BuildResult> {
 		if (!resolution?.resolved || !resolution.lowest || !resolution.highest) continue;
 		resolved[requirement.package] = { lowest: resolution.lowest, highest: resolution.highest };
 	}
+	const sqlitePeers = Object.fromEntries(
+		manifest.requirements.flatMap((item) =>
+			item.sqliteRange && resolved[item.package] ? [[item.package, item.sqliteRange]] : [],
+		),
+	);
 	const requirementsJson = {
 		bundle: manifest.bundle.version,
 		mode: options.mode,
 		skills: skillPackages,
+		...(resolved["@rolebook/sharing-sqlite"] ? { sqlitePeers } : {}),
 		resolved,
 	};
 	const readme = readFileSync(resolve(SKILLS_ROOT, "public/README.md"), "utf8").replaceAll(

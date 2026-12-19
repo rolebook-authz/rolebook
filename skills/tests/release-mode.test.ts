@@ -280,7 +280,9 @@ test("everything except sharing-sqlite omits SQLite files", async () => {
 		result.files.find((file) => file.path === "skills/rolebook-add-sharing/SKILL.md")?.segments ??
 			[],
 	);
-	expect(sharing.includes("Teams are not supported")).toBe(false);
+	expect(sharing.includes("this skill has no SQLite team fences")).toBe(false);
+	expect(sharing).not.toContain("When using SQLite");
+	expect(textOf(result)).not.toContain('"sqlitePeers"');
 	const checklist = joinSegments(
 		result.files.find((file) => file.path.endsWith("/checklist.md"))?.segments ?? [],
 	);
@@ -290,6 +292,8 @@ test("everything except sharing-sqlite omits SQLite files", async () => {
 
 test("everything except sharing-postgres keeps the SQLite teams stop and launch item 14", async () => {
 	const { result } = await scenario("no-postgres", without(ALL, "sharing-postgres"));
+	expect(textOf(result)).toContain("When using SQLite");
+	expect(textOf(result)).toContain("`@rolebook/better-auth` `>=1.3.0 <2.0.0`");
 	expect(textOf(result)).toContain("createBetterAuthCoreBinding");
 	expect(textOf(result)).not.toContain("createDrizzleBetterAuthSharing");
 	expect(textOf(result)).not.toContain("receivingAudience");
@@ -299,7 +303,7 @@ test("everything except sharing-postgres keeps the SQLite teams stop and launch 
 		result.files.find((file) => file.path === "skills/rolebook-add-sharing/SKILL.md")?.segments ??
 			[],
 	);
-	expect(sharing.includes("Teams are not supported")).toBe(true);
+	expect(sharing.includes("this skill has no SQLite team fences")).toBe(true);
 	expect(sharing).not.toContain("identity.md#local-accounts");
 	expect(sharing).not.toContain("references/independent-groups.md");
 	expect(result.files.some((file) => file.path.endsWith("/independent-groups.md"))).toBe(false);
@@ -353,6 +357,6 @@ test("everything except teams drops every teams section", async () => {
 		result.files.find((file) => file.path === "skills/rolebook-add-sharing/SKILL.md")?.segments ??
 			[],
 	);
-	expect(sharing.includes("Teams are not supported")).toBe(false);
+	expect(sharing.includes("this skill has no SQLite team fences")).toBe(false);
 	expect(rows(sharing).some((row) => row.packageName === "@rolebook/teams")).toBe(false);
 });

@@ -4,7 +4,9 @@ export const MEMBER: { readonly type: string; readonly id: string };
 export const OUTSIDER: { readonly type: string; readonly id: string };
 export interface WorldOptions {
 	readonly modules: Record<string, unknown>;
-	readonly connection: unknown;
+	readonly connection?: unknown;
+	/** Makes the executor instead of the bun:sqlite factory form on `connection`. */
+	readonly executorFor?: (control: WorldControl) => unknown;
 	/** Prefix of the ids the world generates, so two runs on copies of one file never collide. */
 	readonly idPrefix?: string;
 }

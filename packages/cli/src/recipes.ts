@@ -269,8 +269,14 @@ import type { SqliteResourceDescriptor } from "@rolebook/sharing-sqlite";
 import { createLibsqlExecutor } from "@rolebook/sharing-sqlite/libsql";
 import { requiredEnv } from "${imp("env")}";
 
-// A local database file only, for example file:/srv/app/data/app.db.
-export const executor = createLibsqlExecutor(createClient({ url: requiredEnv("SQLITE_URL") }));
+// Use @libsql/client 0.17.x with a local file. Never mix SQLite library instances
+// on that file in this process, since a connection can then read stale data.
+// A local database file only, for example file:/srv/app/data/app.db. Rolebook's executor creates
+// its own client and is the only code that runs statements on it; your application creates its own
+// client to the same file. To write a row of yours atomically with Rolebook's, run it in the
+// transaction Rolebook hands you: withLifecycleTransaction(), withImmediateTransaction() or a
+// mutation's hooks.beforeCommit.
+export const executor = createLibsqlExecutor(() => createClient({ url: requiredEnv("SQLITE_URL") }));
 await executor.query("PRAGMA journal_mode = WAL");
 
 ${descriptor}`;

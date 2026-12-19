@@ -662,7 +662,8 @@ export class SqliteCommitOutcomeUnknownError extends Error {
 
 /**
  * Reading the connection's transaction state failed (a throw, or a non-boolean after creation) when the
- * executor was created, when a call began, before one of its own statements, or before its COMMIT,
+ * executor was created, when a call began, before one of its own statements, immediately after a
+ * successful libSQL statement, or before its COMMIT,
  * so whether the connection is in a transaction is unknown. The executor sent nothing further, no
  * ROLLBACK or COMMIT either, and is retired. Terminal: never retried, and it has no `cause`.
  * `readError` (not enumerable) is the read's error. An unreadable state after a statement or the

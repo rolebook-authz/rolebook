@@ -4,10 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createClient } from "@libsql/client";
-import {
-	createBunSqliteQueryExecutorWithHost,
-	isBunSqliteQueryExecutor,
-} from "../src/bun-query-executor.js";
+import { createBunSqliteQueryExecutorWithHost } from "../src/bun-query-executor.js";
 import { createBunSqliteExecutor } from "../src/bun.js";
 import { ensureSqliteProtectedBatchReceiptFloor } from "../src/hierarchy-store.js";
 import { createLibsqlExecutor } from "../src/libsql.js";
@@ -21,7 +18,6 @@ describe.each(["bun", "libsql", "worker"] as const)(
 		const path = join(directory, "floor.sqlite");
 		const db = new Database(path);
 		db.exec("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON");
-		const client = createClient({ url: `file:${path}` });
 		const executor: ParameterizedSqliteExecutor =
 			driver === "bun"
 				? createBunSqliteExecutor(path)
@@ -30,12 +26,10 @@ describe.each(["bun", "libsql", "worker"] as const)(
 							{ filename: path, maxConnections: 1 },
 							portWorkerHost(),
 						)
-					: createLibsqlExecutor(client);
+					: createLibsqlExecutor(() => createClient({ url: `file:${path}` }));
 		const table = "old_hierarchy_admission";
 		afterAll(async () => {
-			if (isBunSqliteQueryExecutor(executor) || driver === "bun")
-				await (executor as ParameterizedSqliteExecutor & { close(): Promise<void> }).close();
-			client.close();
+			await (executor as ParameterizedSqliteExecutor & { close(): Promise<void> }).close();
 			db.close();
 			rmSync(directory, { recursive: true, force: true });
 		});
