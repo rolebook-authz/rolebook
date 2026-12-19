@@ -100,6 +100,42 @@ function retained(url: string) {
 }
 
 describe("libSQL executor: rule 1", () => {
+	for (const url of [":memory:", "file::memory:"]) {
+		test(`rejects ${url} before user work and retires the executor`, async () => {
+			for (const sql of ["CREATE TABLE t(x)", "PRAGMA user_version=1"]) {
+				const executor = createLibsqlExecutor(() => createClient({ url }));
+				try {
+					await expect(executor.query(sql)).rejects.toThrow("file-backed main database");
+					await expect(executor.query("SELECT 1")).rejects.toBeInstanceOf(
+						SqliteExecutorRetiredError,
+					);
+				} finally {
+					await executor.close();
+				}
+			}
+		});
+	}
+
+	test("another client's transaction cannot reenter an ancestor client", async () => {
+		const a = createLibsqlExecutor(() => createClient({ url: file() }));
+		const b = createLibsqlExecutor(() => createClient({ url: file() }));
+		const mode = { behavior: "deferred" } as const;
+		try {
+			await a.transaction(mode, async (tx) => {
+				await b.transaction(mode, async () => {
+					await expect(a.query("SELECT 1")).rejects.toThrow("transaction open");
+					await expect(a.transaction(mode, async () => {})).rejects.toThrow("transaction open");
+					await expect(Promise.race([a.close(), Bun.sleep(1000)])).rejects.toThrow(
+						"transaction open",
+					);
+				});
+				await tx.query("SELECT 1");
+			});
+			await a.query("SELECT 1");
+		} finally {
+			await Promise.all([a.close(), b.close()]);
+		}
+	});
 	test("a client object is refused with SqliteExecutorSourceError; a function's client is the executor's", async () => {
 		const client = createClient({ url: ":memory:" });
 		try {
@@ -111,7 +147,7 @@ describe("libSQL executor: rule 1", () => {
 		} finally {
 			client.close();
 		}
-		const executor = createLibsqlExecutor(() => createClient({ url: ":memory:" }));
+		const executor = createLibsqlExecutor(() => createClient({ url: file() }));
 		expect((await executor.query("SELECT 1 AS x")).rows).toEqual([{ x: 1 }]);
 		await executor.close();
 		await expect(executor.query("SELECT 1")).rejects.toThrow(/closed/);
@@ -388,7 +424,7 @@ describe("libSQL executor: inside its transaction, `closed` is the state read", 
 
 describe("libSQL executor: statement text and values (5e, 5g)", () => {
 	test("transaction control is refused on query() and inside a transaction", async () => {
-		const executor = createLibsqlExecutor(() => createClient({ url: ":memory:" }));
+		const executor = createLibsqlExecutor(() => createClient({ url: file() }));
 		for (const sql of ["BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT s", "RELEASE s", "END"])
 			await expect(executor.query(sql)).rejects.toThrow();
 		await expect(

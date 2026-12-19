@@ -9,7 +9,7 @@ import {
 	SqliteTransactionEndedError,
 	SqliteTransactionStateUnknownError,
 } from "./bun.js";
-import { registerCheckedLocalExecutor } from "./executor-capability.js";
+import { assertLibsqlFile, registerCheckedLocalExecutor } from "./executor-capability.js";
 import {
 	assertNotTransactionControl,
 	leadingKeywordPattern,
@@ -79,7 +79,7 @@ function result<TRow extends SqlRow>(resultSet: ResultSet | undefined): SqlResul
 	return { rows, rowCount: rows.length };
 }
 
-const transactionContext = new AsyncLocalStorage<Client>();
+const transactionContext = new AsyncLocalStorage<ReadonlySet<Client>>();
 
 /** Clients whose executor found other code ended its transaction, or whose cleanup is unconfirmed. */
 const retired = new WeakMap<object, unknown>();
@@ -124,7 +124,7 @@ export type OwnedLibsqlExecutor = ParameterizedSqliteExecutor & {
  * function that returns a client the application also keeps breaks that rule, and the executor
  * cannot detect it. Passing a client object throws `SqliteExecutorSourceError`. `close()` lets the
  * calls already running finish, rejects queued and later calls with "libSQL executor is closed", and
- * closes the client.
+ * closes the client. First use rejects an in-memory main database and retires the executor.
  *
  * `transaction()` begins with `client.transaction()`; a bare `query()` runs BEGIN DEFERRED, the
  * schema read, the statement and COMMIT on the client's idle connection, one at a time with other
@@ -198,7 +198,7 @@ export function createLibsqlExecutor(open: () => Client): OwnedLibsqlExecutor {
 
 function libsqlExecutor(client: Client): OwnedLibsqlExecutor {
 	const assertOutsideTransaction = () => {
-		if (transactionContext.getStore() === client)
+		if (transactionContext.getStore()?.has(client))
 			throw new Error(
 				"This libSQL client has a transaction open; use the callback transaction executor",
 			);
@@ -307,6 +307,20 @@ function libsqlExecutor(client: Client): OwnedLibsqlExecutor {
 				);
 			await rollbackIdle(error);
 			throw error;
+		}
+		// A successful transaction detaches the idle connection. With an in-memory
+		// database the next operation would then see a different, empty database.
+		let databases: ResultSet;
+		try {
+			databases = await client.execute("PRAGMA database_list");
+		} catch (error) {
+			await afterBusy(error);
+			throw error;
+		}
+		try {
+			assertLibsqlFile(databases.rows);
+		} catch (error) {
+			throw retire(error);
 		}
 		verified = true;
 	};
@@ -495,7 +509,8 @@ function libsqlExecutor(client: Client): OwnedLibsqlExecutor {
 			// The transaction owns a detached connection, whose cached schema may predate another
 			// connection's change.
 			await own(SCHEMA_SNAPSHOT_SQL, []);
-			const value = await transactionContext.run(client, () => operation(scoped));
+			const ancestors = new Set(transactionContext.getStore()).add(client);
+			const value = await transactionContext.run(ancestors, () => operation(scoped));
 			active = false;
 			await Promise.allSettled(pending);
 			if (failure) throw failure.error;

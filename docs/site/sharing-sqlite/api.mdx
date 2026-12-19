@@ -1512,16 +1512,19 @@ A standalone write may already have committed. Check its effect before repeating
 function createLibsqlExecutor(open: () => Client): OwnedLibsqlExecutor;
 ```
 
-An executor over a **local** `@libsql/client` (`file:` URL or `:memory:`) that only it uses: `open`
+An executor over a **local, file-backed** `@libsql/client` that only it uses. On first use, a main
+database without a file (`:memory:` or `file::memory:`) raises a `TypeError` and retires the executor
+before application work. The factory `open`
 is called once and must return a newly created client that nothing else holds. Passing a client
 object (the form accepted before 2.0.0), or a function that returns something other than an object, throws
 `SqliteExecutorSourceError`; a client whose executor was retired throws `SqliteExecutorRetiredError`;
 a remote client is closed and throws a `TypeError`. Binds integral numbers as integers and booleans
-as `1` or `0`, refuses other values with `SqliteStatementInputError`, runs each query behind a schema
-read so result columns are named from the current schema, and refuses transaction-control statements
+as `1` or `0`, refuses other values with `SqliteStatementInputError`, reads the schema at the start of
+each transaction to refresh column names, and refuses transaction-control statements
 in `query()` and inside `transaction()`. It throws the same ownership errors as
 `createBunSqliteExecutor`; [the executor on libSQL](/docs/sharing-sqlite#the-executor-on-libsql)
-describes which checks it makes and which it cannot.
+describes which checks it makes and which it cannot. Standalone `PRAGMA`, `VACUUM`, `ATTACH`
+and `DETACH` statements run directly without a snapshot or schema read.
 
 Use WAL for file databases. In rollback-journal mode a raw executor's `COMMIT` can fail with
 `SQLITE_BUSY` while a second connection is reading. The native driver can retain a lock even

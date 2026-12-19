@@ -528,6 +528,28 @@ describe("libSQL: checks inside transaction()", () => {
 });
 
 describe("libSQL: the bare query() on the client's connection", () => {
+	test("FAULT INJECTION: a busy file check reconnects and repeats verification before work", async () => {
+		const world = retainedLibsql(await prepared());
+		try {
+			await world.client.execute("CREATE TEMP TABLE marker (id INTEGER)");
+			const busy = injected("busy checking the main database", "SQLITE_BUSY");
+			let checks = 0;
+			world.control.execute = async (sql, execute) => {
+				if (sql === "PRAGMA database_list" && ++checks === 1) throw busy;
+				return execute();
+			};
+			expect(await rejection(world.executor.query("SELECT 1"))).toBe(busy);
+			expect(world.calls.at(-1)).toBe("client: PRAGMA database_list");
+			const result = await world.executor.query(
+				"SELECT name FROM sqlite_temp_schema WHERE name = 'marker'",
+			);
+			expect(result.rows).toEqual([]);
+			expect(checks).toBe(2);
+		} finally {
+			world.dispose();
+		}
+	});
+
 	test("FAULT INJECTION: a busy PRAGMA replaces the idle connection without transaction cleanup", async () => {
 		const world = retainedLibsql(await prepared());
 		try {

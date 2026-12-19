@@ -44,6 +44,7 @@ const EXPECTED: Record<string, readonly [readonly string[], boolean]> = {
 				[
 					"client: BEGIN DEFERRED",
 					"client: COMMIT",
+					"client: PRAGMA database_list",
 					"client.transaction(write)",
 					SCHEMA_SNAPSHOT_SQL,
 					"INSERT INTO t VALUES (1)",

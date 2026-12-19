@@ -63,7 +63,10 @@ const executor = createLibsqlExecutor(() => createClient({ url: "file:app.db" })
 await executor.query("PRAGMA journal_mode = WAL");
 ```
 
-Your application creates its own client for its own statements. Passing a client object (accepted
+Use `@libsql/client` 0.17.x and a local file. On first use, a main database without a file
+(including `:memory:` or `file::memory:`) raises a `TypeError` and retires the executor. A transaction
+takes over the client's connection, so the next connection would see a new in-memory database.
+Your application creates a separate client using the same SQLite library instance in that process. Passing a client object (accepted
 before 2.0.0) throws
 `SqliteExecutorSourceError`. `close()` lets the calls already running finish, rejects queued and later
 calls with "libSQL executor is closed", and closes its client.
@@ -90,7 +93,7 @@ read transaction on one connection makes another connection's `COMMIT` fail with
 the adapter's deferred read snapshots and immediate writes would starve one another and surface raw
 busy errors once retries run out. `applyResourceSharingMigrations()` and every write transaction the
 adapter opens read the journal mode and throw `SqliteJournalModeError` (`code:
-"SQLITE_JOURNAL_MODE_UNSUPPORTED"`) unless it is `wal`. In-memory and temporary databases are exempt:
+"SQLITE_JOURNAL_MODE_UNSUPPORTED"`) unless it is `wal`. For synchronous executors, in-memory and temporary databases are exempt:
 no other connection can share them (a shared-cache in-memory database is the one exception, and its
 table locks surface as `SQLITE_LOCKED_SHAREDCACHE`, which is retried).
 
@@ -823,8 +826,8 @@ Limits of this model:
   copy, a backup restore, or a sync engine that rewrites rows outside SQLite's locking is not
   serialized.
 - libSQL embedded replicas read locally and can lag the primary. A lagging replica can still show a
-  revoked membership, so send sharing reads to the primary (or sync first) when revocation must take
-  effect immediately. Writes are forwarded to the primary, which serializes them.
+  revoked membership. For immediate revocation, use an authorization service that reads the
+  authoritative database directly. The executor has no sync operation. Never retain its client.
 - The "database clock" is the clock of the host running SQLite.
 - File databases must be in WAL mode (see above); rollback-journal modes are refused.
 

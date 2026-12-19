@@ -107,15 +107,22 @@ await executor.query("PRAGMA journal_mode = WAL");
 await executor.close();
 ```
 
-Your application creates its own client for its own statements. Passing a client object
+Use a **local file** with `@libsql/client` 0.17.x. On first use the executor checks
+`PRAGMA database_list` and rejects a main database without a file, including `:memory:`
+and `file::memory:`, with a `TypeError`. It retires before running application SQL.
+A local libSQL transaction takes over its connection, so another connection would see
+an empty in-memory database. Use a temporary file for tests.
+
+Your application creates its own client through the same SQLite library instance for its own statements. Passing a client object
 (`createLibsqlExecutor(client)`, accepted before 2.0.0) throws `SqliteExecutorSourceError`: see
 [the executor on libSQL](#the-executor-on-libsql) and
 [moving from a shared connection](#moving-from-a-shared-connection).
 
 Remote libSQL (Turso, sqld) is **not supported**: `createLibsqlExecutor()` throws a `TypeError` for any
 client whose protocol is not `"file"`, before any statement runs. An embedded replica (a `file:` URL with
-a `syncUrl`) is a local client and is accepted, but it reads locally and can lag the primary: send sharing
-reads to the primary, or sync first, when a revocation must take effect immediately.
+a `syncUrl`) is a local client and is accepted, but it reads locally and can lag the primary. For immediate
+revocation, use a service that checks authorization against the authoritative database.
+Do not retain the executor's client to call `sync()`. The executor offers no sync operation.
 
 ## Executors
 
@@ -158,7 +165,7 @@ the executor cannot tell.
   is retried by the adapter. Retry your own writes the same way: `withImmediateRetry()` runs an
   idempotent unit of work in a busy-retried `BEGIN IMMEDIATE` transaction on any executor, and
   `isRetryableBusyError()` tells a busy error from any other.
-- **`:memory:` is private.** An in-memory database exists only on the connection that opened it.
+- **`:memory:` is private to the synchronous executor.** An in-memory database exists only on the connection that opened it.
   The executor's `":memory:"` database is reached only through `executor.query()` and
   `executor.transaction()`; another connection opening `":memory:"` gets a different, empty database.
   A test that needs an independent observer uses a temporary file and a second connection.
@@ -432,8 +439,11 @@ runs `ROLLBACK` on the client's connection, which ends a transaction the applica
   `PRAGMA` (`foreign_keys`, `busy_timeout`, `synchronous`), lasts only until the next
   `transaction()`: libSQL detaches the client's connection for that transaction and opens a new one
   for the client afterwards, with libSQL's defaults. The executor also replaces the client's
-  connection after `SQLITE_BUSY` on it. Keep `TEMP` objects inside one transaction, and set
-  connection settings in each transaction that needs them. This holds with rule 1 kept.
+  connection after `SQLITE_BUSY` on it. Keep `TEMP` objects inside one transaction. If a
+  setting matters for correctness, configure the connection before `BEGIN` and verify it on the
+  transaction before doing work. A standalone `PRAGMA` cannot guarantee the next transaction
+  gets that connection. Inside a transaction SQLite ignores changes to `foreign_keys` and refuses
+  changes to `synchronous`. Stop if the observed settings are wrong.
 
 ### Connections, workers and busy timeouts
 
@@ -489,7 +499,7 @@ const executor = createBunSqliteExecutor("app.db");
 A file database must be in WAL mode (`PRAGMA journal_mode = WAL`; it persists in the file). In the
 rollback-journal modes, an open read on one connection makes another's `COMMIT` fail with `SQLITE_BUSY`,
 so migrations and every write transaction throw `SqliteJournalModeError` unless the mode is `wal`.
-In-memory databases are exempt.
+In-memory databases on the synchronous executor are exempt. The libSQL executor requires a file.
 
 Every sharing write transaction checks `PRAGMA foreign_keys` and throws
 `SqliteForeignKeysDisabledError` when enforcement is off. Enable foreign keys on application

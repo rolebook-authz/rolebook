@@ -14,14 +14,17 @@ export function assertProtectedExecutorDatabase(
 	executor: ParameterizedSqliteExecutor,
 	databases: readonly SqlRow[],
 ): void {
+	if (checked.get(executor) === "libsql") assertLibsqlFile(databases);
+}
+
+export function assertLibsqlFile(databases: readonly SqlRow[]): void {
 	if (
-		checked.get(executor) === "libsql" &&
 		!databases.some(
 			(database) =>
 				database.name === "main" && typeof database.file === "string" && database.file.length > 0,
 		)
 	)
 		throw new TypeError(
-			"Protected local libSQL requires a file-backed main database; in-memory databases cannot preserve transaction state",
+			"Local libSQL requires a file-backed main database; in-memory databases cannot preserve transaction state",
 		);
 }

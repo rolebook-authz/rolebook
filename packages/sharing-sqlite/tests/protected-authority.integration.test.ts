@@ -3519,9 +3519,12 @@ test("Protected local libSQL rejects in-memory databases before business work wh
 			}),
 		).rejects.toThrow("file-backed main database");
 		expect(calls).toBe(0);
-		expect(
-			(await libsql.query("SELECT name FROM sqlite_schema WHERE name='must_not_exist'")).rows,
-		).toHaveLength(0);
+		await expect(libsql.query("SELECT 1")).rejects.toMatchObject({
+			code: "SQLITE_EXECUTOR_RETIRED",
+		});
+		expect(() => assertProtectedExecutorDatabase(libsql, [{ name: "main", file: "" }])).toThrow(
+			"file-backed main database",
+		);
 		await bun.transaction({ behavior: "immediate" }, async (tx) => {
 			assertProtectedExecutorDatabase(bun, (await tx.query("PRAGMA database_list")).rows);
 			await tx.query("CREATE TABLE retained(value INTEGER)");

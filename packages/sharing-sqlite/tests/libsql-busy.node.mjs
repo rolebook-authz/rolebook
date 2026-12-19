@@ -166,7 +166,17 @@ test("a client object is refused; close() rejects later calls", async () => {
 	const client = createClient({ url: ":memory:" });
 	assert.throws(() => createLibsqlExecutor(client), SqliteExecutorSourceError);
 	client.close();
-	const executor = createLibsqlExecutor(() => createClient({ url: ":memory:" }));
+	for (const url of [":memory:", "file::memory:"]) {
+		const memory = createLibsqlExecutor(() => createClient({ url }));
+		try {
+			await assert.rejects(memory.query("CREATE TABLE t(x)"), /file-backed main database/);
+			await assert.rejects(memory.query("SELECT 1"), SqliteExecutorRetiredError);
+		} finally {
+			await memory.close();
+		}
+	}
+	const url = await prepared();
+	const executor = createLibsqlExecutor(() => createClient({ url }));
 	assert.deepEqual((await executor.query("SELECT 1 AS x")).rows, [{ x: 1 }]);
 	await executor.close();
 	await assert.rejects(executor.query("SELECT 1"), /closed/);
