@@ -292,6 +292,9 @@ await executor.close();
   writes bypass this queue and can receive a retryable SQLite busy error. `query()` refuses
   transaction-control statements. Connection settings, `ATTACH` and temporary tables apply to one
   pooled connection only, so do not rely on them.
+- An ordinary transaction whose rollback cannot be confirmed throws `SqliteCleanupFailedError`.
+  The pool discards that worker and can replace it after exit. The callback's error is available
+  for diagnosis in `originalError`. A failed transaction state read stops the worker immediately.
 - One message is capped at 2 MiB of UTF-8 in each direction. An oversized request is refused
   before it is sent; an oversized result is refused before it is accepted. Both fail with
   `code: "QUERY_UNAVAILABLE"`. A writing statement outside a transaction whose result is refused

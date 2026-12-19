@@ -699,7 +699,8 @@ export class SqliteTransactionEndedError extends Error {
 }
 
 /**
- * The executor could not confirm its cleanup, and is retired. Terminal: never retried, and it has
+ * The executor could not confirm cleanup and retired the affected connection. A worker pool can
+ * replace that worker after it exits. This error is terminal, is never retried, and has
  * no `cause`. Thrown when its ROLLBACK after a failed operation threw (`rollbackError`) or left the
  * connection in a transaction, and when the transaction state could not be read after one of its
  * own statements failed, before that ROLLBACK, or after it (`readError`): then whether the
@@ -717,7 +718,7 @@ export class SqliteCleanupFailedError extends Error {
 
 	constructor(originalError: unknown, rollbackError?: unknown, readError?: unknown) {
 		super(
-			"The Rolebook operation failed (see originalError) and rolling its transaction back failed too; the connection may still be inside the transaction, and the executor is retired",
+			"Rolebook could not confirm cleanup after the operation failed (see originalError). The affected connection is retired and may still hold a transaction",
 		);
 		this.name = "SqliteCleanupFailedError";
 		Object.defineProperties(this, {

@@ -1914,9 +1914,10 @@ class SqliteCleanupFailedError extends Error {
 The bun:sqlite executor could not confirm its cleanup: its `ROLLBACK` after a failed operation threw
 (`rollbackError`) or left the connection in a transaction, or the transaction state could not be read
 after one of its statements failed, during cleanup, or after the `ROLLBACK` (`readError`).
-`originalError` is the statement's or operation's own error, for diagnosis only: the rollback it asked
-for did not happen as asked, so do not act on it. All three properties are not enumerable, and there
-is no `cause`. Terminal: never retried. The executor is retired.
+`originalError` holds the statement's or operation's error for diagnosis. Do not treat it as a
+confirmed rollback. All three properties are non-enumerable. The error has no `cause` and is
+never retried. The affected connection is retired. On the [worker executor](#sqlitequeryexecutor)
+the pool can replace that worker after exit. A direct executor must be replaced.
 
 ### `SqliteTransactionStateUnknownError`
 
