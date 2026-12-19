@@ -1,9 +1,12 @@
 import { Database } from "bun:sqlite";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createClient } from "@libsql/client";
 import * as built from "@rolebook/sharing-sqlite/bun";
+import { createLibsqlExecutor } from "@rolebook/sharing-sqlite/libsql";
 import { strictDelegatedCheck } from "@rolebook/sharing/internal/delegation";
 
 /*
@@ -11,15 +14,18 @@ import { strictDelegatedCheck } from "@rolebook/sharing/internal/delegation";
  * `isRetryableTransactionError` (delegated-grant-service.js, in every release since 1.0.0) walks
  * `cause` for a busy code and decides between rethrowing an error and answering UNAVAILABLE.
  *
- * 1. No terminal error of the build is retried: not the ended transaction (6b), the failed cleanup
- *    (6d), the retired executor, the unreadable state (6h) or the refused input (5g), even when
- *    the operation's own error was SQLite's busy error.
+ * 1. No terminal error of the build is retried, on bun:sqlite or on libSQL: not the ended
+ *    transaction (6b), the failed cleanup (6d), the retired executor, the unreadable state (6h,
+ *    before a statement and during cleanup), the refused input (5g), the foreign transaction (5d),
+ *    or (libSQL) the failed replacement of a busy connection, even when the operation's own error
+ *    was SQLite's busy error.
  * 2. Where it does end up: the published strict delegated check answers UNAVAILABLE for any error
  *    its transaction throws, terminal ones included, and reports the error to `onInternalError`.
  *    This records that answer; it is not changed here.
  *
- * FAULT INJECTION ONLY: the factory returns a handle this check keeps, to fail the ROLLBACK or end
- * the transaction from outside. Applications must never do this.
+ * FAULT INJECTION ONLY: the factory returns a handle (or libSQL client) this check keeps, to fail
+ * the ROLLBACK, the state read or the connection replacement, or to end the transaction from
+ * outside. Applications must never do this.
  */
 
 const sharingDist = dirname(fileURLToPath(import.meta.resolve("@rolebook/sharing")));
@@ -86,7 +92,20 @@ async function terminalErrors() {
 	}
 	{
 		const { database, state, executor } = open();
-		errors["6h SqliteTransactionStateUnknownError"] = await failure(
+		errors["6h SqliteTransactionStateUnknownError (state unreadable before a statement)"] =
+			await failure(
+				executor.transaction({ behavior: "immediate" }, async (tx) => {
+					await tx.query("INSERT INTO t VALUES (1)");
+					state.unreadable = true;
+					await tx.query("INSERT INTO t VALUES (2)");
+				}),
+			);
+		state.unreadable = false;
+		if (database.inTransaction) database.exec("ROLLBACK");
+	}
+	{
+		const { database, state, executor } = open();
+		errors["6h SqliteCleanupFailedError (state unreadable during cleanup)"] = await failure(
 			executor.transaction({ behavior: "immediate" }, async (tx) => {
 				await tx.query("INSERT INTO t VALUES (1)");
 				state.unreadable = true;
@@ -111,9 +130,158 @@ async function terminalErrors() {
 	return errors;
 }
 
-const errors = await terminalErrors();
+const directory = mkdtempSync(join(tmpdir(), "rolebook-published-sharing-"));
+let files = 0;
+
+/** A libSQL client on a file of its own, whose transaction objects and reconnect this check holds. */
+async function openLibsql(hooks = {}) {
+	const url = `file:${join(directory, `libsql-${++files}.db`)}`;
+	const setup = createClient({ url });
+	await setup.execute("PRAGMA journal_mode = WAL");
+	await setup.execute("CREATE TABLE t (x INTEGER)");
+	setup.close();
+	const client = createClient({ url });
+	const state = { unreadable: false };
+	const bind = (target, key) => {
+		const item = Reflect.get(target, key);
+		return typeof item === "function" ? item.bind(target) : item;
+	};
+	const kept = new Proxy(client, {
+		get(target, key) {
+			if (key === "reconnect" && hooks.failReconnect)
+				return async () => {
+					throw hooks.failReconnect;
+				};
+			if (key !== "transaction") return bind(target, key);
+			return async (mode) => {
+				const transaction = await target.transaction(mode);
+				state.transaction = transaction;
+				return new Proxy(transaction, {
+					get(tx, property) {
+						if (property === "closed" && state.unreadable)
+							throw new Error("injected: the state cannot be read");
+						if (property === "rollback" && hooks.failRollback)
+							return async () => {
+								throw hooks.failRollback;
+							};
+						return bind(tx, property);
+					},
+				});
+			};
+		},
+	});
+	return { url, client, state, executor: createLibsqlExecutor(() => kept) };
+}
+
+/** The same terminal errors from the libSQL executor. */
+async function libsqlTerminalErrors() {
+	const errors = {};
+	{
+		const { client, state, executor } = await openLibsql();
+		errors["libSQL 6b SqliteTransactionEndedError"] = await failure(
+			executor.transaction({ behavior: "immediate" }, async (tx) => {
+				await tx.query("INSERT INTO t VALUES (1)");
+				await state.transaction.execute("ROLLBACK");
+				throw busy();
+			}),
+		);
+		errors["libSQL SqliteExecutorRetiredError after 6b"] = await failure(
+			executor.query("SELECT 1"),
+		);
+		client.close();
+	}
+	{
+		const { client, state, executor } = await openLibsql({ failRollback: busy() });
+		errors["libSQL 6d SqliteCleanupFailedError"] = await failure(
+			executor.transaction({ behavior: "immediate" }, async (tx) => {
+				await tx.query("INSERT INTO t VALUES (1)");
+				throw busy();
+			}),
+		);
+		state.transaction.close();
+		client.close();
+	}
+	{
+		const { client, state, executor } = await openLibsql();
+		errors["libSQL 6h SqliteTransactionStateUnknownError (state unreadable before a statement)"] =
+			await failure(
+				executor.transaction({ behavior: "immediate" }, async (tx) => {
+					await tx.query("INSERT INTO t VALUES (1)");
+					state.unreadable = true;
+					await tx.query("INSERT INTO t VALUES (2)");
+				}),
+			);
+		state.unreadable = false;
+		state.transaction.close();
+		client.close();
+	}
+	{
+		const { client, state, executor } = await openLibsql();
+		errors["libSQL 6h SqliteCleanupFailedError (state unreadable during cleanup)"] = await failure(
+			executor.transaction({ behavior: "immediate" }, async (tx) => {
+				await tx.query("INSERT INTO t VALUES (1)");
+				state.unreadable = true;
+				throw busy();
+			}),
+		);
+		state.unreadable = false;
+		state.transaction.close();
+		client.close();
+	}
+	{
+		const { client, executor } = await openLibsql();
+		errors["libSQL 5g SqliteStatementInputError"] = await failure(
+			executor.query("SELECT ?", [{ code: "SQLITE_BUSY" }]),
+		);
+		client.close();
+	}
+	{
+		const { client, executor } = await openLibsql();
+		await client.execute("BEGIN");
+		errors["libSQL 5d SqliteForeignTransactionError"] = await failure(executor.query("SELECT 1"));
+		await client.execute("ROLLBACK");
+		client.close();
+	}
+	{
+		// SQLITE_BUSY on the client's connection (another client holds the write lock), and the
+		// replacement of that connection fails.
+		const { url, client, executor } = await openLibsql({
+			failReconnect: new Error("injected: reconnect failed"),
+		});
+		await executor.query("SELECT 1");
+		const holder = createClient({ url });
+		const held = await holder.transaction("write");
+		errors["libSQL SqliteCleanupFailedError (busy connection not replaced)"] = await failure(
+			executor.query("INSERT INTO t VALUES (1)"),
+		);
+		await held.rollback();
+		held.close();
+		holder.close();
+		client.close();
+	}
+	return errors;
+}
+
+const errors = { ...(await terminalErrors()), ...(await libsqlTerminalErrors()) };
+rmSync(directory, { recursive: true, force: true });
+const expected = {
+	"6b SqliteTransactionEndedError": "SqliteTransactionEndedError",
+	"SqliteExecutorRetiredError after 6b": "SqliteExecutorRetiredError",
+	"6d SqliteCleanupFailedError": "SqliteCleanupFailedError",
+	"6h SqliteTransactionStateUnknownError (state unreadable before a statement)":
+		"SqliteTransactionStateUnknownError",
+	"6h SqliteCleanupFailedError (state unreadable during cleanup)": "SqliteCleanupFailedError",
+	"5g SqliteStatementInputError": "SqliteStatementInputError",
+	"5d SqliteForeignTransactionError": "SqliteForeignTransactionError",
+};
+for (const [label, name] of Object.entries({ ...expected })) expected[`libSQL ${label}`] = name;
+expected["libSQL SqliteCleanupFailedError (busy connection not replaced)"] =
+	"SqliteCleanupFailedError";
+assert.deepEqual(Object.keys(errors).sort(), Object.keys(expected).sort());
 const classified = {};
 for (const [name, error] of Object.entries(errors)) {
+	// Each row's label names the error it reports.
+	assert.equal(error?.name, expected[name], name);
 	assert.ok(error instanceof Error, name);
 	classified[name] = {
 		error: error.name,
