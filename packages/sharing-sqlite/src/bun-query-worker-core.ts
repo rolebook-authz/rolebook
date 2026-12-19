@@ -276,11 +276,13 @@ export function createQueryWorkerSession(
 			// The first statement of every transaction: it opens the file snapshot before anything
 			// else reads, and reloads a schema another connection changed.
 			run(database, SCHEMA_SNAPSHOT_SQL);
+			if (!inTransaction()) return encodeFailure(id, STATE_ERROR, false);
 			// The production executor already checked the timeout before BEGIN. Recheck
 			// here as well so even a custom host cannot expose a drifted transaction.
-			if (mode === "immediate" && readSetting(database, "PRAGMA busy_timeout") !== 0)
-				throw STATE_ERROR;
-			if (!inTransaction()) return encodeFailure(id, STATE_ERROR, false);
+			if (mode === "immediate") {
+				if (readSetting(database, "PRAGMA busy_timeout") !== 0) throw STATE_ERROR;
+				if (!inTransaction()) return encodeFailure(id, STATE_ERROR, false);
+			}
 		} catch (error) {
 			if (stateLost) throw error;
 			if (inTransaction()) {
@@ -338,8 +340,9 @@ export function createQueryWorkerSession(
 			run(database, "COMMIT");
 			if (inTransaction()) return encodeFailure(id, STATE_ERROR, true);
 		} catch (error) {
-			if (!inTransaction()) active = undefined;
-			return fail(id, workerError(error));
+			const open = inTransaction();
+			if (!open) active = undefined;
+			return encodeFailure(id, workerError(error), open);
 		}
 		active = undefined;
 		return respond(id, EMPTY_RESULT);
