@@ -2,19 +2,8 @@ import { Database } from "bun:sqlite";
 import { describe, test } from "bun:test";
 import { createRequire } from "node:module";
 import { DatabaseSync } from "node:sqlite";
-import {
-	GovernanceLockRestart,
-	HierarchyCommandOutcome,
-	HierarchyControlOutcome,
-} from "@rolebook/sharing/internal/transaction-runtime";
 import * as bun from "../src/bun.js";
 import { isRetryableBusyError, withImmediateRetry } from "../src/index.js";
-import {
-	isRecoverableRollbackOutcome,
-	LifecycleRollbackOutcome,
-	markRecoverableRollbackOutcome,
-	ReceiptRollbackOutcome,
-} from "../src/sql.js";
 import {
 	betterSqliteHandle,
 	driverConnection,
@@ -22,6 +11,7 @@ import {
 	SCENARIOS,
 	signalScenarios,
 } from "./fixtures/executor-ownership.mjs";
+import { READERS, SIGNALS } from "./fixtures/rollback-signals.js";
 
 /*
  * The executor's always-on checks (item 5) and cleanup rule (item 6) on bun:sqlite, better-sqlite3
@@ -74,39 +64,8 @@ const api = {
 	...bun,
 	isRetryableBusyError,
 	withImmediateRetry,
-	readers: {
-		isRetryableBusyError,
-		isRecoverableRollbackOutcome,
-		"LifecycleRollbackOutcome (withLifecycleTransaction)": (error: unknown) =>
-			error instanceof LifecycleRollbackOutcome,
-		"HierarchyCommandOutcome (hierarchy commands)": (error: unknown) =>
-			error instanceof HierarchyCommandOutcome,
-		"HierarchyControlOutcome (hierarchy control)": (error: unknown) =>
-			error instanceof HierarchyControlOutcome,
-		"GovernanceLockRestart (withGovernanceLockRestart)": (error: unknown) =>
-			error instanceof GovernanceLockRestart,
-	},
+	readers: READERS,
 };
-
-/** Every rollback-only signal this package and @rolebook/sharing let a test construct. */
-const SIGNALS = [
-	[
-		"LifecycleRollbackOutcome",
-		() => new LifecycleRollbackOutcome({ context: undefined, entered: true } as never, "applied"),
-	],
-	["HierarchyCommandOutcome", () => new HierarchyCommandOutcome({ status: "conflict" } as never)],
-	["HierarchyControlOutcome", () => new HierarchyControlOutcome({ status: "conflict" } as never)],
-	["GovernanceLockRestart", () => new GovernanceLockRestart("owner:k")],
-	["ReceiptRollbackOutcome", () => new ReceiptRollbackOutcome({ receipt: "verified" })],
-	[
-		"an object marked with markRecoverableRollbackOutcome",
-		() => {
-			const outcome = { outcome: "marked" };
-			markRecoverableRollbackOutcome(outcome);
-			return outcome;
-		},
-	],
-] as const;
 
 for (const driver of DRIVERS)
 	describe(`executor checks and cleanup on ${driver.name}`, () => {
