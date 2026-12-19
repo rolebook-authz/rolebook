@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, onTestFinished, test } from "bun:test";
 import { copyFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
@@ -141,8 +141,6 @@ const modules = {
 type Connection = ReturnType<typeof connect>;
 type World = Awaited<ReturnType<typeof openSharingWorld>>;
 
-const directory = temporaryDirectory();
-afterAll(() => directory.dispose());
 let runs = 0;
 
 function execute(world: World, command: Command) {
@@ -193,6 +191,9 @@ function fingerprint(connection: Connection): string {
 
 /** A file with the project initialized (and the member granted, for a revoke), checkpointed. */
 async function prepareTemplate(driver: DriverName, command: Command) {
+	// Each scenario creates hundreds of databases. Release them before the next scenario starts.
+	const directory = temporaryDirectory();
+	onTestFinished(directory.dispose);
 	const file = join(directory.path, `template-${++runs}.db`);
 	const base = connect(driver, file);
 	const world = await preparedWorld({ modules, connection: base });
@@ -213,7 +214,7 @@ async function prepareTemplate(driver: DriverName, command: Command) {
 	if (applied.code !== "APPLIED") throw new Error(`clean run: ${applied.code}`);
 	const after = fingerprint(connection);
 	await cleanWorld.executor.close();
-	return { file, before, after };
+	return { directory: directory.path, file, before, after };
 }
 
 interface Point {
@@ -274,9 +275,9 @@ async function runPoint(
 	interference: Interference,
 	mode: Mode,
 	point: number,
-	expected: { file: string; before: string; after: string },
+	expected: Awaited<ReturnType<typeof prepareTemplate>>,
 ): Promise<Point> {
-	const file = join(directory.path, `point-${++runs}.db`);
+	const file = join(expected.directory, `point-${++runs}.db`);
 	copyFileSync(expected.file, file);
 	const connection = connect(driver, file);
 	const world = await openSharingWorld({ modules, connection, idPrefix: `id_r${runs}` });
