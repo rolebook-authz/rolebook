@@ -268,6 +268,43 @@ describe("libSQL: checks inside transaction()", () => {
 		world.dispose();
 	});
 
+	for (const site of ["before", "after"] as const)
+		test(`FAULT INJECTION: a rejected statement takes precedence over an unreadable state ${site} its same-turn sibling`, async () => {
+			const url = await prepared();
+			const world = retainedLibsql(url);
+			const readError = injected("closed cannot be read");
+			try {
+				const error = await rejection(
+					world.executor.transaction({ behavior: "immediate" }, async (tx) => {
+						await tx.query("INSERT INTO t VALUES (1, 'rb')");
+						let reads = 0;
+						world.control.readClosed = (read) => {
+							if (++reads === (site === "before" ? 3 : 4)) throw readError;
+							return read();
+						};
+						await Promise.allSettled([
+							tx.query("INSERT INTO t VALUES (1, 'duplicate')"),
+							tx.query("SELECT 2"),
+							tx.query("SELECT 3"),
+						]);
+						throw new Error("unrelated callback failure");
+					}),
+				);
+				expect(error).toBeInstanceOf(SqliteCleanupFailedError);
+				const cleanup = error as SqliteCleanupFailedError;
+				expect(String(cleanup.originalError)).toMatch(/UNIQUE/);
+				expect(cleanup.readError).toBe(readError);
+				expect(cleanup.cause).toBeUndefined();
+				expect(world.calls.at(-1)).toBe(
+					site === "before" ? "tx: INSERT INTO t VALUES (1, 'duplicate')" : "tx: SELECT 2",
+				);
+				await expectRetired(world.executor, error);
+				expect(await ids(url)).toEqual([]);
+			} finally {
+				world.dispose();
+			}
+		});
+
 	for (const fault of ["throws", "non-boolean", "closed"] as const)
 		for (const next of ["last statement", "next statement", "same-tick sibling"] as const)
 			test(`FAULT INJECTION: closed check right after a successful statement (${fault}, ${next}) stops the transaction`, async () => {

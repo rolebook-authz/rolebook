@@ -325,7 +325,9 @@ use what the SDK exposes:
   `closed` value of `true` means `SqliteTransactionEndedError`. An unreadable value means
   `SqliteTransactionStateUnknownError`. In either case the executor retires and sends no
   further statements for that transaction, including queries started in the same JavaScript turn,
-  `COMMIT` and `ROLLBACK`. After this error or `SqliteCleanupFailedError`, the transaction's
+  `COMMIT` and `ROLLBACK`. If an earlier statement was already sent and later reports failure,
+  the transaction rejects with `SqliteCleanupFailedError` and preserves that statement's error.
+  After this error or `SqliteTransactionStateUnknownError`, the transaction's
   connection may still hold its write lock. Closing the client does not close that detached
   connection. Other writers can get `SQLITE_BUSY` until the process frees it, which may take a restart.
 - **A bare `query()`** runs `BEGIN DEFERRED`, the statement and `COMMIT` on the client's own

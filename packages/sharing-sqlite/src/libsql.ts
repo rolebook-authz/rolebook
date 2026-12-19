@@ -371,6 +371,9 @@ function libsqlExecutor(client: Client): OwnedLibsqlExecutor {
 		let active = true;
 		let committing = false;
 		let failure: { error: unknown } | undefined;
+		// Record only a driver rejection. A callback error or a refused query is not evidence
+		// that a statement already dispatched before a sibling lost state failed.
+		let statementFailure: { error: unknown } | undefined;
 		/** Set once the transaction is gone; it is dead from then on (6b). */
 		let ended: { error: unknown } | undefined;
 		const end = (error: unknown) => {
@@ -436,7 +439,14 @@ function libsqlExecutor(client: Client): OwnedLibsqlExecutor {
 				);
 				throw await dying;
 			}
-			return result<TRow>(await executing);
+			let rows: ResultSet;
+			try {
+				rows = await executing;
+			} catch (error) {
+				statementFailure ??= { error };
+				throw error;
+			}
+			return result<TRow>(rows);
 		};
 		const pending = new Set<Promise<unknown>>();
 		const scoped: ParameterizedSqliteExecutor = {
@@ -491,6 +501,17 @@ function libsqlExecutor(client: Client): OwnedLibsqlExecutor {
 		} catch (error) {
 			active = false;
 			await Promise.allSettled(pending);
+			// A previously sent statement can reject after a sibling has already stopped SQL.
+			// Once all replies are in, preserve that failure under the cleanup rule (6h).
+			if (ended?.error instanceof SqliteTransactionStateUnknownError && statementFailure) {
+				const cleanup = new SqliteCleanupFailedError(
+					statementFailure.error,
+					undefined,
+					ended.error.readError,
+				);
+				if (retired.get(client) === ended.error) retired.set(client, cleanup);
+				throw cleanup;
+			}
 			if (ended) throw ended.error;
 			const state = readState();
 			if (committing) {
