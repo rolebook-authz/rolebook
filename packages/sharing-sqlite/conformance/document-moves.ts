@@ -40,11 +40,10 @@ async function runDocumentMoveVariant(driver: "bun" | "libsql", initialGeneratio
 		path = join(directory, "db.sqlite"),
 		db = new Database(path);
 	db.exec("PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;PRAGMA foreign_keys=ON");
-	const client = driver === "libsql" ? createClient({ url: `file:${path}` }) : undefined;
-	const owned = client ? undefined : createBunSqliteExecutor(path);
-	const executor: ParameterizedSqliteExecutor = client
-		? createLibsqlExecutor(() => client)
-		: (owned as NonNullable<typeof owned>);
+	const executor =
+		driver === "libsql"
+			? createLibsqlExecutor(() => createClient({ url: `file:${path}` }))
+			: createBunSqliteExecutor(path);
 	try {
 		await executor.query("PRAGMA foreign_keys=ON");
 		await executor.query("PRAGMA synchronous=FULL");
@@ -365,7 +364,7 @@ async function runDocumentMoveVariant(driver: "bun" | "libsql", initialGeneratio
 					});
 				},
 				async failTransition(token) {
-					const faulty: typeof executor = {
+					const faulty: ParameterizedSqliteExecutor = {
 						query: executor.query.bind(executor),
 						transaction(options, operation) {
 							return executor.transaction(options, (tx) =>
@@ -401,8 +400,7 @@ async function runDocumentMoveVariant(driver: "bun" | "libsql", initialGeneratio
 			},
 		};
 	} finally {
-		client?.close();
-		await owned?.close();
+		await executor.close();
 		db.close();
 		rmSync(directory, { recursive: true, force: true });
 	}

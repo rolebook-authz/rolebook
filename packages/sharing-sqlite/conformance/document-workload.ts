@@ -64,16 +64,16 @@ export async function runDocumentWorkload(driver: "bun" | "libsql" = "bun"): Pro
 	const directory = mkdtempSync(join(tmpdir(), "rolebook-sharing-"));
 	const path = join(directory, "workload.sqlite");
 	const db = new Database(path);
-	const client = driver === "libsql" ? createClient({ url: `file:${path}` }) : undefined;
-	let owned: ReturnType<typeof createBunSqliteExecutor> | undefined;
+	let owned: ReturnType<typeof createBunSqliteExecutor | typeof createLibsqlExecutor> | undefined;
 	try {
 		db.exec(
 			"PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=0",
 		);
-		owned = client ? undefined : createBunSqliteExecutor(path);
-		const executor = client
-			? createLibsqlExecutor(() => client)
-			: (owned as NonNullable<typeof owned>);
+		const executor =
+			driver === "libsql"
+				? createLibsqlExecutor(() => createClient({ url: `file:${path}` }))
+				: createBunSqliteExecutor(path);
+		owned = executor;
 		await executor.query("PRAGMA foreign_keys=ON");
 		await executor.query("PRAGMA synchronous=FULL");
 		await executor.query("PRAGMA busy_timeout=0");
@@ -551,7 +551,6 @@ export async function runDocumentWorkload(driver: "bun" | "libsql" = "bun"): Pro
 			},
 		};
 	} finally {
-		client?.close();
 		await owned?.close();
 		db.close();
 		rmSync(directory, { recursive: true, force: true });
