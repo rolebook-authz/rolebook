@@ -203,7 +203,10 @@ bun run release:prepare -- --out release-prep
 checks `bun.lock` with `check-manifest-lock.ts`, builds, packs, and writes `release.patch`,
 `release-plan.json`, and tarball digests under `--out`. It builds Core and every workspace the
 released packages depend on, released or not, in dependency order inside the copy, using the same
-task graph as `bun run workspaces`. The artifact list puts the CLI last so that the packages
+task graph as `bun run workspaces`. For a SQLite major release, the artifact list moves the
+adapter behind consecutive companions that widen their SQLite peer range and still accept
+the previous adapter version. This lets users install those companions before upgrading
+SQLite. The CLI goes last so that the packages
 its recipes install, including optional integrations, can be verified before the CLI becomes
 `latest`. Before uploading the CLI, the publisher checks the integrity and `latest` tag
 of the preceding packages through npm, including those skipped on resume. A failed

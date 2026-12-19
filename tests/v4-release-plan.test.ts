@@ -1110,9 +1110,31 @@ test("each publication prefix containing the new CLI includes its recipe release
 		"sharing-clerk",
 		"sharing-workos",
 	];
-	const releases = build.map((directory) => ({ name: `@rolebook/${directory}`, directory }));
-	const packed = releasePackOrder(releases.reverse(), build).map((item) => item.directory);
-	expect(packed.filter((name) => name !== "cli")).toEqual(build.filter((name) => name !== "cli"));
+	const adapter = "@rolebook/sharing-sqlite";
+	const releases = build.map((directory) => ({
+		name: `@rolebook/${directory}`,
+		directory,
+		type: directory === "sharing-sqlite" ? ("major" as const) : ("minor" as const),
+		oldVersion: "1.2.1",
+		peerUpdates: { [adapter]: "^1.0.0 || ^2.0.0" },
+	}));
+	const packed = releasePackOrder(releases.slice().reverse(), build).map((item) => item.directory);
+	expect(packed).toEqual([
+		"teams",
+		"better-auth",
+		"sharing-clerk",
+		"sharing-workos",
+		"sharing-sqlite",
+		"cli",
+	]);
+	// A companion requiring the new major must stay after the adapter.
+	const incompatible = releases.map((release) =>
+		release.directory === "teams" ? { ...release, peerUpdates: { [adapter]: "^2.0.0" } } : release,
+	);
+	expect(releasePackOrder(incompatible, build).map((item) => item.directory)).toEqual([
+		...build.filter((name) => name !== "cli"),
+		"cli",
+	]);
 	for (let length = 1; length <= packed.length; length++) {
 		const prefix = packed.slice(0, length);
 		if (prefix.includes("cli")) expect(prefix).toEqual(expect.arrayContaining(build));
