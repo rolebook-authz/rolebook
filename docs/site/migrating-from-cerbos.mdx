@@ -1,0 +1,382 @@
+---
+title: Migrating from Cerbos to Rolebook
+description: Translate a Cerbos derived role and resource policy into a tenant-scoped expense check, then replay the same cases before moving enforcement.
+---
+
+Nina reviews expenses. Reviewers cannot see confidential claims, but employees can always see
+their own. Nina has both roles. **Can she open her own confidential claim?**
+
+With the Cerbos policies below, she can. A literal translation of the reviewer deny into Rolebook
+would block her. This guide moves one action, `expense:view`, from a Cerbos policy decision point
+(PDP) to `@rolebook/core` running in a TypeScript service.
+
+## Find the policy that decided the request
+
+Replay a representative `CheckResources` request with synthetic data. Preserve the exact order of
+`principal.roles`, the resource kind, actions, requested policy versions, scopes and condition inputs. Set
+[`includeMeta: true`](https://docs.cerbos.dev/cerbos/latest/api/#check-resources) and record
+the result for each resource and action, including `matchedPolicy` and `matchedScope` when
+present. A selector such as `resource.expense.vdefault` can stay the same as the policy changes.
+Have your deployment record the **digest of the loaded policy artifact** and the **effective
+configuration revision** for each running PDP, along with its version. Include
+`engine.strictEvaluation`, scope and version defaults, globals and schema enforcement.
+
+Check [Cerbos evaluation order](https://docs.cerbos.dev/cerbos/latest/policies/evaluation) before
+selecting the YAML to translate. A principal policy can settle an action before the resource policy
+runs. Role policies can further restrict a role. A Cerbos scope selects policy definitions. A
+[Rolebook assignment scope](/docs/roles-and-scopes) identifies the concrete resource where a role
+applies. Copying a scope string into an assignment would lose that distinction.
+
+Download [Cerbos PDP 0.58.0](https://github.com/cerbos/cerbos/releases/tag/v0.58.0) for your
+platform and put the extracted `cerbos` binary on your path. In an empty directory, install Core
+with Bun. Save each YAML file at the path shown and copy the TypeScript blocks in order into
+`expense.ts`.
+
+```bash
+cerbos --version
+mkdir -p policies/tests
+bun add --exact @rolebook/core@1.1.0
+```
+
+This example uses policy version `default` without scopes, principal policies, role policies or
+schemas. The server supplies Nina's roles in `west`. A
+[derived role](https://docs.cerbos.dev/cerbos/latest/policies/derived_roles) identifies the employee
+who submitted the expense.
+
+```yaml title="policies/expense_roles.yaml"
+apiVersion: api.cerbos.dev/v1
+derivedRoles:
+  name: expense_roles
+  definitions:
+    - name: submitter
+      parentRoles: ["employee"]
+      condition:
+        match:
+          expr: >-
+            request.principal.attr.workspaceId == request.resource.attr.workspaceId &&
+            request.principal.id == request.resource.attr.submittedBy
+```
+
+The resource policy imports that definition. It gives reviewers access within their workspace,
+then excludes confidential expenses from that grant.
+
+```yaml title="policies/expense.yaml"
+apiVersion: api.cerbos.dev/v1
+resourcePolicy:
+  resource: expense
+  version: default
+  importDerivedRoles: ["expense_roles"]
+  rules:
+    - actions: ["view"]
+      effect: EFFECT_ALLOW
+      derivedRoles: ["submitter"]
+    - actions: ["view"]
+      effect: EFFECT_ALLOW
+      roles: ["reviewer"]
+      condition:
+        match:
+          expr: request.principal.attr.workspaceId == request.resource.attr.workspaceId
+    - actions: ["view"]
+      effect: EFFECT_DENY
+      roles: ["reviewer"]
+      condition:
+        match:
+          expr: request.resource.attr.confidential == true
+```
+
+For the reviewer role, the matching deny wins. Cerbos can still allow the action through another
+role. Nina qualifies as the submitter through `employee`. If she loses `employee` and keeps
+`reviewer`, even her own confidential claim becomes inaccessible.
+
+## Preserve both ways to read an expense
+
+Rolebook evaluates [denies across all applicable assignments](/docs/evaluation#deny-precedence).
+To keep the restriction local to reviewers, grant them access only when `confidential` is false.
+Keep the submitter check on the employee role so that it runs against each expense.
+
+```ts title="expense.ts" group=expense
+import assert from "node:assert/strict";
+import { createAuthorizer, definePolicy, trustedResource } from "@rolebook/core";
+
+const policy = definePolicy({
+  resources: {
+    workspace: { actions: ["read"] },
+    expense: { parent: "workspace", actions: ["view"] },
+  },
+  roles: {
+    employee: {
+      scope: "workspace",
+      rules: [{
+        effect: "allow",
+        permission: "expense:view",
+        where: { fact: "resource.submittedBy", operator: "equals", value: { fact: "subject.id" } },
+      }],
+    },
+    reviewer: {
+      scope: "workspace",
+      rules: [{
+        effect: "allow",
+        permission: "expense:view",
+        where: { fact: "resource.confidential", operator: "equals", value: false },
+      }],
+    },
+  },
+});
+const authorizer = createAuthorizer(policy);
+```
+
+The workspace comparison now happens through scope matching. The following fixture binds Nina to
+`west` using her current membership records. The expense's parent comes from the stored expense.
+No persistent `submitter` assignment is needed. It would go stale if the submitter changed.
+
+```ts group=expense
+type Role = "employee" | "reviewer";
+
+function bindNina(roles: readonly Role[]) {
+  const subject = { type: "user", id: "nina" };
+  const workspace = { type: "workspace", id: "west" };
+  return authorizer.bind({
+    subject,
+    assignments: roles.map((role) => ({
+      subject, role, scope: { resource: workspace, appliesTo: "descendants" as const },
+    })),
+  });
+}
+```
+
+In the service, authenticate the actor, verify membership in the selected workspace and load the
+complete set of assignments there. Fetch the expense by workspace and ID. Reject a missing row,
+a mismatched parent or incomplete authority before building the snapshot. Never fill in the
+expense's workspace from the caller's membership. That would make the workspace check pass by
+construction. See [multi-tenant setup](/docs/multi-tenant).
+
+Requiring a boolean `confidential` flag **intentionally tightens access**. Even in strict mode,
+the PDP in this example lets a reviewer see Lee's `west` expenses when the flag is `null` or the
+string `"true"`. An employee grant can also match an incomplete row.
+[Review who would lose access](#move-enforcement-one-action-at-a-time) before enabling the guard.
+
+Validate the stored flag **before routing to either engine**. Never default a missing flag to
+`false` or coerce a string. Keep this same guard in front of shadow checks, any fallback route
+and rollback.
+
+```ts group=expense
+type ExpenseRow = { id: string; workspaceId: string; submittedBy: string; confidential?: unknown };
+type Expense = ExpenseRow & { confidential: boolean };
+type Engine = "pdp" | "core";
+type ViewCheck = (expense: Expense) => boolean;
+
+function mayView(row: ExpenseRow, engine: Engine, checks: Record<Engine, ViewCheck>) {
+  const { id, workspaceId, submittedBy, confidential } = row;
+  if (typeof confidential !== "boolean") return false;
+  return checks[engine]({ id, workspaceId, submittedBy, confidential });
+}
+
+function coreView(auth: ReturnType<typeof bindNina>, expense: Expense) {
+  const { id, workspaceId, submittedBy, confidential } = expense;
+  const resource = trustedResource(
+    { type: "expense", id },
+    [{ type: "workspace", id: workspaceId }],
+    { submittedBy, confidential },
+  );
+  return auth.check({ permission: "expense:view", resource });
+}
+```
+
+## Replay both policies
+
+The [Cerbos suite](https://docs.cerbos.dev/cerbos/latest/policies/compile) starts with three role
+combinations and four valid expenses. Pairs omitted from `expected` must deny. The remaining tests
+deliberately bypass the application guard to expose the PDP's behavior on malformed rows.
+
+```yaml title="policies/tests/expense_test.yaml"
+name: Expense access
+principals:
+  both: {id: nina, roles: [employee, reviewer], attr: {workspaceId: west}}
+  reviewerFirst: {id: nina, roles: [reviewer, employee], attr: {workspaceId: west}}
+  reviewer: {id: nina, roles: [reviewer], attr: {workspaceId: west}}
+  employee: {id: nina, roles: [employee], attr: {workspaceId: west}}
+resources:
+  own: {id: e1, kind: expense, attr: {workspaceId: west, submittedBy: nina, confidential: true}}
+  private: {id: e2, kind: expense, attr: {workspaceId: west, submittedBy: lee, confidential: true}}
+  shared: {id: e3, kind: expense, attr: {workspaceId: west, submittedBy: lee, confidential: false}}
+  other: {id: e4, kind: expense, attr: {workspaceId: east, submittedBy: nina, confidential: false}}
+  missing: {id: e5, kind: expense, attr: {workspaceId: west, submittedBy: lee}}
+  nil: {id: e6, kind: expense, attr: {workspaceId: west, submittedBy: lee, confidential: null}}
+  text: {id: e7, kind: expense, attr: {workspaceId: west, submittedBy: lee, confidential: "true"}}
+  ownMissing: {id: e8, kind: expense, attr: {workspaceId: west, submittedBy: nina}}
+tests:
+  - name: Valid expenses
+    input:
+      principals: [both, reviewer, employee]
+      resources: [own, private, shared, other]
+      actions: [view]
+    expected:
+      - {principals: [both, employee], resource: own, actions: {view: EFFECT_ALLOW}}
+      - {principals: [both, reviewer], resource: shared, actions: {view: EFFECT_ALLOW}}
+  - name: Default evaluation
+    options: {strictEvaluation: false}
+    input: {principals: [reviewer], resources: [missing, nil, text], actions: [view]}
+    expected:
+      - {principal: reviewer, resources: [missing, nil, text], actions: {view: EFFECT_ALLOW}}
+  - name: Strict evaluation
+    options: {strictEvaluation: true}
+    input: {principals: [reviewer], resources: [missing, nil, text], actions: [view]}
+    expected:
+      - {principal: reviewer, resource: missing, actions: {view: EFFECT_DENY}}
+      - {principal: reviewer, resources: [nil, text], actions: {view: EFFECT_ALLOW}}
+  - name: Strict evaluation on Nina's own expense without a flag
+    options: {strictEvaluation: true}
+    input: {principals: [both, reviewerFirst], resources: [ownMissing], actions: [view]}
+    expected:
+      - {principal: both, resource: ownMissing, actions: {view: EFFECT_ALLOW}}
+      - {principal: reviewerFirst, resource: ownMissing, actions: {view: EFFECT_DENY}}
+```
+
+With **only the reviewer role** on Lee's `west` expenses, a missing flag raises a CEL error
+in the deny condition. By default Cerbos skips that rule and the workspace allow stands.
+[Strict evaluation](https://docs.cerbos.dev/cerbos/latest/configuration/engine#strict_evaluation)
+denies this request. Neither `null` nor the string `"true"` equals boolean `true`, so both modes
+allow those two claims.
+
+On **Nina's own** `west` expense with the flag missing, PDP 0.58.0 in strict mode allows
+`[employee, reviewer]` and denies `[reviewer, employee]`. The
+[evaluator](https://github.com/cerbos/cerbos/blob/v0.58.0/internal/ruletable/check.go#L382-L450)
+can finish on the submitter grant before reaching the reviewer condition. Reversing the roles
+brings the error before the grant. Replay the original order with your deployed settings and schemas.
+
+Check the same 12 valid decisions in Core. Then bypass the guard in a separate reviewer-only
+probe to see why Core's requirement for boolean `false` matters.
+
+```ts group=expense
+const memberships = [
+  bindNina(["employee", "reviewer"]),
+  bindNina(["reviewer"]),
+  bindNina(["employee"]),
+];
+
+// The columns cover both roles, reviewer alone and employee alone.
+const cases = [
+  [{ id: "e1", workspaceId: "west", submittedBy: "nina", confidential: true }, [true, false, true]],
+  [{ id: "e2", workspaceId: "west", submittedBy: "lee", confidential: true }, [false, false, false]],
+  [{ id: "e3", workspaceId: "west", submittedBy: "lee", confidential: false }, [true, true, false]],
+  [{ id: "e4", workspaceId: "east", submittedBy: "nina", confidential: false }, [false, false, false]],
+] as const;
+
+for (const [row, expected] of cases) {
+  for (const [i, auth] of memberships.entries()) {
+    const wanted = expected[i] ? "ALLOWED" : "NOT_GRANTED";
+    assert.equal(coreView(auth, row).code, wanted, `${row.id} membership ${i}`);
+  }
+}
+
+const reviewer = bindNina(["reviewer"]);
+const malformed = [
+  ["e5", {}],
+  ["e6", { confidential: null }],
+  ["e7", { confidential: "true" }],
+] as const;
+for (const [id, flags] of malformed) {
+  // Bypass the loader only in this test. Omit a missing key from the snapshot.
+  const resource = trustedResource(
+    { type: "expense", id },
+    [{ type: "workspace", id: "west" }],
+    { submittedBy: "lee", ...flags },
+  );
+  assert.equal(reviewer.check({ permission: "expense:view", resource }).code, "NOT_GRANTED");
+}
+```
+
+Now test the service boundary. The PDP test double always allows, so a missed guard would
+expose a malformed row. Check for zero calls on invalid inputs before the switch, on Core
+and after rolling back to the PDP. Both boolean values should reach the selected engine.
+
+```ts group=expense
+const calls: Engine[] = [];
+const nina = bindNina(["employee", "reviewer"]);
+const testChecks: Record<Engine, ViewCheck> = {
+  pdp: () => { calls.push("pdp"); return true; },
+  core: (row) => { calls.push("core"); return coreView(nina, row).allowed; },
+};
+const own = { id: "e8", workspaceId: "west", submittedBy: "nina" };
+for (const engine of ["pdp", "core", "pdp"] as const) {
+  const before = calls.length;
+  for (const [id, flags] of malformed) {
+    const row = { id, workspaceId: "west", submittedBy: "lee", ...flags };
+    assert.equal(mayView(row, engine, testChecks), false);
+  }
+  assert.equal(mayView(own, engine, testChecks), false);
+  assert.equal(calls.length, before);
+  assert.equal(mayView({ ...own, confidential: true }, engine, testChecks), true);
+  assert.equal(mayView({ ...own, confidential: false }, engine, testChecks), true);
+  assert.deepEqual(calls.slice(before), [engine, engine]);
+}
+```
+
+Run the policy suite and the Core assertions from the directory containing `policies`.
+
+```bash
+cerbos compile ./policies && bun expense.ts
+```
+
+All 12 decisions on valid rows should agree. The cross-workspace case tests scope matching.
+In the app, verify that a lookup in `west` never returns an `east` row with the same ID.
+After revoking a role, repeat the request with a fresh binding.
+
+## Move enforcement one action at a time
+
+Before enabling the guard, count stored expenses in each workspace where `confidential` is
+missing, `null` or otherwise nonboolean. Replay these cases offline with the deployed policies,
+schemas, evaluation settings and original role order. Identify which users and roles can view
+those expenses today. Review each loss and either correct the data from an authoritative
+source or get approval for the restriction before rollout.
+
+The guard blocks those reads immediately, even while the PDP enforces requests. Shadow
+comparisons cannot reveal these losses. Never bypass the guard on live traffic.
+
+1. **Keep the PDP authoritative.** Reject malformed rows before either check. Compare decisions
+   for the same principal, ordered roles, membership revision, expense revision and logical time.
+   Log the loaded policy digest, evaluation configuration revision and Rolebook build alongside
+   the matched selector. Count timeouts, missing results and stale facts separately.
+   If the PDP is unavailable, fail closed even when Rolebook would allow the request.
+2. **Review differences.** Start with mixed roles, scoped overrides and principal exceptions.
+   Use [`explain()`](/docs/authorization-decisions#explain) on the server. Keep raw claims and expense data
+   out of comparison logs. If callers consume policy outputs or rely on PDP audit events, provide
+   and test those separately before retiring the call.
+3. **Switch one workspace.** Once there are no unexplained grants and required access still works,
+   route `expense:view` to Rolebook there. Keep the PDP policies and inputs current. Never retry
+   a denial or an error through the other engine.
+4. **Verify rollback before restoring PDP traffic.** If a regression appears, pause the rollout.
+   On every PDP instance that could serve the workspace, match the active policy digest and
+   configuration revision to the approved release. Replay recent revocations on each instance
+   with fresh membership data and confirm the revoked access stays denied. If any check fails
+   or you cannot verify either revision, deny `expense:view` in that workspace. Restore traffic
+   only through the same boolean guard.
+
+   Hashing files on disk cannot prove what a running PDP loaded. For the
+   [disk store](https://docs.cerbos.dev/cerbos/latest/configuration/storage#disk-driver-archives),
+   point `storage.disk.directory` at an immutable, read-only policy archive. Before starting
+   each PDP, have your deployment verify the archive digest and effective configuration
+   revision, including environment and command-line overrides, against the approved release.
+   After startup, send synthetic `CheckResources` requests directly to each instance. Check
+   for results that distinguish this release from the previous one and record the verified
+   revisions against that running process.
+
+   Take each instance out of traffic before any policy change or reload. In Cerbos PDP 0.58.0,
+   restart each PDP to load a replacement disk archive. If you replace a ZIP at the same path,
+   even a reload with `wait=true` can return HTTP 200 while the PDP still serves the previous policy.
+
+   For an unpacked policy directory, you can reload the store. By default, the
+   [Admin API](https://docs.cerbos.dev/cerbos/latest/api/admin_api#_reload_store) can
+   acknowledge a reload before it finishes. Send `GET /admin/store/reload?wait=true` directly
+   to that instance and wait for a successful response. The call reports failures in the
+   store reload or rule table rebuild.
+
+   Success alone does not identify the active release. Before returning the instance to
+   traffic, recheck the policy artifact digest and effective configuration revision and repeat the
+   `CheckResources` probes directly against that instance. If you cannot verify the active
+   release, deny `expense:view` in that workspace.
+
+A list built from [`PlanResources`](https://docs.cerbos.dev/cerbos/latest/api/) needs its own
+migration. A decision about one expense cannot filter a whole result set. Keep the existing list
+until a replacement agrees on visible IDs, order, totals and page boundaries. The
+[query testkit](/docs/query-testkit) can compare it with independent point decisions.
