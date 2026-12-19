@@ -1,0 +1,102 @@
+{
+	"policy": {
+		"resources": {
+			"space": { "actions": ["read"] },
+			"doc": { "parent": "space", "actions": ["read"] }
+		},
+		"roles": {
+			"reader": { "scope": "doc", "rules": [{ "effect": "allow", "permission": "doc:read" }] },
+			"guard": {
+				"scope": "space",
+				"rules": [
+					{
+						"effect": "deny",
+						"permission": "doc:read",
+						"fields": ["billing.secret"],
+						"where": {
+							"fact": "resource.status",
+							"operator": "equals",
+							"value": "restricted-marker"
+						}
+					}
+				]
+			}
+		}
+	},
+	"cases": [
+		{
+			"name": "whole",
+			"attributes": { "status": "restricted-marker" },
+			"decision": "EXPLICIT_DENY",
+			"trace": ["guard:MATCHED"]
+		},
+		{
+			"name": "parent",
+			"attributes": { "status": "restricted-marker" },
+			"field": "billing",
+			"decision": "EXPLICIT_DENY",
+			"trace": ["guard:MATCHED"]
+		},
+		{
+			"name": "exact",
+			"attributes": { "status": "restricted-marker" },
+			"field": "billing.secret",
+			"decision": "EXPLICIT_DENY",
+			"trace": ["guard:MATCHED"]
+		},
+		{
+			"name": "child",
+			"attributes": { "status": "restricted-marker" },
+			"field": "billing.secret.part",
+			"decision": "EXPLICIT_DENY",
+			"trace": ["guard:MATCHED"]
+		},
+		{
+			"name": "sibling",
+			"attributes": { "status": "restricted-marker" },
+			"field": "billing.total",
+			"decision": "ALLOWED",
+			"trace": ["guard:FIELD_MISMATCH", "reader:MATCHED"]
+		},
+		{
+			"name": "sharedPrefix",
+			"attributes": { "status": "restricted-marker" },
+			"field": "billing.secrets",
+			"decision": "ALLOWED",
+			"trace": ["guard:FIELD_MISMATCH", "reader:MATCHED"]
+		},
+		{
+			"name": "unknown",
+			"attributes": {},
+			"field": "billing",
+			"decision": "EXPLICIT_DENY",
+			"trace": ["guard:CONDITION_UNKNOWN_DENY"]
+		},
+		{
+			"name": "null",
+			"attributes": { "status": null },
+			"field": "billing",
+			"decision": "ALLOWED",
+			"trace": ["guard:CONDITION_FALSE", "reader:MATCHED"]
+		},
+		{
+			"name": "number",
+			"attributes": { "status": 17 },
+			"field": "billing",
+			"decision": "ALLOWED",
+			"trace": ["guard:CONDITION_FALSE", "reader:MATCHED"]
+		},
+		{
+			"name": "nonmatch",
+			"attributes": { "status": "open-marker" },
+			"field": "billing",
+			"decision": "ALLOWED",
+			"trace": ["guard:CONDITION_FALSE", "reader:MATCHED"]
+		}
+	],
+	"reasons": { "EXPLICIT_DENY": "A deny rule matched.", "ALLOWED": "An allow rule matched." },
+	"projection": {
+		"fields": ["billing.secret", "billing.total", "title"],
+		"projected": { "billing": { "total": 42 }, "title": "memo" }
+	}
+}
