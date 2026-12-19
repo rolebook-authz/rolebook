@@ -233,13 +233,13 @@ your chosen sign-in provider.
 <Callout type="warn" title="Better Auth with SQLite requires Bun">
   Rolebook checks Better Auth's own `bun:sqlite` Database and opens its own connections to the same
   file, so `--auth better-auth --db sqlite` runs only on Bun. With another package manager, `init` still writes the files and adds a note to the
-  plan; run the app under Bun, or choose `--db postgres`.
+  plan. Run the migrations and the app under Bun, or choose `--db postgres`.
 </Callout>
 
 The sharing files go in `src/authz/` (or `lib/authz/`): `policy.ts`; `resources.ts`, the resource
 catalog that browser code may import as a type; `env.ts`, which stops startup when a required setting
 is missing; `database.ts`; `sharing.ts`; and `migrate.ts`, which applies the migrations as its own
-deploy step. For SQLite, `migrate.ts --print` compiles the Rolebook SQL without opening a
+deploy step. SQLite projects also get `sqlite-schema.ts` for their resource descriptor. For SQLite, `migrate.ts --print` compiles the Rolebook SQL without opening a
 database or changing its journal mode. It includes the Clerk or WorkOS projection when selected.
 Better Auth's own tables are managed separately from the Rolebook SQL preview. Then, per recipe:
 
@@ -763,9 +763,14 @@ npx --no rolebook doctor --db --config rolebook.storage.json
 `doctor --db` inspects persisted storage instead of the server and the project, read-only and
 inside one read-only transaction. On SQLite it opens `filename` read-only and checks the main file,
 WAL journal mode, and the tables, triggers and indexes expected by the migrations. For a
-resource key, an equivalent primary key or unique index with the same ordered columns and
-BINARY collation counts. A partial index or an incompatible index under the generated name
-fails the check. On PostgreSQL it connects to `ROLEBOOK_DATABASE_URL` and checks that the sharing and policy tables
+resource key, `db.catalog` accepts a primary key or a non-partial unique index on exactly
+the tenant column followed by the resource ID column, both ascending. Both the columns and
+the index must use SQLite's default `BINARY` collation. An incompatible index under the
+generated name fails the check even when another key qualifies. If the fresh inspection
+connection registers extra collations, the CLI stops because it cannot verify the column
+collations.
+
+On PostgreSQL it connects to `ROLEBOOK_DATABASE_URL` and checks that the sharing and policy tables
 resolve in `expectedSchema` on the search path. It also checks catalog columns and their types,
 the application table's keys, the sharing foreign keys with `ON UPDATE RESTRICT`, and the hierarchy
 tables.
