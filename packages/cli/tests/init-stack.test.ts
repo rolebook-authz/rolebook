@@ -816,9 +816,11 @@ describe("init plans", () => {
 			["^1.2.0 || >=2.1.0-rc.1 <2.1.0", undefined, "^1", "^0.17", true],
 			["^1.2.0 || >2.0.0 <2.0.1", undefined, "^1", "^0.17", true],
 			["^1 || ^2", "1.2.1", "^1", "^0.17", true],
+			["workspace:*", "1.2.1", "^1", "^0.17", true],
 			["^1.2.0", "1.2.1", "^2", "^0.17", false],
 			["^1.2.0", "1.2.1", "^1", "^0.18", false],
 			["^2", "1.2.1", "^1", "^0.17", false],
+			["^2 || >=1.3.0-rc.1 <1.3.0", "1.2.1", "^1", "^0.17", false],
 			["^1", "1.1.0", "^1", "^0.17", false],
 			["^1.2.0", "2.0.0", "^1", "^0.17", false],
 		] as const) {
@@ -846,6 +848,10 @@ describe("init plans", () => {
 				code: ok ? 0 : 2,
 			});
 			expect(existsSync(join(cwd, "lib/authz"))).toBe(ok);
+			if (spec.startsWith("^2")) {
+				expect(result.stderr).toContain(`Update ${adapter} to ^2.0.0`);
+				expect(result.stderr).not.toContain(`Update ${adapter} to ^1.2.0`);
+			}
 			if (ok) {
 				expect(result.json().notes.join(" ")).toContain(
 					"upgrade to @rolebook/sharing-sqlite ^2.0.0",

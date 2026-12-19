@@ -164,6 +164,8 @@ For example, the adapter and `@rolebook/better-auth` can both be 1.2.1 with CLI 
 declared in the project. If the app declares `@rolebook/better-auth` and uses a compatible
 1.2.x adapter installed by the workspace root, `init` plans to add `^1.2.0` to the app.
 A range that permits stable 1.2.x and only prereleases of 2.x also keeps the worker setup.
+If you declare `^2.0.0` while 1.2.1 is still installed, `init` asks you to install 2.x
+before generating files.
 The installed peers must accept that adapter. The plan reminds
 you to check the lockfile and upgrade the packages together. The recipe never passes a
 shared database handle to an executor.
@@ -243,9 +245,13 @@ your chosen sign-in provider.
 The sharing files go in `src/authz/` (or `lib/authz/`): `policy.ts`; `resources.ts`, the resource
 catalog that browser code may import as a type; `env.ts`, which stops startup when a required setting
 is missing; `database.ts`; `sharing.ts`; and `migrate.ts`, which applies the migrations as its own
-deploy step. SQLite projects also get `sqlite-schema.ts` for their resource descriptor. For SQLite, `migrate.ts --print` compiles the Rolebook SQL without opening a
-database or changing its journal mode. It includes the Clerk or WorkOS projection when selected.
-Better Auth's own tables are managed separately from the Rolebook SQL preview. Then, per recipe:
+deploy step. SQLite projects also get `sqlite-schema.ts` for their resource descriptor.
+
+For SQLite, `migrate.ts --print` compiles the Rolebook SQL without opening a database or changing
+its journal mode. The preview includes the resource-key index for a fresh database. If an equivalent
+primary key or unique index exists, the migration reuses it and skips that statement.
+The preview includes the Clerk or WorkOS projection when selected. Better Auth manages its
+own tables separately.
 
 - **Clerk and WorkOS.** `identity.ts` uses the provider's
   [local identity projection kit](/docs/sharing-clerk#local-identity-projection-kits), kept current by

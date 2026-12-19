@@ -577,18 +577,21 @@ function allowsStable(semver: Semver, range: string, constraint: string) {
 // Better Auth already used the worker in 1.2. Keep that setup when the project
 // selects it. A new install, including an unpinned choice of either major, uses 2.x.
 async function usesExistingWorker(from: string, manifest: Manifest): Promise<boolean> {
-	const declared = everyDeclaredDependency(manifest);
-	const spec = declared[SQLITE_ADAPTER];
+	const declared = everyDeclaredRange(manifest);
 	const { default: semver } = await import("semver");
+	const ranges = (declared[SQLITE_ADAPTER] ?? []).map((spec) => sqliteSelector(semver, spec));
+	// A stale installation must not override a declared upgrade to 2.x.
+	for (const range of ranges) {
+		if (range === null || (range !== undefined && !allowsStable(semver, range, "^1.2.0")))
+			return false;
+	}
 	const installed = (await installedManifest(from, SQLITE_ADAPTER))?.manifest.version;
 	if (typeof installed === "string")
 		return (
-			(spec !== undefined || Object.hasOwn(declared, "@rolebook/better-auth")) &&
+			(ranges.length > 0 || Object.hasOwn(declared, "@rolebook/better-auth")) &&
 			semver.satisfies(installed, "^1.2.0")
 		);
-	if (!spec) return false;
-	const range = sqliteSelector(semver, spec);
-	return !!range && allowsStable(semver, range, "^1.2.0") && !allowsStable(semver, range, "^2.0.0");
+	return ranges.some((range) => !!range && !allowsStable(semver, range, "^2.0.0"));
 }
 
 // Adding a peer can leave an older release installed even when its range permits an upgrade.
