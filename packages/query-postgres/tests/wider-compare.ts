@@ -422,14 +422,21 @@ async function rowsOf(
 		const result = await attempt(probe, method, args, expected, scenario, scenario, out);
 		if (!result) return;
 		const page = result.value as { rows?: unknown; state?: unknown; cursor?: unknown };
-		if (!Array.isArray(page?.rows)) {
+		if (!Array.isArray(page?.rows) || page.rows.length > size) {
 			out.findings.push({ scenario, code });
 			return;
 		}
 		collected.push(...page.rows);
-		if (page.state === "end" && page.cursor === null) break;
+		if (page.state === "end" && page.cursor === null) {
+			if (expected.ok && !equal(collected, expected.rows)) out.findings.push({ scenario, code });
+			return;
+		}
 		const states = scenario === "projection" ? ["more", "incomplete"] : ["more"];
-		if (!states.includes(page.state as string) || typeof page.cursor !== "string") {
+		if (
+			!states.includes(page.state as string) ||
+			typeof page.cursor !== "string" ||
+			page.cursor.trim() === ""
+		) {
 			out.findings.push({ scenario, code });
 			return;
 		}
@@ -440,7 +447,8 @@ async function rowsOf(
 		seen.add(page.cursor);
 		after = page.cursor;
 	}
-	if (expected.ok && !equal(collected, expected.rows)) out.findings.push({ scenario, code });
+	// A matching prefix cannot certify a traversal that never reached the end.
+	out.findings.push({ scenario, code });
 }
 
 async function aggregates(probe: Probes, expected: Expected, out: Recorder) {
@@ -498,16 +506,18 @@ export async function shrink(
 	rows: readonly Row[],
 	remains: (rows: readonly Row[]) => Promise<boolean>,
 	deadline = Number.POSITIVE_INFINITY,
+	now: () => number = Date.now,
 ): Promise<Shrunk> {
 	let current = [...rows];
 	let attempts = 0;
 	const order = tenantA(rows).reverse();
 	for (const row of order) {
 		if (attempts === 32) break;
-		if (Date.now() >= deadline) return { rows: current, attempts, bounded: true };
+		if (now() >= deadline) return { rows: current, attempts, bounded: true };
 		const candidate = current.filter((r) => r !== row);
 		attempts++;
 		if (await remains(candidate)) current = candidate;
+		if (now() >= deadline) return { rows: current, attempts, bounded: true };
 	}
 	return { rows: current, attempts, bounded: false };
 }

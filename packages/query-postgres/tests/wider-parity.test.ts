@@ -249,6 +249,33 @@ test("point, projection, select and aggregate faults", async () => {
 	});
 });
 
+test("projection and select require bounded pages and a terminal null cursor", async () => {
+	const expected = expectFixture(hand);
+	if (!expected.ok) throw Error("hand must be valid");
+	for (const [kind, method, scenario, code] of [
+		["checked", "projectPage", "projection", "PROJECTION"],
+		["database", "select", "select", "SELECT"],
+	] as const) {
+		for (const fault of ["overfull", "endless", "empty-cursor", "terminal-cursor"]) {
+			let i = 0;
+			const executor = {
+				...memory(hand),
+				[method]: async () => {
+					if (fault === "overfull") return { rows: expected.rows, state: "end", cursor: null };
+					const rows = expected.rows.slice(i * 2, i * 2 + 2);
+					i++;
+					if (fault === "empty-cursor" && i === 2) return { rows, state: "end", cursor: null };
+					if (fault === "terminal-cursor" && i === 2)
+						return { rows, state: "end", cursor: "extra" };
+					return { rows, state: "more", cursor: fault === "empty-cursor" ? "" : String(i) };
+				},
+			};
+			const result = await compareWider(probes(executor, kind), hand, { sizes: [2] });
+			expect(codes(result)).toEqual([[scenario, code, undefined]]);
+		}
+	}
+});
+
 test("a missing required method throws MISSING_METHOD", () => {
 	const { projectPage: _, ...database } = memory(hand);
 	const { select: __, ...checked } = memory(hand);
@@ -279,6 +306,17 @@ test("shrink keeps only the rows a finding needs", async () => {
 	expect(shrunk.attempts).toBe(calls);
 	const bounded = await shrink(rows, async () => true, Date.now() - 1);
 	expect(bounded).toEqual({ rows, attempts: 0, bounded: true });
+	let now = 0;
+	const last = await shrink(
+		rows.filter((row) => row.doc === 1 || row.tenant === "b"),
+		async () => {
+			now = 100;
+			return true;
+		},
+		50,
+		() => now,
+	);
+	expect(last).toEqual({ rows: rows.slice(6), attempts: 1, bounded: true });
 });
 
 const ddl = `create table documents(tenant text not null,doc int4 not null,status varchar(32) not null,amount int4,primary key(tenant,doc))`;
@@ -376,7 +414,11 @@ postgres(
 			const page = await budget.page({ context, size: 25, ...(after ? { after } : {}) });
 			pages++;
 			expect(page.keys).toEqual([]);
-			if (page.state === "end") break;
+			if (page.state === "end") {
+				expect(page.cursor).toBeNull();
+				break;
+			}
+			expect(page.cursor.trim()).not.toBe("");
 			expect(page.state).toBe("incomplete");
 			expect(seen.has(page.cursor)).toBe(false);
 			seen.add(page.cursor);
@@ -409,6 +451,7 @@ postgres(
 			bounded: boolean;
 		}[] = [];
 		const unrun: number[] = [];
+		const timedOut: number[] = [];
 		const refused: { seed: number; scenario: string; code: string }[] = [];
 		const passed: number[] = [];
 		for (let seed = 1; seed <= 8; seed++) {
@@ -419,7 +462,9 @@ postgres(
 			const rows = generate(seed);
 			let ok = true;
 			for (const path of paths) {
+				if (Date.now() >= deadline) break;
 				await seedRows(admin, rows);
+				if (Date.now() >= deadline) break;
 				use(rows);
 				const outcome = await compareWider(path.probe, rows);
 				for (const r of outcome.refusals)
@@ -432,6 +477,7 @@ postgres(
 					rows,
 					async (candidate) => {
 						await seedRows(admin, candidate);
+						if (Date.now() >= deadline) return false;
 						use(candidate);
 						const again = await compareWider(path.probe, candidate);
 						return again.findings.some(
@@ -448,11 +494,16 @@ postgres(
 					bounded: shrunk.bounded,
 				});
 			}
-			if (ok) passed.push(seed);
+			// A started seed may time out even during its last comparison. Keep any
+			// observed failures or refusals, and never count it as passed or unrun.
+			if (Date.now() >= deadline) timedOut.push(seed);
+			else if (ok) passed.push(seed);
 		}
 		console.info(
 			JSON.stringify({
 				suite: "wider-parity",
+				refused,
+				timedOut,
 				passed,
 				failed: failed.map(({ seed, scenario, code }) => ({ seed, scenario, code })),
 				unrun,
@@ -463,6 +514,7 @@ postgres(
 		expect(failed).toEqual([]);
 		expect(refused).toEqual([]);
 		expect(unrun).toEqual([]);
+		expect(timedOut).toEqual([]);
 		expect(passed).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
 	},
 	"reader",

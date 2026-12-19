@@ -283,6 +283,12 @@ interface Evidence {
 	readonly stage3: { readonly points: readonly string[]; readonly walk: readonly string[] };
 }
 
+class StaleTeamAccess extends Error {
+	constructor(readonly allowed: readonly string[]) {
+		super("stage 2 still grants team-only access");
+	}
+}
+
 async function stagedAccessChange(fixture: Fixture): Promise<Evidence> {
 	const keyA = generateListingCursorKey();
 	const keyB = generateListingCursorKey();
@@ -340,6 +346,7 @@ async function stagedAccessChange(fixture: Fixture): Promise<Evidence> {
 			rotatedResume,
 		};
 	});
+	if (stage2.points.includes("b")) throw new StaleTeamAccess(stage2.points);
 	expect(stage2.points).toEqual(["a", "c"]);
 	expect(stage2.walk).toEqual(stage2.points);
 	expect(stage2.resume).toEqual(["c"]);
@@ -388,8 +395,6 @@ test("memory adapter: a staged access change keeps every stage's walk equal to i
 
 test("memory adapter: an identity that ignores the team removal fails the staged change", async () => {
 	const error = await refusal(() => stagedAccessChange(createFixture({ ignoreTeamRemoval: true })));
-	expect(error).toBeInstanceOf(Error);
-	expect(error).not.toBeInstanceOf(InvalidCursorError);
-	// Stage 2's point checks still allow b, so they differ from the expected a, c.
-	expect(String((error as Error).message)).toContain('+   "b",');
+	expect(error).toBeInstanceOf(StaleTeamAccess);
+	expect((error as StaleTeamAccess).allowed).toEqual(["a", "b", "c"]);
 });

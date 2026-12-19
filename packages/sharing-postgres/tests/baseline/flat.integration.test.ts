@@ -10,7 +10,7 @@ import {
 	generateListingCursorKey,
 	type TenantIdentityAdapter,
 } from "@rolebook/sharing";
-import { Pool } from "pg";
+import { Pool, type PoolClient } from "pg";
 import { createPostgresSharingAdapter, type PostgresResourceDescriptor } from "../../src/index.js";
 import { createPgExecutor } from "../../src/pg-executor.js";
 import { postgresTestUrl } from "../postgres-gate.js";
@@ -59,6 +59,7 @@ interface Fixture {
 	readonly pool: Pool;
 	readonly schema: string;
 	readonly seed: FlatSeed;
+	readonly environment: RunEnvironment;
 	readonly identity: TenantIdentityAdapter;
 	adapter(descriptor?: PostgresResourceDescriptor): ReturnType<typeof createPostgresSharingAdapter>;
 	/** A legacy (unversioned, unbound) Sharing instance for alice over `adapter`. */
@@ -102,6 +103,7 @@ async function prepare(expiredPrefix: boolean): Promise<Fixture> {
 		},
 	};
 	return Object.assign(fixture, {
+		environment: await environment(pool, schema),
 		pool,
 		schema,
 		seed,
@@ -145,43 +147,53 @@ interface RunEnvironment {
 	readonly datcollate: string;
 	readonly datctype: string;
 	readonly idCollation: string;
+	readonly provider: string;
+	readonly locale: string;
 	/** "C-order reference" on a C or POSIX database, else "database order (<collation>)". */
 	readonly order: string;
 }
 
-async function environment(fixture: Fixture): Promise<RunEnvironment> {
-	const result = await fixture.pool.query<{
+async function environment(pool: Pool, schema: string): Promise<RunEnvironment> {
+	const result = await pool.query<{
 		version: string;
 		num: number;
 		encoding: string;
 		datcollate: string;
 		datctype: string;
 		id_collation: string | null;
+		provider: string;
+		locale: string | null;
 	}>(
 		`SELECT current_setting('server_version') AS version,
   current_setting('server_version_num')::int AS num,
   current_setting('server_encoding') AS encoding,
   d.datcollate, d.datctype,
+  COALESCE(to_jsonb(d)->>'datlocprovider', 'c') AS provider,
+  COALESCE(to_jsonb(d)->>'datlocale', to_jsonb(d)->>'daticulocale') AS locale,
   (SELECT c.collname FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_collation c ON c.oid = a.attcollation
    WHERE a.attrelid = to_regclass($1) AND a.attname = 'id') AS id_collation
 FROM pg_catalog.pg_database d WHERE d.datname = current_database()`,
-		[`"${fixture.schema}".project`],
+		[`"${schema}".project`],
 	);
 	const row = result.rows[0];
 	if (!row) throw new Error("the database row is missing");
-	const idCollation = row.id_collation ?? "unknown";
-	const effective = idCollation === "default" ? row.datcollate : idCollation;
+	// The fixture creates a text column without COLLATE. On 13–14 only libc is available.
+	if (row.id_collation !== "default") throw new Error("expected the database default ID collation");
+	const locale = row.provider === "c" ? row.datcollate : row.locale;
+	if (!locale) throw new Error("missing provider locale");
 	return Object.freeze({
 		serverVersion: row.version,
 		serverVersionNum: row.num,
 		encoding: row.encoding,
 		datcollate: row.datcollate,
 		datctype: row.datctype,
-		idCollation,
+		idCollation: row.id_collation,
+		provider: row.provider,
+		locale,
 		order:
-			effective === "C" || effective === "POSIX"
+			(row.provider === "c" || row.provider === "b") && (locale === "C" || locale === "POSIX")
 				? "C-order reference"
-				: `database order (${effective})`,
+				: `database order (${locale})`,
 	});
 }
 
@@ -191,10 +203,9 @@ function fixtureDigest(options: { readonly expiredPrefix: boolean }): string {
 	return createHash("sha256").update(fixtureSource).update(JSON.stringify(options)).digest("hex");
 }
 
-let runEnvironment: RunEnvironment | undefined;
-
 /** One aggregate record per case: no row data, identifiers or connection details. */
 function record(
+	runEnvironment: RunEnvironment,
 	caseId: string,
 	options: { readonly expiredPrefix: boolean },
 	expected: unknown,
@@ -205,15 +216,15 @@ function record(
 		`GS_RECORD ${JSON.stringify({
 			suite: "GS",
 			caseId,
-			configuration: runEnvironment?.order ?? "unrecorded",
+			configuration: runEnvironment.order,
 			backend: "postgresql",
 			driver: "pg",
 			runtime: `bun ${Bun.version}`,
-			serverVersion: runEnvironment?.serverVersion ?? "unrecorded",
-			encoding: runEnvironment?.encoding ?? "unrecorded",
-			collation: runEnvironment
-				? `${runEnvironment.datcollate}/${runEnvironment.datctype}/${runEnvironment.idCollation}`
-				: "unrecorded",
+			serverVersion: runEnvironment.serverVersion,
+			encoding: runEnvironment.encoding,
+			provider: runEnvironment.provider,
+			locale: runEnvironment.locale,
+			collation: `${runEnvironment.datcollate}/${runEnvironment.datctype}/${runEnvironment.idCollation}`,
 			fixtureDigest: fixtureDigest(options),
 			expected,
 			actual,
@@ -310,12 +321,13 @@ server("GS flat legacy strict Sharing baseline (13,000 projects, expired prefix)
 
 	test("environment: UTF-8, the actual collation recorded, one search path on every connection", async () => {
 		const fixture = await main();
-		runEnvironment = await environment(fixture);
+		const runEnvironment = fixture.environment;
 		console.log(`GS_ENVIRONMENT ${JSON.stringify(runEnvironment)}`);
 		expect(runEnvironment.encoding).toBe("UTF8");
 		expect(runEnvironment.serverVersionNum).toBeGreaterThanOrEqual(130000);
-		const clients = await Promise.all(Array.from({ length: 6 }, () => fixture.pool.connect()));
+		const clients: PoolClient[] = [];
 		try {
+			for (let i = 0; i < 6; i++) clients.push(await fixture.pool.connect());
 			for (const client of clients) {
 				const path = await client.query<{ path: string }>(
 					"SELECT current_setting('search_path') AS path",
@@ -326,6 +338,7 @@ server("GS flat legacy strict Sharing baseline (13,000 projects, expired prefix)
 			for (const client of clients) client.release();
 		}
 		record(
+			fixture.environment,
 			"gs.flat.environment",
 			{ expiredPrefix: true },
 			"UTF8",
@@ -353,6 +366,7 @@ server("GS flat legacy strict Sharing baseline (13,000 projects, expired prefix)
 		expect(ids.length).toBe(expected.length);
 		expect(ids).toEqual([...expected]);
 		record(
+			fixture.environment,
 			"gs.flat.candidate-stream",
 			{ expiredPrefix: true },
 			{ count: expected.length, first: expected[0], last: expected.at(-1) },
@@ -396,6 +410,7 @@ server("GS flat legacy strict Sharing baseline (13,000 projects, expired prefix)
 		walked = ids;
 		const emptyPages = capturedPages.filter((page) => page.ids.length === 0).length;
 		record(
+			fixture.environment,
 			"gs.flat.list-accessible",
 			{ expiredPrefix: true },
 			{ grants: 10_000, firstPage: "empty+continuation", second: "3001-3025", third: "3026-3050" },
@@ -474,6 +489,7 @@ server("GS flat legacy strict Sharing baseline (13,000 projects, expired prefix)
 		expect(decide(withExpired)).toEqual([...flatAllIds()]);
 		if (walked) expect(walked).toEqual(core);
 		record(
+			fixture.environment,
 			"gs.flat.core-parity",
 			{ expiredPrefix: true },
 			{ grants: 10_000, ignoringExpiry: 13_000 },
@@ -500,6 +516,7 @@ server("GS flat fixture without the expired prefix", () => {
 			);
 			expect(page.exhausted).toBe(false);
 			record(
+				fixture.environment,
 				"gs.flat.no-prefix",
 				{ expiredPrefix: false },
 				{ candidates: 10_000, firstPage: "3001-3025" },
@@ -548,6 +565,7 @@ server("GS legacy failure controls (a fresh fixture each)", () => {
 				tenant.listAccessible({ type: "project", action: "read", limit: PAGE_LIMIT }),
 			);
 			record(
+				fixture.environment,
 				"gs.flat.control.missing-owner",
 				{ expiredPrefix: true },
 				CORRUPT,
@@ -586,6 +604,7 @@ server("GS legacy failure controls (a fresh fixture each)", () => {
 					.listAccessible({ type: "project", action: "read", limit: PAGE_LIMIT }),
 			);
 			record(
+				fixture.environment,
 				"gs.flat.control.throwing-decoder",
 				{ expiredPrefix: true },
 				CORRUPT,
