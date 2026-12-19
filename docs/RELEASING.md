@@ -247,9 +247,21 @@ The root `context7.json` selects the guides, architecture and security model, sk
 sharing example. Check the indexed results for a scoped permission check and a sharing example
 after processing finishes. Context7 indexes the default branch, which can advance past the release.
 
-`packages/cli/server.json` describes the CLI's MCP server for the MCP Registry. No release command
-updates or submits it. Before submitting a listing, set its `version` and the npm package's
-`version` to a published `@rolebook/cli` release whose manifest contains the matching `mcpName`.
+### Publish the MCP Registry listing
+
+After npm publication, set both versions in `packages/cli/server.json` to the current
+`@rolebook/cli` version. Check that the published package's `mcpName` matches the listing.
+Test the installed `rolebook mcp` command against a local Sharing server and merge the
+reviewed manifest through a pull request.
+
+Run **Publish MCP Registry listing** on `main` with the full reviewed merge SHA.
+The [workflow](../.github/workflows/mcp-publish.yml) checks the listing against npm,
+validates it and uses [GitHub OIDC](https://modelcontextprotocol.io/registry/github-actions)
+to submit only the metadata. Check the version and stdio command in the
+[registry entry](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.rolebook-authz%2Frolebook/versions/latest).
+The npm release command does not submit this listing.
+
+### Manual npm publication
 
 The [coordinated command](#coordinate-a-release) uses a local dry run before dispatching
 the protected workflow once. For a manual release without the coordinator, use the following

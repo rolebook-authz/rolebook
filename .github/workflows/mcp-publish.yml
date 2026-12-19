@@ -1,0 +1,56 @@
+name: Publish MCP Registry listing
+'on':
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Reviewed main commit containing the listing
+        type: string
+        required: true
+permissions: {}
+concurrency:
+  group: mcp-publish
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check the release source
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = rolebook-authz/rolebook
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_SHA" = "$EXPECTED_SHA"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Match the listing to the published CLI
+        working-directory: packages/cli
+        run: |
+          set -euo pipefail
+          curl -fsS --retry 3 'https://registry.npmjs.org/@rolebook%2fcli/latest' > "$RUNNER_TEMP/cli.json"
+          jq -e --slurpfile npm "$RUNNER_TEMP/cli.json" --slurpfile cli package.json '
+            .name == "io.github.rolebook-authz/rolebook" and
+            .name == $npm[0].mcpName and .name == $cli[0].mcpName and
+            .version == $npm[0].version and .version == $cli[0].version and
+            (.packages | length) == 1 and .packages[0].registryType == "npm" and
+            .packages[0].identifier == "@rolebook/cli" and
+            .packages[0].version == .version and .packages[0].transport.type == "stdio"
+          ' server.json
+      - name: Verify the publisher and submit the checked manifest
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o publisher.tar.gz \
+            https://github.com/modelcontextprotocol/registry/releases/download/v1.8.41/mcp-publisher_linux_amd64.tar.gz
+          echo '19c312e8ca959461cdcd66dd64439a0cbfba0ba0ad546faf9ab2b69d66955821  publisher.tar.gz' | sha256sum --check
+          tar -xzf publisher.tar.gz mcp-publisher
+          cp "$GITHUB_WORKSPACE/packages/cli/server.json" .
+          ./mcp-publisher validate
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish --skip-existing
