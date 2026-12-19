@@ -3,7 +3,7 @@
 Driver-neutral SQLite storage for `@rolebook/sharing`, for local-first, edge, and desktop
 applications. It gives the same guarantees as `@rolebook/sharing-postgres` (tenant-scoped reads,
 fenced mutations, revision compare-and-increment, idempotency, audit, fail-closed migrations) and
-passes the same `@rolebook/sharing-testkit` contract. The package never imports a driver: the
+passes the same `@rolebook/sharing-testkit` contract. The Bun path form loads bun:sqlite on demand. The
 application supplies a small parameterized query and transaction executor, and thin executors ship
 for bun:sqlite (`@rolebook/sharing-sqlite/bun`) and `@libsql/client`
 (`@rolebook/sharing-sqlite/libsql`, an optional peer dependency, for local databases only).
@@ -174,6 +174,7 @@ import BetterSqlite3 from "better-sqlite3";
 const executor = createBunSqliteExecutor(() => {
   const database = new BetterSqlite3("app.db");
   database.pragma("journal_mode = WAL");
+  database.pragma("synchronous = FULL");
   database.pragma("busy_timeout = 0");
   return {
     prepare(sql) {

@@ -10,19 +10,23 @@ import {
 	type SqlValue,
 	TRANSACTION_CONTROL,
 } from "./sql.js";
-import { boundStatement, SqliteStatementInputError } from "./statement-input.js";
+import {
+	type BoundSqlValue,
+	boundStatement,
+	SqliteStatementInputError,
+} from "./statement-input.js";
 
 export { SqliteStatementInputError };
 
 /*
- * A thin executor for bun:sqlite. It is typed structurally, so this module never imports
- * bun:sqlite and type-checks without bun-types; pass a `Database` from `bun:sqlite`.
+ * The path overload loads bun:sqlite on demand. A factory supplies a fresh connection
+ * through this structural interface, which type-checks without bun-types.
  */
 
 export interface BunSqliteStatementLike {
 	readonly columnNames: readonly string[];
-	all(...values: SqlValue[]): unknown[];
-	run(...values: SqlValue[]): { readonly changes: number | bigint };
+	all(...values: BoundSqlValue[]): unknown[];
+	run(...values: BoundSqlValue[]): { readonly changes: number | bigint };
 	/** Releases the statement. The executor calls it after the statement's only execution. */
 	finalize?(): void;
 }
@@ -72,7 +76,7 @@ const queues = new WeakMap<BunSqliteDatabaseLike, ConnectionQueue>();
  * known to be what Rolebook left it in.
  */
 const retired = new WeakMap<BunSqliteDatabaseLike, unknown>();
-const openTransaction = new AsyncLocalStorage<BunSqliteDatabaseLike>();
+const openTransaction = new AsyncLocalStorage<ReadonlySet<BunSqliteDatabaseLike>>();
 
 /**
  * Runs one statement on a statement prepared for this call alone. bun's `Database.query()` caches
@@ -85,7 +89,7 @@ const openTransaction = new AsyncLocalStorage<BunSqliteDatabaseLike>();
 function execute<TRow extends SqlRow>(
 	database: BunSqliteDatabaseLike,
 	sql: string,
-	values: readonly SqlValue[],
+	values: readonly BoundSqlValue[],
 ): SqlResult<TRow> {
 	const statement = database.prepare(sql);
 	try {
@@ -413,7 +417,7 @@ function connectionExecutor(
 		}
 	}
 	const assertOutsideTransaction = () => {
-		if (openTransaction.getStore() === database) {
+		if (openTransaction.getStore()?.has(database)) {
 			throw new Error(
 				"This bun:sqlite connection has a transaction open; use the transaction executor passed to the callback",
 			);
@@ -500,7 +504,7 @@ function connectionExecutor(
 					return ended.error;
 				};
 				/** One of the executor's own statements, inside the transaction, on its own values. */
-				const own = <TRow extends SqlRow>(sql: string, values: readonly SqlValue[]) => {
+				const own = <TRow extends SqlRow>(sql: string, values: readonly BoundSqlValue[]) => {
 					if (ended) throw ended.error;
 					// Other code may have run COMMIT or ROLLBACK on the connection; never run on in
 					// autocommit, and never in a transaction someone else began after that.
@@ -530,7 +534,7 @@ function connectionExecutor(
 					async query<TRow extends SqlRow = SqlRow>(sql: string, values: readonly SqlValue[] = []) {
 						// Read before any check, into the executor's own array (5g): no caller code runs
 						// between the checks below and the statement.
-						let bound: { readonly values: readonly SqlValue[] } | { readonly error: unknown };
+						let bound: { readonly values: readonly BoundSqlValue[] } | { readonly error: unknown };
 						try {
 							bound = { values: boundStatement(sql, values) };
 						} catch (error) {
@@ -557,7 +561,8 @@ function connectionExecutor(
 					// bun names columns after the first step and needs no snapshot read; node:sqlite,
 					// wrapped through this executor, counts them before it.
 					own(SCHEMA_SNAPSHOT_SQL, []);
-					const result = await openTransaction.run(database, () => operation(transaction));
+					const ancestors = new Set(openTransaction.getStore()).add(database);
+					const result = await openTransaction.run(ancestors, () => operation(transaction));
 					active = false;
 					if (failure) throw failure.error;
 					if (ended) throw ended.error;

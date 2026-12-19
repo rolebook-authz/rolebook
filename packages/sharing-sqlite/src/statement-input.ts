@@ -5,6 +5,9 @@ import type { SqlValue } from "./sql.js";
  * read once, into the executor's own array, before any of its checks.
  */
 
+/** Boolean inputs have been converted to SQLite integers before reaching a driver. */
+export type BoundSqlValue = Exclude<SqlValue, boolean>;
+
 const MIN_INT64 = -(2n ** 63n);
 const MAX_INT64 = 2n ** 63n - 1n;
 
@@ -42,14 +45,14 @@ const typedArrayTag = Object.getOwnPropertyDescriptor(
  * array and any object; a lone object would otherwise be bound as named parameters, or silently
  * as NULL.
  */
-export function boundStatement(sql: unknown, values: unknown): readonly SqlValue[] {
+export function boundStatement(sql: unknown, values: unknown): readonly BoundSqlValue[] {
 	if (typeof sql !== "string") throw new SqliteStatementInputError("The SQL text must be a string");
 	if (!Array.isArray(values))
 		throw new SqliteStatementInputError("The values must be an array of positional values");
 	const length: unknown = values.length;
 	if (typeof length !== "number" || !Number.isSafeInteger(length) || length < 0)
 		throw new SqliteStatementInputError("The values must be an array of positional values");
-	const bound: SqlValue[] = [];
+	const bound: BoundSqlValue[] = [];
 	for (let index = 0; index < length; index += 1) {
 		// The descriptor, not values[index]: a getter is refused, never called.
 		const descriptor = Reflect.getOwnPropertyDescriptor(values, String(index));
@@ -62,7 +65,7 @@ export function boundStatement(sql: unknown, values: unknown): readonly SqlValue
 	return bound;
 }
 
-function boundValue(value: unknown, index: number): SqlValue {
+function boundValue(value: unknown, index: number): BoundSqlValue {
 	if (value === null || typeof value === "string" || typeof value === "number") return value;
 	// SQLite stores a signed 64-bit INTEGER; bun:sqlite would wrap a larger bigint silently.
 	if (typeof value === "bigint") {

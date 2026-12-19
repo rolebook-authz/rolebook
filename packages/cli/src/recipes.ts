@@ -232,6 +232,7 @@ import { trustedResource } from "@rolebook/core";
 import type { SqliteResourceDescriptor } from "@rolebook/sharing-sqlite";
 import { requiredEnv } from "${imp("env")}";
 
+// Use only bun:sqlite for this file in this process. Mixing SQLite libraries can return stale data.
 // Better Auth and Rolebook share this one database file. It must be an absolute, canonical path to
 // an existing file; Rolebook opens its own worker connections to the same file and checks these
 // settings, it never changes them. Rolebook's transactions run on those worker connections, never
@@ -251,6 +252,7 @@ import type { SqliteResourceDescriptor } from "@rolebook/sharing-sqlite";
 import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
 import { requiredEnv } from "${imp("env")}";
 
+// Use only bun:sqlite for this file in this process. Mixing SQLite libraries can return stale data.
 // Rolebook's executor opens its own connection to the file (WAL, foreign keys on, synchronous
 // FULL) and is the only code that runs statements on it. Your application keeps its own
 // connection. To write a row of yours atomically with Rolebook's, run it in the transaction
