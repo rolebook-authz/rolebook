@@ -1,0 +1,319 @@
+---
+title: Migrating from CASL to Rolebook
+description: Move an article editor from CASL to Rolebook while preserving author checks, field permissions, and an exception for published titles.
+---
+
+Maya can fix the title of a published article she wrote. She cannot change its body. What should the
+server do if her editor sends both fields in one request?
+
+Start the migration with that request. The server must reject the entire patch. A check that only
+asks whether Maya can update the article can miss the second field.
+
+## Record what CASL allows
+
+The server builds Maya's ability after verifying her roles in the article's workspace, `news`.
+Start with just the writer role. Then try a second role, copy editor, that grants body edits.
+
+Use Node.js for CASL and Bun for the TypeScript example. In an empty directory, install the
+tested versions, save the JavaScript as `writer.mjs` and copy the TypeScript blocks in order
+into `article.ts`.
+
+```bash
+bun add --exact @rolebook/core@1.1.0 @casl/ability@7.1.4
+```
+
+```js title="writer.mjs"
+import assert from "node:assert/strict";
+import { defineAbility, subject } from "@casl/ability";
+
+function abilityFor(editorOrder) {
+  return defineAbility((can, cannot) => {
+    if (editorOrder === "first") can("update", "Article", ["body"]);
+    can("update", "Article", ["title", "body"], { authorId: "maya" });
+    cannot("update", "Article", { status: "published" });
+    can("update", "Article", ["title"], { authorId: "maya", status: "published" });
+    if (editorOrder === "last") can("update", "Article", ["body"]);
+  });
+}
+
+const writer = abilityFor();
+const cases = [
+  // Stored facts, title, body
+  [{ authorId: "maya", status: "draft" }, true, true],
+  [{ authorId: "maya", status: "published" }, true, false],
+  [{ authorId: "lee", status: "draft" }, false, false],
+  [{ authorId: "lee", status: "published" }, false, false],
+  [{ authorId: "maya", status: "archived" }, true, true],
+  [{ authorId: "maya" }, true, true],
+];
+for (const [facts, title, body] of cases) {
+  const article = subject("Article", facts);
+  assert.equal(writer.can("update", article, "title"), title);
+  assert.equal(writer.can("update", article, "body"), body);
+}
+
+const published = subject("Article", { authorId: "maya", status: "published" });
+assert.equal(writer.can("update", published), true);
+assert.equal(abilityFor("first").can("update", published, "body"), false);
+assert.equal(abilityFor("last").can("update", published, "body"), true);
+```
+
+The [last matching rule](https://github.com/stalniy/casl/blob/@casl/ability@7.1.4/docs-src/src/content/pages/guide/intro/en.md)
+wins. The writer's final `can` reopens the title. The published `cannot` blocks even the copy
+editor's body grant when that grant comes first. Move it last and the body becomes editable.
+
+The [fieldless check](https://github.com/stalniy/casl/blob/@casl/ability@7.1.4/docs-src/src/content/pages/guide/restricting-fields/en.md)
+succeeds here because Maya can edit the title. Passing only the type name `"Article"` also omits
+the stored row needed to check authorship. Compare decisions on the actual object and field.
+
+One name changes meaning during the move. The **subject** passed to CASL is the article. The
+Rolebook **subject** is Maya, the person making the edit. The article becomes the **resource**,
+and the action and resource type together give the permission `article:update`.
+
+## Translate the writer grants
+
+In Rolebook, [a matching deny wins](/docs/evaluation#deny-precedence) across all applicable roles.
+Copying the `cannot` as a deny on published articles would lock Maya out of the title too, regardless
+of rule order. Express each field's allowed states directly.
+
+The two writer grants reproduce CASL's field decisions **for a writer alone** in the verified
+workspace, with a known author and a status of `draft` or `published`. The other roles let you
+test how a second grant changes the result.
+
+```ts title="article.ts" group=article
+import assert from "node:assert/strict";
+import { createAuthorizer, definePolicy, trustedResource } from "@rolebook/core";
+
+const byAuthor = {
+  fact: "resource.authorId", operator: "equals", value: { fact: "subject.id" },
+} as const;
+
+const policy = definePolicy({
+  resources: {
+    workspace: { actions: ["read"] },
+    article: { parent: "workspace", actions: ["update"] },
+  },
+  roles: {
+    writer: {
+      scope: "workspace",
+      rules: [
+        {
+          effect: "allow", permission: "article:update", fields: ["title"],
+          where: { all: [
+            byAuthor,
+            { fact: "resource.status", operator: "oneOf", value: ["draft", "published"] },
+          ] },
+        },
+        {
+          effect: "allow", permission: "article:update", fields: ["body"],
+          where: { all: [
+            byAuthor,
+            { fact: "resource.status", operator: "equals", value: "draft" },
+          ] },
+        },
+      ],
+    },
+    copy_editor: {
+      scope: "workspace",
+      rules: [{ effect: "allow", permission: "article:update", fields: ["body"] }],
+    },
+    restricted_writer: {
+      scope: "workspace",
+      inherits: ["writer"],
+      rules: [{
+        effect: "deny", permission: "article:update", fields: ["body"],
+        where: { fact: "resource.status", operator: "equals", value: "published" },
+      }],
+    },
+  },
+});
+const authorizer = createAuthorizer(policy);
+```
+
+If publication must block a writer's body edits across roles, assign `restricted_writer` in
+place of `writer`. Its deny leaves the title exception intact. If a later copy editor grant
+should reopen the body, use `writer`. Reordering assignments in Rolebook has no effect.
+
+For Maya's own article, an `archived` or missing status still satisfies the first CASL grant.
+Neither Rolebook writer grant matches those rows, but `copy_editor` grants body edits without
+checking status. Validate the stored status before checking any field, even for a restricted writer.
+
+## Authorize the stored article and the proposed fields
+
+Authenticate the caller and verify their active workspace membership. Load the complete assignments
+for that user in that workspace and look up the article by **workspace ID and article ID**. Stop if
+any lookup fails. Build the [trusted resource](/docs/trusted-resources) from the row before the edit.
+A patch that sets `authorId` to Maya must never be able to make her the author for this check.
+
+The fixture below represents the results of those reads. The assignment's workspace comes from
+membership. The article's workspace comes from its stored parent. The loader accepts only
+`draft` and `published`. If it throws, stop the request without writing anything.
+
+```ts group=article
+const maya = { type: "user", id: "maya" };
+const scope = { resource: { type: "workspace", id: "news" }, appliesTo: "descendants" } as const;
+
+function bindMaya(...roles: (keyof typeof policy.roles)[]) {
+  return authorizer.bind({
+    subject: maya,
+    assignments: roles.map((role) => ({ subject: maya, role, scope })),
+  });
+}
+
+type ArticleRow = { workspaceId: string; authorId: string; status?: unknown };
+type ArticleAuth = Pick<ReturnType<typeof bindMaya>, "check">;
+
+function loadArticle({ workspaceId, authorId, status }: ArticleRow) {
+  if (status !== "draft" && status !== "published") {
+    throw new TypeError("Invalid article status");
+  }
+  return trustedResource(
+    { type: "article", id: "a7" },
+    [{ type: "workspace", id: workspaceId }],
+    { authorId, status },
+  );
+}
+
+function mayPatch(auth: ArticleAuth, row: ArticleRow, patch: Record<string, string>) {
+  const resource = loadArticle(row);
+  const fields = Object.keys(patch);
+  return fields.length > 0 && fields.every((field) =>
+    auth.check({ permission: "article:update", resource, field }).allowed
+  );
+}
+```
+
+Call `mayPatch` on a validated, flat patch. Reject unknown keys, nested objects and invalid values
+at the route boundary. Write only the checked keys, and only while the row and authorization facts
+are still current. If publication or membership changes in the meantime, abort and recheck.
+
+For nested payloads, enumerate the actual changed paths, including deletions. A grant on
+`metadata.*` reaches one segment below `metadata`. It does not authorize replacing the whole object.
+Review [field matching](/docs/conditions-and-fields#fields) before carrying over wildcard rules.
+
+## Replay each field and the whole patch
+
+First compare the raw policies, one field at a time. Only these probes build snapshots
+directly so that even missing and archived statuses reach the rules.
+
+```ts group=article
+const writer = bindMaya("writer");
+const combined = bindMaya("writer", "copy_editor");
+const restricted = bindMaya("restricted_writer", "copy_editor");
+const archived = { authorId: "maya", status: "archived" };
+const missing = { authorId: "maya" };
+const cases = [
+  [{ authorId: "maya", status: "draft" }, true, true],
+  [{ authorId: "maya", status: "published" }, true, false],
+  [{ authorId: "lee", status: "draft" }, false, false],
+  [{ authorId: "lee", status: "published" }, false, false],
+  [archived, false, false],
+  [missing, false, false],
+] as const;
+
+function rawArticle(facts: { authorId: string; status?: string }) {
+  return trustedResource({ type: "article", id: "a7" }, [{ type: "workspace", id: "news" }], facts);
+}
+
+for (const [facts, title, body] of cases) {
+  const request = { permission: "article:update", resource: rawArticle(facts) } as const;
+  assert.equal(writer.check({ ...request, field: "title" }).allowed, title);
+  assert.equal(writer.check({ ...request, field: "body" }).allowed, body);
+}
+
+for (const [facts, expected] of [[archived, "ALLOWED"], [missing, "EXPLICIT_DENY"]] as const) {
+  const body = { permission: "article:update", resource: rawArticle(facts), field: "body" } as const;
+  assert.equal(combined.check(body).code, "ALLOWED");
+  assert.equal(restricted.check(body).code, expected);
+}
+```
+
+Without the loader, `writer` plus `copy_editor` allows body edits on both rows. Replacing
+`writer` with `restricted_writer` blocks the missing status because the deny condition is
+[unknown](/docs/conditions-and-fields#missing-facts-and-unknown-results). For `archived`,
+the condition is false, so the copy editor grant still applies.
+
+Now exercise the loader through `mayPatch`. Both role combinations must reject both invalid
+rows before the first field check. Valid drafts and published articles should reach the policy.
+
+```ts group=article
+const draft = { workspaceId: "news", authorId: "maya", status: "draft" };
+const published = { ...draft, status: "published" };
+const bodyEdit = { body: "New text" };
+for (const auth of [combined, restricted]) {
+  let checks = 0;
+  const tracked: ArticleAuth = {
+    check(request) {
+      checks++;
+      return auth.check(request);
+    },
+  };
+  for (const facts of [missing, archived]) {
+    const row = { workspaceId: "news", ...facts };
+    assert.throws(() => mayPatch(tracked, row, bodyEdit), /Invalid article status/);
+  }
+  assert.equal(checks, 0);
+  assert.equal(mayPatch(tracked, draft, bodyEdit), true);
+  assert.equal(mayPatch(tracked, published, { title: "Correction" }), true);
+  assert.equal(checks, 2);
+}
+assert.equal(mayPatch(combined, published, bodyEdit), true);
+assert.equal(mayPatch(restricted, published, bodyEdit), false);
+
+const request = { permission: "article:update", resource: loadArticle(published) } as const;
+assert.equal(combined.check({ ...request, field: "body" }).code, "ALLOWED");
+assert.equal(restricted.check({ ...request, field: "body" }).code, "EXPLICIT_DENY");
+assert.equal(restricted.check({ ...request, field: "title" }).code, "ALLOWED");
+assert.equal(writer.check(request).code, "NOT_GRANTED");
+
+const edits = { title: "Correction", body: "New text" };
+const other = { ...draft, workspaceId: "sports" };
+assert.equal(mayPatch(writer, draft, edits), true);
+assert.equal(mayPatch(writer, published, edits), false);
+assert.equal(mayPatch(writer, draft, {}), false);
+assert.equal(mayPatch(writer, draft, { authorId: "lee" }), false);
+assert.equal(mayPatch(writer, other, edits), false);
+```
+
+Run both sets of assertions from the same directory.
+
+```bash
+node writer.mjs && bun article.ts
+```
+
+**Combining `writer` and `copy_editor` widens access if the copy editor grant came first in
+CASL.** The restricted variant prevents that. The fieldless result differs intentionally.
+Core requires a whole-resource grant for a request without a field.
+
+Patch validation, workspace lookup and atomic writes belong to the app. In a route test, send
+the mixed patch as a writer and reload the row. **Both fields must be unchanged.** Repeat with
+the same article ID in two workspaces and verify that the loader never returns the other row.
+
+## Switch the editor
+
+**Before enabling the status guard**, count articles in each workspace with a missing status
+or a stored value other than `draft` or `published`. Replay the current CASL rules offline to
+identify which users and roles can edit each field on those rows today. In this example's
+`news` workspace, writers can no longer edit the title or body of their own articles when
+the status is `archived`, missing or `null`. Copy editors can no longer edit the body of
+any such article, regardless of author.
+Review each loss and either correct the data from an authoritative source or get approval
+for the restriction before rollout.
+
+The guard changes live access immediately, even while CASL enforces requests. Shadow
+comparisons cannot reveal these losses because rejected edits never reach either engine.
+
+1. Validate the stored status before either check and keep that guard during rollback. Keep CASL
+   enforcing the request. Run Rolebook on the same actor, assignments, stored revision and
+   changed fields. Compare each field and the final all-or-nothing result. Perform the write once.
+   Log opaque references and decisions without recording patch contents.
+2. Investigate every additional grant and explain every denial. Check rule order, action aliases,
+   custom matchers and missing facts first. Treat stale snapshots and evaluation errors separately.
+   [Shadow comparison](/docs/migrate#applying-rolling-back-and-cutting-over) can record comparable
+   decisions once you have written the policy and supplied trusted inputs.
+3. Switch one workspace's update route after the cases agree or the differences have been approved.
+   Keep the CASL path current for rollback. If a new grant appears, pause writes and restore the
+   verified path for that workspace. Never retry a denial through the other engine.
+
+If a CASL integration also filters article lists, migrate that query separately. Compare the returned
+IDs, order and totals against [independent row checks](/docs/query-testkit) before removing it.

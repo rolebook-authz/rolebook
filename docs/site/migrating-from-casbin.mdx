@@ -1,0 +1,260 @@
+---
+title: Migrating from Casbin to Rolebook
+description: Translate a Casbin model with domains into report-level assignments, preserve domain-specific inheritance, and test conflicting grants before cutover.
+---
+
+Ana is an editor in two tenants. She can edit `report-7` in both, but only the north tenant lets
+editors read it. Ben is also an editor in north. A hold blocks his edits while preserving his
+read access.
+
+Giving every editor the north tenant's permissions would let Ana read the south report. To see
+where the difference comes from, put the Casbin model next to the policy rows.
+
+## Read the matcher and effect first
+
+This example uses [RBAC with domains](https://casbin.apache.org/docs/rbac-with-domains/) and the
+Node.js `casbin` package. In an empty directory, install the tested versions with Bun. Save
+`model.conf`, `policy.csv` and `check.mjs` there and combine the TypeScript blocks in order
+in `report.ts`.
+
+```bash
+bun add --exact @rolebook/core@1.1.0 casbin@5.51.1
+```
+
+The matcher checks role membership in the request domain and requires the domain, object and
+action to match the policy row exactly.
+
+```ini title="model.conf"
+[request_definition]
+r = sub, dom, obj, act
+
+[policy_definition]
+p = sub, dom, obj, act, eft
+
+[role_definition]
+g = _, _, _
+
+[policy_effect]
+e = some(where (p.eft == allow)) && !some(where (p.eft == deny))
+
+[matchers]
+m = g(r.sub, p.sub, r.dom) && r.dom == p.dom && r.obj == p.obj && r.act == p.act
+```
+
+```csv title="policy.csv"
+p, role:reader, north, report-7, read, allow
+p, role:editor, north, report-7, edit, allow
+p, role:hold, north, report-7, edit, deny
+p, role:editor, south, report-7, edit, allow
+
+g, role:editor, role:reader, north
+g, user:ana, role:editor, north
+g, user:ana, role:editor, south
+g, user:ben, role:editor, north
+g, user:ben, role:hold, north
+```
+
+Check both actions in each domain, then revoke Ben's editor membership in memory.
+
+```js title="check.mjs"
+import assert from "node:assert/strict";
+import { newEnforcer } from "casbin";
+
+const enforcer = await newEnforcer("./model.conf", "./policy.csv");
+const cases = [
+  // Subject, domain, object, read, edit
+  ["user:ana", "north", "report-7", true, true],
+  ["user:ana", "south", "report-7", false, true],
+  ["user:ben", "north", "report-7", true, false],
+  ["user:ana", "north", "report-8", false, false],
+];
+for (const [user, domain, report, read, edit] of cases) {
+  assert.equal(await enforcer.enforce(user, domain, report, "read"), read);
+  assert.equal(await enforcer.enforce(user, domain, report, "edit"), edit);
+}
+
+enforcer.enableAutoSave(false);
+assert.equal(await enforcer.removeGroupingPolicy("user:ben", "role:editor", "north"), true);
+assert.equal(await enforcer.enforce("user:ben", "north", "report-7", "read"), false);
+assert.equal(await enforcer.enforce("user:ben", "north", "report-7", "edit"), false);
+```
+
+The `g` rows link Ana to editor and editor to reader in north. The first `p` row grants reader
+access to that report. In south the second link is absent, and the north policy cannot match a
+south request. The prefixes `user:` and `role:` are application conventions that distinguish
+[people from roles](https://casbin.apache.org/docs/rbac/) in these string values.
+
+The [policy effect](https://casbin.apache.org/docs/syntax-for-models/) requires an allow and no
+matching deny. Ben's hold therefore takes precedence over his editor grant. Check your own model
+before using this mapping.
+
+| If your Casbin model uses | Case to replay |
+| --- | --- |
+| `some(where (p.eft == allow))` | Both an allow and a deny match. The allow suffices in this model. Rolebook denies. |
+| `!some(where (p.eft == deny))` alone | Nothing matches. The expression permits the request. Rolebook needs a grant. |
+| `priority(p.eft) \|\| deny` | A higher-priority allow beats a deny. Reordering Rolebook rules cannot reproduce that exception. |
+| Path patterns or custom functions | Try sibling objects, near matches and another domain. Establish the exact set of resources the matcher covers. |
+
+## Keep the permission on one report
+
+The `p` rows name a particular object. An assignment on the tenant with `appliesTo: "descendants"`
+would also reach `report-8` if the rules had no object restriction. Here, use `self` on the named
+report. Preserve the difference between the two editors with two role definitions.
+
+```ts title="report.ts" group=report
+import assert from "node:assert/strict";
+import { createAuthorizer, definePolicy, trustedResource } from "@rolebook/core";
+
+const policy = definePolicy({
+  resources: {
+    tenant: { actions: ["read"] },
+    report: { parent: "tenant", actions: ["read", "edit"] },
+  },
+  roles: {
+    reader: {
+      scope: "report",
+      rules: [{ effect: "allow", permission: "report:read" }],
+    },
+    editor: {
+      scope: "report",
+      inherits: ["reader"],
+      rules: [{ effect: "allow", permission: "report:edit" }],
+    },
+    edit_only: {
+      scope: "report",
+      rules: [{ effect: "allow", permission: "report:edit" }],
+    },
+    hold: {
+      scope: "report",
+      rules: [{ effect: "deny", permission: "report:edit" }],
+    },
+  },
+});
+const authorizer = createAuthorizer(policy);
+```
+
+[Inheritance](/docs/roles-and-scopes#inheritance) includes every rule of the base role at the same
+scope. It works here because north grants read and edit on the same report. If reader covered a
+different set of reports, you would have to resolve those grants separately. For a changing
+hierarchy, recompute affected assignments whenever a role link or permission changes.
+
+## Resolve the domain and object together
+
+The north editor already includes reader. Ben keeps a separate hold so removing it restores his
+edit access. These rows are the reviewed projection of this model's links and permissions.
+
+**A `self` assignment matches the resource's type and ID.** Both tenants call their report
+`report-7`. Encode the pair unambiguously and preflight **every serialized ID before import**.
+Core [limits each ID](/docs/limits#bindings-and-requests) to 128 UTF-16 code units. Count the
+entire string, including brackets, quotes and escapes. Two valid components can exceed the
+limit together.
+
+```ts group=report
+type Grant = [user: string, tenant: string, report: string, role: keyof typeof policy.roles];
+
+const grants: Grant[] = [
+  ["user:ana", "north", "report-7", "editor"],
+  ["user:ana", "south", "report-7", "edit_only"],
+  ["user:ben", "north", "report-7", "editor"],
+  ["user:ben", "north", "report-7", "hold"],
+];
+
+function reportRef(tenant: string, localId: string) {
+  const id = JSON.stringify([tenant, localId]);
+  if (id.length > 128) throw new RangeError("Report needs a shorter key");
+  return { type: "report", id };
+}
+
+const projected = grants.map(([user, tenant, report, role]) => ({
+  user, tenant, role, resource: reportRef(tenant, report),
+}));
+
+function bindUser(user: string, tenant: string, snapshot = projected) {
+  const subject = { type: "user", id: user };
+  const rows = snapshot.filter((row) => row.user === user && row.tenant === tenant);
+  return authorizer.bind({
+    subject,
+    assignments: rows.map(({ resource, role }) => ({
+      subject, role, scope: { resource, appliesTo: "self" as const },
+    })),
+  });
+}
+
+function storedReport(tenant: string, localId: string) {
+  return trustedResource(reportRef(tenant, localId), [{ type: "tenant", id: tenant }]);
+}
+```
+
+If any key is too long, stop the import. Use an existing globally unique report ID or persist a
+stable, globally unique surrogate for each tenant and local ID pair. Enforce uniqueness in both
+directions and use the same mapping for assignments and resource loads. **Never truncate a key.**
+Check user and tenant IDs against their own limits too.
+
+In production, authenticate the actor, verify tenant membership and query assignments by tenant
+and actor. Load the report by tenant and local ID, then take its parent from the stored row. A
+[trusted resource](/docs/trusted-resources) cannot verify that a database lookup used the correct
+tenant. Reject missing rows, ambiguous mappings and incomplete reads. Never drop a deny to fit a
+[binding limit](/docs/limits).
+
+## Test the domain boundary and the hold
+
+```ts group=report
+// The JSON wrapper and "north" take 12 units. The final character takes two.
+const localId = "x".repeat(114) + "📄";
+assert.equal(storedReport("north", localId).ref.id.length, 128);
+assert.equal(JSON.stringify(["north", localId + "x"]).length, 129);
+assert.throws(() => reportRef("north", localId + "x"), RangeError);
+
+const north = bindUser("user:ana", "north");
+const south = bindUser("user:ana", "south");
+const ben = bindUser("user:ben", "north");
+const n7 = storedReport("north", "report-7");
+const s7 = storedReport("south", "report-7");
+const revoked = projected.filter((row) =>
+  !(row.user === "user:ben" && row.tenant === "north" && row.role === "editor")
+);
+
+const cases = [
+  // Binding, report, read, edit
+  [north, n7, "ALLOWED", "ALLOWED"],
+  [south, s7, "NOT_GRANTED", "ALLOWED"],
+  [ben, n7, "ALLOWED", "EXPLICIT_DENY"],
+  [north, storedReport("north", "report-8"), "NOT_GRANTED", "NOT_GRANTED"],
+  [bindUser("user:ben", "north", revoked), n7, "NOT_GRANTED", "EXPLICIT_DENY"],
+  [north, s7, "NOT_GRANTED", "NOT_GRANTED"],
+] as const;
+
+for (const [auth, resource, read, edit] of cases) {
+  assert.equal(auth.check({ resource, permission: "report:read" }).code, read);
+  assert.equal(auth.check({ resource, permission: "report:edit" }).code, edit);
+}
+```
+
+Run both sets of assertions from the directory containing the model and policy.
+
+```bash
+node check.mjs && bun report.ts
+```
+
+Ben loses inherited read access and keeps the edit block in both engines. The last row tests
+a Rolebook binding in isolation. Ana's north assignment cannot authorize the south report.
+Casbin would evaluate her south membership for a south request. Separately test that the app
+rejects a tenant mismatch before either check.
+
+## Cut over without losing revocations
+
+1. Snapshot the model, `p` and `g` rows and external role data together. Record the source revision,
+   the corresponding Rolebook policy build and the revision of the projected assignments.
+   Reconcile additions and removals. **Activate the matching policy and assignment revisions
+   together.** A new role definition with old assignments can restore revoked access.
+   [`@rolebook/migrate`](/docs/migrate) can plan self-only role rows after you resolve the model
+   into assignments. The matcher and effect still need your review.
+2. Keep Casbin enforcing. Compare each real request with Rolebook at the same revision and time.
+   Investigate additional grants first. Separate stale inputs and errors from genuine disagreements.
+   Use opaque references in the comparison log. Exercise a policy change as well as a membership
+   change, including removal of the hold.
+3. Switch one tenant once the differences are resolved and revocations reach both paths. Keep
+   Casbin current. Before switching back, verify the revision **loaded by each serving enforcer**
+   against the authoritative revision and replay recent revocations. An up-to-date policy store
+   alone cannot prove what an enforcer loaded. If either path lags, pause the rollout and block
+   affected operations until it catches up. Never retry a denial through the other engine.
