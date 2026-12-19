@@ -161,7 +161,10 @@ the lockfile after changing a declared range.
 
 For Better Auth, `init` preserves an existing `@rolebook/sharing-sqlite` `^1.2.0` worker setup.
 For example, the adapter and `@rolebook/better-auth` can both be 1.2.1 with CLI 1.1.0
-declared in the project. The installed peers must accept that adapter. The plan reminds
+declared in the project. If the app declares `@rolebook/better-auth` and uses a compatible
+1.2.x adapter installed by the workspace root, `init` plans to add `^1.2.0` to the app.
+A range that permits stable 1.2.x and only prereleases of 2.x also keeps the worker setup.
+The installed peers must accept that adapter. The plan reminds
 you to check the lockfile and upgrade the packages together. The recipe never passes a
 shared database handle to an executor.
 
@@ -171,12 +174,13 @@ files or running the package manager.
 - Each declaration must be a string. Every version range must allow a stable 2.x release.
   Both `^2.0.0` and `^1.0.0 || ^2.0.0` work. Neither `^1.2.0` nor
   `>=2.1.0-rc.1 <2.1.0` qualifies. An alias such as `npm:@rolebook/sharing-sqlite@^1`
-  is checked against its inner range. A malformed comparator such as `^2.0.0 banana`
-  stops the command.
+  is checked against its inner range, including when written with `NPM:` or a different
+  target name. Invalid selectors such as `^2.0.0 banana` and `2.0.0=2.0.1` stop the command.
 - Starting at `src/authz` or `lib/authz`, the CLI looks up the nearest installed copy in
   `node_modules`. This includes nested and hoisted copies, even if the project has no declaration.
   If a copy exists, its `package.json` must give a readable, stable 2.x version.
-- A tag, Git URL, `workspace:*` or file path alone cannot tell the CLI which version will load.
+- A tag, Git URL, `workspace:*` or directory path such as `vendor/sqlite adapter` alone
+  cannot tell the CLI which version will load.
   The installed copy decides. If there is none, `init` keeps the declaration and adds a note
   to check that it resolves to 2.x.
 

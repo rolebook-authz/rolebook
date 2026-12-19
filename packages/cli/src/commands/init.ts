@@ -537,16 +537,58 @@ async function checkPostgresPeers(root: string, manifest: Manifest, pins: readon
 const SQLITE_ADAPTER = "@rolebook/sharing-sqlite";
 const LIBSQL_CLIENT = "@libsql/client";
 
+type Semver = typeof import("semver");
+
+// A normalized registry range, undefined for a source needing an installed
+// version, or null for a malformed selector. npm: aliases have registry targets.
+function sqliteSelector(semver: Semver, spec: string): string | undefined | null {
+	let target = spec.trim();
+	if (/^npm:/i.test(target)) {
+		const alias = /^npm:(?:@[\w.-]+\/)?[\w.-]+(?:@(.*))?$/i.exec(target);
+		if (!alias) return null;
+		target = alias[1]?.trim() ?? "*";
+	} else if (
+		/[/\\]/.test(target) ||
+		/^[a-z][a-z+.-]*:/i.test(target) ||
+		/\.(tgz|tar|tar\.gz)$/i.test(target)
+	) {
+		// Directory components can contain spaces. File, workspace and hosted
+		// references cannot tell us which version the generated imports will see.
+		return undefined;
+	}
+	const range = semver.validRange(target);
+	if (range !== null) return range;
+	// npm registry tags must survive encodeURIComponent unchanged.
+	return /^[a-z0-9_.!~*'()-]+$/i.test(target) ? undefined : null;
+}
+
+// Intersecting intervals can contain only prereleases or no version at all.
+// Test the first possible stable release in each normalized alternative.
+function allowsStable(semver: Semver, range: string, constraint: string) {
+	return range.split("||").some((branch) => {
+		const combined = `${branch} ${constraint}`;
+		const first = semver.minVersion(combined);
+		return (
+			first !== null && semver.satisfies(`${first.major}.${first.minor}.${first.patch}`, combined)
+		);
+	});
+}
+
 // Better Auth already used the worker in 1.2. Keep that setup when the project
 // selects it. A new install, including an unpinned choice of either major, uses 2.x.
 async function usesExistingWorker(from: string, manifest: Manifest): Promise<boolean> {
-	const spec = everyDeclaredDependency(manifest)[SQLITE_ADAPTER];
-	if (!spec) return false;
+	const declared = everyDeclaredDependency(manifest);
+	const spec = declared[SQLITE_ADAPTER];
 	const { default: semver } = await import("semver");
 	const installed = (await installedManifest(from, SQLITE_ADAPTER))?.manifest.version;
-	if (typeof installed === "string") return semver.satisfies(installed, "^1.2.0");
-	const range = semver.validRange(spec.trim().replace(/^npm:@rolebook\/sharing-sqlite@/, ""));
-	return !!range && semver.intersects(range, "^1.2.0") && !semver.intersects(range, "^2.0.0");
+	if (typeof installed === "string")
+		return (
+			(spec !== undefined || Object.hasOwn(declared, "@rolebook/better-auth")) &&
+			semver.satisfies(installed, "^1.2.0")
+		);
+	if (!spec) return false;
+	const range = sqliteSelector(semver, spec);
+	return !!range && allowsStable(semver, range, "^1.2.0") && !allowsStable(semver, range, "^2.0.0");
 }
 
 // Adding a peer can leave an older release installed even when its range permits an upgrade.
@@ -585,17 +627,6 @@ async function checkSqlitePackage(
 		);
 	const unread: string[] = [];
 	const { default: semver } = await import("semver");
-	// Intersecting intervals can contain only prereleases or no version at all. Test the
-	// first possible stable release in each normalized alternative (including hyphen ranges).
-	const allowsStable = (range: string, constraint: string) =>
-		range.split("||").some((branch) => {
-			const combined = `${branch} ${constraint}`;
-			const first = semver.minVersion(combined);
-			return (
-				first !== null && semver.satisfies(`${first.major}.${first.minor}.${first.patch}`, combined)
-			);
-		});
-	const alias = `npm:${name}@`;
 	for (const section of [
 		"dependencies",
 		"devDependencies",
@@ -610,20 +641,14 @@ async function checkSqlitePackage(
 		declared = true;
 		const spec = entries[name];
 		if (typeof spec !== "string") throw invalid(`${section} must specify ${name} as a string.`);
-		const trimmed = spec.trim();
-		const target = trimmed.startsWith(alias) ? trimmed.slice(alias.length) : trimmed;
-		const range = semver.validRange(target);
-		if (range === null) {
-			// Paths and source URLs may contain spaces or comparator characters.
-			// A dist-tag is a single token, never a comparator or a union.
-			const source = /^(?:[a-z][a-z+.-]*:|[.~]?[\\/]|\.\.[\\/]|git@)/i.test(target);
-			if (!source && (/^[~^<>=]/.test(target) || /[\s|<>]/.test(target)))
-				throw invalid(`Invalid version range for ${name} in ${section} (${spec}).`);
+		const range = sqliteSelector(semver, spec);
+		if (range === null) throw invalid(`Invalid version range for ${name} in ${section} (${spec}).`);
+		if (range === undefined) {
 			unread.push(spec);
 			continue;
 		}
-		if (!allowsStable(range, accepted)) throw refuse(spec);
-		if (name === SQLITE_ADAPTER && allowsStable(range, "^1.0.0")) allowsOldAdapter = true;
+		if (!allowsStable(semver, range, accepted)) throw refuse(spec);
+		if (name === SQLITE_ADAPTER && allowsStable(semver, range, "^1.0.0")) allowsOldAdapter = true;
 	}
 	// A generated import can resolve an undeclared copy. The client also matters
 	// as an optional peer when the application uses the Bun recipe.
@@ -648,7 +673,7 @@ async function checkSqlitePackage(
 			const peer = copy.peerDependencies?.[SQLITE_ADAPTER];
 			if (peer !== undefined) {
 				const range = typeof peer === "string" ? semver.validRange(peer) : null;
-				if (!range || !allowsStable(range, adapterRange))
+				if (!range || !allowsStable(semver, range, adapterRange))
 					throw new CliError(
 						"INCOMPATIBLE_SHARING_SQLITE",
 						`Cannot scaffold the SQLite executor with ${name}@${installed} installed at ${folder}. Choose a release whose ${SQLITE_ADAPTER} peer accepts stable ${adapterLine} and run init again.`,
@@ -843,7 +868,14 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 
 	const packages = recipePackages(recipe);
 	const sqlite = packages.dependencies.includes(SQLITE_ADAPTER);
-	const ranges = sqlite ? SQLITE_PACKAGE_RANGES : PACKAGE_RANGES;
+	const from = join(root, ...authzParts);
+	const existingWorker =
+		sqlite && recipe.auth === "better-auth" && (await usesExistingWorker(from, manifest));
+	const ranges = existingWorker
+		? { ...SQLITE_PACKAGE_RANGES, [SQLITE_ADAPTER]: "^1.2.0" }
+		: sqlite
+			? SQLITE_PACKAGE_RANGES
+			: PACKAGE_RANGES;
 	let dependencies = await planPackages(root, manifest, packages.dependencies, ranges);
 	const devDependencies = await planPackages(root, manifest, packages.devDependencies, ranges);
 	const notes = [...choices.notes];
@@ -853,7 +885,6 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 		(packages.dependencies.includes("@rolebook/sharing-postgres") ||
 			Object.hasOwn(everyDeclaredDependency(manifest), "@rolebook/sharing-postgres"));
 	if (sqlite) {
-		const from = join(root, ...authzParts);
 		const driver = packages.dependencies.includes(LIBSQL_CLIENT) ? LIBSQL_CLIENT : "bun:sqlite";
 		const other = detection.database.evidence.filter(
 			(name) =>
@@ -862,8 +893,6 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 		notes.push(
 			`${other.length ? `Found ${other.join(", ")}. ` : ""}This recipe uses ${driver}. Use separate connections through the same SQLite library instance for one file in a process. Mixing drivers can return stale data. If your app uses another driver, keep it in a separate process. The Bun stack requires its checked worker.`,
 		);
-		const existingWorker =
-			recipe.auth === "better-auth" && (await usesExistingWorker(from, manifest));
 		if (existingWorker)
 			notes.push(
 				"Keeping the Better Auth worker on @rolebook/sharing-sqlite ^1.2.0. Verify the lockfile and upgrade to @rolebook/sharing-sqlite ^2.0.0 with @rolebook/better-auth ^1.3.0 and @rolebook/cli ^1.2.0. Never pass a shared connection to an executor.",
