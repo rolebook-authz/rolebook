@@ -1,7 +1,7 @@
 {
 	"name": "@rolebook/cli",
 	"mcpName": "io.github.rolebook-authz/rolebook",
-	"version": "1.1.0",
+	"version": "1.2.0",
 	"description": "Set up Rolebook, test authorization policies, preview permission changes and run a local MCP server for coding agents.",
 	"keywords": [
 		"rolebook",
@@ -49,7 +49,7 @@
 		"@rolebook/sharing": "^1.0.0 || ^2.0.0",
 		"@rolebook/core": "^1.0.0",
 		"@rolebook/sharing-postgres": "^1.2.0",
-		"@rolebook/sharing-sqlite": "^1.0.0",
+		"@rolebook/sharing-sqlite": "^1.0.0 || ^2.0.0",
 		"@rolebook/guardrails": "^1.0.0",
 		"@rolebook/migrate": "^1.0.0"
 	},
@@ -76,10 +76,7 @@
 	],
 	"publishConfig": {
 		"access": "public",
-		"provenance": true,
-		"peerDependencies": {
-			"@rolebook/sharing-sqlite": "^1.0.0 || ^2.0.0"
-		}
+		"provenance": true
 	},
 	"peerDependenciesMeta": {
 		"@rolebook/sharing-postgres": {
