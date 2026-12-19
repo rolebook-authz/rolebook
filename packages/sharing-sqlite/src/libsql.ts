@@ -57,31 +57,6 @@ import { boundStatement } from "./statement-input.js";
 const RUNS_OUTSIDE_TRANSACTION = leadingKeywordPattern(["PRAGMA", "VACUUM", "ATTACH", "DETACH"]);
 
 /**
- * Structured SQLite errors that prove `COMMIT` was refused before durability (for example deferred
- * foreign-key violations or lock conflicts) stay as their original errors even when the transaction
- * handle reports `closed === true`. I/O, corruption, protocol, or transport errors stay fail-closed
- * as `SqliteCommitOutcomeUnknownError`.
- */
-const KNOWN_COMMIT_ROLLBACK_CODES = new Set([
-	"SQLITE_BUSY",
-	"SQLITE_LOCKED",
-	"SQLITE_CONSTRAINT",
-	"SQLITE_READONLY",
-	"SQLITE_ERROR",
-	"SQLITE_MISUSE",
-]);
-
-function isKnownCommitRollbackError(error: unknown): boolean {
-	if (typeof error !== "object" || error === null) return false;
-	const candidate = error as { readonly code?: unknown; readonly rawCode?: unknown };
-	if (typeof candidate.code !== "string" || typeof candidate.rawCode !== "number") return false;
-	return (
-		KNOWN_COMMIT_ROLLBACK_CODES.has(candidate.code) ||
-		candidate.code.startsWith("SQLITE_CONSTRAINT_")
-	);
-}
-
-/**
  * libSQL binds every JavaScript number as REAL. Integral numbers are sent as bigint so `LIMIT ?`
  * and INTEGER comparisons see integers.
  */
@@ -173,6 +148,26 @@ export function createLibsqlExecutor(open: () => Client): OwnedLibsqlExecutor {
 		);
 	}
 	const client: unknown = open();
+	if (
+		(typeof client === "object" || typeof client === "function") &&
+		client !== null &&
+		typeof (client as { then?: unknown }).then === "function"
+	) {
+		// An async factory: the client it resolves to is never used, so close it when it arrives.
+		Promise.resolve(client).then(
+			(resolved: unknown) => {
+				try {
+					(resolved as { close?: () => void } | null)?.close?.();
+				} catch {
+					// The refusal below is what the caller needs.
+				}
+			},
+			() => undefined,
+		);
+		throw new SqliteExecutorSourceError(
+			'The function passed to createLibsqlExecutor must return the client itself, not a promise: createClient() is synchronous, so pass () => createClient({ url: "file:app.db" }) without async or await',
+		);
+	}
 	if (typeof client !== "object" || client === null)
 		throw new SqliteExecutorSourceError(
 			"The function passed to createLibsqlExecutor must return a newly created libSQL client",
@@ -233,6 +228,40 @@ function libsqlExecutor(client: Client): OwnedLibsqlExecutor {
 		);
 		return work;
 	};
+	/**
+	 * After SQLITE_BUSY on the idle connection, native libSQL can keep the failed statement
+	 * unfinalized on it, and every later COMMIT there fails with `SQLITE_BUSY: cannot commit
+	 * transaction - SQL statements in progress`. Replace the idle connection: called inside the idle
+	 * turn with no transaction open on it, so no other work of the executor is on it, and detached
+	 * transactions keep their own connections. A replacement that throws leaves the idle connection
+	 * in an unknown state: the cleanup is unconfirmed, and the executor retires (6g).
+	 */
+	const afterBusy = async (error: unknown) => {
+		if (!isBusy(error)) return;
+		try {
+			await client.reconnect();
+		} catch (reconnectError) {
+			throw retire(new SqliteCleanupFailedError(error, reconnectError));
+		}
+	};
+	/**
+	 * Ends the executor's own transaction on the idle connection after a failure (the bare query()
+	 * and the client check). ROLLBACK finding no transaction is SQLite's own rollback; any other
+	 * failing ROLLBACK is unconfirmed cleanup (6d).
+	 */
+	const rollbackIdle = async (error: unknown): Promise<"rolled back" | "already ended"> => {
+		try {
+			await client.execute("ROLLBACK");
+		} catch (rollbackError) {
+			if (isNoTransaction(rollbackError)) {
+				await afterBusy(error);
+				return "already ended";
+			}
+			throw retire(new SqliteCleanupFailedError(error, rollbackError));
+		}
+		await afterBusy(error);
+		return "rolled back";
+	};
 	let verified = false;
 	/**
 	 * Once, before the first statement: a bare query() needs the client's execute() calls to share
@@ -240,6 +269,8 @@ function libsqlExecutor(client: Client): OwnedLibsqlExecutor {
 	 * connection; 0.18 takes a pooled connection per call and rolls back what is open when it is given
 	 * back, so the statement would run outside the transaction. COMMIT finding no transaction right
 	 * after BEGIN shows such a client: it is refused, and the executor retired, before anything runs.
+	 * A COMMIT that fails for another reason rolls back the check's own transaction, so that its
+	 * BEGIN is never taken for someone else's (5d).
 	 */
 	const verifyClient = async () => {
 		if (verified) return;
@@ -257,6 +288,7 @@ function libsqlExecutor(client: Client): OwnedLibsqlExecutor {
 						"createLibsqlExecutor requires @libsql/client >=0.17.0 <0.18.0: this client does not keep a transaction across execute() calls",
 					),
 				);
+			await rollbackIdle(error);
 			throw error;
 		}
 		verified = true;
@@ -265,36 +297,26 @@ function libsqlExecutor(client: Client): OwnedLibsqlExecutor {
 		// Another transaction is open on the client's connection: other code runs transaction
 		// control on it (5d). Rolebook does not end it, and retires.
 		if (isNestedBegin(error)) throw retire(new SqliteForeignTransactionError());
-		// Local libSQL can retain a failed BEGIN statement after SQLITE_BUSY on the idle client
-		// handle. Retire that unused idle connection; active transactions own detached handles,
-		// no callback ran, and no transaction is being replayed.
-		if (isBusy(error)) {
-			try {
-				await client.reconnect();
-			} catch {
-				/* Preserve the BEGIN failure. */
-			}
-		}
+		// A BEGIN refused with SQLITE_BUSY can stay unfinalized on the idle connection.
+		await afterBusy(error);
 		throw error;
 	};
-	/** Begins through client.transaction(), which rolls nothing back when BEGIN is refused. */
-	const begin = async (mode: "write" | "deferred"): Promise<LibsqlTransaction> => {
-		// In 0.17.4, client.transaction() runs BEGIN and detaches the connection synchronously,
-		// within the call: the call is made in turn with the other idle-connection work, and its
-		// promise is awaited after that turn ends.
-		let started: Promise<LibsqlTransaction> | undefined;
-		await onIdleConnection(async () => {
+	/**
+	 * Begins through client.transaction(), which rolls nothing back when BEGIN is refused. In 0.17.4
+	 * it runs BEGIN and detaches the connection within the call; the refusal, and the replacement
+	 * of the idle connection after a busy BEGIN, are handled inside the same idle turn, so no bare
+	 * query() is on the idle connection when it is replaced.
+	 */
+	const begin = (mode: "write" | "deferred"): Promise<LibsqlTransaction> =>
+		onIdleConnection(async () => {
 			assertUsable();
 			await verifyClient();
-			started = client.transaction(mode);
-			started.catch(() => undefined);
+			try {
+				return await client.transaction(mode);
+			} catch (error) {
+				return refusedBegin(error);
+			}
 		});
-		try {
-			return await (started as Promise<LibsqlTransaction>);
-		} catch (error) {
-			return refusedBegin(error);
-		}
-	};
 	/**
 	 * A bare query(): BEGIN DEFERRED, the schema read, the statement and COMMIT on the client's idle
 	 * connection, which keeps per-connection state (TEMP objects) as the client's own statements do.
@@ -316,33 +338,22 @@ function libsqlExecutor(client: Client): OwnedLibsqlExecutor {
 				await client.execute(SCHEMA_SNAPSHOT_SQL);
 				resultSet = await client.execute(statement(sql, values));
 			} catch (error) {
-				try {
-					await client.execute("ROLLBACK");
-				} catch (rollbackError) {
-					// SQLite rolled back by itself as the statement failed (6c): its error stands.
-					if (isNoTransaction(rollbackError)) throw error;
-					throw retire(new SqliteCleanupFailedError(error, rollbackError));
-				}
+				// Rolled back, or SQLite rolled back by itself as the statement failed (6c): either way
+				// the statement's error stands. After SQLITE_BUSY the idle connection is replaced.
+				await rollbackIdle(error);
 				throw error;
 			}
 			try {
 				await client.execute("COMMIT");
 			} catch (error) {
-				try {
-					await client.execute("ROLLBACK");
-				} catch (rollbackError) {
-					if (!isNoTransaction(rollbackError))
-						throw retire(new SqliteCleanupFailedError(error, rollbackError));
-					// Every statement succeeded, so SQLite did not roll back by itself: other code
-					// ended the transaction before this COMMIT (5b), and the statements may have run
-					// outside it.
-					if (isNoTransaction(error)) throw retire(new SqliteTransactionEndedError(error));
-					// The COMMIT ended the transaction: refused before durability, or unknown.
-					if (isKnownCommitRollbackError(error)) throw error;
-					throw new SqliteCommitOutcomeUnknownError(error);
-				}
 				// Still open after a failed COMMIT (for example SQLITE_BUSY): rolled back; retryable.
-				throw error;
+				if ((await rollbackIdle(error)) === "rolled back") throw error;
+				// Every statement succeeded, so SQLite did not roll back by itself: other code
+				// ended the transaction before this COMMIT (5b), and the statements may have run
+				// outside it.
+				if (isNoTransaction(error)) throw retire(new SqliteTransactionEndedError(error));
+				// The COMMIT ended the transaction: it may or may not be saved (6c), as on bun:sqlite.
+				throw new SqliteCommitOutcomeUnknownError(error);
 			}
 			return result<TRow>(resultSet);
 		});
@@ -377,16 +388,33 @@ function libsqlExecutor(client: Client): OwnedLibsqlExecutor {
 				return { readError };
 			}
 		};
+		/**
+		 * Set within the call that ran a statement after which the transaction is gone: SQLite rolled it
+		 * back as that statement failed (6c; transaction control never reaches it). Resolves to the
+		 * statement's error, which a sibling query issued in the same tick reports instead of reading
+		 * the state again and taking SQLite's rollback for other code's (6b).
+		 */
+		let dying: Promise<unknown> | undefined;
 		const own = async <TRow extends SqlRow>(sql: string, values: readonly SqlValue[]) => {
 			if (ended) throw ended.error;
+			if (dying) throw die(await dying);
 			const before = readState();
 			if ("readError" in before)
 				throw end(new SqliteTransactionStateUnknownError(before.readError));
 			if (!before.value) throw end(new SqliteTransactionEndedError());
+			// In 0.17.4 execute() runs the statement within the call, so this read is immediately after
+			// it, with nothing awaited in between (6c): a sibling query issued in the same tick cannot
+			// see SQLite's own rollback before this statement does.
+			const executing = transaction.execute(statement(sql, values));
+			const after = readState();
+			if (!("readError" in after) && !after.value)
+				dying ??= executing.then(
+					() => new Error("The libSQL transaction ended during a statement"),
+					(error: unknown) => error,
+				);
 			try {
-				return result<TRow>(await transaction.execute(statement(sql, values)));
+				return result<TRow>(await executing);
 			} catch (error) {
-				const after = readState();
 				if ("readError" in after)
 					throw end(new SqliteCleanupFailedError(error, undefined, after.readError));
 				// The statement failed and SQLite rolled the transaction back by itself: the
@@ -453,12 +481,8 @@ function libsqlExecutor(client: Client): OwnedLibsqlExecutor {
 			if (committing) {
 				if ("readError" in state)
 					throw end(new SqliteCommitOutcomeUnknownError(error, state.readError));
-				// The COMMIT ended the transaction. A structured refusal before durability (deferred
-				// foreign keys, a lock) is SQLite's own rollback; anything else may or may not be saved.
-				if (!state.value) {
-					if (isKnownCommitRollbackError(error)) throw error;
-					throw new SqliteCommitOutcomeUnknownError(error);
-				}
+				// The COMMIT ended the transaction: it may or may not be saved (6c), as on bun:sqlite.
+				if (!state.value) throw new SqliteCommitOutcomeUnknownError(error);
 			} else if ("readError" in state) {
 				throw end(new SqliteCleanupFailedError(error, undefined, state.readError));
 			}
@@ -509,7 +533,13 @@ function libsqlExecutor(client: Client): OwnedLibsqlExecutor {
 					onIdleConnection(async () => {
 						assertUsable();
 						await verifyClient();
-						return result<TRow>(await client.execute(statement(sql, bound)));
+						try {
+							return result<TRow>(await client.execute(statement(sql, bound)));
+						} catch (error) {
+							// No transaction is open here; a busy statement can stay on the idle connection.
+							await afterBusy(error);
+							throw error;
+						}
 					}),
 				);
 			}
