@@ -2665,15 +2665,25 @@ ALTER TABLE item_new RENAME TO item`);
 		await expectOutsideTransaction(executor);
 	});
 
+	// Only the first-use checks run on the client's idle connection in these rollback tests.
+	async function verifyFileConnection(sql: string) {
+		if (sql === "PRAGMA database_list")
+			return {
+				columns: ["seq", "name", "file"],
+				rows: [{ seq: 0, name: "main", file: "/fixture.db" }],
+				rowsAffected: 0,
+			};
+		if (sql !== "BEGIN DEFERRED" && sql !== "COMMIT")
+			throw new Error(`Unexpected idle connection statement: ${sql}`);
+		return { columns: [], rows: [], rowsAffected: 0 };
+	}
+
 	test("the libSQL executor reports a failed ROLLBACK as SqliteCleanupFailedError, sends nothing more and retires (6d)", async () => {
 		const original = new Error("operation failed");
 		let closed = false;
 		const client = {
 			protocol: "file",
-			// The client's own connection keeps a transaction across execute() calls, as in 0.17.
-			async execute() {
-				return { columns: [], rows: [], rowsAffected: 0 };
-			},
+			execute: verifyFileConnection,
 			async transaction() {
 				return {
 					get closed() {
@@ -2721,10 +2731,7 @@ ALTER TABLE item_new RENAME TO item`);
 		const cleanup: string[] = [];
 		const client = {
 			protocol: "file",
-			// The client's own connection keeps a transaction across execute() calls, as in 0.17.
-			async execute() {
-				return { columns: [], rows: [], rowsAffected: 0 };
-			},
+			execute: verifyFileConnection,
 			async transaction() {
 				return {
 					// The failed ROLLBACK leaves the connection in its transaction, so libSQL's close()
@@ -2892,7 +2899,8 @@ describe("libSQL executor", () => {
 	test("guards transaction scope and behavior", async () => {
 		// FAULT INJECTION: the test keeps the client to hand it to a second executor inside a
 		// transaction, which an application must not do.
-		const client = createClient({ url: ":memory:" });
+		const directory = temporaryDirectory();
+		const client = createClient({ url: `file:${join(directory.path, "scope.db")}` });
 		const executor = createLibsqlExecutor(() => client);
 		try {
 			let leaked: ParameterizedSqliteExecutor | undefined;
@@ -2926,6 +2934,7 @@ describe("libSQL executor", () => {
 			).resolves.toEqual({ rows: [{ whole: "integer", fraction: "real" }], rowCount: 1 });
 		} finally {
 			await executor.close();
+			directory.dispose();
 		}
 	});
 
