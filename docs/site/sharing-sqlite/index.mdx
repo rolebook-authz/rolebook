@@ -439,11 +439,11 @@ runs `ROLLBACK` on the client's connection, which ends a transaction the applica
   `PRAGMA` (`foreign_keys`, `busy_timeout`, `synchronous`), lasts only until the next
   `transaction()`: libSQL detaches the client's connection for that transaction and opens a new one
   for the client afterwards, with libSQL's defaults. The executor also replaces the client's
-  connection after `SQLITE_BUSY` on it. Keep `TEMP` objects inside one transaction. If a
-  setting matters for correctness, configure the connection before `BEGIN` and verify it on the
-  transaction before doing work. A standalone `PRAGMA` cannot guarantee the next transaction
-  gets that connection. Inside a transaction SQLite ignores changes to `foreign_keys` and refuses
-  changes to `synchronous`. Stop if the observed settings are wrong.
+  connection after `SQLITE_BUSY` on it. Keep `TEMP` objects inside one transaction.
+  If a setting matters for correctness, read it through the transaction's `query()` before
+  doing any application work. Throw from the callback if the value is wrong. A standalone
+  `PRAGMA` may run on a different connection. Inside a transaction SQLite ignores changes
+  to `foreign_keys` and refuses changes to `synchronous`.
 
 ### Connections, workers and busy timeouts
 
