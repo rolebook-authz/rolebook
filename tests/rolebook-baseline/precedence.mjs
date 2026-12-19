@@ -21,6 +21,24 @@ const restriction = {
 };
 const engine = createAuthorizer(definePolicy(f.policy));
 const results = { decisions: 0, projections: 0, getterCalls: 0, traceLimit: 0 };
+
+// Report only the origin, even if a malformed match includes extra properties.
+function origin(entry) {
+	const role = entry?.role === "guard" || entry?.role === "reader" ? entry.role : "unknown";
+	const via = entry?.via;
+	if (via === undefined) return `${role}/direct`;
+	return via?.type === group.type && via.id === group.id ? `${role}/team:g` : `${role}/other`;
+}
+
+function checkOrigin(locator, actual, expected) {
+	try {
+		assert.deepEqual(actual, expected);
+	} catch {
+		console.error(`${locator} expected ${origin(expected)} observed ${origin(actual)}`);
+		process.exit(1);
+	}
+}
+
 for (const assignments of [
 	[grant, restriction],
 	[restriction, grant],
@@ -54,9 +72,24 @@ for (const assignments of [
 				},
 			);
 		} else enforced = auth.enforce(request);
-		for (const actual of [auth.check(request), enforced, explain]) {
+		const locator = `${test.name}/${assignments[0].role}-first`;
+		for (const [method, actual] of Object.entries({
+			check: auth.check(request),
+			enforce: enforced,
+			explain,
+		})) {
+			checkOrigin(`${locator}/${method}`, actual.matched, expected.matched);
 			for (const key of Object.keys(expected))
-				assert.deepEqual(actual[key], expected[key], `${test.name} ${key}`);
+				if (key !== "matched") assert.deepEqual(actual[key], expected[key], `${test.name} ${key}`);
+		}
+		for (const [index, item] of test.trace.entries()) {
+			const [role] = item.split(":");
+			const entry = explain.trace[index];
+			checkOrigin(
+				`${locator}/trace/${index}`,
+				{ role: entry?.role, via: entry?.via },
+				{ role, via: role === "guard" ? group : undefined },
+			);
 		}
 		assert.deepEqual(
 			explain.trace.map((t) => `${t.role}:${t.details.reasonCode}`),
