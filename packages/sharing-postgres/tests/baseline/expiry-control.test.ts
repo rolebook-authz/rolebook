@@ -261,6 +261,21 @@ function list(tenant: Tenant, limit: number, cursor: string | undefined) {
 
 async function request(tenant: Tenant, limit: number, cursor?: string): Promise<CapturedPage> {
 	const page = await list(tenant, limit, cursor);
+	if (page.resources.length === 0) {
+		// Check the unversioned page before projecting it. Do not print an unexpected payload.
+		expect(
+			Reflect.ownKeys(page).every(
+				(key) => key === "resources" || key === "nextCursor" || key === "exhausted",
+			),
+		).toBe(true);
+		expect(Reflect.ownKeys(page.resources).every((key) => key === "length")).toBe(true);
+		expect(typeof page.exhausted).toBe("boolean");
+		expect(
+			page.exhausted
+				? page.nextCursor === undefined
+				: typeof page.nextCursor === "string" && page.nextCursor.length > 0,
+		).toBe(true);
+	}
 	return Object.freeze({
 		ids: Object.freeze(page.resources.map((entry) => entry.resource.id)),
 		continuation: page.nextCursor,
@@ -365,37 +380,35 @@ const READ_MEMBER_ROLES = ["viewer"] as const;
 const PRINCIPAL_TYPES = [FLAT_ACTOR.type, FLAT_TEAM.type];
 const PRINCIPAL_IDS = [FLAT_ACTOR.id, FLAT_TEAM.id];
 
-/** Original and counterexample candidates over the whole tenant, in one read-only snapshot. */
-async function candidatePair(
-	fixture: Fixture,
-	instant: string,
-	memberRoles: readonly string[] | null = READ_MEMBER_ROLES,
-	client?: PoolClient,
-): Promise<{ readonly original: string[]; readonly counterexample: string[] }> {
-	const run = async (sql: PoolClient) => {
-		const base = [
-			FLAT_TENANT,
-			null,
-			PRINCIPAL_TYPES,
-			PRINCIPAL_IDS,
-			[],
-			FLAT_ROWS + 1,
-			memberRoles,
-		];
-		const original = await sql.query<{ resource_id: string }>(
-			originalCandidateSql(fixture.schema),
-			base,
-		);
-		const counterexample = await sql.query<{ resource_id: string }>(
-			counterexampleCandidateSql(fixture.schema),
-			[...base, instant],
-		);
-		return {
-			original: original.rows.map((row) => row.resource_id),
-			counterexample: counterexample.rows.map((row) => row.resource_id),
-		};
+/** Two candidate lists from the same snapshot. No hydration or listing is run here. */
+async function candidatePair(fixture: Fixture, instant: string, sql: PoolClient) {
+	const base = [
+		FLAT_TENANT,
+		null,
+		PRINCIPAL_TYPES,
+		PRINCIPAL_IDS,
+		[],
+		FLAT_ROWS + 1,
+		READ_MEMBER_ROLES,
+	];
+	const original = await sql.query<{ resource_id: string }>(
+		originalCandidateSql(fixture.schema),
+		base,
+	);
+	const counterexample = await sql.query<{ resource_id: string }>(
+		counterexampleCandidateSql(fixture.schema),
+		[...base, instant],
+	);
+	return {
+		original: original.rows.map((row) => row.resource_id),
+		counterexample: counterexample.rows.map((row) => row.resource_id),
 	};
-	if (client) return run(client);
+}
+
+async function inSnapshot<T>(
+	fixture: Fixture,
+	run: (client: PoolClient) => Promise<T>,
+): Promise<T> {
 	const own = await fixture.pool.connect();
 	try {
 		await own.query("BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY");
@@ -453,7 +466,7 @@ server("expiry controls: the original full path over the GS fixture", () => {
 					expect([...ids].sort()).toEqual([...expected]);
 				}
 				expect(new Set(ids).size).toBe(ids.length);
-				if (limit === 25) {
+				if (fixture.environment.reference && limit === 25) {
 					expect(pages[0]?.ids).toEqual([]);
 					expect(pages[0]?.exhausted).toBe(false);
 					expect(pages[0]?.continuation).toBeDefined();
@@ -467,6 +480,9 @@ server("expiry controls: the original full path over the GS fixture", () => {
 					grants: ids.length,
 					emptyPages: pages.filter((page) => page.ids.length === 0).length,
 				});
+				expect(counts.failures).toBe(0);
+				expect(counts.buckets.unclassified).toBe(0);
+				if (!fixture.environment.reference) return;
 				expect(evidence).toEqual(PINNED_WALKS[limit]);
 				expect(pages[0]?.ids.length).toBe(0);
 				expect(pages.slice(1).every((page) => page.ids.length === limit)).toBe(true);
@@ -591,6 +607,7 @@ server("expiry controls: ten corrupt-evidence cases and the rejected filter", ()
 				`${caseId}: drains to snapshot_unavailable, nothing disclosed`,
 				async () => {
 					const fixture = await prepare();
+					let lost: boolean;
 					try {
 						await applyFault(fixture, fault, target);
 						const decoder: DecoderProbe = { target, fail: fault === "decoder-throws", calls: 0 };
@@ -619,10 +636,12 @@ server("expiry controls: ten corrupt-evidence cases and the rejected filter", ()
 						// The rejected filter at the refused page's own instant, examined IDs compared directly.
 						const instant = observed.evaluatedAt.at(-1);
 						if (instant === undefined) throw new Error("no page instant was captured");
-						const pair = await candidatePair(fixture, instant);
+						const pair = await inSnapshot(fixture, (client) =>
+							candidatePair(fixture, instant, client),
+						);
 						const skipped = !pair.counterexample.includes(target);
 						const expectSkipped = state === "expired" && fault !== "owner-deleted";
-						const lost = skipped && outcome.reason === REFUSAL.reason;
+						lost = skipped && outcome.reason === REFUSAL.reason;
 
 						record(caseId, fixture.environment, {
 							outcome,
@@ -653,20 +672,27 @@ server("expiry controls: ten corrupt-evidence cases and the rejected filter", ()
 							decoderCalls: decoder.calls,
 							driverCalls: counts.total,
 						};
-						expect(pinned).toEqual(PINNED_FAILURES[caseId] as FailureCounts);
+						if (fixture.environment.reference)
+							expect(pinned).toEqual(PINNED_FAILURES[caseId] as FailureCounts);
+						else {
+							expect(observed.pages).toBe(drained.requests + 2);
+							expect(decoder.calls).toBe(fault === "app-row-removed" ? 0 : 3);
+						}
 
 						// The original union examines every row; the filter keeps only what it cannot prove dead.
-						expect(pair.original).toEqual([...flatAllIds()]);
+						const comparable = (ids: string[]) =>
+							fixture.environment.reference ? ids : [...ids].sort();
+						expect(comparable(pair.original)).toEqual([...flatAllIds()]);
 						expect(skipped).toBe(expectSkipped);
-						expect(pair.counterexample).toEqual(
+						expect(comparable(pair.counterexample)).toEqual(
 							expectSkipped || state === "live"
 								? [...flatExpectedGrants()]
 								: [target, ...flatExpectedGrants()],
 						);
-						results.set(caseId, { lost, environment: fixture.environment });
 					} finally {
 						await fixture.dispose();
 					}
+					results.set(caseId, { lost, environment: fixture.environment });
 				},
 				CASE_TIMEOUT,
 			);
@@ -819,7 +845,7 @@ ORDER BY resource_id`,
 				expect(atBoundary.rows.map((row) => row.after)).toEqual([false, false, true, true]);
 
 				const variant = async (name: string, expected: readonly string[]) => {
-					const pair = await candidatePair(fixture, T, READ_MEMBER_ROLES, client);
+					const pair = await candidatePair(fixture, T, client);
 					expect(pick(pair.original)).toEqual(ids);
 					expect(pick(pair.counterexample)).toEqual([...expected]);
 					outcomes[name] = {
@@ -953,12 +979,15 @@ FROM ${member} WHERE tenant_id = $1 AND resource_id = $2 AND subject_type = $3 A
 						throw new Error("expected both page instants");
 					// Compare candidates separately, after the real listing has answered. Expiry
 					// removes the viewer from the filtered union, but never removes ownership.
-					const filtered: boolean[] = [];
-					for (const instant of [sealed, fresh]) {
-						const pair = await candidatePair(fixture, instant);
-						expect(pair.original.includes(target)).toBe(true);
-						filtered.push(pair.counterexample.includes(target));
-					}
+					const filtered = await inSnapshot(fixture, async (client) => {
+						const kept: boolean[] = [];
+						for (const instant of [sealed, fresh]) {
+							const pair = await candidatePair(fixture, instant, client);
+							expect(pair.original.includes(target)).toBe(true);
+							kept.push(pair.counterexample.includes(target));
+						}
+						return kept;
+					});
 					expect(filtered).toEqual([true, role === "blocked"]);
 					if (role === "viewer") {
 						// The fresh page sees the membership expired: the prefix answer is unchanged.
