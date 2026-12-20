@@ -238,7 +238,10 @@ describe("Changesets release plan", () => {
 		const root = writeFixture((directory) => {
 			put(directory, ".", core);
 			put(directory, "packages/cli", cli);
-			writeFileSync(join(directory, "README.md"), "npx @rolebook/cli@1.2.0 init");
+			writeFileSync(
+				join(directory, "README.md"),
+				"npx @rolebook/cli@=1.2.0 init\n@rolebook/core@0.0.1",
+			);
 			writeFileSync(join(directory, "bun.lock"), lockFor(core, [["packages/cli", cli]]));
 			writeFileSync(
 				join(directory, ".changeset/cli-patch.md"),
@@ -247,7 +250,7 @@ describe("Changesets release plan", () => {
 		});
 		try {
 			await expect(prepareRelease(root, join(root, "out"))).rejects.toThrow(
-				"README @rolebook/cli pins 1.2.0, expected 1.2.1",
+				"README @rolebook/cli pins 1.2.0, expected 1.2.1, @rolebook/core pins 0.0.1, expected 4.0.0",
 			);
 			expect(readdirSync(root)).not.toContain("out");
 		} finally {

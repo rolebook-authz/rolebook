@@ -2,7 +2,7 @@
 // include both install commands and versions printed next to package names.
 export function* readmePackages(text: string) {
 	for (const [, name, entry, version, label] of text.matchAll(
-		/(@rolebook\/[\w-]+)(\/[\w/-]+(?:\.[\w/-]+)*)?(?:@([\w-]+(?:\.[\w-]+)*)|`\s+(\d+\.\d+\.\d+))?/g,
+		/(@rolebook\/[\w-]+)(\/[\w/-]+(?:\.[\w/-]+)*)?(?:@(?:=\s*)?v?([\w-]+(?:\.[\w-]+)*)|`\s+(\d+\.\d+\.\d+))?/g,
 	)) {
 		if (name) yield { name, entry, pin: version ?? label };
 	}

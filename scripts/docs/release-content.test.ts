@@ -229,3 +229,22 @@ test("README checks rendered references, published Markdown routes and full expo
 		"Unknown README export: @rolebook/react/admin.json",
 	]);
 });
+
+test("README checks every command, rendered anchor and exact package pin", () => {
+	const source = readFileSync(join(import.meta.dir, "../../README.md"), "utf8");
+	const check = (addition: string) => readmeProblems(`${source}\n\n${addition}\n`);
+	for (const lang of ["", "sh", "zsh"]) {
+		expect(check(`~~~${lang}\nbun ci\nbun examples/acl.ts\n~~~`)).toContain(
+			"Build Core before running README examples",
+		);
+		expect(check(`~~~${lang}\nbun run check && bun run nonexistent\n~~~`).join()).toContain(
+			"nonexistent",
+		);
+	}
+	expect(check("npx @rolebook/cli@=0.0.1 init").join()).toContain("pins 0.0.1");
+	expect(check("https://rolebook.dev/docs/missing-guide").join()).toContain("Broken README link");
+	expect(check("~~~\n## Hidden Heading\n~~~\n\n[More](#hidden-heading)").join()).toContain(
+		"Broken README link",
+	);
+	expect(check("## Duplicate\n\n## Duplicate\n\n[More](#duplicate-1)")).toEqual([]);
+});

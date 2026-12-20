@@ -37,20 +37,37 @@ function linkExists(link: string, text: string): boolean {
 	if (!url.hash) return true;
 	if (!statSync(file).isFile()) return false;
 	const source = file === join(repo, "README.md") ? text : read(file);
-	return [...source.matchAll(/^#{1,6}\s+(.+)$/gm)].some(
-		([, title]) =>
-			title
-				?.trim()
-				.toLowerCase()
-				.replace(/[^\w -]/g, "")
-				.replaceAll(" ", "-") === url.hash.slice(1),
-	);
+	const ids = new Set<string>();
+	let heading = "";
+	new HTMLRewriter()
+		.on("h1,h2,h3,h4,h5,h6", {
+			element(tag) {
+				heading = "";
+				tag.onEndTag(() => {
+					const base = heading
+						.trim()
+						.toLowerCase()
+						.replace(/&(?:amp|lt|gt|quot|#39);/g, "")
+						.replace(/[^\p{L}\p{N}_ -]/gu, "")
+						.replaceAll(" ", "-");
+					let slug = base;
+					for (let n = 1; ids.has(slug); n++) slug = `${base}-${n}`;
+					ids.add(slug);
+				});
+			},
+			text(chunk) {
+				heading += chunk.text;
+			},
+		})
+		.transform(Bun.markdown.html(source));
+	return ids.has(url.hash.slice(1));
 }
 
 function commandsAndLinks(text: string) {
 	const links: string[] = [];
 	const blocks: { shell: boolean; lines: string[] }[] = [];
 	let code = "";
+	let fenced = false;
 	new HTMLRewriter()
 		.on("a[href], img[src], source[srcset]", {
 			element(tag) {
@@ -60,15 +77,25 @@ function commandsAndLinks(text: string) {
 				} else links.push(tag.getAttribute("href") ?? tag.getAttribute("src") ?? "");
 			},
 		})
+		.on("pre", {
+			element(tag) {
+				fenced = true;
+				tag.onEndTag(() => {
+					fenced = false;
+				});
+			},
+		})
 		.on("code", {
 			element(tag) {
 				code = "";
 				const lang = tag.getAttribute("class");
-				if (lang && !/^language-(?:sh|bash|shell)$/.test(lang)) return;
+				if (lang && !/^language-(?:sh|bash|zsh|shell|console)$/.test(lang)) return;
 				tag.onEndTag(() => {
 					blocks.push({
-						shell: !!lang,
-						lines: code.split("\n").map((line) => line.trim().replace(/\s+/g, " ")),
+						shell: fenced,
+						lines: code
+							.split(/\n|&amp;&amp;|&&|\|\||;/)
+							.map((line) => line.trim().replace(/\s+/g, " ")),
 					});
 				});
 			},
@@ -76,7 +103,7 @@ function commandsAndLinks(text: string) {
 				code += chunk.text;
 			},
 		})
-		.transform(Bun.markdown.html(text));
+		.transform(Bun.markdown.html(text, { autolinks: true }));
 	return { links, blocks };
 }
 

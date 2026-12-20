@@ -799,19 +799,22 @@ export async function prepareRelease(source: string, out: string): Promise<Relea
 		loadedStaging = loaded.staging;
 		if (loaded.document.refused)
 			throw new Error(`release plan refused: ${loaded.document.refused}`);
+		// Check the archived README against the versions the release record
+		// will expose, before building or publishing any package.
+		const projected = new Map(
+			loaded.entries.map(
+				({ name, from }) => [name, readManifest(join(baseline, from)).version] as const,
+			),
+		);
+		for (const { name, newVersion } of loaded.document.releases) projected.set(name, newVersion);
+		const pins = readmePinProblems(readFileSync(join(baseline, "README.md"), "utf8"), projected);
+		if (pins.length) throw new Error(`release plan refused: README ${pins.join(", ")}`);
 		if (loaded.document.releases.length === 0) {
 			mkdirSync(output, { recursive: true });
 			const document = { ...loaded.document, sourceCommit };
 			writeJson(join(output, "release-plan.json"), document);
 			return document;
 		}
-		// Check the archived README against the versions the release record
-		// will expose, before building or publishing any package.
-		const pins = readmePinProblems(
-			readFileSync(join(baseline, "README.md"), "utf8"),
-			new Map(loaded.document.releases.map(({ name, newVersion }) => [name, newVersion])),
-		);
-		if (pins.length) throw new Error(`release plan refused: README ${pins.join(", ")}`);
 		const found = await getPackages(loaded.staging);
 		const configResult = await readConfig(loaded.staging, found);
 		if (!configResult.config)
