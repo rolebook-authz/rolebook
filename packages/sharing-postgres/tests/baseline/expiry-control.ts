@@ -108,19 +108,24 @@ export function countingPoolSource(pool: Pool): CountingPoolSource {
 						const bucket = classifyStatement(sql);
 						total += 1;
 						buckets[bucket] += 1;
+						// Every flat hydration starts with an application read. A decoder
+						// may fail later even though all three reads succeeded.
+						if (bucket === "hydration" && /^SELECT \* FROM "[^"]+"\."project" /.test(sql.trim()))
+							hydrationStarts += 1;
+						let result;
 						try {
-							// Every flat hydration starts with exactly one application read. A
-							// decoder may subsequently fail even though all three reads succeeded.
-							if (bucket === "hydration" && /^SELECT \* FROM "[^"]+"\."project" /.test(sql.trim()))
-								hydrationStarts += 1;
-							const result = await client.query(sql, values);
-							rows[bucket] += result.rows.length;
-							return result;
+							result = await client.query(sql, values);
 						} catch (error) {
 							failures += 1;
 							failedBuckets[bucket] += 1;
 							throw error;
 						}
+						// Simple queries may return one result per statement in a single call.
+						const sets: readonly { rows: readonly unknown[] }[] = Array.isArray(result)
+							? result
+							: [result];
+						for (const set of sets) rows[bucket] += set.rows.length;
+						return result;
 					},
 				};
 			},

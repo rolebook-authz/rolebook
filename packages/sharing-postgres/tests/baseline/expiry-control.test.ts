@@ -510,6 +510,32 @@ server("expiry controls: the original full path over the GS fixture", () => {
 		CASE_TIMEOUT,
 	);
 
+	test(
+		"ec.driver: one call can return multiple result sets",
+		async () => {
+			const fixture = await main();
+			const counter = countingPoolSource(fixture.pool);
+			const client = await counter.source.connect();
+			try {
+				const response: unknown = await client.query("SELECT 1 AS n; SELECT 2 AS n", []);
+				expect(response).toMatchObject([{ rows: [{ n: 1 }] }, { rows: [{ n: 2 }] }]);
+				const counts = counter.counts();
+				expect(counts.total).toBe(1);
+				expect(bucketSum(counts)).toBe(1);
+				expect(counts.rows.unclassified).toBe(2);
+				expect(counts.failures).toBe(0);
+				record("ec.driver", fixture.environment, {
+					calls: counts.total,
+					rows: counts.rows.unclassified,
+					failures: counts.failures,
+				});
+			} finally {
+				client.release();
+			}
+		},
+		CASE_TIMEOUT,
+	);
+
 	for (const limit of [25, 100] as const) {
 		test(
 			`ec.original.limit-${limit}: the ordered 10,000 live grants, counts pinned`,
