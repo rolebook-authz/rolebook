@@ -8,7 +8,10 @@ const standaloneSpecifier = new RegExp(`^${specifierPattern.source}$`);
 export function* readmePackages(markdown: string) {
 	// Strip emphasis and link delimiters without stripping characters from
 	// npm tags inside code. Keep block boundaries and inline version labels.
-	const line = (body: string) => `\n${body}\n`;
+	// Soft wraps may separate a label from its package. Separate cells,
+	// blocks and intervening code spans must end the current scan.
+	const boundary = "\0";
+	const line = (body: string) => boundary + body + boundary;
 	const commands: string[] = [];
 	const prose = Bun.markdown.render(markdown, {
 		paragraph: line,
@@ -21,16 +24,16 @@ export function* readmePackages(markdown: string) {
 			// before the shell separates arguments. Preserve any indentation.
 			const shell = !meta?.language || /^(sh|bash|zsh|shell|console)$/.test(meta.language);
 			commands.push(shell ? body.replace(/\\\r?\n/g, "") : body);
-			return "\n";
+			return boundary;
 		},
 		codespan(body) {
 			// A package or export may have a version label immediately after the span.
 			if (standaloneSpecifier.test(body)) return `\`${body}\``;
 			commands.push(body);
-			return " ";
+			return boundary;
 		},
 	});
-	yield* scan(prose, true);
+	for (const part of prose.split(boundary)) yield* scan(part, true);
 	for (const block of commands) yield* scan(block, false);
 }
 
@@ -39,7 +42,10 @@ function* scan(text: string, prose: boolean) {
 		const [specifier, name, entry] = match;
 		if (!name) continue;
 		const suffix = text.slice(match.index + specifier.length);
-		let pin = /^`\s+(\d+\.\d+\.\d+)/.exec(suffix)?.[1];
+		const label = /^`\s+(\d[^\s`<>()]+)/.exec(suffix)?.[1];
+		let pin = label
+			? (valid(label.replace(/[.,:?!…。，！？：]+$/u, ""), true) ?? undefined)
+			: undefined;
 		if (suffix.startsWith("@")) {
 			// Only a quoted argument can include spaces. npm-package-arg uses
 			// loose semver for exact versions, including repeated = prefixes.

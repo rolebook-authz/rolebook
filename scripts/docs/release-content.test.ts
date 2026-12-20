@@ -225,6 +225,11 @@ test("README checks rendered references, published Markdown routes and full expo
 		expect(check(`[Guide](https://rolebook.dev/${route})`)).toHaveLength(1);
 	}
 	expect(check("@rolebook/http/openapi.json")).toEqual([]);
+	for (const gap of ["\n\n", " `init` ", "\n\n## ", "\n\n- "]) {
+		expect(check(`\`@rolebook/cli\`${gap}0.0.1`)).toEqual([]);
+	}
+	expect(check("`@rolebook/cli` 0.0.1.5")).toEqual([]);
+	expect(check("`@rolebook/http/openapi.json`\n0.0.1").join()).toContain("pins 0.0.1");
 	expect(check("The `@rolebook/http/openapi.json` 0.0.1 schema is available.").join()).toContain(
 		"pins 0.0.1",
 	);

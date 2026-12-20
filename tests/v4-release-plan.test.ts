@@ -227,6 +227,11 @@ describe("Changesets release plan", () => {
 	});
 
 	for (const [example, expected] of [
+		// The SQLite companion table lists compatibility floors, even after a CLI patch.
+		[null, null],
+		["`@rolebook/cli`\n1.2.0", "@rolebook/cli pins 1.2.0, expected 1.2.1"],
+		["`@rolebook/cli` 1.2.1-rc.1", "@rolebook/cli pins 1.2.1-rc.1, expected 1.2.1"],
+		["`@rolebook/cli` 1.2.1", null],
 		['npx "@rolebook/cli@ ==1.2.0" init', "@rolebook/cli pins 1.2.0, expected 1.2.1"],
 		["~~~sh\nnpx @rolebook/cli@1.2.0_compat --help\n~~~", null],
 		["~~~sh\nnpx @rolebook/cli@1.2.0\\\n  --help\n~~~", "@rolebook/cli pins 1.2.0, expected 1.2.1"],
@@ -242,7 +247,7 @@ describe("Changesets release plan", () => {
 		["[@rolebook/cli@1.2.0](#development)", "@rolebook/cli pins 1.2.0, expected 1.2.1"],
 		["@rolebook/core@0.0.1", "@rolebook/core pins 0.0.1, expected 4.0.0"],
 	] as const) {
-		test(`check README package argument before packaging: ${example}`, async () => {
+		test(`check README package argument before packaging: ${example ?? "repository README"}`, async () => {
 			const core = manifest("@rolebook/core", "4.0.0", { workspaces: ["packages/*"] });
 			const cli = manifest("@rolebook/cli", "1.2.0", {
 				repository: {
@@ -254,7 +259,10 @@ describe("Changesets release plan", () => {
 			const root = writeFixture((directory) => {
 				put(directory, ".", core);
 				put(directory, "packages/cli", cli);
-				writeFileSync(join(directory, "README.md"), example);
+				writeFileSync(
+					join(directory, "README.md"),
+					example ?? readFileSync(join(import.meta.dir, "../README.md"), "utf8"),
+				);
 				writeFileSync(join(directory, "bun.lock"), lockFor(core, [["packages/cli", cli]]));
 				writeFileSync(
 					join(directory, ".changeset/cli-patch.md"),
