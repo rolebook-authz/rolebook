@@ -4,6 +4,7 @@ import { join } from "node:path";
 import inventory from "../../.github/ci/release-inventory.json";
 import manifest from "../../skills/manifest.json";
 import { indexPage, skillPage } from "./generate-skill-pages";
+import { readmeProblems } from "./readme";
 import {
 	guideProblems,
 	installationProblems,
@@ -167,4 +168,28 @@ test("individual skill pages show SQLite floors beside the PostgreSQL ranges", (
 	const index = indexPage(manifest, Object.keys(manifest.skills));
 	expect(index).toContain("`@rolebook/teams` `>=1.2.0 <2.0.0`");
 	expect(index).toContain("`@rolebook/better-auth` `>=1.3.0 <2.0.0`");
+});
+
+test("the README agrees with published packages, the CLI and the skills bundle", () => {
+	const source = readFileSync(join(import.meta.dir, "../../README.md"), "utf8");
+	expect(readmeProblems(source)).toEqual([]);
+	const mutations = [
+		["npm install @rolebook/core", "npm install rolebook", "quick start"],
+		["npx @rolebook/cli init", "npx @rolebook/cli install", "quick start"],
+		["bun run verify:skills", "bun run verify:missing", "script"],
+		["bun examples/acl.ts", "bun examples/missing.ts", "example"],
+		["@rolebook/react/admin", "@rolebook/react/obsolete", "export"],
+		["#define-a-policy", "#old-heading", "link"],
+		["docs/site/cli.mdx#sqlite-runtimes", "docs/site/cli.mdx#missing", "link"],
+		["docs/assets/rolebook-mark-on-dark.svg", "docs/assets/missing.svg", "link"],
+		["rolebook.dev/docs/getting-started", "rolebook.dev/docs/missing", "link"],
+		["`@rolebook/cli` | 1.2.0", "`@rolebook/cli` | 0.1.0", "minimum"],
+		["`@rolebook/sharing-sqlite` 2.x", "`@rolebook/sharing-sqlite` 1.x", "major"],
+	] as const;
+	for (const [from, to, problem] of mutations) {
+		expect(source).toContain(from);
+		expect(readmeProblems(source.replace(from, to)).join("\n")).toContain(problem);
+	}
+	expect(readmeProblems(`${source}\n@rolebook/core@0.0.1`)).toHaveLength(1);
+	expect(readmeProblems(`${source}\n[skills bundle 0.0.1](skills/manifest.json)`)).toHaveLength(1);
 });

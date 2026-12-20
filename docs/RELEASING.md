@@ -21,6 +21,15 @@ temporary source and website installs. It uses disposable clones and leaves the 
    claims. Prepare new installation rows with `unpublished` in the version column. Bump the bundle
    version in `skills/manifest.json` and update the skills guide when shipped guidance changes.
    Marketing copy and new API examples still need an author and review.
+
+   Run `bun run verify:docs` to check the [root README](../README.md) before promotion.
+   This also runs in release preparation and on README pull requests. The TypeScript examples
+   compile together against the built packages. The check compares package pins with the
+   release inventory, SQLite minimums with the CLI recipes and bundle labels with the skills
+   manifest. It checks the quick start, repository commands, local links and guide anchors
+   without executing commands from Markdown or relying on third-party websites. Keep links
+   version-neutral when they point to the current release. Review compatibility claims and
+   changes to examples alongside the package changes.
 3. For npm, run `bun run release:orchestrate publish <full-main-sha>`. A breaking release also
    requires `--major`. This command performs local checks, prepares the release in isolation,
    tests a strict install, performs a dry run and requests the protected publish workflow. Wait for **Verified and cached release artifact**

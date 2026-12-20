@@ -207,7 +207,7 @@ established the subject belongs to. An assignment applies when its subject is th
 one of these principals, so a role granted to a team reaches every current member:
 
 ```ts
-const authorization = createAuthorizer(policy).bind({
+const teamAuthorization = createAuthorizer(policy).bind({
   subject: { type: "user", id: "alice" },
   principals: [{ type: "team", id: "design" }],
   assignments: [
@@ -219,7 +219,7 @@ const authorization = createAuthorizer(policy).bind({
   ],
 });
 
-const decision = authorization.check({ permission: "project:update", resource: project });
+const decision = teamAuthorization.check({ permission: "project:update", resource: project });
 // decision.matched.via -> { type: "team", id: "design" }
 ```
 
@@ -241,7 +241,9 @@ input like any assignment: load it from an authoritative, tenant-scoped source.
 Each rule is an allow or deny with optional condition and field constraints. Every supplied constraint must match. An unknown condition never grants an allow and conservatively matches a deny; a known false condition matches neither. A field-restricted allow cannot authorize a resource-wide request, while a field-restricted deny does match one because the request may expose a denied field.
 
 ```ts
-{
+import type { PolicyRule } from "@rolebook/core";
+
+const editOwnProject: PolicyRule = {
   effect: "allow",
   permission: "project:update",
   where: {
@@ -250,7 +252,7 @@ Each rule is an allow or deny with optional condition and field constraints. Eve
     value: { fact: "subject.id" },
   },
   fields: ["title", "metadata.*"],
-}
+};
 ```
 
 Facts are rooted at `subject`, `resource`, or `context`. Subject and resource `type` and `id` are reserved; attribute bags cannot replace them. Conditions support `all`, `any`, `none`, `not`, equality, membership, string operations, sizes, and finite same-type comparisons.
@@ -467,10 +469,17 @@ process, open both connections through the same SQLite library instance.
 
 If you use 1.x, follow the [migration guide](docs/site/sharing-sqlite/index.mdx#moving-from-a-shared-connection)
 before switching constructors. Check the [companion versions](docs/site/installation.mdx#choose-the-packages-you-need)
-for the packages you use. SQLite 2.x support starts at `@rolebook/better-auth` 1.3.0 and at
-1.2.0 for `@rolebook/cli`, `@rolebook/teams`, `@rolebook/sharing-clerk` and `@rolebook/sharing-workos`.
+for the packages you use. These are the first releases with SQLite 2.x support.
 
-The [CLI 1.2 SQLite recipes](docs/site/cli.mdx#sqlite-runtimes) use Bun workers for Better Auth,
+| Companion | Minimum version |
+| --- | --- |
+| `@rolebook/better-auth` | 1.3.0 |
+| `@rolebook/cli` | 1.2.0 |
+| `@rolebook/sharing-clerk` | 1.2.0 |
+| `@rolebook/sharing-workos` | 1.2.0 |
+| `@rolebook/teams` | 1.2.0 |
+
+The [CLI SQLite recipes](docs/site/cli.mdx#sqlite-runtimes) use Bun workers for Better Auth,
 Clerk and WorkOS. For custom sign-in on Node, the CLI generates a local libSQL setup.
 
 ### Sharing skills
@@ -523,9 +532,17 @@ per resource.
 `prepareAssignments()` does that work once:
 
 ```ts
+import { prepareAssignments } from "@rolebook/core";
+
+const reader = createAuthorizer(policy);
 const prepared = prepareAssignments(principal.assignments) ?? principal.assignments;
 for (const resource of candidates) {
-  authorizer.bind({ subject, assignments: [...prepared, membershipFor(resource)] }).check(...);
+  const binding = reader.bind({
+    subject: principal.subject,
+    assignments: [...prepared, membershipFor(resource)],
+  });
+  const access = binding.check({ permission: "project:read", resource });
+  if (access.allowed) showProject(resource);
 }
 ```
 
