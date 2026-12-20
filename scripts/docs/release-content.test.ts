@@ -268,6 +268,7 @@ test("README recipes require a successful build and both advertised targets", ()
 		expect(source).toContain(from);
 		expect(readmeProblems(source.replace(from, to))).not.toEqual([]);
 	}
+	expect(readmeProblems(`${source}\n\nThe shell example begins with \`bun ci &&\`.`)).toEqual([]);
 	for (const setup of [
 		"bun ci && bun run build",
 		"bun ci && # Build before the recipes\nbun run build",
@@ -285,6 +286,9 @@ test("README quoted pins and actual guide fragments", () => {
 	}
 	for (const example of [
 		"~~~sh\nnpx @rolebook/cli@0.0.1&& true\n~~~",
+		"~~~sh\nnpx @rolebook/cli@0.0.1\\\n  --help\n~~~",
+		"~~~bash\nnpx @rolebook/cli@0.0.\\\n1 --help\n~~~",
+		"Can I install @rolebook/cli@0.0.1?",
 		"**@rolebook/cli@0.0.1**",
 		"**@rolebook/cli@0.0.1**.",
 		"@rolebook/cli@0.0.1,",
@@ -294,7 +298,9 @@ test("README quoted pins and actual guide fragments", () => {
 		expect(check(example).join()).toContain("pins 0.0.1");
 	for (const tag of ["0.0.1_compat", "0.0.1__", "0.0.1~rc", "0.0.1!", "0.0.1**"]) {
 		expect(check(`~~~sh\nnpx @rolebook/cli@${tag} --help\n~~~`)).toEqual([]);
+		expect(check(`\`npx @rolebook/cli@${tag} --help\``)).toEqual([]);
 	}
+	expect(check("~~~sh\nnpx @rolebook/cli@0.0.1\\\n_compat --help\n~~~")).toEqual([]);
 	expect(check("npx @rolebook/cli@ --help")).toEqual([]);
 	expect(check("npx @rolebook/cli@^1.0.0&& true")).toEqual([]);
 	expect(

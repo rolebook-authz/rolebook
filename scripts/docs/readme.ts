@@ -122,7 +122,7 @@ function checkCommands(blocks: ReturnType<typeof commandsAndLinks>["blocks"], er
 		errors.push("Missing README quick start: npx @rolebook/cli init");
 	const required = new Set(["examples/acl.ts", "examples/http-hono.ts"]);
 	for (const { shell, lines, malformed } of blocks) {
-		if (malformed && lines.some((line) => line.startsWith("bun ")))
+		if (shell && malformed && lines.some((line) => line.startsWith("bun ")))
 			errors.push("Missing command beside && in README");
 		// Limit recipe blocks to a sequence we can verify without running a shell.
 		const recipes = shell && lines.some((line) => line.startsWith("bun examples/"));

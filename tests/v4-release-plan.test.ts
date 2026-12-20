@@ -229,6 +229,9 @@ describe("Changesets release plan", () => {
 	for (const [example, expected] of [
 		['npx "@rolebook/cli@ ==1.2.0" init', "@rolebook/cli pins 1.2.0, expected 1.2.1"],
 		["~~~sh\nnpx @rolebook/cli@1.2.0_compat --help\n~~~", null],
+		["~~~sh\nnpx @rolebook/cli@1.2.0\\\n  --help\n~~~", "@rolebook/cli pins 1.2.0, expected 1.2.1"],
+		["Can I install @rolebook/cli@1.2.0?", "@rolebook/cli pins 1.2.0, expected 1.2.1"],
+		["~~~sh\nnpx @rolebook/cli@1.2.1\\\n  --help\n~~~\n\nCan I install @rolebook/cli@1.2.1?", null],
 		["npx @rolebook/cli@1.2.0&& true", "@rolebook/cli pins 1.2.0, expected 1.2.1"],
 		["`@rolebook/cli` 1.2.0", "@rolebook/cli pins 1.2.0, expected 1.2.1"],
 		["**@rolebook/cli@1.2.0**", "@rolebook/cli pins 1.2.0, expected 1.2.1"],

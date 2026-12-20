@@ -13,11 +13,19 @@ export function* readmePackages(markdown: string) {
 		listItem: line,
 		td: line,
 		th: line,
-		code(body) {
-			commands.push(body);
+		code(body, meta) {
+			// A backslash-newline in a shell example joins the physical lines
+			// before the shell separates arguments. Preserve any indentation.
+			const shell = !meta?.language || /^(sh|bash|zsh|shell|console)$/.test(meta.language);
+			commands.push(shell ? body.replace(/\\\r?\n/g, "") : body);
 			return "\n";
 		},
-		codespan: (body) => `\`${body}\``,
+		codespan(body) {
+			// A bare package may have a version label immediately after the span.
+			if (/^@rolebook\/[\w-]+$/.test(body)) return `\`${body}\``;
+			commands.push(body);
+			return " ";
+		},
 	});
 	yield* scan(prose, true);
 	for (const block of commands) yield* scan(block, false);
@@ -39,7 +47,8 @@ function* scan(text: string, prose: boolean) {
 			// _compat. A shell operator can follow it without a space.
 			const value = end >= 0 ? raw.slice(0, end) : /^[^\s`"'&|;()<>]+/.exec(raw)?.[0];
 			if (value) {
-				const arg = prose && end < 0 && quote !== "`" ? value.replace(/[.,:]+$/, "") : value;
+				const arg =
+					prose && end < 0 && quote !== "`" ? value.replace(/[.,:?!…。，！？：]+$/u, "") : value;
 				pin = valid(arg.trim(), true) ?? undefined;
 			}
 		}
