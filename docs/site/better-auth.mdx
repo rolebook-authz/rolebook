@@ -1163,13 +1163,16 @@ discovery returns `no_active_organization` and `forRequest()` rejects with
 Uninterrupted active membership requires no approval. For changes, configure `tenancy.lifecycle`
 with `verify(context)` and `invalidateSessions(context)`. Implement these against authoritative
 server records. Never accept approval facts from a request. Return `null` from `verify` if any
-required evidence is missing. Invalidate all prior sessions idempotently and independently
-verify completion before attesting `sessionsInvalidated`.
+required evidence is missing. Make `invalidateSessions` idempotent and revoke every session
+the subject has at invalidation time, including sessions created since the job was approved.
+Independently check the authoritative session records for completion before attesting
+`sessionsInvalidated`.
 
 **Capture the approving peer on the runtime server.** In both modes pass the actual request
 headers and the target tenant to `pinPeer`. Single mode checks the fixed tenant. Membership-table
 mode checks that tenant directly. A missing or revoked session or an unbound tenant rejects.
-The pin records identity at admission. It grants no permission and has no HTTP endpoint.
+The pin is evidence of identity at admission only. It never authorizes an action.
+There is no HTTP endpoint for `pinPeer`.
 
 ```ts group=bound-tenancy
 export async function capturePeer(request: Request, tenantId: string) {
@@ -1188,10 +1191,15 @@ export function decodeTrustedPeer(
 }
 ```
 
-Authenticate and validate the entire stored job before decoding the decimal generation. Never
-take a peer ID, pin, proof or generation from a client, convert through a JavaScript number or
-guess generation one. Bind the decision to the exact transition and its evidence. Implement
-`liveDecision` above against independent trusted records, returning `null` on any mismatch.
+**Authenticate the server approval record separately from deployment credentials.** Give the
+approval a short expiry. Bind it to the exact operation ID and action, deployment ID, restore
+and lifecycle epochs, tenant, peer and peer generation, target and target generation, and
+the full hold snapshot. For a hold, include its exact ID and reason. Authenticate and validate
+the entire job before decoding the decimal generation. Never accept a peer ID, pin, proof or
+generation from a client, convert through a JavaScript number or guess generation one.
+
+In `liveDecision`, recheck the approver's live authority against independent trusted records
+on every `verify` call, including retries. Return `null` on expiry or any mismatch.
 For a clearance recheck, load the decision for that hold and its recorded approver, even when
 another peer requested recovery. The operator transaction checks the active peer generation.
 `verify` runs under locks. Do not call `pinPeer`, check out another pool connection or re-enter
@@ -1262,6 +1270,14 @@ and return the same actor, generation, proof and approved reason.
   obtain fresh authorization and start a new `readmit` operation with a new ID. Recheck ownership,
   clearances and session invalidation. After a new hold, clear it first and authorize recovery
   against the new epoch. Never treat a refusal or pending invalidation as success.
+
+**Temporary ineligibility in another tenant.** In membership-table mode, an account change
+can reach final publication while the user or membership row already published for another
+tenant is temporarily ineligible. Publication can then return a generic `conflict` and leave
+the account frozen. Restore the exact previously published source tuple, including the account
+incarnation and membership tenure, and restore eligibility. Retry the pending operation with
+the same operation ID and unchanged approval while that approval remains valid. Tenant-local
+holds remain in effect.
 
 ## Lifecycle on your database
 

@@ -6,7 +6,7 @@ Use `@rolebook/better-auth` for session-bound endpoints. If the application owns
 
 ## Application tenancy
 
-Check the installed package exposes `getRolebookMembership` and `activate` first. For `single` or `membership-table`, use a supported built-in SQL database with server-side sessions. Follow the [server example and role grants](https://rolebook.dev/docs/better-auth#single-and-membership-table-tenancy). Skip the organization instructions below. Both modes require `@rolebook/sharing-sqlite` 2.0.1 or later on SQLite. Omit unused activation, runtime role and lifecycle options entirely.
+Check the installed package exposes `getRolebookMembership` and `activate` first. For `single` or `membership-table`, use a supported built-in SQL database with server-side sessions. Follow the [server example and role grants](https://rolebook.dev/docs/better-auth#single-and-membership-table-tenancy). Skip the organization instructions below. Omit unused activation, runtime role and lifecycle options entirely.
 
 1. Pin the tenant or configure the authoritative membership table, a fresh tenure on rejoin and a trusted tenant resolver. Run application and auth migrations, then call `apply` on the plan from `getRolebookMigrations(auth)`. Keep resource and Sharing tables empty.
 2. Call `activate` on `getRolebookMembership(auth)` offline with a durable `operationId`. Retry exactly on uncertain delivery. Persist the returned marker independently. Construct a fresh runtime with `tenancy.activation`. Never auto-activate. Test missing and mismatched markers deny readiness, checks, reads, writes and first admission. Malformed markers must fail startup. Never serve a same-marker restore or move. There is no live rotation API. Restores, moves and protected schema or ACL changes require fresh offline setup, session invalidation and reconciliation.
@@ -21,6 +21,14 @@ Check the installed package exposes `getRolebookMembership` and `activate` first
 3. For Better Auth's built-in Kysely database, build the kit with `createBetterAuthSharing` using the same database object. For an ORM, follow the matching instructions below if available.
 4. Register the organization plugin and `rolebook(kit)` on the same server. Apply the auth and app migrations before constructing the kit, then call the plan’s `apply` method returned by `getRolebookMigrations(auth)` in the deployment step. Keep Rolebook tables out of ORM migration ownership.
 5. Check readiness and test invitations, a cross-organization denial, member removal and leaving the organization. Keep the default revocation behavior. Resolve startup failures with the debug skill before accepting requests.
+
+<!-- /rolebook:requires -->
+
+<!-- rolebook:requires better-auth sharing-better-auth sharing-sqlite -->
+
+## Application tenancy on SQLite
+
+Use `@rolebook/sharing-sqlite` 2.0.1 or later for `single` and `membership-table` on SQLite. This minimum applies only to those two modes.
 
 <!-- /rolebook:requires -->
 

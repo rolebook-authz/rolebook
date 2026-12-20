@@ -185,44 +185,121 @@ for (const dialect of ["sqlite", "postgres"] as const) {
 			await w.close();
 		}
 	});
-	run(
-		`${dialect}: an ineligible suspended successor currently rolls back sibling publication`,
-		async () => {
-			const w = await setup(true);
-			try {
-				const l = lifecycle(w);
-				await w.query(`UPDATE ${w.app}member SET tenure='fresh' WHERE uid='alice'`);
-				await w.query(`UPDATE ${w.app}"user" SET account='u2' WHERE id='alice'`);
-				expect(await l.readmit({ ...request, operationId: "publish-t" })).toEqual({
-					status: "rebound",
-				});
-				expect(await l.suspend(hold)).toEqual({ status: "suspended" });
-				await w.query(`UPDATE ${w.app}member SET status='off' WHERE uid='alice' AND tenant='t'`);
-				expect(await l.readmit({ ...request, tenantId: "u", operationId: "publish-u" })).toEqual({
-					status: "refused",
-					reason: "conflict",
-				});
-				expect(
+	for (const changedPeer of [false, true])
+		run(
+			`${dialect}: temporary sibling ineligibility rolls back publication until exact restoration (${changedPeer ? "new" : "same"} peer)`,
+			async () => {
+				const w = await setup(true);
+				try {
+					const l = lifecycle(w);
+					const second = { ...request, tenantId: "u", operationId: "publish-u" };
+					const grant = (tenantId: string, phase: string) =>
+						w.sharing.forTenant({ tenantId, actor: { type: "user", id: "boss" } }).execute({
+							kind: "grantRole",
+							resource: { type: "item", id: "r" },
+							subject: { type: "user", id: "alice" },
+							role: "viewer",
+							idempotencyKey: `grant-${phase}-${tenantId}`,
+						});
+					for (const tenantId of ["t", "u"]) await w.initialize("r", "item", tenantId);
+					await w.query(`UPDATE ${w.app}member SET tenure='fresh' WHERE uid='alice'`);
+					await w.query(`UPDATE ${w.app}"user" SET account='u2' WHERE id='alice'`);
+					expect(await l.readmit({ ...request, operationId: "publish-t" })).toEqual({
+						status: "rebound",
+					});
+					expect(await l.suspend(hold)).toEqual({ status: "suspended" });
+					await w.query(`UPDATE ${w.app}member SET status='off' WHERE uid='alice' AND tenant='t'`);
+					expect(await l.readmit(second)).toEqual({
+						status: "refused",
+						reason: "conflict",
+					});
+					expect(
+						await w.query(
+							`SELECT tenant_id,state,CAST(generation AS text) AS g FROM ${w.app}rb_binding WHERE subject_id='alice' ORDER BY tenant_id`,
+						),
+					).toEqual([
+						{ tenant_id: "t", state: "suspended", g: "2" },
+						{ tenant_id: "u", state: "reconciling", g: "1" },
+					]);
+					expect(
+						await w.query(
+							`SELECT state,proposed_u FROM ${w.rec}account_head WHERE subject_id='alice'`,
+						),
+					).toEqual([{ state: "frozen", proposed_u: "u2" }]);
+					expect(
+						await w.query(
+							`SELECT state,CAST(revision AS text) AS rev FROM ${w.rec}job WHERE operation_id='publish-u'`,
+						),
+					).toEqual([{ state: "pending", rev: "1" }]);
+					expect(
+						await w.query(
+							`SELECT 1 FROM ${w.rec}lifecycle WHERE action='readmit' AND tenant_id='u' AND subject_id='alice'`,
+						),
+					).toHaveLength(0);
+					for (const tenantId of ["t", "u"])
+						expect(await grant(tenantId, "frozen")).toMatchObject({
+							ok: false,
+							code: "NOT_TENANT_MEMBER",
+						});
+					// Restore only eligibility. The published tenure and account must still match.
 					await w.query(
-						`SELECT tenant_id,state,CAST(generation AS text) AS g FROM ${w.app}rb_binding WHERE subject_id='alice' ORDER BY tenant_id`,
-					),
-				).toEqual([
-					{ tenant_id: "t", state: "suspended", g: "2" },
-					{ tenant_id: "u", state: "reconciling", g: "1" },
-				]);
-				expect(
-					await w.query(
-						`SELECT state,proposed_u FROM ${w.rec}account_head WHERE subject_id='alice'`,
-					),
-				).toEqual([{ state: "frozen", proposed_u: "u2" }]);
-				expect(
-					await w.query(`SELECT state FROM ${w.rec}job WHERE operation_id='publish-u'`),
-				).toEqual([{ state: "pending" }]);
-			} finally {
-				await w.close();
-			}
-		},
-	);
+						`UPDATE ${w.app}member SET status='on' WHERE uid='alice' AND tenant='t' AND tenure='fresh'`,
+					);
+					const denied = lifecycle(w, {
+						...hooks,
+						async verify() {
+							return null;
+						},
+					});
+					expect(await denied.readmit(second)).toEqual({
+						status: "refused",
+						reason: "authorization_required",
+					});
+					const retry = lifecycle(w, {
+						...hooks,
+						async verify(ctx) {
+							expect(ctx.nextM).toBe("fresh");
+							expect(ctx.nextU).toBe("u2");
+							return changedPeer ? { ...peer, actor: "ben", proof: "renewed" } : peer;
+						},
+					});
+					if (changedPeer)
+						expect(await retry.readmit(second)).toEqual({ status: "refused", reason: "conflict" });
+					const operationId = changedPeer ? "renew-u" : second.operationId;
+					expect(await retry.readmit({ ...second, operationId })).toEqual({ status: "rebound" });
+					expect(
+						await w.query(
+							`SELECT state,current_u,proposed_u FROM ${w.rec}account_head WHERE subject_id='alice'`,
+						),
+					).toEqual([{ state: "active", current_u: "u2", proposed_u: null }]);
+					expect(
+						await w.query(
+							`SELECT tenant_id,state,CAST(generation AS text) AS g,user_incarnation FROM ${w.app}rb_binding WHERE subject_id='alice' ORDER BY tenant_id`,
+						),
+					).toEqual([
+						{ tenant_id: "t", state: "suspended", g: "2", user_incarnation: "u2" },
+						{ tenant_id: "u", state: "active", g: "2", user_incarnation: "u2" },
+					]);
+					expect(
+						await w.query(
+							`SELECT action,hold_id,reason FROM ${w.rec}lifecycle WHERE tenant_id='t' AND subject_id='alice' AND hold_id IS NOT NULL`,
+						),
+					).toEqual([{ action: "suspend", hold_id: hold.holdId, reason: hold.reason }]);
+					expect(
+						await w.query(
+							`SELECT operation_id,actor FROM ${w.rec}lifecycle WHERE tenant_id='u' AND subject_id='alice' AND action='readmit'`,
+						),
+					).toEqual([{ operation_id: operationId, actor: changedPeer ? "ben" : "boss" }]);
+					expect(await grant("t", "recovered")).toMatchObject({
+						ok: false,
+						code: "NOT_TENANT_MEMBER",
+					});
+					expect(await grant("u", "recovered")).toMatchObject({ ok: true, code: "APPLIED" });
+				} finally {
+					await w.close();
+				}
+			},
+		);
 	run(`${dialect}: reject malformed lifecycle events and reservations in storage`, async () => {
 		const w = await setup();
 		try {

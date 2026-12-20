@@ -646,6 +646,17 @@ use a new operation ID and fresh approval. The reservation fences earlier attemp
 session invalidation. An unchanged proposal retains its cleanup job. A changed proposal
 supersedes the pending job and preserves its history and abandoned identity claims. Recovery
 rechecks ownership and session invalidation before publication.
+
+During a shared account rotation, a suspended tenant still participates in the final
+identity check. Suppose tenant T1 has published account `u2` and suspended the member.
+If T1's source membership temporarily becomes ineligible before T2 finishes, T2's
+publication rolls back with `conflict`. Its job stays pending at revision 1, with no
+completed readmission event. The account stays frozen and both tenants deny access.
+
+Once T1 is eligible again with the exact published membership tenure and account `u2`,
+retry T2's original operation with its approval reverified. A different approver requires
+fresh approval and a new operation ID. Successful publication activates `u2` and T2's
+binding. T1 remains suspended with its holds intact.
 See [application tenancy](site/better-auth.mdx#single-and-membership-table-tenancy).
 
 In organization mode, `@rolebook/better-auth` relies on that fence for Better Auth's `member` and `user` rows, so its
