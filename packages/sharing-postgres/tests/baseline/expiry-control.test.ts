@@ -65,6 +65,15 @@ const CASE_TIMEOUT = 180_000;
 const MAX_REQUESTS = 1_000;
 const C_ORDER = "C-order reference";
 
+interface Environment {
+	readonly order: string;
+	readonly serverVersion: string;
+	readonly provider: string;
+	readonly locale: string;
+	readonly encoding: string;
+	readonly reference: boolean;
+}
+
 const open = new Set<{ dispose(): Promise<void> }>();
 
 afterAll(async () => {
@@ -85,7 +94,7 @@ interface Fixture {
 	readonly pool: Pool;
 	readonly schema: string;
 	readonly seed: FlatSeed;
-	readonly order: string;
+	readonly environment: Environment;
 	readonly counter: ReturnType<typeof countingPoolSource>;
 	/** A legacy (unversioned, unbound) listing for alice over a fresh observed adapter. */
 	listing(
@@ -180,33 +189,54 @@ async function prepare(): Promise<Fixture> {
 		pool,
 		schema,
 		seed,
-		order: await databaseOrder(pool),
+		environment: await databaseEnvironment(pool),
 		counter,
 		listing,
 	});
 }
 
-/** "C-order reference" on a C or POSIX database, else the database's own locale. */
-async function databaseOrder(pool: Pool): Promise<string> {
-	const result = await pool.query<{ provider: string; datcollate: string; locale: string | null }>(
-		`SELECT COALESCE(to_jsonb(d)->>'datlocprovider', 'c') AS provider, d.datcollate,
+/** A fallback can verify the workload, but only PostgreSQL 18 with C order qualifies as reference. */
+async function databaseEnvironment(pool: Pool): Promise<Environment> {
+	const result = await pool.query<{
+		version: string;
+		major: number;
+		encoding: string;
+		provider: string;
+		datcollate: string;
+		locale: string | null;
+	}>(
+		`SELECT current_setting('server_version') AS version,
+  current_setting('server_version_num')::int / 10000 AS major,
+  current_setting('server_encoding') AS encoding,
+  COALESCE(to_jsonb(d)->>'datlocprovider', 'c') AS provider, d.datcollate,
   COALESCE(to_jsonb(d)->>'datlocale', to_jsonb(d)->>'daticulocale') AS locale
 FROM pg_catalog.pg_database d WHERE d.datname = current_database()`,
 	);
 	const row = result.rows[0];
-	if (!row) throw new Error("the database row is missing");
+	if (!row || row.encoding !== "UTF8") throw new Error("expected a UTF8 database");
 	const locale = row.provider === "c" ? row.datcollate : row.locale;
-	return (row.provider === "c" || row.provider === "b") && (locale === "C" || locale === "POSIX")
-		? C_ORDER
-		: `database order (${locale ?? "unknown"})`;
+	if (!locale) throw new Error("missing provider locale");
+	const reference =
+		row.major === 18 &&
+		(row.provider === "c" || row.provider === "b") &&
+		(locale === "C" || locale === "POSIX");
+	return {
+		serverVersion: row.version,
+		encoding: row.encoding,
+		provider: row.provider,
+		locale,
+		reference,
+		order: reference ? C_ORDER : `database order (${locale})`,
+	};
 }
 
-function record(caseId: string, order: string, fields: Record<string, unknown>): void {
+function record(caseId: string, environment: Environment, fields: Record<string, unknown>): void {
 	console.log(
 		`EC_RECORD ${JSON.stringify({
 			suite: "expiry-control",
 			caseId,
-			configuration: order,
+			configuration: environment.order,
+			reference: environment.reference,
 			runtime: `bun ${Bun.version}`,
 			driver: "pg",
 			...fields,
@@ -239,7 +269,15 @@ async function request(tenant: Tenant, limit: number, cursor?: string): Promise<
 }
 
 /** Walk to exhaustion; a refusal, a repeated or missing continuation or a runaway walk fails. */
-async function walk(tenant: Tenant, limit: number): Promise<readonly CapturedPage[]> {
+async function walk(tenant: Tenant, limit: number, counter: Fixture["counter"]) {
+	const checkpoints: Record<string, { requests: number; driverCalls: number; elapsedMs: number }> =
+		{};
+	const milestones = new Map([
+		[1, "first"],
+		[2, "firstUseful"],
+		[1 + 5_000 / limit, "halfway"],
+	]);
+	const started = performance.now();
 	const pages: CapturedPage[] = [];
 	const continuations = new Set<string>();
 	let cursor: string | undefined;
@@ -247,10 +285,17 @@ async function walk(tenant: Tenant, limit: number): Promise<readonly CapturedPag
 		if (pages.length >= MAX_REQUESTS) throw new Error("traversal failed: too many requests");
 		const page = await request(tenant, limit, cursor);
 		pages.push(page);
+		const checkpoint = page.exhausted ? "complete" : milestones.get(pages.length);
+		if (checkpoint)
+			checkpoints[checkpoint] = {
+				requests: pages.length,
+				driverCalls: counter.counts().total,
+				elapsedMs: Math.round(performance.now() - started),
+			};
 		if (page.exhausted) {
 			if (page.continuation !== undefined)
 				throw new Error("traversal failed: an exhausted page carried a continuation");
-			return pages;
+			return { pages, checkpoints };
 		}
 		if (page.continuation === undefined || continuations.has(page.continuation))
 			throw new Error("traversal failed: a missing or repeated continuation");
@@ -286,13 +331,20 @@ async function drain(tenant: Tenant, limit: number): Promise<Drained> {
 	throw new Error("drain failed: too many requests");
 }
 
-/** Every own string property and the message of a failure, for the disclosure check. */
-function failureText(error: unknown): string {
-	if (!(error instanceof Error)) return String(error);
-	const values = Object.getOwnPropertyNames(error).map((key) =>
-		String((error as unknown as Record<string, unknown>)[key]),
-	);
-	return [error.message, error.name, String(error.cause ?? ""), ...values].join("\n");
+/** Reject extra payloads, even non-enumerable or nested ones, without printing their contents. */
+function assertRedacted(error: unknown): void {
+	if (!(error instanceof AccessListingUnavailableError))
+		throw new Error("expected a listing refusal");
+	const builtins = new Set(Reflect.ownKeys(new Error("")));
+	expect(
+		Reflect.ownKeys(error).every(
+			(key) => builtins.has(key) || key === "name" || key === "code" || key === "reason",
+		),
+	).toBe(true);
+	expect(error.name === "AccessListingUnavailableError").toBe(true);
+	expect(error.message === "access listing unavailable: snapshot_unavailable").toBe(true);
+	expect(error.cause === undefined).toBe(true);
+	expect(error.stack?.includes("proj_") ?? false).toBe(false);
 }
 
 /** Counts of one walk: requests, driver calls by bucket, and page sessions. */
@@ -366,11 +418,18 @@ server("expiry controls: the original full path over the GS fixture", () => {
 	};
 
 	test(
-		"ec.environment: the gate needs the C-order reference database",
+		"ec.environment: distinguish the PostgreSQL 18 reference from fallback checks",
 		async () => {
 			const fixture = await main();
-			record("ec.environment", fixture.order, { cOrder: fixture.order === C_ORDER });
-			expect(fixture.order).toBe(C_ORDER);
+			const env = fixture.environment;
+			record("ec.environment", env, {
+				serverVersion: env.serverVersion,
+				encoding: env.encoding,
+				provider: env.provider,
+				locale: env.locale,
+				referenceGate: env.reference ? "eligible" : "unrun",
+			});
+			expect(env.encoding).toBe("UTF8");
 		},
 		CASE_TIMEOUT,
 	);
@@ -382,15 +441,15 @@ server("expiry controls: the original full path over the GS fixture", () => {
 				const fixture = await main();
 				const { tenant, observed } = fixture.listing();
 				fixture.counter.reset();
-				const pages = await walk(tenant, limit);
+				const { pages, checkpoints } = await walk(tenant, limit, fixture.counter);
 				const counts = fixture.counter.counts();
 				const ids = pages.flatMap((page) => page.ids);
 				const expected = flatExpectedGrants();
-				if (fixture.order === C_ORDER) {
+				if (fixture.environment.reference) {
 					expect(ids.slice(0, 50)).toEqual(expected.slice(0, 50));
 					expect(ids).toEqual([...expected]);
 				} else {
-					// Fallback only: another order cannot complete this gate (ec.environment fails).
+					// Fallback only. Never count this run as reference evidence.
 					expect([...ids].sort()).toEqual([...expected]);
 				}
 				expect(new Set(ids).size).toBe(ids.length);
@@ -402,13 +461,19 @@ server("expiry controls: the original full path over the GS fixture", () => {
 				}
 				expect(bucketSum(counts)).toBe(counts.total);
 				const evidence = walkEvidence(pages.length, counts, observed.pages);
-				record(`ec.original.limit-${limit}`, fixture.order, {
+				record(`ec.original.limit-${limit}`, fixture.environment, {
 					...evidence,
+					checkpoints,
 					grants: ids.length,
 					emptyPages: pages.filter((page) => page.ids.length === 0).length,
-					unclassifiedShapes: fixture.counter.unclassified().length,
 				});
 				expect(evidence).toEqual(PINNED_WALKS[limit]);
+				expect(pages[0]?.ids.length).toBe(0);
+				expect(pages.slice(1).every((page) => page.ids.length === limit)).toBe(true);
+				// One page costs 21 calls plus 22 per batch. At limit 25 the first batch
+				// holds 100 candidates, then 200. At limit 100 every batch holds 200.
+				expect(checkpoints.first?.driverCalls).toBe(limit === 25 ? 263 : 241);
+				expect(checkpoints.firstUseful?.driverCalls).toBe(limit === 25 ? 416 : 394);
 			},
 			WALK_TIMEOUT,
 		);
@@ -516,7 +581,7 @@ ORDER BY c.conname`,
 const REFUSAL = { code: "ACCESS_LISTING_UNAVAILABLE", reason: "snapshot_unavailable" } as const;
 
 /** Per case: the original path refused and the counterexample filter skipped the target. */
-const lostRejections = new Map<string, boolean>();
+const results = new Map<string, { lost: boolean; environment: Environment }>();
 
 server("expiry controls: ten corrupt-evidence cases and the rejected filter", () => {
 	for (const [state, target] of Object.entries(TARGETS) as ["expired" | "live", string][]) {
@@ -549,7 +614,7 @@ server("expiry controls: ten corrupt-evidence cases and the rejected filter", ()
 							drained.error instanceof AccessListingUnavailableError
 								? { code: drained.error.code, reason: drained.error.reason }
 								: { code: "none", reason: drained.error === undefined ? "answered" : "other" };
-						const text = failureText(drained.error);
+						assertRedacted(drained.error);
 
 						// The rejected filter at the refused page's own instant, examined IDs compared directly.
 						const instant = observed.evaluatedAt.at(-1);
@@ -558,8 +623,8 @@ server("expiry controls: ten corrupt-evidence cases and the rejected filter", ()
 						const skipped = !pair.counterexample.includes(target);
 						const expectSkipped = state === "expired" && fault !== "owner-deleted";
 						const lost = skipped && outcome.reason === REFUSAL.reason;
-						lostRejections.set(caseId, lost);
-						record(caseId, fixture.order, {
+
+						record(caseId, fixture.environment, {
 							outcome,
 							requests: drained.requests,
 							disclosed: drained.disclosed.length,
@@ -577,10 +642,10 @@ server("expiry controls: ten corrupt-evidence cases and the rejected filter", ()
 						});
 
 						expect(outcome).toEqual(REFUSAL);
-						expect(drained.disclosed).toEqual([]);
-						expect(text.includes("proj_")).toBe(false);
-						expect(text.includes(target)).toBe(false);
+						expect(drained.disclosed.length).toBe(0);
 						expect(bucketSum(counts)).toBe(counts.total);
+						expect(counts.failures).toBe(0);
+						expect(counts.buckets.unclassified).toBe(0);
 						expect(offered.includes(target)).toBe(true);
 						const pinned: FailureCounts = {
 							requests: drained.requests,
@@ -598,6 +663,7 @@ server("expiry controls: ten corrupt-evidence cases and the rejected filter", ()
 								? [...flatExpectedGrants()]
 								: [target, ...flatExpectedGrants()],
 						);
+						results.set(caseId, { lost, environment: fixture.environment });
 					} finally {
 						await fixture.dispose();
 					}
@@ -607,16 +673,17 @@ server("expiry controls: ten corrupt-evidence cases and the rejected filter", ()
 		}
 	}
 
-	test("ec.counterexample.stop: four lost opportunities for rejection, filter rejected", () => {
-		// Read from the ten cases above, which must all have run in this file.
-		expect(lostRejections.size).toBe(FAULTS.length * 2);
-		const lost = [...lostRejections].filter(([, value]) => value).map(([caseId]) => caseId);
+	afterAll(() => {
+		// A filtered or incomplete run supplies no aggregate verdict. Test order is immaterial.
+		const first = results.values().next().value;
+		if (!first || results.size !== FAULTS.length * 2) return;
+		const lost = [...results].filter(([, value]) => value.lost).map(([caseId]) => caseId);
 		expect(lost.sort()).toEqual(
 			FAULTS.filter((fault) => fault !== "owner-deleted")
 				.map((fault) => `ec.fail.${fault}.expired`)
 				.sort(),
 		);
-		record("ec.counterexample.stop", "any", {
+		record("ec.counterexample.stop", first.environment, {
 			status: "stopped",
 			decision: "expiry filter on the member branch rejected",
 			lostRejections: lost,
@@ -788,7 +855,7 @@ VALUES ($1, $2, $3, $4, 'blocked', $5::timestamptz, 'user', 'sys', NULL)`,
 			} finally {
 				client.release();
 			}
-			record("ec.boundary.precision", fixture.order, { variants: outcomes });
+			record("ec.boundary.precision", fixture.environment, { variants: outcomes });
 		},
 		CASE_TIMEOUT,
 	);
@@ -815,7 +882,7 @@ VALUES ($1, $2, $3, $4, 'blocked', $5::timestamptz, 'user', 'sys', NULL)`,
 				// proj_03001 is owned by alice and shared with her team: listed once.
 				expect(second.ids).toEqual(expected);
 				expect(observed.pages).toBe(2);
-				record("ec.boundary.overlap-and-group-deny", fixture.order, {
+				record("ec.boundary.overlap-and-group-deny", fixture.environment, {
 					requests: 2,
 					pageSessions: observed.pages,
 					listed: second.ids.length,
@@ -854,6 +921,11 @@ VALUES ($1, $2, $3, $4, 'blocked', $5::timestamptz, 'user', 'sys', NULL)`,
 				});
 				// The blocked target is first hydrated by the second request; reach it unchanged.
 				const before = role === "blocked" ? await request(tenant, 25) : undefined;
+				if (before) {
+					expect(before.ids).toEqual([]);
+					expect(before.exhausted).toBe(false);
+					expect(before.continuation).toBeDefined();
+				}
 				const sessionsBefore = observed.pages;
 				const original = await fixture.pool.query(
 					`SELECT role, expires_at FROM ${member} WHERE tenant_id = $1 AND resource_id = $2 AND subject_type = $3 AND subject_id = $4`,
@@ -877,17 +949,30 @@ FROM ${member} WHERE tenant_id = $1 AND resource_id = $2 AND subject_type = $3 A
 						[FLAT_TENANT, target, subject.type, subject.id, sealed, fresh],
 					);
 					expect(crossing.rows).toEqual([{ crossed: true }]);
+					if (sealed === undefined || fresh === undefined)
+						throw new Error("expected both page instants");
+					// Compare candidates separately, after the real listing has answered. Expiry
+					// removes the viewer from the filtered union, but never removes ownership.
+					const filtered: boolean[] = [];
+					for (const instant of [sealed, fresh]) {
+						const pair = await candidatePair(fixture, instant);
+						expect(pair.original.includes(target)).toBe(true);
+						filtered.push(pair.counterexample.includes(target));
+					}
+					expect(filtered).toEqual([true, role === "blocked"]);
 					if (role === "viewer") {
 						// The fresh page sees the membership expired: the prefix answer is unchanged.
 						expect(page.ids).toEqual([]);
 						expect(page.exhausted).toBe(false);
+						expect(page.continuation).toBeDefined();
 					} else {
 						// The fresh page sees the deny expired: alice's ownership lists proj_03001 again.
 						expect(page.ids).toEqual(flatExpectedGrants().slice(0, 25));
 					}
-					record(`ec.boundary.crossing.${role}`, fixture.order, {
+					record(`ec.boundary.crossing.${role}`, fixture.environment, {
 						pageSessions: observed.pages - sessionsBefore,
 						crossed: true,
+						filteredTargetAtEachInstant: filtered,
 						listed: page.ids.length,
 					});
 				} finally {

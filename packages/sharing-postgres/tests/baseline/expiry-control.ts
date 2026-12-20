@@ -84,8 +84,6 @@ export interface CountingPoolSource {
 	readonly source: PgPoolSource;
 	counts(): DriverCounts;
 	reset(): void;
-	/** Statement shapes this source saw that classify as `unclassified`, first 80 characters. */
-	unclassified(): readonly string[];
 }
 
 /** Count every driver call of `pool` once, at the pool boundary the test owns. */
@@ -94,7 +92,6 @@ export function countingPoolSource(pool: Pool): CountingPoolSource {
 	let failures = 0;
 	let buckets = zero();
 	let failedBuckets = zero();
-	const unknown = new Set<string>();
 	return {
 		source: {
 			async connect(): Promise<PgPoolConnection> {
@@ -105,8 +102,6 @@ export function countingPoolSource(pool: Pool): CountingPoolSource {
 					release: (error) => client.release(error),
 					async query(sql, values) {
 						const bucket = classifyStatement(sql);
-						if (bucket === "unclassified")
-							unknown.add(sql.trim().replace(/\s+/g, " ").slice(0, 80));
 						total += 1;
 						buckets[bucket] += 1;
 						try {
@@ -133,9 +128,7 @@ export function countingPoolSource(pool: Pool): CountingPoolSource {
 			failures = 0;
 			buckets = zero();
 			failedBuckets = zero();
-			unknown.clear();
 		},
-		unclassified: () => Object.freeze([...unknown]),
 	};
 }
 
