@@ -73,6 +73,302 @@ for (const dialect of ["sqlite", "postgres"] as const) {
 			},
 		});
 	run(
+		`${dialect}: a replacement clearance updates only its hold and fences stale approvals`,
+		async () => {
+			const w = await setup();
+			try {
+				const l = lifecycle(w);
+				const second = { ...hold, operationId: "second", holdId: "billing", reason: "payment" };
+				const original = { ...hold, operationId: "clear" };
+				const fresh = { ...hold, operationId: "replace" };
+				expect(await l.suspend(hold)).toEqual({ status: "suspended" });
+				expect(await l.suspend(second)).toEqual({ status: "suspended" });
+				expect(await l.clearHold(original)).toEqual({ status: "cleared" });
+				expect(await l.clearHold({ ...second, operationId: "billing-clear" })).toEqual({
+					status: "cleared",
+				});
+				expect((await l.clearHold(fresh)).status).toBe("refused");
+				const replacement = lifecycle(w, {
+					...hooks,
+					async verify(ctx) {
+						if (ctx.action === "clearHold" && "holdId" in ctx && ctx.holdId === hold.holdId) {
+							return { ...peer, actor: "ben", proof: "renewed", approvedReason: ctx.reason };
+						}
+						return hooks.verify(ctx);
+					},
+				});
+				const resume = { ...request, operationId: "resume" };
+				expect((await replacement.resume(resume)).status).toBe("refused");
+				expect((await replacement.clearHold(original)).status).toBe("refused");
+				expect((await replacement.clearHold({ ...fresh, reason: "changed" })).status).toBe(
+					"refused",
+				);
+				expect(await replacement.clearHold(fresh)).toEqual({ status: "cleared" });
+				expect(await replacement.clearHold(fresh)).toEqual({ status: "already_applied" });
+				expect((await l.resume(resume)).status).toBe("refused");
+				expect(
+					await w.query(
+						`SELECT hold_id,actor,CAST(epoch AS text) AS n FROM ${w.rec}lifecycle WHERE action='clearHold' ORDER BY epoch`,
+					),
+				).toEqual([
+					{ hold_id: "fraud", actor: "boss", n: "3" },
+					{ hold_id: "billing", actor: "boss", n: "4" },
+					{ hold_id: "fraud", actor: "ben", n: "5" },
+				]);
+				expect(await replacement.resume(resume)).toEqual({ status: "resumed" });
+				expect((await replacement.suspend({ ...hold, operationId: "reuse" })).status).toBe(
+					"refused",
+				);
+			} finally {
+				await w.close();
+			}
+		},
+	);
+	run(`${dialect}: many replacement clearances do not exhaust a hold cycle`, async () => {
+		const w = await setup();
+		try {
+			const l = lifecycle(w);
+			expect(await l.suspend(hold)).toEqual({ status: "suspended" });
+			const records = Array.from(
+				{ length: 514 },
+				(_, i) =>
+					`('t','alice',${i + 2},'history-${i}','clearHold','fraud','abuse','boss',1,'proof-${i}','fingerprint','now')`,
+			);
+			await w.query(`INSERT INTO ${w.rec}lifecycle VALUES ${records.join(",")}`);
+			const insert = dialect === "sqlite" ? "INSERT OR REPLACE" : "INSERT";
+			await expect(
+				w.query(
+					`${insert} INTO ${w.rec}lifecycle VALUES ('t','alice',516,'duplicate','suspend','fraud','abuse','boss',1,'proof','fingerprint','now')`,
+				),
+			).rejects.toThrow();
+			expect(await l.clearHold({ ...hold, operationId: "latest" })).toEqual({ status: "cleared" });
+			expect(await l.resume({ ...request, operationId: "resume" })).toEqual({ status: "resumed" });
+		} finally {
+			await w.close();
+		}
+	});
+	run(`${dialect}: newest suspension retries invalidation for all prior sessions`, async () => {
+		const w = await setup();
+		try {
+			const sessions = new Set(["before-first"]);
+			const calls: string[] = [];
+			let fail = true;
+			const l = lifecycle(w, {
+				async verify(ctx) {
+					const a = await hooks.verify(ctx);
+					return sessions.size && ctx.action === "resume" ? null : a;
+				},
+				async invalidateSessions(ctx) {
+					calls.push(ctx.operationId);
+					expect(await state(w)).toEqual({ state: "suspended", g: "1" });
+					if (fail) throw Error();
+					sessions.clear();
+				},
+			});
+			const second = { ...hold, holdId: "billing", reason: "payment", operationId: "second" };
+			expect(await l.suspend(hold)).toEqual({ status: "invalidation_pending" });
+			sessions.add("before-second");
+			expect(await l.suspend(second)).toEqual({ status: "invalidation_pending" });
+			fail = false;
+			expect((await l.suspend(hold)).status).toBe("refused");
+			expect(sessions.size).toBe(2);
+			expect(await l.suspend(second)).toEqual({ status: "already_applied" });
+			expect(calls).toEqual(["one", "second", "second"]);
+			expect(sessions.size).toBe(0);
+			expect((await state(w))?.state).toBe("suspended");
+			expect(await l.clearHold({ ...hold, operationId: "clear" })).toEqual({ status: "cleared" });
+			expect(await l.clearHold({ ...second, operationId: "clear-second" })).toEqual({
+				status: "cleared",
+			});
+			expect(await l.resume({ ...request, operationId: "resume" })).toEqual({ status: "resumed" });
+		} finally {
+			await w.close();
+		}
+	});
+	run(
+		`${dialect}: an ineligible suspended successor currently rolls back sibling publication`,
+		async () => {
+			const w = await setup(true);
+			try {
+				const l = lifecycle(w);
+				await w.query(`UPDATE ${w.app}member SET tenure='fresh' WHERE uid='alice'`);
+				await w.query(`UPDATE ${w.app}"user" SET account='u2' WHERE id='alice'`);
+				expect(await l.readmit({ ...request, operationId: "publish-t" })).toEqual({
+					status: "rebound",
+				});
+				expect(await l.suspend(hold)).toEqual({ status: "suspended" });
+				await w.query(`UPDATE ${w.app}member SET status='off' WHERE uid='alice' AND tenant='t'`);
+				expect(await l.readmit({ ...request, tenantId: "u", operationId: "publish-u" })).toEqual({
+					status: "refused",
+					reason: "conflict",
+				});
+				expect(
+					await w.query(
+						`SELECT tenant_id,state,CAST(generation AS text) AS g FROM ${w.app}rb_binding WHERE subject_id='alice' ORDER BY tenant_id`,
+					),
+				).toEqual([
+					{ tenant_id: "t", state: "suspended", g: "2" },
+					{ tenant_id: "u", state: "reconciling", g: "1" },
+				]);
+				expect(
+					await w.query(
+						`SELECT state,proposed_u FROM ${w.rec}account_head WHERE subject_id='alice'`,
+					),
+				).toEqual([{ state: "frozen", proposed_u: "u2" }]);
+				expect(
+					await w.query(`SELECT state FROM ${w.rec}job WHERE operation_id='publish-u'`),
+				).toEqual([{ state: "pending" }]);
+			} finally {
+				await w.close();
+			}
+		},
+	);
+	run(`${dialect}: reject malformed lifecycle events and reservations in storage`, async () => {
+		const w = await setup();
+		try {
+			const valid = [
+				"'t'",
+				"'alice'",
+				"1",
+				"'op'",
+				"'suspend'",
+				"'hold'",
+				"'reason'",
+				"'boss'",
+				"1",
+				"'proof'",
+				"'fingerprint'",
+				"'now'",
+			];
+			for (const [index, value] of [
+				[2, "0"],
+				[8, "0"],
+				[4, "'unknown'"],
+				[4, "'resume'"],
+				[5, "NULL"],
+				[6, "NULL"],
+				...[0, 1, 3, 5, 6, 7, 9, 10, 11].map((i) => [i, "''"] as const),
+			] as const) {
+				const fields = [...valid];
+				fields[index] = value;
+				await expect(
+					w.query(`INSERT INTO ${w.rec}lifecycle VALUES (${fields.join(",")})`),
+				).rejects.toThrow();
+			}
+			await expect(
+				w.query(`INSERT INTO ${w.rec}operation VALUES ('op','f','job',-1,'t','alice','key')`),
+			).rejects.toThrow();
+			await expect(
+				w.query(`INSERT INTO ${w.rec}operation VALUES ('op','f','',0,'t','alice','key')`),
+			).rejects.toThrow();
+		} finally {
+			await w.close();
+		}
+	});
+	run(`${dialect}: a new peer takes over cleanup and fences the original operation`, async () => {
+		const w = await setup();
+		try {
+			await w.initialize();
+			await w.seed("grantRole");
+
+			await w.query(`UPDATE ${w.app}member SET tenure='fresh' WHERE uid='alice'`);
+			const original = lifecycle(w);
+			expect(await original.readmit(request)).toEqual({ status: "progress" });
+			let invalidationFails = true;
+			const replacement = lifecycle(w, {
+				async invalidateSessions() {
+					if (invalidationFails) throw Error();
+				},
+				async verify(ctx) {
+					expect(ctx.epoch).toBe(1n);
+					return { ...peer, actor: "ben", proof: "fresh-approval" };
+				},
+			});
+			const fresh = { ...request, operationId: "replacement" };
+			expect(await replacement.readmit(fresh)).toEqual({ status: "invalidation_pending" });
+			invalidationFails = false;
+			expect((await original.readmit(request)).status).toBe("refused");
+			expect(await replacement.readmit(fresh)).toEqual({ status: "rebound" });
+			expect(await replacement.readmit(fresh)).toEqual({ status: "already_applied" });
+			expect(
+				await w.query("SELECT subject_id FROM rb_item_rolebook_member WHERE subject_id='alice'"),
+			).toHaveLength(0);
+		} finally {
+			await w.close();
+		}
+	});
+	for (const change of ["tenure", "account", "both"]) {
+		run(
+			`${dialect}: supersede interrupted ${change} replacement without reusing abandoned claims`,
+			async () => {
+				const w = await setup();
+				try {
+					await w.initialize();
+					await w.seed("grantRole");
+					await w.initialize("other");
+					await w.seed("grantRole", "other");
+					const l = lifecycle(w);
+					await w.query(`UPDATE ${w.app}member SET tenure='fresh' WHERE uid='alice'`);
+					await w.query(`UPDATE ${w.app}"user" SET account='new' WHERE id='alice'`);
+					expect(await l.readmit(request)).toEqual({ status: "progress" });
+					if (change !== "account")
+						await w.query(`UPDATE ${w.app}member SET tenure='later' WHERE uid='alice'`);
+					if (change !== "tenure")
+						await w.query(`UPDATE ${w.app}"user" SET account='later' WHERE id='alice'`);
+					const fresh = { ...request, operationId: "replacement" };
+					expect(await l.readmit(fresh)).toEqual({ status: "progress" });
+					expect(await w.query(`SELECT state FROM ${w.rec}job WHERE operation_id='one'`)).toEqual([
+						{ state: "superseded" },
+					]);
+					expect((await l.readmit(request)).status).toBe("refused");
+					expect(await l.readmit(fresh)).toEqual({ status: "rebound" });
+					expect(await state(w)).toEqual({ state: "active", g: "2" });
+					expect(
+						await w.query(
+							"SELECT subject_id FROM rb_item_rolebook_member WHERE subject_id='alice'",
+						),
+					).toHaveLength(0);
+					await w.query(
+						`UPDATE ${w.app}member SET tenure='${change === "account" ? "third" : "fresh"}' WHERE uid='alice'`,
+					);
+					await w.query(`UPDATE ${w.app}"user" SET account='new' WHERE id='alice'`);
+					expect((await l.readmit({ ...request, operationId: "recycle" })).status).toBe("refused");
+				} finally {
+					await w.close();
+				}
+			},
+		);
+	}
+	run(
+		`${dialect}: suspended sibling clears and migrates while the shared head is frozen`,
+		async () => {
+			const w = await setup(true);
+			try {
+				const l = lifecycle(w);
+				const sibling = { ...hold, tenantId: "u" };
+				expect(await l.suspend(sibling)).toEqual({ status: "suspended" });
+				await w.query(`UPDATE ${w.app}member SET tenure='fresh' WHERE uid='alice'`);
+				await w.query(`UPDATE ${w.app}"user" SET account='new' WHERE id='alice'`);
+				expect(await l.readmit({ ...request, operationId: "first" })).toEqual({
+					status: "rebound",
+				});
+				expect(await l.clearHold({ ...sibling, operationId: "clear" })).toEqual({
+					status: "cleared",
+				});
+				expect(await l.readmit({ ...request, tenantId: "u", operationId: "second" })).toEqual({
+					status: "rebound",
+				});
+				expect(
+					await w.query(
+						`SELECT state,current_u FROM ${w.rec}account_head WHERE subject_id='alice'`,
+					),
+				).toEqual([{ state: "active", current_u: "new" }]);
+			} finally {
+				await w.close();
+			}
+		},
+	);
+	run(
 		`${dialect}: independent holds, immutable reasons, committed suspension before invalidation, continuous resume`,
 		async () => {
 			const w = await setup();
@@ -166,7 +462,7 @@ for (const dialect of ["sqlite", "postgres"] as const) {
 				if (dialect === "sqlite")
 					await expect(
 						w.query(
-							`INSERT OR REPLACE INTO ${w.rec}operation SELECT 'other',fingerprint,job_id,epoch FROM ${w.rec}operation`,
+							`INSERT OR REPLACE INTO ${w.rec}operation SELECT 'other',fingerprint,job_id,epoch,tenant_id,subject_id,approval_key FROM ${w.rec}operation`,
 						),
 					).rejects.toThrow("immutable");
 				expect(await state(w)).toEqual({ state: "reconciling", g: "1" });

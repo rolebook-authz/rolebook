@@ -75,11 +75,18 @@ export async function verifyActivation(
 	query: InspectionQuery,
 ) {
 	const s = session(binding, query);
-	requireFact(
-		(s.pg ? await postgresLayout(s, "inspection") : await sqliteLayout(s, true)) === seal.layout,
+	await withPinnedSearchPath(
+		s,
+		async () => {
+			requireFact(
+				(s.pg ? await postgresLayout(s, "inspection") : await sqliteLayout(s, true)) ===
+					seal.layout,
+			);
+			requireFact(matches(await marker(s), seal));
+			await verifyActivationIdentity(s);
+		},
+		true,
 	);
-	requireFact(matches(await marker(s), seal));
-	await withPinnedSearchPath(s, () => verifyActivationIdentity(s));
 }
 
 export async function activateEnrollment(

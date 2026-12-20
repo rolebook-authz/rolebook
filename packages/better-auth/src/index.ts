@@ -77,6 +77,7 @@ export {
 	type RolebookFirstAdmissionInput,
 	type RolebookFirstAdmissionResult,
 	type RolebookMembership,
+	type RolebookPeerPin,
 } from "./tenancy-operations.js";
 export {
 	type RolebookMembershipTablePluginOptions,

@@ -1105,6 +1105,25 @@ function at(options: Options, path: string, value: unknown, remove = false): Opt
 	return options;
 }
 
+test("explicit undefined is distinct from omitting trusted tenancy configuration", () => {
+	for (const make of [pgOptions, sqOptions]) {
+		for (const mode of ["single", "membership-table"] as const) {
+			const omitted = bound(make(mode));
+			for (const key of ["activation", "lifecycle", "runtimeRole"] as const) {
+				expect(omitted[key]).toBeUndefined();
+				refuses(
+					() => captureTenancyOptions(at(make(mode), `tenancy.${key}`, undefined)),
+					new RegExp(`tenancy[.]${key}`),
+				);
+				refuses(
+					() => captureTenancyOptions({ ...make(mode), [key]: undefined }),
+					/not a known option/,
+				);
+			}
+		}
+	}
+});
+
 test("activation options are exclusive to bound modes and trusted server configuration", () => {
 	for (const key of ["activation", "lifecycle", "runtimeRole"]) {
 		refuses(
@@ -3236,6 +3255,17 @@ describe("bound kits: public entries and registries", () => {
 					return Reflect.get(object, key, receiver);
 				},
 			});
+			for (const key of ["activation", "lifecycle", "runtimeRole"]) {
+				const options = Object.defineProperty(organizationOptions(), key, { value: undefined });
+				const error = await outcome(factory(new Proxy(options, {}) as never));
+				expect(error?.message).toContain(`options.${key} needs a bound tenancy mode`);
+			}
+			const hidden = Object.defineProperty(organizationOptions(), "tenancy", {
+				value: { mode: "organization" },
+			});
+			expect((await outcome(factory(new Proxy(hidden, {}) as never)))?.message).toContain(
+				"tenancy must be enumerable",
+			);
 			const bound = await outcome(factory(proxy as never));
 			expect(bound).toBeInstanceOf(RolebookConfigurationError);
 			expect(bound?.code).toBe("INVALID_OPTIONS");
@@ -3649,8 +3679,16 @@ describe("bound runtime: collaborator seams", () => {
 			}
 		};
 		expect(code(new Proxy({ storage }, {}))).toBe("accepted");
+		const hidden = Object.defineProperty({ storage }, "tenancy", {
+			value: { mode: "organization" },
+		});
+		expect(code(new Proxy(hidden, {}))).toBe("INVALID_OPTIONS");
 		expect(code(new Proxy({ storage, tenancy: { mode: "single" } }, {}))).not.toBe("accepted");
 		expect(code(new Proxy({ storage, ledger: undefined }, {}))).not.toBe("accepted");
+		for (const key of ["activation", "lifecycle", "runtimeRole"]) {
+			const options = Object.defineProperty({ storage }, key, { value: undefined });
+			expect(code(new Proxy(options, {}))).toBe("INVALID_OPTIONS");
+		}
 		const accessor = Object.defineProperty({ storage }, "deploymentId", {
 			enumerable: true,
 			get: () => "d",

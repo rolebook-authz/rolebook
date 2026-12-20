@@ -45,6 +45,7 @@ import {
 	assertAuthModels,
 	boundOperator,
 	kitMode,
+	peerForAdmission,
 	runAdmitted,
 	scopePolicy,
 	tenantForAdmission,
@@ -895,14 +896,38 @@ export function boundForRequest(
 	} catch (error) {
 		return Promise.reject(error);
 	}
-	return admitForRequest(auth, binding, captured);
+	return admitForRequest(auth, binding, captured).then((admitted) =>
+		boundRequestScope(binding.kit, admitted),
+	);
+}
+
+/** Same authenticated admission as forRequest, with an explicit tenant check in both modes. */
+export async function pinPeerForRequest(
+	auth: { readonly api: object },
+	binding: ServerBinding,
+	headers: Headers,
+	input: TenancyRoute,
+	initialized: () => Promise<void>,
+) {
+	const route = captureRoute(input);
+	const captured = captureBoundCall(
+		binding.mode,
+		headers,
+		binding.mode === "single" ? [] : [route],
+	);
+	// Keep the credential and expected headers from the same call across initialization.
+	const snapshot = { ...captured, headers: new Headers(captured.headers) };
+	await initialized();
+	const admitted = await admitForRequest(auth, binding, snapshot);
+	if (admitted.tenant !== route.tenantId) throw new RolebookUnauthenticatedError();
+	return peerForAdmission(binding.kit, admitted.ticket);
 }
 
 async function admitForRequest(
 	auth: { readonly api: object },
 	binding: ServerBinding,
 	captured: CapturedCall,
-): Promise<unknown> {
+): Promise<Admitted & { kind: "ready" }> {
 	const { kit } = binding;
 	const read = (auth.api as { readonly rolebookSession?: unknown }).rolebookSession;
 	if (typeof read !== "function") throw new TypeError("auth has no rolebook() plugin");
@@ -920,5 +945,5 @@ async function admitForRequest(
 	if (admitted.kind === "none" || !expectedScopeAdmits(captured.expected, admitted))
 		throw new RolebookUnauthenticatedError();
 	if (boundClosed(kit)) throw kitClosedError();
-	return boundRequestScope(kit, admitted);
+	return admitted;
 }

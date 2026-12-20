@@ -2,9 +2,9 @@
 "@rolebook/better-auth": minor
 ---
 
-Use `single` and `membership-table` tenancy with built-in PostgreSQL or Bun SQLite. After migrations and `apply()`, run the bounded, atomic `getRolebookMembership(auth).activate({ operationId })` offline. Save the returned marker and construct a fresh kit with `tenancy.activation`. Exact retries recover the same marker. Missing or mismatched markers block readiness, reads, checks, writes and first admission. Malformed markers fail startup. PostgreSQL supports a restricted `tenancy.runtimeRole`.
+Use `single` and `membership-table` tenancy with built-in PostgreSQL or Bun SQLite (both modes require `@rolebook/sharing-sqlite` 2.0.1 or later on SQLite). After migrations and `apply()`, run the bounded, atomic `getRolebookMembership(auth).activate({ operationId })` offline. Save the returned marker and construct a fresh kit with `tenancy.activation`. Exact retries recover the same marker. Missing or mismatched markers block readiness, reads, checks, writes and first admission. Malformed markers fail startup. PostgreSQL supports a restricted `tenancy.runtimeRole`.
 
-Use `admitFirst` for new members. Configure `tenancy.lifecycle` for suspension, reason-specific hold clearance, resume and readmission. A suspension blocks even owners. Returning members require independent approval and verified session invalidation. New memberships require resolved ownership and retirement of old grants.
+Use `admitFirst` for new members. Call `pinPeer(headers, { tenantId })` on the server to capture authenticated peer evidence before a job. Configure `tenancy.lifecycle` for suspension, reason-specific hold clearance, resume and readmission. A suspension blocks even owners. Returning members require independent approval and verified session invalidation. New memberships require resolved ownership and retirement of old grants.
 
 Select a workspace with `resolveTenant` or `getRolebook(auth).forRequest(headers, { tenantId })` in membership-table mode. Use `authClient.rolebook.refreshScope()` to refresh every scope controller. Drizzle and Prisma remain organization-only.
 

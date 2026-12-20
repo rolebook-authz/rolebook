@@ -223,6 +223,19 @@ const BOUND_ONLY = [
 	"runtimeRole",
 	"lifecycle",
 ] as const;
+/** Preserve enumerability for deferred organization guards without invoking accessors. */
+export function reservedSnapshot(options: object): Readonly<Record<string, unknown>> {
+	const keys = Reflect.ownKeys(options);
+	const copy: Record<string, unknown> = Object.create(null);
+	for (const key of ["tenancy", ...BOUND_ONLY, "families"]) {
+		if (!keys.includes(key)) continue;
+		const descriptor = Object.getOwnPropertyDescriptor(options, key);
+		if (!descriptor) continue;
+		if (!("value" in descriptor)) invalid(`options.${key} must be a data property`);
+		Object.defineProperty(copy, key, descriptor);
+	}
+	return Object.freeze(copy);
+}
 const RETIRED_FAMILIES =
 	"the top-level families option is retired: families derive from definition.resources";
 const REFUSED_IN_BOUND: Readonly<Record<string, string>> = Object.freeze({

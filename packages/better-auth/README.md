@@ -40,7 +40,7 @@ for the Sharing-free `/core` entry); for the server, the SQL adapter you use (`@
 `^1.2.0`, the first release whose policy-store migrations take a schema, which lists the eight
 policy-store tables, whose migrations declare the relations the Drizzle and Prisma kits check for
 collisions, and which can prove a delegated kit's executor belongs to its pool; or
-`@rolebook/sharing-sqlite`) and optionally `@rolebook/teams`; for the browser entries,
+`@rolebook/sharing-sqlite`, minimum 2.0.1 for `single` and `membership-table`) and optionally `@rolebook/teams`; for the browser entries,
 `@rolebook/client`, `nanostores`, and for React, `@rolebook/react` and `react >=18.3 <20`.
 `@rolebook/server`, `@rolebook/http` and `@rolebook/sharing-better-auth` are dependencies. The root
 entry's types name neither SQL adapter package, so an application that installs only one of them
@@ -237,11 +237,15 @@ the same marker. Nothing activates automatically. Store the marker independently
 a fresh server kit with `tenancy.activation`. A malformed marker fails startup. A missing or
 mismatched marker blocks readiness, reads, checks, writes and `admitFirst`. On PostgreSQL,
 set `tenancy.runtimeRole` explicitly for a restricted server role before activation. Run lifecycle
-jobs on a separate activated operator kit. Same-marker restores and moves are unsupported.
-Before serving again, independently rotate the marker, invalidate sessions and reconcile grants
-and revocations since backup.
+jobs on a separate activated operator kit. There is no in-place marker rotation. Restores, moves and protected
+grant or schema changes require fresh offline setup, session invalidation and reconciliation.
+Omit unused activation, runtime role and lifecycle settings entirely. Explicit `undefined` is invalid.
 
 Call `getRolebookMembership(auth).admitFirst({ tenantId, subjectId })` for newly eligible users.
+In either mode, call `getRolebookMembership(auth).pinPeer(headers, { tenantId })` on the runtime
+before a peer-approved job. Bind its authenticated actor, deployment, restore epoch, tenant and
+decimal-encoded generation to the trusted job. Restore the generation as a bigint. Recheck live
+authority independently under `verify` without acquiring another connection. Never trust a client pin.
 Uninterrupted members need no approval. Configure `tenancy.lifecycle` to verify authority and
 invalidate sessions. Use `suspend` to block even an owner immediately, with one durable hold
 per reason. An independent operator can suspend a sole user. Only a verified active independent
@@ -250,7 +254,9 @@ derived directly or indirectly from the subject. Without a peer, recovery is ref
 Use `resume` only after all clearances, proven session invalidation and continuous identity and
 membership. Only still-valid grants apply. For a new membership, resolve ownership explicitly
 and use `readmit` with fresh authorization to retire old grants before admitting it. Retry only
-with the same operation ID, state, epoch and evidence.
+with the same operation ID, state, epoch and evidence. Use unique hold IDs. Re-clear stale
+proofs with a new approval and operation. Each invalidation must cover all prior sessions.
+See [Returning members](https://rolebook.dev/docs/better-auth#returning-members) for retries.
 
 ## Server
 

@@ -13,6 +13,7 @@ import { participants } from "./membership-reconciliation-history.js";
 import type { Mandate } from "./membership-reconciliation-intent.js";
 import {
 	decimal,
+	digest,
 	max,
 	one,
 	opaque,
@@ -60,21 +61,36 @@ async function history(s: Session, r: Request) {
 		["operation_id", "action", "actor", "proof", "fingerprint"],
 		["hold_id", "reason"],
 	);
-	const rows = await fields.query(
-		`SELECT ${fields.sql},CAST(epoch AS text) AS n,CAST(actor_generation AS text) AS g FROM ${target} WHERE ${scope} ORDER BY epoch DESC LIMIT 514`,
+	const [last] = await fields.query(
+		`SELECT ${fields.sql},CAST(epoch AS text) AS n,CAST(actor_generation AS text) AS g FROM ${target} WHERE ${scope} ORDER BY epoch DESC LIMIT 1`,
 		args,
 	);
-	const last = rows[0];
-	const epoch = last ? decimal(last.n) : 0n;
-	const replay = last?.operation_id === r.operationId;
+	// Reservations can advance the epoch before external invalidation. An older
+	// attempt must stay fenced even if the replacement never reaches start.
+	const [latest] = await s.q(
+		`SELECT CAST(epoch AS text) AS n,approval_key FROM ${operationTable(s.pg)} WHERE ${scope} ORDER BY epoch DESC LIMIT 1`,
+		args,
+	);
+	const eventEpoch = last ? decimal(last.n) : 0n;
+	const reservedEpoch = latest ? decimal(latest.n, true) : 0n;
+	const epoch = reservedEpoch > eventEpoch ? reservedEpoch : eventEpoch;
+	const replay = eventEpoch === epoch && last?.operation_id === r.operationId;
 	const holds = new Map<string, Hold>();
-	const cycle = [];
-	for (const row of rows.slice(replay ? 1 : 0)) {
-		if (row.action === "resume" || row.action === "readmit") break;
-		requireFact(cycle.length < 512, "exhausted");
-		cycle.push(row);
-	}
-	for (const row of cycle.reverse()) {
+	// Rebuild the pre-operation snapshot on replay. Keep the original suspension
+	// and only the latest clearance per hold, regardless of the number of renewals.
+	const through = replay ? epoch - 1n : epoch;
+	const cycle = await fields.query(
+		`SELECT ${fields.sql},CAST(actor_generation AS text) AS g FROM ${target}
+ WHERE ${scope} AND epoch IN (
+   SELECT MAX(epoch) FROM ${target} WHERE ${scope} AND epoch<=?
+   AND epoch>COALESCE((SELECT MAX(epoch) FROM ${target} WHERE ${scope} AND epoch<=?
+     AND action IN ('resume','readmit')),0)
+   GROUP BY action,hold_id
+ ) ORDER BY epoch LIMIT 513`,
+		[...args, ...args, String(through), ...args, String(through)],
+	);
+	requireFact(cycle.length <= 512, "exhausted");
+	for (const row of cycle) {
 		opaque(row.hold_id);
 		opaque(row.reason);
 		opaque(row.actor);
@@ -113,7 +129,8 @@ async function history(s: Session, r: Request) {
 			"conflict",
 		);
 	return {
-		epoch: replay ? epoch - 1n : epoch,
+		epoch: through,
+		current: reservedEpoch === epoch ? latest : undefined,
 		holds: Object.freeze([...holds.values()]),
 		prior: replay ? last : undefined,
 	};
@@ -198,7 +215,7 @@ async function execute(s: Session, seal: Seal, t: LifecycleTicket): Promise<Life
 		),
 	);
 	const live = await evidence(s, tenantId, subjectId);
-	const { epoch, holds, prior } = await history(s, r);
+	const { epoch: base, holds, prior, current } = await history(s, r);
 	const op = operationTable(s.pg);
 	const reservation = await s.q(`SELECT fingerprint,job_id FROM ${op} WHERE operation_id=?`, [
 		r.operationId,
@@ -214,6 +231,9 @@ async function execute(s: Session, seal: Seal, t: LifecycleTicket): Promise<Life
 				"conflict",
 			)
 		: b;
+	const renewing = action === "readmit" && !reservation.length && !!current;
+	const epoch = renewing ? base + 1n : base;
+	requireFact(epoch < max || action !== "readmit", "exhausted");
 	const ctx = Object.freeze({
 		...r,
 		deploymentId: s.c.deploymentId,
@@ -244,11 +264,22 @@ async function execute(s: Session, seal: Seal, t: LifecycleTicket): Promise<Life
 		[tenantId, subjectId],
 	);
 	const pending = jobs.length ? one(jobs) : undefined;
+	const sameProposal = pending && pending.next_m === live?.m && pending.next_u === live?.u;
+	const approvalKey = digest("readmission-approval", [
+		a.actor,
+		String(a.actorGeneration),
+		a.proof,
+		ctx.nextM,
+		ctx.nextU,
+	]);
+	if (pending && renewing) requireFact(current.approval_key !== approvalKey, "conflict");
 	const jobId =
 		action === "readmit"
 			? completed
 				? reservation[0]?.job_id
-				: (pending?.operation_id ?? r.operationId)
+				: sameProposal
+					? pending.operation_id
+					: r.operationId
 			: r.operationId;
 	opaque(jobId);
 	if (!reservation.length && jobId !== r.operationId)
@@ -264,11 +295,14 @@ async function execute(s: Session, seal: Seal, t: LifecycleTicket): Promise<Life
 	else {
 		requireFact(!prior, "conflict");
 		one(
-			await s.q(`INSERT INTO ${op} VALUES (?,?,?,?) ON CONFLICT DO NOTHING RETURNING 1`, [
+			await s.q(`INSERT INTO ${op} VALUES (?,?,?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING 1`, [
 				r.operationId,
 				a.fingerprint,
 				jobId,
 				String(epoch),
+				tenantId,
+				subjectId,
+				approvalKey,
 			]),
 			"conflict",
 		);
@@ -297,19 +331,24 @@ async function execute(s: Session, seal: Seal, t: LifecycleTicket): Promise<Life
 		);
 		requireFact(
 			pending
-				? v.state === "reconciling" && pending.next_m === live.m && pending.next_u === live.u
+				? v.state === "reconciling" && String(pending.proof).startsWith("readmit.")
 				: ["active", "suspended", "retired"].includes(String(v.state)),
 			"conflict",
 		);
-		// Keep the immutable cleanup job and its tenure claim. Only a later
-		// epoch can reserve a new authorization for that same proposal.
-		const jobProof = pending ? pending.proof : a.fingerprint;
+		// Retain cleanup for a new approver. A changed successor needs its own
+		// job, but the prior job must still be a reserved lifecycle operation.
+		const jobProof = sameProposal ? pending.proof : a.fingerprint;
 		opaque(jobProof);
 		if (pending)
 			one(
 				await s.q(
 					`SELECT 1 FROM ${op} WHERE operation_id=? AND job_id=? AND fingerprint=? AND epoch<=?`,
-					[jobId, jobId, jobProof, String(epoch)],
+					[
+						String(pending.operation_id),
+						String(pending.operation_id),
+						String(pending.proof),
+						String(epoch),
+					],
 				),
 				"conflict",
 			);
@@ -354,13 +393,19 @@ async function execute(s: Session, seal: Seal, t: LifecycleTicket): Promise<Life
 		);
 	} else {
 		requireFact((cleaning || v.state === "suspended") && holds.length, "conflict");
-		if (action === "clearHold")
+		if (action === "clearHold") {
+			requireFact("holdId" in r, "conflict");
+			const hold = holds.find((h) => h.holdId === r.holdId);
+			requireFact(hold && hold.reason === r.reason, "conflict");
+			// A replacement is an independent approval of this exact hold and epoch.
+			// An unchanged attestation is only replayable under its original operation.
 			requireFact(
-				"holdId" in r &&
-					holds.some((h) => h.holdId === r.holdId && h.reason === r.reason && !h.clearedBy),
+				hold.clearedBy !== a.actor ||
+					hold.generation !== a.actorGeneration ||
+					hold.proof !== a.proof,
 				"conflict",
 			);
-		else
+		} else
 			requireFact(
 				!cleaning &&
 					v.head.state === "active" &&

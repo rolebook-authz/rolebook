@@ -61,6 +61,15 @@ for (const tenancy of [single, membership]) {
 				expect((await pool.query("SELECT to_regclass('app.rb_binding') AS id")).rows).toEqual([
 					{ id: null },
 				]);
+				await pool.query(`ALTER DEFAULT PRIVILEGES GRANT CREATE ON SCHEMAS TO ${role}`);
+				expect(await owner.activate(db, "deploy")).toEqual({
+					status: "refused",
+					reason: "privilege_missing",
+				});
+				await pool.query(`ALTER DEFAULT PRIVILEGES REVOKE CREATE ON SCHEMAS FROM ${role}`);
+				await pool.query(`GRANT CREATE ON SCHEMA rolebook_membership TO PUBLIC`);
+				expect((await owner.activate(db, "deploy")).status).toBe("refused");
+				await pool.query("REVOKE CREATE ON SCHEMA rolebook_membership FROM PUBLIC");
 				const attempts = await Promise.all([
 					owner.activate(db, "deploy"),
 					owner.activate(db, "deploy"),
@@ -94,11 +103,19 @@ for (const tenancy of [single, membership]) {
 				const probe = await runtime.connect();
 				try {
 					await probe.query("BEGIN READ ONLY");
-					await verifyActivation(
-						c,
-						first.seal,
-						async (sql, values) => (await probe.query(sql, [...values])).rows,
-					);
+					const path = async () => (await probe.query("SHOW search_path")).rows[0].search_path;
+					const original = await path();
+					let markerPath: string | undefined;
+					await verifyActivation(c, first.seal, async (sql, values) => {
+						if (
+							sql.startsWith("SELECT singleton,format_version,") &&
+							sql.includes("rblm_rec_arming")
+						)
+							markerPath = await path();
+						return (await probe.query(sql, [...values])).rows;
+					});
+					expect(markerPath).toBe("pg_catalog, pg_temp");
+					expect(await path()).toBe(original);
 					await probe.query("ROLLBACK");
 					for (const statement of [
 						"UPDATE app.rb_binding SET state='retired'",

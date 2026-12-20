@@ -10,7 +10,7 @@ import type {
 	RolebookHoldInput,
 	RolebookLifecycleInput,
 } from "./tenancy-lifecycle-types.js";
-import { boundInitialized } from "./tenancy-server.js";
+import { boundInitialized, pinPeerForRequest } from "./tenancy-server.js";
 import { isScopeTenant } from "./tenancy-wire.js";
 
 export interface RolebookActivationInput {
@@ -37,8 +37,19 @@ export type RolebookFirstAdmissionResult =
 			reason: Extract<FirstAdmission, { status: "refused" }>["reason"];
 	  }>;
 
+/** Server-side identity evidence only. Authorization must be verified separately. */
+export interface RolebookPeerPin {
+	readonly actor: string;
+	readonly tenantId: string;
+	readonly actorGeneration: bigint;
+	readonly deploymentId: string;
+	readonly restoreEpoch: string;
+}
+
 /** The operator helper of one Better Auth instance's `single` or `membership-table` kit. */
 export interface RolebookMembership extends RolebookMembershipLifecycle {
+	/** Authenticate the current peer before submitting an operator job. */
+	pinPeer(headers: Headers, input: { readonly tenantId: string }): Promise<RolebookPeerPin>;
 	/** Run offline and persist the returned activation in trusted server configuration. */
 	activate(input: RolebookActivationInput): Promise<RolebookActivationResult>;
 	/** Admit one subject that has no binding yet, from the application's live source rows. */
@@ -68,7 +79,7 @@ export function getRolebookMembership<TAuth extends RolebookAuthLike>(
 	auth: TAuth,
 ): RolebookMembership {
 	const { kit, binding } = pluginOf(auth);
-	if (isKit(kit))
+	if (isKit(kit) || !binding)
 		throw new RolebookConfigurationError(
 			"INVALID_OPTIONS",
 			"getRolebookMembership(auth) needs a single or membership-table kit; an organization kit uses removeMemberAccess()",
@@ -91,6 +102,9 @@ export function getRolebookMembership<TAuth extends RolebookAuthLike>(
 			);
 	};
 	return Object.freeze({
+		pinPeer(headers: Headers, input: { readonly tenantId: string }) {
+			return pinPeerForRequest(auth, binding, headers, input, initialized);
+		},
 		async activate(input: RolebookActivationInput) {
 			const { operationId } = captureRequest(input, ["operationId"]);
 			await initialized();

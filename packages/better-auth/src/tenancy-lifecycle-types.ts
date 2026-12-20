@@ -57,8 +57,12 @@ export interface RolebookLifecycleApproval {
 	readonly ownershipResolved?: true;
 }
 export interface RolebookLifecycleHooks {
-	/** Must revalidate live authority on every invocation, including retries. */
+	/** Revalidate live authority on every invocation, including retries. For a
+	 * replacement clearance, independently approve the exact reason and current
+	 * hold snapshot. Recovery must revalidate the latest clearance for each hold. */
 	verify(context: RolebookLifecycleContext): Promise<RolebookLifecycleApproval | null>;
-	/** Idempotent by operation. Called after suspension commits, before readmission. */
+	/** Idempotent by operation. Invalidate all prior sessions for this subject,
+	 * including those missed by earlier failed operations. Called after suspension
+	 * commits and before readmission. */
 	invalidateSessions(context: RolebookLifecycleContext): Promise<void>;
 }

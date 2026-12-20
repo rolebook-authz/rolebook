@@ -6,6 +6,8 @@ const elevatedRole = `r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolrep
  OR EXISTS (SELECT FROM pg_catalog.pg_auth_members WHERE member=r.oid)`;
 
 export async function verifyRuntimeAuthority({ q }: Session) {
+	// Reject non-owner CREATE on either protected schema before sealing and on
+	// every later check, including installations with inherited default ACLs.
 	// Only the configured runtime receives non-owner SELECT on the immutable
 	// marker. Its ACL is part of the layout seal. Recheck authority that can change without
 	// changing any ACL, even when verification runs as the offline owner.
@@ -17,7 +19,12 @@ export async function verifyRuntimeAuthority({ q }: Session) {
  WHERE n.nspname='rolebook_reconciliation' AND c.relname='rblm_rec_arming'
  AND a.grantee<>c.relowner AND (r.oid IS NULL OR ${elevatedRole}
  OR pg_catalog.has_table_privilege(r.oid,c.oid,'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
- OR pg_catalog.has_any_column_privilege(r.oid,c.oid,'INSERT,UPDATE,REFERENCES')) LIMIT 1`,
+ OR pg_catalog.has_any_column_privilege(r.oid,c.oid,'INSERT,UPDATE,REFERENCES'))
+ UNION ALL SELECT 1 FROM pg_catalog.pg_namespace n
+ CROSS JOIN LATERAL pg_catalog.aclexplode(n.nspacl) a
+ WHERE n.nspname IN ('rolebook_reconciliation','rolebook_membership')
+ AND a.grantee<>n.nspowner AND a.privilege_type='CREATE'
+ LIMIT 1`,
 		[],
 	);
 	requireFact(!elevated.length, "authorization_required");

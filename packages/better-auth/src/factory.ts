@@ -78,6 +78,7 @@ import {
 import {
 	assertOrganizationOnlyOptions,
 	assertOrganizationOnlySnapshot,
+	reservedSnapshot,
 	boundTenancyMode,
 	captureTenancyOptions,
 } from "./tenancy-options.js";
@@ -1317,36 +1318,14 @@ export function captureStorage(options: unknown): CapturedStorage {
 			});
 		});
 	}
-	if (checked === "deferred") assertOrganizationOnlySnapshot(reservedSnapshot(options));
+	if (checked === "deferred")
+		readingOptions(() => assertOrganizationOnlySnapshot(reservedSnapshot(options)));
 	const storage: unknown = (options as { readonly storage?: unknown }).storage;
 	const dialect: unknown =
 		typeof storage === "object" && storage !== null
 			? (storage as { readonly dialect?: unknown }).dialect
 			: undefined;
 	return Object.freeze({ delegated: false, storage, dialect });
-}
-
-/** The bound-only and discriminant keys the organization guard reads. */
-const TENANCY_KEYS = ["tenancy", "deploymentId", "ledger", "catalog", "families"] as const;
-
-/**
- * A top-level Proxy's reserved keys, read once: one `Reflect.ownKeys` and one descriptor per
- * reserved key present, inside `readingOptions` (a trap's error is `INVALID_OPTIONS`). An accessor
- * among them is refused unread. Every other legacy read stays exactly as 1.1.0 made it.
- */
-function reservedSnapshot(options: object): Readonly<Record<string, unknown>> {
-	return readingOptions(() => {
-		const keys = Reflect.ownKeys(options);
-		const copy: Record<string, unknown> = Object.create(null);
-		for (const key of TENANCY_KEYS) {
-			if (!keys.includes(key)) continue;
-			const descriptor = Object.getOwnPropertyDescriptor(options, key);
-			if (descriptor === undefined) continue;
-			if (!("value" in descriptor)) invalid(`options.${key} must be a data property`);
-			copy[key] = descriptor.value;
-		}
-		return Object.freeze(copy);
-	});
 }
 
 /**

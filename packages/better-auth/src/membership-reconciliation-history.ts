@@ -193,6 +193,7 @@ export async function inspectJob(
 	requireFact(job?.state !== "superseded", "conflict");
 	const origin = intent === "rejoin" ? "retired" : "active";
 	let prior: string | undefined;
+	let retainTenure = false;
 	for (const user of [id, m.actor]) {
 		const pending = await jobFields.query(
 			`SELECT ${jobFields.sql},CAST(old_generation AS text) AS g,CAST(revision AS text) AS rev
@@ -204,7 +205,7 @@ export async function inspectJob(
 			const previous = one(pending, "conflict");
 			opaque(previous.operation_id);
 			requireFact(
-				!String(previous.proof).startsWith("readmit.") &&
+				String(previous.proof).startsWith("readmit.") === !!readmission &&
 					previous.g === String(g) &&
 					previous.rev === "1" &&
 					previous.operation_id !== op &&
@@ -217,6 +218,7 @@ export async function inspectJob(
 				"conflict",
 			);
 			prior = previous.operation_id;
+			retainTenure = !!readmission && !!m.nextM && previous.next_m === m.nextM;
 		} else requireFact(pending.length === 0, "conflict");
 	}
 	if (job) {
@@ -273,7 +275,7 @@ export async function inspectJob(
 	requireFact(v.g === g && v.m === m.oldM && v.u === m.oldU, "conflict");
 	// Either a reused value or a colliding digest rules out a fresh claim.
 	if (!job && proposal) {
-		if (proposal.m)
+		if (proposal.m && !retainTenure)
 			requireFact(
 				!(
 					await q(
@@ -283,7 +285,11 @@ export async function inspectJob(
 				).length,
 				"conflict",
 			);
-		if (proposal.u && proposal.u !== v.head.current_u && v.head.state === "active")
+		if (
+			proposal.u &&
+			proposal.u !== v.head.current_u &&
+			(v.head.state === "active" || proposal.u !== v.head.proposed_u)
+		)
 			requireFact(
 				!(
 					await q(
@@ -305,13 +311,16 @@ export async function inspectJob(
 		);
 	} else if (v.live) requireFact(v.live.m === v.m && v.live.u === v.u, "conflict");
 	const replacing = intent !== "remove" && next.u !== v.head.current_u;
-	// A new rejoin needs an active head. Resuming or superseding a rejoin
-	// may retain its existing freeze, but cannot redirect it.
-	const frozen = v.head.state === "frozen" && replacing && v.head.proposed_u === next.u;
+	// Only a freshly authorized lifecycle job may redirect a freeze. Retain
+	// every abandoned account claim, including across sibling tenants.
+	const redirect =
+		!!readmission && !job && v.head.state === "frozen" && replacing && v.head.proposed_u !== next.u;
+	const frozen =
+		v.head.state === "frozen" && replacing && (v.head.proposed_u === next.u || redirect);
 	requireFact(
 		intent === "rejoin"
-			? v.head.state === "active" || ((job || prior) && frozen)
-			: v.head.current_u === v.u &&
+			? v.head.state === "active" || ((job || prior || readmission) && frozen)
+			: (v.head.current_u === v.u || (readmission && frozen)) &&
 					(v.head.state === "active" ||
 						frozen ||
 						(v.head.state === "frozen" && intent === "remove")),
@@ -327,19 +336,32 @@ export async function inspectJob(
 		);
 		requireFact(!pending.length, "conflict");
 	}
-	if (job) {
-		requireFact(
-			job.next_m === next.m && job.next_u === next.u && (!replacing || v.head.state === "frozen"),
-			"conflict",
-		);
+	if (job || retainTenure) {
+		if (job)
+			requireFact(
+				job.next_m === next.m && job.next_u === next.u && (!replacing || v.head.state === "frozen"),
+				"conflict",
+			);
 		if (next.m)
 			one(
 				await q(
-					`SELECT 1 FROM ${rec.tenure_claim} WHERE ${key} AND tenure_digest=? AND tenure=? AND generation=? AND operation_id=?`,
-					[t, id, digest("tenure-claim", [next.m]), next.m, String(g + 1n), op],
+					`SELECT 1 FROM ${rec.tenure_claim} r WHERE ${key} AND tenure_digest=? AND tenure=? AND generation=? AND (operation_id=? OR
+ (EXISTS (SELECT 1 FROM ${rec.job} j WHERE j.tenant_id=? AND j.subject_id=? AND j.operation_id=r.operation_id AND j.next_m=r.tenure AND j.old_generation=? AND j.state='superseded') AND ?='yes'))`,
+					[
+						t,
+						id,
+						digest("tenure-claim", [next.m]),
+						next.m,
+						String(g + 1n),
+						prior ?? op,
+						t,
+						id,
+						String(g),
+						readmission ? "yes" : "no",
+					],
 				),
 			);
-		if (replacing)
+		if (job && replacing)
 			one(
 				await q(
 					`SELECT 1 FROM ${rec.account_claim} WHERE subject_id=? AND account_digest=? AND account=?`,
@@ -355,6 +377,8 @@ export async function inspectJob(
 		replacing,
 		origin,
 		prior,
+		retainTenure,
+		redirect,
 		proposalFingerprint,
 		pending: !!job,
 	} as const;
@@ -494,7 +518,7 @@ export async function block(s: Session, m: Mandate, p: Pending) {
 	const { tenantId: t, subjectId: id, operationId: op, intent, expectedGeneration: g } = m;
 	if (p.pending) return;
 	await transition(s, m, p, false);
-	if (next.m)
+	if (next.m && !p.retainTenure)
 		one(
 			await q(
 				`INSERT INTO ${rec.tenure_claim} VALUES (?,?,?,?,CAST(? AS bigint),?) ON CONFLICT DO NOTHING RETURNING 1`,
@@ -502,7 +526,7 @@ export async function block(s: Session, m: Mandate, p: Pending) {
 			),
 			"conflict",
 		);
-	if (replacing && v.head.state === "active") {
+	if (replacing && (v.head.state === "active" || p.redirect)) {
 		requireFact(decimal(v.head.n, true) < max - 1n, "exhausted");
 		one(
 			await q(
@@ -513,8 +537,8 @@ export async function block(s: Session, m: Mandate, p: Pending) {
 		);
 		one(
 			await q(
-				`UPDATE ${rec.account_head} SET state='frozen',proposed_u=?,revision=revision+1 WHERE subject_id=? AND state='active' AND revision=? RETURNING 1`,
-				[String(next.u), id, String(v.head.n)],
+				`UPDATE ${rec.account_head} SET state='frozen',proposed_u=?,revision=revision+1 WHERE subject_id=? AND state=? AND revision=? RETURNING 1`,
+				[String(next.u), id, String(v.head.state), String(v.head.n)],
 			),
 		);
 	}

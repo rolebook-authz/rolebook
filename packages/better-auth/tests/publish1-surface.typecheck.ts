@@ -2,6 +2,7 @@
 import {
 	getRolebookMembership,
 	type RolebookAuthLike,
+	type RolebookPeerPin,
 	type RolebookActivationResult,
 	type RolebookLifecycleHooks,
 	type RolebookLifecycleResult,
@@ -12,6 +13,13 @@ import {
 
 export async function provision(auth: RolebookAuthLike, lifecycle: RolebookLifecycleHooks) {
 	const membership = getRolebookMembership(auth);
+	const peer: RolebookPeerPin = await membership.pinPeer(new Headers(), { tenantId: "workspace" });
+	const generation: bigint = peer.actorGeneration;
+	void generation;
+	// @ts-expect-error The current session supplies the actor.
+	await membership.pinPeer(new Headers(), { tenantId: "workspace", actor: "claimed" });
+	// @ts-expect-error Both modes require a tenant check.
+	await membership.pinPeer(new Headers());
 	const activation: RolebookActivationResult = await membership.activate({ operationId: "deploy" });
 	// @ts-expect-error Offline enrollment is private.
 	await membership.enroll();

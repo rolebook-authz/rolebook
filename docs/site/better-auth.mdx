@@ -35,7 +35,7 @@ the mandatory `@rolebook/sharing` peer and the SQL adapter the application uses
 (`@rolebook/sharing-postgres` `^1.2.0`, the first release whose policy-store migrations take a schema,
 which lists the eight policy-store tables, whose migrations declare the relations the Drizzle and
 Prisma kits check for collisions, and which can prove a delegated kit's executor belongs to its pool;
-or `@rolebook/sharing-sqlite`), the `/drizzle`
+or `@rolebook/sharing-sqlite`, minimum 2.0.1 for `single` and `membership-table`), the `/drizzle`
 entry `drizzle-orm` `^0.45.2`, the `/prisma` entry an application-generated Prisma ORM client
 (`@prisma/client` and `@prisma/adapter-pg` `~7.10.1`), and the browser entries `@rolebook/client`, `nanostores` and (React) `@rolebook/react` with `react` `>=18.3 <20`.
 
@@ -964,6 +964,12 @@ started again, and an optional eligibility check. `user.incarnation` names a use
 when an account is replaced, and `user.eligibility` an equality check on the user row. These kits run
 on the built-in PostgreSQL and Bun SQLite storage only; `/drizzle` and `/prisma` stay organization-only.
 
+For these two modes use `@rolebook/sharing-sqlite` 2.0.1 or later on SQLite. Version 2.0.0
+lacks the membership check for reads that return early. Organization requirements are unchanged.
+Omit unused `tenancy.activation`, `tenancy.lifecycle` and `tenancy.runtimeRole` keys entirely.
+An explicit `undefined` is invalid for these trusted settings. Never put them at the top level,
+in organization mode or on an ORM kit. Only PostgreSQL accepts `runtimeRole`.
+
 ### Activate once, then start the server
 
 Prepare the membership and resource tables and run Better Auth's migrations. Leave resource
@@ -976,6 +982,9 @@ plus the runtime marker, and register `rolebook(kit)` without a resolver.
 import { Database } from "bun:sqlite";
 import {
   type RolebookLifecycleHooks,
+  type RolebookLifecycleApproval,
+  type RolebookLifecycleContext,
+  type RolebookPeerPin,
   getRolebook,
   getRolebookMembership,
   getRolebookMigrations,
@@ -992,10 +1001,21 @@ declare const sharing: Pick<
 declare function activeWorkspaceOf(userId: string): Promise<string | undefined>;
 
 const database = new Database("/srv/app/data/app.db"); // configured as in "Set up on SQLite"
-declare const verifyApproval: RolebookLifecycleHooks["verify"];
+// App-owned authority service. Authenticate the job and recheck all evidence on each call.
+declare function liveDecision(ctx: RolebookLifecycleContext): Promise<{
+  peer: RolebookPeerPin;
+  evidence: Omit<RolebookLifecycleApproval, "actor" | "actorGeneration" | "suspensionOnly">;
+} | null>;
 declare const revokePriorSessions: RolebookLifecycleHooks["invalidateSessions"];
 const lifecycle: RolebookLifecycleHooks = {
-  verify: verifyApproval,
+  async verify(ctx) {
+    const decision = await liveDecision(ctx);
+    if (!decision) return null;
+    const { peer, evidence } = decision;
+    if (peer.deploymentId !== ctx.deploymentId || peer.restoreEpoch !== ctx.restoreEpoch ||
+        peer.tenantId !== ctx.tenantId || peer.actor === ctx.subjectId) return null;
+    return { ...evidence, actor: peer.actor, actorGeneration: peer.actorGeneration };
+  },
   invalidateSessions: revokePriorSessions,
 };
 
@@ -1073,9 +1093,11 @@ export async function readInWorkspace(request: Request, workspaceId: string) {
 ```
 
 **Restores and moves.** A backup can contain the same marker and older access decisions.
-Serving a restored or moved database with that marker is unsupported. Keep it offline until
-you independently rotate the marker, invalidate pre-restore sessions and reconcile every grant
-and revocation since the backup. Retrying activation does not rotate a marker.
+Rolebook has no in-place marker rotation API. An exact activation retry recovers the original
+marker. Restores, database moves and changes to protected schemas or access grants are unsupported
+under the existing activation. Keep traffic off, perform a fresh offline operator setup on a clean
+deployment, invalidate prior sessions and reconcile all grants and revocations before serving.
+Never edit the ledger or reuse a backup's marker to bypass verification.
 
 Verification compares the configured source predicates, catalog and ledger identity with the
 stored deployment, even when the mapped columns are unchanged. Retrying activation checks
@@ -1088,7 +1110,7 @@ before the application loads the history values.
 Use the same schema for `betterAuthTables.schema` and `catalog.sharingSchema`. Both operator and
 runtime pools must resolve unqualified names there first. On PostgreSQL only, set
 `tenancy.runtimeRole` to the name of the restricted application role before activation. Omit
-it if no separate role is needed. The role must already exist, have no memberships in other roles
+it if no separate role is needed. The role must already exist, differ from the operator, have no memberships in other roles
 and lack `SUPERUSER`, `CREATEROLE`, `CREATEDB`, `REPLICATION` and `BYPASSRLS`.
 
 Rolebook never infers a runtime role. After `apply()` and before activation, grant it schema
@@ -1096,7 +1118,8 @@ Rolebook never infers a runtime role. After `apply()` and before activation, gra
 the user and membership source tables. Grant ordinary resource, Sharing and control permissions
 (`SELECT, INSERT, UPDATE, DELETE` on the tables the application manages) and the privileges
 Better Auth needs for its own operations. Remove default grants to other roles on new
-reconciliation tables before activation. Activation grants the following additional rights.
+reconciliation tables before activation. Reserve `CREATE` on the two protected schemas for
+their owners. Do not grant the runtime ownership of the database or protected objects. Activation grants the following additional rights.
 
 | Objects | Runtime privileges |
 | --- | --- |
@@ -1119,6 +1142,9 @@ Unrelated tables are outside this check. Use the runtime role for ordinary Shari
 including invitation journaling, and `admitFirst()`. Run lifecycle commands, including `readmit()`,
 on a separate offline operator kit with the saved activation and independent approval hooks.
 Keep operator credentials out of the request server. A deployment credential proves no approval.
+The runtime can pin a peer. It cannot run lifecycle commands or write their operation records.
+Treat the application role as trusted. Its source and Sharing write privileges still allow it
+to change application data. Never grant that role to end users.
 
 ### First admission
 
@@ -1139,6 +1165,41 @@ with `verify(context)` and `invalidateSessions(context)`. Implement these agains
 server records. Never accept approval facts from a request. Return `null` from `verify` if any
 required evidence is missing. Invalidate all prior sessions idempotently and independently
 verify completion before attesting `sessionsInvalidated`.
+
+**Capture the approving peer on the runtime server.** In both modes pass the actual request
+headers and the target tenant to `pinPeer`. Single mode checks the fixed tenant. Membership-table
+mode checks that tenant directly. A missing or revoked session or an unbound tenant rejects.
+The pin records identity at admission. It grants no permission and has no HTTP endpoint.
+
+```ts group=bound-tenancy
+export async function capturePeer(request: Request, tenantId: string) {
+  const peer = await getRolebookMembership(auth).pinPeer(request.headers, { tenantId });
+  // Store only in the authenticated server job, bound to its exact target and action.
+  return { ...peer, actorGeneration: peer.actorGeneration.toString() };
+}
+
+export function decodeTrustedPeer(
+  row: Omit<RolebookPeerPin, "actorGeneration"> & { actorGeneration: string },
+): RolebookPeerPin {
+  if (!/^[1-9][0-9]{0,18}$/.test(row.actorGeneration)) throw new Error("Invalid generation");
+  const actorGeneration = BigInt(row.actorGeneration);
+  if (actorGeneration > 9223372036854775807n) throw new Error("Generation out of range");
+  return { ...row, actorGeneration };
+}
+```
+
+Authenticate and validate the entire stored job before decoding the decimal generation. Never
+take a peer ID, pin, proof or generation from a client, convert through a JavaScript number or
+guess generation one. Bind the decision to the exact transition and its evidence. Implement
+`liveDecision` above against independent trusted records, returning `null` on any mismatch.
+For a clearance recheck, load the decision for that hold and its recorded approver, even when
+another peer requested recovery. The operator transaction checks the active peer generation.
+`verify` runs under locks. Do not call `pinPeer`, check out another pool connection or re-enter
+Sharing there. Capture the pin before starting the job.
+
+Session verification is point-in-time. Revocation can race work already in progress. A held
+request scope rechecks the session and compares its pinned lifecycle epoch with current state.
+After suspension and recovery obtain a new scope. The pin itself does not track future revocation.
 
 ```ts group=bound-tenancy
 const members = getRolebookMembership(auth);
@@ -1171,23 +1232,36 @@ For each `verify` call, supply the verified `actor`, `actorGeneration`, stable `
 An independently verified server operator can suspend even a sole user with `suspensionOnly: true`
 and its credential generation as `actorGeneration`. This authority can only block access.
 All other actions require an active independent peer. During resume and readmission, `verify`
-receives `action: "clearHold"` again for every cleared hold. Revalidate each original approver
+receives `action: "clearHold"` again for every cleared hold. Revalidate the latest approver on each hold
 and return the same actor, generation, proof and approved reason.
 
 - Suspend immediately, even for an owner. Each independent reason needs its own durable hold.
-  Access stays blocked if session invalidation fails. Retry the same suspension to finish it.
+  Never reuse a hold ID for that tenant and subject, even after recovery. Keep at most 256 holds
+  per cycle. Access stays blocked if invalidation fails. The latest invalidation must revoke
+  **all** prior sessions, including any missed by failed earlier operations. Verify completion
+  against the current epoch. Retry the same suspension while it remains current. A newer hold
+  supersedes the older retry. Finish invalidation through the newest suspension. If a clearance intervened, suspend with a fresh hold and operation ID.
 - Clear each hold separately. Require a verified, active peer authorized for that specific reason.
   Check linked identities and the full chain of grants, sponsorship and delegation. Reject anyone
   linked to the subject or deriving authority from them, even indirectly. If no independent peer
   exists, recovery is unsupported and returns `authorization_required`.
-  Even a deployment operator cannot re-enable a sole user.
+  Even a deployment operator cannot re-enable a sole user. If a proof expires or its approver
+  leaves, call `clearHold` again for the same hold and reason with a fresh operation ID and a
+  new independent approval. Recovery rechecks the latest clearance for every hold.
 - Resume only after every hold is cleared, previous sessions are provably invalidated and both
   identity and membership have been continuous (`continuous` and `sessionsInvalidated`). Only still-valid grants apply.
-- For a new tenure or identity, require fresh authorization, explicitly resolve ownership and retire
+- In single mode, readmission needs a configured `user.incarnation` with a changed value.
+  In membership-table mode, it needs a changed tenure. Require fresh authorization, explicitly resolve ownership and retire
   the old grants before readmission. Verify `freshAuthorization` and `ownershipResolved`. Never reuse tenure or account incarnation values.
+  During readmission the verifier runs before and after invalidation. Keep the same proof and
+  attest `sessionsInvalidated` on recheck only after independently confirming success.
 - Use one stable operation ID per action. Retries must match the full state, including the deployment
   and restore epoch, membership generation, identity, tenure, holds and approval evidence. Recheck
-  live authority on every attempt. Stop on conflict or refusal.
+  live authority on every attempt. Retry `progress` with the same input until `rebound`.
+  Stale retries are refused. If the proposed successor or approving peer changes during cleanup,
+  obtain fresh authorization and start a new `readmit` operation with a new ID. Recheck ownership,
+  clearances and session invalidation. After a new hold, clear it first and authorize recovery
+  against the new epoch. Never treat a refusal or pending invalidation as success.
 
 ## Lifecycle on your database
 
@@ -2577,12 +2651,28 @@ The membership operations of an auth instance whose `rolebook()` plugin holds a 
 
 ```ts api="@rolebook/better-auth"
 interface RolebookMembership extends RolebookMembershipLifecycle {
+  pinPeer(headers: Headers, input: { readonly tenantId: string }): Promise<RolebookPeerPin>;
   activate(input: RolebookActivationInput): Promise<RolebookActivationResult>;
   admitFirst(input: RolebookFirstAdmissionInput): Promise<RolebookFirstAdmissionResult>;
 }
 ```
 
 Server-only operations for [activation, admission and returning members](#single-and-membership-table-tenancy).
+
+### `RolebookPeerPin`
+
+```ts api="@rolebook/better-auth"
+interface RolebookPeerPin {
+  readonly actor: string;
+  readonly tenantId: string;
+  readonly actorGeneration: bigint;
+  readonly deploymentId: string;
+  readonly restoreEpoch: string;
+}
+```
+
+Frozen identity evidence for the authenticated peer in one activated tenant. See
+[Returning members](#returning-members) for trusted transfer and independent approval checks.
 
 ### `RolebookActivationInput`
 
@@ -2671,7 +2761,11 @@ type RolebookLifecycleContext = Request & Readonly<{
 }>;
 ```
 
-The exact transition being verified. `oldM` and `nextM` describe the previous and current membership tenure, and `oldU` and `nextU` the account incarnation. Bind approval to the deployment, restore epoch, hold history and generation.
+Here `Request` is the lifecycle input plus `action`, distinct from an HTTP request.
+For `suspend` and `clearHold`, use `"holdId" in context` to access the hold ID and reason.
+Each `Hold` records its ID, reason and the latest clearance's actor (`clearedBy`), generation
+and proof, with null clearance fields while open. `expectedGeneration` belongs to the target.
+`oldM` and `nextM` describe the previous and current membership tenure, and `oldU` and `nextU` the account incarnation. Bind approval to the deployment, restore epoch, hold history and generation.
 
 ### `RolebookLifecycleInput`
 

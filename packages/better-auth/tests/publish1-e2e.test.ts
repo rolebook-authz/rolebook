@@ -414,7 +414,11 @@ for (const [dialect, open, skip] of ENGINES)
 					expect((await operator.activate({ operationId: "other" })).status).toBe("refused");
 					const headers = () => new Headers({ cookie: owner.agent.cookieHeader() });
 					const admission = { tenantId: TENANT, subjectId: owner.id };
-					const initialize = (kit: AnyBetterAuthSharingKit, resourceId = "d1") =>
+					const initialize = (
+						kit: AnyBetterAuthSharingKit,
+						resourceId = "d1",
+						ownerType = "user",
+					) =>
 						(
 							kit.adapters.document as unknown as {
 								initializeResource(input: object): Promise<string>;
@@ -423,7 +427,7 @@ for (const [dialect, open, skip] of ENGINES)
 							tenantId: TENANT,
 							resourceId,
 							actor: { type: "user", id: owner.id },
-							owner: { type: "user", id: owner.id },
+							owner: { type: ownerType, id: owner.id },
 							occurredAt: new Date(),
 						});
 					await insert();
@@ -436,7 +440,22 @@ for (const [dialect, open, skip] of ENGINES)
 							(await reconnect(auth.handler, owner.agent).json("/rolebook/scope")).status,
 						).toBe(503);
 						expect(await refusalCode(getRolebook(auth).forRequest(headers()))).not.toBe("resolved");
-						expect((await settled(initialize(kit))).error).toBeDefined();
+						for (const [id, type] of [
+							["missing", "user"],
+							["d1", "team"],
+							["d1", "user"],
+						] as const)
+							expect((await settled(initialize(kit, id, type))).error).toMatchObject({
+								code: "EVIDENCE_MISSING",
+								message:
+									kit === bootstrap
+										? "membership bridge: unarmed"
+										: "membership bridge: activation",
+							});
+						expect(
+							(await settled(getRolebookMembership(auth).pinPeer(headers(), { tenantId: TENANT })))
+								.error,
+						).toBeDefined();
 						const admitted = await settled(getRolebookMembership(auth).admitFirst(admission));
 						expect(admitted.error !== undefined || admitted.value?.status === "refused").toBe(true);
 					}
@@ -450,6 +469,8 @@ for (const [dialect, open, skip] of ENGINES)
 					});
 					const membership = getRolebookMembership(auth);
 					expect(await kit.ready()).toBe(true);
+					expect(await initialize(kit, "missing")).toBe("not_found");
+					expect(await initialize(kit, "d1", "team")).toBe("group_owner");
 					expect(
 						(await reconnect(auth.handler, owner.agent).json("/rolebook/scope")).body,
 					).toMatchObject({ status: "ready", scope: { actor: owner.id, tenant: TENANT } });
@@ -463,6 +484,34 @@ for (const [dialect, open, skip] of ENGINES)
 							can(resource: object, action: string): Promise<boolean>;
 						}>;
 					};
+					const route = { tenantId: TENANT };
+					const credentials = headers();
+					const pendingPeer = membership.pinPeer(credentials, route);
+					credentials.delete("cookie");
+					const peer = await pendingPeer;
+					const mismatch = headers();
+					mismatch.set("x-rolebook-actor", "someone-else");
+					expect((await settled(membership.pinPeer(mismatch, route))).error).toBeInstanceOf(
+						RolebookUnauthenticatedError,
+					);
+					expect(Object.isFrozen(peer)).toBe(true);
+					expect(peer).toEqual({
+						actor: owner.id,
+						tenantId: TENANT,
+						actorGeneration: 1n,
+						deploymentId: "deployment-p1",
+						restoreEpoch: expect.any(String),
+					});
+					expect((await settled(membership.pinPeer(new Headers(), route))).error).toBeInstanceOf(
+						RolebookUnauthenticatedError,
+					);
+					expect(
+						(await settled(membership.pinPeer(headers(), { tenantId: "initech" }))).error,
+					).toBeInstanceOf(RolebookUnauthenticatedError);
+					expect(
+						(await settled(membership.pinPeer(headers(), { ...route, actor: owner.id } as never)))
+							.error,
+					).toBeInstanceOf(TypeError);
 					const request = await helper.forRequest(headers());
 					expect([request.actor, request.tenant]).toEqual([owner.id, TENANT]);
 					if (mode === "membership-table") {
@@ -545,11 +594,16 @@ for (const [dialect, open, skip] of ENGINES)
 					const { nextCursor: cursor } = await tenant.listAccessible(listing);
 					expect(cursor).toBeString();
 					await tenant.listAccessible({ ...listing, cursor });
+					const priorPeer = await membership.pinPeer(
+						new Headers({ cookie: later.agent.cookieHeader() }),
+						route,
+					);
+					let approver = peer;
 					const offline = await engine.kit(mode, activation, undefined, {
 						async verify(ctx) {
 							return {
-								actor: owner.id,
-								actorGeneration: 1n,
+								actor: approver.actor,
+								actorGeneration: approver.actorGeneration,
 								proof: "approval",
 								verified: true,
 								independentIdentity: true,
@@ -604,11 +658,15 @@ for (const [dialect, open, skip] of ENGINES)
 					expect((await settled(held.can(resource, "read"))).value).not.toBe(true);
 					// Revoking just the session must retire a held scope even at an unchanged epoch.
 					const revoked = await login();
+					const revokedHeaders = new Headers({ cookie: revoked.cookieHeader() });
 					const revokedScope = await helper.forRequest(
 						new Headers({ cookie: revoked.cookieHeader() }),
 					);
 					expect(await revokedScope.can(resource, "read")).toBe(true);
 					expect((await revoked.json("/sign-out", { body: {} })).status).toBe(200);
+					expect((await settled(membership.pinPeer(revokedHeaders, route))).error).toBeInstanceOf(
+						RolebookUnauthenticatedError,
+					);
 					expect((await settled(revokedScope.can(resource, "read"))).value).not.toBe(true);
 					expect(await laterCan(continuous)).toBe(true);
 					const beforeReplacement = await helper.forRequest(
@@ -648,6 +706,22 @@ for (const [dialect, open, skip] of ENGINES)
 					const fresh = await login();
 					expect((await fresh.json("/rolebook/scope")).body.status).toBe("ready");
 					expect(await laterCan(fresh)).toBe(false);
+					const successor = await membership.pinPeer(
+						new Headers({ cookie: fresh.cookieHeader() }),
+						route,
+					);
+					expect(successor).toEqual({ ...priorPeer, actorGeneration: 3n });
+					approver = priorPeer;
+					expect(
+						(
+							await lifecycle.suspend({
+								...hold,
+								subjectId: owner.id,
+								operationId: "stale-peer",
+								holdId: "stale-review",
+							})
+						).status,
+					).toBe("refused");
 					const arming =
 						dialect === "sqlite" ? "rblm_rec_arming" : "rolebook_reconciliation.rblm_rec_arming";
 					const removeMarker = async () => {
@@ -683,7 +757,8 @@ async function leastPrivilegedRuntime(
 	connection.pathname = new URL(engine.url).pathname;
 	const runtime = new pg.Pool({
 		connectionString: connection.toString(),
-		max: 4,
+		max: 1,
+		connectionTimeoutMillis: 2000,
 		options: SEARCH_PATH,
 	});
 	let kit: AnyBetterAuthSharingKit | undefined;
@@ -692,7 +767,14 @@ async function leastPrivilegedRuntime(
 			"SELECT current_user AS who, has_database_privilege(current_user, current_database(), 'CREATE') AS can_create, (SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user) AS elevated",
 		);
 		expect(own.rows[0]).toEqual({ who: name, can_create: false, elevated: false });
-		kit = await engine.kit(mode, activation, runtime);
+		kit = await engine.kit(mode, activation, runtime, {
+			async verify() {
+				throw Error("runtime must be refused before approval");
+			},
+			async invalidateSessions() {
+				throw Error("runtime cannot invalidate sessions");
+			},
+		});
 		const plugin =
 			mode === "single"
 				? rolebook(kit as never)
@@ -728,6 +810,15 @@ async function leastPrivilegedRuntime(
 		expect(await operator.admitFirst({ tenantId: TENANT, subjectId: recipient.id })).toEqual({
 			status: "admitted",
 		});
+		const target = { tenantId: TENANT, subjectId: recipient.id, operationId: "runtime" };
+		const hold = { ...target, holdId: "runtime", reason: "review" };
+		for (const result of [
+			await operator.suspend(hold),
+			await operator.clearHold(hold),
+			await operator.resume(target),
+			await operator.readmit(target),
+		])
+			expect(result).toEqual({ status: "refused", reason: "authorization_required" });
 		const tenant = (
 			request as unknown as {
 				forTenant(): {

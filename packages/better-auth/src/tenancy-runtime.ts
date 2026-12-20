@@ -470,11 +470,16 @@ async function composeBound(
 	const checkActivation = async (run: ScopedStatement) => {
 		if (seams !== undefined && seal === undefined) return;
 		if (!seal) return refusal("EVIDENCE_MISSING", "unarmed");
-		await verifyActivation(
-			binding,
-			seal,
-			async (sql, values) => (await run(sql, values)).rows as never,
-		);
+		try {
+			await verifyActivation(
+				binding,
+				seal,
+				async (sql, values) => (await run(sql, values)).rows as never,
+			);
+		} catch (error) {
+			if (error instanceof Refusal) refusal("EVIDENCE_MISSING", "activation");
+			throw error;
+		}
 	};
 	const pinnedTenant =
 		captured.mode === "single" ? (captured.tenancy.tenantId as string) : undefined;
@@ -547,21 +552,24 @@ async function composeBound(
 		)
 			refusal("EVIDENCE_MISSING", "lifecycle_epoch");
 	};
-	// Better Auth may need its own checkout from the very same pool. Session revocation is
-	// observed at preflight and release, not atomically with a write. Inside a transaction
-	// only the pinned lifecycle epoch and binding are checked, through that transaction.
-	const preflightGrant = async (grant: AdmittedGrant) => {
-		await checkEpoch(kitRun, grant);
+	// One connection (one SQLite worker) owns all evidence for the decision.
+	// Better Auth can need that same connection, so check the session after release.
+	const snapshotRead = <T>(verify: (run: ScopedStatement) => Promise<T>): Promise<T> => {
+		if (!seal) return verify(kitRun);
+		return captured.dialect === "postgres"
+			? captured.storage.executor.transaction({ isolationLevel: "serializable" }, (tx) =>
+					verify((sql, values) => tx.query(sql, values)),
+				)
+			: (
+					executor as unknown as import("@rolebook/sharing-sqlite/bun-query").SqliteQueryExecutor
+				).transaction({ behavior: "deferred" }, (tx) =>
+					verify((sql, values) => tx.query(sql, values)),
+				);
+	};
+	const checkSession = async (grant: AdmittedGrant) => {
 		if (grant.sessionCurrent && !(await grant.sessionCurrent()))
 			refusal("EVIDENCE_MISSING", "session");
 	};
-	/** PostgreSQL catalog inspection pins search_path locally to one transaction. */
-	const preflightActivation = () =>
-		captured.dialect === "postgres" && seal
-			? captured.storage.executor.transaction({ isolationLevel: "serializable" }, (tx) =>
-					checkActivation((sql, values) => tx.query(sql, values)),
-				)
-			: checkActivation(kitRun);
 	/** One unlocked read of the subjects through `run`'s executor. */
 	const read = (
 		reader: { query(sql: string, values?: readonly unknown[]): Promise<unknown> },
@@ -614,17 +622,20 @@ async function composeBound(
 			grant: AdmittedGrant | undefined,
 		) =>
 		async () => {
-			if (grant) await preflightGrant(grant);
-			if (seal) {
-				await preflightActivation();
-				if ((await scopeFacts(kitRun, tenantId)).tenantCounter !== facts.tenantCounter)
-					return false;
-			}
-			if (closed) return false;
-			const answer = await read(executor as never, tenantId, [
-				{ type: "user", id: subject.id, expectedGeneration: BigInt(generation) },
-			]);
-			return answer.verified;
+			const verified = await snapshotRead(async (run) => {
+				if (grant) await checkEpoch(run, grant);
+				if (seal) {
+					await checkActivation(run);
+					if ((await scopeFacts(run, tenantId)).tenantCounter !== facts.tenantCounter) return false;
+				}
+				if (closed) return false;
+				const answer = await read({ query: run }, tenantId, [
+					{ type: "user", id: subject.id, expectedGeneration: BigInt(generation) },
+				]);
+				return answer.verified;
+			});
+			if (verified && grant) await checkSession(grant);
+			return verified && !closed;
 		};
 	const mintScope = (
 		tenantId: string,
@@ -713,6 +724,13 @@ async function composeBound(
 			(pinnedTenant !== undefined && plan.tenantId !== pinnedTenant)
 		)
 			refusal("EVIDENCE_MISSING", "foreign_tenant");
+		// Even a non-applied initialization can carry a non-user owner.
+		// Verify the configured installation before interpreting participants.
+		const tx = scopedTransaction as {
+			query(sql: string, values: readonly unknown[]): Promise<{ readonly rows?: unknown }>;
+		};
+		const run: ScopedStatement = (sql, values) => tx.query(sql, values);
+		await checkActivation(run);
 		// 2. Participants: bounded, deduplicated by subject, users only. A reconciliation frame's
 		// removed subject is an inactive witness, never positive authority (E5).
 		if (plan.participants.length > MAX_BOUND_PARTICIPANTS)
@@ -720,6 +738,15 @@ async function composeBound(
 		const witness = entry.frame?.reconciliation?.subject;
 		const positive = new Map<string, ResourceRef>();
 		for (const participant of plan.participants) {
+			// A rejected group owner cannot be a positive user witness. The read
+			// still verifies the actor and never authorizes an initialization.
+			if (
+				phase === "read" &&
+				plan.lifecycleOperation === "initialize" &&
+				participant.role === "owner" &&
+				participant.subject.type === "team"
+			)
+				continue;
 			if (participant.subject.type !== "user") refusal("EVIDENCE_MISSING", "subject_kind");
 			if (participant.positive && participant.subject.id !== witness)
 				positive.set(participant.subject.id, participant.subject);
@@ -735,11 +762,6 @@ async function composeBound(
 				...(expectedGeneration === undefined ? {} : { expectedGeneration }),
 			};
 		});
-		const tx = scopedTransaction as {
-			query(sql: string, values: readonly unknown[]): Promise<{ readonly rows?: unknown }>;
-		};
-		const run: ScopedStatement = (sql, values) => tx.query(sql, values);
-		await checkActivation(run);
 		if (entry.frame) await checkEpoch(run, entry.frame.grant);
 		const pin = async (answer: BindingVerification) => {
 			if (!answer.verified) return refusal("EVIDENCE_MISSING", answer.reason);
@@ -946,19 +968,23 @@ async function composeBound(
 				(lifecycle && request.idempotencyFingerprint === undefined))
 		)
 			refusal("EVIDENCE_MISSING", "idempotencyKey");
-		// Adapter lifecycle writes can already own the only connection. Their fence verifies
-		// the pin in that transaction. Direct authorizations also need a preflight.
-		if (!lifecycle) await preflightActivation();
 		invocations.set(invocation, Object.freeze({ request, frame: own }));
-		if (own === undefined) return;
-		await preflightGrant(own.grant);
-		// The per-call re-verification: the actor at the admitted generation, one statement.
-		const answer = await read(executor as never, own.grant.tenant, [
-			{ type: "user", id: own.grant.actor, expectedGeneration: BigInt(own.grant.generation) },
-		]);
-		assertOpen();
-		if (!answer.verified) refusal("EVIDENCE_MISSING", answer.reason);
-		const facts = await scopeFacts(kitRun, own.grant.tenant);
+		// Lifecycle calls may already own the only connection. Their transaction fence
+		// verifies the activation, epoch and participants before returning a result.
+		if (lifecycle) return;
+		const facts = await snapshotRead(async (run) => {
+			await checkActivation(run);
+			if (!own) return;
+			await checkEpoch(run, own.grant);
+			const answer = await read({ query: run }, own.grant.tenant, [
+				{ type: "user", id: own.grant.actor, expectedGeneration: BigInt(own.grant.generation) },
+			]);
+			assertOpen();
+			if (!answer.verified) refusal("EVIDENCE_MISSING", answer.reason);
+			return scopeFacts(run, own.grant.tenant);
+		});
+		if (!own || !facts) return;
+		await checkSession(own.grant);
 		assertOpen();
 		invocationFacts.set(invocation, facts);
 		mintScope(own.grant.tenant, request.actor, own.grant.generation, facts);
@@ -1174,23 +1200,12 @@ async function composeBound(
 							deploymentId: binding.deploymentId,
 							generation: generation.toString(),
 							...(epoch === undefined ? {} : { lifecycleEpoch: epoch }),
+							...(seal ? { restoreEpoch: seal.epoch } : {}),
 							...(sessionCurrent ? { sessionCurrent } : {}),
 						}),
 					});
 				};
-				const snapshot = await settled(
-					!seal
-						? verify(kitRun)
-						: captured.dialect === "postgres"
-							? captured.storage.executor.transaction({ isolationLevel: "serializable" }, (tx) =>
-									verify((sql, values) => tx.query(sql, values)),
-								)
-							: (
-									executor as unknown as import("@rolebook/sharing-sqlite/bun-query").SqliteQueryExecutor
-								).transaction({ behavior: "deferred" }, (tx) =>
-									verify((sql, values) => tx.query(sql, values)),
-								),
-				);
+				const snapshot = await settled(snapshotRead(verify));
 				// Release the snapshot's connection before querying the session adapter. A
 				// lifecycle change after the snapshot leaves the grant pinned to the old epoch.
 				if (snapshot.status === "ready" && sessionCurrent && !(await settled(sessionCurrent())))
@@ -1262,7 +1277,7 @@ async function composeBound(
 			},
 			async activationReady() {
 				try {
-					await preflightActivation();
+					await snapshotRead(checkActivation);
 					return !closed;
 				} catch {
 					return false;

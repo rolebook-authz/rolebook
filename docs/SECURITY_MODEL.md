@@ -621,16 +621,32 @@ Keep operator credentials separate from the restricted PostgreSQL runtime.
 Suspension blocks owners too. Independent reason holds survive session invalidation failures.
 A new hold commits under the tenant barrier even during cleanup or an account freeze.
 It advances the hold epoch without removing earlier holds or releasing the blocked binding.
-An in-flight readmission cannot publish after that change. Clear each hold independently,
-then use a new operation ID and fresh approval for the same successor. Recovery rechecks
-session invalidation and ownership and retains the original cleanup journal and tenure claim.
-An independently verified operator may suspend a sole user but cannot clear holds or restore
-access on that authority. Recheck each clearance against a verified active peer authorized for
-that reason, excluding aliases and direct or transitive authority from the target. Without
-one, refuse recovery. Resume requires proven session invalidation, continuous identity and
-membership and all holds cleared. Only still-valid grants apply. A new tenure requires fresh
-authorization, resolved ownership and retirement of prior grants. Bind retries to the full
-state and epoch. See [application tenancy](site/better-auth.mdx#single-and-membership-table-tenancy).
+An in-flight readmission cannot publish after that change. An independently verified
+operator may suspend a sole user but cannot clear holds or restore access on that authority.
+
+If invalidation fails, keep the subject blocked. Retry the latest suspension with its
+original operation ID and unchanged approval while it remains current. If a second hold
+has committed, the first operation is stale. Retry the second suspension instead. Its
+idempotent invalidation hook must revoke **all** prior sessions for the subject, including
+any missed by the first attempt. An `already_applied` response after that retry leaves both
+holds in force. If another event has advanced the epoch, complete invalidation independently
+before attesting to it. Never attest to success based solely on a committed suspension.
+
+Clear each hold independently. If a clearance loses authority, use a new operation ID
+and fresh independent approval for that same hold and reason. This appends an audit event,
+advances the epoch and leaves other holds unchanged. At recovery, revalidate the latest
+clearance for every hold against a verified active peer authorized for its reason, excluding
+aliases and direct or transitive authority from the target. Without one, refuse recovery.
+Resume requires proven session invalidation, continuous identity and membership and all
+holds cleared. Only still-valid grants apply.
+
+A new tenure requires fresh authorization, resolved ownership and retirement of prior grants.
+Bind retries to the full state and epoch. If the approver or successor changes during cleanup,
+use a new operation ID and fresh approval. The reservation fences earlier attempts before
+session invalidation. An unchanged proposal retains its cleanup job. A changed proposal
+supersedes the pending job and preserves its history and abandoned identity claims. Recovery
+rechecks ownership and session invalidation before publication.
+See [application tenancy](site/better-auth.mdx#single-and-membership-table-tenancy).
 
 In organization mode, `@rolebook/better-auth` relies on that fence for Better Auth's `member` and `user` rows, so its
 Sharing kit must reach the database Better Auth writes to. On Better Auth's built-in Kysely database
