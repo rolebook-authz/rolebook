@@ -233,6 +233,8 @@ describe("Changesets release plan", () => {
 		["Can I install @rolebook/cli@1.2.0?", "@rolebook/cli pins 1.2.0, expected 1.2.1"],
 		["~~~sh\nnpx @rolebook/cli@1.2.1\\\n  --help\n~~~\n\nCan I install @rolebook/cli@1.2.1?", null],
 		["npx @rolebook/cli@1.2.0&& true", "@rolebook/cli pins 1.2.0, expected 1.2.1"],
+		["Use @rolebook/cli@1.2.0! to install the compatibility tag.", null],
+		["`@rolebook/core/openapi.json` 0.0.1", "@rolebook/core pins 0.0.1, expected 4.0.0"],
 		["`@rolebook/cli` 1.2.0", "@rolebook/cli pins 1.2.0, expected 1.2.1"],
 		["`npx @rolebook/cli@1.2.0 init`", "@rolebook/cli pins 1.2.0, expected 1.2.1"],
 		["`npx @rolebook/cli@1.2.0_compat --help`", null],

@@ -2,6 +2,9 @@ import { valid } from "semver";
 
 // Treat a dotted export such as /openapi.json as one subpath. Version pins
 // include both install commands and versions printed next to package names.
+const specifierPattern = /(@rolebook\/[\w-]+)(\/[\w/-]+(?:\.[\w/-]+)*)?/g;
+const standaloneSpecifier = new RegExp(`^${specifierPattern.source}$`);
+
 export function* readmePackages(markdown: string) {
 	// Strip emphasis and link delimiters without stripping characters from
 	// npm tags inside code. Keep block boundaries and inline version labels.
@@ -21,8 +24,8 @@ export function* readmePackages(markdown: string) {
 			return "\n";
 		},
 		codespan(body) {
-			// A bare package may have a version label immediately after the span.
-			if (/^@rolebook\/[\w-]+$/.test(body)) return `\`${body}\``;
+			// A package or export may have a version label immediately after the span.
+			if (standaloneSpecifier.test(body)) return `\`${body}\``;
 			commands.push(body);
 			return " ";
 		},
@@ -32,7 +35,7 @@ export function* readmePackages(markdown: string) {
 }
 
 function* scan(text: string, prose: boolean) {
-	for (const match of text.matchAll(/(@rolebook\/[\w-]+)(\/[\w/-]+(?:\.[\w/-]+)*)?/g)) {
+	for (const match of text.matchAll(specifierPattern)) {
 		const [specifier, name, entry] = match;
 		if (!name) continue;
 		const suffix = text.slice(match.index + specifier.length);
@@ -47,8 +50,9 @@ function* scan(text: string, prose: boolean) {
 			// _compat. A shell operator can follow it without a space.
 			const value = end >= 0 ? raw.slice(0, end) : /^[^\s`"'&|;()<>]+/.exec(raw)?.[0];
 			if (value) {
+				// A literal ! can be part of an npm tag, even in prose.
 				const arg =
-					prose && end < 0 && quote !== "`" ? value.replace(/[.,:?!…。，！？：]+$/u, "") : value;
+					prose && end < 0 && quote !== "`" ? value.replace(/[.,:?…。，！？：]+$/u, "") : value;
 				pin = valid(arg.trim(), true) ?? undefined;
 			}
 		}

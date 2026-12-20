@@ -225,6 +225,10 @@ test("README checks rendered references, published Markdown routes and full expo
 		expect(check(`[Guide](https://rolebook.dev/${route})`)).toHaveLength(1);
 	}
 	expect(check("@rolebook/http/openapi.json")).toEqual([]);
+	expect(check("The `@rolebook/http/openapi.json` 0.0.1 schema is available.").join()).toContain(
+		"pins 0.0.1",
+	);
+	expect(check("Use @rolebook/cli@0.0.1! to install the compatibility tag.")).toEqual([]);
 	expect(check("@rolebook/react/admin.json")).toEqual([
 		"Unknown README export: @rolebook/react/admin.json",
 	]);
