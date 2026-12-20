@@ -5,6 +5,8 @@ import { join } from "node:path";
 import {
 	type BaselineRecord,
 	beginAttempt,
+	prepareAttempt,
+	sharingObservation,
 	blockedOutcome,
 	widerResults,
 	widerDiagnostics,
@@ -436,7 +438,7 @@ describe("merge", () => {
 		);
 		expect(m.problems).toEqual([
 			"malformed record at bad.jsonl:1: not JSON",
-			'malformed record at bad.jsonl:2: unknown field "extra"',
+			"malformed record at bad.jsonl:2: unknown field [redacted]",
 			"malformed record at bad.jsonl:3: invalid field status",
 			"malformed record at bad.jsonl:4: not a JSON object",
 		]);
@@ -630,6 +632,7 @@ describe("incomplete evidence", () => {
 		const dir = mkdtempSync(join(tmpdir(), "rolebook-output-"));
 		try {
 			const marker = "postgresql://test:private-marker'quoted-sentinel@localhost/example";
+			const credential = "host=db password\t=\tescaped-sentinel";
 			const records = replace("G0", "default", "G0/precedence", {
 				status: "failed",
 				reason: `${marker}\r\n<img> | [link](path)`,
@@ -637,9 +640,11 @@ describe("incomplete evidence", () => {
 			});
 			writeFileSync(
 				join(dir, "bad.jsonl"),
-				[...inputs(records).map((r) => r.text), JSON.stringify({ ...all[0], [marker]: 1 })].join(
-					"\n",
-				),
+				[
+					...inputs(records).map((r) => r.text),
+					JSON.stringify({ ...all[0], [marker]: 1 }),
+					JSON.stringify({ ...all[0], [credential]: 1 }),
+				].join("\n"),
 			);
 			const result = Bun.spawnSync(
 				[
@@ -659,6 +664,7 @@ describe("incomplete evidence", () => {
 			for (const text of [md, json, result.stdout.toString()]) {
 				expect(text).not.toContain("private-marker");
 				expect(text).not.toContain("quoted-sentinel");
+				expect(text).not.toContain("escaped-sentinel");
 				expect(text).toContain("redacted");
 			}
 			const escaped = renderMarkdown(
@@ -858,5 +864,71 @@ describe("evidence consistency", () => {
 			});
 		}
 		expect(pending({ actual: { strictExecuted: 0 } }).complete).toBe(true);
+	});
+});
+
+describe("evidence boundaries", () => {
+	test("a named retry invalidates old evidence before an interrupted database probe", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "rolebook-probe-"));
+		try {
+			const raw = join(dir, "wide-pg18-c.jsonl");
+			const failures = join(dir, "wide-pg18-c-failures.json");
+			const other = join(dir, "wide-pg18.jsonl");
+			for (const file of [raw, failures, other]) writeFileSync(file, "old");
+			const env = { ROLEBOOK_POSTGRES_TEST_URL: "fixture", ROLEBOOK_QUERY_READER_URL: "fixture" };
+			let probing = false;
+			let interrupt: () => void = () => {
+				throw Error("probe did not start");
+			};
+			const probe = () =>
+				new Promise<never>((_, reject) => {
+					probing = true;
+					interrupt = () => reject(Error("probe stopped"));
+				});
+			const attempt = prepareAttempt(suiteSpec("wide"), dir, "pg18-c", env, probe);
+			expect(probing).toBe(true);
+			expect(existsSync(raw)).toBe(false);
+			expect(existsSync(failures)).toBe(false);
+			expect(readFileSync(other, "utf8")).toBe("old");
+			interrupt();
+			expect((await attempt)?.blocked?.status).toBe("unrun");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("GS diagnostics never interpolate child-supplied values or field names", () => {
+		const target = required.find(
+			(e) => e.spec.caseId === "gs.flat.environment" && e.configuration.name === "pg18-c",
+		);
+		if (!target) throw Error("missing GS reference case");
+		const input = {
+			status: "passed",
+			configuration: "C-order reference",
+			expected: target.spec.expected,
+			actual: target.spec.expected,
+		};
+		const child = { status: "passed" as const, reason: null };
+		const value = "host=localhost password\t=\t'escaped-sentinel'";
+		for (const injected of [value, JSON.stringify(value), JSON.stringify(JSON.stringify(value))]) {
+			expect(redact(injected)).toBe("[redacted]");
+			for (const field of ["configuration", "status", "expected", "actual"]) {
+				const result = sharingObservation(
+					target.spec,
+					target.configuration,
+					{ ...input, [field]: injected },
+					child,
+				);
+				expect(result.status).toBe("failed");
+				expect(JSON.stringify(result)).not.toContain("escaped-sentinel");
+			}
+		}
+		expect(sharingObservation(target.spec, target.configuration, input, child).status).toBe(
+			"passed",
+		);
+	});
+
+	test("image evidence retains its manifest pin through redaction", () => {
+		for (const image of Object.values(POSTGRES_IMAGES)) expect(redact(image)).toBe(image);
 	});
 });

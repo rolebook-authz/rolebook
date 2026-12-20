@@ -581,8 +581,7 @@ export const MANIFEST: readonly SuiteSpec[] = [
 
 export function suiteSpec(suite: string, manifest: readonly SuiteSpec[] = MANIFEST): SuiteSpec {
 	const spec = manifest.find((s) => s.suite === suite);
-	if (!spec)
-		throw new Error(`Unknown suite ${JSON.stringify(suite)}. Use one of ${SUITES.join(", ")}.`);
+	if (!spec) throw new Error(`Unknown suite. Use one of ${SUITES.join(", ")}.`);
 	return spec;
 }
 
@@ -631,14 +630,10 @@ function compare(a: string | number, b: string | number): number {
 	return a < b ? -1 : a > b ? 1 : 0;
 }
 
-// URI userinfo can itself contain punctuation and quotes. Suppress the whole
-// field rather than guessing where a credential ends inside a diagnostic.
+// Do not try to parse a credential boundary inside a diagnostic. In particular,
+// whitespace and separators may already have been escaped by an upstream tool.
 export function redact(text: string): string {
-	if (
-		/(?:postgres(?:ql)?|mysql|libsql|https?):\/\/|(?:password|passwd|pwd|token|secret)\s*[:=]/i.test(
-			text,
-		)
-	)
+	if (/(?:postgres(?:ql)?|mysql|libsql|https?):[\\/]|password|passwd|pwd|token|secret/i.test(text))
 		return "[redacted]";
 	const host = hostname();
 	return host.length > 3 ? text.split(host).join("[host]") : text;
@@ -758,7 +753,7 @@ export function parseRecord(text: string): { record: BaselineRecord } | { error:
 		return { error: "not a JSON object" };
 	const fields = Object.keys(RECORD_FIELDS);
 	for (const key of Object.keys(value))
-		if (!fields.includes(key)) return { error: `unknown field ${JSON.stringify(key)}` };
+		if (!fields.includes(key)) return { error: "unknown field [redacted]" };
 	for (const [key, valid] of Object.entries(RECORD_FIELDS)) {
 		if (!(key in value)) return { error: `missing field ${key}` };
 		if (!valid((value as Record<string, unknown>)[key])) return { error: `invalid field ${key}` };
@@ -862,6 +857,13 @@ function matchesObservation(spec: CaseSpec, actual: Json): boolean {
 	}
 }
 
+function refusal(value: unknown): string | null {
+	if (value === null) return null;
+	return typeof value === "string" && /^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(value)
+		? value
+		: "[redacted]";
+}
+
 function validCodes(value: unknown): value is string[] {
 	return (
 		Array.isArray(value) &&
@@ -911,9 +913,9 @@ function contradiction(record: BaselineRecord, expected: ExpectedCase): string |
 	if (record.results.passed !== tests || record.attempts !== 1)
 		return "passed with inconsistent attempt or result counts";
 	if (spec.expect === "success" && record.refusalCode !== null)
-		return `unexpected refusal ${record.refusalCode}`;
+		return `unexpected refusal ${refusal(record.refusalCode)}`;
 	if (spec.expect === "refusal" && record.refusalCode !== spec.expectedRefusalCode)
-		return `refusal ${String(record.refusalCode)} instead of ${String(spec.expectedRefusalCode)}`;
+		return `refusal ${String(refusal(record.refusalCode))} instead of ${String(spec.expectedRefusalCode)}`;
 	if (!matchesObservation(spec, record.actual))
 		return "observation differs from the expected values";
 	if (configuration.db === "postgresql") {
@@ -1057,7 +1059,7 @@ export function mergeRows(
 			} else {
 				record = only;
 				status = only.status;
-				reason = only.reason ?? `${only.status} without a reason`;
+				reason = redact(only.reason ?? `${only.status} without a reason`);
 			}
 		}
 		rows.push({
@@ -1077,7 +1079,7 @@ export function mergeRows(
 					: configuration.applicability,
 			expect: spec.expect,
 			expectedRefusalCode: spec.expectedRefusalCode,
-			refusalCode: record?.refusalCode ?? null,
+			refusalCode: refusal(record?.refusalCode ?? null),
 			status,
 			reason,
 			expected: spec.expected,
@@ -1401,25 +1403,15 @@ function judge(
 ): Outcome {
 	if (failure !== null) return outcome("failed", actual, failure, { refusalCode });
 	if (spec.expect === "success" && refusalCode !== null)
-		return outcome("failed", actual, `unexpected refusal ${refusalCode}`, { refusalCode });
+		return outcome("failed", actual, "unexpected refusal", { refusalCode });
 	if (spec.expect === "refusal" && refusalCode !== spec.expectedRefusalCode)
-		return outcome(
-			"failed",
-			actual,
-			`expected refusal ${spec.expectedRefusalCode}, observed ${String(refusalCode)}`,
-			{
-				refusalCode,
-			},
-		);
+		return outcome("failed", actual, "refusal differs from the expected code", {
+			refusalCode,
+		});
 	if (!matchesObservation(spec, actual))
-		return outcome(
-			"failed",
-			actual,
-			`expected ${canonical(spec.expected)}, observed ${canonical(actual)}`,
-			{
-				refusalCode,
-			},
-		);
+		return outcome("failed", actual, "observation differs from the expected values", {
+			refusalCode,
+		});
 	return outcome("passed", actual, null, { refusalCode });
 }
 
@@ -1551,8 +1543,8 @@ function sensitivity(spec: CaseSpec, env: RunContext["env"]): Outcome {
 			failure = "sensitivity check did not reach the expected deny";
 		exit = result.exitCode === 0 ? "zero" : "nonzero";
 		completed = parseJsonOutput(result.output) !== null && /"decisions"/.test(result.output);
-	} catch (error) {
-		failure = `sensitivity control could not run: ${error instanceof Error ? error.message : String(error)}`;
+	} catch {
+		failure = "sensitivity control could not run";
 	} finally {
 		rmSync(json, { force: true });
 		rmSync(runner, { force: true });
@@ -1659,7 +1651,7 @@ export function widerResults(run: BunTest, spec = suiteSpec("wide")) {
 					c,
 					actual,
 					deadlineFailure,
-					codes.length === 1 && typeof codes[0] === "string" ? codes[0] : canonical(codes),
+					codes.length === 1 ? refusal(codes[0]) : "INCONSISTENT_REFUSALS",
 				),
 			);
 			continue;
@@ -1677,6 +1669,38 @@ export function widerResults(run: BunTest, spec = suiteSpec("wide")) {
 	}
 	out.set(caseOf(spec, "wide/tests"), aggregate(caseOf(spec, "wide/tests"), run));
 	return out;
+}
+
+// Child output is untrusted. Compare original fields but never interpolate them
+// into the diagnostic, including after JSON encoding.
+export function sharingObservation(
+	c: CaseSpec,
+	configuration: Configuration,
+	record: Record<string, Json>,
+	test: Pick<Outcome, "status" | "reason">,
+): Outcome {
+	const label = typeof record.configuration === "string" ? record.configuration : "";
+	const raw = record.actual;
+	const observed =
+		typeof raw === "string"
+			? raw
+			: isObject(raw) && typeof raw.outcome === "string"
+				? raw.outcome
+				: null;
+	const refusalCode =
+		observed !== null && observed.startsWith("AccessListingUnavailableError:")
+			? refusal(observed.slice("AccessListingUnavailableError:".length))
+			: null;
+	let failure: string | null = null;
+	if (test.status !== "passed") failure = test.reason ?? "test did not pass";
+	else if (record.status !== "passed") failure = "GS record did not pass";
+	else if (!sameJson(record.expected, c.expected))
+		failure = "GS expectation differs from the manifest";
+	else if (configuration.collation === "C" && label !== "C-order reference")
+		failure = "GS record lacks the C-order reference label";
+	else if (configuration.collation === "database" && !label.startsWith("database order ("))
+		failure = "GS record lacks the database order label";
+	return judge(c, reportedObservation(c, raw ?? null), failure, refusalCode);
 }
 
 const EXECUTORS: Readonly<Record<SuiteName, Executor>> = {
@@ -1767,7 +1791,7 @@ const EXECUTORS: Readonly<Record<SuiteName, Executor>> = {
 	},
 	GS({ spec, configuration, env, scratch }) {
 		const run = bunTest(spec.commands[0] as string[], env, scratch);
-		const records = lines(run.execution.output, "GS_RECORD") as Record<string, Json>[];
+		const records = lines(run.execution.output, "GS_RECORD").filter(isObject);
 		const out = new Map<CaseSpec, Outcome>();
 		for (const [caseId, testName] of Object.entries(GS_TESTS)) {
 			const c = spec.cases.find((s) => s.caseId === caseId) as CaseSpec;
@@ -1792,32 +1816,7 @@ const EXECUTORS: Readonly<Record<SuiteName, Executor>> = {
 				);
 				continue;
 			}
-			const record = found[0] as Record<string, Json>;
-			const label = typeof record.configuration === "string" ? record.configuration : "";
-			const raw = record.actual;
-			const observed =
-				typeof raw === "string"
-					? raw
-					: raw !== null &&
-						  typeof raw === "object" &&
-						  !Array.isArray(raw) &&
-						  typeof raw.outcome === "string"
-						? raw.outcome
-						: null;
-			const refusalCode =
-				observed !== null && observed.startsWith("AccessListingUnavailableError:")
-					? observed.slice("AccessListingUnavailableError:".length)
-					: null;
-			let failure: string | null = null;
-			if (test.status !== "passed") failure = test.reason ?? "test did not pass";
-			else if (record.status !== "passed") failure = `GS record status ${String(record.status)}`;
-			else if (!sameJson(record.expected, c.expected))
-				failure = `GS record expected ${canonical(record.expected)} differs from the manifest`;
-			else if (configuration.collation === "C" && label !== "C-order reference")
-				failure = `labelled ${JSON.stringify(label)}, not the C-order reference`;
-			else if (configuration.collation === "database" && !label.startsWith("database order ("))
-				failure = `labelled ${JSON.stringify(label)}, not the database order`;
-			out.set(c, judge(c, raw ?? null, failure, refusalCode));
+			out.set(c, sharingObservation(c, configuration, found[0] as Record<string, Json>, test));
 		}
 		out.set(caseOf(spec, "GS/tests"), aggregate(caseOf(spec, "GS/tests"), run));
 		return out;
@@ -1924,28 +1923,29 @@ export function blockedOutcome(spec: CaseSpec, reason: string): Outcome {
 	return outcome("unrun", null, spec.pending ?? reason);
 }
 
-export async function runSuite(
-	suiteName: string,
+export async function prepareAttempt(
+	spec: SuiteSpec,
 	outputDir: string,
-	options: { readonly configuration?: string } = {},
-): Promise<{
-	readonly records: BaselineRecord[];
-	readonly ok: boolean;
-	readonly file: string | null;
-}> {
-	const spec = suiteSpec(suiteName);
-	const env: Record<string, string | undefined> = { ...process.env };
+	configurationName: string | undefined,
+	env: RunContext["env"],
+	probe = detectDatabase,
+) {
+	// Resolve only manifest names. A named profile must lose its old evidence
+	// synchronously, even if the database probe never settles.
+	const named = spec.configurations.find((c) => c.name === configurationName);
+	const namedFile =
+		named?.applicability === "required" ? beginAttempt(outputDir, spec.suite, named) : null;
 	const url = env.ROLEBOOK_POSTGRES_TEST_URL;
 	let detected: Detected | null = null;
 	let blocked: { status: Status; reason: string } | null = null;
-	if (spec.database) {
+	if (spec.database && (configurationName === undefined || namedFile !== null)) {
 		env.ROLEBOOK_REQUIRE_POSTGRES = "1";
 		if (!url) blocked = { status: "unrun", reason: "ROLEBOOK_POSTGRES_TEST_URL is not set" };
 		else if (spec.reader && !env.ROLEBOOK_QUERY_READER_URL)
 			blocked = { status: "unrun", reason: "ROLEBOOK_QUERY_READER_URL is not set" };
 		else
 			try {
-				detected = await detectDatabase(url);
+				detected = await probe(url);
 			} catch {
 				blocked = {
 					status: "unrun",
@@ -1953,7 +1953,7 @@ export async function runSuite(
 				};
 			}
 	}
-	let configurationName = options.configuration;
+
 	if (configurationName === undefined) {
 		if (!spec.database) configurationName = spec.configurations[0]?.name;
 		else if (detected)
@@ -1965,21 +1965,43 @@ export async function runSuite(
 	const configuration = spec.configurations.find((c) => c.name === configurationName);
 	if (!configuration) {
 		console.error(
-			`No configuration ${JSON.stringify(configurationName ?? null)} for ${spec.suite}; pass --configuration with one of ${spec.configurations
+			`No matching configuration for ${spec.suite}; pass --configuration with one of ${spec.configurations
 				.filter((c) => c.applicability === "required")
 				.map((c) => c.name)
 				.join(", ")}. ${blocked?.reason ?? ""}`.trim(),
 		);
-		return { records: [], ok: false, file: null };
+		return null;
 	}
 	if (configuration.applicability !== "required") {
 		console.error(
 			`${spec.suite} ${configuration.name} is ${configuration.applicability}: ${configuration.reason}`,
 		);
-		return { records: [], ok: false, file: null };
+		return null;
 	}
 
-	const file = beginAttempt(outputDir, spec.suite, configuration);
+	return {
+		configuration,
+		detected,
+		blocked,
+		file: namedFile ?? beginAttempt(outputDir, spec.suite, configuration),
+	};
+}
+
+export async function runSuite(
+	suiteName: string,
+	outputDir: string,
+	options: { readonly configuration?: string } = {},
+): Promise<{
+	readonly records: BaselineRecord[];
+	readonly ok: boolean;
+	readonly file: string | null;
+}> {
+	const spec = suiteSpec(suiteName);
+	const env: Record<string, string | undefined> = { ...process.env };
+	const attempt = await prepareAttempt(spec, outputDir, options.configuration, env);
+	if (!attempt) return { records: [], ok: false, file: null };
+	const { configuration, detected, file } = attempt;
+	let { blocked } = attempt;
 	const runtime = `bun ${Bun.version}`;
 	const pinned = pinnedRuntime();
 	const commit = git(["rev-parse", "HEAD"]);
@@ -2073,7 +2095,7 @@ export async function runSuite(
 			fixtureDigest: digest,
 			expect: c.expect,
 			expectedRefusalCode: c.expectedRefusalCode,
-			refusalCode: o.refusalCode,
+			refusalCode: refusal(o.refusalCode),
 			expected: c.expected,
 			actual: reportedObservation(c, o.actual),
 			attempts: o.attempts,
@@ -2101,7 +2123,7 @@ export async function runSuite(
 			passed: records.filter((r) => r.status === "passed").length,
 			failed: records.filter((r) => r.status === "failed").length,
 			unrun: records.filter((r) => r.status === "unrun").length,
-			file,
+			file: redact(file),
 		}),
 	);
 	if (dirty)
