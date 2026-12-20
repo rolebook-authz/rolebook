@@ -268,6 +268,13 @@ async function promoteSite(
 	run(dir, ["bun", "ci"], ci);
 	for (const script of ["check", "test", "build"]) run(dir, ["bun", "run", script], ci);
 	const defaultDigest = docsDigest(checkOutput(dir, record));
+	// Finish each browser run before the next build replaces its static files.
+	run(dir, ["bun", "run", "check:examples"], ci);
+	run(dir, ["bun", "run", "playwright", "install", "--only-shell", "chromium"], {
+		...ci,
+		PLAYWRIGHT_SKIP_BROWSER_GC: "1",
+	});
+	run(dir, ["bun", "run", "test:e2e", "--workers=3"], ci);
 	run(dir, ["bun", "run", "build"], {
 		...ci,
 		LOCAL_PAGES: "products,cloud",
@@ -277,6 +284,7 @@ async function promoteSite(
 	const output = checkOutput(dir, record);
 	if (defaultDigest !== docsDigest(output))
 		throw new Error("Navigation flags changed the generated Markdown or LLM documents");
+	run(dir, ["bun", "run", "test:release"], ci);
 	onMain(source, core, record);
 	onMain(join(tmp, "rolebook-skills"), skills, bundle);
 	git(dir, "add", "--", "rolebook-source.json");
@@ -306,6 +314,8 @@ async function promoteSite(
 		if (state === "failure" || state === "error") throw new Error("Production deployment failed");
 		if (state === "success") {
 			try {
+				run(dir, ["bun", "scripts/check-discovery.ts", "--live"], ci);
+				run(dir, ["bun", "run", "test:release"], { ...ci, BASE_URL: "https://rolebook.dev" });
 				const fingerprint = await audit(output);
 				run(source, ["bun", "run", "verify:release-content"]);
 				onMain(source, core, record);
