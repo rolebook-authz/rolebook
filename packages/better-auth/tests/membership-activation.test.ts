@@ -1,6 +1,8 @@
 import { test, expect } from "bun:test";
 import { createMembershipActivator, verifyActivation } from "../src/membership-activation.js";
 import { captureBinding } from "../src/membership-binding-config.js";
+import { session } from "../src/membership-reconciliation-layout.js";
+import { replayWitness } from "../src/membership-reconciliation-plan.js";
 import {
 	membership,
 	single,
@@ -143,6 +145,62 @@ test("the activation fence covers marker insertion and an uncertain commit is re
 		await expect(owner.activate(connection, "deploy")).rejects.toThrow("lost commit response");
 		expect(probes).toBe(2);
 		expect((await owner.activate(w.observer, "deploy")).status).toBe("already_activated");
+	} finally {
+		w.close();
+	}
+});
+
+test("activation pins eligibility predicates, ledger names and enrolled catalog evidence", async () => {
+	const w = await sqliteWorld(membership);
+	try {
+		const first = await createMembershipActivator(w.config, sqlite).activate(w.db, "deploy");
+		if (first.status === "refused") throw Error(first.reason);
+		const check = (config: typeof w.config) =>
+			verifyActivation(
+				captureBinding(config, sqlite),
+				first.seal,
+				async (sql, values) => w.db.query(sql).all(...values) as Record<string, unknown>[],
+			);
+		await check(w.config);
+		const user = {
+			...membership.user,
+			eligibility: { ...membership.user.eligibility, equals: true },
+		};
+		await expect(check({ ...w.config, tenancy: { ...membership, user } })).rejects.toThrow();
+		await expect(
+			check({ ...w.config, ledger: { ...w.config.ledger, bindings: "other_binding" } }),
+		).rejects.toThrow();
+		w.db.exec("UPDATE rb_deployment SET catalog='{}'");
+		await expect(check(w.config)).rejects.toThrow();
+	} finally {
+		w.close();
+	}
+});
+
+test("replay rejects oversized fields, hex expansion and excess keys before projecting history", async () => {
+	const w = await sqliteWorld(membership);
+	try {
+		let projections = 0;
+		const s = session(captureBinding(w.config, sqlite), async (sql, values) => {
+			if (!sql.includes("sum(cost)")) projections++;
+			return w.db.query(sql).all(...values) as Record<string, unknown>[];
+		});
+		w.db.exec(
+			"CREATE TABLE rblm_rec_history(tenant_id TEXT,subject_id TEXT,tenure TEXT,account TEXT,generation INTEGER,phase TEXT)",
+		);
+		for (const [count, width] of [
+			[1, 4097],
+			[5500, 4096],
+			[100001, 1],
+		] as const) {
+			w.db.exec(`DELETE FROM rblm_rec_history;
+ WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<${count})
+ INSERT INTO rblm_rec_history SELECT 't',i,printf('%0*d',${width},1),NULL,1,'admit' FROM seq`);
+			await expect(
+				replayWitness(s, { epoch: "e", layout: "l", witness: "w", count: String(count) }),
+			).rejects.toThrow();
+			expect(projections).toBe(0);
+		}
 	} finally {
 		w.close();
 	}

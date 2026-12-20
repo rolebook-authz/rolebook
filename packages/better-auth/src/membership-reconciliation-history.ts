@@ -158,7 +158,12 @@ export async function participants(
 	return { target: subjects.get(id) as Subject, revision };
 }
 
-export async function inspectJob(s: Session, m: Mandate, phase: Phase, readmission = false) {
+export async function inspectJob(
+	s: Session,
+	m: Mandate,
+	phase: Phase,
+	readmission: string | false = false,
+) {
 	const { target: v, revision } = await participants(s, m, phase !== "step");
 	const { q, rec } = s;
 	const { tenantId: t, subjectId: id, operationId: op, expectedGeneration: g, intent } = m;
@@ -180,6 +185,11 @@ export async function inspectJob(s: Session, m: Mandate, phase: Phase, readmissi
 		[t, op],
 	);
 	const job = stored[0];
+	// Reauthorization changes the publication proof, never the original claim.
+	// A receipt outside the lifecycle scope cannot finish or redirect its job.
+	requireFact(readmission || !m.proof.startsWith("readmit."), "conflict");
+	const proposalProof = readmission || m.proof;
+	const proposalFingerprint = fingerprint({ ...m, proof: proposalProof });
 	requireFact(job?.state !== "superseded", "conflict");
 	const origin = intent === "rejoin" ? "retired" : "active";
 	let prior: string | undefined;
@@ -194,7 +204,8 @@ export async function inspectJob(s: Session, m: Mandate, phase: Phase, readmissi
 			const previous = one(pending, "conflict");
 			opaque(previous.operation_id);
 			requireFact(
-				previous.g === String(g) &&
+				!String(previous.proof).startsWith("readmit.") &&
+					previous.g === String(g) &&
 					previous.rev === "1" &&
 					previous.operation_id !== op &&
 					previous.old_m === v.m &&
@@ -211,7 +222,7 @@ export async function inspectJob(s: Session, m: Mandate, phase: Phase, readmissi
 	if (job) {
 		requireFact(
 			stored.length === 1 &&
-				job.fingerprint === fingerprint(m) &&
+				job.fingerprint === proposalFingerprint &&
 				job.subject_id === id &&
 				job.g === String(g) &&
 				job.old_m === m.oldM &&
@@ -219,7 +230,7 @@ export async function inspectJob(s: Session, m: Mandate, phase: Phase, readmissi
 				job.next_m === m.nextM &&
 				job.next_u === m.nextU &&
 				job.intent === intent &&
-				job.proof === m.proof,
+				job.proof === proposalProof,
 			"conflict",
 		);
 		if (job.state !== "pending") {
@@ -336,7 +347,17 @@ export async function inspectJob(s: Session, m: Mandate, phase: Phase, readmissi
 				),
 			);
 	}
-	return { done: false, v, revision, next, replacing, origin, prior, pending: !!job } as const;
+	return {
+		done: false,
+		v,
+		revision,
+		next,
+		replacing,
+		origin,
+		prior,
+		proposalFingerprint,
+		pending: !!job,
+	} as const;
 }
 type Pending = Extract<Awaited<ReturnType<typeof inspectJob>>, { done: false }>;
 
@@ -458,7 +479,7 @@ async function confirm(
 				m.proof,
 				op,
 				String(g),
-				fingerprint(m),
+				p.proposalFingerprint,
 				outcome,
 				pending ? "1" : "2",
 				String(p.revision + 1n),
@@ -506,7 +527,7 @@ export async function block(s: Session, m: Mandate, p: Pending) {
 				String(g),
 				p.origin,
 				op,
-				fingerprint(m),
+				p.proposalFingerprint,
 				intent,
 				v.m ?? "",
 				v.u ?? "",
@@ -530,14 +551,14 @@ export async function publish(s: Session, m: Mandate, p: Pending) {
 	one(
 		await q(
 			`SELECT 1 FROM ${rec.job} r WHERE ${key} AND old_generation=? AND operation_id=? AND fingerprint=? AND state='pending' AND revision=1${s.update}`,
-			[t, id, String(g), op, fingerprint(m)],
+			[t, id, String(g), op, p.proposalFingerprint],
 		),
 		"conflict",
 	);
 	one(
 		await q(
 			`UPDATE ${rec.job} SET state=?,revision=2 WHERE ${key} AND old_generation=? AND operation_id=? AND fingerprint=? AND state='pending' AND revision=1 RETURNING 1`,
-			[state, t, id, String(g), op, fingerprint(m)],
+			[state, t, id, String(g), op, p.proposalFingerprint],
 		),
 		"conflict",
 	);
@@ -558,11 +579,13 @@ export async function publish(s: Session, m: Mandate, p: Pending) {
 			[c.deploymentId, id],
 		);
 		requireFact(rows.length && rows.length <= 100000);
-		const active = [];
+		// A tenant may suspend its published successor while other tenants
+		// finish. Recheck that successor too, but never lift the local hold.
+		const admitted = [];
 		for (const row of rows) {
 			opaque(row.tenant_id);
-			if (row.state === "active") {
-				active.push(row);
+			if (row.state === "active" || row.state === "suspended") {
+				admitted.push(row);
 				continue;
 			}
 			requireFact(row.state === "retired", "conflict");
@@ -601,10 +624,10 @@ export async function publish(s: Session, m: Mandate, p: Pending) {
 				"conflict",
 			);
 		}
-		if (active.every((r) => r.user_incarnation === proposed)) {
+		if (admitted.every((r) => r.user_incarnation === proposed)) {
 			// Recheck the whole frozen set in this fresh snapshot. A reversal in a
 			// previously processed tenant keeps the account fenced.
-			for (const row of active) {
+			for (const row of admitted) {
 				const live = await evidence(s, String(row.tenant_id), id);
 				requireFact(
 					live && live.u === proposed && live.m === row.membership_incarnation,

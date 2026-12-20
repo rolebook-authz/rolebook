@@ -180,7 +180,14 @@ async function sqliteEngine(withIncarnation = true): Promise<Engine> {
 async function postgresEngine(): Promise<Engine & { readonly url: string }> {
 	const { createScratchDatabase } = await import("./pg-setup.js");
 	const scratch = await createScratchDatabase(`p1e2e_${crypto.randomUUID().replaceAll("-", "")}`);
-	const pool = new pg.Pool({ connectionString: scratch.url, max: 6, options: SEARCH_PATH });
+	// Better Auth shares this single checkout with admission, reads, pages and writes.
+	// Bound queue waits so a nested checkout fails the test instead of hanging teardown.
+	const pool = new pg.Pool({
+		connectionString: scratch.url,
+		max: 1,
+		connectionTimeoutMillis: 2000,
+		options: SEARCH_PATH,
+	});
 	const observer = new pg.Pool({ connectionString: scratch.url, max: 2 });
 	const pools = [pool, observer];
 	const query = async (text: string, values: readonly unknown[] = []) => {
@@ -337,12 +344,11 @@ function start(
 	kit: AnyBetterAuthSharingKit,
 	mode: Mode,
 	database = engine.database,
+	resolveTenant: () => string | Promise<string> = () => TENANT,
 ) {
 	return makeAuth(
 		database,
-		mode === "single"
-			? rolebook(kit as never)
-			: rolebook(kit as never, { resolveTenant: () => TENANT }),
+		mode === "single" ? rolebook(kit as never) : rolebook(kit as never, { resolveTenant }),
 	);
 }
 
@@ -435,7 +441,13 @@ for (const [dialect, open, skip] of ENGINES)
 						expect(admitted.error !== undefined || admitted.value?.status === "refused").toBe(true);
 					}
 					const kit = await build(activation);
-					const auth = start(engine, kit, mode);
+					let duringSelection: (() => Promise<void>) | undefined;
+					const auth = start(engine, kit, mode, engine.database, async () => {
+						const work = duringSelection;
+						duringSelection = undefined;
+						await work?.();
+						return TENANT;
+					});
 					const membership = getRolebookMembership(auth);
 					expect(await kit.ready()).toBe(true);
 					expect(
@@ -481,6 +493,16 @@ for (const [dialect, open, skip] of ENGINES)
 					expect(await can()).toBe(false);
 					expect(await initialize(kit)).toBe("applied");
 					expect(await can()).toBe(true);
+					if (dialect === "postgres") {
+						const concurrentRead = async () =>
+							(await helper.forRequest(headers())).can({ type: "document", id: "d1" }, "read");
+						expect(await Promise.all(Array.from({ length: 4 }, concurrentRead))).toEqual([
+							true,
+							true,
+							true,
+							true,
+						]);
+					}
 					if (engine.dialect === "postgres" && runtimeUrl)
 						await leastPrivilegedRuntime(
 							engine as Engine & { url: string },
@@ -518,6 +540,7 @@ for (const [dialect, open, skip] of ENGINES)
 							"read",
 						);
 					expect(await laterCan(later.agent)).toBe(true);
+					const held = await helper.forRequest(new Headers({ cookie: later.agent.cookieHeader() }));
 					const listing = { type: "document", action: "read", limit: 1 };
 					const { nextCursor: cursor } = await tenant.listAccessible(listing);
 					expect(cursor).toBeString();
@@ -552,6 +575,7 @@ for (const [dialect, open, skip] of ENGINES)
 					const hold = { ...input, operationId: "suspend", holdId: "review", reason: "review" };
 					expect(await lifecycle.suspend(hold)).toEqual({ status: "suspended" });
 					expect((await later.agent.json("/rolebook/scope")).status).toBe(401);
+					expect((await settled(held.can(resource, "read"))).value).not.toBe(true);
 					expect(
 						(await settled(tenant.listAccessible({ ...listing, cursor }))).error,
 					).toMatchObject({ code: "INVALID_CURSOR" });
@@ -577,31 +601,63 @@ for (const [dialect, open, skip] of ENGINES)
 						status: "resumed",
 					});
 					expect(await laterCan(continuous)).toBe(true);
+					expect((await settled(held.can(resource, "read"))).value).not.toBe(true);
+					// Revoking just the session must retire a held scope even at an unchanged epoch.
+					const revoked = await login();
+					const revokedScope = await helper.forRequest(
+						new Headers({ cookie: revoked.cookieHeader() }),
+					);
+					expect(await revokedScope.can(resource, "read")).toBe(true);
+					expect((await revoked.json("/sign-out", { body: {} })).status).toBe(200);
+					expect((await settled(revokedScope.can(resource, "read"))).value).not.toBe(true);
+					expect(await laterCan(continuous)).toBe(true);
+					const beforeReplacement = await helper.forRequest(
+						new Headers({ cookie: continuous.cookieHeader() }),
+					);
+					expect(await beforeReplacement.can(resource, "read")).toBe(true);
 					const returning = { ...input, operationId: "readmit" };
 					expect((await lifecycle.readmit(returning)).status).toBe("refused");
-					await engine.query(
-						mode === "single"
-							? `UPDATE ${userTable(engine)} SET incarnation='replacement' WHERE id=?`
-							: `UPDATE ${membershipTable(engine)} SET tenure='replacement' WHERE user_id=?`,
-						[later.id],
-					);
-					expect((await continuous.json("/rolebook/scope")).body.status).toBe(
-						"no_active_organization",
-					);
-					expect(await membership.admitFirst(input)).toEqual({
-						status: "refused",
-						reason: "bound",
-					});
-					const next = await lifecycle.readmit(returning);
-					expect(next).toEqual({ status: "progress" });
-					expect(await lifecycle.readmit(returning)).toEqual({ status: "rebound" });
+					const replace = async () => {
+						await engine.query(
+							mode === "single"
+								? `UPDATE ${userTable(engine)} SET incarnation='replacement' WHERE id=?`
+								: `UPDATE ${membershipTable(engine)} SET tenure='replacement' WHERE user_id=?`,
+							[later.id],
+						);
+						expect((await continuous.json("/rolebook/scope")).body.status).toBe(
+							"no_active_organization",
+						);
+						expect(await membership.admitFirst(input)).toEqual({
+							status: "refused",
+							reason: "bound",
+						});
+						const next = await lifecycle.readmit(returning);
+						expect(next).toEqual({ status: "progress" });
+						expect(await lifecycle.readmit(returning)).toEqual({ status: "rebound" });
+					};
+					if (mode === "membership-table") {
+						duringSelection = replace;
+						expect(
+							(await settled(helper.forRequest(new Headers({ cookie: continuous.cookieHeader() }))))
+								.error,
+						).toBeInstanceOf(RolebookUnauthenticatedError);
+						expect(duringSelection).toBeUndefined();
+					} else await replace();
 					expect((await continuous.json("/rolebook/scope")).status).toBe(401);
+					expect((await settled(beforeReplacement.can(resource, "read"))).value).not.toBe(true);
 					const fresh = await login();
 					expect((await fresh.json("/rolebook/scope")).body.status).toBe("ready");
 					expect(await laterCan(fresh)).toBe(false);
 					const arming =
 						dialect === "sqlite" ? "rblm_rec_arming" : "rolebook_reconciliation.rblm_rec_arming";
-					await engine.query(`ALTER TABLE ${arming} RENAME TO missing_marker`);
+					const removeMarker = async () => {
+						await engine.query(`ALTER TABLE ${arming} RENAME TO missing_marker`);
+					};
+					if (mode === "membership-table") {
+						duringSelection = removeMarker;
+						expect((await settled(helper.forRequest(headers()))).error).toBeDefined();
+						expect(duringSelection).toBeUndefined();
+					} else await removeMarker();
 					expect(await kit.ready()).toBe(false);
 					expect((await settled(can())).value).not.toBe(true);
 					expect(await refusalCode(helper.forRequest(headers()))).not.toBe("resolved");

@@ -431,10 +431,15 @@ export function createMembershipBindingVerifier(
 function verifierFor(
 	captured: CapturedBinding,
 	pins?: ReadonlyMap<string, string>,
+	activated = false,
 ): MembershipBindingVerifier {
 	const { source, dialect, deploymentId, expectedSource, expectedCatalog } = captured;
 	const { deployment, families: familyRelation, bindings } = captured.ledger;
 	const families = captured.catalog.families;
+	const head =
+		dialect === "postgres"
+			? 'ONLY "rolebook_reconciliation"."rblm_rec_account_head"'
+			: 'main."rblm_rec_account_head"';
 	const storageOf = new Map(
 		families.map(({ family, expectedStorage }) => [family, expectedStorage]),
 	);
@@ -575,13 +580,21 @@ LIMIT ${families.length + 1}`,
 				...text(b("state"), "b_state"),
 				...optionalText(b("membership_incarnation"), "b_membership"),
 				...optionalText(b("user_incarnation"), "b_user"),
+				...(activated
+					? [
+							...text("a.subject_id", "a_subject"),
+							...text("a.state", "a_state"),
+							...optionalText("a.current_u", "a_user"),
+							...optionalText("a.proposed_u", "a_proposed"),
+						]
+					: []),
 				...identity("b"),
 				...meta,
 			];
 			branches.push(
 				aggregate(
 					`SELECT ${render(columns)}
-FROM ${only}${bindings.sql} AS b
+FROM ${only}${bindings.sql} AS b${activated ? ` LEFT JOIN ${head} AS a ON a.subject_id=b.subject_id` : ""}
 WHERE ${b("deployment_id")} = ${param(deploymentId)} AND ${b("tenant_id")} = ${param(input.tenantId)} AND ${b("subject_type")} = ${param(subject.type)} AND ${b("subject_id")} = ${param(subject.id)}
 LIMIT 2`,
 					columns,
@@ -636,6 +649,16 @@ LIMIT ${limit} FOR SHARE OF ${alias}`,
 			),
 		];
 		if (ids.length === 0) return statements;
+		if (activated)
+			statements.push(
+				lock(
+					head,
+					"a",
+					(param) => `a.subject_id IN (${among(param)})`,
+					"subject_id",
+					ids.length + 1,
+				),
+			);
 		const { membership, user } = source.relations;
 		if (membership !== undefined)
 			statements.push(
@@ -733,6 +756,15 @@ LIMIT ${limit} FOR SHARE OF ${alias}`,
 		const membershipIncarnation =
 			evidence.mode === "membership-table" ? evidence.membershipIncarnation : undefined;
 		const { userIncarnation } = evidence;
+		// A successor tenant binding may already be active while publication across tenants is pending.
+		if (
+			activated &&
+			(readText(row, dialect, "text", "a_subject") !== subject.id ||
+				readText(row, dialect, "text", "a_state") !== "active" ||
+				!optionalMatches(row, "a_user", userIncarnation) ||
+				!optionalMatches(row, "a_proposed", undefined))
+		)
+			return "binding_inactive";
 		if (
 			!optionalMatches(row, "b_membership", membershipIncarnation) ||
 			!optionalMatches(row, "b_user", userIncarnation)
@@ -886,10 +918,11 @@ export interface SharingBindingRuntime {
 export function createSharingBindingRuntime(
 	captured: CapturedBinding,
 	owner: SharingTransactionOwner,
+	activated = false,
 ): SharingBindingRuntime {
 	if (typeof owner?.live !== "function")
 		throw new TypeError("a Sharing binding runtime requires its transaction owner");
-	const verifier = verifierFor(captured);
+	const verifier = verifierFor(captured, undefined, activated);
 	const { dialect } = captured;
 	const probe = dialect === "sqlite" ? captured.ledger.bindings.name : undefined;
 	const used = new WeakSet<object>();
@@ -1832,20 +1865,20 @@ function enrollmentOwner<T>(
 		);
 	}
 	const db = connection as InspectionSqliteDatabase;
+	// The dialect selects both the connection and the enrollment implementation.
+	// Only the PostgreSQL implementation accepts a pool checkout taint callback.
+	const sqliteWork = work as (query: InspectionQuery) => Promise<T>;
 	const run = freshStatements(db, what);
 	return ownedSqlite(
 		db,
 		run,
 		(statement, ours) =>
-			work(
-				async (sql, values) => {
-					if (!ours()) throw new ConsistencyUnavailableError("dependency_unavailable");
-					const rows = statement(sql, values);
-					if (!ours()) throw new ConsistencyUnavailableError("dependency_unavailable");
-					return answerRows({ rows });
-				},
-				() => {},
-			),
+			sqliteWork(async (sql, values) => {
+				if (!ours()) throw new ConsistencyUnavailableError("dependency_unavailable");
+				const rows = statement(sql, values);
+				if (!ours()) throw new ConsistencyUnavailableError("dependency_unavailable");
+				return answerRows({ rows });
+			}),
 		finish,
 	);
 }

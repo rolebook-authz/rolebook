@@ -619,6 +619,11 @@ rotation, invalidation of prior sessions and reconciliation of subsequent grants
 Keep operator credentials separate from the restricted PostgreSQL runtime.
 
 Suspension blocks owners too. Independent reason holds survive session invalidation failures.
+A new hold commits under the tenant barrier even during cleanup or an account freeze.
+It advances the hold epoch without removing earlier holds or releasing the blocked binding.
+An in-flight readmission cannot publish after that change. Clear each hold independently,
+then use a new operation ID and fresh approval for the same successor. Recovery rechecks
+session invalidation and ownership and retains the original cleanup journal and tenure claim.
 An independently verified operator may suspend a sole user but cannot clear holds or restore
 access on that authority. Recheck each clearance against a verified active peer authorized for
 that reason, excluding aliases and direct or transitive authority from the target. Without

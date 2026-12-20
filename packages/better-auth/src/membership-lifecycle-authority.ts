@@ -136,7 +136,7 @@ export async function approval(hooks: RolebookLifecycleHooks, ctx: RolebookLifec
 		actor,
 		actorGeneration,
 		proof,
-		fingerprint,
+		fingerprint: ctx.action === "readmit" ? `readmit.${fingerprint}` : fingerprint,
 		suspensionOnly: suspensionOnly === true,
 		sessionsInvalidated: sessionsInvalidated === true,
 	});

@@ -1077,13 +1077,19 @@ Serving a restored or moved database with that marker is unsupported. Keep it of
 you independently rotate the marker, invalidate pre-restore sessions and reconcile every grant
 and revocation since the backup. Retrying activation does not rotate a marker.
 
+Verification compares the configured source predicates, catalog and ledger identity with the
+stored deployment, even when the mapped columns are unchanged. Retrying activation checks
+generation-one history in pages of 64. The witness is limited to 100,000 keys and 64 MiB,
+including SQLite's additional hex representation. Oversized evidence fails verification
+before the application loads the history values.
+
 ### PostgreSQL roles
 
 Use the same schema for `betterAuthTables.schema` and `catalog.sharingSchema`. Both operator and
 runtime pools must resolve unqualified names there first. On PostgreSQL only, set
 `tenancy.runtimeRole` to the name of the restricted application role before activation. Omit
-it if no separate role is needed. The role must already exist, have no membership in the
-operator role and lack `SUPERUSER`, `CREATEROLE` and `BYPASSRLS`.
+it if no separate role is needed. The role must already exist, have no memberships in other roles
+and lack `SUPERUSER`, `CREATEROLE`, `CREATEDB`, `REPLICATION` and `BYPASSRLS`.
 
 Rolebook never infers a runtime role. After `apply()` and before activation, grant it schema
 `USAGE` for the application, resources, Sharing, controls and ledger, and `SELECT, UPDATE` on
@@ -1096,15 +1102,20 @@ reconciliation tables before activation. Activation grants the following additio
 | --- | --- |
 | `rolebook_membership` and `rolebook_reconciliation` schemas | `USAGE` |
 | Deployment anchor, activation record, job, lifecycle, account and tenure claims | `SELECT` |
-| Deployment and family ledger tables, tenant counter | `SELECT, UPDATE` |
-| Binding ledger and account head | `SELECT, INSERT, UPDATE` |
+| Deployment and family ledger tables | `SELECT`, `UPDATE` on `deployment_id` only |
+| Tenant counter | `SELECT`, `UPDATE` on `revision` only |
+| Binding ledger | `SELECT, INSERT`, `UPDATE` on `subject_type` only |
+| Account head | `SELECT, INSERT`, `UPDATE` on `subject_id` only |
 | History, action and invitation journal | `SELECT, INSERT` |
 | Invitation journal | `UPDATE` on `settlement` only |
 | Account claims with `user.incarnation` | `INSERT` |
 | Tenure claims and tenant counter in membership-table mode | `INSERT` |
 
-Activation records protected permissions, including read grants. Changing them later invalidates
-verification. Unrelated tables are outside this check. Use the runtime role for ordinary Sharing,
+PostgreSQL requires an update privilege for row locks. The binding check fixes `subject_type`
+to `user`, and the account guard rejects changes to `subject_id`. The runtime cannot update
+binding state, generation, or account incarnations. Changes to protected grants, including
+read grants, or adding role memberships or privileged attributes invalidate verification.
+Unrelated tables are outside this check. Use the runtime role for ordinary Sharing,
 including invitation journaling, and `admitFirst()`. Run lifecycle commands, including `readmit()`,
 on a separate offline operator kit with the saved activation and independent approval hooks.
 Keep operator credentials out of the request server. A deployment credential proves no approval.
@@ -2401,7 +2412,7 @@ type BetterAuthSqliteMembershipTableTenancy = Readonly<{
   user?: BetterAuthTenancyUser;
   activation?: string;
   lifecycle?: RolebookLifecycleHooks;
-  runtimeRole?: string;
+  runtimeRole?: never;
   membership: Readonly<{
     schema?: never;
     table: string;

@@ -1,3 +1,4 @@
+import { verifyRuntimeAuthority } from "./membership-activation-grants.js";
 import {
 	digest,
 	one,
@@ -150,6 +151,7 @@ async function pinnedLayout(s: Session, offline: boolean | "inspection") {
 		[JSON.stringify(scope)],
 	);
 	requireFact(rows.length <= 4096);
+	await verifyRuntimeAuthority(s);
 	const extra = await q(
 		`WITH reserved AS (SELECT oid,nspname FROM pg_catalog.pg_namespace
  WHERE nspname IN ('rolebook_reconciliation','rolebook_membership'))

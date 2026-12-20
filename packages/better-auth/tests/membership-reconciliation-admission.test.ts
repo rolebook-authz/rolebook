@@ -13,6 +13,7 @@ import {
 	type AdmissionRequest,
 	type AdmissionResult,
 } from "../src/membership-reconciliation.js";
+import { createSharingBindingRuntime } from "../src/membership-runtime.js";
 import { fixture } from "./membership-reconciliation-fixtures.js";
 import { SETUP_CAPS } from "./pg-setup.js";
 
@@ -350,12 +351,33 @@ for (const dialect of ["sqlite", "postgres"] as const) {
 			expect(await w.binding("alice", "v")).toEqual([
 				{ g: "2", state: "active", m: "m-alice-v", u: "a-new" },
 			]);
+			const verify = () =>
+				w.offline(async (q) => {
+					if (w.pool) await q("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", []);
+					const live = {
+						healthy: () => true,
+						raw: async (sql: string, values: readonly string[]) => ({
+							rows: await q(sql, [...values]),
+						}),
+					};
+					const runtime = createSharingBindingRuntime(w.c, { live: () => live }, true);
+					const target = { tenantId: "v", subjects: [{ type: "user", id: "alice" }] };
+					const read = await runtime.verifier.verify({
+						purpose: "read",
+						executor: { query: live.raw } as never,
+						...target,
+					});
+					expect(await runtime.verifySharingWrite({}, target)).toEqual(read);
+					return read;
+				});
+			expect(await verify()).toEqual({ verified: false, reason: "binding_inactive" });
 			expect(await w.gate.finish(w.request("finish", replace))).toEqual({ status: "rebound" });
 			expect(
 				await w.query(
 					`SELECT state,current_u,proposed_u FROM ${w.rec}account_head WHERE subject_id='alice'`,
 				),
 			).toEqual([{ state: "active", current_u: "a-new", proposed_u: null }]);
+			expect((await verify()).verified).toBe(true);
 			await w.checkDeployment();
 		} finally {
 			await w.close();

@@ -13,7 +13,7 @@ export function lifecycleSchema(pg: boolean): readonly string[] {
 	const number = pg ? "pg_catalog.int8" : "INTEGER";
 	const operation = operationTable(pg);
 	return [
-		`CREATE TABLE ${operation} (operation_id ${text} NOT NULL PRIMARY KEY, fingerprint ${text} NOT NULL)${pg ? "" : " STRICT, WITHOUT ROWID"}`,
+		`CREATE TABLE ${operation} (operation_id ${text} NOT NULL PRIMARY KEY, fingerprint ${text} NOT NULL,job_id ${text} NOT NULL,epoch ${number} NOT NULL,UNIQUE(job_id,epoch))${pg ? "" : " STRICT, WITHOUT ROWID"}`,
 		...(pg
 			? [
 					`CREATE TRIGGER rblm_rec_guard BEFORE UPDATE OR DELETE OR TRUNCATE ON ${operation} FOR EACH STATEMENT EXECUTE FUNCTION "rolebook_reconciliation"."rblm_rec_guard"()`,
@@ -23,7 +23,7 @@ export function lifecycleSchema(pg: boolean): readonly string[] {
 						(event) =>
 							`CREATE TRIGGER main.rblm_rec_operation_no_${event.toLowerCase()} BEFORE ${event} ON "rblm_rec_operation" BEGIN SELECT RAISE(ABORT,'immutable lifecycle operation'); END`,
 					),
-					`CREATE TRIGGER main.rblm_rec_operation_no_replace BEFORE INSERT ON "rblm_rec_operation" WHEN EXISTS (SELECT 1 FROM rblm_rec_operation WHERE operation_id=NEW.operation_id) BEGIN SELECT RAISE(ABORT,'immutable lifecycle operation'); END`,
+					`CREATE TRIGGER main.rblm_rec_operation_no_replace BEFORE INSERT ON "rblm_rec_operation" WHEN EXISTS (SELECT 1 FROM rblm_rec_operation WHERE operation_id=NEW.operation_id OR (job_id=NEW.job_id AND epoch=NEW.epoch)) BEGIN SELECT RAISE(ABORT,'immutable lifecycle operation'); END`,
 				]),
 		`CREATE TABLE ${table} (
  tenant_id ${text} NOT NULL,subject_id ${text} NOT NULL,epoch ${number} NOT NULL,

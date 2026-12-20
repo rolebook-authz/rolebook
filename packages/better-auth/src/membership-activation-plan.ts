@@ -20,6 +20,7 @@ import {
 	LIVE_USER_SQL,
 	planReconciliation,
 	verifyDeployment,
+	verifyActivationIdentity,
 	type EnrollmentWitness,
 } from "./membership-reconciliation-plan.js";
 import { postgresLayout, withPinnedSearchPath } from "./membership-reconciliation-postgres.js";
@@ -78,12 +79,13 @@ export async function verifyActivation(
 		(s.pg ? await postgresLayout(s, "inspection") : await sqliteLayout(s, true)) === seal.layout,
 	);
 	requireFact(matches(await marker(s), seal));
+	await withPinnedSearchPath(s, () => verifyActivationIdentity(s));
 }
 
 export async function activateEnrollment(
 	plan: EnrollmentPlan,
 	query: InspectionQuery,
-	taint: () => void,
+	taint: (() => void) | undefined,
 	operationId: string,
 	expected: ReconciliationSeal | undefined,
 	runtimeRole: string | undefined,
@@ -129,9 +131,11 @@ export async function activateEnrollment(
 				);
 			},
 		};
-		const result = s.pg
-			? await postgresEnrollment(enrollment)(query, taint)
-			: await sqliteEnrollment(enrollment)(query);
+		let result;
+		if (s.pg) {
+			requireFact(taint);
+			result = await postgresEnrollment(enrollment)(query, taint);
+		} else result = await sqliteEnrollment(enrollment)(query);
 		if (!result.enrolled) {
 			if (result.reason !== "boundary_unproven") return refused(result.reason);
 			// Enrollment has acquired its global advisory fence (SQLite: BEGIN IMMEDIATE).

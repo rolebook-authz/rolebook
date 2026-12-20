@@ -5,9 +5,11 @@ import {
 	createResourceSharingMigrations,
 } from "@rolebook/sharing-postgres";
 import pg from "pg";
+import { verifyRuntimeAuthority } from "../src/membership-activation-grants.js";
 import { createMembershipActivator, verifyActivation } from "../src/membership-activation.js";
 import { captureBinding } from "../src/membership-binding-config.js";
 import type { BindingPgPool } from "../src/membership-binding.js";
+import { session } from "../src/membership-reconciliation-layout.js";
 import { createMembershipAdmitter } from "../src/membership-reconciliation.js";
 import {
 	membership,
@@ -16,7 +18,7 @@ import {
 	single,
 	sources,
 } from "./membership-enrollment-fixtures.js";
-import { createScratchDatabase, SETUP_CAPS } from "./pg-setup.js";
+import { createScratchDatabase, SETUP_CAPS, SETUP_URL } from "./pg-setup.js";
 
 for (const tenancy of [single, membership]) {
 	test.skipIf(!SETUP_CAPS.createdb || !process.env.ROLEBOOK_POSTGRES_LEGACY_ROLE_URL)(
@@ -25,7 +27,7 @@ for (const tenancy of [single, membership]) {
 			const scratch = await createScratchDatabase(
 				`activate_${crypto.randomUUID().replaceAll("-", "")}`,
 			);
-			const opts = { options: "-c search_path=rolebook,pg_catalog" };
+			const opts = { options: "-c search_path=rolebook,pg_catalog,app" };
 			const pool = new pg.Pool({ ...opts, connectionString: scratch.url });
 			const url = new URL(process.env.ROLEBOOK_POSTGRES_LEGACY_ROLE_URL as string);
 			url.pathname = new URL(scratch.url).pathname;
@@ -46,7 +48,7 @@ for (const tenancy of [single, membership]) {
 				await pool.query(`GRANT USAGE ON SCHEMA app,rolebook,res,ctl TO ${role};
  GRANT SELECT,UPDATE ON ALL TABLES IN SCHEMA app TO ${role};
  GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA rolebook,res,ctl TO ${role};`);
-				const owner = createMembershipActivator(config, postgres, false, role);
+				const owner = createMembershipActivator(config, postgres, tenancy === single, role);
 				const db = pool as unknown as BindingPgPool;
 				const app = runtime as unknown as BindingPgPool;
 				const badRole = createMembershipActivator(
@@ -98,6 +100,15 @@ for (const tenancy of [single, membership]) {
 						async (sql, values) => (await probe.query(sql, [...values])).rows,
 					);
 					await probe.query("ROLLBACK");
+					for (const statement of [
+						"UPDATE app.rb_binding SET state='retired'",
+						"UPDATE app.rb_binding SET generation=generation+1",
+						"UPDATE rolebook_reconciliation.rblm_rec_account_head SET state='frozen',proposed_u='x',revision=revision+1",
+						"UPDATE rolebook_reconciliation.rblm_rec_account_head SET current_u='x',revision=revision+1",
+						"UPDATE app.rb_deployment SET status='pending'",
+						"UPDATE app.rb_family SET status='pending'",
+					])
+						await expect(probe.query(statement)).rejects.toMatchObject({ code: "42501" });
 					expect(
 						(
 							await probe.query(`SELECT has_table_privilege('rolebook_reconciliation.rblm_rec_arming','INSERT,UPDATE,DELETE,TRUNCATE') AS marker,
@@ -114,6 +125,16 @@ for (const tenancy of [single, membership]) {
 				}
 				const alteration = await pool.connect();
 				try {
+					await alteration.query("BEGIN");
+					await alteration.query("GRANT UPDATE (state) ON app.rb_binding TO PUBLIC");
+					await expect(
+						verifyActivation(
+							c,
+							first.seal,
+							async (sql, values) => (await alteration.query(sql, [...values])).rows,
+						),
+					).rejects.toThrow();
+					await alteration.query("ROLLBACK");
 					await alteration.query("BEGIN");
 					await alteration.query(
 						"ALTER TABLE rolebook_reconciliation.rblm_rec_operation ADD COLUMN extra text",
@@ -154,3 +175,38 @@ for (const tenancy of [single, membership]) {
 		30000,
 	);
 }
+
+// No role or membership escapes this transaction, even if a probe fails.
+test.skipIf(!SETUP_CAPS.createdb || !SETUP_CAPS.createrole)(
+	"marker reader role drift without ACL changes",
+	async () => {
+		const stamp = crypto.randomUUID().replaceAll("-", "");
+		const scratch = await createScratchDatabase(`authority_${stamp}`);
+		const url = new URL(SETUP_URL as string);
+		url.pathname = new URL(scratch.url).pathname;
+		const client = new pg.Client({ connectionString: url.toString() });
+		try {
+			await client.connect();
+			const reader = `reader_${stamp}`,
+				group = `group_${stamp}`;
+			await client.query(`BEGIN;
+ CREATE SCHEMA rolebook_reconciliation;
+ CREATE TABLE rolebook_reconciliation.rblm_rec_arming(id int);
+ CREATE ROLE ${reader}; CREATE ROLE ${group};
+ GRANT SELECT ON rolebook_reconciliation.rblm_rec_arming TO ${reader};
+ SAVEPOINT baseline`);
+			const s = session(
+				captureBinding(options(true, membership), postgres),
+				async (sql, values) => (await client.query(sql, [...values])).rows,
+			);
+			await verifyRuntimeAuthority(s);
+			await client.query(`GRANT ${group} TO ${reader}`);
+			await expect(verifyRuntimeAuthority(s)).rejects.toThrow("authorization_required");
+			await client.query(`ROLLBACK TO baseline; ALTER ROLE ${reader} CREATEDB`);
+			await expect(verifyRuntimeAuthority(s)).rejects.toThrow("authorization_required");
+		} finally {
+			await client.end();
+			await scratch.drop();
+		}
+	},
+);

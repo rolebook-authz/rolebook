@@ -57,6 +57,8 @@ export type AdmittedGrant = Readonly<{
 	deploymentId: string;
 	/** Canonical decimal text of the actor's binding generation. */
 	generation: string;
+	lifecycleEpoch?: string;
+	sessionCurrent?: () => Promise<boolean>;
 }>;
 
 /**

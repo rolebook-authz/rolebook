@@ -192,7 +192,8 @@ export function bindReconciliation(
 						async () => {
 							const child = await lockResource(s, m, work);
 							await verifyDeployment(s, seal);
-							const job = await inspectJob(s, m, "step");
+							const readmission = await checkReadmission(s, m);
+							const job = await inspectJob(s, m, "step", readmission);
 							requireFact(!job.done && job.pending, "conflict");
 							await verifyAction(s, m, work, child);
 							await checkReadmission(s, m);

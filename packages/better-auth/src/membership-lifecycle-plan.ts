@@ -40,6 +40,7 @@ type Readmission = Readonly<{
 	hooks: RolebookLifecycleHooks;
 	mandate: ReconciliationMandate;
 	approved: Approval;
+	jobProof: string;
 }>;
 export type LifecyclePlan = Readonly<{
 	status: "blocked";
@@ -198,12 +199,16 @@ async function execute(s: Session, seal: Seal, t: LifecycleTicket): Promise<Life
 	);
 	const live = await evidence(s, tenantId, subjectId);
 	const { epoch, holds, prior } = await history(s, r);
+	const op = operationTable(s.pg);
+	const reservation = await s.q(`SELECT fingerprint,job_id FROM ${op} WHERE operation_id=?`, [
+		r.operationId,
+	]);
 	// A lost finish response may be replayed only against its exact successor.
 	const completed = prior?.action === "readmit" && action === "readmit";
 	const previous = completed
 		? one(
 				await s.q(
-					`SELECT old_m,old_u,CAST(old_generation AS text) AS g FROM ${s.rec.job} WHERE ${scope} AND operation_id=? AND proof=? AND state='rebound' AND revision=2`,
+					`SELECT old_m,old_u,CAST(old_generation AS text) AS g FROM ${s.rec.job} WHERE ${scope} AND operation_id=(SELECT job_id FROM ${op} WHERE operation_id=? AND fingerprint=?) AND state='rebound' AND revision=2`,
 					[tenantId, subjectId, r.operationId, String(prior.fingerprint)],
 				),
 				"conflict",
@@ -234,17 +239,36 @@ async function execute(s: Session, seal: Seal, t: LifecycleTicket): Promise<Life
 		"conflict",
 	);
 	// Reserve the caller key before attempting any external effect, including invalidation.
-	const op = operationTable(s.pg);
-	const reservation = await s.q(`SELECT fingerprint FROM ${op} WHERE operation_id=?`, [
-		r.operationId,
-	]);
-	if (reservation.length) requireFact(one(reservation).fingerprint === a.fingerprint, "conflict");
+	const jobs = await s.q(
+		`SELECT operation_id,proof,origin,next_m,next_u FROM ${s.rec.job} WHERE ${scope} AND state='pending' LIMIT 2`,
+		[tenantId, subjectId],
+	);
+	const pending = jobs.length ? one(jobs) : undefined;
+	const jobId =
+		action === "readmit"
+			? completed
+				? reservation[0]?.job_id
+				: (pending?.operation_id ?? r.operationId)
+			: r.operationId;
+	opaque(jobId);
+	if (!reservation.length && jobId !== r.operationId)
+		requireFact(
+			!(await s.q(`SELECT 1 FROM ${op} WHERE job_id=? AND epoch=?`, [jobId, String(epoch)])).length,
+			"conflict",
+		);
+	if (reservation.length)
+		requireFact(
+			one(reservation).fingerprint === a.fingerprint && reservation[0]?.job_id === jobId,
+			"conflict",
+		);
 	else {
 		requireFact(!prior, "conflict");
 		one(
-			await s.q(`INSERT INTO ${op} VALUES (?,?) ON CONFLICT DO NOTHING RETURNING 1`, [
+			await s.q(`INSERT INTO ${op} VALUES (?,?,?,?) ON CONFLICT DO NOTHING RETURNING 1`, [
 				r.operationId,
 				a.fingerprint,
+				jobId,
+				String(epoch),
 			]),
 			"conflict",
 		);
@@ -255,16 +279,13 @@ async function execute(s: Session, seal: Seal, t: LifecycleTicket): Promise<Life
 		requireFact(
 			prior.fingerprint === a.fingerprint &&
 				prior.action === action &&
-				v.state === (action === "resume" || completed ? "active" : "suspended"),
+				(action === "resume" || completed
+					? v.state === "active"
+					: v.state === "suspended" || (pending && v.state === "reconciling")),
 			"conflict",
 		);
 		return { status: "blocked", ctx, result: { status: "already_applied" } };
 	}
-	const jobs = await s.q(
-		`SELECT operation_id,proof,origin FROM ${s.rec.job} WHERE ${scope} AND state='pending' LIMIT 2`,
-		[tenantId, subjectId],
-	);
-	const pending = jobs.length ? one(jobs) : undefined;
 
 	if (action === "readmit") {
 		requireFact(
@@ -276,12 +297,22 @@ async function execute(s: Session, seal: Seal, t: LifecycleTicket): Promise<Life
 		);
 		requireFact(
 			pending
-				? v.state === "reconciling" &&
-						pending.operation_id === r.operationId &&
-						pending.proof === a.fingerprint
+				? v.state === "reconciling" && pending.next_m === live.m && pending.next_u === live.u
 				: ["active", "suspended", "retired"].includes(String(v.state)),
 			"conflict",
 		);
+		// Keep the immutable cleanup job and its tenure claim. Only a later
+		// epoch can reserve a new authorization for that same proposal.
+		const jobProof = pending ? pending.proof : a.fingerprint;
+		opaque(jobProof);
+		if (pending)
+			one(
+				await s.q(
+					`SELECT 1 FROM ${op} WHERE operation_id=? AND job_id=? AND fingerprint=? AND epoch<=?`,
+					[jobId, jobId, jobProof, String(epoch)],
+				),
+				"conflict",
+			);
 		await unowned(s, r);
 		requireFact(
 			(await approval(hooks, ctx)).fingerprint === a.fingerprint,
@@ -290,7 +321,7 @@ async function execute(s: Session, seal: Seal, t: LifecycleTicket): Promise<Life
 		const mandate: ReconciliationMandate = Object.freeze({
 			tenantId,
 			subjectId,
-			operationId: r.operationId,
+			operationId: jobId,
 			expectedGeneration: v.g,
 			intent: v.state === "retired" || pending?.origin === "retired" ? "rejoin" : "replace",
 			oldM: v.m,
@@ -307,27 +338,38 @@ async function execute(s: Session, seal: Seal, t: LifecycleTicket): Promise<Life
 			status: "blocked",
 			ctx,
 			result: { status: "blocked" },
-			readmission: { ctx, hooks, mandate, approved: a },
+			readmission: { ctx, hooks, mandate, approved: a, jobProof },
 		};
 	}
-	requireFact(!pending && v.head.state === "active" && v.head.current_u === v.u, "conflict");
+	const cleaning = pending && v.state === "reconciling";
+	requireFact(cleaning || !pending, "conflict");
+	requireFact(v.head.state === "active" || v.head.state === "frozen", "conflict");
 	if (action === "suspend") {
 		requireFact(
-			(v.state === "active" || v.state === "suspended") &&
+			(cleaning || v.state === "active" || v.state === "suspended") &&
 				holds.length < 256 &&
 				"holdId" in r &&
 				!holds.some((h) => h.holdId === r.holdId),
 			"conflict",
 		);
 	} else {
-		requireFact(v.state === "suspended" && holds.length, "conflict");
+		requireFact((cleaning || v.state === "suspended") && holds.length, "conflict");
 		if (action === "clearHold")
 			requireFact(
 				"holdId" in r &&
 					holds.some((h) => h.holdId === r.holdId && h.reason === r.reason && !h.clearedBy),
 				"conflict",
 			);
-		else requireFact(live && live.m === v.m && live.u === v.u, "conflict");
+		else
+			requireFact(
+				!cleaning &&
+					v.head.state === "active" &&
+					v.head.current_u === v.u &&
+					live &&
+					live.m === v.m &&
+					live.u === v.u,
+				"conflict",
+			);
 	}
 	if (action === "suspend" && "holdId" in r)
 		requireFact(
@@ -340,7 +382,7 @@ async function execute(s: Session, seal: Seal, t: LifecycleTicket): Promise<Life
 			).length,
 			"conflict",
 		);
-	const state = action === "resume" ? "active" : "suspended";
+	const state = cleaning ? "reconciling" : action === "resume" ? "active" : "suspended";
 	one(
 		await s.q(
 			`UPDATE ${s.c.ledger.bindings.sql} SET state=? WHERE ${where} AND generation=? AND state=? RETURNING 1`,
@@ -377,7 +419,7 @@ export async function checkReadmission(s: Session, m: Mandate, publish = false) 
 	const { ctx, hooks, approved } = plan;
 	requireFact(
 		ctx.deploymentId === s.c.deploymentId &&
-			m.operationId === ctx.operationId &&
+			m.operationId === plan.mandate.operationId &&
 			m.subjectId === ctx.subjectId &&
 			m.tenantId === ctx.tenantId &&
 			m.proof === approved.fingerprint,
@@ -393,5 +435,5 @@ export async function checkReadmission(s: Session, m: Mandate, publish = false) 
 		"authorization_required",
 	);
 	if (publish) await append(s, ctx, a);
-	return true;
+	return plan.jobProof;
 }

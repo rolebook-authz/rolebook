@@ -9,6 +9,7 @@ import {
 } from "./membership-catalog-inventory.js";
 import { planDeploymentAnchor } from "./membership-deployment-anchor-plan.js";
 import { consumeEnrollmentFence } from "./membership-enrollment-postgres.js";
+import { MAX_BYTES, framing } from "./membership-enrollment-source.js";
 import { binder, readText, requireUtf8, wellFormed, type Row } from "./membership-evidence.js";
 import type { InspectionQuery } from "./membership-inspection-sqlite-metadata.js";
 import { lifecycleSchema, lifecycleTable, operationTable } from "./membership-lifecycle-schema.js";
@@ -16,6 +17,7 @@ import {
 	bytes,
 	decimal,
 	digest,
+	digestWriter,
 	layout,
 	namespace,
 	one,
@@ -254,6 +256,32 @@ async function deployment(s: Session, lock: string) {
 }
 export type EnrollmentWitness = Readonly<{ count: number; sha256: string }>;
 
+function witnessWriter(c: CapturedBinding) {
+	const writer = digestWriter("enrollment");
+	writer.append([c.deploymentId, c.expectedSource, c.expectedCatalog]);
+	return {
+		append(row: Row) {
+			opaque(row.tenant_id);
+			opaque(row.subject_id);
+			requireFact(
+				(row.tenure === null || wellFormed(row.tenure)) &&
+					(row.account === null || wellFormed(row.account)),
+			);
+			writer.append([
+				row.tenant_id,
+				"user",
+				row.subject_id,
+				c.source.mode,
+				"1",
+				"active",
+				row.tenure,
+				row.account,
+			]);
+		},
+		finish: writer.finish,
+	};
+}
+
 // Enrollment supplies its generation-one tuples independently of the later arming snapshot.
 // Canonical byte order makes the same witness reproducible without a database connection.
 export function enrollmentWitness(c: CapturedBinding, rows: readonly Row[]): EnrollmentWitness {
@@ -261,10 +289,6 @@ export function enrollmentWitness(c: CapturedBinding, rows: readonly Row[]): Enr
 	const ordered = rows.map((row: Row) => {
 		opaque(row.tenant_id);
 		opaque(row.subject_id);
-		requireFact(
-			(row.tenure === null || wellFormed(row.tenure)) &&
-				(row.account === null || wellFormed(row.account)),
-		);
 		return {
 			tenant_id: row.tenant_id,
 			subject_id: row.subject_id,
@@ -273,20 +297,9 @@ export function enrollmentWitness(c: CapturedBinding, rows: readonly Row[]): Enr
 		};
 	});
 	ordered.sort((a, b) => bytes(a.tenant_id, b.tenant_id) || bytes(a.subject_id, b.subject_id));
-	const fields = [c.deploymentId, c.expectedSource, c.expectedCatalog] as (string | null)[];
-	for (const row of ordered) {
-		fields.push(
-			row.tenant_id,
-			"user",
-			row.subject_id,
-			c.source.mode,
-			"1",
-			"active",
-			row.tenure,
-			row.account,
-		);
-	}
-	return Object.freeze({ count: rows.length, sha256: digest("enrollment", fields) });
+	const writer = witnessWriter(c);
+	for (const row of ordered) writer.append(row);
+	return Object.freeze({ count: rows.length, sha256: writer.finish() });
 }
 
 function captureWitness(value: EnrollmentWitness): EnrollmentWitness {
@@ -309,6 +322,55 @@ function captureWitness(value: EnrollmentWitness): EnrollmentWitness {
 	);
 	return { count, sha256 };
 }
+export async function verifyActivationIdentity(s: Session) {
+	await anchor(s);
+	await deployment(s, "");
+}
+
+// In the owned snapshot, reject oversized evidence before projecting text or
+// SQLite hex. Limit the aggregate input as well as each subsequent keyset page.
+export async function replayWitness(s: Session, seal: Seal) {
+	const fields = ["tenant_id", "subject_id", "tenure", "account"];
+	const sizes = fields.map(
+		(name) => `COALESCE(${s.pg ? "pg_catalog." : ""}octet_length(${name}),0)`,
+	);
+	const valid = sizes.map((size, i) => `${size}<=${i < 2 ? 512 : 4096}`).join(" AND ");
+	const from = `FROM ${s.rec.history} WHERE generation=1 AND phase='admit'`;
+	const budget = one(
+		await s.q(
+			`SELECT CAST(count(*) AS text) AS n, CAST(COALESCE(sum(cost),0) AS text) AS total
+ FROM (SELECT CASE WHEN ${valid} THEN (${sizes.join("+")})*${s.pg ? 1 : 3}+${framing(s.pg, 4)}
+ ELSE ${MAX_BYTES + 1} END AS cost ${from} LIMIT 100001) AS witness`,
+			[],
+		),
+	);
+	requireFact(
+		budget.n === seal.count &&
+			decimal(budget.n, true) <= 100000n &&
+			decimal(budget.total, true) <= BigInt(MAX_BYTES),
+	);
+	const history = s.textColumns(["tenant_id", "subject_id"], ["tenure", "account"]);
+	// The history columns use PostgreSQL C or SQLite BINARY order, the same
+	// byte order as enrollment. Keep only the cursor and the current page.
+	const writer = witnessWriter(s.c);
+	let cursor: string[] = [];
+	let remaining = Number(seal.count);
+	while (remaining > 0) {
+		const seek = cursor.length ? " AND (tenant_id,subject_id)>(?,?)" : "";
+		const page = await history.query(
+			`SELECT ${history.sql} ${from} AND ${valid}${seek} ORDER BY tenant_id,subject_id LIMIT 64`,
+			cursor,
+		);
+		requireFact(page.length > 0 && page.length <= 64 && page.length <= remaining);
+		for (const row of page) writer.append(row);
+		const last = page.at(-1);
+		requireFact(last);
+		cursor = [String(last.tenant_id), String(last.subject_id)];
+		remaining -= page.length;
+	}
+	requireFact(writer.finish() === seal.witness);
+}
+
 export async function verifyDeployment(s: Session, seal: Seal, offline = false) {
 	await anchor(s);
 	const arming = s.textColumns([
@@ -350,14 +412,7 @@ export async function verifyDeployment(s: Session, seal: Seal, offline = false) 
 			)
 		).length,
 	);
-	const history = s.textColumns(["tenant_id", "subject_id"], ["tenure", "account"]);
-	const rows = await history.query(
-		`SELECT ${history.sql} FROM ${s.rec.history} WHERE generation=1 AND phase='admit' ORDER BY tenant_id,subject_id LIMIT 100001`,
-		[],
-	);
-	requireFact(
-		String(rows.length) === seal.count && enrollmentWitness(s.c, rows).sha256 === seal.witness,
-	);
+	await replayWitness(s, seal);
 }
 
 /**
@@ -493,7 +548,7 @@ export function planReconciliation(
 							Buffer.byteLength(id) +
 							Buffer.byteLength(live.m ?? "") +
 							Buffer.byteLength(live.u ?? "");
-						requireFact(size <= 64 * 1024 * 1024);
+						requireFact(size * (s.pg ? 1 : 3) + rows.length * framing(s.pg, 4) <= MAX_BYTES);
 						accounts.set(id, live.u);
 						tenants.add(t);
 						keys.add(JSON.stringify([t, id]));

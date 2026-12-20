@@ -62,13 +62,24 @@ export function bytes(a: string, b: string) {
 }
 
 // Explicit tags and byte lengths keep NULL, empty text and field boundaries distinct.
-export function digest(domain: string, fields: Iterable<string | null>) {
+export function digestWriter(domain: string) {
 	const hash = createHash("sha256").update(`rolebook/reconciliation/v1/${domain}\0`);
-	for (const field of fields) {
-		if (field === null) hash.update("N");
-		else hash.update(`T${Buffer.byteLength(field)}:`).update(field);
-	}
-	return hash.digest("hex");
+	return {
+		append(fields: Iterable<string | null>) {
+			for (const field of fields) {
+				if (field === null) hash.update("N");
+				else hash.update(`T${Buffer.byteLength(field)}:`).update(field);
+			}
+		},
+		finish() {
+			return hash.digest("hex");
+		},
+	};
+}
+export function digest(domain: string, fields: Iterable<string | null>) {
+	const writer = digestWriter(domain);
+	writer.append(fields);
+	return writer.finish();
 }
 export function table(r: Pick<CatalogRelation, "schema" | "name">) {
 	return `${quote(r.schema)}.${quote(r.name)}`;

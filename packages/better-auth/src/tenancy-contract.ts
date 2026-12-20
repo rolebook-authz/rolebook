@@ -16,7 +16,11 @@ import type {
 export type TenancyMode = "organization" | "single" | "membership-table";
 
 /** The authenticated session facts admission reads: never headers, a body or a client choice. */
-export type SessionFacts = Readonly<{ actor: string; activeOrganizationId?: string }>;
+export type SessionFacts = Readonly<{
+	actor: string;
+	activeOrganizationId?: string;
+	sessionCurrent?: () => Promise<boolean>;
+}>;
 
 /** The application's tenant choice for an actor in `membership-table` mode. */
 export type ResolveTenant = (

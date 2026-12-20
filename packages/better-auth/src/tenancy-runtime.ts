@@ -50,6 +50,7 @@ import { type CapturedBinding, captureBinding } from "./membership-binding-confi
 import type { BindingPgPool, BindingVerification } from "./membership-binding.js";
 import { createMembershipEnroller } from "./membership-enrollment.js";
 import type { InspectionSqliteDatabase } from "./membership-inspection.js";
+import { lifecycleTable } from "./membership-lifecycle-schema.js";
 import { type Issuer, removalIssuer } from "./membership-reconciliation-intent.js";
 import {
 	type ActionJournal,
@@ -479,9 +480,13 @@ async function composeBound(
 		captured.mode === "single" ? (captured.tenancy.tenantId as string) : undefined;
 	// 3. The binding runtime over the fence's own scoped transactions.
 	const owned = new WeakMap<object, { readonly raw: ScopedStatement; healthy(): boolean }>();
-	const runtime = createSharingBindingRuntime(binding, {
-		live: (txHandle) => owned.get(txHandle),
-	});
+	const runtime = createSharingBindingRuntime(
+		binding,
+		{
+			live: (txHandle) => owned.get(txHandle),
+		},
+		seal !== undefined,
+	);
 	const { verifier } = runtime;
 	// 4. The private bridge, by protocol literal and members.
 	const sharingRuntime = await loadMembershipBridge();
@@ -520,6 +525,36 @@ async function composeBound(
 	};
 	const kitRun: ScopedStatement = (sql, values) =>
 		(executor as NonNullable<typeof executor>).query(sql, values);
+	const lifecycleEpoch = async (run: ScopedStatement, tenant: string, actor: string) => {
+		const pg = binding.dialect === "postgres";
+		const { rows } = await run(
+			`SELECT CAST(COALESCE(MAX(epoch),0) AS text) AS n FROM ${lifecycleTable(pg)} WHERE tenant_id=${pg ? "$1" : "?"} AND subject_id=${pg ? "$2" : "?"}`,
+			[tenant, actor],
+		);
+		if (
+			!Array.isArray(rows) ||
+			rows.length !== 1 ||
+			typeof rows[0]?.n !== "string" ||
+			!/^(0|[1-9][0-9]{0,18})$/.test(rows[0].n)
+		)
+			return refusal("EVIDENCE_MISSING", "lifecycle_epoch");
+		return rows[0].n as string;
+	};
+	const checkEpoch = async (run: ScopedStatement, grant: AdmittedGrant) => {
+		if (
+			grant.lifecycleEpoch !== undefined &&
+			grant.lifecycleEpoch !== (await lifecycleEpoch(run, grant.tenant, grant.actor))
+		)
+			refusal("EVIDENCE_MISSING", "lifecycle_epoch");
+	};
+	// Better Auth may need its own checkout from the very same pool. Session revocation is
+	// observed at preflight and release, not atomically with a write. Inside a transaction
+	// only the pinned lifecycle epoch and binding are checked, through that transaction.
+	const preflightGrant = async (grant: AdmittedGrant) => {
+		await checkEpoch(kitRun, grant);
+		if (grant.sessionCurrent && !(await grant.sessionCurrent()))
+			refusal("EVIDENCE_MISSING", "session");
+	};
 	/** PostgreSQL catalog inspection pins search_path locally to one transaction. */
 	const preflightActivation = () =>
 		captured.dialect === "postgres" && seal
@@ -571,7 +606,15 @@ async function composeBound(
 	const activeAuthorities = new Set<ReturnType<Issuer["issue"]>>();
 	/** The veto-only release check: the subject's generation is unchanged after the page. */
 	const releaseCheck =
-		(tenantId: string, subject: ResourceRef, generation: string, facts: ScopeFacts) => async () => {
+		(
+			tenantId: string,
+			subject: ResourceRef,
+			generation: string,
+			facts: ScopeFacts,
+			grant: AdmittedGrant | undefined,
+		) =>
+		async () => {
+			if (grant) await preflightGrant(grant);
 			if (seal) {
 				await preflightActivation();
 				if ((await scopeFacts(kitRun, tenantId)).tenantCounter !== facts.tenantCounter)
@@ -596,7 +639,7 @@ async function composeBound(
 			restoreEpoch: facts.restoreEpoch,
 			tenantCounter: facts.tenantCounter,
 			generation,
-			releaseCheck: releaseCheck(tenantId, subject, generation, facts),
+			releaseCheck: releaseCheck(tenantId, subject, generation, facts, frames.getStore()?.grant),
 		});
 	const identity = createBoundKitIdentity({
 		verifier,
@@ -611,13 +654,12 @@ async function composeBound(
 		async onPageEvidence(answer: KitPageResolution, input, evidence: BoundIdentityEvidence) {
 			// The page's scope, from the generation read inside the owning snapshot.
 			const page = input.executor;
-			await checkActivation(
-				(sql, values) => page.query(sql, values) as Promise<{ readonly rows?: unknown }>,
-			);
-			const facts = await scopeFacts(
-				(sql, values) => page.query(sql, values) as Promise<{ readonly rows?: unknown }>,
-				input.tenantId,
-			);
+			const run: ScopedStatement = (sql, values) =>
+				page.query(sql, values) as Promise<{ readonly rows?: unknown }>;
+			await checkActivation(run);
+			const frame = frames.getStore();
+			if (frame && frame.kit === kitRef) await checkEpoch(run, frame.grant);
+			const facts = await scopeFacts(run, input.tenantId);
 			bridge.bindPageScope(
 				answer,
 				mintScope(input.tenantId, input.subject, evidence.generation.toString(), facts),
@@ -698,6 +740,7 @@ async function composeBound(
 		};
 		const run: ScopedStatement = (sql, values) => tx.query(sql, values);
 		await checkActivation(run);
+		if (entry.frame) await checkEpoch(run, entry.frame.grant);
 		const pin = async (answer: BindingVerification) => {
 			if (!answer.verified) return refusal("EVIDENCE_MISSING", answer.reason);
 			const facts = await scopeFacts(run, plan.tenantId);
@@ -908,6 +951,7 @@ async function composeBound(
 		if (!lifecycle) await preflightActivation();
 		invocations.set(invocation, Object.freeze({ request, frame: own }));
 		if (own === undefined) return;
+		await preflightGrant(own.grant);
 		// The per-call re-verification: the actor at the admitted generation, one statement.
 		const answer = await read(executor as never, own.grant.tenant, [
 			{ type: "user", id: own.grant.actor, expectedGeneration: BigInt(own.grant.generation) },
@@ -1098,10 +1142,12 @@ async function composeBound(
 			policy,
 			closed: () => closed,
 			async admit(session: SessionFacts, selection: Selection): Promise<BoundAdmission> {
-				await settled(preflightActivation());
 				const none = Object.freeze({ status: "no_active_organization" as const });
 				const actor = session?.actor;
 				if (!isScopeActor(actor)) return none;
+				// Only private legacy fixtures can admit synthetic actor-only facts.
+				const sessionCurrent = session.sessionCurrent;
+				if (seal && !sessionCurrent) return none;
 				let tenant: unknown;
 				if (pinnedTenant !== undefined) {
 					if (selection?.kind === "route" && selection.tenantId !== pinnedTenant) return none;
@@ -1111,20 +1157,45 @@ async function composeBound(
 					tenant = await settled(Promise.resolve().then(() => selection.resolveTenant({ actor })));
 				else return none;
 				if (!isScopeTenant(tenant)) return none;
-				const answer = await settled(
-					read(executor as never, tenant, [{ type: "user", id: actor }]),
+				const selected = tenant;
+				// Establish the snapshot after application selection. Check the original session last,
+				// so an invalidation before this snapshot cannot be mistaken for a successor login.
+				const verify = async (run: ScopedStatement): Promise<BoundAdmission> => {
+					await checkActivation(run);
+					const answer = await read({ query: run }, selected, [{ type: "user", id: actor }]);
+					if (!answer.verified) return none;
+					const epoch = seal ? await lifecycleEpoch(run, selected, actor) : undefined;
+					const generation = (answer.evidence.subjects[0] as { generation: bigint }).generation;
+					return Object.freeze({
+						status: "ready" as const,
+						grant: Object.freeze({
+							actor,
+							tenant: selected,
+							deploymentId: binding.deploymentId,
+							generation: generation.toString(),
+							...(epoch === undefined ? {} : { lifecycleEpoch: epoch }),
+							...(sessionCurrent ? { sessionCurrent } : {}),
+						}),
+					});
+				};
+				const snapshot = await settled(
+					!seal
+						? verify(kitRun)
+						: captured.dialect === "postgres"
+							? captured.storage.executor.transaction({ isolationLevel: "serializable" }, (tx) =>
+									verify((sql, values) => tx.query(sql, values)),
+								)
+							: (
+									executor as unknown as import("@rolebook/sharing-sqlite/bun-query").SqliteQueryExecutor
+								).transaction({ behavior: "deferred" }, (tx) =>
+									verify((sql, values) => tx.query(sql, values)),
+								),
 				);
-				if (!answer.verified) return none;
-				const generation = (answer.evidence.subjects[0] as { generation: bigint }).generation;
-				return Object.freeze({
-					status: "ready" as const,
-					grant: Object.freeze({
-						actor,
-						tenant,
-						deploymentId: binding.deploymentId,
-						generation: generation.toString(),
-					}),
-				});
+				// Release the snapshot's connection before querying the session adapter. A
+				// lifecycle change after the snapshot leaves the grant pinned to the old epoch.
+				if (snapshot.status === "ready" && sessionCurrent && !(await settled(sessionCurrent())))
+					return none;
+				return snapshot;
 			},
 			async run<T>(grant: AdmittedGrant, work: () => Promise<T>): Promise<T> {
 				requireOpen();
