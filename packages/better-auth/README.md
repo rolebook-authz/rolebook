@@ -1,5 +1,9 @@
 # @rolebook/better-auth
 
+[Run the document-sharing tutorial](https://rolebook.dev/tutorials/document-sharing) with Better Auth,
+Hono and a temporary SQLite database. Grant a teammate access to a private document, then revoke
+it without signing them out. For adapter setup, see the [Better Auth guide](https://rolebook.dev/docs/better-auth).
+
 Rolebook for [Better Auth](https://www.better-auth.com) 1.7.14. The `/core` entry gives typed
 RBAC/ABAC with explanations on any Better Auth database adapter (tested with Kysely, Drizzle and
 Prisma): it binds the Better Auth session to
