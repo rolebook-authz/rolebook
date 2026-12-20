@@ -2,7 +2,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { checkEntryPointList, ENTRY_POINTS } from "./check-snippets";
+import { checkEntryPointList, checkReadmeExamples, ENTRY_POINTS } from "./check-snippets";
 
 const REPO = resolve(import.meta.dir, "..", "..");
 const manifest = (location: string) =>
@@ -39,4 +39,32 @@ test("a new export without an API page, or a stale entry, is reported", () => {
 	expect(checkEntryPointList(withoutHono)).toEqual([
 		"scripts/docs/check-snippets.ts lists @rolebook/core/middleware/hono, which no package.json exports",
 	]);
+});
+
+test("an invalid README API call is reported at its original line", () => {
+	const source = readFileSync(join(REPO, "README.md"), "utf8");
+	const changed = source.replace("authorization.check(", "authorization.missingMethod(");
+	const line = changed.slice(0, changed.indexOf("authorization.missingMethod(")).split("\n").length;
+	const diagnostics = checkReadmeExamples(changed);
+	expect(diagnostics).toHaveLength(1);
+	expect(diagnostics[0]).toContain(`README.md:${line}:`);
+	expect(diagnostics[0]).toContain("missingMethod");
+});
+
+test("README SQLite examples require an owned connection", () => {
+	const source = readFileSync(join(REPO, "README.md"), "utf8");
+	for (const [valid, invalid] of [
+		['createBunSqliteExecutor("app.db")', "createBunSqliteExecutor({})"],
+		[
+			"createLibsqlExecutor(() => createClient({ url }))",
+			"createLibsqlExecutor(createClient({ url }))",
+		],
+	] as const) {
+		expect(source).toContain(valid);
+		const changed = source.replace(valid, invalid);
+		const line = changed.slice(0, changed.indexOf(invalid)).split("\n").length;
+		const diagnostics = checkReadmeExamples(changed);
+		expect(diagnostics).toHaveLength(1);
+		expect(diagnostics[0]).toContain(`README.md:${line}:`);
+	}
 });

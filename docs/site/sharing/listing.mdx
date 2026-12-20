@@ -1,6 +1,6 @@
 ---
 title: Listing accessible resources
-description: listAccessible() and listAccess(), consistent pages and what they require, sealed cursors, candidate pre-filters, and listing errors.
+description: How to page through listAccessible() and listAccess(), follow sealed cursors, and handle empty pages, expired memberships and listing errors.
 ---
 
 `listAccessible({ type, action, limit, cursor })` returns the resources Rolebook allows the actor to act on,
@@ -59,6 +59,19 @@ the number of calls to the first match as well as [individual page cost](#bounds
 `limit` is an integer from 1 to 100. Each `listAccessible()` item carries the resource key and the trusted
 snapshot Rolebook decided on. On a [versioned instance](/docs/sharing/versioned) the page also carries the
 `policyVersion` it was decided under.
+
+### When memberships expire
+
+On PostgreSQL, an expired membership grants no access, but it can still make a project a candidate
+for inspection. Suppose the first 3,000 projects in ID order have only expired memberships for the
+actor and the next 25 grant read access. With `limit: 25`, the first call can return an empty page
+after checking 2,000 projects. Pass `nextCursor` as the next call's `cursor` to reach the live grants.
+
+Rolebook still checks the resource and its owner. If a candidate's application row is missing or
+cannot be decoded, the call can fail with [`snapshot_unavailable`](#when-no-consistent-page-can-be-read)
+even when the membership has expired. Show the failure and keep the cursor you sent. If you retry,
+use that same cursor, or omit it if the first request failed. Skipping the row or showing an empty
+list can hide damaged data.
 
 ## What one page guarantees
 

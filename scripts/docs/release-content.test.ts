@@ -1,9 +1,10 @@
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { join, relative } from "node:path";
 import inventory from "../../.github/ci/release-inventory.json";
 import manifest from "../../skills/manifest.json";
 import { indexPage, skillPage } from "./generate-skill-pages";
+import { readmeProblems } from "./readme";
 import {
 	guideProblems,
 	installationProblems,
@@ -167,4 +168,172 @@ test("individual skill pages show SQLite floors beside the PostgreSQL ranges", (
 	const index = indexPage(manifest, Object.keys(manifest.skills));
 	expect(index).toContain("`@rolebook/teams` `>=1.2.0 <2.0.0`");
 	expect(index).toContain("`@rolebook/better-auth` `>=1.3.0 <2.0.0`");
+});
+
+test("the README agrees with published packages, the CLI and the skills bundle", () => {
+	const source = readFileSync(join(import.meta.dir, "../../README.md"), "utf8");
+	expect(readmeProblems(source)).toEqual([]);
+	const mutations = [
+		["npm install @rolebook/core", "npm install rolebook", "quick start"],
+		["npx @rolebook/cli init", "npx @rolebook/cli install", "quick start"],
+		["bun run verify:skills", "bun run verify:missing", "script"],
+		["bun examples/acl.ts", "bun examples/missing.ts", "example"],
+		["@rolebook/react/admin", "@rolebook/react/obsolete", "export"],
+		["#define-a-policy", "#old-heading", "link"],
+		["docs/site/cli.mdx#sqlite-runtimes", "docs/site/cli.mdx#missing", "link"],
+		["docs/assets/rolebook-mark-on-dark.svg", "docs/assets/missing.svg", "link"],
+		["rolebook.dev/docs/getting-started", "rolebook.dev/docs/missing", "link"],
+		["`@rolebook/cli` | 1.2.0", "`@rolebook/cli` | 0.1.0", "minimum"],
+		["`@rolebook/sharing-sqlite` 2.x", "`@rolebook/sharing-sqlite` 1.x", "major"],
+	] as const;
+	for (const [from, to, problem] of mutations) {
+		expect(source).toContain(from);
+		expect(readmeProblems(source.replace(from, to)).join("\n")).toContain(problem);
+	}
+	expect(readmeProblems(`${source}\n@rolebook/core@0.0.1`)).toHaveLength(1);
+	expect(readmeProblems(`${source}\n[skills bundle 0.0.1](skills/manifest.json)`)).toHaveLength(1);
+});
+
+test("README commands are checked independently of the shell fence spelling", () => {
+	const source = readFileSync(join(import.meta.dir, "../../README.md"), "utf8");
+	const install = "```sh\nnpm install @rolebook/core";
+	expect(source).toContain(install);
+	for (const form of ["bash\nnpm install", "sh\nnpm i", "bash\nnpm   i"]) {
+		expect(readmeProblems(source.replace(install, `\`\`\`${form} @rolebook/core`))).toEqual([]);
+	}
+	for (const [from, to] of [
+		["bun ci\nbun run verify", "bun cii\nbun run verify"],
+		["bun ci\nbun run verify:docs", "bun run verify:docs"],
+		["bun run build\nbun examples/acl.ts", "bun examples/acl.ts"],
+		["bun examples/acl.ts", "bun examples"],
+	] as const) {
+		expect(source).toContain(from);
+		expect(readmeProblems(source.replace(from, to))).not.toEqual([]);
+	}
+});
+
+test("README checks rendered references, published Markdown routes and full export paths", () => {
+	const source = readFileSync(join(import.meta.dir, "../../README.md"), "utf8");
+	const check = (addition: string) => readmeProblems(`${source}\n\n${addition}\n`);
+	expect(check("[More][guide]\n\n[guide]: ./missing-guide.md")).toEqual([
+		"Broken README link: ./missing-guide.md",
+	]);
+	for (const route of ["docs", "docs.md", "docs/installation.md", "docs/sharing.md"]) {
+		expect(check(`[Guide](https://rolebook.dev/${route})`)).toEqual([]);
+	}
+	for (const route of ["docs/index", "docs/sharing/index", "docs/index.md"]) {
+		expect(check(`[Guide](https://rolebook.dev/${route})`)).toHaveLength(1);
+	}
+	expect(check("@rolebook/http/openapi.json")).toEqual([]);
+	for (const gap of ["\n\n", " `init` ", "\n\n## ", "\n\n- "]) {
+		expect(check(`\`@rolebook/cli\`${gap}0.0.1`)).toEqual([]);
+	}
+	expect(check("`@rolebook/cli` 0.0.1.5")).toEqual([]);
+	for (const end of [";", "”", '"', "'", "]", "；"]) {
+		expect(check(`\`@rolebook/http/openapi.json\` 0.0.1${end}`).join()).toContain("pins 0.0.1");
+	}
+	expect(check("`@rolebook/http/openapi.json`\n0.0.1").join()).toContain("pins 0.0.1");
+	expect(check("The `@rolebook/http/openapi.json` 0.0.1 schema is available.").join()).toContain(
+		"pins 0.0.1",
+	);
+	expect(check("Use @rolebook/cli@0.0.1! to install the compatibility tag.")).toEqual([]);
+	expect(check("@rolebook/react/admin.json")).toEqual([
+		"Unknown README export: @rolebook/react/admin.json",
+	]);
+});
+
+test("README checks every command, rendered anchor and exact package pin", () => {
+	const source = readFileSync(join(import.meta.dir, "../../README.md"), "utf8");
+	const check = (addition: string) => readmeProblems(`${source}\n\n${addition}\n`);
+	for (const lang of ["", "sh", "zsh"]) {
+		expect(check(`~~~${lang}\nbun ci\nbun examples/acl.ts\n~~~`)).toContain(
+			"Build Core before running README examples",
+		);
+		expect(check(`~~~${lang}\nbun run check && bun run nonexistent\n~~~`).join()).toContain(
+			"nonexistent",
+		);
+	}
+	expect(check("npx @rolebook/cli@=0.0.1 init").join()).toContain("pins 0.0.1");
+	expect(check("https://rolebook.dev/docs/missing-guide").join()).toContain("Broken README link");
+	expect(check("~~~\n## Hidden Heading\n~~~\n\n[More](#hidden-heading)").join()).toContain(
+		"Broken README link",
+	);
+	expect(check("## Duplicate\n\n## Duplicate\n\n[More](#duplicate-1)")).toEqual([]);
+});
+
+test("README recipes require a successful build and both advertised targets", () => {
+	const source = readFileSync(join(import.meta.dir, "../../README.md"), "utf8");
+	for (const [from, to] of [
+		["bun ci\nbun run build", "bun ci || bun run build"],
+		["bun ci\nbun run build", "bun ci && # Build\n&& bun run build"],
+		["bun run build", "&& bun run build"],
+		["bun run build", "bun ci && && bun run build"],
+		["bun examples/http-hono.ts", "bun examples/http-hono.ts && # Continue"],
+		["bun run build", "false && bun run build"],
+		["bun run build", "# skipped && bun run build"],
+		["bun ci\nbun run build", "bun ci # skipped && bun run build"],
+		["bun run build", "if false\nthen\nbun run build\nfi"],
+		["bun examples/acl.ts\nbun examples/http-hono.ts", ""],
+		["bun examples/http-hono.ts", "bun examples/acl.ts"],
+		["bun run verify:skills", "bun run verify:skills | bun run missing"],
+	] as const) {
+		expect(source).toContain(from);
+		expect(readmeProblems(source.replace(from, to))).not.toEqual([]);
+	}
+	expect(readmeProblems(`${source}\n\nThe shell example begins with \`bun ci &&\`.`)).toEqual([]);
+	for (const setup of [
+		"bun ci && bun run build",
+		"bun ci && # Build before the recipes\nbun run build",
+		"bun ci # install\nbun run build # compile",
+		"bun ci && # install\n\n# Build Core\nbun run build",
+	])
+		expect(readmeProblems(source.replace("bun ci\nbun run build", setup))).toEqual([]);
+});
+
+test("README quoted pins and actual guide fragments", () => {
+	const source = readFileSync(join(import.meta.dir, "../../README.md"), "utf8");
+	const check = (addition: string) => readmeProblems(`${source}\n\n${addition}\n`);
+	for (const spec of [" =0.0.1", " ==0.0.1", "== 0.0.1", "v=0.0.1"]) {
+		expect(check(`npx "@rolebook/cli@${spec}" --help`).join()).toContain("pins 0.0.1");
+	}
+	for (const example of [
+		"~~~sh\nnpx @rolebook/cli@0.0.1&& true\n~~~",
+		"~~~sh\nnpx @rolebook/cli@0.0.1\\\n  --help\n~~~",
+		"~~~bash\nnpx @rolebook/cli@0.0.\\\n1 --help\n~~~",
+		"Can I install @rolebook/cli@0.0.1?",
+		"**@rolebook/cli@0.0.1**",
+		"**@rolebook/cli@0.0.1**.",
+		"@rolebook/cli@0.0.1,",
+		"[@rolebook/cli@0.0.1](#development)",
+		"__@rolebook/cli@0.0.1__",
+	])
+		expect(check(example).join()).toContain("pins 0.0.1");
+	for (const tag of ["0.0.1_compat", "0.0.1__", "0.0.1~rc", "0.0.1!", "0.0.1**"]) {
+		expect(check(`~~~sh\nnpx @rolebook/cli@${tag} --help\n~~~`)).toEqual([]);
+		expect(check(`\`npx @rolebook/cli@${tag} --help\``)).toEqual([]);
+	}
+	expect(check("~~~sh\nnpx @rolebook/cli@0.0.1\\\n_compat --help\n~~~")).toEqual([]);
+	expect(check("npx @rolebook/cli@ --help")).toEqual([]);
+	expect(check("npx @rolebook/cli@^1.0.0&& true")).toEqual([]);
+	expect(
+		check(
+			"[Link](https://rolebook.dev/docs/policies#title-policiesdescription-resources-and-actions-rules-wildcards-versions-and-the-policy-lifecycle)",
+		).join(),
+	).toContain("Broken README link");
+	expect(check("## Useful for Θ\n\n[Link](#useful-for-θ)")).toEqual([]);
+});
+
+test("plain Markdown preserves a setext heading after a thematic break", () => {
+	const root = join(import.meta.dir, "../..");
+	const dir = mkdtempSync(join(import.meta.dir, ".readme-test-"));
+	try {
+		const file = join(dir, "guide.md");
+		writeFileSync(file, "---\nFirst section\n---\n");
+		const source = readFileSync(join(root, "README.md"), "utf8");
+		expect(readmeProblems(`${source}\n\n[Guide](${relative(root, file)}#first-section)`)).toEqual(
+			[],
+		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

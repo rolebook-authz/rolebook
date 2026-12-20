@@ -2,6 +2,7 @@ import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import inventory from "../../.github/ci/release-inventory.json";
 import manifest from "../../skills/manifest.json";
+import { readmeProblems } from "./readme";
 
 const root = resolve(import.meta.dir, "../..");
 const site = "https://rolebook.dev";
@@ -74,6 +75,7 @@ export function pluginProblems(plugin: Record<string, unknown>): string[] {
 
 export function sourceProblems(): string[] {
 	const errors = installationProblems(read("docs/site/installation.mdx"), packages);
+	errors.push(...readmeProblems(read("README.md")));
 	errors.push(...skillsProblems(read("docs/site/agents/skills/index.mdx")));
 	if (
 		bundle.homepage !== `${site}${skillsPath}` ||

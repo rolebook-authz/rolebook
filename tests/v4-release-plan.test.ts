@@ -226,6 +226,66 @@ describe("Changesets release plan", () => {
 		}
 	});
 
+	for (const [example, expected] of [
+		// The SQLite companion table lists compatibility floors, even after a CLI patch.
+		[null, null],
+		["Use `@rolebook/cli` 1.2.0; run init.", "@rolebook/cli pins 1.2.0, expected 1.2.1"],
+		["Use `@rolebook/cli` 1.2.1; run init.", null],
+		["“`@rolebook/cli` 1.2.1-rc.1”", "@rolebook/cli pins 1.2.1-rc.1, expected 1.2.1"],
+		["`@rolebook/cli`\n1.2.0", "@rolebook/cli pins 1.2.0, expected 1.2.1"],
+		["`@rolebook/cli` 1.2.1-rc.1", "@rolebook/cli pins 1.2.1-rc.1, expected 1.2.1"],
+		["`@rolebook/cli` 1.2.1", null],
+		['npx "@rolebook/cli@ ==1.2.0" init', "@rolebook/cli pins 1.2.0, expected 1.2.1"],
+		["~~~sh\nnpx @rolebook/cli@1.2.0_compat --help\n~~~", null],
+		["~~~sh\nnpx @rolebook/cli@1.2.0\\\n  --help\n~~~", "@rolebook/cli pins 1.2.0, expected 1.2.1"],
+		["Can I install @rolebook/cli@1.2.0?", "@rolebook/cli pins 1.2.0, expected 1.2.1"],
+		["~~~sh\nnpx @rolebook/cli@1.2.1\\\n  --help\n~~~\n\nCan I install @rolebook/cli@1.2.1?", null],
+		["npx @rolebook/cli@1.2.0&& true", "@rolebook/cli pins 1.2.0, expected 1.2.1"],
+		["Use @rolebook/cli@1.2.0! to install the compatibility tag.", null],
+		["`@rolebook/core/openapi.json` 0.0.1", "@rolebook/core pins 0.0.1, expected 4.0.0"],
+		["`@rolebook/cli` 1.2.0", "@rolebook/cli pins 1.2.0, expected 1.2.1"],
+		["`npx @rolebook/cli@1.2.0 init`", "@rolebook/cli pins 1.2.0, expected 1.2.1"],
+		["`npx @rolebook/cli@1.2.0_compat --help`", null],
+		["**@rolebook/cli@1.2.0**", "@rolebook/cli pins 1.2.0, expected 1.2.1"],
+		["[@rolebook/cli@1.2.0](#development)", "@rolebook/cli pins 1.2.0, expected 1.2.1"],
+		["@rolebook/core@0.0.1", "@rolebook/core pins 0.0.1, expected 4.0.0"],
+	] as const) {
+		test(`check README package argument before packaging: ${example ?? "repository README"}`, async () => {
+			const core = manifest("@rolebook/core", "4.0.0", { workspaces: ["packages/*"] });
+			const cli = manifest("@rolebook/cli", "1.2.0", {
+				repository: {
+					type: "git",
+					url: "https://github.com/rolebook-authz/rolebook",
+					directory: "packages/cli",
+				},
+			});
+			const root = writeFixture((directory) => {
+				put(directory, ".", core);
+				put(directory, "packages/cli", cli);
+				writeFileSync(
+					join(directory, "README.md"),
+					example ?? readFileSync(join(import.meta.dir, "../README.md"), "utf8"),
+				);
+				writeFileSync(join(directory, "bun.lock"), lockFor(core, [["packages/cli", cli]]));
+				writeFileSync(
+					join(directory, ".changeset/cli-patch.md"),
+					renderChangeset([{ name: "@rolebook/cli", type: "patch" }], "A compatible fix."),
+				);
+			});
+			try {
+				if (expected === null) {
+					const prepared = await prepareRelease(root, join(root, "out"));
+					expect(prepared.artifacts?.map((item) => item.name)).toEqual(["@rolebook/cli"]);
+					return;
+				}
+				await expect(prepareRelease(root, join(root, "out"))).rejects.toThrow(`README ${expected}`);
+				expect(readdirSync(root)).not.toContain("out");
+			} finally {
+				rmSync(root, { recursive: true, force: true });
+			}
+		});
+	}
+
 	test("a caret range keeps a sharing patch from releasing a dependent", async () => {
 		const sharing = manifest("@rolebook/sharing", "0.1.0", {
 			repository: {
