@@ -418,7 +418,7 @@
 			"components": []
 		},
 		"g6": {
-			"components": ["."]
+			"components": [".", "packages/sharing-postgres"]
 		},
 		"g7": {
 			"components": ["packages/sharing"]
