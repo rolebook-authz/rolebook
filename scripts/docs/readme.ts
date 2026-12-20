@@ -36,7 +36,10 @@ function linkExists(link: string, text: string): boolean {
 	if (!file.startsWith(repo + sep) || !existsSync(file)) return false;
 	if (!url.hash) return true;
 	if (!statSync(file).isFile()) return false;
-	const source = file === join(repo, "README.md") ? text : read(file);
+	const source =
+		file === join(repo, "README.md")
+			? text
+			: read(file).replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "");
 	const ids = new Set<string>();
 	let heading = "";
 	new HTMLRewriter()
@@ -60,7 +63,11 @@ function linkExists(link: string, text: string): boolean {
 			},
 		})
 		.transform(Bun.markdown.html(source));
-	return ids.has(url.hash.slice(1));
+	try {
+		return ids.has(decodeURIComponent(url.hash.slice(1)));
+	} catch {
+		return false;
+	}
 }
 
 function commandsAndLinks(text: string) {
@@ -93,9 +100,7 @@ function commandsAndLinks(text: string) {
 				tag.onEndTag(() => {
 					blocks.push({
 						shell: fenced,
-						lines: code
-							.split(/\n|&amp;&amp;|&&|\|\||;/)
-							.map((line) => line.trim().replace(/\s+/g, " ")),
+						lines: code.split(/\n|&amp;&amp;|&&/).map((line) => line.trim().replace(/\s+/g, " ")),
 					});
 				});
 			},
@@ -113,10 +118,15 @@ function checkCommands(blocks: ReturnType<typeof commandsAndLinks>["blocks"], er
 		errors.push("Missing README quick start: npm install @rolebook/core");
 	if (!commands.includes("npx @rolebook/cli init"))
 		errors.push("Missing README quick start: npx @rolebook/cli init");
+	const required = new Set(["examples/acl.ts", "examples/http-hono.ts"]);
 	for (const { shell, lines } of blocks) {
 		let installed = false;
 		let built = false;
 		for (const line of lines) {
+			if (line.includes("bun ") && /[|;&]/.test(line)) {
+				errors.push(`Unsupported README shell command: ${line}`);
+				continue;
+			}
 			if (!line.startsWith("bun ")) continue;
 			if (line === "bun ci") {
 				installed = true;
@@ -130,6 +140,7 @@ function checkCommands(blocks: ReturnType<typeof commandsAndLinks>["blocks"], er
 					!statSync(join(repo, example), { throwIfNoEntry: false })?.isFile()
 				)
 					errors.push(`Missing README example: ${example}`);
+				if (shell && built && line === `bun ${example}`) required.delete(example);
 				if (shell && !built) errors.push("Build Core before running README examples");
 				continue;
 			}
@@ -146,9 +157,10 @@ function checkCommands(blocks: ReturnType<typeof commandsAndLinks>["blocks"], er
 				!installed
 			)
 				errors.push("Missing bun ci before README setup command");
-			if (line === "bun run build") built = true;
+			if (line === "bun run build") built = installed;
 		}
 	}
+	for (const path of required) errors.push(`Missing README example after setup: ${path}`);
 }
 
 export function readmeProblems(text: string): string[] {

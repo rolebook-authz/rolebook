@@ -248,3 +248,31 @@ test("README checks every command, rendered anchor and exact package pin", () =>
 	);
 	expect(check("## Duplicate\n\n## Duplicate\n\n[More](#duplicate-1)")).toEqual([]);
 });
+
+test("README recipes require a successful build and both advertised targets", () => {
+	const source = readFileSync(join(import.meta.dir, "../../README.md"), "utf8");
+	for (const [from, to] of [
+		["bun ci\nbun run build", "bun ci || bun run build"],
+		["bun examples/acl.ts\nbun examples/http-hono.ts", ""],
+		["bun examples/http-hono.ts", "bun examples/acl.ts"],
+		["bun run verify:skills", "bun run verify:skills | bun run missing"],
+	] as const) {
+		expect(source).toContain(from);
+		expect(readmeProblems(source.replace(from, to))).not.toEqual([]);
+	}
+	expect(
+		readmeProblems(source.replace("bun ci\nbun run build", "bun ci && bun run build")),
+	).toEqual([]);
+});
+
+test("README quoted pins and actual guide fragments", () => {
+	const source = readFileSync(join(import.meta.dir, "../../README.md"), "utf8");
+	const check = (addition: string) => readmeProblems(`${source}\n\n${addition}\n`);
+	expect(check('npx "@rolebook/cli@ =0.0.1" --help').join()).toContain("pins 0.0.1");
+	expect(
+		check(
+			"[Link](https://rolebook.dev/docs/policies#title-policiesdescription-resources-and-actions-rules-wildcards-versions-and-the-policy-lifecycle)",
+		).join(),
+	).toContain("Broken README link");
+	expect(check("## Useful for Θ\n\n[Link](#useful-for-θ)")).toEqual([]);
+});
