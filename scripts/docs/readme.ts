@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import inventory from "../../.github/ci/release-inventory.json";
+import { readmePackages, readmePinProblems } from "../../.github/scripts/readme-packages";
 import root from "../../package.json";
 import { SQLITE_2_FLOORS } from "../../packages/cli/src/recipes";
 import { bundle, requirements } from "../../skills/manifest.json";
@@ -9,8 +10,6 @@ const repo = resolve(import.meta.dir, "../..");
 const read = (file: string) => readFileSync(file, "utf8");
 const packages = new Map(inventory.packages.map((pkg) => [pkg.name, pkg]));
 
-// Check the inline Markdown and HTML links used in the README. Map public guides
-// to the candidate tree so a newly added guide can pass before deployment.
 function linkExists(link: string, text: string): boolean {
 	let url: URL;
 	try {
@@ -24,8 +23,9 @@ function linkExists(link: string, text: string): boolean {
 		file = resolve(repo, url.pathname.slice(1));
 	} else if (url.origin === "https://rolebook.dev") {
 		if (url.pathname === "/") return true;
-		if (!/^\/docs(?:\/|$)/.test(url.pathname)) return false;
-		const page = join(repo, "docs/site", url.pathname.slice("/docs".length));
+		const route = url.pathname.replace(/\.md$/, "").replace(/\/$/, "");
+		if (!/^\/docs(?:\/|$)/.test(route) || route.endsWith("/index")) return false;
+		const page = join(repo, "docs/site", route.slice("/docs".length));
 		file = existsSync(`${page}.mdx`) ? `${page}.mdx` : join(page, "index.mdx");
 	} else if (url.hostname === "github.com") {
 		return url.href === bundle.repository || url.href === `${inventory.repository}/issues`;
@@ -47,38 +47,102 @@ function linkExists(link: string, text: string): boolean {
 	);
 }
 
+function commandsAndLinks(text: string) {
+	const links: string[] = [];
+	const blocks: { shell: boolean; lines: string[] }[] = [];
+	let code = "";
+	new HTMLRewriter()
+		.on("a[href], img[src], source[srcset]", {
+			element(tag) {
+				const srcset = tag.getAttribute("srcset");
+				if (srcset) {
+					for (const image of srcset.split(",")) links.push(image.trim().split(/\s+/)[0] ?? "");
+				} else links.push(tag.getAttribute("href") ?? tag.getAttribute("src") ?? "");
+			},
+		})
+		.on("code", {
+			element(tag) {
+				code = "";
+				const lang = tag.getAttribute("class");
+				if (lang && !/^language-(?:sh|bash|shell)$/.test(lang)) return;
+				tag.onEndTag(() => {
+					blocks.push({
+						shell: !!lang,
+						lines: code.split("\n").map((line) => line.trim().replace(/\s+/g, " ")),
+					});
+				});
+			},
+			text(chunk) {
+				code += chunk.text;
+			},
+		})
+		.transform(Bun.markdown.html(text));
+	return { links, blocks };
+}
+
+function checkCommands(blocks: ReturnType<typeof commandsAndLinks>["blocks"], errors: string[]) {
+	const commands = blocks.flatMap((block) => block.lines);
+	if (!commands.some((line) => /^npm (?:install|i) @rolebook\/core$/.test(line)))
+		errors.push("Missing README quick start: npm install @rolebook/core");
+	if (!commands.includes("npx @rolebook/cli init"))
+		errors.push("Missing README quick start: npx @rolebook/cli init");
+	for (const { shell, lines } of blocks) {
+		let installed = false;
+		let built = false;
+		for (const line of lines) {
+			if (!line.startsWith("bun ")) continue;
+			if (line === "bun ci") {
+				installed = true;
+				built = false;
+				continue;
+			}
+			const example = /^bun (examples(?:\/\S*)?)(?: |$)/.exec(line)?.[1];
+			if (example) {
+				if (
+					example.includes("..") ||
+					!statSync(join(repo, example), { throwIfNoEntry: false })?.isFile()
+				)
+					errors.push(`Missing README example: ${example}`);
+				if (shell && !built) errors.push("Build Core before running README examples");
+				continue;
+			}
+			const match = /^bun run (?:--cwd (packages\/[\w-]+) )?([\w:-]+)(?: |$)/.exec(line);
+			const workspace = match?.[1];
+			const name = match?.[2];
+			const pkg = workspace ? join(repo, workspace, "package.json") : undefined;
+			const scripts = pkg ? existsSync(pkg) && JSON.parse(read(pkg)).scripts : root.scripts;
+			if (!name || !scripts || !Object.hasOwn(scripts, name))
+				errors.push(`Unknown README script or command: ${line}`);
+			if (
+				shell &&
+				["bun run build", "bun run verify", "bun run verify:docs"].includes(line) &&
+				!installed
+			)
+				errors.push("Missing bun ci before README setup command");
+			if (line === "bun run build") built = true;
+		}
+	}
+}
+
 export function readmeProblems(text: string): string[] {
 	const errors: string[] = [];
-	for (const [, link] of text.matchAll(/(?:\]\(|\b(?:src|srcset|href)=["'])([^"')\s]+)/g)) {
-		if (link && !linkExists(link, text)) errors.push(`Broken README link: ${link}`);
+	const { links, blocks } = commandsAndLinks(text);
+	for (const link of links) {
+		if (!link || !linkExists(link, text)) errors.push(`Broken README link: ${link}`);
 	}
-	for (const command of ["```sh\nnpm install @rolebook/core\n```", "`npx @rolebook/cli init`"]) {
-		if (!text.includes(command)) errors.push(`Missing README quick start: ${command.trim()}`);
-	}
-	for (const [, workspace, name] of text.matchAll(
-		/\bbun run (?:--cwd (packages\/[\w-]+) )?(\w[\w:-]*)/g,
-	)) {
-		const pkg = workspace ? join(repo, workspace, "package.json") : undefined;
-		const scripts = pkg ? existsSync(pkg) && JSON.parse(read(pkg)).scripts : root.scripts;
-		if (name && (!scripts || !Object.hasOwn(scripts, name)))
-			errors.push(`Unknown README script: ${name}`);
-	}
-	for (const [, path] of text.matchAll(/\bbun (examples\/[\w./-]+)/g)) {
-		if (path && (path.includes("..") || !existsSync(join(repo, path))))
-			errors.push(`Missing README example: ${path}`);
-	}
-	for (const [, name, entry, version, label] of text.matchAll(
-		/(@rolebook\/[\w-]+)(\/[\w/-]+)?(?:@([\w.-]+)|`\s+(\d+\.\d+\.\d+))?/g,
-	)) {
-		if (!name) continue;
+	checkCommands(blocks, errors);
+	errors.push(
+		...readmePinProblems(
+			text,
+			new Map(inventory.packages.map((pkg) => [pkg.name, pkg.latestPublished ?? ""])),
+		),
+	);
+	for (const { name, entry } of readmePackages(text)) {
 		const pkg = packages.get(name);
 		if (!pkg?.latestPublished) {
 			errors.push(`Unknown or unpublished README package: ${name}`);
 			continue;
 		}
-		const pin = version ?? label;
-		if (pin && pin !== pkg.latestPublished)
-			errors.push(`${name} pins ${pin}, expected ${pkg.latestPublished}`);
 		if (entry) {
 			const { exports } = JSON.parse(read(join(repo, pkg.directory, "package.json")));
 			if (!Object.hasOwn(exports ?? {}, `.${entry}`))

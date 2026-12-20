@@ -226,6 +226,35 @@ describe("Changesets release plan", () => {
 		}
 	});
 
+	test("a README pin must survive the projected release record before packaging", async () => {
+		const core = manifest("@rolebook/core", "4.0.0", { workspaces: ["packages/*"] });
+		const cli = manifest("@rolebook/cli", "1.2.0", {
+			repository: {
+				type: "git",
+				url: "https://github.com/rolebook-authz/rolebook",
+				directory: "packages/cli",
+			},
+		});
+		const root = writeFixture((directory) => {
+			put(directory, ".", core);
+			put(directory, "packages/cli", cli);
+			writeFileSync(join(directory, "README.md"), "npx @rolebook/cli@1.2.0 init");
+			writeFileSync(join(directory, "bun.lock"), lockFor(core, [["packages/cli", cli]]));
+			writeFileSync(
+				join(directory, ".changeset/cli-patch.md"),
+				renderChangeset([{ name: "@rolebook/cli", type: "patch" }], "A compatible fix."),
+			);
+		});
+		try {
+			await expect(prepareRelease(root, join(root, "out"))).rejects.toThrow(
+				"README @rolebook/cli pins 1.2.0, expected 1.2.1",
+			);
+			expect(readdirSync(root)).not.toContain("out");
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	test("a caret range keeps a sharing patch from releasing a dependent", async () => {
 		const sharing = manifest("@rolebook/sharing", "0.1.0", {
 			repository: {

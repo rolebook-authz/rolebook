@@ -193,3 +193,39 @@ test("the README agrees with published packages, the CLI and the skills bundle",
 	expect(readmeProblems(`${source}\n@rolebook/core@0.0.1`)).toHaveLength(1);
 	expect(readmeProblems(`${source}\n[skills bundle 0.0.1](skills/manifest.json)`)).toHaveLength(1);
 });
+
+test("README commands are checked independently of the shell fence spelling", () => {
+	const source = readFileSync(join(import.meta.dir, "../../README.md"), "utf8");
+	const install = "```sh\nnpm install @rolebook/core";
+	expect(source).toContain(install);
+	for (const form of ["bash\nnpm install", "sh\nnpm i", "bash\nnpm   i"]) {
+		expect(readmeProblems(source.replace(install, `\`\`\`${form} @rolebook/core`))).toEqual([]);
+	}
+	for (const [from, to] of [
+		["bun ci\nbun run verify", "bun cii\nbun run verify"],
+		["bun ci\nbun run verify:docs", "bun run verify:docs"],
+		["bun run build\nbun examples/acl.ts", "bun examples/acl.ts"],
+		["bun examples/acl.ts", "bun examples"],
+	] as const) {
+		expect(source).toContain(from);
+		expect(readmeProblems(source.replace(from, to))).not.toEqual([]);
+	}
+});
+
+test("README checks rendered references, published Markdown routes and full export paths", () => {
+	const source = readFileSync(join(import.meta.dir, "../../README.md"), "utf8");
+	const check = (addition: string) => readmeProblems(`${source}\n\n${addition}\n`);
+	expect(check("[More][guide]\n\n[guide]: ./missing-guide.md")).toEqual([
+		"Broken README link: ./missing-guide.md",
+	]);
+	for (const route of ["docs", "docs.md", "docs/installation.md", "docs/sharing.md"]) {
+		expect(check(`[Guide](https://rolebook.dev/${route})`)).toEqual([]);
+	}
+	for (const route of ["docs/index", "docs/sharing/index", "docs/index.md"]) {
+		expect(check(`[Guide](https://rolebook.dev/${route})`)).toHaveLength(1);
+	}
+	expect(check("@rolebook/http/openapi.json")).toEqual([]);
+	expect(check("@rolebook/react/admin.json")).toEqual([
+		"Unknown README export: @rolebook/react/admin.json",
+	]);
+});

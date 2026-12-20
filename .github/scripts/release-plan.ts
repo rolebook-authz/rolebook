@@ -29,6 +29,7 @@ import type { NewChangeset, PackageJSON, ReleasePlan } from "@changesets/types";
 import { getPackages } from "@manypkg/get-packages";
 import { satisfies } from "semver";
 import { missingPublicationFiles, publicationFileAllowed } from "./publication-files.js";
+import { readmePinProblems } from "./readme-packages.js";
 
 const DEPENDENCY_FIELDS = [
 	"dependencies",
@@ -804,6 +805,13 @@ export async function prepareRelease(source: string, out: string): Promise<Relea
 			writeJson(join(output, "release-plan.json"), document);
 			return document;
 		}
+		// Check the archived README against the versions the release record
+		// will expose, before building or publishing any package.
+		const pins = readmePinProblems(
+			readFileSync(join(baseline, "README.md"), "utf8"),
+			new Map(loaded.document.releases.map(({ name, newVersion }) => [name, newVersion])),
+		);
+		if (pins.length) throw new Error(`release plan refused: README ${pins.join(", ")}`);
 		const found = await getPackages(loaded.staging);
 		const configResult = await readConfig(loaded.staging, found);
 		if (!configResult.config)

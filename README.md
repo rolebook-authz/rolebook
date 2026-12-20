@@ -28,7 +28,14 @@ The engine decides whether a subject may perform one concrete operation on one t
 
 Subjects do not carry roles directly. Applications load authoritative scoped assignments separately and pass the resource ancestry already known to their request path.
 
-The full documentation, for core and every first-party package, is at [rolebook.dev/docs](https://rolebook.dev/docs). Its source is in [`docs/site`](docs/site). Runnable recipes for [ACL checks](docs/site/recipes/acl.mdx) and [HTTP authorization](docs/site/recipes/http-authorization.mdx) live in that docs tree; from a checkout, run `bun examples/acl.ts` and `bun examples/http-hono.ts`.
+The full documentation, for core and every first-party package, is at [rolebook.dev/docs](https://rolebook.dev/docs). Its source is in [`docs/site`](docs/site). Runnable recipes for [ACL checks](docs/site/recipes/acl.mdx) and [HTTP authorization](docs/site/recipes/http-authorization.mdx) live in that docs tree. From a fresh checkout, install dependencies and build Core before running the recipes.
+
+```sh
+bun ci
+bun run build
+bun examples/acl.ts
+bun examples/http-hono.ts
+```
 
 ### Get started
 
@@ -463,9 +470,27 @@ process, open both connections through the same SQLite library instance.
 
 | Driver | How to create the executor in 2.x |
 | --- | --- |
-| `bun:sqlite` | Pass the file path, as in `createBunSqliteExecutor("app.db")`. |
+| `bun:sqlite` | Pass the file path. |
 | `node:sqlite` or `better-sqlite3` | Pass a [factory](docs/site/sharing-sqlite/index.mdx#the-factory-form) that opens a fresh connection. |
-| Local libSQL | Use `createLibsqlExecutor(() => createClient({ url }))` with an absolute file URL. |
+| Local libSQL | Pass a client factory with an absolute file URL. |
+
+For Bun, give the executor a path to the application database.
+
+```ts
+import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
+
+const bunExecutor = createBunSqliteExecutor("app.db");
+```
+
+For local libSQL, use the same absolute URL as the application and create a fresh client.
+
+```ts
+import { createClient } from "@libsql/client";
+import { createLibsqlExecutor } from "@rolebook/sharing-sqlite/libsql";
+
+const url = "file:///srv/myapp/data.db";
+const libsqlExecutor = createLibsqlExecutor(() => createClient({ url }));
+```
 
 If you use 1.x, follow the [migration guide](docs/site/sharing-sqlite/index.mdx#moving-from-a-shared-connection)
 before switching constructors. Check the [companion versions](docs/site/installation.mdx#choose-the-packages-you-need)
@@ -598,8 +623,8 @@ TOML and `.astro` files are not formatted. Editor integrations are listed at
 https://oxc.rs/docs/guide/usage/linter/editors (VS Code: `oxc.oxc-vscode`).
 
 The root `bunfig.toml` and every workspace's `bunfig.toml` set `env = false`, so Bun does not load
-`.env` or `.env.local` files into scripts or tests, whether run from the repository root or with
-`bun run --cwd packages/<name>`; `tests/v4-workspace-config.test.ts` checks each workspace. Pass variables
+`.env` or `.env.local` files into scripts or tests, whether run from the repository root or a workspace.
+`tests/v4-workspace-config.test.ts` checks each workspace. Pass variables
 such as `ROLEBOOK_POSTGRES_TEST_URL` through the shell
 environment, as CI does.
 

@@ -26,7 +26,9 @@ temporary source and website installs. It uses disposable clones and leaves the 
    This also runs in release preparation and on README pull requests. The TypeScript examples
    compile together against the built packages. The check compares package pins with the
    release inventory, SQLite minimums with the CLI recipes and bundle labels with the skills
-   manifest. It checks the quick start, repository commands, local links and guide anchors
+   manifest. Before packaging, the planner also checks the archived README against the
+   proposed package versions. Use version-neutral commands for packages about to change.
+   The docs check covers the quick start, repository commands, local links and guide anchors
    without executing commands from Markdown or relying on third-party websites. Keep links
    version-neutral when they point to the current release. Review compatibility claims and
    changes to examples alongside the package changes.
