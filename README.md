@@ -509,7 +509,7 @@ Clerk and WorkOS. For custom sign-in on Node, the CLI generates a local libSQL s
 
 ### Sharing skills
 
-The SQLite examples in [skills bundle 1.3.0](skills/manifest.json) target `@rolebook/sharing-sqlite`
+The SQLite examples in the [skills bundle](skills/manifest.json) target `@rolebook/sharing-sqlite`
 2.x. Check the [published bundle](https://github.com/rolebook-authz/rolebook-skills) for the version
 available to install.
 
