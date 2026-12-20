@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { appendFileSync, rmSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { approvalSummary } from "../../scripts/release/policy";
@@ -41,6 +42,12 @@ if (command === "add") {
 	if (out === repoRoot) {
 		throw new Error("release plan refused: --out must not be the checkout root");
 	}
+	// Both manual workflows enter here, including when the maintainer's local
+	// preflight was skipped. Keep stdout reserved for the JSON release plan.
+	execFileSync(process.execPath, ["run", "verify:docs"], {
+		cwd: repoRoot,
+		stdio: ["ignore", 2, 2],
+	});
 	rmSync(out, { recursive: true, force: true });
 	const plan = await prepareRelease(repoRoot, out);
 	if (process.env.GITHUB_STEP_SUMMARY && plan.releases.length)

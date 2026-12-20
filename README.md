@@ -28,7 +28,14 @@ The engine decides whether a subject may perform one concrete operation on one t
 
 Subjects do not carry roles directly. Applications load authoritative scoped assignments separately and pass the resource ancestry already known to their request path.
 
-The full documentation, for core and every first-party package, is at [rolebook.dev/docs](https://rolebook.dev/docs). Its source is in [`docs/site`](docs/site). Runnable recipes for [ACL checks](docs/site/recipes/acl.mdx) and [HTTP authorization](docs/site/recipes/http-authorization.mdx) live in that docs tree; from a checkout, run `bun examples/acl.ts` and `bun examples/http-hono.ts`.
+The full documentation, for core and every first-party package, is at [rolebook.dev/docs](https://rolebook.dev/docs). Its source is in [`docs/site`](docs/site). Runnable recipes for [ACL checks](docs/site/recipes/acl.mdx) and [HTTP authorization](docs/site/recipes/http-authorization.mdx) live in that docs tree. From a fresh checkout, install dependencies and build Core before running the recipes.
+
+```sh
+bun ci
+bun run build
+bun examples/acl.ts
+bun examples/http-hono.ts
+```
 
 ### Get started
 
@@ -207,7 +214,7 @@ established the subject belongs to. An assignment applies when its subject is th
 one of these principals, so a role granted to a team reaches every current member:
 
 ```ts
-const authorization = createAuthorizer(policy).bind({
+const teamAuthorization = createAuthorizer(policy).bind({
   subject: { type: "user", id: "alice" },
   principals: [{ type: "team", id: "design" }],
   assignments: [
@@ -219,7 +226,7 @@ const authorization = createAuthorizer(policy).bind({
   ],
 });
 
-const decision = authorization.check({ permission: "project:update", resource: project });
+const decision = teamAuthorization.check({ permission: "project:update", resource: project });
 // decision.matched.via -> { type: "team", id: "design" }
 ```
 
@@ -241,7 +248,9 @@ input like any assignment: load it from an authoritative, tenant-scoped source.
 Each rule is an allow or deny with optional condition and field constraints. Every supplied constraint must match. An unknown condition never grants an allow and conservatively matches a deny; a known false condition matches neither. A field-restricted allow cannot authorize a resource-wide request, while a field-restricted deny does match one because the request may expose a denied field.
 
 ```ts
-{
+import type { PolicyRule } from "@rolebook/core";
+
+const editOwnProject: PolicyRule = {
   effect: "allow",
   permission: "project:update",
   where: {
@@ -250,7 +259,7 @@ Each rule is an allow or deny with optional condition and field constraints. Eve
     value: { fact: "subject.id" },
   },
   fields: ["title", "metadata.*"],
-}
+};
 ```
 
 Facts are rooted at `subject`, `resource`, or `context`. Subject and resource `type` and `id` are reserved; attribute bags cannot replace them. Conditions support `all`, `any`, `none`, `not`, equality, membership, string operations, sizes, and finite same-type comparisons.
@@ -461,16 +470,41 @@ process, open both connections through the same SQLite library instance.
 
 | Driver | How to create the executor in 2.x |
 | --- | --- |
-| `bun:sqlite` | Pass the file path, as in `createBunSqliteExecutor("app.db")`. |
+| `bun:sqlite` | Pass the file path. |
 | `node:sqlite` or `better-sqlite3` | Pass a [factory](docs/site/sharing-sqlite/index.mdx#the-factory-form) that opens a fresh connection. |
-| Local libSQL | Use `createLibsqlExecutor(() => createClient({ url }))` with an absolute file URL. |
+| Local libSQL | Pass a client factory with an absolute file URL. |
+
+For Bun, give the executor a path to the application database.
+
+```ts
+import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
+
+const bunExecutor = createBunSqliteExecutor("app.db");
+```
+
+For local libSQL, use the same absolute URL as the application and create a fresh client.
+
+```ts
+import { createClient } from "@libsql/client";
+import { createLibsqlExecutor } from "@rolebook/sharing-sqlite/libsql";
+
+const url = "file:///srv/myapp/data.db";
+const libsqlExecutor = createLibsqlExecutor(() => createClient({ url }));
+```
 
 If you use 1.x, follow the [migration guide](docs/site/sharing-sqlite/index.mdx#moving-from-a-shared-connection)
 before switching constructors. Check the [companion versions](docs/site/installation.mdx#choose-the-packages-you-need)
-for the packages you use. SQLite 2.x support starts at `@rolebook/better-auth` 1.3.0 and at
-1.2.0 for `@rolebook/cli`, `@rolebook/teams`, `@rolebook/sharing-clerk` and `@rolebook/sharing-workos`.
+for the packages you use. These are the first releases with SQLite 2.x support.
 
-The [CLI 1.2 SQLite recipes](docs/site/cli.mdx#sqlite-runtimes) use Bun workers for Better Auth,
+| Companion | Minimum version |
+| --- | --- |
+| `@rolebook/better-auth` | 1.3.0 |
+| `@rolebook/cli` | 1.2.0 |
+| `@rolebook/sharing-clerk` | 1.2.0 |
+| `@rolebook/sharing-workos` | 1.2.0 |
+| `@rolebook/teams` | 1.2.0 |
+
+The [CLI SQLite recipes](docs/site/cli.mdx#sqlite-runtimes) use Bun workers for Better Auth,
 Clerk and WorkOS. For custom sign-in on Node, the CLI generates a local libSQL setup.
 
 ### Sharing skills
@@ -523,9 +557,17 @@ per resource.
 `prepareAssignments()` does that work once:
 
 ```ts
+import { prepareAssignments } from "@rolebook/core";
+
+const reader = createAuthorizer(policy);
 const prepared = prepareAssignments(principal.assignments) ?? principal.assignments;
 for (const resource of candidates) {
-  authorizer.bind({ subject, assignments: [...prepared, membershipFor(resource)] }).check(...);
+  const binding = reader.bind({
+    subject: principal.subject,
+    assignments: [...prepared, membershipFor(resource)],
+  });
+  const access = binding.check({ permission: "project:read", resource });
+  if (access.allowed) showProject(resource);
 }
 ```
 
@@ -581,8 +623,8 @@ TOML and `.astro` files are not formatted. Editor integrations are listed at
 https://oxc.rs/docs/guide/usage/linter/editors (VS Code: `oxc.oxc-vscode`).
 
 The root `bunfig.toml` and every workspace's `bunfig.toml` set `env = false`, so Bun does not load
-`.env` or `.env.local` files into scripts or tests, whether run from the repository root or with
-`bun run --cwd packages/<name>`; `tests/v4-workspace-config.test.ts` checks each workspace. Pass variables
+`.env` or `.env.local` files into scripts or tests, whether run from the repository root or a workspace.
+`tests/v4-workspace-config.test.ts` checks each workspace. Pass variables
 such as `ROLEBOOK_POSTGRES_TEST_URL` through the shell
 environment, as CI does.
 

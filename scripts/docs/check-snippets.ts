@@ -18,6 +18,7 @@
 import {
 	existsSync,
 	mkdirSync,
+	mkdtempSync,
 	readdirSync,
 	readFileSync,
 	realpathSync,
@@ -326,15 +327,14 @@ function headingsOf(text: string): Set<string> {
 }
 
 /** Installs the modules snippets import, as an application would have them, under .snippets/. */
-function prepareOutput(): void {
-	rmSync(OUT, { recursive: true, force: true });
+function prepareOutput(directory = OUT): void {
 	for (const [name, location] of Object.entries(MODULES)) {
 		const target = join(REPO, location);
 		if (!existsSync(target))
 			throw new DocsError(
 				`${name} is not installed at ${location}: run \`bun ci\` at the repository root first`,
 			);
-		const link = join(OUT, "node_modules", ...name.split("/"));
+		const link = join(directory, "node_modules", ...name.split("/"));
 		mkdirSync(dirname(link), { recursive: true });
 		symlinkSync(realpathSync(target), link, "dir");
 	}
@@ -370,6 +370,19 @@ function prelude(name: string): { text: string; path: string } {
 	return { text: readFileSync(path, "utf8").trimEnd(), path };
 }
 
+// The README builds on one policy throughout. Only the application-owned inputs
+// come from the prelude. Keep diagnostics mapped to the original Markdown lines.
+function readmeSnippet(text: string, directory = OUT): Snippet {
+	const file = join(REPO, "README.md");
+	const snippet: Snippet = { path: join(directory, "README.ts"), segments: [], text: "" };
+	const inputs = prelude("readme");
+	append(snippet, inputs.text, inputs.path, 1);
+	const examples = fencesOf(file, text).filter((f) => ["ts", "typescript"].includes(f.lang));
+	if (!examples.length) throw new DocsError("README.md: missing TypeScript examples");
+	for (const fence of examples) append(snippet, fence.body, file, fence.line);
+	return snippet;
+}
+
 function snippetsOf(fences: readonly Fence[]): Snippet[] {
 	const snippets: Snippet[] = [];
 	const groups = new Map<string, Snippet>();
@@ -401,6 +414,17 @@ function snippetsOf(fences: readonly Fence[]): Snippet[] {
 	}
 	for (const snippet of snippets) snippet.text += "export {};\n";
 	return snippets;
+}
+
+// Exercise the same compiler and source mapping on intentionally invalid examples.
+export function checkReadmeExamples(text: string): string[] {
+	const directory = mkdtempSync(join(SCRIPTS_DOCS, ".readme-test-"));
+	try {
+		prepareOutput(directory);
+		return typeCheck([readmeSnippet(text, directory)]);
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
 }
 
 function locate(snippets: readonly Snippet[], file: string, line: number): string {
@@ -636,6 +660,7 @@ function printModule(module: string): void {
 
 function main(argv: readonly string[]): number {
 	try {
+		rmSync(OUT, { recursive: true, force: true });
 		prepareOutput();
 		const printIndex = argv.indexOf("--print");
 		if (printIndex !== -1) {
@@ -656,7 +681,10 @@ function main(argv: readonly string[]): number {
 				} catch (error) {
 					errors.push(`${relative(REPO, fence.file)}:${fence.line}: ${String(error)}`);
 				}
-		const snippets = snippetsOf(fences);
+		const snippets = [
+			...snippetsOf(fences),
+			readmeSnippet(readFileSync(join(REPO, "README.md"), "utf8")),
+		];
 		errors.push(...typeCheck(snippets));
 		const signatures = checkSignatures(fences);
 		errors.push(...signatures.errors);

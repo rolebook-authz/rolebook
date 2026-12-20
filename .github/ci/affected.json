@@ -362,6 +362,7 @@
 			"packages/better-auth",
 			"examples/sharing-hono-sqlite"
 		],
+		"README.md": ["scripts/docs"],
 		"docs": ["scripts/docs"],
 		"examples/http/python": ["sdks/python"],
 		"examples/http/go": ["sdks/go"],
