@@ -329,6 +329,7 @@ test("docs-only changes select scripts/docs lint paths without the library lint 
 	for (const [folder, config] of Object.entries(policy.components))
 		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
 	for (const path of [
+		"README.md",
 		"docs/site/getting-started.mdx",
 		"scripts/docs/check-snippets.ts",
 		"docs/MAINTAINING.md",
