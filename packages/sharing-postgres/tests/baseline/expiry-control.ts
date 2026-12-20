@@ -27,6 +27,8 @@ export type DriverBucket = (typeof DRIVER_BUCKETS)[number];
 /** Aggregate driver counts only: no SQL text, values, rows or identifiers. */
 export interface DriverCounts {
 	readonly total: number;
+	readonly rows: Readonly<Record<DriverBucket, number>>;
+	readonly hydrationStarts: number;
 	readonly failures: number;
 	readonly buckets: Readonly<Record<DriverBucket, number>>;
 	readonly failedBuckets: Readonly<Record<DriverBucket, number>>;
@@ -89,6 +91,8 @@ export interface CountingPoolSource {
 /** Count every driver call of `pool` once, at the pool boundary the test owns. */
 export function countingPoolSource(pool: Pool): CountingPoolSource {
 	let total = 0;
+	let rows = zero();
+	let hydrationStarts = 0;
 	let failures = 0;
 	let buckets = zero();
 	let failedBuckets = zero();
@@ -105,7 +109,13 @@ export function countingPoolSource(pool: Pool): CountingPoolSource {
 						total += 1;
 						buckets[bucket] += 1;
 						try {
-							return await client.query(sql, values);
+							// Every flat hydration starts with exactly one application read. A
+							// decoder may subsequently fail even though all three reads succeeded.
+							if (bucket === "hydration" && /^SELECT \* FROM "[^"]+"\."project" /.test(sql.trim()))
+								hydrationStarts += 1;
+							const result = await client.query(sql, values);
+							rows[bucket] += result.rows.length;
+							return result;
 						} catch (error) {
 							failures += 1;
 							failedBuckets[bucket] += 1;
@@ -118,6 +128,8 @@ export function countingPoolSource(pool: Pool): CountingPoolSource {
 		counts() {
 			return Object.freeze({
 				total,
+				rows: Object.freeze({ ...rows }),
+				hydrationStarts,
 				failures,
 				buckets: Object.freeze({ ...buckets }),
 				failedBuckets: Object.freeze({ ...failedBuckets }),
@@ -125,6 +137,8 @@ export function countingPoolSource(pool: Pool): CountingPoolSource {
 		},
 		reset() {
 			total = 0;
+			rows = zero();
+			hydrationStarts = 0;
 			failures = 0;
 			buckets = zero();
 			failedBuckets = zero();

@@ -48,7 +48,7 @@ import {
  * - ec.original.*: the full ordered walk at limits 25 and 100, with request and driver counts
  *   pinned separately. Driver calls are counted at the test-owned pool, below `createPgExecutor`.
  * - ec.fail.*: ten corrupt-evidence cases on fresh seeds (five faults at an expired-only target and
- *   at a live one). Every case must drain to `snapshot_unavailable` with nothing disclosed.
+ *   at a live one). Every case must drain to `snapshot_unavailable` with refused request exposes no data.
  * - ec.counterexample: beside each refusal, a hand-written candidate query with the rejected expiry
  *   filter on the member branch, at the refused page's own instant. It skips four of the five
  *   expired-only corrupt targets the original path refuses, so the filter stays rejected.
@@ -90,17 +90,61 @@ interface DecoderProbe {
 	calls: number;
 }
 
+// The page observer counts completed operations independently of the test pool.
+// Candidate reads return one list per query. Hydration can fail after reading its rows.
+function observeBatches(hooks: PageHooks) {
+	let candidates = 0;
+	let hydrated = 0;
+	return {
+		hooks: {
+			...hooks,
+			afterCandidateBatch(info) {
+				candidates++;
+				return hooks.afterCandidateBatch?.(info);
+			},
+			afterHydrateBatch(info) {
+				hydrated++;
+				return hooks.afterHydrateBatch?.(info);
+			},
+		} satisfies PageHooks,
+		evidence(counts: DriverCounts, retries: number) {
+			expect(candidates).toBe(counts.buckets.candidate);
+			expect(counts.hydrationStarts).toBeGreaterThanOrEqual(hydrated);
+			return {
+				pageRetries: retries,
+				candidate: {
+					attempts: counts.buckets.candidate,
+					failures: counts.buckets.candidate - candidates,
+					rows: counts.rows.candidate,
+				},
+				hydration: {
+					attempts: counts.hydrationStarts,
+					failures: counts.hydrationStarts - hydrated,
+					rows: counts.rows.hydration,
+				},
+			};
+		},
+	};
+}
+
 interface Fixture {
 	readonly pool: Pool;
 	readonly schema: string;
 	readonly seed: FlatSeed;
+	readonly ids: readonly string[];
+	readonly grants: readonly string[];
+	readonly reordered: boolean;
 	readonly environment: Environment;
 	readonly counter: ReturnType<typeof countingPoolSource>;
 	/** A legacy (unversioned, unbound) listing for alice over a fresh observed adapter. */
 	listing(
 		hooks?: PageHooks,
 		decoder?: DecoderProbe,
-	): { readonly tenant: Tenant; readonly observed: PageObservations };
+	): {
+		readonly tenant: Tenant;
+		readonly observed: PageObservations;
+		readonly batches: ReturnType<typeof observeBatches>;
+	};
 	dispose(): Promise<void>;
 }
 
@@ -128,6 +172,21 @@ async function prepare(): Promise<Fixture> {
 	};
 	open.add(fixture);
 	const seed = await seedFlat(pool, { schema, expiredPrefix: true });
+	// Order only the independent fixture IDs here. Neither the candidate query nor the
+	// production listing supplies the expected grant set.
+	const environment = await databaseEnvironment(pool);
+	const numeric = flatAllIds();
+	const ids = environment.reference
+		? numeric
+		: (
+				await pool.query<{ id: string }>(
+					"SELECT id FROM unnest($1::text[]) AS ids(id) ORDER BY id",
+					[numeric],
+				)
+			).rows.map((row) => row.id);
+	const reordered = ids.some((id, i) => id !== numeric[i]);
+	const allowed = new Set(flatExpectedGrants());
+	const grants = ids.filter((id) => allowed.has(id));
 	const counter = countingPoolSource(pool);
 	const executor = createPgExecutor(counter.source);
 	const identity: TenantIdentityAdapter = {
@@ -153,6 +212,7 @@ async function prepare(): Promise<Fixture> {
 					},
 				}
 			: seed.descriptor;
+		const batches = observeBatches(hooks);
 		const adapter = observePages(
 			createPostgresSharingAdapter({
 				executor,
@@ -160,7 +220,7 @@ async function prepare(): Promise<Fixture> {
 				lockEligibleSubjects: seed.projection.lockEligibleSubjects,
 				pageIdentity: { source: identity, resolver: seed.projection.identity },
 			}),
-			hooks,
+			batches.hooks,
 		);
 		const tenant = createSharing({
 			definition: defineSharing({
@@ -183,13 +243,16 @@ async function prepare(): Promise<Fixture> {
 			invitationTokens: createHmacInvitationTokens(generateInvitationTokenKey()),
 			listingCursorKey: cursorKey,
 		}).forTenant({ tenantId: FLAT_TENANT, actor: FLAT_ACTOR });
-		return { tenant, observed: adapter.observed };
+		return { tenant, observed: adapter.observed, batches };
 	};
 	return Object.assign(fixture, {
 		pool,
 		schema,
 		seed,
-		environment: await databaseEnvironment(pool),
+		environment,
+		ids,
+		grants,
+		reordered,
 		counter,
 		listing,
 	});
@@ -287,11 +350,7 @@ async function request(tenant: Tenant, limit: number, cursor?: string): Promise<
 async function walk(tenant: Tenant, limit: number, counter: Fixture["counter"]) {
 	const checkpoints: Record<string, { requests: number; driverCalls: number; elapsedMs: number }> =
 		{};
-	const milestones = new Map([
-		[1, "first"],
-		[2, "firstUseful"],
-		[1 + 5_000 / limit, "halfway"],
-	]);
+	let granted = 0;
 	const started = performance.now();
 	const pages: CapturedPage[] = [];
 	const continuations = new Set<string>();
@@ -300,13 +359,16 @@ async function walk(tenant: Tenant, limit: number, counter: Fixture["counter"]) 
 		if (pages.length >= MAX_REQUESTS) throw new Error("traversal failed: too many requests");
 		const page = await request(tenant, limit, cursor);
 		pages.push(page);
-		const checkpoint = page.exhausted ? "complete" : milestones.get(pages.length);
-		if (checkpoint)
-			checkpoints[checkpoint] = {
-				requests: pages.length,
-				driverCalls: counter.counts().total,
-				elapsedMs: Math.round(performance.now() - started),
-			};
+		granted += page.ids.length;
+		const progress = {
+			requests: pages.length,
+			driverCalls: counter.counts().total,
+			elapsedMs: Math.round(performance.now() - started),
+		};
+		checkpoints.first ??= progress;
+		if (granted > 0) checkpoints.firstUseful ??= progress;
+		if (granted >= 5_000) checkpoints.halfway ??= progress;
+		if (page.exhausted) checkpoints.complete = progress;
 		if (page.exhausted) {
 			if (page.continuation !== undefined)
 				throw new Error("traversal failed: an exhausted page carried a continuation");
@@ -322,25 +384,25 @@ async function walk(tenant: Tenant, limit: number, counter: Fixture["counter"]) 
 interface Drained {
 	/** Requests made, the refused one included. */
 	readonly requests: number;
-	/** Resource IDs every answered page disclosed before the refusal. */
-	readonly disclosed: readonly string[];
+	/** Grants returned by earlier successful requests. */
+	readonly priorGrants: readonly string[];
 	readonly error: unknown;
 }
 
 /** Drain past empty continuations until the listing refuses or the walk ends without one. */
 async function drain(tenant: Tenant, limit: number): Promise<Drained> {
-	const disclosed: string[] = [];
+	const priorGrants: string[] = [];
 	let cursor: string | undefined;
 	for (let requests = 1; requests <= MAX_REQUESTS; requests += 1) {
 		let page: CapturedPage;
 		try {
 			page = await request(tenant, limit, cursor);
 		} catch (error) {
-			return { requests, disclosed, error };
+			return { requests, priorGrants, error };
 		}
-		disclosed.push(...page.ids);
+		priorGrants.push(...page.ids);
 		if (page.exhausted || page.continuation === undefined)
-			return { requests, disclosed, error: undefined };
+			return { requests, priorGrants, error: undefined };
 		cursor = page.continuation;
 	}
 	throw new Error("drain failed: too many requests");
@@ -357,6 +419,7 @@ function assertRedacted(error: unknown): void {
 		),
 	).toBe(true);
 	expect(error.name === "AccessListingUnavailableError").toBe(true);
+	expect(error.code === REFUSAL.code && error.reason === REFUSAL.reason).toBe(true);
 	expect(error.message === "access listing unavailable: snapshot_unavailable").toBe(true);
 	expect(error.cause === undefined).toBe(true);
 	expect(error.stack?.includes("proj_") ?? false).toBe(false);
@@ -440,6 +503,7 @@ server("expiry controls: the original full path over the GS fixture", () => {
 				encoding: env.encoding,
 				provider: env.provider,
 				locale: env.locale,
+				reordered: fixture.reordered,
 				referenceGate: env.reference ? "eligible" : "unrun",
 			});
 			expect(env.encoding).toBe("UTF8");
@@ -452,19 +516,14 @@ server("expiry controls: the original full path over the GS fixture", () => {
 			`ec.original.limit-${limit}: the ordered 10,000 live grants, counts pinned`,
 			async () => {
 				const fixture = await main();
-				const { tenant, observed } = fixture.listing();
+				const { tenant, observed, batches } = fixture.listing();
 				fixture.counter.reset();
 				const { pages, checkpoints } = await walk(tenant, limit, fixture.counter);
 				const counts = fixture.counter.counts();
 				const ids = pages.flatMap((page) => page.ids);
-				const expected = flatExpectedGrants();
-				if (fixture.environment.reference) {
-					expect(ids.slice(0, 50)).toEqual(expected.slice(0, 50));
-					expect(ids).toEqual([...expected]);
-				} else {
-					// Fallback only. Never count this run as reference evidence.
-					expect([...ids].sort()).toEqual([...expected]);
-				}
+				const expected = fixture.grants;
+				expect(ids.slice(0, 50)).toEqual(expected.slice(0, 50));
+				expect(ids).toEqual([...expected]);
 				expect(new Set(ids).size).toBe(ids.length);
 				if (fixture.environment.reference && limit === 25) {
 					expect(pages[0]?.ids).toEqual([]);
@@ -473,9 +532,12 @@ server("expiry controls: the original full path over the GS fixture", () => {
 					expect(pages[1]?.ids).toEqual(expected.slice(0, 25));
 				}
 				expect(bucketSum(counts)).toBe(counts.total);
+				const logical = batches.evidence(counts, observed.pages - pages.length);
+				expect(logical.hydration.failures).toBe(0);
 				const evidence = walkEvidence(pages.length, counts, observed.pages);
 				record(`ec.original.limit-${limit}`, fixture.environment, {
 					...evidence,
+					logical,
 					checkpoints,
 					grants: ids.length,
 					emptyPages: pages.filter((page) => page.ids.length === 0).length,
@@ -604,7 +666,7 @@ server("expiry controls: ten corrupt-evidence cases and the rejected filter", ()
 		for (const fault of FAULTS) {
 			const caseId = `ec.fail.${fault}.${state}`;
 			test(
-				`${caseId}: drains to snapshot_unavailable, nothing disclosed`,
+				`${caseId}: drains to snapshot_unavailable, refused request exposes no data`,
 				async () => {
 					const fixture = await prepare();
 					let lost: boolean;
@@ -613,7 +675,7 @@ server("expiry controls: ten corrupt-evidence cases and the rejected filter", ()
 						const decoder: DecoderProbe = { target, fail: fault === "decoder-throws", calls: 0 };
 						// The candidate IDs offered to hydration on the latest page, before hydration ran.
 						let offered: string[] = [];
-						const { tenant, observed } = fixture.listing(
+						const { tenant, observed, batches } = fixture.listing(
 							{
 								onPage: () => {
 									offered = [];
@@ -625,13 +687,19 @@ server("expiry controls: ten corrupt-evidence cases and the rejected filter", ()
 							decoder,
 						);
 						fixture.counter.reset();
+						const start = performance.now();
 						const drained = await drain(tenant, 25);
+						const elapsedMs = Math.round(performance.now() - start);
 						const counts = fixture.counter.counts();
-						const outcome =
-							drained.error instanceof AccessListingUnavailableError
-								? { code: drained.error.code, reason: drained.error.reason }
-								: { code: "none", reason: drained.error === undefined ? "answered" : "other" };
 						assertRedacted(drained.error);
+						// Earlier successful requests may return legitimate grants on other collations.
+						// Their results must be the exact ordered prefix strictly before the fault.
+						const prior = drained.priorGrants;
+						if (!fixture.reordered) expect(prior.length).toBe(0);
+						expect(prior.every((id, i) => id === fixture.grants[i])).toBe(true);
+						const last = prior.at(-1);
+						if (last !== undefined)
+							expect(fixture.ids.indexOf(last)).toBeLessThan(fixture.ids.indexOf(target));
 
 						// The rejected filter at the refused page's own instant, examined IDs compared directly.
 						const instant = observed.evaluatedAt.at(-1);
@@ -641,27 +709,10 @@ server("expiry controls: ten corrupt-evidence cases and the rejected filter", ()
 						);
 						const skipped = !pair.counterexample.includes(target);
 						const expectSkipped = state === "expired" && fault !== "owner-deleted";
-						lost = skipped && outcome.reason === REFUSAL.reason;
+						lost = skipped;
 
-						record(caseId, fixture.environment, {
-							outcome,
-							requests: drained.requests,
-							disclosed: drained.disclosed.length,
-							pageSessions: observed.pages,
-							decoderCalls: decoder.calls,
-							driverCalls: counts.total,
-							driverFailures: counts.failures,
-							buckets: counts.buckets,
-							counterexample: {
-								originalCandidates: pair.original.length,
-								filteredCandidates: pair.counterexample.length,
-								targetSkipped: skipped,
-								lostRejection: lost,
-							},
-						});
-
-						expect(outcome).toEqual(REFUSAL);
-						expect(drained.disclosed.length).toBe(0);
+						const logical = batches.evidence(counts, observed.pages - drained.requests);
+						expect(logical.hydration.failures).toBe(3);
 						expect(bucketSum(counts)).toBe(counts.total);
 						expect(counts.failures).toBe(0);
 						expect(counts.buckets.unclassified).toBe(0);
@@ -680,15 +731,29 @@ server("expiry controls: ten corrupt-evidence cases and the rejected filter", ()
 						}
 
 						// The original union examines every row; the filter keeps only what it cannot prove dead.
-						const comparable = (ids: string[]) =>
-							fixture.environment.reference ? ids : [...ids].sort();
-						expect(comparable(pair.original)).toEqual([...flatAllIds()]);
+						expect(pair.original).toEqual([...fixture.ids]);
 						expect(skipped).toBe(expectSkipped);
-						expect(comparable(pair.counterexample)).toEqual(
-							expectSkipped || state === "live"
-								? [...flatExpectedGrants()]
-								: [target, ...flatExpectedGrants()],
-						);
+						const kept = new Set(fixture.grants);
+						if (fault === "owner-deleted") kept.add(target);
+						expect(pair.counterexample).toEqual(fixture.ids.filter((id) => kept.has(id)));
+						record(caseId, fixture.environment, {
+							outcome: REFUSAL,
+							logical,
+							elapsedMs,
+							requests: drained.requests,
+							priorGrants: drained.priorGrants.length,
+							pageSessions: observed.pages,
+							decoderCalls: decoder.calls,
+							driverCalls: counts.total,
+							driverFailures: counts.failures,
+							buckets: counts.buckets,
+							counterexample: {
+								originalCandidates: pair.original.length,
+								filteredCandidates: pair.counterexample.length,
+								targetSkipped: skipped,
+								lostRejection: lost,
+							},
+						});
 					} finally {
 						await fixture.dispose();
 					}
@@ -793,7 +858,19 @@ const PINNED_FAILURES: Readonly<Record<string, FailureCounts>> = {
 server("expiry controls: boundary precision, overlap, group deny and seal crossing", () => {
 	let shared: Fixture | undefined;
 	const main = async () => {
-		shared ??= await prepare();
+		if (shared) return shared;
+		shared = await prepare();
+		// If the two target grants are far apart, use just the seven precision rows
+		// and both live rows for the boundary controls. Both targets must fit in the
+		// first batch before the seal timer starts. Walks and faults always use all rows.
+		if (shared.reordered) {
+			const keep = [...flatAllIds().slice(0, 7), flatId(3001), flatId(3002)];
+			const removed = await shared.pool.query(
+				`DELETE FROM ${trustedTable(shared.schema, "project")} WHERE tenant_id=$1 AND NOT (id=ANY($2::text[]))`,
+				[FLAT_TENANT, keep],
+			);
+			expect(removed.rowCount).toBe(FLAT_ROWS - keep.length);
+		}
 		return shared;
 	};
 
@@ -807,7 +884,7 @@ server("expiry controls: boundary precision, overlap, group deny and seal crossi
 			const T = "2030-06-15T12:00:00.000Z";
 			const ids = Array.from({ length: 7 }, (_, i) => flatId(i + 1));
 			const client = await fixture.pool.connect();
-			const pick = (rows: readonly string[]) => rows.filter((id) => ids.includes(id));
+			const pick = (rows: readonly string[]) => rows.filter((id) => ids.includes(id)).sort();
 			const outcomes: Record<string, { original: number; filtered: number }> = {};
 			try {
 				await client.query("BEGIN ISOLATION LEVEL SERIALIZABLE");
@@ -842,7 +919,8 @@ WHERE tenant_id = $1 AND subject_id = $2 AND resource_id = ANY($4::text[]) AND e
 ORDER BY resource_id`,
 					[FLAT_TENANT, FLAT_ACTOR.id, T, ids.slice(0, 4)],
 				);
-				expect(atBoundary.rows.map((row) => row.after)).toEqual([false, false, true, true]);
+				const byId = new Map(atBoundary.rows.map((row) => [row.id, row.after]));
+				expect(ids.slice(0, 4).map((id) => byId.get(id))).toEqual([false, false, true, true]);
 
 				const variant = async (name: string, expected: readonly string[]) => {
 					const pair = await candidatePair(fixture, T, client);
@@ -900,18 +978,19 @@ VALUES ($1, $2, $3, $4, 'blocked', $5::timestamptz, 'user', 'sys', NULL)`,
 			try {
 				const { tenant, observed } = fixture.listing();
 				const first = await request(tenant, 25);
-				expect(first.ids).toEqual([]);
-				const second = await request(tenant, 25, first.continuation);
-				const expected = flatExpectedGrants()
-					.filter((id) => id !== denied)
-					.slice(0, 25);
-				// proj_03001 is owned by alice and shared with her team: listed once.
-				expect(second.ids).toEqual(expected);
-				expect(observed.pages).toBe(2);
+				const result = fixture.reordered ? first : await request(tenant, 25, first.continuation);
+				if (!fixture.reordered) expect(first.ids).toEqual([]);
+				// The overlap lists 3001 once. The live deny withholds 3002 despite ownership.
+				const expected = fixture.reordered
+					? [flatId(3001)]
+					: fixture.grants.filter((id) => id !== denied).slice(0, 25);
+				expect(result.ids).toEqual(expected);
+				expect(observed.pages).toBe(fixture.reordered ? 1 : 2);
 				record("ec.boundary.overlap-and-group-deny", fixture.environment, {
-					requests: 2,
+					requests: observed.pages,
 					pageSessions: observed.pages,
-					listed: second.ids.length,
+					listed: result.ids.length,
+					compactFixture: fixture.reordered,
 				});
 			} finally {
 				await fixture.pool.query(
@@ -945,8 +1024,9 @@ VALUES ($1, $2, $3, $4, 'blocked', $5::timestamptz, 'user', 'sys', NULL)`,
 						waited = wait.rowCount === 1;
 					},
 				});
-				// The blocked target is first hydrated by the second request; reach it unchanged.
-				const before = role === "blocked" ? await request(tenant, 25) : undefined;
+				// Only the full, prefix-ordered fixture needs a request before the blocked target.
+				const before =
+					role === "blocked" && !fixture.reordered ? await request(tenant, 25) : undefined;
 				if (before) {
 					expect(before.ids).toEqual([]);
 					expect(before.exhausted).toBe(false);
@@ -989,7 +1069,13 @@ FROM ${member} WHERE tenant_id = $1 AND resource_id = $2 AND subject_type = $3 A
 						return kept;
 					});
 					expect(filtered).toEqual([true, role === "blocked"]);
-					if (role === "viewer") {
+					if (fixture.reordered) {
+						expect(page.exhausted).toBe(true);
+						expect(page.continuation).toBeUndefined();
+						expect(page.ids).toEqual(
+							fixture.grants.filter((id) => id === flatId(3001) || id === flatId(3002)),
+						);
+					} else if (role === "viewer") {
 						// The fresh page sees the membership expired: the prefix answer is unchanged.
 						expect(page.ids).toEqual([]);
 						expect(page.exhausted).toBe(false);
@@ -1002,6 +1088,7 @@ FROM ${member} WHERE tenant_id = $1 AND resource_id = $2 AND subject_type = $3 A
 						pageSessions: observed.pages - sessionsBefore,
 						crossed: true,
 						filteredTargetAtEachInstant: filtered,
+						compactFixture: fixture.reordered,
 						listed: page.ids.length,
 					});
 				} finally {
