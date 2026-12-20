@@ -56,6 +56,7 @@ import {
  *   group deny and seal-crossing retry, with uuid-page-evidence.integration.test.ts as the oracle.
  *
  * Records are aggregate counts and outcomes only: no row data, identifiers or connection details.
+ * Only a complete passing run with ec.environment.referenceGate = "eligible" qualifies.
  * Run (requires a disposable restricted PostgreSQL 18 database with C order for the full gate):
  *   ROLEBOOK_REQUIRE_POSTGRES=1 bun test packages/sharing-postgres/tests/baseline/expiry-control.test.ts --timeout 120000
  */
@@ -289,7 +290,7 @@ FROM pg_catalog.pg_database d WHERE d.datname = current_database()`,
 		provider: row.provider,
 		locale,
 		reference,
-		order: reference ? C_ORDER : `database order (${locale})`,
+		order: reference ? C_ORDER : `fallback (PostgreSQL ${row.major}, ${row.provider}, ${locale})`,
 	};
 }
 
@@ -409,9 +410,7 @@ async function drain(tenant: Tenant, limit: number): Promise<Drained> {
 }
 
 /** Reject extra payloads, even non-enumerable or nested ones, without printing their contents. */
-function assertRedacted(error: unknown): void {
-	if (!(error instanceof AccessListingUnavailableError))
-		throw new Error("expected a listing refusal");
+function assertRedacted(error: AccessListingUnavailableError): void {
 	const builtins = new Set(Reflect.ownKeys(new Error("")));
 	expect(
 		Reflect.ownKeys(error).every(
@@ -516,10 +515,32 @@ server("expiry controls: the original full path over the GS fixture", () => {
 			`ec.original.limit-${limit}: the ordered 10,000 live grants, counts pinned`,
 			async () => {
 				const fixture = await main();
-				const { tenant, observed, batches } = fixture.listing();
+				const offered: (readonly string[])[] = [];
+				const { tenant, observed, batches } = fixture.listing({
+					afterCandidateBatch({ candidateIds }) {
+						offered.push(candidateIds);
+					},
+				});
 				fixture.counter.reset();
 				const { pages, checkpoints } = await walk(tenant, limit, fixture.counter);
 				const counts = fixture.counter.counts();
+				// Compare after the measured walk. Listings can fetch overlapping batches
+				// when the page fills before its last candidate.
+				const instant = observed.evaluatedAt[0];
+				if (!instant) throw new Error("no page instant was captured");
+				const { original } = await inSnapshot(fixture, (client) =>
+					candidatePair(fixture, instant, client),
+				);
+				expect(original).toEqual([...fixture.ids]);
+				const positions = new Map(original.map((id, i) => [id, i]));
+				const seen = new Set<string>();
+				for (const batch of offered) {
+					const start = positions.get(batch[0] ?? "");
+					if (start === undefined || !batch.every((id, i) => original[start + i] === id))
+						throw new Error("candidate batch differs from the original union");
+					for (const id of batch) seen.add(id);
+				}
+				expect(seen.size).toBe(FLAT_ROWS);
 				const ids = pages.flatMap((page) => page.ids);
 				const expected = fixture.grants;
 				expect(ids.slice(0, 50)).toEqual(expected.slice(0, 50));
@@ -539,6 +560,7 @@ server("expiry controls: the original full path over the GS fixture", () => {
 					...evidence,
 					logical,
 					checkpoints,
+					distinctCandidates: seen.size,
 					grants: ids.length,
 					emptyPages: pages.filter((page) => page.ids.length === 0).length,
 				});
@@ -658,8 +680,11 @@ ORDER BY c.conname`,
 
 const REFUSAL = { code: "ACCESS_LISTING_UNAVAILABLE", reason: "snapshot_unavailable" } as const;
 
-/** Per case: the original path refused and the counterexample filter skipped the target. */
-const results = new Map<string, { lost: boolean; environment: Environment }>();
+/** Only validated refusals whose fixture cleanup also succeeded enter the summary. */
+const results = new Map<
+	string,
+	{ state: "expired" | "live"; skipped: boolean; environment: Environment }
+>();
 
 server("expiry controls: ten corrupt-evidence cases and the rejected filter", () => {
 	for (const [state, target] of Object.entries(TARGETS) as ["expired" | "live", string][]) {
@@ -669,19 +694,22 @@ server("expiry controls: ten corrupt-evidence cases and the rejected filter", ()
 				`${caseId}: drains to snapshot_unavailable, refused request exposes no data`,
 				async () => {
 					const fixture = await prepare();
-					let lost: boolean;
+					let skipped: boolean;
 					try {
 						await applyFault(fixture, fault, target);
 						const decoder: DecoderProbe = { target, fail: fault === "decoder-throws", calls: 0 };
-						// The candidate IDs offered to hydration on the latest page, before hydration ran.
-						let offered: string[] = [];
+						let lastOffered: readonly string[] = [];
+						let targetHydrated = false;
 						const { tenant, observed, batches } = fixture.listing(
 							{
 								onPage: () => {
-									offered = [];
+									lastOffered = [];
 								},
 								afterCandidateBatch: ({ candidateIds }) => {
-									offered.push(...candidateIds);
+									lastOffered = candidateIds;
+								},
+								afterHydrateBatch: ({ resourceIds }) => {
+									targetHydrated ||= resourceIds.includes(target);
 								},
 							},
 							decoder,
@@ -691,6 +719,13 @@ server("expiry controls: ten corrupt-evidence cases and the rejected filter", ()
 						const drained = await drain(tenant, 25);
 						const elapsedMs = Math.round(performance.now() - start);
 						const counts = fixture.counter.counts();
+						if (!(drained.error instanceof AccessListingUnavailableError)) {
+							// Only controlled labels and counts belong in failure output.
+							const outcome = drained.error === undefined ? "answered" : "unexpected failure";
+							throw new Error(
+								`${caseId}: ${outcome} after ${drained.requests} requests and ${drained.priorGrants.length} grants`,
+							);
+						}
 						assertRedacted(drained.error);
 						// Earlier successful requests may return legitimate grants on other collations.
 						// Their results must be the exact ordered prefix strictly before the fault.
@@ -707,16 +742,16 @@ server("expiry controls: ten corrupt-evidence cases and the rejected filter", ()
 						const pair = await inSnapshot(fixture, (client) =>
 							candidatePair(fixture, instant, client),
 						);
-						const skipped = !pair.counterexample.includes(target);
+						skipped = !pair.counterexample.includes(target);
 						const expectSkipped = state === "expired" && fault !== "owner-deleted";
-						lost = skipped;
 
 						const logical = batches.evidence(counts, observed.pages - drained.requests);
 						expect(logical.hydration.failures).toBe(3);
 						expect(bucketSum(counts)).toBe(counts.total);
 						expect(counts.failures).toBe(0);
 						expect(counts.buckets.unclassified).toBe(0);
-						expect(offered.includes(target)).toBe(true);
+						expect(lastOffered.includes(target)).toBe(true);
+						expect(targetHydrated).toBe(false);
 						const pinned: FailureCounts = {
 							requests: drained.requests,
 							pageSessions: observed.pages,
@@ -751,13 +786,13 @@ server("expiry controls: ten corrupt-evidence cases and the rejected filter", ()
 								originalCandidates: pair.original.length,
 								filteredCandidates: pair.counterexample.length,
 								targetSkipped: skipped,
-								lostRejection: lost,
+								lostRejection: skipped,
 							},
 						});
 					} finally {
 						await fixture.dispose();
 					}
-					results.set(caseId, { lost, environment: fixture.environment });
+					results.set(caseId, { state, skipped, environment: fixture.environment });
 				},
 				CASE_TIMEOUT,
 			);
@@ -768,7 +803,16 @@ server("expiry controls: ten corrupt-evidence cases and the rejected filter", ()
 		// A filtered or incomplete run supplies no aggregate verdict. Test order is immaterial.
 		const first = results.values().next().value;
 		if (!first || results.size !== FAULTS.length * 2) return;
-		const lost = [...results].filter(([, value]) => value.lost).map(([caseId]) => caseId);
+		const lost: string[] = [];
+		const keptByAntiJoin: string[] = [];
+		let liveTargetsKept = 0;
+		for (const [id, result] of results) {
+			if (result.skipped) lost.push(id);
+			else if (result.state === "expired") keptByAntiJoin.push(id);
+			else liveTargetsKept++;
+		}
+		expect(keptByAntiJoin).toEqual(["ec.fail.owner-deleted.expired"]);
+		expect(liveTargetsKept).toBe(FAULTS.length);
 		expect(lost.sort()).toEqual(
 			FAULTS.filter((fault) => fault !== "owner-deleted")
 				.map((fault) => `ec.fail.${fault}.expired`)
@@ -778,8 +822,8 @@ server("expiry controls: ten corrupt-evidence cases and the rejected filter", ()
 			status: "stopped",
 			decision: "expiry filter on the member branch rejected",
 			lostRejections: lost,
-			keptByAntiJoin: ["ec.fail.owner-deleted.expired"],
-			liveTargetsKept: FAULTS.length,
+			keptByAntiJoin,
+			liveTargetsKept,
 			timing: "not measured",
 		});
 	});
@@ -1033,10 +1077,12 @@ VALUES ($1, $2, $3, $4, 'blocked', $5::timestamptz, 'user', 'sys', NULL)`,
 					expect(before.continuation).toBeDefined();
 				}
 				const sessionsBefore = observed.pages;
-				const original = await fixture.pool.query(
-					`SELECT role, expires_at FROM ${member} WHERE tenant_id = $1 AND resource_id = $2 AND subject_type = $3 AND subject_id = $4`,
+				const original = await fixture.pool.query<{ role: string; expires_at: string | null }>(
+					`SELECT role, expires_at::text AS expires_at FROM ${member} WHERE tenant_id = $1 AND resource_id = $2 AND subject_type = $3 AND subject_id = $4`,
 					[FLAT_TENANT, target, subject.type, subject.id],
 				);
+				const row = original.rows[0];
+				if (!row) throw new Error("crossing fixture membership missing");
 				try {
 					const changed = await fixture.pool.query(
 						`UPDATE ${member} SET role = $5, expires_at = date_trunc('milliseconds', clock_timestamp()) + interval '700001 microseconds'
@@ -1092,7 +1138,6 @@ FROM ${member} WHERE tenant_id = $1 AND resource_id = $2 AND subject_type = $3 A
 						listed: page.ids.length,
 					});
 				} finally {
-					const row = original.rows[0] as { role: string; expires_at: Date | null };
 					await fixture.pool.query(
 						`UPDATE ${member} SET role = $5, expires_at = $6 WHERE tenant_id = $1 AND resource_id = $2 AND subject_type = $3 AND subject_id = $4`,
 						[FLAT_TENANT, target, subject.type, subject.id, row.role, row.expires_at],
