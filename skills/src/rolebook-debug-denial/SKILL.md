@@ -52,9 +52,9 @@ Follow `references/reproduce.md`.
 
 For a Rolebook Sharing call, `authorize()` returns a decision only for `FORBIDDEN` and `ALLOWED`. `NOT_FOUND_OR_DENIED` means no relationship at all, or no such record. See `references/sharing-codes.md`.
 
-## Missing from a list
+## Missing results and unavailable pages
 
-Follow `references/listing.md`. An empty page with `exhausted: false` is not the end. `INVALID_CURSOR` after a deploy or on another instance means there is no shared `listingCursorKey`. `TOO_MANY_ASSIGNMENTS` means the binding is above 256. The list action must be the one the user expects.
+Follow `references/listing.md`. If a page is empty and `exhausted` is false, continue with `nextCursor`. If the call failed with `ACCESS_LISTING_UNAVAILABLE`, diagnose the reason before changing any roles. For `INVALID_CURSOR` after a deploy, check the cursor's scope and the shared `listingCursorKey`.
 
 <!-- /rolebook:requires -->
 
