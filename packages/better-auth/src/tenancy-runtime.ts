@@ -1,7 +1,7 @@
 /**
  * Internal (no package export): the composition root of a bound tenancy kit (Phase 1C, Freeze B).
  *
- * The one module outside `membership-*` that loads membership modules. It captures the bound
+ * This module and its private lifecycle implementation load membership code. It captures the bound
  * options once (`captureTenancyOptions`), plans the binding once (`captureBinding`), builds the
  * binding runtime (`createSharingBindingRuntime`), checks the private Sharing membership bridge by
  * its protocol literal and members (never a package version), mints the kit token, builds the one
@@ -18,15 +18,14 @@
  * through the scoped transaction for reads and replays, through one leased write verification for
  * writes and lifecycle operations, and not at all for completions, which only compare and journal.
  *
- * Wave 2 R19: the offline operator arms the kit once with its pinned seal (`BoundOperator.arm`).
+ * A configured activation marker supplies the pinned seal for this runtime.
  * Arming builds the one action journal (`createActionJournal`), the removal issuer, the reconciler
  * on Wave 2's own transaction owner with hook approval by identity for this kit's token
  * (`createMembershipReconciler` with a `ReconcilerHost`) and the first-admission writer
  * (`createMembershipAdmitter`). Every effect requires an armed kit and a native idempotency key
  * (E1); every completion journals through the one writer, every replay verifies the stored row,
  * and a reconciliation frame only verifies the reconciler's own row (E5). Initialization journals
- * nothing (E7). Only the restore epoch / tenant counter source stays an optional seam
- * (`TenancyRuntimeSeams.scopeFacts`); without it cursors bind the documented pre-arming constants.
+ * nothing (E7). Public cursors bind the pinned restore epoch and the current tenant counter.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
@@ -46,6 +45,7 @@ import {
 	createBoundKitIdentity,
 	type KitPageResolution,
 } from "./identity.js";
+import { createMembershipActivator, verifyActivation } from "./membership-activation.js";
 import { type CapturedBinding, captureBinding } from "./membership-binding-config.js";
 import type { BindingPgPool, BindingVerification } from "./membership-binding.js";
 import { createMembershipEnroller } from "./membership-enrollment.js";
@@ -67,6 +67,7 @@ import {
 import { createSharingBindingRuntime } from "./membership-runtime.js";
 import { createBoundPageEligibility } from "./page-eligibility.js";
 import { quote, type ResolvedBetterAuthTables } from "./tables.js";
+import { decodeActivation, encodeActivation } from "./tenancy-activation.js";
 import {
 	type BoundKit,
 	type BoundModeOf,
@@ -85,6 +86,11 @@ import {
 	type BoundKitHandle,
 	registerBoundKit,
 } from "./tenancy-kit.js";
+import {
+	captureLifecycleHooks,
+	createMembershipLifecycle,
+	type RolebookLifecycleHooks,
+} from "./tenancy-lifecycle.js";
 import {
 	type CapturedBoundTenancy,
 	type CapturedPostgresTenancy,
@@ -117,8 +123,8 @@ export type ScopedStatement = (
 export type ScopeFacts = Readonly<{ restoreEpoch: string; tenantCounter: string }>;
 
 /**
- * Without the Wave 2 R19 seam the restore epoch and tenant counter are these constants: cursors
- * still bind deployment, tenant and every subject generation, and no restore is detected.
+ * Legacy private fixtures without an activation pin use these constants. Public runtimes always
+ * use the configured epoch and the tenant counter from storage.
  */
 export const PRE_ARMING_SCOPE: ScopeFacts = Object.freeze({
 	restoreEpoch: "pre-arming",
@@ -322,6 +328,14 @@ export async function buildTenancyKit<R extends BetterAuthSharingResources, cons
 		invalid(
 			"the tenancy runtime builds bound kits only; organization kits use createBetterAuthSharing()",
 		);
+	return buildCapturedTenancyKit(captured, seams) as never;
+}
+
+/** Public factories pass their synchronous capture. Only internal fixtures supply test seams. */
+export async function buildCapturedTenancyKit(
+	captured: CapturedBoundTenancy,
+	seams?: TenancyRuntimeSeams,
+): Promise<BoundKit> {
 	const storage =
 		captured.dialect === "postgres"
 			? Object.freeze({
@@ -442,10 +456,25 @@ async function composeBound(
 	storage: object,
 	connection: unknown,
 	ormRunner: TenancyOrmRunner | undefined,
-	seams: TenancyRuntimeSeams,
+	seams: TenancyRuntimeSeams | undefined,
 ): Promise<BoundKit> {
 	// 2. The binding, planned exactly once.
 	const binding = captureBinding(captured.verifier.options, captured.verifier.context);
+	const seal =
+		captured.activation === undefined ? undefined : decodeActivation(captured.activation);
+	const hooks =
+		captured.lifecycle === undefined
+			? undefined
+			: captureLifecycleHooks(captured.lifecycle as unknown as RolebookLifecycleHooks);
+	const checkActivation = async (run: ScopedStatement) => {
+		if (seams !== undefined && seal === undefined) return;
+		if (!seal) return refusal("EVIDENCE_MISSING", "unarmed");
+		await verifyActivation(
+			binding,
+			seal,
+			async (sql, values) => (await run(sql, values)).rows as never,
+		);
+	};
 	const pinnedTenant =
 		captured.mode === "single" ? (captured.tenancy.tenantId as string) : undefined;
 	// 3. The binding runtime over the fence's own scoped transactions.
@@ -463,7 +492,7 @@ async function composeBound(
 	};
 	// 5. The kit token, the one identity and page identity, the page reader and the fences.
 	const kitToken: KitToken = bridge.createKitToken();
-	const scopeFactsOf = seams.scopeFacts?.(binding);
+	const scopeFactsOf = seams?.scopeFacts?.(binding);
 	let executor:
 		| { query(sql: string, values?: readonly unknown[]): Promise<{ rows: unknown[] }> }
 		| undefined;
@@ -472,10 +501,32 @@ async function composeBound(
 	let closed = false;
 	let kitRef: object | undefined;
 	const invocations = new WeakMap<object, InvocationEntry>();
-	const scopeFacts = async (run: ScopedStatement, tenantId: string): Promise<ScopeFacts> =>
-		scopeFactsOf === undefined ? PRE_ARMING_SCOPE : scopeFactsOf(run, tenantId);
+	const scopeFacts = async (run: ScopedStatement, tenantId: string): Promise<ScopeFacts> => {
+		if (scopeFactsOf) return scopeFactsOf(run, tenantId);
+		if (!seal) return PRE_ARMING_SCOPE;
+		const pg = binding.dialect === "postgres";
+		const { rows } = await run(
+			`SELECT CAST(revision AS text) AS n FROM ${pg ? "rolebook_reconciliation" : "main"}.rblm_rec_tenant_counter WHERE tenant_id=${pg ? "$1" : "?"}`,
+			[tenantId],
+		);
+		if (
+			!Array.isArray(rows) ||
+			rows.length !== 1 ||
+			typeof rows[0]?.n !== "string" ||
+			!/^(0|[1-9][0-9]{0,18})$/.test(rows[0].n)
+		)
+			return refusal("EVIDENCE_MISSING", "tenant_counter");
+		return { restoreEpoch: seal.epoch, tenantCounter: rows[0].n };
+	};
 	const kitRun: ScopedStatement = (sql, values) =>
 		(executor as NonNullable<typeof executor>).query(sql, values);
+	/** PostgreSQL catalog inspection pins search_path locally to one transaction. */
+	const preflightActivation = () =>
+		captured.dialect === "postgres" && seal
+			? captured.storage.executor.transaction({ isolationLevel: "serializable" }, (tx) =>
+					checkActivation((sql, values) => tx.query(sql, values)),
+				)
+			: checkActivation(kitRun);
 	/** One unlocked read of the subjects through `run`'s executor. */
 	const read = (
 		reader: { query(sql: string, values?: readonly unknown[]): Promise<unknown> },
@@ -519,13 +570,19 @@ async function composeBound(
 	/** The removal authorities of in-flight reconciliation phases, revoked by a close. */
 	const activeAuthorities = new Set<ReturnType<Issuer["issue"]>>();
 	/** The veto-only release check: the subject's generation is unchanged after the page. */
-	const releaseCheck = (tenantId: string, subject: ResourceRef, generation: string) => async () => {
-		if (closed) return false;
-		const answer = await read(executor as never, tenantId, [
-			{ type: "user", id: subject.id, expectedGeneration: BigInt(generation) },
-		]);
-		return answer.verified;
-	};
+	const releaseCheck =
+		(tenantId: string, subject: ResourceRef, generation: string, facts: ScopeFacts) => async () => {
+			if (seal) {
+				await preflightActivation();
+				if ((await scopeFacts(kitRun, tenantId)).tenantCounter !== facts.tenantCounter)
+					return false;
+			}
+			if (closed) return false;
+			const answer = await read(executor as never, tenantId, [
+				{ type: "user", id: subject.id, expectedGeneration: BigInt(generation) },
+			]);
+			return answer.verified;
+		};
 	const mintScope = (
 		tenantId: string,
 		subject: ResourceRef,
@@ -539,7 +596,7 @@ async function composeBound(
 			restoreEpoch: facts.restoreEpoch,
 			tenantCounter: facts.tenantCounter,
 			generation,
-			releaseCheck: releaseCheck(tenantId, subject, generation),
+			releaseCheck: releaseCheck(tenantId, subject, generation, facts),
 		});
 	const identity = createBoundKitIdentity({
 		verifier,
@@ -554,6 +611,9 @@ async function composeBound(
 		async onPageEvidence(answer: KitPageResolution, input, evidence: BoundIdentityEvidence) {
 			// The page's scope, from the generation read inside the owning snapshot.
 			const page = input.executor;
+			await checkActivation(
+				(sql, values) => page.query(sql, values) as Promise<{ readonly rows?: unknown }>,
+			);
 			const facts = await scopeFacts(
 				(sql, values) => page.query(sql, values) as Promise<{ readonly rows?: unknown }>,
 				input.tenantId,
@@ -637,6 +697,7 @@ async function composeBound(
 			query(sql: string, values: readonly unknown[]): Promise<{ readonly rows?: unknown }>;
 		};
 		const run: ScopedStatement = (sql, values) => tx.query(sql, values);
+		await checkActivation(run);
 		const pin = async (answer: BindingVerification) => {
 			if (!answer.verified) return refusal("EVIDENCE_MISSING", answer.reason);
 			const facts = await scopeFacts(run, plan.tenantId);
@@ -842,6 +903,9 @@ async function composeBound(
 				(lifecycle && request.idempotencyFingerprint === undefined))
 		)
 			refusal("EVIDENCE_MISSING", "idempotencyKey");
+		// Adapter lifecycle writes can already own the only connection. Their fence verifies
+		// the pin in that transaction. Direct authorizations also need a preflight.
+		if (!lifecycle) await preflightActivation();
 		invocations.set(invocation, Object.freeze({ request, frame: own }));
 		if (own === undefined) return;
 		// The per-call re-verification: the actor at the admitted generation, one statement.
@@ -918,6 +982,32 @@ async function composeBound(
 	// 8. The operator: offline enrollment, arming (journal, issuer, reconciler with hook approval
 	// by identity for this kit's token on Wave 2's own transaction owner, first admission).
 	const operator: BoundOperator = Object.freeze({
+		async activate(operationId: string) {
+			operatorCall();
+			const result = await settled(
+				createMembershipActivator(
+					captured.verifier.options,
+					captured.verifier.context,
+					ormRunner === undefined,
+					captured.runtimeRole,
+				).activate(hostConnection, operationId, seal),
+			);
+			if (result.status === "refused") return result;
+			return Object.freeze({ status: result.status, activation: encodeActivation(result.seal) });
+		},
+		lifecycle() {
+			requireArmed();
+			if (!seal) invalid("tenancy.activation is required for lifecycle operations");
+			return createMembershipLifecycle({
+				binding,
+				seal,
+				connection: hostConnection,
+				reconcile: operator.reconcile,
+				authorize: requireOpen,
+				executor: executor as object,
+				...(hooks ? { hooks } : {}),
+			});
+		},
 		async enroll() {
 			operatorCall();
 			return createMembershipEnroller(
@@ -1008,6 +1098,7 @@ async function composeBound(
 			policy,
 			closed: () => closed,
 			async admit(session: SessionFacts, selection: Selection): Promise<BoundAdmission> {
+				await settled(preflightActivation());
 				const none = Object.freeze({ status: "no_active_organization" as const });
 				const actor = session?.actor;
 				if (!isScopeActor(actor)) return none;
@@ -1090,12 +1181,21 @@ async function composeBound(
 			attach,
 			register(kit: object) {
 				kitRef = kit;
+				if (seal) operator.arm(seal);
 				registerBoundKit(kit, handle);
 			},
 			onClose() {
 				closed = true;
 				for (const authority of activeAuthorities) armed?.issuer.revoke(authority);
 				activeAuthorities.clear();
+			},
+			async activationReady() {
+				try {
+					await preflightActivation();
+					return !closed;
+				} catch {
+					return false;
+				}
 			},
 			beforeApply: ormRunner === undefined ? undefined : () => ormRunner.prove(),
 			relations: boundRelations(binding, captured.tables, ormRunner === undefined),

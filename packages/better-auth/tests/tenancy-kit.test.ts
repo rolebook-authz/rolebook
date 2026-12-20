@@ -1105,6 +1105,33 @@ function at(options: Options, path: string, value: unknown, remove = false): Opt
 	return options;
 }
 
+test("activation options are exclusive to bound modes and trusted server configuration", () => {
+	for (const key of ["activation", "lifecycle", "runtimeRole"]) {
+		refuses(
+			() => captureTenancyOptions({ tenancy: { mode: "organization", [key]: "x" } }),
+			/only its mode/,
+		);
+		refuses(() => captureTenancyOptions({ [key]: "x" }), /needs a bound tenancy mode/);
+	}
+	for (const role of ["public", "PUBLIC", "app-role", "x".repeat(64), null, undefined])
+		refuses(
+			() => captureTenancyOptions(at(pgOptions(), "tenancy.runtimeRole", role)),
+			/runtimeRole/,
+		);
+	refuses(
+		() => captureTenancyOptions(at(sqOptions(), "tenancy.runtimeRole", "runtime")),
+		/runtimeRole/,
+	);
+	const hook = trapped(() => null);
+	for (const hooks of [
+		{},
+		{ verify: hook.proxy, invalidateSessions: () => {} },
+		{ verify: () => null, invalidateSessions: 0 },
+	])
+		refuses(() => captureTenancyOptions(at(pgOptions(), "tenancy.lifecycle", hooks)), /lifecycle/);
+	expect(hook.traps()).toBe(0);
+});
+
 describe("tenancy-options: valid arms", () => {
 	test("PostgreSQL single", () => {
 		callbackCalls = 0;

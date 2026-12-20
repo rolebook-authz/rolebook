@@ -1,4 +1,5 @@
 import { types } from "node:util";
+import { grantRuntime } from "./membership-activation-grants.js";
 import type { CapturedBinding } from "./membership-binding-config.js";
 import { planCatalogInspection } from "./membership-catalog-inspection-checks.js";
 import {
@@ -7,8 +8,10 @@ import {
 	unplannedIncomingSqlite,
 } from "./membership-catalog-inventory.js";
 import { planDeploymentAnchor } from "./membership-deployment-anchor-plan.js";
+import { consumeEnrollmentFence } from "./membership-enrollment-postgres.js";
 import { binder, readText, requireUtf8, wellFormed, type Row } from "./membership-evidence.js";
 import type { InspectionQuery } from "./membership-inspection-sqlite-metadata.js";
+import { lifecycleSchema, lifecycleTable, operationTable } from "./membership-lifecycle-schema.js";
 import {
 	bytes,
 	decimal,
@@ -382,7 +385,11 @@ export function planReconciliation(
 	const catalog = planCatalogInspection(c).compose;
 	const base = planDeploymentAnchor(c).compose;
 	return Object.freeze({
-		async arm(driver: InspectionQuery, expectedWitness: EnrollmentWitness): Promise<Seal> {
+		async arm(
+			driver: InspectionQuery,
+			expectedWitness: EnrollmentWitness,
+			activation?: { readonly runtimeRole: string | undefined },
+		): Promise<Seal> {
 			const pinned = captureWitness(expectedWitness);
 			// Re-run the base inspections before adding the reserved relations. In particular a
 			// fingerprint of an unverified physical installation must never become its baseline.
@@ -393,20 +400,28 @@ export function planReconciliation(
 					const rows = await driver(LIVE_USER_SQL, [quote(user.name), table(user)]);
 					requireFact(one(rows).same === true);
 				}
-				requireFact("locked" in (await base.lockPostgres(driver)));
-				const token = await base.verifyPostgres(driver, []);
-				requireFact(!("reason" in token));
-				requireFact(!(await catalog.lockPostgres(driver)));
-				const result = await catalog.verifyPostgres(driver, [
-					{ schema: "rolebook_membership", name: "rblm_deployment_anchor", oid: token.oid },
-				]);
-				requireFact(result.observed && result.firstNonLedgerState === null && !result.resourceRows);
-				// Only Rolebook's own relations may reference Rolebook-owned ones.
-				const owned = [
-					token.oid,
-					...result.verified.filter((r) => rolebookOwned(r.relation)).map((r) => r.oid as string),
-				];
-				requireFact(!(await unplannedIncomingPostgres(driver, owned)));
+				// Atomic activation has already run catalog.lock/verify, anchor binding and
+				// final inventory under the still-held writer fences. The standalone verifier
+				// requires a clean lock set and cannot accept enrollment's index and probe locks.
+				if (activation) consumeEnrollmentFence(driver, c);
+				else {
+					requireFact("locked" in (await base.lockPostgres(driver)));
+					const token = await base.verifyPostgres(driver, []);
+					requireFact(!("reason" in token));
+					requireFact(!(await catalog.lockPostgres(driver)));
+					const result = await catalog.verifyPostgres(driver, [
+						{ schema: "rolebook_membership", name: "rblm_deployment_anchor", oid: token.oid },
+					]);
+					requireFact(
+						result.observed && result.firstNonLedgerState === null && !result.resourceRows,
+					);
+					// Only Rolebook's own relations may reference Rolebook-owned ones.
+					const owned = [
+						token.oid,
+						...result.verified.filter((r) => rolebookOwned(r.relation)).map((r) => r.oid as string),
+					];
+					requireFact(!(await unplannedIncomingPostgres(driver, owned)));
+				}
 			} else {
 				const token = await base.verifySqlite(driver);
 				requireFact(!("reason" in token));
@@ -502,41 +517,61 @@ export function planReconciliation(
 					}
 					if (c.source.pinnedTenantId) tenants.add(c.source.pinnedTenantId);
 					for (const sql of layout(s)) await q(sql, []);
-					for (const t of [...tenants].sort(bytes))
-						one(await q(`INSERT INTO ${rec.tenant_counter} VALUES (?,0) RETURNING 1`, [t]));
-					for (const id of [...accounts.keys()].sort(bytes)) {
-						const u = accounts.get(id);
-						one(
-							await q(
-								`INSERT INTO ${rec.account_head} VALUES (?,NULLIF(?,''),NULL,'active',0) RETURNING 1`,
-								[id, u ?? ""],
-							),
-						);
-						if (u)
-							one(
-								await q(`INSERT INTO ${rec.account_claim} VALUES (?,?,?,'initial') RETURNING 1`, [
-									id,
-									digest("account-claim", [u]),
-									u,
-								]),
-							);
+					if (activation) {
+						for (const statement of lifecycleSchema(s.pg)) await q(statement, []);
+						for (const target of [lifecycleTable(s.pg), operationTable(s.pg)])
+							requireFact(!(await q(`SELECT 1 FROM ${target} LIMIT 1`, [])).length);
+						if (s.pg) await grantRuntime(s, activation.runtimeRole);
 					}
-					for (const row of rows) {
-						const key = [row.tenant_id as string, row.subject_id as string];
-						one(
-							await q(
-								`INSERT INTO ${rec.history} VALUES (?,?,1,'admit',NULLIF(?,''),NULLIF(?,''),'initial',?,'offline',1,${s.now}) RETURNING 1`,
-								[...key, String(row.tenure ?? ""), String(row.account ?? ""), initial],
-							),
-						);
-						if (row.tenure)
-							one(
-								await q(
-									`INSERT INTO ${rec.tenure_claim} VALUES (?,?,?,?,1,'initial') RETURNING 1`,
-									[...key, digest("tenure-claim", [String(row.tenure)]), String(row.tenure)],
-								),
+
+					// Use at most 320 parameters and less than 1 MiB per batch even at the
+					// maximum incarnation lengths. A missing RETURNING row aborts the owner.
+					async function insert<T>(
+						target: string,
+						tuple: string,
+						items: readonly T[],
+						values: (item: T) => string[],
+					) {
+						for (let offset = 0; offset < items.length; offset += 64) {
+							const page = items.slice(offset, offset + 64);
+							const stored = await q(
+								`INSERT INTO ${target} VALUES ${page.map(() => tuple).join(",")} RETURNING 1`,
+								page.flatMap(values),
 							);
+							requireFact(stored.length === page.length);
+						}
 					}
+					await insert(rec.tenant_counter, "(?,0)", [...tenants].sort(bytes), (t) => [t]);
+					const ids = [...accounts.keys()].sort(bytes);
+					await insert(rec.account_head, "(?,NULLIF(?,''),NULL,'active',0)", ids, (id) => [
+						id,
+						accounts.get(id) ?? "",
+					]);
+					if (c.source.configuration.user.incarnation)
+						await insert(rec.account_claim, "(?,?,?,'initial')", ids, (id) => {
+							const u = accounts.get(id);
+							requireFact(u);
+							return [id, digest("account-claim", [u]), u];
+						});
+					await insert(
+						rec.history,
+						`(?,?,1,'admit',NULLIF(?,''),NULLIF(?,''),'initial',?,'offline',1,${s.now})`,
+						rows,
+						(row) => [
+							String(row.tenant_id),
+							String(row.subject_id),
+							String(row.tenure ?? ""),
+							String(row.account ?? ""),
+							initial,
+						],
+					);
+					if (m)
+						await insert(rec.tenure_claim, "(?,?,?,?,1,'initial')", rows, (row) => [
+							String(row.tenant_id),
+							String(row.subject_id),
+							digest("tenure-claim", [String(row.tenure)]),
+							String(row.tenure),
+						]);
 					const seal = Object.freeze({
 						epoch,
 						count: String(rows.length),

@@ -127,7 +127,7 @@ async function applicationProjection(
 	return [...fields, ...indexes.sort()];
 }
 
-export async function sqliteLayout(s: Session) {
+export async function sqliteLayout(s: Session, inspection = false) {
 	const { q, c, textColumns } = s;
 	const files = await q("PRAGMA database_list", []);
 	const main = files.find((row) => row.name === "main");
@@ -137,7 +137,8 @@ export async function sqliteLayout(s: Session) {
 		["encoding", "UTF-8"],
 		["synchronous", "2"],
 		["foreign_keys", "1"],
-		["query_only", "0"],
+		...(inspection ? [] : [["query_only", "0"] as const]),
+		["read_uncommitted", "0"],
 		["ignore_check_constraints", "0"],
 		["defer_foreign_keys", "0"],
 		["writable_schema", "0"],

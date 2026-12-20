@@ -2,7 +2,11 @@
 "@rolebook/better-auth": minor
 ---
 
-Accept `single` and `membership-table` tenancy in `createBetterAuthSharing`, `createPostgresBetterAuthSharing` and `createSqliteBetterAuthSharing` on the built-in PostgreSQL and SQLite storage, with typed `rolebook()` overloads (`resolveTenant` for `membership-table`), `getRolebook(auth).forRequest(headers, { tenantId })` for a `membership-table` kit, and `getRolebookMembership(auth)` with `enroll()` and `admitFirst()`. An enrolled kit discovers scopes and reads; it refuses every write until it is armed, which has no public command in this release. `authClient.rolebook.refreshScope()` re-reads the scope in every scope controller of the auth client. The `/drizzle` and `/prisma` entry points stay organization-only, and organization kits are unchanged.
+Use `single` and `membership-table` tenancy with built-in PostgreSQL or Bun SQLite. After migrations and `apply()`, run the bounded, atomic `getRolebookMembership(auth).activate({ operationId })` offline. Save the returned marker and construct a fresh kit with `tenancy.activation`. Exact retries recover the same marker. Missing or mismatched markers block readiness, reads, checks, writes and first admission. Malformed markers fail startup. PostgreSQL supports a restricted `tenancy.runtimeRole`.
 
-Docs updated: the Better Auth page describes single and membership-table tenancy, the client's `refreshScope()`, a warning about hooks that cache or replay request context, and the new exports; the security model gains the matching line.
-Skills unchanged: the skills set up organization kits, the only mode in which a kit performs writes in this release.
+Use `admitFirst` for new members. Configure `tenancy.lifecycle` for suspension, reason-specific hold clearance, resume and readmission. A suspension blocks even owners. Returning members require independent approval and verified session invalidation. New memberships require resolved ownership and retirement of old grants.
+
+Select a workspace with `resolveTenant` or `getRolebook(auth).forRequest(headers, { tenantId })` in membership-table mode. Use `authClient.rolebook.refreshScope()` to refresh every scope controller. Drizzle and Prisma remain organization-only.
+
+Docs updated: Better Auth setup, API reference, package README and security model cover activation, restricted roles, restore limits and returning members.
+Skills updated: the Sharing skill covers application tenancy and operator workflows.

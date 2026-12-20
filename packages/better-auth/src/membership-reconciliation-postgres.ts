@@ -17,7 +17,7 @@ const CHILD_RI = ["RI_FKey_check_ins", "RI_FKey_check_upd"];
 
 // Snapshot only non-volatile catalog fields. The offline owner excludes DDL. Online comparison
 // includes physical identities, indexes, trigger enablement and the bodies of guard functions.
-export async function postgresLayout(s: Session, offline: boolean) {
+export async function postgresLayout(s: Session, offline: boolean | "inspection") {
 	return withPinnedSearchPath(s, () => pinnedLayout(s, offline), true);
 }
 
@@ -69,7 +69,7 @@ export async function withPinnedSearchPath<T>(
 /** A fixed name list as a PostgreSQL `name[]` literal (internal names only). */
 const pgNames = (names: readonly string[]) => `'{${names.join(",")}}'::pg_catalog.name[]`;
 
-async function pinnedLayout(s: Session, offline: boolean) {
+async function pinnedLayout(s: Session, offline: boolean | "inspection") {
 	const { q } = s;
 	const settings = one(
 		await q(
@@ -82,7 +82,7 @@ async function pinnedLayout(s: Session, offline: boolean) {
 	);
 	requireFact(
 		(offline || settings.isolation === "serializable") &&
-			settings.ro === "off" &&
+			(offline === "inspection" || settings.ro === "off") &&
 			settings.encoding === "UTF8" &&
 			settings.client === "UTF8" &&
 			settings.recovery === false,

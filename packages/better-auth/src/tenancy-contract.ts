@@ -182,6 +182,10 @@ export type Reconciliation =
  * application command parameter). None may run inside admitted work or a Sharing transaction.
  */
 export type BoundOperator = Readonly<{
+	activate(
+		operationId: string,
+	): Promise<import("./tenancy-operations.js").RolebookActivationResult>;
+	lifecycle(): import("./tenancy-lifecycle-types.js").RolebookMembershipLifecycle;
 	/** The offline enrollment, over the kit's captured connection. */
 	enroll(): Promise<BoundEnrollment>;
 	/** Arm the kit with the seal the offline operator pinned, once. */

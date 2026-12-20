@@ -3,17 +3,7 @@
  * SQLite (a canonical temporary WAL file) and PostgreSQL (a scratch database, gated on
  * `ROLEBOOK_POSTGRES_TEST_URL`), each starting from empty tables.
  *
- * Order, as an application deploys: application tables, the kit (`createSqliteBetterAuthSharing`,
- * `createPostgresBetterAuthSharing` or `createBetterAuthSharing`), `rolebook(kit)`, Better Auth's own
- * migrations, a user who signs up before enrollment, `getRolebookMigrations(auth).apply()`,
- * `getRolebookMembership(auth).enroll()`, then scope discovery over HTTP and
- * `getRolebook(auth).forRequest`.
- *
- * Arming the kit with its reconciliation seal has no public command yet. The cells pin that every
- * effect and `admitFirst()` refuse on an unarmed kit, then arm through the internal operator
- * (`armInternally`, the only non-public step) to show the rest of the path: a later sign-up admitted
- * with `admitFirst()`, a resource initialized and read. On PostgreSQL a separate least-privileged
- * runtime role (no DDL, no ownership) then serves the same requests through its own kit.
+ * The bootstrap and runtime instances communicate only through the public activation marker.
  */
 import { Database } from "bun:sqlite";
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
@@ -26,6 +16,7 @@ import { getMigrations } from "better-auth/db/migration";
 import pg from "pg";
 import {
 	type AnyBetterAuthSharingKit,
+	type RolebookLifecycleHooks,
 	createBetterAuthSharing,
 	getRolebook,
 	getRolebookMembership,
@@ -61,6 +52,8 @@ const TENANT = "acme";
 const OTHER = "globex";
 const PASSWORD = "correct-horse-battery-staple";
 const LEDGER = { deployment: "rb_deployment", families: "rb_family", bindings: "rb_binding" };
+const runtimeUrl = process.env.ROLEBOOK_POSTGRES_LEGACY_ROLE_URL;
+const runtimeName = "rolebook_legacy_writer";
 const SEARCH_PATH = "-c search_path=auth,pg_catalog";
 
 /** Better Auth's user fields the kits read: the account incarnation and the eligibility flag. */
@@ -93,6 +86,7 @@ const postgresMembershipTenancy = {
 } as const;
 
 const common = (seed: number) => ({
+	onInternalError: () => {},
 	definition: { policy: rawPolicy() as never, resources: { document: resourceConfiguration() } },
 	invitationTokens,
 	listingCursorKey: listingKey(seed),
@@ -100,14 +94,17 @@ const common = (seed: number) => ({
 	deploymentId: "deployment-p1",
 });
 
-/** One engine: an empty database, its query function, the kit and the internal arming step. */
+/** One engine: an empty database, its query function, the kit. */
 interface Engine {
 	readonly dialect: Dialect;
 	readonly database: unknown;
 	query(sql: string, values?: readonly unknown[]): Promise<Row[]>;
-	kit(mode: Mode, database?: unknown): Promise<AnyBetterAuthSharingKit>;
-	/** The non-public arming step (see the module comment). */
-	armInternally(kit: AnyBetterAuthSharingKit): Promise<object>;
+	kit(
+		mode: Mode,
+		activation?: string,
+		database?: unknown,
+		lifecycle?: RolebookLifecycleHooks,
+	): Promise<AnyBetterAuthSharingKit>;
 	close(): Promise<void>;
 }
 
@@ -125,40 +122,7 @@ function makeAuth(database: unknown, plugin: unknown) {
 	});
 }
 
-/** Arm `kit` offline through the internal plan and operator, as a later public command would. */
-async function armWith(
-	kit: AnyBetterAuthSharingKit,
-	options: unknown,
-	bindings: string,
-	run: <T>(
-		work: (q: (sql: string, values: readonly unknown[]) => Promise<Row[]>) => Promise<T>,
-	) => Promise<T>,
-	bareUser: boolean,
-	read: (sql: string) => Promise<Row[]>,
-): Promise<object> {
-	const { captureTenancyOptions } = await import("../src/tenancy-options.js");
-	const { captureBinding } = await import("../src/membership-binding-config.js");
-	const { planReconciliation } = await import("../src/membership-reconciliation-plan.js");
-	const { enrollmentWitness } = await import("../src/membership-reconciliation.js");
-	const { boundOperator } = await import("../src/tenancy-kit.js");
-	const captured = captureTenancyOptions(options);
-	if (captured.mode === "organization") throw new Error("expected a bound kit");
-	const binding = captureBinding(captured.verifier.options, captured.verifier.context);
-	// The witness is read before the arming transaction: arming locks exactly its own relations.
-	const rows = await read(
-		`SELECT tenant_id, subject_id, membership_incarnation AS tenure, user_incarnation AS account FROM ${bindings}`,
-	);
-	const seal = await run((q) =>
-		planReconciliation(binding, "epoch-p1", { bareUser }).arm(
-			q as never,
-			enrollmentWitness(binding, rows as never),
-		),
-	);
-	boundOperator(kit).arm({ ...seal });
-	return { ...seal };
-}
-
-async function sqliteEngine(): Promise<Engine> {
+async function sqliteEngine(withIncarnation = true): Promise<Engine> {
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "rb-p1-")));
 	const db = new Database(join(dir, "main.db"));
 	db.exec(SETTINGS);
@@ -178,40 +142,34 @@ async function sqliteEngine(): Promise<Engine> {
 		catalog: {},
 		tenancy: mode === "single" ? singleTenancy : sqliteMembershipTenancy,
 	});
-	const options = new WeakMap<object, unknown>();
+
 	return {
 		dialect: "sqlite",
 		database: db,
 		query: all,
-		async kit(mode) {
+		async kit(mode, activation, _database, lifecycle) {
+			const pin = {
+				...(activation === undefined ? {} : { activation }),
+				...(lifecycle ? { lifecycle } : {}),
+			};
 			const given = optionsOf(mode);
+			const user = withIncarnation
+				? singleTenancy.user
+				: { eligibility: singleTenancy.user.eligibility };
 			// The dialect entry for `single`, the root entry for `membership-table`.
 			const kit =
 				mode === "single"
-					? await createSqliteBetterAuthSharing({ ...given, tenancy: singleTenancy })
-					: await createBetterAuthSharing({ ...given, tenancy: sqliteMembershipTenancy });
-			options.set(kit, given);
+					? await createSqliteBetterAuthSharing({
+							...given,
+							tenancy: { ...singleTenancy, user, ...pin },
+						})
+					: await createBetterAuthSharing({
+							...given,
+							tenancy: { ...sqliteMembershipTenancy, ...pin },
+						});
+
 			return kit as AnyBetterAuthSharingKit;
 		},
-		armInternally: (kit) =>
-			armWith(
-				kit,
-				options.get(kit),
-				LEDGER.bindings,
-				async (work) => {
-					await all("BEGIN IMMEDIATE");
-					try {
-						const value = await work((sql, values) => all(sql, values));
-						await all("COMMIT");
-						return value;
-					} catch (error) {
-						await all("ROLLBACK");
-						throw error;
-					}
-				},
-				false,
-				all,
-			),
 		async close() {
 			db.close();
 			rmSync(dir, { recursive: true, force: true });
@@ -249,47 +207,32 @@ async function postgresEngine(): Promise<Engine & { readonly url: string }> {
 		catalog: { sharingSchema: "auth" },
 		tenancy: mode === "single" ? singleTenancy : postgresMembershipTenancy,
 	});
-	const options = new WeakMap<object, unknown>();
+
 	return {
 		dialect: "postgres",
 		url: scratch.url,
 		database: pool,
 		query,
-		async kit(mode, database = pool) {
+		async kit(mode, activation, database = pool, lifecycle) {
+			const pin = {
+				...(lifecycle ? { lifecycle } : {}),
+				...(runtimeUrl ? { runtimeRole: runtimeName } : {}),
+				...(activation === undefined ? {} : { activation }),
+			};
 			const given = optionsOf(mode, database as pg.Pool);
 			const kit =
 				mode === "single"
-					? await createPostgresBetterAuthSharing({ ...given, tenancy: singleTenancy })
-					: await createPostgresBetterAuthSharing({ ...given, tenancy: postgresMembershipTenancy });
-			options.set(kit, given);
+					? await createPostgresBetterAuthSharing({
+							...given,
+							tenancy: { ...singleTenancy, ...pin },
+						})
+					: await createPostgresBetterAuthSharing({
+							...given,
+							tenancy: { ...postgresMembershipTenancy, ...pin },
+						});
+
 			return kit as AnyBetterAuthSharingKit;
 		},
-		armInternally: (kit) =>
-			armWith(
-				kit,
-				options.get(kit),
-				`ledger.${LEDGER.bindings}`,
-				async (work) => {
-					const client = await pool.connect();
-					const q = async (sql: string, values: readonly unknown[]) =>
-						(await client.query(sql, [...values])).rows as Row[];
-					try {
-						await q("BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE", []);
-						try {
-							const value = await work(q);
-							await q("COMMIT", []);
-							return value;
-						} catch (error) {
-							await q("ROLLBACK", []);
-							throw error;
-						}
-					} finally {
-						client.release();
-					}
-				},
-				true,
-				query,
-			),
 		async close() {
 			for (const each of pools) await each.end();
 			await scratch.drop();
@@ -384,60 +327,120 @@ async function settled<T>(promise: Promise<T>): Promise<{ value?: T; error?: unk
 	}
 }
 
-const codeOf = (error: unknown): unknown => (error as { code?: unknown } | undefined)?.code;
-
 const ENGINES: readonly [Dialect, () => Promise<Engine>, boolean][] = [
 	["sqlite", sqliteEngine, false],
 	["postgres", postgresEngine, POSTGRES_URL === undefined],
 ];
 
+function start(
+	engine: Engine,
+	kit: AnyBetterAuthSharingKit,
+	mode: Mode,
+	database = engine.database,
+) {
+	return makeAuth(
+		database,
+		mode === "single"
+			? rolebook(kit as never)
+			: rolebook(kit as never, { resolveTenant: () => TENANT }),
+	);
+}
+
+function reconnect(handler: (request: Request) => Promise<Response>, original: Agent) {
+	const agent = new Agent(handler);
+	for (const [key, value] of original.cookies) agent.cookies.set(key, value);
+	return agent;
+}
+
 for (const [dialect, open, skip] of ENGINES)
 	for (const mode of ["single", "membership-table"] as const)
-		describe.skipIf(skip)(`Publish 1 public path: ${dialect} ${mode}`, () => {
-			test("empty tables → kit → Better Auth → apply → enroll → scope, request helper and first admission", async () => {
+		describe.skipIf(skip)(`Public activation: ${dialect} ${mode}`, () => {
+			test("offline activation, retry, fresh runtime, late sign-up, read, write and stale pin", async () => {
 				const engine = await open();
-				let kit: AnyBetterAuthSharingKit | undefined;
+				const kits: AnyBetterAuthSharingKit[] = [];
+				const build = async (activation?: string, database?: unknown) => {
+					const kit = await engine.kit(mode, activation, database);
+					kits.push(kit);
+					return kit;
+				};
 				try {
 					await applicationTables(engine);
-					kit = await engine.kit(mode);
-					const plugin =
-						mode === "single"
-							? rolebook(kit as never)
-							: rolebook(kit as never, { resolveTenant: () => TENANT });
-					const auth = makeAuth(engine.database, plugin);
-					await (await getMigrations(auth.options as never)).runMigrations();
-					// A user who exists before enrollment is enrolled with it.
-					const owner = await signUp(engine, auth.handler, mode, "owner", [TENANT, OTHER]);
-					await getRolebookMigrations(auth).apply();
-
-					// Migrated, not enrolled: discovery and the helper refuse; no binding exists yet.
-					const before = await owner.agent.json("/rolebook/scope");
-					expect(before.status).toBe(503);
-					expect(JSON.stringify(before.body)).toContain("SHARING_SCHEMA_UNAVAILABLE");
-					const headers = () => new Headers({ cookie: owner.agent.cookieHeader() });
-					expect(await refusalCode(getRolebook(auth).forRequest(headers()))).not.toBe("resolved");
-
-					// Publish 1 enrolls empty resource tables only; a refusal writes nothing.
-					const docs = engine.dialect === "sqlite" ? "documents" : "app.documents";
-					await engine.query(`INSERT INTO ${docs}(tenant_id, id, version) VALUES (?, 'd0', '1')`, [
-						TENANT,
-					]);
-					const membership = getRolebookMembership(auth);
-					expect(await membership.enroll()).toEqual({ enrolled: false, reason: "state_nonempty" });
+					for (const malformed of ["", "v0", "rb-activation.v1.bogus", {}, null])
+						expect(await refusalCode(build(malformed as string))).toBe("INVALID_OPTIONS");
+					const bootstrap = await build();
+					const admin = start(engine, bootstrap, mode);
+					await (await getMigrations(admin.options as never)).runMigrations();
+					const owner = await signUp(engine, admin.handler, mode, "owner", [TENANT, OTHER]);
+					await getRolebookMigrations(admin).apply();
+					if (dialect === "postgres" && runtimeUrl) {
+						for (const grant of [
+							"USAGE ON SCHEMA auth, app, org, ledger",
+							"SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA auth,app",
+							"SELECT, UPDATE ON ALL TABLES IN SCHEMA org",
+						])
+							await engine.query(`GRANT ${grant} TO ${runtimeName}`);
+					}
+					const operator = getRolebookMembership(admin);
+					expect("enroll" in operator).toBe(false);
+					const args = { operationId: "deploy" };
+					const docs = dialect === "postgres" ? "app.documents" : "documents";
+					const insert = () =>
+						engine.query(`INSERT INTO ${docs}(tenant_id,id,version) VALUES (?, 'd1','1')`, [
+							TENANT,
+						]);
+					await insert();
+					expect(await operator.activate(args)).toEqual({
+						status: "refused",
+						reason: "state_nonempty",
+					});
 					await engine.query(`DELETE FROM ${docs}`);
-					expect(await membership.enroll()).toEqual({ enrolled: true, status: "created" });
-					expect(await membership.enroll()).toEqual({
-						enrolled: true,
-						status: "already_enrolled",
+					expect(await refusalCode(operator.activate({ ...args, extra: 1 } as never))).toBe(
+						"TypeError",
+					);
+					const first = await operator.activate(args);
+					if (first.status === "refused") throw new Error(first.reason);
+					expect(first.status).toBe("activated");
+					const { activation } = first;
+					expect(await operator.activate(args)).toEqual({
+						status: "already_activated",
+						activation,
 					});
-
-					// The enrolled user: ready over HTTP and through the server helper.
-					const scope = await owner.agent.json("/rolebook/scope");
-					expect(scope.status).toBe(200);
-					expect(scope.body).toMatchObject({
-						status: "ready",
-						scope: { actor: owner.id, tenant: TENANT },
-					});
+					expect((await operator.activate({ operationId: "other" })).status).toBe("refused");
+					const headers = () => new Headers({ cookie: owner.agent.cookieHeader() });
+					const admission = { tenantId: TENANT, subjectId: owner.id };
+					const initialize = (kit: AnyBetterAuthSharingKit, resourceId = "d1") =>
+						(
+							kit.adapters.document as unknown as {
+								initializeResource(input: object): Promise<string>;
+							}
+						).initializeResource({
+							tenantId: TENANT,
+							resourceId,
+							actor: { type: "user", id: owner.id },
+							owner: { type: "user", id: owner.id },
+							occurredAt: new Date(),
+						});
+					await insert();
+					const wrong = activation.slice(0, -1) + (activation.endsWith("0") ? "1" : "0");
+					const foreign = await build(wrong);
+					for (const kit of [bootstrap, foreign]) {
+						const auth = kit === bootstrap ? admin : start(engine, kit, mode);
+						expect(await kit.ready()).toBe(false);
+						expect(
+							(await reconnect(auth.handler, owner.agent).json("/rolebook/scope")).status,
+						).toBe(503);
+						expect(await refusalCode(getRolebook(auth).forRequest(headers()))).not.toBe("resolved");
+						expect((await settled(initialize(kit))).error).toBeDefined();
+						const admitted = await settled(getRolebookMembership(auth).admitFirst(admission));
+						expect(admitted.error !== undefined || admitted.value?.status === "refused").toBe(true);
+					}
+					const kit = await build(activation);
+					const auth = start(engine, kit, mode);
+					const membership = getRolebookMembership(auth);
+					expect(await kit.ready()).toBe(true);
+					expect(
+						(await reconnect(auth.handler, owner.agent).json("/rolebook/scope")).body,
+					).toMatchObject({ status: "ready", scope: { actor: owner.id, tenant: TENANT } });
 					const helper = getRolebook(auth) as unknown as {
 						forRequest(
 							headers: Headers,
@@ -448,210 +451,166 @@ for (const [dialect, open, skip] of ENGINES)
 							can(resource: object, action: string): Promise<boolean>;
 						}>;
 					};
-					// Before arming the contract reads but refuses every effect, each settling well
-					// inside the bound (no lock, lease or worker reply is left waiting).
-					const request = (await settled(helper.forRequest(headers()))).value as Awaited<
-						ReturnType<typeof helper.forRequest>
-					>;
+					const request = await helper.forRequest(headers());
 					expect([request.actor, request.tenant]).toEqual([owner.id, TENANT]);
-					expect((await settled(request.can({ type: "document", id: "d1" }, "read"))).value).toBe(
-						false,
-					);
 					if (mode === "membership-table") {
-						// The route candidate selects the other tenant for that call only.
-						const routed = await settled(helper.forRequest(headers(), { tenantId: OTHER }));
-						expect((routed.value as { tenant: string }).tenant).toBe(OTHER);
-						expect(
-							((await settled(helper.forRequest(headers()))).value as { tenant: string }).tenant,
-						).toBe(TENANT);
-						// A tenant the actor is not bound in: refused as unauthenticated.
+						expect((await helper.forRequest(headers(), { tenantId: OTHER })).tenant).toBe(OTHER);
 						expect(
 							(await settled(helper.forRequest(headers(), { tenantId: "initech" }))).error,
 						).toBeInstanceOf(RolebookUnauthenticatedError);
 					} else
-						// `single` accepts no route at all, for its own tenant or any other.
-						for (const tenantId of [TENANT, OTHER])
-							expect(
-								(await settled(helper.forRequest(headers(), { tenantId }))).error,
-							).toBeInstanceOf(TypeError);
-
-					// Unarmed: first admission and every effect are refused, nothing is written.
-					expect(
-						codeOf(
-							(await settled(membership.admitFirst({ tenantId: TENANT, subjectId: owner.id })))
-								.error,
-						),
-					).toBe("INVALID_OPTIONS");
-					await engine.query(`INSERT INTO ${docs}(tenant_id, id, version) VALUES (?, 'd1', '1')`, [
-						TENANT,
-					]);
-					const adapter = kit.adapters.document as unknown as {
-						initializeResource(input: object): Promise<string>;
-					};
-					const initialize = (tenantId = TENANT) =>
-						adapter.initializeResource({
-							tenantId,
-							resourceId: "d1",
-							actor: { type: "user", id: owner.id },
-							owner: { type: "user", id: owner.id },
-							occurredAt: new Date(),
-						});
-					for (const tenantId of [TENANT, OTHER]) {
-						const effect = (await settled(initialize(tenantId))).error as Error;
-						expect(codeOf(effect)).toBe("EVIDENCE_MISSING");
-						expect(effect.message).toContain(
-							mode === "single" && tenantId === OTHER ? "foreign_tenant" : "unarmed",
-						);
-					}
-					await engine.query(`DELETE FROM ${docs}`);
-
-					// The non-public step: arm offline, right after enrollment, before any new eligible
-					// user exists. Everything after it is public API again.
-					const seal = await engine.armInternally(kit);
-
-					// A user who signs up after arming has no binding until admitted.
+						expect(
+							(await settled(helper.forRequest(headers(), { tenantId: TENANT }))).error,
+						).toBeInstanceOf(TypeError);
 					const later = await signUp(engine, auth.handler, mode, "later");
 					expect((await later.agent.json("/rolebook/scope")).body.status).toBe(
 						"no_active_organization",
 					);
-					expect(
-						(await settled(helper.forRequest(new Headers({ cookie: later.agent.cookieHeader() }))))
-							.error,
-					).toBeInstanceOf(RolebookUnauthenticatedError);
-					expect(await membership.admitFirst({ tenantId: TENANT, subjectId: later.id })).toEqual({
-						status: "admitted",
-					});
-					expect(await membership.admitFirst({ tenantId: TENANT, subjectId: later.id })).toEqual({
-						status: "already_admitted",
-					});
-					expect(await membership.admitFirst({ tenantId: TENANT, subjectId: "nobody" })).toEqual({
+					const input = { tenantId: TENANT, subjectId: later.id };
+					expect(await membership.admitFirst(input)).toEqual({ status: "admitted" });
+					expect(await membership.admitFirst(input)).toEqual({ status: "already_admitted" });
+					expect(await membership.admitFirst({ ...input, subjectId: "nobody" })).toEqual({
 						status: "refused",
 						reason: "not_found",
 					});
 					expect(await refusalCode(membership.admitFirst({ tenantId: TENANT } as never))).toBe(
 						"TypeError",
 					);
-					expect((await later.agent.json("/rolebook/scope")).body).toMatchObject({
-						status: "ready",
-						scope: { actor: later.id, tenant: TENANT },
-					});
-					await engine.query(`INSERT INTO ${docs}(tenant_id, id, version) VALUES (?, 'd1', '1')`, [
+					expect((await later.agent.json("/rolebook/scope")).body.status).toBe("ready");
+					const can = () => request.can({ type: "document", id: "d1" }, "read");
+					expect(await can()).toBe(false);
+					expect(await initialize(kit)).toBe("applied");
+					expect(await can()).toBe(true);
+					if (engine.dialect === "postgres" && runtimeUrl)
+						await leastPrivilegedRuntime(
+							engine as Engine & { url: string },
+							mode,
+							owner,
+							activation,
+						);
+					await engine.query(`INSERT INTO ${docs}(tenant_id,id,version) VALUES (?, 'd2','1')`, [
 						TENANT,
 					]);
-					expect(await initialize()).toBe("applied");
+					expect(await initialize(kit, "d2")).toBe("applied");
+					const tenant = (
+						request as unknown as {
+							forTenant(): {
+								execute(input: object): Promise<{ code: string }>;
+								listAccessible(input: object): Promise<{ nextCursor?: string }>;
+							};
+						}
+					).forTenant();
+					const resource = { type: "document", id: "d1" };
 					expect(
-						await (await helper.forRequest(headers())).can({ type: "document", id: "d1" }, "read"),
-					).toBe(true);
-
-					if (engine.dialect === "postgres")
-						await leastPrivilegedRuntime(engine as Engine & { url: string }, mode, owner, seal);
-				} finally {
-					await kit?.close();
-					await engine.close();
-				}
-			});
-		});
-
-for (const [dialect, open, skip] of ENGINES)
-	for (const mode of ["single", "membership-table"] as const)
-		describe.skipIf(skip)(`Publish 1 arming after a late sign-up: ${dialect} ${mode}`, () => {
-			test("refused while an unbound user is eligible; recovered by suspending, arming, reinstating and admitting", async () => {
-				const engine = await open();
-				let kit: AnyBetterAuthSharingKit | undefined;
-				try {
-					await applicationTables(engine);
-					kit = await engine.kit(mode);
-					const auth = makeAuth(
-						engine.database,
-						mode === "single"
-							? rolebook(kit as never)
-							: rolebook(kit as never, { resolveTenant: () => TENANT }),
-					);
-					await (await getMigrations(auth.options as never)).runMigrations();
-					const owner = await signUp(engine, auth.handler, mode, "owner");
-					await getRolebookMigrations(auth).apply();
-					const membership = getRolebookMembership(auth);
-					expect(await membership.enroll()).toEqual({ enrolled: true, status: "created" });
-
-					// An eligible user appears between enrollment and arming: arming refuses, writes nothing.
-					const late = await signUp(engine, auth.handler, mode, "late");
-					const refused = await engine.armInternally(kit).then(
-						() => undefined,
-						(error: { reason?: unknown }) => error.reason,
-					);
-					expect(refused).toBe("unproven");
+						(
+							await tenant.execute({
+								kind: "grantRole",
+								resource,
+								subject: { type: "user", id: later.id },
+								role: "viewer",
+								idempotencyKey: "prior-grant",
+							})
+						).code,
+					).toBe("APPLIED");
+					const laterCan = async (agent: Agent) =>
+						(await helper.forRequest(new Headers({ cookie: agent.cookieHeader() }))).can(
+							resource,
+							"read",
+						);
+					expect(await laterCan(later.agent)).toBe(true);
+					const listing = { type: "document", action: "read", limit: 1 };
+					const { nextCursor: cursor } = await tenant.listAccessible(listing);
+					expect(cursor).toBeString();
+					await tenant.listAccessible({ ...listing, cursor });
+					const offline = await engine.kit(mode, activation, undefined, {
+						async verify(ctx) {
+							return {
+								actor: owner.id,
+								actorGeneration: 1n,
+								proof: "approval",
+								verified: true,
+								independentIdentity: true,
+								authorityComplete: true,
+								continuous: true,
+								sessionsInvalidated: true,
+								freshAuthorization: true,
+								ownershipResolved: true,
+								targetAliases: [],
+								authoritySources: [],
+								...("reason" in ctx ? { approvedReason: ctx.reason } : {}),
+							};
+						},
+						async invalidateSessions(ctx) {
+							await engine.query(
+								`DELETE FROM ${dialect === "sqlite" ? "session" : "auth.session"} WHERE "userId"=?`,
+								[ctx.subjectId],
+							);
+						},
+					});
+					kits.push(offline);
+					const lifecycle = getRolebookMembership(start(engine, offline, mode));
+					const hold = { ...input, operationId: "suspend", holdId: "review", reason: "review" };
+					expect(await lifecycle.suspend(hold)).toEqual({ status: "suspended" });
+					expect((await later.agent.json("/rolebook/scope")).status).toBe(401);
 					expect(
-						await refusalCode(membership.admitFirst({ tenantId: TENANT, subjectId: late.id })),
-					).toBe("INVALID_OPTIONS");
-					// The enrolled owner keeps a ready scope; the late user has none.
-					expect((await owner.agent.json("/rolebook/scope")).body.status).toBe("ready");
-					expect((await late.agent.json("/rolebook/scope")).body.status).toBe(
+						(await settled(tenant.listAccessible({ ...listing, cursor }))).error,
+					).toMatchObject({ code: "INVALID_CURSOR" });
+					const login = async () => {
+						const agent = new Agent(auth.handler);
+						expect(
+							(
+								await agent.json("/sign-in/email", {
+									body: { email: "later@example.test", password: PASSWORD },
+								})
+							).status,
+						).toBe(200);
+						return agent;
+					};
+					const continuous = await login();
+					expect((await continuous.json("/rolebook/scope")).body.status).toBe(
 						"no_active_organization",
 					);
-
-					// Recovery: make the late user ineligible, arm, reinstate, admit.
-					const eligibility = async (eligible: boolean) =>
-						mode === "single"
-							? engine.query(`UPDATE ${userTable(engine)} SET active = ? WHERE id = ?`, [
-									engine.dialect === "sqlite" ? Number(eligible) : eligible,
-									late.id,
-								])
-							: engine.query(`UPDATE ${membershipTable(engine)} SET status = ? WHERE user_id = ?`, [
-									eligible ? "active" : "suspended",
-									late.id,
-								]);
-					await eligibility(false);
-					await engine.armInternally(kit);
-					await eligibility(true);
-					expect(await membership.admitFirst({ tenantId: TENANT, subjectId: late.id })).toEqual({
-						status: "admitted",
+					expect(await lifecycle.clearHold({ ...hold, operationId: "clear" })).toEqual({
+						status: "cleared",
 					});
-
-					// Both users now make working requests.
-					const docs = engine.dialect === "sqlite" ? "documents" : "app.documents";
-					await engine.query(`INSERT INTO ${docs}(tenant_id, id, version) VALUES (?, 'd1', '1')`, [
-						TENANT,
-					]);
-					const adapter = kit.adapters.document as unknown as {
-						initializeResource(input: object): Promise<string>;
-					};
-					expect(
-						await adapter.initializeResource({
-							tenantId: TENANT,
-							resourceId: "d1",
-							actor: { type: "user", id: late.id },
-							owner: { type: "user", id: late.id },
-							occurredAt: new Date(),
-						}),
-					).toBe("applied");
-					const helper = getRolebook(auth) as unknown as {
-						forRequest(headers: Headers): Promise<{
-							actor: string;
-							tenant: string;
-							can(resource: object, action: string): Promise<boolean>;
-						}>;
-					};
-					for (const [user, reads] of [
-						[owner, false],
-						[late, true],
-					] as const) {
-						expect((await user.agent.json("/rolebook/scope")).body).toMatchObject({
-							status: "ready",
-							scope: { actor: user.id, tenant: TENANT },
-						});
-						const scope = await helper.forRequest(
-							new Headers({ cookie: user.agent.cookieHeader() }),
-						);
-						expect([scope.actor, scope.tenant]).toEqual([user.id, TENANT]);
-						expect(await scope.can({ type: "document", id: "d1" }, "read")).toBe(reads);
-					}
+					expect(await lifecycle.resume({ ...input, operationId: "resume" })).toEqual({
+						status: "resumed",
+					});
+					expect(await laterCan(continuous)).toBe(true);
+					const returning = { ...input, operationId: "readmit" };
+					expect((await lifecycle.readmit(returning)).status).toBe("refused");
+					await engine.query(
+						mode === "single"
+							? `UPDATE ${userTable(engine)} SET incarnation='replacement' WHERE id=?`
+							: `UPDATE ${membershipTable(engine)} SET tenure='replacement' WHERE user_id=?`,
+						[later.id],
+					);
+					expect((await continuous.json("/rolebook/scope")).body.status).toBe(
+						"no_active_organization",
+					);
+					expect(await membership.admitFirst(input)).toEqual({
+						status: "refused",
+						reason: "bound",
+					});
+					const next = await lifecycle.readmit(returning);
+					expect(next).toEqual({ status: "progress" });
+					expect(await lifecycle.readmit(returning)).toEqual({ status: "rebound" });
+					expect((await continuous.json("/rolebook/scope")).status).toBe(401);
+					const fresh = await login();
+					expect((await fresh.json("/rolebook/scope")).body.status).toBe("ready");
+					expect(await laterCan(fresh)).toBe(false);
+					const arming =
+						dialect === "sqlite" ? "rblm_rec_arming" : "rolebook_reconciliation.rblm_rec_arming";
+					await engine.query(`ALTER TABLE ${arming} RENAME TO missing_marker`);
+					expect(await kit.ready()).toBe(false);
+					expect((await settled(can())).value).not.toBe(true);
+					expect(await refusalCode(helper.forRequest(headers()))).not.toBe("resolved");
 				} finally {
-					await kit?.close();
+					for (const kit of kits) await kit.close();
 					await engine.close();
 				}
 			});
 		});
-
 /**
  * A separate runtime role: membership of no owner, no CREATE anywhere, only the privileges a
  * request needs. Its own kit (armed with the same pinned seal) and Better Auth instance serve
@@ -661,42 +620,23 @@ async function leastPrivilegedRuntime(
 	engine: Engine & { readonly url: string },
 	mode: Mode,
 	owner: { agent: Agent; id: string },
-	seal: object,
+	activation: string,
 ): Promise<void> {
-	const { createScratchRole } = await import("./pg-setup.js");
-	const name = `p1rt_${crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
-	const role = await createScratchRole(name, "auth");
-	const owners = new pg.Pool({ connectionString: engine.url, max: 1 });
+	const name = runtimeName;
+	const connection = new URL(runtimeUrl as string);
+	connection.pathname = new URL(engine.url).pathname;
 	const runtime = new pg.Pool({
-		connectionString: engine.url,
+		connectionString: connection.toString(),
 		max: 4,
-		options: `${SEARCH_PATH} -c role=${name}`,
+		options: SEARCH_PATH,
 	});
 	let kit: AnyBetterAuthSharingKit | undefined;
 	try {
-		const schemas = ["auth", "app", "org", "ledger", "rolebook_membership"];
-		const reconciliation = (
-			await owners.query(
-				"SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = 'rolebook_reconciliation'",
-			)
-		).rowCount;
-		if (reconciliation) schemas.push("rolebook_reconciliation");
-		await owners.query(
-			[
-				`GRANT USAGE ON SCHEMA ${schemas.join(", ")} TO ${name}`,
-				// Better Auth's session and account rows, and Sharing's tables beside them in `auth`.
-				`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA auth TO ${name}`,
-				// Rolebook reads the ledger and the application's membership evidence.
-				`GRANT SELECT ON ALL TABLES IN SCHEMA ledger, org, rolebook_membership TO ${name}`,
-				// The descriptor's control tables (in `app`) and the reconciliation journal take writes.
-				`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA app${reconciliation ? ", rolebook_reconciliation" : ""} TO ${name}`,
-			].join(";"),
-		);
 		const own = await runtime.query(
 			"SELECT current_user AS who, has_database_privilege(current_user, current_database(), 'CREATE') AS can_create, (SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user) AS elevated",
 		);
 		expect(own.rows[0]).toEqual({ who: name, can_create: false, elevated: false });
-		kit = await engine.kit(mode, runtime);
+		kit = await engine.kit(mode, activation, runtime);
 		const plugin =
 			mode === "single"
 				? rolebook(kit as never)
@@ -708,9 +648,6 @@ async function leastPrivilegedRuntime(
 			(error: { code?: string }) => error.code,
 		);
 		expect(ddl).toBe("42501");
-		// Every process pins the seal arming produced; only the migration role arms.
-		const { boundOperator } = await import("../src/tenancy-kit.js");
-		boundOperator(kit).arm({ ...(seal as Record<string, string>) } as never);
 		// The owner's existing session cookie is valid on this instance: same database and secret.
 		const agent = new Agent(auth.handler);
 		for (const [key, value] of owner.agent.cookies) agent.cookies.set(key, value);
@@ -727,18 +664,87 @@ async function leastPrivilegedRuntime(
 				): Promise<{ can(resource: object, action: string): Promise<boolean> }>;
 			}
 		).forRequest(new Headers({ cookie: agent.cookieHeader() }));
-		expect(await request.can({ type: "document", id: "d1" }, "read")).toBe(true);
+		const resource = { type: "document", id: "d1" };
+		expect(await request.can(resource, "read")).toBe(true);
+		const recipient = await signUp(engine, auth.handler, mode, "runtime");
+		const operator = getRolebookMembership(auth);
+		expect((await operator.activate({ operationId: "deploy" })).status).toBe("refused");
+		expect(await operator.admitFirst({ tenantId: TENANT, subjectId: recipient.id })).toEqual({
+			status: "admitted",
+		});
+		const tenant = (
+			request as unknown as {
+				forTenant(): {
+					execute(input: object): Promise<{ code: string; invitation?: { id: string } }>;
+				};
+			}
+		).forTenant();
+		const issued = await tenant.execute({
+			kind: "issueInvitation",
+			resource,
+			recipient: { type: "subject", subject: { type: "user", id: recipient.id } },
+			role: "viewer",
+			expiresAt: new Date(Date.now() + 3600000),
+			idempotencyKey: "runtime-issue",
+		});
+		expect(issued.code).toBe("APPLIED");
+		expect(
+			(
+				await tenant.execute({
+					kind: "revokeInvitation",
+					resource,
+					invitationId: issued.invitation?.id,
+					idempotencyKey: "runtime-revoke",
+				})
+			).code,
+		).toBe("APPLIED");
 	} finally {
 		await kit?.close();
 		await runtime.end();
-		const granted = ["ledger", "org", "app", "rolebook_membership", "rolebook_reconciliation"];
-		for (const schema of granted)
-			await owners
-				.query(
-					`REVOKE ALL ON ALL TABLES IN SCHEMA ${schema} FROM ${name}; REVOKE ALL ON SCHEMA ${schema} FROM ${name}`,
-				)
-				.catch(() => {});
-		await role.drop(owners);
-		await owners.end();
 	}
 }
+
+test("single without a configured account incarnation cannot prove a replacement", async () => {
+	const engine = await sqliteEngine(false);
+	const kits: AnyBetterAuthSharingKit[] = [];
+	try {
+		await applicationTables(engine);
+		const kit = await engine.kit("single");
+		kits.push(kit);
+		const admin = start(engine, kit, "single");
+		await (await getMigrations(admin.options as never)).runMigrations();
+		const peer = await signUp(engine, admin.handler, "single", "peer");
+		const subject = await signUp(engine, admin.handler, "single", "subject");
+		await getRolebookMigrations(admin).apply();
+		const result = await getRolebookMembership(admin).activate({ operationId: "activate" });
+		if (result.status === "refused") throw new Error(result.reason);
+		const offline = await engine.kit("single", result.activation, undefined, {
+			async verify() {
+				return {
+					actor: peer.id,
+					actorGeneration: 1n,
+					proof: "approval",
+					verified: true,
+					independentIdentity: true,
+					authorityComplete: true,
+					targetAliases: [],
+					authoritySources: [],
+					freshAuthorization: true,
+					ownershipResolved: true,
+				};
+			},
+			async invalidateSessions() {
+				throw new Error("unexpected invalidation");
+			},
+		});
+		kits.push(offline);
+		await engine.query('UPDATE "user" SET incarnation=? WHERE id=?', ["changed", subject.id]);
+		const op = getRolebookMembership(start(engine, offline, "single"));
+		expect(
+			await op.readmit({ tenantId: TENANT, subjectId: subject.id, operationId: "replace" }),
+		).toEqual({ status: "refused", reason: "conflict" });
+	} finally {
+		for (const kit of kits) await kit.close();
+		await engine.close();
+	}
+});

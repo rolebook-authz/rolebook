@@ -31,10 +31,16 @@ interface Subject extends Pair {
 	readonly live: Pair | undefined;
 }
 
-async function participants(s: Session, m: Mandate, write: boolean) {
+export async function participants(
+	s: Session,
+	m: Pick<Mandate, "tenantId" | "subjectId" | "actor" | "actorGeneration"> &
+		Partial<Pick<Mandate, "intent">> & { oldM: string | null; oldU: string | null },
+	write: boolean,
+	suspensionOnly = false,
+) {
 	const { q, rec, c } = s;
 	const { tenantId: t, subjectId: id, actor } = m;
-	const ids = [...new Set([id, actor])].sort(bytes);
+	const ids = suspensionOnly ? [id] : [id, actor].sort(bytes);
 	requireFact(actor !== id, "authorization_required");
 	const counter = one(
 		await q(
@@ -152,7 +158,7 @@ async function participants(s: Session, m: Mandate, write: boolean) {
 	return { target: subjects.get(id) as Subject, revision };
 }
 
-export async function inspectJob(s: Session, m: Mandate, phase: Phase) {
+export async function inspectJob(s: Session, m: Mandate, phase: Phase, readmission = false) {
 	const { target: v, revision } = await participants(s, m, phase !== "step");
 	const { q, rec } = s;
 	const { tenantId: t, subjectId: id, operationId: op, expectedGeneration: g, intent } = m;
@@ -230,7 +236,14 @@ export async function inspectJob(s: Session, m: Mandate, phase: Phase) {
 			return { done: true } as const;
 		}
 		requireFact(v.state === "reconciling" && job.rev === "1");
-	} else requireFact(phase === "start" && (prior || v.state === origin), "conflict");
+	} else
+		requireFact(
+			phase === "start" &&
+				(prior ||
+					v.state === origin ||
+					(readmission && v.state === "suspended" && intent === "replace")),
+			"conflict",
+		);
 	if (intent === "rejoin") {
 		one(
 			await q(
@@ -347,7 +360,7 @@ async function transition(s: Session, m: Mandate, p: Pending, finish: boolean) {
 			"conflict",
 		);
 	} else {
-		const old = finish ? "reconciling" : p.origin;
+		const old = finish ? "reconciling" : v.state === "suspended" ? "suspended" : p.origin;
 		const updated = s.textColumns(["state"], incarnations);
 		const row = one(
 			await updated.query(

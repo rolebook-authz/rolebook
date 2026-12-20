@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { types } from "node:util";
 import { ConsistencyUnavailableError } from "@rolebook/sharing";
 import type { QueryExecutor } from "./directory.js";
+import { activateEnrollment, type ActivationResult } from "./membership-activation-plan.js";
 import { type CapturedBinding, captureBinding, elements } from "./membership-binding-config.js";
 import { planDeploymentAnchor } from "./membership-deployment-anchor-plan.js";
 import type {
@@ -35,6 +36,7 @@ import { sqliteEnrollment } from "./membership-enrollment-sqlite.js";
  * trusted connection at construction, then only tickets and requests.
  */
 import type { MembershipEnroller, MembershipEnrollment } from "./membership-enrollment.js";
+import type { ReconciliationSeal } from "./tenancy-contract.js";
 
 import type {
 	BindingPgClient,
@@ -65,6 +67,7 @@ import {
 	wellFormed,
 } from "./membership-evidence.js";
 import { planSchemaInspection } from "./membership-inspection-checks.js";
+import type { InspectionQuery } from "./membership-inspection-sqlite-metadata.js";
 import type {
 	InspectionSqliteDatabase,
 	MembershipSchemaInspector,
@@ -1808,6 +1811,75 @@ export function createMembershipLedgerMigrator(options: unknown): MembershipLedg
 	});
 }
 
+function enrollmentOwner<T>(
+	dialect: Dialect,
+	connection: BindingPgPool | InspectionSqliteDatabase,
+	what: string,
+	work: (query: InspectionQuery, taint: () => void) => Promise<T>,
+	finish: Finish<T>,
+): Promise<T> {
+	if (dialect === "postgres") {
+		const pool = connection as BindingPgPool;
+		requirePool(pool, what);
+		requireUnpipelined(pool, what);
+		return ownedPostgres(
+			pool,
+			what,
+			(raw, _healthy, taint) =>
+				work(async (sql, values) => answerRows(await raw(sql, values)), taint),
+			finish,
+			"read committed",
+		);
+	}
+	const db = connection as InspectionSqliteDatabase;
+	const run = freshStatements(db, what);
+	return ownedSqlite(
+		db,
+		run,
+		(statement, ours) =>
+			work(
+				async (sql, values) => {
+					if (!ours()) throw new ConsistencyUnavailableError("dependency_unavailable");
+					const rows = statement(sql, values);
+					if (!ours()) throw new ConsistencyUnavailableError("dependency_unavailable");
+					return answerRows({ rows });
+				},
+				() => {},
+			),
+		finish,
+	);
+}
+
+export function createMembershipActivator(
+	options: BindingVerifierOptions,
+	context: Readonly<{ tables: ResolvedBetterAuthTables; dialect: Dialect }>,
+	bareUser = false,
+	runtimeRole?: string,
+) {
+	const c = captureBinding(options, context);
+	if (Reflect.ownKeys(context).some((key) => key !== "dialect" && key !== "tables"))
+		invalid("Unknown membership activation context option");
+	const plan = planEnrollment(c, (pins) => verifierFor(c, pins), bareUser === true);
+	return Object.freeze({
+		dialect: c.dialect,
+		mode: c.source.mode,
+		async activate(
+			connection: BindingPgPool | InspectionSqliteDatabase,
+			operationId: string,
+			expected?: ReconciliationSeal,
+		): Promise<ActivationResult> {
+			const pinned = expected === undefined ? undefined : Object.freeze({ ...expected });
+			return enrollmentOwner<ActivationResult>(
+				c.dialect,
+				connection,
+				"membership activation",
+				(query, taint) => activateEnrollment(plan, query, taint, operationId, pinned, runtimeRole),
+				(result) => (result.status === "activated" ? "commit" : "rollback"),
+			);
+		},
+	});
+}
+
 /** A single captured configuration, a private facts reader and exactly one owner per attempt. */
 export function createMembershipEnroller(
 	options: BindingVerifierOptions,
@@ -1831,31 +1903,11 @@ export function createMembershipEnroller(
 			connection: BindingPgPool | InspectionSqliteDatabase,
 		): Promise<MembershipEnrollment> {
 			const what = "membership enrollment";
-			if (dialect === "postgres") {
-				const pool = connection as BindingPgPool;
-				requirePool(pool, what);
-				requireUnpipelined(pool, what);
-				return ownedPostgres(
-					pool,
-					what,
-					(raw, _healthy, taint) =>
-						pgEnroll(async (sql, values) => answerRows(await raw(sql, values)), taint),
-					finish,
-					"read committed",
-				);
-			}
-			const db = connection as InspectionSqliteDatabase;
-			const run = freshStatements(db, what);
-			return ownedSqlite(
-				db,
-				run,
-				(statement, ours) =>
-					sqliteEnroll(async (sql, values) => {
-						if (!ours()) throw new ConsistencyUnavailableError("dependency_unavailable");
-						const rows = statement(sql, values);
-						if (!ours()) throw new ConsistencyUnavailableError("dependency_unavailable");
-						return answerRows({ rows });
-					}),
+			return enrollmentOwner(
+				dialect,
+				connection,
+				what,
+				dialect === "postgres" ? pgEnroll : sqliteEnroll,
 				finish,
 			);
 		},

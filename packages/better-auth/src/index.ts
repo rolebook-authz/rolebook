@@ -2,7 +2,7 @@
  * `@rolebook/better-auth`: the Better Auth server plugin for Rolebook Sharing. Build the kit with
  * `createBetterAuthSharing()` before `betterAuth()`, register `rolebook(kit)`, and run
  * `getRolebookMigrations(auth).apply()` after Better Auth's own migration. A `single` or
- * `membership-table` kit is then enrolled with `getRolebookMembership(auth).enroll()`.
+ * `membership-table` kit is then activated with `getRolebookMembership(auth).activate({ operationId })`.
  */
 export {
 	type BetterAuthBindingExtras,
@@ -60,11 +60,20 @@ export {
 	type RolebookRequestOptions,
 	type RolebookRequestScope,
 } from "./helpers.js";
+export type {
+	RolebookLifecycleHooks,
+	RolebookLifecycleApproval,
+	RolebookLifecycleContext,
+	RolebookLifecycleInput,
+	RolebookHoldInput,
+	RolebookLifecycleResult,
+	RolebookMembershipLifecycle,
+} from "./tenancy-lifecycle-types.js";
 export { type MemberAccessRemoval, removeMemberAccess } from "./member-removal.js";
 export {
 	getRolebookMembership,
-	type RolebookEnrollmentRefusal,
-	type RolebookEnrollmentResult,
+	type RolebookActivationInput,
+	type RolebookActivationResult,
 	type RolebookFirstAdmissionInput,
 	type RolebookFirstAdmissionResult,
 	type RolebookMembership,

@@ -124,6 +124,9 @@ export type CapturedVerifierInput<D extends "postgres" | "sqlite"> = Readonly<{
 
 /** What every bound arm captures, whatever its dialect. */
 type CapturedBoundCommon = Readonly<{
+	activation: string | undefined;
+	runtimeRole: string | undefined;
+	lifecycle: Readonly<Record<string, unknown>> | undefined;
 	mode: "single" | "membership-table";
 	betterAuthTables: BetterAuthTables | undefined;
 	tables: ResolvedBetterAuthTables;
@@ -212,7 +215,14 @@ function noProxy(value: unknown, where: string): void {
 
 const MODES: ReadonlySet<string> = new Set(["organization", "single", "membership-table"]);
 /** Fields only a bound arm has: on the organization arm each is orphaned. */
-const BOUND_ONLY = ["deploymentId", "ledger", "catalog"] as const;
+const BOUND_ONLY = [
+	"deploymentId",
+	"ledger",
+	"catalog",
+	"activation",
+	"runtimeRole",
+	"lifecycle",
+] as const;
 const RETIRED_FAMILIES =
 	"the top-level families option is retired: families derive from definition.resources";
 const REFUSED_IN_BOUND: Readonly<Record<string, string>> = Object.freeze({
@@ -842,7 +852,15 @@ function discriminant(
 	if (descriptor.enumerable !== true) invalid("options.tenancy must be enumerable");
 	if (descriptor.value === undefined) return undefined;
 	if (descriptor.value === null) invalid("options.tenancy must not be null");
-	const record = plain(descriptor.value, "tenancy", ["mode", "tenantId", "membership", "user"]);
+	const record = plain(descriptor.value, "tenancy", [
+		"mode",
+		"tenantId",
+		"membership",
+		"user",
+		"activation",
+		"runtimeRole",
+		"lifecycle",
+	]);
 	const mode = record.mode;
 	if (typeof mode !== "string" || !MODES.has(mode))
 		invalid('tenancy.mode must be "organization", "single" or "membership-table"');
@@ -889,6 +907,27 @@ export function captureTenancyOptions(options: unknown): CapturedTenancyOptions 
 		throw error;
 	}
 	const tenancy = captureTenancy(found.record, dialect);
+	const { activation, runtimeRole, lifecycle } = found.record;
+	if ("activation" in found.record && typeof activation !== "string")
+		invalid("tenancy.activation must be a string");
+	if (
+		"runtimeRole" in found.record &&
+		(dialect !== "postgres" ||
+			typeof runtimeRole !== "string" ||
+			!/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(runtimeRole) ||
+			runtimeRole.toLowerCase() === "public")
+	)
+		invalid("tenancy.runtimeRole must name a PostgreSQL runtime role");
+	const hooks =
+		"lifecycle" in found.record
+			? plain(lifecycle, "tenancy.lifecycle", ["verify", "invalidateSessions"])
+			: undefined;
+	if (hooks)
+		for (const method of ["verify", "invalidateSessions"]) {
+			const fn = hooks[method];
+			if (typeof fn !== "function" || isProxy(fn))
+				invalid(`tenancy.lifecycle.${method} must be a data method`);
+		}
 	if (root.deploymentId === undefined) invalid("deploymentId is required on a bound tenancy kit");
 	// Exactly the wire's rule, so the bound policy label input never refuses a captured deployment.
 	if (!isBoundDeploymentId(root.deploymentId))
@@ -996,6 +1035,9 @@ export function captureTenancyOptions(options: unknown): CapturedTenancyOptions 
 		context: Object.freeze({ tables, dialect }),
 	});
 	return Object.freeze({
+		activation,
+		runtimeRole,
+		lifecycle: hooks,
 		mode: tenancy.mode as "single" | "membership-table",
 		dialect,
 		storage,

@@ -10,13 +10,14 @@ operations from the Better Auth session: per-resource memberships, invitations a
 stored next to Better Auth in the same database: its built-in Kysely database on PostgreSQL or SQLite,
 [Drizzle on PostgreSQL](#set-up-on-postgresql-with-drizzle), or
 [Prisma on PostgreSQL](#set-up-on-postgresql-with-prisma). In both, the actor is the signed-in user
-and the tenant is the session's active organization, read from Better Auth's authoritative session;
-nothing in a request body, a client-side scope or a `customSession` projection selects them.
+and the default tenant is the session's active organization. Sharing also supports
+[single and membership-table tenancy](#single-and-membership-table-tenancy) on built-in storage.
+Nothing in a request body, a client-side scope or a `customSession` projection selects them.
 
 | Entry | Use |
 | --- | --- |
 | `@rolebook/better-auth/core` | Server: `createBetterAuthCoreBinding`, `buildBetterAuthBindInput`, `parseBetterAuthMemberRoles` for Rolebook Core without Sharing |
-| `@rolebook/better-auth` | Server: `createBetterAuthSharing`, `rolebook`, `getRolebook`, `getRolebookMigrations`, and everything in `/core` |
+| `@rolebook/better-auth` | Server: `createBetterAuthSharing`, `rolebook`, `getRolebook`, `getRolebookMembership`, `getRolebookMigrations`, and everything in `/core` |
 | `@rolebook/better-auth/postgres` | Server only: `createPostgresBetterAuthSharing`, the PostgreSQL-bound kit factory with `PostgresSharingAdapter` adapters |
 | `@rolebook/better-auth/sqlite` | Server only: `createSqliteBetterAuthSharing`, the SQLite-bound kit factory with `SqliteSharingAdapter` adapters |
 | `@rolebook/better-auth/drizzle` | Server only: `createDrizzlePostgresAuthBinding`, Better Auth's Drizzle adapter on PostgreSQL, and `createDrizzleBetterAuthSharing`, the Sharing kit factory for it |
@@ -28,8 +29,8 @@ nothing in a request body, a client-side scope or a `customSession` projection s
   `@rolebook/better-auth` and the other `@rolebook/*` packages are on npm. The npm package named `rolebook` is an unrelated project, so do not install it.
 </InstallNote>
 
-Every entry needs `better-auth` `>=1.7.14 <1.8` with the organization plugin and server-side
-sessions, and `@rolebook/core`. The `/core` entry needs nothing else. The Sharing entries also need
+Every entry needs `better-auth` `>=1.7.14 <1.8` with server-side sessions and `@rolebook/core`.
+Use the organization plugin for the Core binding and organization kits. The `/core` entry needs nothing else. The Sharing entries also need
 the mandatory `@rolebook/sharing` peer and the SQL adapter the application uses
 (`@rolebook/sharing-postgres` `^1.2.0`, the first release whose policy-store migrations take a schema,
 which lists the eight policy-store tables, whose migrations declare the relations the Drizzle and
@@ -387,7 +388,7 @@ A missing session is still `401`, and no active organization is still `no_active
 `RolebookConfigurationError` code: an adapter-backed database or a Better Auth without its built-in
 Kysely database (`ADAPTER_UNSUPPORTED`; the message names `createDrizzleBetterAuthSharing()` or
 `createPrismaBetterAuthSharing()` when the database is a Drizzle or Prisma binding's), stateless sessions (`STATELESS_SESSIONS_UNSUPPORTED`), a database
-object other than the kit's (`DATABASE_MISMATCH`), a missing organization plugin
+object other than the kit's (`DATABASE_MISMATCH`), a missing organization plugin in organization mode
 (`ORGANIZATION_PLUGIN_REQUIRED`), while member-removal cleanup is on more than one organization
 plugin or plugins with which Better Auth would not run the organization plugin's own handler for
 `/organization/remove-member` or `/organization/leave` (`BETTER_AUTH_INCOMPATIBLE`, see
@@ -553,7 +554,7 @@ value) are `ADAPTER_UNSUPPORTED`: with joins on, Better Auth's Drizzle adapter r
 user through `db.query`, keyed by the schema given to `drizzle()`, while it writes and deletes
 sessions through the binding's `schema`. If the two map `session` to different tables, a session
 revoked in one could still be read from the other. Leave `joins` unset; Better Auth then joins in
-separate queries through the binding's schema. As on every kit, a missing organization plugin is
+separate queries through the binding's schema. As on other organization kits, a missing organization plugin is
 `ORGANIZATION_PLUGIN_REQUIRED`, more than one organization plugin or plugins with which Better Auth
 would not run the organization plugin's own member-removal handlers are `BETTER_AUTH_INCOMPATIBLE`
 while member-removal cleanup is on (see [Member removal](#member-removal)), and a Better Auth model
@@ -961,11 +962,20 @@ Without Better Auth's organization plugin, a kit can take its tenants from your 
 tenant and user columns, a `tenure` column whose value changes whenever a membership is ended and
 started again, and an optional eligibility check. `user.incarnation` names a user column that changes
 when an account is replaced, and `user.eligibility` an equality check on the user row. These kits run
-on the built-in PostgreSQL and SQLite storage only; `/drizzle` and `/prisma` stay organization-only.
+on the built-in PostgreSQL and Bun SQLite storage only; `/drizzle` and `/prisma` stay organization-only.
 
-```ts
+### Activate once, then start the server
+
+Prepare the membership and resource tables and run Better Auth's migrations. Leave resource
+and Sharing tables empty. Use a stable deployment ID and ledger names. In this example the
+application supplies two trusted server callbacks, described under [Returning members](#returning-members).
+For one tenant, replace the tenancy options with `{ mode: "single", tenantId: "acme", lifecycle }`
+plus the runtime marker, and register `rolebook(kit)` without a resolver.
+
+```ts group=bound-tenancy
 import { Database } from "bun:sqlite";
 import {
+  type RolebookLifecycleHooks,
   getRolebook,
   getRolebookMembership,
   getRolebookMigrations,
@@ -982,32 +992,79 @@ declare const sharing: Pick<
 declare function activeWorkspaceOf(userId: string): Promise<string | undefined>;
 
 const database = new Database("/srv/app/data/app.db"); // configured as in "Set up on SQLite"
-const kit = await createSqliteBetterAuthSharing({
-  ...sharing,
-  storage: { dialect: "sqlite", database },
-  deploymentId: "app-production",
-  ledger: { deployment: "rb_deployment", families: "rb_family", bindings: "rb_binding" },
-  catalog: {},
-  tenancy: {
-    mode: "membership-table",
-    membership: {
-      table: "membership",
-      tenant: "workspace_id",
-      subject: "user_id",
-      tenure: "joined_at",
-      eligibility: { column: "status", equals: "active" },
-    },
-  },
-});
-export const auth = betterAuth({
-  database,
-  plugins: [rolebook(kit, { resolveTenant: ({ actor }) => activeWorkspaceOf(actor) })],
-});
+declare const verifyApproval: RolebookLifecycleHooks["verify"];
+declare const revokePriorSessions: RolebookLifecycleHooks["invalidateSessions"];
+const lifecycle: RolebookLifecycleHooks = {
+  verify: verifyApproval,
+  invalidateSessions: revokePriorSessions,
+};
 
-// After your own tables and Better Auth's migrations:
-await getRolebookMigrations(auth).apply();
-const enrollment = await getRolebookMembership(auth).enroll();
-if (!enrollment.enrolled) throw new Error(`enrollment refused: ${enrollment.reason}`);
+async function buildServer(activation?: string) {
+  const kit = await createSqliteBetterAuthSharing({
+    ...sharing,
+    storage: { dialect: "sqlite", database },
+    deploymentId: "app-production",
+    ledger: { deployment: "rb_deployment", families: "rb_family", bindings: "rb_binding" },
+    catalog: {},
+    tenancy: {
+      mode: "membership-table",
+      ...(activation === undefined ? {} : { activation }),
+      lifecycle,
+      membership: {
+        table: "membership",
+        tenant: "workspace_id",
+        subject: "user_id",
+        tenure: "tenure_id",
+        eligibility: { column: "status", equals: "active" },
+      },
+    },
+  });
+  const auth = betterAuth({
+    database,
+    plugins: [rolebook(kit, { resolveTenant: ({ actor }) => activeWorkspaceOf(actor) })],
+  });
+  return { auth, kit };
+}
+```
+
+Run this **operator step** offline, after migrations and before accepting traffic. Keep its
+operation ID in the deployment record. Store the returned versioned string intact in trusted
+configuration independent of the database. Keep the helper and marker off the client. Run all membership jobs outside admitted requests
+and Sharing transactions.
+
+```ts group=bound-tenancy
+declare function saveActivation(marker: string): Promise<void>;
+
+async function bootstrap(operationId: string) {
+  const { auth, kit } = await buildServer();
+  try {
+    await getRolebookMigrations(auth).apply();
+    const result = await getRolebookMembership(auth).activate({ operationId });
+    if (result.status === "refused") throw new Error(result.reason);
+    await saveActivation(result.activation);
+  } finally {
+    await kit.close();
+  }
+}
+```
+
+`apply()` prepares Sharing. Only `activate()` creates the membership ledger, binds eligible users
+and records the activation in one bounded transaction. A refusal leaves no partial activation.
+For example, `state_nonempty` means resource or Sharing rows already exist, and `batch_limit`
+means the source or evidence exceeds the bootstrap budget (at most 100,000 keys and 64 MiB).
+If the response or configuration write is lost, retry the exact operation with the same ID,
+database, deployment, configuration and operator. A verified retry returns `already_activated`
+with the same marker. Investigate a mismatch instead of generating another ID.
+
+Construct a **new kit** at server startup with the saved `tenancy.activation`. No migration,
+startup, sign-in or request activates a deployment. A malformed marker fails construction with
+`INVALID_OPTIONS`. A missing marker or one that does not match the database prevents readiness,
+reads and permission checks, writes and first admissions. Never recover a marker by trusting
+the database at startup.
+
+```ts group=bound-tenancy
+declare function loadActivation(): Promise<string>;
+const { auth } = await buildServer(await loadActivation());
 
 export async function readInWorkspace(request: Request, workspaceId: string) {
   const scope = await getRolebook(auth).forRequest(request.headers, { tenantId: workspaceId });
@@ -1015,37 +1072,111 @@ export async function readInWorkspace(request: Request, workspaceId: string) {
 }
 ```
 
-Set-up order on an empty database: your membership and resource tables, the kit,
-`betterAuth()`, Better Auth's migrations, `getRolebookMigrations(auth).apply()`, then
-`getRolebookMembership(auth).enroll()`.
+**Restores and moves.** A backup can contain the same marker and older access decisions.
+Serving a restored or moved database with that marker is unsupported. Keep it offline until
+you independently rotate the marker, invalidate pre-restore sessions and reconcile every grant
+and revocation since the backup. Retrying activation does not rotate a marker.
 
-- `apply()` creates Sharing's tables; `enroll()` creates the ledger tables named in `ledger` and binds
-  every user who is eligible at that moment. It answers `{ enrolled: true, status: "created" }`, then
-  `already_enrolled` on every later call, which changes nothing. A refusal writes nothing and names its
-  reason (see [`RolebookEnrollmentRefusal`](#rolebookenrollmentrefusal)).
-- In this release the resource tables and Sharing's tables must be empty when you enroll: rows in
-  either make `enroll()` refuse with `state_nonempty`.
-- Until enrollment, `GET /rolebook/scope` answers `503 SHARING_SCHEMA_UNAVAILABLE`, the
-  internal-error hook reports that the Sharing tables are missing, and `forRequest()` rejects.
-- On PostgreSQL, Better Auth names its user table without a schema, and `apply()` creates Sharing's
-  tables the same way, so the kit's pool must resolve unqualified names to `betterAuthTables.schema`
-  first (for example `options: "-c search_path=auth,pg_catalog"` on the `pg` pool), and
-  `catalog.sharingSchema` must name that same schema. Otherwise `enroll()` refuses with
-  `schema_incompatible`.
+### PostgreSQL roles
 
-After enrollment, an enrolled user's `GET /rolebook/scope` is `ready` with their tenant, and
-`getRolebook(auth).forRequest(headers)` resolves for them. A user without a binding in the selected
-tenant gets `no_active_organization` from discovery and `RolebookUnauthenticatedError` from
-`forRequest()`. In `membership-table` mode, `forRequest(headers, { tenantId })` acts in that tenant for
-that call only, and `resolveTenant` selects the tenant otherwise; in `single` mode `forRequest()` takes
-no route and a second argument rejects with `TypeError`. A user who becomes eligible after enrollment
-needs `getRolebookMembership(auth).admitFirst({ tenantId, subjectId })`, which answers `admitted`, then
-`already_admitted`.
+Use the same schema for `betterAuthTables.schema` and `catalog.sharingSchema`. Both operator and
+runtime pools must resolve unqualified names there first. On PostgreSQL only, set
+`tenancy.runtimeRole` to the name of the restricted application role before activation. Omit
+it if no separate role is needed. The role must already exist, have no membership in the
+operator role and lack `SUPERUSER`, `CREATEROLE` and `BYPASSRLS`.
 
-A newly enrolled kit reads but refuses every write until it is armed: `initializeResource`, Sharing
-commands and lifecycle operations reject with `EVIDENCE_MISSING` (`unarmed`), `can()` answers from
-the empty state, and `admitFirst()` rejects with `INVALID_OPTIONS`. This release has no public
-command that arms a kit.
+Rolebook never infers a runtime role. After `apply()` and before activation, grant it schema
+`USAGE` for the application, resources, Sharing, controls and ledger, and `SELECT, UPDATE` on
+the user and membership source tables. Grant ordinary resource, Sharing and control permissions
+(`SELECT, INSERT, UPDATE, DELETE` on the tables the application manages) and the privileges
+Better Auth needs for its own operations. Remove default grants to other roles on new
+reconciliation tables before activation. Activation grants the following additional rights.
+
+| Objects | Runtime privileges |
+| --- | --- |
+| `rolebook_membership` and `rolebook_reconciliation` schemas | `USAGE` |
+| Deployment anchor, activation record, job, lifecycle, account and tenure claims | `SELECT` |
+| Deployment and family ledger tables, tenant counter | `SELECT, UPDATE` |
+| Binding ledger and account head | `SELECT, INSERT, UPDATE` |
+| History, action and invitation journal | `SELECT, INSERT` |
+| Invitation journal | `UPDATE` on `settlement` only |
+| Account claims with `user.incarnation` | `INSERT` |
+| Tenure claims and tenant counter in membership-table mode | `INSERT` |
+
+Activation records protected permissions, including read grants. Changing them later invalidates
+verification. Unrelated tables are outside this check. Use the runtime role for ordinary Sharing,
+including invitation journaling, and `admitFirst()`. Run lifecycle commands, including `readmit()`,
+on a separate offline operator kit with the saved activation and independent approval hooks.
+Keep operator credentials out of the request server. A deployment credential proves no approval.
+
+### First admission
+
+Use `getRolebookMembership(auth)` only in trusted server jobs. When a user first becomes eligible
+after activation, call `await getRolebookMembership(auth).admitFirst({ tenantId, subjectId })`
+with authoritative IDs. Expect `admitted` or `already_admitted`. Investigate a refusal. This
+operation cannot restore a previous membership.
+
+For an active binding, scope discovery returns `ready`. Without a binding in the selected tenant,
+discovery returns `no_active_organization` and `forRequest()` rejects with
+`RolebookUnauthenticatedError`. A workspace route selects a tenant for one call only. Otherwise
+`resolveTenant` chooses it. In single mode use `forRequest(headers)` without a second argument.
+
+### Returning members
+
+Uninterrupted active membership requires no approval. For changes, configure `tenancy.lifecycle`
+with `verify(context)` and `invalidateSessions(context)`. Implement these against authoritative
+server records. Never accept approval facts from a request. Return `null` from `verify` if any
+required evidence is missing. Invalidate all prior sessions idempotently and independently
+verify completion before attesting `sessionsInvalidated`.
+
+```ts group=bound-tenancy
+const members = getRolebookMembership(auth);
+const subject = { tenantId: "acme", subjectId: "user-42" };
+const hold = { ...subject, holdId: "case-812", reason: "security_review" };
+
+export function suspendForReview() {
+  return members.suspend({ ...hold, operationId: "case-812-suspend" });
+}
+
+export function clearReview() {
+  return members.clearHold({ ...hold, operationId: "case-812-clear" });
+}
+
+export function resumeContinuousMembership() {
+  return members.resume({ ...subject, operationId: "case-812-resume" });
+}
+
+export function admitNewTenure() {
+  return members.readmit({ ...subject, operationId: "case-812-readmit" });
+}
+```
+
+These are separate authorized jobs. Check each outcome before advancing. In PostgreSQL jobs,
+use the offline operator instance in place of the SQLite `auth` above.
+
+For each `verify` call, supply the verified `actor`, `actorGeneration`, stable `proof`, all
+`targetAliases` and transitive `authoritySources`. Attest `verified`, `independentIdentity` and
+`authorityComplete` only after verifying them. For a hold, return the exact `approvedReason`.
+An independently verified server operator can suspend even a sole user with `suspensionOnly: true`
+and its credential generation as `actorGeneration`. This authority can only block access.
+All other actions require an active independent peer. During resume and readmission, `verify`
+receives `action: "clearHold"` again for every cleared hold. Revalidate each original approver
+and return the same actor, generation, proof and approved reason.
+
+- Suspend immediately, even for an owner. Each independent reason needs its own durable hold.
+  Access stays blocked if session invalidation fails. Retry the same suspension to finish it.
+- Clear each hold separately. Require a verified, active peer authorized for that specific reason.
+  Check linked identities and the full chain of grants, sponsorship and delegation. Reject anyone
+  linked to the subject or deriving authority from them, even indirectly. If no independent peer
+  exists, recovery is unsupported and returns `authorization_required`.
+  Even a deployment operator cannot re-enable a sole user.
+- Resume only after every hold is cleared, previous sessions are provably invalidated and both
+  identity and membership have been continuous (`continuous` and `sessionsInvalidated`). Only still-valid grants apply.
+- For a new tenure or identity, require fresh authorization, explicitly resolve ownership and retire
+  the old grants before readmission. Verify `freshAuthorization` and `ownershipResolved`. Never reuse tenure or account incarnation values.
+- Use one stable operation ID per action. Retries must match the full state, including the deployment
+  and restore epoch, membership generation, identity, tenure, holds and approval evidence. Recheck
+  live authority on every attempt. Stop on conflict or refusal.
 
 ## Lifecycle on your database
 
@@ -1747,8 +1878,7 @@ adds. `kit.sharing` is typed by it, and so are `getRolebook(auth).forRequest()`'
 type AnyBetterAuthSharingKit = BetterAuthSharingKit<any, any>;
 ```
 
-A kit of any resource set. A kit's Sharing type is invariant in its resources, so APIs that accept
-every kit (`rolebook`, `removeMemberAccess`) take this.
+A kit of any resource set and tenancy mode. `removeMemberAccess` accepts only organization kits.
 
 ### `BetterAuthSharingStorage`
 
@@ -1762,6 +1892,9 @@ type BetterAuthSharingStorage = PostgresStorage | SqliteStorage;
 interface CreateBetterAuthSharingOptions<TResources extends BetterAuthSharingResources = BetterAuthSharingResources> {
   readonly tenancy?: {
     readonly mode: "organization";
+    activation?: never;
+    lifecycle?: never;
+    runtimeRole?: never;
   };
   readonly storage: BetterAuthSharingStorage;
   readonly betterAuthTables?: BetterAuthTables;
@@ -2185,7 +2318,9 @@ type CreateSqliteTenancyBetterAuthSharingOptions<TResources extends BetterAuthSh
     policy: CreateBetterAuthSharingOptions<TResources>["definition"]["policy"];
     resources: BetterAuthBoundResources<TResources>;
   }>;
-  tenancy: BetterAuthSingleTenancy | BetterAuthSqliteMembershipTableTenancy;
+  tenancy: (BetterAuthSingleTenancy | BetterAuthSqliteMembershipTableTenancy) & {
+    runtimeRole?: never;
+  };
   deploymentId: string;
   ledger: Readonly<Omit<BetterAuthMembershipLedger, "schema"> & {
     schema?: never;
@@ -2225,6 +2360,9 @@ type BetterAuthSingleTenancy = Readonly<{
   mode: "single";
   tenantId: string;
   user?: BetterAuthTenancyUser;
+  activation?: string;
+  lifecycle?: RolebookLifecycleHooks;
+  runtimeRole?: string;
   membership?: never;
 }>;
 ```
@@ -2238,6 +2376,9 @@ type BetterAuthMembershipTableTenancy = Readonly<{
   mode: "membership-table";
   tenantId?: never;
   user?: BetterAuthTenancyUser;
+  activation?: string;
+  lifecycle?: RolebookLifecycleHooks;
+  runtimeRole?: string;
   membership: Readonly<{
     schema?: string;
     table: string;
@@ -2258,6 +2399,9 @@ type BetterAuthSqliteMembershipTableTenancy = Readonly<{
   mode: "membership-table";
   tenantId?: never;
   user?: BetterAuthTenancyUser;
+  activation?: string;
+  lifecycle?: RolebookLifecycleHooks;
+  runtimeRole?: string;
   membership: Readonly<{
     schema?: never;
     table: string;
@@ -2304,7 +2448,7 @@ type BetterAuthMembershipLedger = Readonly<{
 }>;
 ```
 
-The names of the three ledger tables `enroll()` creates. `schema` is PostgreSQL only.
+The names of the three ledger tables `activate()` creates. `schema` is PostgreSQL only.
 
 ### `BetterAuthBoundTables`
 
@@ -2421,31 +2565,135 @@ The membership operations of an auth instance whose `rolebook()` plugin holds a 
 ### `RolebookMembership`
 
 ```ts api="@rolebook/better-auth"
-interface RolebookMembership {
-  enroll(): Promise<RolebookEnrollmentResult>;
+interface RolebookMembership extends RolebookMembershipLifecycle {
+  activate(input: RolebookActivationInput): Promise<RolebookActivationResult>;
   admitFirst(input: RolebookFirstAdmissionInput): Promise<RolebookFirstAdmissionResult>;
 }
 ```
 
-`enroll()` and `admitFirst()`. See [Single and membership-table tenancy](#single-and-membership-table-tenancy).
+Server-only operations for [activation, admission and returning members](#single-and-membership-table-tenancy).
 
-### `RolebookEnrollmentResult`
-
-```ts api="@rolebook/better-auth"
-type RolebookEnrollmentResult = BoundEnrollment;
-```
-
-`enroll()`'s answer. `created` writes the ledger and the bindings of every user eligible at that moment; `already_enrolled` changes nothing.
-
-### `RolebookEnrollmentRefusal`
+### `RolebookActivationInput`
 
 ```ts api="@rolebook/better-auth"
-type RolebookEnrollmentRefusal = Extract<BoundEnrollment, {
-  enrolled: false;
-}>["reason"];
+interface RolebookActivationInput {
+  readonly operationId: string;
+}
 ```
 
-Why `enroll()` refused: `boundary_unproven`, `anchor_mismatch`, `ledger_partial`, `ledger_incompatible`, `schema_incompatible`, `privilege_missing`, `catalog_mismatch`, `unsupported_state`, `state_nonempty` (a resource table or a Sharing table has rows), `source_invalid`, `batch_limit` or `enrollment_mismatch`. A refusal writes nothing.
+Use one durable operation ID for the bootstrap and all its retries.
+
+### `RolebookActivationResult`
+
+```ts api="@rolebook/better-auth"
+type RolebookActivationResult = Readonly<{
+  status: "activated" | "already_activated";
+  activation: string;
+}> | Readonly<{
+  status: "refused";
+  reason: string;
+}>;
+```
+
+Persist `activation` on either success. A refusal reports the reason and commits no activation.
+
+### `RolebookMembershipLifecycle`
+
+```ts api="@rolebook/better-auth"
+interface RolebookMembershipLifecycle {
+  suspend(input: RolebookHoldInput): Promise<RolebookLifecycleResult>;
+  clearHold(input: RolebookHoldInput): Promise<RolebookLifecycleResult>;
+  resume(input: RolebookLifecycleInput): Promise<RolebookLifecycleResult>;
+  readmit(input: RolebookLifecycleInput): Promise<RolebookLifecycleResult>;
+}
+```
+
+Call these methods directly on `getRolebookMembership(auth)`. See [Returning members](#returning-members).
+
+### `RolebookLifecycleHooks`
+
+```ts api="@rolebook/better-auth"
+interface RolebookLifecycleHooks {
+  verify(context: RolebookLifecycleContext): Promise<RolebookLifecycleApproval | null>;
+  invalidateSessions(context: RolebookLifecycleContext): Promise<void>;
+}
+```
+
+Supply both callbacks in `tenancy.lifecycle`. Verify live authority on every invocation, including rechecks. Make session invalidation idempotent for each operation.
+
+### `RolebookLifecycleApproval`
+
+```ts api="@rolebook/better-auth"
+interface RolebookLifecycleApproval {
+  readonly actor: string;
+  readonly actorGeneration: bigint;
+  readonly proof: string;
+  readonly verified: true;
+  readonly independentIdentity: true;
+  readonly authorityComplete: true;
+  readonly targetAliases: readonly string[];
+  readonly authoritySources: readonly string[];
+  readonly suspensionOnly?: true;
+  readonly approvedReason?: string;
+  readonly sessionsInvalidated?: true;
+  readonly continuous?: true;
+  readonly freshAuthorization?: true;
+  readonly ownershipResolved?: true;
+}
+```
+
+Evidence from a trusted server verifier for this transition. Include the complete authority chain and linked identities. See [Returning members](#returning-members) for the required attestations by action.
+
+### `RolebookLifecycleContext`
+
+```ts api="@rolebook/better-auth"
+type RolebookLifecycleContext = Request & Readonly<{
+  deploymentId: string;
+  restoreEpoch: string;
+  epoch: bigint;
+  holds: readonly Hold[];
+  expectedGeneration: bigint;
+  oldM: string | null;
+  oldU: string | null;
+  nextM: string | null;
+  nextU: string | null;
+}>;
+```
+
+The exact transition being verified. `oldM` and `nextM` describe the previous and current membership tenure, and `oldU` and `nextU` the account incarnation. Bind approval to the deployment, restore epoch, hold history and generation.
+
+### `RolebookLifecycleInput`
+
+```ts api="@rolebook/better-auth"
+type RolebookLifecycleInput = Readonly<{
+  tenantId: string;
+  subjectId: string;
+  operationId: string;
+}>;
+```
+
+The target tenant and user, plus an operation ID unique to the requested transition.
+
+### `RolebookHoldInput`
+
+```ts api="@rolebook/better-auth"
+type RolebookHoldInput = RolebookLifecycleInput & Readonly<{
+  holdId: string;
+  reason: string;
+}>;
+```
+
+Identify a hold by its own ID and use the same reason when clearing it.
+
+### `RolebookLifecycleResult`
+
+```ts api="@rolebook/better-auth"
+type RolebookLifecycleResult = Reconciliation | Readonly<{
+  status: "suspended" | "cleared" | "resumed" | "invalidation_pending";
+}>;
+```
+
+A suspension, clearance or resume returns `suspended`, `cleared` or `resumed`. On `invalidation_pending`, retry session invalidation through the same operation. Retry readmission on `progress` until `rebound`. An exact replay can return `already_applied`. Never treat `blocked`, `retired` or `refused` as admission.
 
 ### `RolebookFirstAdmissionInput`
 

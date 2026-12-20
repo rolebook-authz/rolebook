@@ -12,6 +12,7 @@ import type {
 	PostgresTableDescriptor,
 	SqliteTableDescriptor,
 } from "./storage-types.js";
+import type { RolebookLifecycleHooks } from "./tenancy-lifecycle-types.js";
 
 /** An exact, time-independent equality check on one column. */
 export type BetterAuthTenancyCheck = Readonly<{ column: string; equals: string | boolean }>;
@@ -25,6 +26,9 @@ export type BetterAuthSingleTenancy = Readonly<{
 	mode: "single";
 	tenantId: string;
 	user?: BetterAuthTenancyUser;
+	activation?: string;
+	lifecycle?: RolebookLifecycleHooks;
+	runtimeRole?: string;
 	membership?: never;
 }>;
 /** An application membership relation. `schema` is PostgreSQL only. */
@@ -32,6 +36,9 @@ export type BetterAuthMembershipTableTenancy = Readonly<{
 	mode: "membership-table";
 	tenantId?: never;
 	user?: BetterAuthTenancyUser;
+	activation?: string;
+	lifecycle?: RolebookLifecycleHooks;
+	runtimeRole?: string;
 	membership: Readonly<{
 		schema?: string;
 		table: string;
@@ -46,6 +53,9 @@ export type BetterAuthSqliteMembershipTableTenancy = Readonly<{
 	mode: "membership-table";
 	tenantId?: never;
 	user?: BetterAuthTenancyUser;
+	activation?: string;
+	lifecycle?: RolebookLifecycleHooks;
+	runtimeRole?: never;
 	membership: Readonly<{
 		schema?: never;
 		table: string;
@@ -131,7 +141,9 @@ export type CreateSqliteTenancyBetterAuthSharingOptions<
 			policy: CreateBetterAuthSharingOptions<TResources>["definition"]["policy"];
 			resources: BetterAuthBoundResources<TResources>;
 		}>;
-		tenancy: BetterAuthSingleTenancy | BetterAuthSqliteMembershipTableTenancy;
+		tenancy: (BetterAuthSingleTenancy | BetterAuthSqliteMembershipTableTenancy) & {
+			runtimeRole?: never;
+		};
 		deploymentId: string;
 		ledger: Readonly<Omit<BetterAuthMembershipLedger, "schema"> & { schema?: never }>;
 		catalog: { readonly sharingSchema?: never };
@@ -157,7 +169,12 @@ export type CreateSqliteTenancyBetterAuthSharingOptions<
 
 /** The organization arm: the default, with no binding field. */
 export type Organization = Readonly<{
-	tenancy?: { readonly mode: "organization" };
+	tenancy?: {
+		readonly mode: "organization";
+		activation?: never;
+		runtimeRole?: never;
+		lifecycle?: never;
+	};
 	deploymentId?: never;
 	ledger?: never;
 	catalog?: never;

@@ -302,7 +302,7 @@ function scanInbound(files: readonly string[], read: (file: string) => string) {
 		const scanned = scanRuntimeModule(file, read(file));
 		const paths = [...scanned.edges, ...scanned.targets];
 		if (paths.some((path) => CATALOG_SPECIFIER.test(path))) importers.push(file);
-		// Only membership modules load membership modules, so no public entry reaches one.
+		// Track the private composition modules that may load membership code.
 		if (!file.startsWith("membership-") && paths.some((path) => MEMBERSHIP_SPECIFIER.test(path)))
 			outsideMembership.push(file);
 		computed.push(...scanned.computed);
@@ -383,8 +383,26 @@ describe("module surface", () => {
 			(file) => readFileSync(join(src, file), "utf8"),
 		);
 		expect(importers).toEqual(["membership-binding-config.ts"]);
-		// The bound tenancy composition root is the one non-membership module that loads them.
-		expect(outsideMembership).toEqual(["tenancy-runtime.ts"]);
+		// Only the private composition root and its lifecycle implementation load membership code.
+		expect(outsideMembership).toEqual(["tenancy-lifecycle.ts", "tenancy-runtime.ts"]);
+		const lifecycle = scanRuntimeModule(
+			"tenancy-lifecycle.ts",
+			readFileSync(join(src, "tenancy-lifecycle.ts"), "utf8"),
+		);
+		expect(
+			[
+				...new Set(
+					[...lifecycle.edges, ...lifecycle.targets].filter((path) =>
+						MEMBERSHIP_SPECIFIER.test(path),
+					),
+				),
+			].sort(),
+		).toEqual([
+			"./membership-lifecycle-authority.js",
+			"./membership-lifecycle-plan.js",
+			"./membership-reconciliation-layout.js",
+			"./membership-runtime.js",
+		]);
 		// The one computed loader keeps the Teams peer optional; a new one must be looked at here.
 		expect(computed.map((site) => site.replace(/:\d+:/, ":"))).toEqual([
 			"optional-teams.ts: import(specifier)",

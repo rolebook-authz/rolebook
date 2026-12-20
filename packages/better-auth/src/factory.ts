@@ -210,7 +210,12 @@ export interface CreateBetterAuthSharingOptions<
 	 * organization. `single` and `membership-table` kits take their own option types
 	 * (`CreatePostgresTenancyBetterAuthSharingOptions`, `CreateSqliteTenancyBetterAuthSharingOptions`).
 	 */
-	readonly tenancy?: { readonly mode: "organization" };
+	readonly tenancy?: {
+		readonly mode: "organization";
+		activation?: never;
+		lifecycle?: never;
+		runtimeRole?: never;
+	};
 	readonly storage: BetterAuthSharingStorage;
 	readonly betterAuthTables?: BetterAuthTables;
 	readonly definition: {
@@ -340,7 +345,7 @@ export interface BetterAuthSharingKit<
 	readonly adapters: { readonly [K in keyof TResources]: RolebookResourceAdapter };
 	/**
 	 * Read-only: true when every Rolebook table this kit needs exists (and, on SQLite, the Rolebook
-	 * connections still open the verified file). Never writes.
+	 * connections still open the verified file). Bound kits also verify their activation marker.
 	 */
 	readonly ready: () => Promise<boolean>;
 	/**
@@ -1225,7 +1230,12 @@ export function buildBuiltInTenancyKit(
 				`this entry point requires storage.dialect "${dialect}"`,
 			),
 		);
-	return import("./tenancy-runtime.js").then((runtime) => runtime.buildTenancyKit(options));
+	if (captured.mode === "organization")
+		return Promise.reject(
+			new RolebookConfigurationError("INVALID_OPTIONS", "expected bound tenancy"),
+		);
+	const bound = captured;
+	return import("./tenancy-runtime.js").then((runtime) => runtime.buildCapturedTenancyKit(bound));
 }
 
 /**
@@ -1404,6 +1414,7 @@ export interface OrmArm {
  * steps that run before any reference to the kit escapes: attachment and registration.
  */
 export interface BoundArm {
+	activationReady(): Promise<boolean>;
 	/** The bound identity (`createBoundKitIdentity`) Sharing resolves principals through. */
 	readonly identity: TenantIdentityAdapter;
 	/**
@@ -2981,6 +2992,7 @@ function boundBuilt(built: Built, arm: BoundArm): Built {
 	const close = built.close;
 	return {
 		...built,
+		ready: async () => (await built.ready()) && (await arm.activationReady()),
 		migrations:
 			before === undefined
 				? built.migrations

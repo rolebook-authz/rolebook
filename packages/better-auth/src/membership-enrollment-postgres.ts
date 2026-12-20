@@ -121,6 +121,13 @@ async function reserved(q: InspectionQuery) {
 	);
 }
 
+// Only the same driver that finished enrollment may compose its still-held
+// locks with arming. This is consumed once, before arming runs another phase.
+const fencesForArming = new WeakMap<InspectionQuery, EnrollmentPlan["c"]>();
+export function consumeEnrollmentFence(driver: InspectionQuery, c: EnrollmentPlan["c"]) {
+	if (fencesForArming.get(driver) !== c) fail();
+	fencesForArming.delete(driver);
+}
 async function attempt(
 	plan: EnrollmentPlan,
 	q: InspectionQuery,
@@ -348,6 +355,8 @@ async function attempt(
 	for (const [sql, id] of pinned)
 		if (final?.get(sql)?.oid !== id.oid || final.get(sql)?.namespace !== id.namespace) fail();
 	requireExactLocks(await q(locks, []), reads);
+	plan.witness?.(source);
+	if (plan.witness && !replay) fencesForArming.set(q, plan.c);
 	return Object.freeze({ enrolled: true, status: replay ? "already_enrolled" : "created" });
 }
 

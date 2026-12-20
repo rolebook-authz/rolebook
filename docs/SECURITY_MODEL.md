@@ -611,7 +611,23 @@ transaction and takes no locks, so it can only re-check rather than hold, and on
 eligible. It is a fixture for the contract kit, not a production adapter. The reusable contract in
 `@rolebook/sharing-testkit` asserts that an adapter acts on the field.
 
-`@rolebook/better-auth` relies on that fence for Better Auth's `member` and `user` rows, so its
+On built-in PostgreSQL and Bun SQLite, `@rolebook/better-auth` single and membership-table
+kits require explicit, atomic operator activation after migrations. Pin the returned marker
+outside the database on a fresh runtime. Missing or mismatched evidence denies admission,
+reads and writes. A backup may replay the same marker. Restores and moves require independent
+rotation, invalidation of prior sessions and reconciliation of subsequent grants and revocations.
+Keep operator credentials separate from the restricted PostgreSQL runtime.
+
+Suspension blocks owners too. Independent reason holds survive session invalidation failures.
+An independently verified operator may suspend a sole user but cannot clear holds or restore
+access on that authority. Recheck each clearance against a verified active peer authorized for
+that reason, excluding aliases and direct or transitive authority from the target. Without
+one, refuse recovery. Resume requires proven session invalidation, continuous identity and
+membership and all holds cleared. Only still-valid grants apply. A new tenure requires fresh
+authorization, resolved ownership and retirement of prior grants. Bind retries to the full
+state and epoch. See [application tenancy](site/better-auth.mdx#single-and-membership-table-tenancy).
+
+In organization mode, `@rolebook/better-auth` relies on that fence for Better Auth's `member` and `user` rows, so its
 Sharing kit must reach the database Better Auth writes to. On Better Auth's built-in Kysely database
 the kit and Better Auth share one `pg` pool: `rolebook(kit)` requires Better Auth's `database` to be
 the kit's `storage.pool`. A kit that serves delegated operations also requires its
