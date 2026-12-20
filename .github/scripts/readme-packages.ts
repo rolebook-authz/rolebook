@@ -42,10 +42,10 @@ function* scan(text: string, prose: boolean) {
 		const [specifier, name, entry] = match;
 		if (!name) continue;
 		const suffix = text.slice(match.index + specifier.length);
-		const label = /^`\s+(\d[^\s`<>()]+)/.exec(suffix)?.[1];
-		let pin = label
-			? (valid(label.replace(/[.,:?!…。，！？：]+$/u, ""), true) ?? undefined)
-			: undefined;
+		// Stop at sentence punctuation and closing quotes, keeping the whole
+		// version token (including prereleases and extra numeric components).
+		const label = /^`\s+(\d[^\s`<>()\]};:,!?"'…。，！？：；\p{Pf}]+)/u.exec(suffix)?.[1];
+		let pin = label ? (valid(label.replace(/\.+$/, ""), true) ?? undefined) : undefined;
 		if (suffix.startsWith("@")) {
 			// Only a quoted argument can include spaces. npm-package-arg uses
 			// loose semver for exact versions, including repeated = prefixes.

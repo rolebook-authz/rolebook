@@ -229,6 +229,9 @@ describe("Changesets release plan", () => {
 	for (const [example, expected] of [
 		// The SQLite companion table lists compatibility floors, even after a CLI patch.
 		[null, null],
+		["Use `@rolebook/cli` 1.2.0; run init.", "@rolebook/cli pins 1.2.0, expected 1.2.1"],
+		["Use `@rolebook/cli` 1.2.1; run init.", null],
+		["“`@rolebook/cli` 1.2.1-rc.1”", "@rolebook/cli pins 1.2.1-rc.1, expected 1.2.1"],
 		["`@rolebook/cli`\n1.2.0", "@rolebook/cli pins 1.2.0, expected 1.2.1"],
 		["`@rolebook/cli` 1.2.1-rc.1", "@rolebook/cli pins 1.2.1-rc.1, expected 1.2.1"],
 		["`@rolebook/cli` 1.2.1", null],
