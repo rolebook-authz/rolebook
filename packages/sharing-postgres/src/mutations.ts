@@ -415,6 +415,18 @@ async function fenceMutation(
 	const { options } = context;
 	const { tenantId } = input;
 	const adapter = boundAdapter(context);
+	// An individual-account invitation can target only an existing, enabled user. Add the
+	// recipient to the same ordered lock pass as the actor. Other identity models may invite
+	// prospective members and keep their existing behavior.
+	if (context.individualAccounts && input.mutation.kind === "issueInvitation") {
+		const { recipient } = input.mutation.invitation;
+		if (recipient.type !== "subject" || recipient.subject.type !== "user")
+			return { status: "invalid", reason: "identity_ineligible" };
+		input = {
+			...input,
+			requiredEligibleSubjects: [...input.requiredEligibleSubjects, recipient.subject],
+		};
+	}
 	const fenced = await fenceSharingMutation(input, {
 		...(adapter ? { boundWrite: { adapter, scopedTransaction: transaction } } : {}),
 		groupSubjectTypes: context.groupSubjectTypes,

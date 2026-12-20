@@ -17,6 +17,7 @@ import {
 	satisfiesCaret,
 } from "../project.js";
 import {
+	individualMarker,
 	type Mode,
 	PACKAGE_RANGES,
 	type RecipeChoices,
@@ -68,6 +69,7 @@ Options:
   --framework <name>        next, hono, express, fastify or node. Default: detected
   --db <name>               postgres or sqlite (sharing). Default: detected from the driver
   --auth <name>             better-auth, clerk, workos or custom (sharing). Default: detected
+  --accounts individual     Use individual accounts with PostgreSQL and Clerk or Better Auth
   --react, --no-react       Add the React provider and client packages (sharing). Default: detected
   --adapter-tests           Add @rolebook/sharing-testkit for storage adapter contract tests
   --package-manager <name>  bun, pnpm, npm or yarn. Default: detected from packageManager and lockfiles
@@ -79,7 +81,7 @@ Options:
   --json                    Print the plan and the result as JSON; asks nothing`;
 
 /** Every flag that only means something for resource sharing. */
-const SHARING_FLAGS = ["db", "auth", "react", "no-react", "adapter-tests"] as const;
+const SHARING_FLAGS = ["db", "auth", "accounts", "react", "no-react", "adapter-tests"] as const;
 
 export type FileStatus = "created" | "exists" | "would-create";
 
@@ -265,6 +267,7 @@ export interface InitChoices {
 	readonly packageManager: Choice<PackageManager>;
 	readonly db?: Choice<Database>;
 	readonly auth?: Choice<AuthProvider>;
+	readonly accounts?: Choice<"individual">;
 	readonly react?: Choice<boolean>;
 	readonly adapterTests: boolean;
 	readonly notes: readonly string[];
@@ -304,6 +307,7 @@ async function decide(
 	const frameworkFlag = oneOf(args, "framework", FRAMEWORKS);
 	const managerFlag = oneOf(args, "package-manager", PACKAGE_MANAGERS);
 	const dbFlag = oneOf(args, "db", DATABASES);
+	const accounts = oneOf(args, "accounts", ["individual"] as const);
 	const authFlag = oneOf(args, "auth", AUTH_PROVIDERS);
 	const sharingFlags = SHARING_FLAGS.filter((flag) => Object.hasOwn(args.flags, flag));
 	if (modeFlag === "core" && sharingFlags.length > 0)
@@ -379,7 +383,15 @@ async function decide(
 	else if (booleanFlag(args, "no-react")) react = { value: false, source: "flag" };
 	else react = { value: detection.react, source: detection.react ? "detected" : "default" };
 
-	if (auth.value === "better-auth") {
+	if (accounts) {
+		if (db.value !== "postgres" || (auth.value !== "better-auth" && auth.value !== "clerk"))
+			throw usage(
+				"--accounts individual requires --db postgres and --auth clerk or --auth better-auth",
+			);
+		notes.push(
+			"Individual accounts share one tenant per provider and namespace. Only provisioned accounts are eligible.",
+		);
+	} else if (auth.value === "better-auth") {
 		notes.push(
 			"Better Auth: Rolebook needs its organization plugin, server-side sessions and Better Auth's own database connection (a pg Pool on PostgreSQL, a bun:sqlite Database on SQLite). ORM adapters such as Prisma and Drizzle are refused at startup.",
 		);
@@ -391,8 +403,7 @@ async function decide(
 			notes.push(
 				"Better Auth on SQLite runs on Bun: Rolebook checks Better Auth's bun:sqlite Database and opens its own connections to the same file.",
 			);
-	}
-	if (auth.value === "clerk" || auth.value === "workos") {
+	} else if (auth.value === "clerk" || auth.value === "workos") {
 		const name = auth.value === "clerk" ? "Clerk" : "WorkOS";
 		if (db.value === "sqlite" && packageManager.value !== "bun")
 			throw usage(
@@ -416,6 +427,7 @@ async function decide(
 		packageManager,
 		db,
 		auth,
+		...(accounts ? { accounts: { value: accounts, source: "flag" as const } } : {}),
 		react,
 		adapterTests: booleanFlag(args, "adapter-tests"),
 		notes,
@@ -499,11 +511,16 @@ async function sharing1Pins(root: string, manifest: Manifest): Promise<readonly 
 
 // The PostgreSQL adapter's Sharing 1.x floor is above the last 1.x release in the
 // release plan. Never invent a 1.2.x install to work around an older companion.
-async function checkPostgresPeers(root: string, manifest: Manifest, pins: readonly string[]) {
+async function checkPostgresPeers(
+	root: string,
+	manifest: Manifest,
+	pins: readonly string[],
+	adapterRange: string,
+) {
 	const postgres = "@rolebook/sharing-postgres";
 	const sharing = "@rolebook/sharing";
 	const declared = everyDeclaredRange(manifest);
-	const adapterRange = PACKAGE_RANGES[postgres] as string;
+
 	const peer = "^1.2.0 || ^2.0.0";
 	let requiresSharing2 = !declared[sharing];
 	for (const [name, required] of [
@@ -758,7 +775,19 @@ function sharingSteps(
 	steps.push(`Set these server secrets: ${secrets.join(", ")}`);
 	const auth = choices.auth?.value;
 	const next = choices.framework.value === "next";
-	if (auth === "clerk" || auth === "workos") {
+	if (choices.accounts) {
+		steps.push(
+			"Choose a stable ROLEBOOK_ACCOUNT_NAMESPACE for this sign-in deployment. Create public.rolebook_account and public.project with tenant_id set to accounts.tenantId. Provision and revoke users through accounts.lifecycle in trusted application code.",
+		);
+		if (auth === "better-auth")
+			steps.push(
+				`Re-export the Better Auth instance serving your auth route from ${at("auth.ts")}, or configure the generated instance and migrate its database sessions separately.`,
+			);
+		else
+			steps.push(
+				"Set CLERK_AUTHORIZED_PARTIES to comma-separated HTTP(S) origins without paths or trailing slashes.",
+			);
+	} else if (auth === "clerk" || auth === "workos") {
 		const name = auth === "clerk" ? "Clerk" : "WorkOS";
 		steps.push(
 			next
@@ -774,7 +803,7 @@ function sharingSteps(
 		steps.push(
 			'Mount Better Auth at /api/auth/*: with Hono, app.on(["GET", "POST"], "/api/auth/*", (c) => auth.handler(c.req.raw)); with Express or Fastify, toNodeHandler(auth) from better-auth/node',
 		);
-	if (auth !== "better-auth" && !next)
+	if ((choices.accounts || auth !== "better-auth") && !next)
 		steps.push(
 			choices.framework.value === "hono"
 				? `Mount sharingRoute from ${at("sharing-route.ts")}: app.all("/api/sharing/*", sharingRoute)`
@@ -782,7 +811,7 @@ function sharingSteps(
 		);
 	if (choices.react?.value === true)
 		steps.push(
-			auth === "better-auth"
+			auth === "better-auth" && !choices.accounts
 				? `Wrap the pages that share in RolebookProvider from ${at("rolebook-provider.tsx")}`
 				: `Wrap the pages that share in RolebookProvider from ${at("rolebook-provider.tsx")}, passing the scope from the same verified session`,
 		);
@@ -803,6 +832,7 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 		framework: "string",
 		db: "string",
 		auth: "string",
+		accounts: "string",
 		react: "boolean",
 		"no-react": "boolean",
 		"adapter-tests": "boolean",
@@ -841,6 +871,7 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 		packageManager: choices.packageManager.value,
 		...(choices.db === undefined ? {} : { db: choices.db.value }),
 		...(choices.auth === undefined ? {} : { auth: choices.auth.value }),
+		...(choices.accounts ? { accounts: choices.accounts.value } : {}),
 		...(choices.react === undefined ? {} : { react: choices.react.value }),
 		adapterTests: choices.adapterTests,
 	};
@@ -867,6 +898,40 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 			));
 		files.push({ path: file.path, status: present ? "exists" : "would-create" });
 	}
+	if (recipe.mode === "sharing" && (await containedDirectory(root, authzParts, false))) {
+		// Older organization recipes predate the individual marker. Inspect their distinctive
+		// bindings too, including files the requested recipe would otherwise skip.
+		for (const name of [
+			"policy.ts",
+			"database.ts",
+			"identity.ts",
+			"context.ts",
+			"auth.ts",
+			"sharing.ts",
+			"sharing-options.ts",
+			"sqlite-schema.ts",
+			"migrate.ts",
+			"resources.ts",
+			"env.ts",
+		]) {
+			const path = join(root, authz, name);
+			const info = await lstat(path).catch(() => undefined);
+			if (!info?.isFile()) continue;
+			const source = readFileSync(path, "utf8");
+			const marker = source.match(/^\/\/ Rolebook individual accounts \(.+\)$/m)?.[0];
+			const legacy =
+				/tenantColumn:\s*["']workspace_id["']|workspace_member|createBetterAuthSharing|create(?:Clerk|WorkOS)(?:Postgres|Sqlite)IdentityProjectionKit|organization\(\)|getRolebookMigrations|orgId/.test(
+					source,
+				);
+			if (
+				(marker && (!recipe.accounts || marker !== individualMarker(recipe.auth))) ||
+				(recipe.accounts ? legacy : source.includes("createPostgresAccountIdentity"))
+			)
+				throw usage(
+					`Incompatible account setup in ${authz}/${name}. Use a separate project or migrate the existing scaffold before changing account mode or provider.`,
+				);
+		}
+	}
 	const conflicts = files.filter((file) => file.status === "exists").map((file) => file.path);
 
 	const packages = recipePackages(recipe);
@@ -874,11 +939,13 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 	const from = join(root, ...authzParts);
 	const existingWorker =
 		sqlite && recipe.auth === "better-auth" && (await usesExistingWorker(from, manifest));
-	const ranges = existingWorker
-		? { ...SQLITE_PACKAGE_RANGES, [SQLITE_ADAPTER]: "^1.2.0" }
-		: sqlite
-			? SQLITE_PACKAGE_RANGES
-			: PACKAGE_RANGES;
+	const ranges = recipe.accounts
+		? { ...PACKAGE_RANGES, "@rolebook/cli": "^1.3.0", "@rolebook/sharing-postgres": "^1.3.0" }
+		: existingWorker
+			? { ...SQLITE_PACKAGE_RANGES, [SQLITE_ADAPTER]: "^1.2.0" }
+			: sqlite
+				? SQLITE_PACKAGE_RANGES
+				: PACKAGE_RANGES;
 	let dependencies = await planPackages(root, manifest, packages.dependencies, ranges);
 	const devDependencies = await planPackages(root, manifest, packages.devDependencies, ranges);
 	const notes = [...choices.notes];
@@ -928,7 +995,7 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 	}
 	const pins = postgres || sharing?.status === "add" ? await sharing1Pins(root, manifest) : [];
 	if (postgres) {
-		await checkPostgresPeers(root, manifest, pins);
+		await checkPostgresPeers(root, manifest, pins, ranges["@rolebook/sharing-postgres"] as string);
 	} else if (pins.length > 0) {
 		dependencies = dependencies.map((pkg) =>
 			pkg.name === "@rolebook/sharing" ? { ...pkg, range: SHARING_1_RANGE } : pkg,
@@ -955,6 +1022,7 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 		...describe("Framework", choices.framework, (value) => value),
 		...describe("Package manager", choices.packageManager, (value) => value),
 		...describe("Database", choices.db, (value) => value),
+		...describe("Accounts", choices.accounts, (value) => value),
 		...describe("Sign-in", choices.auth, (value) => value),
 		...describe("React", choices.react, (value) => (value ? "yes" : "no")),
 		"Packages:",
@@ -1060,6 +1128,7 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 				packageManager: choice(choices.packageManager),
 				...(choices.db === undefined ? {} : { db: choice(choices.db) }),
 				...(choices.auth === undefined ? {} : { auth: choice(choices.auth) }),
+				...(choices.accounts ? { accounts: choice(choices.accounts) } : {}),
 				...(choices.react === undefined ? {} : { react: choice(choices.react) }),
 				adapterTests: choices.adapterTests,
 			},

@@ -1,0 +1,175 @@
+import { afterAll, expect, test } from "bun:test";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { run } from "./harness.js";
+import { linkBuiltPackages, typecheck } from "./scaffold-check.js";
+import { project } from "./temp.js";
+
+const scratch: string[] = [];
+afterAll(() => {
+	for (const dir of scratch) rmSync(dir, { recursive: true, force: true });
+});
+
+function setup(files: Record<string, string | object> = {}) {
+	const cwd = project({ "package.json": { type: "module" }, ...files });
+	scratch.push(cwd);
+	return {
+		cwd,
+		init: (...args: string[]) => run(["init", "--json", ...args], { cwd }),
+		read: (name: string) => readFileSync(join(cwd, "lib/authz", name), "utf8"),
+	};
+}
+
+const individual = ["--accounts", "individual"];
+test("individual accounts require sharing, a supported provider and PostgreSQL", async () => {
+	const { init } = setup();
+	for (const args of [
+		["--accounts", "other"],
+		[...individual, "--mode", "core"],
+		[...individual, "--auth", "workos", "--db", "postgres"],
+		[...individual, "--auth", "custom", "--db", "postgres"],
+		[...individual, "--auth", "clerk", "--db", "sqlite"],
+	])
+		expect((await init(...args)).code).not.toBe(0);
+	const pinned = setup({
+		"package.json": { dependencies: { "@rolebook/sharing-postgres": "1.2.0" } },
+	});
+	expect(
+		(await pinned.init(...individual, "--auth", "clerk", "--db", "postgres")).stderr,
+	).toContain("^1.3.0");
+});
+
+for (const provider of ["clerk", "better-auth"]) {
+	const args = ["--auth", provider, "--db", "postgres"];
+	test(`${provider} refuses mixed scaffolds in both directions and preserves existing files`, async () => {
+		const org = setup();
+		expect((await org.init(...args)).code).toBe(0);
+		expect((await org.init(...args, ...individual, "--dry-run")).stderr).toContain(
+			"Incompatible account",
+		);
+		const route = "app/api/auth/[...all]/route.ts";
+		const app = setup({ [route]: "// existing auth" });
+		const flags = [...args, ...individual, "--framework", "next"];
+		expect((await app.init(...flags)).code).toBe(0);
+		expect((await app.init(...flags)).code).toBe(0);
+		expect(readFileSync(join(app.cwd, route), "utf8")).toBe("// existing auth");
+		expect((await app.init(...args)).stderr).toContain("Incompatible account");
+		expect(
+			(
+				await app.init(
+					...individual,
+					"--db",
+					"postgres",
+					"--auth",
+					provider === "clerk" ? "better-auth" : "clerk",
+				)
+			).code,
+		).not.toBe(0);
+	});
+
+	test(`${provider} generates a typed individual stack and accepts only verified session scope`, async () => {
+		const { cwd, init, read } = setup();
+		const result = await init(...args, ...individual, "--framework", "next", "--react");
+		expect(result.stderr).toBe("");
+		const plan = JSON.parse(result.stdout);
+		expect(plan.choices.accounts).toEqual({ value: "individual", source: "flag" });
+		expect(plan.devDependencies).toContainEqual({
+			name: "@rolebook/cli",
+			range: "^1.3.0",
+			status: "add",
+		});
+		expect(plan.dependencies).toContainEqual({
+			name: "@rolebook/sharing-postgres",
+			range: "^1.3.0",
+			status: "add",
+		});
+		expect(result.stdout).not.toMatch(/webhook|@rolebook\/better-auth|sharing-clerk|organization/i);
+		expect(read("policy.ts") + read("database.ts")).not.toMatch(/workspace|organization/i);
+		expect(read("database.ts")).toContain('"tenant_id"');
+		expect(read("sharing-options.ts")).toContain("features: { listing: true }");
+		expect(read("rolebook-provider.tsx")).toContain("@rolebook/client");
+		expect(read("migrate.ts")).toContain("planPostgresSharingStackMigrations");
+		expect(read("identity.ts")).toContain(`provider: "${provider}"`);
+		if (provider === "better-auth") expect(read("auth.ts")).not.toContain("organization");
+		linkBuiltPackages(cwd);
+		expect(typecheck(cwd)).toBe("");
+
+		// Substitute only the session SDK. The generated database descriptor and account
+		// identity are real. No SQL should be necessary to construct a request context.
+		writeFileSync(
+			join(cwd, "lib/authz/context.ts"),
+			read("context.ts").replace(
+				provider === "clerk" ? '"@clerk/backend"' : '"./auth"',
+				'"./session"',
+			),
+		);
+		writeFileSync(
+			join(cwd, "lib/authz/session.ts"),
+			`
+import assert from "node:assert/strict";
+export let session;
+export function set(value) { session = value; }
+export function createClerkClient() {
+ return {authenticateRequest(request, options) {
+ assert.deepEqual(options, {authorizedParties:["https://app.test","http://localhost:3000"],acceptsToken:"session_token"});
+ return {isAuthenticated: !!session,tokenType:session?.tokenType ?? "session_token",toAuth:()=>({userId:session.user.id,orgId:"untrusted",metadata:{tenant:"wrong"}})};
+ }};
+}
+export const auth = {api:{getSession({headers,query}) {
+ assert.equal(headers.get("cookie"),"session=test");
+ assert.deepEqual(query,{disableCookieCache:true});
+ return session;
+}}};
+`,
+		);
+		writeFileSync(
+			join(cwd, "verify.ts"),
+			`
+import assert from "node:assert/strict";
+import {getContext} from "./lib/authz/context";
+import {set} from "./lib/authz/session";
+const context = (headers={})=>getContext(new Request("https://app.test/api/sharing",{headers:{cookie:"session=test",...headers}}));
+assert.equal(await context(),undefined);
+const signIn = (id,userId=id)=>set({user:{id},session:{userId,activeOrganizationId:"wrong"}});
+for(const id of [null,undefined,123,""," user","bad\\nvalue","a".repeat(129)]) {
+ signIn(id);
+ assert.equal(await context(),undefined);
+}
+${provider === "better-auth" ? 'signIn("user","other"); assert.equal(await context(),undefined);' : 'set({user:{id:"user"},tokenType:"api_key"}); assert.equal(await context(),undefined);'}
+signIn("user");
+const tenantId="account:${provider}:test";
+const expected = {tenantId,actor:{type:"user",id:"user"}};
+assert.deepEqual(await context(),expected);
+assert.deepEqual(await context({"x-rolebook-actor":"user","x-rolebook-tenant":tenantId}),expected);
+for(const selector of ["workspace","workspaceId","workspace_id"])
+ assert.equal(await getContext(new Request("https://app.test/api/sharing?"+selector+"=other",{headers:{cookie:"session=test"}})),undefined);
+for (const header of ["x-rolebook-actor","x-rolebook-tenant","x-rolebook-workspace","x-rolebook-workspace-id"])
+ for(const value of ["","other"]) assert.equal(await context({[header]:value}),undefined);
+`,
+		);
+		const verify = (origins: string, entry = "verify.ts") =>
+			Bun.spawnSync([process.execPath, entry], {
+				cwd,
+				env: {
+					...process.env,
+					DATABASE_URL: "postgres://localhost/example",
+					ROLEBOOK_ACCOUNT_NAMESPACE: "test",
+					CLERK_SECRET_KEY: "test",
+					NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: "test",
+					CLERK_AUTHORIZED_PARTIES: origins,
+				},
+			});
+		const verified = verify("https://app.test,http://localhost:3000");
+		expect(verified.stderr.toString()).toBe("");
+		expect(verified.exitCode).toBe(0);
+		if (provider === "clerk")
+			for (const invalid of [
+				"",
+				"https://app.test,",
+				"https://app.test/",
+				"ftp://app.test",
+				"https://user@app.test",
+			])
+				expect(verify(invalid, "lib/authz/context.ts").exitCode).not.toBe(0);
+	}, 30000);
+}

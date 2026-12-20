@@ -3,6 +3,8 @@ title: Better Auth plugin
 description: "@rolebook/better-auth: typed RBAC/ABAC with explanations for any Better Auth adapter (tested with Kysely, Drizzle and Prisma), and Rolebook Sharing as a Better Auth 1.7.14 plugin on Kysely, Drizzle or Prisma, with a client plugin and React bindings."
 ---
 
+For Better Auth without organizations, use the [individual account recipe](/docs/recipes/individual-accounts). It uses your existing session and serves Sharing separately with application-owned PostgreSQL accounts.
+
 `@rolebook/better-auth` connects Better Auth to Rolebook in two ways. Its `/core` entry binds the
 Better Auth session to the Rolebook Core engine: typed roles, attribute conditions and explained
 decisions, on whatever database Better Auth already uses. Its root entry serves the Sharing

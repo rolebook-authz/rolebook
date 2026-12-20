@@ -25,6 +25,10 @@ npx --no rolebook --help
 
 ## Set up a project: `init`
 
+For [individual accounts](https://rolebook.dev/docs/recipes/individual-accounts), use
+`init --accounts individual --db postgres` with `--auth clerk` or `--auth better-auth`.
+Your app supplies account eligibility. Users can own and share projects without a workspace.
+
 The first run in a project is `npx @rolebook/cli init`, which downloads the scoped package. Never
 `npx rolebook`: the unscoped npm package `rolebook` is unrelated and has a `rolebook` command of its
 own. After `init` adds `@rolebook/cli` as a dev dependency, `npx --no rolebook <command>` runs that
@@ -50,7 +54,7 @@ The first choice is `--mode`:
 - `core`: `@rolebook/core` alone, with `policy.ts` and `middleware.ts` (Hono, Express, Fastify, from
   `@rolebook/core/middleware/<framework>`) or `authorizer.ts` (Next.js, plain Node). The default
   without a terminal, so existing scripts keep their behaviour.
-- `sharing`: resource sharing. Any of `--db`, `--auth`, `--react`, `--no-react` or `--adapter-tests`
+- `sharing`: resource sharing. Any of `--db`, `--auth`, `--accounts individual`, `--react`, `--no-react` or `--adapter-tests`
   implies it.
 
 What it detects, and the flag that overrides it:
@@ -72,6 +76,7 @@ declare it:
 | Recipe | Runtime packages |
 | --- | --- |
 | `--mode core` | `@rolebook/core` |
+| `--accounts individual` | `@rolebook/core`, `@rolebook/sharing`, `@rolebook/server`, `@rolebook/sharing-postgres`, `pg` and either `@clerk/backend` or `better-auth` |
 | `--auth better-auth` | `@rolebook/core`, `@rolebook/sharing`, `@rolebook/better-auth`, `better-auth`, the SQL adapter |
 | `--auth clerk` | `@rolebook/core`, `@rolebook/sharing`, `@rolebook/server`, `@rolebook/sharing-clerk`, `@clerk/backend`, the SQL adapter |
 | `--auth workos` | `@rolebook/core`, `@rolebook/sharing`, `@rolebook/server`, `@rolebook/sharing-workos`, `@workos-inc/node`, the SQL adapter |
@@ -79,7 +84,7 @@ declare it:
 
 The SQL adapter is `@rolebook/sharing-postgres` with `pg`, or `@rolebook/sharing-sqlite` with
 a Bun worker or a local libSQL client for custom sign-in on Node. `--react` adds `@rolebook/client` and
-`@rolebook/react` (and `nanostores` for Better Auth). `@rolebook/cli` is always a dev dependency, and
+`@rolebook/react` (and `nanostores` for Better Auth with organizations). `@rolebook/cli` is always a dev dependency, and
 `--adapter-tests` adds `@rolebook/sharing-testkit`.
 
 For [SQLite setup and compatible package versions](https://rolebook.dev/docs/cli#set-up-a-project),
@@ -95,19 +100,21 @@ The sharing files go in `src/authz/` (or `lib/authz/`): `policy.ts`, `resources.
 catalog), `env.ts` (required settings fail closed), `database.ts`, `sharing.ts`, `migrate.ts`, and per
 recipe:
 
-- Clerk and WorkOS: `identity.ts`, a local identity projection kit kept current by verified webhooks,
+- With individual accounts, `identity.ts` binds the app's account table to a server-defined namespace.
+  `context.ts` verifies the session for `/api/sharing`. Your app provisions users and synchronizes bans.
+- Clerk and WorkOS with organizations: `identity.ts`, a local identity projection kit kept current by verified webhooks,
   with an explicit `ROLE_MAP` (membership alone grants nothing); `context.ts`, whose `getContext`
   verifies the provider's server session, takes the tenant from its active organization, refuses a
   request whose `x-rolebook-tenant` or `x-rolebook-actor` names another scope, and feeds
   `createSharingHandler`.
 - Custom: the same `context.ts` and an identity source that start closed: every request is refused
   until you fill them in.
-- Better Auth: `auth.ts` with `organization()` and `rolebook(kit)`. Rolebook needs Better Auth's
+- Better Auth with organizations: `auth.ts` with `organization()` and `rolebook(kit)`. Rolebook needs Better Auth's
   organization plugin and its own database connection (a `pg` Pool, or a `bun:sqlite` Database);
   ORM adapters such as Prisma and Drizzle are refused at startup.
 - Next.js App Router: `app/api/sharing/[...rolebook]/route.ts` exporting `POST` and `OPTIONS` from
-  `@rolebook/server/next` (Better Auth: `app/api/auth/[...all]/route.ts`), and the provider's webhook
-  route. Hono gets `sharing-route.ts` over `@rolebook/server/hono`; Express, Fastify and Node a
+  `@rolebook/server/next` (Better Auth with organizations uses `app/api/auth/[...all]/route.ts`).
+  Clerk and WorkOS organization recipes add a webhook route. Hono gets `sharing-route.ts` over `@rolebook/server/hono`; Express, Fastify and Node a
   bounded Node adapter over the web-standard handler.
 - `--react`: `rolebook-provider.tsx`, a `"use client"` component that imports only browser packages,
   so SQL drivers, server SDKs and secrets stay out of client components.
