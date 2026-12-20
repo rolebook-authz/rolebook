@@ -451,6 +451,12 @@ class Rehearsal {
 			if (args.includes("release-check")) this.published = true;
 			if (args.includes("release-check"))
 				put(dir, "skills/.release/receipt.json", { bundleVersion: this.bundleVersion });
+			if (repo === website && ["check:examples", "test:e2e", "test:release"].includes(next)) {
+				const target = options.env?.BASE_URL ?? "local";
+				const step = `${next} ${target}`;
+				this.calls.push(step);
+				if (this.fault === step) throw new Error(`Rejected website check ${step}`);
+			}
 			if (repo === website && next === "build") {
 				const out = site(dir, read<{ ref: string }>(join(dir, "rolebook-source.json")).ref);
 				if (options.env?.LOCAL_PAGES && this.fault === "navigation")
@@ -622,6 +628,47 @@ test("plan reads only, and docs promotion skips publication", async () => {
 	expect(host.pulls.size).toBe(0);
 	await expect(main(["resume", sha, "10"])).rejects.toThrow(/no workflow/);
 });
+test("each build is tested before it is replaced and production is tested after deployment", async () => {
+	host.docs = true;
+	const previous = process.env.BASE_URL;
+	try {
+		process.env.BASE_URL = "https://example.invalid";
+		await main(["docs", sha]);
+	} finally {
+		if (previous === undefined) delete process.env.BASE_URL;
+		else process.env.BASE_URL = previous;
+	}
+	expect(
+		host.calls.filter((c) =>
+			/^(bun run build$|check:examples |test:e2e |test:release |bun scripts\/check-discovery)/.test(
+				c,
+			),
+		),
+	).toEqual([
+		"bun run build",
+		"check:examples local",
+		"test:e2e local",
+		"bun run build",
+		"test:release local",
+		"bun scripts/check-discovery.ts --live",
+		"test:release https://rolebook.dev",
+	]);
+});
+
+for (const step of [
+	"check:examples local",
+	"test:e2e local",
+	"test:release local",
+	"test:release https://rolebook.dev",
+]) {
+	test(`a failure in ${step} prevents successful promotion`, async () => {
+		host.fault = step;
+		await expect(main(["publish", sha])).rejects.toThrow(`Rejected website check ${step}`);
+		expect(host.pulls.has(website)).toBe(step.includes("https://"));
+		expect(() => read(baseline())).toThrow();
+	});
+}
+
 test("a deferred query release stays visible in the plan and cannot start promotion", async () => {
 	host.fault = "deferred";
 	const warn = spyOn(console, "warn").mockImplementation(() => undefined);

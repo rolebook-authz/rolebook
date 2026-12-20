@@ -12,7 +12,7 @@ records the selected version of each public package.
 Use the maintainer command from a reviewed checkout with Bun 1.4.3, Node 24, npm 11.17.0,
 Git, GitHub CLI and unzip. Authenticate GitHub CLI for the source, skills and website
 repositories. Keep npm tokens out of the environment. The command needs enough space for
-temporary source and website installs. It uses disposable clones and leaves the working tree alone.
+temporary source and website installs and the Chromium headless shell. It uses disposable clones and leaves the working tree alone.
 
 1. Run `bun run release:orchestrate plan`. This reads local changesets and checks published versions
    against npm. A registry mismatch can indicate an interrupted release. Reconcile it before starting
@@ -43,9 +43,18 @@ installation table. It proposes signed-off commits through pull requests in depe
   short commit ID to distinguish releases on the same day.
 - The skills check installs the published ranges and builds a receipt. A changed bundle gets a PR
   and a version tag on the verified merge. An identical bundle needs no PR.
-- The website builds against the exact release record, checks both navigation configurations
-  and links, then proposes just the revision pin. After deployment, the command compares live
-  Markdown and LLM files to the build and runs `bun run verify:release-content`.
+- The website builds against the exact release record. A clean project installs the recorded
+  npm packages together with strict peer checks and runs the homepage and audit examples.
+  The check verifies the integration names and entry points advertised on the homepage.
+- The coordinator installs the website's pinned Playwright Chromium headless shell and runs
+  the desktop and mobile suite on the default build. It checks product links, installation
+  commands and displayed samples again with the optional navigation disabled. Finish each
+  browser run before rebuilding, since a build replaces the files served to the browser.
+- Only then does the coordinator propose the website revision pin. After deployment, it checks
+  discovery, navigation, product guides, installation instructions and the source revision on
+  rolebook.dev. It compares live Markdown and LLM files to the build and runs
+  `bun run verify:release-content`. A failed live check leaves the previous verification record
+  in place. Correct the deployment and resume the original candidate before announcing it.
 
 Generated PRs use the repository's review requirements. The command checks the proposed tree,
 base and head, required checks and unresolved review discussions. It merges with an exact head

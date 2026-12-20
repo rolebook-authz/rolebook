@@ -36,6 +36,7 @@ export function run(dir: string, args: string[], env: NodeJS.ProcessEnv = {}) {
 	console.log("+", args.join(" "));
 	const config = { ...process.env, ...env };
 	for (const key of [
+		"BASE_URL",
 		"ROLEBOOK_DIR",
 		"ROLEBOOK_REF",
 		"ROLEBOOK_REPO",
