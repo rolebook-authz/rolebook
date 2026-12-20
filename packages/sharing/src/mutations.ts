@@ -1,4 +1,5 @@
 import type { ResourceRef } from "@rolebook/core";
+import { readAdapterCapabilities } from "./capabilities.js";
 import {
 	type CapturedSharingCommand,
 	parseInvitationRecipient,
@@ -553,6 +554,13 @@ export function createMutationPreparation(options: MutationPreparationOptions) {
 			case "transferOwnership":
 				return targetMutations.transferOwnership(command, context, now, ports);
 			case "issueInvitation":
+				if (readAdapterCapabilities(configuration.adapter)?.requiresEligibleUserInvitation) {
+					const { recipient } = command;
+					if (recipient.type !== "subject" || recipient.subject.type !== "user")
+						return invalidMutation("FORBIDDEN");
+					const target = await ports.resolvePrincipal(context, recipient.subject);
+					if (!target || target.group === true) return invalidMutation("FORBIDDEN");
+				}
 				return issueInvitation(command, principal, now, preview, candidate);
 			case "leave":
 				// Keep the storage operation (including its governance gate) a member removal.

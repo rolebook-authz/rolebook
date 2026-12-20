@@ -346,7 +346,9 @@ the target's direct role and its decision on every configured action before and 
 change. For `leave`, the target is the actor and the preview requires a live direct
 membership with a resolved, deny-free role. Invitation commands have no single target: they answer with `subject: null` and the
 `NO_ACCESS_CHANGE` warning. `acceptInvitation` is the one command preview does not support; it
-answers `INVALID_COMMAND`. When the stored-state evidence cannot be established — a legacy
+answers `INVALID_COMMAND`. With [individual accounts](/docs/recipes/individual-accounts),
+previewing an invitation to an email address or an ineligible user returns `FORBIDDEN`.
+When the stored-state evidence cannot be established — a legacy
 adapter without `readCommandPreviewFacts`, or an enrolled or governed route with no
 authoritative read — the answer is `{ ok: false, code: "PREVIEW_UNAVAILABLE" }`. The grant
 target and the transfer recipient are read on the same snapshot the actor was authorized on,

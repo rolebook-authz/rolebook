@@ -17,7 +17,7 @@ Choose the model that matches who controls access.
 ## Generate the server files
 
 Use a CLI and PostgreSQL adapter that include the individual account recipe (1.3.0 or
-later in the 1.x line). Check [published versions](/docs/installation) before installing.
+later in the 1.x line) with `@rolebook/sharing` 2.0.1 or later in the 2.x line. Check [published versions](/docs/installation) before installing.
 Run **one** of these commands with the CLI installed in your project.
 
 ```sh
@@ -49,10 +49,13 @@ and resources. Never recycle a namespace or a user ID.
   comma-separated HTTP(S) origins such as `https://app.example.com,http://localhost:3000`
   without spaces, paths or trailing slashes. The server accepts verified session tokens
   and uses only the signed-in user ID. Organization claims and metadata grant nothing.
-- **Better Auth** uses database sessions. Re-export the same `auth` instance that handles
-  sign-in from the generated `auth.ts`, or configure the generated instance and migrate
-  its tables separately. The server requests a fresh session with cookie caching disabled
-  and checks that the session and user IDs agree. No organization plugin is required.
+- **Better Auth** uses database sessions. For an existing app, import `accountSession`
+  from the generated `account-session.ts`, add it to the `plugins` array of the instance
+  that handles sign-in, and re-export that instance from the generated `auth.ts`.
+  For a new app, configure the generated instance and migrate its tables separately.
+  The server-only endpoint reads the stored session even when `customSession` changes the
+  user and session returned to clients. It checks that both stored IDs agree and refuses
+  stateless sessions. No organization plugin is required.
 
 Serve Sharing under `/api/sharing` for either provider. Follow the generated mounting
 instructions for your framework. Better Auth continues to handle its own sign-in routes.
@@ -143,7 +146,9 @@ For existing resources use the [Sharing checks](/docs/sharing) before returning 
 
 Invite a provisioned, eligible user by exact subject, such as
 `{ type: "subject", subject: { type: "user", id: "user_42" } }`. Email invitations
-are unavailable. Only that user can accept, once, in the same tenant. Acceptance rechecks
+are unavailable. A preview and a write both refuse an absent or disabled recipient.
+The write also checks the locked recipient's expiry just before commit. Only that user
+can accept, once, in the same tenant. Acceptance rechecks
 both the issuer and the recipient. Disablement blocks acceptance while either party is
 ineligible. Revoke a pending invitation if it should never become usable again.
 

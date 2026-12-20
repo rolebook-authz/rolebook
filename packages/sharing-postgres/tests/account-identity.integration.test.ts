@@ -146,32 +146,53 @@ for (const provider of ["clerk", "better-auth"] as const) {
 						occurredAt: new Date(),
 					}),
 				).toBe("applied");
-				const invite = (idempotencyKey: string) =>
-					alice.execute({
-						kind: "issueInvitation",
-						resource,
-						recipient: { type: "subject", subject: user("bob") },
-						role: "reader",
-						expiresAt: new Date(Date.now() + 60_000),
-						idempotencyKey,
-					});
+				const invitation = {
+					kind: "issueInvitation",
+					resource,
+					recipient: { type: "subject", subject: user("bob") },
+					role: "reader",
+					expiresAt: new Date(Date.now() + 60_000),
+				} as const;
+				const invite = (idempotencyKey: string) => alice.execute({ ...invitation, idempotencyKey });
+				const refusal = { ok: false, code: "FORBIDDEN" };
 				expect(await read()).toBe(false);
 				expect(await list()).toEqual([]);
-				expect((await invite("absent")).ok).toBe(false);
+				expect(await alice.previewCommand?.(invitation)).toMatchObject(refusal);
+				expect(await invite("absent")).toMatchObject(refusal);
 				expect(await provision("bob")).toBe(true);
 				expect(await read()).toBe(false);
-				expect(
-					(
-						await alice.execute({
-							kind: "issueInvitation",
-							resource,
-							recipient: { type: "email", email: "bob@example.test" },
-							role: "reader",
-							expiresAt: new Date(Date.now() + 60_000),
-							idempotencyKey: "email",
-						})
-					).ok,
-				).toBe(false);
+				expect(await alice.previewCommand?.(invitation)).toMatchObject({ ok: true });
+				for (const recipient of [
+					{ type: "email", email: "bob@example.test" },
+					{ type: "subject", subject: { type: "service", id: "bob" } },
+				] as const) {
+					const command = { ...invitation, recipient, idempotencyKey: recipient.type };
+					expect(await alice.previewCommand?.(command)).toMatchObject(refusal);
+					expect(await alice.execute(command)).toMatchObject(refusal);
+				}
+				// The row stays locked, but its expiry can pass between lock and commit.
+				await executor.query(
+					"UPDATE identity_projection SET revision=revision+1, expires_at=clock_timestamp()+interval '1 second' WHERE tenant_id=$1 AND id='bob'",
+					[tenantId],
+				);
+				let reachedSeal = false;
+				lab.trace.hook = async (sql) => {
+					if (!sql.includes("AS recipient_live")) return;
+					lab.trace.hook = undefined;
+					reachedSeal = true;
+					await Bun.sleep(1100);
+				};
+				expect((await invite("expired-during-write")).ok).toBe(false);
+				expect(reachedSeal).toBe(true);
+				const pending = await executor.query(
+					"SELECT invitation_id FROM notes_rolebook_invitation WHERE tenant_id=$1",
+					[tenantId],
+				);
+				expect(pending.rows).toHaveLength(0);
+				await executor.query(
+					"UPDATE identity_projection SET revision=revision+1, expires_at=NULL WHERE tenant_id=$1 AND id='bob'",
+					[tenantId],
+				);
 				// Commit a disable after the initial decision, just before the transaction
 				// locks account eligibility. A stale decision must never issue an invite.
 				for (const id of ["alice", "bob"]) {
@@ -222,7 +243,8 @@ for (const provider of ["clerk", "better-auth"] as const) {
 				}
 				await enable("bob", false);
 				expect(await provision("bob")).toBe(false);
-				expect((await invite("disabled")).ok).toBe(false);
+				expect(await alice.previewCommand?.(invitation)).toMatchObject(refusal);
+				expect(await invite("disabled")).toMatchObject(refusal);
 				expect((await bob.execute(accept)).ok).toBe(false);
 				await enable("bob", true);
 				await enable("alice", false);

@@ -421,7 +421,12 @@ const clerk = createClerkClient({
 	secretKey: requiredEnv("CLERK_SECRET_KEY"),
 	publishableKey: requiredEnv("${choices.framework === "next" ? "NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY" : "CLERK_PUBLISHABLE_KEY"}"),
 });`
-		: `import { auth } from "${imp("auth")}";`
+		: `import { auth } from "${imp("auth")}";
+
+// Better Auth omits server-only endpoints from its public API type.
+const readAccount = (auth.api as { rolebookAccountSession?: (input: { headers: Headers }) =>
+    Promise<{ userId: unknown; sessionUserId: unknown } | null> }).rolebookAccountSession;
+if (typeof readAccount !== "function") throw new Error("Install the generated accountSession plugin");`
 }
 
 ${CONTEXT_DOC}
@@ -435,12 +440,9 @@ ${
 		? `	const state = await clerk.authenticateRequest(request, { authorizedParties, acceptsToken: "session_token" });
 	if (state.isAuthenticated !== true || state.tokenType !== "session_token") return undefined;
 	const userId = state.toAuth().userId;`
-		: `	const session = await auth.api.getSession({
-		headers: request.headers,
-		query: { disableCookieCache: true },
-	});
-	if (!session || session.user?.id !== session.session?.userId) return undefined;
-	const userId = session.user?.id;`
+		: `	const session = await readAccount?.({ headers: request.headers });
+	if (!session || session.userId !== session.sessionUserId) return undefined;
+	const userId = session.userId;`
 }
 	const context = accounts.contextForUser(userId);
 	return context && matchesExpectedScope(request, context);
@@ -1029,16 +1031,42 @@ export const identity = accounts.identity;
 		);
 		if (auth === "better-auth") {
 			add(
+				inAuthz("account-session.ts"),
+				() => `${SERVER_ONLY}
+import type { BetterAuthPlugin } from "better-auth";
+import { createAuthEndpoint, getAuthoritativeSessionFromCtx, isStateful } from "better-auth/api";
+
+// Keep this endpoint server-only. A customSession projection can replace getSession.
+export const accountSession = {
+    id: "rolebook-account-session",
+    endpoints: {
+        rolebookAccountSession: createAuthEndpoint(
+            "/rolebook/account-session",
+            { method: "GET", metadata: { SERVER_ONLY: true, isAction: false } },
+            async (ctx) => {
+                if (!isStateful(ctx)) return null;
+                const current = await getAuthoritativeSessionFromCtx(ctx);
+                if (!current?.session || !current.user) return null;
+                return { userId: current.user.id, sessionUserId: current.session.userId };
+            },
+        ),
+    },
+} satisfies BetterAuthPlugin;
+`,
+			);
+			add(
 				inAuthz("auth.ts"),
 				(imp) => `${SERVER_ONLY}
 import { betterAuth } from "better-auth";
 import { pool } from "${imp("database")}";
+import { accountSession } from "${imp("account-session")}";
 
-// Already have Better Auth? Replace this file with a re-export of the instance serving
-// your auth route, for example: export { auth } from "../auth";
+// Already have Better Auth? Add accountSession to that instance's plugins,
+// then re-export the same instance here, for example: export { auth } from "../auth";
 export const auth = betterAuth({
-	database: pool,
-	emailAndPassword: { enabled: true },
+    database: pool,
+    emailAndPassword: { enabled: true },
+    plugins: [accountSession],
 });
 `,
 			);

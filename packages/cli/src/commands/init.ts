@@ -516,12 +516,13 @@ async function checkPostgresPeers(
 	manifest: Manifest,
 	pins: readonly string[],
 	adapterRange: string,
+	individual: boolean,
 ) {
 	const postgres = "@rolebook/sharing-postgres";
 	const sharing = "@rolebook/sharing";
 	const declared = everyDeclaredRange(manifest);
 
-	const peer = "^1.2.0 || ^2.0.0";
+	const peer = individual ? "^2.0.1" : "^1.2.0 || ^2.0.0";
 	let requiresSharing2 = !declared[sharing];
 	for (const [name, required] of [
 		[postgres, adapterRange],
@@ -781,7 +782,7 @@ function sharingSteps(
 		);
 		if (auth === "better-auth")
 			steps.push(
-				`Re-export the Better Auth instance serving your auth route from ${at("auth.ts")}, or configure the generated instance and migrate its database sessions separately.`,
+				`Add the generated accountSession plugin to your existing Better Auth instance and re-export it from ${at("auth.ts")}, or configure the generated instance and migrate its database sessions separately.`,
 			);
 		else
 			steps.push(
@@ -898,38 +899,43 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 			));
 		files.push({ path: file.path, status: present ? "exists" : "would-create" });
 	}
-	if (recipe.mode === "sharing" && (await containedDirectory(root, authzParts, false))) {
-		// Older organization recipes predate the individual marker. Inspect their distinctive
-		// bindings too, including files the requested recipe would otherwise skip.
-		for (const name of [
-			"policy.ts",
-			"database.ts",
-			"identity.ts",
-			"context.ts",
-			"auth.ts",
-			"sharing.ts",
-			"sharing-options.ts",
-			"sqlite-schema.ts",
-			"migrate.ts",
-			"resources.ts",
-			"env.ts",
-		]) {
-			const path = join(root, authz, name);
-			const info = await lstat(path).catch(() => undefined);
-			if (!info?.isFile()) continue;
-			const source = readFileSync(path, "utf8");
-			const marker = source.match(/^\/\/ Rolebook individual accounts \(.+\)$/m)?.[0];
-			const legacy =
-				/tenantColumn:\s*["']workspace_id["']|workspace_member|createBetterAuthSharing|create(?:Clerk|WorkOS)(?:Postgres|Sqlite)IdentityProjectionKit|organization\(\)|getRolebookMigrations|orgId/.test(
-					source,
-				);
-			if (
-				(marker && (!recipe.accounts || marker !== individualMarker(recipe.auth))) ||
-				(recipe.accounts ? legacy : source.includes("createPostgresAccountIdentity"))
-			)
-				throw usage(
-					`Incompatible account setup in ${authz}/${name}. Use a separate project or migrate the existing scaffold before changing account mode or provider.`,
-				);
+	if (recipe.mode === "sharing") {
+		for (const base of ["lib", "src"]) {
+			const directory = await containedDirectory(root, [base, "authz"], false);
+			if (!directory) continue;
+			// Older organization recipes predate the individual marker. Inspect their distinctive
+			// bindings too, including files the requested recipe would otherwise skip.
+			for (const name of [
+				"policy.ts",
+				"database.ts",
+				"identity.ts",
+				"account-session.ts",
+				"context.ts",
+				"auth.ts",
+				"sharing.ts",
+				"sharing-options.ts",
+				"sqlite-schema.ts",
+				"migrate.ts",
+				"resources.ts",
+				"env.ts",
+			]) {
+				const path = join(directory, name);
+				const info = await lstat(path).catch(() => undefined);
+				if (!info?.isFile()) continue;
+				const source = readFileSync(path, "utf8");
+				const marker = source.match(/^\/\/ Rolebook individual accounts \(.+\)$/m)?.[0];
+				const legacy =
+					/tenantColumn:\s*["']workspace_id["']|workspace_member|createBetterAuthSharing|create(?:Clerk|WorkOS)(?:Postgres|Sqlite)IdentityProjectionKit|organization\(\)|getRolebookMigrations|orgId/.test(
+						source,
+					);
+				if (
+					(marker && (!recipe.accounts || marker !== individualMarker(recipe.auth))) ||
+					(recipe.accounts ? legacy : source.includes("createPostgresAccountIdentity"))
+				)
+					throw usage(
+						`Incompatible account setup in ${base}/authz/${name}. Use a separate project or migrate the existing scaffold before changing account mode or provider.`,
+					);
+			}
 		}
 	}
 	const conflicts = files.filter((file) => file.status === "exists").map((file) => file.path);
@@ -940,7 +946,12 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 	const existingWorker =
 		sqlite && recipe.auth === "better-auth" && (await usesExistingWorker(from, manifest));
 	const ranges = recipe.accounts
-		? { ...PACKAGE_RANGES, "@rolebook/cli": "^1.3.0", "@rolebook/sharing-postgres": "^1.3.0" }
+		? {
+				...PACKAGE_RANGES,
+				"@rolebook/sharing": "^2.0.1",
+				"@rolebook/cli": "^1.3.0",
+				"@rolebook/sharing-postgres": "^1.3.0",
+			}
 		: existingWorker
 			? { ...SQLITE_PACKAGE_RANGES, [SQLITE_ADAPTER]: "^1.2.0" }
 			: sqlite
@@ -995,7 +1006,13 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 	}
 	const pins = postgres || sharing?.status === "add" ? await sharing1Pins(root, manifest) : [];
 	if (postgres) {
-		await checkPostgresPeers(root, manifest, pins, ranges["@rolebook/sharing-postgres"] as string);
+		await checkPostgresPeers(
+			root,
+			manifest,
+			pins,
+			ranges["@rolebook/sharing-postgres"] as string,
+			!!recipe.accounts,
+		);
 	} else if (pins.length > 0) {
 		dependencies = dependencies.map((pkg) =>
 			pkg.name === "@rolebook/sharing" ? { ...pkg, range: SHARING_1_RANGE } : pkg,

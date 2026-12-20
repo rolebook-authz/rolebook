@@ -6,7 +6,7 @@ import {
 	validLocalIdentityId,
 } from "./local-identity-lifecycle.js";
 import { captureOwnData, isCheckedPgExecutor } from "./pg-executor.js";
-import type { QualifiedIdentifier } from "./schema.js";
+import { quoteIdentifier, type QualifiedIdentifier } from "./schema.js";
 import type { ParameterizedSqlExecutor } from "./sql.js";
 import type { PostgresSharingStackOptions } from "./stack.js";
 
@@ -16,6 +16,7 @@ const accounts = new WeakMap<
 	{
 		readonly executor: ParameterizedSqlExecutor;
 		readonly identity: AccountIdentity;
+		readonly table: string;
 	}
 >();
 
@@ -30,8 +31,8 @@ export function assertAccountStack(
 		throw new TypeError("Use the original account identity and executor together");
 }
 
-export function isAccountSource(source: object | undefined): boolean {
-	return source !== undefined && accounts.has(source);
+export function accountTableFor(source: object | undefined): string | undefined {
+	return source && accounts.get(source)?.table;
 }
 
 /**
@@ -69,7 +70,7 @@ export function createPostgresAccountIdentity(options: {
 		fences: local.projection,
 		pageResolver: local.projection.identity,
 	});
-	accounts.set(local.source, { executor, identity });
+	accounts.set(local.source, { executor, identity, table: quoteIdentifier(table) });
 	return Object.freeze({
 		tenantId,
 		identity,

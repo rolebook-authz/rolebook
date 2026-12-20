@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { run } from "./harness.js";
 import { linkBuiltPackages, typecheck } from "./scaffold-check.js";
@@ -31,6 +31,12 @@ test("individual accounts require sharing, a supported provider and PostgreSQL",
 		[...individual, "--auth", "clerk", "--db", "sqlite"],
 	])
 		expect((await init(...args)).code).not.toBe(0);
+	const oldSharing = setup({
+		"package.json": { dependencies: { "@rolebook/sharing": "2.0.0" } },
+	});
+	expect(
+		(await oldSharing.init(...individual, "--auth", "clerk", "--db", "postgres")).stderr,
+	).toContain("^2.0.1");
 	const pinned = setup({
 		"package.json": { dependencies: { "@rolebook/sharing-postgres": "1.2.0" } },
 	});
@@ -45,6 +51,10 @@ for (const provider of ["clerk", "better-auth"]) {
 		const org = setup();
 		expect((await org.init(...args)).code).toBe(0);
 		expect((await org.init(...args, ...individual, "--dry-run")).stderr).toContain(
+			"Incompatible account",
+		);
+		mkdirSync(join(org.cwd, "src"));
+		expect((await org.init(...args, ...individual, "--framework", "next")).stderr).toContain(
 			"Incompatible account",
 		);
 		const route = "app/api/auth/[...all]/route.ts";
@@ -115,10 +125,9 @@ export function createClerkClient() {
  return {isAuthenticated: !!session,tokenType:session?.tokenType ?? "session_token",toAuth:()=>({userId:session.user.id,orgId:"untrusted",metadata:{tenant:"wrong"}})};
  }};
 }
-export const auth = {api:{getSession({headers,query}) {
+export const auth = {api:{rolebookAccountSession({headers}) {
  assert.equal(headers.get("cookie"),"session=test");
- assert.deepEqual(query,{disableCookieCache:true});
- return session;
+ return session ? { userId: session.user.id, sessionUserId: session.session.userId } : null;
 }}};
 `,
 		);
@@ -173,3 +182,60 @@ for (const header of ["x-rolebook-actor","x-rolebook-tenant","x-rolebook-workspa
 				expect(verify(invalid, "lib/authz/context.ts").exitCode).not.toBe(0);
 	}, 30000);
 }
+
+test("Better Auth reads the stored subject even when customSession replaces both IDs", async () => {
+	const { cwd, init, read } = setup();
+	expect(
+		(await init(...individual, "--db", "postgres", "--auth", "better-auth", "--framework", "next"))
+			.code,
+	).toBe(0);
+	linkBuiltPackages(cwd);
+	// Keep Sharing on its generated pg executor. Only the test sign-in store is in memory.
+	writeFileSync(
+		join(cwd, "lib/authz/auth.ts"),
+		read("auth.ts")
+			.replace(
+				'import { pool } from "./database";',
+				'import { Database } from "bun:sqlite";\nimport { customSession } from "better-auth/plugins";',
+			)
+			.replace("database: pool,", 'database: new Database(":memory:"), baseURL:"http://app.test",')
+			.replace(
+				"plugins: [accountSession]",
+				'plugins: [accountSession, customSession(async ({user,session}) => ({user:{...user,id:"projected"},session:{...session,userId:"projected"}}))]',
+			),
+	);
+	writeFileSync(
+		join(cwd, "check-session.ts"),
+		`
+import assert from "node:assert/strict";
+import { auth } from "./lib/authz/auth";
+import { getContext } from "./lib/authz/context";
+await (await auth.$context).runMigrations();
+const origin="http://app.test";
+const signUp = await auth.handler(new Request(origin+"/api/auth/sign-up/email",{
+    method:"POST", headers:{"content-type":"application/json",origin},
+    body:JSON.stringify({name:"Alice",email:"alice@example.test",password:crypto.randomUUID()}),
+}));
+assert.equal(signUp.status,200);
+const {user}=await signUp.json();
+const headers={cookie:signUp.headers.getSetCookie().map(s=>s.split(";")[0]).join("; ")};
+const projected=await auth.api.getSession({headers});
+assert.equal(projected.user.id,"projected");
+assert.equal(projected.session.userId,"projected");
+const context=await getContext(new Request(origin+"/api/sharing",{headers}));
+assert.equal(context.actor.id,user.id);
+assert.notEqual(context.actor.id,"projected");
+assert.equal((await auth.handler(new Request(origin+"/api/auth/rolebook/account-session",{headers}))).status,404);
+`,
+	);
+	const result = Bun.spawnSync([process.execPath, "check-session.ts"], {
+		cwd,
+		env: {
+			...process.env,
+			BETTER_AUTH_SECRET: crypto.randomUUID() + crypto.randomUUID(),
+			DATABASE_URL: "postgres://localhost/example",
+			ROLEBOOK_ACCOUNT_NAMESPACE: "test",
+		},
+	});
+	if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+}, 30000);

@@ -2002,6 +2002,7 @@ Connect [individual accounts](/docs/recipes/individual-accounts) using the same 
 The server fixes `tenantId` as `account:<provider>:<namespace>`. Pass only a verified user ID
 to `contextForUser`. An invalid ID returns `undefined`. A valid context neither provisions
 the user nor proves eligibility. The stack requires an eligible user for subject invitations.
+Use `@rolebook/sharing` 2.0.1 or later in the 2.x line so previews enforce the same recipient rules.
 
 ### `createPostgresLocalIdentityAdapter`
 

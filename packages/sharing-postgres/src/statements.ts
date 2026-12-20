@@ -72,7 +72,7 @@ import { noncanonicalTenantKey } from "./tenant-key-codec.js";
  */
 export interface PostgresAdapterContext {
 	/** Captured once from the identity bound to this adapter. */
-	readonly individualAccounts: boolean;
+	readonly accountTable: string | undefined;
 	readonly options: CreatePostgresSharingAdapterOptions;
 	/** Subject types that may hold memberships but never own a resource. */
 	readonly groupSubjectTypes: ReadonlySet<string>;
@@ -179,7 +179,7 @@ function resourceSelectList(descriptor: PostgresResourceDescriptor): string {
 /** Validate and quote every identifier once, in the order construction has always checked them. */
 export function createAdapterContext(
 	options: CreatePostgresSharingAdapterOptions,
-	individualAccounts = false,
+	accountTable?: string,
 ): PostgresAdapterContext {
 	const resource = options.resource;
 	const descriptor = Object.freeze({
@@ -253,7 +253,7 @@ export function createAdapterContext(
 		}
 	};
 	return Object.freeze({
-		individualAccounts,
+		accountTable,
 		options,
 		groupSubjectTypes,
 		warnOnce,

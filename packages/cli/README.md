@@ -101,7 +101,8 @@ catalog), `env.ts` (required settings fail closed), `database.ts`, `sharing.ts`,
 recipe:
 
 - With individual accounts, `identity.ts` binds the app's account table to a server-defined namespace.
-  `context.ts` verifies the session for `/api/sharing`. Your app provisions users and synchronizes bans.
+  `context.ts` verifies the session for `/api/sharing`. Register the generated `accountSession` plugin on
+  your Better Auth instance. Your app provisions users and synchronizes bans.
 - Clerk and WorkOS with organizations: `identity.ts`, a local identity projection kit kept current by verified webhooks,
   with an explicit `ROLE_MAP` (membership alone grants nothing); `context.ts`, whose `getContext`
   verifies the provider's server session, takes the tenant from its active organization, refuses a
