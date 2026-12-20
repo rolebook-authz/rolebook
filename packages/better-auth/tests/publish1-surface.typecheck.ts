@@ -5,6 +5,7 @@ import {
 	type RolebookPeerPin,
 	type RolebookActivationResult,
 	type RolebookLifecycleHooks,
+	type RolebookLifecycleApproval,
 	type RolebookLifecycleResult,
 	type CreatePostgresTenancyBetterAuthSharingOptions,
 	type CreateSqliteTenancyBetterAuthSharingOptions,
@@ -51,8 +52,16 @@ export async function provision(auth: RolebookAuthLike, lifecycle: RolebookLifec
 	const result: RolebookLifecycleResult = await membership.suspend(hold);
 	await membership.clearHold(hold);
 	await membership.resume(input);
+	const retired: RolebookLifecycleResult = await membership.retire(input);
+	const evidence: Pick<RolebookLifecycleApproval, "permanentDeparture" | "priorClearanceRevoked"> =
+		{
+			permanentDeparture: true,
+			priorClearanceRevoked: true,
+		};
+	// @ts-expect-error Only the independent verifier attests permanent departure.
+	await membership.retire({ ...input, permanentDeparture: true });
 	await membership.readmit(input);
 	// @ts-expect-error A suspension records its hold ID and reason.
 	await membership.suspend(input);
-	return { result, sqlite, postgres, mixed, organization };
+	return { result, retired, evidence, sqlite, postgres, mixed, organization };
 }

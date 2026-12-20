@@ -14,6 +14,7 @@ export interface RolebookMembershipLifecycle {
 	suspend(input: RolebookHoldInput): Promise<RolebookLifecycleResult>;
 	clearHold(input: RolebookHoldInput): Promise<RolebookLifecycleResult>;
 	resume(input: RolebookLifecycleInput): Promise<RolebookLifecycleResult>;
+	retire(input: RolebookLifecycleInput): Promise<RolebookLifecycleResult>;
 	readmit(input: RolebookLifecycleInput): Promise<RolebookLifecycleResult>;
 }
 export type Action = keyof RolebookMembershipLifecycle;
@@ -54,6 +55,10 @@ export interface RolebookLifecycleApproval {
 	readonly sessionsInvalidated?: true;
 	readonly continuous?: true;
 	readonly freshAuthorization?: true;
+	/** Attest permanent departure of this exact binding, independently of eligibility. */
+	readonly permanentDeparture?: true;
+	/** Positive evidence that the recorded clearance lost authority for this reason. */
+	readonly priorClearanceRevoked?: true;
 	readonly ownershipResolved?: true;
 }
 export interface RolebookLifecycleHooks {
@@ -63,6 +68,6 @@ export interface RolebookLifecycleHooks {
 	verify(context: RolebookLifecycleContext): Promise<RolebookLifecycleApproval | null>;
 	/** Idempotent by operation. Invalidate all prior sessions for this subject,
 	 * including those missed by earlier failed operations. Called after suspension
-	 * commits and before readmission. */
+	 * commits and before retirement or readmission. */
 	invalidateSessions(context: RolebookLifecycleContext): Promise<void>;
 }

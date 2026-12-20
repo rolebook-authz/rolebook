@@ -1,4 +1,4 @@
-import { verifyRuntimeAuthority } from "./membership-activation-grants.js";
+import { admissionGuards, verifyRuntimeAuthority } from "./membership-activation-grants.js";
 import {
 	digest,
 	one,
@@ -155,7 +155,15 @@ async function pinnedLayout(s: Session, offline: boolean | "inspection") {
 	const extra = await q(
 		`WITH reserved AS (SELECT oid,nspname FROM pg_catalog.pg_namespace
  WHERE nspname IN ('rolebook_reconciliation','rolebook_membership'))
- SELECT 1 FROM pg_catalog.pg_proc p JOIN reserved n ON n.oid=p.pronamespace
+ SELECT 1 FROM pg_catalog.pg_class marker
+ JOIN reserved n ON n.oid=marker.relnamespace
+ WHERE n.nspname='rolebook_reconciliation' AND marker.relname='rblm_rec_arming'
+ AND EXISTS (SELECT FROM pg_catalog.aclexplode(marker.relacl) a WHERE a.grantee<>marker.relowner)
+ AND EXISTS (SELECT FROM pg_catalog.jsonb_array_elements_text(?::jsonb) AS required(relation)
+ WHERE NOT EXISTS (SELECT FROM pg_catalog.pg_trigger t
+ WHERE t.tgrelid=pg_catalog.to_regclass(required.relation)
+ AND t.tgname='rblm_rec_admission' AND t.tgenabled='O'))
+ UNION ALL SELECT 1 FROM pg_catalog.pg_proc p JOIN reserved n ON n.oid=p.pronamespace
  WHERE p.pronargs<>0 OR p.proname<>CASE n.nspname WHEN 'rolebook_reconciliation' THEN 'rblm_rec_guard' ELSE 'rblm_anchor_refuse' END
  UNION ALL SELECT 1 FROM pg_catalog.pg_type t JOIN reserved n ON n.oid=t.typnamespace
  WHERE t.typrelid=0 AND t.typelem=0
@@ -165,7 +173,7 @@ async function pinnedLayout(s: Session, offline: boolean | "inspection") {
  UNION ALL SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
  WHERE c.relname='rblm_deployment_anchor' AND n.nspname<>'rolebook_membership'
  AND (c.relpersistence<>'t' OR c.relnamespace=pg_catalog.pg_my_temp_schema()) LIMIT 1`,
-		[],
+		[JSON.stringify(admissionGuards(s).map(([relation]) => relation))],
 	);
 	requireFact(!extra.length);
 	return digest("postgres", [

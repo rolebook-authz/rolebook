@@ -406,7 +406,17 @@ export async function verifyDeployment(s: Session, seal: Seal, offline = false) 
  NOT EXISTS (SELECT 1 FROM ${rec.tenant_counter} t WHERE t.tenant_id=h.tenant_id)
  OR NOT EXISTS (SELECT 1 FROM ${rec.account_head} a WHERE a.subject_id=h.subject_id)
  OR NOT EXISTS (SELECT 1 FROM ${s.c.ledger.bindings.sql} b WHERE b.deployment_id=? AND b.tenant_id=h.tenant_id AND b.subject_type='user' AND b.subject_id=h.subject_id AND b.generation>=h.generation)
- OR (h.tenure IS NOT NULL AND NOT EXISTS (SELECT 1 FROM ${rec.tenure_claim} k WHERE k.tenant_id=h.tenant_id AND k.subject_id=h.subject_id AND k.tenure=h.tenure AND k.generation=h.generation AND k.operation_id=h.operation_id))
+ OR (h.tenure IS NOT NULL AND NOT EXISTS (SELECT 1 FROM ${rec.tenure_claim} k WHERE k.tenant_id=h.tenant_id AND k.subject_id=h.subject_id AND k.tenure=h.tenure AND k.generation=h.generation AND (k.operation_id=h.operation_id OR EXISTS (
+ SELECT 1 FROM ${rec.job} old_job JOIN ${rec.job} new_job ON new_job.tenant_id=old_job.tenant_id AND new_job.subject_id=old_job.subject_id
+ AND new_job.old_generation=old_job.old_generation AND new_job.next_m=old_job.next_m AND new_job.origin=old_job.origin
+ AND new_job.intent=old_job.intent AND COALESCE(new_job.old_m,'')=COALESCE(old_job.old_m,'') AND COALESCE(new_job.old_u,'')=COALESCE(old_job.old_u,'')
+ JOIN ${rec.history} original ON original.tenant_id=old_job.tenant_id AND original.subject_id=old_job.subject_id
+ AND original.operation_id=old_job.operation_id AND original.generation=old_job.old_generation AND original.proof=old_job.proof
+ AND original.phase=CASE WHEN old_job.intent='rejoin' THEN 'rejoin' ELSE 'block' END
+ WHERE old_job.tenant_id=h.tenant_id AND old_job.subject_id=h.subject_id AND old_job.operation_id=k.operation_id
+ AND old_job.old_generation=h.generation-1 AND old_job.next_m=k.tenure AND old_job.state='superseded' AND old_job.revision=2
+ AND new_job.operation_id=h.operation_id AND new_job.state='rebound' AND new_job.revision=2 AND new_job.proof LIKE 'readmit.%'
+ AND COALESCE(new_job.next_u,'')=COALESCE(h.account,'') AND h.proof LIKE 'readmit.%'))))
  OR (h.account IS NOT NULL AND NOT EXISTS (SELECT 1 FROM ${rec.account_claim} u WHERE u.subject_id=h.subject_id AND u.account=h.account))) LIMIT 1`,
 				[s.c.deploymentId],
 			)

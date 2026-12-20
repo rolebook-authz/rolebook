@@ -85,6 +85,7 @@ export function createMembershipLifecycle(options: {
 		suspend: (input) => run("suspend", input),
 		clearHold: (input) => run("clearHold", input),
 		resume: (input) => run("resume", input),
+		retire: (input) => run("retire", input),
 		readmit: (input) => run("readmit", input),
 	});
 }

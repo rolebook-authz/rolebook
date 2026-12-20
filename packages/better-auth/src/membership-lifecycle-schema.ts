@@ -35,7 +35,7 @@ export function lifecycleSchema(pg: boolean): readonly string[] {
  CHECK(epoch>0 AND actor_generation>0),
  CHECK(tenant_id<>'' AND subject_id<>'' AND operation_id<>'' AND actor<>'' AND proof<>'' AND fingerprint<>'' AND recorded_at<>''),
  CHECK((action IN ('suspend','clearHold') AND hold_id IS NOT NULL AND hold_id<>'' AND reason IS NOT NULL AND reason<>'')
- OR (action IN ('resume','readmit') AND hold_id IS NULL AND reason IS NULL)),
+ OR (action IN ('resume','readmit','retire') AND hold_id IS NULL AND reason IS NULL)),
  PRIMARY KEY (tenant_id,subject_id,epoch),UNIQUE (operation_id))${pg ? "" : " STRICT, WITHOUT ROWID"}`,
 		`CREATE UNIQUE INDEX ${pg ? "" : "main."}rblm_rec_lifecycle_one_suspend ON ${pg ? table : "rblm_rec_lifecycle"} (tenant_id,subject_id,hold_id) WHERE ${pg ? "action OPERATOR(pg_catalog.=) 'suspend'::pg_catalog.text" : "action='suspend'"}`,
 		...(pg

@@ -614,8 +614,9 @@ eligible. It is a fixture for the contract kit, not a production adapter. The re
 On built-in PostgreSQL and Bun SQLite, `@rolebook/better-auth` single and membership-table
 kits require explicit, atomic operator activation after migrations. Pin the returned marker
 outside the database on a fresh runtime. Missing or mismatched evidence denies admission,
-reads and writes. A backup may replay the same marker. Restores and moves require independent
-rotation, invalidation of prior sessions and reconciliation of subsequent grants and revocations.
+reads and writes. A backup may replay the same marker. There is no in-place marker rotation.
+For restores and moves, keep traffic off, set up a clean deployment offline, invalidate
+prior sessions and reconcile grants and revocations before serving traffic.
 Keep operator credentials separate from the restricted PostgreSQL runtime.
 
 Suspension blocks owners too. Independent reason holds survive session invalidation failures.
@@ -634,7 +635,10 @@ before attesting to it. Never attest to success based solely on a committed susp
 
 Clear each hold independently. If a clearance loses authority, use a new operation ID
 and fresh independent approval for that same hold and reason. This appends an audit event,
-advances the epoch and leaves other holds unchanged. At recovery, revalidate the latest
+advances the epoch and leaves other holds unchanged. A different proof alone cannot
+replace a live clearance. If the recorded peer is still active at the recorded generation,
+the verifier must positively attest `priorClearanceRevoked: true` for that reason. Refuse
+ambiguous or unavailable evidence. At recovery, revalidate the latest
 clearance for every hold against a verified active peer authorized for its reason, excluding
 aliases and direct or transitive authority from the target. Without one, refuse recovery.
 Resume requires proven session invalidation, continuous identity and membership and all
@@ -645,7 +649,10 @@ Bind retries to the full state and epoch. If the approver or successor changes d
 use a new operation ID and fresh approval. The reservation fences earlier attempts before
 session invalidation. An unchanged proposal retains its cleanup job. A changed proposal
 supersedes the pending job and preserves its history and abandoned identity claims. Recovery
-rechecks ownership and session invalidation before publication.
+rechecks ownership and session invalidation before publication. A proof change alone
+cannot redirect a pending job. A frozen account proposal cannot be redirected while
+another tenant has a pending admission or a binding on that proposal. Do not rotate
+account identity in place over those bindings.
 
 During a shared account rotation, a suspended tenant still participates in the final
 identity check. Suppose tenant T1 has published account `u2` and suspended the member.
@@ -657,6 +664,23 @@ Once T1 is eligible again with the exact published membership tenure and account
 retry T2's original operation with its approval reverified. A different approver requires
 fresh approval and a new operation ID. Successful publication activates `u2` and T2's
 binding. T1 remains suspended with its holds intact.
+
+For permanent departure in either mode, call `retire` only with independent evidence
+that the exact old membership ended. Missing or ineligible source rows never authorize
+retirement by themselves. An authenticated, active independent peer must attest
+`permanentDeparture: true` and `ownershipResolved: true`. Without that peer, leave
+access blocked. Invalidate prior sessions and independently prove `sessionsInvalidated`
+before cleanup. The locked source checks reject a live membership, a different tenure
+or an unrelated account. During a shared freeze the source may already show the proposed
+account for the exact old tenure. This applies both before and after the sibling publishes.
+
+Retry `progress` with the same operation until `retired`. Retirement removes old grants
+and preserves holds. Clearing a hold on a retired binding leaves it retired. Rejoining
+requires a separately authorized `readmit` with a fresh tenure or account and all current
+clearances verified. Ordinary reconciliation cannot publish over a hold, including one
+added during cleanup. Once a permanently departed sibling is retired, retry the pending
+tenant's publication under its own reverified authority. Activation still requires a
+consistent account across all remaining bindings.
 See [application tenancy](site/better-auth.mdx#single-and-membership-table-tenancy).
 
 In organization mode, `@rolebook/better-auth` relies on that fence for Better Auth's `member` and `user` rows, so its

@@ -358,9 +358,148 @@ function reconnect(handler: (request: Request) => Promise<Response>, original: A
 	return agent;
 }
 
+async function grantRuntimeAccess(engine: Engine) {
+	if (engine.dialect === "postgres" && runtimeUrl) {
+		for (const grant of [
+			"USAGE ON SCHEMA auth, app, org, ledger",
+			"SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA auth,app",
+			"SELECT, UPDATE ON ALL TABLES IN SCHEMA org",
+		])
+			await engine.query(`GRANT ${grant} TO ${runtimeName}`);
+	}
+}
+
 for (const [dialect, open, skip] of ENGINES)
 	for (const mode of ["single", "membership-table"] as const)
 		describe.skipIf(skip)(`Public activation: ${dialect} ${mode}`, () => {
+			test("retirement requires an independent departure decision and preserves holds until clearance", async () => {
+				const engine = await open();
+				const kits: AnyBetterAuthSharingKit[] = [];
+				try {
+					await applicationTables(engine);
+					const bootstrap = await engine.kit(mode);
+					kits.push(bootstrap);
+					const admin = start(engine, bootstrap, mode);
+					await (await getMigrations(admin.options as never)).runMigrations();
+					const peer = await signUp(engine, admin.handler, mode, "peer");
+					const target = await signUp(engine, admin.handler, mode, "target");
+					await getRolebookMigrations(admin).apply();
+					await grantRuntimeAccess(engine);
+					const result = await getRolebookMembership(admin).activate({ operationId: "activate" });
+					if (result.status === "refused") throw new Error(result.reason);
+					const runtime = await engine.kit(mode, result.activation);
+					kits.push(runtime);
+					const serving = start(engine, runtime, mode);
+					const members = getRolebookMembership(serving);
+					const pin = await members.pinPeer(new Headers({ cookie: peer.agent.cookieHeader() }), {
+						tenantId: TENANT,
+					});
+					let permanent = false;
+					let invalidated = false;
+					let failInvalidation = true;
+					const offline = await engine.kit(mode, result.activation, undefined, {
+						async verify(ctx) {
+							if (
+								ctx.tenantId !== pin.tenantId ||
+								ctx.subjectId !== target.id ||
+								ctx.deploymentId !== pin.deploymentId ||
+								ctx.restoreEpoch !== pin.restoreEpoch
+							)
+								return null;
+							return {
+								actor: pin.actor,
+								actorGeneration: pin.actorGeneration,
+								proof: "holdId" in ctx ? ctx.holdId : ctx.operationId,
+								verified: true,
+								independentIdentity: true,
+								authorityComplete: true,
+								targetAliases: [],
+								authoritySources: [],
+								ownershipResolved: true,
+								...("reason" in ctx ? { approvedReason: ctx.reason } : {}),
+								...(ctx.action === "retire" && permanent
+									? { permanentDeparture: true as const }
+									: {}),
+								...(ctx.action === "readmit" ? { freshAuthorization: true as const } : {}),
+								...(invalidated ? { sessionsInvalidated: true as const } : {}),
+							};
+						},
+						async invalidateSessions(ctx) {
+							if (ctx.action === "retire" && failInvalidation) throw new Error("unavailable");
+							await engine.query(
+								`DELETE FROM ${dialect === "sqlite" ? "session" : "auth.session"} WHERE "userId"=?`,
+								[ctx.subjectId],
+							);
+							invalidated = true;
+						},
+					});
+					kits.push(offline);
+					const op = getRolebookMembership(start(engine, offline, mode));
+					const subject = { tenantId: TENANT, subjectId: target.id };
+					const departure = { ...subject, operationId: "depart" };
+					expect(
+						await refusalCode(op.retire({ ...departure, permanentDeparture: true } as never)),
+					).toBe("TypeError");
+					permanent = true;
+					expect((await op.retire({ ...departure, operationId: "still-active" })).status).toBe(
+						"refused",
+					);
+					permanent = false;
+					const hold = { ...subject, holdId: "review", reason: "review", operationId: "suspend" };
+					expect(await op.suspend(hold)).toEqual({ status: "suspended" });
+					invalidated = false;
+					if (mode === "single")
+						await engine.query(`UPDATE ${userTable(engine)} SET active=? WHERE id=?`, [
+							dialect === "sqlite" ? 0 : false,
+							target.id,
+						]);
+					else
+						await engine.query(
+							`UPDATE ${membershipTable(engine)} SET status='ended' WHERE tenant_id=? AND user_id=?`,
+							[TENANT, target.id],
+						);
+					expect(await op.retire(departure)).toEqual({
+						status: "refused",
+						reason: "authorization_required",
+					});
+					permanent = true;
+					expect(await op.retire(departure)).toEqual({ status: "invalidation_pending" });
+					failInvalidation = false;
+					const retired = await op.retire(departure);
+					expect(retired.status === "progress" ? await op.retire(departure) : retired).toEqual({
+						status: "retired",
+					});
+					expect(await op.retire(departure)).toEqual({ status: "already_applied" });
+					if (mode === "single")
+						await engine.query(
+							`UPDATE ${userTable(engine)} SET active=?, incarnation='new-account' WHERE id=?`,
+							[truthy(engine), target.id],
+						);
+					else
+						await engine.query(
+							`UPDATE ${membershipTable(engine)} SET status='active', tenure='new-tenure' WHERE tenant_id=? AND user_id=?`,
+							[TENANT, target.id],
+						);
+					expect((await members.admitFirst(subject)).status).toBe("refused");
+					expect((await op.readmit({ ...subject, operationId: "held" })).status).toBe("refused");
+					expect(await op.clearHold({ ...hold, operationId: "clear" })).toEqual({
+						status: "cleared",
+					});
+					expect((await op.resume({ ...subject, operationId: "no-resume" })).status).toBe(
+						"refused",
+					);
+					const rejoin = { ...subject, operationId: "rejoin" };
+					invalidated = false;
+					const admitted = await op.readmit(rejoin);
+					expect(admitted.status === "progress" ? await op.readmit(rejoin) : admitted).toEqual({
+						status: "rebound",
+					});
+				} finally {
+					for (const kit of kits) await kit.close();
+					await engine.close();
+				}
+			});
+
 			test("offline activation, retry, fresh runtime, late sign-up, read, write and stale pin", async () => {
 				const engine = await open();
 				const kits: AnyBetterAuthSharingKit[] = [];
@@ -378,14 +517,7 @@ for (const [dialect, open, skip] of ENGINES)
 					await (await getMigrations(admin.options as never)).runMigrations();
 					const owner = await signUp(engine, admin.handler, mode, "owner", [TENANT, OTHER]);
 					await getRolebookMigrations(admin).apply();
-					if (dialect === "postgres" && runtimeUrl) {
-						for (const grant of [
-							"USAGE ON SCHEMA auth, app, org, ledger",
-							"SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA auth,app",
-							"SELECT, UPDATE ON ALL TABLES IN SCHEMA org",
-						])
-							await engine.query(`GRANT ${grant} TO ${runtimeName}`);
-					}
+					await grantRuntimeAccess(engine);
 					const operator = getRolebookMembership(admin);
 					expect("enroll" in operator).toBe(false);
 					const args = { operationId: "deploy" };
@@ -816,6 +948,7 @@ async function leastPrivilegedRuntime(
 			await operator.suspend(hold),
 			await operator.clearHold(hold),
 			await operator.resume(target),
+			await operator.retire(target),
 			await operator.readmit(target),
 		])
 			expect(result).toEqual({ status: "refused", reason: "authorization_required" });

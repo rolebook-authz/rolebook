@@ -125,6 +125,11 @@ export function getRolebookMembership<TAuth extends RolebookAuthLike>(
 			await initialized();
 			return boundOperator(kit).lifecycle().resume(request);
 		},
+		async retire(input: RolebookLifecycleInput) {
+			const request = captureRequest(input, baseKeys);
+			await initialized();
+			return boundOperator(kit).lifecycle().retire(request);
+		},
 		async readmit(input: RolebookLifecycleInput) {
 			const request = captureRequest(input, baseKeys);
 			await initialized();

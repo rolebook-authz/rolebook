@@ -1110,8 +1110,16 @@ before the application loads the history values.
 Use the same schema for `betterAuthTables.schema` and `catalog.sharingSchema`. Both operator and
 runtime pools must resolve unqualified names there first. On PostgreSQL only, set
 `tenancy.runtimeRole` to the name of the restricted application role before activation. Omit
-it if no separate role is needed. The role must already exist, differ from the operator, have no memberships in other roles
-and lack `SUPERUSER`, `CREATEROLE`, `CREATEDB`, `REPLICATION` and `BYPASSRLS`.
+it if no separate role is needed. Use an existing, dedicated role distinct from the operator.
+It must have no role memberships, no `pg_` prefix and none of `SUPERUSER`, `CREATEROLE`,
+`CREATEDB`, `REPLICATION` or `BYPASSRLS`. It must not own the database or protected objects.
+
+Check effective privileges on every source, resource, Sharing, control and ledger schema and on
+`rolebook_membership` and `rolebook_reconciliation`. The runtime must have neither `CREATE` nor
+`USAGE WITH GRANT OPTION`. Check grants to `PUBLIC`, especially `CREATE` on the `public` schema
+in older PostgreSQL deployments that use it. Remove conflicting grants and schema-owner default
+grants before activation. Unsafe runtime privileges can cause `activate()` to return
+`privilege_missing`. Later privilege changes can invalidate verification.
 
 Rolebook never infers a runtime role. After `apply()` and before activation, grant it schema
 `USAGE` for the application, resources, Sharing, controls and ledger, and `SELECT, UPDATE` on
@@ -1119,7 +1127,7 @@ the user and membership source tables. Grant ordinary resource, Sharing and cont
 (`SELECT, INSERT, UPDATE, DELETE` on the tables the application manages) and the privileges
 Better Auth needs for its own operations. Remove default grants to other roles on new
 reconciliation tables before activation. Reserve `CREATE` on the two protected schemas for
-their owners. Do not grant the runtime ownership of the database or protected objects. Activation grants the following additional rights.
+their owners. Activation grants the following additional rights.
 
 | Objects | Runtime privileges |
 | --- | --- |
@@ -1136,7 +1144,9 @@ their owners. Do not grant the runtime ownership of the database or protected ob
 
 PostgreSQL requires an update privilege for row locks. The binding check fixes `subject_type`
 to `user`, and the account guard rejects changes to `subject_id`. The runtime cannot update
-binding state, generation, or account incarnations. Changes to protected grants, including
+binding state, generation, or account incarnations. Sealed insert guards restrict runtime
+inserts into bindings, account heads, history, claims and counters to the initial forms used
+by `admitFirst()`. Changes to protected grants, including
 read grants, or adding role memberships or privileged attributes invalidate verification.
 Unrelated tables are outside this check. Use the runtime role for ordinary Sharing,
 including invitation journaling, and `admitFirst()`. Run lifecycle commands, including `readmit()`,
@@ -1193,9 +1203,10 @@ export function decodeTrustedPeer(
 
 **Authenticate the server approval record separately from deployment credentials.** Give the
 approval a short expiry. Bind it to the exact operation ID and action, deployment ID, restore
-and lifecycle epochs, tenant, peer and peer generation, target and target generation, and
-the full hold snapshot. For a hold, include its exact ID and reason. Authenticate and validate
-the entire job before decoding the decimal generation. Never accept a peer ID, pin, proof or
+and lifecycle epochs, tenant, peer and peer generation, target and target generation,
+old and proposed account incarnations and tenures, and the full hold snapshot. For a hold,
+include its exact ID and reason. Authenticate and validate the entire job before decoding
+the decimal generation. Never accept a peer ID, pin, proof or
 generation from a client, convert through a JavaScript number or guess generation one.
 
 In `liveDecision`, recheck the approver's live authority against independent trusted records
@@ -1226,12 +1237,17 @@ export function resumeContinuousMembership() {
   return members.resume({ ...subject, operationId: "case-812-resume" });
 }
 
+export function retireEndedMembership() {
+  return members.retire({ ...subject, operationId: "case-812-retire" });
+}
+
 export function admitNewTenure() {
   return members.readmit({ ...subject, operationId: "case-812-readmit" });
 }
 ```
 
-These are separate authorized jobs. Check each outcome before advancing. In PostgreSQL jobs,
+These are separate authorized jobs. Choose the action that matches the verified evidence.
+Check each outcome before advancing. In PostgreSQL jobs,
 use the offline operator instance in place of the SQLite `auth` above.
 
 For each `verify` call, supply the verified `actor`, `actorGeneration`, stable `proof`, all
@@ -1255,7 +1271,10 @@ and return the same actor, generation, proof and approved reason.
   exists, recovery is unsupported and returns `authorization_required`.
   Even a deployment operator cannot re-enable a sole user. If a proof expires or its approver
   leaves, call `clearHold` again for the same hold and reason with a fresh operation ID and a
-  new independent approval. Recovery rechecks the latest clearance for every hold.
+  new independent approval. A changed proof alone cannot replace a live clearance. If the
+  database still shows an active approver at that generation, the verifier must independently
+  confirm loss of authority for that reason and attest `priorClearanceRevoked: true`.
+  Recovery rechecks the latest clearance for every hold.
 - Resume only after every hold is cleared, previous sessions are provably invalidated and both
   identity and membership have been continuous (`continuous` and `sessionsInvalidated`). Only still-valid grants apply.
 - In single mode, readmission needs a configured `user.incarnation` with a changed value.
@@ -1278,6 +1297,28 @@ the account frozen. Restore the exact previously published source tuple, includi
 incarnation and membership tenure, and restore eligibility. Retry the pending operation with
 the same operation ID and unchanged approval while that approval remains valid. Tenant-local
 holds remain in effect.
+
+**Permanent departure.** In either mode, call `retire` only after independently establishing
+that the exact membership has ended permanently. A missing row or failed eligibility check
+alone never establishes departure. Rolebook does not retire members automatically. The source
+must be absent or ineligible for that binding. A remaining membership row must match the
+ended tenure. A remaining account incarnation must match the original or the proposed
+incarnation already frozen for that account change. Never change a source value to force
+retirement.
+
+An active independent peer must authorize retirement for that tenant, subject, generation and
+ended tenure or account. Resolve ownership first. In `verify`, attest `permanentDeparture: true`
+and `ownershipResolved: true` only with that evidence. The suspension-only operator cannot
+retire a member. Without an independent peer, stop. The job calls `invalidateSessions` before
+cleanup and rechecks the approval with `sessionsInvalidated: true` after independently verified
+revocation. Retry `invalidation_pending` or `progress` with the exact same operation and live
+approval until `retired`. An exact completed retry can return `already_applied`.
+
+Retirement leaves access blocked and preserves local holds. A peer can `clearHold` while the
+subject is retired. Clearance alone does not restore access. A rejoin requires all holds
+cleared, a new tenure in membership-table mode or a new account incarnation in single mode,
+and a separate, freshly authorized `readmit` operation. Neither `admitFirst` nor `resume`
+can reopen a retired binding.
 
 ## Lifecycle on your database
 
@@ -2721,6 +2762,7 @@ interface RolebookMembershipLifecycle {
   suspend(input: RolebookHoldInput): Promise<RolebookLifecycleResult>;
   clearHold(input: RolebookHoldInput): Promise<RolebookLifecycleResult>;
   resume(input: RolebookLifecycleInput): Promise<RolebookLifecycleResult>;
+  retire(input: RolebookLifecycleInput): Promise<RolebookLifecycleResult>;
   readmit(input: RolebookLifecycleInput): Promise<RolebookLifecycleResult>;
 }
 ```
@@ -2755,6 +2797,8 @@ interface RolebookLifecycleApproval {
   readonly sessionsInvalidated?: true;
   readonly continuous?: true;
   readonly freshAuthorization?: true;
+  readonly permanentDeparture?: true;
+  readonly priorClearanceRevoked?: true;
   readonly ownershipResolved?: true;
 }
 ```
@@ -2814,7 +2858,7 @@ type RolebookLifecycleResult = Reconciliation | Readonly<{
 }>;
 ```
 
-A suspension, clearance or resume returns `suspended`, `cleared` or `resumed`. On `invalidation_pending`, retry session invalidation through the same operation. Retry readmission on `progress` until `rebound`. An exact replay can return `already_applied`. Never treat `blocked`, `retired` or `refused` as admission.
+A suspension, clearance or resume returns `suspended`, `cleared` or `resumed`. On `invalidation_pending`, retry session invalidation through the same operation. On `progress`, repeat the current operation until `retired` for departure or `rebound` for readmission. An exact replay can return `already_applied`. Never treat `blocked`, `retired` or `refused` as admission.
 
 ### `RolebookFirstAdmissionInput`
 

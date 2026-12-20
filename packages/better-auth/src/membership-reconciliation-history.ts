@@ -37,6 +37,7 @@ export async function participants(
 		Partial<Pick<Mandate, "intent">> & { oldM: string | null; oldU: string | null },
 	write: boolean,
 	suspensionOnly = false,
+	mode: "normal" | "departure" | "retiredReplay" | "checkClearer" = "normal",
 ) {
 	const { q, rec, c } = s;
 	const { tenantId: t, subjectId: id, actor } = m;
@@ -78,6 +79,37 @@ export async function participants(
 			(await q(`SELECT 1 FROM ${user.table} r WHERE ${quote(user.id)}=? LIMIT 2${s.share}`, [uid]))
 				.length <= 1,
 		);
+	// Read both sides separately under the locks above. A missing user must
+	// never conceal a different membership tenure (or vice versa).
+	if (mode === "departure" || mode === "retiredReplay") {
+		const config = c.source.configuration;
+		if (membership && config.membership) {
+			const tenure = s.textColumns(["tenure"], [], { tenure: quote(config.membership.tenure) });
+			const rows = await tenure.query(
+				`SELECT ${tenure.sql} FROM ${membership.table} WHERE ${quote(membership.tenant)}=? AND ${quote(membership.subject)}=? LIMIT 2`,
+				[t, id],
+			);
+			requireFact(!rows.length || one(rows).tenure === m.oldM, "conflict");
+		}
+		if (config.user.incarnation) {
+			const account = s.textColumns(["account"], [], { account: quote(config.user.incarnation) });
+			const rows = await account.query(
+				`SELECT ${account.sql} FROM ${user.table} WHERE ${quote(user.id)}=? LIMIT 2`,
+				[id],
+			);
+			const head = heads.get(id);
+			if (rows.length) {
+				const value = one(rows).account;
+				requireFact(
+					value === m.oldU ||
+						(head?.state === "frozen" && head.proposed_u === value) ||
+						(mode === "retiredReplay" && head?.state === "active" && head.current_u === value),
+					"conflict",
+				);
+			}
+		}
+	}
+	let actorValid = false;
 	const subjects = new Map<string, Subject>();
 	const binding = s.textColumns(
 		["mode", "subject_id", "tenant_id", "deployment_id", "subject_type", "state"],
@@ -108,21 +140,25 @@ export async function participants(
 				s,
 				t,
 				uid,
-				uid === id && m.intent === "remove" ? { m: m.oldM, u: m.oldU } : undefined,
+				uid === id && m.intent === "remove" && mode !== "departure"
+					? { m: m.oldM, u: m.oldU }
+					: undefined,
 			),
 			head,
 		};
-		if (uid === actor)
-			requireFact(
+		if (uid === id && (mode === "departure" || mode === "retiredReplay"))
+			requireFact(!subject.live, "conflict");
+		if (uid === actor) {
+			actorValid =
 				subject.g === m.actorGeneration &&
-					subject.state === "active" &&
-					head.state === "active" &&
-					head.current_u === subject.u &&
-					subject.live &&
-					subject.live.m === subject.m &&
-					subject.live.u === subject.u,
-				"authorization_required",
-			);
+				subject.state === "active" &&
+				head.state === "active" &&
+				head.current_u === subject.u &&
+				!!subject.live &&
+				subject.live.m === subject.m &&
+				subject.live.u === subject.u;
+			requireFact(actorValid || mode === "checkClearer", "authorization_required");
+		}
 		subjects.set(uid, subject);
 	}
 	// History and claims are append-only under immutable triggers. Read without row locks.
@@ -155,7 +191,7 @@ export async function participants(
 					[v.id, digest("account-claim", [v.u]), v.u],
 				),
 			);
-	return { target: subjects.get(id) as Subject, revision };
+	return { target: subjects.get(id) as Subject, revision, actorValid };
 }
 
 export async function inspectJob(
@@ -164,7 +200,13 @@ export async function inspectJob(
 	phase: Phase,
 	readmission: string | false = false,
 ) {
-	const { target: v, revision } = await participants(s, m, phase !== "step");
+	const { target: v, revision } = await participants(
+		s,
+		m,
+		phase !== "step",
+		false,
+		readmission && m.intent === "remove" ? "departure" : "normal",
+	);
 	const { q, rec } = s;
 	const { tenantId: t, subjectId: id, operationId: op, expectedGeneration: g, intent } = m;
 	// Check the immutable successor keys. The target binding
@@ -205,14 +247,15 @@ export async function inspectJob(
 			const previous = one(pending, "conflict");
 			opaque(previous.operation_id);
 			requireFact(
-				String(previous.proof).startsWith("readmit.") === !!readmission &&
+				(readmission || !String(previous.proof).startsWith("readmit.")) &&
 					previous.g === String(g) &&
 					previous.rev === "1" &&
 					previous.operation_id !== op &&
 					previous.old_m === v.m &&
 					previous.old_u === v.u &&
 					previous.origin === origin &&
-					(previous.intent !== intent ||
+					((readmission && !String(previous.proof).startsWith("readmit.")) ||
+						previous.intent !== intent ||
 						previous.next_m !== m.nextM ||
 						previous.next_u !== m.nextU),
 				"conflict",
@@ -254,7 +297,7 @@ export async function inspectJob(
 			phase === "start" &&
 				(prior ||
 					v.state === origin ||
-					(readmission && v.state === "suspended" && intent === "replace")),
+					(readmission && v.state === "suspended" && intent !== "rejoin")),
 			"conflict",
 		);
 	if (intent === "rejoin") {
@@ -315,12 +358,36 @@ export async function inspectJob(
 	// every abandoned account claim, including across sibling tenants.
 	const redirect =
 		!!readmission && !job && v.head.state === "frozen" && replacing && v.head.proposed_u !== next.u;
+	if (redirect) {
+		const previous = claim(v.head.proposed_u);
+		requireFact(
+			previous &&
+				!(
+					await q(
+						`SELECT 1 FROM ${rec.job} WHERE subject_id=? AND tenant_id<>? AND state='pending' AND next_u=? LIMIT 1`,
+						[id, t, previous],
+					)
+				).length &&
+				!(
+					await q(
+						`SELECT 1 FROM ${s.c.ledger.bindings.sql} WHERE deployment_id=? AND subject_type='user' AND subject_id=? AND tenant_id<>? AND user_incarnation=? LIMIT 1`,
+						[s.c.deploymentId, id, t, previous],
+					)
+				).length,
+			"conflict",
+		);
+	}
 	const frozen =
 		v.head.state === "frozen" && replacing && (v.head.proposed_u === next.u || redirect);
 	requireFact(
 		intent === "rejoin"
 			? v.head.state === "active" || ((job || prior || readmission) && frozen)
-			: (v.head.current_u === v.u || (readmission && frozen)) &&
+			: (v.head.current_u === v.u ||
+					(readmission &&
+						v.head.state === "frozen" &&
+						v.head.proposed_u === v.u &&
+						(frozen || intent === "remove")) ||
+					(readmission && frozen && job && v.head.current_u !== v.u)) &&
 					(v.head.state === "active" ||
 						frozen ||
 						(v.head.state === "frozen" && intent === "remove")),
@@ -619,7 +686,8 @@ export async function publish(s: Session, m: Mandate, p: Pending) {
  ON j.tenant_id=h.tenant_id AND j.subject_id=h.subject_id AND j.old_generation=h.generation AND j.operation_id=h.operation_id
  WHERE h.tenant_id=? AND h.subject_id=? AND h.generation=? AND h.phase='retire'
  AND COALESCE(h.tenure,'')=? AND COALESCE(h.account,'')=?
- AND j.intent='remove' AND j.state='retired' AND j.revision=2 AND j.proof=h.proof`,
+ AND j.intent='remove' AND j.state='retired' AND j.revision=2 AND (j.proof=h.proof OR (j.proof LIKE 'readmit.%' AND h.proof LIKE 'readmit.%' AND EXISTS (
+ SELECT 1 FROM ${rec.history} b WHERE b.tenant_id=j.tenant_id AND b.subject_id=j.subject_id AND b.generation=j.old_generation AND b.phase='block' AND b.operation_id=j.operation_id AND b.proof=j.proof)))`,
 					[
 						row.tenant_id,
 						id,

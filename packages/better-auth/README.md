@@ -236,16 +236,22 @@ Activation binds eligible users atomically within a bounded bootstrap. An exact 
 the same marker. Nothing activates automatically. Store the marker independently and construct
 a fresh server kit with `tenancy.activation`. A malformed marker fails startup. A missing or
 mismatched marker blocks readiness, reads, checks, writes and `admitFirst`. On PostgreSQL,
-set `tenancy.runtimeRole` explicitly for a restricted server role before activation. Run lifecycle
-jobs on a separate activated operator kit. There is no in-place marker rotation. Restores, moves and protected
-grant or schema changes require fresh offline setup, session invalidation and reconciliation.
+set `tenancy.runtimeRole` explicitly before activation. Use a dedicated role outside the
+`pg_` namespace with no database ownership, role memberships or effective `CREATE` on protected
+schemas. Check `PUBLIC` grants on older installations. Unsafe grants can cause `privilege_missing`.
+Run lifecycle jobs on a separate activated operator kit. There is no in-place marker rotation.
+Restores, moves and protected grant or schema changes require fresh offline setup, session
+invalidation and reconciliation.
 Omit unused activation, runtime role and lifecycle settings entirely. Explicit `undefined` is invalid.
 
 Call `getRolebookMembership(auth).admitFirst({ tenantId, subjectId })` for newly eligible users.
 In either mode, call `getRolebookMembership(auth).pinPeer(headers, { tenantId })` on the runtime
-before a peer-approved job. Bind its authenticated actor, deployment, restore epoch, tenant and
-decimal-encoded generation to the trusted job. Restore the generation as a bigint. Recheck live
-authority independently under `verify` without acquiring another connection. Never trust a client pin.
+before a peer-approved job. A pin establishes identity only. Authenticate a short-lived approval
+separately from deployment credentials. Bind the peer, decimal generation, deployment, epochs,
+tenant, target, operation, action, hold and reason to the decision. Restore the generation as a
+bigint. Recheck live authority independently under `verify` without acquiring another connection.
+Never trust a client pin.
+
 Uninterrupted members need no approval. Configure `tenancy.lifecycle` to verify authority and
 invalidate sessions. Use `suspend` to block even an owner immediately, with one durable hold
 per reason. An independent operator can suspend a sole user. Only a verified active independent
@@ -255,7 +261,15 @@ Use `resume` only after all clearances, proven session invalidation and continuo
 membership. Only still-valid grants apply. For a new membership, resolve ownership explicitly
 and use `readmit` with fresh authorization to retire old grants before admitting it. Retry only
 with the same operation ID, state, epoch and evidence. Use unique hold IDs. Re-clear stale
-proofs with a new approval and operation. Each invalidation must cover all prior sessions.
+proofs with a new approval and operation. Verify revocation of the previous authority if the
+approver still appears active. Each invalidation must cover all sessions at invalidation time.
+
+Use `retire({ tenantId, subjectId, operationId })` only for an independently confirmed permanent
+departure. Ineligibility alone proves nothing about permanence. Require an active independent
+peer, resolved ownership and verified session invalidation. Retry `progress` until `retired`.
+Existing holds survive and can be cleared while retired. Rejoining requires fresh authorization
+through `readmit`. For temporary ineligibility during an account change, restore the exact
+published source and eligibility, then retry the pending operation with unchanged live approval.
 See [Returning members](https://rolebook.dev/docs/better-auth#returning-members) for retries.
 
 ## Server

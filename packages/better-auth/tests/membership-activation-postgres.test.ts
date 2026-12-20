@@ -10,6 +10,7 @@ import { createMembershipActivator, verifyActivation } from "../src/membership-a
 import { captureBinding } from "../src/membership-binding-config.js";
 import type { BindingPgPool } from "../src/membership-binding.js";
 import { session } from "../src/membership-reconciliation-layout.js";
+import { postgresLayout } from "../src/membership-reconciliation-postgres.js";
 import { createMembershipAdmitter } from "../src/membership-reconciliation.js";
 import {
 	membership,
@@ -70,6 +71,29 @@ for (const tenancy of [single, membership]) {
 				await pool.query(`GRANT CREATE ON SCHEMA rolebook_membership TO PUBLIC`);
 				expect((await owner.activate(db, "deploy")).status).toBe("refused");
 				await pool.query("REVOKE CREATE ON SCHEMA rolebook_membership FROM PUBLIC");
+				const unauthorized = { status: "refused", reason: "privilege_missing" } as const;
+				expect(
+					await createMembershipActivator(
+						config,
+						postgres,
+						tenancy === single,
+						"pg_monitor",
+					).activate(db, "deploy"),
+				).toEqual(unauthorized);
+				for (const [schema, grantee] of [
+					["app", role],
+					["rolebook", "PUBLIC"],
+					["ctl", role],
+					["res", role],
+				]) {
+					await pool.query(`GRANT CREATE ON SCHEMA ${schema} TO ${grantee}`);
+					expect(await owner.activate(db, "deploy")).toEqual(unauthorized);
+					await pool.query(`REVOKE CREATE ON SCHEMA ${schema} FROM ${grantee}`);
+				}
+				await pool.query(`GRANT USAGE ON SCHEMA app TO ${role} WITH GRANT OPTION`);
+				expect(await owner.activate(db, "deploy")).toEqual(unauthorized);
+				await pool.query(`REVOKE GRANT OPTION FOR USAGE ON SCHEMA app FROM ${role};
+ CREATE SCHEMA unrelated; GRANT CREATE ON SCHEMA unrelated TO ${role}`);
 				const attempts = await Promise.all([
 					owner.activate(db, "deploy"),
 					owner.activate(db, "deploy"),
@@ -96,6 +120,22 @@ for (const tenancy of [single, membership]) {
 						})
 					).status,
 				).toBe("admitted");
+				if (tenancy === membership) {
+					await pool.query("INSERT INTO app.member VALUES ('new-tenant','b','new-tenure','')");
+					expect(
+						await createMembershipAdmitter(c, first.seal, app, {}).admit({
+							tenantId: "new-tenant",
+							subjectId: "b",
+						}),
+					).toMatchObject({ status: "admitted", generation: 2n });
+					expect(
+						(
+							await runtime.query(
+								"SELECT revision::text AS n FROM rolebook_reconciliation.rblm_rec_tenant_counter WHERE tenant_id='new-tenant'",
+							)
+						).rows,
+					).toEqual([{ n: "1" }]);
+				}
 				await pool.query(
 					"CREATE TABLE app.unrelated(id int); GRANT SELECT ON app.unrelated TO rolebook_query_reader",
 				);
@@ -117,6 +157,62 @@ for (const tenancy of [single, membership]) {
 					expect(markerPath).toBe("pg_catalog, pg_temp");
 					expect(await path()).toBe(original);
 					await probe.query("ROLLBACK");
+					// These rows all target a fresh key. Require the admission guard's
+					// exception, not an incidental duplicate, CHECK or FK violation.
+					const table = tenancy === membership;
+					const tenant = table ? "'t'" : "'workspace'";
+					const tenure = table ? "'new-tenure'" : "NULL";
+					const account = table ? "'new-account'" : "NULL";
+					const op = "'admit_' || repeat('a',64)";
+					const binding = (
+						generation: number,
+						state: string,
+						deployment = "'dep'",
+						user = account,
+						scope = tenant,
+						mode = tenancy.mode,
+					) =>
+						`INSERT INTO app.rb_binding (deployment_id,tenant_id,subject_type,subject_id,mode,generation,state,membership_incarnation,user_incarnation)
+ VALUES (${deployment},${scope},'user','fresh','${mode}',${generation},'${state}',${tenure},${user})`;
+					const history = (
+						generation: number,
+						phase: string,
+						actor: string,
+						actorGeneration: number,
+						operation = op,
+					) =>
+						`INSERT INTO rolebook_reconciliation.rblm_rec_history VALUES
+ (${tenant},'fresh',${generation},'${phase}',${tenure},${account},${operation},repeat('a',64),'${actor}',${actorGeneration},'now')`;
+					for (const statement of [
+						binding(1, "active"),
+						binding(3, "active"),
+						binding(2, "retired"),
+						binding(2, "active", "'wrong'"),
+						binding(2, "active", "'dep'", table ? "NULL" : "'extra'"),
+						binding(2, "active", "'dep'", account, tenant, table ? "single" : "membership-table"),
+						...(!table ? [binding(2, "active", "'dep'", account, "'wrong'")] : []),
+						`INSERT INTO rolebook_reconciliation.rblm_rec_account_head VALUES ('fresh',${account},NULL,'active',1)`,
+						`INSERT INTO rolebook_reconciliation.rblm_rec_account_head VALUES ('fresh',${account},'next','frozen',0)`,
+						`INSERT INTO rolebook_reconciliation.rblm_rec_account_head VALUES ('fresh',${table ? "NULL" : "'extra'"},NULL,'active',0)`,
+						history(1, "admit", "source", 1),
+						history(2, "retire", "source", 1),
+						history(2, "admit", "offline", 1),
+						history(2, "admit", "source", 2),
+						history(2, "admit", "source", 1, "'initial'"),
+						...(table
+							? [
+									"INSERT INTO rolebook_reconciliation.rblm_rec_tenant_counter VALUES ('fresh',1)",
+									"INSERT INTO rolebook_reconciliation.rblm_rec_tenant_counter VALUES (repeat('t',129),0)",
+									"INSERT INTO rolebook_reconciliation.rblm_rec_account_head VALUES ('fresh',repeat('x',4097),NULL,'active',0)",
+									`INSERT INTO rolebook_reconciliation.rblm_rec_tenure_claim VALUES ('t','fresh',repeat('a',64),'x',3,${op})`,
+									"INSERT INTO rolebook_reconciliation.rblm_rec_account_claim VALUES ('fresh',repeat('a',64),'x','initial')",
+								]
+							: []),
+					])
+						await expect(probe.query(statement)).rejects.toMatchObject({
+							code: "P0001",
+							message: "immutable reconciliation record",
+						});
 					for (const statement of [
 						"UPDATE app.rb_binding SET state='retired'",
 						"UPDATE app.rb_binding SET generation=generation+1",
@@ -142,6 +238,29 @@ for (const tenancy of [single, membership]) {
 				}
 				const alteration = await pool.connect();
 				try {
+					for (const change of [
+						"DROP TRIGGER rblm_rec_admission ON app.rb_binding",
+						"ALTER TABLE rolebook_reconciliation.rblm_rec_history DISABLE TRIGGER rblm_rec_admission",
+						`GRANT CREATE ON SCHEMA rolebook TO ${role}`,
+						"ALTER DEFAULT PRIVILEGES GRANT CREATE ON SCHEMAS TO PUBLIC",
+					]) {
+						await alteration.query("BEGIN");
+						await alteration.query(change);
+						// No digest comparison here: a missing guard must never be sealable.
+						const scope = session(
+							c,
+							async (sql, values) => (await alteration.query(sql, [...values])).rows,
+						);
+						await expect(postgresLayout(scope, "inspection")).rejects.toThrow();
+						await expect(
+							verifyActivation(
+								c,
+								first.seal,
+								async (sql, values) => (await alteration.query(sql, [...values])).rows,
+							),
+						).rejects.toThrow();
+						await alteration.query("ROLLBACK");
+					}
 					await alteration.query("BEGIN");
 					await alteration.query("GRANT UPDATE (state) ON app.rb_binding TO PUBLIC");
 					await expect(
@@ -216,6 +335,12 @@ test.skipIf(!SETUP_CAPS.createdb || !SETUP_CAPS.createrole)(
 				captureBinding(options(true, membership), postgres),
 				async (sql, values) => (await client.query(sql, [...values])).rows,
 			);
+			await verifyRuntimeAuthority(s);
+			// Ownership alone is enough. The reader has no explicit membership.
+			await client.query(`GRANT ${reader} TO CURRENT_USER WITH SET TRUE;
+ ALTER DATABASE authority_${stamp} OWNER TO ${reader}`);
+			await expect(verifyRuntimeAuthority(s)).rejects.toThrow("authorization_required");
+			await client.query("ROLLBACK TO baseline");
 			await verifyRuntimeAuthority(s);
 			await client.query(`GRANT ${group} TO ${reader}`);
 			await expect(verifyRuntimeAuthority(s)).rejects.toThrow("authorization_required");

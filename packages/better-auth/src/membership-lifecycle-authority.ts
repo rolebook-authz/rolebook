@@ -109,10 +109,21 @@ export async function approval(hooks: RolebookLifecycleHooks, ctx: RolebookLifec
 			freshAuthorization === true && ownershipResolved === true,
 			"authorization_required",
 		);
+	if (ctx.action === "retire")
+		requireFact(
+			a.permanentDeparture === true && ownershipResolved === true,
+			"authorization_required",
+		);
+	requireFact(
+		a.priorClearanceRevoked === undefined ||
+			(ctx.action === "clearHold" && a.priorClearanceRevoked === true),
+		"authorization_required",
+	);
 	const fingerprint = digest("lifecycle", [
 		suspensionOnly ? "operator" : "peer",
 		ctx.deploymentId,
 		ctx.restoreEpoch,
+		...(a.priorClearanceRevoked ? ["revoked"] : []),
 		ctx.action,
 		ctx.operationId,
 		ctx.tenantId,
@@ -136,7 +147,9 @@ export async function approval(hooks: RolebookLifecycleHooks, ctx: RolebookLifec
 		actor,
 		actorGeneration,
 		proof,
-		fingerprint: ctx.action === "readmit" ? `readmit.${fingerprint}` : fingerprint,
+		priorClearanceRevoked: a.priorClearanceRevoked === true,
+		fingerprint:
+			ctx.action === "readmit" || ctx.action === "retire" ? `readmit.${fingerprint}` : fingerprint,
 		suspensionOnly: suspensionOnly === true,
 		sessionsInvalidated: sessionsInvalidated === true,
 	});
