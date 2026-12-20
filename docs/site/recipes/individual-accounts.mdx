@@ -55,12 +55,13 @@ and resources. Never recycle a namespace or a user ID.
   For a new app, configure the generated instance and migrate its tables separately.
   The server-only endpoint reads the stored session even when `customSession` changes the
   user and session returned to clients. It checks that both stored IDs agree and refuses
-  stateless sessions. No organization plugin is required.
+  stateless sessions and answers replaced by response hooks. No organization plugin is required.
 
 Serve Sharing under `/api/sharing` for either provider. Follow the generated mounting
 instructions for your framework. Better Auth continues to handle its own sign-in routes.
 The optional `x-rolebook-actor` and `x-rolebook-tenant` headers can only confirm the
 verified session scope. Conflicts, workspace selectors and missing sessions are refused.
+The generated React provider sends both headers for the displayed scope so a stale tab cannot act as a newly signed-in user.
 Keep authentication failures generic and account status private.
 
 ## Create the application tables
@@ -146,7 +147,10 @@ For existing resources use the [Sharing checks](/docs/sharing) before returning 
 
 Invite a provisioned, eligible user by exact subject, such as
 `{ type: "subject", subject: { type: "user", id: "user_42" } }`. Email invitations
-are unavailable. A preview and a write both refuse an absent or disabled recipient.
+are unavailable. A new invitation and its preview refuse an absent or disabled recipient.
+If either recipient eligibility observation expires before preview completes, retry after
+`CONFLICT`. A still-authorized issuer retrying a committed invitation with the same key
+and inputs receives `ALREADY_APPLIED` without a token even if the recipient has since left.
 The write also checks the locked recipient's expiry just before commit. Only that user
 can accept, once, in the same tenant. Acceptance rechecks
 both the issuer and the recipient. Disablement blocks acceptance while either party is

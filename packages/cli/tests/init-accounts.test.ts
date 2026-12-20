@@ -98,6 +98,10 @@ for (const provider of ["clerk", "better-auth"]) {
 		expect(read("database.ts")).toContain('"tenant_id"');
 		expect(read("sharing-options.ts")).toContain("features: { listing: true }");
 		expect(read("rolebook-provider.tsx")).toContain("@rolebook/client");
+		expect(read("rolebook-provider.tsx")).toContain(
+			'"x-rolebook-actor": actor, "x-rolebook-tenant": tenant',
+		);
+		expect(read("rolebook-provider.tsx")).toContain("[actor, tenant]");
 		expect(read("migrate.ts")).toContain("planPostgresSharingStackMigrations");
 		expect(read("identity.ts")).toContain(`provider: "${provider}"`);
 		if (provider === "better-auth") expect(read("auth.ts")).not.toContain("organization");
@@ -125,12 +129,23 @@ export function createClerkClient() {
  return {isAuthenticated: !!session,tokenType:session?.tokenType ?? "session_token",toAuth:()=>({userId:session.user.id,orgId:"untrusted",metadata:{tenant:"wrong"}})};
  }};
 }
-export const auth = {api:{rolebookAccountSession({headers}) {
+export const createAuthEndpoint = (_path, _options, handler) => handler;
+export const isStateful = () => true;
+export const getAuthoritativeSessionFromCtx = ({headers}) => {
  assert.equal(headers.get("cookie"),"session=test");
- return session ? { userId: session.user.id, sessionUserId: session.session.userId } : null;
+ return session;
+};
+export const auth = {api:{async rolebookAccountSession(input) {
+ const {accountSession} = await import("./account-session");
+ return accountSession.endpoints.rolebookAccountSession(input);
 }}};
 `,
 		);
+		if (provider === "better-auth")
+			writeFileSync(
+				join(cwd, "lib/authz/account-session.ts"),
+				read("account-session.ts").replace('"better-auth/api"', '"./session"'),
+			);
 		writeFileSync(
 			join(cwd, "verify.ts"),
 			`
@@ -196,9 +211,12 @@ test("Better Auth reads the stored subject even when customSession replaces both
 		read("auth.ts")
 			.replace(
 				'import { pool } from "./database";',
-				'import { Database } from "bun:sqlite";\nimport { customSession } from "better-auth/plugins";',
+				'import { Database } from "bun:sqlite";\nimport { customSession } from "better-auth/plugins";\nimport { createAuthMiddleware } from "better-auth/api";',
 			)
-			.replace("database: pool,", 'database: new Database(":memory:"), baseURL:"http://app.test",')
+			.replace(
+				"database: pool,",
+				'database: new Database(":memory:"), baseURL:"http://app.test", hooks:{after:createAuthMiddleware(async ctx => { if(ctx.path === "/rolebook/account-session") return globalThis.replaceAnswer?.(ctx.context.returned); })},',
+			)
 			.replace(
 				"plugins: [accountSession]",
 				'plugins: [accountSession, customSession(async ({user,session}) => ({user:{...user,id:"projected"},session:{...session,userId:"projected"}}))]',
@@ -225,6 +243,26 @@ assert.equal(projected.session.userId,"projected");
 const context=await getContext(new Request(origin+"/api/sharing",{headers}));
 assert.equal(context.actor.id,user.id);
 assert.notEqual(context.actor.id,"projected");
+const read = () => getContext(new Request(origin+"/api/sharing",{headers}));
+assert.deepEqual(await Promise.all([read(),read()]),[context,context]);
+globalThis.replaceAnswer = () => ({userId:"other",sessionUserId:"other"});
+assert.equal(await read(),undefined);
+globalThis.replaceAnswer = answer => ({...answer});
+assert.equal(await read(),undefined);
+let second;
+// Hold the first hook until the second call has produced its own genuine answer.
+let finish;
+const other = new Promise(resolve => {finish = resolve;});
+globalThis.replaceAnswer = answer => {
+ if (!second) { second = answer; return other; }
+ finish(answer);
+ return answer;
+};
+const concurrent = await Promise.all([read(),read()]);
+assert.equal(concurrent.filter(value => value === undefined).length,1);
+assert.equal(concurrent.find(Boolean).actor.id,user.id);
+globalThis.replaceAnswer = () => second;
+assert.equal(await read(),undefined);
 assert.equal((await auth.handler(new Request(origin+"/api/auth/rolebook/account-session",{headers}))).status,404);
 `,
 	);

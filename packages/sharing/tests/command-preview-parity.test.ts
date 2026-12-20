@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { definePolicy, trustedResource } from "@rolebook/core";
+import { registerAdapterCapabilities } from "../src/capabilities.js";
 import { sealEffectiveState } from "../src/execution.js";
 import {
 	carryFactExpiryLookup,
@@ -1725,6 +1726,51 @@ describe("previewCommand final check uses opening and closing live ends", () => 
 		).resolves.toEqual(conflict);
 	});
 
+	function accountsAdapter(adapter: SharingAdapter) {
+		registerAdapterCapabilities(adapter, {
+			checkedQueryExecutor: false,
+			pageIdentitySource: undefined,
+			readEligibleSubjectsCallable: false,
+			invitationRecipientFence: true,
+			requiresEligibleUserInvitation: true,
+			policyFence: false,
+			listingKeyColumns: false,
+			matchesPolicyStoreExecutor: () => false,
+		});
+		return adapter;
+	}
+	const invitation = {
+		kind: "issueInvitation",
+		resource: project,
+		recipient: { type: "subject", subject: invitee },
+		role: "viewer",
+		expiresAt: new Date(start.getTime() + 4 * HOUR),
+	} as const;
+	for (const observation of [1, 2])
+		test(`invitation recipient observation ${observation} expires during closing facts`, async () => {
+			const lab = setup({
+				withAdapter: (memory, clock) => accountsAdapter(advanceOnClosingFacts(memory, clock)),
+				identityOverride: (subject, count) =>
+					subject.id === invitee.id
+						? { authorizationFacts: [factAt(invitee, count === observation ? near : far)] }
+						: undefined,
+			});
+			expect(await lab.asOwner.previewCommand?.(invitation)).toEqual(conflict);
+		});
+	test("only an authorized issuer can replay after the recipient leaves", async () => {
+		const lab = setup({ withAdapter: (memory) => accountsAdapter({ ...memory }) });
+		const command = { ...invitation, idempotencyKey: "invite" };
+		expect((await lab.asOwner.execute(command)).code).toBe("APPLIED");
+		lab.eligible.delete(invitee.id);
+		const retry = await lab.asOwner.execute(command);
+		expect(retry.code).toBe("ALREADY_APPLIED");
+		expect(retry).not.toHaveProperty("invitation");
+		expect((await lab.asOwner.execute({ ...command, idempotencyKey: "new" })).code).toBe(
+			"FORBIDDEN",
+		);
+		lab.eligible.delete(owner.id);
+		expect((await lab.asOwner.execute(command)).ok).toBe(false);
+	});
 	test("invitation path: a shortened closing actor end conflicts", async () => {
 		const lab = setup({
 			withAdapter: advanceOnClosingFacts,

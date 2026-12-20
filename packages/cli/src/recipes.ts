@@ -422,10 +422,10 @@ const clerk = createClerkClient({
 	publishableKey: requiredEnv("${choices.framework === "next" ? "NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY" : "CLERK_PUBLISHABLE_KEY"}"),
 });`
 		: `import { auth } from "${imp("auth")}";
+import { readAccountSession, type AccountEndpoint } from "${imp("account-session")}";
 
 // Better Auth omits server-only endpoints from its public API type.
-const readAccount = (auth.api as { rolebookAccountSession?: (input: { headers: Headers }) =>
-    Promise<{ userId: unknown; sessionUserId: unknown } | null> }).rolebookAccountSession;
+const readAccount = (auth.api as { rolebookAccountSession?: AccountEndpoint }).rolebookAccountSession;
 if (typeof readAccount !== "function") throw new Error("Install the generated accountSession plugin");`
 }
 
@@ -440,7 +440,7 @@ ${
 		? `	const state = await clerk.authenticateRequest(request, { authorizedParties, acceptsToken: "session_token" });
 	if (state.isAuthenticated !== true || state.tokenType !== "session_token") return undefined;
 	const userId = state.toAuth().userId;`
-		: `	const session = await readAccount?.({ headers: request.headers });
+		: `	const session = readAccount && await readAccountSession(readAccount, request.headers);
 	if (!session || session.userId !== session.sessionUserId) return undefined;
 	const userId = session.userId;`
 }
@@ -814,14 +814,18 @@ export function RolebookProvider({ children }: { readonly children: ReactNode })
 ${CLIENT_BOUNDARY}
 import { createSharingClient } from "@rolebook/client";
 import { SharingProvider } from "@rolebook/react";
-import type { ReactNode } from "react";
+${
+	choices.accounts
+		? 'import { useMemo, type ReactNode } from "react";'
+		: `import type { ReactNode } from "react";
 
-const client = createSharingClient({ baseUrl: "/api/sharing" });
+const client = createSharingClient({ baseUrl: "/api/sharing" });`
+}
 
 /**
  * Labels for the signed-in session, passed down from a server component that read the same
  * verified session as getContext. Keep them equal to the session the client sends: they key the
- * caches, they are never sent.
+ * caches${choices.accounts ? ". Actor and tenant are sent only to confirm the session scope." : ", they are never sent."}
  */
 export interface RolebookScope {
 	readonly actor: string;
@@ -837,7 +841,16 @@ export function RolebookProvider({
 	readonly scope: RolebookScope;
 	readonly children: ReactNode;
 }) {
-	return (
+${
+	choices.accounts
+		? `	const { actor, tenant } = scope;
+	const client = useMemo(() => createSharingClient({
+		baseUrl: "/api/sharing",
+		headers: { "x-rolebook-actor": actor, "x-rolebook-tenant": tenant },
+	}), [actor, tenant]);
+`
+		: ""
+}	return (
 		<SharingProvider client={client} scope={scope} actions={${ACTIONS.replaceAll("\n", "\n\t\t")}}>
 			{children}
 		</SharingProvider>
@@ -1036,6 +1049,20 @@ export const identity = accounts.identity;
 import type { BetterAuthPlugin } from "better-auth";
 import { createAuthEndpoint, getAuthoritativeSessionFromCtx, isStateful } from "better-auth/api";
 
+// An after hook can replace the result. Accept only the frozen answer minted for this call.
+const CALL = Symbol("account-session");
+type Answer = Readonly<{ userId: unknown; sessionUserId: unknown }>;
+const answers = new WeakMap<object, Answer>();
+export type AccountEndpoint = (input: { headers: Headers; [CALL]: object }) => Promise<unknown>;
+
+export async function readAccountSession(endpoint: AccountEndpoint, headers: Headers) {
+    const call = {};
+    const result = await endpoint({ headers, [CALL]: call });
+    const answer = answers.get(call);
+    answers.delete(call);
+    return result === answer ? answer : undefined;
+}
+
 // Keep this endpoint server-only. A customSession projection can replace getSession.
 export const accountSession = {
     id: "rolebook-account-session",
@@ -1047,7 +1074,10 @@ export const accountSession = {
                 if (!isStateful(ctx)) return null;
                 const current = await getAuthoritativeSessionFromCtx(ctx);
                 if (!current?.session || !current.user) return null;
-                return { userId: current.user.id, sessionUserId: current.session.userId };
+                const answer = Object.freeze({ userId: current.user.id, sessionUserId: current.session.userId });
+                const call = (ctx as { [CALL]?: object })[CALL];
+                if (call) answers.set(call, answer);
+                return answer;
             },
         ),
     },

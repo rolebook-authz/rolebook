@@ -245,6 +245,9 @@ for (const provider of ["clerk", "better-auth"] as const) {
 				expect(await provision("bob")).toBe(false);
 				expect(await alice.previewCommand?.(invitation)).toMatchObject(refusal);
 				expect(await invite("disabled")).toMatchObject(refusal);
+				const replay = await invite("invite");
+				expect(replay.code).toBe("ALREADY_APPLIED");
+				expect(replay).not.toHaveProperty("invitation");
 				expect((await bob.execute(accept)).ok).toBe(false);
 				await enable("bob", true);
 				await enable("alice", false);
