@@ -1,0 +1,904 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import {
+	AccessListingUnavailableError,
+	createHmacInvitationTokens,
+	createSharing,
+	defineSharing,
+	generateInvitationTokenKey,
+	generateListingCursorKey,
+	type TenantIdentityAdapter,
+} from "@rolebook/sharing";
+import { Pool, type PoolClient } from "pg";
+import {
+	observePages,
+	type PageHooks,
+	type PageObservations,
+} from "../../../sharing-testkit/prototypes/access-page-consistency/harness.js";
+import { createPostgresSharingAdapter, type PostgresResourceDescriptor } from "../../src/index.js";
+import { createPgExecutor } from "../../src/pg-executor.js";
+import { postgresTestUrl } from "../postgres-gate.js";
+import {
+	bucketSum,
+	countingPoolSource,
+	counterexampleCandidateSql,
+	type DriverCounts,
+	originalCandidateSql,
+	trustedTable,
+} from "./expiry-control.js";
+import {
+	FLAT_ACTOR,
+	FLAT_MEMBER_ROLES,
+	FLAT_OWNERSHIP_ROLE,
+	FLAT_POLICY,
+	FLAT_ROWS,
+	FLAT_TEAM,
+	FLAT_TENANT,
+	type FlatSeed,
+	flatAllIds,
+	flatExpectedGrants,
+	flatId,
+	seedFlat,
+} from "./flat.js";
+
+/*
+ * Expiry controls over the GS flat fixture on real PostgreSQL (the 13,000-project tenant whose first
+ * 3,000 memberships expired in 2020). Everything runs through the original legacy `createSharing`
+ * listing over the production adapter; nothing here changes runtime SQL or answers a request.
+ *
+ * - ec.original.*: the full ordered walk at limits 25 and 100, with request and driver counts
+ *   pinned separately. Driver calls are counted at the test-owned pool, below `createPgExecutor`.
+ * - ec.fail.*: ten corrupt-evidence cases on fresh seeds (five faults at an expired-only target and
+ *   at a live one). Every case must drain to `snapshot_unavailable` with nothing disclosed.
+ * - ec.counterexample: beside each refusal, a hand-written candidate query with the rejected expiry
+ *   filter on the member branch, at the refused page's own instant. It skips four of the five
+ *   expired-only corrupt targets the original path refuses, so the filter stays rejected.
+ * - ec.boundary.*: the filter's microsecond boundary in SQL, and the listing-level overlap, live
+ *   group deny and seal-crossing retry, with uuid-page-evidence.integration.test.ts as the oracle.
+ *
+ * Records are aggregate counts and outcomes only: no row data, identifiers or connection details.
+ * Run (requires a disposable restricted PostgreSQL 18 database with C order for the full gate):
+ *   ROLEBOOK_REQUIRE_POSTGRES=1 bun test packages/sharing-postgres/tests/baseline/expiry-control.test.ts --timeout 120000
+ */
+
+const WALK_TIMEOUT = 300_000;
+const CASE_TIMEOUT = 180_000;
+const MAX_REQUESTS = 1_000;
+const C_ORDER = "C-order reference";
+
+const open = new Set<{ dispose(): Promise<void> }>();
+
+afterAll(async () => {
+	await Promise.all([...open].map((fixture) => fixture.dispose()));
+}, 120_000);
+
+type Tenant = ReturnType<ReturnType<typeof createSharing>["forTenant"]>;
+
+interface DecoderProbe {
+	/** The target ID whose decoder invocations are counted. */
+	readonly target: string;
+	/** Throw from the decoder on the target. */
+	readonly fail: boolean;
+	calls: number;
+}
+
+interface Fixture {
+	readonly pool: Pool;
+	readonly schema: string;
+	readonly seed: FlatSeed;
+	readonly order: string;
+	readonly counter: ReturnType<typeof countingPoolSource>;
+	/** A legacy (unversioned, unbound) listing for alice over a fresh observed adapter. */
+	listing(
+		hooks?: PageHooks,
+		decoder?: DecoderProbe,
+	): { readonly tenant: Tenant; readonly observed: PageObservations };
+	dispose(): Promise<void>;
+}
+
+async function prepare(): Promise<Fixture> {
+	const schema = `rbec_${crypto.randomUUID().replaceAll("-", "")}`;
+	const pool = new Pool({
+		connectionString: postgresTestUrl,
+		max: 6,
+		idleTimeoutMillis: 1_000,
+		connectionTimeoutMillis: 10_000,
+		options: `-c search_path=${schema}`,
+	});
+	let disposed = false;
+	const fixture = {
+		async dispose() {
+			if (disposed) return;
+			disposed = true;
+			open.delete(fixture);
+			try {
+				await pool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+			} finally {
+				await pool.end();
+			}
+		},
+	};
+	open.add(fixture);
+	const seed = await seedFlat(pool, { schema, expiredPrefix: true });
+	const counter = countingPoolSource(pool);
+	const executor = createPgExecutor(counter.source);
+	const identity: TenantIdentityAdapter = {
+		async resolvePrincipal(input) {
+			return (await seed.projection.identity.resolvePrincipalInTransaction({ executor, ...input }))
+				.principal;
+		},
+		async matchesInvitationRecipient() {
+			return false;
+		},
+	};
+	const cursorKey = generateListingCursorKey();
+	const listing = (hooks: PageHooks = {}, decoder?: DecoderProbe) => {
+		const descriptor: PostgresResourceDescriptor = decoder
+			? {
+					...seed.descriptor,
+					resourceFromRow: (row) => {
+						if (row.id === decoder.target) {
+							decoder.calls += 1;
+							if (decoder.fail) throw new Error("injected decoder failure");
+						}
+						return seed.descriptor.resourceFromRow(row);
+					},
+				}
+			: seed.descriptor;
+		const adapter = observePages(
+			createPostgresSharingAdapter({
+				executor,
+				resource: descriptor,
+				lockEligibleSubjects: seed.projection.lockEligibleSubjects,
+				pageIdentity: { source: identity, resolver: seed.projection.identity },
+			}),
+			hooks,
+		);
+		const tenant = createSharing({
+			definition: defineSharing({
+				policy: FLAT_POLICY,
+				resources: {
+					project: {
+						memberRoles: FLAT_MEMBER_ROLES,
+						ownershipRole: FLAT_OWNERSHIP_ROLE,
+						actions: { read: "project:read", manage: "project:manage" },
+						management: {
+							members: "project:manage",
+							invitations: "project:manage",
+							ownership: "project:manage",
+						},
+						adapter,
+					},
+				},
+			}),
+			identity,
+			invitationTokens: createHmacInvitationTokens(generateInvitationTokenKey()),
+			listingCursorKey: cursorKey,
+		}).forTenant({ tenantId: FLAT_TENANT, actor: FLAT_ACTOR });
+		return { tenant, observed: adapter.observed };
+	};
+	return Object.assign(fixture, {
+		pool,
+		schema,
+		seed,
+		order: await databaseOrder(pool),
+		counter,
+		listing,
+	});
+}
+
+/** "C-order reference" on a C or POSIX database, else the database's own locale. */
+async function databaseOrder(pool: Pool): Promise<string> {
+	const result = await pool.query<{ provider: string; datcollate: string; locale: string | null }>(
+		`SELECT COALESCE(to_jsonb(d)->>'datlocprovider', 'c') AS provider, d.datcollate,
+  COALESCE(to_jsonb(d)->>'datlocale', to_jsonb(d)->>'daticulocale') AS locale
+FROM pg_catalog.pg_database d WHERE d.datname = current_database()`,
+	);
+	const row = result.rows[0];
+	if (!row) throw new Error("the database row is missing");
+	const locale = row.provider === "c" ? row.datcollate : row.locale;
+	return (row.provider === "c" || row.provider === "b") && (locale === "C" || locale === "POSIX")
+		? C_ORDER
+		: `database order (${locale ?? "unknown"})`;
+}
+
+function record(caseId: string, order: string, fields: Record<string, unknown>): void {
+	console.log(
+		`EC_RECORD ${JSON.stringify({
+			suite: "expiry-control",
+			caseId,
+			configuration: order,
+			runtime: `bun ${Bun.version}`,
+			driver: "pg",
+			...fields,
+		})}`,
+	);
+}
+
+interface CapturedPage {
+	readonly ids: readonly string[];
+	readonly continuation: string | undefined;
+	readonly exhausted: boolean;
+}
+
+function list(tenant: Tenant, limit: number, cursor: string | undefined) {
+	return tenant.listAccessible({
+		type: "project",
+		action: "read",
+		limit,
+		...(cursor === undefined ? {} : { cursor }),
+	});
+}
+
+async function request(tenant: Tenant, limit: number, cursor?: string): Promise<CapturedPage> {
+	const page = await list(tenant, limit, cursor);
+	return Object.freeze({
+		ids: Object.freeze(page.resources.map((entry) => entry.resource.id)),
+		continuation: page.nextCursor,
+		exhausted: page.exhausted,
+	});
+}
+
+/** Walk to exhaustion; a refusal, a repeated or missing continuation or a runaway walk fails. */
+async function walk(tenant: Tenant, limit: number): Promise<readonly CapturedPage[]> {
+	const pages: CapturedPage[] = [];
+	const continuations = new Set<string>();
+	let cursor: string | undefined;
+	for (;;) {
+		if (pages.length >= MAX_REQUESTS) throw new Error("traversal failed: too many requests");
+		const page = await request(tenant, limit, cursor);
+		pages.push(page);
+		if (page.exhausted) {
+			if (page.continuation !== undefined)
+				throw new Error("traversal failed: an exhausted page carried a continuation");
+			return pages;
+		}
+		if (page.continuation === undefined || continuations.has(page.continuation))
+			throw new Error("traversal failed: a missing or repeated continuation");
+		continuations.add(page.continuation);
+		cursor = page.continuation;
+	}
+}
+
+interface Drained {
+	/** Requests made, the refused one included. */
+	readonly requests: number;
+	/** Resource IDs every answered page disclosed before the refusal. */
+	readonly disclosed: readonly string[];
+	readonly error: unknown;
+}
+
+/** Drain past empty continuations until the listing refuses or the walk ends without one. */
+async function drain(tenant: Tenant, limit: number): Promise<Drained> {
+	const disclosed: string[] = [];
+	let cursor: string | undefined;
+	for (let requests = 1; requests <= MAX_REQUESTS; requests += 1) {
+		let page: CapturedPage;
+		try {
+			page = await request(tenant, limit, cursor);
+		} catch (error) {
+			return { requests, disclosed, error };
+		}
+		disclosed.push(...page.ids);
+		if (page.exhausted || page.continuation === undefined)
+			return { requests, disclosed, error: undefined };
+		cursor = page.continuation;
+	}
+	throw new Error("drain failed: too many requests");
+}
+
+/** Every own string property and the message of a failure, for the disclosure check. */
+function failureText(error: unknown): string {
+	if (!(error instanceof Error)) return String(error);
+	const values = Object.getOwnPropertyNames(error).map((key) =>
+		String((error as unknown as Record<string, unknown>)[key]),
+	);
+	return [error.message, error.name, String(error.cause ?? ""), ...values].join("\n");
+}
+
+/** Counts of one walk: requests, driver calls by bucket, and page sessions. */
+function walkEvidence(requests: number, counts: DriverCounts, pages: number) {
+	return {
+		requests,
+		pageSessions: pages,
+		driverCalls: counts.total,
+		driverFailures: counts.failures,
+		buckets: counts.buckets,
+	};
+}
+
+const server = postgresTestUrl ? describe : describe.skip;
+
+/** The member-role labels the listing's candidate plan passes for project:read. */
+const READ_MEMBER_ROLES = ["viewer"] as const;
+const PRINCIPAL_TYPES = [FLAT_ACTOR.type, FLAT_TEAM.type];
+const PRINCIPAL_IDS = [FLAT_ACTOR.id, FLAT_TEAM.id];
+
+/** Original and counterexample candidates over the whole tenant, in one read-only snapshot. */
+async function candidatePair(
+	fixture: Fixture,
+	instant: string,
+	memberRoles: readonly string[] | null = READ_MEMBER_ROLES,
+	client?: PoolClient,
+): Promise<{ readonly original: string[]; readonly counterexample: string[] }> {
+	const run = async (sql: PoolClient) => {
+		const base = [
+			FLAT_TENANT,
+			null,
+			PRINCIPAL_TYPES,
+			PRINCIPAL_IDS,
+			[],
+			FLAT_ROWS + 1,
+			memberRoles,
+		];
+		const original = await sql.query<{ resource_id: string }>(
+			originalCandidateSql(fixture.schema),
+			base,
+		);
+		const counterexample = await sql.query<{ resource_id: string }>(
+			counterexampleCandidateSql(fixture.schema),
+			[...base, instant],
+		);
+		return {
+			original: original.rows.map((row) => row.resource_id),
+			counterexample: counterexample.rows.map((row) => row.resource_id),
+		};
+	};
+	if (client) return run(client);
+	const own = await fixture.pool.connect();
+	try {
+		await own.query("BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY");
+		const result = await run(own);
+		await own.query("COMMIT");
+		return result;
+	} catch (error) {
+		await own.query("ROLLBACK").catch(() => undefined);
+		throw error;
+	} finally {
+		own.release();
+	}
+}
+
+server("expiry controls: the original full path over the GS fixture", () => {
+	let shared: Fixture | undefined;
+	const main = async () => {
+		shared ??= await prepare();
+		return shared;
+	};
+
+	test(
+		"ec.environment: the gate needs the C-order reference database",
+		async () => {
+			const fixture = await main();
+			record("ec.environment", fixture.order, { cOrder: fixture.order === C_ORDER });
+			expect(fixture.order).toBe(C_ORDER);
+		},
+		CASE_TIMEOUT,
+	);
+
+	for (const limit of [25, 100] as const) {
+		test(
+			`ec.original.limit-${limit}: the ordered 10,000 live grants, counts pinned`,
+			async () => {
+				const fixture = await main();
+				const { tenant, observed } = fixture.listing();
+				fixture.counter.reset();
+				const pages = await walk(tenant, limit);
+				const counts = fixture.counter.counts();
+				const ids = pages.flatMap((page) => page.ids);
+				const expected = flatExpectedGrants();
+				if (fixture.order === C_ORDER) {
+					expect(ids.slice(0, 50)).toEqual(expected.slice(0, 50));
+					expect(ids).toEqual([...expected]);
+				} else {
+					// Fallback only: another order cannot complete this gate (ec.environment fails).
+					expect([...ids].sort()).toEqual([...expected]);
+				}
+				expect(new Set(ids).size).toBe(ids.length);
+				if (limit === 25) {
+					expect(pages[0]?.ids).toEqual([]);
+					expect(pages[0]?.exhausted).toBe(false);
+					expect(pages[0]?.continuation).toBeDefined();
+					expect(pages[1]?.ids).toEqual(expected.slice(0, 25));
+				}
+				expect(bucketSum(counts)).toBe(counts.total);
+				const evidence = walkEvidence(pages.length, counts, observed.pages);
+				record(`ec.original.limit-${limit}`, fixture.order, {
+					...evidence,
+					grants: ids.length,
+					emptyPages: pages.filter((page) => page.ids.length === 0).length,
+					unclassifiedShapes: fixture.counter.unclassified().length,
+				});
+				expect(evidence).toEqual(PINNED_WALKS[limit]);
+			},
+			WALK_TIMEOUT,
+		);
+	}
+});
+
+/**
+ * Pinned on PostgreSQL 18 with C order. A change is a regression to explain before re-pinning.
+ * Limit 25: one empty prefix page, then 400 full pages; limit 100: one empty, then 100 full.
+ */
+const PINNED_WALKS: Readonly<Record<25 | 100, ReturnType<typeof walkEvidence>>> = {
+	25: {
+		requests: 401,
+		pageSessions: 401,
+		driverCalls: 17_573,
+		driverFailures: 0,
+		buckets: {
+			transaction: 10_591,
+			authority: 4_917,
+			candidate: 416,
+			hydration: 1_248,
+			seal: 401,
+			other: 0,
+			unclassified: 0,
+		},
+	},
+	100: {
+		requests: 101,
+		pageSessions: 101,
+		driverCalls: 4_651,
+		driverFailures: 0,
+		buckets: {
+			transaction: 2_780,
+			authority: 1_310,
+			candidate: 115,
+			hydration: 345,
+			seal: 101,
+			other: 0,
+			unclassified: 0,
+		},
+	},
+};
+
+type Fault =
+	| "owner-deleted"
+	| "owner-empty-subject"
+	| "revision-negative"
+	| "app-row-removed"
+	| "decoder-throws";
+
+const FAULTS: readonly Fault[] = [
+	"owner-deleted",
+	"owner-empty-subject",
+	"revision-negative",
+	"app-row-removed",
+	"decoder-throws",
+];
+
+/** proj_00001 is expired-only (owner_other, alice's membership expired); proj_03001 is live. */
+const TARGETS = { expired: flatId(1), live: flatId(3001) } as const;
+
+async function applyFault(fixture: Fixture, fault: Fault, target: string): Promise<void> {
+	const table = (name: string) => trustedTable(fixture.schema, name);
+	const key = [FLAT_TENANT, target];
+	const one = async (sql: string) => {
+		const result = await fixture.pool.query(sql, key);
+		expect(result.rowCount).toBe(1);
+	};
+	switch (fault) {
+		case "owner-deleted":
+			return one(
+				`DELETE FROM ${table("project_rolebook_owner")} WHERE tenant_id = $1 AND resource_id = $2`,
+			);
+		case "owner-empty-subject":
+			return one(
+				`UPDATE ${table("project_rolebook_owner")} SET subject_id = '' WHERE tenant_id = $1 AND resource_id = $2`,
+			);
+		case "revision-negative":
+			return one(
+				`UPDATE ${table("project")} SET rolebook_sharing_revision = -1 WHERE tenant_id = $1 AND id = $2`,
+			);
+		case "app-row-removed": {
+			// Both resource foreign keys cascade; drop them in this isolated schema only, so the
+			// owner and membership rows outlive the application row.
+			const keys = await fixture.pool.query<{ relation: string; name: string }>(
+				`SELECT c.conrelid::regclass::text AS relation, c.conname AS name
+FROM pg_catalog.pg_constraint c
+WHERE c.contype = 'f' AND c.confrelid = to_regclass($1)
+  AND c.conrelid IN (to_regclass($2), to_regclass($3))
+ORDER BY c.conname`,
+				[table("project"), table("project_rolebook_owner"), table("project_rolebook_member")],
+			);
+			expect(keys.rows.length).toBe(2);
+			for (const row of keys.rows)
+				await fixture.pool.query(
+					`ALTER TABLE ${row.relation} DROP CONSTRAINT "${row.name.replaceAll('"', '""')}"`,
+				);
+			return one(`DELETE FROM ${table("project")} WHERE tenant_id = $1 AND id = $2`);
+		}
+		case "decoder-throws":
+			return;
+	}
+}
+
+const REFUSAL = { code: "ACCESS_LISTING_UNAVAILABLE", reason: "snapshot_unavailable" } as const;
+
+/** Per case: the original path refused and the counterexample filter skipped the target. */
+const lostRejections = new Map<string, boolean>();
+
+server("expiry controls: ten corrupt-evidence cases and the rejected filter", () => {
+	for (const [state, target] of Object.entries(TARGETS) as ["expired" | "live", string][]) {
+		for (const fault of FAULTS) {
+			const caseId = `ec.fail.${fault}.${state}`;
+			test(
+				`${caseId}: drains to snapshot_unavailable, nothing disclosed`,
+				async () => {
+					const fixture = await prepare();
+					try {
+						await applyFault(fixture, fault, target);
+						const decoder: DecoderProbe = { target, fail: fault === "decoder-throws", calls: 0 };
+						// The candidate IDs offered to hydration on the latest page, before hydration ran.
+						let offered: string[] = [];
+						const { tenant, observed } = fixture.listing(
+							{
+								onPage: () => {
+									offered = [];
+								},
+								afterCandidateBatch: ({ candidateIds }) => {
+									offered.push(...candidateIds);
+								},
+							},
+							decoder,
+						);
+						fixture.counter.reset();
+						const drained = await drain(tenant, 25);
+						const counts = fixture.counter.counts();
+						const outcome =
+							drained.error instanceof AccessListingUnavailableError
+								? { code: drained.error.code, reason: drained.error.reason }
+								: { code: "none", reason: drained.error === undefined ? "answered" : "other" };
+						const text = failureText(drained.error);
+
+						// The rejected filter at the refused page's own instant, examined IDs compared directly.
+						const instant = observed.evaluatedAt.at(-1);
+						if (instant === undefined) throw new Error("no page instant was captured");
+						const pair = await candidatePair(fixture, instant);
+						const skipped = !pair.counterexample.includes(target);
+						const expectSkipped = state === "expired" && fault !== "owner-deleted";
+						const lost = skipped && outcome.reason === REFUSAL.reason;
+						lostRejections.set(caseId, lost);
+						record(caseId, fixture.order, {
+							outcome,
+							requests: drained.requests,
+							disclosed: drained.disclosed.length,
+							pageSessions: observed.pages,
+							decoderCalls: decoder.calls,
+							driverCalls: counts.total,
+							driverFailures: counts.failures,
+							buckets: counts.buckets,
+							counterexample: {
+								originalCandidates: pair.original.length,
+								filteredCandidates: pair.counterexample.length,
+								targetSkipped: skipped,
+								lostRejection: lost,
+							},
+						});
+
+						expect(outcome).toEqual(REFUSAL);
+						expect(drained.disclosed).toEqual([]);
+						expect(text.includes("proj_")).toBe(false);
+						expect(text.includes(target)).toBe(false);
+						expect(bucketSum(counts)).toBe(counts.total);
+						expect(offered.includes(target)).toBe(true);
+						const pinned: FailureCounts = {
+							requests: drained.requests,
+							pageSessions: observed.pages,
+							decoderCalls: decoder.calls,
+							driverCalls: counts.total,
+						};
+						expect(pinned).toEqual(PINNED_FAILURES[caseId] as FailureCounts);
+
+						// The original union examines every row; the filter keeps only what it cannot prove dead.
+						expect(pair.original).toEqual([...flatAllIds()]);
+						expect(skipped).toBe(expectSkipped);
+						expect(pair.counterexample).toEqual(
+							expectSkipped || state === "live"
+								? [...flatExpectedGrants()]
+								: [target, ...flatExpectedGrants()],
+						);
+					} finally {
+						await fixture.dispose();
+					}
+				},
+				CASE_TIMEOUT,
+			);
+		}
+	}
+
+	test("ec.counterexample.stop: four lost opportunities for rejection, filter rejected", () => {
+		// Read from the ten cases above, which must all have run in this file.
+		expect(lostRejections.size).toBe(FAULTS.length * 2);
+		const lost = [...lostRejections].filter(([, value]) => value).map(([caseId]) => caseId);
+		expect(lost.sort()).toEqual(
+			FAULTS.filter((fault) => fault !== "owner-deleted")
+				.map((fault) => `ec.fail.${fault}.expired`)
+				.sort(),
+		);
+		record("ec.counterexample.stop", "any", {
+			status: "stopped",
+			decision: "expiry filter on the member branch rejected",
+			lostRejections: lost,
+			keptByAntiJoin: ["ec.fail.owner-deleted.expired"],
+			liveTargetsKept: FAULTS.length,
+			timing: "not measured",
+		});
+	});
+});
+
+interface FailureCounts {
+	readonly requests: number;
+	readonly pageSessions: number;
+	readonly decoderCalls: number;
+	readonly driverCalls: number;
+}
+
+/**
+ * Pinned on PostgreSQL 18 with C order. Each refused request is three page sessions (the listing
+ * makes at most three strict page attempts); the live target is reached by the second request. The decoder runs
+ * once per session on the target, except when its application row is gone.
+ */
+const PINNED_FAILURES: Readonly<Record<string, FailureCounts>> = {
+	"ec.fail.owner-deleted.expired": {
+		requests: 1,
+		pageSessions: 3,
+		decoderCalls: 3,
+		driverCalls: 120,
+	},
+	"ec.fail.owner-empty-subject.expired": {
+		requests: 1,
+		pageSessions: 3,
+		decoderCalls: 3,
+		driverCalls: 120,
+	},
+	"ec.fail.revision-negative.expired": {
+		requests: 1,
+		pageSessions: 3,
+		decoderCalls: 3,
+		driverCalls: 120,
+	},
+	"ec.fail.app-row-removed.expired": {
+		requests: 1,
+		pageSessions: 3,
+		decoderCalls: 0,
+		driverCalls: 120,
+	},
+	"ec.fail.decoder-throws.expired": {
+		requests: 1,
+		pageSessions: 3,
+		decoderCalls: 3,
+		driverCalls: 120,
+	},
+	"ec.fail.owner-deleted.live": { requests: 2, pageSessions: 4, decoderCalls: 3, driverCalls: 713 },
+	"ec.fail.owner-empty-subject.live": {
+		requests: 2,
+		pageSessions: 4,
+		decoderCalls: 3,
+		driverCalls: 713,
+	},
+	"ec.fail.revision-negative.live": {
+		requests: 2,
+		pageSessions: 4,
+		decoderCalls: 3,
+		driverCalls: 713,
+	},
+	"ec.fail.app-row-removed.live": {
+		requests: 2,
+		pageSessions: 4,
+		decoderCalls: 0,
+		driverCalls: 713,
+	},
+	"ec.fail.decoder-throws.live": {
+		requests: 2,
+		pageSessions: 4,
+		decoderCalls: 3,
+		driverCalls: 713,
+	},
+};
+
+server("expiry controls: boundary precision, overlap, group deny and seal crossing", () => {
+	let shared: Fixture | undefined;
+	const main = async () => {
+		shared ??= await prepare();
+		return shared;
+	};
+
+	test(
+		"ec.boundary.precision: seven candidates, five survive the filter at T",
+		async () => {
+			const fixture = await main();
+			const member = trustedTable(fixture.schema, "project_rolebook_member");
+			const owner = trustedTable(fixture.schema, "project_rolebook_owner");
+			// Fixed and millisecond-aligned. Every comparison stays in SQL as timestamptz.
+			const T = "2030-06-15T12:00:00.000Z";
+			const ids = Array.from({ length: 7 }, (_, i) => flatId(i + 1));
+			const client = await fixture.pool.connect();
+			const pick = (rows: readonly string[]) => rows.filter((id) => ids.includes(id));
+			const outcomes: Record<string, { original: number; filtered: number }> = {};
+			try {
+				await client.query("BEGIN ISOLATION LEVEL SERIALIZABLE");
+				const expiry = async (id: string, offset: string | null) => {
+					const result = await client.query(
+						`UPDATE ${member} SET expires_at = CASE WHEN $6::interval IS NULL THEN NULL ELSE $5::timestamptz + $6::interval END
+WHERE tenant_id = $1 AND resource_id = $2 AND subject_type = $3 AND subject_id = $4`,
+						[FLAT_TENANT, id, FLAT_ACTOR.type, FLAT_ACTOR.id, T, offset],
+					);
+					expect(result.rowCount).toBe(1);
+				};
+				// Five owned by someone else, expiring around T; the prefix rows are expired in 2020.
+				await expiry(flatId(1), "-1 microsecond");
+				await expiry(flatId(2), "0");
+				await expiry(flatId(3), "1 microsecond");
+				await expiry(flatId(4), "1 millisecond");
+				await expiry(flatId(5), null);
+				// The sixth: expired, its owner row missing. The seventh: expired, owned by the caller.
+				const gone = await client.query(
+					`DELETE FROM ${owner} WHERE tenant_id = $1 AND resource_id = $2`,
+					[FLAT_TENANT, flatId(6)],
+				);
+				expect(gone.rowCount).toBe(1);
+				const mine = await client.query(
+					`UPDATE ${owner} SET subject_id = $3 WHERE tenant_id = $1 AND resource_id = $2`,
+					[FLAT_TENANT, flatId(7), FLAT_ACTOR.id],
+				);
+				expect(mine.rowCount).toBe(1);
+				const atBoundary = await client.query<{ id: string; after: boolean }>(
+					`SELECT resource_id AS id, expires_at > $3::timestamptz AS after FROM ${member}
+WHERE tenant_id = $1 AND subject_id = $2 AND resource_id = ANY($4::text[]) AND expires_at IS NOT NULL
+ORDER BY resource_id`,
+					[FLAT_TENANT, FLAT_ACTOR.id, T, ids.slice(0, 4)],
+				);
+				expect(atBoundary.rows.map((row) => row.after)).toEqual([false, false, true, true]);
+
+				const variant = async (name: string, expected: readonly string[]) => {
+					const pair = await candidatePair(fixture, T, READ_MEMBER_ROLES, client);
+					expect(pick(pair.original)).toEqual(ids);
+					expect(pick(pair.counterexample)).toEqual([...expected]);
+					outcomes[name] = {
+						original: pick(pair.original).length,
+						filtered: pick(pair.counterexample).length,
+					};
+				};
+				await variant("base", ids.slice(2));
+
+				// Overlapping grants: a live team membership keeps the T-1µs and T resources as candidates.
+				await client.query("SAVEPOINT overlap");
+				await client.query(
+					`INSERT INTO ${member} (tenant_id, resource_id, subject_type, subject_id, role, created_at, created_by_type, created_by_id, expires_at)
+SELECT $1, id, $2, $3, 'viewer', $5::timestamptz, 'user', 'sys', NULL FROM unnest($4::text[]) AS id`,
+					[FLAT_TENANT, FLAT_TEAM.type, FLAT_TEAM.id, ids.slice(0, 2), T],
+				);
+				await variant("overlap", ids);
+				await client.query("ROLLBACK TO SAVEPOINT overlap");
+
+				// A live group deny is no candidate source for read: the filter still drops T-1µs.
+				await client.query("SAVEPOINT deny");
+				await client.query(
+					`INSERT INTO ${member} (tenant_id, resource_id, subject_type, subject_id, role, created_at, created_by_type, created_by_id, expires_at)
+VALUES ($1, $2, $3, $4, 'blocked', $5::timestamptz, 'user', 'sys', NULL)`,
+					[FLAT_TENANT, flatId(1), FLAT_TEAM.type, FLAT_TEAM.id, T],
+				);
+				await variant("group-deny", ids.slice(2));
+				await client.query("ROLLBACK TO SAVEPOINT deny");
+				await client.query("ROLLBACK");
+			} catch (error) {
+				await client.query("ROLLBACK").catch(() => undefined);
+				throw error;
+			} finally {
+				client.release();
+			}
+			record("ec.boundary.precision", fixture.order, { variants: outcomes });
+		},
+		CASE_TIMEOUT,
+	);
+
+	test(
+		"ec.boundary.overlap-and-group-deny: one entry per resource, a live group deny withholds",
+		async () => {
+			const fixture = await main();
+			const member = trustedTable(fixture.schema, "project_rolebook_member");
+			const denied = flatId(3002);
+			const changed = await fixture.pool.query(
+				`UPDATE ${member} SET role = 'blocked' WHERE tenant_id = $1 AND resource_id = $2 AND subject_type = $3 AND subject_id = $4`,
+				[FLAT_TENANT, denied, FLAT_TEAM.type, FLAT_TEAM.id],
+			);
+			expect(changed.rowCount).toBe(1);
+			try {
+				const { tenant, observed } = fixture.listing();
+				const first = await request(tenant, 25);
+				expect(first.ids).toEqual([]);
+				const second = await request(tenant, 25, first.continuation);
+				const expected = flatExpectedGrants()
+					.filter((id) => id !== denied)
+					.slice(0, 25);
+				// proj_03001 is owned by alice and shared with her team: listed once.
+				expect(second.ids).toEqual(expected);
+				expect(observed.pages).toBe(2);
+				record("ec.boundary.overlap-and-group-deny", fixture.order, {
+					requests: 2,
+					pageSessions: observed.pages,
+					listed: second.ids.length,
+				});
+			} finally {
+				await fixture.pool.query(
+					`UPDATE ${member} SET role = 'viewer' WHERE tenant_id = $1 AND resource_id = $2 AND subject_type = $3 AND subject_id = $4`,
+					[FLAT_TENANT, denied, FLAT_TEAM.type, FLAT_TEAM.id],
+				);
+			}
+		},
+		CASE_TIMEOUT,
+	);
+
+	// The oracle: uuid-page-evidence.integration.test.ts, "expiry between hydration and the seal".
+	for (const role of ["viewer", "blocked"] as const) {
+		test(
+			`ec.boundary.crossing.${role}: expiry between hydration and the seal forces one fresh page`,
+			async () => {
+				const fixture = await main();
+				const member = trustedTable(fixture.schema, "project_rolebook_member");
+				// viewer: alice's own membership is proj_00001's only grant. blocked: alice owns
+				// proj_03001, and her team's blocked membership withholds it until it expires.
+				const target = role === "viewer" ? flatId(1) : flatId(3001);
+				const subject = role === "viewer" ? FLAT_ACTOR : FLAT_TEAM;
+				let waited = false;
+				const { tenant, observed } = fixture.listing({
+					async afterHydrateBatch({ resourceIds }) {
+						if (waited || !resourceIds.includes(target)) return;
+						const wait = await fixture.pool.query(
+							`SELECT pg_sleep_until(expires_at + interval '1 millisecond') FROM ${member} WHERE tenant_id = $1 AND resource_id = $2 AND subject_type = $3 AND subject_id = $4`,
+							[FLAT_TENANT, target, subject.type, subject.id],
+						);
+						waited = wait.rowCount === 1;
+					},
+				});
+				// The blocked target is first hydrated by the second request; reach it unchanged.
+				const before = role === "blocked" ? await request(tenant, 25) : undefined;
+				const sessionsBefore = observed.pages;
+				const original = await fixture.pool.query(
+					`SELECT role, expires_at FROM ${member} WHERE tenant_id = $1 AND resource_id = $2 AND subject_type = $3 AND subject_id = $4`,
+					[FLAT_TENANT, target, subject.type, subject.id],
+				);
+				try {
+					const changed = await fixture.pool.query(
+						`UPDATE ${member} SET role = $5, expires_at = date_trunc('milliseconds', clock_timestamp()) + interval '700001 microseconds'
+WHERE tenant_id = $1 AND resource_id = $2 AND subject_type = $3 AND subject_id = $4`,
+						[FLAT_TENANT, target, subject.type, subject.id, role],
+					);
+					expect(changed.rowCount).toBe(1);
+					const page = await request(tenant, 25, before?.continuation);
+					expect(waited).toBe(true);
+					// One sealed attempt crossed the expiry and one fresh page answered.
+					expect(observed.pages - sessionsBefore).toBe(2);
+					const [sealed, fresh] = observed.evaluatedAt.slice(sessionsBefore);
+					const crossing = await fixture.pool.query(
+						`SELECT $5::timestamptz < expires_at AND expires_at <= $6::timestamptz AS crossed
+FROM ${member} WHERE tenant_id = $1 AND resource_id = $2 AND subject_type = $3 AND subject_id = $4`,
+						[FLAT_TENANT, target, subject.type, subject.id, sealed, fresh],
+					);
+					expect(crossing.rows).toEqual([{ crossed: true }]);
+					if (role === "viewer") {
+						// The fresh page sees the membership expired: the prefix answer is unchanged.
+						expect(page.ids).toEqual([]);
+						expect(page.exhausted).toBe(false);
+					} else {
+						// The fresh page sees the deny expired: alice's ownership lists proj_03001 again.
+						expect(page.ids).toEqual(flatExpectedGrants().slice(0, 25));
+					}
+					record(`ec.boundary.crossing.${role}`, fixture.order, {
+						pageSessions: observed.pages - sessionsBefore,
+						crossed: true,
+						listed: page.ids.length,
+					});
+				} finally {
+					const row = original.rows[0] as { role: string; expires_at: Date | null };
+					await fixture.pool.query(
+						`UPDATE ${member} SET role = $5, expires_at = $6 WHERE tenant_id = $1 AND resource_id = $2 AND subject_type = $3 AND subject_id = $4`,
+						[FLAT_TENANT, target, subject.type, subject.id, row.role, row.expires_at],
+					);
+				}
+			},
+			CASE_TIMEOUT,
+		);
+	}
+});
