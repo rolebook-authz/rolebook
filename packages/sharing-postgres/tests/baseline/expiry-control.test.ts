@@ -48,7 +48,7 @@ import {
  * - ec.original.*: the full ordered walk at limits 25 and 100, with request and driver counts
  *   pinned separately. Driver calls are counted at the test-owned pool, below `createPgExecutor`.
  * - ec.fail.*: ten corrupt-evidence cases on fresh seeds (five faults at an expired-only target and
- *   at a live one). Every case must drain to `snapshot_unavailable` with refused request exposes no data.
+ *   at a live one). Each walk must reach `snapshot_unavailable`. The refused request exposes no data.
  * - ec.counterexample: beside each refusal, a hand-written candidate query with the rejected expiry
  *   filter on the member branch, at the refused page's own instant. It skips four of the five
  *   expired-only corrupt targets the original path refuses, so the filter stays rejected.
@@ -109,13 +109,15 @@ function observeBatches(hooks: PageHooks) {
 			},
 		} satisfies PageHooks,
 		evidence(counts: DriverCounts, retries: number) {
-			expect(candidates).toBe(counts.buckets.candidate);
+			// This fixture counts attempts at the SQL boundary. Failures before a query
+			// is dispatched are outside that measurement.
+			expect(candidates + counts.failedBuckets.candidate).toBe(counts.buckets.candidate);
 			expect(counts.hydrationStarts).toBeGreaterThanOrEqual(hydrated);
 			return {
 				pageRetries: retries,
 				candidate: {
 					attempts: counts.buckets.candidate,
-					failures: counts.buckets.candidate - candidates,
+					failures: counts.failedBuckets.candidate,
 					rows: counts.rows.candidate,
 				},
 				hydration: {
@@ -1048,16 +1050,26 @@ VALUES ($1, $2, $3, $4, 'blocked', $5::timestamptz, 'user', 'sys', NULL)`,
 			try {
 				const { tenant, observed } = fixture.listing();
 				const first = await request(tenant, 25);
-				const result = fixture.reordered ? first : await request(tenant, 25, first.continuation);
-				if (!fixture.reordered) expect(first.ids).toEqual([]);
+				let result = first;
+				let requests = 1;
+				if (fixture.reordered) {
+					expect(first.exhausted).toBe(true);
+					expect(first.continuation).toBeUndefined();
+				} else {
+					expect(first.ids).toEqual([]);
+					expect(first.exhausted).toBe(false);
+					expect(first.continuation).toBeDefined();
+					result = await request(tenant, 25, first.continuation);
+					requests++;
+				}
 				// The overlap lists 3001 once. The live deny withholds 3002 despite ownership.
 				const expected = fixture.reordered
 					? [flatId(3001)]
 					: fixture.grants.filter((id) => id !== denied).slice(0, 25);
 				expect(result.ids).toEqual(expected);
-				expect(observed.pages).toBe(fixture.reordered ? 1 : 2);
+				expect(observed.pages).toBe(requests);
 				record("ec.boundary.overlap-and-group-deny", fixture.environment, {
-					requests: observed.pages,
+					requests,
 					pageSessions: observed.pages,
 					listed: result.ids.length,
 					compactFixture: fixture.reordered,
