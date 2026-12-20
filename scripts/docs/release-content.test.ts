@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { join, relative } from "node:path";
 import inventory from "../../.github/ci/release-inventory.json";
 import manifest from "../../skills/manifest.json";
 import { indexPage, skillPage } from "./generate-skill-pages";
@@ -253,6 +253,9 @@ test("README recipes require a successful build and both advertised targets", ()
 	const source = readFileSync(join(import.meta.dir, "../../README.md"), "utf8");
 	for (const [from, to] of [
 		["bun ci\nbun run build", "bun ci || bun run build"],
+		["bun run build", "false && bun run build"],
+		["bun run build", "# skipped && bun run build"],
+		["bun run build", "if false\nthen\nbun run build\nfi"],
 		["bun examples/acl.ts\nbun examples/http-hono.ts", ""],
 		["bun examples/http-hono.ts", "bun examples/acl.ts"],
 		["bun run verify:skills", "bun run verify:skills | bun run missing"],
@@ -268,11 +271,29 @@ test("README recipes require a successful build and both advertised targets", ()
 test("README quoted pins and actual guide fragments", () => {
 	const source = readFileSync(join(import.meta.dir, "../../README.md"), "utf8");
 	const check = (addition: string) => readmeProblems(`${source}\n\n${addition}\n`);
-	expect(check('npx "@rolebook/cli@ =0.0.1" --help').join()).toContain("pins 0.0.1");
+	for (const spec of [" =0.0.1", " ==0.0.1", "== 0.0.1", "v=0.0.1"]) {
+		expect(check(`npx "@rolebook/cli@${spec}" --help`).join()).toContain("pins 0.0.1");
+	}
+	expect(check("npx @rolebook/cli@ --help")).toEqual([]);
 	expect(
 		check(
 			"[Link](https://rolebook.dev/docs/policies#title-policiesdescription-resources-and-actions-rules-wildcards-versions-and-the-policy-lifecycle)",
 		).join(),
 	).toContain("Broken README link");
 	expect(check("## Useful for Θ\n\n[Link](#useful-for-θ)")).toEqual([]);
+});
+
+test("plain Markdown preserves a setext heading after a thematic break", () => {
+	const root = join(import.meta.dir, "../..");
+	const dir = mkdtempSync(join(import.meta.dir, ".readme-test-"));
+	try {
+		const file = join(dir, "guide.md");
+		writeFileSync(file, "---\nFirst section\n---\n");
+		const source = readFileSync(join(root, "README.md"), "utf8");
+		expect(readmeProblems(`${source}\n\n[Guide](${relative(root, file)}#first-section)`)).toEqual(
+			[],
+		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

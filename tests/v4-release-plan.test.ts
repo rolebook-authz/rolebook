@@ -240,7 +240,7 @@ describe("Changesets release plan", () => {
 			put(directory, "packages/cli", cli);
 			writeFileSync(
 				join(directory, "README.md"),
-				'npx "@rolebook/cli@ =1.2.0" init\n@rolebook/core@0.0.1',
+				'npx "@rolebook/cli@ ==1.2.0" init\n@rolebook/core@0.0.1',
 			);
 			writeFileSync(join(directory, "bun.lock"), lockFor(core, [["packages/cli", cli]]));
 			writeFileSync(

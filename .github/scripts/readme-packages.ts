@@ -1,10 +1,23 @@
+import { valid } from "semver";
+
 // Treat a dotted export such as /openapi.json as one subpath. Version pins
 // include both install commands and versions printed next to package names.
 export function* readmePackages(text: string) {
-	for (const [, name, entry, version, label] of text.matchAll(
-		/(@rolebook\/[\w-]+)(\/[\w/-]+(?:\.[\w/-]+)*)?(?:@[^\S\r\n]*(?:=[^\S\r\n]*)?v?([\w-]+(?:\.[\w-]+)*)|`\s+(\d+\.\d+\.\d+))?/g,
-	)) {
-		if (name) yield { name, entry, pin: version ?? label };
+	for (const match of text.matchAll(/(@rolebook\/[\w-]+)(\/[\w/-]+(?:\.[\w/-]+)*)?/g)) {
+		const [specifier, name, entry] = match;
+		if (!name) continue;
+		const suffix = text.slice(match.index + specifier.length);
+		let pin = /^`\s+(\d+\.\d+\.\d+)/.exec(suffix)?.[1];
+		if (suffix.startsWith("@")) {
+			// Only a quoted argument can include spaces. npm-package-arg uses
+			// loose semver for exact versions, including repeated = prefixes.
+			const quote = text[match.index - 1];
+			const raw = suffix.slice(1);
+			const end = quote === '"' || quote === "'" ? raw.indexOf(quote) : -1;
+			const value = end >= 0 ? raw.slice(0, end) : /^[^\s`"'(),;]+/.exec(raw)?.[0];
+			if (value) pin = valid(value.trim().replace(/\.$/, ""), true) ?? undefined;
+		}
+		yield { name, entry, pin };
 	}
 }
 

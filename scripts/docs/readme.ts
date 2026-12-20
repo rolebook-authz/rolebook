@@ -36,10 +36,8 @@ function linkExists(link: string, text: string): boolean {
 	if (!file.startsWith(repo + sep) || !existsSync(file)) return false;
 	if (!url.hash) return true;
 	if (!statSync(file).isFile()) return false;
-	const source =
-		file === join(repo, "README.md")
-			? text
-			: read(file).replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "");
+	let source = file === join(repo, "README.md") ? text : read(file);
+	if (file.endsWith(".mdx")) source = source.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "");
 	const ids = new Set<string>();
 	let heading = "";
 	new HTMLRewriter()
@@ -100,7 +98,11 @@ function commandsAndLinks(text: string) {
 				tag.onEndTag(() => {
 					blocks.push({
 						shell: fenced,
-						lines: code.split(/\n|&amp;&amp;|&&/).map((line) => line.trim().replace(/\s+/g, " ")),
+						lines: code
+							.split("\n")
+							.filter((line) => !line.trimStart().startsWith("#"))
+							.flatMap((line) => line.split(/&amp;&amp;|&&/))
+							.map((line) => line.trim().replace(/\s+/g, " ")),
 					});
 				});
 			},
@@ -120,9 +122,21 @@ function checkCommands(blocks: ReturnType<typeof commandsAndLinks>["blocks"], er
 		errors.push("Missing README quick start: npx @rolebook/cli init");
 	const required = new Set(["examples/acl.ts", "examples/http-hono.ts"]);
 	for (const { shell, lines } of blocks) {
+		// Limit recipe blocks to a sequence we can verify without running a shell.
+		const recipes = shell && lines.some((line) => line.startsWith("bun examples/"));
 		let installed = false;
 		let built = false;
 		for (const line of lines) {
+			if (
+				recipes &&
+				line &&
+				line !== "bun ci" &&
+				line !== "bun run build" &&
+				!/^bun examples\/[\w./-]+$/.test(line)
+			) {
+				errors.push(`Unsupported README recipe command: ${line}`);
+				continue;
+			}
 			if (line.includes("bun ") && /[|;&]/.test(line)) {
 				errors.push(`Unsupported README shell command: ${line}`);
 				continue;
