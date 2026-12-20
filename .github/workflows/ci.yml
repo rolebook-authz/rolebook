@@ -709,6 +709,179 @@ jobs:
       env:
         PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
       run: bun run changeset:check -- --base "$PR_BASE_SHA"
+  # Decision baselines (tests/rolebook-baseline and the suites the manifest in
+  # .github/scripts/rolebook-baseline.ts names) run only on the manual full path that full-ci.yml
+  # calls, never on pull requests, and stay outside the CI Gate. Each suite job writes JSONL
+  # evidence and uploads it even when it fails; baseline-matrix merges whatever arrived, so a missing
+  # job stays unrun. The same `run` and `merge` commands work locally.
+  baseline-core:
+    name: Baseline ${{ matrix.suite }}
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    timeout-minutes: 30
+    if: ${{ inputs.full == true && github.event_name != 'pull_request' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [G0, GF, GN, resume]
+    steps:
+    - name: Check out source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Set up Bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: 1.4.3
+    - name: Install locked dependencies
+      run: bun ci
+    - name: Run the baseline suite
+      env:
+        SUITE: ${{ matrix.suite }}
+      run: bun .github/scripts/rolebook-baseline.ts run "$SUITE" "${RUNNER_TEMP}/baseline-raw"
+    - name: Upload baseline evidence
+      if: ${{ always() }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: baseline-${{ matrix.suite }}
+        path: ${{ runner.temp }}/baseline-raw
+        if-no-files-found: error
+        retention-days: 30
+  # Each PostgreSQL major runs from its fixed official Alpine image in its own database order, and
+  # pg18-c is the separate C-order reference cluster. The run command checks the detected major,
+  # encoding and collation against the configuration and records them.
+  baseline-postgres:
+    name: Baseline ${{ matrix.suite }} (${{ matrix.target.configuration }})
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    timeout-minutes: 40
+    if: ${{ inputs.full == true && github.event_name != 'pull_request' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [GR, GS, wide]
+        target:
+        - configuration: pg13
+          image: postgres:13-alpine@sha256:fb9065b6e3e213bdc07edd372a5b2a26245840b7fb65d1fd8b6700106d51805c
+          initdb: ''
+        - configuration: pg14
+          image: postgres:14-alpine@sha256:e7d9e6aac7fe3232f7661da103aebc0ce38b04105b46af5e9edd5ef6bc343f20
+          initdb: ''
+        - configuration: pg15
+          image: postgres:15-alpine@sha256:9b8a3e9df409af98166c2faa940273f65a7a09fe4d5639c12027106aaaf3f8c1
+          initdb: ''
+        - configuration: pg16
+          image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+          initdb: ''
+        - configuration: pg17
+          image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+          initdb: ''
+        - configuration: pg18
+          image: postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+          initdb: ''
+        - configuration: pg18-c
+          image: postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+          initdb: --locale=C --encoding=UTF8
+    services:
+      postgres:
+        image: ${{ matrix.target.image }}
+        env:
+          POSTGRES_DB: rolebook
+          POSTGRES_USER: rolebook_bootstrap
+          POSTGRES_PASSWORD: rolebook-bootstrap
+          POSTGRES_INITDB_ARGS: ${{ matrix.target.initdb }}
+        options: --tmpfs /var/lib/postgresql:rw,size=2g --health-cmd "pg_isready -h 127.0.0.1 -U rolebook_bootstrap -d rolebook" --health-start-period 120s --health-interval 5s --health-timeout 5s --health-retries 24
+        ports:
+        - 5432
+    env:
+      ROLEBOOK_REQUIRE_POSTGRES: '1'
+    steps:
+    - name: Check out source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Set up Bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: 1.4.3
+    - name: Install locked dependencies
+      run: bun ci
+    - name: Set isolated PostgreSQL URLs
+      env:
+        POSTGRES_PORT: ${{ job.services.postgres.ports['5432'] }}
+      run: |
+        {
+          echo "ROLEBOOK_POSTGRES_TEST_URL=postgresql://rolebook_contract:rolebook-contract@127.0.0.1:${POSTGRES_PORT}/rolebook"
+          echo "ROLEBOOK_QUERY_READER_URL=postgresql://rolebook_query_reader:rolebook-query-reader@127.0.0.1:${POSTGRES_PORT}/rolebook"
+          echo "ROLEBOOK_POSTGRES_SETUP_URL=postgresql://rolebook_fixture_setup:rolebook-fixture-setup@127.0.0.1:${POSTGRES_PORT}/rolebook"
+        } >> "$GITHUB_ENV"
+    - name: Provision restricted PostgreSQL contract roles
+      env:
+        POSTGRES_PORT: ${{ job.services.postgres.ports['5432'] }}
+      run: sh .github/scripts/provision-postgres.sh "$POSTGRES_PORT"
+    - name: Run the baseline suite
+      env:
+        SUITE: ${{ matrix.suite }}
+        CONFIGURATION: ${{ matrix.target.configuration }}
+        ROLEBOOK_BASELINE_IMAGE: ${{ matrix.target.image }}
+      run: bun .github/scripts/rolebook-baseline.ts run "$SUITE" "${RUNNER_TEMP}/baseline-raw" --configuration "$CONFIGURATION"
+    - name: Upload baseline evidence
+      if: ${{ always() }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: baseline-${{ matrix.suite }}-${{ matrix.target.configuration }}
+        path: ${{ runner.temp }}/baseline-raw
+        if-no-files-found: error
+        retention-days: 30
+  baseline-matrix:
+    name: Baseline matrix
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    timeout-minutes: 10
+    needs:
+    - baseline-core
+    - baseline-postgres
+    if: ${{ always() && inputs.full == true && github.event_name != 'pull_request' }}
+    steps:
+    - name: Check out source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Set up Bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: 1.4.3
+    - name: Test the matrix merge
+      run: bun test tests/rolebook-baseline/matrix.test.ts
+    - name: Download baseline evidence
+      id: evidence
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        pattern: baseline-*
+        path: ${{ runner.temp }}/baseline-raw
+    - name: Merge baseline evidence
+      if: ${{ always() }}
+      env:
+        DOWNLOAD_OUTCOME: ${{ steps.evidence.outcome }}
+      run: |
+        input="${RUNNER_TEMP}/baseline-raw"
+        # Digest validation can fail after extraction. Never read a partial download.
+        if [ "$DOWNLOAD_OUTCOME" != success ]; then
+          echo "::error::Baseline evidence download did not succeed"
+          input=$(mktemp -d "${RUNNER_TEMP}/empty.XXXXXXXX")
+        fi
+        bun .github/scripts/rolebook-baseline.ts merge "$input" "${RUNNER_TEMP}/baseline-report" --require-complete
+    - name: Publish the matrix summary
+      if: ${{ always() }}
+      run: |
+        if [ -f "${RUNNER_TEMP}/baseline-report/matrix.md" ]; then
+          cat "${RUNNER_TEMP}/baseline-report/matrix.md" >> "$GITHUB_STEP_SUMMARY"
+        fi
+    - name: Upload the baseline matrix
+      if: ${{ always() }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: rolebook-baseline-matrix
+        path: ${{ runner.temp }}/baseline-report
+        if-no-files-found: error
+        retention-days: 30
   ci-ok:
     name: CI Gate
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}

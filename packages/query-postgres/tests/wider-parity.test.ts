@@ -28,6 +28,16 @@ import {
 } from "./wider-compare.js";
 
 const clean: Outcome = { findings: [], refusals: [] };
+
+// Distinguish an interrupted comparison from a plan the test never reached.
+// It holds finding and refusal codes only, never rows, SQL or connection details.
+function evidence(fields: Record<string, unknown>): void {
+	console.info(`WIDE_RECORD ${JSON.stringify(fields)}`);
+}
+const evidenceCodes = (outcome: Outcome) => ({
+	findings: outcome.findings.map((f) => `${f.scenario}:${f.code}`),
+	refusals: outcome.refusals.map((r) => `${r.scenario}:${r.code}`),
+});
 const codes = (outcome: Outcome) => outcome.findings.map((f) => [f.scenario, f.code, f.key]);
 
 /** A correct in-memory executor over one fixture, with optional faults. */
@@ -398,12 +408,15 @@ postgres(
 			await seedRows(admin, rows);
 			use(rows);
 			for (const path of paths) {
+				evidence({ fixture: name, seed: 0, plan: path.name, started: true });
 				const outcome = await compareWider(path.probe, rows);
+				evidence({ fixture: name, seed: 0, plan: path.name, ...evidenceCodes(outcome) });
 				expect({ name, path: path.name, ...outcome }).toEqual({ name, path: path.name, ...clean });
 			}
 		}
 
 		// An empty checked page on deniedOnly with scanBudget 1 advances its cursor.
+		evidence({ fixture: "budget", seed: 0, plan: "checked", started: true });
 		await seedRows(admin, deniedOnly);
 		use(deniedOnly);
 		const budget = await registerQuerySource({ ...base, mode: "checked", scanBudget: 1 });
@@ -425,14 +438,17 @@ postgres(
 			after = page.cursor;
 			if (pages > 4) throw Error("cursor did not reach the end");
 		}
-		expect(pages).toBe(2);
 		const code = (promise: Promise<unknown>) =>
 			promise.then(
 				() => "success",
 				(error) => (error instanceof ListError ? error.code : "other"),
 			);
-		expect(await code(budget.count({ context }))).toBe("BUDGET_EXCEEDED");
-		expect(await code(budget.pageWithTotal({ context, size: 25 }))).toBe("BUDGET_EXCEEDED");
+		const count = await code(budget.count({ context }));
+		const pageWithTotal = await code(budget.pageWithTotal({ context, size: 25 }));
+		evidence({ fixture: "budget", seed: 0, plan: "checked", pages, count, pageWithTotal });
+		expect(pages).toBe(2);
+		expect(count).toBe("BUDGET_EXCEEDED");
+		expect(pageWithTotal).toBe("BUDGET_EXCEEDED");
 	},
 	"reader",
 );
@@ -457,16 +473,33 @@ postgres(
 		for (let seed = 1; seed <= 8; seed++) {
 			if (Date.now() >= deadline) {
 				unrun.push(seed);
+				for (const path of paths) evidence({ fixture: "seed", seed, plan: path.name, unrun: true });
 				continue;
 			}
 			const rows = generate(seed);
 			let ok = true;
+			let started = false;
+			let late = false;
 			for (const path of paths) {
-				if (Date.now() >= deadline) break;
+				const key = { fixture: "seed", seed, plan: path.name };
+				if (Date.now() >= deadline) {
+					late = true;
+					evidence({ ...key, unrun: true });
+					continue;
+				}
+				started = true;
+				evidence({ ...key, started: true });
 				await seedRows(admin, rows);
-				if (Date.now() >= deadline) break;
+				if (Date.now() >= deadline) {
+					late = true;
+					evidence({ ...key, timedOut: true });
+					continue;
+				}
 				use(rows);
 				const outcome = await compareWider(path.probe, rows);
+				const expired = Date.now() >= deadline;
+				late ||= expired;
+				evidence({ ...key, ...evidenceCodes(outcome), timedOut: expired });
 				for (const r of outcome.refusals)
 					refused.push({ seed, scenario: r.scenario, code: r.code });
 				if (outcome.refusals.length) ok = false;
@@ -486,17 +519,20 @@ postgres(
 					},
 					deadline,
 				);
-				failed.push({
+				const failure = {
 					seed,
 					scenario: first.scenario,
 					code: first.code,
 					rows: describeRows(shrunk.rows),
 					bounded: shrunk.bounded,
-				});
+				};
+				failed.push(failure);
+				console.info(`WIDE_SHRINK ${JSON.stringify({ ...failure, plan: path.name })}`);
 			}
 			// A started seed may time out even during its last comparison. Keep any
 			// observed failures or refusals, and never count it as passed or unrun.
-			if (Date.now() >= deadline) timedOut.push(seed);
+			if (!started) unrun.push(seed);
+			else if (late) timedOut.push(seed);
 			else if (ok) passed.push(seed);
 		}
 		console.info(
