@@ -1,0 +1,17 @@
+[
+	{
+		"value": -2147483648,
+		"threshold": -2147483648,
+		"lt": false,
+		"le": true,
+		"gt": false,
+		"ge": true
+	},
+	{ "value": -1, "threshold": 0, "lt": true, "le": true, "gt": false, "ge": false },
+	{ "value": 0, "threshold": 0, "lt": false, "le": true, "gt": false, "ge": true },
+	{ "value": 1, "threshold": 0, "lt": false, "le": false, "gt": true, "ge": true },
+	{ "value": 2, "threshold": 1, "lt": false, "le": false, "gt": true, "ge": true },
+	{ "value": 2, "threshold": 10, "lt": true, "le": true, "gt": false, "ge": false },
+	{ "value": 10, "threshold": 2, "lt": false, "le": false, "gt": true, "ge": true },
+	{ "value": 2147483647, "threshold": 2147483647, "lt": false, "le": true, "gt": false, "ge": true }
+]
