@@ -505,6 +505,11 @@ membership, so the removed user has none either way. What a skipped cleanup lose
 of stored grants (resource memberships, and delegation grants on kits that enable them), which come
 back if the same user is re-added, and the `member.revoked` audit events. Routing rewrites by a
 plugin during Better Auth's initialization are unsupported: the startup check cannot see them.
+Hooks are trusted in the same way for request context: a hook that puts one request's headers,
+cookies or session result into another request makes Better Auth, and therefore Rolebook, treat
+that request as the other user. Rolebook refuses a session result that belongs to another call, but
+it cannot detect replaced headers, so hooks must not cache or share request context between
+requests; a hook that must cache keys the entry by the session itself, never by path alone.
 
 Each service therefore creates, narrows and revokes only grants for its own `receivingAudience`
 (ROLEBOOK-155). Where several services with different audiences share one tenant's grant store, a

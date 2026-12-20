@@ -29,6 +29,7 @@ import {
 	runWithMemberRemovalAbsenceGuard,
 } from "../src/factory.js";
 import {
+	type AnyBetterAuthSharingKit,
 	type BetterAuthDelegatedOptions,
 	type BetterAuthSharingKit,
 	type CreateBetterAuthSharingOptions,
@@ -2489,7 +2490,10 @@ describe("delegated construction refusals (no database)", () => {
 			});
 			return { options, invoked: () => invoked };
 		};
-		for (const factory of [createBetterAuthSharing, createPostgresBetterAuthSharing]) {
+		for (const factory of [
+			createBetterAuthSharing as (options: never) => Promise<AnyBetterAuthSharingKit>,
+			createPostgresBetterAuthSharing as (options: never) => Promise<AnyBetterAuthSharingKit>,
+		]) {
 			const given = adding();
 			const kit = await factory(given.options as never);
 			expect(given.invoked()).toBe(1);
@@ -2544,7 +2548,10 @@ describe("delegated construction refusals (no database)", () => {
 				return Reflect.ownKeys(object);
 			},
 		});
-		for (const factory of [createBetterAuthSharing, createPostgresBetterAuthSharing]) {
+		for (const factory of [
+			createBetterAuthSharing as (options: never) => Promise<AnyBetterAuthSharingKit>,
+			createPostgresBetterAuthSharing as (options: never) => Promise<AnyBetterAuthSharingKit>,
+		]) {
 			reads.clear();
 			listings = 0;
 			const kit = await factory(counting as never);

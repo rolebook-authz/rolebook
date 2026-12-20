@@ -3137,25 +3137,34 @@ describe("bound kits: public entries and registries", () => {
 		pgOptions("single"),
 	];
 
-	test("bound options through every public factory are refused before any other check", async () => {
-		const { createBetterAuthSharing } = await import("../src/index.js");
+	test("bound options through the other dialect's entry are refused before any other check", async () => {
 		const { createSqliteBetterAuthSharing } = await import("../src/sqlite.js");
 		const { createPostgresBetterAuthSharing } = await import("../src/postgres.js");
-		for (const options of boundShapes())
-			for (const factory of [
-				createBetterAuthSharing,
-				createSqliteBetterAuthSharing,
-				createPostgresBetterAuthSharing,
-			] as ((options: never) => Promise<unknown>)[]) {
-				const before = callbackCalls;
-				const error = await factory(options as never).then(
-					() => undefined,
-					(caught: unknown) => caught,
-				);
-				expect(error).toBeInstanceOf(RolebookConfigurationError);
-				expect((error as RolebookConfigurationError).code).toBe("INVALID_OPTIONS");
-				expect(callbackCalls).toBe(before);
-			}
+		const cases: [ReturnType<typeof boundShapes>[number], (options: never) => Promise<unknown>][] =
+			[
+				[sqOptions("single"), createPostgresBetterAuthSharing as never],
+				[sqOptions("membership-table"), createPostgresBetterAuthSharing as never],
+				[pgOptions("single"), createSqliteBetterAuthSharing as never],
+			];
+		for (const [options, factory] of cases) {
+			const before = callbackCalls;
+			const error = await factory(options as never).then(
+				() => undefined,
+				(caught: unknown) => caught,
+			);
+			expect(error).toBeInstanceOf(RolebookConfigurationError);
+			expect((error as RolebookConfigurationError).code).toBe("INVALID_OPTIONS");
+			expect((error as Error).message).toContain("requires storage.dialect");
+			expect(callbackCalls).toBe(before);
+		}
+		// A malformed bound arm is still refused synchronously, before any import or I/O.
+		const { createBetterAuthSharing } = await import("../src/index.js");
+		const malformed = { ...sqOptions("single"), deploymentId: "" };
+		const error = await createBetterAuthSharing(malformed as never).then(
+			() => undefined,
+			(caught: unknown) => caught,
+		);
+		expect((error as RolebookConfigurationError).code).toBe("INVALID_OPTIONS");
 	});
 
 	test("an orphaned bound-only field on the organization arm is refused by the ORM entries", async () => {

@@ -708,19 +708,20 @@ describe("§ 5 every direct route", () => {
 	});
 });
 
-describe("refreshScope (private extension)", () => {
-	test("the public actions object is unchanged; the extension is reachable only internally", () => {
+describe("refreshScope", () => {
+	test("the published actions object is the extension, keeping the base actions by identity", () => {
 		const plugin = rolebookClient();
 		const { rolebook } = plugin.getActions(async () => ({ data: null, error: null }), {}, {});
-		expect(Object.keys(rolebook).sort()).toEqual(["fetchScope", "register", "sharingClientFor"]);
+		expect(Object.keys(rolebook).sort()).toEqual([
+			"fetchScope",
+			"refreshScope",
+			"register",
+			"sharingClientFor",
+		]);
 		expect(Object.isFrozen(rolebook)).toBe(true);
-		expect("refreshScope" in rolebook).toBe(false);
+		expect(typeof rolebook.refreshScope).toBe("function");
 		const extended = tenancyActionsOf(rolebook);
-		expect(extended).toBeDefined();
-		expect(Object.isFrozen(extended)).toBe(true);
-		expect(extended?.fetchScope).toBe(rolebook.fetchScope);
-		expect(extended?.sharingClientFor).toBe(rolebook.sharingClientFor);
-		expect(extended?.register).toBe(rolebook.register);
+		expect(extended).toBe(rolebook);
 		expect(tenancyActionsOf(extended)).toBe(extended);
 		expect(tenancyActionsOf({ rolebook })).toBe(extended);
 	});
@@ -5689,6 +5690,48 @@ describe("refreshScope (private extension)", () => {
 		expect(JSON.stringify(received)).not.toContain("workspace");
 		expect(JSON.stringify(received)).not.toContain("user_7f");
 		controller.stop();
+		listener.close();
+		await flush();
+	});
+});
+
+describe("refreshScope() through the public client actions (Publish 1)", () => {
+	test("authClient.rolebook.refreshScope(): zero arguments re-read this client only and broadcast once", async () => {
+		const server = served();
+		const other = served();
+		const bus = channelBus();
+		const tab = environment(bus);
+		const received: unknown[] = [];
+		const listener = new bus.BroadcastChannel("rolebook.scope.v1");
+		listener.onmessage = (event) => received.push(event.data);
+		const controller = createScopeController({ rolebook: server.client.rolebook, env: tab.env });
+		const otherController = createScopeController({ rolebook: other.client.rolebook });
+		controller.start();
+		otherController.start();
+		await Bun.sleep(10);
+		expect(controller.getSnapshot().status).toBe("ready");
+		expect(otherController.getSnapshot().status).toBe("ready");
+		// The application's server commits the switch, then the client refreshes.
+		server.set({ ...WIRE.boundScope, tenant: "workspace_20" });
+		const reads = server.requests.length;
+		const otherReads = other.requests.length;
+		// An argument is refused before any signal: the server alone selects the tenant.
+		expect(() =>
+			(server.client.rolebook.refreshScope as (...args: unknown[]) => void)("workspace_20"),
+		).toThrow(TypeError);
+		expect(controller.getSnapshot().status).toBe("ready");
+		server.client.rolebook.refreshScope();
+		expect(controller.getSnapshot().status).toBe("verifying");
+		expect(otherController.getSnapshot().status).toBe("ready");
+		await Bun.sleep(10);
+		const state = controller.getSnapshot();
+		expect(state.status === "ready" && state.server.tenant).toBe("workspace_20");
+		expect(server.requests.length).toBe(reads + 1);
+		expect(other.requests.length).toBe(otherReads);
+		expect(received).toEqual([SCOPE_CHANGED_MESSAGE]);
+		expect(JSON.stringify(received)).not.toContain("workspace");
+		controller.stop();
+		otherController.stop();
 		listener.close();
 		await flush();
 	});

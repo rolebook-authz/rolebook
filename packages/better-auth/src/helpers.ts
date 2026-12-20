@@ -15,6 +15,7 @@ import {
 } from "./errors.js";
 import {
 	type AnyBetterAuthSharingKit,
+	type BetterAuthTenancyMode,
 	isKit,
 	kitLifecycle,
 	kitOrmBinding,
@@ -82,10 +83,11 @@ export type ExtractBetterAuthResources<TAuth> = TAuth extends {
 	: SharingResourceConfigurations;
 
 /**
- * The `rolebook()` plugin entry's kit and, for a single or membership-table kit, the binding of
+ * Internal (not a root export): the `rolebook()` plugin entry's kit and, for a single or
+ * membership-table kit, the binding of
  * that very plugin object (a hand-built entry carrying a bound kit is foreign).
  */
-function pluginOf(auth: RolebookAuthLike): {
+export function pluginOf(auth: RolebookAuthLike): {
 	readonly kit: AnyBetterAuthSharingKit;
 	readonly binding: ServerBinding | undefined;
 } {
@@ -170,27 +172,57 @@ export interface RolebookRequestScope<
 	readonly actor: string;
 	readonly tenant: string;
 	/**
-	 * `authorize(...).allowed === true` for the session's actor in the session's organization. The
-	 * resource type and action are the kit's own.
+	 * `authorize(...).allowed === true` for the session's actor in the request's tenant (the active
+	 * organization, the fixed tenant, or the selected membership-table tenant). The resource type and
+	 * action are the kit's own.
 	 */
 	can<TType extends ResourceType<TResources>>(
 		resource: ResourceKey<TType>,
 		action: ActionFor<TResources, TType>,
 	): Promise<boolean>;
-	/** The Sharing facade bound to the session's actor and active organization. */
+	/** The Sharing facade bound to the session's actor and the request's tenant. */
 	forTenant(): TenantSharing<TResources>;
 }
+
+/** The explicit tenant of `getRolebook(auth).forRequest(headers, { tenantId })`. */
+export interface RolebookRequestOptions {
+	readonly tenantId: string;
+}
+
+/**
+ * The tenancy mode of the `rolebook()` plugin registered on a typed Better Auth instance. A
+ * loosely typed instance, or one whose plugin list has no typed `rolebook()` entry, gets every mode.
+ */
+export type ExtractRolebookMode<TAuth> =
+	unknown extends ModeOf<TAuth> ? BetterAuthTenancyMode : ModeOf<TAuth>;
+
+/**
+ * What `getRolebook(auth)` returns. `forRequest(headers, { tenantId })` exists only when the
+ * registered kit is exactly a `membership-table` kit; a loosely typed `auth` gets the one-argument
+ * form (and the runtime refuses a second argument on any other kit with a `TypeError`).
+ */
+export type RolebookFor<TAuth> = [ExtractRolebookMode<TAuth>] extends ["membership-table"]
+	? {
+			forRequest(
+				headers: Headers,
+			): Promise<RolebookRequestScope<ExtractBetterAuthResources<TAuth>>>;
+			forRequest(
+				headers: Headers,
+				options: RolebookRequestOptions,
+			): Promise<RolebookRequestScope<ExtractBetterAuthResources<TAuth>>>;
+		}
+	: {
+			forRequest(
+				headers: Headers,
+			): Promise<RolebookRequestScope<ExtractBetterAuthResources<TAuth>>>;
+		};
 
 /**
  * Server-side Sharing for a request: the tenant and actor come only from Better Auth's
  * authoritative session for `headers` (cookie cache bypassed). There is no way to name another
  * tenant or actor.
  */
-export function getRolebook<TAuth extends RolebookAuthLike>(
-	auth: TAuth,
-): {
-	forRequest(headers: Headers): Promise<RolebookRequestScope<ExtractBetterAuthResources<TAuth>>>;
-} {
+export function getRolebook<TAuth extends RolebookAuthLike>(auth: TAuth): RolebookFor<TAuth> {
 	const { kit, binding } = pluginOf(auth);
 	return Object.freeze({
 		forRequest(
@@ -250,7 +282,7 @@ export function getRolebook<TAuth extends RolebookAuthLike>(
  * Internal (no package export): `getRolebook` under its private tenancy type. `forRequest(headers,
  * { tenantId })` type-checks only for a `membership-table` plugin; the same runtime function.
  */
-export const getRolebookTenancy = getRolebook as <TAuth extends RolebookAuthLike>(
+export const getRolebookTenancy = getRolebook as unknown as <TAuth extends RolebookAuthLike>(
 	auth: TAuth,
 ) => {
 	readonly forRequest: TenancyForRequest<

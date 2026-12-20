@@ -18,6 +18,10 @@ import { RolebookConfigurationError } from "./errors.js";
 import {
 	type AnyBetterAuthSharingKit,
 	type BetterAuthDelegatedOperation,
+	type BoundBetterAuthSharingKit,
+	type MembershipTableBetterAuthSharingKit,
+	type OrganizationBetterAuthSharingKit,
+	type SingleTenancyBetterAuthSharingKit,
 	isKit,
 	kitClosed,
 	kitLifecycle,
@@ -566,7 +570,37 @@ const MEMBER_REMOVAL_PROBLEM = {
  * `delegated.operations` leaves out answer `404 UNKNOWN_OPERATION`; those routes are HTTP-only
  * (not typed on `auth.api`).
  */
-export function rolebook<TKit extends AnyBetterAuthSharingKit>(
+// oxlint-disable-next-line typescript/no-explicit-any
+export function rolebook<TKit extends OrganizationBetterAuthSharingKit<any>>(
+	kit: TKit,
+	options?: RolebookPluginOptions,
+): RolebookPlugin<TKit>;
+// oxlint-disable-next-line typescript/no-explicit-any
+export function rolebook<TKit extends SingleTenancyBetterAuthSharingKit<any>>(
+	kit: TKit,
+	options?: RolebookSinglePluginOptions,
+): RolebookTenancyPlugin<TKit, "single">;
+// oxlint-disable-next-line typescript/no-explicit-any
+export function rolebook<TKit extends MembershipTableBetterAuthSharingKit<any>>(
+	kit: TKit,
+	options?: RolebookMembershipTablePluginOptions,
+): RolebookTenancyPlugin<TKit, "membership-table">;
+// oxlint-disable-next-line typescript/no-explicit-any
+export function rolebook<TKit extends BoundBetterAuthSharingKit<any>>(
+	kit: TKit,
+	options?: RolebookSinglePluginOptions,
+): RolebookTenancyPlugin<TKit, "single" | "membership-table">;
+// oxlint-disable-next-line typescript/no-explicit-any
+export function rolebook<TKit extends OrganizationBetterAuthSharingKit<any>>(
+	kit: TKit,
+	options?: RolebookPluginOptions,
+): RolebookPlugin<TKit>;
+export function rolebook(kit: AnyBetterAuthSharingKit, options?: RolebookPluginOptions) {
+	return rolebookPlugin(kit, options);
+}
+
+/** The plugin object `rolebook(kit, options)` builds (the one implementation of every arm). */
+function rolebookPlugin<TKit extends AnyBetterAuthSharingKit>(
 	kit: TKit,
 	options: RolebookPluginOptions = {},
 ) {
@@ -779,14 +813,50 @@ export function rolebook<TKit extends AnyBetterAuthSharingKit>(
  * `getRolebook(auth)` types `can()` and `forTenant()` by the kit's resources and actions.
  */
 export type RolebookPlugin<TKit extends AnyBetterAuthSharingKit = AnyBetterAuthSharingKit> =
-	ReturnType<typeof rolebook<TKit>>;
+	ReturnType<typeof rolebookPlugin<TKit>>;
+
+/**
+ * The plugin `rolebook(kit)` returns for a `single` or `membership-table` kit: the same plugin
+ * object, typed with the kit's mode (a declaration-only marker), so `getRolebook(auth)` offers
+ * `forRequest(headers, { tenantId })` only for a `membership-table` kit.
+ */
+export type RolebookTenancyPlugin<
+	TKit extends AnyBetterAuthSharingKit,
+	TMode extends "single" | "membership-table",
+> = RolebookPlugin<TKit> & ModeCarrier<TMode>;
+
+/**
+ * The application's tenant choice for an authenticated actor, in `membership-table` mode: a
+ * tenant ID, or `null`/`undefined` for none. Rolebook still verifies that the actor holds an
+ * eligible membership of that tenant; the answer is a candidate, never a grant.
+ */
+export type RolebookResolveTenant = (
+	input: Readonly<{ actor: string }>,
+) => string | null | undefined | Promise<string | null | undefined>;
+
+/** Options of `rolebook(kit, options)` for a `single` kit: none of the organization options. */
+export interface RolebookSinglePluginOptions {
+	readonly memberRemoval?: never;
+	readonly resolveTenant?: never;
+}
+
+/** Options of `rolebook(kit, options)` for a `membership-table` kit. */
+export interface RolebookMembershipTablePluginOptions {
+	readonly memberRemoval?: never;
+	/**
+	 * The active workspace of an authenticated actor, read from the application's own record keyed
+	 * by that actor. Called at most once per request. Without it, only
+	 * `getRolebook(auth).forRequest(headers, { tenantId })` selects a tenant.
+	 */
+	readonly resolveTenant?: RolebookResolveTenant;
+}
 
 /**
  * Internal (no package export): `rolebook` under its private tenancy type. The options are derived
  * from the kit's mode alone: `memberRemoval` for an organization kit, `authorizeReconciliation` for
  * a bound kit, and `resolveTenant` only for a `membership-table` kit. The same runtime function.
  */
-export const rolebookTenancy = rolebook as <K extends AnyBetterAuthSharingKit>(
+export const rolebookTenancy = rolebookPlugin as unknown as <K extends AnyBetterAuthSharingKit>(
 	kit: K,
 	...options: [] | [TenancyPluginOptions<KitModeOf<K>>]
 ) => TenancyPlugin<K, KitModeOf<K>>;

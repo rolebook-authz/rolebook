@@ -357,7 +357,9 @@ async function withWorld(
 				resolver.calls.push({ self: this, input: args[0], argc: args.length });
 				return resolver.impl(args[0] as { actor: string });
 			};
-		const plugin = rolebookTenancy(built, pluginOptions as never) as ReturnType<typeof rolebook>;
+		const plugin = rolebookTenancy(built, pluginOptions as never) as unknown as ReturnType<
+			typeof rolebook
+		>;
 		let generated = 0;
 		const ownerId = input.ownerId;
 		const authOverrides = {
@@ -606,7 +608,7 @@ for (const dialect of DIALECTS)
 					);
 					expect(w.plugin.hooks.after).toEqual([]);
 					expect(Reflect.ownKeys(w.plugin.options)).toEqual(["kit"]);
-					expect(w.plugin.options.kit).toBe(w.kit);
+					expect(w.plugin.options.kit).toBe(w.kit as never);
 					// The private binding: kit, mode and the captured authorizer, never on the kit.
 					const bound = reconciliationBindingOf(w.plugin);
 					expect(bound).toEqual({ kit: w.kit, mode, authorizeReconciliation: undefined });
@@ -687,7 +689,7 @@ for (const dialect of DIALECTS)
 						expect(invalid(options)).toBe("INVALID_OPTIONS");
 					expect(traps).toEqual([]);
 					expect(
-						(thrown(() => rolebook(w.kit, { memberRemoval: "retain" })) as Error).message,
+						(thrown(() => rolebook(w.kit, { memberRemoval: "retain" } as never)) as Error).message,
 					).toContain("organization-only");
 
 					// Mutating the caller's options after registration changes nothing.
@@ -1977,7 +1979,7 @@ describe("module surface", () => {
 		}
 	});
 
-	test("L2: the root entry's runtime exports are unchanged", async () => {
+	test("L2: the root entry's runtime exports grow by getRolebookMembership only", async () => {
 		const root = await import("../src/index.js");
 		expect(Object.keys(root).sort()).toEqual([
 			"BetterAuthCoreConfigurationError",
@@ -1987,6 +1989,7 @@ describe("module surface", () => {
 			"createBetterAuthCoreBinding",
 			"createBetterAuthSharing",
 			"getRolebook",
+			"getRolebookMembership",
 			"getRolebookMigrations",
 			"parseBetterAuthMemberRoles",
 			"removeMemberAccess",

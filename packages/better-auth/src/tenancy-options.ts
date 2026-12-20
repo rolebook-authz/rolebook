@@ -40,156 +40,36 @@ import { RolebookConfigurationError } from "./errors.js";
 import type { BetterAuthSharingResources, CreateBetterAuthSharingOptions } from "./factory.js";
 import type { BindingVerifierOptions } from "./membership-binding.js";
 import type { BunSqliteRawDatabase } from "./sqlite-file.js";
-import type {
-	PostgresSqlExecutor,
-	PostgresTableDescriptor,
-	SqliteTableDescriptor,
-} from "./storage-types.js";
+import type { PostgresSqlExecutor } from "./storage-types.js";
 import {
 	type BetterAuthTables,
 	type ResolvedBetterAuthTables,
 	resolveTables,
 	sqlName,
 } from "./tables.js";
+import type {
+	Check,
+	Organization,
+	PostgresBoundOptions,
+	SqliteBoundOptions,
+	User,
+} from "./tenancy-types.js";
 import { isBoundDeploymentId, isScopeTenant, MAX_DEPLOYMENT_ID_LENGTH } from "./tenancy-wire.js";
 
-/** An exact, time-independent equality check on one column. */
-export type Check = Readonly<{ column: string; equals: string | boolean }>;
-/** Optional user evidence: an account incarnation column and an eligibility check. */
-export type User = Readonly<{ incarnation?: string; eligibility?: Check }>;
-/** One pinned tenant. */
-export type Single = Readonly<{
-	mode: "single";
-	tenantId: string;
-	user?: User;
-	membership?: never;
-}>;
-/** An application membership relation. `schema` is PostgreSQL only. */
-export type Table = Readonly<{
-	mode: "membership-table";
-	tenantId?: never;
-	user?: User;
-	membership: Readonly<{
-		schema?: string;
-		table: string;
-		tenant: string;
-		subject: string;
-		tenure: string;
-		eligibility?: Check;
-	}>;
-}>;
-/** The three ledger relations. `schema` is PostgreSQL only. */
-export type Ledger = Readonly<{
-	schema?: string;
-	deployment: string;
-	families: string;
-	bindings: string;
-}>;
-
-/** The organization arm: the default, with no binding field. */
-export type Organization = Readonly<{
-	tenancy?: { readonly mode: "organization" };
-	deploymentId?: never;
-	ledger?: never;
-	catalog?: never;
-}>;
-
-type SqliteTable = Readonly<{
-	mode: "membership-table";
-	tenantId?: never;
-	user?: User;
-	membership: Readonly<{
-		schema?: never;
-		table: string;
-		tenant: string;
-		subject: string;
-		tenure: string;
-		eligibility?: Check;
-	}>;
-}>;
-
-/** The bound arm of dialect `D`. */
-export type Bound<D extends "postgres" | "sqlite"> = Readonly<{
-	tenancy: D extends "postgres" ? Single | Table : Single | SqliteTable;
-	deploymentId: string;
-	ledger: D extends "postgres" ? Ledger : Readonly<Omit<Ledger, "schema"> & { schema?: never }>;
-	catalog: D extends "postgres"
-		? { readonly sharingSchema: string }
-		: { readonly sharingSchema?: never };
-	teams?: never;
-	delegated?: never;
-	mapWorkspaceAssignments?: never;
-}>;
-
-/** The Better Auth names a bound kit may override: only the user's. */
-export type BoundBetterAuthTables = Readonly<{
-	schema?: string;
-	user?: string;
-	fields?: Readonly<{
-		userId?: string;
-		userEmail?: string;
-		userEmailVerified?: string;
-		userName?: string;
-	}>;
-}>;
-
-/** A bound kit's resource configurations: inherited access is not available. */
-export type BoundResources<R extends BetterAuthSharingResources> = {
-	readonly [K in keyof R]: R[K] & { readonly inheritance?: never };
-};
-
-type Common<R extends BetterAuthSharingResources> = Pick<
-	CreateBetterAuthSharingOptions<R>,
-	| "invitationTokens"
-	| "listingCursorKey"
-	| "inspection"
-	| "maxBodyBytes"
-	| "onInternalError"
-	| "sharingOptions"
-> &
-	Readonly<{
-		definition: Readonly<{
-			policy: CreateBetterAuthSharingOptions<R>["definition"]["policy"];
-			resources: BoundResources<R>;
-		}>;
-	}>;
-
-/** A bound PostgreSQL kit: an explicit user schema and one Sharing schema. */
-export type PostgresBoundOptions<R extends BetterAuthSharingResources> = Common<R> &
-	Bound<"postgres"> &
-	Readonly<{
-		storage: Readonly<{
-			dialect: "postgres";
-			pool: object;
-			executor: PostgresSqlExecutor;
-			policyStore?: never;
-			database?: never;
-			maxConnections?: never;
-		}>;
-		descriptors: { readonly [K in keyof R]: PostgresTableDescriptor };
-		betterAuthTables: BoundBetterAuthTables & { readonly schema: string };
-	}>;
-
-/** A bound SQLite kit: durable `main` only, `catalog: {}`. */
-export type SqliteBoundOptions<R extends BetterAuthSharingResources> = Common<R> &
-	Bound<"sqlite"> &
-	Readonly<{
-		storage: Readonly<{
-			dialect: "sqlite";
-			database: BunSqliteRawDatabase;
-			pool?: never;
-			executor?: never;
-			policyStore?: never;
-			maxConnections?: number;
-		}>;
-		descriptors: {
-			readonly [K in keyof R]: SqliteTableDescriptor & {
-				readonly tenantSqlType?: never;
-				readonly resourceSqlType?: never;
-			};
-		};
-		betterAuthTables?: Readonly<Omit<BoundBetterAuthTables, "schema"> & { schema?: never }>;
-	}>;
+export type {
+	Bound,
+	BoundBetterAuthTables,
+	BoundResources,
+	Check,
+	Ledger,
+	Organization,
+	PostgresBoundOptions,
+	Single,
+	SqliteBoundOptions,
+	SqliteTable,
+	Table,
+	User,
+} from "./tenancy-types.js";
 
 /** The organization kit: today's options, unchanged, with an optional explicit discriminant. */
 export type OrganizationOptions<R extends BetterAuthSharingResources> =
@@ -1137,6 +1017,19 @@ export function captureTenancyOptions(options: unknown): CapturedTenancyOptions 
 		catalog: catalogOptions,
 		verifier,
 	}) as CapturedBoundTenancy;
+}
+
+/**
+ * The bound mode the options name, read once, synchronously and before any getter runs: the own
+ * data `tenancy` record's `mode` when it is `single` or `membership-table`, otherwise `undefined`
+ * (no or an organization tenancy, a non-object, or a top-level Proxy, which the organization
+ * path's own capture reads and refuses if it names a bound mode). A malformed discriminant is
+ * `INVALID_OPTIONS`, exactly as the organization guard refuses it.
+ */
+export function boundTenancyMode(options: unknown): "single" | "membership-table" | undefined {
+	if (isProxy(options) || typeof options !== "object" || options === null) return undefined;
+	const mode = discriminant(options)?.mode;
+	return mode === "single" || mode === "membership-table" ? mode : undefined;
 }
 
 /** Whether the guard checked the options (`"checked"`) or left a top-level Proxy unread. */

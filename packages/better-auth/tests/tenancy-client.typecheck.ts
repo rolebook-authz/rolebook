@@ -1,7 +1,7 @@
 /**
  * Track 2B type-surface checks, compiled by `bun run typecheck:tests` (never executed). The public
- * client and React types are unchanged; `refreshScope()` exists only on the private extension and
- * takes no argument; old clients and fakes typed as `RolebookActions` still fit everywhere.
+ * `RolebookActions` and React types are unchanged; `authClient.rolebook` is the extension, whose
+ * `refreshScope()` takes no argument; old clients and fakes typed as `RolebookActions` still fit everywhere.
  */
 import { createAuthClient } from "better-auth/client";
 import { organizationClient } from "better-auth/client/plugins";
@@ -17,8 +17,10 @@ import type { RolebookSharingProviderProps } from "../src/react/index.js";
 
 export function tenancySurface() {
 	const client = createAuthClient({ plugins: [organizationClient(), rolebookClient()] });
-	// @ts-expect-error refreshScope is not part of the public client actions before Phase 3
-	void client.rolebook.refreshScope;
+	// Publish 1: the client's own actions are the extension, typed with refreshScope().
+	client.rolebook.refreshScope();
+	// @ts-expect-error refreshScope takes no workspace or tenant on the public actions either
+	client.rolebook.refreshScope("workspace_20");
 	const extended: RolebookTenancyActions | undefined = tenancyActionsOf(client);
 	extended?.refreshScope();
 	// @ts-expect-error refreshScope takes no workspace or tenant

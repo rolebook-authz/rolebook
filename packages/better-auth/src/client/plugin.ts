@@ -1,7 +1,12 @@
 import type { BetterAuthClientPlugin } from "better-auth/client";
 import { atom } from "nanostores";
 import type { RolebookPlugin } from "../plugin.js";
-import { extendActions, type LocalChangeTarget, signalLocalChange } from "./tenancy-client.js";
+import {
+	extendActions,
+	type LocalChangeTarget,
+	type RolebookTenancyActions,
+	signalLocalChange,
+} from "./tenancy-client.js";
 import {
 	type BetterAuthFetch,
 	fetchScope,
@@ -876,8 +881,10 @@ function wrapNextInit(
 /**
  * The Better Auth client plugin. `authClient.rolebook` reads the session scope through Better
  * Auth's configured `$fetch` and builds the existing `@rolebook/client` POST client for it. The
- * server endpoints are not Better Auth actions, so they add no other client methods. The private
- * tenancy extension (`refreshScope`) is registered alongside, reachable only internally.
+ * server endpoints are not Better Auth actions, so they add no other client methods. After the
+ * application's server commits an active-workspace switch, `authClient.rolebook.refreshScope()`
+ * re-reads the scope in every controller of this auth client and signals other tabs; it takes no
+ * argument, because the server alone selects the tenant.
  *
  * One plugin instance may be passed to several `createAuthClient()` calls, so every piece of state
  * is per client. Better Auth reads `fetchPlugins` once per client, builds that client's `$fetch`
@@ -1261,7 +1268,11 @@ export function rolebookClient() {
 			atomControllers.set(base, controllers ?? new Set<LocalChangeTarget>());
 			return { [SIGNAL]: base };
 		},
-		getActions: ($fetch: unknown, $store: unknown, options: unknown) => {
+		getActions: (
+			$fetch: unknown,
+			$store: unknown,
+			options: unknown,
+		): { rolebook: RolebookTenancyActions } => {
 			const signal = signalOf($store);
 			const controllers =
 				(signal !== undefined ? atomControllers.get(signal) : undefined) ??
@@ -1296,8 +1307,9 @@ export function rolebookClient() {
 					};
 				},
 			});
-			extendActions(actions, controllers);
-			return { rolebook: actions };
+			// The published actions are the extended object: `refreshScope()` exists at runtime as well
+			// as in types, and keeps `fetchScope`, `sharingClientFor` and `register` by identity.
+			return { rolebook: extendActions(actions, controllers) };
 		},
 	} satisfies BetterAuthClientPlugin;
 }
