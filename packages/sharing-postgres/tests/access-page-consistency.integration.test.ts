@@ -64,8 +64,18 @@ const schemas: string[] = [];
 
 afterAll(async () => {
 	try {
-		if (schemas.length > 0 && pools[0])
-			await pools[0].query(`DROP SCHEMA IF EXISTS ${schemas.join(", ")} CASCADE`);
+		// One DROP of every schema at once ran out of shared lock memory (SQLSTATE 53200). Drop in
+		// sequential groups of at most 8, as the policy concurrency contracts do; a failing group
+		// does not stop the rest, and the first failure is rethrown once every group has run.
+		const failures: unknown[] = [];
+		const admin = pools[0];
+		for (let index = 0; admin && index < schemas.length; index += 8) {
+			const group = schemas.slice(index, index + 8);
+			await admin
+				.query(`DROP SCHEMA IF EXISTS ${group.join(", ")} CASCADE`)
+				.catch((error: unknown) => failures.push(error));
+		}
+		if (failures.length > 0) throw failures[0];
 	} finally {
 		await Promise.all(pools.splice(0).map((pool) => pool.end()));
 	}

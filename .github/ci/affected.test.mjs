@@ -465,6 +465,36 @@ test("spec edits stay docs-only while sharing-testkit tests select sharing-testk
 	assert.equal(testkit.g8, true);
 });
 
+test("Sharing PostgreSQL selections run in the sharded workspace jobs", () => {
+	// A selected-workspace run verifies its workspaces one after another in one job; with
+	// sharing-postgres selected that always includes Better Auth, and the pair outgrew the job's
+	// timeout. g6 sends such selections to the sharded workspace jobs instead.
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+	const manifests = {};
+	for (const [folder, config] of Object.entries(policy.components))
+		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
+	const sharing = select(
+		[
+			"packages/sharing-testkit/prototypes/access-page-consistency/contract.ts",
+			"packages/sharing-postgres/tests/access-page-consistency.integration.test.ts",
+		],
+		policy,
+		manifests,
+	);
+	assert.ok(sharing.selected.includes("packages/sharing-postgres"));
+	assert.ok(sharing.selected.includes("packages/better-auth"));
+	assert.equal(sharing.full, false);
+	assert.equal(sharing.g6, true);
+	assert.equal(sharing.g15, true);
+	assert.equal(sharing.postgres, true);
+	const query = select(["packages/query-postgres/src/index.ts"], policy, manifests);
+	assert.deepEqual(query.selected, ["packages/query-postgres", "scripts/docs"]);
+	assert.equal(query.full, false);
+	assert.equal(query.g6, false);
+	assert.equal(query.g15, true);
+	assert.equal(query.postgres, true);
+});
+
 test("decision-service image, probe and conformance corpus changes select the container check", () => {
 	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
 	const manifests = {};
