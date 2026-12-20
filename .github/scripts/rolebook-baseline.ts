@@ -631,15 +631,21 @@ function compare(a: string | number, b: string | number): number {
 	return a < b ? -1 : a > b ? 1 : 0;
 }
 
-/** Removes connection strings, the host name and anything that looks like a credential. */
+// URI userinfo can itself contain punctuation and quotes. Suppress the whole
+// field rather than guessing where a credential ends inside a diagnostic.
 export function redact(text: string): string {
-	let out = text.replace(
-		/\b(postgres(?:ql)?|mysql|libsql|https?):\/\/[^\s"'<>]*/gi,
-		"$1://[redacted]",
-	);
+	if (
+		/(?:postgres(?:ql)?|mysql|libsql|https?):\/\/|(?:password|passwd|pwd|token|secret)\s*[:=]/i.test(
+			text,
+		)
+	)
+		return "[redacted]";
 	const host = hostname();
-	if (host.length > 3) out = out.split(host).join("[host]");
-	return out;
+	return host.length > 3 ? text.split(host).join("[host]") : text;
+}
+
+function safeField(_key: string, value: unknown): unknown {
+	return typeof value === "string" ? redact(value) : value;
 }
 
 export interface ExpectedCase {
@@ -856,6 +862,18 @@ function matchesObservation(spec: CaseSpec, actual: Json): boolean {
 	}
 }
 
+function validCodes(value: unknown): value is string[] {
+	return (
+		Array.isArray(value) &&
+		value.length <= 64 &&
+		value.every(
+			(code) =>
+				typeof code === "string" &&
+				/^(?:point|list|projection|select|aggregate):[A-Z_]{1,64}$/.test(code),
+		)
+	);
+}
+
 // Keep useful failing counts and codes, without copying arbitrary artifact fields.
 function reportedObservation(spec: CaseSpec, actual: Json): Json {
 	if (matchesObservation(spec, actual)) return actual;
@@ -869,17 +887,7 @@ function reportedObservation(spec: CaseSpec, actual: Json): Json {
 		if (value === null || value === expected) continue;
 		if (typeof expected === "number" && Number.isSafeInteger(value)) continue;
 		if (typeof expected === "boolean" && typeof value === "boolean") continue;
-		if (
-			Array.isArray(expected) &&
-			Array.isArray(value) &&
-			value.length <= 64 &&
-			value.every(
-				(code) =>
-					typeof code === "string" &&
-					/^(?:point|list|projection|select|aggregate):[A-Z_]{1,64}$/.test(code),
-			)
-		)
-			continue;
+		if (Array.isArray(expected) && validCodes(value)) continue;
 		return null;
 	}
 	return actual;
@@ -1024,11 +1032,22 @@ export function mergeRows(
 				status = "unrun";
 				reason = `rejected: ${stale}`;
 				problems.push(`${label}: record contradicts the manifest: ${stale}`);
-			} else if (pending && only.status !== "unrun") {
-				record = only;
-				status = "failed";
-				reason = `the manifest marks this case unexecutable, but the record says ${only.status}`;
-				problems.push(`${label}: ${reason}`);
+			} else if (pending) {
+				if (
+					only.status !== "unrun" ||
+					only.attempts !== 0 ||
+					!sameJson(only.results, { passed: 0, failed: 0, unrun: 1 }) ||
+					only.refusalCode !== null ||
+					(only.actual !== null && !sameJson(only.actual, { strictExecuted: 0 }))
+				) {
+					status = "failed";
+					reason = "the record claims execution of a pending case";
+					problems.push(`${label}: ${reason}`);
+				} else {
+					record = only;
+					status = "unrun";
+					reason = spec.pending;
+				}
 			} else if (only.status === "passed") {
 				record = only;
 				const broken = contradiction(only, e);
@@ -1097,7 +1116,7 @@ export function mergeRows(
 		const count = (status: RowStatus) => required.filter((r) => r.status === status).length;
 		const detected = [
 			...new Set(
-				group
+				required
 					.filter((r) => r.status === "passed" || r.status === "failed")
 					.map((r) =>
 						[
@@ -1120,7 +1139,7 @@ export function mergeRows(
 		) {
 			problems.push(`${suiteName} ${configurationName}: inconsistent execution environments`);
 			state = "failed";
-		} else if (count("failed") > 0) state = "failed";
+		} else if (group.some((r) => r.status === "failed")) state = "failed";
 		else if (count("passed") === required.length) state = "complete";
 		else state = "incomplete";
 		summaries.push({
@@ -1234,7 +1253,7 @@ export function renderMarkdown(matrix: Matrix): string {
 }
 
 export function renderJson(matrix: Matrix): string {
-	return `${JSON.stringify(matrix, (_key, v) => (typeof v === "string" ? redact(v) : v), 2)}\n`;
+	return `${JSON.stringify(matrix, safeField, 2)}\n`;
 }
 
 /** Every `*.jsonl` line under a directory, in path order. A missing directory holds no records. */
@@ -1626,10 +1645,7 @@ export function widerResults(run: BunTest, spec = suiteSpec("wide")) {
 			);
 			continue;
 		}
-		if (record.timedOut === true) {
-			out.set(c, outcome("failed", null, "plan exceeded the 15000 ms budget"));
-			continue;
-		}
+		const deadlineFailure = record.timedOut === true ? "plan exceeded the 15000 ms budget" : null;
 		if (name === "budget") {
 			const actual = {
 				pages: record.pages ?? null,
@@ -1642,23 +1658,21 @@ export function widerResults(run: BunTest, spec = suiteSpec("wide")) {
 				judge(
 					c,
 					actual,
-					null,
+					deadlineFailure,
 					codes.length === 1 && typeof codes[0] === "string" ? codes[0] : canonical(codes),
 				),
 			);
 			continue;
 		}
-		const findings = Array.isArray(record.findings) ? record.findings : null;
-		const refusals = Array.isArray(record.refusals) ? record.refusals : null;
-		const firstRefusal = refusals?.[0];
+		const { findings, refusals } = record;
+		if (!validCodes(findings) || !validCodes(refusals)) {
+			out.set(c, outcome("failed", null, deadlineFailure ?? "malformed evidence line"));
+			continue;
+		}
+		// A late completion is still evidence of what the plan observed.
 		out.set(
 			c,
-			judge(
-				c,
-				{ findings, refusals },
-				findings === null || refusals === null ? "malformed evidence line" : null,
-				typeof firstRefusal === "string" ? (firstRefusal.split(":")[1] ?? firstRefusal) : null,
-			),
+			judge(c, { findings, refusals }, deadlineFailure, refusals[0]?.split(":")[1] ?? null),
 		);
 	}
 	out.set(caseOf(spec, "wide/tests"), aggregate(caseOf(spec, "wide/tests"), run));
@@ -1892,6 +1906,20 @@ function driverVersion(workspace: string | null): string | null {
 	}
 }
 
+// A retry replaces a single suite/configuration. Invalidate the previous
+// evidence before setup, even when the new run will be blocked.
+export function beginAttempt(
+	outputDir: string,
+	suite: SuiteName,
+	configuration: Configuration,
+): string {
+	const stem = join(outputDir, `${suite}-${configuration.name}`);
+	const file = `${stem}.jsonl`;
+	rmSync(file, { force: true });
+	if (suite === "wide") rmSync(`${stem}-failures.json`, { force: true });
+	return file;
+}
+
 export function blockedOutcome(spec: CaseSpec, reason: string): Outcome {
 	return outcome("unrun", null, spec.pending ?? reason);
 }
@@ -1918,10 +1946,10 @@ export async function runSuite(
 		else
 			try {
 				detected = await detectDatabase(url);
-			} catch (error) {
+			} catch {
 				blocked = {
 					status: "unrun",
-					reason: `database unreachable: ${redact(error instanceof Error ? error.message : String(error))}`,
+					reason: "database unreachable",
 				};
 			}
 	}
@@ -1951,6 +1979,7 @@ export async function runSuite(
 		return { records: [], ok: false, file: null };
 	}
 
+	const file = beginAttempt(outputDir, spec.suite, configuration);
 	const runtime = `bun ${Bun.version}`;
 	const pinned = pinnedRuntime();
 	const commit = git(["rev-parse", "HEAD"]);
@@ -2046,7 +2075,7 @@ export async function runSuite(
 			expectedRefusalCode: c.expectedRefusalCode,
 			refusalCode: o.refusalCode,
 			expected: c.expected,
-			actual: o.actual,
+			actual: reportedObservation(c, o.actual),
 			attempts: o.attempts,
 			results: o.results,
 			status: o.status,
@@ -2054,8 +2083,8 @@ export async function runSuite(
 		};
 	});
 	mkdirSync(outputDir, { recursive: true });
-	const file = join(outputDir, `${spec.suite}-${configuration.name}.jsonl`);
-	writeFileSync(file, `${records.map((r) => redact(JSON.stringify(r))).join("\n")}\n`);
+
+	writeFileSync(file, `${records.map((r) => JSON.stringify(r, safeField)).join("\n")}\n`);
 	for (const r of records)
 		console.log(`${r.status.padEnd(6)} ${r.fixture}#${r.seed}${r.reason ? ` (${r.reason})` : ""}`);
 	const ok =

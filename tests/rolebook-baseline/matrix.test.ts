@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	type BaselineRecord,
+	beginAttempt,
 	blockedOutcome,
 	widerResults,
 	widerDiagnostics,
@@ -574,7 +575,7 @@ describe("run helpers", () => {
 
 	test("records never carry connection strings", () => {
 		expect(redact("connect postgresql://user:secret@127.0.0.1:5432/rolebook failed")).toBe(
-			"connect postgresql://[redacted] failed",
+			"[redacted]",
 		);
 		const parsed = parseRecord(JSON.stringify(all[0]));
 		expect("record" in parsed).toBe(true);
@@ -628,7 +629,7 @@ describe("incomplete evidence", () => {
 	test("a failed observation and a malformed field stay out of public reports", () => {
 		const dir = mkdtempSync(join(tmpdir(), "rolebook-output-"));
 		try {
-			const marker = "postgresql://test:private-marker@localhost/example";
+			const marker = "postgresql://test:private-marker'quoted-sentinel@localhost/example";
 			const records = replace("G0", "default", "G0/precedence", {
 				status: "failed",
 				reason: `${marker}\r\n<img> | [link](path)`,
@@ -657,8 +658,19 @@ describe("incomplete evidence", () => {
 			const json = readFileSync(join(dir, "matrix.json"), "utf8");
 			for (const text of [md, json, result.stdout.toString()]) {
 				expect(text).not.toContain("private-marker");
+				expect(text).not.toContain("quoted-sentinel");
 				expect(text).toContain("redacted");
 			}
+			const escaped = renderMarkdown(
+				merge(
+					replace("G0", "default", "G0/precedence", {
+						status: "failed",
+						reason: "<img> | [link](path)",
+					}),
+				),
+			);
+			expect(escaped).toContain("&#60;img&#62;");
+			expect(escaped).not.toContain("[link](path)");
 			expect(md).not.toContain("<img>");
 			expect(md).not.toContain("[link](path)");
 			expect(row(JSON.parse(json), "G0", "default", "G0/precedence").actual).toBeNull();
@@ -759,5 +771,92 @@ describe("incomplete evidence", () => {
 			line({ ...item, code: "https://omitted" }),
 		].join("\n");
 		expect(widerDiagnostics(output)).toEqual([item]);
+	});
+});
+
+describe("evidence consistency", () => {
+	test("a fresh attempt invalidates previous results and diagnostics only for that target", () => {
+		const dir = mkdtempSync(join(tmpdir(), "rolebook-retry-"));
+		try {
+			const target = suiteSpec("wide").configurations.find((c) => c.name === "pg18-c");
+			if (!target) throw Error("missing reference profile");
+			const raw = join(dir, "wide-pg18-c.jsonl");
+			const failures = join(dir, "wide-pg18-c-failures.json");
+			const other = join(dir, "wide-pg18-failures.json");
+			for (const file of [raw, failures, other]) writeFileSync(file, "old");
+			expect(beginAttempt(dir, "wide", target)).toBe(raw);
+			expect(existsSync(raw)).toBe(false);
+			expect(existsSync(failures)).toBe(false);
+			expect(readFileSync(other, "utf8")).toBe("old");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+	test("connection details are suppressed as a whole even with quoted fields", () => {
+		for (const value of [
+			"postgresql://test:test'quoted-sentinel@localhost/db",
+			"PGPASSWORD='one two'",
+			"host=db password=quoted-sentinel",
+			"postgres://user:two words@localhost/db",
+			"postgresql://test:test%27quoted-sentinel@localhost/db",
+		])
+			expect(redact(value)).toBe("[redacted]");
+	});
+
+	test("late completed plans retain validated findings and refusals", () => {
+		const run = (observation: Record<string, unknown>) => {
+			const plan = { fixture: "seed", plan: "domain", seed: 1 };
+			const output = [
+				{ ...plan, started: true },
+				{ ...plan, timedOut: true, ...observation },
+			]
+				.map((event) => `WIDE_RECORD ${JSON.stringify(event)}`)
+				.join("\n");
+			return [
+				...widerResults({ execution: { exitCode: 1, output, timedOut: false }, cases: [] }),
+			].find(([c]) => c.caseId === "wide.seed.domain.1")?.[1];
+		};
+		const actual = { findings: ["list:TOTAL"], refusals: ["point:PLAN_UNSUPPORTED"] };
+		expect(run(actual)).toMatchObject({
+			status: "failed",
+			attempts: 1,
+			actual,
+			refusalCode: "PLAN_UNSUPPORTED",
+			reason: "plan exceeded the 15000 ms budget",
+		});
+		expect(run({})).toMatchObject({
+			status: "failed",
+			attempts: 1,
+			actual: null,
+			refusalCode: null,
+		});
+		expect(run({ findings: [], refusals: ["point:not-a-code"] })).toMatchObject({
+			status: "failed",
+			actual: null,
+			refusalCode: null,
+		});
+	});
+
+	test("a pending record cannot claim an execution, a result or a refusal", () => {
+		const pending = (changes: Partial<BaselineRecord>) =>
+			merge(replace("GF", "default", "GF/strict-executed", changes));
+		for (const changes of [
+			{ attempts: 1 },
+			{ results: { passed: 75, failed: 0, unrun: 0 } },
+			{ results: { passed: 0, failed: 1, unrun: 0 } },
+			{ actual: { strictExecuted: 75 } },
+			{ actual: { strictExecuted: 0, extra: true } },
+			{ refusalCode: "UNAVAILABLE" },
+		]) {
+			const matrix = pending(changes);
+			expect(matrix.complete).toBe(false);
+			expect(matrix.problems).toHaveLength(1);
+			expect(group(matrix, "GF", "default").state).toBe("failed");
+			expect(row(matrix, "GF", "default", "GF/strict-executed")).toMatchObject({
+				status: "failed",
+				actual: null,
+			});
+		}
+		expect(pending({ actual: { strictExecuted: 0 } }).complete).toBe(true);
 	});
 });
