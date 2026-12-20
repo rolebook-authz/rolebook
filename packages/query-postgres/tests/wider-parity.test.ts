@@ -29,7 +29,7 @@ import {
 
 const clean: Outcome = { findings: [], refusals: [] };
 
-// One evidence line per fixture, seed and plan, read by .github/scripts/rolebook-baseline.ts.
+// Distinguish an interrupted comparison from a plan the test never reached.
 // It holds finding and refusal codes only, never rows, SQL or connection details.
 function evidence(fields: Record<string, unknown>): void {
 	console.info(`WIDE_RECORD ${JSON.stringify(fields)}`);
@@ -408,6 +408,7 @@ postgres(
 			await seedRows(admin, rows);
 			use(rows);
 			for (const path of paths) {
+				evidence({ fixture: name, seed: 0, plan: path.name, started: true });
 				const outcome = await compareWider(path.probe, rows);
 				evidence({ fixture: name, seed: 0, plan: path.name, ...evidenceCodes(outcome) });
 				expect({ name, path: path.name, ...outcome }).toEqual({ name, path: path.name, ...clean });
@@ -415,6 +416,7 @@ postgres(
 		}
 
 		// An empty checked page on deniedOnly with scanBudget 1 advances its cursor.
+		evidence({ fixture: "budget", seed: 0, plan: "checked", started: true });
 		await seedRows(admin, deniedOnly);
 		use(deniedOnly);
 		const budget = await registerQuerySource({ ...base, mode: "checked", scanBudget: 1 });
@@ -476,20 +478,28 @@ postgres(
 			}
 			const rows = generate(seed);
 			let ok = true;
+			let started = false;
+			let late = false;
 			for (const path of paths) {
 				const key = { fixture: "seed", seed, plan: path.name };
 				if (Date.now() >= deadline) {
+					late = true;
 					evidence({ ...key, unrun: true });
 					continue;
 				}
+				started = true;
+				evidence({ ...key, started: true });
 				await seedRows(admin, rows);
 				if (Date.now() >= deadline) {
+					late = true;
 					evidence({ ...key, timedOut: true });
 					continue;
 				}
 				use(rows);
 				const outcome = await compareWider(path.probe, rows);
-				evidence({ ...key, ...evidenceCodes(outcome), timedOut: Date.now() >= deadline });
+				const expired = Date.now() >= deadline;
+				late ||= expired;
+				evidence({ ...key, ...evidenceCodes(outcome), timedOut: expired });
 				for (const r of outcome.refusals)
 					refused.push({ seed, scenario: r.scenario, code: r.code });
 				if (outcome.refusals.length) ok = false;
@@ -509,17 +519,20 @@ postgres(
 					},
 					deadline,
 				);
-				failed.push({
+				const failure = {
 					seed,
 					scenario: first.scenario,
 					code: first.code,
 					rows: describeRows(shrunk.rows),
 					bounded: shrunk.bounded,
-				});
+				};
+				failed.push(failure);
+				console.info(`WIDE_SHRINK ${JSON.stringify({ ...failure, plan: path.name })}`);
 			}
 			// A started seed may time out even during its last comparison. Keep any
 			// observed failures or refusals, and never count it as passed or unrun.
-			if (Date.now() >= deadline) timedOut.push(seed);
+			if (!started) unrun.push(seed);
+			else if (late) timedOut.push(seed);
 			else if (ok) passed.push(seed);
 		}
 		console.info(

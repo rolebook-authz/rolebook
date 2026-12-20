@@ -850,16 +850,24 @@ jobs:
         bun-version: 1.4.3
     - name: Test the matrix merge
       run: bun test tests/rolebook-baseline/matrix.test.ts
-    # A download failure leaves the directory empty, and every case then merges as unrun.
     - name: Download baseline evidence
-      continue-on-error: true
+      id: evidence
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
         pattern: baseline-*
         path: ${{ runner.temp }}/baseline-raw
     - name: Merge baseline evidence
       if: ${{ always() }}
-      run: bun .github/scripts/rolebook-baseline.ts merge "${RUNNER_TEMP}/baseline-raw" "${RUNNER_TEMP}/baseline-report" --require-complete
+      env:
+        DOWNLOAD_OUTCOME: ${{ steps.evidence.outcome }}
+      run: |
+        input="${RUNNER_TEMP}/baseline-raw"
+        # Digest validation can fail after extraction. Never read a partial download.
+        if [ "$DOWNLOAD_OUTCOME" != success ]; then
+          echo "::error::Baseline evidence download did not succeed"
+          input=$(mktemp -d "${RUNNER_TEMP}/empty.XXXXXXXX")
+        fi
+        bun .github/scripts/rolebook-baseline.ts merge "$input" "${RUNNER_TEMP}/baseline-report" --require-complete
     - name: Publish the matrix summary
       if: ${{ always() }}
       run: |

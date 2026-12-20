@@ -4,6 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	type BaselineRecord,
+	blockedOutcome,
+	widerResults,
+	widerDiagnostics,
+	suiteSpec,
 	C_REFERENCE_INITDB,
 	type ExpectedCase,
 	expectedKeys,
@@ -254,7 +258,7 @@ describe("manifest", () => {
 		expect(runs(postgres)).toContain('sh .github/scripts/provision-postgres.sh "$POSTGRES_PORT"');
 		expect(runs(summary)).toContain("bun test tests/rolebook-baseline/matrix.test.ts");
 		expect(runs(summary)).toContain(
-			`bun .github/scripts/rolebook-baseline.ts merge "${temp}/baseline-raw" "${temp}/baseline-report" --require-complete`,
+			`bun .github/scripts/rolebook-baseline.ts merge "$input" "${temp}/baseline-report" --require-complete`,
 		);
 		for (const job of [core, postgres, summary]) {
 			expect(job?.["runs-on"]).toBe(gha(`fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"')`));
@@ -574,5 +578,186 @@ describe("run helpers", () => {
 		);
 		const parsed = parseRecord(JSON.stringify(all[0]));
 		expect("record" in parsed).toBe(true);
+	});
+});
+
+describe("incomplete evidence", () => {
+	test("a failed download cannot qualify even a complete directory left by extraction", () => {
+		const dir = mkdtempSync(join(tmpdir(), "rolebook-download-"));
+		try {
+			const { jobs } = Bun.YAML.parse(
+				readFileSync(join(root, ".github/workflows/ci.yml"), "utf8"),
+			) as { jobs: { "baseline-matrix": { steps: unknown[] } } };
+			const steps = jobs["baseline-matrix"].steps as {
+				name: string;
+				id?: string;
+				env?: Record<string, string>;
+				run?: string;
+			}[];
+			expect(steps.find((step) => step.name === "Download baseline evidence")?.id).toBe("evidence");
+			const step = steps.find((s) => s.name === "Merge baseline evidence");
+			expect(step?.env?.DOWNLOAD_OUTCOME).toBe(gha("steps.evidence.outcome"));
+			if (!step?.run) throw Error("missing merge command");
+			const raw = join(dir, "baseline-raw");
+			mkdirSync(raw);
+			writeFileSync(
+				join(raw, "all.jsonl"),
+				inputs(all)
+					.map((r) => r.text)
+					.join("\n"),
+			);
+			for (const outcome of ["success", "failure", "skipped"]) {
+				const result = Bun.spawnSync(
+					["bash", "-e", "-c", `${step.run.trim()} --commit ${commit}`],
+					{
+						cwd: root,
+						env: { ...process.env, RUNNER_TEMP: dir, DOWNLOAD_OUTCOME: outcome },
+					},
+				);
+				expect(result.exitCode).toBe(outcome === "success" ? 0 : 1);
+				const matrix = JSON.parse(
+					readFileSync(join(dir, "baseline-report", "matrix.json"), "utf8"),
+				);
+				expect(matrix.counts.passed).toBe(outcome === "success" ? 346 : 0);
+			}
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("a failed observation and a malformed field stay out of public reports", () => {
+		const dir = mkdtempSync(join(tmpdir(), "rolebook-output-"));
+		try {
+			const marker = "postgresql://test:private-marker@localhost/example";
+			const records = replace("G0", "default", "G0/precedence", {
+				status: "failed",
+				reason: `${marker}\r\n<img> | [link](path)`,
+				actual: { unexpected: marker },
+			});
+			writeFileSync(
+				join(dir, "bad.jsonl"),
+				[...inputs(records).map((r) => r.text), JSON.stringify({ ...all[0], [marker]: 1 })].join(
+					"\n",
+				),
+			);
+			const result = Bun.spawnSync(
+				[
+					process.execPath,
+					".github/scripts/rolebook-baseline.ts",
+					"merge",
+					dir,
+					dir,
+					"--commit",
+					commit,
+				],
+				{ cwd: root },
+			);
+			expect(result.exitCode).toBe(1);
+			const md = readFileSync(join(dir, "matrix.md"), "utf8");
+			const json = readFileSync(join(dir, "matrix.json"), "utf8");
+			for (const text of [md, json, result.stdout.toString()]) {
+				expect(text).not.toContain("private-marker");
+				expect(text).toContain("redacted");
+			}
+			expect(md).not.toContain("<img>");
+			expect(md).not.toContain("[link](path)");
+			expect(row(JSON.parse(json), "G0", "default", "G0/precedence").actual).toBeNull();
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("database evidence must describe one plausible environment", () => {
+		for (const bad of [
+			{ serverVersion: "18.invalid" },
+			{ driverVersion: "invalid" },
+			{ serverVersion: "18.1" },
+			{ driverVersion: "8.23.1" },
+			{ image: null },
+			{ locale: "c:C/POSIX" },
+		]) {
+			const matrix = merge(replace("wide", "pg18-c", "wide/tests", bad));
+			expect(matrix.complete).toBe(false);
+			expect(group(matrix, "wide", "pg18-c").state).toBe("failed");
+		}
+		const local = merge(
+			all.map((r) =>
+				r.suite === "wide" && r.configuration === "pg18-c"
+					? { ...r, image: null, serverVersion: "18.7 (Debian 18.7-1.pgdg13+1)" }
+					: r,
+			),
+		);
+		expect(local.problems).toEqual([]);
+		expect(local.complete).toBe(true);
+	});
+
+	test("no setup failure counts as an attempt, including the pending compiler", () => {
+		for (const c of suiteSpec("GF").cases) {
+			expect(blockedOutcome(c, "build failed")).toEqual({
+				status: "unrun",
+				actual: null,
+				reason: c.pending ?? "build failed",
+				refusalCode: null,
+				attempts: 0,
+				results: { passed: 0, failed: 0, unrun: 1 },
+			});
+		}
+	});
+
+	test("an aborted plan fails alone and a skip does not hide an assertion failure", () => {
+		const started = { fixture: "seed", plan: "checked", seed: 1, started: true };
+		const output = [
+			started,
+			{ ...started, plan: "domain", started: undefined, findings: [], refusals: [] },
+			{ ...started, fixture: "hand", seed: 0 },
+			{ ...started, fixture: "budget", seed: 0 },
+		]
+			.map((r) => `WIDE_RECORD ${JSON.stringify(r)}`)
+			.join("\n");
+		const execution = { output, exitCode: 1, timedOut: true };
+		const cases = [
+			{ name: "one", status: "failed" as const },
+			{ name: "two", status: "skipped" as const },
+		];
+		const spec = suiteSpec("wide");
+		const outcomes = widerResults({ execution, cases }, spec);
+		const get = (fixture: string, seed = 0) =>
+			[...outcomes].find(([c]) => c.fixture === fixture && c.seed === seed)?.[1];
+		for (const name of ["hand", "budget", "seed"])
+			expect(get(`wide/${name}/checked`, name === "seed" ? 1 : 0)).toMatchObject({
+				status: "failed",
+				attempts: 1,
+			});
+		expect(get("wide/seed/domain", 1)?.status).toBe("failed");
+		expect(get("wide/seed/occurring", 8)).toMatchObject({ status: "unrun", attempts: 0 });
+		expect(get("wide/hand/domain")).toMatchObject({ status: "unrun", attempts: 0 });
+		expect(get("wide/tests")).toMatchObject({ status: "failed", results: { failed: 1, unrun: 1 } });
+		const skipped = widerResults(
+			{
+				execution: { ...execution, output: "", exitCode: 0, timedOut: false },
+				cases: cases.slice(1),
+			},
+			spec,
+		);
+		expect([...skipped.values()].every((o) => o.status === "unrun" && o.attempts === 0)).toBe(true);
+	});
+
+	test("shrunk diagnostics retain only bounded synthetic fields", () => {
+		const item = {
+			seed: 2,
+			plan: "domain",
+			scenario: "point",
+			code: "POINT",
+			bounded: true,
+			rows: [{ doc: 1, status: "open", amount: null }],
+		};
+		const line = (value: unknown) => `WIDE_SHRINK ${JSON.stringify(value)}`;
+		const output = [
+			line({ ...item, rows: [{ ...item.rows[0], tenant: "omitted" }], sql: "omitted" }),
+			line({ ...item, rows: Array(14).fill(item.rows[0]) }),
+			line({ ...item, scenario: "unknown" }),
+			line({ ...item, code: "https://omitted" }),
+		].join("\n");
+		expect(widerDiagnostics(output)).toEqual([item]);
 	});
 });

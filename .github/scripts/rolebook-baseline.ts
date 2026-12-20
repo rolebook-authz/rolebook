@@ -494,7 +494,7 @@ export const MANIFEST: readonly SuiteSpec[] = [
 			"packages/query-postgres/tests/wider-compare.ts",
 			"packages/query-postgres/tests/wider-parity.test.ts",
 		],
-		fixtureDigest: "sha256:9d93d0a517f5157f5c2bb676a41d4e7c1ff396052cddae30151112bbe0901801",
+		fixtureDigest: "sha256:d7d0cdf48bff8b25b1f95ff91134ded257c6e747c510af306258415840cf221b",
 		setup: [BUILD, ["bun", "run", "--cwd", "packages/query-testkit", "build"]],
 		commands: [
 			["bun", "test", "packages/query-postgres/tests/wider-parity.test.ts", "--timeout", "30000"],
@@ -845,6 +845,7 @@ function matchesObservation(spec: CaseSpec, actual: Json): boolean {
 				!!actual &&
 				typeof actual === "object" &&
 				!Array.isArray(actual) &&
+				Object.keys(actual).length === 2 &&
 				actual.outcome === spec.expected &&
 				typeof actual.decoderCalls === "number" &&
 				Number.isSafeInteger(actual.decoderCalls) &&
@@ -853,6 +854,35 @@ function matchesObservation(spec: CaseSpec, actual: Json): boolean {
 		default:
 			return sameJson(actual, spec.expected);
 	}
+}
+
+// Keep useful failing counts and codes, without copying arbitrary artifact fields.
+function reportedObservation(spec: CaseSpec, actual: Json): Json {
+	if (matchesObservation(spec, actual)) return actual;
+	if (typeof actual === "string" && ["missing", "duplicate", "failed", "skipped"].includes(actual))
+		return actual;
+	if (!isObject(actual) || !isObject(spec.expected)) return null;
+	const shape = spec.expected;
+	if (!sameJson(Object.keys(shape).sort(), Object.keys(actual).sort())) return null;
+	for (const [name, value] of Object.entries(actual)) {
+		const expected = shape[name];
+		if (value === null || value === expected) continue;
+		if (typeof expected === "number" && Number.isSafeInteger(value)) continue;
+		if (typeof expected === "boolean" && typeof value === "boolean") continue;
+		if (
+			Array.isArray(expected) &&
+			Array.isArray(value) &&
+			value.length <= 64 &&
+			value.every(
+				(code) =>
+					typeof code === "string" &&
+					/^(?:point|list|projection|select|aggregate):[A-Z_]{1,64}$/.test(code),
+			)
+		)
+			continue;
+		return null;
+	}
+	return actual;
 }
 
 /** Problems with a passed record's own claims, or null when it is self-consistent. */
@@ -877,15 +907,19 @@ function contradiction(record: BaselineRecord, expected: ExpectedCase): string |
 	if (spec.expect === "refusal" && record.refusalCode !== spec.expectedRefusalCode)
 		return `refusal ${String(record.refusalCode)} instead of ${String(spec.expectedRefusalCode)}`;
 	if (!matchesObservation(spec, record.actual))
-		return `actual ${canonical(record.actual)} differs from expected ${canonical(spec.expected)}`;
+		return "observation differs from the expected values";
 	if (configuration.db === "postgresql") {
 		if (record.serverVersion === null) return "no detected server version";
-		if (!record.serverVersion.startsWith(`${configuration.major}.`))
+		if (
+			!record.serverVersion.startsWith(`${configuration.major}.`) ||
+			!/^\d+\.\d+(?: \([a-zA-Z0-9 .+:_~/,-]+\))?$/.test(record.serverVersion)
+		)
 			return "wrong PostgreSQL server version";
 		if (
 			record.encoding !== "UTF8" ||
 			!record.driverVersion ||
-			!/^([cib]):[^/]+\/.+/.test(record.locale)
+			!/^\d+\.\d+\.\d+$/.test(record.driverVersion) ||
+			!/^([cib]):[a-zA-Z0-9_.@-]+\/[a-zA-Z0-9_.@-]+$/.test(record.locale)
 		)
 			return "missing or incompatible database metadata";
 		if (record.image !== null && record.image !== configuration.image)
@@ -914,8 +948,7 @@ function staleField(record: BaselineRecord, expected: ExpectedCase): string | nu
 		["expected", record.expected, spec.expected],
 	];
 	for (const [name, actual, wanted] of pairs)
-		if (!sameJson(actual, wanted))
-			return `${name} ${canonical(actual)} is not ${canonical(wanted)}`;
+		if (!sameJson(actual, wanted)) return `${name} differs from the manifest`;
 	return null;
 }
 
@@ -1029,7 +1062,8 @@ export function mergeRows(
 			status,
 			reason,
 			expected: spec.expected,
-			actual: record?.actual ?? null,
+			// Do not forward arbitrary observations from a rejected artifact.
+			actual: record ? reportedObservation(spec, record.actual) : null,
 			serverVersion: record?.serverVersion ?? null,
 			encoding: record?.encoding ?? null,
 			locale: record?.locale ?? null,
@@ -1080,7 +1114,13 @@ export function mergeRows(
 		].sort();
 		let state: GroupSummary["state"];
 		if (configuration.applicability !== "required") state = configuration.applicability;
-		else if (count("failed") > 0) state = "failed";
+		else if (
+			detected.length > 1 ||
+			new Set(required.filter((r) => r.status === "passed").map((r) => r.image)).size > 1
+		) {
+			problems.push(`${suiteName} ${configurationName}: inconsistent execution environments`);
+			state = "failed";
+		} else if (count("failed") > 0) state = "failed";
 		else if (count("passed") === required.length) state = "complete";
 		else state = "incomplete";
 		summaries.push({
@@ -1130,14 +1170,16 @@ function cell(value: unknown): string {
 			: typeof value === "string"
 				? value
 				: canonical(value);
-	return text.replaceAll("|", "\\|").replaceAll("\n", " ");
+	return redact(text)
+		.replace(/[\r\n\t]/g, " ")
+		.replace(/[\\`*_{}[\]()<>|!~&#]/g, (c) => `&#${c.charCodeAt(0)};`);
 }
 
 export function renderMarkdown(matrix: Matrix): string {
 	const lines: string[] = [];
 	lines.push("# Rolebook decision baseline matrix", "");
 	lines.push(
-		`Commit \`${matrix.commit}\`. Complete: ${matrix.complete ? "yes" : "no"}. ` +
+		`Commit \`${cell(matrix.commit)}\`. Complete: ${matrix.complete ? "yes" : "no"}. ` +
 			`Cases: ${matrix.counts.passed} passed, ${matrix.counts.failed} failed, ${matrix.counts.unrun} unrun, ` +
 			`${matrix.counts["documented-only"]} documented-only, ${matrix.counts.unsupported} unsupported.`,
 		"",
@@ -1192,7 +1234,7 @@ export function renderMarkdown(matrix: Matrix): string {
 }
 
 export function renderJson(matrix: Matrix): string {
-	return `${JSON.stringify(matrix, null, 2)}\n`;
+	return `${JSON.stringify(matrix, (_key, v) => (typeof v === "string" ? redact(v) : v), 2)}\n`;
 }
 
 /** Every `*.jsonl` line under a directory, in path order. A missing directory holds no records. */
@@ -1374,7 +1416,7 @@ function testCounts(cases: readonly JunitCase[]): {
 	};
 }
 
-/** An aggregate of bun tests: any skip leaves it unrun, and its counts must match exactly. */
+/** A failure takes precedence over skips. A skipped suite cannot pass. */
 function aggregate(spec: CaseSpec, run: BunTest, extra: Record<string, Json> = {}): Outcome {
 	if (run.cases === null)
 		return outcome("failed", null, `bun test wrote no report (exit ${run.execution.exitCode})`);
@@ -1385,9 +1427,11 @@ function aggregate(spec: CaseSpec, run: BunTest, extra: Record<string, Json> = {
 		failed: counts.failures,
 		unrun: counts.skipped,
 	};
+	if (counts.failures > 0)
+		return outcome("failed", actual, `${counts.failures} tests failed`, { results });
 	if (counts.skipped > 0)
 		return outcome("unrun", actual, `${counts.skipped} required tests skipped`, {
-			attempts: 1,
+			attempts: results.passed > 0 ? 1 : 0,
 			results,
 		});
 	const judged = judge(
@@ -1444,6 +1488,7 @@ interface RunContext {
 	readonly configuration: Configuration;
 	readonly env: Record<string, string | undefined>;
 	readonly scratch: string;
+	readonly outputDir: string;
 }
 
 type Executor = (context: RunContext) => Map<CaseSpec, Outcome>;
@@ -1500,6 +1545,124 @@ function sensitivity(spec: CaseSpec, env: RunContext["env"]): Outcome {
 		copiesRemoved: !existsSync(json) && !existsSync(runner),
 	};
 	return judge(spec, actual, failure);
+}
+
+function isObject(value: unknown): value is Record<string, Json> {
+	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+// The raw job artifact may carry a bounded synthetic reproducer. The merge reads JSONL only.
+export function widerDiagnostics(output: string) {
+	const diagnostics = [];
+	for (const item of lines(output, "WIDE_SHRINK")) {
+		if (!isObject(item)) continue;
+		const { seed, plan, scenario, code, bounded, rows } = item;
+		if (
+			typeof seed !== "number" ||
+			!WIDE_SEEDS.includes(seed) ||
+			!WIDE_PLANS.some((p) => p === plan) ||
+			typeof scenario !== "string" ||
+			!["list", "point", "projection", "select", "aggregate"].includes(scenario) ||
+			typeof code !== "string" ||
+			!/^[A-Z_]{1,64}$/.test(code) ||
+			typeof bounded !== "boolean" ||
+			!Array.isArray(rows) ||
+			rows.length === 0 ||
+			rows.length > 13
+		)
+			continue;
+		const safe = rows
+			.filter(isObject)
+			.filter(
+				({ doc, status, amount }) =>
+					Number.isSafeInteger(doc) &&
+					(status === "open" || status === "shut") &&
+					(amount === null || Number.isSafeInteger(amount)),
+			)
+			.map(({ doc, status, amount }) => ({ doc, status, amount }));
+		if (safe.length === rows.length)
+			diagnostics.push({ seed, plan, scenario, code, bounded, rows: safe });
+		if (diagnostics.length === WIDE_SEEDS.length * WIDE_PLANS.length) break;
+	}
+	return diagnostics;
+}
+
+export function widerResults(run: BunTest, spec = suiteSpec("wide")) {
+	const records = lines(run.execution.output, "WIDE_RECORD").filter(isObject);
+	const out = new Map<CaseSpec, Outcome>();
+	const testStatus = (name: string) => run.cases?.find((c) => c.name === name)?.status ?? "missing";
+	for (const c of spec.cases) {
+		if (c.fixture === "wide/tests") continue;
+		const [, name, plan] = c.fixture.split("/") as [string, string, string];
+		const testName = name === "seed" ? WIDE_SEED_TEST : WIDE_HAND_TEST;
+		const events = records.filter(
+			(r) => r.fixture === name && r.plan === plan && r.seed === c.seed,
+		);
+		const status = testStatus(testName);
+		if (events.length === 0 || (events.length === 1 && events[0]?.unrun === true)) {
+			out.set(
+				c,
+				outcome(
+					"unrun",
+					null,
+					events.length
+						? "plan not started within the 15000 ms budget"
+						: `plan never started (test ${status})`,
+				),
+			);
+			continue;
+		}
+		const record = events[1];
+		if (
+			events.length !== 2 ||
+			events[0]?.started !== true ||
+			!record ||
+			record.started !== undefined ||
+			record.unrun !== undefined
+		) {
+			out.set(
+				c,
+				outcome("failed", null, `incomplete or conflicting plan evidence (test ${status})`),
+			);
+			continue;
+		}
+		if (record.timedOut === true) {
+			out.set(c, outcome("failed", null, "plan exceeded the 15000 ms budget"));
+			continue;
+		}
+		if (name === "budget") {
+			const actual = {
+				pages: record.pages ?? null,
+				count: record.count ?? null,
+				pageWithTotal: record.pageWithTotal ?? null,
+			};
+			const codes = [...new Set([record.count, record.pageWithTotal])];
+			out.set(
+				c,
+				judge(
+					c,
+					actual,
+					null,
+					codes.length === 1 && typeof codes[0] === "string" ? codes[0] : canonical(codes),
+				),
+			);
+			continue;
+		}
+		const findings = Array.isArray(record.findings) ? record.findings : null;
+		const refusals = Array.isArray(record.refusals) ? record.refusals : null;
+		const firstRefusal = refusals?.[0];
+		out.set(
+			c,
+			judge(
+				c,
+				{ findings, refusals },
+				findings === null || refusals === null ? "malformed evidence line" : null,
+				typeof firstRefusal === "string" ? (firstRefusal.split(":")[1] ?? firstRefusal) : null,
+			),
+		);
+	}
+	out.set(caseOf(spec, "wide/tests"), aggregate(caseOf(spec, "wide/tests"), run));
+	return out;
 }
 
 const EXECUTORS: Readonly<Record<SuiteName, Executor>> = {
@@ -1645,73 +1808,17 @@ const EXECUTORS: Readonly<Record<SuiteName, Executor>> = {
 		out.set(caseOf(spec, "GS/tests"), aggregate(caseOf(spec, "GS/tests"), run));
 		return out;
 	},
-	wide({ spec, env, scratch }) {
+	wide({ spec, env, scratch, outputDir, configuration }) {
 		const run = bunTest(spec.commands[0] as string[], env, scratch);
-		const records = lines(run.execution.output, "WIDE_RECORD") as Record<string, Json>[];
-		const out = new Map<CaseSpec, Outcome>();
-		const testStatus = (name: string) =>
-			run.cases?.find((c) => c.name === name)?.status ?? "missing";
-		for (const c of spec.cases) {
-			if (c.fixture === "wide/tests") continue;
-			const [, name, plan] = c.fixture.split("/") as [string, string, string];
-			const testName = name === "seed" ? WIDE_SEED_TEST : WIDE_HAND_TEST;
-			const found = records.filter(
-				(r) => r.fixture === name && r.plan === plan && r.seed === c.seed,
-			);
-			if (found.length !== 1) {
-				const status = testStatus(testName);
-				out.set(
-					c,
-					found.length > 1
-						? outcome("failed", null, "duplicate evidence lines")
-						: status === "skipped"
-							? outcome("unrun", null, "required test skipped")
-							: outcome("failed", null, `no evidence line (test ${status})`),
-				);
-				continue;
-			}
-			const record = found[0] as Record<string, Json>;
-			if (record.unrun === true) {
-				out.set(c, outcome("unrun", null, "plan not started within the 15000 ms budget"));
-				continue;
-			}
-			if (record.timedOut === true) {
-				out.set(c, outcome("failed", record, "plan exceeded the 15000 ms budget"));
-				continue;
-			}
-			if (name === "budget") {
-				const actual = {
-					pages: record.pages ?? null,
-					count: record.count ?? null,
-					pageWithTotal: record.pageWithTotal ?? null,
-				};
-				const codes = [...new Set([record.count, record.pageWithTotal])];
-				out.set(
-					c,
-					judge(
-						c,
-						actual,
-						null,
-						codes.length === 1 && typeof codes[0] === "string" ? codes[0] : canonical(codes),
-					),
-				);
-				continue;
-			}
-			const findings = Array.isArray(record.findings) ? record.findings : null;
-			const refusals = Array.isArray(record.refusals) ? record.refusals : null;
-			const firstRefusal = refusals?.[0];
-			out.set(
-				c,
-				judge(
-					c,
-					{ findings, refusals },
-					findings === null || refusals === null ? "malformed evidence line" : null,
-					typeof firstRefusal === "string" ? (firstRefusal.split(":")[1] ?? firstRefusal) : null,
-				),
+		const failures = widerDiagnostics(run.execution.output);
+		if (failures.length) {
+			mkdirSync(outputDir, { recursive: true });
+			writeFileSync(
+				join(outputDir, `wide-${configuration.name}-failures.json`),
+				`${JSON.stringify(failures, null, 2)}\n`,
 			);
 		}
-		out.set(caseOf(spec, "wide/tests"), aggregate(caseOf(spec, "wide/tests"), run));
-		return out;
+		return widerResults(run, spec);
 	},
 	resume({ spec, env, scratch }) {
 		const run = bunTest(spec.commands[0] as string[], env, scratch);
@@ -1783,6 +1890,10 @@ function driverVersion(workspace: string | null): string | null {
 	} catch {
 		return null;
 	}
+}
+
+export function blockedOutcome(spec: CaseSpec, reason: string): Outcome {
+	return outcome("unrun", null, spec.pending ?? reason);
 }
 
 export async function runSuite(
@@ -1892,17 +2003,19 @@ export async function runSuite(
 					break;
 				}
 			}
-		if (!blocked) outcomes = EXECUTORS[spec.suite]({ spec, configuration, env, scratch });
+		if (!blocked)
+			outcomes = EXECUTORS[spec.suite]({ spec, configuration, env, scratch, outputDir });
 	} finally {
 		rmSync(scratch, { recursive: true, force: true });
 	}
 	dirty = dirty || dirtyTree();
 
+	if (blocked) console.error(`Suite setup ${blocked.status}: ${redact(blocked.reason)}`);
 	const records: BaselineRecord[] = spec.cases.map((c) => {
 		const o =
 			outcomes.get(c) ??
 			(blocked
-				? outcome(blocked.status, null, blocked.reason)
+				? blockedOutcome(c, blocked.reason)
 				: outcome("failed", null, "the executor produced no outcome"));
 		return {
 			format: FORMAT,
@@ -1945,9 +2058,11 @@ export async function runSuite(
 	writeFileSync(file, `${records.map((r) => redact(JSON.stringify(r))).join("\n")}\n`);
 	for (const r of records)
 		console.log(`${r.status.padEnd(6)} ${r.fixture}#${r.seed}${r.reason ? ` (${r.reason})` : ""}`);
-	const ok = records.every((r, index) =>
-		spec.cases[index]?.pending === null ? r.status === "passed" : r.status === "unrun",
-	);
+	const ok =
+		!blocked &&
+		records.every((r, index) =>
+			spec.cases[index]?.pending === null ? r.status === "passed" : r.status === "unrun",
+		);
 	console.log(
 		JSON.stringify({
 			suite: spec.suite,
