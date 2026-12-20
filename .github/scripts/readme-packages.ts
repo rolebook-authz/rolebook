@@ -14,7 +14,9 @@ export function* readmePackages(text: string) {
 			const quote = text[match.index - 1];
 			const raw = suffix.slice(1);
 			const end = quote === '"' || quote === "'" ? raw.indexOf(quote) : -1;
-			const value = end >= 0 ? raw.slice(0, end) : /^[^\s`"'(),;]+/.exec(raw)?.[0];
+			// Outside quotes, consume only version characters. Shell operators
+			// and Markdown delimiters can follow the pin without a space.
+			const value = end >= 0 ? raw.slice(0, end) : /^[=v]*[0-9][0-9a-zA-Z.+-]*/.exec(raw)?.[0];
 			if (value) pin = valid(value.trim().replace(/\.$/, ""), true) ?? undefined;
 		}
 		yield { name, entry, pin };

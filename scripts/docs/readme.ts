@@ -100,8 +100,10 @@ function commandsAndLinks(text: string) {
 						shell: fenced,
 						lines: code
 							.split("\n")
-							.filter((line) => !line.trimStart().startsWith("#"))
-							.flatMap((line) => line.split(/&amp;&amp;|&&/))
+							// Discard comments before splitting commands so an operator in a
+							// comment cannot give credit for a build that never runs.
+							.map((line) => line.replaceAll("&amp;", "&").replace(/(^|\s|&&)#.*$/, "$1"))
+							.flatMap((line) => line.split("&&"))
 							.map((line) => line.trim().replace(/\s+/g, " ")),
 					});
 				});

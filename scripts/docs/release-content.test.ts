@@ -255,6 +255,7 @@ test("README recipes require a successful build and both advertised targets", ()
 		["bun ci\nbun run build", "bun ci || bun run build"],
 		["bun run build", "false && bun run build"],
 		["bun run build", "# skipped && bun run build"],
+		["bun ci\nbun run build", "bun ci # skipped && bun run build"],
 		["bun run build", "if false\nthen\nbun run build\nfi"],
 		["bun examples/acl.ts\nbun examples/http-hono.ts", ""],
 		["bun examples/http-hono.ts", "bun examples/acl.ts"],
@@ -263,9 +264,12 @@ test("README recipes require a successful build and both advertised targets", ()
 		expect(source).toContain(from);
 		expect(readmeProblems(source.replace(from, to))).not.toEqual([]);
 	}
-	expect(
-		readmeProblems(source.replace("bun ci\nbun run build", "bun ci && bun run build")),
-	).toEqual([]);
+	for (const setup of [
+		"bun ci && bun run build",
+		"bun ci && # Build before the recipes\nbun run build",
+		"bun ci # install\nbun run build # compile",
+	])
+		expect(readmeProblems(source.replace("bun ci\nbun run build", setup))).toEqual([]);
 });
 
 test("README quoted pins and actual guide fragments", () => {
@@ -274,7 +278,15 @@ test("README quoted pins and actual guide fragments", () => {
 	for (const spec of [" =0.0.1", " ==0.0.1", "== 0.0.1", "v=0.0.1"]) {
 		expect(check(`npx "@rolebook/cli@${spec}" --help`).join()).toContain("pins 0.0.1");
 	}
+	for (const example of [
+		"~~~sh\nnpx @rolebook/cli@0.0.1&& true\n~~~",
+		"**@rolebook/cli@0.0.1**",
+		"[@rolebook/cli@0.0.1](#development)",
+		"__@rolebook/cli@0.0.1__",
+	])
+		expect(check(example).join()).toContain("pins 0.0.1");
 	expect(check("npx @rolebook/cli@ --help")).toEqual([]);
+	expect(check("npx @rolebook/cli@^1.0.0&& true")).toEqual([]);
 	expect(
 		check(
 			"[Link](https://rolebook.dev/docs/policies#title-policiesdescription-resources-and-actions-rules-wildcards-versions-and-the-policy-lifecycle)",
