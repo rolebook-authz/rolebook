@@ -2,7 +2,28 @@ import { valid } from "semver";
 
 // Treat a dotted export such as /openapi.json as one subpath. Version pins
 // include both install commands and versions printed next to package names.
-export function* readmePackages(text: string) {
+export function* readmePackages(markdown: string) {
+	// Strip emphasis and link delimiters without stripping characters from
+	// npm tags inside code. Keep block boundaries and inline version labels.
+	const line = (body: string) => `\n${body}\n`;
+	const commands: string[] = [];
+	const prose = Bun.markdown.render(markdown, {
+		paragraph: line,
+		heading: line,
+		listItem: line,
+		td: line,
+		th: line,
+		code(body) {
+			commands.push(body);
+			return "\n";
+		},
+		codespan: (body) => `\`${body}\``,
+	});
+	yield* scan(prose, true);
+	for (const block of commands) yield* scan(block, false);
+}
+
+function* scan(text: string, prose: boolean) {
 	for (const match of text.matchAll(/(@rolebook\/[\w-]+)(\/[\w/-]+(?:\.[\w/-]+)*)?/g)) {
 		const [specifier, name, entry] = match;
 		if (!name) continue;
@@ -14,10 +35,13 @@ export function* readmePackages(text: string) {
 			const quote = text[match.index - 1];
 			const raw = suffix.slice(1);
 			const end = quote === '"' || quote === "'" ? raw.indexOf(quote) : -1;
-			// Outside quotes, consume only version characters. Shell operators
-			// and Markdown delimiters can follow the pin without a space.
-			const value = end >= 0 ? raw.slice(0, end) : /^[=v]*[0-9][0-9a-zA-Z.+-]*/.exec(raw)?.[0];
-			if (value) pin = valid(value.trim().replace(/\.$/, ""), true) ?? undefined;
+			// Read the entire argument, including dist-tag suffixes such as
+			// _compat. A shell operator can follow it without a space.
+			const value = end >= 0 ? raw.slice(0, end) : /^[^\s`"'&|;()<>]+/.exec(raw)?.[0];
+			if (value) {
+				const arg = prose && end < 0 && quote !== "`" ? value.replace(/[.,:]+$/, "") : value;
+				pin = valid(arg.trim(), true) ?? undefined;
+			}
 		}
 		yield { name, entry, pin };
 	}

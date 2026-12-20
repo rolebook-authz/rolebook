@@ -228,12 +228,14 @@ describe("Changesets release plan", () => {
 
 	for (const [example, expected] of [
 		['npx "@rolebook/cli@ ==1.2.0" init', "@rolebook/cli pins 1.2.0, expected 1.2.1"],
+		["~~~sh\nnpx @rolebook/cli@1.2.0_compat --help\n~~~", null],
 		["npx @rolebook/cli@1.2.0&& true", "@rolebook/cli pins 1.2.0, expected 1.2.1"],
+		["`@rolebook/cli` 1.2.0", "@rolebook/cli pins 1.2.0, expected 1.2.1"],
 		["**@rolebook/cli@1.2.0**", "@rolebook/cli pins 1.2.0, expected 1.2.1"],
 		["[@rolebook/cli@1.2.0](#development)", "@rolebook/cli pins 1.2.0, expected 1.2.1"],
 		["@rolebook/core@0.0.1", "@rolebook/core pins 0.0.1, expected 4.0.0"],
 	] as const) {
-		test(`reject stale README pin before packaging: ${example}`, async () => {
+		test(`check README package argument before packaging: ${example}`, async () => {
 			const core = manifest("@rolebook/core", "4.0.0", { workspaces: ["packages/*"] });
 			const cli = manifest("@rolebook/cli", "1.2.0", {
 				repository: {
@@ -253,6 +255,11 @@ describe("Changesets release plan", () => {
 				);
 			});
 			try {
+				if (expected === null) {
+					const prepared = await prepareRelease(root, join(root, "out"));
+					expect(prepared.artifacts?.map((item) => item.name)).toEqual(["@rolebook/cli"]);
+					return;
+				}
 				await expect(prepareRelease(root, join(root, "out"))).rejects.toThrow(`README ${expected}`);
 				expect(readdirSync(root)).not.toContain("out");
 			} finally {

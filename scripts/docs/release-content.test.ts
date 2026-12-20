@@ -253,6 +253,10 @@ test("README recipes require a successful build and both advertised targets", ()
 	const source = readFileSync(join(import.meta.dir, "../../README.md"), "utf8");
 	for (const [from, to] of [
 		["bun ci\nbun run build", "bun ci || bun run build"],
+		["bun ci\nbun run build", "bun ci && # Build\n&& bun run build"],
+		["bun run build", "&& bun run build"],
+		["bun run build", "bun ci && && bun run build"],
+		["bun examples/http-hono.ts", "bun examples/http-hono.ts && # Continue"],
 		["bun run build", "false && bun run build"],
 		["bun run build", "# skipped && bun run build"],
 		["bun ci\nbun run build", "bun ci # skipped && bun run build"],
@@ -268,6 +272,7 @@ test("README recipes require a successful build and both advertised targets", ()
 		"bun ci && bun run build",
 		"bun ci && # Build before the recipes\nbun run build",
 		"bun ci # install\nbun run build # compile",
+		"bun ci && # install\n\n# Build Core\nbun run build",
 	])
 		expect(readmeProblems(source.replace("bun ci\nbun run build", setup))).toEqual([]);
 });
@@ -281,10 +286,15 @@ test("README quoted pins and actual guide fragments", () => {
 	for (const example of [
 		"~~~sh\nnpx @rolebook/cli@0.0.1&& true\n~~~",
 		"**@rolebook/cli@0.0.1**",
+		"**@rolebook/cli@0.0.1**.",
+		"@rolebook/cli@0.0.1,",
 		"[@rolebook/cli@0.0.1](#development)",
 		"__@rolebook/cli@0.0.1__",
 	])
 		expect(check(example).join()).toContain("pins 0.0.1");
+	for (const tag of ["0.0.1_compat", "0.0.1__", "0.0.1~rc", "0.0.1!", "0.0.1**"]) {
+		expect(check(`~~~sh\nnpx @rolebook/cli@${tag} --help\n~~~`)).toEqual([]);
+	}
 	expect(check("npx @rolebook/cli@ --help")).toEqual([]);
 	expect(check("npx @rolebook/cli@^1.0.0&& true")).toEqual([]);
 	expect(

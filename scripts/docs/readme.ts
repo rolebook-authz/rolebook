@@ -70,7 +70,7 @@ function linkExists(link: string, text: string): boolean {
 
 function commandsAndLinks(text: string) {
 	const links: string[] = [];
-	const blocks: { shell: boolean; lines: string[] }[] = [];
+	const blocks: { shell: boolean; lines: string[]; malformed: boolean }[] = [];
 	let code = "";
 	let fenced = false;
 	new HTMLRewriter()
@@ -96,15 +96,13 @@ function commandsAndLinks(text: string) {
 				const lang = tag.getAttribute("class");
 				if (lang && !/^language-(?:sh|bash|zsh|shell|console)$/.test(lang)) return;
 				tag.onEndTag(() => {
+					// Keep newlines until we know that each AND has a command on
+					// both sides. A trailing AND may continue past comment lines.
+					const commands = code.replaceAll("&amp;", "&").replace(/(^|[ \t]|&&)#.*$/gm, "$1");
 					blocks.push({
 						shell: fenced,
-						lines: code
-							.split("\n")
-							// Discard comments before splitting commands so an operator in a
-							// comment cannot give credit for a build that never runs.
-							.map((line) => line.replaceAll("&amp;", "&").replace(/(^|\s|&&)#.*$/, "$1"))
-							.flatMap((line) => line.split("&&"))
-							.map((line) => line.trim().replace(/\s+/g, " ")),
+						malformed: /(?:^|\n)[ \t]*&&|&&\s*(?:&&|$)/.test(commands),
+						lines: commands.split(/\n|&&/).map((line) => line.trim().replace(/\s+/g, " ")),
 					});
 				});
 			},
@@ -123,7 +121,9 @@ function checkCommands(blocks: ReturnType<typeof commandsAndLinks>["blocks"], er
 	if (!commands.includes("npx @rolebook/cli init"))
 		errors.push("Missing README quick start: npx @rolebook/cli init");
 	const required = new Set(["examples/acl.ts", "examples/http-hono.ts"]);
-	for (const { shell, lines } of blocks) {
+	for (const { shell, lines, malformed } of blocks) {
+		if (malformed && lines.some((line) => line.startsWith("bun ")))
+			errors.push("Missing command beside && in README");
 		// Limit recipe blocks to a sequence we can verify without running a shell.
 		const recipes = shell && lines.some((line) => line.startsWith("bun examples/"));
 		let installed = false;
