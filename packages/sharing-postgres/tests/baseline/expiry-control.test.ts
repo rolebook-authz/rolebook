@@ -1,6 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import {
 	AccessListingUnavailableError,
+	type SharingAdapter,
 	createHmacInvitationTokens,
 	createSharing,
 	defineSharing,
@@ -146,6 +147,7 @@ interface Fixture {
 	): {
 		readonly tenant: Tenant;
 		readonly observed: PageObservations;
+		readonly outcomes: readonly (AccessListingUnavailableError["reason"] | "success")[];
 		readonly batches: ReturnType<typeof observeBatches>;
 	};
 	dispose(): Promise<void>;
@@ -225,6 +227,22 @@ async function prepare(): Promise<Fixture> {
 			}),
 			batches.hooks,
 		);
+		const outcomes: (AccessListingUnavailableError["reason"] | "success")[] = [];
+		const run = adapter.runConsistentPage?.bind(adapter);
+		if (!run) throw new Error("Missing consistent page runner");
+		const observedRun: NonNullable<SharingAdapter["runConsistentPage"]> = async (
+			input,
+			operation,
+		) => {
+			try {
+				const result = await run(input, operation);
+				outcomes.push("success");
+				return result;
+			} catch (error) {
+				if (error instanceof AccessListingUnavailableError) outcomes.push(error.reason);
+				throw error;
+			}
+		};
 		const tenant = createSharing({
 			definition: defineSharing({
 				policy: FLAT_POLICY,
@@ -238,7 +256,7 @@ async function prepare(): Promise<Fixture> {
 							invitations: "project:manage",
 							ownership: "project:manage",
 						},
-						adapter,
+						adapter: { ...adapter, runConsistentPage: observedRun },
 					},
 				},
 			}),
@@ -246,7 +264,7 @@ async function prepare(): Promise<Fixture> {
 			invitationTokens: createHmacInvitationTokens(generateInvitationTokenKey()),
 			listingCursorKey: cursorKey,
 		}).forTenant({ tenantId: FLAT_TENANT, actor: FLAT_ACTOR });
-		return { tenant, observed: adapter.observed, batches };
+		return { tenant, observed: adapter.observed, outcomes, batches };
 	};
 	return Object.assign(fixture, {
 		pool,
@@ -327,6 +345,12 @@ function list(tenant: Tenant, limit: number, cursor: string | undefined) {
 
 async function request(tenant: Tenant, limit: number, cursor?: string): Promise<CapturedPage> {
 	const page = await list(tenant, limit, cursor);
+	expect(typeof page.exhausted).toBe("boolean");
+	expect(
+		page.exhausted
+			? page.nextCursor === undefined
+			: typeof page.nextCursor === "string" && page.nextCursor.length > 0,
+	).toBe(true);
 	if (page.resources.length === 0) {
 		// Check the unversioned page before projecting it. Do not print an unexpected payload.
 		expect(
@@ -335,12 +359,6 @@ async function request(tenant: Tenant, limit: number, cursor?: string): Promise<
 			),
 		).toBe(true);
 		expect(Reflect.ownKeys(page.resources).every((key) => key === "length")).toBe(true);
-		expect(typeof page.exhausted).toBe("boolean");
-		expect(
-			page.exhausted
-				? page.nextCursor === undefined
-				: typeof page.nextCursor === "string" && page.nextCursor.length > 0,
-		).toBe(true);
 	}
 	return Object.freeze({
 		ids: Object.freeze(page.resources.map((entry) => entry.resource.id)),
@@ -487,6 +505,36 @@ async function inSnapshot<T>(
 	}
 }
 
+test("driver accounting waits for the last rollback failure and discarded client", async () => {
+	const failure = new Error("late rollback failure");
+	let failRollback!: () => void;
+	const counter = countingPoolSource({
+		async connect() {
+			return {
+				query() {
+					return new Promise<never>((_, reject) => {
+						failRollback = () => reject(failure);
+					});
+				},
+				release() {},
+			};
+		},
+	});
+	const client = await counter.source.connect();
+	const rollback = client.query("ROLLBACK");
+	const snapshot = counter.settledCounts();
+	failRollback();
+	try {
+		await expect(rollback).rejects.toBe(failure);
+	} finally {
+		client.release(true);
+	}
+	const counts = await snapshot;
+	expect(counts.total).toBe(1);
+	expect(counts.failures).toBe(1);
+	expect(counts.failedBuckets.transaction).toBe(1);
+});
+
 server("expiry controls: the original full path over the GS fixture", () => {
 	let shared: Fixture | undefined;
 	const main = async () => {
@@ -551,7 +599,7 @@ server("expiry controls: the original full path over the GS fixture", () => {
 				});
 				fixture.counter.reset();
 				const { pages, checkpoints } = await walk(tenant, limit, fixture.counter);
-				const counts = fixture.counter.counts();
+				const counts = await fixture.counter.settledCounts();
 				// Compare after the measured walk. Listings can fetch overlapping batches
 				// when the page fills before its last candidate.
 				const instant = observed.evaluatedAt[0];
@@ -746,7 +794,7 @@ server("expiry controls: ten corrupt-evidence cases and the rejected filter", ()
 						const start = performance.now();
 						const drained = await drain(tenant, 25);
 						const elapsedMs = Math.round(performance.now() - start);
-						const counts = fixture.counter.counts();
+						const counts = await fixture.counter.settledCounts();
 						if (!(drained.error instanceof AccessListingUnavailableError)) {
 							// Only controlled labels and counts belong in failure output.
 							const outcome = drained.error === undefined ? "answered" : "unexpected failure";
@@ -1060,6 +1108,7 @@ VALUES ($1, $2, $3, $4, 'blocked', $5::timestamptz, 'user', 'sys', NULL)`,
 					expect(first.exhausted).toBe(false);
 					expect(first.continuation).toBeDefined();
 					result = await request(tenant, 25, first.continuation);
+					expect(result.exhausted).toBe(false);
 					requests++;
 				}
 				// The overlap lists 3001 once. The live deny withholds 3002 despite ownership.
@@ -1096,7 +1145,7 @@ VALUES ($1, $2, $3, $4, 'blocked', $5::timestamptz, 'user', 'sys', NULL)`,
 				const target = role === "viewer" ? flatId(1) : flatId(3001);
 				const subject = role === "viewer" ? FLAT_ACTOR : FLAT_TEAM;
 				let waited = false;
-				const { tenant, observed } = fixture.listing({
+				const { tenant, observed, outcomes } = fixture.listing({
 					async afterHydrateBatch({ resourceIds }) {
 						if (waited || !resourceIds.includes(target)) return;
 						const wait = await fixture.pool.query(
@@ -1115,6 +1164,8 @@ VALUES ($1, $2, $3, $4, 'blocked', $5::timestamptz, 'user', 'sys', NULL)`,
 					expect(before.continuation).toBeDefined();
 				}
 				const sessionsBefore = observed.pages;
+				const attemptsBefore = outcomes.length;
+				const prior = await fixture.counter.settledCounts();
 				const original = await fixture.pool.query<{ role: string; expires_at: string | null }>(
 					`SELECT role, expires_at::text AS expires_at FROM ${member} WHERE tenant_id = $1 AND resource_id = $2 AND subject_type = $3 AND subject_id = $4`,
 					[FLAT_TENANT, target, subject.type, subject.id],
@@ -1132,6 +1183,11 @@ WHERE tenant_id = $1 AND resource_id = $2 AND subject_type = $3 AND subject_id =
 					expect(waited).toBe(true);
 					// One sealed attempt crossed the expiry and one fresh page answered.
 					expect(observed.pages - sessionsBefore).toBe(2);
+					expect(outcomes.slice(attemptsBefore)).toEqual(["expiry_crossed", "success"]);
+					const counts = await fixture.counter.settledCounts();
+					const seals = counts.buckets.seal - prior.buckets.seal;
+					expect(seals).toBe(2);
+					expect(counts.failedBuckets.seal - prior.failedBuckets.seal).toBe(0);
 					const [sealed, fresh] = observed.evaluatedAt.slice(sessionsBefore);
 					const crossing = await fixture.pool.query(
 						`SELECT $5::timestamptz < expires_at AND expires_at <= $6::timestamptz AS crossed
@@ -1167,9 +1223,12 @@ FROM ${member} WHERE tenant_id = $1 AND resource_id = $2 AND subject_type = $3 A
 					} else {
 						// The fresh page sees the deny expired: alice's ownership lists proj_03001 again.
 						expect(page.ids).toEqual(flatExpectedGrants().slice(0, 25));
+						expect(page.exhausted).toBe(false);
 					}
 					record(`ec.boundary.crossing.${role}`, fixture.environment, {
 						pageSessions: observed.pages - sessionsBefore,
+						firstRefusal: outcomes[attemptsBefore],
+						seals,
 						crossed: true,
 						filteredTargetAtEachInstant: filtered,
 						compactFixture: fixture.reordered,

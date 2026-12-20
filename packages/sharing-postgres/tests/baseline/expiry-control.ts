@@ -9,7 +9,6 @@
  *   owner-and-membership candidate union. The counterexample adds the rejected expiry filter to
  *   the member branch. Both run only from tests, beside a listing, and never answer one.
  */
-import type { Pool, PoolClient } from "pg";
 import type { PgPoolConnection, PgPoolSource } from "../../src/pg-executor.js";
 
 /** One bucket per driver call. */
@@ -85,11 +84,13 @@ export function classifyStatement(sql: string): DriverBucket {
 export interface CountingPoolSource {
 	readonly source: PgPoolSource;
 	counts(): DriverCounts;
+	settledCounts(): Promise<DriverCounts>;
 	reset(): void;
 }
 
 /** Count every driver call of `pool` once, at the pool boundary the test owns. */
-export function countingPoolSource(pool: Pool): CountingPoolSource {
+export function countingPoolSource(pool: PgPoolSource): CountingPoolSource {
+	const active = new Set<Promise<void>>();
 	let total = 0;
 	let rows = zero();
 	let hydrationStarts = 0;
@@ -99,11 +100,23 @@ export function countingPoolSource(pool: Pool): CountingPoolSource {
 	return {
 		source: {
 			async connect(): Promise<PgPoolConnection> {
-				const client: PoolClient = await pool.connect();
+				const client = await pool.connect();
+				let settle!: () => void;
+				const released = new Promise<void>((resolve) => {
+					settle = resolve;
+				});
+				active.add(released);
 				return {
-					on: client.on.bind(client),
-					removeListener: client.removeListener.bind(client),
-					release: (error) => client.release(error),
+					...(client.on && { on: client.on.bind(client) }),
+					...(client.removeListener && { removeListener: client.removeListener.bind(client) }),
+					release(error) {
+						try {
+							client.release(error);
+						} finally {
+							active.delete(released);
+							settle();
+						}
+					},
 					async query(sql, values) {
 						const bucket = classifyStatement(sql);
 						total += 1;
@@ -140,7 +153,13 @@ export function countingPoolSource(pool: Pool): CountingPoolSource {
 				failedBuckets: Object.freeze({ ...failedBuckets }),
 			});
 		},
+		async settledCounts() {
+			// A refused page may return while its lease is still rolling back.
+			await Promise.all(active);
+			return this.counts();
+		},
 		reset() {
+			if (active.size) throw new Error("Cannot reset driver counts during a checkout");
 			total = 0;
 			rows = zero();
 			hydrationStarts = 0;
