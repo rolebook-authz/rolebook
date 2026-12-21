@@ -11,9 +11,10 @@ import {
 } from "../src/authoring";
 import { type AuthorizationRequest, createAuthorizer, type PolicyCondition } from "../src/index";
 import { type CompiledPolicy, compilePolicy } from "../src/internal/policy";
-import { createCompiledAuthorizer, createStrictPointAuthorizer } from "../src/internal/runtime.js";
+import { createCompiledAuthorizer } from "../src/internal/runtime.js";
 import {
 	compileStrictPolicy,
+	createStrictPointAuthorizer,
 	type StrictCompile,
 	type StrictFactValidator,
 } from "../src/internal/strict-policy.js";
@@ -114,6 +115,9 @@ describe("baseline strict cases", () => {
 
 	test("no public entry declares or loads the strict compiler", () => {
 		const dist = join(import.meta.dir, "../dist");
+		const pkg = JSON.parse(readFileSync(join(import.meta.dir, "../package.json"), "utf8")) as {
+			exports: Record<string, { types: string; import: string }>;
+		};
 		const closure = (entry: string) => {
 			const seen = new Set<string>();
 			const visit = (file: string): void => {
@@ -128,15 +132,29 @@ describe("baseline strict cases", () => {
 			visit(join(dist, entry));
 			return [...seen].map((file) => relative(dist, file));
 		};
-		for (const name of ["index", "authoring"]) {
-			expect(readFileSync(join(dist, `${name}.d.ts`), "utf8")).not.toMatch(
-				/strict(?:Po|Comp|Fact)/i,
-			);
-			for (const extension of ["js", "d.ts"]) {
-				const files = closure(`${name}.${extension}`);
-				expect(files.length).toBeGreaterThan(1);
-				expect(files.filter((file) => file.includes("strict-policy"))).toEqual([]);
+		const forbidden =
+			/compileStrictPolicy|createStrictPointAuthorizer|StrictPoint|StrictCompile|StrictFactValidator|StrictRefusal|strict-policy|FACTS_INVALID/;
+		const internalHook = /evaluateOneShotPoint|CapturedPointRequest/;
+		for (const [subpath, entry] of Object.entries(pkg.exports)) {
+			const dtsEntry = entry.types.replace(/^\.\/dist\//, "");
+			const jsEntry = entry.import.replace(/^\.\/dist\//, "");
+			const dtsFiles = closure(dtsEntry);
+			expect(dtsFiles.length, subpath).toBeGreaterThan(0);
+			for (const file of dtsFiles) {
+				const source = readFileSync(join(dist, file), "utf8");
+				expect(source, `${subpath} -> ${file}`).not.toMatch(forbidden);
+				expect(source, `${subpath} -> ${file}`).not.toMatch(internalHook);
 			}
+			const jsFiles = closure(jsEntry);
+			expect(jsFiles.length, subpath).toBeGreaterThan(0);
+			expect(
+				jsFiles.filter((file) => file.includes("strict-policy")),
+				subpath,
+			).toEqual([]);
+			for (const file of jsFiles)
+				expect(readFileSync(join(dist, file), "utf8"), `${subpath} -> ${file}`).not.toMatch(
+					forbidden,
+				);
 		}
 	});
 });
@@ -237,19 +255,21 @@ describe("disjoint operands", () => {
 	});
 
 	test("a membership list read from a fact keeps exactly the ordinary diagnostics", () => {
-		for (const right of [["string"], [{ array: "number" }]] as FactType[][]) {
-			const schema = schemaOf({
-				"resource.left": { types: ["string"] },
-				"resource.right": { types: right },
-			});
-			const policy = policyOf({
-				...allow,
-				where: { fact: "resource.left", operator: "oneOf", value: { fact: "resource.right" } },
-			});
-			const ordinary = analyzePolicy(policy, schema);
-			expect(ordinary.diagnostics).toHaveLength(1);
-			const { ok, diagnostics } = compileStrictPolicy(policy, schema);
-			expect({ ok, diagnostics }).toEqual({ ok: ordinary.ok, diagnostics: ordinary.diagnostics });
+		for (const operator of ["oneOf", "noneOf"] as const) {
+			for (const right of [["string"], [{ array: "number" }]] as FactType[][]) {
+				const schema = schemaOf({
+					"resource.left": { types: ["string"] },
+					"resource.right": { types: right },
+				});
+				const policy = policyOf({
+					...allow,
+					where: { fact: "resource.left", operator, value: { fact: "resource.right" } },
+				});
+				const ordinary = analyzePolicy(policy, schema);
+				expect(ordinary.diagnostics).toHaveLength(1);
+				const { ok, diagnostics } = compileStrictPolicy(policy, schema);
+				expect({ ok, diagnostics }).toEqual({ ok: ordinary.ok, diagnostics: ordinary.diagnostics });
+			}
 		}
 	});
 
@@ -734,6 +754,11 @@ describe("the point seam", () => {
 				});
 			};
 			const attributes = watch("attributes", { left: "a" });
+			const assignment = watch("assignment", {
+				subject,
+				role: "reader",
+				scope: { resource: ref, appliesTo: "self" },
+			});
 			check(
 				watch(
 					"request",
@@ -741,6 +766,7 @@ describe("the point seam", () => {
 						{},
 						{
 							subject: watch("subject", { ...subject, attributes: watch("team", { team: "a" }) }),
+							assignments: [assignment],
 							resource: watch("resource", { ref, ancestors: [], attributes }),
 							context: watch("context", { mfa: true }),
 						},
@@ -765,7 +791,15 @@ describe("the point seam", () => {
 		expect(strict).toEqual(
 			observe((request) => createAuthorizer(policy as never).check(request as never)),
 		);
-		for (const name of ["request", "subject", "team", "resource", "attributes", "context"])
+		for (const name of [
+			"request",
+			"subject",
+			"team",
+			"assignment",
+			"resource",
+			"attributes",
+			"context",
+		])
 			expect([name, strict[`${name}.ownKeys`], strict[`${name}.get`]]).toEqual([
 				name,
 				1,
@@ -811,5 +845,37 @@ describe("the point seam", () => {
 		expect(seen).toEqual([]);
 		observed.check(requestOf());
 		expect(seen).toEqual(["decision"]);
+	});
+
+	test("inherited prototype properties neither satisfy required facts nor drop the wrapper", () => {
+		const policy = policyOf(allow);
+		const schema = schemaOf({ "context.ip": { types: ["string"], required: true } });
+		const { authorizer } = compiled(compileStrictPolicy(policy, schema));
+		const proto = Object.prototype as Record<string, unknown>;
+		Object.defineProperty(proto, "context", {
+			value: { ip: "127.0.0.1" },
+			configurable: true,
+			writable: true,
+		});
+		try {
+			expect(authorizer.check(requestOf())).toEqual({ kind: "refused", code: "FACTS_INVALID" });
+		} finally {
+			delete proto.context;
+		}
+		Object.defineProperty(proto, "kind", {
+			value: "refused",
+			configurable: true,
+			writable: true,
+		});
+		try {
+			const allowed = authorizer.check(requestOf({}, { context: { ip: "127.0.0.1" } }));
+			expect(Object.hasOwn(allowed, "kind")).toBe(true);
+			expect(allowed).toMatchObject({ kind: "decision", decision: { code: "ALLOWED" } });
+			const denied = authorizer.check(requestOf({}, { assignments: "invalid" }));
+			expect(Object.hasOwn(denied, "kind")).toBe(true);
+			expect(denied).toMatchObject({ kind: "decision", decision: { allowed: false } });
+		} finally {
+			delete proto.kind;
+		}
 	});
 });

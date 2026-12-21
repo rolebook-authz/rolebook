@@ -915,58 +915,22 @@ function decideByRules(
 			);
 }
 
-/** A strict check that stopped before any rule ran. It is not a decision and carries none. */
-interface StrictRefusal {
-	readonly kind: "refused";
-	readonly code: "FACTS_INVALID" | "INTERNAL_ERROR";
-}
-
-/** What a strict point check answers: the unchanged decision, or a refusal to evaluate rules. */
-export type StrictPoint =
-	| { readonly kind: "decision"; readonly decision: AuthorizationDecision }
-	| StrictRefusal;
-
-/** Judges the captured facts of one request whose binding, target and assignments are valid. */
-export type StrictFactValidator = (candidate: {
+/**
+ * Captured inputs of one point request whose binding, target and assignments are valid.
+ * @internal
+ */
+export interface CapturedPointRequest {
 	readonly input: Readonly<BindInput>;
 	readonly resource: TrustedResource;
 	readonly resourceType: string;
 	readonly action: string;
-}) => "FACTS_INVALID" | undefined;
-
-/**
- * Ask the validator once. Only `undefined` lets the rules run: a throw or any other unexpected
- * answer is an internal error, never a pass.
- */
-function refuseFacts(
-	validator: StrictFactValidator,
-	input: Readonly<BindInput>,
-	target: RequestTarget,
-): StrictRefusal | undefined {
-	let verdict: unknown;
-	try {
-		verdict = validator({
-			input,
-			resource: target.resource,
-			resourceType: target.requiredType,
-			action: target.requiredAction,
-		});
-	} catch {
-		return Object.freeze({ kind: "refused", code: "INTERNAL_ERROR" });
-	}
-	if (verdict === undefined) return undefined;
-	return Object.freeze({
-		kind: "refused",
-		code: verdict === "FACTS_INVALID" ? verdict : "INTERNAL_ERROR",
-	});
 }
 
 /**
- * The one decision path behind `check`, `enforce`, `explain`, and the strict point check: the
+ * The one decision path behind `check`, `enforce`, `explain`, and `evaluateOneShotPoint`: the
  * binding, then the request, permission, and resource, then the assignments, then the rules.
- * `collector` only observes. A `validator`, which only the strict point check supplies, runs right
- * before the rules: earlier it could replace an assignment denial, and later an unconditional
- * allow could bypass a required fact.
+ * `collector` only observes. `beforeRules`, when supplied, runs right before the rules and
+ * returning `false` stops evaluation with `undefined`.
  */
 function evaluatePreparedRequest(
 	compiled: CompiledPolicy,
@@ -983,8 +947,8 @@ function evaluatePreparedRequest(
 	request: PreparedRequest,
 	conditionCache: ConditionEvaluationCache,
 	collector: undefined,
-	validator: StrictFactValidator,
-): AuthorizationDecision | StrictRefusal;
+	beforeRules: (candidate: CapturedPointRequest) => boolean,
+): AuthorizationDecision | undefined;
 function evaluatePreparedRequest(
 	compiled: CompiledPolicy,
 	state: BoundState,
@@ -992,8 +956,8 @@ function evaluatePreparedRequest(
 	request: PreparedRequest,
 	conditionCache: ConditionEvaluationCache,
 	collector: TraceCollector | undefined,
-	validator?: StrictFactValidator,
-): AuthorizationDecision | StrictRefusal {
+	beforeRules?: (candidate: CapturedPointRequest) => boolean,
+): AuthorizationDecision | undefined {
 	if (!binding)
 		return decision(
 			false,
@@ -1013,10 +977,16 @@ function evaluatePreparedRequest(
 			request.permissionName,
 			compiled.policy,
 		);
-	if (validator !== undefined) {
-		const refusal = refuseFacts(validator, binding.input, target);
-		if (refusal !== undefined) return refusal;
-	}
+	if (
+		beforeRules !== undefined &&
+		!beforeRules({
+			input: binding.input,
+			resource: target.resource,
+			resourceType: target.requiredType,
+			action: target.requiredAction,
+		})
+	)
+		return undefined;
 	return decideByRules(compiled, binding.input, target, request, conditionCache, collector);
 }
 
@@ -1507,41 +1477,37 @@ export function createCompiledAuthorizer(
 }
 
 /**
- * A one-shot point check that runs `validator` before any rule and otherwise answers with the
- * decision `check` gives for the same request, captured once in the same way. It is private: it
- * offers no binding, explanation or enforcement, and no decision observer or reporter sees it.
+ * Evaluate one one-shot point request, calling `beforeRules` right after binding, target and
+ * assignment checks. Returning `false` stops before any rule runs and yields `undefined`.
+ * No decision observer or internal error reporter sees this path.
+ * @internal
  */
-export function createStrictPointAuthorizer(
+export function evaluateOneShotPoint(
 	compiled: CompiledPolicy,
-	validator: StrictFactValidator,
-): { readonly check: (request: AuthorizationRequest) => StrictPoint } {
-	return Object.freeze({
-		check: (request: AuthorizationRequest): StrictPoint => {
-			let captured: unknown;
-			try {
-				captured = shallowDataRecord(request);
-			} catch {
-				// An absent snapshot follows the existing malformed-request denial path.
-				captured = undefined;
-			}
-			const state = snapshotBinding(captured, ONE_SHOT_KEYS);
-			const binding = settledInput(compiled, state);
-			const prepared = prepareRequest(captured, ONE_SHOT_KEYS);
-			let result: AuthorizationDecision | StrictRefusal;
-			try {
-				result = evaluatePreparedRequest(
-					compiled,
-					state,
-					binding,
-					prepared,
-					createConditionEvaluationCache(),
-					undefined,
-					validator,
-				);
-			} catch {
-				result = malformedDecision(compiled, prepared.permissionName);
-			}
-			return "kind" in result ? result : Object.freeze({ kind: "decision", decision: result });
-		},
-	});
+	request: AuthorizationRequest,
+	beforeRules: (candidate: CapturedPointRequest) => boolean,
+): AuthorizationDecision | undefined {
+	let captured: unknown;
+	try {
+		captured = shallowDataRecord(request);
+	} catch {
+		// An absent snapshot follows the existing malformed-request denial path.
+		captured = undefined;
+	}
+	const state = snapshotBinding(captured, ONE_SHOT_KEYS);
+	const binding = settledInput(compiled, state);
+	const prepared = prepareRequest(captured, ONE_SHOT_KEYS);
+	try {
+		return evaluatePreparedRequest(
+			compiled,
+			state,
+			binding,
+			prepared,
+			createConditionEvaluationCache(),
+			undefined,
+			beforeRules,
+		);
+	} catch {
+		return malformedDecision(compiled, prepared.permissionName);
+	}
 }

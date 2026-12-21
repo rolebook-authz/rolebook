@@ -1,5 +1,10 @@
 import type { Diagnostic, FactSchema, FactType } from "../authoring.js";
-import type { AuthorizationRequest, PolicyCondition, RolebookPolicy } from "../types.js";
+import type {
+	AuthorizationDecision,
+	AuthorizationRequest,
+	PolicyCondition,
+	RolebookPolicy,
+} from "../types.js";
 import { analyze } from "./authoring-analysis.js";
 import { createCollector, type DiagnosticResult, pointer } from "./authoring-diagnostics.js";
 import { validateCaptured } from "./authoring-facts.js";
@@ -9,14 +14,66 @@ import {
 	resolveEffectiveFacts,
 } from "./authoring-schema.js";
 import { factReference } from "./input.js";
-import { compilePolicy } from "./policy.js";
-import {
-	createStrictPointAuthorizer,
-	type StrictFactValidator,
-	type StrictPoint,
-} from "./runtime.js";
+import { type CompiledPolicy, compilePolicy } from "./policy.js";
+import { type CapturedPointRequest, evaluateOneShotPoint } from "./runtime.js";
 
-export type { StrictFactValidator, StrictPoint } from "./runtime.js";
+/** A strict check that stopped before any rule ran. It is not a decision and carries none. */
+interface StrictRefusal {
+	readonly kind: "refused";
+	readonly code: "FACTS_INVALID" | "INTERNAL_ERROR";
+}
+
+/** What a strict point check answers: the unchanged decision, or a refusal to evaluate rules. */
+export type StrictPoint =
+	| { readonly kind: "decision"; readonly decision: AuthorizationDecision }
+	| StrictRefusal;
+
+/** Judges the captured facts of one request whose binding, target and assignments are valid. */
+export type StrictFactValidator = (candidate: CapturedPointRequest) => "FACTS_INVALID" | undefined;
+
+/**
+ * Ask the validator once. Only `undefined` lets the rules run: a throw or any other unexpected
+ * answer is an internal error, never a pass.
+ */
+function refuseFacts(
+	validator: StrictFactValidator,
+	candidate: CapturedPointRequest,
+): StrictRefusal | undefined {
+	let verdict: unknown;
+	try {
+		verdict = validator(candidate);
+	} catch {
+		return Object.freeze({ kind: "refused", code: "INTERNAL_ERROR" });
+	}
+	if (verdict === undefined) return undefined;
+	return Object.freeze({
+		kind: "refused",
+		code: verdict === "FACTS_INVALID" ? verdict : "INTERNAL_ERROR",
+	});
+}
+
+/**
+ * A one-shot point check that runs `validator` before any rule and otherwise answers with the
+ * decision `check` gives for the same request, captured once in the same way. It is private: it
+ * offers no binding, explanation or enforcement, and no decision observer or reporter sees it.
+ */
+export function createStrictPointAuthorizer(
+	compiled: CompiledPolicy,
+	validator: StrictFactValidator,
+): { readonly check: (request: AuthorizationRequest) => StrictPoint } {
+	return Object.freeze({
+		check: (request: AuthorizationRequest): StrictPoint => {
+			let refusal: StrictRefusal | undefined;
+			const decision = evaluateOneShotPoint(compiled, request, (candidate) => {
+				refusal = refuseFacts(validator, candidate);
+				return refusal === undefined;
+			});
+			if (decision === undefined)
+				return refusal ?? Object.freeze({ kind: "refused", code: "INTERNAL_ERROR" });
+			return Object.freeze({ kind: "decision", decision });
+		},
+	});
+}
 
 /** A policy bound to its fact schema, or the diagnostics that say why it was not. */
 export type StrictCompile =
@@ -155,11 +212,17 @@ function withDisjointOperands(
 function factValidator(schema: FactSchema): StrictFactValidator {
 	return ({ input, resource, resourceType, action }) => {
 		const { subject, context } = input;
-		const roots = {
-			subject: { ...subject.attributes, type: subject.type, id: subject.id },
-			resource: { ...resource.attributes, type: resource.ref.type, id: resource.ref.id },
+		const roots = Object.assign(Object.create(null) as Record<string, unknown>, {
+			subject: Object.assign(Object.create(null) as Record<string, unknown>, subject.attributes, {
+				type: subject.type,
+				id: subject.id,
+			}),
+			resource: Object.assign(Object.create(null) as Record<string, unknown>, resource.attributes, {
+				type: resource.ref.type,
+				id: resource.ref.id,
+			}),
 			...(context === undefined ? {} : { context }),
-		};
+		}) as Parameters<typeof validateCaptured>[1];
 		return validateCaptured(schema, roots, resourceType, action).ok ? undefined : "FACTS_INVALID";
 	};
 }

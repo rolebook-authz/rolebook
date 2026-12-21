@@ -11,7 +11,7 @@
 		"package": "@rolebook/core",
 		"version": "1.1.0",
 		"implementationBase": "52917a2a6a56ea85287ec103eceb054a25f29f54",
-		"sourceDigest": "9c03f76c07f11550a0a4df5650e0b63ce482abb023b6c073f9732ff68d11a1db",
+		"sourceDigest": "b94476691c906d2f26c7eb3e13e2e1fb58ce74056dade151c7e63ebd7f8f1a79",
 		"sourceFiles": [
 			{
 				"path": "src/authorizer.ts",
@@ -51,7 +51,7 @@
 			},
 			{
 				"path": "src/internal/runtime.ts",
-				"sha256": "fb3f530a4d9b66f6cce22ceb5e0d6c2400aae87fed0894a9f322c9e6d3aafbde"
+				"sha256": "298da5b054477e6898da9fb1773ab8800dd8197cfd8602719df07df6ad491c0c"
 			},
 			{
 				"path": "src/resource.ts",

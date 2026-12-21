@@ -128,7 +128,7 @@ export function validateCaptured(
 		// The reserved identities are validated structurally when the roots are captured.
 		if (IMPLICIT_FACTS.has(path)) continue;
 		const [root, ...segments] = path.split(".") as [keyof FactRoots, ...string[]];
-		const found = read(roots[root], segments);
+		const found = hasOwn(roots, root) ? read(roots[root], segments) : undefined;
 		const at = pointer([root, ...segments]);
 		if (found === undefined) {
 			if (declaration.required) collector.add("MISSING_REQUIRED_FACT", at);
