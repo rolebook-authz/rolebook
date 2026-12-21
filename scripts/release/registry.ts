@@ -168,21 +168,32 @@ export async function approvedRun(
 	const notFoundDeadline = options?.allowInitialNotFound ? system.now() + 60_000 : 0;
 	let seenRun = false;
 	let notFoundAttempt = 0;
+	let lastNotFoundError: unknown;
 	console.log("Checking the GitHub release archive. Wait for verification before approving.");
 	while (system.now() < deadline) {
+		const runDeadline =
+			options?.allowInitialNotFound && !seenRun ? Math.min(notFoundDeadline, deadline) : deadline;
+		if (options?.allowInitialNotFound && !seenRun && runDeadline <= system.now())
+			throw new Error(
+				`Dispatched workflow run ${id} was not visible within 60s. Wait briefly and run resume ${sha}.`,
+				{ cause: lastNotFoundError },
+			);
 		let run: Run;
 		try {
-			run = apiGet<Run>(runPath, { deadline });
+			run = apiGet<Run>(runPath, { deadline: runDeadline });
 		} catch (error) {
-			if (options?.allowInitialNotFound && !seenRun && isGhNotFound(error)) {
-				const remaining = Math.min(notFoundDeadline, deadline) - system.now();
-				if (remaining <= 0)
-					throw new Error(
-						`Dispatched workflow run ${id} was not visible within 60s. Wait briefly and run resume ${sha}.`,
-						{ cause: error },
-					);
-				const wait = notFoundDelays[Math.min(notFoundAttempt++, notFoundDelays.length - 1)] ?? 5000;
-				await system.delay(Math.min(wait, remaining));
+			if (
+				options?.allowInitialNotFound &&
+				!seenRun &&
+				(isGhNotFound(error) || (notFoundAttempt > 0 && system.now() >= notFoundDeadline))
+			) {
+				lastNotFoundError = error;
+				const remaining = runDeadline - system.now();
+				if (remaining > 0) {
+					const wait =
+						notFoundDelays[Math.min(notFoundAttempt++, notFoundDelays.length - 1)] ?? 5000;
+					await system.delay(Math.min(wait, remaining));
+				}
 				continue;
 			}
 			throw error;

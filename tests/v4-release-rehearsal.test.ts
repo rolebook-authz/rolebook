@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { NPM_REGISTRY_URL, sha256Hex, sriSha512 } from "../.github/scripts/npm-publish";
 import { audit, baseline, checkOutput } from "../scripts/release/audit";
-import { fetchText, remote, system } from "../scripts/release/io";
+import { apiGet, fetchText, remote, system } from "../scripts/release/io";
 import {
 	approvalSummary,
 	core,
@@ -1477,6 +1477,7 @@ test("read-only git exit 128 retries transient transport errors, cleans partial 
 	const orig = host.execute;
 	system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
 		if (tool === "git" && args[0] === "clone") {
+			expect(options).toMatchObject({ timeout: 180_000, killSignal: "SIGTERM" });
 			cloneAttempts++;
 			if (cloneAttempts === 1) {
 				mkdirSync(target, { recursive: true });
@@ -1488,6 +1489,8 @@ test("read-only git exit 128 retries transient transport errors, cleans partial 
 				});
 			}
 			expect(existsSync(target)).toBe(false);
+		} else if (tool === "git" && args[0] === "fetch") {
+			expect(options).toMatchObject({ timeout: 60_000, killSignal: "SIGKILL" });
 		}
 		return orig(tool, args, options);
 	}) as typeof system.execFileSync;
@@ -1606,8 +1609,16 @@ test("fetch retries transient 503 and mid-body reset, never redirect or SyntaxEr
 	expect(await fetchText("https://rolebook.dev/llms.txt")).toBe("ok-date");
 	expect(attempts).toBe(2);
 
-	// 429 with missing, invalid, or excessive Retry-After fails immediately.
-	for (const header of [null, "invalid", "120"]) {
+	// 429 with missing, invalid, obsolete-format, or excessive Retry-After fails immediately.
+	for (const header of [
+		null,
+		"invalid",
+		"-1",
+		"2.5",
+		"Sunday, 06-Nov-94 08:49:37 GMT",
+		"Sun Nov  6 08:49:37 1994",
+		"120",
+	]) {
 		attempts = 0;
 		system.fetch = (async () => {
 			attempts++;
@@ -1618,6 +1629,86 @@ test("fetch retries transient 503 and mid-body reset, never redirect or SyntaxEr
 		await expect(fetchText("https://rolebook.dev/llms.txt")).rejects.toThrow(/429/);
 		expect(attempts).toBe(1);
 	}
+
+	// Persistent 429 caps at 5 attempts and floors Retry-After against FETCH_RETRY_DELAYS.
+	const origDelay = system.delay;
+	try {
+		const pastDate = new Date(host.time - 5000).toUTCString();
+		for (const [header, expectedDelays] of [
+			["0", [1000, 2000, 4000, 8000]],
+			["5", [5000, 5000, 5000, 8000]],
+			[pastDate, [1000, 2000, 4000, 8000]],
+		] as const) {
+			attempts = 0;
+			const waits: number[] = [];
+			system.delay = (async (ms: number) => {
+				waits.push(ms);
+			}) as typeof system.delay;
+			system.fetch = (async () => {
+				attempts++;
+				if (attempts > 6) throw new Error("unbounded 429 retry");
+				return new Response("", { status: 429, headers: { "retry-after": header } });
+			}) as unknown as typeof system.fetch;
+			let caught: unknown;
+			try {
+				await fetchText("https://rolebook.dev/llms.txt");
+			} catch (error) {
+				caught = error;
+			}
+			expect((caught as { status?: unknown })?.status).toBe(429);
+			expect(attempts).toBe(5);
+			expect(waits).toEqual([...expectedDelays]);
+		}
+	} finally {
+		system.delay = origDelay;
+	}
+
+	// Bun ConnectionClosed retries; outer transient code cannot mask inner TLS cert or redirect errors.
+	attempts = 0;
+	system.fetch = (async () => {
+		attempts++;
+		if (attempts === 1) throw Object.assign(new Error("closed"), { code: "ConnectionClosed" });
+		return new Response("ok-closed", { status: 200 });
+	}) as unknown as typeof system.fetch;
+	expect(await fetchText("https://rolebook.dev/llms.txt")).toBe("ok-closed");
+	expect(attempts).toBe(2);
+
+	for (const inner of [
+		Object.assign(new Error("hostname mismatch"), { code: "ERR_TLS_CERT_ALTNAME_INVALID" }),
+		new TypeError("fetch failed: redirect mode is set to error"),
+	]) {
+		attempts = 0;
+		system.fetch = (async () => {
+			attempts++;
+			throw Object.assign(new Error("socket reset"), { code: "ECONNRESET", cause: inner });
+		}) as unknown as typeof system.fetch;
+		await expect(fetchText("https://rolebook.dev/llms.txt")).rejects.toThrow(/socket reset/);
+		expect(attempts).toBe(1);
+	}
+
+	// Deadline clamping: fetchText and readCommand reject expired deadlines and never round up < 1000 ms.
+	await expect(fetchText("https://rolebook.dev/llms.txt", { deadline: host.time })).rejects.toThrow(
+		/Timed out fetching/,
+	);
+	expect(() => apiGet(`repos/${core}/commits/main`, { deadline: host.time })).toThrow(
+		/Timed out before retrying/,
+	);
+	let seenTimeout: number | undefined;
+	system.execFileSync = ((
+		_tool: string,
+		_args: string[],
+		options: { timeout?: number; killSignal?: NodeJS.Signals | number },
+	) => {
+		seenTimeout = options?.timeout;
+		expect(options?.killSignal).toBe("SIGKILL");
+		return JSON.stringify({ sha });
+	}) as typeof system.execFileSync;
+	expect(
+		apiGet<{ sha: string }>(`repos/${core}/commits/main`, { deadline: host.time + 250 }),
+	).toEqual({
+		sha,
+	});
+	expect(seenTimeout).toBe(250);
 
 	// Non-retryable 404 fails immediately.
 	attempts = 0;
@@ -1765,6 +1856,30 @@ test("initial post-dispatch 404 grace applies only to publish before first GET",
 	} finally {
 		rmSync(timeoutDir, { recursive: true, force: true });
 	}
+
+	// An in-flight timeout that finishes at or after notFoundDeadline after an earlier 404 preserves the 60s hint.
+	const inflightTimeoutDir = mkdtempSync(join(tmpdir(), "rolebook-404-inflight-"));
+	try {
+		put(inflightTimeoutDir, "release.zip", host.tar);
+		put(inflightTimeoutDir, "digest", `sha256:${sha256Hex(host.tar)}`);
+		let calls = 0;
+		system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+			if (tool === "gh" && args[0] === "api" && args[1]?.endsWith("/runs/10")) {
+				calls++;
+				if (calls === 1) throw cmdErr({ status: 1, stderr: "gh: Not Found (HTTP 404)" });
+				host.time += 60_000;
+				throw cmdErr({ code: "ETIMEDOUT", status: null, stderr: "" });
+			}
+			return orig(tool, args, options);
+		}) as typeof system.execFileSync;
+		await expect(
+			approvedRun(inflightTimeoutDir, inflightTimeoutDir, "10", sha, digest(plan), {
+				allowInitialNotFound: true,
+			}),
+		).rejects.toThrow(/was not visible within 60s/);
+	} finally {
+		rmSync(inflightTimeoutDir, { recursive: true, force: true });
+	}
 });
 
 test("propose polls post-merge transient states without merging twice", async () => {
@@ -1799,26 +1914,97 @@ test("propose polls post-merge transient states without merging twice", async ()
 	expect(mergeCalls).toBe(1);
 	expect(viewCount).toBe(3);
 
-	// Ambiguous transport failure on merge: detects committed merge via read-only poll without retrying merge.
+	// Ambiguous failures (transport, 502, EOF, GraphQL merge error) confirm via read-only poll without retrying merge.
+	for (const stderr of [
+		"error connecting to api.github.com",
+		'non-200 OK status code: 502 Bad Gateway body: ""',
+		'Post "https://api.github.com/graphql": EOF\n',
+		"GraphQL: Something went wrong while executing your query on MergePullRequest",
+	]) {
+		host.pulls.clear();
+		host.heads.set(core, sha);
+		mergeCalls = 0;
+		system.execFileSync = ((
+			tool: string,
+			args: string[],
+			options: Parameters<typeof orig>[2] & { killSignal?: NodeJS.Signals | number },
+		) => {
+			if (tool === "gh" && args[0] === "pr" && args[1] === "merge") {
+				expect(options?.killSignal).toBe("SIGKILL");
+				mergeCalls++;
+				host.heads.set(core, merged);
+				host.pulls.set(core, {
+					...host.pulls.get(core),
+					state: "MERGED",
+					mergeCommit: { oid: merged },
+				});
+				throw cmdErr({ status: 1, stderr });
+			}
+			return orig(tool, args, options);
+		}) as typeof system.execFileSync;
+		expect(await propose(dir, core, sha, "release/test", "Record", "Guide")).toBe(merged);
+		expect(mergeCalls).toBe(1);
+	}
+
+	// Main moving during a retried gh pr checks aborts immediately with zero gh pr merge calls.
 	host.pulls.clear();
 	host.heads.set(core, sha);
 	mergeCalls = 0;
-	mergedOnce = false;
+	let checkCalls = 0;
+	system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+		if (tool === "gh" && args[0] === "pr" && args[1] === "checks") {
+			checkCalls++;
+			if (checkCalls === 1) {
+				host.heads.set(core, tip);
+				throw cmdErr({ status: 1, stderr: "error connecting to api.github.com" });
+			}
+		}
+		if (tool === "gh" && args[0] === "pr" && args[1] === "merge") mergeCalls++;
+		return orig(tool, args, options);
+	}) as typeof system.execFileSync;
+	await expect(propose(dir, core, sha, "release/test", "Record", "Guide")).rejects.toThrow(
+		/main moved/,
+	);
+	expect(checkCalls).toBe(2);
+	expect(mergeCalls).toBe(0);
+
+	// Post-merge pr view timing out at mergeDeadline preserves confirmation-timeout error when merge exited 0.
+	host.pulls.clear();
+	host.heads.set(core, sha);
+	mergeCalls = 0;
+	let mergeDone = false;
 	system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
 		if (tool === "gh" && args[0] === "pr" && args[1] === "merge") {
 			mergeCalls++;
-			mergedOnce = true;
-			host.heads.set(core, merged);
-			host.pulls.set(core, {
-				...host.pulls.get(core),
-				state: "MERGED",
-				mergeCommit: { oid: merged },
-			});
-			throw cmdErr({ status: 1, stderr: "error connecting to api.github.com" });
+			mergeDone = true;
+			return "";
+		}
+		if (tool === "gh" && args[0] === "pr" && args[1] === "view" && mergeDone) {
+			host.time += 3 * 60 * 1000;
+			throw cmdErr({ code: "ETIMEDOUT", status: null, stderr: "" });
 		}
 		return orig(tool, args, options);
 	}) as typeof system.execFileSync;
-	expect(await propose(dir, core, sha, "release/test", "Record", "Guide")).toBe(merged);
+	await expect(propose(dir, core, sha, "release/test", "Record", "Guide")).rejects.toThrow(
+		/Merge confirmation timed out/,
+	);
+	expect(mergeCalls).toBe(1);
+
+	// Post-merge loop exiting when mergeDeadline hits the outer deadline preserves mergeError.
+	host.pulls.clear();
+	host.heads.set(core, sha);
+	mergeCalls = 0;
+	system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+		if (tool === "gh" && args[0] === "pr" && args[1] === "merge") {
+			mergeCalls++;
+			host.time += 60 * 60 * 1000;
+			throw cmdErr({ status: 1, stderr: "dial tcp 140.82.121.5:443: i/o timeout" });
+		}
+		return orig(tool, args, options);
+	}) as typeof system.execFileSync;
+	await expect(propose(dir, core, sha, "release/test", "Record", "Guide")).rejects.toThrow(
+		/dial tcp 140\.82\.121\.5:443: i\/o timeout/,
+	);
 	expect(mergeCalls).toBe(1);
 
 	// Ambiguous transport failure when PR stays OPEN rethrows original error after poll window.
@@ -1912,4 +2098,31 @@ test("promoteSite retries transient stale edge content, fails fast on moved main
 	}) as typeof system.execFileSync;
 	await expect(resume()).rejects.toThrow(/rolebook-website main moved/);
 	expect(movedAfterLive).toBe(1);
+});
+
+test("promoteSite fails fast on terminal HTTP 429 from audit()", async () => {
+	recorded({ skillsBase: mergedSkills });
+	skillsDone();
+	host.heads.set(core, merged);
+	host.heads.set(website, sha);
+	host.merges.set(website, siteMerge1);
+	let auditFetchCalls = 0;
+	let discoveryCalls = 0;
+	const orig = host.execute;
+	const origFetch = system.fetch;
+	system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+		if (tool === "bun" && args[0] === "scripts/check-discovery.ts") discoveryCalls++;
+		return orig(tool, args, options);
+	}) as typeof system.execFileSync;
+	system.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+		if (String(input).startsWith("https://rolebook.dev/")) {
+			auditFetchCalls++;
+			return new Response("", { status: 429, headers: { "retry-after": "120" } });
+		}
+		return origFetch(input, init);
+	}) as typeof system.fetch;
+	await expect(resume()).rejects.toThrow(/returned 429/);
+	expect(discoveryCalls).toBe(1);
+	expect(auditFetchCalls).toBeGreaterThanOrEqual(1);
+	expect(auditFetchCalls).toBeLessThanOrEqual(7);
 });

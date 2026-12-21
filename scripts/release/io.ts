@@ -32,15 +32,25 @@ const TRANSIENT_FETCH_CODES = new Set([
 	"UND_ERR_BODY_TIMEOUT",
 	"FailedToOpenSocket",
 	"ConnectionRefused",
+	"ConnectionClosed",
 ]);
 const TRANSIENT_STATUS = new Set([500, 502, 503, 504]);
 const MAX_RETRY_AFTER_MS = 30_000;
+// Deliberately accept only RFC 9110 delay-seconds and IMF-fixdate (failing closed on obsolete
+// RFC 850 and asctime formats) to avoid JS Date.parse local-timezone and 2-digit-year ambiguity.
+const IMF_FIXDATE =
+	/^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (?:0[1-9]|[12]\d|3[01]) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} (?:[01]\d|2[0-3]):[0-5]\d:(?:[0-5]\d|60) GMT$/;
 
 export function cleanEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
 	const env: NodeJS.ProcessEnv = { ...base };
 	delete env.GH_DEBUG;
 	delete env.DEBUG;
 	delete env.CLICOLOR_FORCE;
+	delete env.LC_ALL;
+	env.LC_MESSAGES = "C";
+	env.LANGUAGE = "C";
+	env.GIT_HTTP_LOW_SPEED_LIMIT = "1";
+	env.GIT_HTTP_LOW_SPEED_TIME = "60";
 	env.GH_PROMPT_DISABLED = "1";
 	env.GIT_TERMINAL_PROMPT = "0";
 	env.GH_NO_UPDATE_NOTIFIER = "1";
@@ -72,6 +82,21 @@ export function isGhRateLimit(error: unknown): boolean {
 	return /rate limit/i.test(stderrText(error));
 }
 
+function isPermanentCommandStderr(text: string): boolean {
+	return (
+		/rate limit/i.test(text) ||
+		/\(HTTP 4\d\d\)|^gh: HTTP 4\d\d\b|HTTP 4\d\d:|non-200 OK status code: 4\d\d\b|requested URL returned error: 4\d\d|HTTP 4\d\d curl 22\b/im.test(
+			text,
+		) ||
+		/\bcurl 23\b/i.test(text) ||
+		/authentication failed|not logged into|bad credentials|permission denied|could not read username|repository not found|access denied|forbidden/i.test(
+			text,
+		) ||
+		/x509:|certificate|unknown authority|self-signed/i.test(text) ||
+		(/\btls:/i.test(text) && !/tls handshake timeout/i.test(text))
+	);
+}
+
 export function isTransientCommandError(tool: "gh" | "git", error: unknown): boolean {
 	if (!error || typeof error !== "object") return false;
 	const record = error as { code?: unknown; status?: unknown };
@@ -81,27 +106,29 @@ export function isTransientCommandError(tool: "gh" | "git", error: unknown): boo
 		return false;
 	const text = stderrText(error);
 	if (!text.trim()) return false;
-	if (
-		/rate limit/i.test(text) ||
-		/\(HTTP 4\d\d\)|^gh: HTTP 4\d\d\b|HTTP 4\d\d:|requested URL returned error: 4\d\d/im.test(
-			text,
-		) ||
-		/^GraphQL:/m.test(text) ||
-		/authentication failed|not logged into|bad credentials|permission denied|could not read username|repository not found|access denied|forbidden/i.test(
-			text,
-		) ||
-		/x509:|certificate|unknown authority|self-signed/i.test(text) ||
-		(/\btls:/i.test(text) && !/tls handshake timeout/i.test(text))
-	)
-		return false;
+	if (isPermanentCommandStderr(text) || /(?:^|:\s+)GraphQL:/m.test(text)) return false;
 	return (
-		/error connecting to |dial tcp|i\/o timeout|connection reset by peer|broken pipe|unexpected eof|no such host|tls handshake timeout|could not resolve host|failed to connect|connection timed out|operation timed out|temporary failure in name resolution|network is unreachable|the remote end hung up unexpectedly|early eof|rpc failed; curl/i.test(
+		/error connecting to |dial tcp|i\/o timeout|connection reset by peer|broken pipe|unexpected eof|no such host|tls handshake timeout|could not resolve host|failed to connect|connection timed out|operation timed out|temporary failure in name resolution|network is unreachable|the remote end hung up unexpectedly|early eof|empty reply from server|http\/2 stream \d+ was not closed cleanly|client\.timeout exceeded|operation too slow|rpc failed; curl (?:18|28|52|55|56|92)\b/i.test(
 			text,
 		) ||
-		/\(HTTP 50[0234]\)|^gh: HTTP 50[0234]\b|HTTP 50[0234]:|requested URL returned error: 50[0234]/im.test(
+		/:\s*EOF[ \t\r]*$/m.test(text) ||
+		/\bSSL_ERROR_SYSCALL\b/.test(text) ||
+		/\(HTTP 50[0234]\)|^gh: HTTP 50[0234]\b|HTTP 50[0234]:|non-200 OK status code: 50[0234]\b|requested URL returned error: 50[0234]|HTTP 50[0234] curl 22\b/im.test(
 			text,
 		)
 	);
+}
+
+// Merge-only classifier: lets propose() confirm an ambiguous server error via read-only polling
+// without retrying gh pr merge or general GraphQL reads.
+export function isAmbiguousMergeError(error: unknown): boolean {
+	if (isTransientCommandError("gh", error)) return true;
+	if (!error || typeof error !== "object") return false;
+	const record = error as { code?: unknown; status?: unknown };
+	if (typeof record.code === "string" || record.status !== 1) return false;
+	const text = stderrText(error);
+	if (!text.trim() || isPermanentCommandStderr(text)) return false;
+	return /(?:^|:\s+)GraphQL:.*Something went wrong while executing your query/m.test(text);
 }
 
 function withCapturedStderr(tool: "gh" | "git", error: unknown): unknown {
@@ -138,7 +165,7 @@ function withCapturedStderr(tool: "gh" | "git", error: unknown): unknown {
 function clampedTimeout(baseMs: number, deadline?: number): number {
 	if (deadline === undefined) return baseMs;
 	const remaining = deadline - system.now();
-	return remaining <= 0 ? 0 : Math.min(baseMs, Math.max(1000, remaining));
+	return remaining <= 0 ? 0 : Math.min(baseMs, remaining);
 }
 
 export function command(dir: string, args: string[], input?: string) {
@@ -186,6 +213,7 @@ type ReadOptions = {
 	deadline?: number | undefined;
 	maxBuffer?: number | undefined;
 	binary?: boolean | undefined;
+	killSignal?: "SIGTERM" | "SIGKILL" | undefined;
 	onRetry?: (() => void) | undefined;
 };
 
@@ -219,7 +247,7 @@ function readCommand(
 				maxBuffer: options.maxBuffer ?? 64 * 1024 * 1024,
 				stdio: ["pipe", "pipe", "pipe"] as ["pipe", "pipe", "pipe"],
 				timeout,
-				killSignal: "SIGKILL" as const,
+				killSignal: options.killSignal ?? "SIGKILL",
 				env: cleanEnv(),
 			};
 			if (options.binary) {
@@ -332,12 +360,14 @@ export function gitRead(
 	options?: {
 		timeoutMs?: number | undefined;
 		deadline?: number | undefined;
+		killSignal?: "SIGTERM" | "SIGKILL" | undefined;
 		onRetry?: (() => void) | undefined;
 	},
 ): string {
 	return readCommand(dir, "git", [subcommand, ...args], {
 		timeoutMs: options?.timeoutMs ?? 60_000,
 		deadline: options?.deadline,
+		killSignal: options?.killSignal,
 		onRetry: options?.onRetry,
 	});
 }
@@ -349,6 +379,7 @@ function parseRetryAfterMs(header: string | null): number | null {
 		const ms = Number(value) * 1000;
 		return ms <= MAX_RETRY_AFTER_MS ? ms : null;
 	}
+	if (!IMF_FIXDATE.test(value)) return null;
 	const at = Date.parse(value);
 	if (Number.isNaN(at)) return null;
 	const ms = Math.max(0, at - system.now());
@@ -359,6 +390,7 @@ function isTransientFetchError(error: unknown): boolean {
 	if (!error || typeof error !== "object") return false;
 	const seen = new Set<unknown>();
 	let current: unknown = error;
+	let transient = false;
 	while (current && typeof current === "object" && !seen.has(current)) {
 		seen.add(current);
 		const record = current as {
@@ -377,16 +409,26 @@ function isTransientFetchError(error: unknown): boolean {
 			)
 		)
 			return false;
-		if (record.name === "TimeoutError") return true;
-		if (code && TRANSIENT_FETCH_CODES.has(code)) return true;
+		if (record.name === "TimeoutError" || (code && TRANSIENT_FETCH_CODES.has(code)))
+			transient = true;
 		current = record.cause;
 	}
-	return false;
+	return transient;
+}
+
+export function isFetchRateLimit(error: unknown): boolean {
+	return (
+		typeof error === "object" && error !== null && (error as { status?: unknown }).status === 429
+	);
 }
 
 export async function fetchText(
 	url: string,
-	options?: { timeoutMs?: number; deadline?: number; errorStyle?: "http" | "returned" },
+	options?: {
+		timeoutMs?: number | undefined;
+		deadline?: number | undefined;
+		errorStyle?: "http" | "returned" | undefined;
+	},
 ): Promise<string> {
 	const baseTimeout = options?.timeoutMs ?? 20_000;
 	const format = (status: number) =>
@@ -402,13 +444,13 @@ export async function fetchText(
 				redirect: "error",
 			});
 			if (!response.ok) {
-				const err = new Error(format(response.status));
+				const err = Object.assign(new Error(format(response.status)), { status: response.status });
 				if (TRANSIENT_STATUS.has(response.status)) {
 					failure = err;
 				} else if (response.status === 429) {
 					const retryAfter = parseRetryAfterMs(response.headers.get("retry-after"));
-					if (retryAfter === null) throw err;
-					wait = retryAfter;
+					if (wait === null || retryAfter === null) throw err;
+					wait = Math.max(wait, retryAfter);
 					failure = err;
 				} else {
 					throw err;
@@ -433,8 +475,8 @@ export async function fetchText(
 
 export const git = (dir: string, ...args: string[]) => command(dir, ["git", ...args]);
 export const gh = (...args: string[]) => command(process.cwd(), ["gh", ...args]);
-export const head = (repo: string) =>
-	requireSha(apiGet<{ sha: string }>(`repos/${repo}/commits/main`).sha);
+export const head = (repo: string, deadline?: number) =>
+	requireSha(apiGet<{ sha: string }>(`repos/${repo}/commits/main`, { deadline }).sha);
 export const remote = (repo: string) => `https://github.com/${repo}.git`;
 export function scan(dir: string, text: string, mode = "pr") {
 	const checker =

@@ -8,7 +8,6 @@ const origin = "https://rolebook.dev";
 const raw = "https://raw.githubusercontent.com/";
 export const baseline = () => join(system.home(), ".local/state/rolebook-releases/verified.json");
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
-const get = (url: string) => fetchText(url, { errorStyle: "returned" });
 export function indexPages(index: string, alias: string) {
 	if (index !== alias) throw new Error("LLM index aliases differ");
 	const pages = Array.from(
@@ -50,7 +49,8 @@ export function docsDigest(folder: string) {
 		JSON.stringify(files.map((file) => [file, hash(readFileSync(join(folder, file), "utf8"))])),
 	);
 }
-export async function audit(folder?: string) {
+export async function audit(folder?: string, deadline?: number) {
+	const get = (url: string) => fetchText(url, { errorStyle: "returned", deadline });
 	const [index, alias, full, inventory, manifest, plugin, requirements] = await Promise.all([
 		get(`${origin}/llms.txt`),
 		get(`${origin}/llm.txt`),
