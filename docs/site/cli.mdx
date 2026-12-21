@@ -86,7 +86,13 @@ session, so every check is denied until you fill it in. Without a terminal, `cor
 so existing scripts behave as before.
 
 `sharing` adds [resource sharing](/docs/adding-sharing) over your database and sign-in provider.
-`--db`, `--auth`, `--react`, `--no-react` and `--adapter-tests` imply it. At a terminal, `init` asks.
+`--db`, `--auth`, `--accounts individual`, `--react`, `--no-react` and `--adapter-tests` imply it. At a terminal, `init` asks.
+
+For [individual accounts](/docs/recipes/individual-accounts), add `--accounts individual`
+with `--db postgres` and either `--auth clerk` or `--auth better-auth`. This option is
+never detected. It generates an independent project with no workspace parent. Existing
+organization recipes keep requiring an active organization. Conflicting generated modes
+or providers are refused before writing files.
 
 ### What it detects
 
@@ -114,6 +120,7 @@ not declare it, and always adds `@rolebook/cli` as a dev dependency.
 | Recipe | Runtime packages |
 | --- | --- |
 | `--mode core` | `@rolebook/core` |
+| `--accounts individual` | `@rolebook/core`, `@rolebook/sharing`, `@rolebook/server`, `@rolebook/sharing-postgres` at `^1.3.0`, `pg` and either `@clerk/backend` or `better-auth` |
 | `--auth better-auth` | `@rolebook/core`, `@rolebook/sharing`, `@rolebook/better-auth`, `better-auth`, and the SQL adapter. With `--db sqlite` it requires Bun. |
 | `--auth clerk` | `@rolebook/core`, `@rolebook/sharing`, `@rolebook/server`, `@rolebook/sharing-clerk`, `@clerk/backend`, and the SQL adapter |
 | `--auth workos` | `@rolebook/core`, `@rolebook/sharing`, `@rolebook/server`, `@rolebook/sharing-workos`, `@workos-inc/node`, and the SQL adapter |
@@ -133,6 +140,9 @@ bound to the receiving audience. The recipe adds `@rolebook/core` at `^1.0.0` an
 | SQL adapter | `@rolebook/sharing-sqlite` `^2.0.0` | `@rolebook/sharing-postgres` `^1.2.0` |
 | `@rolebook/better-auth` | `^1.3.0` | `^1.2.0` |
 | `@rolebook/sharing-clerk`, `@rolebook/sharing-workos`, `@rolebook/cli` | `^1.2.0` | `^1.1.0` |
+
+With `--accounts individual`, both the CLI and the PostgreSQL adapter use `^1.3.0` when added.
+This recipe requires `@rolebook/sharing` at `^2.0.1` for invitation previews.
 
 ### SQLite runtimes
 
@@ -228,7 +238,7 @@ For SQLite without a PostgreSQL adapter, if a package may require Sharing 1.x,
 An existing Sharing declaration is always preserved.
 
 When the recipe adds `@rolebook/sharing-postgres` or the project already declares it, the
-adapter must match `^1.2.0` and Sharing must match `^1.2.0 || ^2.0.0`. The SQLite fallback
+adapter must match `^1.2.0` (`^1.3.0` for individual accounts) and Sharing must match `^1.2.0 || ^2.0.0`. The SQLite fallback
 to Sharing 1.1 cannot satisfy this peer. If `init` cannot verify a compatible plan, it exits
 with status 2 before writing files or running the package manager. For example, with
 `@rolebook/server@1.1.0`, upgrade the server to `^1.2.0` and any other packages named in
@@ -253,7 +263,10 @@ primary key or unique index exists, the migration reuses it and skips that state
 The preview includes the Clerk or WorkOS projection when selected. Better Auth manages its
 own tables separately.
 
-- **Clerk and WorkOS.** `identity.ts` uses the provider's
+- **Individual accounts.** `identity.ts` binds the app's account table and `context.ts` verifies
+  sign-in. Both providers use `/api/sharing`. Add the generated `accountSession` plugin to an existing
+  Better Auth instance for a server-only session lookup. The app provisions accounts and synchronizes changes.
+- **Clerk and WorkOS with organizations.** `identity.ts` uses the provider's
   [local identity projection kit](/docs/sharing-clerk#local-identity-projection-kits), kept current by
   verified webhooks, with an explicit role map: organization membership alone grants nothing.
   `context.ts` verifies the provider's server session, takes the tenant from its active organization,
@@ -261,13 +274,13 @@ own tables separately.
   the `getContext` of `createSharingHandler`.
 - **Custom.** The same `context.ts`, and an identity source, both closed until you fill them in: every
   request is refused.
-- **Better Auth.** `auth.ts` calls `betterAuth()` with `organization()` and `rolebook(kit)`. Rolebook
+- **Better Auth with organizations.** `auth.ts` calls `betterAuth()` with `organization()` and `rolebook(kit)`. Rolebook
   needs Better Auth's organization plugin and Better Auth's own database connection (a `pg` Pool, or a
   `bun:sqlite` Database); ORM adapters such as Prisma and Drizzle are refused at startup. See
   [Better Auth](/docs/better-auth).
 - **Next.js App Router.** `app/api/sharing/[...rolebook]/route.ts` exports `POST` and `OPTIONS` from
-  `@rolebook/server/next` (for Better Auth, `app/api/auth/[...all]/route.ts`), with the provider's
-  webhook route beside it. Hono gets a route over `@rolebook/server/hono`; Express, Fastify and plain
+  `@rolebook/server/next`. Better Auth with organizations serves Sharing from
+  `app/api/auth/[...all]/route.ts`. Clerk and WorkOS organization recipes also add a webhook route. Hono gets a route over `@rolebook/server/hono`; Express, Fastify and plain
   Node get a Node adapter with a bounded body over the web-standard handler.
 - **React.** `rolebook-provider.tsx` is a `"use client"` component that imports only browser
   packages, so SQL drivers, server SDKs and secrets stay out of client components.

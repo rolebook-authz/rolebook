@@ -1980,6 +1980,30 @@ interface ManagedUpdateIntent extends Omit<ProtectedUpdateIntent, "payload"> {
 ```
 
 
+### `createPostgresAccountIdentity`
+
+```ts api="@rolebook/sharing-postgres"
+function createPostgresAccountIdentity(options: {
+    readonly executor: ParameterizedSqlExecutor;
+    readonly table: QualifiedIdentifier;
+    readonly namespace: string;
+    readonly provider: "clerk" | "better-auth";
+}): Readonly<{
+    tenantId: string;
+    identity: PostgresSharingStackOptions["identity"];
+    lifecycle: ReturnType<typeof createPostgresLocalIdentityLifecycle>;
+    projection: ReturnType<typeof createPostgresLocalIdentityAdapter>["projection"];
+    contextForUser(userId: unknown): TenantContext | undefined;
+}>;
+```
+
+Connect [individual accounts](/docs/recipes/individual-accounts) using the same checked
+`createPgExecutor` instance and the original `identity` object in `createPostgresSharingStack`.
+The server fixes `tenantId` as `account:<provider>:<namespace>`. Pass only a verified user ID
+to `contextForUser`. An invalid ID returns `undefined`. A valid context neither provisions
+the user nor proves eligibility. The stack requires an eligible user for subject invitations.
+Use `@rolebook/sharing` 2.0.1 or later in the 2.x line so previews enforce the same recipient rules.
+
 ### `createPostgresLocalIdentityAdapter`
 
 ```ts api="@rolebook/sharing-postgres"

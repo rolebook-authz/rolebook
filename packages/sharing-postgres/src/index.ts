@@ -119,6 +119,7 @@ export type {
 	PostgresManagedField,
 	PostgresManagedWriteDescriptor,
 } from "./managed-write.js";
+export { createPostgresAccountIdentity } from "./account-identity.js";
 export { createPostgresLocalIdentityAdapter } from "./local-identity-adapter.js";
 export { erasePostgresLocalUser } from "./local-user-erasure.js";
 export { createPostgresLocalIdentityLifecycle } from "./local-identity-lifecycle.js";

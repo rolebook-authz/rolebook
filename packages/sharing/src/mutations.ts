@@ -1,10 +1,17 @@
 import type { ResourceRef } from "@rolebook/core";
+import { readAdapterCapabilities } from "./capabilities.js";
 import {
 	type CapturedSharingCommand,
 	parseInvitationRecipient,
 	parseRecipientSubject,
 	validOpaqueId,
 } from "./commands.js";
+import { validEpochMs } from "./epoch.js";
+import {
+	createFactExpiryObservation,
+	observedFactExpiries,
+	sealPrincipalFactExpiries,
+} from "./fact-expiry-seal.js";
 import { contributingDirectEncoding, GROUP_LINEAGE_FACT_TYPE } from "./group-graph-facts.js";
 import {
 	boundInvocationActive,
@@ -51,6 +58,7 @@ export interface PreparedMutation {
 	readonly invitation?: { readonly id: string; readonly token: string };
 	/** A grant or role change whose resolved target is a group principal. */
 	readonly targetGroup?: true;
+	readonly recipientLiveEnds?: readonly number[];
 	/**
 	 * The stored invitation behind a first consumption, whose creator's authority is rechecked at
 	 * acceptance. Absent for a retry of an already consumed invitation, which only the adapter's
@@ -114,6 +122,9 @@ interface MutationPreparationOptions {
 export function invalidMutation(code: InvalidMutation["code"]): InvalidMutation {
 	return Object.freeze({ ok: false, code });
 }
+
+// Only loss of recipient eligibility permits replay after a FORBIDDEN preparation.
+export const ineligibleInvitationRecipient = invalidMutation("FORBIDDEN");
 
 function validInvitationForAcceptance(
 	invitation: SharingInvitation,
@@ -553,6 +564,24 @@ export function createMutationPreparation(options: MutationPreparationOptions) {
 			case "transferOwnership":
 				return targetMutations.transferOwnership(command, context, now, ports);
 			case "issueInvitation":
+				if (readAdapterCapabilities(configuration.adapter)?.requiresEligibleUserInvitation) {
+					const { recipient } = command;
+					if (recipient.type !== "subject" || recipient.subject.type !== "user")
+						return invalidMutation("FORBIDDEN");
+					const target = await ports.resolvePrincipal(context, recipient.subject);
+					if (!target || target.group === true) return ineligibleInvitationRecipient;
+					if (preview) {
+						const sealed = sealPrincipalFactExpiries(target, createFactExpiryObservation());
+						const recipientLiveEnds = [
+							...(target.assignmentExpiries ?? []),
+							...(observedFactExpiries(sealed.principal) ?? []),
+						].filter(
+							(end): end is number => end != null && validEpochMs(end) && end > now.getTime(),
+						);
+						const prepared = issueInvitation(command, principal, now, preview, candidate);
+						return prepared.ok ? { ...prepared, recipientLiveEnds } : prepared;
+					}
+				}
 				return issueInvitation(command, principal, now, preview, candidate);
 			case "leave":
 				// Keep the storage operation (including its governance gate) a member removal.
