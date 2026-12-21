@@ -4,7 +4,6 @@ import {
 	mkdtempSync,
 	readFileSync,
 	readdirSync,
-	renameSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
@@ -13,7 +12,7 @@ import { join } from "node:path";
 import { publishRelease, type ReleasePlan } from "../../.github/scripts/npm-publish";
 import { loadReleasePlan, prepareRelease } from "../../.github/scripts/release-plan";
 import { audit, baseline, checkOutput, docsDigest } from "./audit";
-import { system, api, gh, git, head, run, scan } from "./io";
+import { apiGet, apiGetRaw, gh, git, gitRead, head, run, scan, system } from "./io";
 import {
 	core,
 	checkRun,
@@ -22,6 +21,7 @@ import {
 	skills,
 	inventoryPath,
 	installPath,
+	persist,
 	recordRelease,
 	requireSha,
 	read,
@@ -49,11 +49,6 @@ type Snapshot = {
 };
 type Save = () => void;
 const recovery = "See Moved release bases in docs/RELEASING.md.";
-// Replace the candidate in one step, so an interruption leaves the old or the new file.
-function persist(file: string, snapshot: Snapshot) {
-	write(`${file}.tmp`, snapshot);
-	renameSync(`${file}.tmp`, file);
-}
 type Inventory = {
 	packages: { directory: string; name: string; latestPublished: string | null }[];
 };
@@ -215,7 +210,7 @@ async function promoteSkills(tmp: string, source: string, snapshot: Snapshot, sa
 // is adopted only if it descends from this candidate's last pin merge, or its starting website
 // commit, with the same pin.
 function siteBase(dir: string, snapshot: Snapshot, record: string, branch: string, save: Save) {
-	if (findPull(website, branch) || git(dir, "ls-remote", "origin", `refs/heads/${branch}`)) {
+	if (findPull(website, branch) || gitRead(dir, "ls-remote", ["origin", `refs/heads/${branch}`])) {
 		// Candidate files from before saved bases proposed every pin PR from `site`.
 		if (snapshot.siteBase === undefined) return snapshot.site;
 		if (snapshot.siteRecord === record) return snapshot.siteBase;
@@ -224,7 +219,7 @@ function siteBase(dir: string, snapshot: Snapshot, record: string, branch: strin
 	const anchor = snapshot.siteMerge ?? snapshot.site;
 	const current = head(website);
 	if (current !== anchor) {
-		git(dir, "fetch", "--quiet", "origin", current);
+		gitRead(dir, "fetch", ["--quiet", "origin", current]);
 		try {
 			git(dir, "merge-base", "--is-ancestor", anchor, current);
 		} catch {
@@ -255,7 +250,7 @@ async function promoteSite(
 	const branch = `release/docs-${record}`;
 	const base = siteBase(dir, snapshot, record, branch, save);
 	if (git(dir, "rev-parse", "HEAD") !== base) {
-		git(dir, "fetch", "--quiet", "origin", base);
+		gitRead(dir, "fetch", ["--quiet", "origin", base]);
 		git(dir, "checkout", "--quiet", "--detach", base);
 		if (git(dir, "rev-parse", "HEAD") !== base) throw new Error("Wrong checkout");
 	}
@@ -306,9 +301,11 @@ async function promoteSite(
 	deploy = onMain(dir, website, deploy);
 	const deadline = system.now() + 10 * 60 * 1000;
 	let lastError: unknown;
+	let verifiedFingerprint: string | undefined;
 	while (system.now() < deadline) {
-		const result = api<{ statuses: { context: string; state: string }[] }>(
+		const result = apiGet<{ statuses: { context: string; state: string }[] }>(
 			`repos/${website}/commits/${deploy}/status`,
+			{ deadline },
 		);
 		const state = result.statuses.find((s) => s.context === "Vercel")?.state;
 		if (state === "failure" || state === "error") throw new Error("Production deployment failed");
@@ -318,19 +315,22 @@ async function promoteSite(
 				run(dir, ["bun", "run", "test:release"], { ...ci, BASE_URL: "https://rolebook.dev" });
 				const fingerprint = await audit(output);
 				run(source, ["bun", "run", "verify:release-content"]);
-				onMain(source, core, record);
-				onMain(join(tmp, "rolebook-skills"), skills, bundle);
-				unchanged(website, deploy);
-				write(baseline(), { record, deploy, bundle, fingerprint });
-				return;
+				verifiedFingerprint = fingerprint;
+				break;
 			} catch (error) {
+				if ((error as { code?: unknown } | null)?.code === "ENOENT") throw error;
 				lastError = error;
 				console.warn(String(error));
 			}
 		}
 		await system.delay(20000);
 	}
-	throw lastError ?? new Error("Production deployment still pending");
+	if (verifiedFingerprint === undefined)
+		throw lastError ?? new Error("Production deployment still pending");
+	onMain(source, core, record);
+	onMain(join(tmp, "rolebook-skills"), skills, bundle);
+	unchanged(website, deploy);
+	persist(baseline(), { record, deploy, bundle, fingerprint: verifiedFingerprint });
 }
 
 async function start(
@@ -351,7 +351,7 @@ async function start(
 			)
 		)
 			throw new Error("The selected source does not label live and dry runs");
-		const runs = api<{
+		const runs = apiGet<{
 			workflow_runs: { status: string; head_sha: string; display_title: string }[];
 		}>(`repos/${core}/actions/workflows/npm-publish.yml/runs?branch=main&per_page=100`);
 		if (
@@ -362,7 +362,9 @@ async function start(
 			)
 		)
 			throw new Error("Release already dispatched. Reconcile or resume it.");
-		const env = api<{ protection_rules: { type: string }[] }>(`repos/${core}/environments/Release`);
+		const env = apiGet<{ protection_rules: { type: string }[] }>(
+			`repos/${core}/environments/Release`,
+		);
 		if (!env.protection_rules.some((r) => r.type === "required_reviewers"))
 			throw new Error("Missing Release reviewer gate");
 	}
@@ -384,11 +386,9 @@ async function start(
 	await registryBaseline(dir);
 	unchanged(core, sha);
 	const pin = JSON.parse(
-		gh(
-			"api",
+		apiGetRaw(
 			`repos/${website}/contents/rolebook-source.json?ref=${snapshot.site}`,
-			"-H",
-			"Accept: application/vnd.github.raw+json",
+			"application/vnd.github.raw+json",
 		),
 	);
 	if (pin.repository !== core) throw new Error("Unexpected website source");
@@ -410,11 +410,9 @@ async function start(
 	const version = read<{ bundle: { version: string } }>(join(dir, "skills/manifest.json")).bundle
 		.version;
 	const current = JSON.parse(
-		gh(
-			"api",
+		apiGetRaw(
 			`repos/${skills}/contents/.plugin/plugin.json?ref=${snapshot.bundle}`,
-			"-H",
-			"Accept: application/vnd.github.raw+json",
+			"application/vnd.github.raw+json",
 		),
 	).version;
 	if (
@@ -537,7 +535,7 @@ export async function main(args: string[]) {
 		if (snapshot.kind === "publish") {
 			if (!snapshot.run && cmd === "resume") {
 				const id = option ?? lookupRun(sha);
-				checkRun(api<Run>(`repos/${core}/actions/runs/${id}`), sha, true);
+				checkRun(apiGet<Run>(`repos/${core}/actions/runs/${id}`), sha, id, true);
 				snapshot.run = id;
 				save();
 			}
@@ -549,6 +547,7 @@ export async function main(args: string[]) {
 				snapshot.run,
 				sha,
 				snapshot.digest,
+				{ allowInitialNotFound: cmd === "publish" },
 			);
 			applyRecord(dir, artifacts, date);
 			run(dir, ["bun", "run", "verify:docs"]);

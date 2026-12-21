@@ -1,10 +1,26 @@
+import { rmSync } from "node:fs";
 import { join } from "node:path";
-import { system, api, gh, git, head, remote, scan } from "./io";
+import {
+	apiGet,
+	commandCaptured,
+	gh,
+	ghGraphqlRead,
+	ghPrRead,
+	git,
+	gitRead,
+	head,
+	isTransientCommandError,
+	remote,
+	scan,
+	system,
+} from "./io";
 import { core, inventoryPath, requireSha, website } from "./policy";
 
 export function clone(tmp: string, repo: string, sha: string) {
 	const dir = join(tmp, repo.slice(repo.indexOf("/") + 1));
-	git(tmp, "clone", "--quiet", "--no-checkout", remote(repo), dir);
+	gitRead(tmp, "clone", ["--quiet", "--no-checkout", remote(repo), dir], {
+		onRetry: () => rmSync(dir, { recursive: true, force: true }),
+	});
 	if (git(dir, "remote", "get-url", "--push", "--all", "origin") !== remote(repo))
 		throw new Error("Unexpected push destination");
 	git(dir, "checkout", "--quiet", "--detach", requireSha(sha));
@@ -21,7 +37,7 @@ export function unchanged(repo: string, sha: string) {
 export function onMain(dir: string, repo: string, commit: string) {
 	const current = head(repo);
 	if (current === commit) return current;
-	git(dir, "fetch", "--quiet", "origin", current);
+	gitRead(dir, "fetch", ["--quiet", "origin", current]);
 	git(dir, "merge-base", "--is-ancestor", requireSha(commit), current);
 	const paths =
 		repo === core
@@ -44,11 +60,11 @@ export function tag(
 	if (git(dir, "remote", "get-url", "--push", "--all", "origin") !== remote(repo))
 		throw new Error("Unexpected tag destination");
 	const ref = `refs/tags/${name}`;
-	const current = git(dir, "ls-remote", "origin", ref, `${ref}^{}`);
+	const current = gitRead(dir, "ls-remote", ["origin", ref, `${ref}^{}`]);
 	if (current) {
 		if (current.split("\n").some((line) => line.startsWith(`${sha}\t`))) return;
 		if (allowSameTree) {
-			git(dir, "fetch", "--quiet", "origin", ref);
+			gitRead(dir, "fetch", ["--quiet", "origin", ref]);
 			if (git(dir, "rev-parse", "FETCH_HEAD^{tree}") === git(dir, "rev-parse", `${sha}^{tree}`))
 				return;
 		}
@@ -58,7 +74,7 @@ export function tag(
 	scan(dir, `${ref}\nRolebook ${name}\n${requireSha(sha)}`);
 	git(dir, "tag", "-a", name, sha, "-m", `Rolebook ${name}`);
 	git(dir, "push", "origin", ref);
-	if (!git(dir, "ls-remote", "origin", `${ref}^{}`).startsWith(`${sha}\t`))
+	if (!gitRead(dir, "ls-remote", ["origin", `${ref}^{}`]).startsWith(`${sha}\t`))
 		throw new Error(`${repo} tag verification failed`);
 }
 
@@ -113,27 +129,18 @@ export function reviewed(d: Discussion, sha: string, required: boolean) {
 		)
 	);
 }
-function discussion(repo: string, url: string): Discussion {
+function discussion(repo: string, url: string, deadline?: number): Discussion {
 	const query =
 		'query($name:String!,$number:Int!){repository(owner:"rolebook-authz",name:$name){pullRequest(number:$number){author{login} reviewThreads(first:100){nodes{isResolved} pageInfo{hasNextPage}} latestReviews(first:100){nodes{state author{login} commit{oid}} pageInfo{hasNextPage}}}}}';
-	return JSON.parse(
-		gh(
-			"api",
-			"graphql",
-			"-f",
-			`query=${query}`,
-			"-f",
-			`name=${repo.split("/")[1]}`,
-			"-F",
-			`number=${url.split("/").at(-1)}`,
-		),
+	return ghGraphqlRead<{ data: { repository: { pullRequest: Discussion } } }>(
+		query,
+		["-f", `name=${repo.split("/")[1]}`, "-F", `number=${url.split("/").at(-1)}`],
+		{ deadline },
 	).data.repository.pullRequest;
 }
 export function findPull(repo: string, branch: string): Pull | undefined {
 	const rows: Pull[] = JSON.parse(
-		gh(
-			"pr",
-			"list",
+		ghPrRead("list", [
 			"-R",
 			repo,
 			"--head",
@@ -144,7 +151,7 @@ export function findPull(repo: string, branch: string): Pull | undefined {
 			"all",
 			"--json",
 			fields,
-		),
+		]),
 	);
 	if (rows.length > 1) throw new Error(`Ambiguous release branch ${branch}`);
 	return rows[0];
@@ -164,10 +171,10 @@ export async function propose(
 	const prior = findPull(repo, branch);
 	let commit: string;
 	let url: string;
-	const existing = git(dir, "ls-remote", "origin", ref).split("\t")[0];
+	const existing = gitRead(dir, "ls-remote", ["origin", ref]).split("\t")[0];
 	if (prior || existing) {
 		commit = requireSha(prior?.headRefOid ?? existing ?? "");
-		git(dir, "fetch", "--quiet", "origin", commit);
+		gitRead(dir, "fetch", ["--quiet", "origin", commit]);
 		if (
 			git(dir, "show", "-s", "--format=%P", commit) !== base ||
 			git(dir, "rev-parse", `${commit}^{tree}`) !== tree
@@ -203,11 +210,14 @@ export async function propose(
 	} else url = prior.url;
 	console.log(url);
 	const deadline = system.now() + 60 * 60 * 1000;
+	let mergeSubmitted = false;
+	let mergeDeadline = 0;
+	let mergeError: unknown;
 	while (system.now() < deadline) {
-		const pr: Pull = JSON.parse(gh("pr", "view", url, "--json", fields));
+		const pr: Pull = JSON.parse(ghPrRead("view", [url, "--json", fields], { deadline }));
 		if (
 			pr.headRefOid !== commit ||
-			pr.baseRefOid !== base ||
+			(!(mergeSubmitted && pr.state === "OPEN") && pr.baseRefOid !== base) ||
 			pr.baseRefName !== "main" ||
 			pr.headRefName !== branch ||
 			pr.headRepositoryOwner.login !== "rolebook-authz" ||
@@ -215,13 +225,27 @@ export async function propose(
 			pr.body.trim() !== body.trim()
 		)
 			throw new Error(`Promotion PR changed. Review ${url}`);
-		if (pr.state === "MERGED" && pr.mergeCommit) {
-			const merged = requireSha(pr.mergeCommit.oid);
-			git(dir, "fetch", "--quiet", "origin", merged);
-			if (git(dir, "rev-parse", `${merged}^{tree}`) !== tree)
-				throw new Error("Unexpected merged content");
-			onMain(dir, repo, merged);
-			return merged;
+		if (pr.state === "MERGED") {
+			if (pr.mergeCommit) {
+				const merged = requireSha(pr.mergeCommit.oid);
+				gitRead(dir, "fetch", ["--quiet", "origin", merged], { deadline });
+				if (git(dir, "rev-parse", `${merged}^{tree}`) !== tree)
+					throw new Error("Unexpected merged content");
+				onMain(dir, repo, merged);
+				return merged;
+			}
+			if (!mergeSubmitted) throw new Error(`Review required at ${url}`);
+		}
+		if (mergeSubmitted) {
+			if (pr.state === "CLOSED") throw mergeError ?? new Error(`Review required at ${url}`);
+			const remaining = mergeDeadline - system.now();
+			if (remaining <= 0)
+				throw (
+					mergeError ??
+					new Error(`Merge confirmation timed out at ${url}. Resume after verifying merge state.`)
+				);
+			await system.delay(Math.min(5000, remaining));
+			continue;
 		}
 		if (
 			pr.state !== "OPEN" ||
@@ -230,11 +254,14 @@ export async function propose(
 			["DIRTY", "BEHIND"].includes(pr.mergeStateStatus)
 		)
 			throw new Error(`Review required at ${url}`);
-		if (ready(pr) && reviewed(discussion(repo, url), commit, pr.reviewDecision === "APPROVED")) {
+		if (
+			ready(pr) &&
+			reviewed(discussion(repo, url, deadline), commit, pr.reviewDecision === "APPROVED")
+		) {
 			unchanged(repo, base);
 			if (repo === core) {
 				const checks: { name: string; bucket: string }[] = JSON.parse(
-					gh("pr", "checks", url, "--required", "--json", "name,bucket"),
+					ghPrRead("checks", [url, "--required", "--json", "name,bucket"], { deadline }),
 				);
 				if (
 					!["Affected checks", "CI Gate"].every((name) =>
@@ -243,7 +270,21 @@ export async function propose(
 				)
 					throw new Error("Required checks missing");
 			}
-			gh("pr", "merge", url, "--merge", "--match-head-commit", commit);
+			try {
+				commandCaptured(
+					process.cwd(),
+					"gh",
+					["pr", "merge", url, "--merge", "--match-head-commit", commit],
+					{ timeoutMs: 60_000 },
+				);
+				mergeSubmitted = true;
+				mergeDeadline = Math.min(deadline, system.now() + 3 * 60 * 1000);
+			} catch (error) {
+				if (!isTransientCommandError("gh", error)) throw error;
+				mergeSubmitted = true;
+				mergeError = error;
+				mergeDeadline = Math.min(deadline, system.now() + 60_000);
+			}
 			continue;
 		}
 		await system.delay(20000);
@@ -251,7 +292,7 @@ export async function propose(
 	throw new Error(`Review or checks still pending. Resume after resolving ${url}`);
 }
 export function assertReviewed(sha: string) {
-	const pulls = api<
+	const pulls = apiGet<
 		{ merged_at: string | null; merge_commit_sha: string; base: { ref: string } }[]
 	>(`repos/${core}/commits/${requireSha(sha)}/pulls`);
 	if (!pulls.some((p) => p.merged_at && p.merge_commit_sha === sha && p.base.ref === "main"))

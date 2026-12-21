@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ReleasePlan, VerifiedArtifact } from "../../.github/scripts/npm-publish";
 
@@ -33,6 +33,7 @@ export function coverage(files: string[], rationale: string) {
 }
 
 export type Run = {
+	id: number;
 	path: string;
 	event: string;
 	head_sha: string;
@@ -42,8 +43,12 @@ export type Run = {
 	display_title: string;
 	created_at: string;
 };
-export function checkRun(run: Run, sha: string, allowPending = false) {
+export function checkRun(run: Run, sha: string, expectedId: string, allowPending = false) {
 	if (
+		!/^[1-9]\d*$/.test(expectedId) ||
+		typeof run.id !== "number" ||
+		!Number.isSafeInteger(run.id) ||
+		String(run.id) !== expectedId ||
 		run.repository.full_name !== core ||
 		run.path !== ".github/workflows/npm-publish.yml" ||
 		run.event !== "workflow_dispatch" ||
@@ -78,6 +83,11 @@ export function read<T>(path: string): T {
 }
 export function write(path: string, value: unknown) {
 	writeFileSync(path, `${JSON.stringify(value, null, "\t")}\n`);
+}
+// Replace state files in one step so an interruption leaves either the old or the new file.
+export function persist(file: string, value: unknown) {
+	write(`${file}.tmp`, value);
+	renameSync(`${file}.tmp`, file);
 }
 type Inventory = {
 	checkedOn: string;
