@@ -9,7 +9,7 @@ export const system = {
 	execFileSync,
 	fetch,
 	delay,
-	pause: (ms: number) => Bun.sleepSync(ms),
+	pause: Bun.sleepSync,
 	now: Date.now,
 	home: homedir,
 };
@@ -208,7 +208,8 @@ function readCommand(
 	options: ReadOptions = {},
 ): string | Buffer {
 	const baseTimeout = options.timeoutMs ?? 25_000;
-	for (let attempt = 0; ; attempt++) {
+	let lastError: unknown;
+	for (let attempt = 0; attempt <= READ_RETRY_DELAYS.length; attempt++) {
 		const timeout = clampedTimeout(baseTimeout, options.deadline);
 		if (timeout <= 0) throw new Error(`Timed out before retrying ${tool} ${args[0] ?? ""}`.trim());
 		try {
@@ -227,16 +228,19 @@ function readCommand(
 			}
 			return system.execFileSync(tool, args, { ...execOptions, encoding: "utf8" }).trimEnd();
 		} catch (error) {
+			lastError = error;
 			const wait = READ_RETRY_DELAYS[attempt];
-			const canRetry =
-				wait !== undefined &&
-				isTransientCommandError(tool, error) &&
-				(options.deadline === undefined || options.deadline - system.now() > wait);
-			if (!canRetry) throw withCapturedStderr(tool, error);
+			if (
+				wait === undefined ||
+				!isTransientCommandError(tool, error) ||
+				(options.deadline !== undefined && options.deadline - system.now() <= wait)
+			)
+				break;
 			options.onRetry?.();
 			system.pause(wait);
 		}
 	}
+	throw withCapturedStderr(tool, lastError);
 }
 
 function assertApiPath(path: string) {
@@ -429,7 +433,6 @@ export async function fetchText(
 
 export const git = (dir: string, ...args: string[]) => command(dir, ["git", ...args]);
 export const gh = (...args: string[]) => command(process.cwd(), ["gh", ...args]);
-export const api = <T>(path: string): T => apiGet<T>(path);
 export const head = (repo: string) =>
 	requireSha(apiGet<{ sha: string }>(`repos/${repo}/commits/main`).sha);
 export const remote = (repo: string) => `https://github.com/${repo}.git`;

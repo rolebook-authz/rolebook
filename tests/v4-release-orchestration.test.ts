@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { indexPages } from "../scripts/release/audit";
 import {
+	apiGet,
 	cleanEnv,
+	ghGraphqlRead,
 	isGhNotFound,
 	isGhRateLimit,
 	isTransientCommandError,
@@ -453,4 +455,7 @@ test("classify transient vs permanent gh and git command failures strictly", () 
 	expect(env.GH_SPINNER_DISABLED).toBe("1");
 	expect(env.NO_COLOR).toBe("1");
 	expect(env.CLICOLOR).toBe("0");
+	expect(() => apiGet("-bad")).toThrow(/Invalid GitHub API path/);
+	expect(() => apiGet("a b")).toThrow(/Invalid GitHub API path/);
+	expect(() => ghGraphqlRead("mutation { x }", [])).toThrow(/read-only GraphQL query/);
 });

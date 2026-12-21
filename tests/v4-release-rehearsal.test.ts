@@ -1583,6 +1583,69 @@ test("fetch retries transient 503 and mid-body reset, never redirect or SyntaxEr
 		SyntaxError,
 	);
 	expect(attempts).toBe(1);
+
+	// 429 with numeric Retry-After retries and succeeds.
+	attempts = 0;
+	system.fetch = (async () => {
+		attempts++;
+		if (attempts === 1) return new Response("", { status: 429, headers: { "retry-after": "2" } });
+		return new Response("ok-num", { status: 200 });
+	}) as unknown as typeof system.fetch;
+	expect(await fetchText("https://rolebook.dev/llms.txt")).toBe("ok-num");
+	expect(attempts).toBe(2);
+
+	// 429 with HTTP-date Retry-After within budget retries and succeeds.
+	attempts = 0;
+	const retryDate = new Date(host.time + 5000).toUTCString();
+	system.fetch = (async () => {
+		attempts++;
+		if (attempts === 1)
+			return new Response("", { status: 429, headers: { "retry-after": retryDate } });
+		return new Response("ok-date", { status: 200 });
+	}) as unknown as typeof system.fetch;
+	expect(await fetchText("https://rolebook.dev/llms.txt")).toBe("ok-date");
+	expect(attempts).toBe(2);
+
+	// 429 with missing, invalid, or excessive Retry-After fails immediately.
+	for (const header of [null, "invalid", "120"]) {
+		attempts = 0;
+		system.fetch = (async () => {
+			attempts++;
+			const headers = new Headers();
+			if (header !== null) headers.set("retry-after", header);
+			return new Response("", { status: 429, headers });
+		}) as unknown as typeof system.fetch;
+		await expect(fetchText("https://rolebook.dev/llms.txt")).rejects.toThrow(/429/);
+		expect(attempts).toBe(1);
+	}
+
+	// Non-retryable 404 fails immediately.
+	attempts = 0;
+	system.fetch = (async () => {
+		attempts++;
+		return new Response("", { status: 404 });
+	}) as unknown as typeof system.fetch;
+	await expect(fetchText("https://rolebook.dev/llms.txt")).rejects.toThrow(/404/);
+	expect(attempts).toBe(1);
+
+	// TimeoutError retries and succeeds.
+	attempts = 0;
+	system.fetch = (async () => {
+		attempts++;
+		if (attempts === 1) throw new DOMException("timed out", "TimeoutError");
+		return new Response("ok-timeout", { status: 200 });
+	}) as unknown as typeof system.fetch;
+	expect(await fetchText("https://rolebook.dev/llms.txt")).toBe("ok-timeout");
+	expect(attempts).toBe(2);
+
+	// Plain non-transient error fails immediately.
+	attempts = 0;
+	system.fetch = (async () => {
+		attempts++;
+		throw new Error("unexpected");
+	}) as unknown as typeof system.fetch;
+	await expect(fetchText("https://rolebook.dev/llms.txt")).rejects.toThrow(/unexpected/);
+	expect(attempts).toBe(1);
 });
 
 test("initial post-dispatch 404 grace applies only to publish before first GET", async () => {
@@ -1682,6 +1745,25 @@ test("initial post-dispatch 404 grace applies only to publish before first GET",
 		expect(runCalls).toBe(2);
 	} finally {
 		rmSync(wrongIdDir, { recursive: true, force: true });
+	}
+
+	// Exhausting the 60s visibility grace window fails with a clear resume hint.
+	const timeoutDir = mkdtempSync(join(tmpdir(), "rolebook-404-timeout-"));
+	try {
+		put(timeoutDir, "release.zip", host.tar);
+		put(timeoutDir, "digest", `sha256:${sha256Hex(host.tar)}`);
+		system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+			if (tool === "gh" && args[0] === "api" && args[1]?.endsWith("/runs/10"))
+				throw cmdErr({ status: 1, stderr: "gh: Not Found (HTTP 404)" });
+			return orig(tool, args, options);
+		}) as typeof system.execFileSync;
+		await expect(
+			approvedRun(timeoutDir, timeoutDir, "10", sha, digest(plan), {
+				allowInitialNotFound: true,
+			}),
+		).rejects.toThrow(/was not visible within 60s/);
+	} finally {
+		rmSync(timeoutDir, { recursive: true, force: true });
 	}
 });
 
