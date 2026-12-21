@@ -15,6 +15,8 @@
     <a href="https://rolebook.dev/docs">Docs</a>
     ·
     <a href="https://github.com/rolebook-authz/rolebook/issues">Issues</a>
+    ·
+    <a href="https://rolebook.dev/sponsors">Sponsor</a>
   </p>
 </div>
 
@@ -122,6 +124,11 @@ Report vulnerabilities privately using [SECURITY.md](SECURITY.md).
 
 To run the examples or contribute, see the [contributing guide](CONTRIBUTING.md)
 and [development commands](docs/MAINTAINING.md).
+
+## Sponsor Rolebook
+
+[Monthly sponsorships](https://rolebook.dev/sponsors) help us maintain Rolebook, test integrations
+when frameworks change and keep the open-source examples up to date.
 
 ## Licence
 
