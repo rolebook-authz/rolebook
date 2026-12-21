@@ -1,8 +1,23 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { fetchText, system, scan } from "./io";
+import { fetchText, isFetchRateLimit, system, scan } from "./io";
 import { core, inventoryPath, read, skills } from "./policy";
+
+async function allPrioritizingRateLimit<T extends readonly Promise<unknown>[]>(
+	promises: T,
+): Promise<{ [K in keyof T]: Awaited<T[K]> }> {
+	const settled = await Promise.allSettled(promises);
+	const rateLimit = settled.find(
+		(r): r is PromiseRejectedResult => r.status === "rejected" && isFetchRateLimit(r.reason),
+	);
+	if (rateLimit) throw rateLimit.reason;
+	const first = settled.find((r): r is PromiseRejectedResult => r.status === "rejected");
+	if (first) throw first.reason;
+	return settled.map((r) => (r as PromiseFulfilledResult<unknown>).value) as {
+		[K in keyof T]: Awaited<T[K]>;
+	};
+}
 
 const origin = "https://rolebook.dev";
 const raw = "https://raw.githubusercontent.com/";
@@ -51,15 +66,16 @@ export function docsDigest(folder: string) {
 }
 export async function audit(folder?: string, deadline?: number) {
 	const get = (url: string) => fetchText(url, { errorStyle: "returned", deadline });
-	const [index, alias, full, inventory, manifest, plugin, requirements] = await Promise.all([
-		get(`${origin}/llms.txt`),
-		get(`${origin}/llm.txt`),
-		get(`${origin}/llms-full.txt`),
-		get(`${raw + core}/main/${inventoryPath}`),
-		get(`${raw + core}/main/skills/manifest.json`),
-		get(`${raw + skills}/main/.plugin/plugin.json`),
-		get(`${raw + skills}/main/REQUIREMENTS.json`),
-	] as const);
+	const [index, alias, full, inventory, manifest, plugin, requirements] =
+		await allPrioritizingRateLimit([
+			get(`${origin}/llms.txt`),
+			get(`${origin}/llm.txt`),
+			get(`${origin}/llms-full.txt`),
+			get(`${raw + core}/main/${inventoryPath}`),
+			get(`${raw + core}/main/skills/manifest.json`),
+			get(`${raw + skills}/main/.plugin/plugin.json`),
+			get(`${raw + skills}/main/REQUIREMENTS.json`),
+		] as const);
 	const pages = indexPages(index, alias);
 	const packages: { name: string; latestPublished: string | null }[] =
 		JSON.parse(inventory).packages;
@@ -83,17 +99,23 @@ export async function audit(folder?: string, deadline?: number) {
 	}
 	compare("/llms.txt", index);
 	compare("/llms-full.txt", full);
-	await Promise.all(
+	let failed = false;
+	await allPrioritizingRateLimit(
 		Array.from({ length: 4 }, async () => {
-			for (let path = queue.shift(); path; path = queue.shift()) {
-				const md = await get(`${origin + path}.md`);
-				if (!md.split("\n")[0]?.includes(`(${path})`) || !full.includes(`(${path})`))
-					throw new Error(`Missing guide ${path}`);
-				compare(`${path}.md`, md);
-				const html = await get(origin + path);
-				if (!html.includes(`href="${origin}${path}"`) || !html.includes("<h1"))
-					throw new Error(`Unexpected guide ${path}`);
-				responses.push(md, html);
+			try {
+				for (let path = queue.shift(); path && !failed; path = queue.shift()) {
+					const md = await get(`${origin + path}.md`);
+					if (!md.split("\n")[0]?.includes(`(${path})`) || !full.includes(`(${path})`))
+						throw new Error(`Missing guide ${path}`);
+					compare(`${path}.md`, md);
+					const html = await get(origin + path);
+					if (!html.includes(`href="${origin}${path}"`) || !html.includes("<h1"))
+						throw new Error(`Unexpected guide ${path}`);
+					responses.push(md, html);
+				}
+			} catch (error) {
+				failed = true;
+				throw error;
 			}
 		}),
 	);

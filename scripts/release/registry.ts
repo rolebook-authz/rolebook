@@ -6,7 +6,16 @@ import {
 	type ReleasePlan,
 	type VerifiedArtifact,
 } from "../../.github/scripts/npm-publish";
-import { apiGet, apiGetBinary, command, fetchText, isGhNotFound, scan, system } from "./io";
+import {
+	apiGet,
+	apiGetBinary,
+	command,
+	fetchText,
+	isGhNotFound,
+	isTransientCommandError,
+	scan,
+	system,
+} from "./io";
 import { checkRegistry, checkRun, core, read, requireSha, type Run } from "./policy";
 
 export function versions(plan: ReleasePlan) {
@@ -185,7 +194,10 @@ export async function approvedRun(
 			if (
 				options?.allowInitialNotFound &&
 				!seenRun &&
-				(isGhNotFound(error) || (notFoundAttempt > 0 && system.now() >= notFoundDeadline))
+				(isGhNotFound(error) ||
+					(notFoundAttempt > 0 &&
+						system.now() >= notFoundDeadline &&
+						isTransientCommandError("gh", error)))
 			) {
 				lastNotFoundError = error;
 				const remaining = runDeadline - system.now();

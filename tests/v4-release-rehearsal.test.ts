@@ -1489,8 +1489,6 @@ test("read-only git exit 128 retries transient transport errors, cleans partial 
 				});
 			}
 			expect(existsSync(target)).toBe(false);
-		} else if (tool === "git" && args[0] === "fetch") {
-			expect(options).toMatchObject({ timeout: 60_000, killSignal: "SIGKILL" });
 		}
 		return orig(tool, args, options);
 	}) as typeof system.execFileSync;
@@ -1500,6 +1498,7 @@ test("read-only git exit 128 retries transient transport errors, cleans partial 
 	let fetchAttempts = 0;
 	system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
 		if (tool === "git" && args[0] === "fetch") {
+			expect(options).toMatchObject({ timeout: 60_000, killSignal: "SIGKILL" });
 			fetchAttempts++;
 			throw cmdErr({
 				status: 128,
@@ -1880,6 +1879,30 @@ test("initial post-dispatch 404 grace applies only to publish before first GET",
 	} finally {
 		rmSync(inflightTimeoutDir, { recursive: true, force: true });
 	}
+
+	// A non-transient error (e.g. rate limit) arriving at notFoundDeadline after an earlier 404 is not masked.
+	const inflightRateLimitDir = mkdtempSync(join(tmpdir(), "rolebook-404-ratelimit-"));
+	try {
+		put(inflightRateLimitDir, "release.zip", host.tar);
+		put(inflightRateLimitDir, "digest", `sha256:${sha256Hex(host.tar)}`);
+		let calls = 0;
+		system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+			if (tool === "gh" && args[0] === "api" && args[1]?.endsWith("/runs/10")) {
+				calls++;
+				if (calls === 1) throw cmdErr({ status: 1, stderr: "gh: Not Found (HTTP 404)" });
+				host.time += 60_000;
+				throw cmdErr({ status: 1, stderr: "gh: API rate limit exceeded (HTTP 403)" });
+			}
+			return orig(tool, args, options);
+		}) as typeof system.execFileSync;
+		await expect(
+			approvedRun(inflightRateLimitDir, inflightRateLimitDir, "10", sha, digest(plan), {
+				allowInitialNotFound: true,
+			}),
+		).rejects.toThrow(/Wait for GitHub rate limits to reset/);
+	} finally {
+		rmSync(inflightRateLimitDir, { recursive: true, force: true });
+	}
 });
 
 test("propose polls post-merge transient states without merging twice", async () => {
@@ -2125,4 +2148,46 @@ test("promoteSite fails fast on terminal HTTP 429 from audit()", async () => {
 	expect(discoveryCalls).toBe(1);
 	expect(auditFetchCalls).toBeGreaterThanOrEqual(1);
 	expect(auditFetchCalls).toBeLessThanOrEqual(7);
+});
+
+test("audit preserves terminal 429 precedence over earlier concurrent 404 rejections", async () => {
+	const origFetch = system.fetch;
+	// Initial 7-fetch batch: /llms.txt fails immediately with 404 while /llm.txt fails later with terminal 429.
+	recorded({ skillsBase: mergedSkills });
+	skillsDone();
+	host.heads.set(core, merged);
+	host.heads.set(website, sha);
+	host.merges.set(website, siteMerge1);
+	let discoveryCalls = 0;
+	const orig = host.execute;
+	system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+		if (tool === "bun" && args[0] === "scripts/check-discovery.ts") discoveryCalls++;
+		return orig(tool, args, options);
+	}) as typeof system.execFileSync;
+	system.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+		const url = String(input);
+		if (url === "https://rolebook.dev/llms.txt") return new Response("", { status: 404 });
+		if (url === "https://rolebook.dev/llm.txt") {
+			await Promise.resolve();
+			await Promise.resolve();
+			return new Response("", { status: 429, headers: { "retry-after": "120" } });
+		}
+		return origFetch(input, init);
+	}) as typeof system.fetch;
+	await expect(resume()).rejects.toThrow(/llm\.txt returned 429/);
+	expect(discoveryCalls).toBe(1);
+
+	// Worker 4-batch: initial 7 fetches succeed, then one guide rejects with 404 before another rejects with 429.
+	system.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+		const url = String(input);
+		if (url === "https://rolebook.dev/docs/installation.md")
+			return new Response("", { status: 404 });
+		if (url === "https://rolebook.dev/docs/agents/skills.md") {
+			await Promise.resolve();
+			await Promise.resolve();
+			return new Response("", { status: 429, headers: { "retry-after": "120" } });
+		}
+		return origFetch(input, init);
+	}) as typeof system.fetch;
+	await expect(audit()).rejects.toThrow(/skills\.md returned 429/);
 });
