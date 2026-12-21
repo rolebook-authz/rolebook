@@ -19,6 +19,16 @@ bytes and facts, and the SDK clients only call the service.
 Each still needs qualifying against your real issuer, trust anchors and data. See the
 [deployment responsibilities](/docs/decision-service#deployment-responsibilities).
 
+## Try a private Railway sandbox
+
+The [Railway example](https://github.com/rolebook-authz/rolebook/tree/main/examples/railway-decision-service)
+runs the published Decision Service in one container with a fixed viewer role. Alice can read
+project Atlas but cannot update it. Run the included Docker test locally or follow the guide
+to configure a private Railway service and check readiness with `/readyz`.
+
+The demo token represents one synthetic caller. Replace the verifier and authority provider
+before connecting real data. Railway charges for hosted resources.
+
 ## Run the sidecar
 
 ```ts title="sidecar.ts" group=sidecar
