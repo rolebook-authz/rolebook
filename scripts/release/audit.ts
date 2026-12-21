@@ -1,21 +1,14 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { system, scan } from "./io";
+import { fetchText, system, scan } from "./io";
 import { core, inventoryPath, read, skills } from "./policy";
 
 const origin = "https://rolebook.dev";
 const raw = "https://raw.githubusercontent.com/";
 export const baseline = () => join(system.home(), ".local/state/rolebook-releases/verified.json");
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
-async function get(url: string) {
-	const response = await system.fetch(url, {
-		signal: AbortSignal.timeout(20000),
-		redirect: "error",
-	});
-	if (!response.ok) throw new Error(`${url} returned ${response.status}`);
-	return response.text();
-}
+const get = (url: string) => fetchText(url, { errorStyle: "returned" });
 export function indexPages(index: string, alias: string) {
 	if (index !== alias) throw new Error("LLM index aliases differ");
 	const pages = Array.from(

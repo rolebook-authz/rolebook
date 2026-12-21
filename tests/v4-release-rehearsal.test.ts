@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, expect, test, spyOn } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { NPM_REGISTRY_URL, sha256Hex, sriSha512 } from "../.github/scripts/npm-publish";
 import { audit, baseline, checkOutput } from "../scripts/release/audit";
-import { remote, system } from "../scripts/release/io";
+import { fetchText, remote, system } from "../scripts/release/io";
 import {
 	approvalSummary,
 	core,
@@ -490,6 +490,9 @@ beforeEach(() => {
 		execFileSync: host.execute,
 		fetch: async (url: string) => host.response(url),
 		now: () => host.time,
+		pause: (ms: number) => {
+			host.time += ms;
+		},
 		delay: async (ms: number) => {
 			host.time += ["pending", "wait", "html"].includes(host.fault) ? 7200000 : ms;
 			if (host.time > 10000000) throw new Error("Unexpected retry");
@@ -600,7 +603,7 @@ test("resume advances to a reviewed post-record main commit and rejects runtime 
 	expect(host.calls.indexOf("git restore --source=HEAD --staged --worktree -- .")).toBeLessThan(
 		host.calls.indexOf(`git checkout --quiet --detach ${merged}`),
 	);
-	expect(host.calls).toContain(`gh api repos/${core}/commits/${followup}/pulls`);
+	expect(host.calls).toContain(`gh api repos/${core}/commits/${followup}/pulls -X GET`);
 	expect(host.calls).toContain(`git checkout --quiet --detach ${followup}`);
 	expect(read<{ record: string }>(baseline()).record).toBe(followup);
 	expect(host.pulls.get(skills)?.body).toContain(`Source ${followup}.`);
@@ -1364,4 +1367,467 @@ test("propose rejects an existing promotion on another parent or PR base", async
 	host.heads.set(`parent:${core}`, sha);
 	host.pulls.set(core, { ...host.pulls.get(core), baseRefOid: outside });
 	await expect(submit()).rejects.toThrow(/Promotion PR changed/);
+});
+
+const cmdErr = (extra: Record<string, unknown>) => Object.assign(new Error("cmd failed"), extra);
+
+test("transient gh read drops (including post-build head and ETIMEDOUT) retry without double mutation", async () => {
+	recorded({ skillsBase: mergedSkills });
+	skillsDone();
+	let dropped = 0;
+	let websiteBuilds = 0;
+	const orig = host.execute;
+	system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+		if (tool === "bun" && args[1] === "build") websiteBuilds++;
+		if (
+			tool === "gh" &&
+			args[0] === "api" &&
+			args[1] === `repos/${core}/commits/main` &&
+			websiteBuilds >= 2 &&
+			dropped === 0
+		) {
+			dropped++;
+			throw cmdErr({ status: 1, stderr: "error connecting to api.github.com\n" });
+		}
+		if (
+			tool === "gh" &&
+			args[0] === "api" &&
+			args[1] === `repos/${website}/commits/main` &&
+			dropped === 1
+		) {
+			dropped++;
+			throw cmdErr({ code: "ETIMEDOUT", status: null, stderr: "" });
+		}
+		return orig(tool, args, options);
+	}) as typeof system.execFileSync;
+	await resume();
+	expect(dropped).toBe(2);
+	expect(host.calls.filter((c) => c.startsWith(`gh pr create -R ${website}`))).toHaveLength(1);
+	expect(
+		host.calls.filter((c) => c.startsWith(`gh pr merge https://github.com/${website}/`)),
+	).toHaveLength(1);
+	expect(read<{ record: string; deploy: string }>(baseline())).toMatchObject({
+		record: merged,
+		deploy: siteMerge1,
+	});
+	expect(existsSync(`${baseline()}.tmp`)).toBe(false);
+});
+
+test("exhausted gh read retries preserve stderr and leave verified.json untouched", async () => {
+	recorded({ skillsBase: mergedSkills });
+	skillsDone();
+	put(dirname(baseline()), "verified.json", {
+		record: "old",
+		deploy: "old",
+		bundle: "old",
+		fingerprint: "old",
+	});
+	let attempts = 0;
+	const orig = host.execute;
+	system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+		if (tool === "gh" && args[0] === "api" && args[1] === `repos/${website}/commits/main`) {
+			attempts++;
+			throw cmdErr({ status: 1, stderr: "dial tcp 140.82.121.5:443: i/o timeout" });
+		}
+		return orig(tool, args, options);
+	}) as typeof system.execFileSync;
+	await expect(resume()).rejects.toThrow(/dial tcp 140\.82\.121\.5:443: i\/o timeout/);
+	expect(attempts).toBe(6);
+	expect(read<{ record: string }>(baseline()).record).toBe("old");
+});
+
+test("binary artifact download retries Buffer stderr and rejects auth errors immediately", () => {
+	const dir = host.home;
+	let attempts = 0;
+	const orig = host.execute;
+	system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+		if (tool === "gh" && args[1]?.endsWith("/zip")) {
+			attempts++;
+			if (attempts === 1)
+				throw cmdErr({
+					status: 1,
+					stderr: Buffer.from("dial tcp 140.82.121.5:443: i/o timeout"),
+				});
+		}
+		return orig(tool, args, options);
+	}) as typeof system.execFileSync;
+	expect(cacheArtifact(dir, "/runs/10")).toBe(true);
+	expect(attempts).toBe(2);
+
+	const authDir = mkdtempSync(join(tmpdir(), "rolebook-auth-"));
+	try {
+		attempts = 0;
+		system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+			if (tool === "gh" && args[1]?.endsWith("/zip")) {
+				attempts++;
+				throw cmdErr({ status: 4, stderr: Buffer.from("gh: authentication required") });
+			}
+			return orig(tool, args, options);
+		}) as typeof system.execFileSync;
+		expect(() => cacheArtifact(authDir, "/runs/10")).toThrow(/authentication required/);
+		expect(attempts).toBe(1);
+	} finally {
+		rmSync(authDir, { recursive: true, force: true });
+	}
+});
+
+test("read-only git exit 128 retries transient transport errors, cleans partial clone, and fails permanent errors", () => {
+	const target = join(host.home, "rolebook");
+	let cloneAttempts = 0;
+	const orig = host.execute;
+	system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+		if (tool === "git" && args[0] === "clone") {
+			cloneAttempts++;
+			if (cloneAttempts === 1) {
+				mkdirSync(target, { recursive: true });
+				put(target, "partial", "incomplete");
+				throw cmdErr({
+					status: 128,
+					stderr:
+						"fatal: unable to access 'https://github.com/rolebook-authz/rolebook.git/': Could not resolve host: github.com",
+				});
+			}
+			expect(existsSync(target)).toBe(false);
+		}
+		return orig(tool, args, options);
+	}) as typeof system.execFileSync;
+	expect(clone(host.home, core, sha)).toBe(target);
+	expect(cloneAttempts).toBe(2);
+
+	let fetchAttempts = 0;
+	system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+		if (tool === "git" && args[0] === "fetch") {
+			fetchAttempts++;
+			throw cmdErr({
+				status: 128,
+				stderr: "fatal: repository 'https://github.com/rolebook-authz/rolebook.git/' not found",
+			});
+		}
+		return orig(tool, args, options);
+	}) as typeof system.execFileSync;
+	host.heads.set(core, merged);
+	expect(() => onMain(target, core, sha)).toThrow(/not found/);
+	expect(fetchAttempts).toBe(1);
+});
+
+test("gh rate limits and mutations never auto-retry", async () => {
+	const orig = host.execute;
+	let rateAttempts = 0;
+	system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+		if (tool === "gh" && args[0] === "api" && args[1] === `repos/${core}/commits/main`) {
+			rateAttempts++;
+			throw cmdErr({ status: 1, stderr: "gh: API rate limit exceeded (HTTP 403)" });
+		}
+		return orig(tool, args, options);
+	}) as typeof system.execFileSync;
+	expect(() => unchanged(core, sha)).toThrow(/Wait for GitHub rate limits to reset/);
+	expect(rateAttempts).toBe(1);
+
+	let dispatchAttempts = 0;
+	system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+		if (tool === "gh" && args[0] === "workflow") {
+			dispatchAttempts++;
+			throw cmdErr({ status: 1, stderr: "error connecting to api.github.com" });
+		}
+		return orig(tool, args, options);
+	}) as typeof system.execFileSync;
+	await expect(main(["publish", sha])).rejects.toThrow(/cmd failed/);
+	expect(dispatchAttempts).toBe(1);
+
+	let pushAttempts = 0;
+	system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+		if (tool === "git" && args[0] === "push") {
+			pushAttempts++;
+			throw cmdErr({ status: 128, stderr: "fatal: Could not resolve host: github.com" });
+		}
+		return orig(tool, args, options);
+	}) as typeof system.execFileSync;
+	expect(() => tag(join(host.home, "rolebook-skills"), skills, "v1", sha)).toThrow(/cmd failed/);
+	expect(pushAttempts).toBe(1);
+});
+
+test("fetch retries transient 503 and mid-body reset, never redirect or SyntaxError", async () => {
+	let attempts = 0;
+	system.fetch = (async () => {
+		attempts++;
+		if (attempts === 1) return new Response("", { status: 503 });
+		if (attempts === 2)
+			return {
+				ok: true,
+				status: 200,
+				headers: new Headers(),
+				text: async () => {
+					throw Object.assign(new Error("reset"), { code: "ECONNRESET" });
+				},
+			} as unknown as Response;
+		return new Response("ok", { status: 200 });
+	}) as unknown as typeof system.fetch;
+	expect(await fetchText("https://rolebook.dev/llms.txt")).toBe("ok");
+	expect(attempts).toBe(3);
+
+	attempts = 0;
+	system.fetch = (async () => {
+		attempts++;
+		throw new TypeError("fetch failed: redirect mode is set to error");
+	}) as unknown as typeof system.fetch;
+	await expect(fetchText("https://rolebook.dev/llms.txt")).rejects.toThrow(/redirect/);
+	expect(attempts).toBe(1);
+
+	attempts = 0;
+	system.fetch = (async () => {
+		attempts++;
+		return new Response("not-json", { status: 200 });
+	}) as unknown as typeof system.fetch;
+	const { fetchJson } = await import("../scripts/release/registry");
+	await expect(fetchJson("https://registry.npmjs.org/@rolebook/core/latest")).rejects.toThrow(
+		SyntaxError,
+	);
+	expect(attempts).toBe(1);
+});
+
+test("initial post-dispatch 404 grace applies only to publish before first GET", async () => {
+	const dir = host.home;
+	host.release(dir);
+	put(dir, "release.zip", host.tar);
+	put(dir, "digest", `sha256:${sha256Hex(host.tar)}`);
+	const orig = host.execute;
+	let runCalls = 0;
+	system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+		if (tool === "gh" && args[0] === "api" && args[1]?.endsWith("/runs/10")) {
+			runCalls++;
+			if (runCalls <= 2) throw cmdErr({ status: 1, stderr: "gh: Not Found (HTTP 404)" });
+			host.published = true;
+			return JSON.stringify(run);
+		}
+		return orig(tool, args, options);
+	}) as typeof system.execFileSync;
+	await expect(
+		approvedRun(dir, dir, "10", sha, digest(plan), { allowInitialNotFound: true }),
+	).resolves.toMatchObject({ date: "2026-01-10" });
+	expect(runCalls).toBe(3);
+
+	// Disabled on resume.
+	runCalls = 0;
+	await expect(approvedRun(dir, dir, "10", sha, digest(plan))).rejects.toThrow(/HTTP 404/);
+	expect(runCalls).toBe(1);
+
+	// Disabled permanently after first successful GET.
+	runCalls = 0;
+	const postSeenDir = mkdtempSync(join(tmpdir(), "rolebook-post-seen-"));
+	try {
+		put(postSeenDir, "release.zip", host.tar);
+		put(postSeenDir, "digest", `sha256:${sha256Hex(host.tar)}`);
+		system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+			if (tool === "gh" && args[0] === "api" && args[1]?.endsWith("/runs/10")) {
+				runCalls++;
+				if (runCalls === 1) return JSON.stringify({ ...run, conclusion: null });
+				throw cmdErr({ status: 1, stderr: "gh: Not Found (HTTP 404)" });
+			}
+			return orig(tool, args, options);
+		}) as typeof system.execFileSync;
+		await expect(
+			approvedRun(postSeenDir, postSeenDir, "10", sha, digest(plan), {
+				allowInitialNotFound: true,
+			}),
+		).rejects.toThrow(/HTTP 404/);
+		expect(runCalls).toBe(2);
+	} finally {
+		rmSync(postSeenDir, { recursive: true, force: true });
+	}
+
+	// Never applied to /approvals.
+	const approvalsDir = mkdtempSync(join(tmpdir(), "rolebook-approvals-404-"));
+	try {
+		put(approvalsDir, "release.zip", host.tar);
+		put(approvalsDir, "digest", `sha256:${sha256Hex(host.tar)}`);
+		let approvalCalls = 0;
+		system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+			if (tool === "gh" && args[0] === "api" && args[1]?.endsWith("/runs/10"))
+				return JSON.stringify(run);
+			if (tool === "gh" && args[0] === "api" && args[1]?.endsWith("/approvals")) {
+				approvalCalls++;
+				throw cmdErr({ status: 1, stderr: "gh: Not Found (HTTP 404)" });
+			}
+			return orig(tool, args, options);
+		}) as typeof system.execFileSync;
+		await expect(
+			approvedRun(approvalsDir, approvalsDir, "10", sha, digest(plan), {
+				allowInitialNotFound: true,
+			}),
+		).rejects.toThrow(/HTTP 404/);
+		expect(approvalCalls).toBe(1);
+	} finally {
+		rmSync(approvalsDir, { recursive: true, force: true });
+	}
+
+	// Rejects mismatched run.id even after initial 404.
+	const wrongIdDir = mkdtempSync(join(tmpdir(), "rolebook-wrong-id-"));
+	try {
+		put(wrongIdDir, "release.zip", host.tar);
+		put(wrongIdDir, "digest", `sha256:${sha256Hex(host.tar)}`);
+		runCalls = 0;
+		system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+			if (tool === "gh" && args[0] === "api" && args[1]?.endsWith("/runs/10")) {
+				runCalls++;
+				if (runCalls === 1) throw cmdErr({ status: 1, stderr: "gh: Not Found (HTTP 404)" });
+				return JSON.stringify({ ...run, id: 99, conclusion: null });
+			}
+			return orig(tool, args, options);
+		}) as typeof system.execFileSync;
+		await expect(
+			approvedRun(wrongIdDir, wrongIdDir, "10", sha, digest(plan), {
+				allowInitialNotFound: true,
+			}),
+		).rejects.toThrow(/Expected a successful live npm workflow/);
+		expect(runCalls).toBe(2);
+	} finally {
+		rmSync(wrongIdDir, { recursive: true, force: true });
+	}
+});
+
+test("propose polls post-merge transient states without merging twice", async () => {
+	const dir = join(host.home, "rolebook");
+	const orig = host.execute;
+	let viewCount = 0;
+	let mergeCalls = 0;
+	let mergedOnce = false;
+	system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+		if (tool === "gh" && args[0] === "pr" && args[1] === "merge") {
+			mergeCalls++;
+			mergedOnce = true;
+			return "";
+		}
+		if (tool === "gh" && args[0] === "pr" && args[1] === "view" && mergedOnce) {
+			viewCount++;
+			const pr = host.pulls.get(core);
+			if (viewCount === 1)
+				return JSON.stringify({
+					...pr,
+					state: "OPEN",
+					mergeStateStatus: "BEHIND",
+					baseRefOid: tip,
+				});
+			if (viewCount === 2) return JSON.stringify({ ...pr, state: "MERGED", mergeCommit: null });
+			host.heads.set(core, merged);
+			return JSON.stringify({ ...pr, state: "MERGED", mergeCommit: { oid: merged } });
+		}
+		return orig(tool, args, options);
+	}) as typeof system.execFileSync;
+	expect(await propose(dir, core, sha, "release/test", "Record", "Guide")).toBe(merged);
+	expect(mergeCalls).toBe(1);
+	expect(viewCount).toBe(3);
+
+	// Ambiguous transport failure on merge: detects committed merge via read-only poll without retrying merge.
+	host.pulls.clear();
+	host.heads.set(core, sha);
+	mergeCalls = 0;
+	mergedOnce = false;
+	system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+		if (tool === "gh" && args[0] === "pr" && args[1] === "merge") {
+			mergeCalls++;
+			mergedOnce = true;
+			host.heads.set(core, merged);
+			host.pulls.set(core, {
+				...host.pulls.get(core),
+				state: "MERGED",
+				mergeCommit: { oid: merged },
+			});
+			throw cmdErr({ status: 1, stderr: "error connecting to api.github.com" });
+		}
+		return orig(tool, args, options);
+	}) as typeof system.execFileSync;
+	expect(await propose(dir, core, sha, "release/test", "Record", "Guide")).toBe(merged);
+	expect(mergeCalls).toBe(1);
+
+	// Ambiguous transport failure when PR stays OPEN rethrows original error after poll window.
+	host.pulls.clear();
+	host.heads.set(core, sha);
+	mergeCalls = 0;
+	system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+		if (tool === "gh" && args[0] === "pr" && args[1] === "merge") {
+			mergeCalls++;
+			throw cmdErr({ status: 1, stderr: "dial tcp 140.82.121.5:443: i/o timeout" });
+		}
+		return orig(tool, args, options);
+	}) as typeof system.execFileSync;
+	await expect(propose(dir, core, sha, "release/test", "Record", "Guide")).rejects.toThrow(
+		/dial tcp 140\.82\.121\.5:443: i\/o timeout/,
+	);
+	expect(mergeCalls).toBe(1);
+
+	// Non-transient merge failure fails immediately with zero post-merge polling.
+	host.pulls.clear();
+	host.heads.set(core, sha);
+	let postMergeViews = 0;
+	mergeCalls = 0;
+	system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+		if (tool === "gh" && args[0] === "pr" && args[1] === "merge") {
+			mergeCalls++;
+			throw cmdErr({ status: 1, stderr: "gh: GraphQL: Pull request is not mergeable" });
+		}
+		if (tool === "gh" && args[0] === "pr" && args[1] === "view" && mergeCalls > 0) postMergeViews++;
+		return orig(tool, args, options);
+	}) as typeof system.execFileSync;
+	await expect(propose(dir, core, sha, "release/test", "Record", "Guide")).rejects.toThrow(
+		/not mergeable/,
+	);
+	expect(mergeCalls).toBe(1);
+	expect(postMergeViews).toBe(0);
+});
+
+test("promoteSite retries transient stale edge content, fails fast on moved main, and consolidates saved siteRecord", async () => {
+	// Stale edge content recovers on second check and writes verified.json atomically.
+	const oldFollowup = "6".repeat(40);
+	const newMain = "7".repeat(40);
+	recorded({
+		skillsBase: mergedSkills,
+		siteBase: siteMerge1,
+		siteRecord: oldFollowup,
+		siteMerge: siteMerge1,
+	});
+	skillsDone();
+	host.pins.set(siteMerge1, merged);
+	host.heads.set(website, siteMerge1);
+	host.heads.set(core, newMain);
+	host.merges.set(website, siteMerge2);
+	let liveChecks = 0;
+	const orig = host.execute;
+	system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+		if (tool === "bun" && args[1] === "verify:release-content") {
+			liveChecks++;
+			if (liveChecks === 1) throw new Error("stale edge");
+		}
+		return orig(tool, args, options);
+	}) as typeof system.execFileSync;
+	await resume();
+	expect(liveChecks).toBe(2);
+	expect(host.calls.filter((c) => c.startsWith("gh workflow"))).toHaveLength(0);
+	expect(host.calls.filter((c) => c.startsWith(`gh pr create -R ${skills}`))).toHaveLength(0);
+	expect(host.pulls.get(website)).toMatchObject({
+		headRefName: `release/docs-${newMain}`,
+		baseRefOid: siteMerge1,
+		state: "MERGED",
+	});
+	expect(read<{ record: string; deploy: string }>(baseline())).toMatchObject({
+		record: newMain,
+		deploy: siteMerge2,
+	});
+	expect(existsSync(`${baseline()}.tmp`)).toBe(false);
+
+	// Moved main after live checks succeeds fails fast without spinning the 10-minute loop.
+	recorded({ skillsBase: mergedSkills });
+	skillsDone();
+	host.heads.set(core, merged);
+	host.heads.set(website, sha);
+	host.merges.set(website, siteMerge1);
+	let movedAfterLive = 0;
+	system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+		if (tool === "bun" && args[1] === "verify:release-content") {
+			movedAfterLive++;
+			host.heads.set(website, movedSite);
+		}
+		return orig(tool, args, options);
+	}) as typeof system.execFileSync;
+	await expect(resume()).rejects.toThrow(/rolebook-website main moved/);
+	expect(movedAfterLive).toBe(1);
 });

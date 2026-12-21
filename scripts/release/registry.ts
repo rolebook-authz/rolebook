@@ -6,7 +6,7 @@ import {
 	type ReleasePlan,
 	type VerifiedArtifact,
 } from "../../.github/scripts/npm-publish";
-import { system, api, command, gh, scan } from "./io";
+import { apiGet, apiGetBinary, command, fetchText, isGhNotFound, scan, system } from "./io";
 import { checkRegistry, checkRun, core, read, requireSha, type Run } from "./policy";
 
 export function versions(plan: ReleasePlan) {
@@ -19,12 +19,7 @@ export function digest(plan: ReleasePlan) {
 	return sha256Hex(Buffer.from(versions(plan)));
 }
 export async function fetchJson(url: string) {
-	const response = await system.fetch(url, {
-		signal: AbortSignal.timeout(20000),
-		redirect: "error",
-	});
-	if (!response.ok) throw new Error(`${url} HTTP ${response.status}`);
-	return response.json();
+	return JSON.parse(await fetchText(url, { errorStyle: "http" }));
 }
 type Statement = {
 	subject: { digest: { sha512: string } }[];
@@ -90,25 +85,21 @@ export async function verifyRegistry(dir: string, sha: string, id: string) {
 	}
 }
 
-export function cacheArtifact(state: string, runPath: string) {
+export function cacheArtifact(state: string, runPath: string, deadline?: number) {
 	const zip = join(state, "release.zip");
 	const receipt = join(state, "digest");
 	if (!existsSync(zip)) {
-		const { artifacts } = api<{
+		const { artifacts } = apiGet<{
 			artifacts: { id: number; name: string; digest: string; expired: boolean }[];
-		}>(`${runPath}/artifacts`);
+		}>(`${runPath}/artifacts`, { deadline });
 		const found = artifacts.filter((a) => a.name === "npm-release-prep");
 		if (!found.length) return false;
 		const item = found[0];
 		if (!item || found.length !== 1 || item.expired || !item.digest.startsWith("sha256:"))
 			throw new Error("Missing or ambiguous release artifact. Reconcile manually.");
+		const bytes = apiGetBinary(`repos/${core}/actions/artifacts/${item.id}/zip`, { deadline });
 		const part = `${zip}.part`;
-		writeFileSync(
-			part,
-			system.execFileSync("gh", ["api", `repos/${core}/actions/artifacts/${item.id}/zip`], {
-				maxBuffer: 128 * 1024 * 1024,
-			}),
-		);
+		writeFileSync(part, bytes);
 		if (`sha256:${sha256Hex(readFileSync(part))}` !== item.digest)
 			throw new Error("Artifact download digest mismatch");
 		writeFileSync(receipt, item.digest);
@@ -136,18 +127,14 @@ export function recoverRun(runs: (Run & { id: number })[], sha: string) {
 	const match = matches[0];
 	if (!match)
 		throw new Error(
-			"No matching dispatch found. Verify Actions and npm before archiving the candidate as described in docs/RELEASING.md.",
+			"No matching dispatch found. If it was just dispatched, wait briefly and retry resume; otherwise verify Actions and npm before archiving the candidate as described in docs/RELEASING.md.",
 		);
 	return String(match.id);
 }
 export function lookupRun(sha: string) {
-	const pages: { workflow_runs: (Run & { id: number })[] }[] = JSON.parse(
-		gh(
-			"api",
-			"--paginate",
-			"--slurp",
-			`repos/${core}/actions/workflows/npm-publish.yml/runs?head_sha=${requireSha(sha)}&event=workflow_dispatch&per_page=100`,
-		),
+	const pages = apiGet<{ workflow_runs: (Run & { id: number })[] }[]>(
+		`repos/${core}/actions/workflows/npm-publish.yml/runs?head_sha=${requireSha(sha)}&event=workflow_dispatch&per_page=100`,
+		{ paginate: true },
 	);
 	return recoverRun(
 		pages.flatMap((page) => page.workflow_runs),
@@ -171,16 +158,38 @@ export async function approvedRun(
 	id: string,
 	sha: string,
 	expected: string,
+	options?: { allowInitialNotFound?: boolean },
 ) {
 	if (!/^[1-9]\d+$/.test(id)) throw new Error("Expected a workflow run ID");
 	const runPath = `repos/${core}/actions/runs/${id}`;
 	const dir = join(tmp, "artifacts");
 	const deadline = system.now() + 90 * 60 * 1000;
+	const notFoundDelays = [2000, 3000, 5000];
+	const notFoundDeadline = options?.allowInitialNotFound ? system.now() + 60_000 : 0;
+	let seenRun = false;
+	let notFoundAttempt = 0;
 	console.log("Checking the GitHub release archive. Wait for verification before approving.");
 	while (system.now() < deadline) {
-		const run = api<Run>(runPath);
-		checkRun(run, sha, true);
-		if (!existsSync(dir) && cacheArtifact(state, runPath)) {
+		let run: Run;
+		try {
+			run = apiGet<Run>(runPath, { deadline });
+		} catch (error) {
+			if (options?.allowInitialNotFound && !seenRun && isGhNotFound(error)) {
+				const remaining = Math.min(notFoundDeadline, deadline) - system.now();
+				if (remaining <= 0)
+					throw new Error(
+						`Dispatched workflow run ${id} was not visible within 60s. Wait briefly and run resume ${sha}.`,
+						{ cause: error },
+					);
+				const wait = notFoundDelays[Math.min(notFoundAttempt++, notFoundDelays.length - 1)] ?? 5000;
+				await system.delay(Math.min(wait, remaining));
+				continue;
+			}
+			throw error;
+		}
+		seenRun = true;
+		checkRun(run, sha, id, true);
+		if (!existsSync(dir) && cacheArtifact(state, runPath, deadline)) {
 			mkdirSync(dir);
 			const zip = join(state, "release.zip");
 			const entries = command(dir, ["unzip", "-Z1", zip]).split("\n");
@@ -197,11 +206,12 @@ export async function approvedRun(
 				);
 		}
 		if (run.conclusion) {
-			checkRun(run, sha);
+			checkRun(run, sha, id);
 			if (!existsSync(dir))
 				throw new Error("Missing release archive. Check the original run and artifact retention.");
-			const approvals = api<{ state: string; environments: { name: string }[] }[]>(
+			const approvals = apiGet<{ state: string; environments: { name: string }[] }[]>(
 				`${runPath}/approvals`,
+				{ deadline },
 			);
 			if (
 				!approvals.some(

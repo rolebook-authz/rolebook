@@ -3,7 +3,13 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { indexPages } from "../scripts/release/audit";
-import { scan } from "../scripts/release/io";
+import {
+	cleanEnv,
+	isGhNotFound,
+	isGhRateLimit,
+	isTransientCommandError,
+	scan,
+} from "../scripts/release/io";
 import {
 	approvalSummary,
 	checkRegistry,
@@ -22,6 +28,7 @@ import { ready, reviewed } from "../scripts/release/repositories";
 
 const sha = "a".repeat(40);
 const run = {
+	id: 10,
 	repository: { full_name: core },
 	head_branch: "main",
 	head_sha: sha,
@@ -41,8 +48,12 @@ const plan = {
 const artifact = { name, version: "1.1.0", integrity: "sha512-AQ==", sha256: "", tarballPath: "" };
 
 test("refuse unexpected or incomplete run identity, including dry runs", () => {
-	checkRun(run, sha);
+	checkRun(run, sha, "10");
 	for (const delta of [
+		{ id: 11 },
+		{ id: "10" as unknown as number },
+		{ id: 10.5 },
+		{ id: Number.NaN },
 		{ head_branch: "next" },
 		{ head_sha: "b".repeat(40) },
 		{ event: "push" },
@@ -52,7 +63,9 @@ test("refuse unexpected or incomplete run identity, including dry runs", () => {
 		{ conclusion: "failure" },
 		{ conclusion: null },
 	])
-		expect(() => checkRun({ ...run, ...delta }, sha)).toThrow();
+		expect(() => checkRun({ ...run, ...delta }, sha, "10")).toThrow();
+	expect(() => checkRun(run, sha, "010")).toThrow();
+	expect(() => checkRun(run, sha, "10 ")).toThrow();
 	expect(() => requireSha("main")).toThrow();
 	expect(digest(plan)).not.toBe(digest({ ...plan, releases: [] }));
 	expect(approvalSummary(plan)).toContain("| @rolebook/core | 1.0.0 | 1.1.0 | minor |");
@@ -284,8 +297,8 @@ test("recover exactly one live dispatch and never guess from an unrelated or amb
 		/No matching/,
 	);
 	expect(() => recoverRun([candidate, { ...candidate, id: 11 }], sha)).toThrow(/Ambiguous/);
-	checkRun(candidate, sha, true);
-	expect(() => checkRun(candidate, sha)).toThrow();
+	checkRun(candidate, sha, "10", true);
+	expect(() => checkRun(candidate, sha, "10")).toThrow();
 });
 
 test("reject ambiguous release archives and never prompt for approval after a digest failure", () => {
@@ -347,4 +360,97 @@ esac`,
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("classify transient vs permanent gh and git command failures strictly", () => {
+	const err = (extra: Record<string, unknown>) => Object.assign(new Error("cmd failed"), extra);
+	// gh transient cases
+	expect(isTransientCommandError("gh", err({ code: "ETIMEDOUT", status: null, stderr: "" }))).toBe(
+		true,
+	);
+	expect(
+		isTransientCommandError(
+			"gh",
+			err({ status: 1, stderr: "error connecting to api.github.com\n" }),
+		),
+	).toBe(true);
+	expect(
+		isTransientCommandError(
+			"gh",
+			err({ status: 1, stderr: Buffer.from("dial tcp 140.82.121.5:443: i/o timeout") }),
+		),
+	).toBe(true);
+	expect(isTransientCommandError("gh", err({ status: 1, stderr: "gh: HTTP 502\n" }))).toBe(true);
+	expect(
+		isTransientCommandError("gh", err({ status: 1, stderr: "gh: Bad Gateway (HTTP 502)\n" })),
+	).toBe(true);
+	expect(isTransientCommandError("gh", err({ status: 1, stderr: "tls handshake timeout" }))).toBe(
+		true,
+	);
+	// gh non-transient cases (negative-first exclusions, wrong exit codes, spawn errors, URLs)
+	for (const sample of [
+		{ code: "ENOENT", status: null, stderr: "error connecting to api.github.com" },
+		{ status: 2, stderr: "error connecting to api.github.com" },
+		{ status: 4, stderr: "error connecting to api.github.com" },
+		{ status: 8, stderr: "error connecting to api.github.com" },
+		{ status: 128, stderr: "dial tcp 140.82.121.5:443: i/o timeout" },
+		{ status: 1, stderr: "" },
+		{ status: 1, stderr: "gh: Not Found (HTTP 404)" },
+		{ status: 1, stderr: "gh: HTTP 403 rate limit exceeded" },
+		{ status: 1, stderr: "gh: HTTP 429 API rate limit exceeded" },
+		{ status: 1, stderr: "gh: HTTP 422 timeout field invalid" },
+		{ status: 1, stderr: "GraphQL: timeout talking to backend" },
+		{ status: 1, stderr: "x509: certificate signed by unknown authority" },
+		{ status: 1, stderr: "tls: failed to verify certificate" },
+		{ status: 1, stderr: "gh: Bad Request https://api.github.com/actions/runs/5021234" },
+		{ status: 1, stderr: "unknown failure" },
+	])
+		expect(isTransientCommandError("gh", err(sample))).toBe(false);
+	// git exit 128: transient vs permanent
+	expect(
+		isTransientCommandError(
+			"git",
+			err({
+				status: 128,
+				stderr:
+					"fatal: unable to access 'https://github.com/a/b.git/': Could not resolve host: github.com",
+			}),
+		),
+	).toBe(true);
+	expect(
+		isTransientCommandError(
+			"git",
+			err({
+				status: 128,
+				stderr:
+					"fatal: unable to access 'https://github.com/a/b.git/': Failed to connect to github.com port 443: Connection timed out",
+			}),
+		),
+	).toBe(true);
+	for (const stderr of [
+		"fatal: repository 'https://github.com/a/b.git/' not found",
+		"fatal: bad revision 'deadbeef'",
+		"fatal: Authentication failed for 'https://github.com/a/b.git/'",
+		"fatal: unable to access 'https://github.com/a/b.git/': SSL certificate problem: self-signed certificate",
+	])
+		expect(isTransientCommandError("git", err({ status: 128, stderr }))).toBe(false);
+	// Helpers
+	expect(isGhNotFound(err({ status: 1, stderr: "gh: Not Found (HTTP 404)" }))).toBe(true);
+	expect(isGhNotFound(err({ status: 1, stderr: "gh: HTTP 502" }))).toBe(false);
+	expect(isGhNotFound(err({ status: 4, stderr: "gh: Not Found (HTTP 404)" }))).toBe(false);
+	expect(isGhRateLimit(err({ status: 1, stderr: "gh: API rate limit exceeded (HTTP 403)" }))).toBe(
+		true,
+	);
+	expect(isGhRateLimit(err({ status: 1, stderr: "gh: Not Found (HTTP 404)" }))).toBe(false);
+	const env = cleanEnv({ GH_DEBUG: "api", DEBUG: "1", CLICOLOR_FORCE: "1", KEEP: "yes" });
+	expect(env.GH_DEBUG).toBeUndefined();
+	expect(env.DEBUG).toBeUndefined();
+	expect(env.CLICOLOR_FORCE).toBeUndefined();
+	expect(env.KEEP).toBe("yes");
+	expect(env.GH_PROMPT_DISABLED).toBe("1");
+	expect(env.GIT_TERMINAL_PROMPT).toBe("0");
+	expect(env.GH_NO_UPDATE_NOTIFIER).toBe("1");
+	expect(env.GH_SPINNER_DISABLED).toBe("1");
+	expect(env.NO_COLOR).toBe("1");
+	expect(env.CLICOLOR).toBe("0");
 });

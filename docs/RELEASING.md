@@ -100,6 +100,18 @@ GitHub retains the archive for seven days. If both copies are gone, reconcile ma
 The `active` directory prevents simultaneous promotion on the same machine. If a process was
 killed, confirm it exited before removing the empty lock directory. A timeout is resumable.
 
+Read-only GitHub, Git, npm registry, and live audit requests automatically retry a bounded number
+of times on recognized transient transport errors, timeouts, and HTTP 500/502/503/504 responses.
+Mutating commands (`gh workflow run`, `gh pr create`, `gh pr merge`, `git commit`, `git tag`,
+`git push`, and npm publication) never auto-retry. Immediately after a new dispatch, the command
+waits up to 60 seconds for the returned workflow run ID to become visible; if `resume` reports no
+matching dispatch right after dispatch, wait briefly and retry `resume` before archiving.
+GitHub CLI rate-limit responses fail immediately without short retries so the maintainer can wait
+for the reset window and run `resume`. After `gh pr merge` succeeds (or fails with a transient
+transport error), the command confirms the merged state by polling read-only without submitting a
+second merge. The final `verified.json` baseline is replaced atomically only after live checks
+and repository guards succeed.
+
 #### Moved release bases
 
 Resume refuses a base it cannot verify. Fix the cause, then resume again.
