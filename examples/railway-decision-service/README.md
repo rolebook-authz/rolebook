@@ -21,42 +21,65 @@ malformed tokens. It then generates a fresh token, uses a read-only container wi
 networking disabled except for loopback, checks a nondefault port and removes the container.
 No ports are published. The last line should say "Read allowed, update denied. Health and caller checks passed."
 
-## Configure the source service
+## Create an unpublished Railway template
 
-1. In a new Railway project, connect the Rolebook GitHub repository at a revision containing
-   this example. Set **Root Directory** to `/examples/railway-decision-service` and
-   **Config File** to `/examples/railway-decision-service/railway.json`. The latter
-   is relative to the repository even with a service root. The Dockerfile installs only the
-   pinned npm packages from this directory. The image runs as a non-root user.
-2. Keep the service private with no public domain or TCP proxy. Set `PORT` to `8080`.
-   Set `ROLEBOOK_DEMO_TOKEN` to a new 64-character lowercase hex secret generated
-   with `openssl rand -hex 32`. Keep it out of the repo, template defaults and logs.
-3. Deploy. Railway checks `/readyz` for up to 60 seconds. In the service shell,
-   run `node /app/smoke.mjs`. It reads the token from the environment, uses loopback
-   and checks both health endpoints, rejected callers and the two decisions.
-4. To try the request from a sibling service, use the private hostname on port 8080.
-   Pass the demo token through a service variable reference. See [smoke.mjs](./smoke.mjs)
-   for the exact headers and request body. Only send the token to this service.
+First check that the [example on main](https://github.com/rolebook-authz/rolebook/tree/main/examples/railway-decision-service)
+contains the Dockerfile. Wait until the example has merged before creating a reusable
+template. A pull request branch can disappear after merge.
 
-## Generate the template
+1. Open [Workspace Templates](https://railway.com/workspace/templates), choose **New Template**,
+   then **Add New** and select a GitHub repository. Use
+   `https://github.com/rolebook-authz/rolebook/tree/main` as the source.
+2. Name the service `rolebook-decisions`. Set **Root Directory** to
+   `/examples/railway-decision-service`. Railway detects the Dockerfile there.
+   Keep public networking off, with no HTTP domain or TCP proxy.
+3. Set `PORT` to `8080`. For `ROLEBOOK_DEMO_TOKEN`, paste the expression below as
+   the value so each installation generates its own 64-character lowercase hex token.
+   Never save a real token in the template, repository or logs.
 
-Generate an unpublished template from that isolated project. With Railway CLI 5.78.0,
-use `railway templates create --project <project-id> --environment <environment-id>`.
-In the template editor check the source branch, root, config path, port and private networking.
-Replace the source token with this Railway template expression before sharing any draft:
+   ```text
+   ${{secret(64, "abcdef0123456789")}}
+   ```
 
-```text
-${{secret(64, "abcdef0123456789")}}
-```
+4. In the template's service settings, set the health check path to `/readyz` with
+   a 60-second timeout and the restart policy to **On Failure** with 3 retries.
+   If a setting is unavailable in the editor, document it as a manual step and set it
+   on each installed service. New services cannot use [legacy Config as Code](https://docs.railway.com/infrastructure-as-code).
+5. Choose **Create Template** and leave it unpublished. Reopen the draft and check the
+   branch, root, variables, deployment settings and private networking. Confirm that
+   there are no copied credentials or references to another project.
 
-Describe the variable as "Private demo bearer token, generated separately for every installation".
-Check there are no other credentials, project references or public domains. Deploy the draft
-into a clean project and run the smoke test again. Check that installations have independent
-tokens without printing them. Remove disposable resources to stop ongoing usage charges.
+The [standalone editor](https://docs.railway.com/templates/create) needs no source project.
+If generating from an existing project instead, check the project member's GitHub access
+and [deployment trigger](https://docs.railway.com/deployments/github-autodeploys) first.
+A successful deployment from a public repository alone does not establish that
+`railway templates create` can generate a draft.
+
+## Verify the saved draft
+
+Deploy the saved template into two disposable projects from the Railway dashboard.
+Hosting is metered even when the demo has no traffic.
+
+- In each installation, verify the root directory, port, health check, restart settings
+  and absence of public networking. Check Railway's deployment status separately.
+  Calling `/readyz` yourself cannot verify that Railway used it as a deployment check.
+- Once each deployment succeeds, run `node /app/smoke.mjs` in its service shell.
+  Expect `Read allowed, update denied. Health and caller checks passed.` on both.
+- To compare tokens without displaying them, run this command in each service shell.
+  The two fingerprints must differ. The service validates the token format at startup.
+
+  ```sh
+  node -e 'console.log(require("node:crypto").createHash("sha256").update(process.env.ROLEBOOK_DEMO_TOKEN).digest("hex").slice(0, 16))'
+  ```
+
+- Remove both disposable projects after testing and confirm cleanup in Railway.
+
+To try a request from a sibling service, use the private hostname on port 8080.
+Pass the demo token through a service variable reference. See [smoke.mjs](./smoke.mjs)
+for the exact headers and request body. Only send the token to this service.
 
 A draft earns no commission. If published, Rolebook may earn a share of the hosting usage
 from deployments through the template. See [Railway's terms](https://docs.railway.com/templates/kickbacks).
-Hosting is metered even when the demo has no traffic.
 
 ## Replace the demo before production
 
