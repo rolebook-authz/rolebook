@@ -125,8 +125,40 @@ package export has no API page. `bun run verify:docs` runs the root and package 
 both checks.
 
 Pull requests run a subset that `.github/ci/affected.mjs` selects from the changed paths with
-`.github/ci/affected.json`. A change under `.github/` runs everything. The selection and the task
-graph have their own tests: `node --test .github/ci/affected.test.mjs .github/ci/workspace-graph.test.mjs`.
+`.github/ci/affected.json`:
+
+| Changed path | Checks |
+| --- | --- |
+| Anything under `.github/` not listed below, known or not | everything |
+| `src/**`, root manifests, lockfiles, `tsconfig.json`, `tsconfig.build.json`, lint and format configuration, and any path no rule names | the root core checks, every JavaScript workspace, docs and the native SDKs |
+| A workspace, such as `packages/offline/**` | that workspace, its dependents, packed exports and installed runtimes. `@rolebook/sharing-postgres` also runs the root core checks and the sharded workspace jobs |
+| `coreOnly` in `affected.json`: `scripts/release/**`, `tests/**`, `typecheck/**`, `tsconfig.examples.json`, `tsconfig.tests.json`, `.changeset/config.json`, exact `.github/ISSUE_TEMPLATE/{bug_report,config,feature_request}.yml`, `examples/http/FRAMEWORK_RECIPES.md`, and `examples/**` outside `examples/sharing-hono-sqlite`, `examples/http/**`, and ancestor native configs | the root core checks only |
+| `governance` in `affected.json`: `.github/CODEOWNERS`, `.github/PULL_REQUEST_TEMPLATE.md`, `.github/secret_scanning.yml` | no code checks |
+| `docs/**` and `README.md` | the docs checks |
+| `.changeset/*.md` | no code checks. `Check changesets` runs on every pull request and validates planned releases against `package.json` peers, `skills/manifest.json`, `packages/cli` init recipes, and `query-postgres` Core peer requirements |
+
+The root core checks are the `core` output: in `Verify core and packages` they lint the changed
+paths, type-check and build Core, type-check the examples and tests, and run
+`bun run test:coverage`. The `g6` output runs the sharded workspace jobs. A pull request that changes
+both a core-only path and a workspace gets both sets of checks. Add a path to `coreOnly` only when
+the core checks catch every break in it (no workspace, SDK or docs check may be the only one that
+reads it), and to `governance` only when no test reads it.
+
+`tests/rolebook-baseline/` is core-only too. Pull requests lint it and type-check its TypeScript,
+but `test:coverage` runs only `tests/v4-*.test.ts`; the baseline suites and `matrix.test.ts` run in
+the manual full CI run, as before. Run `bun test tests/rolebook-baseline/matrix.test.ts` yourself
+after changing the matrix merge test.
+
+The Rust and Go SDK jobs cache dependencies and build output with `actions/cache`. GitHub saves a
+pull request's cache to that pull request's merge ref (isolated from other pull requests), while
+restores can read from the current pull request, the base branch, or the default branch, including
+prefix `restore-keys` across lockfile changes. Caches evict after seven days of inactivity. Before
+building, the Rust job cleans cached first-party crate artifacts with `cargo clean --locked -p` so
+source and fixture edits always recompile without relying on timestamps, and trims
+`$CARGO_TARGET_DIR/{doc,package}` before saving the cache.
+
+The selection and the task graph have their own tests:
+`node --test .github/ci/affected.test.mjs .github/ci/workspace-graph.test.mjs`.
 
 ### Workspace runner
 

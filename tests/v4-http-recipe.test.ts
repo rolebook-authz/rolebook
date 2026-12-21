@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { Hono } from "hono";
 
 // The recipes run against the built `@rolebook/core` package (see bunfig.toml), so dist/ must exist.
@@ -211,4 +211,18 @@ describe("HTTP authorization recipe", () => {
 			checkDocument(bobReader.subject, [bobReader], "document:read", serverDocuments.a1).allowed,
 		).toBe(true);
 	});
+});
+
+// The docs job checks README commands, but a change to examples/ alone does not run that job.
+test("every example the README names exists", () => {
+	const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+	const matches = readme.match(/(?:\.\/)?examples\/[\w./-]+/g) ?? [];
+	const examples = [...new Set(matches.map((match) => match.replace(/^\.\//, "")))];
+	expect(examples).toContain("examples/acl.ts");
+	expect(examples).toContain("examples/http-hono.ts");
+	expect(examples).toContain("examples/http/FRAMEWORK_RECIPES.md");
+	for (const example of examples) {
+		const path = new URL(`../${example}`, import.meta.url);
+		expect(statSync(path, { throwIfNoEntry: false })?.isFile(), example).toBe(true);
+	}
 });

@@ -351,12 +351,40 @@ test("committed Verify package aggregator script fails closed on missing, incons
 	const script = extractVerifyAggregatorScript(workflowText);
 	const runScript = (env) =>
 		spawnSync("sh", ["-c", script], {
-			env: { PATH: process.env.PATH ?? "/usr/bin:/bin", ...env },
+			env: {
+				PATH: process.env.PATH ?? "/usr/bin:/bin",
+				// A case that does not name core expects it to follow g6, as affected.json defines it.
+				CORE: env.G6,
+				G1: "false",
+				DOCS: "false",
+				POSTGRES: "false",
+				SDK_PYTHON: "false",
+				SDK_GO: "false",
+				SDK_RUST: "false",
+				...env,
+			},
 			encoding: "utf8",
 		});
 
-	// Legitimate passing cases: full run, non-root package run, docs-only skip
+	const coreOnlyRun = {
+		AFFECTED_RESULT: "success",
+		FULL: "false",
+		CORE: "true",
+		G6: "false",
+		G15: "false",
+		CORE_RESULT: "success",
+		CONSUMERS_RESULT: "skipped",
+		POSTGRES_RESULT: "skipped",
+		WORKSPACES_RESULT: "skipped",
+		DECISION_SERVICE: "false",
+		CONTAINER_RESULT: "skipped",
+	};
+	const mixedRun = { ...coreOnlyRun, G15: "true", CONSUMERS_RESULT: "success" };
+
+	// Legitimate passing cases: full run, non-root package run, core-only run, docs-only skip
 	for (const [label, env] of [
+		["core-only run", coreOnlyRun],
+		["core and package run", mixedRun],
 		[
 			"full run",
 			{
@@ -424,6 +452,30 @@ test("committed Verify package aggregator script fails closed on missing, incons
 
 	// Fail-closed rejection cases: missing outputs, inconsistent implications, failures/cancellations/unexpected skips
 	for (const [label, env] of [
+		["core-only run whose core checks were skipped", { ...coreOnlyRun, CORE_RESULT: "skipped" }],
+		["core-only run whose core checks failed", { ...coreOnlyRun, CORE_RESULT: "failure" }],
+		["core-only run that ran consumers", { ...coreOnlyRun, CONSUMERS_RESULT: "success" }],
+		["core-only run that ran PostgreSQL shards", { ...coreOnlyRun, POSTGRES_RESULT: "success" }],
+		["core-only run that ran workspace shards", { ...coreOnlyRun, WORKSPACES_RESULT: "success" }],
+		["core-only run that ran the container", { ...coreOnlyRun, CONTAINER_RESULT: "success" }],
+		["core and package run without consumers", { ...mixedRun, CONSUMERS_RESULT: "skipped" }],
+		["core ran although nothing selected it", { ...coreOnlyRun, CORE: "false" }],
+		[
+			"g6 without core",
+			{
+				...mixedRun,
+				CORE: "false",
+				G6: "true",
+				POSTGRES_RESULT: "success",
+				WORKSPACES_RESULT: "success",
+			},
+		],
+		...["CORE", "G1", "G6", "DOCS", "POSTGRES", "SDK_PYTHON", "SDK_GO", "SDK_RUST"].flatMap(
+			(flag) => [
+				[`missing ${flag} output`, { ...mixedRun, [flag]: "" }],
+				[`malformed ${flag} output`, { ...mixedRun, [flag]: "True" }],
+			],
+		),
 		[
 			"missing G15 output",
 			{
