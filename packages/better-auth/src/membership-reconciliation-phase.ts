@@ -72,37 +72,44 @@ export function checked(
  * The one planning body of start, step and finish, whichever transaction owner runs it:
  * profile, barrier, deployment, job, then block, discover or discover-then-publish.
  */
-export function planPhase(
+export async function planPhase(
 	c: CapturedBinding,
 	seal: Seal,
 	t: PhaseTicket,
 	tx: Writer,
 ): Promise<ReconcileResult | Work> {
 	const { s } = checked(c, tx, t, true);
-	if (t.phase === "lifecycle") return planLifecycle(s, seal, t);
-	if (t.phase === "cancelRejoin") return cancelPendingRejoin(s, seal, t);
+	const complete = <T>(value: T): T => {
+		t.authorize();
+		requireFact(t.remainingMs() > 0);
+		return value;
+	};
+	if (t.phase === "lifecycle") return complete(await planLifecycle(s, seal, t));
+	if (t.phase === "cancelRejoin") return complete(await cancelPendingRejoin(s, seal, t));
 	const { phase, mandate: m } = t;
-	return withPinnedSearchPath<ReconcileResult | Work>(
-		s,
-		async () => {
-			await profile(s);
-			await barrier(s, t.request.tenantId, phase !== "step");
-			await verifyDeployment(s, seal);
-			const readmission = await checkReadmission(s, m);
-			const job = await inspectJob(s, m, phase, readmission);
-			if (job.done) return { status: "already_applied" };
-			if (phase === "start") {
-				await block(s, m, job);
-				await checkReadmission(s, m);
-				return { status: "blocked" };
-			}
-			const work = await discover(s, m);
-			if (phase === "step") return work ?? { status: "blocked" };
-			requireFact(!work, "conflict");
-			const status = await publish(s, m, job);
-			await checkReadmission(s, m, true);
-			return { status };
-		},
-		true,
+	return complete(
+		await withPinnedSearchPath<ReconcileResult | Work>(
+			s,
+			async () => {
+				await profile(s);
+				await barrier(s, t.request.tenantId, phase !== "step");
+				await verifyDeployment(s, seal);
+				const readmission = await checkReadmission(s, m);
+				const job = await inspectJob(s, m, phase, readmission);
+				if (job.done) return { status: "already_applied" };
+				if (phase === "start") {
+					await block(s, m, job);
+					await checkReadmission(s, m);
+					return { status: "blocked" };
+				}
+				const work = await discover(s, m);
+				if (phase === "step") return work ?? { status: "blocked" };
+				requireFact(!work, "conflict");
+				const status = await publish(s, m, job);
+				await checkReadmission(s, m, true);
+				return { status };
+			},
+			true,
+		),
 	);
 }

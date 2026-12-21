@@ -643,25 +643,35 @@ reservation. Deduplicating on that value can silently skip a required invalidati
 In Better Auth 1.7.29, `internalAdapter.deleteUserSessions` with `secondaryStorage`
 configured (including with `storeSessionInDatabase: true`) updates
 `revoked-sessions-before-${userId}` with a separate read and write, and a cache miss reads
-the database without checking that marker. Overlapping invalidation calls—including Better
+the database without checking that marker when `storeSessionInDatabase: true` and
+`preserveSessionInDatabase` is disabled. Overlapping invalidation calls—including Better
 Auth's own password, ban, or revoke-all routes and deferred post-transaction storage
 updates—can lower the stored cutoff and make an intervening session usable again unless
 every caller is serialized per subject through completion or the store enforces an atomic
 monotonic cutoff on every lookup (including database fallbacks).
 
 Any single deletion—whether deleting all rows for the subject or only rows with
-`createdAt <= cutoff`—removes only rows committed before it runs and can miss a sign-in
-already in progress. Better Auth 1.7.29 stamps `createdAt` with the application server's
-JavaScript clock before awaiting `databaseHooks.session.create.before` hooks and inserts
-the row afterward; a `session.delete.before` hook returning `false` can also silently skip
-deletion without throwing. To close this gap without under-revoking (and to avoid extra
-sign-outs), maintain a persistent, atomically monotonic per-subject cutoff
-(`createdAt <= cutoff`) or session generation checked on every session lookup (including
-database fallbacks) in addition to deleting existing rows, capturing any cutoff afresh
-after the lifecycle change commits or reserves on the same authoritative clock that stamps
-`createdAt`. Without lookup-time enforcement, block new sign-ins for the subject, let
-sign-ins in progress finish, then delete all sessions and verify again before attesting
-`sessionsInvalidated: true`.
+`createdAt <= cutoff`—removes only rows committed before it runs, and a
+`session.delete.before` hook returning `false` can also silently skip deletion without
+throwing. Two in-flight windows in Better Auth 1.7.29 can survive a deletion:
+
+- **Already-stamped sessions awaiting insertion:** Better Auth stamps `createdAt` with the
+  application server's JavaScript clock before awaiting `databaseHooks.session.create.before`
+  hooks and inserts the row afterward. A persistent, atomically monotonic per-subject cutoff
+  (`createdAt <= cutoff`) checked on every session lookup (including database fallbacks),
+  captured afresh after the lifecycle change commits or reserves on the same authoritative
+  clock that stamps `createdAt`, closes this window in addition to deleting existing rows.
+- **In-flight authentication before session creation:** Flows such as email sign-in load the
+  account and await password verification before calling `createSession`, so an attempt
+  already in progress when invalidation finishes can receive a `createdAt` later than the
+  cutoff and pass a creation-time cutoff check alone. To close this window, bind sessions to
+  a persistent per-subject generation captured before authentication starts, advance it
+  atomically on invalidation, and revalidate it both at session issuance and on every lookup
+  (including database fallbacks).
+
+Without lookup-time enforcement covering both windows, block new sign-ins for the subject,
+let in-flight authentication and session creation finish, then delete all sessions and verify
+again before attesting `sessionsInvalidated: true`.
 
 Before attesting `sessionsInvalidated: true`, independently verify that no usable session
 remains. Better Auth 1.7.29's `listSessions` cannot prove completion on its own because

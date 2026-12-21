@@ -33,7 +33,12 @@ const hooks: RolebookLifecycleHooks = {
 	},
 	async invalidateSessions() {},
 };
-function lifecycle(w: Fixture, h: RolebookLifecycleHooks = hooks, pauseAfterStart = false) {
+function lifecycle(
+	w: Fixture,
+	h: RolebookLifecycleHooks = hooks,
+	pauseAfterStart = false,
+	authorize?: () => void,
+) {
 	if (!w.host) throw Error();
 	return createMembershipLifecycle({
 		binding: w.c,
@@ -41,6 +46,7 @@ function lifecycle(w: Fixture, h: RolebookLifecycleHooks = hooks, pauseAfterStar
 		connection: w.host.connection,
 		executor: w.executor,
 		hooks: h,
+		...(authorize ? { authorize } : {}),
 		reconcile: async (phase, m) =>
 			pauseAfterStart && phase === "step"
 				? { status: "progress" }
@@ -571,7 +577,7 @@ for (const dialect of ["sqlite", "postgres"] as const) {
 			const w = await setup();
 			const originalNow = performance.now;
 			try {
-				const { account, member, l, paused } = rotation(w);
+				const { account, member, head, l, paused } = rotation(w);
 				await member("t", "m-alice", "off");
 				expect(await l.retire(retireT)).toEqual({ status: "retired" });
 				await account("u2");
@@ -579,6 +585,8 @@ for (const dialect of ["sqlite", "postgres"] as const) {
 				expect(await paused.readmit(rejoinT)).toEqual({ status: "progress" });
 				await w.query(`DELETE FROM ${w.app}member WHERE tenant='t' AND uid='alice'`);
 				const cancel = { ...request, operationId: "cancel-rejoin-budget" };
+				const frozen = [{ state: "frozen", current_u: "a-alice", proposed_u: "u2" }];
+				expect(await head()).toEqual(frozen);
 				let checks = 0;
 				const lost = lifecycle(w, {
 					...departure,
@@ -599,8 +607,61 @@ for (const dialect of ["sqlite", "postgres"] as const) {
 					await w.query(`SELECT state FROM ${w.rec}job WHERE operation_id='return-t'`),
 				).toEqual([{ state: "pending" }]);
 				expect(await state(w)).toEqual({ state: "reconciling", g: "1" });
+				expect(await head()).toEqual(frozen);
 				let offset = 0;
 				performance.now = () => originalNow.call(performance) + offset;
+				checks = 0;
+				const expired = lifecycle(w, {
+					...departure,
+					async verify(ctx) {
+						checks++;
+						const result = (await departure.verify(ctx)) as RolebookLifecycleApproval;
+						if (checks === 4) offset += 20000;
+						return result;
+					},
+				});
+				expect(await expired.retire(cancel)).toEqual({
+					status: "refused",
+					reason: "unproven",
+				});
+				expect(checks).toBeGreaterThanOrEqual(4);
+				expect(
+					await w.query(`SELECT state FROM ${w.rec}job WHERE operation_id='return-t'`),
+				).toEqual([{ state: "pending" }]);
+				expect(await state(w)).toEqual({ state: "reconciling", g: "1" });
+				expect(await head()).toEqual(frozen);
+				let open = true;
+				offset = 0;
+				checks = 0;
+				const closing = lifecycle(
+					w,
+					{
+						...departure,
+						async verify(ctx) {
+							checks++;
+							const result = (await departure.verify(ctx)) as RolebookLifecycleApproval;
+							if (checks === 4) open = false;
+							return result;
+						},
+					},
+					false,
+					() => {
+						if (!open) throw Error("KIT_CLOSED");
+					},
+				);
+				const closed = await closing.retire(cancel).then(
+					() => undefined,
+					(error: unknown) => error,
+				);
+				expect(closed).toBeInstanceOf(Error);
+				expect((closed as Error).message).toBe("KIT_CLOSED");
+				expect(checks).toBeGreaterThanOrEqual(4);
+				expect(
+					await w.query(`SELECT state FROM ${w.rec}job WHERE operation_id='return-t'`),
+				).toEqual([{ state: "pending" }]);
+				expect(await state(w)).toEqual({ state: "reconciling", g: "1" });
+				expect(await head()).toEqual(frozen);
+				offset = 0;
 				const slow = lifecycle(w, {
 					...departure,
 					async invalidateSessions(ctx) {
@@ -616,6 +677,59 @@ for (const dialect of ["sqlite", "postgres"] as const) {
 			}
 		},
 	);
+	run(`${dialect}: closing or expiring during final suspend approval rolls back`, async () => {
+		const w = await setup();
+		const originalNow = performance.now;
+		try {
+			let offset = 0;
+			performance.now = () => originalNow.call(performance) + offset;
+			let checks = 0;
+			const expired = lifecycle(w, {
+				...hooks,
+				async verify(ctx) {
+					checks++;
+					const result = await hooks.verify(ctx);
+					if (checks === 2) offset += 20000;
+					return result;
+				},
+			});
+			expect(await expired.suspend(hold)).toEqual({ status: "refused", reason: "unproven" });
+			expect(checks).toBe(2);
+			expect(await state(w)).toEqual({ state: "active", g: "1" });
+			expect(await w.query(`SELECT 1 FROM ${w.rec}lifecycle`)).toHaveLength(0);
+			let open = true;
+			offset = 0;
+			checks = 0;
+			const closing = lifecycle(
+				w,
+				{
+					...hooks,
+					async verify(ctx) {
+						checks++;
+						const result = await hooks.verify(ctx);
+						if (checks === 2) open = false;
+						return result;
+					},
+				},
+				false,
+				() => {
+					if (!open) throw Error("KIT_CLOSED");
+				},
+			);
+			const closed = await closing.suspend(hold).then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			expect(closed).toBeInstanceOf(Error);
+			expect((closed as Error).message).toBe("KIT_CLOSED");
+			expect(checks).toBe(2);
+			expect(await state(w)).toEqual({ state: "active", g: "1" });
+			expect(await w.query(`SELECT 1 FROM ${w.rec}lifecycle`)).toHaveLength(0);
+		} finally {
+			performance.now = originalNow;
+			await w.close();
+		}
+	});
 	run(
 		`${dialect}: exact retirement replay succeeds while a sibling later freezes the account`,
 		async () => {
