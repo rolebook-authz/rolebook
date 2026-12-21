@@ -70,12 +70,13 @@ export function createMembershipLifecycle(options: {
 			}
 			if (!readmission) return Object.freeze(answer);
 			if (readmission.cancelRejoin) {
+				const cancelDeadline = performance.now() + 15000;
 				const cancelled = await owner.phase(
 					Object.freeze({
 						phase: "cancelRejoin",
 						readmission,
 						authorize,
-						remainingMs: () => Math.floor(deadline - performance.now()),
+						remainingMs: () => Math.floor(cancelDeadline - performance.now()),
 					}),
 				);
 				requireFact("status" in cancelled && cancelled.status === "retired");

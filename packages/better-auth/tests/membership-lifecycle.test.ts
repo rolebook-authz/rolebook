@@ -151,13 +151,18 @@ for (const dialect of ["sqlite", "postgres"] as const) {
 							).toEqual(conflict);
 						expect(await admitter.admit({ tenantId: "t3", subjectId: "alice" })).toEqual(conflict);
 					}
-					await w.query(`DELETE FROM ${w.app}member WHERE tenant='t3' AND uid='alice'`);
 					const fresh = redirect ? "u4" : "u3";
 					await account(fresh);
 					await member("u", "m-alice", "off");
-					expect(await l.readmit({ ...request, operationId: "recover" })).toEqual({
-						status: "rebound",
+					expect(await admitter.admit({ tenantId: "t3", subjectId: "alice" })).toEqual(conflict);
+					const recover = { ...request, operationId: "recover" };
+					expect(await l.readmit(recover)).toEqual(conflict);
+					expect(await head()).toEqual([{ state: "frozen", current_u: null, proposed_u: fresh }]);
+					expect(await admitter.admit({ tenantId: "t3", subjectId: "alice" })).toEqual({
+						status: "admitted",
+						generation: 2n,
 					});
+					expect(await l.readmit(recover)).toEqual({ status: "rebound" });
 					expect(await head()).toEqual([{ state: "active", current_u: fresh, proposed_u: null }]);
 				} finally {
 					await w.close();
@@ -560,6 +565,83 @@ for (const dialect of ["sqlite", "postgres"] as const) {
 			},
 		);
 	}
+	run(
+		`${dialect}: cancelling a rejoin gets a fresh deadline after invalidation and rechecks approval`,
+		async () => {
+			const w = await setup();
+			const originalNow = performance.now;
+			try {
+				const { account, member, l, paused } = rotation(w);
+				await member("t", "m-alice", "off");
+				expect(await l.retire(retireT)).toEqual({ status: "retired" });
+				await account("u2");
+				await member("t", "m2");
+				expect(await paused.readmit(rejoinT)).toEqual({ status: "progress" });
+				await w.query(`DELETE FROM ${w.app}member WHERE tenant='t' AND uid='alice'`);
+				const cancel = { ...request, operationId: "cancel-rejoin-budget" };
+				let checks = 0;
+				const lost = lifecycle(w, {
+					...departure,
+					async verify(ctx) {
+						checks++;
+						const result = (await departure.verify(ctx)) as RolebookLifecycleApproval;
+						if (checks !== 4) return result;
+						const { sessionsInvalidated: _omitted, ...withoutInvalidation } = result;
+						return withoutInvalidation;
+					},
+				});
+				expect(await lost.retire(cancel)).toEqual({
+					status: "refused",
+					reason: "authorization_required",
+				});
+				expect(checks).toBeGreaterThanOrEqual(4);
+				expect(
+					await w.query(`SELECT state FROM ${w.rec}job WHERE operation_id='return-t'`),
+				).toEqual([{ state: "pending" }]);
+				expect(await state(w)).toEqual({ state: "reconciling", g: "1" });
+				let offset = 0;
+				performance.now = () => originalNow.call(performance) + offset;
+				const slow = lifecycle(w, {
+					...departure,
+					async invalidateSessions(ctx) {
+						await departure.invalidateSessions(ctx);
+						offset += 20000;
+					},
+				});
+				expect(await slow.retire(cancel)).toEqual({ status: "retired" });
+				expect(await l.retire(cancel)).toEqual({ status: "already_applied" });
+			} finally {
+				performance.now = originalNow;
+				await w.close();
+			}
+		},
+	);
+	run(
+		`${dialect}: exact retirement replay succeeds while a sibling later freezes the account`,
+		async () => {
+			const w = await setup(true);
+			try {
+				const { account, member, head, l, paused } = rotation(w);
+				await account("u2");
+				await member("u", "m2");
+				expect(await l.readmit(other)).toEqual({ status: "rebound" });
+				await w.query(`DELETE FROM ${w.app}member WHERE tenant='t' AND uid='alice'`);
+				expect(await l.retire(retireT)).toEqual({ status: "retired" });
+				expect(await head()).toEqual([{ state: "active", current_u: "u2", proposed_u: null }]);
+				await account("u3");
+				await member("u", "m3");
+				expect(await paused.readmit({ ...other, operationId: "rotate-u3" })).toEqual({
+					status: "progress",
+				});
+				expect(await head()).toEqual([{ state: "frozen", current_u: "u2", proposed_u: "u3" }]);
+				expect(await l.retire(retireT)).toEqual(conflict);
+				await account("u2");
+				expect(await l.retire(retireT)).toEqual({ status: "already_applied" });
+			} finally {
+				await w.close();
+			}
+		},
+	);
 	run(
 		`${dialect}: retirement needs active peer, resolved ownership and proven invalidation`,
 		async () => {

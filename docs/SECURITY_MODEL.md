@@ -633,25 +633,39 @@ any missed by the first attempt. An `already_applied` response after that retry 
 holds in force. If another event has advanced the epoch, complete invalidation independently
 before attesting to it. Never attest to success based solely on a committed suspension.
 
-A delayed `invalidateSessions` call can revoke a session created after recovery. This fails
-closed. The user may need to sign in again, but the delay cannot grant access or reduce
-the required revocation. Never skip invalidation based on `ctx.epoch`. It is tenant-scoped,
-retries of a hold share it, and an interrupting `suspend` can have the same epoch as a
-`readmit` or `retire` reservation. Deduplicating on that value can silently skip a required
-invalidation.
+With Better Auth 1.7.29 sessions stored only in the database and no `secondaryStorage`, a
+delayed `invalidateSessions` call that deletes all sessions for the subject can sign out a
+session created after recovery. That extra sign-out fails closed; it cannot grant access.
+Never skip invalidation based on `ctx.epoch`. It is tenant-scoped, retries of a hold share
+it, and an interrupting `suspend` can have the same epoch as a `readmit` or `retire`
+reservation. Deduplicating on that value can silently skip a required invalidation.
 
-The safe default is to revoke all sessions at execution time, for example with Better Auth
-1.7.29's `deleteUserSessions`, and accept a rare extra sign-out. To limit extra sign-outs,
-capture a fresh cutoff at the start of **every** callback after the lifecycle change commits
-or reserves the operation. Never reuse an earlier cutoff or the approval time. Revoke sessions
-with `createdAt <= cutoff` using the same authoritative clock that stamps `session.createdAt`.
-Better Auth 1.7.29 defaults to the application server's JavaScript clock. Alternatively,
-enforce a per-subject cutoff or generation in the session store or Better Auth session lookup.
-If you cannot guarantee the cutoff and clock agree, revoke all sessions at execution time.
+In Better Auth 1.7.29, `internalAdapter.deleteUserSessions` with `secondaryStorage`
+configured (including with `storeSessionInDatabase: true`) updates
+`revoked-sessions-before-${userId}` with a separate read and write, and a cache miss reads
+the database without checking that marker. Overlapping invalidation calls—including Better
+Auth's own password, ban, or revoke-all routes and deferred post-transaction storage
+updates—can lower the stored cutoff and make an intervening session usable again unless
+every caller is serialized per subject through completion or the store enforces an atomic
+monotonic cutoff on every lookup (including database fallbacks).
+
+Any single deletion—whether deleting all rows for the subject or only rows with
+`createdAt <= cutoff`—removes only rows committed before it runs and can miss a sign-in
+already in progress. Better Auth 1.7.29 stamps `createdAt` with the application server's
+JavaScript clock before awaiting `databaseHooks.session.create.before` hooks and inserts
+the row afterward; a `session.delete.before` hook returning `false` can also silently skip
+deletion without throwing. To close this gap without under-revoking (and to avoid extra
+sign-outs), maintain a persistent, atomically monotonic per-subject cutoff
+(`createdAt <= cutoff`) or session generation checked on every session lookup (including
+database fallbacks) in addition to deleting existing rows, capturing any cutoff afresh
+after the lifecycle change commits or reserves on the same authoritative clock that stamps
+`createdAt`. Without lookup-time enforcement, block new sign-ins for the subject, let
+sign-ins in progress finish, then delete all sessions and verify again before attesting
+`sessionsInvalidated: true`.
 
 Before attesting `sessionsInvalidated: true`, independently verify that no usable session
-at or before the latest cutoff remains. Better Auth 1.7.29's `listSessions` cannot prove
-completion on its own. Its database query defaults to 100 rows.
+remains. Better Auth 1.7.29's `listSessions` cannot prove completion on its own because
+its database query defaults to 100 rows.
 
 Clear each hold independently. If a clearance loses authority, use a new operation ID
 and fresh independent approval for that same hold and reason. This appends an audit event,
@@ -713,17 +727,24 @@ consistent account across all remaining bindings.
 
 If a user permanently departs during a pending rejoin, `retire()` supersedes the
 rejoin and restores the original retired binding without a second retirement history
-row. Holds and abandoned tenure and account claims remain in place. A new tenant
-with an eligible membership but no binding needs separate `admitFirst` before the
-freeze can settle.
+row. Holds and abandoned tenure and account claims remain in place. Any unbound source
+membership row for the subject blocks freeze settlement with `conflict`, including an
+ineligible row that enrollment skipped (for which `admitFirst` returns `not_found`).
+Resolve it through the application's normal membership flow—either remove the row or
+make it eligible and call `admitFirst`—then retry the same operation with unchanged live
+approval.
 
 If the final retirement leaves no active or suspended binding during a freeze, Rolebook
 clears the proposal. It keeps the previous account current only if every retired binding
 still matches it. If any binding published a different account, even before a redirect,
 Rolebook also clears the current account
 (`current_u = NULL`). Neither `readmit` nor `admitFirst` can reuse the previous or proposed
-incarnation in that case. First admission stays blocked until `readmit` restores a retired
-binding with a fresh account incarnation.
+incarnation in that case. First admission stays blocked until an authorized `readmit`
+establishes a fresh account proposal on the frozen head. If an eligible unbound tenant
+prevents that `readmit` from finishing, it returns `conflict` with its job pending; call
+`admitFirst` for that tenant on the proposed incarnation (the new binding stays inactive
+until settlement), then retry the original `readmit` with the same operation ID and
+unchanged live approval.
 
 Retirement order matters. If the last remaining member has published the proposal when the
 others retire, it can become current before that member retires. If that member retires first

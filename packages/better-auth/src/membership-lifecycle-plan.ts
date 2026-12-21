@@ -648,6 +648,11 @@ export function cancelPendingRejoin(s: Session, seal: Seal, t: CancelRejoinTicke
 				"conflict",
 			);
 			await verifyRetirement();
+			const final = await approval(hooks, ctx);
+			requireFact(
+				final.sessionsInvalidated && final.fingerprint === approved.fingerprint,
+				"authorization_required",
+			);
 			return { status: "retired" } as const;
 		},
 		true,

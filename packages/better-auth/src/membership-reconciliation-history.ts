@@ -117,8 +117,7 @@ export async function participants(
 			endedU === m.oldU ||
 			(head?.state === "frozen" && head.proposed_u === endedU) ||
 			(replay &&
-				head?.state === "active" &&
-				(head.current_u === endedU ||
+				(head?.current_u === endedU ||
 					(
 						await q(
 							`SELECT 1 FROM ${rec.account_claim} WHERE subject_id=? AND account_digest=? AND account=?`,
