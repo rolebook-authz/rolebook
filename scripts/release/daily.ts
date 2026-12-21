@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { audit, baseline } from "./audit";
-import { read, write } from "./policy";
+import { persist, read } from "./policy";
 
 const dir = dirname(baseline());
 const state = join(dir, "audit-status.json");
@@ -17,7 +17,7 @@ try {
 	console.error(error);
 	process.exitCode = 1;
 }
-write(state, { at: Date.now(), error });
+persist(state, { at: Date.now(), error });
 if (previous !== error) {
 	const message = error
 		? "Public release check failed. See audit-status.json in the local release state directory."
