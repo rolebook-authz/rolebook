@@ -1,6 +1,6 @@
 {
 	"name": "@rolebook/sharing-sqlite",
-	"version": "2.0.0",
+	"version": "2.0.1",
 	"description": "Store Rolebook memberships, invitations and audit history in SQLite with transactional adapters and migrations for local-first apps.",
 	"keywords": [
 		"rolebook",
