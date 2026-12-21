@@ -496,6 +496,70 @@ test("Sharing PostgreSQL selections run in the sharded workspace jobs", () => {
 	assert.equal(query.postgres, true);
 });
 
+test("the Hono Workers example runs in workerd for example, Core and full changes only", () => {
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+	const manifests = {};
+	for (const [folder, config] of Object.entries(policy.components))
+		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
+	// The step's condition in ci.yml, which runs inside a job that itself needs g15.
+	const runs = (paths) => {
+		const scope = select(paths, policy, manifests);
+		return scope.g15 && scope.g6 && scope.selected.includes(".");
+	};
+	for (const path of [
+		"examples/hono-workers/src/app.ts",
+		"examples/hono-workers/src/index.ts",
+		"examples/hono-workers/wrangler.jsonc",
+		"examples/hono-workers/tests/workerd.node.mjs",
+		"src/authorizer.ts",
+		"src/middleware/hono.ts",
+		"package.json",
+		"bun.lock",
+		".github/workflows/ci.yml",
+	])
+		assert.equal(runs([path]), true, path);
+	assert.equal(runs(null), true, "manual full run");
+	for (const path of [
+		"docs/site/recipes/hono-workers.mdx",
+		"docs/RUNTIME_SUPPORT.md",
+		"README.md",
+		"packages/react/src/index.ts",
+		"packages/query-postgres/src/index.ts",
+		"examples/sharing-hono-sqlite/src/app.ts",
+		"examples/http/python/main.py",
+		"sdks/go/client.go",
+	])
+		assert.equal(runs([path]), false, path);
+	// g6 alone is not enough: a sharing-postgres change sets it without selecting the root.
+	const postgres = select(["packages/sharing-postgres/src/index.ts"], policy, manifests);
+	assert.equal(postgres.g6, true);
+	assert.equal(runs(["packages/sharing-postgres/src/index.ts"]), false);
+
+	const workflow = readFileSync(new URL("../workflows/ci.yml", import.meta.url), "utf8");
+	const job = workflow.slice(
+		workflow.indexOf("\n  verify-core:\n"),
+		workflow.indexOf("\n  verify-consumers:\n"),
+	);
+	const at = (text) => {
+		const index = job.indexOf(text);
+		assert.notEqual(index, -1, text);
+		return index;
+	};
+	const step = at("- name: Test the Hono Workers example in local workerd\n");
+	assert.ok(at("- name: Build from a clean output directory\n") < step, "Core is built first");
+	assert.ok(at("\n      id: node_floor\n") < step, "the Node floor is installed first");
+	const text = job.slice(step, job.indexOf("\n    - name: ", step));
+	assert.match(text, /\n {8}FLOOR_NODE: \$\{\{ steps\.node_floor\.outputs\.path \}\}\n/);
+	assert.match(
+		text,
+		/\n {8}"\$FLOOR_NODE" --test examples\/hono-workers\/tests\/workerd\.node\.mjs\n/,
+	);
+	assert.match(
+		text,
+		/\n {6}if: \$\{\{ needs\.affected\.outputs\.g6 == 'true' && contains\(fromJSON\(needs\.affected\.outputs\.selected\), '\.'\) \}\}(\n|$)/,
+	);
+});
+
 test("decision-service image, probe and conformance corpus changes select the container check", () => {
 	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
 	const manifests = {};

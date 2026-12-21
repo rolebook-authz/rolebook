@@ -32,3 +32,6 @@ packages/react/playwright-report/
 
 # Prisma clients generated for the packages/better-auth adapter tests
 packages/better-auth/tests/orm/prisma/variants/
+
+# Local Wrangler state and bundles
+.wrangler/

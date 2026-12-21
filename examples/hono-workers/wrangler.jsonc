@@ -1,0 +1,9 @@
+{
+	"$schema": "../../node_modules/wrangler/config-schema.json",
+	// Local example only. It is run with `wrangler dev` and the test harness and never deployed.
+	"name": "rolebook-hono-workers-example",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-12-01",
+	// No compatibility flags: the example needs no Node.js APIs.
+	"send_metrics": false,
+}

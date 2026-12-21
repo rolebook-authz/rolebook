@@ -6,6 +6,7 @@
 		"independent-groups",
 		"owner-handover",
 		"http-authorization",
+		"hono-workers",
 		"orm-coexistence"
 	]
 }
