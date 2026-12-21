@@ -103,8 +103,11 @@ export async function audit(folder?: string, deadline?: number) {
 	await allPrioritizingRateLimit(
 		Array.from({ length: 4 }, async () => {
 			try {
-				for (let path = queue.shift(); path && !failed; path = queue.shift()) {
+				while (!failed) {
+					const path = queue.shift();
+					if (!path) break;
 					const md = await get(`${origin + path}.md`);
+					if (failed) break;
 					if (!md.split("\n")[0]?.includes(`(${path})`) || !full.includes(`(${path})`))
 						throw new Error(`Missing guide ${path}`);
 					compare(`${path}.md`, md);

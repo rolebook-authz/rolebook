@@ -239,7 +239,10 @@ function readCommand(
 	let lastError: unknown;
 	for (let attempt = 0; attempt <= READ_RETRY_DELAYS.length; attempt++) {
 		const timeout = clampedTimeout(baseTimeout, options.deadline);
-		if (timeout <= 0) throw new Error(`Timed out before retrying ${tool} ${args[0] ?? ""}`.trim());
+		if (timeout <= 0)
+			throw Object.assign(new Error(`Timed out before retrying ${tool} ${args[0] ?? ""}`.trim()), {
+				code: "ETIMEDOUT",
+			});
 		try {
 			const execOptions = {
 				cwd: dir,

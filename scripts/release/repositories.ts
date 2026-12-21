@@ -230,8 +230,7 @@ export async function propose(
 				deadline: mergeSubmitted ? mergeDeadline : deadline,
 			});
 		} catch (error) {
-			if (mergeSubmitted && (isTransientCommandError("gh", error) || system.now() >= mergeDeadline))
-				throw mergeTimeoutError(error);
+			if (mergeSubmitted && isTransientCommandError("gh", error)) throw mergeTimeoutError(error);
 			throw error;
 		}
 		const pr: Pull = JSON.parse(prRaw);

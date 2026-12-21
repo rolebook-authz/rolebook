@@ -2030,6 +2030,26 @@ test("propose polls post-merge transient states without merging twice", async ()
 	);
 	expect(mergeCalls).toBe(1);
 
+	// Non-transient gh pr view failure arriving at mergeDeadline after ambiguous merge is not masked.
+	host.pulls.clear();
+	host.heads.set(core, sha);
+	mergeCalls = 0;
+	system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+		if (tool === "gh" && args[0] === "pr" && args[1] === "merge") {
+			mergeCalls++;
+			throw cmdErr({ status: 1, stderr: "dial tcp 140.82.121.5:443: i/o timeout" });
+		}
+		if (tool === "gh" && args[0] === "pr" && args[1] === "view" && mergeCalls > 0) {
+			host.time += 60_000;
+			throw cmdErr({ status: 1, stderr: "gh: API rate limit exceeded (HTTP 403)" });
+		}
+		return orig(tool, args, options);
+	}) as typeof system.execFileSync;
+	await expect(propose(dir, core, sha, "release/test", "Record", "Guide")).rejects.toThrow(
+		/Wait for GitHub rate limits to reset/,
+	);
+	expect(mergeCalls).toBe(1);
+
 	// Ambiguous transport failure when PR stays OPEN rethrows original error after poll window.
 	host.pulls.clear();
 	host.heads.set(core, sha);
@@ -2190,4 +2210,21 @@ test("audit preserves terminal 429 precedence over earlier concurrent 404 reject
 		return origFetch(input, init);
 	}) as typeof system.fetch;
 	await expect(audit()).rejects.toThrow(/skills\.md returned 429/);
+
+	// Delayed successful Markdown arriving after a sibling's terminal 429 stops before starting the HTML fetch.
+	let htmlRequested = false;
+	system.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+		const url = String(input);
+		if (url === "https://rolebook.dev/docs/agents/skills.md")
+			return new Response("", { status: 429, headers: { "retry-after": "120" } });
+		if (url === "https://rolebook.dev/docs/installation.md") {
+			await Promise.resolve();
+			await Promise.resolve();
+			return origFetch(input, init);
+		}
+		if (url === "https://rolebook.dev/docs/installation") htmlRequested = true;
+		return origFetch(input, init);
+	}) as typeof system.fetch;
+	await expect(audit()).rejects.toThrow(/skills\.md returned 429/);
+	expect(htmlRequested).toBe(false);
 });
