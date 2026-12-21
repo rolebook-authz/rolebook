@@ -2,8 +2,10 @@ import type { Diagnostic, FactSchema, FactType } from "../authoring.js";
 import type {
 	AuthorizationDecision,
 	AuthorizationRequest,
+	BindInput,
 	PolicyCondition,
 	RolebookPolicy,
+	TrustedResource,
 } from "../types.js";
 import { analyze } from "./authoring-analysis.js";
 import { createCollector, type DiagnosticResult, pointer } from "./authoring-diagnostics.js";
@@ -15,7 +17,7 @@ import {
 } from "./authoring-schema.js";
 import { factReference } from "./input.js";
 import { type CompiledPolicy, compilePolicy } from "./policy.js";
-import { type CapturedPointRequest, evaluateOneShotPoint } from "./runtime.js";
+import { evaluateOneShotPoint } from "./runtime.js";
 
 /** A strict check that stopped before any rule ran. It is not a decision and carries none. */
 interface StrictRefusal {
@@ -29,7 +31,12 @@ export type StrictPoint =
 	| StrictRefusal;
 
 /** Judges the captured facts of one request whose binding, target and assignments are valid. */
-export type StrictFactValidator = (candidate: CapturedPointRequest) => "FACTS_INVALID" | undefined;
+export type StrictFactValidator = (candidate: {
+	readonly input: Readonly<BindInput>;
+	readonly resource: TrustedResource;
+	readonly resourceType: string;
+	readonly action: string;
+}) => "FACTS_INVALID" | undefined;
 
 /**
  * Ask the validator once. Only `undefined` lets the rules run: a throw or any other unexpected
@@ -37,7 +44,7 @@ export type StrictFactValidator = (candidate: CapturedPointRequest) => "FACTS_IN
  */
 function refuseFacts(
 	validator: StrictFactValidator,
-	candidate: CapturedPointRequest,
+	candidate: Parameters<StrictFactValidator>[0],
 ): StrictRefusal | undefined {
 	let verdict: unknown;
 	try {

@@ -156,6 +156,9 @@ describe("baseline strict cases", () => {
 					forbidden,
 				);
 		}
+		expect(readFileSync(join(dist, "internal/strict-policy.d.ts"), "utf8")).not.toMatch(
+			/from "\.\/runtime\.js"|CapturedPointRequest|evaluateOneShotPoint/,
+		);
 	});
 });
 
