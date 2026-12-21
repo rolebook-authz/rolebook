@@ -649,6 +649,7 @@ for (const dialect of ["sqlite", "postgres"] as const) {
 						if (!open) throw Error("KIT_CLOSED");
 					},
 				);
+				// Capture explicitly: Bun 1.4.3 expect().rejects hangs on reused worker threads.
 				const closed = await closing.retire(cancel).then(
 					() => undefined,
 					(error: unknown) => error,
@@ -716,6 +717,7 @@ for (const dialect of ["sqlite", "postgres"] as const) {
 					if (!open) throw Error("KIT_CLOSED");
 				},
 			);
+			// Capture explicitly: Bun 1.4.3 expect().rejects hangs on reused worker threads.
 			const closed = await closing.suspend(hold).then(
 				() => undefined,
 				(error: unknown) => error,
@@ -730,6 +732,130 @@ for (const dialect of ["sqlite", "postgres"] as const) {
 			await w.close();
 		}
 	});
+	run(
+		`${dialect}: microtask expiry or kit closure before commit rolls back lifecycle and admission`,
+		async () => {
+			const w = await setup();
+			const originalNow = performance.now;
+			try {
+				let offset = 0;
+				performance.now = () => originalNow.call(performance) + offset;
+				const target = dialect === "postgres" ? 5 : 1;
+				for (const mode of ["expire", "close"] as const) {
+					let checks = 0;
+					let armed = false;
+					let postVerifyChecks = 0;
+					let fired = false;
+					let open = true;
+					offset = 0;
+					const l = lifecycle(
+						w,
+						{
+							...hooks,
+							async verify(ctx) {
+								checks++;
+								const result = await hooks.verify(ctx);
+								if (checks === 2) armed = true;
+								return result;
+							},
+						},
+						false,
+						() => {
+							if (armed) postVerifyChecks++;
+							if (!open) throw Error("KIT_CLOSED");
+							if (armed && postVerifyChecks === target)
+								queueMicrotask(() => {
+									fired = true;
+									if (mode === "expire") offset += 20000;
+									else open = false;
+								});
+						},
+					);
+					if (mode === "expire")
+						expect(await l.suspend(hold)).toEqual({ status: "refused", reason: "unproven" });
+					else {
+						// Capture explicitly: Bun 1.4.3 expect().rejects hangs on reused worker threads.
+						const closed = await l.suspend(hold).then(
+							() => undefined,
+							(error: unknown) => error,
+						);
+						expect(closed).toBeInstanceOf(Error);
+						expect((closed as Error).message).toBe("KIT_CLOSED");
+					}
+					expect(checks).toBe(2);
+					expect(fired).toBe(true);
+					expect(postVerifyChecks).toBe(target + 1);
+					expect(await state(w)).toEqual({ state: "active", g: "1" });
+					expect(await w.query(`SELECT 1 FROM ${w.rec}lifecycle`)).toHaveLength(0);
+					expect(await w.query(`SELECT 1 FROM ${w.rec}operation`)).toHaveLength(0);
+				}
+				if (!w.host) throw Error();
+				const runtime = createSharingBindingRuntime(w.c, { live: () => undefined }, true);
+				const admitter = createMembershipAdmitter(w.c, w.seal, w.host.connection, w.executor);
+				await w.query(`INSERT INTO ${w.app}member VALUES ('t-probe','alice','m-probe','on')`);
+				await w.query(`INSERT INTO ${w.app}member VALUES ('t3','alice','m-t3','on')`);
+				offset = 0;
+				let probeCalls = 0;
+				expect(
+					await runtime.guardAdmission(
+						() => {
+							probeCalls++;
+						},
+						() => admitter.admit({ tenantId: "t-probe", subjectId: "alice" }),
+					),
+				).toEqual({ status: "admitted", generation: 2n });
+				expect(probeCalls).toBeGreaterThan(2);
+				for (const mode of ["expire", "close"] as const) {
+					let calls = 0;
+					let fired = false;
+					let open = true;
+					offset = 0;
+					const guard = () => {
+						calls++;
+						if (!open) throw Error("KIT_CLOSED");
+						if (calls === probeCalls - 1)
+							queueMicrotask(() => {
+								fired = true;
+								if (mode === "expire") offset += 20000;
+								else open = false;
+							});
+					};
+					const runAdmit = () =>
+						runtime.guardAdmission(guard, () =>
+							admitter.admit({ tenantId: "t3", subjectId: "alice" }),
+						);
+					if (mode === "expire")
+						expect(await runAdmit()).toEqual({ status: "refused", reason: "unproven" });
+					else {
+						// Capture explicitly: Bun 1.4.3 expect().rejects hangs on reused worker threads.
+						const closed = await runAdmit().then(
+							() => undefined,
+							(error: unknown) => error,
+						);
+						expect(closed).toBeInstanceOf(Error);
+						expect((closed as Error).message).toBe("KIT_CLOSED");
+					}
+					expect(fired).toBe(true);
+					expect(calls).toBe(probeCalls);
+					expect(
+						await w.query(`SELECT 1 FROM ${w.app}rb_binding WHERE tenant_id='t3'`),
+					).toHaveLength(0);
+					expect(await w.query(`SELECT 1 FROM ${w.rec}history WHERE tenant_id='t3'`)).toHaveLength(
+						0,
+					);
+					expect(
+						await w.query(`SELECT 1 FROM ${w.rec}tenure_claim WHERE tenant_id='t3'`),
+					).toHaveLength(0);
+					expect(
+						await w.query(`SELECT 1 FROM ${w.rec}tenant_counter WHERE tenant_id='t3'`),
+					).toHaveLength(0);
+				}
+			} finally {
+				performance.now = originalNow;
+				await w.close();
+			}
+		},
+	);
 	run(
 		`${dialect}: exact retirement replay succeeds while a sibling later freezes the account`,
 		async () => {

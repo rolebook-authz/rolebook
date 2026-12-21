@@ -97,7 +97,7 @@ import {
 import type { MembershipCatalogInspector } from "./membership-catalog-inspection.js";
 import { admitFirst } from "./membership-reconciliation-admission.js";
 import type { Work } from "./membership-reconciliation-inventory.js";
-import { Refusal, type Seal } from "./membership-reconciliation-layout.js";
+import { Refusal, requireFact, type Seal } from "./membership-reconciliation-layout.js";
 import { checked, planPhase, type PhaseTicket } from "./membership-reconciliation-phase.js";
 import { withPinnedSearchPath } from "./membership-reconciliation-postgres.js";
 import type {
@@ -2048,13 +2048,20 @@ export function createMembershipReconciliationOwner(
 	type Body<T> = (writer: {
 		query(text: string, values: readonly string[]): Promise<{ readonly rows: readonly Row[] }>;
 	}) => Promise<T>;
-	let owned: <T>(remainingMs: () => number, body: Body<T>) => Promise<T>;
+	let owned: <T>(remainingMs: () => number, authorize: () => void, body: Body<T>) => Promise<T>;
+	const beforeCommit =
+		(authorize: () => void, remainingMs: () => number): Finish<unknown> =>
+		() => {
+			authorize();
+			requireFact(remainingMs() > 0);
+			return "commit";
+		};
 	let file: string | undefined;
 	if (dialect === "postgres") {
 		const pool = connection as BindingPgPool;
 		requirePool(pool, what);
 		requireUnpipelined(pool, what);
-		owned = (remainingMs, body) =>
+		owned = (remainingMs, authorize, body) =>
 			retrying(dialect, remainingMs, () =>
 				ownedPostgres(
 					pool,
@@ -2063,7 +2070,7 @@ export function createMembershipReconciliationOwner(
 						body({
 							query: async (text, values) => ({ rows: answerRows(await raw(text, values)) }),
 						}),
-					"commit",
+					beforeCommit(authorize, remainingMs),
 					"serializable",
 				),
 			);
@@ -2086,7 +2093,7 @@ export function createMembershipReconciliationOwner(
 				throw new ConsistencyUnavailableError("dependency_unavailable");
 			file = expected;
 		};
-		owned = (remainingMs, body) =>
+		owned = (remainingMs, authorize, body) =>
 			retrying(dialect, remainingMs, async () => {
 				await sameFile();
 				return ownedSqlite(
@@ -2101,21 +2108,26 @@ export function createMembershipReconciliationOwner(
 								return { rows: answerRows({ rows }) };
 							},
 						}),
-					"commit",
+					beforeCommit(authorize, remainingMs),
 				);
 			});
 	}
 	return Object.freeze({
 		dialect,
 		phase: (ticket: PhaseTicket) =>
-			owned(ticket.remainingMs, (writer) => planPhase(captured, seal, ticket, writer)),
+			owned(
+				ticket.remainingMs,
+				() => ticket.authorize(),
+				(writer) => planPhase(captured, seal, ticket, writer),
+			),
 		admit: (request: AdmissionRequest, remainingMs: () => number) => {
 			const authorize = admissionGuards.getStore() ?? (() => {});
-			return owned(remainingMs, async (writer) => {
+			return owned(remainingMs, authorize, async (writer) => {
 				authorize();
 				const { s } = checked(captured, writer, { authorize, remainingMs }, true);
 				const result = await withPinnedSearchPath(s, () => admitFirst(s, seal, request), true);
 				authorize();
+				requireFact(remainingMs() > 0);
 				return result;
 			});
 		},
