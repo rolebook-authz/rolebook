@@ -27,7 +27,7 @@ import {
 	createResourceSharingMigrations,
 	type PostgresResourceDescriptor,
 } from "@rolebook/sharing-postgres";
-import { Pool } from "pg";
+import { Client, Pool } from "pg";
 import {
 	type ConsoleConnector,
 	type ConsoleConnectorOptions,
@@ -275,10 +275,18 @@ VALUES ($1, $2, 'user', 'usr_owner', $3, 'project:update', $4, $5, '{}'::jsonb, 
 		},
 		toEvent: toConsoleEvent,
 		async dispose() {
+			// A stopped audit stream can still have a claim in flight. Drain its transactions
+			// before DROP SCHEMA takes exclusive locks on the outbox and quarantine tables.
+			await pool.end();
+			const cleanup = new Client({
+				connectionString: postgresUrl,
+				connectionTimeoutMillis: 10_000,
+			});
 			try {
-				await executor.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+				await cleanup.connect();
+				await cleanup.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
 			} finally {
-				await pool.end();
+				await cleanup.end();
 			}
 		},
 	};
