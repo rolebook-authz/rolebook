@@ -1,25 +1,27 @@
 import type { Framework } from "./project.js";
 
 /** The starting policy of the rolebook-setup skill: rename it to your own model. */
-export const POLICY_TEMPLATE = `import { definePolicy } from "@rolebook/core";
+export function policyTemplate(individual = false): string {
+	return `import { definePolicy } from "@rolebook/core";
 
 // Rename the resources, actions and roles to your own model. Every action is concrete; a rule may
 // use "type:*", a check never does. See https://rolebook.dev/docs/policies
 export const policy = definePolicy({
 	version: "1.0.0",
 	resources: {
-		workspace: { actions: ["read"] },
-		project: {
-			parent: "workspace",
-			actions: ["read", "update", "manage_members", "manage_invitations", "transfer_ownership"],
+${individual ? "" : `		workspace: { actions: ["read"] },\n`}		project: {
+${individual ? "" : `			parent: "workspace",\n`}			actions: ["read", "update", "manage_members", "manage_invitations", "transfer_ownership"],
 		},
 	},
 	roles: {
-		workspace_member: {
+${
+	individual
+		? ""
+		: `		workspace_member: {
 			scope: "workspace",
 			rules: [{ effect: "allow", permission: "workspace:read" }],
-		},
-		project_owner: { scope: "project", rules: [{ effect: "allow", permission: "project:*" }] },
+		},\n`
+}		project_owner: { scope: "project", rules: [{ effect: "allow", permission: "project:*" }] },
 		project_editor: {
 			scope: "project",
 			rules: [
@@ -31,6 +33,8 @@ export const policy = definePolicy({
 	},
 });
 `;
+}
+export const POLICY_TEMPLATE = policyTemplate();
 
 const BINDING_NOTE = `	// Read the signed-in user from your own session, never from the request body, and load their
 	// role assignments by tenant and user id. Until this is filled in, every check is denied.`;

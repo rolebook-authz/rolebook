@@ -1,7 +1,7 @@
 import { posix } from "node:path";
 import type { Framework } from "./project.js";
 import type { AuthProvider, Database, PackageManager } from "./stack.js";
-import { POLICY_TEMPLATE, templatesFor } from "./templates.js";
+import { policyTemplate, templatesFor } from "./templates.js";
 
 /**
  * Installer recipes over the existing @rolebook/* packages. A recipe is data: the packages to add
@@ -17,6 +17,7 @@ export interface RecipeChoices {
 	/** Sharing only. */
 	readonly db?: Database;
 	readonly auth?: AuthProvider;
+	readonly accounts?: "individual";
 	readonly react?: boolean;
 	readonly adapterTests?: boolean;
 }
@@ -108,7 +109,9 @@ export function recipePackages(choices: RecipeChoices): RecipePackages {
 	if (choices.mode === "core") return { dependencies: ["@rolebook/core"], devDependencies };
 	const auth = choices.auth ?? "custom";
 	const dependencies = ["@rolebook/core", "@rolebook/sharing"];
-	if (auth === "better-auth") dependencies.push("@rolebook/better-auth", "better-auth");
+	if (choices.accounts)
+		dependencies.push("@rolebook/server", auth === "clerk" ? "@clerk/backend" : "better-auth");
+	else if (auth === "better-auth") dependencies.push("@rolebook/better-auth", "better-auth");
 	else {
 		dependencies.push("@rolebook/server");
 		if (auth === "clerk") dependencies.push("@rolebook/sharing-clerk", "@clerk/backend");
@@ -123,7 +126,7 @@ export function recipePackages(choices: RecipeChoices): RecipePackages {
 	}
 	if (choices.react === true) {
 		dependencies.push("@rolebook/client", "@rolebook/react");
-		if (auth === "better-auth") dependencies.push("nanostores");
+		if (!choices.accounts && auth === "better-auth") dependencies.push("nanostores");
 	}
 	if (choices.adapterTests === true) devDependencies.push("@rolebook/sharing-testkit");
 	return { dependencies, devDependencies };
@@ -200,14 +203,18 @@ export const executor = createPgExecutor(pool);
 export const projectTable = {
 	resourceType: "project",
 	table: ["public", "project"],
-	tenantColumn: "workspace_id",
+	tenantColumn: "${choices.accounts ? "tenant_id" : "workspace_id"}",
 	idColumn: "id",
 	resourceVersionColumn: "version",
 	sharingTablePrefix: "project",
 	resourceFromRow: (row) =>
-		trustedResource({ type: "project", id: String(row.id) }, [
+		trustedResource({ type: "project", id: String(row.id) }${
+			choices.accounts
+				? ""
+				: `, [
 			{ type: "workspace", id: String(row.workspace_id) },
-		]),
+		]`
+		}),
 } as const satisfies PostgresResourceDescriptor;
 `;
 	}
@@ -394,6 +401,55 @@ const CONTEXT_DOC = `/**
  */`;
 
 function contextTemplate(choices: RecipeChoices, imp: (to: string) => string): string {
+	if (choices.accounts) {
+		const clerk = choices.auth === "clerk";
+		return `${SERVER_ONLY}
+import type { TenantContext } from "@rolebook/sharing";
+import { accounts } from "${imp("identity")}";
+${
+	clerk
+		? `import { createClerkClient } from "@clerk/backend";
+import { requiredEnv } from "${imp("env")}";
+
+const authorizedParties = requiredEnv("CLERK_AUTHORIZED_PARTIES").split(",").map((value) => {
+	const url = new URL(value);
+	if ((url.protocol !== "https:" && url.protocol !== "http:") || url.origin !== value)
+		throw new Error("Set CLERK_AUTHORIZED_PARTIES to comma-separated HTTP(S) origins");
+	return value;
+});
+const clerk = createClerkClient({
+	secretKey: requiredEnv("CLERK_SECRET_KEY"),
+	publishableKey: requiredEnv("${choices.framework === "next" ? "NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY" : "CLERK_PUBLISHABLE_KEY"}"),
+});`
+		: `import { auth } from "${imp("auth")}";
+import { readAccountSession, type AccountEndpoint } from "${imp("account-session")}";
+
+// Better Auth omits server-only endpoints from its public API type.
+const readAccount = (auth.api as { rolebookAccountSession?: AccountEndpoint }).rolebookAccountSession;
+if (typeof readAccount !== "function") throw new Error("Install the generated accountSession plugin");`
+}
+
+${CONTEXT_DOC}
+export async function getContext(request: Request): Promise<TenantContext | undefined> {
+	const query = new URL(request.url).searchParams;
+	if (request.headers.has("x-rolebook-workspace") || request.headers.has("x-rolebook-workspace-id")
+		|| query.has("workspace") || query.has("workspaceId") || query.has("workspace_id"))
+		return undefined;
+${
+	clerk
+		? `	const state = await clerk.authenticateRequest(request, { authorizedParties, acceptsToken: "session_token" });
+	if (state.isAuthenticated !== true || state.tokenType !== "session_token") return undefined;
+	const userId = state.toAuth().userId;`
+		: `	const session = readAccount && await readAccountSession(readAccount, request.headers);
+	if (!session || session.userId !== session.sessionUserId) return undefined;
+	const userId = session.userId;`
+}
+	const context = accounts.contextForUser(userId);
+	return context && matchesExpectedScope(request, context);
+}
+
+${EXPECTED_SCOPE}`;
+	}
 	if (choices.auth === "clerk") {
 		const publishable =
 			choices.framework === "next" ? "NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY" : "CLERK_PUBLISHABLE_KEY";
@@ -515,7 +571,7 @@ const lockEligibleSubjects = ${fence};
 
 function sharingTemplate(choices: RecipeChoices, imp: (to: string) => string): string {
 	const db = choices.db ?? "postgres";
-	if (choices.auth === "better-auth") {
+	if (!choices.accounts && choices.auth === "better-auth") {
 		const storage =
 			db === "sqlite"
 				? `{ dialect: "sqlite", database }`
@@ -566,7 +622,7 @@ export const sharingOptions = {
 	}
 	const options = db === "sqlite" ? "SqliteSharingStackOptions" : "PostgresSharingStackOptions";
 	const adapter = db === "sqlite" ? "sharing-sqlite" : "sharing-postgres";
-	const custom = choices.auth !== "clerk" && choices.auth !== "workos";
+	const custom = !choices.accounts && choices.auth !== "clerk" && choices.auth !== "workos";
 	const fenceImport =
 		db === "sqlite"
 			? "createSqliteMembershipEligibilityFence"
@@ -597,7 +653,7 @@ export const sharingOptions = {
 		custom
 			? ""
 			: `
-	// The ${PROVIDER_NAMES[choices.auth as "clerk" | "workos"]} projection supplies the evidence strict listing needs.
+	// The ${choices.accounts ? "account table" : `${PROVIDER_NAMES[choices.auth as "clerk" | "workos"]} projection`} supplies the evidence strict listing needs.
 	features: { listing: true },
 	requireCapabilities: ["listing"],`
 	}
@@ -646,7 +702,7 @@ ${
 `;
 	}
 
-	if (choices.auth === "better-auth") {
+	if (!choices.accounts && choices.auth === "better-auth") {
 		return `${SERVER_ONLY}
 ${header}
 import { getRolebookMigrations } from "@rolebook/better-auth";
@@ -666,7 +722,7 @@ else {
 		? "planSqliteSharingStackMigrations"
 		: "planPostgresSharingStackMigrations";
 	const adapter = sqlite ? "sharing-sqlite" : "sharing-postgres";
-	const provider = choices.auth === "clerk" || choices.auth === "workos";
+	const provider = !choices.accounts && (choices.auth === "clerk" || choices.auth === "workos");
 	const run = `const plan = ${planner}(sharingOptions);
 if (process.argv.includes("--print")) {
 ${provider ? "\tconsole.log(identity.migrations.compile());\n" : ""}	console.log(plan.compile());
@@ -735,7 +791,7 @@ const ACTIONS = `{
 }`;
 
 function providerTemplate(choices: RecipeChoices, imp: (to: string) => string): string {
-	if (choices.auth === "better-auth") {
+	if (!choices.accounts && choices.auth === "better-auth") {
 		return `"use client";
 
 ${CLIENT_BOUNDARY}
@@ -758,14 +814,18 @@ export function RolebookProvider({ children }: { readonly children: ReactNode })
 ${CLIENT_BOUNDARY}
 import { createSharingClient } from "@rolebook/client";
 import { SharingProvider } from "@rolebook/react";
-import type { ReactNode } from "react";
+${
+	choices.accounts
+		? 'import { useMemo, type ReactNode } from "react";'
+		: `import type { ReactNode } from "react";
 
-const client = createSharingClient({ baseUrl: "/api/sharing" });
+const client = createSharingClient({ baseUrl: "/api/sharing" });`
+}
 
 /**
  * Labels for the signed-in session, passed down from a server component that read the same
  * verified session as getContext. Keep them equal to the session the client sends: they key the
- * caches, they are never sent.
+ * caches${choices.accounts ? ". Actor and tenant are sent only to confirm the session scope." : ", they are never sent."}
  */
 export interface RolebookScope {
 	readonly actor: string;
@@ -781,7 +841,16 @@ export function RolebookProvider({
 	readonly scope: RolebookScope;
 	readonly children: ReactNode;
 }) {
-	return (
+${
+	choices.accounts
+		? `	const { actor, tenant } = scope;
+	const client = useMemo(() => createSharingClient({
+		baseUrl: "/api/sharing",
+		headers: { "x-rolebook-actor": actor, "x-rolebook-tenant": tenant },
+	}), [actor, tenant]);
+`
+		: ""
+}	return (
 		<SharingProvider client={client} scope={scope} actions={${ACTIONS.replaceAll("\n", "\n\t\t")}}>
 			{children}
 		</SharingProvider>
@@ -905,13 +974,17 @@ export const POST = handleIdentityWebhook;
 `;
 }
 
-function nextAuthRoute(imp: (to: string) => string): string {
+function nextAuthRoute(imp: (to: string) => string, individual = false): string {
 	return `import { toNextJsHandler } from "better-auth/next-js";
 import { auth } from "${imp("auth")}";
 
-// Better Auth, with the Rolebook endpoints under /api/auth/rolebook/.
+${individual ? "// Sharing is served separately at /api/sharing." : "// Better Auth, with the Rolebook endpoints under /api/auth/rolebook/."}
 export const { GET, POST } = toNextJsHandler(auth);
 `;
+}
+
+export function individualMarker(auth?: AuthProvider): string {
+	return `// Rolebook individual accounts (${auth})`;
 }
 
 /** The files a recipe writes, relative to the project directory. */
@@ -925,12 +998,16 @@ export function recipeFiles(choices: RecipeChoices, layout: Layout): ScaffoldFil
 	const files: ScaffoldFile[] = [];
 	const add = (path: string, build: (imp: (to: string) => string) => string) => {
 		const imp = (to: string) => importPath(choices.framework, path, posix.join(layout.authz, to));
-		files.push({ path, contents: build(imp) });
+		const marker =
+			choices.accounts && path.startsWith(`${layout.authz}/`) && path.endsWith(".ts")
+				? `${individualMarker(choices.auth)}\n`
+				: "";
+		files.push({ path, contents: marker + build(imp) });
 	};
 	const inAuthz = (name: string) => posix.join(layout.authz, name);
 	const auth = choices.auth ?? "custom";
 	const db = choices.db ?? "postgres";
-	add(inAuthz("policy.ts"), () => POLICY_TEMPLATE);
+	add(inAuthz("policy.ts"), () => policyTemplate(!!choices.accounts));
 	add(inAuthz("resources.ts"), () => RESOURCES_TEMPLATE);
 	add(inAuthz("env.ts"), () => ENV_TEMPLATE);
 	add(inAuthz("database.ts"), (imp) => databaseTemplate(choices, imp));
@@ -947,9 +1024,90 @@ export const filename = requiredEnv("SQLITE_PATH");
 export const executor = createBunSqliteQueryExecutor({ filename });
 `,
 		);
-	if (auth === "clerk" || auth === "workos")
+	if (choices.accounts) {
+		add(
+			inAuthz("identity.ts"),
+			(imp) => `${SERVER_ONLY}
+import { createPostgresAccountIdentity } from "@rolebook/sharing-postgres";
+import { executor } from "${imp("database")}";
+import { requiredEnv } from "${imp("env")}";
+
+// Provision and revoke accounts in trusted application lifecycle code, never during a request.
+export const accounts = createPostgresAccountIdentity({
+	executor,
+	table: ["public", "rolebook_account"],
+	namespace: requiredEnv("ROLEBOOK_ACCOUNT_NAMESPACE"),
+	provider: "${auth}",
+});
+export const identity = accounts.identity;
+`,
+		);
+		if (auth === "better-auth") {
+			add(
+				inAuthz("account-session.ts"),
+				() => `${SERVER_ONLY}
+import type { BetterAuthPlugin } from "better-auth";
+import { createAuthEndpoint, getAuthoritativeSessionFromCtx, isStateful } from "better-auth/api";
+
+// An after hook can replace the result. Accept only the frozen answer minted for this call.
+const CALL = Symbol("account-session");
+type Answer = Readonly<{ userId: unknown; sessionUserId: unknown }>;
+const answers = new WeakMap<object, Answer>();
+export type AccountEndpoint = (input: { headers: Headers; [CALL]: object }) => Promise<unknown>;
+
+export async function readAccountSession(endpoint: AccountEndpoint, headers: Headers) {
+    const call = {};
+    const result = await endpoint({ headers, [CALL]: call });
+    const answer = answers.get(call);
+    answers.delete(call);
+    return result === answer ? answer : undefined;
+}
+
+// Keep this endpoint server-only. A customSession projection can replace getSession.
+export const accountSession = {
+    id: "rolebook-account-session",
+    endpoints: {
+        rolebookAccountSession: createAuthEndpoint(
+            "/rolebook/account-session",
+            { method: "GET", metadata: { SERVER_ONLY: true, isAction: false } },
+            async (ctx) => {
+                if (!isStateful(ctx)) return null;
+                const current = await getAuthoritativeSessionFromCtx(ctx);
+                if (!current?.session || !current.user) return null;
+                const answer = Object.freeze({ userId: current.user.id, sessionUserId: current.session.userId });
+                const call = (ctx as { [CALL]?: object })[CALL];
+                if (call) answers.set(call, answer);
+                return answer;
+            },
+        ),
+    },
+} satisfies BetterAuthPlugin;
+`,
+			);
+			add(
+				inAuthz("auth.ts"),
+				(imp) => `${SERVER_ONLY}
+import { betterAuth } from "better-auth";
+import { pool } from "${imp("database")}";
+import { accountSession } from "${imp("account-session")}";
+
+// Already have Better Auth? Add accountSession to that instance's plugins,
+// then re-export the same instance here, for example: export { auth } from "../auth";
+export const auth = betterAuth({
+    database: pool,
+    emailAndPassword: { enabled: true },
+    plugins: [accountSession],
+});
+`,
+			);
+			if (choices.framework === "next")
+				add(posix.join(layout.app, "api/auth/[...all]/route.ts"), (imp) =>
+					nextAuthRoute(imp, true),
+				);
+		}
+	} else if (auth === "clerk" || auth === "workos")
 		add(inAuthz("identity.ts"), (imp) => identityTemplate(auth, db, imp));
-	if (auth === "better-auth") {
+	if (!choices.accounts && auth === "better-auth") {
 		add(inAuthz("sharing.ts"), (imp) => sharingTemplate(choices, imp));
 		add(inAuthz("auth.ts"), (imp) => authTemplate(choices, imp));
 		add(inAuthz("migrate.ts"), (imp) => migrateTemplate(choices, imp));
@@ -973,7 +1131,7 @@ export const executor = createBunSqliteQueryExecutor({ filename });
 		add(inAuthz("rolebook-provider.tsx"), (imp) => providerTemplate(choices, imp));
 	if (choices.framework === "next") {
 		add(posix.join(layout.app, "api/sharing/[...rolebook]/route.ts"), nextSharingRoute);
-		if (auth === "clerk" || auth === "workos")
+		if (!choices.accounts && (auth === "clerk" || auth === "workos"))
 			add(posix.join(layout.app, `api/webhooks/${auth}/route.ts`), (imp) =>
 				nextWebhookRoute(auth, imp),
 			);

@@ -1,0 +1,169 @@
+---
+title: Share without organizations
+description: Use Clerk or Better Auth for sign-in and let individual accounts own and share projects on PostgreSQL.
+---
+
+Alice signs in and creates a project. Only Alice can see it. She can invite Bob as a
+viewer, change his role to editor, then remove him. Neither user needs a workspace.
+
+Choose the model that matches who controls access.
+
+| Your app | Where access comes from |
+| --- | --- |
+| Personal projects | A project owner and the people they invite. Start here. |
+| Clubs or communities | Separate roles on each [group resource](/docs/recipes/independent-groups). One person can administer one group and be a member of another. |
+| Organization-based SaaS | The active organization selects the tenant. Use [Clerk Organizations](/docs/sharing-clerk) or the [Better Auth plugin](/docs/better-auth). |
+
+## Generate the server files
+
+Use a CLI and PostgreSQL adapter that include the individual account recipe (1.3.0 or
+later in the 1.x line) with `@rolebook/sharing` 2.0.1 or later in the 2.x line. Check [published versions](/docs/installation) before installing.
+Run **one** of these commands with the CLI installed in your project.
+
+```sh
+npx --no rolebook init --accounts individual --auth clerk --db postgres
+npx --no rolebook init --accounts individual --auth better-auth --db postgres
+```
+
+The choice is explicit. Omitting `--accounts individual` keeps the organization recipe.
+A session without an active organization cannot switch an organization app into this mode.
+The CLI refuses conflicting generated setups and preserves existing files. Review any
+custom files before wiring them in. Switching an existing app requires a data migration.
+
+## Bind sign-in to one app
+
+Set `DATABASE_URL`, the [two sharing keys](/docs/sharing/setup#secret-keys)
+(`ROLEBOOK_INVITATION_KEY` and `ROLEBOOK_LISTING_CURSOR_KEY`), and
+`ROLEBOOK_ACCOUNT_NAMESPACE` on the server. Choose a stable, distinct namespace for each
+app and sign-in deployment, such as `photos-prod`. Use 1–96 ASCII letters, digits,
+dots, underscores or hyphens, starting with a letter or digit.
+
+The generated `identity.ts` exports `accounts`. All users in this app share one internal
+tenant ID, for example `account:clerk:photos-prod`. This lets Alice invite Bob across
+accounts. It grants no access by itself. Use `accounts.tenantId` for every application
+query and insert. Changing the namespace or provider selects a separate set of accounts
+and resources. Never recycle a namespace or a user ID.
+
+- **Clerk** needs `CLERK_SECRET_KEY`, `CLERK_PUBLISHABLE_KEY` (on Next.js use
+  `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`) and `CLERK_AUTHORIZED_PARTIES`. Supply exact
+  comma-separated HTTP(S) origins such as `https://app.example.com,http://localhost:3000`
+  without spaces, paths or trailing slashes. The server accepts verified session tokens
+  and uses only the signed-in user ID. Organization claims and metadata grant nothing.
+- **Better Auth** uses database sessions. For an existing app, import `accountSession`
+  from the generated `account-session.ts`, add it to the `plugins` array of the instance
+  that handles sign-in, and re-export that instance from the generated `auth.ts`.
+  For a new app, configure the generated instance and migrate its tables separately.
+  The server-only endpoint reads the stored session even when `customSession` changes the
+  user and session returned to clients. It checks that both stored IDs agree and refuses
+  stateless sessions and answers replaced by response hooks. No organization plugin is required.
+
+Serve Sharing under `/api/sharing` for either provider. Follow the generated mounting
+instructions for your framework. Better Auth continues to handle its own sign-in routes.
+The optional `x-rolebook-actor` and `x-rolebook-tenant` headers can only confirm the
+verified session scope. Conflicts, workspace selectors and missing sessions are refused.
+The generated React provider sends both headers for the displayed scope so a stale tab cannot act as a newly signed-in user.
+Keep authentication failures generic and account status private.
+
+## Create the application tables
+
+Run these statements in your application migration before the generated `migrate.ts`.
+Use a schema controlled by your application. If you change it, update the descriptors too.
+
+```sql
+CREATE TABLE public.rolebook_account (
+  tenant_id text NOT NULL, subject_type text NOT NULL, id text NOT NULL,
+  eligible boolean NOT NULL, revision bigint NOT NULL,
+  assignments jsonb NOT NULL, groups jsonb NOT NULL, attributes jsonb NOT NULL,
+  expires_at timestamptz,
+  PRIMARY KEY (tenant_id, subject_type, id)
+);
+CREATE TABLE public.project (
+  tenant_id text NOT NULL, id text NOT NULL, version text NOT NULL,
+  PRIMARY KEY (tenant_id, id)
+);
+```
+
+Review the generated migration with `--print`, then run it once during deployment.
+It creates the Sharing tables. Your app owns the two tables above.
+
+## Provision people and create projects
+
+At trusted enrollment, provision the exact verified account ID. Never provision someone
+because they attempted to access a resource. Repeating enrollment leaves disabled accounts
+disabled. The declarations below stand for the generated server exports from `database.ts`,
+`identity.ts` and `sharing.ts`.
+
+```ts
+import {
+  withSerializableTransaction, type createPostgresAccountIdentity,
+  type createPostgresSharingStack, type createPgExecutor,
+} from "@rolebook/sharing-postgres";
+
+declare const executor: ReturnType<typeof createPgExecutor>;
+declare const accounts: ReturnType<typeof createPostgresAccountIdentity>;
+declare const stack: Awaited<ReturnType<typeof createPostgresSharingStack>>;
+
+function verifiedUser(verifiedId: string) {
+  const context = accounts.contextForUser(verifiedId);
+  if (!context) throw new Error("Invalid user ID");
+  return context.actor;
+}
+
+async function enroll(verifiedId: string) {
+  const user = verifiedUser(verifiedId);
+  return withSerializableTransaction(executor, tx =>
+    accounts.lifecycle.provisionInTransaction(tx, user));
+}
+
+async function disable(verifiedId: string) {
+  const user = verifiedUser(verifiedId);
+  return withSerializableTransaction(executor, tx =>
+    accounts.lifecycle.setEligibilityInTransaction(tx, user, false));
+}
+
+async function createProject(verifiedId: string, projectId: string) {
+  const owner = verifiedUser(verifiedId);
+  const { tenantId } = accounts;
+  const adapter = stack.adapters.project;
+  if (!adapter) throw new Error("Missing project adapter");
+  await withSerializableTransaction(executor, async tx => {
+    await tx.query(
+      "INSERT INTO public.project (tenant_id, id, version) VALUES ($1, $2, '1')",
+      [tenantId, projectId],
+    );
+    const result = await adapter.initializeResourceInTransaction(tx, {
+      tenantId, resourceId: projectId, owner, actor: owner, occurredAt: new Date(),
+    });
+    if (result !== "applied") throw new Error("Project initialization failed");
+  });
+}
+```
+
+`contextForUser` checks the ID format. Only call it with an ID your server has already
+authenticated. Apply your own project creation policy before calling `createProject`.
+For existing resources use the [Sharing checks](/docs/sharing) before returning data.
+
+## Invite, revoke and disable
+
+Invite a provisioned, eligible user by exact subject, such as
+`{ type: "subject", subject: { type: "user", id: "user_42" } }`. Email invitations
+are unavailable. A new invitation and its preview refuse an absent or disabled recipient.
+If either recipient eligibility observation expires before preview completes, retry after
+`CONFLICT`. A still-authorized issuer retrying a committed invitation with the same key
+and inputs receives `ALREADY_APPLIED` without a token even if the recipient has since left.
+The write also checks the locked recipient's expiry just before commit. Only that user
+can accept, once, in the same tenant. Acceptance rechecks
+both the issuer and the recipient. Disablement blocks acceptance while either party is
+ineligible. Revoke a pending invitation if it should never become usable again.
+
+A point check reflects eligibility at lookup time. A strict list reads identity and
+resources in one snapshot. Sharing writes check eligibility inside their transaction.
+A successful point check alone cannot authorize a later database write.
+
+**Your app must synchronize remote changes.** A Clerk ban or deletion and a Better Auth
+account change do not update this table automatically. A still-valid session can keep
+working until the local change commits or authentication stops accepting it. Connect
+trusted account events or a reconciliation job to `disable`. Disablement keeps grants
+and history. Explicitly enabling the same account again restores access from grants
+that remain valid. For permanent removal, resolve ownership and
+[retire access](/docs/sharing-postgres#keep-accounts-in-sync) before deleting the account.

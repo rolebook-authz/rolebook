@@ -24,6 +24,8 @@ export interface AdapterCapabilityAttestation {
 	readonly pageIdentitySource: object | undefined;
 	readonly readEligibleSubjectsCallable: boolean;
 	readonly invitationRecipientFence: boolean;
+	/** Application-owned accounts admit invitations only to eligible individual users. */
+	readonly requiresEligibleUserInvitation?: boolean;
 	readonly policyFence: boolean;
 	readonly listingKeyColumns: boolean;
 	/** Earlier Sharing versions inspect this field for the original text profile. */

@@ -1,3 +1,4 @@
+import { assertAccountStack } from "./account-identity.js";
 import { descriptorHierarchyProfile } from "./hierarchy-profile.js";
 import { createPolicyCatalogRegistrationMigrations } from "./policy-catalog.js";
 
@@ -129,6 +130,7 @@ export async function createPostgresSharingStack(
 	const fencePolicy = versioned ? createPostgresPolicyFence(policyOptions) : undefined;
 	const identity = options.identity;
 	const { source, lockInvitationRecipient } = identity;
+	assertAccountStack(identity, source, executor);
 	const projectionOptions =
 		"projection" in identity ? captureStackDescriptor(identity.projection) : undefined;
 	const teamGraph = features?.teams && Object.freeze({ ...features.teams });

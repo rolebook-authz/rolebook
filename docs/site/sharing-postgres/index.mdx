@@ -25,6 +25,11 @@ over `pg`, Postgres.js, Kysely, Drizzle, or your own database boundary.
 
 ## Local accounts
 
+With Clerk or Better Auth and no organizations, start with the
+[individual account recipe](/docs/recipes/individual-accounts).
+It uses `createPostgresAccountIdentity` to bind a verified user ID to one app and sign-in
+deployment. The lower-level adapter below also supports custom identity providers.
+
 If your app has individual accounts and no organizations, choose one stable tenant ID in server
 configuration. Use it for the resource rows, identity rows and calls to `forTenant`. Authenticate each
 actor on the server. A background job can act as a non-login service account with its own subject type.

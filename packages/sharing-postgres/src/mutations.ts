@@ -415,6 +415,18 @@ async function fenceMutation(
 	const { options } = context;
 	const { tenantId } = input;
 	const adapter = boundAdapter(context);
+	// An individual-account invitation can target only an existing, enabled user. Add the
+	// recipient to the same ordered lock pass as the actor. Other identity models may invite
+	// prospective members and keep their existing behavior.
+	if (context.accountTable && input.mutation.kind === "issueInvitation") {
+		const { recipient } = input.mutation.invitation;
+		if (recipient.type !== "subject" || recipient.subject.type !== "user")
+			return { status: "invalid", reason: "identity_ineligible" };
+		input = {
+			...input,
+			requiredEligibleSubjects: [...input.requiredEligibleSubjects, recipient.subject],
+		};
+	}
 	const fenced = await fenceSharingMutation(input, {
 		...(adapter ? { boundWrite: { adapter, scopedTransaction: transaction } } : {}),
 		groupSubjectTypes: context.groupSubjectTypes,
@@ -602,7 +614,14 @@ export async function applyMutationInTransaction(
 			await mutationCompletionPlan(context, transaction, input, owner, boundIncarnation, outcome),
 		);
 	if (!stopped || boundIncarnation)
-		await sealMutationExpiries(context, transaction, input.reliedAuthorityExpiries);
+		await sealMutationExpiries(
+			context,
+			transaction,
+			input.reliedAuthorityExpiries,
+			input.mutation.kind === "issueInvitation" && context.accountTable
+				? { tenantId: input.tenantId, recipient: input.mutation.invitation.recipient }
+				: undefined,
+		);
 	return outcome;
 }
 
@@ -610,13 +629,36 @@ export async function sealMutationExpiries(
 	context: PostgresAdapterContext,
 	transaction: ParameterizedSqlExecutor,
 	expiries: readonly number[] | undefined,
+	invitation?: {
+		tenantId: string;
+		recipient: MutationOf<"issueInvitation">["invitation"]["recipient"];
+	},
 ): Promise<void> {
-	if (expiries?.length) {
-		let deadline = Infinity;
-		for (const at of expiries) {
-			if (!validEpochMs(at)) throw new StoppedMutationError({ status: "conflict" });
-			deadline = Math.min(deadline, at);
-		}
+	let deadline = Infinity;
+	for (const at of expiries ?? []) {
+		if (!validEpochMs(at)) throw new StoppedMutationError({ status: "conflict" });
+		deadline = Math.min(deadline, at);
+	}
+	if (invitation) {
+		// The recipient is still locked. Judge its full-precision expiry in the same
+		// final statement as the issuer's deadline, after the effect and hooks.
+		const { tenantId, recipient } = invitation;
+		if (!context.accountTable || recipient.type !== "subject")
+			throw new StoppedMutationError({ status: "conflict" });
+		const result = await transaction.query(
+			`SELECT (eligible AND (expires_at IS NULL OR expires_at > clock_timestamp())
+ AND ($4::timestamptz IS NULL OR $4::timestamptz > clock_timestamp())) AS recipient_live
+ FROM ${context.accountTable} WHERE tenant_id = $1 AND subject_type = $2 AND id = $3`,
+			[
+				tenantId,
+				recipient.subject.type,
+				recipient.subject.id,
+				deadline === Infinity ? null : new Date(deadline),
+			],
+		);
+		if (result.rows.length !== 1 || result.rows[0]?.recipient_live !== true)
+			throw new StoppedMutationError({ status: "conflict" });
+	} else if (deadline !== Infinity) {
 		const row = first(
 			await transaction.query<SqlRow>(`SELECT (${expiryNowSql("$1")} < $2::timestamptz) AS live`, [
 				expiryClock(context),

@@ -707,7 +707,10 @@ function assertPresentedMatchesInherited(
 
 /** The final-check entry of one gate, from its authorization-time capture alone. */
 function gateCaptureLiveEntry(capture: PreviewGateCapture): GateLiveEntry {
-	return Object.freeze({ ends: capture.actorLiveEnds, evaluatedAt: capture.evaluatedAt });
+	return Object.freeze({
+		ends: [...capture.actorLiveEnds, ...(capture.recipientLiveEnds ?? [])],
+		evaluatedAt: capture.evaluatedAt,
+	});
 }
 
 /**
@@ -1336,7 +1339,7 @@ async function previewCaptured(
 		if (factsAgain === "changed") return refused("CONFLICT");
 		if (factsAgain === "unavailable") return refused("PREVIEW_UNAVAILABLE");
 		// Synchronous, after the last awaited closing read: an opening or closing
-		// gate-live actor expiry that crossed during those reads leaves no single
+		// gate-live actor or invitation recipient expiry that crossed during those reads leaves no single
 		// instant behind this answer.
 		if (gateLiveCrossed([openingActorLive, closingActorLive])) return refused("CONFLICT");
 		return Object.freeze({

@@ -87,6 +87,7 @@ import {
 	type createMutationPreparation,
 	type PreparationPorts,
 	type InvitationCandidate,
+	ineligibleInvitationRecipient,
 	invalidMutation,
 	mutationAuditEvent,
 	mutationSubject,
@@ -1568,6 +1569,7 @@ export async function attemptMutation(
 		// whose target has since left the tenant, still answers its original success.
 		if (
 			prepared.code === "NOT_TENANT_MEMBER" ||
+			prepared === ineligibleInvitationRecipient ||
 			(command.kind === "issueInvitation" && prepared.code === "INVITATION_EXPIRED") ||
 			((command.kind === "grantRole" || command.kind === "changeRole") &&
 				prepared.code === "MEMBERSHIP_EXPIRY_INVALID")
@@ -1979,6 +1981,7 @@ export interface PreviewGateCapture {
 	readonly memberRow: SharingMembership | undefined;
 	/** The qualified actor's attested ends that were valid and live at `instant`, copied. */
 	readonly actorLiveEnds: readonly number[];
+	readonly recipientLiveEnds?: readonly number[];
 	/** This gate's evaluator instant: an inherited read point's `evaluatedAt`, else its clock. */
 	readonly instant: number;
 	/** The fixed evaluator basis for `actorLiveEnds`, when the snapshot carries a read point. */
@@ -2230,6 +2233,8 @@ export async function previewMutationAuthorization(
 		state: snapshot,
 		actor: principal,
 		access,
-		capture,
+		capture: prepared.recipientLiveEnds
+			? Object.freeze({ ...capture, recipientLiveEnds: Object.freeze(prepared.recipientLiveEnds) })
+			: capture,
 	});
 }

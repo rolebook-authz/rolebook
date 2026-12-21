@@ -13,6 +13,7 @@ import {
 	registerHierarchyReadEntry,
 	type GovernanceDirectGate,
 } from "@rolebook/sharing/internal/transaction-runtime";
+import { accountTableFor } from "./account-identity.js";
 import {
 	capturePostgresPageIdentity,
 	type PostgresPageIdentity,
@@ -306,7 +307,7 @@ export function createPostgresSharingAdapter(
 ): PostgresSharingAdapter {
 	const captured = capturePostgresMembership(options);
 	const pageIdentity = capturePostgresPageIdentity(options.pageIdentity);
-	const context = createAdapterContext(options);
+	const context = createAdapterContext(options, accountTableFor(pageIdentity?.source));
 	const delegation = options.resource.delegation
 		? createPostgresDelegationStore({
 				executor: options.executor,
@@ -388,6 +389,7 @@ export function createPostgresSharingAdapter(
 		});
 	}
 	registerAdapterCapabilities(adapter, {
+		requiresEligibleUserInvitation: context.accountTable !== undefined,
 		checkedQueryExecutor: isCheckedPgExecutor(context.sql),
 		pageIdentitySource: pageIdentity?.source,
 		readEligibleSubjectsCallable:
