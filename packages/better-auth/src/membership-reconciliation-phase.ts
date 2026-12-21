@@ -2,6 +2,8 @@ import type { CapturedBinding } from "./membership-binding-config.js";
 import type { Row } from "./membership-evidence.js";
 import type { InspectionQuery } from "./membership-inspection-sqlite-metadata.js";
 import {
+	cancelPendingRejoin,
+	type CancelRejoinTicket,
 	checkReadmission,
 	planLifecycle,
 	type LifecycleTicket,
@@ -25,6 +27,7 @@ export interface Writer {
 
 /** One captured, authenticated reconciliation phase. Survives every retry of its transaction. */
 export type PhaseTicket =
+	| CancelRejoinTicket
 	| LifecycleTicket
 	| Readonly<{
 			phase: Phase;
@@ -77,6 +80,7 @@ export function planPhase(
 ): Promise<ReconcileResult | Work> {
 	const { s } = checked(c, tx, t, true);
 	if (t.phase === "lifecycle") return planLifecycle(s, seal, t);
+	if (t.phase === "cancelRejoin") return cancelPendingRejoin(s, seal, t);
 	const { phase, mandate: m } = t;
 	return withPinnedSearchPath<ReconcileResult | Work>(
 		s,

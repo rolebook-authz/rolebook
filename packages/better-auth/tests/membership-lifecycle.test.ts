@@ -1,5 +1,7 @@
 import { expect, test, setDefaultTimeout } from "bun:test";
 import { lifecycleSchema } from "../src/membership-lifecycle-schema.js";
+import { createMembershipAdmitter } from "../src/membership-reconciliation.js";
+import { createSharingBindingRuntime } from "../src/membership-runtime.js";
 import {
 	createMembershipLifecycle,
 	type RolebookLifecycleHooks,
@@ -31,7 +33,7 @@ const hooks: RolebookLifecycleHooks = {
 	},
 	async invalidateSessions() {},
 };
-function lifecycle(w: Fixture, h: RolebookLifecycleHooks = hooks) {
+function lifecycle(w: Fixture, h: RolebookLifecycleHooks = hooks, pauseAfterStart = false) {
 	if (!w.host) throw Error();
 	return createMembershipLifecycle({
 		binding: w.c,
@@ -39,7 +41,10 @@ function lifecycle(w: Fixture, h: RolebookLifecycleHooks = hooks) {
 		connection: w.host.connection,
 		executor: w.executor,
 		hooks: h,
-		reconcile: (phase, m) => w.gate[phase](w.request(phase, m)),
+		reconcile: async (phase, m) =>
+			pauseAfterStart && phase === "step"
+				? { status: "progress" }
+				: w.gate[phase](w.request(phase, m)),
 	});
 }
 async function state(w: Fixture) {
@@ -81,6 +86,480 @@ for (const dialect of ["sqlite", "postgres"] as const) {
 			};
 		},
 	};
+	const conflict = { status: "refused", reason: "conflict" } as const;
+	const other = { ...request, tenantId: "u", operationId: "other" };
+	const retireT = { ...request, operationId: "depart-t" };
+	const retireU = { ...other, operationId: "depart-u" };
+	const rejoinT = { ...request, operationId: "return-t" };
+	const rotation = (w: Fixture) => {
+		const account = (u: string) =>
+			w.query(`UPDATE ${w.app}"user" SET account=? WHERE id='alice'`, [u]);
+		const member = (tenant: string, tenure: string, status = "on") =>
+			w.query(`UPDATE ${w.app}member SET tenure=?,status=? WHERE uid='alice' AND tenant=?`, [
+				tenure,
+				status,
+				tenant,
+			]);
+		const head = () =>
+			w.query(
+				`SELECT state,current_u,proposed_u FROM ${w.rec}account_head WHERE subject_id='alice'`,
+			);
+		return {
+			account,
+			member,
+			head,
+			l: lifecycle(w, departure),
+			paused: lifecycle(w, departure, true),
+		};
+	};
+	for (const redirect of [false, true])
+		run(
+			`${dialect}: last retirement clears a divergent published account (redirect=${redirect})`,
+			async () => {
+				const w = await setup(true);
+				try {
+					const { account, member, head, l, paused } = rotation(w);
+					await account("u2");
+					await member("t", "m2");
+					expect(await l.readmit(request)).toEqual({ status: "rebound" });
+					await member("t", "m2", "off");
+					expect(await l.retire(retireT)).toEqual({ status: "retired" });
+					if (redirect) {
+						await account("u3");
+						await member("t", "m9");
+						expect(await paused.readmit(rejoinT)).toEqual({ status: "progress" });
+						await member("t", "m9", "off");
+						expect(await l.retire({ ...request, operationId: "cancel" })).toEqual({
+							status: "retired",
+						});
+					}
+					await member("u", "m-alice", "off");
+					expect(await l.retire(retireU)).toEqual({ status: "retired" });
+					expect(await head()).toEqual([{ state: "active", current_u: null, proposed_u: null }]);
+					expect(await l.retire(retireU)).toEqual({ status: "already_applied" });
+					if (!redirect) expect(await l.retire(retireT)).toEqual({ status: "already_applied" });
+					if (!w.host) throw Error();
+					const admitter = createMembershipAdmitter(w.c, w.seal, w.host.connection, w.executor);
+					await member("t", "fresh-t");
+					await member("u", "fresh-u");
+					await w.query(`INSERT INTO ${w.app}member VALUES ('t3','alice','third','on')`);
+					for (const u of ["a-alice", "u2"]) {
+						await account(u);
+						for (const tenantId of ["t", "u"])
+							expect(
+								await l.readmit({ ...request, tenantId, operationId: `reuse-${tenantId}-${u}` }),
+							).toEqual(conflict);
+						expect(await admitter.admit({ tenantId: "t3", subjectId: "alice" })).toEqual(conflict);
+					}
+					await w.query(`DELETE FROM ${w.app}member WHERE tenant='t3' AND uid='alice'`);
+					const fresh = redirect ? "u4" : "u3";
+					await account(fresh);
+					await member("u", "m-alice", "off");
+					expect(await l.readmit({ ...request, operationId: "recover" })).toEqual({
+						status: "rebound",
+					});
+					expect(await head()).toEqual([{ state: "active", current_u: fresh, proposed_u: null }]);
+				} finally {
+					await w.close();
+				}
+			},
+		);
+	run(
+		`${dialect}: retirement accepts only recorded successor identities and pins the exact ineligible row`,
+		async () => {
+			const w = await setup();
+			try {
+				const { member, l, paused } = rotation(w);
+				await member("t", "m2");
+				expect(await paused.readmit(request)).toEqual({ status: "progress" });
+				await member("t", "unknown", "off");
+				expect(await l.retire(retireT)).toEqual(conflict);
+				await member("t", "m2", "off");
+				expect(await l.retire(retireT)).toEqual({ status: "retired" });
+				expect(await l.retire(retireT)).toEqual({ status: "already_applied" });
+				await member("t", "m-alice", "off");
+				expect(await l.retire(retireT)).toEqual(conflict);
+			} finally {
+				await w.close();
+			}
+		},
+	);
+	run(
+		`${dialect}: retirement rejects successor identities combined from separate jobs`,
+		async () => {
+			const w = await setup();
+			try {
+				const { account, member, l, paused } = rotation(w);
+				for (const n of [2, 3]) {
+					await member("t", `m${n}`);
+					await account(`u${n}`);
+					expect(await paused.readmit({ ...request, operationId: `replace-${n}` })).toEqual({
+						status: "progress",
+					});
+				}
+				await account("u2");
+				await member("t", "m3", "off");
+				expect(await l.retire(retireT)).toEqual(conflict);
+				await member("t", "m2", "off");
+				expect(await l.retire(retireT)).toEqual({ status: "retired" });
+			} finally {
+				await w.close();
+			}
+		},
+	);
+	for (const absent of [false, true])
+		run(
+			`${dialect}: cancel an active-head rejoin with ${absent ? "absent" : "ineligible"} membership`,
+			async () => {
+				const w = await setup(true);
+				try {
+					const { account, member, l, paused } = rotation(w);
+					await member("t", "m-alice", "off");
+					expect(await l.retire(retireT)).toEqual({ status: "retired" });
+					await account("u2");
+					await member("u", "second");
+					expect(await l.readmit(other)).toEqual({ status: "rebound" });
+					await member("t", "m9");
+					expect(await paused.readmit(rejoinT)).toEqual({ status: "progress" });
+					if (absent) await w.query(`DELETE FROM ${w.app}member WHERE tenant='t' AND uid='alice'`);
+					else await member("t", "m9", "off");
+					const cancel = { ...request, operationId: "cancel" };
+					expect(await l.retire(cancel)).toEqual({ status: "retired" });
+					expect(await l.retire(cancel)).toEqual({ status: "already_applied" });
+					await account("u3");
+					await member("u", "third");
+					expect(await l.readmit({ ...other, operationId: "rotate" })).toEqual({
+						status: "rebound",
+					});
+				} finally {
+					await w.close();
+				}
+			},
+		);
+	for (const scenario of ["unpublished", "published", "redirected"])
+		run(`${dialect}: retire the ${scenario} replacement across a shared freeze`, async () => {
+			const w = await setup(true);
+			try {
+				const { account, member, head, l, paused } = rotation(w);
+				await account("u2");
+				await member("t", "m2");
+				const published = scenario !== "unpublished";
+				if (published) {
+					expect(await l.readmit(request)).toEqual({ status: "rebound" });
+					await account("u3");
+					await member("t", "m3");
+					expect(await paused.readmit({ ...request, operationId: "redirect" })).toEqual({
+						status: "progress",
+					});
+				} else expect(await paused.readmit(request)).toEqual({ status: "progress" });
+				await member("t", published ? "m3" : "m2", "off");
+				const next = scenario === "redirected" ? "u4" : "u3";
+				await member("u", "other-next");
+				if (scenario === "published") {
+					expect(await l.retire(retireT)).toEqual({ status: "retired" });
+					expect(await l.readmit(other)).toEqual({ status: "rebound" });
+				} else {
+					expect(await paused.retire(retireT)).toEqual({ status: "progress" });
+					await account(next);
+					expect(await l.readmit(other)).toEqual({ status: "rebound" });
+					expect(await l.retire({ ...request, operationId: "renew" })).toEqual({
+						status: "retired",
+					});
+				}
+				expect(await head()).toEqual([{ state: "active", current_u: next, proposed_u: null }]);
+			} finally {
+				await w.close();
+			}
+		});
+	run(
+		`${dialect}: abandoning the last pending replacement keeps the old account and burns the proposal`,
+		async () => {
+			const w = await setup();
+			try {
+				const l = lifecycle(w, departure);
+				await w.initialize();
+				await w.seed("grantRole");
+				await w.query(`UPDATE ${w.app}"user" SET account='u2' WHERE id='alice'`);
+				await w.query(`UPDATE ${w.app}member SET tenure='m2' WHERE uid='alice'`);
+				expect(await l.readmit(request)).toEqual({ status: "progress" });
+				expect(
+					await w.query(
+						`SELECT state,current_u,proposed_u FROM ${w.rec}account_head WHERE subject_id='alice'`,
+					),
+				).toEqual([{ state: "frozen", current_u: "a-alice", proposed_u: "u2" }]);
+				await w.query(`DELETE FROM ${w.app}member WHERE uid='alice'`);
+				const retire = { ...request, operationId: "depart" };
+				expect(await l.retire(retire)).toEqual({ status: "retired" });
+				expect(await l.retire(retire)).toEqual({ status: "already_applied" });
+				expect((await lifecycle(w).retire(retire)).status).toBe("refused");
+				// Even the original, still-claimed account is not the source of this retirement.
+				await w.query(`UPDATE ${w.app}"user" SET account='a-alice' WHERE id='alice'`);
+				expect((await l.retire(retire)).status).toBe("refused");
+				await w.query(`UPDATE ${w.app}"user" SET account='u2' WHERE id='alice'`);
+				expect(await l.retire(retire)).toEqual({ status: "already_applied" });
+				if (!w.host) throw Error();
+				const admitter = createMembershipAdmitter(w.c, w.seal, w.host.connection, w.executor);
+				await w.query(`INSERT INTO ${w.app}member VALUES ('t3','alice','third-tenant','on')`);
+				expect(await admitter.admit({ tenantId: "t3", subjectId: "alice" })).toEqual({
+					status: "refused",
+					reason: "conflict",
+				});
+				await w.query(`DELETE FROM ${w.app}member WHERE tenant='t3' AND uid='alice'`);
+				expect(await state(w)).toEqual({ state: "retired", g: "1" });
+				expect(await w.query(`SELECT state FROM ${w.rec}job WHERE operation_id='one'`)).toEqual([
+					{ state: "superseded" },
+				]);
+				expect(
+					await w.query("SELECT subject_id FROM rb_item_rolebook_member WHERE subject_id='alice'"),
+				).toHaveLength(0);
+				const head = await w.query(
+					`SELECT state,current_u,proposed_u FROM ${w.rec}account_head WHERE subject_id='alice'`,
+				);
+				expect(
+					await w.query(
+						`SELECT operation_id FROM ${w.rec}account_claim WHERE subject_id='alice' AND account='u2'`,
+					),
+				).toEqual([{ operation_id: "one" }]);
+				await w.query(`INSERT INTO ${w.app}member VALUES ('t','alice','different-tenure','on')`);
+				const reuse = await l.readmit({ ...request, operationId: "reuse-u2" });
+				await w.query(`UPDATE ${w.app}"user" SET account='u3' WHERE id='alice'`);
+				await w.query(`UPDATE ${w.app}member SET tenure='m3' WHERE uid='alice'`);
+				const fresh = await l.readmit({ ...request, operationId: "fresh-u3" });
+				expect({ head, reuse, fresh, binding: await state(w) }).toEqual({
+					head: [{ state: "active", current_u: "a-alice", proposed_u: null }],
+					reuse: { status: "refused", reason: "conflict" },
+					fresh: { status: "rebound" },
+					binding: { state: "active", g: "2" },
+				});
+				expect(
+					await w.query(
+						`SELECT state,current_u,proposed_u FROM ${w.rec}account_head WHERE subject_id='alice'`,
+					),
+				).toEqual([{ state: "active", current_u: "u3", proposed_u: null }]);
+			} finally {
+				await w.close();
+			}
+		},
+	);
+	run(
+		`${dialect}: retirement waits for separate admission before publishing a sibling proposal`,
+		async () => {
+			const w = await setup();
+			try {
+				if (!w.host) throw Error();
+				const l = lifecycle(w, departure);
+				const admitter = createMembershipAdmitter(w.c, w.seal, w.host.connection, w.executor);
+				await w.initialize();
+				await w.seed("grantRole");
+				await w.query(`UPDATE ${w.app}"user" SET account='u2' WHERE id='alice'`);
+				await w.query(`UPDATE ${w.app}member SET tenure='m2' WHERE uid='alice'`);
+				expect(await l.readmit(request)).toEqual({ status: "progress" });
+				await w.query(`DELETE FROM ${w.app}member WHERE uid='alice'`);
+				await w.query(`INSERT INTO ${w.app}member VALUES ('t3','alice','third-tenant','on')`);
+				const retire = { ...request, operationId: "retire" };
+				expect(await l.retire(retire)).toEqual({ status: "refused", reason: "conflict" });
+				expect(
+					await w.query(
+						`SELECT state,current_u,proposed_u FROM ${w.rec}account_head WHERE subject_id='alice'`,
+					),
+				).toEqual([{ state: "frozen", current_u: "a-alice", proposed_u: "u2" }]);
+				expect(await w.query(`SELECT state FROM ${w.rec}job WHERE operation_id='retire'`)).toEqual([
+					{ state: "pending" },
+				]);
+				expect(await admitter.admit({ tenantId: "t3", subjectId: "alice" })).toEqual({
+					status: "admitted",
+					generation: 2n,
+				});
+				expect(await l.retire(retire)).toEqual({ status: "retired" });
+				expect(await l.retire(retire)).toEqual({ status: "already_applied" });
+				expect(
+					await w.query(
+						`SELECT state,current_u,proposed_u FROM ${w.rec}account_head WHERE subject_id='alice'`,
+					),
+				).toEqual([{ state: "active", current_u: "u2", proposed_u: null }]);
+			} finally {
+				await w.close();
+			}
+		},
+	);
+	run(
+		`${dialect}: abandoning a pending rejoin restores retirement and releases a separately admitted tenant`,
+		async () => {
+			const w = await setup();
+			try {
+				if (!w.host) throw Error();
+				const l = lifecycle(w, departure);
+				const admitter = createMembershipAdmitter(w.c, w.seal, w.host.connection, w.executor);
+				await w.query(`DELETE FROM ${w.app}member WHERE uid='alice'`);
+				expect(await l.retire({ ...request, operationId: "original-retirement" })).toEqual({
+					status: "retired",
+				});
+				await w.query(`UPDATE ${w.app}"user" SET account='u2' WHERE id='alice'`);
+				await w.query(
+					`INSERT INTO ${w.app}member VALUES ('t','alice','m2','on'),('t3','alice','m3','on')`,
+				);
+				const rejoin = { ...request, operationId: "pending-rejoin" };
+				expect(await l.readmit(rejoin)).toEqual({ status: "refused", reason: "conflict" });
+				expect(
+					await w.query(
+						`SELECT origin,intent,state FROM ${w.rec}job WHERE operation_id='pending-rejoin'`,
+					),
+				).toEqual([{ origin: "retired", intent: "rejoin", state: "pending" }]);
+				await w.query(`DELETE FROM ${w.app}member WHERE uid='alice' AND tenant='t'`);
+				expect(await l.suspend(hold)).toEqual({ status: "suspended" });
+				const third = { tenantId: "t3", subjectId: "alice" };
+				expect(await admitter.admit(third)).toEqual({ status: "admitted", generation: 2n });
+				const head = () =>
+					w.query(
+						`SELECT state,current_u,proposed_u FROM ${w.rec}account_head WHERE subject_id='alice'`,
+					);
+				expect(await head()).toEqual([{ state: "frozen", current_u: "a-alice", proposed_u: "u2" }]);
+				const verify = () =>
+					w.offline(async (q) => {
+						if (w.pool) await q("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", []);
+						const live = {
+							healthy: () => true,
+							raw: async (sql: string, values: readonly string[]) => ({
+								rows: await q(sql, [...values]),
+							}),
+						};
+						const runtime = createSharingBindingRuntime(w.c, { live: () => live }, true);
+						const target = { tenantId: third.tenantId, subjects: [{ type: "user", id: "alice" }] };
+						const read = await runtime.verifier.verify({
+							purpose: "read",
+							executor: { query: live.raw } as never,
+							...target,
+						});
+						expect(await runtime.verifySharingWrite({}, target)).toEqual(read);
+						return read;
+					});
+				expect(await verify()).toEqual({ verified: false, reason: "binding_inactive" });
+				const cancel = { ...request, operationId: "cancel-rejoin" };
+				expect(await lifecycle(w).retire(cancel)).toEqual({
+					status: "refused",
+					reason: "authorization_required",
+				});
+				const result = await l.retire(cancel);
+				expect({
+					result,
+					thirdEligible: (await verify()).verified,
+					head: await head(),
+					bindings: await w.query(
+						`SELECT tenant_id,state,CAST(generation AS text) AS g,user_incarnation FROM ${w.app}rb_binding WHERE subject_id='alice' ORDER BY tenant_id`,
+					),
+				}).toEqual({
+					result: { status: "retired" },
+					thirdEligible: true,
+					head: [{ state: "active", current_u: "u2", proposed_u: null }],
+					bindings: [
+						{ tenant_id: "t", state: "retired", g: "1", user_incarnation: "a-alice" },
+						{ tenant_id: "t3", state: "active", g: "2", user_incarnation: "u2" },
+					],
+				});
+				expect(await l.retire(cancel)).toEqual({ status: "already_applied" });
+				expect(
+					await w.query(
+						`SELECT operation_id FROM ${w.rec}history WHERE tenant_id='t' AND subject_id='alice' AND phase='retire'`,
+					),
+				).toEqual([{ operation_id: "original-retirement" }]);
+				expect(
+					await w.query(`SELECT state FROM ${w.rec}job WHERE operation_id='pending-rejoin'`),
+				).toEqual([{ state: "superseded" }]);
+				expect(
+					await w.query(
+						`SELECT operation_id FROM ${w.rec}tenure_claim WHERE tenant_id='t' AND subject_id='alice' AND tenure='m2'`,
+					),
+				).toEqual([{ operation_id: "pending-rejoin" }]);
+				expect(
+					await w.query(
+						`SELECT operation_id FROM ${w.rec}account_claim WHERE subject_id='alice' AND account='u2'`,
+					),
+				).toEqual([{ operation_id: "pending-rejoin" }]);
+				await w.query(`INSERT INTO ${w.app}member VALUES ('t','alice','m2','on')`);
+				expect((await l.readmit(rejoin)).status).toBe("refused");
+				await w.query(
+					`UPDATE ${w.app}member SET tenure='unclaimed' WHERE tenant='t' AND uid='alice'`,
+				);
+				expect((await l.readmit({ ...request, operationId: "held" })).status).toBe("refused");
+				await w.query(`UPDATE ${w.app}member SET tenure='m2' WHERE tenant='t' AND uid='alice'`);
+				expect(await l.clearHold({ ...hold, operationId: "clear" })).toEqual({ status: "cleared" });
+				expect((await l.readmit({ ...request, operationId: "reuse-tenure" })).status).toBe(
+					"refused",
+				);
+				await w.query(`UPDATE ${w.app}member SET tenure='m3' WHERE tenant='t' AND uid='alice'`);
+				expect(await l.readmit({ ...request, operationId: "fresh-rejoin" })).toEqual({
+					status: "rebound",
+				});
+				expect((await l.readmit(rejoin)).status).toBe("refused");
+			} finally {
+				await w.close();
+			}
+		},
+	);
+	for (const admit of [true, false]) {
+		run(
+			`${dialect}: cancelling a rejoin fences retries and waits for an unbound tenant to be ${admit ? "admitted" : "removed"}`,
+			async () => {
+				const w = await setup();
+				try {
+					if (!w.host) throw Error();
+					const l = lifecycle(w, departure);
+					await w.query(`DELETE FROM ${w.app}member WHERE uid='alice'`);
+					expect(await l.retire({ ...request, operationId: "original-retirement" })).toEqual({
+						status: "retired",
+					});
+					await w.query(`UPDATE ${w.app}"user" SET account='u2' WHERE id='alice'`);
+					await w.query(
+						`INSERT INTO ${w.app}member VALUES ('t','alice','m2','on'),('t3','alice','third','on')`,
+					);
+					const rejoin = { ...request, operationId: "pending-rejoin" };
+					expect(await l.readmit(rejoin)).toEqual({ status: "refused", reason: "conflict" });
+					await w.query(`DELETE FROM ${w.app}member WHERE uid='alice' AND tenant='t'`);
+					const cancel = { ...request, operationId: "cancel-rejoin" };
+					const interrupted = lifecycle(w, {
+						...departure,
+						async invalidateSessions() {
+							throw Error("offline");
+						},
+					});
+					expect(await interrupted.retire(cancel)).toEqual({ status: "invalidation_pending" });
+					// Restore the exact proposal. The newer reservation alone must fence the old approval.
+					await w.query(`INSERT INTO ${w.app}member VALUES ('t','alice','m2','on')`);
+					let invalidated = false;
+					const stale = lifecycle(w, {
+						...departure,
+						async invalidateSessions() {
+							invalidated = true;
+						},
+					});
+					expect(await stale.readmit(rejoin)).toEqual({ status: "refused", reason: "conflict" });
+					expect(invalidated).toBe(false);
+					await w.query(`DELETE FROM ${w.app}member WHERE uid='alice' AND tenant='t'`);
+					expect(await l.retire(cancel)).toEqual({ status: "refused", reason: "conflict" });
+					expect(
+						await w.query(`SELECT state FROM ${w.rec}job WHERE operation_id='pending-rejoin'`),
+					).toEqual([{ state: "pending" }]);
+					expect(await state(w)).toEqual({ state: "reconciling", g: "1" });
+					if (admit) {
+						const admitter = createMembershipAdmitter(w.c, w.seal, w.host.connection, w.executor);
+						expect(await admitter.admit({ tenantId: "t3", subjectId: "alice" })).toEqual({
+							status: "admitted",
+							generation: 2n,
+						});
+					} else await w.query(`DELETE FROM ${w.app}member WHERE tenant='t3' AND uid='alice'`);
+					expect(await l.retire(cancel)).toEqual({ status: "retired" });
+					expect(await l.retire(cancel)).toEqual({ status: "already_applied" });
+					expect(
+						await w.query(
+							`SELECT state,current_u,proposed_u FROM ${w.rec}account_head WHERE subject_id='alice'`,
+						),
+					).toEqual([{ state: "active", current_u: admit ? "u2" : "a-alice", proposed_u: null }]);
+				} finally {
+					await w.close();
+				}
+			},
+		);
+	}
 	run(
 		`${dialect}: retirement needs active peer, resolved ownership and proven invalidation`,
 		async () => {

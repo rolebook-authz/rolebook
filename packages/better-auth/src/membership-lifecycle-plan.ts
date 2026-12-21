@@ -9,8 +9,9 @@ import {
 	type RolebookLifecycleResult,
 } from "./membership-lifecycle-authority.js";
 import { lifecycleTable, operationTable } from "./membership-lifecycle-schema.js";
-import { participants } from "./membership-reconciliation-history.js";
+import { participants, settleHead } from "./membership-reconciliation-history.js";
 import type { Mandate } from "./membership-reconciliation-intent.js";
+import { discover } from "./membership-reconciliation-inventory.js";
 import {
 	decimal,
 	digest,
@@ -42,6 +43,13 @@ type Readmission = Readonly<{
 	mandate: ReconciliationMandate;
 	approved: Approval;
 	jobProof: string;
+	cancelRejoin: boolean;
+}>;
+export type CancelRejoinTicket = Readonly<{
+	phase: "cancelRejoin";
+	readmission: Readmission;
+	authorize(): void;
+	remainingMs(): number;
 }>;
 export type LifecyclePlan = Readonly<{
 	status: "blocked";
@@ -189,9 +197,7 @@ async function verifyClears(
 		await participants(s, { ...ctx, ...check }, false);
 	}
 }
-async function execute(s: Session, seal: Seal, t: LifecycleTicket): Promise<LifecyclePlan> {
-	const { request: r, hooks } = t;
-	const { tenantId, subjectId, action } = r;
+async function lockLifecycle(s: Session, seal: Seal, tenantId: string) {
 	if (s.pg)
 		requireFact(
 			one(
@@ -205,6 +211,11 @@ async function execute(s: Session, seal: Seal, t: LifecycleTicket): Promise<Life
 	await profile(s);
 	await barrier(s, tenantId, true);
 	await verifyDeployment(s, seal);
+}
+async function execute(s: Session, seal: Seal, t: LifecycleTicket): Promise<LifecyclePlan> {
+	const { request: r, hooks } = t;
+	const { tenantId, subjectId, action } = r;
+	await lockLifecycle(s, seal, tenantId);
 	const fields = s.textColumns(["state"], ["membership_incarnation", "user_incarnation"]);
 	const args = [s.c.deploymentId, tenantId, subjectId];
 	const where = `deployment_id=? AND ${scope} AND subject_type='user'`;
@@ -217,9 +228,10 @@ async function execute(s: Session, seal: Seal, t: LifecycleTicket): Promise<Life
 	const live = await evidence(s, tenantId, subjectId);
 	const { epoch: base, holds, prior, current } = await history(s, r);
 	const op = operationTable(s.pg);
-	const reservation = await s.q(`SELECT fingerprint,job_id FROM ${op} WHERE operation_id=?`, [
-		r.operationId,
-	]);
+	const reservation = await s.q(
+		`SELECT fingerprint,job_id,approval_key FROM ${op} WHERE operation_id=?`,
+		[r.operationId],
+	);
 	// A lost finish response may be replayed only against its exact successor.
 	const retiring = action === "retire";
 	const cleanup = retiring || action === "readmit";
@@ -228,14 +240,8 @@ async function execute(s: Session, seal: Seal, t: LifecycleTicket): Promise<Life
 	const previous = completed
 		? one(
 				await s.q(
-					`SELECT old_m,old_u,CAST(old_generation AS text) AS g FROM ${s.rec.job} WHERE ${scope} AND operation_id=(SELECT job_id FROM ${op} WHERE operation_id=? AND fingerprint=?) AND state=? AND revision=2`,
-					[
-						tenantId,
-						subjectId,
-						r.operationId,
-						String(prior.fingerprint),
-						retiring ? "retired" : "rebound",
-					],
+					`SELECT old_m,old_u,CAST(old_generation AS text) AS g FROM ${s.rec.job} WHERE ${scope} AND operation_id=(SELECT job_id FROM ${op} WHERE operation_id=? AND fingerprint=?) AND revision=2 AND ${retiring ? "((intent='remove' AND state='retired') OR (origin='retired' AND intent='rejoin' AND state='superseded'))" : "state='rebound'"}`,
+					[tenantId, subjectId, r.operationId, String(prior.fingerprint)],
 				),
 				"conflict",
 			)
@@ -257,12 +263,20 @@ async function execute(s: Session, seal: Seal, t: LifecycleTicket): Promise<Life
 	});
 	const a = await approval(hooks, ctx);
 	t.pin(a.fingerprint);
-	const { target: v, revision } = await participants(
+	const {
+		target: v,
+		revision,
+		departureKey,
+	} = await participants(
 		s,
 		{ ...ctx, ...a },
 		true,
 		a.suspensionOnly,
-		retiring ? (completed ? "retiredReplay" : "departure") : "normal",
+		retiring
+			? completed
+				? { retiredReplay: reservation[0]?.approval_key }
+				: "departure"
+			: "normal",
 	);
 	requireFact(
 		v.g === ctx.expectedGeneration + (rebound ? 1n : 0n) &&
@@ -275,24 +289,28 @@ async function execute(s: Session, seal: Seal, t: LifecycleTicket): Promise<Life
 	);
 	// Reserve the caller key before attempting any external effect, including invalidation.
 	const jobs = await s.q(
-		`SELECT operation_id,proof,origin,next_m,next_u FROM ${s.rec.job} WHERE ${scope} AND state='pending' LIMIT 2`,
+		`SELECT operation_id,proof,origin,intent,next_m,next_u FROM ${s.rec.job} WHERE ${scope} AND state='pending' LIMIT 2`,
 		[tenantId, subjectId],
 	);
 	const pending = jobs.length ? one(jobs) : undefined;
+	const cancelling = retiring && pending?.origin === "retired";
+	if (cancelling) requireFact(pending.intent === "rejoin", "conflict");
 	const managed = pending && String(pending.proof).startsWith("readmit.");
 	const sameProposal = managed && pending.next_m === ctx.nextM && pending.next_u === ctx.nextU;
-	const approvalKey = digest("readmission-approval", [
-		a.actor,
-		String(a.actorGeneration),
-		ctx.action,
-		ctx.nextM,
-		ctx.nextU,
-	]);
+	const approvalKey =
+		departureKey ??
+		digest("readmission-approval", [
+			a.actor,
+			String(a.actorGeneration),
+			ctx.action,
+			ctx.nextM,
+			ctx.nextU,
+		]);
 	if (pending && renewing) requireFact(current.approval_key !== approvalKey, "conflict");
 	const jobId = cleanup
 		? completed
 			? reservation[0]?.job_id
-			: sameProposal
+			: cancelling || sameProposal
 				? pending.operation_id
 				: r.operationId
 		: r.operationId;
@@ -304,7 +322,9 @@ async function execute(s: Session, seal: Seal, t: LifecycleTicket): Promise<Life
 		);
 	if (reservation.length)
 		requireFact(
-			one(reservation).fingerprint === a.fingerprint && reservation[0]?.job_id === jobId,
+			one(reservation).fingerprint === a.fingerprint &&
+				reservation[0]?.job_id === jobId &&
+				reservation[0]?.approval_key === approvalKey,
 			"conflict",
 		);
 	else {
@@ -342,7 +362,12 @@ async function execute(s: Session, seal: Seal, t: LifecycleTicket): Promise<Life
 
 	if (cleanup) {
 		if (retiring)
-			requireFact(!live && v.state !== "retired" && pending?.origin !== "retired", "conflict");
+			requireFact(
+				!live &&
+					v.state !== "retired" &&
+					(!pending || pending.origin !== "retired" || pending.intent === "rejoin"),
+				"conflict",
+			);
 		else
 			requireFact(
 				live &&
@@ -359,7 +384,7 @@ async function execute(s: Session, seal: Seal, t: LifecycleTicket): Promise<Life
 		);
 		// Retain cleanup for a new approver. A changed successor needs its own
 		// job, but the prior job must still be a reserved lifecycle operation.
-		const jobProof = sameProposal ? pending.proof : a.fingerprint;
+		const jobProof = cancelling || sameProposal ? pending.proof : a.fingerprint;
 		opaque(jobProof);
 		if (managed)
 			one(
@@ -403,7 +428,7 @@ async function execute(s: Session, seal: Seal, t: LifecycleTicket): Promise<Life
 			status: "blocked",
 			ctx,
 			result: { status: "blocked" },
-			readmission: { ctx, hooks, mandate, approved: a, jobProof },
+			readmission: { ctx, hooks, mandate, approved: a, jobProof, cancelRejoin: cancelling },
 		};
 	}
 	const cleaning = pending && v.state === "reconciling";
@@ -503,6 +528,130 @@ async function execute(s: Session, seal: Seal, t: LifecycleTicket): Promise<Life
 }
 export function planLifecycle(s: Session, seal: Seal, t: LifecycleTicket) {
 	return withPinnedSearchPath(s, () => execute(s, seal, t), true);
+}
+
+/** Restore the already retired generation without publishing a second retirement. */
+export function cancelPendingRejoin(s: Session, seal: Seal, t: CancelRejoinTicket) {
+	return withPinnedSearchPath(
+		s,
+		async () => {
+			const { ctx, hooks, approved, mandate, jobProof } = t.readmission;
+			const { tenantId, subjectId, operationId, oldM, oldU, expectedGeneration } = ctx;
+			await lockLifecycle(s, seal, tenantId);
+			const h = await history(s, ctx);
+			requireFact(!h.prior && h.epoch === ctx.epoch, "conflict");
+			await unowned(s, ctx);
+			const a = await approval(hooks, ctx);
+			requireFact(
+				a.sessionsInvalidated && a.fingerprint === approved.fingerprint,
+				"authorization_required",
+			);
+			const {
+				target: v,
+				revision,
+				departureKey,
+			} = await participants(s, { ...ctx, ...a }, true, false, "departure");
+			requireFact(
+				departureKey &&
+					v.state === "reconciling" &&
+					v.g === expectedGeneration &&
+					v.m === oldM &&
+					v.u === oldU,
+				"conflict",
+			);
+			const ids = [tenantId, subjectId];
+			one(
+				await s.q(
+					`SELECT 1 FROM ${operationTable(s.pg)} WHERE ${scope} AND operation_id=? AND job_id=? AND fingerprint=? AND approval_key=?`,
+					[...ids, operationId, mandate.operationId, a.fingerprint, departureKey],
+				),
+				"conflict",
+			);
+			const generation = [...ids, String(expectedGeneration)];
+			const tuple = [oldM ?? "", oldU ?? ""];
+			const job = `${scope} AND old_generation=? AND origin='retired' AND intent='rejoin' AND operation_id=? AND proof=? AND COALESCE(old_m,'')=? AND COALESCE(old_u,'')=?`;
+			const args = [...generation, mandate.operationId, jobProof, ...tuple];
+			const pending = `${job} AND state='pending' AND revision=1`;
+			one(await s.q(`SELECT 1 FROM ${s.rec.job} r WHERE ${pending} ${s.update}`, args), "conflict");
+			one(
+				await s.q(
+					`SELECT 1 FROM ${s.rec.job} WHERE ${scope} AND old_generation=? AND intent='remove' AND state='retired' AND revision=2`,
+					generation,
+				),
+				"conflict",
+			);
+			const verifyRetirement = async () =>
+				one(
+					await s.q(
+						`SELECT 1 FROM ${s.rec.history} WHERE ${scope} AND generation=? AND phase='retire' AND COALESCE(tenure,'')=? AND COALESCE(account,'')=?`,
+						[...generation, ...tuple],
+					),
+					"conflict",
+				);
+			await verifyRetirement();
+			const work = await discover(s, { ...mandate, phase: "finish" });
+			requireFact(!work, "conflict");
+			one(
+				await s.q(
+					`UPDATE ${s.rec.job} SET state='superseded',revision=2 WHERE ${pending} RETURNING 1`,
+					args,
+				),
+				"conflict",
+			);
+			const binding = `deployment_id=? AND ${scope} AND subject_type='user' AND mode=? AND generation=? AND COALESCE(membership_incarnation,'')=? AND COALESCE(user_incarnation,'')=?`;
+			const bindingArgs = [
+				s.c.deploymentId,
+				...ids,
+				s.c.source.mode,
+				String(expectedGeneration),
+				...tuple,
+			];
+			one(
+				await s.q(
+					`UPDATE ${s.c.ledger.bindings.sql} SET state='retired' WHERE ${binding} AND state='reconciling' RETURNING 1`,
+					bindingArgs,
+				),
+				"conflict",
+			);
+			const next = String(revision + 1n);
+			requireFact(
+				one(
+					await s.q(
+						`UPDATE ${s.rec.tenant_counter} SET revision=revision+1 WHERE tenant_id=? AND revision=? RETURNING CAST(revision AS text) AS n`,
+						[tenantId, String(revision)],
+					),
+					"conflict",
+				).n === next,
+				"conflict",
+			);
+			await settleHead(s, subjectId, v.head);
+			await append(s, ctx, a);
+			one(
+				await s.q(
+					`SELECT 1 FROM ${s.c.ledger.bindings.sql} WHERE ${binding} AND state='retired'`,
+					bindingArgs,
+				),
+				"conflict",
+			);
+			one(
+				await s.q(
+					`SELECT 1 FROM ${s.rec.job} WHERE ${job} AND state='superseded' AND revision=2`,
+					args,
+				),
+				"conflict",
+			);
+			one(
+				await s.q(`SELECT 1 FROM ${s.rec.tenant_counter} WHERE tenant_id=? AND revision=?`, [
+					tenantId,
+					next,
+				]),
+				"conflict",
+			);
+			await verifyRetirement();
+			return { status: "retired" } as const;
+		},
+		true,
+	);
 }
 
 /** Scope the trusted recheck to the exact in-flight reconciliation. No command field can enable it. */

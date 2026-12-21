@@ -1178,6 +1178,26 @@ the subject has at invalidation time, including sessions created since the job w
 Independently check the authoritative session records for completion before attesting
 `sessionsInvalidated`.
 
+A delayed `invalidateSessions` call can revoke a session created after recovery. This fails
+closed. The user may need to sign in again, but the delay cannot grant access or reduce
+the required revocation. Never skip invalidation based on `ctx.epoch`. It is tenant-scoped,
+retries of a hold share it, and an interrupting `suspend` can have the same epoch as a
+`readmit` or `retire` reservation. Deduplicating on that value can silently skip a required
+invalidation.
+
+The safe default is to revoke all sessions at execution time, for example with Better Auth
+1.7.29's `deleteUserSessions`, and accept a rare extra sign-out. To limit extra sign-outs,
+capture a fresh cutoff at the start of **every** callback after the lifecycle change commits
+or reserves the operation. Never reuse an earlier cutoff or the approval time. Revoke sessions
+with `createdAt <= cutoff` using the same authoritative clock that stamps `session.createdAt`.
+Better Auth 1.7.29 defaults to the application server's JavaScript clock. Alternatively,
+enforce a per-subject cutoff or generation in the session store or Better Auth session lookup.
+If you cannot guarantee the cutoff and clock agree, revoke all sessions at execution time.
+
+Before attesting `sessionsInvalidated: true`, independently verify that no usable session
+at or before the latest cutoff remains. Better Auth 1.7.29's `listSessions` cannot prove
+completion on its own. Its database query defaults to 100 rows.
+
 **Capture the approving peer on the runtime server.** In both modes pass the actual request
 headers and the target tenant to `pinPeer`. Single mode checks the fixed tenant. Membership-table
 mode checks that tenant directly. A missing or revoked session or an unbound tenant rejects.
@@ -1284,7 +1304,8 @@ and return the same actor, generation, proof and approved reason.
   attest `sessionsInvalidated` on recheck only after independently confirming success.
 - Use one stable operation ID per action. Retries must match the full state, including the deployment
   and restore epoch, membership generation, identity, tenure, holds and approval evidence. Recheck
-  live authority on every attempt. Retry `progress` with the same input until `rebound`.
+  live authority on every attempt. Keep the same `proof` when retrying with the same approving
+  peer and proposed successor. Retry readmission on `progress` with the same input until `rebound`.
   Stale retries are refused. If the proposed successor or approving peer changes during cleanup,
   obtain fresh authorization and start a new `readmit` operation with a new ID. Recheck ownership,
   clearances and session invalidation. After a new hold, clear it first and authorize recovery
@@ -1301,24 +1322,58 @@ holds remain in effect.
 **Permanent departure.** In either mode, call `retire` only after independently establishing
 that the exact membership has ended permanently. A missing row or failed eligibility check
 alone never establishes departure. Rolebook does not retire members automatically. The source
-must be absent or ineligible for that binding. A remaining membership row must match the
-ended tenure. A remaining account incarnation must match the original or the proposed
-incarnation already frozen for that account change. Never change a source value to force
-retirement.
+must be absent or ineligible for that binding. A remaining ineligible
+membership row must match the ended tenure or a successor tenure recorded by this binding's
+pending or superseded job for the same generation. A remaining account must match the ended
+account, the frozen proposal or a successor account recorded by such a job. If both values
+need job evidence, one job must match both. Never edit source rows to force retirement.
+
+The peer attests that both the binding and any unpublished successor for that generation
+have ended. The retirement context reports `oldM` and `nextM: null`. Retire an abandoned
+rejoin on an active account before rotating the account again. If it has already rotated,
+restore the recorded account through authoritative recovery before retiring.
 
 An active independent peer must authorize retirement for that tenant, subject, generation and
 ended tenure or account. Resolve ownership first. In `verify`, attest `permanentDeparture: true`
 and `ownershipResolved: true` only with that evidence. The suspension-only operator cannot
 retire a member. Without an independent peer, stop. The job calls `invalidateSessions` before
 cleanup and rechecks the approval with `sessionsInvalidated: true` after independently verified
-revocation. Retry `invalidation_pending` or `progress` with the exact same operation and live
-approval until `retired`. An exact completed retry can return `already_applied`.
+revocation. While the source stays unchanged, retry `invalidation_pending` or `progress`
+with the same operation and live approval until `retired`. If a sibling redirects the frozen
+account during cleanup, obtain fresh approval and use a new operation ID for the changed
+source. If the retirement response is lost, retry with the same operation ID,
+approval and source tuple. An exact completed retry can return `already_applied`.
 
 Retirement leaves access blocked and preserves local holds. A peer can `clearHold` while the
 subject is retired. Clearance alone does not restore access. A rejoin requires all holds
 cleared, a new tenure in membership-table mode or a new account incarnation in single mode,
 and a separate, freshly authorized `readmit` operation. Neither `admitFirst` nor `resume`
 can reopen a retired binding.
+
+**Cancel a pending rejoin.** If the user leaves permanently before a rejoin finishes,
+call `retire()` with a new operation ID. This restores the original retired binding
+without duplicating retirement history. Holds and abandoned tenure and account claims
+remain in place. If a new tenant still has an eligible membership but no binding,
+call `admitFirst` for that tenant, then retry the same retirement to settle the freeze.
+
+**Last retirement during a shared account change.**
+If the final retirement leaves no active or suspended binding during a freeze, Rolebook
+clears the proposal. It keeps the previous account current only if every retired binding
+still matches it. If any binding published a different account, even before a redirect,
+Rolebook also clears the current account
+(`current_u = NULL`). Neither `readmit` nor `admitFirst` can reuse the previous or proposed
+incarnation in that case. First admission stays blocked until `readmit` restores a retired
+binding with a fresh account incarnation.
+
+Retirement order matters. If the last remaining member has published the proposal when the
+others retire, it can become current before that member retires. If that member retires first
+and the others retire on the old account, both values clear. Both orders prevent reuse of
+abandoned accounts. An unpublished proposal remains claimed even when the previous account
+stays current.
+
+If the proposed account should be used in a new tenant where the user has no binding, call
+`admitFirst` separately for that tenant before the final retirement. The final retirement can
+then publish the proposed account for the surviving tenant.
 
 ## Lifecycle on your database
 

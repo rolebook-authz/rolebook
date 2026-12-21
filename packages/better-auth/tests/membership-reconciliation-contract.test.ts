@@ -19,7 +19,7 @@ const surface = {
 	"-actions": ["bindReconciliation"],
 	"-admission": ["FIRST_ADMISSION_GENERATION", "admitFirst"],
 	"-continuation": ["pinContinuation"],
-	"-history": ["block", "inspectJob", "participants", "publish"],
+	"-history": ["block", "inspectJob", "participants", "publish", "settleHead"],
 	"-intent": ["authenticate", "captureRequest", "fingerprint", "intentDigest", "removalIssuer"],
 	"-inventory": [
 		"actionEvidence",
@@ -104,7 +104,12 @@ test("closed module and dependency surface, with one Sharing transaction leaf", 
 			"captureLifecycleHooks",
 			"captureLifecycleRequest",
 		],
-		"membership-lifecycle-plan": ["checkReadmission", "planLifecycle", "withReadmission"],
+		"membership-lifecycle-plan": [
+			"cancelPendingRejoin",
+			"checkReadmission",
+			"planLifecycle",
+			"withReadmission",
+		],
 		"membership-lifecycle-schema": ["lifecycleSchema", "lifecycleTable", "operationTable"],
 		"tenancy-lifecycle": [
 			"captureLifecycleHooks",

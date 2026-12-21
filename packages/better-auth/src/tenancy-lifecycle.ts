@@ -69,6 +69,18 @@ export function createMembershipLifecycle(options: {
 				}
 			}
 			if (!readmission) return Object.freeze(answer);
+			if (readmission.cancelRejoin) {
+				const cancelled = await owner.phase(
+					Object.freeze({
+						phase: "cancelRejoin",
+						readmission,
+						authorize,
+						remainingMs: () => Math.floor(deadline - performance.now()),
+					}),
+				);
+				requireFact("status" in cancelled && cancelled.status === "retired");
+				return Object.freeze({ status: "retired" });
+			}
 			return await withReadmission(readmission, async () => {
 				const start = await reconcile("start", readmission.mandate);
 				if (start.status !== "blocked") return start;
