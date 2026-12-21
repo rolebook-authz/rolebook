@@ -2,7 +2,7 @@ import type { ResourceRef } from "@rolebook/core";
 import { createBetterAuthMemberRemovedHandler } from "@rolebook/sharing-better-auth";
 import { RolebookConfigurationError } from "./errors.js";
 import {
-	type AnyBetterAuthSharingKit,
+	type OrganizationBetterAuthSharingKit,
 	BetterAuthRelationMismatchError,
 	isKit,
 	kitDelegationCleanup,
@@ -87,7 +87,8 @@ function sameRef(left: ResourceRef, right: ResourceRef): boolean {
  * `/organization/leave`; call it yourself when a member row is deleted any other way.
  */
 export async function removeMemberAccess(
-	kit: AnyBetterAuthSharingKit,
+	// oxlint-disable-next-line typescript/no-explicit-any
+	kit: OrganizationBetterAuthSharingKit<any>,
 	event: { readonly organizationId: string; readonly userId: string },
 ): Promise<MemberAccessRemoval> {
 	if (!isKit(kit))

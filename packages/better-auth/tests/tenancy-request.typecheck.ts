@@ -1,8 +1,8 @@
 /**
  * Track 2A type-surface checks, compiled by `bun run typecheck:tests` (never executed). The private
  * `rolebookTenancy` / `getRolebookTenancy` types derive the plugin options and the helper's route
- * overload from a bound kit's mode brand; the public `rolebook` / `getRolebook` types stay
- * organization-only.
+ * overload from a bound kit's mode brand; the public `rolebook` / `getRolebook` types do the same
+ * since Publish 1 (`tests/publish1-surface.typecheck.ts` pins the full public surface).
  */
 import { betterAuth } from "better-auth";
 import { organization } from "better-auth/plugins";
@@ -133,10 +133,10 @@ export function pluginOptions() {
 }
 
 export async function publicTypes(auth: ReturnType<typeof tableAuth>) {
-	// T11: the public signatures stay organization-only.
-	// @ts-expect-error the public plugin options have no resolver
+	// T11: the public signatures derive the options and the route overload from the kit's mode.
 	rolebook(tableKit, { resolveTenant: () => tenantId });
-	// @ts-expect-error the public helper has no route overload
+	// @ts-expect-error a single kit has no resolver
+	rolebook(singleKit, { resolveTenant: () => tenantId });
 	await getRolebook(auth).forRequest(headers, { tenantId });
 	// T12: the public options are exactly the member-removal option.
 	assertTrue<Eq<RolebookPluginOptions, { readonly memberRemoval?: "revoke" | "retain" }>>(true);

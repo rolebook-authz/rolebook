@@ -1565,7 +1565,7 @@ test("grant replay requires the live incarnation on the audit row", async () => 
 });
 
 test("initialization returns non-applied results without committing independent writes", async () => {
-	const { adapter, otherVersion } = await lifecycleFixture();
+	const { adapter, otherVersion, calls } = await lifecycleFixture();
 	for (const [input, expected] of [
 		[initial, "already_initialized"],
 		[{ ...initial, owner: recipient }, "owner_mismatch"],
@@ -1579,6 +1579,9 @@ test("initialization returns non-applied results without committing independent 
 			return { outcome };
 		});
 		expect(result).toEqual({ outcome: expected });
+		expect(calls.at(-1)?.phase).toBe(
+			expected === "not_found" || expected === "group_owner" ? "read" : "lifecycle",
+		);
 		expect(await otherVersion()).toBe("1");
 	}
 });
@@ -2502,7 +2505,7 @@ test("receipt probe preserves a worker failure while draining an unawaited state
 });
 
 test("standalone initialization leaves no writer barrier for absent resources or group owners", async () => {
-	const { adapter, file } = await fixture();
+	const { adapter, file, calls, hooks } = await fixture();
 	const observer = file.connect();
 	const count = () =>
 		observer.query("SELECT count(*) AS n FROM rolebook_control_tenant_writer_barrier").get();
@@ -2513,6 +2516,18 @@ test("standalone initialization leaves no writer barrier for absent resources or
 	expect(count()).toEqual({ n: 0 });
 	expect(await adapter.initializeResource({ ...initial, resourceId: "absent" })).toBe("not_found");
 	expect(count()).toEqual({ n: 0 });
+	expect(calls.map((call) => call.phase)).toEqual(["read", "read"]);
+	const refusal = new Error("deny initialization");
+	hooks.fence = async () => {
+		throw refusal;
+	};
+	for (const input of [
+		{ ...initial, owner: { type: "team", id: "g" } },
+		{ ...initial, resourceId: "absent" },
+	]) {
+		expect(await rejectionOf(adapter.initializeResource(input))).toBe(refusal);
+		expect(count()).toEqual({ n: 0 });
+	}
 });
 
 for (const [candidate, outcome] of [

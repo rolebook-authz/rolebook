@@ -505,6 +505,11 @@ membership, so the removed user has none either way. What a skipped cleanup lose
 of stored grants (resource memberships, and delegation grants on kits that enable them), which come
 back if the same user is re-added, and the `member.revoked` audit events. Routing rewrites by a
 plugin during Better Auth's initialization are unsupported: the startup check cannot see them.
+Hooks are trusted in the same way for request context: a hook that puts one request's headers,
+cookies or session result into another request makes Better Auth, and therefore Rolebook, treat
+that request as the other user. Rolebook refuses a session result that belongs to another call, but
+it cannot detect replaced headers, so hooks must not cache or share request context between
+requests; a hook that must cache keys the entry by the session itself, never by path alone.
 
 Each service therefore creates, narrows and revokes only grants for its own `receivingAudience`
 (ROLEBOOK-155). Where several services with different audiences share one tenant's grant store, a
@@ -606,7 +611,163 @@ transaction and takes no locks, so it can only re-check rather than hold, and on
 eligible. It is a fixture for the contract kit, not a production adapter. The reusable contract in
 `@rolebook/sharing-testkit` asserts that an adapter acts on the field.
 
-`@rolebook/better-auth` relies on that fence for Better Auth's `member` and `user` rows, so its
+On built-in PostgreSQL and Bun SQLite, `@rolebook/better-auth` single and membership-table
+kits require explicit, atomic operator activation after migrations. Pin the returned marker
+outside the database on a fresh runtime. Missing or mismatched evidence denies admission,
+reads and writes. A backup may replay the same marker. There is no in-place marker rotation.
+For restores and moves, keep traffic off, set up a clean deployment offline, invalidate
+prior sessions and reconcile grants and revocations before serving traffic.
+Keep operator credentials separate from the restricted PostgreSQL runtime.
+
+Suspension blocks owners too. Independent reason holds survive session invalidation failures.
+A new hold commits under the tenant barrier even during cleanup or an account freeze.
+It advances the hold epoch without removing earlier holds or releasing the blocked binding.
+An in-flight readmission cannot publish after that change. An independently verified
+operator may suspend a sole user but cannot clear holds or restore access on that authority.
+
+If invalidation fails, keep the subject blocked. Retry the latest suspension with its
+original operation ID and unchanged approval while it remains current. If a second hold
+has committed, the first operation is stale. Retry the second suspension instead. Its
+idempotent invalidation hook must revoke **all** prior sessions for the subject, including
+any missed by the first attempt. An `already_applied` response after that retry leaves both
+holds in force. If another event has advanced the epoch, complete invalidation independently
+before attesting to it. Never attest to success based solely on a committed suspension.
+
+With Better Auth 1.7.29 sessions stored only in the database and no `secondaryStorage`, a
+delayed `invalidateSessions` call that deletes all sessions for the subject can sign out a
+session created after recovery. That extra sign-out fails closed; it cannot grant access.
+Never skip invalidation based on `ctx.epoch`. It is tenant-scoped, retries of a hold share
+it, and an interrupting `suspend` can have the same epoch as a `readmit` or `retire`
+reservation. Deduplicating on that value can silently skip a required invalidation.
+
+In Better Auth 1.7.29, `internalAdapter.deleteUserSessions` with `secondaryStorage`
+configured (including with `storeSessionInDatabase: true`) updates
+`revoked-sessions-before-${userId}` with a separate read and write, and a cache miss reads
+the database without checking that marker when `storeSessionInDatabase: true` and
+`preserveSessionInDatabase` is disabled. Overlapping invalidation calls—including Better
+Auth's own password, ban, or revoke-all routes and deferred post-transaction storage
+updates—can lower the stored cutoff and make an intervening session usable again unless
+every caller is serialized per subject through completion or the store enforces an atomic
+monotonic cutoff on every lookup (including database fallbacks).
+
+Any single deletion—whether deleting all rows for the subject or only rows with
+`createdAt <= cutoff`—removes only rows committed before it runs, and a
+`session.delete.before` hook returning `false` can also silently skip deletion without
+throwing. Two in-flight windows in Better Auth 1.7.29 can survive a deletion:
+
+- **Already-stamped sessions awaiting insertion:** Better Auth stamps `createdAt` with the
+  application server's JavaScript clock before awaiting `databaseHooks.session.create.before`
+  hooks and inserts the row afterward. A persistent, atomically monotonic per-subject cutoff
+  (`createdAt <= cutoff`) checked on every session lookup (including database fallbacks),
+  captured afresh after the lifecycle change commits or reserves on the same authoritative
+  clock that stamps `createdAt`, closes this window in addition to deleting existing rows.
+- **In-flight authentication before session creation:** Flows such as email sign-in load the
+  account and await password verification before calling `createSession`, so an attempt
+  already in progress when invalidation finishes can receive a `createdAt` later than the
+  cutoff and pass a creation-time cutoff check alone. To close this window, bind sessions to
+  a persistent per-subject generation captured before authentication starts, advance it
+  atomically on invalidation, and revalidate it both at session issuance and on every lookup
+  (including database fallbacks).
+
+Without lookup-time enforcement covering both windows, block new sign-ins for the subject,
+let in-flight authentication and session creation finish, then delete all sessions and verify
+again before attesting `sessionsInvalidated: true`.
+
+Before attesting `sessionsInvalidated: true`, independently verify that no usable session
+remains. Better Auth 1.7.29's `listSessions` cannot prove completion on its own because
+its database query defaults to 100 rows.
+
+Clear each hold independently. If a clearance loses authority, use a new operation ID
+and fresh independent approval for that same hold and reason. This appends an audit event,
+advances the epoch and leaves other holds unchanged. A different proof alone cannot
+replace a live clearance. If the recorded peer is still active at the recorded generation,
+the verifier must positively attest `priorClearanceRevoked: true` for that reason. Refuse
+ambiguous or unavailable evidence. At recovery, revalidate the latest
+clearance for every hold against a verified active peer authorized for its reason, excluding
+aliases and direct or transitive authority from the target. Without one, refuse recovery.
+Resume requires proven session invalidation, continuous identity and membership and all
+holds cleared. Only still-valid grants apply.
+
+A new tenure requires fresh authorization, resolved ownership and retirement of prior grants.
+Bind retries to the full state and epoch. If the approver or successor changes during cleanup,
+use a new operation ID and fresh approval. The reservation fences earlier attempts before
+session invalidation. An unchanged proposal retains its cleanup job. A changed proposal
+supersedes the pending job and preserves its history and abandoned identity claims. Recovery
+rechecks ownership and session invalidation before publication. A proof change alone
+cannot redirect a pending job. A frozen account proposal cannot be redirected while
+another tenant has a pending admission or a binding on that proposal. Do not rotate
+account identity in place over those bindings.
+
+During a shared account rotation, a suspended tenant still participates in the final
+identity check. Suppose tenant T1 has published account `u2` and suspended the member.
+If T1's source membership temporarily becomes ineligible before T2 finishes, T2's
+publication rolls back with `conflict`. Its job stays pending at revision 1, with no
+completed readmission event. The account stays frozen and both tenants deny access.
+
+Once T1 is eligible again with the exact published membership tenure and account `u2`,
+retry T2's original operation with its approval reverified. A different approver requires
+fresh approval and a new operation ID. Successful publication activates `u2` and T2's
+binding. T1 remains suspended with its holds intact.
+
+For permanent departure in either mode, call `retire` only with independent evidence
+that the exact old membership ended. Missing or ineligible source rows never authorize
+retirement by themselves. An authenticated, active independent peer must attest
+`permanentDeparture: true` and `ownershipResolved: true`. Without that peer, leave
+access blocked. Invalidate prior sessions and independently prove `sessionsInvalidated`
+before cleanup. Rolebook rejects live memberships. A remaining ineligible
+membership row must match the ended tenure or a successor tenure recorded by this binding's
+pending or superseded job for the same generation. A remaining account must match the ended
+account, the frozen proposal or a successor account recorded by such a job. If both values
+need job evidence, one job must match both. Never edit source rows to force retirement.
+
+The peer attests that both the binding and any unpublished successor for that generation
+have ended. The retirement context reports `oldM` and `nextM: null`. Retire an abandoned
+rejoin on an active account before rotating the account again. If it has already rotated,
+restore the recorded account through authoritative recovery before retiring.
+
+Retry `progress` with the same operation until `retired` while the source stays unchanged.
+If a sibling redirects the frozen account during cleanup, obtain fresh approval and use
+a new operation ID for the changed source. Retirement removes old grants
+and preserves holds. Clearing a hold on a retired binding leaves it retired. Rejoining
+requires a separately authorized `readmit` with a fresh tenure or account and all current
+clearances verified. Ordinary reconciliation cannot publish over a hold, including one
+added during cleanup. Once a permanently departed sibling is retired, retry the pending
+tenant's publication under its own reverified authority. Activation still requires a
+consistent account across all remaining bindings.
+
+If a user permanently departs during a pending rejoin, `retire()` supersedes the
+rejoin and restores the original retired binding without a second retirement history
+row. Holds and abandoned tenure and account claims remain in place. Any unbound source
+membership row for the subject blocks freeze settlement with `conflict`, including an
+ineligible row that enrollment skipped (for which `admitFirst` returns `not_found`).
+Resolve it through the application's normal membership flow—either remove the row or
+make it eligible and call `admitFirst`—then retry the same operation with unchanged live
+approval.
+
+If the final retirement leaves no active or suspended binding during a freeze, Rolebook
+clears the proposal. It keeps the previous account current only if every retired binding
+still matches it. If any binding published a different account, even before a redirect,
+Rolebook also clears the current account
+(`current_u = NULL`). Neither `readmit` nor `admitFirst` can reuse the previous or proposed
+incarnation in that case. First admission stays blocked until an authorized `readmit`
+establishes a fresh account proposal on the frozen head. If an eligible unbound tenant
+prevents that `readmit` from finishing, it returns `conflict` with its job pending; call
+`admitFirst` for that tenant on the proposed incarnation (the new binding stays inactive
+until settlement), then retry the original `readmit` with the same operation ID and
+unchanged live approval.
+
+Retirement order matters. If the last remaining member has published the proposal when the
+others retire, it can become current before that member retires. If that member retires first
+and the others retire on the old account, both values clear. Both orders prevent reuse of
+abandoned accounts. An unpublished proposal remains claimed even when the previous account
+stays current.
+
+Retry a lost retirement response with the same operation, approval and source tuple.
+A new tenant on the proposed account must be admitted separately before the final
+retirement can publish that account for the surviving tenant.
+See [application tenancy](site/better-auth.mdx#single-and-membership-table-tenancy).
+
+In organization mode, `@rolebook/better-auth` relies on that fence for Better Auth's `member` and `user` rows, so its
 Sharing kit must reach the database Better Auth writes to. On Better Auth's built-in Kysely database
 the kit and Better Auth share one `pg` pool: `rolebook(kit)` requires Better Auth's `database` to be
 the kit's `storage.pool`. A kit that serves delegated operations also requires its

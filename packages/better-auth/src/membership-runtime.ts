@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { types } from "node:util";
 import { ConsistencyUnavailableError } from "@rolebook/sharing";
 import type { QueryExecutor } from "./directory.js";
+import { activateEnrollment, type ActivationResult } from "./membership-activation-plan.js";
 import { type CapturedBinding, captureBinding, elements } from "./membership-binding-config.js";
 import { planDeploymentAnchor } from "./membership-deployment-anchor-plan.js";
 import type {
@@ -35,6 +36,7 @@ import { sqliteEnrollment } from "./membership-enrollment-sqlite.js";
  * trusted connection at construction, then only tickets and requests.
  */
 import type { MembershipEnroller, MembershipEnrollment } from "./membership-enrollment.js";
+import type { ReconciliationSeal } from "./tenancy-contract.js";
 
 import type {
 	BindingPgClient,
@@ -65,6 +67,7 @@ import {
 	wellFormed,
 } from "./membership-evidence.js";
 import { planSchemaInspection } from "./membership-inspection-checks.js";
+import type { InspectionQuery } from "./membership-inspection-sqlite-metadata.js";
 import type {
 	InspectionSqliteDatabase,
 	MembershipSchemaInspector,
@@ -94,7 +97,7 @@ import {
 import type { MembershipCatalogInspector } from "./membership-catalog-inspection.js";
 import { admitFirst } from "./membership-reconciliation-admission.js";
 import type { Work } from "./membership-reconciliation-inventory.js";
-import { Refusal, type Seal } from "./membership-reconciliation-layout.js";
+import { Refusal, requireFact, type Seal } from "./membership-reconciliation-layout.js";
 import { checked, planPhase, type PhaseTicket } from "./membership-reconciliation-phase.js";
 import { withPinnedSearchPath } from "./membership-reconciliation-postgres.js";
 import type {
@@ -428,10 +431,15 @@ export function createMembershipBindingVerifier(
 function verifierFor(
 	captured: CapturedBinding,
 	pins?: ReadonlyMap<string, string>,
+	activated = false,
 ): MembershipBindingVerifier {
 	const { source, dialect, deploymentId, expectedSource, expectedCatalog } = captured;
 	const { deployment, families: familyRelation, bindings } = captured.ledger;
 	const families = captured.catalog.families;
+	const head =
+		dialect === "postgres"
+			? 'ONLY "rolebook_reconciliation"."rblm_rec_account_head"'
+			: 'main."rblm_rec_account_head"';
 	const storageOf = new Map(
 		families.map(({ family, expectedStorage }) => [family, expectedStorage]),
 	);
@@ -572,13 +580,21 @@ LIMIT ${families.length + 1}`,
 				...text(b("state"), "b_state"),
 				...optionalText(b("membership_incarnation"), "b_membership"),
 				...optionalText(b("user_incarnation"), "b_user"),
+				...(activated
+					? [
+							...text("a.subject_id", "a_subject"),
+							...text("a.state", "a_state"),
+							...optionalText("a.current_u", "a_user"),
+							...optionalText("a.proposed_u", "a_proposed"),
+						]
+					: []),
 				...identity("b"),
 				...meta,
 			];
 			branches.push(
 				aggregate(
 					`SELECT ${render(columns)}
-FROM ${only}${bindings.sql} AS b
+FROM ${only}${bindings.sql} AS b${activated ? ` LEFT JOIN ${head} AS a ON a.subject_id=b.subject_id` : ""}
 WHERE ${b("deployment_id")} = ${param(deploymentId)} AND ${b("tenant_id")} = ${param(input.tenantId)} AND ${b("subject_type")} = ${param(subject.type)} AND ${b("subject_id")} = ${param(subject.id)}
 LIMIT 2`,
 					columns,
@@ -633,6 +649,16 @@ LIMIT ${limit} FOR SHARE OF ${alias}`,
 			),
 		];
 		if (ids.length === 0) return statements;
+		if (activated)
+			statements.push(
+				lock(
+					head,
+					"a",
+					(param) => `a.subject_id IN (${among(param)})`,
+					"subject_id",
+					ids.length + 1,
+				),
+			);
 		const { membership, user } = source.relations;
 		if (membership !== undefined)
 			statements.push(
@@ -730,6 +756,15 @@ LIMIT ${limit} FOR SHARE OF ${alias}`,
 		const membershipIncarnation =
 			evidence.mode === "membership-table" ? evidence.membershipIncarnation : undefined;
 		const { userIncarnation } = evidence;
+		// A successor tenant binding may already be active while publication across tenants is pending.
+		if (
+			activated &&
+			(readText(row, dialect, "text", "a_subject") !== subject.id ||
+				readText(row, dialect, "text", "a_state") !== "active" ||
+				!optionalMatches(row, "a_user", userIncarnation) ||
+				!optionalMatches(row, "a_proposed", undefined))
+		)
+			return "binding_inactive";
 		if (
 			!optionalMatches(row, "b_membership", membershipIncarnation) ||
 			!optionalMatches(row, "b_user", userIncarnation)
@@ -883,10 +918,11 @@ export interface SharingBindingRuntime {
 export function createSharingBindingRuntime(
 	captured: CapturedBinding,
 	owner: SharingTransactionOwner,
+	activated = false,
 ): SharingBindingRuntime {
 	if (typeof owner?.live !== "function")
 		throw new TypeError("a Sharing binding runtime requires its transaction owner");
-	const verifier = verifierFor(captured);
+	const verifier = verifierFor(captured, undefined, activated);
 	const { dialect } = captured;
 	const probe = dialect === "sqlite" ? captured.ledger.bindings.name : undefined;
 	const used = new WeakSet<object>();
@@ -1808,6 +1844,75 @@ export function createMembershipLedgerMigrator(options: unknown): MembershipLedg
 	});
 }
 
+function enrollmentOwner<T>(
+	dialect: Dialect,
+	connection: BindingPgPool | InspectionSqliteDatabase,
+	what: string,
+	work: (query: InspectionQuery, taint: () => void) => Promise<T>,
+	finish: Finish<T>,
+): Promise<T> {
+	if (dialect === "postgres") {
+		const pool = connection as BindingPgPool;
+		requirePool(pool, what);
+		requireUnpipelined(pool, what);
+		return ownedPostgres(
+			pool,
+			what,
+			(raw, _healthy, taint) =>
+				work(async (sql, values) => answerRows(await raw(sql, values)), taint),
+			finish,
+			"read committed",
+		);
+	}
+	const db = connection as InspectionSqliteDatabase;
+	// The dialect selects both the connection and the enrollment implementation.
+	// Only the PostgreSQL implementation accepts a pool checkout taint callback.
+	const sqliteWork = work as (query: InspectionQuery) => Promise<T>;
+	const run = freshStatements(db, what);
+	return ownedSqlite(
+		db,
+		run,
+		(statement, ours) =>
+			sqliteWork(async (sql, values) => {
+				if (!ours()) throw new ConsistencyUnavailableError("dependency_unavailable");
+				const rows = statement(sql, values);
+				if (!ours()) throw new ConsistencyUnavailableError("dependency_unavailable");
+				return answerRows({ rows });
+			}),
+		finish,
+	);
+}
+
+export function createMembershipActivator(
+	options: BindingVerifierOptions,
+	context: Readonly<{ tables: ResolvedBetterAuthTables; dialect: Dialect }>,
+	bareUser = false,
+	runtimeRole?: string,
+) {
+	const c = captureBinding(options, context);
+	if (Reflect.ownKeys(context).some((key) => key !== "dialect" && key !== "tables"))
+		invalid("Unknown membership activation context option");
+	const plan = planEnrollment(c, (pins) => verifierFor(c, pins), bareUser === true);
+	return Object.freeze({
+		dialect: c.dialect,
+		mode: c.source.mode,
+		async activate(
+			connection: BindingPgPool | InspectionSqliteDatabase,
+			operationId: string,
+			expected?: ReconciliationSeal,
+		): Promise<ActivationResult> {
+			const pinned = expected === undefined ? undefined : Object.freeze({ ...expected });
+			return enrollmentOwner<ActivationResult>(
+				c.dialect,
+				connection,
+				"membership activation",
+				(query, taint) => activateEnrollment(plan, query, taint, operationId, pinned, runtimeRole),
+				(result) => (result.status === "activated" ? "commit" : "rollback"),
+			);
+		},
+	});
+}
+
 /** A single captured configuration, a private facts reader and exactly one owner per attempt. */
 export function createMembershipEnroller(
 	options: BindingVerifierOptions,
@@ -1831,31 +1936,11 @@ export function createMembershipEnroller(
 			connection: BindingPgPool | InspectionSqliteDatabase,
 		): Promise<MembershipEnrollment> {
 			const what = "membership enrollment";
-			if (dialect === "postgres") {
-				const pool = connection as BindingPgPool;
-				requirePool(pool, what);
-				requireUnpipelined(pool, what);
-				return ownedPostgres(
-					pool,
-					what,
-					(raw, _healthy, taint) =>
-						pgEnroll(async (sql, values) => answerRows(await raw(sql, values)), taint),
-					finish,
-					"read committed",
-				);
-			}
-			const db = connection as InspectionSqliteDatabase;
-			const run = freshStatements(db, what);
-			return ownedSqlite(
-				db,
-				run,
-				(statement, ours) =>
-					sqliteEnroll(async (sql, values) => {
-						if (!ours()) throw new ConsistencyUnavailableError("dependency_unavailable");
-						const rows = statement(sql, values);
-						if (!ours()) throw new ConsistencyUnavailableError("dependency_unavailable");
-						return answerRows({ rows });
-					}),
+			return enrollmentOwner(
+				dialect,
+				connection,
+				what,
+				dialect === "postgres" ? pgEnroll : sqliteEnroll,
 				finish,
 			);
 		},
@@ -1963,13 +2048,20 @@ export function createMembershipReconciliationOwner(
 	type Body<T> = (writer: {
 		query(text: string, values: readonly string[]): Promise<{ readonly rows: readonly Row[] }>;
 	}) => Promise<T>;
-	let owned: <T>(remainingMs: () => number, body: Body<T>) => Promise<T>;
+	let owned: <T>(remainingMs: () => number, authorize: () => void, body: Body<T>) => Promise<T>;
+	const beforeCommit =
+		(authorize: () => void, remainingMs: () => number): Finish<unknown> =>
+		() => {
+			authorize();
+			requireFact(remainingMs() > 0);
+			return "commit";
+		};
 	let file: string | undefined;
 	if (dialect === "postgres") {
 		const pool = connection as BindingPgPool;
 		requirePool(pool, what);
 		requireUnpipelined(pool, what);
-		owned = (remainingMs, body) =>
+		owned = (remainingMs, authorize, body) =>
 			retrying(dialect, remainingMs, () =>
 				ownedPostgres(
 					pool,
@@ -1978,7 +2070,7 @@ export function createMembershipReconciliationOwner(
 						body({
 							query: async (text, values) => ({ rows: answerRows(await raw(text, values)) }),
 						}),
-					"commit",
+					beforeCommit(authorize, remainingMs),
 					"serializable",
 				),
 			);
@@ -2001,7 +2093,7 @@ export function createMembershipReconciliationOwner(
 				throw new ConsistencyUnavailableError("dependency_unavailable");
 			file = expected;
 		};
-		owned = (remainingMs, body) =>
+		owned = (remainingMs, authorize, body) =>
 			retrying(dialect, remainingMs, async () => {
 				await sameFile();
 				return ownedSqlite(
@@ -2016,21 +2108,26 @@ export function createMembershipReconciliationOwner(
 								return { rows: answerRows({ rows }) };
 							},
 						}),
-					"commit",
+					beforeCommit(authorize, remainingMs),
 				);
 			});
 	}
 	return Object.freeze({
 		dialect,
 		phase: (ticket: PhaseTicket) =>
-			owned(ticket.remainingMs, (writer) => planPhase(captured, seal, ticket, writer)),
+			owned(
+				ticket.remainingMs,
+				() => ticket.authorize(),
+				(writer) => planPhase(captured, seal, ticket, writer),
+			),
 		admit: (request: AdmissionRequest, remainingMs: () => number) => {
 			const authorize = admissionGuards.getStore() ?? (() => {});
-			return owned(remainingMs, async (writer) => {
+			return owned(remainingMs, authorize, async (writer) => {
 				authorize();
 				const { s } = checked(captured, writer, { authorize, remainingMs }, true);
 				const result = await withPinnedSearchPath(s, () => admitFirst(s, seal, request), true);
 				authorize();
+				requireFact(remainingMs() > 0);
 				return result;
 			});
 		},

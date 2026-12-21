@@ -10,11 +10,20 @@ import { RolebookConfigurationError } from "./errors.js";
 import {
 	type BetterAuthSharingKit,
 	type BetterAuthSharingResources,
+	type BetterAuthTenancyMode,
+	type BoundTenancyMarker,
+	buildBuiltInTenancyKit,
 	type CreateBetterAuthSharingOptions,
 	captureStorage,
 	createKyselyBetterAuthSharing,
 	type SqliteStorage,
 } from "./factory.js";
+import { boundTenancyMode } from "./tenancy-options.js";
+import type {
+	SqliteBoundOptions as CreateSqliteTenancyBetterAuthSharingOptions,
+	Single as BetterAuthSingleTenancy,
+	SqliteTable as BetterAuthSqliteMembershipTableTenancy,
+} from "./tenancy-types.js";
 
 export type CreateSqliteBetterAuthSharingOptions<
 	TResources extends BetterAuthSharingResources = BetterAuthSharingResources,
@@ -26,17 +35,37 @@ export type CreateSqliteBetterAuthSharingOptions<
 
 export type SqliteBetterAuthSharingKit<
 	TResources extends BetterAuthSharingResources = BetterAuthSharingResources,
-> = Omit<BetterAuthSharingKit<TResources>, "dialect" | "adapters"> & {
+	TMode extends BetterAuthTenancyMode = "organization",
+> = Omit<BetterAuthSharingKit<TResources, TMode>, "dialect" | "adapters"> & {
 	readonly dialect: "sqlite";
 	readonly adapters: { readonly [K in keyof TResources]: SqliteSharingAdapter };
-};
+} & (TMode extends "single" | "membership-table" ? BoundTenancyMarker<TMode> : unknown);
 
 /** `createBetterAuthSharing()` for SQLite storage only, with the backend's adapter type. */
 export async function createSqliteBetterAuthSharing<
 	const TResources extends BetterAuthSharingResources,
 >(
 	options: CreateSqliteBetterAuthSharingOptions<TResources>,
+): Promise<SqliteBetterAuthSharingKit<TResources>>;
+export async function createSqliteBetterAuthSharing<
+	const TResources extends BetterAuthSharingResources,
+	const TTenancy extends BetterAuthSingleTenancy | BetterAuthSqliteMembershipTableTenancy,
+>(
+	options: CreateSqliteTenancyBetterAuthSharingOptions<TResources> & { readonly tenancy: TTenancy },
+): Promise<SqliteBetterAuthSharingKit<TResources, TTenancy["mode"]>>;
+export async function createSqliteBetterAuthSharing<
+	const TResources extends BetterAuthSharingResources,
+>(
+	options: CreateSqliteBetterAuthSharingOptions<TResources>,
+): Promise<SqliteBetterAuthSharingKit<TResources>>;
+export async function createSqliteBetterAuthSharing<
+	const TResources extends BetterAuthSharingResources,
+>(
+	options: CreateSqliteBetterAuthSharingOptions<TResources>,
 ): Promise<SqliteBetterAuthSharingKit<TResources>> {
+	// A single or membership-table tenancy: the tenancy composition root, this dialect only.
+	if (boundTenancyMode(options) !== undefined)
+		return buildBuiltInTenancyKit(options, "sqlite") as never;
 	// `storage` and its dialect are read once, here, and the kit is built from what was checked.
 	const captured =
 		typeof options === "object" && options !== null ? captureStorage(options) : undefined;

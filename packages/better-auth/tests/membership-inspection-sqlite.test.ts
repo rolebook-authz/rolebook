@@ -1140,9 +1140,14 @@ describe("internal module surfaces", () => {
 			"withPostgresBindingWrite",
 			"withSqliteBindingWrite",
 		]);
+		expect(await surface("membership-activation")).toEqual([
+			"createMembershipActivator",
+			"verifyActivation",
+		]);
 		expect(await surface("membership-runtime")).toEqual([
 			"BindingWriteLeaseError",
 			"MAX_BINDING_SUBJECTS",
+			"createMembershipActivator",
 			"createMembershipBindingVerifier",
 			"createMembershipCatalogInspector",
 			"createMembershipDeploymentAnchorInspector",

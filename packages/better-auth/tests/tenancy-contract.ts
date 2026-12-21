@@ -841,9 +841,11 @@ export function defineTenancyContract(
 						const operator = boundOperator(w.kit);
 						expect(Object.isFrozen(operator)).toBe(true);
 						expect(Object.keys(operator).sort()).toEqual([
+							"activate",
 							"admitFirst",
 							"arm",
 							"enroll",
+							"lifecycle",
 							"reconcile",
 						]);
 						expect(Object.keys(w.kit)).not.toContain("operator");

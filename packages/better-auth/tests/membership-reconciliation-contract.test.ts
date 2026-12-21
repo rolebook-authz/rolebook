@@ -19,7 +19,7 @@ const surface = {
 	"-actions": ["bindReconciliation"],
 	"-admission": ["FIRST_ADMISSION_GENERATION", "admitFirst"],
 	"-continuation": ["pinContinuation"],
-	"-history": ["block", "inspectJob", "publish"],
+	"-history": ["block", "inspectJob", "participants", "publish", "settleHead"],
 	"-intent": ["authenticate", "captureRequest", "fingerprint", "intentDigest", "removalIssuer"],
 	"-inventory": [
 		"actionEvidence",
@@ -35,6 +35,7 @@ const surface = {
 		"bytes",
 		"decimal",
 		"digest",
+		"digestWriter",
 		"layout",
 		"max",
 		"namespace",
@@ -53,6 +54,8 @@ const surface = {
 		"evidence",
 		"planReconciliation",
 		"profile",
+		"replayWitness",
+		"verifyActivationIdentity",
 		"verifyDeployment",
 	],
 	"-phase": ["checked", "planPhase"],
@@ -82,13 +85,47 @@ test("closed module and dependency surface, with one Sharing transaction leaf", 
 			/(?:import\s*\(|require\s*\(|from ["'](?:pg|bun:sqlite|@rolebook\/sharing-|drizzle|@prisma))/,
 		);
 	}
-	// Only the runtime owner (and the later private kit composition) may import the prefix.
+	// Keep the runtime, activation, lifecycle and private composition dependencies closed.
 	const importers = readdirSync(src)
 		.filter((f) => f.endsWith(".ts") && !f.startsWith(prefix))
 		.filter((file) => readFileSync(join(src, file), "utf8").includes(`./${prefix}`));
-	expect(importers).toContain("membership-runtime.ts");
-	for (const file of importers)
-		expect(["membership-runtime.ts", "tenancy-runtime.ts"]).toContain(file);
+	expect(importers.sort()).toEqual([
+		"membership-activation-grants.ts",
+		"membership-activation-plan.ts",
+		"membership-lifecycle-authority.ts",
+		"membership-lifecycle-plan.ts",
+		"membership-runtime.ts",
+		"tenancy-lifecycle.ts",
+		"tenancy-runtime.ts",
+	]);
+	const lifecycle = {
+		"membership-lifecycle-authority": [
+			"approval",
+			"captureLifecycleHooks",
+			"captureLifecycleRequest",
+		],
+		"membership-lifecycle-plan": [
+			"cancelPendingRejoin",
+			"checkReadmission",
+			"planLifecycle",
+			"withReadmission",
+		],
+		"membership-lifecycle-schema": ["lifecycleSchema", "lifecycleTable", "operationTable"],
+		"tenancy-lifecycle": [
+			"captureLifecycleHooks",
+			"captureLifecycleRequest",
+			"createMembershipLifecycle",
+		],
+	};
+	for (const [name, expected] of Object.entries(lifecycle)) {
+		const module = await import(`../src/${name}.js`);
+		expect(Object.keys(module).sort()).toEqual(expected);
+		const source = readFileSync(join(src, `${name}.ts`), "utf8");
+		expect(source).not.toContain("@rolebook/sharing/internal/transaction-runtime");
+		expect(source).not.toMatch(
+			/(?:import\s*\(|require\s*\(|from ["'](?:pg|bun:sqlite|@rolebook\/sharing-|drizzle|@prisma))/,
+		);
+	}
 	expect(readFileSync(join(src, "../package.json"), "utf8")).not.toContain(prefix);
 });
 

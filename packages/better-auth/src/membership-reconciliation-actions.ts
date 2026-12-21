@@ -7,6 +7,7 @@ import {
 	type MutationSqlTransaction,
 } from "@rolebook/sharing/internal/transaction-runtime";
 import type { CapturedBinding } from "./membership-binding-config.js";
+import { checkReadmission } from "./membership-lifecycle-plan.js";
 import { inspectJob } from "./membership-reconciliation-history.js";
 import {
 	authenticate,
@@ -191,9 +192,11 @@ export function bindReconciliation(
 						async () => {
 							const child = await lockResource(s, m, work);
 							await verifyDeployment(s, seal);
-							const job = await inspectJob(s, m, "step");
+							const readmission = await checkReadmission(s, m);
+							const job = await inspectJob(s, m, "step", readmission);
 							requireFact(!job.done && job.pending, "conflict");
 							await verifyAction(s, m, work, child);
+							await checkReadmission(s, m);
 							entered = tx;
 						},
 						true,
@@ -209,6 +212,7 @@ export function bindReconciliation(
 							const { entry, settlement } = await completion(s, m, work, revision);
 							await journal.complete(statement, entry);
 							if (settlement) await journal.settleInvitation(statement, settlement);
+							await checkReadmission(s, m);
 						},
 						true,
 					);

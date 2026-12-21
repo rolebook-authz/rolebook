@@ -45,6 +45,7 @@ import {
 	assertAuthModels,
 	boundOperator,
 	kitMode,
+	peerForAdmission,
 	runAdmitted,
 	scopePolicy,
 	tenantForAdmission,
@@ -462,7 +463,7 @@ export function boundInit(
 
 /* ---------------------------------------------------------------- session facts and seal */
 
-type SessionFacts = Readonly<{ actor: string }>;
+type SessionFacts = Readonly<{ actor: string; sessionCurrent: () => Promise<boolean> }>;
 
 /**
  * The authoritative session's actor (cookie cache bypassed). The joined user must be the user the
@@ -472,7 +473,11 @@ type SessionFacts = Readonly<{ actor: string }>;
 async function readSessionFacts(ctx: EndpointContext): Promise<SessionFacts | undefined> {
 	const result = (await getAuthoritativeSessionFromCtx(ctx)) as
 		| {
-				readonly session?: { readonly userId?: unknown } | null;
+				readonly session?: {
+					readonly userId?: unknown;
+					readonly id?: unknown;
+					readonly token?: unknown;
+				} | null;
 				readonly user?: { readonly id?: unknown } | null;
 		  }
 		| null
@@ -480,7 +485,23 @@ async function readSessionFacts(ctx: EndpointContext): Promise<SessionFacts | un
 	const userId = result?.user?.id;
 	if (result?.session == null || !isScopeActor(userId) || result.session.userId !== userId)
 		return undefined;
-	return Object.freeze({ actor: userId });
+	const { id, token } = result.session;
+	if (typeof id !== "string" || !id || typeof token !== "string" || !token) return undefined;
+	// Keep the credential inside the sealed invocation. Never consult a transformed API response.
+	const adapter = ctx.context.internalAdapter;
+	return Object.freeze({
+		actor: userId,
+		async sessionCurrent() {
+			const current = await adapter.findSession(token);
+			return (
+				current?.session.id === id &&
+				current.session.token === token &&
+				current.session.userId === userId &&
+				current.user.id === userId &&
+				current.session.expiresAt.getTime() > Date.now()
+			);
+		},
+	});
 }
 
 /**
@@ -605,7 +626,7 @@ async function admitRequest(
 			resolveTenant: guardedResolver(binding.resolveTenant, facts.actor, state),
 		});
 	if (selection === undefined) return NONE;
-	const admission = await admit(binding.kit, { actor: facts.actor }, selection);
+	const admission = await admit(binding.kit, facts, selection);
 	const hook = admissionHook;
 	if (hook !== undefined) await hook(binding.kit);
 	if (admission.status !== "ready") return NONE;
@@ -875,14 +896,38 @@ export function boundForRequest(
 	} catch (error) {
 		return Promise.reject(error);
 	}
-	return admitForRequest(auth, binding, captured);
+	return admitForRequest(auth, binding, captured).then((admitted) =>
+		boundRequestScope(binding.kit, admitted),
+	);
+}
+
+/** Same authenticated admission as forRequest, with an explicit tenant check in both modes. */
+export async function pinPeerForRequest(
+	auth: { readonly api: object },
+	binding: ServerBinding,
+	headers: Headers,
+	input: TenancyRoute,
+	initialized: () => Promise<void>,
+) {
+	const route = captureRoute(input);
+	const captured = captureBoundCall(
+		binding.mode,
+		headers,
+		binding.mode === "single" ? [] : [route],
+	);
+	// Keep the credential and expected headers from the same call across initialization.
+	const snapshot = { ...captured, headers: new Headers(captured.headers) };
+	await initialized();
+	const admitted = await admitForRequest(auth, binding, snapshot);
+	if (admitted.tenant !== route.tenantId) throw new RolebookUnauthenticatedError();
+	return peerForAdmission(binding.kit, admitted.ticket);
 }
 
 async function admitForRequest(
 	auth: { readonly api: object },
 	binding: ServerBinding,
 	captured: CapturedCall,
-): Promise<unknown> {
+): Promise<Admitted & { kind: "ready" }> {
 	const { kit } = binding;
 	const read = (auth.api as { readonly rolebookSession?: unknown }).rolebookSession;
 	if (typeof read !== "function") throw new TypeError("auth has no rolebook() plugin");
@@ -900,5 +945,5 @@ async function admitForRequest(
 	if (admitted.kind === "none" || !expectedScopeAdmits(captured.expected, admitted))
 		throw new RolebookUnauthenticatedError();
 	if (boundClosed(kit)) throw kitClosedError();
-	return boundRequestScope(kit, admitted);
+	return admitted;
 }

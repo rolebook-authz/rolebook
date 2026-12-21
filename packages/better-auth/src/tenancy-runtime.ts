@@ -1,7 +1,7 @@
 /**
  * Internal (no package export): the composition root of a bound tenancy kit (Phase 1C, Freeze B).
  *
- * The one module outside `membership-*` that loads membership modules. It captures the bound
+ * This module and its private lifecycle implementation load membership code. It captures the bound
  * options once (`captureTenancyOptions`), plans the binding once (`captureBinding`), builds the
  * binding runtime (`createSharingBindingRuntime`), checks the private Sharing membership bridge by
  * its protocol literal and members (never a package version), mints the kit token, builds the one
@@ -18,15 +18,14 @@
  * through the scoped transaction for reads and replays, through one leased write verification for
  * writes and lifecycle operations, and not at all for completions, which only compare and journal.
  *
- * Wave 2 R19: the offline operator arms the kit once with its pinned seal (`BoundOperator.arm`).
+ * A configured activation marker supplies the pinned seal for this runtime.
  * Arming builds the one action journal (`createActionJournal`), the removal issuer, the reconciler
  * on Wave 2's own transaction owner with hook approval by identity for this kit's token
  * (`createMembershipReconciler` with a `ReconcilerHost`) and the first-admission writer
  * (`createMembershipAdmitter`). Every effect requires an armed kit and a native idempotency key
  * (E1); every completion journals through the one writer, every replay verifies the stored row,
  * and a reconciliation frame only verifies the reconciler's own row (E5). Initialization journals
- * nothing (E7). Only the restore epoch / tenant counter source stays an optional seam
- * (`TenancyRuntimeSeams.scopeFacts`); without it cursors bind the documented pre-arming constants.
+ * nothing (E7). Public cursors bind the pinned restore epoch and the current tenant counter.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
@@ -46,10 +45,12 @@ import {
 	createBoundKitIdentity,
 	type KitPageResolution,
 } from "./identity.js";
+import { createMembershipActivator, verifyActivation } from "./membership-activation.js";
 import { type CapturedBinding, captureBinding } from "./membership-binding-config.js";
 import type { BindingPgPool, BindingVerification } from "./membership-binding.js";
 import { createMembershipEnroller } from "./membership-enrollment.js";
 import type { InspectionSqliteDatabase } from "./membership-inspection.js";
+import { lifecycleTable } from "./membership-lifecycle-schema.js";
 import { type Issuer, removalIssuer } from "./membership-reconciliation-intent.js";
 import {
 	type ActionJournal,
@@ -67,6 +68,7 @@ import {
 import { createSharingBindingRuntime } from "./membership-runtime.js";
 import { createBoundPageEligibility } from "./page-eligibility.js";
 import { quote, type ResolvedBetterAuthTables } from "./tables.js";
+import { decodeActivation, encodeActivation } from "./tenancy-activation.js";
 import {
 	type BoundKit,
 	type BoundModeOf,
@@ -85,6 +87,11 @@ import {
 	type BoundKitHandle,
 	registerBoundKit,
 } from "./tenancy-kit.js";
+import {
+	captureLifecycleHooks,
+	createMembershipLifecycle,
+	type RolebookLifecycleHooks,
+} from "./tenancy-lifecycle.js";
 import {
 	type CapturedBoundTenancy,
 	type CapturedPostgresTenancy,
@@ -117,8 +124,8 @@ export type ScopedStatement = (
 export type ScopeFacts = Readonly<{ restoreEpoch: string; tenantCounter: string }>;
 
 /**
- * Without the Wave 2 R19 seam the restore epoch and tenant counter are these constants: cursors
- * still bind deployment, tenant and every subject generation, and no restore is detected.
+ * Legacy private fixtures without an activation pin use these constants. Public runtimes always
+ * use the configured epoch and the tenant counter from storage.
  */
 export const PRE_ARMING_SCOPE: ScopeFacts = Object.freeze({
 	restoreEpoch: "pre-arming",
@@ -322,6 +329,14 @@ export async function buildTenancyKit<R extends BetterAuthSharingResources, cons
 		invalid(
 			"the tenancy runtime builds bound kits only; organization kits use createBetterAuthSharing()",
 		);
+	return buildCapturedTenancyKit(captured, seams) as never;
+}
+
+/** Public factories pass their synchronous capture. Only internal fixtures supply test seams. */
+export async function buildCapturedTenancyKit(
+	captured: CapturedBoundTenancy,
+	seams?: TenancyRuntimeSeams,
+): Promise<BoundKit> {
 	const storage =
 		captured.dialect === "postgres"
 			? Object.freeze({
@@ -442,17 +457,41 @@ async function composeBound(
 	storage: object,
 	connection: unknown,
 	ormRunner: TenancyOrmRunner | undefined,
-	seams: TenancyRuntimeSeams,
+	seams: TenancyRuntimeSeams | undefined,
 ): Promise<BoundKit> {
 	// 2. The binding, planned exactly once.
 	const binding = captureBinding(captured.verifier.options, captured.verifier.context);
+	const seal =
+		captured.activation === undefined ? undefined : decodeActivation(captured.activation);
+	const hooks =
+		captured.lifecycle === undefined
+			? undefined
+			: captureLifecycleHooks(captured.lifecycle as unknown as RolebookLifecycleHooks);
+	const checkActivation = async (run: ScopedStatement) => {
+		if (seams !== undefined && seal === undefined) return;
+		if (!seal) return refusal("EVIDENCE_MISSING", "unarmed");
+		try {
+			await verifyActivation(
+				binding,
+				seal,
+				async (sql, values) => (await run(sql, values)).rows as never,
+			);
+		} catch (error) {
+			if (error instanceof Refusal) refusal("EVIDENCE_MISSING", "activation");
+			throw error;
+		}
+	};
 	const pinnedTenant =
 		captured.mode === "single" ? (captured.tenancy.tenantId as string) : undefined;
 	// 3. The binding runtime over the fence's own scoped transactions.
 	const owned = new WeakMap<object, { readonly raw: ScopedStatement; healthy(): boolean }>();
-	const runtime = createSharingBindingRuntime(binding, {
-		live: (txHandle) => owned.get(txHandle),
-	});
+	const runtime = createSharingBindingRuntime(
+		binding,
+		{
+			live: (txHandle) => owned.get(txHandle),
+		},
+		seal !== undefined,
+	);
 	const { verifier } = runtime;
 	// 4. The private bridge, by protocol literal and members.
 	const sharingRuntime = await loadMembershipBridge();
@@ -463,7 +502,7 @@ async function composeBound(
 	};
 	// 5. The kit token, the one identity and page identity, the page reader and the fences.
 	const kitToken: KitToken = bridge.createKitToken();
-	const scopeFactsOf = seams.scopeFacts?.(binding);
+	const scopeFactsOf = seams?.scopeFacts?.(binding);
 	let executor:
 		| { query(sql: string, values?: readonly unknown[]): Promise<{ rows: unknown[] }> }
 		| undefined;
@@ -472,10 +511,65 @@ async function composeBound(
 	let closed = false;
 	let kitRef: object | undefined;
 	const invocations = new WeakMap<object, InvocationEntry>();
-	const scopeFacts = async (run: ScopedStatement, tenantId: string): Promise<ScopeFacts> =>
-		scopeFactsOf === undefined ? PRE_ARMING_SCOPE : scopeFactsOf(run, tenantId);
+	const scopeFacts = async (run: ScopedStatement, tenantId: string): Promise<ScopeFacts> => {
+		if (scopeFactsOf) return scopeFactsOf(run, tenantId);
+		if (!seal) return PRE_ARMING_SCOPE;
+		const pg = binding.dialect === "postgres";
+		const { rows } = await run(
+			`SELECT CAST(revision AS text) AS n FROM ${pg ? "rolebook_reconciliation" : "main"}.rblm_rec_tenant_counter WHERE tenant_id=${pg ? "$1" : "?"}`,
+			[tenantId],
+		);
+		if (
+			!Array.isArray(rows) ||
+			rows.length !== 1 ||
+			typeof rows[0]?.n !== "string" ||
+			!/^(0|[1-9][0-9]{0,18})$/.test(rows[0].n)
+		)
+			return refusal("EVIDENCE_MISSING", "tenant_counter");
+		return { restoreEpoch: seal.epoch, tenantCounter: rows[0].n };
+	};
 	const kitRun: ScopedStatement = (sql, values) =>
 		(executor as NonNullable<typeof executor>).query(sql, values);
+	const lifecycleEpoch = async (run: ScopedStatement, tenant: string, actor: string) => {
+		const pg = binding.dialect === "postgres";
+		const { rows } = await run(
+			`SELECT CAST(COALESCE(MAX(epoch),0) AS text) AS n FROM ${lifecycleTable(pg)} WHERE tenant_id=${pg ? "$1" : "?"} AND subject_id=${pg ? "$2" : "?"}`,
+			[tenant, actor],
+		);
+		if (
+			!Array.isArray(rows) ||
+			rows.length !== 1 ||
+			typeof rows[0]?.n !== "string" ||
+			!/^(0|[1-9][0-9]{0,18})$/.test(rows[0].n)
+		)
+			return refusal("EVIDENCE_MISSING", "lifecycle_epoch");
+		return rows[0].n as string;
+	};
+	const checkEpoch = async (run: ScopedStatement, grant: AdmittedGrant) => {
+		if (
+			grant.lifecycleEpoch !== undefined &&
+			grant.lifecycleEpoch !== (await lifecycleEpoch(run, grant.tenant, grant.actor))
+		)
+			refusal("EVIDENCE_MISSING", "lifecycle_epoch");
+	};
+	// One connection (one SQLite worker) owns all evidence for the decision.
+	// Better Auth can need that same connection, so check the session after release.
+	const snapshotRead = <T>(verify: (run: ScopedStatement) => Promise<T>): Promise<T> => {
+		if (!seal) return verify(kitRun);
+		return captured.dialect === "postgres"
+			? captured.storage.executor.transaction({ isolationLevel: "serializable" }, (tx) =>
+					verify((sql, values) => tx.query(sql, values)),
+				)
+			: (
+					executor as unknown as import("@rolebook/sharing-sqlite/bun-query").SqliteQueryExecutor
+				).transaction({ behavior: "deferred" }, (tx) =>
+					verify((sql, values) => tx.query(sql, values)),
+				);
+	};
+	const checkSession = async (grant: AdmittedGrant) => {
+		if (grant.sessionCurrent && !(await grant.sessionCurrent()))
+			refusal("EVIDENCE_MISSING", "session");
+	};
 	/** One unlocked read of the subjects through `run`'s executor. */
 	const read = (
 		reader: { query(sql: string, values?: readonly unknown[]): Promise<unknown> },
@@ -519,13 +613,30 @@ async function composeBound(
 	/** The removal authorities of in-flight reconciliation phases, revoked by a close. */
 	const activeAuthorities = new Set<ReturnType<Issuer["issue"]>>();
 	/** The veto-only release check: the subject's generation is unchanged after the page. */
-	const releaseCheck = (tenantId: string, subject: ResourceRef, generation: string) => async () => {
-		if (closed) return false;
-		const answer = await read(executor as never, tenantId, [
-			{ type: "user", id: subject.id, expectedGeneration: BigInt(generation) },
-		]);
-		return answer.verified;
-	};
+	const releaseCheck =
+		(
+			tenantId: string,
+			subject: ResourceRef,
+			generation: string,
+			facts: ScopeFacts,
+			grant: AdmittedGrant | undefined,
+		) =>
+		async () => {
+			const verified = await snapshotRead(async (run) => {
+				if (grant) await checkEpoch(run, grant);
+				if (seal) {
+					await checkActivation(run);
+					if ((await scopeFacts(run, tenantId)).tenantCounter !== facts.tenantCounter) return false;
+				}
+				if (closed) return false;
+				const answer = await read({ query: run }, tenantId, [
+					{ type: "user", id: subject.id, expectedGeneration: BigInt(generation) },
+				]);
+				return answer.verified;
+			});
+			if (verified && grant) await checkSession(grant);
+			return verified && !closed;
+		};
 	const mintScope = (
 		tenantId: string,
 		subject: ResourceRef,
@@ -539,7 +650,7 @@ async function composeBound(
 			restoreEpoch: facts.restoreEpoch,
 			tenantCounter: facts.tenantCounter,
 			generation,
-			releaseCheck: releaseCheck(tenantId, subject, generation),
+			releaseCheck: releaseCheck(tenantId, subject, generation, facts, frames.getStore()?.grant),
 		});
 	const identity = createBoundKitIdentity({
 		verifier,
@@ -554,10 +665,12 @@ async function composeBound(
 		async onPageEvidence(answer: KitPageResolution, input, evidence: BoundIdentityEvidence) {
 			// The page's scope, from the generation read inside the owning snapshot.
 			const page = input.executor;
-			const facts = await scopeFacts(
-				(sql, values) => page.query(sql, values) as Promise<{ readonly rows?: unknown }>,
-				input.tenantId,
-			);
+			const run: ScopedStatement = (sql, values) =>
+				page.query(sql, values) as Promise<{ readonly rows?: unknown }>;
+			await checkActivation(run);
+			const frame = frames.getStore();
+			if (frame && frame.kit === kitRef) await checkEpoch(run, frame.grant);
+			const facts = await scopeFacts(run, input.tenantId);
 			bridge.bindPageScope(
 				answer,
 				mintScope(input.tenantId, input.subject, evidence.generation.toString(), facts),
@@ -611,6 +724,13 @@ async function composeBound(
 			(pinnedTenant !== undefined && plan.tenantId !== pinnedTenant)
 		)
 			refusal("EVIDENCE_MISSING", "foreign_tenant");
+		// Even a non-applied initialization can carry a non-user owner.
+		// Verify the configured installation before interpreting participants.
+		const tx = scopedTransaction as {
+			query(sql: string, values: readonly unknown[]): Promise<{ readonly rows?: unknown }>;
+		};
+		const run: ScopedStatement = (sql, values) => tx.query(sql, values);
+		await checkActivation(run);
 		// 2. Participants: bounded, deduplicated by subject, users only. A reconciliation frame's
 		// removed subject is an inactive witness, never positive authority (E5).
 		if (plan.participants.length > MAX_BOUND_PARTICIPANTS)
@@ -618,6 +738,15 @@ async function composeBound(
 		const witness = entry.frame?.reconciliation?.subject;
 		const positive = new Map<string, ResourceRef>();
 		for (const participant of plan.participants) {
+			// A rejected group owner cannot be a positive user witness. The read
+			// still verifies the actor and never authorizes an initialization.
+			if (
+				phase === "read" &&
+				plan.lifecycleOperation === "initialize" &&
+				participant.role === "owner" &&
+				participant.subject.type === "team"
+			)
+				continue;
 			if (participant.subject.type !== "user") refusal("EVIDENCE_MISSING", "subject_kind");
 			if (participant.positive && participant.subject.id !== witness)
 				positive.set(participant.subject.id, participant.subject);
@@ -633,10 +762,7 @@ async function composeBound(
 				...(expectedGeneration === undefined ? {} : { expectedGeneration }),
 			};
 		});
-		const tx = scopedTransaction as {
-			query(sql: string, values: readonly unknown[]): Promise<{ readonly rows?: unknown }>;
-		};
-		const run: ScopedStatement = (sql, values) => tx.query(sql, values);
+		if (entry.frame) await checkEpoch(run, entry.frame.grant);
 		const pin = async (answer: BindingVerification) => {
 			if (!answer.verified) return refusal("EVIDENCE_MISSING", answer.reason);
 			const facts = await scopeFacts(run, plan.tenantId);
@@ -843,14 +969,22 @@ async function composeBound(
 		)
 			refusal("EVIDENCE_MISSING", "idempotencyKey");
 		invocations.set(invocation, Object.freeze({ request, frame: own }));
-		if (own === undefined) return;
-		// The per-call re-verification: the actor at the admitted generation, one statement.
-		const answer = await read(executor as never, own.grant.tenant, [
-			{ type: "user", id: own.grant.actor, expectedGeneration: BigInt(own.grant.generation) },
-		]);
-		assertOpen();
-		if (!answer.verified) refusal("EVIDENCE_MISSING", answer.reason);
-		const facts = await scopeFacts(kitRun, own.grant.tenant);
+		// Lifecycle calls may already own the only connection. Their transaction fence
+		// verifies the activation, epoch and participants before returning a result.
+		if (lifecycle) return;
+		const facts = await snapshotRead(async (run) => {
+			await checkActivation(run);
+			if (!own) return;
+			await checkEpoch(run, own.grant);
+			const answer = await read({ query: run }, own.grant.tenant, [
+				{ type: "user", id: own.grant.actor, expectedGeneration: BigInt(own.grant.generation) },
+			]);
+			assertOpen();
+			if (!answer.verified) refusal("EVIDENCE_MISSING", answer.reason);
+			return scopeFacts(run, own.grant.tenant);
+		});
+		if (!own || !facts) return;
+		await checkSession(own.grant);
 		assertOpen();
 		invocationFacts.set(invocation, facts);
 		mintScope(own.grant.tenant, request.actor, own.grant.generation, facts);
@@ -918,6 +1052,32 @@ async function composeBound(
 	// 8. The operator: offline enrollment, arming (journal, issuer, reconciler with hook approval
 	// by identity for this kit's token on Wave 2's own transaction owner, first admission).
 	const operator: BoundOperator = Object.freeze({
+		async activate(operationId: string) {
+			operatorCall();
+			const result = await settled(
+				createMembershipActivator(
+					captured.verifier.options,
+					captured.verifier.context,
+					ormRunner === undefined,
+					captured.runtimeRole,
+				).activate(hostConnection, operationId, seal),
+			);
+			if (result.status === "refused") return result;
+			return Object.freeze({ status: result.status, activation: encodeActivation(result.seal) });
+		},
+		lifecycle() {
+			requireArmed();
+			if (!seal) invalid("tenancy.activation is required for lifecycle operations");
+			return createMembershipLifecycle({
+				binding,
+				seal,
+				connection: hostConnection,
+				reconcile: operator.reconcile,
+				authorize: requireOpen,
+				executor: executor as object,
+				...(hooks ? { hooks } : {}),
+			});
+		},
 		async enroll() {
 			operatorCall();
 			return createMembershipEnroller(
@@ -1011,6 +1171,9 @@ async function composeBound(
 				const none = Object.freeze({ status: "no_active_organization" as const });
 				const actor = session?.actor;
 				if (!isScopeActor(actor)) return none;
+				// Only private legacy fixtures can admit synthetic actor-only facts.
+				const sessionCurrent = session.sessionCurrent;
+				if (seal && !sessionCurrent) return none;
 				let tenant: unknown;
 				if (pinnedTenant !== undefined) {
 					if (selection?.kind === "route" && selection.tenantId !== pinnedTenant) return none;
@@ -1020,20 +1183,34 @@ async function composeBound(
 					tenant = await settled(Promise.resolve().then(() => selection.resolveTenant({ actor })));
 				else return none;
 				if (!isScopeTenant(tenant)) return none;
-				const answer = await settled(
-					read(executor as never, tenant, [{ type: "user", id: actor }]),
-				);
-				if (!answer.verified) return none;
-				const generation = (answer.evidence.subjects[0] as { generation: bigint }).generation;
-				return Object.freeze({
-					status: "ready" as const,
-					grant: Object.freeze({
-						actor,
-						tenant,
-						deploymentId: binding.deploymentId,
-						generation: generation.toString(),
-					}),
-				});
+				const selected = tenant;
+				// Establish the snapshot after application selection. Check the original session last,
+				// so an invalidation before this snapshot cannot be mistaken for a successor login.
+				const verify = async (run: ScopedStatement): Promise<BoundAdmission> => {
+					await checkActivation(run);
+					const answer = await read({ query: run }, selected, [{ type: "user", id: actor }]);
+					if (!answer.verified) return none;
+					const epoch = seal ? await lifecycleEpoch(run, selected, actor) : undefined;
+					const generation = (answer.evidence.subjects[0] as { generation: bigint }).generation;
+					return Object.freeze({
+						status: "ready" as const,
+						grant: Object.freeze({
+							actor,
+							tenant: selected,
+							deploymentId: binding.deploymentId,
+							generation: generation.toString(),
+							...(epoch === undefined ? {} : { lifecycleEpoch: epoch }),
+							...(seal ? { restoreEpoch: seal.epoch } : {}),
+							...(sessionCurrent ? { sessionCurrent } : {}),
+						}),
+					});
+				};
+				const snapshot = await settled(snapshotRead(verify));
+				// Release the snapshot's connection before querying the session adapter. A
+				// lifecycle change after the snapshot leaves the grant pinned to the old epoch.
+				if (snapshot.status === "ready" && sessionCurrent && !(await settled(sessionCurrent())))
+					return none;
+				return snapshot;
 			},
 			async run<T>(grant: AdmittedGrant, work: () => Promise<T>): Promise<T> {
 				requireOpen();
@@ -1090,12 +1267,21 @@ async function composeBound(
 			attach,
 			register(kit: object) {
 				kitRef = kit;
+				if (seal) operator.arm(seal);
 				registerBoundKit(kit, handle);
 			},
 			onClose() {
 				closed = true;
 				for (const authority of activeAuthorities) armed?.issuer.revoke(authority);
 				activeAuthorities.clear();
+			},
+			async activationReady() {
+				try {
+					await snapshotRead(checkActivation);
+					return !closed;
+				} catch {
+					return false;
+				}
 			},
 			beforeApply: ormRunner === undefined ? undefined : () => ormRunner.prove(),
 			relations: boundRelations(binding, captured.tables, ormRunner === undefined),

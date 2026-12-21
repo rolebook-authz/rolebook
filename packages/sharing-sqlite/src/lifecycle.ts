@@ -210,6 +210,10 @@ async function initializeInScope(
 ): Promise<InitializeSqliteSharingResourceResult> {
 	const result = await initializeOwner(context, transaction, input);
 	if (isBoundAdapter(context)) {
+		// These early outcomes precede the owner fence. Verify on this same worker
+		// before releasing any result from a bound initialization.
+		if (result === "not_found" || result === "group_owner")
+			await verifyBoundTransaction(context, transaction, "read");
 		if (result === "applied") markLifecycleApplied(context.sql, transaction);
 		else if (markLifecycleRollbackNonApplied(context.sql, transaction))
 			refuseUnsupportedBoundRoute(context, "mixedLifecycle");

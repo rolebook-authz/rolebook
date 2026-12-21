@@ -19,10 +19,8 @@ import type { PostgresSqlExecutor } from "./storage-types.js";
 import {
 	assertOrganizationOnlyOptions,
 	assertOrganizationOnlySnapshot,
+	reservedSnapshot,
 } from "./tenancy-options.js";
-
-/** The bound-only and discriminant keys the organization guard reads. */
-const TENANCY_KEYS = ["tenancy", "deploymentId", "ledger", "catalog", "families"] as const;
 
 /** Run `read` over the caller's options: a trap's or a revoked Proxy's error is `INVALID_OPTIONS`. */
 function readingOptions<T>(read: () => T): T {
@@ -37,24 +35,6 @@ function readingOptions<T>(read: () => T): T {
 		(error as { cause?: unknown }).cause = cause;
 		throw error;
 	}
-}
-
-/**
- * A top-level Proxy's reserved keys, read once: one `Reflect.ownKeys` and one descriptor per
- * reserved key present. An accessor among them is refused unread.
- */
-function reservedSnapshot(options: object): Readonly<Record<string, unknown>> {
-	const keys = Reflect.ownKeys(options);
-	const copy: Record<string, unknown> = Object.create(null);
-	for (const key of TENANCY_KEYS) {
-		if (!keys.includes(key)) continue;
-		const descriptor = Object.getOwnPropertyDescriptor(options, key);
-		if (descriptor === undefined) continue;
-		if (!("value" in descriptor))
-			refuse("INVALID_OPTIONS", `options.${key} must be a data property`);
-		copy[key] = descriptor.value;
-	}
-	return Object.freeze(copy);
 }
 
 export async function createOrmBetterAuthSharing<

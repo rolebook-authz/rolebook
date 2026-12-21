@@ -15,8 +15,8 @@ but `resolveOutcome`) when the kit enables them (PostgreSQL only, see [Delegated
 session-scope endpoint, and ships a Better Auth client plugin and React bindings for
 `@rolebook/react`.
 
-The actor and the tenant always come from Better Auth's authoritative session: the signed-in user
-and the session's active organization. Nothing in a request body, a client-side scope or a
+The actor is the signed-in user from Better Auth's authoritative session. The default tenant is
+the active organization. Built-in storage also supports [application tenancy](#application-tenancy). Nothing in a request body, a client-side scope or a
 `customSession` projection selects them. Sharing decisions, fences and error mapping are the
 existing ones of `@rolebook/sharing`, its SQL adapters and `@rolebook/server/core`; this package
 owns admission only.
@@ -24,7 +24,7 @@ owns admission only.
 | Entry | Exports | Runtime |
 | --- | --- | --- |
 | `@rolebook/better-auth/core` | `createBetterAuthCoreBinding`, `buildBetterAuthBindInput`, `parseBetterAuthMemberRoles` | server |
-| `@rolebook/better-auth` | `createBetterAuthSharing`, `rolebook`, `getRolebook`, `getRolebookMigrations`, and everything in `/core` | server |
+| `@rolebook/better-auth` | `createBetterAuthSharing`, `rolebook`, `getRolebook`, `getRolebookMembership`, `getRolebookMigrations`, and everything in `/core` | server |
 | `@rolebook/better-auth/postgres` | `createPostgresBetterAuthSharing` | server |
 | `@rolebook/better-auth/sqlite` | `createSqliteBetterAuthSharing` | server |
 | `@rolebook/better-auth/drizzle` | `createDrizzlePostgresAuthBinding`, `createDrizzleBetterAuthSharing` (Better Auth on Drizzle over PostgreSQL) | server |
@@ -40,7 +40,7 @@ for the Sharing-free `/core` entry); for the server, the SQL adapter you use (`@
 `^1.2.0`, the first release whose policy-store migrations take a schema, which lists the eight
 policy-store tables, whose migrations declare the relations the Drizzle and Prisma kits check for
 collisions, and which can prove a delegated kit's executor belongs to its pool; or
-`@rolebook/sharing-sqlite`) and optionally `@rolebook/teams`; for the browser entries,
+`@rolebook/sharing-sqlite`, minimum 2.0.1 for `single` and `membership-table`) and optionally `@rolebook/teams`; for the browser entries,
 `@rolebook/client`, `nanostores`, and for React, `@rolebook/react` and `react >=18.3 <20`.
 `@rolebook/server`, `@rolebook/http` and `@rolebook/sharing-better-auth` are dependencies. The root
 entry's types name neither SQL adapter package, so an application that installs only one of them
@@ -204,14 +204,73 @@ and server-side sessions, on any database adapter (above).
 
 | Area | Support |
 | --- | --- |
-| Better Auth | 1.7.14 (`>=1.7.14 <1.8`), with the organization plugin and server-side sessions. Pull requests test the version `bun.lock` pins; a compatibility run, started by hand, also tests 1.7.14, npm's `latest`, a prerelease (`beta` by default) and, for information only, `canary`, without changing this range |
+| Better Auth | 1.7.14 (`>=1.7.14 <1.8`), with server-side sessions and, for organization mode, the organization plugin. Pull requests test the version `bun.lock` pins; a compatibility run, started by hand, also tests 1.7.14, npm's `latest`, a prerelease (`beta` by default) and, for information only, `canary`, without changing this range |
 | Database | PostgreSQL through Better Auth's built-in Kysely database (a `pg` `Pool`), the same pool for Rolebook; PostgreSQL through Better Auth's Drizzle adapter built by `createDrizzlePostgresAuthBinding()`, with a `pg` pool to the same database for Rolebook and the kit from `createDrizzleBetterAuthSharing()` (below); PostgreSQL through Better Auth's Prisma adapter built by `createPrismaPostgresAuthBinding()` over a Prisma ORM 7 client on `@prisma/adapter-pg`, with the kit from `createPrismaBetterAuthSharing()` (below); or SQLite (below) |
 | Teams | Better Auth organization teams, PostgreSQL on the built-in Kysely database only |
 | Delegated operations | Opt-in, per operation; PostgreSQL on the built-in Kysely database only, with `@rolebook/sharing` 2.0.0 or later, a versioned kit with `storage.policyStore.schema`, `storage.executor` the very object `createPgExecutor(pool)` returned for that same `storage.pool` (which needs `@rolebook/sharing-postgres` 1.2.0 or later), the resource type's descriptor `table` schema-qualified (`[schema, table]`), and no teams; the factory refuses any other setup with `INVALID_OPTIONS`. `rolebook(kit)` refuses at init a `betterAuthTables` that does not name the `user` and `member` tables and columns Better Auth resolves from its renames, and with `betterAuthTables.schema` the kit refuses `apply()` (and answers not ready) unless that schema holds the tables the pool's `search_path` resolves (`IDENTITY_SCHEMA_MISMATCH`); each delegated operation and member-removal cleanup rechecks this on its own connection (an operation answers `UNAVAILABLE`, a cleanup revokes nothing and fails). SQLite, Drizzle and Prisma kits refuse the option with `INVALID_OPTIONS` (the Drizzle and Prisma option types also reject it) |
-| Refused at startup | Other ORM/adapter-backed databases (Prisma or Drizzle over SQLite or MySQL, a `drizzleAdapter()` or `prismaAdapter()` you build yourself, MongoDB, memory) and any Better Auth without its built-in Kysely database or a Drizzle or Prisma binding, and Better Auth's native joins (`advanced.database.joins`) with either binding (`ADAPTER_UNSUPPORTED`), stateless sessions (no database), a different database object, a missing organization plugin, while member-removal cleanup is on more than one organization plugin or plugins with which Better Auth would not run the organization plugin's own handler for `/organization/remove-member` or `/organization/leave` (`BETTER_AUTH_INCOMPATIBLE`), a Better Auth model named like a Rolebook table |
+| Refused at startup | Other ORM/adapter-backed databases (Prisma or Drizzle over SQLite or MySQL, a `drizzleAdapter()` or `prismaAdapter()` you build yourself, MongoDB, memory) and any Better Auth without its built-in Kysely database or a Drizzle or Prisma binding, and Better Auth's native joins (`advanced.database.joins`) with either binding (`ADAPTER_UNSUPPORTED`), stateless sessions (no database), a different database object, a missing organization plugin in organization mode, while member-removal cleanup is on more than one organization plugin or plugins with which Better Auth would not run the organization plugin's own handler for `/organization/remove-member` or `/organization/leave` (`BETTER_AUTH_INCOMPATIBLE`), a Better Auth model named like a Rolebook table |
 | `better-auth/minimal` | Refused for the kits on Better Auth's built-in Kysely database (PostgreSQL and SQLite): given a database object it fails in Better Auth itself ("Direct database connection requires Kysely") before any plugin initializes; given an adapter or only secondary storage, `@rolebook/core` refuses it with `ADAPTER_UNSUPPORTED`. Not refused for a kit on a Drizzle or Prisma binding, since the binding is an adapter |
 | SQLite | One existing database file. Better Auth keeps its raw `bun:sqlite` connection; the kit opens and owns separate Rolebook worker connections to the same file (see [SQLite](#sqlite)). Teams are not available on SQLite |
 | Browser | Cookie sessions; `BroadcastChannel` is used when present |
+
+## Application tenancy
+
+On built-in PostgreSQL and Bun SQLite, use `tenancy.mode: "single"` with a fixed `tenantId`
+or `"membership-table"` with your own membership rows and a new tenure ID on every rejoin.
+Drizzle and Prisma Sharing kits remain organization-only. See the
+[server example and PostgreSQL grants](https://rolebook.dev/docs/better-auth#single-and-membership-table-tenancy).
+
+After application and Better Auth migrations, with resource and Sharing tables empty, run
+this once in an offline operator job. Use a durable operation ID.
+
+```ts
+import { getRolebookMembership, getRolebookMigrations } from "@rolebook/better-auth";
+
+await getRolebookMigrations(auth).apply();
+const result = await getRolebookMembership(auth).activate({ operationId });
+if (result.status === "refused") throw new Error(result.reason);
+await saveActivation(result.activation);
+```
+
+Activation binds eligible users atomically within a bounded bootstrap. An exact retry returns
+the same marker. Nothing activates automatically. Store the marker independently and construct
+a fresh server kit with `tenancy.activation`. A malformed marker fails startup. A missing or
+mismatched marker blocks readiness, reads, checks, writes and `admitFirst`. On PostgreSQL,
+set `tenancy.runtimeRole` explicitly before activation. Use a dedicated role outside the
+`pg_` namespace with no database ownership, role memberships or effective `CREATE` on protected
+schemas. Check `PUBLIC` grants on older installations. Unsafe grants can cause `privilege_missing`.
+Run lifecycle jobs on a separate activated operator kit. There is no in-place marker rotation.
+Restores, moves and protected grant or schema changes require fresh offline setup, session
+invalidation and reconciliation.
+Omit unused activation, runtime role and lifecycle settings entirely. Explicit `undefined` is invalid.
+
+Call `getRolebookMembership(auth).admitFirst({ tenantId, subjectId })` for newly eligible users.
+In either mode, call `getRolebookMembership(auth).pinPeer(headers, { tenantId })` on the runtime
+before a peer-approved job. A pin establishes identity only. Authenticate a short-lived approval
+separately from deployment credentials. Bind the peer, decimal generation, deployment, epochs,
+tenant, target, operation, action, hold and reason to the decision. Restore the generation as a
+bigint. Recheck live authority independently under `verify` without acquiring another connection.
+Never trust a client pin.
+
+Uninterrupted members need no approval. Configure `tenancy.lifecycle` to verify authority and
+invalidate sessions. Use `suspend` to block even an owner immediately, with one durable hold
+per reason. An independent operator can suspend a sole user. Only a verified active independent
+peer with reason-specific authority can `clearHold`. Exclude linked identities and authority
+derived directly or indirectly from the subject. Without a peer, recovery is refused.
+Use `resume` only after all clearances, proven session invalidation and continuous identity and
+membership. Only still-valid grants apply. For a new membership, resolve ownership explicitly
+and use `readmit` with fresh authorization to retire old grants before admitting it. Retry only
+with the same operation ID, state, epoch and evidence. Use unique hold IDs. Re-clear stale
+proofs with a new approval and operation. Verify revocation of the previous authority if the
+approver still appears active. Each invalidation must cover all sessions at invalidation time.
+
+Use `retire({ tenantId, subjectId, operationId })` only for an independently confirmed permanent
+departure. Ineligibility alone proves nothing about permanence. Require an active independent
+peer, resolved ownership and verified session invalidation. Retry `progress` until `retired`.
+Existing holds survive and can be cleared while retired. Rejoining requires fresh authorization
+through `readmit`. For temporary ineligibility during an account change, restore the exact
+published source and eligibility, then retry the pending operation with unchanged live approval.
+See [Returning members](https://rolebook.dev/docs/better-auth#returning-members) for retries.
 
 ## Server
 

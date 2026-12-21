@@ -1,8 +1,8 @@
 /**
- * Internal, not a package export: the private tenancy extension of the client actions. Until the
- * public rollout, `authClient.rolebook` stays the exact `RolebookActions` object it has always
- * been; the extension is found only through `tenancyActionsOf`, so old clients and hand-written
- * test fakes (which were never registered) simply have none. Browser-safe: no server import.
+ * The tenancy extension of the client actions. `authClient.rolebook` is the extended object, so
+ * `refreshScope()` exists at runtime and in its type (`RolebookTenancyActions`, exported from the
+ * client entry). `tenancyActionsOf` finds the extension of a registered action object; hand-written
+ * test fakes, which were never registered, have none. Browser-safe: no server import.
  */
 import type { RolebookActions } from "./transport.js";
 

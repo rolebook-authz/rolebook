@@ -7,13 +7,15 @@ import {
 } from "./membership-catalog-inspection-checks.js";
 import { planDeploymentAnchor, type LedgerTuple } from "./membership-deployment-anchor-plan.js";
 import type { EnrollmentRefusal, MembershipEnrollment } from "./membership-enrollment.js";
-import { invalid } from "./membership-evidence.js";
+import { invalid, type MembershipEvidence } from "./membership-evidence.js";
 import { planSchemaInspection } from "./membership-inspection-checks.js";
 import { fold } from "./membership-inspection-sqlite-metadata.js";
 import { planLedgerMigration } from "./membership-ledger-migration-plan.js";
 import { structureSpecs } from "./membership-structure-specs.js";
 
-export type EnrollmentPlan = ReturnType<typeof planEnrollment>;
+export type EnrollmentPlan = ReturnType<typeof planEnrollment> & {
+	readonly witness?: (source: readonly MembershipEvidence[]) => void;
+};
 
 export function planEnrollment(
 	c: CapturedBinding,

@@ -33,7 +33,7 @@ For independently administered groups with local accounts on PostgreSQL, read `r
 
 ## Choose who serves Better Auth routes
 
-If Better Auth supplies organization membership, choose who owns the endpoints first. For app-owned routes, continue below with the standalone `@rolebook/sharing-better-auth` identity adapter. For routes served by Better Auth itself, follow `references/better-auth-plugin.md` and skip the standalone module and route wiring.
+For a fixed tenant or application membership table on built-in Better Auth storage, follow the application tenancy section of `references/better-auth-plugin.md`. If Better Auth supplies organization membership, choose who owns the endpoints first. For app-owned routes, continue below with the standalone `@rolebook/sharing-better-auth` identity adapter. For routes served by Better Auth itself, follow `references/better-auth-plugin.md` and skip the standalone module and route wiring.
 
 <!-- /rolebook:requires -->
 

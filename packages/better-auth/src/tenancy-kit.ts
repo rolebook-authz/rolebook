@@ -57,6 +57,9 @@ export type AdmittedGrant = Readonly<{
 	deploymentId: string;
 	/** Canonical decimal text of the actor's binding generation. */
 	generation: string;
+	restoreEpoch?: string;
+	lifecycleEpoch?: string;
+	sessionCurrent?: () => Promise<boolean>;
 }>;
 
 /**
@@ -218,6 +221,20 @@ function stateOf(kit: unknown, ticket: unknown): TicketState {
 		if (kitClosed(kit)) closedKit();
 	} else if ((handleOf(kit) as BoundKitHandle).closed()) closedKit();
 	return state;
+}
+
+/** Copy only the authenticated peer evidence from an activated admission. */
+export function peerForAdmission(kit: unknown, ticket: AdmissionTicket) {
+	const { grant } = stateOf(kit, ticket);
+	if (!grant?.restoreEpoch || !grant.sessionCurrent)
+		refuse("INVALID_OPTIONS", "pinPeer requires an activated session admission");
+	return Object.freeze({
+		actor: grant.actor,
+		tenantId: grant.tenant,
+		actorGeneration: BigInt(grant.generation),
+		deploymentId: grant.deploymentId,
+		restoreEpoch: grant.restoreEpoch,
+	});
 }
 
 /** Run `work` once under the admission. Organization kits run it unchanged. */

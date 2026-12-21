@@ -4,4 +4,5 @@
  */
 export { createScopeController, type ScopeState } from "./controller.js";
 export { rolebookClient } from "./plugin.js";
+export type { RolebookTenancyActions } from "./tenancy-client.js";
 export type { RolebookActions, ScopeRead } from "./transport.js";

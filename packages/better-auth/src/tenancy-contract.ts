@@ -6,13 +6,21 @@
  * reaching the tenancy kit's registries, its composition root or any membership module. The one
  * import is type-only and erased: the organization kit shape a bound kit carries.
  */
-import type { BetterAuthSharingKit, BetterAuthSharingResources } from "./factory.js";
+import type {
+	BetterAuthSharingResources,
+	BoundBetterAuthSharingKit,
+	BoundTenancyMarker,
+} from "./factory.js";
 
 /** The three tenancy modes a kit runs in. */
 export type TenancyMode = "organization" | "single" | "membership-table";
 
 /** The authenticated session facts admission reads: never headers, a body or a client choice. */
-export type SessionFacts = Readonly<{ actor: string; activeOrganizationId?: string }>;
+export type SessionFacts = Readonly<{
+	actor: string;
+	activeOrganizationId?: string;
+	sessionCurrent?: () => Promise<boolean>;
+}>;
 
 /** The application's tenant choice for an actor in `membership-table` mode. */
 export type ResolveTenant = (
@@ -63,22 +71,18 @@ export const MAX_BOUND_PARTICIPANTS = 64;
 /** The two bound modes. Runtime authority stays exclusively in `kitMode`. */
 export type BoundMode = "single" | "membership-table";
 
-declare const boundModeBrand: unique symbol;
-
 /**
- * A bound kit: the organization kit's shape plus a required, declaration-only brand for its mode.
- * The brand exists only in types (no runtime property); it is never a public kit type and never
- * widens a checked kit to the legacy raw adapter interface.
+ * A bound kit: the organization kit's shape plus the public, required, declaration-only marker
+ * for its mode (`BoundBetterAuthSharingKit`). The marker exists only in types (no runtime
+ * property); it never widens a checked kit to the legacy raw adapter interface.
  */
 export type BoundKit<
 	R extends BetterAuthSharingResources = BetterAuthSharingResources,
 	M extends BoundMode = BoundMode,
-> = BetterAuthSharingKit<R> & Readonly<{ readonly [boundModeBrand]: M }>;
+> = BoundBetterAuthSharingKit<R, M>;
 
 /** The mode a typed bound kit carries; `never` for anything else. */
-export type BoundKitMode<K> = K extends { readonly [boundModeBrand]: infer M extends BoundMode }
-	? M
-	: never;
+export type BoundKitMode<K> = K extends BoundTenancyMarker<infer M extends BoundMode> ? M : never;
 
 /**
  * The mode literal of typed construction options: `tenancy.mode` when it is exactly one bound mode,
@@ -182,6 +186,10 @@ export type Reconciliation =
  * application command parameter). None may run inside admitted work or a Sharing transaction.
  */
 export type BoundOperator = Readonly<{
+	activate(
+		operationId: string,
+	): Promise<import("./tenancy-operations.js").RolebookActivationResult>;
+	lifecycle(): import("./tenancy-lifecycle-types.js").RolebookMembershipLifecycle;
 	/** The offline enrollment, over the kit's captured connection. */
 	enroll(): Promise<BoundEnrollment>;
 	/** Arm the kit with the seal the offline operator pinned, once. */

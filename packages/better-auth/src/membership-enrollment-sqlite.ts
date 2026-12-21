@@ -95,6 +95,7 @@ async function enrollSqlite(
 	if (verified !== true)
 		return refuse(verified === "batch_limit" ? verified : "enrollment_mismatch");
 	if ((await boundary(q)) !== encoding) fail();
+	plan.witness?.(source);
 	return Object.freeze({ enrolled: true, status: replay ? "already_enrolled" : "created" });
 }
 

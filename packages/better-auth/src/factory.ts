@@ -78,8 +78,18 @@ import {
 import {
 	assertOrganizationOnlyOptions,
 	assertOrganizationOnlySnapshot,
+	reservedSnapshot,
+	boundTenancyMode,
+	captureTenancyOptions,
 } from "./tenancy-options.js";
 import { tenancyOrmDatabaseOf, tenancyOrmOf } from "./tenancy-orm.js";
+import type {
+	PostgresBoundOptions as CreatePostgresTenancyBetterAuthSharingOptions,
+	Single as BetterAuthSingleTenancy,
+	SqliteBoundOptions as CreateSqliteTenancyBetterAuthSharingOptions,
+	SqliteTable as BetterAuthSqliteMembershipTableTenancy,
+	Table as BetterAuthMembershipTableTenancy,
+} from "./tenancy-types.js";
 
 /** A sharing resource configuration without its storage adapter: the kit builds the adapter. */
 export type BetterAuthSharingResource<
@@ -196,6 +206,17 @@ export interface BetterAuthDelegatedKit {
 export interface CreateBetterAuthSharingOptions<
 	TResources extends BetterAuthSharingResources = BetterAuthSharingResources,
 > {
+	/**
+	 * Omit it, or name the default explicitly: the tenant is the session's active Better Auth
+	 * organization. `single` and `membership-table` kits take their own option types
+	 * (`CreatePostgresTenancyBetterAuthSharingOptions`, `CreateSqliteTenancyBetterAuthSharingOptions`).
+	 */
+	readonly tenancy?: {
+		readonly mode: "organization";
+		activation?: never;
+		lifecycle?: never;
+		runtimeRole?: never;
+	};
 	readonly storage: BetterAuthSharingStorage;
 	readonly betterAuthTables?: BetterAuthTables;
 	readonly definition: {
@@ -275,9 +296,33 @@ export interface DisabledModel {
 /** Internal: the backend adapter the kit builds per descriptor. */
 type StorageAdapter = PostgresSharingAdapter | SqliteSharingAdapter;
 
+/**
+ * How a kit selects the tenant of a request: `"organization"` (the session's active Better Auth
+ * organization, the default), `"single"` (one fixed tenant) or `"membership-table"` (an
+ * application membership table).
+ */
+export type BetterAuthTenancyMode = "organization" | "single" | "membership-table";
+
+declare const tenancyModeBrand: unique symbol;
+
+/**
+ * Internal (not a root export): the required, declaration-only mode marker of a `single` or
+ * `membership-table` kit. No runtime property exists; the kit's mode is decided by the registry.
+ */
+export type BoundTenancyMarker<TMode extends "single" | "membership-table"> = {
+	readonly [tenancyModeBrand]: TMode;
+};
+
 export interface BetterAuthSharingKit<
 	TResources extends BetterAuthSharingResources = BetterAuthSharingResources,
+	TMode extends BetterAuthTenancyMode = "organization",
 > {
+	/**
+	 * Declaration only (no runtime property): the kit's tenancy mode. Optional, so an organization
+	 * kit written before tenancy modes existed keeps its shape; `single` and `membership-table` kits
+	 * carry it as a required marker.
+	 */
+	readonly [tenancyModeBrand]?: TMode;
 	readonly dialect: "postgres" | "sqlite";
 	/** Typed by the kit's own resources: their resource types and actions. */
 	readonly sharing:
@@ -301,7 +346,7 @@ export interface BetterAuthSharingKit<
 	readonly adapters: { readonly [K in keyof TResources]: RolebookResourceAdapter };
 	/**
 	 * Read-only: true when every Rolebook table this kit needs exists (and, on SQLite, the Rolebook
-	 * connections still open the verified file). Never writes.
+	 * connections still open the verified file). Bound kits also verify their activation marker.
 	 */
 	readonly ready: () => Promise<boolean>;
 	/**
@@ -320,7 +365,28 @@ export interface BetterAuthSharingKit<
  * accepts every kit (the plugin, `removeMemberAccess`, the helpers) takes this.
  */
 // oxlint-disable-next-line typescript/no-explicit-any
-export type AnyBetterAuthSharingKit = BetterAuthSharingKit<any>;
+export type AnyBetterAuthSharingKit = BetterAuthSharingKit<any, any>;
+
+/** A kit whose tenant is the session's active Better Auth organization. */
+export type OrganizationBetterAuthSharingKit<
+	TResources extends BetterAuthSharingResources = BetterAuthSharingResources,
+> = BetterAuthSharingKit<TResources, "organization">;
+
+/** A kit with one fixed tenant (`tenancy: { mode: "single" }`). */
+export type SingleTenancyBetterAuthSharingKit<
+	TResources extends BetterAuthSharingResources = BetterAuthSharingResources,
+> = BetterAuthSharingKit<TResources, "single"> & BoundTenancyMarker<"single">;
+
+/** A kit whose tenants come from an application membership table. */
+export type MembershipTableBetterAuthSharingKit<
+	TResources extends BetterAuthSharingResources = BetterAuthSharingResources,
+> = BetterAuthSharingKit<TResources, "membership-table"> & BoundTenancyMarker<"membership-table">;
+
+/** A `single` or `membership-table` kit. */
+export type BoundBetterAuthSharingKit<
+	TResources extends BetterAuthSharingResources = BetterAuthSharingResources,
+	TMode extends "single" | "membership-table" = "single" | "membership-table",
+> = BetterAuthSharingKit<TResources, TMode> & BoundTenancyMarker<TMode>;
 
 const KITS = new WeakSet<object>();
 
@@ -1113,8 +1179,64 @@ export function kitDelegationCleanup(kit: AnyBetterAuthSharingKit) {
  */
 export async function createBetterAuthSharing<const TResources extends BetterAuthSharingResources>(
 	options: CreateBetterAuthSharingOptions<TResources>,
-): Promise<BetterAuthSharingKit<TResources>> {
-	return createKyselyBetterAuthSharing(options, captureStorage(options));
+): Promise<BetterAuthSharingKit<TResources>>;
+export async function createBetterAuthSharing<
+	const TResources extends BetterAuthSharingResources,
+	const TTenancy extends BetterAuthSingleTenancy | BetterAuthMembershipTableTenancy,
+>(
+	options: CreatePostgresTenancyBetterAuthSharingOptions<TResources> & {
+		readonly tenancy: TTenancy;
+	},
+): Promise<BoundBetterAuthSharingKit<TResources, TTenancy["mode"]>>;
+export async function createBetterAuthSharing<
+	const TResources extends BetterAuthSharingResources,
+	const TTenancy extends BetterAuthSingleTenancy | BetterAuthSqliteMembershipTableTenancy,
+>(
+	options: CreateSqliteTenancyBetterAuthSharingOptions<TResources> & {
+		readonly tenancy: TTenancy;
+	},
+): Promise<BoundBetterAuthSharingKit<TResources, TTenancy["mode"]>>;
+export async function createBetterAuthSharing<const TResources extends BetterAuthSharingResources>(
+	options: CreateBetterAuthSharingOptions<TResources>,
+): Promise<BetterAuthSharingKit<TResources>>;
+export async function createBetterAuthSharing(options: unknown): Promise<unknown> {
+	// A single or membership-table tenancy goes to the tenancy composition root, loaded only on
+	// that arm; everything else is the organization kit, exactly as before.
+	if (boundTenancyMode(options) !== undefined) return buildBuiltInTenancyKit(options, undefined);
+	return createKyselyBetterAuthSharing(
+		options as CreateBetterAuthSharingOptions<BetterAuthSharingResources>,
+		captureStorage(options),
+	);
+}
+
+/**
+ * Internal (not a package export): a `single` or `membership-table` kit on the built-in storage.
+ * The options are captured synchronously (before any await), the dialect a dialect entry
+ * requires is checked on that capture, and only then is the composition root loaded.
+ */
+export function buildBuiltInTenancyKit(
+	options: unknown,
+	dialect: "postgres" | "sqlite" | undefined,
+): Promise<unknown> {
+	let captured: ReturnType<typeof captureTenancyOptions>;
+	try {
+		captured = captureTenancyOptions(options);
+	} catch (error) {
+		return Promise.reject(error);
+	}
+	if (dialect !== undefined && captured.mode !== "organization" && captured.dialect !== dialect)
+		return Promise.reject(
+			new RolebookConfigurationError(
+				"INVALID_OPTIONS",
+				`this entry point requires storage.dialect "${dialect}"`,
+			),
+		);
+	if (captured.mode === "organization")
+		return Promise.reject(
+			new RolebookConfigurationError("INVALID_OPTIONS", "expected bound tenancy"),
+		);
+	const bound = captured;
+	return import("./tenancy-runtime.js").then((runtime) => runtime.buildCapturedTenancyKit(bound));
 }
 
 /**
@@ -1196,36 +1318,14 @@ export function captureStorage(options: unknown): CapturedStorage {
 			});
 		});
 	}
-	if (checked === "deferred") assertOrganizationOnlySnapshot(reservedSnapshot(options));
+	if (checked === "deferred")
+		readingOptions(() => assertOrganizationOnlySnapshot(reservedSnapshot(options)));
 	const storage: unknown = (options as { readonly storage?: unknown }).storage;
 	const dialect: unknown =
 		typeof storage === "object" && storage !== null
 			? (storage as { readonly dialect?: unknown }).dialect
 			: undefined;
 	return Object.freeze({ delegated: false, storage, dialect });
-}
-
-/** The bound-only and discriminant keys the organization guard reads. */
-const TENANCY_KEYS = ["tenancy", "deploymentId", "ledger", "catalog", "families"] as const;
-
-/**
- * A top-level Proxy's reserved keys, read once: one `Reflect.ownKeys` and one descriptor per
- * reserved key present, inside `readingOptions` (a trap's error is `INVALID_OPTIONS`). An accessor
- * among them is refused unread. Every other legacy read stays exactly as 1.1.0 made it.
- */
-function reservedSnapshot(options: object): Readonly<Record<string, unknown>> {
-	return readingOptions(() => {
-		const keys = Reflect.ownKeys(options);
-		const copy: Record<string, unknown> = Object.create(null);
-		for (const key of TENANCY_KEYS) {
-			if (!keys.includes(key)) continue;
-			const descriptor = Object.getOwnPropertyDescriptor(options, key);
-			if (descriptor === undefined) continue;
-			if (!("value" in descriptor)) invalid(`options.${key} must be a data property`);
-			copy[key] = descriptor.value;
-		}
-		return Object.freeze(copy);
-	});
 }
 
 /**
@@ -1293,6 +1393,7 @@ export interface OrmArm {
  * steps that run before any reference to the kit escapes: attachment and registration.
  */
 export interface BoundArm {
+	activationReady(): Promise<boolean>;
 	/** The bound identity (`createBoundKitIdentity`) Sharing resolves principals through. */
 	readonly identity: TenantIdentityAdapter;
 	/**
@@ -2870,6 +2971,7 @@ function boundBuilt(built: Built, arm: BoundArm): Built {
 	const close = built.close;
 	return {
 		...built,
+		ready: async () => (await built.ready()) && (await arm.activationReady()),
 		migrations:
 			before === undefined
 				? built.migrations

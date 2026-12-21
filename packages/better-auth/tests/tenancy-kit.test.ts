@@ -1105,6 +1105,52 @@ function at(options: Options, path: string, value: unknown, remove = false): Opt
 	return options;
 }
 
+test("explicit undefined is distinct from omitting trusted tenancy configuration", () => {
+	for (const make of [pgOptions, sqOptions]) {
+		for (const mode of ["single", "membership-table"] as const) {
+			const omitted = bound(make(mode));
+			for (const key of ["activation", "lifecycle", "runtimeRole"] as const) {
+				expect(omitted[key]).toBeUndefined();
+				refuses(
+					() => captureTenancyOptions(at(make(mode), `tenancy.${key}`, undefined)),
+					new RegExp(`tenancy[.]${key}`),
+				);
+				refuses(
+					() => captureTenancyOptions({ ...make(mode), [key]: undefined }),
+					/not a known option/,
+				);
+			}
+		}
+	}
+});
+
+test("activation options are exclusive to bound modes and trusted server configuration", () => {
+	for (const key of ["activation", "lifecycle", "runtimeRole"]) {
+		refuses(
+			() => captureTenancyOptions({ tenancy: { mode: "organization", [key]: "x" } }),
+			/only its mode/,
+		);
+		refuses(() => captureTenancyOptions({ [key]: "x" }), /needs a bound tenancy mode/);
+	}
+	for (const role of ["public", "PUBLIC", "app-role", "x".repeat(64), null, undefined])
+		refuses(
+			() => captureTenancyOptions(at(pgOptions(), "tenancy.runtimeRole", role)),
+			/runtimeRole/,
+		);
+	refuses(
+		() => captureTenancyOptions(at(sqOptions(), "tenancy.runtimeRole", "runtime")),
+		/runtimeRole/,
+	);
+	const hook = trapped(() => null);
+	for (const hooks of [
+		{},
+		{ verify: hook.proxy, invalidateSessions: () => {} },
+		{ verify: () => null, invalidateSessions: 0 },
+	])
+		refuses(() => captureTenancyOptions(at(pgOptions(), "tenancy.lifecycle", hooks)), /lifecycle/);
+	expect(hook.traps()).toBe(0);
+});
+
 describe("tenancy-options: valid arms", () => {
 	test("PostgreSQL single", () => {
 		callbackCalls = 0;
@@ -3137,25 +3183,34 @@ describe("bound kits: public entries and registries", () => {
 		pgOptions("single"),
 	];
 
-	test("bound options through every public factory are refused before any other check", async () => {
-		const { createBetterAuthSharing } = await import("../src/index.js");
+	test("bound options through the other dialect's entry are refused before any other check", async () => {
 		const { createSqliteBetterAuthSharing } = await import("../src/sqlite.js");
 		const { createPostgresBetterAuthSharing } = await import("../src/postgres.js");
-		for (const options of boundShapes())
-			for (const factory of [
-				createBetterAuthSharing,
-				createSqliteBetterAuthSharing,
-				createPostgresBetterAuthSharing,
-			] as ((options: never) => Promise<unknown>)[]) {
-				const before = callbackCalls;
-				const error = await factory(options as never).then(
-					() => undefined,
-					(caught: unknown) => caught,
-				);
-				expect(error).toBeInstanceOf(RolebookConfigurationError);
-				expect((error as RolebookConfigurationError).code).toBe("INVALID_OPTIONS");
-				expect(callbackCalls).toBe(before);
-			}
+		const cases: [ReturnType<typeof boundShapes>[number], (options: never) => Promise<unknown>][] =
+			[
+				[sqOptions("single"), createPostgresBetterAuthSharing as never],
+				[sqOptions("membership-table"), createPostgresBetterAuthSharing as never],
+				[pgOptions("single"), createSqliteBetterAuthSharing as never],
+			];
+		for (const [options, factory] of cases) {
+			const before = callbackCalls;
+			const error = await factory(options as never).then(
+				() => undefined,
+				(caught: unknown) => caught,
+			);
+			expect(error).toBeInstanceOf(RolebookConfigurationError);
+			expect((error as RolebookConfigurationError).code).toBe("INVALID_OPTIONS");
+			expect((error as Error).message).toContain("requires storage.dialect");
+			expect(callbackCalls).toBe(before);
+		}
+		// A malformed bound arm is still refused synchronously, before any import or I/O.
+		const { createBetterAuthSharing } = await import("../src/index.js");
+		const malformed = { ...sqOptions("single"), deploymentId: "" };
+		const error = await createBetterAuthSharing(malformed as never).then(
+			() => undefined,
+			(caught: unknown) => caught,
+		);
+		expect((error as RolebookConfigurationError).code).toBe("INVALID_OPTIONS");
 	});
 
 	test("an orphaned bound-only field on the organization arm is refused by the ORM entries", async () => {
@@ -3200,6 +3255,17 @@ describe("bound kits: public entries and registries", () => {
 					return Reflect.get(object, key, receiver);
 				},
 			});
+			for (const key of ["activation", "lifecycle", "runtimeRole"]) {
+				const options = Object.defineProperty(organizationOptions(), key, { value: undefined });
+				const error = await outcome(factory(new Proxy(options, {}) as never));
+				expect(error?.message).toContain(`options.${key} needs a bound tenancy mode`);
+			}
+			const hidden = Object.defineProperty(organizationOptions(), "tenancy", {
+				value: { mode: "organization" },
+			});
+			expect((await outcome(factory(new Proxy(hidden, {}) as never)))?.message).toContain(
+				"tenancy must be enumerable",
+			);
 			const bound = await outcome(factory(proxy as never));
 			expect(bound).toBeInstanceOf(RolebookConfigurationError);
 			expect(bound?.code).toBe("INVALID_OPTIONS");
@@ -3613,8 +3679,16 @@ describe("bound runtime: collaborator seams", () => {
 			}
 		};
 		expect(code(new Proxy({ storage }, {}))).toBe("accepted");
+		const hidden = Object.defineProperty({ storage }, "tenancy", {
+			value: { mode: "organization" },
+		});
+		expect(code(new Proxy(hidden, {}))).toBe("INVALID_OPTIONS");
 		expect(code(new Proxy({ storage, tenancy: { mode: "single" } }, {}))).not.toBe("accepted");
 		expect(code(new Proxy({ storage, ledger: undefined }, {}))).not.toBe("accepted");
+		for (const key of ["activation", "lifecycle", "runtimeRole"]) {
+			const options = Object.defineProperty({ storage }, key, { value: undefined });
+			expect(code(new Proxy(options, {}))).toBe("INVALID_OPTIONS");
+		}
 		const accessor = Object.defineProperty({ storage }, "deploymentId", {
 			enumerable: true,
 			get: () => "d",
