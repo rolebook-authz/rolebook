@@ -2,7 +2,7 @@ import type { CheckedPage } from "./checked.js";
 import { keyValue } from "./codecs.js";
 import { enumerate, type resolvePlan } from "./domain.js";
 import { predicatesFor } from "./filter.js";
-import { inverse } from "./inverse.js";
+import { inverse, type Partition } from "./inverse.js";
 import type { Snapshot } from "./lease.js";
 import { occurring } from "./occurring.js";
 import { readRows } from "./read.js";
@@ -17,6 +17,13 @@ export async function authorizedRoot(
 	snapshot: Snapshot,
 	request: Request,
 	resolved: ReturnType<typeof resolvePlan>,
+	render?: (
+		partition: Partition,
+		enums: Readonly<Record<string, string>>,
+		values: Scalar[],
+		snapshot: Snapshot,
+		resolved: ReturnType<typeof resolvePlan>,
+	) => string,
 ) {
 	const { source, context } = snapshot;
 	const partition =
@@ -26,7 +33,11 @@ export async function authorizedRoot(
 	const { prefix, scan, enumTypes } = root(snapshot, []);
 	const fixed: Scalar[] = [context.tenant];
 	const predicates = predicatesFor(source.tenant, request.terms, enumTypes, fixed, prefix);
-	predicates.push(inverse(partition, enumTypes, fixed, snapshot));
+	predicates.push(
+		render
+			? render(partition, enumTypes, fixed, snapshot, resolved)
+			: inverse(partition, enumTypes, fixed, snapshot),
+	);
 	return {
 		prefix,
 		scan: mappedRoot(snapshot, scan, fixed, partition.plan),
@@ -40,12 +51,20 @@ export async function selection(
 	snapshot: Snapshot,
 	request: Request,
 	resolved: ReturnType<typeof resolvePlan>,
+	render?: (
+		partition: Partition,
+		enums: Readonly<Record<string, string>>,
+		values: Scalar[],
+		snapshot: Snapshot,
+		resolved: ReturnType<typeof resolvePlan>,
+	) => string,
 ) {
 	const { source, admission, major, client } = snapshot;
 	const { prefix, scan, enumTypes, where, fixed } = await authorizedRoot(
 		snapshot,
 		request,
 		resolved,
+		render,
 	);
 	return {
 		async count() {
