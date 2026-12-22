@@ -51,6 +51,24 @@ Use Bun 1.4.3 across the repository root and workspaces.
 `bun run verify` is the short local check: the Bun version check, `verify:core`, and
 `verify:workspaces`.
 
+`bun run check` lints with [oxlint](https://oxc.rs/docs/guide/usage/linter) (`.oxlintrc.json`) and
+checks formatting and import order with [oxfmt](https://oxc.rs/docs/guide/usage/formatter)
+(`.oxfmtrc.json`). `bun run check:fix` formats and applies the safe lint fixes. Markdown, YAML,
+TOML and `.astro` files are not formatted. Editor integrations are listed at
+https://oxc.rs/docs/guide/usage/linter/editors (VS Code: `oxc.oxc-vscode`).
+
+The root `bunfig.toml` and every workspace's `bunfig.toml` set `env = false`, so Bun does not load
+`.env` or `.env.local` files into scripts or tests, whether run from the repository root or a workspace.
+`tests/v4-workspace-config.test.ts` checks each workspace. Pass variables
+such as `ROLEBOOK_POSTGRES_TEST_URL` through the shell
+environment, as CI does.
+
+Run the sharing memory-adapter coverage check on its own with the following command.
+
+```bash
+bun run --cwd packages/sharing test:coverage
+```
+
 ### Clone to green
 
 The manual full CI run (`.github/workflows/full-ci.yml`, which calls `ci.yml` with `full: true`)
