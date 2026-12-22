@@ -1,8 +1,17 @@
+import { types } from "node:util";
+import type { BindInput, RolebookPolicy } from "@rolebook/core";
 import type { Pool, PoolClient } from "pg";
 import { admit, type Admission } from "./admission.js";
 import { resolveAuthority } from "./authority.js";
+import { checkInt4PolicyOperands } from "./axes.js";
 import { fetchCatalog, preamble } from "./catalog.js";
 import { captureContext, captureOptions, captureRegistration } from "./descriptor.js";
+import {
+	captureInt4Fact,
+	snapshotPolicy,
+	type CapturedInt4Fact,
+	type Int4NumberFact,
+} from "./int4-proof.js";
 import { validateOperands, relationshipAuthority } from "./relationship-sql.js";
 import {
 	type KeyCodec,
@@ -28,6 +37,7 @@ async function open(
 	healthy: () => void,
 	previous?: Admission,
 	tenant?: string,
+	int4Fact?: CapturedInt4Fact,
 ) {
 	try {
 		const results = await client.query(preamble(options));
@@ -41,7 +51,7 @@ async function open(
 			failed();
 		const rows = await fetchCatalog(client, options, previous, tenant);
 		healthy();
-		return admit(options, rows, previous, options.mode === "database");
+		return admit(options, rows, previous, options.mode === "database", int4Fact);
 	} catch (error) {
 		if (
 			error instanceof Error &&
@@ -126,6 +136,7 @@ export type Snapshot = Awaited<ReturnType<typeof resolveAuthority>> & {
 	readonly major: number;
 	readonly source: QueryOptions["source"];
 	readonly equalityFacts: readonly string[];
+	readonly int4Fact?: CapturedInt4Fact | undefined;
 };
 
 // Private entry for the executors. Only executor code gets the
@@ -141,12 +152,28 @@ export async function registerExecutor(input: unknown) {
 	const options = captureRegistration(input);
 	return Object.freeze(await register(options));
 }
-async function register<T extends Required<QueryOptions | DatabaseOptions>>(options: T) {
+// Test-only entries for one finite int4 fact read as a number. The public
+// registration never reaches them. The descriptor is captured before checkout.
+export async function registerInt4Checked(input: QueryOptions, fact: Int4NumberFact) {
+	const options = captureOptions(input);
+	const run = await register(options, captureInt4Fact(fact, options.source));
+	return Object.freeze(Object.assign(run, { scanBudget: options.scanBudget }));
+}
+export async function registerInt4Database(input: DatabaseOptions, fact: Int4NumberFact) {
+	const options = captureOptions(input, true);
+	const captured = captureInt4Fact(fact, options.source);
+	if (options.strategy !== "domain") throw new ListError("PLAN_UNSUPPORTED");
+	return Object.freeze(await register(options, captured));
+}
+async function register<T extends Required<QueryOptions | DatabaseOptions>>(
+	options: T,
+	int4Fact?: CapturedInt4Fact,
+) {
 	const { pool, source } = options;
 	const { admission: previous, major: registeredMajor } = await transaction(
 		pool,
 		async (client, healthy) => {
-			const result = await open(client, options, healthy);
+			const result = await open(client, options, healthy, undefined, undefined, int4Fact);
 			await validateOperands(client, source, result.admission, result.major);
 			return result;
 		},
@@ -160,11 +187,46 @@ async function register<T extends Required<QueryOptions | DatabaseOptions>>(opti
 				healthy,
 				previous,
 				context.tenant,
+				int4Fact,
 			);
 			const instantMicros = unixMicros(clockHex);
+			let ownedPolicy: unknown;
+			const resolveOptions = int4Fact
+				? {
+						...options,
+						resolve: async (lease: Parameters<typeof options.resolve>[0]) => {
+							const result = await options.resolve(lease);
+							if (result === null || typeof result !== "object" || types.isProxy(result))
+								throw new ListError("AUTHORITY_INVALID");
+							const proto = Object.getPrototypeOf(result);
+							if (proto !== Object.prototype && proto !== null)
+								throw new ListError("AUTHORITY_INVALID");
+							const keys = Reflect.ownKeys(result);
+							if (keys.length !== 2 || !keys.includes("policy") || !keys.includes("binding"))
+								throw new ListError("AUTHORITY_INVALID");
+							const policyDesc = Object.getOwnPropertyDescriptor(result, "policy");
+							const bindingDesc = Object.getOwnPropertyDescriptor(result, "binding");
+							if (
+								!policyDesc?.enumerable ||
+								!Object.hasOwn(policyDesc, "value") ||
+								policyDesc.value === undefined ||
+								!bindingDesc?.enumerable ||
+								!Object.hasOwn(bindingDesc, "value") ||
+								bindingDesc.value === undefined ||
+								types.isProxy(bindingDesc.value)
+							)
+								throw new ListError("AUTHORITY_INVALID");
+							ownedPolicy = snapshotPolicy(policyDesc.value);
+							const wrapped: { policy: RolebookPolicy; binding: BindInput } = Object.create(null);
+							wrapped.policy = ownedPolicy as RolebookPolicy;
+							wrapped.binding = bindingDesc.value as BindInput;
+							return wrapped;
+						},
+					}
+				: options;
 			const authority = await resolveAuthority(
 				client,
-				options,
+				resolveOptions,
 				admission,
 				major,
 				context,
@@ -172,6 +234,7 @@ async function register<T extends Required<QueryOptions | DatabaseOptions>>(opti
 				healthy,
 			);
 			healthy();
+			if (int4Fact) checkInt4PolicyOperands(ownedPolicy as RolebookPolicy, int4Fact);
 			const snapshot = {
 				client,
 				context,
@@ -179,6 +242,7 @@ async function register<T extends Required<QueryOptions | DatabaseOptions>>(opti
 				admission,
 				major,
 				source,
+				int4Fact,
 				equalityFacts: options.mode === "database" ? options.equalityFacts : [],
 				...authority,
 			};

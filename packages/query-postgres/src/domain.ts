@@ -16,14 +16,21 @@ function fresh(column: QueryColumn, names: readonly string[]) {
 	}
 }
 
-type Bucket = Scalar | undefined;
-function buckets(axis: Axis, { admission }: Snapshot): Bucket[] | undefined {
+type Bucket = Scalar | number | undefined;
+function buckets(axis: Axis, { admission, int4Fact }: Snapshot): Bucket[] | undefined {
 	if (axis.kind === "scope") {
 		if (axis.names.length >= 256) return;
 		return [fresh(axis.column, axis.names), ...axis.names];
 	}
 	if (axis.kind === "relationship") return [false, true];
 	const { value, present } = axis.fact;
+	if (axis.fact.fact === int4Fact?.fact) {
+		const proof = admission.int4Domain;
+		const required = present === undefined && axis.fact.lookup === undefined;
+		if (!proof || !required || !admission.nonNull.includes(value.name))
+			throw new ListError("PLAN_UNSUPPORTED");
+		return [...proof.values];
+	}
 	const result: Bucket[] = [];
 	const lookup = admission.scalars[axis.fact.fact];
 	if (lookup || present !== undefined) result.push(undefined);
@@ -70,6 +77,7 @@ function domain(snapshot: Snapshot, observations: Plan) {
 }
 
 export function resolvePlan(snapshot: Snapshot, requested: DatabaseOptions["strategy"]) {
+	if (snapshot.int4Fact && requested !== "domain") throw new ListError("PLAN_UNSUPPORTED");
 	const plan = occurringPlan(snapshot, new Set(snapshot.equalityFacts));
 	if (requested !== "occurring") {
 		const finite = domain(snapshot, plan);
@@ -89,7 +97,7 @@ export function enumerate(
 	const classes = [];
 	for (let index = 0; index < product; index++) {
 		const refs = chain.map(({ type, id }) => ({ type, id: fresh(id, []) }));
-		const attributes: Record<string, Scalar> = Object.create(null);
+		const attributes: Record<string, Scalar | number> = Object.create(null);
 		let remaining = index;
 		for (const [i, values] of dimensions.entries()) {
 			const axis = plan.axes[i] as Axis;

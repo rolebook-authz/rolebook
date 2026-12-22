@@ -1,5 +1,6 @@
 import { trustedResource, type TrustedResource, type ResourceRef } from "@rolebook/core";
 import { keyValue } from "./codecs.js";
+import { type CapturedInt4Fact, decodeInt4Number } from "./int4-proof.js";
 import type { Snapshot } from "./lease.js";
 import { rootEndpoints } from "./relationships.js";
 import type { Component } from "./request.js";
@@ -14,7 +15,11 @@ import { decodeScalar } from "./wire.js";
 
 // The same column may supply multiple refs, presence flags and sort values.
 // Fetch it once. Observable-only columns outside the order stay out of Core.
-export function pointColumns(source: QuerySource, parts: readonly Component[]) {
+export function pointColumns(
+	source: QuerySource,
+	parts: readonly Component[],
+	int4Fact?: CapturedInt4Fact,
+) {
 	const columns: QueryColumn[] = [source.key];
 	if ("jsonb" in source.ancestors) columns.push({ name: source.ancestors.jsonb, codec: "jsonb" });
 	else for (const ancestor of source.ancestors) columns.push(ancestor.id);
@@ -22,6 +27,7 @@ export function pointColumns(source: QuerySource, parts: readonly Component[]) {
 		columns.push(fact.value);
 		if (fact.present !== undefined) columns.push({ name: fact.present, codec: "boolean" });
 	}
+	if (int4Fact) columns.push(int4Fact.value);
 	columns.push(...rootEndpoints(source));
 	for (const part of parts) columns.push(part.column);
 	return [...new Map(columns.map((c) => [c.name, c])).values()];
@@ -33,7 +39,7 @@ export function mapRow(
 	parts: readonly Component[],
 	row: unknown[],
 ) {
-	const { source, major } = snapshot;
+	const { source, major, int4Fact, admission } = snapshot;
 	const data: Record<string, unknown> = Object.create(null);
 	for (const [i, column] of columns.entries())
 		data[column.name] = decodeScalar(column.codec, row[i], major);
@@ -55,6 +61,12 @@ export function mapRow(
 		}
 		attributes[f.fact] = data[f.value.name];
 	}
+	if (int4Fact) {
+		// The stored wire stays canonical text. Only Core sees the number.
+		const value = decodeInt4Number(data[int4Fact.value.name], major);
+		if (!admission.int4Domain?.valueSet.has(value)) throw new ListError("RESOURCE_INVALID");
+		attributes[int4Fact.fact] = value;
+	}
 	let offset = columns.length;
 	for (const edge of source.relationships ?? []) {
 		const hit = decodeScalar("boolean", row[offset++], major);
@@ -62,7 +74,7 @@ export function mapRow(
 		if (!edge.scalar) attributes[edge.fact] = hit;
 		else {
 			const value = decodeScalar(edge.scalar.column.codec, row[offset++], major);
-			if (hit && value === null && snapshot.admission.scalars[edge.fact]?.nonNull)
+			if (hit && value === null && admission.scalars[edge.fact]?.nonNull)
 				throw new ListError("RESOURCE_INVALID");
 			if (hit) attributes[edge.fact] = value;
 			else if (value !== null) throw new ListError("RESOURCE_INVALID");

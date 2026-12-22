@@ -1,6 +1,7 @@
-import type { BindInput, PolicyCondition, TrustedResource } from "@rolebook/core";
+import type { BindInput, PolicyCondition, RolebookPolicy, TrustedResource } from "@rolebook/core";
 import { analyzeListRelevance } from "@rolebook/core/query-analysis";
 import { validKey } from "./codecs.js";
+import { type CapturedInt4Fact, isSignedInt4Literal } from "./int4-proof.js";
 import type { Snapshot } from "./lease.js";
 import {
 	ListError,
@@ -46,6 +47,41 @@ function fixed(root: unknown, segments: string[]) {
 	return value;
 }
 
+const ordered: ReadonlySet<string> = new Set([
+	"lessThan",
+	"lessThanOrEqual",
+	"greaterThan",
+	"greaterThanOrEqual",
+]);
+
+// Check every rule, relevant to this binding or not. The number is only ever
+// ordered against a policy literal, so no other read can depend on its type.
+export function checkInt4PolicyOperands(policy: RolebookPolicy, int4Fact: CapturedInt4Fact) {
+	const path = `resource.${int4Fact.fact}`;
+	const refers = (fact: string) => fact === path || fact.startsWith(`${path}.`);
+	function visit(node: PolicyCondition): void {
+		if ("not" in node) return visit(node.not);
+		if (!("operator" in node)) {
+			for (const child of "any" in node ? node.any : "all" in node ? node.all : node.none)
+				visit(child);
+			return;
+		}
+		const { fact, operator, value } = node;
+		if (refers(fact) && !(fact === path && ordered.has(operator) && isSignedInt4Literal(value)))
+			unsupported();
+		if (
+			value &&
+			typeof value === "object" &&
+			"fact" in value &&
+			typeof value.fact === "string" &&
+			refers(value.fact)
+		)
+			unsupported();
+	}
+	for (const role of Object.values(policy.roles))
+		for (const { where } of role.rules) if (where) visit(where);
+}
+
 function dependencies(
 	binding: BindInput,
 	type: string,
@@ -53,6 +89,7 @@ function dependencies(
 	relationships: readonly RelationshipFact[],
 	compressed: ReadonlySet<string>,
 	conditions: readonly PolicyCondition[],
+	int4Fact: CapturedInt4Fact | undefined,
 ) {
 	const subject = {
 		...binding.subject.attributes,
@@ -126,7 +163,13 @@ function dependencies(
 					for (const item of right.value) collect(left.fact, item);
 				return;
 			}
-		} else unsupported();
+		} else if (
+			!int4Fact ||
+			left.fact?.fact !== int4Fact.fact ||
+			!ordered.has(operator) ||
+			!isSignedInt4Literal(value)
+		)
+			unsupported();
 		if (left.fact) exact.add(left.fact.fact);
 		if (right.fact) exact.add(right.fact.fact);
 	}
@@ -142,7 +185,7 @@ function dependencies(
 }
 
 export function occurringPlan(
-	{ analysisInput, source, admission, major }: Snapshot,
+	{ analysisInput, source, admission, major, int4Fact }: Snapshot,
 	compressed: ReadonlySet<string>,
 ): Plan {
 	const proof = admission.database;
@@ -154,6 +197,7 @@ export function occurringPlan(
 	)
 		unsupported();
 	const { policy, binding } = analysisInput;
+	if (int4Fact) checkInt4PolicyOperands(policy, int4Fact);
 	const chain = [{ type: source.type, id: source.key }, ...source.ancestors];
 	if (
 		new Set(chain.map((c) => c.type)).size !== chain.length ||
@@ -166,6 +210,7 @@ export function occurringPlan(
 		binding,
 		source.type,
 		[
+			...(int4Fact ? [{ fact: int4Fact.fact, value: int4Fact.value }] : []),
 			...source.facts,
 			...(source.relationships ?? []).flatMap((edge, lookup) =>
 				edge.scalar ? [{ fact: edge.fact, value: edge.scalar.column, lookup }] : [],
@@ -174,6 +219,7 @@ export function occurringPlan(
 		source.relationships ?? [],
 		compressed,
 		relevance.conditions,
+		int4Fact,
 	);
 	const axes: Axis[] = [];
 	for (const [depth, { type, id }] of chain.entries()) {

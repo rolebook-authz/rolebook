@@ -4,6 +4,7 @@ import { type ColumnEvidence, localChecks, provesPoint } from "./certificate.js"
 import { databaseProof, type DatabaseProof } from "./database-proof.js";
 import { type Mapping, mappings } from "./descriptor.js";
 import { identity, type Relation } from "./identity.js";
+import { type CapturedInt4Fact, type Int4DomainProof, proveInt4Domain } from "./int4-proof.js";
 import { endpoints, relationshipTables } from "./relationships.js";
 import { configs } from "./search-evidence.js";
 import { qualified, quote, scan } from "./sql.js";
@@ -18,6 +19,7 @@ interface ScalarProof {
 export interface Admission {
 	readonly scalars: Readonly<Record<string, ScalarProof>>;
 	readonly database: DatabaseProof | undefined;
+	readonly int4Domain: Int4DomainProof | undefined;
 	readonly fingerprint: string;
 	readonly identityIndex: number;
 	readonly searchLiterals: Readonly<Record<string, string>>;
@@ -207,8 +209,10 @@ function prove(
 	registry: Registry,
 	previous?: Admission,
 	database = false,
+	int4Fact?: CapturedInt4Fact,
 ): Admission {
 	let proof: DatabaseProof | undefined;
+	let int4Domain: Int4DomainProof | undefined;
 	const { source, authorityTables, tenantSetting, dimensions = [] } = registry;
 	check(!catalog.namespace.some(({ prefix }) => tenantSetting.startsWith(`${prefix}.`)));
 	const records: unknown[] = [];
@@ -241,7 +245,10 @@ function prove(
 	for (const t of [source, ...authorityTables, ...dimensions, ...relationshipTables(source)]) {
 		const root = one(catalog.relation.filter((r) => r.schema === t.schema && r.table === t.table));
 		const branch = new Set<number>();
-		const relation = tree(catalog, root, mappings(t), records, branch);
+		const columns = mappings(t);
+		if (t === source && int4Fact)
+			columns.push({ name: int4Fact.value.name, codec: "int4", required: true, point: "fact" });
+		const relation = tree(catalog, root, columns, records, branch);
 		for (const id of branch) visited.add(id);
 		scans[qualified(t)] = scan(t, root.kind === "p");
 		// enum_out requires a concrete enum even for a domain over an enum.
@@ -317,6 +324,10 @@ function prove(
 					records.push(...evidence);
 				}
 			}
+			if (int4Fact) {
+				int4Domain = proveInt4Domain(catalog, relation, int4Fact, records, checkIds, pinned);
+				nonNull.push(int4Fact.value.name);
+			}
 			identityIndex = identity(
 				catalog,
 				relation,
@@ -362,12 +373,14 @@ function prove(
 				dimensions,
 				tenantSetting,
 				normalized,
+				...(int4Fact ? [[int4Fact.fact, int4Fact.value, int4Fact.values]] : []),
 			]),
 		)
 		.digest("hex");
 	check(!previous || previous.fingerprint === fingerprint);
 	return Object.freeze({
 		database: proof,
+		int4Domain,
 		scalars: Object.freeze(scalars),
 		fingerprint,
 		identityIndex,
@@ -391,11 +404,12 @@ export function admit(
 	rows: unknown[][],
 	previous?: Admission,
 	database = !!previous?.database,
+	int4Fact?: CapturedInt4Fact,
 ) {
 	try {
 		const { catalog, clockHex } = decodeCatalog(rows);
 		return {
-			admission: prove(catalog, registry, previous, database),
+			admission: prove(catalog, registry, previous, database, int4Fact),
 			clockHex,
 			major: catalog.major,
 		};

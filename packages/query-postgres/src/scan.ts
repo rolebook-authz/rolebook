@@ -9,12 +9,12 @@ import { qualified, quote } from "./sql.js";
 import { ListError, type Scalar } from "./types.js";
 import { expression, projection } from "./wire.js";
 
-export function root({ source, admission }: Snapshot, parts: Request["parts"]) {
+export function root({ source, admission, int4Fact }: Snapshot, parts: Request["parts"]) {
 	const name = qualified(source);
 	const scan = admission.scans[name];
 	const enumTypes = admission.enumTypes[name];
 	if (!scan || !enumTypes) throw new ListError("SOURCE_CHANGED");
-	const columns = pointColumns(source, parts);
+	const columns = pointColumns(source, parts, int4Fact);
 	const prefix = rootPrefix(source);
 	const select = columns.map((c, i) => projection(c, i, enumTypes[c.name], prefix));
 	return { prefix, scan, enumTypes, columns, select };
