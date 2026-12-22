@@ -79,6 +79,12 @@ import {
 	readAndClearBoundScope,
 	bindBoundAuditScope,
 } from "./membership-bridge.js";
+import {
+	isOrderedCandidateEligible,
+	type OrderedCandidateProof,
+	orderedCandidateSql,
+	validOrderedCandidateRelations,
+} from "./ordered-candidates.js";
 import { pageKey } from "./page-keys.js";
 import {
 	asString,
@@ -110,6 +116,7 @@ import {
 	classifyBeforeClosedKey,
 	validResourceKey,
 } from "./statements.js";
+import { representableTextIdSql } from "./text-id-sql.js";
 
 /**
  * C1 §E: one OUTER adapter-owned inherited-read attempt. Only after the
@@ -178,39 +185,6 @@ function candidateCursor(value: unknown, resourceSqlType: "text" | "uuid"): stri
 		throw new TypeError("PostgreSQL candidate resource ID cannot be issued as a cursor");
 	}
 	return value;
-}
-
-/**
- * SQL expression: the UTF-16 code units of `bytes`, a `bytea` expression holding UTF-8.
- * Units are code points plus supplementary characters. In UTF-8 a code point starts at every
- * byte that is not a continuation byte (`80`–`bf`), and a supplementary character at every
- * four-byte lead byte (`f0`–`f7`), so both are tallied from the hex form, one comma-terminated
- * pair per byte. Nothing here reads the server's own character semantics, so the result is the
- * same in every server encoding. It does not depend on `standard_conforming_strings` either: the
- * only backslash is in an `E''` literal, which always processes escapes.
- *
- * Exported for tests only; it is not part of the package API.
- */
-export function utf16UnitCountSql(bytes: string): string {
-	const hexPairs = `regexp_replace(encode(${bytes}, 'hex') COLLATE "C", '(..)', E'\\\\1,', 'g')`;
-	const pairsMatching = (pattern: string) =>
-		`(length(${hexPairs}) - length(regexp_replace(${hexPairs}, '${pattern}', '', 'g'))) / 3`;
-	return `(octet_length(${bytes}) - ${pairsMatching("[89ab].,")} + ${pairsMatching("f[0-7],")})`;
-}
-
-/**
- * SQL predicate: the text ID in `column` is a valid opaque ID, measured in UTF-16 code units
- * like `validOpaqueId`. The exact count converts the ID to UTF-8 first, so it is correct where
- * the server's `length()` is not: a `SQL_ASCII` database counts bytes, and an `EUC_JIS_2004`
- * database stores some two-code-point kana sequences as one character. Two bounds in the
- * server's own bytes settle most IDs without the exact count: every server encoding spends at
- * least one byte per unit and at most four bytes per character, and a character is at most two
- * units, so units never exceed bytes and never fall below a quarter of them.
- */
-function representableTextIdSql(column: string): string {
-	const bytes = `octet_length(${column})`;
-	const units = utf16UnitCountSql(`convert_to(${column}, 'UTF8')`);
-	return `${bytes} BETWEEN 1 AND ${4 * MAX_OPAQUE_ID_LENGTH} AND (${bytes} <= ${MAX_OPAQUE_ID_LENGTH} OR ${units} <= ${MAX_OPAQUE_ID_LENGTH})`;
 }
 
 /**
@@ -1311,7 +1285,7 @@ export async function listCandidates(
 	);
 }
 
-interface KeyScan {
+export interface KeyScan {
 	readonly selection: AuthorizedKeySelection | undefined;
 	readonly evaluatedAt: string;
 	readonly progress: { expectedFirst?: string };
@@ -1323,6 +1297,7 @@ export async function listCandidatesInTransaction(
 	keys?: KeyScan,
 	strictPage = false,
 	sql = context.sql,
+	orderedProof?: OrderedCandidateProof,
 ): Promise<AccessibleCandidatePage> {
 	const { resourceSqlType, resourceTable, tenantColumn, idColumn, ownerTable, memberTable } =
 		context;
@@ -1351,12 +1326,13 @@ export async function listCandidatesInTransaction(
 		return Object.freeze({ candidates: Object.freeze([]), exhausted: true });
 	}
 	if (!strictPage && boundAdapter(context)) await verifyRead(context, sql, input.tenantId);
-	const principals = await expandPostgresLineagePrincipals(
+	const expanded = await expandPostgresLineageRead(
 		context,
 		sql,
 		input.tenantId,
 		capturedPrincipals,
 	);
+	const principals = expanded.principals;
 	const resourceIds = Object.freeze(
 		input.resourceIds.filter((resourceId) => validPostgresId(resourceId, resourceSqlType)),
 	);
@@ -1410,19 +1386,46 @@ export async function listCandidatesInTransaction(
   UNION
   SELECT ${idColumn} AS resource_id FROM ${resourceTable} AS hinted WHERE ${tenantColumn} = $1 AND ${idColumn} = ANY(CAST($5 AS ${resourceSqlType}[])) AND EXISTS (SELECT 1 FROM ${ownerTable} AS ownership WHERE ownership.tenant_id = $1 AND ownership.resource_id = hinted.${idColumn})
 ) candidates WHERE (CAST($2 AS ${resourceSqlType}) IS NULL OR resource_id > CAST($2 AS ${resourceSqlType}))${candidateIdFilter} ORDER BY resource_id ASC LIMIT $6`;
-	const result = includeAll
+	// With a proof that every ID column sorts in byte order and both subject indexes store it, each
+	// branch can order and limit per principal. Same binds, same rows; anything unproved keeps `query`.
+	const orderedRelations = isOrderedCandidateEligible(
+		context,
+		input,
+		keys,
+		inherited,
+		expanded.decision !== undefined || principals !== capturedPrincipals,
+	)
+		? validOrderedCandidateRelations(orderedProof)
+		: null;
+	const legacyBinds = values(
+		input.tenantId,
+		cursor ?? null,
+		...principalArrays(principals),
+		resourceIds,
+		limit + 1,
+		memberRoles ?? null,
+	);
+	let result = includeAll
 		? await sql.query<SqlRow>(query, values(input.tenantId, cursor ?? null, limit + 1))
 		: await sql.query<SqlRow>(
-				query,
-				values(
-					input.tenantId,
-					cursor ?? null,
-					...principalArrays(principals),
-					resourceIds,
-					limit + 1,
-					memberRoles ?? null,
-				),
+				orderedRelations !== null
+					? orderedCandidateSql({
+							resourceTable,
+							tenantColumn,
+							idColumn,
+							ownerTable,
+							memberTable,
+							relations: orderedRelations,
+						})
+					: query,
+				legacyBinds,
 			);
+	if (
+		!includeAll &&
+		orderedRelations !== null &&
+		result.rows.some((row) => row.resource_id === null)
+	)
+		result = await sql.query<SqlRow>(query, legacyBinds);
 	return candidatePage(result.rows, limit, resourceSqlType, keys?.progress);
 }
 
