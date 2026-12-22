@@ -33,6 +33,9 @@ Install the scoped package. The unscoped npm package `rolebook` is an unrelated 
 npm install @rolebook/core
 ```
 
+Core uses ES modules. With Node.js 24 or later, save the example as `quickstart.mts`
+and run `node quickstart.mts`.
+
 Alice is a viewer in the design workspace. Her role lets her read projects in that workspace.
 When she tries to edit one, the check returns `NOT_GRANTED`.
 
@@ -96,9 +99,9 @@ folders. Each resource type can have at most one parent type, which rules out ar
 
 ## Integrations
 
-- **HTTP routes** — Use Core middleware with Hono, Express or Fastify.
+- **HTTP routes** — Use Core middleware with [Hono](https://rolebook.dev/docs/hono), [Express](https://rolebook.dev/docs/express) or [Fastify](https://rolebook.dev/docs/fastify).
 - **Web apps** — Check access on the server in [Next.js](https://rolebook.dev/docs/nextjs) and build sharing controls with [React](https://rolebook.dev/docs/react).
-- **Identity** — Connect [Better Auth](https://rolebook.dev/docs/better-auth), Clerk or WorkOS to Sharing. Your identity provider handles sign-in.
+- **Identity** — Connect [Better Auth](https://rolebook.dev/docs/better-auth), [Clerk](https://rolebook.dev/docs/sharing-clerk) or [WorkOS](https://rolebook.dev/docs/sharing-workos) to Sharing. Your identity provider handles sign-in.
 - **Other languages** — The [Go, Python and Rust SDKs](https://rolebook.dev/docs/sdks) call your Sharing API or Decision Service. Your server evaluates the policy.
 - **Coding assistants** — Use the [Rolebook skills](https://rolebook.dev/docs/agents/skills) for setup and integration guidance.
 

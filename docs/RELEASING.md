@@ -26,8 +26,9 @@ temporary source and website installs and the Chromium headless shell. It uses d
    This also runs in release preparation and on README pull requests. The quick start compiles
    against the built package without helper declarations. The check compares README pins
    with the release inventory and validates SQLite minimums in the installation guide
-   against the CLI recipes and the SQLite major against the skills manifest. Before packaging, the planner also checks the archived README against the
-   proposed package versions. Use version-neutral commands for packages about to change.
+   against the CLI recipes and the SQLite major against the skills manifest.
+   Before packaging, the planner also checks the archived README against the proposed
+   package versions. Use version-neutral commands for packages about to change.
    The docs check covers the quick start, repository commands, local links and guide anchors
    without executing commands from Markdown or relying on third-party websites. Keep links
    version-neutral when they point to the current release. Review compatibility claims and

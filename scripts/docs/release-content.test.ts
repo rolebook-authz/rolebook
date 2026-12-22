@@ -247,7 +247,7 @@ test("README commands are checked independently of the shell fence spelling", ()
 		expect(readmeProblems(source.replace(install, `\`\`\`${form} @rolebook/core`))).toEqual([]);
 	}
 	for (const [from, to] of [
-		["bun ci\nbun run verify", "bun cii\nbun run verify"],
+		["bun ci\nbun run verify:docs", "bun cii\nbun run verify:docs"],
 		["bun ci\nbun run verify:docs", "bun run verify:docs"],
 		["bun run build\nbun examples/acl.ts", "bun examples/acl.ts"],
 		["bun examples/acl.ts", "bun examples"],
