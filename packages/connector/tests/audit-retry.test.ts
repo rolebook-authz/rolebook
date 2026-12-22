@@ -3,8 +3,8 @@
  * local mapping failures leave the outbox. The stream tests run on a fake clock with a fixed jitter.
  */
 import { afterEach, beforeEach, describe, expect, jest, test } from "bun:test";
-import { type AuditNackReason, AuditStream, INVALID_AUDIT_REASON } from "../src/audit.js";
-import type { ConsoleAuditOptions } from "../src/index.js";
+import { type AuditNackReason, AuditStream } from "../src/audit.js";
+import { type ConsoleAuditOptions, INVALID_AUDIT_REASON } from "../src/index.js";
 import { ENVIRONMENT, OTHER_TENANT, TENANT } from "./fixture.js";
 import { scenario, until } from "./support.js";
 
@@ -36,6 +36,7 @@ function open(
 	options: {
 		readonly random?: () => number;
 		readonly pollMs?: number;
+		readonly batchSize?: number;
 		readonly toEvent?: (eventId: string, tenantId: string) => unknown;
 		readonly isTenantEnabled?: (tenantId: string) => boolean;
 		/** How long the outbox takes to write a retry. */
@@ -87,7 +88,7 @@ function open(
 			toEvent: (event) =>
 				map(event.eventId, (event.payload as { tenantId: string }).tenantId) as Mapped,
 		},
-		{ batchSize: 32, leaseMs: LEASE_MS, pollMs: options.pollMs ?? 60_000 },
+		{ batchSize: options.batchSize ?? 32, leaseMs: LEASE_MS, pollMs: options.pollMs ?? 60_000 },
 		(...report) => reports.push(report),
 		options.isTenantEnabled ?? (() => true),
 		ENVIRONMENT,
@@ -146,7 +147,10 @@ describe("backoff after a nack", () => {
 		["middle jitter", 0.5, 750],
 		["highest jitter", 1, 1_000],
 		["jitter below its range", -5, 1_000],
+		["jitter above its range", 1.5, 1_000],
+		["infinite jitter", Number.POSITIVE_INFINITY, 1_000],
 		["jitter that is not a number", Number.NaN, 1_000],
+		["jitter of another type", 1n as unknown as number, 1_000],
 	])("%s: the first delay is within 500 to 1,000 ms", async (_name, jitter, expected) => {
 		const s = await start([["e1", TENANT]], { random: () => jitter });
 		const refusedAt = performance.now();
@@ -236,7 +240,226 @@ describe("backoff after a nack", () => {
 		await advance(10);
 		expect(s.delays).toEqual([500, 500, 1_000]);
 		expect(s.rows.map((row) => row.settled)).toEqual([undefined, "delivered"]);
+		// The ack does not end the rejected event's wait, nor leave it to the poll a minute away.
+		const passes = s.sent.length;
+		await advance(990);
+		expect(s.sent).toHaveLength(passes);
+		await advance(SLACK_MS);
+		expect(s.sent).toHaveLength(passes + 1);
+		expect(s.last().ids).toEqual(["a1"]);
+		// Nor does it start the backoff over.
+		s.nack();
+		await flush();
+		expect(s.delays.at(-1)).toBe(2_000);
 	});
+
+	test("a rejected event backs off to 300,000 ms while another tenant's events are acknowledged", async () => {
+		const s = await start(
+			[
+				["a1", TENANT],
+				["b0", OTHER_TENANT],
+			],
+			{ random: () => 1 },
+		);
+		const expected = [
+			1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000, 256_000, 300_000, 300_000,
+		];
+		for (const [index, delayMs] of expected.entries()) {
+			expect(s.last().ids).toEqual(["a1"]);
+			s.nack();
+			await flush();
+			expect(s.last().ids).toEqual([`b${index}`]);
+			s.ack();
+			await flush();
+			s.rows.push({ eventId: `b${index + 1}`, tenantId: OTHER_TENANT, availableAt: 0 });
+			expect(s.delays.at(-1)).toBe(delayMs);
+			await advance(delayMs, 500);
+			expect(s.counts.claims).toBe(index + 1);
+			await advance(SLACK_MS);
+			expect(s.counts.claims).toBe(index + 2);
+		}
+		expect(s.delays).toEqual(expected);
+
+		// A pass with acks only starts it over.
+		s.ack();
+		await flush();
+		s.ack();
+		s.rows.push({ eventId: "a2", tenantId: TENANT, availableAt: 0 });
+		await advance(10);
+		expect(s.last().ids).toEqual(["a2"]);
+		s.nack();
+		await flush();
+		expect(s.delays.at(-1)).toBe(1_000);
+	});
+
+	test.each([1, 10])(
+		"a console that rejects every batch of %d tenants reaches the ceiling on the tenth pass",
+		async (tenants) => {
+			const s = await start(
+				Array.from({ length: tenants }, (_, index) => [`e${index}`, `tenant_${index}`] as const),
+				{ random: () => 1 },
+			);
+			const steps: number[] = [];
+			while (steps.length < 11) {
+				for (let batch = 0; batch < tenants; batch++) {
+					s.nack();
+					await flush();
+				}
+				const pass = s.delays.slice(-tenants);
+				const delayMs = pass[0] as number;
+				expect(s.delays).toHaveLength(tenants * (steps.length + 1));
+				expect(new Set(pass)).toEqual(new Set([delayMs]));
+				steps.push(delayMs);
+				await advance(delayMs + SLACK_MS, 500);
+				await advance(10);
+			}
+			expect(steps).toEqual([
+				1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000, 256_000, 300_000, 300_000,
+			]);
+		},
+	);
+
+	test("a pass that claims nothing neither grows the backoff nor starts it over", async () => {
+		const s = await start([["e1", TENANT]], { pollMs: 5_000, random: () => 1 });
+		s.nack();
+		await flush();
+		(s.rows[0] as Row).settled = "removed";
+		await advance(20_000, 500);
+		expect(s.counts.claims).toBeGreaterThan(3);
+		expect(s.sent).toHaveLength(1);
+		s.rows.push({ eventId: "e2", tenantId: TENANT, availableAt: 0 });
+		await advance(5_000, 500);
+		expect(s.last().ids).toEqual(["e2"]);
+		s.nack();
+		await flush();
+		expect(s.delays).toEqual([1_000, 2_000]);
+	});
+
+	test("a full claim with a nack and an ack leaves the queued events until the wait ends", async () => {
+		const s = await start(
+			[
+				["a1", TENANT],
+				["b1", OTHER_TENANT],
+				["b2", OTHER_TENANT],
+				["b3", OTHER_TENANT],
+			],
+			{ batchSize: 2, pollMs: 100 },
+		);
+		s.nack();
+		await flush();
+		s.ack();
+		await advance(500);
+		expect(s.counts.claims).toBe(1);
+		expect(s.sent.map((batch) => batch.ids)).toEqual([["a1"], ["b1"]]);
+		await advance(SLACK_MS);
+		expect(s.counts.claims).toBe(2);
+		expect(s.last().ids).toEqual(["a1"]);
+	});
+
+	test.each([
+		["nack then ack", ["a1", "b1"]],
+		["ack then nack", ["b1", "a1"]],
+	])("%s in one claim: same count, same wait, a timer armed", async (_name, order) => {
+		const s = await start(
+			order.map((id) => [id, id === "a1" ? TENANT : OTHER_TENANT] as const),
+			{ random: () => 1 },
+		);
+		// A first pass with nacks only, so that an ack has a count to reset.
+		s.nack();
+		await flush();
+		s.nack();
+		await advance(1_000 + SLACK_MS);
+		const secondPassAt = performance.now();
+		expect(s.counts.claims).toBe(2);
+		for (const id of order) {
+			expect(s.last().ids).toEqual([id]);
+			if (id === "a1") s.nack();
+			else s.ack();
+			await flush();
+		}
+		expect(jest.getTimerCount()).toBe(2);
+		await advance(2_000);
+		expect(s.counts.claims).toBe(2);
+		await advance(SLACK_MS);
+		expect(s.last().ids).toEqual(["a1"]);
+		expect(s.last().at - secondPassAt).toBeLessThanOrEqual(2_000 + SLACK_MS);
+		s.nack();
+		await flush();
+		expect(s.delays).toEqual([1_000, 1_000, 2_000, 4_000]);
+	});
+
+	test("another tenant's ack keeps the wait: nothing is claimed before it ends, then the event returns", async () => {
+		const s = await start([
+			["a1", TENANT],
+			["b1", OTHER_TENANT],
+		]);
+		const refusedAt = performance.now();
+		s.nack();
+		await flush();
+		expect(s.last().ids).toEqual(["b1"]);
+		s.ack();
+		await flush();
+		s.rows.push({ eventId: "b2", tenantId: OTHER_TENANT, availableAt: 0 });
+		await advance(500);
+		expect(s.counts.claims).toBe(1);
+		// The poll and the timer that replaces the ended wait.
+		expect(jest.getTimerCount()).toBe(2);
+		await advance(SLACK_MS);
+		expect(s.counts.claims).toBe(2);
+		expect(s.last().ids).toEqual(["a1"]);
+		expect(s.last().at - refusedAt).toBeLessThanOrEqual(500 + SLACK_MS);
+		s.ack();
+		await flush();
+		expect(s.last().ids).toEqual(["b2"]);
+		s.ack();
+		await advance(10);
+		expect(s.rows.every((row) => row.settled === "delivered")).toBe(true);
+		expect(jest.getTimerCount()).toBe(1);
+	});
+
+	test.each(["pause", "stop"] as const)(
+		"%s after another tenant's ack leaves no timer",
+		async (end) => {
+			const s = await start([
+				["a1", TENANT],
+				["b1", OTHER_TENANT],
+			]);
+			s.nack();
+			await flush();
+			s.ack();
+			s.stream[end]();
+			await advance(1_000);
+			expect(jest.getTimerCount()).toBe(0);
+			expect(s.counts.claims).toBe(1);
+		},
+	);
+
+	test.each(["not_primary", "invalid"] as const)(
+		"a jitter source that throws gets the longest delay of the step: %s",
+		async (reason) => {
+			const s = await start([["e1", TENANT]], {
+				pollMs: 100,
+				random: () => {
+					throw new Error("no entropy");
+				},
+			});
+			expect(() => s.nack(reason)).not.toThrow();
+			expect(s.reports).toEqual([[1, false, reason]]);
+			await advance(1_000);
+			expect(s.delays).toEqual([1_000]);
+			expect(s.sent).toHaveLength(1);
+			if (reason === "not_primary") {
+				// Past the lease too: only a confirmed connection sends again.
+				await advance(2 * LEASE_MS, 500);
+				expect(s.sent).toHaveLength(1);
+				expect(jest.getTimerCount()).toBe(0);
+				s.resume();
+			}
+			await advance(SLACK_MS);
+			expect(s.sent).toHaveLength(2);
+			expect(s.last().ids).toEqual(["e1"]);
+		},
+	);
 
 	test("pause and stop clear the timer; resume waits for the rest of the delay", async () => {
 		const s = await start([["e1", TENANT]], { random: () => 1 });
@@ -299,6 +522,22 @@ describe("backoff after a nack", () => {
 		expect(s.rows.every((row) => row.settled === undefined)).toBe(true);
 	});
 
+	test("a stream resumed before the delay of a not_primary nack ends waits for the rest of it", async () => {
+		const s = await start([["e1", TENANT]], { random: () => 1 });
+		s.nack("not_primary");
+		await advance(400);
+		expect(jest.getTimerCount()).toBe(0);
+		s.resume();
+		await flush();
+		expect(jest.getTimerCount()).toBe(2);
+		await advance(600);
+		expect(s.counts.claims).toBe(1);
+		// The poll is a minute away: the retry timer resumes sending.
+		await advance(SLACK_MS);
+		expect(s.sent).toHaveLength(2);
+		expect(s.last().ids).toEqual(["e1"]);
+	});
+
 	test("the reason is reported; no nack settles an event for good", async () => {
 		const s = await start([["e1", TENANT]]);
 		for (let count = 0; count < 12; count++) {
@@ -354,8 +593,14 @@ describe("backoff after a nack", () => {
 		expect(s.sent).toEqual([]);
 		expect(s.rows.map((row) => row.settled)).toEqual([undefined, undefined]);
 		broken = false;
-		await advance(2 * LEASE_MS, 500);
-		expect(s.last().ids).toEqual(["e_map"]);
+		await advance(LEASE_MS, 500);
+		expect(s.sent.map((batch) => batch.ids)).toEqual([["e_map"]]);
+		s.ack();
+		await advance(10);
+		expect(s.sent.map((batch) => batch.ids)).toEqual([["e_map"], ["e_gate"]]);
+		s.ack();
+		await advance(10);
+		expect(s.rows.map((row) => row.settled)).toEqual(["delivered", "delivered"]);
 	});
 });
 
@@ -370,7 +615,8 @@ test("neither the retry timer nor the poll keeps the process alive", async () =>
 			const stream = new AuditStream(
 				{
 					outbox: {
-						claim: async () => claimed ? [] : ((claimed = true), [{ eventId: "e1", kind: "k", payload: {}, deliveryToken: token }]),
+						// A second claim means a timer kept the process alive until it fired.
+						claim: async () => claimed ? (console.log("claimed again"), []) : ((claimed = true), [{ eventId: "e1", kind: "k", payload: {}, deliveryToken: token }]),
 						acknowledge: async () => true,
 						retry: async () => (console.log("retried"), true),
 						quarantine: async () => undefined,
@@ -430,5 +676,44 @@ describe("nacks from the console", () => {
 		});
 		s.cloud.send({ type: "primary", v: 1, primary: true });
 		expect((await s.cloud.nextFrame("audit.batch", 2_000)).events).toEqual(first.events);
+	});
+
+	/** The scenario's connector with the longest jitter, and the default poll unless one is given. */
+	async function slowest(pollMs?: number) {
+		const s = await scenario();
+		current = s;
+		// Seeded while no connector runs, so that the first pass finds the event whatever the poll.
+		await s.connector.stop();
+		await s.harness.seedOutbox(1);
+		await s.restart({
+			audit: {
+				outbox: s.harness.outbox,
+				toEvent: (event) => s.harness.toEvent(event),
+				...(pollMs === undefined ? {} : { pollMs }),
+			},
+			random: () => 1,
+		});
+		return s;
+	}
+
+	test("the longest first delay with the default poll still re-sends within 3,000 ms", async () => {
+		const s = await slowest();
+		const first = await s.cloud.nextFrame("audit.batch", 3_000);
+		const refusedAt = performance.now();
+		s.cloud.send({ type: "audit.nack", v: 1, batchId: first.batchId, reason: "invalid" });
+		const again = await s.cloud.nextFrame("audit.batch", 3_000);
+		expect(again.events).toEqual(first.events);
+		expect(performance.now() - refusedAt).toBeGreaterThanOrEqual(1_000);
+	});
+
+	test("a primary frame before the delay ends does not shorten it, nor leave it to the poll", async () => {
+		const s = await slowest(60_000);
+		const first = await s.cloud.nextFrame("audit.batch", 3_000);
+		const refusedAt = performance.now();
+		s.cloud.send({ type: "audit.nack", v: 1, batchId: first.batchId, reason: "not_primary" });
+		s.cloud.send({ type: "primary", v: 1, primary: true });
+		const again = await s.cloud.nextFrame("audit.batch", 3_000);
+		expect(again.events).toEqual(first.events);
+		expect(performance.now() - refusedAt).toBeGreaterThanOrEqual(1_000);
 	});
 });

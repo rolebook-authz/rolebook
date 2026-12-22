@@ -28,9 +28,15 @@ const RETRY_MARGIN_MS = 50;
 /** Equal jitter: half the base plus up to the other half, never 0. `nacks` counts from 1. */
 function retryDelay(nacks: number, random: () => number) {
 	const half = Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** (nacks - 1)) / 2;
-	const jitter = random();
-	// A value outside [0, 1] cannot shorten or lengthen the delay past its bounds.
-	return Math.round(half + half * (jitter >= 0 && jitter <= 1 ? jitter : 1));
+	// A host source that throws or returns anything outside [0, 1] gets the step's longest delay.
+	let jitter = 1;
+	try {
+		const value: unknown = random();
+		if (typeof value === "number" && value >= 0 && value <= 1) jitter = value;
+	} catch {
+		// The refusal is still handled in full: only the jitter is lost.
+	}
+	return Math.round(half + half * jitter);
 }
 
 interface Waiter {
@@ -78,11 +84,14 @@ export class AuditStream {
 	private running = false;
 	private timer: ReturnType<typeof setInterval> | undefined;
 	private sender: ((batchId: string, events: OutboxEvent[]) => boolean) | undefined;
-	/** Consecutive passes the console nacked since its last acknowledgement. */
+	/**
+	 * Backoff steps taken: one per pass with a nack, however many of its batches were nacked. Only a
+	 * pass with an acknowledgement and no nack starts over.
+	 */
 	private nacks = 0;
-	/** Whether the current pass was already counted: its other batches add no further step. */
-	private nackCounted = false;
-	/** No pass starts before this `performance.now()` time. It outlives a pause. */
+	/** Whether the console nacked a batch of the current pass. */
+	private passNacked = false;
+	/** No pass starts before this `performance.now()` time. It outlives an ack and a pause. */
 	private retryAt: number | undefined;
 	private retryTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -115,7 +124,7 @@ export class AuditStream {
 				retry: async (token, input) => {
 					const accepted = await bounded(() => port.retry(token, input), settings.leaseMs);
 					// The outbox counts the delay from its own write, which is later than the nack.
-					if (this.retryAt !== undefined) this.holdFor(input.delayMs);
+					this.holdFor(input.delayMs);
 					return accepted;
 				},
 				quarantine: (token, input) =>
@@ -155,12 +164,13 @@ export class AuditStream {
 		this.release({ status: "unresolved" });
 	}
 
+	/**
+	 * The console stored the batch. A wait that another batch of this pass began still runs to its
+	 * end; the pass decides when it ends whether the backoff starts over.
+	 */
 	acknowledge(batchId: string) {
 		if (this.inFlight?.batchId !== batchId) return;
 		const sent = this.inFlight.waiters.length;
-		this.nacks = 0;
-		this.nackCounted = false;
-		this.endBackoff();
 		this.release({ status: "delivered" });
 		this.onBatch(sent, true);
 		this.progressed = true;
@@ -174,8 +184,8 @@ export class AuditStream {
 	reject(batchId: string, reason: AuditNackReason) {
 		if (this.inFlight?.batchId !== batchId) return;
 		const sent = this.inFlight.waiters.length;
-		if (!this.nackCounted) this.nacks++;
-		this.nackCounted = true;
+		if (!this.passNacked) this.nacks++;
+		this.passNacked = true;
 		const delayMs = retryDelay(this.nacks, this.random);
 		this.holdFor(delayMs);
 		this.release({ status: "retry", delayMs });
@@ -238,16 +248,19 @@ export class AuditStream {
 		// The poll never cuts a backoff short.
 		if (this.retryAt !== undefined && performance.now() < this.retryAt) return;
 		this.endBackoff();
-		this.nackCounted = false;
+		this.passNacked = false;
 		this.running = true;
 		void this.worker
 			.runOnce()
 			.catch(ignore)
 			.finally(() => {
 				this.running = false;
-				// A pass that delivered something may have left more behind: claim again at once.
+				// A pass that delivered something may have left more behind: claim again at once, or
+				// after the backoff if the console also nacked a batch. Decided here, not at the ack,
+				// so that the order of the two does not matter.
 				if (this.progressed) {
 					this.progressed = false;
+					if (!this.passNacked) this.nacks = 0;
 					this.tick();
 				}
 				this.schedule();

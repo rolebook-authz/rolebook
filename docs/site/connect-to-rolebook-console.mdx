@@ -515,13 +515,14 @@ const audit: ConsoleAuditOptions = {
 A nack never removes an event: the batch's events stay pending in the outbox and are sent again after
 a delay.
 
-- The first delay is random between 500 and 1,000 ms. Its bounds double with each consecutive nack, up
-  to 150,000 to 300,000 ms, and return to the start after the next `audit.ack`. Nacks for several
-  batches of one claim count once.
+- The first delay is random between 500 and 1,000 ms. Its bounds double each time a claim ends with at
+  least one nack, up to 150,000 to 300,000 ms: several nacks for batches of the same claim count once,
+  and the bounds return to the start only after a claim in which the console acknowledged a batch and
+  rejected none.
 - Sending resumes shortly after the delay, whatever `pollMs` is. Polling never sends sooner. A
   reconnect does not shorten the delay.
 - Batches already claimed for other tenants are still sent, one at a time, before the delay takes
-  effect.
+  effect. An `audit.ack` for one of them does not end the delay.
 - After a `not_primary` nack the connector also stops sending audit batches until the console confirms
   that this connection is primary, in `hello.ok` or a `primary` frame.
 
@@ -873,6 +874,12 @@ const UNMAPPED_AUDIT_REASON = "Not a console audit event";
 
 ```ts api="@rolebook/connector"
 const DISABLED_TENANT_AUDIT_REASON = "Tenant not enabled for the console";
+```
+
+### `INVALID_AUDIT_REASON`
+
+```ts api="@rolebook/connector"
+const INVALID_AUDIT_REASON = "Invalid console audit event";
 ```
 
 ### `MAX_PENDING_COMMANDS`
