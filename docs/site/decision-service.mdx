@@ -18,6 +18,12 @@ guarantees and what your deployment establishes.
   `@rolebook/core` and `@rolebook/decision-service` are on npm under the `@rolebook` scope. The npm package named `rolebook` is an unrelated project, so do not install it.
 </InstallNote>
 
+## Try the Railway example
+
+The [Railway template](https://railway.com/deploy/rolebook-decision-service) runs one private service with a generated caller token. Open an SSH session to `rolebook-decisions` and run `node /app/smoke.mjs`. The test checks readiness and caller credentials, then confirms that Alice can read Project Atlas but cannot update it.
+
+Use the [example](https://github.com/rolebook-authz/rolebook/tree/main/examples/railway-decision-service) only with sample data. Replace the demo verifier and authority provider before connecting real resources. Railway meters hosting, so delete the demo project when you finish testing.
+
 ## Create the service
 
 `createDecisionService(config)` returns `{ fetch, replaceRegistry, close }`. The root entry has no
