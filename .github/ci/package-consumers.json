@@ -120,7 +120,7 @@
 			"./agent-runs": {
 				"profile": "server",
 				"value": "createAgentRuns",
-				"type": "AgentRuns"
+				"type": "TaskMandate"
 			},
 			"./checkpoints": {
 				"profile": "server",
