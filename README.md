@@ -125,11 +125,6 @@ Report vulnerabilities privately using [SECURITY.md](SECURITY.md).
 To run the examples or contribute, see the [contributing guide](CONTRIBUTING.md)
 and [development commands](docs/MAINTAINING.md).
 
-## Sponsor Rolebook
-
-[Monthly sponsorships](https://rolebook.dev/sponsors) help us maintain Rolebook, test integrations
-when frameworks change and keep the open-source examples up to date.
-
 ## Licence
 
 Rolebook is licensed under the [Apache License 2.0](LICENSE).

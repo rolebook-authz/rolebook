@@ -266,7 +266,15 @@ test("README checks rendered references, published Markdown routes and full expo
 	for (const route of ["sponsors", "docs", "docs.md", "docs/installation.md", "docs/sharing.md"]) {
 		expect(check(`[Guide](https://rolebook.dev/${route})`)).toEqual([]);
 	}
-	for (const route of ["sponsors/missing", "docs/index", "docs/sharing/index", "docs/index.md"]) {
+	for (const route of [
+		"sponsors/",
+		"sponsors/missing",
+		"sponsors?utm=1",
+		"sponsors#tiers",
+		"docs/index",
+		"docs/sharing/index",
+		"docs/index.md",
+	]) {
 		expect(check(`[Guide](https://rolebook.dev/${route})`)).toHaveLength(1);
 	}
 	expect(check("@rolebook/http/openapi.json")).toEqual([]);
