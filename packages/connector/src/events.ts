@@ -21,7 +21,13 @@ export type ConsoleConnectorEvent =
 			readonly outcome: "applied" | "already_applied" | "answered" | "refused" | "failed";
 			readonly code?: string;
 	  }
-	| { readonly type: "audit"; readonly sent: number; readonly acknowledged: boolean }
+	| {
+			readonly type: "audit";
+			readonly sent: number;
+			readonly acknowledged: boolean;
+			/** Why the console refused the batch; absent when it was acknowledged. */
+			readonly reason?: "not_primary" | "invalid";
+	  }
 	| { readonly type: "frame_rejected"; readonly reason: "malformed" | "oversized" | "overloaded" };
 
 export type ConsoleConnectorEventType = ConsoleConnectorEvent["type"];
