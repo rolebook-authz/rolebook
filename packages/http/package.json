@@ -13,6 +13,7 @@
 	"type": "module",
 	"sideEffects": false,
 	"license": "Apache-2.0",
+	"funding": "https://rolebook.dev/sponsors",
 	"exports": {
 		".": {
 			"types": "./dist/index.d.ts",
