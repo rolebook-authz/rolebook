@@ -23,10 +23,10 @@ temporary source and website installs and the Chromium headless shell. It uses d
    Marketing copy and new API examples still need an author and review.
 
    Run `bun run verify:docs` to check the [root README](../README.md) before promotion.
-   This also runs in release preparation and on README pull requests. The TypeScript examples
-   compile together against the built packages. The check compares package pins with the
-   release inventory, SQLite minimums with the CLI recipes and bundle labels with the skills
-   manifest. Before packaging, the planner also checks the archived README against the
+   This also runs in release preparation and on README pull requests. The quick start compiles
+   against the built package without helper declarations. The check compares README pins
+   with the release inventory and validates SQLite minimums in the installation guide
+   against the CLI recipes and the SQLite major against the skills manifest. Before packaging, the planner also checks the archived README against the
    proposed package versions. Use version-neutral commands for packages about to change.
    The docs check covers the quick start, repository commands, local links and guide anchors
    without executing commands from Markdown or relying on third-party websites. Keep links
