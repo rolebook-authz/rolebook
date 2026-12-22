@@ -20,9 +20,15 @@ guarantees and what your deployment establishes.
 
 ## Try the Railway example
 
-The [Railway template](https://railway.com/deploy/rolebook-decision-service) runs one private service with a generated caller token. Open an SSH session to `rolebook-decisions` and run `node /app/smoke.mjs`. The test checks readiness and caller credentials, then confirms that Alice can read Project Atlas but cannot update it.
+After deployment, link the [Railway CLI](https://docs.railway.com/cli/ssh) to the demo project and environment. With an SSH key registered, run:
 
-Use the [example](https://github.com/rolebook-authz/rolebook/tree/main/examples/railway-decision-service) only with sample data. Replace the demo verifier and authority provider before connecting real resources. Railway meters hosting, so delete the demo project when you finish testing.
+```sh
+railway ssh --service rolebook-decisions -- node /app/smoke.mjs
+```
+
+The check verifies readiness and caller credentials, then confirms that Alice can read Project Atlas but cannot update it. Expect `Read allowed, update denied. Health and caller checks passed.`
+
+The [example](https://github.com/rolebook-authz/rolebook/tree/main/examples/railway-decision-service#deploy-and-verify) uses fixed permissions. Replace the demo verifier and authority provider before connecting real resources. Delete the demo project when you finish testing to stop hosting charges.
 
 ## Create the service
 

@@ -53,7 +53,7 @@ For guided setup, run `npx @rolebook/cli init`. The unscoped npm package `rolebo
 
 ### Try the Decision Service on Railway
 
-Deploy a private [sample service](examples/railway-decision-service) to check that Alice can read Project Atlas but cannot edit it. The demo uses fixed permissions and sample data. Railway hosting is metered.
+Deploy a private service and [run the sample checks](examples/railway-decision-service/README.md#deploy-and-verify) to verify that Alice can read Project Atlas but cannot edit it. The demo uses fixed permissions and sample data. Railway hosting is metered.
 
 [![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/rolebook-decision-service)
 
