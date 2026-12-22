@@ -8,6 +8,26 @@ volume, sign-in provider or Console account is needed.
 This is a fixed example. Never use these synthetic decisions to grant access to real data.
 The token authenticates a single demo caller. It does not authenticate application users.
 
+## Deploy and verify
+
+[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/rolebook-decision-service)
+
+Choose **Deploy Now** and wait for `rolebook-decisions` to become ready. Each installation generates its own caller token. Leave the service private.
+
+With the [Railway CLI](https://docs.railway.com/cli/ssh) linked to the new project and environment and an SSH key registered, run:
+
+```sh
+railway ssh --service rolebook-decisions -- node /app/smoke.mjs
+```
+
+Expect `Read allowed, update denied. Health and caller checks passed.` If you already have a shell inside the service, run `node /app/smoke.mjs` there.
+
+To try a request from a sibling service, use the private hostname on port 8080.
+Pass the demo token through a service variable reference. See [smoke.mjs](./smoke.mjs)
+for the exact headers and request body. Only send the token to this service.
+
+Railway meters hosting even when the demo has no traffic. Delete the project when you finish testing. Rolebook may earn a share of [eligible hosting usage](https://docs.railway.com/templates/kickbacks).
+
 ## Test locally
 
 From the repository root with Docker and OpenSSL available, run:
@@ -21,11 +41,17 @@ malformed tokens. It then generates a fresh token, uses a read-only container wi
 networking disabled except for loopback, checks a nondefault port and removes the container.
 No ports are published. The last line should say "Read allowed, update denied. Health and caller checks passed."
 
-## Create an unpublished Railway template
+## Replace the demo before production
 
-First check that the [example on main](https://github.com/rolebook-authz/rolebook/tree/main/examples/railway-decision-service)
-contains the Dockerfile. Wait until the example has merged before creating a reusable
-template. A pull request branch can disappear after merge.
+Replace the entire demo verifier and static authority provider with your qualified issuer
+and tenant-scoped data source. Configure TLS, rate limits and operational budgets for your
+trust boundary. See [deployment responsibilities](https://rolebook.dev/docs/decision-service#deployment-responsibilities).
+A completed denial also returns HTTP 200. Only a successful decision with `allowed: true`
+authorizes the requested operation.
+
+## Maintainers: create a test draft
+
+Use these steps only to test template changes separately from the published listing. Use the Dockerfile on `main` because a pull request branch can disappear after merge.
 
 1. Open [Workspace Templates](https://railway.com/workspace/templates), choose **New Template**,
    then **Add New** and select a GitHub repository. Use
@@ -55,7 +81,7 @@ and [deployment trigger](https://docs.railway.com/deployments/github-autodeploys
 A successful deployment from a public repository alone does not establish that
 `railway templates create` can generate a draft.
 
-## Verify the saved draft
+### Verify the saved draft
 
 Deploy the saved template into two disposable projects from the Railway dashboard.
 Hosting is metered even when the demo has no traffic.
@@ -73,18 +99,3 @@ Hosting is metered even when the demo has no traffic.
   ```
 
 - Remove both disposable projects after testing and confirm cleanup in Railway.
-
-To try a request from a sibling service, use the private hostname on port 8080.
-Pass the demo token through a service variable reference. See [smoke.mjs](./smoke.mjs)
-for the exact headers and request body. Only send the token to this service.
-
-A draft earns no commission. If published, Rolebook may earn a share of the hosting usage
-from deployments through the template. See [Railway's terms](https://docs.railway.com/templates/kickbacks).
-
-## Replace the demo before production
-
-Replace the entire demo verifier and static authority provider with your qualified issuer
-and tenant-scoped data source. Configure TLS, rate limits and operational budgets for your
-trust boundary. See [deployment responsibilities](https://rolebook.dev/docs/decision-service#deployment-responsibilities).
-A completed denial also returns HTTP 200. Only a successful decision with `allowed: true`
-authorizes the requested operation.

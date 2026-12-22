@@ -51,6 +51,12 @@ For guided setup, run `npx @rolebook/cli init`. The unscoped npm package `rolebo
 - See [SQLite 2.x](#sqlite-2x) for connection changes and which packages to upgrade together.
 - Give your coding agent step-by-step guides for setup, sharing and policy tests with the [Rolebook skills bundle](https://github.com/rolebook-authz/rolebook-skills). See the [installation options](https://rolebook.dev/docs/agents/skills).
 
+### Try the Decision Service on Railway
+
+Deploy a private service and [run the sample checks](examples/railway-decision-service/README.md#deploy-and-verify) to verify that Alice can read Project Atlas but cannot edit it. The demo uses fixed permissions and sample data. Railway hosting is metered.
+
+[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/rolebook-decision-service)
+
 ### Supported models
 
 1. **[RBAC (Role-Based Access Control)](https://en.wikipedia.org/wiki/Role-based_access_control)**: roles made of allow and deny rules, such as Admin, Editor and Viewer.

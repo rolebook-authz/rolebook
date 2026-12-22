@@ -21,16 +21,16 @@ Each still needs qualifying against your real issuer, trust anchors and data. Se
 
 ## Try a private Railway sandbox
 
-The [Railway example](https://github.com/rolebook-authz/rolebook/tree/main/examples/railway-decision-service)
-runs the published Decision Service in one container with a fixed viewer role. Alice can read
-project Atlas but cannot update it. Run the included Docker test locally or follow the guide
-to create an unpublished template from the example on `main`. Keep public networking off
-and generate a separate demo token for each installation. Configure the `/readyz` health
-check and restart policy in Railway’s service settings. Verify those settings on each
-installed service before running the included smoke test.
+Deploy the [Rolebook Decision Service template](https://railway.com/deploy/rolebook-decision-service)
+or [test locally with Docker](https://github.com/rolebook-authz/rolebook/tree/main/examples/railway-decision-service#test-locally).
+The template runs one private container and generates a caller token for each installation.
+Keep public networking off. Check that Railway uses `/readyz` and retries failures up to
+three times, then [run the sample checks](/docs/decision-service#try-the-railway-example)
+to verify that Alice can read Project Atlas but cannot update it.
 
-The demo token represents one synthetic caller. Replace the verifier and authority provider
-before connecting real data. Railway charges for hosted resources.
+The token represents one synthetic caller. Replace the verifier and authority provider
+before connecting real data. Railway charges for hosting. Rolebook may earn a share of
+[eligible hosting usage](https://docs.railway.com/templates/kickbacks).
 
 ## Run the sidecar
 
