@@ -13,6 +13,7 @@ import {
 	type ResourceRef,
 	type RolebookPolicy,
 } from "@rolebook/core";
+import { isAgentRunKey } from "./agent-run-key.js";
 import { validOpaqueId } from "./commands.js";
 import { createGrantCursorSealer } from "./cursors.js";
 import { rollbackDecisionSession } from "./decision-store.js";
@@ -651,6 +652,19 @@ export async function revokeDelegationGrantOfAnyAudience(
 	return revokeAny(input);
 }
 
+type AgentRunRootIssuer = (input: KeyedIssueInput) => Promise<IdempotentGrantWriteResult>;
+const agentRunRootIssuers = new WeakMap<DelegationGrantService, AgentRunRootIssuer>();
+
+/**
+ * Internal seam of the agent-run facade: `issueRoot` for the reserved keyspace only, or
+ * `undefined` for a service this copy of the package did not create.
+ */
+export function agentRunRootIssuer(
+	service: DelegationGrantService,
+): AgentRunRootIssuer | undefined {
+	return agentRunRootIssuers.get(service);
+}
+
 /** Internal lookup used by `checkDelegated()`; returns `undefined` for forged service objects. */
 export function getInternalDelegationResolver(
 	service: DelegationGrantService,
@@ -911,10 +925,16 @@ function buildDelegationGrantService(
 		request: ReturnType<typeof captureUntrusted>,
 		loadFacts: ReturnType<typeof issueFacts>,
 		parentId?: string,
+		agentRun = false,
 	) {
 		if (!("idempotencyKey" in input)) return undefined;
 		const idempotencyKey: unknown = Object.getOwnPropertyDescriptor(input, "idempotencyKey")?.value;
-		if (!validOpaqueId(idempotencyKey) || request === undefined)
+		// Generic issuance never reads or writes a reserved agent-run receipt, and vice versa.
+		if (
+			!validOpaqueId(idempotencyKey) ||
+			request === undefined ||
+			isAgentRunKey(idempotencyKey) !== agentRun
+		)
 			return failure("INVALID_REQUEST", "malformed_request");
 		const { readWrite, claimWrite } = session;
 		if (typeof readWrite !== "function" || typeof claimWrite !== "function")
@@ -982,8 +1002,17 @@ function buildDelegationGrantService(
 	}
 	function issueRoot(input: KeyedIssueInput): Promise<IdempotentGrantWriteResult>;
 	function issueRoot(input: IssueInput): Promise<GrantWriteResult>;
-	async function issueRoot(
+	function issueRoot(
 		input: IssueInput | KeyedIssueInput,
+	): Promise<IdempotentGrantWriteResult | GrantWriteResult> {
+		return issueRootWithin(input, false);
+	}
+	/** A keyed input always answers with a keyed result, so the narrowing below is sound. */
+	const issueAgentRunRoot: AgentRunRootIssuer = (input) =>
+		issueRootWithin(input, true) as Promise<IdempotentGrantWriteResult>;
+	async function issueRootWithin(
+		input: IssueInput | KeyedIssueInput,
+		agentRun: boolean,
 	): Promise<IdempotentGrantWriteResult | GrantWriteResult> {
 		// Capture all input fields once synchronously before any await so mutating the caller's
 		// options object while pending cannot redirect tenant, session, or callbacks.
@@ -992,7 +1021,16 @@ function buildDelegationGrantService(
 		if (isFailure(actor)) return actor;
 		const request = captureUntrusted(input.request);
 		const loadFacts = issueFacts(input);
-		const claim = await beginIssue(input, actor, tenantId, session, request, loadFacts);
+		const claim = await beginIssue(
+			input,
+			actor,
+			tenantId,
+			session,
+			request,
+			loadFacts,
+			undefined,
+			agentRun,
+		);
 		if (claim && typeof claim !== "function") return claim;
 		const { policy, eligible: eligibleFn, resolveAnchor, expiry } = await loadFacts();
 		if (!policy) return failure("UNAVAILABLE", "invalid_policy");
@@ -1364,6 +1402,7 @@ function buildDelegationGrantService(
 		});
 		internalResolvers.set(publicService, resolver);
 		tenantWideRevokers.set(publicService, (input) => revokeWithin(input, true));
+		agentRunRootIssuers.set(publicService, issueAgentRunRoot);
 		return publicService as InternalDelegationGrantService;
 	}
 
@@ -1392,6 +1431,7 @@ function buildDelegationGrantService(
 	});
 	internalResolvers.set(internalService, resolver);
 	tenantWideRevokers.set(internalService, (input) => revokeWithin(input, true));
+	agentRunRootIssuers.set(internalService, issueAgentRunRoot);
 	return internalService;
 }
 

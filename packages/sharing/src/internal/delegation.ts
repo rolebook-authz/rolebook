@@ -139,6 +139,8 @@ export {
 	type WriteCheck,
 } from "../delegated-write.js";
 export { createAttemptAuthorityBinder } from "../delegated-attempt.js";
+export { createAgentRunAttemptRuntime } from "../agent-run-attempt.js";
+export { isAgentRunKey } from "../agent-run-key.js";
 export { captureUntrusted, captureOutcomeProposal } from "../delegated-capture.js";
 export { safeReport } from "../safe-report.js";
 export { DelegatedExpiry } from "../delegated-expiry.js";

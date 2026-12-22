@@ -1,5 +1,17 @@
 import { validOpaqueId } from "@rolebook/sharing";
+import * as delegationRuntime from "@rolebook/sharing/internal/delegation";
 import type { MutationReceipt } from "./mutation-journal.js";
+
+/**
+ * Whether a key belongs to the reserved agent-run keyspace. Looked up at run time because older
+ * Sharing peers do not export the check; the pattern keeps this lookup closed for them too.
+ */
+function isReservedKey(idempotencyKey: string): boolean {
+	const check: unknown = Reflect.get(delegationRuntime, "isAgentRunKey");
+	return typeof check === "function"
+		? check(idempotencyKey) !== false
+		: /^agrun\.v[1-9][0-9]*\.[0-9a-f]{64}$/.test(idempotencyKey);
+}
 
 /** Actor scope the adapter-owned route already treats as trusted server context. */
 export interface ReceiptLookupScope {
@@ -69,9 +81,16 @@ export function createPostgresProtectedWriteReceipts(options: { readonly receipt
 				lookup(input: { readonly idempotencyKey: string }): Promise<MutationReceipt | undefined> {
 					// Reject the promise. A synchronous throw breaks callers that use `rejects`.
 					// The check still finishes before `routedOutcomeLookup`, so no SQL starts.
-					if (!validOpaqueId(input?.idempotencyKey) || input.idempotencyKey.includes("\0"))
+					// A reserved agent-run key is invalid here rather than absent: `undefined` would read as
+					// evidence about a run's write, which only `BoundRun.recover()` may answer.
+					const idempotencyKey = input?.idempotencyKey;
+					if (
+						!validOpaqueId(idempotencyKey) ||
+						idempotencyKey.includes("\0") ||
+						isReservedKey(idempotencyKey)
+					)
 						return Promise.reject(new TypeError("Invalid receipt idempotency key"));
-					return binding.routedOutcomeLookup(captured, input.idempotencyKey);
+					return binding.routedOutcomeLookup(captured, idempotencyKey);
 				},
 			});
 		},

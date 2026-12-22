@@ -1,4 +1,5 @@
 import { canonicalValueJson, type ResourceRef } from "@rolebook/core";
+import { isAgentRunKey } from "./agent-run-key.js";
 import { createAttemptCursorSealer } from "./cursors.js";
 import { captureUntrusted } from "./delegated-capture.js";
 import { delegatedIntentDigest } from "./delegated-grants.js";
@@ -27,7 +28,7 @@ export function createDelegatedAttemptSealer(options: {
 }) {
 	return createAttemptAuthorityBinder(options.key)(options);
 }
-type ScopedAuthority = Omit<Parameters<typeof createDelegatedAttemptSealer>[0], "key">;
+export type ScopedAuthority = Omit<Parameters<typeof createDelegatedAttemptSealer>[0], "key">;
 export function createAttemptAuthorityBinder(key: unknown) {
 	let cursor: ReturnType<typeof createAttemptCursorSealer>;
 	try {
@@ -35,11 +36,17 @@ export function createAttemptAuthorityBinder(key: unknown) {
 	} catch (cause) {
 		throw new TypeError("Invalid delegated attempt sealing key", { cause });
 	}
-	return (options: ScopedAuthority) => bindAttemptAuthority(cursor, options);
+	return (options: ScopedAuthority) =>
+		bindAttemptAuthority(cursor, options, (idempotencyKey) => !isAgentRunKey(idempotencyKey));
 }
-function bindAttemptAuthority(
+/**
+ * `admits` partitions the keyspace: a sealer neither issues nor opens a handle for a key it does
+ * not admit. Generic sealers exclude the reserved agent-run keys; the agent-run sealer requires them.
+ */
+export function bindAttemptAuthority(
 	cursor: ReturnType<typeof createAttemptCursorSealer>,
 	options: ScopedAuthority,
+	admits: (idempotencyKey: string) => boolean,
 ) {
 	const authority = captureUntrusted(options.authority) as RestoreEpochLease["authority"];
 	const { source, now } = options;
@@ -60,6 +67,7 @@ function bindAttemptAuthority(
 				...identity
 			} = payload;
 			const captured = captureOutcomeIdentity(identity);
+			if (!admits(captured.idempotencyKey)) return null;
 			const gate = await admit();
 			if (
 				!gate ||
@@ -85,6 +93,7 @@ function bindAttemptAuthority(
 	const issueForExecution = async (identity: DelegatedOutcomeIdentity, intent: unknown) => {
 		const prepared = prepareDelegatedOutcome({ identity, intent });
 		const { lookupKey: _key, ...scope } = prepared.identity;
+		if (!admits(scope.idempotencyKey)) return null;
 		const gate = await admit();
 		if (!gate || scope.tenantId !== gate.lease.authority.tenant || scope.profile === "check")
 			return null;

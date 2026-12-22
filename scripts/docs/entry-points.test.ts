@@ -16,6 +16,7 @@ test("every package export has an API page or a recorded reason", () => {
 	for (const module of [
 		"@rolebook/core/middleware/express",
 		"@rolebook/core/middleware/fastify",
+		"@rolebook/sharing/agent-runs",
 		"@rolebook/sharing/checkpoints",
 	])
 		expect(modules).toContain(module);

@@ -705,6 +705,28 @@ describe.each(["bun", "libsql", "worker"] as const)("managed %s same-tenant move
 		expect(await issuer.issueRoot({ ...request, maxOnwardHops: 0 })).toMatchObject({
 			code: "CONFLICT",
 		});
+		const grantRows = async () =>
+			(
+				await executor.query(
+					`SELECT (SELECT COUNT(*) FROM delegated_delegation_grant_v1) AS grants,
+						(SELECT COUNT(*) FROM delegated_delegation_write_idempotency_v1) AS receipts`,
+				)
+			).rows[0];
+		const issuedRows = await grantRows();
+		const reserved = `agrun.v1.${"0a".repeat(32)}`;
+		expect(await issuer.issueRoot({ ...request, idempotencyKey: reserved })).toEqual({
+			ok: false,
+			code: "INVALID_REQUEST",
+		});
+		expect(
+			await delegate.issueChild({
+				parentGrantId: root.grantId,
+				bounds,
+				delegate: { type: "user", id: "onward" },
+				idempotencyKey: reserved,
+			}),
+		).toEqual({ ok: false, code: "INVALID_REQUEST" });
+		expect(await grantRows()).toEqual(issuedRows);
 		const check = {
 			dispatch: { grantId: root.grantId, representedSubject: actor, audience: "writes" },
 			resource: input.resource,
@@ -895,6 +917,24 @@ describe.each(["bun", "libsql", "worker"] as const)("managed %s same-tenant move
 				status: "conflict",
 			});
 			expect(await http(owner.id).resolveOutcome(absent)).toEqual({ status: "void" });
+			// An agent-run key belongs to agent runs: no handle, no rows and no effect.
+			const reserved = `agrun.v1.${"0a".repeat(32)}`;
+			const durable = async () =>
+				(
+					await executor.query(
+						`SELECT (SELECT COUNT(*) FROM delegated_delegated_outcome_v1) AS outcomes,
+							(SELECT COUNT(*) FROM delegated_decision_event_v1) AS decisions,
+							(SELECT version FROM document WHERE id=?) AS version`,
+						[resource.id],
+					)
+				).rows[0];
+			const beforeReserved = await durable();
+			for (const options of [{ dispatch }, { dispatch, attemptHandle: failed.attemptHandle }]) {
+				const refused = await execute(options, reserved).catch((error) => error);
+				expect(refused).toMatchObject({ name: "DelegatedWriteError", code: "REFUSED" });
+				expect(refused.attemptHandle).toBeUndefined();
+			}
+			expect(await durable()).toEqual(beforeReserved);
 			const { attemptHandle, receipt, status } = await execute({ dispatch });
 			expect(
 				await createSqliteProtectedWriteReceipts({ receiptRoute: authority.receiptRoute() })

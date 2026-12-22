@@ -1204,9 +1204,12 @@ interface StrictCheckAdapter<Tx> {
   checkDelegatedStrict(load: StrictCheckLoader<Tx>, options?: {
     readonly deadlineMs?: number;
     readonly onInternalError?: (error: unknown) => void;
+    readonly restoreEpochGate?: AdmittedRestoreEpochGate;
   }): Promise<DelegatedDecision>;
 }
 ```
+
+`restoreEpochGate` makes the check also require an admitted restore-epoch lease for the tenant that is checked. If the lease belongs to another tenant, or has ended when it is last examined, the check records no event and answers `UNAVAILABLE` without a report. That last examination runs inside the transaction, just before `COMMIT`. A lease that ends in the short interval between the two does not undo the decision.
 
 ### `CheckFacts`
 

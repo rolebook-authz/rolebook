@@ -10,6 +10,7 @@ import {
 	resourceConfiguration,
 	type SharingAccess,
 } from "./access.js";
+import { isAgentRunKey } from "./agent-run-key.js";
 import type { createDelegatedAttemptSealer, DelegatedAttemptHandle } from "./delegated-attempt.js";
 import {
 	combinePartyDecisions,
@@ -61,7 +62,27 @@ export class DelegatedWriteError extends Error {
 	}
 }
 
-export async function prepareWriteAttempt(
+type PrepareWriteAttempt = typeof prepareAttempt;
+
+/**
+ * Generic delegated writes. A reserved agent-run key is refused before any handle is issued or
+ * opened and before any database access; only the agent-run runtime prepares one.
+ */
+export const prepareWriteAttempt: PrepareWriteAttempt = async (
+	sealer,
+	scope,
+	epoch,
+	profile,
+	idempotencyKey,
+	intent,
+	options,
+) => {
+	if (isAgentRunKey(idempotencyKey)) throw new DelegatedWriteError("REFUSED");
+	return prepareAttempt(sealer, scope, epoch, profile, idempotencyKey, intent, options);
+};
+
+/** The unguarded preparation: `sealer` decides which keyspace it admits. */
+export async function prepareAttempt(
 	sealer: ReturnType<typeof createDelegatedAttemptSealer> | undefined,
 	scope: TenantContext,
 	epoch: string,

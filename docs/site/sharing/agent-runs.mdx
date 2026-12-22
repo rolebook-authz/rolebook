@@ -1,0 +1,725 @@
+---
+title: "@rolebook/sharing/agent-runs"
+description: The exports of the agent runs entry point of @rolebook/sharing, which lets an owner delegate one task to one agent on PostgreSQL.
+---
+
+`import { ... } from "@rolebook/sharing/agent-runs"`. An agent run lets an authenticated owner
+delegate one task to one agent: named operations, on one resource or its descendants, until a fixed
+time. The agent can check access and make managed updates. The owner can stop the run at any time.
+
+A run is a [delegated root grant](/docs/sharing/delegated-authority) with one anchor and no onward
+delegation. It adds no authority of its own. Every check and every update evaluates the grant, the
+agent and the owner again in a database transaction. The agent acts with the owner's access and
+needs no role of its own, but a policy rule that denies the agent still applies.
+
+Agent runs need `@rolebook/sharing` 2.1.0 or later and a `@rolebook/sharing-postgres` version whose
+protected write adapter has `agentRunAuthority()`. They are available on PostgreSQL only. Before
+you start the first run, read [Reserved keys and rollout](#reserved-keys-and-rollout).
+
+## Setup
+
+Build the facade once at startup from a
+[protected write adapter](/docs/sharing-postgres/api#createpostgresprotectedwriteadapter) that
+configures `managed`, `delegatedAttempts` and `delegatedWriteAuthority` over a resource adapter
+with a [delegation store](/docs/sharing/delegated-authority#storage-setup). The grant model must
+allow the operations that your mandates name.
+
+```ts
+import { createAgentRuns, type VerifiedRun } from "@rolebook/sharing/agent-runs";
+import type { createPostgresProtectedWriteAdapter } from "@rolebook/sharing-postgres";
+
+declare const protectedWrites: ReturnType<typeof createPostgresProtectedWriteAdapter>;
+declare function readRunToken(token: string): Promise<VerifiedRun | undefined>;
+declare function logError(error: unknown): void;
+
+export const agentRuns = createAgentRuns({
+  authority: protectedWrites.agentRunAuthority(),
+  verifyRun: (token: string) => readRunToken(token),
+  maxRunTtlMs: 60 * 60 * 1000,
+  onInternalError: logError,
+});
+```
+
+A wrong configuration throws `TypeError` at startup. After that, expected failures are returned as
+codes and never thrown. `onInternalError` receives unexpected failures that the result reports only
+as `UNAVAILABLE`.
+
+### Use a dedicated audience
+
+A run is stored as an ordinary delegated grant, and the generic Sharing interfaces accept ordinary
+delegated grants. Give the [grant service](/docs/sharing/delegated-authority) behind agent runs a
+`receivingAudience` that nothing else uses. If your application also serves the generic delegated
+routes or writers, build those on another grant service with another audience, and do not accept a
+run credential on them. Otherwise an agent could use its run's grant there, without the checks that
+`bind()` makes.
+
+### Verify the run credential
+
+`start()` returns an `AgentRunRef`. It names a run but proves nothing, so do not accept it from an
+agent. Issue your own credential for the run, such as a signed token, and return its contents from
+`verifyRun`.
+
+`verifyRun` must return the exact tuple that was recorded when the credential was issued: tenant,
+audience, run ID, agent and issuance restore epoch. Treat that tuple as immutable:
+
+- Take every part from the authenticated credential or from the record it points to. Never take a
+  part from a header, a tool argument or a model's output.
+- Return the `restoreEpoch` from `start()`. Do not replace it with the current epoch, because that
+  would present a run from before a restore as a current one.
+- Never move a credential to another agent. Start a new run instead.
+
+Return `undefined` to refuse a credential. If `verifyRun` throws or returns a malformed run,
+`bind()` answers `UNAVAILABLE` and reports the error.
+
+## Start, bind, update and stop
+
+```ts
+import type {
+  AgentRuns,
+  RunAttemptHandle,
+  RunUpdate,
+  TaskMandate,
+} from "@rolebook/sharing/agent-runs";
+import type { TenantContext } from "@rolebook/sharing";
+import type { MutationReceipt } from "@rolebook/sharing-postgres";
+
+declare const agentRuns: AgentRuns<string, MutationReceipt>;
+declare const owner: TenantContext; // the authenticated owner, from trusted server context
+declare const credential: string; // the run credential that the agent presented
+declare const jobId: string;
+declare const expiresAt: number; // saved with the job, not computed again on a retry
+declare const incarnationId: string;
+declare const toolCallId: string; // the same when the framework repeats this tool call
+// Returns the invocation already saved for this tenant, run and tool call, or saves this one.
+declare function saveInvocation(
+  key: { tenantId: string; runId: string; toolCallId: string },
+  invocation: { invocationId: string; update: RunUpdate },
+): Promise<{ invocationId: string; update: RunUpdate }>;
+declare function saveHandle(
+  key: { tenantId: string; runId: string; toolCallId: string },
+  attemptHandle: RunAttemptHandle,
+): Promise<void>;
+
+const document = { type: "document", id: "doc_1" };
+const mandate: TaskMandate = {
+  agent: { type: "agent", id: "writer" },
+  anchor: { resource: document, incarnationId, appliesTo: "self" },
+  operations: [
+    { profile: "check", permission: "document:read", fields: { resourceWide: true } },
+    {
+      profile: "managed.update",
+      permission: "document:edit",
+      fields: { resourceWide: false, exact: ["title"] },
+    },
+  ],
+  expiresAt,
+  idempotencyKey: jobId,
+};
+
+const started = await agentRuns.start(owner, mandate);
+if (!started.ok) throw new Error(started.code);
+
+const bound = await agentRuns.bind(credential);
+if (!bound.ok) throw new Error(bound.code);
+const { run } = bound;
+
+const decision = await run.check({ resource: document, permission: "document:read" });
+if (decision.allowed) {
+  const proposed: RunUpdate = {
+    resource: document,
+    action: "edit",
+    incarnationId,
+    expectedVersion: "1",
+    postVersion: "2",
+    patch: { title: "Quarterly plan" },
+  };
+  const key = { tenantId: run.run.tenantId, runId: run.run.runId, toolCallId };
+  const { invocationId, update } = await saveInvocation(key, {
+    invocationId: crypto.randomUUID(),
+    update: proposed,
+  });
+  const result = await run.update(invocationId, update);
+  if (result.attemptHandle) await saveHandle(key, result.attemptHandle);
+  if (result.ok) console.log(result.status, result.receipt.receiptId);
+}
+
+await agentRuns.stop(owner, started.run);
+```
+
+Repeating `start()` with the same mandate returns the same run with `ALREADY_APPLIED`, even if the
+run has since stopped or expired. A different mandate under the same `idempotencyKey` answers
+`CONFLICT`. A new run must end after the start and within `maxRunTtlMs` of it, measured by the
+database clock. Otherwise the answer is `REFUSED`.
+
+Each `managed.update` operation must list its exact fields. A run can only name permissions of the
+adapter's own resource type.
+
+The invocation ID identifies one intended update within one run. Repeating it with the same update
+returns the first receipt with status `replayed`. Repeating it with a different update answers
+`CONFLICT`. Two runs can use the same invocation ID independently. Save the invocation ID with the
+exact update before you call `update()`, as [described below](#save-the-invocation-first).
+
+`stop()` answers `APPLIED` when the run is stopped, also when it was stopped before.
+
+| Code | Meaning |
+| --- | --- |
+| `INVALID_REQUEST` | The input is malformed. Nothing was read or written. |
+| `REFUSED` | The run, agent or owner does not have this authority now. |
+| `CONFLICT` | The key or invocation ID already belongs to a different request, or `recordBinding` refused the run. |
+| `UNAVAILABLE` | The answer could not be established. An update may have committed. |
+| `OUTCOME_VOID` | `recover()` closed this invocation ID. It can never apply its update. |
+
+### Cached runs
+
+A `BoundRun` holds no authority, so you can keep it in memory while the credential it was bound from
+is valid. It cannot see that credential end, or a lease that your job runner holds. Discard it when
+either one ends, and verify and bind again.
+
+After the run stops or expires, `check()` answers `REFUSED`, and so does a new `update()`. An
+invocation that already committed still replays its receipt through `update()`, and `recover()` still
+returns it. Both need the run's restore epoch. They differ when the agent is not eligible in the
+tenant: `update()` still replays a committed receipt, because it looks for one before it checks
+eligibility, but `recover()` answers `unknown`.
+
+### Replaced resources
+
+If the anchored resource is deleted and created again under the same ID, the run has no authority
+over the new one. The code depends on which evidence is examined first. An update that names the
+old incarnation can answer `REFUSED` before the anchor is verified. A check, or an update that names
+the new incarnation, answers `UNAVAILABLE`. An invocation that committed before the replacement
+still replays its receipt.
+
+## What a check discloses
+
+`check()` returns only a code. While the evidence for a decision can be read, a missing resource and
+a forbidden one both answer `REFUSED`.
+
+There is one exception. On PostgreSQL, the resource's ancestors are loaded before the check decides
+whether the run covers the resource. If the incarnation of an ancestor is missing, a check of an
+existing resource answers `UNAVAILABLE`, while a check of a missing one still answers `REFUSED`.
+During such an outage an agent can tell the two apart, even for resources outside its run. The
+failure is reported to `onInternalError`, so treat that report as a fault to repair.
+
+| Situation | Code | Decision event | Reported to `onInternalError` |
+| --- | --- | --- | --- |
+| The run covers it, the owner has access and no rule denies the agent | `ALLOWED` | Yes | No |
+| The run does not cover it, has stopped or has expired, the owner has no access, or a rule denies the agent | `REFUSED` | Yes | No |
+| The resource does not exist | `REFUSED` | Yes | No |
+| The request is malformed or names another resource type | `REFUSED` | No | No |
+| The anchor was replaced, or a fact the policy needs cannot be established | `UNAVAILABLE` | Yes | No |
+| The incarnation of one of the resource's ancestors is missing | `UNAVAILABLE` | No | Yes |
+| The restore epoch is not admitted, or its lease ends before the final gate | `UNAVAILABLE` | No (rolled back); a lease ending between the final gate and `COMMIT` does not undo a committed event | No |
+| The database fails or the deadline passes | `UNAVAILABLE` | No before `COMMIT`; unknown if awaiting `COMMIT` acknowledgement | Yes |
+
+A check is advice about one moment, not a permit. `update()` always decides again.
+
+An agent framework may save a checkpoint of its conversation and resume it later. Do not treat a
+saved `ALLOWED` or a saved approval as authority. After resuming, verify the credential, call
+`bind()` and check again.
+
+## Settling an uncertain update
+
+### Save the invocation first
+
+A crash or a lost response can hide the result of an update. You can settle it only if you still
+have the same invocation ID and the same update:
+
+1. Before you call `run.update(invocationId, update)`, save `{ invocationId, update }` in durable
+   storage under `(tenantId, runId, toolCallId)`, using the verified `run.run.tenantId` and
+   `run.run.runId` together with the framework's tool call ID. If a record exists for that tenant,
+   run and tool call, use it as it is.
+2. Save the `attemptHandle` under the same `(tenantId, runId, toolCallId)` key as soon as a result
+   carries one.
+
+Do not rebuild a saved update. If you load the resource again and put in its new `expectedVersion`,
+the update is a different one and answers `CONFLICT`.
+
+Agent frameworks repeat work on their own. An automatic retry of the same tool execution reuses
+`toolCallId`, so looking up `(tenantId, runId, toolCallId)` keeps it idempotent. Model-call retries
+such as `maxRetries` and `streamRetries` retry the model call itself: a regenerated model step can
+emit a new `toolCallId`, so keying on `toolCallId` alone does not prevent a fresh invocation ID from
+applying the change twice. Disable model-step retries around mutating tools, or key on a durable
+step key saved outside the model call. Create a new invocation ID only after `recover()` has
+answered `void`. `UNAVAILABLE` alone is never a reason to create one.
+
+### Retry or recover
+
+`UNAVAILABLE` from `update()` does not say whether the update committed. The result usually carries
+an `attemptHandle`. The lasting guarantee is that one invocation ends with either one receipt or
+one terminal void, never both.
+
+1. To complete the update, call `update()` again with the same invocation ID and the same update.
+   It commits, or it replays the earlier receipt.
+2. To give up, call `recover()` with the same invocation ID, the original update and the handle.
+   It returns the receipt if the update committed. Otherwise it records a void.
+
+Retry before you recover. A void is permanent: later calls with that invocation ID answer
+`OUTCOME_VOID`, and a new attempt needs a new ID. Without a handle, retrying is the only way to
+settle the invocation.
+
+| Recovery status | Meaning |
+| --- | --- |
+| `receipt` | The update committed. This is its receipt. |
+| `void` | The update did not commit and never will. |
+| `conflict` | The original does not match the attempt. Nothing was voided. |
+| `unknown` | The agent is not currently eligible in the tenant. Nothing was voided. |
+| `unavailable` | The handle belongs to another invocation, or the evidence could not be read. |
+
+A handle is sealed evidence for one invocation of one run. It works with `recover()` only and
+grants nothing.
+
+### Concurrent calls
+
+An update makes one database attempt and is not retried automatically. When it races another
+transaction, it can answer `UNAVAILABLE` even though nothing is wrong. Contention on the rows that
+prove the agent's or owner's eligibility can have the same effect. An update that races `stop()` or
+the disabling of the agent, and loses, answers `REFUSED` if it already sees the change and
+`UNAVAILABLE` if it started before the change committed.
+
+| Race | If the first commits first | If the second commits first |
+| --- | --- | --- |
+| `start()` and the same `start()` | One run. One caller sees `APPLIED`, the other `ALREADY_APPLIED`. | The same. |
+| `stop()` and `update()` | Nothing is written. The racing update answers `REFUSED` or `UNAVAILABLE`, a retry answers `REFUSED`, and `recover()` returns `void`. | `stop()` waits. The update commits, and later new updates are refused. |
+| Disabling the agent and `update()` | Nothing is written. The racing update answers `REFUSED` or `UNAVAILABLE`. `recover()` returns `unknown` until the agent is eligible again. | The change waits until the update commits. Later new updates are refused, and the committed one still replays. |
+| `recover()` and `update()` | The void stands. The racing update answers `UNAVAILABLE`, and a retry answers `OUTCOME_VOID`. | `recover()` waits and returns the receipt. |
+
+## Recording the run with your job
+
+`recordBinding` runs inside the `start()` transaction, so the run and your own record of it commit
+together. It runs for new and replayed starts, and can run again when the transaction is retried.
+Use only the transaction it receives.
+
+The owner, idempotency key and mandate of a job must never change. Save the full mandate, with its
+`expiresAt`, before the first `start()`, and always start from the saved copy.
+
+In this recipe a job is bound to one run for good. Its primary key leaves the restore epoch out, so
+a job cannot obtain a second run in a later epoch.
+
+```sql
+CREATE TABLE agent_job (
+  tenant_id    text NOT NULL,
+  job_id       text NOT NULL,
+  owner_type   text NOT NULL,
+  owner_id     text NOT NULL,
+  mandate      jsonb NOT NULL,
+  cancelled_at timestamptz,
+  PRIMARY KEY (tenant_id, job_id)
+);
+CREATE TABLE agent_job_binding (
+  tenant_id     text NOT NULL,
+  job_id        text NOT NULL,
+  restore_epoch text NOT NULL,
+  audience      text NOT NULL,
+  run_id        text NOT NULL,
+  PRIMARY KEY (tenant_id, job_id),
+  FOREIGN KEY (tenant_id, job_id) REFERENCES agent_job (tenant_id, job_id),
+  CONSTRAINT agent_job_binding_run UNIQUE (tenant_id, run_id)
+);
+```
+
+```ts
+import { AgentRunBindingConflictError, type AgentRunBinding } from "@rolebook/sharing/agent-runs";
+import type { SerializablePostgresTransaction } from "@rolebook/sharing-postgres";
+
+// The mandate's `idempotencyKey` is the job ID.
+export async function recordBinding(
+  tx: SerializablePostgresTransaction,
+  { owner, idempotencyKey: jobId, run }: AgentRunBinding,
+) {
+  const { tenantId, actor } = owner;
+  const job = await tx.query(
+    `SELECT cancelled_at FROM agent_job
+       WHERE tenant_id = $1 AND job_id = $2 AND owner_type = $3 AND owner_id = $4
+       FOR UPDATE`,
+    [tenantId, jobId, actor.type, actor.id],
+  );
+  const [found] = job.rows;
+  // The job does not exist or belongs to someone else.
+  if (!found) throw new AgentRunBindingConflictError();
+  const binding = await tx.query(
+    `SELECT run_id, restore_epoch, audience FROM agent_job_binding
+       WHERE tenant_id = $1 AND job_id = $2`,
+    [tenantId, jobId],
+  );
+  const [bound] = binding.rows;
+  if (bound) {
+    // A replay of the bound run succeeds, even if the job was cancelled since.
+    if (
+      bound.run_id === run.runId &&
+      bound.restore_epoch === run.restoreEpoch &&
+      bound.audience === run.audience
+    )
+      return;
+    throw new AgentRunBindingConflictError();
+  }
+  if (found.cancelled_at !== null) throw new AgentRunBindingConflictError();
+  try {
+    const inserted = await tx.query(
+      `INSERT INTO agent_job_binding (tenant_id, job_id, restore_epoch, audience, run_id)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (tenant_id, job_id) DO NOTHING`,
+      [tenantId, jobId, run.restoreEpoch, run.audience, run.runId],
+    );
+    if (inserted.rowCount !== 1) throw new AgentRunBindingConflictError();
+  } catch (error) {
+    const { code, constraint } = error as { code?: string; constraint?: string };
+    if (code === "23505" && constraint === "agent_job_binding_run")
+      throw new AgentRunBindingConflictError();
+    throw error;
+  }
+}
+```
+
+Convert only the `23505` error of that one constraint. Rethrow every other error unchanged, because
+the adapter retries serialization failures and deadlocks. `AgentRunBindingConflictError` rolls the
+start back and answers `CONFLICT` without a report.
+
+**Before you publish a credential** for the run, read the job again and check that `cancelled_at` is
+still `NULL`. A successful `start()` does not prove that the job is active, because a replay of the
+bound run succeeds after a cancellation too.
+
+**To cancel a job**, commit the cancellation first and then stop its run:
+
+1. Set `cancelled_at` in its own transaction and commit it.
+2. Read the job's `agent_job_binding` row, if there is one.
+3. Call `stop()` with the `AgentRunRef` from that row, also when its restore epoch is an earlier one.
+
+The row lock gives the two operations an order. If the cancellation commits first, a job without a
+binding never obtains one and its start answers `CONFLICT`. If a start locked the job first, the
+cancellation waits, so the new run is in the row you read next. If you stopped the run before
+committing the cancellation, a start could commit a new run in between.
+
+**After a crash**, repeat the interrupted step. Calling `start()` with the saved mandate has one of
+these results:
+
+| State of the job | Answer |
+| --- | --- |
+| Not bound, active | `APPLIED` with a new run |
+| Bound, active | `ALREADY_APPLIED` with the bound run |
+| Bound, then cancelled | `ALREADY_APPLIED` with the bound run, which is stopped or about to be. Do not publish a credential. |
+| Cancelled before it was bound | `CONFLICT` |
+
+Repeating the cancellation is safe, and `stop()` succeeds for a run that is already stopped.
+
+## After a database restore
+
+Each run belongs to the restore epoch in which it was issued. After you restore the database and
+move the service to a new epoch:
+
+- `bind()` answers `UNAVAILABLE` for a run from an earlier epoch. Its credential cannot become valid
+  again. A `BoundRun` from before the restore answers `UNAVAILABLE` too, and its `recover()` answers
+  `unavailable` without recording a void.
+- Without `recordBinding`, `start()` with a saved mandate looks for a run in the new epoch only. It
+  answers `APPLIED` with a new run ID if the mandate still passes a fresh issuance: it has not
+  expired, its lifetime is within `maxRunTtlMs`, the owner and agent are eligible, and the anchor is
+  current.
+- With the recipe above, a job whose binding survived the restore stays bound to its old run.
+  Starting it in the new epoch answers `CONFLICT`, and nothing is issued. To continue the work,
+  create a new job with a new job ID and mandate, and cancel the old one.
+- The owner can still `stop()` a run from an earlier epoch by its saved `AgentRunRef`.
+- Updates that the restore removed are gone, together with their receipts. An invocation ID in the
+  new run is new, so compare the resource's current version before you repeat earlier work.
+
+Issue a new credential for every new run.
+
+## Reserved keys and rollout
+
+Runs and invocations are stored under idempotency keys of the form `agrun.v1.` followed by 64
+lowercase hexadecimal characters. That is the format issued today. The same form with any other
+positive version number, `agrun.v<n>.`, is reserved for later formats. The whole reserved set is
+`/^agrun\.v[1-9][0-9]*\.[0-9a-f]{64}$/`. The generic interfaces refuse every key in it:
+
+| Interface | Answer |
+| --- | --- |
+| `issueRoot()` and `issueChild()`, in process or over HTTP | `INVALID_REQUEST` |
+| Delegated protected and managed writes | `DelegatedWriteError` with code `REFUSED` and no attempt handle |
+| `createDelegatedAttemptSealer()` | `null` |
+| `createPostgresProtectedWriteReceipts().forScope().lookup()` | Rejects with `TypeError` |
+
+Do not generate application keys in this form, whatever the version number. If you already have, change them before you upgrade.
+
+Older versions do not refuse these keys. Before you start the first run, upgrade every process that
+uses the same database to `@rolebook/sharing` 2.1.0 or later and the matching
+`@rolebook/sharing-postgres`. This includes processes that never use agent runs but serve
+`ProtectedWriteReceipts.lookup()` or the generic delegated routes. Otherwise an older process could
+return the receipt of a run's update, or issue a grant under a reserved key. With an older
+`@rolebook/sharing`, `agentRunAuthority()` throws
+`TypeError: agentRunAuthority requires @rolebook/sharing >= 2.1.0`.
+
+## Exports
+
+### `createAgentRuns`
+
+```ts api="@rolebook/sharing/agent-runs"
+function createAgentRuns<Tx, Credential, Receipt>(options: AgentRunsOptions<Tx, Credential, Receipt>): AgentRuns<Credential, Receipt>;
+```
+
+Builds the facade from trusted configuration. Throws `TypeError` when it is misconfigured.
+
+### `AgentRunsOptions`
+
+```ts api="@rolebook/sharing/agent-runs"
+interface AgentRunsOptions<Tx, Credential, Receipt> {
+  readonly authority: AgentRunAuthority<Tx, Receipt>;
+  readonly verifyRun: (credential: Credential) => VerifiedRun | undefined | Promise<VerifiedRun | undefined>;
+  readonly maxRunTtlMs: number;
+  readonly recordBinding?: (tx: Tx, binding: AgentRunBinding) => Promise<void>;
+  readonly onInternalError?: (error: unknown) => void;
+}
+```
+
+`maxRunTtlMs` is the longest lifetime, in milliseconds, of a newly started run.
+
+### `AgentRuns`
+
+```ts api="@rolebook/sharing/agent-runs"
+interface AgentRuns<Credential, Receipt> {
+  start(owner: TenantContext, mandate: TaskMandate): Promise<StartRunResult>;
+  bind(credential: Credential): Promise<BindRunResult<Receipt>>;
+  stop(owner: TenantContext, run: AgentRunRef): Promise<StopRunResult>;
+}
+```
+
+`owner` is always the authenticated owner from trusted server context. Only the owner who started a run can stop it.
+
+### `TaskMandate`
+
+```ts api="@rolebook/sharing/agent-runs"
+interface TaskMandate {
+  readonly agent: ResourceRef;
+  readonly anchor: DelegationAnchor;
+  readonly operations: readonly AgentRunOperation[];
+  readonly expiresAt: number;
+  readonly idempotencyKey: string;
+}
+```
+
+`expiresAt` is in epoch milliseconds. `anchor` names the resource, its live incarnation and whether its descendants are included.
+
+### `AgentRunOperation`
+
+```ts api="@rolebook/sharing/agent-runs"
+interface AgentRunOperation {
+  readonly profile: "check" | "managed.update";
+  readonly permission: string;
+  readonly fields: {
+    readonly resourceWide: boolean;
+    readonly exact?: readonly string[];
+  };
+}
+```
+
+### `AgentRunRef`
+
+```ts api="@rolebook/sharing/agent-runs"
+interface AgentRunRef {
+  readonly tenantId: string;
+  readonly audience: string;
+  readonly runId: string;
+  readonly restoreEpoch: string;
+}
+```
+
+Names a run. It is not a credential.
+
+### `VerifiedRun`
+
+```ts api="@rolebook/sharing/agent-runs"
+interface VerifiedRun extends AgentRunRef {
+  readonly agent: ResourceRef;
+}
+```
+
+The provenance that `verifyRun` establishes. See [Verify the run credential](#verify-the-run-credential).
+
+### `AgentRunFailureCode`
+
+```ts api="@rolebook/sharing/agent-runs"
+type AgentRunFailureCode = "INVALID_REQUEST" | "REFUSED" | "CONFLICT" | "UNAVAILABLE";
+```
+
+### `StartRunResult`
+
+```ts api="@rolebook/sharing/agent-runs"
+type StartRunResult = {
+  readonly ok: true;
+  readonly code: "APPLIED" | "ALREADY_APPLIED";
+  readonly run: AgentRunRef;
+} | {
+  readonly ok: false;
+  readonly code: AgentRunFailureCode;
+};
+```
+
+### `BindRunResult`
+
+```ts api="@rolebook/sharing/agent-runs"
+type BindRunResult<Receipt> = {
+  readonly ok: true;
+  readonly run: BoundRun<Receipt>;
+} | {
+  readonly ok: false;
+  readonly code: "REFUSED" | "UNAVAILABLE";
+};
+```
+
+### `StopRunResult`
+
+```ts api="@rolebook/sharing/agent-runs"
+type StopRunResult = {
+  readonly ok: true;
+  readonly code: "APPLIED";
+} | {
+  readonly ok: false;
+  readonly code: "INVALID_REQUEST" | "REFUSED" | "UNAVAILABLE";
+};
+```
+
+Stopping a run that is already stopped also answers `APPLIED`.
+
+### `BoundRun`
+
+```ts api="@rolebook/sharing/agent-runs"
+interface BoundRun<Receipt> {
+  readonly run: VerifiedRun;
+  check(request: RunCheck): Promise<RunDecision>;
+  update(invocationId: string, input: RunUpdate): Promise<RunUpdateResult<Receipt>>;
+  recover(invocationId: string, original: RunUpdate, handle: RunAttemptHandle): Promise<RunRecovery<Receipt>>;
+}
+```
+
+A run bound to its verified agent.
+
+### `RunCheck`
+
+```ts api="@rolebook/sharing/agent-runs"
+interface RunCheck {
+  readonly resource: ResourceRef;
+  readonly permission: string;
+  readonly field?: string;
+}
+```
+
+### `RunDecision`
+
+```ts api="@rolebook/sharing/agent-runs"
+type RunDecision = {
+  readonly allowed: true;
+  readonly code: "ALLOWED";
+} | {
+  readonly allowed: false;
+  readonly code: "REFUSED" | "UNAVAILABLE";
+};
+```
+
+### `RunUpdate`
+
+```ts api="@rolebook/sharing/agent-runs"
+interface RunUpdate {
+  readonly resource: ResourceRef;
+  readonly action: string;
+  readonly incarnationId: string;
+  readonly expectedVersion: string;
+  readonly postVersion: string;
+  readonly patch: Readonly<Record<string, string | boolean | number | null>>;
+}
+```
+
+One [managed update](/docs/sharing-postgres/api#managedupdateintent) without an idempotency key. The invocation ID takes its place.
+
+### `RunUpdateResult`
+
+```ts api="@rolebook/sharing/agent-runs"
+type RunUpdateResult<Receipt> = {
+  readonly ok: true;
+  readonly status: "committed" | "replayed";
+  readonly receipt: Receipt;
+  readonly attemptHandle?: RunAttemptHandle;
+} | {
+  readonly ok: false;
+  readonly code: AgentRunFailureCode | "OUTCOME_VOID";
+  readonly attemptHandle?: RunAttemptHandle;
+};
+```
+
+### `RunAttemptHandle`
+
+```ts api="@rolebook/sharing/agent-runs"
+type RunAttemptHandle = string & {
+  readonly [runAttempt]: true;
+};
+```
+
+An opaque string for `recover()`. At most 21,903 characters.
+
+### `RunRecovery`
+
+```ts api="@rolebook/sharing/agent-runs"
+type RunRecovery<Receipt> = {
+  readonly status: "receipt";
+  readonly receipt: Receipt;
+} | {
+  readonly status: "void" | "conflict" | "unknown" | "unavailable";
+};
+```
+
+### `AgentRunBinding`
+
+```ts api="@rolebook/sharing/agent-runs"
+interface AgentRunBinding {
+  readonly owner: TenantContext;
+  readonly idempotencyKey: string;
+  readonly run: AgentRunRef;
+}
+```
+
+What `recordBinding` receives.
+
+### `AgentRunBindingConflictError`
+
+```ts api="@rolebook/sharing/agent-runs"
+class AgentRunBindingConflictError extends Error {
+  constructor();
+}
+```
+
+Throw it from `recordBinding` to roll the start back with `CONFLICT`. It takes no arguments and never carries a cause.
+
+### `AgentRunAuthority`
+
+```ts api="@rolebook/sharing/agent-runs"
+interface AgentRunAuthority<Tx, Receipt> {
+  readonly dispatch: DelegatedDispatchOptions<Tx>;
+  readonly resourceType: string;
+  readonly authorityEpoch: string;
+  admitRestoreEpoch(tenantId: string): Promise<AdmittedRestoreEpochGate | null>;
+  writer(scope: AgentRunAttemptScope): {
+    withManagedUpdate(update: RunUpdate): Promise<{
+      readonly status: "committed" | "replayed";
+      readonly receipt: Receipt;
+      readonly attemptHandle?: DelegatedAttemptHandle;
+    }>;
+    resolveOutcomeForIntent(token: DelegatedAttemptHandle, update: RunUpdate | undefined): Promise<ResolvedOutcome>;
+  };
+  sealAttempt(scope: AgentRunAttemptScope, token: DelegatedAttemptHandle): string | undefined;
+  openAttempt(scope: AgentRunAttemptScope, handle: string): DelegatedAttemptHandle | undefined;
+}
+```
+
+The storage port. `agentRunAuthority()` of a first-party adapter returns it. Applications do not implement it.
+
+### `AgentRunAttemptScope`
+
+```ts api="@rolebook/sharing/agent-runs"
+interface AgentRunAttemptScope {
+  readonly tenantId: string;
+  readonly actor: ResourceRef;
+  readonly representedSubject: ResourceRef;
+  readonly audience: string;
+  readonly runId: string;
+  readonly restoreEpoch: string;
+  readonly invocationId: string;
+}
+```
+
+Everything one invocation is bound to. Part of the storage port.

@@ -6,8 +6,12 @@ import {
 	createDelegationGrantModel,
 	createMemoryDelegationGrantStore,
 	checkDelegated,
+	createDelegatedAttemptSealer,
+	generateListingCursorKey,
+	type DelegatedAttemptHandle,
 	type DelegationGrantSession,
 } from "@rolebook/sharing";
+import { createAgentRunAttemptRuntime } from "@rolebook/sharing/internal/delegation";
 import cases from "../../http/tests/fixtures/delegated-wire.json";
 import { createSharingCore } from "../src/core.js";
 import { createDelegatedDispatch } from "../src/index.js";
@@ -183,4 +187,157 @@ test("authenticated delegated dispatch loads only trusted transaction facts and 
 	}
 	await Bun.sleep(0);
 	expect(errors).toHaveLength(17);
+});
+
+test("reserved agent-run keys are refused over HTTP before any grant or receipt access", async () => {
+	const service = createDelegationGrantService({
+		receivingAudience: "app",
+		registry: createDelegationFactRegistry({ version: "wire", entries: [] }),
+		model: createDelegationGrantModel({
+			delegableOperations: [{ profile: "check", permission: "doc:read" }],
+		}),
+	});
+	const policy = definePolicy({
+		resources: { doc: { actions: ["read"] } },
+		roles: { reader: { scope: "doc", rules: [{ effect: "allow", permission: "doc:read" }] } },
+	});
+	const memory = createMemoryDelegationGrantStore(() => 5);
+	const calls: string[] = [];
+	const handler = handlerFor(createFixture(), {
+		delegatedDispatch: createDelegatedDispatch<DelegationGrantSession>({
+			service,
+			adapter: { checkDelegatedStrict: () => Promise.reject(new Error("unused")) },
+			transaction: memory.transaction,
+			grantSession: async (tx) => {
+				const { readWrite, claimWrite, readGrant, lockGrants, insertGrant } = tx;
+				const recorded = (name: string, method: unknown) => ({
+					[name]: (...args: unknown[]) => {
+						calls.push(name);
+						return Reflect.apply(method as (...args: unknown[]) => unknown, tx, args);
+					},
+				});
+				return Object.assign(
+					tx,
+					...Object.entries({ readWrite, claimWrite, readGrant, lockGrants, insertGrant }).map(
+						([name, method]) => recorded(name, method),
+					),
+				);
+			},
+			loadIssue: async () => ({
+				policy,
+				eligible: async () => true,
+				resolveAnchor: async () => ({ incarnationId: "i" }),
+			}),
+			loadPolicy: async () => policy,
+			loadCheck: async () => undefined,
+			protectedWriter: () => ({ resolveOutcomeForIntent: async () => ({ status: "unknown" }) }),
+		}),
+	});
+	const issue = async (op: string, body: unknown) => {
+		const response = await post(handler, "owner", `sharing.delegated.${op}`, body);
+		expect(response.status).toBe(200);
+		return response.json();
+	};
+	const root = { ...cases.issueRoot.request, delegate: viewer };
+	const child = { ...cases.issueChild.request, parentGrantId: "g", delegate: editor };
+	const reserved = `agrun.v1.${"0a".repeat(32)}`;
+	for (const [op, body] of [
+		["issueRoot", root],
+		["issueChild", child],
+	] as const)
+		expect(await issue(op, { ...body, idempotencyKey: reserved })).toEqual({
+			ok: false,
+			code: "INVALID_REQUEST",
+		});
+	expect(calls).toEqual([]);
+	expect(memory.auditEvents()).toEqual([]);
+	// Only the exact reserved shape is refused.
+	expect(await issue("issueRoot", { ...root, idempotencyKey: `${reserved}0` })).toMatchObject({
+		code: "APPLIED",
+	});
+	expect(calls).toEqual(expect.arrayContaining(["readWrite", "claimWrite", "insertGrant"]));
+});
+
+test("HTTP recovery opens neither an agent-run handle nor its inner token", async () => {
+	const key = generateListingCursorKey();
+	const authority = { application: "app", environment: "test", tenant: TENANT, authoritySet: "a" };
+	const epoch = "epoch-1";
+	const source = {
+		admitLease: async () => ({
+			authority,
+			restoreEpoch: epoch,
+			epochSequence: "1",
+			generation: "1",
+			observedAtMs: 0,
+			expiresAtMs: 253402300799999,
+		}),
+	};
+	const sealer = createDelegatedAttemptSealer({ key, source, authority, now: Date.now });
+	const runtime = createAgentRunAttemptRuntime({ ...authority, key, source, now: Date.now });
+	const scope = {
+		tenantId: TENANT,
+		actor: owner,
+		representedSubject: viewer,
+		audience: "app",
+		runId: "run-1",
+		restoreEpoch: epoch,
+		invocationId: "turn-1",
+	};
+	const intent = { doc: "d" };
+	const invocation = runtime.forInvocation(scope);
+	const inner = (await invocation.prepare(epoch, intent)).token;
+	const handle = runtime.sealAttempt(scope, inner);
+	if (!handle) throw new Error("Missing agent-run handle");
+	expect(await invocation.open(inner)).not.toBeNull();
+	const generic = await sealer.issue(
+		{
+			tenantId: TENANT,
+			actor: owner,
+			representedSubject: viewer,
+			profile: "managed.update",
+			idempotencyKey: "generic",
+		},
+		intent,
+	);
+	if (!generic) throw new Error("Missing generic handle");
+
+	const journalReads: string[] = [];
+	const unused = () => Promise.reject(new Error("unused"));
+	const handler = handlerFor(createFixture(), {
+		delegatedDispatch: createDelegatedDispatch<DelegationGrantSession>({
+			service: createDelegationGrantService({
+				receivingAudience: "app",
+				registry: createDelegationFactRegistry({ version: "wire", entries: [] }),
+				model: createDelegationGrantModel({
+					delegableOperations: [{ profile: "check", permission: "doc:read" }],
+				}),
+			}),
+			adapter: { checkDelegatedStrict: unused },
+			transaction: unused,
+			grantSession: unused,
+			loadIssue: unused,
+			loadPolicy: unused,
+			loadCheck: unused,
+			protectedWriter: (context) => ({
+				resolveOutcomeForIntent: async (token) => {
+					const opened = await sealer.open(token as DelegatedAttemptHandle, context);
+					if (!opened) return { status: "unavailable" };
+					journalReads.push(opened.handle.identity.idempotencyKey);
+					return { status: "void" };
+				},
+			}),
+		}),
+	});
+	const resolve = async (attemptHandle: string) => {
+		const body = { attemptHandle, intent };
+		const response = await post(handler, "owner", "sharing.delegated.resolveOutcome", body);
+		expect(response.status).toBe(200);
+		return response.json();
+	};
+	expect(await resolve(handle)).toEqual({ status: "unavailable" });
+	expect(await resolve(inner)).toEqual({ status: "unavailable" });
+	expect(journalReads).toEqual([]);
+	// The same route does settle a generic attempt, so the refusals above are about the key.
+	expect(await resolve(generic)).toEqual({ status: "void" });
+	expect(journalReads).toEqual(["generic"]);
 });
