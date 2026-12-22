@@ -7,6 +7,8 @@ import {
 	apiGet,
 	cleanEnv,
 	ghGraphqlRead,
+	isAmbiguousMergeError,
+	isFetchRateLimit,
 	isGhNotFound,
 	isGhRateLimit,
 	isTransientCommandError,
@@ -389,6 +391,39 @@ test("classify transient vs permanent gh and git command failures strictly", () 
 	expect(isTransientCommandError("gh", err({ status: 1, stderr: "tls handshake timeout" }))).toBe(
 		true,
 	);
+	expect(
+		isTransientCommandError(
+			"gh",
+			err({ status: 1, stderr: 'non-200 OK status code: 502 Bad Gateway body: ""' }),
+		),
+	).toBe(true);
+	expect(
+		isTransientCommandError(
+			"gh",
+			err({ status: 1, stderr: 'Post "https://api.github.com/graphql": EOF\n' }),
+		),
+	).toBe(true);
+	expect(
+		isTransientCommandError(
+			"gh",
+			err({ status: 1, stderr: 'Get "https://api.github.com/repos/a/b": EOF\n' }),
+		),
+	).toBe(true);
+	expect(
+		isTransientCommandError(
+			"gh",
+			err({
+				status: 1,
+				stderr: "HTTP/2 stream 1 was not closed cleanly: INTERNAL_ERROR (err 2)",
+			}),
+		),
+	).toBe(true);
+	expect(
+		isTransientCommandError(
+			"gh",
+			err({ status: 1, stderr: "Client.Timeout exceeded while awaiting headers" }),
+		),
+	).toBe(true);
 	// gh non-transient cases (negative-first exclusions, wrong exit codes, spawn errors, URLs)
 	for (const sample of [
 		{ code: "ENOENT", status: null, stderr: "error connecting to api.github.com" },
@@ -401,7 +436,12 @@ test("classify transient vs permanent gh and git command failures strictly", () 
 		{ status: 1, stderr: "gh: HTTP 403 rate limit exceeded" },
 		{ status: 1, stderr: "gh: HTTP 429 API rate limit exceeded" },
 		{ status: 1, stderr: "gh: HTTP 422 timeout field invalid" },
+		{ status: 1, stderr: 'non-200 OK status code: 403 Forbidden body: "EOF"' },
 		{ status: 1, stderr: "GraphQL: timeout talking to backend" },
+		{ status: 1, stderr: "gh: GraphQL: timeout talking to backend" },
+		{ status: 1, stderr: "GraphQL: Something went wrong while executing your query" },
+		{ status: 1, stderr: "gh: bad input: eof token" },
+		{ status: 1, stderr: "http2: GOAWAY ENHANCE_YOUR_CALM" },
 		{ status: 1, stderr: "x509: certificate signed by unknown authority" },
 		{ status: 1, stderr: "tls: failed to verify certificate" },
 		{ status: 1, stderr: "gh: Bad Request https://api.github.com/actions/runs/5021234" },
@@ -409,34 +449,71 @@ test("classify transient vs permanent gh and git command failures strictly", () 
 	])
 		expect(isTransientCommandError("gh", err(sample))).toBe(false);
 	// git exit 128: transient vs permanent
-	expect(
-		isTransientCommandError(
-			"git",
-			err({
-				status: 128,
-				stderr:
-					"fatal: unable to access 'https://github.com/a/b.git/': Could not resolve host: github.com",
-			}),
-		),
-	).toBe(true);
-	expect(
-		isTransientCommandError(
-			"git",
-			err({
-				status: 128,
-				stderr:
-					"fatal: unable to access 'https://github.com/a/b.git/': Failed to connect to github.com port 443: Connection timed out",
-			}),
-		),
-	).toBe(true);
+	for (const stderr of [
+		"fatal: unable to access 'https://github.com/a/b.git/': Could not resolve host: github.com",
+		"fatal: unable to access 'https://github.com/a/b.git/': Failed to connect to github.com port 443: Connection timed out",
+		"fatal: unable to access 'https://github.com/a/b.git/': Empty reply from server",
+		"fatal: unable to access 'https://github.com/a/b.git/': LibreSSL SSL_ERROR_SYSCALL in connection to github.com:443",
+		"error: RPC failed; HTTP 502 curl 22 The requested URL returned error: 502",
+		"error: RPC failed; curl 56 Recv failure: Connection reset by peer",
+		"fatal: unable to access 'https://github.com/a/b.git/': Operation too slow. Less than 1 bytes/sec transferred the last 60 seconds",
+	])
+		expect(isTransientCommandError("git", err({ status: 128, stderr }))).toBe(true);
 	for (const stderr of [
 		"fatal: repository 'https://github.com/a/b.git/' not found",
 		"fatal: bad revision 'deadbeef'",
 		"fatal: Authentication failed for 'https://github.com/a/b.git/'",
 		"fatal: unable to access 'https://github.com/a/b.git/': SSL certificate problem: self-signed certificate",
+		"error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403",
+		"error: RPC failed; curl 35",
+		"error: RPC failed; curl 23 Failed writing body\nfatal: the remote end hung up unexpectedly",
+		"error: RPC failed; curl 23 Failed writing body\nfatal: early EOF",
 	])
 		expect(isTransientCommandError("git", err({ status: 128, stderr }))).toBe(false);
+	// Merge-only ambiguous classifier
+	expect(
+		isAmbiguousMergeError(err({ status: 1, stderr: "error connecting to api.github.com\n" })),
+	).toBe(true);
+	expect(
+		isAmbiguousMergeError(
+			err({
+				status: 1,
+				stderr: "GraphQL: Something went wrong while executing your query on MergePullRequest",
+			}),
+		),
+	).toBe(true);
+	expect(
+		isAmbiguousMergeError(
+			err({
+				status: 1,
+				stderr: "gh: GraphQL: Something went wrong while executing your query",
+			}),
+		),
+	).toBe(true);
+	for (const sample of [
+		null,
+		{
+			code: "ENOENT",
+			status: null,
+			stderr: "GraphQL: Something went wrong while executing your query",
+		},
+		{ status: 4, stderr: "GraphQL: Something went wrong while executing your query" },
+		{ status: 1, stderr: "" },
+		{ status: 1, stderr: "gh: GraphQL: Pull request is not mergeable" },
+		{
+			status: 1,
+			stderr: "gh: GraphQL: Something went wrong while executing your query (HTTP 403)",
+		},
+		{
+			status: 1,
+			stderr: "gh: GraphQL: Something went wrong while executing your query rate limit",
+		},
+	])
+		expect(isAmbiguousMergeError(sample === null ? null : err(sample))).toBe(false);
 	// Helpers
+	expect(isFetchRateLimit(Object.assign(new Error("429"), { status: 429 }))).toBe(true);
+	expect(isFetchRateLimit(Object.assign(new Error("503"), { status: 503 }))).toBe(false);
+	expect(isFetchRateLimit(null)).toBe(false);
 	expect(isGhNotFound(err({ status: 1, stderr: "gh: Not Found (HTTP 404)" }))).toBe(true);
 	expect(isGhNotFound(err({ status: 1, stderr: "gh: HTTP 502" }))).toBe(false);
 	expect(isGhNotFound(err({ status: 4, stderr: "gh: Not Found (HTTP 404)" }))).toBe(false);
@@ -444,10 +521,21 @@ test("classify transient vs permanent gh and git command failures strictly", () 
 		true,
 	);
 	expect(isGhRateLimit(err({ status: 1, stderr: "gh: Not Found (HTTP 404)" }))).toBe(false);
-	const env = cleanEnv({ GH_DEBUG: "api", DEBUG: "1", CLICOLOR_FORCE: "1", KEEP: "yes" });
+	const env = cleanEnv({
+		GH_DEBUG: "api",
+		DEBUG: "1",
+		CLICOLOR_FORCE: "1",
+		LC_ALL: "fr_FR.UTF-8",
+		KEEP: "yes",
+	});
 	expect(env.GH_DEBUG).toBeUndefined();
 	expect(env.DEBUG).toBeUndefined();
 	expect(env.CLICOLOR_FORCE).toBeUndefined();
+	expect(env.LC_ALL).toBeUndefined();
+	expect(env.LC_MESSAGES).toBe("C");
+	expect(env.LANGUAGE).toBe("C");
+	expect(env.GIT_HTTP_LOW_SPEED_LIMIT).toBe("1");
+	expect(env.GIT_HTTP_LOW_SPEED_TIME).toBe("60");
 	expect(env.KEEP).toBe("yes");
 	expect(env.GH_PROMPT_DISABLED).toBe("1");
 	expect(env.GIT_TERMINAL_PROMPT).toBe("0");

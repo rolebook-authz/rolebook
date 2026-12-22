@@ -12,7 +12,18 @@ import { join } from "node:path";
 import { publishRelease, type ReleasePlan } from "../../.github/scripts/npm-publish";
 import { loadReleasePlan, prepareRelease } from "../../.github/scripts/release-plan";
 import { audit, baseline, checkOutput, docsDigest } from "./audit";
-import { apiGet, apiGetRaw, gh, git, gitRead, head, run, scan, system } from "./io";
+import {
+	apiGet,
+	apiGetRaw,
+	gh,
+	git,
+	gitRead,
+	head,
+	isFetchRateLimit,
+	run,
+	scan,
+	system,
+} from "./io";
 import {
 	core,
 	checkRun,
@@ -313,12 +324,13 @@ async function promoteSite(
 			try {
 				run(dir, ["bun", "scripts/check-discovery.ts", "--live"], ci);
 				run(dir, ["bun", "run", "test:release"], { ...ci, BASE_URL: "https://rolebook.dev" });
-				const fingerprint = await audit(output);
+				const fingerprint = await audit(output, deadline);
 				run(source, ["bun", "run", "verify:release-content"]);
 				verifiedFingerprint = fingerprint;
 				break;
 			} catch (error) {
-				if ((error as { code?: unknown } | null)?.code === "ENOENT") throw error;
+				if ((error as { code?: unknown } | null)?.code === "ENOENT" || isFetchRateLimit(error))
+					throw error;
 				lastError = error;
 				console.warn(String(error));
 			}

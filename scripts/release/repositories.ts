@@ -9,6 +9,7 @@ import {
 	git,
 	gitRead,
 	head,
+	isAmbiguousMergeError,
 	isTransientCommandError,
 	remote,
 	scan,
@@ -19,6 +20,8 @@ import { core, inventoryPath, requireSha, website } from "./policy";
 export function clone(tmp: string, repo: string, sha: string) {
 	const dir = join(tmp, repo.slice(repo.indexOf("/") + 1));
 	gitRead(tmp, "clone", ["--quiet", "--no-checkout", remote(repo), dir], {
+		timeoutMs: 180_000,
+		killSignal: "SIGTERM",
 		onRetry: () => rmSync(dir, { recursive: true, force: true }),
 	});
 	if (git(dir, "remote", "get-url", "--push", "--all", "origin") !== remote(repo))
@@ -28,8 +31,8 @@ export function clone(tmp: string, repo: string, sha: string) {
 	return dir;
 }
 
-export function unchanged(repo: string, sha: string) {
-	if (head(repo) !== sha)
+export function unchanged(repo: string, sha: string, deadline?: number) {
+	if (head(repo, deadline) !== sha)
 		throw new Error(`${repo} main moved. Review the new base before continuing.`);
 }
 
@@ -213,8 +216,24 @@ export async function propose(
 	let mergeSubmitted = false;
 	let mergeDeadline = 0;
 	let mergeError: unknown;
+	const mergeTimeoutError = (cause?: unknown) =>
+		mergeError ??
+		new Error(
+			`Merge confirmation timed out at ${url}. Resume after verifying merge state.`,
+			cause === undefined ? undefined : { cause },
+		);
 	while (system.now() < deadline) {
-		const pr: Pull = JSON.parse(ghPrRead("view", [url, "--json", fields], { deadline }));
+		if (mergeSubmitted && mergeDeadline <= system.now()) throw mergeTimeoutError();
+		let prRaw: string;
+		try {
+			prRaw = ghPrRead("view", [url, "--json", fields], {
+				deadline: mergeSubmitted ? mergeDeadline : deadline,
+			});
+		} catch (error) {
+			if (mergeSubmitted && isTransientCommandError("gh", error)) throw mergeTimeoutError(error);
+			throw error;
+		}
+		const pr: Pull = JSON.parse(prRaw);
 		if (
 			pr.headRefOid !== commit ||
 			(!(mergeSubmitted && pr.state === "OPEN") && pr.baseRefOid !== base) ||
@@ -239,12 +258,7 @@ export async function propose(
 		if (mergeSubmitted) {
 			if (pr.state === "CLOSED") throw mergeError ?? new Error(`Review required at ${url}`);
 			const remaining = mergeDeadline - system.now();
-			if (remaining <= 0)
-				throw (
-					mergeError ??
-					new Error(`Merge confirmation timed out at ${url}. Resume after verifying merge state.`)
-				);
-			await system.delay(Math.min(5000, remaining));
+			if (remaining > 0) await system.delay(Math.min(5000, remaining));
 			continue;
 		}
 		if (
@@ -258,7 +272,6 @@ export async function propose(
 			ready(pr) &&
 			reviewed(discussion(repo, url, deadline), commit, pr.reviewDecision === "APPROVED")
 		) {
-			unchanged(repo, base);
 			if (repo === core) {
 				const checks: { name: string; bucket: string }[] = JSON.parse(
 					ghPrRead("checks", [url, "--required", "--json", "name,bucket"], { deadline }),
@@ -270,6 +283,7 @@ export async function propose(
 				)
 					throw new Error("Required checks missing");
 			}
+			unchanged(repo, base, deadline);
 			try {
 				commandCaptured(
 					process.cwd(),
@@ -280,7 +294,7 @@ export async function propose(
 				mergeSubmitted = true;
 				mergeDeadline = Math.min(deadline, system.now() + 3 * 60 * 1000);
 			} catch (error) {
-				if (!isTransientCommandError("gh", error)) throw error;
+				if (!isAmbiguousMergeError(error)) throw error;
 				mergeSubmitted = true;
 				mergeError = error;
 				mergeDeadline = Math.min(deadline, system.now() + 60_000);
@@ -289,6 +303,7 @@ export async function propose(
 		}
 		await system.delay(20000);
 	}
+	if (mergeSubmitted) throw mergeTimeoutError();
 	throw new Error(`Review or checks still pending. Resume after resolving ${url}`);
 }
 export function assertReviewed(sha: string) {
