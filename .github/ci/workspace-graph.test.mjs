@@ -243,10 +243,18 @@ test("shardPackages balances heavy suites across disjoint shards covering every 
 	assert.notEqual(alphaShard, betaShard);
 });
 
-function parseWorkflowShardMatrix(workflowText, jobId) {
-	const jobBlockPattern = new RegExp(`^  ${jobId}:\\n([\\s\\S]*?)(?=^  [a-z0-9-]+:|\\Z)`, "m");
+function workflowJob(workflowText, jobId) {
+	const jobBlockPattern = new RegExp(
+		`^  ${jobId}:\\n([\\s\\S]*?)(?=^  [a-z0-9-]+:|(?![\\s\\S]))`,
+		"m",
+	);
 	const block = workflowText.match(jobBlockPattern)?.[1];
 	assert.ok(block, `workflow must define job ${jobId}`);
+	return block;
+}
+
+function parseWorkflowShardMatrix(workflowText, jobId) {
+	const block = workflowJob(workflowText, jobId);
 	const matrixMatch = block.match(/^\s*shard:\s*\[([^\]]+)\]/m);
 	assert.ok(matrixMatch, `${jobId} must declare strategy.matrix.shard`);
 	const shards = matrixMatch[1]
@@ -343,6 +351,22 @@ test("committed CI workflow shards partition every discovered non-root workspace
 	const sqliteShard = nonPgShards.findIndex((shard) => shard.includes("@rolebook/sharing-sqlite"));
 	assert.notEqual(sharingShard, sqliteShard, "sharing and sharing-sqlite run in parallel shards");
 	assert.deepEqual(pgShards[0], ["@rolebook/sharing-postgres"]);
+	// File counts drive shard placement. Catch a move that would silently put the
+	// Better Auth suite back under the shorter timeout.
+	const betterAuthShard =
+		pgShards.findIndex((shard) => shard.includes("@rolebook/better-auth")) + 1;
+	assert.ok(betterAuthShard > 0);
+	assert.ok(
+		workflowJob(workflowText, "verify-workspaces-postgres").includes(
+			`timeout-minutes: \${{ matrix.shard == ${betterAuthShard} && 90 || 40 }}`,
+		),
+		"move the extended timeout with the Better Auth workspace",
+	);
+	assert.match(
+		workflowJob(workflowText, "verify-core"),
+		/timeout-minutes: .*'packages\/better-auth'\) && 90 \|\| 45/,
+		"package-only runs must also allow time for Better Auth",
+	);
 });
 
 test("committed Verify package aggregator script fails closed on missing, inconsistent, or failed inputs", () => {

@@ -57,7 +57,8 @@ jobs:
   verify-core:
     name: Verify core and packages
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
-    timeout-minutes: 45
+    # On a package-only run, Better Auth runs here instead of in the PostgreSQL matrix.
+    timeout-minutes: ${{ needs.affected.outputs.g6 != 'true' && needs.affected.outputs.full != 'true' && contains(fromJSON(needs.affected.outputs.selected), 'packages/better-auth') && 90 || 45 }}
     needs:
     - affected
     if: ${{ needs.affected.outputs.g15 == 'true' }}
@@ -233,7 +234,8 @@ jobs:
   verify-workspaces-postgres:
     name: Verify PostgreSQL workspaces (${{ matrix.shard }}/3)
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
-    timeout-minutes: 40
+    # Two runs hit 40 minutes while still verifying Better Auth. Keep its coverage run intact.
+    timeout-minutes: ${{ matrix.shard == 2 && 90 || 40 }}
     needs:
     - affected
     if: ${{ needs.affected.outputs.g6 == 'true' && needs.affected.outputs.g15 == 'true' }}
