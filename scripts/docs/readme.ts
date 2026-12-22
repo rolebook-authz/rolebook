@@ -21,7 +21,8 @@ function linkExists(link: string, text: string): boolean {
 	if (url.hostname === "checkout.invalid") {
 		file = resolve(repo, url.pathname.slice(1));
 	} else if (url.origin === "https://rolebook.dev") {
-		if (url.pathname === "/") return true;
+		// These marketing pages are built outside the public docs tree.
+		if (url.pathname === "/" || url.href === "https://rolebook.dev/sponsors") return true;
 		const route = url.pathname.replace(/\.md$/, "").replace(/\/$/, "");
 		if (!/^\/docs(?:\/|$)/.test(route) || route.endsWith("/index")) return false;
 		const page = join(repo, "docs/site", route.slice("/docs".length));

@@ -15,6 +15,8 @@
     <a href="https://rolebook.dev/docs">Docs</a>
     ·
     <a href="https://github.com/rolebook-authz/rolebook/issues">Issues</a>
+    ·
+    <a href="https://rolebook.dev/sponsors">Sponsor</a>
   </p>
 </div>
 
