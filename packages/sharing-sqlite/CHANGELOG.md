@@ -7,3 +7,108 @@
 - Verify bound membership on the current SQLite transaction before returning `not_found` or `group_owner` from resource initialization. A failed check rejects the operation and rolls back the transaction.
 - Updated dependencies
   - @rolebook/sharing@2.0.1
+
+## 2.0.0
+
+### Major Changes
+
+- The bun:sqlite executor (`createBunSqliteExecutor`) now runs only on a connection of its own, and stops instead of carrying on when it finds its transaction is not its own.
+
+  **Breaking.** Code that worked on 1.2.1 can now throw:
+
+  - **A connection object is no longer accepted.** `createBunSqliteExecutor(database)` throws the new `SqliteExecutorSourceError` (`code: "SQLITE_EXECUTOR_SOURCE"`) before running anything. Pass a path, `createBunSqliteExecutor("app.db")`, and Rolebook opens the file with bun:sqlite itself (WAL for a file, `synchronous = FULL`, foreign keys on), or pass a function that opens a new connection nothing else holds, `createBunSqliteExecutor(() => open())`, which better-sqlite3 and node:sqlite use through a small wrapper. Both return an executor with `close()`.
+  - Any other source that is neither a string nor a function (`null`, `undefined`, a number, a boolean), and a class passed in place of a function (`createBunSqliteExecutor(Database)`), throw `SqliteExecutorSourceError` with the same guidance. A factory that throws synchronously keeps its own error. A factory that returns a promise throws `SqliteExecutorSourceError` immediately. Rolebook observes the promise and closes a fresh connection it delivers.
+  - **The path form** accepts only a string with no leading or trailing whitespace; only the exact `":memory:"` opens an in-memory database. Empty and whitespace-only names, control characters, URIs (including `file::memory:`), network paths and other names starting with `:` throw the new `SqliteDatabasePathError` (`code: "SQLITE_DATABASE_PATH"`); a relative file name with a colon, such as `db:prod.sqlite`, reads as a URI scheme, so prefix it with `./`. Where bun:sqlite cannot be loaded it throws the new `BunSqliteUnavailableError`.
+  - **Options are closed lists**: `{ create }` for a path, `{ enableForeignKeys, allowBusyTimeout }` for a function. Any other key, an accessor, or a value that is not a boolean throws the new `SqliteExecutorOptionsError` (`code: "SQLITE_EXECUTOR_OPTIONS"`).
+  - **Values.** SQL must be a string, and values an array of strings, numbers, bigints, booleans, `null`s or `Uint8Array`s, read once into the executor's own copy before any check. A boolean is bound as the INTEGER `1` or `0` on every driver. Anything else (`undefined`, a `Date`, an `ArrayBuffer`, other typed arrays, objects of named parameters, holes, getters, a bigint outside the signed 64-bit range SQLite stores, a `Uint8Array` whose buffer is detached) throws the new `SqliteStatementInputError` (`code: "SQLITE_STATEMENT_INPUT"`) and nothing runs. `SqlValue` now includes `boolean`.
+  - `createBunSqliteExecutor` throws a `TypeError` for a connection whose `inTransaction` is not a boolean (for example node:sqlite before `isTransaction` existed).
+  - `query()` throws on transaction-control SQL (`BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`). `query()` and `transaction()` throw the new `SqliteForeignTransactionError` (`code: "SQLITE_FOREIGN_TRANSACTION"`) while the connection is in a transaction the executor did not begin, instead of joining it, and the executor is retired.
+  - Before each of its statements and before `COMMIT`, the executor checks that its transaction is still open. If other code ended it, the operation throws the new `SqliteTransactionEndedError` (`code: "SQLITE_TRANSACTION_ENDED"`), runs no further statement, `COMMIT` or `ROLLBACK`, and the executor is retired. Where 1.2.1 reported `SqliteCommitOutcomeUnknownError` for a transaction gone before `COMMIT`, this error is thrown instead.
+  - If SQLite rolls the transaction back by itself after one of the executor's statements fails, SQLite's error is thrown as before and the executor stays usable; a retry begins a new transaction.
+  - If the `ROLLBACK` after a failed operation fails, or leaves the connection in a transaction, the operation throws the new `SqliteCleanupFailedError` (`code: "SQLITE_CLEANUP_FAILED"`) and the executor is retired. 1.2.1 ignored the failed `ROLLBACK` and rethrew the operation's error.
+  - If reading the connection's transaction state throws or returns a non-boolean after creation, nothing more is sent and the executor is retired: the new `SqliteTransactionStateUnknownError` (`code: "SQLITE_TRANSACTION_STATE_UNKNOWN"`) when a call starts, before a statement or before `COMMIT`; `SqliteCleanupFailedError` after a failing statement or during cleanup; `SqliteCommitOutcomeUnknownError` after the executor's own `COMMIT` threw, the one case where an unknown commit outcome comes with a retired executor (reconcile the receipt through a new connection). Each carries the read's error in `readError`.
+  - A retired executor, any other executor on the same connection object, and their queued work reject with the new `SqliteExecutorRetiredError` (`code: "SQLITE_EXECUTOR_RETIRED"`), whose `retiredBy` is the error that retired it. A retired connection is never initialized again. `close()` still closes it.
+
+  The adapter rejects busy retries on terminal transaction errors. Cleanup failure and unexpected transaction end keep any operation error in the non-enumerable `originalError`. For an unknown commit outcome, `cause` holds the commit error or a `QueryUnavailableError` if a worker disappeared in flight or reported an unexpected open transaction after `COMMIT` returned. An unknown transaction state carries only the failed read in `readError`. `isRetryableBusyError()` now answers true only when it reaches the end of the `cause` chain within its bound of eight causes and finds no terminal error on the way; a chain the bound cuts short, or a cyclic one, is not retried even with a busy error at its top.
+
+  **Why.** On a connection shared with the application, other code could `COMMIT` or `ROLLBACK` a Rolebook transaction, or a statement of the application's could join it and be discarded with it, and the executor carried on or reported the operation's own answer after a rollback that never happened. Only the executor's own connection avoids that; its checks make a broken setup fail closed where they can see it, and they cannot see a `ROLLBACK` followed by a new `BEGIN` between two of them. The worker executor (`./bun-query`) keeps its pool and checks; it now reads values the same way, so it binds a boolean as `1` or `0` instead of refusing it, and refuses any other value with `SqliteStatementInputError`, copied at call time.
+
+  The worker pool rejects a filename with surrounding whitespace at construction with `QueryConfigurationError`. During startup, each worker verifies that SQLite opened the requested main file.
+
+  The worker pool discards a worker that reports failed snapshot cleanup or cannot confirm rollback after a known failure or timeout. The executor throws `SqliteCleanupFailedError` with the original error or timeout in `originalError`. This applies to ordinary transactions, protected work and failed read-only callbacks. Losing the worker before a setup or scoped statement reply can give `QUERY_UNAVAILABLE` without diagnostics. Ending a read-only lease after a successful callback can also give `QUERY_UNAVAILABLE`. None of these failures confirms a rollback or triggers an automatic retry.
+
+  If a worker sees an open transaction after `COMMIT` returns, it is discarded and the caller receives `SqliteCommitOutcomeUnknownError`. Check the receipt before retrying. A standalone write that reports `QUERY_UNAVAILABLE` may also have committed. Check its effect before repeating it.
+
+  **Migrating.** Replace `createBunSqliteExecutor(database)` with `createBunSqliteExecutor(path)` and keep `database` for the application's own statements. Move application statements that must commit with Sharing's rows into the transaction Rolebook hands out (`withLifecycleTransaction()`, `withImmediateTransaction()`), and retry application writes that fail with `SQLITE_BUSY`. Reconcile access changed while the connection was shared against the Sharing receipts and audit history.
+
+  Docs updated: the SQLite page's executor section (rule, forms, costs, values, checks, limits, migration), the API reference, the operations page's busy retry, the package README, and the SQLite references of the `rolebook-add-sharing` and `rolebook-custom-roles` skills.
+- The libSQL executor (`createLibsqlExecutor` from `@rolebook/sharing-sqlite/libsql`) now requires a client that nothing else uses. With a dedicated client, Rolebook rolls back only its own transactions. The executor cannot detect every transaction replacement on a shared client.
+
+  **Breaking.** Code that worked on 1.2.1 can now throw:
+
+  - **Use a local file-backed database.** The first operation checks the main database and refuses in-memory clients with a `TypeError` before application work. A local libSQL transaction takes its connection with it, so subsequent reads on another connection can see an empty database.
+  - **A client object is no longer accepted.** `createLibsqlExecutor(client)` throws `SqliteExecutorSourceError` (`code: "SQLITE_EXECUTOR_SOURCE"`) before running anything. Pass a function that creates a client nothing else holds, `createLibsqlExecutor(() => createClient({ url }))`; Rolebook calls it once. Use the same absolute file URL for this client and the application's client. A relative URL requires a fixed process working directory for both client lifetimes, including reconnects. The executor now has `close()`, which lets a running call finish, rejects queued and later calls, and closes the client, and its type is the new `OwnedLibsqlExecutor`. A function that returns something other than an object, or returns a promise, throws `SqliteExecutorSourceError` (a client the promise resolves to is closed); a remote client is still refused with a `TypeError`, and is now closed first.
+  - **Bare `query()` no longer uses `client.batch()`.** libSQL's batch runs `ROLLBACK` whenever its `BEGIN` is refused, which ended a transaction the application had opened on the same client. `query()` normally runs `BEGIN DEFERRED`, the schema read, the statement and `COMMIT` on the dedicated connection, one call at a time with the executor's other `BEGIN`s. A refused `BEGIN` sends no `ROLLBACK`.
+  - **A transaction already open on the client** (one the executor did not begin) makes `query()` and `transaction()` throw `SqliteForeignTransactionError` (`code: "SQLITE_FOREIGN_TRANSACTION"`), and the executor is retired. A `BEGIN` refused for another reason, such as `SQLITE_BUSY`, is thrown as before.
+  - **After `SQLITE_BUSY` on the client's connection** (a `BEGIN`, a bare `query()`'s statement or `COMMIT`, or a statement that runs outside a transaction) the executor replaces that connection with `client.reconnect()` before throwing the error, so the busy statement libSQL keeps there no longer makes every later call fail. If the replacement throws, the executor throws `SqliteCleanupFailedError` and is retired.
+  - **Inside `transaction()`** the executor reads the libSQL transaction's `closed` before each of its statements and before `COMMIT`, with the bun:sqlite executor's rules and errors: `SqliteTransactionEndedError` when other code ended the transaction, `SqliteCleanupFailedError` when the `ROLLBACK` after a failure fails or leaves the transaction open (1.2.1 ignored it), `SqliteTransactionStateUnknownError`, `SqliteCleanupFailedError` or `SqliteCommitOutcomeUnknownError` with a `readError` when `closed` cannot be read, and a retired executor after each. SQLite's own rollback after a failed statement still throws SQLite's error and leaves the executor usable. In a bare `query()` a failing `ROLLBACK` is `SqliteCleanupFailedError` unless SQLite reports that no transaction is active, and a `COMMIT` that finds no transaction after every statement succeeded (other code ended it) is `SqliteTransactionEndedError` and retires the executor. A `COMMIT` that fails for another reason and leaves no transaction to roll back, in a bare `query()` or in `transaction()`, is `SqliteCommitOutcomeUnknownError`. For example, an INSERT issued just before a conflicting `INSERT OR ROLLBACK` can resolve successfully and still be rolled back. Issue the conflicting statement first and the sibling is blocked with the same constraint error. In both orders, `transaction()` rejects with the constraint error and neither insert is saved.
+  - **A client that does not keep a transaction across `execute()` calls** (a pooled @libsql/client 0.18 client, outside the supported `>=0.17.0 <0.18.0`) is refused before the executor's first statement with a `TypeError` naming the supported range, and the executor is retired. On such a client a bare `query()` would have run its statement outside its transaction.
+  - **Values** follow the bun:sqlite executor's rules: strings, numbers, bigints, booleans (bound as the INTEGER `1` or `0`), `null` and `Uint8Array`s, read once before any check. Anything else, including a `Date`, an object of named parameters, a bigint outside the signed 64-bit range SQLite stores and a `Uint8Array` whose buffer is detached, throws `SqliteStatementInputError` (`code: "SQLITE_STATEMENT_INPUT"`) and nothing runs. Transaction-control SQL is refused inside `transaction()` as well as in `query()`.
+  - A retired executor, a new executor on the same client object, and their queued work reject with `SqliteExecutorRetiredError`. This includes calls still waiting to send their first statement after client verification. Transactions already detached on healthy connections can finish.
+
+  If `closed` throws or returns a non-boolean immediately after a successful statement inside `transaction()`, the executor retires with `SqliteTransactionStateUnknownError`. It sends no more statements for that transaction, including `COMMIT` and `ROLLBACK`. The open transaction can keep its write lock.
+
+  **What libSQL leaves unchecked.** The client's own connection exposes no transaction state, so a bare `query()` relies on SQLite's answers to its `BEGIN`, `ROLLBACK` and `COMMIT`; `PRAGMA`, `VACUUM`, `ATTACH` and `DETACH` run with no check; and connection state such as a `TEMP` table lasts only until the next `transaction()`, which takes the client's connection with it, or until a busy statement replaces the connection.
+
+  **Migrating.** Replace `createLibsqlExecutor(client)` with `createLibsqlExecutor(() => createClient({ url }))`, keep `client` for the application's own statements, run `PRAGMA journal_mode = WAL` through `executor.query()`, and call `executor.close()` at shutdown. Move application statements that must commit with Sharing's rows into the transaction Rolebook hands out (`withLifecycleTransaction()`, `withImmediateTransaction()`), and retry application writes that fail with `SQLITE_BUSY`.
+
+  Docs updated: the SQLite page's libSQL setup, a new "The executor on libSQL" section and the migration list, the API reference for `createLibsqlExecutor` and `OwnedLibsqlExecutor`, the protected updates page, the package README, and the SQLite reference of the `rolebook-add-sharing` skill.
+
+## 1.2.1
+
+### Patch Changes
+
+- Restores support for `@rolebook/sharing` 1.0.0 and 1.1.0. In SQLite adapter 1.2.0, importing the package or its `/guardrails` entry point failed because those peers lack the owner inventory exports. The adapter now omits `readOwnerInventory` on Sharing 1.x. On Sharing 2.x it still supports owner inventory and uses Sharing's own `OwnerInventoryUnavailableError`.
+
+  Skills unchanged: the existing SQLite installation and setup steps still apply, and the peer range is unchanged.
+
+## 1.2.0
+
+### Minor Changes
+
+- Use `createOwnerInventory` in trusted server jobs to page through one subject's stored ownership, even after tenant eligibility ends. Each result includes the resource key, incarnation and sharing revision from one page snapshot. Memory and flat PostgreSQL and SQLite adapters support the read. Unsupported routes and incomplete evidence raise errors.
+
+  Use the optional `sharingOwnerInventoryContract` in the testkit to check adapter pagination, tenant and subject isolation, and stored ownership after eligibility ends.
+- The package now accepts `@rolebook/sharing` 2.x. Most packages accept `^1.0.0 || ^2.0.0`. The PostgreSQL adapter requires `^1.2.0 || ^2.0.0` for membership transactions, and the test kit requires `^1.1.0 || ^2.0.0`. Sharing 2.0.0 binds delegation grant writes to the receiving audience. The installed Sharing version determines how `@rolebook/connector` answers `access.previewChange`.
+
+  Raised floor for `@rolebook/sharing-testkit`: its published `@rolebook/sharing` peer goes from `^1.0.0` to `^1.1.0 || ^2.0.0`, so it no longer installs beside Sharing 1.0. Its existing `sharingPreviewContract()` expects a missing invitation to preview as `INVITATION_UNAVAILABLE`, which Sharing 1.0 does not answer; a project on Sharing 1.0 must update Sharing to 1.1.0 or later to use this release of the test kit.
+- Set `allowLeave: true` on a resource type to let eligible members leave their own live direct membership without member management permission. The `leave` command supports PostgreSQL membership transactions and emits `member.left` in audit history and access-change webhooks. Owners must transfer first, and roles carrying denies cannot be dropped through self-service.
+
+### Patch Changes
+
+- PostgreSQL strict listings and authorized key reads accept native UUID resource IDs with text tenant keys. Use `resourceSqlType: "uuid"` and canonical lowercase hyphenated IDs. The listing capability check recognizes supported key columns across adapters.
+
+  The CLI checks each PostgreSQL key against its declared type and requires non-null keys. Text descriptors accept both text and varchar.
+- Use `createPostgresAuthorizedKeyReader` to query application content with every resource ID allowed for one action in the same checked PostgreSQL snapshot. Reads exceeding 2,000 candidates raise `AuthorizedKeyLimitError` before the callback runs.
+
+  PostgreSQL and SQLite strict listings with bracketed identity now evaluate grants and denies using the nested team directory in the same snapshot as the memberships.
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+  - @rolebook/sharing@2.0.0
+
+## 1.1.0
+
+### Minor Changes
+
+- Implement readCommandPreviewFacts for stored-state command previews — a resource reinserted under the same ID with no sharing owner is changed evidence (CONFLICT) while a malformed or duplicate owner row is unestablishable (PREVIEW_UNAVAILABLE) — and log once when a fresh email invitation is issued without a lockInvitationRecipient verified-email fence. Preview facts also fail closed on duplicate application resource rows.
+
+### Patch Changes
+
+- Updated dependencies
+  - @rolebook/sharing@1.1.0
