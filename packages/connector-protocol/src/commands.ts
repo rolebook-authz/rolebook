@@ -43,9 +43,10 @@ const GovernanceStatus = z.enum([
 ]);
 /**
  * A sealed `audit.list` cursor. It carries a time, a resource ID and a stored event ID of up to 256
- * characters, which outgrows the 1,024 characters the other sealed cursors get. The request and the
- * result share this schema, so a cursor a connector returns can always be sent back. It must be
- * well-formed Unicode, because the canonical encoding refuses to sign half of a surrogate pair.
+ * characters, which outgrows the 1,024 characters the other sealed cursors get. The request and
+ * result share this schema, so any returned cursor is valid in a subsequent request and can be
+ * canonically signed. It must be well-formed Unicode, because the canonical encoding refuses to
+ * sign half of a surrogate pair.
  */
 const AuditCursor = z
 	.string()

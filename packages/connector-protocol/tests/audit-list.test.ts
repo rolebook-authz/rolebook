@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { commandSchemas, commandTtlMs, parseCommandResult } from "../src/commands.js";
+import { z } from "zod";
+import {
+	type CommandParams,
+	commandSchemas,
+	commandTtlMs,
+	parseCommandResult,
+} from "../src/commands.js";
 import { MAX_FRAME_BYTES } from "../src/constants.js";
 import { Capability, Command, Hello, parseFrame, UnsignedEnvelope } from "../src/frames.js";
 import { generateSigningKeyPair, signEnvelope, verifyEnvelope } from "../src/signing.js";
@@ -49,7 +55,7 @@ describe("audit.list parameters", () => {
 		["limit 100", { limit: 100 }],
 		["order asc", { order: "asc" }],
 		["a resourceId of 128 code points", { resourceId: "r".repeat(128) }],
-		["a 2,048-character cursor", { cursor: "c".repeat(2048) }],
+		["a cursor of 2,048 code points", { cursor: "c".repeat(2048) }],
 		["a cursor with a supplementary code point", { cursor: "a😀" }],
 	];
 	test.each(accepted)("accepts %s", (_name, change) => {
@@ -63,7 +69,7 @@ describe("audit.list parameters", () => {
 		["a resourceId of 129 code points", { resourceId: "r".repeat(129) }],
 		["an empty resourceId", { resourceId: "" }],
 		["an authorizationId of 129 code points", { authorizationId: "a".repeat(129) }],
-		["a 2,049-character cursor", { cursor: "c".repeat(2049) }],
+		["a cursor of 2,049 code points", { cursor: "c".repeat(2049) }],
 		["an empty cursor", { cursor: "" }],
 		["a cursor with an isolated high surrogate", { cursor: "a\ud800" }],
 		["a cursor with an isolated low surrogate", { cursor: "a\udc00" }],
@@ -115,7 +121,7 @@ describe("audit.list result", () => {
 	test.each(inconsistent)("refuses %s", (_name, result) => {
 		expect(schemas.result.safeParse(result).success).toBe(false);
 	});
-	test("a page holds at most 100 events and a cursor that can be sent back", () => {
+	test("a page holds at most 100 events and a cursor that is valid in a request", () => {
 		const events = (count: number) => Array.from({ length: count }, () => auditEvent);
 		for (const base of [page, partial]) {
 			expect(schemas.result.safeParse({ ...base, events: events(100) }).success).toBe(true);
@@ -144,6 +150,18 @@ describe("audit.list result", () => {
 				});
 			expect(parse(2).events).toHaveLength(2);
 			expect(refusal(() => parse(3))).toBe(message);
+		}
+	});
+	test("a request that leaves out limit and order gets up to 100 events", () => {
+		// The parameters as sent, before parsing fills in the defaults.
+		const params = required as CommandParams<"audit.list">;
+		const events = (count: number) => Array.from({ length: count }, () => auditEvent);
+		for (const base of [page, partial]) {
+			const parse = (count: number) =>
+				parseCommandResult("audit.list", params, { ...base, events: events(count) });
+			expect(parse(100).events).toHaveLength(100);
+			// The result schema's own bound of 100 refuses 101 events before the limit is compared.
+			expect(() => parse(101)).toThrow(z.ZodError);
 		}
 	});
 	test("a page that is not the last has another cursor than the request", () => {
@@ -363,7 +381,7 @@ describe("audit.list on the wire", () => {
 				code: "BAD_SIGNATURE",
 			});
 	});
-	test("a cursor accepted in a result can be sent back in a signed request", async () => {
+	test("a cursor accepted in a result is valid in a request and can be signed", async () => {
 		const key = await generateSigningKeyPair();
 		for (const nextCursor of ["c", "c".repeat(2048), "😀".repeat(2048)]) {
 			const frame = parseFrame(

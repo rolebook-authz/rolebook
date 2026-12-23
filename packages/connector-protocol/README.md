@@ -135,7 +135,7 @@ parse its signed, outgoing frame with `Command` before it sends it.
 | `order` | `"desc"` (newest first, the default) or `"asc"`, by time, then resource ID, then event ID |
 | `resourceId` | Optional. Only this resource's events. It is the only filter |
 | `authorizationId` | Optional. A reference for the application's own authorization check. It grants nothing by itself |
-| `cursor` | Optional. The `nextCursor` of an earlier page, unchanged, with the same other parameters. 1 to 2,048 characters, well-formed Unicode. Left out of the first request |
+| `cursor` | Optional. The `nextCursor` of an earlier page, unchanged, with the same other parameters. 1 to 2,048 Unicode code points, well-formed. Left out of the first request |
 | `limit` | 1 to 100, 100 when left out |
 
 The signature covers the parameters as sent. `order` and `limit` get their defaults when a connector
@@ -159,7 +159,7 @@ A success is exactly `{ events, nextCursor, exhausted }`, without counts, in one
 | `exhausted` | `nextCursor` |
 | --- | --- |
 | `true`: this is the last page | `null` |
-| `false`: ask again | A string of 1 to 2,048 characters, well-formed Unicode, that only the connector can read |
+| `false`: ask again | A string of 1 to 2,048 Unicode code points, well-formed, that only the connector can read |
 
 Any other combination does not parse. A connector may stop early, so a page with fewer than `limit`
 events, or none, is the last one only when `exhausted` is `true`. Each page gives the cursor for the
