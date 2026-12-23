@@ -36,7 +36,9 @@ accepts a result because the expected one is a subset of it.
 - `explain` returns the same and adds `trace` and `traceTruncated` beside `decision` and `output`.
   ROLEBOOK-187 returns "the unchanged decision" and says "Explanation adds redacted trace".
   ROLEBOOK-189 says "Keep trace, normal decision and output separate". The trace lists the evaluated
-  rules in order, each with `outcome`, `effect`, `role` and `permission`.
+  rules in order, each with `outcome`, `effect`, `role`, `permission` and `reason`. `reason` is
+  Core's fixed text for the outcome: "Rule matched all constraints." or "Rule did not match all
+  constraints."
 - A refusal is `{kind, code, reason}` and nothing else.
 - For `project`, `projected` is the projected record, compared leaf for leaf.
 
@@ -53,8 +55,6 @@ Required to be absent.
 Open, with the ticket that decides. A runner does not compare these until that ticket updates this
 file and the affected case.
 
-- `reason` on a trace entry: whether the redacted trace keeps Core's free-text reason, and its
-  value. ROLEBOOK-187, typed core. Until then an entry may carry a string `reason` or none.
 - What `project` returns around the projected record, the annotation of each leaf and the form of a
   refused projection. ROLEBOOK-187, typed projection, for the envelope and null annotations;
   ROLEBOOK-189 for other annotations. `projected` is this fixture's name for the record, not a
@@ -67,5 +67,5 @@ the order of members. A case's `title` describes it and is not part of any resul
 
 Disclosure. In the result of `invRedacted`, no member outside the exactly compared ones may contain
 a fact value of the request: `60`, `50`, `100`, their sum `110`, `2026-06-15`, `2026-06-01` or
-`2026-06-30`. Today that concerns `reason` on a trace entry. ROLEBOOK-189 requires "zero disclosure
+`2026-06-30`. Today every member of that result is compared exactly. ROLEBOOK-189 requires "zero disclosure
 of values through annotations, errors or traces".

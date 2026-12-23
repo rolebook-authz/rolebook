@@ -65,7 +65,7 @@ const CASES: Record<string, string> = {
 	invOverflow: "d37cb0c4b7f8e1e5e224298da539a0e1704fa2594b3fa4633582f87772a35e28",
 	invOverflowReordered: "145e45a820006c568821c1ff8eac02c126f8e4c8f6868648d6e888cfbcfe6174",
 	invOverlayLimit: "cae9d732951dc934cbdb155f51df872d39e42a1d28789f64f3e380ace622bbe0",
-	invRedacted: "19ecf716a1cb6182ec0f75cd792e3213baf733f65a557a2a8c2b41312e0efcb4",
+	invRedacted: "0cdd6491215dc4586a88801119acc5294dbe3b4319744c6723cd4e4d83765cb2",
 	invSuspended: "da55a38de10e39c8f01a1d4f3da105e49d6649df62a90cf3292982c1be2418c0",
 	invWholeRead: "598ece4379f3b10bbfed3f8df7d3eb1b9afd6f1019ad250e00ecdea66a91fce6",
 };
@@ -74,6 +74,12 @@ const REASONS: Record<string, string> = {
 	ALLOWED: "An allow rule matched.",
 	EXPLICIT_DENY: "A deny rule matched.",
 	NOT_GRANTED: "No allow rule matched.",
+};
+
+/** Core's fixed text for each trace outcome. */
+const TRACE_REASONS: Record<string, string> = {
+	matched: "Rule matched all constraints.",
+	not_matched: "Rule did not match all constraints.",
 };
 
 const INPUT_VECTOR = {
@@ -183,13 +189,16 @@ describe("typed policy acceptance fixtures", () => {
 					...(operation === "explain" ? { trace: expect.any(Array), traceTruncated: false } : {}),
 				});
 				if (operation !== "explain") continue;
-				for (const entry of result.trace as object[])
+				for (const entry of result.trace as { outcome: string }[]) {
+					expect(Object.keys(TRACE_REASONS)).toContain(entry.outcome);
 					expect(entry).toEqual({
-						outcome: expect.stringMatching(/^(matched|not_matched)$/),
+						outcome: entry.outcome,
 						effect: expect.stringMatching(/^(allow|deny)$/),
 						role: text,
 						permission: expect.stringMatching(/^invoice:(approve|read)$/),
+						reason: TRACE_REASONS[entry.outcome],
 					});
+				}
 			}
 		}
 	});
