@@ -177,6 +177,11 @@ The root task inside the runner is `verify:core`, never `verify`, so the runner 
   `--selection-file`, installs the packed tarballs and runs the runtime fixtures. See
   [RUNTIME_SUPPORT.md](./RUNTIME_SUPPORT.md).
 - `bun run lint:workflows` runs the pinned, hash-checked actionlint over `.github/workflows`.
+- `bun verification/authoring/operator-omissions.ts` edits the operator list behind
+  `introspectAuthoring` in disposable copies. It checks that the source type check rejects each
+  omission by name, and that the introspector tests catch a swapped or repeated entry. After adding
+  a `ValueOperator`, update the handwritten lists there and in
+  `tests/v4-authoring-introspector.test.ts`.
 
 ### Better Auth compatibility matrix
 

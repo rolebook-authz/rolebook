@@ -17,8 +17,8 @@ import {
 	resolveEffectiveFacts,
 } from "./authoring-schema.js";
 
-/** Every value operator, in the order Core's `ValueOperator` type lists them. */
-const VALUE_OPERATORS: readonly ValueOperator[] = [
+/** The value operators an editor offers, in presentation order. `exists` is offered separately. */
+const OFFERED_OPERATORS = [
 	"equals",
 	"notEquals",
 	"oneOf",
@@ -32,7 +32,14 @@ const VALUE_OPERATORS: readonly ValueOperator[] = [
 	"lessThanOrEqual",
 	"greaterThan",
 	"greaterThanOrEqual",
-];
+] as const satisfies readonly ValueOperator[];
+
+type MissingOperator = Exclude<ValueOperator, (typeof OFFERED_OPERATORS)[number]>;
+
+/** Compiles only while the list above offers every `ValueOperator`; the error names an omission. */
+const VALUE_OPERATORS: [MissingOperator] extends [never]
+	? readonly ValueOperator[]
+	: readonly ValueOperator[] & { readonly missingOperator: MissingOperator } = OFFERED_OPERATORS;
 
 const EMPTY: readonly never[] = Object.freeze([]);
 
