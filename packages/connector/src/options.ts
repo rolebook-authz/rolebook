@@ -395,20 +395,71 @@ function resolveAuditRead(
 	});
 }
 
+/** Every option by name; the type refuses a list that misses one or has another. */
+const OPTION_NAMES = Object.keys({
+	url: true,
+	environmentId: true,
+	serviceKey: true,
+	signingKeys: true,
+	sharing: true,
+	consolePrincipal: true,
+	isTenantEnabled: true,
+	schema: true,
+	state: true,
+	directory: true,
+	inspection: true,
+	audit: true,
+	auditRead: true,
+	enableDecisionEvents: true,
+	guardrails: true,
+	authorizeAdministration: true,
+	exportInvitationTokens: true,
+	accessRead: true,
+	policyPreview: true,
+	previewSample: true,
+	delegatedGrants: true,
+	connector: true,
+	instanceId: true,
+	clock: true,
+	random: true,
+	WebSocket: true,
+	idleTimeoutMs: true,
+	commandTimeoutMs: true,
+	maxPendingBytes: true,
+} satisfies Record<keyof ConsoleConnectorOptions, true>) as (keyof ConsoleConnectorOptions)[];
+
+/**
+ * Read every option exactly once. A getter could answer each read differently, so the values that
+ * are checked must be the values that are used. By name, not by spreading, so that a getter on a
+ * prototype or one that is not enumerable is read like any other.
+ */
+function readOptions(input: ConsoleConnectorOptions): ConsoleConnectorOptions {
+	const values: Record<string, unknown> = {};
+	for (const name of OPTION_NAMES) {
+		const value = input[name];
+		if (value !== undefined) values[name] = value;
+	}
+	return values as unknown as ConsoleConnectorOptions;
+}
+
 /** Every option is checked once, before any connection; a malformed value throws. */
-export function resolveOptions(options: ConsoleConnectorOptions): ResolvedOptions {
-	if (!options || typeof options !== "object") throw new TypeError("Invalid connector options");
-	// Read once here and kept out of `rest`: a getter could answer each read differently, and then an
-	// audit read and another command would run with another gate, instance or principal.
-	const { auditRead, consolePrincipal, isTenantEnabled, sharing, ...rest } = options;
+export function resolveOptions(input: ConsoleConnectorOptions): ResolvedOptions {
+	if (!input || typeof input !== "object") throw new TypeError("Invalid connector options");
+	// `input` is not used below this line.
+	const { auditRead, consolePrincipal, isTenantEnabled, sharing, ...options } = readOptions(input);
 	if (!validConsoleUrl(options.url)) throw new TypeError("Invalid console URL");
 	if (typeof options.environmentId !== "string" || !ID.test(options.environmentId))
 		throw new TypeError("Invalid environment ID");
 	if (typeof options.serviceKey !== "string" || !/^\S{1,4096}$/.test(options.serviceKey))
 		throw new TypeError("Invalid service key");
-	const keys = options.signingKeys;
-	if (!Array.isArray(keys) || keys.length < 1 || keys.length > 8 || !keys.every(validSigningKey))
+	const given: unknown = options.signingKeys;
+	if (!Array.isArray(given) || given.length < 1 || given.length > 8)
 		throw new TypeError("Invalid signing keys");
+	// Copied before the check, so that the keys that verify commands are the keys that were checked.
+	const keys = Array.from(given, (key: Partial<SigningPublicKey> | null | undefined) =>
+		Object.freeze({ kid: key?.kid, publicKey: key?.publicKey }),
+	);
+	if (!keys.every(validSigningKey)) throw new TypeError("Invalid signing keys");
 	if (new Set(keys.map((key) => key.kid)).size !== keys.length)
 		throw new TypeError("Duplicate signing key");
 	if (!sharing || typeof sharing.forTenant !== "function") throw new TypeError("Invalid sharing");
@@ -422,7 +473,8 @@ export function resolveOptions(options: ConsoleConnectorOptions): ResolvedOption
 	const state = options.state;
 	if (!state || typeof state.admitCommand !== "function") throw new TypeError("Invalid state");
 	// A store of another environment would answer from that environment's receipts and policy.
-	if (state.environmentId !== options.environmentId)
+	const { environmentId } = state;
+	if (environmentId !== options.environmentId)
 		throw new TypeError("State store belongs to another environment");
 	if (options.inspection !== undefined && typeof options.inspection !== "boolean")
 		throw new TypeError("Invalid inspection flag");
@@ -487,7 +539,7 @@ export function resolveOptions(options: ConsoleConnectorOptions): ResolvedOption
 	// The interface's methods by name, so a class-based store (methods on its prototype) is
 	// wrapped as well as a plain object.
 	const boundedState = Object.freeze({
-		environmentId: state.environmentId,
+		environmentId,
 		...Object.fromEntries(
 			STORE_METHODS.map((name) => {
 				const method = state[name];
@@ -499,7 +551,7 @@ export function resolveOptions(options: ConsoleConnectorOptions): ResolvedOption
 	const authorize = options.authorizeAdministration;
 	const stateSql = connectorSqlInternals(state);
 	return {
-		...rest,
+		...options,
 		sharing,
 		consolePrincipal: principal,
 		state: boundedState,
@@ -508,9 +560,7 @@ export function resolveOptions(options: ConsoleConnectorOptions): ResolvedOption
 		cursorKey: randomBytes(32),
 		isTenantEnabled: bound(isTenantEnabled),
 		...(authorize ? { authorizeAdministration: bound(authorize) } : {}),
-		signingKeys: Object.freeze(
-			keys.map((key) => Object.freeze({ kid: key.kid, publicKey: key.publicKey })),
-		),
+		signingKeys: Object.freeze(keys),
 		clock: options.clock ?? (() => new Date()),
 		random: options.random ?? Math.random,
 		instanceId,

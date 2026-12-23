@@ -196,6 +196,123 @@ describe("the auditRead option", () => {
 		expect(resolved.sharing).toBe(world.sharing);
 	});
 
+	test("uses the values it checked, with audit reads on and off", () => {
+		for (const auditRead of [undefined, { authorize }]) {
+			const other = counted({
+				environmentId: (read) => (read === 1 ? "env_other" : ENVIRONMENT),
+				auditRead: () => auditRead,
+			});
+			expect(() => resolveOptions(other.options)).toThrow(
+				new TypeError("State store belongs to another environment"),
+			);
+			expect(other.reads.environmentId).toBe(1);
+
+			const address = counted({
+				url: (read) => (read === 1 ? "invalid" : base.url),
+				auditRead: () => auditRead,
+			});
+			expect(() => resolveOptions(address.options)).toThrow(new TypeError("Invalid console URL"));
+			expect(address.reads.url).toBe(1);
+		}
+	});
+
+	test("reads every option once, wherever its getter is", () => {
+		const call = () => undefined;
+		const values: Record<keyof ConsoleConnectorOptions, unknown> = {
+			...base,
+			directory: {},
+			inspection: true,
+			audit: {
+				outbox: { claim: call, acknowledge: call, retry: call, quarantine: call },
+				toEvent: call,
+			},
+			auditRead: { authorize },
+			enableDecisionEvents: true,
+			guardrails: undefined,
+			authorizeAdministration: authorize,
+			exportInvitationTokens: true,
+			accessRead: true,
+			policyPreview: true,
+			previewSample: () => [],
+			delegatedGrants: call,
+			connector: { name: "app", version: "2" },
+			instanceId: "instance",
+			clock: () => new Date(),
+			random: () => 0,
+			WebSocket,
+			idleTimeoutMs: 5_000,
+			commandTimeoutMs: 200,
+			maxPendingBytes: 2_048,
+		};
+		const kept = Object.keys(values).filter(
+			(name) =>
+				// Copied, wrapped or replaced by the settings; the other tests cover those.
+				![
+					"auditRead",
+					"authorizeAdministration",
+					"consolePrincipal",
+					"guardrails",
+					"isTenantEnabled",
+					"signingKeys",
+					"state",
+				].includes(name),
+		);
+		for (const place of ["own", "not enumerable", "inherited"]) {
+			const reads: Record<string, number> = {};
+			const holder: object = Object.defineProperties(
+				{},
+				Object.fromEntries(
+					Object.entries(values).map(([name, value]) => [
+						name,
+						{
+							enumerable: place === "own",
+							get: () => {
+								reads[name] = (reads[name] ?? 0) + 1;
+								if (reads[name] > 1) throw new Error(`${name} read twice`);
+								return value;
+							},
+						},
+					]),
+				),
+			);
+			const options = place === "inherited" ? (Object.create(holder) as object) : holder;
+			const resolved = resolveOptions(options as ConsoleConnectorOptions);
+			expect(reads).toEqual(Object.fromEntries(Object.keys(values).map((name) => [name, 1])));
+			for (const name of kept as (keyof ConsoleConnectorOptions)[])
+				expect(resolved[name]).toBe(values[name] as never);
+			expect(resolved.auditReadSettings?.authorize).toBe(authorize);
+			expect(resolved.auditSettings).toBeDefined();
+		}
+	});
+
+	test("uses the store environment and the signing keys it checked", async () => {
+		let environments = 0;
+		const state = Object.create(base.state, {
+			environmentId: { get: () => (++environments === 1 ? ENVIRONMENT : "env_other") },
+		}) as ConsoleConnectorOptions["state"];
+		expect(resolve({ authorize }, { state }).state.environmentId).toBe(ENVIRONMENT);
+		expect(environments).toBe(1);
+
+		const [good] = base.signingKeys as [ConsoleConnectorOptions["signingKeys"][number]];
+		const other = await generateSigningKeyPair();
+		const reads = { kid: 0, publicKey: 0 };
+		const key = {
+			get kid() {
+				return ++reads.kid === 1 ? good.kid : other.kid;
+			},
+			get publicKey() {
+				return ++reads.publicKey === 1 ? good.publicKey : other.publicKey;
+			},
+		};
+		const { signingKeys } = resolve({ authorize }, { signingKeys: [key] });
+		expect(signingKeys).toEqual([{ kid: good.kid, publicKey: good.publicKey }]);
+		expect(reads).toEqual({ kid: 1, publicKey: 1 });
+		for (const signingKeys of [[null], [undefined], ["key"], [{}], Array(1), [], null])
+			expect(() => resolve({ authorize }, { signingKeys })).toThrow(
+				new TypeError("Invalid signing keys"),
+			);
+	});
+
 	test("asks the same tenant gate as every other command", async () => {
 		for (const enabled of [1, 2, 3, 4]) {
 			const { options } = counted({
