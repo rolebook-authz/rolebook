@@ -383,10 +383,15 @@ For the same situations as a table of what happens and what to do, see
   that times out or loses such a race. A tenant check that throws otherwise answers `INTERNAL`,
   retryable. An audit read's calls (`auditRead.authorize`, its tenant checks and its reader calls) are
   each waited for at most `commandTimeoutMs` and at most what is left of the read's window; one given
-  up on by either answers `BUSY`, retryable, also after rows were collected. For a read or a check
-  after the first row of a page, the wait also ends with the collecting third of the window. If that
-  comes first, the page ends before the pending work and keeps the rows it has. A reader call that
-  loses a database race gets up to three attempts while that time allows, and then answers `BUSY`.
+  up on by either answers `BUSY`, retryable, also after rows were collected. A timer cannot interrupt
+  synchronous work; the connector checks the work window again when the call settles. While collecting,
+  for a further reader call or a new tenant check for a later row, the wait also ends with the
+  collecting third of the window. If that comes first, the page ends before the pending work and keeps
+  the rows it has. Release checks use the remaining work window. A reader call gets up to three
+  attempts after database contention, counting the first attempt. A third loss returns a retryable
+  `BUSY`. If a retry or its pause cannot fit, the first reader call returns a retryable `BUSY`. On a
+  later reader call, the connector ends collection and checks the page for release with a cursor at the
+  last consumed row.
 - **Duplicate envelopes.** Envelope IDs are remembered for 10 minutes, reads and changes apart. Reads
   are capped at 4096 entries, oldest first; changes are never forgotten inside that window, and a
   change that would exceed 4096 entries answers `BUSY`. `hello` reports custom-role revisions only for
@@ -476,9 +481,8 @@ What the connector cannot rule out, and what it does instead. None of these ever
 - **The checks of one audit read are separate calls.** A change between two of them is caught by the
   next page, not by this one.
 - **Three things can keep an audit page from being read in time**: a first row that cannot be read and
-  checked inside the window, checks that are much slower the second time, and a call that reaches
-  `commandTimeoutMs`. See
-  [Limits of an audit read](#limits-of-an-audit-read).
+  checked inside the window, checks that are much slower the second time, and a call whose own timeout
+  fires first. See [Limits of an audit read](#limits-of-an-audit-read).
 
 ## Audit copies
 
@@ -774,9 +778,10 @@ window, so release has room for the same checks at twice the time they took at f
 answer more than twice as slowly the second time, a page of several rows can answer `BUSY`, on retries
 too, although one row would fit. A request with a smaller `limit`, down to 1, gets through.
 
-*A call that reaches its own timeout.* When `commandTimeoutMs` is shorter than the time a callback or a
-read has left, reaching it fails the command with a retryable `BUSY`, even after rows were collected.
-So does a read that loses a database race three times, or a callback that loses one.
+*A call whose own timeout fires first.* If the `commandTimeoutMs` timer wins the wait for a callback or
+reader, the command fails with a retryable `BUSY`, even after collecting rows. A timer cannot interrupt
+synchronous work. The connector checks the work window again when the call settles. A read that loses a
+database race three times, or a callback that loses one, fails the command in the same way.
 
 Otherwise a later row does not fail a page for time. One that needs a read or a check that would not
 finish in the first third, or that would add a check before release once that third is over, is left for
