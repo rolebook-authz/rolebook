@@ -22,6 +22,7 @@ jobs:
   affected:
     name: Affected checks
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    timeout-minutes: 10
     permissions:
       contents: read
     outputs:
@@ -56,6 +57,7 @@ jobs:
           const {execFileSync} = require('node:child_process');
           execFileSync(process.execPath, ['--test', '.github/ci/affected.test.mjs'], {stdio: 'inherit'});
           execFileSync(process.execPath, ['--test', '.github/ci/workspace-graph.test.mjs'], {stdio: 'inherit'});
+          execFileSync(process.execPath, ['--test', '.github/ci/gate.test.mjs'], {stdio: 'inherit'});
           execFileSync(process.execPath, ['.github/ci/affected.mjs'], {stdio: 'inherit'});
   verify-core:
     name: Verify core and packages
@@ -767,6 +769,10 @@ jobs:
     name: Verify docs
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
     timeout-minutes: 20
+    # This job succeeds even when its work is skipped, so the CI Gate also reads these outcomes.
+    outputs:
+      lint: ${{ steps.lint.outcome }}
+      verify: ${{ steps.verify.outcome }}
     steps:
     - working-directory: ${{ github.workspace }}
       name: Verify affected-check selection
@@ -791,6 +797,7 @@ jobs:
     # The verify job's affected lint runs only when a library component is selected. A
     # docs-only change still lints scripts/docs here. A full run covers everything via bun run check.
     - name: Check docs scripts formatting and lint
+      id: lint
       run: |
         bunx --no-install oxlint --deny-warnings --report-unused-disable-directives --no-error-on-unmatched-pattern scripts/docs
         bunx --no-install oxfmt --check --no-error-on-unmatched-pattern scripts/docs
@@ -803,6 +810,7 @@ jobs:
       run: bun run build:packages
       if: ${{ needs.affected.outputs.docs == 'true' }}
     - name: Verify docs MDX, snippets, and entry-point coverage
+      id: verify
       run: |
         bun run check:docs
         bun test scripts/docs/entry-points.test.ts
@@ -1063,11 +1071,14 @@ jobs:
         if-no-files-found: error
         retention-days: 30
   # The solver proof of Core's decision algebra (verification/decision). It runs on every pull request
-  # and full run whatever changed, and the CI Gate requires it to succeed, not to be skipped.
+  # and full run whatever changed, once the affected checks have been selected, and the CI Gate
+  # requires it to succeed, not to be skipped.
   verify-decision:
     name: Verify decision algebra
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
     timeout-minutes: 15
+    needs:
+    - affected
     steps:
     - name: Require a Linux x64 runner with glibc 2.39 or later
       run: |
@@ -1105,11 +1116,14 @@ jobs:
       run: bun test verification/decision/run.test.ts
     - name: Prove the decision algebra
       run: bun verification/decision/run.ts
+  # Every job must have exactly the result .github/ci/gate.mjs expects for the selection: success
+  # when it was selected, skipped when it was not. A new job needs an entry there.
   ci-ok:
     name: CI Gate
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
     timeout-minutes: 5
-    permissions: {}
+    permissions:
+      contents: read
     needs:
     - affected
     - changeset-check
@@ -1131,21 +1145,13 @@ jobs:
     - verify-decision
     if: ${{ always() }}
     steps:
-    - name: Require every upstream CI job to succeed or skip
+    - name: Check out the gate
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+        sparse-checkout: .github/ci
+    - name: Require the expected result from every upstream CI job
       env:
-        RESULTS_JSON: ${{ toJSON(needs.*.result) }}
-        DECISION_RESULT: ${{ needs.verify-decision.result }}
-      run: |
-        node -e '
-          const results = JSON.parse(process.env.RESULTS_JSON);
-          const bad = results.filter((r) => r !== "success" && r !== "skipped");
-          if (bad.length > 0) {
-            console.error("Upstream CI jobs did not succeed:", results);
-            process.exit(1);
-          }
-          if (process.env.DECISION_RESULT !== "success") {
-            console.error("verify-decision must succeed, not:", process.env.DECISION_RESULT);
-            process.exit(1);
-          }
-          console.log("All upstream CI jobs succeeded or skipped:", results);
-        '
+        EVENT_NAME: ${{ github.event_name }}
+        NEEDS_JSON: ${{ toJSON(needs) }}
+      run: node .github/ci/gate.mjs
