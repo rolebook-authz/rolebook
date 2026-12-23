@@ -461,15 +461,12 @@ async function planChoice(schema: string, owner: Pool) {
 async function environment(client: PoolClient, schema: string) {
 	const one = async (sql: string) => (await client.query(sql)).rows;
 	const git = (...command: string[]) => execFileSync("git", command, { encoding: "utf8" }).trim();
+	// The reproducer runs a copy that is not a repository, and names its source instead.
+	const revision = process.env.ROLEBOOK_206_REVISION;
+	const source = [import.meta.dir, `${import.meta.dir}/../src`];
 	return {
-		revision: git("rev-parse", "HEAD"),
-		uncommittedSource: git(
-			"status",
-			"--porcelain",
-			"--",
-			import.meta.dir,
-			`${import.meta.dir}/../src`,
-		),
+		revision: revision ?? git("rev-parse", "HEAD"),
+		uncommittedSource: revision ? "" : git("status", "--porcelain", "--", ...source),
 		runtime: `Bun ${Bun.version}`,
 		driver: `pg ${direct.driver}`,
 		host: `${platform()} ${release()} ${arch()}, ${cpus()[0]?.model}, ${cpus().length} CPUs, ${round(totalmem() / 2 ** 30)} GiB`,
