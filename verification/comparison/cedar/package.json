@@ -1,0 +1,9 @@
+{
+	"name": "rolebook-cedar-comparison",
+	"private": true,
+	"type": "module",
+	"description": "Private evidence harness. Not a workspace, not published, not part of required CI.",
+	"dependencies": {
+		"@cedar-policy/cedar-wasm": "4.15.0"
+	}
+}
