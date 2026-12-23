@@ -238,6 +238,7 @@ interface PlanNode {
 	readonly "Node Type": string;
 	readonly "Index Name"?: string;
 	readonly "Index Cond"?: string;
+	readonly "Plan Rows": number;
 	readonly Plans?: readonly PlanNode[];
 }
 const planNodes = (node: PlanNode): readonly PlanNode[] => [
@@ -381,11 +382,28 @@ for (const target of TARGETS)
 				await world.empty();
 				await world.executor.query(
 					`INSERT INTO ${AUDIT} (event_id, tenant_id, resource_id, actor_type, actor_id, action, occurred_at, idempotency_key)
-SELECT 'event_' || n, 'tenant_' || (n % 2), 'project_' || (n / 2 % 4), 'user', 'owner', 'resource.initialized',
+SELECT 'event_' || n, 'tenant_' || CASE WHEN n % 80 = 0 THEN 'rare' ELSE (n % 2)::text END, 'project_' || (n / 2 % 4), 'user', 'owner', 'resource.initialized',
   '2026-01-02T00:00:00Z'::timestamptz + n * interval '1 second', 'key_' || n
 FROM generate_series(1, 40000) AS n`,
 				);
 				await world.executor.query(`ANALYZE ${AUDIT}`);
+				/** The plan of the page that was just read. */
+				const explained = async () => {
+					const { sql, values } = world.sent[0] as World["sent"][number];
+					const [row] = (await world.executor.query(`EXPLAIN (FORMAT JSON) ${sql}`, values)).rows;
+					const plan = row?.["QUERY PLAN"];
+					const [root] = (typeof plan === "string" ? JSON.parse(plan) : plan) as [
+						{ readonly Plan: PlanNode },
+					];
+					return planNodes(root.Plan);
+				};
+				// This tenant has 500 rows, one in 80. Counting the two comparisons of its ID as two
+				// conditions would put the estimate near 6, and such an estimate favors sorting every row.
+				world.sent.length = 0;
+				await world.reader.read(request({ tenantId: "tenant_rare" }));
+				const outermost = (await explained()).find((node) => node["Node Type"].includes("Scan"));
+				expect(outermost?.["Plan Rows"]).toBeGreaterThan(50);
+
 				const resourceId = "project_1";
 				const after = { occurredAt: "2026-01-02T05:00:00.000000Z", resourceId, eventId: "event_1" };
 				for (const order of ORDERS)
@@ -395,14 +413,7 @@ FROM generate_series(1, 40000) AS n`,
 							const input = { tenantId: "tenant_0", order, limit: 20, ...filter, ...position };
 							const page = await world.reader.read(request(input));
 							expect(page.rows).toHaveLength(20);
-							const { sql, values } = world.sent[0] as World["sent"][number];
-							const [row] = (await world.executor.query(`EXPLAIN (FORMAT JSON) ${sql}`, values))
-								.rows;
-							const plan = row?.["QUERY PLAN"];
-							const [root] = (typeof plan === "string" ? JSON.parse(plan) : plan) as [
-								{ readonly Plan: PlanNode },
-							];
-							const nodes = planNodes(root.Plan);
+							const nodes = await explained();
 							const scans = nodes.filter((node) => node["Node Type"].includes("Scan"));
 							expect(scans).toHaveLength(1);
 							const index = "resourceId" in filter ? RESOURCE_INDEX : TIME_INDEX;
@@ -455,18 +466,23 @@ FROM generate_series(1, 40000) AS n`,
 			const world = await openWorld(target.open);
 			try {
 				await world.executor.query(
-					"CREATE COLLATION ignore_case (provider = icu, locale = 'und-u-ks-level2', deterministic = false)",
+					"CREATE COLLATION ignore_case (provider = icu, locale = '@colStrength=secondary', deterministic = false)",
 				);
+				// Some ICU builds ignore the setting, and this test would then show nothing.
+				expect(
+					(await world.executor.query("SELECT 'A' = 'a' COLLATE ignore_case AS same")).rows,
+				).toEqual([{ same: true }]);
 				for (const column of ["tenant_id", "resource_id", "event_id"])
 					await world.executor.query(
 						`ALTER TABLE ${AUDIT} ALTER COLUMN ${column} TYPE text COLLATE ignore_case`,
 					);
 				const ids = ["project_B", "project_a", "project_b"];
+				let events = 0;
 				for (const tenantId of ["tenant_a", "Tenant_A"])
 					await world.insert(
 						// The primary key now also ignores case, so each row has its own event ID.
-						ids.map((resourceId, index) =>
-							auditContractRow({ tenantId, resourceId, eventId: `${tenantId}_${index}` }),
+						ids.map((resourceId) =>
+							auditContractRow({ tenantId, resourceId, eventId: `event_${++events}` }),
 						),
 					);
 				const read = async (values: Partial<AuditReadRequest>) =>
