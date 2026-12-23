@@ -1,0 +1,283 @@
+---
+title: Better Auth Agent Auth
+description: Check a Better Auth agent's approved capability against the represented user's live Rolebook permissions before each action.
+---
+
+Better Auth's [Agent Auth plugin](https://better-auth.com/docs/plugins/agent-auth) authenticates the
+user and the agent, and records which capabilities the user approved. Rolebook decides whether the
+action is still allowed on your live application data. This recipe runs a Rolebook Core check inside
+the plugin's `onExecute`, so an approved agent loses access as soon as the user it represents does.
+
+<Callout type="warn" title="Agent Auth is unstable">
+  This recipe was run against `@better-auth/agent-auth@0.6.2`, a pre-1.0 package. Its documentation
+  says the plugin is not yet stable. It implements the Agent Auth Protocol `v1.0-draft`, and the
+  [protocol authors](https://github.com/better-auth/agent-auth-protocol#status) have announced a
+  grant-centric v2.0 redesign. Pin the exact version and retest every upgrade.
+</Callout>
+
+This recipe does not provide:
+
+- a `@rolebook/agent-auth` package, or a supported adapter for the plugin;
+- synchronization of Agent Auth capability grants into Rolebook grants;
+- a way around Rolebook's request-hook guard without a trusted `resolveSession` and `getMember`.
+
+## 1. Install pinned versions
+
+<InstallNote>
+  Install `@rolebook/core` and `@rolebook/better-auth`. The npm package named `rolebook` is an
+  unrelated project, so do not install it.
+</InstallNote>
+
+```sh
+npm install --save-exact better-auth@1.7.30 @better-auth/core@1.7.30 \
+  @better-auth/agent-auth@0.6.2 @rolebook/core@1.1.0 @rolebook/better-auth@1.4.0
+```
+
+Pin `@better-auth/core` to your `better-auth` version. The plugin accepts any `@better-auth/core`
+from 1.4.0, so npm can otherwise install a second, newer copy beside the one Better Auth uses.
+Follow the plugin's documentation for its tables, discovery route and approval page.
+
+## 2. Define the policy
+
+An editor can update a document's `title`. Only an owner or admin can update `billingStatus`.
+
+```ts title="authz.ts" group=agent-auth
+import { buildBetterAuthBindInput, createBetterAuthCoreBinding } from "@rolebook/better-auth/core";
+import { createAuthorizer, definePolicy, trustedResource } from "@rolebook/core";
+import { betterAuth, type BetterAuthOptions } from "better-auth";
+import { organization } from "better-auth/plugins";
+import { adminAc, memberAc, ownerAc } from "better-auth/plugins/organization/access";
+
+const authorizer = createAuthorizer(
+  definePolicy({
+    version: "1",
+    resources: {
+      workspace: { actions: ["read"] },
+      document: { parent: "workspace", actions: ["read", "update"] },
+    },
+    roles: {
+      workspace_admin: {
+        scope: "workspace",
+        rules: [{ effect: "allow", permission: "document:*" }],
+      },
+      workspace_editor: {
+        scope: "workspace",
+        rules: [
+          { effect: "allow", permission: "document:read" },
+          { effect: "allow", permission: "document:update", fields: ["title"] },
+        ],
+      },
+      workspace_viewer: {
+        scope: "workspace",
+        rules: [{ effect: "allow", permission: "document:read" }],
+      },
+    },
+  }),
+);
+
+const roleMap = {
+  owner: "workspace_admin",
+  admin: "workspace_admin",
+  editor: "workspace_editor",
+  member: "workspace_viewer",
+} as const;
+
+// `editor` is a custom organization role, so register it beside Better Auth's own three.
+export const organizations = () =>
+  organization({ roles: { owner: ownerAc, admin: adminAc, member: memberAc, editor: memberAc } });
+```
+
+## 3. Check the represented user on every execution
+
+The plugin's `agentSession` has two user identifiers. `agentSession.userId` is the real account the
+agent acts for, or `null`. `agentSession.user.id` can be a synthetic identity returned by
+`resolveAutonomousUser`. Neither one is enough alone: an autonomous agent whose host was later linked
+to Alice carries her ID in both fields. Require `delegated` mode as well.
+
+```ts title="authz.ts" group=agent-auth
+// The fields of Agent Auth 0.6.2's `AgentSession` that this check reads.
+export interface AgentSessionFacts {
+  readonly userId: string | null;
+  readonly user: { readonly id: string };
+  readonly agent: { readonly id: string; readonly mode: "delegated" | "autonomous" };
+}
+
+export function representedUserId(session: AgentSessionFacts): string | undefined {
+  if (session.agent.mode !== "delegated") return undefined;
+  if (session.userId === null || session.user.id !== session.userId) return undefined;
+  return session.userId;
+}
+
+type DocumentField = "title" | "billingStatus";
+
+export interface DocumentStore {
+  readonly findDocument: (
+    id: string,
+  ) => Promise<{ readonly id: string; readonly organizationId: string } | undefined>;
+  readonly findMember: (where: {
+    readonly organizationId: string;
+    readonly userId: string;
+  }) => Promise<
+    { readonly organizationId: string; readonly userId: string; readonly role: string } | undefined
+  >;
+  readonly updateDocument: (
+    where: { readonly organizationId: string; readonly id: string },
+    change: { readonly field: DocumentField; readonly value: string },
+  ) => Promise<boolean>;
+}
+
+export async function editDocumentAsAgent(
+  store: DocumentStore,
+  session: AgentSessionFacts,
+  args: Readonly<Record<string, unknown>> = {},
+): Promise<200 | 400 | 403 | 404 | 409> {
+  const userId = representedUserId(session);
+  if (userId === undefined) return 403;
+
+  const { documentId, field, value } = args;
+  if (typeof documentId !== "string" || typeof value !== "string") return 400;
+  if (field !== "title" && field !== "billingStatus") return 400;
+
+  // The tenant comes from the stored row and a live membership, never from `args`.
+  const document = await store.findDocument(documentId);
+  if (!document) return 404;
+  const { organizationId } = document;
+  const member = await store.findMember({ organizationId, userId });
+  if (!member) return 404;
+  const input = buildBetterAuthBindInput({
+    session: { userId, activeOrganizationId: organizationId },
+    member,
+    roleMap,
+  });
+  if (!input) return 404;
+
+  const authorization = authorizer.bind(input);
+  const request = {
+    permission: "document:update",
+    resource: trustedResource({ type: "document", id: document.id }, [
+      { type: "workspace", id: organizationId },
+    ]),
+    field,
+  } as const;
+  const decision = authorization.check(request);
+  if (!decision.allowed) {
+    // Keep the explanation on the server. The agent gets a generic refusal.
+    const { trace } = authorization.explain(request);
+    console.info("agent edit denied", { agentId: session.agent.id, code: decision.code, trace });
+    return 403;
+  }
+
+  const updated = await store.updateDocument({ organizationId, id: document.id }, { field, value });
+  return updated ? 200 : 409;
+}
+```
+
+Implement `DocumentStore` with your own queries. `findMember` must read Better Auth's `member` table
+directly, and `updateDocument` must match both the organization and the document ID.
+
+An agent session has no active organization. An Agent Auth grant is not tied to one either, so an
+approved agent can act in every organization where the user's current role allows the edit. If an
+approval should cover a single organization, store that choice in your application and compare it
+with `document.organizationId`.
+
+## 4. Call the check from `onExecute`
+
+```ts title="auth.ts" no-check
+import { agentAuth, agentError } from "@better-auth/agent-auth";
+import { betterAuth } from "better-auth";
+import { editDocumentAsAgent, organizations } from "./authz";
+import { options, store } from "./db";
+
+const refusals = { 400: "BAD_REQUEST", 403: "FORBIDDEN", 404: "NOT_FOUND", 409: "CONFLICT" } as const;
+
+export const auth = betterAuth({
+  ...options,
+  plugins: [
+    organizations(),
+    agentAuth({
+      modes: ["delegated"],
+      capabilities: [{ name: "edit_document", description: "Edit one field of a document" }],
+      async onExecute({ capability, arguments: args, agentSession }) {
+        const status =
+          capability === "edit_document" ? await editDocumentAsAgent(store, agentSession, args) : 404;
+        if (status === 200) return { updated: true };
+        throw agentError(refusals[status], { code: "edit_refused", message: "Edit refused" });
+      },
+    }),
+  ],
+});
+```
+
+Here `options` holds your shared `baseURL`, `database`, `secret` and sign-in settings, and `store`
+implements `DocumentStore`. The plugin verifies the agent's signed token and active grant before it
+calls `onExecute`. Use the plugin's `agentError()` for refusals: 0.6.2 turns an error it does not
+recognize into a `500` that includes the error's message.
+
+`/capability/batch-execute` also calls `onExecute` for each item. It answers `200` with a `failed`
+entry for each refused item, so read the individual results. A capability with a custom `location`
+skips `onExecute`. Its route must verify the agent, the grant and any constraints, then call the same
+check.
+
+## 5. Keep user routes on a hook-free instance
+
+`agentAuth()` installs a `hooks.before` handler. Rolebook cannot prove that a request hook leaves the
+session unchanged, so passing this `auth` to `createBetterAuthCoreBinding()` throws
+`BetterAuthCoreConfigurationError` with the code `CUSTOM_SESSION_UNSUPPORTED`.
+
+For signed-in users, bind a second instance that has the same options and no Agent Auth plugin:
+
+```ts title="authz.ts" group=agent-auth
+export function createUserBinding(
+  options: Pick<BetterAuthOptions, "baseURL" | "database" | "secret">,
+) {
+  // Reads sessions only. Never mount this instance's handler.
+  const userAuth = betterAuth({ ...options, plugins: [organizations()] });
+  return createBetterAuthCoreBinding({ auth: userAuth, roleMap });
+}
+```
+
+Pass it the same `options` as `auth`, including any cookie and session settings you add. Both
+instances then read the same stored sessions, and Rolebook's guard stays fully active. An agent token
+binds nothing here, so user routes answer it with `401`.
+
+To use one instance, you must pass both a trusted `resolveSession` and a trusted `getMember`. Passing
+only one still throws. You then vouch for both reads yourself, so review the plugin's hook again on
+every upgrade. See [Core binding without Sharing](/docs/better-auth#core-binding-without-sharing).
+
+## What each layer refuses
+
+These results come from a live run with a real approval and signed agent tokens. The grant for
+`edit_document` stayed active after Alice's role and membership changed.
+
+| Agent request | Result |
+| --- | --- |
+| Alice is an `editor` in `org_acme`; edit the `title` of its document | `200` |
+| The user has not approved the agent | `403` from Agent Auth |
+| Edit a document in an organization Alice does not belong to, even with `org_acme` in the arguments | `404` |
+| Edit an unknown document | `404`, the same response |
+| Edit `billingStatus` as an `editor` | `403`, with `explain()` logged on the server |
+| Alice is changed from `editor` to `member` | `403` on the next execution |
+| Alice is removed from `org_acme` | `404` on the next execution |
+
+Signing Alice out does not stop the agent. Agent Auth grants outlive the browser session, so revoke
+the agent or its grant to end them.
+
+## Core check or durable delegated authority
+
+A Core check is a point-in-time answer. A role change that lands between `check()` and your `UPDATE`
+is not seen until the next execution. Choose
+[Rolebook delegated authority](/docs/sharing/delegated-authority) when the write itself must enforce
+the decision.
+
+| | Core check in this recipe | Rolebook delegated authority |
+| --- | --- | --- |
+| Approval record | Agent Auth capability grant | Stored, tenant-scoped Rolebook grant |
+| Limits on the agent | Capability, then the user's live role | Grant bounds, then the user's live authority |
+| When it is enforced | Before the write | Inside the write transaction |
+| Retry and evidence | Your application handles both | Sealed attempt handle and committed receipt |
+| Storage | No Rolebook tables | Rolebook Sharing on PostgreSQL or SQLite |
+
+The two grants are separate records. Approving a capability does not issue a Rolebook grant, and
+revoking one does not revoke the other. The
+[`delegated-agent-sqlite` example](https://github.com/rolebook-authz/rolebook/tree/main/examples/delegated-agent-sqlite)
+shows the durable flow from grant to replayed receipt.
