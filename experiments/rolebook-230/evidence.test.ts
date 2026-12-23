@@ -29,7 +29,7 @@ test("the committed records pass", () => {
 	checkDigests(files);
 });
 
-test("four empty blocks fail, although the frozen verdict calls them a go", () => {
+test("no block and four empty blocks fail, although the frozen verdict calls the four a go", () => {
 	const block = { session: 1, fixture: "larger", state: "done", work: [], results: [] } as const;
 	const blocks = [block, block, block, block].map((b) => ({ ...b, work: [], results: [] }));
 	expect(verdict(blocks)).toBe("GO");
@@ -46,7 +46,12 @@ test("four empty blocks fail, although the frozen verdict calls them a go", () =
 		evidence((e) => {
 			e.blocks = [];
 		}),
-	).toThrow();
+	).toThrow("idle CPU of other steps");
+	const nothing = { blocks: [], idleCpuBeforeStart: {} };
+	expect(evidence((e) => Object.assign(e, nothing))).toThrow("the rules give another verdict");
+	expect(evidence((e) => Object.assign(e, nothing, { verdict: "PENDING" }))).toThrow(
+		"the trial is not decided",
+	);
 });
 
 test("a repeated, unfinished or later block fails", () => {
@@ -85,6 +90,81 @@ test("a missing, repeated or renamed workload or work record fails", () => {
 			}),
 		).toThrow(message);
 	}
+});
+
+test("missing or invalid counters of an arm fail", () => {
+	const work = (e: Json, i = 0) => e.blocks[0].work[i];
+	for (const arm of ["original", "control", "trial"]) {
+		expect(
+			evidence((e) => {
+				work(e)[arm] = {};
+			}),
+		).toThrow("is not complete");
+		for (const counter of Object.keys(work(JSON.parse(files["evidence.json"]))[arm]))
+			expect(evidence((e) => delete work(e)[arm][counter])).toThrow("is not complete");
+	}
+	expect(
+		evidence((e) => {
+			for (const one of e.blocks[0].work)
+				Object.assign(one, { original: {}, control: {}, trial: {} });
+		}),
+	).toThrow("is not complete");
+	for (const value of [null, "122", -1])
+		expect(
+			evidence((e) => {
+				work(e).trial.catalogBlocks = value;
+			}),
+		).toThrow("has a value that is no measurement");
+});
+
+test("block counts are zero only for the workloads that were not replayed", () => {
+	const setBlocks = (index: number, value: number) =>
+		evidence((e) => {
+			const { original, control, trial } = e.blocks[0].work[index];
+			for (const arm of [original, control, trial]) arm.rootBlocks = value;
+		});
+	expect(setBlocks(1, 0)).toThrow("has blocks only if it was replayed"); // checkKey
+	expect(setBlocks(6, 9)).toThrow("has blocks only if it was replayed"); // concurrent second page
+});
+
+test("a missing series of the profile fails, also without its median", () => {
+	for (const part of Object.keys(JSON.parse(files["profile.json"]).results[0].samples))
+		expect(
+			profile((p) => {
+				delete p.results[0].samples[part];
+				delete p.results[0].p50[part];
+			}),
+		).toThrow("is not complete");
+});
+
+test("a sample that is no number fails, also when no percentile changes", () => {
+	const clear = (samples: Json[]) => {
+		samples[samples.indexOf(Math.min(...samples))] = null;
+	};
+	expect(evidence((e) => clear(e.blocks[0].results[0].confirmation.samples.trial))).toThrow(
+		"has a value that is no measurement",
+	);
+	expect(profile((p) => clear(p.results[0].samples.commit))).toThrow(
+		"has a value that is no measurement",
+	);
+});
+
+test("missing idle CPU, connection waits and profile counters fail", () => {
+	const confirmation = (e: Json) => e.blocks[0].results[0].confirmation;
+	const invalid = "has a value that is no measurement";
+	expect(evidence((e) => delete confirmation(e).idleCpu)).toThrow(invalid);
+	expect(
+		evidence((e) => {
+			confirmation(e).medianOfLongestConnectionWait = {};
+		}),
+	).toThrow("is not complete");
+	for (const counter of ["calls", "rootBlocks", "catalogBlocks", "idleCpu"])
+		expect(profile((p) => delete p.results[0][counter])).toThrow(invalid);
+	expect(
+		profile((p) => {
+			p.results[0].explained = {};
+		}),
+	).toThrow("is not complete");
 });
 
 test("edited samples, counters, classifications and verdicts fail", () => {

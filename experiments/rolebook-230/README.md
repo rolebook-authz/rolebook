@@ -48,9 +48,13 @@ What the two JSON files keep:
 
 - **Elapsed time:** every measured sample, but no warm-up sample. In `profile.json` that includes every
   part of a call.
-- **Counters:** only medians. That covers driver calls, rows, bytes, blocks, and the planning and execution
-  times of the `EXPLAIN` replays. Of the comparison's waits for a connection, too, only medians remain.
-  The number of catalog statements in each comparison is a total.
+- **Counters of the comparison:** `evidence.json` keeps medians of the driver calls, rows, bytes and failed
+  calls, and of the blocks and the planning and execution times of the `EXPLAIN` replays. A complete traversal
+  is replayed once, so its replay figures are that one value. The concurrent workloads were not replayed.
+  Their block counts are zeros that only mark this. Of the waits for a connection, too, only medians remain. The
+  number of catalog statements in each measurement is a total.
+- **Counters of the profile:** `profile.json` keeps the number of driver calls of the last measured operation,
+  not a median. Its blocks and `EXPLAIN` times are medians of five replays of that operation.
 - **Plans of the catalog statement:** in `evidence.json` the first replay of the target for the original and
   for the alternative, and in `profile.json` the last replay of each case with one connection.
 
@@ -102,7 +106,8 @@ The first form starts with the committed records, which need no database. `evide
   their work records;
 - the medians, percentiles, control differences, classifications and verdicts are the ones that `plan.ts`
   computes from the recorded samples and counters;
-- each log has exactly the steps and idle CPU figures of its JSON file;
+- every expected counter and timing series is there, and every value in it is a number;
+- each log has exactly the steps and pre-start idle CPU windows of its JSON file;
 - all four files have the digests above.
 
 To run only this part: `bun experiments/rolebook-230/evidence.ts` and
@@ -216,21 +221,27 @@ separate untimed replays.
   `reproduce.ts` has: it now checks the records too.
 - The ticket was written against `76431f04`. Since then, `packages/query-postgres/src` has not changed.
 
-`evidence.log` and `evidence.json` agree on the idle CPU figures and on the four confirmations. They
+`evidence.log` and `evidence.json` agree on the pre-start idle CPU windows and on the four confirmations. They
 are the builder's record, and neither can prove that no other run took place.
 
 ## Limits
 
-- The stop rests on one session and one fixture, as the plan allows. Without the unrelated tables,
-  the profile timed only the original, and the two forms were never compared on the second page. The only timed
-  comparison there is the 101-pair check of `checkKey` described under "Method", which cannot support a decision.
+- The stop rests on one session and one fixture, as the plan allows. No decision-quality
+  comparison of the second page without the unrelated tables was recorded. The profile timed only the
+  original there.
+  The smoke run of the reproducer exercises both forms on both fixtures, on the smaller one only in database
+  mode, and compares their results. It also times two pairs of each workload, but discards the timings. The
+  101-pair check of `checkKey` described under "Method" cannot support a decision either.
 - **The frozen rule does not check completeness.** `verdict` in `plan.ts` counts blocks and looks at the
   outcomes it is given. Four copies of one empty block would be a go. The patch's test "only a complete pass
   in both sessions is a go" claims more than it checks, because its blocks hold one workload each. Both stay
   as they were measured. For the committed records, `evidence.ts` enforces completeness. A file
   from a new `--bench` run does not pass through it.
-- **The check of the records finds accidents and partial edits.** It cannot find a consistent change of a record,
-  its log and its digest together. Only the history of this directory shows that.
+- **The check of the records finds accidents and partial edits.** It cannot find a consistent
+  change of a record together with its digest. Many changes need only the JSON file and its digest, because
+  the logs do not contain the field and nothing recomputes it. Examples are the idle CPU during a workload, a
+  plan, and a sample that moves neither the median nor the 95th percentile. Other changes also need an edit
+  of the log. Only the history of this directory shows them.
 - The plan lets a workload other than the target read up to 110% of the original's blocks. The ticket names
   increased median root blocks as a reason to stop, which can also be read as no increase at all. No measured
   workload increased.

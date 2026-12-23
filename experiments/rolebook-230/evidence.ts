@@ -48,8 +48,31 @@ const digest = (text: string) => createHash("sha256").update(text).digest("hex")
 // The profile ran before the alternative existed, with the patch of commit 4bd154349.
 const PROFILE_PATCH = "b4f9493b63f92bf962791d93b1c5de5813c405150615c988f5b43b1532ab43d7";
 
+// What the benchmark records for each measurement. A missing number would pass the comparisons of
+// plan.ts as NaN, so every one has to be there.
+const ARMS = ["original", "control", "trial"] as const;
+const COUNTERS = ["calls", "rows", "bytes", "failed", "rootBlocks", "catalogBlocks"];
+const REPLAYED = ["catalogPlanningBlocks", "catalogPlanningMs", "catalogExecutionMs"];
+const SAMPLES = ["original", "trial", "controlA", "controlB"];
+const PROFILE_PARTS = [
+	"total",
+	"connectionWait",
+	"beginSettingsAndLocks",
+	"catalog",
+	"betweenCatalogAndAuthority",
+	"authority",
+	"candidates",
+	"commit",
+	"otherJavaScript",
+	"decode",
+	"decodeAndAdmit",
+];
+const EXPLAINED = ["catalogPlanningMs", "catalogExecutionMs", "transferAndDriver"];
+
 interface Measurement {
 	samples: Samples;
+	idleCpu: number;
+	medianOfLongestConnectionWait: object;
 	statements: Record<"original" | "trial", { catalog: number; alternative: number }>;
 	p50: unknown;
 	p95: unknown;
@@ -88,6 +111,12 @@ interface Profile {
 		fixture: string;
 		mode: string;
 		connection: string;
+		calls: number;
+		rootBlocks: number;
+		catalogBlocks: number;
+		catalogPlanningBlocks: number;
+		idleCpu: number;
+		explained: object;
 		catalogShare: number;
 		p50: Record<string, number>;
 		samples: Record<string, number[]>;
@@ -104,6 +133,13 @@ function checkRevision(revision: string, patch: string, plan: string, file: stri
 	const [commit = "", ...digests] = revision.split(", ");
 	ok(/^[a-f0-9]{40}$/.test(commit), `${file} names no commit`);
 	deepStrictEqual(digests, [`patch ${patch}`, `plan ${plan}`], `${file} names other files`);
+}
+function checkKeys(record: object, keys: readonly string[], where: string) {
+	deepStrictEqual(Object.keys(record).toSorted(), keys.toSorted(), `${where} is not complete`);
+}
+function checkNumbers(values: readonly unknown[], where: string) {
+	const valid = values.every((value) => Number.isFinite(value) && Number(value) >= 0);
+	ok(valid, `${where} has a value that is no measurement`);
 }
 // The log has to consist of exactly these steps, with times that never go back.
 function checkLog(log: string, steps: string[], file: string) {
@@ -135,7 +171,11 @@ function checkMeasurement(
 	confirmation: boolean,
 	where: string,
 ) {
-	const { p50, p95, outcome } = one;
+	const { p50, p95, outcome, idleCpu, medianOfLongestConnectionWait: waits } = one;
+	checkKeys(one.samples, SAMPLES, `the samples of ${where}`);
+	checkNumbers(Object.values(one.samples).flat(), `the samples of ${where}`);
+	checkKeys(waits, SAMPLES, `the connection waits of ${where}`);
+	checkNumbers([...Object.values(waits), idleCpu], where);
 	const judged = judge(one.samples, target, confirmation);
 	deepStrictEqual({ p50, p95, outcome }, judged, `${where} differs from its samples`);
 	const { original, trial } = one.statements;
@@ -189,12 +229,25 @@ export function checkEvidence(files: Files) {
 			expected.map(({ workload, target }) => ({ workload, target })),
 			`${step} does not have the work of every workload`,
 		);
-		for (const { workload, target, outcome, original, control, trial } of block.work)
+		for (const { workload, target, outcome, ...arms } of block.work) {
+			const where = `the work of ${step}, ${workload}`;
+			// Concurrent workloads are not replayed. Their block counts are zeros that stand for this.
+			const replayed = !workload.includes(" concurrent ");
+			for (const name of ARMS) {
+				const arm = arms[name];
+				checkKeys(arm, replayed ? [...COUNTERS, ...REPLAYED] : COUNTERS, `${where}, ${name},`);
+				checkNumbers(Object.values(arm), `${where}, ${name},`);
+				ok(
+					[arm.rootBlocks, arm.catalogBlocks].every((blocks) => blocks > 0 === replayed),
+					`${where}, ${name}, has blocks only if it was replayed`,
+				);
+			}
 			deepStrictEqual(
 				outcome,
-				judgeWork(original, control, trial, target),
-				`the work of ${step}, ${workload} is classified differently`,
+				judgeWork(arms.original, arms.control, arms.trial, target),
+				`${where} is classified differently`,
 			);
+		}
 		waits.push(step);
 		steps.push(...idle(idleCpuBeforeStart, step));
 		steps.push(...expected.map(({ workload }) => `screening ${step}, ${workload}`));
@@ -237,8 +290,24 @@ export function checkProfile(files: Files) {
 		cases,
 		"the profile does not have the cases of the plan",
 	);
-	for (const { fixture, mode, connection, samples, p50, catalogShare } of profile.results) {
+	for (const result of profile.results) {
+		const { fixture, mode, connection, samples, p50, catalogShare, explained } = result;
 		const where = `the profile of ${fixture}, ${mode}, connection ${connection}`;
+		checkKeys(samples, PROFILE_PARTS, `the samples of ${where}`);
+		checkNumbers(Object.values(samples).flat(), `the samples of ${where}`);
+		checkKeys(explained, EXPLAINED, `the EXPLAIN times of ${where}`);
+		const { calls, rootBlocks, catalogBlocks, catalogPlanningBlocks, idleCpu } = result;
+		checkNumbers(
+			[
+				...Object.values(explained),
+				calls,
+				rootBlocks,
+				catalogBlocks,
+				catalogPlanningBlocks,
+				idleCpu,
+			],
+			where,
+		);
 		ok(
 			Object.values(samples).every((all) => all.length === SCREENING),
 			`${where} is incomplete`,
@@ -275,7 +344,8 @@ export function checkProfile(files: Files) {
 	return profile.verdict;
 }
 
-// The rules above cannot see every edit, for example of a plan or of a sample that is no median.
+// The rules above cannot see every edit, for example of a plan, of the idle CPU during a workload, or
+// of a sample that is neither a median nor a 95th percentile.
 export function checkDigests(files: Files) {
 	for (const name of RECORDS) {
 		const line = `${digest(files[name])}  ${name}\n`;

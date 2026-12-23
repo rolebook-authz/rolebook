@@ -66,9 +66,14 @@ const NAMES = [
 /** The tests of evidence.test.ts, which run in the checkout and need no database. */
 const EVIDENCE_NAMES = [
 	"the committed records pass",
-	"four empty blocks fail, although the frozen verdict calls them a go",
+	"no block and four empty blocks fail, although the frozen verdict calls the four a go",
 	"a repeated, unfinished or later block fails",
 	"a missing, repeated or renamed workload or work record fails",
+	"missing or invalid counters of an arm fail",
+	"block counts are zero only for the workloads that were not replayed",
+	"a missing series of the profile fails, also without its median",
+	"a sample that is no number fails, also when no percentile changes",
+	"missing idle CPU, connection waits and profile counters fail",
 	"edited samples, counters, classifications and verdicts fail",
 	"an edited profile fails",
 	"other plan or patch bytes fail",
