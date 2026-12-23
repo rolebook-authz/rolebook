@@ -156,6 +156,27 @@ export function isSharingAuditReadError(value: unknown): value is SharingAuditRe
 	return constructed.has(value as object);
 }
 
+/** Every error a scan marked with `unsupportedAuditStore()`. */
+const unsupportedStores = new WeakSet<object>();
+
+/**
+ * For a first-party scan: marks the error it throws because its database is confirmed to use another
+ * encoding than UTF-8, which it cannot read exactly. Returns the same error. `read()` passes it on
+ * unchanged, like anything else a scan throws.
+ */
+export function unsupportedAuditStore<E extends Error>(error: E): E {
+	unsupportedStores.add(error);
+	return error;
+}
+
+/**
+ * Whether a scan marked `value` with `unsupportedAuditStore()`. Another error that wraps a marked one
+ * is not marked. Safe for any value, a hostile proxy included.
+ */
+export function isUnsupportedAuditStore(value: unknown): boolean {
+	return unsupportedStores.has(value as object);
+}
+
 /** A checked request, as an adapter's scan receives it. */
 export interface AuditRowScan {
 	readonly tenantId: string;

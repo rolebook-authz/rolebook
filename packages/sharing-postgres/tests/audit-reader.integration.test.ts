@@ -11,6 +11,7 @@ import {
 	type AuditReadPosition,
 	type AuditReadRequest,
 	isSharingAuditReadError,
+	isUnsupportedAuditStore,
 	type SharingAuditReader,
 	sharingAuditReader,
 } from "@rolebook/sharing/internal/transaction-runtime";
@@ -21,7 +22,10 @@ import {
 	checkAuditReaderBranches,
 } from "../../sharing-testkit/runner/audit-reader-branches.js";
 import {
+	arrayReadableOnce,
 	hostileRejections,
+	malformedResults,
+	readableOnce,
 	unreadableHex,
 } from "../../sharing-testkit/runner/audit-reader-rejections.js";
 import {
@@ -29,6 +33,7 @@ import {
 	auditContractRow,
 	auditReaderContract,
 } from "../../sharing-testkit/runner/audit-reader.js";
+import { refusalWithOlderSharing } from "../../sharing-testkit/runner/older-sharing.js";
 import {
 	applyPostgresMigrations,
 	asSerializablePostgresTransaction,
@@ -73,8 +78,30 @@ const REFUSED = [
 	{ encoding: "SQL_ASCII", stored: ["c3a9", "e9"], reads: "\u00e9", one: false },
 ] as const;
 
-/** The refusal is one fixed message, with nothing of the database, a row or the request beside it. */
-function expectRefusal(caught: unknown): void {
+/** Every encoding but UTF8 that a database can have, by the name PostgreSQL reports. */
+const SERVER_ENCODINGS = [
+	"SQL_ASCII",
+	"MULE_INTERNAL",
+	"KOI8R",
+	"KOI8U",
+	"EUC_CN",
+	"EUC_JP",
+	"EUC_JIS_2004",
+	"EUC_KR",
+	"EUC_TW",
+	...[5, 6, 7, 8].map((part) => `ISO_8859_${part}`),
+	...[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((part) => `LATIN${part}`),
+	...[866, 874, 1250, 1251, 1252, 1253, 1254, 1255, 1256, 1257, 1258].map((page) => `WIN${page}`),
+];
+
+/** The encodings that only a client can have. */
+const CLIENT_ENCODINGS = ["BIG5", "GB18030", "GBK", "JOHAB", "SHIFT_JIS_2004", "SJIS", "UHC"];
+
+/**
+ * The refusal is one fixed message, with nothing of the database, a row or the request beside it.
+ * It is marked as an unsupported store only when the database said that it has another encoding.
+ */
+function expectRefusal(caught: unknown, marked = true): void {
 	expect(caught).toBeInstanceOf(Error);
 	const { name, message, cause } = caught as Error;
 	expect({ name, message, cause, own: Object.keys(caught as Error) }).toEqual({
@@ -84,6 +111,7 @@ function expectRefusal(caught: unknown): void {
 		own: [],
 	});
 	expect(isSharingAuditReadError(caught)).toBe(false);
+	expect(isUnsupportedAuditStore(caught)).toBe(marked);
 }
 
 interface Database {
@@ -472,6 +500,14 @@ for (const target of TARGETS)
 							)
 						).map((position) => position.occurredAt),
 					).toEqual(edges);
+			});
+
+			test("the server spells the encodings as the reader expects them", async () => {
+				const names = [...SERVER_ENCODINGS, ...CLIENT_ENCODINGS, "UTF8"];
+				const { rows } = await world.executor.query(
+					"SELECT pg_encoding_to_char(id) AS name FROM generate_series(0, 100) AS id WHERE pg_encoding_to_char(id) <> ''",
+				);
+				expect(rows.map((row) => String(row.name)).toSorted()).toEqual(names.toSorted());
 			});
 
 			test("an ID with a NUL names no row, and is not sent", async () => {
@@ -1137,20 +1173,155 @@ describe("the audit reader on PostgreSQL", () => {
 
 	test("an answer that does not say UTF-8 in every row is refused", async () => {
 		const empty = { encoding: "UTF8", stored: null, occurredAt: null };
+		const named = (encoding: unknown) => [{ ...empty, encoding }];
 		expect((await answering(empty).read(request())).rows).toEqual([]);
 		for (const rows of [
 			[],
-			[{ ...empty, encoding: "SQL_ASCII" }],
 			[{ ...empty, encoding: null }],
 			[{ stored: null }],
-			[answer({ encoding: "EUC_JP" })],
 			[answer({}), answer({ encoding: undefined })],
+			// Not how PostgreSQL reports another encoding of a database. UNICODE is an alias of UTF8.
+			...["UNICODE", "NOT_AN_ENCODING", ...CLIENT_ENCODINGS, "euc_jp", "utf8", "UTF-8"].map(named),
+			...["", "SQL_ASCII\n", " LATIN1", 6, true, ["SQL_ASCII"]].map(named),
+			// In another encoding the statement answers with one row, and no audit row in it.
+			[answer({ encoding: "EUC_JP" })],
+			[{ encoding: "EUC_JP" }],
+			[answer({}), answer({ encoding: "EUC_JP" })],
+			[
+				{ ...empty, encoding: "EUC_JP" },
+				{ ...empty, encoding: "EUC_JP" },
+			],
+			[{ ...empty, encoding: "EUC_JP" }, empty],
+			[empty, { ...empty, encoding: "EUC_JP" }],
 		] as SqlRow[][])
 			expectRefusal(
 				await answering(...rows)
 					.read(request())
 					.catch((error: unknown) => error),
+				false,
 			);
+	});
+
+	test("the answer of a database in another encoding marks the refusal, through each executor", async () => {
+		expect(SERVER_ENCODINGS).toHaveLength(34);
+		for (const encoding of SERVER_ENCODINGS) {
+			const rows = [{ encoding, stored: null, occurredAt: null }];
+			const query = async () => ({ rows, rowCount: 1 });
+			const client = { query, release: () => undefined };
+			const unsafe = async () => rows;
+			for (const reader of [
+				answering(...rows),
+				readerThrough(createPgExecutor({ connect: async () => client } as never)),
+				readerThrough(createPostgresJsExecutor({ unsafe, begin: unsafe, array: unsafe } as never)),
+			])
+				expectRefusal(await reader.read(request()).catch((error: unknown) => error));
+		}
+	});
+
+	test("one read of each value decides, whatever a second read would give", async () => {
+		const empty = { encoding: "UTF8", stored: null, occurredAt: null };
+		const fail = () => {
+			throw new Error("sentinel");
+		};
+		const read = async (row: SqlRow, column: string, first: () => unknown) => {
+			const once = readableOnce(row, column, first);
+			const caught = await answering(once.row as SqlRow)
+				.read(request())
+				.then(
+					(page) => page.rows,
+					(error: unknown) => error,
+				);
+			expect(once.reads()).toBe(1);
+			return caught;
+		};
+		expect(await read(empty, "encoding", () => "UTF8")).toEqual([]);
+		expect(await read(empty, "stored", () => null)).toEqual([]);
+		expect(await read(answer({}), "encoding", () => "UTF8")).toHaveLength(1);
+		expect(await read(answer({}), "stored", () => true)).toHaveLength(1);
+		expectRefusal(await read(empty, "encoding", () => "EUC_JP"));
+		expectRefusal(await read({ ...empty, encoding: "EUC_JP" }, "stored", () => null));
+		expectRefusal(await read(empty, "encoding", () => null), false);
+		// A value that cannot be read confirms nothing, and what reading it throws goes nowhere.
+		expectRefusal(await read(empty, "encoding", fail), false);
+		expectRefusal(await read(empty, "stored", fail), false);
+		expectRefusal(await read({ ...empty, encoding: "EUC_JP" }, "stored", fail), false);
+	});
+
+	/** What a read gives for exactly this result: a copy of its rows would hide what is wrong. */
+	const outcome = (result: unknown) =>
+		readerOver(async () => result as never)
+			.read(request())
+			.then(
+				(page) => page.rows.map((row) => row.position.eventId),
+				(error: unknown) => error,
+			);
+
+	test("a result without an array of rows is refused without the mark", async () => {
+		const empty = { encoding: "UTF8", stored: null, occurredAt: null };
+		for (const row of [empty, { ...empty, encoding: "EUC_JP" }, answer({})])
+			for (const [name, result] of malformedResults(row)) {
+				const caught = await outcome(result);
+				expect([name, caught instanceof Error]).toEqual([name, true]);
+				expectRefusal(caught, false);
+			}
+	});
+
+	test("the rows it checks are the rows it returns, each read once by its index", async () => {
+		const empty = { encoding: "UTF8", stored: null, occurredAt: null };
+		const other = { ...empty, encoding: "EUC_JP" };
+		// Neither the iterator nor the methods of the executor's array decide what it holds.
+		for (const [first, second] of [
+			[empty, other],
+			[other, empty],
+			[answer({}), other],
+		] as const)
+			for (const yielded of [first, second]) {
+				const rows = Object.assign([first, second], {
+					[Symbol.iterator]: () => [yielded].values(),
+					map: () => [],
+				});
+				expectRefusal(await outcome({ rows }), false);
+			}
+		// A length that shrinks between two reads.
+		for (const pair of [
+			[empty, other],
+			[other, empty],
+		]) {
+			const lengths = [2, 1];
+			const rows = new Proxy(pair, {
+				get: (own, key) => (key === "length" ? (lengths.shift() ?? 1) : Reflect.get(own, key)),
+			});
+			expectRefusal(await outcome({ rows }), false);
+		}
+		for (const [stored, events] of [
+			[[empty], []],
+			[[answer({ eventId: "6131" })], ["a1"]],
+			[
+				[answer({ eventId: "6131" }), answer({ eventId: "6132" })],
+				["a1", "a2"],
+			],
+		] as const) {
+			const once = arrayReadableOnce<SqlRow>(stored);
+			const result = readableOnce({}, "rows", () => once.rows);
+			expect(await outcome(result.row)).toEqual(events);
+			expect(result.reads()).toBe(1);
+			expect(once.reads).toEqual(["length", ...stored.keys()].map(String));
+		}
+		// A second read of the index would return a row whose encoding nothing had checked.
+		const held = [answer({ eventId: "6131" }), answer({ eventId: "6132", encoding: "EUC_JP" })];
+		const rows = Object.defineProperty([] as SqlRow[], 0, { get: () => held.shift() });
+		expect(await outcome({ rows })).toEqual(["a1"]);
+	});
+
+	test("an older Sharing without the mark gets the same refusal, unmarked", () => {
+		expect(
+			refusalWithOlderSharing(new URL("./audit-reader-older-sharing.ts", import.meta.url)),
+		).toEqual({
+			mark: "undefined",
+			name: "Error",
+			message: "The Sharing audit reader requires a UTF-8 PostgreSQL database",
+			marked: false,
+		});
 	});
 
 	test("a rejection of the driver reaches the caller unchanged, whatever it is", async () => {
