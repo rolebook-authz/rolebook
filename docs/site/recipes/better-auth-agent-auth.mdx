@@ -173,7 +173,11 @@ export async function editDocumentAsAgent(
 ```
 
 Implement `DocumentStore` with your own queries. `findMember` must read Better Auth's `member` table
-directly, and `updateDocument` must match both the organization and the document ID.
+directly. `updateDocument` must match both the organization and the document ID, and must return
+`false` when zero rows change, which produces the `409`. If you add attribute conditions to the
+policy (such as `authorId`), pass the observed values to `updateDocument` and re-assert those mutable
+facts in the SQL `WHERE` clause, as the
+[Better-T-Stack recipe](/docs/recipes/better-t-stack) does.
 
 An agent session has no active organization. An Agent Auth grant is not tied to one either, so an
 approved agent can act in every organization where the user's current role allows the edit. If an
@@ -192,6 +196,7 @@ const refusals = { 400: "BAD_REQUEST", 403: "FORBIDDEN", 404: "NOT_FOUND", 409: 
 
 export const auth = betterAuth({
   ...options,
+  disabledPaths: ["/host/update"],
   plugins: [
     organizations(),
     agentAuth({
@@ -213,10 +218,18 @@ implements `DocumentStore`. The plugin verifies the agent's signed token and act
 calls `onExecute`. Use the plugin's `agentError()` for refusals: 0.6.2 turns an error it does not
 recognize into a `500` that includes the error's message.
 
+Disabling `/host/update` is defense in depth for multi-user organization apps. The route answers
+`404`, so it cannot be used to change a host's public key or default capabilities over HTTP. Manage
+host updates through your own server-side workflow instead. If `options` already sets
+`disabledPaths`, merge the two lists.
+
 `/capability/batch-execute` also calls `onExecute` for each item. It answers `200` with a `failed`
-entry for each refused item, so read the individual results. A capability with a custom `location`
-skips `onExecute`. Its route must verify the agent, the grant and any constraints, then call the same
-check.
+entry for each refused item, so read the individual results.
+
+If a capability has a custom `location`, agents normally call that URL directly. However,
+`/capability/execute` and `/capability/batch-execute` still accept the capability, ignore its
+`location` and run `onExecute`. Enforce the Rolebook check in both `onExecute` and the custom route.
+The custom route must also verify the agent, the grant and any constraints before that check.
 
 ## 5. Keep user routes on a hook-free instance
 
@@ -227,18 +240,16 @@ session unchanged, so passing this `auth` to `createBetterAuthCoreBinding()` thr
 For signed-in users, bind a second instance that has the same options and no Agent Auth plugin:
 
 ```ts title="authz.ts" group=agent-auth
-export function createUserBinding(
-  options: Pick<BetterAuthOptions, "baseURL" | "database" | "secret">,
-) {
+export function createUserBinding(options: Omit<BetterAuthOptions, "plugins">) {
   // Reads sessions only. Never mount this instance's handler.
   const userAuth = betterAuth({ ...options, plugins: [organizations()] });
   return createBetterAuthCoreBinding({ auth: userAuth, roleMap });
 }
 ```
 
-Pass it the same `options` as `auth`, including any cookie and session settings you add. Both
-instances then read the same stored sessions, and Rolebook's guard stays fully active. An agent token
-binds nothing here, so user routes answer it with `401`.
+Pass it the same shared `options` as `auth`, including any cookie, session and `secondaryStorage`
+settings. Both instances then read the same stored sessions, and Rolebook's guard stays fully active.
+An agent token binds nothing here, so user routes answer it with `401`.
 
 To use one instance, you must pass both a trusted `resolveSession` and a trusted `getMember`. Passing
 only one still throws. You then vouch for both reads yourself, so review the plugin's hook again on
@@ -247,7 +258,8 @@ every upgrade. See [Core binding without Sharing](/docs/better-auth#core-binding
 ## What each layer refuses
 
 These results come from a live run with a real approval and signed agent tokens. The grant for
-`edit_document` stayed active after Alice's role and membership changed.
+`edit_document` stayed active after Alice's role and membership changed. The "not approved" row assumes
+that the host has no default capabilities, which is the plugin's default.
 
 | Agent request | Result |
 | --- | --- |
@@ -259,8 +271,11 @@ These results come from a live run with a real approval and signed agent tokens.
 | Alice is changed from `editor` to `member` | `403` on the next execution |
 | Alice is removed from `org_acme` | `404` on the next execution |
 
-Signing Alice out does not stop the agent. Agent Auth grants outlive the browser session, so revoke
-the agent or its grant to end them.
+Signing Alice out does not stop the agent, because Agent Auth grants outlive the browser session. To
+end access, revoke the agent or its host, not just the grant. After an agent session expires, the
+agent's next request reactivates it and reissues the host's default capabilities as active grants.
+Keep `edit_document` out of host default capabilities, both in the plugin's `defaultHostCapabilities`
+option and in any `default_capabilities` sent to `/host/create`.
 
 ## Core check or durable delegated authority
 
