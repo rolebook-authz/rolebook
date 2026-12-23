@@ -53,10 +53,15 @@ for (const driver of DRIVERS) {
 					`INSERT INTO project_rolebook_member (tenant_id, resource_id, subject_type, subject_id, role, created_at, created_by_type, created_by_id, expires_at) VALUES ('tenant-acme', $1, $2, $3, $4, '2000-01-01T00:00:00Z', 'user', 'seed', $5)`,
 					[projectId, subject.type, subject.id, role, expiresAt],
 				);
-			const addUser = (id: string, groups: readonly string[], expiresAt: string | null) =>
+			const addUser = (
+				id: string,
+				groups: readonly string[],
+				expiresAt: string | null,
+				eligible = true,
+			) =>
 				database.exec(
-					`INSERT INTO ${database.schema}.identity_projection (tenant_id, subject_type, id, eligible, revision, assignments, groups, attributes, expires_at) VALUES ('tenant-acme', 'user', $1, true, 1, '[]', $2, '{}', $3)`,
-					[id, JSON.stringify(groups.map(team)), expiresAt],
+					`INSERT INTO ${database.schema}.identity_projection (tenant_id, subject_type, id, eligible, revision, assignments, groups, attributes, expires_at) VALUES ('tenant-acme', 'user', $1, $4, 1, '[]', $2, '{}', $3)`,
+					[id, JSON.stringify(groups.map(team)), expiresAt, eligible],
 				);
 			/** Loads at `NOW`, and returns the assignments of a complete document or the refusal. */
 			const loadAtNow = async (userId: string, projectId: string) => {
@@ -88,6 +93,14 @@ for (const driver of DRIVERS) {
 				// Projections expiring at the load's instant and one microsecond after it.
 				await addUser("hank", [], NOW);
 				await addUser("iris", ["design"], "2026-12-02T10:00:00.123457Z");
+				await addUser("jack", [], NOW, false);
+				// A resource with an owner and no memberships.
+				await database.exec(
+					`INSERT INTO ${database.schema}.project (tenant_id, id, version, title, archived, priority) VALUES ('tenant-acme', 'empty', '1', 'Empty', false, 0)`,
+				);
+				await database.exec(
+					"INSERT INTO project_rolebook_owner (tenant_id, resource_id, subject_type, subject_id, created_at, created_by_type, created_by_id) VALUES ('tenant-acme', 'empty', 'user', 'bob', '2000-01-01T00:00:00Z', 'user', 'seed')",
+				);
 				// A subject whose holder list is itself and three groups, each with its own membership.
 				await addUser("gina", ["ops", "design", QUOTED], null);
 				await addMember("p1", user("gina"), "viewer", null);
@@ -112,6 +125,19 @@ for (const driver of DRIVERS) {
 				expect(await loadAtNow("iris", "p2")).toEqual([
 					held(team("design"), "project_blocked", "p2"),
 				]);
+			});
+
+			test("an ineligible projection is stale from its exact expiry, not confirmed absence", async () => {
+				expect(await loadAtNow("jack", "p2")).toBe("unavailable");
+			});
+
+			// With no membership to match, PostgreSQL can answer the membership query without reading the
+			// holder list, so nothing but the expiry check refuses this load. With statistics it chose
+			// such a plan when this was written; the expected results do not depend on it.
+			test("a projection is stale from its exact expiry on a resource without memberships", async () => {
+				await database.exec("ANALYZE project_rolebook_member");
+				expect(await loadAtNow("gina", "empty")).toEqual([]);
+				expect(await loadAtNow("hank", "empty")).toBe("unavailable");
 			});
 
 			test("memberships of the subject and of each of its groups are all matched", async () => {

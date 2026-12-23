@@ -407,10 +407,12 @@ the contract catches (omitted denies, cross-tenant fallback, ignored live policy
 enrollment, a projection gap or an ineligible row read as absence before its expiry, unavailable
 reported as `not_found`, stale clock, and more). An end-to-end test through `createDecisionService`
 shows `ALLOWED`, `EXPLICIT_DENY`, 403 `subject_or_resource_unavailable` for another tenant's
-resource and 503 `authority_unavailable` after a policy activation. Further tests serve a PGlite
-deny membership expiring 500 microseconds after the load's instant, in the same millisecond, and
-refuse case-variant tenant, subject and resource keys against real SQLite `COLLATE NOCASE` columns.
-A deployment still owns its identity projection writer's completeness.
+resource and 503 `authority_unavailable` after a policy activation. Further tests, run through each
+of those PostgreSQL drivers, serve a deny membership expiring 500 microseconds after the load's
+instant, in the same millisecond, omit a grant expiring at the instant, and refuse a projection
+expiring at it, on a resource without memberships too. SQLite tests refuse case-variant tenant,
+subject and resource keys against real `COLLATE NOCASE` columns. A deployment still owns its
+identity projection writer's completeness.
 
 ## Outcomes
 
