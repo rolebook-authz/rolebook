@@ -2,13 +2,12 @@
 // node originals.mjs [directory with the original .json.gz files]
 // Rebuilds the JSON each plain-text result was converted from and compares it with the recorded
 // digest. With a directory, it also checks the original files themselves.
-import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { gunzipSync } from "node:zlib";
-import { readJson, readText } from "./lib/pins.mjs";
-import { originalPayload, parseResult, RESULTS } from "./lib/results.mjs";
+import { RESULTS } from "./lib/experiments.mjs";
+import { digest, readJson, readText } from "./lib/pins.mjs";
+import { originalPayload, parseResult } from "./lib/results.mjs";
 
-const digest = (value) => createHash("sha256").update(value).digest("hex");
 const directory = process.argv[2];
 const { files } = readJson(`${RESULTS}originals.json`);
 for (const [name, { gzipSha256, payloadSha256 }] of Object.entries(files)) {

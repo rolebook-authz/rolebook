@@ -1,0 +1,4 @@
+{
+	"note": "Every replication that was started. The harness adds an entry before the first sample. Never remove one.",
+	"replications": {}
+}

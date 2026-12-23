@@ -1,9 +1,15 @@
 /* global console */
 // Recomputes every table and verdict from the stored raw samples. Every experiment is judged alone and
 // gets its own summary.md: results/ itself, and each replication in a directory below it.
-import { writeFileSync } from "node:fs";
-import { fixtureJson, readJson, ROOT } from "./lib/pins.mjs";
-import { experimentDirectory, readExperiments, RUNTIMES } from "./lib/results.mjs";
+import {
+	checkReplaceable,
+	openStore,
+	readExperiments,
+	replaceFile,
+	summaryFile,
+} from "./lib/experiments.mjs";
+import { ROOT, verifyMethod } from "./lib/pins.mjs";
+import { RUNTIMES } from "./lib/results.mjs";
 import {
 	describeSession,
 	engineOf,
@@ -15,12 +21,9 @@ import {
 	summary,
 } from "./lib/stats.mjs";
 
-const plan = readJson(`${ROOT}plan.json`);
-const inputs = {
-	plan,
-	cases: fixtureJson("cases.json"),
-	cedar: readJson(`${ROOT}pins.json`).cedarWasm.version,
-};
+// A changed plan or judging module stops the report before it reads any evidence.
+const store = openStore(verifyMethod());
+const { plan } = store;
 const names = [...plan.sessions, plan.confirmation];
 const micro = (value) => (value < 10 ? value.toFixed(2) : value.toFixed(1));
 const heading = [
@@ -146,14 +149,11 @@ const sessionCell = (judged, recorded) =>
 const bold = (verdict) => (verdict === LEAD ? "**lead on this host**" : verdict);
 const label = (replication) => replication ?? "first experiment";
 
-/** The judged runtimes of every experiment, the first one before its replications. */
-const evidenceOf = Object.fromEntries(
-	RUNTIMES.map((runtime) => [runtime, readExperiments(runtime, inputs)]),
-);
-const experiments = evidenceOf.node.map(({ replication }, index) => ({
-	replication,
+// Every directory and target is checked here, before the first summary is written.
+const experiments = readExperiments(store).map((experiment) => ({
+	...experiment,
 	runtimes: RUNTIMES.map((runtime) => {
-		const evidence = evidenceOf[runtime][index];
+		const evidence = experiment.runtimes[runtime];
 		return {
 			runtime,
 			evidence,
@@ -163,7 +163,20 @@ const experiments = evidenceOf.node.map(({ replication }, index) => ({
 	}),
 }));
 
-function writeSummary({ replication, runtimes }) {
+/** One line for each runtime that has sessions, without claiming more than was compared. */
+function agreement(runtimes) {
+	const compared = runtimes
+		.filter(({ evidence }) => Object.keys(evidence.sessions).length > 1)
+		.map(({ runtime, evidence }) => `${runtime} (${Object.keys(evidence.sessions).join(", ")})`);
+	if (compared.length === 0) return "No runtime has two sessions to compare.";
+	return (
+		"The sessions of one runtime agree on the recorded build and host specification: " +
+		`${compared.join("; ")}. Different runtimes are not compared with each other, and two machines ` +
+		"with the same specification cannot be told apart."
+	);
+}
+
+function summarize({ replication, runtimes }) {
 	lines = [...heading];
 	const pairRows = [];
 	const engineRows = [];
@@ -200,7 +213,14 @@ function writeSummary({ replication, runtimes }) {
 		"",
 		...(problems.length === 0
 			? [
-					"Every recorded session holds the complete frozen matrix, and the sessions agree on build and host.",
+					"Every recorded session holds the complete frozen matrix.",
+					agreement(runtimes),
+					...(replication === undefined
+						? [
+								"The six original sessions match `originals.json`. They predate the recorded judging method and",
+								"the digest of the whole build, so their build is known only by source tree and one built file.",
+							]
+						: []),
 				]
 			: [
 					"Every verdict of a runtime listed here is inconclusive.",
@@ -231,20 +251,34 @@ function writeSummary({ replication, runtimes }) {
 		table(
 			["Experiment", "Runtime", "Engine", "Verdict"],
 			experiments.flatMap((each) =>
-				each.runtimes.flatMap(({ runtime, engines }) =>
-					engines.map(({ engine, verdict }) => [label(each.replication), runtime, engine, verdict]),
-				),
+				each.abandoned
+					? [[label(each.replication), "all", "all", "abandoned, no evidence"]]
+					: each.runtimes.flatMap(({ runtime, engines }) =>
+							engines.map(({ engine, verdict }) => [
+								label(each.replication),
+								runtime,
+								engine,
+								verdict,
+							]),
+						),
 			),
 		);
 	}
-	const file = `${experimentDirectory(replication)}summary.md`;
-	writeFileSync(file, `${lines.join("\n")}\n`);
+	const file = summaryFile(replication, store);
 	const inconclusive = (rows) => rows.filter((row) => row.at(-1) === INCONCLUSIVE).length;
-	for (const problem of problems) console.log(`Evidence problem: ${problem}`);
-	console.log(
+	const message = [
+		...problems.map((problem) => `Evidence problem: ${problem}`),
 		`Wrote ${file.slice(ROOT.length)}: ${inconclusive(pairRows)} of ${pairRows.length} pair verdicts ` +
 			`and ${inconclusive(engineRows)} of ${engineRows.length} engine verdicts are inconclusive`,
-	);
+	].join("\n");
+	return { file, text: `${lines.join("\n")}\n`, message };
 }
 
-for (const experiment of experiments) writeSummary(experiment);
+const summaries = experiments.filter(({ exists }) => exists).map(summarize);
+for (const { file } of summaries) checkReplaceable(file);
+for (const { file, text, message } of summaries) {
+	replaceFile(file, text);
+	console.log(message);
+}
+for (const { replication, abandoned } of experiments)
+	if (abandoned) console.log(`${replication} was registered and has no evidence: abandoned`);

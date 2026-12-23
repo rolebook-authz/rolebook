@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 export const ROOT = fileURLToPath(new URL("../", import.meta.url));
@@ -9,7 +9,45 @@ export const readText = (path) => readFileSync(path, "utf8");
 export const readJson = (path) => JSON.parse(readText(path));
 export const fixtureText = (name) => readText(`${ROOT}fixtures/${name}`);
 export const fixtureJson = (name) => JSON.parse(fixtureText(name));
-export const sha256 = (path) => createHash("sha256").update(readFileSync(path)).digest("hex");
+export const digest = (value) => createHash("sha256").update(value).digest("hex");
+export const sha256 = (path) => digest(readFileSync(path));
+
+/** JSON text with sorted object keys, so equal content always gives equal text. */
+export const canonical = (value) =>
+	JSON.stringify(value, (_, each) =>
+		each && typeof each === "object" && !Array.isArray(each)
+			? Object.fromEntries(Object.entries(each).sort(([a], [b]) => (a < b ? -1 : 1)))
+			: each,
+	);
+
+/** Every file below a directory, as sorted relative paths. A link would hide what was measured. */
+function filesBelow(root, path) {
+	return readdirSync(`${root}${path}`, { withFileTypes: true })
+		.filter(({ name }) => name !== ".DS_Store")
+		.flatMap((entry) => {
+			const below = `${path}/${entry.name}`;
+			if (entry.isDirectory()) return filesBelow(root, below);
+			if (!entry.isFile()) throw new Error(`${below} is not a regular file`);
+			return [below];
+		})
+		.sort();
+}
+const digestFiles = (root, paths) =>
+	digest(paths.map((path) => `${sha256(`${root}${path}`)}  ${path}\n`).join(""));
+
+/** The complete build output that is measured, not only its entry file. */
+export const buildDigest = (root = REPO) => digestFiles(root, filesBelow(root, "dist"));
+
+/** Everything here that takes part in a measurement: code, fixtures, plan, pins and lockfiles. */
+export const harnessDigest = (root = ROOT) =>
+	digestFiles(root, [
+		...readdirSync(root)
+			.filter((name) => /\.(mjs|json|lock)$/.test(name) && !name.endsWith(".test.mjs"))
+			.sort(),
+		...["fixtures", "lib", "native/src"].flatMap((path) => filesBelow(root, path)),
+		"native/Cargo.lock",
+		"native/Cargo.toml",
+	]);
 
 /**
  * Compares the one locked `cedar-policy` entry with the pin. Name, version, registry and checksum are
@@ -65,27 +103,56 @@ export function builtExecutable(messages, name) {
 	return executables[0];
 }
 
+/** What every new session and registration records: the plan, the cases and the judging code. */
+export const methodOf = (pins) => ({
+	"plan.json": pins.plan,
+	"fixtures/cases.json": pins.fixtures["cases.json"],
+	...pins.method,
+});
+
+function changedFiles(pins) {
+	const expected = {
+		...Object.fromEntries(
+			Object.entries(pins.fixtures).map(([name, value]) => [`fixtures/${name}`, value]),
+		),
+		"plan.json": pins.plan,
+		"results/originals.json": pins.originals,
+		...pins.method,
+	};
+	return Object.entries(expected)
+		.map(([name, value]) => [name, value, sha256(`${ROOT}${name}`)])
+		.filter(([, value, actual]) => actual !== value)
+		.map(([name, value, actual]) => `${name}: expected ${value}, found ${actual}`);
+}
+const refuseChanges = (problems) => {
+	if (problems.length > 0) throw new Error(`Pinned inputs changed:\n${problems.join("\n")}`);
+};
+
+/** Compare the plan, fixtures and judging code with pins.json. Needs no installed package. */
+export function verifyMethod() {
+	const pins = readJson(`${ROOT}pins.json`);
+	refuseChanges(changedFiles(pins));
+	return pins;
+}
+
 /** Compare every frozen input and the Cedar pins with the installed and locked files. */
 export function verifyPins() {
 	const pins = readJson(`${ROOT}pins.json`);
-	const problems = [];
+	const problems = changedFiles(pins);
 	const expect = (label, actual, expected) => {
 		if (actual !== expected) problems.push(`${label}: expected ${expected}, found ${actual}`);
 	};
-	for (const [name, digest] of Object.entries(pins.fixtures))
-		expect(`fixtures/${name}`, sha256(`${ROOT}fixtures/${name}`), digest);
-	expect("plan.json", sha256(`${ROOT}plan.json`), pins.plan);
 	const installed = `${ROOT}node_modules/@cedar-policy/cedar-wasm/`;
 	expect(
 		"cedar-wasm version",
 		readJson(`${installed}package.json`).version,
 		pins.cedarWasm.version,
 	);
-	for (const [name, digest] of Object.entries(pins.cedarWasm.files))
-		expect(`cedar-wasm/${name}`, sha256(`${installed}${name}`), digest);
+	for (const [name, value] of Object.entries(pins.cedarWasm.files))
+		expect(`cedar-wasm/${name}`, sha256(`${installed}${name}`), value);
 	if (!readText(`${ROOT}bun.lock`).includes(`"${pins.cedarWasm.integrity}"`))
 		problems.push("bun.lock does not hold the pinned cedar-wasm integrity");
 	problems.push(...lockedCrateProblems(readText(`${ROOT}native/Cargo.lock`), pins.cedarRust));
-	if (problems.length > 0) throw new Error(`Pinned inputs changed:\n${problems.join("\n")}`);
+	refuseChanges(problems);
 	return pins;
 }

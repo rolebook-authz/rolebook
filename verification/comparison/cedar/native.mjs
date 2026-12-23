@@ -6,35 +6,45 @@ import { execFileSync } from "node:child_process";
 import { cpus } from "node:os";
 import { dirname } from "node:path";
 import { readArguments } from "./lib/arguments.mjs";
+import { checkSession, claimSession, openStore } from "./lib/experiments.mjs";
 import { environment, hostSample, isIdle } from "./lib/host.mjs";
-import { builtCrateProblems, builtExecutable, readJson, ROOT, verifyPins } from "./lib/pins.mjs";
-import { PARITY_CHECKS, reserveResult, writeResult } from "./lib/results.mjs";
+import {
+	builtCrateProblems,
+	builtExecutable,
+	readJson,
+	ROOT,
+	sha256,
+	verifyPins,
+} from "./lib/pins.mjs";
+import { PARITY_CHECKS } from "./lib/results.mjs";
 
 const plan = readJson(`${ROOT}plan.json`);
 const {
 	session,
-	directory,
+	replication,
 	allowBusy,
 	"parity-only": parityOnly,
 } = readArguments(process.argv.slice(2), plan, "parity-only");
-const { cedarRust } = verifyPins();
+const pins = verifyPins();
+const { cedarRust } = pins;
+const store = openStore(pins);
 const cwd = `${ROOT}native`;
 const idle = (sample) => isIdle(sample, plan.idleHost, cpus().length);
 const refuseBusy = (sample) => {
 	if (!idle(sample) && !allowBusy)
 		throw new Error(`The host is not idle: ${JSON.stringify(sample)}`);
 };
-let file;
-let measured;
+let request;
 if (!parityOnly) {
-	measured = {
+	const measured = {
 		...environment(),
 		runtime: `native ${execFileSync("rustc", ["--version"], { cwd, encoding: "utf8" }).trim()}`,
 		cedar: cedarRust.version,
 	};
 	// Refused here, before the build, when the evidence already exists or is out of order. The host
 	// is sampled again after the build, and that later sample is the recorded one.
-	file = reserveResult(session, "native", { plan, environment: measured, allowBusy, directory });
+	request = { session, runtime: "native", replication, allowBusy, environment: measured };
+	checkSession(request, store);
 	refuseBusy(await hostSample());
 }
 const cargo = (...args) =>
@@ -74,16 +84,18 @@ if (parityOnly) process.exit();
 const pairs = session === plan.confirmation ? plan.confirmationPairs : plan.sessionPairs;
 const started = await hostSample();
 refuseBusy(started);
+request.environment.companionSha256 = sha256(companion);
+// From here on the session is spent, whether it finishes or not.
+const claim = claimSession(request, store);
 const output = run(pairs, plan.warmupsPerVariant, plan.freshRequestsPerRun);
 const finished = await hostSample();
 const result = {
-	session,
 	pairs,
-	environment: { ...measured, cedar: output.cedar },
+	environment: { ...request.environment, cedar: output.cedar },
 	host: { started, finished },
 	idle: idle(started) && idle(finished),
 	parityChecks: [output.verified],
 	lanes: output.lanes,
 };
-writeResult(file, result);
-console.log(`native ${session}: ${pairs} pairs, idle host ${result.idle}, wrote ${file}`);
+claim.finish(result);
+console.log(`native ${session}: ${pairs} pairs, idle host ${result.idle}, wrote ${claim.label}`);

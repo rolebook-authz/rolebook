@@ -13,6 +13,15 @@
 		"unguarded.rolebook.json": "e95140f829a91713c35a00bbf33da0abc4f80ad0a8353a508e81c308a71a57a0"
 	},
 	"plan": "cf33140e269548b0dea80b218ac52c93f75200fbb25ed2f1a91a45988a0f80d4",
+	"originals": "f7799b569c8f4f97f7609662b50d8e9af73fb4696bfce024e57b7616fe2f9cbf",
+	"method": {
+		"lib/experiments.mjs": "05fd5fa6706cebd666218ce4e568a6673109a98946ac247b0c080a563bd8857f",
+		"lib/host.mjs": "0042165082efa37d10f0b50b8958534ba0ccb0a81c3ba3e5f05f323eab3c5f03",
+		"lib/pins.mjs": "650a97c40aead7f2afbd173a166d24a94eeda8045f73b0f2b8fe8eb07fe25036",
+		"lib/results.mjs": "a2651cbbdf7fd1a079e5b63d4efc217f51603fb2cd60a065f4033a31f6b4553d",
+		"lib/stats.mjs": "212fb2a3108a193b8c1a8cca18bcc480cc3abb60af0cc34ef78fcc69c65777ad",
+		"report.mjs": "8e789a0f6257a35bfab3ead2a96ba4ea6506bd69585006e3bde8aa0be74069f6"
+	},
 	"cedarWasm": {
 		"version": "4.15.0",
 		"integrity": "sha512-j/5dIUzaEy9MsCOGiFewmeptRTmS3lrnZSYIZlPKw6123725oLHFkIaxVSNJXkmxLNcOT/uMLYQl94RYf4i2og==",

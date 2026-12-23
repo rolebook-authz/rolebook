@@ -19,17 +19,18 @@ dependency to any Rolebook package. Nothing here is a public performance claim.
 `5f9f92e9af79bb0314ca290a832348c30879cd86`, the version it was specified for. `pins.json` holds
 the pins, and each entry point stops when a check it runs fails:
 
-| Check | `parity.mjs` | `measure.mjs` | `native.mjs` |
-| --- | --- | --- | --- |
-| Digest of every fixture and of the plan | yes | yes | yes |
-| `cedar-wasm` version, npm integrity and installed file digests | yes | yes | yes |
-| `cedar-policy` name, version, registry and checksum, from its one `native/Cargo.lock` entry | yes | yes | yes |
-| Version that `cedar-wasm` reports, and its required exports | yes | no | no |
-| Commit recorded inside the crate that Cargo built from, and its name, version and registry | no | no | yes |
-| Version that the native binary reports, and native outcomes | no | no | yes, before any timing |
+| Check | `report.mjs` | `parity.mjs` | `measure.mjs` | `native.mjs` |
+| --- | --- | --- | --- | --- |
+| Digest of every fixture and of the plan | yes | yes | yes | yes |
+| Digest of every module that judges a session, and of `results/originals.json` | yes | yes | yes | yes |
+| `cedar-wasm` version, npm integrity and installed file digests | no | yes | yes | yes |
+| `cedar-policy` name, version, registry and checksum, from its one `native/Cargo.lock` entry | no | yes | yes | yes |
+| Version that `cedar-wasm` reports, and its required exports | no | yes | no | no |
+| Commit recorded inside the crate that Cargo built from, and its name, version and registry | no | no | no | yes |
+| Version that the native binary reports, and native outcomes | no | no | no | yes, before any timing |
 
-`report.mjs` recomputes verdicts from the stored files. It checks the evidence and the recorded Cedar
-version, not the installed packages.
+`report.mjs` recomputes verdicts from the stored files and works without installed packages. It also checks
+the evidence itself, including the recorded Cedar version.
 
 Policies and expected results in `fixtures/` were written by hand. An approver assigned at workspace A may
 approve its invoices at or below the approver's current limit. A true or missing hold explicitly
@@ -56,7 +57,9 @@ node report.mjs
 ```
 
 `native.mjs --parity-only` builds the companion and verifies its pins and outcomes without timing anything.
-Run `node pin.mjs` only after a reviewed change to a fixture or to the plan.
+Run `node pin.mjs` only after a reviewed change to a fixture, to the plan or to a judging module. A new
+digest of a judging module is a change of method. Replications registered before it then become
+inconclusive, so make such a change before the first one or not at all.
 
 ### Replicate on an idle host
 
@@ -78,22 +81,44 @@ node native.mjs --replication idle-1 --session confirm
 node report.mjs
 ```
 
+- **Registered first.** Just before the first sample, the harness adds the replication to
+  `results/replications.json` with its start time, source tree and judging method, and creates its
+  directory. A name has up to 64 lowercase letters, digits and hyphens and starts with a letter. Reserved
+  names, names that Git ignores and names that were used before are refused.
 - **Judged alone.** `report.mjs` writes one summary per experiment. A session never counts for another
-  experiment, and a replication that repeats samples of another one is inconclusive. The first experiment
-  keeps its own result, whatever a replication shows.
-- **Reported together.** Once a replication exists, every summary lists the verdicts of all experiments.
-  Commit every replication that was started, including rejected and incomplete ones.
-- **Recorded once.** An existing session is refused before anything is sampled, and the write refuses it as
-  well. There is no retry. A second regular session, or any other sample file in the directory, makes the
-  whole experiment inconclusive.
+  experiment, and each new file records the replication it belongs to. The first experiment keeps its own
+  result, whatever a replication shows.
+- **No copies.** When the same samples occur more than once, every replication that holds them is
+  inconclusive for that runtime, because the files cannot show which one is the source. The order of
+  lanes and keys does not matter. The six files of the first experiment must match `results/originals.json`.
+- **Reported together.** Once a replication is registered, every summary lists the verdicts of all
+  experiments, and names a replication without evidence as abandoned. Commit the registry and every
+  replication that was started, including rejected and incomplete ones.
+- **Recorded once.** The harness claims the result file before the first sample and refuses a session that
+  exists. A session that starts and never finishes leaves an empty file and is spent. There is no
+  retry. A second regular session, or any other sample file in the directory, makes the whole experiment
+  inconclusive.
 - **Confirmation.** It needs s1 and s2 of the same runtime first and runs once, whatever its outcome. No
   regular session can follow it.
 - **One build and host.** A session on another build or host than the recorded ones of its runtime is
   refused, and so are local changes in `src/`. A second host needs its own replication.
 - **Idle host.** A busy host is refused. For s1 and s2, `--allow-busy` records the session anyway, but it
   uses up that session and can never support a lead. The confirmation refuses the flag.
+- **Plain files only.** A symbolic link or an invalid directory name directly in `results/`, or a linked
+  summary, stops the report before it writes anything. The harness refuses them too. A link or directory
+  inside a replication makes it inconclusive. A new summary replaces the old file and is never written
+  through it.
 
-`measure.mjs --smoke` checks the harness without printing or writing a timing.
+These checks catch mistakes and careless edits. They cannot stop someone who rewrites the files, and nothing
+in a repository can prove that nobody ran a replication and left it unpublished. Two limits follow from
+recording no serial number, host name or other identifying value:
+
+- Two machines with the same specification cannot be told apart.
+- Build and host are compared between the sessions of one runtime, not between the runtimes of one
+  replication.
+
+`measure.mjs --smoke` checks the harness without printing or writing a timing. `--smoke` and
+`--parity-only` take no other flag.
 
 No CI job runs this harness. Before trusting a regenerated report on a later revision, rerun `parity.mjs`
 and the statistics tests.
@@ -138,8 +163,9 @@ The plan is frozen. Where its wording allows two readings, the code takes the st
 - **All four pairs.** Pair results are intermediate. Only the engine table of the report can state a lead,
   and it needs all four pairs. One pair without a lead gives the engine no lead.
 - **Evidence.** The report requires the exact frozen matrix, exactly one file for each session, the parity
-  counts of the frozen fixtures, and one build and host. It recomputes host eligibility from the recorded observations and ignores the stored flag, except to check
-  that they agree. Any problem makes every verdict of that runtime inconclusive and is printed.
+  counts of the frozen fixtures, the pinned judging method, and one build and host. The build is the digest of
+  all of `dist/`, and the harness files have a digest of their own. The report recomputes host eligibility
+  from the recorded observations and ignores the stored flag, except to check that they agree. Any problem makes every verdict of that runtime inconclusive and is printed.
 
 ### Known properties of the frozen fixture
 
@@ -225,7 +251,8 @@ the six sessions were recorded.
   alone cannot prove that the digests came from the original files. Anyone who has those files can pass
   their directory to `originals.mjs`.
 - **`pins.json`, after sampling.** The list `requiredExports` moved into `parity.mjs`. The crate name and
-  registry were added later. No pinned version or digest changed.
+  registry, the digests of the judging modules and the digest of `results/originals.json` were added later.
+  No pinned version or earlier digest changed.
 - **Judging code, after sampling.** `results/summary.md` was regenerated by corrected judging code from
   unchanged samples. The earlier code could give both engines a lead, because it judged each pair alone.
   It rejected an improvement of exactly 10%, did not compare case noise with the improvement, skipped that
@@ -240,11 +267,16 @@ the six sessions were recorded.
   on the idle host and the 10% noise ceiling, and such a statistic blocks a lead instead. Example: in s1,
   the request median improves by 4% with 6% noise, and s2 and the confirmation are accepted with a lead. The
   frozen code rejected s1 and gave a lead from s2 and the confirmation. The current code accepts s1 without a
-  lead, so the result is no lead. The new rule can turn a lead into no lead, but never the reverse. It does not change the recorded
-  verdicts, because every session had a busy host. The rule is locked by the commit that adds this
-  sentence, before any replication is sampled.
-- **Harness safeguards, after sampling.** The refusals to overwrite or mix evidence, `--replication` and
-  `--parity-only` were added. An interim `--retry` option, which could replace a rejected session, was
+  lead, so the result is no lead. The new rule can turn a lead or an inconclusive result into no lead. It never turns
+  either no lead or an inconclusive result into a lead. It does not change the recorded verdicts, because
+  every session had a busy host. The rule is locked by the digests under `method` in `pins.json`, before any
+  replication is sampled. Every new session records these digests, and evidence from another method is
+  inconclusive.
+- **Six older files.** The recorded sessions predate the judging digests, the replication name and the digests
+  of the whole build and of the harness. Those fields are missing and are not added afterwards. The report
+  accepts that only for the six files whose digest is in `results/originals.json`, and says so.
+- **Harness safeguards, after sampling.** The refusals to overwrite, copy or mix evidence, the registry,
+  `--replication` and `--parity-only` were added. An interim `--retry` option, which could replace a rejected session, was
   removed before anyone used it. The timed code paths did not change. `measure.mjs` and `cold.mjs` have not been run from start to
   finish since these edits.
 

@@ -295,7 +295,10 @@ Unrun.
 
 ### Evidence check
 
-Every recorded session holds the complete frozen matrix, and the sessions agree on build and host.
+Every recorded session holds the complete frozen matrix.
+The sessions of one runtime agree on the recorded build and host specification: node (s1, s2); bun (s1, s2); native (s1, s2). Different runtimes are not compared with each other, and two machines with the same specification cannot be told apart.
+The six original sessions match `originals.json`. They predate the recorded judging method and
+the digest of the whole build, so their build is known only by source tree and one built file.
 
 ### Engines
 

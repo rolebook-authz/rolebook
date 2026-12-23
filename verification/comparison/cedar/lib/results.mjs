@@ -1,48 +1,12 @@
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+// The format of one result file and its comparison with the frozen matrix.
 import { isIdle } from "./host.mjs";
-import { readText, ROOT } from "./pins.mjs";
+import { canonical } from "./pins.mjs";
 
-export const RESULTS = `${ROOT}results/`;
 export const RUNTIMES = ["node", "bun", "native"];
 /** The matched and ledger checks of the frozen fixtures. The native companion has no ledger. */
 export const PARITY_CHECKS = { node: [636, 32], bun: [636, 32], native: [32] };
 const ARMS = ["main", "control-1", "control-2"];
 const NATIVE_VARIANTS = ["native-fresh", "native-prebuilt"];
-
-/**
- * One directory is one experiment. The first one is `results/` itself. A replication has its own
- * directory below it, so its sessions can never complete another experiment.
- */
-export function experimentDirectory(replication) {
-	if (replication === undefined) return RESULTS;
-	if (!/^[a-z][a-z0-9-]*$/.test(replication))
-		throw new Error("--replication needs a name of lowercase letters, digits and hyphens");
-	return `${RESULTS}${replication}/`;
-}
-
-/** The names of all replications, in order. */
-export const replications = (directory = RESULTS) =>
-	readdirSync(directory, { withFileTypes: true })
-		.filter((entry) => entry.isDirectory())
-		.map(({ name }) => name)
-		.sort();
-
-const fileName = (session, runtime) => `${session}-${runtime}.jsonl`;
-const sessionNames = (plan) => [...plan.sessions, plan.confirmation];
-
-/** Sample files that are not the one file of a session, such as a further attempt. */
-function strayFiles(directory, plan) {
-	const expected = sessionNames(plan).flatMap((session) =>
-		RUNTIMES.map((runtime) => fileName(session, runtime)),
-	);
-	return existsSync(directory)
-		? readdirSync(directory)
-				.filter((name) => name.endsWith(".jsonl") && !expected.includes(name))
-				.sort()
-		: [];
-}
 
 /** Plain text so raw samples stay reviewable: one line for the session, then one per lane. */
 export function parseResult(text) {
@@ -58,14 +22,12 @@ export function parseResult(text) {
 	return { ...head, lanes };
 }
 
-/** `wx` makes the write itself refuse an existing file, whatever was checked before sampling. */
-export function writeResult(file, { lanes, ...session }) {
+export function serializeResult({ lanes, ...session }) {
 	const lines = [
 		session,
 		...Object.entries(lanes).map(([lane, samples]) => ({ lane, ...samples })),
 	];
-	mkdirSync(dirname(file), { recursive: true });
-	writeFileSync(file, `${lines.map((line) => JSON.stringify(line)).join("\n")}\n`, { flag: "wx" });
+	return `${lines.map((line) => JSON.stringify(line)).join("\n")}\n`;
 }
 
 /** The JSON text that was compressed before the samples were converted to plain text. */
@@ -88,10 +50,10 @@ const isCount = (value) => Number.isSafeInteger(value) && value >= 0;
 const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 const sameSet = (left, right) => same([...left].sort(), [...right].sort());
 const isAmount = (value) => Number.isFinite(value) && value >= 0;
-const time = (sample) => (isText(sample.at) ? Date.parse(sample.at) : Number.NaN);
+export const time = (sample) => (isText(sample.at) ? Date.parse(sample.at) : Number.NaN);
 
 /** Problems with the recorded host observations themselves, before any limit is applied. */
-function hostProblems({ host, environment }) {
+export function hostProblems({ host, environment }) {
 	const problems = [];
 	if (!(isCount(environment?.logicalCpus) && environment.logicalCpus > 0))
 		problems.push("the logical CPU count is missing");
@@ -113,7 +75,7 @@ function hostProblems({ host, environment }) {
 }
 
 /** Recomputed from the recorded observations and CPU count, never from the stored flag. */
-const wasIdle = ({ host, environment }, plan) =>
+export const wasIdle = ({ host, environment }, plan) =>
 	[host.started, host.finished].every((sample) =>
 		isIdle(sample, plan.idleHost, environment.logicalCpus),
 	);
@@ -132,19 +94,27 @@ export function expectedCases(mix, mode, plan) {
 	return order;
 }
 
-/** Only Cedar has a schema phase. Results from before the single setup have no build count. */
-function coldObservation(value, variant) {
+/** Only Cedar has a schema phase. The original sessions predate the single setup and its count. */
+const coldObservation = (original) => (value, variant) => {
 	const { engineBuilds, loadMs, compileMs, schemaMs, firstRequestMs, startupMs, rssMiB } = value;
 	return (
 		[loadMs, compileMs, firstRequestMs].every(isAmount) &&
 		(variant.startsWith("cedar") ? isAmount(schemaMs) : schemaMs === null) &&
 		[startupMs, rssMiB].every((each) => isAmount(each) && each > 0) &&
-		(engineBuilds === undefined || engineBuilds === 1)
+		engineBuilds === (original ? undefined : 1)
 	);
-}
+};
 
-/** Compares one result with the frozen matrix. Returns every problem, or an empty list. */
-export function validateResult(result, { session, runtime, plan, cases, cedar }) {
+const experiment = (replication) => replication ?? "the first experiment";
+
+/**
+ * Compares one result with the frozen matrix. Returns every problem, or an empty list. `original` is
+ * true only for the files listed in `originals.json`, which predate some of the recorded fields.
+ */
+export function validateResult(
+	result,
+	{ session, runtime, plan, cases, cedar, method, replication, original },
+) {
 	const host = hostProblems(result);
 	const problems = [...host];
 	const expect = (valid, problem) => {
@@ -164,8 +134,20 @@ export function validateResult(result, { session, runtime, plan, cases, cedar })
 	);
 	expect(environment.cedar === cedar, `Cedar ${environment.cedar} is not the pinned ${cedar}`);
 	expect(environment.rolebookSourceClean === true, "the Rolebook source had local changes");
-	for (const key of ["os", "cpu", "rolebookSourceTree", "rolebookRuntimeSha256"])
-		expect(isText(environment[key]), `environment.${key} is missing`);
+	const texts = ["os", "cpu", "rolebookSourceTree", "rolebookRuntimeSha256"];
+	if (!original) {
+		texts.push("rolebookBuildSha256", "harnessSha256");
+		if (native) texts.push("companionSha256");
+		expect(
+			result.replication === (replication ?? null),
+			`it was recorded for ${experiment(result.replication)}, not for ${experiment(replication)}`,
+		);
+		expect(
+			canonical(result.method ?? null) === canonical(method),
+			"it was recorded under another judging method",
+		);
+	}
+	for (const key of texts) expect(isText(environment[key]), `environment.${key} is missing`);
 	expect(isCount(environment.memoryGiB), "environment.memoryGiB is missing");
 	const [checks, expectedChecks] = [result.parityChecks, PARITY_CHECKS[runtime]].map((each) =>
 		JSON.stringify(each),
@@ -232,13 +214,13 @@ export function validateResult(result, { session, runtime, plan, cases, cedar })
 			["check", "explain-conditions"],
 			(value) => isCount(value) && value > 0,
 		);
-		complete("cold", result.cold, plan.coldVariants, coldObservation);
+		complete("cold", result.cold, plan.coldVariants, coldObservation(original));
 	}
 	return problems;
 }
 
-// The commit is left out: recording a session is itself a commit. The source tree and the built
-// runtime identify what was measured.
+// The commit is left out: recording a session is itself a commit. The original sessions predate the
+// digests of the whole build, the harness and the companion.
 const IDENTITY = [
 	"runtime",
 	"os",
@@ -247,130 +229,12 @@ const IDENTITY = [
 	"memoryGiB",
 	"rolebookSourceTree",
 	"rolebookRuntimeSha256",
+	"rolebookBuildSha256",
+	"harnessSha256",
+	"companionSha256",
 	"cedar",
 ];
 
-const digestOf = (result) =>
-	createHash("sha256").update(JSON.stringify(result.lanes)).digest("hex");
-
-/** Sessions must be separate runs of one build on one host, and the confirmation comes last. */
-function setProblems(sessions, plan) {
-	const problems = [];
-	const digests = new Map();
-	const byTime = Object.values(sessions).sort(
-		(left, right) => time(left.result.host.started) - time(right.result.host.started),
-	);
-	for (const [index, { name, session, result }] of byTime.entries()) {
-		const digest = digestOf(result);
-		if (digests.has(digest))
-			problems.push(`${name} holds the same samples as ${digests.get(digest)}`);
-		digests.set(digest, name);
-		const previous = byTime[index - 1];
-		if (previous && time(result.host.started) < time(previous.result.host.finished))
-			problems.push(`${name} overlaps ${previous.name}`);
-		const next = byTime[index + 1];
-		if (session === plan.confirmation && next)
-			problems.push(`${name} was recorded before ${next.name}`);
-	}
-	for (const key of IDENTITY)
-		if (new Set(byTime.map(({ result }) => result.environment[key])).size > 1)
-			problems.push(`the sessions differ in ${key}`);
-	return problems;
-}
-
-/**
- * Reads and checks one runtime of one experiment: exactly one s1, one s2 and at most one
- * confirmation. Any other sample file in the directory is a problem.
- */
-export function readEvidence(runtime, { plan, cases, cedar, directory = RESULTS }) {
-	const problems = strayFiles(directory, plan).map(
-		(name) => `${name}: an experiment has one file for each session and runtime`,
-	);
-	const sessions = {};
-	for (const session of sessionNames(plan)) {
-		const name = fileName(session, runtime);
-		if (!existsSync(`${directory}${name}`)) continue;
-		try {
-			const result = parseResult(readText(`${directory}${name}`));
-			const found = validateResult(result, { session, runtime, plan, cases, cedar });
-			problems.push(...found.map((problem) => `${name}: ${problem}`));
-			const idle = hostProblems(result).length === 0 && wasIdle(result, plan);
-			sessions[session] = { name, session, result, idle, valid: found.length === 0 };
-		} catch (error) {
-			problems.push(`${name}: unreadable evidence, ${error.message}`);
-			sessions[session] = { name, session, idle: false, valid: false };
-		}
-	}
-	if (sessions[plan.confirmation])
-		for (const session of plan.sessions)
-			if (!sessions[session]) problems.push(`${plan.confirmation}: ${session} was never recorded`);
-	if (Object.values(sessions).every(({ valid }) => valid))
-		problems.push(...setProblems(sessions, plan));
-	return { problems, sessions };
-}
-
-/**
- * Every experiment of one runtime, the first one before its replications. They are judged apart. A
- * replication that repeats samples of an earlier experiment in this list is not independent.
- */
-export function readExperiments(runtime, { directory = RESULTS, ...inputs }) {
-	const seen = new Map();
-	return [undefined, ...replications(directory)].map((replication) => {
-		const evidence = readEvidence(runtime, {
-			...inputs,
-			directory: replication === undefined ? directory : `${directory}${replication}/`,
-		});
-		for (const { name, result } of Object.values(evidence.sessions)) {
-			if (!result) continue;
-			const digest = digestOf(result);
-			const source = seen.get(digest);
-			if (source && source.replication !== replication)
-				evidence.problems.push(`${name} holds the same samples as ${source.label}`);
-			else seen.set(digest, { replication, label: `${replication ?? "results"}/${name}` });
-		}
-		return { replication, ...evidence };
-	});
-}
-
-/**
- * Chooses the file for a new session before anything is sampled, or throws. `environment` is the
- * build and host about to be measured.
- */
-export function reserveResult(
-	session,
-	runtime,
-	{ plan, environment, allowBusy = false, directory = RESULTS },
-) {
-	if (!sessionNames(plan).includes(session)) throw new Error("Unknown --session");
-	if (!RUNTIMES.includes(runtime)) throw new Error(`Unknown runtime ${runtime}`);
-	const file = (each) => `${directory}${fileName(each, runtime)}`;
-	const recorded = sessionNames(plan).filter((each) => existsSync(file(each)));
-	const stray = strayFiles(directory, plan);
-	if (stray.length > 0) throw new Error(`${stray.join(", ")}: not part of one experiment`);
-	if (session === plan.confirmation) {
-		// The confirmation can only be spent on an idle host.
-		if (allowBusy) throw new Error("The confirmation does not accept --allow-busy");
-		const missing = plan.sessions.filter((each) => !recorded.includes(each));
-		if (missing.length > 0)
-			throw new Error(`The confirmation needs ${missing.join(" and ")} for ${runtime} first`);
-	}
-	if (recorded.includes(session))
-		throw new Error(
-			`${fileName(session, runtime)} exists, and an experiment records each session once. ` +
-				"A new experiment needs --replication",
-		);
-	if (recorded.includes(plan.confirmation))
-		throw new Error(`The ${runtime} confirmation is recorded, so no regular session can follow it`);
-	if (environment.rolebookSourceClean !== true)
-		throw new Error("The Rolebook source has local changes");
-	for (const each of recorded) {
-		const known = parseResult(readText(file(each))).environment;
-		const different = IDENTITY.filter((key) => known[key] !== environment[key]);
-		if (different.length > 0)
-			throw new Error(
-				`${fileName(each, runtime)} has another ${different.join(", ")}. ` +
-					"One experiment measures one build on one host",
-			);
-	}
-	return file(session);
-}
+/** The recorded build and host facts in which two sessions differ, as far as both record them. */
+export const identityDifferences = (left, right) =>
+	IDENTITY.filter((key) => key in left && key in right && left[key] !== right[key]);

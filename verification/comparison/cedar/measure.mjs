@@ -7,14 +7,15 @@ import { cpus } from "node:os";
 import { readArguments } from "./lib/arguments.mjs";
 import { cedar } from "./lib/cedar.mjs";
 import { ENGINES } from "./lib/engines.mjs";
+import { checkSession, claimSession, openStore } from "./lib/experiments.mjs";
 import { environment, hostSample, isIdle, runtime } from "./lib/host.mjs";
 import { cases, ledgerCases, matchedCases } from "./lib/parity.mjs";
 import { readJson, ROOT, verifyPins } from "./lib/pins.mjs";
 import { record } from "./lib/records.mjs";
-import { PARITY_CHECKS, reserveResult, writeResult } from "./lib/results.mjs";
+import { PARITY_CHECKS } from "./lib/results.mjs";
 
 const plan = readJson(`${ROOT}plan.json`);
-const { session, directory, smoke, allowBusy } = readArguments(
+const { session, replication, smoke, allowBusy } = readArguments(
 	process.argv.slice(2),
 	plan,
 	"smoke",
@@ -27,12 +28,16 @@ const pairs = smoke
 		? plan.confirmationPairs
 		: plan.sessionPairs;
 
-const measured = { ...environment(), cedar: cedar.getCedarVersion() };
+const store = openStore(verifyPins());
+const request = {
+	session,
+	runtime: runtimeName,
+	replication,
+	allowBusy,
+	environment: { ...environment(), cedar: cedar.getCedarVersion() },
+};
 // Refused here, before anything is sampled, when the evidence already exists or is out of order.
-const file = smoke
-	? undefined
-	: reserveResult(session, runtimeName, { plan, environment: measured, allowBusy, directory });
-verifyPins();
+if (!smoke) checkSession(request, store);
 const idle = (sample) => isIdle(sample, plan.idleHost, cpus().length);
 const started = await hostSample();
 if (!idle(started) && !allowBusy)
@@ -46,6 +51,8 @@ if (parity.some(({ failures }) => failures.length > 0))
 const parityChecks = parity.map(({ checks }) => checks);
 if (String(parityChecks) !== String(PARITY_CHECKS[runtimeName]))
 	throw new Error(`Parity ran ${parityChecks} checks, not ${PARITY_CHECKS[runtimeName]}`);
+// From here on the session is spent, whether it finishes or not.
+const claim = smoke ? undefined : claimSession(request, store);
 
 const now = () => process.hrtime.bigint();
 const nanoseconds = (from) => Number(now() - from);
@@ -194,9 +201,8 @@ const cold = sample(plan.coldVariants, (variant) =>
 
 const finished = await hostSample();
 const result = {
-	session,
 	pairs,
-	environment: measured,
+	environment: request.environment,
 	host: { started, finished },
 	idle: idle(started) && idle(finished),
 	parityChecks,
@@ -208,5 +214,7 @@ if (smoke) {
 	console.log(`${runtime} smoke run passed`);
 	process.exit();
 }
-writeResult(file, result);
-console.log(`${runtime} ${session}: ${pairs} pairs, idle host ${result.idle}, wrote ${file}`);
+claim.finish(result);
+console.log(
+	`${runtime} ${session}: ${pairs} pairs, idle host ${result.idle}, wrote ${claim.label}`,
+);

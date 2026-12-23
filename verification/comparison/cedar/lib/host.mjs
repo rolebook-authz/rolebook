@@ -1,8 +1,8 @@
 /* global process */
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { arch, cpus, loadavg, release, totalmem, type } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
-import { REPO, sha256 } from "./pins.mjs";
+import { buildDigest, harnessDigest, REPO, sha256 } from "./pins.mjs";
 
 export const runtime = process.versions.bun
 	? `bun ${process.versions.bun}`
@@ -33,6 +33,7 @@ export async function hostSample() {
 export const isIdle = (sample, { minimumIdleCpu, maximumLoadPerCpu }, logicalCpus) =>
 	sample.idleCpu >= minimumIdleCpu && sample.load[0] / logicalCpus <= maximumLoadPerCpu;
 
+/** Specifications only. Nothing here may identify a machine or a person. */
 export function environment() {
 	const git = (...args) => execFileSync("git", ["-C", REPO, ...args], { encoding: "utf8" }).trim();
 	return {
@@ -45,5 +46,16 @@ export function environment() {
 		rolebookSourceTree: git("rev-parse", "HEAD:src"),
 		rolebookSourceClean: git("status", "--porcelain", "--", "src") === "",
 		rolebookRuntimeSha256: sha256(`${REPO}dist/internal/runtime.js`),
+		rolebookBuildSha256: buildDigest(),
+		harnessSha256: harnessDigest(),
 	};
+}
+
+/** Whether Git would leave this path out of a commit. `git check-ignore` answers 0, 1 or an error. */
+export function isIgnored(path) {
+	const { status, stderr } = spawnSync("git", ["-C", REPO, "check-ignore", "-q", "--", path], {
+		encoding: "utf8",
+	});
+	if (status !== 0 && status !== 1) throw new Error(`git check-ignore failed: ${stderr}`);
+	return status === 0;
 }
