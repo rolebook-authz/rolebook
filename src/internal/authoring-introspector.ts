@@ -34,20 +34,32 @@ const OFFERED_OPERATORS = [
 	"greaterThanOrEqual",
 ] as const satisfies readonly ValueOperator[];
 
-/** The operators with an entry of exactly that type: an entry widened to a union offers none. */
-type Offered<Entries extends readonly ValueOperator[]> = {
-	[Index in keyof Entries]: {
-		[Operator in ValueOperator]: [Entries[Index], Operator] extends [Operator, Entries[Index]]
-			? Operator
-			: never;
-	}[ValueOperator];
-}[number];
+/** The one operator an entry is typed as; `any` and an entry widened to a union offer none. */
+type ExactOperator<Entry> = 0 extends 1 & Entry
+	? never
+	: {
+			[Operator in ValueOperator]: [Entry, Operator] extends [Operator, Entry] ? Operator : never;
+		}[ValueOperator];
+
+/**
+ * The operators without an entry of their own. Entries are taken off either end of the list, so a
+ * spread of unknown length between them offers none. A conditional spread makes the list a union of
+ * tuples: an operator missing from any of them is missing.
+ */
+type Missing<Entries, Operators = ValueOperator> = Entries extends readonly [
+	infer First,
+	...infer Others,
+]
+	? Missing<Others, Exclude<Operators, ExactOperator<First>>>
+	: Entries extends readonly [...infer Others, infer Last]
+		? Missing<Others, Exclude<Operators, ExactOperator<Last>>>
+		: Operators;
 
 /** Compiles only while the list above offers every `ValueOperator`; the error names an omission. */
-const VALUE_OPERATORS: [ValueOperator] extends [Offered<typeof OFFERED_OPERATORS>]
+const VALUE_OPERATORS: [Missing<typeof OFFERED_OPERATORS>] extends [never]
 	? readonly ValueOperator[]
 	: readonly ValueOperator[] & {
-			readonly missingOperator: Exclude<ValueOperator, Offered<typeof OFFERED_OPERATORS>>;
+			readonly missingOperator: Missing<typeof OFFERED_OPERATORS>;
 		} = OFFERED_OPERATORS;
 
 const EMPTY: readonly never[] = Object.freeze([]);

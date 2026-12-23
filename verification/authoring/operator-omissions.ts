@@ -8,7 +8,8 @@
  * - the untouched copy passes both;
  * - removing any one operator fails the type check with exactly the missing-operator error naming
  *   it, and independently fails the handwritten order test;
- * - an entry widened to `ValueOperator`, or a spread in place of an entry, counts as missing;
+ * - an entry widened to `ValueOperator` or typed `any`, or a spread of unknown or conditional length
+ *   in place of an entry, counts as missing;
  * - an unknown entry fails the type check;
  * - swapping two entries fails the order test, and repeating one fails the uniqueness test.
  *
@@ -110,6 +111,10 @@ const quoted = (operator: string): string => `"${operator}"`;
 const ENTRIES = OPERATORS.map(quoted);
 const WIDENED = [`${ENTRIES[0]} as ValueOperator`, ...ENTRIES.slice(1)];
 
+/** The entries with the one for `operator` replaced by another expression. */
+const replacing = (operator: string, expression: string): string[] =>
+	ENTRIES.map((entry) => (entry === quoted(operator) ? expression : entry));
+
 const swapped = [...ENTRIES];
 [swapped[9], swapped[10]] = [swapped[10] as string, swapped[9] as string];
 
@@ -140,10 +145,31 @@ const CASES: readonly Case[] = [
 	},
 	{
 		name: "replace lessThanOrEqual with a spread of ValueOperator[]",
-		entries: ENTRIES.map((entry) =>
-			entry === quoted("lessThanOrEqual") ? "...([] as readonly ValueOperator[])" : entry,
+		entries: replacing("lessThanOrEqual", "...([] as readonly ValueOperator[])"),
+		typecheck: reportsMissing("lessThanOrEqual"),
+	},
+	...["equals", "lessThanOrEqual"].map((operator): Case => ({
+		name: `replace ${operator} with an empty spread typed as ${operator}`,
+		entries: replacing(operator, `...([] as readonly ${quoted(operator)}[])`),
+		typecheck: reportsMissing(operator),
+	})),
+	{
+		name: "replace lessThanOrEqual with a conditional spread",
+		entries: replacing(
+			"lessThanOrEqual",
+			'...(Math.random() > 0 ? (["lessThanOrEqual"] as const) : ([] as const))',
 		),
 		typecheck: reportsMissing("lessThanOrEqual"),
+	},
+	{
+		name: "replace lessThanOrEqual with an implicit any",
+		entries: replacing("lessThanOrEqual", String.raw`JSON.parse("\"equals\"")`),
+		typecheck: reportsMissing("lessThanOrEqual"),
+	},
+	{
+		name: "assert equals as any",
+		entries: replacing("equals", '"equals" as any'),
+		typecheck: reportsMissing("equals"),
 	},
 	{
 		name: "add an unknown operator",

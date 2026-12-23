@@ -704,7 +704,7 @@ jobs:
         bun-version: 1.4.3
     - name: Install locked dependencies
       run: bun ci
-    - name: Prove that an omitted, reordered or repeated operator is caught
+    - name: Prove that an omitted, widened, reordered or repeated operator is caught
       run: bun verification/authoring/operator-omissions.ts
   changeset-check:
     name: Check changesets

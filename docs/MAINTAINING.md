@@ -178,12 +178,13 @@ The root task inside the runner is `verify:core`, never `verify`, so the runner 
   [RUNTIME_SUPPORT.md](./RUNTIME_SUPPORT.md).
 - `bun run lint:workflows` runs the pinned, hash-checked actionlint over `.github/workflows`.
 - `bun verification/authoring/operator-omissions.ts` checks the operator list behind
-  `introspectAuthoring` by editing it in disposable copies. The source type check rejects an omitted
-  operator by name, an unknown entry, and an entry widened to a union such as `ValueOperator`. The
-  type check accepts a swapped or repeated entry; the introspector tests catch those. The script
-  refuses a list that holds anything but double-quoted operators, such as an assertion, a comment or
-  a spread, and `tests/v4-authoring-operator-omissions.test.ts` checks that refusal. After adding a
-  `ValueOperator`, update the handwritten lists in the script and in
+  `introspectAuthoring` by editing it in disposable copies. The source type check rejects an unknown
+  entry and names every operator without an entry of its own. An entry widened to a union such as
+  `ValueOperator`, an entry typed `any`, and a spread whose length is unknown or conditional do not
+  count as one. The type check accepts a swapped or repeated entry; the introspector tests catch
+  those. The script refuses a list that holds anything but double-quoted operators, such as an
+  assertion, a comment or a spread, and `tests/v4-authoring-operator-omissions.test.ts` checks that
+  refusal. After adding a `ValueOperator`, update the handwritten lists in the script and in
   `tests/v4-authoring-introspector.test.ts`.
 
 ### Better Auth compatibility matrix
