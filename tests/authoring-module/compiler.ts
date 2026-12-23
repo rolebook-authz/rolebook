@@ -561,7 +561,10 @@ export function createModuleCompiler(core: CoreInternals) {
 
 		charge(): void {
 			const { policy } = this.module;
-			if (!plain(policy)) return;
+			if (!plain(policy)) {
+				this.add(dataCost(policy).nodes, "/policy");
+				return;
+			}
 			this.add(1, "/policy");
 			for (const key of Object.keys(policy)) {
 				const base = pointer(["policy", key]);

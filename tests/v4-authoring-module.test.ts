@@ -23,21 +23,21 @@ import fixture from "./authoring-module/module-v1.json";
 type Json = Record<string, unknown>;
 
 /** Source and built modules keep separate schema-handle registries, so each set stays together. */
-const sourceCompiler = createModuleCompiler({
+const sourceInternals = {
 	...sourceAnalysis,
 	...sourceDiagnostics,
 	...sourceSchema,
 	...sourceInput,
-});
-const builtCompiler = createModuleCompiler({
+};
+const builtInternals = {
 	...builtAnalysis,
 	...builtDiagnostics,
 	...builtSchema,
 	...builtInput,
-});
+};
 const implementations = [
-	["source", { ...sourceCompiler, authoring: sourceAuthoring, core: sourceCore }],
-	["built", { ...builtCompiler, authoring: builtAuthoring, core: builtCore }],
+	["source", { internals: sourceInternals, authoring: sourceAuthoring, core: sourceCore }],
+	["built", { internals: builtInternals, authoring: builtAuthoring, core: builtCore }],
 ] as const;
 
 const STAFF = { fact: "subject.staff", operator: "equals", value: true };
@@ -86,7 +86,8 @@ function expectDeepFrozen(value: unknown): void {
 }
 
 for (const [label, rolebook] of implementations) {
-	const { compilePolicyModule, authoring, core } = rolebook;
+	const { internals, authoring, core } = rolebook;
+	const { compilePolicyModule, createOriginIndex } = createModuleCompiler(internals);
 	const schema = authoring.defineFactSchema(fixture.schema);
 	const compile = (input: unknown) => compilePolicyModule(input, schema);
 	const summary = (diagnostics: readonly ModuleDiagnostic[]) =>
@@ -796,6 +797,60 @@ for (const [label, rolebook] of implementations) {
 				expect(refused(written(bound + 1))[0]?.[0]).toBe("MODULE_SHAPE");
 			});
 
+			/** A value of exactly `count` nodes that no policy position accepts. */
+			const junk = (count: number): unknown => {
+				const rows = Math.floor((count - 1) / 4000);
+				const rest = count - 1 - rows * 4000;
+				return [...range(rows).map(() => Array(3999).fill(null)), ...Array(rest).fill(null)];
+			};
+			const resources = { doc: { actions: ["read", "write"] } };
+			const ruleWith = (rule: unknown) => ({ resources, roles: editor([rule]) });
+			const malformed: [string, string, (value: unknown) => unknown][] = [
+				["the policy", "/policy", (value) => value],
+				["resources", "/policy/resources", (value) => ({ roles: {}, resources: value })],
+				["an unknown policy key", "/policy/foo", (value) => ({ resources, foo: value })],
+				["roles", "/policy/roles", (value) => ({ resources, roles: value })],
+				["a role", "/policy/roles/editor", (value) => ({ resources, roles: { editor: value } })],
+				[
+					"a role key",
+					"/policy/roles/editor/inherits",
+					(value) => ({ resources, roles: { editor: { scope: "doc", inherits: value } } }),
+				],
+				[
+					"rules",
+					AT,
+					(value) => ({ resources, roles: { editor: { scope: "doc", rules: { value } } } }),
+				],
+				["a rule", `${AT}/0`, ruleWith],
+				["a permission", `${AT}/0`, (value) => ruleWith({ effect: "allow", permission: value })],
+				["a condition", `${AT}/0/where`, (value) => ruleWith(allow(READ, value))],
+				["a logical value", `${AT}/0/where`, (value) => ruleWith(allow(READ, { all: { value } }))],
+				["an operand", `${AT}/0/where`, (value) => ruleWith(allow(READ, { ...STAFF, value }))],
+			];
+			for (const [name, pointer, place] of malformed)
+				test(`malformed data in ${name} is costed before the policy is compiled`, () => {
+					let analyzed = 0;
+					const counting = createModuleCompiler({
+						...internals,
+						analyze(input, handle) {
+							analyzed++;
+							return internals.analyze(input, handle);
+						},
+					});
+					const found = (nodes: number) => {
+						// `junk(1)` is the empty array, one node.
+						const policy = place(junk(nodes - nodeCount(place(junk(1))) + 1));
+						expect(nodeCount(policy)).toBe(nodes);
+						const result = counting.compilePolicyModule(envelope({ policy }), schema);
+						expect(result.ok).toBe(false);
+						return summary(result.diagnostics);
+					};
+					expect(found(32_769)).toEqual([["EXPANSION_LIMIT", pointer]]);
+					expect(analyzed).toBe(0);
+					expect(found(32_768)).toEqual([["INVALID_POLICY", ""]]);
+					expect(analyzed).toBe(1);
+				});
+
 			/** 257 condition nodes, so the last leaf is one too many. */
 			const crowded = { any: [ref("staff"), ...range(255).map(() => STAFF)] };
 			const plainRules = (count: number) => range(count).map(() => allow("doc:a0"));
@@ -1114,7 +1169,7 @@ for (const [label, rolebook] of implementations) {
 		});
 
 		test("the origin index matches whole tokens and leaves unrelated pointers under the policy", () => {
-			const index = rolebook.createOriginIndex();
+			const index = createOriginIndex();
 			index.add("/b/1", "/x", "/x");
 			index.add("/b/10", "/y~1z", "/use");
 			index.add("/B", "/w", "/w");
