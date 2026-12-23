@@ -1125,16 +1125,25 @@ describe("provisioning", () => {
 describe("CI workflow", () => {
 	type Job = {
 		needs?: string[];
+		outputs?: Record<string, string>;
 		if?: string;
-		steps: { name?: string; run?: string; if?: string; env?: Record<string, string> }[];
+		permissions?: Record<string, string>;
+		steps: {
+			name?: string;
+			run?: string;
+			uses?: string;
+			if?: string;
+			with?: Record<string, unknown>;
+			env?: Record<string, string>;
+		}[];
 	};
 	const { jobs } = Bun.YAML.parse(
 		readFileSync(join(sources, "../../.github/workflows/ci.yml"), "utf8"),
 	) as { jobs: Record<string, Job> };
 
-	test("the proof job has no condition and proves with the provisioned solver", () => {
+	test("the proof job waits only for the selection, has no condition and proves with the provisioned solver", () => {
 		const job = get(jobs["verify-decision"]);
-		expect(job.needs).toBeUndefined();
+		expect(job.needs).toEqual(["affected"]);
 		expect(job.if).toBeUndefined();
 		expect(job.steps.every((step) => step.if === undefined)).toBe(true);
 		expect(job.steps.map((step) => step.run ?? "").join("\n")).toMatch(
@@ -1163,23 +1172,64 @@ describe("CI workflow", () => {
 		}
 	}, 30_000);
 
-	test("the gate requires the proof job to succeed even when other jobs may skip", () => {
+	test("the gate requires the proof job to succeed even when every selected job may skip", () => {
 		const gate = get(jobs["ci-ok"]);
+		expect(gate.if).toBe(`\${{ always() }}`);
 		expect(gate.needs).toContain("verify-decision");
-		const step = get(gate.steps[0]);
-		expect(step.env?.DECISION_RESULT).toBe(`\${{ needs.verify-decision.result }}`);
-		const passes = (results: string[], decision: string) =>
-			Bun.spawnSync(["bash", "-e", "-c", get(step.run)], {
+		expect(gate.permissions).toEqual({ contents: "read" });
+		const commands = gate.steps.filter((step) => step.run !== undefined);
+		expect(commands).toHaveLength(1);
+		const step = get(commands[0]);
+		expect(gate.steps.every((each) => each.if === undefined)).toBe(true);
+		expect(gate.steps[0]?.uses).toStartWith("actions/checkout@");
+		expect(gate.steps[0]?.with).toEqual({
+			"persist-credentials": false,
+			"sparse-checkout": ".github/ci",
+		});
+		expect(step.env).toEqual({
+			EVENT_NAME: `\${{ github.event_name }}`,
+			NEEDS_JSON: `\${{ toJSON(needs) }}`,
+		});
+
+		// A pull request that changes nothing: the four jobs that always run, and the changeset check.
+		type Needs = Record<string, { result?: string | undefined; outputs: Record<string, string> }>;
+		const always = ["affected", "verify", "docs", "verify-decision", "changeset-check"];
+		const passes = (edit: (needs: Needs) => void) => {
+			const needs: Needs = {};
+			for (const job of get(gate.needs))
+				needs[job] = { result: always.includes(job) ? "success" : "skipped", outputs: {} };
+			const outputs = get(needs.affected).outputs;
+			for (const name of Object.keys(get(get(jobs.affected).outputs))) outputs[name] = "false";
+			outputs.selected = "[]";
+			// The runner drops an empty output.
+			delete outputs.paths;
+			get(needs.docs).outputs = { lint: "skipped", verify: "skipped" };
+			edit(needs);
+			const run = Bun.spawnSync(["bash", "-e", "-c", get(step.run)], {
+				cwd: join(sources, "../.."),
 				env: {
 					PATH: process.env.PATH,
-					RESULTS_JSON: JSON.stringify(results),
-					DECISION_RESULT: decision,
+					EVENT_NAME: "pull_request",
+					NEEDS_JSON: JSON.stringify(needs),
 				},
-			}).exitCode === 0;
-		expect(passes(["success", "skipped", "success"], "success")).toBe(true);
-		for (const decision of ["skipped", "failure", "cancelled", ""])
-			expect(passes(["success", "skipped", decision], decision)).toBe(false);
-		expect(passes(["success", "skipped"], "skipped")).toBe(false);
-		expect(passes(["failure", "success"], "success")).toBe(false);
+			});
+			return run.exitCode === 0;
+		};
+		const failsWith = (job: string, result: string | undefined) =>
+			!passes((needs) => {
+				needs[job] = { outputs: {}, ...needs[job], result };
+			});
+		const failsWithout = (job: string) =>
+			!passes((needs) => {
+				delete needs[job];
+			});
+		expect(passes(() => {})).toBe(true);
+		for (const result of ["skipped", "failure", "cancelled", "", undefined])
+			expect(failsWith("verify-decision", result)).toBe(true);
+		expect(failsWithout("verify-decision")).toBe(true);
+		expect(failsWithout("sdk-go")).toBe(true);
+		expect(failsWith("unknown-job", "success")).toBe(true);
+		expect(failsWith("verify", "failure")).toBe(true);
+		expect(failsWith("verify", "skipped")).toBe(true);
 	}, 30_000);
 });

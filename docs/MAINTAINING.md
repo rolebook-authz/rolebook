@@ -144,8 +144,35 @@ package export has no API page. `bun run verify:docs` runs the root and package 
 both checks.
 
 Pull requests run a subset that `.github/ci/affected.mjs` selects from the changed paths with
-`.github/ci/affected.json`. A change under `.github/` runs everything. The selection and the task
-graph have their own tests: `node --test .github/ci/affected.test.mjs .github/ci/workspace-graph.test.mjs`.
+`.github/ci/affected.json`. A change under `.github/` runs everything. The selection, the task graph
+and the CI Gate have their own tests, which CI runs before it selects anything:
+
+```bash
+node --test .github/ci/affected.test.mjs .github/ci/workspace-graph.test.mjs .github/ci/gate.test.mjs
+```
+
+The **CI Gate** job (`ci-ok` in `ci.yml`) passes only when every job it waits for has exactly the result
+`.github/ci/gate.mjs` expects:
+
+| Job | Must succeed when |
+| --- | --- |
+| `affected`, `verify`, `docs`, `verify-decision` | always |
+| `changeset-check` | the event is a pull request |
+| `verify-core`, `verify-consumers` | `g15` |
+| `verify-workspaces-postgres`, `verify-workspaces` | `g6` and `g15` |
+| `authoring-operators` | `g6` |
+| `decision-service-container`, `experiment-184`, `experiment-206`, `experiment-230`, `sdk-python`, `sdk-go`, `sdk-rust` | its own flag |
+| `runtimes` | `code`, unless `experiments` is the only selected component |
+
+Otherwise the job must be skipped, so a selected job that did not run fails the gate, and so does an
+unselected job that did. The `docs` job always runs, so it also reports its lint and verification
+steps, which must have succeeded when docs were selected (the lint step only on a partial run). The gate
+fails when an output of the `affected` job is missing or malformed, or when the flags, `selected` and
+`paths` do not describe the same selection.
+
+When you add a job to `ci.yml`, add it to the `needs` of `ci-ok` and to `JOBS` in `gate.mjs`, with the
+job's `if:` expression. When you change a job's `if:`, change its entry too. `gate.test.mjs` fails until
+they match.
 
 ### Workspace runner
 
@@ -221,8 +248,9 @@ bun verification/decision/run.ts
 bun test tests/v4-decision-proof.test.ts
 ```
 
-The **Verify decision algebra** job runs `run.test.ts` and `run.ts` on every pull request and full CI run. It
-needs a Linux x64 runner with glibc 2.39 or later, and the CI Gate fails unless it succeeds.
+The **Verify decision algebra** job runs `run.test.ts` and `run.ts` on every pull request and full CI run,
+after the **Affected checks** job has succeeded. If that job fails, the proof is skipped. The proof needs
+a Linux x64 runner with glibc 2.39 or later, and the CI Gate fails unless it succeeds.
 
 ### Unpublished experiments
 
