@@ -1297,12 +1297,11 @@ test("the module compiler stays out of the source and the published build", () =
 		readdirSync(join(root, directory), { recursive: true, encoding: "utf8" }).map((path) =>
 			join(directory, path),
 		);
-	const built = paths("dist");
-	const source = paths("src");
-	expect([...built, ...source].filter((path) => path.includes("authoring-module"))).toEqual([]);
-	const files = built.filter((path) => statSync(join(root, path)).isFile());
+	const all = [...paths("dist"), ...paths("src")];
+	expect(all.filter((path) => path.includes("authoring-module"))).toEqual([]);
+	const files = all.filter((path) => statSync(join(root, path)).isFile());
 	expect(files).toContain(join("dist", "authoring.js"));
-	expect(source).toContain(join("src", "authoring.ts"));
+	expect(files).toContain(join("src", "authoring.ts"));
 	expect(
 		files.filter((path) =>
 			/PolicyModule|rolebook-module|ModuleDiagnostic/.test(readFileSync(join(root, path), "utf8")),

@@ -645,7 +645,7 @@ export function createModuleCompiler(core: CoreInternals) {
 			return nodes;
 		}
 
-		/** When a repeated rule fills the snapshot, blame a condition reference or else the set. */
+		/** When a rule that uses a set fills the snapshot, blame a condition reference or else the set. */
 		private where(where: unknown, base: string, use: string | undefined, budget: number): number {
 			try {
 				return conditionCost(where, base, this.conditions, budget).snapshotNodes;
