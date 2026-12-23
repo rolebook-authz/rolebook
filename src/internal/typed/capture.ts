@@ -94,9 +94,9 @@ export class Findings {
 		return this.#found.length > 0;
 	}
 
-	/** Whether anything but an unimplemented construct was found. */
+	/** Whether a fault of shape, size or reference was found, which any later phase would only hide. */
 	get malformed(): boolean {
-		return this.#found.some(({ code }) => code !== "UNIMPLEMENTED_CONSTRUCT");
+		return this.#found.some(({ code }) => CODES[code][0] <= CODES.INVALID_SHAPE[0]);
 	}
 
 	/** The findings of the earliest phase, in document order. */
@@ -176,6 +176,19 @@ export interface Declaration {
 }
 /** Like every map in a captured document, an object without a prototype. */
 export type Declarations = Readonly<Record<string, Declaration>>;
+/**
+ * What stands where a part of the schema is malformed. The fault is reported there, and a fact that
+ * may be declared in such a part is not reported as undeclared too.
+ */
+export const UNREAD: Declarations & Readonly<Record<string, never>> = Object.freeze(
+	Object.create(null),
+);
+export const UNREAD_TYPE: TypeTag = Object.freeze({ record: UNREAD });
+const UNREAD_DECLARATION: Declaration = Object.freeze({
+	type: UNREAD_TYPE,
+	required: true,
+	nullable: false,
+});
 export interface Overlay {
 	readonly subject: Declarations;
 	readonly context: Declarations;
@@ -198,6 +211,7 @@ export interface RuleEntry {
 	/** A permission, or the name of a permission set. */
 	readonly permission: string | { readonly set: string };
 	readonly fields: readonly string[] | null;
+	readonly conditional: boolean;
 	/** The fact the condition reads. Any other condition was already reported. */
 	readonly when: string | null;
 }
@@ -222,18 +236,21 @@ function dataValue(container: object, key: string): unknown {
 	return descriptor?.enumerable === true ? descriptor.value : undefined;
 }
 
+/** Marks what was read from an object that also has a symbol key, which no object here may have. */
+const FOREIGN = Symbol("foreign");
+
 /** A plain object's own properties, keys sorted by UTF-16 code unit. */
 function ownFields(value: unknown, most: number): Plain | "limit" | undefined {
 	if (!plain(value)) return undefined;
 	const keys = Reflect.ownKeys(value);
 	if (keys.length > most) return "limit";
+	const names = keys.filter((key) => typeof key === "string").sort();
 	const fields: Plain = Object.create(null);
-	for (const key of keys.sort()) {
-		if (typeof key !== "string") return undefined;
-		if (key.length > MAX.string) return "limit";
-		fields[key] = dataValue(value, key);
+	for (const name of names) {
+		if (name.length > MAX.string) return "limit";
+		fields[name] = dataValue(value, name);
 	}
-	return fields;
+	return names.length === keys.length ? fields : Object.assign(fields, { [FOREIGN]: true });
 }
 
 /** An array's items. A hole reads as `undefined`; any property beside the items refuses it. */
@@ -259,10 +276,23 @@ export function segment(name: string): boolean {
 	return policyName(name) && !name.includes(".");
 }
 
+/** Whether a document is of the version read here, or no document at all. Only a proxy can throw. */
+function versioned(value: unknown): boolean {
+	try {
+		return (
+			!plain(value) ||
+			(dataValue(value, "format") === "rolebook-policy" && dataValue(value, "version") === 2)
+		);
+	} catch {
+		return true;
+	}
+}
+
 /**
- * Reads a caller's document once, through property descriptors, so no getter runs. A reader that
- * meets something malformed records it and goes on, and what it returns is then meaningless: the
- * captured document is handed out only when nothing malformed was found.
+ * Reads a caller's document, through property descriptors, so no getter runs. A reader that meets
+ * something malformed records it and goes on, and leaves `undefined` in its place. Nothing inside a
+ * malformed value is read, with one exception: a malformed part of the schema is a fault of a later
+ * phase than a limit or a cycle inside it, so its known keys are read all the same.
  */
 class Reader {
 	readonly #findings: Findings;
@@ -281,6 +311,12 @@ class Reader {
 	/** Refuse a well-formed construct the compiler recognizes but cannot run. */
 	#recognized(construct: string, at: Path): void {
 		if (!IMPLEMENTED.has(construct)) this.#findings.add("UNIMPLEMENTED_CONSTRUCT", at);
+	}
+
+	/** Report a container with the wrong keys, and whether to leave the others unread. */
+	#unreadable(fault: Fault, at: Path): boolean {
+		this.#findings.add(fault, at);
+		return fault === "INVALID_SHAPE";
 	}
 
 	/** Open one container and read its content while it is marked open, to recognize a cycle. */
@@ -304,6 +340,7 @@ class Reader {
 		if (content === undefined) return this.#fail(fault, at);
 		if (content === "limit" || at.length > POLICY_SNAPSHOT.depth)
 			return this.#fail("LIMIT_EXCEEDED", at);
+		if (FOREIGN in content && this.#unreadable(fault, at)) return undefined as T;
 		this.#nodes += Object.keys(content).length;
 		if (this.#nodes > POLICY_SNAPSHOT.nodes) return this.#fail("LIMIT_EXCEEDED", at);
 		this.#open.add(value);
@@ -354,15 +391,34 @@ class Reader {
 	#shape<T>(
 		value: unknown,
 		at: Path,
-		fault: Fault,
 		required: readonly string[],
 		optional: readonly string[],
 		read: (own: Plain) => T,
 		hints?: ReadonlyMap<string, string>,
 	): T {
-		return this.#record(value, at, fault, POLICY_SNAPSHOT.keys, (own) =>
-			this.#keys(own, at, fault, required, optional, hints) ? read(own) : (undefined as T),
+		return this.#record(value, at, "INVALID_SHAPE", POLICY_SNAPSHOT.keys, (own) =>
+			this.#keys(own, at, "INVALID_SHAPE", required, optional, hints)
+				? read(own)
+				: (undefined as T),
 		);
+	}
+
+	/** A record in the schema. `part` reads one key, or gives `unread` where it is missing. */
+	#declared<T>(
+		value: unknown,
+		at: Path,
+		fault: Fault,
+		required: readonly string[],
+		optional: readonly string[],
+		read: (part: <P>(key: string, unread: P, read: (item: unknown, at: Path) => P) => P) => T,
+	): T | undefined {
+		return this.#record(value, at, fault, POLICY_SNAPSHOT.keys, (own) => {
+			if (!this.#keys(own, at, fault, required, optional) && fault === "INVALID_SHAPE")
+				return undefined;
+			return read((key, unread, item) =>
+				Object.hasOwn(own, key) ? item(own[key], [...at, key]) : unread,
+			);
+		});
 	}
 
 	/** A record whose keys are the document's own names, every entry read the same way. */
@@ -408,65 +464,77 @@ class Reader {
 
 	#type(value: unknown, at: Path, fault: Fault): TypeTag {
 		// Only the schema's types stand alone. Any other is part of a construct reported as a whole.
-		const known = (name: string) => fault === "INVALID_SCHEMA" && this.#recognized(name, at);
 		if (SCALARS.includes(value as Scalar)) {
-			known(value as Scalar);
+			if (fault === "INVALID_SCHEMA") this.#recognized(value as Scalar, at);
 			return value as Scalar;
 		}
-		return this.#record(value, at, fault, POLICY_SNAPSHOT.keys, (own): TypeTag => {
-			const form = Object.keys(own).join();
-			if (form === "record") {
-				known(form);
-				return Object.freeze({ record: this.#declarations(own.record, [...at, form], fault) });
-			}
-			if (form === "array") {
-				known(form);
-				return Object.freeze({ array: this.#type(own.array, [...at, form], fault) });
-			}
-			return this.#fail(fault, at);
+		const type = this.#record(value, at, fault, POLICY_SNAPSHOT.keys, (own) => {
+			const known = ["array", "record"].filter((form) => Object.hasOwn(own, form));
+			const exact = known.length === 1 && Object.keys(own).length === 1;
+			if (!exact && this.#unreadable(fault, at)) return undefined;
+			const [type] = known.map((form): TypeTag =>
+				form === "record"
+					? Object.freeze({ record: this.#declarations(own.record, [...at, form], fault) })
+					: Object.freeze({ array: this.#type(own.array, [...at, form], fault) }),
+			);
+			return exact ? type : undefined;
 		});
+		return type ?? UNREAD_TYPE;
 	}
 
 	#declarations(value: unknown, at: Path, fault: Fault = "INVALID_SCHEMA"): Declarations {
-		return this.#map(value, at, fault, MAX.keys, (item, itemAt) => {
+		const declarations = this.#map(value, at, fault, MAX.keys, (item, itemAt): Declaration => {
 			if (!segment(itemAt.at(-1) as string)) this.#fail("INVALID_NAME", itemAt);
-			return this.#shape(item, itemAt, fault, ["type", "required", "nullable"], [], (own) =>
+			const keys = ["type", "required", "nullable"];
+			const declaration = this.#declared(item, itemAt, fault, keys, [], (part) =>
 				Object.freeze({
-					type: this.#type(own.type, [...itemAt, "type"], fault),
-					required: this.#flag(own.required, [...itemAt, "required"], fault),
-					nullable: this.#flag(own.nullable, [...itemAt, "nullable"], fault),
+					type: part("type", UNREAD_TYPE, (type, typeAt) => this.#type(type, typeAt, fault)),
+					required: part("required", true, (flag, flagAt) => this.#flag(flag, flagAt, fault)),
+					nullable: part("nullable", false, (flag, flagAt) => this.#flag(flag, flagAt, fault)),
 				}),
 			);
+			return declaration ?? UNREAD_DECLARATION;
 		});
+		return declarations ?? UNREAD;
+	}
+
+	#overlay(value: unknown, at: Path): Overlay {
+		const keys = ["subject", "context", "resource"];
+		const overlay = this.#declared(value, at, "INVALID_SCHEMA", keys, [], (part) => {
+			const under = (key: string) =>
+				part(key, UNREAD, (item, itemAt) => this.#declarations(item, itemAt));
+			return Object.freeze({
+				subject: under("subject"),
+				context: under("context"),
+				resource: under("resource"),
+			});
+		});
+		return overlay ?? Object.freeze({ subject: UNREAD, context: UNREAD, resource: UNREAD });
 	}
 
 	#schema(value: unknown, at: Path): Schema {
 		const fault = "INVALID_SCHEMA";
-		const overlay = (item: unknown, itemAt: Path): Overlay =>
-			this.#shape(item, itemAt, fault, ["subject", "context", "resource"], [], (own) =>
-				Object.freeze({
-					subject: this.#declarations(own.subject, [...itemAt, "subject"]),
-					context: this.#declarations(own.context, [...itemAt, "context"]),
-					resource: this.#declarations(own.resource, [...itemAt, "resource"]),
-				}),
+		const declarations = (item: unknown, itemAt: Path) => this.#declarations(item, itemAt);
+		const keys = ["subject", "context", "resources"];
+		const schema = this.#declared(value, at, fault, keys, ["actions"], (part): Schema => {
+			const resources = part("resources", UNREAD, (item, itemAt) =>
+				this.#map(item, itemAt, fault, MAX.resourceDefinitions, declarations),
 			);
-		return this.#shape(value, at, fault, ["subject", "context", "resources"], ["actions"], (own) =>
-			Object.freeze({
-				subject: this.#declarations(own.subject, [...at, "subject"]),
-				context: this.#declarations(own.context, [...at, "context"]),
-				resources: this.#map(
-					own.resources,
-					[...at, "resources"],
-					fault,
-					MAX.resourceDefinitions,
-					(item, itemAt) => this.#declarations(item, itemAt),
-				),
-				// The one map whose keys are permissions, so they contain a colon.
-				...(Object.hasOwn(own, "actions") && {
-					actions: this.#map(own.actions, [...at, "actions"], fault, MAX.totalRules, overlay),
-				}),
-			}),
-		);
+			// The one map whose keys are permissions, so they contain a colon.
+			const actions = part("actions", undefined, (item, itemAt) => ({
+				actions:
+					this.#map(item, itemAt, fault, MAX.totalRules, (overlay, overlayAt) =>
+						this.#overlay(overlay, overlayAt),
+					) ?? UNREAD,
+			}));
+			return Object.freeze({
+				subject: part("subject", UNREAD, declarations),
+				context: part("context", UNREAD, declarations),
+				resources: resources ?? UNREAD,
+				...actions,
+			});
+		});
+		return schema ?? Object.freeze({ subject: UNREAD, context: UNREAD, resources: UNREAD });
 	}
 
 	/** Data under Core's runtime limits, kept opaque: nothing inside it is an expression. */
@@ -551,9 +619,9 @@ class Reader {
 
 	#definition(value: unknown, at: Path): void {
 		if (!segment(at.at(-1) as string)) this.#fail("INVALID_NAME", at);
-		this.#shape(value, at, "INVALID_SHAPE", ["params", "result", "body"], [], (own) => {
+		this.#shape(value, at, ["params", "result", "body"], [], (own) => {
 			this.#list(own.params, [...at, "params"], "INVALID_SHAPE", MAX.array, (item, itemAt) =>
-				this.#shape(item, itemAt, "INVALID_SHAPE", ["name", "type"], [], (param) => {
+				this.#shape(item, itemAt, ["name", "type"], [], (param) => {
 					this.#name(param.name, [...itemAt, "name"], segment);
 					this.#type(param.type, [...itemAt, "type"], "INVALID_SHAPE");
 				}),
@@ -569,7 +637,7 @@ class Reader {
 	}
 
 	#resource(value: unknown, at: Path): ResourceEntry {
-		return this.#shape(value, at, "INVALID_SHAPE", ["actions"], ["parent", "recursive"], (own) => {
+		return this.#shape(value, at, ["actions"], ["parent", "recursive"], (own) => {
 			if (Object.hasOwn(own, "recursive") && own.recursive !== true)
 				this.#fail("INVALID_SHAPE", [...at, "recursive"]);
 			return Object.freeze({
@@ -584,7 +652,6 @@ class Reader {
 		return this.#shape(
 			value,
 			at,
-			"INVALID_SHAPE",
 			["effect", "permission"],
 			["fields", "when", "output"],
 			(own) => {
@@ -594,7 +661,7 @@ class Reader {
 				const permission =
 					typeof own.permission === "string"
 						? this.#text(own.permission, permissionAt)
-						: this.#shape(own.permission, permissionAt, "INVALID_SHAPE", ["set"], [], (set) => ({
+						: this.#shape(own.permission, permissionAt, ["set"], [], (set) => ({
 								set: this.#text(set.set, [...permissionAt, "set"]),
 							}));
 				const when = Object.hasOwn(own, "when")
@@ -609,6 +676,7 @@ class Reader {
 					fields: Object.hasOwn(own, "fields")
 						? this.#texts(own.fields, [...at, "fields"], 1, MAX.fields, false)
 						: null,
+					conditional: Object.hasOwn(own, "when"),
 					when: when?.fact ?? null,
 				});
 			},
@@ -617,7 +685,7 @@ class Reader {
 	}
 
 	#output(value: unknown, at: Path): void {
-		this.#shape(value, at, "INVALID_SHAPE", ["labels", "obligations"], [], (own) => {
+		this.#shape(value, at, ["labels", "obligations"], [], (own) => {
 			this.#texts(own.labels, [...at, "labels"], 0, MAX.array);
 			this.#texts(own.obligations, [...at, "obligations"], 0, MAX.array);
 		});
@@ -625,7 +693,7 @@ class Reader {
 	}
 
 	#role(value: unknown, at: Path): RoleEntry {
-		return this.#shape(value, at, "INVALID_SHAPE", ["scope", "rules"], ["inherits"], (own) =>
+		return this.#shape(value, at, ["scope", "rules"], ["inherits"], (own) =>
 			Object.freeze({
 				scope: this.#text(own.scope, [...at, "scope"]),
 				inherits: Object.hasOwn(own, "inherits")
@@ -639,12 +707,10 @@ class Reader {
 	}
 
 	document(value: unknown): TypedDocument {
-		return this.#record(value, [], "INVALID_SHAPE", POLICY_SNAPSHOT.keys, (own) => {
-			if (own.format !== "rolebook-policy" || own.version !== 2)
-				return this.#fail("INVALID_VERSION", []);
-			const required = ["format", "version", "schema", "definitions", "resources", "roles"];
-			if (!this.#keys(own, [], "INVALID_SHAPE", required, ["permissionSets"]))
-				return undefined as never;
+		// Before anything else, even the number of keys.
+		if (!versioned(value)) return this.#fail("INVALID_VERSION", []);
+		const required = ["format", "version", "schema", "definitions", "resources", "roles"];
+		return this.#shape(value, [], required, ["permissionSets"], (own) => {
 			const top = <T>(key: string, most: number, read: (item: unknown, at: Path) => T) =>
 				this.#map(own[key], [key], "INVALID_SHAPE", most, read);
 			const definitions = top("definitions", MAX_DEFINITIONS, (item, at) =>
@@ -672,10 +738,10 @@ function nonEmpty(map: object | undefined): boolean {
 }
 
 /**
- * Capture a document, or `undefined` when it is malformed. Constructs that are well formed but not
- * implemented are recorded and do not stop the later checks.
+ * Capture a document, or `undefined` when nothing in it could be read. Whatever is wrong is recorded
+ * and does not stop the later checks. Unless `findings.malformed`, only the schema has parts missing,
+ * and `UNREAD` stands in their place.
  */
 export function captureDocument(value: unknown, findings: Findings): TypedDocument | undefined {
-	const document = new Reader(findings).document(value);
-	return findings.malformed ? undefined : document;
+	return new Reader(findings).document(value);
 }

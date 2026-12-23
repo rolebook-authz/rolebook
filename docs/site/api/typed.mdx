@@ -84,6 +84,18 @@ format. Write the rule's condition as `when`. A 1.x policy keeps working unchang
 [`definePolicy`](/docs/api#definepolicy), `createAuthorizer` and
 [`compilePolicy`](/docs/api/authoring#compilepolicy).
 
+A stage looks at the whole document, whatever a later stage would find in it. So a policy with too many
+rules is `LIMIT_EXCEEDED` even if it also has an undeclared name or a construct that is not
+implemented. There are four bounds on what one result can tell you:
+
+- Nothing is read under a key that is not recognized, or inside a value of the wrong form. When an
+  object outside `schema` has a missing or an unrecognized key, nothing else in that object is read
+  either.
+- A malformed part of the schema is reported where it is written, and not again for every rule that
+  reads a fact it may declare.
+- The condition of a rule is checked against the declared facts once the rule's permission is valid.
+- When the rules of all roles together are too large, the first limit they exceed is reported.
+
 Inside a construct that is not implemented, only the shape and the safety of names are checked. The
 outermost such construct is reported once.
 

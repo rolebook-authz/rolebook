@@ -4,7 +4,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createAuthorizer, definePolicy } from "../src/index";
 import { canonicalValueJson } from "../src/internal/canonical";
-import { type CompiledPolicy, compilePolicy as compileCorePolicy } from "../src/internal/policy";
+import { compilePolicy as compileCorePolicy } from "../src/internal/policy";
 import { bindTyped, createCompiledAuthorizer } from "../src/internal/runtime";
 import { captureDocument, Findings } from "../src/internal/typed/capture";
 import { emitProgram, lowerProgram } from "../src/internal/typed/emit";
@@ -110,7 +110,7 @@ function findings(input: unknown): Finding[] {
 function program(input: unknown) {
 	const found = new Findings();
 	const captured = captureDocument(input, found);
-	if (captured === undefined) throw new Error("malformed");
+	if (captured === undefined || found.any) throw new Error("malformed");
 	const emitted = emitProgram(captured, found);
 	expect(found.any).toBe(false);
 	return emitted;
@@ -293,7 +293,6 @@ describe("Core semantics", () => {
 	});
 
 	test("roles that share an inherited rule share one compiled rule", () => {
-		const found = new Findings();
 		const { program: emitted } = program(
 			document([allow(X), allow()], {
 				roles: {
@@ -303,7 +302,7 @@ describe("Core semantics", () => {
 				},
 			}),
 		);
-		const { roles: compiled, policy } = lowerProgram(emitted, found) as CompiledPolicy;
+		const { roles: compiled, policy } = lowerProgram(emitted);
 		const [a, b, c] = ["a", "b", "c"].map((role) => compiled.get(role) ?? []);
 		expect(b?.map(({ id }) => id)).toEqual(["a:0", "a:1", "b:0"]);
 		expect(b?.[0]).toBe(a?.[0]);
@@ -325,7 +324,7 @@ describe("Core semantics", () => {
 			const { program: emitted } = program(
 				document([allow(), { ...allow(X), effect }].slice(effect === "allow" ? 1 : 0)),
 			);
-			const { policy } = lowerProgram(emitted, new Findings()) as CompiledPolicy;
+			const { policy } = lowerProgram(emitted);
 			const core = createCompiledAuthorizer(compileCorePolicy(policy)) as never as Loose;
 			expect(core.check(request()).code).toBe(code);
 		}
@@ -417,7 +416,7 @@ describe("explain", () => {
 describe("faults", () => {
 	const faulty = (validFacts: () => boolean, evaluate: () => boolean, effect = "allow") => {
 		const { program: emitted } = program(document([allow(), { ...allow(X), effect }]));
-		const { policy, roles } = lowerProgram(emitted, new Findings()) as CompiledPolicy;
+		const { policy, roles } = lowerProgram(emitted);
 		const broken = (roles.get("a") ?? []).map((rule) =>
 			"when" in rule ? { ...rule, when: { readsResource: false, evaluate } } : rule,
 		);
@@ -447,7 +446,7 @@ describe("faults", () => {
 
 	test("a condition refuses to answer for a value that is not a bool", () => {
 		const { program: emitted } = program(document([allow(X)]));
-		const compiled = lowerProgram(emitted, new Findings()) as CompiledPolicy;
+		const compiled = lowerProgram(emitted);
 		const handle = loose(createHandle(compiled, () => true));
 		expect(handle.check(request({ context: { x: 1 } }))).toStrictEqual(FAULT);
 		expect(handle.check(request({ context: {} }))).toStrictEqual(FAULT);
@@ -485,6 +484,34 @@ describe("faults", () => {
 		expect(codeOf(handle.check(request({ context: inner })))).toBe("INVALID_REQUEST");
 		expect(calls).toBe(0);
 	});
+});
+
+test("a one-shot envelope is read once for both the binding and the target", () => {
+	const handle = open(document([allow(X)]));
+	const scopes = {
+		subject: USER,
+		assignments: [GRANT],
+		context: { x: true },
+		permission: "doc:read",
+		scopeType: "org",
+	};
+	for (const [method, envelope] of [
+		["check", request()],
+		["explain", request()],
+		["allowedScopes", scopes],
+	] as const) {
+		let reads = 0;
+		// From the second read on, the caller's object would answer for another user.
+		const target = { ...envelope };
+		const shifting = new Proxy(target, {
+			ownKeys: (own) => {
+				if (++reads > 1) own.subject = { type: "user", id: "other" };
+				return Reflect.ownKeys(own);
+			},
+		});
+		expect(handle[method](shifting)).toEqual(handle[method](envelope));
+		expect(reads, method).toBe(1);
+	}
 });
 
 describe("request facts", () => {
@@ -960,7 +987,16 @@ describe("documents without a handle", () => {
 					},
 				}),
 			}),
-			only("INVALID_SCHEMA", "/schema/actions/doc:edit"),
+			[
+				["INVALID_NAME", "/schema/actions/doc:*"],
+				["INVALID_SCHEMA", "/schema/actions/doc:edit"],
+				["INVALID_NAME", "/schema/actions/doc:nope"],
+				["INVALID_SCHEMA", "/schema/actions/doc:read/context/x"],
+				["INVALID_SCHEMA", "/schema/actions/doc:read/resource/type"],
+				["INVALID_SCHEMA", "/schema/actions/doc:read/resource/y"],
+				["INVALID_SCHEMA", "/schema/actions/doc:read/subject/id"],
+				["INVALID_NAME", "/schema/actions/nope:read"],
+			],
 		],
 		[
 			"overlay names",
@@ -1357,6 +1393,7 @@ describe("documents without a handle", () => {
 			).toEqual([
 				["INVALID_NAME", "/definitions/a.b"],
 				["INVALID_NAME", "/permissionSets/a.b"],
+				["INVALID_NAME", "/roles/a/rules/0/permission/set"],
 			]);
 			expect(
 				findings(
@@ -1383,6 +1420,398 @@ describe("documents without a handle", () => {
 		expect(findings(document([allow(pending), { ...allow(), extra: 1 }]))).toEqual(
 			only("INVALID_SHAPE", "/roles/a/rules/1/extra"),
 		);
+	});
+
+	describe("every pair of stages", () => {
+		type Doc = Record<
+			"schema" | "resources" | "roles" | "definitions" | "permissionSets" | "context",
+			Record<string, unknown>
+		> & { version: unknown };
+		type Fault = readonly [title: string, stage: number, add: (doc: Doc) => void, Finding[]];
+		const numbered = (length: number, name: string, item: (index: number) => unknown) =>
+			Object.fromEntries(
+				Array.from({ length }, (_, index) => [
+					`${name}${String(index).padStart(2, "0")}`,
+					item(index),
+				]),
+			);
+		/** One rule in a role of its own. */
+		const rule =
+			(role: string, value: unknown) =>
+			({ roles }: Doc) => {
+				roles[role] = { scope: "org", rules: [value] };
+			};
+		const context =
+			(name: string, declaration: unknown) =>
+			({ context: declarations }: Doc) => {
+				declarations[name] = declaration;
+			};
+		const many = Object.fromEntries(Array.from({ length: 65 }, (_, index) => [`k${index}`, BOOL]));
+		const loop: { record: Fields } = { record: {} };
+		loop.record.self = field(loop);
+		const at = (role: string, rest = "") => `/roles/${role}/rules/0${rest}`;
+		const set = { set: "s" };
+
+		const faults: Fault[] = [
+			[
+				"the version",
+				1,
+				(doc) => {
+					doc.version = 3;
+				},
+				only("INVALID_VERSION", ""),
+			],
+			[
+				"a role without rules",
+				2,
+				({ roles }) => {
+					roles.shape = { scope: "org" };
+				},
+				only("INVALID_SHAPE", "/roles/shape"),
+			],
+			[
+				"`where`",
+				2,
+				rule("legacy", allow(X, { where: 1 })),
+				only("INVALID_SHAPE", at("legacy", "/where")),
+			],
+			[
+				"too many fields",
+				2,
+				rule("wide", allow(X, { fields: Array(65).fill("a") })),
+				only("LIMIT_EXCEEDED", at("wide", "/fields")),
+			],
+			[
+				"a long chain of parents",
+				2,
+				({ resources, schema: { resources: maps } }) => {
+					Object.assign(
+						resources,
+						numbered(18, "n", (index) => ({
+							actions: ["read"],
+							...(index > 0 && { parent: `n${String(index - 1).padStart(2, "0")}` }),
+						})),
+					);
+					Object.assign(
+						maps as Fields,
+						numbered(18, "n", () => ({})),
+					);
+				},
+				only("LIMIT_EXCEEDED", "/resources/n17/parent"),
+			],
+			[
+				"a resource that is its own parent",
+				2,
+				({ resources, schema: { resources: maps } }) => {
+					resources.loop = { parent: "loop", actions: ["read"] };
+					(maps as Fields).loop = {};
+				},
+				only("CYCLIC_REFERENCE", "/resources/loop/parent"),
+			],
+			[
+				"a role that inherits itself",
+				2,
+				({ roles }) => {
+					roles.loop = { scope: "org", inherits: ["loop"], rules: [] };
+				},
+				only("CYCLIC_REFERENCE", "/roles/loop/inherits"),
+			],
+			[
+				"a limit in a declaration without its flags",
+				2,
+				context("wide", { type: { record: many } }),
+				only("LIMIT_EXCEEDED", "/schema/context/wide/type/record"),
+			],
+			[
+				"a cycle in a declaration with a wrong key",
+				2,
+				context("loop", { ...field(loop), extra: 1 }),
+				only("CYCLIC_REFERENCE", "/schema/context/loop/type/record/self/type"),
+			],
+			[
+				"a limit in a type of two forms",
+				2,
+				context("forms", field({ array: { record: many }, record: {} })),
+				only("LIMIT_EXCEEDED", "/schema/context/forms/type/array/record"),
+			],
+			[
+				"a limit beside a symbol key",
+				2,
+				context("symbol", field({ record: { a: field({ record: many }), [Symbol("s")]: 1 } })),
+				only("LIMIT_EXCEEDED", "/schema/context/symbol/type/record/a/type/record"),
+			],
+			[
+				"a limit in declarations for an action without the others",
+				2,
+				({ schema: scope }) => {
+					scope.actions = { "doc:edit": { context: many } };
+				},
+				only("LIMIT_EXCEEDED", "/schema/actions/doc:edit/context"),
+			],
+			// Three limits on the whole policy. Only the first one is reported.
+			[
+				"the rules of all roles",
+				2,
+				({ roles }) =>
+					Object.assign(
+						roles,
+						numbered(16, "zz", () => ({ scope: "org", rules: Array(256).fill(allow()) })),
+					),
+				only("LIMIT_EXCEEDED", "/roles/zz15"),
+			],
+			[
+				"the inherited rules of all roles",
+				2,
+				({ roles }) =>
+					Object.assign(
+						roles,
+						numbered(65, "zz", (index) => ({
+							scope: "org",
+							rules: Array(8).fill(allow()),
+							inherits: index === 0 ? [] : [`zz${String(index - 1).padStart(2, "0")}`],
+						})),
+					),
+				only("LIMIT_EXCEEDED", "/roles/zz63"),
+			],
+			[
+				"the compiled size",
+				2,
+				({ roles }) =>
+					Object.assign(
+						roles,
+						numbered(15, "zz", () => ({
+							scope: "org",
+							rules: Array(256).fill(allow(X, { fields: ["a"] })),
+						})),
+					),
+				only("LIMIT_EXCEEDED", "/roles"),
+			],
+			[
+				"a type",
+				3,
+				context("number", field("number")),
+				only("INVALID_SCHEMA", "/schema/context/number/type"),
+			],
+			[
+				"a declaration without a flag",
+				3,
+				context("flag", { type: "bool", required: true }),
+				only("INVALID_SCHEMA", "/schema/context/flag"),
+			],
+			[
+				"a resource without a map",
+				3,
+				({ resources }) => {
+					resources.bare = { actions: ["read"] };
+				},
+				only("INVALID_SCHEMA", "/schema/resources"),
+			],
+			["a declared name", 3, context("a.b", BOOL), only("INVALID_NAME", "/schema/context/a.b")],
+			[
+				"a role's name",
+				3,
+				({ roles }) => {
+					roles["x:y"] = { scope: "org", rules: [] };
+				},
+				only("INVALID_NAME", "/roles/x:y"),
+			],
+			[
+				"an unsafe fact",
+				3,
+				rule("unsafe", allow({ fact: "bad" })),
+				only("INVALID_NAME", at("unsafe", "/when/fact")),
+			],
+			[
+				"an undeclared fact",
+				3,
+				rule("undeclared", allow({ fact: "context.nope" })),
+				only("INVALID_NAME", at("undeclared", "/when/fact")),
+			],
+			[
+				"an undeclared permission",
+				3,
+				rule("unknown", allow(X, { permission: "doc:nope" })),
+				only("INVALID_NAME", at("unknown", "/permission")),
+			],
+			[
+				"a mistyped condition",
+				3,
+				rule("typed", allow({ fact: "resource.id" })),
+				only("TYPE_MISMATCH", at("typed", "/when")),
+			],
+			[
+				"an undeclared fact beside a permission set",
+				3,
+				rule("setfact", allow({ fact: "context.nope" }, { permission: set })),
+				only("INVALID_NAME", at("setfact", "/when/fact")),
+			],
+			[
+				"a mistyped condition beside a permission set",
+				3,
+				rule("settype", allow({ fact: "resource.id" }, { permission: set })),
+				only("TYPE_MISMATCH", at("settype", "/when")),
+			],
+			[
+				"a definition's name",
+				3,
+				({ definitions }) => {
+					definitions["a.b"] = { params: [], result: "bool", body: X };
+				},
+				only("INVALID_NAME", "/definitions/a.b"),
+			],
+			[
+				"a date",
+				4,
+				context("date", field("date")),
+				only("UNIMPLEMENTED_CONSTRUCT", "/schema/context/date/type"),
+			],
+			[
+				"an operator",
+				4,
+				rule("pending", allow({ op: "not", args: [X] })),
+				only("UNIMPLEMENTED_CONSTRUCT", at("pending", "/when")),
+			],
+			[
+				"an annotation",
+				4,
+				rule("output", allow(X, { output: { labels: [], obligations: [] } })),
+				only("UNIMPLEMENTED_CONSTRUCT", at("output", "/output")),
+			],
+			[
+				"a permission set",
+				4,
+				rule("set", allow(X, { permission: set })),
+				only("UNIMPLEMENTED_CONSTRUCT", at("set", "/permission")),
+			],
+			[
+				"a definition",
+				4,
+				({ definitions }) => {
+					definitions.f = { params: [], result: "bool", body: X };
+				},
+				only("UNIMPLEMENTED_CONSTRUCT", "/definitions"),
+			],
+		];
+		/** A valid document with one rule, unless the set every document may use is counted. */
+		const withFaults = (...added: Fault[]) => {
+			const contextMap: Fields = { x: BOOL };
+			const scope = schema({ context: contextMap });
+			const doc = {
+				...document([allow(X)], { schema: scope, permissionSets: { s: ["doc:read"] } }),
+				context: contextMap,
+			} as unknown as Doc;
+			for (const [, , add] of added) add(doc);
+			const { context: _context, ...input } = doc;
+			return findings(input);
+		};
+		const sets: Finding = ["UNIMPLEMENTED_CONSTRUCT", "/permissionSets"];
+		/** By pointer. No pointer here needs more than a comparison of the texts. */
+		const expected = (...added: Fault[]) => {
+			const stage = Math.min(4, ...added.map(([, value]) => value));
+			const all = added.flatMap(([, value, , found]) => (value === stage ? found : []));
+			return [...all, ...(stage === 4 ? [sets] : [])].sort(([, a], [, b]) => (a < b ? -1 : 1));
+		};
+		const whole = [
+			"the rules of all roles",
+			"the inherited rules of all roles",
+			"the compiled size",
+		];
+
+		test.each(faults.map((fault, index) => [fault[0], index] as const))("%s", (_title, index) => {
+			const first = faults[index] as Fault;
+			expect(withFaults(first)).toEqual(expected(first));
+			for (const second of faults.slice(index + 1)) {
+				if (whole.includes(first[0]) && whole.includes(second[0])) continue;
+				expect(withFaults(first, second), second[0]).toEqual(expected(first, second));
+			}
+		});
+
+		test("the version comes before the number and the kind of the document's keys", () => {
+			const keys = numbered(200, "k", () => 1);
+			for (const rest of [keys, { [Symbol("s")]: 1 }]) {
+				expect(findings(document([], { ...rest, version: 3 }))).toEqual(
+					only("INVALID_VERSION", ""),
+				);
+				expect(findings(document([], rest))).toEqual([
+					[rest === keys ? "LIMIT_EXCEEDED" : "INVALID_SHAPE", ""],
+				]);
+			}
+		});
+	});
+
+	test("a malformed part of the schema is reported once, not again for each fact it may declare", () => {
+		const reads = (facts: string[], rest: Fields) =>
+			findings(
+				document(
+					facts.map((fact) => allow({ fact })),
+					rest,
+				),
+			);
+		const inContext = (value: unknown) => ({ schema: schema({ context: value }) });
+		expect(reads(["context.x.y"], inContext({ x: field("number") }))).toEqual(
+			only("INVALID_SCHEMA", "/schema/context/x/type"),
+		);
+		expect(reads(["context.x", "context.x.y"], inContext({ x: 1 }))).toEqual(
+			only("INVALID_SCHEMA", "/schema/context/x"),
+		);
+		expect(reads(["context.x"], inContext(1))).toEqual(only("INVALID_SCHEMA", "/schema/context"));
+		expect(reads(["context.x.y"], inContext({ x: field({ record: 1 }) }))).toEqual(
+			only("INVALID_SCHEMA", "/schema/context/x/type/record"),
+		);
+		expect(reads(["context.x", "resource.y"], { schema: 1 })).toEqual(
+			only("INVALID_SCHEMA", "/schema"),
+		);
+		expect(reads(["resource.y"], { schema: schema({ resources: 1 }) })).toEqual(
+			only("INVALID_SCHEMA", "/schema/resources"),
+		);
+		expect(reads(["resource.y"], { schema: schema({ resources: { org: {}, doc: 1 } }) })).toEqual(
+			only("INVALID_SCHEMA", "/schema/resources/doc"),
+		);
+		for (const [actions, pointer] of [
+			[1, "/schema/actions"],
+			[{ "doc:read": 1 }, "/schema/actions/doc:read"],
+			[{ "doc:read": { subject: {}, resource: {} } }, "/schema/actions/doc:read"],
+		] as const)
+			expect(reads(["context.added", "context.x"], { schema: schema({ actions }) })).toEqual(
+				only("INVALID_SCHEMA", pointer),
+			);
+		// What cannot be declared there is still reported, and so is a type that was read.
+		expect(
+			reads(["context.nope", "context.x.y", "context.count"], {
+				schema: schema({
+					context: { x: BOOL, bad: 1, count: { type: "int", required: true } },
+				}),
+			}),
+		).toEqual([
+			["INVALID_NAME", "/roles/a/rules/0/when/fact"],
+			["INVALID_NAME", "/roles/a/rules/1/when/fact"],
+			["TYPE_MISMATCH", "/roles/a/rules/2/when"],
+			["INVALID_SCHEMA", "/schema/context/bad"],
+			["INVALID_SCHEMA", "/schema/context/count"],
+		]);
+		// Beside a permission set too.
+		expect(
+			findings(
+				document([allow({ fact: "context.x" }, { permission: { set: "s" } })], {
+					...inContext({ x: field("number") }),
+					permissionSets: { s: ["doc:read"] },
+				}),
+			),
+		).toEqual(only("INVALID_SCHEMA", "/schema/context/x/type"));
+	});
+
+	test("a property that is not enumerable is no part of the document", () => {
+		const hidden = (value: Fields, key: string) =>
+			Object.defineProperty({ ...value }, key, { enumerable: false });
+		expect(findings(document([hidden(allow(X), "when")]))).toEqual(only("INVALID_SHAPE", WHEN));
+		expect(findings(document([hidden(allow(X), "effect")]))).toEqual(
+			only("INVALID_SHAPE", "/roles/a/rules/0/effect"),
+		);
+		expect(findings(document([], { schema: hidden(schema(), "context") }))).toEqual(
+			only("INVALID_SCHEMA", "/schema/context"),
+		);
+		expect(findings(hidden(document(), "roles"))).toEqual(only("INVALID_SHAPE", "/roles"));
+		expect(findings(hidden(document(), "version"))).toEqual(only("INVALID_VERSION", ""));
 	});
 
 	test("cycles", () => {
@@ -1446,6 +1875,88 @@ describe("documents without a handle", () => {
 		expect(findings(chain(18))).toEqual(only("LIMIT_EXCEEDED", "/resources/n17/parent"));
 	});
 
+	test("definitions and permission sets", () => {
+		const count = (length: number, item: unknown) =>
+			Object.fromEntries(Array.from({ length }, (_, index) => [`n${index}`, item]));
+		const definition = { params: [], result: "bool", body: X };
+		for (const [key, item] of [
+			["definitions", definition],
+			["permissionSets", ["doc:read"]],
+		] as const) {
+			for (const length of [127, 128])
+				expect(findings(document([], { [key]: count(length, item) }))).toEqual(
+					only("UNIMPLEMENTED_CONSTRUCT", `/${key}`),
+				);
+			expect(findings(document([], { [key]: count(129, item) }))).toEqual(
+				only("LIMIT_EXCEEDED", `/${key}`),
+			);
+		}
+		const actions = Array.from({ length: 65 }, (_, index) => `n${index}`);
+		const withSet = (length: number) =>
+			findings(
+				document([], {
+					resources: { org: { actions: ["read"] }, doc: { parent: "org", actions } },
+					permissionSets: { s: actions.slice(0, length).map((action) => `doc:${action}`) },
+				}),
+			);
+		for (const length of [63, 64])
+			expect(withSet(length)).toEqual(only("UNIMPLEMENTED_CONSTRUCT", "/permissionSets"));
+		expect(withSet(65)).toEqual(only("LIMIT_EXCEEDED", "/permissionSets/s"));
+	});
+
+	test("the limits on a whole policy are Core's own, to the last value", () => {
+		/** The same policy for Core, which also counts what stands in for a condition. */
+		const core = ({ resources, roles }: Fields) => {
+			const where = { fact: "context.x", operator: "equals", value: true };
+			return {
+				resources,
+				roles: Object.fromEntries(
+					Object.entries(roles as Record<string, any>).map(([name, role]) => [
+						name,
+						{
+							inherits: [],
+							...role,
+							rules: role.rules.map(({ when: condition, ...rest }: Fields) => ({
+								...rest,
+								...(condition !== undefined && { where }),
+							})),
+						},
+					]),
+				),
+			};
+		};
+		const agree = (value: Fields, pointer?: string) => {
+			const input = document([], { roles: value });
+			expect(findings(input)).toEqual(pointer === undefined ? [] : only("LIMIT_EXCEEDED", pointer));
+			const compile = expect(() => compileCorePolicy(core(input)));
+			if (pointer === undefined) compile.not.toThrow();
+			else compile.toThrow(/maximum size|too many rules|compiled complexity/);
+		};
+		const role = (rules: unknown[], ...inherits: string[]) => ({ scope: "org", inherits, rules });
+		const heirs = Object.fromEntries(
+			Array.from({ length: 63 }, (_, index) => [`b${index}`, role([], "a")]),
+		);
+		// 256 rules in 64 roles are 16,384.
+		const base = { a: role(Array(256).fill(allow())), ...heirs };
+		agree(base);
+		agree({ ...base, z: role([allow()]) }, "/roles/z");
+
+		// 11 values for the resources and the policy, 4 for each role, and for a rule 7 with its
+		// condition, 3 without, and 2 or more for its fields.
+		const rules = (length: number, fields: number) =>
+			Array(length).fill(allow(X, { fields: Array(fields).fill("a") }));
+		const full = Object.fromEntries(
+			Array.from({ length: 14 }, (_, index) => [`a${index}`, role(rules(256, 1))]),
+		);
+		const rest = 32_768 - 11 - 14 * (4 + 256 * 9) - 4;
+		const last = rest % 9;
+		agree({ ...full, z: role([...rules(Math.floor(rest / 9) - 1, 1), ...rules(1, 1 + last)]) });
+		agree(
+			{ ...full, z: role([...rules(Math.floor(rest / 9) - 1, 1), ...rules(1, 2 + last)]) },
+			"/roles",
+		);
+	});
+
 	test("Core's limits on the compiled rules", () => {
 		const roles = (length: number, rules: unknown[], inherits = false) =>
 			Object.fromEntries(
@@ -1472,17 +1983,16 @@ describe("documents without a handle", () => {
 		// The document itself is bounded too, and the rest of it is not opened.
 		const wide = allow(X, { fields: Array(64).fill("a") });
 		expect(of(roles(16, Array(256).fill(wide)))).toEqual([
+			["LIMIT_EXCEEDED", "/roles"],
 			["LIMIT_EXCEEDED", expect.stringMatching(/^\/roles\/n\d+\/rules\/\d+/)],
 		]);
 	});
 
-	test("a refusal by Core that is no limit is a defect and is not renamed", () => {
+	test("a refusal by Core of a checked program is a defect and is not renamed", () => {
 		const { program: emitted } = program(document([allow(X)]));
 		const [rule] = emitted.rules;
 		const broken = { ...emitted, rules: [[...(rule ?? [])].with(3, "doc:nope")] };
-		expect(() => lowerProgram(broken as never, new Findings())).toThrow(
-			"rule permission is not declared",
-		);
+		expect(() => lowerProgram(broken as never)).toThrow("rule permission is not declared");
 	});
 
 	test("nesting is bounded", () => {
@@ -1502,6 +2012,24 @@ describe("documents without a handle", () => {
 		expect(pointers(bad(64))).toEqual(expected);
 		expect(bad(65)).toHaveProperty("truncated", true);
 		expect(pointers(bad(65))).toEqual(expected);
+	});
+
+	test("the first 64 are taken from everything wrong in the stage, wherever it was found", () => {
+		const bad = (count: number, name: string) =>
+			compilePolicyV2(
+				document(Array(count).fill(allow(undefined, { permission: "doc:nope" })), {
+					schema: schema({ context: { x: BOOL, [name]: BOOL } }),
+				}),
+			);
+		const pointers = Array.from({ length: 64 }, (_, index) => `/roles/a/rules/${index}/permission`);
+		const listed = (result: CompilePolicyV2Result) =>
+			result.ok || [result.diagnostics.map(({ source }) => source), result.truncated];
+		expect(listed(bad(64, "bad"))).toEqual([pointers, false]);
+		expect(listed(bad(64, "bad.name"))).toEqual([pointers, true]);
+		expect(listed(bad(1, "bad.name"))).toEqual([
+			["/roles/a/rules/0/permission", "/schema/context/bad.name"],
+			false,
+		]);
 	});
 
 	test("key order changes neither the program nor the diagnostics", () => {

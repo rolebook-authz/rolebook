@@ -4,9 +4,9 @@
  * runs. Core's roles, inheritance, scopes, field rules and precedence apply unchanged.
  */
 import { captureDocument, Findings } from "./internal/typed/capture.js";
-import { emitProgram, lowerProgram } from "./internal/typed/emit.js";
+import { checkSize, emitProgram, lowerProgram } from "./internal/typed/emit.js";
 import { createHandle } from "./internal/typed/handle.js";
-import { checkDocument, factValidator } from "./internal/typed/program.js";
+import { checkNames, checkReferences, factValidator } from "./internal/typed/program.js";
 import type {
 	AllowedScopesResult,
 	AuthorizationDecision,
@@ -132,12 +132,14 @@ export function compilePolicyV2(document: unknown): CompilePolicyV2Result {
 	const findings = new Findings();
 	const captured = captureDocument(document, findings);
 	if (captured === undefined) return findings.failure();
-	checkDocument(captured, findings);
+	checkReferences(captured, findings);
+	checkSize(captured, findings);
+	if (findings.malformed) return findings.failure();
+	checkNames(captured, findings);
 	const { program } = emitProgram(captured, findings);
-	const compiled = findings.any ? undefined : lowerProgram(program, findings);
-	if (compiled === undefined) return findings.failure();
+	if (findings.any) return findings.failure();
 	return Object.freeze({
 		ok: true,
-		handle: createHandle(compiled, factValidator(captured.schema)),
+		handle: createHandle(lowerProgram(program), factValidator(captured.schema)),
 	});
 }

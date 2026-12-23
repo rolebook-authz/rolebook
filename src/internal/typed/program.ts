@@ -1,15 +1,17 @@
 import type { BindInput, TrustedResource } from "../../types.js";
 import { splitFact } from "../conditions.js";
 import { MAX, plain, policyName } from "../input.js";
-import type {
-	Declaration,
-	Declarations,
-	Findings,
-	Overlay,
-	Path,
-	Schema,
-	TypedDocument,
-	TypeTag,
+import {
+	type Declaration,
+	type Declarations,
+	type Findings,
+	type Overlay,
+	type Path,
+	type Schema,
+	type TypedDocument,
+	type TypeTag,
+	UNREAD,
+	UNREAD_TYPE,
 } from "./capture.js";
 
 type Resources = TypedDocument["resources"];
@@ -37,17 +39,35 @@ export function declaredPermission(
 	return actions.includes(action) || (wildcard && action === "*");
 }
 
+/**
+ * Check that resource parents and inherited roles form no cycle, and that no chain of parents is too
+ * long. Parts of the document may be missing: that hides a cycle or a chain, and never makes one.
+ */
+export function checkReferences({ resources, roles }: TypedDocument, findings: Findings): void {
+	for (const [type, entry] of Object.entries(resources ?? {})) {
+		const at: Path = ["resources", type, "parent"];
+		const ancestors = entry?.parent === undefined ? undefined : lineage(resources, entry.parent);
+		if (ancestors?.has(type)) findings.add("CYCLIC_REFERENCE", at);
+		else if (ancestors !== undefined && ancestors.size > MAX.ancestry)
+			findings.add("LIMIT_EXCEEDED", at);
+	}
+	for (const [name, role] of Object.entries(roles ?? {})) {
+		// A set visits what is added while it is iterated.
+		const reached = new Set(role?.inherits);
+		for (const inherited of reached)
+			for (const next of roles[inherited]?.inherits ?? []) reached.add(next);
+		if (reached.has(name)) findings.add("CYCLIC_REFERENCE", ["roles", name, "inherits"]);
+	}
+}
+
 function checkResources({ resources }: TypedDocument, findings: Findings): void {
 	for (const [type, { actions, parent }] of Object.entries(resources)) {
 		const at: Path = ["resources", type];
 		if (!policyName(type)) findings.add("INVALID_NAME", at);
 		for (const [index, action] of actions.entries())
 			if (!policyName(action)) findings.add("INVALID_NAME", [...at, "actions", index]);
-		if (parent === undefined) continue;
-		const ancestors = lineage(resources, parent);
-		if (ancestors.size === 0) findings.add("INVALID_NAME", [...at, "parent"]);
-		else if (ancestors.has(type)) findings.add("CYCLIC_REFERENCE", [...at, "parent"]);
-		else if (ancestors.size > MAX.ancestry) findings.add("LIMIT_EXCEEDED", [...at, "parent"]);
+		if (parent !== undefined && resources[parent] === undefined)
+			findings.add("INVALID_NAME", [...at, "parent"]);
 	}
 }
 
@@ -60,11 +80,6 @@ function checkRoles({ resources, roles }: TypedDocument, findings: Findings): vo
 		for (const [index, inherited] of inherits.entries())
 			if (roles[inherited]?.scope !== scope)
 				findings.add("INVALID_NAME", [...at, "inherits", index]);
-		// A set visits what is added while it is iterated.
-		const reached = new Set(inherits);
-		for (const inherited of reached)
-			for (const next of roles[inherited]?.inherits ?? []) reached.add(next);
-		if (reached.has(name)) findings.add("CYCLIC_REFERENCE", [...at, "inherits"]);
 	}
 }
 
@@ -83,9 +98,12 @@ function declarationsFor(
 	root: Root,
 	permission: string,
 ): readonly [base: Declarations | undefined, added: Declarations | undefined] {
-	const base =
-		root === "resource" ? schema.resources[permission.split(":")[0] as string] : schema[root];
-	return [base, schema.actions?.[permission]?.[root]];
+	const { resources, actions } = schema;
+	const typed = resources === UNREAD ? UNREAD : resources[permission.split(":")[0] as string];
+	return [
+		root === "resource" ? typed : schema[root],
+		actions === UNREAD ? UNREAD : actions?.[permission]?.[root],
+	];
 }
 
 function checkSchema({ schema, resources }: TypedDocument, findings: Findings): void {
@@ -99,7 +117,10 @@ function checkSchema({ schema, resources }: TypedDocument, findings: Findings): 
 				findings.add("INVALID_SCHEMA", [...at, name]);
 	};
 	collisions(schema.subject, ["schema", "subject"], [IDENTITY]);
-	if (Object.keys(resources).some((type) => schema.resources[type] === undefined))
+	if (
+		schema.resources !== UNREAD &&
+		Object.keys(resources).some((type) => schema.resources[type] === undefined)
+	)
 		findings.add("INVALID_SCHEMA", ["schema", "resources"]);
 	for (const [type, declarations] of Object.entries(schema.resources)) {
 		const at: Path = ["schema", "resources", type];
@@ -117,7 +138,7 @@ function checkSchema({ schema, resources }: TypedDocument, findings: Findings): 
 }
 
 /** Check every name and declaration but those in rules, which `emitProgram` checks. */
-export function checkDocument(document: TypedDocument, findings: Findings): void {
+export function checkNames(document: TypedDocument, findings: Findings): void {
 	checkResources(document, findings);
 	checkRoles(document, findings);
 	checkSchema(document, findings);
@@ -133,8 +154,9 @@ const MAY_BE_NULL = 2;
 
 /**
  * The declared type of a fact as a rule for `permission` sees it, or `undefined` when that rule may
- * not read it. A rule for every action of a type sees only what is declared for all of them. A
- * field is as optional and as nullable as any record around it.
+ * not read it. The type is `UNREAD_TYPE` when the schema is malformed where the fact may be
+ * declared. A rule for every action of a type sees only what is declared for all of them. A field is
+ * as optional and as nullable as any record around it.
  */
 export function declaredFact(
 	schema: Schema,
@@ -150,7 +172,8 @@ export function declaredFact(
 	let flags = 0;
 	for (const name of segments) {
 		const declaration = scopes.map((scope) => scope?.[name]).find((found) => found !== undefined);
-		if (declaration === undefined) return undefined;
+		if (declaration === undefined)
+			return scopes.includes(UNREAD) ? { type: UNREAD_TYPE, flags } : undefined;
 		if (!declaration.required) flags |= MAY_BE_ABSENT;
 		if (declaration.nullable) flags |= MAY_BE_NULL;
 		type = declaration.type;

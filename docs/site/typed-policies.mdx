@@ -20,7 +20,7 @@ This entry point is not in a published release yet.
 | Types | `bool`, `int`, `string`, records and arrays | `date`, `instant` |
 | Conditions | a rule without a condition, or one declared `bool` fact | every other expression, including operators and literals |
 | Conditions on a fact | required and not nullable | optional or nullable |
-| Rest of the document | resources, roles, inheritance, `fields`, `allow` and `deny`, facts per action | rule `output`, `definitions`, `permissionSets` |
+| Rest of the document | resources, roles, inheritance, `fields`, `allow` and `deny`, facts per action | rule `output`, and `definitions` or `permissionSets` that are not empty |
 
 A document that uses something from the last column does not compile. It is never accepted with that
 part ignored. If you need comparisons or `exists` today, use an ordinary policy, with
@@ -193,8 +193,8 @@ show it. A refusal is a separate result, never an empty list of scopes.
 
 Compilation returns up to 64 diagnostics, each with a fixed `code`, a fixed `message` and JSON
 pointers into the document. No diagnostic repeats a value. Problems are reported in stages: the
-version, then shape and size, then names and types, then constructs that are not implemented. Fix one
-stage to see the next. So when you see `UNIMPLEMENTED_CONSTRUCT`, the document is otherwise well
+version, then shape, size and cycles, then the schema, names and types, then constructs that are not
+implemented. Fix one stage to see the next. So when you see `UNIMPLEMENTED_CONSTRUCT`, the document is otherwise well
 formed. The codes are listed in the [API reference](/docs/api/typed#typeddiagnosticcode).
 
 To see what a version of Rolebook implements, read `handle.constructs`.
