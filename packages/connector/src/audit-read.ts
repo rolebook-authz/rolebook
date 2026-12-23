@@ -627,7 +627,7 @@ export async function auditList(
 				...(resourceId === undefined ? {} : { resourceId }),
 				...(position === undefined ? {} : { after: position }),
 				limit: room,
-			}) satisfies AuditReadRequest;
+			} satisfies AuditReadRequest);
 			for (let attempt = 1; ; attempt++) {
 				const outcome = await time.call("read", need, () => reader.read(wanted));
 				if ("value" in outcome) return outcome.value;
