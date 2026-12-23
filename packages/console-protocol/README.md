@@ -112,7 +112,8 @@ These additions keep protocol version 1, and every frame is still a strict schem
 - **Version-skew and rollout policy:** Because frames use strict schemas, any new capability,
   frame, or field requires a Console-first rollout: deploy Console support first, gate new commands
   on advertised connector capabilities, and verify Console releases against both the oldest
-  supported and latest published `@rolebook/console-connector` versions using
+  supported and latest published `@rolebook/console-connector` versions (including releases
+  published as `@rolebook/connector`, up to 1.1.0) using
   `@rolebook/console-protocol/testing`.
 
 ## Audit reads

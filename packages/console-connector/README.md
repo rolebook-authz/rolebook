@@ -6,7 +6,11 @@ application's database. That database stays authoritative for memberships; audit
 from your outbox do tell the console who gained or lost access to what.
 
 This package was published as `@rolebook/connector` up to 1.1.0. See
-[how to upgrade](https://rolebook.dev/docs/connect-to-rolebook-console#upgrade-from-rolebookconnector).
+[how to upgrade](https://rolebook.dev/docs/connect-to-rolebook-console#upgrade-from-rolebookconnector)
+before migrating (do not mix old and new packages in one application or run them side by side against
+the same state store). Without a `connector` option, `hello.connector.name` defaults to
+`"@rolebook/console-connector"`; pass `connector: { name: "@rolebook/connector", version: "1.0.0" }`
+to keep the previous identifier.
 
 The guide is [Connect to Rolebook Console](https://rolebook.dev/docs/connect-to-rolebook-console).
 

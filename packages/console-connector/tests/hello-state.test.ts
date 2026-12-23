@@ -482,3 +482,25 @@ describe("tenant state keys stay within the store's bound", () => {
 		expect(hello.tenantRoles).toEqual({});
 	});
 });
+
+describe("default hello identity", () => {
+	test("reports @rolebook/console-connector by default and honors an override", async () => {
+		current = await scenario();
+		const s = current;
+		expect((await restartedHello(s)).connector).toEqual({
+			name: "@rolebook/console-connector",
+			version: "1.0.0",
+		});
+
+		await s.connector.stop();
+		const { connectorFor } = await import("./fixture.js");
+		s.connector = connectorFor(s.harness, s.cloud.url, [s.key], {
+			connector: { name: "@rolebook/connector", version: "1.0.0" },
+		});
+		await s.connector.start();
+		expect((await s.cloud.nextFrame("hello", 3000)).connector).toEqual({
+			name: "@rolebook/connector",
+			version: "1.0.0",
+		});
+	});
+});

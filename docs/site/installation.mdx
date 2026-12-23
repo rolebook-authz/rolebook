@@ -127,8 +127,9 @@ The [query testkit](/docs/query-testkit) also works with Core 1.0.0.
 | `@rolebook/scalars-p1` | 1.0.0 | `@rolebook/scalars-p1`, `@rolebook/scalars-p1/fixtures/p1-v1.json` | None |
 | `@rolebook/migrate` | 1.0.0 | `@rolebook/migrate` | `@rolebook/core` `^1.0.0` |
 
-`@rolebook/server` and `@rolebook/client` depend on `@rolebook/http`, and `@rolebook/decision-service` and
-`@rolebook/offline` depend on `@rolebook/scalars-p1`; your package manager installs those for you.
+`@rolebook/server` and `@rolebook/client` depend on `@rolebook/http`, `@rolebook/console-connector`
+depends on `@rolebook/console-protocol`, and `@rolebook/decision-service` and `@rolebook/offline`
+depend on `@rolebook/scalars-p1`; your package manager installs those for you.
 
 The decision service and offline packages are independent of Sharing. Each needs code or
 configuration from you before it can answer:
