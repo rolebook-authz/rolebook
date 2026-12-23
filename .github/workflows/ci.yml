@@ -486,7 +486,8 @@ jobs:
         } >> "$GITHUB_ENV"
     - name: Reproduce the experiment
       run: bun experiments/rolebook-206/reproduce.ts
-  # Applies the unpublished ROLEBOOK-230 patch to a temporary copy of the checkout and runs the
+  # Checks the committed ROLEBOOK-230 records against their fixed rules and digests. Then applies the
+  # unpublished ROLEBOOK-230 patch to a temporary copy of the checkout and runs the
   # query-postgres suite there on PostgreSQL, with the original and with the alternative SQL. Selected
   # like ROLEBOOK-206, whose patch also supplies two of its test files.
   experiment-230:

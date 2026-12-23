@@ -589,7 +589,7 @@ test("the ROLEBOOK-206 experiment runs on PostgreSQL for every file its patch to
 	);
 	const job = workflow.slice(
 		workflow.indexOf("\n  experiment-206:\n"),
-		workflow.indexOf("\n  # Applies the unpublished ROLEBOOK-230 patch"),
+		workflow.indexOf("\n  # Checks the committed ROLEBOOK-230 records"),
 	);
 	assert.match(job, /\n {4}if: \$\{\{ needs\.affected\.outputs\.experiment_206 == 'true' \}\}\n/);
 	assert.match(job, /\n {8}image: postgres:18-alpine@sha256:/);
@@ -610,6 +610,13 @@ test("the ROLEBOOK-230 experiment runs on PostgreSQL for every file its patch to
 		...patched,
 		"experiments/rolebook-230/reproduce.ts",
 		"experiments/rolebook-230/plan.ts",
+		"experiments/rolebook-230/README.md",
+		"experiments/rolebook-230/evidence.ts",
+		"experiments/rolebook-230/evidence.test.ts",
+		"experiments/rolebook-230/evidence.json",
+		"experiments/rolebook-230/evidence.log",
+		"experiments/rolebook-230/profile.json",
+		"experiments/rolebook-230/profile.log",
 		"experiments/rolebook-206/prepared-catalog.patch",
 		"src/index.ts",
 	])

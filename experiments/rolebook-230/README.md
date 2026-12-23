@@ -32,11 +32,27 @@ if the experiment did not exist.
 
 | File | Purpose |
 | --- | --- |
-| `plan.ts` | Every size, limit and rule, committed before the first timed sample and not changed since |
+| `plan.ts` | The workloads, fixtures, sample counts, thresholds and decision procedure, committed before the first timed sample and not changed since |
 | `catalog-access.patch` | The candidate, its tests and the benchmark |
 | `reproduce.ts` | Applies the patch to a temporary copy of `HEAD` and runs the checks, profile or comparison there |
 | `profile.json`, `profile.log` | The recorded profile and its progress log |
-| `evidence.json`, `evidence.log` | The recorded comparison, with every raw sample, counter and plan, and its progress log |
+| `evidence.json`, `evidence.log` | The recorded comparison and its progress log |
+| `evidence.ts`, `evidence.test.ts` | The check of these four records against `plan.ts` and the digests below, and its tests |
+
+`plan.ts` does not hold everything that was fixed. The document counts, the grants, the page size of 25 and
+the two registered tables come from `catalog-prepared-harness.ts` in the ROLEBOOK-206 patch, and the columns of
+the unrelated tables from `catalog-access-measure.ts` in this patch. The versions of PostgreSQL, `pg` and
+Bun are not in the plan. The `environment` of each JSON file records them.
+
+What the two JSON files keep:
+
+- **Elapsed time:** every measured sample, but no warm-up sample. In `profile.json` that includes every
+  part of a call.
+- **Counters:** only medians. That covers driver calls, rows, bytes, blocks, and the planning and execution
+  times of the `EXPLAIN` replays. Of the comparison's waits for a connection, too, only medians remain.
+  The number of catalog statements in each comparison is a total.
+- **Plans of the catalog statement:** in `evidence.json` the first replay of the target for the original and
+  for the alternative, and in `profile.json` the last replay of each case with one connection.
 
 The patch applies on top of two things: this commit, and two test files that only exist in the
 [ROLEBOOK-206 patch](../rolebook-206/prepared-catalog.patch), `catalog-prepared-harness.ts` (the fixture)
@@ -49,6 +65,15 @@ a script that exports nothing.
 
 ```text
 1e7e71f7ef399b39f2117bfc88ad9621a706cd19744d79ce9639243498e8838e
+```
+
+Its first form below also fails when a record does not have the SHA-256 given here:
+
+```text
+2db445c2435c4650897da55f2f29655773b849c91200bf3507b95ab6c03cbb21  evidence.json
+b9d69c7476847d75e52c81c3e7b51270efe13a85395e1b5eb0fae4ff54ab53d6  evidence.log
+3fec15363f3781184e3aabe6916945afdcb257778e9dead38c9343c5cda7181b  profile.json
+9fd8762e8a7dc0f7a50119bfa2fe1e7ac938cc8c8d42468a8ca0a93bd63be9fd  profile.log
 ```
 
 ## Run it
@@ -70,7 +95,20 @@ bun experiments/rolebook-230/reproduce.ts --bench --out run.json    # the timed 
 bun experiments/rolebook-230/reproduce.ts --bench --resume run.json # what an interruption left unstarted
 ```
 
-The first form compares the bytes of the original SQL with `HEAD`, runs the whole package suite with
+The first form starts with the committed records, which need no database. `evidence.ts` requires that:
+
+- they name the `plan.ts` and the patch that they were measured with;
+- the blocks are the first ones of the plan, each once and in order, and each has all 18 workloads with
+  their work records;
+- the medians, percentiles, control differences, classifications and verdicts are the ones that `plan.ts`
+  computes from the recorded samples and counters;
+- each log has exactly the steps and idle CPU figures of its JSON file;
+- all four files have the digests above.
+
+To run only this part: `bun experiments/rolebook-230/evidence.ts` and
+`bun test experiments/rolebook-230/evidence.test.ts`.
+
+It then compares the bytes of the original SQL with `HEAD`, runs the whole package suite with
 its coverage gate once with the original and once with the alternative, and requires 27 named tests in
 order with none skipped. The tests compare both forms on the same data: all nine raw columns with their
 duplicates, decoded evidence, fingerprints, results, cursors and refusals, also after DDL, privilege
@@ -150,8 +188,9 @@ separate untimed replays.
 - The target was 2.1% faster in screening and 1.5% in the confirmation.
 - `EXPLAIN` shows why fewer blocks do not help much. For the target's catalog statement, planning took
   0.82 ms with the original and 0.86 ms with the alternative, and execution 1.54 and 1.26 ms. These
-  figures include the cost of `EXPLAIN` itself. Even the whole difference of about 0.25 ms would be
-  less than 6% of the operation.
+  figures are medians of five replays and include the cost of `EXPLAIN` itself. The two plans in
+  `evidence.json` are single replays with their own times: 0.83 and 0.87 ms for planning, 1.55 and 1.34 ms
+  for execution. Even the whole difference of about 0.25 ms would be less than 6% of the operation.
 - Driver calls are equal in all 18 workloads. In the timed samples every operation of the alternative's
   handles used the alternative, and no registration and no operation of the original did.
 
@@ -160,16 +199,21 @@ separate untimed replays.
 - "Session" means new fixtures and connections inside one benchmark process, not a new server or host.
 - The original's module also served the control handles, so it ran more often than the alternative's.
 - Before each fixture and confirmation the host had to be at least 60% idle for 30 seconds. Other work was
-  not stopped. Idle CPU was 81.7% during the target's confirmation and fell to 46.7% in one screening.
-  `evidence.json` records it for each workload.
+  not stopped, so idle CPU could fall while a workload ran:
+  - Comparison: 81.7% during the target's confirmation, which decided. The lowest screening had 46.7%
+    (checked `checkKey`). The lowest of all was 19.0%, in the confirmation of the checked concurrent second page,
+    the one inconclusive workload. That workload itself runs eight calls at once.
+  - Profile: 51.7% during the measurement that decided. The lowest was 27.5%, for the same workload with
+    a new connection for each call.
 - The published ROLEBOOK-206 evidence for the two-table fixture was known when the plan was written.
 - After the plan was fixed and before the comparison, smoke runs already showed the 163 and 122 catalog
   blocks. Also, a check of the confirmation code ran 101 pairs of database `checkKey` without the
   unrelated tables on another cluster. It printed that this workload stayed in its limits, and nobody
   read its timings.
-- The profile ran at `4bd154349`, before the alternative existed. The comparison ran at `b06507c46`,
-  once, with `--out` and without `--resume`. `plan.ts`, `catalog-access.patch` and `reproduce.ts` have not changed
-  since that commit.
+- The profile ran at `4bd154349`, before the alternative existed. `profile.json` therefore names the patch
+  of that commit, `b4f9493b…`, and not the one here. The comparison ran at `b06507c46`, once, with `--out`
+  and without `--resume`. `plan.ts` and `catalog-access.patch` have not changed since that commit.
+  `reproduce.ts` has: it now checks the records too.
 - The ticket was written against `76431f04`. Since then, `packages/query-postgres/src` has not changed.
 
 `evidence.log` and `evidence.json` agree on the idle CPU figures and on the four confirmations. They
@@ -177,8 +221,19 @@ are the builder's record, and neither can prove that no other run took place.
 
 ## Limits
 
-- The stop rests on one session and one fixture, as the plan allows. Nothing is known about the
-  alternative's timing without the unrelated tables.
+- The stop rests on one session and one fixture, as the plan allows. Without the unrelated tables, the
+  second page was never compared. The only timed run there is the 101-pair check of `checkKey` described under
+  "Method", which cannot support a decision.
+- **The frozen rule does not check completeness.** `verdict` in `plan.ts` counts blocks and looks at the
+  outcomes it is given. Four copies of one empty block would be a go. The patch's test "only a complete pass
+  in both sessions is a go" claims more than it checks, because its blocks hold one workload each. Both stay
+  as they were measured. For the committed records, `evidence.ts` enforces completeness. A file
+  from a new `--bench` run does not pass through it.
+- **The check of the records finds accidents and partial edits.** It cannot find a consistent change of a record,
+  its log and its digest together. Only the history of this directory shows that.
+- The plan lets a workload other than the target read up to 110% of the original's blocks. The ticket names
+  increased median root blocks as a reason to stop, which can also be read as no increase at all. No measured
+  workload increased.
 - Only PostgreSQL 18 and `pg` 8.23.1 over direct connections were measured. No pooler was tested.
 - The alternative was not combined with ROLEBOOK-206's named statement. There the plan is reused, so the
   balance between planning and execution differs.
@@ -211,8 +266,12 @@ git add packages/query-postgres
 git diff --cached --no-ext-diff --no-color --src-prefix=a/ --dst-prefix=b/ "$tree" -- packages/query-postgres > "$patch"
 git restore --source=HEAD --staged --worktree -- packages/query-postgres
 shasum -a 256 "$patch" # record it above, and any changed test name in reproduce.ts
-# commit, then run the reproducer
+# make the change to evidence.ts described below, commit, then run the reproducer
 bun experiments/rolebook-230/reproduce.ts
 ```
+
+`evidence.ts` refuses a regenerated patch, because `evidence.json` names the one that was measured. The same
+pull request therefore pins the measured digest there, as `PROFILE_PATCH` does for the profile, and adapts the
+test "other plan or patch bytes fail". The records themselves do not change.
 
 The timings above describe the code at `b06507c46`. They do not carry over to a changed catalog query.

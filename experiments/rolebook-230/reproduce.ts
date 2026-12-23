@@ -5,7 +5,8 @@
  *   bun experiments/rolebook-230/reproduce.ts [--profile | --bench [benchmark options]]
  *
  * It applies catalog-access.patch to a temporary copy of `HEAD`, makes a second copy of the package
- * there that uses the alternative SQL, and runs the experiment. The checkout never changes.
+ * there that uses the alternative SQL, and runs the experiment. The checkout never changes. It also
+ * checks the committed records with evidence.ts.
  * --profile and --bench run the timed profile or comparison instead of the tests.
  */
 import { spawnSync } from "node:child_process";
@@ -62,6 +63,18 @@ const NAMES = [
 	"the benchmark refuses options that could mix up two runs, and leaves the file alone",
 	"an interrupted block or confirmation stays unrun when its file is resumed",
 ];
+/** The tests of evidence.test.ts, which run in the checkout and need no database. */
+const EVIDENCE_NAMES = [
+	"the committed records pass",
+	"four empty blocks fail, although the frozen verdict calls them a go",
+	"a repeated, unfinished or later block fails",
+	"a missing, repeated or renamed workload or work record fails",
+	"edited samples, counters, classifications and verdicts fail",
+	"an edited profile fails",
+	"other plan or patch bytes fail",
+	"idle CPU and logs that disagree fail",
+	"one changed character in a record fails its digest",
+];
 
 const [mode, ...options] = process.argv.slice(2);
 const work = mkdtempSync(join(tmpdir(), "rolebook-230-"));
@@ -115,23 +128,22 @@ function unescape(text: string) {
 	const entities: Record<string, string> = { lt: "<", gt: ">", quot: '"', apos: "'", amp: "&" };
 	return text.replace(/&(lt|gt|quot|apos|amp|#39);/g, (_, name) => entities[name] ?? "'");
 }
-function checkReport(file: string) {
+function checkReport(file: string, path: string, expected: readonly string[]) {
 	const report = readFileSync(file, "utf8");
 	const totals = /<testsuites\b[^>]*>/.exec(report)?.[0] ?? "";
 	if (!totals.includes(' failures="0"') || !totals.includes(' skipped="0"'))
 		throw Error(`expected no failed and no skipped test, got ${totals}`);
-	const own = [...report.matchAll(/<testsuite\b[^>]*>/g)]
-		.map(([tag]) => tag)
-		.filter((tag) => /\sfile="tests\/catalog-access\.test\.ts"/.test(tag));
-	if (own.length !== 1 || !own[0]?.includes(` tests="${NAMES.length}"`))
-		throw Error(`expected ${NAMES.length} tests in catalog-access.test.ts, got ${own}`);
-	const names = [...report.matchAll(/<testcase\b[^>]*>/g)]
-		.map(([tag]) => tag)
-		.filter((tag) => /\sfile="tests\/catalog-access\.test\.ts"/.test(tag))
-		.map((tag) => unescape(/\sname="([^"]*)"/.exec(tag)?.[1] ?? ""));
-	if (JSON.stringify(names) !== JSON.stringify(NAMES))
-		throw Error(`catalog-access.test.ts did not run the expected tests:\n${names.join("\n")}`);
-	console.log(`${totals}\n${names.length} tests of catalog-access.test.ts ran in order`);
+	const tags = (name: string) =>
+		[...report.matchAll(new RegExp(`<${name}\\b[^>]*>`, "g"))]
+			.map(([tag]) => tag)
+			.filter((tag) => tag.includes(` file="${path}"`));
+	const own = tags("testsuite");
+	if (own.length !== 1 || !own[0]?.includes(` tests="${expected.length}"`))
+		throw Error(`expected ${expected.length} tests in ${path}, got ${own}`);
+	const names = tags("testcase").map((tag) => unescape(/\sname="([^"]*)"/.exec(tag)?.[1] ?? ""));
+	if (JSON.stringify(names) !== JSON.stringify(expected))
+		throw Error(`${path} did not run the expected tests:\n${names.join("\n")}`);
+	console.log(`${totals}\n${names.length} tests of ${path} ran in order`);
 }
 const digest = (file: string) => createHash("sha256").update(readFileSync(file)).digest("hex");
 
@@ -152,6 +164,13 @@ try {
 		if (!process.env[name]) throw Error(`${name} is required`);
 	if (!readFileSync(join(import.meta.dir, "README.md"), "utf8").includes(digest(PATCH)))
 		throw Error(`README.md does not record the patch's SHA-256 ${digest(PATCH)}`);
+	if (mode === undefined) {
+		run(ROOT, "bun", join(import.meta.dir, "evidence.ts"));
+		const report = join(work, "evidence.xml");
+		const file = "experiments/rolebook-230/evidence.test.ts";
+		run(ROOT, "bun", "test", file, "--reporter=junit", `--reporter-outfile=${report}`);
+		checkReport(report, file, EVIDENCE_NAMES);
+	}
 
 	mkdirSync(copy);
 	run(ROOT, "git", "archive", "--format=tar", "-o", join(work, "head.tar"), "HEAD");
@@ -194,7 +213,7 @@ try {
 			const report = join(work, `${name}.xml`);
 			const junit = ["--reporter=junit", `--reporter-outfile=${report}`];
 			run(directory, "bun", "run", "test:coverage", "--timeout", "120000", ...junit);
-			checkReport(report);
+			checkReport(report, "tests/catalog-access.test.ts", NAMES);
 		}
 		run(copy, "bun", bench, "--profile", "--smoke");
 		run(copy, "bun", bench, "--smoke");
