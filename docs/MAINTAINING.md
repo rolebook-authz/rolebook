@@ -178,6 +178,23 @@ The root task inside the runner is `verify:core`, never `verify`, so the runner 
   [RUNTIME_SUPPORT.md](./RUNTIME_SUPPORT.md).
 - `bun run lint:workflows` runs the pinned, hash-checked actionlint over `.github/workflows`.
 
+### Decision algebra proof
+
+[`verification/decision`](../verification/decision/README.md) proves the logic Core uses to combine
+condition results and rules, with a pinned Z3 that no package depends on. Its README states the claim
+and what it leaves out. After changing how `src/internal/conditions.ts` or `src/internal/runtime.ts`
+combines results, run:
+
+```bash
+export ROLEBOOK_Z3="$(sh verification/decision/provision.sh "${TMPDIR:-/tmp}/rolebook-z3")"
+bun test verification/decision/run.test.ts
+bun verification/decision/run.ts
+bun test tests/v4-decision-proof.test.ts
+```
+
+The **Verify decision algebra** job runs `run.test.ts` and `run.ts` on every pull request and full CI run. It
+needs a Linux x64 runner with glibc 2.39 or later, and the CI Gate fails unless it succeeds.
+
 ### Better Auth compatibility matrix
 
 The matrix is governed by `@rolebook/better-auth`'s peer range, `better-auth >=1.7.14 <1.8`: it
