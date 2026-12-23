@@ -341,7 +341,7 @@ cerbos compile ./policies && bun expense.ts
 ```
 
 Rolebook Core needs Node.js 24 or later, or Bun. On Node.js, use `npm install --save-exact` with the
-same package version and `node expense.ts` in place of `bun expense.ts`.
+same package version, run `npm pkg set type=module`, and use `node expense.ts` in place of `bun expense.ts`.
 
 All 12 decisions on valid rows should agree. The cross-workspace case tests scope matching.
 In the app, verify that a lookup in `west` never returns an `east` row with the same ID.

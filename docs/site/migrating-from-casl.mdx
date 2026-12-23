@@ -301,7 +301,7 @@ node writer.mjs && bun article.ts
 ```
 
 Rolebook Core needs Node.js 24 or later, or Bun. On Node.js, use `npm install --save-exact` with the
-same package versions and `node article.ts` in place of `bun article.ts`.
+same package versions, run `npm pkg set type=module`, and use `node article.ts` in place of `bun article.ts`.
 
 **Combining `writer` and `copy_editor` widens access if the copy editor grant came first in
 CASL.** The restricted variant prevents that. The fieldless result differs intentionally.
@@ -337,7 +337,7 @@ comparisons cannot reveal these losses because rejected edits never reach either
    same binding, resource and field. Its trace names the role behind each rule it evaluated. Add
    `{ detail: "conditions" }` to see whether a condition was false or unknown. Compare it with the rule
    that CASL's [`relevantRuleFor()`](https://github.com/stalniy/casl/blob/@casl/ability@7.1.4/docs-src/src/content/pages/advanced/debugging-testing/en.md#debugging)
-   returns for the same action, article and field. Keep both out of client responses.
+   returns for the same action, article and field (it returns `null` when no rule matches). Keep both out of client responses.
 3. Switch one workspace's update route after the cases agree or the differences have been approved.
    Keep the CASL path current for rollback. If a new grant appears, pause writes and restore the
    verified path for that workspace. Never retry a denial through the other engine.
