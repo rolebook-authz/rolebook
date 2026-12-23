@@ -1,0 +1,71 @@
+{
+	"id": "inv90",
+	"title": "40 + 50 against 100: approval with the review obligation, and a read projection without bank.iban",
+	"calls": [
+		{
+			"operation": "check",
+			"request": {
+				"subject": { "type": "user", "id": "u" },
+				"assignments": [
+					{
+						"subject": { "type": "user", "id": "u" },
+						"role": "reviewer",
+						"scope": { "resource": { "type": "workspace", "id": "w" }, "appliesTo": "descendants" }
+					}
+				],
+				"context": { "today": "2026-06-15", "approvalLimit": 100 },
+				"permission": "invoice:approve",
+				"resource": {
+					"ref": { "type": "invoice", "id": "d" },
+					"ancestors": [{ "type": "workspace", "id": "w" }],
+					"attributes": {
+						"start": "2026-06-01",
+						"end": "2026-06-30",
+						"lines": [
+							{ "amount": 40, "approved": true },
+							{ "amount": 50, "approved": true }
+						]
+					}
+				}
+			},
+			"result": {
+				"kind": "decision",
+				"decision": {
+					"allowed": true,
+					"code": "ALLOWED",
+					"matched": { "effect": "allow", "role": "reviewer", "permission": "invoice:approve" }
+				},
+				"output": { "labels": [], "obligations": ["review"] }
+			}
+		},
+		{
+			"operation": "project",
+			"request": {
+				"subject": { "type": "user", "id": "u" },
+				"assignments": [
+					{
+						"subject": { "type": "user", "id": "u" },
+						"role": "reviewer",
+						"scope": { "resource": { "type": "workspace", "id": "w" }, "appliesTo": "descendants" }
+					}
+				],
+				"context": { "today": "2026-06-15", "approvalLimit": 100 },
+				"permission": "invoice:read",
+				"resource": {
+					"ref": { "type": "invoice", "id": "d" },
+					"ancestors": [{ "type": "workspace", "id": "w" }],
+					"attributes": {
+						"start": "2026-06-01",
+						"end": "2026-06-30",
+						"lines": [
+							{ "amount": 40, "approved": true },
+							{ "amount": 50, "approved": true }
+						]
+					}
+				}
+			},
+			"record": { "bank": { "iban": "placeholder-iban", "name": "placeholder-bank" } },
+			"result": { "projected": { "bank": { "name": "placeholder-bank" } } }
+		}
+	]
+}

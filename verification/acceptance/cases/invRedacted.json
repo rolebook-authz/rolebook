@@ -1,0 +1,90 @@
+{
+	"id": "invRedacted",
+	"title": "the explanation of the inv110 check names rules and outcomes, never an amount, a date or the limit",
+	"calls": [
+		{
+			"operation": "explain",
+			"request": {
+				"subject": {
+					"type": "user",
+					"id": "u"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "u"
+						},
+						"role": "reviewer",
+						"scope": {
+							"resource": {
+								"type": "workspace",
+								"id": "w"
+							},
+							"appliesTo": "descendants"
+						}
+					}
+				],
+				"context": {
+					"today": "2026-06-15",
+					"approvalLimit": 100
+				},
+				"permission": "invoice:approve",
+				"resource": {
+					"ref": {
+						"type": "invoice",
+						"id": "d"
+					},
+					"ancestors": [
+						{
+							"type": "workspace",
+							"id": "w"
+						}
+					],
+					"attributes": {
+						"start": "2026-06-01",
+						"end": "2026-06-30",
+						"lines": [
+							{
+								"amount": 60,
+								"approved": true
+							},
+							{
+								"amount": 50,
+								"approved": true
+							}
+						]
+					}
+				}
+			},
+			"result": {
+				"kind": "decision",
+				"decision": {
+					"allowed": false,
+					"code": "NOT_GRANTED"
+				},
+				"output": null,
+				"trace": [
+					{
+						"outcome": "not_matched",
+						"effect": "deny",
+						"role": "reviewer",
+						"permission": "invoice:read"
+					},
+					{
+						"outcome": "not_matched",
+						"effect": "allow",
+						"role": "reviewer",
+						"permission": "invoice:read"
+					},
+					{
+						"outcome": "not_matched",
+						"effect": "allow",
+						"role": "reviewer",
+						"permission": "invoice:approve"
+					}
+				]
+			}
+		}
+	]
+}

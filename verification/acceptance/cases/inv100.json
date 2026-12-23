@@ -1,0 +1,78 @@
+{
+	"id": "inv100",
+	"title": "50 + 50 against 100: a sum equal to the limit is within it",
+	"calls": [
+		{
+			"operation": "check",
+			"request": {
+				"subject": {
+					"type": "user",
+					"id": "u"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "u"
+						},
+						"role": "reviewer",
+						"scope": {
+							"resource": {
+								"type": "workspace",
+								"id": "w"
+							},
+							"appliesTo": "descendants"
+						}
+					}
+				],
+				"context": {
+					"today": "2026-06-15",
+					"approvalLimit": 100
+				},
+				"permission": "invoice:approve",
+				"resource": {
+					"ref": {
+						"type": "invoice",
+						"id": "d"
+					},
+					"ancestors": [
+						{
+							"type": "workspace",
+							"id": "w"
+						}
+					],
+					"attributes": {
+						"start": "2026-06-01",
+						"end": "2026-06-30",
+						"lines": [
+							{
+								"amount": 50,
+								"approved": true
+							},
+							{
+								"amount": 50,
+								"approved": true
+							}
+						]
+					}
+				}
+			},
+			"result": {
+				"kind": "decision",
+				"decision": {
+					"allowed": true,
+					"code": "ALLOWED",
+					"matched": {
+						"effect": "allow",
+						"role": "reviewer",
+						"permission": "invoice:approve"
+					}
+				},
+				"output": {
+					"labels": [],
+					"obligations": ["review"]
+				}
+			}
+		}
+	]
+}

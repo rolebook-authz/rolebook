@@ -1,0 +1,99 @@
+{
+	"id": "invSuspended",
+	"title": "inv90 with membership of the suspended group: the group deny overrides the grant",
+	"calls": [
+		{
+			"operation": "check",
+			"request": {
+				"subject": {
+					"type": "user",
+					"id": "u"
+				},
+				"principals": [
+					{
+						"type": "group",
+						"id": "g"
+					}
+				],
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "u"
+						},
+						"role": "reviewer",
+						"scope": {
+							"resource": {
+								"type": "workspace",
+								"id": "w"
+							},
+							"appliesTo": "descendants"
+						}
+					},
+					{
+						"subject": {
+							"type": "group",
+							"id": "g"
+						},
+						"role": "suspended",
+						"scope": {
+							"resource": {
+								"type": "workspace",
+								"id": "w"
+							},
+							"appliesTo": "descendants"
+						}
+					}
+				],
+				"context": {
+					"today": "2026-06-15",
+					"approvalLimit": 100
+				},
+				"permission": "invoice:approve",
+				"resource": {
+					"ref": {
+						"type": "invoice",
+						"id": "d"
+					},
+					"ancestors": [
+						{
+							"type": "workspace",
+							"id": "w"
+						}
+					],
+					"attributes": {
+						"start": "2026-06-01",
+						"end": "2026-06-30",
+						"lines": [
+							{
+								"amount": 40,
+								"approved": true
+							},
+							{
+								"amount": 50,
+								"approved": true
+							}
+						]
+					}
+				}
+			},
+			"result": {
+				"kind": "decision",
+				"decision": {
+					"allowed": false,
+					"code": "EXPLICIT_DENY",
+					"matched": {
+						"effect": "deny",
+						"role": "suspended",
+						"permission": "invoice:approve",
+						"via": {
+							"type": "group",
+							"id": "g"
+						}
+					}
+				},
+				"output": null
+			}
+		}
+	]
+}
