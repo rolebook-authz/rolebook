@@ -46,7 +46,7 @@ import {
 	type SqlRow,
 	type SqlValue,
 } from "../src/index.js";
-import { utf16UnitCountSql } from "../src/text-id-sql.js";
+import { utf16UnitCountSql } from "../src/reads.js";
 
 function queryExecutor(
 	queryable: Pick<PGlite, "query"> | Pick<Transaction, "query">,

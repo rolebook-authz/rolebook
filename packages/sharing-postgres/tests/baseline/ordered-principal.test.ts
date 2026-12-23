@@ -22,24 +22,9 @@ import {
 	type PostgresResourceDescriptor,
 } from "../../src/index.js";
 import { claimStorage, registerStorageClaim } from "../../src/inherited-flat-refusal.js";
-import {
-	isOrderedCandidateEligible,
-	type OrderedCandidateProof,
-	type OrderedCandidateRelations,
-	type OrderedIndexProof,
-	type OrderedIndexSlot,
-	type OrderedProofRow,
-	orderedCandidateSql,
-	orderedProofAccepts,
-	orderedProofSql,
-	proveOrderedCandidatePlan,
-	validOrderedCandidateRelations,
-} from "../../src/ordered-candidates.js";
 import { createPgExecutor } from "../../src/pg-executor.js";
-import { type KeyScan, listCandidatesInTransaction } from "../../src/reads.js";
 import type { ParameterizedSqlExecutor, SqlValue } from "../../src/sql.js";
 import { createAdapterContext, type PostgresAdapterContext } from "../../src/statements.js";
-import { representableTextIdSql } from "../../src/text-id-sql.js";
 import { postgresTestUrl } from "../postgres-gate.js";
 import { countingPoolSource, trustedTable } from "./expiry-control.js";
 import {
@@ -56,11 +41,28 @@ import {
 	flatId,
 	seedFlat,
 } from "./flat.js";
+import {
+	isOrderedCandidateEligible,
+	type KeyScan,
+	listOrderedCandidatesInTransaction,
+	type OrderedCandidateProof,
+	type OrderedCandidateRelations,
+	type OrderedIndexProof,
+	type OrderedIndexSlot,
+	type OrderedProofRow,
+	orderedCandidateSql,
+	orderedProofAccepts,
+	orderedProofSql,
+	proveOrderedCandidatePlan,
+	representableTextIdSql,
+	validOrderedCandidateRelations,
+} from "./ordered-candidates.js";
 
 /*
- * The private ordered per-principal candidate scan against the legacy union, over the GS flat
- * fixture. Nothing in production supplies a proof yet, so the listing cases replace only the
- * candidate read of the production page session; hydration, evaluation and sealing are production's.
+ * The unpublished ordered per-principal candidate scan (`ordered-candidates.ts` beside this file)
+ * against the legacy union, over the GS flat fixture. Every listing goes through the test-only
+ * wrapper, which calls the production candidate read and swaps the statement text. The page cases
+ * replace only that read; hydration, evaluation and sealing are production's.
  *
  * Run it on a C-order PostgreSQL 18 database, where the proof is accepted, and on one of any other
  * order, where every proved request must fall back to the unchanged legacy statement:
@@ -79,7 +81,7 @@ const PROVED: OrderedCandidateProof = Object.freeze({
 });
 const PRINCIPALS: readonly ResourceRef[] = [FLAT_ACTOR, FLAT_TEAM];
 
-type ListInput = Parameters<typeof listCandidatesInTransaction>[1];
+type ListInput = Parameters<typeof listOrderedCandidatesInTransaction>[1];
 type Executor = Pick<ParameterizedSqlExecutor, "query">;
 
 const listInput = (overrides: Partial<ListInput> = {}): ListInput => ({
@@ -936,7 +938,7 @@ describe("ordered candidate eligibility", () => {
 		{ keys, on = context }: { keys?: KeyScan; on?: PostgresAdapterContext } = {},
 	) => {
 		const { sql, statements } = empty();
-		await listCandidatesInTransaction(on, input, keys, true, sql, proof);
+		await listOrderedCandidatesInTransaction(on, input, keys, true, sql, proof);
 		return statements;
 	};
 	const binds = (overrides: Record<number, SqlValue> = {}) =>
@@ -1004,7 +1006,7 @@ describe("ordered candidate eligibility", () => {
 			if (text === legacy) return { rows: [{ resource_id: "proj_1" }], rowCount: 1 } as never;
 			return { rows: [], rowCount: 0 } as never;
 		});
-		const page = await listCandidatesInTransaction(
+		const page = await listOrderedCandidatesInTransaction(
 			context,
 			listInput(),
 			undefined,
@@ -1209,7 +1211,7 @@ async function prepare(extraGroups = 0) {
 							proof = await proveOrderedCandidatePlan(sql, own);
 							orderedSql = proof.relations ? orderedSqlFor(own, proof.relations) : undefined;
 						}
-						return listCandidatesInTransaction(
+						return listOrderedCandidatesInTransaction(
 							{ ...own, sql: contextFor(schema).sql },
 							request,
 							undefined,
@@ -1484,14 +1486,14 @@ FROM pg_catalog.pg_database d WHERE d.datname = current_database()`,
 					}),
 				).toEqual({ accepted: false });
 				const input = listInput({ limit: 1 });
-				const legacyPage = await listCandidatesInTransaction(
+				const legacyPage = await listOrderedCandidatesInTransaction(
 					privCContext,
 					input,
 					undefined,
 					true,
 					recording(own.query).sql,
 				);
-				const orderedPage = await listCandidatesInTransaction(
+				const orderedPage = await listOrderedCandidatesInTransaction(
 					privCContext,
 					input,
 					undefined,
@@ -1532,7 +1534,14 @@ FROM pg_catalog.pg_database d WHERE d.datname = current_database()`,
 							const legacy = recording(own.query);
 							const ordered = recording(own.query);
 							const list = (sql: ParameterizedSqlExecutor, use?: OrderedCandidateProof) =>
-								listCandidatesInTransaction(fixture.context, input, undefined, true, sql, use);
+								listOrderedCandidatesInTransaction(
+									fixture.context,
+									input,
+									undefined,
+									true,
+									sql,
+									use,
+								);
 							const expected = await list(legacy.sql);
 							const actual = await list(ordered.sql, proof);
 							expect(actual).toEqual(expected);
@@ -1569,7 +1578,7 @@ FROM pg_catalog.pg_database d WHERE d.datname = current_database()`,
 			await rolledBack(fixture, async (_client, own) => {
 				for (const proof of [undefined, await proveOrderedCandidatePlan(own, fixture.context)]) {
 					const { sql } = recording(own.query);
-					const page = await listCandidatesInTransaction(
+					const page = await listOrderedCandidatesInTransaction(
 						fixture.context,
 						input,
 						undefined,
@@ -1608,7 +1617,7 @@ VALUES ($1, $2, 'user', 'alice', 'viewer', $3::timestamptz, 'user', 'sys')`,
 				const input = listInput({ cursor: flatId(4999), limit: 1 });
 				for (const proof of [undefined, await proveOrderedCandidatePlan(own, fixture.context)]) {
 					const { sql, statements } = recording(own.query);
-					const page = await listCandidatesInTransaction(
+					const page = await listOrderedCandidatesInTransaction(
 						fixture.context,
 						input,
 						undefined,
@@ -1618,7 +1627,7 @@ VALUES ($1, $2, 'user', 'alice', 'viewer', $3::timestamptz, 'user', 'sys')`,
 					);
 					expect(page.candidates.map((entry) => entry.resourceId)).toEqual(["proj_05000"]);
 					expect(statements.at(-1)?.rows).toBe(2);
-					const next = await listCandidatesInTransaction(
+					const next = await listOrderedCandidatesInTransaction(
 						fixture.context,
 						{ ...input, cursor: flatId(5000) },
 						undefined,
@@ -1639,7 +1648,7 @@ VALUES ($1, $2, 'user', 'alice', 'viewer', $3::timestamptz, 'user', 'sys')`,
 			const fixture = await main();
 			await rolledBack(fixture, async (_client, own) => {
 				const { sql, statements } = recording(own.query);
-				await listCandidatesInTransaction(
+				await listOrderedCandidatesInTransaction(
 					fixture.context,
 					listInput({ hierarchy: {} as never }),
 					undefined,
@@ -1749,7 +1758,7 @@ VALUES ($1, $2, 'user', 'alice', 'viewer', $3::timestamptz, 'user', 'sys')`,
 					await expect(
 						b2.query(`ALTER TABLE ${owner} ALTER COLUMN resource_id TYPE text COLLATE "POSIX"`),
 					).rejects.toMatchObject({ code: "55P03" });
-					const page = await listCandidatesInTransaction(
+					const page = await listOrderedCandidatesInTransaction(
 						fx.context,
 						input,
 						undefined,
@@ -1911,7 +1920,7 @@ VALUES ($1, $2, 'user', 'alice', 'viewer', $3::timestamptz, 'user', 'sys')`,
 								"without-distinct",
 								1,
 							]);
-							const isolatedPage = await listCandidatesInTransaction(
+							const isolatedPage = await listOrderedCandidatesInTransaction(
 								targetFx.context,
 								listInput({
 									principals: [FLAT_ACTOR],
@@ -1941,7 +1950,7 @@ VALUES ($1, $2, 'user', 'alice', 'viewer', $3::timestamptz, 'user', 'sys')`,
 									limit: 1,
 								});
 								const orderedRec = recording(poolExecutor(client).query);
-								const orderedPage = await listCandidatesInTransaction(
+								const orderedPage = await listOrderedCandidatesInTransaction(
 									targetFx.context,
 									probeInput,
 									undefined,
@@ -1949,7 +1958,7 @@ VALUES ($1, $2, 'user', 'alice', 'viewer', $3::timestamptz, 'user', 'sys')`,
 									orderedRec.sql,
 									proof,
 								);
-								const legacyPage = await listCandidatesInTransaction(
+								const legacyPage = await listOrderedCandidatesInTransaction(
 									targetFx.context,
 									probeInput,
 									undefined,
@@ -2088,7 +2097,7 @@ VALUES ($1, $2, 'user', 'alice', 'viewer', $3::timestamptz, 'user', 'sys')`,
 						`ALTER SCHEMA "${s1}" RENAME TO "${stmp}"; ALTER SCHEMA "${s2}" RENAME TO "${s1}"; ALTER SCHEMA "${stmp}" RENAME TO "${s2}";`,
 					);
 					const orderedRec = recording(poolExecutor(tx1).query);
-					const orderedPage = await listCandidatesInTransaction(
+					const orderedPage = await listOrderedCandidatesInTransaction(
 						swapCtx,
 						listInput({ principals: [FLAT_ACTOR], limit: 1 }),
 						undefined,
@@ -2096,7 +2105,7 @@ VALUES ($1, $2, 'user', 'alice', 'viewer', $3::timestamptz, 'user', 'sys')`,
 						orderedRec.sql,
 						proof,
 					);
-					const legacyPage = await listCandidatesInTransaction(
+					const legacyPage = await listOrderedCandidatesInTransaction(
 						swapCtx,
 						listInput({ principals: [FLAT_ACTOR], limit: 1 }),
 						undefined,
@@ -2167,7 +2176,7 @@ VALUES ($1, $2, 'user', 'alice', 'viewer', $3::timestamptz, 'user', 'sys')`,
 						CREATE TABLE "${sEarly}"."project_rolebook_member" (tenant_id text NOT NULL, resource_id text NOT NULL, subject_type text NOT NULL, subject_id text NOT NULL, role text NOT NULL, PRIMARY KEY (tenant_id, resource_id, subject_type, subject_id));
 					`);
 					const orderedRec = recording(poolExecutor(tx1).query);
-					const orderedPage = await listCandidatesInTransaction(
+					const orderedPage = await listOrderedCandidatesInTransaction(
 						unqualifiedCtx,
 						listInput({ principals: [FLAT_ACTOR], limit: 1 }),
 						undefined,
@@ -2175,7 +2184,7 @@ VALUES ($1, $2, 'user', 'alice', 'viewer', $3::timestamptz, 'user', 'sys')`,
 						orderedRec.sql,
 						proof,
 					);
-					const legacyPage = await listCandidatesInTransaction(
+					const legacyPage = await listOrderedCandidatesInTransaction(
 						unqualifiedCtx,
 						listInput({ principals: [FLAT_ACTOR], limit: 1 }),
 						undefined,
@@ -2196,7 +2205,7 @@ VALUES ($1, $2, 'user', 'alice', 'viewer', $3::timestamptz, 'user', 'sys')`,
 						nextCursor: "a",
 					});
 					expect(legacyPage).toEqual(orderedPage);
-					const nextOrdered = await listCandidatesInTransaction(
+					const nextOrdered = await listOrderedCandidatesInTransaction(
 						unqualifiedCtx,
 						listInput({ principals: [FLAT_ACTOR], cursor: "a", limit: 1 }),
 						undefined,
@@ -2204,7 +2213,7 @@ VALUES ($1, $2, 'user', 'alice', 'viewer', $3::timestamptz, 'user', 'sys')`,
 						recording(poolExecutor(tx1).query).sql,
 						proof,
 					);
-					const nextLegacy = await listCandidatesInTransaction(
+					const nextLegacy = await listOrderedCandidatesInTransaction(
 						unqualifiedCtx,
 						listInput({ principals: [FLAT_ACTOR], cursor: "a", limit: 1 }),
 						undefined,
@@ -2402,7 +2411,7 @@ VALUES ($1, $2, 'user', 'alice', 'viewer', $3::timestamptz, 'user', 'sys')`,
 							await tx2.query("ROLLBACK");
 							const colProof = await proveOrderedCandidatePlan(poolExecutor(tx2), permCtx);
 							expect([table, colProof.accepted]).toEqual([table, true]);
-							const colOrdered = await listCandidatesInTransaction(
+							const colOrdered = await listOrderedCandidatesInTransaction(
 								permCtx,
 								listInput({ principals: [FLAT_ACTOR], limit: 1 }),
 								undefined,
@@ -2410,7 +2419,7 @@ VALUES ($1, $2, 'user', 'alice', 'viewer', $3::timestamptz, 'user', 'sys')`,
 								recording(poolExecutor(tx2).query).sql,
 								colProof,
 							);
-							const colLegacy = await listCandidatesInTransaction(
+							const colLegacy = await listOrderedCandidatesInTransaction(
 								permCtx,
 								listInput({ principals: [FLAT_ACTOR], limit: 1 }),
 								undefined,
@@ -2436,7 +2445,7 @@ VALUES ($1, $2, 'user', 'alice', 'viewer', $3::timestamptz, 'user', 'sys')`,
 						for (const useProof of [proof, undefined] as const) {
 							await tx1.query("SAVEPOINT perm_sp");
 							await expect(
-								listCandidatesInTransaction(
+								listOrderedCandidatesInTransaction(
 									permCtx,
 									listInput({ principals: [FLAT_ACTOR], limit: 1 }),
 									undefined,
@@ -2460,7 +2469,7 @@ VALUES ($1, $2, 'user', 'alice', 'viewer', $3::timestamptz, 'user', 'sys')`,
 						for (const useProof of [proof, undefined] as const) {
 							await tx3.query("SAVEPOINT id_only_sp");
 							await expect(
-								listCandidatesInTransaction(
+								listOrderedCandidatesInTransaction(
 									permCtx,
 									listInput({ principals: [FLAT_ACTOR], limit: 1 }),
 									undefined,
@@ -2479,7 +2488,7 @@ VALUES ($1, $2, 'user', 'alice', 'viewer', $3::timestamptz, 'user', 'sys')`,
 						const restoredProof = await proveOrderedCandidatePlan(poolExecutor(tx2), permCtx);
 						expect(restoredProof.accepted).toBe(true);
 						expect(restoredProof.relations).toBeDefined();
-						const orderedPage = await listCandidatesInTransaction(
+						const orderedPage = await listOrderedCandidatesInTransaction(
 							permCtx,
 							listInput({ principals: [FLAT_ACTOR], limit: 1 }),
 							undefined,
@@ -2487,7 +2496,7 @@ VALUES ($1, $2, 'user', 'alice', 'viewer', $3::timestamptz, 'user', 'sys')`,
 							recording(poolExecutor(tx2).query).sql,
 							restoredProof,
 						);
-						const legacyPage = await listCandidatesInTransaction(
+						const legacyPage = await listOrderedCandidatesInTransaction(
 							permCtx,
 							listInput({ principals: [FLAT_ACTOR], limit: 1 }),
 							undefined,
@@ -2605,7 +2614,8 @@ VALUES ($1, $2, 'user', 'alice', 'viewer', $3::timestamptz, 'user', 'sys')`,
 			const ordered = await measure("ordered");
 			const eachBatch = await measure("each-batch");
 			// A page costs 21 calls and a batch 22. A proof is one query and one timeout update, so
-			// proving in each of 17 batches takes the batches from 374 calls to 408.
+			// proving in each of 17 batches takes the batches from 374 calls to 408, and the whole
+			// listing from 416 to 450. Proving once for each of the 2 pages takes it to 420.
 			expect(legacy).toEqual({ requests: 2, batches: 17, proofs: 0, calls: 2 * 21 + 17 * 22 });
 			expect(eachBatch).toEqual({
 				requests: 2,

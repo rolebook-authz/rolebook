@@ -1,6 +1,8 @@
 /**
- * The ordered per-principal candidate scan. Private: not exported from the package root, and no
- * production caller supplies a proof yet, so every listing still runs the legacy union.
+ * Experiment, not shipped: the ordered per-principal candidate scan. It lives under `tests/` because
+ * nothing in production calls it, so the published package holds no part of it.
+ * {@link listOrderedCandidatesInTransaction} runs it through the production listing. ROLEBOOK-198
+ * moves this file into `src` together with its first production caller.
  *
  * The legacy union collects every row of every principal before it sorts and limits, because a
  * per-branch ORDER BY uses the sharing tables' collation and the cursor uses the application
@@ -11,11 +13,25 @@
  * the plan: PostgreSQL may still read and sort a principal's rows when it estimates that is cheaper.
  */
 import { types } from "node:util";
-import { storageInheriting } from "./inherited-flat-refusal.js";
-import type { KeyScan } from "./reads.js";
-import type { ParameterizedSqlExecutor, SqlRow } from "./sql.js";
-import type { PostgresAdapterContext } from "./statements.js";
-import { representableTextIdSql } from "./text-id-sql.js";
+import { MAX_OPAQUE_ID_LENGTH } from "@rolebook/sharing";
+import { storageInheriting } from "../../src/inherited-flat-refusal.js";
+import { listCandidatesInTransaction, utf16UnitCountSql } from "../../src/reads.js";
+import type { ParameterizedSqlExecutor, SqlRow, SqlValue } from "../../src/sql.js";
+import type { PostgresAdapterContext } from "../../src/statements.js";
+
+type ListInput = Parameters<typeof listCandidatesInTransaction>[1];
+/** The key-scan argument of the production listing, whose type `reads.ts` does not export. */
+export type KeyScan = NonNullable<Parameters<typeof listCandidatesInTransaction>[2]>;
+
+/**
+ * A copy of the private predicate in `reads.ts`. The tests compare whole legacy statements built
+ * with it against the ones production sends, so a change there fails here.
+ */
+export function representableTextIdSql(column: string): string {
+	const bytes = `octet_length(${column})`;
+	const units = utf16UnitCountSql(`convert_to(${column}, 'UTF8')`);
+	return `${bytes} BETWEEN 1 AND ${4 * MAX_OPAQUE_ID_LENGTH} AND (${bytes} <= ${MAX_OPAQUE_ID_LENGTH} OR ${units} <= ${MAX_OPAQUE_ID_LENGTH})`;
+}
 
 /** One key column of an index. An expression key has no column, so its names are null. */
 export interface OrderedIndexSlot {
@@ -566,4 +582,45 @@ SELECT resource_id FROM (
 UNION ALL
 SELECT CAST(NULL AS text) AS resource_id WHERE (SELECT ok FROM proof) IS NOT TRUE
 ORDER BY resource_id ASC`;
+}
+
+/** How the production legacy union starts. Its seven binds tell it from the tenant-wide statement. */
+const LEGACY_UNION_PREFIX = "SELECT resource_id FROM (\n  SELECT resource_id FROM ";
+const LEGACY_UNION_BINDS = 7;
+
+/**
+ * The production `listCandidatesInTransaction` with the ordered scan in place of its legacy union,
+ * when the request is eligible and `proof` holds. Validation, principal expansion, binds and page
+ * shaping are production's: only the statement text changes on its way to `sql`. A `NULL` sentinel
+ * row (a relation drifted since the proof) sends the legacy union after all, with the same binds.
+ *
+ * Eligibility is settled before the call. `inherited` needs `input.hierarchy`, which is ineligible
+ * by itself, and principals expand exactly when the adapter has a `groupGraph`.
+ */
+export async function listOrderedCandidatesInTransaction(
+	context: PostgresAdapterContext,
+	input: ListInput,
+	keys?: KeyScan,
+	strictPage = false,
+	sql: ParameterizedSqlExecutor = context.sql,
+	proof?: OrderedCandidateProof,
+): ReturnType<typeof listCandidatesInTransaction> {
+	const expandedPrincipals = context.options.groupGraph !== undefined;
+	const relations = isOrderedCandidateEligible(context, input, keys, false, expandedPrincipals)
+		? validOrderedCandidateRelations(proof)
+		: null;
+	if (relations === null) return listCandidatesInTransaction(context, input, keys, strictPage, sql);
+	const ordered = orderedCandidateSql({ ...context, relations });
+	const swapping = {
+		async query(text: string, values?: readonly SqlValue[]) {
+			if (values?.length !== LEGACY_UNION_BINDS || !text.startsWith(LEGACY_UNION_PREFIX))
+				return sql.query(text, values);
+			const result = await sql.query(ordered, values);
+			return result.rows.some((row) => row.resource_id === null) ? sql.query(text, values) : result;
+		},
+		async transaction() {
+			throw new Error("the candidate read opened a transaction");
+		},
+	} as ParameterizedSqlExecutor;
+	return listCandidatesInTransaction(context, input, keys, strictPage, swapping);
 }
