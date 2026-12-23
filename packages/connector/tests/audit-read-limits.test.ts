@@ -232,6 +232,12 @@ describe("the rate", () => {
 			s.cloud.send(changed as never);
 			expect((await s.result(changed.id)).ok).toBe(true);
 			expect(s.frames().map((frame) => frame.type)).toEqual(["command.result"]);
+			s.log.length = 0;
+			// The read is still known too: other parameters under its ID are a mismatch, not a command.
+			expect(refusalOf(await s.list({ limit: 1 }, { id: read }))).toMatchObject({
+				code: "DUPLICATE_MISMATCH",
+			});
+			expect(s.frames().map((frame) => frame.type)).toEqual(["command.result"]);
 			await remaining(s, 9);
 		}));
 });

@@ -8,6 +8,7 @@ import type { ConsoleAuditReadRequest } from "../src/index.js";
 import { openFileWorld } from "./audit-read-file-world.js";
 import {
 	ACTIONS,
+	altered,
 	auditScenario,
 	auditScenarioIn,
 	type AuditScenario,
@@ -101,7 +102,7 @@ describe("a page", () => {
 			withAudit(
 				{
 					// Ties on the instant, and IDs whose byte order is not their UTF-16 order.
-					rows: many(30, (i) =>
+					rows: many(105, (i) =>
 						row(Math.floor(i / 4), {
 							resourceId: ["prj_\uFF5E", "prj_\u{1F600}", "prj_1", "prj_10"][i % 4] as string,
 							eventId: `event_${i}`,
@@ -113,7 +114,7 @@ describe("a page", () => {
 					expect(pages.flatMap((page) => page.events)).toEqual(
 						(await reference(s.world, order)) as Page["events"],
 					);
-					expect(pages).toHaveLength(Math.ceil(30 / limit));
+					expect(pages).toHaveLength(Math.ceil(105 / limit));
 					expect(pages.at(-1)).toMatchObject({ nextCursor: null, exhausted: true });
 				},
 			),
@@ -288,6 +289,29 @@ describe("authorization", () => {
 			]);
 		}));
 
+	test("cannot change what a walk with a filter reads or seals", () =>
+		withAudit(
+			{ rows: many(6, (i) => row(i, { resourceId: i % 2 ? "prj_2" : "prj_1" })) },
+			async (s) => {
+				s.host.authorize = (request) => {
+					for (const [target, key, value] of [
+						[request, "resourceId", "prj_2"],
+						[request, "tenantId", OTHER_TENANT],
+						[request, "order", "asc"],
+						[request.range, "from", "2026-01-02T12:00:00Z"],
+					] as const)
+						Reflect.set(target, key, value);
+					return true;
+				};
+				const values = { resourceId: "prj_1", limit: 1 };
+				const pages = await s.walk(values);
+				expect(pages.flatMap(shown)).toEqual([4, 2, 0]);
+				// The cursor belongs to the request as it was sent.
+				const cursor = pages[0]?.nextCursor as string;
+				expect(refusalOf(await s.list({ ...values, resourceId: "prj_2", cursor }))).toEqual(CURSOR);
+			},
+		));
+
 	test("keeps the principal the connector was created with", async () => {
 		const consolePrincipal = { type: "service", id: "rolebook-console" };
 		await withAudit({ rows: oneRow, overrides: { consolePrincipal } }, async (s) => {
@@ -438,10 +462,9 @@ describe("tenants", () => {
 	test("a cursor that is not this connector's own is refused", () =>
 		withAudit({ rows: many(5) }, async (s) => {
 			const cursor = (await s.page({ limit: 1 })).nextCursor as string;
-			const other = cursor.at(-3) === "A" ? "B" : "A";
 			for (const bad of [
-				`${cursor.slice(0, -3)}${other}${cursor.slice(-2)}`,
-				`${other}${cursor.slice(1)}`,
+				altered(cursor, -3),
+				altered(cursor, 0),
 				cursor.slice(0, -1),
 				cursor.slice(0, 100),
 				"never a cursor",
@@ -800,13 +823,13 @@ describe("a page of large events", () => {
 	test.each(ORDERS)("ends before it passes 512 KiB, and loses nothing, %s", async (order) => {
 		const s = await open();
 		try {
-			const all = await reference(s.world, order);
+			const all = await reference(s.world, order, undefined, WIDE);
 			const stored = await s.walk({ ...WIDE, order });
 			// The fixture is large enough to make the point.
 			const events = stored.flatMap((page) => page.events);
-			expect(events).toHaveLength(100);
-			expect(bytes(events)).toBeGreaterThan(524_288);
-			expect(all).toHaveLength(0);
+			expect(all).toHaveLength(100);
+			expect(bytes(all)).toBeGreaterThan(524_288);
+			expect(events).toEqual(all as Page["events"]);
 			const [first, second] = stored as [Page, Page];
 			expect(first.exhausted).toBe(false);
 			expect(first.events.length).toBeLessThan(100);

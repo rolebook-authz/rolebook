@@ -7,17 +7,23 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { generateSigningKeyPair } from "@rolebook/connector-protocol";
+import { auditList } from "../src/audit-read.js";
 import { CallTimedOut } from "../src/bound.js";
+import { resolveOptions } from "../src/options.js";
 import { openFileWorld } from "./audit-read-file-world.js";
 import {
+	altered,
 	auditScenario,
 	auditScenarioIn,
 	type AuditScenario,
 	BUSY,
+	CONSOLE,
 	CURSOR,
 	FAILED,
 	many,
 	moved,
+	openSqliteWorld,
 	OTHER_TENANT,
 	RANGE,
 	readerOf,
@@ -32,7 +38,7 @@ import {
 	withAudit,
 	written,
 } from "./audit-read-fixture.js";
-import { DISABLED_TENANT } from "./fixture.js";
+import { DISABLED_TENANT, ENVIRONMENT, schema, SERVICE_KEY } from "./fixture.js";
 
 const BAD_ROW = { code: "INTERNAL", retryable: false, details: { code: "INVALID_AUDIT_ROW" } };
 const CONTRACT = { code: "INTERNAL", retryable: false };
@@ -429,16 +435,72 @@ test("a failure on a later reader call fails the command, and the same request i
 
 // Test 75, the codes a real reader produces; the classifier's part is a unit test.
 test("no refusal of the reader is tried again", () =>
-	withAudit({ rows: [row(0, { action: "unknown" })] }, async (s) => {
+	withAudit({ rows: [row(0), row(1, { action: "unknown" })] }, async (s) => {
 		s.host.enabled = () => true;
 		await s.list();
 		expect(s.world.tap.attempts).toBe(1);
-		s.world.tap.rows = () => [{}];
+		s.world.tap.rows = (rows) => rows.toReversed();
 		await s.list();
 		expect(s.world.tap.attempts).toBe(2);
+		expect(reasons(s)).toEqual(["invalid_audit_row", "reader_contract"]);
 		await s.list({ tenantId: "\u{1F600}".repeat(65) });
 		expect(s.world.tap.attempts).toBe(2);
 	}));
+
+// Test 75: this refusal comes before any SQL, so the calls of the real reader are counted.
+test("a request that the reader refuses is not tried again", async () => {
+	const world = await openSqliteWorld();
+	try {
+		let pauses = 0;
+		const resolved = resolveOptions({
+			url: "ws://127.0.0.1:1/none",
+			environmentId: ENVIRONMENT,
+			serviceKey: SERVICE_KEY,
+			signingKeys: [await generateSigningKeyPair()],
+			sharing: world.sharing,
+			consolePrincipal: CONSOLE,
+			isTenantEnabled: () => true,
+			schema,
+			state: world.state,
+			auditRead: { authorize: () => true },
+			clock: () => new Date(T0),
+			random: () => {
+				pauses += 1;
+				return 0;
+			},
+		});
+		const settings = resolved.auditReadSettings as NonNullable<typeof resolved.auditReadSettings>;
+		const reader = readerOf(world.sharing);
+		const rejections: unknown[] = [];
+		const counting = {
+			resourceType: reader.resourceType,
+			read: (request: Parameters<typeof reader.read>[0]) =>
+				reader.read(request).catch((error: unknown) => {
+					rejections.push(error);
+					throw error;
+				}),
+		};
+		const outcome = await auditList(
+			{
+				...resolved,
+				auditReadSettings: { ...settings, readers: new Map([["project", counting]]) },
+			},
+			{ tenantId: "\u{1F600}".repeat(65), resourceType: "project", range: RANGE },
+			T0 + 15_000,
+			T0,
+			performance.now(),
+		);
+		expect(rejections).toMatchObject([{ code: "INVALID_REQUEST" }]);
+		expect(outcome).toMatchObject({
+			ok: false,
+			failure: { code: "INVALID_PARAMS", retryable: false, details: undefined },
+		});
+		expect(outcome).not.toHaveProperty("diagnostic");
+		expect([world.tap.attempts, pauses]).toEqual([0, 0]);
+	} finally {
+		await world.close();
+	}
+});
 
 describe("a host callback's rejection", () => {
 	/** Each place the host is asked, by callback, tenant and how often it was asked before. */
@@ -514,7 +576,7 @@ test("a cursor that is refused is the request's fault, not a failure", () =>
 	withAudit({ rows: many(3) }, async (s) => {
 		const cursor = (await s.page({ limit: 1 })).nextCursor as string;
 		const answers: ResultFrame[] = [
-			await s.list({ cursor: `${cursor.slice(0, -4)}AAAA` }),
+			await s.list({ cursor: altered(cursor, -4) }),
 			await s.list({ cursor, order: "asc" }),
 			await s.list({ cursor: "never a cursor" }),
 		];

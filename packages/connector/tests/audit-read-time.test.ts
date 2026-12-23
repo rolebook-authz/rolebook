@@ -3,7 +3,9 @@
  * waiting, and by elapsed time, where the tests really wait.
  */
 import { describe, expect, spyOn, test } from "bun:test";
+import { unsupportedAuditStore } from "@rolebook/sharing/internal/transaction-runtime";
 import { CallTimedOut } from "../src/bound.js";
+import type { ConsoleConnectorEvent } from "../src/index.js";
 import {
 	type AuditScenario,
 	BUSY,
@@ -91,6 +93,17 @@ describe("a reader call that runs late, by the clock", () => {
 	test("past the share on the first call: its rows are used, and no other call is made", () =>
 		withAudit(withheld, async (s) => {
 			advancing(s, 1, 5_001);
+			const page = await s.page(values);
+			expect(page).toMatchObject({ events: [], exhausted: false });
+			expect(s.world.tap.attempts).toBe(1);
+			s.host.enabled = () => true;
+			expect(shown(await s.page({ ...next(page), limit: 2 }))).toEqual([2, 3]);
+		}));
+
+	// Tests 45, 88 and 97: inside the share, but as slow a call again would end past it.
+	test("is not followed by one that it says would end past the share", () =>
+		withAudit(withheld, async (s) => {
+			advancing(s, 1, 3_000);
 			const page = await s.page(values);
 			expect(page).toMatchObject({ events: [], exhausted: false });
 			expect(s.world.tap.attempts).toBe(1);
@@ -363,10 +376,10 @@ describe("the collecting share, by the clock", () => {
 
 	test("does not bound the first row, nor later rows that add nothing to release", () =>
 		withAudit({ rows: [moved(0, B), row(1), moved(2, B), moved(3, C)] }, async (s) => {
-			costing(s, (tenant, before) =>
-				tenant === TENANT ? (before === 0 ? 6_000 : 0) : tenant === B ? 1_000 : 0,
-			);
+			costing(s, (tenant) => (tenant === TENANT ? 6_000 : tenant === B ? 1_000 : 0));
+			const start = s.clock.ms;
 			const page = await s.page(asc);
+			expect(s.clock.ms - start).toBe(14_000);
 			expect(shown(page)).toEqual([0, 1, 2]);
 			expect(asked(s, "enabled", C)).toBe(0);
 			expect(shown(await s.page(next(page)))).toEqual([3]);
@@ -515,6 +528,20 @@ describe("answers that arrive late, by the clock", () => {
 			expect(refusalOf(await s.list({ limit: 1 }))).toMatchObject(LOOKBACK);
 			expect(s.world.tap.attempts).toBe(1);
 		}));
+
+	test("the floor passes the range right before a second reader call", () =>
+		withAudit({ rows: many(4, (i) => moved(i, DISABLED_TENANT)), ...lookbackLimit }, async (s) => {
+			let clock: ReturnType<typeof clockFrom> | undefined;
+			s.host.enabled = (tenant) => {
+				// The first sample from here is the one after this answer, the second the reader's.
+				if (tenant === DISABLED_TENANT) clock = clockFrom(s, 2, () => new Date(s.clock.ms + 1));
+				return tenant === TENANT;
+			};
+			expect(refusalOf(await s.list({ limit: 1 }))).toMatchObject(LOOKBACK);
+			clock?.restore();
+			expect(asked(s, "enabled", DISABLED_TENANT)).toBe(1);
+			expect(s.world.tap.attempts).toBe(1);
+		}));
 });
 
 // Test 95.
@@ -554,6 +581,19 @@ describe("the window in real time", () => {
 				if (frame.type === "command.ack") block(200);
 			};
 			expect(refusalOf(await s.list({}, { windowMs: 500 }))).toEqual(BUSY);
+		}));
+
+	test("leaves the gate what a slow ACK left of it", () =>
+		withAudit({ rows: many(2) }, async (s) => {
+			s.socket.send = (frame) => {
+				if (frame.type === "command.ack") block(200);
+			};
+			s.host.enabled = never;
+			await timers(async (records) => {
+				expect(refusalOf(await s.list({}, { windowMs: 500 }))).toEqual(BUSY);
+				expect(records).toHaveLength(1);
+				expect(records[0]?.ms).toBeWithin(1, 301);
+			});
 		}));
 
 	test("needs a start that could be read", () =>
@@ -809,29 +849,61 @@ describe("every call has one timer", () => {
 
 // Test 102.
 describe("delivery", () => {
+	/** Frames by type, events whole. */
 	const sequence = (s: AuditScenario) =>
-		s.log.map((entry) =>
-			entry.kind === "frame"
-				? entry.frame.type
-				: entry.event.type === "command"
-					? `command ${entry.event.outcome}`
-					: entry.event.type,
-		);
+		s.log.map((entry) => (entry.kind === "frame" ? entry.frame.type : entry.event));
+	const command = { type: "command", name: "audit.list" } as const;
+	const answered = { ...command, outcome: "answered" } as const;
+	const failed = (code: string) => ({ ...command, outcome: "failed", code }) as const;
+	type Reason = Extract<ConsoleConnectorEvent, { type: "audit_read" }>["reason"];
+	const diagnosed = (reason: Reason) => ({ type: "audit_read", reason }) as const;
+	/** `row(0)` alone is a page; with the row after it, there is none. */
+	const badRow = { rows: [row(0), row(1, { action: "unknown" })] };
 
 	test("comes before the events, of which there is one of each at most", () =>
-		withAudit({ rows: [row(0), row(1, { action: "unknown" })] }, async (s) => {
+		withAudit(badRow, async (s) => {
 			await s.page({ ...asc, limit: 1 });
 			await s.settle(5);
-			expect(sequence(s)).toEqual(["command.ack", "command.result", "command answered"]);
-			s.log.length = 0;
-			await s.list();
-			await s.settle(5);
-			expect(sequence(s)).toEqual([
-				"command.ack",
-				"command.result",
-				"command failed",
-				"audit_read",
-			]);
+			expect(sequence(s)).toEqual(["command.ack", "command.result", answered]);
+			for (const [spoil, code, reason] of [
+				[() => undefined, "INTERNAL", "invalid_audit_row"],
+				[
+					() => {
+						s.world.tap.rows = (rows) => rows.toReversed();
+					},
+					"INTERNAL",
+					"reader_contract",
+				],
+				[
+					() => {
+						s.world.tap.before = () => {
+							throw unsupportedAuditStore(new Error("encoding"));
+						};
+					},
+					"UNSUPPORTED_COMMAND",
+					"unsupported_database",
+				],
+				[
+					() => {
+						s.world.tap.before = () => {
+							throw new Error("driver");
+						};
+					},
+					"INTERNAL",
+					"read_failed",
+				],
+			] as const) {
+				spoil();
+				s.log.length = 0;
+				expect(refusalOf(await s.list())).toMatchObject({ code });
+				await s.settle(5);
+				expect(sequence(s)).toEqual([
+					"command.ack",
+					"command.result",
+					failed(code),
+					diagnosed(reason),
+				]);
+			}
 		}));
 
 	test("of other commands still follows their event", () =>
@@ -851,7 +923,11 @@ describe("delivery", () => {
 					},
 				);
 				await s.until(() => s.results().at(0));
-				expect(sequence(s)).toEqual(["command.ack", "command answered", "command.result"]);
+				expect(sequence(s)).toEqual([
+					"command.ack",
+					{ type: "command", name: "directory.listResources", outcome: "answered" },
+					"command.result",
+				]);
 			},
 		));
 
@@ -860,11 +936,11 @@ describe("delivery", () => {
 		["the socket is closed", "close"],
 	] as const;
 	test.each(failures)("that fails because %s still reports the outcome, once", (_name, how) =>
-		withAudit({ rows: [row(0), row(1, { action: "unknown" })] }, async (s) => {
+		withAudit(badRow, async (s) => {
 			const seen = await unhandled(async () => {
 				for (const [values, events] of [
-					[{ ...asc, limit: 1 }, ["command answered"]],
-					[{}, ["command failed", "audit_read"]],
+					[{ ...asc, limit: 1 }, [answered]],
+					[{}, [failed("INTERNAL"), diagnosed("invalid_audit_row")]],
 				] as const) {
 					s.log.length = 0;
 					if (how === "throw")
@@ -885,6 +961,11 @@ describe("delivery", () => {
 					// It runs again.
 					expect((await s.resend(id)).ok).toBe(events.length === 1);
 				}
+				// Two commands and their two repeats took a token each, delivered or not.
+				for (let i = 0; i < 6; i++) expect((await s.list({ ...asc, limit: 1 })).ok).toBe(true);
+				expect(refusalOf(await s.list())).toMatchObject({
+					details: { code: "AUDIT_RATE_LIMITED" },
+				});
 			});
 			expect(seen).toEqual([]);
 		}),

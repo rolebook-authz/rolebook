@@ -49,6 +49,9 @@ const setupUrl = process.env.ROLEBOOK_POSTGRES_SETUP_URL?.trim() || undefined;
 /** In CI a case that cannot run fails; it is not skipped. */
 const required = /^(1|true|yes|on)$/i.test(process.env.ROLEBOOK_REQUIRE_POSTGRES?.trim() ?? "");
 
+const SENTINEL = "sentinel_7f3a";
+const SENTINEL_HEX = Buffer.from(SENTINEL).toString("hex");
+
 interface Target {
 	readonly executor: ParameterizedSqlExecutor;
 	/** The schema all its sessions work in. */
@@ -119,9 +122,14 @@ const server: Open = async ({ encoding } = {}) => {
 };
 
 interface PostgresWorld extends AuditWorld {
-	/** Runs around the reader's statement. */
-	read: <T>(run: () => Promise<T>) => Promise<T>;
+	/** Runs around the reader's statement, which it may also run itself. */
+	read: <T>(
+		run: () => Promise<T>,
+		statement: { readonly sql: string; readonly values?: readonly SqlValue[] | undefined },
+	) => Promise<T>;
 	readonly executor: ParameterizedSqlExecutor;
+	/** The schema of the audit table. */
+	readonly schema: string;
 }
 
 async function openWorld(open: Open, options?: Parameters<Open>[0]): Promise<PostgresWorld> {
@@ -145,7 +153,7 @@ async function openWorld(open: Open, options?: Parameters<Open>[0]): Promise<Pos
 		executor: {
 			query: (sql, values) =>
 				sql.includes("ORDER BY")
-					? world.read(() => executor.query(sql, values))
+					? world.read(() => executor.query(sql, values), { sql, values })
 					: executor.query(sql, values),
 			transaction: (settings, operation) => executor.transaction(settings, operation),
 		},
@@ -154,6 +162,7 @@ async function openWorld(open: Open, options?: Parameters<Open>[0]): Promise<Pos
 	});
 	const world: PostgresWorld = {
 		executor,
+		schema,
 		read: (run) => run(),
 		sharing: staticSharing({ project: resourceConfiguration(adapter) }),
 		state: createMemoryConnectorStateStore({ environmentId: ENVIRONMENT }),
@@ -218,9 +227,9 @@ for (const [name, open, available] of TARGETS)
 
 		// Tests 10 and 12.
 		test("pages through events that differ in a microsecond or not at all", () => {
-			const rows = many(30, (i) =>
+			const rows = many(105, (i) =>
 				row(0, {
-					occurredAt: `2026-01-02T00:00:00.00000${Math.floor(i / 4)}Z`,
+					occurredAt: `2026-01-02T00:00:00.${String(Math.floor(i / 4)).padStart(6, "0")}Z`,
 					resourceId: ["prj_\uFF5E", "prj_\u{1F600}", "prj_1", "prj_10"][i % 4] as string,
 					eventId: `event_${i}`,
 				}),
@@ -231,9 +240,10 @@ for (const [name, open, available] of TARGETS)
 						const pages = await s.walk({ order, limit });
 						const events = pages.flatMap((page) => page.events);
 						expect(events).toEqual((await reference(s.world, order)) as Page["events"]);
-						expect(events).toHaveLength(30);
-						expect(new Set(events.map((event) => event.occurredAt)).size).toBe(8);
-						for (const { occurredAt } of events) expect(occurredAt).toMatch(/\.00000[0-7]Z$/);
+						expect(events).toHaveLength(105);
+						expect(pages).toHaveLength(Math.ceil(105 / limit));
+						expect(new Set(events.map((event) => event.occurredAt)).size).toBe(27);
+						for (const { occurredAt } of events) expect(occurredAt).toMatch(/\.0000[0-2]\dZ$/);
 					}
 			});
 		});
@@ -299,6 +309,9 @@ for (const [name, open, available] of TARGETS)
 				s.host.enabled = () => true;
 				const pages = await s.walk({ tenantId: id, order: "asc" });
 				const events = pages.flatMap((page) => page.events);
+				expect(events).toEqual(
+					(await reference(s.world, "asc", undefined, { tenantId: id })) as Page["events"],
+				);
 				expect(Buffer.byteLength(JSON.stringify(events))).toBeGreaterThan(524_288);
 				for (const page of pages)
 					expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(524_288);
@@ -336,29 +349,55 @@ for (const [name, open, available] of TARGETS)
 			},
 		);
 
-		// Test 92: an error of the driver itself, whose fields hold the statement's text.
+		// Test 92: the server cancels the reader's own statement, which waits for a lock.
 		test.skipIf(name === "embedded PGlite")("says nothing of a real driver error", () =>
-			withAudit({ rows: many(3) }, async (s) => {
+			withAudit({ rows: many(3, (i) => row(i, { resourceId: SENTINEL })) }, async (s) => {
 				const caught: { code?: unknown }[] = [];
-				s.world.read = async (run) => {
+				s.world.read = async (_run, { sql, values = [] }) => {
 					try {
-						await s.world.executor.transaction({ isolationLevel: "serializable" }, async (tx) => {
-							await tx.query("SET LOCAL statement_timeout = 20");
-							await tx.query("SELECT pg_sleep(5) AS sentinel_7f3a");
-						});
+						return (await s.world.executor.transaction(
+							{ isolationLevel: "serializable" },
+							async (transaction) => {
+								await transaction.query("SET LOCAL statement_timeout = 100");
+								return transaction.query(sql, values);
+							},
+						)) as never;
 					} catch (error) {
 						caught.push(error as object);
-						throw Object.assign(error as object, { parameters: ["sentinel_7f3a"] });
+						// Some drivers keep the parameters on the error.
+						throw Object.assign(error as object, { parameters: values });
 					}
-					return run();
 				};
-				const text = await written(async () => {
-					expect(refusalOf(await s.list())).toEqual(FAILED);
-				});
-				expect(caught.map((error) => error.code)).toEqual(["57014"]);
-				expect(s.events("audit_read")).toEqual([{ type: "audit_read", reason: "read_failed" }]);
-				for (const output of [text, JSON.stringify(s.log)])
-					expect(output).not.toMatch(/sentinel_7f3a|57014|statement timeout/);
+				const values = { resourceId: SENTINEL };
+				const blocker = new Client({ connectionString: url as string });
+				await blocker.connect();
+				try {
+					await blocker.query("BEGIN");
+					await blocker.query(
+						`LOCK TABLE ${s.world.schema}.project_rolebook_audit IN ACCESS EXCLUSIVE MODE`,
+					);
+					const text = await written(async () => {
+						expect(refusalOf(await s.list(values))).toEqual(FAILED);
+					});
+					expect(caught.map((error) => error.code)).toEqual(["57014"]);
+					// The reader binds text as the hex of its bytes.
+					expect(Bun.inspect(caught)).toContain(SENTINEL_HEX);
+					expect(s.events("audit_read")).toEqual([{ type: "audit_read", reason: "read_failed" }]);
+					for (const output of [text, JSON.stringify(s.log)])
+						for (const part of [
+							SENTINEL,
+							SENTINEL_HEX,
+							"57014",
+							"statement timeout",
+							"project_rolebook",
+						])
+							expect(output).not.toContain(part);
+					await blocker.query("ROLLBACK");
+				} finally {
+					await blocker.end();
+				}
+				// The same statement, with nothing in its way.
+				expect((await s.page(values)).events).toHaveLength(3);
 			}),
 		);
 	});
