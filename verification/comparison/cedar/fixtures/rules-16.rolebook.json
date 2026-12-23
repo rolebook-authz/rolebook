@@ -1,0 +1,518 @@
+{
+	"version": "fixture-1",
+	"resources": {
+		"workspace": {
+			"actions": ["read"]
+		},
+		"invoice": {
+			"parent": "workspace",
+			"actions": ["approve"]
+		}
+	},
+	"roles": {
+		"approver": {
+			"scope": "workspace",
+			"rules": [
+				{
+					"effect": "deny",
+					"permission": "invoice:approve",
+					"where": {
+						"not": {
+							"all": [
+								{
+									"fact": "resource.hold",
+									"operator": "exists"
+								},
+								{
+									"fact": "resource.hold",
+									"operator": "equals",
+									"value": false
+								}
+							]
+						}
+					}
+				},
+				{
+					"effect": "allow",
+					"permission": "invoice:approve",
+					"where": {
+						"all": [
+							{
+								"fact": "resource.category",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.category",
+								"operator": "equals",
+								"value": "category-00"
+							},
+							{
+								"fact": "subject.approvalLimit",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.amount",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.amount",
+								"operator": "lessThanOrEqual",
+								"value": {
+									"fact": "subject.approvalLimit"
+								}
+							}
+						]
+					}
+				},
+				{
+					"effect": "allow",
+					"permission": "invoice:approve",
+					"where": {
+						"all": [
+							{
+								"fact": "resource.category",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.category",
+								"operator": "equals",
+								"value": "category-01"
+							},
+							{
+								"fact": "subject.approvalLimit",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.amount",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.amount",
+								"operator": "lessThanOrEqual",
+								"value": {
+									"fact": "subject.approvalLimit"
+								}
+							}
+						]
+					}
+				},
+				{
+					"effect": "allow",
+					"permission": "invoice:approve",
+					"where": {
+						"all": [
+							{
+								"fact": "resource.category",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.category",
+								"operator": "equals",
+								"value": "category-02"
+							},
+							{
+								"fact": "subject.approvalLimit",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.amount",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.amount",
+								"operator": "lessThanOrEqual",
+								"value": {
+									"fact": "subject.approvalLimit"
+								}
+							}
+						]
+					}
+				},
+				{
+					"effect": "allow",
+					"permission": "invoice:approve",
+					"where": {
+						"all": [
+							{
+								"fact": "resource.category",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.category",
+								"operator": "equals",
+								"value": "category-03"
+							},
+							{
+								"fact": "subject.approvalLimit",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.amount",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.amount",
+								"operator": "lessThanOrEqual",
+								"value": {
+									"fact": "subject.approvalLimit"
+								}
+							}
+						]
+					}
+				},
+				{
+					"effect": "allow",
+					"permission": "invoice:approve",
+					"where": {
+						"all": [
+							{
+								"fact": "resource.category",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.category",
+								"operator": "equals",
+								"value": "category-04"
+							},
+							{
+								"fact": "subject.approvalLimit",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.amount",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.amount",
+								"operator": "lessThanOrEqual",
+								"value": {
+									"fact": "subject.approvalLimit"
+								}
+							}
+						]
+					}
+				},
+				{
+					"effect": "allow",
+					"permission": "invoice:approve",
+					"where": {
+						"all": [
+							{
+								"fact": "resource.category",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.category",
+								"operator": "equals",
+								"value": "category-05"
+							},
+							{
+								"fact": "subject.approvalLimit",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.amount",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.amount",
+								"operator": "lessThanOrEqual",
+								"value": {
+									"fact": "subject.approvalLimit"
+								}
+							}
+						]
+					}
+				},
+				{
+					"effect": "allow",
+					"permission": "invoice:approve",
+					"where": {
+						"all": [
+							{
+								"fact": "resource.category",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.category",
+								"operator": "equals",
+								"value": "category-06"
+							},
+							{
+								"fact": "subject.approvalLimit",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.amount",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.amount",
+								"operator": "lessThanOrEqual",
+								"value": {
+									"fact": "subject.approvalLimit"
+								}
+							}
+						]
+					}
+				},
+				{
+					"effect": "allow",
+					"permission": "invoice:approve",
+					"where": {
+						"all": [
+							{
+								"fact": "resource.category",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.category",
+								"operator": "equals",
+								"value": "category-07"
+							},
+							{
+								"fact": "subject.approvalLimit",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.amount",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.amount",
+								"operator": "lessThanOrEqual",
+								"value": {
+									"fact": "subject.approvalLimit"
+								}
+							}
+						]
+					}
+				},
+				{
+					"effect": "allow",
+					"permission": "invoice:approve",
+					"where": {
+						"all": [
+							{
+								"fact": "resource.category",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.category",
+								"operator": "equals",
+								"value": "category-08"
+							},
+							{
+								"fact": "subject.approvalLimit",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.amount",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.amount",
+								"operator": "lessThanOrEqual",
+								"value": {
+									"fact": "subject.approvalLimit"
+								}
+							}
+						]
+					}
+				},
+				{
+					"effect": "allow",
+					"permission": "invoice:approve",
+					"where": {
+						"all": [
+							{
+								"fact": "resource.category",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.category",
+								"operator": "equals",
+								"value": "category-09"
+							},
+							{
+								"fact": "subject.approvalLimit",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.amount",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.amount",
+								"operator": "lessThanOrEqual",
+								"value": {
+									"fact": "subject.approvalLimit"
+								}
+							}
+						]
+					}
+				},
+				{
+					"effect": "allow",
+					"permission": "invoice:approve",
+					"where": {
+						"all": [
+							{
+								"fact": "resource.category",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.category",
+								"operator": "equals",
+								"value": "category-10"
+							},
+							{
+								"fact": "subject.approvalLimit",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.amount",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.amount",
+								"operator": "lessThanOrEqual",
+								"value": {
+									"fact": "subject.approvalLimit"
+								}
+							}
+						]
+					}
+				},
+				{
+					"effect": "allow",
+					"permission": "invoice:approve",
+					"where": {
+						"all": [
+							{
+								"fact": "resource.category",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.category",
+								"operator": "equals",
+								"value": "category-11"
+							},
+							{
+								"fact": "subject.approvalLimit",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.amount",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.amount",
+								"operator": "lessThanOrEqual",
+								"value": {
+									"fact": "subject.approvalLimit"
+								}
+							}
+						]
+					}
+				},
+				{
+					"effect": "allow",
+					"permission": "invoice:approve",
+					"where": {
+						"all": [
+							{
+								"fact": "resource.category",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.category",
+								"operator": "equals",
+								"value": "category-12"
+							},
+							{
+								"fact": "subject.approvalLimit",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.amount",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.amount",
+								"operator": "lessThanOrEqual",
+								"value": {
+									"fact": "subject.approvalLimit"
+								}
+							}
+						]
+					}
+				},
+				{
+					"effect": "allow",
+					"permission": "invoice:approve",
+					"where": {
+						"all": [
+							{
+								"fact": "resource.category",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.category",
+								"operator": "equals",
+								"value": "category-13"
+							},
+							{
+								"fact": "subject.approvalLimit",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.amount",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.amount",
+								"operator": "lessThanOrEqual",
+								"value": {
+									"fact": "subject.approvalLimit"
+								}
+							}
+						]
+					}
+				},
+				{
+					"effect": "allow",
+					"permission": "invoice:approve",
+					"where": {
+						"all": [
+							{
+								"fact": "resource.category",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.category",
+								"operator": "equals",
+								"value": "category-14"
+							},
+							{
+								"fact": "subject.approvalLimit",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.amount",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.amount",
+								"operator": "lessThanOrEqual",
+								"value": {
+									"fact": "subject.approvalLimit"
+								}
+							}
+						]
+					}
+				}
+			]
+		}
+	}
+}

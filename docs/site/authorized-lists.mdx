@@ -39,7 +39,8 @@ CREATE TABLE app.members (
 
 Use a dedicated `pg.Pool` with a clean session and a role limited to schema usage and SELECT
 on these tables. Supply 32 random bytes from a dedicated server secret, shared by instances
-that accept the same cursors. Keep it separate from session credentials.
+that accept the same cursors. Keep it separate from session credentials. On a managed service, see
+[Neon and managed PostgreSQL](/docs/sharing-postgres/managed-postgres).
 
 ```ts group=checked-postgres-documents
 import type { Pool } from "pg";

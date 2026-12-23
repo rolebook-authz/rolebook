@@ -1,0 +1,2929 @@
+diff --git a/src/internal/derived-authorizer.ts b/src/internal/derived-authorizer.ts
+new file mode 100644
+index 000000000..a01c8a70d
+--- /dev/null
++++ b/src/internal/derived-authorizer.ts
+@@ -0,0 +1,102 @@
++import type { AuthorizationDecision, AuthorizationRequest, TrustedResource } from "../types.js";
++import { type Plain, plain, shallowDataRecord, trustedResourceShape } from "./input.js";
++import type { CompiledPolicy } from "./policy.js";
++import { type CapturedPointRequest, evaluateOneShotPoint } from "./runtime.js";
++import type { StrictPoint } from "./strict-policy.js";
++
++/** The captured request a preparation judges. */
++export type PointCandidate = CapturedPointRequest;
++
++/**
++ * Computes what the rules may read before any of them runs: a frozen record holding only the
++ * frozen resource to evaluate, or the reason not to evaluate.
++ */
++export type PointFactPreparation = (
++	candidate: PointCandidate,
++) => { readonly resource: TrustedResource } | "FACTS_INVALID";
++
++/** The resource of a well-formed answer: the captured one with nothing changed but attributes. */
++function preparedResource(answer: unknown, captured: TrustedResource): TrustedResource | undefined {
++	if (!plain(answer) || !Object.isFrozen(answer) || Reflect.ownKeys(answer).length !== 1)
++		return undefined;
++	const { resource } = answer;
++	return trustedResourceShape(resource) &&
++		Object.isFrozen(resource) &&
++		Object.isFrozen(resource.attributes) &&
++		resource.ref === captured.ref &&
++		resource.ancestors === captured.ancestors
++		? resource
++		: undefined;
++}
++
++function decided(decision: AuthorizationDecision): StrictPoint {
++	return Object.freeze({ kind: "decision", decision });
++}
++
++function refused(code: "FACTS_INVALID" | "INTERNAL_ERROR"): StrictPoint {
++	return Object.freeze({ kind: "refused", code });
++}
++
++/** The request's own keys and values, read once. `undefined` is denied as any malformed request is. */
++function captureEnvelope(request: unknown): Readonly<Plain> | undefined {
++	try {
++		return shallowDataRecord(request);
++	} catch {
++		return undefined;
++	}
++}
++
++/**
++ * A one-shot point check that runs `preparation` before any rule and evaluates the rules on the
++ * resource it returns. It refuses exactly as `createStrictPointAuthorizer` does: `FACTS_INVALID`
++ * when the preparation says so, `INTERNAL_ERROR` when it throws or answers anything unexpected.
++ *
++ * Core's evaluator can stop before the rules but cannot replace the resource they read, so this
++ * evaluates twice. The first evaluation captures the request, gives every ordinary denial, prepares
++ * the resource and always stops before the rules. The second runs the rules on nothing but those
++ * captured copies and the prepared resource, so no caller object is read again.
++ */
++export function createDerivedPointAuthorizer(
++	compiled: CompiledPolicy,
++	preparation: PointFactPreparation,
++): { readonly check: (request: AuthorizationRequest) => StrictPoint } {
++	return Object.freeze({
++		check: (request: AuthorizationRequest): StrictPoint => {
++			const envelope = captureEnvelope(request);
++			let refusal: "FACTS_INVALID" | "INTERNAL_ERROR" = "INTERNAL_ERROR";
++			let prepared: AuthorizationRequest | undefined;
++			const denial = evaluateOneShotPoint(
++				compiled,
++				envelope as unknown as AuthorizationRequest,
++				(candidate) => {
++					try {
++						const answer = preparation(candidate);
++						if (answer === "FACTS_INVALID") refusal = answer;
++						const resource = preparedResource(answer, candidate.resource);
++						// The permission and the field are strings, or the request was denied before this.
++						if (resource !== undefined)
++							prepared = {
++								...candidate.input,
++								permission: envelope?.permission,
++								field: envelope?.field,
++								resource,
++							} as AuthorizationRequest;
++					} catch {
++						// Nothing was prepared, which is an internal error.
++					}
++					return false;
++				},
++			);
++			if (denial !== undefined) return decided(denial);
++			if (prepared === undefined) return refused(refusal);
++			let reached = false;
++			const decision = evaluateOneShotPoint(compiled, prepared, () => {
++				reached = true;
++				return true;
++			});
++			// The first evaluation accepted these copies, so a denial that never reached the rules is not
++			// an answer to this request.
++			return reached && decision !== undefined ? decided(decision) : refused("INTERNAL_ERROR");
++		},
++	});
++}
+diff --git a/src/internal/derived-point.ts b/src/internal/derived-point.ts
+new file mode 100644
+index 000000000..1de4cb425
+--- /dev/null
++++ b/src/internal/derived-point.ts
+@@ -0,0 +1,485 @@
++import {
++	defineFactSchema,
++	type DiagnosticCode,
++	type FactDeclaration,
++	type FactSchema,
++	type FactType,
++} from "../authoring.js";
++import type { TrustedResource } from "../types.js";
++import { createCollector, diagnostic, pointer } from "./authoring-diagnostics.js";
++import { validateCaptured } from "./authoring-facts.js";
++import { isFactSchemaHandle, isValidIsoDate } from "./authoring-schema.js";
++import { createFactReader, type FactPathParts, type FactReader, splitFact } from "./conditions.js";
++import {
++	createDerivedPointAuthorizer,
++	type PointCandidate,
++	type PointFactPreparation,
++} from "./derived-authorizer.js";
++import {
++	add,
++	addDays,
++	type Computation,
++	count,
++	daysBetween,
++	type DerivedType,
++	everyIn,
++	mul,
++	noneIn,
++	someIn,
++	sub,
++} from "./derived-values.js";
++import {
++	factPath,
++	factReference,
++	hasOwn,
++	MAX,
++	type Plain,
++	plain,
++	POLICY_SNAPSHOT,
++	RUNTIME_SNAPSHOT,
++	snapshot,
++	type SnapshotLimits,
++} from "./input.js";
++import { compilePolicy } from "./policy.js";
++import { compileStrictPolicy, type StrictCompile } from "./strict-policy.js";
++
++/** The namespace this profile reserves: the outputs live below it, and nothing else may. */
++const NAMESPACE = "resource.derived";
++const MAX_DEFINITIONS = 32;
++/** The policy's own bounds, one level deeper because the envelope wraps it. */
++const ENVELOPE_SNAPSHOT: SnapshotLimits = Object.freeze({
++	...POLICY_SNAPSHOT,
++	depth: POLICY_SNAPSHOT.depth + 1,
++});
++/**
++ * The request's own bounds, widened by what the outputs add to a resource that was captured within
++ * them: one key, `derived`, and at most one node per output and one for the bag.
++ */
++const MEASURING: SnapshotLimits = Object.freeze({
++	...RUNTIME_SNAPSHOT,
++	keys: RUNTIME_SNAPSHOT.keys + 1,
++	nodes: RUNTIME_SNAPSHOT.nodes + MAX_DEFINITIONS + 1,
++});
++
++interface Operation {
++	/**
++	 * What each operand must be, in order. The first `collection` is an array fact, and a second one
++	 * has the same declared type.
++	 */
++	readonly parameters: readonly ("collection" | "integer" | "iso-date")[];
++	readonly output: DerivedType;
++	readonly compute: (...operands: readonly unknown[]) => Computation;
++}
++
++const OPERATIONS: ReadonlyMap<unknown, Operation> = new Map<unknown, Operation>([
++	["add", { parameters: ["integer", "integer"], output: "integer", compute: add }],
++	["sub", { parameters: ["integer", "integer"], output: "integer", compute: sub }],
++	["mul", { parameters: ["integer", "integer"], output: "integer", compute: mul }],
++	["addDays", { parameters: ["iso-date", "integer"], output: "iso-date", compute: addDays }],
++	[
++		"daysBetween",
++		{ parameters: ["iso-date", "iso-date"], output: "integer", compute: daysBetween },
++	],
++	["count", { parameters: ["collection"], output: "integer", compute: count }],
++	["someIn", { parameters: ["collection", "collection"], output: "boolean", compute: someIn }],
++	["everyIn", { parameters: ["collection", "collection"], output: "boolean", compute: everyIn }],
++	["noneIn", { parameters: ["collection", "collection"], output: "boolean", compute: noneIn }],
++]);
++
++/** A frozen literal, or the path of a captured fact. */
++type Operand = { readonly literal: unknown } | { readonly path: FactPathParts };
++
++interface Instruction {
++	readonly name: string;
++	readonly output: DerivedType;
++	readonly operands: readonly Operand[];
++	readonly compute: Operation["compute"];
++}
++
++/** Everything one derived check needs besides the request. Frozen, and never handed to a caller. */
++interface DerivedContext {
++	readonly original: FactSchema;
++	readonly extended: FactSchema;
++	/** Sorted by output name. */
++	readonly instructions: readonly Instruction[];
++}
++
++function outputPath(name: string): string {
++	return `${NAMESPACE}.${name}`;
++}
++
++function within(path: string, namespace: string): boolean {
++	return path === namespace || path.startsWith(`${namespace}.`);
++}
++
++/** A declared global fact, never one that only some resource or action declares. */
++function globalFact(schema: FactSchema, path: unknown): FactDeclaration | undefined {
++	return typeof path === "string" && hasOwn(schema.facts, path)
++		? (schema.facts as Readonly<Record<string, FactDeclaration>>)[path]
++		: undefined;
++}
++
++/** The type of a declaration that allows exactly one. */
++function exactType(declaration: FactDeclaration | undefined): FactType | undefined {
++	return declaration?.types.length === 1 ? declaration.types[0] : undefined;
++}
++
++const ELEMENTS: ReadonlySet<string> = new Set(["boolean", "integer", "string"]);
++
++/** The declared type of a collection operation's first operand, which must be an array fact. */
++function collectionType(schema: FactSchema, operand: unknown): FactType | undefined {
++	const type = plain(operand) ? exactType(globalFact(schema, operand.fact)) : undefined;
++	return typeof type === "object" && ELEMENTS.has(type.array) ? type : undefined;
++}
++
++function sameType(left: FactType | undefined, right: FactType): boolean {
++	return typeof left === "object" && typeof right === "object"
++		? left.array === right.array
++		: left === right;
++}
++
++/** Every path the schema declares, at every scope. */
++function declaredPaths(schema: FactSchema): string[] {
++	const layers: object[] = [schema.facts];
++	for (const { facts = {}, actions = {} } of Object.values(schema.resources ?? {}))
++		layers.push(facts, ...Object.values(actions));
++	return layers.flatMap((layer) => Object.keys(layer));
++}
++
++/** The pointer of the first malformed envelope member in code-unit order, if any. */
++function envelopeFault(envelope: unknown): string | undefined {
++	if (!plain(envelope)) return "";
++	const valid = (key: string, value: unknown): boolean => {
++		switch (key) {
++			case "definitions": {
++				const count = plain(value) ? Object.keys(value).length : 0;
++				return count > 0 && count <= MAX_DEFINITIONS;
++			}
++			case "format":
++				return value === "rolebook-derived";
++			case "policy":
++				return plain(value);
++			default:
++				return key === "version" && value === 1;
++		}
++	};
++	const keys = Object.keys(envelope).sort();
++	const fault = keys.find((key) => !valid(key, envelope[key]));
++	if (fault !== undefined) return pointer([fault]);
++	return keys.length === 4 ? undefined : "";
++}
++
++/** Whether a literal is a value of a type that an operand or an output can have. */
++function literalFits(value: unknown, type: FactType): boolean {
++	if (typeof type === "object")
++		return Array.isArray(value) && value.every((element) => literalFits(element, type.array));
++	if (type === "integer") return Number.isSafeInteger(value);
++	if (type === "iso-date") return typeof value === "string" && isValidIsoDate(value);
++	return typeof value === type;
++}
++
++/** One operand of exactly the expected type, resolved against the global declarations. */
++function compileOperand(
++	value: unknown,
++	expected: FactType,
++	schema: FactSchema,
++): Operand | undefined {
++	if (!plain(value) || Object.keys(value).length !== 1) return undefined;
++	if (hasOwn(value, "literal")) {
++		const { literal } = value;
++		// The policy capture allows longer arrays than a request may hold.
++		const bounded = !Array.isArray(literal) || literal.length <= MAX.array;
++		return bounded && literalFits(literal, expected) ? Object.freeze({ literal }) : undefined;
++	}
++	const declaration = globalFact(schema, value.fact);
++	if (declaration?.required !== true || !sameType(exactType(declaration), expected))
++		return undefined;
++	return Object.freeze({ path: Object.freeze(splitFact(value.fact as string)) });
++}
++
++/** The instruction for one definition, or the pointer of its first fault. */
++function compileDefinition(
++	name: string,
++	definition: unknown,
++	schema: FactSchema,
++): Instruction | string {
++	const at = ["definitions", name];
++	// The capture admits only safe policy names as keys, and those may contain dots.
++	if (name.includes(".") || !plain(definition)) return pointer(at);
++	const keys = Object.keys(definition).sort();
++	const operation = OPERATIONS.get(definition.op);
++	const { args } = definition;
++	const fault = keys.find((key) =>
++		key === "args" ? !Array.isArray(args) : key !== "op" || operation === undefined,
++	);
++	if (fault !== undefined) return pointer([...at, fault]);
++	if (
++		operation === undefined ||
++		!Array.isArray(args) ||
++		args.length !== operation.parameters.length
++	)
++		return pointer(at);
++	const collection = collectionType(schema, args[0]);
++	const operands: Operand[] = [];
++	for (const [index, parameter] of operation.parameters.entries()) {
++		const expected = parameter === "collection" ? collection : parameter;
++		const operand =
++			expected === undefined ? undefined : compileOperand(args[index], expected, schema);
++		if (operand === undefined) return pointer([...at, "args", index]);
++		operands.push(operand);
++	}
++	const { output, compute } = operation;
++	return Object.freeze({ name, output, operands: Object.freeze(operands), compute });
++}
++
++/**
++ * The instructions in code-unit order of their names, or the pointer of the first fault. Each
++ * definition is judged completely, its namespace and use included, before the next one.
++ */
++function compileDefinitions(
++	definitions: Plain,
++	schema: FactSchema,
++	used: ReadonlySet<string>,
++): readonly Instruction[] | string {
++	const reserved = declaredPaths(schema).filter((path) => within(path, NAMESPACE));
++	const instructions: Instruction[] = [];
++	for (const name of Object.keys(definitions).sort()) {
++		const instruction = compileDefinition(name, definitions[name], schema);
++		if (typeof instruction === "string") return instruction;
++		const path = outputPath(name);
++		if (reserved.some((declared) => within(declared, path)) || !used.has(path))
++			return pointer(["definitions", name]);
++		instructions.push(instruction);
++	}
++	return reserved.length > 0 ? pointer(["definitions"]) : Object.freeze(instructions);
++}
++
++/** One condition leaf that names the reserved namespace in a fact slot. */
++interface DerivedUse {
++	readonly leaf: Plain;
++	/** The facts it reads: its own, then its operand's when that is a reference. */
++	readonly facts: readonly string[];
++	readonly at: readonly (string | number)[];
++}
++
++/**
++ * Every use of the reserved namespace, by sorted role, rule and depth-first position, which is the
++ * order the strict analysis reports in. The policy is captured but not validated yet, so a misshapen
++ * node that does not name the namespace is passed over: the strict analysis rejects it.
++ */
++function derivedUses(policy: Plain): readonly DerivedUse[] {
++	const uses: DerivedUse[] = [];
++	const visit = (node: unknown, at: readonly (string | number)[]): void => {
++		if (!plain(node)) return;
++		for (const key of ["all", "any", "none"]) {
++			const children = node[key];
++			if (Array.isArray(children))
++				for (const [index, child] of children.entries()) visit(child, [...at, key, index]);
++		}
++		visit(node.not, [...at, "not"]);
++		const operand =
++			node.operator !== "exists" && factReference(node.value) ? node.value.fact : undefined;
++		const facts = [node.fact, operand].filter((fact) => typeof fact === "string");
++		if (facts.some((fact) => within(fact, NAMESPACE))) uses.push({ leaf: node, facts, at });
++	};
++	const roles = plain(policy.roles) ? policy.roles : {};
++	for (const role of Object.keys(roles).sort()) {
++		const definition = roles[role];
++		if (!plain(definition) || !Array.isArray(definition.rules)) continue;
++		for (const [index, rule] of definition.rules.entries())
++			if (plain(rule)) visit(rule.where, ["policy", "roles", role, "rules", index, "where"]);
++	}
++	return uses;
++}
++
++const EQUALITY: ReadonlySet<unknown> = new Set(["equals", "notEquals"]);
++const ORDERING: ReadonlySet<unknown> = new Set([
++	"greaterThan",
++	"greaterThanOrEqual",
++	"lessThan",
++	"lessThanOrEqual",
++]);
++
++/** Core reads an object with a `fact` key, at any depth, as a mistyped reference, not a literal. */
++function holdsFactKey(value: unknown): boolean {
++	if (Array.isArray(value)) return value.some(holdsFactKey);
++	return plain(value) && (hasOwn(value, "fact") || Object.values(value).some(holdsFactKey));
++}
++
++/** Why one use of the namespace cannot be compiled, if it cannot. */
++function useFault(
++	{ leaf, facts }: DerivedUse,
++	outputs: ReadonlyMap<string, DerivedType>,
++	schema: FactSchema,
++): DiagnosticCode | undefined {
++	const derived = facts.filter((fact) => within(fact, NAMESPACE));
++	if (
++		!factPath(leaf.fact) ||
++		leaf.operator === "exists" ||
++		!derived.every((fact) => outputs.has(fact)) ||
++		(!factReference(leaf.value) && holdsFactKey(leaf.value))
++	)
++		return "INVALID_POLICY";
++	const type = outputs.get(derived[0] as string) as DerivedType;
++	const comparable =
++		EQUALITY.has(leaf.operator) || (type !== "boolean" && ORDERING.has(leaf.operator));
++	const matching =
++		facts.every((fact) => (outputs.get(fact) ?? exactType(globalFact(schema, fact))) === type) &&
++		(facts.length === 2 || literalFits(leaf.value, type));
++	return comparable && matching ? undefined : "INCOMPATIBLE_OPERANDS";
++}
++
++/** The caller's declarations, all layers kept, plus one required global fact per output. */
++function extendSchema(schema: FactSchema, instructions: readonly Instruction[]): FactSchema {
++	const facts: Record<string, FactDeclaration> = { ...schema.facts };
++	for (const { name, output } of instructions)
++		facts[outputPath(name)] = { types: [output], required: true };
++	return defineFactSchema({ ...schema, id: "rolebook-derived", facts });
++}
++
++/** Core's fact roots for one captured request, with the reserved identity written last. */
++function capturedRoots({
++	input: { subject, context },
++	resource: { ref, attributes },
++}: PointCandidate): Parameters<typeof validateCaptured>[1] {
++	const root = (bag: Readonly<Plain> | undefined, { type, id }: typeof ref): Plain =>
++		Object.assign(Object.create(null), bag, { type, id });
++	return Object.assign(Object.create(null), {
++		subject: root(subject.attributes, subject),
++		resource: root(attributes, ref),
++		...(context === undefined ? {} : { context }),
++	});
++}
++
++function computeStep({ operands, compute }: Instruction, facts: FactReader): Computation {
++	return compute(
++		...operands.map((operand) =>
++			"literal" in operand ? operand.literal : facts(operand.path).value,
++		),
++	);
++}
++
++/**
++ * Whether the augmented resource still fits the bounds the captured one had to fit. The comparison
++ * alone decides that: measuring never throws for a limit, so whatever it throws is a fault, on a
++ * resource that is over a limit as on any other.
++ */
++function fits(resource: TrustedResource): boolean {
++	const measured = { nodes: 0, seen: new Set<object>() };
++	snapshot(resource, MEASURING, measured);
++	return measured.nodes <= MAX.nodes && Object.keys(resource.attributes).length <= MAX.keys;
++}
++
++/**
++ * Validate the captured facts, compute the outputs in order and add them to a copy of the resource.
++ * The first that has no value refuses the whole check, whether or not a rule would read it: dropping
++ * it instead could satisfy a rule that tests for a missing fact. Only captured copies are read, and
++ * the captured resource is left as it was.
++ */
++function prepareDerived(
++	{ original, extended, instructions }: DerivedContext,
++	candidate: PointCandidate,
++): ReturnType<PointFactPreparation> {
++	const { input, resource, resourceType, action } = candidate;
++	if (
++		!validateCaptured(original, capturedRoots(candidate), resourceType, action).ok ||
++		hasOwn(resource.attributes, "derived")
++	)
++		return "FACTS_INVALID";
++	const facts = createFactReader(input, resource);
++	const derived: Plain = Object.create(null);
++	for (const instruction of instructions) {
++		const result = computeStep(instruction, facts);
++		if (!result.ok) return "FACTS_INVALID";
++		derived[instruction.name] = result.value;
++	}
++	const attributes: Plain = Object.assign(Object.create(null), resource.attributes, {
++		derived: Object.freeze(derived),
++	});
++	const augmented: TrustedResource = Object.freeze({
++		ref: resource.ref,
++		ancestors: resource.ancestors,
++		attributes: Object.freeze(attributes),
++	});
++	return fits(augmented) &&
++		validateCaptured(
++			extended,
++			capturedRoots({ ...candidate, resource: augmented }),
++			resourceType,
++			action,
++		).ok
++		? Object.freeze({ resource: augmented })
++		: "FACTS_INVALID";
++}
++
++function failure(code: DiagnosticCode, at: string): StrictCompile {
++	return Object.freeze({
++		ok: false,
++		diagnostics: Object.freeze([diagnostic(code, at)]),
++		truncated: false,
++	});
++}
++
++/**
++ * Bind a policy whose conditions read computed facts to the schema of the facts they are computed
++ * from. `input` is the `rolebook-derived` envelope: definitions named under `resource.derived`, and
++ * an ordinary policy that reads each of them. The authorizer answers single point checks only, as
++ * `compileStrictPolicy`'s does, and never shows a computed value.
++ *
++ * The envelope is not a policy language and is not accepted by any other entry. Without it,
++ * `resource.derived` is an ordinary attribute whose value is whatever the caller supplied.
++ * Private: no public entry reaches it. Never throws.
++ */
++export function compileDerivedPoint(input: unknown, schema: FactSchema): StrictCompile {
++	if (!isFactSchemaHandle(schema)) return failure("INVALID_SCHEMA", "");
++	let envelope: Plain;
++	try {
++		envelope = snapshot(input, ENVELOPE_SNAPSHOT) as Plain;
++	} catch {
++		return failure("INVALID_POLICY", "");
++	}
++	const fault = envelopeFault(envelope);
++	if (fault !== undefined) return failure("INVALID_POLICY", fault);
++	const uses = derivedUses(envelope.policy as Plain);
++	const used = new Set(uses.flatMap((use) => use.facts));
++	const instructions = compileDefinitions(envelope.definitions as Plain, schema, used);
++	if (typeof instructions === "string") return failure("INVALID_POLICY", instructions);
++
++	const outputs = new Map(instructions.map(({ name, output }) => [outputPath(name), output]));
++	const collector = createCollector();
++	for (const use of uses) {
++		const code = useFault(use, outputs, schema);
++		if (code !== undefined) collector.add(code, pointer([...use.at, "operator"]));
++	}
++	const checked = collector.result();
++	if (!checked.ok) {
++		const { diagnostics, truncated } = checked;
++		return Object.freeze({ ok: false, diagnostics, truncated });
++	}
++
++	let extended: FactSchema;
++	try {
++		extended = extendSchema(schema, instructions);
++	} catch {
++		return failure("INVALID_SCHEMA", "");
++	}
++	const strict = compileStrictPolicy(envelope.policy, extended);
++	const { truncated } = strict;
++	const diagnostics = Object.freeze(
++		strict.diagnostics.map((entry) =>
++			// An unlocalized finding stays at the empty pointer.
++			entry.pointer === "" ? entry : diagnostic(entry.code, `/policy${entry.pointer}`),
++		),
++	);
++	if (!strict.ok) return Object.freeze({ ok: false, diagnostics, truncated });
++	const context: DerivedContext = Object.freeze({ original: schema, extended, instructions });
++	return Object.freeze({
++		ok: true,
++		// The strict authorizer expects computed facts in the request, so only its analysis is used.
++		authorizer: createDerivedPointAuthorizer(compilePolicy(envelope.policy), (candidate) =>
++			prepareDerived(context, candidate),
++		),
++		diagnostics,
++		truncated,
++	});
++}
+diff --git a/src/internal/derived-values.ts b/src/internal/derived-values.ts
+new file mode 100644
+index 000000000..e03a204fe
+--- /dev/null
++++ b/src/internal/derived-values.ts
+@@ -0,0 +1,160 @@
++import { isValidIsoDate } from "./authoring-schema.js";
++import { MAX } from "./input.js";
++
++/** The one exact type a derivation can produce. */
++export type DerivedType = "boolean" | "integer" | "iso-date";
++
++/** A computed value, or the fact that these operands have none. It never says which or why. */
++export type Computation =
++	| { readonly ok: true; readonly value: boolean | number | string }
++	| { readonly ok: false };
++
++const NO_VALUE: Computation = Object.freeze({ ok: false });
++
++function computed(value: boolean | number | string): Computation {
++	return Object.freeze({ ok: true, value });
++}
++
++// V1: safe integers.
++
++const LARGEST = BigInt(Number.MAX_SAFE_INTEGER);
++
++function safeInteger(value: unknown): value is number {
++	return Number.isSafeInteger(value);
++}
++
++/** Compute on exact integers and give up on a result a safe integer cannot hold. */
++function arithmetic(
++	left: unknown,
++	right: unknown,
++	exact: (left: bigint, right: bigint) => bigint,
++): Computation {
++	if (!safeInteger(left) || !safeInteger(right)) return NO_VALUE;
++	const result = exact(BigInt(left), BigInt(right));
++	// A BigInt has no negative zero, so neither has the converted number.
++	return result >= -LARGEST && result <= LARGEST ? computed(Number(result)) : NO_VALUE;
++}
++
++export function add(left: unknown, right: unknown): Computation {
++	return arithmetic(left, right, (a, b) => a + b);
++}
++
++export function sub(left: unknown, right: unknown): Computation {
++	return arithmetic(left, right, (a, b) => a - b);
++}
++
++export function mul(left: unknown, right: unknown): Computation {
++	return arithmetic(left, right, (a, b) => a * b);
++}
++
++// V2: proleptic Gregorian calendar dates, counted in days from 0001-01-01, which is day 0. There is
++// no clock, time zone or `Date` here: a comparison with today reads a declared fact.
++
++const LAST_YEAR = 9999;
++const LAST_ORDINAL = daysBeforeYear(LAST_YEAR + 1) - 1;
++
++/** Days from 0001-01-01 to the first day of `year`. */
++function daysBeforeYear(year: number): number {
++	const y = year - 1;
++	return 365 * y + Math.floor(y / 4) - Math.floor(y / 100) + Math.floor(y / 400);
++}
++
++function monthLengths(year: number): readonly number[] {
++	const leapDay = daysBeforeYear(year + 1) - daysBeforeYear(year) - 365;
++	return [31, 28 + leapDay, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
++}
++
++function ordinalOf(date: unknown): number | undefined {
++	if (typeof date !== "string" || !isValidIsoDate(date)) return undefined;
++	const [year, month, day] = date.split("-").map(Number) as [number, number, number];
++	const daysBeforeMonth = monthLengths(year)
++		.slice(0, month - 1)
++		.reduce((total, length) => total + length, 0);
++	return daysBeforeYear(year) + daysBeforeMonth + day - 1;
++}
++
++/** The date of an ordinal from 0 to `LAST_ORDINAL`. */
++function dateOf(ordinal: number): string {
++	// The greatest year that starts on or before the day.
++	let year = 1;
++	for (let high = LAST_YEAR; year < high;) {
++		const middle = Math.ceil((year + high) / 2);
++		if (daysBeforeYear(middle) <= ordinal) year = middle;
++		else high = middle - 1;
++	}
++	let day = ordinal - daysBeforeYear(year);
++	let month = 1;
++	for (const length of monthLengths(year)) {
++		if (day < length) break;
++		day -= length;
++		month++;
++	}
++	const digits = (value: number, width: number) => String(value).padStart(width, "0");
++	return `${digits(year, 4)}-${digits(month, 2)}-${digits(day + 1, 2)}`;
++}
++
++export function addDays(date: unknown, days: unknown): Computation {
++	const ordinal = ordinalOf(date);
++	if (ordinal === undefined || !safeInteger(days)) return NO_VALUE;
++	// Checked before adding, so the sum is always a supported ordinal.
++	return days >= -ordinal && days <= LAST_ORDINAL - ordinal
++		? computed(dateOf(ordinal + days))
++		: NO_VALUE;
++}
++
++/** Days from `from` to `to`, negative when `to` is earlier. */
++export function daysBetween(from: unknown, to: unknown): Computation {
++	const start = ordinalOf(from);
++	const end = ordinalOf(to);
++	return start === undefined || end === undefined ? NO_VALUE : computed(end - start);
++}
++
++// V3: collections of one scalar type, compared by exact value.
++
++type Entry = boolean | number | string;
++
++function scalar(value: unknown): value is Entry {
++	return typeof value === "string" || typeof value === "boolean" || safeInteger(value);
++}
++
++/**
++ * The entries of every list when each is a dense, bounded array and all entries together have one
++ * scalar type. The lists are judged whole, so an early match never hides a later invalid entry.
++ */
++function collections(...lists: readonly unknown[]): readonly (readonly Entry[])[] | undefined {
++	const types = new Set<string>();
++	for (const list of lists) {
++		if (!Array.isArray(list) || list.length > MAX.array) return undefined;
++		// `Array.from` reads a hole as `undefined`, which is not a scalar.
++		if (!Array.from(list).every(scalar)) return undefined;
++		for (const entry of list as readonly Entry[]) types.add(typeof entry);
++	}
++	return types.size > 1 ? undefined : (lists as readonly (readonly Entry[])[]);
++}
++
++/** How many entries there are, duplicates included. */
++export function count(list: unknown): Computation {
++	const [entries] = collections(list) ?? [];
++	return entries === undefined ? NO_VALUE : computed(entries.length);
++}
++
++function membership(
++	left: unknown,
++	right: unknown,
++	decide: (entries: readonly Entry[], held: ReadonlySet<Entry>) => boolean,
++): Computation {
++	const [entries, others] = collections(left, right) ?? [];
++	return entries === undefined ? NO_VALUE : computed(decide(entries, new Set(others)));
++}
++
++export function someIn(left: unknown, right: unknown): Computation {
++	return membership(left, right, (entries, held) => entries.some((entry) => held.has(entry)));
++}
++
++export function everyIn(left: unknown, right: unknown): Computation {
++	return membership(left, right, (entries, held) => entries.every((entry) => held.has(entry)));
++}
++
++export function noneIn(left: unknown, right: unknown): Computation {
++	return membership(left, right, (entries, held) => !entries.some((entry) => held.has(entry)));
++}
+diff --git a/tests/v4-derived-point.test.ts b/tests/v4-derived-point.test.ts
+new file mode 100644
+index 000000000..47c72aa91
+--- /dev/null
++++ b/tests/v4-derived-point.test.ts
+@@ -0,0 +1,2158 @@
++import { describe, expect, spyOn, test } from "bun:test";
++import {
++	existsSync,
++	mkdirSync,
++	mkdtempSync,
++	readdirSync,
++	readFileSync,
++	renameSync,
++	rmSync,
++	writeFileSync,
++} from "node:fs";
++import { tmpdir } from "node:os";
++import { dirname, join, normalize, relative } from "node:path";
++import ts from "typescript-v6";
++import {
++	analyzePolicy,
++	compilePolicy as compileAuthoringPolicy,
++	defineFactSchema,
++	type FactDeclaration,
++	type FactSchema,
++} from "../src/authoring";
++import {
++	type AuthorizationRequest,
++	createAuthorizer,
++	definePolicy,
++	type PolicyCondition,
++	type TrustedResource,
++	trustedResource,
++} from "../src/index";
++import * as factValidation from "../src/internal/authoring-facts.js";
++import * as schemas from "../src/internal/authoring-schema.js";
++import {
++	createDerivedPointAuthorizer,
++	type PointCandidate,
++	type PointFactPreparation,
++} from "../src/internal/derived-authorizer.js";
++import { compileDerivedPoint } from "../src/internal/derived-point.js";
++import {
++	add,
++	addDays,
++	count,
++	daysBetween,
++	everyIn,
++	mul,
++	noneIn,
++	someIn,
++	sub,
++} from "../src/internal/derived-values.js";
++import * as input from "../src/internal/input.js";
++import { type CompiledPolicy, compilePolicy } from "../src/internal/policy";
++import { createCompiledAuthorizer } from "../src/internal/runtime.js";
++import {
++	compileStrictPolicy,
++	type StrictCompile,
++	type StrictPoint,
++} from "../src/internal/strict-policy.js";
++
++type Facts = Record<string, FactDeclaration>;
++
++const subject = { type: "person", id: "s" };
++const ref = { type: "doc", id: "d" };
++const assignments = [{ subject, role: "reader", scope: { resource: ref, appliesTo: "self" } }];
++const allow = { effect: "allow", permission: "doc:read" };
++const refused = { kind: "refused", code: "FACTS_INVALID" } as const;
++const MAX_SAFE = Number.MAX_SAFE_INTEGER;
++
++function schemaOf(facts: Facts, resources?: Record<string, unknown>): FactSchema {
++	return defineFactSchema({
++		format: "rolebook-fact-schema",
++		version: 1,
++		id: "derived",
++		facts,
++		...(resources ? { resources } : {}),
++	});
++}
++
++function required(types: Record<string, FactDeclaration["types"][number]>): Facts {
++	return Object.fromEntries(
++		Object.entries(types).map(([path, type]) => [path, { types: [type], required: true }]),
++	);
++}
++
++function policyOf(...rules: unknown[]) {
++	return {
++		resources: { doc: { actions: ["read"] } },
++		roles: { reader: { scope: "doc", rules } },
++	};
++}
++
++function envelopeOf(definitions: unknown, ...rules: unknown[]) {
++	return { format: "rolebook-derived", version: 1, definitions, policy: policyOf(...rules) };
++}
++
++const fact = (path: string) => ({ fact: path });
++const literal = (value: unknown) => ({ literal: value });
++
++function requestOf(
++	attributes: Record<string, unknown> = {},
++	extra: Record<string, unknown> = {},
++): AuthorizationRequest {
++	return {
++		subject,
++		assignments,
++		permission: "doc:read",
++		resource: { ref, ancestors: [], attributes },
++		...extra,
++	} as unknown as AuthorizationRequest;
++}
++
++function compiled(result: StrictCompile): Extract<StrictCompile, { ok: true }> {
++	if (!result.ok) throw new Error(`expected success: ${JSON.stringify(result.diagnostics)}`);
++	return result;
++}
++
++const findings = (result: StrictCompile) =>
++	result.diagnostics.map((entry) => [entry.code, entry.pointer]);
++
++/**
++ * Adds one getter to a copy of `target`. It would answer with a usable value, so only the count shows
++ * that it ran.
++ */
++function getterCounter() {
++	let reads = 0;
++	return {
++		reads: () => reads,
++		add: (key: PropertyKey, target: object, value = Reflect.get(target, key)): object =>
++			Object.defineProperty(Array.isArray(target) ? [...target] : { ...target }, key, {
++				enumerable: true,
++				configurable: true,
++				get: () => {
++					reads++;
++					return value;
++				},
++			}),
++	};
++}
++
++/** Counts what is done to an object, as `name.trap`. */
++function watcher(counts: Record<string, number>) {
++	return <T extends object>(name: string, target: T): T =>
++		new Proxy(
++			target,
++			Object.fromEntries(
++				(["get", "ownKeys", "getOwnPropertyDescriptor"] as const).map((trap) => [
++					trap,
++					(...args: unknown[]) => {
++						counts[`${name}.${trap}`] = (counts[`${name}.${trap}`] ?? 0) + 1;
++						return (Reflect[trap] as (...args: unknown[]) => unknown)(...args);
++					},
++				]),
++			),
++		);
++}
++
++/** The code of a decision, or of a refusal. */
++const codeOf = (point: StrictPoint) =>
++	point.kind === "decision" ? point.decision.code : point.code;
++
++/** Compile one definition named `out`, read by one allow rule. */
++function single(
++	op: string,
++	args: unknown,
++	facts: Facts,
++	where: Omit<Extract<PolicyCondition, { fact: string }>, "fact"> | Record<string, unknown>,
++): StrictCompile {
++	return compileDerivedPoint(
++		envelopeOf(
++			{ out: { op, args } },
++			{ ...allow, where: { fact: "resource.derived.out", ...where } },
++		),
++		schemaOf(facts),
++	);
++}
++
++/** The example policy: `total` is the document's base plus its fee and may not exceed 100. */
++const EXAMPLE_FACTS = required({ "resource.base": "integer", "resource.fee": "integer" });
++const TOTAL = { op: "add", args: [fact("resource.base"), fact("resource.fee")] };
++const WITHIN_BUDGET = {
++	...allow,
++	where: { fact: "resource.derived.total", operator: "lessThanOrEqual", value: 100 },
++};
++const EXAMPLE = envelopeOf({ total: TOTAL }, WITHIN_BUDGET);
++
++describe("V1 arithmetic", () => {
++	test.each([
++		["add", 40, 50, 90],
++		["add", MAX_SAFE, 0, MAX_SAFE],
++		["add", MAX_SAFE, -MAX_SAFE, 0],
++		["add", MAX_SAFE - 1, 1, MAX_SAFE],
++		["add", -MAX_SAFE, 0, -MAX_SAFE],
++		["add", MAX_SAFE, 1, undefined],
++		["add", -MAX_SAFE, -1, undefined],
++		["add", MAX_SAFE, MAX_SAFE, undefined],
++		["sub", 5, 7, -2],
++		["sub", 0, 0, 0],
++		["sub", MAX_SAFE, MAX_SAFE, 0],
++		["sub", 0, MAX_SAFE, -MAX_SAFE],
++		["sub", -MAX_SAFE, 1, undefined],
++		["sub", MAX_SAFE, -1, undefined],
++		["mul", -3, 4, -12],
++		["mul", -3, -4, 12],
++		["mul", 0, -7, 0],
++		["mul", -7, 0, 0],
++		["mul", MAX_SAFE, 1, MAX_SAFE],
++		["mul", MAX_SAFE, -1, -MAX_SAFE],
++		["mul", 94_906_265, 94_906_265, 9_007_199_136_250_225],
++		["mul", 94_906_266, 94_906_266, undefined],
++		["mul", 94_906_266, -94_906_266, undefined],
++		["mul", MAX_SAFE, MAX_SAFE, undefined],
++	] as const)("%s(%d, %d) is %p", (op, left, right, expected) => {
++		const result = { add, sub, mul }[op](left, right);
++		expect(result).toEqual(expected === undefined ? { ok: false } : { ok: true, value: expected });
++		if (result.ok) expect(Object.is(result.value, -0)).toBe(false);
++		// The same operands through a whole check: only the exact value satisfies the rule.
++		const facts = required({ "resource.a": "integer", "resource.b": "integer" });
++		const { authorizer } = compiled(
++			single(op, [fact("resource.a"), fact("resource.b")], facts, {
++				operator: "equals",
++				value: expected ?? 0,
++			}),
++		);
++		expect(codeOf(authorizer.check(requestOf({ a: left, b: right })))).toBe(
++			expected === undefined ? "FACTS_INVALID" : "ALLOWED",
++		);
++	});
++
++	test("a negative zero operand counts as zero", () => {
++		for (const result of [add(-0, -0), sub(-0, 0), mul(-0, 5), mul(0, -5)])
++			expect(result.ok && Object.is(result.value, 0)).toBe(true);
++	});
++
++	test("operands that are not safe integers have no result", () => {
++		for (const value of [1.5, MAX_SAFE + 1, Number.NaN, Number.POSITIVE_INFINITY, "1", 1n, null])
++			for (const operation of [add, sub, mul]) {
++				expect(operation(value, 1)).toEqual({ ok: false });
++				expect(operation(1, value)).toEqual({ ok: false });
++			}
++	});
++
++	test("the example allows a total up to 100", () => {
++		const { authorizer } = compiled(compileDerivedPoint(EXAMPLE, schemaOf(EXAMPLE_FACTS)));
++		for (const [base, fee, code] of [
++			[90, 10, "ALLOWED"],
++			[40, 50, "ALLOWED"],
++			[60, 50, "NOT_GRANTED"],
++			[MAX_SAFE, 50, "FACTS_INVALID"],
++			[40.5, 50, "FACTS_INVALID"],
++		] as const)
++			expect([base, fee, codeOf(authorizer.check(requestOf({ base, fee })))]).toEqual([
++				base,
++				fee,
++				code,
++			]);
++	});
++
++	test("either operand may be a literal, in the order written", () => {
++		const facts = required({ "resource.a": "integer" });
++		for (const [args, a, expected] of [
++			[[fact("resource.a"), literal(3)], 10, 7],
++			[[literal(3), fact("resource.a")], 10, -7],
++			[[literal(10), literal(3)], 0, 7],
++		] as const) {
++			const { authorizer } = compiled(
++				single("sub", args, facts, { operator: "equals", value: expected }),
++			);
++			expect(codeOf(authorizer.check(requestOf({ a })))).toBe("ALLOWED");
++		}
++	});
++
++	test.each<[string, unknown, Facts]>([
++		[
++			"a number declaration",
++			fact("resource.a"),
++			{ "resource.a": { types: ["number"], required: true } },
++		],
++		["an optional integer", fact("resource.a"), { "resource.a": { types: ["integer"] } }],
++		[
++			"a nullable integer",
++			fact("resource.a"),
++			{ "resource.a": { types: ["integer", "null"], required: true } },
++		],
++		[
++			"a json declaration",
++			fact("resource.a"),
++			{ "resource.a": { types: ["json"], required: true } },
++		],
++		["an undeclared fact", fact("resource.a"), {}],
++		["a fractional literal", literal(1.5), {}],
++		["an unsafe literal", literal(MAX_SAFE + 1), {}],
++		["a numeric string", literal("1"), {}],
++		["a null literal", literal(null), {}],
++	])("add rejects %s at its argument", (_name, operand, facts) => {
++		for (const [args, index] of [
++			[[operand, literal(1)], 0],
++			[[literal(1), operand], 1],
++		] as const)
++			expect(findings(single("add", args, facts, { operator: "equals", value: 1 }))).toEqual([
++				["INVALID_POLICY", `/definitions/out/args/${index}`],
++			]);
++	});
++});
++
++describe("V2 dates", () => {
++	const value = (result: ReturnType<typeof addDays>) => (result.ok ? result.value : undefined);
++
++	test.each([
++		["2000-02-28", 1, "2000-02-29"],
++		["2000-02-29", 1, "2000-03-01"],
++		["2000-02-29", 366, "2001-03-01"],
++		["1900-02-28", 1, "1900-03-01"],
++		["2024-02-28", 1, "2024-02-29"],
++		["2023-02-28", 1, "2023-03-01"],
++		["2100-02-28", 1, "2100-03-01"],
++		["1999-12-31", 1, "2000-01-01"],
++		["1899-12-31", 1, "1900-01-01"],
++		["2000-03-01", -1, "2000-02-29"],
++		["1900-03-01", -1, "1900-02-28"],
++		["2000-01-01", -1, "1999-12-31"],
++		["2026-12-23", 0, "2026-12-23"],
++		["0001-01-01", 0, "0001-01-01"],
++		["0001-01-01", 3_652_058, "9999-12-31"],
++		["9999-12-31", -3_652_058, "0001-01-01"],
++		["9999-12-30", 1, "9999-12-31"],
++		["0001-01-01", -1, undefined],
++		["9999-12-31", 1, undefined],
++		["0001-01-01", 3_652_059, undefined],
++		["2000-01-01", MAX_SAFE, undefined],
++		["2000-01-01", -MAX_SAFE, undefined],
++	] as const)("addDays(%s, %d) is %p", (date, days, expected) => {
++		expect(value(addDays(date, days))).toBe(expected as never);
++		if (expected !== undefined) expect(value(daysBetween(date, expected))).toBe(days);
++		const { authorizer } = compiled(
++			single(
++				"addDays",
++				[fact("resource.date"), fact("resource.days")],
++				required({ "resource.date": "iso-date", "resource.days": "integer" }),
++				{ operator: "equals", value: expected ?? "2000-01-01" },
++			),
++		);
++		expect(codeOf(authorizer.check(requestOf({ date, days })))).toBe(
++			expected === undefined ? "FACTS_INVALID" : "ALLOWED",
++		);
++	});
++
++	test("ordinals agree with an independent day count at both ends of every month and around centuries", () => {
++		const start = "0001-01-01";
++		const lengths = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
++		const digits = (part: number, width: number) => String(part).padStart(width, "0");
++		let ordinal = 0;
++		let mismatches = 0;
++		for (let year = 1; year <= 9999; year++)
++			for (let month = 1; month <= 12; month++) {
++				const leap = month === 2 && (year % 400 === 0 || (year % 4 === 0 && year % 100 !== 0));
++				const length = (lengths[month - 1] as number) + (leap ? 1 : 0);
++				// Both ends of every month, and every day around the century boundaries.
++				const days = year % 100 <= 1 ? Array.from({ length }, (_, day) => day + 1) : [1, length];
++				for (const day of days) {
++					const date = `${digits(year, 4)}-${digits(month, 2)}-${digits(day, 2)}`;
++					const expected = ordinal + day - 1;
++					if (value(daysBetween(start, date)) !== expected) mismatches++;
++					if (value(addDays(start, expected)) !== date) mismatches++;
++				}
++				ordinal += length;
++			}
++		expect({ mismatches, days: ordinal }).toEqual({ mismatches: 0, days: 3_652_059 });
++	});
++
++	test("daysBetween counts from the first date to the second", () => {
++		expect(value(daysBetween("2000-02-28", "2000-03-01"))).toBe(2);
++		expect(value(daysBetween("1900-02-28", "1900-03-01"))).toBe(1);
++		const same = daysBetween("2026-12-23", "2026-12-23");
++		expect(same.ok && Object.is(same.value, 0)).toBe(true);
++	});
++
++	test("anything but a real calendar date has no result", () => {
++		for (const date of [
++			"0000-12-31",
++			"0000-01-01",
++			"10000-01-01",
++			"1900-02-29",
++			"2026-04-31",
++			"2026-13-01",
++			"2026-1-1",
++			"",
++			"2026-12-23T00:00:00Z",
++			" 2026-12-23",
++			20261223,
++			null,
++			new Date(0),
++		]) {
++			expect(addDays(date, 1)).toEqual({ ok: false });
++			expect(daysBetween(date, "2026-01-01")).toEqual({ ok: false });
++			expect(daysBetween("2026-01-01", date)).toEqual({ ok: false });
++		}
++		for (const days of [1.5, "1", null, MAX_SAFE + 1])
++			expect(addDays("2026-01-01", days)).toEqual({ ok: false });
++	});
++
++	test("a relative deadline compares with a declared context.today, never a clock", () => {
++		const facts = required({ "resource.created": "iso-date", "context.today": "iso-date" });
++		const { authorizer } = compiled(
++			compileDerivedPoint(
++				envelopeOf(
++					{ expires: { op: "addDays", args: [fact("resource.created"), literal(30)] } },
++					{
++						...allow,
++						where: {
++							fact: "context.today",
++							operator: "lessThanOrEqual",
++							value: { fact: "resource.derived.expires" },
++						},
++					},
++				),
++				schemaOf(facts),
++			),
++		);
++		const check = (created: unknown, context?: unknown) =>
++			codeOf(authorizer.check(requestOf({ created }, context === undefined ? {} : { context })));
++		expect(check("2024-02-15", { today: "2024-03-16" })).toBe("ALLOWED");
++		expect(check("2024-02-15", { today: "2024-03-17" })).toBe("NOT_GRANTED");
++		for (const created of ["", "2024-02-30", "2024-02-15T00:00:00Z", "0000-01-01", null, 20240215])
++			expect(check(created, { today: "2024-03-16" })).toBe("FACTS_INVALID");
++		expect(check("2024-02-15", {})).toBe("FACTS_INVALID");
++		expect(check("2024-02-15")).toBe("FACTS_INVALID");
++	});
++
++	test("the days between two facts may be ordered against a literal", () => {
++		const { authorizer } = compiled(
++			single(
++				"daysBetween",
++				[fact("resource.opened"), fact("resource.closed")],
++				required({ "resource.opened": "iso-date", "resource.closed": "iso-date" }),
++				{ operator: "greaterThan", value: -1 },
++			),
++		);
++		const check = (opened: string, closed: string) =>
++			codeOf(authorizer.check(requestOf({ opened, closed })));
++		expect(check("2026-01-01", "2026-01-01")).toBe("ALLOWED");
++		expect(check("2026-01-02", "2026-01-01")).toBe("NOT_GRANTED");
++	});
++
++	test("dates, strings and integers are never mixed", () => {
++		const facts = {
++			...required({ "resource.date": "iso-date", "resource.text": "string" }),
++			"resource.n": { types: ["integer"], required: true },
++		} as Facts;
++		const date = fact("resource.date");
++		const equals = { operator: "equals", value: "2026-01-01" };
++		for (const [op, args, index] of [
++			["addDays", [fact("resource.text"), literal(1)], 0],
++			["addDays", [literal("2026-02-30"), literal(1)], 0],
++			["addDays", [literal("not a date"), literal(1)], 0],
++			["addDays", [literal(1), date], 0],
++			["addDays", [date, literal("1")], 1],
++			["addDays", [date, literal(0.5)], 1],
++			["daysBetween", [date, fact("resource.n")], 1],
++			["daysBetween", [fact("resource.text"), date], 0],
++		] as const)
++			expect(findings(single(op, args, facts, equals))).toEqual([
++				["INVALID_POLICY", `/definitions/out/args/${index}`],
++			]);
++	});
++});
++
++describe("V3 collections", () => {
++	const membership = { someIn, everyIn, noneIn };
++	const strings = { array: "string" } as const;
++	const values = (left: unknown, right: unknown) =>
++		[count(left), someIn(left, right), everyIn(left, right), noneIn(left, right)].map((result) =>
++			result.ok ? result.value : undefined,
++		);
++
++	test.each<[unknown[], unknown[], (boolean | number)[]]>([
++		[[], [], [0, false, true, true]],
++		[[], ["a"], [0, false, true, true]],
++		[["a"], [], [1, false, false, true]],
++		[
++			["a", "b"],
++			["a", "b", "c"],
++			[2, true, true, false],
++		],
++		[
++			["a", "x"],
++			["a", "b"],
++			[2, true, false, false],
++		],
++		[
++			["x", "y"],
++			["a", "b"],
++			[2, false, false, true],
++		],
++		[["a", "a", "a"], ["a"], [3, true, true, false]],
++		[
++			["a", "b"],
++			["b", "b"],
++			[2, true, false, false],
++		],
++		[["A"], ["a"], [1, false, false, true]],
++		[[true, false], [true], [2, true, false, false]],
++		[
++			[1, 2],
++			[2, 1],
++			[2, true, true, false],
++		],
++		[[MAX_SAFE], [MAX_SAFE - 1], [1, false, false, true]],
++	])("%j against %j gives count, some, every and none %j", (left, right, expected) => {
++		expect(values(left, right)).toEqual(expected);
++		// The same operands as facts of a whole check, and with the right side as a literal.
++		const element =
++			typeof (left[0] ?? right[0] ?? "") === "number"
++				? "integer"
++				: (typeof (left[0] ?? right[0] ?? "") as "boolean" | "string");
++		const facts = required({ "resource.xs": { array: element }, "subject.ys": { array: element } });
++		const request = requestOf({ xs: left }, { subject: { ...subject, attributes: { ys: right } } });
++		for (const [index, op] of ["count", "someIn", "everyIn", "noneIn"].entries())
++			for (const operand of [fact("subject.ys"), literal(right)]) {
++				const args = op === "count" ? [fact("resource.xs")] : [fact("resource.xs"), operand];
++				const { authorizer } = compiled(
++					single(op, args, facts, { operator: "equals", value: expected[index] }),
++				);
++				expect([op, codeOf(authorizer.check(request))]).toEqual([op, "ALLOWED"]);
++			}
++	});
++
++	test("every entry is judged, even after an early match", () => {
++		const holes = ["a"];
++		holes.length = 3;
++		for (const list of [
++			["a", 1],
++			["a", null],
++			["a", ["a"]],
++			[1, 1.5],
++			[1, Number.NaN],
++			holes,
++			"a",
++			null,
++		]) {
++			expect(count(list)).toEqual({ ok: false });
++			for (const operation of Object.values(membership)) {
++				expect(operation(list, ["a"])).toEqual({ ok: false });
++				expect(operation(["a"], list)).toEqual({ ok: false });
++			}
++		}
++		for (const operation of Object.values(membership))
++			expect(operation(["a"], [1])).toEqual({ ok: false });
++	});
++
++	test("a wrong entry after a match refuses the whole check", () => {
++		const facts = required({ "resource.xs": strings, "resource.ys": strings });
++		const { authorizer } = compiled(
++			single("someIn", [fact("resource.xs"), fact("resource.ys")], facts, {
++				operator: "equals",
++				value: true,
++			}),
++		);
++		expect(codeOf(authorizer.check(requestOf({ xs: ["a"], ys: ["a"] })))).toBe("ALLOWED");
++		for (const wrong of [["a", 1], ["a", null], ["a", ["a"]], "a", null])
++			for (const attributes of [
++				{ xs: wrong, ys: ["a"] },
++				{ xs: ["a"], ys: wrong },
++			])
++				expect(authorizer.check(requestOf(attributes))).toEqual(refused);
++	});
++
++	test("128 entries are the most a list may have", () => {
++		const list = (length: number) => Array.from({ length }, (_, index) => `e${index}`);
++		expect(values(list(128), list(128))).toEqual([128, true, true, false]);
++		expect(values(list(129), list(128))).toEqual([undefined, undefined, undefined, undefined]);
++		expect(someIn(list(1), list(129))).toEqual({ ok: false });
++
++		const facts = required({ "resource.xs": strings });
++		const compile = (length: number) =>
++			single("everyIn", [fact("resource.xs"), literal(list(length))], facts, {
++				operator: "equals",
++				value: true,
++			});
++		const { authorizer } = compiled(compile(128));
++		expect(codeOf(authorizer.check(requestOf({ xs: list(128) })))).toBe("ALLOWED");
++		expect(findings(compile(129))).toEqual([["INVALID_POLICY", "/definitions/out/args/1"]]);
++	});
++
++	test("an oversized or sparse request list is refused by the capture, as an ordinary check would", () => {
++		const facts = required({
++			"resource.xs": strings,
++			"subject.xs": strings,
++			"context.xs": strings,
++		});
++		const args = (root: string) => [fact(`${root}.xs`)];
++		const sparse = ["a", "a"];
++		delete sparse[0];
++		const { authorizer } = compiled(
++			compileDerivedPoint(
++				envelopeOf(
++					Object.fromEntries(
++						["resource", "subject", "context"].map((root) => [
++							root,
++							{ op: "count", args: args(root) },
++						]),
++					),
++					allow,
++					...["resource", "subject", "context"].map((root) => ({
++						...allow,
++						where: { fact: `resource.derived.${root}`, operator: "equals", value: 1 },
++					})),
++				),
++				schemaOf(facts),
++			),
++		);
++		const request = (resource: unknown, person: unknown, context: unknown) =>
++			requestOf(
++				{ xs: resource },
++				{ subject: { ...subject, attributes: { xs: person } }, context: { xs: context } },
++			);
++		expect(codeOf(authorizer.check(request([], [], [])))).toBe("ALLOWED");
++		for (const wrong of [sparse, Array.from({ length: 129 }, () => "a")])
++			for (const [code, attempt] of [
++				["RESOURCE_MISMATCH", request(wrong, [], [])],
++				["INVALID_SUBJECT", request([], wrong, [])],
++				["INVALID_REQUEST", request([], [], wrong)],
++			] as const)
++				expect(authorizer.check(attempt)).toMatchObject({
++					kind: "decision",
++					decision: { allowed: false, code },
++				});
++	});
++
++	test("operands must be array facts of one supported element type", () => {
++		const facts: Facts = {
++			...required({
++				"resource.strings": strings,
++				"resource.integers": { array: "integer" },
++				"resource.numbers": { array: "number" },
++				"resource.dates": { array: "iso-date" },
++				"resource.any": { array: "json" },
++				"resource.text": "string",
++			}),
++			"resource.optional": { types: [strings] },
++			"resource.nullable": { types: [strings, "null"], required: true },
++		};
++		const xs = fact("resource.strings");
++		const wrong = [
++			"resource.numbers",
++			"resource.dates",
++			"resource.any",
++			"resource.text",
++			"resource.optional",
++			"resource.nullable",
++		].map(fact);
++		for (const operand of [...wrong, literal(["a"]), { fact: "resource.strings", literal: [] }])
++			expect(findings(single("count", [operand], facts, { operator: "equals", value: 1 }))).toEqual(
++				[["INVALID_POLICY", "/definitions/out/args/0"]],
++			);
++		for (const op of Object.keys(membership)) {
++			const compile = (left: unknown, right: unknown) =>
++				findings(single(op, [left, right], facts, { operator: "equals", value: true }));
++			for (const operand of [...wrong, literal(["a"])])
++				expect(compile(operand, xs)).toEqual([["INVALID_POLICY", "/definitions/out/args/0"]]);
++			for (const operand of [
++				...wrong,
++				fact("resource.integers"),
++				literal([1]),
++				literal(["a", 1]),
++				literal(["a", null]),
++				literal("a"),
++			])
++				expect(compile(xs, operand)).toEqual([["INVALID_POLICY", "/definitions/out/args/1"]]);
++			expect(compile(xs, literal([]))).toEqual([]);
++		}
++	});
++});
++
++describe("common: compiling the envelope", () => {
++	const exampleSchema = () => schemaOf(EXAMPLE_FACTS);
++	const definitionsOf = (definitions: unknown, facts: Facts = EXAMPLE_FACTS) =>
++		findings(compileDerivedPoint(envelopeOf(definitions, WITHIN_BUDGET), schemaOf(facts)));
++
++	test("the schema handle is judged first, and only this module's own handle passes", async () => {
++		const built = await import("../dist/authoring.js");
++		const { compileDerivedPoint: builtCompile } = await import("../dist/internal/derived-point.js");
++		const input = {
++			format: "rolebook-fact-schema",
++			version: 1,
++			id: "derived",
++			facts: EXAMPLE_FACTS,
++		};
++		const own = defineFactSchema(input);
++		const other = built.defineFactSchema(input);
++		for (const handle of [undefined, null, {}, structuredClone(own), other])
++			for (const envelope of [EXAMPLE, undefined])
++				expect(findings(compileDerivedPoint(envelope, handle as never))).toEqual([
++					["INVALID_SCHEMA", ""],
++				]);
++		expect(findings(builtCompile(EXAMPLE, own))).toEqual([["INVALID_SCHEMA", ""]]);
++		for (const { authorizer } of [
++			compiled(compileDerivedPoint(EXAMPLE, own)),
++			compiled(builtCompile(EXAMPLE, other)),
++		]) {
++			expect(authorizer.check(requestOf({ base: 90, fee: 10 }))).toEqual({
++				kind: "decision",
++				decision: {
++					allowed: true,
++					code: "ALLOWED",
++					reason: "An allow rule matched.",
++					permission: "doc:read",
++					matched: { effect: "allow", role: "reader", permission: "doc:read" },
++				},
++			});
++			expect(authorizer.check(requestOf({ base: MAX_SAFE, fee: 10 }))).toEqual(refused);
++		}
++	});
++
++	test("results are frozen and hold exactly their keys", () => {
++		const success = compiled(compileDerivedPoint(EXAMPLE, exampleSchema()));
++		expect(Reflect.ownKeys(success)).toEqual(["ok", "authorizer", "diagnostics", "truncated"]);
++		expect(Reflect.ownKeys(success.authorizer)).toEqual(["check"]);
++		const failures = [
++			compileDerivedPoint(EXAMPLE, {} as never),
++			compileDerivedPoint({}, exampleSchema()),
++			compileDerivedPoint(envelopeOf({ total: TOTAL }, allow), exampleSchema()),
++			compileDerivedPoint(
++				envelopeOf({ total: TOTAL }, WITHIN_BUDGET, { ...allow, permission: "doc:gone" }),
++				exampleSchema(),
++			),
++			compileDerivedPoint(
++				envelopeOf(
++					{ total: TOTAL },
++					{ ...allow, where: { fact: "resource.derived.total", operator: "equals", value: "1" } },
++				),
++				exampleSchema(),
++			),
++		];
++		for (const failure of failures) {
++			expect(failure.ok).toBe(false);
++			expect(Reflect.ownKeys(failure)).toEqual(["ok", "diagnostics", "truncated"]);
++			expect(failure.diagnostics).toHaveLength(1);
++		}
++		for (const result of [success, success.authorizer, ...failures])
++			expect(Object.isFrozen(result)).toBe(true);
++		for (const { diagnostics } of [success, ...failures])
++			expect([diagnostics, ...diagnostics].every(Object.isFrozen)).toBe(true);
++	});
++
++	test("the envelope is exact, and its first fault in code-unit order is reported", () => {
++		const { format, version, definitions, policy } = EXAMPLE;
++		const sparse = ["a", "a"];
++		delete sparse[0];
++		for (const [envelope, at] of [
++			[undefined, ""],
++			[null, ""],
++			[[EXAMPLE], ""],
++			["rolebook-derived", ""],
++			[policy, "/resources"],
++			[{ version, definitions, policy }, ""],
++			[{ format, definitions, policy }, ""],
++			[{ format, version, policy }, ""],
++			[{ format, version, definitions }, ""],
++			[{ ...EXAMPLE, extra: 1 }, "/extra"],
++			[{ ...EXAMPLE, format: "rolebook" }, "/format"],
++			[{ ...EXAMPLE, version: 2 }, "/version"],
++			[{ ...EXAMPLE, version: "1" }, "/version"],
++			[{ ...EXAMPLE, policy: [] }, "/policy"],
++			[{ ...EXAMPLE, definitions: [] }, "/definitions"],
++			[{ ...EXAMPLE, definitions: {} }, "/definitions"],
++			[{ ...EXAMPLE, version: 2, policy: 1, format: "" }, "/format"],
++			[envelopeOf({ total: { op: "count", args: [literal(sparse)] } }, WITHIN_BUDGET), ""],
++		] as const)
++			expect(findings(compileDerivedPoint(envelope, exampleSchema()))).toEqual([
++				["INVALID_POLICY", at],
++			]);
++	});
++
++	test("no getter in the envelope runs, and the envelope is captured once", () => {
++		const { definitions, policy } = EXAMPLE;
++		const getters = getterCounter();
++		const withTotal = (total: unknown) => ({ ...EXAMPLE, definitions: { total } });
++		for (const envelope of [
++			...Object.keys(EXAMPLE).map((key) => getters.add(key, EXAMPLE)),
++			{ ...EXAMPLE, definitions: getters.add("total", definitions as object) },
++			withTotal(getters.add("op", TOTAL)),
++			withTotal(getters.add("args", TOTAL)),
++			withTotal({ ...TOTAL, args: getters.add(0, TOTAL.args) }),
++			withTotal({ ...TOTAL, args: [getters.add("fact", fact("resource.base")), literal(1)] }),
++			{ ...EXAMPLE, policy: getters.add("roles", policy) },
++		])
++			expect(findings(compileDerivedPoint(envelope, exampleSchema()))).toEqual([
++				["INVALID_POLICY", ""],
++			]);
++		expect(getters.reads()).toBe(0);
++
++		const counts: Record<string, number> = {};
++		const watch = watcher(counts);
++		const watched = {
++			...EXAMPLE,
++			definitions: watch("definitions", {
++				total: watch("definition", { ...TOTAL, args: watch("args", [...TOTAL.args]) }),
++			}),
++			policy: watch("policy", { ...policy }),
++		};
++		compiled(compileDerivedPoint(watch("envelope", watched), exampleSchema()));
++		for (const name of ["envelope", "definitions", "definition", "args", "policy"])
++			expect([name, counts[`${name}.ownKeys`], counts[`${name}.get`]]).toEqual([
++				name,
++				1,
++				undefined,
++			]);
++	});
++
++	test("one to 32 definitions compile", () => {
++		const compile = (count: number) => {
++			const names = Array.from({ length: count }, (_, index) => `d${index}`);
++			return compileDerivedPoint(
++				envelopeOf(
++					Object.fromEntries(names.map((name) => [name, TOTAL])),
++					...names.map((name) => ({
++						...allow,
++						where: { fact: `resource.derived.${name}`, operator: "equals", value: 3 },
++					})),
++				),
++				exampleSchema(),
++			);
++		};
++		const { authorizer } = compiled(compile(32));
++		expect(codeOf(authorizer.check(requestOf({ base: 1, fee: 2 })))).toBe("ALLOWED");
++		expect(findings(compile(33))).toEqual([["INVALID_POLICY", "/definitions"]]);
++	});
++
++	test.each<[string, unknown, string]>([
++		["a definition that is not an object", 1, ""],
++		["a missing op", { args: TOTAL.args }, ""],
++		["missing args", { op: "add" }, ""],
++		["an unknown key", { ...TOTAL, note: "x" }, "/note"],
++		["an unknown op", { ...TOTAL, op: "div" }, "/op"],
++		["an inherited member name as op", { ...TOTAL, op: "toString" }, "/op"],
++		["args that are not an array", { ...TOTAL, args: {} }, "/args"],
++		["both args and op wrong", { op: "div", args: 1 }, "/args"],
++		["one argument", { op: "add", args: [literal(1)] }, ""],
++		["three arguments", { op: "add", args: [literal(1), literal(1), literal(1)] }, ""],
++		["a bare literal", { op: "add", args: [1, literal(1)] }, "/args/0"],
++		["an empty operand", { op: "add", args: [literal(1), {}] }, "/args/1"],
++		["an unknown operand form", { op: "add", args: [{ env: "x" }, literal(1)] }, "/args/0"],
++		[
++			"an operand with two forms",
++			{ op: "add", args: [{ fact: "resource.base", literal: 1 }, literal(1)] },
++			"/args/0",
++		],
++		["a nested operation", { op: "add", args: [TOTAL, literal(1)] }, "/args/0"],
++		["a path that is not a string", { op: "add", args: [fact(1 as never), literal(1)] }, "/args/0"],
++		["a reserved identity", { op: "add", args: [fact("resource.id"), literal(1)] }, "/args/0"],
++		[
++			"its own output",
++			{ op: "add", args: [fact("resource.derived.total"), literal(1)] },
++			"/args/0",
++		],
++		["an inherited member name", { op: "add", args: [fact("toString"), literal(1)] }, "/args/0"],
++	])("a definition with %s fails where it is wrong", (_name, definition, at) => {
++		expect(definitionsOf({ total: definition })).toEqual([
++			["INVALID_POLICY", `/definitions/total${at}`],
++		]);
++	});
++
++	test("definitions are judged in code-unit order and the first fault stops", () => {
++		expect(definitionsOf({ total: { op: "div" }, B: 1, a: 1 })).toEqual([
++			["INVALID_POLICY", "/definitions/B"],
++		]);
++		expect(definitionsOf({ total: { op: "add", args: [1, 2] } })).toEqual([
++			["INVALID_POLICY", "/definitions/total/args/0"],
++		]);
++		expect(definitionsOf({ "a.b": TOTAL, total: TOTAL })).toEqual([
++			["INVALID_POLICY", "/definitions/a.b"],
++		]);
++		// The capture itself refuses a name that no policy may use.
++		for (const name of ["constructor", "1a", "a/b"])
++			expect(definitionsOf({ [name]: TOTAL })).toEqual([["INVALID_POLICY", ""]]);
++	});
++
++	test("an input only one resource or action declares is refused", () => {
++		const facts = { "resource.base": { types: ["integer"], required: true } };
++		for (const block of [{ facts }, { actions: { read: facts } }])
++			expect(
++				findings(
++					compileDerivedPoint(
++						EXAMPLE,
++						schemaOf(required({ "resource.fee": "integer" }), { doc: block }),
++					),
++				),
++			).toEqual([["INVALID_POLICY", "/definitions/total/args/0"]]);
++	});
++
++	test("an output counts as used only in a fact slot of a condition", () => {
++		const path = "resource.derived.total";
++		const tag = { "resource.tag": { types: ["json"] } } as Facts;
++		const rules = [
++			allow,
++			{ ...allow, fields: ["derived.total"] },
++			{ ...allow, where: { fact: "resource.tag", operator: "equals", value: path } },
++			{ ...allow, where: { fact: "resource.tag", operator: "equals", value: [{ fact: path }] } },
++		];
++		for (const rule of rules)
++			expect(
++				findings(
++					compileDerivedPoint(
++						envelopeOf({ total: TOTAL }, rule),
++						schemaOf({ ...EXAMPLE_FACTS, ...tag }),
++					),
++				),
++			).toEqual([["INVALID_POLICY", "/definitions/total"]]);
++		const operand = {
++			...allow,
++			where: { not: { fact: "resource.base", operator: "greaterThan", value: { fact: path } } },
++		};
++		expect(compileDerivedPoint(envelopeOf({ total: TOTAL }, operand), exampleSchema()).ok).toBe(
++			true,
++		);
++	});
++
++	test("no scope of the schema may declare the reserved namespace", () => {
++		const declare = (path: string) => ({ [path]: { types: ["json"] } });
++		for (const [path, at] of [
++			["resource.derived", "/definitions"],
++			["resource.derived.other", "/definitions"],
++			["resource.derived.totals", "/definitions"],
++			["resource.derived.total", "/definitions/total"],
++			["resource.derived.total.part", "/definitions/total"],
++		] as const)
++			for (const schema of [
++				schemaOf({ ...EXAMPLE_FACTS, ...(declare(path) as Facts) }),
++				schemaOf(EXAMPLE_FACTS, { doc: { facts: declare(path) } }),
++				schemaOf(EXAMPLE_FACTS, { other: { actions: { edit: declare(path) } } }),
++			])
++				expect(findings(compileDerivedPoint(EXAMPLE, schema))).toEqual([["INVALID_POLICY", at]]);
++		const neighbour = schemaOf({ ...EXAMPLE_FACTS, "resource.derivedBy": { types: ["string"] } });
++		expect(compileDerivedPoint(EXAMPLE, neighbour).ok).toBe(true);
++	});
++
++	test("a schema with no room for the outputs is an invalid schema", () => {
++		const filled = (count: number) =>
++			schemaOf({
++				...EXAMPLE_FACTS,
++				...Object.fromEntries(
++					Array.from({ length: count - 2 }, (_, index) => [
++						`resource.f${index}`,
++						{ types: ["string"] } as const,
++					]),
++				),
++			});
++		expect(compileDerivedPoint(EXAMPLE, filled(255)).ok).toBe(true);
++		expect(findings(compileDerivedPoint(EXAMPLE, filled(256)))).toEqual([["INVALID_SCHEMA", ""]]);
++	});
++
++	describe("common: comparing outputs", () => {
++		const facts: Facts = {
++			...required({
++				"resource.base": "integer",
++				"resource.fee": "integer",
++				"resource.date": "iso-date",
++				"resource.tags": { array: "string" },
++				"resource.number": "number",
++				"resource.text": "string",
++				"context.today": "iso-date",
++				"context.flag": "boolean",
++			}),
++			"resource.nullable": { types: ["integer", "null"] },
++		};
++		const scoped = { doc: { facts: { "resource.scoped": { types: ["integer"] } } } };
++		const definitions = {
++			total: TOTAL,
++			double: { op: "mul", args: [fact("resource.base"), literal(2)] },
++			due: { op: "addDays", args: [fact("resource.date"), literal(7)] },
++			tagged: { op: "someIn", args: [fact("resource.tags"), literal(["a"])] },
++		};
++		const used = Object.keys(definitions).map((name) => ({
++			...allow,
++			where: { fact: `resource.derived.${name}`, operator: "notEquals", value: undefined },
++		}));
++		const valid = { total: 1, double: 1, due: "2026-01-01", tagged: true };
++		const usedRules = used.map((rule, index) => ({
++			...rule,
++			where: { ...rule.where, value: Object.values(valid)[index] },
++		}));
++		const judge = (...conditions: unknown[]) =>
++			compileDerivedPoint(
++				envelopeOf(definitions, ...conditions.map((where) => ({ ...allow, where })), ...usedRules),
++				schemaOf(facts, scoped),
++			);
++		const at = "/policy/roles/reader/rules/0/where/operator";
++		const [total, due, tagged] = ["total", "due", "tagged"].map(
++			(name) => `resource.derived.${name}`,
++		) as [string, string, string];
++
++		test.each<[string, string, unknown]>([
++			[total, "equals", 0],
++			[total, "greaterThan", -1],
++			[total, "lessThanOrEqual", fact("resource.derived.double")],
++			[total, "notEquals", fact("resource.base")],
++			["resource.base", "greaterThanOrEqual", fact(total)],
++			[due, "lessThan", "2026-01-01"],
++			[due, "greaterThanOrEqual", fact("context.today")],
++			["context.today", "equals", fact(due)],
++			[tagged, "equals", false],
++			[tagged, "notEquals", fact("context.flag")],
++		])("%s %s %j compiles", (left, operator, value) => {
++			expect(findings(judge({ fact: left, operator, value }))).toEqual([]);
++		});
++
++		test.each<[string, string, unknown]>([
++			[total, "equals", "1"],
++			[total, "equals", null],
++			[total, "equals", 1.5],
++			[total, "lessThan", MAX_SAFE + 1],
++			[total, "equals", { add: [1, 2] }],
++			[total, "oneOf", [1, 2]],
++			[total, "noneOf", [1]],
++			[total, "sizeEquals", 1],
++			[total, "between", 1],
++			[total, "equals", undefined],
++			[total, "equals", fact("resource.number")],
++			[total, "equals", fact("resource.nullable")],
++			[total, "equals", fact("resource.scoped")],
++			[total, "equals", fact("resource.gone")],
++			[total, "equals", fact(due)],
++			["resource.text", "equals", fact(due)],
++			["resource.tags", "contains", fact(total)],
++			[due, "equals", "soon"],
++			[due, "lessThan", "2026-02-30"],
++			[due, "equals", ""],
++			[due, "startsWith", "2026"],
++			[due, "equals", fact("resource.text")],
++			[due, "equals", fact("subject.id")],
++			[tagged, "equals", 1],
++			[tagged, "lessThan", true],
++			[tagged, "equals", fact(total)],
++		])("%s %s %j has incompatible operands", (left, operator, value) => {
++			const leaf = { fact: left, operator, ...(value === undefined ? {} : { value }) };
++			expect(findings(judge(leaf))).toEqual([["INCOMPATIBLE_OPERANDS", at]]);
++		});
++
++		test.each<[string, Record<string, unknown>]>([
++			["exists", { fact: total, operator: "exists" }],
++			["a negative exists", { fact: total, operator: "exists", value: false }],
++			["the bare namespace", { fact: "resource.derived", operator: "equals", value: {} }],
++			["an unknown output", { fact: "resource.derived.gone", operator: "equals", value: 1 }],
++			["a path below an output", { fact: `${total}.part`, operator: "equals", value: 1 }],
++			["a malformed path", { fact: "resource.derived.", operator: "equals", value: 1 }],
++			[
++				"an unknown operand",
++				{ fact: total, operator: "equals", value: fact("resource.derived.x") },
++			],
++			[
++				"the bare operand",
++				{ fact: "resource.base", operator: "equals", value: fact("resource.derived") },
++			],
++			["a derived operand but no fact", { operator: "equals", value: fact(total) }],
++			[
++				"a derived operand and a fact that is not a string",
++				{ fact: 1, operator: "equals", value: fact(total) },
++			],
++			[
++				"an output and a reference with a second key",
++				{ fact: total, operator: "equals", value: { ...fact("resource.base"), extra: 1 } },
++			],
++			[
++				"an output and a reference that is not a string",
++				{ fact: total, operator: "equals", value: { fact: 1 } },
++			],
++			[
++				"an output and a reference that is not a fact path",
++				{ fact: total, operator: "equals", value: fact("base") },
++			],
++			[
++				"a derived operand and a fact without a root",
++				{ fact: "base", operator: "equals", value: fact(total) },
++			],
++			[
++				"a derived operand and a fact with an empty segment",
++				{ fact: "resource..base", operator: "equals", value: fact(total) },
++			],
++			[
++				"an output and a reference inside an object",
++				{ fact: total, operator: "equals", value: { a: fact("resource.base") } },
++			],
++			[
++				"an output and a reference inside a list",
++				{ fact: total, operator: "oneOf", value: [1, [fact("resource.base")]] },
++			],
++		])("a condition reading %s is an invalid policy", (_name, leaf) => {
++			expect(findings(judge(leaf))).toEqual([["INVALID_POLICY", at]]);
++		});
++
++		test("a malformed fact or reference has the class the strict compiler gives it", () => {
++			// Here the output's path is declared like any other fact, so only the leaf's shape is judged.
++			const schema = schemaOf({ ...facts, ...required({ [total]: "integer" }) });
++			for (const [code, leaf] of [
++				["INVALID_POLICY", { operator: "equals", value: fact(total) }],
++				["INVALID_POLICY", { fact: 1, operator: "equals", value: fact(total) }],
++				["INVALID_POLICY", { fact: "base", operator: "equals", value: fact(total) }],
++				["INVALID_POLICY", { fact: total, operator: "equals", value: { fact: 1 } }],
++				["INVALID_POLICY", { fact: total, operator: "equals", value: { a: { fact: 1 } } }],
++				["INVALID_POLICY", { fact: total, operator: "equals", value: [{ fact: "resource.base" }] }],
++				["INCOMPATIBLE_OPERANDS", { fact: total, operator: "equals", value: { a: [1] } }],
++				["INCOMPATIBLE_OPERANDS", { fact: total, operator: "equals", value: "fact" }],
++			] as const) {
++				const strict = compileStrictPolicy(policyOf({ ...allow, where: leaf }), schema);
++				expect(strict.diagnostics.map((entry) => entry.code)).toEqual([code]);
++				expect(findings(judge(leaf))).toEqual([[code, at]]);
++			}
++		});
++
++		test("three kinds of malformed leaf have another class than in the strict compiler", () => {
++			// Known differences, listed in the experiment's README: types are judged before structure.
++			const schema = schemaOf({ ...facts, ...required({ [total]: "integer" }) });
++			for (const leaf of [
++				{ fact: total, operator: "equals" },
++				{ fact: total, operator: "equals", value: Array.from({ length: 129 }, () => 1) },
++				{ fact: total, operator: "equals", value: "x", extra: 1 },
++			]) {
++				const strict = compileStrictPolicy(policyOf({ ...allow, where: leaf }), schema);
++				expect(findings(strict)).toEqual([["INVALID_POLICY", ""]]);
++				expect(findings(judge(leaf))).toEqual([["INCOMPATIBLE_OPERANDS", at]]);
++			}
++		});
++
++		test("each failing leaf is one finding, in the strict order, and stops before the analysis", () => {
++			const bad = { fact: total, operator: "equals", value: "1" };
++			const gone = { fact: "resource.derived.gone", operator: "exists" };
++			const undeclared = { fact: "resource.gone", operator: "equals", value: 1 };
++			expect(
++				findings(judge(undeclared, { all: [bad, { any: [gone, { not: bad }] }, { none: [bad] }] })),
++			).toEqual(
++				(
++					[
++						["INCOMPATIBLE_OPERANDS", "0"],
++						["INVALID_POLICY", "1/any/0"],
++						["INCOMPATIBLE_OPERANDS", "1/any/1/not"],
++						["INCOMPATIBLE_OPERANDS", "2/none/0"],
++					] as const
++				).map(([code, path]) => [code, `/policy/roles/reader/rules/1/where/all/${path}/operator`]),
++			);
++			const many = (count: number) => judge({ any: Array.from({ length: count }, () => bad) });
++			expect([many(128).diagnostics.length, many(128).truncated, many(128).ok]).toEqual([
++				128,
++				false,
++				false,
++			]);
++			expect([many(129).diagnostics.length, many(129).truncated, many(129).ok]).toEqual([
++				128,
++				true,
++				false,
++			]);
++		});
++
++		test("the strict analysis keeps its findings, order and cap below /policy", () => {
++			const undeclared = { fact: "resource.gone", operator: "equals", value: 1 };
++			const disjoint = { fact: "resource.text", operator: "equals", value: 1 };
++			expect(findings(judge(disjoint, undeclared))).toEqual([
++				["UNKNOWN_FACT", "/policy/roles/reader/rules/1/where/fact"],
++				["INCOMPATIBLE_OPERANDS", at],
++			]);
++			const repeated = (count: number, ...rest: unknown[]) =>
++				compileDerivedPoint(
++					envelopeOf(
++						{ total: TOTAL },
++						WITHIN_BUDGET,
++						...Array.from({ length: count + 1 }, () => allow),
++						...rest,
++					),
++					schemaOf(facts),
++				);
++			const warned = compiled(repeated(1));
++			expect(findings(warned)).toEqual([["DUPLICATE_RULE", "/policy/roles/reader/rules/2"]]);
++			const hidden = repeated(129, { ...allow, where: undeclared });
++			expect([hidden.ok, hidden.truncated, hidden.diagnostics.length]).toEqual([false, true, 128]);
++			expect(hidden.diagnostics.every(({ code }) => code === "DUPLICATE_RULE")).toBe(true);
++		});
++	});
++
++	test("a policy Core refuses is refused without a location", () => {
++		for (const change of [
++			{ resources: {} },
++			{ extra: 1 },
++			{ roles: { reader: { scope: "gone", rules: [WITHIN_BUDGET] } } },
++			{ roles: { other: 1, reader: { scope: "doc", rules: [WITHIN_BUDGET, 1] } } },
++		])
++			expect(
++				findings(
++					compileDerivedPoint(
++						{ ...EXAMPLE, policy: { ...EXAMPLE.policy, ...change } },
++						exampleSchema(),
++					),
++				),
++			).toEqual([["INVALID_POLICY", ""]]);
++		// Without readable roles no output is used, and that comes first.
++		for (const roles of [undefined, 1, []])
++			expect(
++				findings(
++					compileDerivedPoint(
++						{ ...EXAMPLE, policy: { resources: EXAMPLE.policy.resources, roles: roles ?? null } },
++						exampleSchema(),
++					),
++				),
++			).toEqual([["INVALID_POLICY", "/definitions/total"]]);
++	});
++
++	test("the deepest policy Core accepts still fits inside the envelope", () => {
++		const nested = (levels: number) => {
++			let value: unknown = 1;
++			for (let level = 0; level < levels; level++) value = [value];
++			let where: unknown = { fact: "resource.tag", operator: "equals", value };
++			for (let level = 0; level < 16; level++) where = { all: [where] };
++			return { ...allow, where };
++		};
++		const facts = { ...EXAMPLE_FACTS, "resource.tag": { types: ["json"] } } as Facts;
++		const compile = (levels: number) =>
++			compileDerivedPoint(
++				envelopeOf({ total: TOTAL }, WITHIN_BUDGET, nested(levels)),
++				schemaOf(facts),
++			).ok;
++		expect(() => definePolicy(policyOf(nested(16)) as never)).not.toThrow();
++		expect(() => definePolicy(policyOf(nested(17)) as never)).toThrow();
++		expect([compile(16), compile(17)]).toEqual([true, false]);
++	});
++
++	test("an object that looks like an operation is still plain data", () => {
++		const { authorizer } = compiled(
++			compileDerivedPoint(
++				envelopeOf(
++					{ total: TOTAL },
++					{
++						...allow,
++						where: {
++							all: [
++								WITHIN_BUDGET.where,
++								{ fact: "resource.tag", operator: "equals", value: { add: [1, 2] } },
++							],
++						},
++					},
++				),
++				schemaOf({ ...EXAMPLE_FACTS, "resource.tag": { types: ["json"], required: true } }),
++			),
++		);
++		const check = (tag: unknown) => codeOf(authorizer.check(requestOf({ base: 1, fee: 2, tag })));
++		expect([check({ add: [1, 2] }), check(3)]).toEqual(["ALLOWED", "NOT_GRANTED"]);
++	});
++
++	test("caller mutation after compiling changes nothing", () => {
++		const envelope = structuredClone({ ...EXAMPLE, definitions: { total: TOTAL } });
++		const { authorizer } = compiled(compileDerivedPoint(envelope, exampleSchema()));
++		envelope.definitions.total.op = "mul";
++		envelope.definitions.total.args.length = 0;
++		envelope.policy.roles.reader.rules.length = 0;
++		expect(codeOf(authorizer.check(requestOf({ base: 90, fee: 10 })))).toBe("ALLOWED");
++	});
++
++	test("no existing entry accepts the envelope as a policy", () => {
++		expect(() => definePolicy(EXAMPLE as never)).toThrow();
++		expect(() => createAuthorizer(EXAMPLE as never)).toThrow();
++		for (const compile of [analyzePolicy, compileAuthoringPolicy, compileStrictPolicy])
++			expect(compile(EXAMPLE, exampleSchema()).ok).toBe(false);
++	});
++
++	test("without the envelope a derived path is ordinary caller data", () => {
++		const legacy = createAuthorizer(EXAMPLE.policy as never);
++		const request = requestOf({ base: 90, fee: 90, derived: { total: 1 } });
++		expect(legacy.check(request as never).code).toBe("ALLOWED");
++	});
++});
++
++describe("common: checking a request", () => {
++	const example = () => compiled(compileDerivedPoint(EXAMPLE, schemaOf(EXAMPLE_FACTS))).authorizer;
++	/** The example with an unconditional grant beside its rule. */
++	const granted = (facts: Facts = EXAMPLE_FACTS, definitions: unknown = { total: TOTAL }) =>
++		compiled(compileDerivedPoint(envelopeOf(definitions, WITHIN_BUDGET, allow), schemaOf(facts)))
++			.authorizer;
++	const filler = (count: number) =>
++		Object.fromEntries(Array.from({ length: count }, (_, index) => [`f${index}`, index]));
++
++	/** A request whose resource has `count` attributes. */
++	const keys = (count: number) => requestOf({ base: 1, fee: 2, ...filler(count - 2) });
++	/**
++	 * A request whose resource has `count` nodes. The resource, ref, type, id, ancestors, attributes,
++	 * base and fee are 8 of them and each list is one. `derived` with its one output needs two more.
++	 */
++	const nodes = (count: number) => {
++		const lists: Record<string, unknown> = {};
++		for (let left = count - 8, index = 0; left > 0; index++) {
++			const length = Math.min(128, left - 1);
++			lists[`l${index}`] = Array.from({ length }, () => 0);
++			left -= length + 1;
++		}
++		return requestOf({ base: 1, fee: 2, ...lists });
++	};
++
++	test("a fact that is missing, null or wrong refuses beside an unconditional grant", () => {
++		const authorizer = granted({ ...EXAMPLE_FACTS, "resource.note": { types: ["string"] } });
++		expect(codeOf(authorizer.check(requestOf({ base: 999, fee: 1 })))).toBe("ALLOWED");
++		for (const attributes of [
++			{},
++			{ base: 1 },
++			{ base: null, fee: 1 },
++			{ base: "1", fee: 1 },
++			{ base: 1.5, fee: 1 },
++			{ base: MAX_SAFE, fee: 1 },
++			{ base: 1, fee: 1, note: 1 },
++		])
++			expect(authorizer.check(requestOf(attributes))).toEqual(refused);
++	});
++
++	test("a supplied derived attribute is refused, even one that is correct", () => {
++		const authorizer = granted();
++		for (const derived of [{ total: 3 }, { total: 0 }, {}, null, "x", []])
++			expect(authorizer.check(requestOf({ base: 1, fee: 2, derived }))).toEqual(refused);
++		// The namespace belongs to the resource alone.
++		const extra = {
++			subject: { ...subject, attributes: { derived: { total: 0 } } },
++			context: { derived: { total: 0 } },
++		};
++		expect(codeOf(authorizer.check(requestOf({ base: 1, fee: 2 }, extra)))).toBe("ALLOWED");
++	});
++
++	test("the derived namespace needs one of the resource's 64 keys and its share of nodes", () => {
++		const authorizer = granted();
++		expect(codeOf(authorizer.check(keys(63)))).toBe("ALLOWED");
++		expect(authorizer.check(keys(64))).toEqual(refused);
++		expect(authorizer.check(keys(65))).toMatchObject({ decision: { code: "RESOURCE_MISMATCH" } });
++		expect(codeOf(authorizer.check(nodes(1022)))).toBe("ALLOWED");
++		expect(authorizer.check(nodes(1023))).toEqual(refused);
++		expect(authorizer.check(nodes(1024))).toEqual(refused);
++		expect(authorizer.check(nodes(1025))).toMatchObject({
++			decision: { code: "RESOURCE_MISMATCH" },
++		});
++		// The most outputs a policy may define need 33 nodes.
++		const names = Array.from({ length: 32 }, (_, index) => `d${index}`);
++		const full = compiled(
++			compileDerivedPoint(
++				envelopeOf(
++					Object.fromEntries(names.map((name) => [name, TOTAL])),
++					...names.map((name) => ({
++						...allow,
++						where: { fact: `resource.derived.${name}`, operator: "equals", value: 3 },
++					})),
++				),
++				schemaOf(EXAMPLE_FACTS),
++			),
++		).authorizer;
++		expect(codeOf(full.check(nodes(991)))).toBe("ALLOWED");
++		for (const request of [nodes(992), nodes(1024), keys(64)])
++			expect(full.check(request)).toEqual(refused);
++	});
++
++	test.each<[string, AuthorizationRequest, ReturnType<typeof codeOf>]>([
++		["2 attributes", keys(2), "ALLOWED"],
++		["63 attributes", keys(63), "ALLOWED"],
++		["64 attributes", keys(64), "FACTS_INVALID"],
++		["1,022 nodes", nodes(1022), "ALLOWED"],
++		["1,023 nodes", nodes(1023), "FACTS_INVALID"],
++		["1,024 nodes", nodes(1024), "FACTS_INVALID"],
++	])("a fault while measuring a resource with %s is an internal error", (_name, request, code) => {
++		const authorizer = granted();
++		const { snapshot } = input;
++		// The fault comes before anything is measured, then after everything is.
++		for (const measure of [false, true]) {
++			let faults = 0;
++			const capture = spyOn(input, "snapshot").mockImplementation((...args) => {
++				const value = args[0] as { attributes?: { derived?: unknown } } | undefined;
++				if (value?.attributes?.derived === undefined) return snapshot(...args);
++				faults++;
++				try {
++					if (measure) snapshot(...args);
++				} catch {
++					// The injected fault replaces whatever the measurement threw.
++				}
++				throw new TypeError("injected fault");
++			});
++			try {
++				expect(authorizer.check(request)).toEqual({ kind: "refused", code: "INTERNAL_ERROR" });
++			} finally {
++				capture.mockRestore();
++			}
++			expect(faults).toBe(1);
++		}
++		expect(codeOf(authorizer.check(request))).toBe(code);
++	});
++
++	test("facts that only a resource or an action declares keep their rules", () => {
++		const { authorizer } = compiled(
++			compileDerivedPoint(
++				envelopeOf(
++					{ total: TOTAL },
++					{
++						...allow,
++						where: {
++							all: [
++								WITHIN_BUDGET.where,
++								{ fact: "resource.group", operator: "equals", value: "g" },
++								{ fact: "context.zone", operator: "equals", value: "z" },
++							],
++						},
++					},
++				),
++				schemaOf(EXAMPLE_FACTS, {
++					doc: {
++						facts: required({ "resource.group": "string" }),
++						actions: { read: required({ "context.zone": "string" }) },
++					},
++				}),
++			),
++		);
++		const attributes = { base: 1, fee: 2, group: "g" };
++		const context = { zone: "z" };
++		expect(codeOf(authorizer.check(requestOf(attributes, { context })))).toBe("ALLOWED");
++		expect(authorizer.check(requestOf(attributes))).toEqual(refused);
++		expect(authorizer.check(requestOf({ base: 1, fee: 2 }, { context }))).toEqual(refused);
++	});
++
++	test("each request is recorded at the last stage it reached", () => {
++		let stage = "capture";
++		let schemas: string[] = [];
++		const { validateCaptured } = factValidation;
++		const { snapshot } = input;
++		// The raw pass is the first validation; the only capture after it is of the augmented copy.
++		const validation = spyOn(factValidation, "validateCaptured").mockImplementation((...args) => {
++			const result = validateCaptured(...args);
++			schemas.push(args[0].id);
++			if (stage === "capture") stage = result.ok ? "computation" : "raw validation";
++			return result;
++		});
++		const capture = spyOn(input, "snapshot").mockImplementation((...args) => {
++			if (stage === "computation") stage = "augmented validation";
++			return snapshot(...args);
++		});
++		const integers = (value: number) => ({ xs: ["a"], n: value });
++		const sparse = ["a", "a"];
++		delete sparse[0];
++		try {
++			const { authorizer } = compiled(
++				compileDerivedPoint(
++					envelopeOf(
++						{
++							next: { op: "add", args: [fact("resource.n"), literal(1)] },
++							size: { op: "count", args: [fact("resource.xs")] },
++						},
++						allow,
++						...["next", "size"].map((name) => ({
++							...allow,
++							where: { fact: `resource.derived.${name}`, operator: "equals", value: 1 },
++						})),
++					),
++					schemaOf(required({ "resource.xs": { array: "string" }, "resource.n": "integer" })),
++				),
++			);
++			for (const [attributes, last, code] of [
++				[{ xs: sparse, n: 1 }, "capture", "RESOURCE_MISMATCH"],
++				[{ xs: ["a", 1], n: 1 }, "raw validation", "FACTS_INVALID"],
++				[integers(MAX_SAFE), "computation", "FACTS_INVALID"],
++				[{ ...integers(1), ...filler(62) }, "augmented validation", "FACTS_INVALID"],
++				[{ ...integers(1), ...filler(61) }, "Core", "ALLOWED"],
++			] as const) {
++				stage = "capture";
++				schemas = [];
++				const point = authorizer.check(requestOf(attributes));
++				if (codeOf(point) === "ALLOWED") {
++					expect(stage).toBe("augmented validation");
++					expect(schemas).toEqual(["derived", "rolebook-derived"]);
++					stage = "Core";
++				}
++				expect([stage, codeOf(point)]).toEqual([last, code]);
++			}
++		} finally {
++			validation.mockRestore();
++			capture.mockRestore();
++		}
++	});
++
++	test("a check computes in code-unit order of the names and stops at the first failure", () => {
++		const overflow = { op: "add", args: [fact("resource.n"), literal(1)] };
++		const tomorrow = { op: "addDays", args: [fact("resource.day"), literal(1)] };
++		const { isValidIsoDate } = schemas;
++		/** How often a refused check looks at the date: once to validate it, and again to compute. */
++		const dateReads = (definitions: Record<string, unknown>): number => {
++			const { authorizer } = compiled(
++				compileDerivedPoint(
++					envelopeOf(
++						definitions,
++						allow,
++						...Object.keys(definitions).map((name) => ({
++							...allow,
++							where: {
++								fact: `resource.derived.${name}`,
++								operator: "equals",
++								value: definitions[name] === overflow ? 1 : "2026-12-24",
++							},
++						})),
++					),
++					schemaOf(required({ "resource.n": "integer", "resource.day": "iso-date" })),
++				),
++			);
++			const reads = spyOn(schemas, "isValidIsoDate").mockImplementation(isValidIsoDate);
++			try {
++				expect(authorizer.check(requestOf({ n: MAX_SAFE, day: "2026-12-23" }))).toEqual(refused);
++				return reads.mock.calls.length;
++			} finally {
++				reads.mockRestore();
++			}
++		};
++		expect(dateReads({ b: tomorrow, a: overflow })).toBe(1);
++		expect(dateReads({ b: overflow, a: tomorrow })).toBe(2);
++	});
++
++	test("an invalid request keeps the ordinary denial, before any fact is judged", () => {
++		const authorizer = granted();
++		const legacy = createAuthorizer(policyOf(allow) as never);
++		const other = { type: "folder", id: "f" };
++		const bad = [{ ...assignments[0], role: "gone" }];
++		for (const [code, request] of [
++			["INVALID_REQUEST", undefined],
++			["INVALID_REQUEST", requestOf({}, { extra: 1 })],
++			["INVALID_REQUEST", requestOf({}, { permission: "doc:gone" })],
++			["INVALID_REQUEST", requestOf({}, { context: [] })],
++			["INVALID_SUBJECT", requestOf({}, { subject: { type: "person" } })],
++			["INVALID_ASSIGNMENT", requestOf({}, { assignments: [{}] })],
++			["UNKNOWN_ROLE", requestOf({}, { assignments: bad })],
++			["UNKNOWN_ROLE", requestOf({ derived: 1 }, { assignments: [...assignments, ...bad] })],
++			["RESOURCE_MISMATCH", requestOf({}, { resource: { ref: other }, assignments: bad })],
++		] as const) {
++			const decision = legacy.check(request as never);
++			expect(decision.code).toBe(code);
++			expect(authorizer.check(request as never)).toEqual({ kind: "decision", decision });
++		}
++	});
++
++	test("optional facts keep the strict rules, and a missing one can satisfy a negative test", () => {
++		const { authorizer } = compiled(
++			compileDerivedPoint(
++				envelopeOf(
++					{ total: TOTAL },
++					{
++						...allow,
++						where: {
++							all: [
++								WITHIN_BUDGET.where,
++								{ fact: "resource.lock", operator: "exists", value: false },
++							],
++						},
++					},
++				),
++				schemaOf({ ...EXAMPLE_FACTS, "resource.lock": { types: ["string"] } }),
++			),
++		);
++		for (const [attributes, code] of [
++			[{ base: 1, fee: 2 }, "ALLOWED"],
++			[{ base: 1, fee: 2, lock: "x" }, "NOT_GRANTED"],
++			[{ base: 1, fee: 2, lock: 1 }, "FACTS_INVALID"],
++			[{ base: 1, lock: "x" }, "FACTS_INVALID"],
++		] as const)
++			expect(codeOf(authorizer.check(requestOf(attributes)))).toBe(code);
++	});
++
++	test("inputs come from the subject, the context and the resource", () => {
++		const { authorizer } = compiled(
++			compileDerivedPoint(
++				envelopeOf(
++					{
++						left: { op: "sub", args: [fact("subject.limits.spend"), fact("resource.cost")] },
++						total: { op: "add", args: [fact("context.spent"), fact("resource.cost")] },
++					},
++					{
++						...allow,
++						where: {
++							all: [
++								{ fact: "resource.derived.left", operator: "equals", value: 7 },
++								{ fact: "resource.derived.total", operator: "equals", value: 8 },
++							],
++						},
++					},
++				),
++				schemaOf(
++					required({
++						"subject.limits.spend": "integer",
++						"context.spent": "integer",
++						"resource.cost": "integer",
++					}),
++				),
++			),
++		);
++		const request = (spend: unknown) =>
++			requestOf(
++				{ cost: 3 },
++				{ subject: { ...subject, attributes: { limits: { spend } } }, context: { spent: 5 } },
++			);
++		expect(codeOf(authorizer.check(request(10)))).toBe("ALLOWED");
++		expect(codeOf(authorizer.check(request(11)))).toBe("NOT_GRANTED");
++		expect(authorizer.check(request(undefined))).toMatchObject({
++			decision: { code: "INVALID_SUBJECT" },
++		});
++	});
++
++	test("decisions and attribution equal a handwritten policy over the expected values", () => {
++		const team = { type: "team", id: "t" };
++		const folder = { type: "folder", id: "f" };
++		/** The same policy, reading each value either from the derivation or from a plain attribute. */
++		const policy = (prefix: string) => ({
++			version: "7",
++			resources: {
++				folder: { actions: ["read"] },
++				doc: { parent: "folder", actions: ["read", "publish"] },
++			},
++			roles: {
++				base: {
++					scope: "folder",
++					rules: [
++						{
++							effect: "allow",
++							permission: "doc:*",
++							where: { fact: `${prefix}total`, operator: "lessThanOrEqual", value: 100 },
++						},
++					],
++				},
++				reader: {
++					scope: "folder",
++					inherits: ["base"],
++					rules: [
++						{
++							effect: "deny",
++							permission: "doc:read",
++							where: { fact: `${prefix}late`, operator: "greaterThan", value: 0 },
++						},
++					],
++				},
++			},
++		});
++		const facts = {
++			...EXAMPLE_FACTS,
++			...required({ "resource.due": "iso-date", "context.today": "iso-date" }),
++		};
++		const { authorizer } = compiled(
++			compileDerivedPoint(
++				{
++					...EXAMPLE,
++					definitions: {
++						total: TOTAL,
++						late: { op: "daysBetween", args: [fact("resource.due"), fact("context.today")] },
++					},
++					policy: policy("resource.derived."),
++				},
++				schemaOf(facts),
++			),
++		);
++		const handwritten = createAuthorizer(policy("resource.expected.") as never);
++		const matched = { role: "base", permission: "doc:*", effect: "allow" };
++		for (const [base, fee, due, principal, total, late, expected] of [
++			[40, 50, "2026-12-23", subject, 90, 0, { code: "ALLOWED", matched }],
++			[40, 50, "2026-12-23", team, 90, 0, { code: "ALLOWED", matched: { ...matched, via: team } }],
++			[60, 50, "2026-12-24", subject, 110, -1, { code: "NOT_GRANTED" }],
++			[
++				40,
++				50,
++				"2026-12-22",
++				team,
++				90,
++				1,
++				{
++					code: "EXPLICIT_DENY",
++					matched: { role: "reader", permission: "doc:read", effect: "deny", via: team },
++				},
++			],
++		] as const) {
++			const request = (attributes: Record<string, unknown>) =>
++				requestOf(attributes, {
++					principals: [team],
++					assignments: [
++						{
++							subject: principal,
++							role: "reader",
++							scope: { resource: folder, appliesTo: "descendants" },
++						},
++					],
++					resource: { ref, ancestors: [folder], attributes },
++					context: { today: "2026-12-23" },
++				});
++			const point = authorizer.check(request({ base, fee, due }));
++			expect(point).toMatchObject({
++				kind: "decision",
++				decision: { policyVersion: "7", ...expected },
++			});
++			expect(point).toEqual({
++				kind: "decision",
++				decision: handwritten.check(request({ expected: { total, late } }) as never),
++			});
++		}
++	});
++
++	test("the reserved identity is never shadowed", () => {
++		const identity = (path: string, value: string) => ({ fact: path, operator: "equals", value });
++		const { authorizer } = compiled(
++			compileDerivedPoint(
++				envelopeOf(
++					{ total: TOTAL },
++					{
++						...allow,
++						where: {
++							all: [
++								WITHIN_BUDGET.where,
++								identity("resource.id", "d"),
++								identity("resource.type", "doc"),
++								identity("subject.id", "s"),
++							],
++						},
++					},
++				),
++				schemaOf(EXAMPLE_FACTS),
++			),
++		);
++		const request = requestOf(
++			{ base: 1, fee: 2, id: "x", type: "x" },
++			{ subject: { ...subject, attributes: { id: "x", type: "x" } } },
++		);
++		expect(codeOf(authorizer.check(request))).toBe("ALLOWED");
++	});
++
++	test("points are fresh, frozen and never show a computed value", () => {
++		const authorizer = example();
++		const points = [
++			[requestOf({ base: 123_456, fee: 654_321 }), ["kind", "decision"]],
++			[requestOf({ base: 1, fee: 2 }), ["kind", "decision"]],
++			[requestOf({ base: MAX_SAFE, fee: 1 }), ["kind", "code"]],
++			[requestOf({ base: 1, fee: 2, derived: { total: 777_777 } }), ["kind", "code"]],
++		] as const;
++		for (const [request, keys] of points) {
++			const point = authorizer.check(request);
++			expect(Object.isFrozen(point)).toBe(true);
++			expect(Reflect.ownKeys(point)).toEqual([...keys]);
++			expect(JSON.stringify(point)).not.toMatch(/777777|derived|total/);
++			expect(authorizer.check(request)).not.toBe(point);
++			if (point.kind === "decision")
++				expect(Reflect.ownKeys(point.decision)).toEqual(
++					["allowed", "code", "reason", "permission", "matched"].slice(
++						0,
++						point.decision.allowed ? 5 : 4,
++					),
++				);
++		}
++	});
++
++	test("the caller's resource is unchanged after a success, an overflow and a full bag", () => {
++		const authorizer = example();
++		for (const attributes of [
++			{ base: 1, fee: 2 },
++			{ base: MAX_SAFE, fee: 2 },
++			{ base: 1, fee: 2, ...filler(62) },
++		])
++			for (const resource of [
++				trustedResource(ref, [], attributes),
++				{ ref, ancestors: [], attributes },
++			]) {
++				const before = structuredClone(resource);
++				const first = authorizer.check(requestOf({}, { resource }));
++				expect(resource).toEqual(before);
++				expect(authorizer.check(requestOf({}, { resource }))).toEqual(first);
++			}
++	});
++
++	test("no getter runs, and every caller object is read once, as by the ordinary check", () => {
++		const getters = getterCounter();
++		const facts = { base: 1, fee: 2 };
++		for (const request of [
++			...["subject", "assignments", "permission", "resource"].map((key) =>
++				getters.add(key, requestOf(facts)),
++			),
++			requestOf({}, { resource: getters.add("attributes", requestOf(facts).resource) }),
++			requestOf(getters.add("base", facts) as never),
++			requestOf(getters.add("fee", facts) as never),
++			requestOf(getters.add("derived", facts, { total: 3 }) as never),
++			requestOf({ ...facts, note: getters.add("x", {}) }),
++			requestOf(facts, { subject: getters.add("attributes", subject, {}) }),
++			requestOf(facts, { context: getters.add("x", {}) }),
++		]) {
++			const point = granted().check(request as never);
++			expect(point).toEqual({
++				kind: "decision",
++				decision: createAuthorizer(policyOf(allow) as never).check(request as never),
++			});
++			expect(codeOf(point)).not.toBe("ALLOWED");
++		}
++		expect(getters.reads()).toBe(0);
++
++		const observe = (check: (request: AuthorizationRequest) => unknown) => {
++			const counts: Record<string, number> = {};
++			const watch = watcher(counts);
++			const attributes = watch("attributes", { base: 1, fee: 2 });
++			check(
++				watch(
++					"request",
++					requestOf(
++						{},
++						{
++							subject: watch("subject", { ...subject }),
++							resource: watch("resource", { ref, ancestors: [], attributes }),
++							context: watch("context", { mfa: true }),
++						},
++					),
++				),
++			);
++			return counts;
++		};
++		const derived = observe((request) => expect(codeOf(example().check(request))).toBe("ALLOWED"));
++		expect(derived).toEqual(
++			observe((request) => createAuthorizer(policyOf(allow) as never).check(request as never)),
++		);
++		for (const name of ["request", "subject", "resource", "attributes", "context"])
++			expect([name, derived[`${name}.ownKeys`], derived[`${name}.get`]]).toEqual([
++				name,
++				1,
++				undefined,
++			]);
++	});
++});
++
++describe("common: the preparation seam", () => {
++	/** The compiled example with its rule lookups counted. */
++	function counted() {
++		const source = compilePolicy(policyOf(allow));
++		const counts = { rules: 0, preparation: 0 };
++		const roles = {
++			has: (role: string) => source.roles.has(role),
++			get: (role: string) => {
++				counts.rules++;
++				return source.roles.get(role);
++			},
++		};
++		const spied = { policy: source.policy, roles } as unknown as CompiledPolicy;
++		const prepared = (answer: (resource: TrustedResource) => unknown) =>
++			createDerivedPointAuthorizer(spied, ((candidate: PointCandidate) => {
++				counts.preparation++;
++				return answer(candidate.resource);
++			}) as PointFactPreparation);
++		return { counts, prepared };
++	}
++
++	test("the rules read only the prepared resource", () => {
++		const where = { fact: "resource.extra", operator: "equals", value: 1 };
++		const compiledPolicy = compilePolicy(policyOf({ ...allow, where }));
++		const authorizer = createDerivedPointAuthorizer(compiledPolicy, ({ resource }) =>
++			Object.freeze({
++				resource: Object.freeze({ ...resource, attributes: Object.freeze({ extra: 1 }) }),
++			}),
++		);
++		expect(Reflect.ownKeys(authorizer)).toEqual(["check"]);
++		expect(Object.isFrozen(authorizer)).toBe(true);
++		expect(codeOf(authorizer.check(requestOf({ extra: 2 })))).toBe("ALLOWED");
++		const reversed = createDerivedPointAuthorizer(compiledPolicy, ({ resource }) =>
++			Object.freeze({
++				resource: Object.freeze({ ...resource, attributes: Object.freeze({}) }),
++			}),
++		);
++		expect(codeOf(reversed.check(requestOf({ extra: 1 })))).toBe("NOT_GRANTED");
++	});
++
++	test("a refusal, a fault or an unexpected answer evaluates no rule", () => {
++		const { freeze } = Object;
++		const answers: [(resource: TrustedResource) => unknown, string][] = [
++			[() => "FACTS_INVALID", "FACTS_INVALID"],
++			[
++				() => {
++					throw new Error("preparation fault");
++				},
++				"INTERNAL_ERROR",
++			],
++			...(
++				[
++					() => undefined,
++					() => null,
++					() => true,
++					() => "",
++					() => "INTERNAL_ERROR",
++					() => freeze({}),
++					() => freeze([]),
++					(resource) => resource,
++					(resource) => ({ resource }),
++					(resource) => freeze({ resource, derived: 1 }),
++					(resource) => freeze({ [Symbol("resource")]: resource }),
++					(resource) => freeze({ resource: { ...resource } }),
++					(resource) => freeze({ resource: freeze({ ...resource, attributes: {} }) }),
++					(resource) => freeze({ resource: freeze({ ...resource, ref: { ...resource.ref } }) }),
++					(resource) => freeze({ resource: freeze({ ...resource, ancestors: freeze([]) }) }),
++					(resource) => freeze({ resource: freeze({ ...resource, extra: 1 }) }),
++					(resource) => Promise.resolve(freeze({ resource })),
++				] as ((resource: TrustedResource) => unknown)[]
++			).map((answer): [(resource: TrustedResource) => unknown, string] => [
++				answer,
++				"INTERNAL_ERROR",
++			]),
++		];
++		for (const [answer, code] of answers) {
++			const { counts, prepared } = counted();
++			const point = prepared(answer).check(requestOf());
++			expect(point).toEqual({ kind: "refused", code } as never);
++			expect(Object.isFrozen(point)).toBe(true);
++			expect(counts).toEqual({ rules: 0, preparation: 1 });
++		}
++		const { counts, prepared } = counted();
++		const authorizer = prepared((resource) => freeze({ resource }));
++		expect(codeOf(authorizer.check(requestOf()))).toBe("ALLOWED");
++		expect(counts).toEqual({ rules: 1, preparation: 1 });
++	});
++
++	test("the rules read what was captured, whatever the caller changes meanwhile", () => {
++		const team = { type: "team", id: "t" };
++		const source = policyOf({
++			...allow,
++			fields: ["title"],
++			where: {
++				all: [
++					{ fact: "context.mfa", operator: "equals", value: true },
++					{ fact: "subject.level", operator: "equals", value: 1 },
++				],
++			},
++		});
++		const live = {
++			subject: { ...subject, attributes: { level: 1 } as Record<string, unknown> },
++			principals: [team],
++			assignments: [{ ...assignments[0], subject: team }],
++			context: { mfa: true },
++			permission: "doc:read",
++			field: "title",
++			resource: { ref, ancestors: [], attributes: {} },
++		};
++		const request = live as unknown as AuthorizationRequest;
++		const expected = createAuthorizer(source as never).check(request as never);
++		expect(expected).toMatchObject({ code: "ALLOWED", matched: { via: team } });
++		const authorizer = createDerivedPointAuthorizer(compilePolicy(source), ({ resource }) => {
++			live.subject.attributes.level = 2;
++			live.principals.length = 0;
++			live.assignments.length = 0;
++			live.context.mfa = false;
++			live.permission = "doc:gone";
++			live.field = "body";
++			return Object.freeze({ resource });
++		});
++		expect(authorizer.check(request)).toEqual({ kind: "decision", decision: expected });
++		// The captured field still limits the rules.
++		expect(
++			codeOf(
++				createDerivedPointAuthorizer(
++					compilePolicy(policyOf({ ...allow, fields: ["title"] })),
++					({ resource }) => Object.freeze({ resource }),
++				).check(requestOf({}, { field: "body" })),
++			),
++		).toBe("NOT_GRANTED");
++	});
++
++	test("a second evaluation that stops before the rules is an internal error, not its denial", () => {
++		const source = compilePolicy(policyOf(allow));
++		let lookups = 0;
++		const forgetful = {
++			policy: source.policy,
++			roles: { has: () => ++lookups === 1, get: (role: string) => source.roles.get(role) },
++		} as unknown as CompiledPolicy;
++		const point = createDerivedPointAuthorizer(forgetful, ({ resource }) =>
++			Object.freeze({ resource }),
++		).check(requestOf());
++		expect(point).toEqual({ kind: "refused", code: "INTERNAL_ERROR" });
++		expect(lookups).toBe(2);
++	});
++
++	test("an invalid request never reaches the preparation", () => {
++		const { counts, prepared } = counted();
++		const authorizer = prepared(() => "FACTS_INVALID");
++		for (const request of [
++			undefined,
++			requestOf({}, { permission: "doc:gone" }),
++			requestOf({}, { assignments: [...assignments, { ...assignments[0], role: "gone" }] }),
++			requestOf({}, { resource: { ref, ancestors: [ref], attributes: {} } }),
++		])
++			expect(authorizer.check(request as never).kind).toBe("decision");
++		expect(counts).toEqual({ rules: 0, preparation: 0 });
++	});
++
++	test("an evaluation fault after the preparation is the ordinary malformed decision", () => {
++		const { policy } = compilePolicy(policyOf(allow));
++		const faulty = {
++			policy,
++			roles: {
++				has: () => true,
++				get: () => {
++					throw new Error("evaluator fault");
++				},
++			},
++		} as unknown as CompiledPolicy;
++		expect(
++			createDerivedPointAuthorizer(faulty, ({ resource }) => Object.freeze({ resource })).check(
++				requestOf(),
++			),
++		).toEqual({ kind: "decision", decision: createCompiledAuthorizer(faulty).check(requestOf()) });
++	});
++});
++
++describe("common: private entries", () => {
++	const root = join(import.meta.dir, "..");
++	const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as {
++		exports: Record<string, { types: string; import: string }>;
++	};
++	const names =
++		/compileDerivedPoint|createDerivedPointAuthorizer|prepareDerived|preparedResource|derived-(?:authorizer|point|values)|rolebook-derived|PointFactPreparation|PointCandidate|DerivedType/;
++
++	/** Every file reachable from `entry` through relative imports, however they are written. */
++	function closure(entry: string): string[] {
++		const seen = new Set<string>();
++		const visit = (file: string): void => {
++			if (seen.has(file)) return;
++			seen.add(file);
++			const follow = (specifier: ts.Node | undefined): void => {
++				if (!specifier || !ts.isStringLiteralLike(specifier))
++					throw new Error(`Unresolved module in ${file}`);
++				if (!specifier.text.startsWith(".")) return;
++				const target = normalize(join(dirname(file), specifier.text));
++				if (entry.endsWith(".d.ts")) visit(target.replace(/\.js$/, ".d.ts"));
++				else visit(existsSync(target) ? target : target.replace(/\.js$/, ".ts"));
++			};
++			const walk = (node: ts.Node): void => {
++				if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
++					if (node.moduleSpecifier) follow(node.moduleSpecifier);
++				} else if (ts.isExternalModuleReference(node)) follow(node.expression);
++				else if (ts.isImportTypeNode(node))
++					follow(ts.isLiteralTypeNode(node.argument) ? node.argument.literal : undefined);
++				else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword)
++					follow(node.arguments[0]);
++				ts.forEachChild(node, walk);
++			};
++			walk(ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest));
++		};
++		visit(entry);
++		return [...seen];
++	}
++
++	/** The strict compiler is public in `./authoring` alone; nothing derived is reachable anywhere. */
++	function expectPrivate(subpath: string, entry: string): void {
++		const files = closure(entry);
++		expect(files.length, entry).toBeGreaterThan(0);
++		for (const file of files) {
++			expect(relative(root, file), entry).not.toMatch(/derived/i);
++			expect(readFileSync(file, "utf8"), `${entry} -> ${file}`).not.toMatch(names);
++		}
++		if (!entry.endsWith(".d.ts"))
++			expect(
++				files.some((file) => /strict-policy\.[jt]s$/.test(file)),
++				entry,
++			).toBe(subpath === "./authoring");
++	}
++
++	async function expectExports(subpath: string, file: string): Promise<void> {
++		const exported = Object.keys((await import(file)) as Record<string, unknown>);
++		expect(exported.filter((name) => /derived/i.test(name))).toEqual([]);
++		expect(exported.filter((name) => /strict/i.test(name))).toEqual(
++			subpath === "./authoring" ? ["compileStrictPoint"] : [],
++		);
++	}
++
++	test("the closure check finds the derived modules from the module that loads them", () => {
++		for (const [directory, extension] of [
++			["src", "ts"],
++			["dist", "js"],
++		] as const) {
++			const loaded = closure(join(root, directory, `internal/derived-point.${extension}`));
++			for (const name of ["derived-authorizer", "derived-values"])
++				expect(loaded).toContain(join(root, directory, `internal/${name}.${extension}`));
++		}
++		for (const file of ["src/internal/derived-point.ts", "dist/internal/derived-point.d.ts"])
++			expect(() => expectPrivate("./authoring", join(root, file))).toThrow();
++	});
++
++	test("the closure check follows a bridge however it is imported, and refuses what it cannot follow", () => {
++		const scratch = mkdtempSync(join(tmpdir(), "rolebook-closure-"));
++		const write = (name: string, source: string): string => {
++			writeFileSync(join(scratch, name), source);
++			return join(scratch, name);
++		};
++		try {
++			for (const extension of ["js", "d.ts"]) {
++				write(`bridge.${extension}`, 'export { add as sum } from "./derived-values.js";\n');
++				write(`derived-values.${extension}`, "export {};\n");
++			}
++			for (const [name, source] of [
++				[
++					"template.js",
++					"export const compute = async () => (await import(`./bridge.js`)).sum(1, 2);",
++				],
++				["single.js", "export { sum } from './bridge.js';"],
++				["effect.js", "import './bridge.js';"],
++				["alias.d.ts", "export type { sum as Alias } from './bridge.js';"],
++				["query.d.ts", "export declare const compute: typeof import('./bridge.js').sum;"],
++				["equals.d.ts", "import bridge = require('./bridge.js');"],
++			] as const) {
++				const entry = write(name, source);
++				const extension = name.slice(name.indexOf(".") + 1);
++				expect(closure(entry), name).toContain(join(scratch, `derived-values.${extension}`));
++				expect(() => expectPrivate(".", entry), name).toThrow();
++			}
++			for (const source of [
++				'const path = "./bridge.js"; export const load = () => import(path);',
++				"export const load = (path) => import(path);",
++			])
++				expect(() => closure(write("unresolved.js", source))).toThrow("Unresolved module");
++		} finally {
++			rmSync(scratch, { recursive: true, force: true });
++		}
++	});
++
++	test("no source entry exports or loads the derived compiler", async () => {
++		expect(Object.keys(manifest.exports)).toContain("./authoring");
++		for (const [subpath, { import: target }] of Object.entries(manifest.exports)) {
++			const file = join(root, target.replace("./dist/", "src/").replace(/\.js$/, ".ts"));
++			expectPrivate(subpath, file);
++			await expectExports(subpath, file);
++		}
++	});
++
++	test("no built entry exports or loads the derived compiler", async () => {
++		for (const [subpath, { types, import: target }] of Object.entries(manifest.exports)) {
++			expectPrivate(subpath, join(root, target));
++			expectPrivate(subpath, join(root, types));
++			await expectExports(subpath, join(root, target));
++		}
++		// A root import still loads no authoring code.
++		expect(closure(join(root, "dist/index.js")).filter((file) => /authoring/.test(file))).toEqual(
++			[],
++		);
++	});
++
++	test("no entry of the packed package exports or loads the derived compiler", async () => {
++		const scratch = mkdtempSync(join(tmpdir(), "rolebook-pack-"));
++		try {
++			const pack = Bun.spawnSync(
++				["bun", "pm", "pack", "--ignore-scripts", "--quiet", "--destination", scratch],
++				{ cwd: root },
++			);
++			expect(pack.exitCode).toBe(0);
++			const [archive] = readdirSync(scratch);
++			expect(Bun.spawnSync(["tar", "-xzf", archive as string], { cwd: scratch }).exitCode).toBe(0);
++			const packed = join(scratch, "package");
++			const { exports } = JSON.parse(
++				readFileSync(join(packed, "package.json"), "utf8"),
++			) as typeof manifest;
++			expect(exports).toEqual(manifest.exports);
++			for (const [subpath, { types, import: target }] of Object.entries(exports)) {
++				expectPrivate(subpath, join(packed, target));
++				expectPrivate(subpath, join(packed, types));
++			}
++			// The exports map is what keeps a file that is present in this copy's dist/ unreachable.
++			const consumer = join(scratch, "node_modules/@rolebook");
++			mkdirSync(consumer, { recursive: true });
++			renameSync(packed, join(consumer, "core"));
++			expect(Bun.resolveSync("@rolebook/core/authoring", scratch)).toContain("dist/authoring.js");
++			for (const path of ["derived-authorizer", "derived-point", "derived-values", "strict-policy"])
++				expect(() => Bun.resolveSync(`@rolebook/core/dist/internal/${path}.js`, scratch)).toThrow();
++		} finally {
++			rmSync(scratch, { recursive: true, force: true });
++		}
++	});
++});

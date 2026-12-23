@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
@@ -803,6 +804,190 @@ describe("Changesets release plan", () => {
 			]);
 		} finally {
 			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	test("successive releases keep earlier changelog sections for Core and workspace packages", async () => {
+		const rootManifest = manifest("@rolebook/core", "4.0.0", { workspaces: ["packages/*"] });
+		const sqlite = manifest("@rolebook/sharing-sqlite", "2.0.0");
+		const root = writeFixture((directory) => {
+			put(directory, ".", rootManifest);
+			put(directory, "packages/sharing-sqlite", sqlite);
+			writeFileSync(
+				join(directory, "bun.lock"),
+				lockFor(rootManifest, [["packages/sharing-sqlite", sqlite]]),
+			);
+		});
+		const out = mkdtempSync(join(tmpdir(), "rolebook-release-out-"));
+		const commit = (message: string) => {
+			execFileSync("git", ["add", "."], { cwd: root });
+			execFileSync(
+				"git",
+				[
+					"-c",
+					"user.name=Fixture",
+					"-c",
+					"user.email=fixture@example.test",
+					"commit",
+					"-qm",
+					message,
+				],
+				{ cwd: root },
+			);
+		};
+		// Prepares a release from a committed changeset and commits the patch it produced.
+		const ship = async (label: string) => {
+			writeFileSync(
+				join(root, `.changeset/${label}.md`),
+				renderChangeset(
+					[
+						{ name: "@rolebook/core", type: "minor" },
+						{ name: "@rolebook/sharing-sqlite", type: "patch" },
+					],
+					`The ${label} change.`,
+				),
+			);
+			commit(`Add the ${label} changeset`);
+			await prepareRelease(root, join(out, label));
+			execFileSync("git", ["apply", join(out, label, "release.patch")], { cwd: root });
+			commit(`Release ${label}`);
+		};
+		const changelog = (directory: string) =>
+			readFileSync(join(root, directory, "CHANGELOG.md"), "utf8");
+		const headings = (directory: string) => changelog(directory).match(/^##? .+$/gm);
+		try {
+			// The first release starts without any changelog.
+			for (const directory of [".", "packages/sharing-sqlite"])
+				expect(existsSync(join(root, directory, "CHANGELOG.md"))).toBe(false);
+			await ship("first");
+			expect(headings(".")).toEqual(["# @rolebook/core", "## 4.1.0"]);
+			expect(headings("packages/sharing-sqlite")).toEqual([
+				"# @rolebook/sharing-sqlite",
+				"## 2.0.1",
+			]);
+
+			await ship("second");
+			expect(headings(".")).toEqual(["# @rolebook/core", "## 4.2.0", "## 4.1.0"]);
+			expect(headings("packages/sharing-sqlite")).toEqual([
+				"# @rolebook/sharing-sqlite",
+				"## 2.0.2",
+				"## 2.0.1",
+			]);
+			for (const directory of [".", "packages/sharing-sqlite"]) {
+				expect(changelog(directory)).toContain("The first change.");
+				expect(changelog(directory)).toContain("The second change.");
+			}
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+			rmSync(out, { recursive: true, force: true });
+		}
+	});
+
+	test("staging copies the changelogs that exist and skips the rest", async () => {
+		const root = writeFixture((directory) => {
+			put(directory, ".", manifest("@rolebook/core", "4.0.0", { workspaces: ["packages/*"] }));
+			put(directory, "packages/sharing", manifest("@rolebook/sharing", "0.1.0"));
+			put(directory, "packages/client", manifest("@rolebook/client", "0.1.0"));
+			writeFileSync(join(directory, "CHANGELOG.md"), "# @rolebook/core\n");
+			writeFileSync(join(directory, "packages/sharing/CHANGELOG.md"), "# @rolebook/sharing\n");
+		});
+		const staged = mkdtempSync(join(tmpdir(), "rolebook-release-stage-"));
+		try {
+			await stageReleaseWorkspace(root, staged);
+			const read = (name: string) =>
+				readFileSync(join(staged, "packages", name, "CHANGELOG.md"), "utf8");
+			expect(read("core")).toBe("# @rolebook/core\n");
+			expect(read("sharing")).toBe("# @rolebook/sharing\n");
+			expect(existsSync(join(staged, "packages/client/package.json"))).toBe(true);
+			expect(existsSync(join(staged, "packages/client/CHANGELOG.md"))).toBe(false);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+			rmSync(staged, { recursive: true, force: true });
+		}
+	});
+
+	test("staging refuses symlinked and non-regular changelogs", async () => {
+		const rootManifest = manifest("@rolebook/core", "4.0.0", { workspaces: ["packages/*"] });
+		const sharing = manifest("@rolebook/sharing", "0.1.0");
+		const liveSymlinkRoot = writeFixture((directory) => {
+			put(directory, ".", rootManifest);
+			put(directory, "packages/sharing", sharing);
+			writeFileSync(
+				join(directory, "bun.lock"),
+				lockFor(rootManifest, [["packages/sharing", sharing]]),
+			);
+			writeFileSync(join(directory, "packages/sharing/HISTORY.md"), "# @rolebook/sharing\n");
+			symlinkSync("HISTORY.md", join(directory, "packages/sharing/CHANGELOG.md"));
+			writeFileSync(
+				join(directory, ".changeset/sharing.md"),
+				renderChangeset([{ name: "@rolebook/sharing", type: "patch" }], "A sharing fix."),
+			);
+		});
+		const danglingRoot = writeFixture((directory) => {
+			put(directory, ".", rootManifest);
+			put(directory, "packages/sharing", sharing);
+			symlinkSync("missing.md", join(directory, "packages/sharing/CHANGELOG.md"));
+		});
+		const dirRoot = writeFixture((directory) => {
+			put(directory, ".", rootManifest);
+			put(directory, "packages/sharing", sharing);
+			mkdirSync(join(directory, "CHANGELOG.md"));
+		});
+		const staged = mkdtempSync(join(tmpdir(), "rolebook-release-stage-"));
+		const out = mkdtempSync(join(tmpdir(), "rolebook-release-out-"));
+		try {
+			await expect(stageReleaseWorkspace(liveSymlinkRoot, staged)).rejects.toThrow(
+				/release plan refused: packages\/sharing\/CHANGELOG\.md must be a regular file/,
+			);
+			await expect(prepareRelease(liveSymlinkRoot, out)).rejects.toThrow(
+				/release plan refused: packages\/sharing\/CHANGELOG\.md must be a regular file/,
+			);
+			await expect(stageReleaseWorkspace(danglingRoot, staged)).rejects.toThrow(
+				/release plan refused: packages\/sharing\/CHANGELOG\.md must be a regular file/,
+			);
+			await expect(stageReleaseWorkspace(dirRoot, staged)).rejects.toThrow(
+				/release plan refused: CHANGELOG\.md must be a regular file/,
+			);
+		} finally {
+			rmSync(liveSymlinkRoot, { recursive: true, force: true });
+			rmSync(danglingRoot, { recursive: true, force: true });
+			rmSync(dirRoot, { recursive: true, force: true });
+			rmSync(staged, { recursive: true, force: true });
+			rmSync(out, { recursive: true, force: true });
+		}
+	});
+
+	test("an initial publication does not create a changelog", async () => {
+		const rootManifest = manifest("@rolebook/core", "4.0.0", { workspaces: ["packages/*"] });
+		const sharing = manifest("@rolebook/sharing", "0.1.0");
+		const root = writeFixture((directory) => {
+			put(directory, ".", rootManifest);
+			put(directory, "packages/sharing", sharing);
+			writeFileSync(
+				join(directory, "bun.lock"),
+				lockFor(rootManifest, [["packages/sharing", sharing]]),
+			);
+			writeFileSync(
+				join(directory, ".changeset/initial.md"),
+				renderChangeset([{ name: "@rolebook/sharing", type: "none" }], "initial: publish 0.1.0"),
+			);
+			writeFileSync(
+				join(directory, ".changeset/core.md"),
+				renderChangeset([{ name: "@rolebook/core", type: "minor" }], "A Core feature."),
+			);
+		});
+		const out = mkdtempSync(join(tmpdir(), "rolebook-release-out-"));
+		try {
+			const prepared = await prepareRelease(root, out);
+			expect(prepared.releases.find((item) => item.name === "@rolebook/sharing")?.initial).toBe(
+				true,
+			);
+			execFileSync("git", ["apply", join(out, "release.patch")], { cwd: root });
+			expect(readFileSync(join(root, "CHANGELOG.md"), "utf8")).toContain("## 4.1.0");
+			expect(existsSync(join(root, "packages/sharing/CHANGELOG.md"))).toBe(false);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+			rmSync(out, { recursive: true, force: true });
 		}
 	});
 

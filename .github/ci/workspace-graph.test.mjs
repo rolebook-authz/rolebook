@@ -243,10 +243,18 @@ test("shardPackages balances heavy suites across disjoint shards covering every 
 	assert.notEqual(alphaShard, betaShard);
 });
 
-function parseWorkflowShardMatrix(workflowText, jobId) {
-	const jobBlockPattern = new RegExp(`^  ${jobId}:\\n([\\s\\S]*?)(?=^  [a-z0-9-]+:|\\Z)`, "m");
+function workflowJob(workflowText, jobId) {
+	const jobBlockPattern = new RegExp(
+		`^  ${jobId}:\\n([\\s\\S]*?)(?=^  [a-z0-9-]+:|(?![\\s\\S]))`,
+		"m",
+	);
 	const block = workflowText.match(jobBlockPattern)?.[1];
 	assert.ok(block, `workflow must define job ${jobId}`);
+	return block;
+}
+
+function parseWorkflowShardMatrix(workflowText, jobId) {
+	const block = workflowJob(workflowText, jobId);
 	const matrixMatch = block.match(/^\s*shard:\s*\[([^\]]+)\]/m);
 	assert.ok(matrixMatch, `${jobId} must declare strategy.matrix.shard`);
 	const shards = matrixMatch[1]
@@ -343,15 +351,41 @@ test("committed CI workflow shards partition every discovered non-root workspace
 	const sqliteShard = nonPgShards.findIndex((shard) => shard.includes("@rolebook/sharing-sqlite"));
 	assert.notEqual(sharingShard, sqliteShard, "sharing and sharing-sqlite run in parallel shards");
 	assert.deepEqual(pgShards[0], ["@rolebook/sharing-postgres"]);
+	// File counts drive shard placement. Catch a move that would silently put the
+	// Better Auth suite back under the shorter timeout.
+	const betterAuthShard =
+		pgShards.findIndex((shard) => shard.includes("@rolebook/better-auth")) + 1;
+	assert.ok(betterAuthShard > 0);
+	assert.ok(
+		workflowJob(workflowText, "verify-workspaces-postgres").includes(
+			`timeout-minutes: \${{ matrix.shard == ${betterAuthShard} && 90 || 40 }}`,
+		),
+		"move the extended timeout with the Better Auth workspace",
+	);
+	assert.match(
+		workflowJob(workflowText, "verify-core"),
+		/timeout-minutes: .*'packages\/better-auth'\) && 90 \|\| 45/,
+		"package-only runs must also allow time for Better Auth",
+	);
 });
 
 test("committed Verify package aggregator script fails closed on missing, inconsistent, or failed inputs", () => {
 	const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 	const workflowText = readFileSync(join(repoRoot, ".github/workflows/ci.yml"), "utf8");
 	const script = extractVerifyAggregatorScript(workflowText);
+	// The experiment jobs are consistent unless a case overrides one, so each case fails for its own reason.
 	const runScript = (env) =>
 		spawnSync("sh", ["-c", script], {
-			env: { PATH: process.env.PATH ?? "/usr/bin:/bin", ...env },
+			env: {
+				PATH: process.env.PATH ?? "/usr/bin:/bin",
+				EXPERIMENT_184: env.FULL === "true" ? "true" : "false",
+				EXPERIMENT_RESULT: env.FULL === "true" ? "success" : "skipped",
+				EXPERIMENT_206: env.FULL === "true" ? "true" : "false",
+				EXPERIMENT_206_RESULT: env.FULL === "true" ? "success" : "skipped",
+				EXPERIMENT_230: env.FULL === "true" ? "true" : "false",
+				EXPERIMENT_230_RESULT: env.FULL === "true" ? "success" : "skipped",
+				...env,
+			},
 			encoding: "utf8",
 		});
 
@@ -667,5 +701,49 @@ test("committed Verify package aggregator script fails closed on missing, incons
 	]) {
 		const res = runScript(env);
 		assert.notEqual(res.status, 0, `${label} must fail closed`);
+	}
+
+	const experimentOnly = {
+		AFFECTED_RESULT: "success",
+		FULL: "false",
+		G6: "false",
+		G15: "false",
+		CORE_RESULT: "skipped",
+		CONSUMERS_RESULT: "skipped",
+		POSTGRES_RESULT: "skipped",
+		WORKSPACES_RESULT: "skipped",
+		DECISION_SERVICE: "false",
+		CONTAINER_RESULT: "skipped",
+	};
+	const fullRun = {
+		AFFECTED_RESULT: "success",
+		FULL: "true",
+		G6: "true",
+		G15: "true",
+		CORE_RESULT: "success",
+		CONSUMERS_RESULT: "success",
+		POSTGRES_RESULT: "success",
+		WORKSPACES_RESULT: "success",
+		DECISION_SERVICE: "true",
+		CONTAINER_RESULT: "success",
+	};
+	for (const [base, selected, result, passes] of [
+		[experimentOnly, "true", "success", true],
+		[experimentOnly, "true", "skipped", false],
+		[experimentOnly, "true", "failure", false],
+		[experimentOnly, "true", "cancelled", false],
+		[experimentOnly, "false", "success", false],
+		[experimentOnly, "", "skipped", false],
+		[fullRun, "true", "success", true],
+		[fullRun, "false", "skipped", false],
+	]) {
+		for (const [flag, outcome] of [
+			["EXPERIMENT_184", "EXPERIMENT_RESULT"],
+			["EXPERIMENT_206", "EXPERIMENT_206_RESULT"],
+			["EXPERIMENT_230", "EXPERIMENT_230_RESULT"],
+		]) {
+			const res = runScript({ ...base, [flag]: selected, [outcome]: result });
+			assert.equal(res.status === 0, passes, `full=${base.FULL} ${flag}='${selected}' ${result}`);
+		}
 	}
 });

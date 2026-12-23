@@ -9,33 +9,136 @@ decision is an ordinary Rolebook check. It needs `hono` `>=4.12.34 <5`.
 
 Using another framework? The [Express](/docs/express) and [Fastify](/docs/fastify) guides cover
 matching middleware with the same binding contract, and [Next.js](/docs/nextjs) calls `check()` directly
-in route handlers and server actions.
+in route handlers and server actions. Want per-document sharing with Better Auth and SQLite right
+away? Follow the [document-sharing tutorial](/tutorials/document-sharing).
 
-```ts prelude=hono
+<InstallNote>
+  Install `@rolebook/core` and `hono`. The npm package named `rolebook` is an unrelated project, so
+  do not install it.
+</InstallNote>
+
+```sh
+npm install @rolebook/core hono
+```
+
+## Run a complete Hono example
+
+Save this as `app.ts` and run `bun run app.ts` (or `npx tsx app.ts`). It uses in-memory stand-ins
+for your server session and database query so you can verify `401`, `200`, and `403` decisions
+immediately:
+
+```ts
 import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+import { definePolicy, trustedResource, type RoleAssignment } from "@rolebook/core";
 import { createRolebookMiddleware, type RolebookEnv } from "@rolebook/core/middleware/hono";
 
-const app = new Hono<RolebookEnv<typeof policy>>();
+const policy = definePolicy({
+  version: "1",
+  resources: {
+    workspace: { actions: ["read"] },
+    document: { parent: "workspace", actions: ["read", "update"] },
+  },
+  roles: {
+    workspace_admin: {
+      scope: "workspace",
+      rules: [
+        { effect: "allow", permission: "document:read" },
+        { effect: "allow", permission: "document:update" },
+      ],
+    },
+    workspace_member: {
+      scope: "workspace",
+      rules: [
+        { effect: "allow", permission: "document:read" },
+        {
+          effect: "allow",
+          permission: "document:update",
+          where: { fact: "resource.authorId", operator: "equals", value: { fact: "subject.id" } },
+        },
+      ],
+    },
+  },
+});
+
+// Stand-ins for your verified server session and tenant-scoped database query.
+const sessions = new Map<string, { id: string; role: "workspace_admin" | "workspace_member" }>([
+  ["alice", { id: "alice", role: "workspace_admin" }],
+  ["bob", { id: "bob", role: "workspace_member" }],
+]);
+const documents = new Map([
+  ["doc_1", { id: "doc_1", workspaceId: "ws_acme", authorId: "alice", title: "Roadmap" }],
+]);
 
 const middleware = createRolebookMiddleware({
   policy,
-  getBinding: (context) => loadAuthorizationContext(context),
+  getBinding(context) {
+    const token = context.req.header("x-session");
+    const session = token ? sessions.get(token) : undefined;
+    if (!session) return undefined; // 401 Unauthorized
+    const assignments: RoleAssignment<"workspace_admin" | "workspace_member">[] = [
+      {
+        subject: { type: "user", id: session.id },
+        role: session.role,
+        scope: { resource: { type: "workspace", id: "ws_acme" }, appliesTo: "descendants" },
+      },
+    ];
+    return { subject: { type: "user", id: session.id }, assignments };
+  },
 });
 
+function loadDocument(id: string | undefined) {
+  const row = id ? documents.get(id) : undefined;
+  if (!row) throw new HTTPException(404, { message: "Not found" });
+  return trustedResource(
+    { type: "document", id: row.id },
+    [{ type: "workspace", id: row.workspaceId }],
+    { authorId: row.authorId },
+  );
+}
+
+const app = new Hono<RolebookEnv<typeof policy>>();
 app.onError(middleware.onError);
 
 app.get(
-  "/projects/:id",
-  middleware.requirePermission(async (context) => ({
-    permission: "project:read",
-    resource: await loadTrustedProject(context.req.param("id")),
+  "/documents/:id",
+  middleware.requirePermission((context) => ({
+    permission: "document:read",
+    resource: loadDocument(context.req.param("id")),
   })),
   (context) => context.json({ ok: true }),
 );
+
+app.patch(
+  "/documents/:id",
+  middleware.requirePermission((context) => ({
+    permission: "document:update",
+    resource: loadDocument(context.req.param("id")),
+  })),
+  (context) => context.json({ updated: true }),
+);
+
+// Run checks in-process without binding a port:
+console.log("unauthenticated:", (await app.request("/documents/doc_1")).status); // 401
+console.log(
+  "bob read:",
+  (await app.request("/documents/doc_1", { headers: { "x-session": "bob" } })).status,
+); // 200
+console.log(
+  "bob update:",
+  (await app.request("/documents/doc_1", { method: "PATCH", headers: { "x-session": "bob" } }))
+    .status,
+); // 403
+console.log(
+  "alice update:",
+  (await app.request("/documents/doc_1", { method: "PATCH", headers: { "x-session": "alice" } }))
+    .status,
+); // 200
 ```
 
 Parameterize `RolebookEnv` with the policy type so `context.get("authorization")` keeps the policy's
-concrete permission union.
+concrete permission union. For a version that hides document existence behind `404` responses, see
+the [HTTP authorization recipe](/docs/recipes/http-authorization) (`examples/http-hono.ts`).
 
 ## What each piece does
 
@@ -118,10 +221,11 @@ puts there cannot stand in for one.
 
 ## A runnable reference app
 
-The repository's [`examples/sharing-hono-sqlite`](https://github.com/rolebook-authz/rolebook/tree/main/examples/sharing-hono-sqlite)
-app puts this middleware in a small document-sharing server with Better Auth, one local SQLite file
-through `bun:sqlite`, and the [Sharing HTTP API](/docs/http-api) mounted with `@rolebook/server/hono`.
-It runs on Bun from a checkout, on `127.0.0.1` only:
+Follow the [document-sharing tutorial](/tutorials/document-sharing) or run the repository's
+[`examples/sharing-hono-sqlite`](https://github.com/rolebook-authz/rolebook/tree/main/examples/sharing-hono-sqlite)
+app directly. It puts this middleware in a small document-sharing server with Better Auth, one local
+SQLite file through `bun:sqlite`, and the [Sharing HTTP API](/docs/http-api) mounted with
+`@rolebook/server/hono`. It runs on Bun from a checkout, on `127.0.0.1` only:
 
 ```sh
 bun install

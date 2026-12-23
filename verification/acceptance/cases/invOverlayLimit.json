@@ -1,0 +1,410 @@
+{
+	"id": "invOverlayLimit",
+	"title": "approvalLimit is declared only for invoice:approve: a read gives the same result with it absent, 100 or a string, and an approval refuses it absent or as a string",
+	"calls": [
+		{
+			"operation": "check",
+			"request": {
+				"subject": {
+					"type": "user",
+					"id": "u"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "u"
+						},
+						"role": "reviewer",
+						"scope": {
+							"resource": {
+								"type": "workspace",
+								"id": "w"
+							},
+							"appliesTo": "descendants"
+						}
+					}
+				],
+				"context": {
+					"today": "2026-06-15"
+				},
+				"permission": "invoice:read",
+				"resource": {
+					"ref": {
+						"type": "invoice",
+						"id": "d"
+					},
+					"ancestors": [
+						{
+							"type": "workspace",
+							"id": "w"
+						}
+					],
+					"attributes": {
+						"start": "2026-06-01",
+						"end": "2026-06-30",
+						"lines": [
+							{
+								"amount": 40,
+								"approved": true
+							},
+							{
+								"amount": 50,
+								"approved": true
+							}
+						]
+					}
+				},
+				"field": "bank.name"
+			},
+			"result": {
+				"kind": "decision",
+				"decision": {
+					"allowed": true,
+					"code": "ALLOWED",
+					"reason": "An allow rule matched.",
+					"permission": "invoice:read",
+					"matched": {
+						"effect": "allow",
+						"role": "reviewer",
+						"permission": "invoice:read"
+					}
+				},
+				"output": null
+			}
+		},
+		{
+			"operation": "check",
+			"request": {
+				"subject": {
+					"type": "user",
+					"id": "u"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "u"
+						},
+						"role": "reviewer",
+						"scope": {
+							"resource": {
+								"type": "workspace",
+								"id": "w"
+							},
+							"appliesTo": "descendants"
+						}
+					}
+				],
+				"context": {
+					"today": "2026-06-15",
+					"approvalLimit": 100
+				},
+				"permission": "invoice:read",
+				"resource": {
+					"ref": {
+						"type": "invoice",
+						"id": "d"
+					},
+					"ancestors": [
+						{
+							"type": "workspace",
+							"id": "w"
+						}
+					],
+					"attributes": {
+						"start": "2026-06-01",
+						"end": "2026-06-30",
+						"lines": [
+							{
+								"amount": 40,
+								"approved": true
+							},
+							{
+								"amount": 50,
+								"approved": true
+							}
+						]
+					}
+				},
+				"field": "bank.name"
+			},
+			"result": {
+				"kind": "decision",
+				"decision": {
+					"allowed": true,
+					"code": "ALLOWED",
+					"reason": "An allow rule matched.",
+					"permission": "invoice:read",
+					"matched": {
+						"effect": "allow",
+						"role": "reviewer",
+						"permission": "invoice:read"
+					}
+				},
+				"output": null
+			}
+		},
+		{
+			"operation": "check",
+			"request": {
+				"subject": {
+					"type": "user",
+					"id": "u"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "u"
+						},
+						"role": "reviewer",
+						"scope": {
+							"resource": {
+								"type": "workspace",
+								"id": "w"
+							},
+							"appliesTo": "descendants"
+						}
+					}
+				],
+				"context": {
+					"today": "2026-06-15",
+					"approvalLimit": "100"
+				},
+				"permission": "invoice:read",
+				"resource": {
+					"ref": {
+						"type": "invoice",
+						"id": "d"
+					},
+					"ancestors": [
+						{
+							"type": "workspace",
+							"id": "w"
+						}
+					],
+					"attributes": {
+						"start": "2026-06-01",
+						"end": "2026-06-30",
+						"lines": [
+							{
+								"amount": 40,
+								"approved": true
+							},
+							{
+								"amount": 50,
+								"approved": true
+							}
+						]
+					}
+				},
+				"field": "bank.name"
+			},
+			"result": {
+				"kind": "decision",
+				"decision": {
+					"allowed": true,
+					"code": "ALLOWED",
+					"reason": "An allow rule matched.",
+					"permission": "invoice:read",
+					"matched": {
+						"effect": "allow",
+						"role": "reviewer",
+						"permission": "invoice:read"
+					}
+				},
+				"output": null
+			}
+		},
+		{
+			"operation": "project",
+			"request": {
+				"subject": {
+					"type": "user",
+					"id": "u"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "u"
+						},
+						"role": "reviewer",
+						"scope": {
+							"resource": {
+								"type": "workspace",
+								"id": "w"
+							},
+							"appliesTo": "descendants"
+						}
+					}
+				],
+				"context": {
+					"today": "2026-06-15"
+				},
+				"permission": "invoice:read",
+				"resource": {
+					"ref": {
+						"type": "invoice",
+						"id": "d"
+					},
+					"ancestors": [
+						{
+							"type": "workspace",
+							"id": "w"
+						}
+					],
+					"attributes": {
+						"start": "2026-06-01",
+						"end": "2026-06-30",
+						"lines": [
+							{
+								"amount": 40,
+								"approved": true
+							},
+							{
+								"amount": 50,
+								"approved": true
+							}
+						]
+					}
+				}
+			},
+			"record": {
+				"bank": {
+					"iban": "placeholder-iban",
+					"name": "placeholder-bank"
+				}
+			},
+			"result": {
+				"projected": {
+					"bank": {
+						"name": "placeholder-bank"
+					}
+				}
+			}
+		},
+		{
+			"operation": "check",
+			"request": {
+				"subject": {
+					"type": "user",
+					"id": "u"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "u"
+						},
+						"role": "reviewer",
+						"scope": {
+							"resource": {
+								"type": "workspace",
+								"id": "w"
+							},
+							"appliesTo": "descendants"
+						}
+					}
+				],
+				"context": {
+					"today": "2026-06-15"
+				},
+				"permission": "invoice:approve",
+				"resource": {
+					"ref": {
+						"type": "invoice",
+						"id": "d"
+					},
+					"ancestors": [
+						{
+							"type": "workspace",
+							"id": "w"
+						}
+					],
+					"attributes": {
+						"start": "2026-06-01",
+						"end": "2026-06-30",
+						"lines": [
+							{
+								"amount": 40,
+								"approved": true
+							},
+							{
+								"amount": 50,
+								"approved": true
+							}
+						]
+					}
+				}
+			},
+			"result": {
+				"kind": "refused",
+				"code": "FACTS_INVALID",
+				"reason": "INVALID_DATA"
+			}
+		},
+		{
+			"operation": "check",
+			"request": {
+				"subject": {
+					"type": "user",
+					"id": "u"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "u"
+						},
+						"role": "reviewer",
+						"scope": {
+							"resource": {
+								"type": "workspace",
+								"id": "w"
+							},
+							"appliesTo": "descendants"
+						}
+					}
+				],
+				"context": {
+					"today": "2026-06-15",
+					"approvalLimit": "100"
+				},
+				"permission": "invoice:approve",
+				"resource": {
+					"ref": {
+						"type": "invoice",
+						"id": "d"
+					},
+					"ancestors": [
+						{
+							"type": "workspace",
+							"id": "w"
+						}
+					],
+					"attributes": {
+						"start": "2026-06-01",
+						"end": "2026-06-30",
+						"lines": [
+							{
+								"amount": 40,
+								"approved": true
+							},
+							{
+								"amount": 50,
+								"approved": true
+							}
+						]
+					}
+				}
+			},
+			"result": {
+				"kind": "refused",
+				"code": "FACTS_INVALID",
+				"reason": "INVALID_DATA"
+			}
+		}
+	]
+}

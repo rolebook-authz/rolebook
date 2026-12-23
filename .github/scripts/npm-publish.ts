@@ -17,6 +17,7 @@ export interface PlannedRelease {
 	readonly oldVersion: string;
 	readonly newVersion: string;
 	readonly initial?: boolean;
+	readonly changesetIds?: readonly string[];
 }
 
 export interface ReleaseArtifact {

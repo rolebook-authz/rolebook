@@ -28,6 +28,7 @@ import {
 	redact,
 	renderJson,
 	renderMarkdown,
+	strictRow,
 	SUITES,
 } from "../../.github/scripts/rolebook-baseline";
 
@@ -100,6 +101,33 @@ const required = expected.filter((e) => e.configuration.applicability === "requi
 const all = required.map((e) => passing(e));
 const inputs = (records: readonly BaselineRecord[]): RecordInput[] =>
 	records.map((r, i) => ({ origin: `synthetic.jsonl:${i + 1}`, text: JSON.stringify(r) }));
+/**
+ * The committed manifest has no pending case. This copy makes GF/strict-executed one, so that the
+ * tests below still prove what a pending row may not do.
+ */
+const PENDING_REASON = "unexecuted: synthetic pending case";
+const withPending = expectedKeys(
+	MANIFEST.map((suite) =>
+		suite.suite === "GF"
+			? {
+					...suite,
+					cases: suite.cases.map((c) =>
+						c.fixture === "GF/strict-executed" ? { ...c, pending: PENDING_REASON } : c,
+					),
+				}
+			: suite,
+	),
+);
+const mergePending = (changes: Partial<BaselineRecord> = {}) =>
+	mergeRows(
+		withPending,
+		inputs(
+			withPending
+				.filter((e) => e.configuration.applicability === "required")
+				.map((e) => passing(e, e.spec.pending === null ? {} : changes)),
+		),
+		{ commit },
+	);
 const merge = (records: readonly BaselineRecord[], extra: readonly RecordInput[] = []) =>
 	mergeRows(expected, [...inputs(records), ...extra], { commit });
 const row = (m: Matrix, suite: string, configuration: string, fixture: string, seed = 0) => {
@@ -187,8 +215,7 @@ describe("manifest", () => {
 			const pin = JSON.stringify(POSTGRES_IMAGES[major]);
 			expect(pin).toMatch(new RegExp(`^"postgres:${major}-alpine@sha256:[0-9a-f]{64}"$`));
 		}
-		const strict = MANIFEST.find((s) => s.suite === "GF")?.cases.find((c) => c.pending !== null);
-		expect(strict?.pending).toContain("unexecuted");
+		expect(MANIFEST.flatMap((s) => s.cases).filter((c) => c.pending !== null)).toEqual([]);
 		for (const suite of MANIFEST)
 			for (const c of suite.configurations)
 				if (c.applicability !== "required") expect(c.reason ?? "").not.toBe("");
@@ -280,15 +307,15 @@ describe("merge", () => {
 		expect(m.problems).toEqual([]);
 		expect(m.complete).toBe(true);
 		expect(m.counts).toEqual({
-			passed: 346,
+			passed: 347,
 			failed: 0,
-			unrun: 1,
+			unrun: 0,
 			"documented-only": 25,
 			unsupported: 40,
 		});
 		expect(row(m, "GF", "default", "GF/strict-executed")).toMatchObject({
-			applicability: "pending",
-			status: "unrun",
+			applicability: "required",
+			status: "passed",
 		});
 		expect(row(m, "resume", "postgresql", "resume/staged-change")).toMatchObject({
 			status: "documented-only",
@@ -397,7 +424,7 @@ describe("merge", () => {
 		expect(m.problems).toEqual([
 			`${listed.suite.suite} ${listed.configuration.name} ${listed.spec.fixture}#0: record for a documented-only configuration`,
 		]);
-		expect(m.rows.filter((r) => r.status === "passed")).toHaveLength(346);
+		expect(m.rows.filter((r) => r.status === "passed")).toHaveLength(347);
 	});
 
 	test("a wrong revision, a dirty tree or a stale digest is rejected and stays unrun", () => {
@@ -422,7 +449,7 @@ describe("merge", () => {
 		expect(row(m, "G0", "default", "G0/fixtures").reason).toContain("stale fixture digest");
 		expect(row(m, "GR", "pg13", "GR/tests").reason).toContain("rejected: expected");
 		expect(m.problems).toHaveLength(4);
-		expect(m.counts.passed).toBe(342);
+		expect(m.counts.passed).toBe(343);
 	});
 
 	test("malformed lines are reported by origin and never become rows", () => {
@@ -445,7 +472,7 @@ describe("merge", () => {
 		expect(row(m, "G0", "default", "G0/fixtures").status).toBe("unrun");
 	});
 
-	test("a skipped required suite stays unrun and the pending strict case cannot pass", () => {
+	test("a skipped required suite stays unrun", () => {
 		const m = merge(
 			replace("GR", "pg15", "GR/contacts/reverse", {
 				status: "unrun",
@@ -453,24 +480,59 @@ describe("merge", () => {
 				attempts: 0,
 				results: { passed: 0, failed: 0, unrun: 1 },
 				actual: "skipped",
-			}).map((r) =>
-				r.fixture === "GF/strict-executed"
-					? {
-							...r,
-							status: "passed" as const,
-							reason: null,
-							attempts: 1,
-							results: { passed: 1, failed: 0, unrun: 0 },
-						}
-					: r,
-			),
+			}),
 		);
 		expect(row(m, "GR", "pg15", "GR/contacts/reverse")).toMatchObject({
 			status: "unrun",
 			reason: "required test skipped",
 		});
 		expect(group(m, "GR", "pg15").state).toBe("incomplete");
-		expect(row(m, "GF", "default", "GF/strict-executed").status).toBe("failed");
+	});
+
+	test("a pending case stays unrun beside a complete set, and cannot pass", () => {
+		const complete = mergePending();
+		expect(complete.problems).toEqual([]);
+		expect(complete.complete).toBe(true);
+		expect(complete.counts).toMatchObject({ passed: 346, failed: 0, unrun: 1 });
+		expect(row(complete, "GF", "default", "GF/strict-executed")).toMatchObject({
+			applicability: "pending",
+			status: "unrun",
+			reason: PENDING_REASON,
+		});
+		const claimed = mergePending({
+			status: "passed",
+			reason: null,
+			attempts: 1,
+			results: { passed: 1, failed: 0, unrun: 0 },
+		});
+		expect(row(claimed, "GF", "default", "GF/strict-executed").status).toBe("failed");
+	});
+
+	test("a missing, partial or falsely successful strict execution fails its row", () => {
+		const counts = { baseline: 75, expectedCore: 45, expectedRefusal: 30, strictExecuted: 75 };
+		const missing = merge(all.filter((r) => r.fixture !== "GF/strict-executed"));
+		expect(missing.complete).toBe(false);
+		expect(group(missing, "GF", "default")).toMatchObject({ state: "incomplete", passed: 1 });
+		expect(row(missing, "GF", "default", "GF/strict-executed")).toMatchObject({
+			applicability: "required",
+			status: "unrun",
+			reason: "no record: the job or its artifact is missing",
+		});
+		for (const claim of [
+			{ actual: null },
+			{ actual: { ...counts, strictExecuted: 0 } },
+			{ actual: { ...counts, strictExecuted: 74 } },
+			{ actual: { ...counts, expectedCore: 46, expectedRefusal: 29 } },
+			{ actual: { strictExecuted: 75 } },
+			{ attempts: 0 },
+			{ results: { passed: 0, failed: 0, unrun: 1 } },
+		]) {
+			const m = merge(replace("GF", "default", "GF/strict-executed", claim));
+			expect(m.complete).toBe(false);
+			expect(m.problems).toHaveLength(1);
+			expect(row(m, "GF", "default", "GF/strict-executed").status).toBe("failed");
+			expect(row(m, "GF", "default", "GF/strict-cases").status).toBe("passed");
+		}
 	});
 
 	test("each database run must keep its collation distinct from the C reference", () => {
@@ -621,7 +683,7 @@ describe("incomplete evidence", () => {
 				const matrix = JSON.parse(
 					readFileSync(join(dir, "baseline-report", "matrix.json"), "utf8"),
 				);
-				expect(matrix.counts.passed).toBe(outcome === "success" ? 346 : 0);
+				expect(matrix.counts.passed).toBe(outcome === "success" ? 347 : 0);
 			}
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
@@ -709,8 +771,28 @@ describe("incomplete evidence", () => {
 		expect(local.complete).toBe(true);
 	});
 
-	test("no setup failure counts as an attempt, including the pending compiler", () => {
-		for (const c of suiteSpec("GF").cases) {
+	test("the strict runner must exit 0 and report all 75 executions", () => {
+		const spec = suiteSpec("GF").cases.find((c) => c.fixture === "GF/strict-executed");
+		if (!spec) throw Error("missing strict case");
+		const judged = (exitCode: number, counts: unknown) =>
+			strictRow(spec, "strict-executed", { exitCode, output: JSON.stringify(counts) })[1];
+		const counts = { baseline: 75, expectedCore: 45, expectedRefusal: 30, strictExecuted: 75 };
+		expect(judged(0, counts)).toMatchObject({ status: "passed", attempts: 1, actual: counts });
+		for (const partial of [{ ...counts, strictExecuted: 74 }, { ...counts, strictExecuted: 0 }, ""])
+			expect(judged(0, partial)).toMatchObject({
+				status: "failed",
+				reason: "observation differs from the expected values",
+			});
+		expect(judged(1, counts)).toMatchObject({
+			status: "failed",
+			reason: "strict-executed runner exited 1",
+		});
+	});
+
+	test("no setup failure counts as an attempt, including a pending case", () => {
+		const cases = withPending.filter((e) => e.suite.suite === "GF").map((e) => e.spec);
+		expect(cases.map((c) => c.pending)).toEqual([null, PENDING_REASON]);
+		for (const c of cases) {
 			expect(blockedOutcome(c, "build failed")).toEqual({
 				status: "unrun",
 				actual: null,
@@ -844,17 +926,15 @@ describe("evidence consistency", () => {
 	});
 
 	test("a pending record cannot claim an execution, a result or a refusal", () => {
-		const pending = (changes: Partial<BaselineRecord>) =>
-			merge(replace("GF", "default", "GF/strict-executed", changes));
 		for (const changes of [
 			{ attempts: 1 },
 			{ results: { passed: 75, failed: 0, unrun: 0 } },
 			{ results: { passed: 0, failed: 1, unrun: 0 } },
 			{ actual: { strictExecuted: 75 } },
-			{ actual: { strictExecuted: 0, extra: true } },
+			{ actual: { strictExecuted: 0 } },
 			{ refusalCode: "UNAVAILABLE" },
 		]) {
-			const matrix = pending(changes);
+			const matrix = mergePending(changes);
 			expect(matrix.complete).toBe(false);
 			expect(matrix.problems).toHaveLength(1);
 			expect(group(matrix, "GF", "default").state).toBe("failed");
@@ -863,7 +943,7 @@ describe("evidence consistency", () => {
 				actual: null,
 			});
 		}
-		expect(pending({ actual: { strictExecuted: 0 } }).complete).toBe(true);
+		expect(mergePending({ actual: null }).complete).toBe(true);
 	});
 });
 

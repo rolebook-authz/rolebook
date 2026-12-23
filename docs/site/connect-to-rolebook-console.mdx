@@ -55,9 +55,9 @@ own Sharing instance, in your database. Your database stays the only place where
   state:
   - `committed`: Sharing committed it. The exact envelope that delivered it gets its original
     `APPLIED` result again only if that result was cached: from the same process, within the
-    10-minute dedup window. Any other delivery (another envelope, another instance, after a restart,
-    later, or after a first delivery that timed out and whose commit was recorded late), before or
-    after its expiry, gets `ALREADY_APPLIED`.
+    10-minute dedup window and without a `stop()` or `start()` in between. Any other delivery (another
+    envelope, another instance, after a restart, later, or after a first delivery that timed out and
+    whose commit was recorded late), before or after its expiry, gets `ALREADY_APPLIED`.
   - `refused`: Sharing refused the one call, or the call rolled back because a change with a higher
     sequence committed first (`STALE`); every later delivery gets the same refusal. A refusal
     code the wire cannot carry is answered `INTERNAL` with that code as its message and is final
@@ -117,12 +117,16 @@ own Sharing instance, in your database. Your database stays the only place where
   with the same reason, and the admission is started elsewhere or expires. With
   `exportInvitationTokens: true` the first result carries the token with `delivery: "not_configured"`
   so the console can hand it to the recipient. A token is sent only while the clock is valid and the
-  command's signed window is open; otherwise the result goes without it. If no open connection
-  accepted that result, the connector keeps it in memory until that deadline. A redelivery receives it
-  after `isTenantEnabled` is asked again and the deadline checked again: a refusal drops the token, a
-  failing check keeps it for a later try. `stop()` drops every kept token, and so does a restart. A
-  redelivery of a committed change after its tenant was disabled answers `TENANT_NOT_ENABLED`, by
-  design.
+  command's signed window is open; otherwise the result goes without it. A result is sent only on the
+  current connection, never on one that was stopped or replaced. If no open connection accepted that
+  result, the connector keeps it in memory until that deadline. A redelivery receives it after
+  `isTenantEnabled` is asked again and the deadline checked again: a refusal drops the token, a failing
+  check keeps it for a later try. A close by itself does not discard a kept token, but a tenant check
+  still pending at that moment drops it if it refuses access. Otherwise a kept token can be redelivered
+  after an ordinary reconnect, subject to its deadline. `stop()` and the next `start()` you call forget
+  every remembered result and token, so a redelivery after them gets the receipt without the token. A
+  change that finishes after `stop()`, or after the connector halted, keeps no token. A redelivery of a
+  committed change after its tenant was disabled answers `TENANT_NOT_ENABLED`, by design.
 - **It answers explain only when you enable inspection.** `access.explain` is advertised only when you
   pass `inspection: true` and your Sharing instance was created with an `inspection` configuration. It
   runs `TenantSharing.explain` as the console principal, so it needs the resource's configured inspect
@@ -319,12 +323,22 @@ For the same situations as a table of what happens and what to do, see
 - **Console unreachable or disconnected.** Local sharing keeps working: your application's own reads
   and writes do not go through the connector. The connector reconnects after a random delay of up to
   1 second, a bound that doubles with each failed attempt to at most 60 seconds, and resets it after a
-  connection that stayed up for a minute. A connection on which the console sends nothing for 60
-  seconds is closed and reopened. While disconnected, no command reaches the connector, so nothing is
-  applied. A command that arrives after its expiry is refused `COMMAND_EXPIRED`, except that a
-  delivery of a change can still read that change's recorded outcome.
+  connection that stayed up for a minute. If the `random` option throws or returns a value outside 0
+  to 1, the connector still reconnects, after the longest delay of that attempt. `stop()` ends
+  reconnection, also when a `disconnected` listener or your `random` or `clock` option calls it, and
+  a later `start()` opens one new connection. When one of those options calls it as a connection
+  closes, no `disconnected` event is emitted for the cancelled retry. If your `WebSocket` constructor
+  stops or restarts the connector, the interrupted `start()` rejects with `Connection failed`. A
+  replacement started by that constructor continues independently. A connection on which the console
+  sends nothing for 60 seconds is closed and reopened.
+  While disconnected, no command reaches the connector, so nothing is applied. A command that was
+  received but not yet acknowledged when its connection closed, or began to close, is not started;
+  the console delivers it again. One already acknowledged finishes, and `stop()` waits for it. A
+  command that arrives after its expiry is refused `COMMAND_EXPIRED`, except that a delivery of a
+  change can still read that change's recorded outcome.
 - **Refused connection.** After an authentication, environment, replacement or protocol-version
-  refusal (close codes 4401, 4403, 4409, 4426) the connector stops reconnecting and emits `halted`.
+  refusal (close codes 4401, 4403, 4409, 4426) the connector stops reconnecting and sweeping, and emits
+  `disconnected` and then `halted`, also when a `disconnected` listener has called `start()` again.
   It also stops, emitting `halted` with code 4400, when no `hello` fits the 1 MiB frame limit even
   without custom-role revisions (an oversized application schema), since the console would refuse
   every attempt.
@@ -367,9 +381,11 @@ For the same situations as a table of what happens and what to do, see
   that times out or loses such a race. A tenant check that throws otherwise answers `INTERNAL`,
   retryable.
 - **Duplicate envelopes.** Envelope IDs are remembered for 10 minutes, reads and changes apart. Reads
-  are capped at 4096 entries, oldest first; changes are never forgotten inside that window, and a
-  change that would exceed 4096 entries answers `BUSY`. `hello` reports custom-role revisions only for
-  tenants `isTenantEnabled` allows.
+  are capped at 4096 entries, oldest first. Changes are kept for the whole window unless you call
+  `stop()` or `start()`, which forget every remembered result; a redelivery of a committed change
+  after that is answered from the durable record (`ALREADY_APPLIED`). A change that would exceed 4096
+  entries answers `BUSY`. `hello` reports custom-role revisions only for tenants `isTenantEnabled`
+  allows.
 - **What `hello` reports.** `hello` reports the console's policy as active only while Sharing still
   runs the policy it was published as: after a local publish it reports none, and a repeat of that
   `policy.activate` answers `STALE` (`POLICY_CHANGED`). A tenant's custom-role set is reported only while
@@ -442,7 +458,12 @@ What the connector cannot rule out, and what it does instead. None of these ever
   the stored roles.
 - **Audit quarantine is permanent.** An audit event that names a tenant `isTenantEnabled` refused when
   it was checked, at collection or again at send, is quarantined and is not sent if the tenant is
-  enabled later.
+  enabled later. An event `toEvent` mapped to a malformed value or to another event's ID is
+  quarantined too, and is not sent after you correct the mapping unless you requeue it in the outbox.
+- **A rejected audit batch delays the ones behind it.** After a nack the connector claims no audit
+  events, of any tenant, until its [backoff](#when-the-console-rejects-a-batch) ends. While one event
+  is rejected in every claim, the delay grows to its ceiling, and all tenants then share one claim of
+  at most `batchSize` events (32 at most) every 150,000 to 300,000 ms.
 
 ## Audit copies
 
@@ -480,12 +501,16 @@ const audit: ConsoleAuditOptions = {
 ```
 
 - Only the primary connection sends audit batches, one at a time. Rows are acknowledged in the outbox
-  only after the console's `audit.ack`. A nack retries them; a disconnect or timeout leaves them for
+  only after the console's `audit.ack`. A nack retries them
+  [after a backoff](#when-the-console-rejects-a-batch); a disconnect or timeout leaves them for
   replay after the lease expires.
 - Delivery is at least once. The event ID is the outbox event ID, so a redelivered event has the same
   ID and the console deduplicates on it.
 - An event your mapping returns `undefined` for is quarantined with the reason
   `Not a console audit event`, visible in `inspectDeadLetters`, and never sent.
+- An event your mapping returns a malformed value for, or a value whose `id` is not the outbox
+  `eventId`, is quarantined with the reason `Invalid console audit event` and never sent. The events
+  after it are delivered. A mapping that throws leaves the event for a later attempt.
 - The outbox must be created with the connector's environment ID. An event from another environment
   is left pending: neither mapped, sent nor quarantined.
 - The lease is measured from before the claim. A batch is not sent once less than a quarter of the
@@ -502,6 +527,41 @@ const audit: ConsoleAuditOptions = {
 - Sharing's own membership changes write their audit rows to the sharing audit table, not to the
   outbox, so a console grant is not copied by this path unless your application also records it in
   the outbox.
+
+### When the console rejects a batch
+
+A nack never removes an event: the batch's events stay pending in the outbox and are sent again after
+a delay.
+
+- The first delay is random between 500 and 1,000 ms. Its bounds double each time a claim ends with at
+  least one nack, up to 150,000 to 300,000 ms: several nacks for batches of the same claim count once,
+  and the bounds return to the start only after a claim in which the console acknowledged a batch and
+  rejected none.
+- While a continuously rejected event is in every claim, the delay reaches that ceiling and stays
+  there. All tenants then share one claim of at most `batchSize` events every 150,000 to 300,000 ms.
+  `batchSize` is 32 by default and at most; a smaller value lowers this throughput further.
+- For audit retries, a `random` option that throws or returns a value outside 0 to 1 gives the longest
+  wait of the step: 1,000 ms at first, 300,000 ms at the ceiling.
+- Sending resumes shortly after the delay, whatever `pollMs` is. Polling never sends sooner. A
+  reconnect does not shorten the delay.
+- Batches already claimed for other tenants are still sent, one at a time, before the delay takes
+  effect. An `audit.ack` for one of them does not end the delay.
+- After a `not_primary` nack the connector also stops sending audit batches until the console confirms
+  that this connection is primary, in `hello.ok` or a `primary` frame.
+
+Each nack emits an `audit` event with `acknowledged: false`, the number of events, and the console's
+`reason`, `not_primary` or `invalid`. It names no event, tenant or batch. Repeated `invalid` events mean
+the console does not accept something your mapping sends:
+
+```ts
+import type { ConsoleConnector } from "@rolebook/connector";
+
+declare const connector: ConsoleConnector;
+
+connector.events.on("audit", ({ sent, acknowledged, reason }) => {
+  if (!acknowledged) console.warn("Audit batch rejected", { sent, reason });
+});
+```
 
 ## Guardrails
 
@@ -839,6 +899,12 @@ const UNMAPPED_AUDIT_REASON = "Not a console audit event";
 const DISABLED_TENANT_AUDIT_REASON = "Tenant not enabled for the console";
 ```
 
+### `INVALID_AUDIT_REASON`
+
+```ts api="@rolebook/connector"
+const INVALID_AUDIT_REASON = "Invalid console audit event";
+```
+
 ### `MAX_PENDING_COMMANDS`
 
 ```ts api="@rolebook/connector"
@@ -885,6 +951,7 @@ type ConsoleConnectorEvent = {
   readonly type: "audit";
   readonly sent: number;
   readonly acknowledged: boolean;
+  readonly reason?: "not_primary" | "invalid";
 } | {
   readonly type: "frame_rejected";
   readonly reason: "malformed" | "oversized" | "overloaded";

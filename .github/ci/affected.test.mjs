@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
@@ -494,6 +495,210 @@ test("Sharing PostgreSQL selections run in the sharded workspace jobs", () => {
 	assert.equal(query.g6, false);
 	assert.equal(query.g15, true);
 	assert.equal(query.postgres, true);
+});
+
+test("the ROLEBOOK-184 experiment runs for every file it depends on, and not for Sharing changes", () => {
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+	const manifests = {};
+	for (const [folder, config] of Object.entries(policy.components))
+		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
+	const directory = "experiments/rolebook-184";
+	const manifest = "packages/sharing-testkit/fixtures/decision-contract-v1/manifest.json";
+	const patched = [
+		"src/internal/derived-authorizer.ts",
+		"src/internal/derived-point.ts",
+		"src/internal/derived-values.ts",
+		"tests/v4-derived-point.test.ts",
+	];
+	// The experiment may use Core but not edit it: the patch creates these files and does nothing else.
+	const assertOnlyCreates = (patch) => {
+		// Git reads the whole patch, including a hunk without a `diff --git` line.
+		const report = (...flags) =>
+			execFileSync("git", ["apply", ...flags, patch], { encoding: "utf8" });
+		const files = report("--numstat", "-z").split("\0");
+		assert.equal(files.pop(), "");
+		assert.deepEqual(files.map((line) => line.replace(/^\d+\t0\t/, "")).sort(), patched);
+		assert.deepEqual(
+			report("--summary").trimEnd().split("\n").sort(),
+			patched.map((path) => ` create mode 100644 ${path}`),
+		);
+		for (const path of patched) assert.equal(existsSync(path), false, `the patch edits ${path}`);
+	};
+	assertOnlyCreates(`${directory}/derived-point.patch`);
+	const scratch = mkdtempSync(join(tmpdir(), "rolebook-patch-"));
+	try {
+		const [first, second, third] = readFileSync("src/authoring.ts", "utf8").split("\n");
+		const edited = join(scratch, "edited.patch");
+		const hunk = [
+			"--- a/src/authoring.ts",
+			"+++ b/src/authoring.ts",
+			"@@ -1,3 +1,4 @@",
+			"+// review marker",
+			` ${first}`,
+			` ${second}`,
+			` ${third}`,
+			"",
+		].join("\n");
+		writeFileSync(edited, readFileSync(`${directory}/derived-point.patch`, "utf8") + hunk);
+		execFileSync("git", ["apply", "--check", edited]);
+		assert.throws(() => assertOnlyCreates(edited), { code: "ERR_ASSERTION" });
+	} finally {
+		rmSync(scratch, { recursive: true, force: true });
+	}
+	const { core } = JSON.parse(readFileSync(manifest, "utf8"));
+	assert.ok(core.sourceFiles.length > 0);
+	for (const path of [
+		`${directory}/derived-point.patch`,
+		`${directory}/reproduce.ts`,
+		`${directory}/README.md`,
+		"experiments/reproducer.ts",
+		...patched,
+		...core.sourceFiles.map((file) => file.path),
+		"tests/rolebook-baseline/strict-cases.mjs",
+		"tests/rolebook-baseline/strict-cases.json",
+		"packages/sharing-testkit/prototypes/decision-contract/generate.ts",
+		"package.json",
+		"bun.lock",
+		"bunfig.toml",
+		"tsconfig.build.json",
+		".github/workflows/ci.yml",
+		".github/scripts/runtime-check.ts",
+	])
+		assert.equal(select([path], policy, manifests).experiment_184, true, path);
+	assert.equal(select(null, policy, manifests).experiment_184, true);
+
+	// Its own job lints, type-checks and reproduces it. An experiments-only change needs no other
+	// job than the three experiments.
+	const only = select([`${directory}/reproduce.ts`], policy, manifests);
+	assert.deepEqual(only.selected, ["experiments"]);
+	assert.equal(only.paths, "experiments");
+	const selectedGroups = Object.keys(policy.groups).filter((group) => only[group]);
+	assert.deepEqual(selectedGroups, ["experiment_184", "experiment_206", "experiment_230"]);
+
+	// Every Sharing change selects sharing-testkit as a dependent. Only its own files count here.
+	for (const path of [
+		"packages/sharing/src/index.ts",
+		"packages/sharing-sqlite/src/index.ts",
+		"packages/sharing-postgres/src/index.ts",
+		"docs/MAINTAINING.md",
+	])
+		assert.equal(select([path], policy, manifests).experiment_184, false, path);
+	const testkit = select([manifest], policy, manifests);
+	assert.ok(testkit.selected.includes("packages/sharing-testkit"));
+	assert.equal(testkit.g8, true);
+
+	const workflow = readFileSync(new URL("../workflows/ci.yml", import.meta.url), "utf8");
+	assert.match(
+		workflow,
+		/\n {6}experiment_184: \$\{\{ steps\.scope\.outputs\.experiment_184 \}\}\n/,
+	);
+	const job = workflow.slice(
+		workflow.indexOf("\n  experiment-184:\n"),
+		workflow.indexOf("\n  # Applies the unpublished ROLEBOOK-206 patch"),
+	);
+	assert.match(job, /\n {4}if: \$\{\{ needs\.affected\.outputs\.experiment_184 == 'true' \}\}\n/);
+	assert.match(job, /oxlint --deny-warnings --report-unused-disable-directives experiments\n/);
+	assert.match(job, /oxfmt --check experiments\n/);
+	assert.match(job, /bun run typecheck:tests\n/);
+	assert.match(job, /run: bun experiments\/rolebook-184\/reproduce\.ts$/);
+	const runtimes = workflow.slice(workflow.indexOf("\n  runtimes:\n"));
+	assert.ok(runtimes.includes(`selected != '${JSON.stringify(only.selected)}' }}`));
+	const gate = workflow.slice(workflow.indexOf("\n  ci-ok:\n"));
+	assert.match(gate, /\n {4}- experiment-184\n/);
+});
+
+test("typed policy acceptance fixtures select the core tests and the format check", () => {
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+	const manifests = {};
+	for (const [folder, config] of Object.entries(policy.components))
+		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
+	for (const path of [
+		"verification/acceptance/invoice.json",
+		"verification/acceptance/cases/inv90.json",
+		"verification/acceptance/vectors/enabled/program.json",
+		"verification/acceptance/README.md",
+		"tests/v4-typed-fixtures.test.ts",
+	]) {
+		const scope = select([path], policy, manifests);
+		assert.equal(scope.full, false, path);
+		// g6 runs tests/v4-*.test.ts; paths are what oxlint and oxfmt read.
+		assert.equal(scope.g6, true, path);
+		assert.ok(scope.paths.split(" ").includes("verification"), path);
+	}
+});
+
+test("the ROLEBOOK-206 experiment runs on PostgreSQL for every file its patch touches", () => {
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+	const manifests = {};
+	for (const [folder, config] of Object.entries(policy.components))
+		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
+	const patch = readFileSync("experiments/rolebook-206/prepared-catalog.patch", "utf8");
+	const patched = [...patch.matchAll(/^diff --git a\/(\S+) b\/\S+$/gm)].map((match) => match[1]);
+	assert.ok(patched.includes("packages/query-postgres/src/catalog.ts"));
+	for (const path of [...patched, "experiments/rolebook-206/reproduce.ts", "src/index.ts"])
+		assert.equal(select([path], policy, manifests).experiment_206, true, path);
+	assert.equal(select(null, policy, manifests).experiment_206, true);
+	for (const path of ["packages/sharing/src/index.ts", "docs/MAINTAINING.md"])
+		assert.equal(select([path], policy, manifests).experiment_206, false, path);
+
+	const workflow = readFileSync(new URL("../workflows/ci.yml", import.meta.url), "utf8");
+	assert.match(
+		workflow,
+		/\n {6}experiment_206: \$\{\{ steps\.scope\.outputs\.experiment_206 \}\}\n/,
+	);
+	const job = workflow.slice(
+		workflow.indexOf("\n  experiment-206:\n"),
+		workflow.indexOf("\n  # Checks the committed ROLEBOOK-230 records"),
+	);
+	assert.match(job, /\n {4}if: \$\{\{ needs\.affected\.outputs\.experiment_206 == 'true' \}\}\n/);
+	assert.match(job, /\n {8}image: postgres:18-alpine@sha256:/);
+	assert.match(job, /run: bun experiments\/rolebook-206\/reproduce\.ts$/);
+	const gate = workflow.slice(workflow.indexOf("\n  ci-ok:\n"));
+	assert.match(gate, /\n {4}- experiment-206\n/);
+});
+
+test("the ROLEBOOK-230 experiment runs on PostgreSQL for every file its patch touches", () => {
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+	const manifests = {};
+	for (const [folder, config] of Object.entries(policy.components))
+		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
+	const patch = readFileSync("experiments/rolebook-230/catalog-access.patch", "utf8");
+	const patched = [...patch.matchAll(/^diff --git a\/(\S+) b\/\S+$/gm)].map((match) => match[1]);
+	assert.ok(patched.includes("packages/query-postgres/src/catalog.ts"));
+	for (const path of [
+		...patched,
+		"experiments/rolebook-230/reproduce.ts",
+		"experiments/rolebook-230/plan.ts",
+		"experiments/rolebook-230/README.md",
+		"experiments/rolebook-230/evidence.ts",
+		"experiments/rolebook-230/evidence.test.ts",
+		"experiments/rolebook-230/evidence.json",
+		"experiments/rolebook-230/evidence.log",
+		"experiments/rolebook-230/profile.json",
+		"experiments/rolebook-230/profile.log",
+		"experiments/rolebook-206/prepared-catalog.patch",
+		"src/index.ts",
+	])
+		assert.equal(select([path], policy, manifests).experiment_230, true, path);
+	assert.equal(select(null, policy, manifests).experiment_230, true);
+	for (const path of ["packages/sharing/src/index.ts", "docs/MAINTAINING.md"])
+		assert.equal(select([path], policy, manifests).experiment_230, false, path);
+
+	const workflow = readFileSync(new URL("../workflows/ci.yml", import.meta.url), "utf8");
+	assert.match(
+		workflow,
+		/\n {6}experiment_230: \$\{\{ steps\.scope\.outputs\.experiment_230 \}\}\n/,
+	);
+	const job = workflow.slice(
+		workflow.indexOf("\n  experiment-230:\n"),
+		workflow.indexOf("\n  verify:\n"),
+	);
+	assert.match(job, /\n {4}if: \$\{\{ needs\.affected\.outputs\.experiment_230 == 'true' \}\}\n/);
+	assert.match(job, /\n {8}image: postgres:18-alpine@sha256:/);
+	assert.match(job, /run: bun experiments\/rolebook-230\/reproduce\.ts$/);
+	assert.match(job, /ROLEBOOK_POSTGRES_MAINTENANCE_URL=postgresql:\/\/rolebook_bootstrap:/);
+	const gate = workflow.slice(workflow.indexOf("\n  ci-ok:\n"));
+	assert.match(gate, /\n {4}- experiment-230\n/);
 });
 
 test("the Hono Workers example runs in workerd for example, Core and full changes only", () => {
