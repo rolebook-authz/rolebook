@@ -3427,6 +3427,13 @@ RETURNING 1`,
 			) => {
 				type Update = Omit<ManagedUpdateIntent, "idempotencyKey">;
 				const { idempotencyKey } = invocation;
+				const safeReport =
+					report &&
+					((error: unknown) => {
+						try {
+							report(error);
+						} catch {}
+					});
 				return Object.freeze({
 					withManagedUpdate(update: Update): Promise<ProtectedWriteResult> {
 						if (!managed) throw new TypeError("Managed writes are not configured");
@@ -3438,7 +3445,7 @@ RETURNING 1`,
 							{ kind: "managedUpdate", captured },
 							undefined,
 							invocation,
-							report,
+							safeReport,
 						);
 					},
 					/** Always proposes an intent, so a malformed original conflicts and never voids. */
@@ -3446,7 +3453,7 @@ RETURNING 1`,
 						return resolveOpened(
 							() => invocation.open(token),
 							{ intent: update && { ...update, idempotencyKey } },
-							report,
+							safeReport,
 						);
 					},
 				});

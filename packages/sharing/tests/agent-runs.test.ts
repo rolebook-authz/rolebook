@@ -1634,14 +1634,19 @@ describe("internal failures behind an answered outcome", () => {
 		const credential = await h.started();
 		h.state.internal = new Error("connection reset");
 		let calls = 0;
-		for (const onInternalError of [
-			() => {
+		const throwing = h.build({
+			onInternalError: () => {
 				calls += 1;
 				throw new Error("logger offline");
 			},
-			undefined,
-		]) {
-			const bound = await h.build({ onInternalError }).bind(credential);
+		});
+		const absent = createAgentRuns<Tx, unknown, Receipt>({
+			authority: h.authority,
+			verifyRun: (value) => value as VerifiedRun | undefined,
+			maxRunTtlMs: TTL,
+		});
+		for (const runs of [throwing, absent]) {
+			const bound = await runs.bind(credential);
 			if (!bound.ok) throw new Error(bound.code);
 			const failed = await bound.run.update("i1", update);
 			expect(failed).toMatchObject({ ok: false, code: "UNAVAILABLE" });
@@ -1651,6 +1656,7 @@ describe("internal failures behind an answered outcome", () => {
 			});
 		}
 		expect(calls).toBe(2);
+		expect(h.state.errors).toEqual([]);
 	});
 });
 
