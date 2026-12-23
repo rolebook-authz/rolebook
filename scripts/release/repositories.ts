@@ -696,7 +696,7 @@ function blocker(p: Proposal, now: Live, pr: QueuePull, deadline: number): Block
 async function mergeThroughQueue(p: Proposal): Promise<string> {
 	const review = system.now() + reviewTime;
 	while (system.now() < review) {
-		const now = await live(p.target, p.number, review, (read) => remember(p, read));
+		const now = await live(p.target, p.number, review, (read) => remember(p, read, true));
 		const pr = identify(p, now.read);
 		// Already merged, or queued by an earlier run or by someone else.
 		if (pr.state !== "OPEN" || pr.mergeQueueEntry)
@@ -724,8 +724,6 @@ async function enqueue(p: Proposal, pr: QueuePull) {
 	let cause: unknown;
 	// The entry this call created. Unknown after an unclear answer, so any entry must be adopted.
 	let submitted: string | undefined;
-	const priorEvent = pr.timelineItems.nodes[0]?.createdAt;
-	if (isTime(priorEvent)) p.evidence.after = Math.max(p.evidence.after, Date.parse(priorEvent));
 	try {
 		const answer = JSON.parse(
 			queueMutation(
@@ -764,7 +762,7 @@ function recordEntry(id: unknown, enqueuedAt: unknown, state: ReconcileState) {
 
 // Records every valid entry ID and removal-event lower bound seen for this proposal, even on reads
 // that are too inconsistent to establish an outcome. Strictly monotonic and fail-closed.
-function remember(p: Proposal, read: QueueRead | null) {
+function remember(p: Proposal, read: QueueRead | null, preSubmit = false) {
 	if (read?.nameWithOwner !== p.target.repo) return;
 	const state = p.evidence;
 	let queued = false;
@@ -797,7 +795,7 @@ function remember(p: Proposal, read: QueueRead | null) {
 	const event = Array.isArray(ownPr?.timelineItems?.nodes)
 		? ownPr.timelineItems.nodes[0]
 		: undefined;
-	if (queued && isTime(event?.createdAt))
+	if ((queued || preSubmit) && isTime(event?.createdAt))
 		state.after = Math.max(state.after, Date.parse(event.createdAt));
 }
 
@@ -935,6 +933,7 @@ async function watch(
 			now = outcome.queued;
 			continue;
 		}
+		if (system.now() >= clock) throw new Error(stillQueued);
 		const why = misplaced(p, entry, verified);
 		if (why) return remove(p, pr.id, why);
 		verified = entry.headCommit?.oid;

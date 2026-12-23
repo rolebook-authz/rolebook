@@ -3899,7 +3899,7 @@ test("partial enqueue evidence stays unanchored and lifecycle evidence survives 
 							nodes: [
 								{
 									createdAt: n === 3 ? "1970-01-01T00:04:00Z" : "1970-01-01T00:05:10Z",
-									reason: "failed_checks",
+									reason: n === 3 ? "stale_checks" : "failed_checks",
 								},
 							],
 						},
@@ -3908,6 +3908,7 @@ test("partial enqueue evidence stays unanchored and lifecycle evidence survives 
 			};
 		}),
 	).rejects.toThrow(`The merge queue removed ${recordUrl} (failed_checks). Keep the hold`);
+	expect(host.queueReads).toBe(4);
 	// A verified merge still succeeds while `MQE_partial` remains unanchored.
 	expect(
 		await submitRecord(() => {
@@ -4089,6 +4090,161 @@ test("partial enqueue evidence stays unanchored and lifecycle evidence survives 
 		).rejects.toThrow(`Remove ${recordUrl} from the merge queue now. Keep the hold.`);
 		expect(dequeues()).toBe(1);
 	}
+
+	// Pre-submission removal events stay in the watermark across waiting polls and contradictory
+	// retries, even if the event disappears before an ambiguous enqueue and later reappears.
+	for (const waitMode of ["hold", "retry"] as const) {
+		for (const answer of ["null", "drop"] as const) {
+			expect(
+				await submitRecord(() => {
+					host.time = minutes(5);
+					if (waitMode === "hold") host.authorize = false;
+					host.beforeRead = (n) => {
+						if (waitMode === "hold" && n === 2) host.holdValue = pair;
+						if (n === 4) host.land();
+					};
+					host.onEnqueue = () => {
+						if (answer === "null")
+							return {
+								data: { enqueuePullRequest: { mergeQueueEntry: { id: null, enqueuedAt: null } } },
+							};
+						throw cmdErr({ status: 1, stderr: lost.transport });
+					};
+					host.respond = (read, n) => {
+						if (n === 1)
+							return {
+								...read,
+								pullRequest: {
+									...read.pullRequest,
+									...(waitMode === "retry" && { isMergeQueueEnabled: false }),
+									timelineItems: {
+										nodes: [{ createdAt: "1970-01-01T00:04:00Z", reason: "stale_manual" }],
+									},
+								},
+							};
+						if (n === 2)
+							return {
+								...read,
+								pullRequest: { ...read.pullRequest, timelineItems: { nodes: [] } },
+							};
+						if (n === 3)
+							return {
+								...read,
+								mergeQueue: { entries: { totalCount: 0, nodes: [] } },
+								pullRequest: {
+									...read.pullRequest,
+									isInMergeQueue: false,
+									mergeQueueEntry: null,
+									timelineItems: {
+										nodes: [{ createdAt: "1970-01-01T00:04:00Z", reason: "stale_manual" }],
+									},
+								},
+							};
+						return read;
+					};
+				}),
+			).toBe(merged);
+			expect(enqueues()).toBe(1);
+		}
+	}
+	await expect(
+		submitRecord(() => {
+			host.time = minutes(5);
+			host.authorize = false;
+			host.beforeRead = (n) => {
+				if (n === 2) host.holdValue = pair;
+			};
+			host.onEnqueue = () => ({
+				data: { enqueuePullRequest: { mergeQueueEntry: { id: null, enqueuedAt: null } } },
+			});
+			host.respond = (read, n) => {
+				if (n === 1)
+					return {
+						...read,
+						pullRequest: {
+							...read.pullRequest,
+							timelineItems: {
+								nodes: [{ createdAt: "1970-01-01T00:04:00Z", reason: "stale_manual" }],
+							},
+						},
+					};
+				if (n === 2)
+					return {
+						...read,
+						pullRequest: { ...read.pullRequest, timelineItems: { nodes: [] } },
+					};
+				return {
+					...read,
+					mergeQueue: { entries: { totalCount: 0, nodes: [] } },
+					pullRequest: {
+						...read.pullRequest,
+						isInMergeQueue: false,
+						mergeQueueEntry: null,
+						timelineItems: {
+							nodes: [{ createdAt: "1970-01-01T00:06:00Z", reason: "failed_checks" }],
+						},
+					},
+				};
+			};
+		}),
+	).rejects.toThrow(`The merge queue removed ${recordUrl} (failed_checks). Keep the hold`);
+
+	// Reconciliation returning a misplaced queued entry at or past the queue deadline never dequeues.
+	for (const atMs of [minutes(135), minutes(135) + 10_000]) {
+		await expect(
+			submitRecord(() => {
+				host.builds = 1000;
+				host.respond = (read) => {
+					if (host.time < minutes(134) + 40_000) return read;
+					if (host.time < atMs)
+						return {
+							...read,
+							mergeQueue: { entries: { totalCount: 0, nodes: [] } },
+							pullRequest: {
+								...read.pullRequest,
+								isInMergeQueue: false,
+								mergeQueueEntry: null,
+								timelineItems: { nodes: [] },
+							},
+						};
+					return {
+						...read,
+						pullRequest: {
+							...read.pullRequest,
+							mergeQueueEntry: {
+								...read.pullRequest.mergeQueueEntry,
+								baseCommit: { oid: outside },
+							},
+						},
+					};
+				};
+			}),
+		).rejects.toThrow(
+			`Still queued at ${recordUrl}. It may still merge. Keep the hold and resume.`,
+		);
+		expect(dequeues()).toBe(0);
+	}
+	expect(
+		await submitRecord(() => {
+			host.builds = 1000;
+			host.beforeRead = () => {
+				if (host.time >= minutes(135) + 10_000) host.land();
+			};
+			host.respond = (read) => {
+				if (read.pullRequest.state !== "OPEN" || host.time < minutes(134) + 40_000) return read;
+				return {
+					...read,
+					mergeQueue: { entries: { totalCount: 0, nodes: [] } },
+					pullRequest: {
+						...read.pullRequest,
+						isInMergeQueue: false,
+						mergeQueueEntry: null,
+						timelineItems: { nodes: [] },
+					},
+				};
+			};
+		}),
+	).toBe(merged);
 });
 
 test("a queued record is watched through problems that do not change what lands", async () => {
