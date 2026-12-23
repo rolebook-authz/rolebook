@@ -195,6 +195,10 @@ protected-write journals, backups or other stores.
   conditions, and [fences and transactions](/docs/sharing-postgres/fences) for the transaction rules
   the adapter relies on.
 
+On Neon, Supabase or another managed service, read
+[Neon and managed PostgreSQL](/docs/sharing-postgres/managed-postgres) before you choose an endpoint
+or a driver.
+
 ## 1. An executor
 
 The executor runs parameterized SQL and opens `SERIALIZABLE` transactions. The custom executor below
