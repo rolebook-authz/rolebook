@@ -193,6 +193,12 @@ The root task inside the runner is `verify:core`, never `verify`, so the runner 
     `...(condition ? (["equals"] as const) : ([] as never))`, because it reduces `T | never` to `T`
     first. Only the script's own rule below covers that form.
 
+  The assignment that uses the list, `OFFERED_OPERATORS satisfies … as …`, needs both parts. The
+  assertion makes a list typed `never` fail, because `never` is assignable to every type,
+  including the error type. An assertion may also narrow a type, so on its own it would accept an
+  entry that is not a `ValueOperator`. `satisfies` rejects such an entry even if the list's own
+  `satisfies` is removed.
+
   The type check accepts a swapped or repeated entry; the introspector tests catch those.
   Independently of the compiler, the script refuses every spread and anything else that is not a
   double-quoted operator, such as an assertion or a comment.

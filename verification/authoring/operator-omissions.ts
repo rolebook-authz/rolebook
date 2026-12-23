@@ -11,7 +11,8 @@
  * - an entry widened to `ValueOperator` or typed `any`, or a spread of unknown or conditional length
  *   in place of an entry, counts as missing;
  * - a spread asserted as `never`, in place of one entry or of all, leaves every operator missing;
- * - an unknown entry fails the type check;
+ * - an unknown entry fails the type check, and so does any entry that is not a `ValueOperator` when
+ *   the list's own `satisfies` is gone, because the assignment that uses the list checks it again;
  * - swapping two entries fails the order test, and repeating one fails the uniqueness test.
  *
  * The list may hold only comma-separated double-quoted operators. The script refuses anything else
@@ -60,6 +61,8 @@ type Case = {
 	readonly name: string;
 	/** The edited list as TypeScript expressions; without it, the copied source stays untouched. */
 	readonly entries?: readonly string[];
+	/** Replaces the end of the list's declaration, from its closing bracket on. */
+	readonly ending?: string;
 	readonly typecheck: Judge;
 	/** The introspector tests run only for a case that judges them. */
 	readonly suite?: Judge;
@@ -106,6 +109,22 @@ const reportsMissing = (...operators: readonly string[]): Judge =>
 
 /** The compiler prints the union of all value operators by its name. */
 const reportsAllMissing = reportsMissingType("ValueOperator");
+
+/** Requires exactly one compiler error: the introspector's `satisfies` rejecting this entry type. */
+const reportsForeign =
+	(type: string): Judge =>
+	(run) => {
+		const errors = compilerErrors(run.output);
+		if (run.exitCode === 0) return "the type check passed";
+		if (errors.length !== 1) return `expected one compiler error, got ${errors.length}`;
+		const [error] = errors as [string];
+		return error.startsWith(`${SOURCE}(`) &&
+			error.includes(": error TS1360: ") &&
+			error.includes("does not satisfy the expected type 'readonly ValueOperator[]'") &&
+			error.includes(`Type '${type}' is not assignable to type 'ValueOperator'`)
+			? undefined
+			: `the compiler error does not reject an entry of type ${type}`;
+	};
 
 const failsTest =
 	(name: string): Judge =>
@@ -201,6 +220,21 @@ const CASES: readonly Case[] = [
 				? undefined
 				: "the type check did not reject the unknown operator",
 	},
+	...(
+		[
+			[quoted("resembles"), quoted("resembles")],
+			["123", "123"],
+			["{}", "{}"],
+			["null", "null"],
+			["...([] as string[])", "string"],
+			["...([] as unknown[])", "unknown"],
+		] as const
+	).map(([entry, type]): Case => ({
+		name: `add ${entry} to a list without its own satisfies`,
+		entries: [...ENTRIES, entry],
+		ending: "] as const;",
+		typecheck: reportsForeign(type),
+	})),
 	{
 		name: `swap ${OPERATORS[9]} and ${OPERATORS[10]}`,
 		entries: swapped,
@@ -234,16 +268,16 @@ function literalEntries(initializer: string): string[] {
 }
 
 /** Splits the source around the offered list, refusing a source this script no longer describes. */
-function offeredList(source: string): (entries: readonly string[]) => string {
+function offeredList(source: string): (entries: readonly string[], ending?: string) => string {
 	const matches = [...source.matchAll(LIST)];
 	if (matches.length !== 1)
 		throw new Error(`${SOURCE}: expected one offered-operator list, found ${matches.length}`);
 	const operators = literalEntries(matches[0]?.[2] ?? "");
 	if (JSON.stringify(operators) !== JSON.stringify(OPERATORS))
 		throw new Error(`${SOURCE}: the offered list is not the expected one: ${operators.join(", ")}`);
-	return (entries) =>
+	return (entries, ending) =>
 		source.replace(LIST, (_all, open: string, _initializer, close: string) =>
-			[open, ...entries.map((entry) => `\t${entry},`), close].join("\n"),
+			[open, ...entries.map((entry) => `\t${entry},`), ending ?? close].join("\n"),
 		);
 }
 
@@ -271,7 +305,8 @@ async function prove(entry: Case, index: number): Promise<boolean> {
 	await mkdir(copy);
 	for (const path of COPIED) await cp(join(ROOT, path), join(copy, path), { recursive: true });
 	await symlink(join(ROOT, "node_modules"), join(copy, "node_modules"), "dir");
-	if (entry.entries !== undefined) await writeFile(join(copy, SOURCE), withEntries(entry.entries));
+	if (entry.entries !== undefined)
+		await writeFile(join(copy, SOURCE), withEntries(entry.entries, entry.ending));
 	const [typecheck, suite] = await Promise.all([
 		run(copy, ["run", "typecheck"]),
 		entry.suite && run(copy, ["test", SUITE]),

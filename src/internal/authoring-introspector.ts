@@ -45,8 +45,11 @@ type ExactOperator<Entry> = 0 extends 1 & Entry
  * The operators without an entry of their own. Entries are taken off either end of the list, so a
  * spread of unknown length between them offers none. A conditional spread makes the list a union of
  * tuples: an operator missing from any of them is missing. Spreading `never` makes the whole list
- * `never`, which offers none; `VALUE_OPERATORS` asserts the list's type because `never` would be
- * assignable to the error type too.
+ * `never`, which offers none.
+ *
+ * `VALUE_OPERATORS` needs both `satisfies` and the assertion. The assertion keeps a list typed
+ * `never` from being assignable to the error type. `satisfies` checks every entry, because an
+ * assertion alone may narrow a list that also holds something else.
  */
 type Missing<Entries, Operators = ValueOperator> = [Entries] extends [never]
 	? Operators
@@ -61,7 +64,7 @@ const VALUE_OPERATORS: [Missing<typeof OFFERED_OPERATORS>] extends [never]
 	? readonly ValueOperator[]
 	: readonly ValueOperator[] & {
 			readonly missingOperator: Missing<typeof OFFERED_OPERATORS>;
-		} = OFFERED_OPERATORS as readonly ValueOperator[];
+		} = OFFERED_OPERATORS satisfies readonly ValueOperator[] as readonly ValueOperator[];
 
 const EMPTY: readonly never[] = Object.freeze([]);
 
