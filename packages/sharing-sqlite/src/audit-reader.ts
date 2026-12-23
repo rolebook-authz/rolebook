@@ -41,6 +41,35 @@ const KEY = ["occurred_at", "resource_id COLLATE BINARY", "event_id COLLATE BINA
 const BOUND_ID = "CAST(substr(CAST(? AS BLOB), 2) AS TEXT)";
 const boundId = (id: string) => `x${id}`;
 
+/** What `PRAGMA encoding` answers for a database that is not UTF-8. */
+const OTHER_ENCODINGS: readonly unknown[] = ["UTF-16le", "UTF-16be"];
+
+/**
+ * The encoding that an answer of exactly one row names, from one read of the result, its rows and
+ * that value. Any other answer names none, nor does a result without an array of rows, or a value
+ * that cannot be read.
+ */
+function namedEncoding(result: { readonly rows: readonly SqlRow[] }): unknown {
+	try {
+		const { rows } = result;
+		return Array.isArray(rows) && rows.length === 1 ? rows[0]?.encoding : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * The refusal of a database that does not say it is UTF-8, marked as an unsupported store when it
+ * says that it is UTF-16. An older `@rolebook/sharing` peer has no mark.
+ */
+function refusal(encoding: unknown): Error {
+	const error = new Error("The Sharing audit reader requires a UTF-8 SQLite database");
+	const { unsupportedAuditStore } = sharingRuntime as Partial<typeof sharingRuntime>;
+	return OTHER_ENCODINGS.includes(encoding) && unsupportedAuditStore
+		? unsupportedAuditStore(error)
+		: error;
+}
+
 /** The first stored millisecond at or after an instant given with six fractional digits. */
 const ceilMilliseconds = (instant: string) =>
 	Date.parse(`${instant.slice(0, 23)}Z`) + (instant.slice(23, 26) === "000" ? 0 : 1);
@@ -111,10 +140,10 @@ LIMIT ?`;
 	// One attempt, without the busy retry of the adapter's other reads: a retry has to inspect the
 	// rejection first, and the port promises the caller the driver's own, whatever it is.
 	return context.sql.transaction({ behavior: "deferred" }, async (transaction) => {
-		const encoding = await transaction.query<SqlRow>("SELECT encoding FROM pragma_encoding");
+		const answer = await transaction.query<SqlRow>("SELECT encoding FROM pragma_encoding");
+		const encoding = namedEncoding(answer);
 		// BINARY compares the stored bytes, which only in UTF-8 are in the order the port promises.
-		if (encoding.rows[0]?.encoding !== "UTF-8")
-			throw new Error("The Sharing audit reader requires a UTF-8 SQLite database");
+		if (encoding !== "UTF-8") throw refusal(encoding);
 		return (await transaction.query<SqlRow>(statement, parameters)).rows.map(storedRow);
 	});
 }

@@ -670,11 +670,13 @@ export {
 	type AuditRowScan,
 	type AuditRowSource,
 	isSharingAuditReadError,
+	isUnsupportedAuditStore,
 	registerSharingAuditReader,
 	SharingAuditReadError,
 	type SharingAuditReader,
 	sharingAuditReader,
 	type StoredAuditRow,
+	unsupportedAuditStore,
 } from "../audit-reader.js";
 
 // Single-command application transactions use the same capture, validation and planner as execute.

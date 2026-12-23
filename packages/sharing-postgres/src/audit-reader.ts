@@ -38,6 +38,99 @@ const TEXT_COLUMNS = [
  */
 const UTF8_DATABASE = "current_setting('server_encoding') = 'UTF8'";
 
+/**
+ * Every encoding but UTF8 that a database can have, spelled as `server_encoding` reports it: the
+ * server encodings of "Supported Character Sets" in PostgreSQL's documentation, which are those up to
+ * `PG_ENCODING_BE_LAST` in its header `pg_wchar.h`. Aliases (`UNICODE` is `UTF8`) and encodings that
+ * only a client can have (`BIG5`) are not among them. One that a later PostgreSQL adds is refused
+ * like these, but without the mark, so a caller takes it for an unrecognized failure.
+ */
+const OTHER_ENCODINGS: ReadonlySet<unknown> = new Set([
+	"SQL_ASCII",
+	"MULE_INTERNAL",
+	"KOI8R",
+	"KOI8U",
+	"EUC_CN",
+	"EUC_JP",
+	"EUC_JIS_2004",
+	"EUC_KR",
+	"EUC_TW",
+	"ISO_8859_5",
+	"ISO_8859_6",
+	"ISO_8859_7",
+	"ISO_8859_8",
+	"LATIN1",
+	"LATIN2",
+	"LATIN3",
+	"LATIN4",
+	"LATIN5",
+	"LATIN6",
+	"LATIN7",
+	"LATIN8",
+	"LATIN9",
+	"LATIN10",
+	"WIN866",
+	"WIN874",
+	"WIN1250",
+	"WIN1251",
+	"WIN1252",
+	"WIN1253",
+	"WIN1254",
+	"WIN1255",
+	"WIN1256",
+	"WIN1257",
+	"WIN1258",
+]);
+
+/**
+ * The audit rows of a UTF-8 database, or what its answer says instead. Only the exact answer of a
+ * database in another encoding, which is its name and no audit row, says that it has one. Any other
+ * answer that does not say UTF-8 in every row says nothing certain, nor does a result without an
+ * array of rows, or a value that cannot be read.
+ *
+ * The result, its rows and these two columns are read once each, and the rows by index into an array
+ * of its own: what an executor's array gives a second time, or through its iterator or its methods,
+ * could be rows that were never checked.
+ */
+function databaseAnswer(result: {
+	readonly rows: readonly SqlRow[];
+}): readonly SqlRow[] | "another encoding" | "nothing certain" {
+	try {
+		const { rows } = result;
+		if (!Array.isArray(rows)) return "nothing certain";
+		const { length } = rows;
+		// An array proxy may report anything here, and the comparison below would turn it into a number.
+		if (!Number.isInteger(length) || length < 0 || length > 0xffff_ffff) return "nothing certain";
+		const captured: {
+			readonly row: SqlRow;
+			readonly encoding: unknown;
+			readonly stored: unknown;
+		}[] = [];
+		for (let index = 0; index < length; index += 1) {
+			const row = rows[index] as SqlRow;
+			const { encoding, stored } = row;
+			captured.push({ row, encoding, stored });
+		}
+		const [first] = captured;
+		const alone = captured.length === 1 && first?.stored === null;
+		if (first && captured.every(({ encoding }) => encoding === "UTF8"))
+			return alone ? [] : captured.map(({ row }) => row);
+		return alone && OTHER_ENCODINGS.has(first.encoding) ? "another encoding" : "nothing certain";
+	} catch {
+		return "nothing certain";
+	}
+}
+
+/**
+ * The refusal of any database but one in UTF-8, marked as an unsupported store when it is `confirmed`
+ * to have another encoding. An older `@rolebook/sharing` peer has no mark.
+ */
+function refusal(confirmed: boolean): Error {
+	const error = new Error("The Sharing audit reader requires a UTF-8 PostgreSQL database");
+	const { unsupportedAuditStore } = sharingRuntime as Partial<typeof sharingRuntime>;
+	return confirmed && unsupportedAuditStore ? unsupportedAuditStore(error) : error;
+}
+
 /** The stored bytes of a value. In a UTF-8 database this converts nothing. */
 const storedBytes = (column: string) => `convert_to(${column}::text, 'UTF8')`;
 
@@ -151,7 +244,7 @@ async function scanAuditRows(
 	}
 	const ordered = (key: readonly string[]) =>
 		key.map((part) => `${part} ${order === "asc" ? "ASC" : "DESC"}`).join(", ");
-	const { rows } = await context.sql.query<SqlRow>(
+	const result = await context.sql.query<SqlRow>(
 		`SELECT current_setting('server_encoding') AS "encoding", page.*
 FROM (SELECT 1) AS answer
 LEFT JOIN (
@@ -165,9 +258,9 @@ LEFT JOIN (
 ORDER BY ${ordered(PAGE_KEY)}`,
 		parameters,
 	);
-	if (rows.length === 0 || rows.some((row) => row.encoding !== "UTF8"))
-		throw new Error("The Sharing audit reader requires a UTF-8 PostgreSQL database");
-	return rows.length === 1 && rows[0]?.stored === null ? [] : rows.map(storedRow);
+	const rows = databaseAnswer(result);
+	if (typeof rows === "string") throw refusal(rows === "another encoding");
+	return rows.map(storedRow);
 }
 
 /**

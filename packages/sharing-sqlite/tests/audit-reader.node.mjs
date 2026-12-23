@@ -10,7 +10,10 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { createClient } from "@libsql/client";
 import { trustedResource } from "@rolebook/core";
-import { sharingAuditReader } from "@rolebook/sharing/internal/transaction-runtime";
+import {
+	isUnsupportedAuditStore,
+	sharingAuditReader,
+} from "@rolebook/sharing/internal/transaction-runtime";
 import { createBunSqliteExecutor } from "../dist/bun.js";
 import { applyResourceSharingMigrations, createSqliteSharingAdapter } from "../dist/index.js";
 import { createLibsqlExecutor } from "../dist/libsql.js";
@@ -103,6 +106,42 @@ VALUES (${text(id)}, ${text(tenant)}, ${text(id)}, 'user', ${text(tenant)}, 'res
 						);
 					}
 				}
+		} finally {
+			await executor.close();
+			rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
+for (const [name, open] of Object.entries(EXECUTORS))
+	test(`${name} on Node ${process.version}: a UTF-16 database is refused with the mark`, async () => {
+		const directory = mkdtempSync(join(tmpdir(), "rolebook-audit-reader-"));
+		const file = join(directory, "app.db");
+		const setup = new DatabaseSync(file);
+		setup.exec("PRAGMA encoding = 'UTF-16le'; CREATE TABLE fixed (id)");
+		setup.close();
+		const executor = open(file);
+		try {
+			const reader = sharingAuditReader(
+				createSqliteSharingAdapter({
+					executor,
+					resource,
+					lockEligibleSubjects: async () => true,
+				}),
+			);
+			await assert.rejects(
+				reader.read({
+					tenantId: "tenant",
+					resourceType: "project",
+					range: { from: "2026-01-02T00:00:00Z", to: "2026-01-03T00:00:00Z" },
+					order: "asc",
+					limit: 1,
+				}),
+				(error) => {
+					assert.equal(error.message, "The Sharing audit reader requires a UTF-8 SQLite database");
+					assert.equal(isUnsupportedAuditStore(error), true);
+					return true;
+				},
+			);
 		} finally {
 			await executor.close();
 			rmSync(directory, { recursive: true, force: true });
