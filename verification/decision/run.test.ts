@@ -677,6 +677,29 @@ while [ "$(ls "$FAKE_CURL_ARRIVALS" | wc -l)" -lt 2 ]; do
 done
 `;
 
+// Leaves a directory in the destination first when asked to; fails when it has no archive to serve.
+const DOWNLOAD = `#!/bin/sh
+printf '%s\\n' "$*" >> "$FAKE_CURL_LOG"
+while [ "$1" != -o ]; do shift; done
+if [ -n "\${FAKE_CURL_MKDIR:-}" ]; then mkdir "$FAKE_CURL_MKDIR"; fi
+[ -n "\${FAKE_CURL_ARCHIVE:-}" ] || exit 7
+cp "$FAKE_CURL_ARCHIVE" "$2"
+`;
+
+// Copies with the real cp, then holds a run that was given a directory to wait in until it is released.
+const HELD_COPY = `#!/bin/sh
+PATH=\${PATH#*:}
+cp "$@" || exit 1
+[ -n "\${FAKE_CP_HOLD:-}" ] || exit 0
+: > "$FAKE_CP_HOLD/arrived"
+tries=0
+while [ ! -e "$FAKE_CP_HOLD/release" ]; do
+	tries=$((tries + 1))
+	if [ "$tries" -gt 600 ]; then exit 1; fi
+	sleep 0.05
+done
+`;
+
 // A release with a small archive, its manifest, and the given script in place of curl.
 const fakeRelease = (root: string, curl: string) => {
 	const archive = "z3-fixture";
@@ -749,7 +772,11 @@ describe("provisioning", () => {
 				expect(existsSync(passed.stdout.trim())).toBe(true);
 
 				const archiveFault = provision({ archiveSha256: flipFirstDigit(pin.archiveSha256) });
-				expect(archiveFault).toMatchObject({ exitCode: 1, stdout: "", left: [] });
+				expect(archiveFault).toMatchObject({
+					exitCode: 1,
+					stdout: "",
+					left: [`${archive}.zip`],
+				});
 				expect(archiveFault.stderr).toContain("it was not extracted");
 
 				const executableFault = provision({
@@ -883,6 +910,144 @@ describe("provisioning", () => {
 				expect(result.exitCode).toBe(0);
 				expect(result.stdout.toString()).toBe(`${join(root, "out/z3")}\n`);
 				expect(readdirSync(join(elsewhere, "out"))).toEqual([`${archive}.zip`]);
+			} finally {
+				rmSync(root, { recursive: true, force: true });
+			}
+		},
+		60_000,
+	);
+
+	for (const name of ["z3-fixture.zip", "z3"]) {
+		test.if(pinned)(
+			`a directory named ${name} in the destination is refused and left alone`,
+			() => {
+				const root = realpathSync(mkdtempSync(join(tmpdir(), "rolebook-directory-")));
+				try {
+					const { zip, path } = fakeRelease(root, DOWNLOAD);
+					const log = join(root, "curl.log");
+					const provision = (out: string, during: string) =>
+						Bun.spawnSync(["sh", join(root, "provision.sh"), out], {
+							env: {
+								PATH: path,
+								FAKE_CURL_ARCHIVE: zip,
+								FAKE_CURL_LOG: log,
+								FAKE_CURL_MKDIR: during,
+							},
+						});
+
+					// Already there: refused before anything is downloaded.
+					const before = join(root, "before");
+					mkdirSync(join(before, name), { recursive: true });
+					writeFileSync(join(before, name, name), "unrelated\n");
+					const refused = provision(before, "");
+					expect(refused.exitCode).toBe(1);
+					expect(refused.stdout.toString()).toBe("");
+					expect(refused.stderr.toString()).toContain(`${join(before, name)} is a directory`);
+					expect(readFileSync(join(before, name, name), "utf8")).toBe("unrelated\n");
+					expect(readdirSync(join(before, name))).toEqual([name]);
+					expect(readdirSync(before)).toEqual([name]);
+					expect(existsSync(log)).toBe(false);
+
+					// Created during the download: refused before either file is published.
+					const during = join(root, "during");
+					const late = provision(during, name);
+					expect(late.exitCode).toBe(1);
+					expect(late.stdout.toString()).toBe("");
+					expect(readdirSync(join(during, name))).toEqual([]);
+					expect(readdirSync(during)).toEqual([name]);
+				} finally {
+					rmSync(root, { recursive: true, force: true });
+				}
+			},
+			60_000,
+		);
+	}
+
+	test.if(pinned)(
+		"a corrupt cached archive is replaced by a verified download and by nothing else",
+		() => {
+			const root = realpathSync(mkdtempSync(join(tmpdir(), "rolebook-corrupt-")));
+			try {
+				const { archive, zip, pin, path } = fakeRelease(root, DOWNLOAD);
+				const out = join(root, "out");
+				const cached = join(out, `${archive}.zip`);
+				const other = join(root, "other.zip");
+				mkdirSync(out);
+				writeFileSync(cached, "corrupt\n");
+				writeFileSync(join(out, "z3"), "earlier\n");
+				writeFileSync(other, "also corrupt\n");
+				const provision = (served: string) =>
+					Bun.spawnSync(["sh", join(root, "provision.sh"), out], {
+						env: {
+							PATH: path,
+							FAKE_CURL_ARCHIVE: served,
+							FAKE_CURL_LOG: join(root, "curl.log"),
+						},
+					});
+				for (const served of ["", other]) {
+					const failed = provision(served);
+					expect(failed.exitCode).toBe(1);
+					expect(failed.stdout.toString()).toBe("");
+					expect(readFileSync(cached, "utf8")).toBe("corrupt\n");
+					expect(readFileSync(join(out, "z3"), "utf8")).toBe("earlier\n");
+					expect(readdirSync(out).sort()).toEqual(["z3", `${archive}.zip`]);
+				}
+				const complete = provision(zip);
+				expect(complete.exitCode).toBe(0);
+				expect(complete.stdout.toString()).toBe(`${join(out, "z3")}\n`);
+				expect(sha256(cached)).toBe(pin.archiveSha256);
+				expect(sha256(join(out, "z3"))).toBe(pin.executableSha256);
+				expect(readdirSync(out).sort()).toEqual(["z3", `${archive}.zip`]);
+			} finally {
+				rmSync(root, { recursive: true, force: true });
+			}
+		},
+		60_000,
+	);
+
+	test.if(pinned)(
+		"a run that rejects an old copy of the cached archive keeps the one published since",
+		async () => {
+			const root = realpathSync(mkdtempSync(join(tmpdir(), "rolebook-stale-")));
+			try {
+				const { archive, zip, pin, path } = fakeRelease(root, DOWNLOAD);
+				writeFileSync(join(root, "tools/cp"), HELD_COPY, { mode: 0o755 });
+				const hold = join(root, "hold");
+				const out = join(root, "out");
+				const cached = join(out, `${archive}.zip`);
+				mkdirSync(hold);
+				mkdirSync(out);
+				writeFileSync(cached, "corrupt\n");
+				const command = ["sh", join(root, "provision.sh"), out];
+				const offline = { PATH: path, FAKE_CURL_LOG: join(root, "curl.log") };
+
+				// A holds a private copy of the corrupt archive and has not checked it yet.
+				const a = Bun.spawn(command, {
+					env: { ...offline, FAKE_CP_HOLD: hold },
+					stdout: "pipe",
+					stderr: "ignore",
+				});
+				try {
+					while (!existsSync(join(hold, "arrived")) && a.exitCode === null) await Bun.sleep(20);
+					expect(existsSync(join(hold, "arrived"))).toBe(true);
+
+					// B rejects the same archive and fails; C then publishes a verified one.
+					expect(Bun.spawnSync(command, { env: offline }).exitCode).toBe(1);
+					const c = Bun.spawnSync(command, { env: { ...offline, FAKE_CURL_ARCHIVE: zip } });
+					expect(c.exitCode).toBe(0);
+					expect(sha256(cached)).toBe(pin.archiveSha256);
+				} finally {
+					writeFileSync(join(hold, "release"), "");
+					await a.exited;
+				}
+
+				// A rejects its copy and cannot download, which says nothing about the archive C left.
+				expect(a.exitCode).toBe(1);
+				expect(await new Response(a.stdout).text()).toBe("");
+				expect(readdirSync(out).sort()).toEqual(["z3", `${archive}.zip`]);
+				expect(sha256(cached)).toBe(pin.archiveSha256);
+				expect(sha256(join(out, "z3"))).toBe(pin.executableSha256);
+				expect(Bun.spawnSync(command, { env: offline }).exitCode).toBe(0);
 			} finally {
 				rmSync(root, { recursive: true, force: true });
 			}

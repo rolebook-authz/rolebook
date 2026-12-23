@@ -1,8 +1,10 @@
 #!/bin/sh
 # Downloads the pinned official Z3 archive for this platform into <directory> and prints the absolute
 # path of the extracted executable. The pins come from manifest.json beside this script. The archive
-# is hashed before extraction and the executable before its path is printed; any mismatch stops here.
-# An archive that is already in <directory> is reused only if it matches the same pin.
+# is hashed before extraction and the executable before its path is printed. A download or executable
+# that does not match stops here.
+# An archive that is already in <directory> is reused only if it matches the same pin; otherwise a
+# verified download replaces it.
 set -eu
 
 if [ "$#" -ne 1 ]; then
@@ -44,6 +46,15 @@ matches() {
 mkdir -p -- "$1"
 CDPATH='' cd -- "$1"
 
+# mv would move into a directory of either name instead of replacing it. Checked now, so that a run
+# that cannot finish downloads nothing, and again before the first mv.
+refuse_directories() {
+  for destination in z3 "$archive.zip"; do
+    [ ! -d "$destination" ] || fail "$(pwd)/$destination is a directory"
+  done
+}
+refuse_directories
+
 # Everything is downloaded, extracted and verified in a directory of this process alone, inside the
 # destination so that each mv is an atomic rename. Runs that share the destination never see each
 # other's partial files, and an aborted or interrupted run leaves nothing behind.
@@ -54,17 +65,24 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 work=$(mktemp -d ./.provision.XXXXXX) || fail "could not create a temporary directory"
 
-cached=
+# A cached archive is judged by a private copy, and the shared file may have been replaced since the
+# copy was made. So a mismatch discards only the copy: this run downloads its own archive, and the
+# shared one is only ever replaced by a verified one, never removed.
 if [ -f "$archive.zip" ]; then
-  cached=yes
   cp "$archive.zip" "$work/$archive.zip"
-elif ! curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --max-time 300 \
-  -o "$work/$archive.zip" "$release/$archive.zip"; then
-  fail "could not download $release/$archive.zip"
+  if ! matches "$archive_sha256" "$work/$archive.zip"; then
+    echo "provision z3: cached $archive.zip does not match its pinned SHA-256; it was not extracted" >&2
+    rm -f "$work/$archive.zip"
+  fi
 fi
-if ! matches "$archive_sha256" "$work/$archive.zip"; then
-  [ -z "$cached" ] || rm -f "$archive.zip"
-  fail "$archive.zip does not match its pinned SHA-256; it was not extracted"
+downloaded=
+if [ ! -f "$work/$archive.zip" ]; then
+  downloaded=yes
+  curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --max-time 300 \
+    -o "$work/$archive.zip" "$release/$archive.zip" ||
+    fail "could not download $release/$archive.zip"
+  matches "$archive_sha256" "$work/$archive.zip" ||
+    fail "$archive.zip does not match its pinned SHA-256; it was not extracted"
 fi
 unzip -q -o -j "$work/$archive.zip" "$archive/bin/z3" -d "$work" >&2 ||
   fail "could not extract $archive/bin/z3"
@@ -72,8 +90,7 @@ matches "$executable_sha256" "$work/z3" ||
   fail "$archive/bin/z3 does not match its pinned SHA-256; it was not run"
 chmod +x "$work/z3"
 
-# mv would move into a directory of that name instead of replacing it.
-[ ! -d z3 ] || fail "$(pwd)/z3 is a directory"
-[ -n "$cached" ] || mv -f "$work/$archive.zip" "$archive.zip"
+refuse_directories
+[ -z "$downloaded" ] || mv -f "$work/$archive.zip" "$archive.zip"
 mv -f "$work/z3" z3
 printf '%s\n' "$(pwd)/z3"
