@@ -1,14 +1,15 @@
 /**
  * Whole-operation cost of naming the catalog statement, against the unchanged path.
- * bun packages/query-postgres/tests/catalog-prepared.bench.ts [--smoke] [--max-load N] [--out FILE]
+ * bun packages/query-postgres/tests/catalog-prepared.bench.ts [--smoke] [--wait-minutes N] [--out FILE]
  * Needs ROLEBOOK_POSTGRES_TEST_URL and ROLEBOOK_QUERY_READER_URL on a disposable PostgreSQL 18.
  * Both arms share one physical session. The rules are in catalog-prepared-plan.ts.
+ * --memory-only repeats the memory phase alone, for a reader that may see server memory.
  * A smoke run checks the harness with two pairs and withholds every timing.
  */
 import { deepStrictEqual, ok, strictEqual } from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
-import { arch, cpus, loadavg, platform, release, totalmem } from "node:os";
+import { arch, cpus, platform, release, totalmem } from "node:os";
 import { parseArgs } from "node:util";
 import { Pool, type PoolClient } from "pg";
 import { quote } from "../src/sql.js";
@@ -34,6 +35,7 @@ import {
 import {
 	CONFIRMATION,
 	judge,
+	MINIMUM_IDLE,
 	NOISE_CEILING,
 	rank,
 	REGRESSION_LIMIT,
@@ -46,17 +48,18 @@ import {
 const { values: args } = parseArgs({
 	options: {
 		smoke: { type: "boolean", default: false },
-		"max-load": { type: "string", default: String(cpus().length) },
 		"wait-minutes": { type: "string", default: "60" },
 		out: { type: "string" },
 		memory: { type: "string" },
+		"memory-only": { type: "boolean", default: false },
 		schema: { type: "string" },
 	},
 });
 const url = process.env.ROLEBOOK_POSTGRES_TEST_URL?.trim();
 const readerUrl = process.env.ROLEBOOK_QUERY_READER_URL?.trim();
 ok(url && readerUrl, "Both PostgreSQL test URLs are required");
-const open = () => new Pool({ connectionString: readerUrl, max: 1 });
+// The session outlives any wait for a quiet host.
+const open = () => new Pool({ connectionString: readerUrl, max: 1, idleTimeoutMillis: 0 });
 const round = (value: number) => Number(value.toFixed(3));
 async function time(work: () => Promise<unknown>) {
 	const start = performance.now();
@@ -64,14 +67,31 @@ async function time(work: () => Promise<unknown>) {
 	return performance.now() - start;
 }
 
-// Timed work starts only on a quiet host. Waiting never discards a sample.
+function cpuTimes() {
+	const all = cpus().map(({ times }) => times);
+	const idle = all.reduce((n, t) => n + t.idle, 0);
+	return { idle, total: all.reduce((n, t) => n + t.user + t.nice + t.sys + t.idle + t.irq, 0) };
+}
+function idleSince(start: ReturnType<typeof cpuTimes>) {
+	const end = cpuTimes();
+	return round((end.idle - start.idle) / (end.total - start.total));
+}
+// Timed work starts only on a quiet host, judged by CPU idle time because the load
+// average resets on a saturated machine. Waiting never discards a sample. A host
+// that stays busy leaves the comparison unrun.
 async function quietHost() {
+	if (args.smoke) return [];
 	const deadline = Date.now() + Number(args["wait-minutes"]) * 60_000;
-	while (!args.smoke && (loadavg()[0] ?? 0) > Number(args["max-load"])) {
-		if (Date.now() > deadline) throw Error("the host stayed busy, the comparison is unrun");
-		await Bun.sleep(5000);
+	const windows: number[] = [];
+	while (windows.length < 3) {
+		const start = cpuTimes();
+		await Bun.sleep(10_000);
+		const idle = idleSince(start);
+		if (idle >= MINIMUM_IDLE) windows.push(idle);
+		else windows.length = 0;
+		if (Date.now() > deadline) return undefined;
 	}
-	return loadavg().map(round);
+	return windows;
 }
 
 interface Workload {
@@ -352,11 +372,11 @@ async function memory(schema: string, arm: string) {
 				execFileSync("ps", ["-o", "rss=", "-p", String(backend.pid)], { encoding: "utf8" }),
 			);
 		} catch {
-			serverRssKiB = "unrun: the server is not a local process";
+			serverRssKiB = "unrun: no local server process is visible";
 		}
 		return {
 			arm,
-			clientPeakRssBytes: process.resourceUsage().maxRSS,
+			clientPeakRssKiB: process.resourceUsage().maxRSS,
 			clientRetainedHeapBytes: process.memoryUsage().heapUsed,
 			serverRssKiB,
 			serverContexts,
@@ -375,6 +395,62 @@ function memoryByArm(schema: string) {
 			),
 		),
 	);
+}
+
+// PostgreSQL compares the generic plan with the running average of custom plans.
+// Growing catalogs raise the first but not the second, so a warm session can plan
+// every call again for a while. Runs last because it adds unrelated tables.
+async function planChoice(schema: string, owner: Pool) {
+	const pool = open();
+	const extra = `${schema}_x`;
+	const steps: { operations: number; tables: number; generic: number; custom: number }[] = [];
+	try {
+		const executor = await register(schema, view(pool, direct), "database");
+		let operations = 0;
+		const advance = async (count: number, tables: number) => {
+			for (let i = 0; i < count; i++) await executor.checkKey(context, "19950");
+			operations += count;
+			const [statement] = await withClient(pool, statements);
+			const step = {
+				operations,
+				tables,
+				generic: Number(statement?.generic),
+				custom: Number(statement?.custom),
+			};
+			steps.push(step);
+			return step;
+		};
+		let last = await advance(20, 0);
+		await owner.query(`create schema ${extra}`);
+		for (const tables of args.smoke ? [10] : [100, 300, 900]) {
+			const create = [];
+			for (let i = steps.at(-1)?.tables ?? 0; i < tables; i++)
+				create.push(`create table ${extra}.t${i}(a int primary key,b text)`);
+			for (let i = 0; i < create.length; i += 50)
+				await owner.query(create.slice(i, i + 50).join(";"));
+			// Continue until ten operations in a row used the generic plan again.
+			for (let round = 0; round < 100; round++) {
+				const next = await advance(10, tables);
+				const settled = next.custom === last.custom;
+				last = next;
+				if (settled) break;
+			}
+		}
+	} finally {
+		await pool.end();
+		const { rows } = await owner.query("select tablename from pg_tables where schemaname=$1", [
+			extra,
+		]);
+		for (let i = 0; i < rows.length; i += 50)
+			await owner.query(
+				`drop table ${rows
+					.slice(i, i + 50)
+					.map((r) => `${extra}.${r.tablename}`)
+					.join(",")}`,
+			);
+		await owner.query(`drop schema if exists ${extra}`);
+	}
+	return steps;
 }
 
 async function environment(client: PoolClient, schema: string) {
@@ -427,11 +503,17 @@ async function main(schema: string, owner: Pool) {
 		await owner.query("vacuum (analyze) documents");
 		await owner.query("vacuum (analyze) members");
 
+		if (args["memory-only"]) {
+			console.log(JSON.stringify(memoryByArm(schema), null, 2));
+			return;
+		}
+
 		const { pid, env } = await withClient(pool, async (client) => ({
 			pid: (await client.query("select pg_backend_pid() pid")).rows[0].pid as number,
 			env: await environment(client, schema),
 		}));
-		const loads: Record<string, number[]> = { beforeCold: await quietHost() };
+		const idleCpu: Record<string, number[] | undefined> = { beforeCold: await quietHost() };
+		ok(idleCpu.beforeCold, "the host stayed busy, the comparison is unrun");
 		const coldStart = await cold(schema);
 
 		const handles = await arms(schema, pool);
@@ -452,21 +534,29 @@ async function main(schema: string, owner: Pool) {
 		}
 
 		const comparisons = [];
-		loads.beforeScreening = await quietHost();
+		idleCpu.beforeScreening = await quietHost();
+		ok(idleCpu.beforeScreening, "the host stayed busy, the comparison is unrun");
+		const before = await withClient(pool, statements);
 		const pairs = args.smoke ? 2 : SCREENING;
 		for (const workload of list) {
+			const start = cpuTimes();
 			const samples = await sample(workload, handles, pairs, args.smoke ? 1 : WARMUPS);
 			comparisons.push({
 				workload: workload.name,
 				target: workload.target,
-				load: loadavg().map(round),
+				idleCpu: idleSince(start),
 				screening: args.smoke ? undefined : { ...judge(samples, workload.target, false), samples },
 			});
 		}
+		const after = await withClient(pool, statements);
 		const work = await counters(schema, pool, list);
 		const preparation = await withClient(pool, async (client) => {
 			strictEqual((await client.query("select pg_backend_pid() pid")).rows[0].pid, pid);
-			return statements(client);
+			return {
+				beforeScreening: before,
+				afterScreening: after,
+				afterCounters: await statements(client),
+			};
 		});
 
 		const results = [];
@@ -475,13 +565,20 @@ async function main(schema: string, owner: Pool) {
 			ok(workload);
 			let confirmation;
 			if (comparison.screening?.outcome === "confirm") {
-				loads[`before confirming ${workload.name}`] = await quietHost();
+				const idle = await quietHost();
+				idleCpu[`before confirming ${workload.name}`] = idle;
+				if (!idle) {
+					results.push({ ...comparison, outcome: "unrun" });
+					continue;
+				}
 				const clean = open();
 				try {
+					const start = cpuTimes();
 					const samples = await sample(workload, await arms(schema, clean), CONFIRMATION, WARMUPS);
 					confirmation = {
 						...judge(samples, workload.target, true),
-						load: loadavg().map(round),
+						idleCpu: idleSince(start),
+						preparation: await withClient(clean, statements),
 						samples,
 					};
 				} finally {
@@ -496,7 +593,7 @@ async function main(schema: string, owner: Pool) {
 			? "SMOKE"
 			: work.report.some((r) => r.stop) || outcomes.includes("stop")
 				? "STOP"
-				: outcomes.includes("inconclusive")
+				: outcomes.some((o) => o !== "pass")
 					? "INCONCLUSIVE"
 					: "GO";
 		const output = {
@@ -508,10 +605,10 @@ async function main(schema: string, owner: Pool) {
 				regressionLimit: REGRESSION_LIMIT,
 				noiseCeiling: NOISE_CEILING,
 				targetMedianRatio: TARGET_RATIO,
-				maxStartLoad: Number(args["max-load"]),
+				minimumIdleCpuToStart: MINIMUM_IDLE,
 			},
 			environment: env,
-			loads,
+			idleCpuBeforeStart: idleCpu,
 			results,
 			work: work.report,
 			catalogOnlyMs: args.smoke
@@ -525,6 +622,7 @@ async function main(schema: string, owner: Pool) {
 			preparation,
 			cold: args.smoke ? undefined : coldStart,
 			memory: memoryByArm(schema),
+			planChoice: await planChoice(schema, owner),
 			plans: work.plans,
 		};
 		const json = JSON.stringify(output, null, "\t").replaceAll(schema, "fixture");

@@ -5,6 +5,8 @@ export const CONFIRMATION = 101;
 export const REGRESSION_LIMIT = 1.1;
 export const NOISE_CEILING = 0.1;
 export const TARGET_RATIO = 0.75;
+// Share of idle CPU in three consecutive ten-second windows before timed work.
+export const MINIMUM_IDLE = 0.6;
 
 export interface Samples {
 	readonly original: readonly number[];
