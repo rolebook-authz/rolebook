@@ -1,6 +1,6 @@
 # Typed policy acceptance fixtures
 
-Data for the typed policy format of ROLEBOOK-187. `compilePolicyV2` of `@rolebook/core/typed`
+Data for the typed policy format. `compilePolicyV2` of `@rolebook/core/typed`
 compiles the first vector, and `tests/v4-typed-contract.test.ts` compares its output with these
 bytes. It refuses the invoice, whose operators, dates and annotations are not implemented, so nothing
 runs the cases yet. The expected results and bytes are written by hand, so that a later compiler is compared
@@ -61,14 +61,14 @@ file and the affected case.
   refused projection. ROLEBOOK-187, typed projection, for the envelope and null annotations;
   ROLEBOOK-189 for other annotations. `projected` is this fixture's name for the record, not a
   member of that envelope.
-- The detail of `explain` with `{ detail: "conditions" }`. ROLEBOOK-187's typed core does not accept
+- The detail of `explain` with `{ detail: "conditions" }`. The typed core does not accept
   that option: it returns the rule-only explanation with `optionsRejected: true` and no condition
-  detail. ROLEBOOK-188 and then ROLEBOOK-189 decide the detail. No case requests it.
+  detail. Later stages decide the detail. No case requests it.
 
 Left out of the comparison, because JSON cannot express them: that results are deeply frozen, and
 the order of members. A case's `title` describes it and is not part of any result.
 
 Disclosure. In the result of `invRedacted`, no member outside the exactly compared ones may contain
 a fact value of the request: `60`, `50`, `100`, their sum `110`, `2026-06-15`, `2026-06-01` or
-`2026-06-30`. Today every member of that result is compared exactly. ROLEBOOK-189 requires "zero disclosure
+`2026-06-30`. Today every member of that result is compared exactly. The contract requires "zero disclosure
 of values through annotations, errors or traces".

@@ -1246,7 +1246,7 @@ describe("documents without a handle", () => {
 		});
 
 		test.each<[unknown, Finding]>([
-			// Three malformed leaves of ROLEBOOK-184 in their typed form.
+			// Three malformed leaves from the condition grammar in their typed form.
 			[{ op: "equals", args: [X, { type: "int" }] }, ["INVALID_SHAPE", `${WHEN}/args/1`]],
 			[
 				{ op: "equals", args: [X, { type: { array: "int" }, lit: Array(129).fill(1) }] },
@@ -2304,6 +2304,26 @@ describe("documents without a handle", () => {
 			expect(findings(document(rules))).toEqual([]);
 			expect(reads).toBe(1);
 		});
+
+		test("a length descriptor that is not a nonnegative integer is refused without coercion", () => {
+			let calls = 0;
+			const coercible = {
+				get valueOf() {
+					calls++;
+					return () => (calls < 3 ? 1 : 300);
+				},
+			};
+			for (const bad of [coercible, "1", 1.9, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+				const rules = new Proxy([allow()], {
+					getOwnPropertyDescriptor: (target, key) =>
+						key === "length"
+							? { ...Reflect.getOwnPropertyDescriptor(target, key), value: bad }
+							: Reflect.getOwnPropertyDescriptor(target, "0"),
+				});
+				expect(findings(document(rules))).toEqual([["INVALID_SHAPE", "/roles/a/rules"]]);
+			}
+			expect(calls).toBe(0);
+		});
 	});
 
 	test("an inherited role that cannot be read is no role at all", () => {
@@ -2448,7 +2468,7 @@ test("no 1.x entry point accepts a typed document", async () => {
 });
 
 test("the acceptance cases of the invoice wait for the operators they need", () => {
-	// ROLEBOOK-189 runs them. Until then no case may look executed.
+	// A later stage runs them. Until then no case may look executed.
 	expect(readdirSync(join(acceptance, "cases"))).toHaveLength(13);
 	expect(compilePolicyV2(parse("invoice.json")).ok).toBe(false);
 });

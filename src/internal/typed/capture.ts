@@ -263,7 +263,8 @@ function ownFields(
 function ownItems(value: unknown, most: number): unknown[] | "limit" | undefined {
 	if (!Array.isArray(value)) return undefined;
 	// Read once: a proxy may give another length each time, and what was checked is what counts.
-	const length: number = Object.getOwnPropertyDescriptor(value, "length")?.value;
+	const length: unknown = Object.getOwnPropertyDescriptor(value, "length")?.value;
+	if (typeof length !== "number" || !Number.isInteger(length) || length < 0) return undefined;
 	if (length > most) return "limit";
 	const keys = Reflect.ownKeys(value);
 	if (keys.length > length + 1) return undefined;
@@ -610,7 +611,7 @@ class Reader {
 
 	/**
 	 * An operator's or a call's arguments. The third of `addMonths` says what to do past the end of a
-	 * month. ROLEBOOK-189 decides whether that word is written bare, so both spellings pass here.
+	 * month. A later stage decides whether that word is written bare, so both spellings pass here.
 	 */
 	#args(value: unknown, at: Path, least: number, most: number, months = false): void {
 		const args = this.#list(value, at, "INVALID_SHAPE", MAX.conditionNodes, (item, itemAt) => {
