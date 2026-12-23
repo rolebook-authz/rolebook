@@ -20,6 +20,7 @@ import type {
 	ResourceSharing,
 	SharingResourceConfigurations,
 } from "@rolebook/sharing";
+import { type AuditReader, auditReaders } from "./audit-read.js";
 import { bounded } from "./bound.js";
 import { type ConsoleGuardrails, guardrailsInternals } from "./guardrails.js";
 import {
@@ -71,6 +72,50 @@ export interface ConsoleAuditOptions {
 	readonly leaseMs?: number;
 	/** Integer 100..60_000. Default 2_000. */
 	readonly pollMs?: number;
+}
+
+/** What `auditRead.authorize` is asked. A fresh frozen object, with a fresh frozen `range`, for every call. */
+export interface ConsoleAuditReadRequest {
+	readonly operation: "audit.list";
+	/** Always the connector's `consolePrincipal`, copied and frozen when the connector was created. */
+	readonly principal: ResourceRef;
+	/** The requested tenant, or another tenant that an event of the page names. */
+	readonly tenantId: string;
+	readonly resourceType: string;
+	/** As the console sent them. */
+	readonly range: { readonly from: string; readonly to: string };
+	readonly order: "desc" | "asc";
+	/** Present only when the request filters by resource. It narrows the answer, not the authority asked for. */
+	readonly resourceId?: string;
+	/** Present only when the console sent one. A reference for the host; it grants nothing. */
+	readonly authorizationId?: string;
+}
+
+/** Let the console read Sharing audit history from this application's database, page by page. */
+export interface ConsoleAuditReadOptions {
+	/**
+	 * Decide whether the console principal may read the whole stored audit history of this resource
+	 * type in this tenant for this range: deleted resources and earlier resources that had the same
+	 * ID included. Required. Only a literal `true` allows.
+	 *
+	 * Asked for the request's tenant when the command starts and again before the page is released,
+	 * each time only if `isTenantEnabled` allowed it. A refusal refuses the command.
+	 *
+	 * Asked for another tenant that an event names with the same request and that tenant's ID, also
+	 * after `isTenantEnabled`: at most once while the page is collected, and at most once more before
+	 * release, if an event that was kept names it. A refusal leaves the event out, and ends the checks
+	 * for it.
+	 *
+	 * A call that times out by `commandTimeoutMs` or loses a database race answers `BUSY`, also after
+	 * rows were collected, and another throw `INTERNAL`, both retryable. A call for a later row that is
+	 * still pending when the time for collecting is over ends the page before that row instead.
+	 */
+	readonly authorize: (request: ConsoleAuditReadRequest) => boolean | Promise<boolean>;
+	/**
+	 * Refuse a request whose `range.from` is more than this many milliseconds before the connector's
+	 * clock. Integer 1_000..Number.MAX_SAFE_INTEGER. No default: without it any range is read.
+	 */
+	readonly maxLookbackMs?: number;
 }
 
 export type ConsoleSharing = ResourceSharing<SharingResourceConfigurations> & {
@@ -146,6 +191,13 @@ export interface ConsoleConnectorOptions {
 	 */
 	readonly inspection?: boolean;
 	readonly audit?: ConsoleAuditOptions;
+	/**
+	 * Advertise `audit.read` and answer `audit.list`. Off unless set. Independent of `audit` (the
+	 * outbox copies) and of `authorizeAdministration`. Needs the Sharing instance that
+	 * `createSharing` or `createVersionedSharing` returned, with a first-party SQL adapter for every
+	 * resource type; otherwise construction throws.
+	 */
+	readonly auditRead?: ConsoleAuditReadOptions;
 	readonly enableDecisionEvents?: boolean;
 	/**
 	 * The guardrail set this application runs, from `createConsoleGuardrails()` over the same
@@ -286,38 +338,149 @@ export interface ResolvedOptions extends ConsoleConnectorOptions {
 	 */
 	readonly stateSql: ConnectorSqlInternals | undefined;
 	readonly auditSettings?: { batchSize: number; leaseMs: number; pollMs: number };
+	/** The validated `auditRead`. Only this turns `audit.list` on; `auditRead` is not read again. */
+	readonly auditReadSettings:
+		| {
+				/** The callback as captured at construction. `audit-read.ts` bounds every call. */
+				readonly authorize: (request: ConsoleAuditReadRequest) => unknown;
+				/** The caller's own `isTenantEnabled`, not the bounded wrapper, so each call has one timer. */
+				readonly isTenantEnabled: (tenantId: string) => unknown;
+				readonly maxLookbackMs: number | undefined;
+				/** By resource type. Never empty. */
+				readonly readers: ReadonlyMap<string, AuditReader>;
+				/** The frozen copy that every other command uses too. */
+				readonly principal: ResourceRef;
+		  }
+		| undefined;
+}
+
+const AUDIT_READ_KEYS: readonly PropertyKey[] = ["authorize", "maxLookbackMs"];
+
+/**
+ * Check `auditRead` and find the reader of every resource type. An unknown key is refused: a
+ * misspelled `maxLookbackMs` would be a limit that is silently not applied. An accessor is refused
+ * because it could answer differently on a later read. `shared` holds what the caller's options
+ * object was asked for once, so that audit reads and every other command use the same values.
+ */
+function resolveAuditRead(
+	auditRead: unknown,
+	shared: Pick<ConsoleConnectorOptions, "isTenantEnabled" | "sharing"> & {
+		readonly principal: ResourceRef;
+	},
+): ResolvedOptions["auditReadSettings"] {
+	if (auditRead === undefined) return undefined;
+	const invalid = () => new TypeError("Invalid auditRead options");
+	if (auditRead === null || typeof auditRead !== "object") throw invalid();
+	const prototype: unknown = Object.getPrototypeOf(auditRead);
+	if (prototype !== Object.prototype && prototype !== null) throw invalid();
+	const values = new Map<PropertyKey, unknown>();
+	for (const key of Reflect.ownKeys(auditRead)) {
+		const property = Object.getOwnPropertyDescriptor(auditRead, key);
+		if (!AUDIT_READ_KEYS.includes(key) || !property || !("value" in property)) throw invalid();
+		values.set(key, property.value);
+	}
+	const authorize = values.get("authorize");
+	if (typeof authorize !== "function") throw new TypeError("Invalid auditRead authorize");
+	const lookback = values.get("maxLookbackMs");
+	return Object.freeze({
+		authorize: authorize as (request: ConsoleAuditReadRequest) => unknown,
+		isTenantEnabled: shared.isTenantEnabled,
+		// Without a fallback, so that `null` is refused instead of meaning some limit.
+		maxLookbackMs:
+			lookback === undefined
+				? undefined
+				: integer(lookback, Number.NaN, 1_000, Number.MAX_SAFE_INTEGER, "audit lookback"),
+		readers: auditReaders(shared.sharing),
+		principal: shared.principal,
+	});
+}
+
+/** Every option by name; the type refuses a list that misses one or has another. */
+const OPTION_NAMES = Object.keys({
+	url: true,
+	environmentId: true,
+	serviceKey: true,
+	signingKeys: true,
+	sharing: true,
+	consolePrincipal: true,
+	isTenantEnabled: true,
+	schema: true,
+	state: true,
+	directory: true,
+	inspection: true,
+	audit: true,
+	auditRead: true,
+	enableDecisionEvents: true,
+	guardrails: true,
+	authorizeAdministration: true,
+	exportInvitationTokens: true,
+	accessRead: true,
+	policyPreview: true,
+	previewSample: true,
+	delegatedGrants: true,
+	connector: true,
+	instanceId: true,
+	clock: true,
+	random: true,
+	WebSocket: true,
+	idleTimeoutMs: true,
+	commandTimeoutMs: true,
+	maxPendingBytes: true,
+} satisfies Record<keyof ConsoleConnectorOptions, true>) as (keyof ConsoleConnectorOptions)[];
+
+/**
+ * Read every option exactly once. A getter could answer each read differently, so the values that
+ * are checked must be the values that are used. By name, not by spreading, so that a getter on a
+ * prototype or one that is not enumerable is read like any other.
+ */
+function readOptions(input: ConsoleConnectorOptions): ConsoleConnectorOptions {
+	const values: Record<string, unknown> = {};
+	for (const name of OPTION_NAMES) {
+		const value = input[name];
+		if (value !== undefined) values[name] = value;
+	}
+	return values as unknown as ConsoleConnectorOptions;
 }
 
 /** Every option is checked once, before any connection; a malformed value throws. */
-export function resolveOptions(options: ConsoleConnectorOptions): ResolvedOptions {
-	if (!options || typeof options !== "object") throw new TypeError("Invalid connector options");
+export function resolveOptions(input: ConsoleConnectorOptions): ResolvedOptions {
+	if (!input || typeof input !== "object") throw new TypeError("Invalid connector options");
+	// `input` is not used below this line.
+	const { auditRead, consolePrincipal, isTenantEnabled, sharing, ...options } = readOptions(input);
 	if (!validConsoleUrl(options.url)) throw new TypeError("Invalid console URL");
 	if (typeof options.environmentId !== "string" || !ID.test(options.environmentId))
 		throw new TypeError("Invalid environment ID");
 	if (typeof options.serviceKey !== "string" || !/^\S{1,4096}$/.test(options.serviceKey))
 		throw new TypeError("Invalid service key");
-	const keys = options.signingKeys;
-	if (!Array.isArray(keys) || keys.length < 1 || keys.length > 8 || !keys.every(validSigningKey))
+	const given: unknown = options.signingKeys;
+	if (!Array.isArray(given)) throw new TypeError("Invalid signing keys");
+	const count = given.length;
+	if (!Number.isInteger(count) || count < 1 || count > 8)
 		throw new TypeError("Invalid signing keys");
+	const keys: SigningPublicKey[] = [];
+	for (let index = 0; index < count; index++) {
+		const entry: unknown = given[index];
+		if (!entry || typeof entry !== "object") throw new TypeError("Invalid signing keys");
+		const { kid, publicKey } = entry as Partial<SigningPublicKey>;
+		const copy = Object.freeze({ kid, publicKey });
+		if (!validSigningKey(copy)) throw new TypeError("Invalid signing keys");
+		keys.push(copy);
+	}
 	if (new Set(keys.map((key) => key.kid)).size !== keys.length)
 		throw new TypeError("Duplicate signing key");
-	const sharing = options.sharing;
 	if (!sharing || typeof sharing.forTenant !== "function") throw new TypeError("Invalid sharing");
-	const principal = options.consolePrincipal;
-	if (
-		!principal ||
-		typeof principal.type !== "string" ||
-		typeof principal.id !== "string" ||
-		!ID.test(principal.type) ||
-		!ID.test(principal.id)
-	)
+	if (!consolePrincipal) throw new TypeError("Invalid console principal");
+	const { type, id } = consolePrincipal;
+	if (typeof type !== "string" || typeof id !== "string" || !ID.test(type) || !ID.test(id))
 		throw new TypeError("Invalid console principal");
-	if (typeof options.isTenantEnabled !== "function") throw new TypeError("Invalid tenant gate");
+	const principal: ResourceRef = Object.freeze({ type, id });
+	if (typeof isTenantEnabled !== "function") throw new TypeError("Invalid tenant gate");
 	if (!AppSchema.safeParse(options.schema).success) throw new TypeError("Invalid app schema");
 	const state = options.state;
 	if (!state || typeof state.admitCommand !== "function") throw new TypeError("Invalid state");
 	// A store of another environment would answer from that environment's receipts and policy.
-	if (state.environmentId !== options.environmentId)
+	const { environmentId } = state;
+	if (environmentId !== options.environmentId)
 		throw new TypeError("State store belongs to another environment");
 	if (options.inspection !== undefined && typeof options.inspection !== "boolean")
 		throw new TypeError("Invalid inspection flag");
@@ -361,6 +524,7 @@ export function resolveOptions(options: ConsoleConnectorOptions): ResolvedOption
 			))
 	)
 		throw new TypeError("Invalid audit options");
+	const auditReadSettings = resolveAuditRead(auditRead, { isTenantEnabled, sharing, principal });
 	const instanceId = options.instanceId ?? `rbc_${crypto.randomUUID().replaceAll("-", "")}`;
 	if (typeof instanceId !== "string" || !ID.test(instanceId))
 		throw new TypeError("Invalid instance ID");
@@ -381,7 +545,7 @@ export function resolveOptions(options: ConsoleConnectorOptions): ResolvedOption
 	// The interface's methods by name, so a class-based store (methods on its prototype) is
 	// wrapped as well as a plain object.
 	const boundedState = Object.freeze({
-		environmentId: state.environmentId,
+		environmentId,
 		...Object.fromEntries(
 			STORE_METHODS.map((name) => {
 				const method = state[name];
@@ -394,15 +558,15 @@ export function resolveOptions(options: ConsoleConnectorOptions): ResolvedOption
 	const stateSql = connectorSqlInternals(state);
 	return {
 		...options,
+		sharing,
+		consolePrincipal: principal,
 		state: boundedState,
 		// Set from the store itself, never taken from the options object.
 		stateSql,
 		cursorKey: randomBytes(32),
-		isTenantEnabled: bound(options.isTenantEnabled),
+		isTenantEnabled: bound(isTenantEnabled),
 		...(authorize ? { authorizeAdministration: bound(authorize) } : {}),
-		signingKeys: Object.freeze(
-			keys.map((key) => Object.freeze({ kid: key.kid, publicKey: key.publicKey })),
-		),
+		signingKeys: Object.freeze(keys),
 		clock: options.clock ?? (() => new Date()),
 		random: options.random ?? Math.random,
 		instanceId,
@@ -432,5 +596,7 @@ export function resolveOptions(options: ConsoleConnectorOptions): ResolvedOption
 					},
 				}
 			: {}),
+		// Always written, after the spread: a property of that name on the caller's object is nothing.
+		auditReadSettings,
 	};
 }

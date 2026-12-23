@@ -32,8 +32,9 @@ import {
 	tenantRolesPreviewCommand,
 	tenantRolesUsageCommand,
 } from "./admin-reads.js";
+import { type AuditClose, auditList } from "./audit-read.js";
 import { bounded, CallTimedOut, retryableBeforeEffect, serializationFailure } from "./bound.js";
-import { ignore } from "./events.js";
+import { type ConsoleConnectorEvent, ignore } from "./events.js";
 import {
 	type FenceOutcome,
 	type FencePlan,
@@ -100,7 +101,7 @@ const CAPABILITY_OF: Readonly<Record<CommandName, Capability>> = {
 	// Appended under the existing capability, so `hello` stays readable by older consoles.
 	"governance.listRequests": "access.read",
 	"delegation.listGrants": "access.read",
-	// Not implemented here yet: the capability is never advertised and the command is refused.
+	// Advertised only with the `auditRead` option; without it the command is refused.
 	"audit.list": "audit.read",
 	"command.lookup": "command.lookup",
 	"sharing.execute": "sharing.execute",
@@ -125,6 +126,7 @@ const IMPLEMENTED: ReadonlySet<CommandName> = new Set<CommandName>([
 	"tenantRoles.usage",
 	"governance.listRequests",
 	"delegation.listGrants",
+	"audit.list",
 	"command.lookup",
 	"sharing.execute",
 	"policy.activate",
@@ -167,6 +169,7 @@ export function capabilities(options: ResolvedOptions): Capability[] {
 		result.push("tenantRoles");
 	if (options.enableDecisionEvents === true) result.push("decision.events");
 	if (options.audit) result.push("audit.outbox");
+	if (options.auditReadSettings) result.push("audit.read");
 	return result;
 }
 
@@ -1739,7 +1742,7 @@ async function adminRead(options: ResolvedOptions, frame: Command): Promise<unkn
 }
 
 /** Seal a host continuation: AES-256-GCM under a key that never leaves this connector. */
-function seal(options: ResolvedOptions, cursor: string, scope: string): string {
+export function seal(options: ResolvedOptions, cursor: string, scope: string): string {
 	const iv = randomBytes(12);
 	const cipher = createCipheriv("aes-256-gcm", options.cursorKey, iv);
 	cipher.setAAD(Buffer.from(scope, "utf8"));
@@ -1747,7 +1750,7 @@ function seal(options: ResolvedOptions, cursor: string, scope: string): string {
 	return Buffer.concat([iv, cipher.getAuthTag(), body]).toString("base64url");
 }
 
-function unseal(options: ResolvedOptions, sealed: string, scope: string): string {
+export function unseal(options: ResolvedOptions, sealed: string, scope: string): string {
 	try {
 		const bytes = Buffer.from(sealed, "base64url");
 		// Nonce and a full 16-byte tag, and nothing that is not canonical base64url.
@@ -1771,6 +1774,14 @@ export interface RunContext {
 	readonly sweep: boolean;
 	/** For a change: the latest time its result (an invitation token included) may be released. */
 	tokenDeadline?: number;
+	/** For `audit.list`: the clock sample its admission was judged at. Its work window starts there. */
+	readonly admittedAt?: number;
+	/** For `audit.list`: `performance.now()` at that sample, `NaN` when it could not be read. */
+	readonly admittedOrigin?: number;
+	/** For `audit.list`: the check to make right before its result is handed to the socket. */
+	auditClose?: () => AuditClose;
+	/** For `audit.list`: why its page could not be read. */
+	auditReadFailure?: Extract<ConsoleConnectorEvent, { type: "audit_read" }>["reason"];
 }
 
 /** Run one verified, bound, supported command and return its result value. */
@@ -1787,6 +1798,20 @@ export async function runCommand(
 	};
 	try {
 		assertSupported(options, frame.name);
+		// Its own path: the checks below look into what a host callback threw, unguarded.
+		if (frame.name === "audit.list") {
+			const outcome = await auditList(
+				options,
+				frame.params,
+				deadline,
+				context.admittedAt,
+				context.admittedOrigin,
+			);
+			context.auditClose = outcome.close;
+			if (outcome.ok) return outcome.result;
+			if (outcome.diagnostic) context.auditReadFailure = outcome.diagnostic;
+			throw outcome.failure;
+		}
 		await assertTenant(options, frame.params);
 		// A change checks its own deadline at admission, after a receipt lookup; others check it here.
 		if (frame.name !== "sharing.execute") effectTime(options, deadline);

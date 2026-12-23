@@ -53,12 +53,22 @@ const request = (values: Partial<AuditReadRequest> = {}): AuditReadRequest => ({
 const boundAdapter = (sharing: object) =>
 	getStaticTransactionRuntime(sharing)?.access.resources.document?.adapter as SharingAdapter;
 
+/** Every resource type of the bound runtime has its own reader, as `auditRead` of the connector needs. */
+function expectEveryReader(sharing: object) {
+	const resources = getStaticTransactionRuntime(sharing)?.access.resources ?? {};
+	const types = Reflect.ownKeys(resources) as string[];
+	expect(types).not.toEqual([]);
+	for (const type of types)
+		expect(sharingAuditReader(resources[type]?.adapter as SharingAdapter)?.resourceType).toBe(type);
+}
+
 function boundReads(dialect: string, withWorld: WorldRunner) {
 	for (const mode of ["single", "membership-table"] as const)
 		test(`${dialect}, ${mode}: the bound adapter's reader reads outside an admission`, () =>
 			withWorld({ mode }, async (world) => {
 				const adapter = boundAdapter(world.kit.sharing);
 				expect(adapter).toBe(world.kit.adapters.document as never);
+				expectEveryReader(world.kit.sharing);
 				const reader = sharingAuditReader(adapter);
 				if (!reader) throw new Error("no reader is registered");
 				await world.createDocument("d-1");
@@ -102,6 +112,7 @@ describe("the audit reader of a membership-bound kit", () => {
 		const kit = await buildTenancyKit(pgOptions(pool, createPgExecutor(pool)));
 		try {
 			expect(sharingAuditReader(boundAdapter(kit.sharing))?.resourceType).toBe("document");
+			expectEveryReader(kit.sharing);
 		} finally {
 			await kit.close();
 			await pool.end();

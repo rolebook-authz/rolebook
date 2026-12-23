@@ -28,6 +28,15 @@ export type ConsoleConnectorEvent =
 			/** Why the console refused the batch; absent when it was acknowledged. */
 			readonly reason?: "not_primary" | "invalid";
 	  }
+	| {
+			/** An `audit.list` page that could not be read, by fixed reason. */
+			readonly type: "audit_read";
+			readonly reason:
+				| "invalid_audit_row"
+				| "reader_contract"
+				| "unsupported_database"
+				| "read_failed";
+	  }
 	| { readonly type: "frame_rejected"; readonly reason: "malformed" | "oversized" | "overloaded" };
 
 export type ConsoleConnectorEventType = ConsoleConnectorEvent["type"];

@@ -118,8 +118,8 @@ These additions keep protocol version 1, and every frame is still a strict schem
 A connector that can read the application's Sharing audit history on request advertises the
 `audit.read` capability. The console then asks for one page at a time with `audit.list`, a signed
 read with `seq` 0 and a window of at most `READ_TTL_MS`. It is separate from `audit.outbox`, which
-pushes `audit.batch` frames. `@rolebook/connector` does not advertise `audit.read` yet and answers
-`audit.list` with `UNSUPPORTED_COMMAND`.
+pushes `audit.batch` frames. `@rolebook/connector` advertises `audit.read` when the application sets
+its `auditRead` option, and answers `audit.list` with `UNSUPPORTED_COMMAND` without it.
 
 `commandId` must be null. An `audit.list` frame with any other `commandId` is malformed, and a
 connector closes the connection with 4400 (`BAD_FRAME`). The other reads send null by convention, and
@@ -135,7 +135,7 @@ parse its signed, outgoing frame with `Command` before it sends it.
 | `order` | `"desc"` (newest first, the default) or `"asc"`, by time, then resource ID, then event ID |
 | `resourceId` | Optional. Only this resource's events. It is the only filter |
 | `authorizationId` | Optional. A reference for the application's own authorization check. It grants nothing by itself |
-| `cursor` | Optional. The `nextCursor` of an earlier page, unchanged, with the same other parameters. 1 to 2,048 Unicode code points, well-formed. Left out of the first request |
+| `cursor` | Optional. The `nextCursor` of an earlier page, unchanged, with the same `tenantId`, `resourceType`, `range` (both strings exactly as first sent), `order` and `resourceId`. `limit` and `authorizationId` may differ from page to page. A connector answers a cursor sent with other values `INVALID_PARAMS`. 1 to 2,048 Unicode code points, well-formed. Left out of the first request |
 | `limit` | 1 to 100, 100 when left out |
 
 The signature covers the parameters as sent. `order` and `limit` get their defaults when a connector
@@ -189,12 +189,13 @@ order and a move's `fromTenantId` and `toTenantId` are not compared. The cursor 
 progress: two different sealed strings can name the same position, so a connector must still make sure
 that every `nextCursor` is past the position it was asked to continue from.
 
-A `resource.moved` event that names a tenant that is not enabled, in `fromTenantId` or `toTenantId`,
-is withheld whole. The result gives no count of withheld events, and the cursor advances past them.
+An event of any action that names another tenant than the requested one is withheld whole unless the
+connector's host allows that tenant too. For `@rolebook/connector`, `isTenantEnabled` and
+`auditRead.authorize` must both answer `true` for it. The result gives no count of withheld events, and the cursor advances past them.
 
 A page of 100 events can be larger than a frame, because a timestamp may have any number of
-fractional digits. The schema does not bound the size of a page in bytes. The connector enforces a
-separate page budget of 512 KiB, which comes with its `audit.list` handler in a later pull request.
+fractional digits. The schema does not bound the size of a page in bytes. `@rolebook/connector`
+enforces a page budget of 512 KiB and ends a page early, with a cursor, rather than pass it.
 
 An `AuditEvent` has `id`, `tenantId`, `resourceType`, `resourceId`, `actor`, `action` and
 `occurredAt`, and, where the action has them, `subject`, `invitationId`, `fromTenantId` and

@@ -1,4 +1,12 @@
 export {
+	AUDIT_READ_BURST,
+	AUDIT_READ_INTERVAL_MS,
+	AUDIT_WORK_BUDGET_MS,
+	MAX_AUDIT_PAGE_BYTES,
+	MAX_AUDIT_READER_CALLS,
+	MAX_CONCURRENT_AUDIT_READS,
+} from "./audit-read.js";
+export {
 	DISABLED_TENANT_AUDIT_REASON,
 	INVALID_AUDIT_REASON,
 	UNMAPPED_AUDIT_REASON,
@@ -26,6 +34,8 @@ export type {
 export type {
 	ConsoleAdministrationRequest,
 	ConsoleAuditOptions,
+	ConsoleAuditReadOptions,
+	ConsoleAuditReadRequest,
 	ConsoleConnectorOptions,
 	ConsoleDelegatedGrants,
 	ConsoleDirectory,

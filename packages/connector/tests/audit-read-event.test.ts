@@ -3,7 +3,7 @@
  * audit reader itself. The connector depends on both; here the two definitions must agree.
  */
 import { describe, expect, test } from "bun:test";
-import { commandSchemas, OutboxEvent } from "@rolebook/connector-protocol";
+import { commandSchemas, OutboxEvent, parseCommandResult } from "@rolebook/connector-protocol";
 import {
 	type AuditReadRequest,
 	registerSharingAuditReader,
@@ -57,15 +57,6 @@ function read(stored: readonly StoredAuditRow[], values: Partial<AuditReadReques
 	return reader.read({ ...request, ...values });
 }
 
-type Schema = { safeParse(value: unknown): { success: boolean; data?: unknown } };
-/**
- * Present once the protocol has the `audit.list` command (pull request #124). When that is on `main`,
- * remove this lookup and the `skipIf` below, so the check can never be skipped.
- */
-const auditList = (
-	commandSchemas as Readonly<Record<string, { params: Schema; result: Schema } | undefined>>
-)["audit.list"];
-
 describe("the events Sharing's audit reader releases", () => {
 	test("cover every protocol action and parse as strict outbox events, without a key", async () => {
 		const events = (await read(rows)).rows.map((row) => row.event);
@@ -83,10 +74,16 @@ describe("the events Sharing's audit reader releases", () => {
 		);
 	});
 
-	test.skipIf(!auditList)("are exactly what an audit.list result accepts", async () => {
+	test("are exactly what an audit.list result accepts", async () => {
 		const events = (await read(rows)).rows.map((row) => row.event);
 		const result = { events, nextCursor: null, exhausted: true };
-		expect(auditList?.result.safeParse(result)).toEqual({ success: true, data: result });
+		expect(commandSchemas["audit.list"].result.safeParse(result)).toEqual({
+			success: true,
+			data: result as never,
+		});
+		const { tenantId, resourceType, range, order, limit } = request;
+		const params = { tenantId, resourceType, range, order, limit };
+		expect(parseCommandResult("audit.list", params, result)).toEqual(result as never);
 	});
 
 	test("stop at Sharing's ID bound, which is stricter than the protocol's", async () => {

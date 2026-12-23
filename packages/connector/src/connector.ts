@@ -20,6 +20,7 @@ import {
 	verifyEnvelope,
 } from "@rolebook/connector-protocol";
 import { z } from "zod";
+import { createAuditRate, MAX_CONCURRENT_AUDIT_READS, readElapsed } from "./audit-read.js";
 import { AuditStream } from "./audit.js";
 import {
 	advertisedGuardrails,
@@ -152,6 +153,9 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 	/** Counts accepted `start()` calls, so a close can tell that a host callback restarted. */
 	let run = 0;
 	let reads = 0;
+	/** Of `reads`, the `audit.list` commands. */
+	let auditReads = 0;
+	const auditRate = createAuditRate();
 	let mutating = 0;
 	let maxMutating = 0;
 	let mutationTail: Promise<unknown> = Promise.resolve();
@@ -578,9 +582,17 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 		const hash = payloadHash(frame);
 		// The incoming ID is looked up before anything is evicted; an entry past its window is gone.
 		const at = now();
+		const auditFrame = frame.name === "audit.list" && options.auditReadSettings !== undefined;
+		// Read beside `at`: everything from here on, the ACK included, counts as time of the command.
+		const origin = auditFrame ? readElapsed() : undefined;
 		// Last check before the change is remembered, acknowledged and started: the host's clock may
 		// have stopped the connector.
 		if (!usable(target)) return;
+		// An invalid clock would make the lookups below drop completed entries of either cache.
+		if (auditFrame && !Number.isFinite(at)) {
+			send(failure(frame, "CLOCK_SKEW"), target);
+			return;
+		}
 		const fresh = (cache: Map<string, DedupEntry>) => {
 			const entry = cache.get(frame.id);
 			if (entry?.completedAt !== undefined && !(at - entry.completedAt <= DEDUP_WINDOW_MS)) {
@@ -629,25 +641,56 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 			send(failure(frame, "BUSY", true), target);
 			return;
 		}
+		if (auditFrame && auditReads >= MAX_CONCURRENT_AUDIT_READS) {
+			send(failure(frame, "BUSY", true, { code: "AUDIT_READ_ACTIVE" }), target);
+			return;
+		}
 		if (!entry) {
 			prune(cache, at, ordered);
 			if (cache.size >= MAX_DEDUP_ENTRIES) {
 				send(failure(frame, "BUSY", true), target);
 				return;
 			}
+		}
+		if (auditFrame) {
+			// Taken last, so only an admitted command pays. It is not given back, whatever follows.
+			const retryAfterMs = auditRate.take(at);
+			if (retryAfterMs > 0) {
+				send(failure(frame, "BUSY", true, { code: "AUDIT_RATE_LIMITED", retryAfterMs }), target);
+				return;
+			}
+		}
+		if (!entry) {
 			entry = { id: frame.id, hash, expires, target, running: false };
 			cache.set(frame.id, entry);
 		}
 		const current = entry;
 		current.running = true;
 		current.target = target;
-		send({ type: "command.ack", v: 1, envelopeId: frame.id }, target);
+		const ack: Frame = { type: "command.ack", v: 1, envelopeId: frame.id };
+		if (auditFrame) {
+			let acked = false;
+			try {
+				acked = send(ack, target);
+			} catch {
+				acked = false;
+			}
+			if (!acked) {
+				// Nothing ran. An entry left running would answer every redelivery `BUSY`.
+				if (cache.get(frame.id) === current) forget(cache, frame.id);
+				return;
+			}
+		} else send(ack, target);
 		if (ordered) {
 			mutating++;
 			maxMutating = Math.max(maxMutating, mutating);
 		} else reads++;
+		if (auditFrame) auditReads++;
 		let result: ResultFrame;
-		const context: RunContext = { sweep: synced };
+		const context: RunContext =
+			origin === undefined
+				? { sweep: synced }
+				: { sweep: synced, admittedAt: at, admittedOrigin: origin };
 		try {
 			// It may have waited behind earlier changes; it does not start after its expiry.
 			const value = commandSchemas[frame.name].result.parse(
@@ -668,6 +711,27 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 		} finally {
 			if (ordered) mutating--;
 			else reads--;
+			if (auditFrame) auditReads--;
+		}
+		if (auditFrame) {
+			// The last check of the clock, the work window and the lookback. Nothing of the host runs
+			// between it and the socket, so the events wait until the delivery was attempted.
+			const closed = context.auditClose?.() ?? { at: Number.NaN };
+			if (result.ok && closed.failure) {
+				const { code, retryable, details } = closed.failure;
+				result = failure(frame, code, retryable, details);
+			}
+			current.running = false;
+			current.completedAt = closed.at;
+			try {
+				deliver(current, result, current.target);
+			} finally {
+				// The command's outcome, not a receipt: also when the socket is closed or `send` threw.
+				report(frame, result);
+				const reason = closed.diagnostic ?? context.auditReadFailure;
+				if (!result.ok && reason) hub.emit({ type: "audit_read", reason });
+			}
+			return;
 		}
 		report(frame, result);
 		current.running = false;
