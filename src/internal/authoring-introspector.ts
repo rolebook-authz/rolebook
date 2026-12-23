@@ -34,12 +34,21 @@ const OFFERED_OPERATORS = [
 	"greaterThanOrEqual",
 ] as const satisfies readonly ValueOperator[];
 
-type MissingOperator = Exclude<ValueOperator, (typeof OFFERED_OPERATORS)[number]>;
+/** The operators with an entry of exactly that type: an entry widened to a union offers none. */
+type Offered<Entries extends readonly ValueOperator[]> = {
+	[Index in keyof Entries]: {
+		[Operator in ValueOperator]: [Entries[Index], Operator] extends [Operator, Entries[Index]]
+			? Operator
+			: never;
+	}[ValueOperator];
+}[number];
 
 /** Compiles only while the list above offers every `ValueOperator`; the error names an omission. */
-const VALUE_OPERATORS: [MissingOperator] extends [never]
+const VALUE_OPERATORS: [ValueOperator] extends [Offered<typeof OFFERED_OPERATORS>]
 	? readonly ValueOperator[]
-	: readonly ValueOperator[] & { readonly missingOperator: MissingOperator } = OFFERED_OPERATORS;
+	: readonly ValueOperator[] & {
+			readonly missingOperator: Exclude<ValueOperator, Offered<typeof OFFERED_OPERATORS>>;
+		} = OFFERED_OPERATORS;
 
 const EMPTY: readonly never[] = Object.freeze([]);
 

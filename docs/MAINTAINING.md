@@ -177,10 +177,13 @@ The root task inside the runner is `verify:core`, never `verify`, so the runner 
   `--selection-file`, installs the packed tarballs and runs the runtime fixtures. See
   [RUNTIME_SUPPORT.md](./RUNTIME_SUPPORT.md).
 - `bun run lint:workflows` runs the pinned, hash-checked actionlint over `.github/workflows`.
-- `bun verification/authoring/operator-omissions.ts` edits the operator list behind
-  `introspectAuthoring` in disposable copies. It checks that the source type check rejects each
-  omission by name, and that the introspector tests catch a swapped or repeated entry. After adding
-  a `ValueOperator`, update the handwritten lists there and in
+- `bun verification/authoring/operator-omissions.ts` checks the operator list behind
+  `introspectAuthoring` by editing it in disposable copies. The source type check rejects an omitted
+  operator by name, an unknown entry, and an entry widened to a union such as `ValueOperator`. The
+  type check accepts a swapped or repeated entry; the introspector tests catch those. The script
+  refuses a list that holds anything but double-quoted operators, such as an assertion, a comment or
+  a spread, and `tests/v4-authoring-operator-omissions.test.ts` checks that refusal. After adding a
+  `ValueOperator`, update the handwritten lists in the script and in
   `tests/v4-authoring-introspector.test.ts`.
 
 ### Better Auth compatibility matrix

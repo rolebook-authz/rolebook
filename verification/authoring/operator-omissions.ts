@@ -2,13 +2,20 @@
  * Proves that the authoring editor cannot silently lose, reorder or repeat a value operator.
  *
  * Each case edits the offered list in its own disposable copy of the repository's sources, then
- * runs the real source type check (`bun run typecheck`) and the introspector tests there:
+ * runs the real source type check (`bun run typecheck`) there and, where the case depends on them,
+ * the introspector tests:
  *
- * - the unmodified copy passes both;
+ * - the untouched copy passes both;
  * - removing any one operator fails the type check with exactly the missing-operator error naming
  *   it, and independently fails the handwritten order test;
+ * - an entry widened to `ValueOperator`, or a spread in place of an entry, counts as missing;
  * - an unknown entry fails the type check;
  * - swapping two entries fails the order test, and repeating one fails the uniqueness test.
+ *
+ * The list may hold only comma-separated double-quoted operators. The script refuses anything else
+ * (an assertion, a comment, a spread) before editing, because rebuilding such a list would repair
+ * it and prove nothing about the real source. `tests/v4-authoring-operator-omissions.test.ts`
+ * checks those refusals.
  *
  * A broken import, a missing compiler or any other failure does not count as a caught case.
  *
@@ -45,11 +52,15 @@ const OPERATORS = [
 ];
 
 type Run = { readonly exitCode: number; readonly output: string };
+/** Returns why the run does not prove its case, or `undefined` when it does. */
+type Judge = (run: Run) => string | undefined;
 type Case = {
 	readonly name: string;
-	readonly operators: readonly string[];
-	/** Returns why the case is not proven, or `undefined` when it is. */
-	readonly judge: (typecheck: Run, suite: Run) => string | undefined;
+	/** The edited list as TypeScript expressions; without it, the copied source stays untouched. */
+	readonly entries?: readonly string[];
+	readonly typecheck: Judge;
+	/** The introspector tests run only for a case that judges them. */
+	readonly suite?: Judge;
 };
 
 /** The first line of each compiler error; its indented detail lines are joined on. */
@@ -68,52 +79,78 @@ const failedTests = (output: string): string[] =>
 		(match) => match[1] as string,
 	);
 
-const typecheckPassed = (run: Run): boolean =>
-	run.exitCode === 0 && compilerErrors(run.output).length === 0;
+const passesTypecheck: Judge = (run) =>
+	run.exitCode === 0 && compilerErrors(run.output).length === 0
+		? undefined
+		: "the type check failed";
 
-function rejectsOmission(typecheck: Run, operator: string): string | undefined {
-	const errors = compilerErrors(typecheck.output);
-	if (typecheck.exitCode === 0) return "the type check passed";
-	if (errors.length !== 1) return `expected one compiler error, got ${errors.length}`;
-	const [error] = errors as [string];
-	if (!error.startsWith(`${SOURCE}(`) || !error.includes(": error TS2322: "))
-		return "the compiler error is not an assignment error in the introspector";
-	if (!error.includes(`required in type '{ readonly missingOperator: "${operator}"; }'`))
-		return `the compiler error does not name ${operator} as the missing operator`;
-	return undefined;
-}
+const reportsMissing =
+	(...operators: readonly string[]): Judge =>
+	(run) => {
+		const errors = compilerErrors(run.output);
+		if (run.exitCode === 0) return "the type check passed";
+		if (errors.length !== 1) return `expected one compiler error, got ${errors.length}`;
+		const [error] = errors as [string];
+		if (!error.startsWith(`${SOURCE}(`) || !error.includes(": error TS2322: "))
+			return "the compiler error is not an assignment error in the introspector";
+		const missing = operators.map(quoted).join(" | ");
+		if (!error.includes(`required in type '{ readonly missingOperator: ${missing}; }'`))
+			return `the compiler error does not name ${missing} as missing`;
+		return undefined;
+	};
 
-function failsTest(suite: Run, name: string): string | undefined {
-	if (suite.exitCode === 0) return "the introspector tests passed";
-	return failedTests(suite.output).includes(name) ? undefined : `"${name}" did not fail`;
-}
+const failsTest =
+	(name: string): Judge =>
+	(run) => {
+		if (run.exitCode === 0) return "the introspector tests passed";
+		return failedTests(run.output).includes(name) ? undefined : `"${name}" did not fail`;
+	};
 
-const swapped = [...OPERATORS];
+const quoted = (operator: string): string => `"${operator}"`;
+const ENTRIES = OPERATORS.map(quoted);
+const WIDENED = [`${ENTRIES[0]} as ValueOperator`, ...ENTRIES.slice(1)];
+
+const swapped = [...ENTRIES];
 [swapped[9], swapped[10]] = [swapped[10] as string, swapped[9] as string];
 
 const CASES: readonly Case[] = [
 	{
 		name: "baseline",
-		operators: OPERATORS,
-		judge: (typecheck, suite) => {
-			if (!typecheckPassed(typecheck)) return "the type check failed";
-			return suite.exitCode === 0 && failedTests(suite.output).length === 0
+		typecheck: passesTypecheck,
+		suite: (run) =>
+			run.exitCode === 0 && failedTests(run.output).length === 0
 				? undefined
-				: "the introspector tests failed";
-		},
+				: "the introspector tests failed",
 	},
 	...OPERATORS.map((operator): Case => ({
 		name: `omit ${operator}`,
-		operators: OPERATORS.filter((entry) => entry !== operator),
-		judge: (typecheck, suite) =>
-			rejectsOmission(typecheck, operator) ?? failsTest(suite, ORDER_TEST),
+		entries: ENTRIES.filter((entry) => entry !== quoted(operator)),
+		typecheck: reportsMissing(operator),
+		suite: failsTest(ORDER_TEST),
 	})),
 	{
+		name: "widen equals to ValueOperator",
+		entries: WIDENED,
+		typecheck: reportsMissing("equals"),
+	},
+	{
+		name: "widen equals to ValueOperator and omit lessThanOrEqual",
+		entries: WIDENED.filter((entry) => entry !== quoted("lessThanOrEqual")),
+		typecheck: reportsMissing("equals", "lessThanOrEqual"),
+	},
+	{
+		name: "replace lessThanOrEqual with a spread of ValueOperator[]",
+		entries: ENTRIES.map((entry) =>
+			entry === quoted("lessThanOrEqual") ? "...([] as readonly ValueOperator[])" : entry,
+		),
+		typecheck: reportsMissing("lessThanOrEqual"),
+	},
+	{
 		name: "add an unknown operator",
-		operators: [...OPERATORS, "resembles"],
-		judge: (typecheck) =>
-			typecheck.exitCode !== 0 &&
-			compilerErrors(typecheck.output).some(
+		entries: [...ENTRIES, quoted("resembles")],
+		typecheck: (run) =>
+			run.exitCode !== 0 &&
+			compilerErrors(run.output).some(
 				(error) =>
 					error.startsWith(`${SOURCE}(`) &&
 					error.includes(`Type '"resembles"' is not assignable to type 'ValueOperator'`),
@@ -123,32 +160,47 @@ const CASES: readonly Case[] = [
 	},
 	{
 		name: `swap ${OPERATORS[9]} and ${OPERATORS[10]}`,
-		operators: swapped,
-		judge: (typecheck, suite) =>
-			typecheckPassed(typecheck) ? failsTest(suite, ORDER_TEST) : "the type check failed",
+		entries: swapped,
+		typecheck: passesTypecheck,
+		suite: failsTest(ORDER_TEST),
 	},
 	{
 		name: `repeat ${OPERATORS[0]}`,
-		operators: [...OPERATORS, OPERATORS[0] as string],
-		judge: (typecheck, suite) =>
-			typecheckPassed(typecheck) ? failsTest(suite, UNIQUENESS_TEST) : "the type check failed",
+		entries: [...ENTRIES, quoted(OPERATORS[0] as string)],
+		typecheck: passesTypecheck,
+		suite: failsTest(UNIQUENESS_TEST),
 	},
 ];
 
 const LIST =
-	/(const OFFERED_OPERATORS = \[)([^\]]*)(\] as const satisfies readonly ValueOperator\[\];)/g;
+	/^(const OFFERED_OPERATORS = \[)([\s\S]*?)(\] as const satisfies readonly ValueOperator\[\];)$/gm;
+
+/** The operators in a list of comma-separated double-quoted literals; anything else is refused. */
+function literalEntries(initializer: string): string[] {
+	const literal = /\s*"([^"\\\n]*)"\s*(?:,|$)/y;
+	const entries: string[] = [];
+	for (let rest = initializer; rest.trim() !== ""; rest = initializer.slice(literal.lastIndex)) {
+		const entry = literal.exec(initializer);
+		if (entry === null)
+			throw new Error(
+				`${SOURCE}: the offered list may hold only double-quoted operators, found: ${rest.trim().split("\n", 1)[0]}`,
+			);
+		entries.push(entry[1] as string);
+	}
+	return entries;
+}
 
 /** Splits the source around the offered list, refusing a source this script no longer describes. */
-function offeredList(source: string): (operators: readonly string[]) => string {
+function offeredList(source: string): (entries: readonly string[]) => string {
 	const matches = [...source.matchAll(LIST)];
 	if (matches.length !== 1)
 		throw new Error(`${SOURCE}: expected one offered-operator list, found ${matches.length}`);
-	const entries = [...(matches[0]?.[2] ?? "").matchAll(/"([^"]*)"/g)].map((match) => match[1]);
-	if (JSON.stringify(entries) !== JSON.stringify(OPERATORS))
-		throw new Error(`${SOURCE}: the offered list is not the expected one: ${entries.join(", ")}`);
-	return (operators) =>
-		source.replace(LIST, (_all, open: string, _entries, close: string) =>
-			[open, ...operators.map((operator) => `\t"${operator}",`), close].join("\n"),
+	const operators = literalEntries(matches[0]?.[2] ?? "");
+	if (JSON.stringify(operators) !== JSON.stringify(OPERATORS))
+		throw new Error(`${SOURCE}: the offered list is not the expected one: ${operators.join(", ")}`);
+	return (entries) =>
+		source.replace(LIST, (_all, open: string, _initializer, close: string) =>
+			[open, ...entries.map((entry) => `\t${entry},`), close].join("\n"),
 		);
 }
 
@@ -168,7 +220,7 @@ async function run(cwd: string, args: readonly string[]): Promise<Run> {
 	return { exitCode, output: `${stdout}\n${stderr}` };
 }
 
-const withOperators = offeredList(await readFile(join(ROOT, SOURCE), "utf8"));
+const withEntries = offeredList(await readFile(join(ROOT, SOURCE), "utf8"));
 const workspace = await mkdtemp(join(tmpdir(), "rolebook-operator-omissions-"));
 
 async function prove(entry: Case, index: number): Promise<boolean> {
@@ -176,15 +228,17 @@ async function prove(entry: Case, index: number): Promise<boolean> {
 	await mkdir(copy);
 	for (const path of COPIED) await cp(join(ROOT, path), join(copy, path), { recursive: true });
 	await symlink(join(ROOT, "node_modules"), join(copy, "node_modules"), "dir");
-	await writeFile(join(copy, SOURCE), withOperators(entry.operators));
+	if (entry.entries !== undefined) await writeFile(join(copy, SOURCE), withEntries(entry.entries));
 	const [typecheck, suite] = await Promise.all([
 		run(copy, ["run", "typecheck"]),
-		run(copy, ["test", SUITE]),
+		entry.suite && run(copy, ["test", SUITE]),
 	]);
-	const problem = entry.judge(typecheck, suite);
+	const problem = entry.typecheck(typecheck) ?? (suite && entry.suite?.(suite));
 	console.log(`${problem === undefined ? "ok  " : "FAIL"} ${entry.name}`);
 	if (problem !== undefined)
-		console.log(`${problem}\n--- typecheck\n${typecheck.output}\n--- tests\n${suite.output}`);
+		console.log(
+			`${problem}\n--- typecheck\n${typecheck.output}\n--- tests\n${suite?.output ?? "not run"}`,
+		);
 	return problem === undefined;
 }
 
