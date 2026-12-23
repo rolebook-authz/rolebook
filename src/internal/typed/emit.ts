@@ -13,7 +13,7 @@ import {
 	type TypeTag,
 	UNREAD_TYPE,
 } from "./capture.js";
-import { declaredFact, declaredPermission, lineage } from "./program.js";
+import { declaredFact, declaredPermission, inheritedBy, lineage } from "./program.js";
 
 /**
  * One expression occurrence. `flags` says whether it may be absent (1) or null (2). `deps` are the
@@ -222,7 +222,7 @@ export function checkSize({ resources, roles }: TypedDocument, findings: Finding
 		const reached = new Set([role]);
 		// Registered before it is complete, so a cycle, which is reported elsewhere, ends here.
 		closures.set(role, reached);
-		for (const inherited of roles[role]?.inherits ?? [])
+		for (const inherited of inheritedBy(roles, role))
 			for (const next of closure(inherited)) reached.add(next);
 		for (const { length } of [...reached].map((name) => roles[name]?.rules ?? [])) weight += length;
 		if (weight > MAX.compiledWeight) crowded ??= role;

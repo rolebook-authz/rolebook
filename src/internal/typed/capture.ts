@@ -239,16 +239,22 @@ function dataValue(container: object, key: string): unknown {
 /** Marks what was read from an object that also has a symbol key, which no object here may have. */
 const FOREIGN = Symbol("foreign");
 
-/** A plain object's own properties, keys sorted by UTF-16 code unit. */
-function ownFields(value: unknown, most: number): Plain | "limit" | undefined {
-	if (!plain(value)) return undefined;
+/**
+ * A plain object's own properties, keys sorted by UTF-16 code unit. `known` holds the values of
+ * those read already, which are not read again.
+ */
+function ownFields(
+	value: Plain,
+	most: number,
+	known?: ReadonlyMap<string, unknown>,
+): Plain | "limit" {
 	const keys = Reflect.ownKeys(value);
 	if (keys.length > most) return "limit";
 	const names = keys.filter((key) => typeof key === "string").sort();
 	const fields: Plain = Object.create(null);
 	for (const name of names) {
 		if (name.length > MAX.string) return "limit";
-		fields[name] = dataValue(value, name);
+		fields[name] = known?.has(name) ? known.get(name) : dataValue(value, name);
 	}
 	return names.length === keys.length ? fields : Object.assign(fields, { [FOREIGN]: true });
 }
@@ -256,10 +262,12 @@ function ownFields(value: unknown, most: number): Plain | "limit" | undefined {
 /** An array's items. A hole reads as `undefined`; any property beside the items refuses it. */
 function ownItems(value: unknown, most: number): unknown[] | "limit" | undefined {
 	if (!Array.isArray(value)) return undefined;
-	if (value.length > most) return "limit";
+	// Read once: a proxy may give another length each time, and what was checked is what counts.
+	const length: number = Object.getOwnPropertyDescriptor(value, "length")?.value;
+	if (length > most) return "limit";
 	const keys = Reflect.ownKeys(value);
-	if (keys.length > value.length + 1) return undefined;
-	return Array.from({ length: value.length }, (_, index) => dataValue(value, String(index)));
+	if (keys.length > length + 1) return undefined;
+	return Array.from({ length }, (_, index) => dataValue(value, String(index)));
 }
 
 /** `Array.isArray` throws for a revoked proxy, which is no array either. */
@@ -276,21 +284,15 @@ export function segment(name: string): boolean {
 	return policyName(name) && !name.includes(".");
 }
 
-/** Whether a document is of the version read here, or no document at all. Only a proxy can throw. */
-function versioned(value: unknown): boolean {
-	try {
-		return (
-			!plain(value) ||
-			(dataValue(value, "format") === "rolebook-policy" && dataValue(value, "version") === 2)
-		);
-	} catch {
-		return true;
-	}
+/** What tells which compiler a document is for. */
+function headerOf(value: Plain): ReadonlyMap<string, unknown> {
+	return new Map(["format", "version"].map((key) => [key, dataValue(value, key)]));
 }
 
 /**
  * Reads a caller's document, through property descriptors, so no getter runs. A reader that meets
- * something malformed records it and goes on, and leaves `undefined` in its place. Nothing inside a
+ * something malformed records it and goes on, and leaves `undefined` in its place, never the
+ * caller's value, so nothing the caller owns reaches a later phase. Nothing inside a
  * malformed value is read, with one exception: a malformed part of the schema is a fault of a later
  * phase than a limit or a cycle inside it, so its known keys are read all the same.
  */
@@ -350,7 +352,8 @@ class Reader {
 	}
 
 	#record<T>(value: unknown, at: Path, fault: Fault, most: number, read: (own: Plain) => T): T {
-		return this.#enter(value, at, fault, () => ownFields(value, most), read);
+		const own = () => (plain(value) ? ownFields(value, most) : undefined);
+		return this.#enter(value, at, fault, own, read);
 	}
 
 	#list<T>(
@@ -655,8 +658,7 @@ class Reader {
 			["effect", "permission"],
 			["fields", "when", "output"],
 			(own) => {
-				if (own.effect !== "allow" && own.effect !== "deny")
-					this.#fail("INVALID_SHAPE", [...at, "effect"]);
+				const { effect } = own;
 				const permissionAt = [...at, "permission"];
 				const permission =
 					typeof own.permission === "string"
@@ -670,7 +672,10 @@ class Reader {
 				if (when !== undefined) this.#recognized(when.form, [...at, "when"]);
 				if (Object.hasOwn(own, "output")) this.#output(own.output, [...at, "output"]);
 				return Object.freeze({
-					effect: own.effect as RuleEntry["effect"],
+					effect:
+						effect === "allow" || effect === "deny"
+							? effect
+							: this.#fail<RuleEntry["effect"]>("INVALID_SHAPE", [...at, "effect"]),
 					permission,
 					// Like Core, a field may be listed twice.
 					fields: Object.hasOwn(own, "fields")
@@ -706,11 +711,21 @@ class Reader {
 		);
 	}
 
-	document(value: unknown): TypedDocument {
+	document(value: unknown): TypedDocument | undefined {
+		let header: ReadonlyMap<string, unknown> | undefined;
+		try {
+			header = plain(value) ? headerOf(value) : undefined;
+		} catch {
+			// Only a proxy can throw here. A header that could not be read is not taken for a valid one.
+		}
+		if (header === undefined) return this.#fail("INVALID_SHAPE", []);
 		// Before anything else, even the number of keys.
-		if (!versioned(value)) return this.#fail("INVALID_VERSION", []);
-		const required = ["format", "version", "schema", "definitions", "resources", "roles"];
-		return this.#shape(value, [], required, ["permissionSets"], (own) => {
+		if (header.get("format") !== "rolebook-policy" || header.get("version") !== 2)
+			return this.#fail("INVALID_VERSION", []);
+		const fields = () => ownFields(value as Plain, POLICY_SNAPSHOT.keys, header);
+		return this.#enter(value, [], "INVALID_SHAPE", fields, (own) => {
+			const required = ["format", "version", "schema", "definitions", "resources", "roles"];
+			if (!this.#keys(own, [], "INVALID_SHAPE", required, ["permissionSets"])) return undefined;
 			const top = <T>(key: string, most: number, read: (item: unknown, at: Path) => T) =>
 				this.#map(own[key], [key], "INVALID_SHAPE", most, read);
 			const definitions = top("definitions", MAX_DEFINITIONS, (item, at) =>

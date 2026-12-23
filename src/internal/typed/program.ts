@@ -27,6 +27,11 @@ export function lineage(resources: Resources, type: string): ReadonlySet<string>
 	return types;
 }
 
+/** The roles one role names to inherit from. An entry that could not be read names none. */
+export function inheritedBy(roles: TypedDocument["roles"], role: string): readonly string[] {
+	return (roles[role]?.inherits ?? []).filter((inherited) => inherited !== undefined);
+}
+
 /** Whether a `type:action` permission is declared. Only a rule may name every action with `*`. */
 export function declaredPermission(
 	resources: Resources,
@@ -51,11 +56,11 @@ export function checkReferences({ resources, roles }: TypedDocument, findings: F
 		else if (ancestors !== undefined && ancestors.size > MAX.ancestry)
 			findings.add("LIMIT_EXCEEDED", at);
 	}
-	for (const [name, role] of Object.entries(roles ?? {})) {
+	for (const name of Object.keys(roles ?? {})) {
 		// A set visits what is added while it is iterated.
-		const reached = new Set(role?.inherits);
+		const reached = new Set(inheritedBy(roles, name));
 		for (const inherited of reached)
-			for (const next of roles[inherited]?.inherits ?? []) reached.add(next);
+			for (const next of inheritedBy(roles, inherited)) reached.add(next);
 		if (reached.has(name)) findings.add("CYCLIC_REFERENCE", ["roles", name, "inherits"]);
 	}
 }
@@ -164,9 +169,12 @@ export function declaredFact(
 	fact: string,
 ): { readonly type: TypeTag; readonly flags: number } | undefined {
 	const { root, segments } = splitFact(fact);
+	const [base, added] = declarationsFor(schema, root as Root, permission);
 	let scopes: readonly (Declarations | undefined)[] = [
 		root === "context" ? undefined : IDENTITY,
-		...declarationsFor(schema, root as Root, permission),
+		base,
+		// The schema can declare nothing for `type:*`, whatever a malformed one says there.
+		permission.endsWith(":*") ? undefined : added,
 	];
 	let type: TypeTag | undefined;
 	let flags = 0;

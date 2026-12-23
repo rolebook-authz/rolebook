@@ -1758,6 +1758,11 @@ describe("documents without a handle", () => {
 		expect(reads(["context.x.y"], inContext({ x: field({ record: 1 }) }))).toEqual(
 			only("INVALID_SCHEMA", "/schema/context/x/type/record"),
 		);
+		expect(reads(["context.x"], inContext({ x: field({ array: "bool", record: {} }) }))).toEqual(
+			only("INVALID_SCHEMA", "/schema/context/x/type"),
+		);
+		const { subject: _, ...partial } = schema();
+		expect(reads(["subject.x"], { schema: partial })).toEqual(only("INVALID_SCHEMA", "/schema"));
 		expect(reads(["context.x", "resource.y"], { schema: 1 })).toEqual(
 			only("INVALID_SCHEMA", "/schema"),
 		);
@@ -1800,6 +1805,22 @@ describe("documents without a handle", () => {
 		).toEqual(only("INVALID_SCHEMA", "/schema/context/x/type"));
 	});
 
+	test("a condition beside a permission set needs only one permission that can have it", () => {
+		const added = { subject: {}, context: { z: BOOL }, resource: {} };
+		const of = (fact: string) =>
+			findings(
+				document([allow({ fact }, { permission: { set: "s" } })], {
+					permissionSets: { s: ["doc:read", "doc:edit"] },
+					schema: schema({ actions: { "doc:edit": added } }),
+				}),
+			);
+		expect(of("context.z")).toEqual([
+			["UNIMPLEMENTED_CONSTRUCT", "/permissionSets"],
+			["UNIMPLEMENTED_CONSTRUCT", "/roles/a/rules/0/permission"],
+		]);
+		expect(of("context.nope")).toEqual(only("INVALID_NAME", "/roles/a/rules/0/when/fact"));
+	});
+
 	test("a property that is not enumerable is no part of the document", () => {
 		const hidden = (value: Fields, key: string) =>
 			Object.defineProperty({ ...value }, key, { enumerable: false });
@@ -1830,6 +1851,9 @@ describe("documents without a handle", () => {
 			["CYCLIC_REFERENCE", "/roles/b/inherits"],
 			["CYCLIC_REFERENCE", "/roles/c/inherits"],
 		]);
+		expect(findings(document([], { roles: { a: role("b"), b: role("c"), c: role("a") } }))).toEqual(
+			["a", "b", "c"].map((name) => ["CYCLIC_REFERENCE", `/roles/${name}/inherits`]),
+		);
 		const resources = {
 			org: { actions: ["read"] },
 			doc: { parent: "x", actions: ["read"] },
@@ -1955,6 +1979,48 @@ describe("documents without a handle", () => {
 			{ ...full, z: role([...rules(Math.floor(rest / 9) - 1, 1), ...rules(1, 2 + last)]) },
 			"/roles",
 		);
+	});
+
+	test("the last value of each budget", () => {
+		const minimal = (roles: Record<string, unknown[]>, declared: Fields, inherits?: string[]) =>
+			findings(
+				document([], {
+					resources: { doc: { actions: ["read", "write"] } },
+					schema: { context: {}, subject: {}, resources: { doc: {} }, ...declared },
+					roles: Object.fromEntries(
+						Object.entries(roles).map(([name, rules]) => [
+							name,
+							{ scope: "doc", rules, ...(name === "z" && inherits && { inherits }) },
+						]),
+					),
+				}),
+			);
+		const rules = (length: number, fields: number, when?: unknown) =>
+			Array(length).fill(allow(when, { fields: Array(fields).fill("a") }));
+		// The document's values are used up exactly when the subject's one declaration is reached.
+		const written = { a: rules(256, 64), b: [...rules(225, 64), ...rules(1, 35)] };
+		expect(minimal(written, {})).toEqual([]);
+		expect(minimal(written, { subject: { s: BOOL } })).toEqual(
+			only("LIMIT_EXCEEDED", "/schema/subject"),
+		);
+
+		// What Core counts is used up exactly, and then a role names one more.
+		const full = {
+			...Object.fromEntries(
+				Array.from({ length: 14 }, (_, index) => [`a${index}`, rules(256, 1, X)]),
+			),
+			z: [...rules(48, 1, X), ...rules(1, 5, X)],
+		};
+		const context = { x: BOOL };
+		expect(minimal(full, { context })).toEqual([]);
+		expect(minimal(full, { context }, ["a0"])).toEqual(only("LIMIT_EXCEEDED", "/roles"));
+
+		// A condition that is not implemented yet takes the same room.
+		const pending = Array.from({ length: 15 }, (_, index) => [
+			`a${index}`,
+			rules(256, 1, { var: "v" }),
+		]);
+		expect(minimal(Object.fromEntries(pending), {})).toEqual(only("LIMIT_EXCEEDED", "/roles"));
 	});
 
 	test("Core's limits on the compiled rules", () => {
@@ -2105,6 +2171,222 @@ describe("documents without a handle", () => {
 		expect(findings(proxy)).toEqual(only("INVALID_SHAPE", ""));
 		expect(when(proxy)).toEqual(only("INVALID_SHAPE", WHEN));
 		expect(when({ type: "int", lit: proxy })).toEqual(only("INVALID_SHAPE", `${WHEN}/lit`));
+	});
+
+	test("a value of the wrong form is not looked into, and no later phase meets it", () => {
+		const effect = (value: unknown) => findings(document([allow(undefined, { effect: value })]));
+		const refused = only("INVALID_SHAPE", "/roles/a/rules/0/effect");
+		let calls = 0;
+		const counted = {
+			get x() {
+				calls++;
+				return 1;
+			},
+		};
+		const throwing = {
+			get x() {
+				throw new Error("the getter ran");
+			},
+		};
+		const cycle: Fields = {};
+		cycle.link = cycle;
+		for (const value of [counted, throwing, cycle]) expect(effect(value)).toEqual(refused);
+		expect(calls).toBe(0);
+
+		const input = document(
+			[
+				allow({ op: "all", args: [X, { type: { record: { r: BOOL } }, lit: { a: [1] } }] }),
+				allow(X, { fields: ["f"], output: { labels: ["l"], obligations: ["o"] } }),
+				allow(X, { permission: { set: "s" } }),
+			],
+			{
+				definitions: { f: { params: [{ name: "p", type: "int" }], result: "bool", body: X } },
+				permissionSets: { s: ["doc:read"] },
+				resources: {
+					org: { actions: ["read"] },
+					doc: { parent: "org", recursive: true, actions: ["read", "edit"] },
+				},
+				schema: schema({
+					actions: { "doc:read": { subject: {}, context: { z: BOOL }, resource: {} } },
+				}),
+			},
+		);
+		(input.roles as Fields).b = { scope: "org", inherits: ["a"], rules: [] };
+
+		const objects = (value: unknown, found = new Set<unknown>()): Set<unknown> => {
+			if (value === null || typeof value !== "object" || found.has(value)) return found;
+			found.add(value);
+			for (const { value: item } of Object.values(Object.getOwnPropertyDescriptors(value)))
+				objects(item, found);
+			return found;
+		};
+		let places = 0;
+		/** Put `bad` in place of each value in turn, whatever its form. */
+		const visit = (value: unknown, bad: unknown, replace: (next: unknown) => unknown): void => {
+			const hostile = replace(bad);
+			expect(compilePolicyV2(hostile).ok).toBe(false);
+			const captured = objects(captureDocument(hostile, new Findings()));
+			for (const own of objects(hostile)) expect(captured.has(own)).toBe(false);
+			places++;
+			if (value === null || typeof value !== "object") return;
+			for (const [key, item] of Object.entries(value))
+				visit(item, bad, (next) =>
+					replace(Array.isArray(value) ? value.with(Number(key), next) : { ...value, [key]: next }),
+				);
+		};
+		for (const bad of [counted, throwing, cycle, [cycle], [counted]])
+			visit(input, bad, (next) => next);
+		expect(places).toBeGreaterThan(400);
+		expect(calls).toBe(0);
+	});
+
+	describe("a proxy", () => {
+		/** `input` behind a proxy that throws the first time `trap` meets `key`. */
+		const once = (
+			input: Fields,
+			trap: "getOwnPropertyDescriptor" | "getPrototypeOf",
+			key?: string,
+		) => {
+			let failed = false;
+			return new Proxy(input, {
+				[trap]: (target: object, met?: string) => {
+					if (!failed && met === key) {
+						failed = true;
+						throw new Error("once");
+					}
+					return trap === "getPrototypeOf"
+						? Reflect.getPrototypeOf(target)
+						: Reflect.getOwnPropertyDescriptor(target, met as string);
+				},
+			});
+		};
+
+		test("a header that cannot be read is not taken for a valid one", () => {
+			for (const key of ["format", "version"])
+				for (const input of [document(), document([], { [key]: 3 })])
+					expect(findings(once(input, "getOwnPropertyDescriptor", key))).toEqual(
+						only("INVALID_SHAPE", ""),
+					);
+			// A trap for the prototype gets no key.
+			for (const input of [document(), document([], { version: 3 })])
+				expect(findings(once(input, "getPrototypeOf"))).toEqual(only("INVALID_SHAPE", ""));
+		});
+
+		test("each property of the document is read once", () => {
+			const reads: Record<string, number> = {};
+			const input = document([allow(X)]);
+			const counting = new Proxy(input, {
+				getOwnPropertyDescriptor: (target, key) => {
+					reads[String(key)] = (reads[String(key)] ?? 0) + 1;
+					return Reflect.getOwnPropertyDescriptor(target, key);
+				},
+				get: () => {
+					throw new Error("read other than through a descriptor");
+				},
+			});
+			expect(compilePolicyV2(counting).ok).toBe(true);
+			expect(reads).toEqual(Object.fromEntries(Object.keys(input).map((key) => [key, 1])));
+		});
+
+		test("the length that is checked is the length that is used", () => {
+			let reads = 0;
+			const rules = new Proxy([allow()], {
+				getOwnPropertyDescriptor: (target, key) => {
+					const descriptor = Reflect.getOwnPropertyDescriptor(target, key);
+					return key === "length" && descriptor && ++reads > 1
+						? { ...descriptor, value: 300 }
+						: descriptor;
+				},
+				get: () => {
+					throw new Error("read other than through a descriptor");
+				},
+			});
+			expect(findings(document(rules))).toEqual([]);
+			expect(reads).toBe(1);
+		});
+	});
+
+	test("an inherited role that cannot be read is no role at all", () => {
+		const role = (inherits: unknown[], rules: unknown[] = []) => ({
+			scope: "org",
+			inherits,
+			rules,
+		});
+		const of = (roles: Fields) => findings(document([], { roles }));
+		// A hole must not become the name "undefined", at any depth.
+		for (const bad of [null, 12, undefined, {}]) {
+			expect(of({ a: role([bad]), undefined: role(["a"]) })).toEqual(
+				only("INVALID_SHAPE", "/roles/a/inherits/0"),
+			);
+			expect(
+				of({ a: role(["b"]), b: role(["c", bad]), c: role([]), undefined: role(["a"]) }),
+			).toEqual(only("INVALID_SHAPE", "/roles/b/inherits/1"));
+		}
+		expect(of({ b: role(["a", "a"]), a: role([]), undefined: role(["b"]) })).toEqual(
+			only("INVALID_SHAPE", "/roles/b/inherits/1"),
+		);
+		// A role may have that name, and then it is one.
+		expect(of({ a: role(["undefined"]), undefined: role(["a"]) })).toEqual([
+			["CYCLIC_REFERENCE", "/roles/a/inherits"],
+			["CYCLIC_REFERENCE", "/roles/undefined/inherits"],
+		]);
+		// Nor do its rules count in the roles that failed to name it.
+		const names = Array.from({ length: 64 }, (_, index) => `z${String(index).padStart(2, "0")}`);
+		expect(
+			of({
+				a: role([], [allow()]),
+				undefined: role([], Array(256).fill(allow())),
+				...Object.fromEntries(names.map((name) => [name, role([null])])),
+			}),
+		).toEqual(names.map((name) => ["INVALID_SHAPE", `/roles/${name}/inherits/0`]));
+	});
+
+	test("a parent that cannot be read is no type at all", () => {
+		const of = (parent: unknown) =>
+			findings(
+				document([], {
+					resources: {
+						org: { actions: ["read"] },
+						doc: { parent, actions: ["read"] },
+						undefined: { parent: "doc", actions: ["read"] },
+					},
+				}),
+			);
+		for (const bad of [null, 12, undefined, {}])
+			expect(of(bad)).toEqual(only("INVALID_SHAPE", "/resources/doc/parent"));
+		expect(of("undefined")).toEqual([
+			["CYCLIC_REFERENCE", "/resources/doc/parent"],
+			["CYCLIC_REFERENCE", "/resources/undefined/parent"],
+		]);
+	});
+
+	test("a rule for every action never reads what the schema says under `type:*`", () => {
+		const of = (actions: unknown, fact: string) =>
+			findings(
+				document([allow({ fact }, { permission: "doc:*" })], { schema: schema({ actions }) }),
+			);
+		const undeclared: Finding = ["INVALID_NAME", "/roles/a/rules/0/when/fact"];
+		const overlay = (added: Fields) => ({
+			"doc:*": { subject: {}, context: added, resource: {} },
+		});
+		const wildcard: Finding = ["INVALID_NAME", "/schema/actions/doc:*"];
+		for (const type of ["int", "bool"])
+			expect(of(overlay({ added: field(type) }), "context.added")).toEqual([undeclared, wildcard]);
+		expect(of(overlay({ added: BOOL }), "context.x")).toEqual([wildcard]);
+		// Nor is a fault there a reason to stay silent. It is reported in the same stage.
+		const unread: Finding = ["INVALID_SCHEMA", "/schema/actions"];
+		expect(of(123, "context.added")).toEqual([undeclared, unread]);
+		expect(of(123, "context.x")).toEqual([unread]);
+		expect(of({ "doc:*": 1 }, "context.added")).toEqual([
+			undeclared,
+			["INVALID_SCHEMA", "/schema/actions/doc:*"],
+			wildcard,
+		]);
+		// What collides under the refused key is reported as before.
+		expect(of(overlay({ x: BOOL }), "context.x")).toEqual([
+			wildcard,
+			["INVALID_SCHEMA", "/schema/actions/doc:*/context/x"],
+		]);
 	});
 
 	test("no message or pointer repeats a value of the document", () => {
