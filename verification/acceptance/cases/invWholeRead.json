@@ -1,0 +1,77 @@
+{
+	"id": "invWholeRead",
+	"title": "a read of the whole invoice, without a field, is denied because it could expose bank.iban",
+	"calls": [
+		{
+			"operation": "check",
+			"request": {
+				"subject": {
+					"type": "user",
+					"id": "u"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "u"
+						},
+						"role": "reviewer",
+						"scope": {
+							"resource": {
+								"type": "workspace",
+								"id": "w"
+							},
+							"appliesTo": "descendants"
+						}
+					}
+				],
+				"context": {
+					"today": "2026-06-15",
+					"approvalLimit": 100
+				},
+				"permission": "invoice:read",
+				"resource": {
+					"ref": {
+						"type": "invoice",
+						"id": "d"
+					},
+					"ancestors": [
+						{
+							"type": "workspace",
+							"id": "w"
+						}
+					],
+					"attributes": {
+						"start": "2026-06-01",
+						"end": "2026-06-30",
+						"lines": [
+							{
+								"amount": 40,
+								"approved": true
+							},
+							{
+								"amount": 50,
+								"approved": true
+							}
+						]
+					}
+				}
+			},
+			"result": {
+				"kind": "decision",
+				"decision": {
+					"allowed": false,
+					"code": "EXPLICIT_DENY",
+					"reason": "A deny rule matched.",
+					"permission": "invoice:read",
+					"matched": {
+						"effect": "deny",
+						"role": "reviewer",
+						"permission": "invoice:read"
+					}
+				},
+				"output": null
+			}
+		}
+	]
+}

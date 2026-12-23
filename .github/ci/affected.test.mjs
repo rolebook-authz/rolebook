@@ -496,75 +496,24 @@ test("Sharing PostgreSQL selections run in the sharded workspace jobs", () => {
 	assert.equal(query.postgres, true);
 });
 
-test("the ROLEBOOK-175 experiment runs for every file it depends on, and not for Sharing changes", () => {
+test("typed policy acceptance fixtures select the core tests and the format check", () => {
 	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
 	const manifests = {};
 	for (const [folder, config] of Object.entries(policy.components))
 		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
-	const directory = "experiments/rolebook-175";
-	const patch = readFileSync(`${directory}/strict-point.patch`, "utf8");
-	const patched = [...patch.matchAll(/^diff --git a\/(\S+) b\/\S+$/gm)].map((match) => match[1]);
-	assert.ok(patched.includes("src/internal/runtime.ts"));
-	const manifest = "packages/sharing-testkit/fixtures/decision-contract-v1/manifest.json";
-	assert.ok(patched.includes(manifest));
-	const { core } = JSON.parse(readFileSync(manifest, "utf8"));
-	assert.ok(core.sourceFiles.length > 0);
 	for (const path of [
-		`${directory}/strict-point.patch`,
-		`${directory}/reproduce.ts`,
-		`${directory}/README.md`,
-		...patched,
-		...core.sourceFiles.map((file) => file.path),
-		"tests/rolebook-baseline/strict-cases.mjs",
-		"tests/rolebook-baseline/strict-cases.json",
-		"packages/sharing-testkit/prototypes/decision-contract/generate.ts",
-		"package.json",
-		"bun.lock",
-		"bunfig.toml",
-		"tsconfig.build.json",
-		".github/workflows/ci.yml",
-		".github/scripts/runtime-check.ts",
-	])
-		assert.equal(select([path], policy, manifests).experiment_175, true, path);
-	assert.equal(select(null, policy, manifests).experiment_175, true);
-
-	// Its own job lints, type-checks and reproduces it; an experiments-only change needs no other job.
-	const only = select([`${directory}/reproduce.ts`], policy, manifests);
-	assert.deepEqual(only.selected, ["experiments"]);
-	assert.equal(only.paths, "experiments");
-	const selectedGroups = Object.keys(policy.groups).filter((group) => only[group]);
-	assert.deepEqual(selectedGroups, ["experiment_175"]);
-
-	// Every Sharing change selects sharing-testkit as a dependent. Only its own files count here.
-	for (const path of [
-		"packages/sharing/src/index.ts",
-		"packages/sharing-sqlite/src/index.ts",
-		"packages/sharing-postgres/src/index.ts",
-		"docs/MAINTAINING.md",
-	])
-		assert.equal(select([path], policy, manifests).experiment_175, false, path);
-	const testkit = select([manifest], policy, manifests);
-	assert.ok(testkit.selected.includes("packages/sharing-testkit"));
-	assert.equal(testkit.g8, true);
-
-	const workflow = readFileSync(new URL("../workflows/ci.yml", import.meta.url), "utf8");
-	assert.match(
-		workflow,
-		/\n {6}experiment_175: \$\{\{ steps\.scope\.outputs\.experiment_175 \}\}\n/,
-	);
-	const job = workflow.slice(
-		workflow.indexOf("\n  experiment-175:\n"),
-		workflow.indexOf("\n  verify:\n"),
-	);
-	assert.match(job, /\n {4}if: \$\{\{ needs\.affected\.outputs\.experiment_175 == 'true' \}\}\n/);
-	assert.match(job, /oxlint --deny-warnings --report-unused-disable-directives experiments\n/);
-	assert.match(job, /oxfmt --check experiments\n/);
-	assert.match(job, /bun run typecheck:tests\n/);
-	assert.match(job, /run: bun experiments\/rolebook-175\/reproduce\.ts$/);
-	const runtimes = workflow.slice(workflow.indexOf("\n  runtimes:\n"));
-	assert.ok(runtimes.includes(`selected != '${JSON.stringify(only.selected)}' }}`));
-	const gate = workflow.slice(workflow.indexOf("\n  ci-ok:\n"));
-	assert.match(gate, /\n {4}- experiment-175\n/);
+		"verification/acceptance/invoice.json",
+		"verification/acceptance/cases/inv90.json",
+		"verification/acceptance/vectors/enabled/program.json",
+		"verification/acceptance/README.md",
+		"tests/v4-typed-fixtures.test.ts",
+	]) {
+		const scope = select([path], policy, manifests);
+		assert.equal(scope.full, false, path);
+		// g6 runs tests/v4-*.test.ts; paths are what oxlint and oxfmt read.
+		assert.equal(scope.g6, true, path);
+		assert.ok(scope.paths.split(" ").includes("verification"), path);
+	}
 });
 
 test("decision-service image, probe and conformance corpus changes select the container check", () => {

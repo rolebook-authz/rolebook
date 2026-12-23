@@ -100,6 +100,8 @@ const CAPABILITY_OF: Readonly<Record<CommandName, Capability>> = {
 	// Appended under the existing capability, so `hello` stays readable by older consoles.
 	"governance.listRequests": "access.read",
 	"delegation.listGrants": "access.read",
+	// Not implemented here yet: the capability is never advertised and the command is refused.
+	"audit.list": "audit.read",
 	"command.lookup": "command.lookup",
 	"sharing.execute": "sharing.execute",
 	"policy.activate": "policy.console",
