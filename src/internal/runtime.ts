@@ -588,6 +588,30 @@ function conditionMatches(effect: CompiledRule["effect"], result: ConditionResul
 	return result === true || (effect === "deny" && result === "unknown");
 }
 
+/**
+ * How a typed program answers for one rule's condition. Core asks only after the rule's permission
+ * and fields match, and applies the answer exactly as it applies a `where` result.
+ * @internal
+ */
+export interface TypedCondition {
+	readonly evaluate: (facts: FactReader) => ConditionResult;
+	/** Whether the answer can differ between resources of one type, so a pre-filter leaves it open. */
+	readonly readsResource: boolean;
+}
+
+/**
+ * A compiled rule carrying its typed condition. `compilePolicy` never produces one: it rejects a
+ * rule with any key but `effect`, `permission`, `where` and `fields`.
+ * @internal
+ */
+export interface TypedCompiledRule extends CompiledRule {
+	readonly when: TypedCondition;
+}
+
+function typedCondition(rule: CompiledRule): TypedCondition | undefined {
+	return (rule as Partial<TypedCompiledRule>).when;
+}
+
 /** The decision path for `check` and `enforce`: no trace, no capture. */
 function ruleMatches(
 	rule: CompiledRule,
@@ -596,6 +620,8 @@ function ruleMatches(
 	facts: FactReader,
 ): boolean {
 	if (ruleMismatch(rule, target) !== undefined) return false;
+	const when = typedCondition(rule);
+	if (when !== undefined) return conditionMatches(rule.effect, when.evaluate(facts));
 	return (
 		rule.where === undefined ||
 		conditionMatches(rule.effect, evaluateCondition(rule.where, facts, conditionCache))
@@ -927,8 +953,9 @@ export interface CapturedPointRequest {
 }
 
 /**
- * The one decision path behind `check`, `enforce`, `explain`, and `evaluateOneShotPoint`: the
- * binding, then the request, permission, and resource, then the assignments, then the rules.
+ * The one decision path behind `check`, `enforce`, `explain`, `evaluateOneShotPoint`, and
+ * `bindTyped`: the binding, then the request, permission, and resource, then the assignments, then
+ * the rules.
  * `collector` only observes. `beforeRules`, when supplied, runs right before the rules and
  * returning `false` stops evaluation with `undefined`.
  */
@@ -946,7 +973,7 @@ function evaluatePreparedRequest(
 	binding: SettledBinding | undefined,
 	request: PreparedRequest,
 	conditionCache: ConditionEvaluationCache,
-	collector: undefined,
+	collector: TraceCollector | undefined,
 	beforeRules: (candidate: CapturedPointRequest) => boolean,
 ): AuthorizationDecision | undefined;
 function evaluatePreparedRequest(
@@ -1131,6 +1158,14 @@ function judgeRoles(
 		let alwaysDenies = false;
 		for (const rule of compiled.roles.get(role) ?? []) {
 			if (ruleMismatch(rule, target) !== undefined) continue;
+			const when = typedCondition(rule);
+			if (when !== undefined) {
+				const open = when.readsResource;
+				const matches = !open && conditionMatches(rule.effect, when.evaluate(facts));
+				if (rule.effect === "deny") alwaysDenies ||= matches;
+				else mayAllow ||= open || matches;
+				continue;
+			}
 			if (rule.effect === "deny") alwaysDenies ||= decided(rule.where, "deny");
 			else
 				mayAllow ||=
@@ -1510,4 +1545,66 @@ export function evaluateOneShotPoint(
 	} catch {
 		return malformedDecision(compiled, prepared.permissionName);
 	}
+}
+
+/**
+ * The rule-only trace of a typed explanation. Condition detail describes `where` trees, which typed
+ * rules do not have, so asking for it is reported as rejected options instead of silently dropped.
+ */
+class TypedTraceCollector extends TraceCollector {
+	override verdict(): ExplainVerdict {
+		return super.verdict() === "rules" ? "rules" : "rejected";
+	}
+}
+
+/** The binding, point and scope keys each typed entry accepts, as the 1.x entries do. */
+const TYPED_ENTRY_KEYS = {
+	bound: [BINDING_KEYS, REQUEST_KEYS, SCOPE_KEYS],
+	point: [ONE_SHOT_KEYS, ONE_SHOT_KEYS, SCOPE_KEYS],
+	scopes: [ONE_SHOT_SCOPE_KEYS, REQUEST_KEYS, ONE_SHOT_SCOPE_KEYS],
+} as const;
+
+/**
+ * Core's evaluation for the typed handle: capture one binding, then answer point and scope
+ * requests over it in the 1.x order. `validFacts` runs right before the rules; `false` stops
+ * evaluation with `undefined`. A scope request has no resource. A fault is thrown, not decided:
+ * the handle turns it into a refusal.
+ * @internal
+ */
+export function bindTyped(
+	compiled: CompiledPolicy,
+	value: unknown,
+	entry: keyof typeof TYPED_ENTRY_KEYS,
+	validFacts: (
+		candidate: Omit<CapturedPointRequest, "resource"> & { readonly resource?: TrustedResource },
+	) => boolean,
+) {
+	const [bindingKeys, requestKeys, scopeKeys] = TYPED_ENTRY_KEYS[entry];
+	const state = snapshotBinding(value, bindingKeys);
+	const binding = settledInput(compiled, state);
+	return {
+		/** `explain` holds the caller's options, inspected only once the request is captured. */
+		point(request: unknown, explain?: { readonly options: unknown }) {
+			const collector = explain && new TypedTraceCollector(explain.options);
+			const result = evaluatePreparedRequest(
+				compiled,
+				state,
+				binding,
+				prepareRequest(request, requestKeys),
+				createConditionEvaluationCache(),
+				collector,
+				validFacts,
+			);
+			return result && { decision: result, explanation: collector?.explanation(result) };
+		},
+		scopes(request: unknown): AllowedScopesResult | undefined {
+			const prepared = prepareRequest(request, scopeKeys);
+			const query = validateScopeRequest(compiled, state, binding, prepared);
+			if (query.kind === "invalid") return query;
+			const { input, target } = query;
+			const { requiredType: resourceType, requiredAction: action } = target;
+			if (!validFacts({ input, resourceType, action })) return undefined;
+			return collectAllowedScopes(compiled, input, target);
+		},
+	};
 }

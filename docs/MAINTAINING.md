@@ -8,7 +8,7 @@ Development entry point for the repository. Public product docs stay on
 
 | Package | Purpose | May depend on | Runtime |
 | --- | --- | --- | --- |
-| `@rolebook/core` | Core evaluator, list pre-filter and field projection (`.`), whole-resource list observations (`./query-analysis`), fact-schema checks and introspection (`./authoring`), and optional `./middleware/hono`, `./middleware/express` and `./middleware/fastify` | nothing in the workspace. `hono`, `express` and `fastify` are optional peers, each for its own middleware | any JS runtime that can load the built ESM |
+| `@rolebook/core` | Core evaluator, list pre-filter and field projection (`.`), whole-resource list observations (`./query-analysis`), fact-schema checks and introspection (`./authoring`), the typed policy compiler (`./typed`), and optional `./middleware/hono`, `./middleware/express` and `./middleware/fastify` | nothing in the workspace. `hono`, `express` and `fastify` are optional peers, each for its own middleware | any JS runtime that can load the built ESM |
 | `@rolebook/sharing` | Sharing state and policy | `@rolebook/core` | Node or Bun. The built package imports `node:crypto` |
 | `@rolebook/sharing-postgres`, `@rolebook/sharing-sqlite` | SQL adapters, stack builders, migrations, and the guardrails SQL approval store. SQLite adds `./bun`, `./bun-query` and `./libsql` executors | sharing and core. `@rolebook/guardrails` is an optional peer for the approval store; SQLite's `@libsql/client` is an optional peer for `./libsql` | Node or Bun, plus the database driver |
 | `@rolebook/sharing-better-auth` | Identity adapter | sharing and core, plus `better-auth` | the provider's server SDK |

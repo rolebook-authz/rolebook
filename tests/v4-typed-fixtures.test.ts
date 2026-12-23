@@ -2,44 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative, sep } from "node:path";
-
-type Json = null | boolean | number | string | readonly Json[] | { readonly [key: string]: Json };
+import { encode, type Json, reverseKeys } from "./typed-canonical-json";
 
 const root = join(import.meta.dir, "../verification/acceptance");
 const bytes = (file: string) => readFileSync(join(root, file));
 const parse = (file: string): unknown => JSON.parse(bytes(file).toString("utf8"));
 const sha256 = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
-
-/**
- * Rolebook canonical JSON, written for this test and independent of `src`: keys sorted by UTF-16
- * code unit and written directly, arrays in order, no whitespace, safe integers only.
- * `JSON.stringify` escapes a lone surrogate as lowercase hex (ECMA-262, QuoteJSONString).
- */
-function encode(value: Json): string {
-	if (typeof value === "number") {
-		if (!Number.isSafeInteger(value)) throw new TypeError("not a safe integer");
-		return String(value);
-	}
-	if (value === null || typeof value !== "object") return JSON.stringify(value);
-	if (isArray(value)) return `[${value.map(encode).join(",")}]`;
-	const entries = Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-	return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${encode(item)}`).join(",")}}`;
-}
-
-function isArray(value: Json): value is readonly Json[] {
-	return Array.isArray(value);
-}
-
-/** The same value with every object's keys inserted in the opposite order. */
-function reverseKeys(value: Json): Json {
-	if (value === null || typeof value !== "object") return value;
-	if (isArray(value)) return value.map(reverseKeys);
-	return Object.fromEntries(
-		Object.entries(value)
-			.reverse()
-			.map(([key, item]) => [key, reverseKeys(item)]),
-	);
-}
 
 interface Case {
 	id: string;
@@ -189,7 +157,7 @@ describe("typed policy acceptance fixtures", () => {
 					...(operation === "explain" ? { trace: expect.any(Array), traceTruncated: false } : {}),
 				});
 				if (operation !== "explain") continue;
-				for (const entry of result.trace as { outcome: string }[]) {
+				for (const entry of result.trace as { outcome: string; [member: string]: unknown }[]) {
 					expect(Object.keys(TRACE_REASONS)).toContain(entry.outcome);
 					expect(entry).toEqual({
 						outcome: entry.outcome,

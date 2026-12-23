@@ -1,0 +1,228 @@
+import type { BindInput, TrustedResource } from "../../types.js";
+import { splitFact } from "../conditions.js";
+import { MAX, plain, policyName } from "../input.js";
+import type {
+	Declaration,
+	Declarations,
+	Findings,
+	Overlay,
+	Path,
+	Schema,
+	TypedDocument,
+	TypeTag,
+} from "./capture.js";
+
+type Resources = TypedDocument["resources"];
+
+/** A resource type and its ancestors, nearest first, up to one that is undeclared or repeated. */
+export function lineage(resources: Resources, type: string): ReadonlySet<string> {
+	const types = new Set<string>();
+	let current: string | undefined = type;
+	while (current !== undefined && resources[current] !== undefined && !types.has(current)) {
+		types.add(current);
+		current = resources[current]?.parent;
+	}
+	return types;
+}
+
+/** Whether a `type:action` permission is declared. Only a rule may name every action with `*`. */
+export function declaredPermission(
+	resources: Resources,
+	permission: string,
+	wildcard = false,
+): boolean {
+	const [type = "", action = "", ...rest] = permission.split(":");
+	const actions = resources[type]?.actions;
+	if (actions === undefined || rest.length > 0) return false;
+	return actions.includes(action) || (wildcard && action === "*");
+}
+
+function checkResources({ resources }: TypedDocument, findings: Findings): void {
+	for (const [type, { actions, parent }] of Object.entries(resources)) {
+		const at: Path = ["resources", type];
+		if (!policyName(type)) findings.add("INVALID_NAME", at);
+		for (const [index, action] of actions.entries())
+			if (!policyName(action)) findings.add("INVALID_NAME", [...at, "actions", index]);
+		if (parent === undefined) continue;
+		const ancestors = lineage(resources, parent);
+		if (ancestors.size === 0) findings.add("INVALID_NAME", [...at, "parent"]);
+		else if (ancestors.has(type)) findings.add("CYCLIC_REFERENCE", [...at, "parent"]);
+		else if (ancestors.size > MAX.ancestry) findings.add("LIMIT_EXCEEDED", [...at, "parent"]);
+	}
+}
+
+function checkRoles({ resources, roles }: TypedDocument, findings: Findings): void {
+	for (const [name, { scope, inherits }] of Object.entries(roles)) {
+		const at: Path = ["roles", name];
+		if (!policyName(name)) findings.add("INVALID_NAME", at);
+		if (resources[scope] === undefined) findings.add("INVALID_NAME", [...at, "scope"]);
+		// An inherited role must exist and have the same scope.
+		for (const [index, inherited] of inherits.entries())
+			if (roles[inherited]?.scope !== scope)
+				findings.add("INVALID_NAME", [...at, "inherits", index]);
+		// A set visits what is added while it is iterated.
+		const reached = new Set(inherits);
+		for (const inherited of reached)
+			for (const next of roles[inherited]?.inherits ?? []) reached.add(next);
+		if (reached.has(name)) findings.add("CYCLIC_REFERENCE", [...at, "inherits"]);
+	}
+}
+
+const ROOTS = ["subject", "context", "resource"] as const;
+type Root = (typeof ROOTS)[number];
+
+const TEXT: Declaration = Object.freeze({ type: "string", required: true, nullable: false });
+/** What a subject and a resource always have. A declaration may not replace it. */
+const IDENTITY: Declarations = Object.freeze(
+	Object.assign(Object.create(null), { type: TEXT, id: TEXT }),
+);
+
+/** What the schema declares under one root for every action, and what one action adds to it. */
+function declarationsFor(
+	schema: Schema,
+	root: Root,
+	permission: string,
+): readonly [base: Declarations | undefined, added: Declarations | undefined] {
+	const base =
+		root === "resource" ? schema.resources[permission.split(":")[0] as string] : schema[root];
+	return [base, schema.actions?.[permission]?.[root]];
+}
+
+function checkSchema({ schema, resources }: TypedDocument, findings: Findings): void {
+	const collisions = (
+		declarations: Declarations | undefined,
+		at: Path,
+		taken: readonly (Declarations | undefined)[],
+	) => {
+		for (const name of Object.keys(declarations ?? {}))
+			if (taken.some((others) => others?.[name] !== undefined))
+				findings.add("INVALID_SCHEMA", [...at, name]);
+	};
+	collisions(schema.subject, ["schema", "subject"], [IDENTITY]);
+	if (Object.keys(resources).some((type) => schema.resources[type] === undefined))
+		findings.add("INVALID_SCHEMA", ["schema", "resources"]);
+	for (const [type, declarations] of Object.entries(schema.resources)) {
+		const at: Path = ["schema", "resources", type];
+		if (resources[type] === undefined) findings.add("INVALID_SCHEMA", at);
+		collisions(declarations, at, [IDENTITY]);
+	}
+	for (const permission of Object.keys(schema.actions ?? {})) {
+		const at: Path = ["schema", "actions", permission];
+		if (!declaredPermission(resources, permission)) findings.add("INVALID_NAME", at);
+		for (const root of ROOTS) {
+			const [base, added] = declarationsFor(schema, root, permission);
+			collisions(added, [...at, root], [base, root === "context" ? undefined : IDENTITY]);
+		}
+	}
+}
+
+/** Check every name and declaration but those in rules, which `emitProgram` checks. */
+export function checkDocument(document: TypedDocument, findings: Findings): void {
+	checkResources(document, findings);
+	checkRoles(document, findings);
+	checkSchema(document, findings);
+	for (const [name, permissions] of Object.entries(document.permissionSets))
+		for (const [index, permission] of permissions.entries())
+			if (!declaredPermission(document.resources, permission))
+				findings.add("INVALID_NAME", ["permissionSets", name, index]);
+}
+
+/** Presence bits of a site: the fact may be absent, or may be `null`. */
+const MAY_BE_ABSENT = 1;
+const MAY_BE_NULL = 2;
+
+/**
+ * The declared type of a fact as a rule for `permission` sees it, or `undefined` when that rule may
+ * not read it. A rule for every action of a type sees only what is declared for all of them. A
+ * field is as optional and as nullable as any record around it.
+ */
+export function declaredFact(
+	schema: Schema,
+	permission: string,
+	fact: string,
+): { readonly type: TypeTag; readonly flags: number } | undefined {
+	const { root, segments } = splitFact(fact);
+	let scopes: readonly (Declarations | undefined)[] = [
+		root === "context" ? undefined : IDENTITY,
+		...declarationsFor(schema, root as Root, permission),
+	];
+	let type: TypeTag | undefined;
+	let flags = 0;
+	for (const name of segments) {
+		const declaration = scopes.map((scope) => scope?.[name]).find((found) => found !== undefined);
+		if (declaration === undefined) return undefined;
+		if (!declaration.required) flags |= MAY_BE_ABSENT;
+		if (declaration.nullable) flags |= MAY_BE_NULL;
+		type = declaration.type;
+		scopes = typeof type === "object" && "record" in type ? [type.record] : [];
+	}
+	return type && { type, flags };
+}
+
+/** A type without an entry holds no value, so a request that carries one is refused. */
+const SCALAR_CHECKS: { readonly [type in TypeTag & string]?: (value: unknown) => boolean } = {
+	bool: (value) => typeof value === "boolean",
+	int: (value) => Number.isSafeInteger(value),
+	string: (value) => typeof value === "string",
+};
+
+function matches(type: TypeTag, value: unknown): boolean {
+	if (typeof type === "string") return SCALAR_CHECKS[type]?.(value) === true;
+	if ("record" in type) return matchesFields(value, [type.record]);
+	return Array.isArray(value) && value.every((item) => matches(type.array, item));
+}
+
+/** Whether a record has every required field, only values of the declared types, and no others. */
+function matchesFields(
+	values: unknown,
+	scopes: readonly (Declarations | undefined)[],
+	ignored?: ReadonlySet<string>,
+): boolean {
+	if (!plain(values)) return false;
+	const declared = new Map(scopes.flatMap((scope) => Object.entries(scope ?? {})));
+	for (const [name, { type, required, nullable }] of declared) {
+		if (!Object.hasOwn(values, name)) {
+			if (required) return false;
+		} else if (values[name] === null ? !nullable : !matches(type, values[name])) return false;
+	}
+	return Object.keys(values).every((name) => declared.has(name) || ignored?.has(name));
+}
+
+/** What one request supplies. A scope request names no resource. */
+interface Candidate {
+	readonly input: Readonly<BindInput>;
+	readonly resource?: TrustedResource;
+	readonly resourceType: string;
+	readonly action: string;
+}
+
+/**
+ * Whether a captured request supplies exactly the facts declared for its action. An input that only
+ * another action declares is ignored, so one binding can serve both: for the subject and the
+ * context that is any other permission, for a resource another action of its type.
+ */
+export function factValidator(schema: Schema): (candidate: Candidate) => boolean {
+	const elsewhere = new Map<string, Set<string>>();
+	const place = (root: Root, permission: string) =>
+		root === "resource" ? `resource:${permission.split(":")[0]}` : root;
+	for (const [permission, overlay] of Object.entries(schema.actions ?? {}))
+		for (const root of ROOTS) {
+			const names = elsewhere.get(place(root, permission)) ?? new Set<string>();
+			for (const name of Object.keys(overlay[root as keyof Overlay])) names.add(name);
+			elsewhere.set(place(root, permission), names);
+		}
+	return ({ input, resource, resourceType, action }) => {
+		const permission = `${resourceType}:${action}`;
+		const valid = (root: Root, values: unknown) =>
+			matchesFields(
+				values,
+				declarationsFor(schema, root, permission),
+				elsewhere.get(place(root, permission)),
+			);
+		return (
+			valid("subject", input.subject.attributes ?? {}) &&
+			valid("context", input.context ?? {}) &&
+			(resource === undefined || valid("resource", resource.attributes))
+		);
+	};
+}

@@ -1,7 +1,9 @@
 # Typed policy acceptance fixtures
 
-Data for the typed policy format of ROLEBOOK-187. Nothing in this repository compiles or evaluates
-it yet. The expected results and bytes are written by hand, so that a later compiler is compared
+Data for the typed policy format of ROLEBOOK-187. `compilePolicyV2` of `@rolebook/core/typed`
+compiles the first vector, and `tests/v4-typed-contract.test.ts` compares its output with these
+bytes. It refuses the invoice, whose operators, dates and annotations are not implemented, so nothing
+runs the cases yet. The expected results and bytes are written by hand, so that a later compiler is compared
 with them instead of defining them. Never regenerate them from Rolebook's own output.
 
 - `invoice.json` is the shared invoice policy of ROLEBOOK-189, unchanged.
@@ -59,8 +61,9 @@ file and the affected case.
   refused projection. ROLEBOOK-187, typed projection, for the envelope and null annotations;
   ROLEBOOK-189 for other annotations. `projected` is this fixture's name for the record, not a
   member of that envelope.
-- `explain` with `{ detail: "conditions" }`. ROLEBOOK-187, typed core, then ROLEBOOK-188 and
-  ROLEBOOK-189. No case requests it.
+- The detail of `explain` with `{ detail: "conditions" }`. ROLEBOOK-187's typed core does not accept
+  that option: it returns the rule-only explanation with `optionsRejected: true` and no condition
+  detail. ROLEBOOK-188 and then ROLEBOOK-189 decide the detail. No case requests it.
 
 Left out of the comparison, because JSON cannot express them: that results are deeply frozen, and
 the order of members. A case's `title` describes it and is not part of any result.
