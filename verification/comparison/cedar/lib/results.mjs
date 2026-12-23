@@ -1,20 +1,47 @@
 import { createHash } from "node:crypto";
-import { readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { isIdle } from "./host.mjs";
 import { readText, ROOT } from "./pins.mjs";
 
 export const RESULTS = `${ROOT}results/`;
+export const RUNTIMES = ["node", "bun", "native"];
+/** The matched and ledger checks of the frozen fixtures. The native companion has no ledger. */
+export const PARITY_CHECKS = { node: [636, 32], bun: [636, 32], native: [32] };
 const ARMS = ["main", "control-1", "control-2"];
 const NATIVE_VARIANTS = ["native-fresh", "native-prebuilt"];
 
-/** The files of one session in order. A later attempt gets its own name and never replaces one. */
-function attemptFiles(session, runtime, directory) {
-	const pattern = new RegExp(`^${session}-${runtime}(?:-attempt-(\\d+))?\\.jsonl$`);
-	return readdirSync(directory)
-		.map((name) => ({ name, match: pattern.exec(name) }))
-		.filter(({ match }) => match)
-		.map(({ name, match }) => ({ name, attempt: Number(match[1] ?? 1) }))
-		.sort((left, right) => left.attempt - right.attempt);
+/**
+ * One directory is one experiment. The first one is `results/` itself. A replication has its own
+ * directory below it, so its sessions can never complete another experiment.
+ */
+export function experimentDirectory(replication) {
+	if (replication === undefined) return RESULTS;
+	if (!/^[a-z][a-z0-9-]*$/.test(replication))
+		throw new Error("--replication needs a name of lowercase letters, digits and hyphens");
+	return `${RESULTS}${replication}/`;
+}
+
+/** The names of all replications, in order. */
+export const replications = (directory = RESULTS) =>
+	readdirSync(directory, { withFileTypes: true })
+		.filter((entry) => entry.isDirectory())
+		.map(({ name }) => name)
+		.sort();
+
+const fileName = (session, runtime) => `${session}-${runtime}.jsonl`;
+const sessionNames = (plan) => [...plan.sessions, plan.confirmation];
+
+/** Sample files that are not the one file of a session, such as a further attempt. */
+function strayFiles(directory, plan) {
+	const expected = sessionNames(plan).flatMap((session) =>
+		RUNTIMES.map((runtime) => fileName(session, runtime)),
+	);
+	return existsSync(directory)
+		? readdirSync(directory)
+				.filter((name) => name.endsWith(".jsonl") && !expected.includes(name))
+				.sort()
+		: [];
 }
 
 /** Plain text so raw samples stay reviewable: one line for the session, then one per lane. */
@@ -37,6 +64,7 @@ export function writeResult(file, { lanes, ...session }) {
 		session,
 		...Object.entries(lanes).map(([lane, samples]) => ({ lane, ...samples })),
 	];
+	mkdirSync(dirname(file), { recursive: true });
 	writeFileSync(file, `${lines.map((line) => JSON.stringify(line)).join("\n")}\n`, { flag: "wx" });
 }
 
@@ -55,10 +83,12 @@ export function originalPayload(result) {
 	});
 }
 
+const isText = (value) => typeof value === "string" && value.length > 0;
 const isCount = (value) => Number.isSafeInteger(value) && value >= 0;
 const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 const sameSet = (left, right) => same([...left].sort(), [...right].sort());
-const time = (sample) => Date.parse(sample.at);
+const isAmount = (value) => Number.isFinite(value) && value >= 0;
+const time = (sample) => (isText(sample.at) ? Date.parse(sample.at) : Number.NaN);
 
 /** Problems with the recorded host observations themselves, before any limit is applied. */
 function hostProblems({ host, environment }) {
@@ -70,10 +100,11 @@ function hostProblems({ host, environment }) {
 		const valid =
 			sample &&
 			Number.isFinite(time(sample)) &&
-			sample.idleCpu >= 0 &&
+			isAmount(sample.idleCpu) &&
 			sample.idleCpu <= 1 &&
-			sample.load?.length === 3 &&
-			sample.load.every((value) => Number.isFinite(value) && value >= 0);
+			Array.isArray(sample.load) &&
+			sample.load.length === 3 &&
+			sample.load.every(isAmount);
 		if (!valid) problems.push(`the ${when} host observation is missing or malformed`);
 	}
 	if (problems.length === 0 && !(time(host.started) < time(host.finished)))
@@ -101,6 +132,17 @@ export function expectedCases(mix, mode, plan) {
 	return order;
 }
 
+/** Only Cedar has a schema phase. Results from before the single setup have no build count. */
+function coldObservation(value, variant) {
+	const { engineBuilds, loadMs, compileMs, schemaMs, firstRequestMs, startupMs, rssMiB } = value;
+	return (
+		[loadMs, compileMs, firstRequestMs].every(isAmount) &&
+		(variant.startsWith("cedar") ? isAmount(schemaMs) : schemaMs === null) &&
+		[startupMs, rssMiB].every((each) => isAmount(each) && each > 0) &&
+		(engineBuilds === undefined || engineBuilds === 1)
+	);
+}
+
 /** Compares one result with the frozen matrix. Returns every problem, or an empty list. */
 export function validateResult(result, { session, runtime, plan, cases, cedar }) {
 	const host = hostProblems(result);
@@ -122,13 +164,13 @@ export function validateResult(result, { session, runtime, plan, cases, cedar })
 	);
 	expect(environment.cedar === cedar, `Cedar ${environment.cedar} is not the pinned ${cedar}`);
 	expect(environment.rolebookSourceClean === true, "the Rolebook source had local changes");
-	for (const key of ["os", "cpu", "memoryGiB", "rolebookSourceTree", "rolebookRuntimeSha256"])
-		expect(environment[key], `environment.${key} is missing`);
-	expect(
-		result.parityChecks?.length === (native ? 1 : 2) &&
-			result.parityChecks.every((count) => isCount(count) && count > 0),
-		"the parity check counts are missing",
+	for (const key of ["os", "cpu", "rolebookSourceTree", "rolebookRuntimeSha256"])
+		expect(isText(environment[key]), `environment.${key} is missing`);
+	expect(isCount(environment.memoryGiB), "environment.memoryGiB is missing");
+	const [checks, expectedChecks] = [result.parityChecks, PARITY_CHECKS[runtime]].map((each) =>
+		JSON.stringify(each),
 	);
+	expect(checks === expectedChecks, `the parity checks are ${checks} instead of ${expectedChecks}`);
 	if (host.length === 0) {
 		const idle = wasIdle(result, plan);
 		expect(
@@ -153,7 +195,10 @@ export function validateResult(result, { session, runtime, plan, cases, cedar })
 					observations.length === pairs,
 					`${label}/${variant}/${arm}: ${observations.length} observations instead of ${pairs}`,
 				);
-				expect(observations.every(valid), `${label}/${variant}/${arm}: malformed observation`);
+				expect(
+					observations.every((value) => valid(value, variant)),
+					`${label}/${variant}/${arm}: malformed observation`,
+				);
 			}
 		}
 	};
@@ -187,9 +232,7 @@ export function validateResult(result, { session, runtime, plan, cases, cedar })
 			["check", "explain-conditions"],
 			(value) => isCount(value) && value > 0,
 		);
-		complete("cold", result.cold, plan.coldVariants, ({ startupMs, rssMiB }) =>
-			[startupMs, rssMiB].every((value) => Number.isFinite(value) && value > 0),
-		);
+		complete("cold", result.cold, plan.coldVariants, coldObservation);
 	}
 	return problems;
 }
@@ -207,104 +250,127 @@ const IDENTITY = [
 	"cedar",
 ];
 
+const digestOf = (result) =>
+	createHash("sha256").update(JSON.stringify(result.lanes)).digest("hex");
+
 /** Sessions must be separate runs of one build on one host, and the confirmation comes last. */
-function setProblems(attempts, used, plan) {
+function setProblems(sessions, plan) {
 	const problems = [];
 	const digests = new Map();
-	for (const { name, result } of attempts) {
-		const digest = createHash("sha256").update(JSON.stringify(result.lanes)).digest("hex");
+	const byTime = Object.values(sessions).sort(
+		(left, right) => time(left.result.host.started) - time(right.result.host.started),
+	);
+	for (const [index, { name, session, result }] of byTime.entries()) {
+		const digest = digestOf(result);
 		if (digests.has(digest))
 			problems.push(`${name} holds the same samples as ${digests.get(digest)}`);
 		digests.set(digest, name);
-	}
-	const byTime = [...attempts].sort(
-		(left, right) => time(left.result.host.started) - time(right.result.host.started),
-	);
-	for (const [index, { name, session, attempt, result }] of byTime.entries()) {
 		const previous = byTime[index - 1];
 		if (previous && time(result.host.started) < time(previous.result.host.finished))
 			problems.push(`${name} overlaps ${previous.name}`);
-		const later = byTime.slice(index + 1);
-		if (later.some((each) => each.session === session && each.attempt < attempt))
-			problems.push(`${name} was recorded before an earlier attempt`);
-		if (session === plan.confirmation && later.length > 0)
-			problems.push(`${name} was recorded before ${later[0].name}`);
+		const next = byTime[index + 1];
+		if (session === plan.confirmation && next)
+			problems.push(`${name} was recorded before ${next.name}`);
 	}
 	for (const key of IDENTITY)
-		if (new Set(used.map(({ result }) => result.environment[key])).size > 1)
+		if (new Set(byTime.map(({ result }) => result.environment[key])).size > 1)
 			problems.push(`the sessions differ in ${key}`);
 	return problems;
 }
 
 /**
- * Reads and checks all evidence of one runtime. The last attempt of a session is the one judged.
- * An earlier attempt is only allowed when its own observations show a busy host.
+ * Reads and checks one runtime of one experiment: exactly one s1, one s2 and at most one
+ * confirmation. Any other sample file in the directory is a problem.
  */
 export function readEvidence(runtime, { plan, cases, cedar, directory = RESULTS }) {
-	const problems = [];
+	const problems = strayFiles(directory, plan).map(
+		(name) => `${name}: an experiment has one file for each session and runtime`,
+	);
 	const sessions = {};
-	const attempts = [];
-	for (const session of [...plan.sessions, plan.confirmation]) {
-		const files = attemptFiles(session, runtime, directory);
-		if (files.some(({ attempt }, index) => attempt !== index + 1))
-			problems.push(`${session}: attempts are not numbered from 1 without gaps`);
-		if (session === plan.confirmation && files.length > 1)
-			problems.push(`${session}: the confirmation is allowed once`);
-		const read = files.map(({ name, attempt }) => {
-			try {
-				const result = parseResult(readText(`${directory}${name}`));
-				const found = validateResult(result, { session, runtime, plan, cases, cedar });
-				problems.push(...found.map((problem) => `${name}: ${problem}`));
-				const idle = hostProblems(result).length === 0 && wasIdle(result, plan);
-				return { name, session, attempt, result, idle, valid: found.length === 0 };
-			} catch (error) {
-				problems.push(`${name}: unreadable evidence, ${error.message}`);
-				return { name, session, attempt, idle: false, valid: false };
-			}
-		});
-		for (const { name, idle } of read.slice(0, -1))
-			if (idle) problems.push(`${name}: a session from an idle host was replaced`);
-		attempts.push(...read);
-		if (read.length > 0) sessions[session] = { ...read.at(-1), earlier: read.slice(0, -1) };
+	for (const session of sessionNames(plan)) {
+		const name = fileName(session, runtime);
+		if (!existsSync(`${directory}${name}`)) continue;
+		try {
+			const result = parseResult(readText(`${directory}${name}`));
+			const found = validateResult(result, { session, runtime, plan, cases, cedar });
+			problems.push(...found.map((problem) => `${name}: ${problem}`));
+			const idle = hostProblems(result).length === 0 && wasIdle(result, plan);
+			sessions[session] = { name, session, result, idle, valid: found.length === 0 };
+		} catch (error) {
+			problems.push(`${name}: unreadable evidence, ${error.message}`);
+			sessions[session] = { name, session, idle: false, valid: false };
+		}
 	}
 	if (sessions[plan.confirmation])
 		for (const session of plan.sessions)
 			if (!sessions[session]) problems.push(`${plan.confirmation}: ${session} was never recorded`);
-	if (attempts.every(({ valid }) => valid))
-		problems.push(...setProblems(attempts, Object.values(sessions), plan));
+	if (Object.values(sessions).every(({ valid }) => valid))
+		problems.push(...setProblems(sessions, plan));
 	return { problems, sessions };
 }
 
 /**
- * Chooses the file for a new session before anything is sampled, or throws. Recorded evidence is
- * never overwritten. `retry` records a further attempt, only when every earlier one had a busy host.
+ * Every experiment of one runtime, the first one before its replications. They are judged apart. A
+ * replication that repeats samples of an earlier experiment in this list is not independent.
+ */
+export function readExperiments(runtime, { directory = RESULTS, ...inputs }) {
+	const seen = new Map();
+	return [undefined, ...replications(directory)].map((replication) => {
+		const evidence = readEvidence(runtime, {
+			...inputs,
+			directory: replication === undefined ? directory : `${directory}${replication}/`,
+		});
+		for (const { name, result } of Object.values(evidence.sessions)) {
+			if (!result) continue;
+			const digest = digestOf(result);
+			const source = seen.get(digest);
+			if (source && source.replication !== replication)
+				evidence.problems.push(`${name} holds the same samples as ${source.label}`);
+			else seen.set(digest, { replication, label: `${replication ?? "results"}/${name}` });
+		}
+		return { replication, ...evidence };
+	});
+}
+
+/**
+ * Chooses the file for a new session before anything is sampled, or throws. `environment` is the
+ * build and host about to be measured.
  */
 export function reserveResult(
 	session,
 	runtime,
-	{ plan, retry = false, allowBusy = false, directory = RESULTS },
+	{ plan, environment, allowBusy = false, directory = RESULTS },
 ) {
-	const files = attemptFiles(session, runtime, directory);
-	const recorded = (each) => attemptFiles(each, runtime, directory).length > 0;
+	if (!sessionNames(plan).includes(session)) throw new Error("Unknown --session");
+	if (!RUNTIMES.includes(runtime)) throw new Error(`Unknown runtime ${runtime}`);
+	const file = (each) => `${directory}${fileName(each, runtime)}`;
+	const recorded = sessionNames(plan).filter((each) => existsSync(file(each)));
+	const stray = strayFiles(directory, plan);
+	if (stray.length > 0) throw new Error(`${stray.join(", ")}: not part of one experiment`);
 	if (session === plan.confirmation) {
-		const missing = plan.sessions.filter((each) => !recorded(each));
+		// The confirmation can only be spent on an idle host.
+		if (allowBusy) throw new Error("The confirmation does not accept --allow-busy");
+		const missing = plan.sessions.filter((each) => !recorded.includes(each));
 		if (missing.length > 0)
 			throw new Error(`The confirmation needs ${missing.join(" and ")} for ${runtime} first`);
-		if (files.length > 0) throw new Error(`${files[0].name} exists. The confirmation runs once`);
-	} else if (recorded(plan.confirmation))
+	}
+	if (recorded.includes(session))
+		throw new Error(
+			`${fileName(session, runtime)} exists, and an experiment records each session once. ` +
+				"A new experiment needs --replication",
+		);
+	if (recorded.includes(plan.confirmation))
 		throw new Error(`The ${runtime} confirmation is recorded, so no regular session can follow it`);
-	if (files.length === 0) {
-		if (retry) throw new Error(`${session}-${runtime} has no attempt to retry`);
-		return `${directory}${session}-${runtime}.jsonl`;
+	if (environment.rolebookSourceClean !== true)
+		throw new Error("The Rolebook source has local changes");
+	for (const each of recorded) {
+		const known = parseResult(readText(file(each))).environment;
+		const different = IDENTITY.filter((key) => known[key] !== environment[key]);
+		if (different.length > 0)
+			throw new Error(
+				`${fileName(each, runtime)} has another ${different.join(", ")}. ` +
+					"One experiment measures one build on one host",
+			);
 	}
-	if (!retry) throw new Error(`${files.at(-1).name} exists and is never overwritten. See --retry`);
-	if (allowBusy) throw new Error("A retry needs an idle host, so it does not accept --allow-busy");
-	for (const { name } of files) {
-		const result = parseResult(readText(`${directory}${name}`));
-		const problems = hostProblems(result);
-		if (problems.length > 0) throw new Error(`${name}: ${problems.join(", ")}`);
-		if (wasIdle(result, plan))
-			throw new Error(`${name} was recorded on an idle host. Only the confirmation can follow it`);
-	}
-	return `${directory}${session}-${runtime}-attempt-${files.at(-1).attempt + 1}.jsonl`;
+	return file(session);
 }

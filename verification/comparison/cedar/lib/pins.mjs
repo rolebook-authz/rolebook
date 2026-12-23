@@ -43,6 +43,28 @@ export const builtCrateProblems = (crate, vcs, pin) =>
 		.filter(([, actual, expected]) => actual !== expected)
 		.map(([key, actual, expected]) => `crate ${key}: expected ${expected}, found ${actual}`);
 
+/**
+ * The binary Cargo reports in its JSON build messages, so a changed target directory cannot leave a
+ * missing or stale one in use.
+ */
+export function builtExecutable(messages, name) {
+	const executables = messages
+		.split("\n")
+		.filter((line) => line.startsWith("{"))
+		.map((line) => JSON.parse(line))
+		.filter(
+			({ reason, target, executable }) =>
+				reason === "compiler-artifact" &&
+				target.name === name &&
+				target.kind.includes("bin") &&
+				executable,
+		)
+		.map(({ executable }) => executable);
+	if (executables.length !== 1)
+		throw new Error(`Cargo reported ${executables.length} executables for ${name}`);
+	return executables[0];
+}
+
 /** Compare every frozen input and the Cedar pins with the installed and locked files. */
 export function verifyPins() {
 	const pins = readJson(`${ROOT}pins.json`);

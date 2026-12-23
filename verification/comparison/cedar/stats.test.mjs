@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { readArguments } from "./lib/arguments.mjs";
 import { coldStart } from "./lib/cold.mjs";
 import {
 	builtCrateProblems,
+	builtExecutable,
 	fixtureJson,
 	lockedCrateProblems,
 	readJson,
@@ -15,9 +17,11 @@ import {
 } from "./lib/pins.mjs";
 import {
 	expectedCases,
+	experimentDirectory,
 	originalPayload,
 	parseResult,
 	readEvidence,
+	readExperiments,
 	reserveResult,
 	RESULTS,
 	writeResult,
@@ -25,9 +29,11 @@ import {
 import {
 	combinePairs,
 	combineSessions,
+	describeSession,
 	INCONCLUSIVE,
 	judge,
 	judgeRuntime,
+	judgeSession,
 	LEAD,
 	NO_LEAD,
 	noise,
@@ -260,7 +266,15 @@ function synthetic(
 		parityChecks: [636, 32],
 		lanes,
 		explanation: arms(["check", "explain-conditions"], () => 1_000),
-		cold: arms(plan.coldVariants, () => ({ startupMs: 1, rssMiB: 1 })),
+		cold: arms(plan.coldVariants, (variant) => ({
+			engineBuilds: 1,
+			loadMs: 1,
+			compileMs: 1,
+			schemaMs: variant === "cedar-validated" ? 1 : null,
+			firstRequestMs: 1,
+			startupMs: 4,
+			rssMiB: 1,
+		})),
 	};
 }
 const ROLEBOOK_AHEAD = {
@@ -269,6 +283,17 @@ const ROLEBOOK_AHEAD = {
 	"cedar-validated": 100,
 	"cedar-unvalidated": 90,
 };
+
+const ENVIRONMENT = synthetic("s1", ROLEBOOK_AHEAD).environment;
+const reserve = (session, { runtime = "node", environment = ENVIRONMENT, ...options }) =>
+	reserveResult(session, runtime, {
+		plan,
+		environment: {
+			...environment,
+			runtime: plan.runtimes.find((each) => each.startsWith(runtime)) ?? runtime,
+		},
+		...options,
+	});
 
 /** Runs `use` on a temporary results directory that holds the given files. */
 function withResults(files, use) {
@@ -327,6 +352,36 @@ test("a confirmation cannot create a lead without an accepted session", () => {
 		});
 	assert.deepEqual(verdicts(confirmed(false)), [INCONCLUSIVE, NO_LEAD]);
 	assert.deepEqual(verdicts(confirmed(true)), [LEAD, NO_LEAD]);
+});
+
+test("a quiet improvement below its noise settles a session without a lead", () => {
+	// The example of the changed acceptance rule in the README. The frozen code gave a lead here.
+	const first = synthetic("s1", ROLEBOOK_AHEAD);
+	for (const { arms } of Object.values(first.lanes))
+		for (const [name, value] of [
+			["main", 960],
+			["control-1", 970],
+			["control-2", 1_030],
+		])
+			for (const observation of arms["rolebook-ordinary"][name])
+				observation.requests = observation.requests.map(() => value);
+	const judged = judgeFiles({
+		"s1-node.jsonl": first,
+		"s2-node.jsonl": synthetic("s2", ROLEBOOK_AHEAD),
+		"confirm-node.jsonl": synthetic("confirm", ROLEBOOK_AHEAD),
+	});
+	assert.deepEqual(judged.problems, []);
+	const [{ sessions, verdict }] = judged.engines[0].pairs;
+	assert.deepEqual(
+		sessions.map(({ accepted, ahead }) => [accepted, ahead]),
+		[
+			[true, false],
+			[true, true],
+			[true, true],
+		],
+	);
+	assert.deepEqual([sessions[0].thresholds, sessions[0].noisy], [[], []]);
+	assert.equal(verdict, NO_LEAD);
 });
 
 test("incomplete or inconsistent evidence is inconclusive and names the reason", () => {
@@ -412,11 +467,47 @@ test("incomplete or inconsistent evidence is inconclusive and names the reason",
 			},
 		],
 	];
+	const first = synthetic("s1", ROLEBOOK_AHEAD);
+	const malformed = (reason, change) => broken.push([reason, change]);
+	for (const when of ["started", "finished"])
+		for (const idleCpu of [true, "0.95", null, undefined, Number.NaN, 1.1])
+			malformed(new RegExp(`the ${when} host observation is missing or malformed`), (result) => {
+				result.host[when].idleCpu = idleCpu;
+			});
+	for (const load of ["111", [1, 1], [true, 1, 1], ["1", 1, 1]])
+		malformed(/started host observation is missing or malformed/, (result) => {
+			result.host.started.load = load;
+		});
+	for (const checks of [[1, 1], [636], [636, 32, 1], [32, 636], ["636", "32"], undefined])
+		malformed(/parity checks are .* instead of \[636,32\]/, (result) => {
+			result.parityChecks = checks;
+		});
+	for (const variant of plan.coldVariants)
+		for (const field of [
+			"loadMs",
+			"compileMs",
+			"schemaMs",
+			"firstRequestMs",
+			"startupMs",
+			"rssMiB",
+		])
+			for (const value of [undefined, true, "1", -1])
+				malformed(new RegExp(`cold/${variant}/control-1: malformed observation`), (result) => {
+					// A shared synthetic object must not change the other observations.
+					const observations = result.cold[variant]["control-1"];
+					observations[2] = { ...observations[2], [field]: value };
+				});
+	malformed(/cold\/cedar-validated\/main: malformed/, (result) => {
+		result.cold["cedar-validated"].main[0].schemaMs = null;
+	});
+	malformed(/cold\/rolebook-ordinary\/main: malformed/, (result) => {
+		result.cold["rolebook-ordinary"].main[0].schemaMs = 1;
+	});
 	for (const [reason, change] of broken) {
 		const second = synthetic("s2", ROLEBOOK_AHEAD);
 		change(second);
 		const judged = judgeFiles({
-			"s1-node.jsonl": synthetic("s1", ROLEBOOK_AHEAD),
+			"s1-node.jsonl": first,
 			"s2-node.jsonl": second,
 		});
 		assert.match(judged.problems.join("\n"), reason);
@@ -454,22 +545,64 @@ test("idle eligibility uses the recorded CPU count", () => {
 	assert.deepEqual([loaded(10).idle, loaded(10).valid], [false, true]);
 });
 
-test("a clean attempt replaces a busy one as evidence and keeps its file", () => {
-	const files = {
+test("a further regular session cannot rescue an experiment", () => {
+	const recorded = {
 		"s1-node.jsonl": synthetic("s1", ROLEBOOK_AHEAD, { idle: false }),
-		"s1-node-attempt-2.jsonl": synthetic("s1", ROLEBOOK_AHEAD, { minute: 30 }),
 		"s2-node.jsonl": synthetic("s2", ROLEBOOK_AHEAD),
 	};
-	const judged = judgeFiles(files);
-	assert.deepEqual(judged.problems, []);
-	assert.deepEqual(
-		judged.sessions.s1.earlier.map(({ name }) => name),
-		["s1-node.jsonl"],
-	);
-	assert.deepEqual(verdicts(judged), [LEAD, NO_LEAD]);
-	const replaced = judgeFiles({ ...files, "s1-node.jsonl": synthetic("s1", ROLEBOOK_AHEAD) });
-	assert.match(replaced.problems.join(), /a session from an idle host was replaced/);
-	assert.deepEqual(verdicts(replaced), [INCONCLUSIVE, INCONCLUSIVE]);
+	const before = judgeFiles(recorded);
+	assert.deepEqual([before.problems, verdicts(before)], [[], [INCONCLUSIVE, INCONCLUSIVE]]);
+	for (const name of ["s1-node-attempt-2.jsonl", "s3-node.jsonl", "s1-node (copy).jsonl"]) {
+		const files = { ...recorded, [name]: synthetic("s1", ROLEBOOK_AHEAD, { minute: 30 }) };
+		const judged = judgeFiles(files);
+		assert.deepEqual(judged.problems, [
+			`${name}: an experiment has one file for each session and runtime`,
+		]);
+		assert.deepEqual(verdicts(judged), [INCONCLUSIVE, INCONCLUSIVE]);
+		withResults(files, (directory) =>
+			assert.throws(() => reserve("confirm", { directory }), /not part of one experiment/),
+		);
+	}
+	// The plan's own remedy is the confirmation.
+	const confirmed = { ...recorded, "confirm-node.jsonl": synthetic("confirm", ROLEBOOK_AHEAD) };
+	assert.deepEqual(verdicts(judgeFiles(confirmed)), [LEAD, NO_LEAD]);
+});
+
+test("a replication is judged apart from the first experiment", () => {
+	const recorded = {
+		"s1-node.jsonl": synthetic("s1", ROLEBOOK_AHEAD, { idle: false }),
+		"s2-node.jsonl": synthetic("s2", ROLEBOOK_AHEAD),
+	};
+	const judgeAll = (replication) =>
+		withResults(recorded, (directory) => {
+			mkdirSync(`${directory}again`);
+			for (const [name, result] of Object.entries(replication))
+				writeResult(`${directory}again/${name}`, result);
+			return readExperiments("node", { ...inputs, directory }).map((evidence) => ({
+				...evidence,
+				engines: judgeRuntime(evidence, plan),
+			}));
+		});
+	const s1 = synthetic("s1", ROLEBOOK_AHEAD, { minute: 100 });
+	const s2 = synthetic("s2", ROLEBOOK_AHEAD, { minute: 110 });
+
+	const [first, again] = judgeAll({ "s1-node.jsonl": s1, "s2-node.jsonl": s2 });
+	assert.deepEqual([first.replication, again.replication], [undefined, "again"]);
+	assert.deepEqual([first.problems, again.problems], [[], []]);
+	assert.deepEqual(verdicts(first), [INCONCLUSIVE, INCONCLUSIVE]);
+	assert.deepEqual(verdicts(again), [LEAD, NO_LEAD]);
+
+	// Half a replication is not completed by the accepted session of the first experiment.
+	const [, half] = judgeAll({ "s1-node.jsonl": s1 });
+	assert.deepEqual([half.problems, verdicts(half)], [[], [INCONCLUSIVE, INCONCLUSIVE]]);
+	// Nor by a copy of it.
+	const [source, copied] = judgeAll({
+		"s1-node.jsonl": s1,
+		"s2-node.jsonl": recorded["s2-node.jsonl"],
+	});
+	assert.deepEqual(source.problems, []);
+	assert.match(copied.problems.join(), /same samples as results\/s2-node.jsonl/);
+	assert.deepEqual(verdicts(copied), [INCONCLUSIVE, INCONCLUSIVE]);
 });
 
 test("a confirmation is judged only as the single last session", () => {
@@ -482,12 +615,6 @@ test("a confirmation is judged only as the single last session", () => {
 		"confirm-node.jsonl": synthetic("confirm", ROLEBOOK_AHEAD, { minute: -10 }),
 	};
 	assert.match(judgeFiles(early).problems.join(), /confirm-node.jsonl was recorded before s1/);
-	const twice = {
-		...files,
-		"confirm-node.jsonl": synthetic("confirm", ROLEBOOK_AHEAD, { idle: false }),
-		"confirm-node-attempt-2.jsonl": synthetic("confirm", ROLEBOOK_AHEAD, { minute: 30 }),
-	};
-	assert.match(judgeFiles(twice).problems.join(), /the confirmation is allowed once/);
 	delete files["s1-node.jsonl"];
 	const alone = { ...files, "confirm-node.jsonl": synthetic("confirm", ROLEBOOK_AHEAD) };
 	assert.match(judgeFiles(alone).problems.join(), /s1 was never recorded/);
@@ -496,39 +623,114 @@ test("a confirmation is judged only as the single last session", () => {
 test("recorded evidence is refused before sampling and by the write itself", () => {
 	const busy = synthetic("s1", ROLEBOOK_AHEAD, { idle: false });
 	withResults({ "s1-node.jsonl": busy }, (directory) => {
-		const reserve = (session, options) =>
-			reserveResult(session, "node", { plan, directory, ...options });
 		const before = readText(`${directory}s1-node.jsonl`);
-		assert.throws(() => reserve("s1"), /never overwritten/);
-		assert.throws(() => reserve("s1", { allowBusy: true }), /never overwritten/);
-		assert.throws(() => reserve("s1", { retry: true, allowBusy: true }), /needs an idle host/);
-		assert.throws(() => reserve("s2", { retry: true }), /no attempt to retry/);
-		assert.throws(() => reserve("confirm"), /needs s2 for node first/);
+		for (const allowBusy of [false, true])
+			assert.throws(() => reserve("s1", { directory, allowBusy }), /records each session once/);
+		assert.throws(() => reserve("confirm", { directory }), /needs s2 for node first/);
 		assert.throws(() => writeResult(`${directory}s1-node.jsonl`, busy), { code: "EEXIST" });
 		assert.equal(readText(`${directory}s1-node.jsonl`), before);
 
-		const second = reserve("s1", { retry: true });
-		assert.equal(second, `${directory}s1-node-attempt-2.jsonl`);
-		writeResult(second, synthetic("s1", ROLEBOOK_AHEAD, { minute: 30 }));
-		assert.throws(() => reserve("s1", { retry: true }), /was recorded on an idle host/);
-
-		writeResult(reserve("s2"), synthetic("s2", ROLEBOOK_AHEAD));
+		writeResult(reserve("s2", { directory }), synthetic("s2", ROLEBOOK_AHEAD));
 		// Another runtime's sessions do not count.
 		assert.throws(
-			() => reserveResult("confirm", "bun", { plan, directory }),
+			() => reserve("confirm", { directory, runtime: "bun" }),
 			/needs s1 and s2 for bun first/,
 		);
-		writeResult(reserve("confirm"), synthetic("confirm", ROLEBOOK_AHEAD, { idle: false }));
-		for (const retry of [false, true])
-			assert.throws(() => reserve("confirm", { retry }), /The confirmation runs once/);
-		assert.throws(() => reserve("s1", { retry: true }), /no regular session can follow/);
-		assert.equal(readdirSync(directory).length, 4);
+		assert.throws(
+			() => reserve("confirm", { directory, allowBusy: true }),
+			/does not accept --allow-busy/,
+		);
+		writeResult(reserve("confirm", { directory }), synthetic("confirm", ROLEBOOK_AHEAD));
+		assert.throws(() => reserve("confirm", { directory }), /records each session once/);
+		rmSync(`${directory}s2-node.jsonl`);
+		assert.throws(() => reserve("s2", { directory }), /no regular session can follow/);
+		assert.equal(readdirSync(directory).length, 2);
+
+		// A replication starts empty, and its directory appears with its first result.
+		const replication = `${directory}again/`;
+		const file = reserve("s1", { directory: replication });
+		assert.equal(file, `${replication}s1-node.jsonl`);
+		writeResult(file, synthetic("s1", ROLEBOOK_AHEAD, { minute: 100 }));
+		assert.throws(() => reserve("s1", { directory: replication }), /records each session once/);
 	});
+});
+
+test("one experiment refuses another build or host before sampling", () => {
+	withResults({ "s1-node.jsonl": synthetic("s1", ROLEBOOK_AHEAD) }, (directory) => {
+		for (const [key, value] of [
+			["cpu", "Other"],
+			["rolebookSourceTree", "x"],
+			["rolebookRuntimeSha256", "x"],
+		])
+			assert.throws(
+				() => reserve("s2", { directory, environment: { ...ENVIRONMENT, [key]: value } }),
+				new RegExp(`s1-node.jsonl has another ${key}`),
+			);
+		assert.throws(
+			() =>
+				reserve("s2", { directory, environment: { ...ENVIRONMENT, rolebookSourceClean: false } }),
+			/local changes/,
+		);
+	});
+});
+
+test("sessions, replications and flags are checked by name", () => {
+	for (const session of ["s.", "s3", "S1", "../s1", "", undefined])
+		assert.throws(() => reserve(session, {}), /Unknown --session/);
+	assert.throws(() => reserve("s1", { runtime: "n.de" }), /Unknown runtime/);
+	assert.equal(experimentDirectory(undefined), RESULTS);
+	assert.equal(experimentDirectory("idle-1"), `${RESULTS}idle-1/`);
+	for (const name of ["", ".", "..", "../results", "a/b", "-a", "A"])
+		assert.throws(() => experimentDirectory(name), /--replication needs a name/);
+
+	const read = (...args) => readArguments(args, plan, "smoke");
+	assert.deepEqual(read("--session", "s2", "--replication", "idle-1", "--allow-busy"), {
+		session: "s2",
+		replication: "idle-1",
+		allowBusy: true,
+		smoke: false,
+		directory: `${RESULTS}idle-1/`,
+	});
+	assert.equal(read("--smoke").smoke, true);
+	assert.throws(() => read(), /Unknown --session/);
+	assert.throws(() => read("--session", "s."), /Unknown --session/);
+	assert.throws(() => read("--session", "s1", "--retry"), /Unknown argument --retry/);
+	assert.throws(() => read("--session", "s1", "--parity-only"), /Unknown argument/);
+	assert.throws(() => read("--session", "s1", "--replication"), /needs a name/);
+});
+
+test("an accepted session names every reason that blocks a lead", () => {
+	const describe = (rolebook) => {
+		const result = synthetic("s1", {
+			"rolebook-ordinary": rolebook,
+			"rolebook-constructor": 100,
+			"cedar-validated": 100,
+			"cedar-unvalidated": 100,
+		});
+		return describeSession(
+			judgeSession({ result, idle: true }, "rolebook-ordinary", "cedar-validated", plan),
+		);
+	};
+	assert.equal(describe(80), "ahead");
+	assert.equal(describe(95), "not ahead (raw threshold not met)");
+	assert.equal(
+		describe(100),
+		"not ahead (raw threshold not met, 82 of 82 statistics not improved beyond noise)",
+	);
+	const judged = { accepted: true, ahead: false, idle: true, noisy: [], statistics: 82 };
+	assert.equal(
+		describeSession({ ...judged, thresholds: [], unresolved: ["one"] }),
+		"not ahead (1 of 82 statistics not improved beyond noise)",
+	);
+	assert.equal(
+		describeSession({ ...judged, accepted: false, idle: false, thresholds: [], unresolved: [] }),
+		"raw threshold met, session rejected (busy host, 0 of 82 statistics at or above the noise ceiling)",
+	);
 });
 
 test("the committed evidence is complete, rejected and inconclusive", () => {
 	for (const runtime of ["node", "bun", "native"]) {
-		const evidence = readEvidence(runtime, inputs);
+		const [evidence] = readExperiments(runtime, inputs);
 		assert.deepEqual(evidence.problems, []);
 		assert.deepEqual(
 			Object.values(evidence.sessions).map(({ idle }) => idle),
@@ -567,6 +769,20 @@ test("the crate pin covers name, version, registry, checksum and commit together
 	assert.deepEqual(builtCrateProblems(crate, { git: { sha1: pin.commit } }, pin), []);
 	assert.match(builtCrateProblems(crate, { git: { sha1: other } }, pin).join(), /crate commit/);
 	assert.match(builtCrateProblems(crate, {}, pin).join(), /crate commit/);
+});
+
+test("the native executable is the one Cargo reports", () => {
+	const artifact = (name, kind, executable) =>
+		JSON.stringify({ reason: "compiler-artifact", target: { name, kind: [kind] }, executable });
+	const messages = [
+		artifact("companion", "lib", null),
+		artifact("other", "bin", "/elsewhere/other"),
+		"not a message",
+		artifact("companion", "bin", "/custom target/release/companion"),
+		JSON.stringify({ reason: "build-finished", success: true }),
+	].join("\n");
+	assert.equal(builtExecutable(messages, "companion"), "/custom target/release/companion");
+	assert.throws(() => builtExecutable(messages, "missing"), /0 executables for missing/);
 });
 
 test("a cold start builds one engine and sends its first request to it", async () => {

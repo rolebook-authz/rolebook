@@ -1,42 +1,40 @@
 /* global console, process */
-// node|bun measure.mjs --session s1|s2|confirm [--allow-busy | --retry]
-// Recorded evidence is never overwritten. --retry records a further attempt after a busy one.
+// node|bun measure.mjs --session s1|s2|confirm [--replication <name>] [--allow-busy]
+// An experiment records each session once. --replication names a separate experiment.
 // --smoke runs two pairs to check the harness itself. It prints no timing and writes nothing.
 import { execFileSync } from "node:child_process";
 import { cpus } from "node:os";
+import { readArguments } from "./lib/arguments.mjs";
 import { cedar } from "./lib/cedar.mjs";
 import { ENGINES } from "./lib/engines.mjs";
 import { environment, hostSample, isIdle, runtime } from "./lib/host.mjs";
 import { cases, ledgerCases, matchedCases } from "./lib/parity.mjs";
 import { readJson, ROOT, verifyPins } from "./lib/pins.mjs";
 import { record } from "./lib/records.mjs";
-import { reserveResult, writeResult } from "./lib/results.mjs";
+import { PARITY_CHECKS, reserveResult, writeResult } from "./lib/results.mjs";
 
 const plan = readJson(`${ROOT}plan.json`);
-const session = process.argv[process.argv.indexOf("--session") + 1];
-if (![...plan.sessions, plan.confirmation].includes(session)) throw new Error("Unknown --session");
+const { session, directory, smoke, allowBusy } = readArguments(
+	process.argv.slice(2),
+	plan,
+	"smoke",
+);
 if (!plan.runtimes.includes(runtime)) throw new Error(`${runtime} is outside the frozen matrix`);
-const smoke = process.argv.includes("--smoke");
+const [runtimeName] = runtime.split(" ");
 const pairs = smoke
 	? 2
 	: session === plan.confirmation
 		? plan.confirmationPairs
 		: plan.sessionPairs;
 
-const allowBusyFlag = process.argv.includes("--allow-busy");
+const measured = { ...environment(), cedar: cedar.getCedarVersion() };
 // Refused here, before anything is sampled, when the evidence already exists or is out of order.
 const file = smoke
 	? undefined
-	: reserveResult(session, runtime.split(" ")[0], {
-			plan,
-			retry: process.argv.includes("--retry"),
-			allowBusy: allowBusyFlag,
-		});
+	: reserveResult(session, runtimeName, { plan, environment: measured, allowBusy, directory });
 verifyPins();
 const idle = (sample) => isIdle(sample, plan.idleHost, cpus().length);
 const started = await hostSample();
-// The single confirmation run is only valid in a clean session, so a busy host cannot spend it.
-const allowBusy = allowBusyFlag && session !== plan.confirmation;
 if (!idle(started) && !allowBusy)
 	throw new Error(`The host is not idle: ${JSON.stringify(started)}`);
 // Every outcome is established before any lane is timed.
@@ -45,6 +43,9 @@ if (parity.some(({ failures }) => failures.length > 0))
 	throw new Error(
 		`Parity failed, nothing was timed:\n${parity.flatMap((each) => each.failures).join("\n")}`,
 	);
+const parityChecks = parity.map(({ checks }) => checks);
+if (String(parityChecks) !== String(PARITY_CHECKS[runtimeName]))
+	throw new Error(`Parity ran ${parityChecks} checks, not ${PARITY_CHECKS[runtimeName]}`);
 
 const now = () => process.hrtime.bigint();
 const nanoseconds = (from) => Number(now() - from);
@@ -195,10 +196,10 @@ const finished = await hostSample();
 const result = {
 	session,
 	pairs,
-	environment: { ...environment(), cedar: cedar.getCedarVersion() },
+	environment: measured,
 	host: { started, finished },
 	idle: idle(started) && idle(finished),
-	parityChecks: parity.map(({ checks }) => checks),
+	parityChecks,
 	lanes,
 	explanation,
 	cold,

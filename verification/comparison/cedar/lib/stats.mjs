@@ -115,6 +115,31 @@ export function judgeSession({ result, idle }, leader, other, plan) {
 	};
 }
 
+/** One session of one pair in words. A raw threshold ignores the noise and host rules. */
+export function describeSession({
+	accepted,
+	ahead,
+	idle,
+	thresholds,
+	noisy,
+	unresolved,
+	statistics,
+}) {
+	const raw = `raw threshold ${thresholds.length === 0 ? "met" : "not met"}`;
+	if (!accepted)
+		return (
+			`${raw}, session rejected (${idle ? "idle" : "busy"} host, ` +
+			`${noisy.length} of ${statistics} statistics at or above the noise ceiling)`
+		);
+	if (ahead) return "ahead";
+	const reasons = [
+		thresholds.length > 0 && raw,
+		unresolved.length > 0 &&
+			`${unresolved.length} of ${statistics} statistics not improved beyond noise`,
+	];
+	return `not ahead (${reasons.filter(Boolean).join(", ")})`;
+}
+
 export const LEAD = "lead";
 export const NO_LEAD = "no lead";
 export const INCONCLUSIVE = "inconclusive";

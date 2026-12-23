@@ -52,37 +52,48 @@ bun parity.mjs
 node native.mjs --parity-only
 node originals.mjs
 
-# On an idle host, one at a time. Repeat with --session s2.
-node measure.mjs --session s1
-bun measure.mjs --session s1
-node native.mjs --session s1
+node report.mjs
+```
 
-# Once, in a clean session, when s1 or s2 is not accepted.
-node measure.mjs --session confirm
-bun measure.mjs --session confirm
-node native.mjs --session confirm
+`native.mjs --parity-only` builds the companion and verifies its pins and outcomes without timing anything.
+Run `node pin.mjs` only after a reviewed change to a fixture or to the plan.
+
+### Replicate on an idle host
+
+One experiment is one s1, one s2 and at most one confirmation for each runtime. The first experiment is
+`results/` itself, and its s1 and s2 are recorded. An idle-host rerun is a separate replication with its
+own sessions in `results/<name>/`, under the same frozen plan:
+
+```sh
+# One at a time. Repeat with --session s2.
+node measure.mjs --replication idle-1 --session s1
+bun measure.mjs --replication idle-1 --session s1
+node native.mjs --replication idle-1 --session s1
+
+# Once, only when s1 or s2 is not accepted.
+node measure.mjs --replication idle-1 --session confirm
+bun measure.mjs --replication idle-1 --session confirm
+node native.mjs --replication idle-1 --session confirm
 
 node report.mjs
 ```
 
-`measure.mjs` and `native.mjs` refuse a busy host. `--allow-busy` records evidence from one, but such a
-session can never support a lead, and the confirmation run does not accept the flag. `--smoke` checks
-the harness without printing or writing a timing. `native.mjs --parity-only` builds the companion and
-verifies its pins and outcomes without timing anything. Run `node pin.mjs` only after a reviewed change
-to a fixture or to the plan.
-
-Recorded evidence is never overwritten:
-
-- A session whose file exists is refused before anything is sampled. The write refuses it as well.
-- `--retry` records a further attempt as `results/<session>-<runtime>-attempt-<n>.jsonl`, and needs an
-  idle host. It is allowed only when the recorded observations of every earlier attempt show a busy host.
-  The earlier files stay. The report lists them and judges the last attempt.
-- The confirmation needs s1 and s2 of the same runtime first and runs once, whatever its outcome. No
+- **Judged alone.** `report.mjs` writes one summary per experiment. A session never counts for another
+  experiment, and a replication that repeats samples of another one is inconclusive. The first experiment
+  keeps its own result, whatever a replication shows.
+- **Reported together.** Once a replication exists, every summary lists the verdicts of all experiments.
+  Commit every replication that was started, including rejected and incomplete ones.
+- **Recorded once.** An existing session is refused before anything is sampled, and the write refuses it as
+  well. There is no retry. A second regular session, or any other sample file in the directory, makes the
+  whole experiment inconclusive.
+- **Confirmation.** It needs s1 and s2 of the same runtime first and runs once, whatever its outcome. No
   regular session can follow it.
-- `results/` holds one host. Files from two hosts are inconsistent evidence, so a second host needs its
-  own copy of this directory without the recorded sessions.
+- **One build and host.** A session on another build or host than the recorded ones of its runtime is
+  refused, and so are local changes in `src/`. A second host needs its own replication.
+- **Idle host.** A busy host is refused. For s1 and s2, `--allow-busy` records the session anyway, but it
+  uses up that session and can never support a lead. The confirmation refuses the flag.
 
-The committed s1 and s2 files are busy-host attempts, so sessions on an idle host need `--retry`.
+`measure.mjs --smoke` checks the harness without printing or writing a timing.
 
 No CI job runs this harness. Before trusting a regenerated report on a later revision, rerun `parity.mjs`
 and the statistics tests.
@@ -126,8 +137,8 @@ The plan is frozen. Where its wording allows two readings, the code takes the st
   inconclusive.
 - **All four pairs.** Pair results are intermediate. Only the engine table of the report can state a lead,
   and it needs all four pairs. One pair without a lead gives the engine no lead.
-- **Evidence.** The report requires the exact frozen matrix, separate sessions, and one build and host. It
-  recomputes host eligibility from the recorded observations and ignores the stored flag, except to check
+- **Evidence.** The report requires the exact frozen matrix, exactly one file for each session, the parity
+  counts of the frozen fixtures, and one build and host. It recomputes host eligibility from the recorded observations and ignores the stored flag, except to check
   that they agree. Any problem makes every verdict of that runtime inconclusive and is printed.
 
 ### Known properties of the frozen fixture
@@ -164,9 +175,10 @@ The plan is frozen. Where its wording allows two readings, the code takes the st
 | Cold start, compilation, schema setup and resident memory | recorded on a busy host with code that set each engine up twice. Not comparable until rerun, see [Deviations](#deviations) |
 | Rolebook explanation cost | recorded on a busy host. Cedar has no lane to match |
 | Native release Cedar, sessions s1 and s2 | recorded on a busy host |
-| 101-pair confirmation | unrun. It is allowed once and needs an idle host |
+| 101-pair confirmation | unrun. It is allowed once and needs an idle host. Both sessions are rejected, so it can no longer give a lead in this experiment |
+| Idle-host replication, sessions s1 and s2 | unrun |
 | Second host | unrun |
-| Application comparison: PostgreSQL loading, point request, 50 checks, first 25 rows, local and remote | **required and outstanding.** No matched Cedar application exists, so the specification requires Rolebook-only measurements. They must be taken on an idle host, together with the session reruns. No application claim is made |
+| Application comparison: PostgreSQL loading, point request, 50 checks, first 25 rows, local and remote | **required and outstanding.** No matched Cedar application exists, so the specification requires Rolebook-only measurements. They must be taken on an idle host, together with the replication. No application claim is made |
 | Sustained throughput and concurrency | unrun. The run averages are closed-loop on one thread |
 | Cedar templates, partial evaluation and Rolebook `prepareAssignments` | not compared |
 
@@ -192,8 +204,8 @@ The native Cedar numbers come from the same busy host and are rejected for the s
 runs in a separate process without a paired Rolebook lane, so its numbers are not compared with any
 JavaScript lane. A future result against `cedar-wasm` would not extend to native Cedar.
 
-To settle the question, run s1 and s2 again on an idle machine, then the confirmation if either is not
-accepted, and repeat on a second host before generalizing.
+To settle the question, run a [separate replication](#replicate-on-an-idle-host) on an idle machine, and
+another one on a second host before generalizing. This experiment stays as recorded.
 
 ### Deviations
 
@@ -223,8 +235,17 @@ the six sessions were recorded.
   setup, discarded the engine and repeated the setup before the first request and the memory reading.
   `cold.mjs` now builds each engine once. The numbers were not taken again and are not comparable until
   they are.
-- **Harness safeguards, after sampling.** The refusals to overwrite evidence, `--retry` and `--parity-only`
-  were added. The timed code paths did not change. `measure.mjs` and `cold.mjs` have not been run from start to
+- **Accepted sessions, after sampling. This is a change of method.** The code at the freeze commit also
+  rejected a session for noise when a statistic improved by less than its noise. The rule now depends only
+  on the idle host and the 10% noise ceiling, and such a statistic blocks a lead instead. Example: in s1,
+  the request median improves by 4% with 6% noise, and s2 and the confirmation are accepted with a lead. The
+  frozen code rejected s1 and gave a lead from s2 and the confirmation. The current code accepts s1 without a
+  lead, so the result is no lead. The new rule can turn a lead into no lead, but never the reverse. It does not change the recorded
+  verdicts, because every session had a busy host. The rule is locked by the commit that adds this
+  sentence, before any replication is sampled.
+- **Harness safeguards, after sampling.** The refusals to overwrite or mix evidence, `--replication` and
+  `--parity-only` were added. An interim `--retry` option, which could replace a rejected session, was
+  removed before anyone used it. The timed code paths did not change. `measure.mjs` and `cold.mjs` have not been run from start to
   finish since these edits.
 
 ### Revision under test
