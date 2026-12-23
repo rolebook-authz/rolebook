@@ -2,7 +2,8 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { readFileSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { text } from "node:stream/consumers";
 import test from "node:test";
@@ -29,15 +30,18 @@ function release(t) {
 	};
 	const run = (...args) => spawnSync(process.execPath, [script], prepare(...args));
 	/** Runs the script for each of `holds` at the same time, on the record's own group. */
-	const runAll = (holds) =>
-		Promise.all(
+	const runAll = (holds) => {
+		const { cwd, env } = prepare();
+		return Promise.all(
 			holds.map(async (hold) => {
-				const child = spawn(process.execPath, [script], prepare(hold));
+				const options = { cwd, env: hold === undefined ? env : { ...env, HOLD: hold } };
+				const child = spawn(process.execPath, [script], options);
 				const [stderr, [status]] = await Promise.all([text(child.stderr), once(child, "close")]);
 				return { hold, status, stderr };
 			}),
 		);
-	return { ...queue, record, other, group, run, runAll };
+	};
+	return { ...queue, record, other, group, prepare, run, runAll };
 }
 
 test("open lets every merge group through and all refuses every one", (t) => {
@@ -193,4 +197,38 @@ test("the hold is checked on merge groups only, right after checkout and before 
 	);
 	assert.equal(workflow.split("vars.MERGE_QUEUE_HOLD").length, 2);
 	assert.equal(workflow.split("queue-hold.mjs").length, 2);
+});
+
+test("the hold runs when invoked through a symlinked checkout", (t) => {
+	const { cwd, prepare } = release(t);
+	const { env } = prepare();
+	cpSync(new URL(".", import.meta.url), join(cwd, ".github/ci"), { recursive: true });
+	const scratch = mkdtempSync(join(tmpdir(), "rolebook-hold-link-"));
+	t.after(() => rmSync(scratch, { recursive: true, force: true }));
+	const link = join(scratch, "link");
+	symlinkSync(cwd, link);
+	const relative = (hold) =>
+		spawnSync(process.execPath, [".github/ci/queue-hold.mjs"], {
+			cwd: link,
+			env: hold === undefined ? { ...env, PWD: link } : { ...env, PWD: link, HOLD: hold },
+			encoding: "utf8",
+		});
+	const absolute = (hold) =>
+		spawnSync(process.execPath, [join(link, ".github/ci/queue-hold.mjs")], {
+			cwd: link,
+			env: hold === undefined ? { ...env, PWD: link } : { ...env, PWD: link, HOLD: hold },
+			encoding: "utf8",
+		});
+	for (const start of [relative, absolute]) {
+		const open = start("open");
+		assert.equal(open.status, 0, open.stderr);
+		assert.equal(JSON.parse(open.stdout).allowed, true);
+		const all = start("all");
+		assert.equal(all.status, 1);
+		assert.equal(all.stderr, ON_HOLD);
+		assert.equal(JSON.parse(all.stdout).allowed, false);
+		const unset = start(undefined);
+		assert.equal(unset.status, 1);
+		assert.match(unset.stderr, /^::error::MERGE_QUEUE_HOLD is unset/);
+	}
 });

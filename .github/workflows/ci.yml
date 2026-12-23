@@ -50,7 +50,7 @@ jobs:
       with:
         fetch-depth: 0
         persist-credentials: false
-    # Before the selection, so that a refused group starts no other work.
+    # Before the selection, so that a refused group selects and runs no affected checks.
     - name: Check the merge queue hold
       if: ${{ github.event_name == 'merge_group' }}
       env:

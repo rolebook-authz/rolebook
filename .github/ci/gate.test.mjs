@@ -462,6 +462,11 @@ test("only ci.yml runs on merge groups, and no merge group run cancels another",
 });
 
 test("the changeset check compares with the base the selection used", () => {
+	const checkout = steps(bodies["changeset-check"])[0];
+	assert.match(
+		checkout,
+		/^ {6}uses: actions\/checkout@\S+ # \S+\n {6}with:\n {8}fetch-depth: 0\n/m,
+	);
 	const command = steps(bodies["changeset-check"]).at(-1);
 	assert.equal(condition(command, 6), null);
 	assert.ok(command.includes(`\n        BASE_SHA: ${expression("needs.affected.outputs.base")}\n`));

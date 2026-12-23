@@ -623,7 +623,7 @@ While a [release is promoted](./RELEASING.md#coordinate-a-release), only its rel
 - One named release owner per promotion sets the hold, authorizes the record and sets `open` at the end.
   Nobody else changes the variable, and neither do automated sessions. A hold does not expire. Only the
   maintainer clears a stale one, after checking that no promotion is active.
-- The hold does not stop a group whose **Affected checks** job already passed that step. Set it to
+- The hold may not stop a group that was created before it changed. Set it to
   `all` and wait for the queue to empty before a promotion starts.
 - A build concurrency of 0 does not replace the hold. Waiting entries are then never built, so they are
   never refused and the queue does not empty.
@@ -640,7 +640,7 @@ has another value, the error lists the valid ones.
 
 ### Turn the queue on
 
-1. Confirm that no promotion is active and that the settings above were rehearsed in a disposable
+1. Confirm that no promotion is active, that the release command on `main` supports the queue, and that the settings above were rehearsed in a disposable
    repository. Stop all merging and disable auto-merge on every pull request that has it.
 2. Run `gh variable set MERGE_QUEUE_HOLD --body open -R rolebook-authz/rolebook` and read it back.
 3. Save the current ruleset. Prepare one update body with the queue and one without it, each with only
@@ -653,8 +653,9 @@ has another value, the error lists the valid ones.
    commit's parents must be the previous tip of `main` and the pull request's head.
 6. Queue two pull requests that touch different components. The base of the second group must be the
    commit of the first.
-7. Before the first release, use the release command's own token to read the ruleset, the queue and the
-   variable, to queue a harmless pull request, to remove it and to queue it again.
+7. Before the first release, use the release command's own token to read the ruleset, the queue (on
+   `rolebook`, `rolebook-skills` and `rolebook-website`) and the variable, to queue a harmless pull
+   request, to remove it and confirm that it is gone, and to queue it again.
 
 ### Turn the queue off
 
