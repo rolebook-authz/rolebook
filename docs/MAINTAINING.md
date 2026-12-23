@@ -177,6 +177,34 @@ The root task inside the runner is `verify:core`, never `verify`, so the runner 
   `--selection-file`, installs the packed tarballs and runs the runtime fixtures. See
   [RUNTIME_SUPPORT.md](./RUNTIME_SUPPORT.md).
 - `bun run lint:workflows` runs the pinned, hash-checked actionlint over `.github/workflows`.
+- `bun verification/authoring/operator-omissions.ts` checks the operator list behind
+  `introspectAuthoring` by editing it in disposable copies. The source type check rejects an unknown
+  entry and names every operator it does not count. An operator counts only when it has a fixed,
+  exactly typed entry in every tuple type the compiler infers for the list:
+  - An entry widened to a union such as `ValueOperator`, an entry typed `any` and a spread of unknown
+    length count for no operator.
+  - Two separated spreads of unknown length merge everything between them into one rest element, so
+    the compiler reports the entries between them as missing even though they are present. It fails
+    closed.
+  - A conditional spread makes the list a union of tuples. It compiles when every branch contains the
+    operator, and an operator absent from any branch is missing.
+  - A spread asserted as `never` makes the whole list `never`, so every operator is missing. The
+    compiler cannot see a `never` in one branch of a conditional spread, as in
+    `...(condition ? (["equals"] as const) : ([] as never))`, because it reduces `T | never` to `T`
+    first. Only the script's own rule below covers that form.
+
+  The assignment that uses the list, `OFFERED_OPERATORS satisfies … as …`, needs both parts. The
+  assertion makes a list typed `never` fail, because `never` is assignable to every type,
+  including the error type. An assertion may also narrow a type, so on its own it would accept an
+  entry that is not a `ValueOperator`. `satisfies` rejects such an entry even if the list's own
+  `satisfies` is removed.
+
+  The type check accepts a swapped or repeated entry; the introspector tests catch those.
+  Independently of the compiler, the script refuses every spread and anything else that is not a
+  double-quoted operator, such as an assertion or a comment.
+  `tests/v4-authoring-operator-omissions.test.ts` checks that refusal. After adding a
+  `ValueOperator`, update the handwritten lists in the script and in
+  `tests/v4-authoring-introspector.test.ts`.
 
 ### Unpublished experiments
 
