@@ -92,6 +92,7 @@ export const event = {
 	action: "member.granted" as const,
 	occurredAt: time,
 };
+export const auditEvent = { ...event, id: `evt_${"0a".repeat(16)}` };
 export const impact = {
 	scanned: { memberships: 0, mappedRolePeople: 0, truncated: false },
 	peopleGaining: 0,
@@ -214,6 +215,19 @@ export const commandExamples = {
 			],
 			nextCursor: null,
 		},
+	},
+	"audit.list": {
+		params: {
+			tenantId: "ws_1",
+			resourceType: "document",
+			range: { from: "2026-10-01T00:00:00Z", to: "2026-11-02T00:00:00.000001Z" },
+			order: "asc" as const,
+			resourceId: ref.id,
+			authorizationId: "authz_1",
+			cursor: "c2VhbGVk",
+			limit: 100,
+		},
+		result: { events: [auditEvent], nextCursor: "c2VhbGVk", exhausted: false },
 	},
 	"command.lookup": {
 		params: { commandId: "cmd_1", tenantId: "ws_1", resource: ref, executeExpiresAt: time },

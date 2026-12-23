@@ -2,6 +2,7 @@ import { z } from "zod";
 import { DESIRED_STATE_TTL_MS, MUTATION_TTL_MS, READ_TTL_MS } from "./constants.js";
 import {
 	AccessView,
+	AuditEvent,
 	Change,
 	ChangePreview,
 	Counter,
@@ -40,6 +41,12 @@ const GovernanceStatus = z.enum([
 	"UNAVAILABLE",
 	"UNKNOWN_REQUEST",
 ]);
+/**
+ * A sealed `audit.list` cursor. It carries a time, a resource ID and a stored event ID of up to 256
+ * characters, which outgrows the 1,024 characters the other sealed cursors get. The result has the
+ * same bound, so a cursor a connector returns can always be sent back.
+ */
+const AuditCursor = z.string().max(2048);
 export const commandSchemas = {
 	"directory.listCustomers": { params: z.strictObject(paging), result: page(Customer) },
 	"directory.getCustomer": {
@@ -168,6 +175,29 @@ export const commandSchemas = {
 			nextCursor: z.string().nullable(),
 		}),
 	},
+	// Read-only: one page of Sharing audit events, read from the application's own database, for one
+	// tenant and one resource type in the half-open range `from <= occurredAt < to`. The order is by
+	// time, then resource ID, then event ID. The cursor is the connector's own sealed string. An
+	// omitted `order` or `limit` parses to its default, while the signature covers the parameters as
+	// sent. No command field is trusted to authorize the read: `authorizationId` is a reference the
+	// application's own check receives.
+	"audit.list": {
+		params: z.strictObject({
+			...tenant,
+			resourceType: OpaqueId,
+			range: z.strictObject({ from: Timestamp, to: Timestamp }),
+			order: z.enum(["desc", "asc"]).default("desc"),
+			resourceId: OpaqueId.optional(),
+			authorizationId: OpaqueId.optional(),
+			cursor: AuditCursor.optional(),
+			limit: z.number().int().min(1).max(100).default(100),
+		}),
+		result: z.strictObject({
+			events: z.array(AuditEvent).max(100),
+			nextCursor: AuditCursor.nullable(),
+			exhausted: z.boolean(),
+		}),
+	},
 	"command.lookup": {
 		params: z.strictObject({
 			...tenant,
@@ -228,6 +258,7 @@ export const COMMAND_TTL_MS: Readonly<Record<CommandName, number>> = Object.free
 	"tenantRoles.usage": READ_TTL_MS,
 	"governance.listRequests": READ_TTL_MS,
 	"delegation.listGrants": READ_TTL_MS,
+	"audit.list": READ_TTL_MS,
 	"command.lookup": READ_TTL_MS,
 	"sharing.execute": MUTATION_TTL_MS,
 	"policy.activate": DESIRED_STATE_TTL_MS,

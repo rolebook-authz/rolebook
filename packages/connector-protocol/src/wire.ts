@@ -554,25 +554,27 @@ export const TenantRolesConflict = z.strictObject({
 	storedRevision: Counter,
 });
 export type TenantRolesConflict = z.infer<typeof TenantRolesConflict>;
+/** Every Sharing audit action. */
+const AuditAction = z.enum([
+	"member.granted",
+	"member.role_changed",
+	"member.revoked",
+	"member.left",
+	"ownership.transferred",
+	"invitation.issued",
+	"invitation.consumed",
+	"invitation.revoked",
+	"resource.initialized",
+	"resource.deleted",
+	"resource.moved",
+]);
 export const OutboxEvent = z.strictObject({
 	id: OpaqueId,
 	tenantId: OpaqueId,
 	resourceType: OpaqueId,
 	resourceId: OpaqueId,
 	actor: Ref,
-	action: z.enum([
-		"member.granted",
-		"member.role_changed",
-		"member.revoked",
-		"member.left",
-		"ownership.transferred",
-		"invitation.issued",
-		"invitation.consumed",
-		"invitation.revoked",
-		"resource.initialized",
-		"resource.deleted",
-		"resource.moved",
-	]),
+	action: AuditAction,
 	subject: Ref.optional(),
 	invitationId: OpaqueId.optional(),
 	fromTenantId: OpaqueId.optional(),
@@ -581,3 +583,23 @@ export const OutboxEvent = z.strictObject({
 	idempotencyKey: OpaqueId.optional(),
 }) satisfies z.ZodType<ParsedWire<WireAuditEvent & { idempotencyKey?: string }>>;
 export type OutboxEvent = z.infer<typeof OutboxEvent>;
+/**
+ * One Sharing audit event as `audit.list` returns it. The fields are a closed allow-list, written
+ * out rather than derived from `OutboxEvent`, so a field added there never appears here by itself.
+ * `id` is the event's stable delivery ID (`accessChangeDeliveryId` in `@rolebook/sharing`), never
+ * the stored audit event ID, which is unique only per resource.
+ */
+export const AuditEvent = z.strictObject({
+	id: z.string().regex(/^evt_[0-9a-f]{32}$/),
+	tenantId: OpaqueId,
+	resourceType: OpaqueId,
+	resourceId: OpaqueId,
+	actor: Ref,
+	action: AuditAction,
+	subject: Ref.optional(),
+	invitationId: OpaqueId.optional(),
+	fromTenantId: OpaqueId.optional(),
+	toTenantId: OpaqueId.optional(),
+	occurredAt: Timestamp,
+}) satisfies z.ZodType<ParsedWire<WireAuditEvent>>;
+export type AuditEvent = z.infer<typeof AuditEvent>;

@@ -14,6 +14,7 @@ export const Capability = z.enum([
 	"tenantRoles",
 	"guardrails",
 	"audit.outbox",
+	"audit.read",
 	"decision.events",
 	"invitation.delivery",
 ]);

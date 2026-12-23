@@ -24,6 +24,8 @@ connector or a console.
   `parseCommandResult`): the parameters and result of each command.
 - **Guardrails** (`GuardrailsDocument`, `guardrails.activate`, the `guardrails` capability): see
   [Guardrails](#guardrails).
+- **Audit reads** (`audit.list`, `AuditEvent`, the `audit.read` capability): see
+  [Audit reads](#audit-reads).
 - **Canonical encoding** (`canonicalJson`, `payloadHash`): RFC 8785 JSON over the frame without its
   `sig` field.
 - **Signing** (`generateSigningKeyPair`, `signEnvelope`, `verifyEnvelope`, `keyIdFor`): Ed25519 over
@@ -110,6 +112,59 @@ These additions keep protocol version 1, and every frame is still a strict schem
   on advertised connector capabilities, and verify Console releases against both the oldest
   supported and latest published `@rolebook/connector` versions using
   `@rolebook/connector-protocol/testing`.
+
+## Audit reads
+
+A connector that can read the application's Sharing audit history on request advertises the
+`audit.read` capability. The console then asks for one page at a time with `audit.list`. It is a
+signed read like the others: `seq` is 0, `commandId` is null, and it is signed for at most
+`READ_TTL_MS`. It is separate from `audit.outbox`, which pushes `audit.batch` frames.
+`@rolebook/connector` does not advertise `audit.read` yet and answers `audit.list` with
+`UNSUPPORTED_COMMAND`.
+
+### Parameters
+
+| Field | Meaning |
+| --- | --- |
+| `tenantId`, `resourceType` | Required. One tenant and one resource type per request |
+| `range` | Required `{ from, to }`, RFC 3339 timestamps with `Z` or an offset and any sub-second precision. An event is in range when `from <= occurredAt < to` |
+| `order` | `"desc"` (newest first, the default) or `"asc"`, by time, then resource ID, then event ID |
+| `resourceId` | Optional. Only this resource's events. It is the only filter |
+| `authorizationId` | Optional. A reference for the application's own authorization check. It grants nothing by itself |
+| `cursor` | Optional. The `nextCursor` of an earlier page, unchanged, with the same other parameters. At most 2,048 characters |
+| `limit` | 1 to 100, 100 when left out |
+
+The signature covers the parameters as sent. `order` and `limit` get their defaults when a connector
+parses them with `commandSchemas["audit.list"].params`, so use the parsed values, not the frame's.
+
+The schema does not compare `from` with `to` and sets no longest range. A connector answers a range
+it does not accept with `INVALID_PARAMS`.
+
+### Result
+
+A success is exactly `{ events, nextCursor, exhausted }`, without counts. `nextCursor` is a string
+only the connector can read, or `null` when `exhausted` is `true`. A connector may stop early, so a
+page with fewer than `limit` events, or none, is the last one only when `exhausted` is `true`.
+
+An `AuditEvent` has `id`, `tenantId`, `resourceType`, `resourceId`, `actor`, `action` and
+`occurredAt`, and, where the action has them, `subject`, `invitationId`, `fromTenantId` and
+`toTenantId`. `action` is any of the 11 Sharing audit actions. `id` is the ID
+`accessChangeDeliveryId()` in `@rolebook/sharing` gives (`evt_` and 32 hex digits), the same one an
+access-change webhook carries. The schema refuses every other field, so an event has no place for
+idempotency keys, invitation tokens, email recipients, stored event IDs or incarnation and lineage
+data.
+
+### Compatibility
+
+These additions keep protocol version 1 and add no frame and no `hello` or `hello.ok` field.
+
+- Deploy console support first: an older console refuses a hello with a capability it does not know.
+- A console sends `audit.list` only to a connector that advertised `audit.read`. A connector built
+  before this release does not know the command and closes the connection with 4400 (`BAD_FRAME`).
+- The parameters, the result and the event are strict. A filter, parameter or event field added
+  later is refused by a peer that predates it, and an unknown parameter closes the connection rather
+  than answering an error. Such an addition is a compatibility event and needs its own capability or
+  another way to tell that the peer knows it.
 
 ## Testing (`@rolebook/connector-protocol/testing`)
 
