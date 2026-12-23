@@ -1,0 +1,15 @@
+{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "rolebook-cedar-comparison",
+      "dependencies": {
+        "@cedar-policy/cedar-wasm": "4.15.0",
+      },
+    },
+  },
+  "packages": {
+    "@cedar-policy/cedar-wasm": ["@cedar-policy/cedar-wasm@4.15.0", "", {}, "sha512-j/5dIUzaEy9MsCOGiFewmeptRTmS3lrnZSYIZlPKw6123725oLHFkIaxVSNJXkmxLNcOT/uMLYQl94RYf4i2og=="],
+  }
+}

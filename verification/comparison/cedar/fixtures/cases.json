@@ -1,0 +1,69 @@
+{
+	"actor": "actor-1",
+	"defaults": { "limit": 90, "approverOf": ["A"], "workspace": "A", "amount": 90, "hold": false },
+	"outcomes": {
+		"allow": { "rolebook": "ALLOWED", "cedar": "allow" },
+		"no-grant": { "rolebook": "NOT_GRANTED", "cedar": "deny" },
+		"explicit-deny": { "rolebook": "EXPLICIT_DENY", "cedar": "deny" }
+	},
+	"mixes": {
+		"base": {
+			"policy": "base",
+			"fresh": [
+				{ "id": "at-limit", "expect": "allow", "determining": 1 },
+				{ "id": "over-limit", "amount": 91, "expect": "no-grant" },
+				{
+					"id": "hold-true",
+					"amount": 89,
+					"hold": true,
+					"expect": "explicit-deny",
+					"determining": 0
+				},
+				{
+					"id": "hold-missing",
+					"amount": 89,
+					"hold": null,
+					"expect": "explicit-deny",
+					"determining": 0
+				},
+				{ "id": "other-workspace", "workspace": "B", "expect": "no-grant" },
+				{ "id": "assignment-removed", "approverOf": [], "expect": "no-grant" },
+				{ "id": "restored-lower-limit", "limit": 89, "expect": "no-grant" },
+				{ "id": "limit-restored", "expect": "allow", "determining": 1 }
+			],
+			"repeated": ["at-limit", "over-limit", "hold-true", "hold-missing", "other-workspace"]
+		},
+		"rules-4": {
+			"policy": "rules-4",
+			"fresh": [
+				{ "id": "first-hit", "category": "category-00", "expect": "allow", "determining": 1 },
+				{ "id": "late-hit", "category": "category-02", "expect": "allow", "determining": 3 },
+				{
+					"id": "explicit-denial",
+					"category": "category-00",
+					"hold": true,
+					"expect": "explicit-deny",
+					"determining": 0
+				},
+				{ "id": "no-match", "category": "category-none", "expect": "no-grant" }
+			],
+			"repeated": ["first-hit", "late-hit", "explicit-denial", "no-match"]
+		},
+		"rules-16": {
+			"policy": "rules-16",
+			"fresh": [
+				{ "id": "first-hit", "category": "category-00", "expect": "allow", "determining": 1 },
+				{ "id": "late-hit", "category": "category-14", "expect": "allow", "determining": 15 },
+				{
+					"id": "explicit-denial",
+					"category": "category-00",
+					"hold": true,
+					"expect": "explicit-deny",
+					"determining": 0
+				},
+				{ "id": "no-match", "category": "category-none", "expect": "no-grant" }
+			],
+			"repeated": ["first-hit", "late-hit", "explicit-denial", "no-match"]
+		}
+	}
+}

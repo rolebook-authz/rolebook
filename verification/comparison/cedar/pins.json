@@ -1,0 +1,42 @@
+{
+	"fixtures": {
+		"base.cedar": "92f8c7223d0defd6a3b510688d15b1891d3ae28e98415b965dd8198e22b0ac80",
+		"base.rolebook.json": "33514034df16b2919d0993756ee7a08414664c3870d42b98845d2027fdcc5c28",
+		"cases.json": "4d57c83ccd683eeaf4b50ef16808b2932049509ba7329c75b2f41c5c81aab932",
+		"ledger.json": "ca2cce03d835e0e5e7849157994d13bfc897f02f525e59f4f37575013cecc8e3",
+		"rules-16.cedar": "9318956e30b3ecaf96973d9a7b8fcf388878eabf47a11998fc0ab70c6bc21d8c",
+		"rules-16.rolebook.json": "d26f9329f28ba7fd4637837e320400aac77bb1dec90094b677b07c06b04a5bf6",
+		"rules-4.cedar": "e237d466f23c9aab92e97912db0b696960f2e1fbb1bb5434dd703f0ddf61caad",
+		"rules-4.rolebook.json": "58ba69a4bc3dc3dc9a1d33f9ae7a5750449684450d7f443328cb5b47556b6220",
+		"schema.cedarschema": "52afd18e76c5ca4b56b10cf138dfce9d9f8626bf939c9a9d7139e558c68e3359",
+		"unguarded.cedar": "625f2282183d2065cdeb41137ed497ecf8a6d7568b4f0d7a3513332db316249b",
+		"unguarded.rolebook.json": "e95140f829a91713c35a00bbf33da0abc4f80ad0a8353a508e81c308a71a57a0"
+	},
+	"plan": "cf33140e269548b0dea80b218ac52c93f75200fbb25ed2f1a91a45988a0f80d4",
+	"originals": "f7799b569c8f4f97f7609662b50d8e9af73fb4696bfce024e57b7616fe2f9cbf",
+	"method": {
+		"lib/experiments.mjs": "25f6a438d99da4719551a8c081797871a2b57c1e2f1e4a61caf8b67076e752f2",
+		"lib/host.mjs": "0042165082efa37d10f0b50b8958534ba0ccb0a81c3ba3e5f05f323eab3c5f03",
+		"lib/pins.mjs": "650a97c40aead7f2afbd173a166d24a94eeda8045f73b0f2b8fe8eb07fe25036",
+		"lib/results.mjs": "3a8552ecc589aced8b6d6e0e5719050d1a3a01330d11e55cd1f037b804b46b8f",
+		"lib/stats.mjs": "212fb2a3108a193b8c1a8cca18bcc480cc3abb60af0cc34ef78fcc69c65777ad",
+		"report.mjs": "01207c53e55f01eb0c244941e4c37429ce408358fc49b68aebca39424962b033"
+	},
+	"cedarWasm": {
+		"version": "4.15.0",
+		"integrity": "sha512-j/5dIUzaEy9MsCOGiFewmeptRTmS3lrnZSYIZlPKw6123725oLHFkIaxVSNJXkmxLNcOT/uMLYQl94RYf4i2og==",
+		"files": {
+			"package.json": "bcff7a69b2484b9c768d9d77d2fc53601af1a60d40aafbdd907925b9c50a5e22",
+			"nodejs/cedar_wasm.js": "663a81aa2965f2e7641559eb9ae3e31b15db2a1e79975ff41a130bdad0a1cb29",
+			"nodejs/cedar_wasm.d.ts": "abc0721e21d87bb40f4a156a27bf3d92426eb6a2d76e0347c4ba819bb2043523",
+			"nodejs/cedar_wasm_bg.wasm": "fc9c5550c7ddb115c6ea793aadc9783e65bc7fab1f983ed478439cc2abbdb1f7"
+		}
+	},
+	"cedarRust": {
+		"name": "cedar-policy",
+		"source": "registry+https://github.com/rust-lang/crates.io-index",
+		"version": "4.15.0",
+		"commit": "5f9f92e9af79bb0314ca290a832348c30879cd86",
+		"crateSha256": "a4298ed812e86a2e1cab931b184891e73c011b128af45c9c9a75f9bf89dbaaef"
+	}
+}
