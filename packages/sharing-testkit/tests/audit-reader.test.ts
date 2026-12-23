@@ -9,6 +9,7 @@ import {
 	sharingAuditReader,
 	type StoredAuditRow,
 } from "@rolebook/sharing/internal/transaction-runtime";
+import { checkAuditReaderBranches } from "../runner/audit-reader-branches.js";
 import {
 	compareStoredKeys,
 	type MemoryAuditScan,
@@ -55,6 +56,100 @@ test("an instant no position can hold fails its own resource's page, and no othe
 			await expect(reader.read(input)).rejects.toMatchObject({ code: "INVALID_AUDIT_ROW" });
 	}
 });
+
+/**
+ * The branch check compares two readers over rows and requests of its own, so what it stops storing or
+ * asking for goes unnoticed there. Everything expected here is written out, not taken from it.
+ */
+test.each([
+	["microsecond", ["123000", "123001", "123002", "123999", "124000"]],
+	["millisecond", ["122000", "123000", "124000", "125000", "126000"]],
+] as const)(
+	"the branch check covers every action in every branch, to the %s",
+	async (precision, fractions) => {
+		const at = fractions.map((fraction) => `2026-01-02T03:04:05.${fraction}Z`);
+		const stored: AuditContractRow[] = [];
+		const branches: Record<string, Record<"actions" | "foreign" | "resources", Set<string>>> = {};
+		const pages = await checkAuditReaderBranches({
+			precision,
+			async create() {
+				const fixture = await memoryAuditReaderFactory(undefined, precision).create();
+				return {
+					insert(rows) {
+						stored.push(...rows);
+						return fixture.insert(rows);
+					},
+					reader: {
+						...fixture.reader,
+						async read(request) {
+							expect(request.range).toEqual({ from: at[1] as string, to: at[4] as string });
+							const page = await fixture.reader.read(request);
+							const branch = [
+								request.order,
+								request.resourceId === undefined ? "all resources" : "one resource",
+								request.after ? "continuation" : "first page",
+							].join(", ");
+							const seen = branches[branch] ?? {
+								actions: new Set(),
+								foreign: new Set(),
+								resources: new Set(),
+							};
+							branches[branch] = seen;
+							for (const { event, otherTenantIds } of page.rows) {
+								seen.actions.add(event.action);
+								seen.resources.add(event.resourceId);
+								if (otherTenantIds.length > 0) seen.foreign.add(event.action);
+							}
+							return page;
+						},
+					},
+				};
+			},
+		});
+		expect(pages).toBeGreaterThan(100);
+		const resources = [...new Set(stored.map((row) => row.resourceId))].sort();
+		expect(resources).toHaveLength(6);
+		expect(Object.keys(branches).sort()).toEqual([
+			"asc, all resources, continuation",
+			"asc, all resources, first page",
+			"asc, one resource, continuation",
+			"asc, one resource, first page",
+			"desc, all resources, continuation",
+			"desc, all resources, first page",
+			"desc, one resource, continuation",
+			"desc, one resource, first page",
+		]);
+		for (const seen of Object.values(branches)) {
+			expect([...seen.actions].sort()).toEqual([
+				"invitation.consumed",
+				"invitation.issued",
+				"invitation.revoked",
+				"member.granted",
+				"member.left",
+				"member.revoked",
+				"member.role_changed",
+				"ownership.transferred",
+				"resource.deleted",
+				"resource.initialized",
+				"resource.moved",
+			]);
+			expect([...seen.foreign].sort()).toEqual(["member.role_changed", "resource.moved"]);
+			expect([...seen.resources].sort()).toEqual(resources);
+		}
+		// Each resource of each tenant has rows at all of these instants, the outer two out of range.
+		for (const tenant of new Set(stored.map((row) => row.tenantId)))
+			for (const resource of resources)
+				expect(
+					[
+						...new Set(
+							stored
+								.filter((row) => row.tenantId === tenant && row.resourceId === resource)
+								.map((row) => row.occurredAt),
+						),
+					].sort(),
+				).toEqual(at);
+	},
+);
 
 /** Readers with one fault each, and a case that has to catch it. */
 describe("the contract rejects a reader that", () => {
