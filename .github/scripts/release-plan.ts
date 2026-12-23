@@ -1,6 +1,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+	copyFileSync,
 	cpSync,
 	existsSync,
 	lstatSync,
@@ -249,6 +250,22 @@ export async function stageReleaseWorkspace(
 		const target = join(dest, entry.staged);
 		mkdirSync(target, { recursive: true });
 		cpSync(join(source, entry.from, "package.json"), join(target, "package.json"));
+		// Changesets adds the new section to the changelog it finds here. Without the existing file
+		// it starts a new one, and the release would drop every earlier section.
+		const changelog = join(source, entry.from, "CHANGELOG.md");
+		let changelogStat: ReturnType<typeof lstatSync> | undefined;
+		try {
+			changelogStat = lstatSync(changelog);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		}
+		if (changelogStat) {
+			if (!changelogStat.isFile()) {
+				const pathLabel = entry.from === "." ? "CHANGELOG.md" : `${entry.from}/CHANGELOG.md`;
+				throw new Error(`release plan refused: ${pathLabel} must be a regular file`);
+			}
+			copyFileSync(changelog, join(target, "CHANGELOG.md"));
+		}
 	}
 	const changesetSource = join(source, ".changeset");
 	if (!existsSync(changesetSource)) throw new Error("release plan refused: .changeset is missing");

@@ -9,6 +9,7 @@
 		"node": ">=24"
 	},
 	"license": "Apache-2.0",
+	"funding": "https://rolebook.dev/sponsors",
 	"files": [
 		"dist",
 		"README.md",

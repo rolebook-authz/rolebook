@@ -37,9 +37,17 @@ const plan = {
 	schemaVersion: 1,
 	sourceCommit: sha,
 	releases: [
-		{ name: pkg, directory: ".", type: "minor", oldVersion: "1.0.0", newVersion: version },
+		{
+			name: pkg,
+			directory: ".",
+			type: "minor",
+			oldVersion: "1.0.0",
+			newVersion: version,
+			changesetIds: ["core-minor"],
+		},
 	],
 };
+const waveTag = `npm-2026-01-10-${sha.slice(0, 12)}`;
 const run = {
 	id: 10,
 	path: ".github/workflows/npm-publish.yml",
@@ -119,6 +127,8 @@ class Rehearsal {
 	tags = new Map<string, string>();
 	// Merge commits that the next `gh pr merge` of a repository creates.
 	merges = new Map<string, string>();
+	// GitHub Releases of the source repository, newest last.
+	releases: Record<string, unknown>[] = [];
 	// Commits that are not ancestors of any other commit.
 	unrelated = new Set<string>();
 	// Skills plugin versions by commit. Other commits report 1.0.0. A base that already carries
@@ -227,7 +237,7 @@ class Rehearsal {
 			this.fault === "html" ? "home" : `<link href="https://rolebook.dev${path}"><h1>Guide</h1>`,
 		);
 	}
-	gh(args: string[]) {
+	gh(args: string[], input = "") {
 		const [verb, path = ""] = args;
 		const option = (flag: string) => args[args.indexOf(flag) + 1] ?? "";
 		const repo = args.includes("-R")
@@ -295,6 +305,18 @@ class Rehearsal {
 				return "";
 			}
 		}
+		if (verb === "release" && path === "create") {
+			if (this.fault === "release") throw new Error("release unavailable");
+			this.releases.push({
+				tag_name: args[2],
+				name: option("--title"),
+				body: input,
+				draft: false,
+				prerelease: false,
+				assets: [],
+			});
+			return "";
+		}
 		if (verb !== "api") throw new Error(args.join(" "));
 		if (path === "graphql") {
 			const empty = { nodes: [], pageInfo: { hasNextPage: false } };
@@ -310,7 +332,11 @@ class Rehearsal {
 				},
 			};
 		}
+		if (path === "--paginate" && args.includes(`repos/${core}/releases?per_page=100`))
+			return [this.releases];
 		if (path === "--paginate") return [{ workflow_runs: [run] }];
+		if (path === `repos/${core}/releases/latest`)
+			return this.releases.at(-1) ?? { tag_name: "v1.0.0" };
 		if (path.endsWith("/commits/main"))
 			return { sha: this.heads.get(path.split("/").slice(1, 3).join("/")) ?? sha };
 		if (path.endsWith("/pulls"))
@@ -369,7 +395,7 @@ class Rehearsal {
 		this.calls.push([tool, ...args].join(" "));
 		if (tool === "gh") {
 			if (next.endsWith("/zip")) return this.fault === "bad-zip" ? Buffer.from("other") : this.tar;
-			const value = this.gh(args);
+			const value = this.gh(args, options.input);
 			return typeof value === "string" ? value : JSON.stringify(value);
 		}
 		if (tool === "git") {
@@ -407,13 +433,21 @@ class Rehearsal {
 				return JSON.stringify({
 					version: this.plugins.get(this.heads.get(`commit:${repo}`) ?? sha) ?? "1.0.0",
 				});
+			if (verb === "show" && next === `${sha}:.changeset/core-minor.md`)
+				return `---\n"${pkg}": minor\n---\n\nAdd a thing.`;
+			if (verb === "ls-tree") return args.at(-1) ?? "";
 			if (verb === "show") return this.heads.get(`parent:${repo}`) ?? sha;
 			if (verb === "write-tree") return "tree";
 			if (verb === "restore") source(dir);
 			if (verb === "tag") this.tags.set(`refs/tags/${third}`, args[3] ?? "");
 			if (verb === "ls-remote") {
-				const tag = this.tags.get(third.replace(/\^\{\}$/, ""));
-				return tag ? `${tag}\t${third}` : "";
+				return args
+					.slice(2)
+					.flatMap((pattern) => {
+						const tag = this.tags.get(pattern.replace(/\^\{\}$/, ""));
+						return tag ? [`${tag}\t${pattern}`] : [];
+					})
+					.join("\n");
 			}
 			if (verb === "diff") {
 				if (next === "--cached" && args.includes("-z")) return "package.json\0CHANGELOG.md\0";
@@ -606,6 +640,9 @@ test("resume advances to a reviewed post-record main commit and rejects runtime 
 	expect(host.calls).toContain(`gh api repos/${core}/commits/${followup}/pulls -X GET`);
 	expect(host.calls).toContain(`git checkout --quiet --detach ${followup}`);
 	expect(read<{ record: string }>(baseline()).record).toBe(followup);
+	expect(host.releases).toHaveLength(1);
+	expect(host.releases[0]?.body).toContain(`/blob/${merged}/CHANGELOG.md`);
+	expect(host.releases[0]?.body).not.toContain(followup);
 	expect(host.pulls.get(skills)?.body).toContain(`Source ${followup}.`);
 	expect(host.pulls.get(website)?.headRefName).toBe(`release/docs-${followup}`);
 });
@@ -620,7 +657,72 @@ test("rehearse a full release from the protected workflow through the production
 	expect(host.calls.findIndex((c) => c.startsWith("gh pr create"))).toBeGreaterThan(
 		host.calls.findIndex((c) => c.endsWith("/approvals")),
 	);
-	expect(host.calls.at(-1)).toContain("commits/main");
+	expect(host.calls.at(-1)).toBe(
+		`gh release create ${waveTag} -R ${core} --verify-tag --title Rolebook npm packages 2026-01-10 --notes-file - --latest`,
+	);
+	expect(host.releases[0]?.body).toContain("Add a thing.");
+	expect(host.releases[0]?.body).toContain(`/actions/runs/10)`);
+	expect(existsSync(join(host.state, "github-release.json"))).toBe(false);
+});
+
+test("a failed GitHub Release resumes from its checkpoint after every main branch moves", async () => {
+	const checkpoint = join(host.state, "github-release.json");
+	host.fault = "release";
+	await expect(main(["publish", sha])).rejects.toThrow(`run resume ${sha}`);
+	// The site is already live, so its audit baseline does not wait for GitHub.
+	const verified = read<{ record: string }>(baseline());
+	expect(verified.record).toBe(merged);
+	expect(read<Record<string, string>>(checkpoint)).toEqual({
+		tag: waveTag,
+		title: "Rolebook npm packages 2026-01-10",
+		body: expect.stringContaining("Add a thing."),
+		sha,
+		releaseRecord: merged,
+		runUrl: `https://github.com/${core}/actions/runs/10`,
+	});
+	await expect(main(["resume", sha])).rejects.toThrow(`run resume ${sha}`);
+	expect(existsSync(checkpoint)).toBe(true);
+
+	// A newer promotion would fail onMain, and runtime drift would fail the full resume.
+	host.fault = "superseded";
+	for (const repo of [core, skills, website]) host.heads.set(repo, "d".repeat(40));
+	await expect(main(["resume", sha, "11"])).rejects.toThrow(/original run ID/);
+	host.calls.length = 0;
+	await main(["resume", sha, "10"]);
+	expect(host.releases).toHaveLength(1);
+	expect(existsSync(checkpoint)).toBe(false);
+	expect(read<{ record: string }>(baseline())).toEqual(verified);
+	expect(host.calls.filter((c) => /commits\/main|\/runs\/|^gh pr |^bun /.test(c))).toEqual([]);
+});
+
+test("an edited or foreign checkpoint is refused before GitHub is contacted", async () => {
+	host.fault = "release";
+	await expect(main(["publish", sha])).rejects.toThrow();
+	host.fault = "";
+	const checkpoint = join(host.state, "github-release.json");
+	const saved = read<Record<string, string>>(checkpoint);
+	host.calls.length = 0;
+	for (const delta of [{ sha: merged }, { tag: "v1.0.0" }, { title: "" }, { body: "" }]) {
+		put(host.state, "github-release.json", { ...saved, ...delta });
+		await expect(main(["resume", sha])).rejects.toThrow(/Invalid saved release/);
+	}
+	expect(host.calls.some((c) => c.includes("release"))).toBe(false);
+});
+
+test("a prerelease or unreadable changeset stops before dispatch", async () => {
+	const load = planner.loadReleasePlan;
+	planner.loadReleasePlan = (async () => ({
+		staging: join(host.home, "staging"),
+		document: { ...plan, releases: [{ ...plan.releases[0], newVersion: "1.1.0-rc.1" }] },
+	})) as unknown as typeof load;
+	await expect(main(["publish", sha])).rejects.toThrow(/Prerelease/);
+	planner.loadReleasePlan = load;
+	planner.prepareRelease = (async (_dir: string, out: string) => {
+		host.release(out);
+		return { ...plan, releases: [{ ...plan.releases[0], changesetIds: ["unknown"] }] };
+	}) as unknown as typeof planner.prepareRelease;
+	await expect(main(["publish", sha])).rejects.toThrow(/Unexpected changeset format/);
+	expect(host.calls.some((c) => c.startsWith("gh workflow"))).toBe(false);
 });
 test("plan reads only, and docs promotion skips publication", async () => {
 	await main(["plan"]);
@@ -628,6 +730,11 @@ test("plan reads only, and docs promotion skips publication", async () => {
 	host.docs = true;
 	await main(["docs", sha]);
 	expect(host.calls.some((c) => c.startsWith("gh workflow"))).toBe(false);
+	expect(host.calls.some((c) => c.includes("release create") || c.includes("/releases"))).toBe(
+		false,
+	);
+	expect(existsSync(join(host.state, "github-release.json"))).toBe(false);
+	expect(read<{ record: string }>(baseline()).record).toBe(sha);
 	expect(host.pulls.size).toBe(0);
 	await expect(main(["resume", sha, "10"])).rejects.toThrow(/no workflow/);
 });
