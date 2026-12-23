@@ -125,7 +125,8 @@ hold prevents accidents. Anyone with write access can change it, so it is not a 
    authorizes it. Review the record, then run that command. It can run while the PR's checks are still
    pending. The command queues the record once its checks pass. Leave the value in place until the end.
 7. The command ends with a reminder that depends on the hold. Set it to `open` when told to, and
-   announce that merging is open again.
+   announce that merging is open again. After `publish`, it says so only for the exact value from
+   step 6. After `docs`, it says so only for `all`. Leave any other `record:` value alone.
 
 If the command stops at any point, keep the hold, fix the cause and resume.
 
@@ -162,8 +163,10 @@ broader token that works does not show which ones are needed.
 #### Moved base after publication
 
 If source `main` moves after npm published but before the release record landed on it, the record can
-no longer land on the published commit. The command stops with `main moved`, and `resume` cannot
-continue. Keep the hold and reconcile by hand:
+no longer land on the published commit. The command stops with `main moved`. Keep the hold and first
+check whether the record itself landed: its PR is merged, and its merge commit has the candidate and
+the record's head as parents. If it did, run `resume`, which verifies the merge and continues. If it did
+not land, `resume` cannot continue. Reconcile by hand:
 
 1. Remove the record from the merge queue if it is still queued.
 2. Review what landed. Confirm that npm serves the packages of the candidate commit.
@@ -254,11 +257,15 @@ Mutating commands (`gh workflow run`, `gh pr create`, `gh pr merge`, merge queue
 waits up to 60 seconds for the returned workflow run ID to become visible; if `resume` reports no
 matching dispatch right after dispatch, wait briefly and retry `resume` before archiving.
 GitHub CLI rate-limit responses fail immediately without short retries so the maintainer can wait
-for the reset window and run `resume`. After `gh pr merge` succeeds (or fails with a transient
-transport error or ambiguous server error), the command confirms the merged state by polling
-read-only for up to three minutes without submitting a second merge, and stops if the pull request was
-queued or set to auto-merge instead. A merge queue submission is confirmed the same way. The final `verified.json` baseline is replaced
-atomically only after live checks and repository guards succeed.
+for the reset window and run `resume`. After `gh pr merge` succeeds, the command confirms the merged
+state by polling read-only for up to three minutes. After a transient transport error or an ambiguous
+server error, it polls for up to 60 seconds. It never submits a second merge, and stops if the pull
+request was queued or set to auto-merge instead. After `enqueuePullRequest` or `dequeuePullRequest`,
+whatever GitHub answered, it reads the outcome for up to 60 seconds and never submits again. A record
+that is queued by then is followed as described above. A rate limit ends these reads at once. If the
+outcome is still unclear, the record may still merge: keep the hold, wait for the limit to reset if
+there was one, and run `resume`. The final `verified.json` baseline is replaced atomically only after
+live checks and repository guards succeed.
 
 #### Moved release bases
 

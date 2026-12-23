@@ -8,6 +8,7 @@ import {
 	cleanEnv,
 	ghGraphqlRead,
 	isAmbiguousMergeError,
+	isAmbiguousQueueError,
 	isFetchRateLimit,
 	isGhNotFound,
 	isGhRateLimit,
@@ -263,7 +264,9 @@ case "$1 $2" in
 					nameWithOwner: core,
 					mergeQueue: null,
 					pullRequest: {
-						state: "OPEN",
+						...pr,
+						id: "PR_1",
+						mergeCommit: null,
 						isMergeQueueEnabled: false,
 						isInMergeQueue: false,
 						autoMergeRequest: null,
@@ -540,7 +543,22 @@ test("classify transient vs permanent gh and git command failures strictly", () 
 		{ status: 1, stderr: "Something went wrong while executing your query" },
 		{ status: 1, stderr: "gh: Something went wrong while executing your query (HTTP 403)" },
 	])
-		expect(isAmbiguousMergeError(sample === null ? null : err(sample))).toBe(false);
+		for (const ambiguous of [isAmbiguousMergeError, isAmbiguousQueueError])
+			expect(ambiguous(sample === null ? null : err(sample))).toBe(false);
+	// `gh api graphql` fails on a response it cannot parse. Only the queue mutations use it.
+	for (const stderr of [
+		"unexpected end of JSON input\n",
+		"invalid character '<' looking for beginning of value\n",
+	]) {
+		expect(isAmbiguousQueueError(err({ status: 1, stderr }))).toBe(true);
+		expect(isAmbiguousQueueError(err({ status: 1, stderr: Buffer.from(stderr) }))).toBe(true);
+		expect(isAmbiguousMergeError(err({ status: 1, stderr }))).toBe(false);
+		expect(isAmbiguousQueueError(err({ status: 4, stderr }))).toBe(false);
+		expect(isAmbiguousQueueError(err({ status: 1, stderr: `${stderr}gh: HTTP 403` }))).toBe(false);
+	}
+	expect(
+		isAmbiguousQueueError(err({ status: 1, stderr: "error connecting to api.github.com\n" })),
+	).toBe(true);
 	// Helpers
 	expect(isFetchRateLimit(Object.assign(new Error("429"), { status: 429 }))).toBe(true);
 	expect(isFetchRateLimit(Object.assign(new Error("503"), { status: 503 }))).toBe(false);

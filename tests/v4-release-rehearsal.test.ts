@@ -232,8 +232,12 @@ class Rehearsal {
 		}
 		const pr = this.pulls.get(repo);
 		const on = this.queues.has(repo);
-		const urls = [...(this.entry ? [String(pr?.url)] : []), ...this.others];
-		const nodes = urls.map((url) => ({ id: "MQE", position: 1, pullRequest: { id: "PR", url } }));
+		const own = repo === core && this.entry ? [{ id: this.entry.id, url: String(pr?.url) }] : [];
+		const others = this.others.map((url, n) => ({ id: `MQE_other_${n}`, url }));
+		const nodes = [...own, ...others].map(({ id, url }) => ({
+			id,
+			pullRequest: { id: "PR", url },
+		}));
 		const read = {
 			nameWithOwner: repo,
 			mergeQueue: on ? { entries: { totalCount: nodes.length, nodes } } : null,
@@ -2690,11 +2694,46 @@ test("a contradictory or incomplete answer is read again for a minute, then refu
 		autoMergeRequest: undefined,
 		timelineItems: {},
 		mergeQueueEntry: undefined,
+		id: "",
+		url: undefined,
+		title: null,
+		body: null,
+		isDraft: undefined,
+		reviewDecision: undefined,
+		mergeStateStatus: undefined,
+		mergeCommit: {},
 	}))
 		cases.push([
 			(read) => ({ ...read, pullRequest: { ...read.pullRequest, [key]: value } }),
 			/incomplete/,
 		]);
+	for (const event of [
+		null,
+		{ reason: "manual" },
+		{ createdAt: "", reason: "manual" },
+		{ createdAt: "soon", reason: "manual" },
+		{ createdAt: "1970-01-01T00:00:00Z" },
+	])
+		cases.push([
+			(read) => ({
+				...read,
+				pullRequest: { ...read.pullRequest, timelineItems: { nodes: [event] } },
+			}),
+			/incomplete/,
+		]);
+	// The queue omits the entry the pull request reports, or lists another one for it.
+	const listed = (entries: unknown) => (read: any) => ({ ...read, mergeQueue: { entries } });
+	const pullRequest = { url: recordUrl };
+	for (const entries of [
+		{ totalCount: 0, nodes: [] },
+		{ totalCount: 1, nodes: [null] },
+		{ totalCount: 1, nodes: [{ id: "MQE_1", pullRequest: null }] },
+		{ totalCount: 1, nodes: [{ id: "MQE_1", pullRequest: { url: follower } }] },
+		{ totalCount: 1, nodes: [{ id: "MQE_2", pullRequest }] },
+		// More entries exist, but the first position is always listed.
+		{ totalCount: 2, nodes: [{ id: "MQE_2", pullRequest: { url: follower } }] },
+	])
+		cases.push([listed(entries), /merge queue entries disagree/]);
 	for (const delta of [
 		{ id: undefined },
 		{ position: null },
@@ -2703,6 +2742,11 @@ test("a contradictory or incomplete answer is read again for a minute, then refu
 		{ headCommit: undefined },
 		{ headCommit: { ...groupCommit(), tree: null } },
 		{ headCommit: { ...groupCommit(), parents: null } },
+		{ headCommit: { ...groupCommit(), parents: { nodes: [{ oid: sha }, {}] } } },
+		{ headCommit: { ...groupCommit(), parents: { nodes: [{ oid: sha }, null] } } },
+		{ headCommit: { ...groupCommit(), parents: { nodes: [{ oid: "" }, { oid: tip }] } } },
+		{ enqueuedAt: "" },
+		{ state: undefined },
 	])
 		cases.push([
 			(read) => ({
@@ -2720,6 +2764,40 @@ test("a contradictory or incomplete answer is read again for a minute, then refu
 		await expect(live(target, 1)).rejects.toThrow(error);
 		expect(host.time - from).toBeGreaterThanOrEqual(minutes(0.9));
 		expect(host.time - from).toBeLessThanOrEqual(minutes(1));
+	}
+	// Fields that GitHub may leave empty are not incomplete.
+	host.respond = (read) => ({
+		...read,
+		pullRequest: {
+			...read.pullRequest,
+			body: "",
+			reviewDecision: null,
+			mergeCommit: null,
+			mergeQueueEntry: { ...read.pullRequest.mergeQueueEntry, baseCommit: null, headCommit: null },
+			timelineItems: { nodes: [{ createdAt: "1970-01-01T00:00:00Z", reason: null }] },
+		},
+	});
+	expect(await live(target, 1)).toMatchObject({ mode: "queue" });
+	// Only the first five entries are listed. One behind them is not a contradiction, but one missing
+	// from a shorter list is.
+	const behind = (count: number, total: number) => (read: any) => ({
+		...listed({
+			totalCount: total,
+			nodes: Array.from({ length: count }, (_, n) => ({
+				id: `MQE_other_${n}`,
+				pullRequest: { url: follower },
+			})),
+		})(read),
+		pullRequest: {
+			...read.pullRequest,
+			mergeQueueEntry: { ...read.pullRequest.mergeQueueEntry, position: total },
+		},
+	});
+	host.respond = behind(5, 6);
+	expect(await live(target, 1)).toMatchObject({ mode: "queue" });
+	for (const total of [2, 6]) {
+		host.respond = behind(1, total);
+		await expect(live(target, 1)).rejects.toThrow(/merge queue entries disagree/);
 	}
 	// Without the rules, a queue entry on a branch without a queue is still a contradiction.
 	host.respond = (read) => ({
@@ -2815,7 +2893,7 @@ test("queue only a ready, reviewed record onto an empty queue in the saved mode"
 			pull({ autoMergeRequest: { enabledAt: "today" } }),
 			/Auto-merge is enabled at .*and resume\.$/,
 		],
-		[pull({ id: undefined, title: "Other" }), /PR changed/],
+		[pull({ title: "Other" }), /PR changed/],
 		[pull({ body: "Other" }), /PR changed/],
 		[pull({ url: follower }), /PR changed/],
 		[pull({ headRefOid: outside }), /PR changed/],
@@ -2894,6 +2972,8 @@ const lost = {
 	transport: "error connecting to api.github.com",
 	server: "gh: Something went wrong while executing your query. Please include `ABC:1`.",
 	merge: "GraphQL: Something went wrong while executing your query on MergePullRequest",
+	// How `gh api graphql` reports an empty or cut off response.
+	cut: "unexpected end of JSON input",
 };
 test("an unclear submission is settled by reading, never by a second one", async () => {
 	const failures: (() => unknown)[] = [
@@ -2906,6 +2986,8 @@ test("an unclear submission is settled by reading, never by a second one", async
 		() => "",
 		() => "{",
 		() => ({ data: { enqueuePullRequest: { mergeQueueEntry: null } } }),
+		// Without an ID, nothing shows which entry this call created.
+		() => ({ data: { enqueuePullRequest: { mergeQueueEntry: { enqueuedAt: host.now() } } } }),
 	];
 	for (const fail of failures) {
 		// It was queued.
@@ -2935,6 +3017,7 @@ test("an unclear submission is settled by reading, never by a second one", async
 		);
 		expect(enqueues()).toBe(1);
 		expect(host.time).toBe(minutes(1));
+		expect(host.queueReads).toBeGreaterThan(2);
 	}
 	// A definite refusal is reported as is.
 	await expect(
@@ -3003,6 +3086,7 @@ test("a missing entry alone proves nothing, and neither does an old or `merged` 
 		["failed_checks", "failed_checks"],
 		["merge_conflict", "merge_conflict"],
 		[null, "no reason given"],
+		["", "no reason given"],
 	] as const)
 		await expect(submitRecord(gone(() => host.leave(reason)))).rejects.toThrow(
 			`The merge queue removed ${recordUrl} (${text}). Keep the hold`,
@@ -3025,6 +3109,132 @@ test("a missing entry alone proves nothing, and neither does an old or `merged` 
 			};
 		}),
 	).toBe(merged);
+});
+
+test("only the entry this run created skips adoption", async () => {
+	const review = { reviewDecision: "CHANGES_REQUESTED" };
+	const replace = (delta: Record<string, unknown>) => () => {
+		host.onEnqueue = () => {
+			const { id, enqueuedAt } = host.enqueue();
+			// Someone removed it and queued it again before the first read.
+			host.leave("manual");
+			host.enqueue("someone", "MQE_2");
+			host.pulls.set(core, { ...host.pulls.get(core), ...delta });
+			return { data: { enqueuePullRequest: { mergeQueueEntry: { id, enqueuedAt } } } };
+		};
+	};
+	await expect(submitRecord(replace(review))).rejects.toThrow(/Cannot adopt.*review required/);
+	expect([enqueues(), dequeues()]).toEqual([1, 0]);
+	expect(await submitRecord(replace({}))).toBe(merged);
+	expect(times("queued by someone")).toBe(1);
+
+	// After an unclear answer, the entry can be anyone's.
+	const unclear = (delta: Record<string, unknown>) => () => {
+		host.onEnqueue = () => {
+			host.enqueue("someone");
+			host.pulls.set(core, { ...host.pulls.get(core), ...delta });
+			throw cmdErr({ status: 1, stderr: lost.server });
+		};
+	};
+	await expect(submitRecord(unclear(review))).rejects.toThrow(/Cannot adopt.*review required/);
+	expect([enqueues(), dequeues()]).toEqual([1, 0]);
+	expect(await submitRecord(unclear({}))).toBe(merged);
+	expect(times("queued by someone")).toBe(1);
+
+	// The entry whose ID GitHub returned is this run's own.
+	expect(await submitRecord()).toBe(merged);
+	expect(times("queued by")).toBe(0);
+});
+
+test("a fresh read has to show the same, unarmed pull request before its outcome counts", async () => {
+	for (const delta of [{ title: "Other" }, { body: "Other" }])
+		await expect(
+			submitRecord(() => {
+				host.onEnqueue = () => {
+					host.enqueue();
+					host.land();
+					host.pulls.set(core, { ...host.pulls.get(core), ...delta });
+					return "";
+				};
+			}),
+		).rejects.toThrow(`Promotion PR changed. Review ${recordUrl}`);
+	const armed = /Auto-merge is enabled at .*and resume\. It may still merge\. Keep the hold\.$/;
+	// Removed while it was followed, right after submitting, and by this run.
+	await expect(
+		submitRecord(() => {
+			host.builds = 1000;
+			host.beforeRead = (n) => {
+				if (n !== 3) return;
+				host.leave("manual");
+				host.armed = true;
+			};
+		}),
+	).rejects.toThrow(armed);
+	await expect(
+		submitRecord(() => {
+			host.onEnqueue = () => {
+				host.enqueue();
+				host.leave("manual");
+				host.armed = true;
+				return "";
+			};
+		}),
+	).rejects.toThrow(armed);
+	await expect(
+		submitRecord(() => {
+			change({ position: 2 });
+			host.onDequeue = () => {
+				host.leave("manual");
+				host.armed = true;
+				return "{}";
+			};
+		}),
+	).rejects.toThrow(armed);
+	// A removal is not confirmed while the queue still lists the pull request.
+	await expect(
+		submitRecord(() => {
+			change({ position: 2 });
+			host.onDequeue = () => {
+				host.leave("manual");
+				host.others = [recordUrl];
+				return "{}";
+			};
+		}),
+	).rejects.toThrow(`Remove ${recordUrl} from the merge queue now. Keep the hold.`);
+});
+
+test("a rate limit ends the reads for an unclear outcome at once", async () => {
+	const limited = () => {
+		host.beforeRead = () => {
+			throw cmdErr({ status: 1, stderr: "gh: API rate limit exceeded (HTTP 403)" });
+		};
+	};
+	let before = 0;
+	const failure = await submitRecord(() => {
+		host.onEnqueue = () => {
+			host.enqueue();
+			before = host.queueReads;
+			limited();
+			return "";
+		};
+	}).catch((error: Error) => error);
+	expect(failure).toMatchObject({
+		message: `Queue outcome unknown for ${recordUrl}. It may still merge. Keep the hold.`,
+		cause: { message: expect.stringContaining("Wait for GitHub rate limits to reset") },
+	});
+	expect([host.queueReads - before, enqueues(), host.time]).toEqual([1, 1, 0]);
+
+	await expect(
+		submitRecord(() => {
+			change({ position: 2 });
+			host.onDequeue = () => {
+				before = host.queueReads;
+				limited();
+				return "{}";
+			};
+		}),
+	).rejects.toThrow(`Remove ${recordUrl} from the merge queue now. Keep the hold.`);
+	expect([host.queueReads - before, dequeues()]).toEqual([1, 1]);
 });
 
 const change = (delta: Partial<QueueEntry>, at = 3) => {
@@ -3061,6 +3271,33 @@ test("an entry that would land something else is removed once", async () => {
 	).rejects.toThrow(/2f2f.* has other content/);
 	expect(host.queueReads).toBeGreaterThanOrEqual(8);
 	expect(dequeues()).toBe(1);
+});
+
+test("an incomplete queue commit is never a reason to remove the entry", async () => {
+	const nodes = [[{ oid: sha }, null], [{ oid: sha }, {}], [null], [{ oid: "" }, { oid: tip }]];
+	for (const parents of nodes) {
+		const headCommit = { ...groupCommit(outside), parents: { nodes: parents } };
+		await expect(
+			submitRecord(() => change({ headCommit } as unknown as Partial<QueueEntry>)),
+		).rejects.toThrow(
+			`Queue state unknown at ${recordUrl}. It may still merge. Keep the hold and resume.`,
+		);
+		expect([enqueues(), dequeues()]).toEqual([1, 0]);
+	}
+	// The next read is complete.
+	const headCommit = { ...groupCommit(), parents: { nodes: [null] } };
+	expect(
+		await submitRecord(() => {
+			host.builds = 6;
+			host.beforeRead = (n) => {
+				if (host.entry)
+					host.entry.headCommit = (n === 3 ? headCommit : groupCommit()) as ReturnType<
+						typeof groupCommit
+					>;
+			};
+		}),
+	).toBe(merged);
+	expect(dequeues()).toBe(0);
 });
 
 test("a removal is reported only once GitHub confirms it", async () => {
@@ -3226,6 +3463,51 @@ test("adopt an existing entry under the same conditions as a new one", async () 
 	}) as typeof system.execFileSync;
 	await expect(adopt()).rejects.toThrow(/Queue state unknown/);
 	expect(dequeues()).toBe(0);
+});
+
+test("a record that lands during adoption is verified, not reported as a moved main", async () => {
+	const orig = host.execute;
+	const during = (move: () => void) => {
+		let moved = false;
+		system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+			if (!moved && args.some((arg) => arg.includes("latestReviews"))) {
+				moved = true;
+				move();
+			}
+			return orig(tool, args, options);
+		}) as typeof system.execFileSync;
+		return submitRecord(() => {
+			openRecord();
+			host.enqueue("someone");
+			host.builds = 1000;
+		});
+	};
+	expect(await during(() => host.land())).toBe(merged);
+	expect([enqueues(), dequeues(), host.queueReads]).toEqual([0, 0, 2]);
+	// The merge is still verified.
+	await expect(
+		during(() => {
+			host.land();
+			host.parents.set(merged, `${outside} ${tip}`);
+		}),
+	).rejects.toThrow(/Unexpected parents/);
+	// Something else landed.
+	await expect(during(() => host.heads.set(core, outside))).rejects.toThrow(
+		/Cannot adopt.*main moved from a{40}/,
+	);
+	expect(host.queueReads).toBe(2);
+	expect(dequeues()).toBe(0);
+});
+
+test("a new commit has to sit directly on the base before it is pushed", async () => {
+	for (const parents of [outside, `${sha} ${outside}`]) {
+		await expect(
+			submitRecord(() => {
+				host.parents.set(tip, parents);
+			}),
+		).rejects.toThrow(`The new commit ${tip} is not based directly on ${sha}`);
+		expect(host.calls.some((c) => /^git push|^gh pr create/.test(c))).toBe(false);
+	}
 });
 
 test("a replaced entry is checked again before it is followed", async () => {
@@ -3445,7 +3727,8 @@ test("rehearse a full release through the queue, then every hold reminder", asyn
 	host.checks = 1;
 	expect(await reminder(pair)).toBe("Set MERGE_QUEUE_HOLD to open.");
 	expect(await reminder("all")).toBe(held);
-	expect(await reminder(`record:${outside}:${tip}`)).toBe(foreign);
+	for (const other of [`record:${outside}:${tip}`, `record:${sha}:${outside}`, `record:${sha}:`])
+		expect(await reminder(other)).toBe(foreign);
 	expect(await reminder("open")).toBe("MERGE_QUEUE_HOLD is open.");
 	expect(await reminder(undefined)).toBe("MERGE_QUEUE_HOLD is unset.");
 	expect(enqueues()).toBe(1);
@@ -3460,7 +3743,13 @@ test("rehearse a full release through the queue, then every hold reminder", asyn
 	try {
 		expect(await replay(pair)).toBe("Set MERGE_QUEUE_HOLD to open.");
 		expect(await replay("all")).toBe(held);
-		expect(await replay(`record:${outside}:${tip}`)).toBe(foreign);
+		for (const other of [`record:${outside}:${tip}`, `record:${sha}:${outside}`, `record:${sha}:`])
+			expect(await replay(other)).toBe(foreign);
+		// Without a readable second parent, no value can be this promotion's.
+		host.parents.set(merged, sha);
+		await replay(pair);
+		expect(warn.mock.calls.at(-1)?.[0]).toContain("Could not read MERGE_QUEUE_HOLD");
+		host.parents.set(merged, `${sha} ${tip}`);
 		const orig = host.execute;
 		system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
 			if (args.some((arg) => arg.includes("/actions/variables/")))
@@ -3472,6 +3761,18 @@ test("rehearse a full release through the queue, then every hold reminder", asyn
 		expect(existsSync(join(host.state, "github-release.json"))).toBe(false);
 	} finally {
 		warn.mockRestore();
+	}
+});
+
+test("a documentation promotion never claims a record's hold", async () => {
+	host.docs = true;
+	useQueue();
+	await main(["docs", sha]);
+	expect(printed().at(-1)).toBe("Set MERGE_QUEUE_HOLD to open.");
+	for (const value of [pair, `record:${sha}:${outside}`, `record:${sha}:`]) {
+		host.holdValue = value;
+		await resume();
+		expect(printed().at(-1)).toBe("This hold belongs to another promotion. Leave it.");
 	}
 });
 

@@ -420,20 +420,27 @@ async function mergeable(kind: Snapshot["kind"], frozen?: MergeMode) {
 	return mode;
 }
 
+// The hold that let `record` land: the candidate and the head that was reviewed and merged.
+const recordHold = (dir: string, sha: string, record: string) =>
+	`record:${sha}:${requireSha(git(dir, "rev-parse", `${record}^2`))}`;
+
 // Every hold has one owner, so this never changes the variable. The promotion is already complete:
-// a failed read must not turn it into an error.
-function remindHold({ sha, kind, mergeMode }: Snapshot) {
+// a failed read must not turn it into an error. `record` is the verified release record of a publish
+// run.
+function remindHold(dir: string, { sha, kind, mergeMode }: Snapshot, record?: string) {
 	if (mergeMode !== "queue") return;
 	let value: string | undefined;
+	let own: string | undefined;
 	try {
 		value = hold(core);
+		if (record && value?.startsWith("record:")) own = recordHold(dir, sha, record);
 	} catch (error) {
 		console.warn(`Could not read MERGE_QUEUE_HOLD. Check who owns the hold. ${String(error)}`);
 		return;
 	}
 	// A documentation run never authorizes a record, so it ends on the `all` it started with. A
 	// publish run that finds `all` finds someone else's.
-	if (value?.startsWith(`record:${sha}:`) || (value === "all" && kind === "docs"))
+	if ((own !== undefined && value === own) || (value === "all" && kind === "docs"))
 		console.log("Set MERGE_QUEUE_HOLD to open.");
 	else if (value === "all")
 		console.log("The queue is held. Reopen it only if no other promotion is active.");
@@ -636,8 +643,9 @@ export async function main(args: string[]) {
 			// Packages, skills and site are already verified. Newer commits no longer matter.
 			const saved = read<Snapshot>(file);
 			if (option && option !== saved.run) throw new Error("Expected the original run ID");
+			const { releaseRecord } = read<WaveRelease>(checkpoint);
 			completeWave(dir, checkpoint, sha);
-			remindHold(saved);
+			remindHold(dir, saved, releaseRecord);
 			return;
 		}
 		run(dir, ["bun", "ci"]);
@@ -700,12 +708,7 @@ export async function main(args: string[]) {
 			// Resume can move `record` to a newer main commit. The release keeps this one.
 			const releaseRecord = record;
 			tag(dir, core, waveTag(date, sha), sha, releaseRecord, false, () => {
-				if (mode === "queue")
-					assertHeld(
-						core,
-						releaseRecord,
-						`record:${sha}:${git(dir, "rev-parse", `${releaseRecord}^2`)}`,
-					);
+				if (mode === "queue") assertHeld(core, releaseRecord, recordHold(dir, sha, releaseRecord));
 			});
 			wave = await waveRelease(dir, {
 				plan: read<ReleasePlan>(join(artifacts, "release-plan.json")),
@@ -744,7 +747,7 @@ export async function main(args: string[]) {
 		if (wave) persist(checkpoint, wave);
 		console.log("Promotion verified", record, bundle);
 		if (wave) completeWave(dir, checkpoint, sha);
-		remindHold(snapshot);
+		remindHold(dir, snapshot, wave?.releaseRecord);
 	} finally {
 		rmSync(lock, { recursive: true, force: true });
 		if (tmp) rmSync(tmp, { recursive: true, force: true });

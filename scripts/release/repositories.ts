@@ -10,7 +10,9 @@ import {
 	gitRead,
 	head,
 	isAmbiguousMergeError,
+	isAmbiguousQueueError,
 	isGhNotFound,
+	isGhRateLimit,
 	isTransientCommandError,
 	remote,
 	scan,
@@ -263,14 +265,18 @@ type QueuePull = Omit<Pull, "reviewDecision" | "headRepositoryOwner" | "baseRefO
 type QueueRead = {
 	nameWithOwner: string;
 	mergeQueue: {
-		entries: { totalCount: number; nodes: { pullRequest: { url: string } | null }[] };
+		entries: {
+			totalCount: number;
+			nodes: ({ id: string; pullRequest: { url: string } | null } | null)[];
+		};
 	} | null;
 	pullRequest?: QueuePull | null;
 };
+const listedEntries = 5;
 // One query, so the pull request and the queue are never read at different moments.
 const queueQuery = `query($owner:String!,$name:String!,$number:Int!,$pull:Boolean!){repository(owner:$owner,name:$name){
 nameWithOwner
-mergeQueue(branch:"main"){entries(first:5){totalCount nodes{id position pullRequest{id url}}}}
+mergeQueue(branch:"main"){entries(first:${listedEntries}){totalCount nodes{id position pullRequest{id url}}}}
 pullRequest(number:$number)@include(if:$pull){
 id url title body state isDraft reviewDecision mergeStateStatus isCrossRepository repository{nameWithOwner}
 headRefOid headRefName baseRefName mergeCommit{oid}
@@ -296,16 +302,36 @@ function queue(repo: string, number?: number, deadline?: number) {
 	).data.repository;
 }
 
-const isOid = (commit: Commit | null | undefined) => typeof commit?.oid === "string";
+const isText = (value: unknown): value is string => typeof value === "string" && value !== "";
+const isTime = (value: unknown): value is string =>
+	isText(value) && !Number.isNaN(Date.parse(value));
+const isOid = (commit: Commit | null | undefined) => isText(commit?.oid);
 const isEntry = (entry: Entry) =>
-	typeof entry.id === "string" &&
+	isText(entry.id) &&
 	Number.isInteger(entry.position) &&
-	typeof entry.enqueuedAt === "string" &&
+	isText(entry.state) &&
+	isTime(entry.enqueuedAt) &&
 	(entry.baseCommit === null || isOid(entry.baseCommit)) &&
 	(entry.headCommit === null ||
 		(isOid(entry.headCommit) &&
 			isOid(entry.headCommit.tree) &&
-			Array.isArray(entry.headCommit.parents?.nodes)));
+			Array.isArray(entry.headCommit.parents?.nodes) &&
+			entry.headCommit.parents.nodes.every(isOid)));
+// The fields that identify a pull request and its review, whatever its state.
+const isPull = (pr: QueuePull) =>
+	[
+		pr.id,
+		pr.url,
+		pr.title,
+		pr.headRefOid,
+		pr.headRefName,
+		pr.baseRefName,
+		pr.mergeStateStatus,
+	].every(isText) &&
+	typeof pr.body === "string" &&
+	typeof pr.isDraft === "boolean" &&
+	(pr.reviewDecision === null || typeof pr.reviewDecision === "string") &&
+	(pr.mergeCommit === null || isOid(pr.mergeCommit));
 
 // Why a response proves neither mode. GitHub can answer in the middle of a change, and a missing
 // field must never read as "no merge queue". A closed or merged pull request needs no live mode.
@@ -320,6 +346,7 @@ function unclear(
 	if (wantPull) {
 		if (!pr || !["OPEN", "CLOSED", "MERGED"].includes(pr.state))
 			return "the pull request is missing from the response";
+		if (!isPull(pr)) return "the pull request is incomplete";
 		if (pr.state !== "OPEN") return undefined;
 	}
 	const entries = mergeQueue?.entries;
@@ -338,13 +365,27 @@ function unclear(
 		entry === undefined ||
 		(entry !== null && !isEntry(entry)) ||
 		pr.autoMergeRequest === undefined ||
-		!Array.isArray(pr.timelineItems?.nodes)
+		!Array.isArray(pr.timelineItems?.nodes) ||
+		!pr.timelineItems.nodes.every(
+			(event) =>
+				isTime(event?.createdAt) && (event.reason === null || typeof event.reason === "string"),
+		)
 	)
 		return "the pull request is incomplete";
 	if (pr.isMergeQueueEnabled !== enabled || pr.isInMergeQueue !== (entry !== null))
 		return "the pull request and the merge queue disagree";
-	if (entry && !enabled) return "the pull request is queued without a merge queue";
-	return undefined;
+	if (entry && !entries) return "the pull request is queued without a merge queue";
+	if (!entry || !entries) return undefined;
+	const own = entries.nodes.find((n) => n?.pullRequest?.url === pr.url);
+	// Only an entry behind a full page of others can be missing from the list.
+	const beyond =
+		!own &&
+		entries.nodes.length === listedEntries &&
+		entries.totalCount > listedEntries &&
+		entry.position > listedEntries;
+	return own?.id === entry.id || beyond
+		? undefined
+		: "the pull request and the merge queue entries disagree";
 }
 
 export type Live = { mode: MergeMode; read: QueueRead; rules: readonly Rule[] | undefined };
@@ -370,7 +411,7 @@ export async function live(
 // Links of the queued pull requests, except the one at `own`. Empty when nothing else is queued.
 export function queued({ mergeQueue }: QueueRead, own?: string) {
 	const { totalCount = 0, nodes = [] } = mergeQueue?.entries ?? {};
-	const urls = nodes.map((n) => n.pullRequest?.url ?? "an unknown pull request");
+	const urls = nodes.map((n) => n?.pullRequest?.url ?? "an unknown pull request");
 	const others = urls.filter((url) => url !== own);
 	const hidden = totalCount - nodes.length;
 	return [...others, ...(hidden > 0 ? [`${hidden} more`] : [])].join(", ");
@@ -428,11 +469,19 @@ function checksPass({ target: { checks }, url }: Proposal, deadline: number) {
 	});
 }
 
-function assertUnarmed({ url }: Proposal, { autoMergeRequest, mergeQueueEntry }: QueuePull) {
+function assertUnarmed(
+	{ url }: Proposal,
+	{ autoMergeRequest, mergeQueueEntry }: QueuePull,
+	submitted = false,
+) {
 	if (autoMergeRequest)
 		throw new Error(
 			`Auto-merge is enabled at ${url}. Disable it (gh pr merge --disable-auto) and resume.${
-				mergeQueueEntry ? " It is also queued and may still merge. Keep the hold." : ""
+				mergeQueueEntry
+					? " It is also queued and may still merge. Keep the hold."
+					: submitted
+						? " It may still merge. Keep the hold."
+						: ""
 			}`,
 		);
 }
@@ -582,7 +631,7 @@ function identify(p: Proposal, { pullRequest: pr }: QueueRead): QueuePull {
 	return pr;
 }
 
-type Blocker = { reason: string; wait: boolean } | undefined;
+type Blocker = { reason: string; wait: boolean; moved?: boolean } | undefined;
 // What still keeps the record from being queued, or an existing entry from being adopted.
 function blocker(p: Proposal, now: Live, pr: QueuePull, deadline: number): Blocker {
 	const { target, base, commit, url } = p;
@@ -624,9 +673,12 @@ function blocker(p: Proposal, now: Live, pr: QueuePull, deadline: number): Block
 	const others = queued(now.read, entry ? url : undefined);
 	if (others) return wait(`the merge queue also has ${others}`);
 	if (head(repo, deadline) !== base)
-		return refuse(
-			`${repo} main moved from ${base}. See Moved base after publication in docs/RELEASING.md`,
-		);
+		return {
+			...refuse(
+				`${repo} main moved from ${base}. See Moved base after publication in docs/RELEASING.md`,
+			),
+			moved: true,
+		};
 	return undefined;
 }
 
@@ -637,7 +689,7 @@ async function mergeThroughQueue(p: Proposal): Promise<string> {
 		const pr = identify(p, now.read);
 		// Already merged, or queued by an earlier run or by someone else.
 		if (pr.state !== "OPEN" || pr.mergeQueueEntry)
-			return watch(p, now, false, system.now() + queueTime);
+			return watch(p, now, undefined, system.now() + queueTime);
 		assertUnarmed(p, pr);
 		const blocked = blocker(p, now, pr, review);
 		if (!blocked) return enqueue(p, pr);
@@ -659,6 +711,8 @@ const queueMutation = (query: string, id: string, ...more: string[]) =>
 // Submits once. Whatever GitHub answers, only fresh reads decide what happened.
 async function enqueue(p: Proposal, pr: QueuePull) {
 	let cause: unknown;
+	// The entry this call created. Unknown after an unclear answer, so any entry must be adopted.
+	let submitted: string | undefined;
 	let since = pr.timelineItems.nodes[0]?.createdAt;
 	try {
 		const answer = JSON.parse(
@@ -670,16 +724,18 @@ async function enqueue(p: Proposal, pr: QueuePull) {
 			),
 		);
 		const entry = answer?.data?.enqueuePullRequest?.mergeQueueEntry;
-		if (entry?.enqueuedAt) since = entry.enqueuedAt;
-		else cause = new Error("GitHub did not return the queue entry");
+		if (isText(entry?.id) && isTime(entry.enqueuedAt)) {
+			submitted = entry.id;
+			since = entry.enqueuedAt;
+		} else cause = new Error("GitHub did not return the queue entry");
 	} catch (error) {
 		// An empty or cut off response is as unclear as a lost one.
-		if (!(error instanceof SyntaxError) && !isAmbiguousMergeError(error)) throw error;
+		if (!(error instanceof SyntaxError) && !isAmbiguousQueueError(error)) throw error;
 		cause = error;
 	}
 	const clock = system.now() + queueTime;
 	const outcome = await reconcile(p, since, { cause });
-	return "queued" in outcome ? watch(p, outcome.queued, true, clock) : finish(p, outcome);
+	return "queued" in outcome ? watch(p, outcome.queued, submitted, clock) : finish(p, outcome);
 }
 
 type Outcome = { merged: string } | { removed: string } | { queued: Live };
@@ -692,15 +748,18 @@ function outcomeOf({ url }: Proposal, now: Live, since?: string): Outcome | unde
 		throw new Error(`${url} was closed without merging. Keep the hold and review it.`);
 	if (pr?.state === "MERGED") return pr.mergeCommit ? { merged: pr.mergeCommit.oid } : undefined;
 	if (pr?.mergeQueueEntry) return { queued: now };
+	// The queue still lists it, so it has not left.
+	if (now.read.mergeQueue?.entries.nodes.some((n) => n?.pullRequest?.url === url)) return undefined;
 	const event = pr?.timelineItems.nodes[0];
 	return event &&
 		event.reason !== "merged" &&
 		(since === undefined || Date.parse(event.createdAt) > Date.parse(since))
-		? { removed: event.reason ?? "no reason given" }
+		? { removed: event.reason || "no reason given" }
 		: undefined;
 }
 
 // Reads until the outcome is known, for at most a minute of its own. Nothing is submitted here.
+// A rate limit outlasts that minute, so it ends the reads at once.
 async function reconcile(
 	p: Proposal,
 	since: string | undefined,
@@ -717,9 +776,14 @@ async function reconcile(
 			now ??= { mode: read.mergeQueue ? "queue" : "direct", read, rules: undefined };
 		} catch (error) {
 			cause = error;
+			if (isGhRateLimit(error)) break;
 		}
-		const outcome = now && outcomeOf(p, now, since);
-		if (outcome && !(options.leaving && "queued" in outcome)) return outcome;
+		if (now) {
+			const pr = identify(p, now.read);
+			if (pr.state === "OPEN" && !pr.mergeQueueEntry) assertUnarmed(p, pr, true);
+			const outcome = outcomeOf(p, now, since);
+			if (outcome && !(options.leaving && "queued" in outcome)) return outcome;
+		}
 		now = undefined;
 		await system.delay(Math.min(5 * second, Math.max(0, clock - system.now())));
 	} while (system.now() < clock);
@@ -766,8 +830,14 @@ async function remove(p: Proposal, id: string, entry: Entry, why: string) {
 }
 
 // Follows the entry until the record merges. Stopping would leave a live entry unwatched, so
-// anything that does not change what lands is only reported.
-async function watch(p: Proposal, first: Live, submitted: boolean, clock: number): Promise<string> {
+// anything that does not change what lands is only reported. `submitted` is the ID of the entry this
+// run created. Every other entry has to be adopted.
+async function watch(
+	p: Proposal,
+	first: Live,
+	submitted: string | undefined,
+	clock: number,
+): Promise<string> {
 	const { target, url } = p;
 	const stillQueued = `Still queued at ${url}. It may still merge. Keep the hold and resume.`;
 	const known = async <T>(read: () => T | Promise<T>) => {
@@ -800,9 +870,15 @@ async function watch(p: Proposal, first: Live, submitted: boolean, clock: number
 		verified = entry.headCommit?.oid;
 		assertUnarmed(p, pr);
 		if (entry.id !== pinned?.id) {
-			if (pinned || !submitted) {
+			if (pinned || entry.id !== submitted) {
 				const current = now;
 				const blocked = await known(() => blocker(p, current, pr, clock));
+				if (blocked?.moved) {
+					// The record itself may have moved `main` since it was read.
+					const cause = new Error(blocked.reason);
+					const outcome = await reconcile(p, entry.enqueuedAt, { cause });
+					if (!("queued" in outcome)) return finish(p, outcome);
+				}
 				if (blocked)
 					throw new Error(
 						`Cannot adopt the queued ${url}: ${blocked.reason}\nIt may still merge. Keep the hold, fix this and resume.`,
@@ -856,6 +932,8 @@ export async function propose(
 	} else {
 		git(dir, "commit", "-s", "-m", title);
 		commit = git(dir, "rev-parse", "HEAD");
+		if (target.mode === "queue" && git(dir, "show", "-s", "--format=%P", commit) !== base)
+			throw new Error(`The new commit ${commit} is not based directly on ${base}`);
 	}
 	if (git(dir, "rev-parse", `${commit}^{tree}`) !== tree)
 		throw new Error("Commit differs from the verified files");

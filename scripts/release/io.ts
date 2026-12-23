@@ -132,6 +132,20 @@ export function isAmbiguousMergeError(error: unknown): boolean {
 	return /(?:^gh:|(?:^|:\s+)GraphQL:).*Something went wrong while executing your query/m.test(text);
 }
 
+// `gh api graphql` parses the response itself, so it reports an empty or cut off body as a JSON error.
+// The mutation may still have been applied.
+export function isAmbiguousQueueError(error: unknown): boolean {
+	if (isAmbiguousMergeError(error)) return true;
+	if (!error || typeof error !== "object") return false;
+	const record = error as { code?: unknown; status?: unknown };
+	if (typeof record.code === "string" || record.status !== 1) return false;
+	const text = stderrText(error);
+	return (
+		!isPermanentCommandStderr(text) &&
+		/^(?:unexpected end of JSON input|invalid character '.+)$/m.test(text)
+	);
+}
+
 function withCapturedStderr(tool: "gh" | "git", error: unknown): unknown {
 	if (!(error instanceof Error)) return error;
 	const text = stderrText(error).trim();
